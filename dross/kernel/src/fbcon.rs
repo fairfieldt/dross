@@ -1,7 +1,9 @@
-//! The log on the firmware's framebuffer (the Mac Pro has no serial port). Text wraps from the bottom back to
-//! the top instead of scrolling, so a line costs a few KiB of framebuffer writes and no reads.
+//! The log on the firmware's framebuffer (the Mac Pro has no serial port). At the bottom the newest half of the
+//! text moves to the top, redrawn from a copy here: the framebuffer is never read, which is slow, and a line costs
+//! a few KiB of writes plus, once per half screen, one redraw.
 
 use bootinfo::{Framebuffer, PixelFormat};
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Mappings of the framebuffer by programs (a display server). While there are any, the log stays off the
@@ -46,6 +48,16 @@ pub fn claimed() -> bool {
 }
 use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 
+// Larger displays use only this much of the screen for the log.
+const MAX_COLS: usize = 512;
+const MAX_ROWS: usize = 256;
+
+/// The text on screen, one byte per cell (the font is Basic Latin), zero past the end of a line.
+struct Text(UnsafeCell<[[u8; MAX_COLS]; MAX_ROWS]>);
+// SAFETY: only the one Console touches it, under the log's lock.
+unsafe impl Sync for Text {}
+static TEXT: Text = Text(UnsafeCell::new([[0; MAX_COLS]; MAX_ROWS]));
+
 pub struct Console {
     base: *mut u32,
     width: usize,
@@ -66,7 +78,14 @@ impl Console {
     pub fn clear(&mut self) {
         self.col = 0;
         self.row = 0;
-        for row in 0..=self.rows() { self.clear_row(row); }
+        // SAFETY: see Text.
+        let text = unsafe { &mut *TEXT.0.get() };
+        text.fill([0; MAX_COLS]);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                self.pixel(x, y, 0);
+            }
+        }
     }
     pub fn new(fb: &Framebuffer) -> Option<Self> {
         if fb.base == 0 || fb.width == 0 {
@@ -85,18 +104,21 @@ impl Console {
             col: 0,
             row: 0,
         };
-        for row in 0..=c.rows() {
-            c.clear_row(row);
+        // The cells past the kept rows and columns are never written otherwise.
+        for y in 0..c.height {
+            for x in 0..c.width {
+                c.pixel(x, y, 0);
+            }
         }
         Some(c)
     }
 
     fn rows(&self) -> usize {
-        self.height / self.char_h
+        (self.height / self.char_h).clamp(1, MAX_ROWS)
     }
 
     fn cols(&self) -> usize {
-        self.width / self.char_w
+        (self.width / self.char_w).clamp(1, MAX_COLS)
     }
 
     fn pixel(&self, x: usize, y: usize, level: u8) {
@@ -121,8 +143,40 @@ impl Console {
 
     fn newline(&mut self) {
         self.col = 0;
-        self.row = (self.row + 1) % self.rows();
-        self.clear_row(self.row);
+        if self.row + 1 == self.rows() {
+            self.scroll();
+        } else {
+            self.row += 1;
+            self.clear_row(self.row);
+        }
+    }
+
+    /// Moves the newest half of the text to the top and clears the rest.
+    fn scroll(&mut self) {
+        let rows = self.rows();
+        let keep = rows / 2;
+        // SAFETY: see Text.
+        let text = unsafe { &mut *TEXT.0.get() };
+        text.copy_within(rows - keep..rows, 0);
+        text[keep..rows].fill([0; MAX_COLS]);
+        for row in 0..rows {
+            self.clear_row(row);
+            for (col, &byte) in text[row].iter().take_while(|byte| **byte != 0).enumerate() {
+                self.draw(col, row, byte);
+            }
+        }
+        self.row = keep;
+    }
+
+    fn draw(&self, col: usize, row: usize, byte: u8) {
+        if let Some(r) = get_raster(byte as char, FontWeight::Regular, self.size) {
+            let (x0, y0) = (col * self.char_w, row * self.char_h);
+            for (dy, line) in r.rows().enumerate() {
+                for (dx, &level) in line.iter().enumerate() {
+                    self.pixel(x0 + dx, y0 + dy, level);
+                }
+            }
+        }
     }
 
     pub fn put(&mut self, c: char) {
@@ -134,15 +188,12 @@ impl Console {
         if self.col == self.cols() {
             self.newline();
         }
-        let r = get_raster(c, FontWeight::Regular, self.size).or_else(|| get_raster('?', FontWeight::Regular, self.size));
-        if let Some(r) = r {
-            let (x0, y0) = (self.col * self.char_w, self.row * self.char_h);
-            for (dy, line) in r.rows().enumerate() {
-                for (dx, &level) in line.iter().enumerate() {
-                    self.pixel(x0 + dx, y0 + dy, level);
-                }
-            }
-        }
+        let byte = if (' '..='~').contains(&c) { c as u8 } else { b'?' };
+        // SAFETY: see Text.
+        let text = unsafe { &mut *TEXT.0.get() };
+        // The row is below rows() and the column below cols(), both within TEXT.
+        text[self.row][self.col] = byte;
+        self.draw(self.col, self.row, byte);
         self.col += 1;
     }
 }
