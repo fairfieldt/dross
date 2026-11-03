@@ -1,0 +1,340 @@
+//! Unicode text for Oscar: fonts from memory, shaping, bidi, line breaking, glyph masks.
+//! No syscalls or global state, and no system font lookup: a font is whatever the caller
+//! registered. Parley and skrifa stay behind this API.
+#![no_std]
+
+extern crate alloc;
+
+mod cache;
+pub mod clean;
+pub mod corpus;
+mod raster;
+mod truncate;
+
+use alloc::{string::String, vec::Vec};
+use parley::{
+    Alignment, AlignmentOptions, BaseDirection, FontContext, FontFamily, GenericFamily, Layout,
+    LayoutContext, PositionedLayoutItem, StyleProperty,
+    fontique::{Blob, Collection, CollectionOptions, Language, Script, SourceCache},
+};
+
+pub use cache::CacheStats;
+pub use truncate::Truncate;
+
+use cache::{GlyphCache, GlyphKey};
+use raster::Rasterizer;
+
+/// Largest font size in pixels. Bounds the size of one glyph's mask.
+pub const MAX_SIZE: u32 = 256;
+
+const SANS: &str = "Noto Sans";
+const MONO: &str = "Noto Sans Mono";
+const CJK_JP: &str = "Noto Sans CJK JP";
+const CJK_SC: &str = "Noto Sans CJK SC";
+
+/// Which family serves a script, and for which language. Families nobody registered
+/// are skipped, so a script without a font displays `.notdef` boxes with correct layout.
+const FALLBACKS: &[(&[u8; 4], Option<&str>, &[&str])] = &[
+    (b"Arab", None, &["Noto Sans Arabic"]),
+    (b"Hebr", None, &["Noto Sans Hebrew"]),
+    (b"Deva", None, &["Noto Sans Devanagari"]),
+    (b"Thai", None, &["Noto Sans Thai"]),
+    (b"Hira", None, &[CJK_JP, CJK_SC]),
+    (b"Kana", None, &[CJK_JP, CJK_SC]),
+    // Han unification: one code point can need different glyphs per language.
+    (b"Hani", Some("ja"), &[CJK_JP, CJK_SC]),
+    (b"Hani", None, &[CJK_SC, CJK_JP]),
+];
+
+/// A registered font file's face, as reported for each run of text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FontId {
+    blob: u64,
+    index: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Family {
+    #[default]
+    Sans,
+    Mono,
+}
+
+/// Paragraph direction. `Auto` follows the first strong character, which suits user
+/// content; interface text passes the locale's direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    #[default]
+    Auto,
+    Ltr,
+    Rtl,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Style<'a> {
+    /// Physical pixels, clamped to `1..=MAX_SIZE`.
+    pub size: u32,
+    pub family: Family,
+    /// BCP 47 language of the text. Selects regional glyphs and line-breaking rules.
+    pub locale: Option<&'a str>,
+    pub direction: Direction,
+    pub align: Align,
+}
+impl Default for Style<'_> {
+    fn default() -> Self {
+        Self {
+            size: 13,
+            family: Family::Sans,
+            locale: None,
+            direction: Direction::Auto,
+            align: Align::Start,
+        }
+    }
+}
+
+/// One glyph's coverage, positioned relative to the origin given to `paint`.
+pub struct GlyphMask<'a> {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// `width * height` bytes of 8-bit coverage, top row first.
+    pub coverage: &'a [u8],
+}
+
+/// Facts about one shaped run, for tests and diagnostics.
+#[derive(Clone, Copy, Debug)]
+pub struct RunInfo {
+    pub font: FontId,
+    pub rtl: bool,
+    pub glyphs: usize,
+    pub missing: usize,
+}
+
+/// Shaped paragraphs. Rewrapping is far cheaper than laying out again, so keep this while
+/// the text and style are unchanged.
+pub struct TextLayout {
+    inner: Layout<()>,
+    align: Align,
+}
+impl TextLayout {
+    pub fn width(&self) -> u32 {
+        ceil(self.inner.width())
+    }
+    pub fn height(&self) -> u32 {
+        ceil(self.inner.height())
+    }
+    /// Distance from the top to the first line's baseline.
+    pub fn baseline(&self) -> i32 {
+        self.inner.first_baseline().map_or(0, |b| b as i32)
+    }
+    pub fn lines(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn is_rtl(&self) -> bool {
+        self.inner.is_rtl()
+    }
+    /// Line-break for a new width. `None` keeps each paragraph on one line.
+    pub fn rewrap(&mut self, width: Option<u32>) {
+        self.inner.break_all_lines(width.map(|w| w as f32));
+        self.inner
+            .align(alignment(self.align), AlignmentOptions::default());
+    }
+    pub fn runs(&self) -> Vec<RunInfo> {
+        let mut runs = Vec::new();
+        for line in self.inner.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyphs) = item else {
+                    continue;
+                };
+                let run = glyphs.run();
+                runs.push(RunInfo {
+                    font: font_id(run.font()),
+                    rtl: run.is_rtl(),
+                    glyphs: glyphs.glyphs().count(),
+                    missing: glyphs.glyphs().filter(|g| g.id == 0).count(),
+                });
+            }
+        }
+        runs
+    }
+}
+
+fn ceil(value: f32) -> u32 {
+    let truncated = value as u32;
+    truncated + u32::from(value > truncated as f32)
+}
+fn alignment(align: Align) -> Alignment {
+    match align {
+        Align::Start => Alignment::Start,
+        Align::Center => Alignment::Center,
+        Align::End => Alignment::End,
+    }
+}
+fn font_id(font: &parley::FontData) -> FontId {
+    FontId {
+        blob: font.data.id(),
+        index: font.index,
+    }
+}
+
+/// Fonts, scratch space and the glyph cache for one thread. All text in a program goes
+/// through one of these.
+pub struct TextSystem {
+    fonts: FontContext,
+    layouts: LayoutContext<()>,
+    raster: Rasterizer,
+    cache: GlyphCache,
+    families: Vec<String>,
+}
+impl TextSystem {
+    /// `cache_bytes` bounds the glyph cache. Every program can afford a few MiB.
+    pub fn new(cache_bytes: usize) -> Self {
+        Self {
+            fonts: FontContext {
+                collection: Collection::new(CollectionOptions {
+                    shared: false,
+                    system_fonts: false,
+                }),
+                source_cache: SourceCache::default(),
+            },
+            layouts: LayoutContext::new(),
+            raster: Rasterizer::default(),
+            cache: GlyphCache::new(cache_bytes),
+            families: Vec::new(),
+        }
+    }
+
+    /// Adds every face in a font file. The bytes must not change while mapped: nothing may
+    /// hold a writable handle to them. A file that isn't a font adds nothing.
+    pub fn register(&mut self, bytes: &'static [u8]) -> Vec<FontId> {
+        let blob = Blob::new(alloc::sync::Arc::new(bytes));
+        let id = blob.id();
+        let faces = self.fonts.collection.register_fonts(blob, None);
+        let mut ids = Vec::new();
+        for (family, infos) in faces {
+            if let Some(name) = self.fonts.collection.family_name(family) {
+                self.families.push(String::from(name));
+            }
+            ids.extend(infos.iter().map(|info| FontId {
+                blob: id,
+                index: info.index(),
+            }));
+        }
+        self.configure_fallback();
+        ids
+    }
+
+    fn configure_fallback(&mut self) {
+        let collection = &mut self.fonts.collection;
+        if let Some(sans) = collection.family_id(SANS) {
+            collection.set_generic_families(GenericFamily::SansSerif, core::iter::once(sans));
+        }
+        if let Some(mono) = collection.family_id(MONO) {
+            collection.set_generic_families(GenericFamily::Monospace, core::iter::once(mono));
+        }
+        for (script, language, families) in FALLBACKS {
+            let ids: Vec<_> = families
+                .iter()
+                .filter_map(|name| collection.family_id(name))
+                .collect();
+            let script = Script::from_bytes(**script);
+            match language {
+                Some(language) => {
+                    collection.set_fallbacks((script, *language), ids.into_iter());
+                }
+                None => {
+                    collection.set_fallbacks(script, ids.into_iter());
+                }
+            }
+        }
+    }
+
+    /// Shapes `text` and breaks lines at `width` physical pixels.
+    pub fn layout(&mut self, text: &str, style: &Style, width: Option<u32>) -> TextLayout {
+        let mut builder = self
+            .layouts
+            .ranged_builder(&mut self.fonts, text, 1.0, true);
+        let family = match style.family {
+            Family::Sans => GenericFamily::SansSerif,
+            Family::Mono => GenericFamily::Monospace,
+        };
+        builder.push_default(StyleProperty::FontFamily(FontFamily::from(family)));
+        builder.push_default(StyleProperty::FontSize(style.size.clamp(1, MAX_SIZE) as f32));
+        if let Some(locale) = style.locale.and_then(|l| Language::parse(l).ok()) {
+            builder.push_default(StyleProperty::Locale(Some(locale)));
+        }
+        builder.set_base_direction(match style.direction {
+            Direction::Auto => BaseDirection::Auto,
+            Direction::Ltr => BaseDirection::Ltr,
+            Direction::Rtl => BaseDirection::Rtl,
+        });
+        let inner = builder.build(text);
+        let mut layout = TextLayout {
+            inner,
+            align: style.align,
+        };
+        layout.rewrap(width);
+        layout
+    }
+
+    /// Calls `draw` with each glyph's mask, with the layout's top-left corner at `x, y`.
+    /// Glyphs are drawn in visual order; a caller composites them with "over".
+    pub fn paint(&mut self, layout: &TextLayout, x: i32, y: i32, mut draw: impl FnMut(GlyphMask)) {
+        for line in layout.inner.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyphs) = item else {
+                    continue;
+                };
+                let run = glyphs.run();
+                let font = run.font();
+                let id = font_id(font);
+                let size = run.font_size();
+                for glyph in glyphs.positioned_glyphs() {
+                    let (px, sub) = raster::quantize_x(glyph.x);
+                    let py = raster::round(glyph.y);
+                    let key = GlyphKey {
+                        font: id,
+                        glyph: glyph.id,
+                        size: (size * 64.0) as u32,
+                        subpixel: sub,
+                    };
+                    let raster = &mut self.raster;
+                    let Some(mask) = self
+                        .cache
+                        .get_or_insert(key, || raster.render(font, glyph.id, size, sub))
+                    else {
+                        continue;
+                    };
+                    if mask.width == 0 || mask.height == 0 {
+                        continue;
+                    }
+                    draw(GlyphMask {
+                        x: x.saturating_add(px).saturating_add(mask.left),
+                        y: y.saturating_add(py).saturating_add(mask.top),
+                        width: mask.width,
+                        height: mask.height,
+                        coverage: &mask.coverage,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    /// Names of the registered font families, in registration order.
+    pub fn families(&self) -> &[String] {
+        &self.families
+    }
+}

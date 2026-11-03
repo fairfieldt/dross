@@ -1,0 +1,37 @@
+//! Fonts as shared read-only memory objects on dross.
+#![no_std]
+extern crate alloc;
+use alloc::{string::String, vec::Vec};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
+use oscar_text::TextSystem;
+
+/// Maps a read-only file object for the life of the process. Every program mapping the same
+/// object shares its pages, and the bytes stay out of the heap.
+///
+/// The object's bytes must not change: whoever delegates it closes every writable handle first.
+pub fn map_font(handle: Handle) -> Result<&'static [u8], Error> {
+    let len = sys::mem_size(handle)?;
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let at = sys::vm_map(handle, 0, len, 0, dross_abi::vm::READ)?;
+    // SAFETY: the kernel validated a live read-only mapping of `len` bytes that is never
+    // unmapped, and the delegating supervisor holds no writable handle to it.
+    Ok(unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) })
+}
+
+/// Registers every `file/NAME` the bootstrap carries that holds a font. Returns the names of
+/// those that hold no font or can't be mapped.
+pub fn register_fonts(system: &mut TextSystem, bootstrap: &Bootstrap) -> Vec<String> {
+    let mut rejected = Vec::new();
+    for (name, handle) in &bootstrap.handles {
+        let Some(file) = name.strip_prefix("file/") else {
+            continue;
+        };
+        match map_font(*handle) {
+            Ok(bytes) if !system.register(bytes).is_empty() => {}
+            _ => rejected.push(String::from(file)),
+        }
+    }
+    rejected
+}

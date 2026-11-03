@@ -1,0 +1,15 @@
+[package]
+name = "oscar-text"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+# Parley's own features only: `std` and `system` would change float math and pull in platform font APIs.
+parley = { version = "0.12", default-features = false, features = ["libm", "complex-scripts"] }
+skrifa = { version = "0.44", default-features = false, features = ["libm", "autohint_shaping"] }
+zeno = { version = "0.3", default-features = false, features = ["eval", "libm"] }
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
+
+[dev-dependencies]
+png = "0.17"

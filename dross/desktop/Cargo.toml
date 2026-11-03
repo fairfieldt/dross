@@ -1,6 +1,6 @@
 [workspace]
-members = ["core", "host", "native", "chat", "gpu", "doom"]
-default-members = ["core", "host", "chat"]
+members = ["core", "text", "text-native", "host", "native", "chat", "gpu", "doom"]
+default-members = ["core", "text", "text-native", "host", "chat"]
 resolver = "2"
 
 [profile.release]

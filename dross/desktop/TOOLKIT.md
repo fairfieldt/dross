@@ -1,6 +1,6 @@
 # Oscar GUI toolkit design
 
-Status: design agreed 2026-11-03, not yet implemented. It replaces the
+Status: design agreed 2026-11-03. Phase 1 (`text/`) is done; the rest is not implemented. It replaces the
 small immediate-mode toolkit in `core/src/ui.rs` and extends the provisional window
 protocol in [DESIGN.md](DESIGN.md). The visual recipe in [README.md](README.md) is
 unchanged.
@@ -159,7 +159,9 @@ fill, blit, pixel. Controls are bevels, one-pixel lines and masks, so the toolki
 no vector renderer. The same painter already works on the CPU `Canvas` and in Vulkan.
 
 Glyphs use grayscale coverage only, since subpixel order is unknown on the firmware
-display. A bounded LRU glyph cache holds them, keyed on font, glyph, size and hinting.
+display. Hinting is vertical-only, so baselines and x-heights sit on pixel rows while
+glyphs keep quarter-pixel horizontal positions. A bounded LRU glyph cache holds them,
+keyed on font, glyph, size and position.
 
 Damage rectangles start inside the client. Passing them to windowd is added only if an
 end-to-end measurement shows the server's full repaint is the bottleneck.
@@ -227,7 +229,7 @@ their types don't appear in `oscar-ui`'s public API.
 | Layout, line breaking, bidi, caret, selection, composition | Parley 0.12 |
 | Shaping | HarfRust (the maintained HarfBuzz port, used by Parley) |
 | Font files, outlines, hinting | skrifa |
-| Rasterization | swash in the spike; skrifa with zeno is to be evaluated |
+| Rasterization | skrifa with zeno |
 | Segmentation, normalization, properties | ICU4X |
 
 Parley is the least mature piece and is pre-1.0; its style API changed between the
@@ -235,14 +237,15 @@ versions consulted for this work. That's why it stays behind `oscar-text`, pinne
 lockfile. If it stops working out, the fallback is our own paragraph layout over
 HarfRust and ICU4X, without changing `oscar-ui`.
 
-Two things Parley doesn't provide and `oscar-text` adds: ellipsis truncation and undo.
+Two things Parley doesn't provide and `oscar-text` adds: ellipsis truncation, and undo
+in phase 3.
 
-### Feasibility, measured
+### Measured
 
-A spike ran this stack with fonts from memory only and no system font API. Timings
-were on the Mac Pro's Xeon E5-2697 v2 under Linux, with the native target's soft float
-and the runtime's 16 MiB `linked_list_allocator`. These are two noisy runs, not a
-performance claim, and it hasn't yet run on dross.
+`oscar-text` runs on dross with fonts as memory objects, soft float and the runtime's
+16 MiB `linked_list_allocator`. Timings are one boot on a Mac Pro's Xeon E5-1650 v2, not
+a performance claim. The corpus renders byte-identically on an ARM host with hard float,
+in QEMU and on the Mac Pro, so one set of goldens covers every platform.
 
 | Check | Result |
 |---|---|
@@ -251,11 +254,12 @@ performance claim, and it hasn't yet run on dross.
 | Thai line breaking | Works with `complex-scripts` |
 | Caret over combining marks, conjuncts, mixed directions | Correct, visual order |
 | Composition, then commit | Correct |
-| Binary size, without / with dictionaries | 1.75 / 4.66 MiB |
-| Short label layout | 26–73 µs |
-| 1720-byte mixed paragraph, full layout / rewrap only | 1.6–3.7 ms / 85–193 µs |
-| Unhinted glyph raster, per cache miss | 7–16 µs |
-| Heap with 100 retained layouts, no glyph cache | 1.2 MiB of 16 MiB |
+| Native program with the stack, including dictionaries | 5 MiB |
+| Short label layout | 20–81 µs |
+| 1720-byte mixed paragraph, full layout / rewrap only | 2.0 ms / 66 µs |
+| Glyph paint, cached | 220 ns |
+| Glyph raster with hinter setup, per cache miss, ARM host | 28 µs |
+| Heap with 200 live layouts and a glyph cache | 1.5 MiB of 16 MiB |
 
 Consequences:
 
@@ -340,16 +344,16 @@ discovery, but the baseline fallback list is fixed data.
 | Noto Sans Hebrew | 26 KiB |
 | Noto Sans Thai | 37 KiB |
 | Noto Sans CJK SC, measured as a stand-in | 15.7 MiB |
-| Noto Sans CJK JP, for Japanese | to measure |
-| Noto Sans Mono, for the terminal | to measure |
+| Noto Sans CJK JP, for Japanese | 15.7 MiB |
+| Noto Sans Mono, for the terminal | 582 KiB |
 
 - **Image size.** Development images leave out the CJK font, keeping netboot fast. CJK
   then renders as `.notdef` boxes with correct layout. Release images include it.
 - **Han unification.** One code point can need different glyphs in Chinese, Japanese
   and Korean, so the text run's language must reach font selection. Parley takes a
-  per-run locale and passes it to shaping; whether fallback selects the right regional
-  face is to be verified in phase 1. Japanese is the first CJK language, so the JP face
-  ships first. Other regional faces and how to package them haven't been measured.
+  per-run locale, and a test confirms it selects the right regional face. Japanese is the
+  first CJK language, so the JP face ships first. Other regional faces and how to package
+  them haven't been measured.
 - **Fallback** is per script and uses the locale. The list is data, so adding a script
   means adding a font file.
 - **Color emoji** is deferred. Segmentation handles emoji sequences correctly as single
@@ -532,7 +536,7 @@ Each phase ends in something usable and removes what it replaces.
 
 | Phase | Deliverable | Done when |
 |---|---|---|
-| 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; decide swash or skrifa with zeno | Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above repeated on dross |
+| 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; skrifa with zeno chosen over swash | Done 2026-11-03. Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above measured on dross |
 | 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; `Label`, `Button`, `Row`, `Column`, `Scroll` | `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; `chars().count()` gone from it |
 | 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; `TextField`, `TextArea` with undo | Editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
 | 4. Windows | Resize, popups, cursors, budgets, title masks, connections | `Menu`, `Select`, `Split` and a resizable window work on hardware |
@@ -549,9 +553,5 @@ follow-up. It isn't part of the baseline.
 
 ## Open questions
 
-1. **Hinting at 1x.** On the 1600×1200 firmware display, small text is where this
-   toolkit's quality shows. Hinted with rounded positions and unhinted with quarter-pixel
-   positions should be compared on the real display in phase 1. The spike rendered only
-   unhinted text at 18 px.
-2. **Sealed memory.** Whether to add a kernel seal for font and catalog `Memory`, or rely
+1. **Sealed memory.** Whether to add a kernel seal for font and catalog `Memory`, or rely
    on the supervisor closing writable handles for now.

@@ -52,6 +52,9 @@ session supervisor
 | `core/src/protocol.rs` | Versioned packets, exact length checking, bounded uploads and typed input |
 | `core/src/canvas.rs` | Clipped XRGB8888 surfaces, text rasterization, blitting |
 | `core/src/server.rs` | Window ownership, quotas, staging/presentation, focus, stacking, decoration, drag, input capture and composition |
+| `text/` | Unicode text: fonts from memory, shaping, bidi, line breaking, truncation, glyph masks and cache |
+| `text-native/` | Fonts as memory objects on dross; a check that renders the text corpus there |
+| `fonts/` | Noto fonts and license; `fetch.sh` downloads the CJK fonts, which are too large to track |
 | `core/src/ui.rs` | Theme, bevels, row layout, buttons, scrollbar, stable IDs and keyboard/pointer focus |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
@@ -87,7 +90,9 @@ A new window opens beside the open ones when it fits on the screen, else cascade
 ## Build and verify
 
 ```sh
+fonts/fetch.sh
 cargo test --workspace
+text-native/test-qemu.py
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build -p oscar-desktop-native --features native --bins --target x86_64-unknown-none
 cargo clippy -p oscar-desktop-native --features native --bins --target x86_64-unknown-none -- -D warnings

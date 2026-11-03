@@ -50,12 +50,20 @@ mod runtime {
         sys::exit(code as i64)
     }
 
+    /// Bytes currently allocated from the program heap.
+    pub fn heap_used() -> usize {
+        HEAP.lock().used()
+    }
+
     #[panic_handler]
     fn panic(p: &core::panic::PanicInfo) -> ! {
         sys::log(&alloc::format!("panic: {p}"));
         sys::exit(-1)
     }
 }
+
+#[cfg(feature = "runtime")]
+pub use runtime::heap_used;
 
 /// Names the program's main function: `fn main(bootstrap: Handle) -> i32`.
 #[macro_export]
