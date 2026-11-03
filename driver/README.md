@@ -3,7 +3,7 @@
 `gpud` is the start of a GPU driver that runs as an ordinary process: it owns one FirePro D700 (Tahiti XT, GCN 1)
 through an IOMMU and serves the inference engine. Linux is the development harness; the interfaces are drawn so
 the same driver runs on dross with its platform backend replaced. The engine in
-`engine/` stays the reference implementation, unchanged, running on Linux's amdgpu.
+[trashcan](https://github.com/fairfieldt/trashcan/tree/main/engine) stays the reference implementation, running on Linux's amdgpu.
 
 Status: Linux's Southern Islands code (driver/linux, unmodified) runs in `gpud` on a small compatibility layer
 (driver/shim) and brings the GPU up: memory controller and GART, interrupts, the GFX, two compute and two DMA rings,

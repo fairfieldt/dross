@@ -1,0 +1,11 @@
+# Models and measurement archives stay outside version control.
+*.gguf
+/results/
+.DS_Store
+
+# Rust and generated build outputs.
+/target/
+/driver/target/
+/dross/target/
+/dross/linux/posixtest/target/
+__pycache__/

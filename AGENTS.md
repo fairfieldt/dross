@@ -17,10 +17,9 @@ Code comments cite measurements as `results/...`; those archives are kept outsid
 amdgpu resets the GPU when one job runs or waits longer than 2 s (the `lockup_timeout` default on 7.3), so
 keep each queue submission well under that, and never leave GPU work waiting on a host event without a bound.
 
-# Light barriers in Flash-Next decode
+# Repository layout and handoff
 
-Flash-Next graphs of up to 8 tokens end their dispatches with shader-write -> none barriers (`Device::compute_barrier`
-mode 3). They rely on RADV (Mesa 25.0.7 on GFX6) doing an L2 write-back plus an L1 invalidation for a `SHADER_WRITE`
-source, and on the kernels in `SCALAR_SAFE` (engine/src/vulkan.rs) never reading through scalar loads what an earlier
-dispatch wrote. After any Mesa upgrade, or a change to one of those shaders, audit the compiled ISA for scalar loads
-of buffers written earlier in the graph, and stress-test decode output against full barriers, before measuring.
+`dross/` and `driver/` are separate Cargo workspaces. The inference engine lives
+in `fairfieldt/trashcan`; it is not a local workspace member. See `MIGRATION.md`
+for the source baseline and pending work. Do not delete the original trashcan
+copies while agents are still working there.
