@@ -11,6 +11,12 @@ fuzzing and toolkit work was excluded so those agents can finish in trashcan.
 Measurement archives and build outputs were not imported. Existing `results/...`
 references still identify the original external evidence archives.
 
+## Toolkit handoff
+
+GUI toolkit work moved to this checkout on 2026-11-03 and continues here. The design,
+`dross/desktop/TOOLKIT.md`, and its evidence, `results/dross/text-spike-20261103/`,
+were moved rather than copied, so trashcan has nothing left to bring over for it.
+
 ## Bring over work completed after the split
 
 Commit completed work in trashcan first. Review the changes from the recorded

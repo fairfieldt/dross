@@ -96,7 +96,8 @@ cargo clippy -p oscar-desktop-native --features native --bins --target x86_64-un
 The native build produces `oscar-windowd`, `trash`, `oscar-terminal` and
 `oscar-session` in this workspace's target directory. It does not copy them into
 an ESP. See [DESIGN.md](DESIGN.md) for the protocol, resource model, bootstrap
-contracts, integration boundary and current limits.
+contracts, integration boundary and current limits, and [TOOLKIT.md](TOOLKIT.md) for
+the planned GUI toolkit.
 
 Tests cover malformed/truncated wire data, ownership and input injection,
 presentation atomicity, quotas and stale IDs, dragging/focus/capture, clipping,

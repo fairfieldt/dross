@@ -1,0 +1,557 @@
+# Oscar GUI toolkit design
+
+Status: design agreed 2026-11-03, not yet implemented. It replaces the
+small immediate-mode toolkit in `core/src/ui.rs` and extends the provisional window
+protocol in [DESIGN.md](DESIGN.md). The visual recipe in [README.md](README.md) is
+unchanged.
+
+## Goals
+
+1. Native applications get a standard set of controls that behave consistently.
+2. Any Unicode text displays and edits correctly in every control, from the first
+   release. Text support is not retrofitted.
+3. Applications can be translated, including into right-to-left languages, without
+   changing their code.
+4. Controls work from the keyboard alone, and tests can drive them without pixels.
+5. The toolkit stays `no_std + alloc`, so it runs natively, in Linux-environment
+   programs and on the host, as `oscar-desktop` does today.
+
+Not goals for the baseline: animation, a style language, a markup or designer tool,
+a GPU renderer, translucency, fractional scaling, screen reader support and a
+Japanese or Chinese input method. The design leaves room for each of these.
+
+## Where things stand
+
+| Area | Today | Needed |
+|---|---|---|
+| Fonts | One 16 px Basic Latin bitmap, fixed width, `?` for anything else | Proportional fonts, shaping, fallback, sizes |
+| Text widths | `chars().count() * char_w()` | Measured layout |
+| Controls | Button, scrollbar, row | The set below |
+| Keyboard | One US table in usbd; one `char` per key; no key releases in `Key` | Layouts, dead keys, composition, multi-scalar text |
+| Pointer | Left button only, no wheel | Buttons, wheel, cursor shapes |
+| Windows | Fixed size, 512 Ki pixels in total, no popups | Resize, popups, larger budget |
+| Clipboard | None | UTF-8 text at minimum |
+| Locale | None | Locale preferences, catalogs, formatting |
+
+## Architecture
+
+```text
+application
+  └─ oscar-ui     controls, layout, focus, events, theme, semantics
+       ├─ oscar-text   fonts, shaping, line breaking, bidi, editing, glyph cache
+       ├─ oscar-intl   locale, message catalogs, numbers, dates, plurals, sorting
+       └─ backend      native windowd client / host / headless
+```
+
+The crates live under `dross/desktop/`. `oscar-ui` is a library in the client's
+process, and applications draw their own pixels, as `DESIGN.md` already requires. The
+server gains no widgets. A malformed string or a shaper bug can therefore only take
+down the application that hit it.
+
+### Retained tree and an event loop the application owns
+
+The toolkit keeps a retained tree of controls, and the application pulls events from
+it in a loop. It does not use callbacks.
+
+```rust
+let mut ui = Ui::open(backend, WindowOptions::new(m::save_title()))?;
+
+let form = ui.add(ui.root(), Grid::new(2));
+ui.add(form, Label::new(m::file_name()));
+let name = ui.add(form, TextField::new());
+
+let row = ui.add(ui.root(), Row::new().align(Align::End));
+let cancel = ui.add(row, Button::new(m::cancel()).cancel());
+let save = ui.add(row, Button::new(m::save()).default());
+
+loop {
+    match ui.wait(Deadline::INFINITE)? {
+        Event::Activated(id) if id == save => { store(ui.text(name)); break; }
+        Event::Activated(id) if id == cancel => break,
+        Event::CloseRequested => break,
+        Event::Ready(source) => service_network(source),
+        _ => {}
+    }
+}
+```
+
+Why retained, when the current toolkit is immediate mode:
+
+- A text field holds real state: its buffer, selection, composition, undo history and
+  shaped layout. Measurements below show that shaping should not be repeated each
+  frame.
+- Layout needs to measure before it places. Immediate mode draws as it goes, so it
+  can't align a label to a field that hasn't been measured yet.
+- Damage tracking, keyboard order and test queries all need a tree that exists between
+  frames.
+- It maps directly to the planned C bindings: opaque IDs, flat functions and an event
+  struct.
+
+Why pull events rather than callbacks:
+
+- Application state stays in the application, with no `Rc<RefCell<_>>` or borrow
+  conflicts between callbacks and the tree.
+- It matches how Oscar services already work: drain bounded batches, then wait with a
+  deadline. `DESIGN.md` rules out callbacks into client code at the server boundary,
+  and the toolkit keeps the same shape.
+
+Rejected: a reactive or declarative framework. It needs more machinery, and the
+reasons to accept that machinery (large, rapidly changing web-style UIs) don't apply
+to the baseline. Also rejected: adopting an existing Rust toolkit whole, because each
+one brings its own renderer, platform layer or DSL and we would still need to replace
+its look and its windowing.
+
+Rules:
+
+- `Id<T>` is a typed, generational handle. A stale ID is ignored and getters return
+  `None`. It never panics.
+- All UI work happens on one thread. Other threads get a `Waker`, and
+  `Event::Woken` wakes the loop. `oscar-chat-gui` already works this way through
+  `notify_signal`.
+- `ui.watch(&channel)` adds an application channel to the wait, reported as
+  `Event::Ready`.
+- Widgets are `Box<dyn Widget>` inside the process. Applications can add their own,
+  which is how the terminal and chat transcript stay custom.
+
+```rust
+trait Widget {
+    fn measure(&mut self, cx: &mut MeasureCx, proposal: Proposal) -> Size;
+    fn arrange(&mut self, cx: &mut ArrangeCx, bounds: Rect);
+    fn paint(&self, cx: &mut PaintCx);
+    fn event(&mut self, cx: &mut EventCx, event: &InputEvent) -> Handled;
+    fn semantics(&self, cx: &mut SemanticsCx);
+}
+```
+
+### Frame cycle
+
+1. Drain a bounded batch of window and application events, and route input.
+2. Re-measure dirty subtrees. Text widgets reuse their layout unless text or width
+   changed.
+3. Repaint damaged rectangles into the retained surface.
+4. Present once the previous `FrameDone` has arrived. Further changes coalesce, which
+   keeps today's one-frame-in-flight rule.
+5. Wait until the next event or timer. Caret blink and key-repeat-like timers are
+   deadlines on this wait, and an idle window does no work.
+
+### Layout
+
+- Units are logical pixels in integers. The window has an integer `scale` (1 or 2) so
+  a future high-density mode needs no API change. Vector text scales directly, and
+  bitmaps supply 1x and 2x masks.
+- A parent proposes a size, the child returns one, and the parent places it. The
+  containers are `Row`, `Column`, `Grid`, `Scroll`, `Split`, `Tabs` and `Group`.
+- Directions are `Start` and `End`, not left and right. The tree mirrors as a whole
+  for right-to-left locales.
+- Rows align on text baselines. Different scripts have very different metrics, so
+  centering boxes doesn't line text up.
+- Controls size to their content. The API has no fixed-width label. Application code
+  sets minimum widths and flex weights, relative to the font size where possible
+  (`.min_em(20)`).
+- Line height comes from a strut covering the fonts for the locale's scripts, so a
+  field doesn't jump when the first Arabic letter appears in it. Text taller than the
+  strut grows the line rather than clipping it.
+
+### Painting
+
+`Painter` gains a clip stack and `mask(rect, a8, color)`, and otherwise stays the same:
+fill, blit, pixel. Controls are bevels, one-pixel lines and masks, so the toolkit needs
+no vector renderer. The same painter already works on the CPU `Canvas` and in Vulkan.
+
+Glyphs use grayscale coverage only, since subpixel order is unknown on the firmware
+display. A bounded LRU glyph cache holds them, keyed on font, glyph, size and hinting.
+
+Damage rectangles start inside the client. Passing them to windowd is added only if an
+end-to-end measurement shows the server's full repaint is the bottleneck.
+
+### Semantics
+
+Every control reports a role, name, value, state and available actions. There is no
+screen reader yet, so the first consumer is the test suite:
+
+```rust
+ui.find(Role::Button, "Save").activate();
+assert_eq!(ui.find(Role::TextField, "File name").value(), "report.txt");
+```
+
+This keeps tests independent of pixels and of layout, and means a screen reader can
+later be added without touching controls. AccessKit builds for the native target and
+its schema is the reference for role names, but it isn't a dependency until something
+consumes it.
+
+## Controls
+
+**Baseline.** Each one supports keyboard use, focus display, disabled state, mirroring
+and semantics.
+
+| Control | Notes |
+|---|---|
+| `Label` | Wraps or truncates; optional selection |
+| `Image`, `Icon` | Masks in theme colors; `mirrors` flag for directional icons |
+| `Button` | Default and cancel roles; Enter and Escape in dialogs |
+| `Checkbox` | Includes the mixed state |
+| `RadioGroup` | Arrow keys move within the group |
+| `TextField` | Single line; content type; secret variant |
+| `TextArea` | Multi-line; per-paragraph layout |
+| `NumberField` | Accepts the locale's digits and separators; stores a number, not a string |
+| `Select` | Closed list in a popup; type-ahead uses the collator |
+| `Slider` | Value goes with reading direction |
+| `ProgressBar` | Determinate and indeterminate |
+| `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
+| `List` | Virtualized; single and multiple selection; type-ahead |
+| `Menu`, `MenuBar`, context menu | Popups; shortcuts displayed per locale |
+| `Tabs`, `Group`, `Split`, `Separator` | Containers |
+| `Tooltip` | Only for controls whose meaning or text is otherwise hidden |
+| `Dialog`, `Alert` | Modal to their parent window; standard button order |
+
+**Next, after the baseline is proven.** `Table` (sortable, resizable columns), `Tree`,
+`Toolbar`, status bar, file dialog, date and time fields, and an editable `Select`.
+
+The toolkit's own strings (Cut, Copy, Paste, OK, Cancel) come from its own catalog and
+follow the short, plain copy rules. It adds no decoration, status indicators or
+infrastructure labels.
+
+`Theme` changes from color constants to semantic tokens (`control_face`, `text`,
+`focus`, `selection`), with metrics for bevels and spacing. There's one theme for now.
+
+## Text
+
+### Stack
+
+The toolkit won't write its own shaper, bidi or segmentation, because those are the
+parts that take years to get right. It wraps these crates inside `oscar-text`, and
+their types don't appear in `oscar-ui`'s public API.
+
+| Job | Crate |
+|---|---|
+| Layout, line breaking, bidi, caret, selection, composition | Parley 0.12 |
+| Shaping | HarfRust (the maintained HarfBuzz port, used by Parley) |
+| Font files, outlines, hinting | skrifa |
+| Rasterization | swash in the spike; skrifa with zeno is to be evaluated |
+| Segmentation, normalization, properties | ICU4X |
+
+Parley is the least mature piece and is pre-1.0; its style API changed between the
+versions consulted for this work. That's why it stays behind `oscar-text`, pinned by
+lockfile. If it stops working out, the fallback is our own paragraph layout over
+HarfRust and ICU4X, without changing `oscar-ui`.
+
+Two things Parley doesn't provide and `oscar-text` adds: ellipsis truncation and undo.
+
+### Feasibility, measured
+
+A spike ran this stack with fonts from memory only and no system font API. Timings
+were on the Mac Pro's Xeon E5-2697 v2 under Linux, with the native target's soft float
+and the runtime's 16 MiB `linked_list_allocator`. These are two noisy runs, not a
+performance claim, and it hasn't yet run on dross.
+
+| Check | Result |
+|---|---|
+| Arabic joining and alignment, Hebrew with Latin and digits | Correct |
+| Devanagari conjuncts; Thai and CJK fallback | Correct |
+| Thai line breaking | Works with `complex-scripts` |
+| Caret over combining marks, conjuncts, mixed directions | Correct, visual order |
+| Composition, then commit | Correct |
+| Binary size, without / with dictionaries | 1.75 / 4.66 MiB |
+| Short label layout | 26–73 µs |
+| 1720-byte mixed paragraph, full layout / rewrap only | 1.6–3.7 ms / 85–193 µs |
+| Unhinted glyph raster, per cache miss | 7–16 µs |
+| Heap with 100 retained layouts, no glyph cache | 1.2 MiB of 16 MiB |
+
+Consequences:
+
+- **Soft float isn't a blocker.** `x86_64-unknown-none` has no SSE, so all this float
+  code runs in software, at roughly 1.3–3x the hard-float cost for layout, 2–5x for
+  rasterizing and 4–8x for rewrapping. Enabling SSE on that target crashes LLVM. Labels
+  are cheap either way and a glyph cache absorbs raster cost, so native programs stay on
+  the current target. If a real workload proves otherwise, the kernel already saves
+  extended CPU state, so a hard-float native target is possible with a custom target
+  spec and nightly `build-std`.
+- **Cache layouts and lay out by paragraph.** Rewrapping costs about a twentieth of a
+  full layout, and a keystroke in a long document should reshape only its paragraph.
+- **The 16 MiB heap is sufficient** for typical windows. Rust allocation failure aborts
+  the process, so `TextArea` has a size limit that the application can adjust.
+
+### Rules
+
+These apply to `oscar-ui` and to anything built on it. Clippy `disallowed-methods`
+enforces the mechanical ones in toolkit crates (`str::chars`, `str::to_uppercase`,
+`str::to_lowercase`).
+
+**Encoding and offsets**
+
+- Text is UTF-8 `&str`. Lengths and offsets are byte offsets at every API boundary.
+- There are no character counts. A scalar isn't a character, and a character isn't a
+  column. Anything user-perceived uses grapheme clusters from the segmenter.
+- A byte offset passed in is snapped to a grapheme boundary rather than panicking.
+- Length limits are in bytes, and truncation cuts at a grapheme boundary.
+
+**Preservation**
+
+- Stored text isn't normalized. Input stays exactly as typed or pasted. Comparison
+  and search normalize or fold a temporary copy.
+- Data that may not be UTF-8, such as ext4 file names, stays as bytes. A lossy string
+  with U+FFFD is for display only, and actions use the original bytes.
+- Multi-line paste converts CRLF and CR to LF. Single-line paste converts line breaks
+  to spaces.
+
+**Direction**
+
+- Interface text uses the locale's direction. User content uses first-strong detection
+  per paragraph unless the application says otherwise.
+- Arrow keys move visually, and Backspace and Delete work on logical text.
+- Selection in mixed-direction text can produce several rectangles.
+- A value interpolated into a message is always wrapped in FSI…PDI, so an Arabic file
+  name can't reorder the English sentence around it.
+
+**Untrusted text**
+
+- Control characters other than tab and newline display as a visible placeholder.
+- `Text::identifier()`, for file names, user names and similar, also removes explicit
+  bidi formatting characters. Otherwise a file named `photo`, U+202E, `gpj.exe` displays
+  as `photoexe.jpg`. The current title check rejects Cc only, so it lets these through.
+- Secret fields draw one mask per grapheme, skip shaping of the real text, disable
+  composition and refuse copy.
+- Heavily stacked marks and extremely long unbroken runs are clipped to their control
+  and bounded in cost.
+
+**Display**
+
+- A missing glyph displays the font's `.notdef` box, never `?` or nothing.
+- Truncation inserts `…` at a grapheme boundary, positioned for the paragraph
+  direction. Start, middle and end modes exist because file paths need the middle.
+- Line breaking and word selection follow the segmenter, with the dictionaries that
+  Thai, Lao, Khmer and Burmese need.
+- `String::to_uppercase` isn't locale-aware, so case changes go through `oscar-intl`
+  (Turkish `i`), and sorting uses the collator, never byte order.
+
+### Fonts
+
+Fonts are read-only `Memory` objects shared by every client, so one copy serves the
+whole session and nothing is parsed into per-process heap. The session supervisor loads
+them and delegates read handles in the bootstrap (`@file/NAME`), the mechanism that
+already gives native programs read-only files. A later font service could add
+discovery, but the baseline fallback list is fixed data.
+
+| Font | Size |
+|---|---|
+| Noto Sans (Latin, Greek, Cyrillic) | 607 KiB |
+| Noto Sans Arabic | 229 KiB |
+| Noto Sans Devanagari | 238 KiB |
+| Noto Sans Hebrew | 26 KiB |
+| Noto Sans Thai | 37 KiB |
+| Noto Sans CJK SC, measured as a stand-in | 15.7 MiB |
+| Noto Sans CJK JP, for Japanese | to measure |
+| Noto Sans Mono, for the terminal | to measure |
+
+- **Image size.** Development images leave out the CJK font, keeping netboot fast. CJK
+  then renders as `.notdef` boxes with correct layout. Release images include it.
+- **Han unification.** One code point can need different glyphs in Chinese, Japanese
+  and Korean, so the text run's language must reach font selection. Parley takes a
+  per-run locale and passes it to shaping; whether fallback selects the right regional
+  face is to be verified in phase 1. Japanese is the first CJK language, so the JP face
+  ships first. Other regional faces and how to package them haven't been measured.
+- **Fallback** is per script and uses the locale. The list is data, so adding a script
+  means adding a font file.
+- **Color emoji** is deferred. Segmentation handles emoji sequences correctly as single
+  clusters now. Showing them needs a font and a color path, and a monochrome emoji font
+  is the likely first step.
+- **Immutability.** `oscar-text` hands fonts to Parley as `&[u8]`, but
+  `API-DESIGN.md` notes that read-only mappings don't prove nobody else can write. The
+  kernel has no sealing. Until it does, the supervisor must close every writable handle
+  before delegating, and only supervisor-provided fonts are loaded.
+- **Licensing.** Noto is under the SIL OFL and ships with its license alongside the
+  MIT source. The main Rust crates are MIT, Apache-2.0 or Unicode-3.0; the full
+  dependency tree gets a license check in phase 1.
+
+The kernel console and windowd's fallback title text keep the existing bitmap font.
+
+## Internationalization
+
+### Locale
+
+A locale preference is an ordered list of BCP 47 tags, with `-u-` extensions for
+overrides such as 24-hour time or first day of the week. The session passes it to each
+program as a bootstrap value, because there's no ambient environment in the native API.
+The Linux environment maps it to `LANG`. It's fixed for the life of the process, and
+changing it means restarting the application. Live switching needs every string to
+keep its message reference, which the baseline doesn't justify.
+
+Services return error codes and data, never user-visible strings. The client owns the
+wording in its own catalog.
+
+### Messages
+
+Applications never put user-visible strings in code. Each message has a stable ID, and
+English is the source catalog.
+
+```text
+# locale/en.mf2
+save_title = {{Save File}}
+delete_files = .input {$count :number}
+  .match $count
+  one {{Delete {$count} file?}}
+  *   {{Delete {$count} files?}}
+```
+
+```rust
+ui.add(row, Label::new(m::delete_files(count)));
+```
+
+- The syntax is a subset of Unicode MessageFormat 2: variables, `:number`, `:date`,
+  and `.match` over plural and select values. Translators and tools then use a
+  standard format.
+- `msgc`, a host build tool, checks catalogs and compiles each one into a flat binary
+  table. It also generates the typed `m::` module from English.
+- A build fails if a translation has a syntax error or uses variables the source
+  message doesn't declare. A missing translation falls back through the locale chain
+  to English, and the toolchain reports coverage.
+- English is embedded in the binary so that a message is always available. Other
+  catalogs are read-only `Memory`, like fonts.
+- The runtime is small and `no_std`: table lookup, plural and select, FSI…PDI around
+  each placeholder.
+
+Rejected: Fluent. It's a good design and its isolation behavior is the model here, but
+`fluent-bundle` doesn't build for the native target because its dependencies need
+`std`. Also rejected: gettext's source-string keys, since identical English in two
+contexts often needs two translations, and the English text couldn't change without
+invalidating them.
+
+### Formatting and data
+
+ICU4X supplies locale parsing and fallback, plurals, numbers, dates, collation and case
+mapping. Sizes with all locales' compiled data on the native target:
+
+| Feature | Size |
+|---|---|
+| Plurals, numbers and case mapping, each | about 0.05 MiB |
+| Collator | 1.15 MiB |
+| Dates, one format set | 0.82 MiB |
+| Plurals, numbers, case mapping, collator, one date set | 1.97 MiB |
+
+Each program pays only for what it calls. With text, a full-featured program is about
+7 MiB before the toolkit's own code. The `complex-scripts` dictionaries, at 2.9 MiB of that, are the obvious
+data to move into a shared `Memory` object if per-program size becomes a problem.
+
+### Right-to-left
+
+- The window's layout direction comes from the locale, and `Row`, `Grid`, `Tabs`, `Menu`
+  and `Scroll` mirror.
+- Icons mirror only if flagged: arrows yes, a checkmark or a clock no.
+- `Slider` and `ProgressBar` follow reading direction.
+- Windowd needs a per-window flag to mirror the title tab and close box.
+- Custom widgets get `cx.direction()` and logical rectangles.
+
+### Keyboard and input methods
+
+See the protocol section. Dead keys and layouts are baseline, and Arabic is the first
+non-US layout. Real CJK input methods aren't baseline, but the protocol, the text
+controls and a test composer are, so one can be added without changing applications.
+Until then a Japanese interface displays fully, but typing Japanese needs an input method
+that doesn't exist yet.
+
+### Testing without translators
+
+`msgc` generates two pseudo-locales from English:
+
+- `en-XA` adds accents and lengthens each string by 40%, showing hardcoded strings,
+  truncation and tight layouts.
+- `ar-XB` wraps strings in right-to-left marks with mirrored text, showing layout that
+  doesn't mirror.
+
+Every control's golden images are captured in `en`, `en-XA`, `ar-XB` and real samples,
+so this stays tested while few real translations exist.
+
+## Window protocol changes
+
+The toolkit needs a v2 of OSCR. It's a good point to move onto the shared schema and
+the 32-byte framing, as `API-DESIGN.md` plans, and to add the protocol to the
+registry with Rust and C bindings. Each item below is needed by a specific control, and
+the toolkit reaches windowd only through its backend trait, so controls stay
+independent of the transition.
+
+| Change | Needed by | Detail |
+|---|---|---|
+| Resize | `Split`, any real app | Server sends `Configure(size, generation)`; the client presents a surface of that generation. Matches "resize generations" in `API-DESIGN.md` |
+| Popups | `Menu`, `Select`, `Tooltip` | New window kind: no decoration, no size minimum, positioned against an anchor rectangle in the parent. Server flips and clamps it to the screen and replies with the placement. Dismissed on an outside press |
+| Keys | All text input, shortcuts | `Key { usage, logical, state: press/repeat/release, mods }`. Adds Super, Caps Lock, function keys and keypad |
+| Text | All text input | `Text { utf8 }` commits. One key can produce several scalars, or none |
+| Composition | `TextField`, `TextArea` | `Preedit { utf8, cursor, segments }`. Client sends `TextState { enabled, content_type, caret_rect }`. Password and number types are hints to the input method |
+| Pointer | `List`, `Scroll`, context menus | Button mask, wheel deltas, enter and leave. usbd must parse report-protocol HID, since boot protocol has no wheel |
+| Cursor | `TextField`, `Split` | Client sets a named shape: arrow, I-beam, resize |
+| Titles | All windows | See below |
+| Clipboard | Text controls | See below |
+| Scale, direction | Layout, mirroring | `Configure` carries `scale`; `Create` carries a direction flag |
+| Budgets | Large windows | Today's 512 Ki pixel total can't hold one maximized 1600×1200 window (1.92 Mi). Surfaces become `Memory` outside windowd's heap, ideally charged to the client's account |
+| Connections | Launching apps | A session capability creates new connections, through the service directory. Today every client channel is provisioned in `init.conf` |
+
+**Keyboard layouts** belong to a small data-driven layer between seat and windowd: per-layout
+tables by modifier level, and dead-key sequences. usbd reports physical usages only and
+stops holding the US table. Shortcuts match the logical key, then fall back to the
+Latin layer of the same physical key, so Super-C still works on a Russian layout.
+
+**Titles.** Windowd draws decorations, but it shouldn't contain the text stack: it has no
+automatic restart, so a shaper panic there would end the session, and it would add
+several MiB to the most privileged GUI process. Instead the client renders its title
+with the toolkit and sends an A8 mask, along with the UTF-8 string, which the server
+uses for window lists and tests. The server only blits the mask. A client that sends no
+mask, like Doom, gets the bitmap font with `.notdef` boxes for what it doesn't cover.
+The mask could say anything, but so can a title today. The title limit rises from 80
+to 256 bytes, since 80 bytes is only about 26 CJK characters.
+
+**Clipboard.** Windowd holds a current offer. Copy sends the content as `Memory`, and
+paste requires a recent input serial from the focused window, so a background program
+can't read the clipboard. UTF-8 text is the baseline, and each offer names its type so
+others can follow.
+
+## Primary shortcut modifier
+
+Super (the Command key on Apple keyboards, the same HID usage as the Windows key) is
+the primary modifier: Super-C, Super-V, Super-S. This follows NeXTSTEP and classic Mac
+OS. It leaves Ctrl for the terminal, which must pass Ctrl-C through, and Alt for layouts
+that use it as a level modifier. It also means one shortcut set works in the terminal
+and everywhere else. Text controls also accept Ctrl-C, Ctrl-V, Ctrl-X, Ctrl-A and
+Ctrl-Z, because this is what PC keyboards teach, except where the widget is a terminal.
+
+## Testing
+
+| Layer | Method |
+|---|---|
+| Logic | Headless backend with a fixed clock and fonts, driving controls through semantics |
+| Rendering | Golden images on the host, per control, state, scale and locale, compared by hash and with a diff on failure |
+| Text corpus | Scripts above plus Unicode's own samples: bidi, combining, ZWJ, stacked marks, long runs |
+| Robustness | Fuzz the editor and layout with random scalars and edits: no panic, offsets valid, cost bounded. Add to `stability/run.py` next to the planned terminal fuzzing |
+| Protocol | Malformed v2 packets, Rust-to-C and C-to-Rust exchanges, per `API-DESIGN.md` |
+| Hardware | Same golden corpus in QEMU and on a Mac Pro; keystroke-to-present latency and sustained CPU use, recorded with source and clocks per `gpu/HARDWARE.md` |
+
+Performance options need an end-to-end measurement before they're kept, as for the rest
+of the project.
+
+## Plan
+
+Each phase ends in something usable and removes what it replaces.
+
+| Phase | Deliverable | Done when |
+|---|---|---|
+| 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; decide swash or skrifa with zeno | Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above repeated on dross |
+| 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; `Label`, `Button`, `Row`, `Column`, `Scroll` | `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; `chars().count()` gone from it |
+| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; `TextField`, `TextArea` with undo | Editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
+| 4. Windows | Resize, popups, cursors, budgets, title masks, connections | `Menu`, `Select`, `Split` and a resizable window work on hardware |
+| 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | All controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
+| 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | One demo application using every control, driven by tests on hardware |
+
+From phase 2 on, toolkit and ported applications take strings only through the catalog
+mechanism, even before translations exist. Phase 5 adds formats and locales, not a
+sweep through every label.
+
+The terminal's grid is separate from this layout. It needs East Asian width, combining
+marks in cells and a monospace font, and it gets those through `oscar-text` as its own
+follow-up. It isn't part of the baseline.
+
+## Open questions
+
+1. **Hinting at 1x.** On the 1600×1200 firmware display, small text is where this
+   toolkit's quality shows. Hinted with rounded positions and unhinted with quarter-pixel
+   positions should be compared on the real display in phase 1. The spike rendered only
+   unhinted text at 18 px.
+2. **Sealed memory.** Whether to add a kernel seal for font and catalog `Memory`, or rely
+   on the supervisor closing writable handles for now.
