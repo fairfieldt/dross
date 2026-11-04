@@ -14,6 +14,7 @@ mod proto;
 mod serve;
 mod si;
 mod vangogh;
+mod dcn;
 #[cfg(target_os = "linux")]
 mod soc15;
 mod retirement;

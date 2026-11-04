@@ -28,6 +28,14 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, discovery: Option<&[u8]>)
         }
         #[cfg(not(target_os = "linux"))]
         { let _ = ip; anyhow::bail!("NBIO hardware probe requires the Linux ABI"); }
+        #[cfg(target_os = "linux")]
+        { let display = discovery.ips.iter().find(|ip| ip.hw_id == 271 && ip.die == 0 && ip.instance == 0)
+            .ok_or_else(|| anyhow::anyhow!("discovery has no primary display block"))?;
+        for s in crate::dcn::read(&regs, display)? {
+            writeln!(out, "DCN HUBP{} blank {} {}x{} pitch field {} format {} rotation {} mirror {} swizzle {} dcc {}",
+                s.pipe, s.blank, s.width, s.height, s.pitch_field, s.format, s.rotation, s.mirror, s.swizzle, s.compressed)?;
+            writeln!(out, "  surface {:#x}, in use {:#x}, flip {:#x}, VMID {}", s.address, s.in_use, s.flip, s.vmid)?;
+        } }
     }
     writeln!(out, "Van Gogh engine initialization is pending")?;
     Ok((mib == 0 || mib == u32::MAX) as u32)

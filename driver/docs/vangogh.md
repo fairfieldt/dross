@@ -87,6 +87,27 @@ regressions also passed. The cache/import hashes are in
 engine lifecycle remain separate work; the current probe uses captured data.
 No Van Gogh engine, ring or GPU composition has passed yet.
 
+## Current-mode display intake
+
+`gpud probe --read-only --discovery FILE` also reads the four DCN 3.0.1 HUBP
+surfaces through the captured DMU segment bases. Register/field definitions
+come from `dcn_3_0_1_offset.h` / `dcn_3_0_1_sh_mask.h`; pitch programming,
+rotation, surface-address ordering and in-use reads follow Linux's DCN20/30
+HUBP code. The reader validates version/instance and each BAR offset, performs
+bounded high/low/high address reads, and never writes display registers.
+
+Boot 22 found HUBP0 with an 800×1280 viewport, format 8 (32-bit ARGB), rotation
+0, no mirroring, linear swizzle, no DCC, and VMID 0. The primary and in-use
+addresses both read `0xf400000000`; other HUBPs had zero-sized viewports.
+The raw PITCH field is 832, matching the GOP stride. The first diagnostic
+added one based on Linux's pitch-minus-one programmer and printed 833; the
+reader now retains the raw field explicitly. Its readback/programming bias
+needs resolution before changing pitch. Current-mode handoff can preserve
+the exact register value. No display acquire, flip or restoration is accepted
+yet. Host checks use the actual DMU bases and cover decode, unchanged register
+memory and out-of-range rejection. Images/source/camera evidence are in
+`results/deck-20261103/boot22`.
+
 The previously captured Deck VFCT does pass the existing VBIOS parser: exact
 `0000:04:00.0`/`1002:163f` selection returns a 45,056-byte ATOM image, header
 `0x18c`, part `113-AMDAerithJ-005`. This is an offline check of the actual
