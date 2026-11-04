@@ -197,7 +197,7 @@ from boot) and sends each line as a UDP datagram to the netconsole port, and `dr
 another machine prints them. `init.conf` starts it before anything else: `start ethd netlog 0000:0c:00.0 --ip
 ADDR --to RECEIVER --to-mac MAC` (macOS drops broadcasts from 0.0.0.0, so give real addresses). On hardware a
 panic, a fatal kernel fault or init.conf's `reboot` resets the machine after 1 s (the FADT reset register), a
-Linux program's `reboot(2)` (BusyBox `reboot -f`, e.g. over SSH) after 300 ms, and dross clears the chipset's
+Linux program's `reboot(2)` or `kill(1, SIGTERM)` (BusyBox `reboot`, e.g. over SSH) after 300 ms, each unmounting the disks first, and dross clears the chipset's
 "stay off after power loss" bit, so a machine on a switched outlet can always be power-cycled.
 
 What init runs comes from `init.conf`: `start PROG ARGS` (a Linux program) and `native PROG ARGS` (a dross

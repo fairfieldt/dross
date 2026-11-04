@@ -16,6 +16,7 @@ BAD = ['Fix?', 'Clear?', 'Salvage?', 'count wrong', 'bitmap differences', 'has z
 MAGIC = 0x31574353
 ROT = [bytes((base + i) & 255 for i in range(4096)) for base in range(256)]
 SECTOR_FILE = 64 << 10
+LOG_LAG = 400
 
 
 def expected(off, n, seed):
@@ -175,14 +176,19 @@ def subset(rng, pending, mode):
     return [w for w in pending if rng.random() < keep]
 
 
-def sample_log(log_path, base, model, work, rng, samples, report):
+def sample_log(log_path, base, model, work, rng, samples, report, tail=0):
     """Rebuilds the disk along a run's log and checks random moments with random unflushed subsets."""
     records = 0
     for _ in nbddisk.read_log(log_path):
         records += 1
     if not records:
         return 0
-    points = sorted(rng.randrange(records) for _ in range(samples))
+    points = sorted(rng.randrange(max(0, records - tail) if tail and i % 2 else 0, records) for i in range(samples))
+    # A guest's line reaches this log later than the writes after it, so a rename may be on disk before its intent shows.
+    intents = []
+    for i, (kind, _, data) in enumerate(nbddisk.read_log(log_path)):
+        if kind == nbddisk.LOG_LINE and b'CW intent' in data:
+            intents.append((i, data.decode(errors='replace')))
     live = work / 'sample-live.img'
     clone(base, live)
     fd = os.open(live, os.O_RDWR)
@@ -210,7 +216,11 @@ def sample_log(log_path, base, model, work, rng, samples, report):
                 os.close(sfd)
                 unreplayed = work / 'sample-unreplayed.img'
                 clone(state, unreplayed)
-                bad, _ = check_image(state, m, work)
+                ahead = m.copy()
+                for at, line in intents:
+                    if i < at <= i + LOG_LAG:
+                        ahead.line(line)
+                bad, _ = check_image(state, ahead, work)
                 checked += 1
                 if bad:
                     keep = report(f'sample at record {i}/{records} mode {mode}, {len(pending)} writes unflushed', bad)
@@ -320,10 +330,19 @@ class Worker:
         while not synced.is_set() and time.time() < deadline and not problems and qemu.poll() is None:
             time.sleep(0.05)
         booted = synced.is_set()
-        if booted:
+        if booted and self.args.clean_ops:
+            try:
+                code = qemu.wait(timeout=self.args.boot_timeout)
+            except subprocess.TimeoutExpired:
+                problems.append('no reboot within the timeout')
+            else:
+                if code != 33:
+                    problems.append(f'QEMU exit {code}: ' + ''.join(tail[-8:]))
+        elif booted:
             time.sleep(self.rng.uniform(0.05, self.args.max_run))
         else:
             problems.append('no sync within the boot timeout: ' + ''.join(tail[-10:]))
+        clean = self.args.clean_ops and qemu.poll() is not None
         qemu.kill()
         qemu.wait()
         thread.join(timeout=5)
@@ -331,6 +350,8 @@ class Worker:
         log.close()
         live_model, run_model = state['live'], state['run']
         mode = self.rng.choice(['none', 'all', 'random', 'random', 'prefix'])
+        if clean:
+            mode = 'none'
         pending = len(disk.pending)
         disk.crash(lambda p: subset(self.rng, p, mode))
         stats = (disk.writes, disk.flushes, disk.written)
@@ -350,6 +371,23 @@ class Worker:
                 shutil.copy(console, str(keep) + '.console')
                 return False
             recovered_copy.unlink()
+        if clean:
+            # A clean reboot leaves nothing to replay, with nothing unflushed.
+            header = subprocess.run([sbin / 'dumpe2fs', '-h', str(self.image)], capture_output=True, text=True).stdout
+            problem = None
+            if pending:
+                problem = f'{pending} writes unflushed at the end'
+            elif 'needs_recovery' in header or 'Filesystem state:         clean' not in header:
+                problem = 'not marked clean:\n' + header[:600]
+            else:
+                r = subprocess.run([sbin / 'e2fsck', '-fn', str(self.image)], capture_output=True, text=True)
+                if r.returncode and not (r.returncode == 4 and 'Optimize? no' in r.stdout):
+                    problem = r.stdout
+            if problem:
+                keep = self.report('after a clean reboot', [problem])
+                shutil.copy(self.image, keep)
+                shutil.copy(console, str(keep) + '.console')
+                return False
         # Linux's view of what the crash left, on a copy.
         copy = self.work / 'copy.img'
         clone(self.image, copy)
@@ -361,7 +399,7 @@ class Worker:
             return False
         copy.unlink()
         if self.args.samples:
-            self.samples += sample_log(log_path, base, run_model, self.work, self.rng, self.args.samples, self.report)
+            self.samples += sample_log(log_path, base, run_model, self.work, self.rng, self.args.samples, self.report, 60 if self.args.clean_ops else 0)
         base.unlink()
         for name in live_model.allowed:
             model.allowed[name] = live_model.allowed[name]
@@ -393,7 +431,7 @@ class Worker:
         shutil.rmtree(self.work, ignore_errors=True)
 
 
-def build_esp(out, mmap, root):
+def build_esp(out, mmap, root, ops=0):
     """Only what a crash boot needs: the kernel, init, the disk's drivers and the workload."""
     target = dross / 'target'
     subprocess.run(['zig', 'cc', '-target', 'x86_64-linux-musl', '-static', '-O2', str(here / 'crash-workload.c'), '-o', str(target / 'linux/crash-workload')], check=True)
@@ -404,12 +442,14 @@ channel rootup
 native usbd @disk=block
 native fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=$boot-epoch
 root rootfs rootup 60000
-check crash-workload 0 /w {'mmap' if mmap else ''}
+check crash-workload 0 /w {'mmap' if mmap else ''} {f'ops={ops}' if ops else ''}
+{'reboot' if ops else ''}
 ''' if root else f'''channel disk
 mount root /disk
 native usbd @disk=block
 native fsd @disk=block @root=service %writable=1 %epoch=$boot-epoch
-check crash-workload 0 /disk/w {'mmap' if mmap else ''}
+check crash-workload 0 /disk/w {'mmap' if mmap else ''} {f'ops={ops}' if ops else ''}
+{'reboot' if ops else ''}
 ''')
     env = dict(os.environ, KERNEL_FEATURES='unix', PROFILE='release', INIT_CONF=str(conf))
     subprocess.run([dross / 'build.sh'], cwd=dross, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -448,6 +488,7 @@ def main():
     ap.add_argument('--linux-journal', action='store_true', help='a journal as a Linux mount leaves it')
     ap.add_argument('--tune', default=None, help='for tune2fs -O, after mkfs')
     ap.add_argument('--new-uuid', action='store_true', help='change the UUID after mkfs (with metadata_csum_seed)')
+    ap.add_argument('--clean-ops', type=int, default=0, help='instead of a kill, run this many operations and reboot cleanly; samples crash points during the unmount')
     ap.add_argument('--scratch', default=None)
     ap.add_argument('--seed', type=int, default=None)
     args = ap.parse_args()
@@ -455,7 +496,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     seed = args.seed if args.seed is not None else random.randrange(1 << 32)
     print('seed', seed, flush=True)
-    esp = build_esp(out, args.mmap, args.root)
+    esp = build_esp(out, args.mmap, args.root, args.clean_ops)
     t0 = time.time()
     workers = [Worker(i, args, esp, firmware(), out, seed + i) for i in range(args.workers)]
     threads = [threading.Thread(target=w.run, daemon=True) for w in workers]

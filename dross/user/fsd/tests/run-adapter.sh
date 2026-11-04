@@ -103,8 +103,25 @@ assert 'checksum failed' not in r.stdout.lower(), 'see seed-checksums.log'
 assert before==hashlib.sha256(image.read_bytes()).digest(), 'read-only mount wrote image'
 print('stored seed: indexed directory, external unwritten extents, no checksum warnings, image unchanged')
 PYCHECK
-"$d/adapter-test" "$d/seed.img" reject
 "$fsck" -fn "$d/seed.img"
+# A journal's replay is Linux's or fsd's, but orphan-file entries are only Linux's: pending ones must be refused.
+cp "$d/seed.img" "$d/orphan-present.img"
+python3 - "$d/orphan-present.img" <<'PYORPHAN'
+import struct,sys
+def crc32c(data):
+    c=0xffffffff
+    for b in data:
+        c^=b
+        for _ in range(8):c=(c>>1)^(0x82f63b78 if c&1 else 0)
+    return c
+with open(sys.argv[1],'r+b') as f:
+    f.seek(1024);s=bytearray(f.read(1024))
+    flags=struct.unpack_from('<I',s,100)[0]
+    struct.pack_into('<I',s,100,flags|0x10000)
+    struct.pack_into('<I',s,1020,crc32c(bytes(s[:1020])))
+    f.seek(1024);f.write(s)
+PYORPHAN
+"$d/adapter-test" "$d/orphan-present.img" reject
 
 python3 - "$d" <<'PYCORRUPT'
 from pathlib import Path

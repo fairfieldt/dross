@@ -113,4 +113,8 @@ else
     sync
 fi
 [ "$failed" = 0 ] && say passed
-exit $failed
+[ "$failed" = 0 ] || exit 1
+# Ending the boot unmounts the disk: `reboot` here, `reboot -f` after the second boot, each checked from outside.
+if [ "$1" = write ]; then reboot; else reboot -f; fi
+sleep 30
+exit 1

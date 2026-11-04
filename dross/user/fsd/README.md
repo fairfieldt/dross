@@ -157,6 +157,10 @@ After an I/O failure, remount and recovery are required. An error may follow a
 partially completed write; recovery is not a promise of application-level atomicity.
 A device must truthfully implement SYNCHRONIZE CACHE for those guarantees to hold.
 
+A planned reboot (`reboot`, `reboot -f`, init.conf's `reboot`) asks each mount to finish: UNMOUNT writes back mappings,
+drains, stops the journal and marks the disk clean, then fsd exits, and nothing needs replaying at the next mount. The
+kernel waits 20 s at most and resets anyway; a disk left unfinished is what a power cut leaves, and just as safe.
+
 ## Block channel
 
 One client uses a shared 1 MiB DMA window. Requests are serialized; it must not
@@ -207,6 +211,8 @@ A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 | OPEN (14) | `u32 flags, path`, one transferred channel endpoint | none; endpoint becomes an open-inode service |
 | STAT (15) | path | inode information |
 | LINK (16) | `u32 old_len, old, new` | none |
+| STATFS (18) | none | `u64 blocks, free_blocks, inodes, free_inodes, block_size` |
+| UNMOUNT (19) | none | none, once the disk is clean; the server then exits |
 
 LIST entries are `u32 mode, uid, gid, u64 size, mtime_ns, inode,
 u16 name_len, target_len`, followed by name and symlink target.

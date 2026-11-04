@@ -40,6 +40,8 @@ that revision. Local changes are recorded in `patches/`:
 - `0010-journal-checksum-byte-order.patch` writes the commit checksum and hashes the
   sequence number big-endian, as JBD2 specifies. Linux turns on checksummed journals at
   mount, and refused to replay what lwext4 wrote to one, leaving a crash half applied.
+- `0011-clear-recovery-flag-after-the-journal.patch` resets the journal before clearing
+  needs_recovery at unmount, for the same reason as in recovery.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

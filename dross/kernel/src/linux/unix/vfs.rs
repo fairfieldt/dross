@@ -334,6 +334,18 @@ pub fn special(mode: u32, data: Vec<u8>, uid: u32, gid: u32) -> Arc<Node> {
     let now = clock_ns(0);
     new_node(&mut tree, Attr { mode, uid, gid, atime: now, mtime: now, ctime: now }, data, None)
 }
+/// The machine is about to reset: every disk finishes and is marked clean, so nothing needs replaying at the next boot.
+/// Mounts under others go first. A disk that doesn't answer in time stays as it is, which is what a power cut leaves.
+pub fn unmount_all() {
+    let mounts: Vec<_> = core::mem::take(&mut *MOUNTS.lock());
+    let deadline = time::tsc_at_ns(time::now_ns().saturating_add(20_000_000_000));
+    for (path, mount) in mounts.into_iter().rev() {
+        match mount.unmount(deadline) {
+            Ok(()) => crate::println!("vfs: {path} unmounted"),
+            Err(e) => crate::println!("vfs: {path}: not unmounted: {e}"),
+        }
+    }
+}
 /// /proc/mounts.
 pub fn mounts_text() -> String {
     let mut out = String::new();

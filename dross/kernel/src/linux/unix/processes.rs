@@ -385,6 +385,15 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             } else {
                 track(p);
                 let target = a[0] as i32;
+                // PID 1 is init, which isn't a Linux program here: as with BusyBox's, SIGTERM asks it to reboot.
+                if n == 62 && target == 1 {
+                    if state(p).credentials.lock().uid[1] != 0 { return Err(1); }
+                    if sig == 15 {
+                        vfs::unmount_all();
+                        crate::qemu::reset(&alloc::format!("reboot by {}", p.name), true, 300);
+                    }
+                    return Ok(0);
+                }
                 let targets: Vec<_> = PROCESSES
                     .lock()
                     .values()

@@ -1,0 +1,41 @@
+diff --git a/src/ext4_journal.c b/src/ext4_journal.c
+index 84682f8..6ab5f93 100644
+--- a/src/ext4_journal.c
++++ b/src/ext4_journal.c
+@@ -1463,6 +1463,17 @@ int jbd_journal_stop(struct jbd_journal *journal)
+ 			 DBG_WARN "There are still block records "
+ 			 	  "in this journal session!\n");
+ 
++	/* The journal first, as in recovery: the flag clear with records still
++	 * in the journal would make other implementations doubt them. */
++	journal->start = 0;
++	/* Preserve the next transaction generation across clean mounts. Resetting
++	 * this to zero lets recovery accept stale records from a prior session. */
++	journal->trans_id = journal->alloc_trans_id;
++	jbd_journal_write_sb(journal);
++	r = jbd_write_sb(journal->jbd_fs);
++	if (r != EOK)
++		return r;
++
+ 	features_incompatible =
+ 		ext4_get32(&jbd_fs->inode_ref.fs->sb,
+ 			   features_incompatible);
+@@ -1470,17 +1481,8 @@ int jbd_journal_stop(struct jbd_journal *journal)
+ 	ext4_set32(&jbd_fs->inode_ref.fs->sb,
+ 			features_incompatible,
+ 			features_incompatible);
+-	r = ext4_sb_write(jbd_fs->bdev,
++	return ext4_sb_write(jbd_fs->bdev,
+ 			&jbd_fs->inode_ref.fs->sb);
+-	if (r != EOK)
+-		return r;
+-
+-	journal->start = 0;
+-	/* Preserve the next transaction generation across clean mounts. Resetting
+-	 * this to zero lets recovery accept stale records from a prior session. */
+-	journal->trans_id = journal->alloc_trans_id;
+-	jbd_journal_write_sb(journal);
+-	return jbd_write_sb(journal->jbd_fs);
+ }
+ 
+ /**@brief  Allocate a block in the journal.
