@@ -69,7 +69,6 @@ const ENTRIES: &[Entry] = &[
 struct Desktop<'a> {
     b: &'a Bootstrap,
     windowd: Handle,
-    fonts: Vec<Handle>,
     font_bytes: Vec<&'static [u8]>,
     tags: Vec<String>,
     available: Vec<&'static Entry>,
@@ -208,11 +207,9 @@ fn main(bootstrap: Handle) -> i32 {
     let windowd = b.handle("windowd").expect("window server channel");
     let notify = sys::notify_create().expect("notification");
     sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
-    let mut fonts = vec![];
     let mut font_bytes = vec![];
     for (name, handle) in &b.handles {
         if name.starts_with("file/") {
-            fonts.push(*handle);
             font_bytes.push(map_font(*handle).expect("font"));
         }
     }
@@ -224,21 +221,19 @@ fn main(bootstrap: Handle) -> i32 {
     let mut desktop = Desktop {
         b: &b,
         windowd,
-        fonts,
         font_bytes,
         tags,
         available,
         running: Vec::new(),
     };
-    let _ = &desktop.fonts;
     println!("launcher: {} programs", desktop.available.len());
-    if let Some(entry) = b
+    let first = b
         .value("start")
-        .and_then(|c| ENTRIES.iter().find(|e| e.command == c))
+        .and_then(|c| ENTRIES.iter().find(|e| e.command == c));
+    if let Some(entry) = first
+        && let Err(error) = desktop.start(entry)
     {
-        if let Err(error) = desktop.start(entry) {
-            println!("launcher: {} didn't start: {error:?}", entry.command);
-        }
+        println!("launcher: {} didn't start: {error:?}", entry.command);
     }
     loop {
         match sys::notify_wait(notify, sys::after_ms(1000)) {
