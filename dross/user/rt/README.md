@@ -76,6 +76,26 @@ A timeout ends the wait; it does not cancel work already sent. `Timer::arm` uses
 the same deadline type. Event queue subscriptions own their registration, cancel
 it on drop and expose explicit rearm after dequeue. Their queue must outlive them.
 
+## Threads and synchronization
+
+`thread::spawn_with` starts a thread with an `Options { cpu, stack_bytes }`. The
+default lets the kernel choose the CPU with the fewest threads, and a thread stays
+on its CPU. `thread::sleep` and `sleep_until` wait without a handle.
+
+`sync::Mutex`, `Condvar` and `channel` block by parking in the kernel, so they work
+in native and Linux programs. A `Condvar` wait can end with no change. `channel` is
+unbounded, with many senders and one receiver; `send` returns the value if the
+receiver is gone or there is no memory to queue it. `Lock` still spins with a yield,
+for short critical sections.
+
+## Program heap
+
+The runtime's heap adds 16 MiB arenas as it needs them and keeps them. A block of
+1 MiB or more is a memory object of its own, returned to the kernel when freed.
+The limit is the program's memory account, not a heap size. When the account is
+exhausted an allocation fails: `try_reserve` reports it, and an infallible
+allocation ends the program.
+
 ## Process launch
 
 `launch::spawn` takes a borrowed executable image, process name, owned bootstrap

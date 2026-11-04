@@ -24,6 +24,7 @@ use dross_abi::vm;
 use spin::Mutex;
 
 use crate::interrupts::Frame;
+use crate::park::ParkError;
 use crate::process::Process;
 use crate::sched::{self, Thread, WaitCell, WaitError};
 use crate::{cpu, time};
@@ -252,135 +253,22 @@ fn clock_ns(clock: u64) -> u64 {
     }
 }
 
-/// One futex: its waiters in arrival order, each with a ticket, and the tickets woken but not yet back.
-struct Futex {
-    waiters: alloc::collections::VecDeque<(u64, Arc<Thread>)>,
-    woken: Vec<u64>,
-    next: u64,
-}
-
-type FutexKey = (usize, u64);
-static FUTEXES: Mutex<alloc::collections::BTreeMap<FutexKey, Arc<Mutex<Futex>>>> = Mutex::new(alloc::collections::BTreeMap::new());
-
-/// A caller keeps the backing alive, preventing physical page reuse while a futex is
-/// active. Lookup and removal share the registry lock, so an entry cannot split
-/// into two cells while another caller is preparing to wait or wake.
-struct FutexRef {
-    key: FutexKey,
-    cell: Option<Arc<Mutex<Futex>>>,
-    _memory: Arc<crate::memory::Memory>,
-}
-impl FutexRef {
-    fn lock(&self) -> spin::MutexGuard<'_, Futex> { self.cell.as_ref().unwrap().lock() }
-}
-impl Drop for FutexRef {
-    fn drop(&mut self) {
-        let mut registry = FUTEXES.lock();
-        // Registry + this caller only. All sleepers and pending wake recipients
-        // hold a FutexRef until they remove their ticket and finish the call.
-        let cell = self.cell.take().unwrap();
-        if Arc::strong_count(&cell) == 2 {
-            registry.remove(&self.key);
-        }
-        // Release our reference before another exiting caller tests the count.
-        drop(cell);
+fn park_errno(e: ParkError) -> Errno {
+    match e {
+        ParkError::Changed => EAGAIN,
+        ParkError::TimedOut => ETIMEDOUT,
+        ParkError::Killed => EINTR,
+        ParkError::Fault => EFAULT,
+        ParkError::NoMemory => ENOMEM,
     }
 }
-fn futex_for_memory(mem: Arc<crate::memory::Memory>, off: u64) -> FutexRef {
-    let key = (mem.page_phys((off / 4096) as usize) as usize, off % 4096);
-    let cell = FUTEXES.lock().entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(Futex { waiters: Default::default(), woken: Vec::new(), next: 0 })))
-        .clone();
-    FutexRef { key, cell: Some(cell), _memory: mem }
-}
 
-/// Physical backing identity survives mapping splits and aliases. The lease
-/// keeps that page resident until all pending wait/wake operations finish.
-fn futex_of(p: &Process, addr: u64) -> Result<FutexRef, Errno> {
-    let (mem, off) = p.aspace.lookup(addr).ok_or(EFAULT)?;
-    let page = off & !4095;
-    let held = mem.slice(page, 4096).map_err(|_| ENOMEM)?;
-    Ok(match held {
-        Some(view) => futex_for_memory(Arc::new(view), off % 4096),
-        None => futex_for_memory(mem, off),
-    })
-}
-
-#[cfg(feature = "audit-test")]
-pub fn audit_futex() {
-    let baseline = FUTEXES.lock().len();
-    let memory = Arc::new(crate::memory::Memory::anonymous(4096, false, false).unwrap());
-    let first = futex_for_memory(memory.clone(), 0);
-    let second = futex_for_memory(memory.clone(), 0);
-    assert!(Arc::ptr_eq(first.cell.as_ref().unwrap(), second.cell.as_ref().unwrap()));
-    drop(first);
-    let third = futex_for_memory(memory.clone(), 0);
-    assert!(Arc::ptr_eq(second.cell.as_ref().unwrap(), third.cell.as_ref().unwrap()));
-    drop(second);
-    drop(third);
-    assert_eq!(FUTEXES.lock().len(), baseline);
-    for off in (0..4096).step_by(4) { drop(futex_for_memory(memory.clone(), off)); }
-    assert_eq!(FUTEXES.lock().len(), baseline);
-    let weak = Arc::downgrade(&memory);
-    let held = futex_for_memory(memory, 0);
-    assert!(weak.upgrade().is_some());
-    drop(held);
-    assert!(weak.upgrade().is_none());
-    let memory = Arc::new(crate::memory::Memory::anonymous_paged(8192).unwrap());
-    let view = Arc::new(memory.slice(4096, 4096).unwrap().unwrap());
-    let original = futex_for_memory(memory, 4100);
-    let sliced = futex_for_memory(view, 4);
-    assert!(Arc::ptr_eq(original.cell.as_ref().unwrap(), sliced.cell.as_ref().unwrap()));
-    drop(original); drop(sliced);
-    assert_eq!(FUTEXES.lock().len(), baseline);
-    crate::println!("futex: registry lifetime tests passed");
-}
-
-/// Wakes up to `n` waiters, oldest first. Returns how many.
 fn futex_wake(p: &Process, addr: u64, n: u64) -> Result<u64, Errno> {
-    let fx = futex_of(p, addr)?;
-    let mut g = fx.lock();
-    let k = (n as usize).min(g.waiters.len());
-    for _ in 0..k {
-        let (ticket, t) = g.waiters.pop_front().unwrap();
-        g.woken.push(ticket);
-        sched::wake(&t);
-    }
-    Ok(k as u64)
+    crate::park::wake(p, addr, n).map_err(park_errno)
 }
 
-/// FUTEX_WAIT: sleeps while `*addr == val`, until a wake, the deadline (TSC) or a kill.
 fn futex_wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64) -> R {
-    let fx = futex_of(p, addr)?;
-    let me = sched::current();
-    let ticket = {
-        let mut g = fx.lock();
-        // Checked under the futex's lock, which wakers take too: a wake after the store this compares against
-        // finds the waiter queued.
-        if read_u32(p, addr)? != val {
-            return Err(EAGAIN);
-        }
-        let t = g.next;
-        g.next += 1;
-        g.waiters.push_back((t, me.clone()));
-        sched::prepare_block(&me, deadline_tsc);
-        t
-    };
-    loop {
-        sched::schedule();
-        let mut g = fx.lock();
-        if let Some(i) = g.woken.iter().position(|&t| t == ticket) {
-            g.woken.swap_remove(i);
-            return Ok(0);
-        }
-        let timed_out = cpu::rdtsc() >= deadline_tsc;
-        if timed_out || me.killed() {
-            g.waiters.retain(|(t, _)| *t != ticket);
-            return Err(if timed_out { ETIMEDOUT } else { EINTR });
-        }
-        // Woken for something else (a timer of an earlier wait): wait again.
-        sched::prepare_block(&me, deadline_tsc);
-    }
+    crate::park::wait(p, addr, val, deadline_tsc).map(|_| 0).map_err(park_errno)
 }
 
 /// Clear-tid, then defer exit until syscall locals have released their references.

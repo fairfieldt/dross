@@ -8,6 +8,8 @@ object-wait subscriptions and deadlines, and [Memory ownership and allocation](M
 for reclamation and allocation budgets.
 See [Oscar application API design](API-DESIGN.md) for the proposed public SDK and
 service contracts, including process launch and service discovery.
+See [Native application stack plan](APP-STACK.md) for moving applications off Linux
+compatibility.
 See [Native networking interfaces](NETWORKING.md) for network capabilities,
 TCP connections, readiness events and deadline behavior.
 The first [owned Rust SDK](user/rt/README.md) and draft
@@ -40,7 +42,7 @@ path has been tested on hardware.
 | `acpi/` | Parsers for the static ACPI tables (RSDP, XSDT, MADT, MCFG, HPET, DMAR, FADT, `\_S5`); tested on the Mac Pro 6,1's own tables (`acpi/tests/macpro61`) |
 | `pmm/` | The physical frame allocator (a bitmap; contiguous, aligned and below-a-ceiling allocations) |
 | `abi/` | The system call interface (numbers, errors, rights, flags) |
-| `user/rt/` | `dross-rt`, the Rust runtime and native SDK: system calls, owned handles, entry, heap, threads, bootstrap messages |
+| `user/rt/` | `dross-rt`, the Rust runtime and native SDK: system calls, owned handles, entry, heap, threads, synchronization, bootstrap messages |
 | `user/init/` | The first process: holds the root resources and starts the rest |
 | `user/selftest/` | Checks the kernel from user space at every boot |
 | `user/pcid/` | Owns PCI config space; gives drivers their functions (filtered config access, BARs, a DMA domain each, MSIs) |

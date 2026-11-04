@@ -95,7 +95,7 @@ unsafe extern "C" {
     pub fn oscar_dir_next() -> *const DirEntry;
     pub fn oscar_dir_close() -> c_int;
 }
-/// Cache blocks live apart from the program's 16 MiB heap: the cache alone holds 32 MiB. The server calls this serially.
+/// Cache blocks live apart from the program's heap: the cache alone holds 32 MiB. The server calls this serially.
 const SLOT: usize = 4096;
 const SLOTS: usize = 8192 + 256;
 static mut SLOTS_AT: usize = 0;

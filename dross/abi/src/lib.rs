@@ -82,6 +82,11 @@ pub mod sys {
     /// (system resource, path, path length): a handle to the memory of the file at the path in the Unix tree, as a
     /// Linux program sees it, so that init can start a program from a root on disk (`unix` kernels).
     pub const UNIX_IMAGE: u64 = 54;
+    /// (address of an aligned u32, expected value, deadline): sleeps while the word holds the value, until
+    /// `UNPARK` or the deadline. ShouldWait if it doesn't hold the value. A wake may have no matching change.
+    pub const PARK: u64 = 55;
+    /// (address, count): wakes up to `count` threads parked on the word, oldest first; returns how many.
+    pub const UNPARK: u64 = 56;
 }
 
 /// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).

@@ -11,6 +11,7 @@ use crate::ipc::{ChannelEnd, Message, Notification, ReadError};
 use crate::irq::Interrupt;
 use crate::memory::Memory;
 use crate::object::{get_obj, Entry, Object};
+use crate::park::ParkError;
 use crate::process::{self, Process};
 use crate::resource::Kind;
 use crate::sched::{self, WaitError};
@@ -202,6 +203,25 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let thread = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Thread, rights::WAIT)?;
             if Arc::ptr_eq(&thread, &sched::current()) { return Err(Error::Busy); }
             thread.exited.wait(sched::deadline_from_ns(a[1]), |done| done.then_some(())).map_err(wait_err).map(|_| 0)
+        }
+        sys::PARK | sys::UNPARK => {
+            if a[0] % 4 != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            if n == sys::PARK {
+                let expected = u32::try_from(a[1]).map_err(|_| Error::InvalidArgs)?;
+                crate::park::wait(&p, a[0], expected, sched::deadline_from_ns(a[2])).map(|_| 0)
+            } else {
+                crate::park::wake(&p, a[0], a[1])
+            }
+            .map_err(|e| match e {
+                ParkError::Changed => Error::ShouldWait,
+                ParkError::TimedOut => Error::TimedOut,
+                // The thread leaves on the way out of the kernel.
+                ParkError::Killed => Error::PeerClosed,
+                ParkError::Fault => Error::InvalidArgs,
+                ParkError::NoMemory => Error::NoMemory,
+            })
         }
         sys::TIMER_CREATE => insert(&mut incoming, Object::Timer(crate::timer::Timer::new()?)),
         sys::TIMER_ARM | sys::TIMER_CANCEL => {

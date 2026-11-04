@@ -4,7 +4,49 @@ use dross_abi::{CHANNEL_DEPTH, MSG_BYTES, MSG_HANDLES, event};
 use dross_rt::deadline::{Deadline, Duration};
 use dross_rt::owned::{self, Channel, EventQueue, Memory, Message, Timer};
 
-pub fn run(t: &mut Tally) {
+const EXHAUSTION_LIMIT: u64 = 32 << 20;
+
+/// A receive that can't allocate leaves its message queued, with its attachments.
+pub fn exhaustion() -> i32 {
+    let maximum = [0u8; MSG_BYTES];
+    let (sender, peer) = Channel::pair().unwrap();
+    let memory = Memory::create(4096, 0).unwrap();
+    let mut queued = Message::try_from_bytes(b"still queued").unwrap();
+    queued.try_push_handle(memory.into_untyped()).unwrap();
+    sender.try_send(queued).unwrap();
+    let mut storage: Vec<Message> = Vec::new();
+    storage.try_reserve_exact(512).unwrap();
+    let mut exhausted = false;
+    for _ in 0..512 {
+        match Message::try_from_bytes(&maximum) {
+            Ok(message) => storage.push(message),
+            Err(Error::NoMemory) => {
+                exhausted = true;
+                break;
+            }
+            Err(error) => panic!("SDK storage: {error:?}"),
+        }
+    }
+    let result = peer.receive(Deadline::IMMEDIATE);
+    // Return heap space before assertions or formatting can need it.
+    drop(storage);
+    assert!(exhausted);
+    assert_eq!(result.unwrap_err(), Error::NoMemory);
+    let mut queued = peer.receive(Deadline::IMMEDIATE).unwrap();
+    assert_eq!(queued.bytes(), b"still queued");
+    assert_eq!(
+        queued
+            .take_handle(0)
+            .unwrap()
+            .try_into_memory()
+            .unwrap()
+            .size(),
+        Ok(4096)
+    );
+    0
+}
+
+pub fn run(t: &mut Tally, boot: &Bootstrap) {
     let (a, b) = Channel::pair().unwrap();
     let duplicate = a
         .as_handle()
@@ -187,40 +229,21 @@ pub fn run(t: &mut Tally) {
         "",
     );
 
-    let (sender, peer) = Channel::pair().unwrap();
-    let memory = Memory::create(4096, 0).unwrap();
-    let mut queued = Message::try_from_bytes(b"still queued").unwrap();
-    queued.try_push_handle(memory.into_untyped()).unwrap();
-    sender.try_send(queued).unwrap();
-    let mut storage: Vec<Message> = Vec::new();
-    storage.try_reserve_exact(512).unwrap();
-    let mut exhausted = false;
-    for _ in 0..512 {
-        match Message::try_from_bytes(&maximum) {
-            Ok(message) => storage.push(message),
-            Err(Error::NoMemory) => {
-                exhausted = true;
-                break;
-            }
-            Err(error) => panic!("SDK storage: {error:?}"),
-        }
-    }
-    let result = peer.receive(Deadline::IMMEDIATE);
-    // Return heap space before assertions or formatting can need it.
-    drop(storage);
-    assert!(exhausted);
-    assert_eq!(result.unwrap_err(), Error::NoMemory);
-    let mut queued = peer.receive(Deadline::IMMEDIATE).unwrap();
-    assert_eq!(queued.bytes(), b"still queued");
-    assert_eq!(
-        queued
-            .take_handle(0)
-            .unwrap()
-            .try_into_memory()
-            .unwrap()
-            .size(),
-        Ok(4096)
-    );
+    // The heap grows to the program's budget, so running out takes a child with a small one.
+    let system = boot.handle("resource/system").unwrap();
+    let image = boot.handle("module/selftest").unwrap();
+    let account = sys::account_create(system, EXHAUSTION_LIMIT).unwrap();
+    let child = dross_rt::bootstrap::spawn_in(
+        account,
+        image,
+        "sdk-exhaustion",
+        Builder::default().value("mode", "sdk-exhaustion"),
+        u64::MAX,
+    )
+    .unwrap();
+    assert_eq!(sys::process_wait(child, sys::after_ms(10_000)), Ok(0));
+    sys::close(child).unwrap();
+    sys::close(account).unwrap();
     t.check(
         "SDK receive allocation failure leaves queued attachments intact",
         true,
