@@ -14,7 +14,9 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     run(['cargo', 'build', '-p', 'usb-nettest', '--release', '--target', 'x86_64-unknown-none'])
     run(['tar', '-cf', OUT / 'empty.tar', '--files-from', '/dev/null'])
-    run(['python3', 'stage-image.py', '--out', OUT, '--init-conf', ROOT / 'deck/ecm-test.conf',
+    config = OUT / 'init.conf'
+    config.write_text('native usbd %controller=0x0018\n' + (ROOT / 'deck/ecm-test.conf').read_text())
+    run(['python3', 'stage-image.py', '--out', OUT, '--init-conf', config,
          '--rootfs', OUT / 'empty.tar', '--features', 'audit-test',
          '--module', f'usb-nettest={ROOT}/target/x86_64-unknown-none/release/usb-nettest'])
     esp = OUT / 'esp/EFI/BOOT'
@@ -29,7 +31,9 @@ def main():
             '-accel', 'tcg,thread=multi', '-cpu', 'EPYC,+x2apic,-fxsr-opt,-misalignsse,-osvw,-topoext,-nrip-save,-xsavec',
             '-smp', '4', '-m', '2G', '-device', 'AMDVI-PCI,id=amdvi,addr=10.0',
             '-device', 'amd-iommu,intremap=off,dma-remap=on,pci-id=amdvi',
-            '-device', 'qemu-xhci,id=xhci', '-device', 'usb-hub,bus=xhci.0,port=1',
+            '-device', 'qemu-xhci,id=xhci,addr=2.0', '-device', 'usb-hub,bus=xhci.0,port=1',
+            '-device', 'qemu-xhci,id=input,addr=3.0', '-device', 'usb-hub,bus=input.0,port=1',
+            '-device', 'usb-kbd,bus=input.0,port=1.1', '-device', 'usb-mouse,bus=input.0,port=1.2',
             '-netdev', 'user,id=net', '-device', 'usb-net,bus=xhci.0,port=1.1,netdev=net,mac=52:54:00:12:34:57',
             '-drive', f'if=pflash,format=raw,readonly=on,file={firmware}/edk2-x86_64-code.fd',
             '-drive', f'if=pflash,format=raw,file={OUT}/vars.fd',
@@ -38,7 +42,8 @@ def main():
     text = (OUT / 'boot.log').read_text(errors='replace')
     print(text[-6000:])
     assert result.returncode == 33, f'QEMU exited {result.returncode}'
-    for marker in ['Info and link notification passed', 'ARP round trip passed', '1514-byte echo passed', 'init: all checks passed']:
+    for marker in ['xhci 00:03.0', 'keyboard ready', 'mouse ready',
+                   'Info and link notification passed', 'ARP round trip passed', '1514-byte echo passed', 'init: all checks passed']:
         assert marker in text, marker
     print('CDC-ECM acceptance passed')
 

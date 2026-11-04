@@ -36,11 +36,17 @@ def main():
     if args.io:
         files.update({name: (binaries / name).read_bytes() for name in programs})
         files['init.conf'] = (f'channel ethernet\nnative usbd @ethernet=ethernet\n'
+            'native usbd %controller=0x0404\n'
             f'native-check usb-nettest 0 @ethernet=ethernet %address={args.address} %gateway={args.gateway}\n'
             'sleep 5000\nreboot\n').encode()
     else:
         files['init'] = (binaries / 'platform-smoke').read_bytes()
-    bundle = OUT / 'bundle'
+    package(files, target, OUT)
+
+
+def package(files, target, out):
+    """Package prebuilt kernel/modules with the same loader and hash manifest."""
+    bundle = out / 'bundle'
     with bundle.open('wb') as stream:
         stream.write(b'DROSSBND')
         for name, data in files.items():
@@ -50,11 +56,11 @@ def main():
     run(['cargo', 'build', '-p', 'dross-boot', '--release', '--features', 'bundle',
          '--target', 'x86_64-unknown-uefi', '--target-dir', str(target)],
         env={**os.environ, 'DROSS_BUNDLE': str(bundle)})
-    loader = OUT / 'DROSS.EFI'
+    loader = out / 'DROSS.EFI'
     shutil.copy2(target / 'x86_64-unknown-uefi/release/dross-boot.efi', loader)
     manifest = {name: {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()} for name, data in files.items()}
     manifest['DROSS.EFI'] = {'bytes': loader.stat().st_size, 'sha256': hashlib.sha256(loader.read_bytes()).hexdigest()}
-    (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(loader)
 
 if __name__ == '__main__':

@@ -178,6 +178,26 @@ not implemented. Reproduce emulation with `USB_HUBS=2` added to the QEMU command
 
 After CPU/timer/framebuffer and dock acceptance, proceed to the second xHCI
 controller (the Deck's built-in input), portrait-panel orientation and the GPU.
+
+The I/O image now starts a separate usbd on `04:00.4` with bootstrap value
+`controller=0x0404`; the default instance owns the dock's `04:00.3`. QEMU checks
+exercise two independent xHCI instances with Ethernet on one and keyboard/mouse
+behind a hub on the other. The Deck's `28de:1205` mouse interface is not boot
+subclass. Its captured 65-byte report descriptor is verified before using the
+fixed byte-oriented mouse decoder, and SET_PROTOCOL is not sent to it.
+
+Physical boot 19 initialized both internal keyboard and mouse endpoints while
+the dock again passed all six Ethernet echo sizes. Two hardware defects were
+fixed: ports left enabled by firmware still needed reset to clear their old
+device addresses, and optional SET_IDLE requests stalled both internal HID
+interfaces. EP0 now recovers through Reset Endpoint and Set TR Dequeue Pointer,
+skipping the rejected TD before the next setup. The actual device exercised
+this recovery twice and completed the following descriptor/configuration
+requests. Bluetooth enumerated but has no driver. No physical key or touchpad
+motion events have been accepted yet; the owner was AFK. HID descriptor captures
+and the complete console are in `results/deck-20261103/hid-reports.json` and
+`boot17` through `boot19`. No vendor gamepad, touchscreen or haptic support is
+claimed.
 The native USB CDC-ECM driver now scans the device's configurations, selects ECM
 by its descriptors/union, reads the station MAC, configures the data alternate
 setting and handles bulk Ethernet plus link notifications. An `ethernet`

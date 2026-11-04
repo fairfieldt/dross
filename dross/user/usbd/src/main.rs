@@ -58,6 +58,8 @@ const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_EP: u32 = 12;
 const TRB_EVALUATE: u32 = 13;
+const TRB_RESET_EP: u32 = 14;
+const TRB_SET_DEQUEUE: u32 = 16;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
 const EV_PORT: u32 = 34;
@@ -126,7 +128,14 @@ struct Endpoint {
 enum Hid {
     Keyboard,
     Mouse,
+    DeckMouse,
 }
+
+// Captured 28de:1205 interface 1: two buttons, signed byte X/Y, wheel and pan,
+// with no report ID. This interface is not boot subclass; do not send SET_PROTOCOL.
+// Keep unfamiliar report layouts out of the fixed boot-mouse decoder.
+// Descriptor evidence: results/deck-20261103/hid-reports.json.
+const DECK_MOUSE_DESCRIPTOR: &[u8] = b"\x05\x01\x09\x02\xa1\x01\x09\x01\xa1\x00\x05\x09\x19\x01\x29\x02\x15\x00\x25\x01\x75\x01\x95\x02\x81\x02\x75\x06\x95\x01\x81\x01\x05\x01\x09\x30\x09\x31\x15\x81\x25\x7f\x75\x08\x95\x02\x81\x06\x95\x01\x09\x38\x81\x06\x05\x0c\x0a\x38\x02\x95\x01\x81\x06\xc0\xc0";
 
 struct Xhci {
     m: Mmio,
@@ -254,7 +263,8 @@ impl Xhci {
         let ports = (hcs1 >> 24) as usize;
         let scratch = ((hcs2 >> 21 & 0x1f) << 5 | hcs2 >> 27) as usize;
         println!(
-            "xhci {:04x}:{:04x} version {:#x}: {} slots, {} ports, {} scratchpad pages, {}-byte contexts",
+            "xhci {:02x}:{:02x}.{} {:04x}:{:04x} version {:#x}: {} slots, {} ports, {} scratchpad pages, {}-byte contexts",
+            bdf >> 8, bdf >> 3 & 31, bdf & 7,
             dev.info.vendor,
             dev.info.device,
             m.read32(0) >> 16,
@@ -391,6 +401,15 @@ impl Xhci {
         let ev = self.wait_event(|e| trb_type(e) == EV_TRANSFER &&
             ((e[0] as u64 | (e[1] as u64) << 32) == addr ||
              ((e[3] >> 24) as u8 == slot && (e[3] >> 16 & 0x1f) == 1 && !matches!(code(e), 1 | 13))));
+        if code(&ev) == 6 {
+            // A rejected setup halts EP0 in xHCI. Its remaining TD must be
+            // skipped before the next SETUP (Linux xhci-ring.c stalled-ring cleanup).
+            let ring = self.ep0[slot as usize].as_ref().unwrap();
+            let dequeue = ring.buf.iova + ring.idx as u64 * 16 | ring.cycle as u64;
+            self.command([0, 0, 0, TRB_RESET_EP << 10 | 1 << 16 | (slot as u32) << 24]);
+            self.command([dequeue as u32, (dequeue >> 32) as u32, 0,
+                TRB_SET_DEQUEUE << 10 | 1 << 16 | (slot as u32) << 24]);
+        }
         matches!(code(&ev), 1 | 13)
     }
 
@@ -401,20 +420,23 @@ impl Xhci {
 
     fn enumerate(&mut self, port: usize) {
         let mut sc = self.portsc(port);
-        if sc & PORT_ENABLED == 0 {
-            self.set_portsc(port, sc & PORT_KEEP | PORT_RESET);
-            let end = sys::after_ms(500);
-            while self.portsc(port) & PORT_RESET_CHANGE == 0 && sys::clock() < end {
-                sys::yield_now();
-            }
-            sc = self.portsc(port);
-            self.set_portsc(port, sc & PORT_KEEP | PORT_CHANGES);
-            sc = self.portsc(port);
-            if sc & PORT_ENABLED == 0 {
-                println!("port {port}: not enabled after reset (portsc {sc:#x})");
-                return;
-            }
+        // A firmware-enabled port can still contain a device at its old USB
+        // address. Reset every device before Address Device, as Linux hub.c does.
+        self.set_portsc(port, sc & PORT_KEEP | PORT_CHANGES);
+        self.set_portsc(port, sc & PORT_KEEP | PORT_RESET);
+        let end = sys::after_ms(500);
+        while (self.portsc(port) & PORT_RESET != 0 || self.portsc(port) & PORT_RESET_CHANGE == 0) && sys::clock() < end {
+            sys::yield_now();
         }
+        sc = self.portsc(port);
+        self.set_portsc(port, sc & PORT_KEEP | PORT_CHANGES);
+        sc = self.portsc(port);
+        if sc & PORT_ENABLED == 0 || sc & PORT_RESET != 0 {
+            println!("port {port}: not enabled after reset (portsc {sc:#x})");
+            return;
+        }
+        let end = sys::after_ms(10); // USB reset recovery before control transfers.
+        while sys::clock() < end { let _ = self.irq.wait(end); }
         let speed = sc >> 10 & 0xf;
         self.enumerate_device(Path::root(port as u8).expect("root port"), speed);
     }
@@ -490,6 +512,7 @@ impl Xhci {
                 current = match (cfg[i + 5], cfg[i + 6], cfg[i + 7]) {
                     (3, 1, 1) => Some((cfg[i + 2], Hid::Keyboard)),
                     (3, 1, 2) => Some((cfg[i + 2], Hid::Mouse)),
+                    (3, 0, 2) if (vendor, product, cfg[i + 2]) == (0x28de, 0x1205, 1) => Some((1, Hid::DeckMouse)),
                     _ => None,
                 };
                 msc = (cfg[i + 5], cfg[i + 6], cfg[i + 7]) == (8, 6, 0x50) && self.storage.is_none();
@@ -519,18 +542,27 @@ impl Xhci {
             i += len;
         }
         let bulk = bulk_out.zip(bulk_in);
-        println!("port {port}: slot {slot}, {:04x}:{:04x}, speed {speed}, {} HID boot interface(s){}", vendor, product, found.len(), if bulk.is_some() { ", mass storage" } else { "" });
+        println!("port {port}: slot {slot}, {:04x}:{:04x}, speed {speed}, {} supported HID interface(s){}", vendor, product, found.len(), if bulk.is_some() { ", mass storage" } else { "" });
         if found.is_empty() && bulk.is_none() {
             return;
         }
-        self.control(slot, [0, 9, config_value, 0, 0, 0, 0, 0], None);
+        if !self.control(slot, [0, 9, config_value, 0, 0, 0, 0, 0], None) { return; }
 
         let input = self.input_context();
         let mut add = 1u32;
         let mut max_dci = 1;
         for &(iface, hid, ep, mps, interval) in &found {
-            // Boot protocol, no idle repeat.
-            self.control(slot, [0x21, 0x0b, 0, 0, iface, 0, 0, 0], None);
+            if hid == Hid::DeckMouse {
+                let len = DECK_MOUSE_DESCRIPTOR.len();
+                if !self.control(slot, [0x81, 6, 0, 0x22, iface, 0, len as u8, 0], Some(&buf))
+                    || &buf.slice()[..len] != DECK_MOUSE_DESCRIPTOR {
+                    println!("Deck mouse: unsupported report descriptor");
+                    continue;
+                }
+            } else {
+                // Boot protocol, no idle repeat.
+                self.control(slot, [0x21, 0x0b, 0, 0, iface, 0, 0, 0], None);
+            }
             self.control(slot, [0x21, 0x0a, 0, 0, iface, 0, 0, 0], None);
             let dci = ep * 2 + 1;
             add |= 1 << dci;
@@ -607,7 +639,7 @@ impl Xhci {
                         }
                     }
                 }
-                Hid::Mouse => {
+                Hid::Mouse | Hid::DeckMouse => {
                     let (b, dx, dy) = (r[0], r[1] as i8, r[2] as i8);
                     match &mut self.seat {
                         Some(s) => s.mouse(b, dx, dy),
@@ -666,9 +698,16 @@ fn main(boot: Handle) -> i32 {
         },
         _=>{println!("supply block-start and block-count together");return 1}
     };
-    let Ok(bdf) = pci.find_class(0x0c0330) else {
-        println!("no xHCI controller");
-        return 0;
+    let bdf = if b.value("controller").is_some() {
+        let bdf = u16::try_from(b.value_u64("controller").expect("controller must be a PCI BDF number")).expect("PCI BDF range");
+        assert!(pci.list().expect("PCI list").iter().any(|f| f.bdf == bdf && f.class == 0x0c0330), "controller is not xHCI");
+        bdf
+    } else {
+        let Ok(bdf) = pci.find_class(0x0c0330) else {
+            println!("no xHCI controller");
+            return 0;
+        };
+        bdf
     };
     let mut x = Xhci::init(&pci, bdf);
     x.ethernet = b.handle("ethernet");
