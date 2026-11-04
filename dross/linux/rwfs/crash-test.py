@@ -374,7 +374,14 @@ class Worker:
 
     def run(self):
         env = dict(os.environ)
-        subprocess.run([sbin / 'mkfs.ext4', '-q', '-b', '4096', '-O', '^orphan_file,^metadata_csum_seed', '-L', 'crash', str(self.image), f'{self.args.image_mib}M'], check=True)
+        subprocess.run([sbin / 'mkfs.ext4', '-q', '-b', '4096', '-O', self.args.features, '-L', 'crash', str(self.image), f'{self.args.image_mib}M'], check=True)
+        if self.args.linux_journal:
+            # What a Linux mount leaves: a journal with 64-bit tags and version 3 checksums, which e2fsck checks on replay.
+            script = self.work / 'journal.cmd'
+            script.write_text('journal_open -c -v 3\njournal_close\n')
+            subprocess.run([sbin / 'debugfs', '-w', '-f', str(script), str(self.image)], check=True, capture_output=True)
+        if self.args.tune:
+            subprocess.run([sbin / 'tune2fs', '-O', self.args.tune, str(self.image)], check=True, capture_output=True)
         model = Model()
         fails = 0
         while self.iterations < self.args.iterations and fails == 0:
@@ -434,6 +441,9 @@ def main():
     ap.add_argument('--boot-timeout', type=int, default=240)
     ap.add_argument('--mmap', action='store_true', help='also rewrite files through shared mappings')
     ap.add_argument('--root', action='store_true', help='the disk is the root, with no boot archive')
+    ap.add_argument('--features', default='^orphan_file,^metadata_csum_seed', help='for mkfs.ext4 -O')
+    ap.add_argument('--linux-journal', action='store_true', help='a journal as a Linux mount leaves it')
+    ap.add_argument('--tune', default=None, help='for tune2fs -O, after mkfs')
     ap.add_argument('--scratch', default=None)
     ap.add_argument('--seed', type=int, default=None)
     args = ap.parse_args()
