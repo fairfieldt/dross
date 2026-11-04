@@ -7,20 +7,27 @@ The LCD Deck now runs a landscape GPU-composited desktop with a real Unix
 shell, native shared-window input and dock Ethernet/SSH. The driver uses the
 unchanged Linux GPU IP blocks through gpud's native adapter. Both xHCI
 controllers enumerate their supported HID interfaces. The owner verified
-physical touchpad operation on 2026-11-04. Touchscreen descriptors and polling,
-controller reports, volume decoding and both ACPI power-button routes are
-implemented; physical presses/taps still need an operator check. Battery/EC
-telemetry and the stock SMU automatic policy work. Wi-Fi receives validated
-beacons and firmware commands, but association and encrypted data are still
-being implemented. Full system suspend/resume remains in progress.
+physical touchpad operation on 2026-11-04. Boot80 also recorded physical
+A/B/X/Y, shoulder, Steam, QAM, stick-click and trigger presses/releases, plus
+both stick and trigger axes. Volume, power, grips and D-pad were not attempted.
+The touchscreen descriptor decoder is corrected, but the attempted taps
+produced no raw reports; transport initialization remains under investigation.
+Battery/EC telemetry and the stock SMU automatic policy work. Native Wi-Fi
+associated with WPA2/CCMP and passed an exact 8 MiB SSH upload/download using
+Wi-Fi as the sole network interface. Full system suspend/resume remains in
+progress; boot79 passed preparation, RTC arming and checked abort without
+entering S3. A retained GPU-only cycle still leaves clocks at 200 MHz.
 
 Accepted checks include eight-CPU startup, AMD-Vi isolation, PSP firmware
 loading, all 12 GPU rings, four-level client address spaces, exact RADV pixels,
 native Memory imports, physical landscape flips and firmware restoration.
-Ethernet passed an authenticated 256 KiB SSH upload/download check. The
+Ethernet passed authenticated transfers up to 8 MiB, including a retained USB
+controller cycle. Wi-Fi endpoint closure drained pending frames and stopped
+the MAC before releasing its PCI lease in boot76. The
 interactive watchdog survived beyond two minutes and recovered after its
 feeder stopped. Exact images, source and logs are archived under
-`results/deck-20261103/`; see the later sections and `driver/docs/vangogh.md`.
+`results/deck-20261103/` and `results/deck-20261104/`; see the later sections and
+`driver/docs/vangogh.md`.
 
 ## Hardware and recovery
 
@@ -78,9 +85,13 @@ the map. Host checks cover reclaim safety, descriptor boundaries and errors;
 the eight-CPU xAPIC/native timer regression also passed.
 
 The Logitech C922 (`046d:085c`) on the development Mac sees the whole screen.
-Capture a frame with `sh scripts/deck-camera.sh OUTPUT.jpg` from the repository
-root. Use bounded continuous FFmpeg captures for short boot attempts so no
-transient console output is missed. Firmware renders in the panel's portrait
+Run `python3 dross/deck/camera-server.py` in a Terminal with Camera permission.
+It binds to the Mac's tailnet address and serves the latest frame at
+`http://ms.tdf.sh:8766/frame.jpg`, with capture health at `/healthz`. Keep that
+Terminal open; agents retrieve frames over HTTP. This avoids the background
+worker's camera authorization failure, which coincided with its executable being replaced.
+Use bounded periodic HTTP captures for boot attempts so transient console
+output is retained. Firmware renders in the panel's portrait
 800x1280 orientation; camera frames may need rotation for inspection.
 The default automatic exposure washed out the loader text. For readable console
 captures, `uvc-util` from `jtfrey/uvc-util` commit `8110da7025c9` was built in

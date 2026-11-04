@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Canonical Wi-Fi builder checks; public fixtures only."""
+import importlib.util
+from pathlib import Path
+import tempfile
+import types
+import unittest
+from test_wifi_build import fixture
+
+spec = importlib.util.spec_from_file_location('deck_desktop', Path(__file__).with_name('build-desktop.py'))
+desktop = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(desktop)
+
+
+class WifiBuilderTests(unittest.TestCase):
+    def test_credentials_fail_closed_without_echoing_payload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'wifi.credentials'
+            path.write_bytes(fixture())
+            path.chmod(0o600)
+            desktop.validate_wifi_credentials(path)
+            for offset, byte in [(4, 2), (6, ord('D')), (8, 52), (9, 0), (10, 7), (11, 1), (12, 1), (18, 1)]:
+                data = bytearray(fixture())
+                data[offset] = byte
+                path.write_bytes(data)
+                with self.assertRaises(ValueError) as error:
+                    desktop.validate_wifi_credentials(path)
+                self.assertNotIn('password', str(error.exception))
+            path.write_bytes(fixture())
+            path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                desktop.validate_wifi_credentials(path)
+
+    def test_exactly_one_driver_gets_the_ethernet_port(self):
+        wired = desktop.network_driver_lines(types.SimpleNamespace(wifi_credentials=None))
+        wifi = desktop.network_driver_lines(types.SimpleNamespace(wifi_credentials=Path('/private/profile')))
+        self.assertEqual(sum('@ethernet=ethernet' in line for line in wired), 1)
+        self.assertEqual(sum('@ethernet=ethernet' in line for line in wifi), 1)
+        self.assertIn('@ethernet=ethernet', wired[0])
+        self.assertNotIn('@ethernet', wifi[0])
+        self.assertIn('native deck-wifi', wifi[1])
+        self.assertIn('%wifi-country=US %wifi-channel=48', wifi[1])
+        self.assertNotIn('/private/profile', '\n'.join(wifi))
+
+
+if __name__ == '__main__':
+    unittest.main()
