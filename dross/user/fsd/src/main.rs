@@ -1426,15 +1426,19 @@ fn main(boot: Handle) -> i32 {
                     handle(&req[..n], readonly, &mut mapped)
                 };
                 let (out, h) = result.unwrap_or_else(|e| (e.to_le_bytes().to_vec(), None));
-                if sys::channel_write(service, &out, h.as_slice()).is_err() {
+                if let Err(e) = sys::channel_write(service, &out, h.as_slice()) {
                     if let Some(h) = h {
                         let _ = sys::close(h);
                     }
+                    println!("stopping: can't answer the kernel: {e:?}");
                     break;
                 }
             }
             Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
-            Err(_) => break,
+            Err(e) => {
+                println!("stopping: can't read from the kernel: {e:?}");
+                break;
+            }
         }
         if !progress {
             let deadline = match (uncommitted, unfinished) {
@@ -1445,7 +1449,10 @@ fn main(boot: Handle) -> i32 {
             };
             match sys::notify_wait(ready, deadline) {
                 Ok(_) | Err(dross_rt::Error::TimedOut) => {}
-                Err(_) => break,
+                Err(e) => {
+                    println!("stopping: can't wait for work: {e:?}");
+                    break;
+                }
             }
         }
     }
