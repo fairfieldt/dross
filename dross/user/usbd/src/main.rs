@@ -324,8 +324,8 @@ impl Xhci {
         xh.opw(USBCMD, xh.opr(USBCMD) & !CMD_RUN);
         xh.wait("halt", || xh.opr(USBSTS) & STS_HALTED != 0);
         xh.opw(USBCMD, CMD_RESET);
-        // Usually 100 us, but one boot in dozens took over a second, and a failure here leaves the whole disk
-        // unavailable. Linux allows 10 s.
+        // 100 us from the firmware's state on the Mac Pro, 99 ms when repeated, but over 1 s in one boot of dozens, and
+        // failing here leaves the whole disk unavailable. Linux allows 10 s.
         xh.wait_ms("reset", 10_000, || xh.opr(USBCMD) & CMD_RESET == 0 && xh.opr(USBSTS) & STS_NOT_READY == 0);
 
         xh.opw(CONFIG, max_slots as u32);
