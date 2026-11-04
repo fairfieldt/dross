@@ -133,8 +133,9 @@ descriptions are active at once, including one per mapped file.
 
 WRITE completion means the USB transport completed, not that data is durable.
 FLUSH issues SCSI SYNCHRONIZE CACHE (10), with IMMED clear, and checks command
-status and zero residue. An unsupported flush or transport failure returns an
-error.
+status and zero residue. A transport failure returns an error, and so does a
+rejected flush, unless the disk also reports no write cache (MODE SENSE, asked only
+after the rejection), which leaves nothing to flush. Some USB sticks do this.
 
 A writable mount queues device writes in 32 MiB of memory, and a drain sends them in
 this order, with a flush after each step:

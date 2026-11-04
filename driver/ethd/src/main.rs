@@ -87,6 +87,8 @@ enum Command {
         netlog_mac: String,
         #[arg(long, default_value = "0.0.0.0")]
         netlog_ip: std::net::Ipv4Addr,
+        #[arg(long, default_value_t = 6666)]
+        netlog_port: u16,
     },
     /// On dross: check an OETH driver from the stack's side: take its Info, ARP for TARGET from IP through the
     /// channel named `ethernet`, and wait for the reply.
@@ -186,7 +188,7 @@ mod linux {
             }
             Command::Run { address, expect_mac, tap, all_multi } => run(&address, &expect_mac, &tap, all_multi),
             Command::Netlog { address, ip, to, to_mac, port } => netlog(&address, ip, to, &to_mac, port),
-            Command::Serve { address, netlog_to, netlog_mac, netlog_ip } => serve(&address, netlog_to.map(|to| (to, netlog_mac, netlog_ip))),
+            Command::Serve { address, netlog_to, netlog_mac, netlog_ip, netlog_port } => serve(&address, netlog_to.map(|to| (to, netlog_mac, netlog_ip, netlog_port))),
             Command::OethArp { ip, target } => oeth_arp(ip, target),
         }
     }
@@ -209,7 +211,7 @@ mod linux {
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) };
     }
 
-    type NetlogTo = (std::net::Ipv4Addr, String, std::net::Ipv4Addr);
+    type NetlogTo = (std::net::Ipv4Addr, String, std::net::Ipv4Addr, u16);
 
     fn serve(address: &str, netlog: Option<NetlogTo>) -> Result<()> {
         use crate::oeth::{self, Message};
@@ -232,7 +234,7 @@ mod linux {
 
         // The kernel log, if asked for, read by a thread as in `netlog`.
         let log = match netlog {
-            Some((to, to_mac, ip)) => {
+            Some((to, to_mac, ip, port)) => {
                 let dst = (parse_mac(&to_mac)?, to.octets());
                 let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
                 std::thread::spawn(move || {
@@ -244,7 +246,7 @@ mod linux {
                         }
                     }
                 });
-                Some((rx, dst, ip))
+                Some((rx, dst, ip, port))
             }
             None => None,
         };
@@ -290,12 +292,12 @@ mod linux {
                 }
             }
             // The kernel log.
-            if let Some((rx, dst, ip)) = &log {
+            if let Some((rx, dst, ip, port)) = &log {
                 let mut batch = Vec::new();
                 for r in rx.try_iter() {
                     if let Some(m) = netlog::kmsg_message(&r) {
                         if batch.len() + m.len() > 1400 && !batch.is_empty() {
-                            to_wire.push_back(netlog::udp_frame(&mac, ip.octets(), &dst.0, dst.1, 6666, &batch, log_id));
+                            to_wire.push_back(netlog::udp_frame(&mac, ip.octets(), &dst.0, dst.1, *port, &batch, log_id));
                             log_id = log_id.wrapping_add(1);
                             batch.clear();
                         }
@@ -304,7 +306,7 @@ mod linux {
                     }
                 }
                 if !batch.is_empty() {
-                    to_wire.push_back(netlog::udp_frame(&mac, ip.octets(), &dst.0, dst.1, 6666, &batch, log_id));
+                    to_wire.push_back(netlog::udp_frame(&mac, ip.octets(), &dst.0, dst.1, *port, &batch, log_id));
                     log_id = log_id.wrapping_add(1);
                 }
             }
