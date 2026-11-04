@@ -27,7 +27,7 @@ pub enum Event {
     TabClosed(AnyId, usize),
     /// A tab bar's new-tab button was used.
     TabAdded(AnyId),
-    /// A list's row was chosen, by click or by Enter.
+    /// A list's row was chosen, by click or by an arrow key.
     RowChosen(AnyId, usize),
     /// A menu item's command number.
     Command(u32),

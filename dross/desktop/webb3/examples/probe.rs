@@ -19,7 +19,7 @@ fn main() {
         let _ = tell.send(n);
     });
     let end = Instant::now() + Duration::from_secs(seconds);
-    let (mut opened, mut started, mut sent) = (None::<String>, false, false);
+    let (mut opened, mut started) = (None::<String>, false);
     while let Some(left) = end.checked_duration_since(Instant::now()) {
         let Ok(item) = news.recv_timeout(left) else { break };
         match item {
@@ -78,7 +78,6 @@ fn main() {
             News::Folders(_, folders) => println!("folders: {}", folders.len()),
             other => println!("{other:?}"),
         }
-        let _ = &mut sent;
     }
 }
 
