@@ -80,13 +80,108 @@ pub fn rows<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value.as_array().or_else(|| value.get(key).and_then(Value::as_array)).map_or(&[], Vec::as_slice)
 }
 
+/// One part of a message's content. Pictures and files show by name for now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    Image,
+    File { name: String },
+}
+
+fn parts(list: Option<&Value>) -> Vec<Part> {
+    list.and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+            Some("text") => Some(Part::Text(text(part, "text"))),
+            Some("image") => Some(Part::Image),
+            Some("file") => {
+                let name = ["name", "path", "uri"].iter().find_map(|k| part.get(*k).and_then(Value::as_str));
+                Some(Part::File { name: name.unwrap_or("").to_string() })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A message to the agent. `sender` and `composed` are the server's word that webb3 wrote the text,
+/// from the command that sent it; the text itself never says so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserMessage {
+    pub parts: Vec<Part>,
+    pub origin: String,
+    pub sender: Option<String>,
+    pub worktree: bool,
+    /// For a message the harness joined from several sends: which parts webb3 wrote, and who sent them.
+    pub composed: Vec<(usize, String)>,
+    pub merged: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub kind: String,
+    pub name: String,
+    pub server: String,
+    pub title: String,
+    /// The command, or what it was given as JSON.
+    pub input: Option<String>,
+    /// A text field of what it was given, for a tool whose title is only its name.
+    pub hint: String,
+    pub output: Vec<Part>,
+    pub exit: Option<i64>,
+    pub changes: Vec<(String, Option<String>)>,
+    pub child_session: Option<String>,
+    pub status: String,
+}
+impl ToolCall {
+    fn parse(item: &Value, call: &Value) -> Self {
+        let tool = call.get("tool");
+        let field = |key: &str| tool.and_then(|t| t.get(key)).and_then(Value::as_str).unwrap_or("").to_string();
+        let kind = field("kind");
+        let given = call.get("input").filter(|v| !v.is_null());
+        let input = given.and_then(|input| match input.get("command").and_then(Value::as_str) {
+            Some(command) if kind == "exec" => Some(command.to_string()),
+            _ => serde_json::to_string_pretty(input).ok(),
+        });
+        let changes = rows(call, "changes")
+            .iter()
+            .map(|c| (text(c, "path"), c.get("diff").and_then(Value::as_str).map(str::to_string)))
+            .collect();
+        Self {
+            name: field("name"),
+            server: field("server"),
+            kind,
+            title: text(call, "title"),
+            hint: given.map_or(String::new(), input_hint),
+            input,
+            output: parts(call.pointer("/output/parts")),
+            exit: call.get("exitCode").and_then(Value::as_i64),
+            changes,
+            child_session: call.get("childSessionId").and_then(Value::as_str).map(str::to_string),
+            status: text(item, "status"),
+        }
+    }
+}
+
+/// The first line of the likeliest text field.
+fn input_hint(input: &Value) -> String {
+    const KEYS: [&str; 9] = ["title", "description", "query", "url", "path", "file_path", "command", "prompt", "message"];
+    let Some(object) = input.as_object() else { return String::new() };
+    KEYS.iter()
+        .filter_map(|k| object.get(*k))
+        .chain(object.values())
+        .filter_map(Value::as_str)
+        .find(|v| !v.trim().is_empty())
+        .map_or(String::new(), |v| crate::tags::first_line(v).to_string())
+}
+
 /// What a transcript entry is, as far as this client shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ItemBody {
-    User { text: String, from_task: bool },
-    Agent { text: String },
-    Tool { name: String, title: String, exit: Option<i64> },
-    Notice { text: String },
+    User(UserMessage),
+    Agent { parts: Vec<Part> },
+    Tool(ToolCall),
+    Notice { text: String, code: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,37 +194,25 @@ pub struct Item {
 impl Item {
     /// `None` for what isn't shown (reasoning, plans, compaction) or doesn't parse.
     pub fn parse(value: &Value) -> Option<Self> {
-        let content = || -> String {
-            let mut out = String::new();
-            for part in value.get("content").and_then(Value::as_array).map_or(&[][..], Vec::as_slice) {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("text") => out.push_str(part.get("text").and_then(Value::as_str).unwrap_or("")),
-                    Some("image") => out.push_str("[image]"),
-                    Some("file") => {
-                        out.push_str("[file ");
-                        out.push_str(part.get("name").and_then(Value::as_str).unwrap_or(""));
-                        out.push(']');
-                    }
-                    _ => {}
-                }
-            }
-            out
-        };
         let body = match value.get("kind")?.as_str()? {
-            "userMessage" => ItemBody::User {
-                text: crate::text::strip_harness_tags(&content()),
-                from_task: value.get("sender").is_some_and(|s| !s.is_null()),
-            },
-            "agentMessage" => ItemBody::Agent { text: content() },
-            "toolCall" => {
-                let call = value.get("call")?;
-                ItemBody::Tool {
-                    name: call.pointer("/tool/name").and_then(Value::as_str).unwrap_or("").to_string(),
-                    title: call.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
-                    exit: call.get("exitCode").and_then(Value::as_i64),
-                }
+            "userMessage" => {
+                let sender = value.get("sender").and_then(Value::as_str).filter(|s| !s.is_empty());
+                let composed = rows(value, "composedParts")
+                    .iter()
+                    .filter_map(|c| Some((c.get("part")?.as_u64()? as usize, c.get("sender")?.as_str()?.to_string())))
+                    .collect();
+                ItemBody::User(UserMessage {
+                    parts: parts(value.get("content")),
+                    origin: text(value, "origin"),
+                    sender: sender.map(str::to_string),
+                    worktree: value.get("worktree").and_then(Value::as_bool).unwrap_or(false),
+                    composed,
+                    merged: !rows(value, "mergedClientMessageIds").is_empty(),
+                })
             }
-            "notice" => ItemBody::Notice { text: text(value, "text") },
+            "agentMessage" => ItemBody::Agent { parts: parts(value.get("content")) },
+            "toolCall" => ItemBody::Tool(ToolCall::parse(value, value.get("call")?)),
+            "notice" => ItemBody::Notice { text: text(value, "text"), code: text(value, "code") },
             _ => return None,
         };
         Some(Self { id: value.get("id")?.as_str()?.to_string(), ord: number(value, "ord"), seq: number(value, "seq"), body })

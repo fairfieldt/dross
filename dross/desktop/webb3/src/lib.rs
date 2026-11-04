@@ -3,8 +3,11 @@
 //! `bin/oscar-webb3.rs` joins them.
 pub mod api;
 pub mod http;
+pub mod markdown;
 pub mod net;
+pub mod tags;
 pub mod text;
+pub mod transcript;
 pub mod window;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));

@@ -1,22 +1,24 @@
 //! The window's state. Tasks and the inbox on the left, whichever is open on the right. It asks
 //! for things through `take_requests` and hears back through `news`; it never touches the network.
-use crate::api::{InboxItem, Item, ItemBody, Lifecycle, Machine, Page, Permission, Question, Session};
+use crate::api::{InboxItem, Item, Lifecycle, Machine, Page, Permission, Question, Session};
 use crate::http::uuid4;
 use crate::net::{News, PAGE, Request};
-use crate::text::{self, Block};
+use crate::text;
+use crate::transcript;
 use crate::m;
 use oscar_text::Truncate;
 use oscar_ui::{
     Backend, Event, Id, Key, Ui,
-    widgets::{Align, Button, Column, Frame, Label, List, ListRow, Row, Scroll, Stack, TextArea},
+    widgets::{
+        Activated, Align, Block, BlockRow, Button, Column, Document, Frame, Label, List, ListRow, Row, Scroll, Section, Stack,
+        TextArea,
+    },
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const WIDTH: u32 = 800;
 pub const HEIGHT: u32 = 640;
-const YOU: u32 = 0xb0281e;
-const AGENT: u32 = 0x1f5f9e;
 const QUIET: u32 = 0x5f5f5f;
 const MAX_INPUT: usize = 64 << 10;
 /// How much of one block of text is laid out.
@@ -26,6 +28,8 @@ const PAGE_BLANK: usize = 0;
 const PAGE_TASK: usize = 1;
 const PAGE_INBOX: usize = 2;
 const PAGE_NEW: usize = 3;
+/// The row that asks for earlier messages. Items' own keys come from the server and have an id in them.
+const OLDER: &str = "older";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
@@ -44,8 +48,8 @@ enum Target {
 
 struct Entry {
     item: Item,
-    group: Id<Column>,
-    labels: Vec<Id<Label>>,
+    /// Whether it has a section in the document: some items have nothing to show.
+    shown: bool,
 }
 
 struct OpenTask {
@@ -54,7 +58,8 @@ struct OpenTask {
     cursor: i64,
     has_more: bool,
     entries: Vec<Entry>,
-    older: Option<Id<Button>>,
+    /// The rows opened in this task.
+    opened: BTreeSet<String>,
     loaded: bool,
     /// A catch-up is on its way, and whether another is wanted after it.
     catching_up: bool,
@@ -77,7 +82,7 @@ pub struct App {
     status: Id<Label>,
 
     heading: Id<Label>,
-    transcript: Id<Column>,
+    transcript: Id<Document>,
     scroll: Id<Scroll>,
     asks: Id<Column>,
     input: Id<TextArea>,
@@ -172,8 +177,8 @@ impl App {
         let heading = ui.add(task, Label::plain("").truncate(Truncate::End));
         let frame = ui.add(task, Frame::sunken());
         ui.set_flex(frame, 1);
-        let scroll = ui.add(frame, Scroll::new().follow_end());
-        let transcript = ui.add(scroll, Column::new().padding(6).gap(8));
+        let transcript_scroll = ui.add(frame, Scroll::new().follow_end());
+        let transcript = ui.add(transcript_scroll, Document::new());
         let asks = ui.add(task, Column::new().gap(4));
         let compose = ui.add(task, Row::new().gap(4).align(Align::Stretch));
         let input = ui.add(compose, TextArea::lines(2, 6).label(m::message()).submit_on_enter().max_bytes(MAX_INPUT));
@@ -226,7 +231,7 @@ impl App {
             status,
             heading,
             transcript,
-            scroll,
+            scroll: transcript_scroll,
             asks,
             input,
             send,
@@ -271,6 +276,11 @@ impl App {
             random,
             closed: false,
         }
+    }
+
+    /// The open task's text.
+    pub fn transcript(&self) -> Id<Document> {
+        self.transcript
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
@@ -334,11 +344,11 @@ impl App {
     }
 
     fn activated<B: Backend>(&mut self, ui: &mut Ui<B>, id: oscar_ui::AnyId) {
-        if let Some(open) = &self.open
-            && open.older.is_some_and(|older| id == older)
-        {
-            if let Some(first) = open.entries.first() {
-                self.requests.push(Request::Older(open.id.clone(), first.item.ord));
+        if id == self.transcript {
+            match ui.update(self.transcript, |document, _| document.take_activated()).flatten() {
+                Some(Activated::Row(key)) => self.use_row(ui, key),
+                Some(Activated::Link(url)) => self.follow(ui, &url),
+                None => {}
             }
             return;
         }
@@ -371,6 +381,34 @@ impl App {
         if let Some((question, label, multiple)) = picked {
             self.pick(ui, &question, label, multiple);
         }
+    }
+
+    fn use_row<B: Backend>(&mut self, ui: &mut Ui<B>, key: String) {
+        let Some(open) = &mut self.open else { return };
+        if key == OLDER {
+            if let Some(first) = open.entries.first() {
+                self.requests.push(Request::Older(open.id.clone(), first.item.ord));
+            }
+            return;
+        }
+        if !open.opened.remove(&key) {
+            open.opened.insert(key.clone());
+        }
+        let Some((item, _)) = key.rsplit_once('#') else { return };
+        let Some(entry) = open.entries.iter().find(|e| e.item.id == item) else { return };
+        let section = transcript::section(&entry.item, &open.opened, ui.intl());
+        if let Some(section) = section {
+            ui.update(self.transcript, |document, _| document.set_section(section));
+        }
+    }
+
+    /// Follows a link. There's no browser here, so one leading elsewhere is copied.
+    fn follow<B: Backend>(&mut self, ui: &mut Ui<B>, url: &str) {
+        if let Some(task) = transcript::task_of_route(url) {
+            return self.open_task(ui, &task);
+        }
+        ui.update(self.transcript, |_, cx| cx.set_clipboard(url));
+        self.say(ui, m::link_copied());
     }
 
     pub fn news<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
@@ -546,13 +584,8 @@ impl App {
     }
 
     fn leave_task<B: Backend>(&mut self, ui: &mut Ui<B>) {
-        if let Some(open) = self.open.take() {
-            for entry in open.entries {
-                ui.remove(entry.group);
-            }
-            if let Some(older) = open.older {
-                ui.remove(older);
-            }
+        if self.open.take().is_some() {
+            ui.update(self.transcript, |document, _| document.clear());
             self.requests.push(Request::Watch(None));
         }
     }
@@ -571,7 +604,7 @@ impl App {
             cursor: 0,
             has_more: false,
             entries: Vec::new(),
-            older: None,
+            opened: BTreeSet::new(),
             loaded: false,
             catching_up: false,
             again: false,
@@ -666,11 +699,8 @@ impl App {
         if open.id != session {
             return;
         }
-        let replaced = !older && (open.loaded || !open.entries.is_empty());
-        if replaced {
-            for entry in std::mem::take(&mut open.entries) {
-                ui.remove(entry.group);
-            }
+        if !older {
+            open.entries.clear();
         }
         open.epoch = page.epoch;
         open.has_more = page.has_more;
@@ -679,9 +709,6 @@ impl App {
             open.loaded = true;
         }
         let keep: Vec<Entry> = std::mem::take(&mut open.entries);
-        for entry in &keep {
-            ui.remove(entry.group);
-        }
         let mut items: Vec<Item> = page.items;
         items.extend(keep.into_iter().map(|e| e.item));
         items.sort_by_key(|i| i.ord);
@@ -713,27 +740,30 @@ impl App {
         self.mark_reviewed();
     }
 
-    /// Replaces what's shown with these items, in order.
+    /// Replaces what's shown with these items, in order. What's in view stays in view.
     fn render_all<B: Backend>(&mut self, ui: &mut Ui<B>, mut items: Vec<Item>) {
         let Some(open) = &mut self.open else { return };
-        if let Some(older) = open.older.take() {
-            ui.remove(older);
-        }
-        for entry in std::mem::take(&mut open.entries) {
-            ui.remove(entry.group);
-        }
         if items.len() > MAX_ENTRIES {
             items.drain(..items.len() - MAX_ENTRIES);
             open.has_more = true;
         }
+        let mut sections = Vec::with_capacity(items.len() + 1);
         if open.has_more {
-            open.older = Some(ui.add(self.transcript, Button::new(m::older())));
+            let block = Block {
+                row: Some(BlockRow { key: OLDER.to_string(), open: None }),
+                ..Block::plain(ui.intl().format(&m::older()))
+            };
+            sections.push(Section { key: OLDER.to_string(), blocks: vec![block] });
         }
-        let transcript = self.transcript;
-        let entries = items.into_iter().map(|item| add_entry(ui, transcript, item)).collect();
-        if let Some(open) = &mut self.open {
-            open.entries = entries;
+        let mut entries = Vec::with_capacity(items.len());
+        for item in items {
+            let section = transcript::section(&item, &open.opened, ui.intl());
+            entries.push(Entry { item, shown: section.is_some() });
+            sections.extend(section);
         }
+        open.entries = entries;
+        ui.update(self.scroll, |scroll, cx| scroll.hold_position(cx));
+        ui.update(self.transcript, |document, _| document.set_sections(sections));
     }
 
     /// Adds an item or changes the one it updates.
@@ -741,28 +771,26 @@ impl App {
         let Some(open) = &mut self.open else { return };
         if let Some(at) = open.entries.iter().position(|e| e.item.id == item.id) {
             let entry = &mut open.entries[at];
-            if entry.item.body == item.body {
-                entry.item = item;
+            let same = entry.item.body == item.body;
+            entry.item = item;
+            if same {
                 return;
             }
-            let texts = entry_texts(&item);
-            if texts.len() == entry.labels.len() {
-                for (label, text) in entry.labels.iter().zip(texts) {
-                    ui.update(*label, |label, _| label.set_plain(text.text));
-                }
-                entry.item = item;
-                return;
+            let section = transcript::section(&entry.item, &open.opened, ui.intl());
+            // A section keeps its place when it changes, but it has no place to start from.
+            if let Some(section) = section.filter(|_| entry.shown) {
+                ui.update(self.transcript, |document, _| document.set_section(section));
+            } else {
+                let items: Vec<Item> = open.entries.iter().map(|e| e.item.clone()).collect();
+                self.render_all(ui, items);
             }
-            let mut items: Vec<Item> = open.entries.iter().map(|e| e.item.clone()).collect();
-            items[at] = item;
-            self.render_all(ui, items);
             return;
         }
         if open.entries.last().is_none_or(|e| e.item.ord < item.ord) && open.entries.len() < MAX_ENTRIES {
-            let transcript = self.transcript;
-            let entry = add_entry(ui, transcript, item);
-            if let Some(open) = &mut self.open {
-                open.entries.push(entry);
+            let section = transcript::section(&item, &open.opened, ui.intl());
+            open.entries.push(Entry { item, shown: section.is_some() });
+            if let Some(section) = section {
+                ui.update(self.transcript, |document, _| document.set_section(section));
             }
             return;
         }
@@ -974,57 +1002,4 @@ impl App {
         self.start_id = Some((prompt.clone(), client_id.clone()));
         self.requests.push(Request::Start { machine, harness, folder, prompt, client_id });
     }
-}
-
-struct EntryText {
-    text: String,
-    code: bool,
-}
-
-/// What an item shows: `(message for its heading, its text)`.
-fn entry_texts(item: &Item) -> Vec<EntryText> {
-    let from = |text: &str| -> Vec<EntryText> {
-        text::blocks(text)
-            .into_iter()
-            .map(|block| match block {
-                Block::Prose(text) => EntryText { text: truncated(&text), code: false },
-                Block::Code(text) => EntryText { text: truncated(&text), code: true },
-            })
-            .collect()
-    };
-    match &item.body {
-        ItemBody::User { text, .. } | ItemBody::Agent { text } => from(text),
-        ItemBody::Tool { title, .. } => vec![EntryText { text: truncated(first_line(&text::strip_ansi(title))), code: true }],
-        ItemBody::Notice { text } => vec![EntryText { text: truncated(&text::strip_ansi(text)), code: false }],
-    }
-}
-
-fn add_entry<B: Backend>(ui: &mut Ui<B>, transcript: Id<Column>, item: Item) -> Entry {
-    let group = ui.add(transcript, Column::new().gap(2));
-    let (color, heading) = match &item.body {
-        ItemBody::User { from_task: false, .. } => (YOU, Some(m::you())),
-        ItemBody::User { from_task: true, .. } => (AGENT, Some(m::from_task())),
-        ItemBody::Agent { .. } => (AGENT, Some(m::agent())),
-        ItemBody::Tool { name, exit: Some(code), .. } if *code != 0 => (QUIET, Some(m::tool_failed(name.as_str(), *code))),
-        ItemBody::Tool { name, .. } => (QUIET, Some(m::tool(name.as_str()))),
-        ItemBody::Notice { .. } => (QUIET, None),
-    };
-    if let Some(heading) = heading {
-        ui.add(group, Label::new(heading).color(color));
-    }
-    let quiet = !matches!(item.body, ItemBody::User { .. } | ItemBody::Agent { .. });
-    let labels = entry_texts(&item)
-        .into_iter()
-        .map(|text| {
-            let mut label = Label::plain(text.text);
-            if text.code {
-                label = label.mono();
-            }
-            if quiet {
-                label = label.color(QUIET);
-            }
-            ui.add(group, label)
-        })
-        .collect();
-    Entry { item, group, labels }
 }

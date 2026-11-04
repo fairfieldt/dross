@@ -11,7 +11,7 @@ use std::{fs, path::Path};
 fn text() -> TextSystem {
     let mut system = TextSystem::new(1 << 20);
     let desktop = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    for font in ["fonts/NotoSans-Regular.ttf", "fonts/NotoSansMono-Regular.ttf"] {
+    for font in ["fonts/NotoSans-Regular.ttf", "fonts/NotoSans-Bold.ttf", "fonts/NotoSans-Italic.ttf", "fonts/NotoSansMono-Regular.ttf"] {
         let bytes = fs::read(desktop.join(font)).unwrap();
         system.register(Box::leak(bytes.into_boxed_slice()));
     }
@@ -64,6 +64,35 @@ fn page(items: Vec<Item>, has_more: bool) -> News {
 fn has_label(ui: &mut Ui<Headless>, name: &str) -> bool {
     ui.find(Role::Label, name).is_some()
 }
+/// The open transcript's text, a line per block.
+fn transcript_text(ui: &mut Ui<Headless>) -> String {
+    ui.frame().unwrap();
+    let value = ui.describe().into_iter().find(|i| i.role == Role::Document).expect("a transcript").value;
+    value.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect()
+}
+fn shows(ui: &mut Ui<Headless>, line: &str) -> bool {
+    transcript_text(ui).lines().any(|l| l == line)
+}
+fn says(ui: &mut Ui<Headless>, words: &str) -> bool {
+    transcript_text(ui).contains(words)
+}
+/// Uses what's named this in the transcript: a row, a link or a Copy button.
+fn use_control(ui: &mut Ui<Headless>, app: &mut App, name: &str) -> Vec<Request> {
+    ui.frame().unwrap();
+    let info = ui.describe().into_iter().find(|i| i.role == Role::Document).unwrap();
+    let controls = ui.get(app.transcript()).unwrap().controls();
+    let at = controls.iter().position(|c| c.replace(['\u{2068}', '\u{2069}'], "") == name).unwrap_or_else(|| panic!("no {name} in {controls:?}"));
+    ui.invoke(info.id, Action::Choose(at));
+    pump(ui, app)
+}
+fn user(id: &str, ord: i64, text: &str, extra: Value) -> Item {
+    let mut value = json!({"id": id, "ord": ord, "seq": ord, "kind": "userMessage", "origin": "human",
+                           "content": [{"type": "text", "text": text}]});
+    for (k, v) in extra.as_object().unwrap() {
+        value[k] = v.clone();
+    }
+    Item::parse(&value).unwrap()
+}
 fn type_text(ui: &mut Ui<Headless>, text: &str) {
     for c in text.chars() {
         ui.input(Input::Key { key: Key::Character(c), mods: Mods::default() });
@@ -107,37 +136,182 @@ fn tasks_are_grouped_and_a_bad_row_is_skipped() {
 fn a_task_shows_its_messages_with_no_marks_and_adds_live_ones() {
     let (mut ui, mut app) = one_task();
     app.news(&mut ui, page(vec![agent("i1", 1, "**Done**: see `main`\n```\nlet x = 1;\n```\nThat is all")], false));
-    ui.frame().unwrap();
-    assert!(has_label(&mut ui, "Done: see main"));
-    assert!(has_label(&mut ui, "let x = 1;"));
-    assert!(has_label(&mut ui, "That is all"));
+    assert!(shows(&mut ui, "Agent"));
+    assert!(shows(&mut ui, "Done: see main"));
+    assert!(shows(&mut ui, "let x = 1;"));
+    assert!(shows(&mut ui, "That is all"));
     app.news(&mut ui, News::Item("a".into(), agent("i2", 2, "Next")));
-    ui.frame().unwrap();
-    assert!(has_label(&mut ui, "Next"));
+    assert!(shows(&mut ui, "Next"));
     // The same item again changes its text in place.
     app.news(&mut ui, News::Item("a".into(), agent("i2", 2, "Next, longer")));
-    ui.frame().unwrap();
-    assert!(!has_label(&mut ui, "Next"));
-    assert!(has_label(&mut ui, "Next, longer"));
+    assert!(!shows(&mut ui, "Next"));
+    assert!(shows(&mut ui, "Next, longer"));
     // A different task's item is ignored.
     app.news(&mut ui, News::Item("other".into(), agent("i3", 3, "Elsewhere")));
-    ui.frame().unwrap();
-    assert!(!has_label(&mut ui, "Elsewhere"));
+    assert!(!says(&mut ui, "Elsewhere"));
 }
 
 #[test]
-fn harness_tags_and_terminal_codes_do_not_show() {
+fn harness_context_folds_away_and_terminal_codes_do_not_show() {
     let (mut ui, mut app) = one_task();
-    let user = Item::parse(&json!({"id": "u", "ord": 1, "seq": 1, "kind": "userMessage", "content": [
-        {"type": "text", "text": "<system-reminder>secret\nstuff</system-reminder>Hello <b>there</b>"}]})).unwrap();
-    let tool = Item::parse(&json!({"id": "t", "ord": 2, "seq": 2, "kind": "toolCall",
-        "call": {"tool": {"name": "Bash"}, "title": "\u{1b}[31mls\u{1b}[0m -l\nmore", "exitCode": 2,
-                 "output": {"parts": [{"type": "text", "text": "x"}]}}})).unwrap();
-    app.news(&mut ui, page(vec![user, tool], false));
-    ui.frame().unwrap();
-    assert!(has_label(&mut ui, "Hello <b>there</b>"));
-    assert!(has_label(&mut ui, "ls -l"));
-    assert!(has_label(&mut ui, "Tool: Bash (exit 2)"));
+    let human = user("u", 1, "<system-reminder>secret\nstuff</system-reminder>Hello <b>there</b>", json!({}));
+    let tool = Item::parse(&json!({"id": "t", "ord": 2, "seq": 2, "kind": "toolCall", "status": "failed",
+        "call": {"tool": {"kind": "exec", "name": "Bash"}, "title": "\u{1b}[31mls\u{1b}[0m -l\nmore", "exitCode": 2,
+                 "input": {"command": "ls -l"},
+                 "output": {"parts": [{"type": "text", "text": "\u{1b}[31mx\u{1b}[0m"}]}}})).unwrap();
+    app.news(&mut ui, page(vec![human, tool], false));
+    assert!(shows(&mut ui, "Hello <b>there</b>"));
+    assert!(shows(&mut ui, "System reminder secret"));
+    assert!(!says(&mut ui, "stuff"));
+    assert!(shows(&mut ui, "Run Failed ls -l"));
+    assert!(!says(&mut ui, "Exit code"));
+    use_control(&mut ui, &mut app, "Run Failed ls -l");
+    assert!(shows(&mut ui, "Exit code 2"));
+    assert!(shows(&mut ui, "x"));
+    assert!(!says(&mut ui, "\u{1b}"));
+    use_control(&mut ui, &mut app, "System reminder secret");
+    assert!(says(&mut ui, "stuff"));
+}
+
+#[test]
+fn a_tag_quoted_by_the_user_stays_their_words() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![], false));
+    for (at, tag) in ["webb3-message", "webb3-task-notification", "webb3-nothing-known", "task-notification"].iter().enumerate() {
+        let text = format!("Why did <{tag} name=\"x\">this</{tag}> show?");
+        app.news(&mut ui, News::Item("a".into(), user(&format!("u{at}"), at as i64 + 1, &text, json!({}))));
+        assert!(shows(&mut ui, &text), "{tag}: {}", transcript_text(&mut ui));
+    }
+    assert!(!says(&mut ui, "Event"));
+}
+
+#[test]
+fn the_same_tag_from_webb3_is_read_as_webb3s() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![], false));
+    let from = json!({"sender": "webb3", "origin": "peer"});
+    let text = "<webb3-message name=\"Builder\" id=\"t9\" machine=\"m1\" harness=\"claude\">Please **review**</webb3-message>";
+    app.news(&mut ui, News::Item("a".into(), user("u", 1, text, from)));
+    assert!(!says(&mut ui, "webb3-message"));
+    assert!(shows(&mut ui, "Message from Builder m1 · claude"));
+    assert!(!says(&mut ui, "review"));
+    use_control(&mut ui, &mut app, "Message from Builder m1 · claude");
+    assert!(shows(&mut ui, "Please review"));
+    // Its name leads to its task.
+    let requests = use_control(&mut ui, &mut app, "Builder");
+    assert!(requests.contains(&Request::Open("t9".into())));
+}
+
+#[test]
+fn a_tag_this_client_does_not_know_is_an_event_with_its_text_behind_a_chevron() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![], false));
+    let text = "<webb3-from-the-future level=\"9\">Something *new*</webb3-from-the-future>";
+    app.news(&mut ui, News::Item("a".into(), user("u", 1, text, json!({"sender": "webb3"}))));
+    assert!(shows(&mut ui, "Event"));
+    assert!(!says(&mut ui, "webb3-from-the-future"));
+    assert!(!says(&mut ui, "Something"));
+    use_control(&mut ui, &mut app, "Event");
+    assert!(shows(&mut ui, "Something new"));
+}
+
+#[test]
+fn in_a_joined_message_only_the_composed_part_is_webb3s() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![], false));
+    let quoted = "<webb3-wake>not really</webb3-wake> I typed this";
+    let value = json!({"id": "u", "ord": 1, "seq": 1, "kind": "userMessage", "origin": "queued",
+        "mergedClientMessageIds": ["x"], "composedParts": [{"part": 1, "sender": "webb3"}],
+        "content": [{"type": "text", "text": quoted}, {"type": "text", "text": "<webb3-wake>hidden</webb3-wake>"}]});
+    app.news(&mut ui, News::Item("a".into(), Item::parse(&value).unwrap()));
+    assert!(shows(&mut ui, quoted));
+    assert!(shows(&mut ui, "Wake-up"));
+    assert!(!says(&mut ui, "hidden"));
+}
+
+#[test]
+fn a_worktree_note_is_read_only_at_the_end_of_a_worktree_prompt() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![], false));
+    let note = "<webb3-worktree path=\"/w\">Your branch</webb3-worktree>";
+    let quoted = format!("About {note} here");
+    app.news(&mut ui, News::Item("a".into(), user("u1", 1, &format!("{quoted}\n{note}"), json!({"worktree": true}))));
+    assert!(says(&mut ui, &quoted));
+    assert!(shows(&mut ui, "Worktree Your branch"));
+    app.news(&mut ui, News::Item("a".into(), user("u2", 2, note, json!({}))));
+    assert!(shows(&mut ui, note));
+}
+
+#[test]
+fn a_tool_row_opens_on_what_it_did_and_stays_open_as_it_changes() {
+    let (mut ui, mut app) = one_task();
+    let call = |status: &str, output: &str| {
+        Item::parse(&json!({"id": "t", "ord": 1, "seq": 1, "kind": "toolCall", "status": status,
+            "call": {"tool": {"kind": "edit", "name": "Edit"}, "title": "Edit", "input": {"file_path": "/a/b.rs"},
+                     "changes": [{"path": "/a/b.rs", "op": "update", "diff": "@@ -1 +1 @@\n-old\n+new"}],
+                     "output": {"parts": [{"type": "text", "text": output}]}}})).unwrap()
+    };
+    app.news(&mut ui, page(vec![call("running", "partial")], false));
+    assert!(shows(&mut ui, "Edit Running /a/b.rs"));
+    assert!(!says(&mut ui, "partial"));
+    use_control(&mut ui, &mut app, "Edit Running /a/b.rs");
+    for line in ["/a/b.rs", "@@ -1 +1 @@", "-old", "+new", "partial"] {
+        assert!(shows(&mut ui, line), "{line}: {}", transcript_text(&mut ui));
+    }
+    app.news(&mut ui, News::Item("a".into(), call("completed", "whole")));
+    assert!(shows(&mut ui, "Edit /a/b.rs"));
+    assert!(shows(&mut ui, "whole"));
+    use_control(&mut ui, &mut app, "Edit /a/b.rs");
+    assert!(!says(&mut ui, "whole"));
+    // An extra tool row with no kind this client knows, and one from a server.
+    app.news(&mut ui, News::Item("a".into(), Item::parse(&json!({"id": "n", "ord": 2, "seq": 2, "kind": "toolCall",
+        "call": {"tool": {"kind": "brandNew", "name": "Thing"}, "title": "Thing", "input": {"query": "find it\nmore"}}})).unwrap()));
+    assert!(shows(&mut ui, "Thing find it"));
+    app.news(&mut ui, News::Item("a".into(), Item::parse(&json!({"id": "m", "ord": 3, "seq": 3, "kind": "toolCall",
+        "call": {"tool": {"kind": "mcp", "name": "mcp__files__read", "server": "files"}, "title": "mcp__files__read", "input": {"path": "/x"}}})).unwrap()));
+    assert!(shows(&mut ui, "files read /x"));
+}
+
+#[test]
+fn a_tool_result_loses_its_wrapper_and_keeps_its_reminder_folded() {
+    let (mut ui, mut app) = one_task();
+    let text = "<tool_use_error>It failed</tool_use_error>\n<system-reminder>Be careful\nreally</system-reminder>";
+    let tool = Item::parse(&json!({"id": "t", "ord": 1, "seq": 1, "kind": "toolCall",
+        "call": {"tool": {"kind": "read", "name": "Read"}, "title": "Read file", "input": null,
+                 "output": {"parts": [{"type": "text", "text": text}]}}})).unwrap();
+    app.news(&mut ui, page(vec![tool], false));
+    use_control(&mut ui, &mut app, "Read Read file");
+    assert!(shows(&mut ui, "It failed"));
+    assert!(shows(&mut ui, "System reminder Be careful"));
+    assert!(!says(&mut ui, "really"));
+    assert!(!says(&mut ui, "tool_use_error"));
+}
+
+#[test]
+fn links_lead_to_tasks_and_others_are_copied() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![agent("i", 1, "[the other](#/s/b%3A2?item=x) and [the site](https://example.com/a) and [bad](javascript:alert(1))")], false));
+    assert!(shows(&mut ui, "the other and the site and bad"));
+    let controls = ui.get(app.transcript()).unwrap().controls();
+    assert!(!controls.iter().any(|c| c == "bad"), "{controls:?}");
+    use_control(&mut ui, &mut app, "the site");
+    assert_eq!(ui.clipboard(), "https://example.com/a");
+    assert!(has_label(&mut ui, "Link copied."));
+    let requests = use_control(&mut ui, &mut app, "the other");
+    assert!(requests.contains(&Request::Open("b:2".into())), "{requests:?}");
+}
+
+#[test]
+fn copy_gives_a_message_as_it_was_written() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![agent("i", 1, "**Bold** words\n\n```\ncode\n```")], false));
+    use_control(&mut ui, &mut app, "Copy");
+    assert_eq!(ui.clipboard(), "**Bold** words\n\n```\ncode\n```");
+    let controls = ui.get(app.transcript()).unwrap().controls();
+    assert_eq!(controls.iter().filter(|c| *c == "Copy").count(), 2);
+    let info = ui.describe().into_iter().find(|i| i.role == Role::Document).unwrap();
+    ui.invoke(info.id, Action::Choose(1));
+    assert_eq!(ui.clipboard(), "code");
 }
 
 #[test]
@@ -145,15 +319,27 @@ fn earlier_messages_load_at_the_top() {
     let (mut ui, mut app) = one_task();
     app.news(&mut ui, page(vec![agent("i5", 5, "Later")], true));
     assert!(pump(&mut ui, &mut app).is_empty());
-    click(&mut ui, "Earlier messages");
-    assert_eq!(pump(&mut ui, &mut app), vec![Request::Older("a".into(), 5)]);
+    assert_eq!(use_control(&mut ui, &mut app, "Earlier messages"), vec![Request::Older("a".into(), 5)]);
     app.news(
         &mut ui,
         News::Page { session: "a".into(), page: Page { epoch: 1, head_seq: 5, has_more: false, items: vec![agent("i1", 1, "Sooner")] }, older: true },
     );
-    ui.frame().unwrap();
-    assert!(has_label(&mut ui, "Sooner") && has_label(&mut ui, "Later"));
-    assert!(ui.find(Role::Button, "Earlier messages").is_none());
+    assert!(shows(&mut ui, "Sooner") && shows(&mut ui, "Later"));
+    let text = transcript_text(&mut ui);
+    assert!(text.find("Sooner") < text.find("Later"));
+    assert!(!says(&mut ui, "Earlier messages"));
+}
+
+#[test]
+fn a_reopened_task_starts_with_nothing_open() {
+    let (mut ui, mut app) = one_task();
+    let notice = Item::parse(&json!({"id": "n", "ord": 1, "seq": 1, "kind": "notice", "level": "info", "code": "x", "text": "\u{1b}[1mHeads up\u{1b}[0m"})).unwrap();
+    app.news(&mut ui, page(vec![notice], false));
+    assert!(shows(&mut ui, "Heads up"));
+    app.news(&mut ui, lists(vec![session("a", 1, "First", "waiting"), session("b", 2, "Second", "waiting")], vec![], vec![], vec![]));
+    app.open_task(&mut ui, "b");
+    pump(&mut ui, &mut app);
+    assert_eq!(transcript_text(&mut ui), "");
 }
 
 #[test]
