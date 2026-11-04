@@ -208,7 +208,83 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
     write_user(p, ptr, &bytes)?;
     Ok(bytes.len() as u64)
 }
+/// `flock` holders by file: an exclusive holder, or the open files sharing it.
+#[derive(Default)]
+struct FileLock {
+    exclusive: Option<usize>,
+    shared: Vec<usize>,
+}
+static FLOCKS: Mutex<alloc::collections::BTreeMap<(usize, u64), FileLock>> =
+    Mutex::new(alloc::collections::BTreeMap::new());
+
+/// Ends what this open file holds. Also on its last close.
+pub fn flock_release(key: (usize, u64), owner: usize) {
+    let mut locks = FLOCKS.lock();
+    if let Some(lock) = locks.get_mut(&key) {
+        if lock.exclusive == Some(owner) {
+            lock.exclusive = None;
+        }
+        lock.shared.retain(|o| *o != owner);
+        if lock.exclusive.is_none() && lock.shared.is_empty() {
+            locks.remove(&key);
+        }
+    }
+}
+
+/// `flock(2)`: advisory locks that belong to an open file, shared with its `dup`s and across `fork`.
+fn flock(p: &Arc<Process>, fd: i32, operation: u64) -> R {
+    const SHARED: u64 = 1;
+    const EXCLUSIVE: u64 = 2;
+    const NONBLOCK: u64 = 4;
+    const UNLOCK: u64 = 8;
+    let file = linux(p).files.get(fd)?;
+    let operation_only = operation & !NONBLOCK;
+    if !matches!(operation_only, SHARED | EXCLUSIVE | UNLOCK) {
+        return Err(EINVAL);
+    }
+    // Only named files can be reached through another open file, so nothing else can contend.
+    let super::super::fs::Kind::Node(node) = &file.kind else {
+        return Ok(0);
+    };
+    let (key, owner) = (node.lock_key(), Arc::as_ptr(&file) as usize);
+    // Changing a lock gives up the old one first, as on Linux.
+    if let Some(old) = file.flocked.lock().take() {
+        flock_release(old, owner);
+    }
+    if operation_only == UNLOCK {
+        return Ok(0);
+    }
+    loop {
+        {
+            let mut locks = FLOCKS.lock();
+            let lock = locks.entry(key).or_default();
+            let free = lock.exclusive.is_none()
+                && (operation_only == SHARED || lock.shared.is_empty());
+            if free {
+                if operation_only == SHARED {
+                    lock.shared.push(owner);
+                } else {
+                    lock.exclusive = Some(owner);
+                }
+                *file.flocked.lock() = Some(key);
+                return Ok(0);
+            }
+        }
+        if operation & NONBLOCK != 0 {
+            return Err(EAGAIN);
+        }
+        if interrupted(p) {
+            return Err(EINTR);
+        }
+        sched::sleep_ns(1_000_000).map_err(|_| EINTR)?;
+    }
+}
+
 pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
+    // A flock can wait a long time, and mustn't hold up every lookup while it does.
+    if n == 73 {
+        return Some(flock(p, a[0] as i32, a[1]));
+    }
     if !matches!(n, 2 | 4 | 6 | 21 | 74 | 75 | 86 | 265 | 162 | 306 | 76..=95 | 257 | 258 | 260..=269 | 235 | 280 | 316 | 332 | 439 | 217 | 102 | 104..=108 | 113..=120 | 122 | 123)
     {
         return None;

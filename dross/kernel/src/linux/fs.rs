@@ -179,6 +179,17 @@ pub struct File {
     opened: Mutex<Option<Arc<super::unix::mount::OpenFile>>>,
     #[cfg(feature = "unix")]
     position_busy: WaitCell<bool>,
+    /// What this open file holds a `flock` on.
+    #[cfg(feature = "unix")]
+    pub(super) flocked: Mutex<Option<(usize, u64)>>,
+}
+#[cfg(feature = "unix")]
+impl Drop for File {
+    fn drop(&mut self) {
+        if let Some(key) = self.flocked.get_mut().take() {
+            super::unix::files::flock_release(key, self as *const File as usize);
+        }
+    }
 }
 
 impl File {
@@ -200,6 +211,8 @@ impl File {
             opened: Mutex::new(None),
             #[cfg(feature = "unix")]
             position_busy: WaitCell::new(false),
+            #[cfg(feature = "unix")]
+            flocked: Mutex::new(None),
         })
     }
 

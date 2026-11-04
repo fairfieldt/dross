@@ -119,6 +119,8 @@ impl Node {
     }
     pub fn mount_root(&self)->bool{self.remote.as_ref().is_some_and(|r|*r.path.lock()=="/")}
     pub fn device(&self)->u64{self.remote.as_ref().map_or(1,|r|r.mount.device)}
+    /// What identifies this file for `flock`: its mount, if any, and its inode.
+    pub fn lock_key(&self)->(usize,u64){(self.remote.as_ref().map_or(0,|r|Arc::as_ptr(&r.mount) as *const () as usize),self.inode())}
     pub fn inode(&self)->u64{self.remote.as_ref().map_or(self.ino,|r|r.inode.load(Ordering::Acquire))}
     pub fn links(&self)->u64{self.remote.as_ref().map_or_else(||self.links.load(Ordering::Acquire),|r|r.links.load(Ordering::Acquire))}
     pub fn apply_info(&self,info:super::mount::Info){

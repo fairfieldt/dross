@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/file.h>
 #include <time.h>
 extern char **environ;
 static int failures;
@@ -51,6 +52,30 @@ static void socket_timeout_checks(void) {
  check("a short option is refused",setsockopt(a,SOL_SOCKET,SO_RCVTIMEO,&set,4)==-1&&errno==EINVAL);
  size=sizeof(got);check("zero clears it",setsockopt(a,SOL_SOCKET,SO_RCVTIMEO,&off,sizeof(off))==0&&getsockopt(a,SOL_SOCKET,SO_RCVTIMEO,&got,&size)==0&&got.tv_sec==0&&got.tv_usec==0);
  close(a);close(c);close(l);
+}
+// flock: locks belong to the open file, so a second open contends and a dup doesn't.
+static void flock_checks(void) {
+ int a=open("/tmp/flock-test",O_CREAT|O_RDWR,0600),b=open("/tmp/flock-test",O_RDWR);
+ check("flock takes a lock",a>=0&&b>=0&&flock(a,LOCK_EX|LOCK_NB)==0);
+ check("flock refuses a second holder",flock(b,LOCK_EX|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ check("flock refuses a shared lock during an exclusive one",flock(b,LOCK_SH|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ int c=dup(a);check("a dup shares the lock",c>=0&&flock(c,LOCK_EX|LOCK_NB)==0);
+ check("unlock lets another in",flock(a,LOCK_UN)==0&&flock(b,LOCK_EX|LOCK_NB)==0);
+ check("the other side now waits",flock(a,LOCK_EX|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ close(c);
+ check("shared locks share",flock(b,LOCK_UN)==0&&flock(a,LOCK_SH|LOCK_NB)==0&&flock(b,LOCK_SH|LOCK_NB)==0);
+ check("an exclusive lock waits for sharers",flock(b,LOCK_EX|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ close(a);
+ check("closing the last descriptor releases",flock(b,LOCK_EX|LOCK_NB)==0);
+ a=open("/tmp/flock-test",O_RDWR);
+ pid_t child=fork();
+ if(!child){int ok=flock(a,LOCK_EX)==0;usleep(50000);_exit(ok?0:1);}
+ usleep(10000);flock(b,LOCK_UN);
+ int status=0;waitpid(child,&status,0);
+ check("a blocked flock wakes, and a fork shares its parent's open file",WIFEXITED(status)&&WEXITSTATUS(status)==0&&flock(b,LOCK_EX|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ check("a bad operation is refused",flock(a,99)==-1&&errno==EINVAL);
+ check("a bad descriptor is refused",flock(-1,LOCK_EX)==-1&&errno==EBADF);
+ close(a);close(b);unlink("/tmp/flock-test");
 }
 static void network_checks(void) {
  struct sockaddr_in address = {.sin_family=AF_INET, .sin_port=htons(2345), .sin_addr={.s_addr=htonl(INADDR_ANY)}};
@@ -133,7 +158,7 @@ int main(int argc,char **argv) {
  check("dynamically linked program and dlopen",run("/usr/bin/dyntest")==0);
  check("Alpine's dynamically linked BusyBox",run("test \"$(/opt/alpine/bin/busybox sh -c 'x=$(/opt/alpine/bin/busybox echo 6); echo $((x*7))')\" = 42")==0);
  check("dynamic linker as a command",run("/lib/ld-musl-x86_64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
- network_checks();namespace_checks();
+ flock_checks();network_checks();namespace_checks();
  check("missing executable",run("/does-not-exist")==127);
  check("host key provisioning",run("/usr/sbin/dropbearconvert openssh dropbear /etc/test-hostkey /etc/dropbear/hostkey")==0);
  pid_t server=fork();if(!server){execl("/usr/sbin/dropbear","dropbear","-F","-r","/etc/dropbear/hostkey","-p","22",(char*)0);_exit(127);}
