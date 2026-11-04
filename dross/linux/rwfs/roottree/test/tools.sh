@@ -63,6 +63,32 @@ if [ "$1" = write ]; then
     check '/usr/bin/dyntest'
     # Directories have a size, and the root its free space from statfs.
     check '[ "$(stat -c %s /root)" -ge 4096 ]'
+    # /proc: what free, ps and top read.
+    free > /tmp/free; cat /tmp/free
+    check '[ "$(grep -c "^Mem:" /tmp/free)" = 1 ] && [ "$(sed -n 2p /tmp/free | tr -s " " | cut -d" " -f2)" -gt 100000 ]'
+    sleep 30 & sleeper=$!
+    ps > /tmp/ps; cat /tmp/ps
+    check 'grep -q "fsd" /tmp/ps && grep -q "usbd" /tmp/ps'
+    check 'grep -q "^ *$sleeper .*sleep 30" /tmp/ps'
+    check 'grep -q "^ *$$ " /tmp/ps'
+    check '[ "$(tr "\\0" " " < /proc/$sleeper/cmdline)" = "sleep 30 " ]'
+    check '[ "$(cat /proc/$sleeper/comm)" = sleep ]'
+    check 'grep -q "^State:.S" /proc/$sleeper/status'
+    check '[ "$(cut -d" " -f4 /proc/$sleeper/stat)" = "$$" ]'
+    check '[ "$(readlink /proc/self/exe)" = /bin/busybox ]'
+    check '[ "$(readlink /proc/$$/cwd)" = "$(pwd)" ]'
+    check 'ls /proc | grep -q "^$sleeper$"'
+    check 'ls /proc/$sleeper | grep -q "^cmdline$"'
+    kill $sleeper; wait $sleeper 2>/dev/null || true
+    check '[ ! -e /proc/$sleeper ]'
+    check '[ ! -e /proc/nonesuch ]'
+    check 'head -1 /proc/meminfo | grep -q "^MemTotal: *[1-9]"'
+    check 'grep -q "^cpu " /proc/stat && grep -q "^btime " /proc/stat'
+    check '[ "$(cut -d. -f1 /proc/uptime)" -lt 3600 ]'
+    check '! touch /proc/newfile 2>/dev/null'
+    check 'uptime | grep -q load'
+    check 'top -b -n 1 > /tmp/top && grep -q "^Mem:" /tmp/top && grep -q "fsd" /tmp/top && grep -q "CPU" /tmp/top'
+    head -14 /tmp/top
     # Times come from a real clock now.
     now=$(date +%s); then=$(stat -c %Y /root/secret)
     check '[ $((now - then)) -lt 600 ] && [ $then -gt 1700000000 ]'

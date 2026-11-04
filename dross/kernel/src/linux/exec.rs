@@ -138,6 +138,11 @@ pub(super) fn load(image: &Memory, execfn: &[u8], argv: &[u8], envp: &[u8], ids:
     let name = args.first().and_then(|a| core::str::from_utf8(a).ok()).map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or("linux");
 
     let p = match account { Some(account) => Process::new_linux_in(name, account)?, None => Process::new_linux(name)? };
+    #[cfg(feature = "unix")]
+    {
+        *super::unix::state(&p).cmdline.lock() = argv.to_vec();
+        *super::unix::state(&p).exe.lock() = String::from_utf8_lossy(execfn).into_owned();
+    }
     let prog = map_image(&p, image, PIE_BASE)?;
     // A dynamically linked program starts in its interpreter, which finds the program by AT_PHDR.
     let (entry, interp_base) = match &prog.interp {

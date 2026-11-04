@@ -91,6 +91,11 @@ pub fn record_ram(info: &BootInfo) {
     }
 }
 
+/// All the RAM there is.
+pub fn total_bytes() -> u64 {
+    RAM.lock().iter().map(|&(s, e)| e - s).sum()
+}
+
 pub fn overlaps_ram(phys: u64, size: u64) -> bool {
     RAM.lock().iter().any(|&(s, e)| phys < e && phys + size > s)
 }
