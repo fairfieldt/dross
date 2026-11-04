@@ -627,9 +627,21 @@ pub fn unregister_timer(timer: &crate::timer::Timer) {
     if pc.index != cpu::index() { apic::send_ipi(pc.apic_id, interrupts::RESCHED as u64); }
 }
 
+/// Lets this CPU take pending interrupts (timers, wakeups, TLB shootdowns) and run other threads in the middle of
+/// long kernel work, which otherwise runs with interrupts off. The caller holds no spin lock: another thread on this
+/// CPU may want it, and a CPU spinning with interrupts off would never come back here to release it.
+pub fn preemption_window() {
+    // SAFETY: an interrupt taken here is handled as in the idle loop, on this thread's kernel stack. STI takes effect
+    // after the next instruction.
+    unsafe { core::arch::asm!("sti", "nop", "cli") };
+}
+
 /// The idle loop of a CPU: halt until an interrupt leaves something to run.
 pub fn idle() -> ! {
     loop {
+        // The checks below can repeat the loop for as long as another CPU reclaims memory, which can wait for a busy
+        // CPU. This CPU's sleepers and shootdowns must not wait with it.
+        preemption_window();
         schedule();
         // Post-switch reclamation can publish process exit and wake a waiter on
         // this CPU after schedule selected idle. Run it before halting.
