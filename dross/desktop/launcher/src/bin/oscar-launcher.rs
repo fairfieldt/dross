@@ -116,7 +116,7 @@ impl Desktop<'_> {
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
         }
-        for name in ["server", "webb3", "webb3-at", "epoch"] {
+        for name in ["server", "webb3", "webb3-at", "epoch", "open"] {
             if let Some(value) = self.b.value(name) {
                 boot = boot.value(name, value);
             }

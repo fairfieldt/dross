@@ -1,7 +1,8 @@
 //! oscar-webb3: a native program on dross. Bootstrap: `window`, `network` and `resolver` (the network service),
 //! `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
 //! `file/NAME`, values `webb3` (the server, HOST:PORT), `webb3-at` (with TLS, where to connect if not HOST; the server must
-//! still prove it is HOST), `epoch` (the time at boot, for checking certificates), `width`, `height`, `locale`.
+//! still prove it is HOST), `epoch` (the time at boot, for checking certificates), `open` (a task's number, to open once
+//! the list comes), `width`, `height`, `locale`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -93,6 +94,7 @@ fn main(bootstrap: Handle) -> i32 {
     let address = b.value("webb3").map(String::from).unwrap_or_default();
     let mut net = None;
     let connector = connector(&b);
+    let mut open = b.value_u64("open");
     if key.is_empty() || address.is_empty() {
         app.say(&mut ui, m::no_key());
     } else if let Err(why) = connector {
@@ -134,11 +136,23 @@ fn main(bootstrap: Handle) -> i32 {
                             News::Lists { sessions, machines, .. } => {
                                 println!("webb3: {} tasks, {} machines", sessions.len(), machines.len());
                             }
+                            News::Page { page, .. } => println!("webb3: a page of {} items", page.items.len()),
+                            News::Image { picture, .. } => println!("webb3: a picture, shown: {}", picture.is_some()),
                             News::Offline(why) | News::Failed(why) => println!("webb3: {why}"),
                             News::SignedOut => println!("webb3: the server refused the key"),
                             _ => {}
                         }
+                        let task = match (&item, open) {
+                            (News::Lists { sessions, .. }, Some(number)) => {
+                                sessions.iter().find(|s| s.number == number as i64).map(|s| s.id.clone())
+                            }
+                            _ => None,
+                        };
                         app.news(&mut ui, item);
+                        if let Some(task) = task {
+                            open = None;
+                            app.open_task(&mut ui, &task);
+                        }
                     }
                 }
             }

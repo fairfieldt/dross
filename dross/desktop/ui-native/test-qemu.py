@@ -309,7 +309,8 @@ def webb3(tls=None):
     if tls:
         trusted, certificate, private, other = certificates(destination, fake_webb3.NAME)
         modules.append(('webb3-ca', trusted if tls == 'good' else other))
-        grant = '@module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch'
+        # With TLS, the task opens by its number; without, from the keyboard.
+        grant = '@module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch %open=1'
         served = {'certificate': certificate, 'key': private}
     rootfs = destination / 'empty.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
@@ -345,7 +346,8 @@ def webb3(tls=None):
         connection.connect(str(monitor))
         shot(connection, 'lists')
         # Past the three buttons to the list, and its first task. The task's message box then has focus.
-        press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+        if not tls:
+            press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
         until('the task', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
         until('the task\'s stream', lambda: server.seen('GET', '/api/events?sessions='))
         until('the pictures', lambda: server.seen('GET', f'/api/blobs/{fake_webb3.BLOB}')
