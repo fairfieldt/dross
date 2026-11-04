@@ -40,6 +40,8 @@ pub struct Remote {
     links: AtomicU64,
     /// A directory whose entries are in the tree.
     listed: core::sync::atomic::AtomicBool,
+    /// The mount's count of changes when this was last asked about.
+    asked: AtomicU64,
     /// Active users retain backing; the node alone must not pin the file in RAM.
     content: Mutex<Weak<crate::memory::Memory>>,
 }
@@ -123,7 +125,7 @@ pub fn audit_content_cache() {
 }
 impl Node {
     pub fn open_view(&self)->Arc<Self>{
-        let remote=self.remote.as_ref().map(|r|Remote{mount:r.mount.clone(),path:Mutex::new(r.path.lock().clone()),size:AtomicU64::new(r.size.load(Ordering::Acquire)),inode:AtomicU64::new(r.inode.load(Ordering::Acquire)),links:AtomicU64::new(r.links.load(Ordering::Acquire)),listed:false.into(),content:Mutex::new(Weak::new())});
+        let remote=self.remote.as_ref().map(|r|Remote{mount:r.mount.clone(),path:Mutex::new(r.path.lock().clone()),size:AtomicU64::new(r.size.load(Ordering::Acquire)),inode:AtomicU64::new(r.inode.load(Ordering::Acquire)),links:AtomicU64::new(r.links.load(Ordering::Acquire)),listed:false.into(),content:Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX)});
         // Writable regular files keep no bytes in Node.data; this detached view
         // prevents an old open target's metadata from changing its replacement.
         Arc::new(Self{attr:Mutex::new(*self.attr.lock()),data:Mutex::new(Vec::new()),ino:self.ino,links:AtomicU64::new(self.links()),remote})
@@ -138,7 +140,15 @@ impl Node {
         if let Some(r)=&self.remote{r.inode.store(info.inode,Ordering::Release);r.size.store(info.size,Ordering::Release);r.links.store(info.links as u64,Ordering::Release);}
         *self.attr.lock()=Attr{mode:info.mode,uid:info.uid,gid:info.gid,atime:info.atime,mtime:info.mtime,ctime:info.ctime};
     }
-    pub fn refresh(&self)->Result<(),Errno>{if let Some(r)=&self.remote{let path=r.path.lock().clone();let info=r.mount.info(&path)?;self.apply_info(info);}Ok(())}
+    pub fn refresh(&self)->Result<(),Errno>{
+        let Some(r)=&self.remote else{return Ok(())};
+        // Read before asking: a change finishing during the question is asked about again next time.
+        let changes=r.mount.changes();
+        if r.asked.load(Ordering::Acquire)==changes{return Ok(())}
+        let path=r.path.lock().clone();let info=r.mount.info(&path)?;self.apply_info(info);
+        r.asked.store(changes,Ordering::Release);
+        Ok(())
+    }
     pub fn open_file(&self,flags:u32)->Result<Option<Arc<super::mount::OpenFile>>,Errno>{
         let Some(r)=&self.remote else{return Ok(None)};
         if !r.mount.writable()?{return Ok(None)}
@@ -306,7 +316,7 @@ fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
         import_dir(dir);
     }
     let now = clock_ns(0);
-    let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()) };
+    let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX) };
     let mut tree = TREE.lock();
     let keep = |path: &str, node: &Node| node.remote.is_some() || KERNEL_DIRS.iter().any(|d| path == *d || path.strip_prefix(*d).is_some_and(|rest| rest.starts_with('/')));
     let archive: Vec<String> = tree.nodes.iter().filter(|(path, node)| !keep(path, node)).map(|(path, _)| path.clone()).collect();
@@ -391,7 +401,7 @@ pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
         return Err(EBUSY);
     }
     let now = clock_ns(0);
-    let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()) };
+    let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX) };
     let node = new_node(&mut tree, Attr { mode: DIR | 0o755, uid: 0, gid: 0, atime: now, mtime: now, ctime: now }, Vec::new(), Some(remote));
     tree.nodes.insert(path, node);
     Ok(())
@@ -411,7 +421,7 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
         }
         let base = r.path.lock();
         let remote_path = if *base == "/" { alloc::format!("/{}", e.name) } else { alloc::format!("{}/{}", *base, e.name) };
-        let remote = Remote { mount: r.mount.clone(), path: Mutex::new(remote_path), size: AtomicU64::new(e.size), inode: AtomicU64::new(e.inode), links: AtomicU64::new(1), listed: false.into(), content: Mutex::new(Weak::new()) };
+        let remote = Remote { mount: r.mount.clone(), path: Mutex::new(remote_path), size: AtomicU64::new(e.size), inode: AtomicU64::new(e.inode), links: AtomicU64::new(1), listed: false.into(), content: Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX) };
         let attr = Attr { mode: e.mode, uid: e.uid, gid: e.gid, atime: e.mtime, mtime: e.mtime, ctime: e.mtime };
         let node = new_node(&mut tree, attr, e.target, Some(remote));
         tree.nodes.insert(path, node);
@@ -677,7 +687,7 @@ pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<N
         let remote_path = alloc::format!("{}/{}", r.path.lock().trim_end_matches('/'), name);
         r.mount.create(&remote_path, mode, uid, gid, &data)?;
         let now = clock_ns(0);
-        let remote = Remote { mount: r.mount.clone(), path: Mutex::new(remote_path), size: AtomicU64::new(data.len() as u64), inode: AtomicU64::new(0), links: AtomicU64::new(1), listed: false.into(), content: Mutex::new(Weak::new()) };
+        let remote = Remote { mount: r.mount.clone(), path: Mutex::new(remote_path), size: AtomicU64::new(data.len() as u64), inode: AtomicU64::new(0), links: AtomicU64::new(1), listed: false.into(), content: Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX) };
         let mut tree = TREE.lock();
         let node = new_node(&mut tree, Attr { mode, uid, gid, atime: now, mtime: now, ctime: now }, data, Some(remote));
         tree.nodes.insert(path, node.clone());
@@ -856,7 +866,7 @@ pub fn link(p:&Process,old:&str,new:&str,follow:bool)->R{
     match(&source.remote,&parent_node.remote){
         (Some(src),Some(dst))if Arc::ptr_eq(&src.mount,&dst.mount)=>{
             let old=src.path.lock().clone();let next=alloc::format!("{}/{}",dst.path.lock().trim_end_matches('/'),new.rsplit('/').next().ok_or(EINVAL)?);src.mount.link(&old,&next)?;
-            let remote=Remote{mount:src.mount.clone(),path:Mutex::new(next),size:AtomicU64::new(source.len()),inode:AtomicU64::new(source.inode()),links:AtomicU64::new(source.links()+1),listed:false.into(),content:Mutex::new(Weak::new())};
+            let remote=Remote{mount:src.mount.clone(),path:Mutex::new(next),size:AtomicU64::new(source.len()),inode:AtomicU64::new(source.inode()),links:AtomicU64::new(source.links()+1),listed:false.into(),content:Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX)};
             let attr=*source.attr.lock();let mut tree=TREE.lock();let node=new_node(&mut tree,attr,source.data.lock().clone(),Some(remote));tree.nodes.insert(new,node);drop(tree);source.refresh()?;
         }
         (None,None)=>{source.links.fetch_add(1,Ordering::AcqRel);TREE.lock().nodes.insert(new,source);}

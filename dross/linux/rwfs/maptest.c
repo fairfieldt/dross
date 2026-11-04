@@ -232,23 +232,45 @@ static void large(const char *path) {
     if (prober == 0) {
         /* Beside the mapping: lookups in the same mount, and listing its directory. */
         close(pipefd[1]);
-        double worst = 0, sum = 0;
-        long count = 0;
+        /* While only reading goes on, and then with this changing the filesystem too: the parent says when. */
+        double worst[2] = {0}, sum[2] = {0}, worst_change = 0, sum_change = 0;
+        long count[2] = {0};
+        int changing = 0;
         fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
         char c;
-        while (read(pipefd[0], &c, 1) != 0) {
+        char other[300], temp[300];
+        snprintf(temp, sizeof temp, "%s/prober", dir);
+        for (;;) {
+            ssize_t got = read(pipefd[0], &c, 1);
+            if (got == 0) break;
+            if (got == 1) changing = 1;
+            /* As ls -l does. */
             double t0 = now();
             struct stat s;
             stat(dir, &s);
             DIR *d = opendir(dir);
-            if (d) { while (readdir(d)) {} closedir(d); }
+            if (d) {
+                struct dirent *e;
+                while ((e = readdir(d))) { snprintf(other, sizeof other, "%s/%s", dir, e->d_name); lstat(other, &s); }
+                closedir(d);
+            }
             double t = now() - t0;
-            if (t > worst) worst = t;
-            sum += t;
-            count++;
+            if (t > worst[changing]) worst[changing] = t;
+            sum[changing] += t;
+            count[changing]++;
+            usleep(2000);
+            if (!changing) continue;
+            t0 = now();
+            int f = open(temp, O_CREAT | O_WRONLY, 0644);
+            if (f >= 0) { close(f); unlink(temp); }
+            t = now() - t0;
+            if (t > worst_change) worst_change = t;
+            sum_change += t;
             usleep(2000);
         }
-        printf("maptest: beside it, %ld stat+readdir: worst %.1f ms, mean %.2f ms\n", count, worst * 1000, sum / count * 1000);
+        for (int i = 0; i < 2; i++)
+            printf("maptest: beside it, %s, %ld listings with lstat: worst %.1f ms, mean %.2f ms\n", i ? "changing files too" : "only reading", count[i], worst[i] * 1000, count[i] ? sum[i] / count[i] * 1000 : 0);
+        printf("maptest: beside it, %ld create+unlink: worst %.1f ms, mean %.2f ms\n", count[1], worst_change * 1000, count[1] ? sum_change / count[1] * 1000 : 0);
         fflush(stdout);
         _exit(0);
     }
@@ -266,7 +288,10 @@ static void large(const char *path) {
     printf("maptest: one page from its middle: %.1f ms, %ld MiB of memory taken\n", (now() - t1) * 1000, (before - free_kb()) / 1024);
     t1 = now();
     uint64_t sum = 0;
-    for (off_t i = 0; i < st.st_size; i += 4096) sum += ((unsigned char *)a)[i];
+    for (off_t i = 0; i < st.st_size; i += 4096) {
+        sum += ((unsigned char *)a)[i];
+        if (i == st.st_size / 2 / 4096 * 4096 && write(pipefd[1], "c", 1) != 1) failures++;
+    }
     printf("maptest: touching every page %.2f s, sum %llu\n", now() - t1, (unsigned long long)sum);
     double t2 = now();
     void *b = mmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);

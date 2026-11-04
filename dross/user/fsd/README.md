@@ -238,6 +238,11 @@ A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 | STATFS (18) | none | `u64 blocks, free_blocks, inodes, free_inodes, block_size` |
 | UNMOUNT (19) | none | none, once the disk is clean; the server then exits |
 
+The kernel is this server's only client, so it counts its own requests that may change
+something, and asks for a file's details again only after one. A lookup beside a large
+read of a mapped file needs no request at all. The one exception is a mapped file's
+modification time when written back on the timer: it shows after the next change or msync.
+
 LIST entries are `u32 mode, uid, gid, u64 size, mtime_ns, inode,
 u16 name_len, target_len`, followed by name and symlink target.
 Inode information is `u64 inode, size, atime_ns, mtime_ns, ctime_ns,
