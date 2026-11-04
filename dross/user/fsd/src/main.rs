@@ -361,22 +361,26 @@ impl Snapshot {
     fn new(fd: i32) -> Result<Snapshot, i64> {
         Ok(Snapshot { fd, size: file_info(fd)?.size, off: 0, memory: None })
     }
+    /// The memory object for a file of `size` bytes, mapped here.
+    fn allocate(size: u64) -> Result<(Handle, u64, u64), i64> {
+        let bytes = (size.checked_add(4095).ok_or(-27)? & !4095).max(4096);
+        let mem = sys::mem_create(bytes, 0).map_err(|_| -12)?;
+        match sys::vm_map(mem, 0, bytes, 0, vm::READ | vm::WRITE) {
+            Ok(at) => Ok((mem, at, bytes)),
+            Err(_) => {
+                let _ = sys::close(mem);
+                Err(-12)
+            }
+        }
+    }
     /// Reads the next megabyte; true when the whole file has been read.
     fn step(&mut self) -> Result<bool, i64> {
         let at = match self.memory {
             Some((_, at, _)) => at,
             None => {
-                let bytes = (self.size.checked_add(4095).ok_or(-27)? & !4095).max(4096);
-                let mem = sys::mem_create(bytes, 0).map_err(|_| -12)?;
-                let at = match sys::vm_map(mem, 0, bytes, 0, vm::READ | vm::WRITE) {
-                    Ok(at) => at,
-                    Err(_) => {
-                        let _ = sys::close(mem);
-                        return Err(-12);
-                    }
-                };
-                self.memory = Some((mem, at, bytes));
-                at
+                let memory = Self::allocate(self.size)?;
+                self.memory = Some(memory);
+                memory.1
             }
         };
         if self.off == self.size {
@@ -416,31 +420,78 @@ fn snapshot_file(fd: i32) -> Result<(Vec<u8>, Handle), i64> {
     while !snapshot.step()? {}
     snapshot.finish()
 }
+/// A thread making a large file's memory object: the kernel takes half a second to zero 5 GiB, and the main thread
+/// has requests to serve meanwhile. `done` hands `result` over.
+struct Allocating {
+    size: u64,
+    wake: Handle,
+    thread: Handle,
+    done: core::sync::atomic::AtomicBool,
+    result: core::cell::UnsafeCell<Result<(Handle, u64, u64), i64>>,
+}
+extern "C" fn allocating(allocation: *const Allocating) -> ! {
+    // SAFETY: the main thread keeps this alive until `done`, and leaves `result` alone until then.
+    let a = unsafe { &*allocation };
+    unsafe { *a.result.get() = Snapshot::allocate(a.size) };
+    a.done.store(true, Ordering::Release);
+    let _ = sys::notify_signal(a.wake, 1);
+    sys::thread_exit()
+}
 /// A SNAPSHOT_ON request in progress: it gets a turn between other requests, whose reply goes on its own channel.
 struct Background {
     ch: Handle,
     snapshot: Snapshot,
+    allocating: Option<Box<Allocating>>,
+}
+#[derive(PartialEq)]
+enum Turn {
+    /// Nothing to do until the notification `wake`.
+    Waiting,
+    Reading,
+    Over,
 }
 impl Background {
-    fn start(ch: Handle, p: &CString) -> Result<Background, i64> {
+    fn start(ch: Handle, p: &CString, wake: Handle) -> Result<Background, i64> {
         let mut fd = 0;
         check(unsafe { lwext4::oscar_open(p.as_ptr(), 0, &mut fd) })?;
-        match Snapshot::new(fd) {
-            Ok(snapshot) => Ok(Background { ch, snapshot }),
+        let snapshot = match Snapshot::new(fd) {
+            Ok(snapshot) => snapshot,
             Err(e) => {
                 let _ = unsafe { lwext4::oscar_close(fd) };
-                Err(e)
+                return Err(e);
+            }
+        };
+        let mut a = Box::new(Allocating { size: snapshot.size, wake, thread: Handle(0), done: false.into(), result: Err(-5).into() });
+        // Without a thread, the first step allocates.
+        let allocating = match sys::thread_start(allocating as *const () as u64, &*a as *const Allocating as u64, u64::MAX, 64 << 10) {
+            Ok(thread) => { a.thread = thread; Some(a) }
+            Err(_) => None,
+        };
+        Ok(Background { ch, snapshot, allocating })
+    }
+    fn turn(&mut self) -> Turn {
+        if let Some(a) = &self.allocating {
+            if !a.done.load(Ordering::Acquire) {
+                return Turn::Waiting;
+            }
+            let _ = sys::close(a.thread);
+            // SAFETY: `done`: the thread has finished with it.
+            let result = core::mem::replace(unsafe { &mut *a.result.get() }, Err(-5));
+            self.allocating = None;
+            match result {
+                Ok(memory) => self.snapshot.memory = Some(memory),
+                Err(e) => {
+                    let _ = sys::channel_write(self.ch, &e.to_le_bytes(), &[]);
+                    return Turn::Over;
+                }
             }
         }
-    }
-    /// One turn; true when this one is over and its reply sent.
-    fn turn(&mut self) -> bool {
         // The kernel closes its end when the thread waiting for this reply is killed.
         if matches!(sys::channel_read(self.ch, &mut [], &mut [], 0), Err(e) if !matches!(e, dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait)) {
-            return true;
+            return Turn::Over;
         }
         match self.snapshot.step() {
-            Ok(false) => false,
+            Ok(false) => Turn::Reading,
             Ok(true) => {
                 let empty = Snapshot { fd: self.snapshot.fd, size: 0, off: 0, memory: None };
                 match core::mem::replace(&mut self.snapshot, empty).finish() {
@@ -451,15 +502,17 @@ impl Background {
                     }
                     Err(e) => { let _ = sys::channel_write(self.ch, &e.to_le_bytes(), &[]); }
                 }
-                true
+                Turn::Over
             }
             Err(e) => {
                 let _ = sys::channel_write(self.ch, &e.to_le_bytes(), &[]);
-                true
+                Turn::Over
             }
         }
     }
-    fn close(self) {
+    fn close(mut self) {
+        // Only at exit: a thread still allocating keeps using this.
+        core::mem::forget(self.allocating.take());
         let _ = unsafe { lwext4::oscar_close(self.snapshot.fd) };
         let _ = sys::close(self.ch);
     }
@@ -724,13 +777,24 @@ fn main(boot: Handle) -> i32 {
         // A megabyte of one large read at a time, then whatever else has come in. A writable mount finishes the read
         // first, so that it doesn't see a later write.
         while !background.is_empty() {
-            next = if next + 1 < background.len() { next + 1 } else { 0 };
-            progress = true;
-            if background[next].turn() {
-                background.swap_remove(next).close();
+            let mut waiting = true;
+            for _ in 0..background.len() {
+                next = if next + 1 < background.len() { next + 1 } else { 0 };
+                let turn = background[next].turn();
+                if turn == Turn::Over {
+                    background.swap_remove(next).close();
+                }
+                if turn != Turn::Waiting {
+                    waiting = false;
+                    break;
+                }
             }
+            progress |= !waiting;
             if readonly {
                 break;
+            }
+            if waiting {
+                sys::yield_now();
             }
         }
         // Observe closed file capabilities before allocating another inode.
@@ -803,7 +867,7 @@ fn main(boot: Handle) -> i32 {
                     let started = (|| {
                         background.try_reserve(1).map_err(|_| -12)?;
                         let p = path(req.get(4..n).ok_or(-22)?)?;
-                        background.push(Background::start(ch, &p)?);
+                        background.push(Background::start(ch, &p, ready)?);
                         Ok((0i64.to_le_bytes().to_vec(), None))
                     })();
                     if started.is_err() {
