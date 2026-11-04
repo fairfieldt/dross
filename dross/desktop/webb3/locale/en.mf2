@@ -92,4 +92,5 @@ harness = {{Agent}}
 connecting = {{Connecting…}}
 offline = {{Can't reach the server: {$why}}}
 no_key = {{No device key. Add one to init.conf.}}
+no_certificates = {{Can't read the certificates to trust. Check them in init.conf.}}
 signed_out = {{The server didn't accept the device key.}}

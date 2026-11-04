@@ -243,9 +243,29 @@ class NetworkedMachine:
         to_png(self.destination / f'{name}.ppm', self.destination / f'{name}.png')
 
 
-def webb3():
-    """Native webb3 under the CPU window server, against a fake server on this machine, through the e1000 and
-    Netstack3. It has its network and key by grant. Lists its tasks, opens one with its picture and sends it a message."""
+def certificates(destination, name):
+    """An authority, a certificate from it for `name`, and another authority: (authority, certificate, key, other)."""
+    def authority(stem):
+        run('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '30',
+            '-subj', f'/CN={stem}', '-keyout', destination / f'{stem}.key', '-out', destination / f'{stem}.pem',
+            stderr=subprocess.DEVNULL)
+        return destination / f'{stem}.pem'
+    trusted, other = authority('test-authority'), authority('other-authority')
+    key, request, certificate = destination / 'server.key', destination / 'server.csr', destination / 'server.pem'
+    run('openssl', 'req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-subj', f'/CN={name}',
+        '-keyout', key, '-out', request, stderr=subprocess.DEVNULL)
+    extensions = destination / 'server.ext'
+    extensions.write_text(f'subjectAltName=DNS:{name}\n')
+    run('openssl', 'x509', '-req', '-in', request, '-CA', trusted, '-CAkey', destination / 'test-authority.key',
+        '-CAcreateserial', '-days', '30', '-extfile', extensions, '-out', certificate, stderr=subprocess.DEVNULL)
+    return trusted, certificate, key, other
+
+
+def webb3(tls=None):
+    """Native webb3 under the CPU window server, against a fake server on this machine that it finds by name, through
+    the e1000 and Netstack3. It has its network and key by grant. Lists its tasks, opens one with its pictures and
+    sends it a message. With `tls` 'good' it does so over TLS; with 'other', the server's certificate is from an
+    authority it doesn't trust, so nothing may be sent."""
     sys.path.insert(0, str(here))
     import fake_webb3
     destination = desktop / 'target/ui-webb3'
@@ -263,21 +283,41 @@ def webb3():
     seed = destination / 'entropy.seed'
     seed.write_bytes(os.urandom(32))
     modules.append(('entropy.seed', seed))
-    key = destination / 'webb3-key'
-    key.write_text(fake_webb3.KEY)
-    modules.append(('webb3-key', key))
+    device_key = destination / 'webb3-key'
+    device_key.write_text(fake_webb3.KEY)
+    modules.append(('webb3-key', device_key))
+    grant = ''
+    served = {}
+    if tls:
+        trusted, certificate, private, other = certificates(destination, fake_webb3.NAME)
+        modules.append(('webb3-ca', trusted if tls == 'good' else other))
+        grant = '@module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch'
+        served = {'certificate': certificate, 'key': private}
     rootfs = destination / 'empty.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
         pass
-    server = fake_webb3.Server()
+    server = fake_webb3.Server(**served)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     conf = destination / 'init.conf'
-    conf.write_text((here / 'qemu-webb3-init.conf').read_text().replace('PORT', str(server.port)))
+    conf.write_text((here / 'qemu-webb3-init.conf').read_text().replace('TLS', grant)
+                    .replace('DNSPORT', str(server.dns.port)).replace('PORT', str(server.port)))
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
     machine = NetworkedMachine(destination)
     until, shot, press = machine.until, machine.shot, machine.press
     log, monitor = machine.log, machine.monitor
+
+    if tls == 'other':
+        until('a refused handshake', lambda: server.refused >= 2)
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(str(monitor))
+            shot(connection, 'refused')
+            connection.sendall(b'quit\n')
+        machine.qemu.wait(timeout=30)
+        if server.requests:
+            raise SystemExit(f'webb3 failed: sent {server.requests} to a server it should not trust; see {log}')
+        print('webb3: refused an untrusted server, and sent it nothing')
+        return
 
     until('the lists', lambda: all(server.seen('GET', path) for path in
                                    ['/api/sessions?', '/api/inbox', '/api/permissions', '/api/machines', '/api/events?list=1']))
@@ -336,7 +376,7 @@ def chat_network():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     conf = destination / 'init.conf'
     conf.write_text((here / 'qemu-chat-network-init.conf').read_text()
-                    .replace('DNSPORT', str(server.dns_port)).replace('PORT', str(server.port)))
+                    .replace('DNSPORT', str(server.dns.port)).replace('PORT', str(server.port)))
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
     machine = NetworkedMachine(destination)
@@ -347,7 +387,7 @@ def chat_network():
         machine.shot(connection, 'open')
         machine.press(connection, *'hi')
         machine.press(connection, 'ret')
-        machine.until('the name lookup', lambda: (fake_trashcan.NAME, 1) in server.names)
+        machine.until('the name lookup', lambda: (fake_trashcan.NAME, 1) in server.dns.names)
         machine.until('the model list', lambda: server.seen('GET', '/v1/models'))
         machine.until('the message', lambda: server.seen('POST', '/v1/responses'))
         time.sleep(3)
@@ -372,6 +412,10 @@ def main():
         return apps()
     if '--webb3' in sys.argv:
         return webb3()
+    if '--webb3-tls' in sys.argv:
+        return webb3('good')
+    if '--webb3-untrusted' in sys.argv:
+        return webb3('other')
     # With --chat, the real chat program, with no server to reach. With --demo, the demo beside
     # Doom, with a short hold. Otherwise the toolkit check.
     chat = '--chat' in sys.argv

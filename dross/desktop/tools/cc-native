@@ -1,0 +1,8 @@
+#!/bin/sh
+# The C compiler for libraries in native programs: Zig, with musl's headers and no libc, as for fsd's lwext4. Drops the
+# --target the cc crate adds, which Zig spells differently.
+for a in "$@"; do
+    shift
+    case "$a" in --target=*) ;; *) set -- "$@" "$a" ;; esac
+done
+exec zig cc -target x86_64-linux-musl -ffreestanding -fno-stack-protector -fno-pic -fno-sanitize=undefined -DNDEBUG "$@"

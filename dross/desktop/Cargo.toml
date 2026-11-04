@@ -1,7 +1,11 @@
 [workspace]
-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "notepad", "launcher", "webb3", "host", "native", "chat", "http", "gpu", "doom"]
-default-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "term", "notepad", "launcher", "webb3", "host", "chat", "http"]
+members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "notepad", "launcher", "webb3", "host", "native", "chat", "http", "tls", "gpu", "doom"]
+default-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "term", "notepad", "launcher", "webb3", "host", "chat", "http", "tls"]
 resolver = "2"
+
+[patch.crates-io]
+# Builds for native programs: vendor/ring/PROVENANCE.md.
+ring = { path = "vendor/ring" }
 
 [profile.release]
 panic = "abort"

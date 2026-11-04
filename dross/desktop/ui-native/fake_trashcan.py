@@ -1,6 +1,8 @@
-"""A trashcan server and a name server for test-qemu.py --chat-network. Records what the client asks."""
-import json, socket, struct, threading
+"""A trashcan server, with a name server, for test-qemu.py --chat-network. Records what the client asks."""
+import json, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from fake_dns import NameServer
 
 NAME = 'trashcan.test'
 REPLY = ['Scram', ', ', 'I am busy', '!']
@@ -45,18 +47,11 @@ class Server(ThreadingHTTPServer):
         super().__init__(('127.0.0.1', 0), Handler)
         self.lock = threading.Lock()
         self.requests = []
-        self.names = []
-        self.dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.dns.bind(('127.0.0.1', 0))
-        threading.Thread(target=self.answer_names, daemon=True).start()
+        self.dns = NameServer(NAME)
 
     @property
     def port(self):
         return self.server_address[1]
-
-    @property
-    def dns_port(self):
-        return self.dns.getsockname()[1]
 
     def record(self, method, path, body, host):
         with self.lock:
@@ -65,23 +60,3 @@ class Server(ThreadingHTTPServer):
     def seen(self, method, path):
         with self.lock:
             return [r for r in self.requests if r[0] == method and r[1] == path]
-
-    def answer_names(self):
-        """A record for NAME, in 10.0.2.2, the guest's address for this machine; no data for other questions."""
-        while True:
-            query, peer = self.dns.recvfrom(512)
-            labels, at = [], 12
-            while query[at]:
-                labels.append(query[at + 1:at + 1 + query[at]].decode())
-                at += query[at] + 1
-            kind = struct.unpack('>H', query[at + 1:at + 3])[0]
-            question = query[12:at + 5]
-            name = '.'.join(labels)
-            with self.lock:
-                self.names.append((name, kind))
-            answer = b''
-            if name == NAME and kind == 1:
-                answer = b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + bytes([10, 0, 2, 2])
-            code = 0 if name == NAME else 3
-            header = query[:2] + struct.pack('>HHHHH', 0x8180 | code, 1, 1 if answer else 0, 0, 0)
-            self.dns.sendto(header + question + answer, peer)

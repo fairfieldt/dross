@@ -10,7 +10,7 @@ default = ["std"]
 # Tests and the examples.
 std = ["serde_json/std", "oscar-http/std"]
 # The program itself: native on dross. Build with --no-default-features for x86_64-unknown-none.
-app = ["oscar-http/native", "dep:dross-rt", "dep:dross-abi", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native"]
+app = ["oscar-http/native", "dep:oscar-tls", "oscar-tls/native", "dep:dross-rt", "dep:dross-abi", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
@@ -18,6 +18,7 @@ oscar-intl = { path = "../intl" }
 oscar-text = { path = "../text" }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 oscar-http = { path = "../http" }
+oscar-tls = { path = "../tls", optional = true }
 # Markdown in transcripts. No HTML output or command line.
 pulldown-cmark = { path = "../vendor/pulldown-cmark" }
 # Pictures in transcripts: nearly all PNG and JPEG.

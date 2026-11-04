@@ -1,6 +1,7 @@
 //! oscar-webb3: a native program on dross. Bootstrap: `window`, `network` and `resolver` (the network service),
-//! `key` (a memory object holding the device key), fonts as `file/NAME`, values `webb3` (the server, HOST:PORT),
-//! `width`, `height`, `locale`.
+//! `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
+//! `file/NAME`, values `webb3` (the server, HOST:PORT), `epoch` (the time at boot, for checking certificates), `width`,
+//! `height`, `locale`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -8,8 +9,10 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sync::channel, sys};
 use oscar_http::native::NativeNetwork;
+use oscar_tls::{MaybeTls, TlsConnector};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
@@ -23,16 +26,32 @@ fn random() -> [u8; 16] {
     bytes
 }
 
-/// The key in a memory object, which may hold more than it: a boot module is whole pages.
-fn read_key(memory: Handle) -> Option<String> {
+/// What a memory object holds, up to the padding of a boot module, which is whole pages.
+fn read_text(memory: Handle) -> Option<String> {
     let size = sys::mem_size(memory).ok()?;
     let at = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
     // SAFETY: mapped readable for `size` bytes just now, and unmapped after this copy.
     let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) }.to_vec();
     let _ = sys::vm_unmap(at, size);
     let text = String::from_utf8(bytes).ok()?;
-    let key = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-    (!key.is_empty()).then(|| key.to_string())
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Seconds since 1970 when the machine booted, from `epoch`. No clock is set until it's known.
+static BOOT_EPOCH: AtomicU64 = AtomicU64::new(0);
+fn now() -> Option<u64> {
+    let boot = BOOT_EPOCH.load(Ordering::Relaxed);
+    (boot != 0).then(|| boot + sys::clock() / 1_000_000_000)
+}
+
+/// TLS if the program was given certificates to trust. Certificates that can't be read mean no connections.
+fn connector(b: &Bootstrap) -> Result<MaybeTls<NativeNetwork>, String> {
+    let inner = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
+    let Some(ca) = b.handle("ca") else { return Ok(MaybeTls::Plain(inner)) };
+    let roots = read_text(ca).ok_or(String::from("no certificates"))?;
+    BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
+    Ok(MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now)? }))
 }
 
 dross_rt::main!(main);
@@ -69,13 +88,16 @@ fn main(bootstrap: Handle) -> i32 {
     };
     let mut app = App::build(&mut ui, random);
     let _ = ui.set_resizable(oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT);
-    let key = b.handle("key").and_then(read_key).unwrap_or_default();
+    let key = b.handle("key").and_then(read_text).unwrap_or_default();
     let address = b.value("webb3").map(String::from).unwrap_or_default();
     let mut net = None;
+    let connector = connector(&b);
     if key.is_empty() || address.is_empty() {
         app.say(&mut ui, m::no_key());
-    } else {
-        let connector = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
+    } else if let Err(why) = connector {
+        println!("webb3: {why}");
+        app.say(&mut ui, m::no_certificates());
+    } else if let Ok(connector) = connector {
         let (news, arrivals) = channel();
         net = Some((
             Net::start(Client { connector, address, key }, move |item| {

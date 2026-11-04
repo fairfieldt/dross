@@ -1,8 +1,11 @@
 """A webb3 server for test-qemu.py --webb3: one task, with a message and a picture. Records what the client asks."""
-import base64, hashlib, json, struct, threading, zlib
+import base64, hashlib, json, ssl, struct, threading, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from fake_dns import NameServer
+
 KEY = 'webb3-test-key'
+NAME = 'webb3.test'
 TASK = 'claude:1'
 
 
@@ -64,6 +67,11 @@ ITEMS = [
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+
+    def setup(self):
+        if self.server.tls:
+            self.request.do_handshake()
+        super().setup()
 
     def log_message(self, *args):
         pass
@@ -127,12 +135,28 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self):
+    def __init__(self, certificate=None, key=None):
         # On loopback: QEMU's user network connects from this machine for the guest's 10.0.2.2.
         super().__init__(('127.0.0.1', 0), Handler)
+        self.tls = None
+        if certificate:
+            self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.tls.load_cert_chain(certificate, key)
+        self.dns = NameServer(NAME)
+        self.refused = 0
         self.done = threading.Event()
         self.lock = threading.Lock()
         self.requests = []
+
+    def get_request(self):
+        connection, peer = super().get_request()
+        if self.tls:
+            connection = self.tls.wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
+        return connection, peer
+
+    def handle_error(self, request, client_address):
+        with self.lock:
+            self.refused += 1
 
     @property
     def port(self):

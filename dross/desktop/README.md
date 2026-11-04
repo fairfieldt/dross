@@ -62,11 +62,12 @@ session supervisor
 | `msgc/`, `intl/` | Message catalogs compiled at build time, and the runtime that formats them |
 | `chat-window/` | The chat window |
 | `http/` | HTTP/1.1 over any byte stream, on either network |
+| `tls/` | TLS 1.3 between that and TCP: `rustls` and `ring` |
 | `term/` | A terminal with tabs |
 | `notepad/` | A basic text editor |
 | `launcher/` | Cmd+Space, type a program's name, Enter |
 | `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
-| `vendor/` | `pulldown-cmark` without `std`, for Markdown in native programs |
+| `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
 | `core/src/app.rs` | Trash/Terminal client, dock and front panel, upload/acknowledgement lifecycle |
@@ -99,6 +100,9 @@ native unix-netd ... @webb3net=native/connect
 native oscar-launcher ... @module/oscar-webb3=module/oscar-webb3 @webb3net=grant/oscar-webb3/network @module/webb3-key=grant/oscar-webb3/key %webb3=HOST:PORT
 ```
 
+With a `ca` grant, a memory object of PEM certificates, webb3 uses TLS 1.3 and trusts only those. Pass `%epoch=$boot-epoch`
+for checking dates; without it no certificate is accepted. Without a `ca` grant it uses plain HTTP.
+
 ## Oscar chat
 
 `chat/` talks to Oscar the Grouch through a trashcan server's Responses API: `oscar-chat` in a terminal, and
@@ -130,6 +134,8 @@ ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
+ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl
 ui-native/test-qemu.py --demo
 ui-native/test-qemu.py --play   # the demo in a window, to use by hand
 cargo clippy --workspace --all-targets -- -D warnings
