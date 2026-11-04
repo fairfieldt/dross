@@ -5,7 +5,12 @@ endpoints. It is a native development fixture, not a public power service.
 Run it on CPU 0. It never discovers or steals a service endpoint.
 
 Required handles are `gpu`, `usb0`, `usb1`, and `acpi`. Optional `window`
-pauses a live compositor and reacquires its output after restoration.
+pauses a live compositor and reacquires its output after restoration. Optional
+`touch` pauses the retained I²C-HID service before GPU/USB/PCI suspension and
+resumes it after firmware and driver restoration, before compositor repaint.
+Its TIP1/TIA1 sequence, status, state and reserved fields are checked exactly.
+Supply this endpoint whenever the image runs the touch service; omitting it
+is valid only when that service is absent.
 `stage=preflight` and `stage=sleep` additionally require `pci-power` and
 `system` (the system resource with WRITE rights).
 
@@ -60,5 +65,10 @@ Freeze/Restore/Thaw, kernel preflight and actual S3 remain separate checks.
 for initial readiness and both phase acknowledgements; a retained external
 client must verify its pixels afterward. Boot74 supplied that evidence.
 Neither fixture's zero exit alone proves retained client state or display
-output. The GPU-only retained cycle still has a measured 200 MHz DPM limit;
-full system sleep has not yet been tested.
+output. Boot83's corrected Linux IP ordering improved post-cycle rendering
+to 6,582–6,721 exact frames per 15 seconds, compared with the earlier 1,340 at
+200 MHz. Post-cycle voltage, power and idle clocks remain abnormal and work
+remains 26–28% below cold startup. Full system sleep has not yet been tested.
+
+The optional touch path has CPU ordering/failure coverage. Native touch pause,
+resume and input survival require their own hardware evidence.

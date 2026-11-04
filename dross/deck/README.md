@@ -9,14 +9,18 @@ unchanged Linux GPU IP blocks through gpud's native adapter. Both xHCI
 controllers enumerate their supported HID interfaces. The owner verified
 physical touchpad operation on 2026-11-04. Boot80 also recorded physical
 A/B/X/Y, shoulder, Steam, QAM, stick-click and trigger presses/releases, plus
-both stick and trigger axes. Volume, power, grips and D-pad were not attempted.
-The touchscreen descriptor decoder is corrected, but the attempted taps
-produced no raw reports; transport initialization remains under investigation.
+both stick and trigger axes. Boot83 recorded IRQ-driven touchscreen reports,
+decoded pointer motion/press/release, all four grips and D-pad directions,
+both volume keys, and the ACPI Power event. These establish input delivery;
+volume changes and a Power-to-suspend action are not yet connected.
 Battery/EC telemetry and the stock SMU automatic policy work. Native Wi-Fi
 associated with WPA2/CCMP and passed an exact 8 MiB SSH upload/download using
 Wi-Fi as the sole network interface. Full system suspend/resume remains in
 progress; boot79 passed preparation, RTC arming and checked abort without
-entering S3. A retained GPU-only cycle still leaves clocks at 200 MHz.
+entering S3. Following Linux's GPU IP ordering improved retained-cycle
+rendering from 1,340 to 6,582–6,721 exact frames per 15 seconds in boot83.
+Post-cycle voltage, power and idle clocks still differ from cold startup,
+and rendering remains 26–28% slower; full DPM recovery is not accepted.
 
 Accepted checks include eight-CPU startup, AMD-Vi isolation, PSP firmware
 loading, all 12 GPU rings, four-level client address spaces, exact RADV pixels,
@@ -28,6 +32,12 @@ interactive watchdog survived beyond two minutes and recovered after its
 feeder stopped. Exact images, source and logs are archived under
 `results/deck-20261103/` and `results/deck-20261104/`; see the later sections and
 `driver/docs/vangogh.md`.
+
+Boot83 also stopped both firmware storage controllers with interrupts and
+BME off, retaining their leases without issuing media I/O. This supports
+suspend preparation; it does not provide NVMe or SD storage drivers. The LPC
+fabric gate still refuses eSPI bus-master permission until its independent
+slave configuration and outstanding-transaction requirements are established.
 
 ## Hardware and recovery
 
