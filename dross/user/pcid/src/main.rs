@@ -37,6 +37,8 @@ struct Pcid {
     irq: Handle,
     iommu: Handle,
     functions: Vec<Function>,
+    kernel_owned: Vec<u16>,
+    power: pcid::power::Session,
 }
 
 impl Pcid {
@@ -60,14 +62,8 @@ impl Pcid {
         }
     }
     fn write(&self, bdf: u16, off: u16, size: u8, value: u32) {
-        let shift = (off & 3) * 8;
-        let mask = match size {
-            1 => 0xffu32,
-            2 => 0xffff,
-            _ => u32::MAX,
-        } << shift;
-        let old = if size == 4 { 0 } else { self.r32(bdf, off) };
-        self.w32(bdf, off, old & !mask | (value << shift) & mask);
+        // Adjacent status may contain W1C bits; use the actual bus width.
+        unsafe { pcid::ecam::write(self.cfg(bdf,off),size,value); }
     }
 
     fn capability(&self, bdf: u16, id: u8) -> Option<u16> {
@@ -144,9 +140,15 @@ impl Pcid {
                         }
                         continue;
                     }
-                    let header = self.read(bdf, 0xe, 1);
-                    let class = self.r32(bdf, 8) >> 8;
-                    let bars = if header & 0x7f == 0 { self.bars(bdf) } else { [Bar::default(); 6] };
+                    let header = self.read(bdf, 0xe, 1) as u8;
+                    let class_revision = self.r32(bdf, 8);
+                    let class = class_revision >> 8;
+                    let bars = if self.kernel_owned.contains(&bdf) {
+                        [Bar::default(); 6]
+                    } else {
+                        pcid::enumeration::standard_bars(id, class_revision, header,
+                            || self.bars(bdf)).unwrap_or([Bar::default(); 6])
+                    };
                     let info = Info { bdf, vendor: id as u16, device: (id >> 16) as u16, class, bars };
                     let (msi_cap, msix_cap) = (self.capability(bdf, 0x05), self.capability(bdf, 0x11));
                     self.functions.push(Function { info, owner: None, domain: None, irqs: Vec::new(), msix_table: None, msi_cap, msix_cap });
@@ -195,6 +197,10 @@ impl Pcid {
     }
 
     fn handle(&mut self, client: usize, r: Request, sent: &[Handle]) -> (Vec<u8>, Vec<Handle>) {
+        if !self.power.running() && !matches!(r.op,op::LIST|op::FIND|op::CONFIG_READ) {
+            for &handle in sent {let _=sys::close(handle);}
+            return (pci::reply(Err(Error::Busy),&[]),Vec::new());
+        }
         let mut out = Vec::new();
         let res = self.handle_inner(client, r, sent, &mut out);
         match res {
@@ -219,6 +225,7 @@ impl Pcid {
             }
             op::OPEN => {
                 let i = self.find(r.bdf)?;
+                if self.kernel_owned.contains(&self.functions[i].info.bdf) {return Err(Error::AccessDenied);}
                 let f = &mut self.functions[i];
                 match f.owner {
                     Some(o) if o != client => return Err(Error::Busy),
@@ -228,14 +235,14 @@ impl Pcid {
             }
             op::CONFIG_READ => {
                 let i = self.owned(r.bdf, client)?;
-                if r.a + r.b > 0x1000 || ![1, 2, 4].contains(&r.b) || r.a % r.b != 0 {
+                if ![1, 2, 4].contains(&r.b) || r.a>0x1000-r.b || r.a % r.b != 0 {
                     return Err(Error::InvalidArgs);
                 }
                 Ok((self.read(self.functions[i].info.bdf, r.a as u16, r.b as u8) as u64, Vec::new()))
             }
             op::CONFIG_WRITE => {
                 let i = self.owned(r.bdf, client)?;
-                if ![1, 2, 4].contains(&r.b) || r.a % r.b != 0 {
+                if ![1, 2, 4].contains(&r.b) || r.a % r.b != 0 || r.a>0x1000-r.b {
                     return Err(Error::InvalidArgs);
                 }
                 if !self.write_allowed(&self.functions[i], r.a as u16, r.b as u8) {
@@ -294,20 +301,8 @@ impl Pcid {
                         let _ = sys::close(irq);
                         return Err(Error::OutOfRange);
                     }
-                    let table = match self.functions[i].msix_table {
-                        Some(t) => t,
-                        None => {
-                            let t = self.r32(bdf, cap + 4);
-                            let bar = self.functions[i].info.bars[(t & 7) as usize];
-                            let at = bar.phys + (t & !7) as u64;
-                            let base = at & !0xfff;
-                            let size = (at + ((ctl & 0x7ff) as u64 + 1) * 16 - base).next_multiple_of(4096);
-                            let m = sys::mem_physical(self.physical, base, size)?;
-                            let v = sys::vm_map(m, 0, size, 0, vm::READ | vm::WRITE)? + (at - base);
-                            self.functions[i].msix_table = Some(v);
-                            v
-                        }
-                    };
+                    self.map_msix_table(i)?;
+                    let table=self.functions[i].msix_table.unwrap();
                     // Enabled with every vector masked, then this entry programmed and unmasked.
                     self.write(bdf, cap + 2, 2, ctl | 1 << 15 | 1 << 14);
                     let e = (table + r.c * 16) as *mut u32;
@@ -384,6 +379,10 @@ impl Pcid {
     }
     /// The client is gone: quiesce its functions.
     fn release(&mut self, client: usize) {
+        if !self.power.running() {
+            if self.functions.iter().any(|f|f.owner==Some(client)) {self.power.disconnected();}
+            return;
+        }
         for i in 0..self.functions.len() {
             if self.functions[i].owner == Some(client) {
                 if self.release_function(i).is_err() { println!("{} remains quarantined", pci::bdf_string(self.functions[i].info.bdf)); }
@@ -391,6 +390,85 @@ impl Pcid {
         }
     }
 
+    fn map_msix_table(&mut self,i:usize)->Result<(),Error> {
+        if self.functions[i].msix_table.is_some(){return Ok(());}
+        let f=&self.functions[i];let cap=f.msix_cap.ok_or(Error::NotFound)?;
+        let ctl=self.read(f.info.bdf,cap+2,2);
+        let table=self.r32(f.info.bdf,cap+4);
+        let bar=f.info.bars.get((table&7) as usize).ok_or(Error::OutOfRange)?;
+        let offset=(table&!7) as u64;let bytes=((ctl&0x7ff) as u64+1)*16;
+        if bar.flags&Bar::IO!=0 || offset.checked_add(bytes).is_none_or(|end|end>bar.size){return Err(Error::OutOfRange);}
+        let at=bar.phys.checked_add(offset).ok_or(Error::OutOfRange)?;
+        let base=at&!0xfff;let size=(at.checked_add(bytes).ok_or(Error::OutOfRange)?-base).next_multiple_of(4096);
+        let memory=sys::mem_physical(self.physical,base,size)?;
+        let mapped=sys::vm_map(memory,0,size,0,vm::READ|vm::WRITE);
+        let _=sys::close(memory);
+        self.functions[i].msix_table=Some(mapped?+(at-base));Ok(())
+    }
+    fn power_request(&mut self,bytes:&[u8])->[u8;pcid::power::REPLY_LEN] {
+        let Some(request)=pcid::power::Request::decode(bytes) else {return self.power.reply(Error::InvalidArgs as i64);};
+        if request.opcode==1 && self.power.running() {
+            for i in 0..self.functions.len() {
+                let f=&self.functions[i];
+                if f.owner.is_some() && f.msix_cap.is_some_and(|at|self.read(f.info.bdf,at+2,2)&0x8000!=0) {
+                    if let Err(error)=self.map_msix_table(i){return self.power.reply(error as i64);}
+                }
+            }
+        }
+        let inventory=self.functions.iter().map(|f|pcid::power::Function {
+            bdf:f.info.bdf,kernel_owned:self.kernel_owned.contains(&f.info.bdf),
+            retention:pcid::power::Retention {owner:f.owner,domain:f.domain.map(|h|h.0),irqs:f.irqs.iter().map(|h|h.0).collect()},
+        }).collect::<Vec<_>>();
+        let mut session=core::mem::take(&mut self.power);
+        let result=session.command(&mut PowerHost(self),&inventory,request);
+        let status=result.map_or_else(|e| {
+            println!("power: {:?} stage {:?} {:04x} offset {:#x}: {:?}; resources retained",session.state(),session.stage(),e.bdf,e.offset,e.error);
+            if request.opcode==1 && session.stage()==pcid::power::Stage::Preflight {
+                self.log_bus_masters("unowned",true);
+            }
+            Error::Busy as i64
+        },|()|0);
+        if status==0 && request.opcode!=4 {println!("power: epoch {} {:?}, {} functions; IRQ/domain allocations retained",session.epoch(),session.state(),session.count());}
+        let reply=session.reply(status);self.power=session;reply
+    }
+    fn log_bus_masters(&self,label:&str,unowned_only:bool) {
+        let mut count=0;
+        for f in &self.functions {
+            if (unowned_only&&f.owner.is_some())||self.kernel_owned.contains(&f.info.bdf){continue;}
+            let command=self.read(f.info.bdf,4,2);
+            if command&4==0 {continue;}
+            if count<64 {
+                println!("power: {label} BME {:04x} id{:08x} class{:06x} command{command:#06x}{}",f.info.bdf,self.r32(f.info.bdf,0),self.r32(f.info.bdf,8)>>8,
+                    if self.read(f.info.bdf,0xe,1)&0x7f==1&&f.info.class==0x060400 {" (pcid bridge)"}else{""});
+            }
+            count+=1;
+        }
+        if count>64 {println!("power: {label} {} additional bus masters omitted",count-64);}
+    }
+
+}
+
+struct PowerHost<'a>(&'a Pcid);
+impl pcid::power::Host for PowerHost<'_> {
+    fn root_bus(&self)->u8 {self.0.first_bus}
+    fn read(&mut self,bdf:u16,offset:u16,width:u8)->u32 {self.0.read(bdf,offset,width)}
+    fn write(&mut self,bdf:u16,offset:u16,width:u8,value:u32) {self.0.write(bdf,offset,width,value);}
+    fn table_read(&mut self,bdf:u16,entry:u16,word:u8)->Option<u32> {
+        let i=self.0.find(bdf as u32).ok()?;let f=&self.0.functions[i];
+        if word>3 || entry as u32>self.0.read(bdf,f.msix_cap?+2,2)&0x7ff {return None;}
+        let at=f.msix_table?+entry as u64*16+word as u64*4;
+        Some(unsafe{(at as *const u32).read_volatile()})
+    }
+    fn table_write(&mut self,bdf:u16,entry:u16,word:u8,value:u32)->bool {
+        let Ok(i)=self.0.find(bdf as u32)else{return false;};let f=&self.0.functions[i];
+        let (Some(table),Some(cap))=(f.msix_table,f.msix_cap)else{return false;};
+        if word>3 || entry as u32>self.0.read(bdf,cap+2,2)&0x7ff {return false;}
+        unsafe{((table+entry as u64*16+word as u64*4) as *mut u32).write_volatile(value)};true
+    }
+    fn delay_ms(&mut self,ms:u32) {
+        let end=sys::after_ms(ms as u64);
+        while sys::clock()<end {sys::yield_now();}
+    }
 }
 
 fn class_name(class: u32) -> &'static str {
@@ -428,9 +506,17 @@ fn main(boot: Handle) -> i32 {
         irq: b.handle("resource/irq").expect("irq"),
         iommu: b.handle("resource/iommu").expect("iommu"),
         functions: Vec::new(),
+        kernel_owned:b.value("kernel-owned-bdfs").unwrap_or("").split_whitespace().map(|v| {
+            v.strip_prefix("0x").map_or_else(||v.parse::<u16>(),|hex|u16::from_str_radix(hex,16)).expect("kernel-owned BDF")
+        }).collect(),
+        power:pcid::power::Session::default(),
     };
     let t0 = sys::clock();
     p.enumerate(last);
+    if b.handle("power").is_some() {
+        println!("power: trusted kernel-owned PCI BDFs {:04x?}",p.kernel_owned);
+        p.log_bus_masters("firmware",false);
+    }
     println!("{} functions on buses {}-{} in {} us", p.functions.len(), first, last, (sys::clock() - t0) / 1000);
     for f in &p.functions {
         let mut bars = String::new();
@@ -456,15 +542,32 @@ fn main(boot: Handle) -> i32 {
     }
 
     let clients: Vec<Handle> = b.handles.iter().filter(|(n, _)| n.starts_with("client/")).map(|(_, h)| *h).collect();
+    let mut power=b.handle("power");
+    assert!(clients.len()<=if power.is_some(){63}else{64},"pcid client notification bits");
     let n = sys::notify_create().unwrap();
     for (i, &c) in clients.iter().enumerate() {
         sys::channel_bind(c, n, 1 << i).unwrap();
     }
+    if let Some(channel)=power {sys::channel_bind(channel,n,1u64<<63).expect("private power bind");}
     let mut live: u64 = if clients.len() == 64 { u64::MAX } else { (1 << clients.len()) - 1 };
     let mut buf = alloc::vec![0u8; 256];
     let mut hs = [Handle(0); 4];
-    while live != 0 {
+    while live != 0 || power.is_some() || !p.power.running() {
         let bits = sys::notify_wait(n, FOREVER).unwrap();
+        // Process the trusted gate before any public request in the same batch.
+        if bits&(1u64<<63)!=0 {
+            if let Some(channel)=power {
+                loop {match sys::channel_read(channel,&mut buf,&mut hs,0) {
+                    Ok((nb,nh))=>{
+                        for &h in &hs[..nh]{let _=sys::close(h);}
+                        let reply=if nh==0 {p.power_request(&buf[..nb])}else{p.power.reply(Error::InvalidArgs as i64)};
+                        let _=sys::channel_write(channel,&reply,&[]);
+                    }
+                    Err(Error::PeerClosed)=>{p.power.disconnected();power=None;let _=sys::close(channel);break;}
+                    Err(_)=>break,
+                }}
+            }
+        }
         for (i, &c) in clients.iter().enumerate() {
             if bits & live & 1 << i == 0 {
                 continue;

@@ -9,6 +9,12 @@ name = "pcid"
 test = false
 bench = false
 
+[[bin]]
+name = "pcid-pmcheck"
+path = "src/bin/pmcheck.rs"
+test = false
+bench = false
+
 [dependencies]
 dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }

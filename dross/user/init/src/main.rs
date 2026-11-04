@@ -94,6 +94,11 @@ fn main(boot: Handle) -> i32 {
         .handle("resource/iommu", sys::dup(b.handle("resource/iommu").unwrap(), rights::ALL).unwrap())
         .value("ecam", &alloc::format!("{ecam:#x}"))
         .value("ecam-buses", buses);
+    // This endpoint is private to the platform coordinator, never a PCI client.
+    if let Some(end)=channels.iter_mut().find(|(name,_)|*name=="pcid-power").and_then(|(_,ends)|ends.pop()) {
+        pb=pb.handle("power",end);
+    }
+    if let Some(owned)=b.value("kernel-owned-bdfs") {pb=pb.value("kernel-owned-bdfs",owned);}
     let test = b.value("hypervisor") == Some("1");
     // QEMU's edu device only exists under QEMU; init.conf can start usbd itself (`native usbd @seat=input`).
     let conf_usbd = lines.iter().any(|w| w[0] == "native" && w.get(1) == Some(&"usbd"));
