@@ -96,6 +96,12 @@ The limit is the program's memory account, not a heap size. When the account is
 exhausted an allocation fails: `try_reserve` reports it, and an infallible
 allocation ends the program.
 
+## Console
+
+A program with a console has a `console` handle: a channel of raw bytes in each direction, up to 60 KiB a message, the
+stream `oscar-terminal` has as `@terminal`. Input is what the keys send, with VT sequences for the others. The program
+does its own echo and line editing, and writes CR LF to end a line. Without one, `println!` goes to the log.
+
 ## Process launch
 
 `launch::spawn` takes a borrowed executable image, process name, owned bootstrap

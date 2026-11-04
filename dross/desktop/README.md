@@ -123,6 +123,22 @@ cargo run -p oscar-chat --bin oscar-chat -- --server HOST:8000
 
 A new window opens beside the open ones when it fits on the screen, else cascaded over them.
 
+## Python
+
+`user/python` is MicroPython 1.29 as a native program, `oscar-python`. `user/python/build.py` fetches its pinned source
+and builds it. It takes `console` for its prompt and `files` for scripts, `import` and module `oscar`; an argument is a
+script to run, whose exit code is the program's:
+
+```
+channel term
+channel files
+native fsd @disk=block @files=files %writable=1 %files-root=/home
+native oscar-session ... @module/oscar-terminal=module/oscar-terminal @term=terminal %app=terminal
+native oscar-python @term=console @files=files
+```
+
+Module `oscar` has `read`, `write`, `remove`, `mkdir`, `listdir`, `ticks_ms` and `sleep_ms`. Paths are relative to `files`.
+
 ## Build and verify
 
 ```sh
@@ -133,6 +149,7 @@ ui-native/test-qemu.py
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl

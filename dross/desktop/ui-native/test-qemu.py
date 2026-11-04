@@ -218,7 +218,7 @@ def apps():
 class NetworkedMachine:
     """A staged image running in QEMU with an e1000 on its user network, and what a test does to it."""
 
-    def __init__(self, destination):
+    def __init__(self, destination, devices=('-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0')):
         self.destination = destination
         esp = destination / 'esp'
         shutil.rmtree(esp, ignore_errors=True)
@@ -237,7 +237,7 @@ class NetworkedMachine:
                  '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
                  '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
                  '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
-                 '-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
+                 *devices,
                  '-monitor', f'unix:{self.monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot'],
                 stdout=stream, stderr=subprocess.STDOUT)
 
@@ -421,7 +421,106 @@ def chat_network():
     print('chat: ok')
 
 
+def typed_keys(text):
+    """QEMU's key names for typing `text`."""
+    names = {' ': 'spc', '.': 'dot', ',': 'comma', '=': 'equal', '-': 'minus', '/': 'slash', "'": 'apostrophe', ';': 'semicolon', '\n': 'ret'}
+    shifted = {'(': '9', ')': '0', '*': '8', '"': 'apostrophe', '+': 'equal', '_': 'minus', ':': 'semicolon', '!': '1', '>': 'dot', '<': 'comma'}
+    keys = []
+    for c in text:
+        if c in shifted:
+            keys.append('shift-' + {'apostrophe': 'apostrophe'}.get(shifted[c], shifted[c]))
+        elif c.isupper():
+            keys.append('shift-' + c.lower())
+        else:
+            keys.append(names.get(c, c))
+    return keys
+
+
+def python():
+    """Native MicroPython. Runs a script over the whole language and library, then one that fails and one that exits
+    with a code, by what init sees. Then a prompt in the terminal, typed at, with what it writes read from outside."""
+    destination = desktop / 'target/ui-python'
+    destination.mkdir(parents=True, exist_ok=True)
+    run(sys.executable, dross / 'user/python/build.py', stdout=subprocess.DEVNULL)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-terminal']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules.append(('oscar-python', dross / 'target/micropython/cargo/x86_64-unknown-none/release/oscar-python'))
+    modules.append(('NotoSans-Regular.ttf', desktop / 'fonts/NotoSans-Regular.ttf'))
+    modules.append(('NotoSansMono-Regular.ttf', desktop / 'fonts/NotoSansMono-Regular.ttf'))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    disk = destination / 'disk.img'
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+    debugfs = str(sbin / 'debugfs') if sbin.exists() else 'debugfs'
+    with tempfile.TemporaryDirectory() as tree:
+        tree = Path(tree)
+        (tree / 'home').mkdir()
+        (tree / 'secret.txt').write_text('secret')
+        shutil.copy(dross / 'user/python/check.py', tree / 'home/check.py')
+        shutil.copy(dross / 'user/python/helper.py', tree / 'home/helper.py')
+        (tree / 'home/fails.py').write_text('raise ValueError("on purpose")')
+        (tree / 'home/exits.py').write_text('import sys\nsys.exit(7)')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    subprocess.run([debugfs, '-w', '-R', 'symlink /home/link /secret.txt', str(disk)], capture_output=True, check=True)
+    subprocess.run([debugfs, '-w', '-R', 'symlink /home/up /', str(disk)], capture_output=True, check=True)
+
+    def boot(conf_text):
+        conf = destination / 'init.conf'
+        conf.write_text(conf_text)
+        run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+            '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+        return NetworkedMachine(destination, ['-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick'])
+
+    head = '''channel disk
+channel files
+native usbd @disk=block
+native fsd @disk=block @files=files %writable=1 %files-root=/home
+'''
+    for name, script, code in [('check', 'check.py', 0), ('failing', 'fails.py', 1), ('exiting', 'exits.py', 7)]:
+        machine = boot(head + f'native-check oscar-python {code} {script} @files=files\nreboot\n')
+        machine.until(f'the {name} script', lambda: 'all checks passed' in machine.log.read_text(errors='replace') or 'checks FAILED' in machine.log.read_text(errors='replace'))
+        text = machine.log.read_text(errors='replace')
+        shutil.copy(machine.log, destination / f'{name}.log')
+        machine.qemu.wait(timeout=60)
+        if 'init: all checks passed' not in text:
+            for line in text.splitlines():
+                if 'oscar-python' in line:
+                    print(line[:170])
+            raise SystemExit(f'the {name} script failed; see {destination}/{name}.log')
+        if name == 'check' and 'python check: ok' not in text:
+            raise SystemExit(f'no result from the check script; see {destination}/{name}.log')
+        print(f'{name} script: exit {code}, as it should be')
+    subprocess.run([debugfs, '-w', '-R', 'rm /home/result.txt', str(disk)], capture_output=True)
+
+    machine = boot((here / 'qemu-python-init.conf').read_text())
+    machine.until('the keyboard', lambda: 'input ready' in machine.log.read_text(errors='replace'))
+    time.sleep(4)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(str(machine.monitor))
+        machine.shot(connection, 'prompt')
+        for line in ['2**100\n', 'import oscar\n', 'oscar.write("typed.txt", "typed " + str(6*7))\n', 'oscar.read("../secret.txt")\n', 'print(sum(range(101)))\n']:
+            machine.press(connection, *typed_keys(line))
+            time.sleep(1)
+        time.sleep(2)
+        machine.shot(connection, 'typed')
+        connection.sendall(b'quit\n')
+    machine.qemu.wait(timeout=30)
+    wrote = subprocess.run([debugfs, '-R', 'cat /home/typed.txt', str(disk)], capture_output=True).stdout
+    secret = subprocess.run([debugfs, '-R', 'cat /secret.txt', str(disk)], capture_output=True).stdout
+    panicked = [line for line in machine.log.read_text(errors='replace').splitlines() if 'oscar-python' in line and ('panic' in line or 'fault' in line)]
+    if wrote != b'typed 42' or secret != b'secret' or panicked:
+        raise SystemExit(f'python failed: wrote {wrote!r}, secret {secret!r}, {panicked}; see {machine.log}')
+    print('python: ok')
+
+
 def main():
+    if '--python' in sys.argv:
+        return python()
     if '--chat-network' in sys.argv:
         return chat_network()
     if '--play' in sys.argv:

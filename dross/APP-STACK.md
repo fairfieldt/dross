@@ -22,7 +22,8 @@ checks the runtime's primitives and heap. `test-qemu.py --chat-network` boots th
 native chat window against a fake server it finds by name, with no Linux socket
 service in the image. `linux/rwfs/native-files-test.py` checks file capabilities,
 including escape attempts, across a reboot, and the disk from outside. `test-qemu.py
---apps` saves a file from native Notepad and reads it from outside.
+--apps` saves a file from native Notepad and reads it from outside. `test-qemu.py
+--python` runs MicroPython's checks, then types at its prompt in the terminal.
 
 ## Phases
 
@@ -35,10 +36,22 @@ including escape attempts, across a reboot, and the disk from outside. `test-qem
 | 4 (done) | `no_std` PNG, JPEG and Markdown; lower memory limits | Native webb3 matches the Linux build, including pictures |
 | 5 (done) | TLS for native network clients | webb3 reaches a TLS server and rejects a bad certificate |
 | 6 (done) | Files: directory and file capabilities from fsd, Rust client | `oscar-notepad` runs natively, including saving |
-| 7 | Console: stdio convention, native PTY or line discipline | A native REPL runs in `oscar-terminal` |
-| 8 | C SDK, small libc, thread-local storage, float ABI decision | Native MicroPython runs |
+| 7 (done) | Console: a `console` channel of raw bytes, the terminal's stream | A native REPL runs in `oscar-terminal` |
+| 8 (done) | C in native programs, with no floats across the boundary to Rust | Native MicroPython runs |
 
 CPython on Linux compatibility is a separate track and depends on none of these.
+
+## What the phases didn't need
+
+A native PTY service: a program on the console does its own echo and line editing, as
+MicroPython's `readline` does. `oscar-term`, with tabs of Linux shells, is what still
+needs a PTY and stays a Linux program.
+
+A public C SDK or libc: C links into a Rust program, which owns the system calls.
+`user/python/port/oscar.h` is the whole boundary, and passes no floats, because Rust on
+`x86_64-unknown-none` passes them differently from C. `desktop/tools/cc-native` compiles
+the C, with hardware floats inside it. Thread-local storage: nothing native has needed
+it. Add these when a program does.
 
 ## Constraints
 

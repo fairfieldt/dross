@@ -1,0 +1,21 @@
+[package]
+name = "oscar-python"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "MicroPython as a native program: build with build.py"
+
+[workspace]
+
+[[bin]]
+name = "oscar-python"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt" }
+
+[profile.release]
+panic = "abort"
+debug = "line-tables-only"
