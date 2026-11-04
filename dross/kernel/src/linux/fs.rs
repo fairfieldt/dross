@@ -258,12 +258,20 @@ impl File {
     }
 
     /// The memory behind a shared mapping of this file at `off` (memfds, mounted files), or None for a regular
-    /// file, which is mapped by copying it.
-    pub fn backing(&self, off: u64, len: u64) -> Result<Option<Arc<Memory>>, Errno> {
+    /// file, which is mapped by copying it. `write`: the mapping may be made writable.
+    pub fn backing(&self, off: u64, len: u64, write: bool) -> Result<Option<Arc<Memory>>, Errno> {
+        #[cfg(not(feature = "unix"))]
+        let _ = write;
         match &self.kind {
             #[cfg(feature = "unix")]
-            // A mounted file's contents (read-only) map directly; a RAM file maps as a copy.
-            Kind::Node(node) => {let backing=if let Some(fd)=self.mounted(){Some(fd.snapshot()?)}else{node.content()?};Ok(backing.filter(|m|off+len<=m.size()))},
+            // A mounted file's contents map directly; a RAM file maps as a copy.
+            Kind::Node(node) => {
+                if let Some(fd) = self.mounted() {
+                    self.refresh()?;
+                    return node.mapped(&fd, off.checked_add(len).ok_or(ENOMEM)?, write).map(Some);
+                }
+                Ok(node.content()?.filter(|m| off + len <= m.size()))
+            }
             Kind::Data(_) => Ok(None),
             Kind::Memfd(m) => {
                 let m = m.lock().clone().ok_or(EINVAL)?;
@@ -286,7 +294,7 @@ impl File {
         };
         match &self.kind {
             #[cfg(feature = "unix")]
-            Kind::Node(node) => match if let Some(fd)=self.mounted(){Some(fd.snapshot()?)}else{node.content()?} {
+            Kind::Node(node) => match if let Some(fd)=self.mounted(){self.refresh()?;Some(node.mapped(&fd,0,false)?)}else{node.content()?} {
                 Some(c) => m.copy_from(0, &c, off, len.min(c.size().saturating_sub(off))).map_err(|_| EINVAL)?,
                 None => put(&node.data.lock())?,
             },

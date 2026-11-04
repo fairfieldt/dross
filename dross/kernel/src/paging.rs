@@ -310,7 +310,8 @@ impl AddressSpace {
                 None => { child.reserve(m.len, addr, false)?; }
                 Some(mem) => {
                     if !mem.is_ram() { return Err(Error::AccessDenied); }
-                    let backing = if m.flags & FORK_SHARED != 0 { mem.clone() } else {
+                    // A private mapping of a file's memory is read-only, so a copy would hold the same bytes.
+                    let backing = if m.flags & FORK_SHARED != 0 || mem.file().is_some() { mem.clone() } else {
                         Arc::new(mem.copy_for_fork(account.clone(), &mut copies)?)
                     };
                     child.map_restricted(backing, m.offset, m.len, addr, m.flags, m.max_flags)?;

@@ -61,9 +61,16 @@ impl ContentCache {
     const fn new(limit: u64) -> Self {
         Self { entries: [const { None }; CONTENT_CACHE_ENTRIES], next: 0, bytes: 0, limit }
     }
+    fn forget(&mut self, ino: u64) -> Option<Arc<crate::memory::Memory>> {
+        let entry = self.entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.ino == ino))?.take()?;
+        self.bytes -= entry.memory.size();
+        Some(entry.memory)
+    }
     fn retain(&mut self, ino: u64, memory: Arc<crate::memory::Memory>) {
         let size = memory.size();
-        if size > self.limit || self.entries.iter().flatten().any(|e| e.ino == ino) { return; }
+        if self.entries.iter().flatten().any(|e| e.ino == ino && Arc::ptr_eq(&e.memory, &memory)) { return; }
+        let _old = self.forget(ino);
+        if size > self.limit { return; }
         // FIFO bounds both bytes and metadata without allocating cache metadata.
         loop {
             if let Some(old) = self.entries[self.next].take() { self.bytes -= old.memory.size(); }
@@ -154,12 +161,41 @@ impl Node {
     pub fn sync(&self) -> Result<(), Errno> {
         self.remote.as_ref().map_or(Ok(()), |r| r.mount.sync())
     }
+    /// What names this file in the content cache, on a writable mount.
+    fn cache_key(&self, r: &Remote) -> u64 { 1 << 63 | r.mount.device << 48 | r.inode.load(Ordering::Acquire) }
+    /// A file's memory on a writable mount, of at least `end` bytes and all of the file. `write`: mappings may change it.
+    pub fn mapped(&self, file: &super::mount::OpenFile, end: u64, write: bool) -> Result<Arc<crate::memory::Memory>, Errno> {
+        let r = self.remote.as_ref().ok_or(EINVAL)?;
+        let need = end.max(self.len()).max(1).checked_add(4095).ok_or(ENOMEM)? & !4095;
+        let m = r.mount.view(self.inode(), need, write, file)?;
+        // What programs may write isn't kept: the server stops looking at it when the last mapping goes.
+        if write { drop(CONTENT_CACHE.lock().forget(self.cache_key(r))); } else { CONTENT_CACHE.lock().retain(self.cache_key(r), m.clone()); }
+        Ok(m)
+    }
+    /// Whatever cache entry keeps this file open, once it has lost a name.
+    fn forget_content(&self) {
+        if let Some(r) = &self.remote { drop(CONTENT_CACHE.lock().forget(self.cache_key(r))); }
+    }
+    /// A file's whole contents as memory, to load a program from.
+    pub fn image(&self) -> Result<Arc<crate::memory::Memory>, Errno> {
+        if let Some(m) = self.content()? { return Ok(m); }
+        let data = self.data.lock();
+        let m = crate::memory::Memory::anonymous((data.len() as u64).next_multiple_of(4096).max(4096), false, false).map_err(|_| ENOMEM)?;
+        m.write(0, &data).map_err(|_| EFAULT)?;
+        Ok(Arc::new(m))
+    }
     /// A mounted file's contents, shared with active readers and the bounded cache.
     pub fn content(&self) -> Result<Option<Arc<crate::memory::Memory>>, Errno> {
         let Some(r) = self.remote.as_ref().filter(|_| self.attr.lock().mode & 0o170000 == REG) else {
             return Ok(None);
         };
-        if r.mount.writable()? { let path = r.path.lock().clone(); return r.mount.open(&path).map(Some); }
+        if r.mount.writable()? {
+            let path = r.path.lock().clone();
+            let need = self.len().max(1).checked_add(4095).ok_or(ENOMEM)? & !4095;
+            if let Some((view, _)) = r.mount.cached_view(self.inode(), need) { return Ok(Some(view)); }
+            let file = r.mount.open_file(&path, 0)?;
+            return self.mapped(&file, 0, false).map(Some);
+        }
         if let Some(m) = r.content.lock().upgrade() {
             return Ok(Some(m));
         }
@@ -657,6 +693,7 @@ pub fn remove(p: &Process, path: &str, directory: bool) -> R {
     if let Some(r) = &node.remote {
         let path = r.path.lock().clone();
         r.mount.remove(&path, directory)?;
+        node.forget_content();
     }
     TREE.lock().nodes.remove(&path);
     if node.remote.is_none(){node.links.fetch_sub(1,Ordering::AcqRel);}
@@ -687,6 +724,7 @@ pub fn rename(p: &Process, old: &str, new: &str) -> R {
             let path = src.path.lock().clone();
             let directory = node.attr.lock().mode & 0o170000 == DIR;
             src.mount.rename(&path, &next, directory)?;
+            if let Ok((_, replaced)) = lookup(&new, false) { replaced.forget_content(); }
         }
         (None, None) => {}
         _ => return Err(18),
@@ -723,14 +761,18 @@ pub fn link(p:&Process,old:&str,new:&str,follow:bool)->R{
         _=>return Err(18),
     }Ok(0)
 }
-pub fn read_executable(p: &Process, path: &str) -> Result<Vec<u8>, Errno> {
-    let _namespace=namespace_guard()?;
-    let (_, node) = lookup_as(p, path, true)?;
-    if node.attr.lock().mode & 0o170000 != REG {
-        return Err(EACCES);
-    }
-    check(p, &node, 1)?;
-    node.read_at(0, node.len() as usize)
+/// A program's file and its length. Reading a large one takes a while, so only the lookup holds up the namespace.
+pub fn executable(p: &Process, path: &str) -> Result<(Arc<crate::memory::Memory>, u64), Errno> {
+    let node = {
+        let _namespace=namespace_guard()?;
+        let (_, node) = lookup_as(p, path, true)?;
+        if node.attr.lock().mode & 0o170000 != REG {
+            return Err(EACCES);
+        }
+        check(p, &node, 1)?;
+        node
+    };
+    Ok((node.image()?, node.len()))
 }
 
 pub fn device_node(path: &str, uid: u32) -> Result<Arc<Node>, Errno> {

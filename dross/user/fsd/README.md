@@ -57,7 +57,36 @@ fields; unrepresentable timestamps return an error before either time changes.
 Read/write operations on writable mounts use bounded range RPCs, so ordinary reads
 do not allocate a whole-file snapshot. Read-only mounts preserve whole-file shared
 snapshots for model and library access, with the separate bounded kernel cache.
-`mmap`/exec can request snapshots; shared writable file mappings are unsupported.
+
+## File mappings on a writable mount
+
+mmap and exec use one memory object per inode, which fsd owns and the kernel maps.
+fsd loads it a megabyte at a time between other requests, so a large file holds up
+neither the mount nor lookups. Mapping a file that is already mapped, or was run
+recently, makes no request. While the object exists, read and write go through it as
+well as the file, so it can't go stale and there is nothing to invalidate.
+
+What a shared mapping guarantees:
+
+- All mappings of a file, read(2) and write(2), in any process, see each other's
+  changes at once. x86 keeps stores in order; there is no other ordering promise.
+- After msync(MS_SYNC), fsync, fdatasync, syncfs or sync returns successfully, what
+  was stored before the call is on the disk and survives power loss.
+- Otherwise stores reach the file within 5 s, or at the last munmap or process exit,
+  and the disk within 5 s after that. Those reaching the disk together have no order
+  between them, and a crash may keep some and not others, at 64 KiB granularity or
+  finer. Stores are found by a hash per 64 KiB, so a store that leaves a chunk's
+  64-bit hash unchanged (about 1 in 2^64) wouldn't be written.
+- A mapping can extend past the end of the file: its object grows to fit. Bytes past
+  the end read as zero and aren't kept. There is no SIGBUS, unlike Linux, and after a
+  shrink the mapping stays valid and reads zero.
+- A private read-only mapping shares the object, so it sees later changes, as on Linux
+  until a first write. A private writable mapping is a copy made when it is mapped.
+  The kernel's RAM tree (`/tmp`, `/run`) doesn't have shared writable mappings.
+
+Each mapped file costs its whole size in memory, however little of it is touched:
+dross has no paging. A write-back hashes the whole object, so an fsync of a mapped
+writable file takes about a second per 5 GiB.
 
 Each writable regular-file open description owns a separate channel capability.
 Reads, writes, fstat, truncation and metadata updates use that inode identity after
@@ -70,13 +99,12 @@ names in one journal transaction. The
 kernel serializes namespace requests with its namespace cache updates.
 
 This is not a complete POSIX filesystem implementation. Directory open descriptions
-and cwd still use namespace paths. Shared writable file mappings need a coherent
-page-cache/writeback design and remain unsupported; read-only mappings and exec
-use snapshots. Writes beyond EOF allocate zero-filled blocks rather than sparse
-holes. Existing holes and unwritten extents read as zeroes. External writers must
-not share the mounted volume. Large write calls are split into bounded requests,
-so append serialization applies to each request rather than an arbitrarily large
-user write. At most 256 server open descriptions are active at once.
+and cwd still use namespace paths. Growing a file, by truncation or a write beyond
+its end, makes a hole, so posix_fallocate promises the size but no space. Holes and
+unwritten extents read as zeroes. External writers must not share the mounted volume.
+Large write calls are split into bounded requests, so append serialization applies to
+each request rather than an arbitrarily large user write. At most 1000 server open
+descriptions are active at once, including one per mapped file.
 
 ## Durability and errors
 
@@ -139,7 +167,7 @@ Every request starts with a little-endian `u32 op`. Every reply starts with
 `i64 status` (zero or a negative errno). Paths are UTF-8 bytes without a NUL,
 absolute below the mount root; `..` components are rejected. The kernel serializes
 requests per mount and consumes each response before exposing ordinary signals.
-A read-only mount serves other requests between the megabytes of a SNAPSHOT_ON.
+A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 
 | Operation | Request after op | Success reply after status |
 |---|---|---|
@@ -169,7 +197,11 @@ SNAPSHOT relinquishes all fsd mappings/handles before transferring the backing.
 
 Open-inode endpoints accept READ (1: `u64 offset, u32 len`), WRITE (2: `u64 offset, data`), STAT (3), TRUNCATE (4: `u64 size`), SETATTR (5: `u32 mode,
 uid, gid`), TIMES (6: `u32 flags, u64 atime_ns, mtime_ns`), SYNC (7) and
-SNAPSHOT (8). Their reply layouts match the corresponding mount operations.
+MAP (9: `u32 writable, u64 need`, one transferred channel). Their reply layouts match
+the corresponding mount operations. MAP's own answer comes on the transferred channel
+once the file has loaded: one message for each part of its memory, `i64 status,
+u32 parts`, with a handle, in file order. That channel then acts as an open-inode
+endpoint, and its closing means nothing uses the memory.
 The peer closing releases the inode without a blocking kernel destructor.
 
 ## Validation

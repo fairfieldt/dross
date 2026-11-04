@@ -41,7 +41,7 @@ static unsigned char *q_data,*q_run;
 static uint64_t *q_lba;
 static uint32_t *q_hash,*q_at,*q_order;
 static unsigned char *q_class;
-static uint32_t q_slots,q_limit,q_mask,q_count,q_block;
+static uint32_t q_slots,q_limit,q_mask,q_count,q_block,q_journal;
 static int q_on,q_draining;
 static struct {uint64_t start,count;} q_freed[QUEUE_FREED];
 static uint32_t q_freed_count,q_freed_lost,q_units;
@@ -60,7 +60,9 @@ static uint32_t q_probe(uint64_t lba){return (uint32_t)((lba*0x9e3779b97f4a7c15u
 static int64_t q_find(uint64_t lba){for(uint32_t h=q_probe(lba);q_hash[h];h=(h+1)&q_mask)if(q_lba[q_hash[h]-1]==lba)return q_hash[h]-1;return -1;}
 static uint32_t q_add(uint64_t lba,int class){
     uint32_t i=q_count++,h=q_probe(lba);while(q_hash[h])h=(h+1)&q_mask;
-    q_hash[h]=i+1;q_at[i]=h;q_lba[i]=lba;q_class[i]=class;return i;
+    q_hash[h]=i+1;q_at[i]=h;q_lba[i]=lba;q_class[i]=class;
+    if(class==EXT4_WRITE_JOURNAL||class==EXT4_WRITE_COMMIT)q_journal++;
+    return i;
 }
 static int q_stage(uint32_t i){int c=q_class[i];return c==EXT4_WRITE_DATA||c==EXT4_WRITE_UNJOURNALED||c==EXT4_WRITE_JOURNAL?0:c==EXT4_WRITE_COMMIT?1:c==EXT4_WRITE_HOME?2:3;}
 static int q_before(uint32_t a,uint32_t b){int s=q_stage(a),t=q_stage(b);return s!=t?s<t:q_lba[a]<q_lba[b];}
@@ -86,7 +88,7 @@ static void q_sort(uint32_t from,uint32_t to){
     for(uint32_t i=n/2;i-->0;)q_sift(o,i,n);
     for(uint32_t i=n;i-->1;){uint32_t t=o[0];o[0]=o[i];o[i]=t;q_sift(o,0,i);}
 }
-static void q_clear(void){for(uint32_t i=0;i<q_count;i++)q_hash[q_at[i]]=0;q_count=0;q_freed_count=0;q_freed_lost=0;}
+static void q_clear(void){for(uint32_t i=0;i<q_count;i++)q_hash[q_at[i]]=0;q_count=0;q_journal=0;q_freed_count=0;q_freed_lost=0;}
 static int q_flush_if(int wrote){if(wrote && !io_error)flush_device();return io_error;}
 int oscar_drain(void){
     struct ext4_mountpoint *mp=ext4_get_mount("/");
@@ -116,9 +118,9 @@ int oscar_maintain(void){
     struct ext4_mountpoint *mp=ext4_get_mount("/");
     if(!q_on || !mp || !mp->fs.jbd_journal || mp->fs.curr_trans)return io_error;
     struct jbd_journal *j=mp->fs.jbd_journal;
-    uint32_t first=jbd_get32(&j->jbd_fs->sb,first),size=jbd_get32(&j->jbd_fs->sb,maxlen)-first;
-    uint32_t used=j->last>=j->start?j->last-j->start:size-(j->start-j->last);
-    return q_count>q_limit || used>size/2?oscar_drain():io_error;
+    /* lwext4 moves the journal's start as soon as metadata reaches this queue, so it can't say what is really in use. */
+    uint32_t size=jbd_get32(&j->jbd_fs->sb,maxlen)-jbd_get32(&j->jbd_fs->sb,first);
+    return q_count>q_limit || q_journal/q_units>size/2?oscar_drain():io_error;
 }
 static int q_freed_overlaps(uint64_t at,uint32_t n){
     if(q_freed_lost)return 1;
@@ -217,7 +219,8 @@ int oscar_create(const char *path,uint32_t mode,uint32_t uid,uint32_t gid) {
     int e;if((mode&0170000)==0040000)e=ext4_dir_mk(path);else {ext4_file f;e=ext4_fopen2(&f,path,O_WRONLY|O_CREAT|O_EXCL);if(!e)e=ext4_fclose(&f);}
     if(e)return e;e=ext4_mode_set(path,mode);if(e)return e;e=ext4_owner_set(path,uid,gid);return e?e:io_error;
 }
-int oscar_truncate(const char *path,uint64_t size) {if(io_error)return io_error;ext4_file f;int e=ext4_fopen(&f,path,"r+");if(e)return e;if(size>ext4_fsize(&f)){ext4_fclose(&f);size_t n;return oscar_write(path,size-1,"\0",1,&n);}e=ext4_ftruncate(&f,size);int end=ext4_fclose(&f);return e?e:end?end:io_error;}
+static int grow(ext4_file *f,uint64_t size);
+int oscar_truncate(const char *path,uint64_t size) {if(io_error)return io_error;ext4_file f;int e=ext4_fopen(&f,path,"r+");if(e)return e;e=size>ext4_fsize(&f)?grow(&f,size):ext4_ftruncate(&f,size);int end=ext4_fclose(&f);return e?e:end?end:io_error;}
 int oscar_remove(const char *path,int directory);
 int oscar_rename(const char *path,const char *next,int directory);
 int oscar_symlink(const char *path,const char *target) {if(io_error)return io_error;int e=ext4_fsymlink(target,path);return e?e:io_error;}
@@ -245,7 +248,7 @@ int oscar_times(const char *path,uint32_t flags,uint32_t atime,uint32_t mtime) {
 /* Open identities are private to fsd. Each is owned by a separate channel, never
  * by a caller-supplied inode number. Inodes with no names stay on ext4's classic
  * orphan chain until the final open description closes. */
-#define OSCAR_OPEN_MAX 256
+#define OSCAR_OPEN_MAX 1024
 static struct { int used; ext4_file file; } opened[OSCAR_OPEN_MAX];
 static int pins(uint32_t inode) {int n=0;for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(opened[i].used && opened[i].file.inode==inode)n++;return n;}
 static int journal_super(struct ext4_mountpoint *mp) { return ext4_sb_write_trans(mp->fs.bdev,&mp->fs.sb); }
@@ -346,16 +349,35 @@ static int inode_info(struct ext4_mountpoint *mp,uint32_t inode,struct oscar_inf
         .ctime=decode_time(sb,i,i->change_inode_time,i->ctime_extra,offsetof(struct ext4_inode,ctime_extra))};
     return ext4_fs_put_inode_ref(&ref);
 }
+int oscar_inode_info(uint32_t inode,struct oscar_info *info){struct ext4_mountpoint *mp=ext4_get_mount("/");return mp?inode_info(mp,inode,info):ENOENT;}
 int oscar_info(const char *path,struct oscar_info *info){ext4_file f;int e=ext4_generic_open2(&f,path,O_RDONLY,EXT4_DE_UNKNOWN,NULL,NULL);return e?e:inode_info(f.mp,f.inode,info);}
 int oscar_open(const char *path,int flags,int *fd){for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){int e=ext4_generic_open2(&opened[i].file,path,flags&3,EXT4_DE_UNKNOWN,NULL,NULL);if(e)return e;opened[i].used=1;*fd=i+1;return 0;}return EMFILE;}
 static ext4_file *file_of(int fd){if(fd<1 || fd>OSCAR_OPEN_MAX || !opened[fd-1].used)return NULL;return &opened[fd-1].file;}
 int oscar_close(int fd){ext4_file *f=file_of(fd);if(!f)return EBADF;struct ext4_mountpoint *mp=f->mp;uint32_t inode=f->inode;opened[fd-1].used=0;ext4_fclose(f);struct oscar_info info;int e=inode_info(mp,inode,&info);if(!e && !info.links)e=reap_inode(mp,inode);return e?e:io_error;}
+/* A second, read-write description of a file: fsd's own, for the memory it keeps of it. */
+int oscar_dup(int fd,int *copy){ext4_file *f=file_of(fd);if(!f)return EBADF;for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){opened[i].file=*f;opened[i].file.flags=O_RDWR;opened[i].used=1;*copy=i+1;return 0;}return EMFILE;}
 int oscar_fd_info(int fd,struct oscar_info *info){ext4_file *f=file_of(fd);return f?inode_info(f->mp,f->inode,info):EBADF;}
 int oscar_fd_read(int fd,uint64_t off,void *data,size_t len,size_t *done){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_WRONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off>=i.size){*done=0;return 0;}e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fread(f,data,len,done);return e?e:io_error;}
 int oscar_fd_write(int fd,uint64_t off,const void *data,size_t len,size_t *done,uint64_t *end){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;if(io_error)return io_error;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off==UINT64_MAX)off=i.size;
-    if(off>i.size){static const char zero[4096];e=ext4_fseek(f,i.size,SEEK_SET);uint64_t gap=off-i.size;while(!e && gap){size_t n=0,w=gap>sizeof zero?sizeof zero:gap;e=ext4_fwrite(f,zero,w,&n);if(!e && n!=w)e=EIO;gap-=n;}}
+    if(off>i.size)e=grow(f,off);
     if(!e)e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fwrite(f,data,len,done);*end=off+*done;return e?e:io_error;}
-int oscar_fd_truncate(int fd,uint64_t size){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(size>i.size){size_t n;uint64_t end;return oscar_fd_write(fd,size-1,"\0",1,&n,&end);}e=ext4_ftruncate(f,size);return e?e:io_error;}
+/* Growing a file only sets its size: the new blocks are holes, which read as zeroes, so this takes no time however large. */
+static int grow(ext4_file *f,uint64_t size){
+    struct ext4_mountpoint *mp=f->mp;if(io_error)return io_error;
+    /* The old last block goes on past the old end with whatever it held: that is file now, and must be zero. */
+    uint32_t bs=ext4_sb_get_block_size(&mp->fs.sb);uint64_t old=f->fsize;
+    if(old%bs){
+        static const unsigned char zero[4096];size_t n=0,w=bs-old%bs;if(w>size-old)w=size-old;
+        int z=ext4_fseek(f,old,SEEK_SET);if(!z)z=ext4_fwrite(f,zero,w,&n);if(!z && n!=w)z=EIO;if(z)return z;
+        if(old+w==size)return io_error;
+    }
+    int e=ext4_trans_start(mp);if(e)return e;
+    struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&mp->fs,f->inode,&ref);
+    if(!e){ext4_inode_set_size(ref.inode,size);ref.dirty=true;e=ext4_fs_put_inode_ref(&ref);}
+    if(e)ext4_trans_abort(mp);else e=ext4_trans_stop(mp);
+    if(!e)f->fsize=size;return e?e:io_error;
+}
+int oscar_fd_truncate(int fd,uint64_t size){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(size>i.size)return grow(f,size);if(size==i.size)return io_error;e=ext4_ftruncate(f,size);return e?e:io_error;}
 int oscar_fd_setattr(int fd,uint32_t mode,uint32_t uid,uint32_t gid){ext4_file *f=file_of(fd);if(!f)return EBADF;if(f->mp->fs.read_only)return EROFS;if(io_error)return io_error;int e=ext4_trans_start(f->mp);if(e)return e;struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&f->mp->fs,f->inode,&ref);if(!e){if(mode!=UINT32_MAX)ext4_inode_set_mode(&f->mp->fs.sb,ref.inode,mode);if(uid!=UINT32_MAX)ext4_inode_set_uid(ref.inode,uid);if(gid!=UINT32_MAX)ext4_inode_set_gid(ref.inode,gid);ref.dirty=true;e=ext4_fs_put_inode_ref(&ref);}if(e)ext4_trans_abort(f->mp);else e=ext4_trans_stop(f->mp);return e?e:io_error;}
 int oscar_fd_times(int fd,uint32_t flags,uint64_t atime,uint64_t mtime){ext4_file *f=file_of(fd);if(!f)return EBADF;if(f->mp->fs.read_only)return EROFS;if(io_error)return io_error;int e=ext4_trans_start(f->mp);if(e)return e;struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&f->mp->fs,f->inode,&ref);if(!e){struct ext4_inode *i=ref.inode;
     uint64_t times[2]={atime,mtime};unsigned offsets[2]={offsetof(struct ext4_inode,atime_extra),offsetof(struct ext4_inode,mtime_extra)};

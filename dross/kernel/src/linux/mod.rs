@@ -427,11 +427,15 @@ fn mmap(p: &Process, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u
         // Reading a private copy is still an access to its source backing.
         if max_flags & vm::READ == 0 { return Err(EACCES); }
         if flags & MAP_SHARED != 0 && file.flags.load(core::sync::atomic::Ordering::Relaxed) & 3 == 0 { max_flags &= !vm::WRITE; }
-        match file.backing(off, len)? {
+        match file.backing(off, len, flags & MAP_SHARED != 0 && max_flags & vm::WRITE != 0)? {
             // Read-only memory (a mounted file's contents) can't be written through any mapping, so a private
             // read-only mapping shares it too (a 7 GB model file isn't copied).
             Some(mem) if !mem.writable() && prot & 2 != 0 && flags & MAP_SHARED != 0 => return Err(EACCES),
             Some(mem) if flags & MAP_SHARED != 0 || (!mem.writable() && prot & 2 == 0) => map_memory(mem, off, max_flags),
+            // So does a private one of a file on a writable mount, which can't be made writable: it sees later changes
+            // to the file, as on Linux until the first write to a page.
+            #[cfg(feature = "unix")]
+            Some(mem) if mem.file().is_some() && prot & 2 == 0 => map_memory(mem, off, max_flags & !vm::WRITE),
             // Nothing writes a copy back: a shared mapping of a regular file is only a copy if read-only.
             None if flags & MAP_SHARED != 0 && prot & 2 != 0 => return Err(EACCES),
             _ => map_memory(Arc::new(file.copy(off, len)?), 0, all_permissions),

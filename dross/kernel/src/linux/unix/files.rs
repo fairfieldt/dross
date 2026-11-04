@@ -280,7 +280,40 @@ fn flock(p: &Arc<Process>, fd: i32, operation: u64) -> R {
     }
 }
 
+/// `msync(2)`: with MS_SYNC, what the range maps is on the disk when this returns. Otherwise the server writes it back
+/// within seconds, and read(2) sees it already.
+fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R {
+    const MS_ASYNC: u64 = 1;
+    const MS_INVALIDATE: u64 = 2;
+    const MS_SYNC: u64 = 4;
+    if addr % 4096 != 0 || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 || flags & MS_ASYNC != 0 && flags & MS_SYNC != 0 { return Err(EINVAL); }
+    let end = addr.checked_add(len).and_then(|e| e.checked_add(4095)).ok_or(ENOMEM)? & !4095;
+    let mut at = addr;
+    let mut last: Option<Arc<crate::memory::Memory>> = None;
+    while at < end {
+        let (memory, _, _, rest) = p.aspace.lookup_mapping(at).ok_or(ENOMEM)?;
+        at = at.saturating_add(rest.max(4096));
+        if flags & MS_SYNC == 0 || last.as_ref().is_some_and(|m| Arc::ptr_eq(m, &memory)) { continue; }
+        if let Some(file) = memory.file() { file.sync()?; }
+        last = Some(memory);
+    }
+    Ok(0)
+}
+/// `fallocate(2)`: extending a mounted file. Nothing else is promised: blocks come as they are written.
+fn fallocate(p: &Arc<Process>, fd: i32, mode: u64, off: u64, len: u64) -> R {
+    const KEEP_SIZE: u64 = 1;
+    let file = linux(p).files.get(fd)?;
+    let Some(opened) = file.mounted() else { return fs::syscall(p, 285, [fd as u64, mode, off, len, 0, 0]) };
+    if mode & !KEEP_SIZE != 0 { return Err(95); }
+    if file.flags.load(Ordering::Relaxed) & 3 == 0 { return Err(EBADF); }
+    let end = off.checked_add(len).ok_or(27)?;
+    if mode & KEEP_SIZE == 0 && end > opened.info()?.size { opened.truncate(end)?; file.refresh()?; }
+    Ok(0)
+}
+
 pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
+    if n == 26 { return Some(msync(p, a[0], a[1], a[2])); }
+    if n == 285 { return Some(fallocate(p, a[0] as i32, a[1], a[2], a[3])); }
     // A flock can wait a long time, and mustn't hold up every lookup while it does.
     if n == 73 {
         return Some(flock(p, a[0] as i32, a[1]));
@@ -291,18 +324,22 @@ pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
     }
     // A memfd has no path, and growing one zeroes its new memory: every lookup would wait for that behind the guard.
     if n == 77 && linux(p).files.get(a[0] as i32).is_ok_and(|f| matches!(f.kind, Kind::Memfd(_))) { return Some(fs::syscall(p, n, a)); }
+    // Waiting for the disk mustn't hold up every lookup either.
+    match n {
+        74 | 75 | 306 => return Some(linux(p).files.get(a[0] as i32).and_then(|f| f.sync()).map(|_| 0)),
+        162 => return Some(vfs::sync_mounts().map(|_| 0)),
+        _ => {}
+    }
     Some(match vfs::namespace_guard(){Ok(_guard)=>inner(p,n,a),Err(e)=>Err(e)})
 }
 fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     let files = &linux(p).files;
     match n {
-        74 | 75 | 306 => files.get(a[0]as i32)?.sync().map(|_|0),
         86 | 265 => {
             if n==265 && a[4]&!0x400!=0{return Err(EINVAL)}
             let(old,new)=if n==86{(absolute(p,&read_cstr(p,a[0],4096)?),absolute(p,&read_cstr(p,a[1],4096)?))}else{(at(p,a[0]as i32,a[1])?,at(p,a[2]as i32,a[3])?)};
             vfs::link(p,&old,&new,n==265 && a[4]&0x400!=0)
         }
-        162 => vfs::sync_mounts().map(|_| 0),
         2 | 85 | 257 => {
             let (path, flags, mode) = if n == 257 {
                 (at(p, a[0] as i32, a[1])?, a[2] as u32, a[3] as u32)
