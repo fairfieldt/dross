@@ -105,6 +105,7 @@ text-native/test-qemu.py
 ui-native/test-qemu.py
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --webb3  # webb3 against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --demo
 ui-native/test-qemu.py --play   # the demo in a window, to use by hand
 cargo clippy --workspace --all-targets -- -D warnings

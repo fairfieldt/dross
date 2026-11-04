@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import os, shutil, socket, struct, subprocess, sys, tarfile, threading, time, zlib
+import io, json, os, shutil, socket, struct, subprocess, sys, tarfile, threading, time, zlib
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -195,11 +195,119 @@ def apps():
     print('status', status)
 
 
+def webb3():
+    """webb3 under the CPU window server, against a fake server on this machine, through the e1000 and Netstack3.
+    Lists its tasks, opens one with its picture and sends it a message."""
+    sys.path.insert(0, str(here))
+    import fake_webb3
+    destination = desktop / 'target/ui-webb3'
+    destination.mkdir(parents=True, exist_ok=True)
+    environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
+                   'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
+        '-p', 'oscar-webb3', '--features', 'oscar-webb3/app', env=environment)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-launcher']]
+    modules.append(('oscar-webb3', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-webb3'))
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    rootfs = destination / 'root.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT) as tar:
+        key = tarfile.TarInfo('etc/oscar/webb3-key')
+        key.size = len(fake_webb3.KEY)
+        tar.addfile(key, io.BytesIO(fake_webb3.KEY.encode()))
+    server = fake_webb3.Server()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-webb3-init.conf').read_text().replace('PORT', str(server.port)))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    esp = destination / 'esp'
+    shutil.rmtree(esp, ignore_errors=True)
+    (esp / 'EFI/BOOT').mkdir(parents=True)
+    shutil.copy2(destination / 'BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
+    code, variables = firmware()
+    shutil.copy2(variables, destination / 'vars.fd')
+    log = destination / 'qemu.log'
+    monitor = destination / 'monitor.sock'
+    monitor.unlink(missing_ok=True)
+    limit = int(os.getenv('TIMEOUT', '400'))
+    with log.open('w') as stream:
+        qemu = subprocess.Popen(
+            ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+             '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+             '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
+             '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+             '-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
+             '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot'],
+            stdout=stream, stderr=subprocess.STDOUT)
+    end = time.monotonic() + limit
+
+    def until(what, ready):
+        while not ready():
+            if qemu.poll() is not None:
+                raise SystemExit(f'webb3 failed: QEMU ended with {qemu.returncode} waiting for {what}; see {log}')
+            if time.monotonic() > end:
+                qemu.kill()
+                raise SystemExit(f'webb3 failed: timed out waiting for {what}; see {log}')
+            time.sleep(0.2)
+
+    def press(connection, *keys):
+        for key in keys:
+            connection.sendall(f'sendkey {key}\n'.encode())
+            time.sleep(0.5)
+
+    def shot(connection, name):
+        connection.sendall(f'screendump {destination}/{name}.ppm\n'.encode())
+        time.sleep(1.5)
+        to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+
+    until('the lists', lambda: all(server.seen('GET', path) for path in
+                                   ['/api/sessions?', '/api/inbox', '/api/permissions', '/api/machines', '/api/events?list=1']))
+    until('the keyboard', lambda: 'input ready' in log.read_text(errors='replace'))
+    time.sleep(3)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(str(monitor))
+        shot(connection, 'lists')
+        # Past the three buttons to the list, and its first task. The task's message box then has focus.
+        press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+        until('the task', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
+        until('the task\'s stream', lambda: server.seen('GET', '/api/events?sessions='))
+        until('the picture', lambda: server.seen('GET', f'/api/blobs/{fake_webb3.BLOB}'))
+        time.sleep(3)
+        shot(connection, 'task')
+        press(connection, *'hi')
+        press(connection, 'ret')
+        until('the message', lambda: server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands'))
+        time.sleep(1)
+        shot(connection, 'sent')
+        connection.sendall(b'quit\n')
+    qemu.wait(timeout=30)
+    server.done.set()
+    server.shutdown()
+    sent = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')[0][2])
+    # The selftest's budget check ends a child with a panic on purpose.
+    panicked = any('webb3' in line and 'panic' in line for line in log.read_text(errors='replace').splitlines())
+    if sent['payload']['content'][0]['text'] != 'hi' or not all(r[3] for r in server.requests) or panicked:
+        raise SystemExit(f'webb3 failed: sent {sent}, or an unauthorized request, or a panic; see {log}')
+    print('webb3: ok')
+
+
 def main():
     if '--play' in sys.argv:
         return play()
     if '--apps' in sys.argv:
         return apps()
+    if '--webb3' in sys.argv:
+        return webb3()
     # With --chat, the real chat program, with no server to reach. With --demo, the demo beside
     # Doom, with a short hold. Otherwise the toolkit check.
     chat = '--chat' in sys.argv
