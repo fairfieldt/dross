@@ -275,9 +275,8 @@ fn load_modules(fs: &mut uefi::fs::FileSystem) -> alloc::vec::Vec<Module> {
     };
     let names: alloc::vec::Vec<_> = dir.flatten().filter(|f| !f.is_directory()).map(|f| alloc::string::String::from(f.file_name())).collect();
     for name in names {
-        if out.len() == MAX_MODULES {
-            break;
-        }
+        // Quietly leaving one out would show up later as a program that can't be found.
+        assert!(out.len() < MAX_MODULES, "more than {MAX_MODULES} modules");
         let mut path = alloc::string::String::from("\\modules\\");
         path.push_str(&name);
         let p = uefi::CString16::try_from(path.as_str()).unwrap();
@@ -306,7 +305,8 @@ fn load_bundle() -> (alloc::vec::Vec<u8>, alloc::vec::Vec<Module>) {
         at += 10 + n + size;
         if name == "dross.elf" {
             image = data.to_vec();
-        } else if out.len() < MAX_MODULES {
+        } else {
+            assert!(out.len() < MAX_MODULES, "more than {MAX_MODULES} modules");
             out.push(place_module(name, data));
         }
     }
