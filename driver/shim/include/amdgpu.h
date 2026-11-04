@@ -41,6 +41,7 @@ extern int amdgpu_vm_size;
 extern int amdgpu_vm_block_size;
 extern int amdgpu_gart_size;
 extern int amdgpu_gtt_size;
+extern int amdgpu_agp;
 extern uint amdgpu_cg_mask;
 extern uint amdgpu_pg_mask;
 extern int amdgpu_disable_cu_count;
@@ -126,12 +127,18 @@ enum amd_reset_method {
 #define amdgpu_sriov_vf(adev) false
 #define amdgpu_sriov_runtime(adev) false
 #define amdgpu_sriov_is_pp_one_vf(adev) false
+/* Both backends grant PCI BARs, not an unrestricted mapping of APU RAM.
+ * Use Linux's BAR-aperture policy even on native dross. */
+#define amdgpu_passthrough(adev) true
+#define AMDGPU_RAS_BLOCK__UMC 0
+#define amdgpu_ras_is_supported(adev, block) false
 #define amdgpu_reset_domain_schedule(domain, work) false
 void amdgpu_vmid_reset_all(struct amdgpu_device *adev);
 
 /* ---- buffer objects: gpud's kernel allocations, never moved ---- */
 struct amdgpu_bo {
 	struct amdgpu_device *adev;
+	u64 flags;
 	u32 domain;
 	u64 size;
 	u64 gpu_addr;  /* MC address */
@@ -248,6 +255,7 @@ struct amdgpu_gfx_funcs {
 	void (*get_hdp_flush_mask)(struct amdgpu_ring *ring, uint32_t *ref_and_mask, uint32_t *reg_mem_engine);
 };
 struct amdgpu_gfx {
+	struct { struct amdgpu_ring ring; } kiq[AMDGPU_MAX_GC_INSTANCES];
 	struct mutex gpu_clock_mutex;
 	struct amdgpu_gfx_config config;
 	struct amdgpu_rlc rlc;
@@ -311,6 +319,11 @@ struct amdgpu_gmc_funcs {
 	bool (*need_reset_on_init)(struct amdgpu_device *adev);
 };
 struct amdgpu_gmc {
+	spinlock_t invalidate_lock;
+	struct amdgpu_irq_src ecc_irq;
+	struct { u64 physical_node_id, node_segment_size; } xgmi;
+	u64 mall_size, noretry_flags;
+	bool flush_pasid_uses_kiq;
 	resource_size_t aper_size;
 	resource_size_t aper_base;
 	u64 mc_vram_size;
@@ -382,10 +395,18 @@ u64 amdgpu_gmc_vram_mc2pa(struct amdgpu_device *adev, u64 address);
 #define AMDGPU_PTE_WRITEABLE (1ULL << 6)
 #define AMDGPU_PTE_FRAG(x) ((x & 0x1fULL) << 7)
 #define AMDGPU_PTE_PRT (1ULL << 51)
-#define AMDGPU_VM_PDB0 0
-#define AMDGPU_VM_PDB1 1
-#define AMDGPU_VM_PDB2 2
-#define AMDGPU_VM_PTB 3
+#define AMDGPU_PDE_PTE (1ULL << 54)
+#define AMDGPU_PTE_LOG (1ULL << 55)
+#define AMDGPU_PTE_TF (1ULL << 56)
+#define AMDGPU_PTE_NOALLOC (1ULL << 58)
+#define AMDGPU_PDE_BFS(a) ((u64)(a) << 59)
+#define AMDGPU_PTE_MTYPE_NV10(flags, mtype) (((u64)(flags) & ~(7ULL << 48)) | ((u64)(mtype) << 48))
+#define AMDGPU_VM_NORETRY_FLAGS_TF (AMDGPU_PTE_VALID | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_PRT)
+#define AMDGPU_VM_PDB3 0
+#define AMDGPU_VM_PDB2 1
+#define AMDGPU_VM_PDB1 2
+#define AMDGPU_VM_PDB0 3
+#define AMDGPU_VM_PTB 4
 #define AMDGPU_NUM_VMID 16
 #define AMDGPU_VM_RESERVED_VRAM (8ULL << 20)
 struct amdgpu_vm_pte_funcs {
@@ -525,7 +546,52 @@ void amdgpu_gem_force_release(struct amdgpu_device *adev);
 
 /* ---- ASIC functions (amdgpu.h) ---- */
 struct amdgpu_video_codecs;
-enum amdgpu_reg_state { AMDGPU_REG_STATE_TYPE_INVALID = 0 };
+#include "amdgpu_reg_state.h"
+
+/* Modern blocks used by the Van Gogh GMC path. RAS stays unavailable. */
+#define MAX_UMA_OPTION_NAME 28
+#define MAX_UMA_OPTION_ENTRIES 19
+struct amdgpu_uma_carveout_option { char name[MAX_UMA_OPTION_NAME]; u32 memory_carved_mb; u8 flags; };
+struct amdgpu_uma_carveout_info {
+	u8 num_entries, uma_option_index;
+	struct mutex update_lock;
+	struct amdgpu_uma_carveout_option entries[MAX_UMA_OPTION_ENTRIES];
+};
+struct amdgpu_umc_ras;
+/* RAS for UMC 8.7 is not linked. The Van Gogh discovery table has UMC 10.0;
+ * native creation must reject other IPs before calling GMC early_init. */
+extern struct amdgpu_umc_ras umc_v8_7_ras __attribute__((weak));
+extern const u32 umc_v8_7_channel_idx_tbl[8][2] __attribute__((weak));
+struct amdgpu_umc_funcs { void (*init_registers)(struct amdgpu_device *adev); };
+struct amdgpu_umc {
+	u32 max_ras_err_cnt_per_query, channel_inst_num, umc_inst_num, channel_offs, retire_unit;
+	const u32 *channel_idx_tbl;
+	struct amdgpu_umc_ras *ras;
+	const struct amdgpu_umc_funcs *funcs;
+};
+struct amdgpu_hdp_funcs {
+	void (*flush_hdp)(struct amdgpu_device *, struct amdgpu_ring *);
+	void (*invalidate_hdp)(struct amdgpu_device *, struct amdgpu_ring *);
+	void (*update_clock_gating)(struct amdgpu_device *, bool);
+	void (*get_clock_gating_state)(struct amdgpu_device *, u64 *);
+	void (*init_registers)(struct amdgpu_device *);
+};
+struct amdgpu_hdp { const struct amdgpu_hdp_funcs *funcs; };
+void amdgpu_hdp_generic_flush(struct amdgpu_device *, struct amdgpu_ring *);
+struct amdgpu_task_info;
+struct amdgpu_task_info *amdgpu_vm_get_task_info_pasid(struct amdgpu_device *, u32);
+void amdgpu_vm_print_task_info(struct amdgpu_device *, struct amdgpu_task_info *);
+void amdgpu_vm_put_task_info(struct amdgpu_task_info *);
+#define AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY 0x80
+#define AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE 0x20
+void amdgpu_gmc_set_vm_fault_masks(struct amdgpu_device *, int, bool);
+int amdgpu_gmc_handle_retry_fault(struct amdgpu_device *, struct amdgpu_iv_entry *, u64, u32, u32, bool);
+int amdgpu_umc_process_ecc_irq(struct amdgpu_device *, struct amdgpu_irq_src *, struct amdgpu_iv_entry *);
+void amdgpu_gmc_fw_reg_write_reg_wait(struct amdgpu_device *, u32, u32, u32, u32, u32);
+int amdgpu_gmc_allocate_vm_inv_eng(struct amdgpu_device *);
+int amdgpu_gmc_get_vram_info(struct amdgpu_device *, int *, int *, int *);
+void amdgpu_gmc_agp_location(struct amdgpu_device *, struct amdgpu_gmc *);
+int amdgpu_gmc_ras_sw_init(struct amdgpu_device *);
 struct amdgpu_asic_funcs {
 	bool (*read_disabled_bios)(struct amdgpu_device *adev);
 	bool (*read_bios_from_rom)(struct amdgpu_device *adev, u8 *bios, u32 length_bytes);
@@ -583,6 +649,10 @@ struct amdgpu_device {
 	int usec_timeout;
 	const struct amdgpu_asic_funcs *asic_funcs;
 	bool shutdown;
+	bool in_s0ix, enable_mes;
+	bool ras_default_ecc_enabled;
+	struct amdgpu_umc umc;
+	struct amdgpu_hdp hdp;
 	bool need_swiotlb;
 	bool accel_working;
 	struct mutex srbm_mutex;
@@ -640,7 +710,7 @@ struct amdgpu_device {
 	long sdma_timeout;
 	long compute_timeout;
 	void *reset_domain;
-	struct { struct work_struct flr_work; } virt;
+	struct { struct work_struct flr_work; bool is_dynamic_crit_regn_enabled; } virt;
 	/* gpud */
 	void *gpud;
 };

@@ -1,0 +1,148 @@
+/* SPDX-License-Identifier: MIT */
+/* Native Van Gogh bring-up using Linux's unchanged GMC and hub blocks. */
+#include "amdgpu.h"
+#include "gpud_core.h"
+#include "amdgpu_atombios.h"
+#include "gmc_v10_0.h"
+#include "hdp_v5_0.h"
+#include "nbio_v7_2.h"
+
+extern const struct gpud_platform *lkpi_platform;
+extern int gpud_mem_create(struct amdgpu_device *, const struct gpud_device_info *);
+extern int gpud_mem_scratch_init(struct amdgpu_device *);
+
+static u32 direct_read(struct amdgpu_device *adev, u32 reg, u32 flags, u32 hwip, u32 inst)
+{
+	BUG_ON(inst || (flags & ~(AMDGPU_REGS_NO_KIQ | AMDGPU_REGS_RLC)) ||
+	       (u64)reg * 4 + 4 > adev->rmmio_size);
+	return readl((u8 *)adev->rmmio + reg * 4);
+}
+
+static void direct_write(struct amdgpu_device *adev, u32 reg, u32 value, u32 flags, u32 hwip, u32 inst)
+{
+	BUG_ON(inst || (flags & ~(AMDGPU_REGS_NO_KIQ | AMDGPU_REGS_RLC)) ||
+	       (u64)reg * 4 + 4 > adev->rmmio_size);
+	writel(value, (u8 *)adev->rmmio + reg * 4);
+}
+
+static const struct amdgpu_rlc_reg_funcs direct_access = { direct_read, direct_write };
+
+static int hwip(u32 id)
+{
+	switch (id) {
+	case 11: return GC_HWIP;
+	case 41: return HDP_HWIP;
+	case 34: return MMHUB_HWIP;
+	case 35: return ATHUB_HWIP;
+	case 108: return NBIO_HWIP;
+	case 271: return DCE_HWIP;
+	case 150: return UMC_HWIP;
+	default: return -1;
+	}
+}
+
+int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct gpud_device_info *info,
+	const struct gpud_ip *ips, size_t count, const u32 geometry[22])
+{
+	struct amdgpu_device *adev = NULL;
+	struct pci_dev pdev = {0};
+	struct pci_bus bus = {0};
+	struct amdgpu_ip_block block = { .version = &gmc_v10_0_ip_block };
+	struct amdgpu_bo *host = NULL;
+	const struct amd_ip_funcs *f = block.version->funcs;
+	int r = -EINVAL;
+	bool sw = false, hw = false;
+	if (!platform || !info || !ips || !geometry || count > 64 || info->vendor != 0x1002 || info->device != 0x163f ||
+	    !info->mmio || ((uintptr_t)info->mmio & 3) || info->mmio_size != 0x80000 ||
+	    !info->vram || info->vram_size < (64 << 20) || !info->bios || !info->bios_size ||
+	    geometry[0] != 1 || geometry[16] != 1 || geometry[1] != 4 || geometry[2] != 0)
+		return -EINVAL;
+	adev = calloc(1, sizeof(*adev));
+	if (!adev) return -ENOMEM;
+	for (size_t i = 0; i < count; i++) {
+		int ip = hwip(ips[i].hw_id);
+		if (ip < 0) continue;
+		unsigned expected = ip == GC_HWIP || ip == MMHUB_HWIP || ip == ATHUB_HWIP ? 3 :
+			ip == NBIO_HWIP ? 6 : ip == DCE_HWIP ? 5 : 2;
+		if (ips[i].instance >= HWIP_MAX_INSTANCE || ips[i].count == 0 || ips[i].count > 16 ||
+		    ips[i].count != expected || adev->reg_offset[ip][ips[i].instance]) goto out;
+		adev->reg_offset[ip][ips[i].instance] = (u32 *)ips[i].bases;
+		adev->ip_versions[ip][ips[i].instance] = ips[i].version;
+	}
+	if (amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(10, 3, 1) ||
+	    amdgpu_ip_version(adev, MMHUB_HWIP, 0) != IP_VERSION(2, 3, 0) ||
+	    amdgpu_ip_version(adev, HDP_HWIP, 0) != IP_VERSION(5, 0, 4) ||
+	    amdgpu_ip_version(adev, NBIO_HWIP, 0) != IP_VERSION(7, 2, 0) ||
+	    amdgpu_ip_version(adev, UMC_HWIP, 0) != IP_VERSION(10, 0, 0)) goto out;
+	/* Bound each required direct segment before an upstream register macro can
+	 * add its 32-bit offset. Unused SMN segments can legitimately be larger. */
+	if (adev->reg_offset[GC_HWIP][0][0] > 0x18000 ||
+	    adev->reg_offset[MMHUB_HWIP][0][1] > 0x1d000 ||
+	    adev->reg_offset[HDP_HWIP][0][0] > 0x1f000 ||
+	    adev->reg_offset[NBIO_HWIP][0][2] > 0x1f000) goto out;
+	lkpi_platform = platform;
+	bus.number = info->bus;
+	pdev.bus = &bus; pdev.devfn = info->devfn; pdev.platform = platform;
+	pdev.vendor = info->vendor; pdev.device = info->device;
+	pdev.dev.name = "gpud-vangogh";
+	pdev.bar_start[0] = info->vram_bar_addr; pdev.bar_len[0] = info->vram_size;
+	adev->pdev = &pdev; adev->dev = &pdev.dev; adev->ddev.dev = &pdev.dev;
+	adev->asic_type = CHIP_VANGOGH; adev->family = AMDGPU_FAMILY_VGH; adev->flags = AMD_IS_APU;
+	adev->rmmio = info->mmio; adev->rmmio_size = info->mmio_size;
+	adev->usec_timeout = AMDGPU_MAX_USEC_TIMEOUT;
+	adev->bios = (u8 *)info->bios; adev->bios_size = info->bios_size; adev->is_atom_fw = true;
+	adev->gfx.rlc.reg_funcs = &direct_access;
+	adev->gfx.config.max_shader_engines = geometry[0];
+	adev->gfx.config.max_sh_per_se = geometry[16];
+	adev->gfx.config.max_cu_per_sh = 2 * (geometry[1] + geometry[2]);
+	adev->nbio.funcs = &nbio_v7_2_funcs; adev->hdp.funcs = &hdp_v5_0_funcs;
+	block.adev = adev;
+	r = f->early_init(&block); if (r) goto out;
+	r = amdgpu_atombios_init(adev); if (r) goto out;
+	r = gpud_mem_create(adev, info); if (r) goto atom_out;
+	dev_info(adev->dev, "GMC: early init; GC %u SE x %u SH x %u CU\n", geometry[0], geometry[16], adev->gfx.config.max_cu_per_sh);
+	r = f->sw_init(&block); if (r) goto atom_out;
+	sw = true;
+	if (adev->gmc.vram_width != 128 || adev->gmc.vram_type != AMDGPU_VRAM_TYPE_LPDDR5 ||
+	    adev->gmc.real_vram_size != (1ULL << 30)) { r = -EINVAL; goto finish; }
+	r = gpud_mem_scratch_init(adev); if (r) goto finish;
+	adev->nbio.funcs->set_reg_remap(adev);
+	adev->nbio.funcs->remap_hdp_registers(adev);
+	dev_info(adev->dev, "GMC: enabling hubs; GART physical %#llx\n", (unsigned long long)amdgpu_gmc_pd_addr(adev->gart.bo));
+	hw = true; /* also quiesce a partially completed hardware init on failure */
+	r = f->hw_init(&block); if (r) goto finish;
+	for (unsigned h = 0; h < AMDGPU_MAX_VMHUBS; h++) {
+		if (!test_bit(h, adev->vmhubs_mask)) continue;
+		struct amdgpu_vmhub *hub = &adev->vmhub[h];
+		u64 actual = RREG32(hub->ctx0_ptb_addr_lo32) | ((u64)RREG32(hub->ctx0_ptb_addr_hi32) << 32);
+		if (actual != amdgpu_gmc_pd_addr(adev->gart.bo) || !(RREG32(hub->vm_context0_cntl) & 1)) { r = -EIO; goto finish; }
+		dev_info(adev->dev, "GMC: hub %u page-table address and enable read back\n", h);
+	}
+	r = amdgpu_bo_create_kernel(adev, PAGE_SIZE, PAGE_SIZE, AMDGPU_GEM_DOMAIN_GTT, &host, NULL, NULL);
+	if (r) goto finish;
+	u64 pte = readq((u8 *)adev->gart.ptr + ((host->gpu_addr - adev->gmc.gart_start) >> 12) * 8);
+	if ((pte & adev->gmc.pte_addr_mask) != host->iova || (pte & 0x67) != 0x67 ||
+	    (pte & adev->gart.gart_pte_flags) != adev->gart.gart_pte_flags) { r = -EIO; goto finish; }
+	for (unsigned h = 0; h < AMDGPU_MAX_VMHUBS; h++) {
+		if (!test_bit(h, adev->vmhubs_mask)) continue;
+		struct amdgpu_vmhub *hub = &adev->vmhub[h];
+		if (!(RREG32(hub->vm_inv_eng0_ack + 17 * hub->eng_distance) & 1)) { r = -ETIMEDOUT; goto finish; }
+	}
+	dev_info(adev->dev, "GMC: host IOVA %#llx mapped; both hub invalidations completed\n", (unsigned long long)host->iova);
+finish:
+	if (hw) {
+		f->hw_fini(&block);
+		for (unsigned h = 0; h < AMDGPU_MAX_VMHUBS; h++)
+			if (test_bit(h, adev->vmhubs_mask) && (RREG32(adev->vmhub[h].vm_context0_cntl) & 1)) abort();
+	}
+	amdgpu_bo_free_kernel(&host, NULL, NULL);
+	amdgpu_bo_free_kernel(&adev->mem_scratch.robj, NULL, NULL);
+	if (sw) f->sw_fini(&block);
+	dev_info(adev->dev, "GMC: test result %d; contexts disabled\n", r);
+atom_out:
+	amdgpu_atombios_fini(adev);
+out:
+	if (adev) free(adev->mman.gtt_mgr_priv);
+	free(adev);
+	return r;
+}

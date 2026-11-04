@@ -36,6 +36,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check Van Gogh GMC initialization, table readback and invalidation.
+    DeckMemoryTest {
+        address: String,
+        #[arg(long)]
+        discovery: PathBuf,
+    },
     /// Check firmware-mode DCN scanout flips and restore the original surface.
     DeckDisplayTest {
         address: String,
@@ -93,6 +99,17 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::DeckMemoryTest { address, discovery } => {
+            #[cfg(target_os = "linux")]
+            {
+                anyhow::ensure!(gpud_platform::on_dross(), "GMC acceptance requires dross");
+                let bytes = std::fs::read(discovery)?;
+                let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
+                hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes)
+            }
+            #[cfg(not(target_os = "linux"))]
+            { let _ = (address, discovery); anyhow::bail!("GMC acceptance requires dross"); }
+        }
         Command::DeckDisplayTest { address, discovery } => {
             #[cfg(target_os = "linux")]
             {

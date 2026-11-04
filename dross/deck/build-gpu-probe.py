@@ -12,7 +12,9 @@ OUT = ROOT / 'target/deck-gpu-probe'
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--display', action='store_true', help='test scanout flips and restoration')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--display', action='store_true', help='test scanout flips and restoration')
+    mode.add_argument('--memory', action='store_true', help='test GMC initialization and invalidation')
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     driver = ROOT.parent / 'driver'
@@ -32,7 +34,8 @@ def main():
         entry.mode = 0o444
         archive.addfile(entry, io.BytesIO(discovery))
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd']}
-    command = ('deck-display-test --discovery /discovery.bin' if args.display
+    command = ('deck-memory-test --discovery /discovery.bin' if args.memory else
+               'deck-display-test --discovery /discovery.bin' if args.display
                else 'probe --read-only --discovery /discovery.bin')
     files.update({'dross.elf': (binaries / 'dross').read_bytes(),
         'rootfs.tar': rootfs.getvalue(),

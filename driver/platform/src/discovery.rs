@@ -56,6 +56,15 @@ pub struct Discovery {
     pub ips: Vec<Ip>,
 }
 
+/// GC info v1.0/1.1 dwords in Linux discovery.h field order. v1.0 has 19
+/// fields; its three v1.1 additions are zero. Geometry is separate from the IP
+/// register segments and carries its own table checksum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Graphics {
+    pub version: [u16; 2],
+    pub values: [u32; 22],
+}
+
 fn bad(message: &str) -> Error {
     Error::Invalid(format!("AMD discovery: {message}"))
 }
@@ -77,6 +86,39 @@ fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
 }
 
 impl Discovery {
+    pub fn graphics(input: &[u8]) -> Result<Option<Graphics>> {
+        let discovery = Self::parse(input)?;
+        let b = &input[..discovery.binary_size];
+        let start = u16_at(b, 20)? as usize;
+        if start == 0 { return Ok(None); }
+        let size = u16_at(b, 24)? as usize;
+        let ip_start = u16_at(b, 12)? as usize;
+        let ip_size = u16_at(b, ip_start + 6)? as usize;
+        if start < BINARY_HEADER || overlaps(&(start..start + size), &(ip_start..ip_start + ip_size)) {
+            return Err(bad("GC table overlaps IP/header"));
+        }
+        let table = bytes(b, start, size)?;
+        if sum(table) != u16_at(b, 22)? { return Err(bad("GC table checksum")); }
+        if u32_at(table, 0)? != 0x4347 || u32_at(table, 8)? as usize != size {
+            return Err(bad("GC table signature/size"));
+        }
+        let version = [u16_at(table, 4)?, u16_at(table, 6)?];
+        let fields = match version {
+            [1, 0] => 19,
+            [1, 1] => 22,
+            _ => return Err(Error::Unsupported(format!("AMD GC info {}.{}", version[0], version[1]))),
+        };
+        if size != 12 + fields * 4 { return Err(bad("GC field count")); }
+        let mut values = [0; 22];
+        for (i, value) in values[..fields].iter_mut().enumerate() { *value = u32_at(table, 12 + i * 4)?; }
+        // Bound the dimensions used by register selection and array indexing.
+        if !(1..=4).contains(&values[0]) || !(1..=2).contains(&values[16])
+            || values[1].checked_add(values[2]).is_none_or(|n| n == 0 || n > 16)
+            || values[15] == 0 || values[15] % values[16] != 0 {
+            return Err(bad("GC shader geometry"));
+        }
+        Ok(Some(Graphics { version, values }))
+    }
     pub fn parse(input: &[u8]) -> Result<Self> {
         bytes(input, 0, BINARY_HEADER)?;
         if u32_at(input, 0)? != BINARY_SIGNATURE {
@@ -311,5 +353,17 @@ mod tests {
         b[84..86].copy_from_slice(&156u16.to_le_bytes());
         checksums(&mut b);
         assert!(Discovery::parse(&b).unwrap_err().to_string().contains("overlapping dies"));
+    }
+
+    #[test]
+    fn deck_gc_geometry_and_independent_checksum() {
+        let mut b = include_bytes!("../tests/data/steamdeck-lcd-discovery.bin").to_vec();
+        let gc = Discovery::graphics(&b).unwrap().unwrap();
+        assert_eq!(gc.version, [1, 1]);
+        assert_eq!((gc.values[0], gc.values[1], gc.values[2], gc.values[16]), (1, 4, 0, 1));
+        assert_eq!((gc.values[11], gc.values[12], gc.values[14]), (32, 16, 64));
+        b[844] ^= 1;
+        binary_checksum(&mut b);
+        assert!(Discovery::graphics(&b).unwrap_err().to_string().contains("GC table checksum"));
     }
 }

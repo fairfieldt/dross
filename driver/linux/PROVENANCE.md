@@ -132,3 +132,51 @@ fixed buffer placement and the read-only bridge; imported files are unchanged.
 | `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_3_0_offset.h` | 599b26300e240061fb43a329dc7693af15379d99124c9656312b3b9773003d20 |
 | `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_3_0_sh_mask.h` | ab7133b05cfc3b4c692dc0c0e0eb06550deb73d37d7d47f2f15972ce5e426cc9 |
 | `drivers/gpu/drm/amd/include/navi10_enum.h` | 26bf943bd92a5282814385cf80f3c7ced99ba0c534ae1b932d1bf4293fa2feed |
+
+
+Additional unmodified GMC 10, ATOM firmware and HDP 5 sources, their
+GFXHUB/MMHUB/ATHUB dependencies and headers, from Linux 7.3-rc7 commit
+24a19b953e2a. They are byte-identical to the same cached source baseline.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_atomfirmware.c` | de59a1fd434475ce1805dacce31cdcef4f7464cdd463d002c42cf1d86736601c |
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_atomfirmware.h` | 012890d4a9f93f7e5c3c368853484146c8b4a1dbc4a9ea25162ebd807f724e1f |
+| `drivers/gpu/drm/amd/amdgpu/athub_v2_0.c` | 3b5ca8231971d7c6523f94dd517e6397021a128fe1e0428d55cfe4b422742859 |
+| `drivers/gpu/drm/amd/amdgpu/athub_v2_0.h` | 8e72d6b9ca1159ae53ebabcabed30475d776e7b8f4692d146c3a038e8907985a |
+| `drivers/gpu/drm/amd/amdgpu/athub_v2_1.c` | 3cd58ec22a1e6a6d26549affd20c7b0b37188198c34c971674da90fe8872a0a8 |
+| `drivers/gpu/drm/amd/amdgpu/athub_v2_1.h` | 286bc6c6d53dd1a46edcce85cad2b9968631e6128b773914c3611462a0afc09a |
+| `drivers/gpu/drm/amd/amdgpu/gfxhub_v2_0.c` | bf032415958358b04ffb63f699c37bb0457032dcd89d54ad2e1d974526a9e472 |
+| `drivers/gpu/drm/amd/amdgpu/gfxhub_v2_0.h` | 71de761cf1bfb23cbb01aa954a58588799b4e8bb419bc64d90f68f775fa82946 |
+| `drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c` | 69b5db518f67697d15cdac885a93718d6e1b93386522ca4e323145c2fbb2a344 |
+| `drivers/gpu/drm/amd/amdgpu/gmc_v10_0.h` | c730c36ed729266040f7c8924870ba1e570b3d5e5ce620bf45f4b085d2813666 |
+| `drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c` | 60dffbbf78b43bd1fabed6630d900af78e0db32a596369ac0fc557266115132b |
+| `drivers/gpu/drm/amd/amdgpu/hdp_v5_0.h` | 12161ed1a49a0959140828c132c57ff47d377d0fd8b1607c32c456f0ac00abc0 |
+| `drivers/gpu/drm/amd/amdgpu/mmhub_v2_0.c` | 7de8ec66eb7ef33fade89921bac7d39ae95c7182b868b0c6e46526964fe24003 |
+| `drivers/gpu/drm/amd/amdgpu/mmhub_v2_0.h` | f8e3d7b6e6912eb7b8d76afab6d3fbc185176294e4b563ba1c32a6254957bc58 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v2_3.h` | 3f2a978fd44a765e0d821d4b56d8b0b512ee223efed6b66ca3036c9e378ad639 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v6_1.h` | aa4038ee733f52bf5416b8b1e7fae24f14a00678f5ae7c1e51ba84efc6a284a3 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v7_0.h` | a7b657001984988b0e43408cc5a32472449a0c76973ea7d2caad2088fcda84d6 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v7_4.h` | 3f33742318ee5bf3a806e97e2b8a1738336feaa39e9d4006fd0afd6626218503 |
+| `drivers/gpu/drm/amd/amdgpu/soc15.h` | 60919148939508a57f830313c6ee11d51cec873b88cacf6e7263f2cd56e35bfa |
+| `drivers/gpu/drm/amd/amdgpu/soc15d.h` | f39adef602b90ac33036d15a7710e51242ec822f826e8a9823ab466a493325f1 |
+| `drivers/gpu/drm/amd/amdgpu/umc_v8_7.h` | 9053d723dc0969cea177325e8984241bbd067c882a3c51c9e858c92c34fef64b |
+| `drivers/gpu/drm/amd/include/amdgpu_reg_state.h` | 3aec6d96ed6b6496e3ecfbe4d2f1189b197964c8ac7992be223dd25d324ae5fc |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_0_0_default.h` | 9ae45d5718ce04569f2f34eaedc63a0cb35bf474358342d32b9fabd17cdd753c |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_0_0_offset.h` | fb9ac3e80d307f4087ba87261d684811416f3f5e8b873bc0de28d1d6c99c8861 |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_0_0_sh_mask.h` | b935bca6aa235579ee3014e959861ccdfa24905775e8f952ec16fb10c2593bff |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_1_0_offset.h` | c6c0fbdfbc43f96407c8b12fd056c3d3cda074ce798e633a4af37e5cb8ca864c |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_1_0_sh_mask.h` | 2db945b5ac0a3e8b262f0bdcd2b29c34415fe134f7965da980410d1c6e346308 |
+| `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_2_0_0_offset.h` | b32d5cbbf34bb39a93ff7513314db9a44352c9ba7b68d66a265b8b78490360cf |
+| `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_2_0_0_sh_mask.h` | ab89a83137abdb3ffa1ec22d4b813f2a653bfe3945586f8364a2fed3ef3194cd |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_default.h` | 71591e59bdc749504017499be70483851534d8c17c76a724f48fdf1ecd0b9124 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_offset.h` | a0ad8bffb3c07ec3824d306aff49c77bc40057f8760aec7a76ee58a60cc8e6a2 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_sh_mask.h` | cba20414ecf02e91bafdcfbff7d4ba686326f0bdaf236d1a883364f08410c167 |
+| `drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_5_0_0_offset.h` | ad22bc29e81be169bd6c775311c6087ae89dcc148e69c47ef854496a71204c51 |
+| `drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_5_0_0_sh_mask.h` | 79591bdf610c254f6906d900ae8f815b6b4248a2e93f3ff8ec9fe8a44befc03c |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_0_0_default.h` | 61409d9a0ace85624a06144d6c80f5882a04341b0c755db7cc024021f0301f41 |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_0_0_offset.h` | 8160f69caa71331f305d8b8fc3f82b4c1c213e48a81c529efce47c4c6ea0c291 |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_0_0_sh_mask.h` | 90c66fa3730d8450bcdacdaef8ed1d8f525957ce1a75ba5e552f92fef206cdee |
+| `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_5_0_0_offset.h` | cfb1f3e0d207e354bb232ff75ecaaaf7002c2ccc2e18520abb6dbfa18373e9ef |
+| `drivers/gpu/drm/amd/include/ivsrcid/vmc/irqsrcs_vmc_1_0.h` | dfd9bd398a623299a2af4b68e6dc53cc99e23b4f764c92592668e7fa47f2f8ea |
+| `drivers/gpu/drm/amd/include/soc15_hw_ip.h` | c5600b5f4d64c76eae11c2bc28b8c40a316d0b6831a7adfc26ff22a508838813 |

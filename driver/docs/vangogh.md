@@ -136,6 +136,40 @@ unsupported layouts before writes. All 11 Linux gpud checks passed, including
 these rejection cases. Build with `python3 deck/build-gpu-probe.py --display`.
 Camera, image and exact source are in `results/deck-20261103/boot24`.
 
+## GMC initialization
+
+Boot 25 accepted the unmodified Linux GMC 10 lifecycle with NBIO 7.2, HDP 5,
+GFXHUB 2.1 and MMHUB 2.3. `deck-memory-test` is a bounded native acceptance
+command, separate from the guarded SI init/serve path. It selects only the
+captured Van Gogh IP versions, validates firmware-mode scanout below the
+allocator's 16 MiB boundary and uses BAR0 for CPU VRAM access. The GC info 1.1
+table has an independent checksum and supplies 1 SE, 1 SH/SE and 8 CU/SH.
+The VBIOS's integrated system table supplies 128-bit LPDDR5; its GFX info table
+is unavailable, so geometry comes from discovery instead.
+
+The physical test initialized a 1 GiB GART, checked both hubs' page-table base
+and context-enable readback, allocated a host page at IOVA `0x101000`, verified
+its PTE's DMA address and ASIC flags, and checked invalidation acknowledgements
+on both hubs. It then disabled both contexts and exited 0. The console stayed
+readable and SteamOS returned with watchdog bootstatus 0. GART page tables use
+the physical VRAM address `0x441000001` including the valid bit, rather than the
+MC allocation address `0xf401000000`. This verifies programming and readback;
+an engine still needs to prove actual GPU memory transactions.
+
+GART writes now retain the ASIC's PTE flags/address mask and invalidate every
+active modern hub. Legacy SI keeps its existing single-hub path. Modern buffer
+address and translate-further PDE checks run against the imported GMC function
+table. Eleven Linux gpud checks, seventeen platform checks and the captured
+VBIOS CPU check pass. Build the physical image with `python3
+deck/build-gpu-probe.py --memory`. Evidence is in
+`results/deck-20261103/boot25`.
+
+This path has no SVM demand paging, KIQ scheduling, MES, RAS or graphics rings.
+Unsupported retry faults report errors; KIQ must remain unready, and unsupported
+RAS blocks are rejected. The unsupported UMC 8.7 RAS symbols are weak/unlinked;
+the native entry requires Van Gogh's UMC 10.0 before GMC early init. No GPU
+composition or measured bandwidth is claimed.
+
 The previously captured Deck VFCT does pass the existing VBIOS parser: exact
 `0000:04:00.0`/`1002:163f` selection returns a 45,056-byte ATOM image, header
 `0x18c`, part `113-AMDAerithJ-005`. This is an offline check of the actual

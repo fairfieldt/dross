@@ -36,6 +36,7 @@ int amdgpu_vm_size = -1;
 int amdgpu_vm_block_size = -1;
 int amdgpu_gart_size = -1;
 int amdgpu_gtt_size = -1;
+int amdgpu_agp = 0;
 uint amdgpu_cg_mask = 0xffffffff;
 uint amdgpu_pg_mask = 0xffffffff;
 int amdgpu_disable_cu_count;
@@ -73,11 +74,15 @@ uint32_t amdgpu_device_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t a
 	(void)acc_flags;
 	if (gpud_lost)
 		return ~0u;
+	BUG_ON(adev->asic_type >= CHIP_VEGA10 && (u64)reg * 4 >= adev->rmmio_size);
 	if ((u64)reg * 4 >= adev->rmmio_size)
 		return amdgpu_reg_pcie_rd32(adev, reg * 4);
 	v = readl((u8 __iomem *)adev->rmmio + reg * 4);
-	if (v == ~0u && readl((u8 __iomem *)adev->rmmio + mmCONFIG_MEMSIZE * 4) == ~0u)
-		gpud_device_lost(adev, reg);
+	if (v == ~0u) {
+		u32 size = adev->asic_type >= CHIP_VEGA10 ? adev->nbio.funcs->get_memsize(adev) :
+			readl((u8 __iomem *)adev->rmmio + mmCONFIG_MEMSIZE * 4);
+		if (size == ~0u) gpud_device_lost(adev, reg);
+	}
 	return v;
 }
 
@@ -86,6 +91,7 @@ void amdgpu_device_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, ui
 	(void)acc_flags;
 	if (gpud_lost)
 		return;
+	BUG_ON(adev->asic_type >= CHIP_VEGA10 && (u64)reg * 4 >= adev->rmmio_size);
 	if ((u64)reg * 4 < adev->rmmio_size)
 		writel(v, (u8 __iomem *)adev->rmmio + reg * 4);
 	else
@@ -133,13 +139,18 @@ void amdgpu_device_flush_hdp(struct amdgpu_device *adev, struct amdgpu_ring *rin
 {
 	if (ring && ring->funcs->emit_hdp_flush)
 		amdgpu_ring_emit_hdp_flush(ring);
+	else if (adev->hdp.funcs && adev->hdp.funcs->flush_hdp)
+		adev->hdp.funcs->flush_hdp(adev, ring);
 	else
 		amdgpu_asic_flush_hdp(adev, ring);
 }
 
 void amdgpu_device_invalidate_hdp(struct amdgpu_device *adev, struct amdgpu_ring *ring)
 {
-	amdgpu_asic_invalidate_hdp(adev, ring);
+	if (adev->hdp.funcs && adev->hdp.funcs->invalidate_hdp)
+		adev->hdp.funcs->invalidate_hdp(adev, ring);
+	else
+		amdgpu_asic_invalidate_hdp(adev, ring);
 }
 
 /* No display, no ASPM, no resets yet (a bus reset needs ASIC init from the VBIOS first). */

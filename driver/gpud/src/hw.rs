@@ -46,6 +46,8 @@ struct GpudDeviceInfo {
 }
 
 unsafe extern "C" {
+    fn gpud_vangogh_memory_test(platform: *const GpudPlatform, info: *const GpudDeviceInfo,
+        ips: *const GpudIp, count: usize, geometry: *const u32) -> c_int;
     fn gpud_device_create(platform: *const GpudPlatform, info: *const GpudDeviceInfo) -> *mut AmdgpuDevice;
     fn gpud_device_init(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_device_ib_tests(adev: *mut AmdgpuDevice, timeout_ms: c_long) -> c_int;
@@ -55,6 +57,58 @@ unsafe extern "C" {
     fn gpud_ring_count(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_ring_name(adev: *mut AmdgpuDevice, ring: c_int) -> *const c_char;
     fn gpud_ring_ready(adev: *mut AmdgpuDevice, ring: c_int) -> c_int;
+}
+
+#[repr(C)]
+struct GpudIp { hw_id: u32, instance: u32, version: u32, count: u32, bases: [u32; 16] }
+
+pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, bytes: &[u8]) -> Result<()> {
+    let discovery = gpud_platform::discovery::Discovery::parse(bytes)?;
+    let graphics = gpud_platform::discovery::Discovery::graphics(bytes)?
+        .ok_or_else(|| anyhow::anyhow!("missing GC geometry"))?;
+    let mut ips = Vec::new();
+    for ip in &discovery.ips {
+        anyhow::ensure!(ip.die == 0 && ip.bases.len() <= 16, "unsupported discovery record");
+        let mut bases = [0; 16];
+        for (i, base) in bases[..ip.bases.len()].iter_mut().enumerate() {
+            *base = u32::try_from(ip.segment_base(i)?)?;
+        }
+        ips.push(GpudIp { hw_id: ip.hw_id as u32, instance: ip.instance as u32,
+            version: (ip.version[0] as u32) << 24 | (ip.version[1] as u32) << 16 | (ip.version[2] as u32) << 8,
+            count: ip.bases.len() as u32, bases });
+    }
+    let mmio = pci.map(Region::Bar(5))?;
+    let vram = pci.map(Region::Bar(0))?;
+    let display_ip = discovery.ips.iter().find(|ip| ip.hw_id == 271 && ip.instance == 0)
+        .ok_or_else(|| anyhow::anyhow!("missing DCN metadata"))?;
+    let (guard, surface) = crate::dcn::Scanout::acquire(&mmio, display_ip)?;
+    let gc = discovery.ips.iter().find(|ip| ip.hw_id == 11 && ip.instance == 0)
+        .ok_or_else(|| anyhow::anyhow!("missing GC metadata"))?;
+    let mm = discovery.ips.iter().find(|ip| ip.hw_id == 34 && ip.instance == 0)
+        .ok_or_else(|| anyhow::anyhow!("missing MMHUB metadata"))?;
+    let hub = crate::soc15::hub_probe(&mmio, gc, mm)?;
+    anyhow::ensure!(surface.address.checked_sub(hub.framebuffer)
+        .and_then(|offset| offset.checked_add(surface.pitch_field as u64 * surface.height as u64 * 4))
+        .is_some_and(|end| end <= 16 << 20), "firmware scanout overlaps kernel buffers");
+    drop(guard);
+    let vbios = vbios(&*pci).ok_or_else(|| anyhow::anyhow!("missing exact VFCT VBIOS"))?;
+    let addr = pci.address();
+    let ctx = Box::new(Ctx { pci: pci.clone(), dma, buffers: Mutex::new(HashMap::new()) });
+    let platform = GpudPlatform { ctx: &*ctx as *const Ctx as *mut c_void,
+        log: cb_log, dma_alloc: cb_dma_alloc, dma_free: cb_dma_free,
+        config_read: cb_config_read, config_write: cb_config_write };
+    let info = GpudDeviceInfo {
+        mmio: mmio.as_ptr().cast(), mmio_size: mmio.len(), vram: vram.as_ptr().cast(), vram_size: vram.len(),
+        vram_bar_addr: (pci.config_u32(0x10)? as u64 & !0xf) | ((pci.config_u32(0x14)? as u64) << 32),
+        vendor: pci.config_u16(0)?, device: pci.config_u16(2)?, subsystem_vendor: pci.config_u16(0x2c)?,
+        subsystem_device: pci.config_u16(0x2e)?, revision: pci.config_u8(8)?, bus: addr.bus,
+        devfn: addr.device << 3 | addr.function, firmware_dir: std::ptr::null(), bios: vbios.as_ptr(), bios_size: vbios.len(),
+    };
+    // SAFETY: this synchronous test retains all mappings, callbacks, metadata,
+    // BIOS and DMA buffers until C has disabled both GPU page-table contexts.
+    let result = unsafe { gpud_vangogh_memory_test(&platform, &info, ips.as_ptr(), ips.len(), graphics.values.as_ptr()) };
+    anyhow::ensure!(result == 0, "Van Gogh GMC test failed: {result}");
+    Ok(())
 }
 
 /// What the C side calls back into.

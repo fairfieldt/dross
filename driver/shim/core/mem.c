@@ -154,17 +154,22 @@ void amdgpu_gart_invalidate_tlb(struct amdgpu_device *adev)
 		return;
 	mb();
 	amdgpu_device_flush_hdp(adev, NULL);
-	adev->gmc.gmc_funcs->flush_gpu_tlb(adev, 0, AMDGPU_GFXHUB(0), 0);
+	if (adev->asic_type >= CHIP_VEGA10) {
+		unsigned hub;
+		for_each_set_bit(hub, adev->vmhubs_mask, AMDGPU_MAX_VMHUBS)
+			adev->gmc.gmc_funcs->flush_gpu_tlb(adev, 0, hub, 0);
+	} else adev->gmc.gmc_funcs->flush_gpu_tlb(adev, 0, AMDGPU_GFXHUB(0), 0);
 }
 
 static void gart_write(struct amdgpu_device *adev, u64 gart_offset, u64 iova, u64 size)
 {
 	u64 flags = AMDGPU_PTE_VALID | AMDGPU_PTE_READABLE | AMDGPU_PTE_WRITEABLE | AMDGPU_PTE_SYSTEM |
-		    AMDGPU_PTE_SNOOPED;
+		    AMDGPU_PTE_SNOOPED | adev->gart.gart_pte_flags;
+	u64 mask = adev->gmc.pte_addr_mask ? adev->gmc.pte_addr_mask : 0x000000fffffff000ULL;
 	u64 t = gart_offset / AMDGPU_GPU_PAGE_SIZE;
 
 	for (u64 off = 0; off < size; off += AMDGPU_GPU_PAGE_SIZE, t++)
-		writeq(((iova + off) & 0x000000FFFFFFF000ULL) | flags, (u8 __iomem *)adev->gart.ptr + t * 8);
+		writeq(((iova + off) & mask) | flags, (u8 __iomem *)adev->gart.ptr + t * 8);
 	amdgpu_gart_invalidate_tlb(adev);
 }
 
