@@ -91,6 +91,11 @@ pub mod sys {
     /// (memory, offset, source, length): gives paged memory those pages, whole clusters, waking whoever waits. Pages it
     /// already has keep their contents. With no source: that cluster can't be had, and those waiting fail.
     pub const MEM_SUPPLY: u64 = 56;
+    /// (address of an aligned u32, expected value, deadline): sleeps while the word holds the value, until
+    /// `UNPARK` or the deadline. ShouldWait if it doesn't hold the value. A wake may have no matching change.
+    pub const PARK: u64 = 57;
+    /// (address, count): wakes up to `count` threads parked on the word, oldest first; returns how many.
+    pub const UNPARK: u64 = 58;
 }
 
 /// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).

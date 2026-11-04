@@ -2,27 +2,36 @@
 //! events), with Oscar's system prompt and the conversation so far. Shared by the `oscar-chat` command and the
 //! desktop's chat window.
 //!
-//! The server comes from `--server HOST:PORT`, else `OSCAR_CHAT_SERVER`, else a `server HOST:PORT` line in
+//! The command's server comes from `--server HOST:PORT`, else `OSCAR_CHAT_SERVER`, else a `server HOST:PORT` line in
 //! `/etc/oscar-chat.conf`, else 127.0.0.1:8000. Plain HTTP: the server has no TLS.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::{format, string::{String, ToString}, vec::Vec};
+use core::time::Duration;
+use oscar_http::{Connector, Error, Request, Response, Timeouts, send};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
 
 pub const SYSTEM_PROMPT: &str = "You are Oscar the Grouch from Sesame Street, chatting with someone through the \
 operating system on this computer, which is named after you. You are a little grumpy and you love trash, but you \
 are good-natured underneath and genuinely helpful: answer what is asked, with a grumble or two. Keep replies to two \
 or three sentences, in plain text without Markdown.";
 
-const CONFIG: &str = "/etc/oscar-chat.conf";
-const DEFAULT_SERVER: &str = "127.0.0.1:8000";
+pub const DEFAULT_SERVER: &str = "127.0.0.1:8000";
+const TIMEOUTS: Timeouts =
+    Timeouts { connect: Duration::from_secs(30), read: Duration::from_secs(300), write: Duration::from_secs(30) };
+const MAX_LIST: usize = 1 << 20;
+const MAX_EVENT_LINE: usize = 1 << 20;
+const MAX_ERROR: usize = 64 << 10;
 
 /// Where the server is: the argument, the environment, the config file or the default.
+#[cfg(feature = "std")]
 pub fn server_address(arg: Option<String>) -> String {
     arg.or_else(|| std::env::var("OSCAR_CHAT_SERVER").ok().filter(|s| !s.is_empty()))
         .or_else(|| {
-            std::fs::read_to_string(CONFIG).ok()?.lines().find_map(|l| {
+            std::fs::read_to_string("/etc/oscar-chat.conf").ok()?.lines().find_map(|l| {
                 let (k, v) = l.trim().split_once(char::is_whitespace)?;
                 (k == "server").then(|| v.trim().to_string())
             })
@@ -39,15 +48,16 @@ pub enum Role {
     Oscar,
 }
 
-pub struct Chat {
+pub struct Chat<C> {
+    connector: C,
     server: String,
     model: Option<String>,
     history: Vec<(Role, String)>,
 }
 
-impl Chat {
-    pub fn new(server: String) -> Chat {
-        Chat { server, model: None, history: Vec::new() }
+impl<C: Connector> Chat<C> {
+    pub fn new(connector: C, server: String) -> Self {
+        Chat { connector, server, model: None, history: Vec::new() }
     }
 
     pub fn server(&self) -> &str {
@@ -81,23 +91,21 @@ impl Chat {
             "stream": true,
         });
         let mut reply = String::new();
-        let mut stream = self.request("POST", "/v1/responses", Some(&body.to_string()))?;
+        let body = body.to_string();
+        let mut stream = self.request("POST", "/v1/responses", Some(body.as_bytes()))?;
         let mut data = String::new();
         let mut has_data = false;
-        let mut line = String::new();
         loop {
-            line.clear();
-            if stream.read_line(&mut line).map_err(|e| format!("reading the reply: {e}"))? == 0 {
-                return Err(String::from("the server ended the reply early"));
-            }
-            let l = line.trim_end_matches(['\r', '\n']);
-            if let Some(d) = l.strip_prefix("data:") {
+            let line = stream.read_line(MAX_EVENT_LINE).map_err(|e| format!("reading the reply: {e}"))?;
+            let line = line.ok_or_else(|| String::from("the server ended the reply early"))?;
+            let line = String::from_utf8_lossy(&line);
+            if let Some(d) = line.strip_prefix("data:") {
                 if has_data { data.push('\n'); }
                 data.push_str(d.strip_prefix(' ').unwrap_or(d));
                 has_data = true;
                 continue;
             }
-            if !l.is_empty() || !has_data {
+            if !line.is_empty() || !has_data {
                 continue;
             }
             let event: Value = serde_json::from_str(&data).map_err(|e| format!("bad event from the server: {e}"))?;
@@ -127,117 +135,34 @@ impl Chat {
     }
 
     /// The server's model (`GET /v1/models`).
-    fn model_id(&self) -> Result<String, String> {
-        let mut r = self.request("GET", "/v1/models", None)?;
-        let mut body = String::new();
-        r.read_to_string(&mut body).map_err(|e| format!("reading the model list: {e}"))?;
-        let v: Value = serde_json::from_str(&body).map_err(|e| format!("bad model list: {e}"))?;
+    fn model_id(&mut self) -> Result<String, String> {
+        let mut response = self.request("GET", "/v1/models", None)?;
+        let body = response.read_to_end(MAX_LIST).map_err(|e| format!("reading the model list: {e}"))?;
+        let v: Value = serde_json::from_slice(&body).map_err(|e| format!("bad model list: {e}"))?;
         v["data"][0]["id"].as_str().map(String::from).ok_or_else(|| String::from("the server has no model loaded"))
     }
 
-    /// One HTTP/1.1 request; the reader yields the body (chunked transfer decoded) after a 200 status.
-    fn request(&self, method: &str, path: &str, body: Option<&str>) -> Result<BufReader<Body>, String> {
-        let mut s = TcpStream::connect(&self.server).map_err(|e| format!("can't reach the server at {} ({method} {path}): {e}", self.server))?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
-        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", self.server);
-        if let Some(b) = body {
-            req.push_str(&format!("Content-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\n", b.len()));
-        }
-        req.push_str("\r\n");
-        req.push_str(body.unwrap_or(""));
-        s.write_all(req.as_bytes()).map_err(|e| format!("sending to the server: {e}"))?;
-        let mut r = BufReader::new(s);
-        let mut status = String::new();
-        r.read_line(&mut status).map_err(|e| format!("reading the server's answer: {e}"))?;
-        let code: u16 = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-        let (mut chunked, mut length) = (false, None);
-        loop {
-            let mut h = String::new();
-            if r.read_line(&mut h).map_err(|e| format!("reading the server's answer: {e}"))? == 0 {
-                break;
-            }
-            let h = h.trim_end();
-            if h.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = h.split_once(':') {
-                chunked |= k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked");
-                if k.eq_ignore_ascii_case("content-length") {
-                    length = v.trim().parse::<usize>().ok();
-                }
-            }
-        }
-        // Without chunking, a Content-Length bounds the body (the server may keep the connection open).
-        let (left, sized) = match length {
-            Some(n) if !chunked => (n, true),
-            _ => (0, false),
+    /// One request; the response's body follows a 200 status.
+    fn request(&mut self, method: &str, path: &str, body: Option<&[u8]>) -> Result<Response<C::Stream>, String> {
+        let headers: &[(&str, &str)] = if body.is_some() {
+            &[("Content-Type", "application/json"), ("Accept", "text/event-stream")]
+        } else {
+            &[]
         };
-        let mut body = BufReader::new(Body { inner: r, chunked, sized, left, done: false });
-        if code != 200 {
-            let mut text = String::new();
-            let _ = body.read_to_string(&mut text);
-            let message = serde_json::from_str::<Value>(&text)
+        let request = Request { method, path, headers, body };
+        let mut response = send(&mut self.connector, &self.server, &request, TIMEOUTS).map_err(|e| match e {
+            Error::Connect(why) => format!("can't reach the server at {} ({method} {path}): {why}", self.server),
+            e => format!("reading the server's answer: {e}"),
+        })?;
+        if response.status() != 200 {
+            let text = response.read_to_end(MAX_ERROR).unwrap_or_default();
+            let message = serde_json::from_slice::<Value>(&text)
                 .ok()
                 .and_then(|v| v["error"]["message"].as_str().map(String::from))
-                .unwrap_or_else(|| status.trim().to_string());
+                .unwrap_or_else(|| response.status_line().trim().to_string());
             return Err(format!("the server said: {message}"));
         }
-        Ok(body)
-    }
-}
-
-/// An HTTP response body, with chunked transfer encoding undone.
-pub struct Body {
-    inner: BufReader<TcpStream>,
-    chunked: bool,
-    /// `left` is what remains of a Content-Length body.
-    sized: bool,
-    left: usize,
-    done: bool,
-}
-
-impl Read for Body {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() { return Ok(0); }
-        if self.sized {
-            let n = buf.len().min(self.left);
-            let n = if n == 0 { 0 } else { self.inner.read(&mut buf[..n])? };
-            if n == 0 && !buf.is_empty() && self.left != 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short HTTP body"));
-            }
-            self.left -= n;
-            return Ok(n);
-        }
-        if !self.chunked {
-            return self.inner.read(buf);
-        }
-        if self.done {
-            return Ok(0);
-        }
-        if self.left == 0 {
-            let mut size = String::new();
-            // The CRLF after the previous chunk, then the size line.
-            while size.trim().is_empty() {
-                size.clear();
-                if self.inner.read_line(&mut size)? == 0 {
-                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "missing HTTP chunk size"));
-                }
-            }
-            let hex = size.trim().split(';').next().unwrap_or("0");
-            self.left = usize::from_str_radix(hex, 16)
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
-            if self.left == 0 {
-                self.done = true;
-                return Ok(0);
-            }
-        }
-        let n = buf.len().min(self.left);
-        let n = self.inner.read(&mut buf[..n])?;
-        if n == 0 && !buf.is_empty() {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short HTTP chunk"));
-        }
-        self.left -= n;
-        Ok(n)
+        Ok(response)
     }
 }
 
@@ -260,9 +185,11 @@ pub fn plain(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
+    use oscar_http::host::HostNetwork;
+    use std::io::{Read, Write};
 
     #[test]
     fn plain_text() {
@@ -290,30 +217,12 @@ data: {\"type\":\"response.completed\"}\n\n";
             );
             s.write_all(reply.as_bytes()).unwrap();
         });
-        let mut chat = Chat::new(addr.to_string());
+        let mut chat = Chat::new(HostNetwork, addr.to_string());
         chat.model = Some(String::from("test"));
         let mut seen = String::new();
         assert_eq!(chat.ask("hi", |d| seen.push_str(d)).unwrap(), "Scram!");
         assert_eq!(seen, "Scram!");
         assert_eq!(chat.history.len(), 2);
-    }
-
-    #[test]
-    fn truncated_http_bodies_are_errors() {
-        use std::net::TcpListener;
-        for reply in ["HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nshort", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nshort\r\n"] {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = l.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                let (mut s, _) = l.accept().unwrap();
-                let mut b = [0u8; 1024];
-                let _ = s.read(&mut b);
-                s.write_all(reply.as_bytes()).unwrap();
-            });
-            let mut body = Chat::new(addr.to_string()).request("GET", "/", None).unwrap();
-            assert_eq!(body.read_to_end(&mut Vec::new()).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
-            server.join().unwrap();
-        }
     }
 
     #[test]
@@ -327,7 +236,7 @@ data: {\"type\":\"response.completed\"}\n\n";
             let _ = s.read(&mut b);
             s.write_all(b"HTTP/1.1 200 OK\r\n\r\ndata: {\"type\":\ndata: \"response.completed\"}\n\n").unwrap();
         });
-        let mut chat = Chat::new(addr.to_string());
+        let mut chat = Chat::new(HostNetwork, addr.to_string());
         chat.model = Some("test".into());
         assert_eq!(chat.ask("hi", |_| {}).unwrap(), "");
         server.join().unwrap();

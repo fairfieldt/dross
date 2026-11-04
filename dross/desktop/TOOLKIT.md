@@ -275,7 +275,7 @@ Consequences:
   spec and nightly `build-std`.
 - **Cache layouts and lay out by paragraph.** Rewrapping costs about a twentieth of a
   full layout, and a keystroke in a long document should reshape only its paragraph.
-- **The 16 MiB heap is sufficient** for typical windows. Rust allocation failure aborts
+- **One 16 MiB heap arena is sufficient** for typical windows. Rust allocation failure aborts
   the process, so `TextArea` has a size limit that the application can adjust.
 
 ### Rules

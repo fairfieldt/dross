@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import os, shutil, socket, struct, subprocess, sys, tarfile, threading, time, zlib
+import io, json, os, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -26,13 +26,15 @@ def doom_rootfs(destination):
     return rootfs
 
 
+def build_chat():
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-chat', '--no-default-features', '--features', 'gui',
+        '--bin', 'oscar-chat-gui', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+
+
 def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
     run(desktop / 'fonts/fetch.sh')
     if chat_gui:
-        environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
-                       'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
-        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
-            '-p', 'oscar-chat', '--features', 'gui', env=environment)
+        build_chat()
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-ui-native', '--features', 'native',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
@@ -50,7 +52,7 @@ def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
     if demo:
         modules.append(('oscar-doom', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-doom'))
     if chat_gui:
-        modules.append(('oscar-chat-gui', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-chat-gui'))
+        modules.append(('oscar-chat-gui', native / 'oscar-chat-gui'))
     modules.append(('NotoSansCJKjp-Regular.otf', desktop / 'target/fonts/NotoSansCJKjp-Regular.otf'))
     modules += [(name, desktop / 'fonts' / name) for name in FONTS]
     modules += list(extra)
@@ -139,7 +141,10 @@ def apps():
     environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
                    'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
-        '-p', 'oscar-term', '-p', 'oscar-notepad', '--features', 'oscar-term/app,oscar-notepad/app', env=environment)
+        '-p', 'oscar-term', '--features', 'oscar-term/app', env=environment)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-notepad', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     for package in ['oscar-desktop-native', 'oscar-launcher']:
         run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
             '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
@@ -147,8 +152,14 @@ def apps():
     musl = desktop / 'target/x86_64-unknown-linux-musl/release'
     unix = Path(os.environ['OSCAR_UNIX_MODULES'])
     modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session']]
-    modules += [(n, musl / n) for n in ['oscar-term', 'oscar-notepad']]
-    modules.append(('oscar-launcher', native / 'oscar-launcher'))
+    modules.append(('oscar-term', musl / 'oscar-term'))
+    modules += [(n, native / n) for n in ['oscar-notepad', 'oscar-launcher']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        (Path(tree) / 'home').mkdir()
+        (Path(tree) / 'home/.keep').write_text('')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
     modules += [(n, desktop / 'fonts' / n) for n in FONTS]
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-apps-init.conf', '--rootfs', unix / 'rootfs.tar',
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
@@ -166,7 +177,7 @@ def apps():
     keys = list('echo') + ['spc'] + list('hello') + ['ret']
     keys += ['ctrl-shift-t', 'pause', 'pause'] + list('uname') + ['spc', 'minus', 'a', 'ret']
     keys += ['meta_l-spc', 'pause', 'n', 'o', 'pause', 'ret', 'pause', 'pause', 'pause', 'pause']
-    keys += list('notes') + ['ret'] + list('saved') + ['meta_l-s', 'pause'] + list('a') + ['ret']
+    keys += list('notes') + ['ret'] + list('saved') + ['meta_l-s', 'pause'] + list('a') + ['ret', 'pause', 'pause', 'shot-saved']
     # Text copied in Notepad goes to the terminal's shell through the window server. The wheel over
     # the terminal then shows its history and comes back.
     keys += list('echo') + ['spc', 'p', 'a', 's', 't', 'e', 'd', 'meta_l-a', 'meta_l-c', 'pause']
@@ -183,9 +194,16 @@ def apps():
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
              '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+             '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick',
              '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
             stdout=stream, stderr=subprocess.STDOUT).returncode
-    for name in ['windows', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
+    # What Notepad saved, from outside.
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    saved = subprocess.run([debugfs, '-R', 'cat /home/a', str(disk)], capture_output=True).stdout
+    listing = subprocess.run([debugfs, '-R', 'ls -l /home', str(disk)], capture_output=True, text=True).stdout
+    print('saved', repr(saved))
+    print(listing)
+    for name in ['windows', 'saved', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -193,13 +211,330 @@ def apps():
         if 'launcher:' in line or 'oscar-term:' in line or 'oscar-notepad:' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
+    if b'saved' not in saved:
+        raise SystemExit(f'Notepad saved {saved!r}; see {log}')
+
+
+class NetworkedMachine:
+    """A staged image running in QEMU with an e1000 on its user network, and what a test does to it."""
+
+    def __init__(self, destination, devices=('-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0')):
+        self.destination = destination
+        esp = destination / 'esp'
+        shutil.rmtree(esp, ignore_errors=True)
+        (esp / 'EFI/BOOT').mkdir(parents=True)
+        shutil.copy2(destination / 'BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
+        code, variables = firmware()
+        shutil.copy2(variables, destination / 'vars.fd')
+        self.log = destination / 'qemu.log'
+        self.monitor = destination / 'monitor.sock'
+        self.monitor.unlink(missing_ok=True)
+        self.end = time.monotonic() + int(os.getenv('TIMEOUT', '400'))
+        with self.log.open('w') as stream:
+            self.qemu = subprocess.Popen(
+                ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+                 '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+                 '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
+                 '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+                 '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+                 *devices,
+                 '-monitor', f'unix:{self.monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot'],
+                stdout=stream, stderr=subprocess.STDOUT)
+
+    def until(self, what, ready):
+        while not ready():
+            if self.qemu.poll() is not None:
+                raise SystemExit(f'failed: QEMU ended with {self.qemu.returncode} waiting for {what}; see {self.log}')
+            if time.monotonic() > self.end:
+                self.qemu.kill()
+                raise SystemExit(f'failed: timed out waiting for {what}; see {self.log}')
+            time.sleep(0.2)
+
+    def press(self, connection, *keys):
+        for key in keys:
+            connection.sendall(f'sendkey {key}\n'.encode())
+            time.sleep(0.5)
+
+    def shot(self, connection, name):
+        connection.sendall(f'screendump {self.destination}/{name}.ppm\n'.encode())
+        time.sleep(1.5)
+        to_png(self.destination / f'{name}.ppm', self.destination / f'{name}.png')
+
+
+def certificates(destination, name):
+    """An authority, a certificate from it for `name`, and another authority: (authority, certificate, key, other)."""
+    def authority(stem):
+        run('openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '30',
+            '-subj', f'/CN={stem}', '-keyout', destination / f'{stem}.key', '-out', destination / f'{stem}.pem',
+            stderr=subprocess.DEVNULL)
+        return destination / f'{stem}.pem'
+    trusted, other = authority('test-authority'), authority('other-authority')
+    key, request, certificate = destination / 'server.key', destination / 'server.csr', destination / 'server.pem'
+    run('openssl', 'req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-subj', f'/CN={name}',
+        '-keyout', key, '-out', request, stderr=subprocess.DEVNULL)
+    extensions = destination / 'server.ext'
+    extensions.write_text(f'subjectAltName=DNS:{name}\n')
+    run('openssl', 'x509', '-req', '-in', request, '-CA', trusted, '-CAkey', destination / 'test-authority.key',
+        '-CAcreateserial', '-days', '30', '-extfile', extensions, '-out', certificate, stderr=subprocess.DEVNULL)
+    return trusted, certificate, key, other
+
+
+def webb3(tls=None):
+    """Native webb3 under the CPU window server, against a fake server on this machine that it finds by name, through
+    the e1000 and Netstack3. It has its network and key by grant. Lists its tasks, opens one with its pictures and
+    sends it a message. With `tls` 'good' it does so over TLS; with 'other', the server's certificate is from an
+    authority it doesn't trust, so nothing may be sent."""
+    sys.path.insert(0, str(here))
+    import fake_webb3
+    destination = desktop / 'target/ui-webb3'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app',
+        '--bin', 'oscar-webb3', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-launcher', 'oscar-webb3']]
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    device_key = destination / 'webb3-key'
+    device_key.write_text(fake_webb3.KEY)
+    modules.append(('webb3-key', device_key))
+    grant = ''
+    served = {}
+    if tls:
+        trusted, certificate, private, other = certificates(destination, fake_webb3.NAME)
+        modules.append(('webb3-ca', trusted if tls == 'good' else other))
+        # With TLS, the task opens by its number; without, from the keyboard.
+        grant = '@module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch %open=1'
+        served = {'certificate': certificate, 'key': private}
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    server = fake_webb3.Server(**served)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-webb3-init.conf').read_text().replace('TLS', grant)
+                    .replace('DNSPORT', str(server.dns.port)).replace('PORT', str(server.port)))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    machine = NetworkedMachine(destination)
+    until, shot, press = machine.until, machine.shot, machine.press
+    log, monitor = machine.log, machine.monitor
+
+    if tls == 'other':
+        until('a refused handshake', lambda: server.refused >= 2)
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(str(monitor))
+            shot(connection, 'refused')
+            connection.sendall(b'quit\n')
+        machine.qemu.wait(timeout=30)
+        if server.requests:
+            raise SystemExit(f'webb3 failed: sent {server.requests} to a server it should not trust; see {log}')
+        print('webb3: refused an untrusted server, and sent it nothing')
+        return
+
+    until('the lists', lambda: all(server.seen('GET', path) for path in
+                                   ['/api/sessions?', '/api/inbox', '/api/permissions', '/api/machines', '/api/events?list=1']))
+    until('the keyboard', lambda: 'input ready' in log.read_text(errors='replace'))
+    time.sleep(3)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(str(monitor))
+        shot(connection, 'lists')
+        # Past the three buttons to the list, and its first task. The task's message box then has focus.
+        if not tls:
+            press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+        until('the task', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
+        until('the task\'s stream', lambda: server.seen('GET', '/api/events?sessions='))
+        until('the pictures', lambda: server.seen('GET', f'/api/blobs/{fake_webb3.BLOB}')
+              and server.seen('GET', f'/api/blobs/{fake_webb3.JPEG_BLOB}'))
+        time.sleep(3)
+        shot(connection, 'task')
+        press(connection, *'hi')
+        press(connection, 'ret')
+        until('the message', lambda: server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands'))
+        time.sleep(1)
+        shot(connection, 'sent')
+        connection.sendall(b'quit\n')
+    machine.qemu.wait(timeout=30)
+    server.done.set()
+    server.shutdown()
+    sent = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')[0][2])
+    # The selftest's budget check ends a child with a panic on purpose.
+    panicked = any('webb3' in line and 'panic' in line for line in log.read_text(errors='replace').splitlines())
+    if sent['payload']['content'][0]['text'] != 'hi' or not all(r[3] for r in server.requests) or panicked:
+        raise SystemExit(f'webb3 failed: sent {sent}, or an unauthorized request, or a panic; see {log}')
+    print('webb3: ok')
+
+
+def chat_network():
+    """The native chat window against a fake server it finds by name, through the e1000 and Netstack3. Its only
+    network authority is connect and resolver capabilities; this image has no Linux socket service."""
+    sys.path.insert(0, str(here))
+    import fake_trashcan
+    destination = desktop / 'target/ui-chatnet'
+    destination.mkdir(parents=True, exist_ok=True)
+    build_chat()
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-chat-gui']]
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    modules.append(('NotoSans-Regular.ttf', desktop / 'fonts/NotoSans-Regular.ttf'))
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    server = fake_trashcan.Server()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-chat-network-init.conf').read_text()
+                    .replace('DNSPORT', str(server.dns.port)).replace('PORT', str(server.port)))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    machine = NetworkedMachine(destination)
+    machine.until('the keyboard', lambda: 'input ready' in machine.log.read_text(errors='replace'))
+    time.sleep(3)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(str(machine.monitor))
+        machine.shot(connection, 'open')
+        machine.press(connection, *'hi')
+        machine.press(connection, 'ret')
+        machine.until('the name lookup', lambda: (fake_trashcan.NAME, 1) in server.dns.names)
+        machine.until('the model list', lambda: server.seen('GET', '/v1/models'))
+        machine.until('the message', lambda: server.seen('POST', '/v1/responses'))
+        time.sleep(3)
+        machine.shot(connection, 'replied')
+        connection.sendall(b'quit\n')
+    machine.qemu.wait(timeout=30)
+    server.shutdown()
+    sent = json.loads(server.seen('POST', '/v1/responses')[0][2])
+    panicked = any('chat' in line and 'panic' in line for line in machine.log.read_text(errors='replace').splitlines())
+    # A value in JSON through this target's soft float.
+    if sent['input'][-1]['content'] != 'hi' or sent['model'] != 'test-model' or sent['temperature'] != 0.7 or panicked:
+        raise SystemExit(f'chat failed: sent {sent}, or a panic; see {machine.log}')
+    print('chat: ok')
+
+
+def typed_keys(text):
+    """QEMU's key names for typing `text`."""
+    names = {' ': 'spc', '.': 'dot', ',': 'comma', '=': 'equal', '-': 'minus', '/': 'slash', "'": 'apostrophe', ';': 'semicolon', '\n': 'ret'}
+    shifted = {'(': '9', ')': '0', '*': '8', '"': 'apostrophe', '+': 'equal', '_': 'minus', ':': 'semicolon', '!': '1', '>': 'dot', '<': 'comma'}
+    keys = []
+    for c in text:
+        if c in shifted:
+            keys.append('shift-' + {'apostrophe': 'apostrophe'}.get(shifted[c], shifted[c]))
+        elif c.isupper():
+            keys.append('shift-' + c.lower())
+        else:
+            keys.append(names.get(c, c))
+    return keys
+
+
+def python():
+    """Native MicroPython. Runs a script over the whole language and library, then one that fails and one that exits
+    with a code, by what init sees. Then a prompt in the terminal, typed at, with what it writes read from outside."""
+    destination = desktop / 'target/ui-python'
+    destination.mkdir(parents=True, exist_ok=True)
+    run(sys.executable, dross / 'user/python/build.py', stdout=subprocess.DEVNULL)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-terminal']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules.append(('oscar-python', dross / 'target/micropython/cargo/x86_64-unknown-none/release/oscar-python'))
+    modules.append(('NotoSans-Regular.ttf', desktop / 'fonts/NotoSans-Regular.ttf'))
+    modules.append(('NotoSansMono-Regular.ttf', desktop / 'fonts/NotoSansMono-Regular.ttf'))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    disk = destination / 'disk.img'
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+    debugfs = str(sbin / 'debugfs') if sbin.exists() else 'debugfs'
+    with tempfile.TemporaryDirectory() as tree:
+        tree = Path(tree)
+        (tree / 'home').mkdir()
+        (tree / 'secret.txt').write_text('secret')
+        shutil.copy(dross / 'user/python/check.py', tree / 'home/check.py')
+        shutil.copy(dross / 'user/python/helper.py', tree / 'home/helper.py')
+        (tree / 'home/fails.py').write_text('raise ValueError("on purpose")')
+        (tree / 'home/exits.py').write_text('import sys\nsys.exit(7)')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    subprocess.run([debugfs, '-w', '-R', 'symlink /home/link /secret.txt', str(disk)], capture_output=True, check=True)
+    subprocess.run([debugfs, '-w', '-R', 'symlink /home/up /', str(disk)], capture_output=True, check=True)
+
+    def boot(conf_text):
+        conf = destination / 'init.conf'
+        conf.write_text(conf_text)
+        run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+            '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+        return NetworkedMachine(destination, ['-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick'])
+
+    head = '''channel disk
+channel files
+native usbd @disk=block
+native fsd @disk=block @files=files %writable=1 %files-root=/home
+'''
+    for name, script, code in [('check', 'check.py', 0), ('failing', 'fails.py', 1), ('exiting', 'exits.py', 7)]:
+        machine = boot(head + f'native-check oscar-python {code} {script} @files=files\nreboot\n')
+        machine.until(f'the {name} script', lambda: 'all checks passed' in machine.log.read_text(errors='replace') or 'checks FAILED' in machine.log.read_text(errors='replace'))
+        text = machine.log.read_text(errors='replace')
+        shutil.copy(machine.log, destination / f'{name}.log')
+        machine.qemu.wait(timeout=60)
+        if 'init: all checks passed' not in text:
+            for line in text.splitlines():
+                if 'oscar-python' in line:
+                    print(line[:170])
+            raise SystemExit(f'the {name} script failed; see {destination}/{name}.log')
+        if name == 'check' and 'python check: ok' not in text:
+            raise SystemExit(f'no result from the check script; see {destination}/{name}.log')
+        print(f'{name} script: exit {code}, as it should be')
+    subprocess.run([debugfs, '-w', '-R', 'rm /home/result.txt', str(disk)], capture_output=True)
+
+    machine = boot((here / 'qemu-python-init.conf').read_text())
+    machine.until('the keyboard', lambda: 'input ready' in machine.log.read_text(errors='replace'))
+    time.sleep(4)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(str(machine.monitor))
+        machine.shot(connection, 'prompt')
+        for line in ['2**100\n', 'import oscar\n', 'oscar.write("typed.txt", "typed " + str(6*7))\n', 'oscar.read("../secret.txt")\n', 'print(sum(range(101)))\n']:
+            machine.press(connection, *typed_keys(line))
+            time.sleep(1)
+        time.sleep(2)
+        machine.shot(connection, 'typed')
+        connection.sendall(b'quit\n')
+    machine.qemu.wait(timeout=30)
+    wrote = subprocess.run([debugfs, '-R', 'cat /home/typed.txt', str(disk)], capture_output=True).stdout
+    secret = subprocess.run([debugfs, '-R', 'cat /secret.txt', str(disk)], capture_output=True).stdout
+    panicked = [line for line in machine.log.read_text(errors='replace').splitlines() if 'oscar-python' in line and ('panic' in line or 'fault' in line)]
+    if wrote != b'typed 42' or secret != b'secret' or panicked:
+        raise SystemExit(f'python failed: wrote {wrote!r}, secret {secret!r}, {panicked}; see {machine.log}')
+    print('python: ok')
 
 
 def main():
+    if '--python' in sys.argv:
+        return python()
+    if '--chat-network' in sys.argv:
+        return chat_network()
     if '--play' in sys.argv:
         return play()
     if '--apps' in sys.argv:
         return apps()
+    if '--webb3' in sys.argv:
+        return webb3()
+    if '--webb3-tls' in sys.argv:
+        return webb3('good')
+    if '--webb3-untrusted' in sys.argv:
+        return webb3('other')
     # With --chat, the real chat program, with no server to reach. With --demo, the demo beside
     # Doom, with a short hold. Otherwise the toolkit check.
     chat = '--chat' in sys.argv

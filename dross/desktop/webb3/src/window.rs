@@ -1,5 +1,6 @@
 //! The window's state. Tasks and the inbox on the left, whichever is open on the right. It asks
 //! for things through `take_requests` and hears back through `news`; it never touches the network.
+use alloc::{string::{String, ToString}, vec::Vec};
 use crate::api::{InboxItem, Item, Lifecycle, Machine, Page, Permission, Question, Session};
 use crate::http::uuid4;
 use crate::net::{News, PAGE, Request};
@@ -15,7 +16,7 @@ use oscar_ui::{
     },
 };
 use serde_json::{Map, Value, json};
-use std::{
+use alloc::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -310,7 +311,7 @@ impl App {
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
-        std::mem::take(&mut self.requests)
+        core::mem::take(&mut self.requests)
     }
 
     /// Replaces the status line. Empty hides what was there.
@@ -469,7 +470,7 @@ impl App {
             News::Stale | News::Changed => self.refresh(),
             News::Lists { sessions, inbox, permissions, machines } => {
                 self.refreshing = false;
-                if std::mem::take(&mut self.refresh_again) {
+                if core::mem::take(&mut self.refresh_again) {
                     self.refresh();
                 }
                 self.sessions = sessions;
@@ -764,7 +765,7 @@ impl App {
             open.cursor = page.head_seq;
             open.loaded = true;
         }
-        let keep: Vec<Entry> = std::mem::take(&mut open.entries);
+        let keep: Vec<Entry> = core::mem::take(&mut open.entries);
         let mut items: Vec<Item> = page.items;
         items.extend(keep.into_iter().map(|e| e.item));
         items.sort_by_key(|i| i.ord);
@@ -786,7 +787,7 @@ impl App {
         }
         let high = page.items.iter().map(|i| i.seq).max().unwrap_or(open.cursor);
         open.cursor = if count < PAGE { page.head_seq.max(high) } else { high };
-        let again = std::mem::take(&mut open.again) || count >= PAGE;
+        let again = core::mem::take(&mut open.again) || count >= PAGE;
         for item in page.items {
             self.upsert(ui, item);
         }

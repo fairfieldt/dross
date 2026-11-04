@@ -1,6 +1,7 @@
 //! What harnesses and webb3 wrap around text in a message, as the web client's `tags.ts` reads it
 //! (webb3's docs/envelopes.md). A tag of webb3's is webb3's because of where the message came from,
 //! never because of what its text says: in anyone else's message it's just text, word for word.
+use alloc::{string::{String, ToString}, vec::Vec};
 
 /// Tags Claude Code and Codex add, which carry no mark of where they came from.
 const HARNESS_NAMES: &[&str] = &[

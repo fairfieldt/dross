@@ -2,10 +2,11 @@
 //! code and rules, with emphasis, inline code and links. As the web client's `md.ts` does, it shows
 //! raw HTML as text and leads only to http(s), mailto and webb3's own routes. A table has equal
 //! columns, and above [`MAX_COLUMNS`] each row stacks instead, with each value under its heading.
+use alloc::{string::{String, ToString}, vec::Vec};
 use oscar_text::{Align, Span, clean};
 use oscar_ui::widgets::{Block, Cell};
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
-use std::ops::Range;
+use core::ops::Range;
 
 pub const CODE_BACKGROUND: u32 = 0xf1f1f1;
 const INLINE_CODE: u32 = 0xe6e6e6;
@@ -76,16 +77,16 @@ impl Builder<'_> {
         block.above = self.gap();
         block.quote = self.quote.min(MAX_NESTING);
         block.indent = (self.lists.len() as u32).min(MAX_NESTING);
-        block.marker = std::mem::take(&mut self.marker);
+        block.marker = core::mem::take(&mut self.marker);
         self.out.push(block);
     }
     /// What's been read as a block of its own, which may be empty.
     fn take_block(&mut self) -> Block {
         let end = self.text.trim_end().len();
         self.text.truncate(end);
-        let mut spans = std::mem::take(&mut self.spans);
-        let mut links = std::mem::take(&mut self.links);
-        let mut fills = std::mem::take(&mut self.fills);
+        let mut spans = core::mem::take(&mut self.spans);
+        let mut links = core::mem::take(&mut self.links);
+        let mut fills = core::mem::take(&mut self.fills);
         for span in &mut spans {
             span.range.end = span.range.end.min(end);
         }
@@ -97,7 +98,7 @@ impl Builder<'_> {
         }
         links.retain(|(r, _)| r.start < r.end);
         fills.retain(|(r, _)| r.start < r.end);
-        Block { text: std::mem::take(&mut self.text), spans, links, fills, ..Block::default() }
+        Block { text: core::mem::take(&mut self.text), spans, links, fills, ..Block::default() }
     }
     /// Ends the paragraph being read, if there is one.
     fn flush(&mut self) {
@@ -197,7 +198,7 @@ impl Builder<'_> {
         })
     }
     fn plain_run(&mut self, text: &str) {
-        let text = if std::mem::take(&mut self.after_file) { text.trim_start() } else { text };
+        let text = if core::mem::take(&mut self.after_file) { text.trim_start() } else { text };
         let start = self.text.len();
         self.text.push_str(&clean::block(text));
         let range = start..self.text.len();

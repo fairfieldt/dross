@@ -1,5 +1,6 @@
 //! System calls (`dross-abi` describes the interface).
 
+use core::sync::atomic::AtomicU32;
 use dross_abi::{sys as n, Error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -224,6 +225,22 @@ pub fn notify_signal(h: Handle, bits: u64) -> Result<()> {
 /// Waits for any bit; returns (and clears) them all.
 pub fn notify_wait(h: Handle, deadline: u64) -> Result<u64> {
     syscall(n::NOTIFY_WAIT, [h.0 as u64, deadline, 0, 0, 0, 0])
+}
+
+/// Sleeps while `word` holds `expected`, until `unpark` or the deadline. ShouldWait if it doesn't hold it.
+/// A wake may have no matching change, so check the word in a loop.
+pub fn park(word: &AtomicU32, expected: u32, deadline: u64) -> Result<()> {
+    park_address(word.as_ptr() as u64, expected, deadline)
+}
+
+/// `park` by address. The kernel checks the address.
+pub fn park_address(address: u64, expected: u32, deadline: u64) -> Result<()> {
+    syscall(n::PARK, [address, expected as u64, deadline, 0, 0, 0]).map(|_| ())
+}
+
+/// Wakes up to `count` threads parked on `word`, oldest first. Returns how many.
+pub fn unpark(word: &AtomicU32, count: u64) -> Result<u64> {
+    syscall(n::UNPARK, [word.as_ptr() as u64, count, 0, 0, 0, 0])
 }
 
 pub fn resource_sub(r: Handle, base: u64, size: u64) -> Result<Handle> {

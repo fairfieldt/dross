@@ -13,6 +13,7 @@ pub mod launch;
 pub mod owned;
 pub mod pci;
 pub mod protocol;
+pub mod sync;
 pub mod sys;
 pub mod thread;
 
@@ -20,13 +21,15 @@ pub use dross_abi::{Error, FOREVER};
 pub use sys::Handle;
 
 #[cfg(feature = "runtime")]
+mod heap;
+
+#[cfg(feature = "runtime")]
 mod runtime {
-    use crate::{sys, Handle};
-    use linked_list_allocator::LockedHeap;
+    use crate::{Handle, heap::ProgramHeap, sys};
+    use core::fmt::{self, Write};
 
     #[global_allocator]
-    static HEAP: LockedHeap = LockedHeap::empty();
-    const HEAP_SIZE: u64 = 16 << 20;
+    static HEAP: ProgramHeap = ProgramHeap::new();
 
     unsafe extern "Rust" {
         fn __dross_main(bootstrap: Handle) -> i32;
@@ -34,17 +37,11 @@ mod runtime {
 
     #[unsafe(no_mangle)]
     extern "C" fn _start(bootstrap: u64) -> ! {
-        let m = match sys::mem_create(HEAP_SIZE, 0) {
-            Ok(memory) => memory,
-            Err(_) => { sys::log("out of memory for program heap"); sys::exit(-1); }
-        };
-        let at = match sys::vm_map(m, 0, HEAP_SIZE, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) {
-            Ok(address) => address,
-            Err(_) => { let _ = sys::close(m); sys::log("out of memory for program heap mapping"); sys::exit(-1); }
-        };
-        let _ = sys::close(m);
-        // SAFETY: a fresh private mapping, used for nothing else.
-        unsafe { HEAP.lock().init(at as *mut u8, HEAP_SIZE as usize) };
+        // A program without room for its heap is out of its budget, which isn't a bug in the program.
+        if !HEAP.add_first_arena() {
+            sys::log("out of memory for program heap");
+            sys::exit(-1);
+        }
         // SAFETY: defined by the program through `main!`.
         let code = unsafe { __dross_main(Handle(bootstrap as u32)) };
         sys::exit(code as i64)
@@ -52,12 +49,30 @@ mod runtime {
 
     /// Bytes currently allocated from the program heap.
     pub fn heap_used() -> usize {
-        HEAP.lock().used()
+        HEAP.used()
+    }
+
+    /// Text in a fixed buffer, cut off when full.
+    struct Message {
+        bytes: [u8; 1024],
+        length: usize,
+    }
+    impl Write for Message {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let room = self.bytes.len() - self.length;
+            let fits = text.floor_char_boundary(room);
+            self.bytes[self.length..self.length + fits].copy_from_slice(&text.as_bytes()[..fits]);
+            self.length += fits;
+            Ok(())
+        }
     }
 
     #[panic_handler]
     fn panic(p: &core::panic::PanicInfo) -> ! {
-        sys::log(&alloc::format!("panic: {p}"));
+        // Without allocating, which can be why this program is panicking.
+        let mut message = Message { bytes: [0; 1024], length: 0 };
+        let _ = write!(message, "panic: {p}");
+        sys::log(core::str::from_utf8(&message.bytes[..message.length]).unwrap_or("panic"));
         sys::exit(-1)
     }
 }

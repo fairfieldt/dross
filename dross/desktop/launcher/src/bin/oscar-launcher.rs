@@ -32,6 +32,12 @@ struct Entry {
     module: &'static str,
     name: fn() -> oscar_intl::Msg,
     size: (u32, u32),
+    environment: Environment,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Environment {
+    Linux,
+    Native,
 }
 const ENTRIES: &[Entry] = &[
     Entry {
@@ -39,35 +45,43 @@ const ENTRIES: &[Entry] = &[
         module: "module/oscar-term",
         name: m::terminal,
         size: (760, 500),
+        environment: Environment::Linux,
     },
     Entry {
         command: "notepad",
         module: "module/oscar-notepad",
         name: m::notepad,
         size: (560, 420),
+        environment: Environment::Native,
     },
     Entry {
         command: "oscar chat",
         module: "module/oscar-chat-gui",
         name: m::chat,
         size: (520, 400),
+        environment: Environment::Native,
     },
     Entry {
         command: "doom",
         module: "module/oscar-doom",
         name: m::doom,
         size: (640, 400),
+        environment: Environment::Linux,
     },
     Entry {
         command: "webb3",
         module: "module/oscar-webb3",
         name: m::webb3,
         size: (800, 640),
+        environment: Environment::Native,
     },
 ];
 
 struct Desktop<'a> {
     b: &'a Bootstrap,
+    /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. A network service's connections serve one
+    /// client, so a grant goes to the first start of its program.
+    grants: Vec<(String, Handle)>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
     tags: Vec<String>,
@@ -102,7 +116,7 @@ impl Desktop<'_> {
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
         }
-        for name in ["server", "webb3"] {
+        for name in ["server", "webb3", "webb3-at", "epoch", "open"] {
             if let Some(value) = self.b.value(name) {
                 boot = boot.value(name, value);
             }
@@ -115,9 +129,19 @@ impl Desktop<'_> {
                 );
             }
         }
+        let granted = format!("grant/{}/", entry.module.trim_start_matches("module/"));
+        for (name, handle) in self.grants.extract_if(.., |(name, _)| name.starts_with(&granted)) {
+            boot = boot.handle(&name[granted.len()..], handle);
+        }
         let image = self.b.handle(entry.module).ok_or(Error::InvalidArgs)?;
         let boot = boot.send()?;
         let program = entry.module.trim_start_matches("module/");
+        if entry.environment == Environment::Native {
+            let process = sys::spawn(image, program, Some(boot), u64::MAX)?;
+            self.running.push(process);
+            println!("launcher: started {program}");
+            return Ok(());
+        }
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
         let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
         let plain = [program];
@@ -218,8 +242,15 @@ fn main(bootstrap: Handle) -> i32 {
         .filter(|e| b.handle(e.module).is_some())
         .collect();
     let tags = preferences(&b);
+    let grants = b
+        .handles
+        .iter()
+        .filter(|(name, _)| name.starts_with("grant/"))
+        .map(|(name, handle)| (name.clone(), *handle))
+        .collect();
     let mut desktop = Desktop {
         b: &b,
+        grants,
         windowd,
         font_bytes,
         tags,

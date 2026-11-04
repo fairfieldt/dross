@@ -8,6 +8,8 @@ object-wait subscriptions and deadlines, and [Memory ownership and allocation](M
 for reclamation and allocation budgets.
 See [Oscar application API design](API-DESIGN.md) for the proposed public SDK and
 service contracts, including process launch and service discovery.
+See [Native application stack plan](APP-STACK.md) for moving applications off Linux
+compatibility.
 See [Native networking interfaces](NETWORKING.md) for network capabilities,
 TCP connections, readiness events and deadline behavior.
 The first [owned Rust SDK](user/rt/README.md) and draft
@@ -40,13 +42,14 @@ path has been tested on hardware.
 | `acpi/` | Parsers for the static ACPI tables (RSDP, XSDT, MADT, MCFG, HPET, DMAR, FADT, `\_S5`); tested on the Mac Pro 6,1's own tables (`acpi/tests/macpro61`) |
 | `pmm/` | The physical frame allocator (a bitmap; contiguous, aligned and below-a-ceiling allocations) |
 | `abi/` | The system call interface (numbers, errors, rights, flags) |
-| `user/rt/` | `dross-rt`, the Rust runtime and native SDK: system calls, owned handles, entry, heap, threads, bootstrap messages |
+| `user/rt/` | `dross-rt`, the Rust runtime and native SDK: system calls, owned handles, entry, heap, threads, synchronization, bootstrap messages |
 | `user/init/` | The first process: holds the root resources and starts the rest |
 | `user/selftest/` | Checks the kernel from user space at every boot |
 | `user/pcid/` | Owns PCI config space; gives drivers their functions (filtered config access, BARs, a DMA domain each, MSIs) |
 | `user/rt/src/pci.rs` | The driver side: pcid's protocol and a small platform interface (`Device`, `Mmio`, `DmaSpace`, `IrqEvent`) |
 | `../driver/platform/src/dross.rs` | The dross backend of `gpud-platform` (feature `dross`, no `std`): the interface gpud, tbd and ethd use on Linux |
 | `user/edutest/` | A driver for QEMU's `edu` test device, written against `gpud-platform` as gpud is: the driver path end to end |
+| `user/python/` | MicroPython as a native program, on the terminal's stream and a directory capability |
 | `user/usbd/` | xHCI driver for USB keyboards and mice (HID boot protocol) on root ports: logs keys and mouse movement |
 | `kernel/src/linux/` | The Linux system call interface for Linux executables |
 | `linux/dyntest/` | A dynamically linked C program that dlopens a library: checks the dynamic linking path |
@@ -299,15 +302,17 @@ disk, with Vulkan as above. It needs timeline semaphores, which libgpud_drm.so d
 Alpine 3.22's (Mesa 25.1.9). Measured on the Mac Pro: Qwen3.5-9B with its MTP draft on both D700s, 42.7 tok/s
 decode (46 on Linux), and `trashcan serve` with the Responses API on port 8000, started from init.conf.
 
-`oscar-chat` (also `ocsar-chat`) talks to it from Oscar's shell, and `oscar-chat-gui` is the desktop's chat
-window (`desktop/chat`). They reach the server on the same machine through netd's loopback interface:
+`oscar-chat` (also `ocsar-chat`) talks to it from Oscar's shell, and `oscar-chat-gui`, a native program, is the
+desktop's chat window (`desktop/chat`). They reach the server on the same machine through netd's loopback interface:
 127.0.0.0/8 and the machine's own address route through Netstack3's loopback
 device. Receive shutdown and send shutdown are separate operations, so a server
 can stop reading a request and still send its response.
 
 ```
 channel chatwin
-start oscar-chat-gui @chatwin=window
+channel chatnet
+native unix-netd ... @chatnet=native/connect
+native oscar-chat-gui @chatwin=window @chatnet=network %server=127.0.0.1:8000
 native oscar-session ... @chatwin=client/chat
 ```
 

@@ -63,6 +63,24 @@ root rootfs rootup 60000
 and start programs by path, as `start /bin/busybox sh /etc/rc`. `linux/mkroot.py` makes a new root image
 instead, which erases what's on the partition.
 
+## Capabilities for native programs
+
+A `@files=NAME` channel gives native programs a directory capability, with or without the kernel's mount. `%files-root=PATH`
+is what it reaches, `/` by default; it is read-only unless the mount is writable:
+
+```
+channel disk
+channel files
+native usbd @disk=block
+native fsd @disk=block @files=files %writable=1 %files-root=/home
+native PROGRAM @files=files
+```
+
+`dross_rt::protocol::filesystem` is the client. A directory reaches only what is below it. A path is relative, with no
+`..`, and fails if any part of it is a symbolic link, whether or not the link stays inside. `open_directory` gives a
+capability for a directory below, which can drop writing and can't regain it, to hand to another program. A file
+capability opened to read can't write. `linux/rwfs/native-files-test.py` checks all of this, and the disk from outside.
+
 ## Current operations and limits
 
 Writable mounts support file and directory creation, reads, writes, append,

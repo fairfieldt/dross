@@ -25,6 +25,7 @@ mod sdk_tests;
 mod network_tests;
 mod network_extension_tests;
 mod service_tests;
+mod sync_tests;
 
 dross_rt::main!(main);
 
@@ -32,6 +33,7 @@ fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
     match b.value("mode").unwrap_or("main") {
         "exit42" => 42,
+        "sdk-exhaustion" => sdk_tests::exhaustion(),
         "budget-probe" => account_tests::probe(&b),
         "budget-hold" => account_tests::hold(&b),
         "admission-probe" => recovery_tests::admission_probe(&b),
@@ -170,12 +172,13 @@ fn run_all(b: &Bootstrap) -> i32 {
     event_tests::run(&mut t, b);
     race_tests::run(&mut t, b);
     timer_tests::run(&mut t);
+    sync_tests::run(&mut t);
     join_tests::run(&mut t);
     account_tests::run(&mut t, b);
     recovery_tests::run(&mut t, b);
     channel_cycles::run(&mut t, b);
     launch_tests::run(&mut t, b);
-    sdk_tests::run(&mut t);
+    sdk_tests::run(&mut t, b);
     network_tests::run(&mut t);
     network_extension_tests::run(&mut t);
     service_tests::run(&mut t, b);

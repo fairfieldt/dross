@@ -6,8 +6,8 @@ license = "MIT"
 description = "A basic text editor, on the toolkit"
 
 [features]
-# The program itself: a Linux program on dross with ordinary files.
-app = ["dep:dross-rt", "dep:oscar-ui-native", "dep:oscar-text-native"]
+# The program itself: native on dross, with a directory it is given.
+app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native"]
 
 [dependencies]
 oscar-ui = { path = "../ui" }
@@ -24,3 +24,5 @@ oscar-msgc = { path = "../msgc" }
 name = "oscar-notepad"
 path = "src/bin/oscar-notepad.rs"
 required-features = ["app"]
+test = false
+bench = false

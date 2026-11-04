@@ -206,6 +206,18 @@ exhaustion; it does not allocate an unbounded timer list. Expiration uses the
 tickless scheduler and bounded interrupt work, so a deadline is an earliest wake
 time, not a guarantee of immediate execution.
 
+## Parking
+
+`park(word, expected, deadline_ns)` sleeps while a 32-bit word holds `expected`.
+`unpark(word, count)` wakes up to `count` threads parked on the word, oldest first,
+and returns how many. A word that doesn't hold `expected` returns `ShouldWait`. A
+misaligned or unmapped address returns `InvalidArgs`. A wake can arrive with no
+matching change, so check the word in a loop.
+
+Words are identified by their physical page and offset, so threads in different
+processes sharing a memory object park on the same word. The Linux futex calls use
+the same mechanism. `dross_rt::sync` builds `Mutex`, `Condvar` and `channel` on it.
+
 ## Deadlines
 
 Native waits use absolute nanoseconds on the monotonic clock returned by `CLOCK`.

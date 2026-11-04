@@ -1,5 +1,6 @@
 //! The server's JSON, read tolerantly: newer servers add fields and kinds, and a row that
 //! doesn't parse is skipped rather than failing its list.
+use alloc::{string::{String, ToString}, vec::Vec};
 use serde_json::Value;
 
 fn text(value: &Value, key: &str) -> String {

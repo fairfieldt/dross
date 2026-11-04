@@ -359,7 +359,12 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
         println!("init.conf: no module {}", args.argv[0]);
         return None;
     };
-    match bootstrap::spawn(img, &args.argv[0], builder(args, pci), u64::MAX) {
+    // A native program has no argument vector: the arguments are one value.
+    let mut boot = builder(args, pci);
+    if args.argv.len() > 1 {
+        boot = boot.value("args", &args.argv[1..].join(" "));
+    }
+    match bootstrap::spawn(img, &args.argv[0], boot, u64::MAX) {
         Ok(process) => Some(process),
         Err(e) => {
             println!("{}: {e:?}", args.argv.join(" "));
