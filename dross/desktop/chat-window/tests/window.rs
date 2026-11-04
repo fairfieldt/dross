@@ -330,9 +330,20 @@ fn waiting_for_the_server_keeps_one_empty_reply_and_says_so() {
     w.waiting(&mut ui);
     settle(&mut ui, &mut w);
     assert!(ui.find(Role::Label, "Waiting for the server…").is_some());
-    assert_eq!(ui.describe().iter().filter(|i| i.role == Role::Label && i.name == "Oscar").count(), 1);
+    assert_eq!(
+        ui.describe()
+            .iter()
+            .filter(|i| i.role == Role::Label && i.name == "Oscar")
+            .count(),
+        1
+    );
     w.reply_text(&mut ui, "Scram!");
+    assert!(
+        ui.find(Role::Label, "Waiting for the server…").is_none(),
+        "the reply is arriving"
+    );
+    assert!(ui.find(Role::Label, "Oscar is typing…").is_some());
     w.reply_done(&mut ui);
     assert!(ui.find(Role::Label, "Scram!").is_some());
-    assert!(ui.find(Role::Label, "Waiting for the server…").is_none());
+    assert!(ui.find(Role::Label, "Oscar is typing…").is_none());
 }

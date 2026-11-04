@@ -58,6 +58,8 @@ pub struct ChatWindow {
     send: Id<Button>,
     entries: Vec<Entry>,
     busy: bool,
+    /// The status line says the server isn't up yet.
+    waiting: bool,
     requests: Vec<Request>,
     pub closed: bool,
 }
@@ -100,6 +102,7 @@ impl ChatWindow {
             send,
             entries: Vec::new(),
             busy: false,
+            waiting: false,
             requests: Vec::new(),
             closed: false,
         }
@@ -199,6 +202,7 @@ impl ChatWindow {
 
     /// The server isn't up yet and the driver is still trying.
     pub fn waiting<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.waiting = true;
         ui.update(self.status, |status, _| status.set_message(m::waiting()));
     }
 
@@ -217,11 +221,15 @@ impl ChatWindow {
     pub fn reply_text<B: Backend>(&mut self, ui: &mut Ui<B>, text: &str) {
         if let Some(entry) = self.entries.last_mut().filter(|e| e.who == Who::Oscar) {
             entry.text.push_str(text);
+            if core::mem::take(&mut self.waiting) {
+                ui.update(self.status, |status, _| status.set_message(m::typing()));
+            }
             ui.update(entry.body, |body, _| body.push_plain(text));
         }
     }
 
     pub fn reply_done<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.waiting = false;
         self.set_busy(ui, false);
         ui.update(self.status, |status, _| status.set_plain(""));
     }
