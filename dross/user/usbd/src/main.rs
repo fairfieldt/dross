@@ -15,6 +15,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{compiler_fence, Ordering};
+use oscar_desktop::hid::{MouseFormat, MouseReport, parse_mouse};
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci};
 use dross_rt::{println, sys, Handle};
@@ -117,6 +118,8 @@ struct Endpoint {
     len: u32,
     kind: Hid,
     last: [u8; 8],
+    /// A mouse's report format, if it's using its own rather than the boot format.
+    format: Option<MouseFormat>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -443,6 +446,8 @@ impl Xhci {
 
         // HID boot interfaces and their interrupt IN endpoints.
         let mut found: Vec<(u8, Hid, u8, u16, u8)> = Vec::new();
+        // The length of each interface's HID report descriptor.
+        let mut report_lengths: Vec<(u8, u16)> = Vec::new();
         // And a bulk-only SCSI mass storage interface (class 8, subclass 6, protocol 0x50): its bulk OUT and IN.
         let (mut msc, mut bulk_out, mut bulk_in, mut last_in) = (false, None, None, None);
         let mut i = 0;
@@ -456,6 +461,12 @@ impl Xhci {
                     _ => None,
                 };
                 msc = (cfg[i + 5], cfg[i + 6], cfg[i + 7]) == (8, 6, 0x50) && self.storage.is_none();
+            }
+            // A HID descriptor, right after its interface: the first descriptor it lists is the report's.
+            if kind == 0x21 && i + 9 <= cfg.len() && cfg[i + 6] == 0x22 {
+                if let Some((iface, _)) = current {
+                    report_lengths.push((iface, u16::from_le_bytes([cfg[i + 7], cfg[i + 8]])));
+                }
             }
             if msc && kind == 5 && i + 7 <= cfg.len() && cfg[i + 3] & 3 == 2 {
                 let ep = (cfg[i + 2] & 0xf, u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) & 0x7ff, 0u8);
@@ -492,8 +503,20 @@ impl Xhci {
         let mut add = 1u32;
         let mut max_dci = 1;
         for &(iface, hid, ep, mps, interval) in &found {
-            // Boot protocol, no idle repeat.
-            self.control(slot, [0x21, 0x0b, 0, 0, iface, 0, 0, 0], None);
+            // A mouse in its own format has a wheel; the boot format stops at x and y.
+            let format = if hid == Hid::Mouse {
+                report_lengths.iter().find(|r| r.0 == iface).and_then(|r| self.mouse_format(slot, iface, r.1))
+            } else {
+                None
+            };
+            let protocol = u8::from(format.is_some());
+            match &format {
+                Some(f) => println!("port {port}: mouse format read, wheel: {}", f.has_wheel()),
+                None if hid == Hid::Mouse => println!("port {port}: mouse in boot format"),
+                None => {}
+            }
+            // Boot protocol for all else, no idle repeat.
+            self.control(slot, [0x21, 0x0b, protocol, 0, iface, 0, 0, 0], None);
             self.control(slot, [0x21, 0x0a, 0, 0, iface, 0, 0, 0], None);
             let dci = ep * 2 + 1;
             add |= 1 << dci;
@@ -511,7 +534,7 @@ impl Xhci {
             self.ctx_w(&input, c, 3, (ring.buf.iova >> 32) as u32);
             self.ctx_w(&input, c, 4, (mps as u32) << 16 | mps as u32);
             let buf = self.space.alloc(64).unwrap();
-            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, last: [0; 8] });
+            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, last: [0; 8] });
         }
         let storage = bulk.map(|b| {
             let (out, inp) = self.storage_endpoints(&input, b);
@@ -533,6 +556,19 @@ impl Xhci {
         if let Some((out, inp)) = storage {
             self.storage = self.storage_start(slot, out, inp);
         }
+    }
+
+    /// Reads a mouse's report descriptor, to learn where its wheel is.
+    fn mouse_format(&mut self, slot: u8, iface: u8, length: u16) -> Option<MouseFormat> {
+        if length == 0 || length > 1024 {
+            return None;
+        }
+        let buf = self.space.alloc(length as usize).ok()?;
+        let [low, high] = length.to_le_bytes();
+        if !self.control(slot, [0x81, 6, 0, 0x22, iface, 0, low, high], Some(&buf)) {
+            return None;
+        }
+        parse_mouse(&buf.slice()[..length as usize])
     }
 
     fn report(&mut self, ev: &Trb) {
@@ -565,10 +601,22 @@ impl Xhci {
                     }
                 }
                 Hid::Mouse => {
-                    let (b, dx, dy) = (r[0], r[1] as i8, r[2] as i8);
-                    match &mut self.seat {
-                        Some(s) => s.mouse(b, dx, dy),
-                        None => println!("mouse dx {dx} dy {dy} buttons {b:#x}"),
+                    let report = match &e.format {
+                        Some(format) => format.read(&e.buf.slice()[..(got as usize).min(64)]),
+                        None => Some(MouseReport {
+                            buttons: r[0],
+                            dx: r[1] as i8 as i32,
+                            dy: r[2] as i8 as i32,
+                            wheel: 0,
+                        }),
+                    };
+                    // Another of the device's reports, or one too short, isn't a move.
+                    let MouseReport { buttons: b, dx, dy, wheel } = report.unwrap_or_default();
+                    if report.is_some() {
+                        match &mut self.seat {
+                            Some(s) => s.mouse(b, dx, dy, wheel),
+                            None => println!("mouse dx {dx} dy {dy} wheel {wheel} buttons {b:#x}"),
+                        }
                     }
                     if dx != 0 || dy != 0 {
                         self.seen.2 = true;

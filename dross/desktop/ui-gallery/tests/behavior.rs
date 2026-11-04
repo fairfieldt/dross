@@ -1145,3 +1145,112 @@ fn a_flexible_child_keeps_its_minimum_before_the_others_share() {
     // The other has what's left, after the row's gap.
     assert!(rects[1].w < 100 && rects[1].w > 0, "{rects:?}");
 }
+
+fn with_clipboard() -> Ui<Headless> {
+    let options = UiOptions {
+        width: WIDTH,
+        height: HEIGHT,
+        scale: 1,
+        text: text(),
+        intl: Intl::new(&["en"]),
+    };
+    let mut backend = Headless::default();
+    backend.system_clipboard = Some(String::from("from another program"));
+    Ui::open(backend, options).unwrap()
+}
+
+#[test]
+fn copy_and_paste_go_through_the_window_server() {
+    let mut ui = with_clipboard();
+    let root = ui.root();
+    let field = ui.add(root, TextArea::field().label(m::name()));
+    ui.frame().unwrap();
+    ui.focus(field);
+    let super_key = |c| Input::Key { key: Key::Character(c), mods: Mods(Mods::SUPER) };
+    ui.input(super_key('v'));
+    // It arrives later, as the answer to the request.
+    assert_eq!(ui.get(field).unwrap().text(), "");
+    let _ = events(&mut ui);
+    assert_eq!(ui.get(field).unwrap().text(), "from another program");
+
+    ui.input(super_key('a'));
+    ui.input(super_key('x'));
+    let _ = events(&mut ui);
+    assert_eq!(ui.get(field).unwrap().text(), "");
+    assert_eq!(ui.backend().system_clipboard.as_deref(), Some("from another program"));
+
+    // Nothing to paste changes nothing, and a control removed while waiting gets nothing.
+    ui.backend_mut().system_clipboard = Some(String::new());
+    ui.input(super_key('v'));
+    let _ = events(&mut ui);
+    assert_eq!(ui.get(field).unwrap().text(), "");
+    ui.backend_mut().system_clipboard = Some(String::from("late"));
+    ui.input(super_key('v'));
+    ui.remove(field);
+    let _ = events(&mut ui);
+}
+
+#[test]
+fn the_wheel_scrolls_what_it_is_over_and_stops_at_the_ends() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new());
+    ui.set_flex(scroll, 1);
+    let column = ui.add(scroll, Column::new());
+    for line in 0..200 {
+        ui.add(column, Label::plain(format!("Line {line}")));
+    }
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::ScrollArea).unwrap().rect;
+    let wheel = |ui: &mut Ui<Headless>, delta| {
+        ui.input(Input::Wheel { x: rect.x + 20, y: rect.y + 20, delta });
+        ui.frame().unwrap();
+        ui.get(scroll).unwrap().offset()
+    };
+    assert_eq!(wheel(&mut ui, 1), 0);
+    let down = wheel(&mut ui, -2);
+    assert!(down > 0);
+    assert!(wheel(&mut ui, -1) > down);
+    assert_eq!(wheel(&mut ui, 1000), 0);
+    let end = wheel(&mut ui, -100_000);
+    assert!(end > down);
+    assert_eq!(wheel(&mut ui, -1), end);
+    // Outside the window, nothing happens.
+    ui.input(Input::Wheel { x: -5, y: -5, delta: 5 });
+    ui.frame().unwrap();
+    assert_eq!(ui.get(scroll).unwrap().offset(), end);
+}
+
+#[test]
+fn the_wheel_reaches_a_document_area_and_passes_over_a_short_one() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new());
+    ui.set_flex(scroll, 1);
+    let column = ui.add(scroll, Column::new());
+    let short = ui.add(column, TextArea::lines(2, 2).label(m::name()));
+    for line in 0..100 {
+        ui.add(column, Label::plain(format!("Line {line}")));
+    }
+    ui.update(short, |short, cx| short.set_text(cx, "One line"));
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::TextField).unwrap().rect;
+    // Over a text field with nothing to scroll, the page behind it moves.
+    ui.input(Input::Wheel { x: rect.x + 5, y: rect.y + 5, delta: -1 });
+    ui.frame().unwrap();
+    assert!(ui.get(scroll).unwrap().offset() > 0);
+
+    let mut ui = open("en");
+    let root = ui.root();
+    let area = ui.add(root, TextArea::document().label(m::name()));
+    ui.set_flex(area, 1);
+    let long: String = (0..300).map(|n| format!("Line {n}\n")).collect();
+    ui.update(area, |area, cx| area.set_text(cx, &long));
+    ui.frame().unwrap();
+    let before = ui.canvas().pixels().to_vec();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::TextField).unwrap().rect;
+    // The caret is at the end, so the document shows its end, and the wheel goes back from there.
+    ui.input(Input::Wheel { x: rect.x + 5, y: rect.y + 5, delta: 2 });
+    ui.frame().unwrap();
+    assert_ne!(ui.canvas().pixels(), before.as_slice());
+}

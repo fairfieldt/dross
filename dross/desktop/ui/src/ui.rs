@@ -122,6 +122,10 @@ impl<B: Backend> Ui<B> {
                 now: 0,
                 language,
                 clipboard: String::new(),
+                system_clipboard: false,
+                copied: None,
+                paste_for: None,
+                paste_asked: false,
                 overlay: None,
                 open_overlay: None,
                 close_overlay: false,
@@ -136,6 +140,7 @@ impl<B: Backend> Ui<B> {
             width,
             height,
         };
+        ui.shared.system_clipboard = ui.backend.has_clipboard();
         ui.shared.now = ui.backend.now();
         ui.shared.add_damage(Rect::new(0, 0, width, height));
         Ok(ui)
@@ -294,6 +299,7 @@ impl<B: Backend> Ui<B> {
                 return Ok(event);
             }
             self.shared.now = self.backend.now();
+            self.send_clipboard()?;
             self.pump()?;
             // Each input can produce an event, so a flood mustn't keep painting away.
             if self.since_frame >= BATCH {
@@ -316,6 +322,29 @@ impl<B: Backend> Ui<B> {
             }
             let next = self.next_timer().map_or(deadline, |t| t.min(deadline));
             self.backend.wait(next)?;
+        }
+    }
+
+    /// Tells the backend what controls did with the clipboard.
+    fn send_clipboard(&mut self) -> Result<(), BackendError> {
+        if let Some(text) = self.shared.copied.take() {
+            self.backend.set_clipboard(&text)?;
+        }
+        if self.shared.paste_for.is_some() && !self.shared.paste_asked {
+            self.shared.paste_asked = true;
+            self.backend.request_clipboard()?;
+        }
+        Ok(())
+    }
+
+    fn paste_arrived(&mut self) {
+        self.shared.paste_asked = false;
+        let text = self.backend.take_clipboard();
+        if let Some(id) = self.shared.paste_for.take()
+            && self.tree.valid(id)
+            && !text.is_empty()
+        {
+            dispatch(&mut self.tree, &mut self.shared, id.index, &InputEvent::Paste(&text));
         }
     }
 
@@ -349,6 +378,7 @@ impl<B: Backend> Ui<B> {
                 }
                 BackendEvent::CloseRequested => self.shared.events.push_back(Event::CloseRequested),
                 BackendEvent::Resize { width, height } => self.resize(width, height)?,
+                BackendEvent::Clipboard => self.paste_arrived(),
                 BackendEvent::Woken => self.shared.events.push_back(Event::Woken),
                 BackendEvent::Ready(source) => self.shared.events.push_back(Event::Ready(source)),
             }
@@ -519,6 +549,7 @@ impl<B: Backend> Ui<B> {
     pub fn input(&mut self, input: Input) {
         match input {
             Input::Pointer { x, y, down } => self.pointer(x, y, down),
+            Input::Wheel { x, y, delta } => self.wheel(x, y, delta),
             Input::Key { key, mods } => self.key(key, mods),
             Input::KeyboardState { .. } => {}
         }
@@ -667,6 +698,22 @@ impl<B: Backend> Ui<B> {
                 target,
                 &InputEvent::PointerMove { x: lx, y: ly },
             );
+        }
+    }
+
+    /// Offers the wheel to what the pointer is over, then what's around it.
+    fn wheel(&mut self, x: i32, y: i32, delta: i32) {
+        if self.shared.overlay.is_some() {
+            return;
+        }
+        let scale = self.shared.scale as i32;
+        let mut at = hit(&self.tree, self.root, x.div_euclid(scale), y.div_euclid(scale));
+        while let Some(index) = at {
+            let event = InputEvent::Wheel { delta };
+            if dispatch(&mut self.tree, &mut self.shared, index, &event) == Handled::Yes {
+                return;
+            }
+            at = self.tree.nodes[index as usize].parent;
         }
     }
 

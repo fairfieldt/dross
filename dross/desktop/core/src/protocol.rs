@@ -7,6 +7,8 @@ pub const HEADER: usize = 20;
 pub const MAX_TITLE: usize = 80;
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_TEXT: usize = 4096;
+/// The most text a program can copy.
+pub const MAX_CLIPBOARD: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -66,6 +68,13 @@ pub enum Input {
         key: Key,
         mods: Mods,
     },
+    /// The wheel turned, `delta` notches away from the user if positive. From the seat, `x` and `y`
+    /// are zero; a window hears where the pointer is on it.
+    Wheel {
+        x: i32,
+        y: i32,
+        delta: i32,
+    },
     /// USB HID keyboard usage, independent of text layout and key repeat.
     KeyboardState {
         modifiers: u8,
@@ -124,6 +133,17 @@ pub enum Message {
     /// `PresentShared` for a frame on the surface of this `Configure`, which also takes the size.
     PresentConfigured {
         generation: u32,
+    },
+    /// This is what the user copied: `len` bytes of UTF-8 in the one memory capability with it.
+    ClipboardOffer {
+        len: u32,
+    },
+    /// The user asked to paste. Only the focused window, after input from the user, gets the text.
+    ClipboardRequest,
+    /// The answer: `len` bytes of UTF-8 in the one memory capability with it. Zero, with none, if
+    /// there's nothing to paste or the window may not have it.
+    ClipboardData {
+        len: u32,
     },
     Focus(bool),
     Input(Input),
@@ -224,6 +244,21 @@ impl Packet {
             Message::PresentConfigured { generation } => {
                 put(&mut p, *generation);
                 20
+            }
+            Message::Input(Input::Wheel { x, y, delta }) => {
+                put(&mut p, *x as u32);
+                put(&mut p, *y as u32);
+                put(&mut p, *delta as u32);
+                21
+            }
+            Message::ClipboardOffer { len } => {
+                put(&mut p, *len);
+                22
+            }
+            Message::ClipboardRequest => 23,
+            Message::ClipboardData { len } => {
+                put(&mut p, *len);
+                24
             }
             Message::Created { width, height } => {
                 put(&mut p, *width);
@@ -346,6 +381,18 @@ impl Packet {
             },
             (20, 4) => Message::PresentConfigured {
                 generation: get(p, 0)?,
+            },
+            (21, 12) => Message::Input(Input::Wheel {
+                x: get(p, 0)? as i32,
+                y: get(p, 4)? as i32,
+                delta: get(p, 8)? as i32,
+            }),
+            (22, 4) => Message::ClipboardOffer {
+                len: get(p, 0)?,
+            },
+            (23, 0) => Message::ClipboardRequest,
+            (24, 4) => Message::ClipboardData {
+                len: get(p, 0)?,
             },
             (17, n) if n <= MAX_TITLE => {
                 let title = core::str::from_utf8(p).map_err(|_| Fault::Malformed)?;

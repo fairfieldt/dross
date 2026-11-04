@@ -96,7 +96,11 @@ def driver(log, monitor, mark, keys):
         send(f'screendump {out}/windows.ppm')
         time.sleep(1)
         for key in keys:
-            if key != 'pause':
+            if key.startswith('wheel'):
+                send(f'mouse_move 0 0 {key[5:]}')
+            elif key.startswith('shot-'):
+                send(f'screendump {out}/{key[5:]}.ppm')
+            elif key != 'pause':
                 send(f'sendkey {key}')
             time.sleep(0.8)
         time.sleep(1.5)
@@ -163,6 +167,12 @@ def apps():
     keys += ['ctrl-shift-t', 'pause', 'pause'] + list('uname') + ['spc', 'minus', 'a', 'ret']
     keys += ['meta_l-spc', 'pause', 'n', 'o', 'pause', 'ret', 'pause', 'pause', 'pause', 'pause']
     keys += list('notes') + ['ret'] + list('saved') + ['meta_l-s', 'pause'] + list('a') + ['ret']
+    # Text copied in Notepad goes to the terminal's shell through the window server. The wheel over
+    # the terminal then shows its history and comes back.
+    keys += list('echo') + ['spc', 'p', 'a', 's', 't', 'e', 'd', 'meta_l-a', 'meta_l-c', 'pause']
+    keys += ['alt-tab', 'pause', 'meta_l-v', 'pause', 'ret', 'pause', 'shot-pasted']
+    keys += list('seq') + ['spc', '9', '9', 'ret', 'pause', 'shot-history']
+    keys += ['wheel1', 'wheel1', 'wheel1', 'pause', 'shot-wheel-back', 'wheel-1', 'wheel-1', 'wheel-1', 'pause', 'shot-wheel']
     global out
     out = destination
     threading.Thread(target=driver, args=(log, monitor, 'input ready', keys), daemon=True).start()
@@ -175,7 +185,7 @@ def apps():
              '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
              '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
             stdout=stream, stderr=subprocess.STDOUT).returncode
-    for name in ['windows', 'typed']:
+    for name in ['windows', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')

@@ -23,7 +23,10 @@ pub struct Seat {
 impl Seat {
     pub fn new(ch: Handle, width: u32, height: u32) -> Seat {
         let (width, height) = (width.max(1) as i32, height.max(1) as i32);
-        Seat { ch, width, height, x: width / 2, y: height / 2, down: false, held: None, pending_keyboard: None }
+        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, held: None, pending_keyboard: None };
+        // The pointer starts where this says, so that a wheel before any move finds the right window.
+        seat.send(Input::Pointer { x: seat.x, y: seat.y, down: false });
+        seat
     }
 
     fn send(&self, input: Input) {
@@ -64,12 +67,19 @@ impl Seat {
         }
     }
 
-    /// A boot mouse report: buttons, then relative x and y.
-    pub fn mouse(&mut self, buttons: u8, dx: i8, dy: i8) {
-        self.x = (self.x + dx as i32).clamp(0, self.width - 1);
-        self.y = (self.y + dy as i32).clamp(0, self.height - 1);
-        self.down = buttons & 1 != 0;
-        self.send(Input::Pointer { x: self.x, y: self.y, down: self.down });
+    /// A mouse report: buttons, relative x and y, and how far the wheel turned.
+    pub fn mouse(&mut self, buttons: u8, dx: i32, dy: i32, wheel: i32) {
+        self.x = self.x.saturating_add(dx).clamp(0, self.width - 1);
+        self.y = self.y.saturating_add(dy).clamp(0, self.height - 1);
+        let down = buttons & 1 != 0;
+        // A report that only turns the wheel doesn't move the pointer or press anything.
+        if dx != 0 || dy != 0 || down != self.down || wheel == 0 {
+            self.down = down;
+            self.send(Input::Pointer { x: self.x, y: self.y, down });
+        }
+        if wheel != 0 {
+            self.send(Input::Wheel { x: 0, y: 0, delta: wheel });
+        }
     }
 
     /// Sends a repeat if one is due; the time of the next one, if a key is held.

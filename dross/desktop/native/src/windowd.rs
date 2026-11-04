@@ -3,7 +3,7 @@ use alloc::{collections::VecDeque, vec, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
-    protocol::{Fault, Input, MAX_PACKET, Message, Packet},
+    protocol::{Fault, Input, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
     server::{Client, Delivery, MAX_WINDOWS, Server},
 };
 
@@ -129,6 +129,41 @@ fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
             }
         }
     }
+}
+/// Copies text out of memory a client offered, which it could still be writing.
+fn read_text(memory: Handle, len: u32) -> Option<Vec<u8>> {
+    let len = len as u64;
+    if len as usize > MAX_CLIPBOARD || sys::mem_size(memory).ok()? < len {
+        return None;
+    }
+    let mut text = Vec::new();
+    text.try_reserve_exact(len as usize).ok()?;
+    if len == 0 {
+        return Some(text);
+    }
+    let at = sys::vm_map(memory, 0, len.next_multiple_of(4096), 0, dross_abi::vm::READ).ok()?;
+    for i in 0..len {
+        // SAFETY: inside the mapping just made; volatile because the client can write it at any moment.
+        text.push(unsafe { ((at + i) as *const u8).read_volatile() });
+    }
+    let _ = sys::vm_unmap(at, len.next_multiple_of(4096));
+    Some(text)
+}
+/// New memory holding this text, for a client to read. `None` if it's empty or can't be made.
+fn memory_with(text: &[u8]) -> Option<Handle> {
+    if text.is_empty() {
+        return None;
+    }
+    let size = (text.len() as u64).next_multiple_of(4096);
+    let memory = sys::mem_create(size, 0).ok()?;
+    let Ok(at) = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) else {
+        let _ = sys::close(memory);
+        return None;
+    };
+    // SAFETY: the mapping just made holds at least this many bytes, and nothing else has it yet.
+    unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), at as *mut u8, text.len()) };
+    let _ = sys::vm_unmap(at, size);
+    Some(memory)
 }
 /// What a launcher hears when its hot key is pressed.
 pub const LAUNCHER_HOT_KEY: &[u8] = b"HOTK";
@@ -377,7 +412,32 @@ pub fn run_with(
                 continue;
             }
             for _ in 0..8 {
-                match read(connections[i].channel, &mut bytes, 0) {
+                let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+                let received = sys::channel_read(connections[i].channel, &mut bytes, &mut handles, 0);
+                // Only an offer brings a capability, the memory holding its text.
+                let offer = received.as_ref().ok().and_then(|(n, count)| {
+                    let packet = Packet::decode(&bytes[..*n]);
+                    let is_offer = matches!(
+                        packet,
+                        Ok(Packet {
+                            message: Message::ClipboardOffer { .. },
+                            ..
+                        })
+                    );
+                    if *count == usize::from(is_offer) {
+                        None
+                    } else {
+                        for handle in &handles[..*count] {
+                            let _ = sys::close(*handle);
+                        }
+                        Some(())
+                    }
+                });
+                if offer.is_some() {
+                    connections[i].dead = true;
+                    break;
+                }
+                match received.map(|(n, _)| n) {
                     Ok(n) => match Packet::decode(&bytes[..n]) {
                         Ok(p) => {
                             let id = connections[i].id;
@@ -429,6 +489,23 @@ pub fn run_with(
                                         }
                                         Err(e) => failed(p.serial, p.window, e),
                                     }
+                                }
+                                Message::ClipboardOffer { len } => {
+                                    // A refusal needs no answer: the old text stays.
+                                    if let Some(text) = read_text(handles[0], len) {
+                                        let _ = server.set_clipboard(id, p.window, text);
+                                    }
+                                    let _ = sys::close(handles[0]);
+                                    Vec::new()
+                                }
+                                Message::ClipboardRequest => {
+                                    let text = server.paste(id, p.window);
+                                    let memory = memory_with(text);
+                                    let len = if memory.is_some() { text.len() as u32 } else { 0 };
+                                    let packet =
+                                        Packet::new(p.serial, p.window, Message::ClipboardData { len });
+                                    connections[i].pending.push_back(Pending { packet, memory });
+                                    Vec::new()
                                 }
                                 _ => server.request(id, p),
                             };
