@@ -100,6 +100,8 @@ cargo test --workspace
 text-native/test-qemu.py
 ui-native/test-qemu.py
 ui-native/test-qemu.py --chat
+ui-native/test-qemu.py --demo
+ui-native/test-qemu.py --play   # the demo in a window, to use by hand
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build -p oscar-desktop-native --features native --bins --target x86_64-unknown-none
 cargo clippy -p oscar-desktop-native --features native --bins --target x86_64-unknown-none -- -D warnings

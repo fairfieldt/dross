@@ -31,6 +31,9 @@ On the map, Minus/Equals zoom, 0 toggles full-map zoom, F toggles follow, G togg
 the grid, M adds a marker and C clears markers. F11/F12, dedicated strafe keys and
 mouse-look input are not currently forwarded by the adapter.
 
+It runs beside toolkit windows: `ui-native/test-qemu.py --demo` boots Doom as the session's
+program with `oscar-uidemo`'s chat and form windows. Closing Doom ends that session.
+
 ## Build
 
 Build:

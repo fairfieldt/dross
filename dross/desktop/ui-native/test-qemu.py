@@ -17,7 +17,16 @@ def run(*args, **kwargs):
     subprocess.run([str(a) for a in args], check=True, **kwargs)
 
 
-def image(init_conf, destination, extra=(), chat_gui=False):
+def doom_rootfs(destination):
+    """The game data the session's Doom loads."""
+    rootfs = destination / 'doom.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT) as tar:
+        for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
+            tar.add(desktop / 'target/freedoom' / name, arcname=name)
+    return rootfs
+
+
+def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
     run(desktop / 'fonts/fetch.sh')
     if chat_gui:
         environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
@@ -32,8 +41,14 @@ def image(init_conf, destination, extra=(), chat_gui=False):
     rootfs = destination / 'empty.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
         pass
+    if demo:
+        run(desktop / 'doom/build-musl.sh', stdout=subprocess.DEVNULL)
+        rootfs = doom_rootfs(destination)
     native = desktop / 'target/x86_64-unknown-none/release'
-    modules = [(name, native / name) for name in ['oscar-uicheck', 'oscar-windowd', 'oscar-session', 'trash']]
+    programs = ['oscar-uidemo', 'oscar-windowd', 'oscar-session'] if demo else ['oscar-uicheck', 'oscar-windowd', 'oscar-session', 'trash']
+    modules = [(name, native / name) for name in programs]
+    if demo:
+        modules.append(('oscar-doom', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-doom'))
     if chat_gui:
         modules.append(('oscar-chat-gui', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-chat-gui'))
     modules.append(('NotoSansCJKjp-Regular.otf', desktop / 'target/fonts/NotoSansCJKjp-Regular.otf'))
@@ -88,11 +103,39 @@ def driver(log, monitor, mark, keys):
         time.sleep(1)
 
 
+def play():
+    """The demo in a window on this machine, to use by hand. Ends when its windows are closed."""
+    destination = desktop / 'target/ui-play'
+    destination.mkdir(parents=True, exist_ok=True)
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-demo-init.conf').read_text().replace('%hold-ms=30000', '%hold-ms=1800000')
+                    .replace('channel seat', 'check-timeout 1900000\nchannel seat', 1))
+    loader = image(conf, destination, demo=True)
+    esp = destination / 'esp'
+    shutil.rmtree(esp, ignore_errors=True)
+    (esp / 'EFI/BOOT').mkdir(parents=True)
+    shutil.copy2(loader, esp / 'EFI/BOOT/BOOTX64.EFI')
+    code, variables = firmware()
+    shutil.copy2(variables, destination / 'vars.fd')
+    display = 'cocoa' if sys.platform == 'darwin' else 'gtk'
+    subprocess.run(['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi', '-cpu', 'IvyBridge,+x2apic',
+                    '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+                    '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
+                    '-drive', f'if=pflash,format=raw,file={destination}/vars.fd', '-drive', f'format=raw,file=fat:rw:{esp}',
+                    '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', '-device', 'qemu-xhci,id=xhci',
+                    '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+                    '-serial', f'file:{destination}/qemu.log', '-display', display, '-no-reboot', '-net', 'none'])
+
+
 def main():
-    # With --chat, the real chat program, with no server to reach. Otherwise the toolkit check.
+    if '--play' in sys.argv:
+        return play()
+    # With --chat, the real chat program, with no server to reach. With --demo, the demo beside
+    # Doom, with a short hold. Otherwise the toolkit check.
     chat = '--chat' in sys.argv
-    conf = here / ('qemu-chat-init.conf' if chat else 'qemu-init.conf')
-    loader = image(conf, out, chat_gui=chat)
+    demo = '--demo' in sys.argv
+    conf = here / ('qemu-chat-init.conf' if chat else 'qemu-demo-init.conf' if demo else 'qemu-init.conf')
+    loader = image(conf, out, chat_gui=chat, demo=demo)
     esp = out / 'esp'
     shutil.rmtree(esp, ignore_errors=True)
     (esp / 'EFI/BOOT').mkdir(parents=True)
@@ -104,6 +147,8 @@ def main():
     monitor.unlink(missing_ok=True)
     log.write_text('')
     mark, keys = ('input ready', ['t', 'y', 'p', 'e', 'd']) if chat else ('uicheck: windows open', KEYS)
+    if demo:
+        mark, keys = 'demo: windows open', ['h', 'i', 'alt-tab', 'alt-tab', 'o', 'k', 'ret']
     threading.Thread(target=driver, args=(log, monitor, mark, keys), daemon=True).start()
     with log.open('w') as stream:
         status = subprocess.run(
@@ -116,11 +161,15 @@ def main():
             stdout=stream, stderr=subprocess.STDOUT).returncode
     text = log.read_text(errors='replace')
     for line in text.splitlines():
-        if 'uicheck' in line or 'oscar-chat' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
+        if 'uicheck' in line or 'demo:' in line or 'oscar-chat' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
             print(line[:170])
     for name in ['windows', 'typed']:
         if (out / f'{name}.ppm').exists():
             to_png(out / f'{name}.ppm', out / f'{name}.png')
+    if demo:
+        if status != 33 or 'demo: ended Ok' not in text or 'panic' in text:
+            raise SystemExit(f'demo failed: QEMU status {status}; see {log}')
+        return
     if chat:
         wanted = ['init: all checks passed']
         if status != 33 or missing_any(text, wanted) or 'panic' in text:

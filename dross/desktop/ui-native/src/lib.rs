@@ -35,7 +35,17 @@ fn disconnected(_: Error) -> BackendError {
 impl WindowBackend {
     /// Asks the window server on `channel` for a window. The title is the program's to translate.
     pub fn open(channel: Handle, width: u32, height: u32, title: &str) -> Result<Self, Error> {
-        let notify = sys::notify_create()?;
+        Self::open_shared(channel, width, height, title, sys::notify_create()?)
+    }
+
+    /// Like `open`, waking `notify`, so that one thread can wait on several windows.
+    pub fn open_shared(
+        channel: Handle,
+        width: u32,
+        height: u32,
+        title: &str,
+        notify: Handle,
+    ) -> Result<Self, Error> {
         sys::channel_bind(channel, notify, WINDOW_BIT)?;
         let window = Window::open(channel, width, height, title)?;
         Ok(Self {
