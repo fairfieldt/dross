@@ -383,15 +383,22 @@ class Worker:
         shutil.rmtree(self.work, ignore_errors=True)
 
 
-def build_esp(out, mmap):
+def build_esp(out, mmap, root):
     """Only what a crash boot needs: the kernel, init, the disk's drivers and the workload."""
     target = dross / 'target'
     subprocess.run(['zig', 'cc', '-target', 'x86_64-linux-musl', '-static', '-O2', str(here / 'crash-workload.c'), '-o', str(target / 'linux/crash-workload')], check=True)
     conf = out / 'init.conf'
+    # With --root there is no boot archive: the disk is all there is at /.
     conf.write_text(f'''channel disk
+channel rootup
+native usbd @disk=block
+native fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=$boot-epoch
+root rootfs rootup 60000
+check crash-workload 0 /w {'mmap' if mmap else ''}
+''' if root else f'''channel disk
 mount root /disk
 native usbd @disk=block
-native fsd @disk=block @root=service %writable=1
+native fsd @disk=block @root=service %writable=1 %epoch=$boot-epoch
 check crash-workload 0 /disk/w {'mmap' if mmap else ''}
 ''')
     env = dict(os.environ, KERNEL_FEATURES='unix', PROFILE='release', INIT_CONF=str(conf))
@@ -426,6 +433,7 @@ def main():
     ap.add_argument('--max-run', type=float, default=12.0, help='longest time to let the workload run before the kill')
     ap.add_argument('--boot-timeout', type=int, default=240)
     ap.add_argument('--mmap', action='store_true', help='also rewrite files through shared mappings')
+    ap.add_argument('--root', action='store_true', help='the disk is the root, with no boot archive')
     ap.add_argument('--scratch', default=None)
     ap.add_argument('--seed', type=int, default=None)
     args = ap.parse_args()
@@ -433,7 +441,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     seed = args.seed if args.seed is not None else random.randrange(1 << 32)
     print('seed', seed, flush=True)
-    esp = build_esp(out, args.mmap)
+    esp = build_esp(out, args.mmap, args.root)
     t0 = time.time()
     workers = [Worker(i, args, esp, firmware(), out, seed + i) for i in range(args.workers)]
     threads = [threading.Thread(target=w.run, daemon=True) for w in workers]

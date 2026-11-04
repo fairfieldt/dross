@@ -139,7 +139,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         add("display", Object::Memory(Arc::new(Memory::display(fb.base, fb.size.next_multiple_of(4096)))), &mut text);
         text.push_str(&alloc::format!("display-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-format {format}\n", fb.width, fb.height, fb.stride));
     }
-    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8));
+    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\nboot-epoch {}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8, linux::set_clock()));
     if let Some(r) = acpi.mcfg.as_ref().and_then(|t| ::acpi::mcfg::ranges(t).ok()).and_then(|mut r| r.next()) {
         text.push_str(&alloc::format!("ecam {:#x}\necam-buses {} {}\n", r.base, r.start_bus, r.end_bus));
     }

@@ -32,6 +32,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if let Some(fd) = path.strip_prefix("/proc/self/fd/").and_then(|s| s.parse::<i32>().ok()) {
         return linux(p).files.get(fd).map_err(|_| ENOENT);
     }
+    if matches!(path.as_str(), "/proc/mounts" | "/proc/self/mounts") {
+        return Ok(File::new(Kind::Node(vfs::text_file(vfs::mounts_text())), flags & !0x80000));
+    }
     if matches!(
         path.as_str(),
         "/dev/null" | "/dev/zero" | "/dev/random" | "/dev/urandom" | "/dev/kmsg" | "/dev/console"
@@ -318,7 +321,7 @@ pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
     if n == 73 {
         return Some(flock(p, a[0] as i32, a[1]));
     }
-    if !matches!(n, 2 | 4 | 6 | 21 | 74 | 75 | 86 | 265 | 162 | 306 | 76..=95 | 257 | 258 | 260..=269 | 235 | 280 | 316 | 332 | 439 | 217 | 102 | 104..=108 | 113..=120 | 122 | 123)
+    if !matches!(n, 2 | 4 | 6 | 21 | 74 | 75 | 86 | 265 | 162 | 306 | 137 | 138 | 76..=95 | 257 | 258 | 260..=269 | 235 | 280 | 316 | 332 | 439 | 217 | 102 | 104..=108 | 113..=120 | 122 | 123)
     {
         return None;
     }
@@ -527,6 +530,10 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 a[if n == 260 { 2 } else { 1 }] as u32,
                 a[if n == 260 { 3 } else { 2 }] as u32,
             )
+        }
+        137 | 138 => {
+            let node = if n == 137 { vfs::lookup_as(p, &absolute(p, &read_cstr(p, a[0], 4096)?), true)?.1 } else { node_of(p, a[0] as i32)? };
+            write_user(p, a[1], &vfs::statfs(&node)?).map(|_| 0)
         }
         95 => Ok(state(p).mask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as u64),
         76 | 77 => {

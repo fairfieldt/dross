@@ -307,6 +307,9 @@ static int ext4_link(struct ext4_mountpoint *mp, struct ext4_inode_ref *parent,
 	return r;
 }
 
+/* A wall clock is the port's: an inode changed, and its data too if `data`. */
+void ext4_port_changed(struct ext4_inode_ref *inode_ref, bool data);
+
 static int ext4_unlink(struct ext4_mountpoint *mp,
 		       struct ext4_inode_ref *parent,
 		       struct ext4_inode_ref *child, const char *name,
@@ -335,21 +338,8 @@ static int ext4_unlink(struct ext4_mountpoint *mp,
 		parent->dirty = true;
 	}
 
-	/*
-	 * TODO: Update timestamps of the parent
-	 * (when we have wall-clock time).
-	 *
-	 * ext4_inode_set_change_inode_time(parent->inode, (uint32_t) now);
-	 * ext4_inode_set_modification_time(parent->inode, (uint32_t) now);
-	 * parent->dirty = true;
-	 */
-
-	/*
-	 * TODO: Update timestamp for inode.
-	 *
-	 * ext4_inode_set_change_inode_time(child->inode,
-	 *     (uint32_t) now);
-	 */
+	ext4_port_changed(parent, true);
+	ext4_port_changed(child, false);
 	if (ext4_inode_get_links_cnt(child->inode)) {
 		ext4_fs_inode_links_count_dec(child);
 		child->dirty = true;
@@ -631,11 +621,16 @@ Finish:
 	return r;
 }
 
+/* While set, library calls join one transaction, which the port ends. */
+static bool ext4_trans_held;
+
 __unused
 static int __ext4_trans_stop(struct ext4_mountpoint *mp)
 {
 	int r = EOK;
 
+	if (ext4_trans_held)
+		return EOK;
 	if (mp->fs.jbd_journal && mp->fs.curr_trans) {
 		struct jbd_journal *journal = mp->fs.jbd_journal;
 		struct jbd_trans *trans = mp->fs.curr_trans;
@@ -1984,6 +1979,9 @@ out_fsize:
 		ext4_inode_set_size(ref.inode, file->fsize);
 		ref.dirty = true;
 	}
+
+	if (wcnt && *wcnt)
+		ext4_port_changed(&ref, true);
 
 Finish:
 	r = ext4_fs_put_inode_ref(&ref);

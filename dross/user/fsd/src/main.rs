@@ -245,6 +245,15 @@ unsafe extern "C" fn fsd_queue_memory(bytes: usize) -> *mut core::ffi::c_void {
         Err(_) => core::ptr::null_mut(),
     }
 }
+/// When the machine booted, in seconds of Unix time, from `%epoch`.
+static EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[unsafe(no_mangle)]
+extern "C" fn fsd_now_ns() -> u64 {
+    match EPOCH.load(Ordering::Relaxed) {
+        0 => 0,
+        epoch => epoch * 1_000_000_000 + sys::clock(),
+    }
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsd_flush() -> i32 {
     let disk = DISK.load(Ordering::Relaxed);
@@ -998,6 +1007,13 @@ fn handle(req: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<(Vec<u8>,
             check(unsafe { lwext4::oscar_symlink(p.as_ptr(), target.as_ptr()) })?;
         }
         9 => sync_all(mapped)?,
+        18 => {
+            let mut stats = [0u64; 5];
+            check(unsafe { lwext4::oscar_statfs(stats.as_mut_ptr()) })?;
+            for v in stats {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
         10 => {
             let p = path(req.get(16..).ok_or(-22)?)?;
             let len = (u32at(12)? as usize).min(60 * 1024);
@@ -1115,6 +1131,11 @@ fn main(boot: Handle) -> i32 {
         return 1;
     }
     println!("ext4 ready");
+    EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
+    // For `root` in init.conf: the root can move here.
+    if let Some(ready) = b.handle("ready") {
+        let _ = sys::channel_write(ready, b"ready", &[]);
+    }
     let ready = match sys::notify_create() {
         Ok(h) => h,
         Err(_) => return 1,

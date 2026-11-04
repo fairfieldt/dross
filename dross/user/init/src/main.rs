@@ -31,7 +31,7 @@ fn main(boot: Handle) -> i32 {
         let (a, b) = sys::channel_create().unwrap();
         channels.push((w[1], alloc::vec![b, a]));
     }
-    // `mount NAME PATH`: a channel whose one end serves a read-only filesystem at PATH (Unix kernels); the other
+    // `mount NAME PATH`: a channel whose one end serves a filesystem at PATH (Unix kernels); the other
     // end goes to the filesystem server as `@NAME=service`.
     for w in all.iter().filter(|w| w[0] == "mount" && w.len() == 3) {
         let (kernel_end, server_end) = sys::channel_create().unwrap();
@@ -39,6 +39,14 @@ fn main(boot: Handle) -> i32 {
             Ok(()) => channels.push((w[1], alloc::vec![server_end])),
             Err(e) => println!("init.conf: mount {} {}: {e:?}", w[1], w[2]),
         }
+    }
+    // `root NAME READY [MS]`: a filesystem server for the root, as `@NAME=service`. When it reports on channel READY,
+    // the root moves to it, in order among the lines below; if it doesn't within MS, it stays on the boot archive.
+    let mut roots: alloc::vec::Vec<(&str, Handle)> = alloc::vec::Vec::new();
+    for w in all.iter().filter(|w| w[0] == "root" && w.len() >= 3) {
+        let (kernel_end, server_end) = sys::channel_create().unwrap();
+        channels.push((w[1], alloc::vec![server_end]));
+        roots.push((w[1], kernel_end));
     }
     // `netservice NAME`: a channel whose one end becomes the kernel's network service (Unix kernels); the other
     // end goes to the network stack as `@NAME=service`.
@@ -85,7 +93,7 @@ fn main(boot: Handle) -> i32 {
     // init.conf's `start` and `native` lines up to the first `wait` (services such as ethd's network log) before
     // anything else, so their output covers the rest of the run; the rest run in order below.
     let mut ends: alloc::vec::Vec<Option<Handle>> = conf_ends.into_iter().map(Some).collect();
-    let early = all.iter().position(|w| w[0] == "wait").unwrap_or(all.len());
+    let early = all.iter().position(|w| matches!(w[0], "wait" | "root")).unwrap_or(all.len());
     let mut li = 0;
     for words in &all[..early] {
         if matches!(words[0], "start" | "native") {
@@ -185,6 +193,26 @@ fn main(boot: Handle) -> i32 {
                 println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
                 ok &= got.is_ok();
             }
+            "root" if words.len() >= 3 => {
+                let ms = words.get(3).and_then(|v| v.parse().ok()).unwrap_or(30_000);
+                let Some(end) = channels.iter_mut().find(|(n, _)| *n == words[2]).and_then(|(_, e)| e.pop()) else {
+                    println!("init.conf: root: no free end of channel {}", words[2]);
+                    ok = false;
+                    continue;
+                };
+                let mut buf = [0u8; 64];
+                let kernel_end = roots.iter().find(|(n, _)| *n == words[1]).map(|(_, h)| *h);
+                match (sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms)), kernel_end) {
+                    (Ok(_), Some(h)) => match sys::unix_mount(system, h, "/") {
+                        Ok(()) => println!("root is on disk"),
+                        Err(e) => { println!("root: {e:?}"); ok = false; }
+                    },
+                    (got, _) => {
+                        println!("root: no filesystem ({:?}): staying on the boot archive", got.err());
+                        ok = false;
+                    }
+                }
+            }
             "start" | "native" if i > early => {
                 ok &= start(&b, &mut channels, words, ends[li].take().unwrap());
                 li += 1;
@@ -194,7 +222,7 @@ fn main(boot: Handle) -> i32 {
                 let _ = sys::notify_wait(sys::notify_create().unwrap(), sys::after_ms(ms));
             }
             "reboot" => reboot = true,
-            "channel" | "netservice" | "mount" => {}
+            "channel" | "netservice" | "mount" | "root" => {}
             "start" | "native" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take().unwrap();
@@ -298,9 +326,21 @@ fn read_module(h: Handle) -> alloc::string::String {
 /// bootstrap message.
 fn launch(b: &Bootstrap, args: &Args, pci: Handle) -> Option<Handle> {
     let argv: alloc::vec::Vec<&str> = args.argv.iter().map(|s| s.as_str()).collect();
-    let Some(img) = b.handle(&alloc::format!("module/{}", argv[0])) else {
-        println!("init.conf: no module {}", argv[0]);
-        return None;
+    // A path is a file on the root; anything else a boot module.
+    let img = if argv[0].starts_with('/') {
+        match b.handle("resource/system").map(|system| sys::unix_image(system, argv[0])) {
+            Some(Ok(img)) => img,
+            got => {
+                println!("init.conf: no program {}: {:?}", argv[0], got.map(|g| g.err()));
+                return None;
+            }
+        }
+    } else {
+        let Some(img) = b.handle(&alloc::format!("module/{}", argv[0])) else {
+            println!("init.conf: no module {}", argv[0]);
+            return None;
+        };
+        img
     };
     let boot = builder(args, Some(pci)).send().ok()?;
     let env = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];

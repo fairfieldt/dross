@@ -214,16 +214,60 @@ int oscar_write(const char *path,uint64_t off,const void *buf,size_t len,size_t 
     e=ext4_fseek(&f,off,SEEK_SET);if(!e)e=ext4_fwrite(&f,buf,len,done);
     int end=ext4_fclose(&f);return e?e:end?end:io_error;
 }
+static int grow(ext4_file *f,uint64_t size);
+static int shrink(ext4_file *f,uint64_t size);
+/* Nanoseconds of wall clock, or 0 if there isn't one. */
+extern uint64_t fsd_now_ns(void);
+static void put_time(struct ext4_sblock *sb,struct ext4_inode *i,uint32_t *low,uint32_t *extra,uint64_t ns) {
+    uint64_t seconds=ns/1000000000ULL;*low=to_le32((uint32_t)seconds);
+    if(ext4_get16(sb,inode_size)>=(uintptr_t)extra-(uintptr_t)i+4 && 128+ext4_inode_get_extra_isize(sb,i)>=(uintptr_t)extra-(uintptr_t)i+4)*extra=to_le32((uint32_t)(ns%1000000000ULL)<<2 | (uint32_t)(seconds>>32));
+}
+void ext4_port_changed(struct ext4_inode_ref *ref,bool data) {
+    uint64_t now=fsd_now_ns();if(!now)return;
+    struct ext4_inode *i=ref->inode;struct ext4_sblock *sb=&ref->fs->sb;
+    /* A write in the same second changes nothing a program can act on, and spares journaling the inode for it. */
+    if(data && !ref->dirty && to_le32(i->modification_time)==(uint32_t)(now/1000000000ULL))return;
+    put_time(sb,i,&i->change_inode_time,&i->ctime_extra,now);
+    if(data)put_time(sb,i,&i->modification_time,&i->mtime_extra,now);
+    ref->dirty=true;
+}
+static int stamp_new(struct ext4_mountpoint *mp,const char *path) {
+    uint64_t now=fsd_now_ns();if(!now)return 0;
+    ext4_file f;int e=ext4_generic_open2(&f,path,O_RDONLY,EXT4_DE_UNKNOWN,NULL,NULL);if(e)return e;
+    struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&mp->fs,f.inode,&ref);if(e)return e;
+    struct ext4_inode *i=ref.inode;struct ext4_sblock *sb=&mp->fs.sb;
+    put_time(sb,i,&i->access_time,&i->atime_extra,now);put_time(sb,i,&i->modification_time,&i->mtime_extra,now);put_time(sb,i,&i->change_inode_time,&i->ctime_extra,now);
+    ref.dirty=true;return ext4_fs_put_inode_ref(&ref);
+}
+/* A name, its mode, owner and times in one transaction: a crash leaves all of them or none. */
 int oscar_create(const char *path,uint32_t mode,uint32_t uid,uint32_t gid) {
     if(io_error)return io_error;
-    int e;if((mode&0170000)==0040000)e=ext4_dir_mk(path);else {ext4_file f;e=ext4_fopen2(&f,path,O_WRONLY|O_CREAT|O_EXCL);if(!e)e=ext4_fclose(&f);}
-    if(e)return e;e=ext4_mode_set(path,mode);if(e)return e;e=ext4_owner_set(path,uid,gid);return e?e:io_error;
+    struct ext4_mountpoint *mp=ext4_get_mount(path);if(!mp)return ENOENT;
+    int e=ext4_trans_start(mp);if(e)return e;
+    ext4_trans_held=true;
+    if((mode&0170000)==0040000)e=ext4_dir_mk(path);else {ext4_file f;e=ext4_fopen2(&f,path,O_WRONLY|O_CREAT|O_EXCL);if(!e)e=ext4_fclose(&f);}
+    if(!e)e=ext4_mode_set(path,mode);
+    if(!e)e=ext4_owner_set(path,uid,gid);
+    if(!e)e=stamp_new(mp,path);
+    ext4_trans_held=false;
+    if(e)ext4_trans_abort(mp);else e=ext4_trans_stop(mp);
+    return e?e:io_error;
 }
-static int grow(ext4_file *f,uint64_t size);
-int oscar_truncate(const char *path,uint64_t size) {if(io_error)return io_error;ext4_file f;int e=ext4_fopen(&f,path,"r+");if(e)return e;e=size>ext4_fsize(&f)?grow(&f,size):ext4_ftruncate(&f,size);int end=ext4_fclose(&f);return e?e:end?end:io_error;}
+int oscar_truncate(const char *path,uint64_t size) {if(io_error)return io_error;ext4_file f;int e=ext4_fopen(&f,path,"r+");if(e)return e;e=size>ext4_fsize(&f)?grow(&f,size):shrink(&f,size);int end=ext4_fclose(&f);return e?e:end?end:io_error;}
 int oscar_remove(const char *path,int directory);
 int oscar_rename(const char *path,const char *next,int directory);
-int oscar_symlink(const char *path,const char *target) {if(io_error)return io_error;int e=ext4_fsymlink(target,path);return e?e:io_error;}
+int oscar_symlink(const char *path,const char *target) {
+    if(io_error)return io_error;
+    struct ext4_mountpoint *mp=ext4_get_mount(path);if(!mp)return ENOENT;
+    int e=ext4_trans_start(mp);if(e)return e;
+    ext4_trans_held=true;e=ext4_fsymlink(target,path);if(!e)e=stamp_new(mp,path);ext4_trans_held=false;
+    if(e)ext4_trans_abort(mp);else e=ext4_trans_stop(mp);
+    return e?e:io_error;
+}
+int oscar_statfs(uint64_t out[5]) {
+    struct ext4_mount_stats stats;int e=ext4_mount_point_stats("/",&stats);if(e)return e;
+    out[0]=stats.blocks_count;out[1]=stats.free_blocks_count;out[2]=stats.inodes_count;out[3]=stats.free_inodes_count;out[4]=stats.block_size;return io_error;
+}
 int oscar_readlink(const char *path,char *buf,size_t len,size_t *done) {int e=ext4_readlink(path,buf,len,done);return e?e:io_error;}
 /* Directory iteration stays opaque to Rust. One server processes one request at a time. */
 static ext4_dir dir;
@@ -361,6 +405,14 @@ int oscar_fd_read(int fd,uint64_t off,void *data,size_t len,size_t *done){ext4_f
 int oscar_fd_write(int fd,uint64_t off,const void *data,size_t len,size_t *done,uint64_t *end){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;if(io_error)return io_error;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off==UINT64_MAX)off=i.size;
     if(off>i.size)e=grow(f,off);
     if(!e)e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fwrite(f,data,len,done);*end=off+*done;return e?e:io_error;}
+static int shrink(ext4_file *f,uint64_t size){
+    int e=ext4_ftruncate(f,size);if(e)return e;
+    struct ext4_mountpoint *mp=f->mp;e=ext4_trans_start(mp);if(e)return e;
+    struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&mp->fs,f->inode,&ref);
+    if(!e){ext4_port_changed(&ref,true);e=ext4_fs_put_inode_ref(&ref);}
+    if(e)ext4_trans_abort(mp);else e=ext4_trans_stop(mp);
+    return e?e:io_error;
+}
 /* Growing a file only sets its size: the new blocks are holes, which read as zeroes, so this takes no time however large. */
 static int grow(ext4_file *f,uint64_t size){
     struct ext4_mountpoint *mp=f->mp;if(io_error)return io_error;
@@ -373,11 +425,11 @@ static int grow(ext4_file *f,uint64_t size){
     }
     int e=ext4_trans_start(mp);if(e)return e;
     struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&mp->fs,f->inode,&ref);
-    if(!e){ext4_inode_set_size(ref.inode,size);ref.dirty=true;e=ext4_fs_put_inode_ref(&ref);}
+    if(!e){ext4_inode_set_size(ref.inode,size);ref.dirty=true;ext4_port_changed(&ref,true);e=ext4_fs_put_inode_ref(&ref);}
     if(e)ext4_trans_abort(mp);else e=ext4_trans_stop(mp);
     if(!e)f->fsize=size;return e?e:io_error;
 }
-int oscar_fd_truncate(int fd,uint64_t size){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(size>i.size)return grow(f,size);if(size==i.size)return io_error;e=ext4_ftruncate(f,size);return e?e:io_error;}
+int oscar_fd_truncate(int fd,uint64_t size){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(size>i.size)return grow(f,size);if(size==i.size)return io_error;return shrink(f,size);}
 int oscar_fd_setattr(int fd,uint32_t mode,uint32_t uid,uint32_t gid){ext4_file *f=file_of(fd);if(!f)return EBADF;if(f->mp->fs.read_only)return EROFS;if(io_error)return io_error;int e=ext4_trans_start(f->mp);if(e)return e;struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&f->mp->fs,f->inode,&ref);if(!e){if(mode!=UINT32_MAX)ext4_inode_set_mode(&f->mp->fs.sb,ref.inode,mode);if(uid!=UINT32_MAX)ext4_inode_set_uid(ref.inode,uid);if(gid!=UINT32_MAX)ext4_inode_set_gid(ref.inode,gid);ref.dirty=true;e=ext4_fs_put_inode_ref(&ref);}if(e)ext4_trans_abort(f->mp);else e=ext4_trans_stop(f->mp);return e?e:io_error;}
 int oscar_fd_times(int fd,uint32_t flags,uint64_t atime,uint64_t mtime){ext4_file *f=file_of(fd);if(!f)return EBADF;if(f->mp->fs.read_only)return EROFS;if(io_error)return io_error;int e=ext4_trans_start(f->mp);if(e)return e;struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&f->mp->fs,f->inode,&ref);if(!e){struct ext4_inode *i=ref.inode;
     uint64_t times[2]={atime,mtime};unsigned offsets[2]={offsetof(struct ext4_inode,atime_extra),offsetof(struct ext4_inode,mtime_extra)};

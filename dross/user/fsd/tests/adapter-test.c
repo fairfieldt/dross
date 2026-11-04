@@ -20,6 +20,7 @@ int fsd_blocks(int write,uint64_t at,uint32_t count,void *buf) {
 void fsd_integrity(const char *file,unsigned line){fprintf(stderr,"metadata checksum failed at %s:%u\n",file,line);}
 int fsd_flush(void) {return flush_failed || fsync(disk)?EIO:0;}
 void *fsd_queue_memory(size_t bytes) {return calloc(1,bytes);}
+uint64_t fsd_now_ns(void) {return 1793750000000000000ULL;}
 extern void ext4_dmask_set(uint32_t);
 extern int oscar_error(void);
 extern int oscar_mount(uint32_t,uint64_t,int),oscar_unmount(void),oscar_sync(void);

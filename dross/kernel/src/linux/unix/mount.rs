@@ -197,6 +197,13 @@ impl Mount {
         for t in times{req.extend_from_slice(&t.unwrap_or(0).to_le_bytes());}req.extend_from_slice(path.as_bytes());self.rpc(req).map(|_|())
     }
     pub fn sync(&self) -> Result<(), Errno> { self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ()) }
+    /// Blocks, free blocks, inodes, free inodes, block size.
+    pub fn statfs(&self) -> Result<[u64; 5], Errno> {
+        let reply = self.rpc(18u32.to_le_bytes().to_vec())?;
+        let mut out = [0; 5];
+        for (i, v) in out.iter_mut().enumerate() { *v = reply.bytes.get(8 + i * 8..16 + i * 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or(5)?; }
+        Ok(out)
+    }
 
     /// Everything in the directory at `path` (below the mount root).
     pub fn list(&self, path: &str) -> Result<Vec<Listed>, Errno> {
