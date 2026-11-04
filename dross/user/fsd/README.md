@@ -46,6 +46,23 @@ entries (results/dross/rwfs-20261103/tuning). Its allocation failures return err
 through the adapter. Other library
 metadata and journal allocations use fsd's existing bounded process heap.
 
+## A root on an existing disk
+
+To make `/` a disk that already holds files, from Linux with the partition mounted: extract the root's
+files over it (a rootfs tar, `/bin/busybox` and its links), `mkdir -p dev proc sys tmp run root`, and
+`ln -s / disk` if programs use the older `/disk` paths. Then in `init.conf`, in place of `mount`:
+
+```
+channel disk
+channel rootup
+native usbd @disk=block
+native fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=$boot-epoch
+root rootfs rootup 60000
+```
+
+and start programs by path, as `start /bin/busybox sh /etc/rc`. `linux/mkroot.py` makes a new root image
+instead, which erases what's on the partition.
+
 ## Current operations and limits
 
 Writable mounts support file and directory creation, reads, writes, append,
