@@ -22,7 +22,11 @@ fn find(pid: u32) -> Option<Arc<Process>> {
 }
 fn is_linux(p: &Process) -> bool { p.linux.is_some() }
 /// A program's name for /proc: the last part of what it was started as, as Linux keeps it, 15 bytes.
-fn comm(p: &Process) -> String {
+pub(super) fn comm(p: &Process) -> String {
+    if let Some(name) = p.first_thread().map(|thread| *thread.linux_name.lock()).filter(|name| name[0] != 0) {
+        let length = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        return String::from_utf8_lossy(&name[..length]).into_owned();
+    }
     let line = if is_linux(p) { state(p).cmdline.lock().clone() } else { Vec::new() };
     let first = line.split(|&b| b == 0).next().unwrap_or_default();
     let name = String::from_utf8_lossy(first.rsplit(|&b| b == b'/').next().unwrap_or_default()).into_owned();

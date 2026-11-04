@@ -5,9 +5,10 @@ The supervisor registers one end of a native channel with `UNIX_NET_REGISTER`
 using its System resource. Netd receives the other end as `@service`; it receives
 no System or PCI capability. A new registration replaces only a closed service.
 
-To create a socket, the kernel sends eight bytes `ONET\x01\0\0\0` and transfers
-one new channel endpoint. That endpoint identifies the socket. Requests have no
-client-selected socket ID and cannot name another endpoint's socket.
+To create a socket, the kernel sends eight bytes and transfers one new channel
+endpoint: `ONET\x01\0\0\0` for TCP, `ONET\x02\0\0\0` for UDP. That endpoint
+identifies the socket. Requests have no client-selected socket ID and cannot name
+another endpoint's socket.
 
 One request at a time is outstanding on a socket channel, including across fork
 and dup. A request starts with a little-endian u32 opcode. A reply starts with a
@@ -29,6 +30,11 @@ little endian, port in network order, four IPv4 bytes, eight reserved bytes.
 | 9, local address | Empty | Address |
 | 10, peer address | Empty | Address |
 | 11, take socket error | Empty | Linux errno in the result field, then cleared |
+| 12, UDP send to | Address, then the datagram | Count sent; binds to an available port first if unbound |
+| 13, UDP receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, bytes; the rest of a longer datagram is lost |
+
+A UDP socket uses bind, readiness, local address and socket error as above. Connect
+is kept in the kernel, which sends to that peer and drops what others send.
 
 All request integers are little endian unless stated otherwise. Replies are at
 least eight bytes. Only accept transfers a handle. Receive and send chunks are at

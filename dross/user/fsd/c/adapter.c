@@ -380,9 +380,16 @@ static int detach_orphan(struct ext4_mountpoint *mp,uint32_t inode,uint32_t next
         e=ext4_fs_put_inode_ref(&ref);if(e)return e;current=following;
     }return EIO;
 }
+/* Truncating commits a transaction per CONFIG_MAX_TRUNCATE_SIZE, which for a large file is more than the journal and
+ * the queue hold: room between them, as between requests. */
 static int reap_inode(struct ext4_mountpoint *mp,uint32_t inode) {
     if(pins(inode))return 0;
-    int e=ext4_trunc_inode(mp,inode,0);if(e)return e;
+    struct ext4_inode_ref sized;int e=ext4_fs_get_inode_ref(&mp->fs,inode,&sized);if(e)return e;
+    uint64_t size=ext4_inode_get_size(&mp->fs.sb,sized.inode);ext4_fs_put_inode_ref(&sized);
+    while(size){
+        size-=size<CONFIG_MAX_TRUNCATE_SIZE?size:CONFIG_MAX_TRUNCATE_SIZE;
+        e=ext4_trunc_inode(mp,inode,size);if(!e)e=oscar_maintain();if(e)return e;
+    }
     e=ext4_trans_start(mp);if(e)return e;
     struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&mp->fs,inode,&ref);if(e){ext4_trans_abort(mp);return e;}
     uint32_t next=ext4_inode_get_del_time(ref.inode);
@@ -478,7 +485,12 @@ int oscar_fd_write(int fd,uint64_t off,const void *data,size_t len,size_t *done,
     if(e && *done && !io_error)e=0;
     return e?e:io_error;}
 static int shrink(ext4_file *f,uint64_t size){
-    int e=ext4_ftruncate(f,size);if(e)return e;
+    int e=0;
+    /* As in reap_inode. */
+    for(uint64_t at=f->fsize;at>size;){
+        at-=at-size<CONFIG_MAX_TRUNCATE_SIZE?at-size:CONFIG_MAX_TRUNCATE_SIZE;
+        e=ext4_ftruncate(f,at);if(!e)e=oscar_maintain();if(e)return e;
+    }
     struct ext4_mountpoint *mp=f->mp;e=ext4_trans_start(mp);if(e)return e;
     struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&mp->fs,f->inode,&ref);
     if(!e){ext4_port_changed(&ref,true);e=ext4_fs_put_inode_ref(&ref);}

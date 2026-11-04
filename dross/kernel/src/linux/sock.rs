@@ -5,7 +5,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use super::fs::{File, Kind, POLLERR, POLLHUP, POLLIN, POLLOUT};
@@ -93,6 +93,8 @@ pub struct Endpoint {
     pipe: bool,
     /// A pipe's write end (its peer is the read end; a read end has no peer).
     writer: bool,
+    /// Bytes this end may hold unread before writers wait. Both ends of a pipe share it.
+    capacity: Arc<AtomicUsize>,
     /// `SO_RCVTIMEO` and `SO_SNDTIMEO` in nanoseconds. Zero means wait forever.
     read_timeout: AtomicU64,
     write_timeout: AtomicU64,
@@ -138,7 +140,7 @@ pub(super) fn write_timeval(p: &Process, ptr: u64, len_ptr: u64, ns: u64) -> Res
 }
 
 impl Endpoint {
-    fn new(ty: u32, pipe: bool, writer: bool, charge: crate::account::Charge) -> Endpoint {
+    fn new(ty: u32, pipe: bool, writer: bool, capacity: Arc<AtomicUsize>, charge: crate::account::Charge) -> Endpoint {
         Endpoint {
             ty,
             rx: Arc::new(WaitCell::new(Rx {
@@ -150,6 +152,7 @@ impl Endpoint {
             peer: Mutex::new(Weak::new()),
             pipe,
             writer,
+            capacity,
             read_timeout: AtomicU64::new(0),
             write_timeout: AtomicU64::new(0),
         }
@@ -159,8 +162,8 @@ impl Endpoint {
         let mut charge = crate::account::current()
             .reserve(1024)
             .map_err(|_| ENOMEM)?;
-        let a = Arc::new(Endpoint::new(ty, false, false, charge.split(512)));
-        let b = Arc::new(Endpoint::new(ty, false, false, charge));
+        let a = Arc::new(Endpoint::new(ty, false, false, Arc::new(AtomicUsize::new(RX_LIMIT)), charge.split(512)));
+        let b = Arc::new(Endpoint::new(ty, false, false, Arc::new(AtomicUsize::new(RX_LIMIT)), charge));
         *a.peer.lock() = Arc::downgrade(&b);
         *b.peer.lock() = Arc::downgrade(&a);
         gc::endpoints(&a, &b)?;
@@ -172,8 +175,9 @@ impl Endpoint {
         let mut charge = crate::account::current()
             .reserve(1024)
             .map_err(|_| ENOMEM)?;
-        let r = Arc::new(Endpoint::new(SOCK_STREAM, true, false, charge.split(512)));
-        let w = Arc::new(Endpoint::new(SOCK_STREAM, true, true, charge));
+        let capacity = Arc::new(AtomicUsize::new(RX_LIMIT));
+        let r = Arc::new(Endpoint::new(SOCK_STREAM, true, false, capacity.clone(), charge.split(512)));
+        let w = Arc::new(Endpoint::new(SOCK_STREAM, true, true, capacity, charge));
         *w.peer.lock() = Arc::downgrade(&r);
         gc::endpoints(&r, &w)?;
         Ok((r, w))
@@ -183,7 +187,28 @@ impl Endpoint {
         self.pipe
     }
 
+    pub fn pipe_capacity(&self) -> usize {
+        self.capacity.load(Ordering::Relaxed)
+    }
+
+    /// Sets the capacity as Linux rounds it, a power of two of at least a page, and returns it. A writer already
+    /// waiting goes on waiting for the reader.
+    pub fn set_pipe_capacity(&self, size: u64) -> Result<usize, Errno> {
+        if size > 1 << 31 {
+            return Err(EINVAL);
+        }
+        let size = (size as usize).max(4096).next_power_of_two();
+        if size > RX_LIMIT {
+            return Err(1);
+        }
+        self.capacity.store(size, Ordering::Relaxed);
+        Ok(size)
+    }
+
     pub fn send(&self, data: &[u8], fds: Vec<Arc<File>>, nonblock: bool) -> Result<usize, Errno> {
+        if self.pipe && !self.writer {
+            return Err(EBADF);
+        }
         let _collect = CollectOnReturn;
         // Stream control messages need a byte; otherwise they can never be
         // received and must not retain descriptors indefinitely.
@@ -209,15 +234,17 @@ impl Endpoint {
             fds,
         });
         let n = data.len();
+        let mut limit;
         loop {
             let waiting = {
                 let _graph = gc::mutation();
                 let peer = peer.upgrade().ok_or(EPIPE)?;
+                limit = peer.capacity.load(Ordering::Relaxed);
                 let result = peer.rx.with(|rx| {
                     if rx.closed {
                         return Err(EPIPE);
                     }
-                    if (rx.bytes > 0 && rx.bytes.saturating_add(n) > RX_LIMIT)
+                    if (rx.bytes > 0 && rx.bytes.saturating_add(n) > limit)
                         || rx.packets.len() >= 4096
                     {
                         return Ok(false);
@@ -241,7 +268,7 @@ impl Endpoint {
                 .1
                 .wait(deadline, |rx| {
                     (rx.closed
-                        || ((rx.bytes == 0 || rx.bytes.saturating_add(n) <= RX_LIMIT)
+                        || ((rx.bytes == 0 || rx.bytes.saturating_add(n) <= limit)
                             && rx.packets.len() < 4096))
                         .then_some(())
                 })
@@ -264,6 +291,9 @@ impl Endpoint {
         nonblock: bool,
         _: bool,
     ) -> Result<(Vec<u8>, Vec<Arc<File>>, usize), Errno> {
+        if self.pipe && self.writer {
+            return Err(EBADF);
+        }
         let _collect = CollectOnReturn;
         let peek = flags & MSG_PEEK != 0;
         let stream = self.ty == SOCK_STREAM;

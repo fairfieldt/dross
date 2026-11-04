@@ -98,7 +98,7 @@ At least one Linux or native factory must be supplied. Optional values: `ip` (IP
 `prefix` (0..32), `gateway` (IPv4). The default QEMU configuration is 10.0.2.15/24
 through 10.0.2.2. With an explicit `ip`, no gateway is assumed. Loopback covers
 127.0.0.0/8 and the configured local address. Native clients also have IPv6 TCP,
-IPv4/IPv6 UDP and a separate A/AAAA resolver. The Linux adapter retains IPv4 TCP.
+IPv4/IPv6 UDP and a separate A/AAAA resolver. The Linux adapter has IPv4 TCP and UDP.
 IPv6 supplies `::1`, a derived link-local address, and optional `ip6`, `prefix6`
 and `gateway6` configuration. Ethernet DAD completes before online READY; an
 offline link still permits loopback. Global addresses/routes are static; DHCP
@@ -151,8 +151,8 @@ separate exclusive framebuffer/input handoff before hardware use.
   the RAM filesystem's limits below.
 * vfork/`posix_spawn`: the parent waits while the child shares backing pages, then
   detaches on exec or exit. Address-space mutation and nested fork in that child
-  are rejected. General process-clone sharing flags are unsupported. Fork and exec
-  of a multithreaded process return an error.
+  are rejected. General process-clone sharing flags are unsupported. Fork from a
+  multithreaded process copies only the calling thread, and exec ends the other threads.
 * Bounded RAM filesystem: directories, file creation/writes/truncation, unlink,
   rename, symlinks, working directories, mode/ownership checks and timestamps.
   Eight MiB per file, 24 MiB total live file contents, 4096 namespace entries.
@@ -166,11 +166,13 @@ separate exclusive framebuffer/input handoff before hardware use.
 * Real UID/GID changes and privilege-drop checks replace success stubs for this
   personality. Set-id executable transitions, chroot, full
   Linux filesystem semantics and all BusyBox applet behaviors are not provided.
-* Ordinary signal handlers, masked pending signals, handler return, XSAVE
-  preservation, process groups and terminal signals. Full Linux siginfo/ucontext,
-  alternate signal stacks and general multithreaded signal semantics remain
-  unsupported; unsupported handler flags fail explicitly. Synchronous user faults
-  still end the process.
+* Signal handlers, per-thread masks and pending signals, `tkill`/`tgkill`, alternate
+  stacks, `sigsuspend`, `sigtimedwait`, handler return, XSAVE preservation, process
+  groups and terminal signals. A signal sent to a process goes to its first thread,
+  or another that doesn't block it if the first does. `SA_SIGINFO` handlers get a siginfo and a ucontext that are
+  read-only: changing one doesn't change what the thread resumes with. `alarm` and
+  `ITIMER_REAL` work; `ITIMER_VIRTUAL` and `ITIMER_PROF` return EINVAL. Synchronous
+  user faults still end the process, so a handler for one doesn't run.
 * PTYs: canonical/raw input, erase/kill/EOF, echo and CR/LF output, dimensions,
   controlling terminals, foreground groups, hangup and poll. Full termios timing,
   software flow control and every tty ioctl are not implemented.

@@ -10,7 +10,8 @@ def check(function):
         note = function()
         results.append((function.__name__, "ok", note or ""))
     except BaseException as e:
-        results.append((function.__name__, "FAIL", f"{type(e).__name__}: {e}"))
+        line = traceback.extract_tb(e.__traceback__)[-1].lineno
+        results.append((function.__name__, "FAIL", f"line {line}: {type(e).__name__}: {e}"))
     name, state, note = results[-1]
     print(f"probe {state} {name} {note}", flush=True)
     return function
@@ -187,8 +188,88 @@ def udp_socket():
 
 
 @check
+def udp_details():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
+        b.bind(("127.0.0.1", 0))
+        c.bind(("127.0.0.1", 0))
+        b.settimeout(5)
+        a.settimeout(5)
+        assert b.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_DGRAM
+        # Boundaries are kept, the sender is known, and a reply reaches its port.
+        a.sendto(b"one", b.getsockname())
+        a.sendto(b"second", b.getsockname())
+        data, sender = b.recvfrom(100)
+        assert data == b"one"
+        assert b.recv(100) == b"second"
+        b.sendto(b"back", sender)
+        assert a.recv(100) == b"back"
+        # A connected socket sends to its peer, and hears only that peer.
+        a.connect(b.getsockname())
+        assert a.getpeername() == b.getsockname()
+        a.send(b"connected")
+        assert b.recv(100) == b"connected"
+        c.sendto(b"stranger", a.getsockname())
+        b.sendto(b"peer", a.getsockname())
+        assert a.recv(100) == b"peer"
+        # A short buffer cuts the datagram, and what's cut is gone.
+        a.send(b"0123456789")
+        assert b.recv(4) == b"0123"
+        a.send(b"next")
+        assert b.recv(100) == b"next"
+        # recvmsg and sendmsg.
+        c.sendmsg([b"via", b"msg"], [], 0, b.getsockname())
+        data, _, _, sender = b.recvmsg(100)
+        assert data == b"viamsg" and sender == c.getsockname(), (data, sender)
+        # Nothing waiting, without blocking.
+        b.setblocking(False)
+        try:
+            b.recv(1)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("no EAGAIN")
+        import select
+
+        a.send(b"poll")
+        assert select.select([b], [], [], 5)[0] == [b]
+
+
+@check
 def hostname_lookup():
     assert socket.getaddrinfo("localhost", 80, proto=socket.IPPROTO_TCP)
+
+
+@check
+def dns_over_udp():
+    # A name server here, for musl's resolver to ask through /etc/resolv.conf.
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 53))
+    server.settimeout(10)
+
+    def answer():
+        for _ in range(2):
+            try:
+                query, peer = server.recvfrom(512)
+            except OSError:
+                return
+            at = 12
+            while query[at]:
+                at += query[at] + 1
+            question = query[12:at + 5]
+            kind = query[at + 2]
+            record = b""
+            if kind == 1:
+                record = b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04" + bytes([127, 0, 0, 9])
+            server.sendto(query[:2] + b"\x81\x80\0\x01\0" + (b"\x01" if record else b"\0") + b"\0\0\0\0" + question + record, peer)
+
+    thread = threading.Thread(target=answer)
+    thread.start()
+    try:
+        found = socket.getaddrinfo("trashcan.example.test", 80, socket.AF_INET, socket.SOCK_STREAM)
+        assert found[0][4][0] == "127.0.0.9", found
+    finally:
+        thread.join()
+        server.close()
 
 
 @check
@@ -216,6 +297,43 @@ def files_and_directories():
         os.rename(path, path + "2")
         assert open(path + "2").read() == "text"
         assert os.listdir(d) == ["f2"]
+
+
+@check
+def files_after_killing_a_process_using_them():
+    # A process killed while the disk answers it must not leave its answer for the next request.
+    with tempfile.TemporaryDirectory(dir="/root") as d:
+        small, large = os.path.join(d, "small"), os.path.join(d, "large")
+        open(small, "w").write("x")
+        open(large, "w").write("x" * 2)
+        for round in range(200):
+            pid = os.fork()
+            if pid == 0:
+                while True:
+                    os.stat(small)
+            time.sleep(0.001 * (round % 5))
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            for _ in range(2):
+                assert os.stat(small).st_size == 1 and os.stat(large).st_size == 2, f"round {round}"
+
+
+@check
+def removing_and_shrinking_a_large_sparse_file():
+    # Each takes more transactions than the journal holds, and if that fails no file can be used until a reboot.
+    with tempfile.TemporaryDirectory(dir="/root") as d:
+        path = os.path.join(d, "large")
+        for shrink in [False, True]:
+            with open(path, "wb") as f:
+                f.seek(1 << 31)
+                f.write(b"tail")
+            if shrink:
+                os.truncate(path, 4096)
+                assert os.stat(path).st_size == 4096
+            os.unlink(path)
+        with open(path, "w") as f:
+            f.write("after")
+        assert open(path).read() == "after"
 
 
 @check

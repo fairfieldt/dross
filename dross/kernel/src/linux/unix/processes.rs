@@ -86,6 +86,7 @@ fn fork(p: &Arc<Process>, f: &Frame, stack: u64, shared: bool) -> R {
     ).map_err(|_| ENOMEM)?;
     sched::copy_fpu_to(&thread);
     thread.linux_signals.lock().fork_from(&sched::current().linux_signals.lock());
+    *thread.linux_name.lock() = *sched::current().linux_name.lock();
     state(p).children.update(|v| v.push(child.clone()));
     track(p);
     track(&child);
@@ -115,8 +116,7 @@ fn string_array(p: &Process, ptr: u64) -> Result<Vec<u8>, Errno> {
         if at == 0 {
             return Ok(out);
         }
-        let s = read_cstr(p, at, 128 * 1024 - out.len())?;
-        out.extend_from_slice(s.as_bytes());
+        out.extend_from_slice(&read_cbytes(p, at, 128 * 1024 - out.len())?);
         out.push(0);
         if out.len() >= 128 * 1024 {
             return Err(7);
@@ -206,6 +206,7 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
         }
     }
     sched::current().linux_signals.lock().exec();
+    *sched::current().linux_name.lock() = [0; 16];
     *state(p).cmdline.lock() = argv;
     *state(p).exe.lock() = vfs::lookup(&path, true).map_or(path, |(resolved, _)| resolved);
     sched::set_fs_base(0);
@@ -353,17 +354,44 @@ fn wait_for(p: &Arc<Process>, wanted: i32, options: u64, peek: bool) -> Result<O
         sched::sleep_ns(1_000_000).map_err(|_| EINTR)?;
     }
 }
+const PR_SET_NAME: u64 = 15;
+const PR_GET_NAME: u64 = 16;
 pub fn dispatch(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> Option<R> {
     if n == 56 && a[0] & 0x10000 != 0 {
         return None;
     }
-    if !matches!(n, 56..=59 | 61 | 62 | 109..=112 | 121 | 124 | 200 | 234 | 247) {
+    if n == 157 && !matches!(a[0], PR_SET_NAME | PR_GET_NAME) {
+        return None;
+    }
+    if !matches!(n, 56..=59 | 61 | 62 | 109..=112 | 121 | 124 | 157 | 200 | 234 | 247) {
         return None;
     }
     Some(inner(p, f, n, a))
 }
 fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
     match n {
+        157 if a[0] == PR_SET_NAME => {
+            // A longer name is cut to fit, so it needn't end within this.
+            let mut name = [0; 16];
+            for (at, byte) in name[..15].iter_mut().enumerate() {
+                *byte = read_user(p, a[1] + at as u64, 1)?[0];
+                if *byte == 0 {
+                    break;
+                }
+            }
+            *sched::current().linux_name.lock() = name;
+            Ok(0)
+        }
+        157 => {
+            let mut name = *sched::current().linux_name.lock();
+            if name[0] == 0 {
+                let program = procfs::comm(p);
+                let length = program.len().min(15);
+                name[..length].copy_from_slice(&program.as_bytes()[..length]);
+            }
+            write_user(p, a[1], &name)?;
+            Ok(0)
+        }
         57 => fork(p, f, 0, false),
         58 => fork(p, f, 0, true),
         56 if a[0] & 0x10000 == 0 => {

@@ -152,7 +152,8 @@ pub enum Kind {
     Stream(Arc<Endpoint>),
     Socket(Mutex<sock::State>),
     Listener(Arc<Listener>),
-    EventFd(WaitCell<u64>),
+    /// The counter, and whether a read takes one at a time (`EFD_SEMAPHORE`).
+    EventFd(WaitCell<u64>, bool),
     Notify(Arc<Notification>),
     /// Reading /dev/kmsg: the kernel log from the oldest record kept, one record per read.
     Kmsg(Mutex<u64>),
@@ -164,6 +165,9 @@ struct PositionGuard<'a>(&'a WaitCell<bool>);
 impl Drop for PositionGuard<'_> {
     fn drop(&mut self) { self.0.update(|busy| *busy = false); }
 }
+
+/// The most an eventfd's counter holds.
+const EVENTFD_MAX: u64 = u64::MAX - 1;
 
 pub struct File {
     pub kind: Kind,
@@ -353,7 +357,7 @@ impl File {
             Kind::Channel(stream) => stream.poll(events),
             Kind::Stream(e) => e.poll(me, events),
             Kind::Listener(l) => l.poll(me),
-            Kind::EventFd(c) => c.poll(me, |v| if *v > 0 { POLLIN } else { 0 } | POLLOUT) & (events | POLLERR | POLLHUP),
+            Kind::EventFd(c, _) => c.poll(me, |v| if *v > 0 { POLLIN } else { 0 } | if *v < EVENTFD_MAX { POLLOUT } else { 0 }) & (events | POLLERR | POLLHUP),
             Kind::Notify(n) => n.poll(me),
             Kind::Socket(_) => POLLOUT & events,
             _ => (POLLIN | POLLOUT) & events,
@@ -366,7 +370,7 @@ impl File {
             Kind::Pty(end) => end.unpoll(me),
             Kind::Stream(e) => e.unpoll(me),
             Kind::Listener(l) => l.unpoll(me),
-            Kind::EventFd(c) => c.unregister(me),
+            Kind::EventFd(c, _) => c.unregister(me),
             Kind::Notify(n) => n.unpoll(me),
             _ => {}
         }
@@ -431,14 +435,18 @@ impl File {
             }
             Kind::Dir(_) => Err(EISDIR),
             Kind::Stream(e) => e.recv(buf_len, 0, self.nonblocking(), false).map(|(d, _, _)| d),
-            Kind::EventFd(c) => {
+            Kind::EventFd(c, semaphore) => {
                 if buf_len < 8 {
                     return Err(EINVAL);
                 }
                 let nb = self.nonblocking();
-                let v = c.wait(if nb { 0 } else { u64::MAX }, |v| if *v > 0 { Some(core::mem::take(v)) } else { None });
+                let v = c.wait(if nb { 0 } else { u64::MAX }, |v| if *v > 0 { Some(if *semaphore { *v -= 1; 1 } else { core::mem::take(v) }) } else { None });
                 match v {
-                    Ok(v) => Ok(v.to_le_bytes().to_vec()),
+                    Ok(v) => {
+                        // A writer may be waiting for room.
+                        c.update(|_| ());
+                        Ok(v.to_le_bytes().to_vec())
+                    }
                     Err(WaitError::TimedOut) => Err(EAGAIN),
                     Err(e) => Err(wait_errno(e)),
                 }
@@ -492,6 +500,13 @@ impl File {
             }
             Kind::Memfd(m) => {
                 if self.memory_rights.is_some_and(|r| r & dross_abi::rights::WRITE == 0) { return Err(EBADF); }
+                // As large as this write needs, unless it's a native object, which has a fixed size.
+                if self.memory_rights.is_none() {
+                    let end = at.unwrap_or(*self.pos.lock()).checked_add(data.len() as u64).ok_or(EINVAL)?;
+                    if end > m.lock().as_ref().map_or(0, |m| m.size()) {
+                        grow_memfd(m, end.max(1 << 16).next_power_of_two())?;
+                    }
+                }
                 let m = m.lock().clone().ok_or(EINVAL)?;
                 if !m.writable() { return Err(EACCES); }
                 let mut pos = self.pos.lock();
@@ -507,13 +522,23 @@ impl File {
                 Ok(data.len())
             }
             Kind::Stream(e) => e.send(data, Vec::new(), self.nonblocking()),
-            Kind::EventFd(c) => {
+            Kind::EventFd(c, _) => {
                 if data.len() < 8 {
                     return Err(EINVAL);
                 }
                 let v = u64::from_le_bytes(data[..8].try_into().unwrap());
-                c.update(|x| *x = x.saturating_add(v));
-                Ok(8)
+                if v > EVENTFD_MAX {
+                    return Err(EINVAL);
+                }
+                let room = |x: &mut u64| (*x <= EVENTFD_MAX - v).then(|| *x += v);
+                match c.wait(if self.nonblocking() { 0 } else { u64::MAX }, room) {
+                    Ok(()) => {
+                        c.update(|_| ());
+                        Ok(8)
+                    }
+                    Err(WaitError::TimedOut) => Err(EAGAIN),
+                    Err(e) => Err(wait_errno(e)),
+                }
             }
             Kind::Notify(n) => {
                 n.signal(1);
@@ -758,6 +783,23 @@ pub(super) fn open_path(path: &str, flags: u32) -> Result<Arc<File>, Errno> {
     Ok(File::new(kind, flags & !O_CLOEXEC))
 }
 
+/// Replaces a memfd's memory with `size` bytes holding the same contents, if it is smaller. Zeroing gigabytes takes a
+/// while: outside the lock, and with interrupts. A size set meanwhile by another thread wins if it is at least this large.
+fn grow_memfd(m: &Mutex<Option<Arc<Memory>>>, size: u64) -> Result<(), Errno> {
+    if size <= m.lock().as_ref().map_or(0, |m| m.size()) {
+        return Ok(());
+    }
+    let new = Arc::new(Memory::anonymous_preemptible(size.max(4096), false, false, crate::account::current()).map_err(|_| ENOMEM)?);
+    let mut g = m.lock();
+    if g.as_ref().map_or(0, |m| m.size()) < size {
+        if let Some(old) = g.as_ref() {
+            new.copy_from(0, old, 0, old.size()).map_err(|_| EINVAL)?;
+        }
+        *g = Some(new);
+    }
+    Ok(())
+}
+
 fn path_at(p: &Process, dirfd: i32, ptr: u64) -> Result<String, Errno> {
     let path = read_cstr(p, ptr, 4096)?;
     if path.starts_with('/') || dirfd == AT_FDCWD {
@@ -947,6 +989,7 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 Kind::Data(d) => d.len() as i64,
                 Kind::Memfd(_) => f.size.load(Ordering::Relaxed) as i64,
                 Kind::Dir(_) => 0,
+                Kind::Null | Kind::Zero => return Ok(0),
                 _ => return Err(ESPIPE),
             };
             let mut pos = f.pos.lock();
@@ -1020,6 +1063,11 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     Ok(0)
                 }
                 3 => Ok(f.flags.load(Ordering::Relaxed) as u64),
+                1031 | 1032 => {
+                    let Kind::Stream(pipe) = &f.kind else { return Err(EBADF) };
+                    if !pipe.is_pipe() { return Err(EBADF); }
+                    if a[1] == 1031 { pipe.set_pipe_capacity(a[2]).map(|size| size as u64) } else { Ok(pipe.pipe_capacity() as u64) }
+                }
                 #[cfg(feature = "unix")]
                 5 | 6 | 7 | 36 | 37 | 38 => super::unix::locks::fcntl(p, &f, a[1], a[2]),
                 4 => {
@@ -1038,19 +1086,7 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             let size = a[1];
             if size > i64::MAX as u64 { return Err(EINVAL); }
             let rounded = size.checked_add(4095).ok_or(EINVAL)? & !4095;
-            // Zeroing gigabytes takes a while: outside the lock, and with interrupts. A size set meanwhile by another
-            // thread wins if it is at least this large.
-            let cur = m.lock().as_ref().map_or(0, |m| m.size());
-            if rounded > cur {
-                let new = Arc::new(Memory::anonymous_preemptible(rounded.max(4096), false, false, crate::account::current()).map_err(|_| ENOMEM)?);
-                let mut g = m.lock();
-                if g.as_ref().map_or(0, |m| m.size()) < rounded {
-                    if let Some(old) = g.as_ref() {
-                        new.copy_from(0, old, 0, old.size()).map_err(|_| EINVAL)?;
-                    }
-                    *g = Some(new);
-                }
-            }
+            grow_memfd(m, rounded)?;
             f.size.store(size, Ordering::Relaxed);
             Ok(0)
         }
@@ -1078,7 +1114,7 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         // eventfd, eventfd2
         284 | 290 => {
             let flags = if n == 290 { a[1] as u32 } else { 0 };
-            files.insert(File::new(Kind::EventFd(WaitCell::new(a[0])), flags & O_NONBLOCK), flags & O_CLOEXEC != 0)
+            files.insert(File::new(Kind::EventFd(WaitCell::new(a[0]), flags & 1 != 0), flags & O_NONBLOCK), flags & O_CLOEXEC != 0)
         }
         319 => {
             let flags = a[1] as u32;

@@ -7,7 +7,7 @@ engine; Oscar defines service access, object lifetimes and resource policy.
 
 The service provides IPv4 and IPv6 TCP and UDP, plus a separate DNS forwarding
 resolver for A and AAAA records. Administration remains a separate future
-interface. The Linux/POSIX adapter retains its IPv4 TCP contract and translates
+interface. The Linux/POSIX adapter has IPv4 TCP and UDP, and translates
 descriptor, address and error conventions at the compatibility boundary.
 
 ## Objects and authority

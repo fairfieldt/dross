@@ -18,6 +18,9 @@ pub enum Phase {
     New,
     Stream,
     Listen,
+    /// UDP, which has no port until it is bound or sends.
+    DatagramNew,
+    Datagram,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {

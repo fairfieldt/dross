@@ -75,6 +75,17 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"seed")){unsigned char b[8192];size_t n;for(int i=0;i<300;i++){char path[64];snprintf(path,sizeof path,"/many/file-%d",i);ok(oscar_read(path,0,b,sizeof b,&n));assert(n==12 && !memcmp(b,"seed fixture",12));}for(int i=0;i<20;i++){ok(oscar_read("/extents",(uint64_t)i*8192,b,4096,&n));assert(n==4096);for(size_t j=0;j<n;j++)assert(b[j]==0);}assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("stored metadata checksum seed: read-only ok");return 0;}
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}
     if(!strcmp(argv[2],"sparse")){sparse_model(strtoul(argv[3],0,10));ok(oscar_unmount());return 0;}
+    /* A file far larger than the journal: removing or shrinking it takes more transactions than one request can commit in a row. */
+    if(!strcmp(argv[2],"huge")){
+        size_t n;for(int round=0;round<2;round++){
+            ok(oscar_create("/huge",0100644,0,0));ok(oscar_truncate("/huge",8ULL<<30));ok(oscar_write("/huge",8ULL<<30,"tail",4,&n));
+            if(round)ok(oscar_truncate("/huge",4096));
+            ok(oscar_remove("/huge",0));
+        }
+        ok(oscar_create("/after",0100644,0,0));ok(oscar_write("/after",0,"after",5,&n));
+        char data[5];ok(oscar_read("/after",0,data,5,&n));assert(n==5 && !memcmp(data,"after",5));
+        ok(oscar_unmount());puts("huge: ok");return 0;
+    }
     if(!strcmp(argv[2],"verify-crash")){struct oscar_stat info;assert(oscar_stat("/gone",&info)==ENOENT);ok(oscar_sync());_exit(77);}
     if(!strcmp(argv[2],"reap-crash") || !strcmp(argv[2],"reap-cut")){
         ok(oscar_create("/gone",0100600,0,0));int fd;ok(oscar_open("/gone",O_RDWR,&fd));size_t n;ok(oscar_write("/gone",0,"orphan",6,&n));ok(oscar_remove("/gone",0));if(argc>3)stop_after=strtol(argv[3],0,10);ok(oscar_close(fd));ok(oscar_sync());_exit(77);

@@ -152,7 +152,7 @@ The interface lives in the kernel for now (`kernel/src/linux/`):
 
 Not there: fork and exec, signal delivery (handlers are accepted; an abort ends the process), epoll, file
 writes, and networking: ethd's and tbd's TAP interfaces need a network stack inside dross, so ethd can't run its
-`run` mode and tbd runs streams only (`--net none`). (The `unix` kernel feature adds these, with a userspace
+`run` mode and tbd runs streams only (`--net none`). (The `unix` kernel feature adds these except epoll, with a userspace
 TCP/IP stack behind sockets: `unix/README.md`.)
 
 ```bash

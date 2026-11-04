@@ -71,6 +71,9 @@ pub struct Thread {
     /// Linux signal state: its mask, pending set and alternate stack.
     #[cfg(feature = "unix")]
     pub linux_signals: Mutex<crate::linux::unix::ThreadSignals>,
+    /// The name set with `prctl`, NUL-terminated. Empty means the program's.
+    #[cfg(feature = "unix")]
+    pub linux_name: Mutex<[u8; 16]>,
     /// None for the idle threads.
     pub process: Option<Arc<Process>>,
     pub cpu: u32,
@@ -252,6 +255,8 @@ pub fn init_cpu() {
         clear_tid: AtomicU64::new(0),
         #[cfg(feature = "unix")]
         linux_signals: Mutex::new(crate::linux::unix::ThreadSignals::new(0)),
+        #[cfg(feature = "unix")]
+        linux_name: Mutex::new([0; 16]),
         process: None,
         cpu: pc.index,
         kstack: AtomicU64::new(0),
@@ -367,6 +372,8 @@ fn spawn_with_stack(process: Arc<Process>, cpu_index: u32, mut regs: [u64; 22], 
         clear_tid: AtomicU64::new(0),
         #[cfg(feature = "unix")]
         linux_signals: Mutex::new(crate::linux::unix::ThreadSignals::new(if try_current_process().is_some() { current().linux_signals.lock().mask } else { 0 })),
+        #[cfg(feature = "unix")]
+        linux_name: Mutex::new(if try_current_process().is_some() { *current().linux_name.lock() } else { [0; 16] }),
         process: Some(process.clone()),
         cpu: cpu_index,
         kstack: AtomicU64::new(kstack),

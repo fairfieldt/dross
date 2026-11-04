@@ -152,9 +152,9 @@ fn main() -> Status {
     };
 
     let tables = Tables { pml4: Tables::table() };
-    // Direct map with 2 MiB pages, shared by the identity half (PML4 slot 0) and the direct map (slot 256).
+    // Direct map with 2 MiB pages, from PML4 slot 256, one slot per 512 GiB. The identity half (slot 0) shares its first.
     for addr in (0..phys_limit).step_by(1 << 21) {
-        let pdpt = Tables::next(tables.pml4, (DIRECT_MAP >> 39) & 511);
+        let pdpt = Tables::next(tables.pml4, ((DIRECT_MAP + addr) >> 39) & 511);
         let pd = Tables::next(pdpt, (addr >> 30) & 511);
         // SAFETY: as in `Tables::next`.
         unsafe { *Tables::entry(pd, (addr >> 21) & 511) = addr | PRESENT | WRITABLE | HUGE };

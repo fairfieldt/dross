@@ -10,6 +10,9 @@ pub fn absolute(p: &Process, path: &str) -> String {
 }
 fn at(p: &Process, fd: i32, ptr: u64) -> Result<String, Errno> {
     let path = read_cstr(p, ptr, 4096)?;
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
     if path.starts_with('/') {
         return Ok(path);
     }
@@ -49,6 +52,8 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
             }
             (path, node)
         }
+        // A name ending in a slash names a directory, which this doesn't make.
+        Err(ENOENT) if flags & 0x40 != 0 && path.ends_with('/') => return Err(EISDIR),
         Err(ENOENT) if flags & 0x40 != 0 => {
             let node = vfs::create(
                 p,
@@ -199,6 +204,10 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
             break;
         }
         let mut entry = alloc::vec![0; len];
+        // A file made here has no number until the disk is asked.
+        if node.inode() == 0 {
+            let _ = node.refresh();
+        }
         entry[..8].copy_from_slice(&node.inode().to_le_bytes());
         entry[8..16].copy_from_slice(&(*offset + 1).to_le_bytes());
         entry[16..18].copy_from_slice(&(len as u16).to_le_bytes());
@@ -342,7 +351,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     match n {
         86 | 265 => {
             if n==265 && a[4]&!0x400!=0{return Err(EINVAL)}
-            let(old,new)=if n==86{(absolute(p,&read_cstr(p,a[0],4096)?),absolute(p,&read_cstr(p,a[1],4096)?))}else{(at(p,a[0]as i32,a[1])?,at(p,a[2]as i32,a[3])?)};
+            let(old,new)=if n==86{(at(p, -100, a[0])?,at(p, -100, a[1])?)}else{(at(p,a[0]as i32,a[1])?,at(p,a[2]as i32,a[3])?)};
             vfs::link(p,&old,&new,n==265 && a[4]&0x400!=0)
         }
         2 | 85 | 257 => {
@@ -350,7 +359,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 (at(p, a[0] as i32, a[1])?, a[2] as u32, a[3] as u32)
             } else {
                 (
-                    absolute(p, &read_cstr(p, a[0], 4096)?),
+                    at(p, -100, a[0])?,
                     if n == 85 { 0x241 } else { a[1] as u32 },
                     a[if n == 85 { 1 } else { 2 }] as u32,
                 )
@@ -372,7 +381,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 )
             } else {
                 (
-                    absolute(p, &read_cstr(p, a[0], 4096)?),
+                    at(p, -100, a[0])?,
                     if n == 6 { 0x100 } else { 0 },
                     a[1],
                 )
@@ -384,7 +393,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         }
         21 | 269 | 439 => {
             let path = if n == 21 {
-                absolute(p, &read_cstr(p, a[0], 4096)?)
+                at(p, -100, a[0])?
             } else {
                 at(p, a[0] as i32, a[1])?
             };
@@ -410,7 +419,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         }
         80 | 81 => {
             let path = if n == 80 {
-                absolute(p, &read_cstr(p, a[0], 4096)?)
+                at(p, -100, a[0])?
             } else {
                 let file = files.get(a[0] as i32)?;
                 let Kind::Dir(dir) = &file.kind else {
@@ -428,7 +437,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         }
         83 | 258 => {
             let path = if n == 83 {
-                absolute(p, &read_cstr(p, a[0], 4096)?)
+                at(p, -100, a[0])?
             } else {
                 at(p, a[0] as i32, a[1])?
             };
@@ -445,7 +454,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             let path = if n == 263 {
                 at(p, a[0] as i32, a[1])?
             } else {
-                absolute(p, &read_cstr(p, a[0], 4096)?)
+                at(p, -100, a[0])?
             };
             vfs::remove(p, &path, n == 84 || n == 263 && a[2] & 0x200 != 0)
         }
@@ -455,8 +464,8 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             }
             let (old, new) = if n == 82 {
                 (
-                    absolute(p, &read_cstr(p, a[0], 4096)?),
-                    absolute(p, &read_cstr(p, a[1], 4096)?),
+                    at(p, -100, a[0])?,
+                    at(p, -100, a[1])?,
                 )
             } else {
                 (at(p, a[0] as i32, a[1])?, at(p, a[2] as i32, a[3])?)
@@ -466,7 +475,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         88 | 266 => {
             let target = read_cstr(p, a[0], 4096)?;
             let path = if n == 88 {
-                absolute(p, &read_cstr(p, a[1], 4096)?)
+                at(p, -100, a[1])?
             } else {
                 at(p, a[1] as i32, a[2])?
             };
@@ -474,7 +483,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         }
         89 | 267 => {
             let path = if n == 89 {
-                absolute(p, &read_cstr(p, a[0], 4096)?)
+                at(p, -100, a[0])?
             } else {
                 at(p, a[0] as i32, a[1])?
             };
@@ -508,7 +517,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 let path = if n == 268 {
                     at(p, a[0] as i32, a[1])?
                 } else {
-                    absolute(p, &read_cstr(p, a[0], 4096)?)
+                    at(p, -100, a[0])?
                 };
                 vfs::lookup_as(p, &path, true)?.1
             };
@@ -522,7 +531,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 let path = if n == 260 {
                     at(p, a[0] as i32, a[1])?
                 } else {
-                    absolute(p, &read_cstr(p, a[0], 4096)?)
+                    at(p, -100, a[0])?
                 };
                 vfs::lookup_as(p, &path, n != 94)?.1
             };
@@ -534,7 +543,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             )
         }
         137 | 138 => {
-            let node = if n == 137 { vfs::lookup_as(p, &absolute(p, &read_cstr(p, a[0], 4096)?), true)?.1 } else { node_of(p, a[0] as i32)? };
+            let node = if n == 137 { vfs::lookup_as(p, &at(p, -100, a[0])?, true)?.1 } else { node_of(p, a[0] as i32)? };
             write_user(p, a[1], &vfs::statfs(&node)?).map(|_| 0)
         }
         95 => Ok(state(p).mask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as u64),
@@ -546,7 +555,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     Err(_) => return fs::syscall(p, n, a),
                 }
             } else {
-                vfs::lookup_as(p, &absolute(p, &read_cstr(p, a[0], 4096)?), true)?.1
+                vfs::lookup_as(p, &at(p, -100, a[0])?, true)?.1
             };
             vfs::check(p, &node, 2)?;
             vfs::resize(&node, usize::try_from(a[1]).map_err(|_| EINVAL)?).map(|_| 0)
@@ -556,7 +565,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 node_of(p, a[0] as i32)?
             } else {
                 let path = if n == 235 {
-                    absolute(p, &read_cstr(p, a[0], 4096)?)
+                    at(p, -100, a[0])?
                 } else {
                     at(p, a[0] as i32, a[1])?
                 };

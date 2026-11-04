@@ -5,13 +5,16 @@
 # monitor). Exits 0 when init reports that every check passed and the IOMMU stopped the edu driver's deliberate
 # DMA to an unmapped address.
 # NETBOOT=1 boots the network-boot loader (kernel and modules built in) from an otherwise empty volume.
+# ACCEL=kvm for a host that can.
 #   SMP=24 MEM=8G ./run-qemu.sh [extra qemu args]
 set -eu
 cd "$(dirname "$0")"
 SMP=${SMP:-24}
 MEM=${MEM:-8G}
 TIMEOUT=${TIMEOUT:-120}
-INIT_CONF=${INIT_CONF:-linux/qemu-init.conf} ./build.sh >&2
+# BUILD_ONLY=1 stops after building; PREBUILT=1 boots what is already in target/esp.
+[ -n "${PREBUILT:-}" ] || INIT_CONF=${INIT_CONF:-linux/qemu-init.conf} ./build.sh >&2
+[ -z "${BUILD_ONLY:-}" ] || exit 0
 esp=target/esp
 if [ -n "${NETBOOT:-}" ]; then
     esp=target/netboot/esp
@@ -24,6 +27,7 @@ fw=""
 for d in /opt/homebrew/share/qemu /usr/local/share/qemu /usr/share/qemu /usr/share/OVMF; do
     [ -f "$d/edk2-x86_64-code.fd" ] && fw="$d/edk2-x86_64-code.fd" && vars="$d/edk2-i386-vars.fd" && break
     [ -f "$d/OVMF_CODE.fd" ] && fw="$d/OVMF_CODE.fd" && vars="$d/OVMF_VARS.fd" && break
+    [ -f "$d/OVMF_CODE_4M.fd" ] && fw="$d/OVMF_CODE_4M.fd" && vars="$d/OVMF_VARS_4M.fd" && break
 done
 [ -n "$fw" ] || { echo "no OVMF firmware found" >&2; exit 1; }
 cp "$vars" target/ovmf-vars.fd
@@ -57,7 +61,7 @@ set +e
 injector=$!
 set -o pipefail
 python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 \
-    -machine q35,i8042=off -accel tcg,thread=multi \
+    -machine q35,i8042=off -accel "${ACCEL:-tcg,thread=multi}" \
     -cpu IvyBridge,+x2apic \
     -smp "$SMP",sockets=1,threads=$threads -m "$MEM" \
     -device intel-iommu,intremap=off \

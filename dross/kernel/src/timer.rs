@@ -29,7 +29,9 @@ impl Timer {
         let mut state = self.state.lock();
         let generation = state.generation.checked_add(1).ok_or(Error::NoResources)?;
         let deadline = if deadline_ns == FOREVER { FOREVER } else { time::tsc_at_ns(deadline_ns) };
-        let expired = deadline != FOREVER && deadline <= cpu::rdtsc();
+        // With something to run, even a deadline already past goes through the interrupt: arming can happen inside
+        // what runs, and running it from here would recurse.
+        let expired = deadline != FOREVER && deadline <= cpu::rdtsc() && self.expired.lock().is_none();
         state.generation = generation;
         state.deadline = deadline;
         state.armed = deadline != FOREVER && !expired;

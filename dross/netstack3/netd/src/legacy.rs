@@ -6,7 +6,7 @@ use dross_rt::{
     owned::{Channel, Message},
     sys,
 };
-use oscar_netstack3_engine::{Endpoint, Error as NetError, Shutdown};
+use oscar_netstack3_engine::{Endpoint, Error as NetError, Family, IpEndpoint, Shutdown};
 const MAX_IO: usize = 60 * 1024;
 pub fn errno(error: NetError) -> i64 {
     match error {
@@ -49,7 +49,12 @@ fn output(value: u64, body: &[u8]) -> Result<Message, Error> {
     Ok(m)
 }
 pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
-    if m.bytes() != b"ONET\x01\0\0\0" || m.handle_count() != 1 {
+    let datagram = match m.bytes() {
+        b"ONET\x01\0\0\0" => false,
+        b"ONET\x02\0\0\0" => true,
+        _ => return Ok(()),
+    };
+    if m.handle_count() != 1 {
         return Ok(());
     }
     let endpoint = m.take_handle(0).ok_or(Error::BadHandle)?;
@@ -67,6 +72,8 @@ pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
     };
     let socket = if d.connections.len() + usize::from(d.processing) >= MAX_CONNECTIONS {
         Err(NetError::NoResources)
+    } else if datagram {
+        d.engine.create_udp(Family::Ipv4)
     } else {
         d.engine.create()
     };
@@ -84,7 +91,7 @@ pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
     if d.admit(Connection::new(
         endpoint,
         socket,
-        Role::Legacy(Phase::New),
+        Role::Legacy(if datagram { Phase::DatagramNew } else { Phase::New }),
         wait,
     ))
     .is_err()
@@ -115,6 +122,42 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 if !arg.is_empty() {
                     return Err(NetError::Invalid);
                 }
+            }
+            1 if matches!(c.role, Role::Legacy(Phase::DatagramNew)) => {
+                d.engine.udp_bind(c.socket, IpEndpoint::V4(endpoint(arg)?))?;
+                c.role = Role::Legacy(Phase::Datagram);
+            }
+            // send to: an address, then the datagram. The first send gives an unbound socket a port.
+            12 => {
+                if arg.len() < 16 || !matches!(c.role, Role::Legacy(Phase::DatagramNew | Phase::Datagram)) {
+                    return Err(NetError::Invalid);
+                }
+                let destination = endpoint(&arg[..16])?;
+                if matches!(c.role, Role::Legacy(Phase::DatagramNew)) {
+                    d.engine.udp_bind(c.socket, IpEndpoint::V4(Endpoint { address: [0; 4], port: 0 }))?;
+                    c.role = Role::Legacy(Phase::Datagram);
+                }
+                let bytes = &arg[16..];
+                let count = d.engine.send_to(c.socket, bytes, Some(IpEndpoint::V4(destination)))?;
+                scalar.bytes_mut()[..8].copy_from_slice(&(count as i64).to_le_bytes());
+            }
+            // receive from: the count, the sender's address, then the datagram, cut to the maximum.
+            13 => {
+                if arg.len() != 8 {
+                    return Err(NetError::Invalid);
+                }
+                if !matches!(c.role, Role::Legacy(Phase::Datagram)) {
+                    return Err(NetError::WouldBlock);
+                }
+                let max = (u32::from_le_bytes(arg[..4].try_into().unwrap()) as usize).min(MAX_IO);
+                let peek = u32::from_le_bytes(arg[4..].try_into().unwrap()) != 0;
+                let mut response = message_with_space(24 + max).map_err(|_| NetError::NoResources)?;
+                let read = d.engine.recv_from(c.socket, &mut response.bytes_mut()[24..], peek)?;
+                let IpEndpoint::V4(sender) = read.sender else { return Err(NetError::Unsupported) };
+                response.truncate_bytes(24 + read.copied);
+                response.bytes_mut()[..8].copy_from_slice(&(read.copied as i64).to_le_bytes());
+                response.bytes_mut()[8..24].copy_from_slice(&sockaddr(sender));
+                return Ok(Some(response));
             }
             1 => {
                 let ep = endpoint(arg)?;
@@ -227,7 +270,7 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 }
                 c.refresh(&mut d.engine);
                 let flags = match c.role {
-                    Role::Legacy(Phase::New) => 4,
+                    Role::Legacy(Phase::New | Phase::DatagramNew) => 4,
                     Role::Legacy(Phase::Listen) => {
                         if c.snapshot.signals & 8 != 0 {
                             1
@@ -260,7 +303,9 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 if !arg.is_empty() {
                     return Err(NetError::Invalid);
                 }
-                let ep = if op == 9 {
+                let ep = if op == 9 && matches!(c.role, Role::Legacy(Phase::DatagramNew)) {
+                    Endpoint { address: [0; 4], port: 0 }
+                } else if op == 9 {
                     d.engine.local_addr(c.socket)?
                 } else {
                     d.engine.peer_addr(c.socket)?

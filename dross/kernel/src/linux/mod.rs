@@ -126,6 +126,11 @@ pub fn write_u32(p: &Process, ptr: u64, v: u32) -> Result<(), Errno> {
 
 /// A NUL-terminated string from user memory (read page by page, so it may end near the end of a mapping).
 pub fn read_cstr(p: &Process, ptr: u64, max: usize) -> Result<String, Errno> {
+    String::from_utf8(read_cbytes(p, ptr, max)?).map_err(|_| EINVAL)
+}
+
+/// A NUL-terminated string as the bytes it is, for what Linux doesn't require to be text, such as `argv` and `envp`.
+pub fn read_cbytes(p: &Process, ptr: u64, max: usize) -> Result<Vec<u8>, Errno> {
     let mut out = Vec::new();
     let mut at = ptr;
     while out.len() < max {
@@ -133,7 +138,7 @@ pub fn read_cstr(p: &Process, ptr: u64, max: usize) -> Result<String, Errno> {
         let chunk = read_user(p, at, n)?;
         if let Some(z) = chunk.iter().position(|&b| b == 0) {
             out.extend_from_slice(&chunk[..z]);
-            return String::from_utf8(out).map_err(|_| EINVAL);
+            return Ok(out);
         }
         out.extend_from_slice(&chunk);
         at += n;
@@ -755,6 +760,8 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             Ok(time::now_ns() / 10_000_000)
         }
         157 => Ok(0),
+        // Extended attributes: no filesystem here keeps any, which programs handle as ENOTSUP and not as ENOSYS.
+        188..=199 => Err(95),
         318 => {
             let len = a[1].min(1 << 20) as usize;
             let mut b = alloc::vec![0u8; len];
