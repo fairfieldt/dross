@@ -1,8 +1,89 @@
 //! USB hub setup and initial port traversal. Register/descriptor facts checked against
 //! Linux 5619b098e2fb drivers/usb/core/hub.c, host/xhci.c and usb/ch11.h.
 use crate::{DmaBuffer, Path, TRB_CONFIGURE_EP, TRB_EVALUATE, Xhci, println, sys};
+use alloc::vec::Vec;
+use dross_rt::Error;
+use usbd::ecm_pm::{self, ParentPort, PortStatus, ResumeNode, RouteHost};
+
+#[derive(Clone,Copy)]
+pub(crate) struct Device {
+    pub path: Path,
+    pub speed: u32,
+    pub parent: Option<(u8,u8)>,
+    pub hub: bool,
+    pub descriptor: [u8;18],
+}
+
+struct ResumeHost<'a> { x: &'a mut Xhci, buffer: &'a DmaBuffer, end: u64 }
+impl ResumeHost<'_> {
+    fn control(&mut self, slot:u8, setup:[u8;8], data:bool)->bool {
+        self.x.control_bounded(slot,setup,data.then_some(self.buffer),self.end.min(sys::after_ms(500))).is_ok()
+    }
+}
+impl RouteHost for ResumeHost<'_> {
+    fn status(&mut self, hub:u8,port:u8)->Option<PortStatus> {
+        if !self.control(hub,[0xa3,0,0,0,port,0,4,0],true) {return None;}
+        let b=self.buffer.slice();
+        let status=PortStatus {status:u16::from_le_bytes([b[0],b[1]]),changes:u16::from_le_bytes([b[2],b[3]])};
+        println!("USB resume hub {hub} port {port}: status{:#06x} changes{:#06x}",status.status,status.changes);
+        Some(status)
+    }
+    fn resume_port(&mut self,hub:u8,port:u8,superspeed:bool)->bool {
+        // SS SetFeature(PORT_LINK_STATE,U0), USB2 ClearFeature(PORT_SUSPEND).
+        self.control(hub,[0x23,if superspeed{3}else{1},if superspeed{5}else{2},0,port,0,0,0],false)
+    }
+    fn clear_change(&mut self,hub:u8,port:u8,feature:u8)->bool {
+        self.control(hub,[0x23,1,feature,0,port,0,0,0],false)
+    }
+    fn probe(&mut self,slot:u8)->bool {
+        let Some(device)=self.x.devices.get(slot as usize).and_then(|d|*d) else{return false;};
+        if !self.control(slot,[0x80,0,0,0,0,0,2,0],true) {return false;}
+        let status=u16::from_le_bytes([self.buffer.slice()[0],self.buffer.slice()[1]]);
+        if !self.control(slot,[0x80,6,0,1,0,0,18,0],true) {return false;}
+        if self.buffer.slice()[..18]!=device.descriptor {return false;}
+        println!("USB resume slot {slot}: EP0 present, device status{status:#06x}, route{:#x}",device.path.route);
+        true
+    }
+    fn delay(&mut self,ms:u64)->bool {
+        let end=sys::after_ms(ms);
+        if end>self.end{return false;}
+        self.x.hub_delay(ms);
+        sys::clock()<=self.end
+    }
+}
 
 impl Xhci {
+    pub(crate) fn resume_hubs(&mut self)->Result<(),Error> {
+        let mut nodes=Vec::new();
+        for (slot,device) in self.devices.iter().enumerate() {
+            let Some(device)=device else{continue;};
+            if !device.hub && device.parent.is_none(){continue;}
+            let parent=match device.parent {
+                None=>None,
+                Some((hub,port))=>{
+                    let p=self.devices.get(hub as usize).and_then(|p|*p).ok_or(Error::NotFound)?;
+                    Some(ParentPort{hub,port,superspeed:p.speed>=4})
+                }
+            };
+            nodes.push(ResumeNode{slot:slot as u8,root:device.path.root,depth:device.path.depth,
+                hub:device.hub,parent});
+        }
+        if nodes.is_empty(){return Ok(());}
+        nodes.sort_unstable_by_key(|n|n.depth);
+        // This allocation is retained in the controller even if a probe TD
+        // times out. No uncertain transfer licenses buffer retirement/reuse.
+        let buffer=match self.resume_scratch.take(){Some(b)=>b,None=>self.space.alloc(4096)?};
+        let end=sys::after_ms(2000);
+        let result=ecm_pm::resume_routes(&mut ResumeHost{x:self,buffer:&buffer,end},&nodes);
+        self.resume_scratch=Some(buffer);
+        if let Err(failure)=result {
+            println!("USB resume tree: {:?} failed at slot{} port{} status{:?}",
+                failure.stage,failure.slot,failure.port,failure.status);
+            return Err(Error::Busy);
+        }
+        println!("USB resume tree: {} devices answered EP0",nodes.len());
+        Ok(())
+    }
     fn hub_delay(&self, ms: u64) {
         let end = sys::after_ms(ms);
         while sys::clock() < end {
@@ -124,7 +205,7 @@ impl Xhci {
                 println!("hub slot {slot} port {port}: maximum USB depth reached");
                 continue;
             };
-            self.enumerate_device(child, child_speed);
+            self.enumerate_device(child, child_speed, Some((slot,port)));
         }
     }
 }

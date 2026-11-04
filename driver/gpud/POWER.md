@@ -47,4 +47,10 @@ The host tests compile the actual `power_gate.rs` module independently of
 device code. They verify that cleanup blocks until explicit release, abandoned
 or unwound phases keep the gate quarantined, competing readers have a bounded
 acquisition wait, and a held phase rejects another transition without waiting
-on itself. Native retained-client acceptance remains separate.
+on itself.
+
+`results/deck-20261104/boot74/native-latest-log.txt` and `gpu-cycle-result.txt`
+record private commands 3/4 completing while the same live Vulkan device
+retained its BOs and VM, with exact pixels before and afterward. Boot79 repeats
+that proof around GPU + both USB pauses and checked ACPI Prepare/Arm/Abort.
+Neither run enters platform S3.

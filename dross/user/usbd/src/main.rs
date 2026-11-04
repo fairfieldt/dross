@@ -176,6 +176,11 @@ struct Xhci {
     storage: Option<storage::Storage>,
     ethernet: Option<Handle>,
     network: Option<ethernet::Network>,
+    /// Keep exact hub/port ancestry, which a route-string nibble can lose for
+    /// ports above15. Used to resume downstream links before any TD refill.
+    devices: Vec<Option<hub::Device>>,
+    /// Probe data can still be controller-owned after a bounded failure.
+    resume_scratch: Option<DmaBuffer>,
 }
 
 impl Xhci {
@@ -367,6 +372,8 @@ impl Xhci {
             storage: None,
             ethernet: None,
             network: None,
+            devices: (0..=max_slots).map(|_| None).collect(),
+            resume_scratch: None,
         };
 
         // Stop, reset, wait until ready.
@@ -456,6 +463,40 @@ impl Xhci {
         self.control(slot, [0x80, 6, index, kind, 0, 0, l[0], l[1]], Some(buf))
     }
 
+    /// Resume-only control transfer. The caller retains `data` even on error:
+    /// a timeout does not cancel the TD or license reusing/freeing its backing.
+    fn control_bounded(&mut self, slot: u8, setup: [u8; 8], data: Option<&DmaBuffer>, end: u64)
+        -> Result<(), dross_rt::Error>
+    {
+        use dross_rt::Error;
+        if sys::clock() >= end { return Err(Error::TimedOut); }
+        let len = u16::from_le_bytes([setup[6], setup[7]]) as u32;
+        if data.is_none() != (len == 0) || data.is_some_and(|b| b.slice().len() < len as usize) {
+            return Err(Error::InvalidArgs);
+        }
+        let dir_in = setup[0] & 0x80 != 0;
+        let trt = if len == 0 { 0 } else if dir_in { 3 } else { 2 };
+        let ring = self.ep0.get_mut(slot as usize).and_then(Option::as_mut).ok_or(Error::NotFound)?;
+        let first = ring.push([u32::from_le_bytes(setup[..4].try_into().unwrap()),
+            u32::from_le_bytes(setup[4..].try_into().unwrap()),8,TRB_SETUP<<10|1<<6|trt<<16]);
+        let data_trb = data.map(|b| ring.push([b.iova as u32,(b.iova>>32) as u32,len,
+            TRB_DATA<<10|(dir_in as u32)<<16]));
+        let last = ring.push([0,0,0,TRB_STATUS<<10|1<<5|((len == 0 || !dir_in) as u32)<<16]);
+        self.doorbell(slot,1);
+        loop {
+            let event = self.try_wait_event(end,|event| {
+                let address = event[0] as u64 | (event[1] as u64)<<32;
+                trb_type(event)==EV_TRANSFER && (event[3]>>24) as u8==slot && (event[3]>>16&31)==1
+                    && (address==first || address==last || data_trb==Some(address))
+            }).ok_or(Error::TimedOut)?;
+            if code(&event)==1 && (event[0] as u64|(event[1] as u64)<<32)==last { return Ok(()); }
+            if code(&event)==13 { continue; } // Require the following Status-stage completion.
+            println!("USB resume EP0 slot {slot}: completion{} state{} setup{:02x?}",code(&event),
+                self.contexts[slot as usize].as_ref().map_or(0,|c|c.read32(self.ctx_size)&7),setup);
+            return Err(Error::Busy);
+        }
+    }
+
     fn enumerate(&mut self, port: usize) {
         let mut sc = self.portsc(port);
         // A firmware-enabled port can still contain a device at its old USB
@@ -476,10 +517,10 @@ impl Xhci {
         let end = sys::after_ms(10); // USB reset recovery before control transfers.
         while sys::clock() < end { let _ = self.irq.wait(end); }
         let speed = sc >> 10 & 0xf;
-        self.enumerate_device(Path::root(port as u8).expect("root port"), speed);
+        self.enumerate_device(Path::root(port as u8).expect("root port"), speed, None);
     }
 
-    fn enumerate_device(&mut self, path: Path, speed: u32) {
+    fn enumerate_device(&mut self, path: Path, speed: u32, parent: Option<(u8,u8)>) {
         let port = path.root;
         let ev = self.command([0, 0, 0, TRB_ENABLE_SLOT << 10]);
         let slot = (ev[3] >> 24) as u8;
@@ -519,8 +560,13 @@ impl Xhci {
             self.ctx_w(&input, 2, 1, 3 << 1 | 4 << 3 | mps << 16);
             self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_EVALUATE << 10 | (slot as u32) << 24]);
         }
-        self.get_descriptor(slot, 1, 0, 18, &buf);
+        if !self.get_descriptor(slot, 1, 0, 18, &buf) || buf.slice()[0] < 18 || buf.slice()[1] != 1 {
+            println!("port {port}: incomplete device descriptor");
+            return;
+        }
         let d = buf.slice()[..18].to_vec();
+        self.devices[slot as usize] = Some(hub::Device { path, speed, parent,
+            hub: d[4]==9, descriptor: d.as_slice().try_into().unwrap() });
         let (vendor, product) = (u16::from_le_bytes([d[8], d[9]]), u16::from_le_bytes([d[10], d[11]]));
         if self.find_ethernet(slot, path, speed, d[17]) { return; }
         if !self.get_descriptor(slot, 2, 0, 9, &buf) {
@@ -679,14 +725,14 @@ impl Xhci {
     }
 
     fn report(&mut self, ev: &Trb) {
-        // Stop Endpoint with Suspend preserves the current TD. It resumes
-        // from the saved hardware dequeue; do not deliver/requeue a stopped TD.
-        if matches!(code(ev),26..=28) {return;}
         if let Some(mut network) = self.network.take() {
             let handled = network.event(self, ev);
             self.network = Some(network);
             if handled { return; }
         }
+        // Input TDs are retained by Stop Endpoint with Suspend. The network
+        // driver instead consumes its own expected cancellation completions.
+        if matches!(code(ev),26..=28) {return;}
         let (slot, dci) = ((ev[3] >> 24) as u8, (ev[3] >> 16 & 0x1f) as u8);
         let Some(i) = self.endpoints.iter().position(|e| e.slot == slot && e.dci == dci) else { return };
         let e = &mut self.endpoints[i];

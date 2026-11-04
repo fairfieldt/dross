@@ -136,6 +136,8 @@ impl Power {
             ports,
             pci_command: self.device.config_read(4, 2)?,
         });
+        self.stage="network cancel";
+        x.network_suspend()?;
         self.stage="endpoints suspend";
         for slot in 1..x.contexts.len() {
             // Linux xhci_stop_device checks Running before Stop Endpoint,
@@ -234,17 +236,32 @@ impl Power {
                 }
                 core::hint::spin_loop();
             }
+            if x.portsc(p) & (PORT_CONNECTED | PORT_ENABLED) != PORT_CONNECTED | PORT_ENABLED {
+                return Err(Error::Busy);
+            }
+        }
+        // Root U0 does not prove that an external SuperSpeed hub's downstream
+        // links have finished training. Linux 24a19b953e2a hub.c uses
+        // USB_SS_PORT_U0_WAKE_TIME (200 ms) before downstream traffic resumes.
+        if s.ports.iter().any(|&(_, old)| (old >> 10) & 15 >= 4) {
+            pause(200);
+            println!("xhci power: SuperSpeed wake delay elapsed");
         }
         x.m.write32(ir, s.iman | 2);
+        self.stage="command ring proof";
+        if x.try_command([0,0,0,23<<10],1000).is_none_or(|e|crate::code(&e)!=1) {return Err(Error::Busy);}
+        self.stage="hub/device resume proof";
+        x.resume_hubs()?;
         for (slot,context) in x.contexts.iter().enumerate() {
             if let Some(context)=context {
                 for dci in 1..=31 {
-                    if context.read32(dci*x.ctx_size)&7==3 {x.doorbell(slot as u8,dci as u8);}
+                    let network=x.network.as_ref().is_some_and(|n|n.owns_endpoint(slot,dci));
+                    if !network && context.read32(dci*x.ctx_size)&7==3 {x.doorbell(slot as u8,dci as u8);}
                 }
             }
         }
-        self.stage="command ring proof";
-        if x.try_command([0,0,0,23<<10],1000).is_none_or(|e|crate::code(&e)!=1) {return Err(Error::Busy);}
+        self.stage="network refill";
+        x.network_resume()?;
         self.saved = None;
         self.stage="running";
         println!("xhci power: controller restored with original devices, rings and DMA domain");

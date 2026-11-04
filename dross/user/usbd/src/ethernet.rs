@@ -4,8 +4,10 @@ use crate::{
     DmaBuffer, Handle, Path, Ring, TRB_CONFIGURE_EP, TRB_NORMAL, Trb, Xhci, code, println, sys,
 };
 use alloc::{collections::VecDeque, vec::Vec};
+use dross_rt::Error;
 use oscar_ethernet::{Info, Link, MAX_PACKET, Packet, decode, encode};
 use usbd::ecm::{self, Config};
+use usbd::ecm_pm::{self, Host, Target};
 
 struct Pipe {
     ring: Ring,
@@ -25,6 +27,64 @@ pub(crate) struct Network {
     sending: VecDeque<Vec<u8>>,
     link: Link,
     alive: bool,
+    paused: bool,
+    quiesced: bool,
+    resumed_rx: bool,
+    resumed_tx: bool,
+    resumed_notify: bool,
+}
+
+fn context(x: &Xhci, slot: u8, endpoint: u8) -> (u8, u64) {
+    let Some(c) = x.contexts.get(slot as usize).and_then(|c| c.as_ref()) else {
+        return (0, 0);
+    };
+    let at = endpoint as usize * x.ctx_size;
+    (
+        c.read32(at) as u8 & 7,
+        c.read32(at + 8) as u64 | (c.read32(at + 12) as u64) << 32,
+    )
+}
+struct EndpointHost<'a> {
+    x: &'a mut Xhci,
+    slot: u8,
+}
+impl Host for EndpointHost<'_> {
+    fn state(&self, endpoint: u8) -> u8 {
+        context(self.x, self.slot, endpoint).0
+    }
+    fn dequeue(&self, endpoint: u8) -> u64 {
+        context(self.x, self.slot, endpoint).1
+    }
+    fn stop(&mut self, endpoint: u8) -> Option<u8> {
+        // Cancellation uses Stop Endpoint without Suspend. The network URBs
+        // are retired, unlike the input TDs retained by the HCD-level stop.
+        self.x
+            .try_command(
+                [
+                    0,
+                    0,
+                    0,
+                    15 << 10 | (endpoint as u32) << 16 | (self.slot as u32) << 24,
+                ],
+                500,
+            )
+            .map(|event| code(&event) as u8)
+    }
+    fn set_dequeue(&mut self, endpoint: u8, dequeue: u64) -> Option<u8> {
+        self.x
+            .try_command(
+                [
+                    dequeue as u32,
+                    (dequeue >> 32) as u32,
+                    0,
+                    crate::TRB_SET_DEQUEUE << 10
+                        | (endpoint as u32) << 16
+                        | (self.slot as u32) << 24,
+                ],
+                500,
+            )
+            .map(|event| code(&event) as u8)
+    }
 }
 
 impl Pipe {
@@ -41,6 +101,22 @@ impl Pipe {
 }
 
 impl Xhci {
+    pub(crate) fn network_suspend(&mut self) -> Result<(), Error> {
+        let Some(mut network) = self.network.take() else {
+            return Ok(());
+        };
+        let result = network.suspend(self);
+        self.network = Some(network);
+        result
+    }
+    pub(crate) fn network_resume(&mut self) -> Result<(), Error> {
+        let Some(mut network) = self.network.take() else {
+            return Ok(());
+        };
+        let result = network.resume(self);
+        self.network = Some(network);
+        result
+    }
     pub(crate) fn find_ethernet(&mut self, slot: u8, path: Path, speed: u32, configs: u8) -> bool {
         let Some(channel) = self.ethernet else {
             return false;
@@ -165,6 +241,11 @@ impl Xhci {
             sending: VecDeque::new(),
             link: Link { up: false, mbps: 0 },
             alive: true,
+            paused: false,
+            quiesced: false,
+            resumed_rx: false,
+            resumed_tx: false,
+            resumed_notify: false,
         };
         n.received.push_back(
             encode(Packet::Info(Info {
@@ -192,6 +273,131 @@ impl Xhci {
 }
 
 impl Network {
+    pub(crate) fn owns_endpoint(&self, slot: usize, dci: usize) -> bool {
+        slot == self.slot as usize
+            && [self.rx.dci, self.tx.dci, self.notify.dci].contains(&(dci as u8))
+    }
+    fn targets(&self) -> [Target; 3] {
+        [&self.rx, &self.tx, &self.notify].map(|pipe| Target {
+            endpoint: pipe.dci,
+            dequeue: pipe.ring.buf.iova + (pipe.ring.idx * 16) as u64 | pipe.ring.cycle as u64,
+        })
+    }
+    fn suspend(&mut self, x: &mut Xhci) -> Result<(), Error> {
+        if !self.alive {
+            return Err(Error::PeerClosed);
+        }
+        if self.paused {
+            return Err(Error::Busy);
+        }
+        self.paused = true;
+        self.quiesced = false;
+        println!(
+            "CDC-ECM PM slot {}: cancel RX/TX/notify, channel and DMA retained",
+            self.slot
+        );
+        let targets = self.targets();
+        if let Err(failure) = ecm_pm::cancel(&mut EndpointHost { x, slot: self.slot }, &targets) {
+            let (state, dequeue) = context(x, self.slot, failure.endpoint);
+            println!(
+                "CDC-ECM PM slot {} ep{}: {:?} failed, state{} code{:?} dequeue{dequeue:#x}",
+                self.slot, failure.endpoint, failure.stage, state, failure.completion
+            );
+            return Err(
+                if failure.completion.is_none()
+                    && matches!(failure.stage, ecm_pm::Stage::Stop | ecm_pm::Stage::Dequeue)
+                {
+                    Error::TimedOut
+                } else {
+                    Error::Busy
+                },
+            );
+        }
+        // Stop/SetDequeue completion proves that none of these buffers can be
+        // touched by their old TDs. Consume already-posted network completions
+        // before clearing software ownership and submitting any new TD.
+        let mut deferred = VecDeque::new();
+        while let Some(event) = x.pending.pop_front() {
+            if crate::trb_type(&event) != crate::EV_TRANSFER || !self.event(x, &event) {
+                deferred.push_back(event);
+            }
+        }
+        let mut empty = false;
+        for _ in 0..crate::RING_TRBS {
+            let Some(event) = x.poll_event() else {
+                empty = true;
+                break;
+            };
+            if crate::trb_type(&event) != crate::EV_TRANSFER || !self.event(x, &event) {
+                deferred.push_back(event);
+            }
+        }
+        if !empty {
+            if let Some(event) = x.poll_event() {
+                deferred.push_back(event);
+            } else {
+                empty = true;
+            }
+        }
+        x.pending = deferred;
+        if !empty {
+            // Bound this drain. A still-producing event source is uncertain;
+            // the controller owner will halt/BME-disable without freeing RAM.
+            return Err(Error::Busy);
+        }
+        if !self.alive {
+            return Err(Error::PeerClosed);
+        }
+        let canceled_tx = self.tx.active.is_some();
+        self.rx.active = None;
+        self.tx.active = None;
+        self.notify.active = None;
+        self.quiesced = true;
+        for target in targets {
+            println!(
+                "CDC-ECM PM slot {} ep{}: stopped, dequeue {:#x}",
+                self.slot, target.endpoint, target.dequeue
+            );
+        }
+        println!(
+            "CDC-ECM PM slot {}: quiesced, canceled_tx={} queued_tx={} queued_rx={}",
+            self.slot,
+            canceled_tx,
+            self.sending.len(),
+            self.received.len()
+        );
+        Ok(())
+    }
+    fn resume(&mut self, x: &Xhci) -> Result<(), Error> {
+        if !self.paused || !self.quiesced || !self.alive {
+            return Err(Error::Busy);
+        }
+        for target in self.targets() {
+            let (state, dequeue) = context(x, self.slot, target.endpoint);
+            if state != 3 || dequeue & !0xf != target.dequeue & !0xf {
+                println!(
+                    "CDC-ECM PM slot {} ep{}: resume context mismatch state{state} dequeue{dequeue:#x}, wanted{:#x}",
+                    self.slot, target.endpoint, target.dequeue
+                );
+                return Err(Error::Busy);
+            }
+        }
+        self.resumed_rx = true;
+        self.resumed_tx = true;
+        self.resumed_notify = true;
+        self.paused = false;
+        self.quiesced = false;
+        self.poll(x);
+        if !self.alive {
+            self.paused = true;
+            return Err(Error::PeerClosed);
+        }
+        println!(
+            "CDC-ECM PM slot {}: fresh RX {:?} notify {:?} TX {:?}, original network channel retained",
+            self.slot, self.rx.active, self.notify.active, self.tx.active
+        );
+        Ok(())
+    }
     fn fail(&mut self) {
         if self.alive {
             let _ = sys::close(self.channel);
@@ -204,6 +410,11 @@ impl Network {
         }
         let dci = (ev[3] >> 16 & 31) as u8;
         let at = ev[0] as u64 | (ev[1] as u64) << 32;
+        let (state, dequeue) = if matches!(code(ev), 1 | 13) {
+            (0, 0)
+        } else {
+            context(x, self.slot, dci)
+        };
         let p = if dci == self.rx.dci {
             &mut self.rx
         } else if dci == self.tx.dci {
@@ -213,15 +424,34 @@ impl Network {
         } else {
             return false;
         };
-        if p.active != Some(at) {
+        if matches!(code(ev), 26..=28) && self.paused {
+            println!(
+                "CDC-ECM PM slot {} ep{dci}: stop completion code{} state{state} event{at:#x} dequeue{dequeue:#x}",
+                self.slot,
+                code(ev)
+            );
             return true;
         }
+        if p.active != Some(at) {
+            if !matches!(code(ev), 1 | 13) {
+                println!(
+                    "CDC-ECM slot {} ep{dci}: stale code{} state{state} event{at:#x} active{:?} dequeue{dequeue:#x} paused{}",
+                    self.slot,
+                    code(ev),
+                    p.active,
+                    self.paused
+                );
+            }
+            return true;
+        }
+        let active = p.active;
         p.active = None;
         if !matches!(code(ev), 1 | 13) {
             println!(
-                "CDC-ECM slot {} endpoint {dci}: transfer failed ({})",
+                "CDC-ECM slot {} ep{dci}: transfer failed code{} state{state} event{at:#x} active{active:?} dequeue{dequeue:#x} paused{}",
                 self.slot,
-                code(ev)
+                code(ev),
+                self.paused
             );
             self.fail();
             return true;
@@ -232,6 +462,13 @@ impl Network {
         if dci == self.rx.dci {
             if let Some(len) = 2048usize.checked_sub((ev[2] & 0xff_ffff) as usize) {
                 if (14..=1514).contains(&len) && self.received.len() < 32 {
+                    if self.resumed_rx {
+                        println!(
+                            "CDC-ECM PM slot {}: first RX after resume, {len} bytes",
+                            self.slot
+                        );
+                        self.resumed_rx = false;
+                    }
                     self.received
                         .push_back(encode(Packet::Frame(&self.rx.buffer.slice()[..len])).unwrap());
                 }
@@ -253,6 +490,14 @@ impl Network {
                 && b[0] == 0xa1
                 && matches!(interface, Some(i) if i == self.config.control as u16 || i == self.config.data as u16)
             {
+                if self.resumed_notify {
+                    println!(
+                        "CDC-ECM PM slot {}: first CDC notification after resume, {} bytes",
+                        self.slot,
+                        b.len()
+                    );
+                    self.resumed_notify = false;
+                }
                 if b[1] == 0 && b[2] <= 1 {
                     self.link.up = b[2] != 0;
                 } else if b[1] == 0x2a && b.len() >= 16 {
@@ -263,13 +508,19 @@ impl Network {
                         .push_back(encode(Packet::Link(self.link)).unwrap());
                 }
             }
+        } else if dci == self.tx.dci && self.resumed_tx {
+            println!(
+                "CDC-ECM PM slot {}: first TX completion after resume",
+                self.slot
+            );
+            self.resumed_tx = false;
         }
         self.poll(x);
         true
     }
 
     pub(crate) fn poll(&mut self, x: &Xhci) {
-        if !self.alive {
+        if !self.alive || self.paused {
             return;
         }
         while let Some(packet) = self.received.front() {
