@@ -313,7 +313,7 @@ pub struct RingStatus {
 }
 
 impl Device {
-    /// Creates the C device and starts the interrupt thread; nothing is initialized yet.
+    /// Creates the C device and IRQ worker. Van Gogh initializes here; SI uses init().
     pub fn create(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, discovery: Option<&[u8]>) -> Result<Self> {
         if pci.config_u16(0)? == 0x1002 && pci.config_u16(2)? == 0x163f {
             anyhow::ensure!(gpud_platform::on_dross(), "Van Gogh initialization requires dross");

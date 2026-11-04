@@ -28,7 +28,7 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(about = "Userspace driver server for the Mac Pro 6,1's FirePro D700s")]
+#[command(about = "Userspace AMD GPU driver")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -99,12 +99,11 @@ enum Command {
         #[arg(long)]
         discovery: Option<PathBuf>,
     },
-    /// Bring the GPU up with Linux's SI code (memory controller, GART, interrupts, GFX and DMA rings) and run the
-    /// ring and IB tests.
+    /// Initialize a supported AMD GPU and run its ring and IB tests.
     Init {
         /// PCI address, e.g. 0000:02:00.0
         address: String,
-        /// Directory holding amdgpu/tahiti_*.bin.
+        /// Directory containing amdgpu firmware files.
         #[arg(long, default_value = "/lib/firmware")]
         firmware_dir: String,
         /// Captured IP discovery metadata required by Van Gogh.

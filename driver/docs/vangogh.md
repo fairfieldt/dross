@@ -5,11 +5,14 @@ doorbell aperture. The Tahiti engine entry points reject it before mapping BARs
 or issuing SI register sequences. `gpud probe --read-only ADDRESS` supports
 identity, VBIOS, region/capability inspection and the absolute discovery
 bootstrap register `RCC_CONFIG_MEMSIZE` at dword `0xde3`. This is the UMA
-carveout size, not all system RAM. No Van Gogh engine or display initialization
-is implemented yet.
+carveout size, not all system RAM. The native device path now supports PSP, GMC, GFX/compute, SDMA and IH, plus
+a guarded DCN current-mode handoff. RADV and physical GPU desktop checks
+passed; the accepted milestones and limitations are recorded below.
 
-Linux sources consulted are the local tree at commit
-`5619b098e2fbf3a23bf13d91897056a1fe238c6d`:
+The initial source map used local Linux commit
+`5619b098e2fbf3a23bf13d91897056a1fe238c6d`. Imported hardware blocks come
+from Linux 7.3-rc7 commit `24a19b953e2a`, with exact hashes in
+[PROVENANCE.md](../linux/PROVENANCE.md). The source map is:
 
 | Requirement | Linux source |
 |---|---|
@@ -85,7 +88,7 @@ capture, unchanged register memory and invalid ranges; host parser/probe
 regressions also passed. The cache/import hashes are in
 [PROVENANCE.md](../linux/PROVENANCE.md). Hardware discovery intake and the
 engine lifecycle remain separate work; the current probe uses captured data.
-No Van Gogh engine, ring or GPU composition has passed yet.
+Those initial read-only checks did not enable an engine or render pixels.
 
 The unchanged Linux GFXHUB 2.1 and MMHUB 2.3 blocks now compile too. Boot 23
 ran their CPU-side register-table initialization and the GFXHUB framebuffer
@@ -116,8 +119,7 @@ The raw PITCH field is 832, matching the GOP stride. The first diagnostic
 added one based on Linux's pitch-minus-one programmer and printed 833; the
 reader now retains the raw field explicitly. Its readback/programming bias
 needs resolution before changing pitch. Current-mode handoff can preserve
-the exact register value. No display acquire, flip or restoration is accepted
-yet. Host checks use the actual DMU bases and cover decode, unchanged register
+the exact register value. That read-only boot did not attempt acquire, flip or restoration. Host checks use the actual DMU bases and cover decode, unchanged register
 memory and out-of-range rejection. Images/source/camera evidence are in
 `results/deck-20261103/boot22`.
 
@@ -278,7 +280,7 @@ mappings, physical and system entries, fragments, unmap and replacement. A
 limited VRAM carve-out forces allocation failure and verifies existing
 mappings survive without a partially mapped new range. It also checks SI's
 two-level directory and VRAM-offset leaf format. Eleven Linux gpud regression
-tests pass. Persistent serving and RADV/GPU composition remain pending.
+tests pass. That boot tested bounded bring-up; persistent serving and rendering were accepted later below.
 
 ## Persistent device lifecycle
 

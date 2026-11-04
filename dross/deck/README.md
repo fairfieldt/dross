@@ -3,16 +3,20 @@
 Worktree: `../dross-deck`, branch `deck-bringup`, based on `9a19f83`. The other
 worktree has unrelated kernel changes and is intentionally left alone.
 
-The target is Oscar's GPU compositor, USB keyboard/mouse and wired Ethernet.
-Wi-Fi and handheld power management are additional goals. This is an early
-platform port; a successful EFI loader is not a working GPU or network driver.
+The LCD Deck now runs a landscape GPU-composited desktop with a real Unix
+shell, native shared-window input and dock Ethernet/SSH. The driver uses the
+unchanged Linux GPU IP blocks through gpud's native adapter. Both xHCI
+controllers enumerate their supported HID interfaces; physical typing and
+pointing still need an operator check. Wi-Fi, suspend/resume, battery/EC
+integration and SMU DPM remain additional work.
 
-Native checks now cover eight-CPU startup, dock Ethernet frame exchange,
-internal HID enumeration, display flips, GPU memory translation and MSI.
-Boot 35 also passed indirect-buffer tests on both graphics queues, all eight
-compute queues, SDMA and KIQ after PSP firmware loading. Client GPU address
-spaces and the persistent renderer/compositor remain to be connected. See
-`driver/docs/vangogh.md` for the GPU evidence and limitations.
+Accepted checks include eight-CPU startup, AMD-Vi isolation, PSP firmware
+loading, all 12 GPU rings, four-level client address spaces, exact RADV pixels,
+native Memory imports, physical landscape flips and firmware restoration.
+Ethernet passed an authenticated 256 KiB SSH upload/download check. The
+interactive watchdog survived beyond two minutes and recovered after its
+feeder stopped. Exact images, source and logs are archived under
+`results/deck-20261103/`; see the later sections and `driver/docs/vangogh.md`.
 
 ## Hardware and recovery
 
@@ -319,3 +323,44 @@ Both xHCI drivers send seat events to the GPU session. Per-controller pointer
 state and held-key policy remain in usbd; a centralized multi-device seat is
 not implemented. The AMD-IOMMU QEMU run with two USB hubs passed native/API,
 DMA-fault, keyboard and mouse regression checks after these init changes.
+
+## Build the desktop image
+
+From the repository root, with the Rust targets, Zig, glslc, make and Python
+used by the existing driver/Unix builds installed:
+
+```sh
+python3 dross/deck/build-desktop.py \
+  --firmware /path/to/captured-firmware \
+  --host-key /path/to/dedicated-dropbear-hostkey \
+  --authorized-key /path/to/development-client.pub \
+  --address 192.168.0.206/24 --gateway 192.168.0.1
+```
+
+Use the dock's reserved address, not another machine's address. Supply the
+nine captured `vangogh_*.bin` files and dedicated development SSH keys. The
+Dropbear private host key stays in local build output and the image; do not
+commit or publish that image. The QEMU test keys are not used.
+
+`fetch-mesa.py` downloads the 28 pinned Alpine packages in `mesa-packages.json`
+and verifies every SHA-256 before extraction. No host packages are installed.
+The desktop builder compiles the driver, DRM adapter, native services, Vulkan
+renderer and Unix tools. Output is `dross/target/deck-desktop/DROSS.EFI`, with
+component hashes, init configuration and package provenance beside it. It
+does not write USB, change boot entries or boot a machine.
+
+The normal image runs exact offscreen and native-Memory checks, starts the
+watchdog feeder, and opens a real BusyBox shell in the landscape GPU desktop.
+`--check` instead runs the bounded two-window presentation/restore fixture and
+reboots. The shell's PTY is 100×27 cells, matching its 800×500 native frontend.
+SSH listens on the supplied IPv4 address, port 2222. `logdump` drains the kernel
+log without waiting for future records.
+
+Wi-Fi is not implemented. The PCI device is RTL8822CE (`10ec:c822`), handled by
+Linux `rtw88/rtw8822ce.c` and `rtw8822c.c`; its common core depends on mac80211
+(`rtw88/main.h`, `mac80211.c`) as well as PCI transport and firmware loading.
+Dross currently has neither the 802.11 station/association layer nor a WPA
+supplicant path; an Ethernet OETH adapter alone cannot provide those.
+Suspend/resume, battery/EC integration and SMU DPM are also pending. The current
+port preserves firmware display timing and runs at firmware-managed boot
+clocks; it does not claim power-management or performance acceptance.
