@@ -8,6 +8,7 @@ mkdir -p "$d"
 rm -rf "$d/extra"
 mkdir -p "$d/extra/test" "$d/extra/usr/bin"
 zig cc -target x86_64-linux-musl -static -O2 linux/rwfs/ptykeys.c -o "$d/extra/test/ptykeys"
+zig cc -target x86_64-linux-musl -static -O2 linux/rwfs/maptest.c -o "$d/extra/test/maptest"
 cp target/linux/dyntest "$d/extra/usr/bin/dyntest"
 python3 linux/mkroot.py "$d/root.img" 512 target/linux/rootfs.tar linux/rwfs/roottree "$d/extra"
 for phase in write verify; do

@@ -124,7 +124,8 @@ What a shared mapping guarantees:
   shrink the mapping stays valid and reads zero.
 - A private read-only mapping shares the object, so it sees later changes, as on Linux
   until a first write. A private writable mapping is a copy made when it is mapped.
-  The kernel's RAM tree (`/tmp`, `/run`) doesn't have shared writable mappings.
+  The kernel's RAM tree (`/run`, and `/tmp` without a writable root on disk) doesn't have
+  shared writable mappings.
 
 A write-back hashes what has been loaded of a file mapped writable, so an fsync of one takes about a second per 5 GiB
 loaded.
@@ -255,6 +256,11 @@ A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 | LINK (16) | `u32 old_len, old, new` | none |
 | STATFS (18) | none | `u64 blocks, free_blocks, inodes, free_inodes, block_size` |
 | UNMOUNT (19) | none | none, once the disk is clean; the server then exits |
+
+The kernel is this server's only client, so it counts its own requests that may change
+something, and asks for a file's details again only after one. A lookup beside a large
+read of a mapped file needs no request at all. The one exception is a mapped file's
+modification time when written back on the timer: it shows after the next change or msync.
 
 LIST entries are `u32 mode, uid, gid, u64 size, mtime_ns, inode,
 u16 name_len, target_len`, followed by name and symlink target.
