@@ -10,17 +10,19 @@ pub mod clean;
 pub mod corpus;
 mod editor;
 mod raster;
+mod rich;
 mod truncate;
 
 use alloc::{string::String, vec::Vec};
 use parley::{
-    Alignment, AlignmentOptions, BaseDirection, FontContext, FontFamily, GenericFamily, Layout,
-    LayoutContext, PositionedLayoutItem, StyleProperty,
+    Alignment, AlignmentOptions, BaseDirection, FontContext, FontFamily, GenericFamily, GlyphRun,
+    Layout, LayoutContext, PositionedLayoutItem, StyleProperty, style::Brush,
     fontique::{Blob, Collection, CollectionOptions, Language, Script, SourceCache},
 };
 
 pub use cache::CacheStats;
 pub use editor::{Bounds, EditOp, Editor};
+pub use rich::{Mark, RichLayout, Span};
 pub use truncate::Truncate;
 
 use cache::{GlyphCache, GlyphKey};
@@ -53,6 +55,14 @@ const FALLBACKS: &[(&[u8; 4], Option<&str>, &[&str])] = &[
 pub struct FontId {
     blob: u64,
     index: u32,
+}
+impl FontId {
+    pub(crate) fn of(font: &parley::FontData) -> Self {
+        Self {
+            blob: font.data.id(),
+            index: font.index,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,7 +169,7 @@ impl TextLayout {
                 };
                 let run = glyphs.run();
                 runs.push(RunInfo {
-                    font: font_id(run.font()),
+                    font: FontId::of(run.font()),
                     rtl: run.is_rtl(),
                     glyphs: glyphs.glyphs().count(),
                     missing: glyphs.glyphs().filter(|g| g.id == 0).count(),
@@ -181,18 +191,13 @@ fn alignment(align: Align) -> Alignment {
         Align::End => Alignment::End,
     }
 }
-fn font_id(font: &parley::FontData) -> FontId {
-    FontId {
-        blob: font.data.id(),
-        index: font.index,
-    }
-}
 
 /// Fonts, scratch space and the glyph cache for one thread. All text in a program goes
 /// through one of these.
 pub struct TextSystem {
     fonts: FontContext,
     layouts: LayoutContext<()>,
+    rich: LayoutContext<rich::Ink>,
     raster: Rasterizer,
     cache: GlyphCache,
     families: Vec<String>,
@@ -209,6 +214,7 @@ impl TextSystem {
                 source_cache: SourceCache::default(),
             },
             layouts: LayoutContext::new(),
+            rich: LayoutContext::new(),
             raster: Rasterizer::default(),
             cache: GlyphCache::new(cache_bytes),
             families: Vec::new(),
@@ -306,38 +312,48 @@ impl TextSystem {
                 let PositionedLayoutItem::GlyphRun(glyphs) = item else {
                     continue;
                 };
-                let run = glyphs.run();
-                let font = run.font();
-                let id = font_id(font);
-                let size = run.font_size();
-                for glyph in glyphs.positioned_glyphs() {
-                    let (px, sub) = raster::quantize_x(glyph.x);
-                    let py = raster::round(glyph.y);
-                    let key = GlyphKey {
-                        font: id,
-                        glyph: glyph.id,
-                        size: (size * 64.0) as u32,
-                        subpixel: sub,
-                    };
-                    let raster = &mut self.raster;
-                    let Some(mask) = self
-                        .cache
-                        .get_or_insert(key, || raster.render(font, glyph.id, size, sub))
-                    else {
-                        continue;
-                    };
-                    if mask.width == 0 || mask.height == 0 {
-                        continue;
-                    }
-                    draw(GlyphMask {
-                        x: x.saturating_add(px).saturating_add(mask.left),
-                        y: y.saturating_add(py).saturating_add(mask.top),
-                        width: mask.width,
-                        height: mask.height,
-                        coverage: &mask.coverage,
-                    });
-                }
+                self.paint_run(&glyphs, x, y, &mut draw);
             }
+        }
+    }
+
+    pub(crate) fn paint_run<B: Brush>(
+        &mut self,
+        glyphs: &GlyphRun<'_, B>,
+        x: i32,
+        y: i32,
+        mut draw: impl FnMut(GlyphMask),
+    ) {
+        let run = glyphs.run();
+        let font = run.font();
+        let id = FontId::of(font);
+        let size = run.font_size();
+        for glyph in glyphs.positioned_glyphs() {
+            let (px, sub) = raster::quantize_x(glyph.x);
+            let py = raster::round(glyph.y);
+            let key = GlyphKey {
+                font: id,
+                glyph: glyph.id,
+                size: (size * 64.0) as u32,
+                subpixel: sub,
+            };
+            let raster = &mut self.raster;
+            let Some(mask) = self
+                .cache
+                .get_or_insert(key, || raster.render(font, glyph.id, size, sub))
+            else {
+                continue;
+            };
+            if mask.width == 0 || mask.height == 0 {
+                continue;
+            }
+            draw(GlyphMask {
+                x: x.saturating_add(px).saturating_add(mask.left),
+                y: y.saturating_add(py).saturating_add(mask.top),
+                width: mask.width,
+                height: mask.height,
+                coverage: &mask.coverage,
+            });
         }
     }
 

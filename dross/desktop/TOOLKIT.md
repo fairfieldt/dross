@@ -341,6 +341,7 @@ discovery, but the baseline fallback list is fixed data.
 | Font | Size |
 |---|---|
 | Noto Sans (Latin, Greek, Cyrillic) | 607 KiB |
+| Noto Sans Bold, Italic and Bold Italic, for `RichLayout` | 617, 624 and 631 KiB |
 | Noto Sans Arabic | 229 KiB |
 | Noto Sans Devanagari | 238 KiB |
 | Noto Sans Hebrew | 26 KiB |
@@ -348,6 +349,7 @@ discovery, but the baseline fallback list is fixed data.
 | Noto Sans CJK SC, measured as a stand-in | 15.7 MiB |
 | Noto Sans CJK JP, for Japanese | 15.7 MiB |
 | Noto Sans Mono, for the terminal | 582 KiB |
+| Noto Sans Mono Bold, for `RichLayout` | 597 KiB |
 
 - **Image size.** Development images leave out the CJK font, keeping netboot fast. CJK
   then renders as `.notdef` boxes with correct layout. Release images include it.
@@ -356,6 +358,9 @@ discovery, but the baseline fallback list is fixed data.
   per-run locale, and a test confirms it selects the right regional face. Japanese is the
   first CJK language, so the JP face ships first. Other regional faces and how to package
   them haven't been measured.
+- **Faces.** A program registers only the faces it uses. A bold or italic span with no such
+  face draws in the regular one. Other scripts have only a regular face, so they don't show
+  emphasis, and Noto Sans Mono has no italic.
 - **Fallback** is per script and uses the locale. The list is data, so adding a script
   means adding a font file.
 - **Color emoji** is deferred. Segmentation handles emoji sequences correctly as single
