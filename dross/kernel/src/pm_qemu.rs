@@ -316,3 +316,342 @@ pub fn s3_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
         smp::online()
     );
 }
+
+/// Exercise the exact private platform boundary before any user DMA owner.
+/// QMP proves that S3 was entered; a mere return after SLP_EN cannot pass.
+#[cfg(feature = "pm-platform-test")]
+pub fn platform_test(info: &'static BootInfo, acpi: &crate::firmware::Acpi) {
+    use deck_power::rtc::{Rtc, RtcIo};
+    use dross_abi::pm as abi;
+    struct RtcPorts;
+    impl RtcIo for RtcPorts {
+        fn nmi_masked(&mut self) -> bool {
+            false
+        }
+        fn select(&mut self, index: u8) {
+            unsafe {
+                Port::<u8>::new(0x70).write(index);
+            }
+        }
+        fn read_data(&mut self) -> u8 {
+            unsafe { Port::<u8>::new(0x71).read() }
+        }
+        fn write_data(&mut self, value: u8) {
+            unsafe {
+                Port::<u8>::new(0x71).write(value);
+            }
+        }
+        fn now_us(&mut self) -> u64 {
+            time::now_ns() / 1000
+        }
+        fn relax(&mut self) {
+            core::hint::spin_loop();
+        }
+    }
+    assert!(
+        cpu::Features::detect().hypervisor && cpu::index() == 0,
+        "platform test is QEMU-only"
+    );
+    let ranges = acpi
+        .mcfg
+        .as_ref()
+        .and_then(|t| acpi::mcfg::ranges(t).ok())
+        .expect("QEMU ECAM")
+        .collect::<Vec<_>>();
+    let ecam = ranges
+        .iter()
+        .find(|r| r.segment == 0)
+        .expect("QEMU segment zero")
+        .base;
+    let host = Box::leak(Box::new(Platform {
+        info,
+        ecam,
+        irqs: spin::Mutex::new(Vec::new()),
+    }));
+    let mut runtime = Runtime::new(host, true).expect("platform test runtime");
+    runtime
+        .load_namespace()
+        .expect("platform test strict namespace");
+    runtime
+        .set_ioapic_interrupt_model()
+        .expect("platform test _PIC");
+    runtime.initialize_namespace().expect("platform test _INI");
+    // Keep one actual attached domain and mapped frame alive across S3. A
+    // post-wake DMA through this same grant must work without any reattach/map.
+    let edu_cfg = ranges
+        .iter()
+        .find_map(|r| r.function(0, 2, 0))
+        .expect("EDU ECAM");
+    let edu_cfg = mem::map_mmio(edu_cfg, 4096);
+    let (edu_regs, edu_command) = unsafe {
+        assert_eq!(
+            (edu_cfg as *const u32).read_volatile(),
+            0x11e81234,
+            "platform test needs EDU at00:02.0"
+        );
+        let bar = ((edu_cfg + 0x10) as *const u32).read_volatile() as u64 & !15;
+        assert_ne!(bar, 0);
+        let command = ((edu_cfg + 4) as *const u16).read_volatile();
+        ((edu_cfg + 4) as *mut u16).write_volatile(command | 6);
+        (mem::map_mmio(bar, 4096), command)
+    };
+    let edu_bar = unsafe { ((edu_cfg + 0x10) as *const u32).read_volatile() };
+    crate::println!(
+        "pm-platform: retained EDU cfg {edu_cfg:#x}, regs {edu_regs:#x}, BAR {edu_bar:#x}, command {edu_command:#x}"
+    );
+    let memory = alloc::sync::Arc::new(
+        crate::memory::Memory::anonymous(4096, true, true).expect("retained DMA frame"),
+    );
+    let frame = memory.page_phys(0);
+    let sentinel = mem::virt(frame) as *mut u32;
+    let domain = crate::iommu::Domain::new().expect("retained DMA domain");
+    domain.attach(0x10).unwrap();
+    domain
+        .map(
+            memory.clone(),
+            0,
+            4096,
+            frame,
+            dross_abi::dma::READ | dross_abi::dma::WRITE,
+        )
+        .unwrap();
+    let dma = || unsafe {
+        sentinel.write_volatile(0xaabbccdd);
+        ((edu_regs + 0x80) as *mut u32).write_volatile(0x40000);
+        ((edu_regs + 0x88) as *mut u32).write_volatile(frame as u32);
+        ((edu_regs + 0x90) as *mut u32).write_volatile(4);
+        ((edu_regs + 0x98) as *mut u32).write_volatile(3);
+        let deadline = time::now_ns() + 1_000_000_000;
+        while ((edu_regs + 0x98) as *const u32).read_volatile() & 1 != 0 {
+            assert!(time::now_ns() < deadline, "retained EDU DMA timeout");
+            core::hint::spin_loop();
+        }
+    };
+    dma();
+    assert_eq!(
+        unsafe { sentinel.read_volatile() },
+        0,
+        "granted DMA before S3"
+    );
+    let mut commands = Vec::new();
+    let owner = crate::iommu::kernel_owned_bdf().expect("AMDVI owner");
+    for range in ranges {
+        assert_eq!(range.segment, 0);
+        let base = mem::map_mmio(
+            range.base,
+            (range.end_bus as u64 - range.start_bus as u64 + 1) << 20,
+        );
+        for bus in range.start_bus..=range.end_bus {
+            for device in 0..32u64 {
+                for function in 0..8u64 {
+                    let at = base
+                        + ((bus as u64 - range.start_bus as u64) << 20
+                            | device << 15
+                            | function << 12);
+                    unsafe {
+                        if (at as *const u16).read_volatile() == 0xffff {
+                            continue;
+                        }
+                        let bdf = (bus as u16) << 8 | (device as u16) << 3 | function as u16;
+                        if bdf == owner {
+                            continue;
+                        }
+                        let command = ((at + 4) as *const u16).read_volatile();
+                        commands.push((at + 4, command));
+                        ((at + 4) as *mut u16).write_volatile(command & !4);
+                        assert_eq!(((at + 4) as *const u16).read_volatile() & 4, 0);
+                    }
+                }
+            }
+        }
+    }
+    let vector = pm::wake_vector_address().expect("reserved wake vector") as u32;
+    runtime.prepare_s3(vector).expect("platform _PTS/_SST");
+    let sleep = runtime.arm_s3().expect("platform wake GPE/types");
+    let (day, month) = runtime.rtc_alarm_fields();
+    let mut rtc = Rtc::new(RtcPorts, 50_000, day, month);
+    let mut alarm = rtc.arm_relative(20).expect("platform bounded recovery RTC");
+    runtime
+        .enable_rtc_wake()
+        .expect("platform fixed RTC wake enable");
+    let mut request = abi::Request {
+        version: abi::VERSION,
+        operation: abi::PREFLIGHT,
+        earliest_fire_ns: alarm.earliest_fire_us * 1000,
+        pm1a_sleep_value: sleep.a,
+        pm1b_sleep_value: sleep.b,
+        ..abi::Request::default()
+    };
+    assert_eq!(
+        pm::system_suspend(request),
+        Ok(abi::KERNEL_READY),
+        "exact boundary preflight"
+    );
+    let mut invalid = request;
+    invalid.flags = 1;
+    assert_eq!(
+        pm::system_suspend(invalid),
+        Err(dross_abi::Error::InvalidArgs)
+    );
+    invalid = request;
+    invalid.earliest_fire_ns = time::now_ns();
+    assert_eq!(pm::system_suspend(invalid), Err(dross_abi::Error::TimedOut));
+    invalid = request;
+    invalid.pm1a_sleep_value ^= 0x400;
+    assert_eq!(
+        pm::system_suspend(invalid),
+        Err(dross_abi::Error::InvalidArgs)
+    );
+    unsafe {
+        ((edu_cfg + 4) as *mut u16).write_volatile(edu_command | 6);
+    }
+    assert_eq!(
+        pm::system_suspend(request),
+        Err(dross_abi::Error::Busy),
+        "active peripheral bus master must reject before parking"
+    );
+    unsafe {
+        ((edu_cfg + 4) as *mut u16).write_volatile((edu_command | 2) & !4);
+    }
+    request.operation = abi::ENTER;
+    assert_eq!(
+        pm::audit_no_sleep(request),
+        Ok(abi::KERNEL_READY),
+        "no-sleep callback must restore every kernel owner without claiming S3"
+    );
+    unsafe {
+        ((edu_cfg + 4) as *mut u16).write_volatile(edu_command | 6);
+    }
+    dma();
+    assert_eq!(
+        unsafe { sentinel.read_volatile() },
+        0,
+        "same domain after no-sleep rollback"
+    );
+    unsafe {
+        ((edu_cfg + 4) as *mut u16).write_volatile((edu_command | 2) & !4);
+    }
+    crate::println!(
+        "pm-platform: invalid preflight and no-sleep rollback retained live DMA domain"
+    );
+    assert_eq!(
+        pm::system_suspend(request),
+        Err(dross_abi::Error::Busy),
+        "an ENTER recovery deadline must not be replayed"
+    );
+    rtc.cancel_checked(&alarm).expect("no-sleep RTC rollback");
+    runtime.finish_s3().expect("no-sleep firmware Abort");
+    runtime
+        .prepare_s3(vector)
+        .expect("fresh preparation after no-sleep Abort");
+    let fresh = runtime.arm_s3().expect("fresh SLP_TYP/wake mask");
+    alarm = rtc.arm_relative(20).expect("fresh recovery alarm");
+    runtime.enable_rtc_wake().expect("fresh RTC wake enable");
+    request.earliest_fire_ns = alarm.earliest_fire_us * 1000;
+    request.pm1a_sleep_value = fresh.a;
+    request.pm1b_sleep_value = fresh.b;
+    let original_fs = cpu::rdmsr(0xc0000100);
+    let original_gs = cpu::rdmsr(0xc0000102);
+    let original_xsave = mem::alloc_zeroed(1, 4096);
+    let mask = cpu::xsave_mask();
+    let pattern = [0x5au8; 32];
+    let cw = 0x077fu16;
+    let mxcsr = 0x3f80u32;
+    unsafe {
+        asm!("xsave64 [{}]",in(reg)original_xsave,in("eax")mask as u32,in("edx")(mask>>32)as u32);
+        asm!("fldcw [{cw}]","ldmxcsr [{mx}]",cw=in(reg)&cw,mx=in(reg)&mxcsr,options(nostack));
+        if mask & 4 != 0 {
+            asm!("vmovdqu ymm0, [{}]",in(reg)pattern.as_ptr(),options(nostack));
+        } else {
+            asm!("movdqu xmm0, [{}]",in(reg)pattern.as_ptr(),options(nostack));
+        }
+        cpu::wrmsr(0xc0000100, 0x12345678000);
+        cpu::wrmsr(0xc0000102, 0x23456789000);
+    }
+    request.operation = abi::ENTER;
+    crate::println!("pm-platform: entering exact private S3 boundary");
+    assert_eq!(
+        pm::system_suspend(request),
+        Ok(abi::KERNEL_READY | abi::RESUMED),
+        "platform must resume through FACS"
+    );
+    let mut got_cw = 0u16;
+    let mut got_mx = 0u32;
+    let mut got_pattern = [0u8; 32];
+    unsafe {
+        asm!("fnstcw [{cw}]","stmxcsr [{mx}]",cw=in(reg)&mut got_cw,mx=in(reg)&mut got_mx,options(nostack));
+        if mask & 4 != 0 {
+            asm!("vmovdqu [{}], ymm0",in(reg)got_pattern.as_mut_ptr(),options(nostack));
+        } else {
+            asm!("movdqu [{}], xmm0",in(reg)got_pattern.as_mut_ptr(),options(nostack));
+        }
+    }
+    assert_eq!(got_cw, cw);
+    assert_eq!(got_mx, mxcsr);
+    let len = if mask & 4 != 0 { 32 } else { 16 };
+    assert_eq!(&got_pattern[..len], &pattern[..len]);
+    assert_eq!(cpu::rdmsr(0xc0000100), 0x12345678000);
+    assert_eq!(cpu::rdmsr(0xc0000102), 0x23456789000);
+    unsafe {
+        asm!("xrstor64 [{}]",in(reg)original_xsave,in("eax")mask as u32,in("edx")(mask>>32)as u32);
+        cpu::wrmsr(0xc0000100, original_fs);
+        cpu::wrmsr(0xc0000102, original_gs);
+    }
+    mem::free_virt(original_xsave, 1);
+    crate::println!("pm-platform: exact-boundary live TLS/x87/MXCSR/vector state retained");
+    // This early test has no pcid. QEMU S3 resets EDU's BAR to zero, so do the
+    // fixture's equivalent of PPM1 Restore while BME is still verified off.
+    // Production performs this through pcid, never the kernel PM boundary.
+    unsafe {
+        let command = ((edu_cfg + 4) as *const u16).read_volatile();
+        assert_eq!(command & 4, 0);
+        ((edu_cfg + 4) as *mut u16).write_volatile(command & !2);
+        ((edu_cfg + 0x10) as *mut u32).write_volatile(edu_bar);
+        assert_eq!(((edu_cfg + 0x10) as *const u32).read_volatile(), edu_bar);
+        ((edu_cfg + 4) as *mut u16).write_volatile(command | 2);
+    }
+    rtc.cancel_checked(&alarm)
+        .expect("platform RTC cancel/readback");
+    runtime.finish_s3().expect("platform strict wake restore");
+    runtime.drain_work_bounded().expect("platform work drain");
+    for (at, command) in commands {
+        unsafe {
+            (at as *mut u16).write_volatile(command);
+        }
+    }
+    unsafe {
+        crate::println!(
+            "pm-platform: EDU after S3 id {:#x}, BAR {:#x}, command {:#x}, identity {:#x}, DMA {:#x}",
+            (edu_cfg as *const u32).read_volatile(),
+            ((edu_cfg + 0x10) as *const u32).read_volatile(),
+            ((edu_cfg + 4) as *const u16).read_volatile(),
+            (edu_regs as *const u32).read_volatile(),
+            ((edu_regs + 0x98) as *const u32).read_volatile()
+        );
+    }
+    dma();
+    crate::iommu::fault_interrupt();
+    assert_eq!(
+        unsafe { sentinel.read_volatile() },
+        0,
+        "same retained domain DMA after S3"
+    );
+    drop(domain);
+    dma();
+    assert_eq!(
+        unsafe { sentinel.read_volatile() },
+        0xaabbccdd,
+        "teardown must revoke retained DMA"
+    );
+    unsafe {
+        ((edu_cfg + 4) as *mut u16).write_volatile(edu_command);
+    }
+    crate::println!(
+        "pm-platform: original live domain/mapped frame survived S3, teardown revoked DMA"
+    );
+    smp::ipi_check();
+    crate::println!(
+        "pm-platform: exact private S3 boundary passed with {} retained CPUs and AMDVI",
+        smp::online()
+    );
+}

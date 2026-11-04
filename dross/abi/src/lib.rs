@@ -4,6 +4,7 @@
 //! a status in `rax` (0 or a negative `Error`) and a value in `rdx`. Kernel objects are named by handles: small
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
+pub mod pm;
 
 pub mod sys {
     pub const LOG: u64 = 0;
@@ -82,6 +83,8 @@ pub mod sys {
     /// (system resource, path, path length): a handle to the memory of the file at the path in the Unix tree, as a
     /// Linux program sees it, so that init can start a program from a root on disk (`unix` kernels).
     pub const UNIX_IMAGE: u64 = 54;
+    /// Private system PM boundary: (system WRITE, &pm::Request, 64). See pm.
+    pub const SYSTEM_SUSPEND: u64 = 55;
 }
 
 /// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).

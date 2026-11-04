@@ -20,6 +20,10 @@ pub fn present() -> bool {
     intel::present() || amd::present()
 }
 
+pub fn kernel_owned_bdf() -> Option<u16> {
+    amd::controller_bdf()
+}
+
 /// # Safety
 /// Every device must be quiesced with bus mastering off and the other CPUs
 /// parked. No domain operation may run until resume_for_pm completes.

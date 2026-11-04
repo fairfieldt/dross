@@ -24,7 +24,7 @@ mod memory;
 mod object;
 mod paging;
 mod pm;
-#[cfg(feature="pm-s3-test")]
+#[cfg(any(feature = "pm-s3-test", feature = "pm-platform-test"))]
 mod pm_qemu;
 mod process;
 mod qemu;
@@ -87,6 +87,9 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     #[cfg(feature = "audit-test")]
     object::audit_test();
     iommu::init(&acpi);
+    pm::configure_platform(&acpi);
+    #[cfg(feature = "pm-platform-test")]
+    pm_qemu::platform_test(info, &acpi);
     #[cfg(feature = "audit-test")]
     iommu::audit_test(&acpi);
     firmware::power_on_after_power_loss(&acpi);
@@ -126,6 +129,14 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     let image = Memory::module(m.phys, m.size);
     let (mine, theirs) = ChannelEnd::pair();
     let mut text = alloc::string::String::new();
+    let owners = [iommu::kernel_owned_bdf(), pm::platform_owned_bdf()];
+    if owners.iter().any(Option::is_some) {
+        text.push_str("kernel-owned-bdfs");
+        for bdf in owners.into_iter().flatten() {
+            text.push_str(&alloc::format!(" {bdf:#06x}"));
+        }
+        text.push('\n');
+    }
     let mut handles = Vec::new();
     let mut add = |name: &str, o: Object, text: &mut alloc::string::String| {
         text.push('@');

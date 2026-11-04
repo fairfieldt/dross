@@ -89,6 +89,7 @@ dependencies = [
  "acpi-runtime",
  "acpi-tables",
  "bootinfo",
+ "deck-power",
  "dross-abi",
  "linked_list_allocator",
  "noto-sans-mono-bitmap",

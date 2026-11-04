@@ -1,5 +1,5 @@
-//! CPU half of S3. No sleep syscall or SLP_EN write is provided here: the
-//! platform coordinator must first quiesce DMA and prepare firmware wake.
+//! CPU half of S3. The private platform boundary requires the coordinator to
+//! quiesce DMA and prepare firmware wake before its final sleep operation.
 //! Contexts retain the existing PerCpu/scheduler/GDT/TSS and user address space.
 use crate::{apic, cpu, mem, paging, smp, time};
 use bootinfo::BootInfo;
@@ -10,6 +10,16 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use dross_abi::Error;
+#[path = "pm_fch_policy.rs"]
+mod fch_policy;
+#[path = "pm_fch.rs"]
+mod fch;
+#[path = "pm_platform.rs"]
+mod platform;
+#[cfg(feature = "pm-platform-test")]
+pub use platform::audit_no_sleep;
+pub use platform::{configure as configure_platform, system_suspend};
+pub use fch::{controller_io_owned, owned_bdf as platform_owned_bdf};
 
 const RUNNING: u32 = 0;
 const REQUESTED: u32 = 1;
@@ -280,6 +290,13 @@ pub fn idle_safe_point() {
 }
 unsafe extern "C" fn ap_wait(index: u64) -> u64 {
     apic::timer_disarm();
+    // This AP's checkpoint/XSAVE and retained scheduler state must reach DRAM
+    // before S3 can remove its caches. A later BSP WBINVD does not substitute
+    // for flushing dirty data owned by every parked processor. Publish PARKED
+    // only after this barrier; final BSP cache flush covers its wake image.
+    unsafe {
+        asm!("wbinvd", options(nostack));
+    }
     STATES[index as usize].store(PARKED, Ordering::Release);
     while ACTIVE.load(Ordering::Acquire) {
         if STATES[index as usize].load(Ordering::Acquire) == MOCK_WAKE {
@@ -560,6 +577,19 @@ pub unsafe fn resume_aps(deadline_ns: u64) -> Result<(), Error> {
 pub fn release_aps() {
     ACTIVE.store(false, Ordering::Release);
     RELEASE.store(true, Ordering::Release);
+}
+pub fn wait_for_running(deadline_ns: u64) -> Result<(), Error> {
+    while STATES[1..smp::online() as usize]
+        .iter()
+        .any(|s| s.load(Ordering::Acquire) != RUNNING)
+    {
+        paging::serve_shootdown();
+        if time::now_ns() >= deadline_ns {
+            return Err(Error::TimedOut);
+        }
+        core::hint::spin_loop();
+    }
+    Ok(())
 }
 
 /// No S3 or device register changes: checkpoint/restore the existing CPU state

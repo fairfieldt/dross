@@ -36,6 +36,7 @@ const EVENT_TAIL: usize = 0x2018;
 const STATUS: usize = 0x2020;
 
 struct Unit {
+    bdf: u16,
     regs: u64,
     devices: u64,
     commands: u64,
@@ -209,6 +210,7 @@ pub fn init(acpi: &Acpi) {
     );
     let covered = coverage(h); // Validate all firmware requirements before changing hardware.
     let mut u = Unit {
+        bdf: h.bdf,
         regs: mem::map_mmio(h.base, 0x4000),
         devices: mem::alloc_zeroed(512, PAGE) - bootinfo::DIRECT_MAP,
         commands: mem::alloc_phys_zeroed(1),
@@ -398,6 +400,12 @@ pub fn fault_interrupt() {
     if let Some(u) = g.as_ref() {
         u.drain_events();
     }
+}
+
+/// PCI configuration ownership stays in the kernel even though pcid inventories
+/// this function. It must never be delegated or frozen as a peripheral.
+pub fn controller_bdf() -> Option<u16> {
+    without_interrupts(|| UNIT.lock().as_ref().map(|unit| unit.bdf))
 }
 
 struct Inner {

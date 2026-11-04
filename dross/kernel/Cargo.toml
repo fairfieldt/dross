@@ -18,6 +18,7 @@ spin = "0.10"
 linked_list_allocator = "0.10"
 dross-abi = { path = "../abi" }
 acpi-runtime = { path = "../acpi-runtime",optional=true }
+deck-power = { path = "../user/deck-power",optional=true }
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "size_32", "unicode-basic-latin"] }
 
 rand_chacha = { version = "=0.3.1", default-features = false, optional = true }
@@ -27,3 +28,4 @@ rand_core = { version = "=0.6.4", default-features = false, optional = true }
 unix = ["dep:rand_chacha", "dep:rand_core"]
 audit-test = []
 pm-s3-test = ["audit-test","dep:acpi-runtime"]
+pm-platform-test = ["audit-test","dep:acpi-runtime","dep:deck-power"]

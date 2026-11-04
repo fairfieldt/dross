@@ -497,6 +497,9 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             if a[2] == 0 || a[1] + a[2] > 0x10000 {
                 return Err(Error::InvalidArgs);
             }
+            if crate::pm::controller_io_owned(a[1], a[2]) {
+                return Err(Error::AccessDenied);
+            }
             p.enable_ports(a[1] as u16, a[2] as u32);
             // Reload this CPU's bitmap now; other CPUs load it at their next switch.
             let ports = p.ioports.lock();
@@ -604,6 +607,13 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 _ => return Err(Error::WrongType),
             }
             .map_err(|_| Error::NoResources)
+        }
+        sys::SYSTEM_SUSPEND => {
+            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
+            r.check(Kind::System, 0, 1)?;
+            if a[2] != dross_abi::pm::Request::BYTES as u64 || a[3..].iter().any(|&v|v!=0) {return Err(Error::InvalidArgs);}
+            let request=dross_abi::pm::Request::decode(&copy_in(&p,a[1],a[2])?)?;
+            crate::pm::system_suspend(request)
         }
         sys::SYSTEM_EXIT => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
