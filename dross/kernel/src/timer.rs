@@ -13,11 +13,13 @@ pub struct Timer {
     pub slot: AtomicUsize,
     pub signals: Arc<Signals>,
     state: Mutex<State>,
+    /// Run when it expires, with interrupts off as everywhere in the kernel.
+    expired: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 impl Timer {
     pub fn new() -> Result<Arc<Self>, Error> {
         let charge = crate::account::current().reserve(4096)?;
-        let timer = Arc::new(Self { _charge: charge, cpu: cpu::index(), slot: AtomicUsize::new(usize::MAX), signals: Signals::new(0), state: Mutex::new(State { generation: 0, deadline: FOREVER, armed: false }) });
+        let timer = Arc::new(Self { _charge: charge, cpu: cpu::index(), slot: AtomicUsize::new(usize::MAX), signals: Signals::new(0), state: Mutex::new(State { generation: 0, deadline: FOREVER, armed: false }), expired: Mutex::new(None) });
         let slot = sched::register_timer(&timer)?;
         timer.slot.store(slot, Ordering::Relaxed);
         Ok(timer)
@@ -36,11 +38,16 @@ impl Timer {
         Ok(())
     }
     pub fn cancel(&self) -> Result<(), Error> { self.arm(FOREVER) }
+    #[cfg(feature = "unix")]
+    pub fn on_expire(&self, run: Arc<dyn Fn() + Send + Sync>) { *self.expired.lock() = Some(run); }
     pub fn expire(&self, generation: u64, deadline: u64, now: u64) {
         let mut state = self.state.lock();
         if state.armed && state.generation == generation && state.deadline == deadline && deadline <= now {
             state.armed = false;
             self.signals.set(EXPIRED, EXPIRED);
+            drop(state);
+            let run = self.expired.lock().clone();
+            if let Some(run) = run { run(); }
         }
     }
 }

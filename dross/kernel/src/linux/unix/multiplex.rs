@@ -13,11 +13,20 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     if nfds > 1024 {
         return Err(EINVAL);
     }
-    if n == 270 && a[5] != 0 {
-        let mask = read_user(p, a[5], 16)?;
-        if u64::from_le_bytes(mask[..8].try_into().unwrap()) != 0 {
-            return Err(ENOSYS);
+    // pselect and ppoll: the mask for this wait. Each names it its own way.
+    let wait_mask = if n == 270 && a[5] != 0 {
+        let pair = read_user(p, a[5], 16)?;
+        match u64::from_le_bytes(pair[..8].try_into().unwrap()) {
+            0 => None,
+            set => Some(read_u64(p, set)?),
         }
+    } else if n == 271 && a[3] != 0 {
+        Some(read_u64(p, a[3])?)
+    } else {
+        None
+    };
+    if let Some(mask) = wait_mask {
+        super::signals::wait_with_mask(mask);
     }
     let size = nfds.div_ceil(64) as usize * 8;
     let mut wanted = Vec::new();

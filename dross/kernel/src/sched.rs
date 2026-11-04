@@ -68,6 +68,9 @@ pub struct Thread {
     pub fs_base: AtomicU64,
     /// Linux `CLONE_CHILD_CLEARTID`: zeroed and woken (futex) when the thread exits.
     pub clear_tid: AtomicU64,
+    /// Linux signal state: its mask, pending set and alternate stack.
+    #[cfg(feature = "unix")]
+    pub linux_signals: Mutex<crate::linux::unix::ThreadSignals>,
     /// None for the idle threads.
     pub process: Option<Arc<Process>>,
     pub cpu: u32,
@@ -117,6 +120,8 @@ impl Thread {
         if xsave != 0 { mem::free_virt(xsave, 1); }
         let stack = self.user_stack.lock().take();
         drop(stack);
+        #[cfg(feature = "unix")]
+        self.linux_signals.lock().exec();
         self.kernel_charge.lock().take();
     }
 }
@@ -245,6 +250,8 @@ pub fn init_cpu() {
         kernel_charge: Mutex::new(None),
         fs_base: AtomicU64::new(0),
         clear_tid: AtomicU64::new(0),
+        #[cfg(feature = "unix")]
+        linux_signals: Mutex::new(crate::linux::unix::ThreadSignals::new(0)),
         process: None,
         cpu: pc.index,
         kstack: AtomicU64::new(0),
@@ -358,6 +365,8 @@ fn spawn_with_stack(process: Arc<Process>, cpu_index: u32, mut regs: [u64; 22], 
         kernel_charge: Mutex::new(Some(kernel_charge)),
         fs_base: AtomicU64::new(fs_base),
         clear_tid: AtomicU64::new(0),
+        #[cfg(feature = "unix")]
+        linux_signals: Mutex::new(crate::linux::unix::ThreadSignals::new(if try_current_process().is_some() { current().linux_signals.lock().mask } else { 0 })),
         process: Some(process.clone()),
         cpu: cpu_index,
         kstack: AtomicU64::new(kstack),
@@ -440,6 +449,14 @@ pub fn wake(t: &Arc<Thread>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Gets a thread running on another CPU back into the kernel, where it looks for signals. One on this CPU is here already.
+#[cfg(feature = "unix")]
+pub fn kick(t: &Arc<Thread>) {
+    if t.cpu != cpu::this().index && t.state() == State::Running {
+        apic::send_ipi(cpu_of(t).apic_id, interrupts::RESCHED as u64);
     }
 }
 

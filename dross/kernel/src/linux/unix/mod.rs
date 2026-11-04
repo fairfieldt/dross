@@ -12,6 +12,8 @@ pub mod pty;
 mod signals;
 pub mod vfs;
 
+pub use signals::ThreadSignals;
+
 use super::*;
 use alloc::{
     string::String,
@@ -35,7 +37,7 @@ pub struct State {
     pub wait_event: AtomicU32,
     pub stopped: WaitCell<bool>,
     pub ctty: Mutex<Option<Arc<pty::Pty>>>,
-    pub saved_signals: Mutex<Vec<signals::Saved>>,
+    pub alarm: Mutex<signals::Alarm>,
     /// What it was started as, for /proc: NUL-separated arguments, and the program's path.
     pub cmdline: Mutex<Vec<u8>>,
     pub exe: Mutex<String>,
@@ -66,7 +68,7 @@ impl State {
             wait_event: AtomicU32::new(0),
             stopped: WaitCell::new(false),
             ctty: Mutex::new(None),
-            saved_signals: Mutex::new(Vec::new()),
+            alarm: Mutex::new(signals::Alarm::new()),
             cmdline: Mutex::new(Vec::new()),
             exe: Mutex::new(String::new()),
         }
@@ -104,6 +106,7 @@ pub fn exited(p: &Process) {
     if let Some(gate) = state(p).vfork.lock().take() {
         gate.update(|ready| *ready = true);
     }
+    signals::stop_alarm(p);
     if let Some(parent) = state(p).parent.lock().upgrade() {
         parent.linux.as_ref().unwrap().unix.children.update(|_| ());
         signals::send(&parent, 17);
@@ -112,8 +115,9 @@ pub fn exited(p: &Process) {
 pub fn user_return(frame: &mut Frame) {
     signals::user_return(frame);
 }
+/// Whether the calling thread has a signal to take, so that a wait should end.
 pub fn interrupted(p: &Process) -> bool {
-    state(p).pending.load(Ordering::Acquire) & !*linux(p).sigmask.lock() != 0
+    signals::deliverable(p, &sched::current()) != 0
 }
 pub fn signal_group(pgid: u32, sig: u32) {
     processes::signal_group(pgid, sig);

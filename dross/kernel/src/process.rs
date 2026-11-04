@@ -158,8 +158,6 @@ impl Process {
             if self.linux.is_some() {
                 let state = crate::linux::unix::state(self);
                 state.ctty.lock().take();
-                let saved = core::mem::take(&mut *state.saved_signals.lock());
-                drop(saved);
                 let children = state.children.with(core::mem::take);
                 drop(children);
             }
@@ -191,10 +189,35 @@ impl Process {
         }
     }
 
+    /// Wakes every thread, and gets any running on another CPU back into the kernel.
     #[cfg(feature = "unix")]
     pub fn wake_threads(&self) {
         let threads: Vec<_> = self.threads.lock().iter().filter_map(Weak::upgrade).collect();
-        for t in threads { sched::wake(&t); }
+        for t in threads {
+            sched::wake(&t);
+            sched::kick(&t);
+        }
+    }
+
+    /// The first thread still here.
+    #[cfg(feature = "unix")]
+    pub fn first_thread(&self) -> Option<Arc<Thread>> {
+        self.threads.lock().iter().find_map(Weak::upgrade).filter(|t| !t.killed())
+    }
+
+    #[cfg(feature = "unix")]
+    pub fn thread_with_tid(&self, tid: u32) -> Option<Arc<Thread>> {
+        self.threads.lock().iter().filter_map(Weak::upgrade).find(|t| t.tid == tid && !t.killed())
+    }
+
+    #[cfg(feature = "unix")]
+    pub fn kill_other_threads(&self, me: &Arc<Thread>) {
+        let threads: Vec<_> = self.threads.lock().iter().filter_map(Weak::upgrade).collect();
+        for t in threads {
+            if !Arc::ptr_eq(&t, me) {
+                t.kill();
+            }
+        }
     }
 
     pub fn enable_ports(&self, first: u16, count: u32) {

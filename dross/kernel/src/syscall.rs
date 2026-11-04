@@ -224,7 +224,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             if n == sys::PARK {
                 let expected = u32::try_from(a[1]).map_err(|_| Error::InvalidArgs)?;
-                crate::park::wait(&p, a[0], expected, sched::deadline_from_ns(a[2])).map(|_| 0)
+                crate::park::wait(&p, a[0], expected, sched::deadline_from_ns(a[2]), || false).map(|_| 0)
             } else {
                 crate::park::wake(&p, a[0], a[1])
             }
@@ -232,7 +232,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 ParkError::Changed => Error::ShouldWait,
                 ParkError::TimedOut => Error::TimedOut,
                 // The thread leaves on the way out of the kernel.
-                ParkError::Killed => Error::PeerClosed,
+                ParkError::Killed | ParkError::Interrupted => Error::PeerClosed,
                 ParkError::Fault => Error::InvalidArgs,
                 ParkError::NoMemory => Error::NoMemory,
             })

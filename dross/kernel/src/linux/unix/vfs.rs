@@ -23,6 +23,9 @@ pub struct Attr {
     pub ctime: u64,
 }
 pub struct Node {
+    /// Once a RAM file has been mapped shared, its contents and length are these rather than `data`.
+    shared: Mutex<Option<Arc<crate::memory::Memory>>>,
+    shared_len: AtomicU64,
     pub attr: Mutex<Attr>,
     /// A file's contents, a symlink's target.
     pub data: Mutex<Vec<u8>>,
@@ -126,7 +129,30 @@ impl Node {
         let remote=self.remote.as_ref().map(|r|Remote{mount:r.mount.clone(),path:Mutex::new(r.path.lock().clone()),size:AtomicU64::new(r.size.load(Ordering::Acquire)),inode:AtomicU64::new(r.inode.load(Ordering::Acquire)),links:AtomicU64::new(r.links.load(Ordering::Acquire)),listed:false.into(),content:Mutex::new(Weak::new())});
         // Writable regular files keep no bytes in Node.data; this detached view
         // prevents an old open target's metadata from changing its replacement.
-        Arc::new(Self{attr:Mutex::new(*self.attr.lock()),data:Mutex::new(Vec::new()),ino:self.ino,links:AtomicU64::new(self.links()),remote})
+        Arc::new(Self{attr:Mutex::new(*self.attr.lock()),data:Mutex::new(Vec::new()),shared:Mutex::new(None),shared_len:AtomicU64::new(0),ino:self.ino,links:AtomicU64::new(self.links()),remote})
+    }
+    /// A RAM file's memory once something has mapped it shared.
+    pub fn shared(&self) -> Option<Arc<crate::memory::Memory>> { self.shared.lock().clone() }
+    /// Moves a RAM file into a memory object of at least `end` bytes, so that shared mappings, read and write all see one
+    /// thing. It can't grow after that: its mappings hold this object.
+    pub fn share(&self, end: u64) -> Result<Arc<crate::memory::Memory>, Errno> {
+        let _tree = TREE.lock();
+        let mut shared = self.shared.lock();
+        if let Some(m) = shared.as_ref() {
+            return if end <= m.size() { Ok(m.clone()) } else { Err(ENOMEM) };
+        }
+        let mut data = self.data.lock();
+        let size = end.max(data.len() as u64).max(1).checked_add(4095).ok_or(ENOMEM)? & !4095;
+        if size > MAX_FILE as u64 {
+            return Err(ENOMEM);
+        }
+        let m = Arc::new(crate::memory::Memory::anonymous_paged_preemptible(size).map_err(|_| ENOMEM)?);
+        m.write(0, &data).map_err(|_| EFAULT)?;
+        self.shared_len.store(data.len() as u64, Ordering::Release);
+        BYTES.fetch_sub(data.len(), Ordering::Relaxed);
+        *data = Vec::new();
+        *shared = Some(m.clone());
+        Ok(m)
     }
     pub fn mount_root(&self)->bool{self.remote.as_ref().is_some_and(|r|*r.path.lock()=="/")}
     pub fn device(&self)->u64{self.remote.as_ref().map_or(1,|r|r.mount.device)}
@@ -148,6 +174,7 @@ impl Node {
     pub fn len(&self) -> u64 {
         match &self.remote {
             Some(r) if self.attr.lock().mode & 0o170000 != LINK => r.size.load(Ordering::Acquire),
+            _ if self.shared.lock().is_some() => self.shared_len.load(Ordering::Acquire),
             _ => self.data.lock().len() as u64,
         }
     }
@@ -183,6 +210,7 @@ impl Node {
     /// A file's whole contents as memory, to load a program from.
     pub fn image(&self) -> Result<Arc<crate::memory::Memory>, Errno> {
         if let Some(m) = self.content()? { return Ok(m); }
+        if let Some(m) = self.shared() { return Ok(m); }
         let data = self.data.lock();
         let m = crate::memory::Memory::anonymous((data.len() as u64).next_multiple_of(4096).max(4096), false, false).map_err(|_| ENOMEM)?;
         m.write(0, &data).map_err(|_| EFAULT)?;
@@ -228,6 +256,12 @@ impl Node {
             let mut out = Vec::new();
             out.try_reserve_exact(n).map_err(|_| ENOMEM)?;
             out.resize(n, 0);
+            m.read(from, &mut out).map_err(|_| 5)?;
+            return Ok(out);
+        }
+        if let Some(m) = self.shared() {
+            let from = offset.min(self.len());
+            let mut out = alloc::vec![0; len.min((self.len() - from) as usize)];
             m.read(from, &mut out).map_err(|_| 5)?;
             return Ok(out);
         }
@@ -293,7 +327,7 @@ fn new_node(tree: &mut Tree, attr: Attr, data: Vec<u8>, remote: Option<Remote>) 
     BYTES.fetch_add(data.len(), Ordering::Relaxed);
     let ino = tree.next;
     tree.next += 1;
-    Arc::new(Node { attr: Mutex::new(attr), data: Mutex::new(data), ino, links: AtomicU64::new(if attr.mode & 0o170000 == DIR { 2 } else { 1 }), remote })
+    Arc::new(Node { attr: Mutex::new(attr), data: Mutex::new(data), shared: Mutex::new(None), shared_len: AtomicU64::new(0), ino, links: AtomicU64::new(if attr.mode & 0o170000 == DIR { 2 } else { 1 }), remote })
 }
 /// What the kernel itself provides, whatever is on a root disk with the same names.
 const KERNEL_DIRS: [&str; 5] = ["/dev", "/proc", "/sys", "/tmp", "/run"];
@@ -437,6 +471,7 @@ pub fn init() {
         "/etc/dropbear",
         "/dev",
         "/dev/pts",
+        "/dev/shm",
         "/tmp",
         "/root",
         "/root/.ssh",
@@ -698,6 +733,17 @@ pub fn resize(node: &Node, size: usize) -> Result<(), Errno> {
     if size > MAX_FILE {
         return Err(28);
     }
+    if let Some(m) = node.shared() {
+        // Mappings hold this memory, so it can't be replaced by a larger one.
+        if size as u64 > m.size() {
+            return Err(28);
+        }
+        let old = node.shared_len.swap(size as u64, Ordering::AcqRel);
+        if (size as u64) < old {
+            m.write(size as u64, &alloc::vec![0; (old - size as u64) as usize]).map_err(|_| EFAULT)?;
+        }
+        return Ok(());
+    }
     let _tree = TREE.lock();
     let mut data = node.data.lock();
     let total = BYTES
@@ -727,6 +773,16 @@ pub fn write(node: &Node, offset: usize, bytes: &[u8], append: bool) -> Result<(
         let (written, end) = r.mount.write(&path, offset as u64, bytes, append)?;
         if written != 0 { r.size.fetch_max(end, Ordering::AcqRel); }
         return Ok((written, usize::try_from(end).map_err(|_| EINVAL)?));
+    }
+    if let Some(m) = node.shared() {
+        let offset = if append { node.shared_len.load(Ordering::Acquire) as usize } else { offset };
+        let end = offset.checked_add(bytes.len()).ok_or(28)?;
+        if end as u64 > m.size() {
+            return Err(28);
+        }
+        m.write(offset as u64, bytes).map_err(|_| EFAULT)?;
+        node.shared_len.fetch_max(end as u64, Ordering::AcqRel);
+        return Ok((bytes.len(), end));
     }
     let _tree = TREE.lock();
     let mut data = node.data.lock();

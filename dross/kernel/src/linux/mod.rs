@@ -257,7 +257,7 @@ fn park_errno(e: ParkError) -> Errno {
     match e {
         ParkError::Changed => EAGAIN,
         ParkError::TimedOut => ETIMEDOUT,
-        ParkError::Killed => EINTR,
+        ParkError::Killed | ParkError::Interrupted => EINTR,
         ParkError::Fault => EFAULT,
         ParkError::NoMemory => ENOMEM,
     }
@@ -268,7 +268,11 @@ fn futex_wake(p: &Process, addr: u64, n: u64) -> Result<u64, Errno> {
 }
 
 fn futex_wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64) -> R {
-    crate::park::wait(p, addr, val, deadline_tsc).map(|_| 0).map_err(park_errno)
+    #[cfg(feature = "unix")]
+    let interrupted = || unix::interrupted(p);
+    #[cfg(not(feature = "unix"))]
+    let interrupted = || false;
+    crate::park::wait(p, addr, val, deadline_tsc, interrupted).map(|_| 0).map_err(park_errno)
 }
 
 /// Clear-tid, then defer exit until syscall locals have released their references.
@@ -435,7 +439,7 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
     match n {
         // Files and I/O.
         0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 32 | 33 | 72 | 77 | 78 | 79 | 80 | 83 | 89 | 90 | 91 | 92 | 93 | 95
-        | 217 | 257 | 258 | 260 | 262 | 263 | 267 | 268 | 269 | 284 | 285 | 290 | 292 | 293 | 319 | 332 | 439 | 7 | 271 | 87 => {
+        | 217 | 257 | 258 | 260 | 262 | 263 | 267 | 268 | 269 | 284 | 285 | 290 | 292 | 293 | 295 | 296 | 319 | 327 | 328 | 332 | 439 | 7 | 271 | 87 => {
             fs::syscall(p, n, a)
         }
         // Sockets.
@@ -457,7 +461,37 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         }
         // brk: no heap that way (musl falls back to mmap).
         12 => Ok(0),
-        25 => Err(ENOMEM),
+        // mremap: shrinking in place, and growing by moving to new memory. A shared mapping can't move this way, since
+        // what shares it holds the old memory; musl's realloc copes with being told so.
+        25 => {
+            const MREMAP_MAYMOVE: u64 = 1;
+            let old = a[1].checked_add(4095).ok_or(EINVAL)? & !4095;
+            let new = a[2].checked_add(4095).ok_or(EINVAL)? & !4095;
+            if a[0] & 4095 != 0 || new == 0 || a[3] & !MREMAP_MAYMOVE != 0 {
+                return Err(EINVAL);
+            }
+            if new <= old {
+                if new < old {
+                    p.aspace.unmap_range(a[0] + new, old - new).map_err(|_| EINVAL)?;
+                }
+                return Ok(a[0]);
+            }
+            if a[3] & MREMAP_MAYMOVE == 0 {
+                return Err(ENOMEM);
+            }
+            let (memory, offset, flags, following) = p.aspace.lookup_mapping(a[0]).ok_or(EFAULT)?;
+            if following < old {
+                return Err(EFAULT);
+            }
+            if flags & crate::paging::FORK_SHARED != 0 {
+                return Err(ENOMEM);
+            }
+            let moved = Arc::new(crate::memory::Memory::anonymous_paged_preemptible(new).map_err(|_| ENOMEM)?);
+            moved.copy_from(0, &memory, offset, old).map_err(|_| ENOMEM)?;
+            let at = p.aspace.map_restricted(moved, 0, new, 0, flags, vm::READ | vm::WRITE | vm::EXECUTE).map_err(|_| ENOMEM)?;
+            p.aspace.unmap_range(a[0], old).map_err(|_| EINVAL)?;
+            Ok(at)
+        }
         26 | 28 | 149 | 150 | 151 | 152 => Ok(0),
         // Signals: kept, never delivered.
         13 => {
@@ -691,7 +725,35 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             Ok(0)
         }
         160 => Ok(0),
-        98 => write_user(p, a[1], &[0u8; 144]).map(|_| 0),
+        // getrusage: time on a CPU, not divided between user and kernel. Of the process, or nothing of its children.
+        98 => {
+            let mut usage = [0u8; 144];
+            if a[0] == 0 {
+                let ns = time::tsc_to_ns(p.cpu_tsc());
+                usage[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+                usage[8..16].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
+            }
+            write_user(p, a[1], &usage).map(|_| 0)
+        }
+        // sysinfo.
+        99 => {
+            let mut info = [0u8; 112];
+            let total = crate::mem::total_bytes();
+            info[..8].copy_from_slice(&(time::now_ns() / 1_000_000_000).to_le_bytes());
+            info[32..40].copy_from_slice(&total.to_le_bytes());
+            info[40..48].copy_from_slice(&crate::mem::free_bytes().to_le_bytes());
+            info[104..108].copy_from_slice(&1u32.to_le_bytes());
+            write_user(p, a[0], &info).map(|_| 0)
+        }
+        // times, in the 100 Hz clock ticks Linux always reports.
+        100 => {
+            let mut ticks = [0u8; 32];
+            ticks[..8].copy_from_slice(&(time::tsc_to_ns(p.cpu_tsc()) / 10_000_000).to_le_bytes());
+            if a[0] != 0 {
+                write_user(p, a[0], &ticks)?;
+            }
+            Ok(time::now_ns() / 10_000_000)
+        }
         157 => Ok(0),
         318 => {
             let len = a[1].min(1 << 20) as usize;

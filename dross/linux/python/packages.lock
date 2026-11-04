@@ -1,0 +1,74 @@
+{
+ "gdbm": {
+  "sha256": "3278ccba30b241168ca4ab93c919be805411b918fdc062f06d3684d12dc33ae3",
+  "version": "1.26-r0"
+ },
+ "libbz2": {
+  "sha256": "2737e2b23ed08d4911ee62cd0163b5f4bf0379cacf4dc35b23a00209584c98fd",
+  "version": "1.0.8-r6"
+ },
+ "libcrypto3": {
+  "sha256": "6632d758d8f5e9ea3b650fe966f23bbf9a202f8b8dceecac93da135dec5e3689",
+  "version": "3.5.9-r0"
+ },
+ "libexpat": {
+  "sha256": "e7e7408ea787ed06d00159b0ff1f9b65a63cf634f36d9e0fa7512ce2c489a503",
+  "version": "2.10.0-r0"
+ },
+ "libffi": {
+  "sha256": "6da1a19313a40c56cac756fb11e2c4d5267831e1c22fc8323f24c943c94da6e0",
+  "version": "3.5.2-r1"
+ },
+ "libgcc": {
+  "sha256": "393dcd32629f06d7d85409c272d142d0c082772d10b87ef55ee82f47de3be637",
+  "version": "15.2.0-r5"
+ },
+ "libncursesw": {
+  "sha256": "cf8caa8a88bc4ce9d9e395567fefaf9ef7fbd55c50ae6155b35c1b58f3755023",
+  "version": "6.6_p20260516-r0"
+ },
+ "libpanelw": {
+  "sha256": "057be8b1b788580f4cb72c382a6dcc03467d15bd69700f32192bd709e7a57a12",
+  "version": "6.6_p20260516-r0"
+ },
+ "libssl3": {
+  "sha256": "05e3393fb95aa5751ca2f9d242f659f6cff82c1cc7767cc2df4a086f7ad01877",
+  "version": "3.5.9-r0"
+ },
+ "libstdc++": {
+  "sha256": "14c987b556f5385a5db18376e788c75f37d85321b8dc1920d926ea7daac1d6f6",
+  "version": "15.2.0-r5"
+ },
+ "mpdecimal": {
+  "sha256": "1278f374bbc8b4aad674244458cca5fc63e0780a921138eef400d5db64381a31",
+  "version": "4.0.1-r0"
+ },
+ "ncurses-terminfo-base": {
+  "sha256": "ce83be6d0bd10584a53c3a5868cc1595ce5f0f8e0b621f8f7f70b6144e521fc9",
+  "version": "6.6_p20260516-r0"
+ },
+ "python3": {
+  "sha256": "32ae9c446a79f965f942ae704c5121fa4744c5fee76ec86955fe0fc9a6e6c412",
+  "version": "3.14.10-r1"
+ },
+ "python3-tests": {
+  "sha256": "9eea860af2024eced17417d99f9a279e71a85e415d38eb9a8dd5f85ece294e56",
+  "version": "3.14.10-r1"
+ },
+ "readline": {
+  "sha256": "766911ecb986a6c5cf0841a6b556cd1e9dbbf22b3559726de32416486cd15c81",
+  "version": "8.3.3-r1"
+ },
+ "sqlite-libs": {
+  "sha256": "a8a216e53d22faa3f04d2e3650c1991af66f8d0b42fadff5afcdb9afb60b19e5",
+  "version": "3.53.4-r0"
+ },
+ "xz-libs": {
+  "sha256": "ab362dd515ead04c31a6c302163248da7aa4813e283c971e6dd3f789b453a1d9",
+  "version": "5.8.4-r0"
+ },
+ "zlib": {
+  "sha256": "63aeea03c15a2f9018f81805cfc8aa926bdf5cd68921f22149c2fbb5d0ee9f47",
+  "version": "1.3.2-r1"
+ }
+}

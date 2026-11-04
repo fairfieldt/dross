@@ -29,7 +29,6 @@ fn inherit(parent: &Arc<Process>, child: &Arc<Process>) {
     let src = state(parent);
     let dst = state(child);
     linux(child).files.inherit(&linux(parent).files);
-    *linux(child).sigmask.lock() = *linux(parent).sigmask.lock();
     *linux(child).sigactions.lock() = *linux(parent).sigactions.lock();
     *dst.cwd.lock() = src.cwd.lock().clone();
     *dst.credentials.lock() = src.credentials.lock().clone();
@@ -39,15 +38,12 @@ fn inherit(parent: &Arc<Process>, child: &Arc<Process>) {
     dst.pgid.store(pgid(parent), Ordering::Relaxed);
     dst.sid.store(sid(parent), Ordering::Relaxed);
     *dst.ctty.lock() = src.ctty.lock().clone();
-    *dst.saved_signals.lock() = src.saved_signals.lock().clone();
     *dst.cmdline.lock() = src.cmdline.lock().clone();
     *dst.exe.lock() = src.exe.lock().clone();
 }
 fn fork(p: &Arc<Process>, f: &Frame, stack: u64, shared: bool) -> R {
-    // Stop-the-world fork of a multithreaded address space is not implemented yet.
-    if p.live_threads() != 1 {
-        return Err(EAGAIN);
-    }
+    // Only the calling thread goes on in the child, as on Linux. Memory other threads are changing meanwhile is as
+    // undefined as it is there: a program makes what its child needs consistent with pthread_atfork or by using exec.
     {
         let mut processes = PROCESSES.lock();
         processes.retain(|_, p| p.strong_count() != 0);
@@ -89,6 +85,7 @@ fn fork(p: &Arc<Process>, f: &Frame, stack: u64, shared: bool) -> R {
         sched::current().fs_base.load(Ordering::Relaxed),
     ).map_err(|_| ENOMEM)?;
     sched::copy_fpu_to(&thread);
+    thread.linux_signals.lock().fork_from(&sched::current().linux_signals.lock());
     state(p).children.update(|v| v.push(child.clone()));
     track(p);
     track(&child);
@@ -127,10 +124,19 @@ fn string_array(p: &Process, ptr: u64) -> Result<Vec<u8>, Errno> {
     }
     Err(7)
 }
-fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
-    if p.live_threads() != 1 {
-        return Err(EAGAIN);
+/// Ends the process's other threads, for exec, which replaces what they run in.
+fn stop_other_threads(p: &Arc<Process>) -> Result<(), Errno> {
+    let me = sched::current();
+    p.kill_other_threads(&me);
+    while p.live_threads() != 1 {
+        if me.killed() {
+            return Err(EINTR);
+        }
+        let _ = sched::sleep_ns(100_000);
     }
+    Ok(())
+}
+fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
     let path = read_cstr(p, a[0], 4096)?;
     let mut argv = string_array(p, a[1])?;
     let envp = string_array(p, a[2])?;
@@ -188,6 +194,7 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
     // A missing interpreter is ENOENT, as on Linux.
     .map_err(|e| if e == dross_abi::Error::NotFound { ENOENT } else { 8 })?;
     // Nothing changes until the full image has been validated and loaded.
+    stop_other_threads(p)?;
     p.aspace.replace_from(&loaded.aspace);
     if let Some(gate) = state(p).vfork.lock().take() {
         gate.update(|ready| *ready = true);
@@ -198,7 +205,7 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
             *action = [0; 4];
         }
     }
-    state(p).saved_signals.lock().clear();
+    sched::current().linux_signals.lock().exec();
     *state(p).cmdline.lock() = argv;
     *state(p).exe.lock() = vfs::lookup(&path, true).map_or(path, |(resolved, _)| resolved);
     sched::set_fs_base(0);
@@ -216,12 +223,71 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
     frame.rsp = sp;
     Ok(0)
 }
-fn wait(p: &Arc<Process>, a: [u64; 6]) -> R {
-    let wanted = a[0] as i32;
-    let options = a[2];
-    if options & !0xb != 0 {
+/// waitid: the same search as wait, with its answer as a siginfo.
+fn waitid(p: &Arc<Process>, a: [u64; 6]) -> R {
+    const P_ALL: u64 = 0;
+    const P_PID: u64 = 1;
+    const P_PGID: u64 = 2;
+    const WEXITED: u64 = 4;
+    const WNOWAIT: u64 = 0x0100_0000;
+    let wanted = match a[0] {
+        P_ALL => -1,
+        P_PID => a[1] as i32,
+        P_PGID => -(a[1] as i32),
+        _ => return Err(EINVAL),
+    };
+    let options = a[3];
+    if options & !(1 | 2 | WEXITED | 8 | WNOWAIT) != 0 || options & (2 | WEXITED | 8) == 0 {
         return Err(EINVAL);
     }
+    // wait always takes those that have exited. Asking only for others isn't something this finds.
+    if options & WEXITED == 0 {
+        return Err(EINVAL);
+    }
+    let Some((pid, status)) = wait_for(p, wanted, options & (1 | 2 | 8), options & WNOWAIT != 0)? else {
+        if a[2] != 0 {
+            write_user(p, a[2], &[0; 128])?;
+        }
+        return Ok(0);
+    };
+    if a[2] != 0 {
+        let (code, value) = if status & 0x7f == 0 {
+            (1, (status >> 8) & 0xff)
+        } else if status & 0xff == 0x7f {
+            (5, (status >> 8) & 0xff)
+        } else if status == 0xffff {
+            (6, 18)
+        } else {
+            (2, status & 0x7f)
+        };
+        let mut info = [0u8; 128];
+        info[..4].copy_from_slice(&17i32.to_le_bytes());
+        info[8..12].copy_from_slice(&(code as i32).to_le_bytes());
+        info[16..20].copy_from_slice(&pid.to_le_bytes());
+        info[24..28].copy_from_slice(&value.to_le_bytes());
+        write_user(p, a[2], &info)?;
+    }
+    if a[4] != 0 {
+        write_user(p, a[4], &[0; 144])?;
+    }
+    Ok(0)
+}
+fn wait(p: &Arc<Process>, a: [u64; 6]) -> R {
+    if a[2] & !0xb != 0 {
+        return Err(EINVAL);
+    }
+    let Some((pid, status)) = wait_for(p, a[0] as i32, a[2], false)? else { return Ok(0) };
+    if a[1] != 0 {
+        write_u32(p, a[1], status)?;
+    }
+    if a[3] != 0 {
+        write_user(p, a[3], &[0; 144])?;
+    }
+    Ok(pid as u64)
+}
+/// A child that matches and has something to report: its pid and wait status. `None` with WNOHANG if none yet.
+/// `peek` leaves it to be asked about again.
+fn wait_for(p: &Arc<Process>, wanted: i32, options: u64, peek: bool) -> Result<Option<(u32, u32)>, Errno> {
     loop {
         let result = state(p).children.with(|children| {
             let mut any = false;
@@ -260,11 +326,8 @@ fn wait(p: &Arc<Process>, a: [u64; 6]) -> R {
             } else {
                 (code as u32 & 255) << 8
             };
-            if a[1] != 0 {
-                write_u32(p, a[1], status)?;
-            }
-            if a[3] != 0 {
-                write_user(p, a[3], &[0; 144])?;
+            if peek {
+                return Ok(Some((pid, status)));
             }
             if exited {
                 state(p)
@@ -278,10 +341,10 @@ fn wait(p: &Arc<Process>, a: [u64; 6]) -> R {
                     }
                 });
             }
-            return Ok(pid as u64);
+            return Ok(Some((pid, status)));
         }
         if options & 1 != 0 {
-            return Ok(0);
+            return Ok(None);
         }
         if super::interrupted(p) {
             return Err(EINTR);
@@ -294,7 +357,7 @@ pub fn dispatch(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> Option<
     if n == 56 && a[0] & 0x10000 != 0 {
         return None;
     }
-    if !matches!(n, 56..=59 | 61 | 62 | 109..=112 | 121 | 124 | 200 | 234) {
+    if !matches!(n, 56..=59 | 61 | 62 | 109..=112 | 121 | 124 | 200 | 234 | 247) {
         return None;
     }
     Some(inner(p, f, n, a))
@@ -313,6 +376,7 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
         }
         59 => exec(p, f, a),
         61 => wait(p, a),
+        247 => waitid(p, a),
         110 => Ok(state(p).parent.lock().upgrade().map_or(1, |p| p.pid()) as u64),
         109 => {
             track(p);
@@ -378,8 +442,31 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             track(p);
             Ok(p.pid() as u64)
         }
-        62 | 200 | 234 => {
-            let sig = if n == 234 { a[2] } else { a[1] } as u32;
+        // tkill and tgkill: one thread.
+        200 | 234 => {
+            let (group, tid, sig) = if n == 234 { (Some(a[0] as u32), a[1] as u32, a[2] as u32) } else { (None, a[0] as u32, a[1] as u32) };
+            if sig > 64 {
+                return Err(EINVAL);
+            }
+            track(p);
+            let found = PROCESSES.lock().values().filter_map(Weak::upgrade).find_map(|t| {
+                if group.is_some_and(|g| g != t.pid()) {
+                    return None;
+                }
+                t.thread_with_tid(tid).map(|thread| (t, thread))
+            });
+            let (target, thread) = found.ok_or(3i64)?;
+            let uid = state(p).credentials.lock().uid[1];
+            if uid != 0 && uid != state(&target).credentials.lock().uid[0] {
+                return Err(1);
+            }
+            if sig != 0 {
+                super::signals::send_thread(&target, &thread, sig);
+            }
+            Ok(0)
+        }
+        62 => {
+            let sig = a[1] as u32;
             if sig > 64 {
                 Err(EINVAL)
             } else {

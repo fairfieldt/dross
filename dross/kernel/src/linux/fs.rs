@@ -272,13 +272,17 @@ impl File {
         let _ = write;
         match &self.kind {
             #[cfg(feature = "unix")]
-            // A mounted file's contents map directly; a RAM file maps as a copy.
+            // A mounted file's contents map directly. A RAM file moves into memory when first mapped so that it can be
+            // written; until then, others map it as a copy.
             Kind::Node(node) => {
                 if let Some(fd) = self.mounted() {
                     self.refresh()?;
                     return node.mapped(&fd, off.checked_add(len).ok_or(ENOMEM)?, write).map(Some);
                 }
-                Ok(node.content()?.filter(|m| off + len <= m.size()))
+                if write && node.remote.is_none() {
+                    return node.share(off.checked_add(len).ok_or(ENOMEM)?).map(Some);
+                }
+                Ok(node.content()?.or_else(|| node.shared()).filter(|m| off + len <= m.size()))
             }
             Kind::Data(_) => Ok(None),
             Kind::Memfd(m) => {
@@ -304,7 +308,10 @@ impl File {
             #[cfg(feature = "unix")]
             Kind::Node(node) => match if let Some(fd)=self.mounted(){self.refresh()?;Some(node.mapped(&fd,0,false)?)}else{node.content()?} {
                 Some(c) => m.copy_from(0, &c, off, len.min(c.size().saturating_sub(off))).map_err(|_| EINVAL)?,
-                None => put(&node.data.lock())?,
+                None => match node.shared() {
+                    Some(c) => m.copy_from(0, &c, off, len.min(c.size().saturating_sub(off))).map_err(|_| EINVAL)?,
+                    None => put(&node.data.lock())?,
+                },
             },
             Kind::Data(d) => put(d)?,
             Kind::Memfd(mf) => {
@@ -668,10 +675,21 @@ pub(super) fn stat(p: &Process, f: &File, ptr: u64) -> R {
     // Each file its own inode, the same through every descriptor of it: musl's dynamic linker takes a library whose
     // (st_dev, st_ino) it has seen for one it already loaded, and libgpud_drm finds its device's memfd that way.
     let ino = if let Kind::Data(d) = &f.kind { d.as_ptr() as u64 } else { f as *const File as u64 };
+    // A directory's own numbers: a program compares them with what stat says of its path, as Python's rmtree does.
     #[cfg(feature = "unix")]
-    let ino = match &f.kind { Kind::Node(node) => node.inode(), Kind::Pty(end) => end.pty.node.ino, _ => ino };
+    let directory = match &f.kind {
+        Kind::Dir(path) => super::unix::vfs::lookup(&alloc::format!("/{path}"), true).ok().map(|(_, node)| node),
+        _ => None,
+    };
     #[cfg(feature = "unix")]
-    if let Some(node) = match &f.kind { Kind::Node(n) => Some(n), Kind::Pty(end) => Some(&end.pty.node), _ => None } {
+    let ino = match (&f.kind, &directory) {
+        (_, Some(node)) => node.inode(),
+        (Kind::Node(node), _) => node.inode(),
+        (Kind::Pty(end), _) => end.pty.node.ino,
+        _ => ino,
+    };
+    #[cfg(feature = "unix")]
+    if let Some(node) = match &f.kind { Kind::Node(n) => Some(n), Kind::Pty(end) => Some(&end.pty.node), _ => directory.as_ref() } {
         st[0..8].copy_from_slice(&node.device().to_le_bytes());
         let attr = node.attr.lock(); st[28..32].copy_from_slice(&attr.uid.to_le_bytes()); st[32..36].copy_from_slice(&attr.gid.to_le_bytes());
     }
@@ -865,6 +883,21 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             let iov = read_iov(p, a[1], a[2])?;
             let d = gather(p, &iov)?;
             f.write(&d, None).map(|n| n as u64)
+        }
+        // preadv, pwritev, and their forms with flags, of which an offset of -1 means the file's position.
+        295 | 327 => {
+            let f = files.get(fd)?;
+            let iov = read_iov(p, a[1], a[2])?;
+            let total: u64 = iov.iter().map(|v| v.1).sum();
+            let at = (a[3] != u64::MAX).then_some(a[3]);
+            let d = f.read(p, total.min(16 << 20) as usize, at)?;
+            scatter(p, &iov, &d).map(|n| n as u64)
+        }
+        296 | 328 => {
+            let f = files.get(fd)?;
+            let iov = read_iov(p, a[1], a[2])?;
+            let d = gather(p, &iov)?;
+            f.write(&d, (a[3] != u64::MAX).then_some(a[3])).map(|n| n as u64)
         }
         // open, openat
         2 | 257 => {
