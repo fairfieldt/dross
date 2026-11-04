@@ -123,3 +123,28 @@ fn memory_requirements_and_variable_hid_are_retained() {
     corrupt[9] ^= 1;
     assert!(Ivrs::parse(&Sdt::parse(&corrupt).unwrap()).is_err());
 }
+
+#[test]
+fn deck_aliases_and_firmware_requesters_stay_out_of_pci_domains() {
+    let table = Sdt::parse(include_bytes!("steamdeck-lcd/IVRS")).unwrap();
+    let ivrs = Ivrs::parse(&table).unwrap();
+    let units: Vec<_> = ivrs.blocks().map(|b| match b.unwrap() {
+        Block::Hardware(h) => h,
+        _ => panic!("unexpected Deck memory requirement"),
+    }).collect();
+    assert_eq!(units.len(), 3);
+    let h = units.last().unwrap();
+    assert_eq!((h.kind, h.base, h.bdf, h.capability), (0x40, 0xa0200000, 2, 0x40));
+    for bdf in [0x400, 0x403, 0x404, 0x100, 0x300] {
+        let p = h.device_policy(bdf).unwrap();
+        assert!(p.attachable(), "normal PCI function {bdf:#x}");
+        assert_eq!(p.blocked_dte(), [1, 0, 0, 0]);
+    }
+    for bdf in [1, 2, 0xa0, 0xa5, 0xff00, 0xfffe, 0xffff] {
+        assert!(!h.device_policy(bdf).unwrap().attachable(), "protected {bdf:#x}");
+    }
+    let p = h.device_policy(0xa0).unwrap();
+    assert_eq!(p.flags, 0xd7);
+    assert_eq!(p.blocked_dte(), [1 | 1 << 62, 1 << 40, 0xc700_0000_0000_0000, 0]);
+    assert!(h.device_policy(0xa5).unwrap().shared);
+}

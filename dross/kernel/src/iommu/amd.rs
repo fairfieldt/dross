@@ -4,7 +4,8 @@
 //!
 //! Initial support is one segment-zero unit, four-level 4 KiB mappings, coherent
 //! tables, synchronous command completion and PCI MSI event logging. Firmware
-//! reserved-memory requirements and requester aliases fail closed during init.
+//! reserved-memory requirements fail closed during init. Shared alias groups and
+//! firmware-only requesters remain blocked and cannot receive PCI DMA domains.
 
 use crate::{firmware::Acpi, mem, memory::Memory, println};
 use acpi::ivrs::{Block, Hardware, Ivrs};
@@ -168,36 +169,7 @@ pub fn present() -> bool {
 }
 
 fn coverage(h: Hardware<'_>) -> Vec<bool> {
-    let mut covered = vec![false; 65536];
-    let mut first = None;
-    for entry in h.devices() {
-        let e = entry.expect("invalid IVHD device entry");
-        assert_eq!(
-            e.flags & 0x30,
-            0,
-            "AMD IOMMU firmware System Management DMA needs explicit support"
-        );
-        match e.kind {
-            0 => {}
-            1 => covered.fill(true),
-            2 | 0x46 => covered[e.bdf as usize] = true,
-            3 | 0x47 => {
-                assert!(first.is_none(), "nested IVHD range");
-                first = Some(e.bdf);
-            }
-            4 => {
-                let start = first.take().expect("IVHD range end without start");
-                assert!(start <= e.bdf, "inverted IVHD range");
-                covered[start as usize..=e.bdf as usize].fill(true);
-            }
-            // Interrupt sources have no general-purpose DMA domain. Interrupt remapping stays disabled.
-            0x48 => {}
-            _ => panic!("AMD IOMMU unsupported IVHD device entry {:#x}", e.kind),
-        }
-    }
-    assert!(first.is_none(), "unterminated IVHD range");
-    covered[h.bdf as usize] = false;
-    covered
+    (0..=u16::MAX).map(|bdf| h.device_policy(bdf).expect("invalid/unsupported IVHD routing").attachable()).collect()
 }
 
 pub fn init(acpi: &Acpi) {
@@ -251,9 +223,13 @@ pub fn init(acpi: &Acpi) {
         features & (1 << 6) != 0,
         "AMD IOMMU needs invalidate-all support"
     );
-    // V=0 means passthrough on AMD. V=1, TV=0 terminates translation until explicitly attached.
+    // V=0 means passthrough on AMD. Retain firmware interrupt/System Management
+    // policy while blocking ordinary DMA; protected requester IDs cannot attach.
     for bdf in 0..=u16::MAX {
-        unsafe { u.dte(bdf).write_volatile(1) };
+        let dte = h.device_policy(bdf).unwrap().blocked_dte();
+        for (word, value) in dte.into_iter().enumerate() {
+            unsafe { u.dte(bdf).add(word).write_volatile(value) };
+        }
     }
     unsafe { core::arch::asm!("sfence", options(nostack)) };
     u.write(CONTROL, 0);
@@ -270,9 +246,8 @@ pub fn init(acpi: &Acpi) {
     u.write(CONTROL, 1 << 10 | 1 << 12 | 1 << 2 | 1 << 3 | 1);
     u.enqueue([8 << 60, 0]);
     for bdf in 0..=u16::MAX {
-        if u.covered[bdf as usize] {
-            u.invalidate_device(bdf);
-        }
+        // Also invalidate protected/aliased requester IDs, whose initial policy changed.
+        u.invalidate_device(bdf);
     }
     u.sync();
     println!(
@@ -612,6 +587,20 @@ fn audit_unattached_dma(acpi: &Acpi) {
             );
         };
         attempt();
+        // SysMgt=1 needs IW for interrupt delivery on affected AMD parts. TV=0
+        // must still deny ordinary DMA, even with those firmware-only flags.
+        for (word0, word1) in [(1 | WRITE, 1 << 40), (1, 0)] {
+            without_interrupts(|| {
+                let g = UNIT.lock();
+                let u = g.as_ref().unwrap();
+                u.dte(0x10).write_volatile(word0);
+                u.dte(0x10).add(1).write_volatile(word1);
+                core::arch::asm!("sfence", options(nostack));
+                u.invalidate_device(0x10);
+                u.sync();
+            });
+            attempt();
+        }
         let domain = Domain::new().unwrap();
         domain.attach(0x10).unwrap();
         domain

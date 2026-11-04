@@ -40,6 +40,38 @@ pub struct Device<'a> {
     pub bytes: &'a [u8],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutingError { Table(Error), Invalid, Unsupported }
+
+/// Per-requester firmware policy. Aliased, ACPI-only and interrupt-source IDs
+/// cannot receive independent PCI DMA domains.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DevicePolicy {
+    pub covered: bool,
+    pub flags: u8,
+    pub shared: bool,
+    pub special: bool,
+}
+
+impl DevicePolicy {
+    pub fn attachable(self) -> bool {
+        self.covered && !self.shared && !self.special && self.flags & 0x30 == 0
+    }
+    fn cover(&mut self, bdf: u16, first: u16, last: u16, flags: u8) {
+        if first <= bdf && bdf <= last { self.covered = true; self.flags = flags; }
+    }
+    /// V=1/TV=0 blocks ordinary DMA. Preserve firmware interrupt/System
+    /// Management flags as Linux set_dev_entry_from_acpi_range does. System
+    /// Management requesters are never attachable; SysMgt=1 also needs IW for
+    /// AMD erratum 63, independent of the normal blocked translation state.
+    pub fn blocked_dte(self) -> [u64; 4] {
+        let f = self.flags as u64;
+        [1 | if f >> 4 & 3 == 1 { 1 << 62 } else { 0 },
+         (f >> 4 & 3) << 40,
+         (f & 7) << 56 | (f & 0xc0) << 56, 0]
+    }
+}
+
 impl<'a> Ivrs<'a> {
     pub fn parse(table: &Sdt<'a>) -> Result<Self, Error> {
         if table.header.signature != *b"IVRS" {
@@ -103,6 +135,60 @@ impl<'a> Ivrs<'a> {
 }
 
 impl<'a> Hardware<'a> {
+    /// Allocation-free routing validation. Shared alias groups stay blocked
+    /// until a group-aware domain API exists; unrelated PCI functions remain
+    /// usable. Offsets and entry sizes come from the validated device iterator.
+    pub fn device_policy(&self, bdf: u16) -> Result<DevicePolicy, RoutingError> {
+        let mut policy = DevicePolicy::default();
+        let mut range: Option<(u16, u8, Option<u16>)> = None;
+        for entry in self.devices() {
+            let e = entry.map_err(RoutingError::Table)?;
+            if e.flags & 8 != 0 { return Err(RoutingError::Unsupported); }
+            let alias = || u16::from_le_bytes([e.bytes[5], e.bytes[6]]);
+            match e.kind {
+                0 => {},
+                1 => policy.cover(bdf, 0, u16::MAX, e.flags),
+                2 => policy.cover(bdf, e.bdf, e.bdf, e.flags),
+                3 | 0x43 | 0x47 => {
+                    if range.is_some() { return Err(RoutingError::Invalid); }
+                    if e.kind == 0x47 && e.bytes[4..8] != [0; 4] { return Err(RoutingError::Unsupported); }
+                    range = Some((e.bdf, e.flags, if e.kind == 0x43 { Some(alias()) } else { None }));
+                },
+                4 => {
+                    let (first, flags, alias) = range.take().ok_or(RoutingError::Invalid)?;
+                    if first > e.bdf { return Err(RoutingError::Invalid); }
+                    policy.cover(bdf, first, e.bdf, flags);
+                    if let Some(alias) = alias {
+                        policy.cover(bdf, alias, alias, flags);
+                        policy.shared |= (first..=e.bdf).contains(&bdf) || bdf == alias;
+                    }
+                },
+                0x42 => {
+                    policy.cover(bdf, e.bdf, e.bdf, e.flags);
+                    policy.cover(bdf, alias(), alias(), e.flags);
+                    policy.shared |= bdf == e.bdf || bdf == alias();
+                },
+                0x46 => {
+                    if e.bytes[4..8] != [0; 4] { return Err(RoutingError::Unsupported); }
+                    policy.cover(bdf, e.bdf, e.bdf, e.flags);
+                },
+                0x48 => {
+                    if !matches!(e.bytes[7], 1 | 2) { return Err(RoutingError::Unsupported); }
+                    policy.cover(bdf, alias(), alias(), e.flags);
+                    policy.special |= bdf == alias();
+                },
+                0xf0 => {
+                    policy.cover(bdf, e.bdf, e.bdf, e.flags);
+                    policy.special |= bdf == e.bdf;
+                },
+                _ => return Err(RoutingError::Unsupported),
+            }
+        }
+        if range.is_some() { return Err(RoutingError::Invalid); }
+        policy.special |= bdf == self.bdf;
+        Ok(policy)
+    }
+
     pub fn devices(&self) -> impl Iterator<Item = Result<Device<'a>, Error>> + 'a {
         let mut bytes = self.entries;
         core::iter::from_fn(move || {
