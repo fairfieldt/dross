@@ -81,7 +81,7 @@ impl RtcIo for RtcPorts {
     }
 }
 
-fn rtc_check(b: &Bootstrap) -> i32 {
+fn rtc_check(b: &Bootstrap, fire: bool) -> i32 {
     let nmi_masked = match b.value("rtc-nmi-mask") {
         Some("0") => false,
         Some("1") => true,
@@ -97,6 +97,25 @@ fn rtc_check(b: &Bootstrap) -> i32 {
     // Deck LCD FADT DAY_ALRM=0x0d, MON_ALRM=0. Kernel clock initialization has
     // already read the RTC before init; this one-shot is its exclusive owner.
     let mut rtc = Rtc::new(RtcPorts { nmi_masked }, 50_000, 0x0d, 0);
+    if fire {
+        println!("deck-power: RTC fire check begin, +3s, awake, NMI masked={nmi_masked}");
+        return match rtc.check_fire_relative(3) {
+            Ok(check) => {
+                println!("deck-power: RTC fire check passed, time={:02}:{:02}:{:02} target={:02}:{:02}:{:02} elapsed={}us flags={:#x} control={:#x} day={:x?}->{:x?}; original alarm restored, AIE off",
+                    check.before.hour,check.before.minute,check.before.second,
+                    check.target.hour,check.target.minute,check.target.second,
+                    check.elapsed_us,check.flags,check.original_control,check.day_before,check.day_armed);
+                if let Some(ready) = b.handle("ready") {
+                    if let Err(error) = sys::channel_write(ready,b"deck-power rtc-fired-restored\n",&[]) {
+                        println!("deck-power: RTC fire readiness failed {error:?}");
+                        return 1;
+                    }
+                }
+                0
+            }
+            Err(error) => { println!("deck-power: RTC fire check failed {error:?}; no readiness"); 1 }
+        };
+    }
     println!("deck-power: RTC check begin, +30s, NMI masked={nmi_masked}");
     match rtc.check_relative(30) {
         Ok(check) => {
@@ -235,8 +254,13 @@ fn main(handle: Handle) -> i32 {
         Ok(0x00a0),
         "not the EFCH SMBus"
     );
+    match b.value("rtc-fire-check") {
+        Some("1") if b.value("rtc-check").is_none_or(|v|v=="0") => return rtc_check(&b,true),
+        None | Some("0") => {}
+        Some(_) => { println!("deck-power: invalid or conflicting RTC check mode"); return 1; }
+    }
     match b.value("rtc-check") {
-        Some("1") => return rtc_check(&b),
+        Some("1") => return rtc_check(&b,false),
         None | Some("0") => {}
         Some(_) => {
             println!("deck-power: rtc-check must be 0 or 1");

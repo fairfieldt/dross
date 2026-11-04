@@ -65,6 +65,16 @@ pub struct AlarmCheck {
     pub target: Time,
     pub original_control: u8,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct AlarmFireCheck {
+    pub before: Time,
+    pub target: Time,
+    pub elapsed_us: u64,
+    pub flags: u8,
+    pub original_control: u8,
+    pub day_before: Option<u8>,
+    pub day_armed: Option<u8>,
+}
 pub struct Rtc<I> {
     io: I,
     timeout_us: u64,
@@ -168,7 +178,8 @@ impl<I: RtcIo> Rtc<I> {
             return Err(Error::Readback);
         }
         if let (Some(index), Some(expected)) = (self.day_alarm, saved.day) {
-            if self.read(index, start)? & 0x3f != expected & 0x3f {
+            let mask = if index == 0x0d { 0xff } else { 0x3f };
+            if self.read(index, start)? & mask != expected & mask {
                 return Err(Error::Readback);
             }
         }
@@ -220,7 +231,11 @@ impl<I: RtcIo> Rtc<I> {
             second,
             minute,
             hour,
-            day: saved.day.map(|_| 0xff),
+            // AMD FCH RTCDateAlarm low6 is a BCD date comparator: zero
+            // excludes it. RegD bit6 is a separate scratch bit, bit7 is VRT.
+            // Preserve both instead of writing an invalid date plus scratch1.
+            // PPR55772-A1 Rev3.08 printed369; results/deck-20261104/rtc-date-fix-1/.
+            day: saved.day.map(|value| value & !0x3f),
             month: saved.month.map(|_| 0xff),
         };
         // Retain the original even when the initial programming or rollback
@@ -335,6 +350,45 @@ impl<I: RtcIo> Rtc<I> {
             target,
             original_control: saved.control,
         })
+    }
+    /// Awake diagnostic, with sole ownership of index/data and registerC.
+    /// Observe a fresh AF+IRQF at the checked deadline, then restore the exact
+    /// original alarm/control fields before success. Never enters an S-state.
+    pub fn check_fire_relative(&mut self, seconds: u32) -> Result<AlarmFireCheck> {
+        if !(2..=60).contains(&seconds) { return Err(Error::Range); }
+        let start = self.io.now_us();
+        let (before, saved) = self.snapshot(start)?;
+        let alarm = match self.arm_relative(seconds) {
+            Ok(alarm) => alarm,
+            Err(error) => {
+                if error == Error::RollbackFailed { self.recover()?; }
+                return Err(error);
+            }
+        };
+        let observed = (|| {
+            let end = start.checked_add((u64::from(seconds) + 2) * 1_000_000)
+                .ok_or(Error::Range)?;
+            loop {
+                let now = self.io.now_us();
+                if now >= end { return Err(Error::Timeout); }
+                let flags = self.read(0x0c, now)?;
+                if flags & 0x20 != 0 {
+                    if flags & 0x80 == 0 || now < alarm.earliest_fire_us {
+                        return Err(Error::Readback);
+                    }
+                    return Ok((flags, now.wrapping_sub(start)));
+                }
+                self.io.relax();
+            }
+        })();
+        if let Err(error) = self.cancel_checked(&alarm) {
+            self.recover()?;
+            return Err(error);
+        }
+        let (flags, elapsed_us) = observed?;
+        Ok(AlarmFireCheck { before, target: alarm.target, elapsed_us, flags,
+            original_control: saved.control, day_before: saved.day,
+            day_armed: saved.day.map(|value| value & !0x3f) })
     }
 }
 fn decode_number(value: u8, binary: bool) -> Result<u8> {
@@ -533,7 +587,7 @@ mod tests {
                 rtc.io.regs[1],
                 rtc.io.regs[0x0d]
             ),
-            (0, 0, 0x15, 0xff)
+            (0, 0, 0x15, 0x80)
         );
         rtc.cancel(alarm).unwrap();
         let io = rtc.into_inner();
@@ -713,5 +767,97 @@ mod tests {
         rtc.recover().unwrap();
         assert_eq!(rtc.io.regs, original);
         assert!(rtc.pending_restore.is_none());
+    }
+
+    /// FCH PPR55772 printed368-369: AF requires seconds/minutes/hours and,
+    /// when low6 DateAlarm is nonzero, its BCD date comparator to match.
+    /// This deliberately does not implement generic invalid-date wildcards.
+    struct FchRtc {
+        io: Io,
+        suppress_alarm: bool,
+        early_flags: u8,
+    }
+    impl FchRtc {
+        fn new() -> Self {
+            let mut io=Io::new(2,0x23,0x59,0x58);
+            io.masked=false;
+            io.regs[7]=0x04;
+            io.regs[0x0d]=0xc4; // VRT1, scratch1, old date comparator4.
+            Self {io,suppress_alarm:false,early_flags:0}
+        }
+    }
+    impl RtcIo for FchRtc {
+        fn nmi_masked(&mut self)->bool {self.io.nmi_masked()}
+        fn select(&mut self,index:u8){self.io.select(index);}
+        fn read_data(&mut self)->u8 {
+            let value=self.io.read_data();
+            if self.io.index==0x0c {self.io.regs[0x0c]=0;}
+            value
+        }
+        fn write_data(&mut self,value:u8){
+            let vrt=self.io.regs[0x0d]&0x80;
+            self.io.write_data(value);
+            if self.io.index==0x0d {self.io.regs[0x0d]=(value&0x7f)|vrt;}
+        }
+        fn now_us(&mut self)->u64 {self.io.now}
+        fn relax(&mut self){
+            self.io.now+=1_000_000;
+            let before=decode_time(2,self.io.regs[4],self.io.regs[2],self.io.regs[0]).unwrap();
+            let next=Time::from_seconds(before.seconds()+1);
+            let (second,minute,hour)=encode_time(2,next);
+            self.io.regs[0]=second;self.io.regs[2]=minute;self.io.regs[4]=hour;
+            if next.seconds()==0 {self.io.regs[7]=0x05;}
+            if self.early_flags!=0 {self.io.regs[0xc]|=self.early_flags;}
+            let day=self.io.regs[0xd]&0x3f;
+            if !self.suppress_alarm && (day==0 || day==self.io.regs[7])
+                && hour==self.io.regs[5] && minute==self.io.regs[3] && second==self.io.regs[1]
+            {
+                self.io.regs[0xc]|=0x20;
+                if self.io.regs[0xb]&0x20!=0 {self.io.regs[0xc]|=0x80;}
+            }
+        }
+    }
+    #[test]
+    fn fch_documented_comparator_rejects_old_ff_encoding() {
+        let mut rtc=Rtc::new(FchRtc::new(),50_000,0xd,0);
+        let alarm=rtc.arm_relative(3).unwrap();
+        rtc.io.io.regs[0xd]=0xff; // Reproduce the previous arm encoding.
+        for _ in 0..3 {rtc.io.relax();}
+        assert_eq!(rtc.io.io.regs[0xc]&0xa0,0);
+        rtc.cancel(alarm).unwrap();
+        assert_eq!(rtc.io.io.regs[0xd],0xc4);
+    }
+    #[test]
+    fn awake_fch_alarm_fires_across_midnight_and_restores_scratch_and_configuration() {
+        let mut rtc=Rtc::new(FchRtc::new(),50_000,0xd,0);
+        let check=rtc.check_fire_relative(3).unwrap();
+        assert_eq!(check.before.seconds(),86398);
+        assert_eq!(check.target.seconds(),1);
+        assert_eq!(check.elapsed_us,3_000_000);
+        assert_eq!(check.flags&0xa0,0xa0);
+        assert_eq!((check.day_before,check.day_armed),(Some(0xc4),Some(0xc0)));
+        assert_eq!((rtc.io.io.regs[1],rtc.io.io.regs[3],rtc.io.io.regs[5],rtc.io.io.regs[0xb],rtc.io.io.regs[0xd]),(0x11,0x22,3,2,0xc4));
+        assert!(rtc.pending_restore.is_none());
+        assert!(rtc.io.io.selects.iter().all(|i|i&0x80==0));
+        assert!(rtc.io.io.writes.iter().all(|&(i,_)|matches!(i,1|3|5|0xb|0xd)));
+    }
+    #[test]
+    fn awake_alarm_timeout_and_early_or_unenabled_flags_restore_before_error() {
+        for flags in [0,0x20,0xa0] {
+            let mut io=FchRtc::new();io.suppress_alarm=true;io.early_flags=flags;
+            let mut rtc=Rtc::new(io,50_000,0xd,0);
+            assert_eq!(rtc.check_fire_relative(3).unwrap_err(),if flags==0{Error::Timeout}else{Error::Readback});
+            assert_eq!(rtc.io.io.regs[0xb],2);
+            assert_eq!(rtc.io.io.regs[0xd],0xc4);
+            assert_eq!((rtc.io.io.regs[1],rtc.io.io.regs[3],rtc.io.io.regs[5]),(0x11,0x22,3));
+            assert!(rtc.pending_restore.is_none());
+        }
+    }
+    #[test]
+    fn awake_alarm_rejects_existing_interrupt_owner_without_writes() {
+        let mut io=FchRtc::new();io.io.regs[0xb]=0x22;
+        let mut rtc=Rtc::new(io,50_000,0xd,0);
+        assert_eq!(rtc.check_fire_relative(3).unwrap_err(),Error::InterruptsEnabled);
+        assert!(rtc.io.io.writes.is_empty());
     }
 }
