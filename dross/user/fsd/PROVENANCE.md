@@ -48,6 +48,8 @@ that revision. Local changes are recorded in `patches/`:
   no error; and keeps the allocator's goal on the disk. After a file took the disk's last
   block, the next goal was in a group that doesn't exist, whose zeroed descriptor failed its
   checksum and latched the mount.
+- `0013-tell-the-port-what-is-journaled.patch` tells the port which blocks go into the journal,
+  so that it holds back file data for them until a checkpoint.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

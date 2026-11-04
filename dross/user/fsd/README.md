@@ -137,22 +137,30 @@ status and zero residue. A transport failure returns an error, and so does a
 rejected flush, unless the disk also reports no write cache (MODE SENSE, asked only
 after the rejection), which leaves nothing to flush. Some USB sticks do this.
 
-A writable mount queues device writes in 32 MiB of memory, and a drain sends them in
-this order, with a flush after each step:
+A writable mount queues device writes in 32 MiB of memory. A commit sends part of them,
+with a flush after each step:
 
 1. file data and journal blocks, so a commit block never describes what isn't stable;
-2. commit blocks: if one is lost, replay stops there and ignores later transactions;
+2. commit blocks: if one is lost, replay stops there and ignores later transactions.
+
+Metadata for its home location and the journal's tail stay in the queue, where reads
+see them. A checkpoint commits and then sends those:
+
 3. metadata in its home location, the last version of each block;
 4. the journal's tail.
 
-Every committed transaction is checkpointed, so the journal is empty after a drain
-and replay only sees transactions of the current queue. Data for a block freed since
-the last drain drains first: replay could otherwise write an old metadata block over
-it. fsync, fdatasync, syncfs and sync drain and wait. Otherwise a drain comes within
-5 s, or when the queue or half the journal fills, so as on ext4 a crash can lose the
-last seconds of operations that weren't synced, and leaves the filesystem consistent
-with those operations in order. An error reported by a drain may therefore arrive on
-a later call than the write it belongs to.
+So replay can see every transaction since the last checkpoint. fsync, fdatasync, syncfs
+and sync commit and wait, which is two flushes. Otherwise a commit comes within 5 s, or
+when the queue fills, so as on ext4 a crash can lose the last seconds of operations that
+weren't synced, and leaves the filesystem consistent with those operations in order. A
+checkpoint comes within 30 s, when half the journal is used, when the queue is full of
+metadata, and at unmount. An error reported by a commit may arrive on a later call than
+the write it belongs to.
+
+File data can't go just anywhere. Data for a block freed since the last commit waits for
+a commit, or a crash could show it in the file that held the block. Data for a block
+journaled since the last checkpoint waits for a checkpoint, or replay could write old
+metadata over it.
 
 The adapter refuses device writes independently when mounted read-only. It latches
 write and flush failures, failed reads of metadata and detected metadata checksum
@@ -166,7 +174,7 @@ partially completed write; recovery is not a promise of application-level atomic
 A device must truthfully implement SYNCHRONIZE CACHE for those guarantees to hold.
 
 A planned reboot (`reboot`, `reboot -f`, init.conf's `reboot`) asks each mount to finish: UNMOUNT writes back mappings,
-drains, stops the journal and marks the disk clean, then fsd exits, and nothing needs replaying at the next mount. The
+checkpoints, stops the journal and marks the disk clean, then fsd exits, and nothing needs replaying at the next mount. The
 kernel waits 20 s at most and resets anyway; a disk left unfinished is what a power cut leaves, and just as safe.
 
 ## Block channel
