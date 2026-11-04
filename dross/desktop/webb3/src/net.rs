@@ -246,7 +246,7 @@ fn start_result(client: &Client, command: &Value) -> Result<String, Error> {
         if let Some(session) = id(&state) {
             return Ok(session);
         }
-        if let Some("failed" | "rejected") = state.get("state").and_then(Value::as_str) {
+        if let Some("failed" | "expired" | "canceled") = state.get("state").and_then(Value::as_str) {
             let why = state.get("error").and_then(Value::as_str).unwrap_or("").to_string();
             return Err(Error::Status(422, why));
         }
