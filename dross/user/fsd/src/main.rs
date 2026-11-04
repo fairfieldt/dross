@@ -235,6 +235,16 @@ unsafe extern "C" fn fsd_blocks(write: i32, at: u64, count: u32, buf: *mut u8) -
     };
     d.blocks(write != 0, at, count, buf, len).err().unwrap_or(0) as i32
 }
+/// The memory the adapter queues writes in: more than this process's heap should hold, and only writable mounts use it.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fsd_queue_memory(bytes: usize) -> *mut core::ffi::c_void {
+    let bytes = (bytes as u64 + 4095) & !4095;
+    let Ok(memory) = sys::mem_create(bytes, 0) else { return core::ptr::null_mut() };
+    match sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE) {
+        Ok(at) => at as *mut core::ffi::c_void,
+        Err(_) => core::ptr::null_mut(),
+    }
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsd_flush() -> i32 {
     let disk = DISK.load(Ordering::Relaxed);
@@ -774,6 +784,7 @@ fn main(boot: Handle) -> i32 {
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
     loop {
         let mut progress = false;
+        let _ = unsafe { lwext4::oscar_maintain() };
         // A megabyte of one large read at a time, then whatever else has come in. A writable mount finishes the read
         // first, so that it doesn't see a later write.
         while !background.is_empty() {
@@ -804,6 +815,7 @@ fn main(boot: Handle) -> i32 {
             match sys::channel_read(ch, &mut req, &mut [], 0) {
                 Ok((n, _)) => {
                     progress = true;
+                    let _ = unsafe { lwext4::oscar_maintain() };
                     let (out, h) = handle_file(&req[..n], fd)
                         .unwrap_or_else(|e| (e.to_le_bytes().to_vec(), None));
                     if sys::channel_write(ch, &out, h.as_slice()).is_err() {
@@ -891,8 +903,14 @@ fn main(boot: Handle) -> i32 {
             Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
             Err(_) => break,
         }
-        if !progress && sys::notify_wait(ready, dross_rt::FOREVER).is_err() {
-            break;
+        if !progress {
+            // Like ext4's commit interval: what wasn't synced reaches the disk within 5 s, and a crash loses no more.
+            let dirty = unsafe { lwext4::oscar_dirty() } != 0;
+            match sys::notify_wait(ready, if dirty { sys::after_ms(5000) } else { dross_rt::FOREVER }) {
+                Ok(_) => {}
+                Err(dross_rt::Error::TimedOut) => { let _ = unsafe { lwext4::oscar_drain() }; }
+                Err(_) => break,
+            }
         }
     }
     for (ch, fd) in clients {

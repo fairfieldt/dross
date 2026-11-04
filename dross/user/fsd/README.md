@@ -81,9 +81,24 @@ user write. At most 256 server open descriptions are active at once.
 WRITE completion means the USB transport completed, not that data is durable.
 FLUSH issues SCSI SYNCHRONIZE CACHE (10), with IMMED clear, and checks command
 status and zero residue. An unsupported flush or transport failure returns an
-error. The adapter flushes after each lwext4 block-write callback to preserve
-journal ordering, and fsync/fdatasync/syncfs/sync flush the library cache and device.
-This is a correctness baseline, with no throughput claim.
+error.
+
+A writable mount queues device writes in 32 MiB of memory, and a drain sends them in
+this order, with a flush after each step:
+
+1. file data and journal blocks, so a commit block never describes what isn't stable;
+2. commit blocks: if one is lost, replay stops there and ignores later transactions;
+3. metadata in its home location, the last version of each block;
+4. the journal's tail.
+
+Every committed transaction is checkpointed, so the journal is empty after a drain
+and replay only sees transactions of the current queue. Data for a block freed since
+the last drain drains first: replay could otherwise write an old metadata block over
+it. fsync, fdatasync, syncfs and sync drain and wait. Otherwise a drain comes within
+5 s, or when the queue or half the journal fills, so as on ext4 a crash can lose the
+last seconds of operations that weren't synced, and leaves the filesystem consistent
+with those operations in order. An error reported by a drain may therefore arrive on
+a later call than the write it belongs to.
 
 The adapter refuses device writes independently when mounted read-only. It latches
 block I/O failures and detected metadata checksum failures, returns EIO for those

@@ -384,8 +384,11 @@ static int jbd_sb_write(struct jbd_fs *jbd_fs, struct jbd_sb *s)
 
 	jbd_sb_csum_set(s);
 	offset = fblock * ext4_sb_get_block_size(&fs->sb);
-	return ext4_block_writebytes(fs->bdev, offset, s,
+	ext4_write_class = EXT4_WRITE_TAIL;
+	rc = ext4_block_writebytes(fs->bdev, offset, s,
 				     EXT4_SUPERBLOCK_SIZE);
+	ext4_write_class = EXT4_WRITE_DATA;
+	return rc;
 }
 
 /**@brief  Read jbd superblock from disk.
@@ -578,7 +581,12 @@ static int jbd_block_set(struct jbd_fs *jbd_fs,
 		  struct ext4_block *block)
 {
 	struct ext4_blockdev *bdev = jbd_fs->bdev;
-	return ext4_block_set(bdev, block);
+	int class = ext4_write_class, rc;
+	if (class == EXT4_WRITE_DATA)
+		ext4_write_class = EXT4_WRITE_JOURNAL;
+	rc = ext4_block_set(bdev, block);
+	ext4_write_class = class;
+	return rc;
 }
 
 /**@brief  helper functions to calculate
@@ -1330,7 +1338,10 @@ static void jbd_journal_flush_trans(struct jbd_trans *trans)
 		/* The buffer is not yet flushed. */
 		buf = ext4_bcache_find_get(fs->bdev->bc, &block,
 					   jbd_buf->block_rec->lba);
-		if (!(buf && ext4_bcache_test_flag(buf, BC_UPTODATE) &&
+		/* A buffer someone else holds may be changing in place, for a
+		 * transaction not committed yet: its committed bytes are in the journal. */
+		if (!(buf && buf->refctr == 1 &&
+		      ext4_bcache_test_flag(buf, BC_UPTODATE) &&
 		      jbd_buf->block_rec->trans == trans)) {
 			int r;
 			struct ext4_block jbd_block = EXT4_BLOCK_ZERO();
@@ -1341,8 +1352,10 @@ static void jbd_journal_flush_trans(struct jbd_trans *trans)
 			memcpy(tmp_data, jbd_block.data,
 					journal->block_size);
 			ext4_block_set(fs->bdev, &jbd_block);
+			ext4_write_class = EXT4_WRITE_HOME;
 			r = ext4_blocks_set_direct(fs->bdev, tmp_data,
 					jbd_buf->block_rec->lba, 1);
+			ext4_write_class = EXT4_WRITE_DATA;
 			jbd_trans_end_write(fs->bdev->bc, buf, r, jbd_buf);
 		} else
 			ext4_block_flush_buf(fs->bdev, buf);
@@ -1411,6 +1424,15 @@ jbd_journal_purge_cp_trans(struct jbd_journal *journal,
 		if (once)
 			break;
 	}
+}
+
+/**@brief  Finish every committed transaction, so that the journal holds nothing to replay.
+ * @param  journal current journal session
+ * @return standard error code*/
+int jbd_journal_checkpoint(struct jbd_journal *journal)
+{
+	jbd_journal_purge_cp_trans(journal, true, false);
+	return jbd_write_sb(journal->jbd_fs);
 }
 
 /**@brief  Stop accessing the journal.
@@ -1799,7 +1821,9 @@ static int jbd_trans_write_commit_block(struct jbd_trans *trans)
 	jbd_commit_csum_set(journal->jbd_fs, header);
 	ext4_bcache_set_dirty(block.buf);
 	ext4_bcache_set_flag(block.buf, BC_TMP);
+	ext4_write_class = EXT4_WRITE_COMMIT;
 	rc = jbd_block_set(journal->jbd_fs, &block);
+	ext4_write_class = EXT4_WRITE_DATA;
 	return rc;
 }
 

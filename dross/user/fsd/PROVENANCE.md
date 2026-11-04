@@ -26,6 +26,11 @@ that revision. Local changes are recorded in `patches/`:
 - `0007-compatible-mount-and-superblock-replay.patch` marks writable mounts
   unclean without inventing EXT4_ERROR_FS (which stops Linux trusting the orphan
   chain), and updates the in-memory superblock on replay for 1 KiB blocks too.
+- `0008-classify-writes-and-read-groups-without-init.patch` says what each device
+  write is for and reports freed blocks, so that the adapter can order writes;
+  checkpoints a block someone holds from its committed journal copy, since it may be
+  changing in place; and recounts free space at mount from the group descriptors,
+  where initializing every group wrote about 4,000 blocks per GiB of a fresh image.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

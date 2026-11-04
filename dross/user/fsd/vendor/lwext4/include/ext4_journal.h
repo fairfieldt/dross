@@ -130,6 +130,7 @@ int jbd_trans_try_revoke_block(struct jbd_trans *trans,
 void jbd_journal_free_trans(struct jbd_journal *journal,
 			    struct jbd_trans *trans,
 			    bool abort);
+int jbd_journal_checkpoint(struct jbd_journal *journal);
 int jbd_journal_commit_trans(struct jbd_journal *journal,
 			     struct jbd_trans *trans);
 void

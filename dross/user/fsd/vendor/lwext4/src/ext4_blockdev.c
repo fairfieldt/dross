@@ -65,6 +65,8 @@ static void ext4_bdif_unlock(struct ext4_blockdev *bdev)
 	ext4_assert(r == EOK);
 }
 
+int ext4_write_class = EXT4_WRITE_DATA;
+
 static int ext4_bdif_bread(struct ext4_blockdev *bdev, void *buf,
 			   uint64_t blk_id, uint32_t blk_cnt)
 {
@@ -148,7 +150,13 @@ int ext4_block_flush_buf(struct ext4_blockdev *bdev, struct ext4_buf *buf)
 
 	if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 	    ext4_bcache_test_flag(buf, BC_UPTODATE)) {
+		int class = ext4_write_class;
+		if (buf->end_write)
+			ext4_write_class = EXT4_WRITE_HOME;
+		else if (class == EXT4_WRITE_DATA)
+			ext4_write_class = EXT4_WRITE_UNJOURNALED;
 		r = ext4_blocks_set_direct(bdev, buf->data, buf->lba, 1);
+		ext4_write_class = class;
 		if (r) {
 			if (buf->end_write) {
 				bc->dont_shake = true;

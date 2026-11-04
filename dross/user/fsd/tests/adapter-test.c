@@ -19,6 +19,7 @@ int fsd_blocks(int write,uint64_t at,uint32_t count,void *buf) {
 }
 void fsd_integrity(const char *file,unsigned line){fprintf(stderr,"metadata checksum failed at %s:%u\n",file,line);}
 int fsd_flush(void) {return flush_failed || fsync(disk)?EIO:0;}
+void *fsd_queue_memory(size_t bytes) {return calloc(1,bytes);}
 extern void ext4_dmask_set(uint32_t);
 extern int oscar_error(void);
 extern int oscar_mount(uint32_t,uint64_t,int),oscar_unmount(void),oscar_sync(void);
@@ -79,9 +80,9 @@ int main(int argc,char **argv){
         unsigned char b[123];size_t n;ok(oscar_read("/large",5368709120ULL,b,sizeof b,&n));assert(n==sizeof b);
         for(size_t i=0;i<n;i++)assert(b[i]==0);
     }else if(!strcmp(argv[2],"flusherror")){
-        ok(oscar_create("/error",0100644,0,0));flush_failed=1;size_t n;assert(oscar_write("/error",0,"x",1,&n)==EIO);assert(oscar_sync()==EIO);assert(oscar_create("/later",0100644,0,0)==EIO);puts("flush error: propagated");return 0;
+        ok(oscar_create("/error",0100644,0,0));flush_failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_create("/later",0100644,0,0)==EIO);puts("flush error: propagated");return 0;
     }else if(!strcmp(argv[2],"ioerror")){
-        ok(oscar_create("/error",0100644,0,0));failed=1;size_t n;assert(oscar_write("/error",0,"x",1,&n)==EIO);puts("I/O error: propagated");return 0;
+        ok(oscar_create("/error",0100644,0,0));failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_write("/error",0,"x",1,&n)==EIO);puts("I/O error: propagated");return 0;
     }else if(!strcmp(argv[2],"recover")){ok(oscar_sync());}
     ok(oscar_unmount());close(disk);puts("adapter: ok");return 0;
 }

@@ -45,7 +45,7 @@ class Model:
             return
         w = line[line.index('CW '):].split()
         if w[1] == 'intent':
-            self.allowed.setdefault(w[2], set()).add(int(w[3]))
+            self.allowed.setdefault(w[2], {0}).add(int(w[3]))
         elif w[1] == 'ack':
             self.allowed[w[2]] = {int(w[3])}
         elif w[1] == 'logack':
@@ -88,7 +88,7 @@ def check_tree(root, model):
                         bad.append(f'{name}: sector {i // 512} neither zero nor a record')
                 elif sector != i // 512 or data[i + 16:i + 512] != bytes([(counter * 13 + sector) & 255]) * 496:
                     bad.append(f'{name}: sector {i // 512} torn or misplaced')
-        elif base[0] in 'ftbnh' or base == 'open-unlinked':
+        elif base[0] in 'ftbnhx':
             if not data and base[0] != 'f':
                 continue
             if len(data) < 24:
@@ -207,13 +207,16 @@ def sample_log(log_path, base, model, work, rng, samples, report):
                 for off, d in subset(rng, pending, mode):
                     os.pwrite(sfd, d, off)
                 os.close(sfd)
+                unreplayed = work / 'sample-unreplayed.img'
+                clone(state, unreplayed)
                 bad, _ = check_image(state, m, work)
                 checked += 1
                 if bad:
-                    keep = report(f'sample at record {i}/{records} mode {mode}', bad)
+                    keep = report(f'sample at record {i}/{records} mode {mode}, {len(pending)} writes unflushed', bad)
                     if keep:
-                        shutil.copy(state, keep)
+                        shutil.copy(unreplayed, keep)
                 state.unlink()
+                unreplayed.unlink()
     finally:
         os.close(fd)
         live.unlink()
@@ -239,6 +242,7 @@ class Worker:
         print('FAIL', text, flush=True)
         self.failures.append(text)
         keep = self.out / f'fail-{len(self.failures)}.img'
+        (self.out / f'fail-{len(self.failures)}.txt').write_text(text + '\n')
         return keep
 
     def boot(self, log):

@@ -182,7 +182,7 @@ static void noise(void) {
         break;
     }
     case 4: {
-        char *f = at("%s/open-unlinked", root);
+        char *f = at("%s/x-unlinked", root);
         int fd = open(f, O_CREAT | O_TRUNC | O_RDWR, 0644);
         if (fd < 0) die("create", f);
         if (put(fd, new_seed(), pick_size())) die("write", f);

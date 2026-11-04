@@ -589,7 +589,7 @@ static int __ext4_recover(const char *mount_point)
 
 		/* Update superblock's stats */
 		for (bgid = 0;bgid < ext4_block_group_cnt(&mp->fs.sb);bgid++) {
-			r = ext4_fs_get_block_group_ref(&mp->fs, bgid, &bg_ref);
+			r = ext4_fs_read_block_group_ref(&mp->fs, bgid, &bg_ref);
 			if (r != EOK)
 				goto Finish;
 

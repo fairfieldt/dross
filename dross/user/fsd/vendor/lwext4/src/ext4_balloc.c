@@ -224,6 +224,7 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 		return rc;
 	}
 	ext4_bcache_invalidate_lba(fs->bdev->bc, baddr, 1);
+	ext4_port_blocks_freed(baddr, 1);
 	/* Release block group reference */
 	rc = ext4_fs_put_block_group_ref(&bg_ref);
 
@@ -344,6 +345,7 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 	}
 
 	ext4_bcache_invalidate_lba(fs->bdev->bc, start_block, blk_cnt);
+	ext4_port_blocks_freed(start_block, blk_cnt);
 	/*All blocks should be released*/
 	ext4_assert(count == 0);
 
