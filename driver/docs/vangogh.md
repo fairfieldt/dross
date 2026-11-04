@@ -317,3 +317,27 @@ filesystem had silently rejected RADV and LLVM above its writable-file quota.
 Archive-backed file contents resolve that without increasing writable limits.
 Boot 41's loader diagnostics, boot 42's exact image/source, package hashes and
 camera frames 34–36 are in `results/deck-20261103/`.
+
+## Physical GPU presentation
+
+Boot 44 accepted the native private display channel. The existing Rust DCN
+guard owns register access and bounded in-use/pending completion checks. The C
+adapter shares staging, SDMA copy and alternating client VRAM allocation with
+DCE6, but never calls DCE register sequences on Van Gogh. A failed upload or
+restore retains backing. Successful firmware restore precedes buffer retirement.
+
+`oscar-vkshare --bus 4` first passed 32 exact GPU frames in native Memory with
+the original mapping and handle revoked (4096-byte import alignment). Then
+`oscar-scanoutcheck` ran the actual GPU window server for eight seconds: 528
+acknowledged application frames, 481 completed physical flips, trusted pointer
+input delivered, both windows disconnected, and firmware restore acknowledged
+by gpud and windowd. The LCD camera shows the two animated checkerboard windows.
+The display is still in portrait firmware coordinates, rotated relative to
+the Deck's usual landscape orientation.
+
+The private protocol's final u32 is a completion identifier: DCE6 uses its
+hardware frame counter; DCN uses a sequence incremented only after its bounded
+flip proof succeeds. It is not a DCN hardware vblank counter or a frame-rate
+measurement. Eleven Linux musl driver regressions passed. The exact image,
+source, package manifest, camera frames and full SSH-retrieved kernel log are
+in `results/deck-20261103/boot44`. Tahiti hardware was not retested.

@@ -27,6 +27,9 @@ unsafe extern "C" {
     fn gpud_display_upload(adev: *mut AmdgpuDevice, index: u32, buffer: u32, ring: *mut i32, seq: *mut u64) -> i32;
     fn gpud_display_flip(adev: *mut AmdgpuDevice, index: u32, buffer: u32, frame: *mut u32) -> i32;
     fn gpud_display_release(adev: *mut AmdgpuDevice, index: u32) -> i32;
+    fn gpud_display_configure_vangogh(adev: *mut AmdgpuDevice, info: *const Info) -> i32;
+    fn gpud_display_buffer(adev: *mut AmdgpuDevice, index: u32, buffer: u32, address: *mut u64) -> i32;
+    fn gpud_display_retire_vangogh(adev: *mut AmdgpuDevice, index: u32) -> i32;
     fn gpud_fence_wait(adev: *mut AmdgpuDevice, ring: i32, seq: u64, timeout: i64) -> i32;
 }
 pub fn start(shared: Arc<Shared>) {
@@ -51,6 +54,36 @@ fn reply(ch: Handle, status: i64, payload: &[u8], memory: Option<Handle>) -> Res
     }
 }
 fn serve(shared: Arc<Shared>, channel: Handle) {
+    let setup = shared.accepting.read().unwrap();
+    if !*setup {
+        let _ = sys::close(channel);
+        return;
+    }
+    // This guard borrows the device's register mapping for the entire display
+    // session. It restores firmware scanout before the C allocator can retire.
+    let mut native = match shared.device.native_scanout() {
+        Ok(Some((guard, surface))) => {
+            let info = Info { index: surface.pipe, width: surface.width, height: surface.height,
+                pitch: surface.pitch_field, base: surface.address,
+                bytes: surface.pitch_field as u64 * surface.height as u64 * 4,
+                flags: 3, ..Info::default() };
+            let r = unsafe { gpud_display_configure_vangogh(shared.adev(), &info) };
+            if r != 0 {
+                crate::hw::log("error", &format!("DCN display configuration failed: {r}"));
+                let _ = sys::close(channel);
+                return;
+            }
+            Some(guard)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            crate::hw::log("error", &format!("DCN scanout: {e}"));
+            let _ = sys::close(channel);
+            return;
+        }
+    };
+    drop(setup);
+    let mut completed = 0u32;
     let mut owned = None;
     let mut next = 0;
     let mut quarantined = false;
@@ -145,7 +178,19 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
                 let mut frame = 0;
                 if r == 0 {
                     pending = None;
-                    r = unsafe { gpud_display_flip(shared.adev(), index, next, &mut frame) };
+                    if let Some(guard) = native.as_mut() {
+                        let mut address = 0;
+                        r = unsafe { gpud_display_buffer(shared.adev(), index, next, &mut address) };
+                        if r == 0 {
+                            r = if guard.flip(address).is_ok() { 0 } else { -libc::ETIMEDOUT };
+                        }
+                        if r == 0 {
+                            completed = completed.wrapping_add(1);
+                            frame = completed;
+                        }
+                    } else {
+                        r = unsafe { gpud_display_flip(shared.adev(), index, next, &mut frame) };
+                    }
                 }
                 if r != 0 {
                     quarantined = true;
@@ -183,7 +228,13 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
             }
         }
         let _access = shared.accepting.read().unwrap();
-        let result = unsafe { gpud_display_release(shared.adev(), index) };
+        let result = if let Some(guard) = native.as_mut() {
+            if guard.restore().is_ok() {
+                unsafe { gpud_display_retire_vangogh(shared.adev(), index) }
+            } else { -libc::ETIMEDOUT }
+        } else {
+            unsafe { gpud_display_release(shared.adev(), index) }
+        };
         if result == 0 {
             shared.display_live.store(false, Ordering::Release);
         }

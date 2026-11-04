@@ -103,6 +103,11 @@ int gpud_display_acquire(struct amdgpu_device *adev,unsigned index,void **cpu,ui
 int gpud_display_upload(struct amdgpu_device *adev,unsigned index,unsigned buffer,int *ring,uint64_t *sequence);
 int gpud_display_flip(struct amdgpu_device *adev,unsigned index,unsigned buffer,uint32_t *frame);
 int gpud_display_release(struct amdgpu_device *adev,unsigned index);
+/* DCN registers and completion remain with the native scanout guard. These
+ * helpers share only the staging/copy allocator with the DCE adapter. */
+int gpud_display_configure_vangogh(struct amdgpu_device *,const struct gpud_display_info *);
+int gpud_display_buffer(struct amdgpu_device *,unsigned index,unsigned buffer,uint64_t *address);
+int gpud_display_retire_vangogh(struct amdgpu_device *,unsigned index);
 
 /* ---- clients ---- */
 struct gpud_vm;

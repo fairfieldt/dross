@@ -180,3 +180,12 @@ After acceptance, `gpud-devctl play` starts a separate interactive native Doom
 session with the USB seat and no synthetic input or automatic close. The final
 launch is recorded in `results/dross/hardware-20261103/final-v8-play.txt`;
 `oscar-doom-indite.png` in that archive shows the real level left open for play.
+
+`oscar-scanoutcheck` is a bounded physical presentation fixture. Its bootstrap
+requires `display`, `scanout`, `windowd-gpu`, physical display geometry and the
+same graphics environment values as the session supervisor. It opens two
+animated native windows, checks FrameDone progress and trusted pointer
+delivery, then closes them and requires windowd to exit after restoring
+firmware ownership. It does not infer a general frame rate from its counters.
+On the Steam Deck LCD, boot 44 passed with 528 acknowledged application frames
+and 481 completed DCN flips; see `results/deck-20261103/boot44/kmsg.txt`.

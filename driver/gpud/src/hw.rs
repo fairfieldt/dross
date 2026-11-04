@@ -101,6 +101,7 @@ struct PreparedVangogh {
     vbios: Vec<u8>,
     ips: Vec<GpudIp>,
     geometry: [u32; 22],
+    display_ip: gpud_platform::discovery::Ip,
     event: Option<Box<TestIrqContext>>,
     irq: Option<Box<GpudTestIrq>>,
 }
@@ -161,7 +162,7 @@ impl PreparedVangogh {
         let irq = event.as_ref().map(|event| Box::new(GpudTestIrq {
             ctx: &**event as *const TestIrqContext as *mut c_void, wait: cb_test_irq_wait }));
         Ok(Self { mmio, vram, doorbell, ctx, platform, info, firmware, vbios, ips,
-            geometry: graphics.values, event, irq })
+            geometry: graphics.values, display_ip: display_ip.clone(), event, irq })
     }
 }
 
@@ -303,6 +304,7 @@ pub struct Device {
     _irq_event: Option<Box<TestIrqContext>>,
     _irq_callback: Option<Box<GpudTestIrq>>,
     vangogh: bool,
+    display_ip: Option<gpud_platform::discovery::Ip>,
 }
 
 pub struct RingStatus {
@@ -392,7 +394,7 @@ impl Device {
             _firmware_dir: firmware_dir,
             _vbios: vbios,
             _doorbell: None, _ips: Vec::new(), _irq_event: None, _irq_callback: None,
-            vangogh: false,
+            vangogh: false, display_ip: None,
         })
     }
 
@@ -409,7 +411,11 @@ impl Device {
         Ok(Self { adev, down: AtomicBool::new(false), irq_stop: Arc::new(AtomicBool::new(false)),
             irq_thread: None, interrupts, _platform: p.platform, _info: p.info, _ctx: p.ctx,
             _mmio: p.mmio, _vram: p.vram, _firmware_dir: p.firmware.unwrap(), _vbios: Some(p.vbios),
-            _doorbell: p.doorbell, _ips: p.ips, _irq_event: p.event, _irq_callback: p.irq, vangogh: true })
+            _doorbell: p.doorbell, _ips: p.ips, _irq_event: p.event, _irq_callback: p.irq, vangogh: true, display_ip: Some(p.display_ip) })
+    }
+
+    pub fn native_scanout(&self) -> Result<Option<(crate::dcn::Scanout<'_>, crate::dcn::Surface)>> {
+        self.display_ip.as_ref().map(|ip| crate::dcn::Scanout::acquire(&self._mmio, ip)).transpose()
     }
 
     /// Every supported IP block through amdgpu's init sequence: golden registers, memory controller and GART,

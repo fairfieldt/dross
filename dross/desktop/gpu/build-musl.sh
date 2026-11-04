@@ -20,13 +20,13 @@ export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$PWD/target/gpu-musl/tools
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C target-feature=-crt-static -C link-self-contained=no'
 cargo build --release --target x86_64-unknown-linux-musl --target-dir target/gpu-musl -p oscar-desktop-gpu --bins
 objcopy="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
-for binary in oscar-vkcheck oscar-vkdraw oscar-vkshare oscar-windowd-gpu; do
+for binary in oscar-vkcheck oscar-vkdraw oscar-vkshare oscar-windowd-gpu oscar-scanoutcheck; do
     "$objcopy" --strip-all "target/gpu-musl/x86_64-unknown-linux-musl/release/$binary" "target/gpu-musl/bin/$binary.tmp"
 done
 python3 - <<'PY'
 from pathlib import Path
 import hashlib,struct
-for name in ['oscar-vkcheck','oscar-vkdraw','oscar-vkshare','oscar-windowd-gpu']:
+for name in ['oscar-vkcheck','oscar-vkdraw','oscar-vkshare','oscar-windowd-gpu','oscar-scanoutcheck']:
     f=Path('target/gpu-musl/bin')/(name+'.tmp')
     b=f.read_bytes();off=struct.unpack_from('<Q',b,32)[0];size,count=struct.unpack_from('<HH',b,54)
     assert any(struct.unpack_from('<I',b,off+i*size)[0]==3 for i in range(count)),f'{f}: missing PT_INTERP'

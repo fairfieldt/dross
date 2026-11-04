@@ -270,3 +270,27 @@ SteamOS reports a 32-bit HPET main counter on this Deck. TSC calibration now
 reads the reported counter width and computes elapsed HPET ticks across a
 32/64-bit wrap. Kernel audit checks exercise both wrap widths; physical timer
 calibration and notification deadlines passed on physical boot 12.
+
+## GPU desktop and Ethernet service
+
+Boot 44 passed RADV native-Memory imports, the GPU compositor and physical LCD
+scanout: 481 completed flips in the bounded fixture, with both windows closed
+and firmware ownership restored. The display currently uses the panel's
+800×1280 firmware coordinates. The evidence is
+`results/deck-20261103/boot44/{kmsg.txt,contact.png,manifest.json}`.
+
+The dock's CDC-ECM endpoint now also feeds the existing Netstack3 service. Its
+static IPv4 address reused the dock's active DHCP lease, 192.168.0.206/24, with
+gateway 192.168.0.1. Authenticated Dropbear SSH on port 2222 executed commands
+inside dross over Ethernet. This is separate from SteamOS SSH on port 22.
+The image used a dedicated development client key and host key, kept only in
+ignored build output; it does not reuse the QEMU suite's identities. Dropbear
+is compiled without syslog, so its `-E` flag is unavailable. Password
+authentication and forwarding are disabled in its build.
+
+Network bootstrapping uses `channel ethernet`, `netservice network`, dock
+`usbd @ethernet=ethernet`, and
+`unix-netd @ethernet=ethernet @network=service` with explicit `ip`, `prefix`
+and `gateway` values. The internal controller still runs as a second usbd
+instance (`controller=0x0404`). HID enumeration and decoder checks passed;
+physical typing/pointing has not been observed while the operator is away.

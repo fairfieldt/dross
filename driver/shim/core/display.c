@@ -23,6 +23,20 @@ static struct {
 } display[6];
 static u64 firmware_vram_base;
 
+int gpud_display_configure_vangogh(struct amdgpu_device *adev,const struct gpud_display_info *info)
+{
+    if(adev->asic_type!=CHIP_VANGOGH || !info || info->index>=4 ||
+        info->width!=800 || info->height!=1280 || info->pitch!=832 || info->flags!=3 ||
+        info->bytes!=(u64)832*1280*4 || info->base<adev->gmc.vram_start ||
+        info->base-adev->gmc.vram_start>(16ULL<<20)-info->bytes) return -EINVAL;
+    for(unsigned i=0;i<6;i++)if(display[i].owned)return -EBUSY;
+    memset(display,0,sizeof(display));
+    firmware_vram_base=adev->gmc.vram_start;
+    display[info->index].info=*info;
+    display[info->index].secondary=info->base;
+    return 0;
+}
+
 void gpud_display_capture(struct amdgpu_device *adev)
 {
     memset(display,0,sizeof(display));
@@ -73,7 +87,9 @@ void gpud_display_pm(struct amdgpu_device *adev)
 int gpud_display_info(struct amdgpu_device *adev,unsigned index,struct gpud_display_info *out)
 {
     if(index>=6 || !(display[index].info.flags&1)) return -ENOENT;
-    *out=display[index].info;out->frame=RREG32(mmCRTC_STATUS_FRAME_COUNT+offsets[index]);return 0;
+    *out=display[index].info;
+    if(adev->asic_type!=CHIP_VANGOGH)out->frame=RREG32(mmCRTC_STATUS_FRAME_COUNT+offsets[index]);
+    return 0;
 }
 
 
@@ -149,19 +165,36 @@ static int flip(struct amdgpu_device *adev,unsigned index,u64 base,u32 *frame)
 }
 int gpud_display_flip(struct amdgpu_device *adev,unsigned index,unsigned buffer,u32 *frame)
 {
+    if(adev->asic_type==CHIP_VANGOGH)return -EOPNOTSUPP;
     if(index>=6 || buffer>1 || !display[index].owned)return -EINVAL;
     return flip(adev,index,adev->gmc.vram_start+display[index].buffers[buffer],frame);
 }
+int gpud_display_buffer(struct amdgpu_device *adev,unsigned index,unsigned buffer,u64 *address)
+{
+    if(adev->asic_type!=CHIP_VANGOGH || index>=6 || buffer>1 || !display[index].owned || !address)return -EINVAL;
+    *address=adev->gmc.vram_start+display[index].buffers[buffer];return 0;
+}
+static void retire(struct amdgpu_device *adev,unsigned index)
+{
+    u64 size=ALIGN(display[index].info.bytes,PAGE_SIZE);
+    gpud_vram_free(adev,display[index].buffers[0],size);gpud_vram_free(adev,display[index].buffers[1],size);
+    gpud_bo_retire_kernel(adev,&display[index].staging);
+    gpud_bo_retire_kernel(adev,&display[index].ib_bo);
+    display[index].owned=false;
+}
+int gpud_display_retire_vangogh(struct amdgpu_device *adev,unsigned index)
+{
+    /* Native caller has restored the firmware address and observed it in use. */
+    if(adev->asic_type!=CHIP_VANGOGH || index>=6 || !display[index].owned)return -EINVAL;
+    retire(adev,index);return 0;
+}
 int gpud_display_release(struct amdgpu_device *adev,unsigned index)
 {
+    if(adev->asic_type==CHIP_VANGOGH)return -EOPNOTSUPP;
     if(index>=6 || !display[index].owned)return -EINVAL;
     u32 frame;
     int r=flip(adev,index,display[index].info.base,&frame);
     if(r)return r; /* Scanout may still use our buffers: quarantine them. */
     WREG32(mmGRPH_FLIP_CONTROL+offsets[index],display[index].flip_control);
-    u64 size=ALIGN(display[index].info.bytes,PAGE_SIZE);
-    gpud_vram_free(adev,display[index].buffers[0],size);gpud_vram_free(adev,display[index].buffers[1],size);
-    gpud_bo_retire_kernel(adev,&display[index].staging);
-    gpud_bo_retire_kernel(adev,&display[index].ib_bo);
-    display[index].owned=false;return 0;
+    retire(adev,index);return 0;
 }
