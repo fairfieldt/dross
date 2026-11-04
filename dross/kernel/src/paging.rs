@@ -705,6 +705,12 @@ impl AddressSpace {
         Err(Error::InvalidArgs)
     }
 
+    /// Bytes of address space in use, and of those with memory behind them.
+    pub fn sizes(&self) -> (u64, u64) {
+        let inner = self.inner.lock();
+        inner.mappings.values().fold((0, 0), |(all, backed), m| (all + m.len, backed + if m.mem.is_some() { m.len } else { 0 }))
+    }
+
     /// The memory object and offset behind a user address (for futexes keyed by memory, and checks).
     pub fn lookup(&self, addr: u64) -> Option<(Arc<Memory>, u64)> {
         self.lookup_mapping(addr).map(|(m, off, _, _)| (m, off))

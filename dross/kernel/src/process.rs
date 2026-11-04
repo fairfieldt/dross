@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use dross_abi::{vm, Error, USER_TOP};
 use spin::Mutex;
 
@@ -38,6 +38,20 @@ pub struct Process {
     pid: AtomicU32,
     /// The I/O ports this process may use (one bit per port, clear = allowed), if any.
     pub ioports: Mutex<Option<Box<[u8; 8192]>>>,
+    /// Time its threads have run (TSC), and when its first thread started.
+    cpu_tsc: AtomicU64,
+    started_ns: AtomicU64,
+}
+
+/// Every process that has started, for /proc.
+#[cfg(feature = "unix")]
+static ALL: Mutex<Vec<Weak<Process>>> = Mutex::new(Vec::new());
+/// Those still with a thread, or a parent yet to reap them.
+#[cfg(feature = "unix")]
+pub fn all() -> Vec<Arc<Process>> {
+    let mut all = ALL.lock();
+    all.retain(|p| p.strong_count() != 0);
+    all.iter().filter_map(Weak::upgrade).collect()
 }
 
 impl Process {
@@ -59,6 +73,16 @@ impl Process {
 
     #[cfg(feature = "unix")]
     pub fn live_threads(&self) -> u32 { self.live.load(Ordering::Acquire) }
+    pub fn add_cpu_tsc(&self, tsc: u64) { self.cpu_tsc.fetch_add(tsc, Ordering::Relaxed); }
+    pub fn cpu_tsc(&self) -> u64 { self.cpu_tsc.load(Ordering::Relaxed) }
+    pub fn started_ns(&self) -> u64 { self.started_ns.load(Ordering::Relaxed) }
+    /// R, S, T or Z, as in /proc.
+    #[cfg(feature = "unix")]
+    pub fn state_letter(&self) -> char {
+        if self.live_threads() == 0 { return 'Z'; }
+        if self.linux.is_some() && crate::linux::unix::state(self).stopped.with(|s| *s) { return 'T'; }
+        if self.threads.lock().iter().filter_map(Weak::upgrade).any(|t| t.runnable()) { 'R' } else { 'S' }
+    }
 
     pub fn pid(&self) -> u32 {
         self.pid.load(Ordering::Relaxed)
@@ -74,6 +98,8 @@ impl Process {
             threads: Mutex::new(Vec::new()),
             dying: AtomicBool::new(false),
             live: AtomicU32::new(0),
+            cpu_tsc: AtomicU64::new(0),
+            started_ns: AtomicU64::new(0),
             stopping: AtomicU32::new(0),
             account,
             exit: WaitCell::new(None),
@@ -88,7 +114,14 @@ impl Process {
         if self.dying.load(Ordering::Relaxed) { return Err(Error::PeerClosed); }
         v.retain(|w| w.strong_count() > 0);
         v.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        let _ = self.pid.compare_exchange(0, t.tid, Ordering::Relaxed, Ordering::Relaxed);
+        if self.pid.compare_exchange(0, t.tid, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            self.started_ns.store(crate::time::now_ns(), Ordering::Relaxed);
+            #[cfg(feature = "unix")]
+            if let Some(process) = &t.process {
+                let mut all = ALL.lock();
+                if all.try_reserve(1).is_ok() { all.push(Arc::downgrade(process)); }
+            }
+        }
         self.live.fetch_add(1, Ordering::AcqRel);
         self.stopping.fetch_add(1, Ordering::AcqRel);
         v.push(Arc::downgrade(t));
@@ -103,6 +136,8 @@ impl Process {
             last
         };
         if last {
+            #[cfg(feature = "unix")]
+            crate::linux::unix::locks::process_gone(self.pid());
             let dropped = self.handles.lock().clear();
             drop(dropped);
             crate::ipc::collect_cycles();

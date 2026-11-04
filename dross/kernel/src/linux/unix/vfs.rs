@@ -84,6 +84,10 @@ impl ContentCache {
 }
 static CONTENT_CACHE: Mutex<ContentCache> = Mutex::new(ContentCache::new(CONTENT_CACHE_BYTES));
 
+/// What the content cache holds, which a need for memory can have back.
+pub fn content_cache_bytes() -> u64 {
+    CONTENT_CACHE.lock().bytes
+}
 /// Drops cache ownership; open descriptions and mappings remain valid.
 pub fn reclaim_content_cache() -> u64 {
     let (entries, bytes) = {
@@ -322,9 +326,25 @@ fn import_dir(path: &str) {
 }
 /// A file with these contents and no name, such as /proc/mounts.
 pub fn text_file(text: String) -> Arc<Node> {
+    special(REG | 0o444, text.into_bytes(), 0, 0)
+}
+/// A node that isn't in the tree, made as it is looked up.
+pub fn special(mode: u32, data: Vec<u8>, uid: u32, gid: u32) -> Arc<Node> {
     let mut tree = TREE.lock();
     let now = clock_ns(0);
-    new_node(&mut tree, Attr { mode: REG | 0o444, uid: 0, gid: 0, atime: now, mtime: now, ctime: now }, text.into_bytes(), None)
+    new_node(&mut tree, Attr { mode, uid, gid, atime: now, mtime: now, ctime: now }, data, None)
+}
+/// The machine is about to reset: every disk finishes and is marked clean, so nothing needs replaying at the next boot.
+/// Mounts under others go first. A disk that doesn't answer in time stays as it is, which is what a power cut leaves.
+pub fn unmount_all() {
+    let mounts: Vec<_> = core::mem::take(&mut *MOUNTS.lock());
+    let deadline = time::tsc_at_ns(time::now_ns().saturating_add(20_000_000_000));
+    for (path, mount) in mounts.into_iter().rev() {
+        match mount.unmount(deadline) {
+            Ok(()) => crate::println!("vfs: {path} unmounted"),
+            Err(e) => crate::println!("vfs: {path}: not unmounted: {e}"),
+        }
+    }
 }
 /// /proc/mounts.
 pub fn mounts_text() -> String {
@@ -501,6 +521,17 @@ pub fn lookup(path: &str, follow: bool) -> Result<(String, Arc<Node>), Errno> {
     lookup_listing(None, path, follow)
 }
 pub fn lookup_as(p: &Process, path: &str, follow: bool) -> Result<(String, Arc<Node>), Errno> {
+    if path.starts_with("/proc") {
+        // /proc/self as the last part of a path is a link; otherwise only what's here is here.
+        if let Some(found) = super::procfs::lookup(p, path) {
+            if follow && found.1.attr.lock().mode & 0o170000 == LINK {
+                let target = String::from_utf8_lossy(&found.1.data.lock()).into_owned();
+                return lookup_as(p, &if target.starts_with('/') { target } else { alloc::format!("/proc/{target}") }, true);
+            }
+            return Ok(found);
+        }
+        if normalize(path).starts_with("/proc/") { return Err(ENOENT); }
+    }
     let found=lookup_listing(Some(p),path,follow)?;found.1.refresh()?;Ok(found)
 }
 /// Why a lookup stopped: an error, or a mounted directory whose entries aren't in the tree yet.
@@ -630,6 +661,7 @@ fn writable_parent(p: &Process, path: &str) -> Result<(), Errno> {
     check(p, &node, 3)
 }
 pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<Node>, Errno> {
+    if normalize(path).starts_with("/proc/") { return Err(ENOENT); }
     let path = destination(p, path)?;
     writable_parent(p, &path)?;
     let (uid, gid) = {

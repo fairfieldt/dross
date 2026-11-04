@@ -2,10 +2,12 @@
 pub mod channel;
 pub mod entropy;
 pub mod files;
+pub mod locks;
 mod multiplex;
 pub mod mount;
 pub mod net;
 mod processes;
+mod procfs;
 pub mod pty;
 mod signals;
 pub mod vfs;
@@ -34,6 +36,9 @@ pub struct State {
     pub stopped: WaitCell<bool>,
     pub ctty: Mutex<Option<Arc<pty::Pty>>>,
     pub saved_signals: Mutex<Vec<signals::Saved>>,
+    /// What it was started as, for /proc: NUL-separated arguments, and the program's path.
+    pub cmdline: Mutex<Vec<u8>>,
+    pub exe: Mutex<String>,
 }
 #[derive(Clone)]
 pub struct Credentials {
@@ -62,6 +67,8 @@ impl State {
             stopped: WaitCell::new(false),
             ctty: Mutex::new(None),
             saved_signals: Mutex::new(Vec::new()),
+            cmdline: Mutex::new(Vec::new()),
+            exe: Mutex::new(String::new()),
         }
     }
 }
@@ -80,6 +87,9 @@ pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Opt
         return Some(result);
     }
     if let Some(result) = net::dispatch(p, n, a) {
+        return Some(result);
+    }
+    if let Some(result) = procfs::dispatch(p, n, a) {
         return Some(result);
     }
     if let Some(result) = multiplex::dispatch(p, n, a) {

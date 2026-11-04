@@ -1,6 +1,6 @@
 /* The guest's half of crash-test.py: creates, appends, renames, unlinks and fsyncs in DIR until the machine is killed,
  * reporting on stdout what has become durable. It first checks what the last run left and reports that too.
- *   usage: crash-workload DIR [mmap]
+ *   usage: crash-workload DIR [mmap] [ops=N]         with ops=N, ends after that many operations
  * Files start with a header naming their seed and length; every later byte follows from those, so any stale or misplaced
  * block shows. Sector files hold 512-byte records with a counter that only grows. Lines:
  *   CW have PATH SEED SIZE       found at the start          CW logack PATH LEN    the first LEN bytes are durable
@@ -263,7 +263,12 @@ static void check_tree(const char *dir, const char *shown_dir) {
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     root = argv[1];
-    int mapped = argc > 2 && !strcmp(argv[2], "mmap");
+    int mapped = 0;
+    long remaining = -1;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "mmap")) mapped = 1;
+        else if (!strncmp(argv[i], "ops=", 4)) remaining = atol(argv[i] + 4);
+    }
     if (getrandom(&state, sizeof state, 0) != sizeof state) return 2;
     state |= 1;
     if (mkdir(root, 0755) && errno != EEXIST) die("mkdir", root);
@@ -273,7 +278,7 @@ int main(int argc, char **argv) {
     if (failed) return 5;
     sync();
     say("CW synced");
-    for (;;) {
+    while (remaining--) {
         unsigned r = rnd() % 100;
         if (r < 25) replace(1);
         else if (r < 35) replace(0);
@@ -284,4 +289,6 @@ int main(int argc, char **argv) {
         else if (r < 85 && mapped) sectors(rnd() % 2, 1);
         else noise();
     }
+    say("CW done");
+    return 0;
 }

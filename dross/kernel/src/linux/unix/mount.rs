@@ -197,6 +197,15 @@ impl Mount {
         for t in times{req.extend_from_slice(&t.unwrap_or(0).to_le_bytes());}req.extend_from_slice(path.as_bytes());self.rpc(req).map(|_|())
     }
     pub fn sync(&self) -> Result<(), Errno> { self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ()) }
+    /// Asks the server to finish and mark its disk clean, by `deadline` (TSC). It serves nothing afterwards.
+    pub fn unmount(&self, deadline: u64) -> Result<(), Errno> {
+        self.busy.wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true)).map_err(|_| ETIMEDOUT)?;
+        let _guard = Guard(&self.busy);
+        self.endpoint.write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new())).map_err(|_| 5)?;
+        let reply = self.endpoint.read_transaction(dross_abi::MSG_BYTES, 1, deadline).map_err(|_| 5)?;
+        let status = reply.bytes.get(..8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).ok_or(5)?;
+        if status < 0 { Err(-status) } else { Ok(()) }
+    }
     /// Blocks, free blocks, inodes, free inodes, block size.
     pub fn statfs(&self) -> Result<[u64; 5], Errno> {
         let reply = self.rpc(18u32.to_le_bytes().to_vec())?;

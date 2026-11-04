@@ -158,6 +158,10 @@ After an I/O failure, remount and recovery are required. An error may follow a
 partially completed write; recovery is not a promise of application-level atomicity.
 A device must truthfully implement SYNCHRONIZE CACHE for those guarantees to hold.
 
+A planned reboot (`reboot`, `reboot -f`, init.conf's `reboot`) asks each mount to finish: UNMOUNT writes back mappings,
+drains, stops the journal and marks the disk clean, then fsd exits, and nothing needs replaying at the next mount. The
+kernel waits 20 s at most and resets anyway; a disk left unfinished is what a power cut leaves, and just as safe.
+
 ## Block channel
 
 One client uses a shared 1 MiB DMA window. Requests are serialized; it must not
@@ -208,6 +212,8 @@ A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 | OPEN (14) | `u32 flags, path`, one transferred channel endpoint | none; endpoint becomes an open-inode service |
 | STAT (15) | path | inode information |
 | LINK (16) | `u32 old_len, old, new` | none |
+| STATFS (18) | none | `u64 blocks, free_blocks, inodes, free_inodes, block_size` |
+| UNMOUNT (19) | none | none, once the disk is clean; the server then exits |
 
 LIST entries are `u32 mode, uid, gid, u64 size, mtime_ns, inode,
 u16 name_len, target_len`, followed by name and symlink target.
@@ -238,6 +244,8 @@ It can't show that a physical disk or USB bridge honours SYNCHRONIZE CACHE, what
 during its write (writes are lost or kept whole, at the 512-byte blocks QEMU sends), or how a real Linux kernel, rather
 than e2fsck, reads the result. Removing either flush around the commit makes it fail.
 
+`linux/rwfs/lock-test.sh` checks fcntl locks between processes, and `linux/rwfs/sqlite-test.py` real SQLite: two writers in
+rollback and WAL modes, then power cuts during commits, every reported commit still there and integrity checks clean.
 `linux/rwfs/root-test.sh` checks ordinary tools as root over two boots, `linux/rwfs/map-test.sh` shared mappings between
 two processes over two boots, `linux/rwfs/large-map.sh` a large mapping with lookups beside it, and
 `linux/rwfs/bench.py` throughput, counting flushes at the disk.

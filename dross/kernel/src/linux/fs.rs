@@ -182,12 +182,18 @@ pub struct File {
     /// What this open file holds a `flock` on.
     #[cfg(feature = "unix")]
     pub(super) flocked: Mutex<Option<(usize, u64)>>,
+    /// It has held an F_OFD_ lock.
+    #[cfg(feature = "unix")]
+    pub(super) ofd_locked: Mutex<bool>,
 }
 #[cfg(feature = "unix")]
 impl Drop for File {
     fn drop(&mut self) {
         if let Some(key) = self.flocked.get_mut().take() {
             super::unix::files::flock_release(key, self as *const File as usize);
+        }
+        if *self.ofd_locked.get_mut() {
+            super::unix::locks::description_gone(self as *const File as usize);
         }
     }
 }
@@ -213,6 +219,8 @@ impl File {
             position_busy: WaitCell::new(false),
             #[cfg(feature = "unix")]
             flocked: Mutex::new(None),
+            #[cfg(feature = "unix")]
+            ofd_locked: Mutex::new(false),
         })
     }
 
@@ -539,7 +547,10 @@ impl Files {
         let mut fds = self.fds.lock();
         let mut closed = Vec::new();
         for entry in fds.iter_mut() { if entry.as_ref().is_some_and(|e| e.cloexec) { closed.push(entry.take()); } }
-        drop(fds); drop(closed);
+        drop(fds);
+        let pid = sched::current_process().pid();
+        for fd in closed.iter().flatten() { super::unix::locks::closed(pid, &fd.file); }
+        drop(closed);
         sock::collect_cycles();
     }
 
@@ -862,6 +873,8 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             files.insert(f, flags & O_CLOEXEC != 0)
         }
         3 => files.close(fd).map(|f| {
+            #[cfg(feature = "unix")]
+            super::unix::locks::closed(p.pid(), &f);
             drop(f);
             0
         }),
@@ -957,6 +970,8 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 return Err(EINVAL);
             }
             let old = files.set(a[1] as usize, f, n == 292 && a[2] as u32 & O_CLOEXEC != 0);
+            #[cfg(feature = "unix")]
+            if let Some(old) = &old { super::unix::locks::closed(p.pid(), old); }
             drop(old);
             Ok(a[1])
         }
@@ -972,6 +987,8 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     Ok(0)
                 }
                 3 => Ok(f.flags.load(Ordering::Relaxed) as u64),
+                #[cfg(feature = "unix")]
+                5 | 6 | 7 | 36 | 37 | 38 => super::unix::locks::fcntl(p, &f, a[1], a[2]),
                 4 => {
                     let keep = f.flags.load(Ordering::Relaxed) & !O_NONBLOCK;
                     f.flags.store(keep | a[2] as u32 & O_NONBLOCK, Ordering::Relaxed);

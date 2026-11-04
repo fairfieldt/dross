@@ -26,6 +26,11 @@ CONF
     ! grep "tools: FAIL" "$d/$phase.log"
     grep -c "tools: ok" "$d/$phase.log"
     grep -q "tools: passed" "$d/$phase.log"
+    # A planned reboot leaves a clean disk.
+    state=$(/opt/homebrew/opt/e2fsprogs/sbin/dumpe2fs -h "$d/root.img" 2>/dev/null)
+    echo "$state" | grep -q "Filesystem state: *clean" || { echo "$phase: not marked clean"; exit 1; }
+    ! echo "$state" | grep -q needs_recovery || { echo "$phase: journal left to replay"; exit 1; }
+    /opt/homebrew/opt/e2fsprogs/sbin/e2fsck -fn "$d/root.img" > "$d/$phase.fsck" || { cat "$d/$phase.fsck"; exit 1; }
 done
 python3 user/fsd/tests/check-recovery.py "$d/root.img" | tail -1
 echo "root test: ok"

@@ -1143,6 +1143,7 @@ fn main(boot: Handle) -> i32 {
     if sys::channel_bind(service, ready, 1).is_err() {
         return 1;
     }
+    let mut unmounting = false;
     let mut clients: Vec<Client> = Vec::new();
     let mut background: Vec<Background> = Vec::new();
     let mut mapped: Vec<Mapped> = Vec::new();
@@ -1254,6 +1255,11 @@ fn main(boot: Handle) -> i32 {
                 let op = req
                     .get(..4)
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                // The machine is going down: finish, and answer when the disk is clean.
+                if op == Some(19) {
+                    unmounting = true;
+                    break;
+                }
                 let result = if op == Some(14) && nh == 1 {
                     let ch = hs[0];
                     let opened = (|| {
@@ -1332,6 +1338,9 @@ fn main(boot: Handle) -> i32 {
     for b in background {
         b.close();
     }
-    let _ = unsafe { lwext4::oscar_unmount() };
+    let result = if readonly { 0 } else { unsafe { lwext4::oscar_unmount() } };
+    if unmounting {
+        let _ = sys::channel_write(service, &(-(result as i64)).to_le_bytes(), &[]);
+    }
     0
 }
