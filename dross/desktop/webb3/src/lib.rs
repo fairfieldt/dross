@@ -3,6 +3,7 @@
 //! `bin/oscar-webb3.rs` joins them.
 pub mod api;
 pub mod http;
+pub mod image;
 pub mod markdown;
 pub mod net;
 pub mod tags;

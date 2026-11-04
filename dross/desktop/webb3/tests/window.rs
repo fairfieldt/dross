@@ -58,6 +58,9 @@ fn agent(id: &str, ord: i64, text: &str) -> Item {
     Item::parse(&json!({"id": id, "ord": ord, "seq": ord, "kind": "agentMessage",
                         "content": [{"type": "text", "text": text}]})).unwrap()
 }
+fn page_of(session: &str, items: Vec<Item>) -> News {
+    News::Page { session: session.into(), page: Page { epoch: 1, head_seq: 5, has_more: false, items }, older: false }
+}
 fn page(items: Vec<Item>, has_more: bool) -> News {
     News::Page { session: "a".into(), page: Page { epoch: 1, head_seq: 5, has_more, items }, older: false }
 }
@@ -92,6 +95,18 @@ fn user(id: &str, ord: i64, text: &str, extra: Value) -> Item {
         value[k] = v.clone();
     }
     Item::parse(&value).unwrap()
+}
+const BLOB: &str = "aa00000000000000000000000000000000000000000000000000000000000000";
+const BLOB2: &str = "bb00000000000000000000000000000000000000000000000000000000000000";
+fn small_picture() -> std::sync::Arc<oscar_ui::widgets::Picture> {
+    std::sync::Arc::new(oscar_ui::widgets::Picture::new(4, 2, vec![0xff0000; 8]).unwrap())
+}
+fn with_picture(id: &str, ord: i64, part: Value) -> Item {
+    Item::parse(&json!({"id": id, "ord": ord, "seq": ord, "kind": "agentMessage",
+                        "content": [{"type": "text", "text": "Look:"}, part]})).unwrap()
+}
+fn shown_pictures(ui: &Ui<Headless>, app: &App) -> Vec<String> {
+    ui.get(app.transcript()).unwrap().pictures().into_iter().map(|p| p.0).collect()
 }
 fn type_text(ui: &mut Ui<Headless>, text: &str) {
     for c in text.chars() {
@@ -533,4 +548,143 @@ fn at_its_smallest_the_window_still_shows_its_buttons_and_list() {
     assert!(stop.y + stop.h as i32 <= MIN_HEIGHT as i32);
     // Nothing is lost from the transcript.
     assert!(shows(&mut ui, "Some words"));
+}
+
+#[test]
+fn a_picture_shows_its_name_until_it_comes() {
+    let (mut ui, mut app) = one_task();
+    let part = json!({"type": "file", "name": "shot.png", "mediaType": "image/png", "blob": BLOB});
+    app.news(&mut ui, page(vec![with_picture("i", 1, part)], false));
+    assert_eq!(pump(&mut ui, &mut app), vec![Request::Image(BLOB.into())]);
+    assert!(shows(&mut ui, "shot.png"));
+    assert!(shown_pictures(&ui, &app).is_empty());
+    app.news(&mut ui, News::Image { blob: BLOB.into(), picture: Some(small_picture()) });
+    ui.frame().unwrap();
+    assert_eq!(shown_pictures(&ui, &app), ["shot.png"]);
+    assert!(shows(&mut ui, "shot.png"), "and it stays what's named");
+    // The same picture again isn't fetched again.
+    app.news(&mut ui, News::Item("a".into(), with_picture("j", 2, json!({"type": "file", "name": "shot.png", "mediaType": "image/png", "blob": BLOB}))));
+    assert!(pump(&mut ui, &mut app).is_empty());
+    assert_eq!(shown_pictures(&ui, &app).len(), 2);
+}
+
+#[test]
+fn a_picture_that_cannot_be_had_keeps_its_name_and_reports_nothing() {
+    let (mut ui, mut app) = one_task();
+    let part = json!({"type": "image", "mediaType": "image/jpeg", "blob": BLOB});
+    app.news(&mut ui, page(vec![with_picture("i", 1, part)], false));
+    assert_eq!(pump(&mut ui, &mut app), vec![Request::Image(BLOB.into())]);
+    assert!(shows(&mut ui, "Image"));
+    app.news(&mut ui, News::Image { blob: BLOB.into(), picture: None });
+    assert!(pump(&mut ui, &mut app).is_empty());
+    assert!(shows(&mut ui, "Image"));
+    assert!(shown_pictures(&ui, &app).is_empty());
+}
+
+#[test]
+fn formats_this_cannot_read_and_odd_blobs_are_never_fetched() {
+    let (mut ui, mut app) = one_task();
+    let items = vec![
+        with_picture("a", 1, json!({"type": "image", "mediaType": "image/webp", "blob": BLOB})),
+        with_picture("b", 2, json!({"type": "file", "name": "anim.gif", "mediaType": "image/gif", "blob": BLOB2})),
+        with_picture("c", 3, json!({"type": "image", "mediaType": "image/png", "blob": "../../etc/passwd"})),
+        with_picture("d", 4, json!({"type": "image", "mediaType": "image/png"})),
+    ];
+    app.news(&mut ui, page(items, false));
+    assert!(pump(&mut ui, &mut app).is_empty());
+    assert!(shows(&mut ui, "anim.gif"));
+}
+
+#[test]
+fn pictures_are_asked_for_oldest_first_so_the_newest_is_done_first() {
+    let (mut ui, mut app) = one_task();
+    let part = |blob: &str| json!({"type": "image", "mediaType": "image/png", "blob": blob});
+    app.news(&mut ui, page(vec![with_picture("a", 1, part(BLOB)), with_picture("b", 2, part(BLOB2))], false));
+    assert_eq!(pump(&mut ui, &mut app), vec![Request::Image(BLOB.into()), Request::Image(BLOB2.into())]);
+}
+
+#[test]
+fn a_tool_shows_what_it_looked_at_without_opening() {
+    let (mut ui, mut app) = one_task();
+    let tool = Item::parse(&json!({"id": "t", "ord": 1, "seq": 1, "kind": "toolCall",
+        "call": {"tool": {"kind": "read", "name": "Read"}, "title": "Read shot", "input": null,
+                 "output": {"parts": [{"type": "text", "text": "secret words"}, {"type": "image", "mediaType": "image/png", "blob": BLOB}]}}})).unwrap();
+    app.news(&mut ui, page(vec![tool], false));
+    assert_eq!(pump(&mut ui, &mut app), vec![Request::Image(BLOB.into())]);
+    app.news(&mut ui, News::Image { blob: BLOB.into(), picture: Some(small_picture()) });
+    ui.frame().unwrap();
+    assert_eq!(shown_pictures(&ui, &app).len(), 1);
+    assert!(!says(&mut ui, "secret words"));
+    // Opening it adds its text, and not the picture again.
+    use_control(&mut ui, &mut app, "Read Read shot");
+    assert!(says(&mut ui, "secret words"));
+    assert_eq!(shown_pictures(&ui, &app).len(), 1);
+}
+
+#[test]
+fn an_image_tag_shows_the_file_it_names_where_it_names_it() {
+    let (mut ui, mut app) = one_task();
+    let item = Item::parse(&json!({"id": "i", "ord": 1, "seq": 1, "kind": "agentMessage", "content": [
+        {"type": "text", "text": "Before\n\n![The result](/tmp/a.png)\n\nAfter"},
+        {"type": "file", "name": "a.png", "path": "/tmp/a.png", "mediaType": "image/png", "blob": BLOB}]})).unwrap();
+    app.news(&mut ui, page(vec![item], false));
+    assert_eq!(pump(&mut ui, &mut app), vec![Request::Image(BLOB.into())]);
+    app.news(&mut ui, News::Image { blob: BLOB.into(), picture: Some(small_picture()) });
+    ui.frame().unwrap();
+    assert_eq!(shown_pictures(&ui, &app), ["The result"]);
+    let text = transcript_text(&mut ui);
+    assert!(text.contains("Before\nThe result\nAfter"), "{text}");
+    assert!(!text.contains("a.png"), "it isn't listed again");
+}
+
+#[test]
+fn leaving_a_task_forgets_its_pictures_and_a_late_one_is_ignored() {
+    let (mut ui, mut app) = one_task();
+    let part = json!({"type": "image", "mediaType": "image/png", "blob": BLOB});
+    app.news(&mut ui, page(vec![with_picture("i", 1, part.clone())], false));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, lists(vec![session("a", 1, "First", "waiting"), session("b", 2, "Second", "waiting")], vec![], vec![], vec![]));
+    app.open_task(&mut ui, "b");
+    assert!(pump(&mut ui, &mut app).contains(&Request::ForgetImages));
+    app.news(&mut ui, News::Image { blob: BLOB.into(), picture: Some(small_picture()) });
+    ui.frame().unwrap();
+    assert!(shown_pictures(&ui, &app).is_empty());
+    // And the same one in the task opened next is asked for anew.
+    app.news(&mut ui, page_of("b", vec![with_picture("j", 1, part)]));
+    assert_eq!(pump(&mut ui, &mut app), vec![Request::Image(BLOB.into())]);
+}
+
+#[test]
+fn pictures_past_the_limit_show_by_name() {
+    let (mut ui, mut app) = one_task();
+    let side = 2048u32;
+    let big = std::sync::Arc::new(oscar_ui::widgets::Picture::new(side, side, vec![0; (side * side) as usize]).unwrap());
+    assert!(big.pixels().len() * 4 * 4 >= oscar_webb3::window::MAX_PICTURES);
+    let blob = |n: usize| format!("{n:064x}");
+    let items: Vec<Item> = (0..6).map(|n| with_picture(&format!("i{n}"), n as i64 + 1, json!({"type": "image", "mediaType": "image/png", "blob": blob(n)}))).collect();
+    app.news(&mut ui, page(items, false));
+    assert_eq!(pump(&mut ui, &mut app).len(), 6);
+    for n in 0..6 {
+        app.news(&mut ui, News::Image { blob: blob(n), picture: Some(big.clone()) });
+    }
+    ui.frame().unwrap();
+    assert_eq!(shown_pictures(&ui, &app).len(), 4);
+    assert!(says(&mut ui, "Image"));
+}
+
+#[test]
+fn a_table_and_emoji_in_a_message_read_as_they_should() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![agent("i", 1, "Done ✅\n\n| Name | Result |\n|---|---|\n| one | ok → yes |\n")], false));
+    let text = transcript_text(&mut ui);
+    assert!(text.contains("Done ✅\nName\tResult\none\tok → yes\n"), "{text}");
+    // Its rows touch, and it copies a row to a line.
+    let info = ui.describe().into_iter().find(|i| i.role == Role::Document).unwrap();
+    let document = ui.get(app.transcript()).unwrap();
+    let (name, one) = (document.text_rect("Name").unwrap(), document.text_rect("one").unwrap());
+    assert!(one.y - name.y <= 26, "{name:?} {one:?}");
+    ui.focus(info.id);
+    ui.input(Input::Key { key: Key::Character('a'), mods: Mods(Mods::CTRL) });
+    ui.input(Input::Key { key: Key::Character('c'), mods: Mods(Mods::CTRL) });
+    assert!(ui.clipboard().ends_with("Done ✅\n\nName\tResult\none\tok → yes"), "{:?}", ui.clipboard());
 }

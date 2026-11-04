@@ -4,18 +4,21 @@ use crate::api::{InboxItem, Item, Lifecycle, Machine, Page, Permission, Question
 use crate::http::uuid4;
 use crate::net::{News, PAGE, Request};
 use crate::text;
-use crate::transcript;
+use crate::transcript::{self, Pictures};
 use crate::m;
 use oscar_text::Truncate;
 use oscar_ui::{
     Backend, Event, Id, Key, Ui,
     widgets::{
-        Activated, Align, Block, BlockRow, Button, Column, Document, Frame, Label, List, ListRow, Row, Scroll, Section, Stack,
-        TextArea,
+        Activated, Align, Block, BlockRow, Button, Column, Document, Frame, Label, List, ListRow, Picture, Row, Scroll, Section,
+        Stack, TextArea,
     },
 };
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub const WIDTH: u32 = 800;
 pub const HEIGHT: u32 = 640;
@@ -32,6 +35,8 @@ const PAGE_BLANK: usize = 0;
 const PAGE_TASK: usize = 1;
 const PAGE_INBOX: usize = 2;
 const PAGE_NEW: usize = 3;
+/// The most memory an open task's pictures may keep. Past this, the rest show by name.
+pub const MAX_PICTURES: usize = 64 << 20;
 /// The row that asks for earlier messages. Items' own keys come from the server and have an id in them.
 const OLDER: &str = "older";
 
@@ -64,6 +69,9 @@ struct OpenTask {
     entries: Vec<Entry>,
     /// The rows opened in this task.
     opened: BTreeSet<String>,
+    pictures: Pictures,
+    /// What the pictures keep, in bytes.
+    picture_bytes: usize,
     loaded: bool,
     /// A catch-up is on its way, and whether another is wanted after it.
     catching_up: bool,
@@ -151,6 +159,18 @@ fn truncated(text: &str) -> String {
 
 fn first_line(text: &str) -> &str {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
+}
+
+/// Asks for the pictures of an item that haven't been asked for yet, unless they wouldn't fit.
+fn ask_for_pictures(open: &mut OpenTask, requests: &mut Vec<Request>, item: &Item) {
+    for blob in item.pictures() {
+        if !open.pictures.contains_key(blob) {
+            open.pictures.insert(blob.to_string(), None);
+            if open.picture_bytes < MAX_PICTURES {
+                requests.push(Request::Image(blob.to_string()));
+            }
+        }
+    }
 }
 
 impl App {
@@ -389,6 +409,32 @@ impl App {
         }
     }
 
+    /// A picture came, or won't. Everything that shows it changes, and what's in view stays.
+    fn picture_arrived<B: Backend>(&mut self, ui: &mut Ui<B>, blob: String, picture: Option<Arc<Picture>>) {
+        let Some(open) = &mut self.open else { return };
+        // One asked for by a task that has since closed.
+        if !open.pictures.contains_key(&blob) {
+            return;
+        }
+        let Some(picture) = picture else { return };
+        let size = picture.pixels().len() * 4;
+        if open.picture_bytes + size > MAX_PICTURES {
+            return;
+        }
+        open.picture_bytes += size;
+        open.pictures.insert(blob.clone(), Some(picture));
+        let changed: Vec<Section> = open
+            .entries
+            .iter()
+            .filter(|e| e.shown && e.item.pictures().contains(&blob.as_str()))
+            .filter_map(|e| transcript::section(&e.item, &open.opened, &open.pictures, ui.intl()))
+            .collect();
+        for section in changed {
+            ui.update(self.scroll, |scroll, cx| scroll.hold_position(cx));
+            ui.update(self.transcript, |document, _| document.set_section(section));
+        }
+    }
+
     fn use_row<B: Backend>(&mut self, ui: &mut Ui<B>, key: String) {
         let Some(open) = &mut self.open else { return };
         if key == OLDER {
@@ -402,7 +448,7 @@ impl App {
         }
         let Some((item, _)) = key.rsplit_once('#') else { return };
         let Some(entry) = open.entries.iter().find(|e| e.item.id == item) else { return };
-        let section = transcript::section(&entry.item, &open.opened, ui.intl());
+        let section = transcript::section(&entry.item, &open.opened, &open.pictures, ui.intl());
         if let Some(section) = section {
             ui.update(self.transcript, |document, _| document.set_section(section));
         }
@@ -419,6 +465,7 @@ impl App {
 
     pub fn news<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
         match news {
+            News::Image { blob, picture } => self.picture_arrived(ui, blob, picture),
             News::Stale | News::Changed => self.refresh(),
             News::Lists { sessions, inbox, permissions, machines } => {
                 self.refreshing = false;
@@ -592,6 +639,7 @@ impl App {
     fn leave_task<B: Backend>(&mut self, ui: &mut Ui<B>) {
         if self.open.take().is_some() {
             ui.update(self.transcript, |document, _| document.clear());
+            self.requests.push(Request::ForgetImages);
             self.requests.push(Request::Watch(None));
         }
     }
@@ -611,6 +659,8 @@ impl App {
             has_more: false,
             entries: Vec::new(),
             opened: BTreeSet::new(),
+            pictures: Pictures::new(),
+            picture_bytes: 0,
             loaded: false,
             catching_up: false,
             again: false,
@@ -763,7 +813,8 @@ impl App {
         }
         let mut entries = Vec::with_capacity(items.len());
         for item in items {
-            let section = transcript::section(&item, &open.opened, ui.intl());
+            ask_for_pictures(open, &mut self.requests, &item);
+            let section = transcript::section(&item, &open.opened, &open.pictures, ui.intl());
             entries.push(Entry { item, shown: section.is_some() });
             sections.extend(section);
         }
@@ -775,6 +826,7 @@ impl App {
     /// Adds an item or changes the one it updates.
     fn upsert<B: Backend>(&mut self, ui: &mut Ui<B>, item: Item) {
         let Some(open) = &mut self.open else { return };
+        ask_for_pictures(open, &mut self.requests, &item);
         if let Some(at) = open.entries.iter().position(|e| e.item.id == item.id) {
             let entry = &mut open.entries[at];
             let same = entry.item.body == item.body;
@@ -782,7 +834,7 @@ impl App {
             if same {
                 return;
             }
-            let section = transcript::section(&entry.item, &open.opened, ui.intl());
+            let section = transcript::section(&entry.item, &open.opened, &open.pictures, ui.intl());
             // A section keeps its place when it changes, but it has no place to start from.
             if let Some(section) = section.filter(|_| entry.shown) {
                 ui.update(self.transcript, |document, _| document.set_section(section));
@@ -793,7 +845,7 @@ impl App {
             return;
         }
         if open.entries.last().is_none_or(|e| e.item.ord < item.ord) && open.entries.len() < MAX_ENTRIES {
-            let section = transcript::section(&item, &open.opened, ui.intl());
+            let section = transcript::section(&item, &open.opened, &open.pictures, ui.intl());
             open.entries.push(Entry { item, shown: section.is_some() });
             if let Some(section) = section {
                 ui.update(self.transcript, |document, _| document.set_section(section));

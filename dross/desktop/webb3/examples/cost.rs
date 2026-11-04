@@ -3,7 +3,7 @@
 //! Fonts are the regular, bold, italic and fixed-width faces the client loads.
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Headless, Ui, UiOptions, widgets::Document};
+use oscar_ui::{Headless, Ui, UiOptions, widgets::{Document, Picture}};
 use oscar_webb3::{App, HEIGHT, News, WIDTH, api::{Item, Page, Session}};
 use serde_json::{Value, json};
 use std::{
@@ -49,10 +49,62 @@ fn median(mut samples: Vec<f64>) -> f64 {
     samples[samples.len() / 2]
 }
 
+/// A screenshot's worth of pixels: flat areas, edges and a gradient.
+fn screenshot(width: u32, height: u32) -> Vec<u8> {
+    let mut data = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let cell = (x / 40 + y / 24) % 5 == 0;
+            let value = if cell { [255, 255, 255] } else { [(x * 255 / width) as u8, (y * 255 / height) as u8, 200] };
+            data.extend_from_slice(&value);
+        }
+    }
+    data
+}
+
+fn pictures() {
+    println!("{:<44}{:>10}{:>10}", "picture", "ms", "file KiB");
+    for (width, height) in [(1568u32, 1000u32), (3840, 2160)] {
+        let data = screenshot(width, height);
+        let mut file = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut file, width, height);
+            encoder.set_color(png::ColorType::Rgb);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&data).unwrap();
+        }
+        let start = Instant::now();
+        std::hint::black_box(oscar_webb3::image::decode(&file).unwrap());
+        println!("{:<44}{:>10.2}{:>10}", format!("png {width}x{height} to kept size"), ms(start), file.len() >> 10);
+        let mut file = Vec::new();
+        jpeg_encoder::Encoder::new(&mut file, 85).encode(&data, width as u16, height as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+        let start = Instant::now();
+        let kept = oscar_webb3::image::decode(&file).unwrap();
+        println!("{:<44}{:>10.2}{:>10}", format!("jpeg {width}x{height} to kept size"), ms(start), file.len() >> 10);
+        let line = kept.width() as usize;
+        let start = Instant::now();
+        std::hint::black_box(Picture::from_scaled(kept.width(), kept.height(), 320, 200, |x, y| kept.pixels()[y as usize * line + x as usize]));
+        println!("{:<44}{:>10.2}", "kept to thumbnail, as a new width does", ms(start));
+    }
+}
+
+fn tables(ui: &mut Ui<Headless>, app: &mut App) {
+    let mut table = String::from("| a | b | c | d |\n|---|---|---|---|\n");
+    for n in 0..100 {
+        table.push_str(&format!("| row {n} | some words here | `code` | more words that wrap around in the cell |\n"));
+    }
+    app.open_task(ui, "t");
+    let item = Item::parse(&json!({"id": "t", "ord": 1, "seq": 1, "kind": "agentMessage", "content": [{"type": "text", "text": table}]})).unwrap();
+    let start = Instant::now();
+    app.news(ui, News::Page { session: "t".into(), page: Page { epoch: 1, head_seq: 1, has_more: false, items: vec![item] }, older: false });
+    ui.frame().unwrap();
+    println!("{:<44}{:>10.2}", "a table of 100 rows, parsed, shaped, drawn", ms(start));
+}
+
 fn main() {
     let desktop = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(4 << 20);
-    for font in ["NotoSans-Regular", "NotoSans-Bold", "NotoSans-Italic", "NotoSans-BoldItalic", "NotoSansMono-Regular", "NotoSansMono-Bold"] {
+    for font in ["NotoSans-Regular", "NotoSans-Bold", "NotoSans-Italic", "NotoSans-BoldItalic", "NotoSansMono-Regular", "NotoSansMono-Bold", "NotoEmoji-Regular"] {
         let bytes = fs::read(desktop.join(format!("fonts/{font}.ttf"))).unwrap();
         text.register(Box::leak(bytes.into_boxed_slice()));
     }
@@ -62,6 +114,8 @@ fn main() {
     let session = Session::parse(&json!({"id": "a", "number": 1, "title": "Cost", "lifecycle": "working", "epoch": 1})).unwrap();
     app.news(&mut ui, News::Session(session));
     ui.frame().unwrap();
+    pictures();
+    tables(&mut ui, &mut app);
     println!("{:<44}{:>10}{:>10}", "case", "ms", "live MiB");
     for count in [50, 200, 400] {
         app.open_task(&mut ui, "a");

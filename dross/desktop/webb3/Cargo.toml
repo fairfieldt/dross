@@ -16,9 +16,15 @@ oscar-text = { path = "../text" }
 serde_json = "1"
 # Markdown in transcripts. No HTML output or command line.
 pulldown-cmark = { version = "0.13", default-features = false }
+# Pictures in transcripts: nearly all PNG and JPEG. No threads for JPEG.
+png = "0.17"
+jpeg-decoder = { version = "0.3", default-features = false }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }
 oscar-text-native = { path = "../text-native", optional = true }
+
+[dev-dependencies]
+jpeg-encoder = "0.7"
 
 [build-dependencies]
 oscar-msgc = { path = "../msgc" }
