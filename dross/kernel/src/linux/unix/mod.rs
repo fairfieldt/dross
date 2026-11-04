@@ -16,10 +16,11 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
 pub struct State {
+    pub registered: AtomicBool,
     pub vfork: Mutex<Option<Arc<WaitCell<bool>>>>,
     pub cwd: Mutex<String>,
     pub mask: AtomicU32,
@@ -44,6 +45,7 @@ pub struct Credentials {
 impl State {
     pub fn new() -> Self {
         Self {
+            registered: AtomicBool::new(false),
             vfork: Mutex::new(None),
             cwd: Mutex::new(String::from("/")),
             mask: AtomicU32::new(0o022),
@@ -70,6 +72,7 @@ pub fn state(p: &Process) -> &State {
     &linux(p).unix
 }
 pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Option<R> {
+    processes::track(p);
     if state(p).vfork.lock().is_some() && matches!(n, 9..=12 | 25 | 56..=58) {
         return Some(Err(ENOSYS));
     }

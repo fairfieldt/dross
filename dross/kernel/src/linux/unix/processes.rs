@@ -3,8 +3,13 @@ use crate::memory::Memory;
 use alloc::collections::BTreeMap;
 
 static PROCESSES: Mutex<BTreeMap<u32, Weak<Process>>> = Mutex::new(BTreeMap::new());
-fn track(p: &Arc<Process>) {
-    PROCESSES.lock().insert(p.pid(), Arc::downgrade(p));
+pub(super) fn track(p: &Arc<Process>) {
+    if state(p).registered.load(Ordering::Acquire) {return;}
+    let mut processes=PROCESSES.lock();
+    if !state(p).registered.load(Ordering::Relaxed) {
+        processes.insert(p.pid(),Arc::downgrade(p));
+        state(p).registered.store(true,Ordering::Release);
+    }
 }
 pub fn signal_group(group: u32, sig: u32) {
     let procs: Vec<_> = PROCESSES

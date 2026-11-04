@@ -31,7 +31,7 @@ pub fn send(p: &Arc<Process>, sig: u32) {
     p.wake_threads();
 }
 pub fn dispatch(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> Option<R> {
-    if !matches!(n, 13..=15 | 34 | 127 | 130) {
+    if !matches!(n, 13..=15 | 34 | 127..=128 | 130) {
         return None;
     }
     Some(inner(p, f, n, a))
@@ -111,6 +111,36 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             }
         }
         127 => write_u64(p, a[0], state(p).pending.load(Ordering::Acquire)).map(|_| 0),
+        128 => {
+            if a[3]!=8 {return Err(EINVAL);}
+            // These signals cannot be synchronously intercepted. Waiting
+            // does not change the caller's mask or ordinary handler delivery.
+            let wanted=read_u64(p,a[0])? & !((1<<8)|(1<<18));
+            let deadline=if a[2]==0 {u64::MAX} else {time::now_ns().saturating_add(read_timespec(p,a[2])?)};
+            loop {
+                let pending=state(p).pending.load(Ordering::Acquire);
+                let ready=pending&wanted;
+                if ready!=0 {
+                    let index=ready.trailing_zeros();let bit=1u64<<index;
+                    if state(p).pending.compare_exchange_weak(pending,pending&!bit,Ordering::AcqRel,Ordering::Acquire).is_err(){continue;}
+                    let sig=index+1;
+                    if a[1]!=0 {
+                        let mut info=[0u8;128];info[..4].copy_from_slice(&sig.to_le_bytes());
+                        // This queue currently carries kernel-generated signal
+                        // records, without sender identity or a queued value.
+                        info[8..12].copy_from_slice(&128i32.to_le_bytes()); // SI_KERNEL
+                        write_user(p,a[1],&info)?;
+                    }
+                    return Ok(sig as u64);
+                }
+                if sched::current().killed() || super::interrupted(p) {return Err(EINTR);}
+                let now=time::now_ns();
+                if now>=deadline {return Err(EAGAIN);}
+                // send() wakes process threads. The bounded poll also closes
+                // the check-to-sleep race without holding a pending-bit lock.
+                let _=sched::sleep_ns((deadline-now).min(1_000_000));
+            }
+        }
         34 | 130 => {
             let old = *linux(p).sigmask.lock();
             if n == 130 {

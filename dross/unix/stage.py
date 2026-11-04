@@ -20,6 +20,7 @@ with tarfile.open(esp/'modules/rootfs.tar','w',format=tarfile.USTAR_FORMAT) as t
   info=tarfile.TarInfo(name);info.size=len(content);info.mode=mode;tar.addfile(info,io.BytesIO(content))
  data('bin/busybox',busybox.read_bytes(),0o755)
  data('bin/unix-probe',(out/'unix-probe').read_bytes(),0o755)
+ data('usr/bin/sigwait-check',(out/'sigwait-check').read_bytes(),0o755)
  data('usr/share/licenses/busybox/LICENSE',(out/'src/busybox-1.37.0/LICENSE').read_bytes())
  data('usr/share/licenses/dropbear/LICENSE',(out/'src/dropbear-2026.94/LICENSE').read_bytes())
  for binary in ['dropbear','dropbearkey','dropbearconvert']:

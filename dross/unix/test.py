@@ -45,6 +45,8 @@ with open(out/'qemu-stderr.log','wb') as err:
    time.sleep(.1)
   assert run("printf ssh-ok; uname -a").startswith(b'ssh-okLinux dross')
   print('ok OpenSSH public-key authentication and remote execution',flush=True)
+  assert b'ok: signal wait' in run('/usr/bin/sigwait-check')
+  print('ok synchronous signal waits',flush=True)
   run('exit 37',expected=37);run('exit 143',expected=143)
   assert run('sleep 1 & p=$!; wait $p; echo background-ok').strip()==b'background-ok'
   assert run('printf out; printf err >&2; exit 0')==b'out'
