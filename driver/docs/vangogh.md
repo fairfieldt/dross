@@ -343,3 +343,59 @@ flip proof succeeds. It is not a DCN hardware vblank counter or a frame-rate
 measurement. Eleven Linux musl driver regressions passed. The exact image,
 source, package manifest, camera frames and full SSH-retrieved kernel log are
 in `results/deck-20261103/boot44`. Tahiti hardware was not retested.
+
+## SMU clock policy and telemetry
+
+`vangogh_pm.c` preserves the platform SMU firmware and queries its enabled
+features. Van Gogh has no `EnableAllSmuFeatures` mailbox command. The adapter
+requires the firmware's GFX DPM feature, transfers `TABLE_DPMCLOCKS` into a
+pinned VRAM buffer, validates its bounds, and restores its GFX AUTO minimum
+and maximum through the same messages as Linux's Van Gogh power policy.
+The board still controls voltage, thermal protection, fan and power limits.
+FCLK/SOC limits and active-display watermarks are preserved. GFXOFF, software
+workload tuning profiles and GPU suspend/resume are not implemented.
+
+Mailbox access and the shared transfer buffer are serialized by `pm.mutex`.
+Each acknowledgement wait is bounded to 100 ms. An uncertain table transfer
+retains its buffer until firmware acknowledges completion; shutdown refuses
+to retire a buffer still owned by firmware. Metrics use the firmware-reported
+interface version to select the unchanged legacy or v3 table layout. Sensor
+queries expose actual GFX/memory clocks, temperature, load, APU socket power
+and voltages. Device information reports the firmware's clock bounds.
+
+Boot 50 accepted this path on firmware `0x063f0f00`, interface 3, enabled
+feature mask `0x743693bf3ffedbd`: GFX AUTO was 200–1600 MHz, with a first
+sample of 200 MHz and 54,500 mC. The graphics/compute IB tests, exact RADV
+pixels and 32 native shared-memory GPU frames still passed. This proves
+initialization and telemetry. Evidence is in `results/deck-20261104/boot50`.
+
+Boot 51 accepted dynamic clock/voltage scaling with `oscar-dpmcheck --bus 4`
+and concurrent `drminfo` sampling. The fixture owns no display surface: it
+renders 32 overlapping 1280×800 solid draws per fenced submission for 15 s,
+with 3 s of idle before and after. Every render has the renderer's 500 ms
+fence timeout; the fixture stops if a completed frame takes 500 ms. Initial,
+first loaded and final frames have complete exact-pixel checks, with nine
+sample pixels checked on every intervening frame.
+
+The fixture completed 8,794 loaded frames, with maximum full-frame time
+4,757 µs and exact readback. Across 104 sensor samples, GFX rose from
+200 MHz idle to 1040–1600 MHz under load, predominantly around 1380 MHz,
+then returned to 200 MHz. Load rose from 0% to 79–100%; average APU socket
+power rose from 2–3 W to 14–15 W and returned to 2 W. Memory clock samples
+were 400/687 MHz, and the highest GPU temperature was 66,750 mC. This
+confirms autonomous DPM while preserving firmware power/thermal policy;
+it is not a before/after throughput measurement. Exact evidence is
+`results/deck-20261104/boot51/dpm-load.txt` and
+`results/deck-20261104/boot51/dpm-sensors-load.txt`, with source and image
+archives in the same directory. Tahiti hardware was not retested.
+
+Read-only bounded sampling through the existing DRM client is available as:
+
+```
+GPUD_SOCKET=/tmp/gpud.sock LD_PRELOAD=/usr/lib/libgpud_drm.so drminfo gpud sensors 120 250
+```
+
+The columns identify MHz, millidegrees C, percent, whole watts and millivolts;
+power is the APU socket value. Failed queries print `err` followed by errno
+and make the command exit unsuccessfully. A real render-node path may replace
+`gpud` when comparing with Linux.

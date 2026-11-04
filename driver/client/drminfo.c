@@ -6,6 +6,7 @@
  *
  * drminfo clockmon OUT samples every enumerated GPU's core and memory clock (MHz) and temperature (C) four times a
  * second into OUT until killed, in scripts/clockmon.sh's format: through gpud, which has no hwmon.
+ * drminfo gpud sensors [COUNT [INTERVAL_MS]] prints bounded sensor samples; a render-node path may replace gpud.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -42,14 +43,59 @@ static void mmr(struct drm_amdgpu_info *r, const void *a)
 	r->read_mmr_reg.instance = ((const uint32_t *)a)[2];
 }
 
-static uint32_t sensor(uint32_t type)
+static int sensor_checked(uint32_t type, uint32_t *value)
 {
 	struct drm_amdgpu_info req = { .return_size = 4, .query = AMDGPU_INFO_SENSOR };
-	uint32_t v = 0;
 
-	req.return_pointer = (uintptr_t)&v;
+	req.return_pointer = (uintptr_t)value;
 	req.sensor_info.type = type;
-	return ioctl(fd, DRM_IOCTL_AMDGPU_INFO, &req) ? 0 : v;
+	return ioctl(fd, DRM_IOCTL_AMDGPU_INFO, &req) ? -errno : 0;
+}
+
+static uint32_t sensor(uint32_t type)
+{
+	uint32_t value = 0;
+	sensor_checked(type, &value);
+	return value;
+}
+
+static int sensor_samples(int argc, char **argv)
+{
+	const uint32_t types[] = { AMDGPU_INFO_SENSOR_GFX_SCLK, AMDGPU_INFO_SENSOR_GFX_MCLK,
+		AMDGPU_INFO_SENSOR_GPU_TEMP, AMDGPU_INFO_SENSOR_GPU_LOAD, AMDGPU_INFO_SENSOR_GPU_AVG_POWER,
+		AMDGPU_INFO_SENSOR_GPU_INPUT_POWER, AMDGPU_INFO_SENSOR_VDDGFX, AMDGPU_INFO_SENSOR_VDDNB };
+	unsigned long args[] = { 1, 250 };
+	const unsigned long limits[] = { 1000000, 60000 };
+	int failed = 0;
+	if (argc > 2) {
+		fprintf(stderr, "usage: drminfo gpud sensors [COUNT [INTERVAL_MS]]\n");
+		return 1;
+	}
+	for (int i = 0; i < argc; i++) {
+		char *end;
+		errno = 0;
+		args[i] = strtoul(argv[i], &end, 10);
+		if (errno || !*argv[i] || *end || !args[i] || args[i] > limits[i]) {
+			fprintf(stderr, "sensors: %s must be 1-%lu\n", i ? "INTERVAL_MS" : "COUNT", limits[i]);
+			return 1;
+		}
+	}
+	puts("monotonic_s sclk_MHz mclk_MHz temp_mC load_pct apu_avg_W apu_input_W vddgfx_mV vddnb_mV");
+	for (unsigned long sample = 0; sample < args[0]; sample++) {
+		struct timespec ts;
+		if (clock_gettime(CLOCK_MONOTONIC, &ts)) { perror("clock_gettime"); return 1; }
+		printf("%lld.%03ld", (long long)ts.tv_sec, ts.tv_nsec / 1000000);
+		for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+			uint32_t value;
+			int r = sensor_checked(types[i], &value);
+			if (r) { printf(" err%d", -r); failed = 1; }
+			else printf(" %u", value);
+		}
+		putchar('\n');
+		fflush(stdout);
+		if (sample + 1 < args[0]) usleep(args[1] * 1000);
+	}
+	return failed;
 }
 
 static int clockmon(const char *out)
@@ -118,6 +164,8 @@ int main(int argc, char **argv)
 		perror("open");
 		return 1;
 	}
+	if (argc > 2 && !strcmp(argv[2], "sensors"))
+		return sensor_samples(argc - 3, argv + 3);
 	r = ioctl(fd, DRM_IOCTL_VERSION, &v);
 	printf("version %d: %s %d.%d.%d\n", r, name, v.version_major, v.version_minor, v.version_patchlevel);
 	r = info(AMDGPU_INFO_ACCEL_WORKING, &u32, 4, NULL, NULL);

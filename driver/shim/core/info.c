@@ -6,6 +6,7 @@
  * (clients' host-visible memory is host pages), VRAM above gpud's kernel carve-out.
  */
 #include "amdgpu.h"
+#include "vangogh_pm.h"
 #include "amd_pcie.h"
 #include <gpud_core.h>
 
@@ -227,6 +228,7 @@ int gpud_info(struct amdgpu_device *adev, const struct drm_amdgpu_info *info, vo
 			adev->clock.spll.reference_freq : amdgpu_asic_get_xclk(adev)) * 10;
 		d->max_engine_clock = d->min_engine_clock = adev->clock.default_sclk * 10;
 		d->max_memory_clock = d->min_memory_clock = adev->clock.default_mclk * 10;
+		if (adev->asic_type == CHIP_VANGOGH) gpud_vangogh_pm_clock_info(adev, d);
 		d->enabled_rb_pipes_mask = adev->gfx.config.backend_enable_mask;
 		d->num_rb_pipes = adev->gfx.config.max_backends_per_se * adev->gfx.config.max_shader_engines;
 		d->num_hw_gfx_contexts = adev->gfx.config.max_hw_contexts;
@@ -277,7 +279,7 @@ int gpud_info(struct amdgpu_device *adev, const struct drm_amdgpu_info *info, vo
 		return put(out, size, &caps, sizeof(caps));
 	}
 	case AMDGPU_INFO_SENSOR: {
-		/* amdgpu_kms.c: clocks of the SMC's current level and the temperature, from si_dpm's read_sensor */
+		/* amdgpu_kms.c sensor selectors and units. */
 		const struct amd_pm_funcs *pp = adev->powerplay.pp_funcs;
 		int idx, vsize = 4, r;
 
@@ -293,6 +295,21 @@ int gpud_info(struct amdgpu_device *adev, const struct drm_amdgpu_info *info, vo
 		case AMDGPU_INFO_SENSOR_GPU_TEMP:
 			idx = AMDGPU_PP_SENSOR_GPU_TEMP;
 			break;
+		case AMDGPU_INFO_SENSOR_GPU_LOAD:
+			idx = AMDGPU_PP_SENSOR_GPU_LOAD;
+			break;
+		case AMDGPU_INFO_SENSOR_GPU_AVG_POWER:
+			idx = AMDGPU_PP_SENSOR_GPU_AVG_POWER;
+			break;
+		case AMDGPU_INFO_SENSOR_GPU_INPUT_POWER:
+			idx = AMDGPU_PP_SENSOR_GPU_INPUT_POWER;
+			break;
+		case AMDGPU_INFO_SENSOR_VDDNB:
+			idx = AMDGPU_PP_SENSOR_VDDNB;
+			break;
+		case AMDGPU_INFO_SENSOR_VDDGFX:
+			idx = AMDGPU_PP_SENSOR_VDDGFX;
+			break;
 		default:
 			return -EINVAL;
 		}
@@ -301,8 +318,10 @@ int gpud_info(struct amdgpu_device *adev, const struct drm_amdgpu_info *info, vo
 		mutex_unlock(&adev->pm.mutex);
 		if (r)
 			return -EINVAL;
-		if (idx != AMDGPU_PP_SENSOR_GPU_TEMP)
+		if (idx == AMDGPU_PP_SENSOR_GFX_SCLK || idx == AMDGPU_PP_SENSOR_GFX_MCLK)
 			ui32 /= 100; /* MHz */
+		if (idx == AMDGPU_PP_SENSOR_GPU_AVG_POWER || idx == AMDGPU_PP_SENSOR_GPU_INPUT_POWER)
+			ui32 /= 1000; /* watts */
 		return put(out, size, &ui32, 4);
 	}
 	case AMDGPU_INFO_GPUVM_FAULT: {

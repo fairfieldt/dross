@@ -241,3 +241,16 @@ selected core helpers are in `shim/core/psp.c`.
 | `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_0_sh_mask.h` | 9f996a052720a34d5d4d8e06cdc17c72190ed6443c159bbae78fd3879d964c6e |
 | `drivers/gpu/drm/amd/include/asic_reg/sdma0/sdma0_4_0_offset.h` | 4778572bcc912eb2f928e55e307db2e93fdc7beb7157ab07e1c54bb0595f9aae |
 | `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_5_ppsmc.h` | 37cb775fce8e5538955905ab28a5d1eff7a3226ea474cb301a96bbacc3d5a394 |
+
+## Van Gogh SMU power management interface
+
+Unmodified firmware interface headers from the same Linux 7.3-rc7 commit
+24a19b953e2a. The bounded adapter in `driver/shim/core/vangogh_pm.c` follows
+`smu_cmn.c` table/mailbox ordering and `smu11/vangogh_ppt.c` clock limits and
+metrics layout selection. The platform SMU firmware remains running, as in
+Linux’s APU direct-load path; this does not enable GFXOFF or GPU suspend.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu11_driver_if_vangogh.h` | d3974daf644ac34a09a79144e2d6a8c3b72f91f61887b283b5a5a74140c989c5 |
+| `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_5_pmfw.h` | a356c9a974cbacd66bd4799e83ffad3d6566097bf5c26d48bbcc95bf60f5f2ce |

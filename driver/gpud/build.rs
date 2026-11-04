@@ -31,7 +31,7 @@ const IMPORTED: &[&str] = &[
     "pm/legacy-dpm/si_smc",
     "pm/legacy-dpm/legacy_dpm",
 ];
-const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display", "soc15", "gmc", "vangogh", "sdma", "gfx", "psp"];
+const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display", "soc15", "gmc", "vangogh", "vangogh_pm", "sdma", "gfx", "psp"];
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "linux" {

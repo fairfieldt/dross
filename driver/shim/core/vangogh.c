@@ -12,6 +12,7 @@
 #include "gfx_v10_0.h"
 #include "nvd.h"
 #include "navi10_sdma_pkt_open.h"
+#include "vangogh_pm.h"
 
 extern const struct gpud_platform *lkpi_platform;
 extern int gpud_mem_create(struct amdgpu_device *, const struct gpud_device_info *);
@@ -19,7 +20,6 @@ extern int gpud_mem_scratch_init(struct amdgpu_device *);
 extern const char *lkpi_firmware_dir;
 extern int gpud_ib_pool_init(struct amdgpu_device *);
 extern void gpud_nv_init_doorbell_index(struct amdgpu_device *);
-extern int gpud_vangogh_smu_probe(struct amdgpu_device *);
 extern void gpud_vangogh_gfx_status(struct amdgpu_device *);
 
 struct irq_context {
@@ -149,7 +149,7 @@ struct vangogh_lifetime {
 	struct amdgpu_bo *host;
 	struct amdgpu_ip_block *dma_block, *ih_block, *gfx_block;
 	bool atom_ready, sw, hw, sdma_early, sdma_sw, sdma_hw, wb;
-	bool ih_sw, ih_hw, worker, vm_irq, sdma_irq, gfx_sw, gfx_hw, doorbell, psp;
+	bool ih_sw, ih_hw, worker, vm_irq, sdma_irq, gfx_sw, gfx_hw, doorbell, psp, pm;
 	bool ring_irq[AMDGPU_MAX_RINGS];
 	pthread_t thread;
 	struct irq_context irq;
@@ -254,7 +254,8 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 		adev->doorbell.size = info->doorbell_size;
 		adev->doorbell.base = info->doorbell_bar_addr;
 		gpud_nv_init_doorbell_index(adev);
-		/* Match the disabled DPM/GFXOFF policy in both upstream call sites. */
+		/* Keep upstream GFXOFF entry points disabled. Clock DPM is managed
+		 * separately through the platform SMU after the queues are live. */
 		amdgpu_pp_feature_mask = 0;
 	}
 	adev->nbio.funcs = &nbio_v7_2_funcs; adev->hdp.funcs = &hdp_v5_0_funcs;
@@ -367,6 +368,8 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 			r = s->gfx_block->version->funcs->hw_init(s->gfx_block);
 			if (r) { gpud_vangogh_gfx_status(adev); dev_err(adev->dev, "GFX: hardware init failed %d\n", r); abort(); }
 			s->gfx_hw = true;
+			r = gpud_vangogh_pm_init(adev); if (r) goto finish;
+			s->pm = true;
 			r = gpud_device_ib_tests(adev, HZ); if (r) goto finish;
 			dev_info(adev->dev, "GFX: all graphics and compute IB tests passed\n");
 			r = client_vm_test(adev); if (r) goto finish;
@@ -402,6 +405,7 @@ static int vangogh_finish(struct vangogh_lifetime *s, int r)
 {
 	struct amdgpu_device *adev = s->adev;
 	const struct amd_ip_funcs *f = s->block.version->funcs;
+	if (s->pm) gpud_vangogh_pm_fini(adev);
 	if (s->gfx_hw) {
 		s->gfx_block->version->funcs->hw_fini(s->gfx_block);
 		u64 deadline = lkpi_ktime_ns() + 100000000;

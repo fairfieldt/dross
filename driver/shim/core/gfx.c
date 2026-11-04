@@ -32,8 +32,6 @@
 #include "soc15.h"
 #include "gc/gc_10_1_0_offset.h"
 #include "gc/gc_10_1_0_sh_mask.h"
-#include "mp/mp_11_0_offset.h"
-#include "smu_v11_5_ppsmc.h"
 
 int amdgpu_async_gfx_ring = 1;
 uint amdgpu_pp_feature_mask = 0xfff7bfff;
@@ -49,10 +47,11 @@ static int amdgpu_gfx_mes_enable_kcq(struct amdgpu_device *adev, int xcc) { retu
 void amdgpu_gfx_enforce_isolation_ring_begin_use(struct amdgpu_ring *ring) {}
 void amdgpu_gfx_enforce_isolation_ring_end_use(struct amdgpu_ring *ring) {}
 
-/* Power profiles require the SMU/DPM port. Fail if a future caller enables
- * DPM without supplying that service, rather than claiming to change clocks. */
-void amdgpu_gfx_profile_ring_begin_use(struct amdgpu_ring *ring) { BUG_ON(ring->adev->pm.dpm_enabled); }
-void amdgpu_gfx_profile_ring_end_use(struct amdgpu_ring *ring) { BUG_ON(ring->adev->pm.dpm_enabled); }
+/* Van Gogh uses firmware's autonomous AUTO clock policy. These upstream
+ * hooks select software workload tuning profiles, which this fixed-queue
+ * port does not advertise or schedule. They do not enable clock DPM. */
+void amdgpu_gfx_profile_ring_begin_use(struct amdgpu_ring *ring) {}
+void amdgpu_gfx_profile_ring_end_use(struct amdgpu_ring *ring) {}
 void amdgpu_gfx_profile_idle_work_handler(struct work_struct *work) { abort(); }
 int amdgpu_gfx_sysfs_init(struct amdgpu_device *adev) { return 0; }
 void amdgpu_gfx_sysfs_fini(struct amdgpu_device *adev) {}
@@ -73,50 +72,6 @@ int amdgpu_pm_load_smu_firmware(struct amdgpu_device *adev, u32 *version)
 
 /* MCBP needs a separately reserved and mapped CSA; it is not enabled here. */
 u64 amdgpu_csa_vaddr(struct amdgpu_device *adev) { abort(); }
-
-/* Linux smu_cmn.c's v1 mailbox protocol and smu_v11_0.c's MP1 registers.
- * This synchronous native bring-up has no other SMU caller. Bound each poll
- * to 100 ms and require success. */
-static int vangogh_message(struct amdgpu_device *adev, u32 message, u32 *value)
-{
-	u32 response;
-	u64 deadline = lkpi_ktime_ns() + 100000000;
-	do {
-		response = RREG32_SOC15(MP1, 0, mmMP1_SMN_C2PMSG_90);
-		if (response) break;
-		udelay(1);
-	} while (lkpi_ktime_ns() < deadline);
-	if (!response) return -ETIMEDOUT;
-	WREG32_SOC15(MP1, 0, mmMP1_SMN_C2PMSG_90, 0);
-	WREG32_SOC15(MP1, 0, mmMP1_SMN_C2PMSG_82, 0);
-	WREG32_SOC15(MP1, 0, mmMP1_SMN_C2PMSG_66, message);
-	deadline = lkpi_ktime_ns() + 100000000;
-	do {
-		response = RREG32_SOC15(MP1, 0, mmMP1_SMN_C2PMSG_90);
-		if (response) break;
-		udelay(1);
-	} while (lkpi_ktime_ns() < deadline);
-	if (response != 1) {
-		dev_err(adev->dev, "SMU: message %#x response %#x\n", message, response);
-		return response ? -EIO : -ETIMEDOUT;
-	}
-	if (value) *value = RREG32_SOC15(MP1, 0, mmMP1_SMN_C2PMSG_82);
-	return 0;
-}
-
-int gpud_vangogh_smu_probe(struct amdgpu_device *adev)
-{
-	if (amdgpu_ip_version(adev, MP1_HWIP, 0) != IP_VERSION(11, 5, 0)) return -EINVAL;
-	u32 version;
-	int r = vangogh_message(adev, PPSMC_MSG_GetSmuVersion, &version);
-	if (r) return r;
-	dev_info(adev->dev, "SMU: firmware %#x\n", version);
-	r = vangogh_message(adev, PPSMC_MSG_GetGfxclkFrequency, &version);
-	if (r) return r;
-	dev_info(adev->dev, "SMU: GFX clock %u MHz; power status %#x\n", version,
-		RREG32(adev->reg_offset[SMUIO_HWIP][0][0] + 0xc5));
-	return 0;
-}
 
 void gpud_vangogh_gfx_status(struct amdgpu_device *adev)
 {
