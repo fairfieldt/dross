@@ -572,7 +572,7 @@ impl Xhci {
             println!("port {port}: {} ready", if e.kind == Hid::Keyboard { "keyboard" } else { "mouse" });
         }
         if let Some((out, inp)) = storage {
-            self.storage = self.storage_start(slot, out, inp);
+            self.storage = self.storage_start(slot, speed, out, inp);
         }
     }
 

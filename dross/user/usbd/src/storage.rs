@@ -14,6 +14,8 @@ const CBW_SIGNATURE: u32 = 0x4342_5355;
 const CSW_SIGNATURE: u32 = 0x5342_5355;
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
+/// The most one command carries below USB 3, Linux's limit for USB storage. Old sticks write far more slowly above it.
+const USB2_TRANSFER: usize = 120 << 10;
 
 pub struct Storage {
     slot: u8,
@@ -29,6 +31,8 @@ pub struct Storage {
     pub blocks: u64,
     /// The disk rejected SYNCHRONIZE CACHE and has no write cache.
     no_flush: bool,
+    /// The most one command carries.
+    max_transfer: usize,
 }
 
 /// A bulk-only mass storage interface's endpoints, from the configuration descriptor: (OUT, IN), each as
@@ -56,10 +60,10 @@ impl Xhci {
     }
 
     /// Brings the disk up: waits until it is ready and reads its capacity.
-    pub(crate) fn storage_start(&mut self, slot: u8, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
+    pub(crate) fn storage_start(&mut self, slot: u8, speed: u32, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
         let window = self.space.alloc(WINDOW).ok()?;
         let small = self.space.alloc(4096).ok()?;
-        let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, block_size: 0, blocks: 0, no_flush: false };
+        let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, block_size: 0, blocks: 0, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER } };
         // A disk can take a while to spin up or report ready.
         let end = sys::after_ms(5000);
         while self.scsi(&mut s, &[0x00, 0, 0, 0, 0, 0], 0).is_none() {
@@ -93,10 +97,11 @@ impl Xhci {
 
     /// One SCSI command with `len` bytes coming back into the window; None if it failed.
     fn scsi(&mut self, s: &mut Storage, cdb: &[u8], len: usize) -> Option<()> {
-        self.scsi_transfer(s, cdb, len, true)
+        self.scsi_transfer(s, cdb, 0, len, true)
     }
 
-    fn scsi_transfer(&mut self, s: &mut Storage, cdb: &[u8], len: usize, input: bool) -> Option<()> {
+    /// A command whose data is `len` bytes at `at` in the window.
+    fn scsi_transfer(&mut self, s: &mut Storage, cdb: &[u8], at: usize, len: usize, input: bool) -> Option<()> {
         s.tag = s.tag.wrapping_add(1);
         let mut cbw = [0u8; 31];
         cbw[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
@@ -109,7 +114,7 @@ impl Xhci {
         let small = s.small.iova;
         self.bulk(s.slot, &mut s.out, s.out_dci, small, 31)?;
         if len > 0 {
-            let window = s.window.iova;
+            let window = s.window.iova + at as u64;
             if input { self.bulk(s.slot, &mut s.inp, s.in_dci, window, len)?; }
             else { self.bulk(s.slot, &mut s.out, s.out_dci, window, len)?; }
         }
@@ -201,21 +206,29 @@ impl Xhci {
                     // The client sees only the delegated range. Both the bounds
                     // check above and checked view geometry precede translation.
                     let lba=base+lba;
-                    let cdb = if lba + count as u64 <= u32::MAX as u64 && count <= u16::MAX as u32 {
-                        let (l, c) = ((lba as u32).to_be_bytes(), (count as u16).to_be_bytes());
-                        alloc::vec![if op == 1 { 0x28 } else { 0x2a }, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0]
-                    } else {
-                        let (l, c) = (lba.to_be_bytes(), count.to_be_bytes());
-                        let mut v = alloc::vec![if op == 1 { 0x88 } else { 0x8a }, 0];
-                        v.extend_from_slice(&l);
-                        v.extend_from_slice(&c);
-                        v.extend_from_slice(&[0, 0]);
-                        v
-                    };
-                    match self.scsi_transfer(&mut s, &cdb, len, op == 1) {
-                        Some(()) => 0,
-                        None => EIO,
+                    let per_command = (s.max_transfer / s.block_size as usize).max(1) as u32;
+                    let mut done = 0;
+                    let mut status = 0;
+                    while done < count && status == 0 {
+                        let (at, n) = (lba + done as u64, (count - done).min(per_command));
+                        let cdb = if at + n as u64 <= u32::MAX as u64 && n <= u16::MAX as u32 {
+                            let (l, c) = ((at as u32).to_be_bytes(), (n as u16).to_be_bytes());
+                            alloc::vec![if op == 1 { 0x28 } else { 0x2a }, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0]
+                        } else {
+                            let (l, c) = (at.to_be_bytes(), n.to_be_bytes());
+                            let mut v = alloc::vec![if op == 1 { 0x88 } else { 0x8a }, 0];
+                            v.extend_from_slice(&l);
+                            v.extend_from_slice(&c);
+                            v.extend_from_slice(&[0, 0]);
+                            v
+                        };
+                        let bytes = s.block_size as usize;
+                        if self.scsi_transfer(&mut s, &cdb, done as usize * bytes, n as usize * bytes, op == 1).is_none() {
+                            status = EIO;
+                        }
+                        done += n;
                     }
+                    status
                 };
                 sys::channel_write(ch, &status.to_le_bytes(), &[])
             }
