@@ -1,6 +1,6 @@
 //! The log on the firmware's framebuffer (the Mac Pro has no serial port). At the bottom the newest half of the
-//! text moves to the top, redrawn from a copy here: the framebuffer is never read, which is slow, and a line costs
-//! a few KiB of writes plus, once per half screen, one redraw.
+//! text moves to the top, redrawn from a copy here. The framebuffer is never read, and writes are slow too (80 ns a
+//! pixel on the Mac Pro, with interrupts off), so only cells whose character changes are written.
 
 use bootinfo::{Framebuffer, PixelFormat};
 use core::cell::UnsafeCell;
@@ -133,9 +133,21 @@ impl Console {
         unsafe { self.base.add(y * self.stride + x).write_volatile(v) };
     }
 
-    fn clear_row(&self, row: usize) {
-        for y in row * self.char_h..((row + 1) * self.char_h).min(self.height) {
-            for x in 0..self.width {
+    /// Blacks out what `row` shows.
+    fn erase_row(&self, row: usize) {
+        // SAFETY: see Text.
+        let text = unsafe { &mut *TEXT.0.get() };
+        for col in 0..self.cols() {
+            if text[row][col] != 0 {
+                self.fill_cell(col, row);
+                text[row][col] = 0;
+            }
+        }
+    }
+
+    fn fill_cell(&self, col: usize, row: usize) {
+        for y in row * self.char_h..(row + 1) * self.char_h {
+            for x in col * self.char_w..(col + 1) * self.char_w {
                 self.pixel(x, y, 0);
             }
         }
@@ -147,7 +159,7 @@ impl Console {
             self.scroll();
         } else {
             self.row += 1;
-            self.clear_row(self.row);
+            self.erase_row(self.row);
         }
     }
 
@@ -157,13 +169,14 @@ impl Console {
         let keep = rows / 2;
         // SAFETY: see Text.
         let text = unsafe { &mut *TEXT.0.get() };
-        text.copy_within(rows - keep..rows, 0);
-        text[keep..rows].fill([0; MAX_COLS]);
         for row in 0..rows {
-            self.clear_row(row);
-            for (col, &byte) in text[row].iter().take_while(|byte| **byte != 0).enumerate() {
-                self.draw(col, row, byte);
+            let new = if row < keep { text[row + rows - keep] } else { [0; MAX_COLS] };
+            for col in 0..self.cols() {
+                if new[col] != text[row][col] {
+                    if new[col] == 0 { self.fill_cell(col, row) } else { self.draw(col, row, new[col]) }
+                }
             }
+            text[row] = new;
         }
         self.row = keep;
     }
