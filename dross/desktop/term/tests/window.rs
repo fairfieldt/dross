@@ -307,3 +307,39 @@ fn a_shell_hears_nothing_when_the_size_stays_the_same() {
     settle(&mut ui, &mut tabs);
     assert!(tabs.take_requests().is_empty());
 }
+
+#[test]
+fn paste_and_the_wheel_reach_the_terminal() {
+    let options = UiOptions {
+        width: 640,
+        height: 400,
+        scale: 1,
+        text: text(),
+        intl: Intl::new(&["en"]),
+    };
+    let mut backend = Headless::default();
+    backend.system_clipboard = Some(String::from("ls -l"));
+    let mut ui = Ui::open(backend, options).unwrap();
+    let mut tabs = Tabs::build(&mut ui);
+    ui.frame().unwrap();
+    settle(&mut ui, &mut tabs);
+    tabs.take_requests();
+    press(&mut ui, Key::Character('v'), Mods::SUPER);
+    settle(&mut ui, &mut tabs);
+    settle(&mut ui, &mut tabs);
+    assert_eq!(tabs.take_requests(), [Request::Write(1, b"ls -l".to_vec())]);
+
+    let lines: Vec<u8> = (0..200).flat_map(|n| format!("line {n}\r\n").into_bytes()).collect();
+    tabs.output(&mut ui, 1, &lines);
+    ui.frame().unwrap();
+    let bottom = ui.canvas().pixels().to_vec();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::Terminal && i.rect.w != 0).unwrap().rect;
+    ui.input(Input::Wheel { x: rect.x + 5, y: rect.y + 5, delta: 2 });
+    ui.frame().unwrap();
+    assert_ne!(ui.canvas().pixels(), bottom.as_slice(), "the history shows");
+    ui.input(Input::Wheel { x: rect.x + 5, y: rect.y + 5, delta: -2 });
+    ui.frame().unwrap();
+    assert_eq!(ui.canvas().pixels(), bottom.as_slice(), "back at the end");
+    settle(&mut ui, &mut tabs);
+    assert!(tabs.take_requests().is_empty());
+}

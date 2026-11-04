@@ -281,6 +281,10 @@ pub struct Server {
     launcher_wanted: bool,
     /// Clients whose windows open in the middle of the screen.
     centered: Vec<Client>,
+    /// What the user last copied.
+    clipboard: Vec<u8>,
+    /// The focused window has had a key or a press since it last pasted.
+    may_paste: bool,
     total_pixels: usize,
     /// What changed since the last render. Painting and scanout touch only this.
     damage: Vec<Rect>,
@@ -309,6 +313,8 @@ impl Server {
             launcher: false,
             launcher_wanted: false,
             centered: Vec::new(),
+            clipboard: Vec::new(),
+            may_paste: false,
             total_pixels: TOTAL_PIXELS,
             damage: Vec::new(),
             first_frame: true,
@@ -378,6 +384,7 @@ impl Server {
         if self.focus == id {
             return;
         }
+        self.may_paste = false;
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
             out.push(Self::delivery(w, 0, Message::Focus(false)));
         }
@@ -567,6 +574,33 @@ impl Server {
         }
         Ok(())
     }
+    fn owns_focus(&self, client: Client, window: u32) -> bool {
+        self.focus == Some(window)
+            && self.windows.iter().any(|w| w.id == window && w.owner == client)
+    }
+    /// Replaces what's copied, for the focused window's client only. Must be UTF-8.
+    pub fn set_clipboard(&mut self, client: Client, window: u32, text: Vec<u8>) -> Result<(), Fault> {
+        if !self.owns_focus(client, window) {
+            return Err(Fault::Ownership);
+        }
+        if text.len() > crate::protocol::MAX_CLIPBOARD {
+            return Err(Fault::Limit);
+        }
+        if core::str::from_utf8(&text).is_err() {
+            return Err(Fault::Malformed);
+        }
+        self.clipboard = text;
+        Ok(())
+    }
+    /// What's copied, for the focused window's client, once for each input from the user, so
+    /// that a program can't watch the clipboard. Nothing otherwise.
+    pub fn paste(&mut self, client: Client, window: u32) -> &[u8] {
+        if self.owns_focus(client, window) && core::mem::take(&mut self.may_paste) {
+            &self.clipboard
+        } else {
+            &[]
+        }
+    }
     /// Adapter-only shared-buffer snapshot: `read` copies the client's surface into the window.
     /// The transport owns and validates the fixed-size mapping; client writes cannot affect memory
     /// outside its window.
@@ -728,6 +762,23 @@ impl Server {
             Input::Key { .. } | Input::KeyboardState { .. } => {
                 if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
                     out.push(Self::delivery(w, 0, Message::Input(input)));
+                    self.may_paste |= matches!(input, Input::Key { .. });
+                }
+            }
+            // To whatever the pointer is over, focused or not.
+            Input::Wheel { delta, .. } => {
+                let (x, y) = self.pointer;
+                if let Some(w) = self.windows.iter().rfind(|w| w.content().contains(x, y)) {
+                    let content = w.content();
+                    out.push(Self::delivery(
+                        w,
+                        0,
+                        Message::Input(Input::Wheel {
+                            x: x - content.x,
+                            y: y - content.y,
+                            delta,
+                        }),
+                    ));
                 }
             }
             Input::Pointer { x, y, down } => {
@@ -750,6 +801,7 @@ impl Server {
                         self.windows.push(w);
                         self.damage_window(Some(id));
                         self.set_focus(Some(id), &mut out);
+                        self.may_paste = true;
                         let w = self.windows.last_mut().unwrap();
                         if w.close().contains(x, y) {
                             out.push(Self::delivery(w, 0, Message::CloseRequested));

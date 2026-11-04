@@ -16,6 +16,7 @@ pub struct WindowBackend {
     notify: Handle,
     bits: u64,
     next_source: u32,
+    pasted: String,
 }
 
 /// Wakes a program's event loop from another thread.
@@ -52,6 +53,7 @@ impl WindowBackend {
             notify,
             bits: 0,
             next_source: FIRST_SOURCE,
+            pasted: String::new(),
         })
     }
 
@@ -93,6 +95,10 @@ impl Backend for WindowBackend {
                     return Ok(Some(BackendEvent::Focus(focused)));
                 }
                 Ok(Some(WindowEvent::Close)) => return Ok(Some(BackendEvent::CloseRequested)),
+                Ok(Some(WindowEvent::Clipboard(text))) => {
+                    self.pasted = text;
+                    return Ok(Some(BackendEvent::Clipboard));
+                }
                 Ok(Some(WindowEvent::Resized { width, height })) => {
                     return Ok(Some(BackendEvent::Resize { width, height }));
                 }
@@ -130,6 +136,22 @@ impl Backend for WindowBackend {
     }
     fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
         self.window.set_title(title).map_err(disconnected)
+    }
+    fn has_clipboard(&self) -> bool {
+        true
+    }
+    fn set_clipboard(&mut self, text: &str) -> Result<(), BackendError> {
+        // Too much to copy leaves what was there.
+        match self.window.set_clipboard(text) {
+            Err(Error::InvalidArgs) => Ok(()),
+            result => result.map_err(disconnected),
+        }
+    }
+    fn request_clipboard(&mut self) -> Result<(), BackendError> {
+        self.window.request_clipboard().map_err(disconnected)
+    }
+    fn take_clipboard(&mut self) -> String {
+        core::mem::take(&mut self.pasted)
     }
     fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), BackendError> {
         self.window

@@ -28,6 +28,7 @@ const MAX_GLYPHS: usize = 4096;
 const CURSOR: u32 = 0xf3c54d;
 const CURSOR_INK: u32 = 0x101010;
 const SCROLL_LINES: i32 = 10;
+const WHEEL_LINES: i32 = 3;
 
 /// A terminal screen. Bytes from the shell go in with `feed`; what the keyboard produced comes
 /// out of `take_output`.
@@ -54,6 +55,12 @@ impl TerminalView {
     /// Columns and rows, once laid out.
     pub fn grid(&self) -> Option<(usize, usize)> {
         self.model.as_ref().map(|m| (m.cols(), m.rows()))
+    }
+    /// Sends what's copied to the shell. Call through `Ui::update`.
+    pub fn paste(&mut self, cx: &mut Cx) {
+        if let Some(text) = cx.request_paste() {
+            self.send(cx, text.as_bytes());
+        }
     }
     /// The new grid, once, after a resize. The shell should hear about it.
     pub fn take_resized(&mut self) -> Option<(usize, usize)> {
@@ -289,6 +296,11 @@ impl Widget for TerminalView {
                 self.send(cx, &bytes);
                 Handled::Yes
             }
+            InputEvent::Paste(text) => {
+                self.send(cx, text.as_bytes());
+                Handled::Yes
+            }
+            InputEvent::Wheel { delta } => self.scroll(cx, delta.saturating_mul(WHEEL_LINES)),
             InputEvent::PointerDown { .. } => Handled::Yes,
             InputEvent::FocusIn | InputEvent::FocusOut => {
                 cx.repaint();
@@ -443,6 +455,12 @@ impl Tabs {
             } if mods.has(Mods::SUPER) || (mods.has(Mods::CTRL) && mods.has(Mods::SHIFT)) => {
                 match c.to_ascii_lowercase() {
                     't' => self.add_tab(ui),
+                    'v' => {
+                        let at = self.showing(ui);
+                        if let Some(view) = self.pages.get(at).map(|p| p.view) {
+                            ui.update(view, |view, cx| view.paste(cx));
+                        }
+                    }
                     'w' => {
                         let index = self.showing(ui);
                         self.close_tab(ui, index);

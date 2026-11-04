@@ -1,9 +1,9 @@
 //! Provisional OSCR shared-window client. Native channels/memory are the ABI;
 //! this module works in native and Linux-compat programs without Mesa or DRM.
-use alloc::{vec, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 use dross_rt::{Error, Handle, sys};
 use oscar_desktop::canvas::Rect;
-use oscar_desktop::protocol::{Input, MAX_DIMENSION, MAX_PACKET, Message, Packet};
+use oscar_desktop::protocol::{Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, Message, Packet};
 
 const OPEN_TIMEOUT_MS: u64 = 30_000;
 
@@ -13,6 +13,8 @@ pub enum Event {
     Close,
     /// The user chose this size. The next frame must cover all of it.
     Resized { width: u32, height: u32 },
+    /// The answer to `request_clipboard`. Empty if there's nothing to paste.
+    Clipboard(String),
 }
 pub struct Window {
     channel: Handle,
@@ -27,6 +29,24 @@ pub struct Window {
     /// A size taken from a `Configure`, whose generation the next present names.
     configured: Option<u32>,
     bytes: Vec<u8>,
+}
+/// The text in memory from the window server, which is closed after.
+fn take_text(memory: Handle, len: u32) -> Option<String> {
+    let size = (len as u64).next_multiple_of(4096);
+    let text = (|| {
+        if len as usize > MAX_CLIPBOARD || sys::mem_size(memory).ok()? < len as u64 {
+            return None;
+        }
+        let at = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ).ok()?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len as usize).ok()?;
+        // SAFETY: inside the mapping just made.
+        bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) });
+        let _ = sys::vm_unmap(at, size);
+        String::from_utf8(bytes).ok()
+    })();
+    let _ = sys::close(memory);
+    text
 }
 /// Maps a surface from the window server, which sizes it for the window.
 fn map_surface(memory: Handle, width: u32, height: u32) -> Result<(u64, u64), Error> {
@@ -179,6 +199,36 @@ impl Window {
             .map_err(|_| Error::InvalidArgs)?;
         sys::channel_write(self.channel, &packet, &[])
     }
+    /// Tells the window server what the user copied. Too long is refused here.
+    pub fn set_clipboard(&mut self, text: &str) -> Result<(), Error> {
+        if text.len() > MAX_CLIPBOARD {
+            return Err(Error::InvalidArgs);
+        }
+        let size = (text.len() as u64).next_multiple_of(4096).max(4096);
+        let memory = sys::mem_create(size, 0)?;
+        let sent = (|| {
+            let at = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE)?;
+            // SAFETY: the mapping just made holds at least this many bytes.
+            unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), at as *mut u8, text.len()) };
+            let _ = sys::vm_unmap(at, size);
+            let message = Message::ClipboardOffer { len: text.len() as u32 };
+            let packet = Packet::new(self.serial, self.id, message)
+                .encode()
+                .map_err(|_| Error::InvalidArgs)?;
+            sys::channel_write(self.channel, &packet, &[memory])
+        })();
+        if sent.is_err() {
+            let _ = sys::close(memory);
+        }
+        sent
+    }
+    /// Asks for what's copied. The answer is an `Event::Clipboard`.
+    pub fn request_clipboard(&mut self) -> Result<(), Error> {
+        let packet = Packet::new(self.serial, self.id, Message::ClipboardRequest)
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
+    }
     /// Lets the user resize the window, down to this size.
     pub fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), Error> {
         let packet = Packet::new(
@@ -230,6 +280,16 @@ impl Window {
             self.take_surface(handles[0], width, height)?;
             self.configured = Some(generation);
             return Ok(Some(Event::Resized { width, height }));
+        }
+        if let Message::ClipboardData { len } = p.message {
+            return match (len, nh) {
+                (0, 0) => Ok(Some(Event::Clipboard(String::new()))),
+                (_, 1) => Ok(Some(Event::Clipboard(take_text(handles[0], len).unwrap_or_default()))),
+                _ => {
+                    close_handles(&handles[..nh]);
+                    Err(Error::InvalidArgs)
+                }
+            };
         }
         if nh != 0 {
             close_handles(&handles[..nh]);

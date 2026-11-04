@@ -80,12 +80,31 @@ pub fn rows<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value.as_array().or_else(|| value.get(key).and_then(Value::as_array)).map_or(&[], Vec::as_slice)
 }
 
-/// One part of a message's content. Pictures and files show by name for now.
+/// One part of a message's content. `blob` is the server's id for its bytes, if it has them and it's
+/// a picture this client can read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
     Text(String),
-    Image,
-    File { name: String },
+    Image { blob: Option<String> },
+    File { name: String, path: String, blob: Option<String> },
+}
+impl Part {
+    /// The picture to fetch for this part, if there is one.
+    pub fn picture(&self) -> Option<&str> {
+        match self {
+            Part::Image { blob } | Part::File { blob, .. } => blob.as_deref(),
+            Part::Text(_) => None,
+        }
+    }
+}
+
+/// The blob of a part that's a picture this client can read. It goes into a path, so it must look
+/// as the server's do.
+fn picture_blob(part: &Value) -> Option<String> {
+    let media = part.get("mediaType").and_then(Value::as_str)?;
+    let blob = part.get("blob").and_then(Value::as_str)?;
+    let well_formed = blob.len() == 64 && blob.bytes().all(|b| b.is_ascii_hexdigit());
+    (well_formed && crate::image::readable(media)).then(|| blob.to_string())
 }
 
 fn parts(list: Option<&Value>) -> Vec<Part> {
@@ -94,10 +113,14 @@ fn parts(list: Option<&Value>) -> Vec<Part> {
         .iter()
         .filter_map(|part| match part.get("type").and_then(Value::as_str) {
             Some("text") => Some(Part::Text(text(part, "text"))),
-            Some("image") => Some(Part::Image),
+            Some("image") => Some(Part::Image { blob: picture_blob(part) }),
             Some("file") => {
                 let name = ["name", "path", "uri"].iter().find_map(|k| part.get(*k).and_then(Value::as_str));
-                Some(Part::File { name: name.unwrap_or("").to_string() })
+                Some(Part::File {
+                    name: name.unwrap_or("").to_string(),
+                    path: text(part, "path"),
+                    blob: picture_blob(part),
+                })
             }
             _ => None,
         })
@@ -192,6 +215,16 @@ pub struct Item {
     pub body: ItemBody,
 }
 impl Item {
+    /// The pictures this item shows.
+    pub fn pictures(&self) -> Vec<&str> {
+        let parts: &[Part] = match &self.body {
+            ItemBody::User(message) => &message.parts,
+            ItemBody::Agent { parts } => parts,
+            ItemBody::Tool(call) => &call.output,
+            ItemBody::Notice { .. } => &[],
+        };
+        parts.iter().filter_map(Part::picture).collect()
+    }
     /// `None` for what isn't shown (reasoning, plans, compaction) or doesn't parse.
     pub fn parse(value: &Value) -> Option<Self> {
         let body = match value.get("kind")?.as_str()? {

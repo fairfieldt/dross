@@ -11,9 +11,13 @@ use crate::m;
 use oscar_intl::Intl;
 use oscar_text::{Span, clean};
 use oscar_ui::Msg;
-use oscar_ui::widgets::{Block, BlockRow, Section};
+use oscar_ui::widgets::{Block, BlockRow, Picture, Section};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// The pictures asked for, by blob: `None` while one is on its way, or if it can't be shown.
+pub type Pictures = BTreeMap<String, Option<Arc<Picture>>>;
 
 const YOU: u32 = 0xb0281e;
 const AGENT: u32 = 0x1f5f9e;
@@ -287,6 +291,7 @@ fn sender_label(origin: &str, list: &[Piece], intl: &Intl) -> Option<(bool, Stri
 struct Builder<'a> {
     id: &'a str,
     open: &'a BTreeSet<String>,
+    pictures: &'a Pictures,
     intl: &'a Intl,
     rows: usize,
     blocks: Vec<Block>,
@@ -298,7 +303,7 @@ impl Builder<'_> {
     fn add(&mut self, mut block: Block) {
         if self.blocks.is_empty() {
             block.above = 0;
-        } else if block.above == 0 {
+        } else if block.above == 0 && block.cell.is_none() {
             block.above = GAP;
         }
         block.indent += self.depth;
@@ -399,13 +404,20 @@ impl Builder<'_> {
         }
     }
 
+    /// A picture with this name, or the name alone until there's a picture to show.
+    fn picture_block(&self, blob: Option<&str>, name: &str) -> Block {
+        let image = blob.and_then(|b| self.pictures.get(b)).cloned().flatten();
+        Block { color: Some(QUIET), image, ..plain(name) }
+    }
+
     fn attachment(&mut self, part: &Part) {
         let name = match part {
             Part::Text(_) => return,
-            Part::Image => self.word(&m::image()),
-            Part::File { name } => name.clone(),
+            Part::Image { .. } => self.word(&m::image()),
+            Part::File { name, .. } if !name.is_empty() => name.clone(),
+            Part::File { .. } => self.word(&m::image()),
         };
-        self.quiet(&name);
+        self.add(self.picture_block(part.picture(), &name));
     }
 
     fn tag(&mut self, tag: &Tag, list: &[Piece]) {
@@ -693,13 +705,28 @@ impl Builder<'_> {
             .collect();
         let label = self.word(&m::agent());
         self.heading(&label, Some(AGENT), Some(text.join("\n\n")));
+        // Files its image tags show appear where the text puts them.
+        let named: Vec<&Part> = parts.iter().filter(|p| matches!(p, Part::File { path, blob: Some(_), .. } if !path.is_empty())).collect();
         for part in parts {
             let Part::Text(text) = part else {
-                self.attachment(part);
+                if !named.contains(&part) {
+                    self.attachment(part);
+                }
                 continue;
             };
             let (text, heartbeat) = tags::trailing_heartbeat(text);
-            self.markdown(text);
+            let files = |path: &str, words: &str| {
+                named.iter().find_map(|p| match p {
+                    Part::File { path: own, name, .. } if own == path => {
+                        Some(self.picture_block(p.picture(), if words.is_empty() { name } else { words }))
+                    }
+                    _ => None,
+                })
+            };
+            let blocks = markdown::blocks_with(&truncated(text), Some(&files));
+            for block in blocks {
+                self.add(block);
+            }
             if let Some(heartbeat) = heartbeat {
                 self.heartbeat(heartbeat);
             }
@@ -730,6 +757,11 @@ impl Builder<'_> {
         };
         let title = strip_ansi(&tool_title(call));
         let open = self.row(&label, tags::first_line(&title), flag);
+        // What the agent looked at shows without opening the call.
+        let pictures: Vec<&Part> = call.output.iter().filter(|p| p.picture().is_some()).collect();
+        if !pictures.is_empty() {
+            self.inside(|s| pictures.iter().for_each(|p| s.attachment(p)));
+        }
         if let Some(child) = &call.child_session {
             let words = self.word(&m::open_agent());
             let end = words.len();
@@ -759,7 +791,9 @@ impl Builder<'_> {
         let failed = call.status == "failed";
         for part in &call.output {
             let Part::Text(text) = part else {
-                self.attachment(part);
+                if part.picture().is_none() {
+                    self.attachment(part);
+                }
                 continue;
             };
             let (text, reminders) = tags::tool_text(&strip_ansi(text));
@@ -816,8 +850,8 @@ fn tool_title(call: &ToolCall) -> String {
 }
 
 /// One item as a section of the document. `None` for one with nothing to show.
-pub fn section(item: &Item, open: &BTreeSet<String>, intl: &Intl) -> Option<Section> {
-    let mut built = Builder { id: &item.id, open, intl, rows: 0, blocks: Vec::new(), depth: 0 };
+pub fn section(item: &Item, open: &BTreeSet<String>, pictures: &Pictures, intl: &Intl) -> Option<Section> {
+    let mut built = Builder { id: &item.id, open, pictures, intl, rows: 0, blocks: Vec::new(), depth: 0 };
     match &item.body {
         ItemBody::User(message) => built.user(message),
         ItemBody::Agent { parts } => built.agent(parts),

@@ -5,9 +5,12 @@ use crate::{
     Action, Anchor, Cx, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics,
     Size, Widget,
 };
-use alloc::{string::String, vec::Vec};
+use super::Picture;
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ops::Range;
-use oscar_text::{Bounds, Family, RichLayout, Span, Style, TextLayout};
+use oscar_desktop::canvas::Canvas;
+use oscar_intl::Dir;
+use oscar_text::{Align, Bounds, Family, RichLayout, Span, Style, TextLayout};
 
 const INDENT: u32 = 18;
 const QUOTE: u32 = 12;
@@ -18,6 +21,11 @@ const DRAG: i32 = 3;
 const AUTOSCROLL_STEP: i32 = 24;
 const AUTOSCROLL_EVERY: u64 = 50_000_000;
 const COPIED_FOR: u64 = 1_500_000_000;
+const CELL_PAD_X: u32 = 8;
+const CELL_PAD_Y: u32 = 3;
+/// The most room a picture takes, as the web client's thumbnails have.
+pub const THUMB_WIDTH: u32 = 320;
+pub const THUMB_HEIGHT: u32 = 240;
 
 /// A line that opens or closes something, or does something when used.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,6 +34,14 @@ pub struct BlockRow {
     pub key: String,
     /// Draws a chevron, pointing down when open.
     pub open: Option<bool>,
+}
+
+/// A place in a table. The cells of a row are consecutive blocks with rising columns. All columns
+/// have the same width, as the web client's fixed table layout has them, and cells wrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub column: u32,
+    pub columns: u32,
 }
 
 /// One run of text, with how it's set. Its text is what's drawn, so anything from outside goes
@@ -61,6 +77,10 @@ pub struct Block {
     pub rule: bool,
     /// Logical pixels of space above.
     pub above: u32,
+    pub align: Align,
+    pub cell: Option<Cell>,
+    /// Shows this instead of the text, which stays what's named and copied.
+    pub image: Option<Arc<Picture>>,
 }
 impl Block {
     pub fn plain(text: impl Into<String>) -> Self {
@@ -96,6 +116,11 @@ struct Laid {
     text_x: i32,
     text_y: u32,
     room: u32,
+    /// A table cell's box.
+    box_x: i32,
+    box_width: u32,
+    /// The picture at the size it shows.
+    scaled: Option<Canvas>,
 }
 impl Laid {
     fn new(block: Block) -> Self {
@@ -108,6 +133,9 @@ impl Laid {
             text_x: 0,
             text_y: 0,
             room: 0,
+            box_x: 0,
+            box_width: 0,
+            scaled: None,
         }
     }
     fn is_rtl(&self) -> bool {
@@ -330,11 +358,17 @@ impl Document {
         let mut last: Option<(usize, usize)> = None;
         for (s, section) in self.sections.iter().enumerate().take(end.section + 1).skip(start.section) {
             for (b, laid) in section.blocks.iter().enumerate() {
-                let Some(range) = self.range_in(s, b, laid) else {
+                // An empty cell still holds its column's place.
+                let empty_cell = laid.block.cell.is_some() && laid.block.text.is_empty() && self.within(s, b);
+                let range = self.range_in(s, b, laid);
+                if range.is_none() && !empty_cell {
                     continue;
-                };
+                }
+                let range = range.unwrap_or(0..0);
                 if last.is_some() {
-                    out.push_str(if last.is_some_and(|l| l.0 == s) && laid.block.above == 0 {
+                    out.push_str(if laid.block.cell.is_some_and(|c| c.column > 0) {
+                        "\t"
+                    } else if last.is_some_and(|l| l.0 == s) && laid.block.above == 0 {
                         "\n"
                     } else {
                         "\n\n"
@@ -366,6 +400,25 @@ impl Document {
     pub fn control_rect(&self, index: usize) -> Option<Rect> {
         let list = self.control_list();
         Some(self.rect_of(list.get(index)?))
+    }
+
+    /// The pictures showing, each with its name and where it is, relative to this control's corner.
+    pub fn pictures(&self) -> Vec<(String, Rect)> {
+        let mut out = Vec::new();
+        for (s, section) in self.sections.iter().enumerate() {
+            for (b, laid) in section.blocks.iter().enumerate() {
+                if let Some(canvas) = &laid.scaled {
+                    let scale = self.scale.max(1);
+                    let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
+                    out.push((laid.block.text.clone(), Rect::new(self.picture_x(laid, w), self.top_of(s, b) + 1, w, h)));
+                }
+            }
+        }
+        out
+    }
+
+    fn picture_x(&self, laid: &Laid, width: u32) -> i32 {
+        if laid.is_rtl() { laid.text_x + laid.room as i32 - width as i32 - 1 } else { laid.text_x + 1 }
     }
 
     /// Where this text first shows, relative to this control's corner: its first line's part.
@@ -462,6 +515,12 @@ impl Document {
         Some(if a <= f { (a, f) } else { (f, a) })
     }
 
+    fn within(&self, s: usize, b: usize) -> bool {
+        self.ordered().is_some_and(|(start, end)| {
+            (s, b) >= (start.section, start.block) && (s, b) <= (end.section, end.block)
+        })
+    }
+
     /// The selected part of a block, if any.
     fn range_in(&self, s: usize, b: usize, laid: &Laid) -> Option<Range<usize>> {
         let (start, end) = self.ordered()?;
@@ -479,6 +538,7 @@ impl Document {
             size: block.size.unwrap_or(theme_size).saturating_mul(scale),
             family: if block.mono { Family::Mono } else { Family::Sans },
             locale: Some(locale),
+            align: block.align,
             ..Style::default()
         }
     }
@@ -506,12 +566,21 @@ impl Document {
         let (copy_w, copy_h) = self.copy_size();
         let ellipsis = self.ellipsis.as_ref().map_or(0, |e| cx.to_logical(e.width()));
         let padding = self.padding;
+        let mirrored = cx.direction() == Dir::Rtl;
         let mut y = padding;
         for section in &mut self.sections {
             section.y = y;
             let mut inner = 0;
-            for (at, laid) in section.blocks.iter_mut().enumerate() {
-                inner += if at == 0 { 0 } else { laid.block.above };
+            // The row being laid out: its first block and the tallest of its cells so far.
+            let mut row = (0, 0);
+            for at in 0..section.blocks.len() {
+                let next_column = section.blocks.get(at + 1).and_then(|n| n.block.cell).map(|c| c.column);
+                let laid = &mut section.blocks[at];
+                let cell = laid.block.cell;
+                let in_row = cell.is_some_and(|c| c.column > 0);
+                if !in_row && at != 0 {
+                    inner += laid.block.above;
+                }
                 laid.y = inner;
                 let block = &laid.block;
                 if block.rule {
@@ -526,9 +595,15 @@ impl Document {
                 // Code keeps its width and has its button on a line of its own.
                 let beside = if block.copy.is_some() && !block.mono { copy_w + BUTTON_PAD } else { 0 };
                 let tail = if block.one_line { ellipsis } else { 0 };
-                let room = width
+                let mut room = width
                     .saturating_sub(padding * 2 + boxed * 2 + gutter + chevron + beside + tail)
                     .max(8);
+                if let Some(cell) = cell {
+                    let (x, w) = cell_box(cell, padding + gutter, width.saturating_sub(padding * 2 + gutter), mirrored);
+                    laid.box_x = x;
+                    laid.box_width = w;
+                    room = w.saturating_sub(CELL_PAD_X * 2 + 1).max(8);
+                }
                 let physical = room.saturating_mul(scale);
                 let style = Self::style(block, scale, size, &language);
                 let text = &mut cx.shared.text;
@@ -548,7 +623,34 @@ impl Document {
                 laid.text_x = if rtl { end } else { start } as i32;
                 laid.text_y = boxed_y + if block.copy.is_some() && block.mono { copy_h } else { 0 };
                 let text_height = if block.one_line { layout.height_of(1) } else { layout.height() };
-                let content = (text_height.div_ceil(scale)).max(if beside != 0 { copy_h } else { 0 });
+                let mut content = (text_height.div_ceil(scale)).max(if beside != 0 { copy_h } else { 0 });
+                if let Some(picture) = &block.image {
+                    let (w, h) = picture.fit(room.saturating_sub(2).clamp(1, THUMB_WIDTH), THUMB_HEIGHT);
+                    let (pw, ph) = (w.saturating_mul(scale), h.saturating_mul(scale));
+                    if laid.scaled.as_ref().is_none_or(|c| (c.width(), c.height()) != (pw, ph)) {
+                        laid.scaled = scaled_canvas(picture, pw, ph);
+                    }
+                    if laid.scaled.is_some() {
+                        content = h + 2;
+                    }
+                }
+                if let Some(cell) = cell {
+                    laid.text_x = laid.box_x + (CELL_PAD_X + 1) as i32;
+                    laid.text_y = CELL_PAD_Y + 1;
+                    let height = laid.text_y + content + CELL_PAD_Y + 1;
+                    if cell.column == 0 || !in_row {
+                        row = (at, 0);
+                    }
+                    row.1 = row.1.max(height);
+                    // A row ends where the columns stop rising. Rows share their border.
+                    if next_column.is_none_or(|n| n <= cell.column) {
+                        for mate in &mut section.blocks[row.0..=at] {
+                            mate.height = row.1;
+                        }
+                        inner += row.1 - u32::from(next_column == Some(0));
+                    }
+                    continue;
+                }
                 laid.height = laid.text_y + content + boxed_y;
                 inner += laid.height;
             }
@@ -572,6 +674,17 @@ impl Document {
             .blocks
             .partition_point(|l| l.y + l.height <= local)
             .min(section.blocks.len().checked_sub(1)?);
+        let mut b = b;
+        // The cells of a row share a height, so the column decides.
+        while section.blocks[b].block.cell.is_some() {
+            let here = &section.blocks[b];
+            let inside = x >= here.box_x && x < here.box_x + here.box_width as i32;
+            let rest = section.blocks.get(b + 1).filter(|n| n.block.cell.is_some_and(|c| c.column > 0));
+            match rest {
+                Some(_) if !inside => b += 1,
+                _ => break,
+            }
+        }
         let laid = &section.blocks[b];
         let scale = self.scale.max(1) as i32;
         let lx = (x - laid.text_x).saturating_mul(scale);
@@ -582,7 +695,14 @@ impl Document {
     /// The place nearest a point.
     fn at(&self, x: i32, y: i32) -> Option<Pos> {
         let (section, block, lx, ly) = self.block_at(x, y)?;
-        let layout = self.sections[section].blocks[block].layout.as_ref()?;
+        let laid = &self.sections[section].blocks[block];
+        // A picture is one thing: the upper half is before it, the lower half after.
+        if laid.scaled.is_some() {
+            let after = ly > (laid.height.saturating_mul(self.scale) / 2) as i32;
+            let byte = if after { laid.block.text.len() } else { 0 };
+            return Some(Pos { section, block, byte });
+        }
+        let layout = laid.layout.as_ref()?;
         Some(Pos {
             section,
             block,
@@ -737,6 +857,14 @@ impl Document {
         let rtl = layout.is_rtl();
         let scale = self.scale.max(1);
         let gutter = block.indent * INDENT + block.quote * QUOTE;
+        if block.cell.is_some() {
+            let line = cx.theme().shadow;
+            let (x, w, h) = (laid.box_x, laid.box_width, laid.height);
+            cx.fill(Rect::new(x, top, w, 1), line);
+            cx.fill(Rect::new(x, top + h as i32 - 1, w, 1), line);
+            cx.fill(Rect::new(x, top, 1, h), line);
+            cx.fill(Rect::new(x + w as i32 - 1, top, 1, h), line);
+        }
         if let Some(color) = block.background {
             let x = if rtl { padding } else { padding + gutter };
             cx.fill(Rect::new(x as i32, top, width.saturating_sub(padding * 2 + gutter), laid.height), color);
@@ -757,6 +885,21 @@ impl Document {
             let at = if rtl { x + laid.room as i32 + 3 } else { x - CHEVRON as i32 + 2 };
             let line = layout.height_of(1).div_ceil(scale) as i32;
             chevron(cx, at, y + line / 2, open, rtl);
+        }
+        if let Some(canvas) = &laid.scaled {
+            let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
+            let at = self.picture_x(laid, w);
+            cx.image(canvas, at, top + 1);
+            // Its frame, which says so when it's selected.
+            let selected = self.range_in(s, b, laid).is_some();
+            let edge = if selected { cx.theme().selection } else { shadow };
+            let thick = if selected { 2 } else { 1 };
+            let (left, y) = (at - 1, top);
+            cx.fill(Rect::new(left, y, w + 2, thick), edge);
+            cx.fill(Rect::new(left, y + h as i32 + 2 - thick as i32, w + 2, thick), edge);
+            cx.fill(Rect::new(left, y, thick, h + 2), edge);
+            cx.fill(Rect::new(left + w as i32 + 2 - thick as i32, y, thick, h + 2), edge);
+            return;
         }
         let lines = block.one_line.then_some(1);
         let shown = |r: &Bounds| !block.one_line || (r.y as u32) < layout.height_of(1);
@@ -802,6 +945,24 @@ impl Document {
 }
 
 const SECTION_GAP: u32 = 8;
+
+/// A cell's box: its left edge and width. Neighbours share their border.
+fn cell_box(cell: Cell, x: u32, width: u32, mirrored: bool) -> (i32, u32) {
+    let columns = cell.columns.max(1);
+    let column = cell.column.min(columns - 1);
+    let column = if mirrored { columns - 1 - column } else { column };
+    let edge = |at: u32| (width as u64 * at as u64 / columns as u64) as u32;
+    let (left, right) = (edge(column), edge(column + 1));
+    let shared = u32::from(column + 1 < columns);
+    ((x + left) as i32, (right - left + shared).max(1))
+}
+
+/// `None` if the size is beyond what a surface can be; the text shows instead.
+fn scaled_canvas(picture: &Picture, width: u32, height: u32) -> Option<Canvas> {
+    let mut canvas = Canvas::new(width, height).ok()?;
+    super::picture::scale_into(picture, width, height, canvas.pixels_mut());
+    Some(canvas)
+}
 
 /// Keeps what was shaped for the blocks at the start that didn't change, as text that's still
 /// arriving only changes at its end.
@@ -1049,6 +1210,11 @@ impl Widget for Document {
         let mut value = String::new();
         for section in &self.sections {
             for laid in &section.blocks {
+                // A row of a table is a line, its cells apart by tabs.
+                if laid.block.cell.is_some_and(|c| c.column > 0) {
+                    value.pop();
+                    value.push('\t');
+                }
                 if !laid.block.marker.is_empty() {
                     value.push_str(&laid.block.marker);
                     value.push(' ');

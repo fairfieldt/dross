@@ -1,6 +1,6 @@
 //! What the toolkit needs from a window system, and a headless one for tests.
 use crate::{Input, Rect};
-use alloc::{collections::VecDeque, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendError {
@@ -21,6 +21,8 @@ pub enum BackendEvent {
     Ready(u32),
     /// The user chose this size for the window, in physical pixels. The next frame must cover it.
     Resize { width: u32, height: u32 },
+    /// The answer to `request_clipboard`, from `take_clipboard`.
+    Clipboard,
 }
 
 pub trait Backend {
@@ -41,6 +43,22 @@ pub trait Backend {
     fn set_resizable(&mut self, _min_width: u32, _min_height: u32) -> Result<(), BackendError> {
         Ok(())
     }
+    /// Whether copied text reaches other programs. Otherwise it stays in this one.
+    fn has_clipboard(&self) -> bool {
+        false
+    }
+    /// Says what the user copied.
+    fn set_clipboard(&mut self, _text: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// Asks for what's copied, for a `BackendEvent::Clipboard`.
+    fn request_clipboard(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// The text that a `BackendEvent::Clipboard` announced.
+    fn take_clipboard(&mut self) -> String {
+        String::new()
+    }
 }
 
 /// A window with no screen: time moves only when told, and frames are acknowledged by
@@ -59,6 +77,8 @@ pub struct Headless {
     pub idle: bool,
     /// What `set_resizable` was last told.
     pub resizable: Option<(u32, u32)>,
+    /// Acts as a window server's clipboard, holding this.
+    pub system_clipboard: Option<String>,
 }
 impl Headless {
     pub fn acknowledge(&mut self) {
@@ -104,5 +124,19 @@ impl Backend for Headless {
     fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), BackendError> {
         self.resizable = Some((min_width, min_height));
         Ok(())
+    }
+    fn has_clipboard(&self) -> bool {
+        self.system_clipboard.is_some()
+    }
+    fn set_clipboard(&mut self, text: &str) -> Result<(), BackendError> {
+        self.system_clipboard = Some(String::from(text));
+        Ok(())
+    }
+    fn request_clipboard(&mut self) -> Result<(), BackendError> {
+        self.pending.push_back(BackendEvent::Clipboard);
+        Ok(())
+    }
+    fn take_clipboard(&mut self) -> String {
+        self.system_clipboard.clone().unwrap_or_default()
     }
 }

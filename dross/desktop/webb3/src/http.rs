@@ -166,6 +166,22 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|_| Error::Protocol("not JSON"))
     }
 
+    /// A file, if it can be had and is no larger than `limit`.
+    pub fn bytes(&self, path: &str, limit: usize) -> Result<Vec<u8>, Error> {
+        let response = self.open("GET", path, None, READ_TIMEOUT, "*/*")?;
+        if response.length.is_some_and(|length| length > limit) {
+            return Err(Error::Protocol("response too large"));
+        }
+        let (status, bytes) = Self::body(response)?;
+        if !(200..300).contains(&status) {
+            return Err(Error::Status(status, String::new()));
+        }
+        if bytes.len() > limit {
+            return Err(Error::Protocol("response too large"));
+        }
+        Ok(bytes)
+    }
+
     /// Follows an event stream until it ends or `stop` is set, which is noticed at each line,
     /// keep-alives included, calling `event` with each event's name and data.
     pub fn events(&self, path: &str, stop: &AtomicBool, mut event: impl FnMut(&str, &str)) -> Result<(), Error> {

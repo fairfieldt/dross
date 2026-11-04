@@ -1408,3 +1408,127 @@ fn a_terminal_resizes_both_screens() {
     assert_eq!(t.line(2).trim_end(), "next");
     assert_eq!(t.history_len(), 1);
 }
+
+const KENSINGTON: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03,
+    0x81, 0x06, 0xc0, 0xc0,
+];
+
+#[test]
+fn a_real_mouse_report_format_gives_its_wheel() {
+    let format = oscar_desktop::hid::parse_mouse(KENSINGTON).unwrap();
+    assert!(format.has_wheel());
+    let report = format.read(&[0b00101, 3, 0xfd, 0xff]).unwrap();
+    assert_eq!(report.buttons, 0b101);
+    assert_eq!((report.dx, report.dy, report.wheel), (3, -3, -1));
+    assert!(format.read(&[1, 2, 3]).is_none());
+}
+
+#[test]
+fn report_ids_and_wide_fields_are_followed() {
+    use oscar_desktop::hid::parse_mouse;
+    let descriptor = [
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x07, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15,
+        0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x05, 0x81, 0x01, 0x05, 0x01,
+        0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81,
+        0x06, 0xc0,
+    ];
+    let format = parse_mouse(&descriptor).unwrap();
+    assert!(!format.has_wheel());
+    let report = format.read(&[7, 1, 0x34, 0x12, 0xff, 0xff]).unwrap();
+    assert_eq!((report.buttons, report.dx, report.dy), (1, 0x1234, -1));
+    // Another report from the device isn't this one.
+    assert!(format.read(&[8, 1, 0, 0, 0, 0]).is_none());
+}
+
+#[test]
+fn what_is_not_a_relative_mouse_keeps_the_boot_format() {
+    use oscar_desktop::hid::parse_mouse;
+    // An absolute pointer, as a tablet has.
+    let mut absolute = KENSINGTON.to_vec();
+    absolute[49] = 0x02;
+    assert!(parse_mouse(&absolute).is_none());
+    assert!(parse_mouse(&[]).is_none());
+    // Cut short at every length, and with noise, it never panics.
+    for end in 0..KENSINGTON.len() {
+        let _ = parse_mouse(&KENSINGTON[..end]);
+    }
+    let mut state = 0x9e37_79b9u32;
+    for _ in 0..4000 {
+        let bytes: Vec<u8> = (0..64)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        if let Some(format) = parse_mouse(&bytes) {
+            let _ = format.read(&bytes);
+        }
+    }
+}
+
+#[test]
+fn wheel_goes_to_the_window_under_the_pointer_focused_or_not() {
+    let packet = Packet::new(0, 0, Message::Input(Input::Wheel { x: 1, y: -2, delta: -3 }));
+    assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);
+
+    let mut s = Server::new(1280, 800).unwrap();
+    let back = shared_window(&mut s, 7, 300, 200);
+    let front = shared_window(&mut s, 8, 300, 200);
+    assert_eq!(s.focused(), Some(front));
+    pointer(&mut s, 78 + 3 + 10, 42 + 24 + 20, false);
+    let out = s.input(Input::Wheel { x: 0, y: 0, delta: 2 });
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].packet.window, back);
+    assert_eq!(out[0].packet.message, Message::Input(Input::Wheel { x: 10, y: 20, delta: 2 }));
+    // Over the desktop, it goes nowhere.
+    pointer(&mut s, 1200, 780, false);
+    assert!(s.input(Input::Wheel { x: 0, y: 0, delta: 2 }).is_empty());
+}
+
+#[test]
+fn only_the_focused_window_after_input_can_paste() {
+    for packet in [
+        Packet::new(1, 2, Message::ClipboardOffer { len: 5 }),
+        Packet::new(1, 2, Message::ClipboardRequest),
+        Packet::new(1, 2, Message::ClipboardData { len: 5 }),
+    ] {
+        assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);
+    }
+    let mut s = Server::new(1280, 800).unwrap();
+    let back = shared_window(&mut s, 7, 300, 200);
+    let front = shared_window(&mut s, 8, 300, 200);
+    // Only the focused window can copy, and only text.
+    assert_eq!(s.set_clipboard(7, back, b"no".to_vec()), Err(Fault::Ownership));
+    assert_eq!(s.set_clipboard(7, front, b"no".to_vec()), Err(Fault::Ownership));
+    assert_eq!(s.set_clipboard(8, front, vec![0xff]), Err(Fault::Malformed));
+    assert_eq!(
+        s.set_clipboard(8, front, vec![b'x'; MAX_CLIPBOARD + 1]),
+        Err(Fault::Limit)
+    );
+    s.set_clipboard(8, front, b"secret".to_vec()).unwrap();
+    // Being focused isn't enough: no input has arrived since it opened.
+    assert_eq!(s.paste(8, front), b"");
+    let key = Input::Key { key: Key::Character('v'), mods: Mods(Mods::SUPER) };
+    s.input(key);
+    // A background program gets nothing, and doesn't use up the user's paste.
+    assert_eq!(s.paste(7, back), b"");
+    assert_eq!(s.paste(7, front), b"");
+    assert_eq!(s.paste(8, front), b"secret");
+    // One input, one paste.
+    assert_eq!(s.paste(8, front), b"");
+    // Another window can have it after the user goes there and asks.
+    pointer(&mut s, 78 + 50, 42 + 100, false);
+    pointer(&mut s, 78 + 50, 42 + 100, true);
+    pointer(&mut s, 78 + 50, 42 + 100, false);
+    assert_eq!(s.focused(), Some(back));
+    assert_eq!(s.paste(7, back), b"secret");
+    // Focus moving away ends what the input allowed.
+    s.input(key);
+    s.input(Input::Key { key: Key::Tab, mods: Mods(Mods::ALT) });
+    assert_eq!(s.paste(8, front), b"");
+}

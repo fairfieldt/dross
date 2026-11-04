@@ -2,6 +2,8 @@
 //! the lists and one for the open task. News goes back through a callback, which wakes the window.
 use crate::api::{InboxItem, Item, Machine, Page, Permission, Session, rows};
 use crate::http::{Client, Error};
+use crate::image;
+use oscar_ui::widgets::Picture;
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -34,6 +36,10 @@ pub enum Request {
     Reviewed { session: String, item: String },
     Folders(String),
     Start { machine: String, harness: String, folder: String, prompt: String, client_id: String },
+    /// A picture, by its blob's id. The latest asked for comes first, as a task opens at its end.
+    Image(String),
+    /// Don't start on the pictures still waiting: their task has closed.
+    ForgetImages,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +60,10 @@ pub enum News {
     SendFailed(String),
     Replied,
     Folders(String, Vec<String>),
+    /// A picture's pixels, or `None` if they can't be had. Its name shows instead, so that isn't an
+    /// error to report, whatever the reason: not even a refusal means the key is bad, since only
+    /// some paths may be open to this client.
+    Image { blob: String, picture: Option<Arc<Picture>> },
     Started(String),
     StartFailed(String),
     Failed(String),
@@ -162,7 +172,7 @@ fn items_path(session: &str, query: &str) -> String {
 
 fn carry_out(client: &Client, request: Request, tell: &(dyn Fn(News) + Send + Sync)) -> Result<(), Error> {
     match request {
-        Request::Watch(_) => {}
+        Request::Watch(_) | Request::Image(_) | Request::ForgetImages => {}
         Request::Refresh => tell(lists(client)?),
         Request::Open(session) => {
             let page = Page::parse(&get(client, &items_path(&session, &format!("tail={PAGE}")))?);
@@ -246,7 +256,7 @@ fn start_result(client: &Client, command: &Value) -> Result<String, Error> {
         if let Some(session) = id(&state) {
             return Ok(session);
         }
-        if let Some("failed" | "rejected") = state.get("state").and_then(Value::as_str) {
+        if let Some("failed" | "expired" | "canceled") = state.get("state").and_then(Value::as_str) {
             let why = state.get("error").and_then(Value::as_str).unwrap_or("").to_string();
             return Err(Error::Status(422, why));
         }
@@ -254,9 +264,40 @@ fn start_result(client: &Client, command: &Value) -> Result<String, Error> {
     Err(Error::Protocol("the machine didn't start the task"))
 }
 
+/// One picture at a time on a thread of its own, so a slow one holds up nothing and only one is ever
+/// being decoded. The newest asked for goes first.
+fn image_worker(client: Client, requests: mpsc::Receiver<Request>, tell: Arc<dyn Fn(News) + Send + Sync>) {
+    let mut waiting: Vec<String> = Vec::new();
+    loop {
+        if waiting.is_empty() {
+            match requests.recv() {
+                Ok(Request::Image(blob)) => waiting.push(blob),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+        for request in requests.try_iter() {
+            match request {
+                Request::Image(blob) => waiting.push(blob),
+                _ => waiting.clear(),
+            }
+        }
+        let Some(blob) = waiting.pop() else { continue };
+        let bytes = client.bytes(&image_path(&blob), image::MAX_FILE).ok();
+        let picture = bytes.and_then(|b| image::decode(&b)).map(Arc::new);
+        tell(News::Image { blob, picture });
+    }
+}
+
+/// Where a picture is. The server's `GET /api/blobs/{sha256}`.
+pub fn image_path(blob: &str) -> String {
+    format!("/api/blobs/{}", encoded(blob))
+}
+
 /// The running threads.
 pub struct Net {
     work: mpsc::Sender<Request>,
+    images: mpsc::Sender<Request>,
     client: Client,
     tell: Arc<dyn Fn(News) + Send + Sync>,
     _list: Stream,
@@ -277,8 +318,11 @@ impl Net {
                 }
             }
         });
+        let (images, wanted) = mpsc::channel::<Request>();
+        let (loader, shown) = (client.clone(), tell.clone());
+        thread::spawn(move || image_worker(loader, wanted, shown));
         let list = follow(client.clone(), String::from("/api/events?list=1"), tell.clone(), list_event);
-        Self { work, client, tell, _list: list, task: None }
+        Self { work, images, client, tell, _list: list, task: None }
     }
     pub fn request(&mut self, request: Request) {
         if let Request::Watch(session) = &request {
@@ -286,6 +330,10 @@ impl Net {
                 let path = format!("/api/events?sessions={}", encoded(&session));
                 follow(self.client.clone(), path, self.tell.clone(), move |name, data| task_event(&session, name, data))
             });
+            return;
+        }
+        if matches!(request, Request::Image(_) | Request::ForgetImages) {
+            let _ = self.images.send(request);
             return;
         }
         let _ = self.work.send(request);

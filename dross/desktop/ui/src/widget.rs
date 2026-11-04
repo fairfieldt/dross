@@ -46,6 +46,12 @@ pub enum InputEvent<'a> {
     },
     /// Text from the keyboard.
     Text(&'a str),
+    /// What the user pasted, after this control's `Cx::request_paste`.
+    Paste(&'a str),
+    /// The wheel turned, `delta` notches away from the user if positive, over this control.
+    Wheel {
+        delta: i32,
+    },
     FocusIn,
     FocusOut,
 }
@@ -164,6 +170,13 @@ pub(crate) struct Shared {
     pub now: u64,
     pub language: String,
     pub clipboard: String,
+    /// Other programs can have what's copied, through the backend.
+    pub(crate) system_clipboard: bool,
+    /// Copied text the backend hasn't heard about.
+    pub(crate) copied: Option<String>,
+    /// The control waiting for what's copied, and whether the backend has been asked.
+    pub(crate) paste_for: Option<AnyId>,
+    pub(crate) paste_asked: bool,
     pub overlay: Option<u32>,
     pub open_overlay: Option<(alloc::boxed::Box<dyn Widget>, Rect)>,
     pub close_overlay: bool,
@@ -431,8 +444,21 @@ impl Cx<'_> {
     pub fn clipboard(&self) -> &str {
         &self.shared.clipboard
     }
+    /// Asks for what's copied. Returns it at once if it stays in this program. Otherwise this
+    /// control gets an `InputEvent::Paste`, if there's anything to paste.
+    pub fn request_paste(&mut self) -> Option<String> {
+        if self.shared.system_clipboard {
+            self.shared.paste_for = Some(self.id());
+            None
+        } else {
+            Some(self.shared.clipboard.clone())
+        }
+    }
     pub fn set_clipboard(&mut self, text: &str) {
         self.shared.clipboard = String::from(text);
+        if self.shared.system_clipboard {
+            self.shared.copied = Some(String::from(text));
+        }
     }
     pub fn request_focus(&mut self) {
         crate::ui::set_focus(self.tree, self.shared, Some(self.node));

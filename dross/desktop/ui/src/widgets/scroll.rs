@@ -5,6 +5,8 @@ use crate::{
 use alloc::string::String;
 
 const MIN_THUMB: u32 = 16;
+/// How many lines a notch of the wheel moves.
+const WHEEL_LINES: u32 = 3;
 const LINE: u32 = 16;
 
 /// A vertically scrolling view of one child. Children outside the view aren't drawn.
@@ -211,6 +213,12 @@ impl Widget for Scroll {
                     Key::End => self.scroll_to(cx, self.max_offset()),
                     _ => return Handled::No,
                 }
+                Handled::Yes
+            }
+            // Nothing to scroll, it's for what's around this.
+            InputEvent::Wheel { delta } if self.content > self.view => {
+                let offset = self.offset as i64 - *delta as i64 * (LINE * WHEEL_LINES) as i64;
+                self.scroll_to(cx, offset.clamp(0, u32::MAX as i64) as u32);
                 Handled::Yes
             }
             InputEvent::FocusIn | InputEvent::FocusOut => {
