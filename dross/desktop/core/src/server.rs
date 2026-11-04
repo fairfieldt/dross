@@ -84,6 +84,7 @@ pub struct Server {
     down: bool,
     drag: Option<(u32, i32, i32)>,
     capture: Option<u32>,
+    total_pixels: usize,
     /// What changed since the last render. Painting and scanout touch only this.
     damage: Vec<Rect>,
     screen_valid: bool,
@@ -103,10 +104,15 @@ impl Server {
             down: false,
             drag: None,
             capture: None,
+            total_pixels: TOTAL_PIXELS,
             damage: Vec::new(),
             screen_valid: false,
             keyboard: (0, [0; 6]),
         })
+    }
+    /// Allows more window pixels in total, for a server whose memory isn't the runtime's fixed heap.
+    pub fn set_total_pixels(&mut self, pixels: usize) {
+        self.total_pixels = pixels;
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.screen.width(), self.screen.height())
@@ -218,7 +224,7 @@ impl Server {
             }
             if self.windows.len() == MAX_WINDOWS
                 || n > MAX_WINDOW_PIXELS as u64
-                || allocated as u64 + n > TOTAL_PIXELS as u64
+                || allocated as u64 + n > self.total_pixels as u64
                 || self.next_id == u32::MAX
             {
                 return Err(Fault::Limit);
@@ -299,6 +305,11 @@ impl Server {
                 out.push(Self::delivery(w, p.serial, Message::FrameDone));
                 let content = w.content();
                 self.add_damage(content);
+            }
+            Message::SetTitle(title) => {
+                w.title = title;
+                let area = w.area();
+                self.add_damage(area);
             }
             Message::Close => {
                 out.push(Self::delivery(w, p.serial, Message::Closed));

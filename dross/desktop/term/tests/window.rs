@@ -1,0 +1,223 @@
+use oscar_desktop::protocol::{Input, Key, Mods};
+use oscar_intl::Intl;
+use oscar_term::{Request, Tabs};
+use oscar_text::TextSystem;
+use oscar_ui::{Backend, BackendEvent, Event, Headless, Role, Ui, UiOptions};
+use std::{fs, path::Path};
+
+fn text() -> TextSystem {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut system = TextSystem::new(1 << 20);
+    for font in ["fonts/NotoSans-Regular.ttf", "fonts/NotoSansMono-Regular.ttf"] {
+        system.register(Box::leak(fs::read(dir.join(font)).unwrap().into_boxed_slice()));
+    }
+    system
+}
+fn opened() -> (Ui<Headless>, Tabs) {
+    let options = UiOptions { width: 640, height: 400, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let mut ui = Ui::open(Headless::default(), options).unwrap();
+    let tabs = Tabs::build(&mut ui);
+    ui.frame().unwrap();
+    (ui, tabs)
+}
+fn settle(ui: &mut Ui<Headless>, tabs: &mut Tabs) {
+    let now = ui.backend().clock;
+    loop {
+        match ui.wait(now).unwrap() {
+            Event::Timeout => return,
+            event => tabs.handle(ui, event),
+        }
+    }
+}
+fn screen(ui: &mut Ui<Headless>) -> String {
+    ui.describe().into_iter().find(|i| i.role == Role::Terminal && i.rect.w != 0).map(|i| i.value).unwrap_or_default()
+}
+fn press(ui: &mut Ui<Headless>, key: Key, mods: u8) {
+    ui.input(Input::Key { key, mods: Mods(mods) });
+}
+
+#[test]
+fn opens_one_shell_and_shows_its_output() {
+    let (mut ui, mut tabs) = opened();
+    assert_eq!(tabs.take_requests(), [Request::Spawn(1)]);
+    tabs.output(&mut ui, 1, b"hello\r\nworld");
+    settle(&mut ui, &mut tabs);
+    assert_eq!(screen(&mut ui).lines().take(2).collect::<Vec<_>>(), ["hello", "world"]);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn output_arriving_before_the_first_layout_is_kept() {
+    let options = UiOptions { width: 640, height: 400, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let mut ui = Ui::open(Headless::default(), options).unwrap();
+    let mut tabs = Tabs::build(&mut ui);
+    tabs.output(&mut ui, 1, b"early");
+    ui.frame().unwrap();
+    assert!(screen(&mut ui).starts_with("early"));
+}
+
+#[test]
+fn the_grid_fits_the_window() {
+    let (ui, tabs) = opened();
+    let (cols, rows) = tabs.grid_of(&ui, 1).unwrap();
+    assert!((60..=90).contains(&cols), "{cols}");
+    assert!((15..=25).contains(&rows), "{rows}");
+}
+
+#[test]
+fn keys_become_what_a_shell_expects() {
+    let (mut ui, mut tabs) = opened();
+    tabs.take_requests();
+    let sent = |ui: &mut Ui<Headless>, tabs: &mut Tabs| -> Vec<u8> {
+        settle(ui, tabs);
+        tabs.take_requests()
+            .into_iter()
+            .flat_map(|r| if let Request::Write(1, bytes) = r { bytes } else { vec![] })
+            .collect()
+    };
+    press(&mut ui, Key::Character('l'), 0);
+    press(&mut ui, Key::Character('s'), 0);
+    press(&mut ui, Key::Enter, 0);
+    assert_eq!(sent(&mut ui, &mut tabs), b"ls\r");
+    press(&mut ui, Key::Tab, 0);
+    assert_eq!(sent(&mut ui, &mut tabs), b"\t", "completion, not focus");
+    press(&mut ui, Key::Character('c'), Mods::CTRL);
+    assert_eq!(sent(&mut ui, &mut tabs), [3]);
+    press(&mut ui, Key::Up, 0);
+    assert_eq!(sent(&mut ui, &mut tabs), b"\x1b[A");
+    press(&mut ui, Key::Escape, 0);
+    assert_eq!(sent(&mut ui, &mut tabs), b"\x1b");
+    press(&mut ui, Key::Backspace, 0);
+    assert_eq!(sent(&mut ui, &mut tabs), [0x7f]);
+    press(&mut ui, Key::Character('é'), 0);
+    assert_eq!(sent(&mut ui, &mut tabs), "é".as_bytes());
+}
+
+#[test]
+fn tabs_are_separate_shells() {
+    let (mut ui, mut tabs) = opened();
+    tabs.take_requests();
+    press(&mut ui, Key::Character('t'), Mods::CTRL | Mods::SHIFT);
+    settle(&mut ui, &mut tabs);
+    assert_eq!(tabs.take_requests(), [Request::Spawn(2)]);
+    assert_eq!(tabs.tab_count(), 2);
+    tabs.output(&mut ui, 1, b"first");
+    tabs.output(&mut ui, 2, b"second");
+    settle(&mut ui, &mut tabs);
+    ui.frame().unwrap();
+    assert!(screen(&mut ui).starts_with("second"), "the new tab shows");
+    press(&mut ui, Key::Character('x'), 0);
+    settle(&mut ui, &mut tabs);
+    assert_eq!(tabs.take_requests(), [Request::Write(2, b"x".to_vec())]);
+    press(&mut ui, Key::PageUp, Mods::CTRL);
+    settle(&mut ui, &mut tabs);
+    ui.frame().unwrap();
+    assert!(screen(&mut ui).starts_with("first"));
+    press(&mut ui, Key::Character('y'), 0);
+    settle(&mut ui, &mut tabs);
+    assert_eq!(tabs.take_requests(), [Request::Write(1, b"y".to_vec())]);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn closing_a_tab_ends_its_shell_and_the_last_closes_the_window() {
+    let (mut ui, mut tabs) = opened();
+    tabs.take_requests();
+    press(&mut ui, Key::Character('T'), Mods::CTRL | Mods::SHIFT);
+    settle(&mut ui, &mut tabs);
+    tabs.take_requests();
+    press(&mut ui, Key::Character('W'), Mods::CTRL | Mods::SHIFT);
+    settle(&mut ui, &mut tabs);
+    assert_eq!(tabs.take_requests(), [Request::Kill(2)]);
+    assert!(!tabs.closed);
+    assert_eq!(tabs.tab_count(), 1);
+    press(&mut ui, Key::Character('w'), Mods::CTRL | Mods::SHIFT);
+    settle(&mut ui, &mut tabs);
+    assert!(tabs.closed);
+}
+
+#[test]
+fn a_shell_that_exits_takes_its_tab_with_it() {
+    let (mut ui, mut tabs) = opened();
+    press(&mut ui, Key::Character('t'), Mods::CTRL | Mods::SHIFT);
+    settle(&mut ui, &mut tabs);
+    tabs.take_requests();
+    tabs.shell_ended(&mut ui, 1);
+    assert_eq!(tabs.tab_count(), 1);
+    assert!(tabs.take_requests().is_empty(), "nothing left to kill");
+    // Late output for a closed tab is harmless.
+    tabs.output(&mut ui, 1, b"late");
+    settle(&mut ui, &mut tabs);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn scrollback_shows_with_shift_page_up_and_typing_returns() {
+    let (mut ui, mut tabs) = opened();
+    tabs.take_requests();
+    let many: String = (0..100).map(|n| format!("line {n}\r\n")).collect();
+    tabs.output(&mut ui, 1, many.as_bytes());
+    settle(&mut ui, &mut tabs);
+    let bottom = screen(&mut ui);
+    assert!(bottom.contains("line 99"));
+    press(&mut ui, Key::PageUp, Mods::SHIFT);
+    settle(&mut ui, &mut tabs);
+    let earlier = screen(&mut ui);
+    assert_ne!(earlier, bottom);
+    assert!(!earlier.contains("line 99"));
+    press(&mut ui, Key::Character('x'), 0);
+    settle(&mut ui, &mut tabs);
+    assert_eq!(screen(&mut ui), bottom, "typing returns to the bottom");
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn colors_and_cursor_reach_the_screen() {
+    let (mut ui, mut tabs) = opened();
+    tabs.output(&mut ui, 1, b"\x1b[41mred background\x1b[0m");
+    settle(&mut ui, &mut tabs);
+    let (red, canvas) = (0xc65d5d, ui.canvas());
+    assert!(canvas.pixels().contains(&red), "the background color shows");
+    assert!(canvas.pixels().contains(&0xf3c54d), "the cursor shows");
+}
+
+#[test]
+fn window_focus_and_close() {
+    let (mut ui, mut tabs) = opened();
+    ui.backend_mut().pending.push_back(BackendEvent::Focus(false));
+    settle(&mut ui, &mut tabs);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    settle(&mut ui, &mut tabs);
+    assert!(tabs.closed);
+}
+
+#[test]
+fn random_bytes_never_panic_and_never_leave_stale_pixels() {
+    let (mut ui, mut tabs) = opened();
+    let mut state = 0x9E3779B97F4A7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for round in 0..300 {
+        let length = (next() % 400) as usize;
+        let bytes: Vec<u8> = (0..length)
+            .map(|_| match next() % 5 {
+                0 => 0x1b,
+                1 => b"[;?0123456789mHJKABCDfrlh"[(next() % 25) as usize],
+                2 => (next() % 32) as u8,
+                3 => (next() % 256) as u8,
+                _ => b' ' + (next() % 90) as u8,
+            })
+            .collect();
+        tabs.output(&mut ui, 1, &bytes);
+        if round % 7 == 0 {
+            settle(&mut ui, &mut tabs);
+            assert_eq!(ui.backend().pixels, ui.canvas().pixels(), "round {round}");
+        }
+    }
+    let _ = ui.backend().now();
+}

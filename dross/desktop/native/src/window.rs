@@ -169,6 +169,12 @@ impl Window {
         self.in_flight = true;
         Ok(())
     }
+    pub fn set_title(&mut self, title: &str) -> Result<(), Error> {
+        let packet = Packet::new(self.serial, self.id, Message::SetTitle(title.into()))
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
+    }
     pub fn poll(&mut self, deadline: u64) -> Result<Option<Event>, Error> {
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
         let (n, nh) = sys::channel_read(self.channel, &mut self.bytes, &mut handles, deadline)?;

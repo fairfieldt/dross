@@ -127,6 +127,9 @@ impl Backend for WindowBackend {
     fn now(&self) -> u64 {
         sys::clock()
     }
+    fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
+        self.window.set_title(title).map_err(disconnected)
+    }
 }
 
 /// The user's language preferences from the bootstrap: `locale`, BCP 47 tags separated by commas.

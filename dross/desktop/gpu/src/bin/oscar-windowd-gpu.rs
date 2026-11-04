@@ -3,6 +3,7 @@
 //! otherwise completed graphics copy to the firmware framebuffer.
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_gpu::{Frame, Renderer};
+const TOTAL_PIXELS: usize = 4 * 1024 * 1024;
 fn main() {
     let b = Bootstrap::read(Handle(1)).expect("windowd bootstrap");
     let _ = sys::close(Handle(1));
@@ -40,7 +41,8 @@ fn main() {
         );
     }
     let mut frame = Frame::new(width, height).expect("frame");
-    let code = oscar_desktop_native::windowd::run(b, |server, display| {
+    // Windows are textures here, not the native runtime's fixed heap.
+    let code = oscar_desktop_native::windowd::run_with(b, TOTAL_PIXELS, |server, display| {
         frame.reset();
         server.paint(&mut frame).map_err(|_| Error::InvalidArgs)?;
         let pixels = renderer.render(&frame).map_err(|e| {

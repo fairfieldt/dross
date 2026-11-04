@@ -357,7 +357,7 @@ pub fn compile(source: &[Message], catalog: &[Message]) -> Vec<u8> {
 /// The typed `m` module for a source catalog.
 pub fn generate(bundle: &str, source: &[Message], translations: &[String]) -> String {
     let mut out = String::from(
-        "pub mod m {\n    #![allow(dead_code, clippy::all)]\n    use oscar_intl::{Arg, Bundle, Msg};\n",
+        "pub mod m {\n    #![allow(dead_code, unused_imports, clippy::all)]\n    use oscar_intl::{Arg, Bundle, Msg};\n",
     );
     out.push_str("    extern crate alloc;\n    use alloc::string::String;\n");
     out.push_str(&format!(

@@ -451,6 +451,24 @@ impl Terminal {
             i += 1;
         }
     }
+    /// What's on screen now, scrollback included, row by row.
+    pub fn visible(&self) -> Vec<Cell> {
+        let mut out = Vec::with_capacity(self.cols * self.rows);
+        for row in 0..self.rows {
+            let logical = self.history.len() + row - self.view;
+            if logical < self.history.len() {
+                out.extend_from_slice(&self.history[logical]);
+                out.resize(out.len().max((row + 1) * self.cols), Cell::default());
+            } else {
+                let start = (logical - self.history.len()) * self.cols;
+                out.extend_from_slice(&self.screen.cells[start..start + self.cols]);
+            }
+        }
+        out
+    }
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor
+    }
     pub fn line(&self, row: usize) -> String {
         if row >= self.rows {
             return String::new();

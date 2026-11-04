@@ -56,6 +56,10 @@ pub enum Role {
     Group,
     Label,
     Button,
+    Tab,
+    Menu,
+    MenuItem,
+    Terminal,
     TextField,
     ScrollArea,
     Image,
@@ -88,6 +92,10 @@ pub trait Widget: Any {
     }
     /// Whether keyboard focus can land here.
     fn focusable(&self) -> bool {
+        false
+    }
+    /// Whether Tab goes to this control rather than moving focus, as in a terminal.
+    fn wants_tab(&self) -> bool {
         false
     }
     /// The first text baseline from the control's top, for aligning along a row.
@@ -136,6 +144,10 @@ pub(crate) struct Shared {
     pub window_focused: bool,
     pub now: u64,
     pub language: String,
+    pub clipboard: String,
+    pub overlay: Option<u32>,
+    pub open_overlay: Option<(alloc::boxed::Box<dyn Widget>, Rect)>,
+    pub close_overlay: bool,
 }
 
 // More damage rectangles than this aren't worth tracking separately.
@@ -303,6 +315,22 @@ impl Cx<'_> {
         if self.shared.capture == Some(self.node) {
             self.shared.capture = None;
         }
+    }
+    /// Shows a popup under `anchor`, relative to this control. It closes on a press outside it,
+    /// on Escape, or when it asks to.
+    pub fn open_popup(&mut self, widget: impl Widget, anchor: Rect) {
+        let (x, y) = self.tree.origin(self.node);
+        let anchor = Rect::new(x.saturating_add(anchor.x), y.saturating_add(anchor.y), anchor.w, anchor.h);
+        self.shared.open_overlay = Some((alloc::boxed::Box::new(widget), anchor));
+    }
+    pub fn close_popup(&mut self) {
+        self.shared.close_overlay = true;
+    }
+    pub fn clipboard(&self) -> &str {
+        &self.shared.clipboard
+    }
+    pub fn set_clipboard(&mut self, text: &str) {
+        self.shared.clipboard = String::from(text);
     }
     pub fn request_focus(&mut self) {
         crate::ui::set_focus(self.tree, self.shared, Some(self.node));

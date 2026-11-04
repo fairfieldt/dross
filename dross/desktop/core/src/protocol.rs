@@ -101,6 +101,8 @@ pub enum Message {
     Close,
     Closed,
     CloseRequested,
+    /// Replaces the title bar's text.
+    SetTitle(String),
     Focus(bool),
     Input(Input),
     Error(Fault),
@@ -172,6 +174,13 @@ impl Packet {
                 14
             }
             Message::PresentShared => 15,
+            Message::SetTitle(title) => {
+                if title.len() > MAX_TITLE || title.chars().any(char::is_control) {
+                    return Err(Fault::Malformed);
+                }
+                p.extend_from_slice(title.as_bytes());
+                17
+            }
             Message::Created { width, height } => {
                 put(&mut p, *width);
                 put(&mut p, *height);
@@ -282,6 +291,13 @@ impl Packet {
                 height: get(p, 4)?,
             },
             (15, 0) => Message::PresentShared,
+            (17, n) if n <= MAX_TITLE => {
+                let title = core::str::from_utf8(p).map_err(|_| Fault::Malformed)?;
+                if title.chars().any(char::is_control) {
+                    return Err(Fault::Malformed);
+                }
+                Message::SetTitle(String::from(title))
+            }
             (16, 7) if p[1..].iter().all(|k| *k == 0 || (4..=0xdf).contains(k)) => {
                 Message::Input(Input::KeyboardState {
                     modifiers: p[0],

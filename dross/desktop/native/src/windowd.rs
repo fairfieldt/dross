@@ -179,6 +179,14 @@ impl Display {
 }
 pub fn run(
     b: Bootstrap,
+    render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
+) -> i32 {
+    run_with(b, oscar_desktop::server::TOTAL_PIXELS, render)
+}
+/// Like `run`, with a budget for window pixels in total.
+pub fn run_with(
+    b: Bootstrap,
+    total_pixels: usize,
     mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
 ) -> i32 {
     let width: u32 = b
@@ -198,6 +206,7 @@ pub fn run(
         _ => return 1,
     };
     let mut server = Server::new(width, height).expect("display dimensions");
+    server.set_total_pixels(total_pixels);
     let framebuffer = b.handle("display").expect("exclusive display memory");
     let len = sys::mem_size(framebuffer).expect("framebuffer size");
     let offset = b.value_u64("offset").unwrap_or(0);

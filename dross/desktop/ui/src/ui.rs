@@ -21,6 +21,14 @@ pub enum Event {
     Changed(AnyId),
     /// Enter in a text control that asks for it.
     Submitted(AnyId),
+    /// A tab bar's tab was chosen.
+    TabSelected(AnyId, usize),
+    /// A tab bar's close box was used.
+    TabClosed(AnyId, usize),
+    /// A tab bar's new-tab button was used.
+    TabAdded(AnyId),
+    /// A menu item's command number.
+    Command(u32),
     /// A key no control wanted, such as Page Up in a window whose list lacks focus.
     UnhandledKey {
         key: Key,
@@ -66,6 +74,8 @@ pub struct Ui<B: Backend> {
     root: u32,
     pointer: (i32, i32),
     pointer_down: bool,
+    /// The release of a press that only closed a popup goes nowhere either.
+    overlay_press: bool,
     last_click: Option<(i32, i32, u64, u8)>,
     /// Inputs applied since the last frame.
     since_frame: usize,
@@ -104,11 +114,16 @@ impl<B: Backend> Ui<B> {
                 window_focused: true,
                 now: 0,
                 language,
+                clipboard: String::new(),
+                overlay: None,
+                open_overlay: None,
+                close_overlay: false,
             },
             canvas,
             root,
             pointer: (-1, -1),
             pointer_down: false,
+            overlay_press: false,
             last_click: None,
             since_frame: 0,
             width,
@@ -362,6 +377,16 @@ impl<B: Backend> Ui<B> {
         }
     }
 
+    /// Sets the window's title. The caller formats it in the user's language.
+    pub fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
+        self.backend.set_title(title)
+    }
+
+    /// What a copy or cut last put here. Within this program, until the window server has a clipboard.
+    pub fn clipboard(&self) -> &str {
+        &self.shared.clipboard
+    }
+
     /// Lays out and paints what changed, if the previous frame was taken. Changes wait and
     /// coalesce until it has been.
     pub fn frame(&mut self) -> Result<(), BackendError> {
@@ -372,6 +397,7 @@ impl<B: Backend> Ui<B> {
         if self.shared.damage.is_empty() || !self.backend.can_present() {
             return Ok(());
         }
+        self.settle_overlay();
         let bounds = Rect::new(0, 0, self.width, self.height);
         let damage: Vec<Rect> = core::mem::take(&mut self.shared.damage)
             .into_iter()
@@ -392,6 +418,9 @@ impl<B: Backend> Ui<B> {
             );
             physical.push(clip);
             self.paint_node(self.root, (0, 0), clip);
+            if let Some(overlay) = self.shared.overlay {
+                self.paint_node(overlay, (0, 0), clip);
+            }
         }
         self.backend
             .present(self.canvas.pixels(), self.canvas.width(), &physical)
@@ -463,12 +492,95 @@ impl<B: Backend> Ui<B> {
         }
     }
 
+    /// Removes the popup if one asked to close, and shows one that asked to open.
+    fn settle_overlay(&mut self) {
+        if core::mem::take(&mut self.shared.close_overlay) {
+            self.close_overlay();
+        }
+        if let Some((widget, anchor)) = self.shared.open_overlay.take() {
+            self.close_overlay();
+            let (index, _) = self.tree.insert(widget, None);
+            self.shared.overlay = Some(index);
+            self.place_overlay(index, anchor);
+        }
+    }
+
+    fn place_overlay(&mut self, index: u32, anchor: Rect) {
+        let proposal = Proposal {
+            width: Some(self.width),
+            height: Some(self.height),
+        };
+        let size = measure_node(&mut self.tree, &mut self.shared, index, proposal);
+        // Below the anchor, kept on screen; mirrored, it hangs from the anchor's far edge.
+        let rtl = self.shared.intl.direction() == oscar_intl::Dir::Rtl;
+        let wanted = if rtl {
+            anchor.x + anchor.w as i32 - size.width as i32
+        } else {
+            anchor.x
+        };
+        let x = wanted.clamp(0, (self.width as i32 - size.width as i32).max(0));
+        let below = anchor.y + anchor.h as i32;
+        let y = if below + size.height as i32 <= self.height as i32 {
+            below
+        } else {
+            (anchor.y - size.height as i32).max(0)
+        };
+        let rect = Rect::new(x, y, size.width, size.height);
+        arrange_node(&mut self.tree, &mut self.shared, index, rect);
+        self.shared.add_damage(rect);
+    }
+
+    fn close_overlay(&mut self) {
+        if let Some(index) = self.shared.overlay.take() {
+            let rect = self.tree.nodes[index as usize].rect;
+            self.shared.add_damage(rect);
+            if self.shared.capture == Some(index) {
+                self.shared.capture = None;
+            }
+            self.tree.remove(index);
+        }
+    }
+
+    /// Routes the pointer to an open popup. True if nothing else should see this input.
+    fn pointer_overlay(&mut self, x: i32, y: i32, moved: bool, down: bool, was_down: bool) -> bool {
+        let Some(overlay) = self.shared.overlay else {
+            return false;
+        };
+        let rect = self.tree.nodes[overlay as usize].rect;
+        let (lx, ly) = (x.saturating_sub(rect.x), y.saturating_sub(rect.y));
+        let inside = rect.contains(x, y);
+        if down && !was_down && !inside {
+            // A press outside closes the popup and goes no further, nor does its release.
+            self.close_overlay();
+            self.overlay_press = true;
+            return true;
+        }
+        let event = if !down && was_down {
+            Some(InputEvent::PointerUp { x: lx, y: ly })
+        } else if moved {
+            Some(InputEvent::PointerMove { x: lx, y: ly })
+        } else {
+            None
+        };
+        if let Some(event) = event.filter(|_| inside) {
+            dispatch(&mut self.tree, &mut self.shared, overlay, &event);
+        }
+        self.settle_overlay();
+        true
+    }
+
     fn pointer(&mut self, x: i32, y: i32, down: bool) {
         let scale = self.shared.scale as i32;
         let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
         let was_down = core::mem::replace(&mut self.pointer_down, down);
         let moved = self.pointer != (x, y);
         self.pointer = (x, y);
+        if self.pointer_overlay(x, y, moved, down, was_down) {
+            return;
+        }
+        if core::mem::take(&mut self.overlay_press) && !down {
+            return;
+        }
         let target = self
             .shared
             .capture
@@ -491,9 +603,10 @@ impl<B: Backend> Ui<B> {
                 _ => 1,
             };
             self.last_click = Some((x, y, now, clicks));
-            // A press moves focus to the nearest focusable control, or clears it.
+            // A press moves focus to the nearest control that can take it. Elsewhere, such as
+            // on a label or a menu bar, focus stays where it was, so typing keeps working.
             let focus = focus_ancestor(&self.tree, target);
-            if focus != self.shared.focus {
+            if focus.is_some() && focus != self.shared.focus {
                 set_focus(&mut self.tree, &mut self.shared, focus);
             }
             dispatch(
@@ -506,6 +619,7 @@ impl<B: Backend> Ui<B> {
                     clicks,
                 },
             );
+            self.settle_overlay();
         } else if !down && was_down {
             dispatch(
                 &mut self.tree,
@@ -525,7 +639,20 @@ impl<B: Backend> Ui<B> {
     }
 
     fn key(&mut self, key: Key, mods: Mods) {
-        if key == Key::Tab {
+        // An open popup takes the keyboard.
+        if let Some(overlay) = self.shared.overlay {
+            let event = InputEvent::Key { key, mods };
+            let handled = dispatch(&mut self.tree, &mut self.shared, overlay, &event);
+            if handled == Handled::No && key == Key::Escape {
+                self.close_overlay();
+            }
+            self.settle_overlay();
+            return;
+        }
+        let wants_tab = self.shared.focus.is_some_and(|focus| {
+            self.tree.nodes[focus as usize].widget.as_ref().is_some_and(|w| w.wants_tab())
+        });
+        if key == Key::Tab && !wants_tab {
             self.move_focus(mods.has(Mods::SHIFT));
             return;
         }
@@ -568,9 +695,13 @@ impl<B: Backend> Ui<B> {
                 .events
                 .push_back(Event::UnhandledKey { key, mods });
         }
+        self.settle_overlay();
     }
 
     fn move_focus(&mut self, backward: bool) {
+        if self.shared.needs_layout {
+            self.layout();
+        }
         let mut order = Vec::new();
         collect_focusable(&self.tree, self.root, &mut order);
         if order.is_empty() {
@@ -593,6 +724,7 @@ impl<B: Backend> Ui<B> {
     fn all(&self) -> Vec<u32> {
         let mut out = Vec::new();
         let mut pending = vec![self.root];
+        pending.extend(self.shared.overlay);
         while let Some(index) = pending.pop() {
             out.push(index);
             pending.extend(self.tree.nodes[index as usize].children.iter().rev());
@@ -696,7 +828,9 @@ fn focus_ancestor(tree: &Tree, mut index: u32) -> Option<u32> {
 
 fn collect_focusable(tree: &Tree, index: u32, out: &mut Vec<u32>) {
     let node = &tree.nodes[index as usize];
-    if !node.enabled {
+    // A control with no room, such as a stack's hidden page, can't take focus.
+    let hidden = node.parent.is_some() && (node.rect.w == 0 || node.rect.h == 0);
+    if !node.enabled || hidden {
         return;
     }
     if focusable(tree, index) {

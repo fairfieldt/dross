@@ -1,0 +1,26 @@
+[package]
+name = "oscar-notepad"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A basic text editor, on the toolkit"
+
+[features]
+# The program itself: a Linux program on dross with ordinary files.
+app = ["dep:dross-rt", "dep:oscar-ui-native", "dep:oscar-text-native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-notepad"
+path = "src/bin/oscar-notepad.rs"
+required-features = ["app"]

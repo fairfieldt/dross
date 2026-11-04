@@ -32,6 +32,9 @@ pub trait Backend {
     fn wait(&mut self, deadline: u64) -> Result<(), BackendError>;
     /// Monotonic nanoseconds.
     fn now(&self) -> u64;
+    fn set_title(&mut self, _title: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
 }
 
 /// A window with no screen: time moves only when told, and frames are acknowledged by

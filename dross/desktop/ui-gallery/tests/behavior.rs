@@ -669,3 +669,320 @@ fn events_keep_their_order_with_input() {
     drain(&mut ui);
     assert_eq!(focused_role(&mut ui).unwrap().1, "Cancel");
 }
+
+mod controls {
+    use super::*;
+    use oscar_ui::widgets::{MenuBar, MenuEntry, MenuItem, Stack, TabBar};
+
+    fn items() -> Vec<MenuEntry> {
+        vec![
+            MenuEntry::Item(MenuItem { label: m::open(), shortcut: "Ctrl+O", command: 1 }),
+            MenuEntry::Separator,
+            MenuEntry::Item(MenuItem { label: m::save(), shortcut: "Ctrl+S", command: 2 }),
+        ]
+    }
+
+    #[test]
+    fn a_menu_opens_chooses_and_closes() {
+        let mut ui = open("en");
+        let root = ui.root();
+        ui.add(root, MenuBar::new().menu(m::file(), items()).menu(m::edit(), vec![]));
+        ui.frame().unwrap();
+        press(&mut ui, 12, 8);
+        release(&mut ui, 12, 8);
+        ui.frame().unwrap();
+        let popup = ui.describe().into_iter().find(|i| i.role == Role::MenuItem).expect("open");
+        assert_eq!(popup.name, "Open Save");
+        // The second item, below the separator, chosen with a click.
+        let (x, y) = (popup.rect.x + 8, popup.rect.y + popup.rect.h as i32 - 8);
+        ui.input(Input::Pointer { x, y, down: false });
+        press(&mut ui, x, y);
+        release(&mut ui, x, y);
+        assert_eq!(drain(&mut ui), [Event::Command(2)]);
+        assert!(!ui.describe().iter().any(|i| i.role == Role::MenuItem), "closed");
+        assert_eq!(ui.backend().pixels, ui.canvas().pixels(), "nothing left behind");
+    }
+
+    #[test]
+    fn a_menu_answers_to_the_keyboard() {
+        let mut ui = open("en");
+        let root = ui.root();
+        ui.add(root, MenuBar::new().menu(m::file(), items()));
+        ui.frame().unwrap();
+        press(&mut ui, 12, 8);
+        release(&mut ui, 12, 8);
+        key(&mut ui, Key::Down);
+        key(&mut ui, Key::Down);
+        key(&mut ui, Key::Enter);
+        assert_eq!(drain(&mut ui), [Event::Command(2)], "the separator is skipped");
+    }
+
+    #[test]
+    fn a_press_outside_or_escape_closes_a_menu_and_goes_no_further() {
+        let mut ui = open("en");
+        let root = ui.root();
+        ui.add(root, MenuBar::new().menu(m::file(), items()));
+        let save = ui.add(root, Button::new(m::save()));
+        ui.frame().unwrap();
+        let (x, y) = center(ui.find(Role::Button, "Save").unwrap().rect);
+        press(&mut ui, 12, 8);
+        release(&mut ui, 12, 8);
+        ui.frame().unwrap();
+        assert!(ui.describe().iter().any(|i| i.role == Role::MenuItem));
+        press(&mut ui, 400, 300);
+        release(&mut ui, 400, 300);
+        assert!(!ui.describe().iter().any(|i| i.role == Role::MenuItem));
+        press(&mut ui, 12, 8);
+        release(&mut ui, 12, 8);
+        key(&mut ui, Key::Escape);
+        assert!(!ui.describe().iter().any(|i| i.role == Role::MenuItem));
+        assert_eq!(drain(&mut ui), []);
+        press(&mut ui, x, y);
+        release(&mut ui, x, y);
+        assert_eq!(drain(&mut ui), [Event::Activated(save.into())], "input works again");
+        assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    }
+
+    #[test]
+    fn a_menu_that_would_fall_off_the_window_stays_on_it() {
+        let mut ui = open("en");
+        let root = ui.root();
+        let spacer = ui.add(root, Column::new());
+        ui.set_flex(spacer, 1);
+        ui.add(root, MenuBar::new().menu(m::file(), items()));
+        ui.frame().unwrap();
+        let y = HEIGHT as i32 - 8;
+        press(&mut ui, 12, y);
+        release(&mut ui, 12, y);
+        ui.frame().unwrap();
+        let popup = ui.describe().into_iter().find(|i| i.role == Role::MenuItem).unwrap();
+        assert!(popup.rect.y + popup.rect.h as i32 <= HEIGHT as i32, "{:?}", popup.rect);
+        assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    }
+
+    fn tabs() -> (Ui<Headless>, oscar_ui::Id<TabBar>, oscar_ui::Id<Stack>, oscar_ui::Id<TextArea>, oscar_ui::Id<TextArea>) {
+        let mut ui = open("en");
+        let root = ui.root();
+        let bar = ui.add(root, TabBar::new().with_new_button(m::new_tab()));
+        let stack = ui.add(root, Stack::new());
+        ui.set_flex(stack, 1);
+        let first = ui.add(stack, TextArea::field().label(m::name()));
+        let second = ui.add(stack, TextArea::field().label(m::notes()));
+        ui.update(bar, |b, _| {
+            b.push("one");
+            b.push("two");
+        });
+        ui.frame().unwrap();
+        (ui, bar, stack, first, second)
+    }
+
+    #[test]
+    fn tabs_report_clicks_and_hidden_pages_take_no_input() {
+        let (mut ui, bar, stack, first, second) = tabs();
+        let rect = ui.describe().into_iter().find(|i| i.role == Role::Tab).unwrap().rect;
+        // Tab two's label.
+        let (share, y) = (180, rect.y + rect.h as i32 / 2);
+        press(&mut ui, share + 20, y);
+        release(&mut ui, share + 20, y);
+        assert_eq!(drain(&mut ui), [Event::TabSelected(bar.into(), 1)]);
+        ui.update(stack, |s, _| s.show(1));
+        ui.frame().unwrap();
+        assert_eq!(ui.get(bar).unwrap().selected(), 1);
+        // Tab order finds the bar and the showing page only.
+        ui.focus(bar);
+        key(&mut ui, Key::Tab);
+        assert_eq!(focused_role(&mut ui).unwrap().1, "Notes");
+        key(&mut ui, Key::Tab);
+        assert_eq!(focused_role(&mut ui).unwrap().0, Role::Tab);
+        type_text(&mut ui, "");
+        ui.focus(second);
+        type_text(&mut ui, "x");
+        assert_eq!(ui.get(first).unwrap().text(), "");
+        assert_eq!(ui.get(second).unwrap().text(), "x");
+        drain(&mut ui);
+        assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    }
+
+    #[test]
+    fn the_close_box_and_new_button_are_reported() {
+        let (mut ui, bar, ..) = tabs();
+        let y = ui.describe().into_iter().find(|i| i.role == Role::Tab).unwrap().rect.y + 10;
+        press(&mut ui, 180 - 8, y);
+        release(&mut ui, 180 - 8, y);
+        assert_eq!(drain(&mut ui), [Event::TabClosed(bar.into(), 0)]);
+        press(&mut ui, 360 + 12, y);
+        release(&mut ui, 360 + 12, y);
+        assert_eq!(drain(&mut ui), [Event::TabAdded(bar.into())]);
+    }
+
+    #[test]
+    fn removing_tabs_keeps_the_selection_sensible() {
+        let (mut ui, bar, ..) = tabs();
+        ui.update(bar, |b, _| {
+            b.push("three");
+            b.select(2);
+            b.remove(0);
+        });
+        assert_eq!(ui.get(bar).unwrap().selected(), 1, "still three");
+        ui.update(bar, |b, _| b.remove(1));
+        assert_eq!(ui.get(bar).unwrap().selected(), 0);
+        ui.update(bar, |b, _| b.remove(0));
+        ui.update(bar, |b, _| b.remove(0));
+        assert!(ui.get(bar).unwrap().is_empty());
+        ui.frame().unwrap();
+        ui.focus(bar);
+        key(&mut ui, Key::Right);
+        drain(&mut ui);
+    }
+
+    fn document() -> (Ui<Headless>, oscar_ui::Id<TextArea>) {
+        let mut ui = open("en");
+        let root = ui.root();
+        let area = ui.add(root, TextArea::document().label(m::notes()));
+        ui.set_flex(area, 1);
+        ui.frame().unwrap();
+        ui.focus(area);
+        (ui, area)
+    }
+    fn ctrl(ui: &mut Ui<Headless>, c: char) {
+        ui.input(Input::Key { key: Key::Character(c), mods: Mods(Mods::CTRL) });
+    }
+
+    #[test]
+    fn a_document_takes_the_window_and_scrolls() {
+        let (mut ui, area) = document();
+        let rect = ui.find(Role::TextField, "Notes").unwrap().rect;
+        assert_eq!(rect.h, HEIGHT);
+        let long = "line\n".repeat(200);
+        ui.update(area, |a, cx| a.set_text(cx, &long));
+        ui.frame().unwrap();
+        assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+        key(&mut ui, Key::PageUp);
+        key(&mut ui, Key::PageUp);
+        drain(&mut ui);
+        key(&mut ui, Key::Character('x'));
+        drain(&mut ui);
+        let text = ui.get(area).unwrap().text();
+        let at = text.find('x').unwrap();
+        assert!(at < long.len() - 20 && at > 100, "typed where the page keys went: {at}");
+        // The scrollbar drags without touching the text.
+        let before = ui.get(area).unwrap().text();
+        let x = rect.w as i32 - 8;
+        press(&mut ui, x, HEIGHT as i32 - 4);
+        release(&mut ui, x, HEIGHT as i32 - 4);
+        drain(&mut ui);
+        assert_eq!(ui.get(area).unwrap().text(), before);
+        assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    }
+
+    #[test]
+    fn copy_cut_and_paste() {
+        let (mut ui, area) = document();
+        type_text(&mut ui, "hello");
+        ctrl(&mut ui, 'a');
+        ctrl(&mut ui, 'c');
+        assert_eq!(ui.clipboard(), "hello");
+        ctrl(&mut ui, 'x');
+        assert_eq!(ui.get(area).unwrap().text(), "");
+        ctrl(&mut ui, 'v');
+        ctrl(&mut ui, 'v');
+        assert_eq!(ui.get(area).unwrap().text(), "hellohello");
+        drain(&mut ui);
+    }
+
+    #[test]
+    fn undo_steps_by_words_and_redo_restores() {
+        let (mut ui, area) = document();
+        type_text(&mut ui, "one two");
+        assert_eq!(ui.get(area).unwrap().text(), "one two");
+        ctrl(&mut ui, 'z');
+        assert_eq!(ui.get(area).unwrap().text(), "one ", "the word two");
+        ctrl(&mut ui, 'z');
+        assert_eq!(ui.get(area).unwrap().text(), "", "the word one, with its space");
+        ctrl(&mut ui, 'z');
+        assert_eq!(ui.get(area).unwrap().text(), "", "nothing more");
+        ctrl(&mut ui, 'y');
+        ctrl(&mut ui, 'y');
+        assert_eq!(ui.get(area).unwrap().text(), "one two");
+        key(&mut ui, Key::Backspace);
+        key(&mut ui, Key::Backspace);
+        assert_eq!(ui.get(area).unwrap().text(), "one t");
+        ctrl(&mut ui, 'z');
+        assert_eq!(ui.get(area).unwrap().text(), "one two", "deleting undoes as a run");
+        // A new edit forgets what could have been redone.
+        type_text(&mut ui, "!");
+        ctrl(&mut ui, 'y');
+        assert_eq!(ui.get(area).unwrap().text(), "one two!");
+        drain(&mut ui);
+    }
+
+    #[test]
+    fn undo_restores_the_selection() {
+        let (mut ui, area) = document();
+        type_text(&mut ui, "abc");
+        ctrl(&mut ui, 'a');
+        key(&mut ui, Key::Backspace);
+        ctrl(&mut ui, 'z');
+        assert_eq!(ui.get(area).unwrap().text(), "abc");
+        type_text(&mut ui, "x");
+        assert_eq!(ui.get(area).unwrap().text(), "x", "the selection came back too");
+        drain(&mut ui);
+    }
+
+    #[test]
+    fn keys_a_text_control_ignores_reach_the_program() {
+        let (mut ui, _) = document();
+        ctrl(&mut ui, 's');
+        assert_eq!(drain(&mut ui), [Event::UnhandledKey { key: Key::Character('s'), mods: Mods(Mods::CTRL) }]);
+    }
+
+    #[test]
+    fn a_long_single_line_keeps_the_caret_in_view() {
+        let mut ui = open("en");
+        let root = ui.root();
+        let field = ui.add(root, TextArea::field());
+        ui.frame().unwrap();
+        ui.focus(field);
+        type_text(&mut ui, &"wide ".repeat(100));
+        drain(&mut ui);
+        // The caret bar sits inside the window, so ink shows near the right edge.
+        let canvas = ui.canvas();
+        let (w, row) = (canvas.width() as usize, 12usize);
+        let ink = canvas.pixels()[row * w..row * w + w].iter().rev().take(40).filter(|p| **p & 0xff < 0x60).count();
+        assert!(ink > 0, "text or caret near the right edge");
+        assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    }
+
+    #[test]
+    fn tab_goes_to_a_control_that_wants_it() {
+        use oscar_ui::{Cx, Handled, InputEvent, Proposal, Size, Widget};
+        struct Eats(u32);
+        impl Widget for Eats {
+            fn measure(&mut self, _: &mut Cx, _: Proposal) -> Size {
+                Size { width: 50, height: 50 }
+            }
+            fn event(&mut self, _: &mut Cx, event: &InputEvent) -> Handled {
+                if matches!(event, InputEvent::Key { key: Key::Tab, .. }) {
+                    self.0 += 1;
+                    return Handled::Yes;
+                }
+                Handled::No
+            }
+            fn focusable(&self) -> bool {
+                true
+            }
+            fn wants_tab(&self) -> bool {
+                true
+            }
+        }
+        let mut ui = open("en");
+        let root = ui.root();
+        let eats = ui.add(root, Eats(0));
+        ui.add(root, Button::new(m::save()));
+        ui.frame().unwrap();
+        ui.focus(eats);
+        key(&mut ui, Key::Tab);
+        assert_eq!(ui.get(eats).unwrap().0, 1);
+        assert!(ui.describe().iter().any(|i| i.focused && i.id == eats));
+    }
+}

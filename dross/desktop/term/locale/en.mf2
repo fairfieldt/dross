@@ -1,0 +1,4 @@
+title = {{Terminal}}
+new_tab = {{New tab}}
+shell = {{Shell {$number :number}}}
+ended = {{Shell ended}}

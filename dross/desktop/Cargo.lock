@@ -851,6 +851,34 @@ name = "oscar-msgc"
 version = "0.1.0"
 
 [[package]]
+name = "oscar-notepad"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
+name = "oscar-term"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "libc",
+ "oscar-desktop",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
 name = "oscar-text"
 version = "0.1.0"
 dependencies = [

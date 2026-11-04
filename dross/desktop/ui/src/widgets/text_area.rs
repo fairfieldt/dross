@@ -2,7 +2,7 @@ use crate::{
     Action, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Proposal, Rect, Role,
     Semantics, Size, Widget,
 };
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 use oscar_text::{Direction, EditOp, Editor};
 
 const PAD: u32 = 4;
@@ -10,6 +10,24 @@ const BLINK: u64 = 530_000_000;
 const DEFAULT_MAX_BYTES: usize = 64 * 1024;
 // Latin, Arabic, Devanagari and Han reach different heights. Only registered fonts count.
 const STRUT: &str = "Mgمन日";
+// Undo keeps whole copies of the text, so both the count and the bytes are bounded.
+const UNDO_STEPS: usize = 128;
+const UNDO_BYTES: usize = 4 << 20;
+const MIN_THUMB: u32 = 16;
+
+struct Snapshot {
+    text: String,
+    start: usize,
+    end: usize,
+}
+
+/// What the last edit was, so that a run of typing undoes as one step.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    None,
+    Typing,
+    Deleting,
+}
 
 /// Editable text. Single-line unless given `lines`.
 pub struct TextArea {
@@ -30,6 +48,19 @@ pub struct TextArea {
     /// that the control and its text don't jump when a taller script is typed.
     line_height: u32,
     strut_baseline: i32,
+    /// Horizontal scroll of a single line, in physical pixels.
+    scroll_x: i32,
+    /// Physical width available to a single line.
+    field_width: u32,
+    /// Takes all the height offered, with a scrollbar, as a document does.
+    fill: bool,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    run: Run,
+    rtl: bool,
+    bar_width: u32,
+    /// While dragging the scrollbar: where in the thumb the pointer took hold.
+    drag: Option<i32>,
 }
 impl TextArea {
     /// One line.
@@ -49,6 +80,23 @@ impl TextArea {
             selecting: false,
             line_height: 16,
             strut_baseline: 0,
+            scroll_x: 0,
+            field_width: 0,
+            fill: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            run: Run::None,
+            rtl: false,
+            bar_width: 0,
+            drag: None,
+        }
+    }
+    /// Takes all the height offered and scrolls within it, as a document does.
+    pub fn document() -> Self {
+        Self {
+            multi_line: true,
+            fill: true,
+            ..Self::field()
         }
     }
     /// Several lines, showing between `min` and `max` before scrolling.
@@ -92,6 +140,130 @@ impl TextArea {
             None => self.initial = String::from(text.as_ref()),
         }
         self.scroll_y = 0;
+        self.scroll_x = 0;
+        self.undo.clear();
+        self.redo.clear();
+        self.run = Run::None;
+    }
+
+    /// Whether anything can be undone.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    /// Copies the selection. Call through `Ui::update`.
+    pub fn copy(&mut self, cx: &mut Cx) {
+        if let Some(text) = self.editor.as_ref().and_then(|e| e.selected_text()) {
+            cx.set_clipboard(text);
+        }
+    }
+    /// Copies the selection and removes it. Call through `Ui::update`.
+    pub fn cut(&mut self, cx: &mut Cx) {
+        if self.editor.as_ref().is_some_and(|e| !e.selection().is_empty()) {
+            self.copy(cx);
+            self.remember(Run::None);
+            self.apply(cx, EditOp::Delete, true);
+        }
+    }
+    /// Replaces the selection with what was last copied. Call through `Ui::update`.
+    pub fn paste(&mut self, cx: &mut Cx) {
+        let text = String::from(cx.clipboard());
+        if !text.is_empty() {
+            self.remember(Run::None);
+            self.insert(cx, &text);
+        }
+    }
+    pub fn select_all(&mut self, cx: &mut Cx) {
+        self.apply(cx, EditOp::SelectAll, false);
+    }
+    /// Undoes the last edit. Call through `Ui::update`.
+    pub fn undo(&mut self, cx: &mut Cx) {
+        if let Some(step) = self.undo.pop() {
+            if let Some(now) = self.snapshot() {
+                self.redo.push(now);
+            }
+            self.restore(cx, step);
+        }
+    }
+    /// Redoes what `undo` undid. Call through `Ui::update`.
+    pub fn redo(&mut self, cx: &mut Cx) {
+        if let Some(step) = self.redo.pop() {
+            if let Some(now) = self.snapshot() {
+                self.undo.push(now);
+            }
+            self.restore(cx, step);
+        }
+    }
+
+    fn snapshot(&self) -> Option<Snapshot> {
+        let editor = self.editor.as_ref()?;
+        let selection = editor.selection();
+        Some(Snapshot {
+            text: String::from(editor.raw_text()),
+            start: selection.start,
+            end: selection.end,
+        })
+    }
+
+    /// Saves the state before an edit, unless this edit continues the same run.
+    fn remember(&mut self, run: Run) {
+        if run != Run::None && run == self.run {
+            return;
+        }
+        self.run = run;
+        let Some(snapshot) = self.snapshot() else {
+            return;
+        };
+        self.undo.push(snapshot);
+        self.redo.clear();
+        let mut bytes: usize = self.undo.iter().map(|s| s.text.len()).sum();
+        while self.undo.len() > UNDO_STEPS || (bytes > UNDO_BYTES && self.undo.len() > 1) {
+            bytes -= self.undo.remove(0).text.len();
+        }
+    }
+
+    fn restore(&mut self, cx: &mut Cx, step: Snapshot) {
+        self.run = Run::None;
+        if let Some(editor) = &mut self.editor {
+            editor.set_text(&step.text);
+            editor.refresh(&mut cx.shared.text);
+            editor.select_bytes(&mut cx.shared.text, step.start, step.end);
+        }
+        self.edited(cx, true);
+    }
+
+    /// Height of the document in physical pixels.
+    fn content_height(&self) -> u32 {
+        self.editor.as_ref().map_or(0, |e| e.height())
+    }
+
+    /// The scrollbar's thumb in logical pixels: its top and height.
+    fn thumb(&self, scale: u32, view: u32) -> (i32, u32) {
+        let content = self.content_height().div_ceil(scale).max(1);
+        if content <= view || view == 0 {
+            return (0, view);
+        }
+        let height = ((view as u64 * view as u64 / content as u64) as u32).max(MIN_THUMB).min(view);
+        let travel = (view - height) as u64;
+        let top = (self.scroll_y.max(0) as u64 / scale as u64) * travel / (content - view) as u64;
+        (top as i32, height)
+    }
+
+    fn clamp_scroll(&mut self, view: u32) {
+        let limit = self.content_height().saturating_sub(view) as i32;
+        self.scroll_y = self.scroll_y.clamp(0, limit.max(0));
+    }
+
+    fn on_bar(&self, cx: &Cx, x: i32) -> bool {
+        if !self.fill {
+            return false;
+        }
+        let start = if self.rtl { 0 } else { cx.size().width.saturating_sub(self.bar_width) as i32 };
+        x >= start && x < start + self.bar_width as i32
+    }
+
+    /// Where the text starts across the control, in logical pixels.
+    fn text_left(&self) -> i32 {
+        PAD as i32 + if self.fill && self.rtl { self.bar_width as i32 } else { 0 }
     }
 
     fn ensure_editor(&mut self, cx: &mut Cx) {
@@ -139,6 +311,16 @@ impl TextArea {
             self.scroll_y = caret.y + caret.height as i32 - view as i32;
         }
         self.scroll_y = self.scroll_y.max(0);
+        if !self.multi_line {
+            // Keep the caret in view along a single line.
+            let width = self.field_width;
+            if caret.x < self.scroll_x {
+                self.scroll_x = caret.x;
+            } else if caret.x + 1 > self.scroll_x + width as i32 {
+                self.scroll_x = caret.x + 1 - width as i32;
+            }
+            self.scroll_x = self.scroll_x.max(0);
+        }
     }
 
     fn edited(&mut self, cx: &mut Cx, changed: bool) {
@@ -168,15 +350,40 @@ impl TextArea {
         if text.is_empty() {
             return;
         }
-        editor.apply(cx.text_system(), EditOp::Insert(&text));
+        // A word typed undoes as one step; spaces and new lines end the word.
+        self.remember(Run::Typing);
+        if text.chars().any(char::is_whitespace) {
+            self.run = Run::None;
+        }
+        if let Some(editor) = &mut self.editor {
+            editor.apply(cx.text_system(), EditOp::Insert(&text));
+        }
         self.edited(cx, true);
     }
 
     fn apply(&mut self, cx: &mut Cx, op: EditOp, changes_text: bool) {
+        if changes_text {
+            self.remember(Run::Deleting);
+        } else {
+            self.run = Run::None;
+        }
         if let Some(editor) = &mut self.editor {
             editor.apply(cx.text_system(), op);
         }
         self.edited(cx, changes_text);
+    }
+
+    fn page(&mut self, cx: &mut Cx, down: bool, extend: bool) {
+        let view = cx.to_physical(cx.size().height.saturating_sub(PAD * 2));
+        let lines = (view / self.line_height.max(1)).max(1).saturating_sub(1).max(1);
+        for _ in 0..lines {
+            let op = if down { EditOp::Down { extend } } else { EditOp::Up { extend } };
+            if let Some(editor) = &mut self.editor {
+                editor.apply(&mut cx.shared.text, op);
+            }
+        }
+        self.run = Run::None;
+        self.edited(cx, false);
     }
 
     fn key(&mut self, cx: &mut Cx, key: Key, mods: Mods) -> Handled {
@@ -245,9 +452,18 @@ impl TextArea {
                 };
                 self.apply(cx, op, false);
             }
-            Key::Character('a') | Key::Character('A') if mods.has(Mods::CTRL) => {
-                self.apply(cx, EditOp::SelectAll, false);
-            }
+            Key::PageUp if self.fill => self.page(cx, false, extend),
+            Key::PageDown if self.fill => self.page(cx, true, extend),
+            Key::Character(c) if mods.has(Mods::CTRL) => match c.to_ascii_lowercase() {
+                'a' => self.select_all(cx),
+                'c' => self.copy(cx),
+                'x' => self.cut(cx),
+                'v' => self.paste(cx),
+                'z' if extend => self.redo(cx),
+                'z' => self.undo(cx),
+                'y' => self.redo(cx),
+                _ => return Handled::No,
+            },
             _ => return Handled::No,
         }
         Handled::Yes
@@ -257,7 +473,7 @@ impl TextArea {
     fn to_text(&self, cx: &Cx, x: i32, y: i32) -> (f32, f32) {
         let scale = cx.scale() as i32;
         (
-            ((x - PAD as i32) * scale) as f32,
+            ((x - self.text_left()) * scale + self.scroll_x) as f32,
             ((y - PAD as i32) * scale - self.text_shift()) as f32,
         )
     }
@@ -292,8 +508,10 @@ fn fit(text: &str, room: usize, multi_line: bool) -> alloc::borrow::Cow<'_, str>
 impl Widget for TextArea {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.ensure_editor(cx);
+        self.rtl = cx.direction() == crate::Dir::Rtl;
+        self.bar_width = if self.fill { cx.theme().scrollbar } else { 0 };
         let edge = PAD * 2;
-        let inner = proposal.width.map(|w| w.saturating_sub(edge));
+        let inner = proposal.width.map(|w| w.saturating_sub(edge + self.bar_width));
         let wrap = if self.multi_line {
             inner.map(|w| cx.to_physical(w))
         } else {
@@ -320,14 +538,19 @@ impl Widget for TextArea {
         };
         // Fields take what's offered; asked for a natural size, they hold about 20 characters.
         let width = proposal.width.unwrap_or(cx.theme().text_size * 12 + edge);
-        Size {
-            width,
-            height: cx.to_logical(shown) + edge,
-        }
+        let height = match proposal.height.filter(|_| self.fill) {
+            Some(height) => height,
+            None => cx.to_logical(shown) + edge,
+        };
+        Size { width, height }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
         let view = cx.to_physical(size.height.saturating_sub(PAD * 2));
+        self.field_width = cx.to_physical(size.width.saturating_sub(PAD * 2));
         self.reveal_caret(view);
+        if self.fill {
+            self.clamp_scroll(view);
+        }
     }
     fn paint(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());
@@ -338,7 +561,10 @@ impl Widget for TextArea {
         };
         // Text geometry is physical; shift by whole logical pixels plus the physical remainder.
         let scale = cx.scale() as i32;
-        let (x, y) = (PAD as i32, PAD as i32 + self.text_shift().div_euclid(scale));
+        let (x, y) = (
+            self.text_left() - self.scroll_x.div_euclid(scale),
+            PAD as i32 + self.text_shift().div_euclid(scale),
+        );
         if cx.focused() || !editor.selection().is_empty() {
             let selection = if cx.focused() {
                 cx.theme().selection
@@ -364,10 +590,49 @@ impl Widget for TextArea {
             };
             cx.fill_physical(x, y, bar, color);
         }
+        if self.fill {
+            let (face, shadow) = (cx.theme().face, cx.theme().shadow);
+            let start = if self.rtl { 0 } else { w.saturating_sub(self.bar_width) as i32 };
+            cx.bevel(Rect::new(start, 0, self.bar_width, h), shadow, true);
+            let (top, height) = self.thumb(cx.scale(), h);
+            cx.bevel(Rect::new(start + 2, top, self.bar_width.saturating_sub(4), height), face, false);
+        }
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         self.ensure_editor(cx);
         match *event {
+            InputEvent::PointerDown { x, y, .. } if self.on_bar(cx, x) => {
+                let height = cx.size().height;
+                let (top, thumb) = self.thumb(cx.scale(), height);
+                if y >= top && y < top + thumb as i32 {
+                    self.drag = Some(y - top);
+                    cx.capture_pointer();
+                } else {
+                    let view = cx.to_physical(height.saturating_sub(PAD * 2)) as i32;
+                    self.scroll_y += if y < top { -view } else { view };
+                    self.clamp_scroll(view as u32);
+                    cx.repaint();
+                }
+                Handled::Yes
+            }
+            InputEvent::PointerMove { y, .. } if self.drag.is_some() => {
+                let height = cx.size().height;
+                let scale = cx.scale();
+                let (_, thumb) = self.thumb(scale, height);
+                let travel = height.saturating_sub(thumb).max(1) as i64;
+                let top = (y - self.drag.unwrap_or(0)).max(0) as i64;
+                let view = cx.to_physical(height.saturating_sub(PAD * 2));
+                let range = self.content_height().saturating_sub(view) as i64;
+                self.scroll_y = (top * range / travel) as i32;
+                self.clamp_scroll(view);
+                cx.repaint();
+                Handled::Yes
+            }
+            InputEvent::PointerUp { .. } if self.drag.is_some() => {
+                self.drag = None;
+                cx.release_pointer();
+                Handled::Yes
+            }
             InputEvent::PointerDown { x, y, clicks } => {
                 let (tx, ty) = self.to_text(cx, x, y);
                 let op = match clicks {
