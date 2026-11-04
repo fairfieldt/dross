@@ -187,7 +187,15 @@ entry and is not claimed as MAC proof. Evidence:
 Additional RX drop categories distinguish MAC/header policy, replay and CCMP
 integrity from upstream EAPOL rejection. OETH counters expose backpressure and
 EOF without logging payloads or keys. The underlying radio/filter/descriptor
-configuration is unchanged. Explicit EOF and live AP rekey hardware acceptance
-remain pending. Canonical image packaging keeps the credential module and its
+configuration is unchanged. Frozen `oeth-eof-40dcf036`
+(SHA256 `40dcf0362504f8db3249ed033ae1f891989ed99b6b1ff7fc1e5558a15f419342`)
+passed the explicit sole-endpoint lifecycle test in
+`results/deck-20261104/boot76/native-latest-log.txt`. The fixture verified live
+factory MAC `90:e8:68:74:c4:8d`, MTU1500 and down/up ordering, drained8 frames
+(1141 bytes), closed its sole endpoint and exited0. The driver reported
+`peer_closed=true`,8 queued and8 delivered frames, no backpressure,56 peer-policy
+drops, zero integrity/replay drops, then clean MAC power-off and PCI release.
+This classifies boot76 only; it does not retrospectively classify boot71.
+Live AP rekey hardware acceptance remains pending. Canonical image packaging keeps the credential module and its
 EFI container private, omits their hashes/lengths from manifests, and confines
 credential-derived Cargo output to that private build directory.

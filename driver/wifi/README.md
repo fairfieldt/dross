@@ -14,7 +14,11 @@ exact8MiB SSH upload and download: both SHA256 values were
 with28.096 seconds combined transfer time. Evidence is in
 `results/deck-20261104/boot71/native-latest-log.txt` and
 `results/deck-20261104/boot72/{native-latest-log.txt,wifi-data-proof.json}`.
-The accepted binary is frozen as `station-2e4ddd83`.
+The accepted data binary is frozen as `station-2e4ddd83`. Boot76 also passed
+sole-endpoint EOF with `oeth-eof-40dcf036`: the live port reported factory MAC
+`90:e8:68:74:c4:8d`, delivered all8 queued frames (1141 bytes), detected peer
+closure, powered the MAC off and released PCI ownership. Evidence is
+`results/deck-20261104/boot76/native-latest-log.txt`.
 
 The Deck captured on 2026-11-04 has Wi-Fi at `03:00.0`, BAR2 `80400000` / 64 KiB.
 Do not hard-code this address: the binary finds the PCI vendor/device ID.
@@ -150,13 +154,15 @@ from other BSSIDs. New counters distinguish descriptor, header, peer, CCMP forma
 missing key, replay, CCMP integrity, LLC, plaintext, closed port and EAPOL drops;
 they retain no packet contents, keys or packet numbers. OETH reports frame/byte
 counts, backpressure drops and EOF separately. These counters are additional
-CPU-validated diagnostics, not retroactive classification of boot71 traffic.
+diagnostics, not retroactive classification of boot71 traffic. Boot76 classified
+all56 drops as peer/BSSID policy, with zero replay or integrity failures; all8
+queued Ethernet frames were delivered without backpressure.
 
 Closing the final OETH peer erases RSN key/timer state, pauses TX, blocks bus
 mastering before freeing DMA and powers the WLAN MAC off. Pairwise rekey pauses
 bounded Ethernet backlog and has a10-second deadline; group rekey and replay/
-key-reinstallation handling use the upstream state machine. Hardware EOF and
-an actual AP-initiated rekey remain separate acceptance checks. Ordinary init
+key-reinstallation handling use the upstream state machine. Hardware EOF passed
+boot76; an actual AP-initiated rekey remains untested. Ordinary init
 channel endpoints transfer ownership; `@+channel` retains a duplicate and can
 therefore delay EOF until that duplicate is closed.
 
