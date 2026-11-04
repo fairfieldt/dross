@@ -88,15 +88,31 @@ assets. Controls have concrete actions; the UI carries no infrastructure labels.
 ## Launching
 
 `launcher/` starts each program in its environment: native or Linux. A handle it was given as `grant/PROGRAM/NAME`
-reaches only that program, as `NAME`. A network service's connection serves one client, so a grant goes to the
-program's first start.
+reaches only that program, as `NAME`. Memory, such as a key, goes to every start; a channel serves one client, so it goes
+to the first.
+
+A `services` handle, a view of the service broker, gives the programs that need files or the network a fresh connection
+each time they start, so any number can run. In `init.conf`:
+
+```
+channel netadmin
+channel fsadmin
+channel services
+broker @netadmin=admin/net @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,net/connect:network
+native unix-netd ... @netadmin=services
+native fsd ... @fsadmin=services %files-root=/home
+native oscar-launcher ... @services=services
+```
+
+A view reaches only the names in its rules. netd registers `net/connect`, `net/listen`, `net/network` and `net/datagram`;
+fsd registers `files` and `files-read`, reaching `files-root`.
 
 webb3 takes `network` and `resolver` from netd, `key` (a memory object holding its device key), and a `webb3` value
 (HOST:PORT):
 
 ```
 channel webb3net
-native unix-netd ... @webb3net=native/connect/webb3
+native unix-netd ... @webb3net=native/connect
 native oscar-launcher ... @module/oscar-webb3=module/oscar-webb3 @webb3net=grant/oscar-webb3/network @module/webb3-key=grant/oscar-webb3/key %webb3=HOST:PORT
 ```
 
@@ -123,7 +139,7 @@ conversation. Arguments to either are an opening message, said first.
 
 The command's server comes from `--server HOST:PORT`, `OSCAR_CHAT_SERVER`, a `server HOST:PORT` line in
 `/etc/oscar-chat.conf`, else 127.0.0.1:8000. The window's comes from its `server` value, else 127.0.0.1:8000. It reaches
-the server through a `network` capability from netd (`native/connect/chat`), and a `resolver` capability
+the server through a `network` capability from netd (`native/connect`), and a `resolver` capability
 (`native/resolver`) if the server is named by a hostname.
 
 `http/` is the HTTP/1.1 client over any `Transport`, with TCP from `std::net` or Oscar's network service.
@@ -161,6 +177,7 @@ ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
+ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl

@@ -3,7 +3,8 @@
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `server` for the
 //! chat, `webb3` for the webb3 client, `start`, a command to start at once, `small`, for windows that fit
-//! the CPU window server's smaller budget, and `locale`.
+//! the CPU window server's smaller budget, and `locale`. `services`, a view of the service broker: every start of a
+//! program connects it afresh to the services its entry names, so any number can run.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -12,7 +13,14 @@ use dross_abi::rights;
 use dross_rt::{
     Error, Handle,
     bootstrap::{Bootstrap, Builder},
-    println, sys,
+    deadline::{Deadline, Duration},
+    println,
+    protocol::{
+        directory::{Client, ENDPOINT_RIGHTS},
+        schema::{PROTOCOL_FILES, PROTOCOL_NETWORK},
+    },
+    owned::OwnedHandle,
+    sys,
 };
 use oscar_desktop_native::windowd::{
     LAUNCHER_CONNECT, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
@@ -33,7 +41,11 @@ struct Entry {
     name: fn() -> oscar_intl::Msg,
     size: (u32, u32),
     environment: Environment,
+    /// What it reaches through the broker: bootstrap name, service, protocol.
+    services: &'static [(&'static str, &'static str, u32)],
 }
+const NETWORK: &[(&str, &str, u32)] = &[("network", "net/connect", PROTOCOL_NETWORK)];
+const FILES: &[(&str, &str, u32)] = &[("files", "files", PROTOCOL_FILES)];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Environment {
     Linux,
@@ -46,6 +58,7 @@ const ENTRIES: &[Entry] = &[
         name: m::terminal,
         size: (760, 500),
         environment: Environment::Linux,
+        services: &[],
     },
     Entry {
         command: "notepad",
@@ -53,6 +66,7 @@ const ENTRIES: &[Entry] = &[
         name: m::notepad,
         size: (560, 420),
         environment: Environment::Native,
+        services: FILES,
     },
     Entry {
         command: "oscar chat",
@@ -60,6 +74,7 @@ const ENTRIES: &[Entry] = &[
         name: m::chat,
         size: (520, 400),
         environment: Environment::Native,
+        services: NETWORK,
     },
     Entry {
         command: "doom",
@@ -67,6 +82,7 @@ const ENTRIES: &[Entry] = &[
         name: m::doom,
         size: (640, 400),
         environment: Environment::Linux,
+        services: &[],
     },
     Entry {
         command: "webb3",
@@ -74,14 +90,26 @@ const ENTRIES: &[Entry] = &[
         name: m::webb3,
         size: (800, 640),
         environment: Environment::Native,
+        services: NETWORK,
+    },
+    Entry {
+        command: "python",
+        module: "module/oscar-python",
+        name: m::python,
+        size: (640, 400),
+        environment: Environment::Native,
+        services: FILES,
     },
 ];
+/// Python has no window of its own: it's the console of a terminal started with it.
+const TERMINAL: &str = "module/oscar-terminal";
 
 struct Desktop<'a> {
     b: &'a Bootstrap,
-    /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. A network service's connections serve one
-    /// client, so a grant goes to the first start of its program.
+    /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. Memory, such as a key, goes to every start.
+    /// A channel serves one client, so it goes to the first; `services` is what gives every start its own.
     grants: Vec<(String, Handle)>,
+    services: Option<Client>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
     tags: Vec<String>,
@@ -95,6 +123,20 @@ impl Desktop<'_> {
             system.register(font);
         }
         system
+    }
+
+    /// A new connection for this start of the program, for each service its entry names.
+    fn connect(&mut self, entry: &Entry, mut boot: Builder) -> Result<Builder, Error> {
+        let Some(broker) = &mut self.services else { return Ok(boot) };
+        for (name, service, protocol) in entry.services {
+            let until = Deadline::from_now(Duration::from_secs(35));
+            let connection = broker.connect(service, *protocol, ENDPOINT_RIGHTS, until).map_err(|error| {
+                println!("launcher: {service}: {error:?}");
+                Error::NoResources
+            })?;
+            boot = boot.handle(name, connection.endpoint.into_raw());
+        }
+        Ok(boot)
     }
 
     fn start(&mut self, entry: &Entry) -> Result<(), Error> {
@@ -130,12 +172,34 @@ impl Desktop<'_> {
             }
         }
         let granted = format!("grant/{}/", entry.module.trim_start_matches("module/"));
-        for (name, handle) in self.grants.extract_if(.., |(name, _)| name.starts_with(&granted)) {
-            boot = boot.handle(&name[granted.len()..], handle);
+        let mut used = Vec::new();
+        for (at, (name, handle)) in self.grants.iter().enumerate() {
+            if let Some(name) = name.strip_prefix(&granted) {
+                if sys::mem_size(*handle).is_ok() {
+                    boot = boot.handle(name, sys::dup(*handle, rights::READ | rights::MAP | rights::TRANSFER)?);
+                } else {
+                    boot = boot.handle(name, *handle);
+                    used.push(at);
+                }
+            }
+        }
+        for at in used.into_iter().rev() {
+            self.grants.remove(at);
         }
         let image = self.b.handle(entry.module).ok_or(Error::InvalidArgs)?;
-        let boot = boot.send()?;
         let program = entry.module.trim_start_matches("module/");
+        // The window goes to the terminal, and the program gets the other end of the terminal's stream.
+        if entry.command == "python" {
+            let terminal = self.b.handle(TERMINAL).ok_or(Error::InvalidArgs)?;
+            let (stream, console) = sys::channel_create()?;
+            let window = boot.handle("terminal", stream).send()?;
+            self.running.push(sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX)?);
+            let python = self.connect(entry, Builder::default().handle("console", console))?.send()?;
+            self.running.push(sys::spawn(image, program, Some(python), u64::MAX)?);
+            println!("launcher: started {program}");
+            return Ok(());
+        }
+        let boot = self.connect(entry, boot)?.send()?;
         if entry.environment == Environment::Native {
             let process = sys::spawn(image, program, Some(boot), u64::MAX)?;
             self.running.push(process);
@@ -240,6 +304,7 @@ fn main(bootstrap: Handle) -> i32 {
     let available: Vec<&'static Entry> = ENTRIES
         .iter()
         .filter(|e| b.handle(e.module).is_some())
+        .filter(|e| e.command != "python" || b.handle(TERMINAL).is_some())
         .collect();
     let tags = preferences(&b);
     let grants = b
@@ -251,6 +316,8 @@ fn main(bootstrap: Handle) -> i32 {
     let mut desktop = Desktop {
         b: &b,
         grants,
+        // SAFETY: the bootstrap's handle, which only this uses.
+        services: b.handle("services").map(|h| Client::new(unsafe { OwnedHandle::from_raw(h) })),
         windowd,
         font_bytes,
         tags,

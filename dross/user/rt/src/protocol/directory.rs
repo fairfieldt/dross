@@ -391,7 +391,8 @@ struct Setup {
     offer: Option<Message>,
     deadline: Deadline,
 }
-/// Single-threaded bounded broker. Pending handoffs expire after two seconds;
+/// Single-threaded bounded broker. Pending handoffs expire after two seconds, or
+/// the bootstrap's `handoff-ms` (u32) for a provider that can be busy for longer;
 /// an unresponsive provider control connection is retired before its IDs can be
 /// forgotten. Delivered service endpoints have no broker-held copies.
 pub struct Server {
@@ -400,6 +401,7 @@ pub struct Server {
     pending: Vec<Setup>,
     next: u64,
     notification: OwnedHandle,
+    handoff: Duration,
 }
 impl Server {
     pub fn new() -> Result<Self, Error> {
@@ -410,6 +412,7 @@ impl Server {
             pending: Vec::new(),
             next: 1,
             notification,
+            handoff: Duration::from_secs(2),
         })
     }
     fn id(&mut self) -> Result<u64, ProtocolError> {
@@ -497,6 +500,12 @@ impl Server {
     /// LABEL cap (ODIR). No global namespace or registration handle is inherited.
     pub fn from_bootstrap(mut b: BootstrapV2) -> Result<Self, ProtocolError> {
         let mut s = Self::new().map_err(allocation)?;
+        if let Some(v) = b.value("handoff-ms") {
+            if v.len() != 4 {
+                return Err(ProtocolError::Malformed);
+            }
+            s.handoff = Duration::from_millis(get32(v, 0) as u64);
+        }
         while let Some((name, cap)) = b.take_next() {
             if let Some(n) = name.strip_prefix("provider/") {
                 if cap.protocol != PROTOCOL_PROVIDER {
@@ -790,7 +799,7 @@ impl Server {
                         request: h,
                         client: Some(client),
                         offer: Some(offer),
-                        deadline: Deadline::from_now(Duration::from_secs(2)),
+                        deadline: Deadline::from_now(self.handoff),
                     })
                 })();
                 match result {
