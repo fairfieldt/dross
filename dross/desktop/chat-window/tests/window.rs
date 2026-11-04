@@ -318,3 +318,21 @@ fn oscar_ui_hash(width: u32, height: u32, pixels: &[u32]) -> String {
         oscar_chat_window::hash(width, height, pixels)
     )
 }
+
+#[test]
+fn waiting_for_the_server_keeps_one_empty_reply_and_says_so() {
+    let (mut ui, mut w) = opened();
+    w.say(&mut ui, "hello");
+    w.take_requests();
+    w.reply_start(&mut ui);
+    w.waiting(&mut ui);
+    w.reply_start(&mut ui);
+    w.waiting(&mut ui);
+    settle(&mut ui, &mut w);
+    assert!(ui.find(Role::Label, "Waiting for the server…").is_some());
+    assert_eq!(ui.describe().iter().filter(|i| i.role == Role::Label && i.name == "Oscar").count(), 1);
+    w.reply_text(&mut ui, "Scram!");
+    w.reply_done(&mut ui);
+    assert!(ui.find(Role::Label, "Scram!").is_some());
+    assert!(ui.find(Role::Label, "Waiting for the server…").is_none());
+}

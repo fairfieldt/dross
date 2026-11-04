@@ -158,7 +158,11 @@ impl TextArea {
     }
     /// Copies the selection and removes it. Call through `Ui::update`.
     pub fn cut(&mut self, cx: &mut Cx) {
-        if self.editor.as_ref().is_some_and(|e| !e.selection().is_empty()) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| !e.selection().is_empty())
+        {
             self.copy(cx);
             self.remember(Run::None);
             self.apply(cx, EditOp::Delete, true);
@@ -242,7 +246,9 @@ impl TextArea {
         if content <= view || view == 0 {
             return (0, view);
         }
-        let height = ((view as u64 * view as u64 / content as u64) as u32).max(MIN_THUMB).min(view);
+        let height = ((view as u64 * view as u64 / content as u64) as u32)
+            .max(MIN_THUMB)
+            .min(view);
         let travel = (view - height) as u64;
         let top = (self.scroll_y.max(0) as u64 / scale as u64) * travel / (content - view) as u64;
         (top as i32, height)
@@ -257,13 +263,22 @@ impl TextArea {
         if !self.fill {
             return false;
         }
-        let start = if self.rtl { 0 } else { cx.size().width.saturating_sub(self.bar_width) as i32 };
+        let start = if self.rtl {
+            0
+        } else {
+            cx.size().width.saturating_sub(self.bar_width) as i32
+        };
         x >= start && x < start + self.bar_width as i32
     }
 
     /// Where the text starts across the control, in logical pixels.
     fn text_left(&self) -> i32 {
-        PAD as i32 + if self.fill && self.rtl { self.bar_width as i32 } else { 0 }
+        PAD as i32
+            + if self.fill && self.rtl {
+                self.bar_width as i32
+            } else {
+                0
+            }
     }
 
     fn ensure_editor(&mut self, cx: &mut Cx) {
@@ -375,9 +390,16 @@ impl TextArea {
 
     fn page(&mut self, cx: &mut Cx, down: bool, extend: bool) {
         let view = cx.to_physical(cx.size().height.saturating_sub(PAD * 2));
-        let lines = (view / self.line_height.max(1)).max(1).saturating_sub(1).max(1);
+        let lines = (view / self.line_height.max(1))
+            .max(1)
+            .saturating_sub(1)
+            .max(1);
         for _ in 0..lines {
-            let op = if down { EditOp::Down { extend } } else { EditOp::Up { extend } };
+            let op = if down {
+                EditOp::Down { extend }
+            } else {
+                EditOp::Up { extend }
+            };
             if let Some(editor) = &mut self.editor {
                 editor.apply(&mut cx.shared.text, op);
             }
@@ -511,7 +533,9 @@ impl Widget for TextArea {
         self.rtl = cx.direction() == crate::Dir::Rtl;
         self.bar_width = if self.fill { cx.theme().scrollbar } else { 0 };
         let edge = PAD * 2;
-        let inner = proposal.width.map(|w| w.saturating_sub(edge + self.bar_width));
+        let inner = proposal
+            .width
+            .map(|w| w.saturating_sub(edge + self.bar_width));
         let wrap = if self.multi_line {
             inner.map(|w| cx.to_physical(w))
         } else {
@@ -592,10 +616,18 @@ impl Widget for TextArea {
         }
         if self.fill {
             let (face, shadow) = (cx.theme().face, cx.theme().shadow);
-            let start = if self.rtl { 0 } else { w.saturating_sub(self.bar_width) as i32 };
+            let start = if self.rtl {
+                0
+            } else {
+                w.saturating_sub(self.bar_width) as i32
+            };
             cx.bevel(Rect::new(start, 0, self.bar_width, h), shadow, true);
             let (top, height) = self.thumb(cx.scale(), h);
-            cx.bevel(Rect::new(start + 2, top, self.bar_width.saturating_sub(4), height), face, false);
+            cx.bevel(
+                Rect::new(start + 2, top, self.bar_width.saturating_sub(4), height),
+                face,
+                false,
+            );
         }
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {

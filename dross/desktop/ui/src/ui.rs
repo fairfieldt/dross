@@ -650,7 +650,10 @@ impl<B: Backend> Ui<B> {
             return;
         }
         let wants_tab = self.shared.focus.is_some_and(|focus| {
-            self.tree.nodes[focus as usize].widget.as_ref().is_some_and(|w| w.wants_tab())
+            self.tree.nodes[focus as usize]
+                .widget
+                .as_ref()
+                .is_some_and(|w| w.wants_tab())
         });
         if key == Key::Tab && !wants_tab {
             self.move_focus(mods.has(Mods::SHIFT));

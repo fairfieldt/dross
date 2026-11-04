@@ -51,6 +51,13 @@ fn main(bootstrap: Handle) -> i32 {
         )
         .expect("spawn windowd")
     };
+    // With no program of its own, the session serves its `client/NAME` connections until it's told to end.
+    if b.value("app") == Some("none") {
+        let _ = sys::close(client);
+        let code = sys::process_wait(windowd, FOREVER).unwrap_or(1);
+        let _ = sys::close(control);
+        return code as i32;
+    }
     let doom = b.value("app") == Some("doom");
     let vulkan = b.value("app") == Some("vulkan");
     let external = b.value("app") == Some("terminal");

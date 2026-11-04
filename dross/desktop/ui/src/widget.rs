@@ -320,7 +320,12 @@ impl Cx<'_> {
     /// on Escape, or when it asks to.
     pub fn open_popup(&mut self, widget: impl Widget, anchor: Rect) {
         let (x, y) = self.tree.origin(self.node);
-        let anchor = Rect::new(x.saturating_add(anchor.x), y.saturating_add(anchor.y), anchor.w, anchor.h);
+        let anchor = Rect::new(
+            x.saturating_add(anchor.x),
+            y.saturating_add(anchor.y),
+            anchor.w,
+            anchor.h,
+        );
         self.shared.open_overlay = Some((alloc::boxed::Box::new(widget), anchor));
     }
     pub fn close_popup(&mut self) {

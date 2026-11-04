@@ -2,6 +2,7 @@ title = {{Oscar}}
 you = {{You}}
 oscar = {{Oscar}}
 typing = {{Oscar is typing…}}
+waiting = {{Waiting for the server…}}
 clear = {{Clear}}
 send = {{Send}}
 message = {{Message}}

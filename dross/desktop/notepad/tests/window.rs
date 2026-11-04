@@ -7,11 +7,21 @@ use std::{fs, path::Path};
 fn text() -> TextSystem {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut system = TextSystem::new(1 << 20);
-    system.register(Box::leak(fs::read(dir.join("fonts/NotoSans-Regular.ttf")).unwrap().into_boxed_slice()));
+    system.register(Box::leak(
+        fs::read(dir.join("fonts/NotoSans-Regular.ttf"))
+            .unwrap()
+            .into_boxed_slice(),
+    ));
     system
 }
 fn opened() -> (Ui<Headless>, Notepad) {
-    let options = UiOptions { width: 640, height: 480, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions {
+        width: 640,
+        height: 480,
+        scale: 1,
+        text: text(),
+        intl: Intl::new(&["en"]),
+    };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let app = Notepad::build(&mut ui);
     ui.frame().unwrap();
@@ -30,11 +40,17 @@ fn settle(ui: &mut Ui<Headless>, app: &mut Notepad) {
 }
 fn typed(ui: &mut Ui<Headless>, text: &str) {
     for c in text.chars() {
-        ui.input(Input::Key { key: Key::Character(c), mods: Mods::default() });
+        ui.input(Input::Key {
+            key: Key::Character(c),
+            mods: Mods::default(),
+        });
     }
 }
 fn ctrl(ui: &mut Ui<Headless>, c: char) {
-    ui.input(Input::Key { key: Key::Character(c), mods: Mods(Mods::CTRL) });
+    ui.input(Input::Key {
+        key: Key::Character(c),
+        mods: Mods(Mods::CTRL),
+    });
 }
 fn document(ui: &mut Ui<Headless>) -> String {
     ui.find(Role::TextField, "Document").unwrap().value
@@ -43,7 +59,11 @@ fn visible(ui: &mut Ui<Headless>, role: Role, name: &str) -> bool {
     ui.find(role, name).is_some_and(|i| i.rect.w != 0)
 }
 fn title(ui: &Ui<Headless>, app: &Notepad) -> String {
-    ui.intl().format(&app.title()).chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect()
+    ui.intl()
+        .format(&app.title())
+        .chars()
+        .filter(|c| !matches!(c, '\u{2068}' | '\u{2069}'))
+        .collect()
 }
 
 #[test]
@@ -74,11 +94,20 @@ fn saving_a_new_document_asks_for_a_path() {
     settle(&mut ui, &mut app);
     assert!(app.take_requests().is_empty());
     assert!(visible(&mut ui, Role::TextField, "File path"));
-    assert_eq!(ui.find(Role::TextField, "File path").unwrap().value, "/tmp/");
+    assert_eq!(
+        ui.find(Role::TextField, "File path").unwrap().value,
+        "/tmp/"
+    );
     typed(&mut ui, "note.txt");
-    ui.input(Input::Key { key: Key::Enter, mods: Mods::default() });
+    ui.input(Input::Key {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
     settle(&mut ui, &mut app);
-    assert_eq!(app.take_requests(), [Request::Save("/tmp/note.txt".into(), "words".into())]);
+    assert_eq!(
+        app.take_requests(),
+        [Request::Save("/tmp/note.txt".into(), "words".into())]
+    );
     app.saved(&mut ui, "/tmp/note.txt", "words");
     settle(&mut ui, &mut app);
     assert!(!app.is_changed());
@@ -88,7 +117,10 @@ fn saving_a_new_document_asks_for_a_path() {
     typed(&mut ui, "!");
     ctrl(&mut ui, 's');
     settle(&mut ui, &mut app);
-    assert_eq!(app.take_requests(), [Request::Save("/tmp/note.txt".into(), "words!".into())]);
+    assert_eq!(
+        app.take_requests(),
+        [Request::Save("/tmp/note.txt".into(), "words!".into())]
+    );
 }
 
 #[test]
@@ -119,10 +151,20 @@ fn failures_say_what_happened_and_keep_the_document() {
     settle(&mut ui, &mut app);
     app.open_failed(&mut ui, "/x", &Failure::NotText);
     ui.frame().unwrap();
-    assert!(ui.find(Role::Label, "Can't open /x: not a text file").is_some());
-    app.save_failed(&mut ui, "/y", &Failure::Other("read-only file system".into()));
+    assert!(
+        ui.find(Role::Label, "Can't open /x: not a text file")
+            .is_some()
+    );
+    app.save_failed(
+        &mut ui,
+        "/y",
+        &Failure::Other("read-only file system".into()),
+    );
     ui.frame().unwrap();
-    assert!(ui.find(Role::Label, "Can't save /y: read-only file system").is_some());
+    assert!(
+        ui.find(Role::Label, "Can't save /y: read-only file system")
+            .is_some()
+    );
     assert_eq!(document(&mut ui), "keep me");
     assert!(app.is_changed());
 }
@@ -136,7 +178,11 @@ fn unsaved_changes_are_guarded() {
     assert_eq!(document(&mut ui), "precious", "not yet");
     assert!(visible(&mut ui, Role::Label, "Discard unsaved changes?"));
     // Cancel keeps it and returns to the document.
-    let cancel = ui.describe().into_iter().rfind(|i| i.role == Role::Button && i.name == "Cancel" && i.rect.w != 0).unwrap();
+    let cancel = ui
+        .describe()
+        .into_iter()
+        .rfind(|i| i.role == Role::Button && i.name == "Cancel" && i.rect.w != 0)
+        .unwrap();
     ui.invoke(cancel.id, oscar_ui::Action::Activate);
     settle(&mut ui, &mut app);
     assert_eq!(document(&mut ui), "precious");
@@ -158,7 +204,9 @@ fn closing_with_unsaved_changes_asks_and_without_them_closes() {
     let (mut ui, mut app) = opened();
     typed(&mut ui, "x");
     settle(&mut ui, &mut app);
-    ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::CloseRequested);
     settle(&mut ui, &mut app);
     assert!(!app.closed);
     let discard = ui.find(Role::Button, "Discard").unwrap().id;
@@ -166,7 +214,9 @@ fn closing_with_unsaved_changes_asks_and_without_them_closes() {
     settle(&mut ui, &mut app);
     assert!(app.closed);
     let (mut ui, mut app) = opened();
-    ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::CloseRequested);
     settle(&mut ui, &mut app);
     assert!(app.closed);
 }
@@ -174,7 +224,12 @@ fn closing_with_unsaved_changes_asks_and_without_them_closes() {
 #[test]
 fn menu_items_work_like_their_shortcuts() {
     let (mut ui, mut app) = opened();
-    let rect = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    let rect = ui
+        .describe()
+        .into_iter()
+        .find(|i| i.role == Role::Menu)
+        .unwrap()
+        .rect;
     let y = rect.y + 8;
     // Edit is the second title; open it, then Select All at the bottom and Cut.
     let click = |ui: &mut Ui<Headless>, x: i32, y: i32| {
@@ -186,9 +241,17 @@ fn menu_items_work_like_their_shortcuts() {
     settle(&mut ui, &mut app);
     click(&mut ui, 50, y);
     ui.frame().unwrap();
-    let popup = ui.describe().into_iter().find(|i| i.role == Role::MenuItem).expect("Edit menu");
+    let popup = ui
+        .describe()
+        .into_iter()
+        .find(|i| i.role == Role::MenuItem)
+        .expect("Edit menu");
     assert!(popup.name.contains("Select All"), "{}", popup.name);
-    click(&mut ui, popup.rect.x + 8, popup.rect.y + popup.rect.h as i32 - 8);
+    click(
+        &mut ui,
+        popup.rect.x + 8,
+        popup.rect.y + popup.rect.h as i32 - 8,
+    );
     settle(&mut ui, &mut app);
     ctrl(&mut ui, 'x');
     settle(&mut ui, &mut app);

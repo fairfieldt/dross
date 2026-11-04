@@ -125,8 +125,12 @@ impl Widget for TerminalView {
         let probe = cx.layout_text("M", &style, None);
         self.cell = (probe.width().max(1), probe.height().max(1));
         Size {
-            width: proposal.width.unwrap_or(cx.to_logical(self.cell.0 * 80) + PAD * 2),
-            height: proposal.height.unwrap_or(cx.to_logical(self.cell.1 * 24) + PAD * 2),
+            width: proposal
+                .width
+                .unwrap_or(cx.to_logical(self.cell.0 * 80) + PAD * 2),
+            height: proposal
+                .height
+                .unwrap_or(cx.to_logical(self.cell.1 * 24) + PAD * 2),
         }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
@@ -196,15 +200,31 @@ impl Widget for TerminalView {
                 let at = row * cols + column;
                 if let Some(layout) = cells.get(at).and_then(|c| self.glyphs.get(&c.ch)) {
                     let x = left + (column as u32 * cell_w / scale) as i32;
-                    cx.text(layout, x, top + (row as u32 * cell_h / scale) as i32, CURSOR_INK);
+                    cx.text(
+                        layout,
+                        x,
+                        top + (row as u32 * cell_h / scale) as i32,
+                        CURSOR_INK,
+                    );
                 }
             } else {
                 // An outline when another window or tab bar has the keyboard.
                 let edges = [
-                    oscar_text::Bounds { height: 1, ..bounds },
-                    oscar_text::Bounds { y: bounds.y + cell_h as i32 - 1, height: 1, ..bounds },
+                    oscar_text::Bounds {
+                        height: 1,
+                        ..bounds
+                    },
+                    oscar_text::Bounds {
+                        y: bounds.y + cell_h as i32 - 1,
+                        height: 1,
+                        ..bounds
+                    },
                     oscar_text::Bounds { width: 1, ..bounds },
-                    oscar_text::Bounds { x: bounds.x + cell_w as i32 - 1, width: 1, ..bounds },
+                    oscar_text::Bounds {
+                        x: bounds.x + cell_w as i32 - 1,
+                        width: 1,
+                        ..bounds
+                    },
                 ];
                 for edge in edges {
                     cx.fill_physical(left, top, edge, CURSOR);
@@ -218,12 +238,24 @@ impl Widget for TerminalView {
                 self.send(cx, text.as_bytes());
                 Handled::Yes
             }
-            InputEvent::Key { key: Key::PageUp, mods } if mods.has(Mods::SHIFT) => self.scroll(cx, SCROLL_LINES),
-            InputEvent::Key { key: Key::PageDown, mods } if mods.has(Mods::SHIFT) => self.scroll(cx, -SCROLL_LINES),
+            InputEvent::Key {
+                key: Key::PageUp,
+                mods,
+            } if mods.has(Mods::SHIFT) => self.scroll(cx, SCROLL_LINES),
+            InputEvent::Key {
+                key: Key::PageDown,
+                mods,
+            } if mods.has(Mods::SHIFT) => self.scroll(cx, -SCROLL_LINES),
             // Ctrl+Shift belongs to the window, for its tabs.
-            InputEvent::Key { key: Key::Character(_), mods } if mods.has(Mods::CTRL) && mods.has(Mods::SHIFT) => Handled::No,
+            InputEvent::Key {
+                key: Key::Character(_),
+                mods,
+            } if mods.has(Mods::CTRL) && mods.has(Mods::SHIFT) => Handled::No,
             // Ctrl+Page Up and Down move between tabs.
-            InputEvent::Key { key: Key::PageUp | Key::PageDown, mods } if mods.has(Mods::CTRL) => Handled::No,
+            InputEvent::Key {
+                key: Key::PageUp | Key::PageDown,
+                mods,
+            } if mods.has(Mods::CTRL) => Handled::No,
             InputEvent::Key { key, mods } => {
                 let bytes = encode_key(key, mods);
                 self.send(cx, &bytes);
@@ -252,7 +284,11 @@ impl Widget for TerminalView {
                 value.push('\n');
             }
         }
-        Semantics { role: Role::Terminal, name: String::new(), value: String::from(value.trim_end()) }
+        Semantics {
+            role: Role::Terminal,
+            name: String::new(),
+            value: String::from(value.trim_end()),
+        }
     }
 }
 
@@ -292,7 +328,14 @@ impl Tabs {
         let bar = ui.add(root, TabBar::new().with_new_button(m::new_tab()));
         let stack = ui.add(root, Stack::new());
         ui.set_flex(stack, 1);
-        let mut tabs = Self { bar, stack, pages: Vec::new(), next: 1, requests: Vec::new(), closed: false };
+        let mut tabs = Self {
+            bar,
+            stack,
+            pages: Vec::new(),
+            next: 1,
+            requests: Vec::new(),
+            closed: false,
+        };
         tabs.add_tab(ui);
         tabs
     }
@@ -307,7 +350,10 @@ impl Tabs {
         self.next += 1;
         let view = ui.add(self.stack, TerminalView::new());
         let label = ui.intl().format(&m::shell(id as i64));
-        let label: String = label.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect();
+        let label: String = label
+            .chars()
+            .filter(|c| !matches!(c, '\u{2068}' | '\u{2069}'))
+            .collect();
         let index = ui.update(self.bar, |bar, _| bar.push(&label)).unwrap_or(0);
         self.pages.push(Page { id, view });
         self.requests.push(Request::Spawn(id));
@@ -346,7 +392,11 @@ impl Tabs {
             Event::TabClosed(id, index) if id == self.bar => self.close_tab(ui, index),
             Event::TabSelected(id, index) if id == self.bar => self.show(ui, index),
             Event::Changed(id) => {
-                let page = self.pages.iter().find(|p| id == p.view).map(|p| (p.id, p.view));
+                let page = self
+                    .pages
+                    .iter()
+                    .find(|p| id == p.view)
+                    .map(|p| (p.id, p.view));
                 if let Some((number, view)) = page {
                     let bytes = ui.update(view, |v, _| v.take_output()).unwrap_or_default();
                     if !bytes.is_empty() {
@@ -354,28 +404,37 @@ impl Tabs {
                     }
                 }
             }
-            Event::UnhandledKey { key: Key::Character(c), mods }
-                if mods.has(Mods::CTRL) && mods.has(Mods::SHIFT) =>
-            {
-                match c.to_ascii_lowercase() {
-                    't' => self.add_tab(ui),
-                    'w' => {
-                        let index = self.showing(ui);
-                        self.close_tab(ui, index);
-                    }
-                    _ => {}
+            Event::UnhandledKey {
+                key: Key::Character(c),
+                mods,
+            } if mods.has(Mods::CTRL) && mods.has(Mods::SHIFT) => match c.to_ascii_lowercase() {
+                't' => self.add_tab(ui),
+                'w' => {
+                    let index = self.showing(ui);
+                    self.close_tab(ui, index);
                 }
-            }
-            Event::UnhandledKey { key: key @ (Key::PageUp | Key::PageDown), mods } if mods.has(Mods::CTRL) => {
+                _ => {}
+            },
+            Event::UnhandledKey {
+                key: key @ (Key::PageUp | Key::PageDown),
+                mods,
+            } if mods.has(Mods::CTRL) => {
                 let count = self.pages.len();
                 if count > 1 {
                     let at = self.showing(ui);
-                    let next = if key == Key::PageDown { (at + 1) % count } else { (at + count - 1) % count };
+                    let next = if key == Key::PageDown {
+                        (at + 1) % count
+                    } else {
+                        (at + count - 1) % count
+                    };
                     self.show(ui, next);
                 }
             }
             // Typing on the tab bar goes to the shell.
-            Event::UnhandledKey { key: key @ Key::Character(_), mods } => {
+            Event::UnhandledKey {
+                key: key @ Key::Character(_),
+                mods,
+            } => {
                 let at = self.showing(ui);
                 if let Some(view) = self.pages.get(at).map(|p| p.view) {
                     ui.focus(view);
@@ -413,6 +472,9 @@ impl Tabs {
     }
     /// The terminal size a window this big gets, for starting shells before the first layout.
     pub fn estimate_grid(width: u32, height: u32) -> (usize, usize) {
-        ((width.saturating_sub(4) / 8) as usize, (height.saturating_sub(28) / 18) as usize)
+        (
+            (width.saturating_sub(4) / 8) as usize,
+            (height.saturating_sub(28) / 18) as usize,
+        )
     }
 }

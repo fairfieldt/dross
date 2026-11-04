@@ -51,7 +51,11 @@ impl TabBar {
     /// Adds a tab at the end. Call through `Ui::update`. Tab labels are content, such as a
     /// file or program name. Returns its position.
     pub fn push(&mut self, label: &str) -> usize {
-        self.tabs.push(Tab { label: String::from(clean::display(label)), layout: None, width: 0 });
+        self.tabs.push(Tab {
+            label: String::from(clean::display(label)),
+            layout: None,
+            width: 0,
+        });
         self.tabs.len() - 1
     }
     pub fn remove(&mut self, index: usize) {
@@ -86,7 +90,11 @@ impl TabBar {
     }
     fn close_box(&self, slot: Rect) -> Rect {
         let y = slot.y + (slot.h as i32 - CLOSE as i32) / 2;
-        let x = if self.rtl { slot.x + 3 } else { slot.x + slot.w as i32 - CLOSE as i32 - 3 };
+        let x = if self.rtl {
+            slot.x + 3
+        } else {
+            slot.x + slot.w as i32 - CLOSE as i32 - 3
+        };
         Rect::new(x, y, CLOSE, CLOSE)
     }
     fn lay_out(&mut self, cx: &mut Cx, width: u32) {
@@ -108,7 +116,10 @@ impl TabBar {
         let limit = cx.to_physical(label_room);
         for tab in &mut self.tabs {
             if tab.layout.is_none() || tab.width != share {
-                let (layout, _) = cx.shared.text.layout_truncated(&tab.label, &style, limit, Truncate::End);
+                let (layout, _) =
+                    cx.shared
+                        .text
+                        .layout_truncated(&tab.label, &style, limit, Truncate::End);
                 tab.layout = Some(layout);
                 tab.width = share;
             }
@@ -116,13 +127,26 @@ impl TabBar {
         self.slots.clear();
         let mut x = 0i32;
         for _ in &self.tabs {
-            let at = if self.rtl { width as i32 - x - share as i32 } else { x };
+            let at = if self.rtl {
+                width as i32 - x - share as i32
+            } else {
+                x
+            };
             self.slots.push(Rect::new(at, 0, share, self.height));
             x += share as i32;
         }
-        let new_x = if self.rtl { width as i32 - x - NEW as i32 } else { x };
+        let new_x = if self.rtl {
+            width as i32 - x - NEW as i32
+        } else {
+            x
+        };
         self.new_slot = if self.new_label.is_some() {
-            Rect::new(new_x + if self.rtl { -2 } else { 2 }, 2, NEW, self.height.saturating_sub(4))
+            Rect::new(
+                new_x + if self.rtl { -2 } else { 2 },
+                2,
+                NEW,
+                self.height.saturating_sub(4),
+            )
         } else {
             Rect::default()
         };
@@ -137,14 +161,24 @@ impl Widget for TabBar {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let line = cx.theme().text_size + 11;
         self.height = line;
-        let width = proposal.width.unwrap_or(MAX_TAB * self.tabs.len().max(1) as u32);
-        Size { width, height: line }
+        let width = proposal
+            .width
+            .unwrap_or(MAX_TAB * self.tabs.len().max(1) as u32);
+        Size {
+            width,
+            height: line,
+        }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
         self.lay_out(cx, size.width);
     }
     fn paint(&self, cx: &mut PaintCx) {
-        let (shadow, face, panel, ink) = (cx.theme().shadow, cx.theme().face, cx.theme().panel, cx.ink());
+        let (shadow, face, panel, ink) = (
+            cx.theme().shadow,
+            cx.theme().face,
+            cx.theme().panel,
+            cx.ink(),
+        );
         let (w, h) = (cx.width(), cx.height());
         cx.fill(Rect::new(0, h as i32 - 1, w, 1), shadow);
         let scale = cx.scale() as i32;
@@ -153,11 +187,18 @@ impl Widget for TabBar {
             cx.bevel(*slot, if active { face } else { panel }, false);
             if active {
                 // Joins the page below.
-                cx.fill(Rect::new(slot.x + 1, h as i32 - 1, slot.w.saturating_sub(2), 1), face);
+                cx.fill(
+                    Rect::new(slot.x + 1, h as i32 - 1, slot.w.saturating_sub(2), 1),
+                    face,
+                );
             }
             if let Some(layout) = &tab.layout {
                 let text_w = layout.width() as i32 / scale;
-                let x = if self.rtl { slot.x + slot.w as i32 - PAD as i32 - text_w } else { slot.x + PAD as i32 };
+                let x = if self.rtl {
+                    slot.x + slot.w as i32 - PAD as i32 - text_w
+                } else {
+                    slot.x + PAD as i32
+                };
                 let y = (h as i32 - layout.height() as i32 / scale) / 2;
                 cx.text(layout, x, y, ink);
             }
@@ -166,20 +207,31 @@ impl Widget for TabBar {
                 // A cross, drawn so it needs no font.
                 for step in 3..close.w as i32 - 3 {
                     cx.fill(Rect::new(close.x + step, close.y + step, 1, 1), ink);
-                    cx.fill(Rect::new(close.x + close.w as i32 - 1 - step, close.y + step, 1, 1), ink);
+                    cx.fill(
+                        Rect::new(close.x + close.w as i32 - 1 - step, close.y + step, 1, 1),
+                        ink,
+                    );
                 }
             }
         }
         if self.new_slot.w != 0 {
             cx.bevel(self.new_slot, face, false);
-            let (cx0, cy0) = (self.new_slot.x + self.new_slot.w as i32 / 2, self.new_slot.y + self.new_slot.h as i32 / 2);
+            let (cx0, cy0) = (
+                self.new_slot.x + self.new_slot.w as i32 / 2,
+                self.new_slot.y + self.new_slot.h as i32 / 2,
+            );
             cx.fill(Rect::new(cx0 - 4, cy0, 9, 1), ink);
             cx.fill(Rect::new(cx0, cy0 - 4, 1, 9), ink);
         }
         if cx.focused()
             && let Some(slot) = self.slots.get(self.active)
         {
-            cx.focus_ring(Rect::new(slot.x + 3, slot.y + 3, slot.w.saturating_sub(6), slot.h.saturating_sub(6)));
+            cx.focus_ring(Rect::new(
+                slot.x + 3,
+                slot.y + 3,
+                slot.w.saturating_sub(6),
+                slot.h.saturating_sub(6),
+            ));
         }
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
@@ -213,7 +265,11 @@ impl Widget for TabBar {
                     (Key::Left, false) | (Key::Right, true) => false,
                     _ => return Handled::No,
                 };
-                self.active = if forward { (self.active + 1) % count } else { (self.active + count - 1) % count };
+                self.active = if forward {
+                    (self.active + 1) % count
+                } else {
+                    (self.active + count - 1) % count
+                };
                 cx.emit(Event::TabSelected(id, self.active));
                 cx.repaint();
                 Handled::Yes
@@ -231,7 +287,11 @@ impl Widget for TabBar {
     fn semantics(&self) -> Semantics {
         Semantics {
             role: Role::Tab,
-            name: self.tabs.get(self.active).map(|t| t.label.clone()).unwrap_or_default(),
+            name: self
+                .tabs
+                .get(self.active)
+                .map(|t| t.label.clone())
+                .unwrap_or_default(),
             value: alloc::format!("{}/{}", self.active + 1, self.tabs.len()),
         }
     }

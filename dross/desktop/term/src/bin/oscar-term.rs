@@ -1,6 +1,7 @@
-//! oscar-term: a terminal with tabs. A Linux program on dross: one PTY and shell per tab, each with a
-//! thread reading it and waking the window's loop. Bootstrap: `window`, fonts as `file/NAME`, values
-//! `width`, `height`, `locale`, `shell` (default /bin/sh).
+//! oscar-term: a terminal with tabs. A Linux program on dross: one PTY and shell per tab. It stays
+//! single-threaded, reading the PTYs from its loop without blocking, because dross's fork refuses a
+//! process with several threads and each new tab forks. Bootstrap: `window`, fonts as `file/NAME`,
+//! values `width`, `height`, `locale`, `shell` (default /bin/sh).
 use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_intl::Intl;
 use oscar_term::{Request, Tabs, m};
@@ -8,29 +9,41 @@ use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
-use std::{collections::BTreeMap, ffi::CString, io::{Read, Write}, os::fd::FromRawFd, sync::mpsc};
+use std::{
+    collections::BTreeMap,
+    ffi::CString,
+    io::{ErrorKind, Read, Write},
+    os::fd::FromRawFd,
+};
 
 const WIDTH: u32 = 760;
 const HEIGHT: u32 = 500;
 
-enum News {
-    Output(u32, Vec<u8>),
-    Ended(u32),
-}
+// How long the loop waits between looks at the PTYs, in nanoseconds: soon after something happened, or at rest.
+const BUSY_TICK: u64 = 4_000_000;
+const IDLE_TICK: u64 = 30_000_000;
+const BUSY_FOR: u64 = 1_000_000_000;
+// Reads per shell per look, so a flood can't keep the window from answering.
+const READS: usize = 8;
 
 struct Shell {
     master: std::fs::File,
     child: libc::pid_t,
 }
 
-/// Starts a shell on a new PTY. Returns its writable end and the descriptor for reading.
-fn spawn_shell(shell: &str, cols: u16, rows: u16) -> Option<(Shell, std::fs::File)> {
+/// Starts a shell on a new PTY.
+fn spawn_shell(shell: &str, cols: u16, rows: u16) -> Option<Shell> {
     let program = CString::new(shell).ok()?;
     let interactive = CString::new("-i").ok()?;
     let term = CString::new("TERM=xterm-256color").ok()?;
     let home = CString::new("HOME=/root").ok()?;
     let path = CString::new("PATH=/usr/sbin:/usr/bin:/sbin:/bin").ok()?;
-    let environment = [term.as_ptr(), home.as_ptr(), path.as_ptr(), std::ptr::null()];
+    let environment = [
+        term.as_ptr(),
+        home.as_ptr(),
+        path.as_ptr(),
+        std::ptr::null(),
+    ];
     // SAFETY: the ordinary POSIX PTY lifecycle, with results checked before ownership transfers.
     // Between fork and exec, the child only makes async-signal-safe calls.
     unsafe {
@@ -43,7 +56,12 @@ fn spawn_shell(shell: &str, cols: u16, rows: u16) -> Option<(Shell, std::fs::Fil
             libc::close(master);
             return None;
         }
-        let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
         libc::ioctl(master, libc::TIOCSWINSZ, &size);
         let child = libc::fork();
         if child < 0 {
@@ -68,12 +86,11 @@ fn spawn_shell(shell: &str, cols: u16, rows: u16) -> Option<(Shell, std::fs::Fil
             libc::_exit(127);
         }
         libc::close(slave);
-        let reader = libc::dup(master);
-        if reader < 0 {
-            libc::close(master);
-            return None;
-        }
-        Some((Shell { master: std::fs::File::from_raw_fd(master), child }, std::fs::File::from_raw_fd(reader)))
+        libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
+        Some(Shell {
+            master: std::fs::File::from_raw_fd(master),
+            child,
+        })
     }
 }
 
@@ -101,8 +118,16 @@ fn main() {
             return;
         }
     };
-    let waker = backend.waker();
-    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: 1, text, intl }) {
+    let mut ui = match Ui::open(
+        backend,
+        UiOptions {
+            width,
+            height,
+            scale: 1,
+            text,
+            intl,
+        },
+    ) {
         Ok(ui) => ui,
         Err(e) => {
             eprintln!("can't open the window: {e:?}");
@@ -110,35 +135,21 @@ fn main() {
         }
     };
     let mut tabs = Tabs::build(&mut ui);
-    let (news, arrivals) = mpsc::channel::<News>();
     let mut shells: BTreeMap<u32, Shell> = BTreeMap::new();
+    let mut bytes = vec![0u8; 16 * 1024];
+    let mut busy_until = 0;
     loop {
         for request in tabs.take_requests() {
             match request {
                 Request::Spawn(number) => {
                     // The grid decides the shell's window size, so lay out first.
                     let _ = ui.frame();
-                    let (cols, rows) = tabs.grid_of(&ui, number).unwrap_or_else(|| Tabs::estimate_grid(width, height));
+                    let (cols, rows) = tabs
+                        .grid_of(&ui, number)
+                        .unwrap_or_else(|| Tabs::estimate_grid(width, height));
                     match spawn_shell(&shell, cols as u16, rows as u16) {
-                        Some((process, mut reader)) => {
+                        Some(process) => {
                             shells.insert(number, process);
-                            let news = news.clone();
-                            std::thread::spawn(move || {
-                                let mut bytes = vec![0u8; 16 * 1024];
-                                loop {
-                                    match reader.read(&mut bytes) {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(n) => {
-                                            if news.send(News::Output(number, bytes[..n].to_vec())).is_err() {
-                                                return;
-                                            }
-                                            waker.wake();
-                                        }
-                                    }
-                                }
-                                let _ = news.send(News::Ended(number));
-                                waker.wake();
-                            });
                         }
                         None => {
                             eprintln!("can't start {shell}");
@@ -148,13 +159,17 @@ fn main() {
                 }
                 Request::Kill(number) => {
                     if let Some(process) = shells.remove(&number) {
-                        // SAFETY: a signal to a child of this process. Closing the master also hangs it up.
-                        unsafe { libc::kill(process.child, libc::SIGHUP) };
+                        // SAFETY: a signal to a child of this process, then reaping it. Closing the
+                        // master also hangs it up.
+                        unsafe {
+                            libc::kill(process.child, libc::SIGHUP);
+                            libc::waitpid(process.child, std::ptr::null_mut(), libc::WNOHANG);
+                        }
                     }
                 }
-                Request::Write(number, bytes) => {
+                Request::Write(number, input) => {
                     if let Some(process) = shells.get_mut(&number) {
-                        let _ = process.master.write_all(&bytes);
+                        let _ = process.master.write_all(&input);
                     }
                 }
             }
@@ -166,29 +181,53 @@ fn main() {
             }
             return;
         }
-        let event = match ui.wait(u64::MAX) {
+
+        let now = sys::clock();
+        let tick = if now < busy_until {
+            BUSY_TICK
+        } else {
+            IDLE_TICK
+        };
+        let event = match ui.wait(now + tick) {
             Ok(event) => event,
             Err(e) => {
                 eprintln!("lost the window server: {e:?}");
                 return;
             }
         };
-        if event == Event::Woken {
-            for item in arrivals.try_iter() {
-                match item {
-                    News::Output(number, bytes) => tabs.output(&mut ui, number, &bytes),
-                    News::Ended(number) => {
-                        if let Some(process) = shells.remove(&number) {
-                            let mut status = 0;
-                            // SAFETY: reaps this process's own child.
-                            unsafe { libc::waitpid(process.child, &mut status, 0) };
-                        }
-                        tabs.shell_ended(&mut ui, number);
+        if event != Event::Timeout {
+            busy_until = sys::clock() + BUSY_FOR;
+            tabs.handle(&mut ui, event);
+        }
+
+        let mut ended = Vec::new();
+        for (number, process) in &mut shells {
+            for _ in 0..READS {
+                match process.master.read(&mut bytes) {
+                    Ok(0) => {
+                        ended.push(*number);
+                        break;
+                    }
+                    Ok(n) => {
+                        busy_until = sys::clock() + BUSY_FOR;
+                        tabs.output(&mut ui, *number, &bytes[..n]);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    // A hung-up PTY reads as an error once the shell has gone.
+                    Err(_) => {
+                        ended.push(*number);
+                        break;
                     }
                 }
             }
-        } else {
-            tabs.handle(&mut ui, event);
+        }
+        for number in ended {
+            if let Some(process) = shells.remove(&number) {
+                // SAFETY: reaps this process's own child.
+                unsafe { libc::waitpid(process.child, std::ptr::null_mut(), 0) };
+            }
+            tabs.shell_ended(&mut ui, number);
         }
     }
 }

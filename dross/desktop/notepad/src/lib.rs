@@ -84,7 +84,11 @@ pub struct Notepad {
 }
 
 fn item(label: Msg, shortcut: &'static str, command: u32) -> MenuEntry {
-    MenuEntry::Item(MenuItem { label, shortcut, command })
+    MenuEntry::Item(MenuItem {
+        label,
+        shortcut,
+        command,
+    })
 }
 
 impl Notepad {
@@ -118,7 +122,12 @@ impl Notepad {
                     ],
                 ),
         );
-        let area = ui.add(root, TextArea::document().label(m::document()).max_bytes(MAX_FILE));
+        let area = ui.add(
+            root,
+            TextArea::document()
+                .label(m::document())
+                .max_bytes(MAX_FILE),
+        );
         ui.set_flex(area, 1);
 
         let foot = ui.add(root, Stack::new());
@@ -127,7 +136,10 @@ impl Notepad {
 
         let prompt_row = ui.add(foot, Row::new().padding(4).gap(6));
         let prompt_label = ui.add(prompt_row, Label::new(m::open_prompt()));
-        let prompt_field = ui.add(prompt_row, TextArea::field().label(m::path()).submit_on_enter());
+        let prompt_field = ui.add(
+            prompt_row,
+            TextArea::field().label(m::path()).submit_on_enter(),
+        );
         ui.set_flex(prompt_field, 1);
         let prompt_cancel = ui.add(prompt_row, Button::new(m::cancel()).cancel());
         let prompt_ok = ui.add(prompt_row, Button::new(m::ok()));
@@ -173,7 +185,10 @@ impl Notepad {
 
     /// The window's title now: the file's name, marked if there are unsaved changes.
     pub fn title(&self) -> Msg {
-        let name = self.path.as_deref().map(|p| p.rsplit('/').next().unwrap_or(p));
+        let name = self
+            .path
+            .as_deref()
+            .map(|p| p.rsplit('/').next().unwrap_or(p));
         match (name, self.changed) {
             (None, false) => m::title(),
             (Some(name), false) => m::title_file(name),
@@ -203,7 +218,11 @@ impl Notepad {
 
     fn ask_path<B: Backend>(&mut self, ui: &mut Ui<B>, prompt: Prompt) {
         self.prompt = Some(prompt);
-        let label = if prompt == Prompt::Open { m::open_prompt() } else { m::save_prompt() };
+        let label = if prompt == Prompt::Open {
+            m::open_prompt()
+        } else {
+            m::save_prompt()
+        };
         ui.update(self.prompt_label, |l, _| l.set_message(label));
         let start = match (&self.path, prompt) {
             (Some(path), Prompt::Save) => path.clone(),
@@ -254,7 +273,10 @@ impl Notepad {
     }
 
     fn submit_prompt<B: Backend>(&mut self, ui: &mut Ui<B>) {
-        let path = ui.get(self.prompt_field).map(|f| f.text()).unwrap_or_default();
+        let path = ui
+            .get(self.prompt_field)
+            .map(|f| f.text())
+            .unwrap_or_default();
         let path = String::from(path.trim());
         if path.is_empty() {
             return;
@@ -319,16 +341,19 @@ impl Notepad {
                     self.proceed(ui, after);
                 }
             }
-            Event::UnhandledKey { key: Key::Character(c), mods } if mods.has(Mods::CTRL) => {
-                match (c.to_ascii_lowercase(), mods.has(Mods::SHIFT)) {
-                    ('n', _) => self.guarded(ui, After::New),
-                    ('o', _) => self.guarded(ui, After::Prompt),
-                    ('s', true) => self.ask_path(ui, Prompt::Save),
-                    ('s', false) => self.save(ui),
-                    _ => {}
-                }
-            }
-            Event::UnhandledKey { key: Key::Escape, .. } if self.prompt.is_some() || self.after.is_some() => {
+            Event::UnhandledKey {
+                key: Key::Character(c),
+                mods,
+            } if mods.has(Mods::CTRL) => match (c.to_ascii_lowercase(), mods.has(Mods::SHIFT)) {
+                ('n', _) => self.guarded(ui, After::New),
+                ('o', _) => self.guarded(ui, After::Prompt),
+                ('s', true) => self.ask_path(ui, Prompt::Save),
+                ('s', false) => self.save(ui),
+                _ => {}
+            },
+            Event::UnhandledKey {
+                key: Key::Escape, ..
+            } if self.prompt.is_some() || self.after.is_some() => {
                 self.back_to_document(ui);
             }
             Event::CloseRequested => self.guarded(ui, After::Quit),

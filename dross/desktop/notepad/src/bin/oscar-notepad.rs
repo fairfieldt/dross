@@ -39,7 +39,16 @@ fn main() {
             return;
         }
     };
-    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: 1, text, intl }) {
+    let mut ui = match Ui::open(
+        backend,
+        UiOptions {
+            width,
+            height,
+            scale: 1,
+            text,
+            intl,
+        },
+    ) {
         Ok(ui) => ui,
         Err(e) => {
             eprintln!("can't open the window: {e:?}");
@@ -81,7 +90,10 @@ fn main() {
         if retitle {
             let title = ui.intl().format(&app.title());
             // A title too long for the protocol keeps the previous one.
-            let title: String = title.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect();
+            let title: String = title
+                .chars()
+                .filter(|c| !matches!(c, '\u{2068}' | '\u{2069}'))
+                .collect();
             let _ = ui.set_title(&title);
         }
     }

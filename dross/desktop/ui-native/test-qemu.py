@@ -96,7 +96,8 @@ def driver(log, monitor, mark, keys):
         send(f'screendump {out}/windows.ppm')
         time.sleep(1)
         for key in keys:
-            send(f'sendkey {key}')
+            if key != 'pause':
+                send(f'sendkey {key}')
             time.sleep(0.8)
         time.sleep(1.5)
         send(f'screendump {out}/typed.ppm')
@@ -127,9 +128,65 @@ def play():
                     '-serial', f'file:{destination}/qemu.log', '-display', display, '-no-reboot', '-net', 'none'])
 
 
+def apps():
+    """The terminal and Notepad under the CPU window server, with real BusyBox from a validated Unix build."""
+    destination = desktop / 'target/ui-apps'
+    destination.mkdir(parents=True, exist_ok=True)
+    environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
+                   'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
+        '-p', 'oscar-term', '-p', 'oscar-notepad', '--features', 'oscar-term/app,oscar-notepad/app', env=environment)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    musl = desktop / 'target/x86_64-unknown-linux-musl/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session']]
+    modules += [(n, musl / n) for n in ['oscar-term', 'oscar-notepad']]
+    modules += [(n, desktop / 'fonts' / n) for n in FONTS]
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-apps-init.conf', '--rootfs', unix / 'rootfs.tar',
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    esp = destination / 'esp'
+    shutil.rmtree(esp, ignore_errors=True)
+    (esp / 'EFI/BOOT').mkdir(parents=True)
+    shutil.copy2(destination / 'BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
+    code, variables = firmware()
+    shutil.copy2(variables, destination / 'vars.fd')
+    log = destination / 'qemu.log'
+    monitor = destination / 'monitor.sock'
+    monitor.unlink(missing_ok=True)
+    log.write_text('')
+    keys = ['alt-tab'] + list('echo') + ['spc'] + list('hello') + ['ret'] + list('ls') + ['spc', 'slash', 'b', 'i', 'n', 'ret']
+    keys += ['ctrl-shift-t', 'pause', 'pause'] + list('uname') + ['spc', 'minus', 'a', 'ret']
+    # Alt-Tab to Notepad, type, then save with Ctrl+S, the path prompt, and Enter.
+    keys += ['alt-tab'] + list('notes') + ['ret'] + list('saved') + ['ctrl-s'] + list('a') + ['ret']
+    global out
+    out = destination
+    threading.Thread(target=driver, args=(log, monitor, 'input ready', keys), daemon=True).start()
+    with log.open('w') as stream:
+        status = subprocess.run(
+            ['timeout', os.getenv('TIMEOUT', '200'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+             '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+             '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
+             '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+             '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
+            stdout=stream, stderr=subprocess.STDOUT).returncode
+    for name in ['windows', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'oscar-term' in line or 'oscar-notepad' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
+            print(line[:170])
+    print('status', status)
+
+
 def main():
     if '--play' in sys.argv:
         return play()
+    if '--apps' in sys.argv:
+        return apps()
     # With --chat, the real chat program, with no server to reach. With --demo, the demo beside
     # Doom, with a short hold. Otherwise the toolkit check.
     chat = '--chat' in sys.argv

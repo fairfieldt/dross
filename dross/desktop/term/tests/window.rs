@@ -8,13 +8,24 @@ use std::{fs, path::Path};
 fn text() -> TextSystem {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut system = TextSystem::new(1 << 20);
-    for font in ["fonts/NotoSans-Regular.ttf", "fonts/NotoSansMono-Regular.ttf"] {
-        system.register(Box::leak(fs::read(dir.join(font)).unwrap().into_boxed_slice()));
+    for font in [
+        "fonts/NotoSans-Regular.ttf",
+        "fonts/NotoSansMono-Regular.ttf",
+    ] {
+        system.register(Box::leak(
+            fs::read(dir.join(font)).unwrap().into_boxed_slice(),
+        ));
     }
     system
 }
 fn opened() -> (Ui<Headless>, Tabs) {
-    let options = UiOptions { width: 640, height: 400, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions {
+        width: 640,
+        height: 400,
+        scale: 1,
+        text: text(),
+        intl: Intl::new(&["en"]),
+    };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let tabs = Tabs::build(&mut ui);
     ui.frame().unwrap();
@@ -30,10 +41,17 @@ fn settle(ui: &mut Ui<Headless>, tabs: &mut Tabs) {
     }
 }
 fn screen(ui: &mut Ui<Headless>) -> String {
-    ui.describe().into_iter().find(|i| i.role == Role::Terminal && i.rect.w != 0).map(|i| i.value).unwrap_or_default()
+    ui.describe()
+        .into_iter()
+        .find(|i| i.role == Role::Terminal && i.rect.w != 0)
+        .map(|i| i.value)
+        .unwrap_or_default()
 }
 fn press(ui: &mut Ui<Headless>, key: Key, mods: u8) {
-    ui.input(Input::Key { key, mods: Mods(mods) });
+    ui.input(Input::Key {
+        key,
+        mods: Mods(mods),
+    });
 }
 
 #[test]
@@ -42,13 +60,22 @@ fn opens_one_shell_and_shows_its_output() {
     assert_eq!(tabs.take_requests(), [Request::Spawn(1)]);
     tabs.output(&mut ui, 1, b"hello\r\nworld");
     settle(&mut ui, &mut tabs);
-    assert_eq!(screen(&mut ui).lines().take(2).collect::<Vec<_>>(), ["hello", "world"]);
+    assert_eq!(
+        screen(&mut ui).lines().take(2).collect::<Vec<_>>(),
+        ["hello", "world"]
+    );
     assert_eq!(ui.backend().pixels, ui.canvas().pixels());
 }
 
 #[test]
 fn output_arriving_before_the_first_layout_is_kept() {
-    let options = UiOptions { width: 640, height: 400, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let options = UiOptions {
+        width: 640,
+        height: 400,
+        scale: 1,
+        text: text(),
+        intl: Intl::new(&["en"]),
+    };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut tabs = Tabs::build(&mut ui);
     tabs.output(&mut ui, 1, b"early");
@@ -72,7 +99,13 @@ fn keys_become_what_a_shell_expects() {
         settle(ui, tabs);
         tabs.take_requests()
             .into_iter()
-            .flat_map(|r| if let Request::Write(1, bytes) = r { bytes } else { vec![] })
+            .flat_map(|r| {
+                if let Request::Write(1, bytes) = r {
+                    bytes
+                } else {
+                    vec![]
+                }
+            })
             .collect()
     };
     press(&mut ui, Key::Character('l'), 0);
@@ -184,10 +217,14 @@ fn colors_and_cursor_reach_the_screen() {
 #[test]
 fn window_focus_and_close() {
     let (mut ui, mut tabs) = opened();
-    ui.backend_mut().pending.push_back(BackendEvent::Focus(false));
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::Focus(false));
     settle(&mut ui, &mut tabs);
     assert_eq!(ui.backend().pixels, ui.canvas().pixels());
-    ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::CloseRequested);
     settle(&mut ui, &mut tabs);
     assert!(tabs.closed);
 }

@@ -12,9 +12,17 @@ use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
-use std::sync::mpsc;
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+// How long a message waits for a server that isn't accepting connections yet, as while it loads its model.
+const SERVER_WAIT: Duration = Duration::from_secs(180);
+const SERVER_RETRY: Duration = Duration::from_secs(3);
 
 enum News {
+    Waiting,
     Start,
     Text(String),
     Done,
@@ -88,10 +96,22 @@ fn main() {
             match request {
                 Request::Reset => chat.reset(),
                 Request::Send(text) => {
-                    tell(News::Start);
-                    match chat.ask(&text, |delta| tell(News::Text(plain(delta)))) {
-                        Ok(_) => tell(News::Done),
-                        Err(e) => tell(News::Failed(failure(&e))),
+                    let started = Instant::now();
+                    loop {
+                        tell(News::Start);
+                        match chat.ask(&text, |delta| tell(News::Text(plain(delta)))) {
+                            Ok(_) => tell(News::Done),
+                            Err(e)
+                                if e.starts_with("can't reach")
+                                    && started.elapsed() < SERVER_WAIT =>
+                            {
+                                tell(News::Waiting);
+                                std::thread::sleep(SERVER_RETRY);
+                                continue;
+                            }
+                            Err(e) => tell(News::Failed(failure(&e))),
+                        }
+                        break;
                     }
                 }
             }
@@ -120,6 +140,7 @@ fn main() {
             Event::Woken => {
                 for item in arrivals.try_iter() {
                     match item {
+                        News::Waiting => app.waiting(&mut ui),
                         News::Start => app.reply_start(&mut ui),
                         News::Text(text) => app.reply_text(&mut ui, &text),
                         News::Done => app.reply_done(&mut ui),

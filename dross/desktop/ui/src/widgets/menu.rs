@@ -1,5 +1,6 @@
 use crate::{
-    Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size, Widget,
+    Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Widget,
 };
 use alloc::{string::String, vec::Vec};
 use oscar_text::TextLayout;
@@ -39,7 +40,10 @@ pub struct MenuBar {
 }
 impl MenuBar {
     pub fn new() -> Self {
-        Self { titles: Vec::new(), height: 22 }
+        Self {
+            titles: Vec::new(),
+            height: 22,
+        }
     }
     pub fn menu(mut self, title: Msg, entries: Vec<MenuEntry>) -> Self {
         self.titles.push(Title {
@@ -78,14 +82,26 @@ impl Widget for MenuBar {
             height = height.max(title.layout.as_ref().map_or(0, |l| l.height()));
         }
         self.height = cx.to_logical(height) + PAD_Y * 2;
-        Size { width: proposal.width.unwrap_or(0), height: self.height }
+        Size {
+            width: proposal.width.unwrap_or(0),
+            height: self.height,
+        }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
         let rtl = cx.direction() == crate::Dir::Rtl;
         let mut x = 0i32;
         for title in &mut self.titles {
-            let width = title.layout.as_ref().map_or(0, |l| l.width()).div_ceil(cx.shared.scale) + PAD_X * 2;
-            let at = if rtl { size.width as i32 - x - width as i32 } else { x };
+            let width = title
+                .layout
+                .as_ref()
+                .map_or(0, |l| l.width())
+                .div_ceil(cx.shared.scale)
+                + PAD_X * 2;
+            let at = if rtl {
+                size.width as i32 - x - width as i32
+            } else {
+                x
+            };
             title.rect = Rect::new(at, 0, width, size.height);
             x += width as i32;
         }
@@ -117,7 +133,11 @@ impl Widget for MenuBar {
             name.push_str(&title.text);
             name.push(' ');
         }
-        Semantics { role: Role::Menu, name: String::from(name.trim_end()), value: String::new() }
+        Semantics {
+            role: Role::Menu,
+            name: String::from(name.trim_end()),
+            value: String::new(),
+        }
     }
 }
 
@@ -140,20 +160,38 @@ impl MenuPopup {
     fn new(entries: Vec<MenuEntry>) -> Self {
         let lines = entries
             .into_iter()
-            .map(|entry| Line { entry, text: String::new(), layout: None, shortcut: None, y: 0, height: 0 })
+            .map(|entry| Line {
+                entry,
+                text: String::new(),
+                layout: None,
+                shortcut: None,
+                y: 0,
+                height: 0,
+            })
             .collect();
-        Self { lines, highlighted: None, width: 0, ready: false }
+        Self {
+            lines,
+            highlighted: None,
+            width: 0,
+            ready: false,
+        }
     }
     fn line_at(&self, y: i32) -> Option<usize> {
-        self.lines
-            .iter()
-            .position(|l| y >= l.y && y < l.y + l.height as i32 && matches!(l.entry, MenuEntry::Item(_)))
+        self.lines.iter().position(|l| {
+            y >= l.y && y < l.y + l.height as i32 && matches!(l.entry, MenuEntry::Item(_))
+        })
     }
     fn step(&mut self, forward: bool) {
         let count = self.lines.len();
-        let mut at = self.highlighted.unwrap_or(if forward { count - 1 } else { 0 });
+        let mut at = self
+            .highlighted
+            .unwrap_or(if forward { count - 1 } else { 0 });
         for _ in 0..count {
-            at = if forward { (at + 1) % count } else { (at + count - 1) % count };
+            at = if forward {
+                (at + 1) % count
+            } else {
+                (at + count - 1) % count
+            };
             if matches!(self.lines[at].entry, MenuEntry::Item(_)) {
                 self.highlighted = Some(at);
                 return;
@@ -161,7 +199,11 @@ impl MenuPopup {
         }
     }
     fn choose(&self, cx: &mut Cx, index: usize) {
-        if let Some(Line { entry: MenuEntry::Item(item), .. }) = self.lines.get(index) {
+        if let Some(Line {
+            entry: MenuEntry::Item(item),
+            ..
+        }) = self.lines.get(index)
+        {
             cx.emit(Event::Command(item.command));
         }
         cx.close_popup();
@@ -193,7 +235,10 @@ impl Widget for MenuPopup {
                         line.height = layout.height().div_ceil(cx.shared.scale) + PAD_Y * 2;
                         line.layout = Some(layout);
                         if !item.shortcut.is_empty() {
-                            let keyed = oscar_text::Style { direction: oscar_text::Direction::Ltr, ..style };
+                            let keyed = oscar_text::Style {
+                                direction: oscar_text::Direction::Ltr,
+                                ..style
+                            };
                             let layout = cx.shared.text.layout(item.shortcut, &keyed, None);
                             keys = keys.max(layout.width());
                             line.shortcut = Some(layout);
@@ -203,16 +248,31 @@ impl Widget for MenuPopup {
                 y += line.height as i32;
             }
             let scale = cx.shared.scale;
-            let extra = if keys == 0 { 0 } else { SHORTCUT_GAP + keys.div_ceil(scale) };
+            let extra = if keys == 0 {
+                0
+            } else {
+                SHORTCUT_GAP + keys.div_ceil(scale)
+            };
             self.width = labels.div_ceil(scale) + extra + PAD_X * 2;
         }
-        let height = self.lines.last().map_or(4, |l| (l.y + l.height as i32 + 2) as u32);
-        Size { width: self.width, height }
+        let height = self
+            .lines
+            .last()
+            .map_or(4, |l| (l.y + l.height as i32 + 2) as u32);
+        Size {
+            width: self.width,
+            height,
+        }
     }
     fn paint(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());
-        let (face, shadow, ink, selection, selected_ink) =
-            (cx.theme().face, cx.theme().shadow, cx.ink(), cx.theme().selection, cx.theme().selection_ink);
+        let (face, shadow, ink, selection, selected_ink) = (
+            cx.theme().face,
+            cx.theme().shadow,
+            cx.ink(),
+            cx.theme().selection,
+            cx.theme().selection_ink,
+        );
         cx.bevel(Rect::new(0, 0, w, h), face, false);
         let scale = cx.scale() as i32;
         for (index, line) in self.lines.iter().enumerate() {
@@ -222,7 +282,10 @@ impl Widget for MenuPopup {
             }
             let lit = self.highlighted == Some(index);
             if lit {
-                cx.fill(Rect::new(2, line.y, w.saturating_sub(4), line.height), selection);
+                cx.fill(
+                    Rect::new(2, line.y, w.saturating_sub(4), line.height),
+                    selection,
+                );
             }
             let color = if lit { selected_ink } else { ink };
             if let Some(layout) = &line.layout {
@@ -260,7 +323,9 @@ impl Widget for MenuPopup {
                 cx.repaint();
                 Handled::Yes
             }
-            InputEvent::Key { key: Key::Enter, .. } => {
+            InputEvent::Key {
+                key: Key::Enter, ..
+            } => {
                 if let Some(index) = self.highlighted {
                     self.choose(cx, index);
                 }
@@ -275,6 +340,10 @@ impl Widget for MenuPopup {
             name.push_str(&line.text);
             name.push(' ');
         }
-        Semantics { role: Role::MenuItem, name: String::from(name.trim_end()), value: String::new() }
+        Semantics {
+            role: Role::MenuItem,
+            name: String::from(name.trim_end()),
+            value: String::new(),
+        }
     }
 }

@@ -197,9 +197,20 @@ impl ChatWindow {
         self.requests.push(Request::Reset);
     }
 
+    /// The server isn't up yet and the driver is still trying.
+    pub fn waiting<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        ui.update(self.status, |status, _| status.set_message(m::waiting()));
+    }
+
     /// Oscar's reply begins.
     pub fn reply_start<B: Backend>(&mut self, ui: &mut Ui<B>) {
-        self.add_entry(ui, Who::Oscar, "");
+        if !self
+            .entries
+            .last()
+            .is_some_and(|e| e.who == Who::Oscar && e.text.is_empty())
+        {
+            self.add_entry(ui, Who::Oscar, "");
+        }
     }
 
     /// More of Oscar's reply (already plain text).
