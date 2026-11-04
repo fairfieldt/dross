@@ -1,4 +1,4 @@
-//! The Southern Islands device: Linux's SI code (C, driver/linux) on gpud's C core (driver/shim), given the platform
+//! AMD GPU devices: Linux's SI code (C, driver/linux) on gpud's C core (driver/shim), given the platform
 //! through gpud_core.h's callbacks. The C side keeps raw pointers to everything in [`Device`], so it owns them for
 //! the device's lifetime.
 
@@ -51,6 +51,10 @@ struct GpudDeviceInfo {
 unsafe extern "C" {
     fn gpud_vangogh_memory_test(platform: *const GpudPlatform, info: *const GpudDeviceInfo,
         ips: *const GpudIp, count: usize, geometry: *const u32, irq: *const GpudTestIrq, graphics: c_int) -> c_int;
+    fn gpud_vangogh_open(platform: *const GpudPlatform, info: *const GpudDeviceInfo,
+        ips: *const GpudIp, count: usize, geometry: *const u32, irq: *const GpudTestIrq) -> *mut AmdgpuDevice;
+    fn gpud_vangogh_close(adev: *mut AmdgpuDevice);
+    fn gpud_vangogh_gfx_status(adev: *mut AmdgpuDevice);
     fn gpud_device_create(platform: *const GpudPlatform, info: *const GpudDeviceInfo) -> *mut AmdgpuDevice;
     fn gpud_device_init(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_device_ib_tests(adev: *mut AmdgpuDevice, timeout_ms: c_long) -> c_int;
@@ -68,72 +72,106 @@ struct GpudIp { hw_id: u32, instance: u32, version: u32, count: u32, bases: [u32
 #[repr(C)]
 struct GpudTestIrq { ctx: *mut c_void, wait: extern "C" fn(*mut c_void, u32) -> c_int }
 
+struct TestIrqContext {
+    event: gpud_platform::IrqEvent,
+    count: Arc<AtomicU64>,
+}
+
 extern "C" fn cb_test_irq_wait(ctx: *mut c_void, timeout: u32) -> c_int {
-    // SAFETY: the synchronous test retains this event until its IRQ worker joins.
-    let event = unsafe { &*(ctx as *const gpud_platform::IrqEvent) };
-    match event.wait(Some(Duration::from_millis(timeout as u64))) {
-        Ok(n) => n.min(c_int::MAX as u64) as c_int,
+    // SAFETY: both native tests and Device retain this boxed context until C joins its worker.
+    let ctx = unsafe { &*(ctx as *const TestIrqContext) };
+    match ctx.event.wait(Some(Duration::from_millis(timeout as u64))) {
+        Ok(n) => {
+            ctx.count.fetch_add(n, Ordering::Relaxed);
+            n.min(c_int::MAX as u64) as c_int
+        }
         Err(Error::Timeout) => 0,
         Err(_) => -libc::EIO,
     }
 }
 
-pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, bytes: &[u8], firmware: Option<&str>, gfx: bool) -> Result<()> {
-    let discovery = gpud_platform::discovery::Discovery::parse(bytes)?;
-    let graphics = gpud_platform::discovery::Discovery::graphics(bytes)?
-        .ok_or_else(|| anyhow::anyhow!("missing GC geometry"))?;
-    let mut ips = Vec::new();
-    for ip in &discovery.ips {
-        anyhow::ensure!(ip.die == 0 && ip.bases.len() <= 16, "unsupported discovery record");
-        let mut bases = [0; 16];
-        for (i, base) in bases[..ip.bases.len()].iter_mut().enumerate() {
-            *base = u32::try_from(ip.segment_base(i)?)?;
+struct PreparedVangogh {
+    mmio: Mmio,
+    vram: Mmio,
+    doorbell: Option<Mmio>,
+    ctx: Box<Ctx>,
+    platform: Box<GpudPlatform>,
+    info: Box<GpudDeviceInfo>,
+    firmware: Option<CString>,
+    vbios: Vec<u8>,
+    ips: Vec<GpudIp>,
+    geometry: [u32; 22],
+    event: Option<Box<TestIrqContext>>,
+    irq: Option<Box<GpudTestIrq>>,
+}
+
+impl PreparedVangogh {
+    fn new(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, bytes: &[u8], firmware: Option<&str>, gfx: bool) -> Result<Self> {
+        anyhow::ensure!(pci.config_u16(0)? == 0x1002 && pci.config_u16(2)? == 0x163f, "Van Gogh requires 1002:163f");
+        let discovery = gpud_platform::discovery::Discovery::parse(bytes)?;
+        let graphics = gpud_platform::discovery::Discovery::graphics(bytes)?
+            .ok_or_else(|| anyhow::anyhow!("missing GC geometry"))?;
+        let mut ips = Vec::new();
+        for ip in &discovery.ips {
+            anyhow::ensure!(ip.die == 0 && ip.bases.len() <= 16, "unsupported discovery record");
+            let mut bases = [0; 16];
+            for (i, base) in bases[..ip.bases.len()].iter_mut().enumerate() {
+                *base = u32::try_from(ip.segment_base(i)?)?;
+            }
+            ips.push(GpudIp { hw_id: ip.hw_id as u32, instance: ip.instance as u32,
+                version: (ip.version[0] as u32) << 24 | (ip.version[1] as u32) << 16 | (ip.version[2] as u32) << 8,
+                count: ip.bases.len() as u32, bases });
         }
-        ips.push(GpudIp { hw_id: ip.hw_id as u32, instance: ip.instance as u32,
-            version: (ip.version[0] as u32) << 24 | (ip.version[1] as u32) << 16 | (ip.version[2] as u32) << 8,
-            count: ip.bases.len() as u32, bases });
+        let mmio = pci.map(Region::Bar(5))?;
+        let vram = pci.map(Region::Bar(0))?;
+        let doorbell = if gfx { Some(pci.map(Region::Bar(2))?) } else { None };
+        let display_ip = discovery.ips.iter().find(|ip| ip.hw_id == 271 && ip.instance == 0)
+            .ok_or_else(|| anyhow::anyhow!("missing DCN metadata"))?;
+        let (guard, surface) = crate::dcn::Scanout::acquire(&mmio, display_ip)?;
+        let gc = discovery.ips.iter().find(|ip| ip.hw_id == 11 && ip.instance == 0)
+            .ok_or_else(|| anyhow::anyhow!("missing GC metadata"))?;
+        let mm = discovery.ips.iter().find(|ip| ip.hw_id == 34 && ip.instance == 0)
+            .ok_or_else(|| anyhow::anyhow!("missing MMHUB metadata"))?;
+        let hub = crate::soc15::hub_probe(&mmio, gc, mm)?;
+        anyhow::ensure!(surface.address.checked_sub(hub.framebuffer)
+            .and_then(|offset| offset.checked_add(surface.pitch_field as u64 * surface.height as u64 * 4))
+            .is_some_and(|end| end <= 16 << 20), "firmware scanout overlaps kernel buffers");
+        drop(guard);
+        let vbios = vbios(&*pci).ok_or_else(|| anyhow::anyhow!("missing exact VFCT VBIOS"))?;
+        let addr = pci.address();
+        let ctx = Box::new(Ctx { pci: pci.clone(), dma, buffers: Mutex::new(HashMap::new()) });
+        let platform = Box::new(GpudPlatform { ctx: &*ctx as *const Ctx as *mut c_void,
+            log: cb_log, dma_alloc: cb_dma_alloc, dma_free: cb_dma_free,
+            config_read: cb_config_read, config_write: cb_config_write });
+        let firmware = firmware.map(CString::new).transpose()?;
+        let info = Box::new(GpudDeviceInfo {
+            mmio: mmio.as_ptr().cast(), mmio_size: mmio.len(), vram: vram.as_ptr().cast(), vram_size: vram.len(),
+            vram_bar_addr: (pci.config_u32(0x10)? as u64 & !0xf) | ((pci.config_u32(0x14)? as u64) << 32),
+            vendor: pci.config_u16(0)?, device: pci.config_u16(2)?, subsystem_vendor: pci.config_u16(0x2c)?,
+            subsystem_device: pci.config_u16(0x2e)?, revision: pci.config_u8(8)?, bus: addr.bus,
+            devfn: addr.device << 3 | addr.function, firmware_dir: firmware.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            bios: vbios.as_ptr(), bios_size: vbios.len(),
+            doorbell: doorbell.as_ref().map_or(std::ptr::null_mut(), |m| m.as_ptr().cast()),
+            doorbell_size: doorbell.as_ref().map_or(0, |m| m.len()),
+            doorbell_bar_addr: if gfx { (pci.config_u32(0x18)? as u64 & !0xf) | ((pci.config_u32(0x1c)? as u64) << 32) } else { 0 },
+        });
+        let event = if firmware.is_some() {
+            Some(Box::new(TestIrqContext { event: pci.enable_msi()?, count: Arc::new(AtomicU64::new(0)) }))
+        } else { None };
+        let irq = event.as_ref().map(|event| Box::new(GpudTestIrq {
+            ctx: &**event as *const TestIrqContext as *mut c_void, wait: cb_test_irq_wait }));
+        Ok(Self { mmio, vram, doorbell, ctx, platform, info, firmware, vbios, ips,
+            geometry: graphics.values, event, irq })
     }
-    let mmio = pci.map(Region::Bar(5))?;
-    let vram = pci.map(Region::Bar(0))?;
-    let doorbell = if gfx { Some(pci.map(Region::Bar(2))?) } else { None };
-    let display_ip = discovery.ips.iter().find(|ip| ip.hw_id == 271 && ip.instance == 0)
-        .ok_or_else(|| anyhow::anyhow!("missing DCN metadata"))?;
-    let (guard, surface) = crate::dcn::Scanout::acquire(&mmio, display_ip)?;
-    let gc = discovery.ips.iter().find(|ip| ip.hw_id == 11 && ip.instance == 0)
-        .ok_or_else(|| anyhow::anyhow!("missing GC metadata"))?;
-    let mm = discovery.ips.iter().find(|ip| ip.hw_id == 34 && ip.instance == 0)
-        .ok_or_else(|| anyhow::anyhow!("missing MMHUB metadata"))?;
-    let hub = crate::soc15::hub_probe(&mmio, gc, mm)?;
-    anyhow::ensure!(surface.address.checked_sub(hub.framebuffer)
-        .and_then(|offset| offset.checked_add(surface.pitch_field as u64 * surface.height as u64 * 4))
-        .is_some_and(|end| end <= 16 << 20), "firmware scanout overlaps kernel buffers");
-    drop(guard);
-    let vbios = vbios(&*pci).ok_or_else(|| anyhow::anyhow!("missing exact VFCT VBIOS"))?;
-    let addr = pci.address();
-    let ctx = Box::new(Ctx { pci: pci.clone(), dma, buffers: Mutex::new(HashMap::new()) });
-    let platform = GpudPlatform { ctx: &*ctx as *const Ctx as *mut c_void,
-        log: cb_log, dma_alloc: cb_dma_alloc, dma_free: cb_dma_free,
-        config_read: cb_config_read, config_write: cb_config_write };
-    let firmware = firmware.map(CString::new).transpose()?;
-    let event = if firmware.is_some() { Some(pci.enable_msi()?) } else { None };
-    let irq = event.as_ref().map(|event| GpudTestIrq {
-        ctx: event as *const gpud_platform::IrqEvent as *mut c_void, wait: cb_test_irq_wait });
-    let info = GpudDeviceInfo {
-        mmio: mmio.as_ptr().cast(), mmio_size: mmio.len(), vram: vram.as_ptr().cast(), vram_size: vram.len(),
-        vram_bar_addr: (pci.config_u32(0x10)? as u64 & !0xf) | ((pci.config_u32(0x14)? as u64) << 32),
-        vendor: pci.config_u16(0)?, device: pci.config_u16(2)?, subsystem_vendor: pci.config_u16(0x2c)?,
-        subsystem_device: pci.config_u16(0x2e)?, revision: pci.config_u8(8)?, bus: addr.bus,
-        devfn: addr.device << 3 | addr.function, firmware_dir: firmware.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-        bios: vbios.as_ptr(), bios_size: vbios.len(),
-        doorbell: doorbell.as_ref().map_or(std::ptr::null_mut(), |m| m.as_ptr().cast()),
-        doorbell_size: doorbell.as_ref().map_or(0, |m| m.len()),
-        doorbell_bar_addr: if gfx { (pci.config_u32(0x18)? as u64 & !0xf) | ((pci.config_u32(0x1c)? as u64) << 32) } else { 0 },
-    };
-    // SAFETY: this synchronous test retains all mappings, callbacks, metadata,
-    // BIOS and DMA buffers until C has disabled both GPU page-table contexts.
-    let result = unsafe { gpud_vangogh_memory_test(&platform, &info, ips.as_ptr(), ips.len(), graphics.values.as_ptr(),
-        irq.as_ref().map_or(std::ptr::null(), |irq| irq as *const GpudTestIrq), gfx as c_int) };
-    if event.is_some() { pci.disable_irqs()?; }
+}
+
+pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, bytes: &[u8], firmware: Option<&str>, gfx: bool) -> Result<()> {
+    let p = PreparedVangogh::new(pci.clone(), dma, bytes, firmware, gfx)?;
+    // SAFETY: this synchronous test retains mappings, callbacks, metadata,
+    // firmware and DMA buffers until C has stopped the engines and IRQ worker.
+    let result = unsafe { gpud_vangogh_memory_test(&*p.platform, &*p.info, p.ips.as_ptr(), p.ips.len(), p.geometry.as_ptr(),
+        p.irq.as_ref().map_or(std::ptr::null(), |irq| &**irq), gfx as c_int) };
+    if p.event.is_some() { pci.disable_irqs()?; }
     anyhow::ensure!(result == 0, "Van Gogh GMC test failed: {result}");
     Ok(())
 }
@@ -260,6 +298,11 @@ pub struct Device {
     _vram: Mmio,
     _firmware_dir: CString,
     _vbios: Option<Vec<u8>>,
+    _doorbell: Option<Mmio>,
+    _ips: Vec<GpudIp>,
+    _irq_event: Option<Box<TestIrqContext>>,
+    _irq_callback: Option<Box<GpudTestIrq>>,
+    vangogh: bool,
 }
 
 pub struct RingStatus {
@@ -269,7 +312,12 @@ pub struct RingStatus {
 
 impl Device {
     /// Creates the C device and starts the interrupt thread; nothing is initialized yet.
-    pub fn create(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str) -> Result<Self> {
+    pub fn create(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, discovery: Option<&[u8]>) -> Result<Self> {
+        if pci.config_u16(0)? == 0x1002 && pci.config_u16(2)? == 0x163f {
+            anyhow::ensure!(gpud_platform::on_dross(), "Van Gogh initialization requires dross");
+            let bytes = discovery.ok_or_else(|| anyhow::anyhow!("Van Gogh requires --discovery"))?;
+            return Self::create_vangogh(pci, dma, firmware_dir, bytes);
+        }
         crate::si::require_tahiti(&*pci)?;
         let mmio = pci.map(Region::Bar(2))?;
         let vram = pci.map(Region::Bar(0))?;
@@ -343,12 +391,31 @@ impl Device {
             _vram: vram,
             _firmware_dir: firmware_dir,
             _vbios: vbios,
+            _doorbell: None, _ips: Vec::new(), _irq_event: None, _irq_callback: None,
+            vangogh: false,
         })
+    }
+
+    fn create_vangogh(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, bytes: &[u8]) -> Result<Self> {
+        let p = PreparedVangogh::new(pci.clone(), dma, bytes, Some(firmware_dir), true)?;
+        // SAFETY: all pointers point into owned heap allocations retained below.
+        let adev = unsafe { gpud_vangogh_open(&*p.platform, &*p.info, p.ips.as_ptr(), p.ips.len(), p.geometry.as_ptr(),
+            &**p.irq.as_ref().unwrap()) };
+        if adev.is_null() {
+            let _ = pci.disable_irqs();
+            bail!("Van Gogh initialization failed");
+        }
+        let interrupts = p.event.as_ref().unwrap().count.clone();
+        Ok(Self { adev, down: AtomicBool::new(false), irq_stop: Arc::new(AtomicBool::new(false)),
+            irq_thread: None, interrupts, _platform: p.platform, _info: p.info, _ctx: p.ctx,
+            _mmio: p.mmio, _vram: p.vram, _firmware_dir: p.firmware.unwrap(), _vbios: Some(p.vbios),
+            _doorbell: p.doorbell, _ips: p.ips, _irq_event: p.event, _irq_callback: p.irq, vangogh: true })
     }
 
     /// Every supported IP block through amdgpu's init sequence: golden registers, memory controller and GART,
     /// interrupts, GFX (microcode, CP, RLC, rings) and the async DMA engines.
     pub fn init(&self) -> Result<()> {
+        if self.vangogh { return Ok(()); }
         // SAFETY: adev is valid.
         let r = unsafe { gpud_device_init(self.adev) };
         if r != 0 {
@@ -364,6 +431,7 @@ impl Device {
     }
 
     pub fn rings(&self) -> Vec<RingStatus> {
+        if self.down.load(Ordering::Acquire) { return Vec::new(); }
         // SAFETY: adev is valid; ring names are NUL-terminated.
         unsafe {
             (0..gpud_ring_count(self.adev))
@@ -376,13 +444,15 @@ impl Device {
     }
 
     pub fn adev(&self) -> *mut AmdgpuDevice {
+        assert!(!self.down.load(Ordering::Acquire), "GPU is shut down");
         self.adev
     }
 
     /// Logs the GPU's state for a stall: CP, RLC, ring pointers, GART and VM faults.
     pub fn dump(&self) {
         // SAFETY: adev is valid; the dump only reads registers and ring memory.
-        unsafe { gpud_debug_dump(self.adev) };
+        if self.down.load(Ordering::Acquire) { return; }
+        unsafe { if self.vangogh { gpud_vangogh_gfx_status(self.adev) } else { gpud_debug_dump(self.adev) } };
     }
 
     /// Stops the engines and interrupts (gating off, then hw_fini of every block), once. The GPU is left as
@@ -394,9 +464,9 @@ impl Device {
         log("debug", "shutdown");
         // The interrupt thread stops processing within one 50 ms wait.
         self.irq_stop.store(true, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(60));
+        if !self.vangogh { std::thread::sleep(Duration::from_millis(60)); }
         // SAFETY: adev is valid and nothing else uses it now.
-        unsafe { gpud_device_fini(self.adev) };
+        unsafe { if self.vangogh { gpud_vangogh_close(self.adev) } else { gpud_device_fini(self.adev) } };
         let _ = self._ctx.pci.disable_irqs();
         log("debug", "shutdown done");
     }

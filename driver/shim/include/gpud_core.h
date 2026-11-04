@@ -74,6 +74,11 @@ struct gpud_test_irq {
  * This path does not initialize SI hardware blocks. */
 int gpud_vangogh_memory_test(const struct gpud_platform *, const struct gpud_device_info *,
 	const struct gpud_ip *, size_t count, const uint32_t geometry[22], const struct gpud_test_irq *, int graphics);
+/* Fully initialized device; caller retains every input until close returns.
+ * Close stops/joins the IRQ worker before releasing any device backing. */
+struct amdgpu_device *gpud_vangogh_open(const struct gpud_platform *, const struct gpud_device_info *,
+	const struct gpud_ip *, size_t, const uint32_t geometry[22], const struct gpud_test_irq *);
+void gpud_vangogh_close(struct amdgpu_device *);
 
 struct amdgpu_device *gpud_device_create(const struct gpud_platform *platform, const struct gpud_device_info *info);
 /* Runs every supported IP block's early, software, hardware and late init in amdgpu's order. 0 or -errno. */

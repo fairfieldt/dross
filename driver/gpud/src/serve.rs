@@ -141,7 +141,7 @@ struct Client {
     last_fence: LastUse,
 }
 
-pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, socket: &str) -> Result<()> {
+pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, socket: &str, discovery: Option<&[u8]>) -> Result<()> {
     // SIGINT and SIGTERM run the teardown before exiting, so the next owner finds the engines stopped; SIGUSR1 logs
     // the GPU's state (for a stuck submission). They are blocked before any thread starts (Device::create starts the
     // interrupt thread): every thread inherits the mask, and only the waiter below sees them, after init.
@@ -155,7 +155,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         set
     };
-    let device = Device::create(pci.clone(), dma.clone(), firmware_dir)?;
+    let device = Device::create(pci.clone(), dma.clone(), firmware_dir, discovery)?;
     device.init()?;
     let failed = device.ib_tests(std::time::Duration::from_secs(1));
     if failed > 0 {

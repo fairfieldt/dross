@@ -12,6 +12,7 @@
 u64 gpud_vram_free_bytes(void);
 extern u64 gpud_client_vram_start;
 extern u64 gpud_gtt_size;
+extern int gpud_vangogh_read_register(struct amdgpu_device *, u32, u32 *);
 
 static int put(void *out, u32 size, const void *val, size_t len)
 {
@@ -68,6 +69,9 @@ static int hw_ip_info(struct amdgpu_device *adev, const struct drm_amdgpu_info *
 	if (block && block->status.valid) {
 		result->hw_ip_version_major = block->version->major;
 		result->hw_ip_version_minor = block->version->minor;
+		if (adev->asic_type == CHIP_VANGOGH)
+			result->ip_discovery_version = amdgpu_ip_version(adev,
+				type == AMD_IP_BLOCK_TYPE_GFX ? GC_HWIP : SDMA0_HWIP, 0) >> 8;
 	}
 	result->available_rings = (1 << num_rings) - 1;
 	result->ib_start_alignment = ib_start_alignment;
@@ -198,7 +202,9 @@ int gpud_info(struct amdgpu_device *adev, const struct drm_amdgpu_info *info, vo
 		if (info->read_mmr_reg.count > 128)
 			return -EINVAL;
 		for (u32 i = 0; i < info->read_mmr_reg.count; i++)
-			if (amdgpu_asic_read_register(adev, se_num, sh_num, info->read_mmr_reg.dword_offset + i, &regs[i]))
+			if (adev->asic_type == CHIP_VANGOGH ?
+			    gpud_vangogh_read_register(adev, info->read_mmr_reg.dword_offset + i, &regs[i]) :
+			    amdgpu_asic_read_register(adev, se_num, sh_num, info->read_mmr_reg.dword_offset + i, &regs[i]))
 				return -EFAULT;
 		return put(out, size, regs, info->read_mmr_reg.count * 4);
 	}
@@ -217,16 +223,20 @@ int gpud_info(struct amdgpu_device *adev, const struct drm_amdgpu_info *info, vo
 		d->family = adev->family;
 		d->num_shader_engines = adev->gfx.config.max_shader_engines;
 		d->num_shader_arrays_per_engine = adev->gfx.config.max_sh_per_se;
-		d->gpu_counter_freq = amdgpu_asic_get_xclk(adev) * 10;
+		d->gpu_counter_freq = (adev->asic_type == CHIP_VANGOGH ?
+			adev->clock.spll.reference_freq : amdgpu_asic_get_xclk(adev)) * 10;
 		d->max_engine_clock = d->min_engine_clock = adev->clock.default_sclk * 10;
 		d->max_memory_clock = d->min_memory_clock = adev->clock.default_mclk * 10;
 		d->enabled_rb_pipes_mask = adev->gfx.config.backend_enable_mask;
 		d->num_rb_pipes = adev->gfx.config.max_backends_per_se * adev->gfx.config.max_shader_engines;
 		d->num_hw_gfx_contexts = adev->gfx.config.max_hw_contexts;
 		d->ids_flags = AMDGPU_IDS_FLAGS_GANG_SUBMIT;
+		if (adev->flags & AMD_IS_APU) d->ids_flags |= AMDGPU_IDS_FLAGS_FUSION;
 		vm_size = adev->vm_manager.max_pfn * AMDGPU_GPU_PAGE_SIZE - AMDGPU_VA_RESERVED_TOP;
 		d->virtual_address_offset = AMDGPU_VA_RESERVED_BOTTOM;
-		d->virtual_address_max = vm_size;
+		/* Only the low canonical range is exposed; gpud currently accepts
+		 * unsigned GPU VAs, without Linux's high-address canonicalization. */
+		d->virtual_address_max = min_t(u64, vm_size, 1ULL << 47);
 		d->virtual_address_alignment = max_t(u32, PAGE_SIZE, AMDGPU_GPU_PAGE_SIZE);
 		d->pte_fragment_size = (1 << adev->vm_manager.fragment_size) * AMDGPU_GPU_PAGE_SIZE;
 		d->gart_page_size = max_t(u32, PAGE_SIZE, AMDGPU_GPU_PAGE_SIZE);
@@ -246,6 +256,7 @@ int gpud_info(struct amdgpu_device *adev, const struct drm_amdgpu_info *info, vo
 		d->gs_prim_buffer_depth = adev->gfx.config.gs_prim_buffer_depth;
 		d->max_gs_waves_per_vgt = adev->gfx.config.max_gs_threads;
 		d->tcc_disabled_mask = adev->gfx.config.tcc_disabled_mask;
+		d->pa_sc_tile_steering_override = adev->gfx.config.pa_sc_tile_steering_override;
 		pcie_gen_mask = adev->pm.pcie_gen_mask & (adev->pm.pcie_gen_mask >> CAIL_PCIE_LINK_SPEED_SUPPORT_SHIFT);
 		pcie_width_mask = adev->pm.pcie_mlw_mask & (adev->pm.pcie_mlw_mask >> CAIL_PCIE_LINK_WIDTH_SUPPORT_SHIFT);
 		d->pcie_gen = fls(pcie_gen_mask);

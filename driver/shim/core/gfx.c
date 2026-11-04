@@ -128,6 +128,15 @@ void gpud_vangogh_gfx_status(struct amdgpu_device *adev)
 		RREG32_SOC15(GC, 0, mmCP_MEM_SLP_CNTL));
 }
 
+int gpud_vangogh_read_register(struct amdgpu_device *adev, u32 reg, u32 *value)
+{
+	/* Linux nv.c returns the cached address configuration without touching
+	 * indexed registers. This is the MMR required by modern libdrm/RADV. */
+	if (reg != SOC15_REG_OFFSET(GC, 0, mmGB_ADDR_CONFIG)) return -EINVAL;
+	*value = adev->gfx.config.gb_addr_config;
+	return 0;
+}
+
 /* Linux 7.3 nv.c. Callers serialize the selector through srbm_mutex. */
 void nv_grbm_select(struct amdgpu_device *adev, u32 me, u32 pipe, u32 queue, u32 vmid)
 {

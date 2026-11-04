@@ -279,3 +279,25 @@ limited VRAM carve-out forces allocation failure and verifies existing
 mappings survive without a partially mapped new range. It also checks SI's
 two-level directory and VRAM-offset leaf format. Eleven Linux gpud regression
 tests pass. Persistent serving and RADV/GPU composition remain pending.
+
+## Persistent device lifecycle
+
+Boot 39 accepted `gpud init --discovery /discovery.bin 0000:04:00.0`
+through the normal Device interface. Van Gogh requires dross and an explicit
+discovery capture; other IDs still pass the Tahiti guard. The retained device
+owns every BAR, firmware, VBIOS, DMA and IRQ callback allocation until close.
+The IRQ context is heap-stable, and close stops all queues and joins its worker
+before releasing backing. Shutdown also checks GFX and the single SDMA engine
+for idle with bounded waits.
+
+The VBIOS clock table supplies the 100,000 kHz timestamp reference. Device
+queries report eight active CUs, two RBs, APU memory, discovery IP versions and
+the cached GB_ADDR_CONFIG register. The client allocator starts above the
+64 MiB kernel reservation. This establishes the lifecycle and query adapter;
+it does not establish RADV rendering or GPU composition. Eleven Linux musl
+regressions and the real-VBIOS clock parser check passed. Boot 39 reran all
+12 ready rings, observed 37 MSI notifications during its complete lifetime,
+closed with result 0 and returned to SteamOS. Its exact image, source and camera
+frames are in `results/deck-20261103/boot39` (console frame 65). Boot 38 used
+the same image but its camera window missed the native boot, so acceptance is
+based on the repeated cold power-cycle capture.

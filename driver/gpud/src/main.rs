@@ -25,7 +25,7 @@ mod supervisor;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(about = "Userspace driver server for the Mac Pro 6,1's FirePro D700s")]
@@ -95,6 +95,9 @@ enum Command {
         /// Default: /run/gpud/ADDRESS.sock, where libgpud_drm.so looks for every GPU.
         #[arg(long)]
         socket: Option<String>,
+        /// Captured IP discovery metadata required by Van Gogh.
+        #[arg(long)]
+        discovery: Option<PathBuf>,
     },
     /// Bring the GPU up with Linux's SI code (memory controller, GART, interrupts, GFX and DMA rings) and run the
     /// ring and IB tests.
@@ -104,6 +107,9 @@ enum Command {
         /// Directory holding amdgpu/tahiti_*.bin.
         #[arg(long, default_value = "/lib/firmware")]
         firmware_dir: String,
+        /// Captured IP discovery metadata required by Van Gogh.
+        #[arg(long)]
+        discovery: Option<PathBuf>,
     },
 }
 
@@ -162,10 +168,10 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Init { address, firmware_dir } => run_init(&address, &firmware_dir),
-        Command::Serve { address, firmware_dir, socket } => {
+        Command::Init { address, firmware_dir, discovery } => run_init(&address, &firmware_dir, discovery.as_deref()),
+        Command::Serve { address, firmware_dir, socket, discovery } => {
             let socket = socket.unwrap_or_else(|| format!("/run/gpud/{address}.sock"));
-            run_serve(&address, &firmware_dir, &socket)
+            run_serve(&address, &firmware_dir, &socket, discovery.as_deref())
         }
         Command::DmaSmoke { address } => {
             let failed = run_dma_smoke(&address)?;
@@ -179,13 +185,14 @@ fn main() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_init(address: &str, firmware_dir: &str) -> Result<()> {
+fn run_init(address: &str, firmware_dir: &str, discovery: Option<&Path>) -> Result<()> {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
     hw::log("debug", "opened");
-    let device = hw::Device::create(Arc::from(dev), Arc::from(dma), firmware_dir)?;
+    let discovery = discovery.map(std::fs::read).transpose()?;
+    let device = hw::Device::create(Arc::from(dev), Arc::from(dma), firmware_dir, discovery.as_deref())?;
     hw::log("debug", "created");
     let t0 = Instant::now();
     device.init()?;
@@ -205,20 +212,21 @@ fn run_init(address: &str, firmware_dir: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_serve(address: &str, firmware_dir: &str, socket: &str) -> Result<()> {
+fn run_serve(address: &str, firmware_dir: &str, socket: &str, discovery: Option<&Path>) -> Result<()> {
     use std::sync::Arc;
 
     let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
-    serve::run(Arc::from(dev), Arc::from(dma), firmware_dir, socket)
+    let discovery = discovery.map(std::fs::read).transpose()?;
+    serve::run(Arc::from(dev), Arc::from(dma), firmware_dir, socket, discovery.as_deref())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_serve(_: &str, _: &str, _: &str) -> Result<()> {
+fn run_serve(_: &str, _: &str, _: &str, _: Option<&Path>) -> Result<()> {
     anyhow::bail!("gpud serve needs Linux (VFIO)")
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_init(_: &str, _: &str) -> Result<()> {
+fn run_init(_: &str, _: &str, _: Option<&Path>) -> Result<()> {
     anyhow::bail!("gpud init needs Linux (VFIO)")
 }
 

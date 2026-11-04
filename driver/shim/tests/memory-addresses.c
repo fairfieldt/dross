@@ -69,6 +69,9 @@ int main(int argc, char **argv)
 		fclose(file);
 		adev->flags = AMD_IS_APU; adev->is_atom_fw = true;
 		assert(amdgpu_atombios_init(adev) == 0);
+		assert(amdgpu_atomfirmware_get_clock_info(adev) == 0);
+		assert(adev->clock.spll.reference_freq > 0);
+		printf("ATOM: reference clock %u0 kHz\n", adev->clock.spll.reference_freq);
 		int width = 0, type = 0, vendor = 0;
 		assert(amdgpu_gmc_get_vram_info(adev, &width, &type, &vendor) == 0);
 		assert(width == 128 && type == AMDGPU_VRAM_TYPE_LPDDR5);

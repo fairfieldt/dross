@@ -44,7 +44,7 @@ def main():
             entry.size, entry.mode = len(firmware), 0o444
             archive.addfile(entry, io.BytesIO(firmware))
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd']}
-    command = ('deck-sdma-test --graphics --discovery /discovery.bin' if args.graphics_firmware else
+    command = ('init --discovery /discovery.bin' if args.graphics_firmware else
                'deck-sdma-test --discovery /discovery.bin' if args.sdma_firmware else
                'deck-memory-test --discovery /discovery.bin' if args.memory else
                'deck-display-test --discovery /discovery.bin' if args.display
