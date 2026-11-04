@@ -93,6 +93,16 @@ struct Frame {
     contacts: [Option<(u8, u16, u16)>; 16],
 }
 impl Touch {
+    /// End the followed contact and discard partial frames at a power boundary.
+    pub fn release(&mut self) -> Option<Contact> {
+        self.frame = None;
+        self.active.take().map(|id| Contact {
+            id,
+            x: self.last.0,
+            y: self.last.1,
+            down: false,
+        })
+    }
     pub fn report(&mut self, bytes: &[u8]) -> Option<Contact> {
         if bytes.len() != 60 || bytes[0] != 1 || bytes[59] > 16 {
             return None;
@@ -233,6 +243,29 @@ mod tests {
         );
     }
     #[test]
+    fn power_boundary_releases_contact_once_and_drops_incomplete_frame() {
+        let mut t = Touch::default();
+        t.report(&packet(7, 200, 300));
+        assert_eq!(
+            t.release(),
+            Some(Contact {
+                id: 7,
+                x: 300,
+                y: 599,
+                down: false
+            })
+        );
+        assert_eq!(t.release(), None);
+        let mut partial = packet(2, 100, 200);
+        partial[59] = 5;
+        assert_eq!(t.report(&partial), None);
+        assert_eq!(t.release(), None);
+        let mut continuation = packet(7, 200, 300);
+        continuation[59] = 0;
+        assert_eq!(t.report(&continuation), None);
+        assert_eq!(t.report(&packet(1, 200, 300)).unwrap().id, 1);
+    }
+    #[test]
     fn controller_buttons_and_signed_axes() {
         let mut p = [0; 64];
         p[..4].copy_from_slice(&[1, 0, 9, 64]);
@@ -259,3 +292,5 @@ pub mod witness;
 mod descriptor_tests;
 
 pub mod i2c_hid;
+
+pub mod power;
