@@ -45,10 +45,23 @@ fn main(handle: Handle) -> i32 {
     let b = Bootstrap::read(handle).expect("GPU PM bootstrap");
     let _ = sys::close(handle);
     match check(&b) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if let Some(ready) = b.handle("ready") {
+                if let Err(error) = sys::channel_write(ready, b"gpu-pmcheck ready\n", &[]) {
+                    println!("gpu-pmcheck: completion delivery failed {error:?}; retaining capabilities");
+                    retain();
+                }
+            }
+            0
+        }
         Err(error) => {
-            println!("gpu-pmcheck: failed {error:?}");
-            1
+            println!("gpu-pmcheck: failed {error:?}; retaining capabilities until reset");
+            retain()
         }
     }
+}
+
+fn retain() -> ! {
+    let notify = sys::notify_create().expect("GPU acceptance retention wait");
+    loop { let _ = sys::notify_wait(notify, dross_rt::FOREVER); }
 }
