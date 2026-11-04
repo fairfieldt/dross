@@ -1,5 +1,74 @@
 # Hardware references
 
+The bounded EP0 protocol-STALL cleanup follows `finish_td`,
+`xhci_halted_host_endpoint`, `xhci_handle_cmd_reset_ep`, and
+`xhci_handle_cmd_set_deq` in Linux
+`5619b098e2fbf3a23bf13d91897056a1fe238c6d`,
+`drivers/usb/host/xhci-ring.c` (SHA-256
+`7460fb5f3e70cf944c3cb8381615d680b9e61d878b8069ee228c6dd575422a68`).
+Every control STALL halts the host endpoint, including a device-side protocol
+STALL on EP0. Reset Endpoint followed by Set TR Dequeue Pointer skips the
+completed failed TD. The output-context address must match the requested
+producer. This recovery does not make the failed USB request successful and
+does not authorize an automatic retry, device reset, or ring retirement.
+
+The resume timing audit used the same commit's `drivers/usb/core/hub.c`
+(SHA-256 `48ddf7d03c2134845831042b025bd7689e981dd9413f8a4e70a83dffaee2d64c`)
+and `include/linux/usb.h`
+(`7eb44ab582cdcb6039d72bfed947a4e1a396a89cc0b9727d090f0f4998c2bc00`).
+`usb_port_resume` waits the 40 ms resume timeout and the subsequent 10 ms
+recovery interval. `finish_port_resume` requires standard device GET_STATUS;
+its optional persistent-device fallback resets and verifies the whole device.
+The boot90 diagnostic retains the status proof and does not implement that
+fallback. No additional normal-resume delay was added for the keyboard in boot88.
+
+The subsequent HID-only reset-and-verify path follows that fallback and
+`usb_reset_and_verify_device`/`descriptors_changed` in the same Linux `hub.c`,
+and `hid_post_reset` in `drivers/hid/usbhid/hid-core.c` (SHA-256
+`d543b0101776c074f2e3d309558aa072ed46f585bec117ad1d8afdb41cfcbc42`).
+The latter verifies unchanged HID report bytes before restarting input.
+`xhci_discover_or_reset_device` in `drivers/usb/host/xhci.c` (SHA-256
+`447f1427e5f1d6184d9644f9a7b0519e47d432791b266777d597aec2cb25a6bd`)
+handles the host's non-EP0 resources after Reset Device. The Rust path retains
+and reuses its backing after checked disable instead of freeing those rings.
+
+[Intel xHCI 1.1](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
+sections 4.6.5/4.6.11 and 4.8.3, define the Address Device, Reset Device and
+endpoint-state transitions. Software stops endpoint activity before the leaf
+port reset. A successful Reset Device completion and output context must prove
+the old endpoints disabled before ring reuse. Address Device receives the
+retained EP0 producer/DCS. Input TDs restart only after identity/state proofs.
+
+`xhci_queue_ctrl_tx` in the pinned `xhci-ring.c` sets Data Stage ISP; the new
+Rust control-event tracker similarly consumes the short event before Status.
+Cold snapshot and resume identity reads require the exact requested byte
+count. No GPL source bodies are compiled or copied into the driver.
+
+The `tests/data/keyboard-04d9-2013-*` fixtures are read-only cached SteamOS
+sysfs descriptors archived at `results/deck-20261104/keyboard-04d9-2013/`.
+The 77 USB descriptor bytes contain the 18-byte device and 59-byte config.
+Report fixtures are named by configuration interface number: cached HID node0
+is interface1's 166-byte consumer report, while node1 is interface0's 62-byte
+keyboard report. The native snapshot reads by interface number directly.
+
+| Fixture | SHA-256 |
+|---|---|
+| `keyboard-04d9-2013-usb.bin` | `7cf345445dd9b77909cc21e3a4677b44dc158fb63b1c261b77566318d7da5c37` |
+| `keyboard-04d9-2013-interface0-report.bin` | `f9655a3edfbbd6456802a9643cd138ee859aa1f1ae03bc21c522edfac1343ae2` |
+| `keyboard-04d9-2013-interface1-report.bin` | `53769025a397fb276e5ac1c8e1fea5398395dbd7ea37405f9c334edf77674099` |
+
+Native92 accepted the complete retained reset lifecycle on this exact keyboard
+in `hid-reset-d8da7339` (binary SHA-256
+`d8da73394a2ae3fd08fec28fc8c5cebff36ac8ba47c6f78e73c7a4f78bc983e6`,
+frozen source SHA-256
+`ebf6c9e312acdc33a335f78de4f2c7f0d668283d2493114604e34c4eae4003a4`).
+See `results/deck-20261104/boot92/native-latest-log.txt` and
+`ethernet-after-acpi-abort.json`. The reset/state/identity/class/status proofs,
+fresh queue ordering, full graph acknowledgement and exact Ethernet transfer
+passed. This does not establish physical HID input after reset, other devices'
+reset behavior or actual S3 survival. Code and fixtures remain byte-identical
+to the frozen archive; the acceptance documentation is updated separately.
+
 The retained hub-tree resume additionally follows Linux's `usb_port_resume`
 and `finish_port_resume`: inspect the parent's downstream status, leave U3 or
 USB2 suspend, clear the corresponding wake change, wait recovery and probe
@@ -14,8 +83,10 @@ The Deck reference cache inputs used for this path are:
 Exact parent hub/port identity is retained during enumeration, including
 ports above 15 whose xHCI route nibble is saturated. Wake operations share one
 two-second tree deadline. Failed EP0 probes retain their DMA buffer in the
-controller owner and enter its existing quarantine path; they do not license
-endpoint refill, buffer retirement or device re-enumeration.
+controller owner. Uncertain or unsupported failures enter its existing
+quarantine path and license no endpoint refill or buffer retirement. Only a
+completed STALL with successful cleanup and a complete qualified HID snapshot
+may follow the checked leaf reset path above.
 
 The Rust driver is new MIT-licensed code. Linux and QEMU are references and test
 tools; their driver code is not compiled or linked into `usbd`.
@@ -39,12 +110,12 @@ The USB hub and Ethernet work consulted Linux commit
 
 QEMU v11.1.0 `hw/usb/dev-network.c` provides the CDC-ECM acceptance device. The
 test chooses ECM by descriptors rather than assuming an index or configuration
-value. Realtek configuration availability and the Anker's high-speed/SuperSpeed
-hub behavior still need physical acceptance. The owner's Anker A8380 RTL8153
+value. The owner's Anker A8380 RTL8153
 SuperSpeed descriptors are captured in `tests/data/anker-rtl8153-superspeed.bin`.
 They confirm and test parsing of ECM configuration 2, bulk maximum packet size
-1024 and bursts of four packets. This is descriptor evidence, not a physical
-link or packet test.
+1024 and bursts of four packets. The fixture itself is descriptor evidence;
+the later native hub/link/packet acceptance in boots69/79/92 is recorded in
+POWER.md.
 
 The driver exposes the existing OETH v1 channel protocol described in
 `../../unix/ethernet/PROTOCOL.md`. It is one Ethernet-port capability; clients

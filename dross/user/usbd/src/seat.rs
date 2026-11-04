@@ -88,6 +88,26 @@ impl Seat {
         self.pending_gamepad=Some(Input::Gamepad{buttons:state.buttons,axes:state.axes});
         self.flush_keyboard();
     }
+    /// A reset loses the old device's held input state. Deliver releases before
+    /// fresh leaf TDs or a successful resume acknowledgement; do not leave a
+    /// repeating key active across reset or drop a pointer release under load.
+    pub fn release_reset_hid(&mut self,keyboard:bool,mouse:bool,end:u64)->Result<(),dross_rt::Error> {
+        if keyboard {self.held=None;self.pending_keyboard=None;}
+        for input in [keyboard.then_some(Input::KeyboardState{modifiers:0,keys:[0;6]}),
+            mouse.then_some(Input::Pointer{x:self.x,y:self.y,down:false})].into_iter().flatten() {
+            let bytes=Packet::new(0,0,Message::Input(input)).encode().map_err(|_|dross_rt::Error::InvalidArgs)?;
+            loop {
+                match sys::channel_write(self.ch,&bytes,&[]) {
+                    Ok(())=>break,
+                    Err(dross_rt::Error::ShouldWait) if sys::clock()<end=>sys::yield_now(),
+                    Err(dross_rt::Error::ShouldWait)=>return Err(dross_rt::Error::TimedOut),
+                    Err(error)=>return Err(error),
+                }
+            }
+        }
+        if mouse {self.down=false;}
+        Ok(())
+    }
     fn flush_keyboard(&mut self) {
         if let Some(input)=self.pending_keyboard {
             if let Ok(bytes)=Packet::new(0,0,Message::Input(input)).encode() {
