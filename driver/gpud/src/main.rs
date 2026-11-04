@@ -36,6 +36,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check firmware-mode DCN scanout flips and restore the original surface.
+    DeckDisplayTest {
+        address: String,
+        #[arg(long)]
+        discovery: PathBuf,
+    },
     /// Decode a captured AMD IP discovery binary without opening hardware.
     Discovery {
         /// Linux debugfs amdgpu_discovery blob, copied while amdgpu owns the GPU.
@@ -87,6 +93,17 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::DeckDisplayTest { address, discovery } => {
+            #[cfg(target_os = "linux")]
+            {
+                anyhow::ensure!(gpud_platform::on_dross(), "display acceptance requires dross");
+                let bytes = std::fs::read(discovery)?;
+                let (_dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
+                vangogh::display_test(&*dev, &bytes)
+            }
+            #[cfg(not(target_os = "linux"))]
+            { let _ = (address, discovery); anyhow::bail!("display acceptance requires dross"); }
+        }
         Command::Discovery { path } => {
             let d = gpud_platform::discovery::Discovery::parse(&std::fs::read(path)?)?;
             println!("binary {}.{}, IP table v{}, {} bytes", d.binary_version[0],

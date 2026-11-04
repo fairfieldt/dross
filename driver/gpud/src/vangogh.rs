@@ -47,6 +47,52 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, discovery: Option<&[u8]>)
     Ok((mib == 0 || mib == u32::MAX) as u32)
 }
 
+/// Bounded display acceptance; the CPU fills these buffers. GPU rendering is
+/// brought up separately and must not be inferred from a successful flip.
+#[cfg(target_os = "linux")]
+pub fn display_test(dev: &dyn PciDevice, bytes: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(dev.config_u16(0)? == 0x1002 && dev.config_u16(2)? == DEVICE, "expected Van Gogh");
+    let d = gpud_platform::discovery::Discovery::parse(bytes)?;
+    let find = |id| d.ips.iter().find(|ip| ip.hw_id == id && ip.instance == 0)
+        .ok_or_else(|| anyhow::anyhow!("missing IP {id}"));
+    let regs = dev.map(Region::Bar(REGISTER_BAR))?;
+    let hub = crate::soc15::hub_probe(&regs, find(11)?, find(34)?)?;
+    let vram = dev.map(Region::Bar(0))?;
+    let (mut scanout, surface) = crate::dcn::Scanout::acquire(&regs, find(271)?)?;
+    let size = surface.pitch_field as u64 * surface.height as u64 * 4;
+    let original = surface.address.checked_sub(hub.framebuffer)
+        .ok_or_else(|| anyhow::anyhow!("scanout precedes framebuffer base"))?;
+    const START: u64 = 16 << 20;
+    const STEP: u64 = 8 << 20;
+    anyhow::ensure!(original.checked_add(size).is_some_and(|end| end <= START)
+        && START + STEP + size <= vram.len() as u64, "display buffer ranges overlap or exceed BAR0");
+    println!("display-test: {}x{}, stride {}; FB {:#x}; physical high {:#x} low {:#x}",
+        surface.width, surface.height, surface.pitch_field, hub.framebuffer,
+        hub.physical >> 32, hub.physical as u32);
+    for buffer in 0..2u64 {
+        let offset = START + buffer * STEP;
+        for y in 0..surface.height {
+            for x in 0..surface.pitch_field {
+                let color = if x >= surface.width { 0 } else if (x / 80 + y / 80) & 1 == 0 {
+                    if buffer == 0 { 0xff_20_80_e0 } else { 0xff_e0_80_20 }
+                } else { 0xff_20_20_20 };
+                vram.write32(offset as usize + (y * surface.pitch_field + x) as usize * 4, color);
+            }
+        }
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    for buffer in [0, 1, 0] {
+        let address = hub.framebuffer.checked_add(START + buffer * STEP)
+            .ok_or_else(|| anyhow::anyhow!("display address overflow"))?;
+        scanout.flip(address)?;
+        println!("display-test: buffer {buffer} latched at {address:#x}");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+    scanout.restore()?;
+    println!("display-test: original surface restored");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

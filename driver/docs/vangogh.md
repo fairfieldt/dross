@@ -121,6 +121,21 @@ yet. Host checks use the actual DMU bases and cover decode, unchanged register
 memory and out-of-range rejection. Images/source/camera evidence are in
 `results/deck-20261103/boot22`.
 
+Boot 24 accepted the firmware-mode handoff on the physical panel. The bounded
+`gpud deck-display-test --discovery /discovery.bin 0000:04:00.0` test filled
+two separate BAR0 buffers at 16/24 MiB, latched MC addresses `0xf401000000`
+and `0xf401800000`, displayed blue/orange/blue checkerboards and restored the
+original console surface. Each flip required the matching in-use address and
+cleared pending bit within 250 ms. Pitch/timing/format/tiling were preserved;
+the clear checkerboards confirm a raw stride of 832 for this firmware mode.
+The physical framebuffer-base getter returned `0x440000000` (17 GiB), distinct
+from both the MC base and the CPU BAR aperture. The test exits 0 and the native
+image reboots; it does not enable a GPU rendering engine. The acquisition guard
+rejects other modes, multiple surfaces, encryption, locked/pending updates and
+unsupported layouts before writes. All 11 Linux gpud checks passed, including
+these rejection cases. Build with `python3 deck/build-gpu-probe.py --display`.
+Camera, image and exact source are in `results/deck-20261103/boot24`.
+
 The previously captured Deck VFCT does pass the existing VBIOS parser: exact
 `0000:04:00.0`/`1002:163f` selection returns a 45,056-byte ATOM image, header
 `0x18c`, part `113-AMDAerithJ-005`. This is an offline check of the actual

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a bounded, read-only Van Gogh probe on the native Linux ABI. Does not select a boot entry."""
 from pathlib import Path
+import argparse
 import io
 import subprocess
 import tarfile
@@ -10,6 +11,9 @@ OUT = ROOT / 'target/deck-gpu-probe'
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--display', action='store_true', help='test scanout flips and restoration')
+    args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     driver = ROOT.parent / 'driver'
     subprocess.run(['sh', 'gpud/build-musl.sh'], cwd=driver, check=True)
@@ -28,11 +32,13 @@ def main():
         entry.mode = 0o444
         archive.addfile(entry, io.BytesIO(discovery))
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd']}
+    command = ('deck-display-test --discovery /discovery.bin' if args.display
+               else 'probe --read-only --discovery /discovery.bin')
     files.update({'dross.elf': (binaries / 'dross').read_bytes(),
         'rootfs.tar': rootfs.getvalue(),
         'gpud': (driver / 'target/gpud-musl/bin/gpud').read_bytes(),
         'watchdog.seconds': b'120\n', 'boot.trace': b'1\n',
-        'init.conf': b'native usbd\ncheck gpud 0 probe --read-only --discovery /discovery.bin 0000:04:00.0\nsleep 5000\nreboot\n'})
+        'init.conf': f'native usbd\ncheck gpud 0 {command} 0000:04:00.0\nsleep 5000\nreboot\n'.encode()})
     package(files, target, OUT)
 
 

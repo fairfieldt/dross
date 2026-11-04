@@ -1,4 +1,4 @@
-//! DCN 3.0.1 current-mode intake, without changing a display register.
+//! DCN 3.0.1 current-mode intake and bounded firmware-mode surface handoff.
 //! Register/field facts: Linux dcn_3_0_1_{offset,sh_mask}.h and
 //! display/dc/hubp/dcn20/dcn20_hubp.c (size, rotation, address and read_state).
 use gpud_platform::{Mmio, discovery::Ip};
@@ -35,6 +35,88 @@ const ADDRESS: u32 = 0x60a;
 const SURFACE_CONTROL: u32 = 0x61a;
 const FLIP: u32 = 0x61b;
 const IN_USE: u32 = 0x625;
+
+/// Preserve firmware timing, pitch and tiling. Only the surface address and
+/// flip mode are changed, using hubp3_program_surface_flip_and_addr ordering.
+#[cfg(target_os = "linux")]
+pub struct Scanout<'a> {
+    regs: &'a Mmio,
+    low: usize,
+    high: usize,
+    flip: usize,
+    in_use: usize,
+    in_use_high: usize,
+    saved_address: u64,
+    saved_flip: u32,
+    changed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> Scanout<'a> {
+    pub fn acquire(regs: &'a Mmio, ip: &Ip) -> anyhow::Result<(Self, Surface)> {
+        let mut active = read(regs, ip)?.into_iter().filter(|s| s.width != 0 && s.height != 0);
+        let s = active.next().ok_or_else(|| anyhow::anyhow!("no active DCN surface"))?;
+        anyhow::ensure!(active.next().is_none(), "multiple DCN surfaces are active");
+        // Start with the accepted LCD firmware mode. In particular, do not
+        // reinterpret or reprogram its pitch field as a Linux pitch input.
+        anyhow::ensure!(!s.blank && s.width == 800 && s.height == 1280 && s.pitch_field == 832
+            && s.format == 8 && s.rotation == 0 && !s.mirror && s.swizzle == 0
+            && !s.compressed && s.vmid == 0 && s.address != 0 && s.address == s.in_use,
+            "unsupported firmware surface");
+        anyhow::ensure!(s.flip & (1 | 0x100 | 0x200) == 0, "DCN update is locked or pending");
+        let offset = |reg| ip.register_offset(2, reg + s.pipe * STRIDE, regs.len());
+        let control = offset(SURFACE_CONTROL)?;
+        anyhow::ensure!(regs.read32(control) & 0xf0001 == 0, "encrypted surface is unsupported");
+        Ok((Self { regs, low: offset(ADDRESS)?, high: offset(ADDRESS + 1)?, flip: offset(FLIP)?,
+            in_use: offset(IN_USE)?, in_use_high: offset(IN_USE + 1)?,
+            saved_address: s.address, saved_flip: s.flip, changed: false }, s))
+    }
+
+    fn program(&self, address: u64) {
+        // No stereo and a vblank-latched flip. Preserve all other firmware bits.
+        self.regs.write32(self.flip, self.saved_flip & !(2 | 0x3000 | 0x10000));
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.regs.write32(self.high, (address >> 32) as u32);
+        self.regs.write32(self.low, address as u32);
+        let _ = self.regs.read32(self.flip); // flush posted writes
+    }
+
+    fn wait(&self, address: u64) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            let high = self.regs.read32(self.in_use_high) & 0xffff;
+            let low = self.regs.read32(self.in_use);
+            if high == self.regs.read32(self.in_use_high) & 0xffff
+                && ((high as u64) << 32 | low as u64) == address
+                && self.regs.read32(self.flip) & 0x100 == 0 { return Ok(()); }
+            anyhow::ensure!(std::time::Instant::now() < deadline, "DCN flip did not latch");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// The caller owns and retains the VRAM backing until scanout is restored.
+    pub fn flip(&mut self, address: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(address != 0 && address < (1 << 48) && address & 0xff == 0,
+            "invalid DCN surface address");
+        self.changed = true;
+        self.program(address);
+        self.wait(address)
+    }
+
+    pub fn restore(&mut self) -> anyhow::Result<()> {
+        if !self.changed { return Ok(()); }
+        self.program(self.saved_address);
+        let result = self.wait(self.saved_address);
+        self.regs.write32(self.flip, self.saved_flip);
+        if result.is_ok() { self.changed = false; }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Scanout<'_> {
+    fn drop(&mut self) { let _ = self.restore(); }
+}
 
 pub fn read(regs: &Mmio, ip: &Ip) -> anyhow::Result<Vec<Surface>> {
     anyhow::ensure!(ip.die == 0 && ip.hw_id == 271 && ip.instance == 0 && ip.version == [3, 0, 1],
@@ -100,5 +182,36 @@ mod tests {
         assert_eq!(after, before);
         ip.bases[2] = 0xffff_ffff;
         assert!(read(&regs, &ip).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scanout_rejects_unsupported_or_pending_modes_before_writes() {
+        let discovery = Discovery::parse(include_bytes!("../../platform/tests/data/steamdeck-lcd-discovery.bin")).unwrap();
+        let ip = discovery.ips.into_iter().find(|ip| ip.hw_id == 271).unwrap();
+        let dev = MockDevice::new("0000:04:00.0".parse().unwrap(), 0x1002, 0x163f, &[(5, 512 << 10)]);
+        let regs = dev.map(Region::Bar(5)).unwrap();
+        let offset = |reg| ip.register_offset(2, reg, regs.len()).unwrap();
+        regs.write32(offset(VIEWPORT), 800 | 1280 << 16);
+        regs.write32(offset(PITCH), 832);
+        regs.write32(offset(CONFIG), 8);
+        regs.write32(offset(ADDRESS + 1), 0xf4);
+        regs.write32(offset(IN_USE + 1), 0xf4);
+        // Acquiring and dropping an unchanged surface must do no writes.
+        let mut before = vec![0; regs.len()/4]; regs.read_dwords(0, &mut before);
+        drop(Scanout::acquire(&regs, &ip).unwrap());
+        let mut after = vec![0; regs.len()/4]; regs.read_dwords(0, &mut after);
+        assert_eq!(after, before);
+        for (reg, bad) in [(FLIP, 0x100), (FLIP, 1), (FLIP, 0x200), (TILING, 4),
+            (SURFACE_CONTROL, 2), (SURFACE_CONTROL, 1), (VMID, 1), (PITCH, 831),
+            (CONFIG, 8 | 1 << 8), (VIEWPORT + STRIDE, 800 | 1280 << 16)] {
+            let saved = regs.read32(offset(reg));
+            regs.write32(offset(reg), bad);
+            regs.read_dwords(0, &mut before);
+            assert!(Scanout::acquire(&regs, &ip).is_err(), "register {reg:#x}");
+            regs.read_dwords(0, &mut after);
+            assert_eq!(after, before);
+            regs.write32(offset(reg), saved);
+        }
     }
 }
