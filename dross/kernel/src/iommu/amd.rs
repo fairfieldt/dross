@@ -9,7 +9,7 @@
 
 use crate::{firmware::Acpi, mem, memory::Memory, println};
 use acpi::ivrs::{Block, Hardware, Ivrs};
-use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     cell::Cell,
     sync::atomic::{AtomicBool, AtomicU16, Ordering},

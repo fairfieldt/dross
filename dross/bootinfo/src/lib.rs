@@ -7,13 +7,16 @@
 //! physical unless the field says otherwise.
 #![no_std]
 
+mod region_map;
+pub use region_map::{RegionMap, RegionMapError};
+
 /// Where the direct map of physical memory starts (PML4 slot 256).
 pub const DIRECT_MAP: u64 = 0xffff_8000_0000_0000;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"DROSSBI2");
 
-/// UEFI memory types the loader allocates its handover in, so the kernel can tell them apart (UEFI reserves
-/// 0x8000_0000 and up for OS loaders).
+/// Legacy loader type, still recognized when decoding old handovers. New loaders allocate LoaderData and
+/// mark their recorded allocation ranges as RegionKind::Kernel after leaving firmware.
 pub const EFI_KERNEL_TYPE: u32 = 0x8000_0001;
 
 #[repr(u32)]

@@ -1,11 +1,12 @@
-//! The kernel log: COM1 at 115200 8N1 (QEMU's `-serial`) and the firmware framebuffer. A Mac Pro has no UART
-//! behind 0x3f8; the writes go nowhere and the line-status read returns all ones, so nothing waits.
+//! The kernel log: a loopback-verified COM1 at 115200 8N1 (QEMU's `-serial`) and the firmware framebuffer.
+//! Machines without a UART may read either zero or all ones from its line-status port.
 
 use core::fmt::{self, Write};
 use spin::Mutex;
 use x86_64::instructions::port::Port;
 
 const COM1: u16 = 0x3f8;
+static UART_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 struct Serial {
     fb: Option<crate::fbcon::Console>,
@@ -13,15 +14,19 @@ struct Serial {
 
 impl Serial {
     fn put(&mut self, b: u8) {
-        // SAFETY: COM1's registers; bounded wait for the transmit holding register.
-        unsafe {
-            let mut lsr = Port::<u8>::new(COM1 + 5);
-            for _ in 0..100_000 {
-                if lsr.read() & 0x20 != 0 {
-                    break;
+        // Some AMD machines return zero for an absent UART. Do not spend the
+        // full transmit timeout on every framebuffer character in that case.
+        if UART_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: COM1 was verified during init; the transmit wait is bounded.
+            unsafe {
+                let mut lsr = Port::<u8>::new(COM1 + 5);
+                for _ in 0..100_000 {
+                    if lsr.read() & 0x20 != 0 {
+                        break;
+                    }
                 }
+                Port::<u8>::new(COM1).write(b);
             }
-            Port::<u8>::new(COM1).write(b);
         }
         if let Some(fb) = &mut self.fb {
             if !crate::fbcon::claimed() || EMERGENCY.load(core::sync::atomic::Ordering::Relaxed) {
@@ -52,6 +57,19 @@ pub fn init(fb: &bootinfo::Framebuffer) {
         for (reg, v) in [(1, 0x00u8), (3, 0x80), (0, 0x01), (1, 0x00), (3, 0x03), (2, 0xc7), (4, 0x03)] {
             Port::<u8>::new(COM1 + reg).write(v);
         }
+        // A 16550 loopback proves the data path, rather than treating a floating
+        // line-status value as an idle UART. Loopback does not drive the pins.
+        Port::<u8>::new(COM1 + 4).write(0x1e);
+        Port::<u8>::new(COM1).write(0xae);
+        let mut ready = false;
+        for _ in 0..4096 {
+            if Port::<u8>::new(COM1 + 5).read() & 1 != 0 {
+                ready = Port::<u8>::new(COM1).read() == 0xae;
+                break;
+            }
+        }
+        Port::<u8>::new(COM1 + 4).write(0x03);
+        UART_READY.store(ready, core::sync::atomic::Ordering::Relaxed);
     }
 }
 

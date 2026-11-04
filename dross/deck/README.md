@@ -49,6 +49,19 @@ recovered to SteamOS without an AC cycle. `/sys/class/watchdog/watchdog0/bootsta
 was 32 (hardware watchdog reset). This proves recovery from that attempted
 handoff, not successful kernel execution or post-EBS timer operation.
 
+Boots 9–10 isolated a separate firmware handoff failure. A runtime variable
+checkpoint stayed at stage 0, and a raw CF9 reset immediately after the exit
+call was never reached; the hardware watchdog recovered both attempts. Boot 11
+changed only the handover allocation type from OS-defined `0x80000001` to
+standard EFI LoaderData and kept that reset probe. It returned to SteamOS
+within 45 seconds with watchdog bootstatus 0, establishing that the exit call
+returned. This matches [uefi-rs issue 1375](https://github.com/rust-osdev/uefi-rs/issues/1375).
+The reset probe was removed. The loader now records every handover allocation
+and splits the final EFI descriptors to mark those exact pages Kernel in
+BootInfo. It rejects overflow and missing allocations instead of truncating
+the map. Host checks cover reclaim safety, descriptor boundaries and errors;
+the eight-CPU xAPIC/native timer regression also passed.
+
 The Logitech C922 (`046d:085c`) on the development Mac sees the whole screen.
 Capture a frame with `sh scripts/deck-camera.sh OUTPUT.jpg` from the repository
 root. Use bounded continuous FFmpeg captures for short boot attempts so no
@@ -71,7 +84,13 @@ then asks the kernel to reset. It does not touch PCI or start DMA devices.
 `boot.trace` flushes `DROSS-BOOT.LOG` to the test volume before leaving firmware.
 After handoff, lower-right green/blue/magenta blocks mark ExitBootServices,
 watchdog rearming and the final jump; yellow marks kernel entry, before its
-console clears the panel. No filesystem or firmware calls happen after exit.
+console clears the panel. With `boot.trace` only, runtime-variable writes mark
+stages 0 (before exit), 1 (exit returned), 2 (watchdog rearmed), and 3 (before
+the page-table switch). `DrossBootTrace-14be9f1c-227c-4464-bb34-b563545be911`
+contains `DROS` and the stage byte, following efivarfs's four attribute bytes.
+No filesystem or boot-service calls happen after exit. `python3 deck/test-boot.py`
+checks the native timer, FAT trace and persisted stage in QEMU with a real FAT
+image; vvfat is unsuitable for repeated trace replacement.
 
 The image lives at `EFI/DROSS/DROSS.EFI` on the Cruzer. Test entry `BootD030`
 was created using `efibootmgr --create-only`; BootOrder remains
@@ -95,6 +114,18 @@ The first physical attempt stopped before any confirmed kernel output; it did
 not reach `boot ok`. Later, readable captures distinguished the pre-EBS watchdog
 panic from the remaining handoff problem. A camera-visible logo does not
 establish kernel progress.
+
+Boot 12 passed the physical CPU/timer check with the standard EFI allocations
+and explicit preservation map. The camera captured all eight CPUs online,
+the xAPIC timer self-test, AMD-Vi initialization at `0xa0200000`, native init,
+and `platform-smoke: timer wake passed; returning to firmware`, followed by
+`system: exit requested by init with code 0`. SteamOS returned with runtime
+stage 3 and watchdog bootstatus 0. This establishes kernel, SMP, timer and
+basic IOMMU initialization; physical USB DMA and networking still need their
+own acceptance. The early framebuffer uses an uncached BAR mapping, and COM1
+is enabled only after a bounded loopback test (the Deck reads status zero for
+its absent UART). The exact image, manifest, source patch and frames are in
+`results/deck-20261103/boot12`, with the completion visible in frame 39.
 
 The initial firmware inventory had no IVRS or IOMMU PCI function. On 2026-11-03,
 the exact installed F7A0131 image's `CbsSetupDxeFF3` IFR identified IOMMU at
