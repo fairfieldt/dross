@@ -226,7 +226,11 @@ The CPU server tracks damage: a change repaints and copies only what it touched.
 Pro the firmware framebuffer is uncachable (an MTRR covers it), so the copy dominates: with Doom
 running, a full-screen frame took 134 ms, 133 of it copying. Pointer motion now averages 11 ms a
 frame and dragging Doom 40 ms. Seat pointer motion between button changes merges into its newest
-position. The Vulkan server still paints every frame.
+position.
+
+The Vulkan server paints every frame and skips that copy: it flips to surfaces the GPU wrote. With
+the same load on the same machine it holds the display's 60 Hz, 16.6 ms worst frame, for pointer motion
+and for dragging. It is the direction for the desktop; the CPU server remains the fallback.
 
 Window policy paints through a renderer-independent Painter. The native server
 uses Canvas. The musl GPU server uses Vulkan graphics through Mesa/RADV and gpud;

@@ -5,6 +5,8 @@ use dross_rt::{Error, Handle, sys};
 use oscar_desktop::canvas::Rect;
 use oscar_desktop::protocol::{Input, MAX_PACKET, Message, Packet};
 
+const OPEN_TIMEOUT_MS: u64 = 30_000;
+
 pub enum Event {
     Input(Input),
     Focus(bool),
@@ -55,7 +57,8 @@ impl Window {
         )?;
         let mut bytes = vec![0; MAX_PACKET];
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-        let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, sys::after_ms(2000))?;
+        // A GPU window server loads its graphics stack before it answers.
+        let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, sys::after_ms(OPEN_TIMEOUT_MS))?;
         let decoded = Packet::decode(&bytes[..n]);
         let valid = matches!(&decoded,Ok(Packet {serial:1,window,message:Message::CreatedShared{width:w,height:h}}) if *window!=0 && *w==width && *h==height);
         if !valid || nh != 1 {
