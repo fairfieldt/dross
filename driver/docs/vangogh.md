@@ -213,3 +213,46 @@ The previously captured Deck VFCT does pass the existing VBIOS parser: exact
 `0000:04:00.0`/`1002:163f` selection returns a 45,056-byte ATOM image, header
 `0x18c`, part `113-AMDAerithJ-005`. This is an offline check of the actual
 firmware table; the ROM remains in the private results archive.
+
+## Graphics and PSP acceptance
+
+Boot 35 accepted Linux's unchanged GFX10 and PSP11 hardware blocks, the
+unchanged RLC firmware decoder, and selected upstream queue/MQD helpers.
+The native test initializes two graphics queues, eight compute queues, KIQ
+and SDMA. All twelve indirect-buffer write/fence tests passed, including
+doorbell-driven graphics and compute submission. The IRQ worker received
+16 MSI notifications. GFX and SDMA stopped, PSP released its TMR and ring,
+both GMC contexts disabled, and gpud exited 0. Exact source, firmware
+manifest, image, camera evidence and CPU regression logs are in
+`results/deck-20261103/boot35`.
+
+The compatibility layer now supplies Navi10 doorbell assignments, an actual
+BAR2 doorbell mapping, Linux queue ownership and MQD construction, and a
+bounded KIQ register-write/wait operation. DPM, GFXOFF and MES remain
+disabled. The PSP runner follows Linux's ring, TOC, TMR and firmware-load
+order, checks completion/status, and limits each command to 500 ms. Firmware
+payloads are copied into the private buffer only after the previous command
+completes. The TMR stays allocated until the engines stop and PSP releases it.
+
+Direct GFX firmware loading failed at PFP instruction-cache invalidation in
+boots 29/31/32. A GFXOFF-disallow request in boot 30 also timed out; neither
+that request nor the unsuccessful clock-ungating experiment remains in the
+path. The cold-start direct-loader test in boot 33 failed earlier at SDMA.
+PSP loading is therefore the accepted full-engine path. Boot 34 was staged
+but never selected: a CPU check rejected the padded PSP header, corrected
+before boot 35.
+
+CPU checks cover the Deck's queue geometry and 128-bit queue bitmaps, the
+captured CP/RLC firmware plus 42 invalid layouts, the ASD/TOC firmware plus
+14 invalid layouts, and the actual RLC decoder's restore-list offsets.
+Existing memory-address, SDMA-firmware and eleven Linux gpud regressions
+also pass. Imported hardware sources remain byte-identical to the pinned
+Linux baseline; hashes are in `linux/PROVENANCE.md`.
+
+Build with `python3 deck/build-gpu-probe.py --graphics-firmware DIRECTORY`,
+where the directory contains the nine captured `vangogh_*.bin` files for
+SDMA, PFP, ME, CE, MEC, MEC2, RLC, ASD and TOC. This runs
+`gpud deck-sdma-test --graphics --discovery /discovery.bin 0000:04:00.0`.
+The test still has a process-scoped lifecycle. Persistent driver service,
+four-level client address spaces, RADV initialization and GPU composition
+remain pending; the display flip acceptance used CPU-filled pixels.

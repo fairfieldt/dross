@@ -8,12 +8,16 @@
 #include "nbio_v7_2.h"
 #include "sdma_v5_2.h"
 #include "navi10_ih.h"
+#include "gfx_v10_0.h"
 
 extern const struct gpud_platform *lkpi_platform;
 extern int gpud_mem_create(struct amdgpu_device *, const struct gpud_device_info *);
 extern int gpud_mem_scratch_init(struct amdgpu_device *);
 extern const char *lkpi_firmware_dir;
 extern int gpud_ib_pool_init(struct amdgpu_device *);
+extern void gpud_nv_init_doorbell_index(struct amdgpu_device *);
+extern int gpud_vangogh_smu_probe(struct amdgpu_device *);
+extern void gpud_vangogh_gfx_status(struct amdgpu_device *);
 
 struct irq_context {
 	struct amdgpu_device *adev;
@@ -65,12 +69,15 @@ static int hwip(u32 id)
 	case 150: return UMC_HWIP;
 	case 42: return SDMA0_HWIP;
 	case 40: return OSSSYS_HWIP;
+	case 1: return MP1_HWIP;
+	case 4: return SMUIO_HWIP;
+	case 255: return MP0_HWIP;
 	default: return -1;
 	}
 }
 
 int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct gpud_device_info *info,
-	const struct gpud_ip *ips, size_t count, const u32 geometry[22], const struct gpud_test_irq *event)
+	const struct gpud_ip *ips, size_t count, const u32 geometry[22], const struct gpud_test_irq *event, int graphics)
 {
 	struct amdgpu_device *adev = NULL;
 	struct pci_dev pdev = {0};
@@ -84,6 +91,10 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	struct amdgpu_ip_block *dma_block = NULL;
 	struct amdgpu_ip_block *ih_block = NULL;
 	bool ih_sw = false, ih_hw = false, worker = false, vm_irq = false, sdma_irq = false;
+	struct amdgpu_ip_block *gfx_block = NULL;
+	bool gfx_sw = false, gfx_hw = false, doorbell = false;
+	bool ring_irq[AMDGPU_MAX_RINGS] = {0};
+	bool psp = false;
 	pthread_t thread;
 	struct irq_context irq = { .event = event };
 	bool sdma_test = event != NULL;
@@ -92,13 +103,16 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	    !info->vram || info->vram_size < (64 << 20) || !info->bios || !info->bios_size ||
 	    geometry[0] != 1 || geometry[16] != 1 || geometry[1] != 4 || geometry[2] != 0)
 		return -EINVAL;
+	if (graphics && (!event || !info->doorbell || info->doorbell_size != (2 << 20) ||
+	    !info->doorbell_bar_addr || ((uintptr_t)info->doorbell & 7))) return -EINVAL;
 	adev = calloc(1, sizeof(*adev));
 	if (!adev) return -ENOMEM;
 	for (size_t i = 0; i < count; i++) {
 		int ip = hwip(ips[i].hw_id);
 		if (ip < 0) continue;
 		unsigned expected = ip == GC_HWIP || ip == SDMA0_HWIP || ip == MMHUB_HWIP || ip == ATHUB_HWIP ? 3 :
-			ip == NBIO_HWIP ? 6 : ip == DCE_HWIP ? 5 : 2;
+			ip == NBIO_HWIP ? 6 : ip == DCE_HWIP || ip == MP1_HWIP || ip == MP0_HWIP ? 5 :
+			ip == SMUIO_HWIP && ips[i].instance == 0 ? 4 : 2;
 		if (ips[i].instance >= HWIP_MAX_INSTANCE || ips[i].count == 0 || ips[i].count > 16 ||
 		    ips[i].count != expected || adev->reg_offset[ip][ips[i].instance]) goto out;
 		adev->reg_offset[ip][ips[i].instance] = (u32 *)ips[i].bases;
@@ -111,6 +125,12 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	    amdgpu_ip_version(adev, UMC_HWIP, 0) != IP_VERSION(10, 0, 0)) goto out;
 	if (sdma_test && (amdgpu_ip_version(adev, SDMA0_HWIP, 0) != IP_VERSION(5, 2, 1) ||
 	    amdgpu_ip_version(adev, OSSSYS_HWIP, 0) != IP_VERSION(5, 2, 0) || !info->firmware_dir)) goto out;
+	if (graphics && (amdgpu_ip_version(adev, MP0_HWIP, 0) != IP_VERSION(11, 5, 0) ||
+	    amdgpu_ip_version(adev, MP1_HWIP, 0) != IP_VERSION(11, 5, 0) ||
+	    amdgpu_ip_version(adev, SMUIO_HWIP, 0) != IP_VERSION(11, 5, 0) ||
+	    adev->reg_offset[MP0_HWIP][0][0] > 0x1f000 ||
+	    adev->reg_offset[MP1_HWIP][0][0] > 0x1f000 ||
+	    adev->reg_offset[SMUIO_HWIP][0][0] > 0x1f000)) goto out;
 	/* Bound each required direct segment before an upstream register macro can
 	 * add its 32-bit offset. Unused SMN segments can legitimately be larger. */
 	if (adev->reg_offset[GC_HWIP][0][0] > 0x18000 ||
@@ -133,6 +153,33 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	adev->gfx.config.max_shader_engines = geometry[0];
 	adev->gfx.config.max_sh_per_se = geometry[16];
 	adev->gfx.config.max_cu_per_sh = 2 * (geometry[1] + geometry[2]);
+	adev->gfx.config.max_backends_per_se = geometry[3];
+	adev->gfx.config.max_texture_channel_caches = geometry[4];
+	adev->gfx.config.max_gprs = geometry[5];
+	adev->gfx.config.max_gs_threads = geometry[6];
+	adev->gfx.config.gs_vgt_table_depth = geometry[7];
+	adev->gfx.config.gs_prim_buffer_depth = geometry[8];
+	adev->gfx.config.double_offchip_lds_buf = geometry[10];
+	adev->gfx.cu_info.wave_front_size = geometry[11];
+	adev->gfx.cu_info.max_waves_per_simd = geometry[12];
+	adev->gfx.cu_info.max_scratch_slots_per_cu = geometry[13];
+	adev->gfx.cu_info.lds_size = geometry[14];
+	adev->gfx.config.num_sc_per_sh = geometry[15] / geometry[16];
+	adev->gfx.config.num_packer_per_sc = geometry[17];
+	adev->gfx.cu_info.simd_per_cu = 2;
+	adev->gfx.xcc_mask = 1;
+	adev->vm_manager.id_mgr[AMDGPU_GFXHUB(0)].num_ids = 16;
+	adev->vm_manager.id_mgr[AMDGPU_MMHUB0(0)].num_ids = 16;
+	mutex_init(&adev->srbm_mutex);
+	mutex_init(&adev->grbm_idx_mutex);
+	if (graphics) {
+		adev->doorbell.cpu_addr = info->doorbell;
+		adev->doorbell.size = info->doorbell_size;
+		adev->doorbell.base = info->doorbell_bar_addr;
+		gpud_nv_init_doorbell_index(adev);
+		/* Match the disabled DPM/GFXOFF policy in both upstream call sites. */
+		amdgpu_pp_feature_mask = 0;
+	}
 	adev->nbio.funcs = &nbio_v7_2_funcs; adev->hdp.funcs = &hdp_v5_0_funcs;
 	spin_lock_init(&adev->reg.pcie.lock);
 	spin_lock_init(&adev->wb.lock);
@@ -174,11 +221,17 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	dev_info(adev->dev, "GMC: host IOVA %#llx mapped; both hub invalidations completed\n", (unsigned long long)host->iova);
 	if (sdma_test) {
 		adev->sdma.num_instances = 1;
-		adev->firmware.load_type = AMDGPU_FW_LOAD_DIRECT;
+		adev->firmware.load_type = graphics ? AMDGPU_FW_LOAD_PSP : AMDGPU_FW_LOAD_DIRECT;
 		adev->debug_disable_gpu_ring_reset = true;
 		adev->nbio.hdp_flush_reg = &nbio_v7_2_hdp_flush_reg;
 		amdgpu_device_ip_block_add(adev, &navi10_ih_ip_block);
 		amdgpu_device_ip_block_add(adev, &sdma_v5_2_ip_block);
+		if (graphics) {
+			amdgpu_device_ip_block_add(adev, &gfx_v10_0_ip_block);
+			gfx_block = amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_GFX);
+			dev_info(adev->dev, "GFX: early init and firmware\n");
+			r = gfx_block->version->funcs->early_init(gfx_block); if (r) goto finish;
+		}
 		ih_block = amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_IH);
 		dma_block = amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_SDMA);
 		r = ih_block->version->funcs->early_init(ih_block); if (r) goto finish;
@@ -194,12 +247,30 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 		/* The first acceptance uses upstream's register WPTR path, without
 		 * granting or advertising a doorbell aperture to clients. */
 		adev->sdma.instance[0].ring.use_doorbell = false;
+		if (graphics) {
+			dev_info(adev->dev, "GFX: software init\n");
+			r = gfx_block->version->funcs->sw_init(gfx_block); if (r) goto finish;
+			gfx_sw = true;
+			dev_info(adev->dev, "PSP: firmware handoff\n");
+			r = gpud_psp_start(adev);
+			if (r) { dev_err(adev->dev, "PSP: handoff failed %d\n", r); abort(); }
+			psp = true;
+			adev->nbio.funcs->enable_doorbell_aperture(adev, true);
+			adev->nbio.funcs->enable_doorbell_selfring_aperture(adev, true);
+			doorbell = true;
+		}
 		r = f->late_init(&block); if (r) goto finish;
 		vm_irq = true;
 		ih_hw = true;
 		r = ih_block->version->funcs->hw_init(ih_block); if (r) goto finish;
 		r = amdgpu_irq_get(adev, &adev->sdma.trap_irq, 0); if (r) goto finish;
 		sdma_irq = true;
+		if (graphics) for (unsigned i = 0; i < adev->num_rings; i++) {
+			struct amdgpu_ring *ring = adev->rings[i];
+			if (ring->funcs->type == AMDGPU_RING_TYPE_SDMA) continue;
+			r = amdgpu_irq_get(adev, ring->fence_drv.irq_src, ring->fence_drv.irq_type); if (r) goto finish;
+			ring_irq[i] = true;
+		}
 		irq.adev = adev; atomic_set(&irq.stop, 0);
 		if (pthread_create(&thread, NULL, irq_worker, &irq)) { r = -EIO; goto finish; }
 		worker = true;
@@ -209,8 +280,22 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 		r = gpud_ib_pool_init(adev); if (r) goto finish;
 		r = amdgpu_ring_test_ib(&adev->sdma.instance[0].ring, HZ); if (r) goto finish;
 		dev_info(adev->dev, "SDMA: indirect-buffer write and fence passed\n");
+		if (graphics) {
+			dev_info(adev->dev, "GFX: hardware init\n");
+			gpud_vangogh_gfx_status(adev);
+			r = gpud_vangogh_smu_probe(adev); if (r) goto finish;
+			r = gfx_block->version->funcs->hw_init(gfx_block);
+			if (r) { gpud_vangogh_gfx_status(adev); dev_err(adev->dev, "GFX: hardware init failed %d\n", r); abort(); }
+			gfx_hw = true;
+			r = gpud_device_ib_tests(adev, HZ); if (r) goto finish;
+			dev_info(adev->dev, "GFX: all graphics and compute IB tests passed\n");
+		}
 	}
 finish:
+	if (gfx_hw) {
+		gfx_block->version->funcs->hw_fini(gfx_block);
+		dev_info(adev->dev, "GFX: queues stopped\n");
+	}
 	if (sdma_hw) {
 		dma_block->version->funcs->hw_fini(dma_block);
 		/* Linux's wait_for_idle helper reads four engines unconditionally.
@@ -221,6 +306,7 @@ finish:
 			udelay(10);
 		}
 	}
+	if (psp) gpud_psp_stop(adev);
 	if (worker) {
 		atomic_set(&irq.stop, 1);
 		pthread_join(thread, NULL);
@@ -228,12 +314,19 @@ finish:
 		dev_info(adev->dev, "IH: %llu MSI notifications, status %d\n", (unsigned long long)irq.notifications, irq.error);
 	}
 	if (sdma_irq) amdgpu_irq_put(adev, &adev->sdma.trap_irq, 0);
+	for (unsigned i = 0; i < adev->num_rings; i++)
+		if (ring_irq[i]) amdgpu_irq_put(adev, adev->rings[i]->fence_drv.irq_src, adev->rings[i]->fence_drv.irq_type);
 	if (vm_irq) amdgpu_irq_put(adev, &adev->gmc.vm_fault, 0);
 	if (ih_hw) ih_block->version->funcs->hw_fini(ih_block);
 	/* The hardware is disabled and the IRQ worker joined before any backing
 	 * is released. The native test does not leave a live ring behind. */
 	if (sdma_sw) dma_block->version->funcs->sw_fini(dma_block);
 	else if (sdma_early) amdgpu_sdma_destroy_inst_ctx(adev, true);
+	if (gfx_sw) gfx_block->version->funcs->sw_fini(gfx_block);
+	if (doorbell) {
+		adev->nbio.funcs->enable_doorbell_selfring_aperture(adev, false);
+		adev->nbio.funcs->enable_doorbell_aperture(adev, false);
+	}
 	if (ih_sw) {
 		amdgpu_ih_ring_fini(adev, &adev->irq.ih);
 		amdgpu_ih_ring_fini(adev, &adev->irq.ih_soft);

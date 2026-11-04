@@ -7,6 +7,13 @@ The target is Oscar's GPU compositor, USB keyboard/mouse and wired Ethernet.
 Wi-Fi and handheld power management are additional goals. This is an early
 platform port; a successful EFI loader is not a working GPU or network driver.
 
+Native checks now cover eight-CPU startup, dock Ethernet frame exchange,
+internal HID enumeration, display flips, GPU memory translation and MSI.
+Boot 35 also passed indirect-buffer tests on both graphics queues, all eight
+compute queues, SDMA and KIQ after PSP firmware loading. Client GPU address
+spaces and the persistent renderer/compositor remain to be connected. See
+`driver/docs/vangogh.md` for the GPU evidence and limitations.
+
 ## Hardware and recovery
 
 Test unit: Jupiter LCD, BIOS F7A0131, AMD Van Gogh `1002:163f`, eight logical CPUs.

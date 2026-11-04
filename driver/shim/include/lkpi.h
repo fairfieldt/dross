@@ -417,6 +417,12 @@ static inline unsigned long find_next_bit(const unsigned long *a, unsigned long 
 	for ((bit) = find_first_bit((addr), (size)); (bit) < (size); (bit) = find_next_bit((addr), (size), (bit) + 1))
 #define for_each_inst(i, mask) for ((i) = ffs(mask) - 1; (i) >= 0 && (mask) >> (i); (i) = ffs((mask) & (~0U << ((i) + 1))) - 1)
 static inline void bitmap_zero(unsigned long *dst, unsigned int nbits) { memset(dst, 0, BITS_TO_LONGS(nbits) * sizeof(long)); }
+static inline unsigned int bitmap_weight(const unsigned long *src, unsigned int nbits)
+{
+	unsigned int count = 0;
+	for (unsigned int i = 0; i < nbits; i++) count += test_bit(i, src);
+	return count;
+}
 static inline void bitmap_set(unsigned long *map, unsigned int start, unsigned int n) { while (n--) set_bit(start++, map); }
 
 /* ---- locking (pthread) ---- */
@@ -429,6 +435,10 @@ static inline int mutex_lock_interruptible(struct mutex *l) { pthread_mutex_lock
 static inline int mutex_trylock(struct mutex *l) { return pthread_mutex_trylock(&l->m) == 0; }
 static inline void mutex_unlock(struct mutex *l) { pthread_mutex_unlock(&l->m); }
 #define mutex_lock_nested(l, s) mutex_lock(l)
+/* Userspace scheduling can interrupt a snapshot; imported clock readers
+ * validate the high word again, rather than depending on CPU pinning. */
+#define preempt_disable() ((void)0)
+#define preempt_enable() ((void)0)
 /* Spinlocks are mutexes here: interrupt work runs on a thread, never in a signal handler. */
 typedef struct { pthread_mutex_t m; } spinlock_t;
 typedef spinlock_t raw_spinlock_t;

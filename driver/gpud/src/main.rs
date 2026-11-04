@@ -43,6 +43,9 @@ enum Command {
         discovery: PathBuf,
         #[arg(long, default_value = "/lib/firmware")]
         firmware_dir: String,
+        /// Also initialize the graphics and compute queues and test their IBs.
+        #[arg(long)]
+        graphics: bool,
     },
     /// Check Van Gogh GMC initialization, table readback and invalidation.
     DeckMemoryTest {
@@ -107,16 +110,16 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::DeckSdmaTest { address, discovery, firmware_dir } => {
+        Command::DeckSdmaTest { address, discovery, firmware_dir, graphics } => {
             #[cfg(target_os = "linux")]
             {
                 anyhow::ensure!(gpud_platform::on_dross(), "SDMA acceptance requires dross");
                 let bytes = std::fs::read(discovery)?;
                 let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
-                hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes, Some(&firmware_dir))
+                hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes, Some(&firmware_dir), graphics)
             }
             #[cfg(not(target_os = "linux"))]
-            { let _ = (address, discovery, firmware_dir); anyhow::bail!("SDMA acceptance requires dross"); }
+            { let _ = (address, discovery, firmware_dir, graphics); anyhow::bail!("SDMA acceptance requires dross"); }
         }
         Command::DeckMemoryTest { address, discovery } => {
             #[cfg(target_os = "linux")]
@@ -124,7 +127,7 @@ fn main() -> Result<()> {
                 anyhow::ensure!(gpud_platform::on_dross(), "GMC acceptance requires dross");
                 let bytes = std::fs::read(discovery)?;
                 let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
-                hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes, None)
+                hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes, None, false)
             }
             #[cfg(not(target_os = "linux"))]
             { let _ = (address, discovery); anyhow::bail!("GMC acceptance requires dross"); }

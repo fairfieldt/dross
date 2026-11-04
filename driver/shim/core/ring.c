@@ -586,39 +586,6 @@ void amdgpu_gfx_csb_preamble_end(u32 *buffer, u32 count)
 	buffer[count++] = cpu_to_le32(0);
 }
 
-int amdgpu_gfx_rlc_init_sr(struct amdgpu_device *adev, u32 dws)
-{
-	const u32 *src_ptr;
-	u32 *dst_ptr;
-	u32 i;
-	int r;
-
-	r = amdgpu_bo_create_reserved(adev, dws * 4, PAGE_SIZE, AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT,
-				      &adev->gfx.rlc.save_restore_obj, &adev->gfx.rlc.save_restore_gpu_addr,
-				      (void **)&adev->gfx.rlc.sr_ptr);
-	if (r) {
-		dev_warn(adev->dev, "(%d) create RLC sr bo failed\n", r);
-		amdgpu_gfx_rlc_fini(adev);
-		return r;
-	}
-	src_ptr = adev->gfx.rlc.reg_list;
-	dst_ptr = adev->gfx.rlc.sr_ptr;
-	for (i = 0; i < adev->gfx.rlc.reg_list_size; i++)
-		dst_ptr[i] = cpu_to_le32(src_ptr[i]);
-	return 0;
-}
-
-void amdgpu_gfx_rlc_fini(struct amdgpu_device *adev)
-{
-	if (adev->gfx.rlc.save_restore_obj)
-		amdgpu_bo_free_kernel(&adev->gfx.rlc.save_restore_obj, &adev->gfx.rlc.save_restore_gpu_addr,
-				      (void **)&adev->gfx.rlc.sr_ptr);
-	amdgpu_bo_free_kernel(&adev->gfx.rlc.clear_state_obj, &adev->gfx.rlc.clear_state_gpu_addr,
-			      (void **)&adev->gfx.rlc.cs_ptr);
-	amdgpu_bo_free_kernel(&adev->gfx.rlc.cp_table_obj, &adev->gfx.rlc.cp_table_gpu_addr,
-			      (void **)&adev->gfx.rlc.cp_table_ptr);
-}
-
 /* ---- microcode (Linux 7.3 amdgpu_ucode.c) ---- */
 int amdgpu_ucode_request(struct amdgpu_device *adev, const struct firmware **fw, enum amdgpu_ucode_required required,
 			 const char *fmt, ...)

@@ -24,11 +24,14 @@ const IMPORTED: &[&str] = &[
     "amdgpu/hdp_v5_0",
     "amdgpu/sdma_v5_2",
     "amdgpu/navi10_ih",
+    "amdgpu/gfx_v10_0",
+    "amdgpu/amdgpu_rlc",
+    "amdgpu/psp_v11_0",
     "pm/legacy-dpm/si_dpm",
     "pm/legacy-dpm/si_smc",
     "pm/legacy-dpm/legacy_dpm",
 ];
-const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display", "soc15", "gmc", "vangogh", "sdma"];
+const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display", "soc15", "gmc", "vangogh", "sdma", "gfx", "psp"];
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "linux" {
@@ -56,6 +59,7 @@ fn main() {
         .include(root.join("shim/include"))
         .include(amd.join("amdgpu"))
         .include(amd.join("pm/inc"))
+        .include(amd.join("pm/swsmu/inc/pmfw_if"))
         .include(amd.join("pm/legacy-dpm"))
         .include(amd.join("include"))
         .include(amd.join("include/asic_reg"))

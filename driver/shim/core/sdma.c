@@ -35,7 +35,8 @@ int amdgpu_sdma_init_microcode(struct amdgpu_device *adev, u32 instance, bool du
 	struct amdgpu_sdma_instance *sdma = &adev->sdma.instance[0];
 	int r;
 	if (adev->asic_type != CHIP_VANGOGH || amdgpu_ip_version(adev, SDMA0_HWIP, 0) != IP_VERSION(5, 2, 1) ||
-	    adev->sdma.num_instances != 1 || instance || !duplicate || adev->firmware.load_type != AMDGPU_FW_LOAD_DIRECT)
+	    adev->sdma.num_instances != 1 || instance || !duplicate ||
+	    (adev->firmware.load_type != AMDGPU_FW_LOAD_DIRECT && adev->firmware.load_type != AMDGPU_FW_LOAD_PSP))
 		return -EOPNOTSUPP;
 	r = amdgpu_ucode_request(adev, &sdma->fw, AMDGPU_UCODE_REQUIRED, "amdgpu/vangogh_sdma.bin");
 	if (r) goto fail;
@@ -51,6 +52,11 @@ int amdgpu_sdma_init_microcode(struct amdgpu_device *adev, u32 instance, bool du
 	sdma->fw_version = le32_to_cpu(hdr->header.ucode_version);
 	sdma->feature_version = le32_to_cpu(hdr->ucode_feature_version);
 	sdma->burst_nop = sdma->feature_version >= 20;
+	if (adev->firmware.load_type == AMDGPU_FW_LOAD_PSP) {
+		adev->firmware.ucode[AMDGPU_UCODE_ID_SDMA0].ucode_id = AMDGPU_UCODE_ID_SDMA0;
+		adev->firmware.ucode[AMDGPU_UCODE_ID_SDMA0].fw = sdma->fw;
+		adev->firmware.fw_size += ALIGN(size, PAGE_SIZE);
+	}
 	dev_info(adev->dev, "SDMA firmware version %u, feature %u, %u bytes\n", sdma->fw_version, sdma->feature_version, size);
 	return 0;
 fail:
@@ -119,28 +125,6 @@ void amdgpu_device_pcie_port_wreg(struct amdgpu_device *adev, u32 reg, u32 value
 	WREG32(index, reg * 4); RREG32(index);
 	WREG32(data, value); RREG32(data);
 	spin_unlock(&adev->reg.pcie.lock);
-}
-
-/* amdgpu_rlc.c's safe-mode protocol, with no register access when all GFX
- * gating features are disabled (the current Van Gogh bring-up policy). */
-void amdgpu_gfx_rlc_enter_safe_mode(struct amdgpu_device *adev, int xcc)
-{
-	u64 gating = AMD_CG_SUPPORT_GFX_CGCG | AMD_CG_SUPPORT_GFX_MGCG | AMD_CG_SUPPORT_GFX_3D_CGCG;
-	if (!(adev->cg_flags & gating) || adev->gfx.rlc.in_safe_mode[xcc]) return;
-	BUG_ON(!adev->gfx.rlc.funcs || !adev->gfx.rlc.funcs->is_rlc_enabled);
-	if (!adev->gfx.rlc.funcs->is_rlc_enabled(adev)) return;
-	adev->gfx.rlc.funcs->set_safe_mode(adev, xcc);
-	adev->gfx.rlc.in_safe_mode[xcc] = true;
-}
-
-void amdgpu_gfx_rlc_exit_safe_mode(struct amdgpu_device *adev, int xcc)
-{
-	u64 gating = AMD_CG_SUPPORT_GFX_CGCG | AMD_CG_SUPPORT_GFX_MGCG | AMD_CG_SUPPORT_GFX_3D_CGCG;
-	if (!(adev->cg_flags & gating) || !adev->gfx.rlc.in_safe_mode[xcc]) return;
-	BUG_ON(!adev->gfx.rlc.funcs || !adev->gfx.rlc.funcs->is_rlc_enabled);
-	if (!adev->gfx.rlc.funcs->is_rlc_enabled(adev)) return;
-	adev->gfx.rlc.funcs->unset_safe_mode(adev, xcc);
-	adev->gfx.rlc.in_safe_mode[xcc] = false;
 }
 
 void amdgpu_ring_reset_helper_begin(struct amdgpu_ring *ring, struct amdgpu_fence *fence)

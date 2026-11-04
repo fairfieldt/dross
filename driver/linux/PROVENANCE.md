@@ -206,3 +206,38 @@ Additional unmodified Navi10 IH source/header and OSSSYS masks from Linux
 | `drivers/gpu/drm/amd/amdgpu/navi10_ih.c` | 465cdd203c48d2b35d8ac954354be24eee2b366b96fd11cb90607a1e93ff8563 |
 | `drivers/gpu/drm/amd/amdgpu/navi10_ih.h` | f5819ff2537aa55cce3997ded6de49a50398050b808c2df8730ff3dd38459a09 |
 | `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_5_0_0_sh_mask.h` | 7de95f6de08d14cae300ecc3614de639cfff3a08623db1e6841c340423a9b7f5 |
+
+Additional unchanged GFX10 and RLC sources and headers from Linux 7.3-rc7
+commit 24a19b953e2a. Queue, MQD, doorbell and register-sequence helper bodies
+are selected from the same tree in `shim/core/gfx.c`.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c` | b0cb9ed35ad99e7ef15e1c229b18903c50a03feb887981f4d823d518894bb370 |
+| `drivers/gpu/drm/amd/amdgpu/clearstate_gfx10.h` | e6ca3544dd51a657d9200243be9e6d05c4dcfa052a239dadebbc6cd7409e64cd |
+| `drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c` | 3b2013dcb603845c3785fe02fc9aeee848b391f10d462e9384a1e4f370a4fb1b |
+| `drivers/gpu/drm/amd/amdgpu/gfx_v10_0.h` | 4fb196dfb9617515c6c4706994aeeaec447ee94cc9492dc9d4c9d895afa1b210 |
+| `drivers/gpu/drm/amd/amdgpu/gfx_v10_0_cleaner_shader.h` | abfaa32556e770cc5bcb11c2a794521d76491cdb0648f591219f14f478b1c51a |
+| `drivers/gpu/drm/amd/amdgpu/nv.h` | 8c601195260a52f1ec573fdfe42bce66441af093652c444a5f21c29cfcc8ea08 |
+| `drivers/gpu/drm/amd/amdgpu/nvd.h` | 0a4de0b61f8be33d83e7dc1af4b96370898af36d211f296daf018e72820ea0eb |
+| `drivers/gpu/drm/amd/include/asic_reg/smuio/smuio_11_0_0_offset.h` | 6e56a7eb344d3e68912889a0d8d0356136ded1f97146a2733eb9fd66028ff407 |
+| `drivers/gpu/drm/amd/include/asic_reg/smuio/smuio_11_0_0_sh_mask.h` | c54eb7e64aeaab41ed2d79e91b8d075d33d8efe2ccec89748793aa6be0dc45b0 |
+| `drivers/gpu/drm/amd/include/ivsrcid/gfx/irqsrcs_gfx_10_1.h` | 940eda0af423d130acb295e2262a3225e766bab994e167619b7238e9cd3bac05 |
+
+Unchanged PSP 11 hardware, packet and mailbox headers from the same
+Linux 7.3-rc7 commit 24a19b953e2a. The bounded single-APU command runner and
+selected core helpers are in `shim/core/psp.c`.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/psp_gfx_if.h` | e12b7894cc9cb30a7de5e6707d7af60908941e85fcdcd562dc27b58a9d80f6ee |
+| `drivers/gpu/drm/amd/amdgpu/psp_v11_0.c` | de669f64d59a8b90b5a313452bd075fb506bcb99837ddc0c543344d0c7ca0af5 |
+| `drivers/gpu/drm/amd/amdgpu/psp_v11_0.h` | 4f6323f9504ca150244e78f65134270f5715ff074e2fefa58c89760cca27b28d |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_9_0_offset.h` | 5ba77de30c7c0d749b84b79a59866fb067fa02271fb931926d073fffaa681c6c |
+| `drivers/gpu/drm/amd/include/asic_reg/mp/mp_11_0_offset.h` | 085538cc9ae20027564682395fd3958dab2553fdf739c101d294f42fd4b63df7 |
+| `drivers/gpu/drm/amd/include/asic_reg/mp/mp_11_0_sh_mask.h` | 9f6e5f556511d3b1bf3d27595fbb3a8416a88170af3aa7fbcf56627d67cd7a5c |
+| `drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_4_offset.h` | 40ac60464b1e99a94a7bd1e87013ff2d242ce4d9e9fba49b977337c7ba1baee7 |
+| `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_0_offset.h` | 3343107366a30a6bb689ec78ead4c46ddbe46fbbcc6b1d59b6060cc062ddb046 |
+| `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_0_sh_mask.h` | 9f996a052720a34d5d4d8e06cdc17c72190ed6443c159bbae78fd3879d964c6e |
+| `drivers/gpu/drm/amd/include/asic_reg/sdma0/sdma0_4_0_offset.h` | 4778572bcc912eb2f928e55e307db2e93fdc7beb7157ab07e1c54bb0595f9aae |
+| `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_5_ppsmc.h` | 37cb775fce8e5538955905ab28a5d1eff7a3226ea474cb301a96bbacc3d5a394 |

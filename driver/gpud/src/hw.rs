@@ -43,11 +43,14 @@ struct GpudDeviceInfo {
     firmware_dir: *const c_char,
     bios: *const u8,
     bios_size: usize,
+    doorbell: *mut c_void,
+    doorbell_size: usize,
+    doorbell_bar_addr: u64,
 }
 
 unsafe extern "C" {
     fn gpud_vangogh_memory_test(platform: *const GpudPlatform, info: *const GpudDeviceInfo,
-        ips: *const GpudIp, count: usize, geometry: *const u32, irq: *const GpudTestIrq) -> c_int;
+        ips: *const GpudIp, count: usize, geometry: *const u32, irq: *const GpudTestIrq, graphics: c_int) -> c_int;
     fn gpud_device_create(platform: *const GpudPlatform, info: *const GpudDeviceInfo) -> *mut AmdgpuDevice;
     fn gpud_device_init(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_device_ib_tests(adev: *mut AmdgpuDevice, timeout_ms: c_long) -> c_int;
@@ -75,7 +78,7 @@ extern "C" fn cb_test_irq_wait(ctx: *mut c_void, timeout: u32) -> c_int {
     }
 }
 
-pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, bytes: &[u8], firmware: Option<&str>) -> Result<()> {
+pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, bytes: &[u8], firmware: Option<&str>, gfx: bool) -> Result<()> {
     let discovery = gpud_platform::discovery::Discovery::parse(bytes)?;
     let graphics = gpud_platform::discovery::Discovery::graphics(bytes)?
         .ok_or_else(|| anyhow::anyhow!("missing GC geometry"))?;
@@ -92,6 +95,7 @@ pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, byte
     }
     let mmio = pci.map(Region::Bar(5))?;
     let vram = pci.map(Region::Bar(0))?;
+    let doorbell = if gfx { Some(pci.map(Region::Bar(2))?) } else { None };
     let display_ip = discovery.ips.iter().find(|ip| ip.hw_id == 271 && ip.instance == 0)
         .ok_or_else(|| anyhow::anyhow!("missing DCN metadata"))?;
     let (guard, surface) = crate::dcn::Scanout::acquire(&mmio, display_ip)?;
@@ -121,11 +125,14 @@ pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, byte
         subsystem_device: pci.config_u16(0x2e)?, revision: pci.config_u8(8)?, bus: addr.bus,
         devfn: addr.device << 3 | addr.function, firmware_dir: firmware.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
         bios: vbios.as_ptr(), bios_size: vbios.len(),
+        doorbell: doorbell.as_ref().map_or(std::ptr::null_mut(), |m| m.as_ptr().cast()),
+        doorbell_size: doorbell.as_ref().map_or(0, |m| m.len()),
+        doorbell_bar_addr: if gfx { (pci.config_u32(0x18)? as u64 & !0xf) | ((pci.config_u32(0x1c)? as u64) << 32) } else { 0 },
     };
     // SAFETY: this synchronous test retains all mappings, callbacks, metadata,
     // BIOS and DMA buffers until C has disabled both GPU page-table contexts.
     let result = unsafe { gpud_vangogh_memory_test(&platform, &info, ips.as_ptr(), ips.len(), graphics.values.as_ptr(),
-        irq.as_ref().map_or(std::ptr::null(), |irq| irq as *const GpudTestIrq)) };
+        irq.as_ref().map_or(std::ptr::null(), |irq| irq as *const GpudTestIrq), gfx as c_int) };
     if event.is_some() { pci.disable_irqs()?; }
     anyhow::ensure!(result == 0, "Van Gogh GMC test failed: {result}");
     Ok(())
@@ -294,6 +301,7 @@ impl Device {
             firmware_dir: firmware_dir.as_ptr(),
             bios: vbios.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
             bios_size: vbios.as_ref().map_or(0, |v| v.len()),
+            doorbell: std::ptr::null_mut(), doorbell_size: 0, doorbell_bar_addr: 0,
         });
         // SAFETY: platform and info live in the returned Device as long as adev does.
         let adev = unsafe { gpud_device_create(&*platform, &*info) };

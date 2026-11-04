@@ -53,10 +53,28 @@ int amdgpu_gmc_get_vram_info(struct amdgpu_device *adev, int *width, int *type, 
 void amdgpu_gmc_fw_reg_write_reg_wait(struct amdgpu_device *adev,
 				    u32 reg0, u32 reg1, u32 ref, u32 mask, u32 inst)
 {
-	/* Until KIQ scheduling is implemented, its ready flag must remain false;
-	 * GMC then uses its upstream, bounded direct-register path. */
-	dev_err(adev->dev, "KIQ register scheduling is unavailable\n");
-	abort();
+	BUG_ON(inst || adev->enable_mes);
+	struct amdgpu_kiq *kiq = &adev->gfx.kiq[inst];
+	struct amdgpu_ring *ring = &kiq->ring;
+	unsigned long flags;
+	u32 seq;
+	spin_lock_irqsave(&kiq->ring_lock, flags);
+	if (!ring->sched.ready || amdgpu_ring_alloc(ring, 32)) abort();
+	amdgpu_ring_emit_reg_write_reg_wait(ring, reg0, reg1, ref, mask);
+	seq = ++ring->fence_drv.sync_seq;
+	amdgpu_ring_emit_fence(ring, ring->fence_drv.gpu_addr, seq, 0);
+	amdgpu_ring_commit(ring);
+	/* Keep the lock while polling: no later KIQ fence can overwrite the
+	 * completion before this synchronous register operation observes it. */
+	u64 deadline = lkpi_ktime_ns() + 100000000;
+	while ((s32)(le32_to_cpu(READ_ONCE(*ring->fence_drv.cpu_addr)) - seq) < 0) {
+		if (lkpi_ktime_ns() >= deadline) {
+			dev_err(adev->dev, "KIQ register wait timed out: %#x / %#x\n", reg0, reg1);
+			abort();
+		}
+		udelay(1);
+	}
+	spin_unlock_irqrestore(&kiq->ring_lock, flags);
 }
 
 int amdgpu_gmc_allocate_vm_inv_eng(struct amdgpu_device *adev)

@@ -16,6 +16,7 @@ def main():
     mode.add_argument('--display', action='store_true', help='test scanout flips and restoration')
     mode.add_argument('--memory', action='store_true', help='test GMC initialization and invalidation')
     mode.add_argument('--sdma-firmware', type=Path, help='test the SDMA ring with this vangogh_sdma.bin')
+    mode.add_argument('--graphics-firmware', type=Path, help='test GFX and SDMA with captured vangogh_*.bin files in this directory')
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     driver = ROOT.parent / 'driver'
@@ -34,14 +35,17 @@ def main():
         entry.size = len(discovery)
         entry.mode = 0o444
         archive.addfile(entry, io.BytesIO(discovery))
-        if args.sdma_firmware:
-            firmware = args.sdma_firmware.read_bytes()
-            entry = tarfile.TarInfo('lib/firmware/amdgpu/vangogh_sdma.bin')
-            entry.size = len(firmware)
-            entry.mode = 0o444
+        firmware_paths = ([args.graphics_firmware / f'vangogh_{name}.bin'
+                           for name in ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc']]
+                          if args.graphics_firmware else [args.sdma_firmware] if args.sdma_firmware else [])
+        for path in firmware_paths:
+            firmware = path.read_bytes()
+            entry = tarfile.TarInfo(f'lib/firmware/amdgpu/{path.name}')
+            entry.size, entry.mode = len(firmware), 0o444
             archive.addfile(entry, io.BytesIO(firmware))
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd']}
-    command = ('deck-sdma-test --discovery /discovery.bin' if args.sdma_firmware else
+    command = ('deck-sdma-test --graphics --discovery /discovery.bin' if args.graphics_firmware else
+               'deck-sdma-test --discovery /discovery.bin' if args.sdma_firmware else
                'deck-memory-test --discovery /discovery.bin' if args.memory else
                'deck-display-test --discovery /discovery.bin' if args.display
                else 'probe --read-only --discovery /discovery.bin')

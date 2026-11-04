@@ -45,7 +45,7 @@ struct gpud_platform {
 };
 
 struct gpud_device_info {
-	void *mmio;		/* BAR2 mapping */
+	void *mmio;		/* Register BAR: SI BAR2, Van Gogh BAR5 */
 	size_t mmio_size;
 	void *vram;		/* BAR0 mapping: the CPU's window on the start of VRAM */
 	size_t vram_size;
@@ -56,6 +56,9 @@ struct gpud_device_info {
 	const char *firmware_dir; /* holds amdgpu/tahiti_*.bin */
 	const uint8_t *bios;	  /* the VBIOS image (ACPI VFCT), or NULL: then no power management */
 	size_t bios_size;
+	void *doorbell;
+	size_t doorbell_size;
+	uint64_t doorbell_bar_addr;
 };
 
 struct gpud_ip {
@@ -67,9 +70,10 @@ struct gpud_test_irq {
 	/* Positive = interrupt notification, zero = timeout, negative = error. */
 	int (*wait)(void *ctx, uint32_t timeout_ms);
 };
-/* Bounded Van Gogh GMC acceptance; it does not initialize SI blocks or rings. */
+/* Bounded Van Gogh GMC/SDMA acceptance; graphics adds PSP, GFX and compute.
+ * This path does not initialize SI hardware blocks. */
 int gpud_vangogh_memory_test(const struct gpud_platform *, const struct gpud_device_info *,
-	const struct gpud_ip *, size_t count, const uint32_t geometry[22], const struct gpud_test_irq *);
+	const struct gpud_ip *, size_t count, const uint32_t geometry[22], const struct gpud_test_irq *, int graphics);
 
 struct amdgpu_device *gpud_device_create(const struct gpud_platform *platform, const struct gpud_device_info *info);
 /* Runs every supported IP block's early, software, hardware and late init in amdgpu's order. 0 or -errno. */
