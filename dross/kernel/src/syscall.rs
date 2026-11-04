@@ -326,6 +326,9 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::InvalidArgs);
             }
             r.check(Kind::Physical, phys, size)?;
+            if crate::pm::configuration_mmio_owned(phys,size) {
+                return Err(Error::AccessDenied);
+            }
             if mem::overlaps_ram(phys, size) {
                 return Err(Error::AccessDenied);
             }

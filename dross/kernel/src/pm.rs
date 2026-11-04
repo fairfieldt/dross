@@ -14,12 +14,14 @@ use dross_abi::Error;
 mod fch_policy;
 #[path = "pm_fch.rs"]
 mod fch;
+#[path = "pm_espi_query.rs"]
+mod espi_query;
 #[path = "pm_platform.rs"]
 mod platform;
 #[cfg(feature = "pm-platform-test")]
 pub use platform::audit_no_sleep;
 pub use platform::{configure as configure_platform, system_suspend};
-pub use fch::{controller_io_owned, owned_bdf as platform_owned_bdf};
+pub use fch::{configuration_mmio_owned, controller_io_owned, owned_bdf as platform_owned_bdf};
 
 const RUNNING: u32 = 0;
 const REQUESTED: u32 = 1;

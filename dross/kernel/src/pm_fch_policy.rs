@@ -7,6 +7,13 @@ pub const LPC_CLASS_REV: u32 = 0x06010051;
 pub const LPC_SUBSYSTEM: u32 = 0x17761e44;
 pub const SPI_BASE: u32 = 0xfec10000;
 pub const ESPI_MASTER_CAP: u32 = 0xe649e91f;
+pub const ESPI_SLAVE_GENERAL: u32 = 0x9b2c000f;
+pub const ESPI_SLAVE_PERIPHERAL: u32 = 0x1113;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlaveConfig {
+    pub general: u32,
+    pub peripheral: u32,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Identity,
@@ -15,7 +22,9 @@ pub enum Error {
     No8237,
     RomActive,
     EspiUnknown,
-    EspiActive,
+    EspiReset,
+    EspiPermission,
+    EspiQuery,
     GateReadback,
     MaskReadback,
     Changed,
@@ -28,6 +37,9 @@ pub trait Io {
     fn espi32(&mut self, offset: u16) -> u32;
     fn in8(&mut self, port: u16) -> u8;
     fn out8(&mut self, port: u16, value: u8);
+    /// A new bounded query through the retained, exclusive command owner.
+    /// Historical/cached data is not an implementation of this operation.
+    fn fresh_slave_configuration(&mut self) -> Result<SlaveConfig, Error>;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -48,6 +60,7 @@ pub struct Snapshot {
 pub struct Proof {
     pub spi: u32,
     pub espi_cap: u32,
+    pub slave: SlaveConfig,
 }
 pub fn observe(io: &mut impl Io) -> Snapshot {
     Snapshot {
@@ -80,7 +93,7 @@ fn identity(io: &mut impl Io) -> Result<(), Error> {
     }
     Ok(())
 }
-fn prerequisites(s: Snapshot) -> Result<Proof, Error> {
+fn prerequisites(io: &mut impl Io, s: Snapshot) -> Result<Proof, Error> {
     if s.spi & 0xffffff00 != SPI_BASE {
         return Err(Error::Layout);
     }
@@ -100,24 +113,33 @@ fn prerequisites(s: Snapshot) -> Result<Proof, Error> {
         return Err(Error::EspiUnknown);
     }
     // Do not disable an unknown owner or reset the EC/eSPI virtual-wire state.
-    if s.espi_control & 3 != 0 {
-        return Err(Error::EspiActive);
+    if s.espi_control & 1 != 0 {
+        return Err(Error::EspiReset);
+    }
+    let slave = io.fresh_slave_configuration()?;
+    if slave.general != ESPI_SLAVE_GENERAL
+        || slave.peripheral != ESPI_SLAVE_PERIPHERAL
+        || slave.peripheral & 4 != 0
+        || slave.peripheral & 3 != 3
+    {
+        return Err(Error::EspiPermission);
     }
     Ok(Proof {
         spi: s.spi,
         espi_cap: s.espi_cap,
+        slave,
     })
 }
 pub fn probe(io: &mut impl Io) -> Result<(Snapshot, Proof), Error> {
     identity(io)?;
     let snapshot = observe(io);
-    let proof = prerequisites(snapshot)?;
+    let proof = prerequisites(io, snapshot)?;
     Ok((snapshot, proof))
 }
 pub fn check(io: &mut impl Io, proof: Proof) -> Result<(), Error> {
     identity(io)?;
     let s = observe(io);
-    let actual = prerequisites(s)?;
+    let actual = prerequisites(io, s)?;
     if actual != proof {
         return Err(Error::Changed);
     }
@@ -134,7 +156,7 @@ pub fn check(io: &mut impl Io, proof: Proof) -> Result<(), Error> {
 pub fn park(io: &mut impl Io, previous: Option<Proof>) -> Result<Proof, Error> {
     identity(io)?;
     let initial = observe(io);
-    let proof = prerequisites(initial)?;
+    let proof = prerequisites(io, initial)?;
     if previous.is_some_and(|p| p != proof) {
         return Err(Error::Changed);
     }
@@ -173,6 +195,12 @@ pub fn controller_ports_overlap(base: u64, size: u64) -> bool {
             .iter()
             .any(|&(start, limit)| base < limit && end > start)
 }
+pub fn configuration_page_overlaps(base: u64, size: u64) -> bool {
+    let Some(end) = base.checked_add(size) else {
+        return true;
+    };
+    size != 0 && base < 0xfec21000 && end > 0xfec20000
+}
 
 #[cfg(test)]
 mod tests {
@@ -191,6 +219,9 @@ mod tests {
         writes: Vec<Write>,
         stuck_gate: bool,
         stuck_mask: bool,
+        slave: SlaveConfig,
+        query_failed: bool,
+        query_count: usize,
     }
     impl Fake {
         fn new() -> Self {
@@ -203,6 +234,12 @@ mod tests {
                 writes: Vec::new(),
                 stuck_gate: false,
                 stuck_mask: false,
+                slave: SlaveConfig {
+                    general: ESPI_SLAVE_GENERAL,
+                    peripheral: ESPI_SLAVE_PERIPHERAL,
+                },
+                query_failed: false,
+                query_count: 0,
             };
             for (at, value) in [
                 (0, LPC_ID),
@@ -254,6 +291,14 @@ mod tests {
                 self.ports[p as usize] = v;
             }
         }
+        fn fresh_slave_configuration(&mut self) -> Result<SlaveConfig, Error> {
+            self.query_count += 1;
+            if self.query_failed {
+                Err(Error::EspiQuery)
+            } else {
+                Ok(self.slave)
+            }
+        }
     }
     #[test]
     fn exact_park_closes_request_gates_before_reset_and_preserves_other_controls() {
@@ -277,15 +322,18 @@ mod tests {
         assert_eq!(check(&mut f, proof), Ok(()));
         let n = f.writes.len();
         check(&mut f, proof).unwrap();
-        assert_eq!(f.writes.len(), n, "preflight is read-only");
+        assert_eq!(
+            f.writes.len(),
+            n,
+            "validation does not change DMA or power controls"
+        );
     }
     #[test]
     fn unknown_and_active_independent_paths_refuse_before_any_write() {
         for (cap, control, rom, error) in [
             (0, 0, 4, Error::EspiUnknown),
             (u32::MAX, 0, 4, Error::EspiUnknown),
-            (ESPI_MASTER_CAP, 2, 4, Error::EspiActive),
-            (ESPI_MASTER_CAP, 1, 4, Error::EspiActive),
+            (ESPI_MASTER_CAP, 1, 4, Error::EspiReset),
             (ESPI_MASTER_CAP, 0, 5, Error::RomActive),
             (ESPI_MASTER_CAP, 0, 6, Error::RomActive),
         ] {
@@ -349,6 +397,58 @@ mod tests {
         }
         for (base, size) in [(0x10, 1), (0x60, 5), (0x80, 4), (0xe0, 1), (0x400, 0x80)] {
             assert!(!controller_ports_overlap(base, size));
+        }
+    }
+    #[test]
+    fn host_permission_requires_fresh_exact_slave_bme_zero_each_time() {
+        let mut f = Fake::new();
+        f.control = 0x12ff02;
+        let proof = park(&mut f, None).unwrap();
+        let count = f.query_count;
+        let writes = f.writes.len();
+        check(&mut f, proof).unwrap();
+        assert_eq!(f.query_count, count + 1);
+        assert_eq!(f.writes.len(), writes);
+        f.slave.peripheral |= 4;
+        assert_eq!(check(&mut f, proof), Err(Error::EspiPermission));
+        for (general, peripheral) in [
+            (0, 0),
+            (u32::MAX, u32::MAX),
+            (ESPI_SLAVE_GENERAL, 0x1117),
+            (ESPI_SLAVE_GENERAL, 0x1111),
+            (ESPI_SLAVE_GENERAL ^ 0x100, ESPI_SLAVE_PERIPHERAL),
+        ] {
+            let mut f = Fake::new();
+            f.control = 0x12ff02;
+            f.slave = SlaveConfig {
+                general,
+                peripheral,
+            };
+            assert_eq!(park(&mut f, None), Err(Error::EspiPermission));
+            assert!(f.writes.is_empty());
+        }
+        let mut f = Fake::new();
+        f.query_failed = true;
+        assert_eq!(park(&mut f, None), Err(Error::EspiQuery));
+        assert!(f.writes.is_empty());
+    }
+    #[test]
+    fn espi_physical_reservation_covers_partial_overlaps_and_keeps_other_devices_available() {
+        for (base, size) in [
+            (0xfec20000, 0x1000),
+            (0xfec1f000, 0x2000),
+            (0xfec20800, 1),
+            (0xfec20fff, 1),
+        ] {
+            assert!(configuration_page_overlaps(base, size));
+        }
+        for (base, size) in [
+            (0xfec10000, 0x10000),
+            (0xfec21000, 0x1000),
+            (0xf8000000, 0x700000),
+            (0xfed80000, 0x2000),
+        ] {
+            assert!(!configuration_page_overlaps(base, size));
         }
     }
 }

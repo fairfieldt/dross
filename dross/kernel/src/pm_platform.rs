@@ -621,7 +621,6 @@ impl Platform {
         for entry in &self.inventory {
             entry.verify()?;
         }
-        super::fch::resume()?;
         let lpc_owner = pm::platform_owned_bdf();
         self.functions(|bdf, at| {
             if bdf != self.kernel.bdf && Some(bdf) != lpc_owner {
@@ -787,8 +786,16 @@ fn system_suspend_with(
         Port::<u8>::new(0x21).write(0xff);
         Port::<u8>::new(0xa1).write(0xff);
     }
+    // The retained eSPI owner requires its command IRQ masked before a fresh
+    // firmware-wake query. No-sleep rollback keeps the stricter Owned state.
+    if let Err(error)=super::fch::resume(resumed) {
+        fail_stop("LPC/eSPI wake proof",error);
+    }
     if let Err(error) = p.restore_hpet() {
         fail_stop("HPET restore", error);
+    }
+    if let Err(error)=p.resume_bus_masters_off() {
+        fail_stop("final wake BME exclusion",error);
     }
     if let Err(error) = unsafe { iommu::resume_for_pm() } {
         fail_stop("retained IOMMU restore", error);
