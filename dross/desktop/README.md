@@ -104,6 +104,15 @@ With a `ca` grant, a memory object of PEM certificates, webb3 uses TLS 1.3 and t
 for checking dates; without it no certificate is accepted. `webb3/ca/roots.pem` has the roots for Let's Encrypt, which
 signs `webb3.tdf.sh`. With `%webb3-at=ADDRESS:PORT` it connects there, for a server whose name leads somewhere this
 machine can't reach, and the server must still prove it is the name in `webb3`. Without a `ca` grant it uses plain HTTP.
+`%open=NUMBER` opens a task once the list comes. The log has counts and errors, not what tasks say.
+
+The real server, from indite, whose LAN address is the only one its port admits (homelab's `hosts/webb3`):
+
+```
+native oscar-launcher ... @webb3net=grant/oscar-webb3/network @module/webb3-key=grant/oscar-webb3/key @module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch %webb3=webb3.tdf.sh:8789 %webb3-at=192.168.0.199:8789
+```
+
+`webb3-ca` is `webb3/ca/roots.pem`, and `webb3-key` a boot module holding the device key, so that image is a secret.
 
 ## Oscar chat
 
