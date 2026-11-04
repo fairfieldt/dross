@@ -248,7 +248,11 @@ The new [Van Gogh source map and discovery intake](../../driver/docs/vangogh.md)
 records the Linux blocks, read-only probe and firmware-table parser. The capture
 script collects the dock's full USB descriptors and GPU IP descriptions from
 SteamOS before any driver detach. Parser/probe tests and the Linux musl build
-pass; physical GPU initialization remains pending.
+pass. `python3 deck/build-gpu-probe.py` builds a bounded native Linux-ABI image
+with the musl gpud and `probe --read-only 0000:04:00.0`. Physical boot 20 passed:
+the correct VFCT VBIOS, BAR5 register mapping, `RCC_CONFIG_MEMSIZE=0x400` and
+1024 MiB UMA, followed by gpud exit 0 and clean reset. Engine initialization
+and GPU composition remain pending.
 
 SteamOS reports a 32-bit HPET main counter on this Deck. TSC calibration now
 reads the reported counter width and computes elapsed HPET ticks across a

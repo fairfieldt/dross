@@ -68,8 +68,13 @@ probe regression and rejection of SI writes on Van Gogh. The x86-64 Linux musl
 build succeeds. All 36 IP instances in the actual Deck discovery table match
 Linux's independently decoded sysfs versions and register bases. The captured
 table identifies GC 10.3.1, SDMA 5.2.1, OSSSYS 5.2.0, MMHUB 2.3.0, NBIO 7.2.0,
-MP0/MP1 11.5.0 and DMU 3.0.1. No physical BAR5 probe, Van Gogh ring test or GPU
-composition has passed yet.
+MP0/MP1 11.5.0 and DMU 3.0.1. Physical boot 20 passed the BAR5 probe on dross
+through its Linux ABI: `gpud probe --read-only 0000:04:00.0` selected the matching
+VFCT VBIOS, read `RCC_CONFIG_MEMSIZE=0x400` (1024 MiB UMA), and exited 0. BAR0
+is a 256 MiB CPU aperture, BAR2 the 2 MiB doorbell aperture, and BAR5 512 KiB of
+registers. Native init rebooted cleanly afterward. The exact source, image and
+camera log are in `results/deck-20261103/boot20`; frame 25 includes the result.
+No Van Gogh engine, ring or GPU composition has passed yet.
 
 The previously captured Deck VFCT does pass the existing VBIOS parser: exact
 `0000:04:00.0`/`1002:163f` selection returns a 45,056-byte ATOM image, header

@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Build a bounded, read-only Van Gogh probe on the native Linux ABI. Does not select a boot entry."""
+from pathlib import Path
+import io
+import subprocess
+import tarfile
+from build import ROOT, package, run
+
+OUT = ROOT / 'target/deck-gpu-probe'
+
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    driver = ROOT.parent / 'driver'
+    subprocess.run(['sh', 'gpud/build-musl.sh'], cwd=driver, check=True)
+    target = OUT / 'cargo'
+    run(['cargo', 'build', '-p', 'dross', '--features', 'unix', '--release',
+         '--target', 'x86_64-unknown-none', '--target-dir', str(target)])
+    run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '--release',
+         '--target', 'x86_64-unknown-none', '--target-dir', str(target)])
+    binaries = target / 'x86_64-unknown-none/release'
+    rootfs = io.BytesIO()
+    with tarfile.open(fileobj=rootfs, mode='w'):
+        pass
+    files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd']}
+    files.update({'dross.elf': (binaries / 'dross').read_bytes(),
+        'rootfs.tar': rootfs.getvalue(),
+        'gpud': (driver / 'target/gpud-musl/bin/gpud').read_bytes(),
+        'watchdog.seconds': b'120\n', 'boot.trace': b'1\n',
+        'init.conf': b'native usbd\ncheck gpud 0 probe --read-only 0000:04:00.0\nsleep 5000\nreboot\n'})
+    package(files, target, OUT)
+
+
+if __name__ == '__main__':
+    main()
