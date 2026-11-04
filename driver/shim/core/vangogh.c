@@ -527,18 +527,20 @@ int gpud_vangogh_suspend(struct amdgpu_device *adev)
 	}
 	s->power_state = VANGOGH_TRANSITION;
 	adev->in_suspend = true;
-	stage = "SMU RLC notification";
-	r = gpud_vangogh_pm_suspend(adev); if (r) goto failed;
-	stage = "GFX stop";
-	r = s->gfx_block->version->funcs->suspend(s->gfx_block); if (r) goto failed;
-	r = block_idle(s->gfx_block); if (r) goto failed;
-	s->gfx_hw = false;
-	/* SMU was notified before this RLC halt, matching its Van Gogh WA. */
-	adev->gfx.rlc.funcs->stop(adev);
+	/* PSP-loaded Linux IP order is SMU, GFX, SDMA; suspend walks it in
+	 * reverse. Keep RLC active until both queue engines have stopped. */
 	stage = "SDMA stop";
 	r = s->dma_block->version->funcs->suspend(s->dma_block); if (r) goto failed;
 	r = block_idle(s->dma_block); if (r) goto failed;
 	s->sdma_hw = false;
+	stage = "GFX stop";
+	r = s->gfx_block->version->funcs->suspend(s->gfx_block); if (r) goto failed;
+	r = block_idle(s->gfx_block); if (r) goto failed;
+	s->gfx_hw = false;
+	stage = "SMU RLC notification";
+	r = gpud_vangogh_pm_suspend(adev); if (r) goto failed;
+	/* SMU was notified before this RLC halt, matching its Van Gogh WA. */
+	adev->gfx.rlc.funcs->stop(adev);
 	/* GMC's early resume must use direct TLB invalidation before KIQ exists. */
 	for (unsigned i = 0; i < adev->num_rings; i++) {
 		struct amdgpu_ring *ring = adev->rings[i];
@@ -630,16 +632,17 @@ int gpud_vangogh_resume(struct amdgpu_device *adev)
 		r = amdgpu_irq_get(adev, ring->fence_drv.irq_src, ring->fence_drv.irq_type); if (r) goto failed;
 		s->ring_irq[i] = true;
 	}
-	stage = "SDMA resume";
-	r = s->dma_block->version->funcs->resume(s->dma_block); if (r) goto failed;
-	s->sdma_hw = true;
+	/* Match Linux phase2: PSP firmware is ready, then SMU, GFX and SDMA. */
+	stage = "SMU resume";
+	r = gpud_vangogh_pm_resume(adev); if (r) goto failed;
 	stage = "GFX resume";
 	/* in_suspend stays true through MQD restore, so drained rings restart
 	 * from their backed-up descriptors rather than allocating new queues. */
 	r = s->gfx_block->version->funcs->resume(s->gfx_block); if (r) goto failed;
 	s->gfx_hw = true;
-	stage = "SMU resume";
-	r = gpud_vangogh_pm_resume(adev); if (r) goto failed;
+	stage = "SDMA resume";
+	r = s->dma_block->version->funcs->resume(s->dma_block); if (r) goto failed;
+	s->sdma_hw = true;
 	stage = "IB validation";
 	for (unsigned i = 0; i < adev->num_rings; i++)
 		if (!adev->rings[i]->sched.ready) { r = -EIO; goto failed; }

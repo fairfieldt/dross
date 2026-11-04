@@ -407,13 +407,13 @@ and make the command exit unsuccessfully. A real render-node path may replace
 tables, BOs, firmware objects, queue/MQD allocations and fence sequence
 counters. They require the caller to exclude all requests and retirement,
 and to acknowledge firmware scanout restore first. Suspend drains every
-ring under one 500 ms deadline, notifies SMU before stopping RLC, stops
-GFX/SDMA, unloads ASD/TMR and stops the PSP ring, disables interrupt sources,
+ring under one 500 ms deadline, stops SDMA then GFX, notifies SMU before
+stopping RLC, unloads ASD/TMR and stops the PSP ring, disables interrupt sources,
 stops IH and its worker, and disables GMC contexts. The PSP stop keeps its
 backing; `ring_destroy` would free an allocation needed on resume.
 
 Resume restores NBIO remapping, GMC/GART, IH and its worker, PSP/TMR and IP
-firmware, interrupt sources, SDMA, GFX and SMU table/AUTO limits. `in_suspend`
+firmware, interrupt sources, SMU table/AUTO limits, GFX and SDMA. `in_suspend`
 selects the upstream backed-up MQD path. Drained queue pointers/shadows
 restart at zero while completed fences and their sequences remain intact.
 Client VM roots are rebound by the existing per-submission VM flush.
@@ -474,5 +474,32 @@ bounds, but that does not prove dynamic clock recovery. RLC reset (boot 63),
 default-workload notification (boot 65) and GFXOFF initialization/disallow
 (boot 66) candidates did not recover the behavior and were removed. Evidence
 is archived in `results/deck-20261104/boot61`, `boot63`, `boot65` and `boot66`.
-The current C lifecycle remains the accepted rendering baseline; post-cycle
-DPM and actual platform S3 resume remain unfinished.
+
+The lifecycle now follows Linux's PSP-loaded IP order: suspend SDMA, GFX,
+then SMU/RLC; resume PSP firmware, SMU, GFX, then SDMA. Linux's
+`amdgpu_discovery.c` registers those blocks in that order and
+`amdgpu_device.c` traverses them backward on suspend and forward on resume.
+The correction changes no mailbox contents, clock limits, reset operation or
+cold-start sequence.
+
+Boot 83 measured a repeatable partial improvement with that ordering. The
+same 15 s fixture completed 9,109 cold frames, 6,721 after private suspend/resume,
+and 6,582 after a second cycle through `SIGUSR2`, versus about 1,340 after
+the previous lifecycle. Maximum frame times were 3,387, 3,952 and 16,890 µs;
+every run passed exact readback. Connected Vulkan clients produced exact pixels
+across both cycles, and display pause/resume checks passed on both sides of
+the first cycle. This is roughly five times the previous post-cycle throughput,
+with a remaining 26–28% deficit against the same boot's cold run.
+
+Power recovery remains incomplete. Cold steady load averaged about 1,586 MHz,
+897 mV and 14 W; post-cycle firmware metrics reported 1,600 MHz but about
+700 mV and 7–8 W. Settled idle remained around 1,040 MHz and 4 W, compared
+with 200 MHz and 2 W before the cycle. The SCLK sensor reads firmware's
+`Current.GfxclkFrequency`, not an independent effective-clock measurement;
+the reported 1,600 MHz does not establish normal clock/voltage behavior.
+Evidence and exact source/binaries are in
+`results/deck-20261104/gpu-order-1/`; its `boot83-analysis.json` records the
+sample windows and raw files under `results/deck-20261104/boot83/`.
+The musl build and 10 gpud plus 17 platform host tests
+passed. Neither this retained engine cycle nor its throughput improvement
+proves platform S3 or DCN power-loss recovery.
