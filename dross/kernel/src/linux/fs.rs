@@ -378,7 +378,7 @@ impl File {
                 if self.flags.load(Ordering::Relaxed) & 3 == 1 { return Err(EBADF); }
                 let _position = self.position_guard()?;
                 let offset = at.unwrap_or(*self.pos.lock());
-                let out = if let Some(fd)=self.mounted(){fd.read(offset,buf_len.min(1<<20))?}else if let Some(m) = self.remote_content()? {
+                let out = if let Some(fd)=self.mounted(){fd.read(offset,buf_len)?}else if let Some(m) = self.remote_content()? {
                     let n = (buf_len.min(1 << 20) as u64).min(node.len().saturating_sub(offset)) as usize;
                     let mut out = Vec::new();
                     out.try_reserve_exact(n).map_err(|_| ENOMEM)?;

@@ -204,7 +204,9 @@ static void partly_loaded(const char *dir) {
     CHECK(write(w, ro + MIB + 4096, 4096) == 4096);
     close(w);
     w = open(other, O_RDONLY);
-    CHECK(read(w, back, 4096) == 4096 && !memcmp(back, block + MIB + 4096, 100));
+    /* (Truncated above: past the first hundred bytes of this megabyte, zero.) */
+    static const unsigned char nothing[4096];
+    CHECK(read(w, back, 4096) == 4096 && !memcmp(back, nothing, 4096));
     close(w);
     munmap(ro, 2 * MIB);
     close(out);
