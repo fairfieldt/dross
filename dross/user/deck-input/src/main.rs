@@ -4,7 +4,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use deck_input::i2c_hid;
+use deck_input::{i2c_hid, power};
+mod native_power;
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use oscar_desktop::protocol::{Input, Message, Packet};
 dross_rt::main!(main);
@@ -113,6 +114,7 @@ fn main(h: Handle) -> i32 {
         dw.r(0x1c),
         dw.r(0x20)
     );
+    let retained_timing = [dw.r(0x1c), dw.r(0x20)];
     if dw.r(0xfc) != 0x44570140 {
         return 1;
     }
@@ -258,8 +260,51 @@ fn main(h: Handle) -> i32 {
     let mut contacts = 0u64;
     let mut errors = 0;
     let mut pending = None;
-    println!("touch: polling active-low GPIO68 for seat events");
+    let mut power_channel = b.handle("power");
+    let has_power = power_channel.is_some();
+    let mut power_session = power::Session::default();
+    let mut power_reply = None;
+    let mut release_barrier = false;
+    let mut seat_failed = false;
+    println!("touch: polling active-low GPIO68 for seat events; retained power={has_power}");
     loop {
+        // All I2C work is on this same thread; control is serviced only between
+        // completed xfers. Paused/Failed loops never touch GPIO or MMIO.
+        {
+            let mut io = native_power::Native {
+                dw: &mut dw,
+                touch: &mut touch,
+                pending: &mut pending,
+                release_barrier: &mut release_barrier,
+                bootstrap: &b,
+                report: &mut report,
+                descriptor: desc,
+                timing: retained_timing,
+                timer,
+            };
+            native_power::service(
+                &mut power_channel,
+                &mut power_reply,
+                &mut power_session,
+                &mut io,
+            );
+        }
+        if !seat_failed {
+            if let Err(error) = native_power::flush_pending(&mut pending, &mut release_barrier) {
+                if has_power {
+                    seat_failed = true;
+                    println!("touch: retained Seat release failed {error:?}; owner quarantined");
+                    native_power::quarantine(&mut power_session, &mut power_reply);
+                }
+            }
+        }
+        if power_session.state() != power::State::Running
+            || power_reply.is_some()
+            || release_barrier
+        {
+            let _ = sys::notify_wait(timer, sys::after_ms(5));
+            continue;
+        }
         // pinctrl-amd: each pin has a dword; PIN_STS bit16 is the input level.
         let level = pin();
         let irq_low = level & (1 << 16) == 0;
@@ -305,14 +350,23 @@ fn main(h: Handle) -> i32 {
                         println!("touch: IRQ input transfer failed {e:#x}, GPIO={level:#010x}");
                     }
                     if errors >= 5 {
+                        if has_power {
+                            println!("touch: input transport quarantined; retaining owner");
+                            native_power::quarantine(&mut power_session, &mut power_reply);
+                            continue;
+                        }
                         return 9;
                     }
                 }
             }
         }
-        if let Some((seat, bytes)) = &pending {
-            if sys::channel_write(*seat, bytes, &[]).is_ok() {
-                pending = None;
+        if !seat_failed {
+            if let Err(error) = native_power::flush_pending(&mut pending, &mut release_barrier) {
+                if has_power {
+                    seat_failed = true;
+                    println!("touch: Seat transport failed {error:?}; owner quarantined");
+                    native_power::quarantine(&mut power_session, &mut power_reply);
+                }
             }
         }
         let _ = sys::notify_wait(timer, sys::after_ms(5));

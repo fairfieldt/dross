@@ -138,3 +138,15 @@ GPIO path and standard startup. Only a zero-length read while RESET is pending
 counts as its ACK; production startup fails inactive if it does not arrive
 within1 second. No diagnostic option remains. The cleaned ELF is a derived
 CPU/native-built candidate, not the exact physically tested83750230 binary.
+
+An optional private retained touch Pause/Resume endpoint is documented in
+[POWER.md](POWER.md). It serializes with the same I2C loop and preserves a
+priority contact release under backpressure. Its28 host tests/native build
+pass. Sleep/wake callbacks passed boot86 and corrected healthy coordinator
+EOF detach passed boot87 without quarantine. Post-cycle physical input and
+actual S3 acceptance remain separate from boot83 input delivery.
+Boot92 repeated the same frozen touch power owner through a complete checked
+abort graph: Sleep/Paused, restored descriptors/features, Running and healthy
+coordinator EOF detach all passed after the dock keyboard's reset recovery.
+No physical finger/key request was made in that run; it adds lifecycle
+acceptance, not post-cycle input or S3 proof. See [POWER.md](POWER.md).

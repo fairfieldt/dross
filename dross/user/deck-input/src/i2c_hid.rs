@@ -6,6 +6,10 @@ pub fn power_on(register: u16) -> [u8; 4] {
     let r = register.to_le_bytes();
     [r[0], r[1], 0, 8]
 }
+pub fn power_sleep(register: u16) -> [u8; 4] {
+    let r = register.to_le_bytes();
+    [r[0], r[1], 1, 8]
+}
 pub fn reset(register: u16) -> [u8; 4] {
     let r = register.to_le_bytes();
     [r[0], r[1], 0, 1]
@@ -54,6 +58,7 @@ mod tests {
     #[test]
     fn commands_match_linux_standard_register_type_id_opcode_order() {
         assert_eq!(power_on(5), [5, 0, 0, 8]);
+        assert_eq!(power_sleep(5), [5, 0, 1, 8]);
         assert_eq!(reset(5), [5, 0, 0, 1]);
         assert_eq!(get_feature(5, 6, 2), Some([5, 0, 0x32, 2, 6, 0]));
         assert_eq!(get_feature(5, 6, 5), Some([5, 0, 0x35, 2, 6, 0]));
