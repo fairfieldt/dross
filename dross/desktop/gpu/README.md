@@ -189,3 +189,19 @@ delivery, then closes them and requires windowd to exit after restoring
 firmware ownership. It does not infer a general frame rate from its counters.
 On the Steam Deck LCD, boot 44 passed with 528 acknowledged application frames
 and 481 completed DCN flips; see `results/deck-20261103/boot44/kmsg.txt`.
+
+On a portrait panel, the GPU server accepts supervisor value `rotation=90`.
+Physical width/height/stride remain the firmware geometry; logical windows use
+the swapped dimensions. The vertex shader rotates geometry, scissors rotate
+with it, and the desktop-pattern fragment shader uses logical coordinates.
+The final image-to-staging copy remains on GPU. CPU windowd's default geometry
+and unrotated GPU behavior are unchanged.
+
+The offscreen checker independently rotates the CPU oracle, including clipped
+textures, glyphs and the desktop pattern. It passed on MoltenVK / Apple M3 Ultra
+and on the Deck's RADV. Boot 45 also passed 479 physical landscape flips, native
+Memory imports and acknowledged restoration. Its camera image is
+`results/deck-20261103/boot45/landscape.png`; full logs, exact source/image and
+host check output are archived beside it. The same boot passed a 256 KiB
+authenticated SSH upload hash and byte-for-byte download over the dock.
+These are correctness checks, not throughput measurements.

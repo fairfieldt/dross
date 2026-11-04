@@ -21,7 +21,7 @@ fn main() -> Result<()> {
         .handle("scanout", required("scanout")?)
         .handle("input", seat).handle("control", lifetime)
         .handle("client/first", first).handle("client/second", second);
-    for key in ["width", "height", "stride", "format", "offset", "gpu-bus"] {
+    for key in ["width", "height", "stride", "format", "offset", "gpu-bus", "rotation"] {
         if let Some(value) = b.value(key) { boot = boot.value(key, value); }
     }
     let mut environment: Vec<String> = ["LD_LIBRARY_PATH", "LD_PRELOAD", "VK_DRIVER_FILES", "GPUD_SOCKET"]

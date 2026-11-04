@@ -220,11 +220,23 @@ pub struct Renderer {
     physical_device: vk::PhysicalDevice,
     external_host: bool,
     output_pitch: u32,
+    clockwise: bool,
 }
 impl Renderer {
     /// library is only a loader location (e.g. MoltenVK for host correctness tests).
     /// On Oscar, None uses the Vulkan loader and gpud's normal DRM shim.
     pub fn new(width: u32, height: u32, bus: Option<u32>, library: Option<&Path>) -> Result<Self> {
+        Self::create(width, height, bus, library, false)
+    }
+    /// Clockwise quarter-turn into a portrait panel, preserving logical window
+    /// coordinates. Rasterization, clipping and the final copy remain on GPU.
+    pub fn new_rotated(width: u32, height: u32, bus: Option<u32>, library: Option<&Path>) -> Result<Self> {
+        Self::create(width, height, bus, library, true)
+    }
+    fn output_dimensions(&self) -> (u32, u32) {
+        if self.clockwise { (self.height, self.width) } else { (self.width, self.height) }
+    }
+    fn create(width: u32, height: u32, bus: Option<u32>, library: Option<&Path>, clockwise: bool) -> Result<Self> {
         ensure!(
             width > 0
                 && height > 0
@@ -367,7 +379,8 @@ impl Renderer {
             imported_alignment: 0,
             physical_device: pdev,
             external_host,
-            output_pitch: width,
+            output_pitch: if clockwise { height } else { width },
+            clockwise,
         };
         r.initialize(pdev, qfi)?;
         Ok(r)
@@ -449,15 +462,16 @@ impl Renderer {
     /// contents while rendering. Reuse only after render returns successfully
     /// (a finite GPU completion fence).
     pub unsafe fn import_output(&mut self, pointer: *mut u8, bytes: u64, pitch: u32) -> Result<()> {
+        let (width, height) = self.output_dimensions();
         ensure!(
             !self.poisoned && self.external_host,
             "external host memory unsupported"
         );
         ensure!(
-            pitch >= self.width
+            pitch >= width
                 && pitch <= 8192
                 && bytes <= 64 << 20
-                && bytes >= pitch as u64 * self.height as u64 * 4,
+                && bytes >= pitch as u64 * height as u64 * 4,
             "output mapping too small"
         );
         let mapping = NativeMapping::alias(pointer, bytes)?;
@@ -556,6 +570,7 @@ impl Renderer {
         Ok(())
     }
     fn initialize(&mut self, pdev: vk::PhysicalDevice, qfi: u32) -> Result<()> {
+        let (output_width, output_height) = self.output_dimensions();
         let d = &self.device;
         self.pool = unsafe {
             d.create_command_pool(
@@ -580,7 +595,7 @@ impl Renderer {
         )?;
         self.readback = self.buffer(
             pdev,
-            self.width as u64 * self.height as u64 * 4,
+            output_width as u64 * output_height as u64 * 4,
             vk::BufferUsageFlags::TRANSFER_DST,
         )?;
         let binding = [vk::DescriptorSetLayoutBinding::default()
@@ -642,8 +657,8 @@ impl Renderer {
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(FORMAT)
                     .extent(vk::Extent3D {
-                        width: self.width,
-                        height: self.height,
+                        width: output_width,
+                        height: output_height,
                         depth: 1,
                     })
                     .mip_levels(1)
@@ -722,8 +737,8 @@ impl Renderer {
                 &vk::FramebufferCreateInfo::default()
                     .render_pass(self.pass)
                     .attachments(&[self.view])
-                    .width(self.width)
-                    .height(self.height)
+                    .width(output_width)
+                    .height(output_height)
                     .layers(1),
                 None,
             )?
@@ -800,6 +815,7 @@ impl Renderer {
             (frame.width, frame.height) == (self.width, self.height),
             "frame dimensions differ"
         );
+        let (output_width, output_height) = self.output_dimensions();
         let d = &self.device;
         // SAFETY: recording owns upload words; no preceding submission remains in flight.
         unsafe {
@@ -829,8 +845,8 @@ impl Renderer {
             let area = vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent: vk::Extent2D {
-                    width: self.width,
-                    height: self.height,
+                    width: output_width,
+                    height: output_height,
                 },
             };
             let clear = [vk::ClearValue {
@@ -862,28 +878,34 @@ impl Renderer {
                 &[vk::Viewport {
                     x: 0.,
                     y: 0.,
-                    width: self.width as f32,
-                    height: self.height as f32,
+                    width: output_width as f32,
+                    height: output_height as f32,
                     min_depth: 0.,
                     max_depth: 1.,
                 }],
             );
             for draw in &frame.draws {
+                let clip = if self.clockwise {
+                    Rect::new(self.height as i32 - draw.clip.y - draw.clip.h as i32,
+                        draw.clip.x, draw.clip.h, draw.clip.w)
+                } else { draw.clip };
                 d.cmd_set_scissor(
                     self.cb,
                     0,
                     &[vk::Rect2D {
                         offset: vk::Offset2D {
-                            x: draw.clip.x,
-                            y: draw.clip.y,
+                            x: clip.x,
+                            y: clip.y,
                         },
                         extent: vk::Extent2D {
-                            width: draw.clip.w,
-                            height: draw.clip.h,
+                            width: clip.w,
+                            height: clip.h,
                         },
                     }],
                 );
-                let bytes = std::slice::from_raw_parts(draw.push.as_ptr().cast::<u8>(), 48);
+                let mut push = draw.push;
+                push[10] = u32::from(self.clockwise);
+                let bytes = std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), 48);
                 d.cmd_push_constants(
                     self.cb,
                     self.layout,
@@ -902,8 +924,8 @@ impl Renderer {
                         .layer_count(1),
                 )
                 .image_extent(vk::Extent3D {
-                    width: self.width,
-                    height: self.height,
+                    width: output_width,
+                    height: output_height,
                     depth: 1,
                 })];
             d.cmd_copy_image_to_buffer(
@@ -945,7 +967,7 @@ impl Renderer {
             }
             Ok(std::slice::from_raw_parts(
                 self.readback.mapped.cast(),
-                self.output_pitch as usize * self.height as usize,
+                self.output_pitch as usize * output_height as usize,
             ))
         }
     }

@@ -16,7 +16,12 @@ fn main() {
         .and_then(|v| u32::try_from(v).ok())
         .expect("height");
     let bus = b.value_u64("gpu-bus").and_then(|v| u32::try_from(v).ok());
-    let mut renderer = match Renderer::new(width, height, bus, None) {
+    let clockwise = match b.value("rotation") { None => false, Some("90") => true, _ => panic!("unsupported output rotation") };
+    assert!(!clockwise || b.handle("scanout").is_some(), "rotated output requires scanout");
+    let (logical_width, logical_height) = if clockwise { (height, width) } else { (width, height) };
+    let renderer = if clockwise { Renderer::new_rotated(logical_width, logical_height, bus, None) }
+        else { Renderer::new(width, height, bus, None) };
+    let mut renderer = match renderer {
         Ok(r) => r,
         Err(e) => {
             eprintln!("windowd graphics: {e:#}");
@@ -40,9 +45,9 @@ fn main() {
             output.index, output.frame
         );
     }
-    let mut frame = Frame::new(width, height).expect("frame");
+    let mut frame = Frame::new(logical_width, logical_height).expect("frame");
     // Windows are textures here, not the native runtime's fixed heap.
-    let code = oscar_desktop_native::windowd::run_with(b, TOTAL_PIXELS, |server, display| {
+    let code = oscar_desktop_native::windowd::run_with_dimensions(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
         frame.reset();
         server.paint(&mut frame).map_err(|_| Error::InvalidArgs)?;
         let pixels = renderer.render(&frame).map_err(|e| {

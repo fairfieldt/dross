@@ -12,6 +12,7 @@ void main() {
     }
     if (mode == 3) {
         uvec2 at = uvec2(gl_FragCoord.xy);
+        if (p.source.z == 1) at = uvec2(at.y, p.target.y - 1 - at.x);
         if (at.y % 4 == 0 && at.x % 4 == (at.y % 8 / 4 * 2)) packed = 0x555d61;
     }
     result = vec4(float((packed >> 16) & 255), float((packed >> 8) & 255), float(packed & 255),

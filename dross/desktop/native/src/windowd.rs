@@ -196,6 +196,24 @@ pub fn run(
 pub fn run_with(
     b: Bootstrap,
     total_pixels: usize,
+    render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
+) -> i32 {
+    run_common(b, total_pixels, None, render)
+}
+/// A compositor may use logical window coordinates independent of a rotated
+/// panel. The original physical framebuffer mapping retains its own bounds.
+pub fn run_with_dimensions(
+    b: Bootstrap,
+    total_pixels: usize,
+    logical: (u32, u32),
+    render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
+) -> i32 {
+    run_common(b, total_pixels, Some(logical), render)
+}
+fn run_common(
+    b: Bootstrap,
+    total_pixels: usize,
+    logical: Option<(u32, u32)>,
     mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
 ) -> i32 {
     let width: u32 = b
@@ -214,7 +232,8 @@ pub fn run_with(
         "bgr" => false,
         _ => return 1,
     };
-    let mut server = Server::new(width, height).expect("display dimensions");
+    let (logical_width, logical_height) = logical.unwrap_or((width, height));
+    let mut server = Server::new(logical_width, logical_height).expect("display dimensions");
     server.set_total_pixels(total_pixels);
     let framebuffer = b.handle("display").expect("exclusive display memory");
     let len = sys::mem_size(framebuffer).expect("framebuffer size");
