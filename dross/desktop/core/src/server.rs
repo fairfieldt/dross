@@ -55,8 +55,30 @@ impl Window {
 
 const SHADOW: u32 = 5;
 const MAX_DAMAGE: usize = 8;
-const POINTER_W: u32 = 8;
-const POINTER_H: u32 = 14;
+const POINTER_W: u32 = 12;
+const POINTER_H: u32 = 19;
+// An arrow with its hot spot at the top-left corner: # outline, . fill.
+const POINTER: [&str; POINTER_H as usize] = [
+    "#           ",
+    "##          ",
+    "#.#         ",
+    "#..#        ",
+    "#...#       ",
+    "#....#      ",
+    "#.....#     ",
+    "#......#    ",
+    "#.......#   ",
+    "#........#  ",
+    "#.........# ",
+    "#......#####",
+    "#...#..#    ",
+    "#..##..#    ",
+    "#.#  #..#   ",
+    "##   #..#   ",
+    "#     #..#  ",
+    "      #..#  ",
+    "       ##   ",
+];
 
 fn pointer_area((x, y): (i32, i32)) -> Rect {
     Rect::new(x, y, POINTER_W, POINTER_H)
@@ -547,18 +569,24 @@ impl Server {
             c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
             c.blit(&w.front, w.content().x, w.content().y);
         }
-        // Monochrome pointer; it is drawn by the compositor, never by clients.
+        // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
         let (x, y) = pointer;
-        for dy in 0i32..14 {
-            for dx in 0..=dy / 2 {
-                c.pixel(
-                    x + dx,
-                    y + dy,
-                    if dx == 0 || dx == dy / 2 || dy == 13 {
-                        0x101010
-                    } else {
-                        0xffffff
-                    },
+        for (dy, row) in POINTER.iter().enumerate() {
+            let row = row.as_bytes();
+            let mut dx = 0;
+            while dx < row.len() {
+                let start = dx;
+                while dx < row.len() && row[dx] == row[start] {
+                    dx += 1;
+                }
+                let color = match row[start] {
+                    b'#' => 0x101010,
+                    b'.' => 0xffffff,
+                    _ => continue,
+                };
+                c.fill(
+                    Rect::new(x + start as i32, y + dy as i32, (dx - start) as u32, 1),
+                    color,
                 );
             }
         }

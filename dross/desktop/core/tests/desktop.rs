@@ -913,7 +913,7 @@ fn a_pointer_move_repaints_only_around_the_pointer() {
     });
     let (_, damage) = s.render_damage();
     let area: u64 = damage.iter().map(|r| r.w as u64 * r.h as u64).sum();
-    assert!(area < 400, "{damage:?}");
+    assert!(area <= 2 * 12 * 19, "{damage:?}");
     let (_, damage) = s.render_damage();
     assert!(damage.is_empty(), "nothing further to do");
     assert!(!s.is_dirty());
@@ -978,10 +978,36 @@ fn nothing_changed_means_nothing_to_paint_for_either_renderer() {
     let mut frame = Canvas::new(800, 600).unwrap();
     s.paint(&mut frame).unwrap();
     assert!(!s.is_dirty(), "an idle desktop draws nothing");
-    s.input(Input::Pointer { x: 5, y: 5, down: false });
+    s.input(Input::Pointer {
+        x: 5,
+        y: 5,
+        down: false,
+    });
     assert!(s.is_dirty());
     s.paint(&mut frame).unwrap();
     assert!(!s.is_dirty());
     // And the CPU screen, unused meanwhile, catches up when it's next asked for.
     check_matches(&mut s, "after a renderer's frames");
+}
+
+#[test]
+fn the_pointer_is_an_arrow_with_its_tip_at_the_position() {
+    let mut s = Server::new(320, 240).unwrap();
+    s.input(Input::Pointer {
+        x: 100,
+        y: 100,
+        down: false,
+    });
+    let pixels = s.render().pixels().to_vec();
+    let at = |x: usize, y: usize| pixels[y * 320 + x];
+    assert_eq!(at(100, 100), 0x101010, "the tip");
+    assert_eq!(at(101, 105), 0xffffff, "filled");
+    assert_eq!(at(100, 110), 0x101010, "the outline's straight edge");
+    // At the screen's far corner it's clipped, not a crash.
+    s.input(Input::Pointer {
+        x: 319,
+        y: 239,
+        down: false,
+    });
+    check_matches(&mut s, "corner");
 }
