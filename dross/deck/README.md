@@ -4,7 +4,8 @@ Worktree: `../dross-deck`, branch `deck-bringup`. Merge `7589de5` includes main
 through `5184510`; the original worktree remains untouched. The separate
 `../dross-deck-integration` checkout merges main through `e927f0a` with the
 later Deck changes. Its fresh desktop build and emulated S3 checks pass;
-combined-image hardware acceptance is pending.
+boot96 also accepted exact native rendering, Memory imports, physical scanout,
+retained window pause/resume and a 1 MiB Ethernet round trip on that image.
 
 The LCD Deck now runs a landscape GPU-composited desktop with a real Unix
 shell, native shared-window input and dock Ethernet/SSH. The driver uses the
