@@ -28,9 +28,9 @@ Japanese or Chinese input method. The design leaves room for each of these.
 | Text widths | `chars().count() * char_w()` | Measured layout |
 | Controls | Button, scrollbar, row | The set below |
 | Keyboard | One US table in usbd; one `char` per key; no key releases in `Key` | Layouts, dead keys, composition, multi-scalar text |
-| Pointer | Left button only, no wheel | Buttons, wheel, cursor shapes |
-| Windows | Fixed size, 512 Ki pixels in total, no popups | Resize, popups, larger budget |
-| Clipboard | None | UTF-8 text at minimum |
+| Pointer | Left button, the wheel where a mouse's report format has one | More buttons, more cursor shapes |
+| Windows | Resizable by the user if the program says so; 8 Mi pixels in total on the GPU server, 512 Ki on the CPU one; no popups | Popups, programs asking for a size |
+| Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
 | Locale | None | Locale preferences, catalogs, formatting |
 
 ## Architecture
@@ -201,6 +201,7 @@ and semantics.
 | `ProgressBar` | Determinate and indeterminate |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
 | `List` | Virtualized; single and multiple selection; type-ahead |
+| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons |
 | `Menu`, `MenuBar`, context menu | Popups; shortcuts displayed per locale |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers |
 | `Tooltip` | Only for controls whose meaning or text is otherwise hidden |
@@ -341,6 +342,7 @@ discovery, but the baseline fallback list is fixed data.
 | Font | Size |
 |---|---|
 | Noto Sans (Latin, Greek, Cyrillic) | 607 KiB |
+| Noto Sans Bold, Italic and Bold Italic, for `RichLayout` | 617, 624 and 631 KiB |
 | Noto Sans Arabic | 229 KiB |
 | Noto Sans Devanagari | 238 KiB |
 | Noto Sans Hebrew | 26 KiB |
@@ -348,6 +350,9 @@ discovery, but the baseline fallback list is fixed data.
 | Noto Sans CJK SC, measured as a stand-in | 15.7 MiB |
 | Noto Sans CJK JP, for Japanese | 15.7 MiB |
 | Noto Sans Mono, for the terminal | 582 KiB |
+| Noto Sans Mono Bold, for `RichLayout` | 597 KiB |
+| Noto Emoji | 1.9 MiB |
+| Noto Sans Symbols 2 | 656 KiB |
 
 - **Image size.** Development images leave out the CJK font, keeping netboot fast. CJK
   then renders as `.notdef` boxes with correct layout. Release images include it.
@@ -356,11 +361,18 @@ discovery, but the baseline fallback list is fixed data.
   per-run locale, and a test confirms it selects the right regional face. Japanese is the
   first CJK language, so the JP face ships first. Other regional faces and how to package
   them haven't been measured.
+- **Faces.** A program registers only the faces it uses. A bold or italic span with no such
+  face draws in the regular one. Other scripts have only a regular face, so they don't show
+  emphasis, and Noto Sans Mono has no italic.
 - **Fallback** is per script and uses the locale. The list is data, so adding a script
   means adding a font file.
-- **Color emoji** is deferred. Segmentation handles emoji sequences correctly as single
-  clusters now. Showing them needs a font and a color path, and a monochrome emoji font
-  is the likely first step.
+- **Emoji** are monochrome, from Noto Emoji, and take the text's color. Its ligatures draw a
+  sequence (a family, a flag, a skin tone) as one glyph. Color would take a painter for skrifa's
+  COLR graph or a PNG decoder for CBDT in the no-`std` text crate, a glyph cache and blit for
+  RGBA, and a much larger font, for pictures that read fine without it.
+- **Symbols.** Noto Sans has no arrows or box drawing, so it falls back to Noto Sans Mono, then
+  Noto Emoji, then Noto Sans Symbols 2 for check marks and Mac keys. These apply to every style,
+  since symbols aren't one script.
 - **Immutability.** `oscar-text` hands fonts to Parley as `&[u8]`, but
   `API-DESIGN.md` notes that read-only mappings don't prove nobody else can write. The
   kernel has no sealing. Until it does, the supervisor must close every writable handle
@@ -477,17 +489,17 @@ independent of the transition.
 
 | Change | Needed by | Detail |
 |---|---|---|
-| Resize | `Split`, any real app | Server sends `Configure(size, generation)`; the client presents a surface of that generation. Matches "resize generations" in `API-DESIGN.md` |
+| Resize | `Split`, any real app | Done. `SetResizable` allows it. The user drags an edge; the server sends `Configure(generation, size)` with a new surface, and the window takes the size with `PresentConfigured(generation)`, the client's first frame of it. The server makes one offer at a time, so a slow client sees fewer sizes, never a partial frame |
 | Popups | `Menu`, `Select`, `Tooltip` | New window kind: no decoration, no size minimum, positioned against an anchor rectangle in the parent. Server flips and clamps it to the screen and replies with the placement. Dismissed on an outside press |
 | Keys | All text input, shortcuts | `Key { usage, logical, state: press/repeat/release, mods }`. Adds Super, Caps Lock, function keys and keypad |
 | Text | All text input | `Text { utf8 }` commits. One key can produce several scalars, or none |
 | Composition | `TextField`, `TextArea` | `Preedit { utf8, cursor, segments }`. Client sends `TextState { enabled, content_type, caret_rect }`. Password and number types are hints to the input method |
-| Pointer | `List`, `Scroll`, context menus | Button mask, wheel deltas, enter and leave. usbd must parse report-protocol HID, since boot protocol has no wheel |
+| Pointer | `List`, `Scroll`, context menus | Wheel done: usbd reads a mouse's report descriptor (`core/src/hid.rs`) and uses its report format, or the boot format if it can't describe it. The wheel goes to the window under the pointer, then to the control there and what's around it. Button mask, enter and leave to come |
 | Cursor | `TextField`, `Split` | Client sets a named shape: arrow, I-beam, resize |
 | Titles | All windows | See below |
 | Clipboard | Text controls | See below |
 | Scale, direction | Layout, mirroring | `Configure` carries `scale`; `Create` carries a direction flag |
-| Budgets | Large windows | Today's 512 Ki pixel total can't hold one maximized 1600×1200 window (1.92 Mi). Surfaces become `Memory` outside windowd's heap, ideally charged to the client's account |
+| Budgets | Large windows | The only limit on a window's pixels is its server's total: 8 Mi on the GPU server, which uploads every window with each frame, and 512 Ki on the CPU server, whose canvases share the native 16 MiB heap. Surfaces are `Memory` outside that heap; charging them to the client's account can follow |
 | Connections | Launching apps | A launcher holding the program images hands windowd new connections over a private channel (`launcher/`). A session capability through the service directory can follow |
 
 **Keyboard layouts** belong to a small data-driven layer between seat and windowd: per-layout
@@ -504,10 +516,11 @@ mask, like Doom, gets the bitmap font with `.notdef` boxes for what it doesn't c
 The mask could say anything, but so can a title today. The title limit rises from 80
 to 256 bytes, since 80 bytes is only about 26 CJK characters.
 
-**Clipboard.** Windowd holds a current offer. Copy sends the content as `Memory`, and
-paste requires a recent input serial from the focused window, so a background program
-can't read the clipboard. UTF-8 text is the baseline, and each offer names its type so
-others can follow.
+**Clipboard.** Windowd holds what was last copied. Copy sends the text as `Memory`, which
+windowd copies, so the sender can't change it later. A paste answers only the focused
+window, once for each key or press from the user since it last pasted, so a background
+program can't read the clipboard or watch it. The answer comes later as a `Paste` event to
+the control that asked. UTF-8 text is the baseline; other types can follow.
 
 ## Primary shortcut modifier
 

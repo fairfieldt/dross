@@ -3,6 +3,8 @@
 from pathlib import Path
 import os, sys, subprocess, time, tempfile, socket, shutil, pty, fcntl, termios, struct, select, signal, hashlib
 here=Path(__file__).resolve().parent; out=here/'target'; os.chdir(here)
+sys.path.insert(0, str(here.parent/'stability'))
+from watch import capture
 port=int(os.environ.get('SSH_PORT','2222'))
 # Keep the forwarded listener on the host's private network interface.
 if shutil.which('tailscale'):
@@ -22,6 +24,9 @@ args=['qemu-system-x86_64','-machine','q35,i8042=off','-accel','tcg,thread=multi
  '-drive',f'if=pflash,format=raw,readonly=on,file={firmware[0]}','-drive',f'if=pflash,format=raw,file={out}/vars.fd','-drive',f'format=raw,file=fat:rw:{out}/esp',
  '-device','isa-debug-exit,iobase=0xf4,iosize=4','-serial',f'file:{out}/qemu.log','-display','none','-no-reboot','-netdev',f'user,id=net0,hostfwd=tcp:{host_address}:{port}-:22','-device','e1000,netdev=net0']
 known=out/'known_hosts';known.write_text(f'[{host_address}]:{port} '+(out/'test-hostkey.pub').read_text())
+monitor=out/'monitor.sock'
+monitor.unlink(missing_ok=True)
+args.extend(['-monitor',f'unix:{monitor},server,nowait'])
 ssh=['ssh','-F','/dev/null','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','IdentityAgent=none','-o','AddKeysToAgent=no','-o','StrictHostKeyChecking=yes','-o',f'UserKnownHostsFile={known}','-o','ConnectTimeout=3','-i',str(out/'test-client'),'-p',str(port),f'root@{host_address}']
 def run(command, data=None, expected=0):
  p=subprocess.run(ssh+[command],input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
@@ -95,6 +100,8 @@ with open(out/'qemu-stderr.log','wb') as err:
   assert qemu.wait(timeout=15)==33
   assert 'unix: ALL PASSED' in (out/'qemu.log').read_text();print('ALL UNIX AND SSH TESTS PASSED',flush=True)
  finally:
-  if qemu.poll() is None:qemu.terminate()
+  if qemu.poll() is None:
+   capture(monitor,out/'hang.json')
+   qemu.terminate()
   try:qemu.wait(timeout=5)
   except subprocess.TimeoutExpired:qemu.kill();qemu.wait()

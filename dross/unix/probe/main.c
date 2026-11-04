@@ -17,14 +17,66 @@
 #include <sys/mman.h>
 #include <stdint.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/file.h>
+#include <time.h>
 extern char **environ;
 static int failures;
+static long elapsed_ms(struct timespec *start){struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);return (now.tv_sec-start->tv_sec)*1000+(now.tv_nsec-start->tv_nsec)/1000000;}
 static void check(const char *name, int ok) { printf("unix: %s %s (errno %d)\n", ok ? "ok" : "FAIL", name, errno); if(!ok) failures++; }
 static int run(const char *command) {
  pid_t p=fork(); if(p<0)return -1; if(!p){execl("/bin/sh","sh","-c",command,(char*)0);_exit(127);} int status; if(waitpid(p,&status,0)!=p)return -1; return WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);
 }
 static volatile sig_atomic_t got_signal;
 static void handler(int n) { got_signal=n; }
+// SO_RCVTIMEO and SO_SNDTIMEO on TCP sockets: a quiet socket gives up with EAGAIN, about on time.
+static void socket_timeout_checks(void) {
+ int l=socket(AF_INET,SOCK_STREAM,0),c=socket(AF_INET,SOCK_STREAM,0);
+ struct sockaddr_in lo={.sin_family=AF_INET,.sin_port=htons(2347),.sin_addr={.s_addr=htonl(INADDR_LOOPBACK)}};
+ int good=bind(l,(struct sockaddr*)&lo,sizeof(lo))==0&&listen(l,4)==0&&connect(c,(struct sockaddr*)&lo,sizeof(lo))==0;
+ int a=good?accept(l,0,0):-1;
+ check("TCP timeout setup",a>=0);
+ struct timeval set={.tv_sec=0,.tv_usec=200000},got={0};socklen_t size=sizeof(got);
+ check("SO_RCVTIMEO is kept",setsockopt(a,SOL_SOCKET,SO_RCVTIMEO,&set,sizeof(set))==0&&getsockopt(a,SOL_SOCKET,SO_RCVTIMEO,&got,&size)==0&&size==sizeof(got)&&got.tv_sec==0&&got.tv_usec==200000);
+ char byte;struct timespec start;
+ clock_gettime(CLOCK_MONOTONIC,&start);ssize_t n=recv(a,&byte,1,0);long took=elapsed_ms(&start);
+ check("recv times out",n==-1&&errno==EAGAIN&&took>=150&&took<2000);
+ clock_gettime(CLOCK_MONOTONIC,&start);n=read(a,&byte,1);took=elapsed_ms(&start);
+ check("read times out",n==-1&&errno==EAGAIN&&took>=150&&took<2000);
+ check("data before the timeout arrives",write(c,"x",1)==1&&recv(a,&byte,1,0)==1&&byte=='x');
+ clock_gettime(CLOCK_MONOTONIC,&start);size=sizeof(set);setsockopt(l,SOL_SOCKET,SO_RCVTIMEO,&set,sizeof(set));
+ int none=accept(l,0,0);took=elapsed_ms(&start);
+ check("accept times out",none==-1&&errno==EAGAIN&&took>=150&&took<2000);
+ struct timeval bad={.tv_sec=0,.tv_usec=1000000},off={0};
+ check("a bad timeout is refused",setsockopt(a,SOL_SOCKET,SO_RCVTIMEO,&bad,sizeof(bad))==-1&&errno==EDOM);
+ check("a short option is refused",setsockopt(a,SOL_SOCKET,SO_RCVTIMEO,&set,4)==-1&&errno==EINVAL);
+ size=sizeof(got);check("zero clears it",setsockopt(a,SOL_SOCKET,SO_RCVTIMEO,&off,sizeof(off))==0&&getsockopt(a,SOL_SOCKET,SO_RCVTIMEO,&got,&size)==0&&got.tv_sec==0&&got.tv_usec==0);
+ close(a);close(c);close(l);
+}
+// flock: locks belong to the open file, so a second open contends and a dup doesn't.
+static void flock_checks(void) {
+ int a=open("/tmp/flock-test",O_CREAT|O_RDWR,0600),b=open("/tmp/flock-test",O_RDWR);
+ check("flock takes a lock",a>=0&&b>=0&&flock(a,LOCK_EX|LOCK_NB)==0);
+ check("flock refuses a second holder",flock(b,LOCK_EX|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ check("flock refuses a shared lock during an exclusive one",flock(b,LOCK_SH|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ int c=dup(a);check("a dup shares the lock",c>=0&&flock(c,LOCK_EX|LOCK_NB)==0);
+ check("unlock lets another in",flock(a,LOCK_UN)==0&&flock(b,LOCK_EX|LOCK_NB)==0);
+ check("the other side now waits",flock(a,LOCK_EX|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ close(c);
+ check("shared locks share",flock(b,LOCK_UN)==0&&flock(a,LOCK_SH|LOCK_NB)==0&&flock(b,LOCK_SH|LOCK_NB)==0);
+ check("an exclusive lock waits for sharers",flock(b,LOCK_EX|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ close(a);
+ check("closing the last descriptor releases",flock(b,LOCK_EX|LOCK_NB)==0);
+ a=open("/tmp/flock-test",O_RDWR);
+ pid_t child=fork();
+ if(!child){int ok=flock(a,LOCK_EX)==0;usleep(50000);_exit(ok?0:1);}
+ usleep(10000);flock(b,LOCK_UN);
+ int status=0;waitpid(child,&status,0);
+ check("a blocked flock wakes, and a fork shares its parent's open file",WIFEXITED(status)&&WEXITSTATUS(status)==0&&flock(b,LOCK_EX|LOCK_NB)==-1&&errno==EWOULDBLOCK);
+ check("a bad operation is refused",flock(a,99)==-1&&errno==EINVAL);
+ check("a bad descriptor is refused",flock(-1,LOCK_EX)==-1&&errno==EBADF);
+ close(a);close(b);unlink("/tmp/flock-test");
+}
 static void network_checks(void) {
  struct sockaddr_in address = {.sin_family=AF_INET, .sin_port=htons(2345), .sin_addr={.s_addr=htonl(INADDR_ANY)}};
  int first=socket(AF_INET,SOCK_STREAM,0),second=socket(AF_INET,SOCK_STREAM,0);
@@ -46,6 +98,7 @@ static void network_checks(void) {
   struct iovec iov[3]={{0,0},{buf,2},{buf+2,2}};struct msghdr msg={.msg_iov=iov,.msg_iovlen=3};
   good=a>=0&&write(c,"ping",4)==4&&recvmsg(a,&msg,0)==4&&!memcmp(buf,"ping",4)&&write(a,"pong",4)==4&&read(c,buf,4)==4&&!memcmp(buf,"pong",4);
   (void)one;check("TCP over loopback",good);if(a>=0)close(a);close(c);close(l);}
+ socket_timeout_checks();
  pid_t child=fork();if(!child){setgid(1000);setuid(1000);int fd=socket(AF_INET,SOCK_STREAM,0);address.sin_port=htons(22);_exit(fd>=0&&bind(fd,(struct sockaddr*)&address,sizeof(address))==-1&&errno==EACCES?0:1);}int status=0;waitpid(child,&status,0);
  check("privileged port permission",WIFEXITED(status)&&WEXITSTATUS(status)==0);
 }
@@ -105,7 +158,7 @@ int main(int argc,char **argv) {
  check("dynamically linked program and dlopen",run("/usr/bin/dyntest")==0);
  check("Alpine's dynamically linked BusyBox",run("test \"$(/opt/alpine/bin/busybox sh -c 'x=$(/opt/alpine/bin/busybox echo 6); echo $((x*7))')\" = 42")==0);
  check("dynamic linker as a command",run("/lib/ld-musl-x86_64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
- network_checks();namespace_checks();
+ flock_checks();network_checks();namespace_checks();
  check("missing executable",run("/does-not-exist")==127);
  check("host key provisioning",run("/usr/sbin/dropbearconvert openssh dropbear /etc/test-hostkey /etc/dropbear/hostkey")==0);
  pid_t server=fork();if(!server){execl("/usr/sbin/dropbear","dropbear","-F","-r","/etc/dropbear/hostkey","-p","22",(char*)0);_exit(127);}

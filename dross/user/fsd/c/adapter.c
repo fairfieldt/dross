@@ -22,11 +22,146 @@ static int recover_orphans(void);
 static int flush_device(void) {int e=fsd_flush();if(e)io_error=e;return e?e:io_error;}
 static int dev_open(struct ext4_blockdev *b) { (void)b; return 0; }
 static int dev_close(struct ext4_blockdev *b) { (void)b; return flush_device(); }
-static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;int e=fsd_blocks(0,at,n,buf);if(e)io_error=e;return e; }
-static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_t n) { (void)b;if(device_readonly)return EROFS;if(io_error)return io_error;int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:flush_device(); }
+static int q_on_read(void *buf,uint64_t at,uint32_t n);
+static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;int e=fsd_blocks(0,at,n,buf);if(e)io_error=e;return e?e:q_on_read(buf,at,n); }
 static unsigned char physical[4096];
-static struct ext4_blockdev_iface iface={.open=dev_open,.bread=dev_read,.bwrite=dev_write,.close=dev_close,.ph_bbuf=physical};
+static struct ext4_blockdev_iface iface;
 static struct ext4_blockdev device={.bdif=&iface};
+/* Device writes wait here, in memory, and reach the device in the order a crash needs (results/dross/rwfs-20261103):
+ *   1. file data and journal blocks, flush: a commit block never describes what isn't stable;
+ *   2. commit blocks, flush: if one is lost, replay stops there, and later transactions are ignored with it;
+ *   3. metadata in its home, flush: the last version of each block, after the commit that protects it;
+ *   4. the journal's tail, flush: only now can replay skip those transactions.
+ * Everything is checkpointed each time, so the journal is empty after a drain and replay only ever sees transactions
+ * of the current queue. A block freed since the last drain may still be replayed, so data for it drains first. */
+extern void *fsd_queue_memory(size_t bytes);
+#define QUEUE_BYTES (32u<<20)
+#define QUEUE_FREED 256
+static unsigned char *q_data,*q_run;
+static uint64_t *q_lba;
+static uint32_t *q_hash,*q_at,*q_order;
+static unsigned char *q_class;
+static uint32_t q_slots,q_limit,q_mask,q_count,q_block,q_journal;
+static int q_on,q_draining;
+static struct {uint64_t start,count;} q_freed[QUEUE_FREED];
+static uint32_t q_freed_count,q_freed_lost,q_units;
+#define Q_RUN (1u<<20)
+static int queue_init(uint32_t block){
+    q_block=block;q_slots=QUEUE_BYTES/block;q_limit=q_slots/4*3;
+    uint32_t table=4;while(table<q_slots*2)table*=2;q_mask=table-1;
+    size_t bytes=QUEUE_BYTES+Q_RUN+q_slots*(size_t)(8+4+4+1)+table*(size_t)4;
+    unsigned char *m=fsd_queue_memory(bytes);if(!m)return ENOMEM;
+    q_data=m;m+=QUEUE_BYTES;q_run=m;m+=Q_RUN;q_lba=(void*)m;m+=q_slots*(size_t)8;q_at=(void*)m;m+=q_slots*(size_t)4;
+    q_order=(void*)m;m+=q_slots*(size_t)4;q_hash=(void*)m;m+=table*(size_t)4;q_class=m;
+    return 0;
+}
+static uint32_t q_probe(uint64_t lba){return (uint32_t)((lba*0x9e3779b97f4a7c15ull)>>32)&q_mask;}
+/* The queue's slot for a device block, or -1. */
+static int64_t q_find(uint64_t lba){for(uint32_t h=q_probe(lba);q_hash[h];h=(h+1)&q_mask)if(q_lba[q_hash[h]-1]==lba)return q_hash[h]-1;return -1;}
+static uint32_t q_add(uint64_t lba,int class){
+    uint32_t i=q_count++,h=q_probe(lba);while(q_hash[h])h=(h+1)&q_mask;
+    q_hash[h]=i+1;q_at[i]=h;q_lba[i]=lba;q_class[i]=class;
+    if(class==EXT4_WRITE_JOURNAL||class==EXT4_WRITE_COMMIT)q_journal++;
+    return i;
+}
+static int q_stage(uint32_t i){int c=q_class[i];return c==EXT4_WRITE_DATA||c==EXT4_WRITE_UNJOURNALED||c==EXT4_WRITE_JOURNAL?0:c==EXT4_WRITE_COMMIT?1:c==EXT4_WRITE_HOME?2:3;}
+static int q_before(uint32_t a,uint32_t b){int s=q_stage(a),t=q_stage(b);return s!=t?s<t:q_lba[a]<q_lba[b];}
+static void q_sift(uint32_t *o,uint32_t at,uint32_t n){
+    for(;;){uint32_t big=at,l=at*2+1,r=l+1;if(l<n&&q_before(o[big],o[l]))big=l;if(r<n&&q_before(o[big],o[r]))big=r;if(big==at)return;uint32_t t=o[at];o[at]=o[big];o[big]=t;at=big;}
+}
+/* Writes one stage's blocks from `from`, joining neighbours; returns where the next stage starts. */
+static uint32_t q_order_end;
+static uint32_t q_write_stage(uint32_t from,int stage){
+    uint32_t i=from,per_run=Q_RUN/q_block;
+    while(i<q_order_end && q_stage(q_order[i])==stage && !io_error){
+        uint64_t first=q_lba[q_order[i]];uint32_t n=0;
+        while(i+n<q_order_end && n<per_run && q_stage(q_order[i+n])==stage && q_lba[q_order[i+n]]==first+n){memcpy(q_run+n*(size_t)q_block,q_data+q_order[i+n]*(size_t)q_block,q_block);n++;}
+        int e=fsd_blocks(1,first,n,q_run);if(e)io_error=e;
+        i+=n;
+    }
+    while(i<q_order_end && q_stage(q_order[i])==stage)i++;
+    return i;
+}
+/* Heap sort of q_order[from..to) by stage, then block. */
+static void q_sort(uint32_t from,uint32_t to){
+    uint32_t n=to-from,*o=q_order+from;
+    for(uint32_t i=n/2;i-->0;)q_sift(o,i,n);
+    for(uint32_t i=n;i-->1;){uint32_t t=o[0];o[0]=o[i];o[i]=t;q_sift(o,0,i);}
+}
+static void q_clear(void){for(uint32_t i=0;i<q_count;i++)q_hash[q_at[i]]=0;q_count=0;q_journal=0;q_freed_count=0;q_freed_lost=0;}
+static int q_flush_if(int wrote){if(wrote && !io_error)flush_device();return io_error;}
+int oscar_drain(void){
+    struct ext4_mountpoint *mp=ext4_get_mount("/");
+    if(!q_on || q_draining)return io_error;
+    if(io_error)return io_error;
+    struct jbd_journal *journal=mp?mp->fs.jbd_journal:NULL;
+    if(!q_count && !(journal && !TAILQ_EMPTY(&journal->cp_queue)))return 0;
+    q_draining=1;
+    for(uint32_t i=0;i<q_count;i++)q_order[i]=i;
+    q_sort(0,q_count);
+    q_order_end=q_count;
+    uint32_t at=0,next=q_write_stage(0,0);q_flush_if(next>at);at=next;
+    next=q_write_stage(at,1);q_flush_if(next>at);at=next;
+    /* Every transaction is committed: finish them. Their blocks join what is still to be written. */
+    if(!io_error && journal){int e=jbd_journal_checkpoint(journal);if(e && !io_error)io_error=e;}
+    uint32_t w=at;for(uint32_t i=0;i<q_count;i++)if(q_stage(i)>=2)q_order[w++]=i;
+    q_sort(at,w);
+    q_order_end=w;
+    next=q_write_stage(at,2);q_flush_if(next>at);at=next;
+    next=q_write_stage(at,3);q_flush_if(next>at);
+    q_clear();
+    q_draining=0;
+    return io_error;
+}
+/* Between requests: room in the queue and the journal for whatever the next one commits. */
+int oscar_maintain(void){
+    struct ext4_mountpoint *mp=ext4_get_mount("/");
+    if(!q_on || !mp || !mp->fs.jbd_journal || mp->fs.curr_trans)return io_error;
+    struct jbd_journal *j=mp->fs.jbd_journal;
+    /* lwext4 moves the journal's start as soon as metadata reaches this queue, so it can't say what is really in use. */
+    uint32_t size=jbd_get32(&j->jbd_fs->sb,maxlen)-jbd_get32(&j->jbd_fs->sb,first);
+    return q_count>q_limit || q_journal/q_units>size/2?oscar_drain():io_error;
+}
+static int q_freed_overlaps(uint64_t at,uint32_t n){
+    if(q_freed_lost)return 1;
+    for(uint32_t i=0;i<q_freed_count;i++)if(at<q_freed[i].start+q_freed[i].count && q_freed[i].start<at+n)return 1;
+    return 0;
+}
+void ext4_port_blocks_freed(uint64_t lba,uint32_t count){
+    if(!q_on)return;
+    if(q_freed_count==QUEUE_FREED){q_freed_lost=1;return;}
+    q_freed[q_freed_count].start=lba*q_units;q_freed[q_freed_count].count=(uint64_t)count*q_units;q_freed_count++;
+}
+static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
+    int class=ext4_write_class;
+    /* Only file data may wait for a drain here: the other writes come from inside a commit, whose buffers a checkpoint
+     * would change under it. oscar_maintain keeps room for them between requests. */
+    if(class==EXT4_WRITE_DATA && !q_draining && (q_freed_overlaps(at,n)||q_count+n>q_limit)){int e=oscar_drain();if(e)return e;}
+    for(uint32_t i=0;i<n;i++){
+        int64_t s=q_find(at+i);
+        if(s>=0 && (class==EXT4_WRITE_JOURNAL||class==EXT4_WRITE_COMMIT))return io_error=EIO; /* The journal wrapped onto its own queue. */
+        if(s<0){
+            if(q_count==q_slots){
+                /* Everything is committed in a drain, so its own writes may go straight out. Elsewhere, stop: this order can't be kept. */
+                if(!q_draining)return io_error=EIO;
+                int e=fsd_blocks(1,at+i,1,(void*)(buf+i*(size_t)q_block));if(e)return io_error=e;
+                continue;
+            }
+            s=q_add(at+i,class);
+        }else q_class[s]=class;
+        memcpy(q_data+(size_t)s*q_block,buf+i*(size_t)q_block,q_block);
+    }
+    return 0;
+}
+static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_t n) {
+    (void)b;if(device_readonly)return EROFS;if(io_error)return io_error;
+    if(q_on)return q_write(at,n,buf);
+    int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:flush_device();
+}
+static int q_on_read(void *buf,uint64_t at,uint32_t n){
+    if(q_count)for(uint32_t i=0;i<n;i++){int64_t s=q_find(at+i);if(s>=0)memcpy((unsigned char*)buf+i*(size_t)q_block,q_data+(size_t)s*q_block,q_block);}
+    return 0;
+}
 int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
     if(block_size>sizeof physical || block_size<512 || (block_size&(block_size-1))) return EINVAL;
     io_error=0;device_readonly=readonly;
@@ -36,21 +171,28 @@ int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
     uint32_t compat=to_le32(sb->features_compatible),inc=to_le32(sb->features_incompatible),ro=to_le32(sb->features_read_only);
     /* orphan_file can be ignored only for clean, read-only filesystems without
      * ORPHAN_PRESENT. Writable mounts continue to use the classic orphan chain. */
-    if(compat&~(EXT4_FCOM_HAS_JOURNAL|EXT4_FCOM_EXT_ATTR|EXT4_FCOM_RESIZE_INODE|EXT4_FCOM_DIR_INDEX|(readonly?0x1000u:0)))return ENOTSUP;
-    if(!readonly && (inc&EXT4_FINCOM_CSUM_SEED))return ENOTSUP;
+    if(compat&~(EXT4_FCOM_HAS_JOURNAL|EXT4_FCOM_EXT_ATTR|EXT4_FCOM_RESIZE_INODE|EXT4_FCOM_DIR_INDEX|0x1000u))return ENOTSUP;
     if(readonly && (compat&0x1000u) && (!(to_le16(sb->state)&EXT4_SUPERBLOCK_STATE_VALID_FS) || to_le32(sb->last_orphan)))return EROFS;
     if(inc&~(EXT4_SUPPORTED_FINCOM|EXT4_FINCOM_RECOVER))return ENOTSUP;
     if(ro&~EXT4_SUPPORTED_FRO_COM)return ENOTSUP;
     if(readonly && inc&EXT4_FINCOM_RECOVER)return EROFS;
     if(!readonly && !(compat&EXT4_FCOM_HAS_JOURNAL))return ENOTSUP;
-    iface.ph_bsize=block_size;iface.ph_bcnt=blocks;device.part_size=blocks*block_size;
+    iface=(struct ext4_blockdev_iface){.open=dev_open,.bread=dev_read,.bwrite=dev_write,.close=dev_close,.ph_bbuf=physical,.ph_bsize=block_size,.ph_bcnt=blocks};device.part_size=blocks*block_size;
     e=ext4_device_register(&device,"disk");if(e)return e;
     e=ext4_mount("disk","/",readonly);if(e)return e;
-    if(!readonly) { e=ext4_recover("/");if(e && e!=ENOTSUP)return e; e=ext4_journal_start("/");if(!e)e=recover_orphans(); }
+    if(!readonly) {
+        e=ext4_recover("/");if(e && e!=ENOTSUP)return e;
+        e=ext4_journal_start("/");
+        if(!e){q_units=(1024u<<to_le32(sb->log_block_size))/block_size;e=queue_init(block_size);}
+        if(!e){flush_device();q_on=!io_error;e=recover_orphans();}
+        if(!e)e=oscar_drain();
+    }
     return e?e:io_error;
 }
-int oscar_sync(void) { int e=ext4_cache_flush("/");return e?e:flush_device(); }
-int oscar_unmount(void) {int e=oscar_sync();if(e)return e;e=ext4_journal_stop("/");if(e)return e;return ext4_umount("/");}
+int oscar_sync(void) { int e=ext4_cache_flush("/");if(e)return e;if(q_on)return oscar_drain();return flush_device(); }
+/* Whether anything waits for a drain. */
+int oscar_dirty(void) { return q_on && q_count!=0; }
+int oscar_unmount(void) {int e=oscar_sync();if(e)return e;q_on=0;e=ext4_journal_stop("/");if(e)return e;return ext4_umount("/");}
 struct oscar_stat { uint64_t size; uint32_t mode,uid,gid,mtime; };
 int oscar_stat(const char *path,struct oscar_stat *s) {
     struct ext4_inode inode;int e=ext4_raw_inode_fill(path,0,&inode);if(e)return e;
@@ -71,15 +213,60 @@ int oscar_write(const char *path,uint64_t off,const void *buf,size_t len,size_t 
     e=ext4_fseek(&f,off,SEEK_SET);if(!e)e=ext4_fwrite(&f,buf,len,done);
     int end=ext4_fclose(&f);return e?e:end?end:io_error;
 }
+static int grow(ext4_file *f,uint64_t size);
+static int shrink(ext4_file *f,uint64_t size);
+/* Nanoseconds of wall clock, or 0 if there isn't one. */
+extern uint64_t fsd_now_ns(void);
+static void put_time(struct ext4_sblock *sb,struct ext4_inode *i,uint32_t *low,uint32_t *extra,uint64_t ns) {
+    uint64_t seconds=ns/1000000000ULL;*low=to_le32((uint32_t)seconds);
+    if(ext4_get16(sb,inode_size)>=(uintptr_t)extra-(uintptr_t)i+4 && 128+ext4_inode_get_extra_isize(sb,i)>=(uintptr_t)extra-(uintptr_t)i+4)*extra=to_le32((uint32_t)(ns%1000000000ULL)<<2 | (uint32_t)(seconds>>32));
+}
+void ext4_port_changed(struct ext4_inode_ref *ref,bool data) {
+    uint64_t now=fsd_now_ns();if(!now)return;
+    struct ext4_inode *i=ref->inode;struct ext4_sblock *sb=&ref->fs->sb;
+    /* A write in the same second changes nothing a program can act on, and spares journaling the inode for it. */
+    if(data && !ref->dirty && to_le32(i->modification_time)==(uint32_t)(now/1000000000ULL))return;
+    put_time(sb,i,&i->change_inode_time,&i->ctime_extra,now);
+    if(data)put_time(sb,i,&i->modification_time,&i->mtime_extra,now);
+    ref->dirty=true;
+}
+static int stamp_new(struct ext4_mountpoint *mp,const char *path) {
+    uint64_t now=fsd_now_ns();if(!now)return 0;
+    ext4_file f;int e=ext4_generic_open2(&f,path,O_RDONLY,EXT4_DE_UNKNOWN,NULL,NULL);if(e)return e;
+    struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&mp->fs,f.inode,&ref);if(e)return e;
+    struct ext4_inode *i=ref.inode;struct ext4_sblock *sb=&mp->fs.sb;
+    put_time(sb,i,&i->access_time,&i->atime_extra,now);put_time(sb,i,&i->modification_time,&i->mtime_extra,now);put_time(sb,i,&i->change_inode_time,&i->ctime_extra,now);
+    ref.dirty=true;return ext4_fs_put_inode_ref(&ref);
+}
+/* A name, its mode, owner and times in one transaction: a crash leaves all of them or none. */
 int oscar_create(const char *path,uint32_t mode,uint32_t uid,uint32_t gid) {
     if(io_error)return io_error;
-    int e;if((mode&0170000)==0040000)e=ext4_dir_mk(path);else {ext4_file f;e=ext4_fopen2(&f,path,O_WRONLY|O_CREAT|O_EXCL);if(!e)e=ext4_fclose(&f);}
-    if(e)return e;e=ext4_mode_set(path,mode);if(e)return e;e=ext4_owner_set(path,uid,gid);return e?e:io_error;
+    struct ext4_mountpoint *mp=ext4_get_mount(path);if(!mp)return ENOENT;
+    int e=ext4_trans_start(mp);if(e)return e;
+    ext4_trans_held=true;
+    if((mode&0170000)==0040000)e=ext4_dir_mk(path);else {ext4_file f;e=ext4_fopen2(&f,path,O_WRONLY|O_CREAT|O_EXCL);if(!e)e=ext4_fclose(&f);}
+    if(!e)e=ext4_mode_set(path,mode);
+    if(!e)e=ext4_owner_set(path,uid,gid);
+    if(!e)e=stamp_new(mp,path);
+    ext4_trans_held=false;
+    if(e)ext4_trans_abort(mp);else e=ext4_trans_stop(mp);
+    return e?e:io_error;
 }
-int oscar_truncate(const char *path,uint64_t size) {if(io_error)return io_error;ext4_file f;int e=ext4_fopen(&f,path,"r+");if(e)return e;if(size>ext4_fsize(&f)){ext4_fclose(&f);size_t n;return oscar_write(path,size-1,"\0",1,&n);}e=ext4_ftruncate(&f,size);int end=ext4_fclose(&f);return e?e:end?end:io_error;}
+int oscar_truncate(const char *path,uint64_t size) {if(io_error)return io_error;ext4_file f;int e=ext4_fopen(&f,path,"r+");if(e)return e;e=size>ext4_fsize(&f)?grow(&f,size):shrink(&f,size);int end=ext4_fclose(&f);return e?e:end?end:io_error;}
 int oscar_remove(const char *path,int directory);
 int oscar_rename(const char *path,const char *next,int directory);
-int oscar_symlink(const char *path,const char *target) {if(io_error)return io_error;int e=ext4_fsymlink(target,path);return e?e:io_error;}
+int oscar_symlink(const char *path,const char *target) {
+    if(io_error)return io_error;
+    struct ext4_mountpoint *mp=ext4_get_mount(path);if(!mp)return ENOENT;
+    int e=ext4_trans_start(mp);if(e)return e;
+    ext4_trans_held=true;e=ext4_fsymlink(target,path);if(!e)e=stamp_new(mp,path);ext4_trans_held=false;
+    if(e)ext4_trans_abort(mp);else e=ext4_trans_stop(mp);
+    return e?e:io_error;
+}
+int oscar_statfs(uint64_t out[5]) {
+    struct ext4_mount_stats stats;int e=ext4_mount_point_stats("/",&stats);if(e)return e;
+    out[0]=stats.blocks_count;out[1]=stats.free_blocks_count;out[2]=stats.inodes_count;out[3]=stats.free_inodes_count;out[4]=stats.block_size;return io_error;
+}
 int oscar_readlink(const char *path,char *buf,size_t len,size_t *done) {int e=ext4_readlink(path,buf,len,done);return e?e:io_error;}
 /* Directory iteration stays opaque to Rust. One server processes one request at a time. */
 static ext4_dir dir;
@@ -104,7 +291,7 @@ int oscar_times(const char *path,uint32_t flags,uint32_t atime,uint32_t mtime) {
 /* Open identities are private to fsd. Each is owned by a separate channel, never
  * by a caller-supplied inode number. Inodes with no names stay on ext4's classic
  * orphan chain until the final open description closes. */
-#define OSCAR_OPEN_MAX 256
+#define OSCAR_OPEN_MAX 1024
 static struct { int used; ext4_file file; } opened[OSCAR_OPEN_MAX];
 static int pins(uint32_t inode) {int n=0;for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(opened[i].used && opened[i].file.inode==inode)n++;return n;}
 static int journal_super(struct ext4_mountpoint *mp) { return ext4_sb_write_trans(mp->fs.bdev,&mp->fs.sb); }
@@ -205,16 +392,43 @@ static int inode_info(struct ext4_mountpoint *mp,uint32_t inode,struct oscar_inf
         .ctime=decode_time(sb,i,i->change_inode_time,i->ctime_extra,offsetof(struct ext4_inode,ctime_extra))};
     return ext4_fs_put_inode_ref(&ref);
 }
+int oscar_inode_info(uint32_t inode,struct oscar_info *info){struct ext4_mountpoint *mp=ext4_get_mount("/");return mp?inode_info(mp,inode,info):ENOENT;}
 int oscar_info(const char *path,struct oscar_info *info){ext4_file f;int e=ext4_generic_open2(&f,path,O_RDONLY,EXT4_DE_UNKNOWN,NULL,NULL);return e?e:inode_info(f.mp,f.inode,info);}
 int oscar_open(const char *path,int flags,int *fd){for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){int e=ext4_generic_open2(&opened[i].file,path,flags&3,EXT4_DE_UNKNOWN,NULL,NULL);if(e)return e;opened[i].used=1;*fd=i+1;return 0;}return EMFILE;}
 static ext4_file *file_of(int fd){if(fd<1 || fd>OSCAR_OPEN_MAX || !opened[fd-1].used)return NULL;return &opened[fd-1].file;}
 int oscar_close(int fd){ext4_file *f=file_of(fd);if(!f)return EBADF;struct ext4_mountpoint *mp=f->mp;uint32_t inode=f->inode;opened[fd-1].used=0;ext4_fclose(f);struct oscar_info info;int e=inode_info(mp,inode,&info);if(!e && !info.links)e=reap_inode(mp,inode);return e?e:io_error;}
+/* A second, read-write description of a file: fsd's own, for the memory it keeps of it. */
+int oscar_dup(int fd,int *copy){ext4_file *f=file_of(fd);if(!f)return EBADF;for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){opened[i].file=*f;opened[i].file.flags=O_RDWR;opened[i].used=1;*copy=i+1;return 0;}return EMFILE;}
 int oscar_fd_info(int fd,struct oscar_info *info){ext4_file *f=file_of(fd);return f?inode_info(f->mp,f->inode,info):EBADF;}
 int oscar_fd_read(int fd,uint64_t off,void *data,size_t len,size_t *done){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_WRONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off>=i.size){*done=0;return 0;}e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fread(f,data,len,done);return e?e:io_error;}
 int oscar_fd_write(int fd,uint64_t off,const void *data,size_t len,size_t *done,uint64_t *end){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;if(io_error)return io_error;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off==UINT64_MAX)off=i.size;
-    if(off>i.size){static const char zero[4096];e=ext4_fseek(f,i.size,SEEK_SET);uint64_t gap=off-i.size;while(!e && gap){size_t n=0,w=gap>sizeof zero?sizeof zero:gap;e=ext4_fwrite(f,zero,w,&n);if(!e && n!=w)e=EIO;gap-=n;}}
+    if(off>i.size)e=grow(f,off);
     if(!e)e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fwrite(f,data,len,done);*end=off+*done;return e?e:io_error;}
-int oscar_fd_truncate(int fd,uint64_t size){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(size>i.size){size_t n;uint64_t end;return oscar_fd_write(fd,size-1,"\0",1,&n,&end);}e=ext4_ftruncate(f,size);return e?e:io_error;}
+static int shrink(ext4_file *f,uint64_t size){
+    int e=ext4_ftruncate(f,size);if(e)return e;
+    struct ext4_mountpoint *mp=f->mp;e=ext4_trans_start(mp);if(e)return e;
+    struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&mp->fs,f->inode,&ref);
+    if(!e){ext4_port_changed(&ref,true);e=ext4_fs_put_inode_ref(&ref);}
+    if(e)ext4_trans_abort(mp);else e=ext4_trans_stop(mp);
+    return e?e:io_error;
+}
+/* Growing a file only sets its size: the new blocks are holes, which read as zeroes, so this takes no time however large. */
+static int grow(ext4_file *f,uint64_t size){
+    struct ext4_mountpoint *mp=f->mp;if(io_error)return io_error;
+    /* The old last block goes on past the old end with whatever it held: that is file now, and must be zero. */
+    uint32_t bs=ext4_sb_get_block_size(&mp->fs.sb);uint64_t old=f->fsize;
+    if(old%bs){
+        static const unsigned char zero[4096];size_t n=0,w=bs-old%bs;if(w>size-old)w=size-old;
+        int z=ext4_fseek(f,old,SEEK_SET);if(!z)z=ext4_fwrite(f,zero,w,&n);if(!z && n!=w)z=EIO;if(z)return z;
+        if(old+w==size)return io_error;
+    }
+    int e=ext4_trans_start(mp);if(e)return e;
+    struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&mp->fs,f->inode,&ref);
+    if(!e){ext4_inode_set_size(ref.inode,size);ref.dirty=true;ext4_port_changed(&ref,true);e=ext4_fs_put_inode_ref(&ref);}
+    if(e)ext4_trans_abort(mp);else e=ext4_trans_stop(mp);
+    if(!e)f->fsize=size;return e?e:io_error;
+}
+int oscar_fd_truncate(int fd,uint64_t size){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(size>i.size)return grow(f,size);if(size==i.size)return io_error;return shrink(f,size);}
 int oscar_fd_setattr(int fd,uint32_t mode,uint32_t uid,uint32_t gid){ext4_file *f=file_of(fd);if(!f)return EBADF;if(f->mp->fs.read_only)return EROFS;if(io_error)return io_error;int e=ext4_trans_start(f->mp);if(e)return e;struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&f->mp->fs,f->inode,&ref);if(!e){if(mode!=UINT32_MAX)ext4_inode_set_mode(&f->mp->fs.sb,ref.inode,mode);if(uid!=UINT32_MAX)ext4_inode_set_uid(ref.inode,uid);if(gid!=UINT32_MAX)ext4_inode_set_gid(ref.inode,gid);ref.dirty=true;e=ext4_fs_put_inode_ref(&ref);}if(e)ext4_trans_abort(f->mp);else e=ext4_trans_stop(f->mp);return e?e:io_error;}
 int oscar_fd_times(int fd,uint32_t flags,uint64_t atime,uint64_t mtime){ext4_file *f=file_of(fd);if(!f)return EBADF;if(f->mp->fs.read_only)return EROFS;if(io_error)return io_error;int e=ext4_trans_start(f->mp);if(e)return e;struct ext4_inode_ref ref;e=ext4_fs_get_inode_ref(&f->mp->fs,f->inode,&ref);if(!e){struct ext4_inode *i=ref.inode;
     uint64_t times[2]={atime,mtime};unsigned offsets[2]={offsetof(struct ext4_inode,atime_extra),offsetof(struct ext4_inode,mtime_extra)};

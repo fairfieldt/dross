@@ -15,6 +15,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{compiler_fence, Ordering};
+use oscar_desktop::hid::{MouseFormat, MouseReport, parse_mouse};
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci};
 use dross_rt::{println, sys, Handle};
@@ -122,6 +123,8 @@ struct Endpoint {
     len: u32,
     kind: Hid,
     last: [u8; 8],
+    /// A mouse's report format, if it's using its own rather than the boot format.
+    format: Option<MouseFormat>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,13 +166,27 @@ struct Xhci {
 }
 
 impl Xhci {
-    fn wait(&self, what: &str, mut done: impl FnMut() -> bool) {
-        let end = sys::after_ms(1000);
-        while !done() {
-            if sys::clock() > end {
-                panic!("timed out waiting for {what}");
+    fn wait(&self, what: &str, done: impl FnMut() -> bool) {
+        self.wait_ms(what, 1000, done);
+    }
+
+    fn wait_ms(&self, what: &str, ms: u64, mut done: impl FnMut() -> bool) {
+        let start = sys::clock();
+        let end = sys::after_ms(ms);
+        loop {
+            // Read the clock first: a pause of this thread between the two must not look like the device's delay.
+            let late = sys::clock() > end;
+            if done() {
+                break;
+            }
+            if late {
+                panic!("timed out waiting for {what}: USBCMD {:#x} USBSTS {:#x}", self.opr(USBCMD), self.opr(USBSTS));
             }
             sys::yield_now();
+        }
+        let took = (sys::clock() - start) / 1_000_000;
+        if took >= 100 {
+            println!("{what} took {took} ms");
         }
     }
 
@@ -222,13 +239,15 @@ impl Xhci {
     /// The first event `want` accepts, before `end` (other events wait in `pending`).
     fn try_wait_event(&mut self, end: u64, want: impl Fn(&Trb) -> bool) -> Option<Trb> {
         loop {
+            // Read the clock first: a pause of this thread must not lose an event that arrived during it.
+            let late = sys::clock() > end;
             while let Some(t) = self.poll_event() {
                 if want(&t) {
                     return Some(t);
                 }
                 self.pending.push_back(t);
             }
-            if sys::clock() > end {
+            if late {
                 return None;
             }
             // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
@@ -337,7 +356,8 @@ impl Xhci {
         xh.opw(USBCMD, xh.opr(USBCMD) & !CMD_RUN);
         xh.wait("halt", || xh.opr(USBSTS) & STS_HALTED != 0);
         xh.opw(USBCMD, CMD_RESET);
-        xh.wait("reset", || xh.opr(USBCMD) & CMD_RESET == 0 && xh.opr(USBSTS) & STS_NOT_READY == 0);
+        // Linux allows 10 s; one measured Mac Pro reset exceeded 1 s.
+        xh.wait_ms("reset", 10_000, || xh.opr(USBCMD) & CMD_RESET == 0 && xh.opr(USBSTS) & STS_NOT_READY == 0);
         // Firmware's rings are gone and the new DMA domain is attached.
         dev.enable().expect("enable bus mastering");
 
@@ -502,6 +522,8 @@ impl Xhci {
 
         // HID boot interfaces and their interrupt IN endpoints.
         let mut found: Vec<(u8, Hid, u8, u16, u8)> = Vec::new();
+        // The length of each interface's HID report descriptor.
+        let mut report_lengths: Vec<(u8, u16)> = Vec::new();
         // And a bulk-only SCSI mass storage interface (class 8, subclass 6, protocol 0x50): its bulk OUT and IN.
         let (mut msc, mut bulk_out, mut bulk_in, mut last_in) = (false, None, None, None);
         let mut i = 0;
@@ -516,6 +538,12 @@ impl Xhci {
                     _ => None,
                 };
                 msc = (cfg[i + 5], cfg[i + 6], cfg[i + 7]) == (8, 6, 0x50) && self.storage.is_none();
+            }
+            // A HID descriptor, right after its interface: the first descriptor it lists is the report's.
+            if kind == 0x21 && i + 9 <= cfg.len() && cfg[i + 6] == 0x22 {
+                if let Some((iface, _)) = current {
+                    report_lengths.push((iface, u16::from_le_bytes([cfg[i + 7], cfg[i + 8]])));
+                }
             }
             if msc && kind == 5 && i + 7 <= cfg.len() && cfg[i + 3] & 3 == 2 {
                 let ep = (cfg[i + 2] & 0xf, u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) & 0x7ff, 0u8);
@@ -552,16 +580,22 @@ impl Xhci {
         let mut add = 1u32;
         let mut max_dci = 1;
         for &(iface, hid, ep, mps, interval) in &found {
-            if hid == Hid::DeckMouse {
+            let format = if hid == Hid::DeckMouse {
                 let len = DECK_MOUSE_DESCRIPTOR.len();
                 if !self.control(slot, [0x81, 6, 0, 0x22, iface, 0, len as u8, 0], Some(&buf))
                     || &buf.slice()[..len] != DECK_MOUSE_DESCRIPTOR {
                     println!("Deck mouse: unsupported report descriptor");
                     continue;
                 }
-            } else {
-                // Boot protocol, no idle repeat.
-                self.control(slot, [0x21, 0x0b, 0, 0, iface, 0, 0, 0], None);
+                parse_mouse(DECK_MOUSE_DESCRIPTOR)
+            } else if hid == Hid::Mouse {
+                report_lengths.iter().find(|r| r.0 == iface).and_then(|r| self.mouse_format(slot, iface, r.1))
+            } else { None };
+            if hid == Hid::DeckMouse && format.is_none() { continue; }
+            if let Some(f) = &format { println!("port {port}: mouse format read, wheel: {}", f.has_wheel()); }
+            // Deck's mouse is not a boot-subclass interface: no SET_PROTOCOL.
+            if hid != Hid::DeckMouse {
+                self.control(slot, [0x21, 0x0b, u8::from(format.is_some()), 0, iface, 0, 0, 0], None);
             }
             self.control(slot, [0x21, 0x0a, 0, 0, iface, 0, 0, 0], None);
             let dci = ep * 2 + 1;
@@ -580,7 +614,7 @@ impl Xhci {
             self.ctx_w(&input, c, 3, (ring.buf.iova >> 32) as u32);
             self.ctx_w(&input, c, 4, (mps as u32) << 16 | mps as u32);
             let buf = self.space.alloc(64).unwrap();
-            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, last: [0; 8] });
+            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, last: [0; 8] });
         }
         let storage = bulk.map(|b| {
             let (out, inp) = self.storage_endpoints(&input, b);
@@ -603,6 +637,19 @@ impl Xhci {
         if let Some((out, inp)) = storage {
             self.storage = self.storage_start(slot, out, inp);
         }
+    }
+
+    /// Reads a mouse's report descriptor, to learn where its wheel is.
+    fn mouse_format(&mut self, slot: u8, iface: u8, length: u16) -> Option<MouseFormat> {
+        if length == 0 || length > 1024 {
+            return None;
+        }
+        let buf = self.space.alloc(length as usize).ok()?;
+        let [low, high] = length.to_le_bytes();
+        if !self.control(slot, [0x81, 6, 0, 0x22, iface, 0, low, high], Some(&buf)) {
+            return None;
+        }
+        parse_mouse(&buf.slice()[..length as usize])
     }
 
     fn report(&mut self, ev: &Trb) {
@@ -640,10 +687,23 @@ impl Xhci {
                     }
                 }
                 Hid::Mouse | Hid::DeckMouse => {
-                    let (b, dx, dy) = (r[0], r[1] as i8, r[2] as i8);
-                    match &mut self.seat {
-                        Some(s) => s.mouse(b, dx, dy),
-                        None => println!("mouse dx {dx} dy {dy} buttons {b:#x}"),
+                    let report = match &e.format {
+                        Some(format) => format.read(&e.buf.slice()[..(got as usize).min(64)]),
+                        None => Some(MouseReport {
+                            buttons: r[0],
+                            dx: r[1] as i8 as i32,
+                            dy: r[2] as i8 as i32,
+                            wheel: 0,
+                        }),
+                    };
+                    // Another of the device's reports, or one too short, isn't a move.
+                    let MouseReport { buttons: b, dx, dy, wheel } = report.unwrap_or_default();
+                    if report.is_some() {
+                        match &mut self.seat {
+                            Some(s) => s.mouse(b, dx, dy, wheel),
+                            None => println!("mouse dx {dx} dy {dy} wheel {wheel} buttons {b:#x}"),
+                        }
+
                     }
                     if dx != 0 || dy != 0 {
                         self.seen.2 = true;
@@ -752,6 +812,7 @@ fn main(boot: Handle) -> i32 {
         }
         if let (Some(r), false, (true, true, true, true)) = (report, reported, x.seen) {
             let _ = sys::channel_write(r, b"keyboard and mouse ok", &[]);
+            let _ = sys::close(r);
             reported = true;
         }
         if let Some(ch) = block {

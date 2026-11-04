@@ -145,7 +145,7 @@ separate exclusive framebuffer/input handoff before hardware use.
   program. The image stages Alpine 3.24's musl dynamic linker
   (`/lib/ld-musl-x86_64.so.1`) and its dynamically linked BusyBox
   (`/opt/alpine/bin/busybox`), plus `/usr/bin/dyntest` (`../linux/dyntest`),
-  which dlopens `/usr/lib/libdrosstest.so`. File mappings are copies: musl maps
+  which dlopens `/usr/lib/libdrosstest.so`. File mappings in the RAM tree are copies: musl maps
   a library's whole span and then each segment over it, so a library takes about
   twice its size in memory (and fork copies that), and libraries are files within
   the RAM filesystem's limits below.

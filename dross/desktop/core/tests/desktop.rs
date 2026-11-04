@@ -630,10 +630,9 @@ fn shared_surface_snapshot_checks_owner_size_and_legacy_mixing() {
     let before = server.render().pixels().to_vec();
     assert!(
         server
-            .present_shared(8, id, 2, &vec![0x123456; 16000])
+            .present_shared(8, id, 2, |pixels| pixels.fill(0x123456))
             .is_err()
     );
-    assert!(server.present_shared(7, id, 2, &[0x123456]).is_err());
     assert_eq!(server.render().pixels(), before);
     let upload = server.request(
         7,
@@ -649,13 +648,13 @@ fn shared_surface_snapshot_checks_owner_size_and_legacy_mixing() {
     assert!(matches!(upload[0].packet.message, Message::Error(_)));
     let legacy = server.request(7, Packet::new(2, id, Message::Present));
     assert!(matches!(legacy[0].packet.message, Message::Error(_)));
-    let mut pixels = vec![0xff123456; 16000];
-    let done = server.present_shared(7, id, 3, &pixels).unwrap();
+    let done = server
+        .present_shared(7, id, 3, |pixels| pixels.fill(0xff123456))
+        .unwrap();
     assert_eq!(done.packet, Packet::new(3, id, Message::FrameDone));
-    pixels.fill(0); // the submitted snapshot is independent of client reuse.
     assert!(server.render().pixels().contains(&0x123456));
     server.disconnect(7);
-    assert!(server.present_shared(7, id, 4, &pixels).is_err());
+    assert!(server.present_shared(7, id, 4, |_| {}).is_err());
 }
 
 #[test]
@@ -1083,4 +1082,453 @@ fn a_centered_client_opens_in_the_middle_and_leaves_others_placed_as_usual() {
     let row = (600 - 127) / 3 + 10;
     let middle = &pixels[row * 800 + 280..row * 800 + 520];
     assert!(middle.contains(&0xf3c54d), "the focused title tab");
+}
+
+// Resizing. A shared 400x300 window opens at x=78, y=42 on an empty desktop, so its frame ends at
+// x=484 and y=369.
+const RIGHT: i32 = 78 + 406 - 1;
+const BOTTOM: i32 = 42 + 327 - 1;
+
+fn shared_window(s: &mut Server, client: u32, width: u32, height: u32) -> u32 {
+    s.request(
+        client,
+        Packet::new(
+            1,
+            0,
+            Message::CreateShared {
+                width,
+                height,
+                title: "Shared".into(),
+            },
+        ),
+    )
+    .iter()
+    .find(|d| matches!(d.packet.message, Message::CreatedShared { .. }))
+    .unwrap()
+    .packet
+    .window
+}
+fn resizable(s: &mut Server) -> u32 {
+    let id = shared_window(s, 7, 400, 300);
+    let replies = s.request(
+        7,
+        Packet::new(
+            2,
+            id,
+            Message::SetResizable {
+                min_width: 200,
+                min_height: 150,
+            },
+        ),
+    );
+    assert!(replies.is_empty(), "{:?}", replies.len());
+    id
+}
+fn pointer(s: &mut Server, x: i32, y: i32, down: bool) -> Vec<Message> {
+    s.input(Input::Pointer { x, y, down })
+        .into_iter()
+        .map(|d| d.packet.message)
+        .collect()
+}
+fn configures(messages: &[Message]) -> Vec<(u32, u32, u32)> {
+    messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Configure {
+                generation,
+                width,
+                height,
+            } => Some((*generation, *width, *height)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn resize_messages_round_trip() {
+    for message in [
+        Message::SetResizable {
+            min_width: 200,
+            min_height: 150,
+        },
+        Message::Configure {
+            generation: 9,
+            width: 640,
+            height: 480,
+        },
+        Message::PresentConfigured { generation: 9 },
+    ] {
+        let packet = Packet::new(3, 4, message);
+        assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);
+    }
+}
+
+#[test]
+fn a_window_takes_a_new_size_only_with_a_frame_of_that_size() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = resizable(&mut s);
+    pointer(&mut s, RIGHT, 200, false);
+    pointer(&mut s, RIGHT, 200, true);
+    let moved = pointer(&mut s, RIGHT + 100, 200, true);
+    assert_eq!(configures(&moved), [(1, 500, 300)]);
+    // The client hears nothing of the pointer during a resize.
+    assert!(moved.iter().all(|m| !matches!(m, Message::Input(_))));
+
+    // Until the client answers, the window is as it was: its old frames still present.
+    s.render();
+    assert!(s.present_shared(7, id, 5, |pixels| {
+        assert_eq!(pixels.len(), 400 * 300);
+        pixels.fill(0x111111);
+    }).is_ok());
+    // Later moves wait for the answer, and only the last matters.
+    assert!(configures(&pointer(&mut s, RIGHT + 150, 200, true)).is_empty());
+    assert!(configures(&pointer(&mut s, RIGHT + 200, 200, true)).is_empty());
+
+    // A wrong generation isn't that answer.
+    assert_eq!(
+        s.present_configured(7, id, 6, 2, |_| {}).err(),
+        Some(Fault::Unknown)
+    );
+    assert_eq!(
+        s.present_configured(8, id, 6, 1, |_| {}).err(),
+        Some(Fault::Ownership)
+    );
+    let out = s
+        .present_configured(7, id, 6, 1, |pixels| {
+            assert_eq!(pixels.len(), 500 * 300);
+            pixels.fill(0xff222222);
+        })
+        .unwrap();
+    assert_eq!(out[0].packet, Packet::new(6, id, Message::FrameDone));
+    let next: Vec<Message> = out.into_iter().skip(1).map(|d| d.packet.message).collect();
+    assert_eq!(configures(&next), [(2, 600, 300)]);
+    // The pixel past the old right edge is the new frame, without the alpha it was given.
+    assert_eq!(s.render().pixels()[(100 * 1280 + 78 + 3 + 450) as usize], 0x222222);
+
+    // Letting go leaves the last offer standing.
+    pointer(&mut s, RIGHT + 200, 200, false);
+    let out = s
+        .present_configured(7, id, 7, 2, |pixels| assert_eq!(pixels.len(), 600 * 300))
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(configures(&pointer(&mut s, 900, 700, false)).is_empty());
+}
+
+#[test]
+fn only_a_window_that_says_so_can_be_resized() {
+    let mut s = Server::new(1280, 800).unwrap();
+    shared_window(&mut s, 7, 400, 300);
+    pointer(&mut s, RIGHT, BOTTOM, true);
+    assert!(configures(&pointer(&mut s, RIGHT + 50, BOTTOM + 50, true)).is_empty());
+    pointer(&mut s, RIGHT + 50, BOTTOM + 50, false);
+
+    // Nor can a client make its own window bigger, or ask for an impossible minimum.
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = shared_window(&mut s, 7, 400, 300);
+    for (min_width, min_height) in [(100, 150), (200, 50), (500, 150), (200, 400)] {
+        let replies = s.request(
+            7,
+            Packet::new(
+                2,
+                id,
+                Message::SetResizable {
+                    min_width,
+                    min_height,
+                },
+            ),
+        );
+        assert_eq!(replies[0].packet.message, Message::Error(Fault::Geometry));
+    }
+    // Another client's window, and a window whose client uploads its frames, are refused.
+    let setting = Message::SetResizable {
+        min_width: 200,
+        min_height: 150,
+    };
+    let replies = s.request(8, Packet::new(2, id, setting.clone()));
+    assert_eq!(replies[0].packet.message, Message::Error(Fault::Ownership));
+    let legacy = create(&mut s, 9, 200, 200);
+    let replies = s.request(9, Packet::new(2, legacy, setting));
+    assert_eq!(replies[0].packet.message, Message::Error(Fault::Unknown));
+    // A surface nobody offered can't be presented.
+    assert_eq!(
+        s.present_configured(7, id, 3, 1, |_| {}).err(),
+        Some(Fault::Unknown)
+    );
+}
+
+#[test]
+fn resizing_stops_at_the_minimum_the_screen_and_the_budget() {
+    let mut s = Server::new(1280, 800).unwrap();
+    s.set_total_pixels(2_000_000);
+    let id = resizable(&mut s);
+    pointer(&mut s, RIGHT, BOTTOM, true);
+    // Smaller than the minimum, from the corner.
+    let moved = pointer(&mut s, 0, 0, true);
+    assert_eq!(configures(&moved), [(1, 200, 150)]);
+    s.present_configured(7, id, 3, 1, |_| {}).unwrap();
+    // Bigger than the screen: the frame stops at its edges.
+    let moved = pointer(&mut s, 5000, 5000, true);
+    assert_eq!(configures(&moved), [(2, 1280 - 78 - 6, 800 - 42 - 24 - 3)]);
+    s.present_configured(7, id, 3, 2, |_| {}).unwrap();
+    pointer(&mut s, 5000, 5000, false);
+
+    // A budget keeps the last size that fit, here the one the window already has.
+    let mut s = Server::new(1280, 800).unwrap();
+    s.set_total_pixels(400 * 300 + 1000);
+    let id = resizable(&mut s);
+    pointer(&mut s, RIGHT, 200, true);
+    assert!(configures(&pointer(&mut s, RIGHT + 100, 200, true)).is_empty());
+    let moved = pointer(&mut s, RIGHT + 2, 200, true);
+    assert_eq!(configures(&moved), [(1, 402, 300)]);
+    s.present_configured(7, id, 3, 1, |_| {}).unwrap();
+    pointer(&mut s, RIGHT + 2, 200, false);
+}
+
+#[test]
+fn the_left_edge_moves_and_the_right_edge_stays() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = resizable(&mut s);
+    pointer(&mut s, 78, 200, true);
+    let moved = pointer(&mut s, 58, 200, true);
+    assert_eq!(configures(&moved), [(1, 420, 300)]);
+    s.present_configured(7, id, 3, 1, |pixels| pixels.fill(0x333333))
+        .unwrap();
+    // The window now starts 20 pixels further left.
+    assert_eq!(s.render().pixels()[(100 * 1280 + 58 + 3) as usize], 0x333333);
+    // It can't pass the screen's left edge.
+    let moved = pointer(&mut s, -500, 200, true);
+    assert_eq!(configures(&moved), [(2, 478, 300)]);
+    pointer(&mut s, -500, 200, false);
+}
+
+#[test]
+fn an_edge_outside_the_frame_still_takes_a_press_and_the_title_bar_does_not() {
+    let mut s = Server::new(1280, 800).unwrap();
+    resizable(&mut s);
+    // Just beyond the right border.
+    pointer(&mut s, RIGHT + 3, 200, true);
+    assert_eq!(
+        configures(&pointer(&mut s, RIGHT + 13, 200, true)),
+        [(1, 410, 300)]
+    );
+    pointer(&mut s, RIGHT + 13, 200, false);
+
+    // The title bar's row drags instead, however close to the edge.
+    let mut s = Server::new(1280, 800).unwrap();
+    resizable(&mut s);
+    pointer(&mut s, RIGHT, 50, true);
+    assert!(configures(&pointer(&mut s, RIGHT + 50, 50, true)).is_empty());
+    pointer(&mut s, RIGHT + 50, 50, false);
+}
+
+#[test]
+fn closing_a_window_mid_resize_ends_it() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = resizable(&mut s);
+    pointer(&mut s, RIGHT, 200, true);
+    pointer(&mut s, RIGHT + 50, 200, true);
+    s.disconnect(7);
+    assert!(pointer(&mut s, RIGHT + 90, 200, true).is_empty());
+    assert_eq!(
+        s.present_configured(7, id, 3, 1, |_| {}).err(),
+        Some(Fault::Ownership)
+    );
+    pointer(&mut s, RIGHT + 90, 200, false);
+}
+
+#[test]
+fn a_window_can_be_as_big_as_the_budget_allows() {
+    let mut s = Server::new(1920, 1080).unwrap();
+    // More than the old limit of 512 Ki pixels.
+    s.set_total_pixels(2_000_000);
+    shared_window(&mut s, 7, 1600, 1000);
+    let refused = s.request(
+        8,
+        Packet::new(
+            1,
+            0,
+            Message::CreateShared {
+                width: 800,
+                height: 600,
+                title: "Over".into(),
+            },
+        ),
+    );
+    assert_eq!(refused[0].packet.message, Message::Error(Fault::Limit));
+}
+
+#[test]
+fn a_terminal_keeps_its_text_across_a_resize() {
+    let mut t = Terminal::new(20, 5).unwrap();
+    t.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+    assert_eq!(t.cursor(), (4, 4));
+    // Narrower cuts text; the cursor comes inside.
+    t.resize(3, 5).unwrap();
+    assert_eq!(t.line(2).trim_end(), "thr");
+    assert_eq!(t.cursor(), (2, 4));
+    // Wider doesn't bring it back, and new space is blank.
+    t.resize(20, 5).unwrap();
+    assert_eq!(t.line(2).trim_end(), "thr");
+    // Shorter keeps the cursor's line by moving the top into the history.
+    t.resize(20, 2).unwrap();
+    assert_eq!(t.line(0).trim_end(), "fou");
+    assert_eq!(t.line(1).trim_end(), "fiv");
+    assert_eq!(t.history_len(), 3);
+    assert_eq!(t.cursor().1, 1);
+    // Taller adds room below and text carries on from the cursor.
+    t.resize(20, 6).unwrap();
+    assert_eq!(t.visible().len(), 20 * 6);
+    t.feed(b"\r\nsix");
+    assert_eq!(t.line(2).trim_end(), "six");
+    // History wider and narrower than the grid still draws full rows.
+    t.resize(2, 2).unwrap();
+    t.scroll_view(2);
+    assert_eq!(t.visible().len(), 2 * 2);
+    t.resize(30, 2).unwrap();
+    t.scroll_view(2);
+    assert_eq!(t.visible().len(), 30 * 2);
+    assert!(t.resize(0, 2).is_err());
+    assert!(t.resize(2, 129).is_err());
+}
+
+#[test]
+fn a_terminal_resizes_both_screens() {
+    let mut t = Terminal::new(10, 4).unwrap();
+    t.feed(b"main");
+    t.feed(b"\x1b[?1049h\x1b[2Jalt");
+    t.resize(5, 2).unwrap();
+    assert_eq!(t.line(0).trim_end(), "alt");
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.line(0).trim_end(), "main");
+    // A scroll region ends, so scrolling uses the whole new screen.
+    let mut t = Terminal::new(10, 6).unwrap();
+    t.feed(b"\x1b[2;3r\x1b[1;1Htop");
+    t.resize(10, 3).unwrap();
+    t.feed(b"\x1b[3;1H\r\nnext");
+    assert_eq!(t.line(2).trim_end(), "next");
+    assert_eq!(t.history_len(), 1);
+}
+
+const KENSINGTON: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03,
+    0x81, 0x06, 0xc0, 0xc0,
+];
+
+#[test]
+fn a_real_mouse_report_format_gives_its_wheel() {
+    let format = oscar_desktop::hid::parse_mouse(KENSINGTON).unwrap();
+    assert!(format.has_wheel());
+    let report = format.read(&[0b00101, 3, 0xfd, 0xff]).unwrap();
+    assert_eq!(report.buttons, 0b101);
+    assert_eq!((report.dx, report.dy, report.wheel), (3, -3, -1));
+    assert!(format.read(&[1, 2, 3]).is_none());
+}
+
+#[test]
+fn report_ids_and_wide_fields_are_followed() {
+    use oscar_desktop::hid::parse_mouse;
+    let descriptor = [
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x07, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15,
+        0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x05, 0x81, 0x01, 0x05, 0x01,
+        0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81,
+        0x06, 0xc0,
+    ];
+    let format = parse_mouse(&descriptor).unwrap();
+    assert!(!format.has_wheel());
+    let report = format.read(&[7, 1, 0x34, 0x12, 0xff, 0xff]).unwrap();
+    assert_eq!((report.buttons, report.dx, report.dy), (1, 0x1234, -1));
+    // Another report from the device isn't this one.
+    assert!(format.read(&[8, 1, 0, 0, 0, 0]).is_none());
+}
+
+#[test]
+fn what_is_not_a_relative_mouse_keeps_the_boot_format() {
+    use oscar_desktop::hid::parse_mouse;
+    // An absolute pointer, as a tablet has.
+    let mut absolute = KENSINGTON.to_vec();
+    absolute[49] = 0x02;
+    assert!(parse_mouse(&absolute).is_none());
+    assert!(parse_mouse(&[]).is_none());
+    // Cut short at every length, and with noise, it never panics.
+    for end in 0..KENSINGTON.len() {
+        let _ = parse_mouse(&KENSINGTON[..end]);
+    }
+    let mut state = 0x9e37_79b9u32;
+    for _ in 0..4000 {
+        let bytes: Vec<u8> = (0..64)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        if let Some(format) = parse_mouse(&bytes) {
+            let _ = format.read(&bytes);
+        }
+    }
+}
+
+#[test]
+fn wheel_goes_to_the_window_under_the_pointer_focused_or_not() {
+    let packet = Packet::new(0, 0, Message::Input(Input::Wheel { x: 1, y: -2, delta: -3 }));
+    assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);
+
+    let mut s = Server::new(1280, 800).unwrap();
+    let back = shared_window(&mut s, 7, 300, 200);
+    let front = shared_window(&mut s, 8, 300, 200);
+    assert_eq!(s.focused(), Some(front));
+    pointer(&mut s, 78 + 3 + 10, 42 + 24 + 20, false);
+    let out = s.input(Input::Wheel { x: 0, y: 0, delta: 2 });
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].packet.window, back);
+    assert_eq!(out[0].packet.message, Message::Input(Input::Wheel { x: 10, y: 20, delta: 2 }));
+    // Over the desktop, it goes nowhere.
+    pointer(&mut s, 1200, 780, false);
+    assert!(s.input(Input::Wheel { x: 0, y: 0, delta: 2 }).is_empty());
+}
+
+#[test]
+fn only_the_focused_window_after_input_can_paste() {
+    for packet in [
+        Packet::new(1, 2, Message::ClipboardOffer { len: 5 }),
+        Packet::new(1, 2, Message::ClipboardRequest),
+        Packet::new(1, 2, Message::ClipboardData { len: 5 }),
+    ] {
+        assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);
+    }
+    let mut s = Server::new(1280, 800).unwrap();
+    let back = shared_window(&mut s, 7, 300, 200);
+    let front = shared_window(&mut s, 8, 300, 200);
+    // Only the focused window can copy, and only text.
+    assert_eq!(s.set_clipboard(7, back, b"no".to_vec()), Err(Fault::Ownership));
+    assert_eq!(s.set_clipboard(7, front, b"no".to_vec()), Err(Fault::Ownership));
+    assert_eq!(s.set_clipboard(8, front, vec![0xff]), Err(Fault::Malformed));
+    assert_eq!(
+        s.set_clipboard(8, front, vec![b'x'; MAX_CLIPBOARD + 1]),
+        Err(Fault::Limit)
+    );
+    s.set_clipboard(8, front, b"secret".to_vec()).unwrap();
+    // Being focused isn't enough: no input has arrived since it opened.
+    assert_eq!(s.paste(8, front), b"");
+    let key = Input::Key { key: Key::Character('v'), mods: Mods(Mods::SUPER) };
+    s.input(key);
+    // A background program gets nothing, and doesn't use up the user's paste.
+    assert_eq!(s.paste(7, back), b"");
+    assert_eq!(s.paste(7, front), b"");
+    assert_eq!(s.paste(8, front), b"secret");
+    // One input, one paste.
+    assert_eq!(s.paste(8, front), b"");
+    // Another window can have it after the user goes there and asks.
+    pointer(&mut s, 78 + 50, 42 + 100, false);
+    pointer(&mut s, 78 + 50, 42 + 100, true);
+    pointer(&mut s, 78 + 50, 42 + 100, false);
+    assert_eq!(s.focused(), Some(back));
+    assert_eq!(s.paste(7, back), b"secret");
+    // Focus moving away ends what the input allowed.
+    s.input(key);
+    s.input(Input::Key { key: Key::Tab, mods: Mods(Mods::ALT) });
+    assert_eq!(s.paste(8, front), b"");
 }

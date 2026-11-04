@@ -291,7 +291,7 @@ fn move_word(driver: &mut PlainEditorDriver<'_, ()>, right: bool, extend: bool) 
     driver.set_selection(moved);
 }
 
-fn bounds(b: parley::BoundingBox) -> Bounds {
+pub(crate) fn bounds(b: parley::BoundingBox) -> Bounds {
     let x = crate::raster::round(b.x0 as f32);
     let y = crate::raster::round(b.y0 as f32);
     Bounds {

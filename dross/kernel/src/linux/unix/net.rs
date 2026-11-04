@@ -4,7 +4,7 @@ use crate::{
     ipc::{ChannelEnd, Message},
     object::{Entry, Object},
 };
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicU64};
 static SERVICE: Mutex<Option<Arc<ChannelEnd>>> = Mutex::new(None);
 pub fn register(channel: Arc<ChannelEnd>) -> Result<(), dross_abi::Error> {
     let mut service = SERVICE.lock();
@@ -21,6 +21,9 @@ pub struct Socket {
     endpoint: Arc<ChannelEnd>,
     busy: WaitCell<bool>,
     dead: AtomicBool,
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO` in nanoseconds. Zero means wait forever.
+    read_timeout: AtomicU64,
+    write_timeout: AtomicU64,
 }
 struct Guard<'a>(&'a WaitCell<bool>);
 impl Drop for Guard<'_> {
@@ -29,17 +32,22 @@ impl Drop for Guard<'_> {
     }
 }
 impl Socket {
+    fn with_endpoint(endpoint: Arc<ChannelEnd>) -> Self {
+        Self {
+            endpoint,
+            busy: WaitCell::new(false),
+            dead: AtomicBool::new(false),
+            read_timeout: AtomicU64::new(0),
+            write_timeout: AtomicU64::new(0),
+        }
+    }
     fn new() -> Result<Arc<Self>, Errno> {
         let service = SERVICE.lock().clone().ok_or(EAFNOSUPPORT)?;
         let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| ENOMEM)?;
         service
             .write(Message::new(b"ONET\x01\0\0\0".to_vec(), alloc::vec![Entry::new(Object::Channel(b))]))
             .map_err(|_| EAGAIN)?;
-        let socket = Arc::new(Self {
-            endpoint,
-            busy: WaitCell::new(false),
-            dead: AtomicBool::new(false),
-        });
+        let socket = Arc::new(Self::with_endpoint(endpoint));
         socket.rpc(0, &[])?;
         Ok(socket)
     }
@@ -81,10 +89,16 @@ impl Socket {
         let status = i64::from_le_bytes(reply.bytes[..8].try_into().unwrap());
         if status < 0 { Err(-status) } else { Ok(reply) }
     }
-    fn retry(&self, op: u32, bytes: &[u8], nonblocking: bool) -> Result<Message, Errno> {
+    /// Repeats a request the service can't complete yet, for up to `timeout` nanoseconds if set.
+    fn retry(&self, op: u32, bytes: &[u8], nonblocking: bool, timeout: &AtomicU64) -> Result<Message, Errno> {
+        let timeout = timeout.load(Ordering::Relaxed);
+        let deadline = (timeout != 0).then(|| time::now_ns().saturating_add(timeout));
         loop {
             match self.rpc(op, bytes) {
                 Err(EAGAIN) if !nonblocking => {
+                    if deadline.is_some_and(|deadline| time::now_ns() >= deadline) {
+                        return Err(EAGAIN);
+                    }
                     if super::interrupted(&sched::current_process()) {
                         return Err(EINTR);
                     }
@@ -97,11 +111,18 @@ impl Socket {
     pub fn read(&self, len: usize, nonblocking: bool, peek: bool) -> Result<Vec<u8>, Errno> {
         let mut request = (len.min(60 * 1024) as u32).to_le_bytes().to_vec();
         request.extend_from_slice(&u32::from(peek).to_le_bytes());
-        Ok(self.retry(5, &request, nonblocking)?.bytes[8..].to_vec())
+        Ok(self.retry(5, &request, nonblocking, &self.read_timeout)?.bytes[8..].to_vec())
     }
     pub fn write(&self, bytes: &[u8], nonblocking: bool) -> Result<usize, Errno> {
-        let reply = self.retry(6, &bytes[..bytes.len().min(60 * 1024)], nonblocking)?;
+        let reply = self.retry(6, &bytes[..bytes.len().min(60 * 1024)], nonblocking, &self.write_timeout)?;
         Ok(u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as usize)
+    }
+    fn timeout_option(&self, level: u64, name: u64) -> Option<&AtomicU64> {
+        match (level, name) {
+            (1, 20 | 66) => Some(&self.read_timeout),
+            (1, 21 | 67) => Some(&self.write_timeout),
+            _ => None,
+        }
     }
     pub fn poll(&self, events: u16) -> u16 {
         self.rpc(7, &[])
@@ -173,9 +194,10 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         }
         42 => {
             let request = address(p, a[1], a[2])?;
-            match socket.retry(3, &request, nb) {
+            match socket.retry(3, &request, nb, &socket.write_timeout) {
                 Ok(_) => Ok(0),
-                Err(EAGAIN) if nb => Err(115),
+                // Still connecting, whether by choice or because `SO_SNDTIMEO` passed.
+                Err(EAGAIN) => Err(115),
                 Err(e) => Err(e),
             }
         }
@@ -183,17 +205,13 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             if n == 288 && a[3] & !(0x80000 | 0x800) != 0 {
                 return Err(EINVAL);
             }
-            let reply = socket.retry(4, &[], nb)?;
+            let reply = socket.retry(4, &[], nb, &socket.read_timeout)?;
             address_out(p, a[1], a[2], &reply.bytes[8..])?;
             let endpoint = match reply.handles.into_iter().next().map(|e| e.object) {
                 Some(Object::Channel(ch)) => ch,
                 _ => return Err(5),
             };
-            let accepted = Arc::new(Socket {
-                endpoint,
-                busy: WaitCell::new(false),
-                dead: AtomicBool::new(false),
-            });
+            let accepted = Arc::new(Socket::with_endpoint(endpoint));
             linux(p).files.insert(
                 super::super::fs::File::new(
                     super::super::fs::Kind::Net(accepted),
@@ -246,7 +264,10 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             address_out(p, a[1], a[2], &reply.bytes[8..])
         }
         54 => {
-            if a[1] == 1 && matches!(a[2], 2 | 9) || a[1] == 6 && a[2] == 1 {
+            if let Some(timeout) = socket.timeout_option(a[1], a[2]) {
+                timeout.store(super::super::sock::read_timeval(p, a[3], a[4])?, Ordering::Relaxed);
+                Ok(0)
+            } else if a[1] == 1 && matches!(a[2], 2 | 9) || a[1] == 6 && a[2] == 1 {
                 read_user(p, a[3], 4)?;
                 Ok(0)
             } else {
@@ -254,6 +275,9 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             }
         }
         55 => {
+            if let Some(timeout) = socket.timeout_option(a[1], a[2]) {
+                return super::super::sock::write_timeval(p, a[3], a[4], timeout.load(Ordering::Relaxed));
+            }
             let value: u32 = if a[1] == 1 && a[2] == 4 {
                 let reply = socket.rpc(11, &[])?;
                 u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as u32

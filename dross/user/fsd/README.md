@@ -24,22 +24,26 @@ Supported filesystem blocks are 1, 2 and 4 KiB; device blocks are power-of-two
 sizes from 512 through 4096 bytes. The recommended image profile is:
 
 ```
-mkfs.ext4 -b 4096 -O ^orphan_file,^metadata_csum_seed IMAGE
+mkfs.ext4 -b 4096 IMAGE
 ```
 
 Do this only on a newly created disposable image or a volume you intend to format.
+`linux/mkroot.py` makes a root image in this profile.
 The adapter rejects unknown compatible, incompatible and read-only-compatible
 feature bits. It also rejects multi-mount protection, external journals, encryption,
 inline data, bigalloc and other features outside lwext4's supported masks.
-Read-only mounts also accept `metadata_csum_seed` and a clean `orphan_file`
-filesystem with no pending orphan recovery. Stored checksum seeds are used for
-filesystem metadata; changing the UUID does not change that seed. Writable mounts
-still reject these two features and require an internal journal. Read-only mounts reject a journal
+Both kinds of mount accept `metadata_csum_seed` and `orphan_file`, which `mkfs.ext4` enables by
+default. Stored checksum seeds are used for filesystem metadata; changing the UUID does not change
+that seed. A writable mount uses the classic orphan chain rather than the orphan file, and refuses a
+filesystem with entries pending in the orphan file. Writable mounts require an internal journal.
+Read-only mounts reject a journal
 that needs recovery; a writable mount recovers the journal before serving requests.
 There is no fallback that writes an unsupported volume.
 
-The lwext4 block cache has 32 entries, at most 128 KiB of block data for this
-profile. Its allocation failures return errors through the adapter. Other library
+The lwext4 block cache has 8192 entries, at most 32 MiB of block data, in memory of
+its own; a second scan of 20,000 files needs no device reads, against 1,371 with 32
+entries (results/dross/rwfs-20261103/tuning). Its allocation failures return errors
+through the adapter. Other library
 metadata and journal allocations use fsd's existing bounded process heap.
 
 ## Current operations and limits
@@ -55,7 +59,36 @@ fields; unrepresentable timestamps return an error before either time changes.
 Read/write operations on writable mounts use bounded range RPCs, so ordinary reads
 do not allocate a whole-file snapshot. Read-only mounts preserve whole-file shared
 snapshots for model and library access, with the separate bounded kernel cache.
-`mmap`/exec can request snapshots; shared writable file mappings are unsupported.
+
+## File mappings on a writable mount
+
+mmap and exec use one memory object per inode, which fsd owns and the kernel maps.
+fsd loads it a megabyte at a time between other requests, so a large file holds up
+neither the mount nor lookups. Mapping a file that is already mapped, or was run
+recently, makes no request. While the object exists, read and write go through it as
+well as the file, so it can't go stale and there is nothing to invalidate.
+
+What a shared mapping guarantees:
+
+- All mappings of a file, read(2) and write(2), in any process, see each other's
+  changes at once. x86 keeps stores in order; there is no other ordering promise.
+- After msync(MS_SYNC), fsync, fdatasync, syncfs or sync returns successfully, what
+  was stored before the call is on the disk and survives power loss.
+- Otherwise stores reach the file within 5 s, or at the last munmap or process exit,
+  and the disk within 5 s after that. Those reaching the disk together have no order
+  between them, and a crash may keep some and not others, at 64 KiB granularity or
+  finer. Stores are found by a hash per 64 KiB, so a store that leaves a chunk's
+  64-bit hash unchanged (about 1 in 2^64) wouldn't be written.
+- A mapping can extend past the end of the file: its object grows to fit. Bytes past
+  the end read as zero and aren't kept. There is no SIGBUS, unlike Linux, and after a
+  shrink the mapping stays valid and reads zero.
+- A private read-only mapping shares the object, so it sees later changes, as on Linux
+  until a first write. A private writable mapping is a copy made when it is mapped.
+  The kernel's RAM tree (`/tmp`, `/run`) doesn't have shared writable mappings.
+
+Each mapped file costs its whole size in memory, however little of it is touched:
+dross has no paging. A write-back hashes the whole object, so an fsync of a mapped
+writable file takes about a second per 5 GiB.
 
 Each writable regular-file open description owns a separate channel capability.
 Reads, writes, fstat, truncation and metadata updates use that inode identity after
@@ -68,22 +101,36 @@ names in one journal transaction. The
 kernel serializes namespace requests with its namespace cache updates.
 
 This is not a complete POSIX filesystem implementation. Directory open descriptions
-and cwd still use namespace paths. Shared writable file mappings need a coherent
-page-cache/writeback design and remain unsupported; read-only mappings and exec
-use snapshots. Writes beyond EOF allocate zero-filled blocks rather than sparse
-holes. Existing holes and unwritten extents read as zeroes. External writers must
-not share the mounted volume. Large write calls are split into bounded requests,
-so append serialization applies to each request rather than an arbitrarily large
-user write. At most 256 server open descriptions are active at once.
+and cwd still use namespace paths. Growing a file, by truncation or a write beyond
+its end, makes a hole, so posix_fallocate promises the size but no space. Holes and
+unwritten extents read as zeroes. External writers must not share the mounted volume.
+Large write calls are split into bounded requests, so append serialization applies to
+each request rather than an arbitrarily large user write. At most 1000 server open
+descriptions are active at once, including one per mapped file.
 
 ## Durability and errors
 
 WRITE completion means the USB transport completed, not that data is durable.
 FLUSH issues SCSI SYNCHRONIZE CACHE (10), with IMMED clear, and checks command
 status and zero residue. An unsupported flush or transport failure returns an
-error. The adapter flushes after each lwext4 block-write callback to preserve
-journal ordering, and fsync/fdatasync/syncfs/sync flush the library cache and device.
-This is a correctness baseline, with no throughput claim.
+error.
+
+A writable mount queues device writes in 32 MiB of memory, and a drain sends them in
+this order, with a flush after each step:
+
+1. file data and journal blocks, so a commit block never describes what isn't stable;
+2. commit blocks: if one is lost, replay stops there and ignores later transactions;
+3. metadata in its home location, the last version of each block;
+4. the journal's tail.
+
+Every committed transaction is checkpointed, so the journal is empty after a drain
+and replay only sees transactions of the current queue. Data for a block freed since
+the last drain drains first: replay could otherwise write an old metadata block over
+it. fsync, fdatasync, syncfs and sync drain and wait. Otherwise a drain comes within
+5 s, or when the queue or half the journal fills, so as on ext4 a crash can lose the
+last seconds of operations that weren't synced, and leaves the filesystem consistent
+with those operations in order. An error reported by a drain may therefore arrive on
+a later call than the write it belongs to.
 
 The adapter refuses device writes independently when mounted read-only. It latches
 block I/O failures and detected metadata checksum failures, returns EIO for those
@@ -122,11 +169,13 @@ Every request starts with a little-endian `u32 op`. Every reply starts with
 `i64 status` (zero or a negative errno). Paths are UTF-8 bytes without a NUL,
 absolute below the mount root; `..` components are rejected. The kernel serializes
 requests per mount and consumes each response before exposing ordinary signals.
+A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 
 | Operation | Request after op | Success reply after status |
 |---|---|---|
 | LIST (1) | `u64 cookie, path` | `u64 next_cookie`, entries; zero cookie ends enumeration |
 | SNAPSHOT (2) | path | `u64 size`, one transferred read-only memory object |
+| SNAPSHOT_ON (17) | path, one transferred channel | none; SNAPSHOT's reply follows on that channel |
 | CREATE (3) | `u32 mode, uid, gid, path` | none |
 | TRUNCATE (4) | `u64 size, path` | none |
 | WRITE (5) | `u64 offset, u32 path_len, path, data` | `u64 end_offset, written_count`; max offset means append |
@@ -150,10 +199,30 @@ SNAPSHOT relinquishes all fsd mappings/handles before transferring the backing.
 
 Open-inode endpoints accept READ (1: `u64 offset, u32 len`), WRITE (2: `u64 offset, data`), STAT (3), TRUNCATE (4: `u64 size`), SETATTR (5: `u32 mode,
 uid, gid`), TIMES (6: `u32 flags, u64 atime_ns, mtime_ns`), SYNC (7) and
-SNAPSHOT (8). Their reply layouts match the corresponding mount operations.
+MAP (9: `u32 writable, u64 need`, one transferred channel). Their reply layouts match
+the corresponding mount operations. MAP's own answer comes on the transferred channel
+once the file has loaded: one message for each part of its memory, `i64 status,
+u32 parts`, with a handle, in file order. That channel then acts as an open-inode
+endpoint, and its closing means nothing uses the memory.
 The peer closing releases the inode without a blocking kernel destructor.
 
 ## Validation
+
+`linux/rwfs/crash-test.py` is the power-loss test, on disposable images. QEMU's disk is an NBD
+server (`linux/rwfs/nbddisk.py`) with a volatile write cache: killing QEMU loses what wasn't flushed, or keeps any
+subset, in any order. The guest runs creates, appends, renames, unlinks, fsyncs and msyncs and reports what became
+durable; after each kill Linux's e2fsck replays the journal on a copy and must find nothing to repair, and everything
+reported must be there, byte for byte. The crashed image then boots, fsd recovers it, e2fsck checks that, the guest checks
+every file and carries on. Each run's log also gives crash points in between, checked without booting. Options test a
+root with no archive (`--root`), shared mappings (`--mmap`), and a disk as Linux leaves it (`--linux-journal`).
+
+It can't show that a physical disk or USB bridge honours SYNCHRONIZE CACHE, what a sector does when power fails
+during its write (writes are lost or kept whole, at the 512-byte blocks QEMU sends), or how a real Linux kernel, rather
+than e2fsck, reads the result. Removing either flush around the commit makes it fail.
+
+`linux/rwfs/root-test.sh` checks ordinary tools as root over two boots, `linux/rwfs/map-test.sh` shared mappings between
+two processes over two boots, `linux/rwfs/large-map.sh` a large mapping with lookups beside it, and
+`linux/rwfs/bench.py` throughput, counting flushes at the disk.
 
 `tests/run-adapter.sh` builds the exact C adapter on the host and uses disposable
 images under `dross/target/fsd-adapter`. It checks separate-mount persistence,

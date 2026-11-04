@@ -1,5 +1,5 @@
 //! What the text rules promise, independent of pixels.
-use oscar_text::{Direction, Style, TextSystem, Truncate, clean};
+use oscar_text::{Direction, Mark, Span, Style, TextSystem, Truncate, clean};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -443,4 +443,256 @@ fn word_movement_stops_at_words() {
     editor.apply(&mut system, TextEnd { extend: false });
     editor.apply(&mut system, WordLeft { extend: false });
     assert_eq!(editor.selection(), 8..8);
+}
+
+fn faces() -> TextSystem {
+    let mut system = TextSystem::new(1 << 20);
+    for font in [
+        "fonts/NotoSans-Regular.ttf",
+        "fonts/NotoSans-Bold.ttf",
+        "fonts/NotoSans-Italic.ttf",
+        "fonts/NotoSans-BoldItalic.ttf",
+        "fonts/NotoSansMono-Regular.ttf",
+        "fonts/NotoSansMono-Bold.ttf",
+        "fonts/NotoSansArabic-Regular.ttf",
+    ] {
+        system.register(load(font));
+    }
+    system
+}
+
+#[test]
+fn spans_select_the_faces_they_ask_for() {
+    let mut system = faces();
+    let text = "plain bold italic both code codebold";
+    let span = |word: &str, bold, italic, mono| {
+        let start = text.find(word).unwrap();
+        Span {
+            range: start..start + word.len(),
+            bold,
+            italic,
+            mono,
+            ..Span::default()
+        }
+    };
+    let spans = [
+        span("bold", true, false, false),
+        span("italic", false, true, false),
+        span("both", true, true, false),
+        span("code", false, false, true),
+        span("codebold", true, false, true),
+    ];
+    let layout = system.layout_rich(text, &Style::default(), &spans, None);
+    let fonts: Vec<_> = layout.runs().iter().map(|r| r.font).collect();
+    let mut distinct = fonts.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 6, "{fonts:?}");
+    assert!(layout.runs().iter().all(|r| r.missing == 0));
+}
+
+#[test]
+fn a_missing_face_costs_only_emphasis() {
+    let mut system = latin();
+    let spans = [Span {
+        range: 0..4,
+        bold: true,
+        italic: true,
+        ..Span::default()
+    }];
+    let layout = system.layout_rich("bold text", &Style::default(), &spans, None);
+    assert!(layout.runs().iter().all(|r| r.missing == 0));
+    let plain = system.layout("bold text", &Style::default(), None);
+    assert_eq!(layout.runs()[0].font, plain.runs()[0].font);
+}
+
+#[test]
+fn unstyled_rich_text_measures_as_plain_text_does() {
+    let mut system = latin();
+    let text = "The quick brown fox jumps over the lazy dog.\nAnd again.";
+    let plain = system.layout(text, &Style::default(), Some(120));
+    let rich = system.layout_rich(text, &Style::default(), &[], Some(120));
+    assert_eq!((plain.width(), plain.height(), plain.lines()), (rich.width(), rich.height(), rich.lines()));
+}
+
+#[test]
+fn colors_and_lines_come_with_their_runs() {
+    let mut system = faces();
+    let spans = [
+        Span { range: 0..4, color: Some(0xff0000), underline: true, ..Span::default() },
+        Span { range: 10..14, strike: true, ..Span::default() },
+    ];
+    let layout = system.layout_rich("link text gone here", &Style::default(), &spans, None);
+    let (mut red, mut own, mut lines) = (0, 0, Vec::new());
+    system.paint_rich(&layout, 0, 0, None, |mark| match mark {
+        Mark::Glyph { color: Some(0xff0000), .. } => red += 1,
+        Mark::Glyph { color: None, .. } => own += 1,
+        Mark::Glyph { .. } => panic!("a color nobody set"),
+        Mark::Line { bounds, color } => lines.push((bounds, color)),
+    });
+    assert_eq!(red, 4);
+    assert!(own > 4);
+    assert_eq!(lines.len(), 2);
+    let baseline = layout.baseline();
+    let (under, strike) = (lines[0].0, lines[1].0);
+    assert_eq!(lines[0].1, Some(0xff0000));
+    assert!(under.y >= baseline, "an underline sits below the baseline");
+    assert!(strike.y < baseline, "a strikethrough sits above it");
+    assert!(under.width > 0 && under.height > 0);
+}
+
+#[test]
+fn points_and_ranges_find_each_other() {
+    let mut system = faces();
+    let text = "first line of words\nsecond مرحبا line";
+    let layout = system.layout_rich(text, &Style::default(), &[], Some(400));
+    assert_eq!(layout.hit(-50, 2), 0);
+    let start = text.find("words").unwrap();
+    let rects = layout.rects(start..start + 5);
+    assert_eq!(rects.len(), 1);
+    let (x, y) = (rects[0].x + 2, rects[0].y + 2);
+    assert_eq!(layout.hit(x, y), start);
+    assert_eq!(layout.word_at(x, y), start..start + 5);
+    assert_eq!(layout.line_at(x, y).start, 0);
+    assert!(layout.line_at(x, y).end <= text.find("second").unwrap());
+    // The second line is below the first, and part of a mixed-direction line can be in two pieces.
+    let second = text.find("second").unwrap();
+    assert!(layout.rects(second..text.len())[0].y > rects[0].y);
+    let arabic = text.find('م').unwrap();
+    assert!(layout.rects(second..arabic + 4).len() >= 2);
+}
+
+#[test]
+fn lines_can_be_counted_and_limited() {
+    let mut system = faces();
+    let text = "one two three four five six seven eight nine ten eleven twelve";
+    let mut layout = system.layout_rich(text, &Style::default(), &[], Some(100));
+    assert!(layout.lines() > 2);
+    assert!(layout.height_of(1) < layout.height());
+    assert!(layout.end_of_lines(1) < text.len());
+    assert!(layout.width_of(1) <= 100);
+    let mut all = 0;
+    system.paint_rich(&layout, 0, 0, None, |_| all += 1);
+    let mut one = 0;
+    system.paint_rich(&layout, 0, 0, Some(1), |_| one += 1);
+    assert!(0 < one && one < all);
+    let middle = text.find("seven").unwrap();
+    let top = layout.line_top(middle);
+    assert!(top > 0);
+    assert_eq!(layout.line_top(0), 0);
+    assert_eq!(layout.line_top(layout.line_start_at(top + 1)), top);
+    layout.rewrap(Some(4000));
+    assert_eq!(layout.lines(), 1);
+    assert_eq!(layout.line_top(middle), 0);
+}
+
+#[test]
+fn emoji_and_symbols_come_from_whichever_face_has_them() {
+    let mut system = faces();
+    let emoji = system.register(load("fonts/NotoEmoji-Regular.ttf"))[0];
+    let style = Style::default();
+    for text in ["😀", "✅", "❌", "🚀", "⚠\u{fe0f}", "❤\u{fe0f}", "👍🏽", "👨\u{200d}👩\u{200d}👧", "🇺🇸", "1\u{fe0f}\u{20e3}"] {
+        let runs = system.layout(text, &style, None).runs();
+        assert!(runs.iter().all(|r| r.missing == 0 && r.font == emoji), "{text} {runs:?}");
+        assert_eq!(runs.iter().map(|r| r.glyphs).sum::<usize>().min(1), 1);
+    }
+    // A sequence that makes one picture draws one glyph, not one for each person.
+    assert_eq!(system.layout("👨\u{200d}👩\u{200d}👧", &style, None).runs()[0].glyphs, 1);
+    // Text keeps its own face, around an emoji and in digits and marks that emoji fonts also have.
+    let sans = system.layout("a", &style, None).runs()[0].font;
+    let runs = system.layout("1#* 😀 a", &style, None).runs();
+    assert_eq!(runs.first().unwrap().font, sans);
+    assert_eq!(runs.last().unwrap().font, sans);
+    assert!(runs.iter().any(|r| r.font == emoji));
+    assert!(runs.iter().all(|r| r.missing == 0));
+    // Fixed-width text and styled text get them too, and they make it to pixels.
+    let mono = Style { family: oscar_text::Family::Mono, ..Style::default() };
+    assert!(system.layout("x 😀", &mono, None).runs().iter().all(|r| r.missing == 0));
+    let spans = [Span { range: 0..4, bold: true, ..Span::default() }];
+    let rich = system.layout_rich("😀 a", &style, &spans, None);
+    assert!(rich.runs().iter().all(|r| r.missing == 0));
+    let mut drawn = 0;
+    system.paint_rich(&rich, 0, 0, None, |mark| {
+        if let Mark::Glyph { mask, .. } = mark {
+            drawn += mask.coverage.iter().filter(|c| **c > 128).count();
+        }
+    });
+    assert!(drawn > 20);
+    // What Noto Sans lacks and the fixed-width face has.
+    for text in ["→", "←", "≈", "≤", "─", "├", "▸"] {
+        let runs = system.layout(text, &style, None).runs();
+        assert!(runs.iter().all(|r| r.missing == 0), "{text}");
+        assert_ne!(runs[0].font, sans);
+    }
+}
+
+#[test]
+fn check_marks_and_keyboard_keys_come_from_the_symbols_face() {
+    let mut system = faces();
+    let emoji = system.register(load("fonts/NotoEmoji-Regular.ttf"))[0];
+    let symbols = system.register(load("fonts/NotoSansSymbols2-Regular.ttf"))[0];
+    let style = Style::default();
+    let mono = Style { family: oscar_text::Family::Mono, ..Style::default() };
+    for text in ["⌘", "✓", "✗", "⇧", "⌥", "✦", "☒"] {
+        for style in [&style, &mono] {
+            let runs = system.layout(text, style, None).runs();
+            assert!(runs.iter().all(|r| r.missing == 0 && r.font == symbols), "{text} {runs:?}");
+        }
+    }
+    // Emoji stay with the emoji face, arrows with the text faces, and words with their own.
+    assert_eq!(system.layout("✅", &style, None).runs()[0].font, emoji);
+    assert_ne!(system.layout("→", &style, None).runs()[0].font, symbols);
+    let sans = system.layout("a", &style, None).runs()[0].font;
+    let runs = system.layout("⌘K saves", &style, None).runs();
+    assert_eq!(runs.first().unwrap().font, symbols);
+    assert_eq!(runs.last().unwrap().font, sans);
+    let mut drawn = 0;
+    let layout = system.layout("⌘✓", &style, None);
+    system.paint(&layout, 0, 0, |mask| drawn += mask.coverage.iter().filter(|c| **c > 128).count());
+    assert!(drawn > 10);
+}
+
+#[test]
+fn with_no_emoji_face_an_emoji_is_a_box_with_the_right_layout() {
+    let mut system = latin();
+    let runs = system.layout("a😀", &Style::default(), None).runs();
+    assert_eq!(runs.iter().map(|r| r.missing).sum::<usize>(), 1);
+}
+
+#[test]
+fn text_set_in_blocks_has_no_tab_to_miss_a_glyph() {
+    let mut system = faces();
+    assert_eq!(clean::block("a\tb\u{7}"), "a    b\u{fffd}");
+    assert_eq!(clean::block("plain"), "plain");
+    let layout = system.layout_rich(&clean::block("a\tb"), &Style::default(), &[], None);
+    assert!(layout.runs().iter().all(|r| r.missing == 0));
+}
+
+#[test]
+fn a_word_too_long_for_the_line_breaks_anywhere() {
+    let mut system = faces();
+    let text = "x".repeat(400);
+    let layout = system.layout_rich(&text, &Style::default(), &[], Some(200));
+    assert!(layout.lines() > 2);
+    assert!(layout.width() <= 200, "{}", layout.width());
+}
+
+#[test]
+fn offsets_outside_the_text_or_inside_a_character_are_harmless() {
+    let mut system = faces();
+    let text = "é日本語";
+    let spans = [
+        Span { range: 1..2, bold: true, ..Span::default() },
+        Span { range: 3..100, mono: true, ..Span::default() },
+        Span { range: 200..300, italic: true, ..Span::default() },
+        #[allow(clippy::reversed_empty_ranges)]
+        Span { range: 5..1, italic: true, ..Span::default() },
+    ];
+    let layout = system.layout_rich(text, &Style::default(), &spans, None);
+    let _ = layout.rects(0..text.len());
+    let _ = layout.line_top(1000);
+    system.paint_rich(&layout, 0, 0, None, |_| {});
+    let empty = system.layout_rich("", &Style::default(), &[], Some(10));
+    assert_eq!(empty.hit(5, 5), 0);
+    let _ = (empty.rects(0..0), empty.word_at(0, 0), empty.line_at(0, 0));
 }

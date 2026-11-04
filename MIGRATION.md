@@ -7,9 +7,24 @@ development instructions and the three clock-measurement scripts.
 Filtered commits have new IDs; the directory layout is unchanged.
 
 No files were removed or changed in the original checkout. Uncommitted stability,
-fuzzing and toolkit work was excluded so those agents can finish in trashcan.
-Measurement archives and build outputs were not imported. Existing `results/...`
+fuzzing and toolkit work was excluded from the initial import. The stability
+handoff below records the work subsequently moved here.
+Measurement archives and build outputs were not part of the initial import. Existing `results/...`
 references still identify the original external evidence archives.
+
+## Stability handoff
+
+Ongoing stability work moved to this checkout on 2026-11-03. Twelve edited source
+files were verified byte-for-byte against the imported trashcan baseline before
+the reviewed changes were transferred. The new recovery/churn tests, validation
+runner, hardware staging helper and stability documentation were copied explicitly.
+The original copies were left intact. Subsequent stability changes and validation
+run here; replaying the old uncommitted changes would duplicate this handoff.
+
+The ignored `results/stability/` directory contains cloned copies of the earlier
+evidence, including failed experiments and the two passing hardware recovery
+runs. The original archives remain in trashcan. A fresh full validation cohort
+from this repository is recorded at `results/stability/churn-full-20261103/`.
 
 ## Toolkit handoff
 
@@ -19,7 +34,8 @@ were moved rather than copied, so trashcan has nothing left to bring over for it
 
 ## Bring over work completed after the split
 
-Commit completed work in trashcan first. Review the changes from the recorded
+For work already completed in the old checkout, commit it in trashcan first.
+New work belongs in this repository. Review the changes from the recorded
 baseline before applying them here. For example, from this repository:
 
 ```sh

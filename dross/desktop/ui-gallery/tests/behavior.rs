@@ -3,7 +3,7 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
     Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions,
-    widgets::{Button, Column, Label, Scroll, TextArea},
+    widgets::{Button, Column, Label, List, ListRow, Scroll, TextArea},
 };
 use oscar_ui_gallery::{Form, HEIGHT, WIDTH, form, m, type_text};
 use std::{fs, path::Path, sync::OnceLock};
@@ -985,4 +985,272 @@ mod controls {
         assert_eq!(ui.get(eats).unwrap().0, 1);
         assert!(ui.describe().iter().any(|i| i.focused && i.id == eats));
     }
+}
+
+fn events(ui: &mut Ui<Headless>) -> Vec<Event> {
+    let now = ui.backend().clock;
+    let mut out = Vec::new();
+    loop {
+        match ui.wait(now).unwrap() {
+            Event::Timeout => return out,
+            event => out.push(event),
+        }
+    }
+}
+
+#[test]
+fn a_list_chooses_rows_by_click_and_arrow_but_never_headings() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let list = ui.add(root, List::new());
+    ui.set_flex(list, 1);
+    ui.update(list, |list, _| {
+        list.set_rows(vec![
+            ListRow::heading("Group"),
+            ListRow::new("One", "first"),
+            ListRow::heading("Other group"),
+            ListRow::new("Two", ""),
+        ])
+    });
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    let click = |ui: &mut Ui<Headless>, y: i32| {
+        let x = rect.x + 20;
+        ui.input(Input::Pointer { x, y, down: true });
+        ui.input(Input::Pointer { x, y, down: false });
+    };
+    // The first row is a heading: choosing it does nothing, but the row below it works.
+    click(&mut ui, rect.y + 4);
+    assert!(events(&mut ui).iter().all(|e| !matches!(e, Event::RowChosen(..))));
+    assert_eq!(ui.get(list).unwrap().selected(), None);
+    click(&mut ui, rect.y + 34);
+    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(id, 1) if *id == list)));
+    // Down skips the next heading and wraps past the first.
+    let press = |ui: &mut Ui<Headless>, key| ui.input(Input::Key { key, mods: Mods::default() });
+    press(&mut ui, Key::Down);
+    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(_, 3))));
+    press(&mut ui, Key::Down);
+    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(_, 1))));
+    // New rows keep a selection still in range.
+    ui.update(list, |list, _| list.set_rows(vec![ListRow::new("Only", "")]));
+    assert_eq!(ui.get(list).unwrap().selected(), None);
+}
+
+#[test]
+fn a_resize_lays_out_again_and_repaints_all_of_it() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let label = ui.add(root, Label::plain("Some text that takes up a fair amount of room across the window, more than a narrow one holds."));
+    let list = ui.add(root, List::new());
+    ui.set_flex(list, 1);
+    ui.frame().unwrap();
+    let wide = ui.find(Role::Menu, "").unwrap().rect;
+    let tall = ui.get(label).map(|_| ()).is_some();
+    assert!(tall);
+
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::Resize { width: 300, height: 400 });
+    let now = ui.backend().clock;
+    let mut resized = None;
+    loop {
+        match ui.wait(now).unwrap() {
+            Event::Resized { width, height } => resized = Some((width, height)),
+            Event::Timeout => break,
+            _ => {}
+        }
+    }
+    assert_eq!(resized, Some((300, 400)));
+    assert_eq!(ui.canvas().width(), 300);
+    // All of the new surface arrived, whatever was there before.
+    assert_eq!(ui.backend().pixels.len(), 300 * 400);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    let narrow = ui.find(Role::Menu, "").unwrap().rect;
+    assert_eq!(narrow.w, 300);
+    // The label wraps to more lines, which leaves the list less room than the width change alone.
+    assert!(narrow.y > wide.y, "{narrow:?} after {wide:?}");
+}
+
+#[test]
+fn a_resize_with_a_frame_in_flight_waits_and_then_repaints_everything() {
+    let mut ui = open("en");
+    let root = ui.root();
+    ui.add(root, Label::plain("Text"));
+    ui.frame().unwrap();
+    ui.backend_mut().hold_frames = true;
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::Resize { width: 500, height: 300 });
+    // One frame goes out to the old surface's acknowledgement.
+    let now = ui.backend().clock;
+    while !matches!(ui.wait(now).unwrap(), Event::Timeout) {}
+    let frames = ui.backend().frames;
+    ui.backend_mut().acknowledge();
+    ui.backend_mut().hold_frames = false;
+    while !matches!(ui.wait(now).unwrap(), Event::Timeout) {}
+    assert!(ui.backend().frames >= frames);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    assert_eq!(ui.backend().pixels.len(), 500 * 300);
+}
+
+#[test]
+fn a_program_says_how_small_its_window_can_go() {
+    let mut ui = open("en");
+    assert_eq!(ui.backend().resizable, None);
+    ui.set_resizable(200, 100).unwrap();
+    assert_eq!(ui.backend().resizable, Some((200, 100)));
+}
+
+#[test]
+fn a_long_list_row_is_cut_inside_the_list() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, oscar_ui::widgets::Row::new());
+    let list = ui.add(row, List::new());
+    ui.set_min_size(list, 100, 60);
+    ui.update(list, |list, _| {
+        list.set_rows(vec![ListRow::new("A title much longer than the room this row has", "")])
+    });
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    let width = ui.canvas().width() as usize;
+    let pixels = ui.canvas().pixels();
+    let inked = |x: i32, y: i32| pixels[y as usize * width + x as usize] != ui.theme().face;
+    let row_y = rect.y + 8;
+    // Text up to the ellipsis, and nothing beyond the list.
+    assert!((rect.x + 8..rect.x + rect.w as i32 - 8).any(|x| inked(x, row_y)));
+    let beyond = rect.x + rect.w as i32 + 1;
+    assert!((rect.y..rect.y + 20).all(|y| !inked(beyond, y)));
+}
+
+#[test]
+fn a_flexible_child_keeps_its_minimum_before_the_others_share() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, oscar_ui::widgets::Row::new());
+    ui.set_flex(row, 1);
+    let first = ui.add(row, Column::new());
+    let second = ui.add(row, Column::new());
+    ui.set_flex(first, 1);
+    ui.set_flex(second, 1);
+    ui.set_min_size(first, WIDTH - 100, 0);
+    ui.frame().unwrap();
+    let rects: Vec<_> = ui
+        .describe()
+        .into_iter()
+        .filter(|i| i.id == oscar_ui::AnyId::from(first) || i.id == oscar_ui::AnyId::from(second))
+        .map(|i| i.rect)
+        .collect();
+    assert_eq!(rects[0].w, WIDTH - 100);
+    // The other has what's left, after the row's gap.
+    assert!(rects[1].w < 100 && rects[1].w > 0, "{rects:?}");
+}
+
+fn with_clipboard() -> Ui<Headless> {
+    let options = UiOptions {
+        width: WIDTH,
+        height: HEIGHT,
+        scale: 1,
+        text: text(),
+        intl: Intl::new(&["en"]),
+    };
+    let mut backend = Headless::default();
+    backend.system_clipboard = Some(String::from("from another program"));
+    Ui::open(backend, options).unwrap()
+}
+
+#[test]
+fn copy_and_paste_go_through_the_window_server() {
+    let mut ui = with_clipboard();
+    let root = ui.root();
+    let field = ui.add(root, TextArea::field().label(m::name()));
+    ui.frame().unwrap();
+    ui.focus(field);
+    let super_key = |c| Input::Key { key: Key::Character(c), mods: Mods(Mods::SUPER) };
+    ui.input(super_key('v'));
+    // It arrives later, as the answer to the request.
+    assert_eq!(ui.get(field).unwrap().text(), "");
+    let _ = events(&mut ui);
+    assert_eq!(ui.get(field).unwrap().text(), "from another program");
+
+    ui.input(super_key('a'));
+    ui.input(super_key('x'));
+    let _ = events(&mut ui);
+    assert_eq!(ui.get(field).unwrap().text(), "");
+    assert_eq!(ui.backend().system_clipboard.as_deref(), Some("from another program"));
+
+    // Nothing to paste changes nothing, and a control removed while waiting gets nothing.
+    ui.backend_mut().system_clipboard = Some(String::new());
+    ui.input(super_key('v'));
+    let _ = events(&mut ui);
+    assert_eq!(ui.get(field).unwrap().text(), "");
+    ui.backend_mut().system_clipboard = Some(String::from("late"));
+    ui.input(super_key('v'));
+    ui.remove(field);
+    let _ = events(&mut ui);
+}
+
+#[test]
+fn the_wheel_scrolls_what_it_is_over_and_stops_at_the_ends() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new());
+    ui.set_flex(scroll, 1);
+    let column = ui.add(scroll, Column::new());
+    for line in 0..200 {
+        ui.add(column, Label::plain(format!("Line {line}")));
+    }
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::ScrollArea).unwrap().rect;
+    let wheel = |ui: &mut Ui<Headless>, delta| {
+        ui.input(Input::Wheel { x: rect.x + 20, y: rect.y + 20, delta });
+        ui.frame().unwrap();
+        ui.get(scroll).unwrap().offset()
+    };
+    assert_eq!(wheel(&mut ui, 1), 0);
+    let down = wheel(&mut ui, -2);
+    assert!(down > 0);
+    assert!(wheel(&mut ui, -1) > down);
+    assert_eq!(wheel(&mut ui, 1000), 0);
+    let end = wheel(&mut ui, -100_000);
+    assert!(end > down);
+    assert_eq!(wheel(&mut ui, -1), end);
+    // Outside the window, nothing happens.
+    ui.input(Input::Wheel { x: -5, y: -5, delta: 5 });
+    ui.frame().unwrap();
+    assert_eq!(ui.get(scroll).unwrap().offset(), end);
+}
+
+#[test]
+fn the_wheel_reaches_a_document_area_and_passes_over_a_short_one() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new());
+    ui.set_flex(scroll, 1);
+    let column = ui.add(scroll, Column::new());
+    let short = ui.add(column, TextArea::lines(2, 2).label(m::name()));
+    for line in 0..100 {
+        ui.add(column, Label::plain(format!("Line {line}")));
+    }
+    ui.update(short, |short, cx| short.set_text(cx, "One line"));
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::TextField).unwrap().rect;
+    // Over a text field with nothing to scroll, the page behind it moves.
+    ui.input(Input::Wheel { x: rect.x + 5, y: rect.y + 5, delta: -1 });
+    ui.frame().unwrap();
+    assert!(ui.get(scroll).unwrap().offset() > 0);
+
+    let mut ui = open("en");
+    let root = ui.root();
+    let area = ui.add(root, TextArea::document().label(m::name()));
+    ui.set_flex(area, 1);
+    let long: String = (0..300).map(|n| format!("Line {n}\n")).collect();
+    ui.update(area, |area, cx| area.set_text(cx, &long));
+    ui.frame().unwrap();
+    let before = ui.canvas().pixels().to_vec();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::TextField).unwrap().rect;
+    // The caret is at the end, so the document shows its end, and the wheel goes back from there.
+    ui.input(Input::Wheel { x: rect.x + 5, y: rect.y + 5, delta: 2 });
+    ui.frame().unwrap();
+    assert_ne!(ui.canvas().pixels(), before.as_slice());
 }

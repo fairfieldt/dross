@@ -170,10 +170,14 @@ impl TextArea {
     }
     /// Replaces the selection with what was last copied. Call through `Ui::update`.
     pub fn paste(&mut self, cx: &mut Cx) {
-        let text = String::from(cx.clipboard());
+        if let Some(text) = cx.request_paste() {
+            self.pasted(cx, &text);
+        }
+    }
+    fn pasted(&mut self, cx: &mut Cx, text: &str) {
         if !text.is_empty() {
             self.remember(Run::None);
-            self.insert(cx, &text);
+            self.insert(cx, text);
         }
     }
     pub fn select_all(&mut self, cx: &mut Cx) {
@@ -701,6 +705,22 @@ impl Widget for TextArea {
             }
             InputEvent::Text(text) => {
                 self.insert(cx, text);
+                Handled::Yes
+            }
+            InputEvent::Paste(text) => {
+                self.pasted(cx, text);
+                Handled::Yes
+            }
+            InputEvent::Wheel { delta } => {
+                let view = cx.to_physical(cx.size().height.saturating_sub(PAD * 2));
+                // Nothing to scroll, it's for what's around this.
+                if self.content_height() <= view {
+                    return Handled::No;
+                }
+                let line = cx.to_physical(cx.theme().text_size) as i32 * 3 / 2;
+                self.scroll_y = self.scroll_y.saturating_sub(delta.saturating_mul(line * 3));
+                self.clamp_scroll(view);
+                cx.repaint();
                 Handled::Yes
             }
             InputEvent::Key { key, mods } => self.key(cx, key, mods),

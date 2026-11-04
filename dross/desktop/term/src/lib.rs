@@ -18,6 +18,9 @@ use oscar_ui::{
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
+/// The smallest size the user can make the window.
+pub const MIN_WIDTH: u32 = 320;
+pub const MIN_HEIGHT: u32 = 200;
 const PAD: u32 = 2;
 const SIZE: u32 = 13;
 // One layout per different character seen, which is few. Past this, start over.
@@ -25,6 +28,7 @@ const MAX_GLYPHS: usize = 4096;
 const CURSOR: u32 = 0xf3c54d;
 const CURSOR_INK: u32 = 0x101010;
 const SCROLL_LINES: i32 = 10;
+const WHEEL_LINES: i32 = 3;
 
 /// A terminal screen. Bytes from the shell go in with `feed`; what the keyboard produced comes
 /// out of `take_output`.
@@ -34,6 +38,8 @@ pub struct TerminalView {
     glyphs: BTreeMap<char, TextLayout>,
     output: Vec<u8>,
     pending: Vec<u8>,
+    /// The grid changed since `take_resized`.
+    resized: bool,
 }
 impl TerminalView {
     pub fn new() -> Self {
@@ -43,11 +49,26 @@ impl TerminalView {
             glyphs: BTreeMap::new(),
             output: Vec::new(),
             pending: Vec::new(),
+            resized: false,
         }
     }
     /// Columns and rows, once laid out.
     pub fn grid(&self) -> Option<(usize, usize)> {
         self.model.as_ref().map(|m| (m.cols(), m.rows()))
+    }
+    /// Sends what's copied to the shell. Call through `Ui::update`.
+    pub fn paste(&mut self, cx: &mut Cx) {
+        if let Some(text) = cx.request_paste() {
+            self.send(cx, text.as_bytes());
+        }
+    }
+    /// The new grid, once, after a resize. The shell should hear about it.
+    pub fn take_resized(&mut self) -> Option<(usize, usize)> {
+        if core::mem::take(&mut self.resized) {
+            self.grid()
+        } else {
+            None
+        }
     }
     /// Bytes from the shell. Call through `Ui::update`.
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -134,18 +155,30 @@ impl Widget for TerminalView {
         }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
+        // A hidden tab has no size, and keeps its grid until it shows again.
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
         let (width, height) = (
             cx.to_physical(size.width.saturating_sub(PAD * 2)),
             cx.to_physical(size.height.saturating_sub(PAD * 2)),
         );
         let cols = (width / self.cell.0).clamp(1, 256) as usize;
         let rows = (height / self.cell.1).clamp(1, 128) as usize;
-        // The grid is fixed once made: windows don't resize yet.
-        if self.model.is_none()
-            && let Ok(mut model) = Terminal::new(cols, rows)
-        {
-            model.feed(&core::mem::take(&mut self.pending));
-            self.model = Some(model);
+        match &mut self.model {
+            Some(model) => {
+                if (model.cols(), model.rows()) != (cols, rows) && model.resize(cols, rows).is_ok() {
+                    self.resized = true;
+                    let id = cx.id();
+                    cx.emit(Event::Changed(id));
+                }
+            }
+            None => {
+                if let Ok(mut model) = Terminal::new(cols, rows) {
+                    model.feed(&core::mem::take(&mut self.pending));
+                    self.model = Some(model);
+                }
+            }
         }
     }
     fn paint(&self, cx: &mut PaintCx) {
@@ -263,6 +296,11 @@ impl Widget for TerminalView {
                 self.send(cx, &bytes);
                 Handled::Yes
             }
+            InputEvent::Paste(text) => {
+                self.send(cx, text.as_bytes());
+                Handled::Yes
+            }
+            InputEvent::Wheel { delta } => self.scroll(cx, delta.saturating_mul(WHEEL_LINES)),
             InputEvent::PointerDown { .. } => Handled::Yes,
             InputEvent::FocusIn | InputEvent::FocusOut => {
                 cx.repaint();
@@ -308,6 +346,8 @@ pub enum Request {
     Kill(u32),
     /// Bytes for this tab's shell.
     Write(u32, Vec<u8>),
+    /// This tab's screen has a new number of columns and rows.
+    Resize(u32, usize, usize),
 }
 
 struct Page {
@@ -400,6 +440,9 @@ impl Tabs {
                     .find(|p| id == p.view)
                     .map(|p| (p.id, p.view));
                 if let Some((number, view)) = page {
+                    if let Some(Some((cols, rows))) = ui.update(view, |v, _| v.take_resized()) {
+                        self.requests.push(Request::Resize(number, cols, rows));
+                    }
                     let bytes = ui.update(view, |v, _| v.take_output()).unwrap_or_default();
                     if !bytes.is_empty() {
                         self.requests.push(Request::Write(number, bytes));
@@ -412,6 +455,12 @@ impl Tabs {
             } if mods.has(Mods::SUPER) || (mods.has(Mods::CTRL) && mods.has(Mods::SHIFT)) => {
                 match c.to_ascii_lowercase() {
                     't' => self.add_tab(ui),
+                    'v' => {
+                        let at = self.showing(ui);
+                        if let Some(view) = self.pages.get(at).map(|p| p.view) {
+                            ui.update(view, |view, cx| view.paste(cx));
+                        }
+                    }
                     'w' => {
                         let index = self.showing(ui);
                         self.close_tab(ui, index);

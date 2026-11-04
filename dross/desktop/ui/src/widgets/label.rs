@@ -15,6 +15,7 @@ pub struct Label {
     color: Option<u32>,
     truncate: Option<Truncate>,
     align: TextAlign,
+    family: oscar_text::Family,
     resolved: Option<String>,
     layout: Option<TextLayout>,
     laid_out_width: Option<u32>,
@@ -36,6 +37,7 @@ impl Label {
             color: None,
             truncate: None,
             align: TextAlign::Start,
+            family: oscar_text::Family::Sans,
             resolved: None,
             layout: None,
             laid_out_width: None,
@@ -52,6 +54,11 @@ impl Label {
     /// One line, with an ellipsis if it doesn't fit.
     pub fn truncate(mut self, mode: Truncate) -> Self {
         self.truncate = Some(mode);
+        self
+    }
+    /// In the fixed-width font, as code is.
+    pub fn mono(mut self) -> Self {
+        self.family = oscar_text::Family::Mono;
         self
     }
     pub fn center(mut self) -> Self {
@@ -100,7 +107,7 @@ impl Label {
         };
         let style = oscar_text::Style {
             size: base.size,
-            family: base.family,
+            family: self.family,
             direction: base.direction,
             locale: Some(&language),
             align: self.align,

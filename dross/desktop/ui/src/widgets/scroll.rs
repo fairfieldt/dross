@@ -1,10 +1,12 @@
 use crate::{
-    Container, Cx, Dir, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Anchor, Container, Cx, Dir, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics, Size,
     Widget,
 };
 use alloc::string::String;
 
 const MIN_THUMB: u32 = 16;
+/// How many lines a notch of the wheel moves.
+const WHEEL_LINES: u32 = 3;
 const LINE: u32 = 16;
 
 /// A vertically scrolling view of one child. Children outside the view aren't drawn.
@@ -17,6 +19,9 @@ pub struct Scroll {
     drag: Option<i32>,
     bar_width: u32,
     rtl: bool,
+    /// The child's width when last placed, and the place to hold when that next happens.
+    child_width: u32,
+    anchor: Option<Anchor>,
 }
 impl Scroll {
     pub fn new() -> Self {
@@ -28,12 +33,24 @@ impl Scroll {
             drag: None,
             bar_width: 18,
             rtl: false,
+            child_width: 0,
+            anchor: None,
         }
     }
     /// Stays at the end as content grows, unless the user scrolled away, as a transcript does.
     pub fn follow_end(mut self) -> Self {
         self.follow_end = true;
         self
+    }
+    /// Keeps what's at the top of the view there when the child next changes size, if the child
+    /// can say where things are. Call through `Ui::update`, before changing the child.
+    pub fn hold_position(&mut self, cx: &mut Cx) {
+        if self.anchor.is_none()
+            && self.offset != 0
+            && let Some(child) = cx.children().first().copied()
+        {
+            self.anchor = cx.child_anchor_at(child, self.offset);
+        }
     }
     fn max_offset(&self) -> u32 {
         self.content.saturating_sub(self.view)
@@ -94,6 +111,10 @@ impl Widget for Scroll {
             };
         };
         let width = proposal.width.map(|w| w.saturating_sub(self.bar_width));
+        // Rewrapping moves everything, so this must be noted before the child rewraps.
+        if width.is_some_and(|w| w != self.child_width) && self.child_width != 0 {
+            self.hold_position(cx);
+        }
         let size = cx.measure_child(
             child,
             Proposal {
@@ -111,6 +132,10 @@ impl Widget for Scroll {
             return;
         };
         let width = size.width.saturating_sub(self.bar_width);
+        // A cached measure means nothing has noted the new width yet.
+        if width != self.child_width && self.child_width != 0 {
+            self.hold_position(cx);
+        }
         let content = cx.measure_child(
             child,
             Proposal {
@@ -121,15 +146,23 @@ impl Widget for Scroll {
         let at_end = self.offset >= self.max_offset();
         self.content = content.height;
         self.view = size.height;
+        self.child_width = width;
         if self.follow_end && at_end {
             self.offset = self.max_offset();
         }
         self.offset = self.offset.min(self.max_offset());
         let x = if self.rtl { self.bar_width as i32 } else { 0 };
-        cx.place_child(
-            child,
-            Rect::new(x, -(self.offset as i32), width, content.height),
-        );
+        let place = |offset: u32| Rect::new(x, -(offset as i32), width, content.height);
+        cx.place_child(child, place(self.offset));
+        // Only placing a child is sure to have rewrapped it, so its places are known only now.
+        let anchor = self.anchor.take().filter(|_| !(self.follow_end && at_end));
+        if let Some(y) = anchor.and_then(|a| cx.child_anchor_y(child, &a)) {
+            let held = y.min(self.max_offset());
+            if held != self.offset {
+                self.offset = held;
+                cx.place_child(child, place(held));
+            }
+        }
     }
     fn paint(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());
@@ -180,6 +213,12 @@ impl Widget for Scroll {
                     Key::End => self.scroll_to(cx, self.max_offset()),
                     _ => return Handled::No,
                 }
+                Handled::Yes
+            }
+            // Nothing to scroll, it's for what's around this.
+            InputEvent::Wheel { delta } if self.content > self.view => {
+                let offset = self.offset as i64 - *delta as i64 * (LINE * WHEEL_LINES) as i64;
+                self.scroll_to(cx, offset.clamp(0, u32::MAX as i64) as u32);
                 Handled::Yes
             }
             InputEvent::FocusIn | InputEvent::FocusOut => {

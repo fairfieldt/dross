@@ -155,6 +155,14 @@ struct ext4_blockdev {
 /**@brief   Block device initialization.
  * @param   bdev block device descriptor
  * @return  standard error code*/
+/* What a device write is for, so that the port can order them. A journal commit needs its journal blocks and any file
+ * data stable before its commit block, the commit stable before metadata goes to its home, and that stable before the
+ * journal's tail moves past it. */
+enum { EXT4_WRITE_DATA, EXT4_WRITE_UNJOURNALED, EXT4_WRITE_JOURNAL, EXT4_WRITE_COMMIT, EXT4_WRITE_HOME, EXT4_WRITE_TAIL };
+extern int ext4_write_class;
+/* Blocks stop belonging to anything. Until the journal forgets them, replay could write them again. */
+void ext4_port_blocks_freed(uint64_t lba, uint32_t count);
+
 int ext4_block_init(struct ext4_blockdev *bdev);
 
 /**@brief   Binds a bcache to block device.

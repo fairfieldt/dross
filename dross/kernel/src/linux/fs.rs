@@ -179,6 +179,17 @@ pub struct File {
     opened: Mutex<Option<Arc<super::unix::mount::OpenFile>>>,
     #[cfg(feature = "unix")]
     position_busy: WaitCell<bool>,
+    /// What this open file holds a `flock` on.
+    #[cfg(feature = "unix")]
+    pub(super) flocked: Mutex<Option<(usize, u64)>>,
+}
+#[cfg(feature = "unix")]
+impl Drop for File {
+    fn drop(&mut self) {
+        if let Some(key) = self.flocked.get_mut().take() {
+            super::unix::files::flock_release(key, self as *const File as usize);
+        }
+    }
 }
 
 impl File {
@@ -200,6 +211,8 @@ impl File {
             opened: Mutex::new(None),
             #[cfg(feature = "unix")]
             position_busy: WaitCell::new(false),
+            #[cfg(feature = "unix")]
+            flocked: Mutex::new(None),
         })
     }
 
@@ -245,12 +258,20 @@ impl File {
     }
 
     /// The memory behind a shared mapping of this file at `off` (memfds, mounted files), or None for a regular
-    /// file, which is mapped by copying it.
-    pub fn backing(&self, off: u64, len: u64) -> Result<Option<Arc<Memory>>, Errno> {
+    /// file, which is mapped by copying it. `write`: the mapping may be made writable.
+    pub fn backing(&self, off: u64, len: u64, write: bool) -> Result<Option<Arc<Memory>>, Errno> {
+        #[cfg(not(feature = "unix"))]
+        let _ = write;
         match &self.kind {
             #[cfg(feature = "unix")]
-            // A mounted file's contents (read-only) map directly; a RAM file maps as a copy.
-            Kind::Node(node) => {let backing=if let Some(fd)=self.mounted(){Some(fd.snapshot()?)}else{node.content()?};Ok(backing.filter(|m|off+len<=m.size()))},
+            // A mounted file's contents map directly; a RAM file maps as a copy.
+            Kind::Node(node) => {
+                if let Some(fd) = self.mounted() {
+                    self.refresh()?;
+                    return node.mapped(&fd, off.checked_add(len).ok_or(ENOMEM)?, write).map(Some);
+                }
+                Ok(node.content()?.filter(|m| off + len <= m.size()))
+            }
             Kind::Data(_) => Ok(None),
             Kind::Memfd(m) => {
                 let m = m.lock().clone().ok_or(EINVAL)?;
@@ -273,7 +294,7 @@ impl File {
         };
         match &self.kind {
             #[cfg(feature = "unix")]
-            Kind::Node(node) => match if let Some(fd)=self.mounted(){Some(fd.snapshot()?)}else{node.content()?} {
+            Kind::Node(node) => match if let Some(fd)=self.mounted(){self.refresh()?;Some(node.mapped(&fd,0,false)?)}else{node.content()?} {
                 Some(c) => m.copy_from(0, &c, off, len.min(c.size().saturating_sub(off))).map_err(|_| EINVAL)?,
                 None => put(&node.data.lock())?,
             },
@@ -967,14 +988,18 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             let size = a[1];
             if size > i64::MAX as u64 { return Err(EINVAL); }
             let rounded = size.checked_add(4095).ok_or(EINVAL)? & !4095;
-            let mut g = m.lock();
-            let cur = g.as_ref().map_or(0, |m| m.size());
+            // Zeroing gigabytes takes a while: outside the lock, and with interrupts. A size set meanwhile by another
+            // thread wins if it is at least this large.
+            let cur = m.lock().as_ref().map_or(0, |m| m.size());
             if rounded > cur {
-                let new = Arc::new(Memory::anonymous(rounded.max(4096), false, false).map_err(|_| ENOMEM)?);
-                if let Some(old) = g.as_ref() {
-                    new.copy_from(0, old, 0, old.size()).map_err(|_| EINVAL)?;
+                let new = Arc::new(Memory::anonymous_preemptible(rounded.max(4096), false, false, crate::account::current()).map_err(|_| ENOMEM)?);
+                let mut g = m.lock();
+                if g.as_ref().map_or(0, |m| m.size()) < rounded {
+                    if let Some(old) = g.as_ref() {
+                        new.copy_from(0, old, 0, old.size()).map_err(|_| EINVAL)?;
+                    }
+                    *g = Some(new);
                 }
-                *g = Some(new);
             }
             f.size.store(size, Ordering::Relaxed);
             Ok(0)

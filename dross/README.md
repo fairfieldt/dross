@@ -1,5 +1,8 @@
 # dross
 
+See [Stability plan and validation](STABILITY.md) for the test matrix, failure and
+retry checks, evidence format, and remaining milestones.
+
 See [Native program interfaces](API.md) for handles, memory objects, messages,
 object-wait subscriptions and deadlines, and [Memory ownership and allocation](MEMORY.md)
 for reclamation and allocation budgets.
@@ -208,6 +211,8 @@ kernel's `display-width` and so on); a `native usbd` line replaces the usbd init
 CODE ARGS`, `native-check PROG CODE ARGS`, `sleep MS` and `reboot`.
 `native-check` starts a native program, waits for its exit code and supplies only
 the capabilities named on that line; it does not add a PCI connection.
+`check-timeout MS` sets the deadline for subsequent `check` and `native-check`
+commands (default ten minutes, maximum 25 hours). A timed-out check fails the boot.
 
 ### Oscar's desktop
 
@@ -233,9 +238,10 @@ reset it (its mask of the port bits to keep lacked port power; QEMU's controller
 usbd drives one USB mass storage device through bulk-only transport and serves READ, WRITE and FLUSH on its
 `block` channel, with a shared 1 MiB DMA window. fsd runs lwext4 outside the kernel and selects the first Linux
 filesystem GPT partition (or `%partition=N`), else the whole disk. Mounts default to read-only. Add `%writable=1`
-to fsd's bootstrap to enable supported journaled ext4 writes. Writable reads use bounded range requests;
-read-only model/library access retains shared snapshots with a bounded kernel cache. Filesystem features,
-persistence rules, supported operations and current limits are in [fsd/README](user/fsd/README.md).
+to fsd's bootstrap to enable supported journaled ext4 writes, which survive power loss, with shared file mappings.
+Writable reads use bounded range requests; read-only model/library access retains shared snapshots with a bounded
+kernel cache. Filesystem features, persistence rules, supported operations and current limits are in
+[fsd/README](user/fsd/README.md).
 
 ```
 channel disk
@@ -243,6 +249,28 @@ mount root /disk
 native usbd @disk=block
 native fsd @disk=block @root=service
 ```
+
+The root can be on the disk too:
+
+```
+channel disk
+channel rootup
+native usbd @disk=block
+native fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=$boot-epoch
+root rootfs rootup 30000
+start /bin/busybox sh /etc/rc
+```
+
+`root NAME READY [MS]` moves `/` to the filesystem server once it reports on channel READY. The kernel keeps `/dev`,
+`/proc`, `/sys`, `/tmp` and `/run`, whatever the disk has under those names; everything else, including what
+`rootfs.tar` provided, comes from the disk. If the server doesn't report within MS (30 s by default), the boot stays
+on `rootfs.tar`, without which only the kernel's directories exist, and checks are marked failed. Only what reaches
+the disk has to be a boot module (init, pcid, usbd, fsd), since a program name starting with `/` is a file on the
+root. Without a `root` line nothing changes: QEMU tests and native-only images boot as they did.
+
+`linux/mkroot.py IMAGE MIB SOURCE...` makes a root image from directories and tar files, for example
+`linux/mkroot.py target/root.img 2048 target/linux/rootfs.tar`. It works on regular files only; its help says how to
+put the image on a partition from Linux. `%epoch=$boot-epoch` gives fsd the clock for file times, from the RTC.
 
 `linux/disk-test.sh` checks read-only access in QEMU; `linux/disk-write-test.sh` checks writes and persistence
 across two boots of the same disposable USB image. The earlier read-only implementation was measured on the

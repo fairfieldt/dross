@@ -10,6 +10,16 @@ use crate::sched::WaitCell;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+// Boot audits run before clients; no injection state exists in production.
+#[cfg(feature = "audit-test")]
+static FAIL_STEP: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(-1);
+fn prepare_step(step: isize) -> Result<(), Error> {
+    #[cfg(feature = "audit-test")]
+    if FAIL_STEP.load(Ordering::Relaxed) == step { return Err(Error::NoMemory); }
+    let _ = step;
+    Ok(())
+}
+
 pub struct Signals {
     inner: Mutex<SignalState>,
 }
@@ -150,8 +160,11 @@ impl EventQueue {
         handles.retain(|w| w.strong_count() != 0);
         if life.closed.load(Ordering::Acquire) { return Err(Error::PeerClosed); }
         if signals.observers.len() >= EVENT_LIMIT || handles.len() >= EVENT_LIMIT { return Err(Error::NoResources); }
+        prepare_step(0)?;
         signals.observers.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        prepare_step(1)?;
         handles.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        prepare_step(2)?;
         let sub = self.inner.with(|q| {
             let slot = q.slots.iter_mut().find(|s| s.is_none()).ok_or(Error::NoResources)?;
             let id = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).map_err(|_| Error::NoResources)?;
@@ -179,6 +192,7 @@ impl EventQueue {
             if state.active { return Err(Error::Busy); }
             signals.observers.retain(|w| w.strong_count() != 0);
             if signals.observers.len() >= EVENT_LIMIT { return Err(Error::NoResources); }
+            prepare_step(3)?;
             signals.observers.try_reserve(1).map_err(|_| Error::NoMemory)?;
             state.active = true;
         }
@@ -205,6 +219,30 @@ impl EventQueue {
 #[cfg(feature = "audit-test")]
 pub fn audit_lifetimes() {
     use dross_abi::event::PENDING;
+    for step in 0..3 {
+        let source = Signals::new(0);
+        let owner = HandleLease::new();
+        let queue = Arc::new(EventQueue::new(1).unwrap());
+        FAIL_STEP.store(step, Ordering::Relaxed);
+        assert_eq!(queue.subscribe(source.clone(), owner.identity.clone(), PENDING, 9), Err(Error::NoMemory));
+        FAIL_STEP.store(-1, Ordering::Relaxed);
+        assert!(source.inner.lock().observers.is_empty());
+        assert!(owner.identity.observers.lock().is_empty());
+        assert!(queue.inner.with(|q| q.ready.is_empty() && q.slots.iter().all(Option::is_none)));
+        let id = queue.subscribe(source.clone(), owner.identity.clone(), PENDING, 9).unwrap();
+        source.set(PENDING, PENDING);
+        queue.wait(0, |e| { assert_eq!(e.subscription, id); Ok(()) }).unwrap();
+        FAIL_STEP.store(3, Ordering::Relaxed);
+        assert_eq!(queue.rearm(id), Err(Error::NoMemory));
+        FAIL_STEP.store(-1, Ordering::Relaxed);
+        assert!(queue.inner.with(|q| q.ready.is_empty()));
+        assert!(source.inner.lock().observers.is_empty());
+        queue.rearm(id).unwrap();
+        queue.wait(0, |e| { assert_eq!(e.subscription, id); Ok(()) }).unwrap();
+        queue.cancel(id).unwrap();
+        assert!(queue.inner.with(|q| q.ready.is_empty() && q.slots.iter().all(Option::is_none)));
+    }
+    crate::println!("recovery: event subscribe preparation and rearm failures retry without publication");
     let source = Signals::new(0);
     let queue = Arc::new(EventQueue::new(1).unwrap());
     let owner = HandleLease::new();

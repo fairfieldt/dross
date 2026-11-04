@@ -10,17 +10,19 @@ pub mod clean;
 pub mod corpus;
 mod editor;
 mod raster;
+mod rich;
 mod truncate;
 
 use alloc::{string::String, vec::Vec};
 use parley::{
-    Alignment, AlignmentOptions, BaseDirection, FontContext, FontFamily, GenericFamily, Layout,
-    LayoutContext, PositionedLayoutItem, StyleProperty,
+    Alignment, AlignmentOptions, BaseDirection, FontContext, FontFamily, GenericFamily, GlyphRun,
+    Layout, LayoutContext, PositionedLayoutItem, StyleProperty, style::Brush,
     fontique::{Blob, Collection, CollectionOptions, Language, Script, SourceCache},
 };
 
 pub use cache::CacheStats;
 pub use editor::{Bounds, EditOp, Editor};
+pub use rich::{Mark, RichLayout, Span};
 pub use truncate::Truncate;
 
 use cache::{GlyphCache, GlyphKey};
@@ -33,6 +35,8 @@ const SANS: &str = "Noto Sans";
 const MONO: &str = "Noto Sans Mono";
 const CJK_JP: &str = "Noto Sans CJK JP";
 const CJK_SC: &str = "Noto Sans CJK SC";
+const EMOJI: &str = "Noto Emoji";
+const SYMBOLS: &str = "Noto Sans Symbols 2";
 
 /// Which family serves a script, and for which language. Families nobody registered
 /// are skipped, so a script without a font displays `.notdef` boxes with correct layout.
@@ -53,6 +57,14 @@ const FALLBACKS: &[(&[u8; 4], Option<&str>, &[&str])] = &[
 pub struct FontId {
     blob: u64,
     index: u32,
+}
+impl FontId {
+    pub(crate) fn of(font: &parley::FontData) -> Self {
+        Self {
+            blob: font.data.id(),
+            index: font.index,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,7 +171,7 @@ impl TextLayout {
                 };
                 let run = glyphs.run();
                 runs.push(RunInfo {
-                    font: font_id(run.font()),
+                    font: FontId::of(run.font()),
                     rtl: run.is_rtl(),
                     glyphs: glyphs.glyphs().count(),
                     missing: glyphs.glyphs().filter(|g| g.id == 0).count(),
@@ -181,18 +193,13 @@ fn alignment(align: Align) -> Alignment {
         Align::End => Alignment::End,
     }
 }
-fn font_id(font: &parley::FontData) -> FontId {
-    FontId {
-        blob: font.data.id(),
-        index: font.index,
-    }
-}
 
 /// Fonts, scratch space and the glyph cache for one thread. All text in a program goes
 /// through one of these.
 pub struct TextSystem {
     fonts: FontContext,
     layouts: LayoutContext<()>,
+    rich: LayoutContext<rich::Ink>,
     raster: Rasterizer,
     cache: GlyphCache,
     families: Vec<String>,
@@ -209,6 +216,7 @@ impl TextSystem {
                 source_cache: SourceCache::default(),
             },
             layouts: LayoutContext::new(),
+            rich: LayoutContext::new(),
             raster: Rasterizer::default(),
             cache: GlyphCache::new(cache_bytes),
             families: Vec::new(),
@@ -237,11 +245,16 @@ impl TextSystem {
 
     fn configure_fallback(&mut self) {
         let collection = &mut self.fonts.collection;
-        if let Some(sans) = collection.family_id(SANS) {
-            collection.set_generic_families(GenericFamily::SansSerif, core::iter::once(sans));
+        // These aren't one script, so they can't go in the list below: each text face borrows the
+        // other's symbols, as Noto Sans has no arrows or box drawing, then emoji, then the rest,
+        // such as the check mark and the keys of a Mac keyboard.
+        let (sans, mono) = (collection.family_id(SANS), collection.family_id(MONO));
+        let (emoji, symbols) = (collection.family_id(EMOJI), collection.family_id(SYMBOLS));
+        if sans.is_some() {
+            collection.set_generic_families(GenericFamily::SansSerif, [sans, mono, emoji, symbols].into_iter().flatten());
         }
-        if let Some(mono) = collection.family_id(MONO) {
-            collection.set_generic_families(GenericFamily::Monospace, core::iter::once(mono));
+        if mono.is_some() {
+            collection.set_generic_families(GenericFamily::Monospace, [mono, sans, emoji, symbols].into_iter().flatten());
         }
         for (script, language, families) in FALLBACKS {
             let ids: Vec<_> = families
@@ -306,38 +319,48 @@ impl TextSystem {
                 let PositionedLayoutItem::GlyphRun(glyphs) = item else {
                     continue;
                 };
-                let run = glyphs.run();
-                let font = run.font();
-                let id = font_id(font);
-                let size = run.font_size();
-                for glyph in glyphs.positioned_glyphs() {
-                    let (px, sub) = raster::quantize_x(glyph.x);
-                    let py = raster::round(glyph.y);
-                    let key = GlyphKey {
-                        font: id,
-                        glyph: glyph.id,
-                        size: (size * 64.0) as u32,
-                        subpixel: sub,
-                    };
-                    let raster = &mut self.raster;
-                    let Some(mask) = self
-                        .cache
-                        .get_or_insert(key, || raster.render(font, glyph.id, size, sub))
-                    else {
-                        continue;
-                    };
-                    if mask.width == 0 || mask.height == 0 {
-                        continue;
-                    }
-                    draw(GlyphMask {
-                        x: x.saturating_add(px).saturating_add(mask.left),
-                        y: y.saturating_add(py).saturating_add(mask.top),
-                        width: mask.width,
-                        height: mask.height,
-                        coverage: &mask.coverage,
-                    });
-                }
+                self.paint_run(&glyphs, x, y, &mut draw);
             }
+        }
+    }
+
+    pub(crate) fn paint_run<B: Brush>(
+        &mut self,
+        glyphs: &GlyphRun<'_, B>,
+        x: i32,
+        y: i32,
+        mut draw: impl FnMut(GlyphMask),
+    ) {
+        let run = glyphs.run();
+        let font = run.font();
+        let id = FontId::of(font);
+        let size = run.font_size();
+        for glyph in glyphs.positioned_glyphs() {
+            let (px, sub) = raster::quantize_x(glyph.x);
+            let py = raster::round(glyph.y);
+            let key = GlyphKey {
+                font: id,
+                glyph: glyph.id,
+                size: (size * 64.0) as u32,
+                subpixel: sub,
+            };
+            let raster = &mut self.raster;
+            let Some(mask) = self
+                .cache
+                .get_or_insert(key, || raster.render(font, glyph.id, size, sub))
+            else {
+                continue;
+            };
+            if mask.width == 0 || mask.height == 0 {
+                continue;
+            }
+            draw(GlyphMask {
+                x: x.saturating_add(px).saturating_add(mask.left),
+                y: y.saturating_add(py).saturating_add(mask.top),
+                width: mask.width,
+                height: mask.height,
+                coverage: &mask.coverage,
+            });
         }
     }
 

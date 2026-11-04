@@ -162,9 +162,15 @@ pub fn resume_framebuffer() {
 static EMERGENCY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn emergency(args: fmt::Arguments) {
-    EMERGENCY.store(true, core::sync::atomic::Ordering::Relaxed);
+    let first = !EMERGENCY.swap(true, core::sync::atomic::Ordering::Relaxed);
     match SERIAL.try_lock() {
-        Some(mut s) => line(&mut s, args),
+        Some(mut s) => {
+            // A program's pixels aren't in the console's copy of the text, so it wouldn't erase them.
+            if first && crate::fbcon::claimed() {
+                if let Some(fb) = &mut s.fb { fb.clear(); }
+            }
+            line(&mut s, args)
+        }
         None => line(&mut Serial { fb: None }, args),
     }
 }

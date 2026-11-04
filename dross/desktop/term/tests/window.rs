@@ -258,3 +258,88 @@ fn random_bytes_never_panic_and_never_leave_stale_pixels() {
     }
     let _ = ui.backend().now();
 }
+
+fn resize(ui: &mut Ui<Headless>, width: u32, height: u32) {
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::Resize { width, height });
+}
+
+#[test]
+fn a_resize_tells_the_showing_shell_and_a_hidden_tab_waits_until_it_shows() {
+    let (mut ui, mut tabs) = opened();
+    settle(&mut ui, &mut tabs);
+    tabs.add_tab(&mut ui);
+    settle(&mut ui, &mut tabs);
+    tabs.take_requests();
+    let second = tabs.grid_of(&ui, 2).unwrap();
+
+    resize(&mut ui, 800, 500);
+    settle(&mut ui, &mut tabs);
+    let requests = tabs.take_requests();
+    let [Request::Resize(2, cols, rows)] = requests.as_slice() else {
+        panic!("{requests:?}")
+    };
+    assert!((*cols, *rows) > second, "{second:?} to {cols} x {rows}");
+    assert_eq!(tabs.grid_of(&ui, 2), Some((*cols, *rows)));
+    // The hidden first tab keeps its old grid...
+    assert_eq!(tabs.grid_of(&ui, 1), Some(second));
+
+    // ...until it's chosen.
+    ui.input(Input::Key {
+        key: Key::PageUp,
+        mods: Mods(Mods::CTRL),
+    });
+    settle(&mut ui, &mut tabs);
+    assert!(
+        tabs.take_requests()
+            .iter()
+            .any(|r| matches!(r, Request::Resize(1, c, _) if c == cols))
+    );
+}
+
+#[test]
+fn a_shell_hears_nothing_when_the_size_stays_the_same() {
+    let (mut ui, mut tabs) = opened();
+    settle(&mut ui, &mut tabs);
+    tabs.take_requests();
+    resize(&mut ui, 640, 400);
+    settle(&mut ui, &mut tabs);
+    assert!(tabs.take_requests().is_empty());
+}
+
+#[test]
+fn paste_and_the_wheel_reach_the_terminal() {
+    let options = UiOptions {
+        width: 640,
+        height: 400,
+        scale: 1,
+        text: text(),
+        intl: Intl::new(&["en"]),
+    };
+    let mut backend = Headless::default();
+    backend.system_clipboard = Some(String::from("ls -l"));
+    let mut ui = Ui::open(backend, options).unwrap();
+    let mut tabs = Tabs::build(&mut ui);
+    ui.frame().unwrap();
+    settle(&mut ui, &mut tabs);
+    tabs.take_requests();
+    press(&mut ui, Key::Character('v'), Mods::SUPER);
+    settle(&mut ui, &mut tabs);
+    settle(&mut ui, &mut tabs);
+    assert_eq!(tabs.take_requests(), [Request::Write(1, b"ls -l".to_vec())]);
+
+    let lines: Vec<u8> = (0..200).flat_map(|n| format!("line {n}\r\n").into_bytes()).collect();
+    tabs.output(&mut ui, 1, &lines);
+    ui.frame().unwrap();
+    let bottom = ui.canvas().pixels().to_vec();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::Terminal && i.rect.w != 0).unwrap().rect;
+    ui.input(Input::Wheel { x: rect.x + 5, y: rect.y + 5, delta: 2 });
+    ui.frame().unwrap();
+    assert_ne!(ui.canvas().pixels(), bottom.as_slice(), "the history shows");
+    ui.input(Input::Wheel { x: rect.x + 5, y: rect.y + 5, delta: -2 });
+    ui.frame().unwrap();
+    assert_eq!(ui.canvas().pixels(), bottom.as_slice(), "back at the end");
+    settle(&mut ui, &mut tabs);
+    assert!(tabs.take_requests().is_empty());
+}

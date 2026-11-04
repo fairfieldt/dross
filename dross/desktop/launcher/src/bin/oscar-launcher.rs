@@ -62,7 +62,7 @@ const ENTRIES: &[Entry] = &[
         command: "webb3",
         module: "module/oscar-webb3",
         name: m::webb3,
-        size: (900, 640),
+        size: (800, 640),
     },
 ];
 

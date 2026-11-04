@@ -1,0 +1,230 @@
+/* Shared file mappings on a writable mount, with two processes, and how a large mapping behaves.
+ *   usage: maptest DIR               coherence, msync, growth, truncation, last unmap
+ *          maptest DIR verify        what the first run left, after a reboot
+ *          maptest FILE large        maps a large file while another process times lookups beside it */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static int failures;
+#define CHECK(c) do { if (c) printf("maptest: ok   %s\n", #c); else { printf("maptest: FAIL %s (line %d)\n", #c, __LINE__); failures++; } fflush(stdout); } while (0)
+static void wait_for(volatile char *at, char want) { for (int i = 0; i < 20000 && *at != want; i++) usleep(1000); }
+static void coherence(const char *dir) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/shared", dir);
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    CHECK(fd >= 0);
+    CHECK(posix_fallocate(fd, 0, 1 << 20) == 0);
+    struct stat st;
+    CHECK(fstat(fd, &st) == 0 && st.st_size == 1 << 20);
+    char *a = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(a != MAP_FAILED);
+    /* The mapping stays after its descriptor closes, as Mesa's index does. */
+    close(fd);
+    pid_t child = fork();
+    if (child == 0) {
+        /* A second process, with its own open and mapping of the same file. */
+        int own = open(path, O_RDWR);
+        char *b = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, own, 0);
+        if (b == MAP_FAILED) _exit(10);
+        for (int i = 0; i < 20000 && b[0] != 'P'; i++) usleep(1000);
+        if (b[0] != 'P') _exit(11);
+        b[1] = 'C';
+        char byte = 0;
+        if (pwrite(own, "W", 1, 2) != 1) _exit(12);
+        for (int i = 0; i < 20000 && b[3] != 'R'; i++) usleep(1000);
+        if (b[3] != 'R') _exit(13);
+        if (pread(own, &byte, 1, 4) != 1 || byte != 'S') _exit(14);
+        if (msync(b, 1 << 20, MS_SYNC)) _exit(15);
+        _exit(0);
+    }
+    a[0] = 'P';
+    wait_for(a + 1, 'C');
+    CHECK(a[1] == 'C');
+    wait_for(a + 2, 'W');
+    CHECK(a[2] == 'W');
+    a[4] = 'S';
+    a[3] = 'R';
+    int status = -1;
+    waitpid(child, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* read() sees a store at once; a store past a chunk stays too. */
+    int rd = open(path, O_RDONLY);
+    char got[5] = {0};
+    CHECK(pread(rd, got, 5, 0) == 5 && !memcmp(got, "PCWRS", 5));
+    a[(1 << 20) - 1] = 'E';
+    CHECK(msync(a, 1 << 20, MS_SYNC) == 0);
+    char end = 0;
+    CHECK(pread(rd, &end, 1, (1 << 20) - 1) == 1 && end == 'E');
+    CHECK(msync(a, 4096, MS_ASYNC) == 0);
+    /* Growth: an old mapping and a new, larger one are the same memory. */
+    int rw = open(path, O_RDWR);
+    CHECK(ftruncate(rw, 3 << 20) == 0);
+    char *big = mmap(0, 3 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+    CHECK(big != MAP_FAILED);
+    a[7] = 'A';
+    CHECK(big[7] == 'A');
+    big[8] = 'B';
+    CHECK(a[8] == 'B');
+    big[(2 << 20) + 5] = 'G';
+    CHECK(pread(rd, &end, 1, (2 << 20) + 5) == 1 && end == 'G');
+    CHECK(pwrite(rw, "H", 1, (2 << 20) + 6) == 1 && big[(2 << 20) + 6] == 'H');
+    /* A write past the end of the file, and truncation. */
+    CHECK(ftruncate(rw, 1 << 20) == 0);
+    CHECK(big[(1 << 20) + 1] == 0);
+    CHECK(pread(rd, &end, 1, (2 << 20) + 5) == 0);
+    munmap(big, 3 << 20);
+    /* A private mapping: its stores stay its own. */
+    char *private_ = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, rw, 0);
+    CHECK(private_ != MAP_FAILED);
+    private_[20] = 'Z';
+    CHECK(pread(rd, &end, 1, 20) == 1 && end != 'Z');
+    munmap(private_, 4096);
+    /* A read-only descriptor can't map for writing, nor a read-only mapping become writable. */
+    CHECK(mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, rd, 0) == MAP_FAILED);
+    char *ro = mmap(0, 4096, PROT_READ, MAP_PRIVATE, rd, 0);
+    CHECK(ro != MAP_FAILED && mprotect(ro, 4096, PROT_READ | PROT_WRITE) != 0);
+    munmap(ro, 4096);
+    /* Unlinked while mapped: still there until the last unmap. */
+    snprintf(path, sizeof path, "%s/gone", dir);
+    int g = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    CHECK(ftruncate(g, 8192) == 0);
+    char *gone = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, g, 0);
+    CHECK(gone != MAP_FAILED && unlink(path) == 0);
+    gone[0] = 'U';
+    CHECK(pread(g, &end, 1, 0) == 1 && end == 'U');
+    close(g);
+    munmap(gone, 8192);
+    /* What the last unmap writes back, with no msync, survives: see verify. */
+    a[100] = 'M';
+    a[1 << 18] = 'N';
+    munmap(a, 1 << 20);
+    close(rw);
+    close(rd);
+    snprintf(path, sizeof path, "%s/shared", dir);
+    rd = open(path, O_RDONLY);
+    CHECK(pread(rd, &end, 1, 100) == 1 && end == 'M');
+    /* A replaced file is a different file. */
+    char other[256];
+    snprintf(other, sizeof other, "%s/other", dir);
+    int o = open(other, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    CHECK(pwrite(o, "new", 3, 0) == 3);
+    close(o);
+    char *old = mmap(0, 4096, PROT_READ, MAP_SHARED, rd, 0);
+    CHECK(old != MAP_FAILED && old[0] == 'P');
+    CHECK(rename(other, path) == 0);
+    int fresh = open(path, O_RDONLY);
+    char *replaced = mmap(0, 4096, PROT_READ, MAP_SHARED, fresh, 0);
+    CHECK(replaced != MAP_FAILED && !memcmp(replaced, "new", 3));
+    CHECK(old[0] == 'P');
+    /* The last unmap writes back, with no msync: sync afterwards, and verify reads it after a reboot. */
+    snprintf(path, sizeof path, "%s/kept", dir);
+    int k = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    CHECK(ftruncate(k, 300000) == 0);
+    char *kept = mmap(0, 300000, PROT_READ | PROT_WRITE, MAP_SHARED, k, 0);
+    CHECK(kept != MAP_FAILED);
+    close(k);
+    memcpy(kept + 5, "first", 5);
+    memcpy(kept + 200000, "second", 6);
+    munmap(kept, 300000);
+    for (int i = 0; i < 100; i++) usleep(1000);
+    sync();
+}
+static void large(const char *path) {
+    struct stat st;
+    if (stat(path, &st)) { perror(path); exit(1); }
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s", path);
+    *strrchr(dir, '/') = 0;
+    int pipefd[2];
+    if (pipe(pipefd)) exit(1);
+    pid_t prober = fork();
+    if (prober == 0) {
+        /* Beside the mapping: lookups in the same mount, and listing its directory. */
+        close(pipefd[1]);
+        double worst = 0, sum = 0;
+        long count = 0;
+        fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+        char c;
+        while (read(pipefd[0], &c, 1) != 0) {
+            double t0 = now();
+            struct stat s;
+            stat(dir, &s);
+            DIR *d = opendir(dir);
+            if (d) { while (readdir(d)) {} closedir(d); }
+            double t = now() - t0;
+            if (t > worst) worst = t;
+            sum += t;
+            count++;
+            usleep(2000);
+        }
+        printf("maptest: beside it, %ld stat+readdir: worst %.1f ms, mean %.2f ms\n", count, worst * 1000, sum / count * 1000);
+        fflush(stdout);
+        _exit(0);
+    }
+    close(pipefd[0]);
+    int fd = open(path, O_RDONLY);
+    double t0 = now();
+    void *a = mmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    double t1 = now();
+    if (a == MAP_FAILED) { perror("mmap"); exit(1); }
+    printf("maptest: first mmap of %lld MiB: %.2f s, %.0f MiB/s\n", (long long)st.st_size >> 20, t1 - t0, (st.st_size >> 20) / (t1 - t0));
+    uint64_t sum = 0;
+    for (off_t i = 0; i < st.st_size; i += 4096) sum += ((unsigned char *)a)[i];
+    printf("maptest: touching every page %.2f s, sum %llu\n", now() - t1, (unsigned long long)sum);
+    double t2 = now();
+    void *b = mmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    printf("maptest: second mmap, with the first alive: %.1f ms, same memory: %s\n", (now() - t2) * 1000, b != MAP_FAILED && !memcmp(a, b, 4096) ? "yes" : "NO");
+    close(pipefd[1]);
+    int status;
+    waitpid(prober, &status, 0);
+    /* If the mount can write, the mapping follows the file. */
+    int w = open(path, O_WRONLY);
+    if (w >= 0) {
+        unsigned char old = ((unsigned char *)b)[1 << 20];
+        unsigned char next = old + 1;
+        if (pwrite(w, &next, 1, 1 << 20) == 1) {
+            printf("maptest: after a write: %s\n", ((unsigned char *)b)[1 << 20] == next ? "the mapping shows it" : "STALE MAPPING");
+            if (((unsigned char *)b)[1 << 20] != next) failures++;
+            if (pwrite(w, &old, 1, 1 << 20) != 1) failures++;
+        }
+        close(w);
+    }
+    munmap(a, st.st_size);
+    munmap(b, st.st_size);
+    double t3 = now();
+    void *c = mmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    printf("maptest: mmap after all were unmapped: %.2f s\n", now() - t3);
+    munmap(c, st.st_size);
+}
+static void verify(const char *dir) {
+    char path[256];
+    snprintf(path, sizeof path, "%s/shared", dir);
+    /* `shared` was replaced at the end of the first run: the replacement must be there. */
+    int fd = open(path, O_RDONLY);
+    char got[3] = {0};
+    CHECK(fd >= 0 && pread(fd, got, 3, 0) == 3 && !memcmp(got, "new", 3));
+    snprintf(path, sizeof path, "%s/kept", dir);
+    fd = open(path, O_RDONLY);
+    char word[6] = {0};
+    CHECK(fd >= 0 && pread(fd, word, 5, 5) == 5 && !memcmp(word, "first", 5));
+    CHECK(pread(fd, word, 6, 200000) == 6 && !memcmp(word, "second", 6));
+}
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    setvbuf(stdout, 0, _IOLBF, 0);
+    if (argc > 2 && !strcmp(argv[2], "large")) large(argv[1]);
+    else if (argc > 2 && !strcmp(argv[2], "verify")) verify(argv[1]);
+    else coherence(argv[1]);
+    printf("maptest: %s\n", failures ? "FAILED" : "ok");
+    return failures ? 1 : 0;
+}

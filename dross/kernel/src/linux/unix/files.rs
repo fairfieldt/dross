@@ -32,6 +32,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if let Some(fd) = path.strip_prefix("/proc/self/fd/").and_then(|s| s.parse::<i32>().ok()) {
         return linux(p).files.get(fd).map_err(|_| ENOENT);
     }
+    if matches!(path.as_str(), "/proc/mounts" | "/proc/self/mounts") {
+        return Ok(File::new(Kind::Node(vfs::text_file(vfs::mounts_text())), flags & !0x80000));
+    }
     if matches!(
         path.as_str(),
         "/dev/null" | "/dev/zero" | "/dev/random" | "/dev/urandom" | "/dev/kmsg" | "/dev/console"
@@ -208,23 +211,138 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
     write_user(p, ptr, &bytes)?;
     Ok(bytes.len() as u64)
 }
+/// `flock` holders by file: an exclusive holder, or the open files sharing it.
+#[derive(Default)]
+struct FileLock {
+    exclusive: Option<usize>,
+    shared: Vec<usize>,
+}
+static FLOCKS: Mutex<alloc::collections::BTreeMap<(usize, u64), FileLock>> =
+    Mutex::new(alloc::collections::BTreeMap::new());
+
+/// Ends what this open file holds. Also on its last close.
+pub fn flock_release(key: (usize, u64), owner: usize) {
+    let mut locks = FLOCKS.lock();
+    if let Some(lock) = locks.get_mut(&key) {
+        if lock.exclusive == Some(owner) {
+            lock.exclusive = None;
+        }
+        lock.shared.retain(|o| *o != owner);
+        if lock.exclusive.is_none() && lock.shared.is_empty() {
+            locks.remove(&key);
+        }
+    }
+}
+
+/// `flock(2)`: advisory locks that belong to an open file, shared with its `dup`s and across `fork`.
+fn flock(p: &Arc<Process>, fd: i32, operation: u64) -> R {
+    const SHARED: u64 = 1;
+    const EXCLUSIVE: u64 = 2;
+    const NONBLOCK: u64 = 4;
+    const UNLOCK: u64 = 8;
+    let file = linux(p).files.get(fd)?;
+    let operation_only = operation & !NONBLOCK;
+    if !matches!(operation_only, SHARED | EXCLUSIVE | UNLOCK) {
+        return Err(EINVAL);
+    }
+    // Only named files can be reached through another open file, so nothing else can contend.
+    let super::super::fs::Kind::Node(node) = &file.kind else {
+        return Ok(0);
+    };
+    let (key, owner) = (node.lock_key(), Arc::as_ptr(&file) as usize);
+    // Changing a lock gives up the old one first, as on Linux.
+    if let Some(old) = file.flocked.lock().take() {
+        flock_release(old, owner);
+    }
+    if operation_only == UNLOCK {
+        return Ok(0);
+    }
+    loop {
+        {
+            let mut locks = FLOCKS.lock();
+            let lock = locks.entry(key).or_default();
+            let free = lock.exclusive.is_none()
+                && (operation_only == SHARED || lock.shared.is_empty());
+            if free {
+                if operation_only == SHARED {
+                    lock.shared.push(owner);
+                } else {
+                    lock.exclusive = Some(owner);
+                }
+                *file.flocked.lock() = Some(key);
+                return Ok(0);
+            }
+        }
+        if operation & NONBLOCK != 0 {
+            return Err(EAGAIN);
+        }
+        if interrupted(p) {
+            return Err(EINTR);
+        }
+        sched::sleep_ns(1_000_000).map_err(|_| EINTR)?;
+    }
+}
+
+/// `msync(2)`: with MS_SYNC, what the range maps is on the disk when this returns. Otherwise the server writes it back
+/// within seconds, and read(2) sees it already.
+fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R {
+    const MS_ASYNC: u64 = 1;
+    const MS_INVALIDATE: u64 = 2;
+    const MS_SYNC: u64 = 4;
+    if addr % 4096 != 0 || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 || flags & MS_ASYNC != 0 && flags & MS_SYNC != 0 { return Err(EINVAL); }
+    let end = addr.checked_add(len).and_then(|e| e.checked_add(4095)).ok_or(ENOMEM)? & !4095;
+    let mut at = addr;
+    let mut last: Option<Arc<crate::memory::Memory>> = None;
+    while at < end {
+        let (memory, _, _, rest) = p.aspace.lookup_mapping(at).ok_or(ENOMEM)?;
+        at = at.saturating_add(rest.max(4096));
+        if flags & MS_SYNC == 0 || last.as_ref().is_some_and(|m| Arc::ptr_eq(m, &memory)) { continue; }
+        if let Some(file) = memory.file() { file.sync()?; }
+        last = Some(memory);
+    }
+    Ok(0)
+}
+/// `fallocate(2)`: extending a mounted file. Nothing else is promised: blocks come as they are written.
+fn fallocate(p: &Arc<Process>, fd: i32, mode: u64, off: u64, len: u64) -> R {
+    const KEEP_SIZE: u64 = 1;
+    let file = linux(p).files.get(fd)?;
+    let Some(opened) = file.mounted() else { return fs::syscall(p, 285, [fd as u64, mode, off, len, 0, 0]) };
+    if mode & !KEEP_SIZE != 0 { return Err(95); }
+    if file.flags.load(Ordering::Relaxed) & 3 == 0 { return Err(EBADF); }
+    let end = off.checked_add(len).ok_or(27)?;
+    if mode & KEEP_SIZE == 0 && end > opened.info()?.size { opened.truncate(end)?; file.refresh()?; }
+    Ok(0)
+}
+
 pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
-    if !matches!(n, 2 | 4 | 6 | 21 | 74 | 75 | 86 | 265 | 162 | 306 | 76..=95 | 257 | 258 | 260..=269 | 235 | 280 | 316 | 332 | 439 | 217 | 102 | 104..=108 | 113..=120 | 122 | 123)
+    if n == 26 { return Some(msync(p, a[0], a[1], a[2])); }
+    if n == 285 { return Some(fallocate(p, a[0] as i32, a[1], a[2], a[3])); }
+    // A flock can wait a long time, and mustn't hold up every lookup while it does.
+    if n == 73 {
+        return Some(flock(p, a[0] as i32, a[1]));
+    }
+    if !matches!(n, 2 | 4 | 6 | 21 | 74 | 75 | 86 | 265 | 162 | 306 | 137 | 138 | 76..=95 | 257 | 258 | 260..=269 | 235 | 280 | 316 | 332 | 439 | 217 | 102 | 104..=108 | 113..=120 | 122 | 123)
     {
         return None;
+    }
+    // A memfd has no path, and growing one zeroes its new memory: every lookup would wait for that behind the guard.
+    if n == 77 && linux(p).files.get(a[0] as i32).is_ok_and(|f| matches!(f.kind, Kind::Memfd(_))) { return Some(fs::syscall(p, n, a)); }
+    // Waiting for the disk mustn't hold up every lookup either.
+    match n {
+        74 | 75 | 306 => return Some(linux(p).files.get(a[0] as i32).and_then(|f| f.sync()).map(|_| 0)),
+        162 => return Some(vfs::sync_mounts().map(|_| 0)),
+        _ => {}
     }
     Some(match vfs::namespace_guard(){Ok(_guard)=>inner(p,n,a),Err(e)=>Err(e)})
 }
 fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     let files = &linux(p).files;
     match n {
-        74 | 75 | 306 => files.get(a[0]as i32)?.sync().map(|_|0),
         86 | 265 => {
             if n==265 && a[4]&!0x400!=0{return Err(EINVAL)}
             let(old,new)=if n==86{(absolute(p,&read_cstr(p,a[0],4096)?),absolute(p,&read_cstr(p,a[1],4096)?))}else{(at(p,a[0]as i32,a[1])?,at(p,a[2]as i32,a[3])?)};
             vfs::link(p,&old,&new,n==265 && a[4]&0x400!=0)
         }
-        162 => vfs::sync_mounts().map(|_| 0),
         2 | 85 | 257 => {
             let (path, flags, mode) = if n == 257 {
                 (at(p, a[0] as i32, a[1])?, a[2] as u32, a[3] as u32)
@@ -412,6 +530,10 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 a[if n == 260 { 2 } else { 1 }] as u32,
                 a[if n == 260 { 3 } else { 2 }] as u32,
             )
+        }
+        137 | 138 => {
+            let node = if n == 137 { vfs::lookup_as(p, &absolute(p, &read_cstr(p, a[0], 4096)?), true)?.1 } else { node_of(p, a[0] as i32)? };
+            write_user(p, a[1], &vfs::statfs(&node)?).map(|_| 0)
         }
         95 => Ok(state(p).mask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as u64),
         76 | 77 => {

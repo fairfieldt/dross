@@ -133,6 +133,7 @@ extern "C" fn syscall_dispatch(f: &mut Frame) {
     crate::linux::unix::user_return(f);
     crate::ipc::reap_deferred();
     crate::linux::reap_socket_cycles();
+    crate::mem::reap_stack_tables();
     crate::heap::reap_deferred();
     let me = sched::current();
     if me.killed() {
@@ -148,7 +149,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
     let outputs = match n {
         sys::CHANNEL_CREATE => 2,
         sys::CHANNEL_READ => (a[4] as usize).min(MSG_HANDLES),
-        sys::THREAD_START | sys::THREAD_CREATE | sys::TIMER_CREATE | sys::EVENT_QUEUE_CREATE
+        sys::UNIX_IMAGE | sys::THREAD_START | sys::THREAD_CREATE | sys::TIMER_CREATE | sys::EVENT_QUEUE_CREATE
         | sys::ACCOUNT_CREATE | sys::ACCOUNT_CHILD | sys::MEM_CREATE | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL | sys::VM_MEMORY | sys::SPAWN | sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN
         | sys::HANDLE_DUP | sys::NOTIFY_CREATE | sys::RESOURCE_SUB | sys::IRQ_MSI | sys::DMA_DOMAIN_CREATE => 1,
@@ -174,6 +175,15 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let path = copy_in(&p, a[2], a[3].min(4096))?;
             let path = core::str::from_utf8(&path).map_err(|_| Error::InvalidArgs)?;
             crate::linux::unix::vfs::mount(path, crate::linux::unix::mount::Mount::new(ch)).map(|_| 0).map_err(|_| Error::InvalidArgs)
+        }
+        #[cfg(feature = "unix")]
+        sys::UNIX_IMAGE => {
+            let resource = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
+            resource.check(Kind::System, 0, 1)?;
+            let path = copy_in(&p, a[1], a[2].min(4096))?;
+            let path = core::str::from_utf8(&path).map_err(|_| Error::InvalidArgs)?;
+            let image = crate::linux::unix::vfs::program(path).map_err(|_| Error::NotFound)?;
+            insert(&mut incoming, Object::Memory(image))
         }
         #[cfg(feature = "unix")]
         sys::RANDOM => {
@@ -255,7 +265,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::MEM_CREATE_IN => {
             let account = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Account, rights::WRITE)?;
             if a[2] & !(vm::CONTIGUOUS | vm::BELOW_4G) != 0 { return Err(Error::InvalidArgs); }
-            let m = Memory::anonymous_in(a[1], a[2] & vm::CONTIGUOUS != 0, a[2] & vm::BELOW_4G != 0, account)?;
+            let m = Memory::anonymous_preemptible(a[1], a[2] & vm::CONTIGUOUS != 0, a[2] & vm::BELOW_4G != 0, account)?;
             insert(&mut incoming, Object::Memory(Arc::new(m)))
         }
         sys::LOG => {
@@ -302,7 +312,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             drop(t); incoming.one(d)
         }
         sys::MEM_CREATE => {
-            let m = Memory::anonymous(a[0], a[1] & vm::CONTIGUOUS != 0, a[1] & vm::BELOW_4G != 0)?;
+            let m = Memory::anonymous_preemptible(a[0], a[1] & vm::CONTIGUOUS != 0, a[1] & vm::BELOW_4G != 0, p.account.clone())?;
             insert(&mut incoming, Object::Memory(Arc::new(m)))
         }
         sys::MEM_SIZE => {
@@ -385,6 +395,16 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let c = get_obj!(p.handles.lock(), a[0] as u32, Process, rights::WAIT)?;
             let code = c.exit.wait(sched::deadline_from_ns(a[1]), |c| *c).map_err(wait_err)?;
             Ok(code as u64)
+        }
+        sys::SYSTEM_MEMORY_INFO => {
+            let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
+            resource.check(Kind::System, 0, 1)?;
+            let (committed, used, pending) = crate::heap::stats();
+            let counters = [crate::mem::free_bytes(), committed, used, crate::mem::stack_table_bytes(), (pending || crate::mem::stack_reclaim_pending()) as u64];
+            let mut bytes = [0u8; 40];
+            for (dst, value) in bytes.chunks_exact_mut(8).zip(counters) { dst.copy_from_slice(&value.to_le_bytes()); }
+            copy_out(&p, a[1], &bytes)?;
+            Ok(0)
         }
         sys::CHANNEL_COLLECT => {
             let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::WRITE)?;

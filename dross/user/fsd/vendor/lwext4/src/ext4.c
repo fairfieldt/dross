@@ -307,6 +307,9 @@ static int ext4_link(struct ext4_mountpoint *mp, struct ext4_inode_ref *parent,
 	return r;
 }
 
+/* A wall clock is the port's: an inode changed, and its data too if `data`. */
+void ext4_port_changed(struct ext4_inode_ref *inode_ref, bool data);
+
 static int ext4_unlink(struct ext4_mountpoint *mp,
 		       struct ext4_inode_ref *parent,
 		       struct ext4_inode_ref *child, const char *name,
@@ -335,21 +338,8 @@ static int ext4_unlink(struct ext4_mountpoint *mp,
 		parent->dirty = true;
 	}
 
-	/*
-	 * TODO: Update timestamps of the parent
-	 * (when we have wall-clock time).
-	 *
-	 * ext4_inode_set_change_inode_time(parent->inode, (uint32_t) now);
-	 * ext4_inode_set_modification_time(parent->inode, (uint32_t) now);
-	 * parent->dirty = true;
-	 */
-
-	/*
-	 * TODO: Update timestamp for inode.
-	 *
-	 * ext4_inode_set_change_inode_time(child->inode,
-	 *     (uint32_t) now);
-	 */
+	ext4_port_changed(parent, true);
+	ext4_port_changed(child, false);
 	if (ext4_inode_get_links_cnt(child->inode)) {
 		ext4_fs_inode_links_count_dec(child);
 		child->dirty = true;
@@ -589,7 +579,7 @@ static int __ext4_recover(const char *mount_point)
 
 		/* Update superblock's stats */
 		for (bgid = 0;bgid < ext4_block_group_cnt(&mp->fs.sb);bgid++) {
-			r = ext4_fs_get_block_group_ref(&mp->fs, bgid, &bg_ref);
+			r = ext4_fs_read_block_group_ref(&mp->fs, bgid, &bg_ref);
 			if (r != EOK)
 				goto Finish;
 
@@ -631,11 +621,16 @@ Finish:
 	return r;
 }
 
+/* While set, library calls join one transaction, which the port ends. */
+static bool ext4_trans_held;
+
 __unused
 static int __ext4_trans_stop(struct ext4_mountpoint *mp)
 {
 	int r = EOK;
 
+	if (ext4_trans_held)
+		return EOK;
 	if (mp->fs.jbd_journal && mp->fs.curr_trans) {
 		struct jbd_journal *journal = mp->fs.jbd_journal;
 		struct jbd_trans *trans = mp->fs.curr_trans;
@@ -1787,6 +1782,27 @@ Finish:
 	return r;
 }
 
+/* A block for part of a write. A hole that becomes a block must still read as zeroes where the write doesn't reach, not
+ * as whatever the disk last held there. */
+static int ext4_partial_block(struct ext4_inode_ref *ref, uint32_t iblock,
+			      ext4_fsblk_t *fblock, uint32_t block_size)
+{
+	ext4_fsblk_t was = 0;
+	void *zero;
+	int r = ext4_fs_get_inode_dblk_idx(ref, iblock, &was, true);
+	if (r != EOK)
+		return r;
+	r = ext4_fs_init_inode_dblk_idx(ref, iblock, fblock);
+	if (r != EOK || was)
+		return r;
+	zero = ext4_calloc(1, block_size);
+	if (!zero)
+		return ENOMEM;
+	r = ext4_blocks_set_direct(ref->fs->bdev, zero, *fblock, 1);
+	ext4_free(zero);
+	return r;
+}
+
 int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 {
 	uint32_t unalg;
@@ -1846,7 +1862,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 		if (size > (block_size - unalg))
 			len = block_size - unalg;
 
-		r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
+		r = ext4_partial_block(&ref, iblk_idx, &fblk, block_size);
 		if (r != EOK)
 			goto Finish;
 
@@ -1936,7 +1952,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 	if (size) {
 		uint64_t off;
 		if (iblk_idx < ifile_blocks) {
-			r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
+			r = ext4_partial_block(&ref, iblk_idx, &fblk, block_size);
 			if (r != EOK)
 				goto Finish;
 		} else {
@@ -1963,6 +1979,9 @@ out_fsize:
 		ext4_inode_set_size(ref.inode, file->fsize);
 		ref.dirty = true;
 	}
+
+	if (wcnt && *wcnt)
+		ext4_port_changed(&ref, true);
 
 Finish:
 	r = ext4_fs_put_inode_ref(&ref);

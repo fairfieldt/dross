@@ -1,5 +1,5 @@
 //! What a control is, and what it may ask of the toolkit.
-use crate::{AnyId, Event, Key, Mods, PaintCx, Rect, Theme, tree::Tree};
+use crate::{AnyId, Event, Key, Mods, PaintCx, Rect, Theme, tree::Tree, widgets::Scroll};
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
 use oscar_intl::{Dir, Intl, Msg};
@@ -46,6 +46,12 @@ pub enum InputEvent<'a> {
     },
     /// Text from the keyboard.
     Text(&'a str),
+    /// What the user pasted, after this control's `Cx::request_paste`.
+    Paste(&'a str),
+    /// The wheel turned, `delta` notches away from the user if positive, over this control.
+    Wheel {
+        delta: i32,
+    },
     FocusIn,
     FocusOut,
 }
@@ -63,6 +69,7 @@ pub enum Role {
     TextField,
     ScrollArea,
     Image,
+    Document,
 }
 
 /// What a control reports about itself.
@@ -77,6 +84,16 @@ pub struct Semantics {
 pub enum Action {
     Activate,
     SetValue(String),
+    /// Chooses a row of a list.
+    Choose(usize),
+}
+
+/// A place in long content that stays the same place when the content rewraps or grows above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    pub section: u64,
+    pub block: u32,
+    pub byte: u32,
 }
 
 /// A control. Coordinates are logical; `measure` and `arrange` may recurse through `Cx`.
@@ -112,6 +129,14 @@ pub trait Widget: Any {
         }
     }
     fn action(&mut self, _cx: &mut Cx, _action: &Action) {}
+    /// The place at this height, for content a `Scroll` should hold still when it changes.
+    fn anchor_at(&self, _y: u32) -> Option<Anchor> {
+        None
+    }
+    /// The height of a place from [`Widget::anchor_at`], as things are now.
+    fn anchor_y(&self, _anchor: &Anchor) -> Option<u32> {
+        None
+    }
     /// Responds to Enter or Escape when nothing focused took it.
     fn default_role(&self) -> DefaultRole {
         DefaultRole::None
@@ -145,6 +170,13 @@ pub(crate) struct Shared {
     pub now: u64,
     pub language: String,
     pub clipboard: String,
+    /// Other programs can have what's copied, through the backend.
+    pub(crate) system_clipboard: bool,
+    /// Copied text the backend hasn't heard about.
+    pub(crate) copied: Option<String>,
+    /// The control waiting for what's copied, and whether the backend has been asked.
+    pub(crate) paste_for: Option<AnyId>,
+    pub(crate) paste_asked: bool,
     pub overlay: Option<u32>,
     pub open_overlay: Option<(alloc::boxed::Box<dyn Widget>, Rect)>,
     pub close_overlay: bool,
@@ -259,8 +291,82 @@ impl Cx<'_> {
     pub fn place_child(&mut self, child: u32, rect: Rect) {
         crate::ui::arrange_node(self.tree, self.shared, child, rect);
     }
+    pub(crate) fn child_anchor_at(&self, child: u32, y: u32) -> Option<Anchor> {
+        self.tree.nodes[child as usize].widget.as_ref()?.anchor_at(y)
+    }
+    pub(crate) fn child_anchor_y(&self, child: u32, anchor: &Anchor) -> Option<u32> {
+        self.tree.nodes[child as usize].widget.as_ref()?.anchor_y(anchor)
+    }
+    /// The nearest `Scroll` around this control.
+    fn scroll_ancestor(&self) -> Option<u32> {
+        let mut at = self.tree.nodes[self.node as usize].parent;
+        while let Some(index) = at {
+            let node = &self.tree.nodes[index as usize];
+            let widget = node.widget.as_deref()? as &dyn Any;
+            if widget.is::<Scroll>() {
+                return Some(index);
+            }
+            at = node.parent;
+        }
+        None
+    }
+    /// The part of this control the nearest `Scroll` shows, relative to this control's corner.
+    pub fn view_rect(&self) -> Option<Rect> {
+        let scroll = self.scroll_ancestor()?;
+        let (x, y) = self.tree.origin(self.node);
+        let (sx, sy) = self.tree.origin(scroll);
+        let rect = self.tree.nodes[scroll as usize].rect;
+        Some(Rect::new(sx - x, sy - y, rect.w, rect.h))
+    }
+    fn with_scroll(&mut self, change: impl FnOnce(&mut Scroll, &mut Cx)) {
+        let Some(index) = self.scroll_ancestor() else {
+            return;
+        };
+        let Some(mut widget) = self.tree.nodes[index as usize].widget.take() else {
+            return;
+        };
+        {
+            let mut cx = Cx {
+                tree: &mut *self.tree,
+                shared: &mut *self.shared,
+                node: index,
+            };
+            if let Some(scroll) = (&mut *widget as &mut dyn Any).downcast_mut::<Scroll>() {
+                change(scroll, &mut cx);
+            }
+        }
+        self.tree.nodes[index as usize].widget = Some(widget);
+    }
+    /// Moves the nearest `Scroll`'s view by this many logical pixels.
+    pub fn scroll_by(&mut self, delta: i32) {
+        self.with_scroll(|scroll, cx| {
+            let offset = (scroll.offset() as i64 + delta as i64).max(0) as u32;
+            scroll.scroll_to(cx, offset);
+        });
+    }
+    /// Moves the nearest `Scroll`'s view, if need be, so that this part of the control shows.
+    pub fn scroll_to_show(&mut self, rect: Rect) {
+        let Some(view) = self.view_rect() else {
+            return;
+        };
+        let delta = if rect.y < view.y {
+            rect.y - view.y
+        } else if rect.y + rect.h as i32 > view.y + view.h as i32 {
+            (rect.y + rect.h as i32 - view.y - view.h as i32).min(rect.y - view.y)
+        } else {
+            0
+        };
+        if delta != 0 {
+            self.scroll_by(delta);
+        }
+    }
     pub fn child_flex(&self, child: u32) -> u16 {
         self.tree.nodes[child as usize].params.flex
+    }
+    /// The least width and height this child was given with `Ui::set_min_size`.
+    pub fn child_min(&self, child: u32) -> (u32, u32) {
+        let params = &self.tree.nodes[child as usize].params;
+        (params.min_width, params.min_height)
     }
     pub fn child_baseline(&self, child: u32) -> Option<i32> {
         self.tree.nodes[child as usize]
@@ -338,8 +444,21 @@ impl Cx<'_> {
     pub fn clipboard(&self) -> &str {
         &self.shared.clipboard
     }
+    /// Asks for what's copied. Returns it at once if it stays in this program. Otherwise this
+    /// control gets an `InputEvent::Paste`, if there's anything to paste.
+    pub fn request_paste(&mut self) -> Option<String> {
+        if self.shared.system_clipboard {
+            self.shared.paste_for = Some(self.id());
+            None
+        } else {
+            Some(self.shared.clipboard.clone())
+        }
+    }
     pub fn set_clipboard(&mut self, text: &str) {
         self.shared.clipboard = String::from(text);
+        if self.shared.system_clipboard {
+            self.shared.copied = Some(String::from(text));
+        }
     }
     pub fn request_focus(&mut self) {
         crate::ui::set_focus(self.tree, self.shared, Some(self.node));

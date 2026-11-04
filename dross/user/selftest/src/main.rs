@@ -13,9 +13,12 @@ use dross_rt::bootstrap::{self, Bootstrap, Builder};
 use dross_rt::{println, sys, thread, Handle, FOREVER};
 
 mod event_tests;
+mod race_tests;
 mod timer_tests;
 mod join_tests;
 mod account_tests;
+mod recovery_tests;
+mod soak;
 mod channel_cycles;
 mod launch_tests;
 mod sdk_tests;
@@ -31,6 +34,9 @@ fn main(boot: Handle) -> i32 {
         "exit42" => 42,
         "budget-probe" => account_tests::probe(&b),
         "budget-hold" => account_tests::hold(&b),
+        "admission-probe" => recovery_tests::admission_probe(&b),
+        "churn-worker" => soak::worker(&b),
+        "churn" => soak::run(&b),
         "event-child" => {
             sys::channel_read(b.handle("control").unwrap(), &mut [0], &mut [], FOREVER).unwrap();
             42
@@ -162,9 +168,11 @@ fn run_all(b: &Bootstrap) -> i32 {
     let me = b.handle("module/selftest").expect("own image");
     let cpus = sys::cpu_count();
     event_tests::run(&mut t, b);
+    race_tests::run(&mut t, b);
     timer_tests::run(&mut t);
     join_tests::run(&mut t);
     account_tests::run(&mut t, b);
+    recovery_tests::run(&mut t, b);
     channel_cycles::run(&mut t, b);
     launch_tests::run(&mut t, b);
     sdk_tests::run(&mut t);

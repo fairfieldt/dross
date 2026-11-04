@@ -1,0 +1,90 @@
+# Ordinary tools on a root on disk, as root. First boot: `tools.sh write`. Second: `tools.sh verify`.
+set -e
+say() { echo "tools: $*"; }
+check() { if eval "$1"; then say "ok   $1"; else say "FAIL $1"; failed=1; fi; }
+failed=0
+if [ "$1" = write ]; then
+    check '[ "$(cat /etc/os-release | head -1)" = NAME=Oscar ]'
+    # Where the root is, how full, and what is mounted.
+    df / > /tmp/df; cat /tmp/df
+    check '[ "$(tail -1 /tmp/df | tr -s " " | cut -d" " -f6)" = / ]'
+    check '[ "$(tail -1 /tmp/df | tr -s " " | cut -d" " -f2)" -gt 100000 ]'
+    df /tmp | tail -1
+    mount > /tmp/mounts; cat /tmp/mounts
+    check 'grep -q " on / type ext4 (rw)" /tmp/mounts'
+    check 'grep -q "/tmp" /tmp/mounts'
+    # The kernel's directories are the kernel's.
+    check '[ -c /dev/null ] || [ -e /dev/null ]'
+    echo in-ram > /tmp/x; check '[ "$(cat /tmp/x)" = in-ram ]'
+    check 'mv /tmp/x /root/moved-from-tmp'
+    check '[ "$(cat /root/moved-from-tmp)" = in-ram ] && [ ! -e /tmp/x ]'
+    # Files anywhere you would expect.
+    mkdir -p /root/a/b/c /var/log /home/user/docs /usr/local/bin
+    check '[ -d /root/a/b/c ]'
+    echo one > /root/a/one; echo two > /root/a/b/two; echo three > /root/a/b/c/three
+    echo line >> /var/log/messages; echo line2 >> /var/log/messages
+    check '[ "$(wc -l < /var/log/messages)" = 2 ]'
+    echo hosted > /etc/hostname
+    # mv, a file and a directory, across directories and over a file.
+    mv /root/a/one /root/a/uno; check '[ "$(cat /root/a/uno)" = one ] && [ ! -e /root/a/one ]'
+    mv /root/a/b/c /root/a/cc; check '[ "$(cat /root/a/cc/three)" = three ] && [ ! -e /root/a/b/c ]'
+    echo old > /root/a/replaced; echo new > /root/a/replacer; mv /root/a/replacer /root/a/replaced
+    check '[ "$(cat /root/a/replaced)" = new ] && [ ! -e /root/a/replacer ]'
+    # chmod, and what it does.
+    echo secret > /root/secret; chmod 600 /root/secret
+    check '[ "$(stat -c %a /root/secret)" = 600 ]'
+    printf '#!/bin/sh\necho ran-from-disk\n' > /usr/local/bin/hello; chmod 755 /usr/local/bin/hello
+    check '[ "$(/usr/local/bin/hello)" = ran-from-disk ]'
+    chmod 644 /usr/local/bin/hello
+    check '! /usr/local/bin/hello 2>/dev/null'
+    chmod 755 /usr/local/bin/hello
+    # ln, hard and symbolic.
+    echo linked > /root/original; ln /root/original /root/hard; ln -s original /root/soft
+    check '[ "$(stat -c %h /root/original)" = 2 ] && [ "$(cat /root/hard)" = linked ] && [ "$(cat /root/soft)" = linked ]'
+    check '[ "$(readlink /root/soft)" = original ]'
+    # tar, out and back, with a big enough file.
+    head -c 3000000 /dev/urandom > /root/a/random
+    sum=$(sha256sum /root/a/random | cut -c1-64); echo "$sum" > /root/random.sum
+    tar -cf /root/archive.tar -C /root a
+    mkdir /root/unpacked; tar -xf /root/archive.tar -C /root/unpacked
+    check '[ "$(sha256sum /root/unpacked/a/random | cut -c1-64)" = "$sum" ]'
+    check '[ "$(cat /root/unpacked/a/cc/three)" = three ]'
+    # rm -r, of a tree of many files and of an open one.
+    i=0; mkdir /root/tree; while [ $i -lt 400 ]; do mkdir -p /root/tree/d$((i % 20)); echo $i > /root/tree/d$((i % 20))/f$i; i=$((i + 1)); done
+    check '[ "$(ls /root/tree/d3 | wc -l)" = 20 ]'
+    rm -r /root/tree; check '[ ! -e /root/tree ]'
+    rm -r /root/unpacked; check '[ ! -e /root/unpacked ]'
+    # vi, on a terminal: new text, write, quit; then open it again and add a line.
+    check '/test/ptykeys "iwritten by vi\\e:wq\\n" /bin/vi /root/edited'
+    check '[ "$(cat /root/edited)" = "written by vi" ]'
+    check '/test/ptykeys "Goappended\\e:wq\\n" /bin/vi /root/edited'
+    check '[ "$(tail -1 /root/edited)" = appended ]'
+    # A dynamically linked program, its linker and library all from this disk.
+    check '/usr/bin/dyntest'
+    # Directories have a size, and the root its free space from statfs.
+    check '[ "$(stat -c %s /root)" -ge 4096 ]'
+    # Times come from a real clock now.
+    now=$(date +%s); then=$(stat -c %Y /root/secret)
+    check '[ $((now - then)) -lt 600 ] && [ $then -gt 1700000000 ]'
+    date; ls -l /root | head -5
+    sync
+else
+    check '[ "$(cat /etc/hostname)" = hosted ]'
+    check '[ "$(wc -l < /var/log/messages)" = 2 ]'
+    check '[ "$(cat /root/moved-from-tmp)" = in-ram ]'
+    check '[ "$(cat /root/a/uno)" = one ] && [ "$(cat /root/a/cc/three)" = three ] && [ "$(cat /root/a/replaced)" = new ]'
+    check '[ "$(stat -c %a /root/secret)" = 600 ]'
+    check '[ "$(/usr/local/bin/hello)" = ran-from-disk ]'
+    check '[ "$(stat -c %h /root/original)" = 2 ] && [ "$(readlink /root/soft)" = original ] && [ "$(cat /root/hard)" = linked ]'
+    check '[ "$(sha256sum /root/a/random | cut -c1-64)" = "$(cat /root/random.sum)" ]'
+    check '[ ! -e /root/tree ] && [ ! -e /root/unpacked ]'
+    check '[ "$(head -1 /root/edited)" = "written by vi" ] && [ "$(tail -1 /root/edited)" = appended ]'
+    # The RAM tree starts empty each boot.
+    check '[ ! -e /tmp/df ]'
+    ls -l /root | head -4
+    # Leave it all as it was, then sync.
+    rm -r /root/a /root/archive.tar /var/log/messages
+    sync
+fi
+[ "$failed" = 0 ] && say passed
+exit $failed

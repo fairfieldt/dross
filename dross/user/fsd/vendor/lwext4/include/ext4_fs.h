@@ -155,6 +155,9 @@ int ext4_fs_check_features(struct ext4_fs *fs, bool *read_only);
  * @param ref  Output pointer for reference
  * @return Error code
  */
+int ext4_fs_read_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
+				 struct ext4_block_group_ref *ref);
+
 int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 				struct ext4_block_group_ref *ref);
 

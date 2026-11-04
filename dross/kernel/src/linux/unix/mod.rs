@@ -1,7 +1,7 @@
 //! Opt-in Unix personality extensions. Default hardware boots retain the original ABI.
 pub mod channel;
 pub mod entropy;
-mod files;
+pub mod files;
 mod multiplex;
 pub mod mount;
 pub mod net;

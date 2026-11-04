@@ -19,6 +19,8 @@ int fsd_blocks(int write,uint64_t at,uint32_t count,void *buf) {
 }
 void fsd_integrity(const char *file,unsigned line){fprintf(stderr,"metadata checksum failed at %s:%u\n",file,line);}
 int fsd_flush(void) {return flush_failed || fsync(disk)?EIO:0;}
+void *fsd_queue_memory(size_t bytes) {return calloc(1,bytes);}
+uint64_t fsd_now_ns(void) {return 1793750000000000000ULL;}
 extern void ext4_dmask_set(uint32_t);
 extern int oscar_error(void);
 extern int oscar_mount(uint32_t,uint64_t,int),oscar_unmount(void),oscar_sync(void);
@@ -28,6 +30,42 @@ extern int oscar_stat(const char*,struct oscar_stat*);
 struct oscar_info {uint64_t inode,size,atime,mtime,ctime;uint32_t mode,uid,gid,links;};
 extern int oscar_open(const char*,int,int*),oscar_close(int),oscar_link(const char*,const char*),oscar_fd_info(int,struct oscar_info*),oscar_fd_read(int,uint64_t,void*,size_t,size_t*),oscar_fd_write(int,uint64_t,const void*,size_t,size_t*,uint64_t*),oscar_fd_times(int,uint32_t,uint64_t,uint64_t);
 static void ok(int e){if(e){fprintf(stderr,"adapter errno: %d\n",e);exit(1);}}
+extern int oscar_maintain(void),oscar_fd_truncate(int,uint64_t);
+/* A file with holes, against a copy in memory: writes of any size anywhere, truncation, growth. Everything must read back. */
+static void sparse_model(unsigned seed){
+    enum {SIZE=2<<20};static unsigned char model[SIZE],data[SIZE],back[1<<16];unsigned long long size=0;srand(seed);
+    int fd,other;ok(oscar_create("/sparse",0100644,0,0));ok(oscar_open("/sparse",2,&fd));ok(oscar_create("/other",0100644,0,0));ok(oscar_open("/other",2,&other));
+    size_t n;uint64_t end;
+    for(unsigned k=0;k<6000;k++){
+        oscar_maintain();
+        unsigned r=rand()%100;
+        if(r<70){
+            /* A write, from a byte to several blocks, often aligned, within or across the end. */
+            size_t len=rand()%3?1+rand()%512:4096*(1+rand()%12);unsigned long long off=rand()%2?(rand()%(SIZE/4096))*4096ull:(rand()%(SIZE/512))*512ull;
+            if(off+len>SIZE)off=SIZE-len;
+            for(size_t i=0;i<len;i++)data[i]=(unsigned char)(k*31+i);
+            ok(oscar_fd_write(fd,off,data,len,&n,&end));assert(n==len);
+            memcpy(model+off,data,len);if(off+len>size)size=off+len;
+        }else if(r<85){
+            /* Another file takes blocks in between, so that allocations aren't all neighbours. */
+            ok(oscar_fd_write(other,UINT64_MAX,data,1+rand()%8192,&n,&end));
+        }else if(r<93){
+            unsigned long long next=rand()%(SIZE+1);
+            ok(oscar_fd_truncate(fd,next));
+            if(next<size)memset(model+next,0,size-next);
+            size=next;
+        }else{
+            unsigned long long next=rand()%(SIZE+1);if(next<size)next=size;
+            ok(oscar_fd_truncate(fd,next));size=next;
+        }
+        if(k%500==499)ok(oscar_sync());
+        if(k%250==0 || k==5999){
+            struct oscar_info info;ok(oscar_fd_info(fd,&info));assert(info.size==size);
+            for(unsigned long long at=0;at<size;at+=n){size_t want=size-at<sizeof back?size-at:sizeof back;ok(oscar_fd_read(fd,at,back,want,&n));assert(n==want);if(memcmp(back,model+at,want)){fprintf(stderr,"seed %u op %u: differs near %llu\n",seed,k,at);exit(1);}}
+        }
+    }
+    ok(oscar_close(fd));ok(oscar_close(other));
+}
 int main(int argc,char **argv){
     assert(argc>=3);disk=open(argv[1],O_RDWR);assert(disk>=0);struct stat st;assert(!fstat(disk,&st));
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
@@ -36,6 +74,7 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"reject")){assert(e);puts("unsupported image rejected");return 0;}ok(e);
     if(!strcmp(argv[2],"seed")){unsigned char b[8192];size_t n;for(int i=0;i<300;i++){char path[64];snprintf(path,sizeof path,"/many/file-%d",i);ok(oscar_read(path,0,b,sizeof b,&n));assert(n==12 && !memcmp(b,"seed fixture",12));}for(int i=0;i<20;i++){ok(oscar_read("/extents",(uint64_t)i*8192,b,4096,&n));assert(n==4096);for(size_t j=0;j<n;j++)assert(b[j]==0);}assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("stored metadata checksum seed: read-only ok");return 0;}
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}
+    if(!strcmp(argv[2],"sparse")){sparse_model(strtoul(argv[3],0,10));ok(oscar_unmount());return 0;}
     if(!strcmp(argv[2],"verify-crash")){struct oscar_stat info;assert(oscar_stat("/gone",&info)==ENOENT);ok(oscar_sync());_exit(77);}
     if(!strcmp(argv[2],"reap-crash") || !strcmp(argv[2],"reap-cut")){
         ok(oscar_create("/gone",0100600,0,0));int fd;ok(oscar_open("/gone",O_RDWR,&fd));size_t n;ok(oscar_write("/gone",0,"orphan",6,&n));ok(oscar_remove("/gone",0));if(argc>3)stop_after=strtol(argv[3],0,10);ok(oscar_close(fd));ok(oscar_sync());_exit(77);
@@ -79,9 +118,9 @@ int main(int argc,char **argv){
         unsigned char b[123];size_t n;ok(oscar_read("/large",5368709120ULL,b,sizeof b,&n));assert(n==sizeof b);
         for(size_t i=0;i<n;i++)assert(b[i]==0);
     }else if(!strcmp(argv[2],"flusherror")){
-        ok(oscar_create("/error",0100644,0,0));flush_failed=1;size_t n;assert(oscar_write("/error",0,"x",1,&n)==EIO);assert(oscar_sync()==EIO);assert(oscar_create("/later",0100644,0,0)==EIO);puts("flush error: propagated");return 0;
+        ok(oscar_create("/error",0100644,0,0));flush_failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_create("/later",0100644,0,0)==EIO);puts("flush error: propagated");return 0;
     }else if(!strcmp(argv[2],"ioerror")){
-        ok(oscar_create("/error",0100644,0,0));failed=1;size_t n;assert(oscar_write("/error",0,"x",1,&n)==EIO);puts("I/O error: propagated");return 0;
+        ok(oscar_create("/error",0100644,0,0));failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_write("/error",0,"x",1,&n)==EIO);puts("I/O error: propagated");return 0;
     }else if(!strcmp(argv[2],"recover")){ok(oscar_sync());}
     ok(oscar_unmount());close(disk);puts("adapter: ok");return 0;
 }

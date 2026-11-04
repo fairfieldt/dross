@@ -54,7 +54,7 @@ session supervisor
 | `core/src/server.rs` | Window ownership, quotas, staging/presentation, focus, stacking, decoration, drag, input capture and composition |
 | `text/` | Unicode text: fonts from memory, shaping, bidi, line breaking, truncation, glyph masks and cache |
 | `text-native/` | Fonts as memory objects on dross; a check that renders the text corpus there |
-| `fonts/` | Noto fonts and license; `fetch.sh` downloads the CJK fonts, which are too large to track |
+| `fonts/` | Noto fonts and their licenses; `fetch.sh` downloads the CJK fonts, which are too large to track |
 | `core/src/ui.rs` | The immediate-mode toolkit Trash and the terminal still use; `ui/` replaces it |
 | `ui/` | The GUI toolkit: retained tree of controls, layout, damage, focus, events, semantics. [TOOLKIT.md](TOOLKIT.md) |
 | `ui-native/` | The toolkit on the window server; `test-qemu.py`, and `oscar-uicheck` |
@@ -64,6 +64,7 @@ session supervisor
 | `term/` | A terminal with tabs |
 | `notepad/` | A basic text editor |
 | `launcher/` | Cmd+Space, type a program's name, Enter |
+| `webb3/` | A webb3 client: tasks, inbox, new tasks; Linux program with plain HTTP and a device key |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
 | `core/src/app.rs` | Trash/Terminal client, dock and front panel, upload/acknowledgement lifecycle |

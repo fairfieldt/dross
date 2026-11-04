@@ -1,6 +1,6 @@
 //! Random text must never panic, wedge or break a promise. Deterministic: a failure prints
 //! its seed. `TEXT_FUZZ_ROUNDS` raises the count for a long run.
-use oscar_text::{Align, Direction, Family, Style, TextSystem, Truncate, clean};
+use oscar_text::{Align, Direction, Family, Span, Style, TextSystem, Truncate, clean};
 use std::{
     env, fs,
     path::Path,
@@ -74,6 +74,39 @@ fn system() -> TextSystem {
     system
 }
 
+/// Spans anywhere, then every question a reader's pointer can ask.
+fn exercise_rich(system: &mut TextSystem, rng: &mut Rng, sample: &str, style: &Style, width: Option<u32>) {
+    let reach = sample.len() as u64 + 8;
+    let spans: Vec<Span> = (0..rng.below(6))
+        .map(|_| Span {
+            range: rng.below(reach) as usize..rng.below(reach) as usize,
+            bold: rng.below(2) == 0,
+            italic: rng.below(2) == 0,
+            mono: rng.below(3) == 0,
+            underline: rng.below(3) == 0,
+            strike: rng.below(5) == 0,
+            color: (rng.below(2) == 0).then_some(0xff),
+        })
+        .collect();
+    let mut layout = system.layout_rich(sample, style, &spans, width);
+    system.paint_rich(&layout, 0, 0, Some(1 + rng.below(3) as usize), |_| {});
+    layout.rewrap((rng.below(2) == 0).then(|| rng.below(300) as u32));
+    let (w, h) = (layout.width() as i32 + 20, layout.height() as i32 + 20);
+    for _ in 0..4 {
+        let (x, y) = (rng.below(w as u64) as i32 - 10, rng.below(h as u64) as i32 - 10);
+        let byte = layout.hit(x, y);
+        assert!(sample.is_char_boundary(byte));
+        let word = layout.word_at(x, y);
+        assert!(word.start <= word.end && word.end <= sample.len());
+        let line = layout.line_at(x, y);
+        assert!(line.start <= line.end && line.end <= sample.len());
+        let _ = layout.rects(word);
+        let _ = layout.line_top(byte);
+        let _ = layout.line_start_at(y.max(0) as u32);
+    }
+    system.paint_rich(&layout, 0, 0, None, |_| {});
+}
+
 fn exercise(system: &mut TextSystem, rng: &mut Rng, sample: &str) {
     let largest = if rng.below(20) == 0 { 400 } else { 40 };
     let style = Style {
@@ -95,6 +128,7 @@ fn exercise(system: &mut TextSystem, rng: &mut Rng, sample: &str) {
         align: [Align::Start, Align::Center, Align::End][rng.below(3) as usize],
     };
     let width = (rng.below(4) != 0).then(|| rng.below(800) as u32);
+    exercise_rich(system, rng, sample, &style, width);
     let mut layout = system.layout(sample, &style, width);
     {
         system.paint(&layout, rng.below(100) as i32 - 50, 0, |m| {

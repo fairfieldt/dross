@@ -107,13 +107,28 @@ const AUTO_BASE: u64 = 0x0000_1000_0000_0000;
 pub fn audit_test() {
     use x86_64::structures::paging::{Translate, mapper::TranslateResult};
     let present = |space: &AddressSpace, addr| space.mapper().translate_addr(VirtAddr::new(addr)).is_some();
-    let s = AddressSpace::new().unwrap();
-    let m = Arc::new(Memory::anonymous(2 * PAGE, false, false).unwrap());
-    TABLES_BEFORE_FAILURE.store(3, Ordering::Relaxed);
-    assert!(matches!(s.map(m, 0, 2 * PAGE, 0x3ff000, vm::READ), Err(Error::NoMemory)));
-    assert!(!present(&s, 0x3ff000) && !present(&s, 0x400000));
-    assert!(s.lookup(0x3ff000).is_none());
-    TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
+    // The range crosses a PT boundary: fail each of its four table allocations,
+    // including the allocation after the first page has already been installed.
+    for fail_after in 0..4 {
+        let account = crate::account::Account::new(64 * PAGE);
+        let s = AddressSpace::new_in(account.clone()).unwrap();
+        let m = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        let before = account.stats()[0];
+        TABLES_BEFORE_FAILURE.store(fail_after, Ordering::Relaxed);
+        let failed = s.map(m.clone(), 0, 2 * PAGE, 0x3ff000, vm::READ);
+        TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
+        assert!(matches!(failed, Err(Error::NoMemory)));
+        assert!(!present(&s, 0x3ff000) && !present(&s, 0x400000));
+        assert!(s.lookup(0x3ff000).is_none() && s.lookup(0x400000).is_none());
+        assert_eq!(account.stats()[0], before);
+        s.map(m.clone(), 0, 2 * PAGE, 0x3ff000, vm::READ).unwrap();
+        assert!(present(&s, 0x3ff000) && present(&s, 0x400000));
+        s.unmap(0x3ff000, 2 * PAGE).unwrap();
+        assert_eq!(account.stats()[0], before);
+        drop(m); drop(s);
+        assert_eq!(account.stats()[0], 0);
+    }
+    crate::println!("recovery: all 4 page-table allocation failures roll back and retry");
 
     let s = AddressSpace::new().unwrap();
     let m = Arc::new(Memory::anonymous(PAGE, false, false).unwrap());
@@ -241,19 +256,27 @@ impl AddressSpace {
 
     /// Unlink empty user table branches while mappings are serialized. Frames
     /// stay reserved until this batch's own cross-CPU invalidation completes.
-    fn prune_tables(&self) -> u64 {
+    /// Unlinks page tables left empty by a change to [start, end), and returns the batch to release
+    /// after the shootdown, zero if there's none. Only tables over that range can have become empty,
+    /// and a process with a large model mapped has thousands of others.
+    fn prune_tables(&self, start: u64, end: u64) -> u64 {
         let Ok(batch) = NEXT_RETIREMENT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else { return 0 };
         let _inner = self.inner.lock();
         let mut allocations = self.tables.lock();
-        fn empty(phys: u64, level: u32, allocations: &mut [TableAllocation], batch: u64) -> bool {
+        let mut retired = false;
+        // A table at `level` covers addresses from `base`, each entry 4 KiB << 9 * (level - 1).
+        fn empty(phys: u64, level: u32, base: u64, range: (u64, u64), allocations: &mut [TableAllocation], batch: u64, retired: &mut bool) -> bool {
+            let span = PAGE << (9 * (level - 1));
             let mut unused = true;
-            for entry in table(phys).iter_mut() {
+            for (index, entry) in table(phys).iter_mut().enumerate() {
                 if *entry & 1 == 0 { continue; }
-                if level > 1 && *entry & F::HUGE_PAGE.bits() == 0 {
+                let at = base + index as u64 * span;
+                if level > 1 && *entry & F::HUGE_PAGE.bits() == 0 && at < range.1 && at + span > range.0 {
                     let child = *entry & 0x000f_ffff_ffff_f000;
-                    if empty(child, level - 1, allocations, batch) {
+                    if empty(child, level - 1, at, range, allocations, batch, retired) {
                         *entry = 0;
                         allocations.iter_mut().find(|a| a.phys == child).unwrap().retired = batch;
+                        *retired = true;
                         continue;
                     }
                 }
@@ -261,15 +284,17 @@ impl AddressSpace {
             }
             unused
         }
-        for entry in &mut table(self.pml4)[..256] {
-            if *entry & 1 == 0 { continue; }
+        for (index, entry) in table(self.pml4)[..256].iter_mut().enumerate() {
+            let at = (index as u64) << 39;
+            if *entry & 1 == 0 || at >= end || at + (1 << 39) <= start { continue; }
             let child = *entry & 0x000f_ffff_ffff_f000;
-            if empty(child, 3, &mut allocations, batch) {
+            if empty(child, 3, at, (start, end), &mut allocations, batch, &mut retired) {
                 *entry = 0;
                 allocations.iter_mut().find(|a| a.phys == child).unwrap().retired = batch;
+                retired = true;
             }
         }
-        batch
+        if retired { batch } else { 0 }
     }
     fn release_tables(&self, batch: u64) {
         if batch == 0 { return; }
@@ -295,7 +320,8 @@ impl AddressSpace {
                 None => { child.reserve(m.len, addr, false)?; }
                 Some(mem) => {
                     if !mem.is_ram() { return Err(Error::AccessDenied); }
-                    let backing = if m.flags & FORK_SHARED != 0 { mem.clone() } else {
+                    // A private mapping of a file's memory is read-only, so a copy would hold the same bytes.
+                    let backing = if m.flags & FORK_SHARED != 0 || mem.file().is_some() { mem.clone() } else {
                         Arc::new(mem.copy_for_fork(account.clone(), &mut copies)?)
                     };
                     child.map_restricted(backing, m.offset, m.len, addr, m.flags, m.max_flags)?;
@@ -382,14 +408,25 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Removes the page table entries of [addr, addr+len); the caller shoots down other CPUs' TLBs.
+    /// Removes the page table entries of [addr, addr+len). The caller's `finish` flushes every CPU's TLB, this one's
+    /// too, before anything unmapped is freed or this thread returns to user mode. Interrupts stay off here, so a
+    /// leaf table is cleared in one go instead of walking from the root for each of a large mapping's pages.
     fn uninstall(&self, addr: u64, len: u64) {
-        let mut mapper = self.mapper();
-        for i in 0..len / PAGE {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr + i * PAGE));
-            if let Ok((_, f)) = mapper.unmap(page) {
-                f.flush();
+        const HUGE: u64 = F::HUGE_PAGE.bits();
+        const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+        let end = addr + len;
+        let mut at = addr;
+        while at < end {
+            let entry = table(self.pml4)[(at >> 39 & 511) as usize];
+            if entry & 1 == 0 { at = (at | ((1 << 39) - 1)) + 1; continue; }
+            let entry = table(entry & ADDRESS)[(at >> 30 & 511) as usize];
+            if entry & 1 == 0 || entry & HUGE != 0 { at = (at | ((1 << 30) - 1)) + 1; continue; }
+            let entry = table(entry & ADDRESS)[(at >> 21 & 511) as usize];
+            let next = ((at | ((1 << 21) - 1)) + 1).min(end);
+            if entry & 1 != 0 && entry & HUGE == 0 {
+                table(entry & ADDRESS)[(at >> 12 & 511) as usize..][..((next - at) / PAGE) as usize].fill(0);
             }
+            at = next;
         }
     }
 
@@ -474,7 +511,7 @@ impl AddressSpace {
         }
         drop(inner);
         if !removed.is_empty() || r.is_err() {
-            self.finish(removed);
+            self.finish(addr, len, removed);
         }
         r.map(|_| addr)
     }
@@ -520,8 +557,8 @@ impl AddressSpace {
 
     /// After the page tables changed: flush the other CPUs' TLBs, then free what was unmapped. Called without
     /// `inner` held, since another CPU may be spinning on it with interrupts off and couldn't take the IPI.
-    fn finish(&self, removed: Vec<Mapping>) {
-        let batch = self.prune_tables();
+    fn finish(&self, addr: u64, len: u64, removed: Vec<Mapping>) {
+        let batch = self.prune_tables(addr, addr + len);
         shootdown(self.cpus.load(Ordering::Acquire));
         self.release_tables(batch);
         drop(removed);
@@ -546,7 +583,7 @@ impl AddressSpace {
             changed = true;
         }
         drop(inner);
-        if changed { self.finish(Vec::new()); }
+        if changed { self.finish(base, len, Vec::new()); }
     }
 
     /// Removes the whole mapping that starts at `addr` (dross `VM_UNMAP`).
@@ -558,7 +595,7 @@ impl AddressSpace {
         }
         let removed = self.remove_locked(&mut inner, addr, len)?;
         drop(inner);
-        self.finish(removed);
+        self.finish(addr, len, removed);
         Ok(())
     }
 
@@ -568,7 +605,7 @@ impl AddressSpace {
         let mut inner = self.inner.lock();
         let removed = self.remove_locked(&mut inner, addr, len)?;
         drop(inner);
-        self.finish(removed);
+        self.finish(addr, len, removed);
         Ok(())
     }
 
@@ -628,7 +665,7 @@ impl AddressSpace {
                     self.install(*old_k, old).expect("restore existing page tables");
                 }
                 drop(inner);
-                self.finish(Vec::new());
+                self.finish(addr, len, Vec::new());
                 drop(prepared);
                 return Err(e);
             }
@@ -637,7 +674,7 @@ impl AddressSpace {
             inner.mappings.insert(k, m);
         }
         drop(inner);
-        self.finish(Vec::new());
+        self.finish(addr, len, Vec::new());
         Ok(())
     }
 
@@ -693,6 +730,11 @@ impl Drop for AddressSpace {
 /// serves requests aimed at this CPU, so two CPUs shooting at each other don't deadlock.
 static SHOOTDOWN_LOCK: Mutex<()> = Mutex::new(());
 pub fn shootdown(mask: u64) {
+    // A space only this CPU has loaded: nothing to wait for, so no waiting behind a shootdown of a busy CPU either.
+    if mask & !(1 << cpu::this().index) == 0 {
+        x86_64::instructions::tlb::flush_all();
+        return;
+    }
     let _serial = loop {
         if let Some(guard) = SHOOTDOWN_LOCK.try_lock() { break guard; }
         serve_shootdown();

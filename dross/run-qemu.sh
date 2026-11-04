@@ -21,10 +21,10 @@ case "$IOMMU" in
 esac
 run_vm() {
     if [ "$IOMMU" = amd ]; then
-        timeout "$TIMEOUT" qemu-system-x86_64 -device AMDVI-PCI,id=amdvi,addr=10.0 \
+        python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device AMDVI-PCI,id=amdvi,addr=10.0 \
             -device amd-iommu,intremap=off,dma-remap=on,pci-id=amdvi "$@"
     else
-        timeout "$TIMEOUT" qemu-system-x86_64 -device intel-iommu,intremap=off "$@"
+        python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 -device intel-iommu,intremap=off "$@"
     fi
 }
 case "${USB_HUBS:-0}" in

@@ -1,0 +1,127 @@
+diff --git a/src/ext4.c b/src/ext4.c
+index c922783..2abad4f 100644
+--- a/src/ext4.c
++++ b/src/ext4.c
+@@ -1787,6 +1787,27 @@ Finish:
+ 	return r;
+ }
+ 
++/* A block for part of a write. A hole that becomes a block must still read as zeroes where the write doesn't reach, not
++ * as whatever the disk last held there. */
++static int ext4_partial_block(struct ext4_inode_ref *ref, uint32_t iblock,
++			      ext4_fsblk_t *fblock, uint32_t block_size)
++{
++	ext4_fsblk_t was = 0;
++	void *zero;
++	int r = ext4_fs_get_inode_dblk_idx(ref, iblock, &was, true);
++	if (r != EOK)
++		return r;
++	r = ext4_fs_init_inode_dblk_idx(ref, iblock, fblock);
++	if (r != EOK || was)
++		return r;
++	zero = ext4_calloc(1, block_size);
++	if (!zero)
++		return ENOMEM;
++	r = ext4_blocks_set_direct(ref->fs->bdev, zero, *fblock, 1);
++	ext4_free(zero);
++	return r;
++}
++
+ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
+ {
+ 	uint32_t unalg;
+@@ -1846,7 +1867,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
+ 		if (size > (block_size - unalg))
+ 			len = block_size - unalg;
+ 
+-		r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
++		r = ext4_partial_block(&ref, iblk_idx, &fblk, block_size);
+ 		if (r != EOK)
+ 			goto Finish;
+ 
+@@ -1936,7 +1957,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
+ 	if (size) {
+ 		uint64_t off;
+ 		if (iblk_idx < ifile_blocks) {
+-			r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
++			r = ext4_partial_block(&ref, iblk_idx, &fblk, block_size);
+ 			if (r != EOK)
+ 				goto Finish;
+ 		} else {
+diff --git a/src/ext4_extent.c b/src/ext4_extent.c
+index 35b0b88..7280422 100644
+--- a/src/ext4_extent.c
++++ b/src/ext4_extent.c
+@@ -1281,6 +1281,8 @@ static int ext4_ext_insert_leaf(struct ext4_inode_ref *inode_ref,
+ 		    ext4_ext_can_prepend(curp->extent, newext)) {
+ 			unwritten = ext4_ext_is_unwritten(curp->extent);
+ 			curp->extent->first_block = newext->first_block;
++			/* The extent now starts at the new blocks, physically too. */
++			ext4_ext_store_pblock(curp->extent, ext4_ext_pblock(newext));
+ 			curp->extent->block_count =
+ 			    to_le16(ext4_ext_get_actual_len(curp->extent) +
+ 				    ext4_ext_get_actual_len(newext));
+@@ -1601,6 +1603,15 @@ static int ext4_ext_remove_leaf(struct ext4_inode_ref *inode_ref,
+ 		new_start = start = to_le32(ex->first_block);
+ 		len = ext4_ext_get_actual_len(ex);
+ 		newblock = ext4_ext_pblock(ex);
++		/*
++		 * The truncation starts in a hole after this extent, which it
++		 * doesn't touch: the first case would make it longer.
++		 */
++		if (start + len - 1 < from) {
++			start_ex++;
++			ex++;
++			continue;
++		}
+ 		/*
+ 		 * The 1st case:
+ 		 *   The position that we start truncation is inside the range of an
+@@ -1719,14 +1730,6 @@ int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
+ 		goto out;
+ 	}
+ 
+-	bool in_range = IN_RANGE(from, to_le32(path[depth].extent->first_block),
+-				 ext4_ext_get_actual_len(path[depth].extent));
+-
+-	if (!in_range) {
+-		ret = EOK;
+-		goto out;
+-	}
+-
+ 	/* If we do remove_space inside the range of an extent */
+ 	if ((to_le32(path[depth].extent->first_block) < from) &&
+ 	    (to < to_le32(path[depth].extent->first_block) +
+diff --git a/src/ext4_journal.c b/src/ext4_journal.c
+index 6d16c45..f098d0a 100644
+--- a/src/ext4_journal.c
++++ b/src/ext4_journal.c
+@@ -1252,6 +1252,12 @@ int jbd_recover(struct jbd_fs *jbd_fs)
+ 		jbd_set32(&jbd_fs->sb, start, 0);
+ 		jbd_set32(&jbd_fs->sb, sequence, info.last_trans_id);
+ 		features_incompatible &= ~EXT4_FINCOM_RECOVER;
++		/* The journal first: the flag clear with old records still
++		 * there would make other implementations doubt them. */
++		jbd_fs->dirty = true;
++		r = jbd_write_sb(jbd_fs);
++		if (r != EOK)
++			return r;
+ 		ext4_set32(&jbd_fs->inode_ref.fs->sb,
+ 			   features_incompatible,
+ 			   features_incompatible);
+diff --git a/src/ext4_extent.c b/src/ext4_extent.c
+index 7280422..9c18757 100644
+--- a/src/ext4_extent.c
++++ b/src/ext4_extent.c
+@@ -1289,7 +1289,10 @@ static int ext4_ext_insert_leaf(struct ext4_inode_ref *inode_ref,
+ 			if (unwritten)
+ 				ext4_ext_mark_unwritten(curp->extent);
+ 
+-			err = ext4_ext_dirty(inode_ref, curp);
++			/* And the first extent of a leaf names the leaf above. */
++			err = ext4_ext_correct_indexes(inode_ref, path);
++			if (err == EOK)
++				err = ext4_ext_dirty(inode_ref, curp);
+ 			goto out;
+ 		}
+ 	}

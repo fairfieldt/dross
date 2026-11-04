@@ -96,7 +96,8 @@ impl Framebuffer {
 }
 
 pub const MAX_REGIONS: usize = 512;
-pub const MAX_MODULES: usize = 32;
+/// With the kernel's resources, these must fit in init's bootstrap message (`MSG_HANDLES`, 64).
+pub const MAX_MODULES: usize = 48;
 
 /// A file from the boot volume's `\modules` directory, loaded for the kernel (user programs).
 #[repr(C)]
