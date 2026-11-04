@@ -31,6 +31,12 @@ that revision. Local changes are recorded in `patches/`:
   checkpoints a block someone holds from its committed journal copy, since it may be
   changing in place; and recounts free space at mount from the group descriptors,
   where initializing every group wrote about 4,000 blocks per GiB of a fresh image.
+- `0009-sparse-file-fixes.patch` fixes upstream bugs with holes, none needing a crash:
+  a block joined to the front of an extent left its physical start behind, shifting
+  every block of it into other files' blocks; truncating into a hole freed nothing, or
+  lengthened the extent before it; and a partial write to a hole left the rest of the
+  new block as whatever the disk last held. It also resets the journal before clearing
+  needs_recovery, so a crash between them leaves no records with the flag clear.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

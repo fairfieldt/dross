@@ -1787,6 +1787,27 @@ Finish:
 	return r;
 }
 
+/* A block for part of a write. A hole that becomes a block must still read as zeroes where the write doesn't reach, not
+ * as whatever the disk last held there. */
+static int ext4_partial_block(struct ext4_inode_ref *ref, uint32_t iblock,
+			      ext4_fsblk_t *fblock, uint32_t block_size)
+{
+	ext4_fsblk_t was = 0;
+	void *zero;
+	int r = ext4_fs_get_inode_dblk_idx(ref, iblock, &was, true);
+	if (r != EOK)
+		return r;
+	r = ext4_fs_init_inode_dblk_idx(ref, iblock, fblock);
+	if (r != EOK || was)
+		return r;
+	zero = ext4_calloc(1, block_size);
+	if (!zero)
+		return ENOMEM;
+	r = ext4_blocks_set_direct(ref->fs->bdev, zero, *fblock, 1);
+	ext4_free(zero);
+	return r;
+}
+
 int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 {
 	uint32_t unalg;
@@ -1846,7 +1867,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 		if (size > (block_size - unalg))
 			len = block_size - unalg;
 
-		r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
+		r = ext4_partial_block(&ref, iblk_idx, &fblk, block_size);
 		if (r != EOK)
 			goto Finish;
 
@@ -1936,7 +1957,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 	if (size) {
 		uint64_t off;
 		if (iblk_idx < ifile_blocks) {
-			r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
+			r = ext4_partial_block(&ref, iblk_idx, &fblk, block_size);
 			if (r != EOK)
 				goto Finish;
 		} else {

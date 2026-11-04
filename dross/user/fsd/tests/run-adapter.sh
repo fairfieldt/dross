@@ -20,6 +20,13 @@ for cut in 0 1 2 3 4 8 12 20 40 80; do
     "$d/adapter-test" "$d/rename.img" rename-verify
     "$fsck" -fn "$d/rename.img"
 done
+# Holes: lwext4 misplaced data when a hole filled just before its neighbour, and truncating into a hole freed nothing.
+for seed in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    "$mkfs" -q -F -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/sparse.img" 64M
+    "$d/adapter-test" "$d/sparse.img" sparse "$seed"
+    "$fsck" -fn "$d/sparse.img" > "$d/sparse.log" 2>&1 || { cat "$d/sparse.log"; echo "sparse seed $seed: e2fsck"; exit 1; }
+done
+echo "sparse files: 20 seeds match their model, e2fsck clean"
 cp "$d/base.img" "$d/posix.img"
 "$d/adapter-test" "$d/posix.img" posix
 "$fsck" -fn "$d/posix.img"

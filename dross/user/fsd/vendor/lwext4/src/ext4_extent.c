@@ -1281,6 +1281,8 @@ static int ext4_ext_insert_leaf(struct ext4_inode_ref *inode_ref,
 		    ext4_ext_can_prepend(curp->extent, newext)) {
 			unwritten = ext4_ext_is_unwritten(curp->extent);
 			curp->extent->first_block = newext->first_block;
+			/* The extent now starts at the new blocks, physically too. */
+			ext4_ext_store_pblock(curp->extent, ext4_ext_pblock(newext));
 			curp->extent->block_count =
 			    to_le16(ext4_ext_get_actual_len(curp->extent) +
 				    ext4_ext_get_actual_len(newext));
@@ -1602,6 +1604,15 @@ static int ext4_ext_remove_leaf(struct ext4_inode_ref *inode_ref,
 		len = ext4_ext_get_actual_len(ex);
 		newblock = ext4_ext_pblock(ex);
 		/*
+		 * The truncation starts in a hole after this extent, which it
+		 * doesn't touch: the first case would make it longer.
+		 */
+		if (start + len - 1 < from) {
+			start_ex++;
+			ex++;
+			continue;
+		}
+		/*
 		 * The 1st case:
 		 *   The position that we start truncation is inside the range of an
 		 *   extent. Here we should calculate the new length of that extent and
@@ -1715,14 +1726,6 @@ int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 		goto out;
 
 	if (!path[depth].extent) {
-		ret = EOK;
-		goto out;
-	}
-
-	bool in_range = IN_RANGE(from, to_le32(path[depth].extent->first_block),
-				 ext4_ext_get_actual_len(path[depth].extent));
-
-	if (!in_range) {
 		ret = EOK;
 		goto out;
 	}

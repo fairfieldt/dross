@@ -1252,6 +1252,12 @@ int jbd_recover(struct jbd_fs *jbd_fs)
 		jbd_set32(&jbd_fs->sb, start, 0);
 		jbd_set32(&jbd_fs->sb, sequence, info.last_trans_id);
 		features_incompatible &= ~EXT4_FINCOM_RECOVER;
+		/* The journal first: the flag clear with old records still
+		 * there would make other implementations doubt them. */
+		jbd_fs->dirty = true;
+		r = jbd_write_sb(jbd_fs);
+		if (r != EOK)
+			return r;
 		ext4_set32(&jbd_fs->inode_ref.fs->sb,
 			   features_incompatible,
 			   features_incompatible);
