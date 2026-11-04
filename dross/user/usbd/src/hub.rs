@@ -37,7 +37,19 @@ impl RouteHost for ResumeHost<'_> {
     }
     fn probe(&mut self,slot:u8)->bool {
         let Some(device)=self.x.devices.get(slot as usize).and_then(|d|*d) else{return false;};
-        if !self.control(slot,[0x80,0,0,0,0,0,2,0],true) {return false;}
+        if device.descriptor[8..12]==[0xd9,0x04,0x13,0x20] {
+            println!("USB keyboard resume slot{slot}: before{:x?}",self.x.ep0_context(slot));
+        }
+        let status_request=[0x80,0,0,0,0,0,2,0];
+        if !self.control(slot,status_request,true) {
+            // Linux finish_port_resume reset-and-verifies a persistent device
+            // after failed normal resume. Only an exactly completed STALL with
+            // successful host cleanup and a complete HID-only snapshot qualifies.
+            if self.x.completed_control_stall==Some((slot,status_request)) {
+                return self.x.reset_hid_leaf(slot,self.buffer,self.end).is_ok();
+            }
+            return false;
+        }
         let status=u16::from_le_bytes([self.buffer.slice()[0],self.buffer.slice()[1]]);
         if !self.control(slot,[0x80,6,0,1,0,0,18,0],true) {return false;}
         if self.buffer.slice()[..18]!=device.descriptor {return false;}

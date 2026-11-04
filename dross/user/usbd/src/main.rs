@@ -20,12 +20,14 @@ use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci};
 use dross_rt::{println, sys, Handle};
 use usbd::topology::Path;
+use usbd::ep0;
 
 mod seat;
 mod storage;
 mod hub;
 mod ethernet;
 mod power;
+mod hid_resume;
 
 dross_rt::main!(main);
 
@@ -62,6 +64,7 @@ const TRB_CONFIGURE_EP: u32 = 12;
 const TRB_EVALUATE: u32 = 13;
 const TRB_RESET_EP: u32 = 14;
 const TRB_SET_DEQUEUE: u32 = 16;
+const TRB_RESET_DEVICE: u32 = 17;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
 const EV_PORT: u32 = 34;
@@ -181,6 +184,24 @@ struct Xhci {
     devices: Vec<Option<hub::Device>>,
     /// Probe data can still be controller-owned after a bounded failure.
     resume_scratch: Option<DmaBuffer>,
+    hid_leaves: Vec<Option<hid_resume::Leaf>>,
+    /// Set only by a completed, exactly matched STALL whose host cleanup passed.
+    completed_control_stall: Option<(u8,[u8;8])>,
+    last_control_length: Option<u32>,
+}
+
+struct Ep0Host<'a> { x: &'a mut Xhci, slot: u8, end: u64 }
+impl ep0::Host for Ep0Host<'_> {
+    fn state(&self) -> u8 { self.x.ep0_context(self.slot).0 }
+    fn dequeue(&self) -> u64 { self.x.ep0_context(self.slot).1 }
+    fn reset(&mut self) -> Option<u8> {
+        self.x.command_until([0,0,0,TRB_RESET_EP<<10|1<<16|(self.slot as u32)<<24],self.end)
+            .map(|e|code(&e) as u8)
+    }
+    fn set_dequeue(&mut self, dequeue: u64) -> Option<u8> {
+        self.x.command_until([dequeue as u32,(dequeue>>32) as u32,0,
+            TRB_SET_DEQUEUE<<10|1<<16|(self.slot as u32)<<24],self.end).map(|e|code(&e) as u8)
+    }
 }
 
 impl Xhci {
@@ -249,11 +270,6 @@ impl Xhci {
         Some(t)
     }
 
-    /// Waits for an event matching `want`, keeping the others for later.
-    fn wait_event(&mut self, want: impl Fn(&Trb) -> bool) -> Trb {
-        self.try_wait_event(sys::after_ms(2000), want).expect("timed out waiting for an event")
-    }
-
     /// The first event `want` accepts, before `end` (other events wait in `pending`).
     fn try_wait_event(&mut self, end: u64, want: impl Fn(&Trb) -> bool) -> Option<Trb> {
         loop {
@@ -283,9 +299,14 @@ impl Xhci {
     }
 
     fn try_command(&mut self,t:Trb,ms:u64)->Option<Trb> {
+        self.command_until(t,sys::after_ms(ms))
+    }
+
+    fn command_until(&mut self,t:Trb,end:u64)->Option<Trb> {
+        if sys::clock()>=end {return None;}
         let addr = self.cmd.push(t);
         self.doorbell(0, 0);
-        self.try_wait_event(sys::after_ms(ms),|e| trb_type(e)==EV_COMMAND && (e[0] as u64 |(e[1] as u64)<<32)==addr)
+        self.try_wait_event(end,|e| trb_type(e)==EV_COMMAND && (e[0] as u64 |(e[1] as u64)<<32)==addr)
     }
 
     fn init(pci: &Pci, bdf: u16) -> Xhci {
@@ -373,6 +394,9 @@ impl Xhci {
             ethernet: None,
             network: None,
             devices: (0..=max_slots).map(|_| None).collect(),
+            hid_leaves: (0..=max_slots).map(|_| None).collect(),
+            completed_control_stall: None,
+            last_control_length: None,
             resume_scratch: None,
         };
 
@@ -432,30 +456,32 @@ impl Xhci {
     }
 
     fn control(&mut self, slot: u8, setup: [u8; 8], data: Option<&DmaBuffer>) -> bool {
+        self.last_control_length=None;
         let len = u16::from_le_bytes([setup[6], setup[7]]) as u32;
         let dir_in = setup[0] & 0x80 != 0;
         let trt = if len == 0 { 0 } else if dir_in { 3 } else { 2 };
         let ring = self.ep0[slot as usize].as_mut().unwrap();
-        ring.push([u32::from_le_bytes(setup[..4].try_into().unwrap()), u32::from_le_bytes(setup[4..].try_into().unwrap()), 8, TRB_SETUP << 10 | 1 << 6 | trt << 16]);
-        if let Some(b) = data.filter(|_| len > 0) {
-            ring.push([b.iova as u32, (b.iova >> 32) as u32, len, TRB_DATA << 10 | (dir_in as u32) << 16]);
-        }
+        let first=ring.push([u32::from_le_bytes(setup[..4].try_into().unwrap()), u32::from_le_bytes(setup[4..].try_into().unwrap()), 8, TRB_SETUP << 10 | 1 << 6 | trt << 16]);
+        let data_trb=data.filter(|_|len>0).map(|b|ring.push([b.iova as u32, (b.iova >> 32) as u32, len, TRB_DATA << 10 | (dir_in as u32) << 16 |1<<2]));
         let status_in = len == 0 || !dir_in;
         let addr = ring.push([0, 0, 0, TRB_STATUS << 10 | 1 << 5 | (status_in as u32) << 16]);
         self.doorbell(slot, 1);
-        let ev = self.wait_event(|e| trb_type(e) == EV_TRANSFER &&
-            ((e[0] as u64 | (e[1] as u64) << 32) == addr ||
-             ((e[3] >> 24) as u8 == slot && (e[3] >> 16 & 0x1f) == 1 && !matches!(code(e), 1 | 13))));
-        if code(&ev) == 6 {
-            // A rejected setup halts EP0 in xHCI. Its remaining TD must be
-            // skipped before the next SETUP (Linux xhci-ring.c stalled-ring cleanup).
-            let ring = self.ep0[slot as usize].as_ref().unwrap();
-            let dequeue = ring.buf.iova + ring.idx as u64 * 16 | ring.cycle as u64;
-            self.command([0, 0, 0, TRB_RESET_EP << 10 | 1 << 16 | (slot as u32) << 24]);
-            self.command([dequeue as u32, (dequeue >> 32) as u32, 0,
-                TRB_SET_DEQUEUE << 10 | 1 << 16 | (slot as u32) << 24]);
+        let td=ep0::Transfer{slot,setup:first,data:data_trb,status:addr};
+        let end=sys::after_ms(2000);
+        let mut progress=ep0::Progress::new(len);
+        loop {
+            let ev=self.try_wait_event(end,|e|td.matches(e)).expect("control transfer timeout");
+            match progress.observe(td,&ev).unwrap() {
+                ep0::Outcome::Complete(actual)=>{self.last_control_length=actual;return actual.is_some();}
+                ep0::Outcome::Pending=>continue,
+                ep0::Outcome::Error(_)=>{},
+            }
+            if code(&ev)==6 {
+                println!("USB EP0 slot {slot}: cold STALL setup{:02x?} state{}",setup,self.ep0_context(slot).0);
+                self.recover_ep0_stall(slot,sys::after_ms(1000)).expect("EP0 STALL cleanup");
+            }
+            return false;
         }
-        matches!(code(&ev), 1 | 13)
     }
 
     fn get_descriptor(&mut self, slot: u8, kind: u8, index: u8, len: u16, buf: &DmaBuffer) -> bool {
@@ -469,6 +495,7 @@ impl Xhci {
         -> Result<(), dross_rt::Error>
     {
         use dross_rt::Error;
+        self.completed_control_stall=None;
         if sys::clock() >= end { return Err(Error::TimedOut); }
         let len = u16::from_le_bytes([setup[6], setup[7]]) as u32;
         if data.is_none() != (len == 0) || data.is_some_and(|b| b.slice().len() < len as usize) {
@@ -480,21 +507,48 @@ impl Xhci {
         let first = ring.push([u32::from_le_bytes(setup[..4].try_into().unwrap()),
             u32::from_le_bytes(setup[4..].try_into().unwrap()),8,TRB_SETUP<<10|1<<6|trt<<16]);
         let data_trb = data.map(|b| ring.push([b.iova as u32,(b.iova>>32) as u32,len,
-            TRB_DATA<<10|(dir_in as u32)<<16]));
+            TRB_DATA<<10|(dir_in as u32)<<16|1<<2]));
         let last = ring.push([0,0,0,TRB_STATUS<<10|1<<5|((len == 0 || !dir_in) as u32)<<16]);
+        let td=ep0::Transfer{slot,setup:first,data:data_trb,status:last};
         self.doorbell(slot,1);
+        let mut progress=ep0::Progress::new(len);
         loop {
-            let event = self.try_wait_event(end,|event| {
-                let address = event[0] as u64 | (event[1] as u64)<<32;
-                trb_type(event)==EV_TRANSFER && (event[3]>>24) as u8==slot && (event[3]>>16&31)==1
-                    && (address==first || address==last || data_trb==Some(address))
-            }).ok_or(Error::TimedOut)?;
-            if code(&event)==1 && (event[0] as u64|(event[1] as u64)<<32)==last { return Ok(()); }
-            if code(&event)==13 { continue; } // Require the following Status-stage completion.
-            println!("USB resume EP0 slot {slot}: completion{} state{} setup{:02x?}",code(&event),
-                self.contexts[slot as usize].as_ref().map_or(0,|c|c.read32(self.ctx_size)&7),setup);
+            let event = self.try_wait_event(end,|event|td.matches(event)).ok_or(Error::TimedOut)?;
+            match progress.observe(td,&event).unwrap() {
+                ep0::Outcome::Complete(Some(actual)) if actual==len=>return Ok(()),
+                ep0::Outcome::Complete(actual)=>{
+                    println!("USB resume EP0 slot {slot}: length{actual:?} expected{len} setup{:02x?}",setup);
+                    return Err(Error::Busy);
+                }
+                ep0::Outcome::Pending=>continue,
+                ep0::Outcome::Error(_)=>{},
+            }
+            println!("USB resume EP0 slot {slot}: completion{} state{} setup{:02x?} event{:08x?} dequeue{:#x}",code(&event),
+                self.ep0_context(slot).0,setup,event,self.ep0_context(slot).1);
+            // A completed protocol STALL still fails the mandatory probe. Only
+            // its known failed TD may be skipped; no retry or reset-resume.
+            if code(&event)==6 {
+                self.recover_ep0_stall(slot,end)?;
+                self.completed_control_stall=Some((slot,setup));
+            }
             return Err(Error::Busy);
         }
+    }
+
+    fn ep0_context(&self,slot:u8)->(u8,u64) {
+        let Some(c)=self.contexts.get(slot as usize).and_then(Option::as_ref) else{return (0,0);};
+        (c.read32(self.ctx_size) as u8&7,
+            c.read32(self.ctx_size+8) as u64|(c.read32(self.ctx_size+12) as u64)<<32)
+    }
+    fn recover_ep0_stall(&mut self,slot:u8,end:u64)->Result<(),dross_rt::Error> {
+        let ring=self.ep0.get(slot as usize).and_then(Option::as_ref).ok_or(dross_rt::Error::NotFound)?;
+        let producer=ring.buf.iova+ring.idx as u64*16|ring.cycle as u64;
+        if let Err(failure)=ep0::recover_stall(&mut Ep0Host{x:self,slot,end},producer) {
+            println!("USB EP0 slot {slot}: STALL cleanup failed {failure:?} dequeue{:#x} producer{producer:#x}",self.ep0_context(slot).1);
+            return Err(if failure.completion.is_none() && sys::clock()>=end {dross_rt::Error::TimedOut}else{dross_rt::Error::Busy});
+        }
+        println!("USB EP0 slot {slot}: STALL cleaned, state3 dequeue{:#x}",self.ep0_context(slot).1);
+        Ok(())
     }
 
     fn enumerate(&mut self, port: usize) {
@@ -565,6 +619,7 @@ impl Xhci {
             return;
         }
         let d = buf.slice()[..18].to_vec();
+        let device_complete=self.last_control_length==Some(18);
         self.devices[slot as usize] = Some(hub::Device { path, speed, parent,
             hub: d[4]==9, descriptor: d.as_slice().try_into().unwrap() });
         let (vendor, product) = (u16::from_le_bytes([d[8], d[9]]), u16::from_le_bytes([d[10], d[11]]));
@@ -573,7 +628,7 @@ impl Xhci {
             return;
         }
         let total = u16::from_le_bytes([buf.slice()[2], buf.slice()[3]]).min(4096);
-        self.get_descriptor(slot, 2, 0, total, &buf);
+        let config_complete=self.get_descriptor(slot, 2, 0, total, &buf) && self.last_control_length==Some(total as u32);
         let cfg = buf.slice()[..total as usize].to_vec();
         let config_value = cfg[5];
         if d[4] == 9 {
@@ -644,6 +699,21 @@ impl Xhci {
         let input = self.input_context();
         let mut add = 1u32;
         let mut max_dci = 1;
+        let reset_config=parent.filter(|_|device_complete && config_complete)
+            .and_then(|_|usbd::hid_pm::Config::parse(&d.as_slice().try_into().unwrap(),speed,&cfg));
+        let mut reset_reports=Vec::new();
+        let mut reset_reports_ok=reset_config.is_some();
+        if let Some(c)=&reset_config {
+            for iface in &c.interfaces {
+                let [lo,hi]=iface.report_length.to_le_bytes();
+                if self.control(slot,[0x81,6,0,0x22,iface.number,0,lo,hi],Some(&buf))
+                    && self.last_control_length==Some(iface.report_length as u32) {
+                    reset_reports.push((iface.number,buf.slice()[..iface.report_length as usize].to_vec()));
+                } else {reset_reports_ok=false;break;}
+            }
+        }
+        let mut reset_class=Vec::new();
+        let first_endpoint=self.endpoints.len();
         for &(iface, hid, ep, mps, interval) in &found {
             if hid == Hid::DeckController {
                 let desc=deck_input::CONTROLLER_DESCRIPTOR;
@@ -667,9 +737,13 @@ impl Xhci {
             if let Some(f) = &format { println!("port {port}: mouse format read, wheel: {}", f.has_wheel()); }
             // Deck's mouse is not a boot-subclass interface: no SET_PROTOCOL.
             if matches!(hid,Hid::Keyboard | Hid::Mouse) {
-                self.control(slot, [0x21, 0x0b, u8::from(format.is_some()), 0, iface, 0, 0, 0], None);
+                let setup=[0x21, 0x0b, u8::from(format.is_some()), 0, iface, 0, 0, 0];
+                if self.control(slot,setup,None){reset_class.push(setup);}else{reset_reports_ok=false;}
             }
-            if hid != Hid::DeckController { self.control(slot, [0x21, 0x0a, 0, 0, iface, 0, 0, 0], None); }
+            if hid != Hid::DeckController {
+                let setup=[0x21, 0x0a, 0, 0, iface, 0, 0, 0];
+                if self.control(slot,setup,None){reset_class.push(setup);}
+            }
             let dci = ep * 2 + 1;
             add |= 1 << dci;
             max_dci = max_dci.max(dci);
@@ -694,11 +768,26 @@ impl Xhci {
             max_dci = max_dci.max(out.1).max(inp.1);
             (out, inp)
         });
+        // Temporary cold oracle for the exact leaf that STALLed the mandatory
+        // resume GET_STATUS in results/deck-20261104/boot88/camera/frame-0340.jpg.
+        // It neither bypasses that resume proof nor resets the device/port.
+        if (vendor,product)==(0x04d9,0x2013) {
+            let before=self.ep0_context(slot);
+            buf.write32(0,0xa5a5_a5a5);
+            let answered=self.control(slot,[0x80,0,0,0,0,0,2,0],Some(&buf));
+            let status=answered.then(||u16::from_le_bytes([buf.slice()[0],buf.slice()[1]]));
+            println!("USB keyboard cold status slot{slot}: before{before:x?} answered{answered} status{status:x?} after{:x?}",self.ep0_context(slot));
+        }
         self.ctx_w(&input, 0, 1, add);
         self.ctx_w(&input, 1, 0, path.slot0(speed, max_dci));
         self.ctx_w(&input, 1, 1, path.slot1());
         self.ctx_w(&input, 1, 2, path.slot2());
         self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24]);
+        if reset_reports_ok {
+            if let Some(config)=reset_config {
+                self.retain_hid_leaf(slot,config,cfg.clone(),reset_reports,reset_class,first_endpoint,&input);
+            }
+        }
         for e in self.endpoints.iter_mut().filter(|e| e.slot == slot) {
             queue(e);
         }

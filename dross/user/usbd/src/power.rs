@@ -252,6 +252,7 @@ impl Power {
         if x.try_command([0,0,0,23<<10],1000).is_none_or(|e|crate::code(&e)!=1) {return Err(Error::Busy);}
         self.stage="hub/device resume proof";
         x.resume_hubs()?;
+        x.refill_reset_hid();
         for (slot,context) in x.contexts.iter().enumerate() {
             if let Some(context)=context {
                 for dci in 1..=31 {
