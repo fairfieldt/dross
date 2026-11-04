@@ -20,14 +20,19 @@ def main():
          '--target', 'x86_64-unknown-none', '--target-dir', str(target)])
     binaries = target / 'x86_64-unknown-none/release'
     rootfs = io.BytesIO()
-    with tarfile.open(fileobj=rootfs, mode='w'):
-        pass
+    # Explicit captured metadata for the NBIO bridge; hardware discovery intake is separate.
+    discovery = (driver / 'platform/tests/data/steamdeck-lcd-discovery.bin').read_bytes()
+    with tarfile.open(fileobj=rootfs, mode='w') as archive:
+        entry = tarfile.TarInfo('discovery.bin')
+        entry.size = len(discovery)
+        entry.mode = 0o444
+        archive.addfile(entry, io.BytesIO(discovery))
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd']}
     files.update({'dross.elf': (binaries / 'dross').read_bytes(),
         'rootfs.tar': rootfs.getvalue(),
         'gpud': (driver / 'target/gpud-musl/bin/gpud').read_bytes(),
         'watchdog.seconds': b'120\n', 'boot.trace': b'1\n',
-        'init.conf': b'native usbd\ncheck gpud 0 probe --read-only 0000:04:00.0\nsleep 5000\nreboot\n'})
+        'init.conf': b'native usbd\ncheck gpud 0 probe --read-only --discovery /discovery.bin 0000:04:00.0\nsleep 5000\nreboot\n'})
     package(files, target, OUT)
 
 

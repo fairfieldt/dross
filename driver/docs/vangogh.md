@@ -74,6 +74,17 @@ VFCT VBIOS, read `RCC_CONFIG_MEMSIZE=0x400` (1024 MiB UMA), and exited 0. BAR0
 is a 256 MiB CPU aperture, BAR2 the 2 MiB doorbell aperture, and BAR5 512 KiB of
 registers. Native init rebooted cleanly afterward. The exact source, image and
 camera log are in `results/deck-20261103/boot20`; frame 25 includes the result.
+Boot 21 also accepted the imported, unmodified Linux NBIO 7.2 block through
+`gpud probe --read-only --discovery /discovery.bin 0000:04:00.0`. The explicitly
+supplied capture provides NBIF instance 0's segment bases. Its function table
+read 1024 MiB and revision 0, and returned HDP `0xe26/0xe27`, PCIe `0xe/0xf`
+and port `0x14/0x15` dword offsets. This bridge performs two bounded direct
+reads and offset queries, rejects unsupported versions/ranges and fails any
+unexpected write without issuing it. A Linux musl mock test checked the real
+capture, unchanged register memory and invalid ranges; host parser/probe
+regressions also passed. The cache/import hashes are in
+[PROVENANCE.md](../linux/PROVENANCE.md). Hardware discovery intake and the
+engine lifecycle remain separate work; the current probe uses captured data.
 No Van Gogh engine, ring or GPU composition has passed yet.
 
 The previously captured Deck VFCT does pass the existing VBIOS parser: exact

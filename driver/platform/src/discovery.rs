@@ -25,13 +25,17 @@ pub struct Ip {
 }
 
 impl Ip {
+    /// Segment base in Linux's register namespace, including indirect registers.
+    pub fn segment_base(&self, segment: usize) -> Result<u64> {
+        let base = *self.bases.get(segment).ok_or_else(|| bad("missing register segment"))?;
+        Ok(if self.wide { base & 0x3fff_ffff } else { base })
+    }
     /// Resolve a segment-relative dword register into a byte offset in a mapped
     /// BAR. Like Linux, v4 wide bases use their low 30 bits for MMIO; the raw
     /// address remains available above. This helper never performs an indirect
     /// register write or accepts a direct access beyond the BAR.
     pub fn register_offset(&self, segment: usize, register: u32, bar_len: usize) -> Result<usize> {
-        let base = *self.bases.get(segment).ok_or_else(|| bad("missing register segment"))?;
-        let base = if self.wide { base & 0x3fff_ffff } else { base };
+        let base = self.segment_base(segment)?;
         let offset = base
             .checked_add(register as u64)
             .and_then(|v| v.checked_mul(4))

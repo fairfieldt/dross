@@ -25,6 +25,7 @@ pub struct Options {
     pub dump_vbios: Option<PathBuf>,
     /// Skip everything that writes: VRAM, MM_INDEX, the MSI route.
     pub read_only: bool,
+    pub discovery: Option<Vec<u8>>,
 }
 
 /// Prints the probe and returns how many checks failed.
@@ -126,7 +127,7 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, dma: &dyn DmaSpace, opts:
     }
 
     if deck {
-        return Ok(failed + vangogh::probe(out, dev)?);
+        return Ok(failed + vangogh::probe(out, dev, opts.discovery.as_deref())?);
     }
 
     // Southern Islands registers and destructive checks are never used on Van Gogh.
@@ -357,7 +358,7 @@ mod tests {
         let d = d700();
         let dma = MockDma::new(&[0x10_0000..1 << 40]);
         let mut out = Vec::new();
-        let opts = Options { vfct: None, dump_vbios: None, read_only: true };
+        let opts = Options { vfct: None, dump_vbios: None, read_only: true, discovery: None };
         let failed = probe(&mut out, &d, &dma, &opts).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_eq!(failed, 0, "{text}");
@@ -374,7 +375,7 @@ mod tests {
         d.map(Region::Bar(2)).unwrap().write32(si::CONFIG_MEMSIZE as usize * 4, 0);
         let dma = MockDma::new(&[0x10_0000..1 << 40]);
         let mut out = Vec::new();
-        let opts = Options { vfct: None, dump_vbios: None, read_only: true };
+        let opts = Options { vfct: None, dump_vbios: None, read_only: true, discovery: None };
         assert_eq!(probe(&mut out, &d, &dma, &opts).unwrap(), 2);
     }
 }

@@ -12,11 +12,12 @@ const IMPORTED: &[&str] = &[
     "amdgpu/amdgpu_wb",
     "amdgpu/atom",
     "amdgpu/amdgpu_atombios",
+    "amdgpu/nbio_v7_2",
     "pm/legacy-dpm/si_dpm",
     "pm/legacy-dpm/si_smc",
     "pm/legacy-dpm/legacy_dpm",
 ];
-const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display"];
+const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display", "soc15"];
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "linux" {

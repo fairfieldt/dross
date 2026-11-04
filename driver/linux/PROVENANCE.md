@@ -92,3 +92,23 @@ Additional unmodified import for current-mode display handover: Linux commit
 The retained file is a source/reference import; the bounded current-mode adapter
 in `driver/shim/core/display.c` uses its vblank/flip sequence and preserves its AMD
 MIT license provenance. No connector-training or general modeset port is implied.
+
+
+## Van Gogh NBIO imports
+
+The retained `/tmp/linux-amd/amd` source cache supplies these unmodified files.
+All 72 AMD files already in this import matched that cache byte-for-byte before
+adding them. The NBIO function table runs through a bounded read-only bridge
+using explicit captured IP discovery metadata; physical boot 21 passed its
+memory/revision getters and register-offset queries. The shim header
+`amdgpu_nbio.h` retains its upstream function tables and omits the unused
+embedded RAS block definition.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_doorbell.h` | 43baa3fc530e3a22f458b2202c1b16db974de53b6d35e45d88514791ee4680a6 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v7_2.c` | d8b85807c1a5db098326c25f5438448c10fedc971eb1f9a5f1054ee0aa45ccbd |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v7_2.h` | 4a853adec3ebbe5144a10b2ed4c5af0822ef57b57a15bff1f97f25b4f98d0dbc |
+| `drivers/gpu/drm/amd/amdgpu/soc15_common.h` | 3bd3e7f95e5ff9637e4608be639355a3fa82b9dad6635623104f6e084e9bfda6 |
+| `drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_offset.h` | b27be322b67223c4e38addeedbbc5fa9612b869e266c023a54f784d45a49ae57 |
+| `drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_sh_mask.h` | 8da0f07db36a44c631ba338b6a13da8894593af6e45b2a24018e02a0aad8f4a5 |

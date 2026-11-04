@@ -14,6 +14,8 @@ mod proto;
 mod serve;
 mod si;
 mod vangogh;
+#[cfg(target_os = "linux")]
+mod soc15;
 mod retirement;
 #[cfg(target_os="linux")]
 mod display;
@@ -51,6 +53,9 @@ enum Command {
         /// Only read: no VRAM test, no MSI route.
         #[arg(long)]
         read_only: bool,
+        /// Captured IP discovery binary for a SoC15 register probe.
+        #[arg(long)]
+        discovery: Option<PathBuf>,
     },
     /// Have the GPU's DMA engine (no microcode needed) write a dword to VRAM and to an IOMMU-mapped host buffer.
     DmaSmoke {
@@ -92,8 +97,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Probe { address, vfct, dump_vbios, read_only } => {
-            let failed = run_probe(&address, &vfct, dump_vbios, read_only)?;
+        Command::Probe { address, vfct, dump_vbios, read_only, discovery } => {
+            let failed = run_probe(&address, &vfct, dump_vbios, read_only, discovery)?;
             if failed > 0 {
                 eprintln!("{failed} checks failed");
                 std::process::exit(1);
@@ -172,16 +177,17 @@ fn run_dma_smoke(_: &str) -> Result<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_probe(address: &str, vfct: &PathBuf, dump_vbios: Option<PathBuf>, read_only: bool) -> Result<u32> {
+fn run_probe(address: &str, vfct: &PathBuf, dump_vbios: Option<PathBuf>, read_only: bool, discovery: Option<PathBuf>) -> Result<u32> {
     use gpud_platform::{PciAddress, PciDevice, vfio};
     use std::io::Write;
 
     let addr: PciAddress = address.parse()?;
+    let discovery = discovery.map(std::fs::read).transpose()?;
     let mut out = std::io::stdout().lock();
     if gpud_platform::on_dross() {
         let (dma, dev) = gpud_platform::open(addr, 1 << 20..1 << 40)?;
         writeln!(out, "dross      reset {:?}", dev.reset_capability())?;
-        let opts = probe::Options { vfct: std::fs::read(vfct).ok(), dump_vbios, read_only };
+        let opts = probe::Options { vfct: std::fs::read(vfct).ok(), dump_vbios, read_only, discovery };
         return probe::probe(&mut out, &*dev, &*dma, &opts);
     }
     let group = vfio::iommu_group(addr)?;
@@ -210,11 +216,11 @@ fn run_probe(address: &str, vfct: &PathBuf, dump_vbios: Option<PathBuf>, read_on
         }
         Err(e) => writeln!(out, "bus reset  unavailable ({e})")?,
     }
-    let opts = probe::Options { vfct: std::fs::read(vfct).ok(), dump_vbios, read_only };
+    let opts = probe::Options { vfct: std::fs::read(vfct).ok(), dump_vbios, read_only, discovery };
     probe::probe(&mut out, &dev, &container, &opts)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_probe(_: &str, _: &PathBuf, _: Option<PathBuf>, _: bool) -> Result<u32> {
+fn run_probe(_: &str, _: &PathBuf, _: Option<PathBuf>, _: bool, _: Option<PathBuf>) -> Result<u32> {
     anyhow::bail!("gpud probe needs Linux (VFIO)")
 }

@@ -16,6 +16,14 @@ extern "C" {
 
 struct amdgpu_device;
 
+struct gpud_nbio_info {
+	uint32_t memsize, revision, hdp_request, hdp_done;
+	uint32_t pcie_index, pcie_data, port_index, port_data;
+};
+/* Only NBIO 7.2.0 direct reads and register-offset queries; no device creation or writes. */
+int gpud_nbio_probe(void *mmio, size_t length, const uint32_t *bases, size_t count,
+		   uint32_t version, struct gpud_nbio_info *out);
+
 struct gpud_platform {
 	void *ctx;
 	/* level: 3 error, 4 warning, 5 notice, 6 info, 7 debug */

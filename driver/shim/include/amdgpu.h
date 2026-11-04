@@ -24,6 +24,8 @@
 #include "amdgpu_wb.h"
 #include "clearstate_defs.h"
 #include "amdgpu_rlc.h"
+#include "amdgpu_nbio.h"
+#include "amdgpu_doorbell.h"
 
 /* ---- module parameters (amdgpu_drv.c), at their defaults ---- */
 extern int amdgpu_pcie_gen2;
@@ -573,6 +575,12 @@ struct amdgpu_device {
 	resource_size_t rmmio_base;
 	resource_size_t rmmio_size;
 	void __iomem *rmmio;
+	struct { u32 reg_offset; resource_size_t bus_addr; struct amdgpu_bo *bo; } rmmio_remap;
+	struct amdgpu_doorbell doorbell;
+	struct amdgpu_nbio nbio;
+	u32 *reg_offset[MAX_HWIP][HWIP_MAX_INSTANCE];
+	u32 ip_versions[MAX_HWIP][HWIP_MAX_INSTANCE];
+	struct amdgpu_ip_map_info ip_map;
 	spinlock_t mmio_idx_lock;
 	struct amdgpu_reg_access reg;
 	struct amdgpu_clock clock;
@@ -614,6 +622,10 @@ struct amdgpu_device {
 };
 static inline struct drm_device *adev_to_drm(struct amdgpu_device *adev) { return &adev->ddev; }
 static inline struct amdgpu_device *drm_to_adev(struct drm_device *ddev) { return container_of(ddev, struct amdgpu_device, ddev); }
+static inline u32 amdgpu_ip_version(const struct amdgpu_device *adev, u8 ip, u8 inst)
+{
+	return adev->ip_versions[ip][inst] & ~0xffU;
+}
 
 /* ---- VRAM the firmware uses (amdgpu_ttm.h): kept out of gpud's client VRAM ---- */
 enum amdgpu_resv_region_id {

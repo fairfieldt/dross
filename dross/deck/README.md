@@ -241,7 +241,8 @@ zero-length-packet termination. This verifies native channel-to-USB-to-network
 traffic independently of the physical acceptance above; IP-service integration
 and throughput remain untested.
 
-gpud currently imports only SI hardware blocks. Van Gogh needs modern
+gpud currently initializes SI engine blocks; its NBIO 7.2 register bridge is
+the first accepted modern block. Van Gogh needs modern
 GFX/GMC/IH/SDMA, firmware/PSP/SMU handling, APU memory support and a new display
 handoff. Preserve the D700 path while extending the platform and driver.
 The new [Van Gogh source map and discovery intake](../../driver/docs/vangogh.md)
@@ -252,7 +253,11 @@ pass. `python3 deck/build-gpu-probe.py` builds a bounded native Linux-ABI image
 with the musl gpud and `probe --read-only 0000:04:00.0`. Physical boot 20 passed:
 the correct VFCT VBIOS, BAR5 register mapping, `RCC_CONFIG_MEMSIZE=0x400` and
 1024 MiB UMA, followed by gpud exit 0 and clean reset. Engine initialization
-and GPU composition remain pending.
+and GPU composition remain pending. Boot 21 additionally passed the unmodified
+Linux NBIO function table with the explicitly supplied captured discovery
+binary; the GPU probe build now includes it as `/discovery.bin`. This is a
+register-access bridge, with automatic hardware discovery and initialization
+still pending. Source, Linux mock checks and camera evidence are in `boot21`.
 
 SteamOS reports a 32-bit HPET main counter on this Deck. TSC calibration now
 reads the reported counter width and computes elapsed HPET ticks across a

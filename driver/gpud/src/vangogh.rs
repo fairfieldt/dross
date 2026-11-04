@@ -8,12 +8,27 @@ pub const REGISTER_BAR: u8 = 5;
 // Linux amdgpu_discovery.c uses this dword offset on Van Gogh as well.
 const RCC_CONFIG_MEMSIZE: usize = 0xde3;
 
-pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice) -> anyhow::Result<u32> {
+pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, discovery: Option<&[u8]>) -> anyhow::Result<u32> {
     let regs = dev.map(Region::Bar(REGISTER_BAR))?;
     anyhow::ensure!(regs.len() >= (RCC_CONFIG_MEMSIZE + 1) * 4, "Van Gogh MMIO BAR is too short");
     let mib = regs.read32(RCC_CONFIG_MEMSIZE * 4);
     writeln!(out, "RCC_CONFIG_MEMSIZE               {:#010x}", mib)?;
     writeln!(out, "UMA carveout {mib} MiB")?;
+    if let Some(bytes) = discovery {
+        let discovery = gpud_platform::discovery::Discovery::parse(bytes)?;
+        let ip = discovery.ips.iter().find(|ip| ip.hw_id == 108 && ip.die == 0 && ip.instance == 0)
+            .ok_or_else(|| anyhow::anyhow!("discovery has no primary NBIO"))?;
+        #[cfg(target_os = "linux")]
+        {
+            let info = crate::soc15::nbio_probe(&regs, ip)?;
+            anyhow::ensure!(info.memsize == mib, "NBIO/absolute memory-size disagreement");
+            writeln!(out, "NBIO 7.2.0 memsize {} MiB, revision {}", info.memsize, info.revision)?;
+            writeln!(out, "NBIO HDP {:#x}/{:#x}, PCIe {:#x}/{:#x}, port {:#x}/{:#x}",
+                info.hdp_request, info.hdp_done, info.pcie_index, info.pcie_data, info.port_index, info.port_data)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = ip; anyhow::bail!("NBIO hardware probe requires the Linux ABI"); }
+    }
     writeln!(out, "Van Gogh engine initialization is pending")?;
     Ok((mib == 0 || mib == u32::MAX) as u32)
 }
@@ -33,7 +48,7 @@ mod tests {
         // Deliberately provide no DMA address space and no BAR2. Mapping either fails.
         let dma = MockDma::new(&[]);
         let mut out = Vec::new();
-        let opts = crate::probe::Options { vfct: None, dump_vbios: None, read_only: true };
+        let opts = crate::probe::Options { vfct: None, dump_vbios: None, read_only: true, discovery: None };
         assert_eq!(crate::probe::probe(&mut out, &dev, &dma, &opts).unwrap(), 0);
         assert!(String::from_utf8(out).unwrap().contains("UMA carveout 1024 MiB"));
         assert!(dma.mappings().is_empty());
@@ -45,7 +60,7 @@ mod tests {
         let dev = MockDevice::new("0000:04:00.0".parse().unwrap(), 0x1002, DEVICE, &[]);
         let dma = MockDma::new(&[]);
         let mut out = Vec::new();
-        let opts = crate::probe::Options { vfct: None, dump_vbios: None, read_only: false };
+        let opts = crate::probe::Options { vfct: None, dump_vbios: None, read_only: false, discovery: None };
         let error = crate::probe::probe(&mut out, &dev, &dma, &opts).unwrap_err();
         assert!(error.to_string().contains("read-only"));
         let error = crate::dma_smoke::run(&mut out, &dev, &dma).unwrap_err();
