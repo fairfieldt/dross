@@ -477,7 +477,8 @@ impl Device {
 
     /// Logs the GPU's state for a stall: CP, RLC, ring pointers, GART and VM faults.
     pub fn dump(&self) {
-        // SAFETY: adev is valid; the dump only reads registers and ring memory.
+        // SAFETY: adev is valid; register/ring reads and bounded SMU telemetry
+        // queries leave power policy unchanged. The caller excludes transitions.
         if self.down.load(Ordering::Acquire) { return; }
         if self.vangogh {
             if let Err(error) = self.display_snapshot("debug") {

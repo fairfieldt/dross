@@ -181,6 +181,62 @@ static int read_sensor(void *handle, int idx, void *data, int *size)
 
 static const struct amd_pm_funcs pm_funcs = { .read_sensor = read_sensor };
 
+static void dump_metric(struct amdgpu_device *adev, const char *tag,
+			const SmuMetricsTable_t *m)
+{
+	/* Clock/voltage units and raw metrics follow vangogh_get_gpu_metrics_v2_4.
+	 * Leave activity/power/sample fields raw rather than inventing conversions. */
+	dev_info(adev->dev, "SMU snapshot %s: gfx_MHz=%u soc_MHz=%u mem_MHz=%u activity_raw=%u vddgfx_mV=%u vddsoc_mV=%u socket_power_raw=%u gfx_power_raw=%u gfx_current_raw=%u temp_mC=%u throttler_raw=%#x\n",
+		tag, m->GfxclkFrequency, m->SocclkFrequency, m->MemclkFrequency,
+		m->GfxActivity, m->Voltage[2], m->Voltage[1], m->CurrentSocketPower,
+		m->Power[2], m->Current[2], m->GfxTemperature * 10, m->ThrottlerStatus);
+}
+
+/* Diagnostic queries only: Linux vangogh_emit_clk_levels uses 0x1b for its
+ * current GFX clock while the sensor uses Current.GfxclkFrequency. Compare
+ * both without assuming either reports an independently measured clock.
+ * The existing mutex covers four mailbox requests and their shared table.
+ * Each response wait is bounded to 100 ms; abort this snapshot on any error.
+ */
+void gpud_vangogh_pm_dump(struct amdgpu_device *adev)
+{
+	struct vangogh_pm *pm = adev->powerplay.pp_handle;
+	u32 clock, low, high;
+	const char *stage = "GFX frequency query";
+	int r;
+	if (adev->asic_type != CHIP_VANGOGH || !pm || !adev->pm.dpm_enabled) return;
+	mutex_lock(&adev->pm.mutex);
+	if (pm->suspended) goto done;
+	r = message(adev, PPSMC_MSG_GetGfxclkFrequency, 0, &clock); if (r) goto failed;
+	stage = "feature low query";
+	r = message(adev, PPSMC_MSG_GetEnabledSmuFeatures, 0, &low); if (r) goto failed;
+	stage = "feature high query";
+	r = message(adev, PPSMC_MSG_GetEnabledSmuFeatures, 1, &high); if (r) goto failed;
+	stage = "metrics query";
+	pm->metrics_time = 0;
+	r = read_metrics(pm); if (r) goto failed;
+	dev_info(adev->dev, "SMU snapshot: gfx_query_MHz=%u features=%#llx interface=%u host_monotonic_ns=%llu\n",
+		clock, (unsigned long long)(((u64)high << 32) | low), pm->interface_version,
+		(unsigned long long)pm->metrics_time);
+	if (pm->interface_version < SMU13_DRIVER_IF_VERSION) {
+		const SmuMetrics_legacy_t *m = &pm->legacy;
+		dev_info(adev->dev, "SMU snapshot legacy: gfx_MHz=%u soc_MHz=%u mem_MHz=%u activity_raw=%u vddgfx_mV=%u vddsoc_mV=%u socket_power_raw=%u gfx_power_raw=%u gfx_current_raw=%u temp_mC=%u throttler_raw=%#x; no average table\n",
+			m->GfxclkFrequency, m->SocclkFrequency, m->MemclkFrequency,
+			m->GfxActivity, m->Voltage[2], m->Voltage[1], m->CurrentSocketPower,
+			m->Power[2], m->Current[2], m->GfxTemperature * 10, m->ThrottlerStatus);
+	} else {
+		dump_metric(adev, "current", &pm->metrics.Current);
+		dump_metric(adev, "average", &pm->metrics.Average);
+		dev_info(adev->dev, "SMU snapshot: sample_start_raw=%u sample_stop_raw=%u\n",
+			pm->metrics.SampleStartTime, pm->metrics.SampleStopTime);
+	}
+	goto done;
+failed:
+	dev_err(adev->dev, "SMU snapshot unavailable at %s: %d\n", stage, r);
+done:
+	mutex_unlock(&adev->pm.mutex);
+}
+
 static int validate_clocks(const DpmClocks_t *c)
 {
 	if (!c->MinGfxClk || c->MinGfxClk > c->MaxGfxClk || c->MaxGfxClk > 10000 ||

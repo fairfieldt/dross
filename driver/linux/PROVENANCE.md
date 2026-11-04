@@ -255,6 +255,19 @@ Linux’s APU direct-load path; this does not enable GFXOFF or GPU suspend.
 | `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu11_driver_if_vangogh.h` | d3974daf644ac34a09a79144e2d6a8c3b72f91f61887b283b5a5a74140c989c5 |
 | `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_5_pmfw.h` | a356c9a974cbacd66bd4799e83ffad3d6566097bf5c26d48bbcc95bf60f5f2ce |
 
+The native `SIGUSR1` SMU diagnostic also follows the same pinned Linux
+`pm/swsmu/smu11/vangogh_ppt.c`: `vangogh_emit_clk_levels` queries
+`GetGfxclkFrequency`, while `vangogh_get_gpu_metrics_v2_4` exposes separate
+current/average metrics. The helper queries features and refreshes the existing
+metrics buffer under its mutex, without policy writes or normal-loop polling.
+Unknown metric units remain raw. Primary source and exact snapshot evidence:
+`results/deck-20261104/gpu-smu-diag-1/` and `boot85/`.
+
+| Reference (no additional C import) | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/pm/swsmu/smu11/vangogh_ppt.c` | 06bfecc934bcd3aead979093e9f4ad7febdf21d7e038f6d5d0186789d9b17dcb |
+| `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_5_ppsmc.h` | 37cb775fce8e5538955905ab28a5d1eff7a3226ea474cb301a96bbacc3d5a394 |
+
 ## DCN301 read-only readiness register definitions
 
 Unmodified Linux 7.3-rc7 commit 24a19b953e2a offset definitions. The register

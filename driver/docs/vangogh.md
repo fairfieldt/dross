@@ -503,3 +503,20 @@ sample windows and raw files under `results/deck-20261104/boot83/`.
 The musl build and 10 gpud plus 17 platform host tests
 passed. Neither this retained engine cycle nor its throughput improvement
 proves platform S3 or DCN power-loss recovery.
+
+The existing `SIGUSR1` debug dump also queries the Van Gogh SMU under its
+mailbox mutex. It compares `GetGfxclkFrequency` with fresh current/average
+metrics, records enabled features and raw throttle flags, and labels clock,
+voltage and temperature units. Ambiguous power/activity/sample fields remain
+raw. Its four telemetry requests use the existing 100 ms response waits and
+stop at the first error. It adds no normal-loop polling or policy writes;
+startup before PM initialization skips the helper.
+
+Boot 85 accepted five dumps around the same retained-client/window checks.
+The hot steady sample at 89.300 s reported 1,600 MHz from the direct query,
+1,600/1,599 MHz from current/average metrics, 700 mV, unchanged enabled
+features and zero throttle flags. This rules out a stale current-frequency
+field alone, while leaving the effective-clock/voltage discrepancy unresolved.
+The cold/hot fixtures passed exact readback at 9,119/6,474 frames. Evidence is
+in `results/deck-20261104/boot85/` and `gpu-smu-diag-1/`. The diagnostic does
+not establish the cause or justify changing firmware policy.

@@ -30,6 +30,7 @@
 #include "nvd.h"
 #include "soc15_common.h"
 #include "soc15.h"
+#include "vangogh_pm.h"
 #include "gc/gc_10_1_0_offset.h"
 #include "gc/gc_10_1_0_sh_mask.h"
 
@@ -81,6 +82,7 @@ void gpud_vangogh_gfx_status(struct amdgpu_device *adev)
 		RREG32_SOC15(GC, 0, mmRLC_CNTL), RREG32_SOC15(GC, 0, mmRLC_PG_CNTL));
 	dev_info(adev->dev, "GFX: CG override %#x CP sleep %#x\n", RREG32_SOC15(GC, 0, mmRLC_CGTT_MGCG_OVERRIDE),
 		RREG32_SOC15(GC, 0, mmCP_MEM_SLP_CNTL));
+	gpud_vangogh_pm_dump(adev);
 }
 
 int gpud_vangogh_read_register(struct amdgpu_device *adev, u32 reg, u32 *value)
