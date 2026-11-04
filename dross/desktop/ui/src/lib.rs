@@ -17,6 +17,8 @@ mod ui;
 mod widget;
 pub mod widgets;
 
+include!(concat!(env!("OUT_DIR"), "/messages.rs"));
+
 pub use backend::{Backend, BackendError, BackendEvent, Headless};
 pub use oscar_desktop::canvas::Rect;
 pub use oscar_desktop::protocol::{Input, Key, Mods};
@@ -27,6 +29,6 @@ pub use theme::Theme;
 pub use tree::{AnyId, Id};
 pub use ui::{Event, Info, Ui, UiOptions};
 pub use widget::{
-    Action, Container, Cx, DefaultRole, Handled, InputEvent, Proposal, Role, Semantics, Size,
+    Action, Anchor, Container, Cx, DefaultRole, Handled, InputEvent, Proposal, Role, Semantics, Size,
     Widget,
 };

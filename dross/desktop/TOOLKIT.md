@@ -201,6 +201,7 @@ and semantics.
 | `ProgressBar` | Determinate and indeterminate |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
 | `List` | Virtualized; single and multiple selection; type-ahead |
+| `Document` | Long read-only text in sections: styled blocks, selection across them, rows, links and Copy buttons |
 | `Menu`, `MenuBar`, context menu | Popups; shortcuts displayed per locale |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers |
 | `Tooltip` | Only for controls whose meaning or text is otherwise hidden |

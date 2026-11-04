@@ -1,7 +1,7 @@
 //! Drawing for controls: logical coordinates relative to the control, clipped to it.
 use crate::{Rect, Theme};
 use oscar_desktop::canvas::Canvas;
-use oscar_text::{Editor, TextLayout, TextSystem};
+use oscar_text::{Bounds, Editor, Mark, RichLayout, TextLayout, TextSystem};
 
 pub struct PaintCx<'a> {
     pub(crate) canvas: &'a mut Canvas,
@@ -121,6 +121,46 @@ impl PaintCx<'_> {
                 color,
                 clip,
             );
+        });
+    }
+    /// Draws styled text with its corner at a logical position, in `color` where it has none of
+    /// its own. `lines` limits it to the first lines, and `only` to a rectangle given as text
+    /// geometry is. With `only`, all of it is in `color`, as selected text is.
+    pub fn rich_text(
+        &mut self,
+        layout: &RichLayout,
+        x: i32,
+        y: i32,
+        color: u32,
+        lines: Option<usize>,
+        only: Option<Bounds>,
+    ) {
+        let (px, py) = self.text_origin(x, y);
+        let clip = match only {
+            Some(r) => self.clip.intersect(Rect::new(
+                px.saturating_add(r.x),
+                py.saturating_add(r.y),
+                r.width,
+                r.height,
+            )),
+            None => self.clip,
+        };
+        let canvas = &mut *self.canvas;
+        let forced = only.is_some();
+        self.text.paint_rich(layout, px, py, lines, |mark| match mark {
+            Mark::Glyph { mask, color: own } => canvas.mask(
+                mask.x,
+                mask.y,
+                mask.width,
+                mask.height,
+                mask.coverage,
+                own.filter(|_| !forced).unwrap_or(color),
+                clip,
+            ),
+            Mark::Line { bounds, color: own } => canvas.fill(
+                Rect::new(bounds.x, bounds.y, bounds.width, bounds.height).intersect(clip),
+                own.filter(|_| !forced).unwrap_or(color),
+            ),
         });
     }
     /// Draws an editor's text with its corner at a logical position.
