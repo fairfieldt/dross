@@ -124,13 +124,17 @@ Other LPC functions receive no exemption. Its BAR0 is a write-only IOAPIC base;
 this owner never probes, saves, writes or restores it as an endpoint BAR.
 
 The boot probe requires the 8237 I/O decode and FCH MMIO decode already enabled,
-a non-floating DMA page register, documented eSPI master capability, neither
-eSPI upstream-memory posting nor reset active, and ROM-copy DMA neither running
-nor reporting error. Unknown/zero/all-ones eSPI decode refuses ownership. ROM
+a non-floating DMA page register, documented eSPI master capability, reset
+inactive, and ROM-copy DMA neither running nor reporting error. Fresh slave0
+configuration must match the accepted General 0x9b2c000f and Peripheral 0x1113,
+with bus mastering disabled and the peripheral channel enabled/ready. The
+host upstream-memory permission may remain enabled because the target cannot
+generate bus-master cycles with its own BME clear. Unknown/zero/all-ones eSPI decode refuses ownership. ROM
 B8 is read only: writing its start bit or replaying reserved bits could start
 a transfer. The eSPI reset bit would flush/reset the EC link and is never used;
-an enabled upstream-memory path requires its own supported owner and refuses
-this policy. No eSPI configuration or ROM-DMA register is written.
+an unknown upstream-memory owner refuses this policy. Host/slave BME, channel
+enables, clock, I/O mode, resets and ROM-DMA registers are never written.
+Configuration GETs use the bounded command-mailbox ownership described below.
 
 Only then does the owner close and read back LPC config40.LegacyDmaEnable bit2
 and config78.LDRQ0Enable bit2, preserving unrelated controls. The cited PPR
@@ -149,10 +153,14 @@ their availability does not permit starting a controller transfer. Explicit
 System/MMIO capabilities remain trusted platform owners rather than an ISA
 DMA allocation interface.
 
-Every preflight rechecks this proof read-only after AML `_PTS`, and again with
-APs parked before AMDVI stops. Firmware wake re-establishes the known unused
+Every preflight obtains a new bounded configuration GET after AML `_PTS`, and
+again with APs parked before AMDVI stops. Validation writes the command mailbox
+and temporarily masks/restores its command interrupt; it never changes sleep,
+channel, BME, legacy request gates or controller reset state. Firmware wake re-establishes the known unused
 controller state before AMDVI resumes, while requiring unchanged identity,
-SPI/decode and inactive independent ROM/eSPI paths. Any uncertainty refuses
+SPI/decode, fresh target BME0 and inactive ROM-copy DMA. Captured masked
+IOAPIC routes are restored before this query, and it completes before retained
+AMDVI resumes. A no-sleep return uses the stricter ordinary Owned state. Any uncertainty refuses
 preflight or fail-stops the wake path. The LPC BDF is supplied to pcid as
 kernel-owned only after the complete boot proof succeeds.
 
@@ -173,12 +181,144 @@ config40/78/B8, PMx000/004, ESPIx2c/34; Intel 8237A 231466 Master Clear and
 software-request semantics; Linux24a19b953e2a `arch/x86/kernel/i8237.c`,
 `drivers/pci/pci-driver.c`, `kernel/power/suspend.c`, and AMD IOMMU syscore PM.
 
-The pure policy tests cover gate-before-reset ordering, no ROM/eSPI writes,
+The pure policy tests cover gate-before-reset ordering, no ROM/eSPI enable writes,
 unknown/active-path rejection before writes, failed gate/mask readback, exact
 identity/decode, changed-state refusal, and I/O reservation boundaries. Native
-boot probe/readback acceptance is required before any Deck ENTER test.
+boot ownership/readback passed in boot91; native post-`_PTS` validation,
+FirmwareWake and ENTER remain separate pending acceptance steps.
 
 ```
 rustc --edition 2024 --test kernel/src/pm_fch_policy.rs -o target/deck-fch-pm/policy-tests
 target/deck-fch-pm/policy-tests
 ```
+
+Boot82 reached the normal desktop and passed a fresh exact wired transfer, but
+correctly refused LPC ownership: host eSPI control1 was 0x12ff02, with its
+upstream-memory permission enabled. The cap/decode/ROM/8237 observations matched
+the documented profile; this does not prove an upstream requester is active or
+inactive. The refusal is named `EspiPermission`, separately from controller
+reset. LPC ownership and native ENTER remain blocked on a supported proof.
+
+An initial diagnostic can issue standard GET_CONFIGURATION for slave registers
+0x08 and 0x10 before userspace starts. Slave peripheral CFG0x10 bit2 is its
+independent bus-master enable; disabling it is distinct from disabling the
+peripheral channel, which also resets that channel. The diagnostic writes only
+the host command mailbox and acknowledges its completion bit. It never issues
+SET_CONFIGURATION, reset, virtual-wire commands or enable changes. Each
+ready/sent/completion wait is bounded to 100us as in coreboot's AMD controller
+implementation. An enabled command interrupt, existing error, timeout, failed
+acknowledgement or changed host configuration refuses the query. Unrelated
+VW/OOB/flash/error flags remain untouched. No controller cancel/reset is used
+to conceal a failed transaction.
+
+The PPR's upstream header-valid flag describes OOB/flash packets, not pending
+upstream-memory traffic, and is logged under that narrower name. Neither that
+flag nor the command-mailbox completion is a memory-DMA drain acknowledgement.
+The eSPI base specification additionally requires no outstanding non-posted
+completion before clearing the slave BME. Its HOST_RST_WARN/ACK handshake
+quiesces upstream requests as part of platform reset. After ACK the target
+cannot send peripheral traffic or host-domain SCI/SMI/IRQ virtual wires until
+PLTRST# is deasserted, so this is not a reversible preparation/abort drain.
+No new ownership exception follows
+merely from a query result.
+
+Primary source snapshots, URLs and hashes are in
+`results/deck-20261104/espi-review/`: Intel eSPI interface base specification
+327432-004 rev1.0 and 841685 rev1.6 (Peripheral Channel Configuration and Host Reset Warn), plus
+coreboot AMD `espi_util.c` at eab226a1c3f7ee496afbd88882f1e55f8f60ae6d.
+The original PPR55772-A1 documents the host command/status register layout.
+
+```
+rustc --edition 2024 --test kernel/src/pm_espi_query.rs -o target/deck-fch-pm/espi-query-tests
+target/deck-fch-pm/espi-query-tests
+```
+
+Boot84 preserved the retained setup without issuing a command: interrupt enable
+was 0xffffffff, interrupt status 0x10000010, and DN_TXHDR0 0x00100001. The
+guard returned InterruptOwner and the before/after snapshots matched. The
+status is sticky command-complete plus NO_RESPONSE; it is not a live DMA-busy
+indicator. Host control1 maps command events to IRQ 23 and errors to SMI, while
+the EC's target SCI virtual wire and ACPI SCI9 are distinct paths. The Intel
+base specification also allows NO_RESPONSE to a configuration read during
+initialization to indicate an absent target; absence is not inferred from this
+old flag alone.
+
+Boot86 added read-only historical DN_TXHDR1 command data/response
+and DN_TXHDR2, LPC PCI44/48, the eSPI first-four I/O decode windows, and FCH
+SMI90/98/c4. DN_TXHDR1 is explicitly historical: a value left by a completed
+or failed command cannot establish current slave BME. FIFO data ports 0x0c,
+0x18 and 0x7c are not read for this snapshot. LPC44 bit30 enables the ACPI
+62/66 pair. The eSPI diagnostic separately reports explicit generic-window
+coverage of each port and subtractive-decode permission; it does not resolve
+overlapping decode priority or silently assume absence of newer windows.
+SMI90 bit18 is the pending eSPI source146, SMI98 bit31 is global SMI-disable,
+and SMIc4 bits5:4 select source146 disable/SMI/NMI/IRQ13. None is acknowledged
+or changed. That snapshot retained the conservative query and LPC permission
+guards; no command-owner handoff followed merely from those observations.
+
+Boot86 captured historical CFG data 0x1113, explicit eSPI I/O windows covering
+both EC ports, and SMI 146 disabled/not pending. The overlapping LPC enable is
+not interpreted as absence of eSPI. The separate boot-only command handoff
+verifies CPU0/interrupts-off, the MADT-derived IRQ 23 route still masked, SMI 146
+disabled/not pending, the unchanged command23/error-SMI mapping, no active
+mailbox or OOB/flash header, and exactly the known completed slave0 GET_CFG10
+with sticky NO_RESPONSE. The historical data and all status bits are logged
+before any mutation. No slave state is inferred from the historical response.
+
+This handoff temporarily masks only host command-completion enable bit 28, verifies
+all other enables and setup unchanged, then deliberately services only the
+old command's done/NO_RESPONSE flags with W1C 0x10000010. Every unrelated
+VW/OOB/flash/error indication remains untouched. It runs the ordinary guarded
+GET_CONFIGURATION 0x08/0x10 operations with fresh completion/error checks and
+rechecks interrupt isolation between queries. It restores its saved enable
+bit on every Result failure, verifies all other enables, configuration and
+decode unchanged, and rechecks isolation. An unexpected other owner's setup
+change is reported, not overwritten by a stale snapshot. A failed interrupt
+enable restore fail-stops for watchdog recovery. No reset, channel enable,
+clock, I/O mode, BME, virtual-wire, SCI or global SMI setting changes.
+
+Native89 accepted the handoff and fresh GET 0x08=0x9b2c000f / GET 0x10=0x1113,
+restored INT_EN 0xffffffff and unchanged globals/slave/decode, with final status 0.
+Strict ACPI/EC/SCI, HID, wired transfers, storage parking and GPU/window checks
+continued normally. That image deliberately retained the ownership refusal.
+Native91 subsequently accepted the retained owner with kernel
+`b9d855b629e01819cb47f43505b4f76c94612ae00f0e7bccaab3a1ca3f4154b2`.
+`boot91/native-early-log.txt` records Boot and two Owned fresh query pairs,
+control40 changing 0x1c to 0x18, control78 staying 0x90, both mask nibbles 0xf,
+unchanged ROM 0x336d0004, and kernel ownership of 00:14.3. pcid received
+`[0002, 00a3]`. Strict ACPI/EC/SCI and input initialization continued; the
+original wired peer passed exact 131072-byte upload/download, storage parked,
+and exact Vulkan/scanout/window checks passed. These prove normal boot
+ownership, not post-`_PTS` or FirmwareWake behavior. No kernel PREFLIGHT or
+ENTER was run. Frozen source, 27 host tests and actual AMD8 QEMU S3 evidence
+are in `results/deck-20261104/kernel-lpc-owner-1/`; see
+[FCH provenance](FCH-PROVENANCE.md) for the register/source mapping.
+
+
+The retained configuration owner has distinct Boot, Owned and FirmwareWake
+states. Boot services only the accepted completed firmware GET10's recorded
+done/NO_RESPONSE. Ordinary Owned calls require clean command/error flags and
+the previous kernel-owned GET10 response; an unexpected done/error is not
+acknowledged as another boot fault. Every call obtains new 0x08/0x10 values and
+checks the exact saved host setup, decode, interrupt enables, IRQ 23 mask and
+SMI 146 state. A changed capability, BME, routing or error quarantines the owner.
+Its BDF, mappings and reservations remain held; no reset/reassignment/retry
+conceals the loss of proof.
+
+Only a real FACS resume selects FirmwareWake. With captured masked IOAPIC
+routing restored, it may reclaim an idle known firmware GET10 with no flags,
+done alone, or the accepted done/NO_RESPONSE pair; every other error/state
+refuses. Historical data never substitutes for fresh 0x08/0x10 validation. The
+existing unused 8237 policy is then re-established before AMDVI resumes/READY.
+The peripheral BME inventory is checked again after this platform validation.
+Failures after IOMMU stop fail-stop with all backing and gates retained.
+
+Once the eSPI configuration owner is attempted, MEM_PHYSICAL cannot create a
+new mapping overlapping its 0xfec20000..0xfec20fff page. The reservation survives
+quarantine; current AML grants do not overlap it. Trusted pcid filters the
+LPC kernel-owned BDF, and the existing 8237 I/O reservation stays permanent.
+AML's separate trusted ECAM fields can change LPC decode/LDRQ0, which is why
+preflight rechecks after `_PTS`. These checks exclude new bus-master generation
+under an exclusive unused-fabric owner. They are not an integrated
+posted-transaction drain acknowledgement for arbitrary earlier firmware DMA;
+firmware remains trusted across EBS and the S3 handoff, as in Linux.
