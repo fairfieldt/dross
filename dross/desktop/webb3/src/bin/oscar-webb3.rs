@@ -1,7 +1,7 @@
 //! oscar-webb3: a native program on dross. Bootstrap: `window`, `network` and `resolver` (the network service),
 //! `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
-//! `file/NAME`, values `webb3` (the server, HOST:PORT), `epoch` (the time at boot, for checking certificates), `width`,
-//! `height`, `locale`.
+//! `file/NAME`, values `webb3` (the server, HOST:PORT), `webb3-at` (with TLS, where to connect if not HOST; the server must
+//! still prove it is HOST), `epoch` (the time at boot, for checking certificates), `width`, `height`, `locale`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -18,7 +18,7 @@ use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
-use oscar_webb3::{App, HEIGHT, Net, WIDTH, http::Client, m};
+use oscar_webb3::{App, HEIGHT, Net, News, WIDTH, http::Client, m};
 
 fn random() -> [u8; 16] {
     let mut bytes = [0; 16];
@@ -51,7 +51,8 @@ fn connector(b: &Bootstrap) -> Result<MaybeTls<NativeNetwork>, String> {
     let Some(ca) = b.handle("ca") else { return Ok(MaybeTls::Plain(inner)) };
     let roots = read_text(ca).ok_or(String::from("no certificates"))?;
     BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
-    Ok(MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now)? }))
+    let peer = b.value("webb3-at").map(String::from);
+    Ok(MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now)?, peer }))
 }
 
 dross_rt::main!(main);
@@ -128,6 +129,15 @@ fn main(bootstrap: Handle) -> i32 {
                 if let Some((_, arrivals)) = &net {
                     let news: Vec<_> = arrivals.try_iter().collect();
                     for item in news {
+                        // How the connection is doing, for the log: counts and errors, not what the tasks say.
+                        match &item {
+                            News::Lists { sessions, machines, .. } => {
+                                println!("webb3: {} tasks, {} machines", sessions.len(), machines.len());
+                            }
+                            News::Offline(why) | News::Failed(why) => println!("webb3: {why}"),
+                            News::SignedOut => println!("webb3: the server refused the key"),
+                            _ => {}
+                        }
                         app.news(&mut ui, item);
                     }
                 }

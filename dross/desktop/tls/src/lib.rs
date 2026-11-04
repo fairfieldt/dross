@@ -71,11 +71,13 @@ pub fn config(roots: &[u8], now: fn() -> Option<u64>) -> Result<Arc<ClientConfig
     ))
 }
 
-/// Connections to `HOST:PORT` through `inner`, with TLS, for HOST's certificate.
+/// Connections to `HOST:PORT` through `inner`, with TLS, for HOST's certificate. With `peer`, the connection goes there
+/// instead, as for a server whose name leads somewhere this machine can't reach. It still has to prove it is HOST.
 #[derive(Clone)]
 pub struct TlsConnector<C> {
     pub inner: C,
     pub config: Arc<ClientConfig>,
+    pub peer: Option<String>,
 }
 
 impl<C: Connector> Connector for TlsConnector<C> {
@@ -86,7 +88,7 @@ impl<C: Connector> Connector for TlsConnector<C> {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let name = ServerName::try_from(host.to_string()).map_err(|e| failed(e.to_string()))?;
         let connection = UnbufferedClientConnection::new(self.config.clone(), name).map_err(|e| failed(e.to_string()))?;
-        let inner = self.inner.connect(address, timeout)?;
+        let inner = self.inner.connect(self.peer.as_deref().unwrap_or(address), timeout)?;
         let mut stream = TlsStream {
             connection,
             inner,
@@ -357,7 +359,7 @@ mod tests {
 
     fn client(authority: &Authority, now: fn() -> Option<u64>) -> TlsConnector<Tcp> {
         let roots = authority.certificate.pem();
-        TlsConnector { inner: Tcp, config: config(roots.as_bytes(), now).unwrap() }
+        TlsConnector { inner: Tcp, config: config(roots.as_bytes(), now).unwrap(), peer: None }
     }
     fn june_2030() -> Option<u64> {
         Some(JUNE_2030)
@@ -437,6 +439,22 @@ mod tests {
         let authority = authority();
         let (address, _server) = serve(&authority, "good.test", 2035, vec![], true);
         refused(&mut client(&authority, no_clock), &address);
+    }
+
+    #[test]
+    fn a_peer_still_has_to_prove_the_name() {
+        let authority = authority();
+        let (address, server) = serve(&authority, "good.test", 2035, vec![], true);
+        let mut connector = client(&authority, june_2030);
+        connector.peer = Some(address);
+        let mut stream = connector.connect("good.test:1", TIMEOUT).unwrap();
+        stream.write_all(b"hello", TIMEOUT).unwrap();
+        assert_eq!(read_all(&mut stream).unwrap(), b"hello");
+        assert!(server.join().unwrap());
+        let (address, _server) = serve(&authority, "other.test", 2035, vec![], true);
+        let mut connector = client(&authority, june_2030);
+        connector.peer = Some(address);
+        assert!(refused(&mut connector, "good.test:1").contains("certificate"));
     }
 
     #[test]

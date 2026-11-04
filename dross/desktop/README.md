@@ -101,7 +101,9 @@ native oscar-launcher ... @module/oscar-webb3=module/oscar-webb3 @webb3net=grant
 ```
 
 With a `ca` grant, a memory object of PEM certificates, webb3 uses TLS 1.3 and trusts only those. Pass `%epoch=$boot-epoch`
-for checking dates; without it no certificate is accepted. Without a `ca` grant it uses plain HTTP.
+for checking dates; without it no certificate is accepted. `webb3/ca/roots.pem` has the roots for Let's Encrypt, which
+signs `webb3.tdf.sh`. With `%webb3-at=ADDRESS:PORT` it connects there, for a server whose name leads somewhere this
+machine can't reach, and the server must still prove it is the name in `webb3`. Without a `ca` grant it uses plain HTTP.
 
 ## Oscar chat
 
