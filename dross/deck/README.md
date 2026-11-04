@@ -6,7 +6,7 @@ prepared in `../dross-deck-integration`. Its fresh desktop build through
 `e927f0a` and emulated S3 checks pass;
 boot96 also accepted exact native rendering, Memory imports, physical scanout,
 retained window pause/resume and a 1 MiB Ethernet round trip on that image.
-The final service-broker commit compiles; its combined native check is pending.
+The final service-broker image builds; its combined native check is pending.
 
 The LCD Deck now runs a landscape GPU-composited desktop with a real Unix
 shell, native shared-window input and dock Ethernet/SSH. The driver uses the
@@ -49,6 +49,11 @@ and bus mastering disabled on the slave. Native kernel sleep preflight and
 physical S3 still require separate evidence. Boot92 accepted a complete
 driver preparation/abort cycle, including checked dock-keyboard reset and
 touch resume; physical input after that cycle remains unverified.
+Boot98 attempted the guarded entry path but returned no visible entry, wake or
+recovery acknowledgement. Watchdog, charger cycling and a brief Power press
+did not restore observed access; a hard power cycle was requested. Physical
+S3 and its recovery remain unaccepted. RTC alarm encoding is being checked
+against the FCH documentation before another attempt.
 
 ## Hardware and recovery
 

@@ -72,7 +72,8 @@ Neither fixture's zero exit alone proves retained client state or display
 output. Boot83's corrected Linux IP ordering improved post-cycle rendering
 to 6,582–6,721 exact frames per 15 seconds, compared with the earlier 1,340 at
 200 MHz. Post-cycle voltage, power and idle clocks remain abnormal and work
-remains 26–28% below cold startup. Full system sleep has not yet been tested.
+remains 26–28% below cold startup. The guarded boot98 entry attempt did not
+return observable entry/wake/recovery evidence; full system sleep is unaccepted.
 
 The optional touch path has CPU ordering/failure coverage. Boots86/87/92
 accepted its pause and resume acknowledgements. Physical input after this
@@ -113,3 +114,11 @@ The host model covers both ENTER outcomes and failure at each recovery stage.
 `system-pmcheck no-sleep-restored\n` is the distinct acknowledgement after a
 complete no-sleep recovery; a sleep-success image must not accept it as ready.
 This native ENTER path still needs hardware evidence.
+
+Boot97's display and Ethernet became unavailable after the PCI handoff.
+Its reset timing is consistent with the planned validation reset, but an
+early failed require could also reset promptly; no validation result is
+accepted. Boot98 independently repeated the kernel preflight gates before
+its entry attempt. It did not recover observable access through the RTC,
+watchdog, charger cycle or a brief Power press, so no actual entry or wake
+is established. Its sources and recovery observations are archived separately.
