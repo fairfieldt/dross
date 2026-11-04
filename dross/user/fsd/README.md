@@ -24,7 +24,7 @@ Supported filesystem blocks are 1, 2 and 4 KiB; device blocks are power-of-two
 sizes from 512 through 4096 bytes. The recommended image profile is:
 
 ```
-mkfs.ext4 -b 4096 -O ^orphan_file,^metadata_csum_seed IMAGE
+mkfs.ext4 -b 4096 IMAGE
 ```
 
 Do this only on a newly created disposable image or a volume you intend to format.
@@ -32,11 +32,11 @@ Do this only on a newly created disposable image or a volume you intend to forma
 The adapter rejects unknown compatible, incompatible and read-only-compatible
 feature bits. It also rejects multi-mount protection, external journals, encryption,
 inline data, bigalloc and other features outside lwext4's supported masks.
-Read-only mounts also accept `metadata_csum_seed` and a clean `orphan_file`
-filesystem with no pending orphan recovery. Stored checksum seeds are used for
-filesystem metadata; changing the UUID does not change that seed. Writable mounts
-still reject these two features and require an internal journal. Linux's tune2fs can remove them:
-`tune2fs -O ^orphan_file,^metadata_csum_seed DEVICE`, with the filesystem clean and unmounted. Read-only mounts reject a journal
+Both kinds of mount accept `metadata_csum_seed` and `orphan_file`, which `mkfs.ext4` enables by
+default. Stored checksum seeds are used for filesystem metadata; changing the UUID does not change
+that seed. A writable mount uses the classic orphan chain rather than the orphan file, and refuses a
+filesystem with entries pending in the orphan file. Writable mounts require an internal journal.
+Read-only mounts reject a journal
 that needs recovery; a writable mount recovers the journal before serving requests.
 There is no fallback that writes an unsupported volume.
 

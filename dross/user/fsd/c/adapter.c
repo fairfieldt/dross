@@ -171,8 +171,7 @@ int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
     uint32_t compat=to_le32(sb->features_compatible),inc=to_le32(sb->features_incompatible),ro=to_le32(sb->features_read_only);
     /* orphan_file can be ignored only for clean, read-only filesystems without
      * ORPHAN_PRESENT. Writable mounts continue to use the classic orphan chain. */
-    if(compat&~(EXT4_FCOM_HAS_JOURNAL|EXT4_FCOM_EXT_ATTR|EXT4_FCOM_RESIZE_INODE|EXT4_FCOM_DIR_INDEX|(readonly?0x1000u:0)))return ENOTSUP;
-    if(!readonly && (inc&EXT4_FINCOM_CSUM_SEED))return ENOTSUP;
+    if(compat&~(EXT4_FCOM_HAS_JOURNAL|EXT4_FCOM_EXT_ATTR|EXT4_FCOM_RESIZE_INODE|EXT4_FCOM_DIR_INDEX|0x1000u))return ENOTSUP;
     if(readonly && (compat&0x1000u) && (!(to_le16(sb->state)&EXT4_SUPERBLOCK_STATE_VALID_FS) || to_le32(sb->last_orphan)))return EROFS;
     if(inc&~(EXT4_SUPPORTED_FINCOM|EXT4_FINCOM_RECOVER))return ENOTSUP;
     if(ro&~EXT4_SUPPORTED_FRO_COM)return ENOTSUP;
