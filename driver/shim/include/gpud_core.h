@@ -79,6 +79,11 @@ int gpud_vangogh_memory_test(const struct gpud_platform *, const struct gpud_dev
 struct amdgpu_device *gpud_vangogh_open(const struct gpud_platform *, const struct gpud_device_info *,
 	const struct gpud_ip *, size_t, const uint32_t geometry[22], const struct gpud_test_irq *);
 void gpud_vangogh_close(struct amdgpu_device *);
+/* Caller excludes every request/retirement and restores firmware scanout.
+ * These retain all device/client backing. A partial failure must quarantine
+ * that backing; do not close/reallocate a failed device. */
+int gpud_vangogh_suspend(struct amdgpu_device *);
+int gpud_vangogh_resume(struct amdgpu_device *);
 
 struct amdgpu_device *gpud_device_create(const struct gpud_platform *platform, const struct gpud_device_info *info);
 /* Runs every supported IP block's early, software, hardware and late init in amdgpu's order. 0 or -errno. */

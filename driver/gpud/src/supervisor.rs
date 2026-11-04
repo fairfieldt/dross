@@ -27,8 +27,13 @@ pub fn start(shared: Arc<Shared>) {
             for &handle in &handles[..nh] {
                 let _ = sys::close(handle);
             }
-            if n != 4 || nh != 0 || u32::from_le_bytes(bytes) != 1 {
+            if n != 4 || nh != 0 || ![1, 2].contains(&u32::from_le_bytes(bytes)) {
                 let _ = sys::channel_write(channel, &(-libc::EINVAL as i64).to_le_bytes(), &[]);
+                continue;
+            }
+            if u32::from_le_bytes(bytes) == 2 {
+                let status = shared.power_cycle().err().map_or(0, |errno| -(errno as i64));
+                let _ = sys::channel_write(channel, &status.to_le_bytes(), &[]);
                 continue;
             }
             let mut accepting = shared.accepting.write().unwrap();

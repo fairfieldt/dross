@@ -47,6 +47,7 @@ struct vangogh_pm {
 	u32 interface_version;
 	u64 features, metrics_time;
 	bool transfer_pending;
+	bool suspended;
 };
 
 _Static_assert(sizeof(DpmClocks_t) <= PAGE_SIZE, "SMU clock table exceeds BO");
@@ -266,4 +267,53 @@ void gpud_vangogh_pm_fini(struct amdgpu_device *adev)
 	free_table(pm);
 	mutex_unlock(&adev->pm.mutex);
 	free(pm);
+}
+
+int gpud_vangogh_pm_suspend(struct amdgpu_device *adev)
+{
+	struct vangogh_pm *pm = adev->powerplay.pp_handle;
+	int r = 0;
+	if (!pm || pm->suspended) return -EINVAL;
+	mutex_lock(&adev->pm.mutex);
+	if (pm->transfer_pending && !wait_response(adev)) { r = -ETIMEDOUT; goto done; }
+	pm->transfer_pending = false;
+	/* vangogh_notify_rlc_state: prevent SMU from talking to a halted RLC.
+	 * The resume autoload restores RLC; Linux sends no matching ON message. */
+	if (adev->pm.fw_version >= 0x043f1700)
+		r = message(adev, PPSMC_MSG_RlcPowerNotify, 0, NULL);
+	if (!r) {
+		pm->suspended = true;
+		pm->metrics_time = 0;
+		adev->pm.dpm_enabled = false;
+	}
+done:
+	mutex_unlock(&adev->pm.mutex);
+	return r;
+}
+
+int gpud_vangogh_pm_resume(struct amdgpu_device *adev)
+{
+	struct vangogh_pm *pm = adev->powerplay.pp_handle;
+	u32 low, high;
+	int r;
+	if (!pm || !pm->suspended) return -EINVAL;
+	mutex_lock(&adev->pm.mutex);
+	r = message(adev, PPSMC_MSG_GetEnabledSmuFeatures, 0, &low); if (r) goto done;
+	r = message(adev, PPSMC_MSG_GetEnabledSmuFeatures, 1, &high); if (r) goto done;
+	pm->features = ((u64)high << 32) | low;
+	if (!(pm->features & (1ULL << FEATURE_GFX_DPM_BIT))) { r = -EOPNOTSUPP; goto done; }
+	r = message(adev, PPSMC_MSG_SetDriverDramAddrHigh, upper_32_bits(pm->table_addr), NULL); if (r) goto done;
+	r = message(adev, PPSMC_MSG_SetDriverDramAddrLow, lower_32_bits(pm->table_addr), NULL); if (r) goto done;
+	r = read_table(pm, TABLE_DPMCLOCKS, &pm->clocks, sizeof(pm->clocks)); if (r) goto done;
+	r = validate_clocks(&pm->clocks); if (r) goto done;
+	r = message(adev, PPSMC_MSG_SetHardMinGfxClk, pm->clocks.MinGfxClk, NULL); if (r) goto done;
+	r = message(adev, PPSMC_MSG_SetSoftMaxGfxClk, pm->clocks.MaxGfxClk, NULL); if (r) goto done;
+	pm->metrics_time = 0;
+	r = read_metrics(pm); if (r) goto done;
+	pm->suspended = false;
+	adev->pm.dpm_enabled = true;
+	dev_info(adev->dev, "SMU: resumed AUTO GFX %u-%u MHz\n", pm->clocks.MinGfxClk, pm->clocks.MaxGfxClk);
+done:
+	mutex_unlock(&adev->pm.mutex);
+	return r;
 }

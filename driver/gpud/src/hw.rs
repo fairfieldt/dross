@@ -54,6 +54,8 @@ unsafe extern "C" {
     fn gpud_vangogh_open(platform: *const GpudPlatform, info: *const GpudDeviceInfo,
         ips: *const GpudIp, count: usize, geometry: *const u32, irq: *const GpudTestIrq) -> *mut AmdgpuDevice;
     fn gpud_vangogh_close(adev: *mut AmdgpuDevice);
+    fn gpud_vangogh_suspend(adev: *mut AmdgpuDevice) -> c_int;
+    fn gpud_vangogh_resume(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_vangogh_gfx_status(adev: *mut AmdgpuDevice);
     fn gpud_device_create(platform: *const GpudPlatform, info: *const GpudDeviceInfo) -> *mut AmdgpuDevice;
     fn gpud_device_init(adev: *mut AmdgpuDevice) -> c_int;
@@ -452,6 +454,24 @@ impl Device {
     pub fn adev(&self) -> *mut AmdgpuDevice {
         assert!(!self.down.load(Ordering::Acquire), "GPU is shut down");
         self.adev
+    }
+
+    pub(crate) fn supports_suspend(&self) -> bool {
+        self.vangogh && !self.down.load(Ordering::Acquire)
+    }
+
+    /// The caller excludes requests/retirement and has restored firmware
+    /// scanout. A failed transition must keep that exclusion and all backing.
+    pub(crate) fn suspend(&self) -> std::result::Result<(), i32> {
+        if !self.supports_suspend() { return Err(libc::EOPNOTSUPP); }
+        let r = unsafe { gpud_vangogh_suspend(self.adev) };
+        if r == 0 { Ok(()) } else { Err(-r) }
+    }
+
+    pub(crate) fn resume(&self) -> std::result::Result<(), i32> {
+        if !self.supports_suspend() { return Err(libc::EOPNOTSUPP); }
+        let r = unsafe { gpud_vangogh_resume(self.adev) };
+        if r == 0 { Ok(()) } else { Err(-r) }
     }
 
     /// Logs the GPU's state for a stall: CP, RLC, ring pointers, GART and VM faults.

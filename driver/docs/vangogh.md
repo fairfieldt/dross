@@ -353,7 +353,8 @@ pinned VRAM buffer, validates its bounds, and restores its GFX AUTO minimum
 and maximum through the same messages as Linux's Van Gogh power policy.
 The board still controls voltage, thermal protection, fan and power limits.
 FCLK/SOC limits and active-display watermarks are preserved. GFXOFF, software
-workload tuning profiles and GPU suspend/resume are not implemented.
+workload tuning profiles and platform S3 resume are not implemented. The
+retained device lifecycle below is a separate hardware acceptance path.
 
 Mailbox access and the shared transfer buffer are serialized by `pm.mutex`.
 Each acknowledgement wait is bounded to 100 ms. An uncertain table transfer
@@ -399,3 +400,52 @@ The columns identify MHz, millidegrees C, percent, whole watts and millivolts;
 power is the APU socket value. Failed queries print `err` followed by errno
 and make the command exit unsuccessfully. A real render-node path may replace
 `gpud` when comparing with Linux.
+
+## Retained GPU hardware lifecycle
+
+`gpud_vangogh_suspend` and `gpud_vangogh_resume` retain client VMs, page
+tables, BOs, firmware objects, queue/MQD allocations and fence sequence
+counters. They require the caller to exclude all requests and retirement,
+and to acknowledge firmware scanout restore first. Suspend drains every
+ring under one 500 ms deadline, notifies SMU before stopping RLC, stops
+GFX/SDMA, unloads ASD/TMR and stops the PSP ring, disables interrupt sources,
+stops IH and its worker, and disables GMC contexts. The PSP stop keeps its
+backing; `ring_destroy` would free an allocation needed on resume.
+
+Resume restores NBIO remapping, GMC/GART, IH and its worker, PSP/TMR and IP
+firmware, interrupt sources, SDMA, GFX and SMU table/AUTO limits. `in_suspend`
+selects the upstream backed-up MQD path. Drained queue pointers/shadows
+restart at zero while completed fences and their sequences remain intact.
+Client VM roots are rebound by the existing per-submission VM flush.
+Before accepting requests again, every retained ring must be ready, every
+500 ms IB test must pass, and the IRQ worker must service a fresh MSI batch
+within 100 ms.
+
+The server's private supervisor opcode 2 and root-controlled `SIGUSR2` run
+a suspend/resume cycle while holding its exclusive request gate. Live
+display ownership causes `EBUSY`; clients and cleanup block during a cycle.
+A partial transition failure keeps that gate and all backing indefinitely
+for reset recovery. There is no automatic cycle at startup. The isolated
+`oscar-gpucyclecheck --bus 4` fixture checks exact pixels, holds the same
+Vulkan device and client VM idle for 12 s, then checks rendering again. Its
+coordinator must observe successful cycle logs during the pause.
+
+Boot 56 accepted an actual root-triggered cycle while the offscreen Vulkan
+client remained connected. Suspend began at 20.751975 s and acknowledged
+stopped queues/PSP/IH/GMC at 20.803361 s. After the cycle's 100 ms hardware
+pause, all twelve resumed rings passed their IB tests and fresh MSI service
+was observed; resume was acknowledged at 21.285860 s. The complete cycle
+took about 534 ms, including that deliberate pause. The same Vulkan device,
+BOs and client VM produced exact pixels before and after its 12 s idle wait.
+Eight subsequent sensor queries succeeded at 200 MHz, 0% load and 2 W
+average APU power. Evidence is in
+`results/deck-20261104/boot56/gpu-cycle-log.txt`, `gpu-cycle-result.txt` and
+`sensors-after-cycle.txt`, with the exact image/source in that directory.
+Linux musl builds and 25 host regressions passed; Tahiti hardware was not
+retested.
+
+This does not enter S3, change PCI power state, park CPUs or restore a DCN
+power loss. Those platform/display operations require separate implementation
+and physical suspend/resume proof. This acceptance also did not exercise
+display reacquisition after the cycle; retaining the trusted display endpoint
+is a separate protocol change.

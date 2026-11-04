@@ -358,6 +358,9 @@ void amdgpu_device_vram_access(struct amdgpu_device *, u64, void *, size_t, bool
 int psp_ring_cmd_submit(struct psp_context *, u64, u64, int);
 int amdgpu_psp_get_fw_type(struct amdgpu_firmware_info *, enum psp_gfx_fw_type *);
 int gpud_psp_start(struct amdgpu_device *);
+int gpud_psp_suspend(struct amdgpu_device *);
+int gpud_psp_resume(struct amdgpu_device *);
+void gpud_psp_release(struct amdgpu_device *);
 void gpud_psp_stop(struct amdgpu_device *);
 
 #endif

@@ -471,7 +471,7 @@ static int command(struct psp_context *p, struct psp_gfx_cmd_resp *cmd)
 		if (le32_to_cpu(READ_ONCE(*(u32 *)p->fence_buf)) == seq) break;
 		if (lkpi_ktime_ns() >= deadline) {
 			dev_err(p->adev->dev, "PSP: command %#x fence timed out\n", cmd->cmd_id);
-			abort();
+			return -ETIMEDOUT;
 		}
 		udelay(10);
 	}
@@ -536,17 +536,20 @@ int gpud_psp_firmware(const char *name, const void *data, size_t size)
 		off <= size && n <= size - off ? 0 : -EINVAL;
 }
 
-int gpud_psp_start(struct amdgpu_device *a)
+static int psp_start(struct amdgpu_device *a, bool resume)
 {
 	struct psp_context *p = &a->psp;
 	struct psp_gfx_cmd_resp cmd = {0};
 	int r;
 	if (a->asic_type != CHIP_VANGOGH || amdgpu_ip_version(a, MP0_HWIP, 0) != IP_VERSION(11, 5, 0) ||
 	    a->firmware.load_type != AMDGPU_FW_LOAD_PSP) return -EINVAL;
-	p->adev = a; p->autoload_supported = true; p->boot_time_tmr = false;
-	mutex_init(&p->mutex);
-	psp_v11_0_set_psp_funcs(p);
-	r = psp_init_microcode(p); if (r) return r;
+	if (!resume) {
+		p->adev = a; p->autoload_supported = true; p->boot_time_tmr = false;
+		mutex_init(&p->mutex);
+		psp_v11_0_set_psp_funcs(p);
+		r = psp_init_microcode(p); if (r) return r;
+	} else if (!p->fw_pri_bo || !p->fence_buf_bo || !p->cmd_buf_bo || !p->tmr_bo ||
+		   !a->firmware.rbuf || p->asd_context.initialized) return -EINVAL;
 #define ALLOC(bytes, align, domain, bo, gpu, cpu) do { \
 	r = amdgpu_bo_create_kernel(a, bytes, align, domain, bo, gpu, (void **)cpu); if (r) return r; \
 } while (0)
@@ -554,6 +557,12 @@ int gpud_psp_start(struct amdgpu_device *a)
 	ALLOC(PSP_FENCE_BUFFER_SIZE, PAGE_SIZE, AMDGPU_GEM_DOMAIN_VRAM, &p->fence_buf_bo, &p->fence_buf_mc_addr, &p->fence_buf);
 	ALLOC(PSP_CMD_BUFFER_SIZE, PAGE_SIZE, AMDGPU_GEM_DOMAIN_VRAM, &p->cmd_buf_bo, &p->cmd_buf_mc_addr, &p->cmd_buf_mem);
 	r = psp_ring_init(p, PSP_RING_TYPE__KM); if (r) return r;
+	/* A stopped ring retains its allocation, but no queued command. Both
+	 * the firmware ring pointers and this host producer restart at zero. */
+	p->km_ring.ring_wptr = 0;
+	memset_io(p->km_ring.ring_mem, 0, p->km_ring.ring_size);
+	memset_io(p->fence_buf, 0, PSP_FENCE_BUFFER_SIZE);
+	atomic_set(&p->fence_value, 0);
 	dev_info(a->dev, "PSP: creating kernel ring at %#llx\n", (unsigned long long)p->km_ring.ring_mem_mc_addr);
 	r = psp_ring_create(p, PSP_RING_TYPE__KM); if (r) return r;
 	r = psp_copy_fw(p, p->toc.start_addr, p->toc.size_bytes); if (r) return r;
@@ -564,6 +573,7 @@ int gpud_psp_start(struct amdgpu_device *a)
 	r = command(p, &cmd); if (r) return r;
 	u32 tmr_size = cmd.resp.tmr_size;
 	if (tmr_size < PSP_TMR_ALIGNMENT || tmr_size > (24 << 20) || (tmr_size & (PAGE_SIZE - 1))) return -EINVAL;
+	if (p->tmr_bo && p->tmr_bo->size < tmr_size) return -ENOSPC;
 	ALLOC(tmr_size, PSP_TMR_ALIGNMENT, AMDGPU_GEM_DOMAIN_VRAM, &p->tmr_bo, &p->tmr_mc_addr, NULL);
 #undef ALLOC
 	memset(&cmd, 0, sizeof(cmd)); cmd.cmd_id = GFX_CMD_ID_SETUP_TMR;
@@ -607,21 +617,44 @@ int gpud_psp_start(struct amdgpu_device *a)
 	return 0;
 }
 
-void gpud_psp_stop(struct amdgpu_device *a)
+int gpud_psp_start(struct amdgpu_device *a) { return psp_start(a, false); }
+int gpud_psp_resume(struct amdgpu_device *a) { return psp_start(a, true); }
+
+/* Linux's psp_suspend unloads ASD/TMR and stops the ring, retaining all BOs
+ * and firmware objects. ring_destroy would release its backing too early. */
+int gpud_psp_suspend(struct amdgpu_device *a)
 {
 	struct psp_context *p = &a->psp;
 	struct psp_gfx_cmd_resp cmd = {0};
+	int r;
 	if (p->asd_context.initialized) {
 		cmd.cmd_id = GFX_CMD_ID_UNLOAD_TA;
 		cmd.cmd.cmd_unload_ta.session_id = p->asd_context.session_id;
-		if (command(p, &cmd)) abort();
+		r = command(p, &cmd); if (r) return r;
+		p->asd_context.initialized = false;
 	}
 	memset(&cmd, 0, sizeof(cmd)); cmd.cmd_id = GFX_CMD_ID_DESTROY_TMR;
-	if (command(p, &cmd) || psp_ring_destroy(p, PSP_RING_TYPE__KM)) abort();
+	r = command(p, &cmd); if (r) return r;
+	r = psp_ring_stop(p, PSP_RING_TYPE__KM); if (r) return r;
+	dev_info(a->dev, "PSP: TMR and kernel ring stopped; backing retained\n");
+	return 0;
+}
+
+/* Only after gpud_psp_suspend has acknowledged every hardware stop. */
+void gpud_psp_release(struct amdgpu_device *a)
+{
+	struct psp_context *p = &a->psp;
+	amdgpu_bo_free_kernel(&a->firmware.rbuf, &p->km_ring.ring_mem_mc_addr, (void **)&p->km_ring.ring_mem);
 	amdgpu_bo_free_kernel(&p->tmr_bo, NULL, NULL);
 	amdgpu_bo_free_kernel(&p->fw_pri_bo, NULL, NULL);
 	amdgpu_bo_free_kernel(&p->fence_buf_bo, NULL, NULL);
 	amdgpu_bo_free_kernel(&p->cmd_buf_bo, NULL, NULL);
 	amdgpu_ucode_release(&p->asd_fw); amdgpu_ucode_release(&p->toc_fw);
-	dev_info(a->dev, "PSP: TMR and kernel ring stopped\n");
+	dev_info(a->dev, "PSP: backing released\n");
+}
+
+void gpud_psp_stop(struct amdgpu_device *a)
+{
+	if (gpud_psp_suspend(a)) abort();
+	gpud_psp_release(a);
 }

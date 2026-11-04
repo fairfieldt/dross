@@ -26,6 +26,7 @@ struct irq_context {
 	struct amdgpu_device *adev;
 	const struct gpud_test_irq *event;
 	atomic_t stop;
+	atomic_t serviced;
 	u64 notifications;
 	int error;
 };
@@ -39,6 +40,7 @@ static void *irq_worker(void *arg)
 		if (r > 0) {
 			ctx->notifications += r;
 			gpud_irq_process(ctx->adev);
+			atomic_inc(&ctx->serviced);
 		}
 	}
 	return NULL;
@@ -150,6 +152,8 @@ struct vangogh_lifetime {
 	struct amdgpu_ip_block *dma_block, *ih_block, *gfx_block;
 	bool atom_ready, sw, hw, sdma_early, sdma_sw, sdma_hw, wb;
 	bool ih_sw, ih_hw, worker, vm_irq, sdma_irq, gfx_sw, gfx_hw, doorbell, psp, pm;
+	bool psp_allocated;
+	enum { VANGOGH_RUNNING, VANGOGH_TRANSITION, VANGOGH_SUSPENDED, VANGOGH_FAILED } power_state;
 	bool ring_irq[AMDGPU_MAX_RINGS];
 	pthread_t thread;
 	struct irq_context irq;
@@ -336,6 +340,7 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 			r = gpud_psp_start(adev);
 			if (r) { dev_err(adev->dev, "PSP: handoff failed %d\n", r); abort(); }
 			s->psp = true;
+			s->psp_allocated = true;
 			adev->nbio.funcs->enable_doorbell_aperture(adev, true);
 			adev->nbio.funcs->enable_doorbell_selfring_aperture(adev, true);
 			s->doorbell = true;
@@ -352,7 +357,7 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 			r = amdgpu_irq_get(adev, ring->fence_drv.irq_src, ring->fence_drv.irq_type); if (r) goto finish;
 			s->ring_irq[i] = true;
 		}
-		s->irq.adev = adev; atomic_set(&s->irq.stop, 0);
+		s->irq.adev = adev; atomic_set(&s->irq.stop, 0); atomic_set(&s->irq.serviced, 0);
 		if (pthread_create(&s->thread, NULL, irq_worker, &s->irq)) { r = -EIO; goto finish; }
 		s->worker = true;
 		s->sdma_hw = true;
@@ -405,6 +410,7 @@ static int vangogh_finish(struct vangogh_lifetime *s, int r)
 {
 	struct amdgpu_device *adev = s->adev;
 	const struct amd_ip_funcs *f = s->block.version->funcs;
+	BUG_ON(s->power_state == VANGOGH_FAILED || s->power_state == VANGOGH_TRANSITION);
 	if (s->pm) gpud_vangogh_pm_fini(adev);
 	if (s->gfx_hw) {
 		s->gfx_block->version->funcs->hw_fini(s->gfx_block);
@@ -429,6 +435,7 @@ static int vangogh_finish(struct vangogh_lifetime *s, int r)
 		}
 	}
 	if (s->psp) gpud_psp_stop(adev);
+	else if (s->psp_allocated) gpud_psp_release(adev);
 	if (s->worker) {
 		atomic_set(&s->irq.stop, 1);
 		pthread_join(s->thread, NULL);
@@ -489,4 +496,167 @@ void gpud_vangogh_close(struct amdgpu_device *adev)
 {
 	BUG_ON(adev->asic_type != CHIP_VANGOGH || !adev->gpud);
 	vangogh_finish(adev->gpud, 0);
+}
+
+static int block_idle(struct amdgpu_ip_block *block)
+{
+	u64 deadline = lkpi_ktime_ns() + 100000000;
+	while (!block->version->funcs->is_idle(block)) {
+		if (lkpi_ktime_ns() >= deadline) return -ETIMEDOUT;
+		udelay(10);
+	}
+	return 0;
+}
+
+/* The caller holds the server's exclusive request gate, including client
+ * cleanup and display operations. No allocation is released by either path. */
+int gpud_vangogh_suspend(struct amdgpu_device *adev)
+{
+	struct vangogh_lifetime *s = adev->gpud;
+	const char *stage = "drain";
+	int r;
+	if (adev->asic_type != CHIP_VANGOGH || !s || s->power_state != VANGOGH_RUNNING ||
+	    !s->gfx_hw || !s->sdma_hw || !s->psp || !s->pm) return -EINVAL;
+	/* One deadline covers every ring, including the kernel's KIQ work. */
+	u64 deadline = lkpi_ktime_ns() + 500000000;
+	for (unsigned i = 0; i < adev->num_rings; i++) {
+		u64 now = lkpi_ktime_ns();
+		if (now >= deadline) return -ETIMEDOUT;
+		r = gpud_fence_wait(adev, i, adev->rings[i]->fence_drv.sync_seq, deadline - now);
+		if (r) return r;
+	}
+	s->power_state = VANGOGH_TRANSITION;
+	adev->in_suspend = true;
+	stage = "SMU RLC notification";
+	r = gpud_vangogh_pm_suspend(adev); if (r) goto failed;
+	stage = "GFX stop";
+	r = s->gfx_block->version->funcs->suspend(s->gfx_block); if (r) goto failed;
+	r = block_idle(s->gfx_block); if (r) goto failed;
+	s->gfx_hw = false;
+	/* SMU was notified before this RLC halt, matching its Van Gogh WA. */
+	adev->gfx.rlc.funcs->stop(adev);
+	stage = "SDMA stop";
+	r = s->dma_block->version->funcs->suspend(s->dma_block); if (r) goto failed;
+	r = block_idle(s->dma_block); if (r) goto failed;
+	s->sdma_hw = false;
+	/* GMC's early resume must use direct TLB invalidation before KIQ exists. */
+	for (unsigned i = 0; i < adev->num_rings; i++) {
+		struct amdgpu_ring *ring = adev->rings[i];
+		ring->sched.ready = false;
+		/* Resume starts drained queue descriptors at zero. In particular,
+		 * SDMA's wptr polling must not consume the old shadow value. Fence
+		 * slots and sequence counters remain untouched and monotonic. */
+		ring->wptr = ring->wptr_old = ring->cached_rptr = 0;
+		atomic64_set((atomic64_t *)ring->wptr_cpu_addr, 0);
+		atomic64_set((atomic64_t *)ring->rptr_cpu_addr, 0);
+		amdgpu_ring_clear_ring(ring);
+	}
+	stage = "PSP stop";
+	r = gpud_psp_suspend(adev); if (r) goto failed;
+	s->psp = false;
+	stage = "interrupt sources";
+	for (unsigned i = 0; i < adev->num_rings; i++) if (s->ring_irq[i]) {
+		struct amdgpu_ring *ring = adev->rings[i];
+		r = amdgpu_irq_put(adev, ring->fence_drv.irq_src, ring->fence_drv.irq_type); if (r) goto failed;
+		s->ring_irq[i] = false;
+	}
+	r = amdgpu_irq_put(adev, &adev->sdma.trap_irq, 0); if (r) goto failed;
+	s->sdma_irq = false;
+	stage = "IH stop";
+	r = s->ih_block->version->funcs->suspend(s->ih_block); if (r) goto failed;
+	s->ih_hw = false;
+	atomic_set(&s->irq.stop, 1);
+	pthread_join(s->thread, NULL); /* event wait is bounded to 50 ms */
+	s->worker = false;
+	adev->nbio.funcs->enable_doorbell_selfring_aperture(adev, false);
+	adev->nbio.funcs->enable_doorbell_aperture(adev, false);
+	s->doorbell = false;
+	stage = "GMC stop";
+	r = s->block.version->funcs->suspend(&s->block); if (r) goto failed;
+	s->hw = false;
+	s->vm_irq = false;
+	for (unsigned h = 0; h < AMDGPU_MAX_VMHUBS; h++)
+		if (test_bit(h, adev->vmhubs_mask) && (RREG32(adev->vmhub[h].vm_context0_cntl) & 1)) {
+			r = -EIO; goto failed;
+		}
+	s->power_state = VANGOGH_SUSPENDED;
+	dev_info(adev->dev, "GPU suspend: queues, PSP, IH and GMC stopped; BOs and VMs retained\n");
+	return 0;
+failed:
+	s->power_state = VANGOGH_FAILED;
+	dev_err(adev->dev, "GPU suspend failed at %s: %d; backing retained\n", stage, r);
+	return r;
+}
+
+int gpud_vangogh_resume(struct amdgpu_device *adev)
+{
+	struct vangogh_lifetime *s = adev->gpud;
+	const char *stage = "GMC resume";
+	int r;
+	if (adev->asic_type != CHIP_VANGOGH || !s || s->power_state != VANGOGH_SUSPENDED) return -EINVAL;
+	s->power_state = VANGOGH_TRANSITION;
+	adev->nbio.funcs->set_reg_remap(adev);
+	adev->nbio.funcs->remap_hdp_registers(adev);
+	r = s->block.version->funcs->resume(&s->block); if (r) goto failed;
+	s->hw = true;
+	for (unsigned h = 0; h < AMDGPU_MAX_VMHUBS; h++) if (test_bit(h, adev->vmhubs_mask)) {
+		struct amdgpu_vmhub *hub = &adev->vmhub[h];
+		u64 root = RREG32(hub->ctx0_ptb_addr_lo32) | ((u64)RREG32(hub->ctx0_ptb_addr_hi32) << 32);
+		if (root != amdgpu_gmc_pd_addr(adev->gart.bo) || !(RREG32(hub->vm_context0_cntl) & 1)) {
+			r = -EIO; goto failed;
+		}
+	}
+	stage = "IH resume";
+	r = s->ih_block->version->funcs->resume(s->ih_block); if (r) goto failed;
+	s->ih_hw = true;
+	s->irq.error = 0;
+	atomic_set(&s->irq.stop, 0);
+	if (pthread_create(&s->thread, NULL, irq_worker, &s->irq)) { r = -EIO; goto failed; }
+	s->worker = true;
+	stage = "PSP resume";
+	r = gpud_psp_resume(adev); if (r) goto failed;
+	s->psp = true;
+	adev->nbio.funcs->enable_doorbell_aperture(adev, true);
+	adev->nbio.funcs->enable_doorbell_selfring_aperture(adev, true);
+	s->doorbell = true;
+	stage = "interrupt sources";
+	r = s->block.version->funcs->late_init(&s->block); if (r) goto failed;
+	s->vm_irq = true;
+	r = amdgpu_irq_get(adev, &adev->sdma.trap_irq, 0); if (r) goto failed;
+	s->sdma_irq = true;
+	for (unsigned i = 0; i < adev->num_rings; i++) {
+		struct amdgpu_ring *ring = adev->rings[i];
+		if (ring->funcs->type == AMDGPU_RING_TYPE_SDMA) continue;
+		r = amdgpu_irq_get(adev, ring->fence_drv.irq_src, ring->fence_drv.irq_type); if (r) goto failed;
+		s->ring_irq[i] = true;
+	}
+	stage = "SDMA resume";
+	r = s->dma_block->version->funcs->resume(s->dma_block); if (r) goto failed;
+	s->sdma_hw = true;
+	stage = "GFX resume";
+	/* in_suspend stays true through MQD restore, so drained rings restart
+	 * from their backed-up descriptors rather than allocating new queues. */
+	r = s->gfx_block->version->funcs->resume(s->gfx_block); if (r) goto failed;
+	s->gfx_hw = true;
+	stage = "SMU resume";
+	r = gpud_vangogh_pm_resume(adev); if (r) goto failed;
+	stage = "IB validation";
+	for (unsigned i = 0; i < adev->num_rings; i++)
+		if (!adev->rings[i]->sched.ready) { r = -EIO; goto failed; }
+	u32 serviced = atomic_read(&s->irq.serviced);
+	r = gpud_device_ib_tests(adev, 500); if (r) { r = -EIO; goto failed; }
+	stage = "MSI delivery";
+	u64 deadline = lkpi_ktime_ns() + 100000000;
+	while ((u32)atomic_read(&s->irq.serviced) == serviced) {
+		if (lkpi_ktime_ns() >= deadline) { r = -ETIMEDOUT; goto failed; }
+		udelay(10);
+	}
+	adev->in_suspend = false;
+	s->power_state = VANGOGH_RUNNING;
+	dev_info(adev->dev, "GPU resume: all rings passed; BOs, VMs and fence sequences retained\n");
+	return 0;
+failed:
+	s->power_state = VANGOGH_FAILED;
+	dev_err(adev->dev, "GPU resume failed at %s: %d; backing retained\n", stage, r);
+	return r;
 }

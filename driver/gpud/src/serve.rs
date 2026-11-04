@@ -15,7 +15,7 @@ use std::ffi::{CString, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex, RwLock, TryLockError,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -102,6 +102,46 @@ impl Shared {
     pub(crate) fn adev(&self) -> *mut AmdgpuDevice {
         self.device.adev()
     }
+
+    /// Acceptance cycle of retained GPU hardware. This does not enter S3 or
+    /// power off DCN. Public requests and cleanup remain blocked throughout.
+    pub(crate) fn power_cycle(&self) -> std::result::Result<(), i32> {
+        if !self.device.supports_suspend() { return Err(libc::EOPNOTSUPP); }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let access = loop {
+            match self.accepting.try_write() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(_)) => return Err(libc::EIO),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline { return Err(libc::EBUSY); }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        if !*access { return Err(libc::ESHUTDOWN); }
+        if self.display_live.load(Ordering::Acquire) { return Err(libc::EBUSY); }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.submitted.lock().unwrap().complete(|ring| unsafe { gpud_fence_read(self.adev(), ring) }) {
+            if Instant::now() >= deadline { return Err(libc::EBUSY); }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        crate::hw::log("info", "GPU cycle: suspending retained device");
+        let result = self.device.suspend().and_then(|()| {
+            std::thread::sleep(Duration::from_millis(100));
+            self.device.resume()
+        });
+        if let Err(errno) = result {
+            crate::hw::log("error", &format!(
+                "GPU cycle failed ({errno}); requests blocked and backing retained until reset"));
+            // A timeout is not cancellation. Never let client cleanup unmap
+            // memory reachable by partially stopped/resumed hardware.
+            std::mem::forget(access);
+            return Err(errno);
+        }
+        crate::hw::log("info", "GPU cycle: resumed; client BOs and VMs retained");
+        drop(access);
+        Ok(())
+    }
 }
 
 enum Placement {
@@ -152,6 +192,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         libc::sigaddset(&mut set, libc::SIGINT);
         libc::sigaddset(&mut set, libc::SIGTERM);
         libc::sigaddset(&mut set, libc::SIGUSR1);
+        libc::sigaddset(&mut set, libc::SIGUSR2);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         set
     };
@@ -178,7 +219,14 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
             // SAFETY: waits on the set blocked above.
             unsafe { libc::sigwait(&signals, &mut sig) };
             if sig == libc::SIGUSR1 {
+                let _access = s.accepting.read().unwrap();
                 s.device.dump();
+                continue;
+            }
+            if sig == libc::SIGUSR2 {
+                if let Err(errno) = s.power_cycle() {
+                    crate::hw::log("error", &format!("GPU cycle request failed: {errno}"));
+                }
                 continue;
             }
             // Once draining, no request may queue more GPU work. If a fence has
@@ -205,7 +253,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
 
     let listener = listen(socket)?;
     crate::supervisor::start(shared.clone());
-    eprintln!("[info] gpud serving {} on {socket}", shared.pci.address());
+    eprintln!("[info] gpud serving {} on {socket} pid={}", shared.pci.address(), std::process::id());
     loop {
         // SAFETY: accept on our listening socket.
         let fd = unsafe {
