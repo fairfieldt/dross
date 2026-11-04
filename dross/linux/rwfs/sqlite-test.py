@@ -112,6 +112,9 @@ for cut in range(args.cuts):
     disk.crash(lambda p: ct.subset(rng, p, choice))
     disk.close()
     n = acked['n']
+    made = n - highest[mode]
+    if made > 0:
+        print(f'  disk, per commit of {made}: {disk.writes / made:.1f} writes, {disk.jumps / made:.1f} jumps, {disk.regions / made:.1f} regions, {disk.flushes / made:.1f} flushes', flush=True)
     highest[mode] = max(highest[mode], n)
     copy = work / 'copy.img'
     ct.clone(image, copy)
