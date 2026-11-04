@@ -2,6 +2,7 @@
 pub mod channel;
 pub mod entropy;
 pub mod files;
+pub mod locks;
 mod multiplex;
 pub mod mount;
 pub mod net;

@@ -136,6 +136,8 @@ impl Process {
             last
         };
         if last {
+            #[cfg(feature = "unix")]
+            crate::linux::unix::locks::process_gone(self.pid());
             let dropped = self.handles.lock().clear();
             drop(dropped);
             crate::ipc::collect_cycles();

@@ -243,6 +243,8 @@ It can't show that a physical disk or USB bridge honours SYNCHRONIZE CACHE, what
 during its write (writes are lost or kept whole, at the 512-byte blocks QEMU sends), or how a real Linux kernel, rather
 than e2fsck, reads the result. Removing either flush around the commit makes it fail.
 
+`linux/rwfs/lock-test.sh` checks fcntl locks between processes, and `linux/rwfs/sqlite-test.py` real SQLite: two writers in
+rollback and WAL modes, then power cuts during commits, every reported commit still there and integrity checks clean.
 `linux/rwfs/root-test.sh` checks ordinary tools as root over two boots, `linux/rwfs/map-test.sh` shared mappings between
 two processes over two boots, `linux/rwfs/large-map.sh` a large mapping with lookups beside it, and
 `linux/rwfs/bench.py` throughput, counting flushes at the disk.
