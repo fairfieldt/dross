@@ -587,6 +587,15 @@ fn lines_can_be_counted_and_limited() {
 }
 
 #[test]
+fn text_set_in_blocks_has_no_tab_to_miss_a_glyph() {
+    let mut system = faces();
+    assert_eq!(clean::block("a\tb\u{7}"), "a    b\u{fffd}");
+    assert_eq!(clean::block("plain"), "plain");
+    let layout = system.layout_rich(&clean::block("a\tb"), &Style::default(), &[], None);
+    assert!(layout.runs().iter().all(|r| r.missing == 0));
+}
+
+#[test]
 fn a_word_too_long_for_the_line_breaks_anywhere() {
     let mut system = faces();
     let text = "x".repeat(400);

@@ -126,10 +126,8 @@ impl RichLayout {
     }
     /// Where the first lines end, in bytes.
     pub fn end_of_lines(&self, lines: usize) -> usize {
-        self.inner
-            .lines()
-            .take(lines)
-            .last()
+        let last = self.inner.len().min(lines).checked_sub(1);
+        last.and_then(|at| self.inner.get(at))
             .map_or(0, |l| l.text_range().end)
     }
     /// How far the first lines reach along the line, in physical pixels.

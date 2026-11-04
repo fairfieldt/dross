@@ -25,6 +25,16 @@ pub fn display(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// For text set in blocks, such as code and terminal output: as [`display`], with each tab as four
+/// spaces, since no font draws a tab. Anything copied should come from the original.
+pub fn block(text: &str) -> Cow<'_, str> {
+    if text.contains('\t') {
+        Cow::Owned(display(text).replace('\t', "    "))
+    } else {
+        display(text)
+    }
+}
+
 /// For names people act on, such as files and users. Also removes bidi formatting, which
 /// could otherwise show `photo` U+202E `gpj.exe` as `photoexe.jpg`, and shows every line
 /// break and tab as a placeholder.

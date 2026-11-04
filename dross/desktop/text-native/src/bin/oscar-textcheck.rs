@@ -6,7 +6,7 @@
 extern crate alloc;
 use alloc::{format, string::String, vec, vec::Vec};
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
-use oscar_text::{Style, TextSystem, corpus};
+use oscar_text::{Span, Style, TextSystem, corpus};
 
 const MANIFEST: &str = include_str!("../../../text/golden/manifest.txt");
 
@@ -29,6 +29,22 @@ fn time_layout(system: &mut TextSystem, name: &str, text: &str, width: Option<u3
     );
 }
 
+/// The same paragraph through the styled path: plain, then a span every 40 bytes.
+fn time_rich(system: &mut TextSystem, text: &str) {
+    let spans: Vec<Span> = (0..text.len() / 40)
+        .map(|i| Span { range: i * 40..i * 40 + 12, bold: i % 2 == 0, mono: i % 2 == 1, ..Span::default() })
+        .collect();
+    for (name, spans) in [("rich", &[][..]), ("rich with spans", &spans[..])] {
+        let mut samples = Vec::new();
+        for _ in 0..30 {
+            let start = sys::clock();
+            core::hint::black_box(system.layout_rich(text, &Style::default(), spans, Some(600)));
+            samples.push(sys::clock() - start);
+        }
+        println!("textcheck: layout {name} ({} bytes): {} us median", text.len(), median(samples) / 1000);
+    }
+}
+
 fn measure(system: &mut TextSystem) {
     time_layout(system, "label", "Save", None, 200);
     time_layout(
@@ -45,6 +61,8 @@ fn measure(system: &mut TextSystem) {
     let mixed = "Hello, Oscar. Café naïve مرحبا بالعالم שלום Oscar 123 עולם नमस्ते दुनिया สวัสดีชาวโลก 你好,世界。";
     let paragraph: String = mixed.repeat(10);
     time_layout(system, "paragraph", &paragraph, Some(600), 30);
+
+    time_rich(system, &paragraph);
 
     let mut layout = system.layout(&paragraph, &Style::default(), Some(600));
     let mut samples = Vec::new();

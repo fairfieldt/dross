@@ -44,6 +44,8 @@ pub struct Block {
     pub color: Option<u32>,
     /// A color across the whole width, with a little room around the text.
     pub background: Option<u32>,
+    /// No room above and below the text in its background, for lines that make up one panel.
+    pub flush: bool,
     /// Levels of list nesting.
     pub indent: u32,
     /// Levels of quotation, each with a bar.
@@ -165,6 +167,8 @@ pub struct Document {
     ellipsis: Option<TextLayout>,
     autoscrolling: bool,
     scale: u32,
+    /// The section under the pointer, whose Copy buttons show.
+    hover: Option<usize>,
 }
 
 impl Document {
@@ -187,6 +191,7 @@ impl Document {
             ellipsis: None,
             autoscrolling: false,
             scale: 1,
+            hover: None,
         }
     }
     pub fn padding(mut self, padding: u32) -> Self {
@@ -252,6 +257,7 @@ impl Document {
         (self.anchor, self.focus) = kept.unzip();
         self.active = None;
         self.copied = None;
+        self.hover = None;
     }
 
     /// Replaces the section with this key, or adds one at the end. Call through `Ui::update`.
@@ -307,6 +313,7 @@ impl Document {
         self.press = None;
         self.active = None;
         self.copied = None;
+        self.hover = None;
     }
 
     /// What was just used. Call through `Ui::update` after [`Event::Activated`].
@@ -406,7 +413,8 @@ impl Document {
     }
 
     fn top_of(&self, s: usize, b: usize) -> i32 {
-        (self.sections[s].y + self.sections[s].blocks[b].y) as i32
+        let section = &self.sections[s];
+        (section.y + section.blocks.get(b).map_or(0, |l| l.y)) as i32
     }
 
     fn rect_of(&self, control: &Control) -> Rect {
@@ -512,6 +520,7 @@ impl Document {
                     continue;
                 }
                 let boxed = if block.background.is_some() { BOX_PAD } else { 0 };
+                let boxed_y = if block.flush { 0 } else { boxed };
                 let gutter = block.indent * INDENT + block.quote * QUOTE;
                 let chevron = if block.row.as_ref().is_some_and(|r| r.open.is_some()) { CHEVRON } else { 0 };
                 // Code keeps its width and has its button on a line of its own.
@@ -537,10 +546,10 @@ impl Document {
                 let start = padding + boxed + gutter + chevron;
                 let end = padding + boxed + beside + tail;
                 laid.text_x = if rtl { end } else { start } as i32;
-                laid.text_y = boxed + if block.copy.is_some() && block.mono { copy_h } else { 0 };
+                laid.text_y = boxed_y + if block.copy.is_some() && block.mono { copy_h } else { 0 };
                 let text_height = if block.one_line { layout.height_of(1) } else { layout.height() };
                 let content = (text_height.div_ceil(scale)).max(if beside != 0 { copy_h } else { 0 });
-                laid.height = laid.text_y + content + boxed;
+                laid.height = laid.text_y + content + boxed_y;
                 inner += laid.height;
             }
             section.height = inner;
@@ -606,6 +615,10 @@ impl Document {
     }
 
     fn activate(&mut self, cx: &mut Cx, control: &Control) {
+        // What was pressed may have changed by the time it's released.
+        if !self.control_list().contains(control) {
+            return;
+        }
         let id = cx.id();
         match *control {
             Control::Row(s, b) => {
@@ -639,8 +652,8 @@ impl Document {
             return;
         };
         let top = self.top_of(low.section, low.block);
-        let last = &self.sections[high.section].blocks[high.block];
-        let bottom = self.top_of(high.section, high.block) + last.height as i32;
+        let height = self.sections[high.section].blocks.get(high.block).map_or(0, |l| l.height);
+        let bottom = self.top_of(high.section, high.block) + height as i32;
         cx.repaint_rect(Rect::new(0, top, self.width, (bottom - top).max(0) as u32));
     }
 
@@ -658,8 +671,9 @@ impl Document {
             return Handled::No;
         }
         let next = match self.active {
+            // The list may have shrunk since.
             Some(at) if forward => (at + 1).min(list.len() - 1),
-            Some(at) => at.saturating_sub(1),
+            Some(at) => at.saturating_sub(1).min(list.len() - 1),
             // From nothing, start with what's in view.
             None => {
                 let view = cx.view_rect();
@@ -683,19 +697,31 @@ impl Document {
     }
 
     fn select_all(&mut self, cx: &mut Cx) {
-        let Some(last) = self.sections.len().checked_sub(1) else {
+        let filled = |s: &Laidout| !s.blocks.is_empty();
+        let (Some(first), Some(last)) = (self.sections.iter().position(filled), self.sections.iter().rposition(filled)) else {
             return;
         };
-        let Some(block) = self.sections[last].blocks.len().checked_sub(1) else {
-            return;
-        };
-        self.anchor = Some(Pos { section: 0, block: 0, byte: 0 });
+        let block = self.sections[last].blocks.len() - 1;
+        self.anchor = Some(Pos { section: first, block: 0, byte: 0 });
         self.focus = Some(Pos {
             section: last,
             block,
             byte: self.sections[last].blocks[block].block.text.len(),
         });
         cx.repaint();
+    }
+
+    /// Copy buttons show on what the pointer is over, or what the keyboard has reached.
+    fn copy_shows(&self, s: usize, b: usize) -> bool {
+        self.hover == Some(s)
+            || self.copied == Some((s, b))
+            || self.active.and_then(|at| self.control_list().get(at).cloned()) == Some(Control::Copy(s, b))
+    }
+
+    fn repaint_section(&self, cx: &mut Cx, s: Option<usize>) {
+        if let Some(section) = s.and_then(|s| self.sections.get(s)) {
+            cx.repaint_rect(Rect::new(0, section.y as i32, self.width, section.height));
+        }
     }
 
     fn paint_block(&self, cx: &mut PaintCx, s: usize, b: usize, laid: &Laid, top: i32) {
@@ -741,13 +767,14 @@ impl Document {
         }
         let ink = block.color.unwrap_or(cx.ink());
         cx.rich_text(layout, x, y, ink, lines, None);
-        if block.one_line && layout.lines() > 1 {
-            if let Some(ellipsis) = &self.ellipsis {
-                let reach = layout.width_of(1).div_ceil(scale) as i32;
-                let wide = ellipsis.width().div_ceil(scale) as i32;
-                let at = if rtl { x + laid.room as i32 - reach - wide } else { x + reach };
-                cx.text(ellipsis, at, y, ink);
-            }
+        if block.one_line
+            && layout.lines() > 1
+            && let Some(ellipsis) = &self.ellipsis
+        {
+            let reach = layout.width_of(1).div_ceil(scale) as i32;
+            let wide = ellipsis.width().div_ceil(scale) as i32;
+            let at = if rtl { x + laid.room as i32 - reach - wide } else { x + reach };
+            cx.text(ellipsis, at, y, ink);
         }
         if let Some(range) = self.range_in(s, b, laid) {
             let focused = cx.focused();
@@ -761,7 +788,7 @@ impl Document {
                 cx.rich_text(layout, x, y, over, lines, Some(*rect));
             }
         }
-        if block.copy.is_some() {
+        if block.copy.is_some() && self.copy_shows(s, b) {
             let rect = self.copy_rect(s, b);
             let label = if self.copied == Some((s, b)) { &self.copied_label } else { &self.copy_label };
             let face = cx.theme().face;
@@ -875,7 +902,13 @@ impl Widget for Document {
             }
             InputEvent::PointerMove { x, y } => {
                 let Some(press) = &mut self.press else {
-                    return Handled::No;
+                    let over = self.block_at(x, y).map(|(s, ..)| s);
+                    if over != self.hover {
+                        self.repaint_section(cx, self.hover);
+                        self.repaint_section(cx, over);
+                        self.hover = over;
+                    }
+                    return Handled::Yes;
                 };
                 if !press.moved && (x - press.x).abs() + (y - press.y).abs() < DRAG {
                     return Handled::Yes;
@@ -974,10 +1007,10 @@ impl Widget for Document {
                 self.extend_to(cx, x, view.y + step + view_y);
             }
             cx.set_timer(AUTOSCROLL_EVERY);
-        } else if let Some((s, b)) = self.copied.take() {
-            if self.sections.get(s).is_some_and(|l| b < l.blocks.len()) {
-                cx.repaint_rect(self.copy_rect(s, b));
-            }
+        } else if let Some((s, b)) = self.copied.take()
+            && self.sections.get(s).is_some_and(|l| b < l.blocks.len())
+        {
+            cx.repaint_rect(self.copy_rect(s, b));
         }
     }
     fn focusable(&self) -> bool {

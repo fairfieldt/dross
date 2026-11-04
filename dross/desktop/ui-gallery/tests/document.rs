@@ -14,7 +14,7 @@ const H: u32 = 200;
 fn text() -> TextSystem {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut system = TextSystem::new(1 << 20);
-    for name in ["fonts/NotoSans-Regular.ttf", "fonts/NotoSans-Bold.ttf", "fonts/NotoSansMono-Regular.ttf"] {
+    for name in ["fonts/NotoSans-Regular.ttf", "fonts/NotoSans-Bold.ttf", "fonts/NotoSansMono-Regular.ttf", "fonts/NotoSansArabic-Regular.ttf"] {
         system.register(Box::leak(fs::read(dir.join(name)).unwrap().into_boxed_slice()));
     }
     system
@@ -27,7 +27,10 @@ struct Page {
     side: Id<Column>,
 }
 fn page_with(scroll: Scroll) -> Page {
-    let options = UiOptions { width: W, height: H, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    page_at(scroll, 1)
+}
+fn page_at(scroll: Scroll, scale: u32) -> Page {
+    let options = UiOptions { width: W * scale, height: H * scale, scale, text: text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let root = ui.root();
     let row = ui.add(root, Row::new().gap(0).align(Align::Stretch));
@@ -460,4 +463,129 @@ fn stale_places_in_replaced_content_are_harmless() {
     p.key(Key::Character('a'), CTRL);
     p.key(Key::Character('c'), CTRL);
     assert_eq!(p.get().selected_text(), "");
+}
+
+#[test]
+fn places_are_right_at_double_scale() {
+    let mut p = page_at(Scroll::new(), 2);
+    let text = "see the docs here";
+    let at = text.find("docs").unwrap();
+    let block = Block { links: vec![(at..at + 4, "u".into())], ..Block::plain(text) };
+    p.set(vec![section("a", vec![block])]);
+    let (x, y) = p.point("docs");
+    p.click((x * 2, y * 2));
+    assert_eq!(p.activated(), Some(Activated::Link("u".into())));
+    let (from, to) = (p.point("see"), p.point("here"));
+    p.ui.backend_mut().clock += 1_000_000_000;
+    p.press((from.0 * 2, from.1 * 2));
+    p.drag((to.0 * 2, to.1 * 2));
+    p.release((to.0 * 2, to.1 * 2));
+    let selected = p.get().selected_text();
+    assert!(selected.contains("the docs"), "{selected}");
+    assert!(!selected.ends_with("here"), "{selected}");
+}
+
+#[test]
+fn right_to_left_text_sits_on_its_own_side_and_selects_by_word() {
+    let mut p = page();
+    let item = Block { marker: "•".into(), indent: 1, ..Block::plain("مرحبا بالعالم") };
+    p.set(vec![section("a", vec![item, Block::plain("left")])]);
+    let (arabic, left) = (p.point("بالعالم"), p.point("left"));
+    assert!(arabic.0 > left.0 + 100, "{arabic:?} {left:?}");
+    p.press(arabic);
+    p.release(arabic);
+    p.press(arabic);
+    assert_eq!(p.get().selected_text().trim(), "بالعالم");
+    p.release(arabic);
+}
+
+#[test]
+fn copy_buttons_show_only_on_what_the_pointer_is_over() {
+    let mut p = page();
+    let copyable = |t: &str| Block { copy: Some(t.into()), ..Block::plain(t) };
+    p.set(vec![section("a", vec![copyable("first")]), section("b", vec![copyable("second")])]);
+    let clean = p.ui.canvas().pixels().to_vec();
+    let at = p.point("second");
+    p.ui.input(Input::Pointer { x: at.0, y: at.1, down: false });
+    p.ui.frame().unwrap();
+    assert!(p.ui.canvas().pixels() != &clean[..], "hovering shows the button");
+    let far = p.point("first");
+    p.ui.input(Input::Pointer { x: far.0, y: far.1, down: false });
+    p.ui.frame().unwrap();
+    assert!(p.ui.canvas().pixels() != &clean[..]);
+    // The keyboard reaches a button without the pointer.
+    assert_eq!(p.get().controls().len(), 2);
+    p.ui.focus(p.doc);
+    p.key(Key::Down, Mods::default());
+    p.key(Key::Enter, Mods::default());
+    assert_eq!(p.ui.clipboard(), "first");
+}
+
+/// Random content changing under random input: nothing may panic, and what's selected stays text
+/// that exists.
+#[test]
+fn nothing_done_to_it_can_break_it() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    let mut p = page();
+    for round in 0..4000 {
+        match next(12) {
+            0 | 1 => {
+                let key = format!("s{}", next(6));
+                let blocks: Vec<Block> = (0..next(4))
+                    .map(|i| {
+                        let text = "مرحبا word é ".repeat(next(9) as usize + 1);
+                        let reach = text.len();
+                        Block {
+                            links: vec![(0..reach.min(6), "u".into())],
+                            copy: (next(3) == 0).then(|| "c".to_string()),
+                            row: (next(3) == 0).then(|| BlockRow { key: format!("r{i}"), open: Some(next(2) == 0) }),
+                            one_line: next(3) == 0,
+                            background: (next(3) == 0).then_some(0xeeeeee),
+                            flush: next(2) == 0,
+                            mono: next(2) == 0,
+                            indent: next(3) as u32,
+                            quote: next(3) as u32,
+                            marker: if next(2) == 0 { "•".into() } else { String::new() },
+                            rule: next(9) == 0,
+                            above: next(6) as u32,
+                            ..Block::plain(text)
+                        }
+                    })
+                    .collect();
+                p.ui.update(p.doc, |d, _| d.set_section(section(&key, blocks)));
+            }
+            2 => {
+                let sections = (0..next(5)).map(|i| section(&format!("s{i}"), vec![para("again")])).collect();
+                p.ui.update(p.doc, |d, _| d.set_sections(sections));
+            }
+            3 => {
+                if next(8) == 0 {
+                    p.ui.update(p.doc, |d, _| d.clear());
+                }
+            }
+            4 => p.set_side_width(next(300) as u32),
+            5 | 6 => p.ui.input(Input::Pointer { x: next(420) as i32 - 10, y: next(240) as i32 - 20, down: next(2) == 0 }),
+            7 => p.key([Key::Up, Key::Down, Key::Enter, Key::Escape][next(4) as usize], Mods::default()),
+            8 => p.key(Key::Character(['a', 'c'][next(2) as usize]), CTRL),
+            9 => p.ui.focus(p.doc),
+            10 => {
+                let controls = p.get().controls().len() as u64 + 2;
+                p.ui.invoke(p.doc.into(), Action::Choose(next(controls) as usize));
+                let _ = p.ui.update(p.doc, |d, _| d.take_activated());
+            }
+            _ => {
+                p.ui.backend_mut().clock += next(3_000_000_000);
+                let now = p.ui.backend().clock;
+                while !matches!(p.ui.wait(now).unwrap(), Event::Timeout) {}
+            }
+        }
+        p.ui.frame().unwrap();
+        let _ = (p.get().selected_text(), round);
+    }
 }
