@@ -630,10 +630,9 @@ fn shared_surface_snapshot_checks_owner_size_and_legacy_mixing() {
     let before = server.render().pixels().to_vec();
     assert!(
         server
-            .present_shared(8, id, 2, &vec![0x123456; 16000])
+            .present_shared(8, id, 2, |pixels| pixels.fill(0x123456))
             .is_err()
     );
-    assert!(server.present_shared(7, id, 2, &[0x123456]).is_err());
     assert_eq!(server.render().pixels(), before);
     let upload = server.request(
         7,
@@ -649,13 +648,13 @@ fn shared_surface_snapshot_checks_owner_size_and_legacy_mixing() {
     assert!(matches!(upload[0].packet.message, Message::Error(_)));
     let legacy = server.request(7, Packet::new(2, id, Message::Present));
     assert!(matches!(legacy[0].packet.message, Message::Error(_)));
-    let mut pixels = vec![0xff123456; 16000];
-    let done = server.present_shared(7, id, 3, &pixels).unwrap();
+    let done = server
+        .present_shared(7, id, 3, |pixels| pixels.fill(0xff123456))
+        .unwrap();
     assert_eq!(done.packet, Packet::new(3, id, Message::FrameDone));
-    pixels.fill(0); // the submitted snapshot is independent of client reuse.
     assert!(server.render().pixels().contains(&0x123456));
     server.disconnect(7);
-    assert!(server.present_shared(7, id, 4, &pixels).is_err());
+    assert!(server.present_shared(7, id, 4, |_| {}).is_err());
 }
 
 #[test]
@@ -1083,4 +1082,329 @@ fn a_centered_client_opens_in_the_middle_and_leaves_others_placed_as_usual() {
     let row = (600 - 127) / 3 + 10;
     let middle = &pixels[row * 800 + 280..row * 800 + 520];
     assert!(middle.contains(&0xf3c54d), "the focused title tab");
+}
+
+// Resizing. A shared 400x300 window opens at x=78, y=42 on an empty desktop, so its frame ends at
+// x=484 and y=369.
+const RIGHT: i32 = 78 + 406 - 1;
+const BOTTOM: i32 = 42 + 327 - 1;
+
+fn shared_window(s: &mut Server, client: u32, width: u32, height: u32) -> u32 {
+    s.request(
+        client,
+        Packet::new(
+            1,
+            0,
+            Message::CreateShared {
+                width,
+                height,
+                title: "Shared".into(),
+            },
+        ),
+    )
+    .iter()
+    .find(|d| matches!(d.packet.message, Message::CreatedShared { .. }))
+    .unwrap()
+    .packet
+    .window
+}
+fn resizable(s: &mut Server) -> u32 {
+    let id = shared_window(s, 7, 400, 300);
+    let replies = s.request(
+        7,
+        Packet::new(
+            2,
+            id,
+            Message::SetResizable {
+                min_width: 200,
+                min_height: 150,
+            },
+        ),
+    );
+    assert!(replies.is_empty(), "{:?}", replies.len());
+    id
+}
+fn pointer(s: &mut Server, x: i32, y: i32, down: bool) -> Vec<Message> {
+    s.input(Input::Pointer { x, y, down })
+        .into_iter()
+        .map(|d| d.packet.message)
+        .collect()
+}
+fn configures(messages: &[Message]) -> Vec<(u32, u32, u32)> {
+    messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Configure {
+                generation,
+                width,
+                height,
+            } => Some((*generation, *width, *height)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn resize_messages_round_trip() {
+    for message in [
+        Message::SetResizable {
+            min_width: 200,
+            min_height: 150,
+        },
+        Message::Configure {
+            generation: 9,
+            width: 640,
+            height: 480,
+        },
+        Message::PresentConfigured { generation: 9 },
+    ] {
+        let packet = Packet::new(3, 4, message);
+        assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);
+    }
+}
+
+#[test]
+fn a_window_takes_a_new_size_only_with_a_frame_of_that_size() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = resizable(&mut s);
+    pointer(&mut s, RIGHT, 200, false);
+    pointer(&mut s, RIGHT, 200, true);
+    let moved = pointer(&mut s, RIGHT + 100, 200, true);
+    assert_eq!(configures(&moved), [(1, 500, 300)]);
+    // The client hears nothing of the pointer during a resize.
+    assert!(moved.iter().all(|m| !matches!(m, Message::Input(_))));
+
+    // Until the client answers, the window is as it was: its old frames still present.
+    s.render();
+    assert!(s.present_shared(7, id, 5, |pixels| {
+        assert_eq!(pixels.len(), 400 * 300);
+        pixels.fill(0x111111);
+    }).is_ok());
+    // Later moves wait for the answer, and only the last matters.
+    assert!(configures(&pointer(&mut s, RIGHT + 150, 200, true)).is_empty());
+    assert!(configures(&pointer(&mut s, RIGHT + 200, 200, true)).is_empty());
+
+    // A wrong generation isn't that answer.
+    assert_eq!(
+        s.present_configured(7, id, 6, 2, |_| {}).err(),
+        Some(Fault::Unknown)
+    );
+    assert_eq!(
+        s.present_configured(8, id, 6, 1, |_| {}).err(),
+        Some(Fault::Ownership)
+    );
+    let out = s
+        .present_configured(7, id, 6, 1, |pixels| {
+            assert_eq!(pixels.len(), 500 * 300);
+            pixels.fill(0xff222222);
+        })
+        .unwrap();
+    assert_eq!(out[0].packet, Packet::new(6, id, Message::FrameDone));
+    let next: Vec<Message> = out.into_iter().skip(1).map(|d| d.packet.message).collect();
+    assert_eq!(configures(&next), [(2, 600, 300)]);
+    // The pixel past the old right edge is the new frame, without the alpha it was given.
+    assert_eq!(s.render().pixels()[(100 * 1280 + 78 + 3 + 450) as usize], 0x222222);
+
+    // Letting go leaves the last offer standing.
+    pointer(&mut s, RIGHT + 200, 200, false);
+    let out = s
+        .present_configured(7, id, 7, 2, |pixels| assert_eq!(pixels.len(), 600 * 300))
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(configures(&pointer(&mut s, 900, 700, false)).is_empty());
+}
+
+#[test]
+fn only_a_window_that_says_so_can_be_resized() {
+    let mut s = Server::new(1280, 800).unwrap();
+    shared_window(&mut s, 7, 400, 300);
+    pointer(&mut s, RIGHT, BOTTOM, true);
+    assert!(configures(&pointer(&mut s, RIGHT + 50, BOTTOM + 50, true)).is_empty());
+    pointer(&mut s, RIGHT + 50, BOTTOM + 50, false);
+
+    // Nor can a client make its own window bigger, or ask for an impossible minimum.
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = shared_window(&mut s, 7, 400, 300);
+    for (min_width, min_height) in [(100, 150), (200, 50), (500, 150), (200, 400)] {
+        let replies = s.request(
+            7,
+            Packet::new(
+                2,
+                id,
+                Message::SetResizable {
+                    min_width,
+                    min_height,
+                },
+            ),
+        );
+        assert_eq!(replies[0].packet.message, Message::Error(Fault::Geometry));
+    }
+    // Another client's window, and a window whose client uploads its frames, are refused.
+    let setting = Message::SetResizable {
+        min_width: 200,
+        min_height: 150,
+    };
+    let replies = s.request(8, Packet::new(2, id, setting.clone()));
+    assert_eq!(replies[0].packet.message, Message::Error(Fault::Ownership));
+    let legacy = create(&mut s, 9, 200, 200);
+    let replies = s.request(9, Packet::new(2, legacy, setting));
+    assert_eq!(replies[0].packet.message, Message::Error(Fault::Unknown));
+    // A surface nobody offered can't be presented.
+    assert_eq!(
+        s.present_configured(7, id, 3, 1, |_| {}).err(),
+        Some(Fault::Unknown)
+    );
+}
+
+#[test]
+fn resizing_stops_at_the_minimum_the_screen_and_the_budget() {
+    let mut s = Server::new(1280, 800).unwrap();
+    s.set_total_pixels(2_000_000);
+    let id = resizable(&mut s);
+    pointer(&mut s, RIGHT, BOTTOM, true);
+    // Smaller than the minimum, from the corner.
+    let moved = pointer(&mut s, 0, 0, true);
+    assert_eq!(configures(&moved), [(1, 200, 150)]);
+    s.present_configured(7, id, 3, 1, |_| {}).unwrap();
+    // Bigger than the screen: the frame stops at its edges.
+    let moved = pointer(&mut s, 5000, 5000, true);
+    assert_eq!(configures(&moved), [(2, 1280 - 78 - 6, 800 - 42 - 24 - 3)]);
+    s.present_configured(7, id, 3, 2, |_| {}).unwrap();
+    pointer(&mut s, 5000, 5000, false);
+
+    // A budget keeps the last size that fit, here the one the window already has.
+    let mut s = Server::new(1280, 800).unwrap();
+    s.set_total_pixels(400 * 300 + 1000);
+    let id = resizable(&mut s);
+    pointer(&mut s, RIGHT, 200, true);
+    assert!(configures(&pointer(&mut s, RIGHT + 100, 200, true)).is_empty());
+    let moved = pointer(&mut s, RIGHT + 2, 200, true);
+    assert_eq!(configures(&moved), [(1, 402, 300)]);
+    s.present_configured(7, id, 3, 1, |_| {}).unwrap();
+    pointer(&mut s, RIGHT + 2, 200, false);
+}
+
+#[test]
+fn the_left_edge_moves_and_the_right_edge_stays() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = resizable(&mut s);
+    pointer(&mut s, 78, 200, true);
+    let moved = pointer(&mut s, 58, 200, true);
+    assert_eq!(configures(&moved), [(1, 420, 300)]);
+    s.present_configured(7, id, 3, 1, |pixels| pixels.fill(0x333333))
+        .unwrap();
+    // The window now starts 20 pixels further left.
+    assert_eq!(s.render().pixels()[(100 * 1280 + 58 + 3) as usize], 0x333333);
+    // It can't pass the screen's left edge.
+    let moved = pointer(&mut s, -500, 200, true);
+    assert_eq!(configures(&moved), [(2, 478, 300)]);
+    pointer(&mut s, -500, 200, false);
+}
+
+#[test]
+fn an_edge_outside_the_frame_still_takes_a_press_and_the_title_bar_does_not() {
+    let mut s = Server::new(1280, 800).unwrap();
+    resizable(&mut s);
+    // Just beyond the right border.
+    pointer(&mut s, RIGHT + 3, 200, true);
+    assert_eq!(
+        configures(&pointer(&mut s, RIGHT + 13, 200, true)),
+        [(1, 410, 300)]
+    );
+    pointer(&mut s, RIGHT + 13, 200, false);
+
+    // The title bar's row drags instead, however close to the edge.
+    let mut s = Server::new(1280, 800).unwrap();
+    resizable(&mut s);
+    pointer(&mut s, RIGHT, 50, true);
+    assert!(configures(&pointer(&mut s, RIGHT + 50, 50, true)).is_empty());
+    pointer(&mut s, RIGHT + 50, 50, false);
+}
+
+#[test]
+fn closing_a_window_mid_resize_ends_it() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = resizable(&mut s);
+    pointer(&mut s, RIGHT, 200, true);
+    pointer(&mut s, RIGHT + 50, 200, true);
+    s.disconnect(7);
+    assert!(pointer(&mut s, RIGHT + 90, 200, true).is_empty());
+    assert_eq!(
+        s.present_configured(7, id, 3, 1, |_| {}).err(),
+        Some(Fault::Ownership)
+    );
+    pointer(&mut s, RIGHT + 90, 200, false);
+}
+
+#[test]
+fn a_window_can_be_as_big_as_the_budget_allows() {
+    let mut s = Server::new(1920, 1080).unwrap();
+    // More than the old limit of 512 Ki pixels.
+    s.set_total_pixels(2_000_000);
+    shared_window(&mut s, 7, 1600, 1000);
+    let refused = s.request(
+        8,
+        Packet::new(
+            1,
+            0,
+            Message::CreateShared {
+                width: 800,
+                height: 600,
+                title: "Over".into(),
+            },
+        ),
+    );
+    assert_eq!(refused[0].packet.message, Message::Error(Fault::Limit));
+}
+
+#[test]
+fn a_terminal_keeps_its_text_across_a_resize() {
+    let mut t = Terminal::new(20, 5).unwrap();
+    t.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+    assert_eq!(t.cursor(), (4, 4));
+    // Narrower cuts text; the cursor comes inside.
+    t.resize(3, 5).unwrap();
+    assert_eq!(t.line(2).trim_end(), "thr");
+    assert_eq!(t.cursor(), (2, 4));
+    // Wider doesn't bring it back, and new space is blank.
+    t.resize(20, 5).unwrap();
+    assert_eq!(t.line(2).trim_end(), "thr");
+    // Shorter keeps the cursor's line by moving the top into the history.
+    t.resize(20, 2).unwrap();
+    assert_eq!(t.line(0).trim_end(), "fou");
+    assert_eq!(t.line(1).trim_end(), "fiv");
+    assert_eq!(t.history_len(), 3);
+    assert_eq!(t.cursor().1, 1);
+    // Taller adds room below and text carries on from the cursor.
+    t.resize(20, 6).unwrap();
+    assert_eq!(t.visible().len(), 20 * 6);
+    t.feed(b"\r\nsix");
+    assert_eq!(t.line(2).trim_end(), "six");
+    // History wider and narrower than the grid still draws full rows.
+    t.resize(2, 2).unwrap();
+    t.scroll_view(2);
+    assert_eq!(t.visible().len(), 2 * 2);
+    t.resize(30, 2).unwrap();
+    t.scroll_view(2);
+    assert_eq!(t.visible().len(), 30 * 2);
+    assert!(t.resize(0, 2).is_err());
+    assert!(t.resize(2, 129).is_err());
+}
+
+#[test]
+fn a_terminal_resizes_both_screens() {
+    let mut t = Terminal::new(10, 4).unwrap();
+    t.feed(b"main");
+    t.feed(b"\x1b[?1049h\x1b[2Jalt");
+    t.resize(5, 2).unwrap();
+    assert_eq!(t.line(0).trim_end(), "alt");
+    t.feed(b"\x1b[?1049l");
+    assert_eq!(t.line(0).trim_end(), "main");
+    // A scroll region ends, so scrolling uses the whole new screen.
+    let mut t = Terminal::new(10, 6).unwrap();
+    t.feed(b"\x1b[2;3r\x1b[1;1Htop");
+    t.resize(10, 3).unwrap();
+    t.feed(b"\x1b[3;1H\r\nnext");
+    assert_eq!(t.line(2).trim_end(), "next");
+    assert_eq!(t.history_len(), 1);
 }

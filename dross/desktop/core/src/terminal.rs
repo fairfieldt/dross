@@ -113,6 +113,53 @@ impl Terminal {
     pub fn scroll_view(&mut self, lines: i32) {
         self.view = (self.view as i32 + lines).clamp(0, self.history.len() as i32) as usize;
     }
+    /// Changes the grid, as xterm does: text stays and is cut at the new edge, and when the screen
+    /// gets too short for the cursor, the top lines go to the history. Scroll regions end.
+    pub fn resize(&mut self, cols: usize, rows: usize) -> Result<(), Fault> {
+        if cols == 0 || rows == 0 || cols > 256 || rows > 128 {
+            return Err(Fault::Geometry);
+        }
+        if (cols, rows) == (self.cols, self.rows) {
+            return Ok(());
+        }
+        let off = (self.screen.y + 1).saturating_sub(rows);
+        if self.alternate.is_none() {
+            for line in 0..off {
+                if self.history.len() == HISTORY {
+                    self.history.pop_front();
+                }
+                let start = line * self.cols;
+                self.history
+                    .push_back(self.screen.cells[start..start + self.cols].to_vec());
+            }
+        }
+        let screen = Self::regrid(&self.screen, self.cols, self.rows, cols, rows, off);
+        let alternate = self.alternate.as_ref().map(|main| {
+            let off = (main.y + 1).saturating_sub(rows);
+            Self::regrid(main, self.cols, self.rows, cols, rows, off)
+        });
+        self.screen = screen;
+        self.alternate = alternate;
+        (self.cols, self.rows) = (cols, rows);
+        self.view = 0;
+        Ok(())
+    }
+    /// A copy of a screen on a new grid, without its first `off` lines.
+    fn regrid(old: &Screen, old_cols: usize, old_rows: usize, cols: usize, rows: usize, off: usize) -> Screen {
+        let mut new = Self::screen(cols, rows);
+        for row in 0..rows.min(old_rows - off) {
+            let from = (row + off) * old_cols;
+            let width = cols.min(old_cols);
+            new.cells[row * cols..row * cols + width].copy_from_slice(&old.cells[from..from + width]);
+        }
+        new.x = old.x.min(cols - 1);
+        new.y = old.y.saturating_sub(off).min(rows - 1);
+        new.saved = (
+            old.saved.0.min(cols - 1),
+            old.saved.1.saturating_sub(off).min(rows - 1),
+        );
+        new
+    }
     pub fn clear(&mut self) {
         self.screen = Self::screen(self.cols, self.rows);
         self.history.clear();
@@ -457,8 +504,10 @@ impl Terminal {
         for row in 0..self.rows {
             let logical = self.history.len() + row - self.view;
             if logical < self.history.len() {
-                out.extend_from_slice(&self.history[logical]);
-                out.resize(out.len().max((row + 1) * self.cols), Cell::default());
+                // A line kept from a wider grid is cut; a narrower one is filled.
+                let line = &self.history[logical];
+                out.extend_from_slice(&line[..line.len().min(self.cols)]);
+                out.resize((row + 1) * self.cols, Cell::default());
             } else {
                 let start = (logical - self.history.len()) * self.cols;
                 out.extend_from_slice(&self.screen.cells[start..start + self.cols]);

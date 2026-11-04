@@ -49,6 +49,7 @@ fn main() {
         }
     };
     let mut app = App::build(&mut ui, random);
+    let _ = ui.set_resizable(oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT);
     let key = std::fs::read_to_string(KEY_FILE).map(|k| k.trim().to_string()).unwrap_or_default();
     let address = b.value("webb3").map(String::from).unwrap_or_default();
     let mut net = None;

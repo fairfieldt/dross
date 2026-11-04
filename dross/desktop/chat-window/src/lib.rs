@@ -16,6 +16,9 @@ include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
 pub const WIDTH: u32 = 520;
 pub const HEIGHT: u32 = 400;
+/// The smallest size the user can make the window.
+pub const MIN_WIDTH: u32 = 320;
+pub const MIN_HEIGHT: u32 = 280;
 /// The user's name in the transcript, and Oscar's (his green).
 const YOU: u32 = 0xb0281e;
 const OSCAR: u32 = 0x2f7a1f;

@@ -1,6 +1,6 @@
 //! Opaque CPU surfaces. All drawing clips; coordinates are signed, sizes are bounded.
 use crate::protocol::Fault;
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 
 pub const CHAR_H: i32 = 16;
@@ -67,14 +67,18 @@ pub struct Canvas {
 }
 impl Canvas {
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
-        let n = width as u64 * height as u64;
-        if width == 0 || height == 0 || width > 4096 || height > 4096 || n > 2 * 1024 * 1024 {
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return Err(Fault::Geometry);
         }
+        let n = width as usize * height as usize;
+        // A window's size comes from outside, so running out of memory is an answer, not an abort.
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(n).map_err(|_| Fault::Limit)?;
+        pixels.resize(n, 0);
         Ok(Self {
             width,
             height,
-            pixels: vec![0; n as usize],
+            pixels,
         })
     }
     pub fn width(&self) -> u32 {

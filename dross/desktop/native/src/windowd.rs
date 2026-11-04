@@ -3,7 +3,7 @@ use alloc::{collections::VecDeque, vec, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
-    protocol::{Input, MAX_PACKET, Message, Packet},
+    protocol::{Fault, Input, MAX_PACKET, Message, Packet},
     server::{Client, Delivery, MAX_WINDOWS, Server},
 };
 
@@ -20,10 +20,51 @@ impl Drop for Pending {
 }
 struct Surface {
     window: u32,
+    /// Which `Configure` it was made for; the first is 0.
+    generation: u32,
     memory: Handle,
     at: u64,
     size: u64,
-    pixels: Vec<u32>,
+}
+impl Surface {
+    /// Makes a surface, and returns it with the capability for its client.
+    fn new(window: u32, generation: u32, width: u32, height: u32) -> Result<(Self, Handle), Error> {
+        let size = (width as u64 * height as u64 * 4).next_multiple_of(4096);
+        let memory = sys::mem_create(size, 0)?;
+        let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ) {
+            Ok(at) => at,
+            Err(e) => {
+                let _ = sys::close(memory);
+                return Err(e);
+            }
+        };
+        let surface = Self {
+            window,
+            generation,
+            memory,
+            at,
+            size,
+        };
+        let client = sys::dup(
+            memory,
+            dross_abi::rights::READ
+                | dross_abi::rights::WRITE
+                | dross_abi::rights::MAP
+                | dross_abi::rights::TRANSFER,
+        )?;
+        Ok((surface, client))
+    }
+    /// Snapshots what the client wrote, never scene data or addresses.
+    fn read(&self, pixels: &mut [u32]) {
+        for (j, pixel) in pixels.iter_mut().enumerate() {
+            if j as u64 * 4 >= self.size {
+                break;
+            }
+            // SAFETY: inside this server's fixed-size mapping; volatile because the client can write
+            // it at any moment.
+            *pixel = unsafe { (self.at as *const u32).add(j).read_volatile() };
+        }
+    }
 }
 impl Drop for Surface {
     fn drop(&mut self) {
@@ -54,52 +95,30 @@ fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
             if c.pending.len() >= 32 {
                 c.dead = true;
             } else {
-                let memory =
-                    if let Message::CreatedShared { width, height } = delivery.packet.message {
-                        let size = (width as u64 * height as u64 * 4).next_multiple_of(4096);
-                        let allocate = (|| -> Result<_, Error> {
-                            let memory = sys::mem_create(size, 0)?;
-                            let at = match sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ) {
-                                Ok(at) => at,
-                                Err(e) => {
-                                    let _ = sys::close(memory);
-                                    return Err(e);
-                                }
-                            };
-                            let mut surface = Surface {
-                                window: delivery.packet.window,
-                                memory,
-                                at,
-                                size,
-                                pixels: vec![0; (width * height) as usize],
-                            };
-                            let client = match sys::dup(
-                                memory,
-                                dross_abi::rights::READ
-                                    | dross_abi::rights::WRITE
-                                    | dross_abi::rights::MAP
-                                    | dross_abi::rights::TRANSFER,
-                            ) {
-                                Ok(h) => h,
-                                Err(e) => {
-                                    return Err(e);
-                                }
-                            };
-                            // Initialize only kernel-zeroed backing; no untrusted pixel data is followed as pointers.
-                            surface.pixels.fill(0);
-                            c.surfaces.push(surface);
-                            Ok(client)
-                        })();
-                        match allocate {
-                            Ok(h) => Some(h),
+                let shape = match delivery.packet.message {
+                    Message::CreatedShared { width, height } => Some((0, width, height)),
+                    Message::Configure {
+                        generation,
+                        width,
+                        height,
+                    } => Some((generation, width, height)),
+                    _ => None,
+                };
+                let memory = match shape {
+                    Some((generation, width, height)) => {
+                        match Surface::new(delivery.packet.window, generation, width, height) {
+                            Ok((surface, client)) => {
+                                c.surfaces.push(surface);
+                                Some(client)
+                            }
                             Err(_) => {
                                 c.dead = true;
                                 continue;
                             }
                         }
-                    } else {
-                        None
-                    };
+                    }
+                    None => None,
+                };
                 if matches!(delivery.packet.message, Message::Closed) {
                     c.surfaces.retain(|s| s.window != delivery.packet.window);
                 }
@@ -362,36 +381,56 @@ pub fn run_with(
                     Ok(n) => match Packet::decode(&bytes[..n]) {
                         Ok(p) => {
                             let id = connections[i].id;
-                            let out = if matches!(p.message, Message::PresentShared) {
-                                let result = connections[i]
-                                    .surfaces
-                                    .iter_mut()
-                                    .find(|s| s.window == p.window)
-                                    .ok_or(oscar_desktop::protocol::Fault::Ownership)
-                                    .and_then(|surface| {
-                                        for (j, pixel) in surface.pixels.iter_mut().enumerate() {
-                                            // SAFETY: this server allocated a fixed-size mapping; volatile reads
-                                            // snapshot client-owned pixels, never scene data or addresses.
-                                            *pixel = unsafe {
-                                                (surface.at as *const u32).add(j).read_volatile()
-                                            };
-                                        }
-                                        server.present_shared(
-                                            id,
-                                            p.window,
-                                            p.serial,
-                                            &surface.pixels,
-                                        )
-                                    });
-                                match result {
-                                    Ok(d) => vec![d],
-                                    Err(e) => vec![Delivery {
-                                        client: id,
-                                        packet: Packet::new(p.serial, p.window, Message::Error(e)),
-                                    }],
+                            let failed = |serial, window, e| {
+                                vec![Delivery {
+                                    client: id,
+                                    packet: Packet::new(serial, window, Message::Error(e)),
+                                }]
+                            };
+                            let surfaces = &mut connections[i].surfaces;
+                            let out = match p.message {
+                                Message::PresentShared => {
+                                    // The oldest, as a newer one waits for the client to take it.
+                                    let result = surfaces
+                                        .iter()
+                                        .filter(|s| s.window == p.window)
+                                        .min_by_key(|s| s.generation)
+                                        .ok_or(Fault::Ownership)
+                                        .and_then(|surface| {
+                                            server.present_shared(id, p.window, p.serial, |pixels| {
+                                                surface.read(pixels)
+                                            })
+                                        });
+                                    match result {
+                                        Ok(d) => vec![d],
+                                        Err(e) => failed(p.serial, p.window, e),
+                                    }
                                 }
-                            } else {
-                                server.request(id, p)
+                                Message::PresentConfigured { generation } => {
+                                    let result = surfaces
+                                        .iter()
+                                        .find(|s| s.window == p.window && s.generation == generation)
+                                        .ok_or(Fault::Ownership)
+                                        .and_then(|surface| {
+                                            server.present_configured(
+                                                id,
+                                                p.window,
+                                                p.serial,
+                                                generation,
+                                                |pixels| surface.read(pixels),
+                                            )
+                                        });
+                                    match result {
+                                        Ok(out) => {
+                                            surfaces.retain(|s| {
+                                                s.window != p.window || s.generation >= generation
+                                            });
+                                            out
+                                        }
+                                        Err(e) => failed(p.serial, p.window, e),
+                                    }
+                                }
+                                _ => server.request(id, p),
                             };
                             queue(&mut connections, out);
                         }

@@ -29,6 +29,11 @@ pub enum Event {
     TabAdded(AnyId),
     /// A list's row was chosen, by click or by an arrow key.
     RowChosen(AnyId, usize),
+    /// The user resized the window, to this logical size. Laid out by the next frame.
+    Resized {
+        width: u32,
+        height: u32,
+    },
     /// A menu item's command number.
     Command(u32),
     /// A key no control wanted, such as Page Up in a window whose list lacks focus.
@@ -343,6 +348,7 @@ impl<B: Backend> Ui<B> {
                     }
                 }
                 BackendEvent::CloseRequested => self.shared.events.push_back(Event::CloseRequested),
+                BackendEvent::Resize { width, height } => self.resize(width, height)?,
                 BackendEvent::Woken => self.shared.events.push_back(Event::Woken),
                 BackendEvent::Ready(source) => self.shared.events.push_back(Event::Ready(source)),
             }
@@ -391,6 +397,30 @@ impl<B: Backend> Ui<B> {
 
     /// Lays out and paints what changed, if the previous frame was taken. Changes wait and
     /// coalesce until it has been.
+    /// Starts over at a new size: everything is laid out and painted again.
+    fn resize(&mut self, width: u32, height: u32) -> Result<(), BackendError> {
+        self.canvas = Canvas::new(width, height).map_err(|_| BackendError::Protocol)?;
+        let scale = self.shared.scale;
+        (self.width, self.height) = (width / scale, height / scale);
+        self.shared.close_overlay = self.shared.overlay.is_some();
+        self.shared.needs_layout = true;
+        self.shared.damage.clear();
+        self.shared
+            .add_damage(Rect::new(0, 0, self.width, self.height));
+        self.shared.events.push_back(Event::Resized {
+            width: self.width,
+            height: self.height,
+        });
+        Ok(())
+    }
+
+    /// Lets the user resize the window, down to this logical size. Fixed until a program says this.
+    pub fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), BackendError> {
+        let scale = self.shared.scale;
+        self.backend
+            .set_resizable(min_width * scale, min_height * scale)
+    }
+
     pub fn frame(&mut self) -> Result<(), BackendError> {
         self.since_frame = 0;
         if self.shared.needs_layout {

@@ -2,16 +2,35 @@
 //! transport, never accepted from a client packet. Surfaces belong to that ID.
 use crate::{
     canvas::{Canvas, Clipped, Painter, Rect},
-    protocol::{Fault, Input, Key, MAX_DIMENSION, MAX_WINDOW_PIXELS, Message, Mods, Packet},
+    protocol::{Fault, Input, Key, MAX_DIMENSION, Message, Mods, Packet},
     ui::Theme,
 };
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 
 pub type Client = u32;
 pub const TITLE_H: u32 = 24;
 pub const BORDER: u32 = 3;
 pub const MAX_WINDOWS: usize = 16;
 pub const TOTAL_PIXELS: usize = 512 * 1024;
+/// How far outside the frame a press still takes a window's edge.
+const GRAB: i32 = 4;
+/// How far along an edge from a corner a press takes the corner.
+const CORNER: i32 = 16;
+
+/// Which sides of a window a resize moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Edges {
+    left: bool,
+    right: bool,
+    bottom: bool,
+}
+#[derive(Clone, Copy)]
+struct Resize {
+    id: u32,
+    edges: Edges,
+    pointer: (i32, i32),
+    size: (u32, u32),
+}
 
 pub struct Delivery {
     pub client: Client,
@@ -25,8 +44,65 @@ struct Window {
     y: i32,
     front: Canvas,
     pending: Option<Canvas>,
+    /// The smallest size the user may choose, for a window that can be resized.
+    min_size: Option<(u32, u32)>,
+    generation: u32,
+    /// The size last offered and not yet presented: generation, width, height.
+    offered: Option<(u32, u32, u32)>,
+    /// The size to offer once the client has caught up.
+    wanted: Option<(u32, u32)>,
+    /// Where the frame's right edge stays while its left edge is dragged.
+    right_edge: Option<i32>,
 }
 impl Window {
+    /// The pixels this window may hold, counting a surface it's been offered.
+    fn charged(&self) -> u64 {
+        let offered = self.offered.map_or(0, |(_, w, h)| w as u64 * h as u64);
+        (self.front.pixels().len() as u64).max(offered)
+    }
+    /// The edges a press here would resize.
+    fn edges_at(&self, x: i32, y: i32) -> Option<Edges> {
+        self.min_size?;
+        let frame = self.frame();
+        let (right, bottom) = (frame.x + frame.w as i32, frame.y + frame.h as i32);
+        let border = BORDER as i32;
+        if y < frame.y + TITLE_H as i32
+            || y >= bottom + GRAB
+            || x < frame.x - GRAB
+            || x >= right + GRAB
+        {
+            return None;
+        }
+        let at_left = x < frame.x + border;
+        let at_right = x >= right - border;
+        let at_bottom = y >= bottom - border;
+        (at_left || at_right || at_bottom).then_some(Edges {
+            left: at_left || (at_bottom && x < frame.x + CORNER),
+            right: at_right || (at_bottom && x >= right - CORNER),
+            bottom: at_bottom || y >= bottom - CORNER,
+        })
+    }
+    /// Offers this size, or remembers it if the client hasn't answered the last offer.
+    fn request_size(&mut self, size: (u32, u32), out: &mut Vec<Delivery>) {
+        if let Some((_, width, height)) = self.offered {
+            self.wanted = (size != (width, height)).then_some(size);
+            return;
+        }
+        self.wanted = None;
+        if size != (self.front.width(), self.front.height()) {
+            self.generation += 1;
+            self.offered = Some((self.generation, size.0, size.1));
+            out.push(Server::delivery(
+                self,
+                0,
+                Message::Configure {
+                    generation: self.generation,
+                    width: size.0,
+                    height: size.1,
+                },
+            ));
+        }
+    }
     fn frame(&self) -> Rect {
         Rect::new(
             self.x,
@@ -55,7 +131,6 @@ impl Window {
 
 const SHADOW: u32 = 5;
 const MAX_DAMAGE: usize = 8;
-const POINTER_W: u32 = 12;
 const POINTER_H: u32 = 19;
 // An arrow with its hot spot at the top-left corner: # outline, . fill.
 const POINTER: [&str; POINTER_H as usize] = [
@@ -80,8 +155,101 @@ const POINTER: [&str; POINTER_H as usize] = [
     "       ##   ",
 ];
 
-fn pointer_area((x, y): (i32, i32)) -> Rect {
-    Rect::new(x, y, POINTER_W, POINTER_H)
+// Resize arrows, with their hot spots in the middle.
+const SIZE_EW: (i32, i32, &[&str]) = (
+    7,
+    3,
+    &[
+        "   #       #   ",
+        "  ##       ##  ",
+        " #.#########.# ",
+        "#.............#",
+        " #.#########.# ",
+        "  ##       ##  ",
+        "   #       #   ",
+    ],
+);
+const SIZE_NS: (i32, i32, &[&str]) = (
+    3,
+    7,
+    &[
+        "   #   ",
+        "  #.#  ",
+        " #...# ",
+        "##...##",
+        "  #.#  ",
+        "  #.#  ",
+        "  #.#  ",
+        "  #.#  ",
+        "  #.#  ",
+        "  #.#  ",
+        "  #.#  ",
+        "##...##",
+        " #...# ",
+        "  #.#  ",
+        "   #   ",
+    ],
+);
+// Mirrored for the other diagonal.
+const SIZE_DIAGONAL: (i32, i32, &[&str]) = (
+    5,
+    5,
+    &[
+        "######     ",
+        "#...#      ",
+        "#..#       ",
+        "#.#.#      ",
+        "## #.#     ",
+        "    #.#    ",
+        "     #.# ##",
+        "      #.#.#",
+        "       #..#",
+        "      #...#",
+        "     ######",
+    ],
+);
+
+/// The pointer's shape, which only the compositor draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cursor {
+    Arrow,
+    EastWest,
+    NorthSouth,
+    /// Top-left to bottom-right.
+    Falling,
+    /// Bottom-left to top-right.
+    Rising,
+}
+impl Cursor {
+    /// The hot spot, the rows, and whether they're mirrored.
+    fn shape(self) -> (i32, i32, &'static [&'static str], bool) {
+        match self {
+            Self::Arrow => (0, 0, &POINTER, false),
+            Self::EastWest => (SIZE_EW.0, SIZE_EW.1, SIZE_EW.2, false),
+            Self::NorthSouth => (SIZE_NS.0, SIZE_NS.1, SIZE_NS.2, false),
+            Self::Falling => (SIZE_DIAGONAL.0, SIZE_DIAGONAL.1, SIZE_DIAGONAL.2, false),
+            Self::Rising => (SIZE_DIAGONAL.0, SIZE_DIAGONAL.1, SIZE_DIAGONAL.2, true),
+        }
+    }
+    fn of(edges: Edges) -> Self {
+        match (edges.left, edges.right, edges.bottom) {
+            (true, _, true) => Self::Rising,
+            (_, true, true) => Self::Falling,
+            (_, _, true) => Self::NorthSouth,
+            _ => Self::EastWest,
+        }
+    }
+}
+
+/// What this pointer shape touches at this position.
+fn pointer_area((x, y): (i32, i32), cursor: Cursor) -> Rect {
+    let (hot_x, hot_y, rows, _) = cursor.shape();
+    Rect::new(
+        x - hot_x,
+        y - hot_y,
+        rows[0].len() as u32,
+        rows.len() as u32,
+    )
 }
 fn covers(outer: Rect, inner: Rect) -> bool {
     inner.x >= outer.x
@@ -105,6 +273,8 @@ pub struct Server {
     pointer: (i32, i32),
     down: bool,
     drag: Option<(u32, i32, i32)>,
+    resize: Option<Resize>,
+    cursor: Cursor,
     capture: Option<u32>,
     /// A launcher listens for its hot key.
     launcher: bool,
@@ -133,6 +303,8 @@ impl Server {
             pointer: (0, 0),
             down: false,
             drag: None,
+            resize: None,
+            cursor: Cursor::Arrow,
             capture: None,
             launcher: false,
             launcher_wanted: false,
@@ -258,7 +430,7 @@ impl Server {
                 return Err(Fault::Malformed);
             }
             let n = width as u64 * height as u64;
-            let allocated: usize = self.windows.iter().map(|w| w.front.pixels().len()).sum();
+            let allocated: u64 = self.windows.iter().map(Window::charged).sum();
             if width < 120
                 || height < 80
                 || width > MAX_DIMENSION
@@ -269,8 +441,7 @@ impl Server {
                 return Err(Fault::Geometry);
             }
             if self.windows.len() == MAX_WINDOWS
-                || n > MAX_WINDOW_PIXELS as u64
-                || allocated as u64 + n > self.total_pixels as u64
+                || allocated + n > self.total_pixels as u64
                 || self.next_id == u32::MAX
             {
                 return Err(Fault::Limit);
@@ -317,6 +488,11 @@ impl Server {
                 y,
                 front,
                 pending,
+                min_size: None,
+                generation: 0,
+                offered: None,
+                wanted: None,
+                right_edge: None,
             });
             out.push(Self::delivery(
                 self.windows.last().unwrap(),
@@ -365,6 +541,24 @@ impl Server {
                 let area = w.area();
                 self.add_damage(area);
             }
+            Message::SetResizable {
+                min_width,
+                min_height,
+            } => {
+                if w.pending.is_some() {
+                    return Err(Fault::Unknown);
+                }
+                if min_width < 120
+                    || min_height < 80
+                    || min_width > w.front.width()
+                    || min_height > w.front.height()
+                {
+                    return Err(Fault::Geometry);
+                }
+                w.min_size = Some((min_width, min_height));
+                let area = w.area();
+                self.add_damage(area);
+            }
             Message::Close => {
                 out.push(Self::delivery(w, p.serial, Message::Closed));
                 self.remove(index, out);
@@ -373,30 +567,114 @@ impl Server {
         }
         Ok(())
     }
-    /// Adapter-only shared-buffer snapshot. The transport owns and validates the
-    /// fixed-size mapping; client writes cannot affect memory outside its window.
+    /// Adapter-only shared-buffer snapshot: `read` copies the client's surface into the window.
+    /// The transport owns and validates the fixed-size mapping; client writes cannot affect memory
+    /// outside its window.
     pub fn present_shared(
         &mut self,
         client: Client,
         window: u32,
         serial: u32,
-        pixels: &[u32],
+        read: impl FnOnce(&mut [u32]),
     ) -> Result<Delivery, Fault> {
         let w = self
             .windows
             .iter_mut()
             .find(|w| w.id == window && w.owner == client)
             .ok_or(Fault::Ownership)?;
-        if w.pending.is_some() || pixels.len() != w.front.pixels().len() {
+        if w.pending.is_some() {
             return Err(Fault::Geometry);
         }
-        for (d, s) in w.front.pixels_mut().iter_mut().zip(pixels) {
-            *d = *s & 0xffffff;
+        read(w.front.pixels_mut());
+        for pixel in w.front.pixels_mut() {
+            *pixel &= 0xffffff;
         }
         let delivery = Self::delivery(w, serial, Message::FrameDone);
         let content = w.content();
         self.add_damage(content);
         Ok(delivery)
+    }
+    /// Like `present_shared` for a client's first frame of an offered size, which the window takes
+    /// now. Also makes the next offer if the user has moved on.
+    pub fn present_configured(
+        &mut self,
+        client: Client,
+        window: u32,
+        serial: u32,
+        generation: u32,
+        read: impl FnOnce(&mut [u32]),
+    ) -> Result<Vec<Delivery>, Fault> {
+        let w = self
+            .windows
+            .iter_mut()
+            .find(|w| w.id == window && w.owner == client)
+            .ok_or(Fault::Ownership)?;
+        let (_, width, height) = w
+            .offered
+            .filter(|offer| offer.0 == generation)
+            .ok_or(Fault::Unknown)?;
+        let mut front = Canvas::new(width, height)?;
+        read(front.pixels_mut());
+        for pixel in front.pixels_mut() {
+            *pixel &= 0xffffff;
+        }
+        let before = w.area();
+        w.front = front;
+        w.offered = None;
+        if let Some(edge) = w.right_edge {
+            w.x = edge - w.frame().w as i32;
+        }
+        let after = w.area();
+        let mut out = vec![Self::delivery(w, serial, Message::FrameDone)];
+        if let Some(size) = w.wanted.take() {
+            w.request_size(size, &mut out);
+        }
+        self.add_damage(before);
+        self.add_damage(after);
+        Ok(out)
+    }
+    /// Follows the pointer during a resize. A size over the budget keeps the last one that fit.
+    fn apply_resize(&mut self, resize: Resize, x: i32, y: i32, out: &mut Vec<Delivery>) {
+        let Some(index) = self.windows.iter().position(|w| w.id == resize.id) else {
+            return;
+        };
+        let others: u64 = self
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, w)| w.charged())
+            .sum();
+        let (screen_w, screen_h) = self.dimensions();
+        let w = &mut self.windows[index];
+        let Some((min_w, min_h)) = w.min_size else {
+            return;
+        };
+        let (dx, dy) = (x - resize.pointer.0, y - resize.pointer.1);
+        let border = BORDER as i32;
+        let (width, room_w) = match (resize.edges.left, resize.edges.right, w.right_edge) {
+            (true, _, Some(edge)) => (resize.size.0 as i32 - dx, edge - border * 2),
+            (_, true, _) => (
+                resize.size.0 as i32 + dx,
+                screen_w as i32 - w.x - border * 2,
+            ),
+            _ => (resize.size.0 as i32, resize.size.0 as i32),
+        };
+        let (height, room_h) = if resize.edges.bottom {
+            (
+                resize.size.1 as i32 + dy,
+                screen_h as i32 - w.y - TITLE_H as i32 - border,
+            )
+        } else {
+            (resize.size.1 as i32, resize.size.1 as i32)
+        };
+        let fit = |wanted: i32, room: i32, least: u32| {
+            wanted.min(room).min(MAX_DIMENSION as i32).max(least as i32) as u32
+        };
+        let size = (fit(width, room_w, min_w), fit(height, room_h, min_h));
+        if others + size.0 as u64 * size.1 as u64 <= self.total_pixels as u64 {
+            w.request_size(size, out);
+        }
     }
     fn remove(&mut self, index: usize, out: &mut Vec<Delivery>) {
         let w = self.windows.remove(index);
@@ -406,6 +684,9 @@ impl Server {
         }
         if self.drag.is_some_and(|d| d.0 == w.id) {
             self.drag = None;
+        }
+        if self.resize.is_some_and(|r| r.id == w.id) {
+            self.resize = None;
         }
         if self.focus == Some(w.id) {
             self.set_focus(self.windows.last().map(|w| w.id), out);
@@ -453,22 +734,36 @@ impl Server {
                 let x = x.clamp(0, self.screen.width() as i32 - 1);
                 let y = y.clamp(0, self.screen.height() as i32 - 1);
                 if self.pointer != (x, y) {
-                    self.add_damage(pointer_area(self.pointer));
-                    self.add_damage(pointer_area((x, y)));
+                    self.add_damage(pointer_area(self.pointer, self.cursor));
+                    self.add_damage(pointer_area((x, y), self.cursor));
                 }
                 self.pointer = (x, y);
                 let pressed = down && !self.down;
                 if pressed {
-                    if let Some(i) = self.windows.iter().rposition(|w| w.frame().contains(x, y)) {
+                    if let Some(i) = self
+                        .windows
+                        .iter()
+                        .rposition(|w| w.frame().contains(x, y) || w.edges_at(x, y).is_some())
+                    {
                         let w = self.windows.remove(i);
                         let id = w.id;
                         self.windows.push(w);
                         self.damage_window(Some(id));
                         self.set_focus(Some(id), &mut out);
-                        let w = self.windows.last().unwrap();
+                        let w = self.windows.last_mut().unwrap();
                         if w.close().contains(x, y) {
                             out.push(Self::delivery(w, 0, Message::CloseRequested));
+                        } else if let Some(edges) = w.edges_at(x, y) {
+                            let frame = w.frame();
+                            w.right_edge = edges.left.then_some(frame.x + frame.w as i32);
+                            self.resize = Some(Resize {
+                                id,
+                                edges,
+                                pointer: (x, y),
+                                size: (w.front.width(), w.front.height()),
+                            });
                         } else if y < w.content().y {
+                            w.right_edge = None;
                             self.drag = Some((id, x - w.x, y - w.y));
                         } else {
                             self.capture = Some(id);
@@ -490,6 +785,9 @@ impl Server {
                         self.add_damage(after);
                     }
                 }
+                if down && let Some(resize) = self.resize {
+                    self.apply_resize(resize, x, y, &mut out);
+                }
                 let target = self.capture.or_else(|| {
                     self.windows
                         .iter()
@@ -497,6 +795,7 @@ impl Server {
                         .map(|w| w.id)
                 });
                 if self.drag.is_none()
+                    && self.resize.is_none()
                     && let Some(w) = self.windows.iter().find(|w| Some(w.id) == target)
                 {
                     out.push(Self::delivery(
@@ -511,16 +810,32 @@ impl Server {
                 }
                 if !down {
                     self.drag = None;
+                    self.resize = None;
                     self.capture = None;
                 }
                 self.down = down;
+                let cursor = match self.resize {
+                    Some(resize) => Cursor::of(resize.edges),
+                    None if self.drag.is_some() || self.capture.is_some() => Cursor::Arrow,
+                    None => self
+                        .windows
+                        .iter()
+                        .rfind(|w| w.frame().contains(x, y) || w.edges_at(x, y).is_some())
+                        .and_then(|w| w.edges_at(x, y))
+                        .map_or(Cursor::Arrow, Cursor::of),
+                };
+                if cursor != self.cursor {
+                    self.add_damage(pointer_area((x, y), self.cursor));
+                    self.add_damage(pointer_area((x, y), cursor));
+                    self.cursor = cursor;
+                }
             }
         }
         out
     }
     /// Paints the whole scene into `target` without disturbing this server's state.
     pub fn paint_reference(&self, target: &mut Canvas) {
-        Self::paint_scene(&self.windows, self.focus, self.pointer, target);
+        Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, target);
     }
     pub fn render(&mut self) -> &Canvas {
         self.render_damage();
@@ -540,7 +855,7 @@ impl Server {
                 canvas: &mut self.screen,
                 clip: *rect,
             };
-            Self::paint_scene(&self.windows, self.focus, self.pointer, &mut clipped);
+            Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, &mut clipped);
         }
         (&self.screen, damage)
     }
@@ -551,7 +866,7 @@ impl Server {
         if painter.bounds() != self.screen.bounds() {
             return Err(Fault::Geometry);
         }
-        Self::paint_scene(&self.windows, self.focus, self.pointer, painter);
+        Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, painter);
         self.first_frame = false;
         self.screen_valid = false;
         self.damage.clear();
@@ -562,6 +877,7 @@ impl Server {
         windows: &[Window],
         focus: Option<u32>,
         pointer: (i32, i32),
+        cursor: Cursor,
         c: &mut impl Painter,
     ) {
         c.desktop(Theme::DESKTOP);
@@ -600,21 +916,36 @@ impl Server {
                 if active { Theme::INK } else { Theme::PAPER },
                 tab,
             );
+            // Notches in the border mark where the corners of a resizable window begin.
+            if w.min_size.is_some() {
+                let frame = w.frame();
+                let (right, bottom) = (frame.x + frame.w as i32, frame.y + frame.h as i32);
+                for notch in [
+                    Rect::new(frame.x + CORNER, bottom - BORDER as i32, 1, BORDER),
+                    Rect::new(right - CORNER, bottom - BORDER as i32, 1, BORDER),
+                    Rect::new(frame.x, bottom - CORNER, BORDER, 1),
+                    Rect::new(right - BORDER as i32, bottom - CORNER, BORDER, 1),
+                ] {
+                    c.fill(notch, 0x24282a);
+                }
+            }
             crate::ui::bevel(c, w.close(), Theme::FACE, false);
             c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
             c.blit(&w.front, w.content().x, w.content().y);
         }
         // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
-        let (x, y) = pointer;
-        for (dy, row) in POINTER.iter().enumerate() {
+        let (hot_x, hot_y, rows, mirrored) = cursor.shape();
+        let (x, y) = (pointer.0 - hot_x, pointer.1 - hot_y);
+        for (dy, row) in rows.iter().enumerate() {
             let row = row.as_bytes();
+            let pixel = |at: usize| if mirrored { row[row.len() - 1 - at] } else { row[at] };
             let mut dx = 0;
             while dx < row.len() {
                 let start = dx;
-                while dx < row.len() && row[dx] == row[start] {
+                while dx < row.len() && pixel(dx) == pixel(start) {
                     dx += 1;
                 }
-                let color = match row[start] {
+                let color = match pixel(start) {
                     b'#' => 0x101010,
                     b'.' => 0xffffff,
                     _ => continue,

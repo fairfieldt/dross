@@ -258,3 +258,52 @@ fn random_bytes_never_panic_and_never_leave_stale_pixels() {
     }
     let _ = ui.backend().now();
 }
+
+fn resize(ui: &mut Ui<Headless>, width: u32, height: u32) {
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::Resize { width, height });
+}
+
+#[test]
+fn a_resize_tells_the_showing_shell_and_a_hidden_tab_waits_until_it_shows() {
+    let (mut ui, mut tabs) = opened();
+    settle(&mut ui, &mut tabs);
+    tabs.add_tab(&mut ui);
+    settle(&mut ui, &mut tabs);
+    tabs.take_requests();
+    let second = tabs.grid_of(&ui, 2).unwrap();
+
+    resize(&mut ui, 800, 500);
+    settle(&mut ui, &mut tabs);
+    let requests = tabs.take_requests();
+    let [Request::Resize(2, cols, rows)] = requests.as_slice() else {
+        panic!("{requests:?}")
+    };
+    assert!((*cols, *rows) > second, "{second:?} to {cols} x {rows}");
+    assert_eq!(tabs.grid_of(&ui, 2), Some((*cols, *rows)));
+    // The hidden first tab keeps its old grid...
+    assert_eq!(tabs.grid_of(&ui, 1), Some(second));
+
+    // ...until it's chosen.
+    ui.input(Input::Key {
+        key: Key::PageUp,
+        mods: Mods(Mods::CTRL),
+    });
+    settle(&mut ui, &mut tabs);
+    assert!(
+        tabs.take_requests()
+            .iter()
+            .any(|r| matches!(r, Request::Resize(1, c, _) if c == cols))
+    );
+}
+
+#[test]
+fn a_shell_hears_nothing_when_the_size_stays_the_same() {
+    let (mut ui, mut tabs) = opened();
+    settle(&mut ui, &mut tabs);
+    tabs.take_requests();
+    resize(&mut ui, 640, 400);
+    settle(&mut ui, &mut tabs);
+    assert!(tabs.take_requests().is_empty());
+}

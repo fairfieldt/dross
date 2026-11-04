@@ -264,6 +264,11 @@ impl Cx<'_> {
     pub fn child_flex(&self, child: u32) -> u16 {
         self.tree.nodes[child as usize].params.flex
     }
+    /// The least width and height this child was given with `Ui::set_min_size`.
+    pub fn child_min(&self, child: u32) -> (u32, u32) {
+        let params = &self.tree.nodes[child as usize].params;
+        (params.min_width, params.min_height)
+    }
     pub fn child_baseline(&self, child: u32) -> Option<i32> {
         self.tree.nodes[child as usize]
             .widget
