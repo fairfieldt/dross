@@ -1,0 +1,9 @@
+[package]
+name = "filetest"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Checks fsd's directory and file capabilities from a native program"
+
+[dependencies]
+dross-rt = { path = "../rt" }

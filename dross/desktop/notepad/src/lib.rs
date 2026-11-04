@@ -229,7 +229,7 @@ impl Notepad {
         ui.update(self.prompt_label, |l, _| l.set_message(label));
         let start = match (&self.path, prompt) {
             (Some(path), Prompt::Save) => path.clone(),
-            _ => String::from("/tmp/"),
+            _ => String::new(),
         };
         ui.update(self.prompt_field, |f, cx| f.set_text(cx, &start));
         self.page(ui, PROMPT_PAGE);

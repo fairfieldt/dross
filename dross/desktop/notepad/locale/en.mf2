@@ -28,3 +28,7 @@ cant_open = {{Can't open {$path}: {$why}}}
 cant_save = {{Can't save {$path}: {$why}}}
 not_text = {{not a text file}}
 too_large = {{too large}}
+not_found = {{There is no such file.}}
+not_allowed = {{Not allowed here.}}
+bad_name = {{That name can't be a file.}}
+disk_full = {{The disk is full.}}

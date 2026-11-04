@@ -96,6 +96,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetest"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "fsd"
 version = "0.1.0"
 dependencies = [

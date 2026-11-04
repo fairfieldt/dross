@@ -64,7 +64,7 @@ session supervisor
 | `http/` | HTTP/1.1 over any byte stream, on either network |
 | `tls/` | TLS 1.3 between that and TCP: `rustls` and `ring` |
 | `term/` | A terminal with tabs |
-| `notepad/` | A basic text editor |
+| `notepad/` | A basic text editor; native, in the directory it is given as `files` |
 | `launcher/` | Cmd+Space, type a program's name, Enter |
 | `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |

@@ -1,6 +1,7 @@
 //! Draft public service protocols. Existing service protocols are unchanged.
 pub mod bootstrap;
 pub mod directory;
+pub mod filesystem;
 pub mod frame;
 pub mod schema;
 pub mod network;

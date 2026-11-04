@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import io, json, os, shutil, socket, struct, subprocess, sys, tarfile, threading, time, zlib
+import io, json, os, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -141,7 +141,10 @@ def apps():
     environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
                    'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
-        '-p', 'oscar-term', '-p', 'oscar-notepad', '--features', 'oscar-term/app,oscar-notepad/app', env=environment)
+        '-p', 'oscar-term', '--features', 'oscar-term/app', env=environment)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-notepad', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     for package in ['oscar-desktop-native', 'oscar-launcher']:
         run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
             '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
@@ -149,8 +152,14 @@ def apps():
     musl = desktop / 'target/x86_64-unknown-linux-musl/release'
     unix = Path(os.environ['OSCAR_UNIX_MODULES'])
     modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session']]
-    modules += [(n, musl / n) for n in ['oscar-term', 'oscar-notepad']]
-    modules.append(('oscar-launcher', native / 'oscar-launcher'))
+    modules.append(('oscar-term', musl / 'oscar-term'))
+    modules += [(n, native / n) for n in ['oscar-notepad', 'oscar-launcher']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        (Path(tree) / 'home').mkdir()
+        (Path(tree) / 'home/.keep').write_text('')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
     modules += [(n, desktop / 'fonts' / n) for n in FONTS]
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-apps-init.conf', '--rootfs', unix / 'rootfs.tar',
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
@@ -168,7 +177,7 @@ def apps():
     keys = list('echo') + ['spc'] + list('hello') + ['ret']
     keys += ['ctrl-shift-t', 'pause', 'pause'] + list('uname') + ['spc', 'minus', 'a', 'ret']
     keys += ['meta_l-spc', 'pause', 'n', 'o', 'pause', 'ret', 'pause', 'pause', 'pause', 'pause']
-    keys += list('notes') + ['ret'] + list('saved') + ['meta_l-s', 'pause'] + list('a') + ['ret']
+    keys += list('notes') + ['ret'] + list('saved') + ['meta_l-s', 'pause'] + list('a') + ['ret', 'pause', 'pause', 'shot-saved']
     # Text copied in Notepad goes to the terminal's shell through the window server. The wheel over
     # the terminal then shows its history and comes back.
     keys += list('echo') + ['spc', 'p', 'a', 's', 't', 'e', 'd', 'meta_l-a', 'meta_l-c', 'pause']
@@ -185,9 +194,16 @@ def apps():
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
              '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+             '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick',
              '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
             stdout=stream, stderr=subprocess.STDOUT).returncode
-    for name in ['windows', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
+    # What Notepad saved, from outside.
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    saved = subprocess.run([debugfs, '-R', 'cat /home/a', str(disk)], capture_output=True).stdout
+    listing = subprocess.run([debugfs, '-R', 'ls -l /home', str(disk)], capture_output=True, text=True).stdout
+    print('saved', repr(saved))
+    print(listing)
+    for name in ['windows', 'saved', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -195,6 +211,8 @@ def apps():
         if 'launcher:' in line or 'oscar-term:' in line or 'oscar-notepad:' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
+    if b'saved' not in saved:
+        raise SystemExit(f'Notepad saved {saved!r}; see {log}')
 
 
 class NetworkedMachine:

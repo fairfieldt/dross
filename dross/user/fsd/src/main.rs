@@ -12,6 +12,7 @@ use dross_abi::vm;
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::{Handle, println, sys};
 mod lwext4;
+mod native;
 use alloc::ffi::CString;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use lwext4::Stat;
@@ -287,6 +288,10 @@ fn path(bytes: &[u8]) -> Result<CString, i64> {
         return Err(-22);
     }
     CString::new(bytes).map_err(|_| -22)
+}
+/// The mode at a path, for what is there rather than what it links to.
+fn stat_mode(p: &CString) -> Result<u32, i64> {
+    Ok(stat(p)?.mode)
 }
 fn stat(p: &CString) -> Result<Stat, i64> {
     let mut s = Stat::default();
@@ -1070,9 +1075,13 @@ fn close_client(client: Client, mapped: &mut [Mapped]) {
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
-    let (Some(block), Some(service)) = (b.handle("block"), b.handle("service")) else {
+    // At least one way in: the kernel's mount, `service`, or `files` for native programs.
+    let (Some(block), service, files) = (b.handle("block"), b.handle("service"), b.handle("files")) else {
         return 1;
     };
+    if service.is_none() && files.is_none() {
+        return 1;
+    }
     let mut disk = match Disk::open(block) {
         Ok(d) => d,
         Err(e) => {
@@ -1140,9 +1149,16 @@ fn main(boot: Handle) -> i32 {
         Ok(h) => h,
         Err(_) => return 1,
     };
-    if sys::channel_bind(service, ready, 1).is_err() {
+    if service.is_some_and(|service| sys::channel_bind(service, ready, 1).is_err()) {
         return 1;
     }
+    let mut native = match native::start(files, b.value("files-root").unwrap_or("/"), !readonly, ready) {
+        Ok(native) => native,
+        Err(e) => {
+            println!("{e}");
+            return 1;
+        }
+    };
     let mut unmounting = false;
     let mut clients: Vec<Client> = Vec::new();
     let mut background: Vec<Background> = Vec::new();
@@ -1248,9 +1264,14 @@ fn main(boot: Handle) -> i32 {
             }
             i += 1;
         }
+        if let Some(native) = &mut native {
+            progress |= native.poll(&mut req, readonly, &mut mapped);
+        }
         let mut hs = [Handle(0); 1];
-        match sys::channel_read(service, &mut req, &mut hs, 0) {
+        // With no mount, what follows sees the channel as empty.
+        match service.map_or(Err(dross_rt::Error::ShouldWait), |service| sys::channel_read(service, &mut req, &mut hs, 0)) {
             Ok((n, nh)) => {
+                let service = service.unwrap();
                 progress = true;
                 let op = req
                     .get(..4)
@@ -1332,6 +1353,9 @@ fn main(boot: Handle) -> i32 {
     for client in clients {
         close_client(client, &mut mapped);
     }
+    if let Some(native) = native {
+        native.close(&mut mapped);
+    }
     for m in mapped {
         let _ = m.release();
     }
@@ -1339,7 +1363,7 @@ fn main(boot: Handle) -> i32 {
         b.close();
     }
     let result = if readonly { 0 } else { unsafe { lwext4::oscar_unmount() } };
-    if unmounting {
+    if let (true, Some(service)) = (unmounting, service) {
         let _ = sys::channel_write(service, &(-(result as i64)).to_le_bytes(), &[]);
     }
     0

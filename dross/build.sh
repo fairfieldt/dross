@@ -28,6 +28,8 @@ for m in init selftest pcid edutest usbd fsd serviced; do
     cp "target/x86_64-unknown-none/$PROFILE/$m" "$esp/modules/$m"
 done
 cp target/c-api-test/c-api-test "$esp/modules/c-api-test"
+# linux/rwfs/native-files-test.py's program, which it builds.
+[ -n "${FILETEST:-}" ] && cp "target/x86_64-unknown-none/$PROFILE/filetest" "$esp/modules/filetest"
 for m in oscar-session oscar-windowd oscar-terminal trash oscar-chat-gui; do
     cp "desktop/target/x86_64-unknown-none/$PROFILE/$m" "$esp/modules/$m"
 done

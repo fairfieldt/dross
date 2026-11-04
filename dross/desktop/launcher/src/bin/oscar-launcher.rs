@@ -52,7 +52,7 @@ const ENTRIES: &[Entry] = &[
         module: "module/oscar-notepad",
         name: m::notepad,
         size: (560, 420),
-        environment: Environment::Linux,
+        environment: Environment::Native,
     },
     Entry {
         command: "oscar chat",
