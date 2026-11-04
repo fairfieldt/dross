@@ -171,12 +171,13 @@ acceptance on the Deck.
 `usbd` now traverses boot-attached USB hubs with bounded power/reset waits, nested
 xHCI routes and transaction-translator ancestry. Unit checks cover inherited TT
 paths and route-depth limits. QEMU tests pass with keyboard and mouse behind two
-nested full-speed hubs through AMD-Vi, and one hub through VT-d. High-speed and
-SuperSpeed handling is implemented but not accepted on the Anker; hub hotplug is
-not implemented. Reproduce with `USB_HUBS=2` added to the QEMU command above.
+nested full-speed hubs through AMD-Vi, and one hub through VT-d. Physical boot 16
+also accepted the Anker's high-speed and SuperSpeed hubs, read the Cruzer's
+capacity and passed Ethernet traffic behind the SuperSpeed hub. Hub hotplug is
+not implemented. Reproduce emulation with `USB_HUBS=2` added to the QEMU command above.
 
-After CPU/timer/framebuffer acceptance, proceed to portrait-panel orientation,
-physical AMD IOMMU and dock hub acceptance, then the RTL8153 network interface.
+After CPU/timer/framebuffer and dock acceptance, proceed to the second xHCI
+controller (the Deck's built-in input), portrait-panel orientation and the GPU.
 The native USB CDC-ECM driver now scans the device's configurations, selects ECM
 by its descriptors/union, reads the station MAC, configures the data alternate
 setting and handles bulk Ethernet plus link notifications. An `ethernet`
@@ -185,19 +186,40 @@ PCI/USB/interrupt authority. TX/RX software queues are bounded at 32 packets;
 fatal errors close the channel while retaining DMA backing until teardown.
 
 Linux `drivers/net/usb/r8153_ecm.c` supports the RTL8153 in this mode, with vendor
-access only needed for optional PHY management. The Anker's actual ECM
-configuration still needs inspection and acceptance; no vendor-mode register or
-firmware port is claimed.
+access only needed for optional PHY management. No vendor-mode register or
+firmware port is needed for the accepted ECM path.
 The recovered dock descriptors confirm configuration 2 is ECM: control interface
 0, data interface 1 alternate 1, interrupt IN 3, bulk IN 1 / OUT 2 at 1024 bytes.
-Actual link/packet acceptance is still pending.
+Boot 16 passed link-up, ARP and exact, checksum-checked ICMP echoes of 60, 64,
+128, 512, 1024 and 1514 bytes to the wired Linux host at `192.168.0.82`. That
+host independently captured every request/reply, with the expected MAC and IP
+addresses. This verifies physical USB DMA and packets, not throughput or the
+full IP-service integration. The current DHCP lease `192.168.0.206` was reused
+only while SteamOS was offline. Gateway/Mac-target attempts had no ARP reply;
+the USB packet trace showed successful TX and incoming multicast/broadcast.
+
+Reproduce the hardware image with `python3 deck/build.py --io --address
+192.168.0.206 --gateway 192.168.0.82` (the latter is the echo peer for this test).
+The address must belong to the dock MAC on the current LAN. The image starts
+pcid/usbd and the native packet client, leaves results visible for five seconds,
+then reboots. It omits the general selftest and all disk-writing clients.
+
+The first dock test stalled for about 32 seconds during firmware takeover and
+missed its client deadline. usbd now keeps bus mastering disabled during
+ownership handoff, domain attachment and controller reset, enables it before
+installing live rings, and clears legacy SMI events as Linux does. Ownership
+handoff then completed in milliseconds and device setup in about 1.4 seconds.
+Enabling bus mastering only after the interrupter was enabled failed in QEMU;
+that candidate ordering was removed. Packet dumps used for diagnosis were
+also removed. Evidence is in `results/deck-20261103/boot13` through `boot16`.
 
 `python3 deck/test-ecm.py` builds an isolated test image and runs QEMU's USB
 Ethernet device behind a hub through AMD-Vi. Acceptance passed: Info first,
 link-up notification, ARP and exact, checksum-checked ICMP echoes in 60, 64,
 128, 512, 1024 and 1514-byte frames. The multiple-of-64 cases check explicit
 zero-length-packet termination. This verifies native channel-to-USB-to-network
-traffic, not the physical Anker, IP-service integration or throughput.
+traffic independently of the physical acceptance above; IP-service integration
+and throughput remain untested.
 
 gpud currently imports only SI hardware blocks. Van Gogh needs modern
 GFX/GMC/IH/SDMA, firmware/PSP/SMU handling, APU memory support and a new display
@@ -211,4 +233,4 @@ pass; physical GPU initialization remains pending.
 SteamOS reports a 32-bit HPET main counter on this Deck. TSC calibration now
 reads the reported counter width and computes elapsed HPET ticks across a
 32/64-bit wrap. Kernel audit checks exercise both wrap widths; physical timer
-calibration and notification deadlines are still part of the first boot test.
+calibration and notification deadlines passed on physical boot 12.

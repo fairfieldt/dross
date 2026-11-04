@@ -240,7 +240,10 @@ impl Xhci {
 
     fn init(pci: &Pci, bdf: u16) -> Xhci {
         let dev = pci.open(bdf).expect("open");
-        dev.enable().expect("enable");
+        // Enable MMIO, keeping firmware DMA stopped until our domain and rings exist.
+        // Linux pci_enable_device also leaves bus mastering for the later host start.
+        let command = dev.config_read(4, 2).expect("PCI command");
+        dev.config_write(4, 2, (command | 2) & !4).expect("enable MMIO");
         let m = dev.map_bar(0).expect("bar 0");
         let caplen = m.read8(0) as usize;
         let hcs1 = m.read32(0x04);
@@ -264,24 +267,32 @@ impl Xhci {
         // Take the controller from the firmware (USB legacy support capability).
         let mut x = (hcc1 >> 16) as usize * 4;
         while x != 0 {
+            assert!(x.checked_add(8).is_some_and(|end| end <= m.len()), "xHCI extended capability outside BAR");
             let cap = m.read32(x);
             if cap & 0xff == 1 {
-                m.write32(x, cap | 1 << 24);
-                let end = sys::after_ms(1000);
-                while m.read32(x) & 1 << 16 != 0 && sys::clock() < end {
-                    sys::yield_now();
+                // pci-quirks.c requests ownership only when BIOS-owned is set.
+                if cap & 1 << 16 != 0 {
+                    println!("xhci: requesting firmware ownership");
+                    m.write32(x, cap | 1 << 24);
+                    let end = sys::after_ms(1000);
+                    while m.read32(x) & 1 << 16 != 0 && sys::clock() < end {
+                        sys::yield_now();
+                    }
+                    if m.read32(x) & 1 << 16 != 0 {
+                        println!("firmware kept the controller; taking it anyway");
+                        m.write32(x, (cap | 1 << 24) & !(1 << 16));
+                    }
                 }
-                if m.read32(x) & 1 << 16 != 0 {
-                    println!("firmware kept the controller; taking it anyway");
-                }
-                // SMIs off.
-                m.write32(x + 4, m.read32(x + 4) & 0x000e_1fee);
+                // SMIs off, RW1C events cleared, as in Linux's early handoff.
+                m.write32(x + 4, m.read32(x + 4) & 0x000e_1fee | 0xe000_0000);
             }
             let next = (cap >> 8 & 0xff) as usize * 4;
             x = if next == 0 { 0 } else { x + next };
         }
+        println!("xhci: firmware handoff complete");
 
         let mut space = dev.dma_space().expect("dma space");
+        println!("xhci: DMA domain ready");
         let n = sys::notify_create().unwrap();
         let irq = dev.enable_msi(n, 1).expect("msi");
         let cmd = Ring::new(&mut space);
@@ -312,10 +323,13 @@ impl Xhci {
         };
 
         // Stop, reset, wait until ready.
+        xh.wait("ready", || xh.opr(USBSTS) & STS_NOT_READY == 0);
         xh.opw(USBCMD, xh.opr(USBCMD) & !CMD_RUN);
         xh.wait("halt", || xh.opr(USBSTS) & STS_HALTED != 0);
         xh.opw(USBCMD, CMD_RESET);
         xh.wait("reset", || xh.opr(USBCMD) & CMD_RESET == 0 && xh.opr(USBSTS) & STS_NOT_READY == 0);
+        // Firmware's rings are gone and the new DMA domain is attached.
+        dev.enable().expect("enable bus mastering");
 
         xh.opw(CONFIG, max_slots as u32);
         if scratch > 0 {

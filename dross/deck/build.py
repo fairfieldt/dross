@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Build an isolated, bundled Deck CPU/timer test. Does not publish or select any boot entry."""
+"""Build an isolated Deck CPU/timer or USB/Ethernet test. Does not select a boot entry."""
+import argparse
+import ipaddress
 import hashlib
 import json
 import os
@@ -15,13 +17,29 @@ def run(args, **kwargs):
     subprocess.run(args, cwd=ROOT, check=True, **kwargs)
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--io', action='store_true', help='Build the dock USB/Ethernet acceptance image')
+    parser.add_argument('--address', type=ipaddress.IPv4Address, help='An address reserved for this dock MAC')
+    parser.add_argument('--gateway', type=ipaddress.IPv4Address)
+    args = parser.parse_args()
+    if (args.io and not (args.address and args.gateway)) or (not args.io and (args.address or args.gateway)):
+        parser.error('--io requires --address and --gateway; the CPU image needs neither')
     OUT.mkdir(parents=True, exist_ok=True)
     target = OUT / 'cargo'
-    run(['cargo', 'build', '-p', 'dross', '-p', 'platform-smoke', '--release',
+    programs = ['init', 'pcid', 'usbd', 'usb-nettest'] if args.io else ['platform-smoke']
+    packages = [item for name in ['dross', *programs] for item in ['-p', name]]
+    run(['cargo', 'build', *packages, '--release',
          '--target', 'x86_64-unknown-none', '--target-dir', str(target)])
-    files = {'dross.elf': (target / 'x86_64-unknown-none/release/dross').read_bytes(),
-             'init': (target / 'x86_64-unknown-none/release/platform-smoke').read_bytes(),
+    binaries = target / 'x86_64-unknown-none/release'
+    files = {'dross.elf': (binaries / 'dross').read_bytes(),
              'watchdog.seconds': b'120\n', 'boot.trace': b'1\n'}
+    if args.io:
+        files.update({name: (binaries / name).read_bytes() for name in programs})
+        files['init.conf'] = (f'channel ethernet\nnative usbd @ethernet=ethernet\n'
+            f'native-check usb-nettest 0 @ethernet=ethernet %address={args.address} %gateway={args.gateway}\n'
+            'sleep 5000\nreboot\n').encode()
+    else:
+        files['init'] = (binaries / 'platform-smoke').read_bytes()
     bundle = OUT / 'bundle'
     with bundle.open('wb') as stream:
         stream.write(b'DROSSBND')
