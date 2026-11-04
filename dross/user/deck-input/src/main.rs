@@ -4,6 +4,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+use deck_input::i2c_hid;
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use oscar_desktop::protocol::{Input, Message, Packet};
 dross_rt::main!(main);
@@ -149,20 +150,108 @@ fn main(h: Handle) -> i32 {
     if !(38..=128).contains(&max) {
         return 7;
     }
-    // SET_POWER(ON), then RESET. The panel's firmware retains its GPIO power;
-    // ACPI _PS0 is empty. Consume the zero-length reset completion below.
-    let c = word(16).to_le_bytes();
-    for opcode in [8, 1] {
-        if let Err(e) = dw.xfer(&[c[0], c[1], 0, opcode], &mut []) {
-            println!("touch: command failed {e:#x}");
-            return 8;
-        }
-        let timer = sys::notify_create().unwrap();
-        let _ = sys::notify_wait(timer, sys::after_ms(20));
-        let _ = sys::close(timer);
-    }
     let gpio = map(&b, "gpio", 0xfed81000, 4096);
     let timer = sys::notify_create().unwrap();
+    let pin = || unsafe { ((gpio + 0x500 + 68 * 4) as *const u32).read_volatile() };
+    println!(
+        "touch: GPIO68 input register={:#x} raw={:#010x}; DW status={:#x} raw_intr={:#x}",
+        gpio + 0x500 + 68 * 4,
+        pin(),
+        dw.r(0x70),
+        dw.r(0x34)
+    );
+    // Match Linux: PWR_ON/60ms, RESET and input-register ACK, then PWR_ON/60ms.
+    let command = word(16);
+    let data = word(18);
+    if let Err(e) = dw.xfer(&i2c_hid::power_on(command), &mut []) {
+        println!("touch: power-on failed {e:#x}");
+        return 8;
+    }
+    let _ = sys::notify_wait(timer, sys::after_ms(i2c_hid::POWER_ON_MS));
+    if let Err(e) = dw.xfer(&i2c_hid::reset(command), &mut []) {
+        println!("touch: reset failed {e:#x}");
+        return 8;
+    }
+    let reset_deadline = sys::after_ms(i2c_hid::RESET_ACK_MS);
+    let mut reset_packet = [0; 128];
+    let mut ack = false;
+    let mut reset_reads = 0;
+    let mut reset_other = 0;
+    while sys::clock() < reset_deadline {
+        if pin() & (1 << 16) == 0 {
+            reset_reads += 1;
+            match dw.xfer(&[], &mut reset_packet[..max]) {
+                Ok(()) => match i2c_hid::input(&reset_packet[..max]) {
+                    i2c_hid::Input::ZeroLength => {
+                        ack = true;
+                        break;
+                    }
+                    other => {
+                        reset_other += 1;
+                        if reset_other <= 2 {
+                            println!("touch: reset-wait input {other:?}");
+                        }
+                    }
+                },
+                Err(e) => {
+                    println!("touch: reset-ACK read failed {e:#x}");
+                    break;
+                }
+            }
+        }
+        let _ = sys::notify_wait(timer, sys::after_ms(1));
+    }
+    if !ack {
+        println!(
+            "touch: reset ACK timeout, GPIO={:#010x}; input remains inactive",
+            pin()
+        );
+        return 8;
+    }
+    println!(
+        "touch: reset ACK={ack} GPIO-low reads={reset_reads} other={reset_other} GPIO={:#010x}",
+        pin()
+    );
+    if let Err(e) = dw.xfer(&i2c_hid::power_on(command), &mut []) {
+        println!("touch: post-reset power-on failed {e:#x}");
+        return 8;
+    }
+    let _ = sys::notify_wait(timer, sys::after_ms(i2c_hid::POWER_ON_MS));
+    // Recheck descriptor after RESET, as Linux parses it only after reset.
+    if let Err(e) = dw.xfer(&word(6).to_le_bytes(), &mut report) {
+        println!("touch: post-reset descriptor failed {e:#x}");
+        return 5;
+    }
+    if report != deck_input::REPORT_DESCRIPTOR {
+        println!("touch: post-reset descriptor changed");
+        return 6;
+    }
+    // These are the descriptor's ONLY two feature reports. hid-multitouch reads
+    // ContactMax and the vendor Win8 blob. There is no InputMode feature, so no
+    // SET_REPORT or guessed vendor command is sent.
+    let mut feature_packet = [0; 259];
+    for (id, length) in [(2, 2), (5, 257)] {
+        let prefix = i2c_hid::get_feature(command, data, id).unwrap();
+        match dw.xfer(&prefix, &mut feature_packet[..length + 2]) {
+            Ok(()) => match i2c_hid::feature(&feature_packet[..length + 2], id, length) {
+                Some(reply) => {
+                    if id == 2 {
+                        println!("touch: feature2 ContactMax={}", reply[1]);
+                    } else {
+                        println!(
+                            "touch: feature5 Win8 blob read, {} bytes; no feature writes",
+                            reply.len()
+                        );
+                    }
+                }
+                None => println!(
+                    "touch: feature{id} invalid response header {:02x?}",
+                    &feature_packet[..4]
+                ),
+            },
+            Err(e) => println!("touch: feature{id} read failed {e:#x}"),
+        }
+    }
     let mut touch = deck_input::Touch::default();
     let mut packet = [0u8; 128];
     let mut report_ids = [0u64; 256];
@@ -172,8 +261,9 @@ fn main(h: Handle) -> i32 {
     println!("touch: polling active-low GPIO68 for seat events");
     loop {
         // pinctrl-amd: each pin has a dword; PIN_STS bit16 is the input level.
-        let level = unsafe { ((gpio + 0x500 + 68 * 4) as *const u32).read_volatile() };
-        if level & (1 << 16) == 0 {
+        let level = pin();
+        let irq_low = level & (1 << 16) == 0;
+        if irq_low {
             match dw.xfer(&[], &mut packet[..max]) {
                 Ok(()) => {
                     errors = 0;
@@ -183,7 +273,7 @@ fn main(h: Handle) -> i32 {
                         report_ids[id] += 1;
                         if report_ids[id] == 1 {
                             println!(
-                                "touch: first report ID{id} length={n} {:02x?}",
+                                "touch: first report ID{id} length={n} IRQ-low={irq_low} {:02x?}",
                                 &packet[..n]
                             );
                         }
@@ -212,7 +302,7 @@ fn main(h: Handle) -> i32 {
                 Err(e) => {
                     errors += 1;
                     if errors == 1 {
-                        println!("touch: input transfer failed {e:#x}");
+                        println!("touch: IRQ input transfer failed {e:#x}, GPIO={level:#010x}");
                     }
                     if errors >= 5 {
                         return 9;

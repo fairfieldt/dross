@@ -2,8 +2,8 @@
 
 `deck-input` owns the LCD FTS3528 HID-over-I2C panel. `deck-inputcheck` is a
 separate native, bounded Seat consumer for physical acceptance. It accesses no
-hardware and changes no desktop protocol or product behavior. Boot80 physically accepted the tested gamepad subset; touchscreen transport
-still produced no raw input and is not accepted.
+hardware and changes no desktop protocol or product behavior. Boot80 physically accepted the tested gamepad subset; boot83 then accepted
+raw touchscreen/Seat delivery, grips, D-pad, volume and power-button events.
 
 The descriptor capture is `results/deck-20261104/hardware-input-pm.json`:
 
@@ -44,8 +44,8 @@ covered by an independent HID short-item walker over the captured descriptor:
 reports are generated from its field offsets/counts/limits, including repeated
 X/Y, alternate report IDs, maximum coordinates and multi-packet contact counts.
 The native owner logs the first packet for each report ID and its first decoded
-contact. Driver logic is CPU-validated; touchscreen physical acceptance remains
-pending. Existing synthetic36-byte tests were corrected to the real layout.
+contact. Existing synthetic36-byte tests were corrected to the real layout.
+Boot83 subsequently supplied real IRQ-low report1 and Seat transition proof.
 
 The witness consumes the actual `oscar_desktop::protocol::Packet` decoder and
 logs initial pointer/gamepad states, first pointer motion/down/up, each button's
@@ -110,3 +110,31 @@ not establish working touch transport. The12 pointer packets had no movement
 and do not count as touchscreen proof. D-pad, grips, volume and power were not
 tried and remain untested. The observed100-second human response motivated
 allowing the explicit witness duration up to600 seconds.
+
+## Native83 physical evidence and startup
+
+`results/deck-20261104/boot83/{native-input-gpu-proof-log.txt,physical-input-proof.json}`
+records a real GPIO68-low report1 at112.979s: I2C length62, contact ID0,
+raw position(447,741), mapped desktop position(741,352), down. The exclusive
+Seat witness then observed motion, down and up, with228 decoded contacts by127s.
+All four grips and all four D-pad directions produced down/up bits. The
+existing platform owner logged VolumeDown/Up down/up, and acpid logged the
+power-button event. These are input-delivery results; no audio-volume or
+suspend action is inferred. Select/Start and pad-click mappings are implemented
+but were not separately accepted by these recorded button tests.
+
+The physically tested touchscreen ELF was frozen `touch-83750230` (SHA256
+`837502308ab54c064db20db573341fbafcc6b6c42b722d7d188d1371815e0e3f`).
+It performed the standard Linux sequence: PWR_ON/60ms, RESET, GPIO-low input
+ACK, PWR_ON/60ms, descriptor recheck, Feature2 ContactMax and Feature5 Win8
+blob reads. The device acknowledged reset in one GPIO-low read and returned
+ContactMax10 and the257-byte blob report. The descriptor contains no InputMode
+feature, so no SET_REPORT/mode guess is made.
+
+That diagnostic ELF also made temporary1Hz direct reads; the decisive raw
+packet explicitly arrived with IRQ-low=true. The production cleanup removes
+all unconditional/direct reads and diagnostic counters, retaining the proven
+GPIO path and standard startup. Only a zero-length read while RESET is pending
+counts as its ACK; production startup fails inactive if it does not arrive
+within1 second. No diagnostic option remains. The cleaned ELF is a derived
+CPU/native-built candidate, not the exact physically tested83750230 binary.

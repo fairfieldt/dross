@@ -257,3 +257,5 @@ pub mod witness;
 
 #[cfg(test)]
 mod descriptor_tests;
+
+pub mod i2c_hid;
