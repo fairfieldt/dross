@@ -16,6 +16,9 @@ int main(int argc, char **argv) {
     if (master < 0 || grantpt(master) || unlockpt(master)) { perror("pty"); return 2; }
     struct winsize size = { .ws_row = 24, .ws_col = 80 };
     ioctl(master, TIOCSWINSZ, &size);
+    /* Held open here, or the master reports a hangup until the child gets as far as opening it. */
+    int held = open(ptsname(master), O_RDWR | O_NOCTTY);
+    if (held < 0) { perror("pty slave"); return 2; }
     pid_t child = fork();
     if (child == 0) {
         setsid();
