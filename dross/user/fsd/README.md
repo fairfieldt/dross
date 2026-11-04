@@ -28,13 +28,15 @@ mkfs.ext4 -b 4096 -O ^orphan_file,^metadata_csum_seed IMAGE
 ```
 
 Do this only on a newly created disposable image or a volume you intend to format.
+`linux/mkroot.py` makes a root image in this profile.
 The adapter rejects unknown compatible, incompatible and read-only-compatible
 feature bits. It also rejects multi-mount protection, external journals, encryption,
 inline data, bigalloc and other features outside lwext4's supported masks.
 Read-only mounts also accept `metadata_csum_seed` and a clean `orphan_file`
 filesystem with no pending orphan recovery. Stored checksum seeds are used for
 filesystem metadata; changing the UUID does not change that seed. Writable mounts
-still reject these two features and require an internal journal. Read-only mounts reject a journal
+still reject these two features and require an internal journal. Linux's tune2fs can remove them:
+`tune2fs -O ^orphan_file,^metadata_csum_seed DEVICE`, with the filesystem clean and unmounted. Read-only mounts reject a journal
 that needs recovery; a writable mount recovers the journal before serving requests.
 There is no fallback that writes an unsupported volume.
 
@@ -205,6 +207,22 @@ endpoint, and its closing means nothing uses the memory.
 The peer closing releases the inode without a blocking kernel destructor.
 
 ## Validation
+
+`linux/rwfs/crash-test.py` is the power-loss test, on disposable images. QEMU's disk is an NBD
+server (`linux/rwfs/nbddisk.py`) with a volatile write cache: killing QEMU loses what wasn't flushed, or keeps any
+subset, in any order. The guest runs creates, appends, renames, unlinks, fsyncs and msyncs and reports what became
+durable; after each kill Linux's e2fsck replays the journal on a copy and must find nothing to repair, and everything
+reported must be there, byte for byte. The crashed image then boots, fsd recovers it, e2fsck checks that, the guest checks
+every file and carries on. Each run's log also gives crash points in between, checked without booting. Options test a
+root with no archive (`--root`), shared mappings (`--mmap`), and a disk as Linux leaves it (`--linux-journal`).
+
+It can't show that a physical disk or USB bridge honours SYNCHRONIZE CACHE, what a sector does when power fails
+during its write (writes are lost or kept whole, at the 512-byte blocks QEMU sends), or how a real Linux kernel, rather
+than e2fsck, reads the result. Removing either flush around the commit makes it fail.
+
+`linux/rwfs/root-test.sh` checks ordinary tools as root over two boots, `linux/rwfs/map-test.sh` shared mappings between
+two processes over two boots, `linux/rwfs/large-map.sh` a large mapping with lookups beside it, and
+`linux/rwfs/bench.py` throughput, counting flushes at the disk.
 
 `tests/run-adapter.sh` builds the exact C adapter on the host and uses disposable
 images under `dross/target/fsd-adapter`. It checks separate-mount persistence,

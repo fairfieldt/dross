@@ -450,7 +450,10 @@ pub fn import(path: &str, mode: u32, bytes: &[u8]) {
         }
     }
     tree.nodes.remove(&path);
-    let _ = insert(&mut tree, path, mode, 0, 0, bytes.to_vec());
+    // Over MAX_FILE, or past the tree's limits: a file a boot archive promised shouldn't just be missing.
+    if insert(&mut tree, path.clone(), mode, 0, 0, bytes.to_vec()).is_err() {
+        crate::println!("vfs: {path}: {} bytes doesn't fit in the RAM tree: dropped", bytes.len());
+    }
 }
 pub fn archive(bytes: &'static [u8]) {
     init();
