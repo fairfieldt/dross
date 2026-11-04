@@ -189,6 +189,7 @@ pub struct RingStatus {
 impl Device {
     /// Creates the C device and starts the interrupt thread; nothing is initialized yet.
     pub fn create(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str) -> Result<Self> {
+        crate::si::require_tahiti(&*pci)?;
         let mmio = pci.map(Region::Bar(2))?;
         let vram = pci.map(Region::Bar(0))?;
         let ctx = Box::new(Ctx { pci: pci.clone(), dma, buffers: Mutex::new(HashMap::new()) });

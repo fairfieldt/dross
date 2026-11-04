@@ -1,0 +1,69 @@
+# Van Gogh GPU bring-up
+
+The Steam Deck LCD GPU is `1002:163f`. Its register BAR is BAR5; BAR2 is a
+doorbell aperture. The Tahiti engine entry points reject it before mapping BARs
+or issuing SI register sequences. `gpud probe --read-only ADDRESS` supports
+identity, VBIOS, region/capability inspection and the absolute discovery
+bootstrap register `RCC_CONFIG_MEMSIZE` at dword `0xde3`. This is the UMA
+carveout size, not all system RAM. No Van Gogh engine or display initialization
+is implemented yet.
+
+Linux sources consulted are the local tree at commit
+`5619b098e2fbf3a23bf13d91897056a1fe238c6d`:
+
+| Requirement | Linux source |
+|---|---|
+| Firmware IP versions and register segment bases | `drivers/gpu/drm/amd/include/discovery.h`, `amdgpu/amdgpu_discovery.c`, `include/soc15_hw_ip.h` |
+| Common register access, PCI and doorbells | `amdgpu/nv.c`, `amdgpu/soc15_common.h`, `amdgpu/nbio_v7_0.c` |
+| GPU address translation and APU memory | `amdgpu/gmc_v10_0.c`, `amdgpu/gfxhub_v2_1.c`, `amdgpu/mmhub_v2_3.c`, `amdgpu/mmhub_v2_0.c` (select by MMHUB version) |
+| Graphics/compute | `amdgpu/gfx_v10_0.c` (GC 10.3.1) |
+| DMA | `amdgpu/sdma_v5_2.c` (SDMA 5.2.1) |
+| Interrupts | `amdgpu/navi10_ih.c` (select from discovered OSSSYS version) |
+| Firmware/security processor | `amdgpu/psp_v11_0.c`, `amdgpu/amdgpu_psp.c` (MP0 11.5.0) |
+| APU power/firmware messages | `pm/swsmu/smu11/vangogh_ppt.c`, `pm/swsmu/smu11/smu_v11_0.c` (MP1 11.5.0) |
+| Internal panel and current scanout | `display/dc/resource/dcn301/`, `display/dc/hubp/dcn20/`, `display/dc/hubp/dcn30/` |
+
+Paths in this table are relative to `drivers/gpu/drm/amd/` unless complete.
+The product/IP versions are recorded in Linux's
+`Documentation/gpu/amdgpu/apu-asic-info-table.csv`. This is a source map, not a
+claim that these blocks have been imported or initialized. In particular,
+modern PSP firmware loading and APU address translation cannot use the SI
+initialization sequence. DCN 3.0.1 also needs a separate current-mode handoff;
+the existing DCE6 plane adapter is specific to the D700.
+
+## Discovery intake
+
+`gpud-platform::discovery` now parses binary/IP checksums, absolute die offsets,
+variable register segment lists and IP table versions 1 through 4. It retains
+raw 64-bit addresses and resolves direct BAR offsets using the same low-30-bit
+rule as Linux. It rejects truncated records, overlapping dies, duplicate IP
+instances and direct accesses beyond the supplied BAR length. Parsing does not
+mutate the blob, enable engines or apply harvest tables.
+
+Capture on SteamOS while amdgpu still owns the device:
+
+```
+ssh -o HostKeyAlias=192.168.0.94 deck@192.168.0.206 'sudo python3 -' < dross/deck/collect-hardware.py > hardware.json
+```
+
+The capture reads sysfs and cached debugfs descriptions; it does not detach the
+GPU, access register files, change USB configurations or touch disks. It
+includes raw USB configuration descriptors for checking the Anker's ECM
+availability, CPU flags, ACPI tables, the firmware discovery blob and Linux's
+decoded IP attributes. A missing debugfs mount/file is reported in the JSON.
+Compare the raw parser output to Linux's decoded attributes before engine work.
+
+Extract the `gpu.discovery.base64` field as a binary file, then from `driver/`:
+
+```
+cargo run -p gpud -- discovery discovery.bin
+cargo test -p gpud-platform -p gpud --bin gpud --lib
+cargo check -p gpud-platform --no-default-features
+sh gpud/build-musl.sh
+```
+
+Tests currently use synthetic discovery layouts and mocked PCI/BAR mappings.
+They cover checksum, truncation, version/width and register bounds, plus D700
+probe regression and rejection of SI writes on Van Gogh. The x86-64 Linux musl
+build succeeds. No physical discovery fixture, BAR5 probe, Van Gogh ring test
+or GPU composition has passed yet.

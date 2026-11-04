@@ -132,3 +132,8 @@ traffic, not the physical Anker, IP-service integration or throughput.
 gpud currently imports only SI hardware blocks. Van Gogh needs modern
 GFX/GMC/IH/SDMA, firmware/PSP/SMU handling, APU memory support and a new display
 handoff. Preserve the D700 path while extending the platform and driver.
+The new [Van Gogh source map and discovery intake](../../driver/docs/vangogh.md)
+records the Linux blocks, read-only probe and firmware-table parser. The capture
+script collects the dock's full USB descriptors and GPU IP descriptions from
+SteamOS before any driver detach. Parser/probe tests and the Linux musl build
+pass; physical GPU initialization remains pending.

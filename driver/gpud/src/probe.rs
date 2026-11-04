@@ -3,8 +3,9 @@
 //! through BAR0 checked against the indirect MM_INDEX/MM_DATA path; DMA mappings in the IOMMU; the MSI route.
 //!
 //! None of it starts a GPU engine, so device-initiated DMA is not tested here.
+//! Van Gogh supports only a read-only identity/VBIOS/BAR5 memory-size probe so far.
 
-use crate::si;
+use crate::{si, vangogh};
 use gpud_platform::dma::iova_align;
 use gpud_platform::pci::{
     CAP_ID_EXPRESS, CONFIG_BAR0, CONFIG_COMMAND, CONFIG_DEVICE_ID, CONFIG_REVISION, CONFIG_SUBSYSTEM_ID,
@@ -40,10 +41,12 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, dma: &dyn DmaSpace, opts:
         dev.config_u16(CONFIG_SUBSYSTEM_ID)?,
         dev.config_u8(CONFIG_REVISION)?,
     )?;
-    failed += check(out, vendor == si::VENDOR_ATI && device == si::DEVICE_TAHITI_XT, "Tahiti XT")?;
-    if vendor != si::VENDOR_ATI {
-        return Ok(failed);
-    }
+    anyhow::ensure!(vendor == si::VENDOR_ATI, "unsupported GPU vendor {vendor:04x}");
+    anyhow::ensure!(device == si::DEVICE_TAHITI_XT || device == vangogh::DEVICE,
+        "unsupported AMD GPU {device:04x}");
+    let deck = device == vangogh::DEVICE;
+    anyhow::ensure!(!deck || opts.read_only, "Van Gogh currently requires a read-only probe");
+    failed += check(out, true, if deck { "Van Gogh" } else { "Tahiti XT" })?;
     let command = dev.config_u16(CONFIG_COMMAND)?;
     writeln!(out, "command    {command:#06x} (memory {}, bus master {})", on(command & 2), on(command & 4))?;
 
@@ -122,7 +125,11 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, dma: &dyn DmaSpace, opts:
         writeln!(out, "ROM BAR    {what}")?;
     }
 
-    // Registers.
+    if deck {
+        return Ok(failed + vangogh::probe(out, dev)?);
+    }
+
+    // Southern Islands registers and destructive checks are never used on Van Gogh.
     let regs = dev.map(Region::Bar(si::REGISTER_BAR))?;
     let r = |reg: u32| regs.read32(reg as usize * 4);
     for &(name, reg) in si::PROBE_REGISTERS {

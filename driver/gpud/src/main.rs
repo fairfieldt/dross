@@ -13,6 +13,7 @@ mod proto;
 #[cfg(target_os = "linux")]
 mod serve;
 mod si;
+mod vangogh;
 mod retirement;
 #[cfg(target_os="linux")]
 mod display;
@@ -32,6 +33,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Decode a captured AMD IP discovery binary without opening hardware.
+    Discovery {
+        /// Linux debugfs amdgpu_discovery blob, copied while amdgpu owns the GPU.
+        path: PathBuf,
+    },
     /// Open a GPU bound to vfio-pci and check config space, VBIOS, registers, VRAM, DMA mappings and MSI.
     Probe {
         /// PCI address, e.g. 0000:02:00.0
@@ -75,6 +81,17 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Discovery { path } => {
+            let d = gpud_platform::discovery::Discovery::parse(&std::fs::read(path)?)?;
+            println!("binary {}.{}, IP table v{}, {} bytes", d.binary_version[0],
+                d.binary_version[1], d.table_version, d.binary_size);
+            for ip in d.ips {
+                println!("die {} HWID {} instance {} v{}.{}.{} flags {:#04x} bases {:x?}",
+                    ip.die, ip.hw_id, ip.instance, ip.version[0], ip.version[1], ip.version[2],
+                    ip.flags, ip.bases);
+            }
+            Ok(())
+        }
         Command::Probe { address, vfct, dump_vbios, read_only } => {
             let failed = run_probe(&address, &vfct, dump_vbios, read_only)?;
             if failed > 0 {
