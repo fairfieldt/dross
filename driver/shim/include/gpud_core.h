@@ -62,9 +62,14 @@ struct gpud_ip {
 	uint32_t hw_id, instance, version, count;
 	uint32_t bases[16];
 };
+struct gpud_test_irq {
+	void *ctx;
+	/* Positive = interrupt notification, zero = timeout, negative = error. */
+	int (*wait)(void *ctx, uint32_t timeout_ms);
+};
 /* Bounded Van Gogh GMC acceptance; it does not initialize SI blocks or rings. */
 int gpud_vangogh_memory_test(const struct gpud_platform *, const struct gpud_device_info *,
-	const struct gpud_ip *, size_t count, const uint32_t geometry[22], uint32_t sdma_test);
+	const struct gpud_ip *, size_t count, const uint32_t geometry[22], const struct gpud_test_irq *);
 
 struct amdgpu_device *gpud_device_create(const struct gpud_platform *platform, const struct gpud_device_info *info);
 /* Runs every supported IP block's early, software, hardware and late init in amdgpu's order. 0 or -errno. */

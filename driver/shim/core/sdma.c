@@ -93,6 +93,12 @@ void amdgpu_mm_wdoorbell64(struct amdgpu_device *adev, u32 index, u64 value)
 	writeq(value, &adev->doorbell.cpu_addr[index]);
 }
 
+void amdgpu_mm_wdoorbell(struct amdgpu_device *adev, u32 index, u32 value)
+{
+	BUG_ON(!adev->doorbell.cpu_addr || (u64)index * 4 + 4 > adev->doorbell.size);
+	writel(value, &adev->doorbell.cpu_addr[index]);
+}
+
 /* amdgpu_reg_access.c: NBIO's port namespace is indexed in bytes. */
 u32 amdgpu_device_pcie_port_rreg(struct amdgpu_device *adev, u32 reg)
 {

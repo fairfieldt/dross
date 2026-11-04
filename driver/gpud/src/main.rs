@@ -36,7 +36,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Check the Van Gogh SDMA ring with direct firmware loading.
+    /// Check the Van Gogh SDMA ring, indirect buffer and MSI completion.
     DeckSdmaTest {
         address: String,
         #[arg(long)]

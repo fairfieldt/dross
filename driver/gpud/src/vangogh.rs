@@ -1,4 +1,4 @@
-//! Van Gogh bring-up facts. Engine initialization is not yet implemented.
+//! Van Gogh register probe and firmware-mode display acceptance.
 use gpud_platform::{PciDevice, Region};
 use std::io::Write;
 
@@ -43,7 +43,7 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, discovery: Option<&[u8]>)
             writeln!(out, "  surface {:#x}, in use {:#x}, flip {:#x}, VMID {}", s.address, s.in_use, s.flip, s.vmid)?;
         } }
     }
-    writeln!(out, "Van Gogh engine initialization is pending")?;
+    writeln!(out, "Van Gogh graphics engine initialization is pending")?;
     Ok((mib == 0 || mib == u32::MAX) as u32)
 }
 

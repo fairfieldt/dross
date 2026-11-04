@@ -130,6 +130,11 @@ enum amd_reset_method {
 #define amdgpu_sriov_vf(adev) false
 #define amdgpu_sriov_runtime(adev) false
 #define amdgpu_sriov_is_pp_one_vf(adev) false
+#define amdgpu_sriov_reg_indirect_ih(adev) false
+/* The physical-function path programs IH directly. SR-IOV PSP register
+ * programming is unavailable; discard its opaque, absent PSP argument. */
+#define psp_reg_program(psp, reg, value) (-EOPNOTSUPP)
+enum { PSP_REG_IH_RB_CNTL = 0, PSP_REG_IH_RB_CNTL_RING1 = 1, PSP_REG_IH_RB_CNTL_RING2 = 2 };
 /* Both backends grant PCI BARs, not an unrestricted mapping of APU RAM.
  * Use Linux's BAR-aperture policy even on native dross. */
 #define amdgpu_passthrough(adev) true

@@ -47,7 +47,7 @@ struct GpudDeviceInfo {
 
 unsafe extern "C" {
     fn gpud_vangogh_memory_test(platform: *const GpudPlatform, info: *const GpudDeviceInfo,
-        ips: *const GpudIp, count: usize, geometry: *const u32, sdma_test: u32) -> c_int;
+        ips: *const GpudIp, count: usize, geometry: *const u32, irq: *const GpudTestIrq) -> c_int;
     fn gpud_device_create(platform: *const GpudPlatform, info: *const GpudDeviceInfo) -> *mut AmdgpuDevice;
     fn gpud_device_init(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_device_ib_tests(adev: *mut AmdgpuDevice, timeout_ms: c_long) -> c_int;
@@ -61,6 +61,19 @@ unsafe extern "C" {
 
 #[repr(C)]
 struct GpudIp { hw_id: u32, instance: u32, version: u32, count: u32, bases: [u32; 16] }
+
+#[repr(C)]
+struct GpudTestIrq { ctx: *mut c_void, wait: extern "C" fn(*mut c_void, u32) -> c_int }
+
+extern "C" fn cb_test_irq_wait(ctx: *mut c_void, timeout: u32) -> c_int {
+    // SAFETY: the synchronous test retains this event until its IRQ worker joins.
+    let event = unsafe { &*(ctx as *const gpud_platform::IrqEvent) };
+    match event.wait(Some(Duration::from_millis(timeout as u64))) {
+        Ok(n) => n.min(c_int::MAX as u64) as c_int,
+        Err(Error::Timeout) => 0,
+        Err(_) => -libc::EIO,
+    }
+}
 
 pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, bytes: &[u8], firmware: Option<&str>) -> Result<()> {
     let discovery = gpud_platform::discovery::Discovery::parse(bytes)?;
@@ -98,6 +111,9 @@ pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, byte
         log: cb_log, dma_alloc: cb_dma_alloc, dma_free: cb_dma_free,
         config_read: cb_config_read, config_write: cb_config_write };
     let firmware = firmware.map(CString::new).transpose()?;
+    let event = if firmware.is_some() { Some(pci.enable_msi()?) } else { None };
+    let irq = event.as_ref().map(|event| GpudTestIrq {
+        ctx: event as *const gpud_platform::IrqEvent as *mut c_void, wait: cb_test_irq_wait });
     let info = GpudDeviceInfo {
         mmio: mmio.as_ptr().cast(), mmio_size: mmio.len(), vram: vram.as_ptr().cast(), vram_size: vram.len(),
         vram_bar_addr: (pci.config_u32(0x10)? as u64 & !0xf) | ((pci.config_u32(0x14)? as u64) << 32),
@@ -108,7 +124,9 @@ pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, byte
     };
     // SAFETY: this synchronous test retains all mappings, callbacks, metadata,
     // BIOS and DMA buffers until C has disabled both GPU page-table contexts.
-    let result = unsafe { gpud_vangogh_memory_test(&platform, &info, ips.as_ptr(), ips.len(), graphics.values.as_ptr(), firmware.is_some() as u32) };
+    let result = unsafe { gpud_vangogh_memory_test(&platform, &info, ips.as_ptr(), ips.len(), graphics.values.as_ptr(),
+        irq.as_ref().map_or(std::ptr::null(), |irq| irq as *const GpudTestIrq)) };
+    if event.is_some() { pci.disable_irqs()?; }
     anyhow::ensure!(result == 0, "Van Gogh GMC test failed: {result}");
     Ok(())
 }

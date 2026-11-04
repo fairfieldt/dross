@@ -196,3 +196,13 @@ from Linux 7.3-rc7 commit 24a19b953e2a.
 | `drivers/gpu/drm/amd/include/ivsrcid/sdma2/irqsrcs_sdma2_5_0.h` | e7a3c79a1ff8cb2ef031d5d63620fe8a28cac2cf8640430f4c4192609d23a34e |
 | `drivers/gpu/drm/amd/include/ivsrcid/sdma3/irqsrcs_sdma3_5_0.h` | de2a4d847d63361bfccb49c074da89c57edd4c8860af8a92fb73b5d44b0e5c08 |
 | `drivers/gpu/drm/amd/include/v10_structs.h` | 907f1822aae243e49cf1565c46262e0b6064bed678553d497250382759a90059 |
+
+
+Additional unmodified Navi10 IH source/header and OSSSYS masks from Linux
+7.3-rc7 commit 24a19b953e2a.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/navi10_ih.c` | 465cdd203c48d2b35d8ac954354be24eee2b366b96fd11cb90607a1e93ff8563 |
+| `drivers/gpu/drm/amd/amdgpu/navi10_ih.h` | f5819ff2537aa55cce3997ded6de49a50398050b808c2df8730ff3dd38459a09 |
+| `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_5_0_0_sh_mask.h` | 7de95f6de08d14cae300ecc3614de639cfff3a08623db1e6841c340423a9b7f5 |

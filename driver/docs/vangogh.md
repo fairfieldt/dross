@@ -197,6 +197,18 @@ runs `gpud deck-sdma-test --discovery /discovery.bin 0000:04:00.0`. Interrupts,
 indirect-buffer tests, bulk copying, graphics rendering and GPU composition
 remain pending.
 
+Boot 28 extended this test with the unchanged Navi10 IH block, using the
+captured OSSSYS 5.2.0 register bases. The adapter uses Linux's APU GTT-backed
+interrupt ring and register-RPTR path. dross routed MSI to a bounded-wait IRQ
+worker. The upstream SDMA indirect-buffer test passed its host write and
+fence; one MSI notification reached the worker and decoded to the registered
+SDMA trap handler. The worker joined before ring backing was released, both
+GMC contexts disabled and the process exited 0. SteamOS returned with watchdog
+bootstatus 0. The same `deck-sdma-test` command now includes IH and the IB test;
+the earlier paragraph describes boot 27's narrower acceptance. Exact source,
+image and camera evidence are in `results/deck-20261103/boot28`. Graphics-engine
+initialization, bulk copying and GPU composition remain pending.
+
 The previously captured Deck VFCT does pass the existing VBIOS parser: exact
 `0000:04:00.0`/`1002:163f` selection returns a 45,056-byte ATOM image, header
 `0x18c`, part `113-AMDAerithJ-005`. This is an offline check of the actual

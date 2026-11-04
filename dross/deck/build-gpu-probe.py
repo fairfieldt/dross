@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a bounded, read-only Van Gogh probe on the native Linux ABI. Does not select a boot entry."""
+"""Build bounded native Van Gogh hardware checks. Does not select a boot entry."""
 from pathlib import Path
 import argparse
 import io

@@ -7,11 +7,35 @@
 #include "hdp_v5_0.h"
 #include "nbio_v7_2.h"
 #include "sdma_v5_2.h"
+#include "navi10_ih.h"
 
 extern const struct gpud_platform *lkpi_platform;
 extern int gpud_mem_create(struct amdgpu_device *, const struct gpud_device_info *);
 extern int gpud_mem_scratch_init(struct amdgpu_device *);
 extern const char *lkpi_firmware_dir;
+extern int gpud_ib_pool_init(struct amdgpu_device *);
+
+struct irq_context {
+	struct amdgpu_device *adev;
+	const struct gpud_test_irq *event;
+	atomic_t stop;
+	u64 notifications;
+	int error;
+};
+
+static void *irq_worker(void *arg)
+{
+	struct irq_context *ctx = arg;
+	while (!atomic_read(&ctx->stop)) {
+		int r = ctx->event->wait(ctx->event->ctx, 50);
+		if (r < 0) { ctx->error = r; break; }
+		if (r > 0) {
+			ctx->notifications += r;
+			gpud_irq_process(ctx->adev);
+		}
+	}
+	return NULL;
+}
 
 static u32 direct_read(struct amdgpu_device *adev, u32 reg, u32 flags, u32 hwip, u32 inst)
 {
@@ -40,12 +64,13 @@ static int hwip(u32 id)
 	case 271: return DCE_HWIP;
 	case 150: return UMC_HWIP;
 	case 42: return SDMA0_HWIP;
+	case 40: return OSSSYS_HWIP;
 	default: return -1;
 	}
 }
 
 int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct gpud_device_info *info,
-	const struct gpud_ip *ips, size_t count, const u32 geometry[22], u32 sdma_test)
+	const struct gpud_ip *ips, size_t count, const u32 geometry[22], const struct gpud_test_irq *event)
 {
 	struct amdgpu_device *adev = NULL;
 	struct pci_dev pdev = {0};
@@ -57,7 +82,12 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	bool sw = false, hw = false;
 	bool sdma_early = false, sdma_sw = false, sdma_hw = false, wb = false;
 	struct amdgpu_ip_block *dma_block = NULL;
-	if (sdma_test > 1 || !platform || !info || !ips || !geometry || count > 64 || info->vendor != 0x1002 || info->device != 0x163f ||
+	struct amdgpu_ip_block *ih_block = NULL;
+	bool ih_sw = false, ih_hw = false, worker = false, vm_irq = false, sdma_irq = false;
+	pthread_t thread;
+	struct irq_context irq = { .event = event };
+	bool sdma_test = event != NULL;
+	if ((event && !event->wait) || !platform || !info || !ips || !geometry || count > 64 || info->vendor != 0x1002 || info->device != 0x163f ||
 	    !info->mmio || ((uintptr_t)info->mmio & 3) || info->mmio_size != 0x80000 ||
 	    !info->vram || info->vram_size < (64 << 20) || !info->bios || !info->bios_size ||
 	    geometry[0] != 1 || geometry[16] != 1 || geometry[1] != 4 || geometry[2] != 0)
@@ -79,7 +109,8 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	    amdgpu_ip_version(adev, HDP_HWIP, 0) != IP_VERSION(5, 0, 4) ||
 	    amdgpu_ip_version(adev, NBIO_HWIP, 0) != IP_VERSION(7, 2, 0) ||
 	    amdgpu_ip_version(adev, UMC_HWIP, 0) != IP_VERSION(10, 0, 0)) goto out;
-	if (sdma_test && (amdgpu_ip_version(adev, SDMA0_HWIP, 0) != IP_VERSION(5, 2, 1) || !info->firmware_dir)) goto out;
+	if (sdma_test && (amdgpu_ip_version(adev, SDMA0_HWIP, 0) != IP_VERSION(5, 2, 1) ||
+	    amdgpu_ip_version(adev, OSSSYS_HWIP, 0) != IP_VERSION(5, 2, 0) || !info->firmware_dir)) goto out;
 	/* Bound each required direct segment before an upstream register macro can
 	 * add its 32-bit offset. Unused SMN segments can legitimately be larger. */
 	if (adev->reg_offset[GC_HWIP][0][0] > 0x18000 ||
@@ -146,20 +177,38 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 		adev->firmware.load_type = AMDGPU_FW_LOAD_DIRECT;
 		adev->debug_disable_gpu_ring_reset = true;
 		adev->nbio.hdp_flush_reg = &nbio_v7_2_hdp_flush_reg;
+		amdgpu_device_ip_block_add(adev, &navi10_ih_ip_block);
 		amdgpu_device_ip_block_add(adev, &sdma_v5_2_ip_block);
+		ih_block = amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_IH);
 		dma_block = amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_SDMA);
+		r = ih_block->version->funcs->early_init(ih_block); if (r) goto finish;
 		r = dma_block->version->funcs->early_init(dma_block); if (r) goto finish;
 		sdma_early = true;
 		r = amdgpu_wb_init(adev); if (r) goto finish;
 		wb = true;
+		r = ih_block->version->funcs->sw_init(ih_block); if (r) goto finish;
+		ih_sw = true;
+		adev->irq.ih.use_doorbell = false;
 		r = dma_block->version->funcs->sw_init(dma_block); if (r) goto finish;
 		sdma_sw = true;
 		/* The first acceptance uses upstream's register WPTR path, without
 		 * granting or advertising a doorbell aperture to clients. */
 		adev->sdma.instance[0].ring.use_doorbell = false;
+		r = f->late_init(&block); if (r) goto finish;
+		vm_irq = true;
+		ih_hw = true;
+		r = ih_block->version->funcs->hw_init(ih_block); if (r) goto finish;
+		r = amdgpu_irq_get(adev, &adev->sdma.trap_irq, 0); if (r) goto finish;
+		sdma_irq = true;
+		irq.adev = adev; atomic_set(&irq.stop, 0);
+		if (pthread_create(&thread, NULL, irq_worker, &irq)) { r = -EIO; goto finish; }
+		worker = true;
 		sdma_hw = true;
 		r = dma_block->version->funcs->hw_init(dma_block); if (r) goto finish;
 		dev_info(adev->dev, "SDMA: GPU ring write to host memory passed\n");
+		r = gpud_ib_pool_init(adev); if (r) goto finish;
+		r = amdgpu_ring_test_ib(&adev->sdma.instance[0].ring, HZ); if (r) goto finish;
+		dev_info(adev->dev, "SDMA: indirect-buffer write and fence passed\n");
 	}
 finish:
 	if (sdma_hw) {
@@ -172,8 +221,24 @@ finish:
 			udelay(10);
 		}
 	}
+	if (worker) {
+		atomic_set(&irq.stop, 1);
+		pthread_join(thread, NULL);
+		if (!r && (irq.error || !irq.notifications)) r = -EIO;
+		dev_info(adev->dev, "IH: %llu MSI notifications, status %d\n", (unsigned long long)irq.notifications, irq.error);
+	}
+	if (sdma_irq) amdgpu_irq_put(adev, &adev->sdma.trap_irq, 0);
+	if (vm_irq) amdgpu_irq_put(adev, &adev->gmc.vm_fault, 0);
+	if (ih_hw) ih_block->version->funcs->hw_fini(ih_block);
+	/* The hardware is disabled and the IRQ worker joined before any backing
+	 * is released. The native test does not leave a live ring behind. */
 	if (sdma_sw) dma_block->version->funcs->sw_fini(dma_block);
 	else if (sdma_early) amdgpu_sdma_destroy_inst_ctx(adev, true);
+	if (ih_sw) {
+		amdgpu_ih_ring_fini(adev, &adev->irq.ih);
+		amdgpu_ih_ring_fini(adev, &adev->irq.ih_soft);
+		ih_block->version->funcs->sw_fini(ih_block);
+	}
 	if (wb) amdgpu_wb_fini(adev);
 	if (hw) {
 		f->hw_fini(&block);
