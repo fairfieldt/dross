@@ -39,7 +39,18 @@ fn main(handle: Handle) -> i32 {
     assert_eq!(status, 0, "register network service");
     let (driver, ethernet) = sys::channel_create().unwrap();
     let (connect_factory, connect_client) = sys::channel_create().unwrap();
-    let (second_factory, second_client) = sys::channel_create().unwrap();
+    let (netd_admin, netd_admin_broker) = dross_rt::owned::Channel::pair().unwrap();
+    let (view, view_broker) = dross_rt::owned::Channel::pair().unwrap();
+    {
+        use dross_rt::protocol::{bootstrap::Builder as Seed, directory, schema};
+        let rules = [directory::Rule { name: "net/connect".into(), protocol: schema::PROTOCOL_NETWORK, rights: directory::ENDPOINT_RIGHTS }];
+        let mut seed = Seed::new();
+        seed.try_handle("admin/netd", schema::PROTOCOL_DIRECTORY, netd_admin_broker.into_untyped()).ok().unwrap();
+        seed.try_handle("view/test", schema::PROTOCOL_DIRECTORY, view_broker.into_untyped()).ok().unwrap();
+        seed.try_value("rules/test", &directory::encode_rules(&rules).unwrap()).unwrap();
+        let image = unsafe { dross_rt::owned::OwnedHandle::from_raw(sys::dup(b.handle("module/serviced").expect("broker"), dross_abi::rights::READ).unwrap()) }.try_into_memory().ok().unwrap();
+        core::mem::forget(dross_rt::launch::spawn(image.as_handle(), "serviced", seed.build().ok().unwrap(), Default::default()).ok().unwrap());
+    }
     let (listen_factory, listen_client) = sys::channel_create().unwrap();
     let (datagram_factory, datagram_client) = sys::channel_create().unwrap();
     let (resolver_factory, resolver_client) = sys::channel_create().unwrap();
@@ -52,7 +63,7 @@ fn main(handle: Handle) -> i32 {
         .handle("service", daemon)
         .handle("ready", ready)
         .handle("native/connect", connect_factory)
-        .handle("native/connect/second", second_factory)
+        .handle("services", netd_admin.into_raw())
         .handle("native/listen", listen_factory)
         .handle("native/datagram", datagram_factory)
         .handle("native/resolver", resolver_factory)
@@ -61,6 +72,18 @@ fn main(handle: Handle) -> i32 {
     bootstrap::spawn(b.handle("module/unix-netd").unwrap(), "netd", nb, u64::MAX).unwrap();
     let mut bytes = [0; 64];
     sys::channel_read(report, &mut bytes, &mut [], sys::after_ms(10000)).expect("netd ready");
+    // Any number of clients, each with a fresh connection, of only the services its view names.
+    let second_client = {
+        use dross_rt::{deadline::{Deadline, Duration}, protocol::{directory, schema}};
+        let mut broker = directory::Client::new(view.into_untyped());
+        let soon = || Deadline::from_now(Duration::from_secs(10));
+        let rights = directory::ENDPOINT_RIGHTS;
+        assert!(broker.connect("net/listen", schema::PROTOCOL_NETWORK, rights, soon()).is_err(), "a view only reaches its names");
+        for _ in 0..8 {
+            drop(broker.connect("net/connect", schema::PROTOCOL_NETWORK, rights, soon()).expect("connect"));
+        }
+        broker.connect("net/connect", schema::PROTOCOL_NETWORK, rights, soon()).expect("connect").endpoint.into_raw()
+    };
     let test = bootstrap::spawn(
         b.handle("module/native-net-test")
             .expect("native network test"),

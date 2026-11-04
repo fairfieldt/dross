@@ -58,6 +58,13 @@ fn main(boot: Handle) -> i32 {
         }
     }
 
+    // `broker @CHANNEL=admin/LABEL ... @CHANNEL=view/LABEL ... %rules/LABEL=NAME:KIND,...`: the service broker. A provider
+    // holds an admin end and registers its services; a client holds a view and connects, a fresh channel each time, to
+    // the names its rules list. KIND is network or files.
+    for w in all.iter().filter(|w| w[0] == "broker") {
+        ok &= start_broker(&b, &mut channels, &w[1..]);
+    }
+
     // pcid gets the ECAM, physical memory for BARs, interrupts and the IOMMU; each driver a channel to it.
     let (Some(pcid), Some(ecam)) = (b.handle("module/pcid"), b.value_u64("ecam")) else {
         println!("no pcid or no ECAM: no drivers");
@@ -222,7 +229,7 @@ fn main(boot: Handle) -> i32 {
                 let _ = sys::notify_wait(sys::notify_create().unwrap(), sys::after_ms(ms));
             }
             "reboot" => reboot = true,
-            "channel" | "netservice" | "mount" | "root" => {}
+            "channel" | "netservice" | "mount" | "root" | "broker" => {}
             "start" | "native" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take().unwrap();
@@ -306,6 +313,59 @@ fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
         }
     }
     args
+}
+
+fn start_broker(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> bool {
+    use dross_rt::owned::OwnedHandle;
+    use dross_rt::protocol::{bootstrap::Builder as Seed, directory, schema};
+    let Some(image) = b.handle("module/serviced") else {
+        println!("init.conf: broker: no module serviced");
+        return false;
+    };
+    let args = take_ends(b, channels, words);
+    let mut seed = Seed::new();
+    for (name, handle) in &args.handles {
+        // SAFETY: take_ends made this handle for this line.
+        let handle = unsafe { OwnedHandle::from_raw(*handle) };
+        if seed.try_handle(name, schema::PROTOCOL_DIRECTORY, handle).is_err() {
+            println!("init.conf: broker: bad name {name}");
+            return false;
+        }
+    }
+    for (name, value) in &args.values {
+        let mut rules = alloc::vec::Vec::new();
+        for rule in value.split(',') {
+            let protocol = match rule.split_once(':') {
+                Some((service, "network")) => Some((service, schema::PROTOCOL_NETWORK)),
+                Some((service, "files")) => Some((service, schema::PROTOCOL_FILES)),
+                _ => None,
+            };
+            let Some((service, protocol)) = protocol else {
+                println!("init.conf: broker: bad rule {rule}");
+                return false;
+            };
+            rules.push(directory::Rule { name: service.into(), protocol, rights: directory::ENDPOINT_RIGHTS });
+        }
+        let encoded = directory::encode_rules(&rules);
+        if !encoded.is_ok_and(|encoded| seed.try_value(name, &encoded).is_ok()) {
+            println!("init.conf: broker: bad rules {name}");
+            return false;
+        }
+    }
+    // The file server can be busy with a slow disk for seconds, and missing the deadline ends its registration.
+    if seed.try_value("handoff-ms", &30_000u32.to_le_bytes()).is_err() {
+        return false;
+    }
+    let started = (|| {
+        let image = unsafe { OwnedHandle::from_raw(sys::dup(image, rights::READ).ok()?) }.try_into_memory().ok()?;
+        let message = seed.build().ok()?;
+        dross_rt::launch::spawn(image.as_handle(), "serviced", message, Default::default()).ok()
+    })();
+    if started.is_none() {
+        println!("init.conf: broker didn't start");
+    }
+    // The process stays for the machine's life.
+    started.map(core::mem::forget).is_some()
 }
 
 /// A text module (init.conf) as a string.
