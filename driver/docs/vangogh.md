@@ -444,8 +444,24 @@ average APU power. Evidence is in
 Linux musl builds and 25 host regressions passed; Tahiti hardware was not
 retested.
 
-This does not enter S3, change PCI power state, park CPUs or restore a DCN
-power loss. Those platform/display operations require separate implementation
-and physical suspend/resume proof. This acceptance also did not exercise
-display reacquisition after the cycle; retaining the trusted display endpoint
-is a separate protocol change.
+The trusted display endpoint survives an acknowledged Release. Every new
+Acquire captures the current firmware surface under the request gate; Release
+waits for pending copies, restores that surface, retires its buffers and drops
+the MMIO guard before clearing live ownership. A failed restore retains the
+lease and backing, allowing a bounded Release retry while rejecting presents
+and new acquisition. A GPU cycle remains excluded until restore succeeds.
+Init must retain and duplicate the trusted endpoint for successive owners.
+
+Boot 59 accepted display reacquisition across the retained GPU cycle. The
+first 800×1280 lease started at 25.469634 s, completed 528 composed window
+frames and acknowledged firmware restore at 33.534091 s. The cycle ran from
+36.883932 s to 37.418364 s while the same offscreen Vulkan client retained its
+BOs/VM and produced exact pixels before and after. A fresh lease started at
+59.190638 s, completed 526 window frames and acknowledged restore at
+67.248068 s. Both scanout fixtures exited successfully. Evidence is in
+`results/deck-20261104/boot59/native-log-late.txt` and
+`results/deck-20261104/boot59/gpu-cycle-result.txt`.
+
+These cycles do not enter S3, change PCI power state, park CPUs or restore a
+DCN power loss. Those platform/display operations require separate
+implementation and physical suspend/resume proof.

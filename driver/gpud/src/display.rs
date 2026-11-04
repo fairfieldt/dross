@@ -1,6 +1,6 @@
 //! Exclusive native display capability. Never reachable through the public GPU
 //! render socket: only init's explicitly supplied channel may change scanout.
-use crate::{hw::AmdgpuDevice, serve::Shared};
+use crate::{dcn::Scanout, hw::AmdgpuDevice, serve::Shared};
 use dross_rt::{Error, Handle, sys};
 use std::{
     ffi::c_void,
@@ -53,15 +53,10 @@ fn reply(ch: Handle, status: i64, payload: &[u8], memory: Option<Handle>) -> Res
         }
     }
 }
-fn serve(shared: Arc<Shared>, channel: Handle) {
-    let setup = shared.accepting.read().unwrap();
-    if !*setup {
-        let _ = sys::close(channel);
-        return;
-    }
-    // This guard borrows the device's register mapping for the entire display
-    // session. It restores firmware scanout before the C allocator can retire.
-    let mut native = match shared.device.native_scanout() {
+// Caller holds the request gate. Re-read firmware scanout after every lease,
+// including any retained GPU cycle between display sessions.
+fn acquire_native(shared: &Shared) -> Result<Option<Scanout<'_>>, i32> {
+    match shared.device.native_scanout() {
         Ok(Some((guard, surface))) => {
             let info = Info { index: surface.pipe, width: surface.width, height: surface.height,
                 pitch: surface.pitch_field, base: surface.address,
@@ -70,25 +65,58 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
             let r = unsafe { gpud_display_configure_vangogh(shared.adev(), &info) };
             if r != 0 {
                 crate::hw::log("error", &format!("DCN display configuration failed: {r}"));
-                let _ = sys::close(channel);
-                return;
+                return Err(r);
             }
-            Some(guard)
+            Ok(Some(guard))
         }
-        Ok(None) => None,
+        Ok(None) => Ok(None),
         Err(e) => {
             crate::hw::log("error", &format!("DCN scanout: {e}"));
-            let _ = sys::close(channel);
-            return;
+            Err(-libc::ENODEV)
         }
+    }
+}
+
+fn release_session(shared: &Shared, native: &mut Option<Scanout<'_>>, owned: &mut Option<u32>,
+    pending: &mut Option<(i32, u64)>) -> i32
+{
+    let access = shared.accepting.read().unwrap();
+    if !*access { return -libc::ESHUTDOWN; }
+    let Some(index) = *owned else {
+        drop(native.take());
+        return 0;
     };
-    drop(setup);
+    if let Some((ring, sequence)) = *pending {
+        // Timeout is not cancellation. Keep the lease/backing live and let
+        // an explicit Release retry once this bounded copy wait succeeds.
+        let r = unsafe { gpud_fence_wait(shared.adev(), ring, sequence, 10_000_000) };
+        if r != 0 { return r; }
+        *pending = None;
+    }
+    let result = if let Some(guard) = native.as_mut() {
+        if guard.restore().is_ok() {
+            unsafe { gpud_display_retire_vangogh(shared.adev(), index) }
+        } else { -libc::ETIMEDOUT }
+    } else {
+        unsafe { gpud_display_release(shared.adev(), index) }
+    };
+    if result == 0 {
+        *owned = None;
+        // Drop the restored guard before publishing that a GPU cycle may
+        // start. No display MMIO or retirement may escape the request gate.
+        drop(native.take());
+        shared.display_live.store(false, Ordering::Release);
+    }
+    result
+}
+
+fn serve(shared: Arc<Shared>, channel: Handle) {
+    let mut native = None;
     let mut completed = 0u32;
     let mut owned = None;
     let mut next = 0;
     let mut quarantined = false;
     let mut pending = None;
-    let mut release_requested = false;
     loop {
         let mut request = [0u8; 8];
         let mut handles = [Handle(0); 64];
@@ -106,12 +134,32 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
         }
         let op = u32::from_le_bytes(request[..4].try_into().unwrap());
         let argument = u32::from_le_bytes(request[4..].try_into().unwrap());
+        if op == 2 {
+            let index = owned;
+            let result = release_session(&shared, &mut native, &mut owned, &mut pending);
+            quarantined = result != 0;
+            if let Some(index) = index {
+                crate::hw::log(if result == 0 { "info" } else { "error" },
+                    &format!("display {index} firmware restore: {result}"));
+            }
+            if reply(channel, result as i64, &[], None).is_err() { break; }
+            // An acknowledged restore ends this lease, not the trusted
+            // endpoint. Init may give a fresh window server its retained copy.
+            continue;
+        }
         let access = shared.accepting.read().unwrap();
         if !*access {
             break;
         }
         match op {
-            0 if owned.is_none() => {
+            0 if owned.is_none() && !quarantined => {
+                native = match acquire_native(&shared) {
+                    Ok(guard) => guard,
+                    Err(status) => {
+                        if reply(channel, status as i64, &[], None).is_err() { break; }
+                        continue;
+                    }
+                };
                 let mut info = Info::default();
                 let found = (0..6).find(|&index| {
                     (argument == u32::MAX || argument == index)
@@ -130,6 +178,9 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
                     continue;
                 }
                 owned = Some(info.index);
+                completed = 0;
+                next = 0;
+                pending = None;
                 shared.display_live.store(true, Ordering::Release);
                 let export = sys::vm_memory(cpu as u64).and_then(|(memory, offset, remaining)| {
                     if offset != 0 || remaining < bytes {
@@ -202,10 +253,6 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
                     break;
                 }
             }
-            2 => {
-                release_requested = true;
-                break;
-            }
             _ => {
                 if reply(channel, -libc::EINVAL as i64, &[], None).is_err() {
                     break;
@@ -213,38 +260,25 @@ fn serve(shared: Arc<Shared>, channel: Handle) {
             }
         }
     }
-    if let Some(index) = owned {
-        if let Some((ring, sequence)) = pending {
-            // A timeout is not cancellation. Keep the backing alive and poll
-            // bounded waits until the copy has actually stopped reading it.
-            crate::hw::log("error", "display owner closed with unfinished copy; backing retained");
-            loop {
-                let _access = shared.accepting.read().unwrap();
-                if unsafe { gpud_fence_wait(shared.adev(), ring, sequence, 10_000_000) } == 0 {
-                    break;
-                }
-                drop(_access);
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        let _access = shared.accepting.read().unwrap();
-        let result = if let Some(guard) = native.as_mut() {
-            if guard.restore().is_ok() {
-                unsafe { gpud_display_retire_vangogh(shared.adev(), index) }
-            } else { -libc::ETIMEDOUT }
-        } else {
-            unsafe { gpud_display_release(shared.adev(), index) }
-        };
+    let mut reported = false;
+    while let Some(index) = owned {
+        let result = release_session(&shared, &mut native, &mut owned, &mut pending);
         if result == 0 {
-            shared.display_live.store(false, Ordering::Release);
+            crate::hw::log("info", &format!("display {index} firmware restore: 0"));
+            break;
         }
-        if release_requested {
-            let _ = reply(channel, result as i64, &[], None);
+        if !reported {
+            crate::hw::log("error", &format!(
+                "display {index} endpoint closed before safe restore ({result}); backing retained"));
+            reported = true;
         }
-        crate::hw::log(
-            if result == 0 { "info" } else { "error" },
-            &format!("display {index} firmware restore: {result}"),
-        );
+        // Closing a capability never licenses retirement of an uncertain
+        // scanout or unfinished copy. Keep the guard and backing until safe.
+        std::thread::sleep(Duration::from_millis(10));
     }
+    // A failed acquisition may have captured an unchanged native guard.
+    // Its drop, too, must remain excluded from a concurrent GPU transition.
+    let _access = shared.accepting.read().unwrap();
+    drop(native.take());
     let _ = sys::close(channel);
 }
