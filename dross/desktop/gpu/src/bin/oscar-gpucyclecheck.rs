@@ -55,11 +55,11 @@ fn main() -> Result<()> {
         target.blit(&texture, -11, 700);
     }
     compare(gpu.render(&frame)?, &expected)?;
-    println!("gpucyclecheck: exact pixels before pause; retaining live Vulkan client for 12s");
+    println!("gpucyclecheck: exact pixels before pause; retaining live Vulkan client for 60s");
     std::io::stdout().flush()?;
     // There is no queued GPU work during this pause. External control may
     // quiesce the engines while this process retains every Vulkan object.
-    std::thread::sleep(Duration::from_secs(12));
+    std::thread::sleep(Duration::from_secs(60));
     compare(gpu.render(&frame)?, &expected)?;
     frame.fill(Rect::new(400, 400, 300, 200), 0x2468ac);
     expected.fill(Rect::new(400, 400, 300, 200), 0x2468ac);
