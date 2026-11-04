@@ -111,7 +111,7 @@ static void q_keep_unfinished(void){
     }
     q_count=kept;
 }
-static int q_commit(void){
+static int q_commit_keeping_freed(void){
     if(!q_on || q_draining || io_error)return io_error;
     uint32_t n=0;for(uint32_t i=0;i<q_count;i++)if(q_stage(i)<2)q_order[n++]=i;
     q_sort(0,n);
@@ -120,8 +120,20 @@ static int q_commit(void){
     next=q_write_stage(at,1);q_flush_if(next>at);
     if(io_error)return io_error;
     if(n)q_keep_unfinished();
-    q_uncommitted=0;q_freed_count=0;q_freed_lost=0;
+    q_uncommitted=0;
     return 0;
+}
+static int q_commit(void){
+    int e=q_commit_keeping_freed();if(e || !q_on || q_draining)return e;
+    q_freed_count=0;q_freed_lost=0;
+    return 0;
+}
+/* Metadata for a block whose data still waits: the block was freed and taken for metadata, and a transaction waiting to
+ * commit may still say the data is a file's. Writing the data first keeps that true at every commit block, and this may
+ * come from inside a commit, whose own frees aren't committed yet. */
+static int q_metadata_over_data(uint64_t at,uint32_t n){
+    for(uint32_t i=0;i<n;i++){int64_t s=q_find(at+i);if(s>=0 && q_class[s]==EXT4_WRITE_DATA)return q_commit_keeping_freed();}
+    return io_error;
 }
 int oscar_checkpoint(void){
     struct ext4_mountpoint *mp=ext4_get_mount("/");
@@ -154,6 +166,8 @@ static uint32_t q_journal_size(void){
     return jbd_get32(&j->jbd_fs->sb,maxlen)-jbd_get32(&j->jbd_fs->sb,first);
 }
 static int q_journal_half_used(void){return q_journal/q_units>q_journal_size()/2;}
+int oscar_end_run(void);
+static int run_open;
 static int q_make_room(uint32_t n){
     if(q_journal_half_used())return oscar_checkpoint();
     if(q_count+n<=q_limit)return io_error;
@@ -163,7 +177,9 @@ static int q_make_room(uint32_t n){
 /* Between requests: room in the queue and the journal for whatever the next one commits. */
 int oscar_maintain(void){
     struct ext4_mountpoint *mp=ext4_get_mount("/");
-    if(!q_on || !mp || !mp->fs.jbd_journal || mp->fs.curr_trans)return io_error;
+    if(!q_on || !mp || !mp->fs.jbd_journal)return io_error;
+    if(run_open && ((mp->fs.curr_trans && mp->fs.curr_trans->data_cnt>q_journal_size()/8) || q_count>q_limit || q_journal_half_used())){int e=oscar_end_run();if(e)return e;}
+    if(mp->fs.curr_trans)return io_error;
     return q_make_room(1);
 }
 void ext4_port_block_journaled(uint64_t block){
@@ -201,6 +217,7 @@ static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     }
     /* Past the journal's tail on the disk: what replay needs would be gone. */
     if((class==EXT4_WRITE_JOURNAL||class==EXT4_WRITE_COMMIT) && q_journal/q_units+n/q_units>=q_journal_size())return io_error=EIO;
+    if(class==EXT4_WRITE_HOME||class==EXT4_WRITE_UNJOURNALED){int e=q_metadata_over_data(at,n);if(e)return e;}
     if(class!=EXT4_WRITE_HOME && class!=EXT4_WRITE_TAIL)q_uncommitted=1;
     for(uint32_t i=0;i<n;i++){
         int64_t s=q_find(at+i);
@@ -254,15 +271,15 @@ int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
     }
     return e?e:io_error;
 }
-int oscar_sync(void) { int e=ext4_cache_flush("/");if(e)return e;if(q_on)return q_commit();return flush_device(); }
+int oscar_sync(void) { int e=oscar_end_run();if(e)return e;e=ext4_cache_flush("/");if(e)return e;if(q_on)return q_commit();return flush_device(); }
 /* Whether anything waits for a commit (1) and for a checkpoint (2). */
 int oscar_dirty(void) {
     if(!q_on)return 0;
     struct ext4_mountpoint *mp=ext4_get_mount("/");
     int unfinished=q_count!=0 || (mp && mp->fs.jbd_journal && !TAILQ_EMPTY(&mp->fs.jbd_journal->cp_queue));
-    return (q_uncommitted?1:0)|(unfinished?2:0);
+    return (q_uncommitted||run_open?1:0)|(unfinished?2:0);
 }
-int oscar_unmount(void) {int e=ext4_cache_flush("/");if(e)return e;e=oscar_checkpoint();if(e)return e;q_on=0;e=ext4_journal_stop("/");if(e)return e;return ext4_umount("/");}
+int oscar_unmount(void) {int e=oscar_end_run();if(e)return e;e=ext4_cache_flush("/");if(e)return e;e=oscar_checkpoint();if(e)return e;q_on=0;e=ext4_journal_stop("/");if(e)return e;return ext4_umount("/");}
 struct oscar_stat { uint64_t size; uint32_t mode,uid,gid,mtime; };
 int oscar_stat(const char *path,struct oscar_stat *s) {
     struct ext4_inode inode;int e=ext4_raw_inode_fill(path,0,&inode);if(e)return e;
@@ -466,12 +483,22 @@ int oscar_inode_info(uint32_t inode,struct oscar_info *info){struct ext4_mountpo
 int oscar_info(const char *path,struct oscar_info *info){ext4_file f;int e=ext4_generic_open2(&f,path,O_RDONLY,EXT4_DE_UNKNOWN,NULL,NULL);return e?e:inode_info(f.mp,f.inode,info);}
 int oscar_open(const char *path,int flags,int *fd){for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){int e=ext4_generic_open2(&opened[i].file,path,flags&3,EXT4_DE_UNKNOWN,NULL,NULL);if(e)return e;opened[i].used=1;*fd=i+1;return 0;}return EMFILE;}
 static ext4_file *file_of(int fd){if(fd<1 || fd>OSCAR_OPEN_MAX || !opened[fd-1].used)return NULL;return &opened[fd-1].file;}
-int oscar_close(int fd){ext4_file *f=file_of(fd);if(!f)return EBADF;struct ext4_mountpoint *mp=f->mp;uint32_t inode=f->inode;opened[fd-1].used=0;ext4_fclose(f);struct oscar_info info;int e=inode_info(mp,inode,&info);if(!e && !info.links)e=reap_inode(mp,inode);return e?e:io_error;}
+int oscar_close(int fd){oscar_end_run();ext4_file *f=file_of(fd);if(!f)return EBADF;struct ext4_mountpoint *mp=f->mp;uint32_t inode=f->inode;opened[fd-1].used=0;ext4_fclose(f);struct oscar_info info;int e=inode_info(mp,inode,&info);if(!e && !info.links)e=reap_inode(mp,inode);return e?e:io_error;}
 /* A second, read-write description of a file: fsd's own, for the memory it keeps of it. */
 int oscar_dup(int fd,int *copy){ext4_file *f=file_of(fd);if(!f)return EBADF;for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){opened[i].file=*f;opened[i].file.flags=O_RDWR;opened[i].used=1;*copy=i+1;return 0;}return EMFILE;}
 int oscar_fd_info(int fd,struct oscar_info *info){ext4_file *f=file_of(fd);return f?inode_info(f->mp,f->inode,info):EBADF;}
 int oscar_fd_read(int fd,uint64_t off,void *data,size_t len,size_t *done){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_WRONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off>=i.size){*done=0;return 0;}e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fread(f,data,len,done);return e?e:io_error;}
-int oscar_fd_write(int fd,uint64_t off,const void *data,size_t len,size_t *done,uint64_t *end){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;if(io_error)return io_error;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off==UINT64_MAX)off=i.size;
+/* A run of writes to open files shares a transaction, ended by oscar_end_run. Nothing else may join one: a call that fails
+ * can abort its transaction, which would take the run's metadata with it. */
+int oscar_end_run(void){
+    if(!run_open)return io_error;
+    run_open=0;ext4_trans_held=false;
+    struct ext4_mountpoint *mp=ext4_get_mount("/");
+    int e=mp?ext4_trans_stop(mp):EIO;return e?e:io_error;
+}
+int oscar_fd_write(int fd,uint64_t off,const void *data,size_t len,size_t *done,uint64_t *end){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;if(io_error)return io_error;
+    if(q_on && !run_open){int t=ext4_trans_start(f->mp);if(t)return t;ext4_trans_held=true;run_open=1;}
+    struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off==UINT64_MAX)off=i.size;
     if(off>i.size)e=grow(f,off);
     if(!e)e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fwrite(f,data,len,done);*end=off+*done;
     /* Some of it went in: a short count, and the next write meets whatever stopped this one. */

@@ -193,6 +193,10 @@ def sample_log(log_path, base, model, work, rng, samples, report, tail=0):
     if not records:
         return 0
     points = sorted(rng.randrange(max(0, records - tail) if tail and i % 2 else 0, records) for i in range(samples))
+    # Half of them just after a commit block: a queue's commit blocks land one at a time, and each is a different filesystem.
+    commits = [i for i, (kind, _, data) in enumerate(nbddisk.read_log(log_path)) if kind == nbddisk.LOG_WRITE and data[:8] == b'\xc0\x3b\x39\x98\x00\x00\x00\x02']
+    if commits:
+        points = sorted(points[:len(points) // 2] + [rng.choice(commits) for _ in range(samples - len(points) // 2)])
     # A guest's line reaches this log later than the writes after it, so a rename may be on disk before its intent shows.
     intents = []
     for i, (kind, _, data) in enumerate(nbddisk.read_log(log_path)):
@@ -238,6 +242,8 @@ def sample_log(log_path, base, model, work, rng, samples, report, tail=0):
                     keep = report(f'sample at record {i}/{records} mode {mode}, {len(pending)} writes unflushed', bad)
                     if keep:
                         shutil.copy(unreplayed, keep)
+                        if keep.name == 'fail-1.img':
+                            shutil.copy(log_path, str(keep) + '.nbdlog')
                 state.unlink()
                 unreplayed.unlink()
     finally:

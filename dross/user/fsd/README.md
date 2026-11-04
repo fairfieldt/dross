@@ -175,10 +175,18 @@ checkpoint comes within 30 s, when half the journal is used, when the queue is f
 metadata, and at unmount. An error reported by a commit may arrive on a later call than
 the write it belongs to.
 
+A run of writes to open files shares one transaction, whichever files they go to. Any
+other operation that isn't a read ends it, as does a sync, the 5 s timer, or a transaction of
+an eighth of the journal. Nothing else joins it: a call that fails can abort its
+transaction, which would take the run's metadata with it.
+
 File data can't go just anywhere. Data for a block freed since the last commit waits for
 a commit, or a crash could show it in the file that held the block. Data for a block
 journaled since the last checkpoint waits for a checkpoint, or replay could write old
 metadata over it.
+
+The reverse also matters: metadata for a block whose data is still queued first sends that
+data with a commit, as a transaction waiting to commit may still say it is a file's.
 
 The adapter refuses device writes independently when mounted read-only. It latches
 write and flush failures, failed reads of metadata and detected metadata checksum

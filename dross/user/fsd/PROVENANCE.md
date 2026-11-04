@@ -50,6 +50,9 @@ that revision. Local changes are recorded in `patches/`:
   checksum and latched the mount.
 - `0013-tell-the-port-what-is-journaled.patch` tells the port which blocks go into the journal,
   so that it holds back file data for them until a checkpoint.
+- `0014-replayed-inode-block-before-the-journal-forgets.patch` writes the block holding the
+  journal's own inode before recovery resets the journal. It was still held, so it reached the
+  disk after the reset, and a crash in between lost the first inode table block's changes.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with
