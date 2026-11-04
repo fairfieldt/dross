@@ -10,6 +10,9 @@ use crate::mem::virt;
 use crate::println;
 
 pub struct Acpi {
+    /// Live firmware backing for a scoped AML service: physical address,
+    /// byte length, and whether firmware requires shared writes (FACS only).
+    pub regions: alloc::vec::Vec<(u64, u64, bool)>,
     pub madt: Sdt<'static>,
     pub hpet: Option<Sdt<'static>>,
     pub mcfg: Option<Sdt<'static>>,
@@ -37,11 +40,14 @@ impl Acpi {
         let root_phys = if rsdp.xsdt != 0 { rsdp.xsdt } else { rsdp.rsdt as u64 };
         // SAFETY: as above, for every table the root lists.
         let root = unsafe { table(root_phys) }.expect("bad XSDT");
+        let mut regions = alloc::vec![(info.rsdp, Rsdp::LEN_V2 as u64, false),
+            (root_phys, root.bytes.len() as u64, false)];
         let (mut madt, mut hpet, mut mcfg, mut dmar, mut ivrs, mut fadt, mut vfct) = (None, None, None, None, None, None, None);
         let mut names = [[b' '; 5]; 32];
         let mut n = 0;
         for phys in acpi::root_entries(&root) {
             let Some(t) = (unsafe { table(phys) }) else { continue };
+            if t.checksum_ok { regions.push((phys, t.bytes.len() as u64, false)); }
             if n < names.len() {
                 names[n][..4].copy_from_slice(&t.header.signature);
                 names[n][4] = if t.checksum_ok { b' ' } else { b'!' };
@@ -65,7 +71,24 @@ impl Acpi {
             Names(&names[..n])
         );
         let dsdt = fadt.as_ref().and_then(|f| Fadt::parse(f).ok()).and_then(|f| unsafe { table(f.dsdt) });
-        let a = Acpi { madt: madt.expect("no MADT"), hpet, mcfg, dmar, ivrs, fadt, dsdt, vfct };
+        if let Some(d) = &dsdt {
+            if d.checksum_ok { regions.push((d.bytes.as_ptr() as u64 - bootinfo::DIRECT_MAP,d.bytes.len() as u64,false)); }
+        }
+        if let Some(f) = &fadt {
+            // ACPI FACS has no SDT checksum. Its global lock and waking vector
+            // must refer to firmware's original NVS, never a private copy.
+            let b=f.bytes;
+            let legacy=b.get(36..40).map(|s|u32::from_le_bytes(s.try_into().unwrap()) as u64).unwrap_or(0);
+            let extended=b.get(132..140).map(|s|u64::from_le_bytes(s.try_into().unwrap())).unwrap_or(0);
+            let facs=if extended!=0 {extended}else{legacy};
+            if facs!=0 {
+                let h=unsafe{core::slice::from_raw_parts(virt(facs) as *const u8,8)};
+                let size=u32::from_le_bytes(h[4..8].try_into().unwrap()) as u64;
+                if &h[..4]==b"FACS" && (64..=4096).contains(&size) {regions.push((facs,size,true));}
+            }
+        }
+        regions.sort_unstable();regions.dedup();
+        let a = Acpi { regions, madt: madt.expect("no MADT"), hpet, mcfg, dmar, ivrs, fadt, dsdt, vfct };
         a.log();
         a
     }

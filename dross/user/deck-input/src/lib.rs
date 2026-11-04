@@ -1,0 +1,215 @@
+//! LCD Deck FTS3528 HID-over-I2C packets. Coordinates are the inverse of the
+//! compositor's clockwise output rotation. Descriptor captured from SteamOS:
+//! results/deck-20261104/hardware-input-pm.json.
+#![no_std]
+
+pub const REPORT_DESCRIPTOR: &[u8] = include_bytes!("../tests/data/fts3528.hid");
+pub const CONTROLLER_DESCRIPTOR: &[u8] = b"\x06\xff\xff\x09\x01\xa1\x01\x15\x00\x26\xff\x00\x75\x08\x95\x40\x09\x01\x81\x02\x09\x01\xb1\x02\xc0";
+
+/// Normalized gamepad buttons and axes. See desktop protocol for button order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Controller {
+    pub buttons: u32,
+    pub axes: [i16; 6],
+}
+impl Controller {
+    /// Valve's 64-byte Deck state, as documented in Linux hid-steam.c.
+    pub fn report(bytes: &[u8]) -> Option<Self> {
+        // This Deck's firmware reports length 0x40; older protocol references
+        // use 0x38. Both carry the same 64-byte packet and known fields.
+        if bytes.len() != 64 || bytes[..3] != [1, 0, 9] || !matches!(bytes[3], 56 | 64) {
+            return None;
+        }
+        let mut buttons = 0;
+        let bits = [
+            (8, 7),
+            (8, 5),
+            (8, 6),
+            (8, 4),
+            (8, 3),
+            (8, 2),
+            (9, 4),
+            (9, 6),
+            (9, 5),
+            (14, 2),
+            (10, 6),
+            (11, 2),
+            (9, 0),
+            (9, 1),
+            (9, 3),
+            (9, 2),
+            (13, 1),
+            (9, 7),
+            (13, 2),
+            (10, 0),
+            (10, 1),
+            (10, 2),
+            (8, 1),
+            (8, 0),
+        ];
+        for (i, (byte, bit)) in bits.iter().enumerate() {
+            if bytes[*byte] & (1 << bit) != 0 {
+                buttons |= 1 << i;
+            }
+        }
+        let signed = |i| i16::from_le_bytes([bytes[i], bytes[i + 1]]).max(-32767);
+        let trigger = |i| u16::from_le_bytes([bytes[i], bytes[i + 1]]).min(32767) as i16;
+        Some(Self {
+            buttons,
+            axes: [
+                signed(48),
+                -signed(50),
+                signed(52),
+                -signed(54),
+                trigger(44),
+                trigger(46),
+            ],
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Contact {
+    pub id: u8,
+    pub x: u16,
+    pub y: u16,
+    pub down: bool,
+}
+
+/// Report 1 contains four eight-byte finger collections, scan time and count.
+/// Keep following one contact until its tip lifts; a second finger cannot drag
+/// the pointer away from the first one.
+#[derive(Default)]
+pub struct Touch {
+    active: Option<u8>,
+    last: (u16, u16),
+}
+impl Touch {
+    pub fn report(&mut self, bytes: &[u8]) -> Option<Contact> {
+        if bytes.len() != 36 || bytes[0] != 1 || bytes[35] > 4 {
+            return None;
+        }
+        let mut found = None;
+        for f in bytes[1..33].chunks_exact(8) {
+            if f[0] & 1 == 0 {
+                continue;
+            }
+            let x = u16::from_le_bytes([f[2], f[3]]);
+            let y = u16::from_le_bytes([f[4], f[5]]);
+            if x > 800 || y > 1280 {
+                return None;
+            }
+            if self.active.is_none() || self.active == Some(f[1]) {
+                found = Some((f[1], x.min(799), y.min(1279)));
+                if self.active.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some((id, x, y)) = found {
+            self.active = Some(id);
+            self.last = (y, 799 - x);
+            Some(Contact {
+                id,
+                x: self.last.0,
+                y: self.last.1,
+                down: true,
+            })
+        } else {
+            self.active.take().map(|id| Contact {
+                id,
+                x: self.last.0,
+                y: self.last.1,
+                down: false,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn packet(id: u8, x: u16, y: u16) -> [u8; 36] {
+        let mut p = [0; 36];
+        p[0] = 1;
+        p[1] = 1;
+        p[2] = id;
+        p[3..5].copy_from_slice(&x.to_le_bytes());
+        p[5..7].copy_from_slice(&y.to_le_bytes());
+        p[35] = 1;
+        p
+    }
+    #[test]
+    fn inverse_clockwise_and_release() {
+        let mut t = Touch::default();
+        assert_eq!(
+            t.report(&packet(7, 0, 1280)),
+            Some(Contact {
+                id: 7,
+                x: 1279,
+                y: 799,
+                down: true
+            })
+        );
+        assert_eq!(
+            t.report(&packet(7, 800, 0)),
+            Some(Contact {
+                id: 7,
+                x: 0,
+                y: 0,
+                down: true
+            })
+        );
+        let mut p = [0; 36];
+        p[0] = 1;
+        assert_eq!(
+            t.report(&p),
+            Some(Contact {
+                id: 7,
+                x: 0,
+                y: 0,
+                down: false
+            })
+        );
+        assert_eq!(t.report(&p), None);
+    }
+    #[test]
+    fn rejects_other_reports_and_invalid_coordinates() {
+        let mut t = Touch::default();
+        assert_eq!(t.report(&[0; 36]), None);
+        assert_eq!(t.report(&packet(1, 801, 2)), None);
+        assert_eq!(t.report(&packet(1, 1, 1281)), None);
+    }
+    #[test]
+    fn second_finger_cannot_steal_drag() {
+        let mut t = Touch::default();
+        t.report(&packet(1, 200, 300));
+        assert_eq!(
+            t.report(&packet(2, 400, 500)),
+            Some(Contact {
+                id: 1,
+                x: 300,
+                y: 599,
+                down: false
+            })
+        );
+    }
+    #[test]
+    fn controller_buttons_and_signed_axes() {
+        let mut p = [0; 64];
+        p[..4].copy_from_slice(&[1, 0, 9, 64]);
+        p[8] = 0x80;
+        p[14] = 4;
+        p[9] = 1;
+        p[50..52].copy_from_slice(&i16::MIN.to_le_bytes());
+        p[44..46].copy_from_slice(&32768u16.to_le_bytes());
+        let c = Controller::report(&p).unwrap();
+        assert_eq!(c.buttons, (1 << 0) | (1 << 9) | (1 << 12));
+        assert_eq!(c.axes, [0, 32767, 0, 0, 32767, 0]);
+        p[3] = 56;
+        assert_eq!(Controller::report(&p), Some(c));
+        p[2] = 1;
+        assert_eq!(Controller::report(&p), None);
+        assert_eq!(Controller::report(&p[..63]), None);
+    }
+}

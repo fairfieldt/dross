@@ -22,6 +22,9 @@ mod mem;
 mod memory;
 mod object;
 mod paging;
+mod pm;
+#[cfg(feature="pm-s3-test")]
+mod pm_qemu;
 mod process;
 mod qemu;
 mod resource;
@@ -67,6 +70,11 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     let cpus = smp::start_aps(info, &acpi);
     smp::ipi_check();
     paging::init_kernel_space();
+    pm::init(info);
+    #[cfg(feature = "audit-test")]
+    if features.hypervisor {pm::audit_test();}
+    #[cfg(feature="pm-s3-test")]
+    pm_qemu::s3_test(info,&acpi);
     #[cfg(feature = "audit-test")]
     paging::audit_test();
     #[cfg(feature = "audit-test")]
@@ -135,6 +143,17 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         ("system", Kind::System, 1),
     ] {
         add(&alloc::format!("resource/{name}"), Object::Resource(Arc::new(Resource::root(kind, size))), &mut text);
+    }
+    // Give the platform service actual firmware tables, with page-rounded
+    // mappings and exact subrange metadata. Avoid exposing unrelated RAM.
+    let module_handles=info.modules().iter().filter(|m|m.name()!="init" && m.name()!="rootfs.tar").count();
+    let f=info.framebuffer;
+    let display_handle=usize::from(f.base!=0 && f.width!=0 && f.base%4096==0);
+    let table_budget=dross_abi::MSG_HANDLES.saturating_sub(module_handles+5+display_handle);
+    for (i,&(phys,len,writable)) in acpi.regions.iter().take(table_budget).enumerate() {
+        let base=phys & !4095;let bytes=(phys-base+len).next_multiple_of(4096);
+        add(&alloc::format!("acpi/{i}"),Object::Memory(Arc::new(Memory::firmware(base,bytes,writable))),&mut text);
+        text.push_str(&alloc::format!("acpi-range/{i} {base:#x} {bytes:#x} {phys:#x} {len:#x} {}\n",u8::from(writable)));
     }
     // The firmware's framebuffer, for a display server: `display` and its geometry.
     let fb = info.framebuffer;

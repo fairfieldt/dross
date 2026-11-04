@@ -1,14 +1,18 @@
 # Steam Deck LCD bring-up
 
-Worktree: `../dross-deck`, branch `deck-bringup`, based on `9a19f83`. The other
-worktree has unrelated kernel changes and is intentionally left alone.
+Worktree: `../dross-deck`, branch `deck-bringup`. Merge `7589de5` includes main
+through `5184510`; the original worktree remains untouched.
 
 The LCD Deck now runs a landscape GPU-composited desktop with a real Unix
 shell, native shared-window input and dock Ethernet/SSH. The driver uses the
 unchanged Linux GPU IP blocks through gpud's native adapter. Both xHCI
-controllers enumerate their supported HID interfaces; physical typing and
-pointing still need an operator check. Wi-Fi, suspend/resume, battery/EC
-integration and SMU DPM remain additional work.
+controllers enumerate their supported HID interfaces. The owner verified
+physical touchpad operation on 2026-11-04. Touchscreen descriptors and polling,
+controller reports, volume decoding and both ACPI power-button routes are
+implemented; physical presses/taps still need an operator check. Battery/EC
+telemetry and the stock SMU automatic policy work. Wi-Fi receives validated
+beacons and firmware commands, but association and encrypted data are still
+being implemented. Full system suspend/resume remains in progress.
 
 Accepted checks include eight-CPU startup, AMD-Vi isolation, PSP firmware
 loading, all 12 GPU rings, four-level client address spaces, exact RADV pixels,
@@ -356,22 +360,22 @@ reboots. The shell's PTY is 100×27 cells, matching its 800×500 native frontend
 SSH listens on the supplied IPv4 address, port 2222. `logdump` drains the kernel
 log without waiting for future records.
 
-Wi-Fi is not implemented. The PCI device is RTL8822CE (`10ec:c822`), handled by
-Linux `rtw88/rtw8822ce.c` and `rtw8822c.c`; its common core depends on mac80211
-(`rtw88/main.h`, `mac80211.c`) as well as PCI transport and firmware loading.
-Dross currently has neither the 802.11 station/association layer nor a WPA
-supplicant path; an Ethernet OETH adapter alone cannot provide those.
-Suspend/resume, battery/EC integration and SMU DPM are also pending. The current
-port preserves firmware display timing and runs at firmware-managed boot
-clocks; it does not claim power-management or performance acceptance.
+RTL8822CE (`10ec:c822`, `03:00.0`) has a native driver in `driver/wifi` using
+unchanged Linux chip/RF code. Boots 59–61 accepted passive reception and the
+firmware startup commands. Association, WPA2 and the OETH data path remain in
+progress. The stock SMU automatic policy scales from 200 to 1600 MHz under
+load, with exact-pixel checks; an isolated retained GPU cycle currently leaves
+the clock at 200 MHz afterward and is being corrected. Firmware display timing
+is preserved. Retained GPU/USB engine tests establish individual driver
+lifecycles, not full platform S3. See [suspend.md](suspend.md) for the accepted
+CPU/ACPI/RTC foundation and remaining system-resume work.
 
-## Current hardware session
+## Earlier interactive acceptance
 
 Boot 48 used source `8f41bab` and the repeatable desktop builder. All offscreen
 and native-Memory checks exited 0. The GPU shell and authenticated Ethernet
 SSH remained live beyond 140 seconds with the permanent watchdog feeder; its
-PTY reports 27 rows × 100 columns. The Deck was left in this interactive
-session. The exact image/source, `kmsg-final.txt` and `desktop.png` are in
+PTY reports 27 rows × 100 columns. The exact image/source, `kmsg-final.txt` and `desktop.png` are in
 `results/deck-20261103/boot48`; image SHA-256 is
 `782128e02771496b52e1363ab93e54355e25bb7ba4c5679589753a5248cd4b14`.
 
@@ -388,5 +392,5 @@ Inside this RAM-root development image, `reboot -f` returns to the ordinary
 SteamOS boot order; that path passed after boot 47 with watchdog bootstatus 0.
 The native watchdog reset test (boot 46) instead reported 32. The EFI entry
 D030 and normal BootOrder remain as documented above. Physical keyboard and
-pointer operation still require an operator check; no synthetic input is
-injected into the interactive session.
+keyboard operation still requires an operator check; the owner subsequently
+verified the touchpad. No synthetic physical input is injected into the session.

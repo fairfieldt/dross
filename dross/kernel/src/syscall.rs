@@ -329,7 +329,8 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             if mem::overlaps_ram(phys, size) {
                 return Err(Error::AccessDenied);
             }
-            insert(&mut incoming, Object::Memory(Arc::new(Memory::device(phys, size))))
+            let memory=if mem::firmware_ram(phys,size)? {Memory::firmware(phys,size,true)}else{Memory::device(phys,size)};
+            insert(&mut incoming, Object::Memory(Arc::new(memory)))
         }
         sys::VM_MAP => {
             let (m, r) = {

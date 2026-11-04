@@ -25,6 +25,7 @@ mod seat;
 mod storage;
 mod hub;
 mod ethernet;
+mod power;
 
 dross_rt::main!(main);
 
@@ -85,6 +86,14 @@ struct Ring {
 }
 
 impl Ring {
+    fn clear(&mut self) {
+        for off in (0..RING_TRBS*16).step_by(4) {self.buf.write32(off,0);}
+        self.idx=0;self.cycle=1;
+        let link=(RING_TRBS-1)*16;
+        self.buf.write32(link,self.buf.iova as u32);
+        self.buf.write32(link+4,(self.buf.iova>>32) as u32);
+        self.buf.write32(link+12,TRB_LINK<<10|1<<1);
+    }
     fn new(space: &mut DmaSpace) -> Ring {
         let buf = space.alloc(RING_TRBS * 16).expect("ring");
         let r = Ring { buf, idx: 0, cycle: 1 };
@@ -125,6 +134,8 @@ struct Endpoint {
     last: [u8; 8],
     /// A mouse's report format, if it's using its own rather than the boot format.
     format: Option<MouseFormat>,
+    controller: Option<deck_input::Controller>,
+    controller_seen: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,6 +143,7 @@ enum Hid {
     Keyboard,
     Mouse,
     DeckMouse,
+    DeckController,
 }
 
 // Captured 28de:1205 interface 1: two buttons, signed byte X/Y, wheel and pan,
@@ -152,6 +164,7 @@ struct Xhci {
     ev_idx: usize,
     ev_cycle: u32,
     dcbaa: DmaBuffer,
+    contexts: Vec<Option<DmaBuffer>>,
     irq: IrqEvent,
     pending: VecDeque<Trb>,
     ep0: Vec<Option<Ring>>,
@@ -257,13 +270,17 @@ impl Xhci {
     }
 
     fn command(&mut self, t: Trb) -> Trb {
-        let addr = self.cmd.push(t);
-        self.doorbell(0, 0);
-        let ev = self.wait_event(|e| trb_type(e) == EV_COMMAND && (e[0] as u64 | (e[1] as u64) << 32) == addr);
+        let ev=self.try_command(t,1000).expect("command completion timeout");
         if code(&ev) != 1 {
             panic!("command type {} failed with code {}", trb_type(&t), code(&ev));
         }
         ev
+    }
+
+    fn try_command(&mut self,t:Trb,ms:u64)->Option<Trb> {
+        let addr = self.cmd.push(t);
+        self.doorbell(0, 0);
+        self.try_wait_event(sys::after_ms(ms),|e| trb_type(e)==EV_COMMAND && (e[0] as u64 |(e[1] as u64)<<32)==addr)
     }
 
     fn init(pci: &Pci, bdf: u16) -> Xhci {
@@ -340,6 +357,7 @@ impl Xhci {
             ev_idx: 0,
             ev_cycle: 1,
             dcbaa,
+            contexts: (0..=max_slots).map(|_|None).collect(),
             irq,
             pending: VecDeque::new(),
             ep0: (0..=max_slots).map(|_| None).collect(),
@@ -475,7 +493,7 @@ impl Xhci {
         let out = self.space.alloc(4096).unwrap();
         self.dcbaa.write32(slot as usize * 8, out.iova as u32);
         self.dcbaa.write32(slot as usize * 8 + 4, (out.iova >> 32) as u32);
-        core::mem::forget(out);
+        self.contexts[slot as usize]=Some(out);
         let ring = Ring::new(&mut self.space);
         let input = self.input_context();
         self.ctx_w(&input, 0, 1, 0b11);
@@ -535,6 +553,7 @@ impl Xhci {
                     (3, 1, 1) => Some((cfg[i + 2], Hid::Keyboard)),
                     (3, 1, 2) => Some((cfg[i + 2], Hid::Mouse)),
                     (3, 0, 2) if (vendor, product, cfg[i + 2]) == (0x28de, 0x1205, 1) => Some((1, Hid::DeckMouse)),
+                    (3, 0, 0) if (vendor, product, cfg[i + 2]) == (0x28de, 0x1205, 2) => Some((2, Hid::DeckController)),
                     _ => None,
                 };
                 msc = (cfg[i + 5], cfg[i + 6], cfg[i + 7]) == (8, 6, 0x50) && self.storage.is_none();
@@ -580,6 +599,13 @@ impl Xhci {
         let mut add = 1u32;
         let mut max_dci = 1;
         for &(iface, hid, ep, mps, interval) in &found {
+            if hid == Hid::DeckController {
+                let desc=deck_input::CONTROLLER_DESCRIPTOR;
+                if mps!=64 || !self.control(slot,[0x81,6,0,0x22,iface,0,desc.len() as u8,0],Some(&buf))
+                    || &buf.slice()[..desc.len()]!=desc {
+                    println!("Deck controller: unsupported report descriptor");continue;
+                }
+            }
             let format = if hid == Hid::DeckMouse {
                 let len = DECK_MOUSE_DESCRIPTOR.len();
                 if !self.control(slot, [0x81, 6, 0, 0x22, iface, 0, len as u8, 0], Some(&buf))
@@ -594,10 +620,10 @@ impl Xhci {
             if hid == Hid::DeckMouse && format.is_none() { continue; }
             if let Some(f) = &format { println!("port {port}: mouse format read, wheel: {}", f.has_wheel()); }
             // Deck's mouse is not a boot-subclass interface: no SET_PROTOCOL.
-            if hid != Hid::DeckMouse {
+            if matches!(hid,Hid::Keyboard | Hid::Mouse) {
                 self.control(slot, [0x21, 0x0b, u8::from(format.is_some()), 0, iface, 0, 0, 0], None);
             }
-            self.control(slot, [0x21, 0x0a, 0, 0, iface, 0, 0, 0], None);
+            if hid != Hid::DeckController { self.control(slot, [0x21, 0x0a, 0, 0, iface, 0, 0, 0], None); }
             let dci = ep * 2 + 1;
             add |= 1 << dci;
             max_dci = max_dci.max(dci);
@@ -614,7 +640,7 @@ impl Xhci {
             self.ctx_w(&input, c, 3, (ring.buf.iova >> 32) as u32);
             self.ctx_w(&input, c, 4, (mps as u32) << 16 | mps as u32);
             let buf = self.space.alloc(64).unwrap();
-            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, last: [0; 8] });
+            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, controller: None, controller_seen: false, last: [0; 8] });
         }
         let storage = bulk.map(|b| {
             let (out, inp) = self.storage_endpoints(&input, b);
@@ -632,7 +658,7 @@ impl Xhci {
         }
         for e in self.endpoints.iter().filter(|e| e.slot == slot) {
             self.doorbell(e.slot, e.dci);
-            println!("port {port}: {} ready", if e.kind == Hid::Keyboard { "keyboard" } else { "mouse" });
+            println!("port {port}: {} ready", match e.kind {Hid::Keyboard=>"keyboard",Hid::DeckController=>"controller",_=>"mouse"});
         }
         if let Some((out, inp)) = storage {
             self.storage = self.storage_start(slot, out, inp);
@@ -653,6 +679,9 @@ impl Xhci {
     }
 
     fn report(&mut self, ev: &Trb) {
+        // Stop Endpoint with Suspend preserves the current TD. It resumes
+        // from the saved hardware dequeue; do not deliver/requeue a stopped TD.
+        if matches!(code(ev),26..=28) {return;}
         if let Some(mut network) = self.network.take() {
             let handled = network.event(self, ev);
             self.network = Some(network);
@@ -667,6 +696,19 @@ impl Xhci {
             let n = (got as usize).min(8);
             r[..n].copy_from_slice(&e.buf.slice()[..n]);
             match e.kind {
+                Hid::DeckController => {
+                    if !e.controller_seen {
+                        println!("Deck controller: first interrupt {got} bytes, header {:02x?}",&r[..4]);
+                        e.controller_seen=true;
+                    }
+                    if let Some(state)=deck_input::Controller::report(&e.buf.slice()[..(got as usize).min(64)]) {
+                        if e.controller.is_none(){println!("Deck controller: state reports active");}
+                        if e.controller!=Some(state) {
+                            if let Some(s)=&mut self.seat {s.gamepad(state);}
+                            e.controller=Some(state);
+                        }
+                    }
+                }
                 Hid::Keyboard => {
                     if let Some(s) = &mut self.seat {
                         s.keyboard(&r, &e.last);
@@ -770,6 +812,8 @@ fn main(boot: Handle) -> i32 {
         bdf
     };
     let mut x = Xhci::init(&pci, bdf);
+    let mut power=b.handle("power").map(|ch|power::Power::new(ch,pci.open(bdf).expect("power PCI owner")));
+    if let Some(p)=&power {sys::channel_bind(p.channel,x.irq.notification,1<<60).expect("power channel");}
     x.ethernet = b.handle("ethernet");
     if let Some(ch) = x.ethernet { sys::channel_bind(ch, x.irq.notification, 1 << 61).expect("Ethernet channel"); }
     // The disk's clients ask on `block`; their requests wake the loop like the controller's interrupts.
@@ -796,6 +840,10 @@ fn main(boot: Handle) -> i32 {
     println!("input ready");
     let mut reported = false;
     loop {
+        if let Some(p)=&mut power {
+            p.poll(&mut x);
+            if p.paused() {let _=x.irq.wait(sys::after_ms(10));continue;}
+        }
         while let Some(t) = x.pending.pop_front().or_else(|| x.poll_event()) {
             match trb_type(&t) {
                 EV_TRANSFER => x.report(&t),

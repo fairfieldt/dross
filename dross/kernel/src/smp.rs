@@ -193,13 +193,14 @@ pub fn start_aps(info: &BootInfo, acpi: &Acpi) -> u32 {
 /// Sends a fixed IPI to every other CPU and waits for each to take it.
 pub fn ipi_check() {
     let online = ONLINE.load(Ordering::Acquire) as usize;
+    let before: [u32;MAX_CPUS]=core::array::from_fn(|i|IPIS[i].load(Ordering::Acquire));
     let t0 = cpu::rdtsc();
     for i in 1..online {
         apic::send_ipi(APIC_IDS[i].load(Ordering::Acquire), IPI_TEST as u64);
     }
     for i in 1..online {
         let mut n = 0;
-        while IPIS[i].load(Ordering::Acquire) == 0 {
+        while IPIS[i].load(Ordering::Acquire) == before[i] {
             assert!(n < 100_000, "cpu{i} did not take its IPI");
             time::delay_us(1);
             n += 1;

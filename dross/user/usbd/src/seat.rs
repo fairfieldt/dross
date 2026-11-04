@@ -18,12 +18,13 @@ pub struct Seat {
     /// The newest held key, its modifiers and when it repeats next.
     held: Option<(Key, Mods, u64)>,
     pending_keyboard: Option<Input>,
+    pending_gamepad: Option<Input>,
 }
 
 impl Seat {
     pub fn new(ch: Handle, width: u32, height: u32) -> Seat {
         let (width, height) = (width.max(1) as i32, height.max(1) as i32);
-        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, held: None, pending_keyboard: None };
+        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, held: None, pending_keyboard: None, pending_gamepad: None };
         // The pointer starts where this says, so that a wheel before any move finds the right window.
         seat.send(Input::Pointer { x: seat.x, y: seat.y, down: false });
         seat
@@ -83,10 +84,19 @@ impl Seat {
     }
 
     /// Sends a repeat if one is due; the time of the next one, if a key is held.
+    pub fn gamepad(&mut self, state: deck_input::Controller) {
+        self.pending_gamepad=Some(Input::Gamepad{buttons:state.buttons,axes:state.axes});
+        self.flush_keyboard();
+    }
     fn flush_keyboard(&mut self) {
         if let Some(input)=self.pending_keyboard {
             if let Ok(bytes)=Packet::new(0,0,Message::Input(input)).encode() {
                 if sys::channel_write(self.ch,&bytes,&[]).is_ok() { self.pending_keyboard=None; }
+            }
+        }
+        if let Some(input)=self.pending_gamepad {
+            if let Ok(bytes)=Packet::new(0,0,Message::Input(input)).encode() {
+                if sys::channel_write(self.ch,&bytes,&[]).is_ok() { self.pending_gamepad=None; }
             }
         }
     }
@@ -97,7 +107,7 @@ impl Seat {
             if now>=at { self.send(Input::Key { key,mods }); self.held=Some((key,mods,now+REPEAT_EVERY_NS)); }
         }
         let repeat=self.held.map(|(..,at)|at);
-        match (repeat,self.pending_keyboard.is_some()) {
+        match (repeat,self.pending_keyboard.is_some() || self.pending_gamepad.is_some()) {
             (Some(at),true)=>Some(at.min(now+1_000_000)),
             (None,true)=>Some(now+1_000_000),
             (at,false)=>at,

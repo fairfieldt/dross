@@ -1,0 +1,18 @@
+[package]
+name = "deck-input"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+native = ["dep:dross-rt", "dep:oscar-desktop"]
+
+[[bin]]
+name = "deck-input"
+required-features = ["native"]
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt", optional = true }
+oscar-desktop = { path = "../../desktop/core", optional = true }

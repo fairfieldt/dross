@@ -80,6 +80,10 @@ pub enum Input {
         modifiers: u8,
         keys: [u8; 6],
     },
+    /// Buttons: A B X Y L1 R1 Select Start Steam QAM L3 R3 Up Right Down Left
+    /// L4 L5 R4 R5 left-pad right-pad L2 R2. Axes: LX LY RX RY LT RT;
+    /// stick range -32767..32767 (down positive), triggers 0..32767.
+    Gamepad { buttons: u32, axes: [i16; 6] },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,6 +264,14 @@ impl Packet {
                 put(&mut p, *len);
                 24
             }
+            Message::Input(Input::Gamepad { buttons, axes }) => {
+                if buttons & !0x00ff_ffff != 0 || axes[4..].iter().any(|v| *v < 0) {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *buttons);
+                for axis in axes { p.extend_from_slice(&axis.to_le_bytes()); }
+                25
+            }
             Message::Created { width, height } => {
                 put(&mut p, *width);
                 put(&mut p, *height);
@@ -394,6 +406,14 @@ impl Packet {
             (24, 4) => Message::ClipboardData {
                 len: get(p, 0)?,
             },
+            (25, 16) => {
+                let buttons=get(p,0)?;
+                let axes=core::array::from_fn(|i|i16::from_le_bytes([p[4+i*2],p[5+i*2]]));
+                if buttons & !0x00ff_ffff != 0 || axes[4..].iter().any(|v| *v < 0) {
+                    return Err(Fault::Malformed);
+                }
+                Message::Input(Input::Gamepad { buttons, axes })
+            }
             (17, n) if n <= MAX_TITLE => {
                 let title = core::str::from_utf8(p).map_err(|_| Fault::Malformed)?;
                 if title.chars().any(char::is_control) {

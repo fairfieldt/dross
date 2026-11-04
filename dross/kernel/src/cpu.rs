@@ -4,13 +4,16 @@
 use core::arch::x86_64::__cpuid_count;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
-use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS};
+use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS, FS, GS};
 use x86_64::instructions::tables::{lidt, load_tss};
 use x86_64::registers::control::{Cr4, Cr4Flags};
-use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable};
+use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable,SegmentSelector};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::structures::DescriptorTablePointer;
 use x86_64::VirtAddr;
+
+#[path="cpu_cache.rs"]
+mod cache;
 
 pub const MAX_CPUS: usize = 64;
 
@@ -252,17 +255,13 @@ pub fn xsave_mask() -> u64 {
 }
 
 /// Extended state for user code: SSE and, where present, AVX, saved with XSAVE.
-fn init_fpu() {
+fn init_fpu(index:u32) {
     // SAFETY: enabling FXSR/XMM exceptions/XSAVE in CR4, then XCR0 with the components the CPU has.
     unsafe {
         Cr4::update(|f| *f |= Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE);
         let mask = xsave_mask();
         core::arch::asm!("xsetbv", in("ecx") 0, in("eax") mask as u32, in("edx") (mask >> 32) as u32);
-        // CR0: monitor coprocessor on, emulation off, no lazy switching (TS stays clear).
-        let mut cr0: u64;
-        core::arch::asm!("mov {}, cr0", out(reg) cr0);
-        cr0 = (cr0 | 1 << 1) & !(1 << 2 | 1 << 3);
-        core::arch::asm!("mov cr0, {}", in(reg) cr0);
+        cache::initialize(index);
     }
 }
 
@@ -314,12 +313,17 @@ pub fn init_cpu(index: u32, apic_id: u32) {
         SS::set_reg(data);
         DS::set_reg(data);
         ES::set_reg(data);
+        // Firmware selectors refer to its old GDT. In particular FS/GS may
+        // name a slot now occupied by our TSS; resume must be able to reload
+        // their selectors before restoring the saved base MSRs.
+        FS::set_reg(SegmentSelector(0));
+        GS::set_reg(SegmentSelector(0));
         load_tss(tss_sel);
         wrmsr(IA32_GS_BASE, pc as *const PerCpu as u64);
         wrmsr(IA32_KERNEL_GS_BASE, 0);
     }
     load_idt();
-    init_fpu();
+    init_fpu(index);
     init_syscall();
     PERCPUS[index as usize].store(pc as *const PerCpu as u64, Ordering::Release);
     APIC_IDS[index as usize].store(apic_id, Ordering::Release);

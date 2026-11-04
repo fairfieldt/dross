@@ -551,7 +551,7 @@ impl<B: Backend> Ui<B> {
             Input::Pointer { x, y, down } => self.pointer(x, y, down),
             Input::Wheel { x, y, delta } => self.wheel(x, y, delta),
             Input::Key { key, mods } => self.key(key, mods),
-            Input::KeyboardState { .. } => {}
+            Input::KeyboardState { .. } | Input::Gamepad { .. } => {}
         }
     }
 

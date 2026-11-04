@@ -63,6 +63,7 @@ pub const IPI_TEST: u8 = 0xf0;
 pub const RESCHED: u8 = 0xf1;
 pub const SHOOTDOWN: u8 = 0xf2;
 pub const IOMMU_FAULT: u8 = 0xf3;
+pub const PM_PARK: u8 = 0xf4;
 pub const APIC_ERROR: u8 = 0xfe;
 pub const SPURIOUS: u8 = 0xff;
 
@@ -126,6 +127,10 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
         IPI_TEST => {
             smp::ipi_received();
             apic::eoi();
+        }
+        PM_PARK => {
+            apic::eoi();
+            crate::pm::park_ipi(from_user);
         }
         APIC_ERROR => {
             println!("cpu{}: local APIC error {:#x}", cpu::index(), apic::error_status());

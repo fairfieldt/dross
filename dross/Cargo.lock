@@ -3,8 +3,25 @@
 version = 4
 
 [[package]]
+name = "acpi-runtime"
+version = "0.1.0"
+dependencies = [
+ "spin",
+]
+
+[[package]]
 name = "acpi-tables"
 version = "0.1.0"
+
+[[package]]
+name = "acpid"
+version = "0.1.0"
+dependencies = [
+ "acpi-runtime",
+ "deck-power",
+ "dross-rt",
+ "spin",
+]
 
 [[package]]
 name = "audiod"
@@ -43,6 +60,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
 
 [[package]]
+name = "deck-input"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop",
+]
+
+[[package]]
+name = "deck-power"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "deck-watchdog"
 version = "0.1.0"
 dependencies = [
@@ -53,6 +85,7 @@ dependencies = [
 name = "dross"
 version = "0.1.0"
 dependencies = [
+ "acpi-runtime",
  "acpi-tables",
  "bootinfo",
  "dross-abi",
@@ -378,9 +411,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "usb-pmcheck"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "usbd"
 version = "0.1.0"
 dependencies = [
+ "deck-input",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",

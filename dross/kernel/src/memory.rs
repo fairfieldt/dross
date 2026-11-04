@@ -267,6 +267,13 @@ impl Memory {
         Memory { size: size.next_multiple_of(PAGE), kind: Kind::Borrowed(phys), writable: false, _charge: None, #[cfg(feature = "unix")] file: None }
     }
 
+    /// Original ACPI RAM/NVS, pinned by the firmware memory map. Keep its WB
+    /// attribute consistent with the direct map; only the shared FACS is writable.
+    pub fn firmware(phys: u64, size: u64, writable: bool) -> Memory {
+        assert!(phys.is_multiple_of(PAGE) && size.is_multiple_of(PAGE));
+        Memory { size, kind: Kind::Borrowed(phys), writable, _charge: None, #[cfg(feature = "unix")] file: None }
+    }
+
     pub fn device(phys: u64, size: u64) -> Memory {
         Memory { size, kind: Kind::Device(phys), writable: true, _charge: None, #[cfg(feature = "unix")] file: None }
     }
