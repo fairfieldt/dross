@@ -3,8 +3,8 @@
 //! It takes the controller from the firmware, sets up the command and event rings, enumerates the devices on
 //! the root ports and configures the HID boot interfaces it finds. Given a `seat` channel (init.conf), it sends
 //! keys and pointer moves to the display server as the desktop's input packets (`seat.rs`); otherwise it logs
-//! them. A bulk-only mass storage device is served as a block device on `block` (`storage.rs`). No hubs yet
-//! (devices must be on a root port), no other device classes. The Mac Pro 6,1's rear ports are on a Fresco
+//! them. A bulk-only mass storage device is served as a block device on `block` (`storage.rs`). Boot-attached
+//! USB 2 and SuperSpeed hubs are traversed; hub hotplug is not yet supported. The Mac Pro 6,1's rear ports are on a Fresco
 //! Logic FL1100 xHCI (1b73:1100).
 #![no_std]
 #![no_main]
@@ -18,9 +18,11 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci};
 use dross_rt::{println, sys, Handle};
+use usbd::topology::Path;
 
 mod seat;
 mod storage;
+mod hub;
 
 dross_rt::main!(main);
 
@@ -367,7 +369,9 @@ impl Xhci {
         let status_in = len == 0 || !dir_in;
         let addr = ring.push([0, 0, 0, TRB_STATUS << 10 | 1 << 5 | (status_in as u32) << 16]);
         self.doorbell(slot, 1);
-        let ev = self.wait_event(|e| trb_type(e) == EV_TRANSFER && (e[0] as u64 | (e[1] as u64) << 32) == addr);
+        let ev = self.wait_event(|e| trb_type(e) == EV_TRANSFER &&
+            ((e[0] as u64 | (e[1] as u64) << 32) == addr ||
+             ((e[3] >> 24) as u8 == slot && (e[3] >> 16 & 0x1f) == 1 && !matches!(code(e), 1 | 13))));
         matches!(code(&ev), 1 | 13)
     }
 
@@ -393,6 +397,11 @@ impl Xhci {
             }
         }
         let speed = sc >> 10 & 0xf;
+        self.enumerate_device(Path::root(port as u8).expect("root port"), speed);
+    }
+
+    fn enumerate_device(&mut self, path: Path, speed: u32) {
+        let port = path.root;
         let ev = self.command([0, 0, 0, TRB_ENABLE_SLOT << 10]);
         let slot = (ev[3] >> 24) as u8;
 
@@ -409,8 +418,9 @@ impl Xhci {
         let ring = Ring::new(&mut self.space);
         let input = self.input_context();
         self.ctx_w(&input, 0, 1, 0b11);
-        self.ctx_w(&input, 1, 0, speed << 20 | 1 << 27);
-        self.ctx_w(&input, 1, 1, (port as u32) << 16);
+        self.ctx_w(&input, 1, 0, path.slot0(speed, 1));
+        self.ctx_w(&input, 1, 1, path.slot1());
+        self.ctx_w(&input, 1, 2, path.slot2());
         self.ctx_w(&input, 2, 1, 3 << 1 | 4 << 3 | mps0 << 16);
         self.ctx_w(&input, 2, 2, ring.buf.iova as u32 | 1);
         self.ctx_w(&input, 2, 3, (ring.buf.iova >> 32) as u32);
@@ -440,6 +450,13 @@ impl Xhci {
         self.get_descriptor(slot, 2, 0, total, &buf);
         let cfg = buf.slice()[..total as usize].to_vec();
         let config_value = cfg[5];
+        if d[4] == 9 {
+            println!("port {port}: slot {slot}, {vendor:04x}:{product:04x}, hub route {:#x}, speed {speed}", path.route);
+            if self.control(slot, [0, 9, config_value, 0, 0, 0, 0, 0], None) {
+                self.enumerate_hub(slot, path, speed);
+            }
+            return;
+        }
 
         // HID boot interfaces and their interrupt IN endpoints.
         let mut found: Vec<(u8, Hid, u8, u16, u8)> = Vec::new();
@@ -520,8 +537,9 @@ impl Xhci {
             (out, inp)
         });
         self.ctx_w(&input, 0, 1, add);
-        self.ctx_w(&input, 1, 0, speed << 20 | (max_dci as u32) << 27);
-        self.ctx_w(&input, 1, 1, (port as u32) << 16);
+        self.ctx_w(&input, 1, 0, path.slot0(speed, max_dci));
+        self.ctx_w(&input, 1, 1, path.slot1());
+        self.ctx_w(&input, 1, 2, path.slot2());
         self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24]);
         for e in self.endpoints.iter_mut().filter(|e| e.slot == slot) {
             queue(e);

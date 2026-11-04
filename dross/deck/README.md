@@ -101,9 +101,21 @@ version, so the test asserts the actual backing-memory contents in addition to
 requiring an IOMMU fault record. This is emulator correctness evidence, not
 acceptance on the Deck.
 
+`usbd` now traverses boot-attached USB hubs with bounded power/reset waits, nested
+xHCI routes and transaction-translator ancestry. Unit checks cover inherited TT
+paths and route-depth limits. QEMU tests pass with keyboard and mouse behind two
+nested full-speed hubs through AMD-Vi, and one hub through VT-d. High-speed and
+SuperSpeed handling is implemented but not accepted on the Anker; hub hotplug is
+not implemented. Reproduce with `USB_HUBS=2` added to the QEMU command above.
+
 After CPU/timer/framebuffer acceptance, proceed to portrait-panel orientation,
-AMD IOMMU, USB hub traversal and the dock's RTL8153 network interface. Existing
-`usbd` supports boot HID on root ports; the Anker adds hub traversal and a bulk
-USB device. gpud currently imports only SI hardware blocks. Van Gogh needs modern
+physical AMD IOMMU and dock hub acceptance, then the RTL8153 network interface.
+Linux `drivers/net/usb/r8153_ecm.c` provides an important alternative to the
+vendor-mode `r8152.c` port: an ECM configuration uses standard CDC Ethernet
+transfers, with vendor access only needed for optional PHY management. Inspect
+all USB configurations before choosing the vendor-driver route. QEMU's `usb-net`
+also provides an ECM configuration for end-to-end protocol checks.
+
+gpud currently imports only SI hardware blocks. Van Gogh needs modern
 GFX/GMC/IH/SDMA, firmware/PSP/SMU handling, APU memory support and a new display
 handoff. Preserve the D700 path while extending the platform and driver.

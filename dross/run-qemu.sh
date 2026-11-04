@@ -7,6 +7,7 @@
 # NETBOOT=1 boots the network-boot loader (kernel and modules built in) from an otherwise empty volume.
 #   SMP=24 MEM=8G ./run-qemu.sh [extra qemu args]
 #   IOMMU=amd SMP=8 runs the same DMA and USB checks with AMD-Vi and an AMD CPU.
+#   USB_HUBS=1 or 2 puts the keyboard and mouse behind hubs instead of on root ports.
 set -eu
 cd "$(dirname "$0")"
 SMP=${SMP:-24}
@@ -26,6 +27,12 @@ run_vm() {
         timeout "$TIMEOUT" qemu-system-x86_64 -device intel-iommu,intremap=off "$@"
     fi
 }
+case "${USB_HUBS:-0}" in
+    0) set -- -device usb-kbd,bus=xhci.0,usb_version=1 -device usb-mouse,bus=xhci.0 "$@" ;;
+    1) set -- -device usb-hub,bus=xhci.0,port=1 -device usb-kbd,bus=xhci.0,port=1.1,usb_version=1 -device usb-mouse,bus=xhci.0,port=1.2 "$@" ;;
+    2) set -- -device usb-hub,bus=xhci.0,port=1 -device usb-hub,bus=xhci.0,port=1.1 -device usb-kbd,bus=xhci.0,port=1.1.1,usb_version=1 -device usb-mouse,bus=xhci.0,port=1.1.2 "$@" ;;
+    *) echo "USB_HUBS must be 0, 1 or 2" >&2; exit 1 ;;
+esac
 INIT_CONF=${INIT_CONF:-linux/qemu-init.conf} ./build.sh >&2
 esp=target/esp
 if [ -n "${NETBOOT:-}" ]; then
@@ -77,7 +84,7 @@ run_vm \
     -cpu "$cpu" \
     -smp "$SMP",sockets=1,threads=$threads -m "$MEM" \
     -device edu \
-    -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,usb_version=1 -device usb-mouse,bus=xhci.0 \
+    -device qemu-xhci,id=xhci \
     -monitor unix:target/monitor.sock,server,nowait \
     -drive if=pflash,format=raw,readonly=on,file="$fw" \
     -drive if=pflash,format=raw,file=target/ovmf-vars.fd \

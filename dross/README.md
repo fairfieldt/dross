@@ -44,7 +44,7 @@ path has been tested on hardware.
 | `user/rt/src/pci.rs` | The driver side: pcid's protocol and a small platform interface (`Device`, `Mmio`, `DmaSpace`, `IrqEvent`) |
 | `../driver/platform/src/dross.rs` | The dross backend of `gpud-platform` (feature `dross`, no `std`): the interface gpud, tbd and ethd use on Linux |
 | `user/edutest/` | A driver for QEMU's `edu` test device, written against `gpud-platform` as gpud is: the driver path end to end |
-| `user/usbd/` | xHCI driver for USB keyboards and mice (HID boot protocol) on root ports: logs keys and mouse movement |
+| `user/usbd/` | xHCI driver for boot HID and mass storage, including traversal of boot-attached hubs |
 | `kernel/src/linux/` | The Linux system call interface for Linux executables |
 | `linux/dyntest/` | A dynamically linked C program that dlopens a library: checks the dynamic linking path |
 | `linux/posixtest/` | A Rust `std` program that checks the Linux interface (its own workspace: it needs unwinding) |
@@ -375,8 +375,9 @@ server.
 - **Data paths** (Thunderbolt streams, GPU submission and fences) run through shared-memory rings mapped into
   the engine, busy-polled on dedicated cores; the servers own setup, teardown and recovery.
 
-usbd's limits: devices must be on a root port (no hubs: Apple keyboards with a built-in hub won't work yet), boot
-protocol only, and it has run only on QEMU's xHCI. On the Mac Pro the rear ports are on a Fresco Logic FL1100
+usbd traverses boot-attached hubs, including nested routes and transaction-translator ancestry. QEMU keyboard
+and mouse checks pass behind two nested full-speed hubs; high-speed/SuperSpeed hub code needs physical
+acceptance. Hub hotplug and general HID report descriptors are not supported. On the Mac Pro the rear ports are on a Fresco Logic FL1100
 (1b73:1100, MSI); low-speed devices and the FL1100's quirks are untested.
 
 `gpud-platform` builds without `std` now (its VFIO backend and mock need the `std` feature, which stays the
