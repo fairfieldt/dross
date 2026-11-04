@@ -743,3 +743,225 @@ fn focus_change_supplies_current_physical_keyboard_state() {
         Message::Input(released)
     );
 }
+
+/// What a full repaint shows, for comparing with what incremental painting left on screen.
+fn reference(s: &mut Server) -> Vec<u32> {
+    let (width, height) = s.dimensions();
+    let mut full = Canvas::new(width, height).unwrap();
+    s.paint_reference(&mut full);
+    full.pixels().to_vec()
+}
+fn check_matches(s: &mut Server, what: &str) {
+    let want = reference(s);
+    let got = s.render().pixels().to_vec();
+    if let Some(at) = got.iter().zip(&want).position(|(a, b)| a != b) {
+        let (width, _) = s.dimensions();
+        panic!(
+            "{what}: stale pixel at {},{}",
+            at as u32 % width,
+            at as u32 / width
+        );
+    }
+}
+
+#[test]
+fn incremental_painting_matches_a_full_repaint() {
+    let mut s = Server::new(800, 600).unwrap();
+    check_matches(&mut s, "empty desktop");
+    let a = create(&mut s, 1, 200, 150);
+    check_matches(&mut s, "first window");
+    let b = create(&mut s, 2, 300, 200);
+    check_matches(&mut s, "second window");
+    reply(
+        &mut s,
+        1,
+        a,
+        Message::Upload {
+            offset: 0,
+            pixels: vec![0xff0000; 30000],
+        },
+    );
+    reply(&mut s, 1, a, Message::Present);
+    check_matches(&mut s, "present");
+    // Pointer moves, including over windows and off the edges.
+    for (x, y) in [
+        (5, 5),
+        (100, 60),
+        (799, 599),
+        (0, 0),
+        (400, 300),
+        (798, 300),
+    ] {
+        s.input(Input::Pointer { x, y, down: false });
+        check_matches(&mut s, "pointer move");
+    }
+    // Drag each window by its title, past the screen's edges.
+    for (x, y) in [(120, 50), (500, 90)] {
+        s.input(Input::Pointer { x, y, down: true });
+        check_matches(&mut s, "press");
+        for (dx, dy) in [
+            (40, 30),
+            (-200, -100),
+            (900, 900),
+            (-900, -900),
+            (3, 0),
+            (0, 3),
+        ] {
+            s.input(Input::Pointer {
+                x: x + dx,
+                y: y + dy,
+                down: true,
+            });
+            check_matches(&mut s, "drag");
+        }
+        s.input(Input::Pointer { x, y, down: false });
+        check_matches(&mut s, "release");
+    }
+    // Focus cycling raises windows and changes title colors.
+    s.input(Input::Key {
+        key: Key::Tab,
+        mods: Mods(Mods::ALT),
+    });
+    check_matches(&mut s, "alt-tab");
+    reply(&mut s, 2, b, Message::Close);
+    check_matches(&mut s, "close");
+    s.disconnect(1);
+    check_matches(&mut s, "disconnect");
+}
+
+#[test]
+fn random_operations_never_leave_stale_pixels() {
+    let mut state = 0x2545F4914F6CDD1Du64;
+    let mut next = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    let mut s = Server::new(640, 480).unwrap();
+    let mut windows: Vec<(u32, u32)> = Vec::new();
+    let mut down = false;
+    for round in 0..600 {
+        match next(12) {
+            0 if windows.len() < 4 => {
+                let client = 1 + windows.len() as u32;
+                let id = create(
+                    &mut s,
+                    client,
+                    120 + next(180) as u32,
+                    80 + next(120) as u32,
+                );
+                windows.push((client, id));
+            }
+            1 if !windows.is_empty() => {
+                let (client, id) = windows.remove(next(windows.len() as u64) as usize);
+                reply(&mut s, client, id, Message::Close);
+            }
+            2 if !windows.is_empty() => {
+                let (client, id) = windows[next(windows.len() as u64) as usize];
+                reply(
+                    &mut s,
+                    client,
+                    id,
+                    Message::Upload {
+                        offset: 0,
+                        pixels: vec![next(0xffffff) as u32; 200],
+                    },
+                );
+                reply(&mut s, client, id, Message::Present);
+            }
+            3 => s
+                .input(Input::Key {
+                    key: Key::Tab,
+                    mods: Mods(Mods::ALT),
+                })
+                .clear(),
+            4 | 5 => {
+                down = !down;
+                s.input(Input::Pointer {
+                    x: next(640) as i32,
+                    y: next(480) as i32,
+                    down,
+                })
+                .clear();
+            }
+            _ => s
+                .input(Input::Pointer {
+                    x: next(700) as i32 - 30,
+                    y: next(540) as i32 - 30,
+                    down,
+                })
+                .clear(),
+        }
+        // Painting only sometimes lets damage from several operations accumulate.
+        if next(3) == 0 {
+            check_matches(&mut s, &format!("round {round}"));
+        }
+    }
+    check_matches(&mut s, "end");
+}
+
+#[test]
+fn a_pointer_move_repaints_only_around_the_pointer() {
+    let mut s = Server::new(800, 600).unwrap();
+    create(&mut s, 1, 300, 200);
+    s.render();
+    s.input(Input::Pointer {
+        x: 400,
+        y: 400,
+        down: false,
+    });
+    let (_, damage) = s.render_damage();
+    let area: u64 = damage.iter().map(|r| r.w as u64 * r.h as u64).sum();
+    assert!(area < 400, "{damage:?}");
+    let (_, damage) = s.render_damage();
+    assert!(damage.is_empty(), "nothing further to do");
+    assert!(!s.is_dirty());
+}
+
+#[test]
+fn a_present_repaints_only_its_window() {
+    let mut s = Server::new(800, 600).unwrap();
+    let id = create(&mut s, 1, 300, 200);
+    s.render();
+    reply(&mut s, 1, id, Message::Present);
+    let (_, damage) = s.render_damage();
+    let area: u64 = damage.iter().map(|r| r.w as u64 * r.h as u64).sum();
+    assert_eq!(area, 300 * 200, "{damage:?}");
+}
+
+#[test]
+fn dragging_a_window_repaints_where_it_was_and_where_it_is() {
+    let mut s = Server::new(800, 600).unwrap();
+    create(&mut s, 1, 300, 200);
+    s.render();
+    // Find the title bar by pressing along the top of the screen.
+    let mut grabbed = None;
+    'search: for y in (0..200).step_by(4) {
+        for x in (0..400).step_by(20) {
+            s.input(Input::Pointer { x, y, down: false });
+            s.render();
+            s.input(Input::Pointer { x, y, down: true });
+            s.render();
+            s.input(Input::Pointer {
+                x: x + 7,
+                y: y + 7,
+                down: true,
+            });
+            let (_, damage) = s.render_damage();
+            let area: u64 = damage.iter().map(|r| r.w as u64 * r.h as u64).sum();
+            s.input(Input::Pointer {
+                x: x + 7,
+                y: y + 7,
+                down: false,
+            });
+            s.render();
+            if area > 300 * 200 {
+                grabbed = Some((x, y, area));
+                break 'search;
+            }
+        }
+    }
+    assert!(grabbed.is_some(), "no press started a drag");
+    check_matches(&mut s, "after drag");
+}

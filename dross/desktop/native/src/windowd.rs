@@ -2,8 +2,8 @@ use crate::{idle, read};
 use alloc::{collections::VecDeque, vec, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop::{
-    canvas::Canvas,
-    protocol::{MAX_PACKET, Message, Packet},
+    canvas::{Canvas, Rect},
+    protocol::{Input, MAX_PACKET, Message, Packet},
     server::{Client, Delivery, MAX_WINDOWS, Server},
 };
 
@@ -111,6 +111,17 @@ fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
         }
     }
 }
+// How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
+const SEAT_BATCH: usize = 256;
+
+/// Whether `later` makes `earlier` redundant: both pointer positions with the same button state.
+fn merges(earlier: Input, later: Input) -> bool {
+    matches!(
+        (earlier, later),
+        (Input::Pointer { down: a, .. }, Input::Pointer { down: b, .. }) if a == b
+    )
+}
+
 pub struct Display {
     at: *mut u32,
     stride: usize,
@@ -121,6 +132,31 @@ pub struct Display {
 impl Display {
     pub fn present(&mut self, canvas: &Canvas) {
         self.present_pixels(canvas.pixels(), canvas.width());
+    }
+    /// Copies only what changed: writing to the framebuffer is the slowest step of a frame.
+    pub fn present_damage(&mut self, canvas: &Canvas, damage: &[Rect]) {
+        let width = canvas.width() as usize;
+        let pixels = canvas.pixels();
+        for rect in damage {
+            let rect = rect.intersect(canvas.bounds());
+            for y in rect.y as usize..rect.y as usize + rect.h as usize {
+                let start = y * width + rect.x as usize;
+                for (i, &pixel) in pixels[start..start + rect.w as usize].iter().enumerate() {
+                    let pixel = if self.rgb {
+                        ((pixel & 255) << 16) | (pixel & 0xff00) | ((pixel >> 16) & 255)
+                    } else {
+                        pixel
+                    };
+                    // SAFETY: as in present_pixels, and the rectangle is inside the canvas,
+                    // which main checked against the display's geometry.
+                    unsafe {
+                        self.at
+                            .add(y * self.stride + rect.x as usize + i)
+                            .write_volatile(pixel);
+                    }
+                }
+            }
+        }
     }
     pub fn present_pixels(&mut self, pixels: &[u32], width: u32) {
         assert_eq!(width, self.width);
@@ -219,18 +255,33 @@ pub fn run(
             Err(Error::PeerClosed) => return 0,
             _ => return 1,
         }
-        for _ in 0..16 {
+        // Pointer motion between button changes merges into the newest position, so a slow
+        // frame can't leave the pointer trailing behind a queue of old reports.
+        let mut motion = None;
+        for _ in 0..SEAT_BATCH {
             match read(input, &mut bytes, 0) {
                 Ok(n) => match Packet::decode(&bytes[..n]) {
                     Ok(Packet {
                         message: Message::Input(input),
                         ..
-                    }) => queue(&mut connections, server.input(input)),
+                    }) => {
+                        if let Some(earlier) = motion.take_if(|earlier| !merges(*earlier, input)) {
+                            queue(&mut connections, server.input(earlier));
+                        }
+                        if matches!(input, Input::Pointer { .. }) {
+                            motion = Some(input);
+                        } else {
+                            queue(&mut connections, server.input(input));
+                        }
+                    }
                     _ => return 1,
                 },
                 Err(e) if idle(e) => break,
                 Err(_) => return 1,
             }
+        }
+        if let Some(motion) = motion {
+            queue(&mut connections, server.input(motion));
         }
         for i in 0..connections.len() {
             if connections[i].dead {

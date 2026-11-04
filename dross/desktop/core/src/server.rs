@@ -1,7 +1,7 @@
 //! Single-owner compositor and window manager. A connection ID is assigned by the
 //! transport, never accepted from a client packet. Surfaces belong to that ID.
 use crate::{
-    canvas::{Canvas, Painter, Rect},
+    canvas::{Canvas, Clipped, Painter, Rect},
     protocol::{Fault, Input, Key, MAX_DIMENSION, MAX_WINDOW_PIXELS, Message, Mods, Packet},
     ui::Theme,
 };
@@ -46,6 +46,33 @@ impl Window {
     fn close(&self) -> Rect {
         Rect::new(self.x + self.frame().w as i32 - 21, self.y + 4, 16, 16)
     }
+    /// Everything the window touches on screen, its shadow included.
+    fn area(&self) -> Rect {
+        let frame = self.frame();
+        Rect::new(frame.x, frame.y, frame.w + SHADOW, frame.h + SHADOW)
+    }
+}
+
+const SHADOW: u32 = 5;
+const MAX_DAMAGE: usize = 8;
+const POINTER_W: u32 = 8;
+const POINTER_H: u32 = 14;
+
+fn pointer_area((x, y): (i32, i32)) -> Rect {
+    Rect::new(x, y, POINTER_W, POINTER_H)
+}
+fn covers(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x as i64 + inner.w as i64 <= outer.x as i64 + outer.w as i64
+        && inner.y as i64 + inner.h as i64 <= outer.y as i64 + outer.h as i64
+}
+fn union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x as i64 + a.w as i64).max(b.x as i64 + b.w as i64);
+    let bottom = (a.y as i64 + a.h as i64).max(b.y as i64 + b.h as i64);
+    Rect::new(x, y, (right - x as i64) as u32, (bottom - y as i64) as u32)
 }
 
 pub struct Server {
@@ -57,7 +84,8 @@ pub struct Server {
     down: bool,
     drag: Option<(u32, i32, i32)>,
     capture: Option<u32>,
-    dirty: bool,
+    /// What changed since the last render. Painting and scanout touch only this.
+    damage: Vec<Rect>,
     screen_valid: bool,
     keyboard: (u8, [u8; 6]),
 }
@@ -75,7 +103,7 @@ impl Server {
             down: false,
             drag: None,
             capture: None,
-            dirty: true,
+            damage: Vec::new(),
             screen_valid: false,
             keyboard: (0, [0; 6]),
         })
@@ -84,7 +112,31 @@ impl Server {
         (self.screen.width(), self.screen.height())
     }
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        !self.screen_valid || !self.damage.is_empty()
+    }
+    fn add_damage(&mut self, rect: Rect) {
+        let rect = rect.intersect(self.screen.bounds());
+        if rect.w == 0 || rect.h == 0 || self.damage.iter().any(|d| covers(*d, rect)) {
+            return;
+        }
+        self.damage.retain(|d| !covers(rect, *d));
+        self.damage.push(rect);
+        // Beyond a handful, tracking costs more than the extra repaint.
+        if self.damage.len() > MAX_DAMAGE {
+            let all = self.damage.iter().copied().reduce(union).unwrap_or(rect);
+            self.damage.clear();
+            self.damage.push(all);
+        }
+    }
+    fn damage_window(&mut self, id: Option<u32>) {
+        if let Some(area) = self
+            .windows
+            .iter()
+            .find(|w| Some(w.id) == id)
+            .map(Window::area)
+        {
+            self.add_damage(area);
+        }
     }
     pub fn window_count(&self) -> usize {
         self.windows.len()
@@ -105,6 +157,8 @@ impl Server {
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
             out.push(Self::delivery(w, 0, Message::Focus(false)));
         }
+        self.damage_window(self.focus);
+        self.damage_window(id);
         self.focus = id;
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == id) {
             out.push(Self::delivery(w, 0, Message::Focus(true)));
@@ -119,7 +173,6 @@ impl Server {
                 ));
             }
         }
-        self.dirty = true;
     }
     pub fn request(&mut self, client: Client, packet: Packet) -> Vec<Delivery> {
         let mut out = Vec::new();
@@ -214,8 +267,8 @@ impl Server {
                     Message::Created { width, height }
                 },
             ));
+            self.damage_window(Some(id));
             self.set_focus(Some(id), out);
-            self.dirty = true;
             return Ok(());
         }
         let index = self
@@ -244,7 +297,8 @@ impl Server {
                     .pixels_mut()
                     .copy_from_slice(w.pending.as_ref().ok_or(Fault::Unknown)?.pixels());
                 out.push(Self::delivery(w, p.serial, Message::FrameDone));
-                self.dirty = true;
+                let content = w.content();
+                self.add_damage(content);
             }
             Message::Close => {
                 out.push(Self::delivery(w, p.serial, Message::Closed));
@@ -274,11 +328,14 @@ impl Server {
         for (d, s) in w.front.pixels_mut().iter_mut().zip(pixels) {
             *d = *s & 0xffffff;
         }
-        self.dirty = true;
-        Ok(Self::delivery(w, serial, Message::FrameDone))
+        let delivery = Self::delivery(w, serial, Message::FrameDone);
+        let content = w.content();
+        self.add_damage(content);
+        Ok(delivery)
     }
     fn remove(&mut self, index: usize, out: &mut Vec<Delivery>) {
         let w = self.windows.remove(index);
+        self.add_damage(w.area());
         if self.capture == Some(w.id) {
             self.capture = None;
         }
@@ -288,7 +345,6 @@ impl Server {
         if self.focus == Some(w.id) {
             self.set_focus(self.windows.last().map(|w| w.id), out);
         }
-        self.dirty = true;
     }
     pub fn disconnect(&mut self, client: Client) -> Vec<Delivery> {
         let mut out = Vec::new();
@@ -312,6 +368,7 @@ impl Server {
                     let w = self.windows.remove(0);
                     let id = w.id;
                     self.windows.push(w);
+                    self.damage_window(Some(id));
                     self.set_focus(Some(id), &mut out);
                 }
             }
@@ -324,7 +381,8 @@ impl Server {
                 let x = x.clamp(0, self.screen.width() as i32 - 1);
                 let y = y.clamp(0, self.screen.height() as i32 - 1);
                 if self.pointer != (x, y) {
-                    self.dirty = true;
+                    self.add_damage(pointer_area(self.pointer));
+                    self.add_damage(pointer_area((x, y)));
                 }
                 self.pointer = (x, y);
                 let pressed = down && !self.down;
@@ -333,8 +391,8 @@ impl Server {
                         let w = self.windows.remove(i);
                         let id = w.id;
                         self.windows.push(w);
+                        self.damage_window(Some(id));
                         self.set_focus(Some(id), &mut out);
-                        self.dirty = true;
                         let w = self.windows.last().unwrap();
                         if w.close().contains(x, y) {
                             out.push(Self::delivery(w, 0, Message::CloseRequested));
@@ -351,9 +409,14 @@ impl Server {
                     && let Some((id, dx, dy)) = self.drag
                     && let Some(w) = self.windows.iter_mut().find(|w| w.id == id)
                 {
+                    let before = w.area();
                     w.x = (x - dx).clamp(0, self.screen.width() as i32 - w.frame().w as i32);
                     w.y = (y - dy).clamp(0, self.screen.height() as i32 - w.frame().h as i32);
-                    self.dirty = true;
+                    let after = w.area();
+                    if before != after {
+                        self.add_damage(before);
+                        self.add_damage(after);
+                    }
                 }
                 let target = self.capture.or_else(|| {
                     self.windows
@@ -383,14 +446,30 @@ impl Server {
         }
         out
     }
+    /// Paints the whole scene into `target` without disturbing this server's state.
+    pub fn paint_reference(&self, target: &mut Canvas) {
+        Self::paint_scene(&self.windows, self.focus, self.pointer, target);
+    }
     pub fn render(&mut self) -> &Canvas {
-        if !self.dirty && self.screen_valid {
-            return &self.screen;
-        }
-        Self::paint_scene(&self.windows, self.focus, self.pointer, &mut self.screen);
-        self.dirty = false;
-        self.screen_valid = true;
+        self.render_damage();
         &self.screen
+    }
+    /// Repaints what changed. Returns the screen and the rectangles that now differ.
+    pub fn render_damage(&mut self) -> (&Canvas, Vec<Rect>) {
+        if !self.screen_valid {
+            self.damage.clear();
+            self.damage.push(self.screen.bounds());
+            self.screen_valid = true;
+        }
+        let damage = core::mem::take(&mut self.damage);
+        for rect in &damage {
+            let mut clipped = Clipped {
+                canvas: &mut self.screen,
+                clip: *rect,
+            };
+            Self::paint_scene(&self.windows, self.focus, self.pointer, &mut clipped);
+        }
+        (&self.screen, damage)
     }
 
     /// Paints the same scene through a renderer without exposing window ownership.
@@ -401,7 +480,7 @@ impl Server {
         }
         Self::paint_scene(&self.windows, self.focus, self.pointer, painter);
         self.screen_valid = false;
-        self.dirty = false;
+        self.damage.clear();
         Ok(())
     }
 
@@ -414,7 +493,12 @@ impl Server {
         c.desktop(Theme::DESKTOP);
         for w in windows {
             c.fill(
-                Rect::new(w.x + 5, w.y + 5, w.frame().w, w.frame().h),
+                Rect::new(
+                    w.x + SHADOW as i32,
+                    w.y + SHADOW as i32,
+                    w.frame().w,
+                    w.frame().h,
+                ),
                 0x24282a,
             );
             crate::ui::bevel(c, w.frame(), Theme::FACE, false);

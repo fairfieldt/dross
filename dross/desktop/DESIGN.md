@@ -222,6 +222,12 @@ supply it; normal clients cannot inject input. USB retains/coalesces the latest
 complete keyboard state and retries under channel backpressure, so a dropped
 release cannot strand a held key. Clients clear held state on loss of focus.
 
+The CPU server tracks damage: a change repaints and copies only what it touched. On the Mac
+Pro the firmware framebuffer is uncachable (an MTRR covers it), so the copy dominates: with Doom
+running, a full-screen frame took 134 ms, 133 of it copying. Pointer motion now averages 11 ms a
+frame and dragging Doom 40 ms. Seat pointer motion between button changes merges into its newest
+position. The Vulkan server still paints every frame.
+
 Window policy paints through a renderer-independent Painter. The native server
 uses Canvas. The musl GPU server uses Vulkan graphics through Mesa/RADV and gpud;
 without a private scanout capability it copies completed pixels to firmware

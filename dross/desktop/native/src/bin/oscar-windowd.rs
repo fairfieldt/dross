@@ -6,7 +6,8 @@ fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("windowd bootstrap");
     let _ = sys::close(bootstrap);
     oscar_desktop_native::windowd::run(b, |server, display| {
-        display.present(server.render());
+        let (canvas, damage) = server.render_damage();
+        display.present_damage(canvas, &damage);
         Ok(())
     })
 }

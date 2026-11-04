@@ -4,6 +4,7 @@ use alloc::{vec, vec::Vec};
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 
 pub const CHAR_H: i32 = 16;
+const STIPPLE: u32 = 0x555d61;
 pub fn char_w() -> i32 {
     get_raster_width(FontWeight::Regular, RasterHeight::Size16) as i32
 }
@@ -53,7 +54,7 @@ pub trait Painter {
         self.fill(self.bounds(), color);
         for y in (0..self.bounds().h as i32).step_by(4) {
             for x in ((y % 8 / 4 * 2)..self.bounds().w as i32).step_by(4) {
-                self.pixel(x, y, 0x555d61);
+                self.pixel(x, y, STIPPLE);
             }
         }
     }
@@ -132,7 +133,16 @@ impl Canvas {
     }
     /// Blends `color` through 8-bit coverage: `width * height` bytes, top row first.
     #[allow(clippy::too_many_arguments)]
-    pub fn mask(&mut self, x: i32, y: i32, width: u32, height: u32, coverage: &[u8], color: u32, clip: Rect) {
+    pub fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    ) {
         let area = Rect::new(x, y, width, height).intersect(clip.intersect(self.bounds()));
         if area.w == 0 || area.h == 0 || coverage.len() < width as usize * height as usize {
             return;
@@ -150,9 +160,13 @@ impl Canvas {
         }
     }
     pub fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
-        let visible = self
-            .bounds()
-            .intersect(Rect::new(x, y, source.width, source.height));
+        self.blit_clipped(source, x, y, self.bounds());
+    }
+    pub fn blit_clipped(&mut self, source: &Canvas, x: i32, y: i32, clip: Rect) {
+        let visible =
+            self.bounds()
+                .intersect(clip)
+                .intersect(Rect::new(x, y, source.width, source.height));
         if visible.w == 0 || visible.h == 0 {
             return;
         }
@@ -170,6 +184,54 @@ fn blend(bg: u32, fg: u32, a: u32) -> u32 {
         out |= ((((bg >> shift) & 255) * (255 - a) + ((fg >> shift) & 255) * a) / 255) << shift;
     }
     out
+}
+
+/// Paints only inside `clip`, so that a small change costs a small repaint.
+pub struct Clipped<'a> {
+    pub canvas: &'a mut Canvas,
+    pub clip: Rect,
+}
+impl Painter for Clipped<'_> {
+    fn bounds(&self) -> Rect {
+        self.canvas.bounds()
+    }
+    fn fill(&mut self, rect: Rect, color: u32) {
+        self.canvas.fill(rect.intersect(self.clip), color);
+    }
+    fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
+        // Text past the clip's right edge stops being drawn; text above or below draws nothing.
+        let clip = clip.intersect(self.clip);
+        if clip.w != 0 && clip.h != 0 {
+            self.canvas.text(x, y, text, color, clip);
+        }
+    }
+    fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
+        self.canvas.blit_clipped(source, x, y, self.clip);
+    }
+    fn pixel(&mut self, x: i32, y: i32, color: u32) {
+        if self.clip.contains(x, y) {
+            self.canvas.pixel(x, y, color);
+        }
+    }
+    fn desktop(&mut self, color: u32) {
+        let clip = self.clip.intersect(self.canvas.bounds());
+        self.canvas.fill(clip, color);
+        if clip.w == 0 || clip.h == 0 {
+            return;
+        }
+        // The same stipple as a full paint: only the dots inside the clip.
+        let (right, bottom) = (clip.x + clip.w as i32, clip.y + clip.h as i32);
+        let mut y = (clip.y + 3) / 4 * 4;
+        while y < bottom {
+            let start = y % 8 / 4 * 2;
+            let mut x = start + (clip.x - start + 3).max(0) / 4 * 4;
+            while x < right {
+                self.canvas.pixel(x, y, STIPPLE);
+                x += 4;
+            }
+            y += 4;
+        }
+    }
 }
 
 impl Painter for Canvas {
