@@ -1289,7 +1289,10 @@ static int ext4_ext_insert_leaf(struct ext4_inode_ref *inode_ref,
 			if (unwritten)
 				ext4_ext_mark_unwritten(curp->extent);
 
-			err = ext4_ext_dirty(inode_ref, curp);
+			/* And the first extent of a leaf names the leaf above. */
+			err = ext4_ext_correct_indexes(inode_ref, path);
+			if (err == EOK)
+				err = ext4_ext_dirty(inode_ref, curp);
 			goto out;
 		}
 	}

@@ -135,11 +135,12 @@ def fsck(image):
     for args in (['-E', 'journal_only', '-y'], ['-fn']):
         r = subprocess.run([sbin / 'e2fsck', *args, str(image)], text=True, capture_output=True, env=env)
         out = r.stdout + r.stderr
-        if r.returncode != 0:
-            return f'e2fsck {args} exit {r.returncode}:\n{out}'
         for b in BAD:
             if b.lower() in out.lower():
                 return f'e2fsck {args} said {b}:\n{out}'
+        # lwext4 never collapses a tree after truncating: a hint, which -n can only decline. The only allowance.
+        if r.returncode != 0 and not (r.returncode == 4 and 'Optimize? no' in out):
+            return f'e2fsck {args} exit {r.returncode}:\n{out}'
     return None
 
 
@@ -267,6 +268,8 @@ class Worker:
         disk, qemu = self.boot(log)
         console = self.out / 'last-console.log'
         state = {'live': model.copy(), 'run': model.copy()}
+        recovered_copy = self.work / 'recovered.img'
+        recovered_copy.unlink(missing_ok=True)
         have = {}
         synced = threading.Event()
         problems = []
@@ -285,6 +288,9 @@ class Worker:
                 model.allowed[name] = {seeds.get(name, 0)}
             state['live'] = model.copy()
             state['run'] = model.copy()
+            # What fsd's own recovery left, as Linux sees it: the guest has just synced.
+            with disk.lock:
+                clone(self.image, recovered_copy)
 
         def reader():
             with open(console, 'w') as f:
@@ -336,6 +342,14 @@ class Worker:
             shutil.copy(console, self.out / f'fail-{len(self.failures)}-console.log')
             shutil.copy(base, self.out / f'fail-{len(self.failures)}-before-boot.img')
             return False
+        if recovered_copy.exists():
+            problem = fsck(recovered_copy)
+            if problem:
+                keep = self.report('after fsd recovered', [problem])
+                shutil.copy(base, str(keep) + '.before-boot')
+                shutil.copy(console, str(keep) + '.console')
+                return False
+            recovered_copy.unlink()
         # Linux's view of what the crash left, on a copy.
         copy = self.work / 'copy.img'
         clone(self.image, copy)
