@@ -278,5 +278,14 @@ mod tests {
         b[82] = 1;
         checksums(&mut b);
         assert!(Discovery::parse(&b).is_err(), "distinct ID must match die header");
+
+        let mut b = fixture(3, false);
+        b[76] = 2;
+        // A second, internally consistent empty die points inside the first
+        // die's segment list: those bytes happen to encode ID 0x2000/count 0.
+        b[82..84].copy_from_slice(&0x2000u16.to_le_bytes());
+        b[84..86].copy_from_slice(&156u16.to_le_bytes());
+        checksums(&mut b);
+        assert!(Discovery::parse(&b).unwrap_err().to_string().contains("overlapping dies"));
     }
 }

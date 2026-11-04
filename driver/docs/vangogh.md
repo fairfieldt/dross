@@ -67,3 +67,8 @@ They cover checksum, truncation, version/width and register bounds, plus D700
 probe regression and rejection of SI writes on Van Gogh. The x86-64 Linux musl
 build succeeds. No physical discovery fixture, BAR5 probe, Van Gogh ring test
 or GPU composition has passed yet.
+
+The previously captured Deck VFCT does pass the existing VBIOS parser: exact
+`0000:04:00.0`/`1002:163f` selection returns a 45,056-byte ATOM image, header
+`0x18c`, part `113-AMDAerithJ-005`. This is an offline check of the actual
+firmware table; the ROM remains in the private results archive.
