@@ -23,7 +23,7 @@ static int flush_device(void) {int e=fsd_flush();if(e)io_error=e;return e?e:io_e
 static int dev_open(struct ext4_blockdev *b) { (void)b; return 0; }
 static int dev_close(struct ext4_blockdev *b) { (void)b; return flush_device(); }
 static int q_on_read(void *buf,uint64_t at,uint32_t n);
-static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;int e=fsd_blocks(0,at,n,buf);if(e)io_error=e;return e?e:q_on_read(buf,at,n); }
+static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;int e=fsd_blocks(0,at,n,buf);if(e && !ext4_read_is_data)io_error=e;return e?e:q_on_read(buf,at,n); }
 static unsigned char physical[4096];
 static struct ext4_blockdev_iface iface;
 static struct ext4_blockdev device={.bdif=&iface};
@@ -403,7 +403,10 @@ int oscar_fd_info(int fd,struct oscar_info *info){ext4_file *f=file_of(fd);retur
 int oscar_fd_read(int fd,uint64_t off,void *data,size_t len,size_t *done){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_WRONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off>=i.size){*done=0;return 0;}e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fread(f,data,len,done);return e?e:io_error;}
 int oscar_fd_write(int fd,uint64_t off,const void *data,size_t len,size_t *done,uint64_t *end){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;if(io_error)return io_error;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off==UINT64_MAX)off=i.size;
     if(off>i.size)e=grow(f,off);
-    if(!e)e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fwrite(f,data,len,done);*end=off+*done;return e?e:io_error;}
+    if(!e)e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fwrite(f,data,len,done);*end=off+*done;
+    /* Some of it went in: a short count, and the next write meets whatever stopped this one. */
+    if(e && *done && !io_error)e=0;
+    return e?e:io_error;}
 static int shrink(ext4_file *f,uint64_t size){
     int e=ext4_ftruncate(f,size);if(e)return e;
     struct ext4_mountpoint *mp=f->mp;e=ext4_trans_start(mp);if(e)return e;

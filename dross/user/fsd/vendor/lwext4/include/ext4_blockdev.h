@@ -160,6 +160,8 @@ struct ext4_blockdev {
  * journal's tail moves past it. */
 enum { EXT4_WRITE_DATA, EXT4_WRITE_UNJOURNALED, EXT4_WRITE_JOURNAL, EXT4_WRITE_COMMIT, EXT4_WRITE_HOME, EXT4_WRITE_TAIL };
 extern int ext4_write_class;
+/* The next device reads are a file's bytes, not metadata. */
+extern bool ext4_read_is_data;
 /* Blocks stop belonging to anything. Until the journal forgets them, replay could write them again. */
 void ext4_port_blocks_freed(uint64_t lba, uint32_t count);
 

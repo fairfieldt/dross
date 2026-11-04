@@ -66,6 +66,7 @@ static void ext4_bdif_unlock(struct ext4_blockdev *bdev)
 }
 
 int ext4_write_class = EXT4_WRITE_DATA;
+bool ext4_read_is_data;
 
 static int ext4_bdif_bread(struct ext4_blockdev *bdev, void *buf,
 			   uint64_t blk_id, uint32_t blk_cnt)

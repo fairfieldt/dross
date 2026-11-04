@@ -155,8 +155,11 @@ with those operations in order. An error reported by a drain may therefore arriv
 a later call than the write it belongs to.
 
 The adapter refuses device writes independently when mounted read-only. It latches
-block I/O failures and detected metadata checksum failures, returns EIO for those
-failures and refuses subsequent writes. This also
+write and flush failures, failed reads of metadata and detected metadata checksum
+failures, returns EIO for those failures and refuses subsequent writes. A failed read of
+a file's own data is not latched, as on Linux: that read gets EIO, a program touching a
+mapped page there gets SIGBUS, and the rest of the disk goes on working. A full disk
+gets ENOSPC and works again once there is room. This also
 covers library paths that do not propagate every lower-level write failure.
 After an I/O failure, remount and recovery are required. An error may follow a
 partially completed write; recovery is not a promise of application-level atomicity.

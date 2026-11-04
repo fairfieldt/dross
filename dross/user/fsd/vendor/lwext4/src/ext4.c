@@ -1761,9 +1761,13 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt)
 				count++;
 			}
 			len = (size_t)count * block_size;
+			ext4_read_is_data = true;
 			r = ext4_blocks_get_direct(fs->bdev, u8_buf, fblock, count);
+			ext4_read_is_data = false;
 		} else {
+			ext4_read_is_data = true;
 			r = ext4_block_readbytes(fs->bdev, fblock * block_size + unalg, u8_buf, len);
+			ext4_read_is_data = false;
 		}
 		if (r != EOK)
 			goto Finish;
@@ -1867,7 +1871,9 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 			goto Finish;
 
 		off = fblk * block_size + unalg;
+		ext4_read_is_data = true;
 		r = ext4_block_writebytes(file->mp->fs.bdev, off, u8_buf, len);
+		ext4_read_is_data = false;
 		if (r != EOK)
 			goto Finish;
 
@@ -1894,8 +1900,10 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 			if (iblk_idx < ifile_blocks) {
 				r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx,
 								&fblk);
-				if (r != EOK)
+				if (r != EOK) {
+					ext4_block_cache_write_back(file->mp->fs.bdev, 0);
 					goto Finish;
+				}
 			} else {
 				rr = ext4_fs_append_inode_dblk(&ref, &fblk,
 							       &iblk_idx);
@@ -1963,7 +1971,9 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 		}
 
 		off = fblk * block_size;
+		ext4_read_is_data = true;
 		r = ext4_block_writebytes(file->mp->fs.bdev, off, u8_buf, size);
+		ext4_read_is_data = false;
 		if (r != EOK)
 			goto Finish;
 
@@ -1984,15 +1994,15 @@ out_fsize:
 		ext4_port_changed(&ref, true);
 
 Finish:
-	r = ext4_fs_put_inode_ref(&ref);
+	rr = ext4_fs_put_inode_ref(&ref);
 
-	if (r != EOK)
+	if (rr != EOK)
 		ext4_trans_abort(file->mp);
 	else
 		ext4_trans_stop(file->mp);
 
 	EXT4_MP_UNLOCK(file->mp);
-	return r;
+	return r != EOK ? r : rr;
 }
 
 int ext4_fseek(ext4_file *file, int64_t offset, uint32_t origin)
