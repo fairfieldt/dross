@@ -25,7 +25,8 @@ image = out / 'disk.img'
 image.unlink(missing_ok=True)
 subprocess.run([sbin / 'mkfs.ext4', '-q', '-b', '4096', '-O', '^orphan_file,^metadata_csum_seed', str(image), f'{args.image_mib}M'], check=True)
 conf = out / 'init.conf'
-conf.write_text(f'''channel disk
+conf.write_text(f'''check-timeout 3000000
+channel disk
 mount root /disk
 native usbd @disk=block
 native fsd @disk=block @root=service %writable=1
