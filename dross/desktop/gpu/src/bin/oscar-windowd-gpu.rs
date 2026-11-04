@@ -2,8 +2,7 @@
 //! A supplied scanout capability imports native staging memory and page-flips;
 //! otherwise completed graphics copy to the firmware framebuffer.
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
-use oscar_desktop_gpu::{Frame, Renderer};
-const TOTAL_PIXELS: usize = 4 * 1024 * 1024;
+use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS};
 fn main() {
     let b = Bootstrap::read(Handle(1)).expect("windowd bootstrap");
     let _ = sys::close(Handle(1));

@@ -16,7 +16,6 @@ pub struct WindowBackend {
     notify: Handle,
     bits: u64,
     next_source: u32,
-    width: u32,
 }
 
 /// Wakes a program's event loop from another thread.
@@ -53,7 +52,6 @@ impl WindowBackend {
             notify,
             bits: 0,
             next_source: FIRST_SOURCE,
-            width,
         })
     }
 
@@ -95,6 +93,9 @@ impl Backend for WindowBackend {
                     return Ok(Some(BackendEvent::Focus(focused)));
                 }
                 Ok(Some(WindowEvent::Close)) => return Ok(Some(BackendEvent::CloseRequested)),
+                Ok(Some(WindowEvent::Resized { width, height })) => {
+                    return Ok(Some(BackendEvent::Resize { width, height }));
+                }
                 Err(Error::ShouldWait | Error::TimedOut) => return Ok(None),
                 Err(Error::PeerClosed) => return Err(BackendError::Disconnected),
                 Err(_) => return Err(BackendError::Protocol),
@@ -107,11 +108,11 @@ impl Backend for WindowBackend {
     fn present(
         &mut self,
         pixels: &[u32],
-        _width: u32,
+        width: u32,
         damage: &[Rect],
     ) -> Result<(), BackendError> {
         self.window
-            .present_damage(pixels, self.width, damage)
+            .present_damage(pixels, width, damage)
             .map_err(disconnected)
     }
     fn wait(&mut self, deadline: u64) -> Result<(), BackendError> {
@@ -129,6 +130,11 @@ impl Backend for WindowBackend {
     }
     fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
         self.window.set_title(title).map_err(disconnected)
+    }
+    fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), BackendError> {
+        self.window
+            .set_resizable(min_width, min_height)
+            .map_err(disconnected)
     }
 }
 

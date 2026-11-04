@@ -56,6 +56,7 @@ fn main() {
         }
     };
     let mut app = Notepad::build(&mut ui);
+    let _ = ui.set_resizable(oscar_notepad::MIN_WIDTH, oscar_notepad::MIN_HEIGHT);
     if let Some(path) = std::env::args().nth(1) {
         match read(&path) {
             Ok(content) => app.opened(&mut ui, &path, &content),

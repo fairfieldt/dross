@@ -19,6 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const WIDTH: u32 = 800;
 pub const HEIGHT: u32 = 640;
+/// The smallest size the user can make the window.
+pub const MIN_WIDTH: u32 = 560;
+pub const MIN_HEIGHT: u32 = 360;
+const LEFT_MIN: u32 = 200;
 const QUIET: u32 = 0x5f5f5f;
 const MAX_INPUT: usize = 64 << 10;
 /// How much of one block of text is laid out.
@@ -159,6 +163,8 @@ impl App {
 
         let left = ui.add(main, Column::new().gap(6));
         ui.set_flex(left, 1);
+        // Enough for its buttons, however narrow the window.
+        ui.set_min_size(left, LEFT_MIN, 0);
         let nav = ui.add(left, Row::new().gap(4));
         let tasks_button = ui.add(nav, Button::new(m::tasks()));
         let inbox_button = ui.add(nav, Button::new(m::inbox_count(0)));

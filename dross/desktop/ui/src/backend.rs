@@ -19,6 +19,8 @@ pub enum BackendEvent {
     Woken,
     /// A channel added with the backend's own watch call is readable.
     Ready(u32),
+    /// The user chose this size for the window, in physical pixels. The next frame must cover it.
+    Resize { width: u32, height: u32 },
 }
 
 pub trait Backend {
@@ -33,6 +35,10 @@ pub trait Backend {
     /// Monotonic nanoseconds.
     fn now(&self) -> u64;
     fn set_title(&mut self, _title: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// Lets the user resize the window, down to this size in physical pixels.
+    fn set_resizable(&mut self, _min_width: u32, _min_height: u32) -> Result<(), BackendError> {
         Ok(())
     }
 }
@@ -51,6 +57,8 @@ pub struct Headless {
     in_flight: bool,
     /// Set when `wait` would have slept with nothing pending.
     pub idle: bool,
+    /// What `set_resizable` was last told.
+    pub resizable: Option<(u32, u32)>,
 }
 impl Headless {
     pub fn acknowledge(&mut self) {
@@ -92,5 +100,9 @@ impl Backend for Headless {
     }
     fn now(&self) -> u64 {
         self.clock
+    }
+    fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), BackendError> {
+        self.resizable = Some((min_width, min_height));
+        Ok(())
     }
 }

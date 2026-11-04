@@ -13,7 +13,7 @@ use std::{
     collections::BTreeMap,
     ffi::CString,
     io::{ErrorKind, Read, Write},
-    os::fd::FromRawFd,
+    os::fd::{AsRawFd, FromRawFd},
 };
 
 const WIDTH: u32 = 760;
@@ -98,8 +98,8 @@ fn main() {
     let b = Bootstrap::read(Handle(1)).expect("terminal bootstrap");
     let _ = sys::close(Handle(1));
     let window = b.handle("window").expect("window channel");
-    let width = b.value_u64("width").map_or(WIDTH, |v| v as u32);
-    let height = b.value_u64("height").map_or(HEIGHT, |v| v as u32);
+    let mut width = b.value_u64("width").map_or(WIDTH, |v| v as u32);
+    let mut height = b.value_u64("height").map_or(HEIGHT, |v| v as u32);
     let shell = String::from(b.value("shell").unwrap_or("/bin/sh"));
     let mut text = TextSystem::new(4 << 20);
     let _ = register_fonts(&mut text, &b);
@@ -135,6 +135,7 @@ fn main() {
         }
     };
     let mut tabs = Tabs::build(&mut ui);
+    let _ = ui.set_resizable(oscar_term::MIN_WIDTH, oscar_term::MIN_HEIGHT);
     let mut shells: BTreeMap<u32, Shell> = BTreeMap::new();
     let mut bytes = vec![0u8; 16 * 1024];
     let mut busy_until = 0;
@@ -167,6 +168,18 @@ fn main() {
                         }
                     }
                 }
+                Request::Resize(number, cols, rows) => {
+                    if let Some(process) = shells.get(&number) {
+                        let size = libc::winsize {
+                            ws_row: rows as u16,
+                            ws_col: cols as u16,
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        };
+                        // SAFETY: an open PTY and a valid winsize. The kernel tells the shell.
+                        unsafe { libc::ioctl(process.master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+                    }
+                }
                 Request::Write(number, input) => {
                     if let Some(process) = shells.get_mut(&number) {
                         let _ = process.master.write_all(&input);
@@ -195,6 +208,9 @@ fn main() {
                 return;
             }
         };
+        if let Event::Resized { width: w, height: h } = event {
+            (width, height) = (w, h);
+        }
         if event != Event::Timeout {
             busy_until = sys::clock() + BUSY_FOR;
             tabs.handle(&mut ui, event);

@@ -29,7 +29,7 @@ Japanese or Chinese input method. The design leaves room for each of these.
 | Controls | Button, scrollbar, row | The set below |
 | Keyboard | One US table in usbd; one `char` per key; no key releases in `Key` | Layouts, dead keys, composition, multi-scalar text |
 | Pointer | Left button only, no wheel | Buttons, wheel, cursor shapes |
-| Windows | Fixed size, 512 Ki pixels in total, no popups | Resize, popups, larger budget |
+| Windows | Resizable by the user if the program says so; 8 Mi pixels in total on the GPU server, 512 Ki on the CPU one; no popups | Popups, programs asking for a size |
 | Clipboard | None | UTF-8 text at minimum |
 | Locale | None | Locale preferences, catalogs, formatting |
 
@@ -483,7 +483,7 @@ independent of the transition.
 
 | Change | Needed by | Detail |
 |---|---|---|
-| Resize | `Split`, any real app | Server sends `Configure(size, generation)`; the client presents a surface of that generation. Matches "resize generations" in `API-DESIGN.md` |
+| Resize | `Split`, any real app | Done. `SetResizable` allows it. The user drags an edge; the server sends `Configure(generation, size)` with a new surface, and the window takes the size with `PresentConfigured(generation)`, the client's first frame of it. The server makes one offer at a time, so a slow client sees fewer sizes, never a partial frame |
 | Popups | `Menu`, `Select`, `Tooltip` | New window kind: no decoration, no size minimum, positioned against an anchor rectangle in the parent. Server flips and clamps it to the screen and replies with the placement. Dismissed on an outside press |
 | Keys | All text input, shortcuts | `Key { usage, logical, state: press/repeat/release, mods }`. Adds Super, Caps Lock, function keys and keypad |
 | Text | All text input | `Text { utf8 }` commits. One key can produce several scalars, or none |
@@ -493,7 +493,7 @@ independent of the transition.
 | Titles | All windows | See below |
 | Clipboard | Text controls | See below |
 | Scale, direction | Layout, mirroring | `Configure` carries `scale`; `Create` carries a direction flag |
-| Budgets | Large windows | Today's 512 Ki pixel total can't hold one maximized 1600×1200 window (1.92 Mi). Surfaces become `Memory` outside windowd's heap, ideally charged to the client's account |
+| Budgets | Large windows | The only limit on a window's pixels is its server's total: 8 Mi on the GPU server, which uploads every window with each frame, and 512 Ki on the CPU server, whose canvases share the native 16 MiB heap. Surfaces are `Memory` outside that heap; charging them to the client's account can follow |
 | Connections | Launching apps | A launcher holding the program images hands windowd new connections over a private channel (`launcher/`). A session capability through the service directory can follow |
 
 **Keyboard layouts** belong to a small data-driven layer between seat and windowd: per-layout

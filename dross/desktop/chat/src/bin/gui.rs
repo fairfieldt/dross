@@ -82,6 +82,7 @@ fn main() {
         }
     };
     let mut app = ChatWindow::build(&mut ui);
+    let _ = ui.set_resizable(oscar_chat_window::MIN_WIDTH, oscar_chat_window::MIN_HEIGHT);
 
     let (requests, work) = mpsc::channel::<Request>();
     let (news, arrivals) = mpsc::channel::<News>();

@@ -2,7 +2,7 @@ use crate::{
     Action, Cx, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics, Size, Widget,
 };
 use alloc::{string::String, vec::Vec};
-use oscar_text::{TextLayout, Truncate, clean};
+use oscar_text::{TextLayout, clean};
 
 const PAD_X: u32 = 8;
 const PAD_Y: u32 = 3;
@@ -33,9 +33,12 @@ struct Laid {
     height: u32,
 }
 
-/// Rows that can be chosen, usually inside a `Scroll`. Only rows in view are drawn.
+/// Rows that can be chosen, usually inside a `Scroll`. Only rows in view are drawn. Each line is
+/// shaped once and cut where it's drawn, so that a change of width costs no shaping.
 pub struct List {
     rows: Vec<Laid>,
+    ellipsis: Option<TextLayout>,
+    small_ellipsis: Option<TextLayout>,
     selected: Option<usize>,
     width: u32,
     height: u32,
@@ -43,7 +46,15 @@ pub struct List {
 }
 impl List {
     pub fn new() -> Self {
-        Self { rows: Vec::new(), selected: None, width: 0, height: 0, line: 18 }
+        Self {
+            rows: Vec::new(),
+            ellipsis: None,
+            small_ellipsis: None,
+            selected: None,
+            width: 0,
+            height: 0,
+            line: 18,
+        }
     }
     /// Replaces the rows, keeping what's already shaped for rows that didn't change. Call through
     /// `Ui::update`.
@@ -109,19 +120,16 @@ impl List {
             locale: Some(&language),
         };
         let small = oscar_text::Style { size: base.size.saturating_sub(cx.to_physical(2)).max(1), ..style };
-        let room = cx.to_physical(width.saturating_sub(PAD_X * 2));
-        let (mut y, rewrap) = (0, self.width != width);
+        let text = &mut cx.shared.text;
+        self.ellipsis.get_or_insert_with(|| text.layout("…", &style, None));
+        self.small_ellipsis.get_or_insert_with(|| text.layout("…", &small, None));
         self.width = width;
+        let mut y = 0;
         for laid in &mut self.rows {
-            if laid.title.is_none() || rewrap {
-                let title = clean::display(&laid.row.title);
-                laid.title = Some(cx.shared.text.layout_truncated(&title, &style, room, Truncate::End).0);
-                laid.detail = if laid.row.detail.is_empty() {
-                    None
-                } else {
-                    let detail = clean::display(&laid.row.detail);
-                    Some(cx.shared.text.layout_truncated(&detail, &small, room, Truncate::End).0)
-                };
+            if laid.title.is_none() {
+                laid.title = Some(cx.shared.text.layout(&clean::display(&laid.row.title), &style, None));
+                laid.detail = (!laid.row.detail.is_empty())
+                    .then(|| cx.shared.text.layout(&clean::display(&laid.row.detail), &small, None));
             }
             let title = laid.title.as_ref().map_or(0, |l| l.height());
             let detail = laid.detail.as_ref().map_or(0, |l| l.height());
@@ -130,6 +138,27 @@ impl List {
             y += laid.height;
         }
         self.height = y;
+    }
+}
+/// Draws one line of a row, cut with an ellipsis at the end its reading starts from if it's too long.
+fn draw_line(cx: &mut PaintCx, line: &TextLayout, ellipsis: &TextLayout, y: i32, room: u32, color: u32) {
+    let scale = cx.scale();
+    let left = PAD_X as i32;
+    let width = line.width().div_ceil(scale);
+    if width <= room {
+        cx.text(line, left, y, color);
+        return;
+    }
+    let cut = room.saturating_sub(ellipsis.width().div_ceil(scale));
+    let height = line.height().div_ceil(scale);
+    if line.is_rtl() {
+        let shown = left + room as i32 - cut as i32;
+        let x = left + room as i32 - width as i32;
+        cx.text_clipped(line, x, y, color, Rect::new(shown, y, cut, height));
+        cx.text(ellipsis, left, y, color);
+    } else {
+        cx.text_clipped(line, left, y, color, Rect::new(left, y, cut, height));
+        cx.text(ellipsis, left + cut as i32, y, color);
     }
 }
 impl Default for List {
@@ -143,10 +172,8 @@ impl Widget for List {
         self.lay_out(cx, width);
         Size { width, height: self.height.max(self.line) }
     }
-    fn arrange(&mut self, cx: &mut Cx, size: Size) {
-        if size.width != self.width {
-            self.lay_out(cx, size.width);
-        }
+    fn arrange(&mut self, _cx: &mut Cx, size: Size) {
+        self.width = size.width;
     }
     fn paint(&self, cx: &mut PaintCx) {
         let width = cx.width();
@@ -158,6 +185,10 @@ impl Widget for List {
             cx.theme().shadow,
         );
         let scale = cx.scale();
+        let room = width.saturating_sub(PAD_X * 2);
+        let (Some(ellipsis), Some(small_ellipsis)) = (&self.ellipsis, &self.small_ellipsis) else {
+            return;
+        };
         for (index, laid) in self.rows.iter().enumerate() {
             let y = laid.y as i32;
             if !cx.visible(Rect::new(0, y, width, laid.height)) {
@@ -174,11 +205,12 @@ impl Widget for List {
                     (false, true) => shadow,
                     _ => ink,
                 };
-                cx.text(title, PAD_X as i32, line, color);
+                draw_line(cx, title, ellipsis, line, room, color);
                 line += title.height().div_ceil(scale) as i32;
             }
             if let Some(detail) = &laid.detail {
-                cx.text(detail, PAD_X as i32, line, if lit { selected_ink } else { quiet });
+                let color = if lit { selected_ink } else { quiet };
+                draw_line(cx, detail, small_ellipsis, line, room, color);
             }
         }
         if cx.focused() {

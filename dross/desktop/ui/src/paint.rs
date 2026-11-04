@@ -163,6 +163,13 @@ impl PaintCx<'_> {
             ),
         });
     }
+    /// Like `text`, showing only what falls inside this logical rectangle.
+    pub fn text_clipped(&mut self, layout: &TextLayout, x: i32, y: i32, color: u32, rect: Rect) {
+        let outer = self.clip;
+        self.clip = outer.intersect(self.physical(rect));
+        self.text(layout, x, y, color);
+        self.clip = outer;
+    }
     /// Draws an editor's text with its corner at a logical position.
     pub fn editor(&mut self, editor: &Editor, x: i32, y: i32, color: u32) {
         let (px, py) = self.text_origin(x, y);

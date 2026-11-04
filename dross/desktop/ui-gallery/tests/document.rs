@@ -3,7 +3,7 @@
 use oscar_intl::Intl;
 use oscar_text::{Span, TextSystem};
 use oscar_ui::{
-    Action, Event, Headless, Id, Input, Key, Mods, Rect, Role, Ui, UiOptions,
+    Action, BackendEvent, Event, Headless, Id, Input, Key, Mods, Rect, Role, Ui, UiOptions,
     widgets::{Activated, Align, Block, BlockRow, Column, Document, Row, Scroll, Section},
 };
 use std::{fs, path::Path};
@@ -318,6 +318,39 @@ fn a_narrower_window_rewraps_and_holds_what_was_at_the_top() {
     assert_eq!(p.get().text_rect("marker20").unwrap().y, target);
     assert_eq!(p.offset() as i32, target);
     assert_eq!(p.get().text_rect("marker29").unwrap().y, tall);
+}
+
+#[test]
+fn resizing_the_window_rewraps_and_holds_what_was_at_the_top() {
+    let mut p = page();
+    let sections: Vec<Section> = (0..30).map(|i| section(&format!("s{i}"), vec![para(&format!("marker{i} {}", words(30)))])).collect();
+    p.set(sections);
+    let target = p.get().text_rect("marker20").unwrap().y;
+    p.ui.update(p.scroll, |s, cx| s.scroll_to(cx, target as u32));
+    assert_eq!(p.offset() as i32, target);
+    let resize = |p: &mut Page, width, height| {
+        p.ui.backend_mut().pending.push_back(BackendEvent::Resize { width, height });
+        let events = p.events();
+        assert!(events.contains(&Event::Resized { width, height }), "{events:?}");
+        p.ui.frame().unwrap();
+    };
+    resize(&mut p, W / 2, H);
+    let narrow = p.get().text_rect("marker20").unwrap().y;
+    assert!(narrow > target);
+    assert_eq!(p.offset() as i32, narrow, "marker20 stays at the top of the view");
+    assert_eq!(p.top_text(), -narrow);
+    // A taller or wider window draws the rest, and a selection still works where things now are.
+    resize(&mut p, W * 2, H * 2);
+    let wide = p.get().text_rect("marker20").unwrap().y;
+    assert!(wide < target);
+    assert_eq!(p.offset() as i32, wide);
+    let (a, b) = (p.point("marker20"), p.point("marker21"));
+    p.ui.backend_mut().clock += 1_000_000_000;
+    p.press(a);
+    p.drag(b);
+    p.release(b);
+    let selected = p.get().selected_text();
+    assert!(selected.contains("word29") && !selected.contains("marker19"), "{selected}");
 }
 
 #[test]

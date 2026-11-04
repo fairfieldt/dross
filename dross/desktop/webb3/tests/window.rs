@@ -1,8 +1,8 @@
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Action, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
 use oscar_webb3::{
-    App, HEIGHT, News, Request, WIDTH,
+    App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, News, Request, WIDTH,
     api::{InboxItem, Item, Machine, Page, Permission, Session},
 };
 use serde_json::{Value, json};
@@ -512,4 +512,25 @@ fn a_stale_stream_catches_up_once_at_a_time() {
     // A replaced history reloads.
     app.news(&mut ui, News::CaughtUp { session: "a".into(), page: Page { epoch: 2, head_seq: 1, has_more: false, items: vec![] }, count: 0 });
     assert_eq!(pump(&mut ui, &mut app), vec![Request::Open("a".into())]);
+}
+
+#[test]
+fn at_its_smallest_the_window_still_shows_its_buttons_and_list() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![agent("i1", 1, "Some words")], false));
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::Resize { width: MIN_WIDTH, height: MIN_HEIGHT });
+    pump(&mut ui, &mut app);
+    let new_task = ui.find(Role::Button, "New task").unwrap().rect;
+    let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.rect.w != 0).unwrap().rect;
+    // The list has a scroll bar beside it, as wide as the frame's remainder.
+    assert!(new_task.x + new_task.w as i32 <= list.x + list.w as i32 + 24, "{new_task:?} in {list:?}");
+    let send = ui.find(Role::Button, "Send").unwrap().rect;
+    let stop = ui.find(Role::Button, "Stop").unwrap().rect;
+    assert!(send.x > list.x + list.w as i32);
+    assert!(stop.x + stop.w as i32 <= MIN_WIDTH as i32);
+    assert!(stop.y + stop.h as i32 <= MIN_HEIGHT as i32);
+    // Nothing is lost from the transcript.
+    assert!(shows(&mut ui, "Some words"));
 }

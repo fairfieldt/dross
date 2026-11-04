@@ -1035,3 +1035,113 @@ fn a_list_chooses_rows_by_click_and_arrow_but_never_headings() {
     ui.update(list, |list, _| list.set_rows(vec![ListRow::new("Only", "")]));
     assert_eq!(ui.get(list).unwrap().selected(), None);
 }
+
+#[test]
+fn a_resize_lays_out_again_and_repaints_all_of_it() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let label = ui.add(root, Label::plain("Some text that takes up a fair amount of room across the window, more than a narrow one holds."));
+    let list = ui.add(root, List::new());
+    ui.set_flex(list, 1);
+    ui.frame().unwrap();
+    let wide = ui.find(Role::Menu, "").unwrap().rect;
+    let tall = ui.get(label).map(|_| ()).is_some();
+    assert!(tall);
+
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::Resize { width: 300, height: 400 });
+    let now = ui.backend().clock;
+    let mut resized = None;
+    loop {
+        match ui.wait(now).unwrap() {
+            Event::Resized { width, height } => resized = Some((width, height)),
+            Event::Timeout => break,
+            _ => {}
+        }
+    }
+    assert_eq!(resized, Some((300, 400)));
+    assert_eq!(ui.canvas().width(), 300);
+    // All of the new surface arrived, whatever was there before.
+    assert_eq!(ui.backend().pixels.len(), 300 * 400);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    let narrow = ui.find(Role::Menu, "").unwrap().rect;
+    assert_eq!(narrow.w, 300);
+    // The label wraps to more lines, which leaves the list less room than the width change alone.
+    assert!(narrow.y > wide.y, "{narrow:?} after {wide:?}");
+}
+
+#[test]
+fn a_resize_with_a_frame_in_flight_waits_and_then_repaints_everything() {
+    let mut ui = open("en");
+    let root = ui.root();
+    ui.add(root, Label::plain("Text"));
+    ui.frame().unwrap();
+    ui.backend_mut().hold_frames = true;
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::Resize { width: 500, height: 300 });
+    // One frame goes out to the old surface's acknowledgement.
+    let now = ui.backend().clock;
+    while !matches!(ui.wait(now).unwrap(), Event::Timeout) {}
+    let frames = ui.backend().frames;
+    ui.backend_mut().acknowledge();
+    ui.backend_mut().hold_frames = false;
+    while !matches!(ui.wait(now).unwrap(), Event::Timeout) {}
+    assert!(ui.backend().frames >= frames);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    assert_eq!(ui.backend().pixels.len(), 500 * 300);
+}
+
+#[test]
+fn a_program_says_how_small_its_window_can_go() {
+    let mut ui = open("en");
+    assert_eq!(ui.backend().resizable, None);
+    ui.set_resizable(200, 100).unwrap();
+    assert_eq!(ui.backend().resizable, Some((200, 100)));
+}
+
+#[test]
+fn a_long_list_row_is_cut_inside_the_list() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, oscar_ui::widgets::Row::new());
+    let list = ui.add(row, List::new());
+    ui.set_min_size(list, 100, 60);
+    ui.update(list, |list, _| {
+        list.set_rows(vec![ListRow::new("A title much longer than the room this row has", "")])
+    });
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    let width = ui.canvas().width() as usize;
+    let pixels = ui.canvas().pixels();
+    let inked = |x: i32, y: i32| pixels[y as usize * width + x as usize] != ui.theme().face;
+    let row_y = rect.y + 8;
+    // Text up to the ellipsis, and nothing beyond the list.
+    assert!((rect.x + 8..rect.x + rect.w as i32 - 8).any(|x| inked(x, row_y)));
+    let beyond = rect.x + rect.w as i32 + 1;
+    assert!((rect.y..rect.y + 20).all(|y| !inked(beyond, y)));
+}
+
+#[test]
+fn a_flexible_child_keeps_its_minimum_before_the_others_share() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, oscar_ui::widgets::Row::new());
+    ui.set_flex(row, 1);
+    let first = ui.add(row, Column::new());
+    let second = ui.add(row, Column::new());
+    ui.set_flex(first, 1);
+    ui.set_flex(second, 1);
+    ui.set_min_size(first, WIDTH - 100, 0);
+    ui.frame().unwrap();
+    let rects: Vec<_> = ui
+        .describe()
+        .into_iter()
+        .filter(|i| i.id == oscar_ui::AnyId::from(first) || i.id == oscar_ui::AnyId::from(second))
+        .map(|i| i.rect)
+        .collect();
+    assert_eq!(rects[0].w, WIDTH - 100);
+    // The other has what's left, after the row's gap.
+    assert!(rects[1].w < 100 && rects[1].w > 0, "{rects:?}");
+}

@@ -95,7 +95,10 @@ impl Flex {
                     continue;
                 }
                 let share = (left as u64 * flex as u64 / weights_left.max(1) as u64) as u32;
-                left -= share;
+                // A child's minimum comes first, out of what the later ones would have had.
+                let least = cx.child_min(*child);
+                let share = share.max(if self.axis == Axis::Horizontal { least.0 } else { least.1 });
+                left = left.saturating_sub(share);
                 weights_left -= flex;
                 sizes[at] = cx.measure_child(*child, propose(self.axis, Some(share), cross));
                 if self.axis == Axis::Horizontal {

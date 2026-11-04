@@ -13,4 +13,4 @@ pub mod window;
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
 pub use net::{Net, News, Request};
-pub use window::{App, HEIGHT, WIDTH};
+pub use window::{App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, WIDTH};

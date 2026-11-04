@@ -7,7 +7,10 @@ use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w};
 use std::{ffi::CStr, path::Path};
 
-const MAX_WORDS: usize = 3 * 1024 * 1024;
+/// The window server's budget. Every window is uploaded with each frame, so this sets the storage.
+pub const TOTAL_PIXELS: usize = 8 * 1024 * 1024;
+/// Window pixels, then the title bars' glyphs.
+const MAX_WORDS: usize = TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
 const WAIT_NS: u64 = 500_000_000;
 const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
@@ -33,8 +36,7 @@ impl Frame {
             width > 0
                 && height > 0
                 && width <= 4096
-                && height <= 4096
-                && width as u64 * height as u64 <= 2 * 1024 * 1024,
+                && height <= 4096,
             "invalid frame dimensions"
         );
         Ok(Self {
@@ -229,8 +231,7 @@ impl Renderer {
             width > 0
                 && height > 0
                 && width <= 4096
-                && height <= 4096
-                && width as u64 * height as u64 <= 2 * 1024 * 1024,
+                && height <= 4096,
             "invalid target dimensions"
         );
         // SAFETY: ash owns the dynamic library for the instance's whole lifetime.
