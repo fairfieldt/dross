@@ -15,6 +15,7 @@ mod serve;
 mod si;
 mod vangogh;
 mod dcn;
+mod dcn_status;
 #[cfg(target_os = "linux")]
 mod soc15;
 mod retirement;

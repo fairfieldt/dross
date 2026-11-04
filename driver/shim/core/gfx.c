@@ -92,6 +92,18 @@ int gpud_vangogh_read_register(struct amdgpu_device *adev, u32 reg, u32 *value)
 	return 0;
 }
 
+int gpud_vangogh_bios_scratch(struct amdgpu_device *adev, u32 *base, u32 values[2])
+{
+	u32 offset = adev->bios_scratch_reg_offset;
+	if (adev->asic_type != CHIP_VANGOGH || !base || !values) return -EINVAL;
+	if (!offset) return -ENOENT;
+	if (((u64)offset + 8) * 4 > adev->rmmio_size) return -EINVAL;
+	*base = offset;
+	values[0] = RREG32(offset + 6);
+	values[1] = RREG32(offset + 7);
+	return 0;
+}
+
 /* Linux 7.3 nv.c. Callers serialize the selector through srbm_mutex. */
 void nv_grbm_select(struct amdgpu_device *adev, u32 me, u32 pipe, u32 queue, u32 vmid)
 {

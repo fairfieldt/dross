@@ -254,3 +254,16 @@ Linux’s APU direct-load path; this does not enable GFXOFF or GPU suspend.
 |---|---|
 | `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu11_driver_if_vangogh.h` | d3974daf644ac34a09a79144e2d6a8c3b72f91f61887b283b5a5a74140c989c5 |
 | `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_5_pmfw.h` | a356c9a974cbacd66bd4799e83ffad3d6566097bf5c26d48bbcc95bf60f5f2ce |
+
+## DCN301 read-only readiness register definitions
+
+Unmodified Linux 7.3-rc7 commit 24a19b953e2a offset definitions. The register
+whitelist in `driver/gpud/src/dcn_status.rs` is verified against this file by
+host tests. No display hardware block, modeset or link training is imported
+by this diagnostic. Field/read semantics also follow the same commit’s
+`dcn_3_0_1_sh_mask.h`, `dmub_dcn20.c`, `dcn10_optc.c`,
+`dcn20_link_encoder.c` and `dcn301_panel_cntl.c`.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_0_1_offset.h` | 767140f3316706005ab2c00c0f6f48dcf8f4c17e97d1a78576a030fa9d007e0d |

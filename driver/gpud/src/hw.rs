@@ -57,6 +57,7 @@ unsafe extern "C" {
     fn gpud_vangogh_suspend(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_vangogh_resume(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_vangogh_gfx_status(adev: *mut AmdgpuDevice);
+    fn gpud_vangogh_bios_scratch(adev: *mut AmdgpuDevice, base: *mut u32, values: *mut u32) -> c_int;
     fn gpud_device_create(platform: *const GpudPlatform, info: *const GpudDeviceInfo) -> *mut AmdgpuDevice;
     fn gpud_device_init(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_device_ib_tests(adev: *mut AmdgpuDevice, timeout_ms: c_long) -> c_int;
@@ -478,7 +479,62 @@ impl Device {
     pub fn dump(&self) {
         // SAFETY: adev is valid; the dump only reads registers and ring memory.
         if self.down.load(Ordering::Acquire) { return; }
-        unsafe { if self.vangogh { gpud_vangogh_gfx_status(self.adev) } else { gpud_debug_dump(self.adev) } };
+        if self.vangogh {
+            if let Err(error) = self.display_snapshot("debug") {
+                log("warning", &format!("GPU dump unavailable: {error:#}"));
+                return;
+            }
+            unsafe { gpud_vangogh_gfx_status(self.adev) };
+        } else {
+            unsafe { gpud_debug_dump(self.adev) };
+        }
+    }
+
+    /// Read-only evidence for firmware-mode preservation. Caller holds the
+    /// request gate and has restored PCI D0/BAR decoding. Take preservation
+    /// baselines after acknowledged firmware scanout restore, before S3.
+    pub(crate) fn display_snapshot(&self, tag: &str) -> Result<()> {
+        if self.down.load(Ordering::Acquire) { bail!("GPU is shut down"); }
+        let ip = self.display_ip.as_ref().ok_or_else(|| anyhow::anyhow!("no DCN display IP"))?;
+        self.display_pci_ready(tag)?;
+        self.capture_display_snapshot(tag, ip)
+    }
+
+    fn display_pci_ready(&self, tag: &str) -> Result<()> {
+        let pci = &*self._ctx.pci;
+        let identity = pci.config_u32(0)?;
+        let command = pci.config_u16(4)?;
+        let bar5 = pci.config_u32(0x24)?;
+        log("info", &format!("DCN snapshot {tag}: PCI identity={identity:#010x} command={command:#06x} BAR5={bar5:#010x}"));
+        anyhow::ensure!(identity == 0x163f1002 && command & 2 != 0,
+            "GPU PCI identity/memory decoding is unavailable");
+        if let Some(pm) = gpud_platform::pci::capabilities(pci)?.find(gpud_platform::pci::CAP_ID_PM) {
+            let pmcsr = pci.config_u16(pm + 4)?;
+            log("info", &format!("DCN snapshot {tag}: PCI PMCSR={pmcsr:#06x}"));
+            anyhow::ensure!(pmcsr & 3 == 0, "GPU PCI power state is not D0");
+        }
+        Ok(())
+    }
+
+    fn capture_display_snapshot(&self, tag: &str, ip: &gpud_platform::discovery::Ip) -> Result<()> {
+        let snapshot = crate::dcn_status::capture(&self._mmio, ip)?;
+        let mut base = 0;
+        let mut scratch = [0; 2];
+        // SAFETY: the device and outputs are valid; this getter reads only
+        // the bounds-checked ATOM firmware scratch register addresses.
+        let r = unsafe { gpud_vangogh_bios_scratch(self.adev, &mut base, scratch.as_mut_ptr()) };
+        if r == 0 {
+            let initialized = if scratch[1] == u32::MAX { "unknown" }
+                else if scratch[1] & 0x200 != 0 { "1" } else { "0" };
+            log("info", &format!("DCN snapshot {tag}: ATOM base_dword={base:#x} scratch6={:#010x} scratch7={:#010x} asic_init_complete={initialized}",
+                scratch[0], scratch[1]));
+        } else {
+            log("warning", &format!("DCN snapshot {tag}: ATOM scratch unavailable ({r})"));
+        }
+        for line in snapshot.lines() {
+            log("info", &format!("DCN snapshot {tag}: {line}"));
+        }
+        Ok(())
     }
 
     /// Stops the engines and interrupts (gating off, then hw_fini of every block), once. The GPU is left as

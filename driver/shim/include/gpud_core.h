@@ -84,6 +84,9 @@ void gpud_vangogh_close(struct amdgpu_device *);
  * that backing; do not close/reallocate a failed device. */
 int gpud_vangogh_suspend(struct amdgpu_device *);
 int gpud_vangogh_resume(struct amdgpu_device *);
+/* Read-only ATOM scratch6/7 at the firmware-reported, range-checked base.
+ * Caller holds the request gate and has restored PCI D0/BAR decoding. */
+int gpud_vangogh_bios_scratch(struct amdgpu_device *, uint32_t *base, uint32_t values[2]);
 
 struct amdgpu_device *gpud_device_create(const struct gpud_platform *platform, const struct gpud_device_info *info);
 /* Runs every supported IP block's early, software, hardware and late init in amdgpu's order. 0 or -errno. */
