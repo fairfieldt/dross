@@ -301,3 +301,19 @@ closed with result 0 and returned to SteamOS. Its exact image, source and camera
 frames are in `results/deck-20261103/boot39` (console frame 65). Boot 38 used
 the same image but its camera window missed the native boot, so acceptance is
 based on the repeated cold power-cycle capture.
+
+## RADV offscreen rendering
+
+Boot 42 passed `oscar-vkcheck --bus 4` through `gpud serve`, the musl DRM
+preload and Alpine 3.24 Mesa 26.1.6-r0 / Vulkan loader 1.4.347-r0. Actual
+graphics submissions produced exact solid, clipped texture and desktop-pattern
+pixels; overlapping-window, focus, drag, text and disconnect scenes matched
+the software renderer within its one-code-value glyph blend tolerance. The
+client exited 0 and its VM was retired. This is rendering correctness, not
+physical desktop presentation or a throughput measurement.
+
+The first image could query DRM but its loader could not open RADV: the RAM
+filesystem had silently rejected RADV and LLVM above its writable-file quota.
+Archive-backed file contents resolve that without increasing writable limits.
+Boot 41's loader diagnostics, boot 42's exact image/source, package hashes and
+camera frames 34–36 are in `results/deck-20261103/`.

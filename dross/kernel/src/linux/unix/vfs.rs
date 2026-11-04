@@ -2,6 +2,7 @@
 //! so unlink/rename never invalidate an open fd. Symlinks resolve component by component.
 use super::*;
 use alloc::collections::BTreeMap;
+use alloc::borrow::Cow;
 
 pub const REG: u32 = 0o100000;
 pub const DIR: u32 = 0o040000;
@@ -25,7 +26,7 @@ pub struct Attr {
 pub struct Node {
     pub attr: Mutex<Attr>,
     /// A file's contents, a symlink's target.
-    pub data: Mutex<Vec<u8>>,
+    pub data: Mutex<Cow<'static, [u8]>>,
     pub ino: u64,
     links: AtomicU64,
     /// A node served by a userspace filesystem (`mount.rs`).
@@ -115,7 +116,7 @@ impl Node {
         let remote=self.remote.as_ref().map(|r|Remote{mount:r.mount.clone(),path:Mutex::new(r.path.lock().clone()),size:AtomicU64::new(r.size.load(Ordering::Acquire)),inode:AtomicU64::new(r.inode.load(Ordering::Acquire)),links:AtomicU64::new(r.links.load(Ordering::Acquire)),listed:false.into(),content:Mutex::new(Weak::new())});
         // Writable regular files keep no bytes in Node.data; this detached view
         // prevents an old open target's metadata from changing its replacement.
-        Arc::new(Self{attr:Mutex::new(*self.attr.lock()),data:Mutex::new(Vec::new()),ino:self.ino,links:AtomicU64::new(self.links()),remote})
+        Arc::new(Self{attr:Mutex::new(*self.attr.lock()),data:Mutex::new(Cow::Owned(Vec::new())),ino:self.ino,links:AtomicU64::new(self.links()),remote})
     }
     pub fn mount_root(&self)->bool{self.remote.as_ref().is_some_and(|r|*r.path.lock()=="/")}
     pub fn device(&self)->u64{self.remote.as_ref().map_or(1,|r|r.mount.device)}
@@ -251,7 +252,51 @@ fn new_node(tree: &mut Tree, attr: Attr, data: Vec<u8>, remote: Option<Remote>) 
     BYTES.fetch_add(data.len(), Ordering::Relaxed);
     let ino = tree.next;
     tree.next += 1;
-    Arc::new(Node { attr: Mutex::new(attr), data: Mutex::new(data), ino, links: AtomicU64::new(if attr.mode & 0o170000 == DIR { 2 } else { 1 }), remote })
+    Arc::new(Node { attr: Mutex::new(attr), data: Mutex::new(Cow::Owned(data)), ino, links: AtomicU64::new(if attr.mode & 0o170000 == DIR { 2 } else { 1 }), remote })
+}
+/// The boot module already retains these bytes. Borrow them instead of charging
+/// a second copy to the writable RAM filesystem's much smaller quota. A later
+/// write must first copy the file within the normal per-file and total limits.
+fn import_boot_file(path: &str, mode: u32, bytes: &'static [u8]) {
+    import(path, mode, &[]);
+    let tree = TREE.lock();
+    if let Some(node) = tree.nodes.get(&normalize(path)) {
+        *node.data.lock() = Cow::Borrowed(bytes);
+    }
+}
+#[cfg(feature = "audit-test")]
+pub fn audit_boot_files() {
+    static LARGE: [u8; MAX_FILE + 1] = [0x6d; MAX_FILE + 1];
+    let before = BYTES.load(Ordering::Relaxed);
+    let path = "/tmp/archive-audit";
+    import_boot_file(path, REG | 0o644, &LARGE);
+    let node = TREE.lock().nodes.get(path).unwrap().clone();
+    assert_eq!(node.len(), LARGE.len() as u64);
+    assert_eq!(node.read_at(MAX_FILE as u64, 16).unwrap(), [0x6d]);
+    assert!(matches!(&*node.data.lock(), Cow::Borrowed(_)));
+    assert_eq!(BYTES.load(Ordering::Relaxed), before);
+    assert_eq!(write(&node, 0, b"x", false), Err(28));
+    assert_eq!(resize(&node, MAX_FILE + 1), Err(28));
+    assert_eq!(BYTES.load(Ordering::Relaxed), before);
+    resize(&node, 4).unwrap();
+    assert_eq!(BYTES.load(Ordering::Relaxed), before + 4);
+    write(&node, 1, b"ab", false).unwrap();
+    assert_eq!(node.read_at(0, 8).unwrap(), b"mabm");
+    assert_eq!(&LARGE[..4], b"mmmm");
+    let retained = TREE.lock().nodes.remove(path).unwrap();
+    drop(node);
+    assert_eq!(retained.read_at(0, 4).unwrap(), b"mabm");
+    drop(retained);
+    assert_eq!(BYTES.load(Ordering::Relaxed), before);
+    // A small archive file can become writable without first truncating it.
+    import_boot_file(path, REG | 0o644, b"boot");
+    let node = TREE.lock().nodes.remove(path).unwrap();
+    write(&node, 4, b"!", false).unwrap();
+    assert_eq!(node.read_at(0, 8).unwrap(), b"boot!");
+    assert_eq!(BYTES.load(Ordering::Relaxed), before + 5);
+    drop(node);
+    assert_eq!(BYTES.load(Ordering::Relaxed), before);
+    crate::println!("vfs: archive backing and writable quota tests passed");
 }
 /// Puts the filesystem `mount` serves at `path` (an empty directory, made if missing).
 pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
@@ -374,7 +419,7 @@ pub fn archive(bytes: &'static [u8]) {
             break;
         }
         match header[156] {
-            0 | b'0' => import(&path, REG | mode, &bytes[start..start + size]),
+            0 | b'0' => import_boot_file(&path, REG | mode, &bytes[start..start + size]),
             b'5' => import(&path, DIR | mode, &[]),
             b'2' => import(&path, LINK | 0o777, field(&header[157..257]).as_bytes()),
             b'1' => {
@@ -557,23 +602,31 @@ pub fn resize(node: &Node, size: usize) -> Result<(), Errno> {
     }
     let _tree = TREE.lock();
     let mut data = node.data.lock();
+    let charged = match &*data { Cow::Owned(v) => v.len(), Cow::Borrowed(_) => 0 };
     let total = BYTES
         .load(Ordering::Relaxed)
-        .saturating_sub(data.len())
+        .saturating_sub(charged)
         .checked_add(size)
         .ok_or(28)?;
     if total > MAX_TOTAL {
         return Err(28);
     }
     let old = data.len();
+    if matches!(&*data, Cow::Borrowed(_)) {
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(size).map_err(|_| ENOMEM)?;
+        owned.extend_from_slice(&data[..old.min(size)]);
+        *data = Cow::Owned(owned);
+    }
+    let data = data.to_mut();
     let extra = size.saturating_sub(old);
     data.try_reserve_exact(extra).map_err(|_| ENOMEM)?;
     data.resize(size, 0);
     data.shrink_to_fit();
-    if size >= old {
-        BYTES.fetch_add(size - old, Ordering::Relaxed);
+    if size >= charged {
+        BYTES.fetch_add(size - charged, Ordering::Relaxed);
     } else {
-        BYTES.fetch_sub(old - size, Ordering::Relaxed);
+        BYTES.fetch_sub(charged - size, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -589,9 +642,18 @@ pub fn write(node: &Node, offset: usize, bytes: &[u8], append: bool) -> Result<(
     let mut data = node.data.lock();
     let offset = if append { data.len() } else { offset };
     let end = offset.checked_add(bytes.len()).ok_or(28)?;
-    if end > MAX_FILE {
+    if end.max(data.len()) > MAX_FILE {
         return Err(28);
     }
+    if matches!(&*data, Cow::Borrowed(_)) {
+        if BYTES.load(Ordering::Relaxed) + end.max(data.len()) > MAX_TOTAL { return Err(28); }
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(end.max(data.len())).map_err(|_| ENOMEM)?;
+        owned.extend_from_slice(&data);
+        BYTES.fetch_add(owned.len(), Ordering::Relaxed);
+        *data = Cow::Owned(owned);
+    }
+    let data = data.to_mut();
     if end > data.len() {
         let total = BYTES.load(Ordering::Relaxed) + end - data.len();
         if total > MAX_TOTAL {
@@ -708,7 +770,7 @@ pub fn link(p:&Process,old:&str,new:&str,follow:bool)->R{
         (Some(src),Some(dst))if Arc::ptr_eq(&src.mount,&dst.mount)=>{
             let old=src.path.lock().clone();let next=alloc::format!("{}/{}",dst.path.lock().trim_end_matches('/'),new.rsplit('/').next().ok_or(EINVAL)?);src.mount.link(&old,&next)?;
             let remote=Remote{mount:src.mount.clone(),path:Mutex::new(next),size:AtomicU64::new(source.len()),inode:AtomicU64::new(source.inode()),links:AtomicU64::new(source.links()+1),listed:false.into(),content:Mutex::new(Weak::new())};
-            let attr=*source.attr.lock();let mut tree=TREE.lock();let node=new_node(&mut tree,attr,source.data.lock().clone(),Some(remote));tree.nodes.insert(new,node);drop(tree);source.refresh()?;
+            let attr=*source.attr.lock();let mut tree=TREE.lock();let node=new_node(&mut tree,attr,source.data.lock().to_vec(),Some(remote));tree.nodes.insert(new,node);drop(tree);source.refresh()?;
         }
         (None,None)=>{source.links.fetch_add(1,Ordering::AcqRel);TREE.lock().nodes.insert(new,source);}
         _=>return Err(18),
@@ -740,7 +802,9 @@ pub fn remove_device(path: &str) {
 
 impl Drop for Node {
     fn drop(&mut self) {
-        BYTES.fetch_sub(self.data.get_mut().len(), Ordering::Relaxed);
+        if let Cow::Owned(data) = self.data.get_mut() {
+            BYTES.fetch_sub(data.len(), Ordering::Relaxed);
+        }
     }
 }
 

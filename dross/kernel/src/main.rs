@@ -73,6 +73,8 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     { heap::audit_test(); mem::audit_test(); account::audit_test(); sched::audit_test(); linux::audit_futex(); linux::audit_socket_cycles(); events::audit_lifetimes(); }
     #[cfg(all(feature = "audit-test", feature = "unix"))]
     linux::unix::vfs::audit_content_cache();
+    #[cfg(all(feature = "audit-test", feature = "unix"))]
+    linux::unix::vfs::audit_boot_files();
     #[cfg(feature = "audit-test")]
     object::audit_test();
     iommu::init(&acpi);
