@@ -7,6 +7,9 @@ use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w};
 use std::{ffi::CStr, path::Path};
 
+#[doc(hidden)]
+pub mod power_protocol;
+
 /// The window server's budget. Every window is uploaded with each frame, so this sets the storage.
 pub const TOTAL_PIXELS: usize = 8 * 1024 * 1024;
 /// Window pixels, then the title bars' glyphs.
@@ -217,6 +220,7 @@ pub struct Renderer {
     width: u32,
     height: u32,
     poisoned: bool,
+    in_flight: bool,
     pub device_name: String,
     pub imported_alignment: u64,
     physical_device: vk::PhysicalDevice,
@@ -376,6 +380,7 @@ impl Renderer {
             width,
             height,
             poisoned: false,
+            in_flight: false,
             device_name: name,
             imported_alignment: 0,
             physical_device: pdev,
@@ -809,6 +814,19 @@ impl Renderer {
         };
         Ok(())
     }
+    /// Complete this renderer's only possible submission before releasing any
+    /// imported output or Vulkan objects. A timeout retains all backing.
+    pub fn drain(&mut self) -> Result<()> {
+        ensure!(!self.poisoned, "renderer completion is uncertain");
+        if self.in_flight {
+            if let Err(error) = unsafe { self.device.wait_for_fences(&[self.fence], true, WAIT_NS) } {
+                self.poisoned = true;
+                bail!("graphics fence failed within {} ms: {error:?}", WAIT_NS / 1_000_000);
+            }
+            self.in_flight = false;
+        }
+        Ok(())
+    }
     pub fn render(&mut self, frame: &Frame) -> Result<&[u32]> {
         ensure!(!self.poisoned, "renderer lost; restart required");
         frame.check()?;
@@ -959,13 +977,8 @@ impl Renderer {
                 self.poisoned = true;
                 return Err(e.into());
             }
-            if let Err(e) = d.wait_for_fences(&[self.fence], true, WAIT_NS) {
-                self.poisoned = true;
-                return Err(anyhow::anyhow!(
-                    "graphics fence failed within {} ms: {e:?}",
-                    WAIT_NS / 1_000_000
-                ));
-            }
+            self.in_flight = true;
+            self.drain()?;
             Ok(std::slice::from_raw_parts(
                 self.readback.mapped.cast(),
                 self.output_pitch as usize * output_height as usize,

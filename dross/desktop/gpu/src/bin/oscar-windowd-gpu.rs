@@ -3,6 +3,8 @@
 //! otherwise completed graphics copy to the firmware framebuffer.
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS};
+#[path = "../power.rs"]
+mod power;
 fn main() {
     let b = Bootstrap::read(Handle(1)).expect("windowd bootstrap");
     let _ = sys::close(Handle(1));
@@ -18,6 +20,9 @@ fn main() {
     let clockwise = match b.value("rotation") { None => false, Some("90") => true, _ => panic!("unsupported output rotation") };
     assert!(!clockwise || b.handle("scanout").is_some(), "rotated output requires scanout");
     let (logical_width, logical_height) = if clockwise { (height, width) } else { (width, height) };
+    if b.handle("power").is_some() {
+        std::process::exit(power::run(b, width, height, bus, clockwise));
+    }
     let renderer = if clockwise { Renderer::new_rotated(logical_width, logical_height, bus, None) }
         else { Renderer::new(width, height, bus, None) };
     let mut renderer = match renderer {

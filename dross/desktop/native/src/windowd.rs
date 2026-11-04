@@ -250,9 +250,11 @@ pub fn run(
 pub fn run_with(
     b: Bootstrap,
     total_pixels: usize,
-    render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
+    mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
 ) -> i32 {
-    run_common(b, total_pixels, None, render)
+    run_common(b, total_pixels, None, move |server, display| {
+        if server.is_dirty() { render(server, display) } else { Ok(()) }
+    })
 }
 /// A compositor may use logical window coordinates independent of a rotated
 /// panel. The original physical framebuffer mapping retains its own bounds.
@@ -260,9 +262,22 @@ pub fn run_with_dimensions(
     b: Bootstrap,
     total_pixels: usize,
     logical: (u32, u32),
-    render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
+    mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
 ) -> i32 {
-    run_common(b, total_pixels, Some(logical), render)
+    run_common(b, total_pixels, Some(logical), move |server, display| {
+        if server.is_dirty() { render(server, display) } else { Ok(()) }
+    })
+}
+/// Private compositor lifecycle adapter. The step runs once per event-loop
+/// iteration, including when no client damage exists. It owns rendering policy
+/// while this loop retains the same Server, client surfaces and connections.
+pub fn run_with_dimensions_step(
+    b: Bootstrap,
+    total_pixels: usize,
+    logical: (u32, u32),
+    step: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
+) -> i32 {
+    run_common(b, total_pixels, Some(logical), step)
 }
 fn run_common(
     b: Bootstrap,
@@ -576,7 +591,7 @@ fn run_common(
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
-        if server.is_dirty() && render(&mut server, &mut display).is_err() {
+        if render(&mut server, &mut display).is_err() {
             return 1;
         }
         // A deadline also retries backpressure: channel bindings signal readable,
