@@ -15,10 +15,13 @@ use std::ffi::{CString, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::{
-    Arc, Mutex, RwLock, TryLockError,
+    Arc, Mutex, RwLock, RwLockWriteGuard,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+
+#[path = "power_gate.rs"]
+mod power_gate;
 
 #[repr(C)]
 struct GpudVm {
@@ -92,6 +95,7 @@ pub(crate) struct Shared {
     pub(crate) accepting: RwLock<bool>,
     pub(crate) submitted: Mutex<LastUse>,
     pub(crate) display_live: AtomicBool,
+    power_state: power_gate::State,
 }
 
 // SAFETY: the C core locks its own state (submission, VM tables, VRAM allocator); the raw pointer is the device.
@@ -103,46 +107,69 @@ impl Shared {
         self.device.adev()
     }
 
-    /// Acceptance cycle of retained GPU hardware. This does not enter S3 or
-    /// power off DCN. Public requests and cleanup remain blocked throughout.
-    pub(crate) fn power_cycle(&self) -> std::result::Result<(), i32> {
-        if !self.device.supports_suspend() { return Err(libc::EOPNOTSUPP); }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let access = loop {
-            match self.accepting.try_write() {
-                Ok(guard) => break guard,
-                Err(TryLockError::Poisoned(_)) => return Err(libc::EIO),
-                Err(TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline { return Err(libc::EBUSY); }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-        };
+    pub(crate) fn exclusive_access(&self) -> std::result::Result<RwLockWriteGuard<'_,bool>,i32> {
+        let access=self.power_state.acquire(&self.accepting,Instant::now()+Duration::from_secs(2)).map_err(power_errno)?;
         if !*access { return Err(libc::ESHUTDOWN); }
+        Ok(access)
+    }
+    pub(crate) fn power_admission(&self) -> std::result::Result<(),i32> {
+        self.power_state.require_running().map_err(power_errno)
+    }
+    fn suspend_named(&self, label: &'static str) -> std::result::Result<RetainedGpu<'_>,i32> {
+        if !self.device.supports_suspend() { return Err(libc::EOPNOTSUPP); }
+        let access=self.exclusive_access()?;
         if self.display_live.load(Ordering::Acquire) { return Err(libc::EBUSY); }
         let deadline = Instant::now() + Duration::from_millis(500);
         while !self.submitted.lock().unwrap().complete(|ring| unsafe { gpud_fence_read(self.adev(), ring) }) {
             if Instant::now() >= deadline { return Err(libc::EBUSY); }
             std::thread::sleep(Duration::from_millis(1));
         }
-        crate::hw::log("info", "GPU cycle: suspending retained device");
-        let result = self.device.suspend().and_then(|()| {
-            std::thread::sleep(Duration::from_millis(100));
-            self.device.resume()
-        });
-        if let Err(errno) = result {
+        let held=self.power_state.hold(access).map_err(power_errno)?;
+        crate::hw::log("info", &format!("{label}: suspending retained device"));
+        if let Err(errno)=self.device.suspend() {
             crate::hw::log("error", &format!(
-                "GPU cycle failed ({errno}); requests blocked and backing retained until reset"));
-            // A timeout is not cancellation. Never let client cleanup unmap
-            // memory reachable by partially stopped/resumed hardware.
-            std::mem::forget(access);
+                "{label} suspend failed ({errno}); requests blocked and backing retained until reset"));
+            drop(held); // quarantines rather than unlocking cleanup
             return Err(errno);
         }
-        crate::hw::log("info", "GPU cycle: resumed; client BOs and VMs retained");
-        drop(access);
+        crate::hw::log("info", &format!("{label}: suspended; client BOs and VMs retained"));
+        Ok(RetainedGpu {shared:self,held,label})
+    }
+    pub(crate) fn suspend_retained(&self) -> std::result::Result<RetainedGpu<'_>,i32> {
+        self.suspend_named("GPU PM")
+    }
+    /// Acceptance cycle of retained GPU hardware. This does not enter S3 or
+    /// power off DCN. Public requests and cleanup remain blocked throughout.
+    pub(crate) fn power_cycle(&self) -> std::result::Result<(), i32> {
+        let paused=self.suspend_named("GPU cycle")?;
+        std::thread::sleep(Duration::from_millis(100));
+        paused.resume()?.release();
         Ok(())
     }
 }
+
+fn power_errno(error:power_gate::Fault)->i32 {
+    match error {power_gate::Fault::Busy=>libc::EBUSY,_=>libc::EIO}
+}
+/// This token is intentionally !Send through RwLockWriteGuard. The supervisor
+/// keeps it on its own thread until resume; Drop permanently quarantines it.
+pub(crate) struct RetainedGpu<'a> {
+    shared:&'a Shared,
+    held:power_gate::Held<'a,bool>,
+    label:&'static str,
+}
+pub(crate) struct ResumedGpu<'a> {held:power_gate::Held<'a,bool>}
+impl<'a> RetainedGpu<'a> {
+    pub(crate) fn resume(self)->std::result::Result<ResumedGpu<'a>,i32> {
+        if let Err(errno)=self.shared.device.resume() {
+            crate::hw::log("error",&format!("{} resume failed ({errno}); requests blocked and backing retained until reset",self.label));
+            return Err(errno);
+        }
+        crate::hw::log("info",&format!("{}: resumed; client BOs and VMs retained",self.label));
+        Ok(ResumedGpu {held:self.held})
+    }
+}
+impl ResumedGpu<'_> {pub(crate) fn release(self) {self.held.release();}}
 
 enum Placement {
     Vram { offset: u64 },
@@ -210,6 +237,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         accepting: RwLock::new(true),
         submitted: Mutex::new(LastUse::default()),
         display_live: AtomicBool::new(false),
+        power_state: power_gate::State::new(),
     });
     crate::display::start(shared.clone());
     let s = shared.clone();

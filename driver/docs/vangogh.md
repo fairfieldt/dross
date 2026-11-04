@@ -465,3 +465,14 @@ BOs/VM and produced exact pixels before and after. A fresh lease started at
 These cycles do not enter S3, change PCI power state, park CPUs or restore a
 DCN power loss. Those platform/display operations require separate
 implementation and physical suspend/resume proof.
+
+Sustained load exposed a remaining retained-cycle power-management limitation
+in boots 61/65: the same fixture rendered about 9,200 frames before the cycle
+with GFX near 1,600 MHz, then about 1,340 frames with GFX fixed at 200 MHz afterward.
+Exact pixels and client/VM retention still passed. Firmware acknowledged AUTO
+bounds, but that does not prove dynamic clock recovery. RLC reset (boot 63),
+default-workload notification (boot 65) and GFXOFF initialization/disallow
+(boot 66) candidates did not recover the behavior and were removed. Evidence
+is archived in `results/deck-20261104/boot61`, `boot63`, `boot65` and `boot66`.
+The current C lifecycle remains the accepted rendering baseline; post-cycle
+DPM and actual platform S3 resume remain unfinished.
