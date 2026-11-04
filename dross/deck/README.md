@@ -11,6 +11,10 @@ platform port; a successful EFI loader is not a working GPU or network driver.
 
 Test unit: Jupiter LCD, BIOS F7A0131, AMD Van Gogh `1002:163f`, eight logical CPUs.
 The Anker A8380 dock contains an RTL8153 (`0bda:8153`) and VIA USB hubs.
+The recovered SteamOS CPU inventory confirms no x2APIC or TSC-deadline support.
+The kernel now selects MMIO xAPIC and its calibrated one-shot timer on this CPU.
+Eight-CPU AMD QEMU checks with `-x2apic` passed startup, timers, IPIs, DMA and
+nested-hub input; the Intel x2APIC regression also passed.
 The removable SanDisk Cruzer has serial `4C530000270104204405` and FAT UUID
 `1E41-5AEB` (`DROSSBOOT`). Resolve by identity, never by a remembered `/dev/sdX`:
 enumeration order changes across boots. SteamOS is on the Kingston NVMe disk.
@@ -121,6 +125,9 @@ Linux `drivers/net/usb/r8153_ecm.c` supports the RTL8153 in this mode, with vend
 access only needed for optional PHY management. The Anker's actual ECM
 configuration still needs inspection and acceptance; no vendor-mode register or
 firmware port is claimed.
+The recovered dock descriptors confirm configuration 2 is ECM: control interface
+0, data interface 1 alternate 1, interrupt IN 3, bulk IN 1 / OUT 2 at 1024 bytes.
+Actual link/packet acceptance is still pending.
 
 `python3 deck/test-ecm.py` builds an isolated test image and runs QEMU's USB
 Ethernet device behind a hub through AMD-Vi. Acceptance passed: Info first,

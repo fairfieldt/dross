@@ -61,6 +61,7 @@ pub struct Features {
     pub family: u32,
     pub model: u32,
     pub x2apic: bool,
+    pub apic: bool,
     pub tsc_deadline: bool,
     pub invariant_tsc: bool,
     pub xsave: bool,
@@ -77,7 +78,7 @@ impl Features {
         vendor[0..4].copy_from_slice(&b.to_le_bytes());
         vendor[4..8].copy_from_slice(&d.to_le_bytes());
         vendor[8..12].copy_from_slice(&c.to_le_bytes());
-        let (a1, _, c1, _) = if max >= 1 { cpuid(1, 0) } else { (0, 0, 0, 0) };
+        let (a1, _, c1, d1) = if max >= 1 { cpuid(1, 0) } else { (0, 0, 0, 0) };
         let family = (a1 >> 8 & 0xf) + if a1 >> 8 & 0xf == 0xf { a1 >> 20 & 0xff } else { 0 };
         let model = (a1 >> 4 & 0xf) | if family >= 6 { (a1 >> 16 & 0xf) << 4 } else { 0 };
         let (ext_max, ..) = cpuid(0x8000_0000, 0);
@@ -88,6 +89,7 @@ impl Features {
             family,
             model,
             x2apic: c1 & 1 << 21 != 0,
+            apic: d1 & 1 << 9 != 0,
             tsc_deadline: c1 & 1 << 24 != 0,
             xsave: c1 & 1 << 26 != 0,
             avx: c1 & 1 << 28 != 0,
@@ -100,7 +102,7 @@ impl Features {
 
     /// What the kernel can't run without (all present on the Xeon E5-2697 v2).
     pub fn require(&self) {
-        assert!(self.x2apic, "the kernel needs x2APIC");
+        assert!(self.apic, "the kernel needs a local APIC");
         assert!(self.nx, "the kernel needs NX");
         assert!(self.xsave, "the kernel needs XSAVE");
     }
