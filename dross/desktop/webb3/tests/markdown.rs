@@ -1,5 +1,6 @@
 use oscar_ui::widgets::Block;
-use oscar_webb3::markdown::{blocks, plain_text};
+use oscar_text::Align;
+use oscar_webb3::markdown::{blocks, blocks_with, plain_text};
 use oscar_webb3::tags::{self, Segment, Source};
 
 fn texts(source: &str) -> Vec<String> {
@@ -114,10 +115,61 @@ fn pictures_show_their_words_and_lead_to_their_address() {
 }
 
 #[test]
-fn a_table_shows_as_its_source() {
-    let b = one("| a | b |\n|---|---|\n| 1 | **2** |\n");
-    assert_eq!(b.text, "| a | b |\n|---|---|\n| 1 | **2** |");
-    assert!(b.mono);
+fn a_table_is_cells_in_equal_columns() {
+    let list = blocks("before\n\n| a | **b** |\n|:--|--:|\n| 1 | `2` |\n| | x y |\n\nafter");
+    let cells: Vec<(&str, Option<(u32, u32)>)> = list.iter().map(|b| (b.text.as_str(), b.cell.map(|c| (c.column, c.columns)))).collect();
+    assert_eq!(
+        cells,
+        [
+            ("before", None),
+            ("a", Some((0, 2))),
+            ("b", Some((1, 2))),
+            ("1", Some((0, 2))),
+            ("2", Some((1, 2))),
+            ("", Some((0, 2))),
+            ("x y", Some((1, 2))),
+            ("after", None),
+        ]
+    );
+    // Headings are strong, columns align as they ask, and inline marks work in cells.
+    assert!(list[1].spans[0].bold && list[2].spans.iter().any(|s| s.bold));
+    assert_eq!((list[1].align, list[2].align, list[3].align, list[4].align), (Align::Start, Align::End, Align::Start, Align::End));
+    assert!(list[4].spans[0].mono);
+    // Only the first cell has space above it, and what follows the table has its own.
+    assert!(list[1].above > 0 && list[2..7].iter().all(|b| b.above == 0) && list[7].above > 0);
+}
+
+#[test]
+fn a_heading_with_no_alignment_is_centered_as_in_a_browser() {
+    let list = blocks("| a | b |\n|---|---|\n| 1 | 2 |\n");
+    assert_eq!((list[0].align, list[2].align), (Align::Center, Align::Start));
+}
+
+#[test]
+fn above_six_columns_each_value_stacks_under_its_heading() {
+    let head = "| a | b | c | d | e | f | g |\n|---|---|---|---|---|---|---|\n";
+    let list = blocks(&format!("{head}| 1 | | 3 | 4 | 5 | 6 | **7** |\n| 8 | 9 | 10 | 11 | 12 | 13 | 14 |\n"));
+    assert!(list.iter().all(|b| b.cell.is_none()));
+    let text: Vec<&str> = list.iter().map(|b| b.text.as_str()).collect();
+    assert_eq!(&text[..5], ["a", "1", "b", "c", "3"]);
+    assert_eq!(&text[11..13], ["g", "7"]);
+    assert_eq!(&text[13..15], ["a", "8"]);
+    assert!(list[0].spans[0].bold && list[13].spans[0].bold && list[12].spans[0].bold);
+    assert!(list[13].above > list[2].above, "rows stand apart");
+    // Six still fit as columns.
+    let six = blocks("| a | b | c | d | e | f |\n|---|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 | 6 |\n");
+    assert!(six.iter().all(|b| b.cell.is_some_and(|c| c.columns == 6)));
+    // With no rows it still says what its headings said.
+    assert_eq!(one(head).text, "a · b · c · d · e · f · g");
+}
+
+#[test]
+fn an_image_tag_naming_a_file_is_that_file_in_place() {
+    let files = |path: &str, words: &str| (path == "/shot.png").then(|| Block::plain(format!("picture:{words}")));
+    let list = blocks_with("Before ![a *cat*](/shot.png) after ![b](/other.png)", Some(&files));
+    let text: Vec<&str> = list.iter().map(|b| b.text.as_str()).collect();
+    assert_eq!(text, ["Before", "picture:a cat", "after b"]);
+    assert!(list[2].links.is_empty());
 }
 
 #[test]
@@ -136,7 +188,7 @@ fn titles_are_plain() {
 fn nothing_written_can_break_it() {
     const BITS: &[&str] = &[
         "**", "*", "_", "~~", "`", "```\n", "\n", "\n\n", "- ", "1. ", "> ", "# ", "[", "](", ")", "![", "|", "---", "<b>", "</b>", "<!--", "\\", "&amp;",
-        "https://a.b/", " ", "word", "é", "日本語", "مرحبا", "\t", "    ", "[x] ", "\u{7}", "\u{202e}", "[1]: http://a\n",
+        "https://a.b/", " ", "word", "|---|---|\n", "| a | b |\n", "|:-:|\n", "|",  "é", "日本語", "مرحبا", "\t", "    ", "[x] ", "\u{7}", "\u{202e}", "[1]: http://a\n",
     ];
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut next = move |limit: usize| {
@@ -158,6 +210,9 @@ fn nothing_written_can_break_it() {
                 assert!(b.text.get(span.range.clone()).is_some(), "{source:?}");
             }
             assert!(b.indent <= 8 && b.quote <= 8);
+            if let Some(cell) = b.cell {
+                assert!(cell.column < cell.columns, "{source:?}");
+            }
         }
     }
     // Nesting beyond what fits still reads.

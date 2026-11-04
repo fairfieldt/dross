@@ -1,0 +1,86 @@
+//! Pixels to show in a document, already decoded by whoever got them.
+use alloc::{vec, vec::Vec};
+
+/// An opaque image, XRGB8888, top row first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+}
+impl Picture {
+    /// `None` unless the pixels are exactly `width * height` and neither is zero.
+    pub fn new(width: u32, height: u32, pixels: Vec<u32>) -> Option<Self> {
+        let count = (width as usize).checked_mul(height as usize)?;
+        (count != 0 && pixels.len() == count).then_some(Self { width, height, pixels })
+    }
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+    /// The size this shows at inside a box, keeping its shape and never growing. At least 1 × 1.
+    pub fn fit(&self, width: u32, height: u32) -> (u32, u32) {
+        fit(self.width, self.height, width, height)
+    }
+    /// A picture of the given size from an image of any size, read a pixel at a time, so the
+    /// image needn't be in this form. Each new pixel averages the old ones it covers.
+    pub fn from_scaled(source_width: u32, source_height: u32, width: u32, height: u32, pixel: impl Fn(u32, u32) -> u32) -> Option<Self> {
+        let (width, height) = (width.max(1), height.max(1));
+        if source_width == 0 || source_height == 0 {
+            return None;
+        }
+        let mut pixels = vec![0; (width as usize).checked_mul(height as usize)?];
+        scale(source_width, source_height, width, height, &mut pixels, pixel);
+        Some(Self { width, height, pixels })
+    }
+}
+
+/// The size `width × height` shows at inside a box, keeping its shape and never growing.
+pub fn fit(width: u32, height: u32, box_width: u32, box_height: u32) -> (u32, u32) {
+    let (w, h) = (width.max(1) as u64, height.max(1) as u64);
+    let (bw, bh) = (box_width.max(1) as u64, box_height.max(1) as u64);
+    if w <= bw && h <= bh {
+        return (w as u32, h as u32);
+    }
+    // Whichever side reaches the box first decides.
+    if w * bh >= h * bw { (bw as u32, (h * bw / w).max(1) as u32) } else { ((w * bh / h).max(1) as u32, bh as u32) }
+}
+
+/// The half-open run of source pixels that a target pixel covers.
+fn covered(at: u32, target: u32, source: u32) -> (u32, u32) {
+    let start = at as u64 * source as u64 / target as u64;
+    let end = (at as u64 + 1) * source as u64 / target as u64;
+    (start as u32, (end as u32).max(start as u32 + 1).min(source))
+}
+
+/// Writes a picture at another size into `out`, `width * height` pixels.
+pub(super) fn scale_into(picture: &Picture, width: u32, height: u32, out: &mut [u32]) {
+    let line = picture.width as usize;
+    scale(picture.width, picture.height, width, height, out, |x, y| picture.pixels[y as usize * line + x as usize]);
+}
+
+fn scale(source_width: u32, source_height: u32, width: u32, height: u32, out: &mut [u32], pixel: impl Fn(u32, u32) -> u32) {
+    for y in 0..height {
+        let (top, bottom) = covered(y, height, source_height);
+        let row = y as usize * width as usize;
+        for x in 0..width {
+            let (left, right) = covered(x, width, source_width);
+            let (mut red, mut green, mut blue) = (0u64, 0u64, 0u64);
+            for sy in top..bottom {
+                for sx in left..right {
+                    let value = pixel(sx, sy);
+                    red += u64::from(value >> 16 & 255);
+                    green += u64::from(value >> 8 & 255);
+                    blue += u64::from(value & 255);
+                }
+            }
+            let count = u64::from(bottom - top) * u64::from(right - left);
+            out[row + x as usize] = ((red / count) as u32) << 16 | ((green / count) as u32) << 8 | (blue / count) as u32;
+        }
+    }
+}

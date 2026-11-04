@@ -99,3 +99,79 @@ fn stop_ends_a_stream_at_its_next_line() {
     assert_eq!(count, 1);
     server.join().unwrap();
 }
+
+#[test]
+fn a_file_comes_whole_or_not_at_all() {
+    let (client, server) = serve(vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabcde\r\n0\r\n\r\n",
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+    ]);
+    assert_eq!(client.bytes("/a", 4).unwrap(), b"abcd");
+    assert_eq!(client.bytes("/b", 4).unwrap(), b"abc");
+    assert!(client.bytes("/c", 4).is_err());
+    assert!(client.bytes("/d", 4).is_err());
+    assert!(matches!(client.bytes("/e", 4), Err(Error::Status(403, _))));
+    let requests = server.join().unwrap();
+    assert!(requests[0].starts_with("GET /a HTTP/1.1\r\n"));
+    assert!(requests[0].contains("Cookie: webb3_session=secret\r\n"));
+}
+
+/// A picture is fetched from the path the window server's rules must allow, and a refusal from
+/// that path doesn't sign the client out.
+#[test]
+fn net_fetches_pictures_on_their_own_thread_and_a_refusal_is_only_a_name() {
+    use oscar_webb3::{Net, News, Request, net::image_path};
+    use std::sync::mpsc;
+    const BLOB: &str = "aa00000000000000000000000000000000000000000000000000000000000000";
+    assert_eq!(image_path(BLOB), format!("/api/blobs/{BLOB}"));
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0, 0, 255]).unwrap();
+        writer.finish().unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let png_bytes = png_bytes.clone();
+            thread::spawn(move || {
+                let mut bytes = [0; 4096];
+                let n = socket.read(&mut bytes).unwrap_or(0);
+                let request = String::from_utf8_lossy(&bytes[..n]).into_owned();
+                if request.starts_with(&format!("GET /api/blobs/{BLOB} ")) {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", png_bytes.len());
+                    let _ = socket.write_all(head.as_bytes());
+                    let _ = socket.write_all(&png_bytes);
+                } else if request.starts_with("GET /api/blobs/") {
+                    let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                } else if request.starts_with("GET /api/events") {
+                    // Held open: the streams aren't what this is about.
+                    thread::sleep(Duration::from_secs(60));
+                }
+            });
+        }
+    });
+    let (tell, news) = mpsc::channel();
+    let mut net = Net::start(Client { address, key: "k".into() }, move |n| {
+        let _ = tell.send(n);
+    });
+    let refused = "bb00000000000000000000000000000000000000000000000000000000000000";
+    net.request(Request::Image(BLOB.into()));
+    let wait_for = |want: &str| loop {
+        match news.recv_timeout(Duration::from_secs(10)).expect("news") {
+            News::Image { blob, picture } if blob == want => return picture,
+            News::SignedOut => panic!("a picture refused isn't a bad key"),
+            _ => {}
+        }
+    };
+    assert_eq!(wait_for(BLOB).unwrap().pixels(), [0x0000ff]);
+    net.request(Request::Image(refused.into()));
+    assert!(wait_for(refused).is_none());
+}

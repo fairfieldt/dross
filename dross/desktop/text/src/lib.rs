@@ -35,6 +35,8 @@ const SANS: &str = "Noto Sans";
 const MONO: &str = "Noto Sans Mono";
 const CJK_JP: &str = "Noto Sans CJK JP";
 const CJK_SC: &str = "Noto Sans CJK SC";
+const EMOJI: &str = "Noto Emoji";
+const SYMBOLS: &str = "Noto Sans Symbols 2";
 
 /// Which family serves a script, and for which language. Families nobody registered
 /// are skipped, so a script without a font displays `.notdef` boxes with correct layout.
@@ -243,11 +245,16 @@ impl TextSystem {
 
     fn configure_fallback(&mut self) {
         let collection = &mut self.fonts.collection;
-        if let Some(sans) = collection.family_id(SANS) {
-            collection.set_generic_families(GenericFamily::SansSerif, core::iter::once(sans));
+        // These aren't one script, so they can't go in the list below: each text face borrows the
+        // other's symbols, as Noto Sans has no arrows or box drawing, then emoji, then the rest,
+        // such as the check mark and the keys of a Mac keyboard.
+        let (sans, mono) = (collection.family_id(SANS), collection.family_id(MONO));
+        let (emoji, symbols) = (collection.family_id(EMOJI), collection.family_id(SYMBOLS));
+        if sans.is_some() {
+            collection.set_generic_families(GenericFamily::SansSerif, [sans, mono, emoji, symbols].into_iter().flatten());
         }
-        if let Some(mono) = collection.family_id(MONO) {
-            collection.set_generic_families(GenericFamily::Monospace, core::iter::once(mono));
+        if mono.is_some() {
+            collection.set_generic_families(GenericFamily::Monospace, [mono, sans, emoji, symbols].into_iter().flatten());
         }
         for (script, language, families) in FALLBACKS {
             let ids: Vec<_> = families

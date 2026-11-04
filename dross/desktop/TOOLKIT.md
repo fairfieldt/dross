@@ -201,7 +201,7 @@ and semantics.
 | `ProgressBar` | Determinate and indeterminate |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
 | `List` | Virtualized; single and multiple selection; type-ahead |
-| `Document` | Long read-only text in sections: styled blocks, selection across them, rows, links and Copy buttons |
+| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons |
 | `Menu`, `MenuBar`, context menu | Popups; shortcuts displayed per locale |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers |
 | `Tooltip` | Only for controls whose meaning or text is otherwise hidden |
@@ -351,6 +351,8 @@ discovery, but the baseline fallback list is fixed data.
 | Noto Sans CJK JP, for Japanese | 15.7 MiB |
 | Noto Sans Mono, for the terminal | 582 KiB |
 | Noto Sans Mono Bold, for `RichLayout` | 597 KiB |
+| Noto Emoji | 1.9 MiB |
+| Noto Sans Symbols 2 | 656 KiB |
 
 - **Image size.** Development images leave out the CJK font, keeping netboot fast. CJK
   then renders as `.notdef` boxes with correct layout. Release images include it.
@@ -364,9 +366,13 @@ discovery, but the baseline fallback list is fixed data.
   emphasis, and Noto Sans Mono has no italic.
 - **Fallback** is per script and uses the locale. The list is data, so adding a script
   means adding a font file.
-- **Color emoji** is deferred. Segmentation handles emoji sequences correctly as single
-  clusters now. Showing them needs a font and a color path, and a monochrome emoji font
-  is the likely first step.
+- **Emoji** are monochrome, from Noto Emoji, and take the text's color. Its ligatures draw a
+  sequence (a family, a flag, a skin tone) as one glyph. Color would take a painter for skrifa's
+  COLR graph or a PNG decoder for CBDT in the no-`std` text crate, a glyph cache and blit for
+  RGBA, and a much larger font, for pictures that read fine without it.
+- **Symbols.** Noto Sans has no arrows or box drawing, so it falls back to Noto Sans Mono, then
+  Noto Emoji, then Noto Sans Symbols 2 for check marks and Mac keys. These apply to every style,
+  since symbols aren't one script.
 - **Immutability.** `oscar-text` hands fonts to Parley as `&[u8]`, but
   `API-DESIGN.md` notes that read-only mappings don't prove nobody else can write. The
   kernel has no sealing. Until it does, the supervisor must close every writable handle

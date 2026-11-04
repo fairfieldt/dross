@@ -160,6 +160,30 @@ fn show(system: &mut TextSystem, b: &Bootstrap, display: Handle) -> Option<()> {
     Some(())
 }
 
+/// Emoji and symbols under native conditions, apart from the corpus, whose goldens have none. The
+/// files come as `emoji` and `symbols` so that the corpus doesn't get them.
+fn check_emoji(b: &Bootstrap) -> usize {
+    let fonts = (b.handle("file/NotoSans-Regular.ttf"), b.handle("emoji"), b.handle("symbols"));
+    let (Some(sans), Some(emoji), Some(symbols)) = fonts else {
+        println!("textcheck: emoji FAILED: no font");
+        return 1;
+    };
+    let mut system = TextSystem::new(1 << 20);
+    for handle in [sans, emoji, symbols] {
+        if let Ok(bytes) = oscar_text_native::map_font(handle) {
+            system.register(bytes);
+        }
+    }
+    let start = sys::clock();
+    let layout = system.layout("Done ✅ 🚀 ✓ ⌘ 👨\u{200d}👩\u{200d}👧", &Style::default(), None);
+    let took = (sys::clock() - start) / 1000;
+    let missing: usize = layout.runs().iter().map(|r| r.missing).sum();
+    let mut covered = 0usize;
+    system.paint(&layout, 0, 0, |mask| covered += mask.coverage.iter().filter(|c| **c > 128).count());
+    println!("textcheck: emoji layout {took} us, missing {missing}, covered {covered}");
+    usize::from(missing != 0 || covered < 100)
+}
+
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("bootstrap");
@@ -200,6 +224,8 @@ fn main(bootstrap: Handle) -> i32 {
         dross_rt::heap_used() / 1024
     );
     drop(layouts);
+
+    let failed = failed + check_emoji(&b);
 
     if let Some(display) = b.handle("display") {
         let shown = show(&mut system, &b, display).is_some();

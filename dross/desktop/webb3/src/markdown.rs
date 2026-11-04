@@ -1,10 +1,10 @@
 //! Markdown as messages use it, into blocks of styled text: paragraphs, headings, lists, quotes,
 //! code and rules, with emphasis, inline code and links. As the web client's `md.ts` does, it shows
-//! raw HTML as text and leads only to http(s), mailto and webb3's own routes. A table shows as its
-//! source until there's a table to draw.
-use oscar_text::{Span, clean};
-use oscar_ui::widgets::Block;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+//! raw HTML as text and leads only to http(s), mailto and webb3's own routes. A table has equal
+//! columns, and above [`MAX_COLUMNS`] each row stacks instead, with each value under its heading.
+use oscar_text::{Align, Span, clean};
+use oscar_ui::widgets::{Block, Cell};
+use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 pub const CODE_BACKGROUND: u32 = 0xf1f1f1;
@@ -14,6 +14,21 @@ const PARAGRAPH_GAP: u32 = 6;
 const TIGHT_GAP: u32 = 2;
 const MAX_NESTING: u32 = 8;
 const HEADINGS: [u32; 3] = [18, 16, 14];
+/// As `md.ts`'s `many-columns`.
+const MAX_COLUMNS: usize = 6;
+const STACKED_ROW_GAP: u32 = 8;
+
+/// Finds the file an image tag names, as a block, given its path and words.
+pub type Files<'a> = &'a dyn Fn(&str, &str) -> Option<Block>;
+
+struct Table {
+    alignments: Vec<Alignment>,
+    in_head: bool,
+    column: usize,
+    /// Above the limit: its headings, to put with each value.
+    labels: Option<Vec<String>>,
+    has_rows: bool,
+}
 
 /// Whether an address may be followed.
 fn safe(href: &str) -> bool {
@@ -24,7 +39,12 @@ fn safe(href: &str) -> bool {
 
 #[derive(Default)]
 struct Builder<'a> {
-    source: &'a str,
+    files: Option<Files<'a>>,
+    /// An image tag naming a file: where its words start, and the path.
+    file: Option<(usize, String)>,
+    /// What follows a file starts a new paragraph, without the space that was before it.
+    after_file: bool,
+    table: Option<Table>,
     out: Vec<Block>,
     text: String,
     spans: Vec<Span>,
@@ -59,16 +79,13 @@ impl Builder<'_> {
         block.marker = std::mem::take(&mut self.marker);
         self.out.push(block);
     }
-    /// Ends the paragraph being read, if there is one.
-    fn flush(&mut self) {
+    /// What's been read as a block of its own, which may be empty.
+    fn take_block(&mut self) -> Block {
         let end = self.text.trim_end().len();
         self.text.truncate(end);
         let mut spans = std::mem::take(&mut self.spans);
         let mut links = std::mem::take(&mut self.links);
         let mut fills = std::mem::take(&mut self.fills);
-        if self.text.is_empty() {
-            return;
-        }
         for span in &mut spans {
             span.range.end = span.range.end.min(end);
         }
@@ -80,12 +97,88 @@ impl Builder<'_> {
         }
         links.retain(|(r, _)| r.start < r.end);
         fills.retain(|(r, _)| r.start < r.end);
-        let mut block = Block { text: std::mem::take(&mut self.text), spans, links, fills, ..Block::default() };
+        Block { text: std::mem::take(&mut self.text), spans, links, fills, ..Block::default() }
+    }
+    /// Ends the paragraph being read, if there is one.
+    fn flush(&mut self) {
+        let mut block = self.take_block();
+        if block.text.is_empty() {
+            return;
+        }
         if let Some(level) = self.heading {
             block.size = HEADINGS.get(level).copied();
             block.spans.insert(0, Span { range: 0..block.text.len(), bold: true, ..Span::default() });
         }
         self.place(block);
+    }
+    /// Ends a table's cell, which holds its place even with nothing in it.
+    fn end_cell(&mut self) {
+        let mut block = self.take_block();
+        let Some(table) = &mut self.table else { return };
+        let (column, in_head) = (table.column, table.in_head);
+        table.column += 1;
+        let columns = table.alignments.len() as u32;
+        let alignment = table.alignments.get(column).copied().unwrap_or(Alignment::None);
+        let stacked = table.labels.is_some();
+        if stacked {
+            if in_head {
+                if let Some(labels) = &mut table.labels {
+                    labels.push(block.text);
+                }
+                return;
+            }
+            let label = table.labels.as_ref().and_then(|l| l.get(column)).cloned().unwrap_or_default();
+            let bold = vec![Span { range: 0..label.len(), bold: true, ..Span::default() }];
+            let gap = if column == 0 { STACKED_ROW_GAP } else { TIGHT_GAP };
+            self.place(Block { text: label, spans: bold, ..Block::default() });
+            if let Some(last) = self.out.last_mut() {
+                last.above = gap;
+            }
+            if !block.text.is_empty() {
+                self.place(block);
+                if let Some(last) = self.out.last_mut() {
+                    last.above = TIGHT_GAP;
+                }
+            }
+            return;
+        }
+        block.cell = Some(Cell { column: column as u32, columns });
+        block.align = match alignment {
+            Alignment::Center => Align::Center,
+            Alignment::Right => Align::End,
+            Alignment::Left => Align::Start,
+            // A heading is centered unless it says otherwise, as a browser has it.
+            Alignment::None if in_head => Align::Center,
+            Alignment::None => Align::Start,
+        };
+        if in_head {
+            block.spans.insert(0, Span { range: 0..block.text.len(), bold: true, ..Span::default() });
+        }
+        let first = column == 0 && in_head;
+        self.place(block);
+        if !first && let Some(last) = self.out.last_mut() {
+            last.above = 0;
+        }
+    }
+    fn end_table(&mut self) {
+        let Some(table) = self.table.take() else { return };
+        // A table with no rows keeps what it says, though it would have nothing to stack.
+        if let Some(labels) = table.labels.filter(|_| !table.has_rows) {
+            let text = labels.join(" · ");
+            self.place(Block { spans: vec![Span { range: 0..text.len(), bold: true, ..Span::default() }], text, ..Block::default() });
+        }
+    }
+    /// An image tag's end, when it names one of the message's files: that file, in place.
+    fn end_file(&mut self) -> bool {
+        let Some((start, path)) = self.file.take() else { return false };
+        let words = self.text.split_off(start.min(self.text.len()));
+        self.spans.retain(|s| s.range.end <= start);
+        if let Some(block) = self.files.and_then(|files| files(&path, &words)) {
+            self.flush();
+            self.place(block);
+            self.after_file = true;
+        }
+        true
     }
     /// Ends a list item, which shows its marker even with nothing in it.
     fn flush_item(&mut self) {
@@ -104,6 +197,7 @@ impl Builder<'_> {
         })
     }
     fn plain_run(&mut self, text: &str) {
+        let text = if std::mem::take(&mut self.after_file) { text.trim_start() } else { text };
         let start = self.text.len();
         self.text.push_str(&clean::block(text));
         let range = start..self.text.len();
@@ -171,11 +265,6 @@ impl Builder<'_> {
         };
         self.place(block);
     }
-    fn source_block(&mut self, range: Range<usize>) {
-        let text = self.source.get(range).unwrap_or("").trim_end();
-        let block = Block { text: clean::block(text).into_owned(), mono: true, ..Block::default() };
-        self.place(block);
-    }
 }
 
 /// The first web address in `text`: what's before it, it, and what's after it. A mark that ends
@@ -199,16 +288,14 @@ fn next_address(text: &str) -> Option<(&str, &str, &str)> {
 
 /// The blocks of a Markdown text.
 pub fn blocks(source: &str) -> Vec<Block> {
+    blocks_with(source, None)
+}
+
+/// The blocks of a Markdown text whose image tags may name files the message came with.
+pub fn blocks_with(source: &str, files: Option<Files>) -> Vec<Block> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let mut b = Builder { source, ..Builder::default() };
-    let mut skip_to: Option<TagEnd> = None;
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
-        if let Some(end) = &skip_to {
-            if matches!(&event, Event::End(tag) if tag == end) {
-                skip_to = None;
-            }
-            continue;
-        }
+    let mut b = Builder { files, ..Builder::default() };
+    for event in Parser::new_ext(source, options) {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph | Tag::HtmlBlock => b.flush(),
@@ -238,10 +325,22 @@ pub fn blocks(source: &str) -> Vec<Block> {
                         _ => "•".to_string(),
                     };
                 }
-                Tag::Table(_) => {
+                Tag::Table(alignments) => {
                     b.flush();
-                    b.source_block(range);
-                    skip_to = Some(TagEnd::Table);
+                    let labels = (alignments.len() > MAX_COLUMNS).then(Vec::new);
+                    b.table = Some(Table { alignments, in_head: false, column: 0, labels, has_rows: false });
+                }
+                Tag::TableHead => {
+                    if let Some(table) = &mut b.table {
+                        table.in_head = true;
+                        table.column = 0;
+                    }
+                }
+                Tag::TableRow => {
+                    if let Some(table) = &mut b.table {
+                        table.column = 0;
+                        table.has_rows = true;
+                    }
                 }
                 Tag::Emphasis => b.italic += 1,
                 Tag::Strong => b.bold += 1,
@@ -249,6 +348,9 @@ pub fn blocks(source: &str) -> Vec<Block> {
                 Tag::Link { dest_url, .. } => {
                     let url = safe(&dest_url).then(|| dest_url.trim().to_string());
                     b.link = Some((b.text.len(), url));
+                }
+                Tag::Image { dest_url, .. } if b.files.is_some_and(|files| files(&dest_url, "").is_some()) => {
+                    b.file = Some((b.text.len(), dest_url.to_string()));
                 }
                 Tag::Image { dest_url, .. } => {
                     let url = safe(&dest_url).then(|| dest_url.trim().to_string());
@@ -280,7 +382,15 @@ pub fn blocks(source: &str) -> Vec<Block> {
                 TagEnd::Emphasis => b.italic = b.italic.saturating_sub(1),
                 TagEnd::Strong => b.bold = b.bold.saturating_sub(1),
                 TagEnd::Strikethrough => b.strike = b.strike.saturating_sub(1),
+                TagEnd::Image if b.end_file() => {}
                 TagEnd::Link | TagEnd::Image => b.end_link(),
+                TagEnd::TableCell => b.end_cell(),
+                TagEnd::TableHead => {
+                    if let Some(table) = &mut b.table {
+                        table.in_head = false;
+                    }
+                }
+                TagEnd::Table => b.end_table(),
                 _ => {}
             },
             Event::Text(text) => match &mut b.code {

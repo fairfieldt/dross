@@ -11,6 +11,8 @@ const FONTS: &[&str] = &[
     "fonts/NotoSans-BoldItalic.ttf",
     "fonts/NotoSansMono-Regular.ttf",
     "fonts/NotoSansMono-Bold.ttf",
+    "fonts/NotoEmoji-Regular.ttf",
+    "fonts/NotoSansSymbols2-Regular.ttf",
     "fonts/NotoSansArabic-Regular.ttf",
     "fonts/NotoSansHebrew-Regular.ttf",
     "fonts/NotoSansDevanagari-Regular.ttf",

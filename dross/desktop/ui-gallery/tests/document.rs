@@ -4,9 +4,9 @@ use oscar_intl::Intl;
 use oscar_text::{Span, TextSystem};
 use oscar_ui::{
     Action, BackendEvent, Event, Headless, Id, Input, Key, Mods, Rect, Role, Ui, UiOptions,
-    widgets::{Activated, Align, Block, BlockRow, Column, Document, Row, Scroll, Section},
+    widgets::{Activated, Align, Block, BlockRow, Cell, Column, Document, Picture, Row, Scroll, Section},
 };
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 const W: u32 = 400;
 const H: u32 = 200;
@@ -574,7 +574,11 @@ fn nothing_done_to_it_can_break_it() {
                     .map(|i| {
                         let text = "مرحبا word é ".repeat(next(9) as usize + 1);
                         let reach = text.len();
+                        let image = (next(5) == 0).then(|| picture(next(50) as u32 + 1, next(50) as u32 + 2));
+                        let cell = (next(4) == 0).then(|| Cell { column: next(4) as u32, columns: next(3) as u32 });
                         Block {
+                            image,
+                            cell,
                             links: vec![(0..reach.min(6), "u".into())],
                             copy: (next(3) == 0).then(|| "c".to_string()),
                             row: (next(3) == 0).then(|| BlockRow { key: format!("r{i}"), open: Some(next(2) == 0) }),
@@ -621,4 +625,211 @@ fn nothing_done_to_it_can_break_it() {
         p.ui.frame().unwrap();
         let _ = (p.get().selected_text(), round);
     }
+}
+
+fn table(rows: &[&[&str]]) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    for row in rows {
+        for (column, text) in row.iter().enumerate() {
+            blocks.push(Block {
+                cell: Some(Cell { column: column as u32, columns: row.len() as u32 }),
+                ..Block::plain(*text)
+            });
+        }
+    }
+    blocks
+}
+
+#[test]
+fn a_table_has_equal_columns_and_rows_as_tall_as_their_tallest_cell() {
+    let mut p = page();
+    let long = format!("start {} finish", words(40));
+    let rows: &[&[&str]] = &[&["alpha", "beta", "gamma"], &["one", &long, "three"], &["four", "five", "six"]];
+    let mut blocks = vec![para("before")];
+    blocks.extend(table(rows));
+    blocks.push(para("after"));
+    p.set(vec![section("a", blocks)]);
+    let at = |p: &Page, text: &str| p.get().text_rect(text).unwrap();
+    let (alpha, beta, gamma) = (at(&p, "alpha"), at(&p, "beta"), at(&p, "gamma"));
+    assert_eq!(alpha.y, beta.y);
+    assert_eq!(beta.y, gamma.y);
+    assert_eq!(beta.x - alpha.x, gamma.x - beta.x, "columns are equal");
+    let (one, three, four) = (at(&p, "one"), at(&p, "three"), at(&p, "four"));
+    assert_eq!(one.y, three.y);
+    assert_eq!(one.x, alpha.x);
+    let (start, finish) = (at(&p, "start"), at(&p, "finish"));
+    assert!(finish.y > start.y + 40, "a long cell wraps");
+    assert!(finish.x < gamma.x, "inside its own column");
+    assert!(four.y > finish.y, "the next row is below the tallest cell");
+    assert!(at(&p, "after").y > four.y);
+    assert!(at(&p, "before").y < alpha.y);
+}
+
+#[test]
+fn a_table_is_described_a_row_to_a_line() {
+    let mut p = page();
+    p.set(vec![section("a", table(&[&["a", "b"], &["1", "2"]]))]);
+    let info = p.ui.describe().into_iter().find(|i| i.role == Role::Document).unwrap();
+    assert_eq!(info.value, "a\tb\n1\t2\n");
+}
+
+#[test]
+fn selecting_in_a_table_copies_tabs_and_lines_and_keeps_empty_cells() {
+    let mut p = page();
+    let mut blocks = vec![para("before")];
+    blocks.extend(table(&[&["alpha", "", "gamma"], &["one", "two", "three"]]));
+    blocks[1].above = 4;
+    p.set(vec![section("a", blocks), section("b", vec![para("after")])]);
+    p.ui.focus(p.doc);
+    p.key(Key::Character('a'), CTRL);
+    p.key(Key::Character('c'), CTRL);
+    assert_eq!(p.ui.clipboard(), "before\n\nalpha\t\tgamma\none\ttwo\tthree\n\nafter");
+    // A click lands in the column under it, and a word can be taken there.
+    p.key(Key::Escape, Mods::default());
+    let at = p.point("two");
+    p.press(at);
+    p.release(at);
+    p.press(at);
+    assert_eq!(p.get().selected_text().trim(), "two");
+    p.release(at);
+    // Dragging across a row takes its cells in order.
+    p.select("one", "three");
+    let selected = p.get().selected_text();
+    assert!(selected.contains("\ttwo\t"), "{selected:?}");
+}
+
+#[test]
+fn a_table_rewraps_when_the_window_narrows() {
+    let mut p = page();
+    let long = format!("start {} finish", words(30));
+    p.set(vec![section("a", table(&[&["a", &long], &["next", "row"]]))]);
+    let (start, finish) = (p.get().text_rect("start").unwrap(), p.get().text_rect("finish").unwrap());
+    let tall = finish.y - start.y;
+    p.set_side_width(200);
+    let (start, finish) = (p.get().text_rect("start").unwrap(), p.get().text_rect("finish").unwrap());
+    assert!(finish.y - start.y > tall);
+    let next = p.get().text_rect("next").unwrap();
+    assert!(next.y > finish.y);
+    assert_eq!(p.get().text_rect("a").unwrap().x, next.x);
+    assert!(start.x > next.x);
+    assert!(start.x + start.w as i32 <= (W - 200) as i32);
+}
+
+#[test]
+fn a_link_in_a_cell_works() {
+    let mut p = page();
+    let mut blocks = table(&[&["left", "see docs"]]);
+    blocks[1].links = vec![(4..8, "u".into())];
+    p.set(vec![section("a", blocks)]);
+    let at = p.point("docs");
+    p.click(at);
+    assert_eq!(p.activated(), Some(Activated::Link("u".into())));
+}
+
+fn picture(width: u32, height: u32) -> Arc<Picture> {
+    // Red above green: scaling keeps which is where.
+    let pixels = (0..height).flat_map(|y| (0..width).map(move |_| if y < height / 2 { 0xff0000 } else { 0x00ff00 })).collect();
+    Arc::new(Picture::new(width, height, pixels).unwrap())
+}
+fn image(name: &str, picture: Arc<Picture>) -> Block {
+    Block { image: Some(picture), ..Block::plain(name) }
+}
+fn pixels(p: &Page, color: u32) -> usize {
+    p.ui.canvas().pixels().iter().filter(|v| (**v & 0xffffff) == color).count()
+}
+
+#[test]
+fn a_picture_shows_scaled_to_fit_and_its_shape_kept() {
+    let mut p = page();
+    p.set(vec![section("a", vec![para("above"), image("wide.png", picture(1000, 100)), para("below")])]);
+    let (name, rect) = p.get().pictures()[0].clone();
+    assert_eq!(name, "wide.png");
+    assert!(rect.w <= 320 && rect.w <= W);
+    assert_eq!(rect.h * 10, rect.w);
+    assert!(pixels(&p, 0xff0000) > 0 && pixels(&p, 0x00ff00) > 0);
+    assert!(p.get().text_rect("above").unwrap().y < rect.y);
+    assert!(p.get().text_rect("below").unwrap().y >= rect.y + rect.h as i32);
+    // Its name is what's described and copied.
+    let info = p.ui.describe().into_iter().find(|i| i.role == Role::Document).unwrap();
+    assert_eq!(info.value, "above\nwide.png\nbelow\n");
+    p.ui.focus(p.doc);
+    p.key(Key::Character('a'), CTRL);
+    assert!(p.get().selected_text().contains("wide.png"));
+}
+
+#[test]
+fn a_tall_picture_is_held_to_the_thumbnail_height_and_a_small_one_never_grows() {
+    let mut p = page();
+    p.set(vec![section("a", vec![image("tall", picture(100, 2000)), image("small", picture(10, 8))])]);
+    let list = p.get().pictures();
+    assert_eq!((list[0].1.w, list[0].1.h), (12, 240));
+    assert_eq!((list[1].1.w, list[1].1.h), (10, 8));
+}
+
+#[test]
+fn a_picture_follows_the_width_of_the_window() {
+    let mut p = page();
+    p.set(vec![section("a", vec![image("wide", picture(1000, 500)), para("below")])]);
+    let before = p.get().pictures()[0].1;
+    assert_eq!(before.w, 320);
+    p.set_side_width(250);
+    let narrow = p.get().pictures()[0].1;
+    assert!(narrow.w < before.w && narrow.w <= W - 250);
+    assert_eq!(narrow.h * 2, narrow.w);
+    assert!(p.get().text_rect("below").unwrap().y < before.h as i32, "what's below moves up");
+    assert!(pixels(&p, 0xff0000) > 0, "and it's drawn at that size");
+    p.set_side_width(0);
+    assert_eq!(p.get().pictures()[0].1, before);
+}
+
+#[test]
+fn a_picture_scales_at_double_density_in_physical_pixels() {
+    let mut p = page_at(Scroll::new(), 2);
+    p.set(vec![section("a", vec![image("big", picture(800, 400))])]);
+    let rect = p.get().pictures()[0].1;
+    assert_eq!((rect.w, rect.h), (320, 160));
+    assert!(pixels(&p, 0xff0000) >= 620 * 150, "{}", pixels(&p, 0xff0000));
+}
+
+#[test]
+fn a_selection_can_cross_a_picture() {
+    let mut p = page();
+    p.set(vec![section("a", vec![para("above"), image("shot", picture(100, 100)), para("below")])]);
+    let edge = p.ui.theme().selection;
+    let before = pixels(&p, edge);
+    p.ui.focus(p.doc);
+    p.select("above", "below");
+    p.ui.frame().unwrap();
+    assert!(p.get().selected_text().contains("shot"));
+    assert!(pixels(&p, edge) > before + 300, "its frame says it's selected");
+}
+
+#[test]
+fn a_picture_arriving_above_keeps_the_view_on_the_same_text() {
+    let mut p = page();
+    let later: Vec<Section> = (1..40).map(|i| section(&format!("s{i}"), vec![para(&format!("marker{i}"))])).collect();
+    let mut all = vec![section("s0", vec![para("shot")])];
+    all.extend(later);
+    p.set(all);
+    let target = p.get().text_rect("marker20").unwrap().y;
+    p.ui.update(p.scroll, |s, cx| s.scroll_to(cx, target as u32));
+    assert_eq!(p.offset() as i32, target);
+    p.ui.update(p.scroll, |s, cx| s.hold_position(cx));
+    p.ui.update(p.doc, |d, _| d.set_section(section("s0", vec![image("shot", picture(300, 200))])));
+    p.ui.frame().unwrap();
+    let moved = p.get().text_rect("marker20").unwrap().y;
+    assert!(moved > target);
+    assert_eq!(p.offset() as i32, moved);
+}
+
+#[test]
+fn scaling_averages_and_can_shrink_anything_to_one_pixel() {
+    let half = Picture::new(2, 1, vec![0x000000, 0xffffff]).unwrap();
+    let small = Picture::from_scaled(2, 1, 1, 1, |x, y| half.pixels()[(y * 2 + x) as usize]).unwrap();
+    assert_eq!(small.pixels(), [0x7f7f7f]);
+    assert!(Picture::new(2, 2, vec![0; 3]).is_none());
+    assert!(Picture::new(0, 2, vec![]).is_none());
+    assert!(Picture::from_scaled(0, 2, 1, 1, |_, _| 0).is_none());
+    assert_eq!(oscar_ui::widgets::fit(4000, 1, 320, 240), (320, 1));
+    assert_eq!(oscar_ui::widgets::fit(1, 4000, 320, 240), (1, 240));
 }

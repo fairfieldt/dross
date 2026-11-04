@@ -187,6 +187,11 @@ impl PaintCx<'_> {
             );
         });
     }
+    /// Draws pixels at their own size, with their corner at a logical position.
+    pub fn image(&mut self, image: &Canvas, x: i32, y: i32) {
+        let (px, py) = self.text_origin(x, y);
+        self.canvas.blit_clipped(image, px, py, self.clip);
+    }
     /// Fills a rectangle given in physical pixels relative to a logical position, as text
     /// geometry is reported.
     pub fn fill_physical(&mut self, x: i32, y: i32, rect: oscar_text::Bounds, color: u32) {
