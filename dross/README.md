@@ -44,7 +44,7 @@ path has been tested on hardware.
 | `user/rt/src/pci.rs` | The driver side: pcid's protocol and a small platform interface (`Device`, `Mmio`, `DmaSpace`, `IrqEvent`) |
 | `../driver/platform/src/dross.rs` | The dross backend of `gpud-platform` (feature `dross`, no `std`): the interface gpud, tbd and ethd use on Linux |
 | `user/edutest/` | A driver for QEMU's `edu` test device, written against `gpud-platform` as gpud is: the driver path end to end |
-| `user/usbd/` | xHCI driver for boot HID and mass storage, including traversal of boot-attached hubs |
+| `user/usbd/` | xHCI driver for boot HID, mass storage and CDC-ECM Ethernet, including boot-attached hubs |
 | `kernel/src/linux/` | The Linux system call interface for Linux executables |
 | `linux/dyntest/` | A dynamically linked C program that dlopens a library: checks the dynamic linking path |
 | `linux/posixtest/` | A Rust `std` program that checks the Linux interface (its own workspace: it needs unwinding) |

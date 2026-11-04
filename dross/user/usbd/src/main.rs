@@ -23,6 +23,7 @@ use usbd::topology::Path;
 mod seat;
 mod storage;
 mod hub;
+mod ethernet;
 
 dross_rt::main!(main);
 
@@ -148,6 +149,8 @@ struct Xhci {
     seat: Option<seat::Seat>,
     /// A mass storage device, served on the `block` channel.
     storage: Option<storage::Storage>,
+    ethernet: Option<Handle>,
+    network: Option<ethernet::Network>,
 }
 
 impl Xhci {
@@ -304,6 +307,8 @@ impl Xhci {
             seen: (false, false, false, false),
             seat: None,
             storage: None,
+            ethernet: None,
+            network: None,
         };
 
         // Stop, reset, wait until ready.
@@ -443,6 +448,7 @@ impl Xhci {
         self.get_descriptor(slot, 1, 0, 18, &buf);
         let d = buf.slice()[..18].to_vec();
         let (vendor, product) = (u16::from_le_bytes([d[8], d[9]]), u16::from_le_bytes([d[10], d[11]]));
+        if self.find_ethernet(slot, path, speed, d[17]) { return; }
         if !self.get_descriptor(slot, 2, 0, 9, &buf) {
             return;
         }
@@ -554,6 +560,11 @@ impl Xhci {
     }
 
     fn report(&mut self, ev: &Trb) {
+        if let Some(mut network) = self.network.take() {
+            let handled = network.event(self, ev);
+            self.network = Some(network);
+            if handled { return; }
+        }
         let (slot, dci) = ((ev[3] >> 24) as u8, (ev[3] >> 16 & 0x1f) as u8);
         let Some(i) = self.endpoints.iter().position(|e| e.slot == slot && e.dci == dci) else { return };
         let e = &mut self.endpoints[i];
@@ -646,6 +657,8 @@ fn main(boot: Handle) -> i32 {
         return 0;
     };
     let mut x = Xhci::init(&pci, bdf);
+    x.ethernet = b.handle("ethernet");
+    if let Some(ch) = x.ethernet { sys::channel_bind(ch, x.irq.notification, 1 << 61).expect("Ethernet channel"); }
     // The disk's clients ask on `block`; their requests wake the loop like the controller's interrupts.
     let mut block = b.handle("block");
     if let Some(ch) = block {
@@ -659,6 +672,12 @@ fn main(boot: Handle) -> i32 {
     for port in 1..=ports {
         if x.portsc(port) & PORT_CONNECTED != 0 {
             x.enumerate(port);
+        }
+    }
+    if x.network.is_none() {
+        if let Some(ch) = x.ethernet.take() {
+            println!("no CDC-ECM Ethernet port found");
+            let _ = sys::close(ch);
         }
     }
     println!("input ready");
@@ -687,6 +706,10 @@ fn main(boot: Handle) -> i32 {
                 println!("block: {e:?}; closing");
                 block = None;
             }
+        }
+        if let Some(mut network) = x.network.take() {
+            network.poll(&x);
+            x.network = Some(network);
         }
         x.m.write32(x.rt + 0x20, 0b11);
         // A held key repeats on time; otherwise wait for the controller.

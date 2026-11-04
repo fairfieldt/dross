@@ -110,11 +110,24 @@ not implemented. Reproduce with `USB_HUBS=2` added to the QEMU command above.
 
 After CPU/timer/framebuffer acceptance, proceed to portrait-panel orientation,
 physical AMD IOMMU and dock hub acceptance, then the RTL8153 network interface.
-Linux `drivers/net/usb/r8153_ecm.c` provides an important alternative to the
-vendor-mode `r8152.c` port: an ECM configuration uses standard CDC Ethernet
-transfers, with vendor access only needed for optional PHY management. Inspect
-all USB configurations before choosing the vendor-driver route. QEMU's `usb-net`
-also provides an ECM configuration for end-to-end protocol checks.
+The native USB CDC-ECM driver now scans the device's configurations, selects ECM
+by its descriptors/union, reads the station MAC, configures the data alternate
+setting and handles bulk Ethernet plus link notifications. An `ethernet`
+bootstrap channel exposes the existing OETH v1 protocol to netd without passing
+PCI/USB/interrupt authority. TX/RX software queues are bounded at 32 packets;
+fatal errors close the channel while retaining DMA backing until teardown.
+
+Linux `drivers/net/usb/r8153_ecm.c` supports the RTL8153 in this mode, with vendor
+access only needed for optional PHY management. The Anker's actual ECM
+configuration still needs inspection and acceptance; no vendor-mode register or
+firmware port is claimed.
+
+`python3 deck/test-ecm.py` builds an isolated test image and runs QEMU's USB
+Ethernet device behind a hub through AMD-Vi. Acceptance passed: Info first,
+link-up notification, ARP and exact, checksum-checked ICMP echoes in 60, 64,
+128, 512, 1024 and 1514-byte frames. The multiple-of-64 cases check explicit
+zero-length-packet termination. This verifies native channel-to-USB-to-network
+traffic, not the physical Anker, IP-service integration or throughput.
 
 gpud currently imports only SI hardware blocks. Van Gogh needs modern
 GFX/GMC/IH/SDMA, firmware/PSP/SMU handling, APU memory support and a new display
