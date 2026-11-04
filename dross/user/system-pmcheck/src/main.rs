@@ -5,7 +5,7 @@
 extern crate alloc;
 use dross_abi::pm;
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, println, sys};
-use system_pmcheck::{Backend, Mode, Stage};
+use system_pmcheck::{Backend, EnterOutcome, Mode, RunOutcome, Stage};
 dross_rt::main!(main);
 
 fn receive<const N: usize>(channel: Handle, timeout: u64) -> Result<[u8; N], Error> {
@@ -142,18 +142,15 @@ impl Backend for Native<'_> {
             PciFreeze => self.pci(1, 1), PciRestore => self.pci(2, 2), PciThaw => self.pci(3, 0),
             AcpiPrepare => self.acpi(1, 1), AcpiArm => self.acpi(2, 2),
             AcpiAbort => self.acpi(4, 0), AcpiWake => self.acpi(3, 0),
-            KernelPreflight | KernelEnter => {
-                self.request.operation = if stage == KernelEnter { pm::ENTER } else { pm::PREFLIGHT };
+            KernelPreflight => {
+                self.request.operation = pm::PREFLIGHT;
+                self.kernel_ready = false;
                 let flags = sys::system_suspend(self.handle("system")?, &self.request)?;
-                if flags & pm::KERNEL_READY == 0 || flags & !(pm::KERNEL_READY | pm::RESUMED) != 0 { return Err(Error::Busy); }
-                if stage == KernelEnter && flags & pm::RESUMED == 0 {
-                    println!("system-pmcheck: sleep write returned without a FACS wake");
-                    return Err(Error::Busy);
-                }
-                self.kernel_ready = true;
+                if flags != pm::KERNEL_READY { return Err(Error::Busy); }
                 println!("system-pmcheck: kernel flags {flags:#x}");
                 Ok(())
             }
+            KernelEnter => Err(Error::InvalidArgs),
         }?;
         println!("system-pmcheck: completed {stage:?}");
         // Separate private phase acknowledgements in the external 5fps camera
@@ -163,6 +160,20 @@ impl Backend for Native<'_> {
         let _ = sys::close(notify);
         if pause != Err(Error::TimedOut) { return Err(Error::Busy); }
         Ok(())
+    }
+    fn enter(&mut self) -> Result<EnterOutcome, Error> {
+        println!("system-pmcheck: begin KernelEnter");
+        self.request.operation = pm::ENTER;
+        self.kernel_ready = false;
+        let flags = sys::system_suspend(self.handle("system")?, &self.request)?;
+        let outcome = match flags {
+            pm::KERNEL_READY => EnterOutcome::NoSleep,
+            value if value == (pm::KERNEL_READY | pm::RESUMED) => EnterOutcome::Resumed,
+            _ => return Err(Error::Busy),
+        };
+        self.kernel_ready = true;
+        println!("system-pmcheck: completed KernelEnter: {outcome:?}, flags {flags:#x}");
+        Ok(outcome)
     }
 }
 fn main(handle: Handle) -> i32 {
@@ -178,24 +189,49 @@ fn main(handle: Handle) -> i32 {
     }
     let window = bootstrap.handle("window").is_some();
     let touch = bootstrap.handle("touch").is_some();
-    if let Err((stage, error)) = system_pmcheck::run(&mut native, mode, window, touch) {
-        if mode == Mode::AcpiAbort && matches!(stage, Stage::AcpiPrepare | Stage::AcpiArm | Stage::AcpiAbort) {
-            println!("system-pmcheck: preparation failed at {stage:?}: {error:?}; attempting checked firmware abort");
-            match system_pmcheck::recover_preparation(&mut native, stage, window, touch) {
-                Ok(()) => {
-                    println!("system-pmcheck: preparation failed; checked abort restored firmware and drivers");
-                    // Give the external observer time to capture the failure.
-                    let notify = sys::notify_create().expect("failure observation");
-                    let _ = sys::notify_wait(notify, sys::after_ms(5000));
-                    return 1;
+    let outcome = match system_pmcheck::run(&mut native, mode, window, touch) {
+        Ok(outcome) => outcome,
+        Err((stage, error)) => {
+            if mode == Mode::AcpiAbort && matches!(stage, Stage::AcpiPrepare | Stage::AcpiArm | Stage::AcpiAbort) {
+                println!("system-pmcheck: preparation failed at {stage:?}: {error:?}; attempting checked firmware abort");
+                match system_pmcheck::recover_preparation(&mut native, stage, window, touch) {
+                    Ok(()) => {
+                        println!("system-pmcheck: preparation failed; checked abort restored firmware and drivers");
+                        // Give the external observer time to capture the failure.
+                        let notify = sys::notify_create().expect("failure observation");
+                        let _ = sys::notify_wait(notify, sys::after_ms(5000));
+                        return 1;
+                    }
+                    Err((cleanup, error)) => println!("system-pmcheck: checked recovery stopped at {cleanup:?}: {error:?}"),
                 }
-                Err((cleanup, error)) => println!("system-pmcheck: checked recovery stopped at {cleanup:?}: {error:?}"),
+            }
+            println!("system-pmcheck: stopped at {stage:?}: {error:?}; retaining service capabilities until reset");
+            let notify = sys::notify_create().expect("retention wait");
+            loop { let _ = sys::notify_wait(notify, dross_rt::FOREVER); }
+        }
+    };
+    if outcome == RunOutcome::PreflightValidated {
+        println!("system-pmcheck: preflight validated; all participants retained until planned reset");
+        if let Some(ready) = bootstrap.handle("ready") {
+            if let Err(error) = sys::channel_write(ready, b"system-pmcheck validated\n", &[]) {
+                println!("system-pmcheck: validation delivery failed {error:?}; retaining capabilities");
             }
         }
-        println!("system-pmcheck: stopped at {stage:?}: {error:?}; retaining service capabilities until reset");
-        let notify = sys::notify_create().expect("retention wait");
+        let notify = sys::notify_create().expect("validated preflight retention");
         loop { let _ = sys::notify_wait(notify, dross_rt::FOREVER); }
     }
-    println!("system-pmcheck: {mode:?} completed; external desktop/input/network verification required");
+    println!("system-pmcheck: {outcome:?}; external desktop/input/network verification required");
+    let acknowledgement: &[u8] = if outcome == RunOutcome::NoSleepRestored {
+        b"system-pmcheck no-sleep-restored\n"
+    } else {
+        b"system-pmcheck ready\n"
+    };
+    if let Some(ready) = bootstrap.handle("ready") {
+        if let Err(error) = sys::channel_write(ready, acknowledgement, &[]) {
+            println!("system-pmcheck: completion delivery failed {error:?}; retaining service capabilities until reset");
+            let notify = sys::notify_create().expect("completion retention wait");
+            loop { let _ = sys::notify_wait(notify, dross_rt::FOREVER); }
+        }
+    }
     0
 }

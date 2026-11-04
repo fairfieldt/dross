@@ -19,12 +19,16 @@ The stages are deliberately separate:
 - `stage=acpi-abort`: pause the GPU and both USB controllers, run ACPI
   Prepare/Arm/Abort, then restore the drivers. No kernel sleep or PCI gate.
 - `stage=preflight`: additionally freeze PCI and validate the prepared
-  platform through the kernel. Restore PCI, cancel ACPI preparation, thaw
-  the PCI gate, then restore the drivers. No SLP_EN write.
+  platform through the kernel. It then retains all participants for a planned
+  reset: no PCI Restore/Thaw, firmware abort, driver resume or SLP_EN write.
+  Validation is not an attestation that the kernel entry boundary restored
+  IOMMU/IRQ/CPU state.
 - `stage=sleep`: enter the privileged kernel boundary after preflight.
-  Success requires a real FACS wake and completed CPU/IOMMU/IRQ restoration.
-  Then restore PCI decoding with DMA off, run ACPI WakeComplete, thaw the
-  PCI gate, resume drivers, and repaint the retained compositor if supplied.
+  A real FACS wake and completed CPU/IOMMU/IRQ restoration permit PCI decoding
+  restoration with DMA off, ACPI WakeComplete, PCI thaw, driver resume and
+  repaint of the retained compositor if supplied. A checked ENTER return with
+  KERNEL_READY alone instead runs ACPI Abort between PCI Restore and Thaw.
+  That complete recovery is reported as NoSleepRestored, never S3 success.
 
 Every reply must have its exact framing, operation/sequence/epoch, success
 status, and expected state. Attached handles are closed and rejected.
@@ -70,5 +74,42 @@ to 6,582–6,721 exact frames per 15 seconds, compared with the earlier 1,340 at
 200 MHz. Post-cycle voltage, power and idle clocks remain abnormal and work
 remains 26–28% below cold startup. Full system sleep has not yet been tested.
 
-The optional touch path has CPU ordering/failure coverage. Native touch pause,
-resume and input survival require their own hardware evidence.
+The optional touch path has CPU ordering/failure coverage. Boots86/87/92
+accepted its pause and resume acknowledgements. Physical input after this
+cycle still requires separate evidence.
+
+## Gated test images
+
+Supply optional `ready` and launch the coordinator with `native`, followed by
+init's `require`, so later checks cannot run after an uncertain transition:
+
+```text
+channel platform-ready
+native system-pmcheck @platform-ready=ready ...
+require platform-ready 45000 73797374656d2d706d636865636b2072656164790a
+```
+
+The exact `system-pmcheck ready\n` acknowledgement is sent only after every
+requested stage succeeds. Failure to deliver it retains all service endpoints
+until reset. A later display check is not evidence that the power graph passed;
+boot88 exposed this distinction when keyboard resume failed while a separate
+window fixture still completed. Boot92 accepted this exact completion gate,
+the dock keyboard's checked leaf reset, touch resume, later window checks and
+an exact 1 MiB Ethernet round trip. Its separate retained Vulkan client was
+missing from the image; that check was not accepted. Boot91 accepted the
+smaller GPU fixture's corresponding completion gate.
+
+Preflight uses a distinct exact acknowledgement, `system-pmcheck validated\n`
+(`73797374656d2d706d636865636b2076616c6964617465640a`). Its image must require
+that marker and reset, without later device checks. The coordinator stays alive
+with every capability retained. It never sends the full-graph-ready marker in
+this mode. Boot93 stopped safely at PCI Freeze before reaching kernel
+validation on an Unsupported capability/layout check. The accompanying BME
+rows are ordinary selected PCI bridges, not proof of an unowned DMA owner.
+No kernel preflight or physical sleep was accepted from that run.
+
+Only an exact successful ENTER return can grant PCI restoration authority.
+The host model covers both ENTER outcomes and failure at each recovery stage.
+`system-pmcheck no-sleep-restored\n` is the distinct acknowledgement after a
+complete no-sleep recovery; a sleep-success image must not accept it as ready.
+This native ENTER path still needs hardware evidence.
