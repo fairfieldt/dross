@@ -294,3 +294,28 @@ Network bootstrapping uses `channel ethernet`, `netservice network`, dock
 and `gateway` values. The internal controller still runs as a second usbd
 instance (`controller=0x0404`). HID enumeration and decoder checks passed;
 physical typing/pointing has not been observed while the operator is away.
+
+## Interactive watchdog
+
+`deck-watchdog` feeds the loader's already-armed 120-second EFCH timer once per
+second. It verifies the LCD Deck GPU/SMBus IDs, decode, ACPI alias, resolution,
+running state and countdown before writing; every trigger must reload 119–120
+seconds. It receives only the explicit 4 KiB MMIO resource, not all physical
+memory. It never changes the timeout, enables decode or disarms recovery.
+
+Boot 46 ran the interactive GPU shell past 187 seconds. The test service fed
+for 140 seconds, then stopped. The watchdog subsequently reset the Deck before
+init's 330-second fallback; SteamOS reported watchdog bootstatus 32. Evidence
+includes `kmsg-fed.txt`, `kmsg-before-expiry.txt`, `interactive.png` and
+`recovery.txt` under `results/deck-20261103/boot46`. A missing/hung feeder or
+stalled OS therefore still permits hardware recovery. This does not detect
+every application stall while the separate feeder remains healthy; SSH can
+restart a driver or reboot a responsive OS.
+
+The explicit init directives used here are `physical NAME BASE SIZE` (a
+page-aligned subresource) and `channel NAME SENDERS` (duplicated sender end,
+then one receiver). Existing two-token channel declarations keep one sender.
+Both xHCI drivers send seat events to the GPU session. Per-controller pointer
+state and held-key policy remain in usbd; a centralized multi-device seat is
+not implemented. The AMD-IOMMU QEMU run with two USB hubs passed native/API,
+DMA-fault, keyboard and mouse regression checks after these init changes.

@@ -27,9 +27,27 @@ fn main(boot: Handle) -> i32 {
     // `channel NAME` makes a channel; `@NAME=HANDLE` on a start or check line gives that program the next end of
     // it as bootstrap handle HANDLE (so a driver and its client can be connected, e.g. ethd and netd).
     let mut channels: Channels = alloc::vec::Vec::new();
-    for w in all.iter().filter(|w| w[0] == "channel" && w.len() == 2) {
+    for w in all.iter().filter(|w| w[0] == "channel" && (2..=3).contains(&w.len())) {
+        let senders = w.get(2).map_or(Some(1), |s| s.parse::<usize>().ok());
+        let Some(senders) = senders.filter(|s| (1..=16).contains(s)) else {
+            println!("init.conf: invalid channel sender count"); ok = false; continue;
+        };
         let (a, b) = sys::channel_create().unwrap();
-        channels.push((w[1], alloc::vec![b, a]));
+        let mut ends = alloc::vec![b, a];
+        for _ in 1..senders { ends.push(sys::dup(a, rights::ALL).expect("channel sender")); }
+        channels.push((w[1], ends));
+    }
+    // Delegate only the explicitly configured physical range to a fixed-MMIO
+    // driver (for example, the EFCH watchdog), rather than all physical memory.
+    for w in all.iter().filter(|w| w[0] == "physical" && w.len() == 4) {
+        let number = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse::<u64>(), |s| u64::from_str_radix(s, 16));
+        let range = number(w[2]).ok().zip(number(w[3]).ok());
+        let cap = range.filter(|(base, size)| *size != 0 && base % 4096 == 0 && size % 4096 == 0)
+            .and_then(|(base, size)| sys::resource_sub(b.handle("resource/physical")?, base, size).ok());
+        match cap {
+            Some(cap) => channels.push((w[1], alloc::vec![cap])),
+            None => { println!("init.conf: invalid physical resource {}", w[1]); ok = false; }
+        }
     }
     // `mount NAME PATH`: a channel whose one end serves a read-only filesystem at PATH (Unix kernels); the other
     // end goes to the filesystem server as `@NAME=service`.
@@ -178,7 +196,7 @@ fn main(boot: Handle) -> i32 {
                 let _ = sys::notify_wait(sys::notify_create().unwrap(), sys::after_ms(ms));
             }
             "reboot" => reboot = true,
-            "channel" | "netservice" | "mount" => {}
+            "channel" | "netservice" | "mount" | "physical" => {}
             "start" | "native" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take().unwrap();
