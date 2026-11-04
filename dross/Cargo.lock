@@ -66,6 +66,7 @@ version = "0.1.0"
 name = "dross-boot"
 version = "0.1.0"
 dependencies = [
+ "acpi-tables",
  "bootinfo",
  "log",
  "uefi",
@@ -162,6 +163,13 @@ name = "pcid"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "platform-smoke"
+version = "0.1.0"
+dependencies = [
  "dross-rt",
 ]
 

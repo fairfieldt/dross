@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Build an isolated, bundled Deck CPU/timer test. Does not publish or select any boot entry."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'target/deck-smoke'
+
+def run(args, **kwargs):
+    subprocess.run(args, cwd=ROOT, check=True, **kwargs)
+
+def main():
+    OUT.mkdir(parents=True, exist_ok=True)
+    target = OUT / 'cargo'
+    run(['cargo', 'build', '-p', 'dross', '-p', 'platform-smoke', '--release',
+         '--target', 'x86_64-unknown-none', '--target-dir', str(target)])
+    files = {'dross.elf': (target / 'x86_64-unknown-none/release/dross').read_bytes(),
+             'init': (target / 'x86_64-unknown-none/release/platform-smoke').read_bytes(),
+             'watchdog.seconds': b'120\n'}
+    bundle = OUT / 'bundle'
+    with bundle.open('wb') as stream:
+        stream.write(b'DROSSBND')
+        for name, data in files.items():
+            encoded = name.encode()
+            stream.write(struct.pack('<H', len(encoded)) + encoded + struct.pack('<Q', len(data)) + data)
+        stream.write(struct.pack('<H', 0))
+    run(['cargo', 'build', '-p', 'dross-boot', '--release', '--features', 'bundle',
+         '--target', 'x86_64-unknown-uefi', '--target-dir', str(target)],
+        env={**os.environ, 'DROSS_BUNDLE': str(bundle)})
+    loader = OUT / 'DROSS.EFI'
+    shutil.copy2(target / 'x86_64-unknown-uefi/release/dross-boot.efi', loader)
+    manifest = {name: {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()} for name, data in files.items()}
+    manifest['DROSS.EFI'] = {'bytes': loader.stat().st_size, 'sha256': hashlib.sha256(loader.read_bytes()).hexdigest()}
+    (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(loader)
+
+if __name__ == '__main__':
+    main()

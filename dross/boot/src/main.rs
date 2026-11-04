@@ -8,6 +8,8 @@
 
 extern crate alloc;
 
+mod watchdog;
+
 use bootinfo::{BootInfo, Framebuffer, Module, PixelFormat, Region, DIRECT_MAP, EFI_KERNEL_TYPE, MAX_MODULES, MAX_REGIONS};
 use core::arch::asm;
 use core::ptr;
@@ -146,21 +148,27 @@ fn main() -> Status {
 
     // Highest address in the memory map, MMIO included, rounded up to 1 GiB; at least 4 GiB so the local
     // APIC, I/O APICs, HPET and ECAM below 4 GiB are covered.
+    let framebuffer = framebuffer();
     let phys_limit = {
         let mm = boot::memory_map(MemoryType::LOADER_DATA).expect("no memory map");
-        mm.entries().map(|d| d.phys_start + d.page_count * PAGE).max().unwrap_or(0).max(1 << 32).next_multiple_of(1 << 30)
+        mm.entries().map(|d| d.phys_start + d.page_count * PAGE).max().unwrap_or(0)
+            .max(framebuffer.base.checked_add(framebuffer.size).expect("framebuffer address overflow"))
+            .max(1 << 32).next_multiple_of(1 << 30)
     };
 
     let tables = Tables { pml4: Tables::table() };
-    // Direct map with 2 MiB pages, shared by the identity half (PML4 slot 0) and the direct map (slot 256).
+    // Direct map with 2 MiB pages. Firmware MMIO descriptors can extend beyond one 512 GiB PML4 slot.
+    assert!(phys_limit <= 1 << 46, "firmware physical map exceeds 64 TiB");
     for addr in (0..phys_limit).step_by(1 << 21) {
-        let pdpt = Tables::next(tables.pml4, (DIRECT_MAP >> 39) & 511);
+        let pdpt = Tables::next(tables.pml4, ((DIRECT_MAP + addr) >> 39) & 511);
         let pd = Tables::next(pdpt, (addr >> 30) & 511);
         // SAFETY: as in `Tables::next`.
         unsafe { *Tables::entry(pd, (addr >> 21) & 511) = addr | PRESENT | WRITABLE | HUGE };
     }
     // SAFETY: as above.
-    unsafe { *Tables::entry(tables.pml4, 0) = *Tables::entry(tables.pml4, (DIRECT_MAP >> 39) & 511) };
+    for slot in 0..phys_limit.div_ceil(1 << 39) {
+        unsafe { *Tables::entry(tables.pml4, slot) = *Tables::entry(tables.pml4, (DIRECT_MAP >> 39 & 511) + slot) };
+    }
     // The kernel image at its link address, with its segments' permissions.
     for s in elf.loads() {
         let mut flags = 0;
@@ -184,12 +192,15 @@ fn main() -> Status {
     let rsdp = uefi::system::with_config_table(|t: &[ConfigTableEntry]| {
         t.iter().find(|e| e.guid == ConfigTableEntry::ACPI2_GUID).map_or(0, |e| e.address as u64)
     });
-    let framebuffer = framebuffer();
+    let watchdog = watchdog::prepare(rsdp, &modules);
+    if let Some(w) = &watchdog { w.arm(); }
     info!("rsdp {:#x}, framebuffer {}x{} at {:#x}, direct map up to {} GiB", rsdp, framebuffer.width, framebuffer.height, framebuffer.base, phys_limit >> 30);
     info!("leaving boot services");
 
     // SAFETY: nothing from boot services is used after this point.
     let mm = unsafe { boot::exit_boot_services(None) };
+    // Firmware may disable its hardware watchdog while leaving boot services.
+    if let Some(w) = &watchdog { w.arm(); }
 
     // SAFETY: info_phys is a zeroed allocation of `info_pages` pages, identity-mapped.
     let bi = unsafe { &mut *(info_phys as *mut BootInfo) };

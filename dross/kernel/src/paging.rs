@@ -35,7 +35,7 @@ fn table(phys: u64) -> &'static mut [u64; 512] {
 pub fn init_kernel_space() {
     let pml4 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
     let t = table(pml4);
-    t[0] = 0;
+    t[..256].fill(0);
     for slot in 256..512 {
         if t[slot] & 1 == 0 {
             t[slot] = mem::alloc_phys_zeroed(1) | (F::PRESENT | F::WRITABLE).bits();

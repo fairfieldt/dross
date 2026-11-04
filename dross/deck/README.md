@@ -1,0 +1,85 @@
+# Steam Deck LCD bring-up
+
+Worktree: `../dross-deck`, branch `deck-bringup`, based on `9a19f83`. The other
+worktree has unrelated kernel changes and is intentionally left alone.
+
+The target is Oscar's GPU compositor, USB keyboard/mouse and wired Ethernet.
+Wi-Fi and handheld power management are additional goals. This is an early
+platform port; a successful EFI loader is not a working GPU or network driver.
+
+## Hardware and recovery
+
+Test unit: Jupiter LCD, BIOS F7A0131, AMD Van Gogh `1002:163f`, eight logical CPUs.
+The Anker A8380 dock contains an RTL8153 (`0bda:8153`) and VIA USB hubs.
+The removable SanDisk Cruzer has serial `4C530000270104204405` and FAT UUID
+`1E41-5AEB` (`DROSSBOOT`). Resolve by identity, never by a remembered `/dev/sdX`:
+enumeration order changes across boots. SteamOS is on the Kingston NVMe disk.
+
+SSH is `deck@192.168.0.206` on Ethernet (`192.168.0.94` is Wi-Fi). The SSH host
+key was enrolled under the Wi-Fi address, so use `-o HostKeyAlias=192.168.0.94`
+with the wired address. There is no known tailnet hostname for this Deck. The
+tailnet machine named `steamdeck` is a different computer.
+
+Passwordless sudo is configured by the owner in
+`/etc/sudoers.d/zz-deck-nopasswd`. SSH is enabled at boot.
+
+macOS Shortcuts `computer2poweroff` and `computer2poweron` operate the charger's
+smart plug. AC attach was proven without a button press after a clean shutdown,
+20 seconds to finish shutdown, 15 seconds with the plug off, then power on.
+This does not turn off a hung Deck while its battery is connected. Allow several
+minutes for recovery, not just a short SSH timeout.
+
+SteamOS exposes `/dev/watchdog0` (SP5100 TCO, MMIO `fed80b00`) and
+`/dev/watchdog1` (WDAT, table-defined MMIO `feb00000`). Both intentional Linux
+expiry tests returned to SteamOS. The first WDAT-enabled EFI/dross attempt
+failed to recover after handoff; post-EBS arming is implemented but needs a
+physical retest. Do not assume the Linux test proves handoff recovery.
+
+The Logitech C922 (`046d:085c`) on the development Mac sees the whole screen.
+Capture a frame with `sh scripts/deck-camera.sh OUTPUT.jpg` from the repository
+root. Use bounded continuous FFmpeg captures for short boot attempts so no
+transient console output is missed. Firmware renders in the panel's portrait
+800x1280 orientation; camera frames may need rotation for inspection.
+
+## Isolated first image
+
+From `dross/`, run `python3 deck/build.py`. It writes only
+`target/deck-smoke/`: kernel, native `platform-smoke` as init, a 120-second
+`watchdog.seconds` module and the bundled EFI loader `DROSS.EFI`, with a hash
+manifest. The native program waits for a notification deadline for 20 seconds,
+then asks the kernel to reset. It does not touch PCI or start DMA devices.
+
+The image lives at `EFI/DROSS/DROSS.EFI` on the Cruzer. Test entry `BootD030`
+was created using `efibootmgr --create-only`; BootOrder remains
+`0000,2001,2002,2003`. Select tests with BootNext, never by replacing the default
+SteamOS entry. Verify the USB serial, image hash and absence of an existing
+BootNext before each attempt. Unmount and sync the USB filesystem first.
+
+## Evidence and remaining work
+
+Source, machine inventory, ACPI tables and camera frames are archived under
+`results/deck-20261103` outside this branch.
+
+The initial emulated AMD boot exposed a loader bug above 512 GiB. The direct map
+now uses all needed PML4 slots, and kernel paging clears the whole identity
+half. An eight-CPU AMD QEMU boot subsequently reached native init and returned
+successfully. The Deck's high framebuffer BAR also needs explicit coverage:
+its GOP address may lie outside firmware memory-map descriptors. That correction
+is built but not yet verified on the unit.
+
+The first physical attempt reached the loader and hung at kernel entry. It did
+not reach `boot ok`. A forced power-button recovery is required before the next
+attempt; a camera-visible logo does not establish kernel progress.
+
+The firmware table inventory contains neither IVRS nor a visible IOMMU PCI
+function; SteamOS also boots with `amd_iommu=off`. The missing IVRS table is a
+firmware issue, not just that Linux command-line option. Device DMA support needs
+AMD IOMMU discovery and a backend, plus verification of the Deck's firmware
+configuration. Do not bypass isolation to get a driver running.
+
+After CPU/timer/framebuffer acceptance, proceed to portrait-panel orientation,
+AMD IOMMU, USB hub traversal and the dock's RTL8153 network interface. Existing
+`usbd` supports boot HID on root ports; the Anker adds hub traversal and a bulk
+USB device. gpud currently imports only SI hardware blocks. Van Gogh needs modern
+GFX/GMC/IH/SDMA, firmware/PSP/SMU handling, APU memory support and a new display
+handoff. Preserve the D700 path while extending the platform and driver.
