@@ -530,8 +530,11 @@ pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<N
         let credentials = state(p).credentials.lock();
         (credentials.uid[1], credentials.gid[1])
     };
-    let (_, parent_node) = lookup_as(p, parent(&path), true)?;
+    let (at, parent_node) = lookup_as(p, parent(&path), true)?;
     if let Some(r) = &parent_node.remote {
+        // ext4_dir_mk succeeds on a directory that exists, and the tree doesn't know of entries it hasn't listed.
+        list(&parent_node, &at)?;
+        if TREE.lock().nodes.contains_key(&path) { return Err(EEXIST); }
         let name = path.rsplit('/').next().ok_or(EINVAL)?;
         let remote_path = alloc::format!("{}/{}", r.path.lock().trim_end_matches('/'), name);
         r.mount.create(&remote_path, mode, uid, gid, &data)?;

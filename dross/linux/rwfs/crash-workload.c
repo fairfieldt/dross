@@ -148,7 +148,8 @@ static void sectors(int k, int mapped) {
 static void noise(void) {
     switch (rnd() % 7) {
     case 0: {
-        char *d = at("%s/d%u", root, (unsigned)(rnd() % 8));
+        char d[256];
+        snprintf(d, sizeof d, "%s/d%u", root, (unsigned)(rnd() % 8));
         if (mkdir(d, 0755) && errno != EEXIST) die("mkdir", d);
         for (unsigned i = 0, n = rnd() % 16; i < n; i++) {
             char *f = at("%s/n%u", d, i);
@@ -160,7 +161,8 @@ static void noise(void) {
         break;
     }
     case 1: {
-        char *d = at("%s/d%u", root, (unsigned)(rnd() % 8));
+        char d[256];
+        snprintf(d, sizeof d, "%s/d%u", root, (unsigned)(rnd() % 8));
         for (unsigned i = 0; i < 16; i++) { char *f = at("%s/n%u", d, i); if (unlink(f) && errno != ENOENT && errno != ENOTDIR) die("unlink", f); }
         if (rmdir(d) && errno != ENOENT && errno != ENOTEMPTY) die("rmdir", d);
         break;
@@ -199,7 +201,8 @@ static void noise(void) {
     }
     case 6: {
         char *f = at("%s/b%u", root, (unsigned)(rnd() % 2));
-        if (truncate(f, rnd() % (1 << 20) + 24) && errno != ENOENT) die("truncate", f);
+        struct stat st;
+        if (!stat(f, &st) && st.st_size > 24 && truncate(f, 24 + rnd() % (st.st_size - 24))) die("truncate", f);
         break;
     }
     }
@@ -209,7 +212,9 @@ static void check_tree(const char *dir, const char *shown_dir) {
     DIR *d = opendir(dir);
     if (!d) die("opendir", dir);
     struct dirent *e;
-    while ((e = readdir(d))) {
+    for (;;) {
+        errno = 0;
+        if (!(e = readdir(d))) { if (errno) { failed = 1; say("CW bad %s readdir errno %d", shown_dir, errno); } break; }
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         char path[256], shown[256];
         snprintf(path, sizeof path, "%s/%s", dir, e->d_name);

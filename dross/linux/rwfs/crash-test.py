@@ -103,8 +103,10 @@ def check_tree(root, model):
                 seeds[name] = seed
                 if size != len(data):
                     bad.append(f'{name}: {len(data)} bytes, header says {size}')
-            if data[24:] != expected(24, len(data) - 24, seed):
-                bad.append(f'{name}: content')
+            want = expected(24, len(data) - 24, seed)
+            if data[24:] != want:
+                at = next(i for i in range(len(want)) if data[24 + i] != want[i]) + 24
+                bad.append(f'{name}: content differs at {at} of {len(data)}, seed {seed}, got {data[at:at + 16].hex()} want {expected(at, 16, seed).hex()}')
     for name, allowed in model.allowed.items():
         here_seed = seeds.get(name, 0)
         if here_seed not in allowed:
@@ -220,11 +222,14 @@ def sample_log(log_path, base, model, work, rng, samples, report):
 
 class Worker:
     def __init__(self, index, args, esp, firmware, out, seed):
-        self.index, self.args, self.esp, self.firmware, self.out = index, args, esp, firmware, out / f'w{index}'
+        self.index, self.args, self.firmware, self.out = index, args, firmware, out / f'w{index}'
         self.out.mkdir(parents=True, exist_ok=True)
         self.rng = random.Random(seed)
         self.work = Path(tempfile.mkdtemp(prefix=f'crash{index}-', dir=args.scratch))
         self.image = self.work / 'disk.img'
+        # QEMU's FAT view of a directory is writable only per directory, and firmware wants it writable.
+        self.esp = self.work / 'esp'
+        shutil.copytree(esp, self.esp)
         self.failures = []
         self.iterations = self.samples = 0
         self.kills = {}
@@ -244,7 +249,7 @@ class Worker:
         cmd = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi', '-cpu', 'IvyBridge,+x2apic', '-smp', str(self.args.smp), '-m', '1G',
                '-device', 'intel-iommu,intremap=off', '-device', 'qemu-xhci,id=xhci',
                '-drive', f'if=pflash,format=raw,readonly=on,file={self.firmware[0]}', '-drive', f'if=pflash,format=raw,file={vars_}',
-               '-drive', f'format=raw,file=fat:ro:{self.esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+               '-drive', f'format=raw,file=fat:rw:{self.esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
                '-blockdev', f'driver=nbd,node-name=stick,server.type=unix,server.path={sock},export=disk', '-device', 'usb-storage,bus=xhci.0,drive=stick',
                '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none', '-monitor', 'none']
         return disk, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, errors='replace')
@@ -257,12 +262,25 @@ class Worker:
         log = nbddisk.Log(log_path)
         disk, qemu = self.boot(log)
         console = self.out / 'last-console.log'
-        run_model = model.copy()
-        live_model = model.copy()
+        state = {'live': model.copy(), 'run': model.copy()}
         have = {}
         synced = threading.Event()
         problems = []
         tail = []
+
+        def recovered():
+            # What the guest found after recovery must be allowed, and the run goes on from it.
+            seeds = {k: v[0] for k, v in have.items() if '/' not in k and k[0] == 'f'}
+            for name, allowed in model.allowed.items():
+                if seeds.get(name, 0) not in allowed:
+                    problems.append(f'guest found {name}: seed {seeds.get(name, 0)}, allowed {sorted(allowed)[:6]}')
+            for name, length in model.logs.items():
+                if have.get(name, (0, 0))[1] < length:
+                    problems.append(f'guest found {name}: {have.get(name, (0, 0))[1]} bytes < durable {length}')
+            for name in model.allowed:
+                model.allowed[name] = {seeds.get(name, 0)}
+            state['live'] = model.copy()
+            state['run'] = model.copy()
 
         def reader():
             with open(console, 'w') as f:
@@ -280,9 +298,10 @@ class Worker:
                         elif w[1] == 'bad':
                             problems.append(line)
                         elif w[1] == 'synced':
+                            recovered()
                             synced.set()
-                        elif w[1] != 'have':
-                            live_model.line(line)
+                        else:
+                            state['live'].line(line)
                     elif 'panic' in line or 'checks FAILED' in line:
                         problems.append(line)
         thread = threading.Thread(target=reader, daemon=True)
@@ -292,23 +311,7 @@ class Worker:
             time.sleep(0.05)
         booted = synced.is_set()
         if booted:
-            # What the guest found after recovery must be allowed too.
-            seeds = {k: v[0] for k, v in have.items() if not '/' in k and k[0] == 'f'}
-            for name, allowed in model.allowed.items():
-                if seeds.get(name, 0) not in allowed:
-                    problems.append(f'guest found {name}: seed {seeds.get(name, 0)}, allowed {sorted(allowed)[:6]}')
-            for name, length in model.logs.items():
-                if have.get(name, (0, 0))[1] < length:
-                    problems.append(f'guest found {name}: {have.get(name, (0, 0))[1]} bytes < durable {length}')
-            for name in model.allowed:
-                model.allowed[name] = {seeds.get(name, 0)}
-            live_model = model.copy()
-            live_model.logs = dict(model.logs)
-            live_model.sectors = dict(model.sectors)
-            run_model = model.copy()
-            # The next run's log starts from here, so a sample before this line uses the model after recovery.
-            wait = self.rng.uniform(0.05, self.args.max_run)
-            time.sleep(wait)
+            time.sleep(self.rng.uniform(0.05, self.args.max_run))
         else:
             problems.append('no sync within the boot timeout: ' + ''.join(tail[-10:]))
         qemu.kill()
@@ -316,6 +319,7 @@ class Worker:
         thread.join(timeout=5)
         qemu.stdout.close()
         log.close()
+        live_model, run_model = state['live'], state['run']
         mode = self.rng.choice(['none', 'all', 'random', 'random', 'prefix'])
         pending = len(disk.pending)
         disk.crash(lambda p: subset(self.rng, p, mode))
@@ -326,6 +330,7 @@ class Worker:
             self.report('boot or guest', problems)
             shutil.copy(self.image, self.out / f'fail-{len(self.failures)}.img')
             shutil.copy(console, self.out / f'fail-{len(self.failures)}-console.log')
+            shutil.copy(base, self.out / f'fail-{len(self.failures)}-before-boot.img')
             return False
         # Linux's view of what the crash left, on a copy.
         copy = self.work / 'copy.img'

@@ -86,6 +86,9 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
         time::ms_since(info.tsc_at_entry)
     );
     // Linux programs' files: the rootfs module and the firmware tables.
+    // The kernel's own directories exist with or without an archive: a root on disk needs none.
+    #[cfg(feature = "unix")]
+    linux::unix::vfs::init();
     if let Some(m) = info.modules().iter().find(|m| m.name() == "rootfs.tar") {
         // SAFETY: the loader's module pages, which are never freed.
         linux::init_rootfs(unsafe { core::slice::from_raw_parts(mem::virt(m.phys) as *const u8, m.size as usize) });
