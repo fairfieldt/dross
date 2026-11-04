@@ -45,7 +45,11 @@ pub fn packet(buffer: &[u8]) -> Result<Packet<'_>> {
         },
         signal_dbm: if w0 & (1 << 26) != 0 && phy.len() >= 3 && phy[0] & 15 == 1 {
             let signal = (phy[1].max(phy[2]) as i16 - 110).max(-120);
-            if signal <= 0 { Some(signal as i8) } else { None }
+            if signal <= 0 {
+                Some(signal as i8)
+            } else {
+                None
+            }
         } else {
             None
         },
@@ -59,6 +63,9 @@ pub struct Beacon<'a> {
     pub interval: u16,
     pub capability: u16,
     pub rsn: Option<&'a [u8]>,
+    pub rsnxe: Option<&'a [u8]>,
+    pub rates: &'a [u8],
+    pub extended_rates: &'a [u8],
 }
 /// A received MPDU without FCS. Reject malformed/truncated information elements
 /// instead of letting an AP-provided length cross the received packet boundary.
@@ -70,12 +77,18 @@ pub fn beacon(bytes: &[u8]) -> Result<Option<Beacon<'_>>> {
     if control & 0x00fc != 0x0080 && control & 0x00fc != 0x0050 {
         return Ok(None);
     }
-    if control & 0x0303 != 0 || bytes.len() < 36 {
+    if control & 0xc703 != 0 || bytes.len() < 36 {
         return Err(Error::Truncated);
+    }
+    if bytes[22] & 15 != 0 || bytes[10..16] != bytes[16..22] {
+        return Err(Error::InvalidFrame);
     }
     let mut ssid = None;
     let mut channel = None;
     let mut rsn = None;
+    let mut rsnxe = None;
+    let mut rates = None;
+    let mut extended_rates = None;
     let mut pos = 36;
     while pos < bytes.len() {
         let id = *bytes.get(pos).ok_or(Error::Truncated)?;
@@ -89,7 +102,30 @@ pub fn beacon(bytes: &[u8]) -> Result<Option<Beacon<'_>>> {
                 ssid = Some(value)
             }
             3 if length == 1 => channel = Some(value[0]),
-            48 => rsn = Some(value),
+            1 => {
+                if !(1..=8).contains(&length) || rates.is_some() {
+                    return Err(Error::InvalidFrame);
+                }
+                rates = Some(value);
+            }
+            50 => {
+                if extended_rates.is_some() {
+                    return Err(Error::InvalidFrame);
+                }
+                extended_rates = Some(value);
+            }
+            48 => {
+                if rsn.is_some() {
+                    return Err(Error::InvalidFrame);
+                }
+                rsn = Some(value);
+            }
+            244 => {
+                if value.is_empty() || rsnxe.is_some() {
+                    return Err(Error::InvalidFrame);
+                }
+                rsnxe = Some(value);
+            }
             61 if length >= 1 && channel.is_none() => channel = Some(value[0]),
             _ => {}
         }
@@ -102,6 +138,9 @@ pub fn beacon(bytes: &[u8]) -> Result<Option<Beacon<'_>>> {
         interval: u16::from_le_bytes(bytes[32..34].try_into().unwrap()),
         capability: u16::from_le_bytes(bytes[34..36].try_into().unwrap()),
         rsn,
+        rsnxe,
+        rates: rates.unwrap_or(&[]),
+        extended_rates: extended_rates.unwrap_or(&[]),
     }))
 }
 #[cfg(test)]
@@ -132,6 +171,7 @@ mod tests {
         let mut b = std::vec![0u8;36];
         b[0] = 0x80;
         b[16..22].copy_from_slice(&[2, 3, 4, 5, 6, 7]);
+        b[10..16].copy_from_slice(&[2, 3, 4, 5, 6, 7]);
         b[32] = 100;
         b.extend_from_slice(&[0, 4, b'd', b'e', b'c', b'k', 3, 1, 48, 48, 2, 1, 0]);
         let result = beacon(&b).unwrap().unwrap();

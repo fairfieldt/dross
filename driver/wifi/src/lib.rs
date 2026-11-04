@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright(c) 2018-2019 Realtek Corporation
 // Copyright(c) 2026 Tom Fairfield
-//! RTL8822CE's bounded register, efuse and firmware transport. The radio stays
-//! disabled during these bring-up operations. See PROVENANCE.md for Linux sources.
+//! RTL8822CE native register/firmware transport, passive radio, and station
+//! protocol helpers. See PROVENANCE.md for upstream source and hardware evidence.
 #![no_std]
+extern crate alloc;
 
 pub mod coex;
+pub mod credentials;
 pub mod efuse;
 pub mod firmware;
+pub mod h2c;
 pub mod power;
 pub mod radio;
+pub mod rfk;
+#[cfg(any(not(target_os = "none"), feature = "native"))]
+pub mod rsn;
 pub mod rx;
+pub mod station;
+pub mod tx;
+pub mod txpower;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -150,16 +159,34 @@ pub(crate) mod test_io {
         pub time: Cell<u64>,
         pub power: bool,
         pub llt_ready: bool,
+        pub txagc_report: bool,
         pub stuck: bool,
         pub efuse: Vec<u8>,
     }
     impl Io for Mock {
         fn read8(&self, r: u16) -> u8 {
+            if self.txagc_report {
+                if (0x3a00..=0x3a3f).contains(&r) {
+                    return 0;
+                }
+                if r == 0x2de8 {
+                    let selector = self.read32(0x1c7c);
+                    if selector & (1 << 23) != 0 && !self.stuck {
+                        let rate = ((selector >> 24) & 0x7f) as u16;
+                        return self.registers.get(&(0x3a00 + rate)).copied().unwrap_or(0) & 0x7f;
+                    }
+                    return 0;
+                }
+            }
             if self.power && r == 6 {
                 return 2;
             }
             let v = *self.registers.get(&r).unwrap_or(&0);
-            if self.power && r == 5 && !self.stuck { v & !3 } else { v }
+            if self.power && r == 5 && !self.stuck {
+                v & !3
+            } else {
+                v
+            }
         }
         fn read16(&self, r: u16) -> u16 {
             self.read8(r) as u16 | (self.read8(r + 1) as u16) << 8

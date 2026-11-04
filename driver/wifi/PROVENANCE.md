@@ -12,7 +12,8 @@ Hardware register definitions, PCIe power sequences, efuse record layout and
 Changes: Rust translation of the PCIe-only power entries and bounded register
 operations; strict checked firmware/efuse parsing; no Linux kernel API layer.
 The BB/RF remain in reset during probe/efuse/firmware diagnostics; the passive
-receiver enables them. A station MLME and security handshake are not yet implemented.
+receiver enables them. Station MLME and security integration is separate from
+the accepted passive milestones below.
 
 Firmware is a separate Realtek binary under linux-firmware's
 `LICENCE.rtlwifi_firmware.txt`, not BSD source. It is supplied as a read-only
@@ -24,6 +25,10 @@ bootstrap memory object rather than committed or built into this binary.
 `linux/` contains byte-identical upstream `rtw8822c.c`, `rtw8822c.h`,
 `rtw8822c_table.c`, `reg.h`, `bf.h`, `mac.c`, `mac.h`, `main.h` and `phy.c`
 from the commit above. [SHA256SUMS](linux/SHA256SUMS) records every input.
+The independent TX power subgraph additionally imports unchanged `phy.h`,
+`regd.c`, `regd.h`, `sar.c` and `sar.h` from the same commit. The RFK helper
+additionally imports unchanged `coex.c`, `fw.c`, `fw.h` and `util.c`. The descriptor
+oracle additionally imports unchanged `tx.c` and `tx.h`.
 All imported files offer the BSD-3-Clause license option. No modified Linux
 hardware source file is used.
 
@@ -38,14 +43,15 @@ AGC, RF A/B and calibration initialization arrays, and upstream page/queue table
 `shim/helpers.h` maps register access, masked access, RF direct/SIPI access,
 bounded polling/delay and backup restoration to native callbacks. Immutable trim
 reads reuse the exact 512-byte physical efuse image acquired before RF power-on.
-No Linux API shim, scheduler, mac80211 or cryptography is linked.
+The radio boundary does not emulate Linux scheduling or mac80211. Security
+uses the separate unchanged hostap source described below.
 
 `shim/entry.c` selects the upstream table interpreter/callbacks and implements
 the native receiver initialization order. Cut/package/PCIe/RFE matching runs in
 the unchanged upstream `check_positive` and `rtw_parse_tbl_phy_cond` routines. It performs generic MAC/FIFO setup, chip MAC
 setup, BB/AGC/RF/RFK loading, crystal/path programming, full upstream RF init and
-20 MHz channel setup. Dynamic DIG/CFO/adaptivity tracking, beamforming and TX power limit programming
-are not implemented. `coex.rs` provides the bounded Linux antenna path/grant
+20 MHz channel setup. Dynamic DIG/CFO/adaptivity tracking and beamforming are not implemented. TX
+power programming uses the independent unchanged PHY/PG/limit/SAR subgraph. `coex.rs` provides the bounded Linux antenna path/grant
 settings for passive RX with snapshot/restoration; full runtime Wi-Fi/Bluetooth
 coexistence policy is not implemented.
 This stage never submits an over-the-air TX packet. Before BB/RF enable and after
@@ -61,10 +67,101 @@ zero rejected over two seconds on channel48, with clean shutdown and exit0.
 The accepted binary hash is recorded in README.md. The unused diagnostic
 fallback filter phase was removed after this first-phase result; no expanded
 filter or candidate option remains. Station association and network traffic
-are still separate unfinished work.
+remain separate hardware milestones.
 
 The C build zero-initializes automatic variables. In particular, upstream DACK
 sampling may exhaust its bounded retry count with an incompletely filled local
 sample vector; zero initialization keeps that path deterministic. Hardware access
 still stops at the native total deadline, and nonfatal upstream calibration
 errors are counted in the diagnostic log.
+
+TX gain verification uses the RTL8822C rate-report register interface:
+selector1c7c bits30:24, enable bit23, and signed7-bit report2de8.
+This interface is corroborated by Realtek's published
+[PHY API](https://github.com/chewitt/RTL8822CS/blob/60cd82134d63aa9436b43c42933a86d6e5a191ba/hal/phydm/rtl8822c/phydm_hal_api8822c.c).
+The Rust adapter saves/restores the selector and verifies all four entries
+from each packed difference write. Direct aperture reads returned0 in
+`results/deck-20261104/boot63/native-checkpoint-log.txt`; that failed candidate
+readback was replaced with report-based verification.
+
+## Station security source
+
+`vendor/hostap2.12` contains selected unchanged source/header files from
+the official [wpa_supplicant2.12 archive](https://w1.fi/releases/wpa_supplicant-2.12.tar.gz),
+released2026-08-07. Archive SHA256:
+`08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6`.
+The selected BSD-licensed source is the RSN supplicant, PMKSA cache, WPA IE
+handling, common helpers and internal AES/SHA/HMAC/PBKDF2, together with the
+unchanged BSD [wlantest CCMP routines](https://w1.fi/cgit/hostap/plain/wlantest/ccmp.c?h=hostap_2_12)
+from tag `hostap_2_12`. The upstream license is in `README.upstream`; every
+imported input is recorded in `vendor/hostap2.12/SHA256SUMS`.
+
+`vendor/nanoprintf/nanoprintf.h` is unchanged from upstream commit
+`bebaecbeaf430e36a2d30d31a2fed4e098388c93`, SHA256
+`e9c82abd6a9448745ba38cd1aa02fb9d71430ef13d35d9384c54fc1a9f88a86d`.
+Its 0BSD license option is selected. It provides bounded integer/string
+formatting for the freestanding OS adapter; stdout/key debug is disabled.
+Floating-point and printf write-back formats are excluded.
+
+
+## Accepted TX gain and RSN boundaries
+
+`shim/txpower/generate.py` selects unchanged PHY power parsing, PGtype0,
+limit type5, efuse index arithmetic, DPD reduction, regulatory/SAR queries and
+the RTL8822C reference/difference writer. Its heap workspace records32 writes
+without I/O; `txpower.rs` validates the explicit US/RFE5/two-path/channel48/20MHz
+configuration before applying them. Gain indices use half-dB steps, but are
+not an EIRP measurement. Boot65 verified all32 writes against the actual card
+using the rate-report interface;6Mbps indices80/82 and54Mbps84/86 matched the
+captured efuse calculation. All RF queues remained paused,168 beacons validated
+and shutdown exited0. Evidence: `results/deck-20261104/boot65/native-after-dock-log.txt`.
+
+`shim/rsn/entry.c` configures only RSN/PSK/CCMP and bridges the unchanged hostap
+RSN state machine. Native OS callbacks provide kernel random bytes, clocks,
+bounded timers and erased-on-free allocation. `rsn_keys.rs` supplies the driver
+key lifecycle and packet-number/replay rules around unchanged hostap CCMP
+functions. The host-only authenticator fixture uses those unchanged routines to
+test the complete handshake and encrypted unicast/group frames; it is excluded
+from the native binary. Native boot65 separately validated its platform hooks
+and M1–M2 path with a public test fixture and closed controlled port.
+
+`shim/tx/generate.py` is a host-only independent oracle from the complete
+unchanged `rtw_tx_fill_tx_desc` body and upstream masks. `tx.rs` is compared
+byte-for-byte against it for bounded legacy management/data frames, fixed6Mbps,
+20MHz, no aggregation/hardware encryption, and hardware sequence counter0.
+The native DMA-ring/MLME/OETH modules do not link the oracle or authenticator.
+The management TX pause bits are corroborated by the kernel's published
+[Realtek register definitions](https://kernel.googlesource.com/pub/scm/linux/kernel/git/gregkh/tty/+/7d3bf613e99abbd96ac7b90ee3694a246c975021/drivers/staging/rtlwifi/halmac/halmac_bit2.h):
+TXPAUSE bit7 combines beacon/high/management stop and bit4 stops management;
+bit6 stops beacons. Station transmission will leave every queue except management
+paused and retain software CCMP. It remains gated on pre-TX RF calibration and
+serialized hardware commissioning.
+
+
+## Pre-TX calibration graph
+
+`shim/rfk/generate.py` selects the complete unchanged RTL8822C calibration
+subgraph: RFK power save, GAPK, firmware IQK and DPK, including the DPK arrays,
+Bluetooth handshake, indirect coexistence operations and exact IQK/RFK firmware
+command constructors. A separate heap workspace holds the original calibration
+state and uses actual logical efuse power-tracking mode. `rfk.rs` validates the
+Deck cutD/RFE5/two-path/channel48 configuration and restricts the firmware
+callbacks to the upstream IQK packet and RFK mailbox contents. The native
+transport assigns packet sequence numbers centrally and follows the upstream
+four-mailbox extension-before-low-word protocol.
+
+Every register, delay and firmware callback shares an absolute deadline.
+A failed callback latches an error and stops subsequent calibration I/O. Host
+checks cover expired deadlines, unsafe configuration, unpaused entry, bounded
+failure, exact command validation and attempted queue unpause. Success requires
+IQK completion, captured gains, both DPK paths, expected band/channel/bandwidth,
+no poll/calibration errors and TXPAUSEff. Every failure quarantines the session;
+the native caller keeps queues paused and uses a separate power-off deadline.
+The exact frozen `rfk-da1bfdaa` binary passed serialized calibration in
+`results/deck-20261104/boot68/native-final-log.txt`:179914us, zero warnings/poll
+failures, no Bluetooth timeout, captured GAPK gains and both DPK paths valid.
+Post-calibration TX gain readback also passed and all host RF queues remained
+paused. Three packets were drained immediately after calibration;
+no continued host RX was seen in the remaining two-second window. The normal
+first-TX/receive transition remains part of station commissioning. Clean MAC
+power-off and PCI release exited0.

@@ -4,9 +4,9 @@
 #![no_main]
 extern crate alloc;
 use deck_wifi::{
-    Io, coex, efuse,
+    Io, coex, credentials, efuse,
     firmware::{self, DownloadIo, Firmware},
-    identify, power, radio, rx,
+    h2c, identify, power, radio, rfk, rsn, rx, station, tx, txpower,
 };
 use dross_rt::{
     Handle,
@@ -15,10 +15,21 @@ use dross_rt::{
     println, sys,
 };
 dross_rt::main!(main);
+#[path = "native/connection.rs"]
+mod connection;
+#[path = "native/network.rs"]
+mod network;
+#[path = "native/transport.rs"]
+mod transport;
 struct FirmwareDma {
     _space: DmaSpace,
     ring: DmaBuffer,
     packet: DmaBuffer,
+}
+struct Commands {
+    ring: DmaBuffer,
+    packet: DmaBuffer,
+    next: u16,
 }
 struct Receive {
     ring: DmaBuffer,
@@ -26,11 +37,21 @@ struct Receive {
     next: u16,
     tag: u16,
 }
+struct Transmit {
+    ring: DmaBuffer,
+    buffers: alloc::vec::Vec<DmaBuffer>,
+    next: u16,
+}
 struct Native {
     bar: Mmio,
     timer: Handle,
     dma: Option<FirmwareDma>,
     receive: Option<Receive>,
+    commands: Option<Commands>,
+    transmit: Option<Transmit>,
+    transmit_enabled: bool,
+    mailbox: u8,
+    command_sequence: u16,
 }
 impl Io for Native {
     fn read8(&self, r: u16) -> u8 {
@@ -78,6 +99,8 @@ impl Io for Native {
             7 => "RF B",
             8 => "DACK and efuse trims",
             9 => "channel",
+            101 => "pre-TX GAPK/IQK/DPK",
+            102 => "pre-TX calibration verified",
             _ => "unknown",
         };
         println!("deck-wifi: radio {name}");
@@ -191,22 +214,20 @@ fn setup_receive(io: &mut Native) -> core::result::Result<(), alloc::string::Str
         desc[4..8].copy_from_slice(&address.to_le_bytes());
         buffers.push(buffer);
     }
+    let command_ring = space.alloc(4096).map_err(|e| alloc::format!("H2C descriptor ring: {e:?}"))?;
+    let command_packet = space.alloc(4096).map_err(|e| alloc::format!("H2C packet: {e:?}"))?;
     // Every TX queue gets a valid empty descriptor ring even though no TX
     // queue is submitted. BCN retains its own transport ring.
     let empty = io.dma.as_ref().unwrap().ring.iova as u32;
     io.dma.as_ref().unwrap().ring.slice().fill(0);
-    for (address, count) in [
-        (0x0310, 0x0380),
-        (0x0330, 0x038a),
-        (0x0328, 0x0388),
-        (0x0320, 0x0386),
-        (0x0318, 0x0384),
-        (0x0340, 0x038c),
-        (0x1320, 0x1328),
-    ] {
+    for (address, count) in
+        [(0x0310, 0x0380), (0x0330, 0x038a), (0x0328, 0x0388), (0x0320, 0x0386), (0x0318, 0x0384), (0x0340, 0x038c)]
+    {
         io.write32(address, empty);
         io.write16(count, 4);
     }
+    io.write32(0x1320, u32::try_from(command_ring.iova).map_err(|_| alloc::format!("H2C IOVA exceeds 32 bits"))?);
+    io.write16(0x1328, h2c::QUEUE_COUNT);
     io.write32(0x0338, ring.iova as u32);
     io.write16(0x0382, RX_COUNT as u16);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -215,80 +236,78 @@ fn setup_receive(io: &mut Native) -> core::result::Result<(), alloc::string::Str
     io.update32(0x0300, (1 << 20) | (1 << 15), (1 << 20) | (1 << 15));
     println!("deck-wifi: RX ring IOVA {:#x}, {} buffers of {} bytes", ring.iova, RX_COUNT, RX_BUFFER_SIZE);
     io.receive = Some(Receive { ring, buffers, next: 0, tag: 0 });
+    io.commands = Some(Commands { ring: command_ring, packet: command_packet, next: 0 });
+    Ok(())
+}
+fn send_command(
+    io: &mut Native,
+    packet: &[u8; h2c::PACKET_SIZE],
+    deadline: u64,
+) -> core::result::Result<(), alloc::string::String> {
+    let mut packet = *packet;
+    packet[6..8].copy_from_slice(&io.command_sequence.to_le_bytes());
+    let commands = io.commands.as_mut().ok_or_else(|| alloc::format!("missing H2C transport"))?;
+    let (buffer, descriptor) =
+        h2c::descriptors(commands.packet.iova).map_err(|e| alloc::format!("H2C descriptors: {e:?}"))?;
+    commands.packet.slice()[..h2c::DESCRIPTOR_SIZE].copy_from_slice(&descriptor);
+    commands.packet.slice()[h2c::DESCRIPTOR_SIZE..h2c::DESCRIPTOR_SIZE + h2c::PACKET_SIZE].copy_from_slice(&packet);
+    let offset = commands.next as usize * 16;
+    commands.ring.slice()[offset..offset + 16].copy_from_slice(&buffer);
+    commands.next = (commands.next + 1) % h2c::QUEUE_COUNT;
+    let next = commands.next;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    io.write16(0x132c, next);
+    h2c::wait_consumed(io, next, deadline).map_err(|e| alloc::format!("H2C queue completion: {e:?}"))?;
+    io.command_sequence = io.command_sequence.wrapping_add(1);
+    println!(
+        "deck-wifi: H2C {:04x} consumed, queue {:#x}",
+        u16::from_le_bytes([packet[2], packet[3]]),
+        io.read32(0x132c)
+    );
     Ok(())
 }
 fn receive_beacons(io: &mut Native, deadline: u64) -> core::result::Result<u32, alloc::string::String> {
-    let mut packets = 0;
-    let mut beacons = 0;
-    let mut bad = 0;
-    let mut c2h = 0;
+    let (mut packets, mut beacons, mut bad, mut c2h) = (0, 0, 0, 0);
     while io.now_us() < deadline {
-        let hardware = io.read16(0x03b6) & 0xfff;
-        if hardware as usize >= RX_COUNT {
-            return Err(alloc::format!("RX hardware index invalid: {hardware}"));
-        }
-        let receive = io.receive.as_mut().unwrap();
-        if hardware == receive.next {
+        let Some(packet) = io.receive_packet()? else {
             io.delay_us(1000);
             continue;
-        }
-        for _ in 0..RX_COUNT {
-            if receive.next == hardware {
-                break;
-            }
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            let index = receive.next as usize;
-            let descriptor = &mut receive.ring.slice()[index * 8..index * 8 + 8];
-            let tag = u16::from_le_bytes(descriptor[2..4].try_into().unwrap());
-            if tag != receive.tag {
-                return Err(alloc::format!("RX tag {tag}, expected {}", receive.tag));
-            }
-            receive.tag = (receive.tag + 1) % 8192;
-            let buffer = receive.buffers[index].slice();
-            match rx::packet(&buffer[..RX_BUFFER_SIZE]) {
-                Ok(packet) if packet.firmware => {
-                    c2h += 1;
-                    if c2h <= 4 {
-                        println!("deck-wifi: RX firmware event {:02x?}", &packet.bytes[..packet.bytes.len().min(32)]);
-                    }
+        };
+        match packet {
+            Ok(packet) if packet.firmware => {
+                c2h += 1;
+                if c2h <= 4 {
+                    println!("deck-wifi: RX firmware event {:02x?}", &packet.bytes[..packet.bytes.len().min(32)]);
                 }
-                Ok(packet) => {
-                    packets += 1;
-                    // RCR APP_FCS was set by passive initialization.
-                    let frame = packet.bytes.get(..packet.bytes.len().saturating_sub(4)).unwrap_or(&[]);
-                    match rx::beacon(frame) {
-                        Ok(Some(beacon)) => {
-                            beacons += 1;
-                            if beacons <= 24 {
-                                println!(
-                                    "deck-wifi: beacon {:02x?} channel {:?}, signal {:?} dBm, rate {}, interval {}, SSID {:?}",
-                                    beacon.bssid,
-                                    beacon.channel.or(packet.channel),
-                                    packet.signal_dbm,
-                                    packet.rate,
-                                    beacon.interval,
-                                    core::str::from_utf8(beacon.ssid)
-                                );
-                            }
+            }
+            Ok(packet) => {
+                packets += 1;
+                match rx::beacon(&packet.bytes) {
+                    Ok(Some(beacon)) => {
+                        beacons += 1;
+                        if beacons <= 24 {
+                            println!(
+                                "deck-wifi: beacon {:02x?} channel {:?}, signal {:?} dBm, rate {}, interval {}, SSID {:?}",
+                                beacon.bssid,
+                                beacon.channel.or(packet.channel),
+                                packet.signal,
+                                packet.rate,
+                                beacon.interval,
+                                core::str::from_utf8(beacon.ssid)
+                            );
                         }
-                        Ok(None) => {}
-                        Err(_) => bad += 1,
                     }
+                    Ok(None) => {}
+                    Err(_) => bad += 1,
                 }
-                Err(_) => bad += 1,
             }
-            descriptor.fill(0);
-            descriptor[..2].copy_from_slice(&(RX_BUFFER_SIZE as u16).to_le_bytes());
-            descriptor[4..8].copy_from_slice(&(receive.buffers[index].iova as u32).to_le_bytes());
-            receive.next = (receive.next + 1) % RX_COUNT as u16;
+            Err(_) => bad += 1,
         }
-        let next = receive.next;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        io.write16(0x03b4, next);
     }
     println!("deck-wifi: passive RX {packets} packets, {beacons} beacons, {c2h} firmware events, {bad} rejected");
     Ok(beacons)
 }
+
 fn dump(name: &str, bytes: &[u8]) {
     for (i, line) in bytes.chunks(32).enumerate() {
         let mut hex = alloc::string::String::new();
@@ -301,8 +320,23 @@ fn dump(name: &str, bytes: &[u8]) {
 }
 fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
     let mode = b.value("wifi-mode").unwrap_or("probe");
-    if !matches!(mode, "probe" | "efuse" | "firmware" | "beacons") {
+    if mode == "rsn-check" {
+        rsn::self_check().map_err(|e| alloc::format!("native RSN platform check: {e:?}"))?;
+        println!("deck-wifi: native RSN entropy/allocator/timer/PBKDF2/M1-M2 check passed; controlled port closed");
+        return Ok(());
+    }
+    if !matches!(mode, "probe" | "efuse" | "firmware" | "beacons" | "commands" | "txpower" | "rfk" | "station") {
         return Err(alloc::format!("unsupported wifi-mode {mode}"));
+    }
+    if matches!(mode, "txpower" | "rfk" | "station") && b.value("wifi-country") != Some("US") {
+        return Err(alloc::format!("TX power readback requires explicit wifi-country=US"));
+    }
+    let mut private = if mode == "station" { Some(connection::credentials(b)?) } else { None };
+    if private
+        .as_ref()
+        .is_some_and(|credentials| b.value_u64("wifi-channel").unwrap_or(48) != credentials.channel as u64)
+    {
+        return Err(alloc::format!("Wi-Fi channel does not match private configuration"));
     }
     let firmware = if let Some(fw) = b.handle("file/rtw8822c_fw.bin").or_else(|| b.handle("firmware")) {
         let size = sys::mem_size(fw).map_err(|e| alloc::format!("firmware size: {e:?}"))?;
@@ -338,7 +372,7 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
     } else {
         None
     };
-    if matches!(mode, "firmware" | "beacons") && firmware.is_none() {
+    if matches!(mode, "firmware" | "beacons" | "commands" | "txpower" | "rfk" | "station") && firmware.is_none() {
         return Err(alloc::format!("missing file/rtw8822c_fw.bin"));
     }
     let pci = Pci::with_timeout(b.handle("pci").ok_or_else(|| alloc::format!("missing pci handle"))?, 2000);
@@ -383,7 +417,17 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
             .ok_or_else(|| alloc::format!("no RTL8822CE memory BAR"))?;
         let bar = device.map_bar(bar_index).map_err(|e| alloc::format!("BAR{bar_index}: {e:?}"))?;
         let timer = sys::notify_create().map_err(|e| alloc::format!("timer: {e:?}"))?;
-        let mut io = Native { bar, timer, dma: None, receive: None };
+        let mut io = Native {
+            bar,
+            timer,
+            dma: None,
+            receive: None,
+            commands: None,
+            transmit: None,
+            transmit_enabled: false,
+            mailbox: 0,
+            command_sequence: 0,
+        };
         let id = identify(&io).map_err(|e| alloc::format!("identify: {e:?}"))?;
         println!("deck-wifi: BAR{bar_index} {:#x} bytes, identity {id:?}", io.bar.len());
         if mode == "probe" {
@@ -393,7 +437,7 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
         let result = (|| {
             println!("deck-wifi: MAC power on (RF held in reset)");
             power::on(&mut io, deadline).map_err(|e| alloc::format!("power on: {e:?}"))?;
-            if matches!(mode, "firmware" | "beacons") {
+            if matches!(mode, "firmware" | "beacons" | "commands" | "txpower" | "rfk" | "station") {
                 setup_download(&mut io, &device)?;
                 device
                     .config_write(4, 2, next_command | 4)
@@ -416,7 +460,12 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
             let calibration =
                 efuse::Calibration::parse(&logical).map_err(|e| alloc::format!("efuse calibration: {e:?}"))?;
             println!("deck-wifi: calibration {calibration:?}");
-            if mode == "beacons" {
+            if mode == "station" {
+                if let Some(channel) = b.handle("ethernet") {
+                    network::announce(&mut io, channel, calibration.mac)?;
+                }
+            }
+            if matches!(mode, "beacons" | "commands" | "txpower" | "rfk" | "station") {
                 let mut paths = if id.sys_cfg & (1 << 27) != 0 { 2 } else { 1 };
                 if io.read8(0x01a0) == 0x19 {
                     let mut report = [0; 13];
@@ -473,19 +522,86 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
                     io.read32(0x608),
                     io.read32(0x3b4)
                 );
+                if matches!(mode, "commands" | "txpower" | "rfk" | "station") {
+                    let command_deadline = io.now_us() + 100_000;
+                    send_command(&mut io, &h2c::general_info(0), command_deadline)?;
+                    let packet = h2c::phydm_info(1, calibration.rfe_option, id.cut, paths)
+                        .map_err(|e| alloc::format!("PHYDM command: {e:?}"))?;
+                    send_command(&mut io, &packet, command_deadline)?;
+                }
+                let power_plan = if matches!(mode, "txpower" | "rfk" | "station") {
+                    let plan = txpower::calculate(
+                        &logical,
+                        txpower::Config { country: *b"US", rfe: calibration.rfe_option, paths, channel, bandwidth: 0 },
+                    )
+                    .map_err(|e| alloc::format!("TX power plan: {e:?}"))?;
+                    println!(
+                        "deck-wifi: RFE5 US TX gain plan,6Mbps {:?}/{:?},54Mbps {:?}/{:?}",
+                        plan.applied_index(0, 4),
+                        plan.applied_index(1, 4),
+                        plan.applied_index(0, 11),
+                        plan.applied_index(1, 11)
+                    );
+                    let apply_deadline = io.now_us() + 100_000;
+                    txpower::apply(&mut io, &plan, apply_deadline)
+                        .map_err(|e| alloc::format!("TX power readback: {e:?}"))?;
+                    println!(
+                        "deck-wifi: {} TX gain writes read back; all RF transmit queues remain paused",
+                        plan.writes().len()
+                    );
+                    Some(plan)
+                } else {
+                    None
+                };
                 let grant_deadline = io.now_us() + 100_000;
                 let grant = coex::receive_path(&mut io, channel, grant_deadline)
                     .map_err(|e| alloc::format!("passive antenna grants: {e:?}"))?;
                 println!("deck-wifi: passive antenna grants configured, saved {grant:?}");
                 diagnostics(&io, "before");
-                let receive_deadline = io.now_us() + 2_000_000;
-                let reception = receive_beacons(&mut io, receive_deadline).and_then(|beacons| {
-                    if beacons == 0 {
-                        Err(alloc::format!("no validated beacons received"))
+                let reception = (|| {
+                    let selected = if let Some(credentials) = private.as_ref() {
+                        let deadline = io.now_us() + 2_000_000;
+                        Some(connection::select(&mut io, credentials, deadline)?)
                     } else {
-                        Ok(())
+                        None
+                    };
+                    if matches!(mode, "rfk" | "station") {
+                        let deadline = io.now_us() + 20_000_000;
+                        println!("deck-wifi: pre-TX calibration begins; all RF queues paused");
+                        let calibration = rfk::calibrate(
+                            &mut io,
+                            &logical,
+                            rfk::Config { cut: id.cut, rfe: calibration.rfe_option, paths, channel },
+                            deadline,
+                        );
+                        io.pause_transmit();
+                        let diagnostics =
+                            calibration.map_err(|failure| alloc::format!("pre-TX RF calibration: {failure:?}"))?;
+                        println!("deck-wifi: pre-TX calibration {diagnostics:?}");
+                        let deadline = io.now_us() + 100_000;
+                        txpower::apply(&mut io, power_plan.as_ref().unwrap(), deadline)
+                            .map_err(|e| alloc::format!("post-calibration TX power readback: {e:?}"))?;
+                        println!("deck-wifi: post-calibration TX gain verified; all RF queues paused");
                     }
-                });
+                    if let Some(candidate) = selected {
+                        println!("deck-wifi: compatible AP selected, signal {} dBm", candidate.signal);
+                        let mut connection = connection::Connection::associate(
+                            &mut io,
+                            calibration.mac,
+                            &candidate,
+                            private.take().unwrap(),
+                        )?;
+                        let deadline = io.now_us() + 10_000_000;
+                        connection.handshake(&mut io, deadline)?;
+                        network::serve(&mut io, &mut connection, b.handle("ethernet"))
+                    } else {
+                        let receive_deadline = io.now_us() + 2_000_000;
+                        receive_beacons(&mut io, receive_deadline).and_then(|beacons| {
+                            if beacons == 0 { Err(alloc::format!("no validated beacons received")) } else { Ok(()) }
+                        })
+                    }
+                })();
+                io.pause_transmit();
                 diagnostics(&io, "after");
                 let restore_deadline = io.now_us() + 100_000;
                 let restored = grant
@@ -496,6 +612,7 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
             Ok(())
         })();
         let dma_stop = if io.dma.is_some() {
+            io.pause_transmit();
             io.write8(0x0100, 0);
             device.config_write(4, 2, next_command).map_err(|e| alloc::format!("disable firmware DMA: {e:?}"))
         } else {
