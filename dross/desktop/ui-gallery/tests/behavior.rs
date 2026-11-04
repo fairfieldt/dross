@@ -3,7 +3,7 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
     Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions,
-    widgets::{Button, Column, Label, Scroll, TextArea},
+    widgets::{Button, Column, Label, List, ListRow, Scroll, TextArea},
 };
 use oscar_ui_gallery::{Form, HEIGHT, WIDTH, form, m, type_text};
 use std::{fs, path::Path, sync::OnceLock};
@@ -985,4 +985,53 @@ mod controls {
         assert_eq!(ui.get(eats).unwrap().0, 1);
         assert!(ui.describe().iter().any(|i| i.focused && i.id == eats));
     }
+}
+
+fn events(ui: &mut Ui<Headless>) -> Vec<Event> {
+    let now = ui.backend().clock;
+    let mut out = Vec::new();
+    loop {
+        match ui.wait(now).unwrap() {
+            Event::Timeout => return out,
+            event => out.push(event),
+        }
+    }
+}
+
+#[test]
+fn a_list_chooses_rows_by_click_and_arrow_but_never_headings() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let list = ui.add(root, List::new());
+    ui.set_flex(list, 1);
+    ui.update(list, |list, _| {
+        list.set_rows(vec![
+            ListRow::heading("Group"),
+            ListRow::new("One", "first"),
+            ListRow::heading("Other group"),
+            ListRow::new("Two", ""),
+        ])
+    });
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    let click = |ui: &mut Ui<Headless>, y: i32| {
+        let x = rect.x + 20;
+        ui.input(Input::Pointer { x, y, down: true });
+        ui.input(Input::Pointer { x, y, down: false });
+    };
+    // The first row is a heading: choosing it does nothing, but the row below it works.
+    click(&mut ui, rect.y + 4);
+    assert!(events(&mut ui).iter().all(|e| !matches!(e, Event::RowChosen(..))));
+    assert_eq!(ui.get(list).unwrap().selected(), None);
+    click(&mut ui, rect.y + 34);
+    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(id, 1) if *id == list)));
+    // Down skips the next heading and wraps past the first.
+    let press = |ui: &mut Ui<Headless>, key| ui.input(Input::Key { key, mods: Mods::default() });
+    press(&mut ui, Key::Down);
+    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(_, 3))));
+    press(&mut ui, Key::Down);
+    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(_, 1))));
+    // New rows keep a selection still in range.
+    ui.update(list, |list, _| list.set_rows(vec![ListRow::new("Only", "")]));
+    assert_eq!(ui.get(list).unwrap().selected(), None);
 }

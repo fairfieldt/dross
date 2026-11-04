@@ -59,6 +59,11 @@ impl PaintCx<'_> {
             rect.h.saturating_mul(s),
         )
     }
+    /// Whether any of this logical rectangle shows, so that long content can skip what doesn't.
+    pub fn visible(&self, rect: Rect) -> bool {
+        let area = self.physical(rect).intersect(self.clip);
+        area.w != 0 && area.h != 0
+    }
     pub fn fill(&mut self, rect: Rect, color: u32) {
         let visible = self.physical(rect).intersect(self.clip);
         self.canvas.fill(visible, color);

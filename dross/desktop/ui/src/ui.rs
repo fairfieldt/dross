@@ -27,6 +27,8 @@ pub enum Event {
     TabClosed(AnyId, usize),
     /// A tab bar's new-tab button was used.
     TabAdded(AnyId),
+    /// A list's row was chosen, by click or by Enter.
+    RowChosen(AnyId, usize),
     /// A menu item's command number.
     Command(u32),
     /// A key no control wanted, such as Page Up in a window whose list lacks focus.

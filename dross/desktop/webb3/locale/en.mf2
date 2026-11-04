@@ -1,0 +1,41 @@
+title = {{webb3}}
+tasks = {{Tasks}}
+inbox = {{Inbox}}
+inbox_count = .input {$count :number}
+  .match $count
+  0 {{Inbox}}
+  * {{Inbox ({$count})}}
+new_task = {{New task}}
+waiting = {{Waiting on you}}
+working = {{Working}}
+stopped = {{Stopped}}
+done = {{Done}}
+older = {{Earlier messages}}
+message = {{Message}}
+send = {{Send}}
+stop = {{Stop}}
+you = {{You}}
+agent = {{Agent}}
+from_task = {{From another task}}
+tool = {{Tool: {$name}}}
+tool_failed = {{Tool: {$name} (exit {$code :number})}}
+approve = {{Approve}}
+deny = {{Deny}}
+mark_read = {{Mark read}}
+complete = {{Complete}}
+skip = {{Skip}}
+reply = {{Reply}}
+answer_label = {{Your answer}}
+allow_once = {{Allow once}}
+allow_always = {{Always allow}}
+permission = {{Permission: {$tool}}}
+machine = {{Machine}}
+folder = {{Folder}}
+prompt = {{What should it do?}}
+start = {{Start}}
+cancel = {{Cancel}}
+harness = {{Agent}}
+connecting = {{Connecting…}}
+offline = {{Can't reach the server: {$why}}}
+no_key = {{No device key. Put one in {$path}.}}
+signed_out = {{The server didn't accept the device key.}}

@@ -9,7 +9,7 @@ const PAD_X: u32 = 10;
 const PAD_Y: u32 = 4;
 
 pub struct Button {
-    message: Msg,
+    message: Option<Msg>,
     text: Option<String>,
     layout: Option<TextLayout>,
     pressed: bool,
@@ -18,12 +18,27 @@ pub struct Button {
 impl Button {
     pub fn new(message: Msg) -> Self {
         Self {
-            message,
+            message: Some(message),
             text: None,
             layout: None,
             pressed: false,
             role: DefaultRole::None,
         }
+    }
+    /// A label that isn't the program's own words, such as an answer an agent offered.
+    pub fn plain(label: impl Into<String>) -> Self {
+        Self {
+            message: None,
+            text: Some(String::from(oscar_text::clean::display(&label.into()))),
+            layout: None,
+            pressed: false,
+            role: DefaultRole::None,
+        }
+    }
+    /// Changes the label. Call through `Ui::update`.
+    pub fn set_message(&mut self, message: Msg) {
+        self.message = Some(message);
+        self.layout = None;
     }
     /// Enter activates it when no control takes the key.
     pub fn default(mut self) -> Self {
@@ -37,7 +52,10 @@ impl Button {
     }
     fn ensure_layout(&mut self, cx: &mut Cx) {
         if self.layout.is_none() {
-            let text = cx.format(&self.message);
+            let text = match &self.message {
+                Some(message) => cx.format(message),
+                None => self.text.clone().unwrap_or_default(),
+            };
             let size = cx.theme().text_size;
             let language = alloc::string::ToString::to_string(cx.intl().language());
             let style = oscar_text::Style {

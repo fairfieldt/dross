@@ -77,6 +77,8 @@ pub struct Semantics {
 pub enum Action {
     Activate,
     SetValue(String),
+    /// Chooses a row of a list.
+    Choose(usize),
 }
 
 /// A control. Coordinates are logical; `measure` and `arrange` may recurse through `Cx`.

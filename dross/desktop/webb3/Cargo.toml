@@ -1,0 +1,28 @@
+[package]
+name = "oscar-webb3"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A webb3 client for Oscar"
+
+[features]
+# The program itself: a Linux program on dross.
+app = ["dep:dross-rt", "dep:oscar-ui-native", "dep:oscar-text-native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+serde_json = "1"
+libc = "0.2"
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-webb3"
+path = "src/bin/oscar-webb3.rs"
+required-features = ["app"]

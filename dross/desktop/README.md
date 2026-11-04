@@ -64,6 +64,7 @@ session supervisor
 | `term/` | A terminal with tabs |
 | `notepad/` | A basic text editor |
 | `launcher/` | Cmd+Space, type a program's name, Enter |
+| `webb3/` | A webb3 client: tasks, inbox, new tasks; Linux program with plain HTTP and a device key |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
 | `core/src/app.rs` | Trash/Terminal client, dock and front panel, upload/acknowledgement lifecycle |
