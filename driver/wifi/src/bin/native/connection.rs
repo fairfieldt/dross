@@ -75,10 +75,50 @@ pub(super) struct Connection {
     pub received: u64,
     pub sent: u64,
     pub rejected: u64,
+    ethernet_received: u64,
+    eapol_received: u64,
+    drops: DropCounts,
     was_authorized: bool,
     rekey_deadline: Option<u64>,
 }
+#[derive(Default, Debug)]
+struct DropCounts {
+    descriptor: u64,
+    header: u64,
+    peer: u64,
+    ccmp_format: u64,
+    no_key: u64,
+    replay: u64,
+    integrity: u64,
+    llc: u64,
+    plaintext: u64,
+    port_closed: u64,
+    eapol: u64,
+}
+impl DropCounts {
+    fn add(&mut self, reason: rsn::DropReason) {
+        let counter = match reason {
+            rsn::DropReason::Header => &mut self.header,
+            rsn::DropReason::Peer => &mut self.peer,
+            rsn::DropReason::CcmpFormat => &mut self.ccmp_format,
+            rsn::DropReason::NoKey => &mut self.no_key,
+            rsn::DropReason::Replay => &mut self.replay,
+            rsn::DropReason::Integrity => &mut self.integrity,
+            rsn::DropReason::Llc => &mut self.llc,
+            rsn::DropReason::Plaintext => &mut self.plaintext,
+            rsn::DropReason::PortClosed => &mut self.port_closed,
+            rsn::DropReason::Eapol => &mut self.eapol,
+        };
+        *counter += 1;
+    }
+}
 impl Connection {
+    pub(super) fn report(&self) {
+        println!(
+            "deck-wifi: station RX {} Ethernet, {} accepted EAPOL; drops {:?}",
+            self.ethernet_received, self.eapol_received, self.drops
+        );
+    }
     pub(super) fn associate(
         io: &mut Native,
         own: [u8; 6],
@@ -121,7 +161,18 @@ impl Connection {
         io.mailbox(0x2c, &[0, 0], mailbox_deadline).map_err(|e| alloc::format!("firmware default port: {e:?}"))?;
         session.associated(2).map_err(|e| alloc::format!("RSN association event: {e:?}"))?;
         println!("deck-wifi: association accepted, AID {aid}; RSN controlled port closed");
-        Ok(Self { peer, session, received: 0, sent: 0, rejected: 0, was_authorized: false, rekey_deadline: None })
+        Ok(Self {
+            peer,
+            session,
+            received: 0,
+            sent: 0,
+            rejected: 0,
+            ethernet_received: 0,
+            eapol_received: 0,
+            drops: DropCounts::default(),
+            was_authorized: false,
+            rekey_deadline: None,
+        })
     }
     /// One bounded RX/timer iteration; plain data never escapes the RSN port.
     pub(super) fn poll(&mut self, io: &mut Native) -> Result<Option<alloc::vec::Vec<u8>>, String> {
@@ -139,13 +190,23 @@ impl Connection {
                         if packet.decrypted {
                             return Err(alloc::format!("hardware unexpectedly decrypted a station packet"));
                         }
-                        match self.session.receive_data(&packet.bytes) {
-                            Ok(frame) => ethernet = frame,
-                            Err(_) => self.rejected += 1,
+                        match self.session.receive_data_checked(&packet.bytes) {
+                            Ok(Some(frame)) => {
+                                self.ethernet_received += 1;
+                                ethernet = Some(frame);
+                            }
+                            Ok(None) => self.eapol_received += 1,
+                            Err(error) => {
+                                self.rejected += 1;
+                                self.drops.add(error.reason);
+                            }
                         }
                     }
                 }
-                Err(_) => self.rejected += 1,
+                Err(_) => {
+                    self.rejected += 1;
+                    self.drops.descriptor += 1;
+                }
                 _ => {}
             }
         }
@@ -187,6 +248,7 @@ impl Connection {
                     "deck-wifi: WPA2-CCMP controlled port authorized; {} data RX, {} RSN TX, {} rejected",
                     self.received, self.sent, self.rejected
                 );
+                self.report();
                 return Ok(());
             }
             io.delay_us(1000);

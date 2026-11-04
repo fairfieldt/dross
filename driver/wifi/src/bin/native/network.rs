@@ -4,6 +4,17 @@
 use super::*;
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use oscar_ethernet::{Info, Link, MAX_PACKET, Packet, decode, encode};
+#[derive(Default, Debug)]
+struct Counters {
+    rx_queued_frames: u64,
+    rx_queued_bytes: u64,
+    rx_delivered_frames: u64,
+    rx_delivered_bytes: u64,
+    tx_submitted_frames: u64,
+    tx_submitted_bytes: u64,
+    rx_backpressure_drop: u64,
+    blocked_writes: u64,
+}
 
 /// Netd learns the MAC while link is down; calibration and WPA2 may outlast its
 /// initial Info deadline. No Ethernet frame is accepted before authorization.
@@ -13,7 +24,10 @@ pub(super) fn announce(io: &mut Native, channel: Handle, mac: [u8; 6]) -> Result
     let deadline = io.now_us() + 2_000_000;
     loop {
         match sys::channel_write(channel, &packet, &[]) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                println!("deck-wifi: OETH info MAC {mac:02x?}, MTU1500, link down");
+                return Ok(());
+            }
             Err(dross_rt::Error::ShouldWait) if io.now_us() < deadline => io.delay_us(1000),
             Err(e) => return Err(alloc::format!("Ethernet initial info: {e:?}")),
         }
@@ -36,6 +50,7 @@ pub(super) fn serve(
             "deck-wifi: station commissioning complete; {} data RX, {} RSN TX, {} rejected",
             connection.received, connection.sent, connection.rejected
         );
+        connection.report();
         return Ok(());
     };
     let link = Link { up: true, mbps: 6 };
@@ -44,15 +59,27 @@ pub(super) fn serve(
     // The first Info was sent while link was down, before radio calibration.
     received.push_back(encode(Packet::Link(link)).map_err(|_| alloc::format!("Ethernet link codec failed"))?);
     println!("deck-wifi: Ethernet capability ready, 1500-byte MTU");
+    let mut counters = Counters::default();
+    let mut peer_closed = false;
     let result: Result<(), String> = (|| {
         loop {
             while let Some(packet) = received.front() {
                 match sys::channel_write(channel, packet, &[]) {
                     Ok(()) => {
+                        if packet[6..8] == 2u16.to_le_bytes() {
+                            counters.rx_delivered_frames += 1;
+                            counters.rx_delivered_bytes += (packet.len() - 8) as u64;
+                        }
                         received.pop_front();
                     }
-                    Err(dross_rt::Error::ShouldWait) => break,
-                    Err(dross_rt::Error::PeerClosed) => return Ok(()),
+                    Err(dross_rt::Error::ShouldWait) => {
+                        counters.blocked_writes += 1;
+                        break;
+                    }
+                    Err(dross_rt::Error::PeerClosed) => {
+                        peer_closed = true;
+                        return Ok(());
+                    }
                     Err(e) => return Err(alloc::format!("Ethernet capability closed: {e:?}")),
                 }
             }
@@ -64,6 +91,10 @@ pub(super) fn serve(
                         received.push_back(
                             encode(Packet::Frame(&frame)).map_err(|_| alloc::format!("Ethernet RX codec failed"))?,
                         );
+                        counters.rx_queued_frames += 1;
+                        counters.rx_queued_bytes += frame.len() as u64;
+                    } else {
+                        counters.rx_backpressure_drop += 1;
                     }
                 }
             }
@@ -87,7 +118,10 @@ pub(super) fn serve(
                         sending.push_back(frame.to_vec());
                     }
                     Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => break,
-                    Err(dross_rt::Error::PeerClosed) => return Ok(()),
+                    Err(dross_rt::Error::PeerClosed) => {
+                        peer_closed = true;
+                        return Ok(());
+                    }
                     Err(e) => return Err(alloc::format!("Ethernet capability closed: {e:?}")),
                 }
             }
@@ -101,6 +135,8 @@ pub(super) fn serve(
                         .map_err(|e| alloc::format!("Ethernet TX rejected: {e:?}"))?;
                     let deadline = io.now_us() + 100_000;
                     io.submit_frame(&frame, deadline)?;
+                    counters.tx_submitted_frames += 1;
+                    counters.tx_submitted_bytes += ethernet.len() as u64;
                 }
             }
             io.delay_us(1000);
@@ -108,6 +144,8 @@ pub(super) fn serve(
     })();
     let closed = connection.session.close().map_err(|e| alloc::format!("RSN port close: {e:?}"));
     io.pause_transmit();
+    println!("deck-wifi: OETH stopped, peer_closed={peer_closed}, {counters:?}");
+    connection.report();
     // Link-down is best effort on peer loss; no blocking channel operation may
     // delay stopping RF queues or wiping the private RSN session.
     if let Ok(packet) = encode(Packet::Link(Link { up: false, mbps: 0 })) {

@@ -5,8 +5,16 @@ is isolated from `driver/Cargo.toml`. It currently provides bounded identificati
 MAC power sequencing, physical/logical calibration efuse, 3081 firmware DMA
 upload and a passive beacon receiver built from unchanged Linux chip routines.
 H2C startup and factory/regulatory TX gain programming are physically validated.
-The station management, WPA2 and Ethernet path is being integrated; it has not
-yet joined an access point on hardware.
+Legacy station association, WPA2-PSK/CCMP and OETH now pass on hardware.
+Boot71 completed authentication/association on the first attempt (AID9),
+authorized the controlled port and continued receiving for3 seconds, then
+shut down cleanly. Boot72 used Wi-Fi as the only OETH provider and passed an
+exact8MiB SSH upload and download: both SHA256 values were
+`93758ea96f6bef330216e41ea270ddb0a1a83d257a69d4b7e8439501866b16a9`,
+with28.096 seconds combined transfer time. Evidence is in
+`results/deck-20261104/boot71/native-latest-log.txt` and
+`results/deck-20261104/boot72/{native-latest-log.txt,wifi-data-proof.json}`.
+The accepted binary is frozen as `station-2e4ddd83`.
 
 The Deck captured on 2026-11-04 has Wi-Fi at `03:00.0`, BAR2 `80400000` / 64 KiB.
 Do not hard-code this address: the binary finds the PCI vendor/device ID.
@@ -47,8 +55,8 @@ read-only memory handle named `file/rtw8822c_fw.bin` (or `firmware`).
 | `commands` | Run the passive path and send upstream GeneralInfo/PHYDM H2C startup packets; no RF transmission. Physically passed in boot61 with176 validated beacons. |
 | `txpower` | Run startup commands, calculate explicit US/RFE5/two-path/20MHz/channel48 gain limits and verify all32 writes through the TXAGC rate report; all RF queues stay paused. Requires `%wifi-country=US`. Physically passed in boot65 with168 validated beacons. |
 | `rsn-check` | CPU-only native entropy/allocation/timer/PBKDF2/M1–M2 test. Does not open PCI or require firmware/credentials. |
-| `rfk` | Run the accepted gain plan, unchanged Linux GAPK/IQK/DPK with a20-second deadline, verify both calibrated paths, reapply/verify gain limits, then receive beacons2 seconds. All host RF queues remain paused. Requires `%wifi-country=US`. Calibration passed in boot68; sustained post-calibration RX awaits station commissioning. |
-| `station` | Select a matching WPA2-CCMP AP from the private capability, calibrate, then authenticate/associate and run RSN. With `@ethernet`, serve OETH until the channel closes; without it, receive3 seconds after authorization and shut down. Active RF transmission; hardware commissioning pending. |
+| `rfk` | Run the accepted gain plan, unchanged Linux GAPK/IQK/DPK with a20-second deadline, verify both calibrated paths, reapply/verify gain limits, then receive beacons2 seconds. All host RF queues remain paused. Requires `%wifi-country=US`. Calibration passed in boot68; normal station RX/TX passed in boots71/72. |
+| `station` | Select a matching WPA2-CCMP AP from the private capability, calibrate, then authenticate/associate and run RSN. With `@ethernet`, serve OETH until the channel closes; without it, receive3 seconds after authorization and shut down. Active RF transmission; WPA2 passed boot71 and bidirectional SSH data passed boot72. |
 
 Example init lines after adding the binary and firmware to the image's modules:
 
@@ -100,11 +108,11 @@ CCMP-authenticated Ethernet data may reach the existing
 [OETH capability](../../dross/unix/ethernet/PROTOCOL.md); both queues are bounded
 to32 frames. Dynamic Wi-Fi/Bluetooth policy, roaming, HT/VHT, other channels,
 WPA3 and thermal tracking remain separate work. Before host RF transmission,
-the remaining unchanged Linux GAPK/IQK/DPK pre-TX calibration graph must run
-successfully. The complete calibration graph passed boot68 in179914us with
+the complete unchanged Linux GAPK/IQK/DPK pre-TX calibration graph runs and must
+succeed. The complete calibration graph passed boot68 in179914us with
 zero warnings/poll failures, IQK completion, valid GAPK gains and both DPK paths.
-Only3 beacons reached the host afterward; sustained RX and the compiled
-`station` entrypoint await hardware commissioning. Calibration failure quarantines the session and powers
+Only3 beacons reached the host in that RFK-only test; normal station RX/TX
+and WPA2 passed boot71, then Wi-Fi-only OETH data passed boot72. Calibration failure quarantines the session and powers
 the WLAN function off; it cannot continue into station transmission.
 
 Credentials use the read-only `wifi/credentials` memory capability, never argv
@@ -116,3 +124,57 @@ bytes. Kind1 is an8–63-byte passphrase; kind2 is a32-byte PMK from a saved
 64-hex PSK. Page-rounded final zero padding is accepted. The driver unmaps and
 closes the bootstrap immediately after copying it into an erased-on-drop owner.
 Keep configuration and boot images containing this module private and ignored.
+
+## Desktop image
+
+The canonical builder wiring is prepared in the working tree; final private-image
+acceptance is pending. Add `--wifi-credentials /path/to/private/wifi.credentials` to the canonical
+`dross/deck/build-desktop.py` command. Put `rtw8822c_fw.bin` in its existing
+`--firmware` directory. The prepacked DWFI file must be private and must select
+US/channel48; the builder rejects other configurations. Use `--address` and
+`--gateway` reserved for the Deck Wi-Fi MAC, not the dock MAC.
+
+This switches the single OETH port from dock USB to Wi-Fi; both USB controllers
+continue supplying input. The driver advertises its MAC with link down before
+calibration, then announces link up after WPA2 authorization. The builder uses
+`dross/target/deck-desktop-wifi-private` with mode0700, isolated Cargo outputs,
+mode0600 secret containers, and credential/EFI manifest hashes redacted. The
+Ethernet build remains the default when no credential file is supplied.
+
+## Receive and lifecycle diagnostics
+
+Boot71's aggregate97 rejected packets is not a MIC-failure count: it includes
+all descriptor errors and software policy drops, including other BSSIDs and
+unsupported headers. The receive policy deliberately admits multicast/broadcast
+from other BSSIDs. New counters distinguish descriptor, header, peer, CCMP format,
+missing key, replay, CCMP integrity, LLC, plaintext, closed port and EAPOL drops;
+they retain no packet contents, keys or packet numbers. OETH reports frame/byte
+counts, backpressure drops and EOF separately. These counters are additional
+CPU-validated diagnostics, not retroactive classification of boot71 traffic.
+
+Closing the final OETH peer erases RSN key/timer state, pauses TX, blocks bus
+mastering before freeing DMA and powers the WLAN MAC off. Pairwise rekey pauses
+bounded Ethernet backlog and has a10-second deadline; group rekey and replay/
+key-reinstallation handling use the upstream state machine. Hardware EOF and
+an actual AP-initiated rekey remain separate acceptance checks. Ordinary init
+channel endpoints transfer ownership; `@+channel` retains a duplicate and can
+therefore delay EOF until that duplicate is closed.
+
+
+For a sole-endpoint EOF test, give a fresh channel to the driver and the
+`wifi-portcheck` native fixture, using ordinary transferred endpoints:
+
+```text
+channel wifi-eof
+native deck-wifi @wifi-eof=ethernet @module/rtw8822c_fw.bin=file/rtw8822c_fw.bin @module/wifi.credentials=wifi/credentials %wifi-mode=station %wifi-country=US %wifi-channel=48
+native-check wifi-portcheck 0 @wifi-eof=ethernet
+```
+
+Keep any wired debug netd on a separate channel. The fixture opens no PCI device
+and emits no Ethernet frames: it checks Info MAC/MTU/link ordering, waits for
+authorization, drains3 seconds, then explicitly closes its sole port endpoint.
+Require `OETH stopped, peer_closed=true`, key/queue cleanup, MAC power-off, PCI
+release and exit0 from the driver. Kernel CHANNEL_WRITE moves attachments out
+of init's handle table; SPAWN also moves the bootstrap endpoint. Ordinary init
+launches therefore retain no endpoint duplicate after successful transfer.
+The fixture is an explicit lifecycle test, not a runtime Wi-Fi option.

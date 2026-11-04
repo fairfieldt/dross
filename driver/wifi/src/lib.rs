@@ -36,6 +36,7 @@ pub enum Error {
     InvalidSignature(u16),
     InvalidAddress(u32),
     Checksum,
+    Replay,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

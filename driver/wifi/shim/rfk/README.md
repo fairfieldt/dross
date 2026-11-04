@@ -35,6 +35,7 @@ native-none builds pass. Serialized calibration passed in
 `results/deck-20261104/boot68/native-final-log.txt` using frozen binary da1bfdaa:
 179914us, no errors, captured gains and both DPK paths valid, post-calibration
 gain readback verified, queues paused and clean shutdown. Only3 beacons
-were drained immediately after calibration, so sustained post-calibration
-receive/normal first-TX transition remains a separate station milestone. No
-hardware was operated by this helper's author.
+were drained immediately after calibration in that RFK-only test. Normal
+station RX/TX and WPA2 subsequently passed boot71, and Wi-Fi-only OETH
+bidirectional SSH data passed boot72; those milestones are recorded in the
+parent README/provenance. No hardware was operated by this helper's author.

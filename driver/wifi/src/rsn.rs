@@ -67,6 +67,32 @@ pub enum Event {
     Transmit(Vec<u8>),
     Disconnected(u16),
 }
+/// Public counters may classify a drop without retaining addresses, payloads,
+/// keys or packet numbers. Integrity specifically means software CCMP failed;
+/// an upstream EAPOL rejection is counted separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    Header,
+    Peer,
+    CcmpFormat,
+    NoKey,
+    Replay,
+    Integrity,
+    Llc,
+    Plaintext,
+    PortClosed,
+    Eapol,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataError {
+    pub reason: DropReason,
+    pub error: Error,
+}
+impl DataError {
+    fn invalid(reason: DropReason) -> Self {
+        Self { reason, error: Error::InvalidFrame }
+    }
+}
 struct Inner {
     core: *mut c_void,
     own: [u8; 6],
@@ -306,35 +332,61 @@ impl Session {
     /// An MPDU without FCS, with hardware decryption disabled. Only the
     /// negotiated unfragmented legacy data format is accepted.
     pub fn receive_data(&mut self, frame: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.receive_data_checked(frame).map_err(|error| error.error)
+    }
+    pub fn receive_data_checked(&mut self, frame: &[u8]) -> core::result::Result<Option<Vec<u8>>, DataError> {
         if !(32..=2320).contains(&frame.len()) {
-            return Err(Error::InvalidFrame);
+            return Err(DataError::invalid(DropReason::Header));
         }
         let fc = u16::from_le_bytes(frame[..2].try_into().unwrap());
         if fc & 0x87ff != 0x0208 || frame[22] & 15 != 0 {
-            return Err(Error::InvalidFrame);
+            return Err(DataError::invalid(DropReason::Header));
         }
         let inner = unsafe { self.inner.as_mut() };
         let destination: [u8; 6] = frame[4..10].try_into().unwrap();
         let group = destination[0] & 1 != 0;
         if (!group && destination != inner.own) || frame[10..16] != inner.bssid || frame[16] & 1 != 0 {
-            return Err(Error::InvalidFrame);
+            return Err(DataError::invalid(DropReason::Peer));
         }
         let encrypted = fc & 0x4000 != 0;
-        let plain = if encrypted { inner.keys.decrypt(frame, group)? } else { frame[24..].to_vec() };
+        let plain = if encrypted {
+            inner.keys.decrypt(frame, group).map_err(|error| DataError {
+                reason: match error {
+                    Error::Busy => DropReason::NoKey,
+                    Error::Replay => DropReason::Replay,
+                    Error::Checksum => DropReason::Integrity,
+                    _ => DropReason::CcmpFormat,
+                },
+                error,
+            })?
+        } else {
+            frame[24..].to_vec()
+        };
         if !(8..=1508).contains(&plain.len()) || plain[..6] != [0xaa, 0xaa, 3, 0, 0, 0] {
-            return Err(Error::InvalidFrame);
+            return Err(DataError::invalid(DropReason::Llc));
         }
         let protocol = u16::from_be_bytes(plain[6..8].try_into().unwrap());
         if protocol == 0x888e {
             if group {
-                return Err(Error::InvalidFrame);
+                return Err(DataError::invalid(DropReason::Eapol));
             }
             let source = inner.bssid;
-            self.eapol(source, &plain[8..], encrypted)?;
+            let accepted = self
+                .eapol(source, &plain[8..], encrypted)
+                .map_err(|error| DataError { reason: DropReason::Eapol, error })?;
+            if !accepted {
+                return Err(DataError::invalid(DropReason::Eapol));
+            }
             return Ok(None);
         }
-        if !encrypted || !inner.authorized() || protocol < 0x0600 {
-            return Err(Error::InvalidFrame);
+        if !encrypted {
+            return Err(DataError::invalid(DropReason::Plaintext));
+        }
+        if !inner.authorized() {
+            return Err(DataError::invalid(DropReason::PortClosed));
+        }
+        if protocol < 0x0600 {
+            return Err(DataError::invalid(DropReason::Llc));
         }
         let mut ethernet = Vec::with_capacity(14 + plain.len() - 8);
         ethernet.extend_from_slice(&destination);
@@ -638,12 +690,24 @@ mod tests {
         };
         assert_eq!(size, 52);
         incoming[51] ^= 1;
-        assert_eq!(session.receive_data(&incoming[..52]), Err(Error::Checksum));
+        assert_eq!(
+            session.receive_data_checked(&incoming[..52]).unwrap_err(),
+            DataError { reason: DropReason::Integrity, error: Error::Checksum }
+        );
         incoming[51] ^= 1;
+        incoming[10] ^= 2;
+        assert_eq!(session.receive_data_checked(&incoming[..52]).unwrap_err().reason, DropReason::Peer);
+        incoming[10] ^= 2;
+        incoming[0] |= 0x80;
+        assert_eq!(session.receive_data_checked(&incoming[..52]).unwrap_err().reason, DropReason::Header);
+        incoming[0] &= !0x80;
         let received = session.receive_data(&incoming[..52]).unwrap().unwrap();
         assert_eq!(&received[..6], &own);
         assert_eq!(&received[6..], &[2, 0, 0, 0, 0, 3, 8, 0, b'd', b'a', b't', b'a']);
-        assert!(session.receive_data(&incoming[..52]).is_err());
+        assert_eq!(
+            session.receive_data_checked(&incoming[..52]).unwrap_err(),
+            DataError { reason: DropReason::Replay, error: Error::Replay }
+        );
         let size = unsafe {
             deck_rsn_fixture_data(
                 [0x11; 32].as_ptr(),

@@ -66,8 +66,7 @@ The native `beacons` command passed serialized physical validation in
 zero rejected over two seconds on channel48, with clean shutdown and exit0.
 The accepted binary hash is recorded in README.md. The unused diagnostic
 fallback filter phase was removed after this first-phase result; no expanded
-filter or candidate option remains. Station association and network traffic
-remain separate hardware milestones.
+filter or candidate option remains. Subsequent station/data acceptance is recorded below.
 
 The C build zero-initializes automatic variables. In particular, upstream DACK
 sampling may exhaust its bounded retry count with an incompletely filled local
@@ -133,9 +132,9 @@ The native DMA-ring/MLME/OETH modules do not link the oracle or authenticator.
 The management TX pause bits are corroborated by the kernel's published
 [Realtek register definitions](https://kernel.googlesource.com/pub/scm/linux/kernel/git/gregkh/tty/+/7d3bf613e99abbd96ac7b90ee3694a246c975021/drivers/staging/rtlwifi/halmac/halmac_bit2.h):
 TXPAUSE bit7 combines beacon/high/management stop and bit4 stops management;
-bit6 stops beacons. Station transmission will leave every queue except management
-paused and retain software CCMP. It remains gated on pre-TX RF calibration and
-serialized hardware commissioning.
+bit6 stops beacons. Station transmission leaves every queue except management paused and retains
+software CCMP. Pre-TX RF calibration gates the real station/data path accepted
+in boots71/72 below.
 
 
 ## Pre-TX calibration graph
@@ -162,6 +161,33 @@ The exact frozen `rfk-da1bfdaa` binary passed serialized calibration in
 failures, no Bluetooth timeout, captured GAPK gains and both DPK paths valid.
 Post-calibration TX gain readback also passed and all host RF queues remained
 paused. Three packets were drained immediately after calibration;
-no continued host RX was seen in the remaining two-second window. The normal
-first-TX/receive transition remains part of station commissioning. Clean MAC
-power-off and PCI release exited0.
+no continued host RX was seen in the remaining two-second window. Clean MAC power-off and PCI release exited0. Normal station RX/TX and WPA2
+subsequently passed boot71; Wi-Fi-only OETH traffic passed boot72.
+
+
+## Accepted station and data path
+
+Frozen native binary `station-2e4ddd83` (SHA256
+`2e4ddd835b4cabd39f347be27a6e2af42be20bd9f6915e499319e3fd73368024`)
+passed Open System authentication, association AID9 and the real WPA2 four-way
+handshake in `results/deck-20261104/boot71/native-latest-log.txt`. Its3-second
+postauthorization interval processed112 data-type MPDUs and2 transmitted RSN
+frames, followed by clean MAC shutdown/PCI release. The aggregate97 rejection
+count combines untrusted descriptor and protocol-policy failures; the archive
+does not support interpreting it as97 CCMP integrity failures.
+
+The exact same binary passed bidirectional8MiB SSH transfer through OETH/netd
+with USB Ethernet capabilities absent in boot72. Upload/download exited0 and
+matched SHA256 `93758ea96f6bef330216e41ea270ddb0a1a83d257a69d4b7e8439501866b16a9`.
+Combined elapsed time was28.095822792s; source/init wiring and runtime station
+logs establish Wi-Fi as the only port. Host ARP inspection returned no cached
+entry and is not claimed as MAC proof. Evidence:
+`results/deck-20261104/boot72/wifi-data-proof.json` and `native-latest-log.txt`.
+
+Additional RX drop categories distinguish MAC/header policy, replay and CCMP
+integrity from upstream EAPOL rejection. OETH counters expose backpressure and
+EOF without logging payloads or keys. The underlying radio/filter/descriptor
+configuration is unchanged. Explicit EOF and live AP rekey hardware acceptance
+remain pending. Canonical image packaging keeps the credential module and its
+EFI container private, omits their hashes/lengths from manifests, and confines
+credential-derived Cargo output to that private build directory.

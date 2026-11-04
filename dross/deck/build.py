@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'target/deck-smoke'
@@ -44,23 +45,57 @@ def main():
     package(files, target, OUT)
 
 
-def package(files, target, out):
+def package(files, target, out, private_names=()):
     """Package prebuilt kernel/modules with the same loader and hash manifest."""
+    private_names = frozenset(private_names)
+    private = bool(private_names)
+    if not private_names.issubset(files):
+        raise ValueError('private module is absent')
+    if private:
+        if out.is_symlink():
+            raise ValueError('private output must be a directory, not a symlink')
+        out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        out.chmod(0o700)
+        if not target.resolve().is_relative_to(out.resolve()):
+            raise ValueError('private Cargo target must be inside the private output directory')
     bundle = out / 'bundle'
-    with bundle.open('wb') as stream:
+    temporary = tempfile.NamedTemporaryFile(dir=out, prefix='.bundle-', delete=False) if private else None
+    with (temporary if private else bundle.open('wb')) as stream:
         stream.write(b'DROSSBND')
         for name, data in files.items():
             encoded = name.encode()
             stream.write(struct.pack('<H', len(encoded)) + encoded + struct.pack('<Q', len(data)) + data)
         stream.write(struct.pack('<H', 0))
+    if private:
+        os.replace(temporary.name, bundle)
     run(['cargo', 'build', '-p', 'dross-boot', '--release', '--features', 'bundle',
          '--target', 'x86_64-unknown-uefi', '--target-dir', str(target)],
         env={**os.environ, 'DROSS_BUNDLE': str(bundle)})
     loader = out / 'DROSS.EFI'
-    shutil.copy2(target / 'x86_64-unknown-uefi/release/dross-boot.efi', loader)
-    manifest = {name: {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()} for name, data in files.items()}
-    manifest['DROSS.EFI'] = {'bytes': loader.stat().st_size, 'sha256': hashlib.sha256(loader.read_bytes()).hexdigest()}
-    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    source = target / 'x86_64-unknown-uefi/release/dross-boot.efi'
+    if private:
+        with tempfile.NamedTemporaryFile(dir=out, prefix='.efi-', delete=False) as stream:
+            with source.open('rb') as image:
+                shutil.copyfileobj(image, stream)
+            image_name = stream.name
+        os.replace(image_name, loader)
+        source.chmod(0o600)
+    else:
+        shutil.copy2(source, loader)
+    # A hash of a password-containing DWFI object is a fast password oracle.
+    # Redact both that module and its enclosing EFI, including length metadata.
+    manifest = {name: ({'private': True} if name in private_names else
+        {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}) for name, data in files.items()}
+    manifest['DROSS.EFI'] = ({'private': True} if private else
+        {'bytes': loader.stat().st_size, 'sha256': hashlib.sha256(loader.read_bytes()).hexdigest()})
+    encoded = (json.dumps(manifest, indent=2) + '\n').encode()
+    if private:
+        with tempfile.NamedTemporaryFile(dir=out, prefix='.manifest-', delete=False) as stream:
+            stream.write(encoded)
+            manifest_name = stream.name
+        os.replace(manifest_name, out / 'manifest.json')
+    else:
+        (out / 'manifest.json').write_bytes(encoded)
     print(loader)
 
 if __name__ == '__main__':

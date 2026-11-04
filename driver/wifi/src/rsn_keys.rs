@@ -190,7 +190,7 @@ impl Keys {
         let key = if group { self.groups[index].as_mut() } else { self.active.as_mut() }.ok_or(Error::Busy)?;
         let pn = u64::from_le_bytes([iv[0], iv[1], iv[4], iv[5], iv[6], iv[7], 0, 0]);
         if pn <= key.rx[16] {
-            return Err(Error::InvalidFrame);
+            return Err(Error::Replay);
         }
         let mut size = 0;
         let none = core::ptr::null();
