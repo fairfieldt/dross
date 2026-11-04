@@ -74,7 +74,7 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     object::audit_test();
     iommu::init(&acpi);
     #[cfg(feature = "audit-test")]
-    iommu::audit_test();
+    iommu::audit_test(&acpi);
     firmware::power_on_after_power_loss(&acpi);
 
     println!(
@@ -90,7 +90,7 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
         // SAFETY: the loader's module pages, which are never freed.
         linux::init_rootfs(unsafe { core::slice::from_raw_parts(mem::virt(m.phys) as *const u8, m.size as usize) });
     }
-    for t in [&Some(acpi.madt), &acpi.hpet, &acpi.mcfg, &acpi.dmar, &acpi.fadt, &acpi.dsdt, &acpi.vfct].into_iter().flatten() {
+    for t in [&Some(acpi.madt), &acpi.hpet, &acpi.mcfg, &acpi.dmar, &acpi.ivrs, &acpi.fadt, &acpi.dsdt, &acpi.vfct].into_iter().flatten() {
         linux::publish_table(core::str::from_utf8(&t.header.signature).unwrap_or("?"), t.bytes);
     }
     start_init(info, &acpi);

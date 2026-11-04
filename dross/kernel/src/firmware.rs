@@ -14,6 +14,7 @@ pub struct Acpi {
     pub hpet: Option<Sdt<'static>>,
     pub mcfg: Option<Sdt<'static>>,
     pub dmar: Option<Sdt<'static>>,
+    pub ivrs: Option<Sdt<'static>>,
     pub fadt: Option<Sdt<'static>>,
     pub dsdt: Option<Sdt<'static>>,
     /// The VBIOS images (gpud reads them later).
@@ -36,7 +37,7 @@ impl Acpi {
         let root_phys = if rsdp.xsdt != 0 { rsdp.xsdt } else { rsdp.rsdt as u64 };
         // SAFETY: as above, for every table the root lists.
         let root = unsafe { table(root_phys) }.expect("bad XSDT");
-        let (mut madt, mut hpet, mut mcfg, mut dmar, mut fadt, mut vfct) = (None, None, None, None, None, None);
+        let (mut madt, mut hpet, mut mcfg, mut dmar, mut ivrs, mut fadt, mut vfct) = (None, None, None, None, None, None, None);
         let mut names = [[b' '; 5]; 32];
         let mut n = 0;
         for phys in acpi::root_entries(&root) {
@@ -51,6 +52,7 @@ impl Acpi {
                 b"HPET" => hpet = Some(t),
                 b"MCFG" => mcfg = Some(t),
                 b"DMAR" => dmar = Some(t),
+                b"IVRS" => ivrs = Some(t),
                 b"FACP" => fadt = Some(t),
                 b"VFCT" => vfct = Some(t),
                 _ => {}
@@ -63,7 +65,7 @@ impl Acpi {
             Names(&names[..n])
         );
         let dsdt = fadt.as_ref().and_then(|f| Fadt::parse(f).ok()).and_then(|f| unsafe { table(f.dsdt) });
-        let a = Acpi { madt: madt.expect("no MADT"), hpet, mcfg, dmar, fadt, dsdt, vfct };
+        let a = Acpi { madt: madt.expect("no MADT"), hpet, mcfg, dmar, ivrs, fadt, dsdt, vfct };
         a.log();
         a
     }

@@ -6,11 +6,26 @@
 # DMA to an unmapped address.
 # NETBOOT=1 boots the network-boot loader (kernel and modules built in) from an otherwise empty volume.
 #   SMP=24 MEM=8G ./run-qemu.sh [extra qemu args]
+#   IOMMU=amd SMP=8 runs the same DMA and USB checks with AMD-Vi and an AMD CPU.
 set -eu
 cd "$(dirname "$0")"
 SMP=${SMP:-24}
 MEM=${MEM:-8G}
 TIMEOUT=${TIMEOUT:-120}
+IOMMU=${IOMMU:-intel}
+case "$IOMMU" in
+    intel) cpu=IvyBridge,+x2apic ;;
+    amd) cpu=EPYC,+x2apic,-fxsr-opt,-misalignsse,-osvw,-topoext,-nrip-save,-xsavec ;;
+    *) echo "IOMMU must be intel or amd" >&2; exit 1 ;;
+esac
+run_vm() {
+    if [ "$IOMMU" = amd ]; then
+        timeout "$TIMEOUT" qemu-system-x86_64 -device AMDVI-PCI,id=amdvi,addr=10.0 \
+            -device amd-iommu,intremap=off,dma-remap=on,pci-id=amdvi "$@"
+    else
+        timeout "$TIMEOUT" qemu-system-x86_64 -device intel-iommu,intremap=off "$@"
+    fi
+}
 INIT_CONF=${INIT_CONF:-linux/qemu-init.conf} ./build.sh >&2
 esp=target/esp
 if [ -n "${NETBOOT:-}" ]; then
@@ -31,6 +46,7 @@ cp "$vars" target/ovmf-vars.fd
 # 12 cores x 2 threads, as on the E5-2697 v2.
 threads=1
 [ "$SMP" -ge 2 ] && [ $((SMP % 2)) -eq 0 ] && threads=2
+[ "$IOMMU" = amd ] && threads=1
 log=target/qemu.log
 : > "$log"
 # Once usbd has set up the keyboard and mouse, type "ab", move the mouse and click, through QEMU's monitor.
@@ -56,11 +72,10 @@ PY
 set +e
 injector=$!
 set -o pipefail
-timeout "$TIMEOUT" qemu-system-x86_64 \
+run_vm \
     -machine q35,i8042=off -accel tcg,thread=multi \
-    -cpu IvyBridge,+x2apic \
+    -cpu "$cpu" \
     -smp "$SMP",sockets=1,threads=$threads -m "$MEM" \
-    -device intel-iommu,intremap=off \
     -device edu \
     -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,usb_version=1 -device usb-mouse,bus=xhci.0 \
     -monitor unix:target/monitor.sock,server,nowait \
@@ -73,7 +88,10 @@ status=$?
 kill $injector 2>/dev/null
 set -e
 # The edu driver's DMA to an unmapped address must have been stopped by the IOMMU.
-if [ $status -eq 33 ] && ! grep -q "iommu: fault: 00:02.0 write at iova" "$log"; then
+fault_pattern='iommu: fault: 00:02.0 write at iova'
+# QEMU 11.1 AMD event records use synthetic access flags; backing-memory checks in edutest verify denial.
+[ "$IOMMU" = amd ] && fault_pattern='iommu: fault: 00:02.0 .* at iova'
+if [ $status -eq 33 ] && ! grep -q "$fault_pattern" "$log"; then
     echo "qemu: no IOMMU fault for the edu device's unmapped DMA" >&2
     exit 1
 fi

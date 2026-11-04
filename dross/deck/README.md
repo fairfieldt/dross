@@ -73,9 +73,33 @@ attempt; a camera-visible logo does not establish kernel progress.
 
 The firmware table inventory contains neither IVRS nor a visible IOMMU PCI
 function; SteamOS also boots with `amd_iommu=off`. The missing IVRS table is a
-firmware issue, not just that Linux command-line option. Device DMA support needs
-AMD IOMMU discovery and a backend, plus verification of the Deck's firmware
-configuration. Do not bypass isolation to get a driver running.
+firmware issue, not just that Linux command-line option. Device DMA on the unit
+needs firmware IOMMU enablement and physical acceptance of the new backend.
+Do not bypass isolation to get a driver running.
+
+An AMD-Vi backend is now implemented behind the same DMA capability API as
+VT-d. It uses IVRS discovery, explicit blocked device entries, four-level page
+tables, a command ring with bounded completion waits and an MSI event log. It
+currently rejects multiple units/segments, requester aliases, firmware reserved
+DMA regions and takeover of an already active unit. These require the actual
+Deck IVRS table before extending support safely.
+
+QEMU 11.1 checks on AMD with SMP 1/4/8 passed, including allocation rollback,
+sentinels proving denial before attachment and after domain teardown, normal
+DMA round trips, write protection, unmap of cached access and reuse of the same
+IOVA for different backing. USB boot keyboard and mouse also pass through AMD-Vi.
+The host ACPI suite includes truncated/invalid IVRS and variable-length entries.
+Run from `dross/`:
+
+```
+IOMMU=amd PROFILE=release SMP=8 INIT_CONF=/dev/null KERNEL_FEATURES=audit-test ./run-qemu.sh
+```
+
+QEMU must have `dma-remap=on`; its default off mode bypasses translation. QEMU's
+AMD fault records report synthetic access flags and zero addresses in this
+version, so the test asserts the actual backing-memory contents in addition to
+requiring an IOMMU fault record. This is emulator correctness evidence, not
+acceptance on the Deck.
 
 After CPU/timer/framebuffer acceptance, proceed to portrait-panel orientation,
 AMD IOMMU, USB hub traversal and the dock's RTL8153 network interface. Existing
