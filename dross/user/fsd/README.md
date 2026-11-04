@@ -38,8 +38,10 @@ still reject these two features and require an internal journal. Read-only mount
 that needs recovery; a writable mount recovers the journal before serving requests.
 There is no fallback that writes an unsupported volume.
 
-The lwext4 block cache has 32 entries, at most 128 KiB of block data for this
-profile. Its allocation failures return errors through the adapter. Other library
+The lwext4 block cache has 8192 entries, at most 32 MiB of block data, in memory of
+its own; a second scan of 20,000 files needs no device reads, against 1,371 with 32
+entries (results/dross/rwfs-20261103/tuning). Its allocation failures return errors
+through the adapter. Other library
 metadata and journal allocations use fsd's existing bounded process heap.
 
 ## Current operations and limits

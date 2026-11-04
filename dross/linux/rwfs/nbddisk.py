@@ -137,7 +137,10 @@ class Disk:
 
     def flush(self):
         if self.flush_delay:
-            time.sleep(self.flush_delay)
+            # time.sleep(0.002) takes 12 ms here: macOS stretches a background process's timers.
+            end = time.perf_counter() + self.flush_delay
+            while time.perf_counter() < end:
+                time.sleep(0)
         with self.lock:
             for offset, data in self.pending:
                 self.map[offset:offset + len(data)] = data

@@ -6,7 +6,7 @@ mkdir -p "$d"
 mkfs=${MKFS_EXT4:-/opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4}
 fsck=${E2FSCK:-/opt/homebrew/opt/e2fsprogs/sbin/e2fsck}
 sources=$(find vendor/lwext4/src -name '*.c' ! -name ext4_mkfs.c ! -name ext4_mbr.c ! -name ext4.c)
-cc -O2 -std=gnu11 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_HAVE_OWN_ERRNO=1 -DCONFIG_DEBUG_PRINTF=0 -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_BLOCK_DEV_CACHE_SIZE=32 -DCONFIG_MAX_TRUNCATE_SIZE=1048576 -Ivendor/lwext4/include $sources c/adapter.c tests/adapter-test.c -o "$d/adapter-test"
+cc -O2 -std=gnu11 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_HAVE_OWN_ERRNO=1 -DCONFIG_DEBUG_PRINTF=0 -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_BLOCK_DEV_CACHE_SIZE=8192 -DCONFIG_MAX_TRUNCATE_SIZE=1048576 -Ivendor/lwext4/include $sources c/adapter.c tests/adapter-test.c -o "$d/adapter-test"
 "$mkfs" -q -F -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/base.img" 64M
 cp "$d/base.img" "$d/rename-base.img"
 "$d/adapter-test" "$d/rename-base.img" rename-prepare
@@ -84,7 +84,7 @@ PYSEED
 "$fsck" -fyD "$d/seed.img"
 tune2fs=${TUNE2FS:-/opt/homebrew/opt/e2fsprogs/sbin/tune2fs}
 "$tune2fs" -U random "$d/seed.img"
-cc -O2 -std=gnu11 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_HAVE_OWN_ERRNO=1 -DCONFIG_DEBUG_PRINTF=1 -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_BLOCK_DEV_CACHE_SIZE=32 -DCONFIG_MAX_TRUNCATE_SIZE=1048576 -Ivendor/lwext4/include $sources c/adapter.c tests/adapter-test.c -o "$d/adapter-seed-test"
+cc -O2 -std=gnu11 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_HAVE_OWN_ERRNO=1 -DCONFIG_DEBUG_PRINTF=1 -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_BLOCK_DEV_CACHE_SIZE=8192 -DCONFIG_MAX_TRUNCATE_SIZE=1048576 -Ivendor/lwext4/include $sources c/adapter.c tests/adapter-test.c -o "$d/adapter-seed-test"
 python3 - "$d" <<'PYCHECK'
 from pathlib import Path
 import subprocess,hashlib,sys

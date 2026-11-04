@@ -93,10 +93,41 @@ unsafe extern "C" {
     pub fn oscar_dir_next() -> *const DirEntry;
     pub fn oscar_dir_close() -> c_int;
 }
+/// Cache blocks live apart from the program's 16 MiB heap: the cache alone holds 32 MiB. The server calls this serially.
+const SLOT: usize = 4096;
+const SLOTS: usize = 8192 + 256;
+static mut SLOTS_AT: usize = 0;
+static mut FREE_SLOT: *mut c_void = core::ptr::null_mut();
+static mut NEXT_SLOT: usize = 0;
+fn in_slots(p: *mut c_void) -> bool {
+    let at = unsafe { SLOTS_AT };
+    at != 0 && (p as usize) >= at && (p as usize) < at + SLOT * SLOTS
+}
+unsafe fn slot() -> *mut c_void {
+    unsafe {
+        if SLOTS_AT == 0 {
+            let Ok(memory) = dross_rt::sys::mem_create((SLOT * SLOTS) as u64, 0) else { return core::ptr::null_mut() };
+            let Ok(at) = dross_rt::sys::vm_map(memory, 0, (SLOT * SLOTS) as u64, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) else { return core::ptr::null_mut() };
+            SLOTS_AT = at as usize;
+        }
+        if !FREE_SLOT.is_null() {
+            let p = FREE_SLOT;
+            FREE_SLOT = p.cast::<*mut c_void>().read();
+            return p;
+        }
+        if NEXT_SLOT == SLOTS { return core::ptr::null_mut(); }
+        NEXT_SLOT += 1;
+        (SLOTS_AT + (NEXT_SLOT - 1) * SLOT) as *mut c_void
+    }
+}
 // C allocations use the process heap and report exhaustion as null. The stored
 // layout makes all success/error paths compatible with the same deallocator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
+    if (1024..=SLOT).contains(&size) {
+        let p = unsafe { slot() };
+        if !p.is_null() { return p; }
+    }
     let Some(total) = size.checked_add(16) else {
         return core::ptr::null_mut();
     };
@@ -115,6 +146,13 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(p: *mut c_void) {
     if p.is_null() {
+        return;
+    }
+    if in_slots(p) {
+        unsafe {
+            p.cast::<*mut c_void>().write(FREE_SLOT);
+            FREE_SLOT = p;
+        }
         return;
     }
     let base = unsafe { p.cast::<u8>().sub(16) };
@@ -150,7 +188,7 @@ pub unsafe extern "C" fn realloc(p: *mut c_void, size: usize) -> *mut c_void {
     if next.is_null() {
         return next;
     }
-    let old = unsafe { p.cast::<u8>().sub(16).cast::<usize>().read() } - 16;
+    let old = if in_slots(p) { SLOT } else { (unsafe { p.cast::<u8>().sub(16).cast::<usize>().read() }) - 16 };
     unsafe {
         core::ptr::copy_nonoverlapping(p.cast::<u8>(), next.cast::<u8>(), old.min(size));
         free(p)

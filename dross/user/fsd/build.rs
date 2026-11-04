@@ -41,7 +41,7 @@ fn main() {
             "-DCONFIG_HAVE_OWN_ERRNO=1",
             "-DCONFIG_DEBUG_PRINTF=0",
             "-DCONFIG_DEBUG_ASSERT=0",
-            "-DCONFIG_BLOCK_DEV_CACHE_SIZE=32",
+            "-DCONFIG_BLOCK_DEV_CACHE_SIZE=8192",
             "-DCONFIG_MAX_TRUNCATE_SIZE=1048576",
             "-Ivendor/lwext4/include",
             "-Ic/include",
