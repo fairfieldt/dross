@@ -37,6 +37,11 @@ mod runtime {
 
     #[unsafe(no_mangle)]
     extern "C" fn _start(bootstrap: u64) -> ! {
+        // A program without room for its heap is out of its budget, which isn't a bug in the program.
+        if !HEAP.add_first_arena() {
+            sys::log("out of memory for program heap");
+            sys::exit(-1);
+        }
         // SAFETY: defined by the program through `main!`.
         let code = unsafe { __dross_main(Handle(bootstrap as u32)) };
         sys::exit(code as i64)

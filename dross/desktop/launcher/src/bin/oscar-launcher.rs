@@ -32,6 +32,12 @@ struct Entry {
     module: &'static str,
     name: fn() -> oscar_intl::Msg,
     size: (u32, u32),
+    environment: Environment,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Environment {
+    Linux,
+    Native,
 }
 const ENTRIES: &[Entry] = &[
     Entry {
@@ -39,35 +45,42 @@ const ENTRIES: &[Entry] = &[
         module: "module/oscar-term",
         name: m::terminal,
         size: (760, 500),
+        environment: Environment::Linux,
     },
     Entry {
         command: "notepad",
         module: "module/oscar-notepad",
         name: m::notepad,
         size: (560, 420),
+        environment: Environment::Linux,
     },
     Entry {
         command: "oscar chat",
         module: "module/oscar-chat-gui",
         name: m::chat,
         size: (520, 400),
+        environment: Environment::Native,
     },
     Entry {
         command: "doom",
         module: "module/oscar-doom",
         name: m::doom,
         size: (640, 400),
+        environment: Environment::Linux,
     },
     Entry {
         command: "webb3",
         module: "module/oscar-webb3",
         name: m::webb3,
         size: (800, 640),
+        environment: Environment::Linux,
     },
 ];
 
 struct Desktop<'a> {
     b: &'a Bootstrap,
+    /// A network service's connections serve one client, so these go to the first native program started.
+    network_grants: Vec<(&'static str, Handle)>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
     tags: Vec<String>,
@@ -115,9 +128,20 @@ impl Desktop<'_> {
                 );
             }
         }
+        if entry.environment == Environment::Native {
+            for (name, handle) in self.network_grants.drain(..) {
+                boot = boot.handle(name, handle);
+            }
+        }
         let image = self.b.handle(entry.module).ok_or(Error::InvalidArgs)?;
         let boot = boot.send()?;
         let program = entry.module.trim_start_matches("module/");
+        if entry.environment == Environment::Native {
+            let process = sys::spawn(image, program, Some(boot), u64::MAX)?;
+            self.running.push(process);
+            println!("launcher: started {program}");
+            return Ok(());
+        }
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
         let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
         let plain = [program];
@@ -218,8 +242,13 @@ fn main(bootstrap: Handle) -> i32 {
         .filter(|e| b.handle(e.module).is_some())
         .collect();
     let tags = preferences(&b);
+    let network_grants = ["network", "resolver"]
+        .into_iter()
+        .filter_map(|name| Some((name, b.handle(name)?)))
+        .collect();
     let mut desktop = Desktop {
         b: &b,
+        network_grants,
         windowd,
         font_bytes,
         tags,

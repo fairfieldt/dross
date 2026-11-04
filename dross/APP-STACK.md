@@ -17,7 +17,9 @@ three parsers that need `std` (`png`, `jpeg-decoder`, `pulldown-cmark`).
 `desktop/ui-native/test-qemu.py --webb3` boots webb3 against a fake server. It lists
 tasks, opens one, loads its picture and sends a message. Set `OSCAR_UNIX_MODULES` to
 `unix/target/esp/modules` after `unix/build.sh`. The selftest's `sync_tests.rs`
-checks the runtime's primitives and heap.
+checks the runtime's primitives and heap. `test-qemu.py --chat-network` boots the
+native chat window against a fake server it finds by name, with no Linux socket
+service in the image.
 
 ## Phases
 
@@ -25,8 +27,8 @@ checks the runtime's primitives and heap.
 |---|---|---|
 | 0 (done) | Build webb3 in a script. Boot test against a fake server. | The Linux build passes the test |
 | 1 (done) | Runtime: parking, `Mutex`, `Condvar`, channels, CPU placement, stack size, sleep, growable heap, fallible large allocations | Selftest stress checks pass; oversized input fails cleanly |
-| 2 | Network: blocking stream with deadlines and buffering, hostname lookup through `Resolver` | `oscar-chat-gui` runs natively |
-| 3 | Launch: native or Linux per launcher entry, per-app grants, network and secret handles | Native webb3 connects with only its grants |
+| 2 (done) | Network: blocking stream with deadlines and buffering, hostname lookup through `Resolver` | `oscar-chat-gui` runs natively |
+| 3 | Launch: per-app grants instead of one network grant for the first native program, network and secret handles, a Linux or native choice for every entry | Native webb3 connects with only its grants |
 | 4 | `no_std` PNG, JPEG and Markdown; lower memory limits | Native webb3 matches the Linux build, including pictures |
 | 5 | TLS for native network clients | webb3 reaches a TLS server and rejects a bad certificate |
 | 6 | Files: shared fsd framing, Rust file and directory client | `oscar-notepad` runs natively, including saving |

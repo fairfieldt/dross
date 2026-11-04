@@ -20,6 +20,20 @@ struct Arenas {
     count: usize,
 }
 
+impl Arenas {
+    /// False if there is no room for another of `size` bytes.
+    fn add(&mut self, size: usize) -> bool {
+        if self.count == MAX_ARENAS {
+            return false;
+        }
+        let Some(at) = map(size) else { return false };
+        // SAFETY: a fresh private mapping, used for nothing else.
+        unsafe { self.heaps[self.count].init(at, size) };
+        self.count += 1;
+        true
+    }
+}
+
 pub struct ProgramHeap {
     arenas: Lock<Arenas>,
     large_bytes: AtomicUsize,
@@ -49,6 +63,10 @@ impl ProgramHeap {
         }
     }
 
+    pub fn add_first_arena(&self) -> bool {
+        self.arenas.with(|a| a.add(ARENA))
+    }
+
     /// Bytes currently allocated.
     pub fn used(&self) -> usize {
         let small = self.arenas.with(|a| a.heaps[..a.count].iter().map(Heap::used).sum::<usize>());
@@ -76,15 +94,10 @@ unsafe impl GlobalAlloc for ProgramHeap {
                     return block.as_ptr();
                 }
             }
-            if count == MAX_ARENAS {
+            // Only an over-aligned block can need more than one arena's bytes.
+            if !a.add(ARENA.max(page_rounded(layout.size() + layout.align()))) {
                 return ptr::null_mut();
             }
-            // Only an over-aligned block can need more than one arena's bytes.
-            let size = ARENA.max(page_rounded(layout.size() + layout.align()));
-            let Some(at) = map(size) else { return ptr::null_mut() };
-            // SAFETY: a fresh private mapping, used for nothing else.
-            unsafe { a.heaps[count].init(at, size) };
-            a.count = count + 1;
             a.heaps[count].allocate_first_fit(layout).map_or(ptr::null_mut(), NonNull::as_ptr)
         })
     }

@@ -61,6 +61,7 @@ session supervisor
 | `ui-gallery/` | A form in every language, for tests |
 | `msgc/`, `intl/` | Message catalogs compiled at build time, and the runtime that formats them |
 | `chat-window/` | The chat window |
+| `http/` | HTTP/1.1 over any byte stream, on either network |
 | `term/` | A terminal with tabs |
 | `notepad/` | A basic text editor |
 | `launcher/` | Cmd+Space, type a program's name, Enter |
@@ -85,10 +86,16 @@ assets. Controls have concrete actions; the UI carries no infrastructure labels.
 ## Oscar chat
 
 `chat/` talks to Oscar the Grouch through a trashcan server's Responses API: `oscar-chat` in a terminal, and
-`oscar-chat-gui`, the chat window (`chat-window/`), a Linux program on dross that connects to windowd as a
+`oscar-chat-gui`, the chat window (`chat-window/`), a native program on dross that connects to windowd as a
 `client/NAME` that `oscar-session` passes through, with its fonts passed as `file/NAME`. Enter sends; Page Up and Page Down scroll; Clear starts a new
-conversation. Arguments to either are an opening message, said first. The server comes from `--server HOST:PORT` (or the window's `server` value), `OSCAR_CHAT_SERVER`,
-a `server HOST:PORT` line in `/etc/oscar-chat.conf`, else 127.0.0.1:8000.
+conversation. Arguments to either are an opening message, said first.
+
+The command's server comes from `--server HOST:PORT`, `OSCAR_CHAT_SERVER`, a `server HOST:PORT` line in
+`/etc/oscar-chat.conf`, else 127.0.0.1:8000. The window's comes from its `server` value, else 127.0.0.1:8000. It reaches
+the server through a `network` capability from netd (`native/connect`), and a `resolver` capability
+(`native/resolver`) if the server is named by a hostname.
+
+`http/` is the HTTP/1.1 client over any `Transport`, with TCP from `std::net` or Oscar's network service.
 
 ```sh
 cargo run -p oscar-chat --bin oscar-chat -- --server HOST:8000
@@ -105,6 +112,7 @@ text-native/test-qemu.py
 ui-native/test-qemu.py
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3  # webb3 against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --demo
 ui-native/test-qemu.py --play   # the demo in a window, to use by hand

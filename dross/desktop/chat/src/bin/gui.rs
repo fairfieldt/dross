@@ -1,25 +1,36 @@
-//! oscar-chat-gui: the chat window on Oscar's desktop. A Linux program on dross: the window server on its
-//! `window` channel (bootstrap), the trashcan server over TCP from a second thread, which wakes the window's loop.
-//! Bootstrap values: `width`, `height` (the window's), `server` (HOST:PORT; else as for oscar-chat), `locale`
-//! (BCP 47 tags separated by commas). Fonts are bootstrap handles `file/NAME`. Arguments, if any, are an opening
-//! message, sent once the window is open.
+//! oscar-chat-gui: the chat window on Oscar's desktop. A native program on dross: the window server on its `window`
+//! channel, the trashcan server through its `network` and `resolver` capabilities from a second thread, which wakes
+//! the window's loop. Bootstrap values: `width`, `height` (the window's), `server` (HOST:PORT), `locale` (BCP 47 tags
+//! separated by commas), `args` (an opening message, sent once the window is open). Fonts are handles `file/NAME`.
+#![no_std]
+#![no_main]
 
-use dross_rt::{Handle, bootstrap::Bootstrap, sys};
-use oscar_chat::{Chat, plain, server_address};
+extern crate alloc;
+
+use alloc::string::String;
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    println,
+    sync::channel,
+    sys,
+    thread::{self, Options},
+};
+use oscar_chat::{Chat, DEFAULT_SERVER, plain};
 use oscar_chat_window::{ChatWindow, Failure, HEIGHT, Request, WIDTH, m};
+use oscar_http::native::NativeNetwork;
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
-use std::{
-    sync::mpsc,
-    time::{Duration, Instant},
-};
 
 // How long a message waits for a server that isn't accepting connections yet, as while it loads its model.
 const SERVER_WAIT: Duration = Duration::from_secs(600);
 const SERVER_RETRY: Duration = Duration::from_secs(3);
+// Parsing a reply and building a request recurse a little.
+const WORKER_STACK: u64 = 1 << 20;
 
 enum News {
     Waiting,
@@ -37,9 +48,10 @@ fn failure(error: &str) -> Failure {
     }
 }
 
-fn main() {
-    let b = Bootstrap::read(Handle(1)).expect("chat bootstrap");
-    let _ = sys::close(Handle(1));
+dross_rt::main!(main);
+fn main(bootstrap: Handle) -> i32 {
+    let b = Bootstrap::read(bootstrap).expect("chat bootstrap");
+    let _ = sys::close(bootstrap);
     let window = b.handle("window").expect("window channel");
     let width = b.value_u64("width").map_or(WIDTH, |v| v as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |v| v as u32);
@@ -47,67 +59,57 @@ fn main() {
     let mut text = TextSystem::new(4 << 20);
     let rejected = register_fonts(&mut text, &b);
     if !rejected.is_empty() {
-        eprintln!("not fonts: {rejected:?}");
+        println!("not fonts: {rejected:?}");
     }
     if text.families().is_empty() {
-        eprintln!("no fonts: pass them to this program as file/NAME");
-        return;
+        println!("no fonts: pass them to this program as file/NAME");
+        return 1;
     }
     let tags = preferences(&b);
-    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let tags: alloc::vec::Vec<&str> = tags.iter().map(String::as_str).collect();
     let intl = Intl::new(&tags);
     let title = intl.format(&m::title());
     let backend = match WindowBackend::open(window, width, height, &title) {
         Ok(backend) => backend,
         Err(e) => {
-            eprintln!("the window server refused the window: {e:?}");
-            return;
+            println!("the window server refused the window: {e:?}");
+            return 1;
         }
     };
     let waker = backend.waker();
-    let mut ui = match Ui::open(
-        backend,
-        UiOptions {
-            width,
-            height,
-            scale: 1,
-            text,
-            intl,
-        },
-    ) {
+    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: 1, text, intl }) {
         Ok(ui) => ui,
         Err(e) => {
-            eprintln!("can't open the window: {e:?}");
-            return;
+            println!("can't open the window: {e:?}");
+            return 1;
         }
     };
     let mut app = ChatWindow::build(&mut ui);
     let _ = ui.set_resizable(oscar_chat_window::MIN_WIDTH, oscar_chat_window::MIN_HEIGHT);
 
-    let (requests, work) = mpsc::channel::<Request>();
-    let (news, arrivals) = mpsc::channel::<News>();
-    let server = server_address(b.value("server").map(String::from));
-    std::thread::spawn(move || {
-        let mut chat = Chat::new(server);
+    let (requests, work) = channel::<Request>();
+    let (news, arrivals) = channel::<News>();
+    let server = String::from(b.value("server").unwrap_or(DEFAULT_SERVER));
+    let (network, resolver) = (b.handle("network"), b.handle("resolver"));
+    let worker = Options { stack_bytes: WORKER_STACK, ..Options::default() };
+    let started = thread::spawn_with(worker, move || {
+        let mut chat = Chat::new(NativeNetwork::new(network, resolver), server);
         let tell = |item: News| {
             let _ = news.send(item);
             waker.wake();
         };
-        for request in work {
+        for request in work.iter() {
             match request {
                 Request::Reset => chat.reset(),
                 Request::Send(text) => {
-                    let started = Instant::now();
+                    let deadline = Deadline::from_now(SERVER_WAIT);
                     loop {
                         tell(News::Start);
                         match chat.ask(&text, |delta| tell(News::Text(plain(delta)))) {
                             Ok(_) => tell(News::Done),
-                            Err(e)
-                                if e.starts_with("can't reach")
-                                    && started.elapsed() < SERVER_WAIT =>
-                            {
+                            Err(e) if e.starts_with("can't reach") && !deadline.has_elapsed() => {
                                 tell(News::Waiting);
-                                std::thread::sleep(SERVER_RETRY);
+                                thread::sleep(SERVER_RETRY);
                                 continue;
                             }
                             Err(e) => tell(News::Failed(failure(&e))),
@@ -118,23 +120,26 @@ fn main() {
             }
         }
     });
+    if let Err(e) = started {
+        println!("can't start the chat thread: {e:?}");
+        return 1;
+    }
 
-    let opening = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    if !opening.is_empty() {
-        app.say(&mut ui, &opening);
+    if let Some(opening) = b.value("args") {
+        app.say(&mut ui, opening);
     }
     loop {
         for request in app.take_requests() {
             let _ = requests.send(request);
         }
         if app.closed {
-            return;
+            return 0;
         }
         let event = match ui.wait(u64::MAX) {
             Ok(event) => event,
             Err(e) => {
-                eprintln!("lost the window server: {e:?}");
-                return;
+                println!("lost the window server: {e:?}");
+                return 1;
             }
         };
         match event {

@@ -26,13 +26,15 @@ def doom_rootfs(destination):
     return rootfs
 
 
+def build_chat():
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-chat', '--no-default-features', '--features', 'gui',
+        '--bin', 'oscar-chat-gui', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+
+
 def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
     run(desktop / 'fonts/fetch.sh')
     if chat_gui:
-        environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
-                       'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
-        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
-            '-p', 'oscar-chat', '--features', 'gui', env=environment)
+        build_chat()
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-ui-native', '--features', 'native',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
@@ -50,7 +52,7 @@ def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
     if demo:
         modules.append(('oscar-doom', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-doom'))
     if chat_gui:
-        modules.append(('oscar-chat-gui', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-chat-gui'))
+        modules.append(('oscar-chat-gui', native / 'oscar-chat-gui'))
     modules.append(('NotoSansCJKjp-Regular.otf', desktop / 'target/fonts/NotoSansCJKjp-Regular.otf'))
     modules += [(name, desktop / 'fonts' / name) for name in FONTS]
     modules += list(extra)
@@ -195,6 +197,52 @@ def apps():
     print('status', status)
 
 
+class NetworkedMachine:
+    """A staged image running in QEMU with an e1000 on its user network, and what a test does to it."""
+
+    def __init__(self, destination):
+        self.destination = destination
+        esp = destination / 'esp'
+        shutil.rmtree(esp, ignore_errors=True)
+        (esp / 'EFI/BOOT').mkdir(parents=True)
+        shutil.copy2(destination / 'BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
+        code, variables = firmware()
+        shutil.copy2(variables, destination / 'vars.fd')
+        self.log = destination / 'qemu.log'
+        self.monitor = destination / 'monitor.sock'
+        self.monitor.unlink(missing_ok=True)
+        self.end = time.monotonic() + int(os.getenv('TIMEOUT', '400'))
+        with self.log.open('w') as stream:
+            self.qemu = subprocess.Popen(
+                ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+                 '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+                 '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
+                 '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+                 '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+                 '-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
+                 '-monitor', f'unix:{self.monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot'],
+                stdout=stream, stderr=subprocess.STDOUT)
+
+    def until(self, what, ready):
+        while not ready():
+            if self.qemu.poll() is not None:
+                raise SystemExit(f'failed: QEMU ended with {self.qemu.returncode} waiting for {what}; see {self.log}')
+            if time.monotonic() > self.end:
+                self.qemu.kill()
+                raise SystemExit(f'failed: timed out waiting for {what}; see {self.log}')
+            time.sleep(0.2)
+
+    def press(self, connection, *keys):
+        for key in keys:
+            connection.sendall(f'sendkey {key}\n'.encode())
+            time.sleep(0.5)
+
+    def shot(self, connection, name):
+        connection.sendall(f'screendump {self.destination}/{name}.ppm\n'.encode())
+        time.sleep(1.5)
+        to_png(self.destination / f'{name}.ppm', self.destination / f'{name}.png')
+
+
 def webb3():
     """webb3 under the CPU window server, against a fake server on this machine, through the e1000 and Netstack3.
     Lists its tasks, opens one with its picture and sends it a message."""
@@ -229,46 +277,9 @@ def webb3():
     conf.write_text((here / 'qemu-webb3-init.conf').read_text().replace('PORT', str(server.port)))
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
-    esp = destination / 'esp'
-    shutil.rmtree(esp, ignore_errors=True)
-    (esp / 'EFI/BOOT').mkdir(parents=True)
-    shutil.copy2(destination / 'BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
-    code, variables = firmware()
-    shutil.copy2(variables, destination / 'vars.fd')
-    log = destination / 'qemu.log'
-    monitor = destination / 'monitor.sock'
-    monitor.unlink(missing_ok=True)
-    limit = int(os.getenv('TIMEOUT', '400'))
-    with log.open('w') as stream:
-        qemu = subprocess.Popen(
-            ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
-             '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
-             '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
-             '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
-             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
-             '-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
-             '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot'],
-            stdout=stream, stderr=subprocess.STDOUT)
-    end = time.monotonic() + limit
-
-    def until(what, ready):
-        while not ready():
-            if qemu.poll() is not None:
-                raise SystemExit(f'webb3 failed: QEMU ended with {qemu.returncode} waiting for {what}; see {log}')
-            if time.monotonic() > end:
-                qemu.kill()
-                raise SystemExit(f'webb3 failed: timed out waiting for {what}; see {log}')
-            time.sleep(0.2)
-
-    def press(connection, *keys):
-        for key in keys:
-            connection.sendall(f'sendkey {key}\n'.encode())
-            time.sleep(0.5)
-
-    def shot(connection, name):
-        connection.sendall(f'screendump {destination}/{name}.ppm\n'.encode())
-        time.sleep(1.5)
-        to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    machine = NetworkedMachine(destination)
+    until, shot, press = machine.until, machine.shot, machine.press
+    log, monitor = machine.log, machine.monitor
 
     until('the lists', lambda: all(server.seen('GET', path) for path in
                                    ['/api/sessions?', '/api/inbox', '/api/permissions', '/api/machines', '/api/events?list=1']))
@@ -290,7 +301,7 @@ def webb3():
         time.sleep(1)
         shot(connection, 'sent')
         connection.sendall(b'quit\n')
-    qemu.wait(timeout=30)
+    machine.qemu.wait(timeout=30)
     server.done.set()
     server.shutdown()
     sent = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')[0][2])
@@ -301,7 +312,61 @@ def webb3():
     print('webb3: ok')
 
 
+def chat_network():
+    """The native chat window against a fake server it finds by name, through the e1000 and Netstack3. Its only
+    network authority is connect and resolver capabilities; this image has no Linux socket service."""
+    sys.path.insert(0, str(here))
+    import fake_trashcan
+    destination = desktop / 'target/ui-chatnet'
+    destination.mkdir(parents=True, exist_ok=True)
+    build_chat()
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-chat-gui']]
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    modules.append(('NotoSans-Regular.ttf', desktop / 'fonts/NotoSans-Regular.ttf'))
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    server = fake_trashcan.Server()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-chat-network-init.conf').read_text()
+                    .replace('DNSPORT', str(server.dns_port)).replace('PORT', str(server.port)))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    machine = NetworkedMachine(destination)
+    machine.until('the keyboard', lambda: 'input ready' in machine.log.read_text(errors='replace'))
+    time.sleep(3)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(str(machine.monitor))
+        machine.shot(connection, 'open')
+        machine.press(connection, *'hi')
+        machine.press(connection, 'ret')
+        machine.until('the name lookup', lambda: (fake_trashcan.NAME, 1) in server.names)
+        machine.until('the model list', lambda: server.seen('GET', '/v1/models'))
+        machine.until('the message', lambda: server.seen('POST', '/v1/responses'))
+        time.sleep(3)
+        machine.shot(connection, 'replied')
+        connection.sendall(b'quit\n')
+    machine.qemu.wait(timeout=30)
+    server.shutdown()
+    sent = json.loads(server.seen('POST', '/v1/responses')[0][2])
+    panicked = any('chat' in line and 'panic' in line for line in machine.log.read_text(errors='replace').splitlines())
+    # A value in JSON through this target's soft float.
+    if sent['input'][-1]['content'] != 'hi' or sent['model'] != 'test-model' or sent['temperature'] != 0.7 or panicked:
+        raise SystemExit(f'chat failed: sent {sent}, or a panic; see {machine.log}')
+    print('chat: ok')
+
+
 def main():
+    if '--chat-network' in sys.argv:
+        return chat_network()
     if '--play' in sys.argv:
         return play()
     if '--apps' in sys.argv:

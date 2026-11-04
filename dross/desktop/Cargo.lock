@@ -779,6 +779,7 @@ version = "0.1.0"
 dependencies = [
  "dross-rt",
  "oscar-chat-window",
+ "oscar-http",
  "oscar-intl",
  "oscar-text",
  "oscar-text-native",
@@ -844,6 +845,13 @@ dependencies = [
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
+]
+
+[[package]]
+name = "oscar-http"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
 ]
 
 [[package]]

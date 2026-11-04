@@ -6,6 +6,7 @@
 //! given, is said first.
 
 use oscar_chat::{Chat, plain, server_address};
+use oscar_http::host::HostNetwork;
 use std::io::{BufRead, Write};
 
 fn main() {
@@ -32,7 +33,7 @@ fn main() {
     } else {
         ("", "", "", "")
     };
-    let mut chat = Chat::new(server_address(server));
+    let mut chat = Chat::new(HostNetwork, server_address(server));
     println!("{dim}Talking to Oscar at {}. /reset starts over, /quit leaves.{off}", chat.server());
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();

@@ -301,15 +301,17 @@ disk, with Vulkan as above. It needs timeline semaphores, which libgpud_drm.so d
 Alpine 3.22's (Mesa 25.1.9). Measured on the Mac Pro: Qwen3.5-9B with its MTP draft on both D700s, 42.7 tok/s
 decode (46 on Linux), and `trashcan serve` with the Responses API on port 8000, started from init.conf.
 
-`oscar-chat` (also `ocsar-chat`) talks to it from Oscar's shell, and `oscar-chat-gui` is the desktop's chat
-window (`desktop/chat`). They reach the server on the same machine through netd's loopback interface:
+`oscar-chat` (also `ocsar-chat`) talks to it from Oscar's shell, and `oscar-chat-gui`, a native program, is the
+desktop's chat window (`desktop/chat`). They reach the server on the same machine through netd's loopback interface:
 127.0.0.0/8 and the machine's own address route through Netstack3's loopback
 device. Receive shutdown and send shutdown are separate operations, so a server
 can stop reading a request and still send its response.
 
 ```
 channel chatwin
-start oscar-chat-gui @chatwin=window
+channel chatnet
+native unix-netd ... @chatnet=native/connect
+native oscar-chat-gui @chatwin=window @chatnet=network %server=127.0.0.1:8000
 native oscar-session ... @chatwin=client/chat
 ```
 
