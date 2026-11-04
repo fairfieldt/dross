@@ -364,3 +364,29 @@ supplicant path; an Ethernet OETH adapter alone cannot provide those.
 Suspend/resume, battery/EC integration and SMU DPM are also pending. The current
 port preserves firmware display timing and runs at firmware-managed boot
 clocks; it does not claim power-management or performance acceptance.
+
+## Current hardware session
+
+Boot 48 used source `8f41bab` and the repeatable desktop builder. All offscreen
+and native-Memory checks exited 0. The GPU shell and authenticated Ethernet
+SSH remained live beyond 140 seconds with the permanent watchdog feeder; its
+PTY reports 27 rows × 100 columns. The Deck was left in this interactive
+session. The exact image/source, `kmsg-final.txt` and `desktop.png` are in
+`results/deck-20261103/boot48`; image SHA-256 is
+`782128e02771496b52e1363ab93e54355e25bb7ba4c5679589753a5248cd4b14`.
+
+For the dedicated keys created during this bring-up, from this worktree root:
+
+```sh
+ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=dross/target/deck-ssh/known_hosts \
+  -i dross/target/deck-ssh/client -p 2222 root@192.168.0.206
+```
+
+Inside this RAM-root development image, `reboot -f` returns to the ordinary
+SteamOS boot order; that path passed after boot 47 with watchdog bootstatus 0.
+The native watchdog reset test (boot 46) instead reported 32. The EFI entry
+D030 and normal BootOrder remain as documented above. Physical keyboard and
+pointer operation still require an operator check; no synthetic input is
+injected into the interactive session.
