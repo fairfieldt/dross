@@ -137,3 +137,8 @@ records the Linux blocks, read-only probe and firmware-table parser. The capture
 script collects the dock's full USB descriptors and GPU IP descriptions from
 SteamOS before any driver detach. Parser/probe tests and the Linux musl build
 pass; physical GPU initialization remains pending.
+
+SteamOS reports a 32-bit HPET main counter on this Deck. TSC calibration now
+reads the reported counter width and computes elapsed HPET ticks across a
+32/64-bit wrap. Kernel audit checks exercise both wrap widths; physical timer
+calibration and notification deadlines are still part of the first boot test.
