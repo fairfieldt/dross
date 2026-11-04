@@ -165,7 +165,8 @@ fn main(h: Handle) -> i32 {
     let timer = sys::notify_create().unwrap();
     let mut touch = deck_input::Touch::default();
     let mut packet = [0u8; 128];
-    let mut reports = 0u64;
+    let mut report_ids = [0u64; 256];
+    let mut contacts = 0u64;
     let mut errors = 0;
     let mut pending = None;
     println!("touch: polling active-low GPIO68 for seat events");
@@ -178,11 +179,22 @@ fn main(h: Handle) -> i32 {
                     errors = 0;
                     let n = u16::from_le_bytes([packet[0], packet[1]]) as usize;
                     if (3..=max).contains(&n) {
-                        reports += 1;
-                        if reports == 1 {
-                            println!("touch: first report {:02x?}", &packet[..n]);
+                        let id = packet[2] as usize;
+                        report_ids[id] += 1;
+                        if report_ids[id] == 1 {
+                            println!(
+                                "touch: first report ID{id} length={n} {:02x?}",
+                                &packet[..n]
+                            );
                         }
                         if let Some(p) = touch.report(&packet[2..n]) {
+                            contacts += 1;
+                            if contacts == 1 {
+                                println!(
+                                    "touch: first decoded contact {p:?}; ID1 reports={}",
+                                    report_ids[1]
+                                );
+                            }
                             if let Some(seat) = b.handle("seat") {
                                 let input = Input::Pointer {
                                     x: p.x as i32,

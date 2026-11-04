@@ -16,3 +16,13 @@ bench = false
 [dependencies]
 dross-rt = { path = "../rt", optional = true }
 oscar-desktop = { path = "../../desktop/core", optional = true }
+
+[[bin]]
+name = "deck-inputcheck"
+path = "src/bin/deck-inputcheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[dev-dependencies]
+oscar-desktop = { path = "../../desktop/core" }

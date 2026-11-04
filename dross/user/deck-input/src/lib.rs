@@ -76,37 +76,75 @@ pub struct Contact {
     pub down: bool,
 }
 
-/// Report 1 contains four eight-byte finger collections, scan time and count.
-/// Keep following one contact until its tip lifts; a second finger cannot drag
-/// the pointer away from the first one.
+/// Report1: four14-byte finger collections, scan time and count (60 bytes).
+/// Repeated X/Y are position then tool-center; width/height remain16-bit.
+/// A nonzero count starts a frame; zero continues it at the same scan time.
 #[derive(Default)]
 pub struct Touch {
     active: Option<u8>,
     last: (u16, u16),
+    frame: Option<Frame>,
+}
+
+struct Frame {
+    scan: u16,
+    expected: usize,
+    received: usize,
+    contacts: [Option<(u8, u16, u16)>; 16],
 }
 impl Touch {
     pub fn report(&mut self, bytes: &[u8]) -> Option<Contact> {
-        if bytes.len() != 36 || bytes[0] != 1 || bytes[35] > 4 {
+        if bytes.len() != 60 || bytes[0] != 1 || bytes[59] > 16 {
             return None;
         }
-        let mut found = None;
-        for f in bytes[1..33].chunks_exact(8) {
-            if f[0] & 1 == 0 {
-                continue;
+        let count = bytes[59] as usize;
+        let scan = u16::from_le_bytes([bytes[57], bytes[58]]);
+        if count != 0 {
+            self.frame = Some(Frame {
+                scan,
+                expected: count,
+                received: 0,
+                contacts: [None; 16],
+            });
+        } else if self.frame.as_ref().is_some_and(|frame| frame.scan != scan) {
+            // A lost continuation is not part of this new empty scan.
+            self.frame = None;
+        }
+        if let Some(frame) = self.frame.as_mut() {
+            let take = (frame.expected - frame.received).min(4);
+            for f in bytes[1..57].chunks_exact(14).take(take) {
+                let slot = frame.received;
+                frame.received += 1;
+                if f[0] & 1 == 0 {
+                    continue;
+                }
+                let x = u16::from_le_bytes([f[2], f[3]]);
+                let y = u16::from_le_bytes([f[6], f[7]]);
+                if x > 800
+                    || y > 1280
+                    || frame.contacts[..slot].iter().flatten().any(|c| c.0 == f[1])
+                {
+                    self.frame = None;
+                    return None;
+                }
+                frame.contacts[slot] = Some((f[1], x.min(799), y.min(1279)));
             }
-            let x = u16::from_le_bytes([f[2], f[3]]);
-            let y = u16::from_le_bytes([f[4], f[5]]);
-            if x > 800 || y > 1280 {
+            if frame.received < frame.expected {
                 return None;
             }
-            if self.active.is_none() || self.active == Some(f[1]) {
-                found = Some((f[1], x.min(799), y.min(1279)));
-                if self.active.is_some() {
-                    break;
-                }
-            }
         }
-        if let Some((id, x, y)) = found {
+        let frame = self.frame.take();
+        let selected = frame
+            .as_ref()
+            .and_then(|frame| {
+                frame
+                    .contacts
+                    .iter()
+                    .flatten()
+                    .find(|c| self.active.is_none() || self.active == Some(c.0))
+            })
+            .copied();
+        if let Some((id, x, y)) = selected {
             self.active = Some(id);
             self.last = (y, 799 - x);
             Some(Contact {
@@ -129,14 +167,14 @@ impl Touch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn packet(id: u8, x: u16, y: u16) -> [u8; 36] {
-        let mut p = [0; 36];
+    fn packet(id: u8, x: u16, y: u16) -> [u8; 60] {
+        let mut p = [0; 60];
         p[0] = 1;
         p[1] = 1;
         p[2] = id;
         p[3..5].copy_from_slice(&x.to_le_bytes());
-        p[5..7].copy_from_slice(&y.to_le_bytes());
-        p[35] = 1;
+        p[7..9].copy_from_slice(&y.to_le_bytes());
+        p[59] = 1;
         p
     }
     #[test]
@@ -160,7 +198,7 @@ mod tests {
                 down: true
             })
         );
-        let mut p = [0; 36];
+        let mut p = [0; 60];
         p[0] = 1;
         assert_eq!(
             t.report(&p),
@@ -176,7 +214,7 @@ mod tests {
     #[test]
     fn rejects_other_reports_and_invalid_coordinates() {
         let mut t = Touch::default();
-        assert_eq!(t.report(&[0; 36]), None);
+        assert_eq!(t.report(&[0; 60]), None);
         assert_eq!(t.report(&packet(1, 801, 2)), None);
         assert_eq!(t.report(&packet(1, 1, 1281)), None);
     }
@@ -213,3 +251,9 @@ mod tests {
         assert_eq!(Controller::report(&p[..63]), None);
     }
 }
+
+#[cfg(any(feature = "native", test))]
+pub mod witness;
+
+#[cfg(test)]
+mod descriptor_tests;
