@@ -49,9 +49,13 @@ transient console output is missed. Firmware renders in the panel's portrait
 
 From `dross/`, run `python3 deck/build.py`. It writes only
 `target/deck-smoke/`: kernel, native `platform-smoke` as init, a 120-second
-`watchdog.seconds` module and the bundled EFI loader `DROSS.EFI`, with a hash
+`watchdog.seconds` module, `boot.trace`, and the bundled EFI loader `DROSS.EFI`, with a hash
 manifest. The native program waits for a notification deadline for 20 seconds,
 then asks the kernel to reset. It does not touch PCI or start DMA devices.
+`boot.trace` flushes `DROSS-BOOT.LOG` to the test volume before leaving firmware.
+After handoff, lower-right green/blue/magenta blocks mark ExitBootServices,
+watchdog rearming and the final jump; yellow marks kernel entry, before its
+console clears the panel. No filesystem or firmware calls happen after exit.
 
 The image lives at `EFI/DROSS/DROSS.EFI` on the Cruzer. Test entry `BootD030`
 was created using `efibootmgr --create-only`; BootOrder remains
@@ -75,18 +79,29 @@ The first physical attempt reached the loader and hung at kernel entry. It did
 not reach `boot ok`. A forced power-button recovery is required before the next
 attempt; a camera-visible logo does not establish kernel progress.
 
-The firmware table inventory contains neither IVRS nor a visible IOMMU PCI
-function; SteamOS also boots with `amd_iommu=off`. The missing IVRS table is a
-firmware issue, not just that Linux command-line option. Device DMA on the unit
-needs firmware IOMMU enablement and physical acceptance of the new backend.
-Do not bypass isolation to get a driver running.
+The initial firmware inventory had no IVRS or IOMMU PCI function. On 2026-11-03,
+the exact installed F7A0131 image's `CbsSetupDxeFF3` IFR identified IOMMU at
+`AmdSetup-3a997502-647a-4c82-998e-52ef9486a247`, data offset `0xCF`, one byte,
+Disabled=0 / Enabled=1. The 1,474-byte efivarfs object (four attribute bytes plus
+0x5BE data bytes) was backed up locally in the results archive and on the Deck
+as `/home/deck/dross-bringup/AmdSetup-before-IOMMU-F7A0131.bin`. Only data byte
+0xCF changed from 0 to 1; attributes and all other bytes were verified unchanged,
+and the variable's immutable flag was restored.
+
+SteamOS subsequently booted successfully with the new `00:00.2` Van Gogh IOMMU
+and a 420-byte IVRS table. Its Linux command line still says `amd_iommu=off`.
+Physical acceptance of the dross backend remains necessary; never bypass DMA
+isolation to get a driver running.
 
 An AMD-Vi backend is now implemented behind the same DMA capability API as
 VT-d. It uses IVRS discovery, explicit blocked device entries, four-level page
 tables, a command ring with bounded completion waits and an MSI event log. It
-currently rejects multiple units/segments, requester aliases, firmware reserved
-DMA regions and takeover of an already active unit. These require the actual
-Deck IVRS table before extending support safely.
+currently rejects multiple units/segments, firmware reserved DMA regions and
+takeover of an already active unit. The captured Deck IVRS now has routing
+coverage tests: shared aliases, ACPI-only devices and interrupt-source IDs
+cannot receive independent PCI DMA domains. Their firmware interrupt/System
+Management flags are retained in blocked entries. Tests additionally prove
+ordinary DMA is denied with SysMgt=1/IW=1 while TV remains zero.
 
 QEMU 11.1 checks on AMD with SMP 1/4/8 passed, including allocation rollback,
 sentinels proving denial before attachment and after domain teardown, normal

@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod watchdog;
+mod trace;
 
 use bootinfo::{BootInfo, Framebuffer, Module, PixelFormat, Region, DIRECT_MAP, EFI_KERNEL_TYPE, MAX_MODULES, MAX_REGIONS};
 use core::arch::asm;
@@ -131,6 +132,15 @@ fn main() -> Status {
     };
     let elf = Elf(&image);
     elf.check();
+    let tracing = modules.iter().any(|m| m.name() == "boot.trace");
+    let mut trace = trace::Trace::new(tracing);
+    let (cr0, cr3, cr4): (u64, u64, u64);
+    unsafe {
+        asm!("mov {}, cr0", out(reg) cr0);
+        asm!("mov {}, cr3", out(reg) cr3);
+        asm!("mov {}, cr4", out(reg) cr4);
+    }
+    trace.note(format_args!("image loaded; entry {:#x}; firmware CR0 {cr0:#x} CR3 {cr3:#x} CR4 {cr4:#x}", elf.entry()));
 
     // The kernel image, one contiguous block from its lowest to highest page.
     let lo = elf.loads().map(|s| s.vaddr & !(PAGE - 1)).min().expect("no loadable segments");
@@ -193,14 +203,19 @@ fn main() -> Status {
         t.iter().find(|e| e.guid == ConfigTableEntry::ACPI2_GUID).map_or(0, |e| e.address as u64)
     });
     let watchdog = watchdog::prepare(rsdp, &modules);
+    trace.note(format_args!("tables ready; pml4 {:#x}; direct map {phys_limit:#x}; framebuffer {framebuffer:?}; watchdog prepared", tables.pml4));
     if let Some(w) = &watchdog { w.arm(); }
+    trace.note(format_args!("watchdog armed; entering ExitBootServices"));
+    drop(trace);
     info!("rsdp {:#x}, framebuffer {}x{} at {:#x}, direct map up to {} GiB", rsdp, framebuffer.width, framebuffer.height, framebuffer.base, phys_limit >> 30);
     info!("leaving boot services");
 
     // SAFETY: nothing from boot services is used after this point.
     let mm = unsafe { boot::exit_boot_services(None) };
+    if tracing { unsafe { framebuffer.trace_marker(0, 1); } }
     // Firmware may disable its hardware watchdog while leaving boot services.
     if let Some(w) = &watchdog { w.arm(); }
+    if tracing { unsafe { framebuffer.trace_marker(0, 2); } }
 
     // SAFETY: info_phys is a zeroed allocation of `info_pages` pages, identity-mapped.
     let bi = unsafe { &mut *(info_phys as *mut BootInfo) };
@@ -232,6 +247,7 @@ fn main() -> Status {
         n += 1;
     }
     bi.region_count = n as u64;
+    if tracing { unsafe { framebuffer.trace_marker(0, 3); } }
 
     // SAFETY: the new tables map this code (identity half), the stack and BootInfo (direct map) and the
     // kernel. NXE must be on before tables with NX bits are live.

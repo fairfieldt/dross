@@ -45,6 +45,9 @@ use crate::resource::{Kind, Resource};
 #[unsafe(link_section = ".text.entry")]
 pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     assert_eq!(info.magic, bootinfo::MAGIC, "bad BootInfo");
+    if info.modules().iter().any(|m| m.name() == "boot.trace") {
+        unsafe { info.framebuffer.trace_marker(bootinfo::DIRECT_MAP, 4); }
+    }
     log::init(&info.framebuffer);
     println!("dross {}", env!("CARGO_PKG_VERSION"));
     let features = cpu::Features::detect();

@@ -21,7 +21,7 @@ def main():
          '--target', 'x86_64-unknown-none', '--target-dir', str(target)])
     files = {'dross.elf': (target / 'x86_64-unknown-none/release/dross').read_bytes(),
              'init': (target / 'x86_64-unknown-none/release/platform-smoke').read_bytes(),
-             'watchdog.seconds': b'120\n'}
+             'watchdog.seconds': b'120\n', 'boot.trace': b'1\n'}
     bundle = OUT / 'bundle'
     with bundle.open('wb') as stream:
         stream.write(b'DROSSBND')

@@ -66,6 +66,32 @@ pub struct Framebuffer {
     pub format: PixelFormat,
 }
 
+impl Framebuffer {
+    /// Paint a bounded boot checkpoint without firmware, allocation or a console.
+    /// Stages 1/2/3/4 are green/blue/magenta/yellow at the panel's lower right.
+    ///
+    /// # Safety
+    /// `base + map_offset` must map this framebuffer, with exclusive write access.
+    pub unsafe fn trace_marker(&self, map_offset: u64, stage: u32) {
+        if self.base == 0 || self.width < 128 || self.height < 128 || !(1..=4).contains(&stage) {
+            return;
+        }
+        let colors = [0x00008000, 0x00000080, 0x00800080, 0x00808000];
+        let color = colors[stage as usize - 1];
+        let color = if self.format == PixelFormat::Rgb {
+            (color & 255) << 16 | color & 0xff00 | color >> 16
+        } else { color };
+        for y in (self.height - stage * 32)..(self.height - (stage - 1) * 32) {
+            for x in self.width - 128..self.width {
+                let pixel = (y as u64 * self.stride as u64 + x as u64) * 4;
+                if pixel + 4 > self.size { return; }
+                // SAFETY: the caller owns the mapped framebuffer and the offset is in bounds.
+                unsafe { ((self.base + map_offset + pixel) as *mut u32).write_volatile(color); }
+            }
+        }
+    }
+}
+
 pub const MAX_REGIONS: usize = 512;
 pub const MAX_MODULES: usize = 32;
 
