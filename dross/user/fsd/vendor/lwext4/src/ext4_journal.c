@@ -1243,6 +1243,11 @@ int jbd_recover(struct jbd_fs *jbd_fs)
 		return r;
 
 	r = jbd_iterate_log(jbd_fs, &info, ACTION_RECOVER);
+	/* Replayed blocks go to the disk as they are released, except the one
+	 * holding the journal's own inode, which is held open: it is the first
+	 * inode table block. It must be there before the journal forgets it. */
+	if (r == EOK)
+		r = ext4_block_flush_buf(jbd_fs->bdev, jbd_fs->inode_ref.block.buf);
 	if (r == EOK) {
 		/* If we successfully replay the journal,
 		 * clear EXT4_FINCOM_RECOVER flag on the
