@@ -23,6 +23,14 @@ struct gpud_nbio_info {
 /* Only NBIO 7.2.0 direct reads and register-offset queries; no device creation or writes. */
 int gpud_nbio_probe(void *mmio, size_t length, const uint32_t *bases, size_t count,
 		   uint32_t version, struct gpud_nbio_info *out);
+struct gpud_hub_info {
+	uint64_t framebuffer, physical;
+	uint32_t gfx_pt, mm_pt, gfx_req, mm_req, gfx_fault, mm_fault;
+};
+/* Van Gogh GC 10.3.1 / MMHUB 2.3.0: framebuffer reads and CPU-side register-map initialization. */
+int gpud_vangogh_hub_probe(void *mmio, size_t length,
+	const uint32_t *gc, size_t gc_count, const uint32_t *mm, size_t mm_count,
+	struct gpud_hub_info *out);
 
 struct gpud_platform {
 	void *ctx;

@@ -25,6 +25,12 @@ pub fn probe(out: &mut dyn Write, dev: &dyn PciDevice, discovery: Option<&[u8]>)
             writeln!(out, "NBIO 7.2.0 memsize {} MiB, revision {}", info.memsize, info.revision)?;
             writeln!(out, "NBIO HDP {:#x}/{:#x}, PCIe {:#x}/{:#x}, port {:#x}/{:#x}",
                 info.hdp_request, info.hdp_done, info.pcie_index, info.pcie_data, info.port_index, info.port_data)?;
+            let gc = discovery.ips.iter().find(|ip| ip.hw_id == 11 && ip.instance == 0).ok_or_else(|| anyhow::anyhow!("no GC"))?;
+            let mm = discovery.ips.iter().find(|ip| ip.hw_id == 34 && ip.instance == 0).ok_or_else(|| anyhow::anyhow!("no MMHUB"))?;
+            let hub = crate::soc15::hub_probe(&regs, gc, mm)?;
+            writeln!(out, "memory hubs: FB {:#x}, physical {:#x}", hub.framebuffer, hub.physical)?;
+            writeln!(out, "  GFX PT/INV/fault {:#x}/{:#x}/{:#x}, MM {:#x}/{:#x}/{:#x}",
+                hub.gfx_pt, hub.gfx_req, hub.gfx_fault, hub.mm_pt, hub.mm_req, hub.mm_fault)?;
         }
         #[cfg(not(target_os = "linux"))]
         { let _ = ip; anyhow::bail!("NBIO hardware probe requires the Linux ABI"); }

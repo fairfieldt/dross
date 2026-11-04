@@ -13,6 +13,8 @@ const IMPORTED: &[&str] = &[
     "amdgpu/atom",
     "amdgpu/amdgpu_atombios",
     "amdgpu/nbio_v7_2",
+    "amdgpu/gfxhub_v2_1",
+    "amdgpu/mmhub_v2_3",
     "pm/legacy-dpm/si_dpm",
     "pm/legacy-dpm/si_smc",
     "pm/legacy-dpm/legacy_dpm",

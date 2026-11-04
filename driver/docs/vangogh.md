@@ -87,6 +87,19 @@ regressions also passed. The cache/import hashes are in
 engine lifecycle remain separate work; the current probe uses captured data.
 No Van Gogh engine, ring or GPU composition has passed yet.
 
+The unchanged Linux GFXHUB 2.1 and MMHUB 2.3 blocks now compile too. Boot 23
+ran their CPU-side register-table initialization and the GFXHUB framebuffer
+getters without writes, then exited 0 and rebooted with watchdog bootstatus 0.
+The GPU framebuffer base is `0xf400000000`; the physical-base getter is kept
+separate for page-table translation. It also returned the expected GFX/MMHUB
+page-table, invalidation and fault-register offsets. Linux mock checks verify
+distinct MC/physical addresses, unchanged register memory and invalid ranges.
+The fixed-BO bridge now routes modern host page tables through their IOVA with
+system/snoop flags and modern VRAM page tables through GMC's PDE callback;
+legacy SI addresses are unchanged. A standalone CPU test covers both domains
+and the MC-to-physical formula. No GART programming or modern ring is enabled
+by this probe. Evidence is in `results/deck-20261103/boot23`.
+
 ## Current-mode display intake
 
 `gpud probe --read-only --discovery FILE` also reads the four DCN 3.0.1 HUBP

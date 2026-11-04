@@ -184,6 +184,7 @@ int amdgpu_bo_create_kernel(struct amdgpu_device *adev, unsigned long size, int 
 	bo = calloc(1, sizeof(*bo));
 	if (!bo)
 		return -ENOMEM;
+	bo->adev = adev;
 	size = ALIGN(size, PAGE_SIZE);
 	align = max(align, (int)PAGE_SIZE);
 	bo->size = size;
@@ -281,6 +282,32 @@ void gpud_bo_retire_kernel(struct amdgpu_device *adev,struct amdgpu_bo **bo_ptr)
 }
 
 u64 amdgpu_bo_gpu_offset(struct amdgpu_bo *bo) { return bo->gpu_addr; }
+
+/* Linux amdgpu_gmc.c: convert MC VRAM addresses to physical addresses. */
+u64 amdgpu_gmc_vram_mc2pa(struct amdgpu_device *adev, u64 address)
+{
+	return address - adev->gmc.vram_start + adev->vm_manager.vram_base_offset;
+}
+
+/* amdgpu_gmc_pd_addr/get_pde_for_bo, using gpud's fixed BO placements in
+ * place of TTM resources. Host allocations are cached; VRAM BAR mappings are not. */
+u64 amdgpu_gmc_pd_addr(struct amdgpu_bo *bo)
+{
+	struct amdgpu_device *adev = bo->adev;
+	u64 address, flags = AMDGPU_PTE_VALID;
+	if (adev->asic_type < CHIP_VEGA10)
+		return bo->gpu_addr;
+	if (bo->domain == AMDGPU_GEM_DOMAIN_GTT) {
+		address = bo->iova;
+		flags |= AMDGPU_PTE_SYSTEM | AMDGPU_PTE_SNOOPED;
+	} else {
+		BUG_ON(bo->domain != AMDGPU_GEM_DOMAIN_VRAM);
+		address = bo->gpu_addr;
+	}
+	BUG_ON(!adev->gmc.gmc_funcs || !adev->gmc.gmc_funcs->get_vm_pde);
+	adev->gmc.gmc_funcs->get_vm_pde(adev, -1, &address, &flags);
+	return address | flags;
+}
 
 int amdgpu_bo_init(struct amdgpu_device *adev)
 {

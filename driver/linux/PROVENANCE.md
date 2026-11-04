@@ -112,3 +112,23 @@ embedded RAS block definition.
 | `drivers/gpu/drm/amd/amdgpu/soc15_common.h` | 3bd3e7f95e5ff9637e4608be639355a3fa82b9dad6635623104f6e084e9bfda6 |
 | `drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_offset.h` | b27be322b67223c4e38addeedbbc5fa9612b869e266c023a54f784d45a49ae57 |
 | `drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_sh_mask.h` | 8da0f07db36a44c631ba338b6a13da8894593af6e45b2a24018e02a0aad8f4a5 |
+
+
+Additional unmodified GFXHUB 2.1 and MMHUB 2.3 sources and register headers
+from the same Linux 7.3-rc7 cache (commit 24a19b953e2a). The shim provides
+fixed buffer placement and the read-only bridge; imported files are unchanged.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_gfxhub.h` | 15eb5958598e864d0cf4c340ec5df01c0213362d0b3c9d1ce1528acca4eaaf35 |
+| `drivers/gpu/drm/amd/amdgpu/gfxhub_v2_1.c` | 94b1a294f030020ba2e71849a0762430e6d66839e3ddeee1129bb9862369fe86 |
+| `drivers/gpu/drm/amd/amdgpu/gfxhub_v2_1.h` | f344bf372e1ac8798d19ad776c3b6f81612a4185a90811f16130b94b0b116d47 |
+| `drivers/gpu/drm/amd/amdgpu/mmhub_v2_3.c` | d119efc78edcefdc830fd41f0538c5c756f3ec5876bfa8f7089498d6e4af829e |
+| `drivers/gpu/drm/amd/amdgpu/mmhub_v2_3.h` | dfa7431d8db2f991ea69b0b25d2b1756a2c37bbc160cd831455c4cb9b9887b56 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_default.h` | 5fa196574c17d6603b5d2e89fb38da1ff799be40f967a979b9fe4743b310cc51 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_offset.h` | abd09080e4b06fd2d3e14145e5ceafa580a1987da59f076d2598e8753957b614 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_sh_mask.h` | 96352168616063a2715ee676e8290b99e9fd0596ad442434ab08687450ecbda5 |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_3_0_default.h` | 31e0159a7b8e04c580f12b2b5e4dff4e0fb124e804ec04fcbf8ce7d25bf25acc |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_3_0_offset.h` | 599b26300e240061fb43a329dc7693af15379d99124c9656312b3b9773003d20 |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_3_0_sh_mask.h` | ab7133b05cfc3b4c692dc0c0e0eb06550deb73d37d7d47f2f15972ce5e426cc9 |
+| `drivers/gpu/drm/amd/include/navi10_enum.h` | 26bf943bd92a5282814385cf80f3c7ced99ba0c534ae1b932d1bf4293fa2feed |

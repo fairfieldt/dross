@@ -26,6 +26,9 @@
 #include "amdgpu_rlc.h"
 #include "amdgpu_nbio.h"
 #include "amdgpu_doorbell.h"
+#include "amdgpu_gfxhub.h"
+#include "amdgpu_mmhub.h"
+#include "amdgpu_vmhub.h"
 
 /* ---- module parameters (amdgpu_drv.c), at their defaults ---- */
 extern int amdgpu_pcie_gen2;
@@ -128,6 +131,7 @@ void amdgpu_vmid_reset_all(struct amdgpu_device *adev);
 
 /* ---- buffer objects: gpud's kernel allocations, never moved ---- */
 struct amdgpu_bo {
+	struct amdgpu_device *adev;
 	u32 domain;
 	u64 size;
 	u64 gpu_addr;  /* MC address */
@@ -339,6 +343,21 @@ struct amdgpu_gmc {
 	u64 private_aperture_end;
 	const struct amdgpu_gmc_funcs *gmc_funcs;
 	u64 pte_addr_mask;
+	bool translate_further;
+	int noretry;
+	u64 VM_L2_CNTL, VM_L2_CNTL2, VM_DUMMY_PAGE_FAULT_CNTL;
+	u64 VM_DUMMY_PAGE_FAULT_ADDR_LO32, VM_DUMMY_PAGE_FAULT_ADDR_HI32;
+	u64 VM_L2_PROTECTION_FAULT_CNTL, VM_L2_PROTECTION_FAULT_CNTL2;
+	u64 VM_L2_PROTECTION_FAULT_MM_CNTL3, VM_L2_PROTECTION_FAULT_MM_CNTL4;
+	u64 VM_L2_PROTECTION_FAULT_ADDR_LO32, VM_L2_PROTECTION_FAULT_ADDR_HI32;
+	u64 VM_DEBUG, VM_L2_MM_GROUP_RT_CLASSES;
+	u64 VM_L2_BANK_SELECT_RESERVED_CID, VM_L2_BANK_SELECT_RESERVED_CID2;
+	u64 VM_L2_CACHE_PARITY_CNTL, VM_L2_IH_LOG_CNTL;
+	u64 VM_CONTEXT_CNTL[16];
+	u64 VM_CONTEXT_PAGE_TABLE_BASE_ADDR_LO32[16], VM_CONTEXT_PAGE_TABLE_BASE_ADDR_HI32[16];
+	u64 VM_CONTEXT_PAGE_TABLE_START_ADDR_LO32[16], VM_CONTEXT_PAGE_TABLE_START_ADDR_HI32[16];
+	u64 VM_CONTEXT_PAGE_TABLE_END_ADDR_LO32[16], VM_CONTEXT_PAGE_TABLE_END_ADDR_HI32[16];
+	u64 MC_VM_MX_L1_TLB_CNTL;
 };
 #define amdgpu_gmc_emit_flush_gpu_tlb(r, vmid, addr) (r)->adev->gmc.gmc_funcs->emit_flush_gpu_tlb((r), (vmid), (addr))
 #define amdgpu_gmc_get_vm_pde(adev, level, dst, flags) (adev)->gmc.gmc_funcs->get_vm_pde((adev), (level), (dst), (flags))
@@ -350,6 +369,8 @@ void amdgpu_gmc_gart_location(struct amdgpu_device *adev, struct amdgpu_gmc *mc,
 void amdgpu_gmc_set_agp_default(struct amdgpu_device *adev, struct amdgpu_gmc *mc);
 void amdgpu_gmc_set_gart_size(struct amdgpu_device *adev, u64 default_size);
 int amdgpu_gmc_vram_checking(struct amdgpu_device *adev);
+u64 amdgpu_gmc_pd_addr(struct amdgpu_bo *bo);
+u64 amdgpu_gmc_vram_mc2pa(struct amdgpu_device *adev, u64 address);
 
 /* ---- VM (amdgpu_vm.h, trimmed) ---- */
 #define AMDGPU_VM_PTE_COUNT(adev) (1 << (adev)->vm_manager.block_size)
@@ -578,6 +599,9 @@ struct amdgpu_device {
 	struct { u32 reg_offset; resource_size_t bus_addr; struct amdgpu_bo *bo; } rmmio_remap;
 	struct amdgpu_doorbell doorbell;
 	struct amdgpu_nbio nbio;
+	struct amdgpu_gfxhub gfxhub;
+	struct amdgpu_mmhub mmhub;
+	struct amdgpu_vmhub vmhub[AMDGPU_MAX_VMHUBS];
 	u32 *reg_offset[MAX_HWIP][HWIP_MAX_INSTANCE];
 	u32 ip_versions[MAX_HWIP][HWIP_MAX_INSTANCE];
 	struct amdgpu_ip_map_info ip_map;
