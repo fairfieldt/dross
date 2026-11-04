@@ -27,9 +27,74 @@ enum Kind {
     /// A file on a writable mount: the server's memory objects, end to end. The file keeps them alive.
     #[cfg(feature = "unix")]
     View(Vec<Arc<Memory>>),
+    /// Frames that come from a pager as they are touched, and stay until the memory goes.
+    #[cfg(feature = "unix")]
+    Paged(Paged),
     /// The firmware's framebuffer: mapped with the caching the firmware's MTRRs give it (write-combining on the
     /// Mac Pro), and while mapped anywhere the kernel log stays off it (`fbcon::Claim`).
     Display(u64),
+}
+
+/// Memory filled on demand. A frame is published once, with its contents, so a nonzero entry never changes.
+#[cfg(feature = "unix")]
+struct Paged {
+    frames: Vec<core::sync::atomic::AtomicU64>,
+    /// A bit per cluster: asked of the pager and not yet answered; and answered with a failure.
+    requested: Vec<core::sync::atomic::AtomicU64>,
+    failed: Vec<core::sync::atomic::AtomicU64>,
+    pager: Arc<crate::ipc::ChannelEnd>,
+    id: u64,
+    /// Woken by every answer.
+    answered: crate::sched::WaitCell<()>,
+}
+/// Frames not yet part of any memory: an entry is zeroed when it is used.
+#[cfg(feature = "unix")]
+pub struct SupplyFrames(Vec<core::sync::atomic::AtomicU64>);
+#[cfg(feature = "unix")]
+impl Drop for SupplyFrames {
+    fn drop(&mut self) {
+        for frame in &self.0 {
+            let phys = frame.load(Ordering::Relaxed);
+            if phys != 0 { mem::free_phys(phys, 1); }
+        }
+    }
+}
+#[cfg(feature = "unix")]
+const CLUSTER_PAGES: usize = (dross_abi::PAGER_CLUSTER / PAGE) as usize;
+#[cfg(feature = "unix")]
+impl Paged {
+    fn load(&self, page: usize) -> Result<(), Error> {
+        let cluster = page / CLUSTER_PAGES;
+        let (word, bit) = (cluster / 64, 1u64 << (cluster % 64));
+        loop {
+            if self.frames[page].load(Ordering::Acquire) != 0 { return Ok(()); }
+            if self.requested[word].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                self.failed[word].fetch_and(!bit, Ordering::AcqRel);
+                let mut request = Vec::new();
+                request.try_reserve_exact(16).map_err(|_| Error::NoMemory)?;
+                request.extend_from_slice(&self.id.to_le_bytes());
+                request.extend_from_slice(&(cluster as u64).to_le_bytes());
+                if let Err((e, _)) = self.pager.write(crate::ipc::Message::new(request, Vec::new())) {
+                    self.requested[word].fetch_and(!bit, Ordering::AcqRel);
+                    if e != Error::ShouldWait { return Err(e); }
+                    // The pager has plenty to do: ask again in a moment.
+                    crate::sched::sleep_ns(1_000_000).map_err(|_| Error::PeerClosed)?;
+                    continue;
+                }
+            }
+            let deadline = crate::time::tsc_at_ns(crate::time::now_ns().saturating_add(1_000_000_000));
+            let waited = self.answered.wait_uninterruptible(deadline, |_| {
+                (self.frames[page].load(Ordering::Acquire) != 0 || self.failed[word].load(Ordering::Acquire) & bit != 0).then_some(())
+            });
+            match waited {
+                Ok(()) if self.frames[page].load(Ordering::Acquire) != 0 => return Ok(()),
+                Ok(()) => return Err(Error::PeerClosed),
+                // A pager that has gone never answers.
+                Err(crate::sched::WaitError::TimedOut) => { if self.pager.peer_closed() { return Err(Error::PeerClosed); } }
+                Err(_) => return Err(Error::PeerClosed),
+            }
+        }
+    }
 }
 
 #[cfg(feature = "unix")]
@@ -262,6 +327,107 @@ impl Memory {
         Ok(Some(Memory { size: len, kind: Kind::SharedPages(view), writable: self.writable, _charge: None, #[cfg(feature = "unix")] file: None }))
     }
 
+    /// Memory with no frames yet, for `pager` to fill as it is touched. Charged in full; frames come as they are needed.
+    #[cfg(feature = "unix")]
+    pub fn paged(size: u64, pager: Arc<crate::ipc::ChannelEnd>, id: u64, account: Arc<Account>) -> Result<Memory, Error> {
+        if size == 0 || size % PAGE != 0 || size > 1 << 40 { return Err(Error::InvalidArgs); }
+        let charge = account.reserve(size)?;
+        let pages = (size / PAGE) as usize;
+        let words = pages.div_ceil(CLUSTER_PAGES).div_ceil(64);
+        let zeros = |count: usize| -> Result<Vec<core::sync::atomic::AtomicU64>, Error> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
+            v.resize_with(count, || core::sync::atomic::AtomicU64::new(0));
+            Ok(v)
+        };
+        let paged = Paged { frames: zeros(pages)?, requested: zeros(words)?, failed: zeros(words)?, pager, id, answered: crate::sched::WaitCell::new(()) };
+        Ok(Memory { size, kind: Kind::Paged(paged), writable: true, _charge: Some(charge), #[cfg(feature = "unix")] file: None })
+    }
+
+    /// Whether any of it may still have no frame.
+    #[cfg(feature = "unix")]
+    pub fn is_paged(&self) -> bool {
+        match &self.kind {
+            Kind::Paged(_) => true,
+            Kind::View(parts) => parts.iter().any(|p| p.is_paged()),
+            _ => false,
+        }
+    }
+
+    /// Makes sure [offset, offset+len) has frames, waiting for the pager if not. Holds no lock, so may take a while.
+    #[cfg(feature = "unix")]
+    pub fn fault_in(&self, offset: u64, len: u64) -> Result<(), Error> {
+        let end = offset.checked_add(len).filter(|e| *e <= self.size).ok_or(Error::OutOfRange)?;
+        match &self.kind {
+            Kind::Paged(paged) => {
+                let mut page = (offset / PAGE) as usize;
+                while (page as u64) * PAGE < end {
+                    paged.load(page)?;
+                    page += 1;
+                }
+                Ok(())
+            }
+            Kind::View(parts) => {
+                let mut start = 0;
+                for part in parts {
+                    let stop = start + part.size;
+                    if offset < stop && start < end {
+                        let from = offset.saturating_sub(start);
+                        part.fault_in(from, end.min(stop) - start - from)?;
+                    }
+                    start = stop;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Frames for a supply of `len` bytes: given back if not used.
+    #[cfg(feature = "unix")]
+    pub fn supply_frames(len: u64) -> Result<SupplyFrames, Error> {
+        if len == 0 || len % PAGE != 0 || len > dross_abi::PAGER_CLUSTER { return Err(Error::InvalidArgs); }
+        let mut frames = SupplyFrames(Vec::new());
+        frames.0.try_reserve_exact((len / PAGE) as usize).map_err(|_| Error::NoMemory)?;
+        for _ in 0..len / PAGE {
+            frames.0.push(core::sync::atomic::AtomicU64::new(allocate(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?));
+        }
+        Ok(frames)
+    }
+
+    /// Publishes `len` bytes at `source` as the pages at `offset`, which have none yet.
+    #[cfg(feature = "unix")]
+    pub fn supply(&self, offset: u64, source: *const u8, len: u64, frames: &SupplyFrames) -> Result<(), Error> {
+        let Kind::Paged(paged) = &self.kind else { return Err(Error::WrongType) };
+        if offset % PAGE != 0 || offset.checked_add(len).is_none_or(|e| e > self.size) { return Err(Error::OutOfRange); }
+        for (i, frame) in frames.0.iter().enumerate() {
+            let phys = frame.load(Ordering::Relaxed);
+            // SAFETY: a fresh frame in the direct map, and the caller checked `source` for `len` bytes.
+            unsafe { core::ptr::copy_nonoverlapping(source.add(i * PAGE as usize), mem::virt(phys) as *mut u8, PAGE as usize) };
+            let page = (offset / PAGE) as usize + i;
+            if paged.frames[page].compare_exchange(0, phys, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                frame.store(0, Ordering::Relaxed);
+            }
+        }
+        let cluster = (offset / PAGE) as usize / CLUSTER_PAGES;
+        paged.requested[cluster / 64].fetch_and(!(1 << (cluster % 64)), Ordering::AcqRel);
+        paged.answered.update(|_| ());
+        Ok(())
+    }
+
+    /// The pager can't supply the cluster at `offset`: those waiting for it fail. The next fault asks again.
+    #[cfg(feature = "unix")]
+    pub fn supply_failed(&self, offset: u64) -> Result<(), Error> {
+        let Kind::Paged(paged) = &self.kind else { return Err(Error::WrongType) };
+        if offset >= self.size { return Err(Error::OutOfRange); }
+        let cluster = (offset / PAGE) as usize / CLUSTER_PAGES;
+        let (word, bit) = (cluster / 64, 1u64 << (cluster % 64));
+        paged.failed[word].fetch_or(bit, Ordering::AcqRel);
+        paged.requested[word].fetch_and(!bit, Ordering::AcqRel);
+        paged.answered.update(|_| ());
+        Ok(())
+    }
+
     /// A boot module: read-only, its frames stay where the loader put them.
     pub fn module(phys: u64, size: u64) -> Memory {
         Memory { size: size.next_multiple_of(PAGE), kind: Kind::Borrowed(phys), writable: false, _charge: None, #[cfg(feature = "unix")] file: None }
@@ -321,6 +487,8 @@ impl Memory {
             Kind::SharedPages(v) => v[i].phys(),
             Kind::Contiguous(p) | Kind::Borrowed(p) | Kind::Device(p) | Kind::Display(p) => p + i as u64 * PAGE,
             #[cfg(feature = "unix")]
+            Kind::Paged(paged) => paged.frames[i].load(Ordering::Acquire),
+            #[cfg(feature = "unix")]
             Kind::View(parts) => {
                 let mut i = i;
                 for part in parts {
@@ -341,6 +509,8 @@ impl Memory {
         if offset.checked_add(buf.len() as u64).is_none_or(|e| e > self.size) {
             return Err(Error::OutOfRange);
         }
+        #[cfg(feature = "unix")]
+        self.fault_in(offset, buf.len() as u64)?;
         let mut done = 0;
         while done < buf.len() {
             let at = offset + done as u64;
@@ -362,6 +532,8 @@ impl Memory {
         if off.checked_add(len).is_none_or(|e| e > self.size) || src_off.checked_add(len).is_none_or(|e| e > src.size) {
             return Err(Error::OutOfRange);
         }
+        #[cfg(feature = "unix")]
+        src.fault_in(src_off, len)?;
         let mut done = 0;
         while done < len {
             let (d, s) = (off + done, src_off + done);
@@ -403,6 +575,13 @@ impl Drop for Memory {
             Kind::SharedPages(_) | Kind::Borrowed(_) | Kind::Device(_) | Kind::Display(_) => {}
             #[cfg(feature = "unix")]
             Kind::View(_) => {}
+            #[cfg(feature = "unix")]
+            Kind::Paged(paged) => {
+                for frame in &paged.frames {
+                    let phys = frame.load(Ordering::Relaxed);
+                    if phys != 0 { mem::free_phys(phys, 1); }
+                }
+            }
         }
     }
 }

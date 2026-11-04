@@ -299,6 +299,9 @@ fn futex_for_memory(mem: Arc<crate::memory::Memory>, off: u64) -> FutexRef {
 fn futex_of(p: &Process, addr: u64) -> Result<FutexRef, Errno> {
     let (mem, off) = p.aspace.lookup(addr).ok_or(EFAULT)?;
     let page = off & !4095;
+    // Its identity is its frame, which it must have.
+    #[cfg(feature = "unix")]
+    if mem.is_paged() { mem.fault_in(page, 4096).map_err(|_| EFAULT)?; }
     let held = mem.slice(page, 4096).map_err(|_| ENOMEM)?;
     Ok(match held {
         Some(view) => futex_for_memory(Arc::new(view), off % 4096),

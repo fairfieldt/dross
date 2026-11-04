@@ -79,11 +79,16 @@ snapshots for model and library access, with the separate bounded kernel cache.
 
 ## File mappings on a writable mount
 
-mmap and exec use one memory object per inode, which fsd owns and the kernel maps.
-fsd loads it a megabyte at a time between other requests, so a large file holds up
-neither the mount nor lookups. Mapping a file that is already mapped, or was run
-recently, makes no request. While the object exists, read and write go through it as
-well as the file, so it can't go stale and there is nothing to invalidate.
+mmap and exec use one memory object per inode, which fsd owns and the kernel maps. It starts with no memory behind it:
+a fault asks fsd for the 1 MiB around the page and waits, and fsd reads it between other requests, reading on ahead
+of a program going through the file in order. So mapping a file of any size takes no time and no memory, a large file
+holds up neither the mount nor lookups, and mapping a file already mapped, or run recently, makes no request. While the
+object exists, read and write go through it as well as the file, so it can't go stale and there is nothing to invalidate.
+
+A page that can't be read ends the program that touched it, with SIGBUS, whether it faulted itself or a system call
+did it for it (which returns EFAULT). What has been loaded stays until the last mapping goes: nothing evicts it, so a
+file read all the way through costs its size in memory until then. Read-only mounts still read a whole file when it
+is first mapped.
 
 What a shared mapping guarantees:
 
@@ -103,9 +108,8 @@ What a shared mapping guarantees:
   until a first write. A private writable mapping is a copy made when it is mapped.
   The kernel's RAM tree (`/tmp`, `/run`) doesn't have shared writable mappings.
 
-Each mapped file costs its whole size in memory, however little of it is touched:
-dross has no paging. A write-back hashes the whole object, so an fsync of a mapped
-writable file takes about a second per 5 GiB.
+A write-back hashes what has been loaded of a file mapped writable, so an fsync of one takes about a second per 5 GiB
+loaded.
 
 Each writable regular-file open description owns a separate channel capability.
 Reads, writes, fstat, truncation and metadata updates use that inode identity after
@@ -223,8 +227,8 @@ SNAPSHOT relinquishes all fsd mappings/handles before transferring the backing.
 Open-inode endpoints accept READ (1: `u64 offset, u32 len`), WRITE (2: `u64 offset, data`), STAT (3), TRUNCATE (4: `u64 size`), SETATTR (5: `u32 mode,
 uid, gid`), TIMES (6: `u32 flags, u64 atime_ns, mtime_ns`), SYNC (7) and
 MAP (9: `u32 writable, u64 need`, one transferred channel). Their reply layouts match
-the corresponding mount operations. MAP's own answer comes on the transferred channel
-once the file has loaded: one message for each part of its memory, `i64 status,
+the corresponding mount operations. MAP's own answer comes on the transferred channel:
+one message for each part of its memory, `i64 status,
 u32 parts`, with a handle, in file order. That channel then acts as an open-inode
 endpoint, and its closing means nothing uses the memory.
 The peer closing releases the inode without a blocking kernel destructor.

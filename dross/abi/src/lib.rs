@@ -5,6 +5,9 @@
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
 
+/// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
+pub const PAGER_CLUSTER: u64 = 1 << 20;
+
 pub mod sys {
     pub const LOG: u64 = 0;
     pub const PROCESS_EXIT: u64 = 1;
@@ -82,6 +85,12 @@ pub mod sys {
     /// (system resource, path, path length): a handle to the memory of the file at the path in the Unix tree, as a
     /// Linux program sees it, so that init can start a program from a root on disk (`unix` kernels).
     pub const UNIX_IMAGE: u64 = 54;
+    /// (size, channel, id): memory with no frames yet. A fault on it writes `u64 id, u64 cluster` to the channel, for
+    /// the holder of the other end to answer with MEM_SUPPLY, and waits (`unix` kernels).
+    pub const MEM_CREATE_PAGED: u64 = 55;
+    /// (memory, offset, source, length): gives paged memory those pages, whole clusters, waking whoever waits. Pages it
+    /// already has keep their contents. With no source: that cluster can't be had, and those waiting fail.
+    pub const MEM_SUPPLY: u64 = 56;
 }
 
 /// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).

@@ -551,40 +551,48 @@ fn snapshot(p: &CString) -> Result<(Vec<u8>, Handle), i64> {
         (Err(e), _) => Err(e),
     }
 }
-/// A file's memory, one object per inode, while anything maps it or may soon. It equals the file below `loaded` (past
-/// the end of the file, zero), so nothing that maps it ever needs to be told the file changed: writes go to both.
-/// What programs store in it reaches the file on sync, every 5 s and at the last unmap.
+/// A file's memory, one object per inode, while anything maps it or may soon. It starts empty: a program touching it
+/// faults, the kernel asks here, and the cluster is read from the file between other requests. What has been loaded
+/// equals the file (past its end, zero), so nothing that maps it ever needs to be told the file changed: writes go to
+/// both. What programs store in it reaches the file on sync, every 5 s and at the last unmap.
 struct Mapped {
     inode: u64,
+    /// Names its parts to the kernel.
+    uid: u64,
     /// fsd's own description of the file, which keeps it open.
     fd: i32,
     parts: Vec<Part>,
     capacity: u64,
     size: u64,
-    loaded: u64,
-    /// Waiting for it to load: their channels.
+    /// Waiting for its memory: their channels.
     waiting: Vec<Handle>,
     /// How many channels hold it (`Client::mapped`).
     holders: usize,
-    /// A hash of each chunk as the file has it, once mappings may write: what shows a store, without page tables.
-    hashes: Vec<u64>,
-    /// Chunks hashed so far; replies wait for this too.
-    hashed: usize,
+    /// Mappings may write. Hashes of what's loaded, as the file has it, are what shows a store, without page tables.
     writes: bool,
-    allocating: Option<Box<Allocating>>,
+    /// Loaded chunks yet to hash, after a first writable mapping: part, chunk. Those waiting wait for this too.
+    hashing: Option<(usize, usize)>,
+    /// A program reading along: where it last asked, and what to read ahead of it.
+    last_asked: u64,
+    ahead: (u64, u64),
 }
 struct Part {
     memory: Handle,
     at: u64,
     start: u64,
     bytes: u64,
+    /// A bit per cluster, counted from the part's start, as the kernel counts them.
+    ready: Vec<u64>,
+    /// Per chunk, when mappings may write.
+    hashes: Vec<u64>,
 }
+const CLUSTER: u64 = dross_abi::PAGER_CLUSTER;
 const CHUNK: u64 = 64 << 10;
-/// Beyond this, the kernel's half-second of zeroing happens on another thread.
-const ALLOCATE_INLINE: u64 = 64 << 20;
 /// Growing by more than the need leaves room for the next growth, so a file growing a bit at a time stays a few parts.
 const GROW_MIN: u64 = 1 << 20;
 const GROW_MAX: u64 = 64 << 20;
+/// How far ahead of a program reading along to read.
+const READ_AHEAD: u64 = 32 << 20;
 fn chunk_hash(at: *const u8, bytes: usize) -> u64 {
     let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ bytes as u64;
     let mut i = 0;
@@ -601,146 +609,195 @@ fn chunk_hash(at: *const u8, bytes: usize) -> u64 {
     }
     h
 }
-impl Mapped {
-    /// Where bytes of the file are here, and how many follow in one piece.
-    fn locate(&self, off: u64, len: u64) -> Option<(*mut u8, u64)> {
-        let part = self.parts.iter().find(|p| off >= p.start && off < p.start + p.bytes)?;
-        Some(((part.at + (off - part.start)) as *mut u8, len.min(part.start + part.bytes - off)))
-    }
-    fn add_part(&mut self, memory: (Handle, u64, u64)) {
-        let (memory, at, bytes) = memory;
-        self.parts.push(Part { memory, at, start: self.capacity, bytes });
-        self.capacity += bytes;
-    }
-    fn hash_at(&self, chunk: usize) -> Option<u64> {
+impl Part {
+    fn clusters(&self) -> u64 { self.bytes.div_ceil(CLUSTER) }
+    fn is_ready(&self, cluster: u64) -> bool { self.ready[(cluster / 64) as usize] & 1 << (cluster % 64) != 0 }
+    fn chunks(&self) -> usize { self.bytes.div_ceil(CHUNK) as usize }
+    fn chunk_ready(&self, chunk: usize) -> bool { self.is_ready(chunk as u64 * CHUNK / CLUSTER) }
+    fn hash_chunk(&mut self, chunk: usize) {
         let off = chunk as u64 * CHUNK;
-        let n = CHUNK.min(self.loaded.saturating_sub(off));
-        if n == 0 { return Some(0); }
-        // A chunk may span two parts.
-        let (at, here) = self.locate(off, n)?;
-        let mut h = chunk_hash(at, here as usize);
-        if here < n {
-            let (rest, more) = self.locate(off + here, n - here)?;
-            h ^= chunk_hash(rest, more as usize).rotate_left(1);
-        }
-        Some(h)
+        self.hashes[chunk] = chunk_hash((self.at + off) as *const u8, CHUNK.min(self.bytes - off) as usize);
     }
-    fn chunks(&self) -> usize {
-        self.loaded.div_ceil(CHUNK) as usize
+}
+impl Mapped {
+    fn part_of(&self, off: u64) -> Option<usize> {
+        self.parts.iter().position(|p| off >= p.start && off < p.start + p.bytes)
     }
-    /// Reads or hashes a bit more; true when it is ready for those waiting.
-    fn step(&mut self) -> Result<bool, i64> {
-        if self.allocating.is_some() {
-            return Ok(false);
-        }
-        let end = self.size.min(self.capacity);
-        if self.loaded < end {
-            let (at, n) = self.locate(self.loaded, (end - self.loaded).min(1 << 20)).ok_or(-5)?;
-            let mut done = 0;
-            check(unsafe { lwext4::oscar_fd_read(self.fd, self.loaded, at.cast(), n as usize, &mut done) })?;
-            if done != n as usize {
-                return Err(-5);
-            }
-            self.loaded += n;
-            return Ok(false);
-        }
-        if self.writes && self.hashed < self.chunks() {
-            let stop = self.chunks().min(self.hashed + 256);
-            if self.hashes.len() < stop {
-                self.hashes.try_reserve(stop - self.hashes.len()).map_err(|_| -12)?;
-                self.hashes.resize(stop, 0);
-            }
-            for chunk in self.hashed..stop {
-                self.hashes[chunk] = self.hash_at(chunk).ok_or(-5)?;
-            }
-            self.hashed = stop;
-            return Ok(false);
-        }
-        Ok(true)
+    /// Where loaded bytes at `off` are here, and how many follow in one loaded piece. None: not loaded.
+    fn loaded(&self, off: u64, len: u64) -> Option<(*mut u8, u64)> {
+        let part = &self.parts[self.part_of(off)?];
+        let inner = off - part.start;
+        if !part.is_ready(inner / CLUSTER) { return None; }
+        let cluster_end = (inner / CLUSTER + 1) * CLUSTER;
+        Some(((part.at + inner) as *mut u8, len.min(cluster_end.min(part.bytes) - inner)))
     }
-    /// A write to the file: the same bytes here.
+    fn add_part(&mut self, bytes: u64, pager: Handle) -> Result<(), i64> {
+        let id = self.uid << 16 | self.parts.len() as u64;
+        self.parts.try_reserve(1).map_err(|_| -12)?;
+        let memory = sys::mem_create_paged(bytes, pager, id).map_err(|_| -12)?;
+        let at = match sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE) {
+            Ok(at) => at,
+            Err(_) => {
+                let _ = sys::close(memory);
+                return Err(-12);
+            }
+        };
+        let mut part = Part { memory, at, start: self.capacity, bytes, ready: Vec::new(), hashes: Vec::new() };
+        let words = part.clusters().div_ceil(64) as usize;
+        part.ready.try_reserve_exact(words).map_err(|_| -12)?;
+        part.ready.resize(words, 0);
+        if self.writes {
+            part.hashes.try_reserve_exact(part.chunks()).map_err(|_| -12)?;
+            part.hashes.resize(part.chunks(), 0);
+        }
+        self.parts.push(part);
+        self.capacity += bytes;
+        Ok(())
+    }
+    /// Reads a cluster into memory, unless it is there already.
+    fn load(&mut self, index: usize, cluster: u64, scratch: &mut [u8]) -> Result<(), i64> {
+        let size = self.size;
+        let fd = self.fd;
+        let writes = self.writes;
+        let part = self.parts.get_mut(index).ok_or(-22)?;
+        if cluster >= part.clusters() { return Err(-22); }
+        if part.is_ready(cluster) { return Ok(()); }
+        let inner = cluster * CLUSTER;
+        let n = CLUSTER.min(part.bytes - inner) as usize;
+        let off = part.start + inner;
+        let want = (n as u64).min(size.saturating_sub(off)) as usize;
+        let mut done = 0;
+        if want != 0 {
+            check(unsafe { lwext4::oscar_fd_read(fd, off, scratch.as_mut_ptr().cast(), want, &mut done) })?;
+            if done != want { return Err(-5); }
+        }
+        scratch[want..n].fill(0);
+        // Before anyone can store in it: a store hashed as the file's would never reach the file.
+        if writes {
+            for chunk in (inner / CHUNK) as usize..((inner + n as u64).div_ceil(CHUNK)) as usize {
+                let from = chunk as u64 * CHUNK - inner;
+                part.hashes[chunk] = chunk_hash(scratch[from as usize..].as_ptr(), CHUNK.min(n as u64 - from) as usize);
+            }
+        }
+        sys::mem_supply(part.memory, inner, &scratch[..n]).map_err(|_| -12)?;
+        part.ready[(cluster / 64) as usize] |= 1 << (cluster % 64);
+        Ok(())
+    }
+    /// The next of what's left to do before those waiting can have it: true when that's nothing.
+    fn step_hashing(&mut self) -> bool {
+        let Some((mut index, mut chunk)) = self.hashing else { return true };
+        let mut budget = 256;
+        while index < self.parts.len() {
+            let part = &mut self.parts[index];
+            while chunk < part.chunks() {
+                if part.chunk_ready(chunk) {
+                    part.hash_chunk(chunk);
+                    budget -= 1;
+                }
+                chunk += 1;
+                if budget == 0 {
+                    self.hashing = Some((index, chunk));
+                    return false;
+                }
+            }
+            index += 1;
+            chunk = 0;
+        }
+        self.hashing = None;
+        true
+    }
+    /// A program asked for this cluster: reads on ahead if it is reading along.
+    fn asked(&mut self, off: u64) {
+        let along = off == 0 || off == self.last_asked + CLUSTER || (off >= self.ahead.0.saturating_sub(READ_AHEAD) && off <= self.ahead.1);
+        self.last_asked = off;
+        if along {
+            self.ahead = ((off + CLUSTER).max(self.ahead.0), (off + READ_AHEAD).min(self.capacity).min(self.size.next_multiple_of(CLUSTER)));
+        }
+    }
+    /// A cluster of read-ahead; false when there is none to do.
+    fn step_ahead(&mut self, scratch: &mut [u8]) -> bool {
+        while self.ahead.0 < self.ahead.1 {
+            let off = self.ahead.0;
+            let Some(index) = self.part_of(off) else { self.ahead.0 = self.ahead.1; return false };
+            let cluster = (off - self.parts[index].start) / CLUSTER;
+            self.ahead.0 = self.parts[index].start + (cluster + 1) * CLUSTER;
+            if !self.parts[index].is_ready(cluster) {
+                // A failure here is for a program to meet, if it ever gets here.
+                return self.load(index, cluster, scratch).is_ok();
+            }
+        }
+        false
+    }
+    /// A write to the file: the same bytes here, where loaded.
     fn wrote(&mut self, off: u64, data: *const u8, len: u64) {
-        let old = self.size;
         self.size = self.size.max(off + len);
-        // Fully loaded: what lies between the old end and the write is zero here too.
-        if self.loaded >= old && off > self.loaded && off <= self.capacity {
-            self.loaded = off;
-        }
-        if off > self.loaded {
-            return;
-        }
-        let end = (off + len).min(self.capacity);
         let mut at = off;
+        let end = off + len;
         while at < end {
-            let Some((to, n)) = self.locate(at, end - at) else { return };
-            // SAFETY: `data` has `len` bytes, the part is mapped here.
-            unsafe { core::ptr::copy_nonoverlapping(data.add((at - off) as usize), to, n as usize) };
+            let Some(index) = self.part_of(at) else { return };
+            let part = &self.parts[index];
+            let inner = at - part.start;
+            let n = (end - at).min((inner / CLUSTER + 1) * CLUSTER - inner).min(part.bytes - inner);
+            if part.is_ready(inner / CLUSTER) {
+                // SAFETY: `data` has `len` bytes, the part is mapped here.
+                unsafe { core::ptr::copy_nonoverlapping(data.add((at - off) as usize), (part.at + inner) as *mut u8, n as usize) };
+                self.rehash(index, inner, n);
+            }
             at += n;
         }
-        self.loaded = self.loaded.max(end);
-        if end > off {
-            self.rehash((off / CHUNK) as usize, ((end - 1) / CHUNK) as usize);
+    }
+    /// Those bytes changed here and in the file. A program may be storing beside them, so their chunks can't be called
+    /// clean: the next write-back sends them once more.
+    fn rehash(&mut self, index: usize, inner: u64, n: u64) {
+        let part = &mut self.parts[index];
+        if part.hashes.is_empty() { return; }
+        for chunk in (inner / CHUNK) as usize..(inner + n).div_ceil(CHUNK) as usize {
+            part.hashes[chunk] = !chunk_hash((part.at + chunk as u64 * CHUNK) as *const u8, CHUNK.min(part.bytes - chunk as u64 * CHUNK) as usize);
         }
     }
-    /// Those chunks now hash as the file has them, and any after the last hashed exist.
-    fn rehash(&mut self, first: usize, last: usize) {
-        if !self.writes || self.hashes.try_reserve((last + 1).saturating_sub(self.hashes.len())).is_err() {
-            return;
-        }
-        let from = first.min(self.hashes.len());
-        if self.hashes.len() <= last {
-            self.hashes.resize(last + 1, 0);
-        }
-        for chunk in from..=last {
-            if let Some(h) = self.hash_at(chunk) { self.hashes[chunk] = h; }
-        }
-        self.hashed = self.hashed.max(last + 1);
-    }
-    /// The file shrank or grew without a write.
+    /// The file shrank or grew without a write. What's beyond the new end reads as zero.
     fn resized(&mut self, size: u64) {
         let mut at = size;
-        let end = self.size.min(self.loaded);
+        let end = self.size;
         while at < end {
-            let Some((to, n)) = self.locate(at, end - at) else { break };
-            // SAFETY: a part mapped here.
-            unsafe { core::ptr::write_bytes(to, 0, n as usize) };
+            let Some(index) = self.part_of(at) else { break };
+            let part = &self.parts[index];
+            let inner = at - part.start;
+            let n = (end - at).min((inner / CLUSTER + 1) * CLUSTER - inner).min(part.bytes - inner);
+            if part.is_ready(inner / CLUSTER) {
+                // SAFETY: a part mapped here.
+                unsafe { core::ptr::write_bytes((part.at + inner) as *mut u8, 0, n as usize) };
+                self.rehash(index, inner, n);
+            }
             at += n;
         }
         self.size = size;
-        if size < end {
-            self.rehash((size / CHUNK) as usize, ((end - 1) / CHUNK) as usize);
-        }
     }
     /// Sends what programs stored to the file. The chunks that changed, so a mapped gigabyte with one store costs a chunk.
     fn write_back(&mut self) -> Result<(), i64> {
         if !self.writes {
             return Ok(());
         }
-        let end = self.size.min(self.loaded);
-        for chunk in 0..(end.div_ceil(CHUNK) as usize).min(self.hashes.len()) {
-            let h = self.hash_at(chunk).ok_or(-5)?;
-            if h == self.hashes[chunk] {
-                continue;
-            }
-            let off = chunk as u64 * CHUNK;
-            let stop = (off + CHUNK).min(end);
-            let mut at = off;
-            while at < stop {
-                let (from, n) = self.locate(at, stop - at).ok_or(-5)?;
+        let (fd, size) = (self.fd, self.size);
+        for part in &mut self.parts {
+            for chunk in 0..part.chunks().min(part.hashes.len()) {
+                let off = chunk as u64 * CHUNK;
+                if part.start + off >= size { break; }
+                if !part.chunk_ready(chunk) { continue; }
+                let n = CHUNK.min(part.bytes - off);
+                let h = chunk_hash((part.at + off) as *const u8, n as usize);
+                if h == part.hashes[chunk] { continue; }
+                let n = n.min(size - (part.start + off));
                 let (mut done, mut last) = (0, 0);
-                check(unsafe { lwext4::oscar_fd_write(self.fd, at, from.cast(), n as usize, &mut done, &mut last) })?;
-                at += n;
+                check(unsafe { lwext4::oscar_fd_write(fd, part.start + off, (part.at + off) as *const _, n as usize, &mut done, &mut last) })?;
+                part.hashes[chunk] = h;
             }
-            self.hashes[chunk] = h;
         }
         Ok(())
     }
     /// Nothing uses it: what programs stored goes to the file, and the memory goes.
     fn release(mut self) -> i64 {
         let result = self.write_back().err().unwrap_or(0);
-        if let Some(a) = self.allocating.take() {
-            core::mem::forget(a); // Only at exit: a thread still allocating keeps using this.
-        }
         for part in &self.parts {
             let _ = sys::vm_unmap(part.at, part.bytes);
             let _ = sys::close(part.memory);
@@ -762,7 +819,7 @@ fn sync_all(mapped: &mut [Mapped]) -> Result<(), i64> {
     result
 }
 /// A request for a file's memory, on the file's channel. `ch` gets the answer, and is held open until nothing uses it.
-fn map_file(mapped: &mut Vec<Mapped>, fd: i32, ch: Handle, write: bool, need: u64, wake: Handle) -> Result<(), i64> {
+fn map_file(mapped: &mut Vec<Mapped>, fd: i32, ch: Handle, write: bool, need: u64, pager: Handle, next_uid: &mut u64) -> Result<(), i64> {
     let info = file_info(fd)?;
     let wanted = need.max(info.size).max(1).checked_add(4095).ok_or(-27)? & !4095;
     let index = match mapped.iter().position(|m| m.inode == info.inode) {
@@ -771,45 +828,31 @@ fn map_file(mapped: &mut Vec<Mapped>, fd: i32, ch: Handle, write: bool, need: u6
             let mut own = 0;
             check(unsafe { lwext4::oscar_dup(fd, &mut own) })?;
             mapped.try_reserve(1).map_err(|_| -12)?;
-            mapped.push(Mapped { inode: info.inode, fd: own, parts: Vec::new(), capacity: 0, size: info.size, loaded: 0, waiting: Vec::new(), holders: 0, hashes: Vec::new(), hashed: 0, writes: false, allocating: None });
+            *next_uid += 1;
+            mapped.push(Mapped { inode: info.inode, uid: *next_uid, fd: own, parts: Vec::new(), capacity: 0, size: info.size, waiting: Vec::new(), holders: 0, writes: false, hashing: None, last_asked: 0, ahead: (0, 0) });
             mapped.len() - 1
         }
     };
     let m = &mut mapped[index];
     m.size = info.size;
-    if m.capacity < wanted && m.allocating.is_none() {
-        let grow = if m.capacity == 0 { wanted } else { (wanted - m.capacity).max(m.capacity.clamp(GROW_MIN, GROW_MAX)) };
-        let bytes = grow.checked_add(4095).ok_or(-27)? & !4095;
-        if bytes >= ALLOCATE_INLINE {
-            let mut a = Box::new(Allocating { size: bytes, wake, thread: Handle(0), done: false.into(), result: Err(-5).into() });
-            match sys::thread_start(allocating as *const () as u64, &*a as *const Allocating as u64, u64::MAX, 64 << 10) {
-                Ok(thread) => { a.thread = thread; m.allocating = Some(a); }
-                Err(_) => m.add_part(Snapshot::allocate(bytes)?),
-            }
-        } else {
-            m.add_part(Snapshot::allocate(bytes)?);
-        }
-    }
     if write && !m.writes {
         m.writes = true;
-        m.hashed = 0;
+        for part in &mut m.parts {
+            part.hashes.try_reserve_exact(part.chunks()).map_err(|_| -12)?;
+            part.hashes.resize(part.chunks(), 0);
+        }
+        m.hashing = Some((0, 0));
+    }
+    if m.capacity < wanted {
+        let grow = if m.capacity == 0 { wanted } else { (wanted - m.capacity).max(m.capacity.clamp(GROW_MIN, GROW_MAX)) };
+        m.add_part(grow.checked_add(4095).ok_or(-27)? & !4095, pager)?;
     }
     m.waiting.try_reserve(1).map_err(|_| -12)?;
     m.waiting.push(ch);
     Ok(())
 }
-/// One turn for a file's memory: the next megabyte, a thread that finished allocating, or answers.
+/// One turn for a file's memory, for those waiting to have it. True if something was done.
 fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>) -> Result<bool, i64> {
-    if let Some(a) = &m.allocating {
-        if !a.done.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let _ = sys::close(a.thread);
-        // SAFETY: `done`: the thread has finished with it.
-        let result = core::mem::replace(unsafe { &mut *a.result.get() }, Err(-5));
-        m.allocating = None;
-        m.add_part(result?);
-    }
     // Those who stopped waiting (a killed thread's reply channel closes).
     let mut i = 0;
     while i < m.waiting.len() {
@@ -821,7 +864,7 @@ fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>) -> Result<bool, i64> {
     if m.waiting.is_empty() {
         return Ok(true);
     }
-    if !m.step()? {
+    if !m.step_hashing() {
         return Ok(true);
     }
     for ch in core::mem::take(&mut m.waiting) {
@@ -876,21 +919,33 @@ fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, O
             out.resize(8 + len, 0);
             let mut n = 0;
             let off = u64at(4)?;
-            // While it has memory, the file is what's there, including what programs just stored.
+            // While it has memory, the file is what's there, including what programs just stored. Mixed with what
+            // isn't loaded yet, this must not come up short: that would read as the end of the file.
             let inode = if mapped.is_empty() { None } else { Some(file_info(fd)?.inode) };
-            let held = mapped.iter().find(|m| Some(m.inode) == inode && off < m.loaded.min(m.size));
-            if let Some(m) = held {
-                let total = (len as u64).min(m.size - off).min(m.loaded - off);
-                while (n as u64) < total {
-                    let (from, part) = m.locate(off + n as u64, total - n as u64).ok_or(-5)?;
-                    // SAFETY: a part mapped here, and room in `out`.
-                    unsafe { core::ptr::copy_nonoverlapping(from, out[8 + n..].as_mut_ptr(), part as usize) };
-                    n += part as usize;
+            match mapped.iter().find(|m| Some(m.inode) == inode) {
+                Some(m) => {
+                    let total = (len as u64).min(m.size.saturating_sub(off));
+                    while (n as u64) < total {
+                        let at = off + n as u64;
+                        match m.loaded(at, total - n as u64) {
+                            Some((from, part)) => {
+                                // SAFETY: loaded memory mapped here, and room in `out`.
+                                unsafe { core::ptr::copy_nonoverlapping(from, out[8 + n..].as_mut_ptr(), part as usize) };
+                                n += part as usize;
+                            }
+                            None => {
+                                let stop = ((at / CHUNK + 1) * CHUNK).min(off + total);
+                                let mut done = 0;
+                                check(unsafe { lwext4::oscar_fd_read(fd, at, out[8 + n..].as_mut_ptr().cast(), (stop - at) as usize, &mut done) })?;
+                                n += done;
+                                if done == 0 { break; }
+                            }
+                        }
+                    }
                 }
-            } else {
-                check(unsafe {
+                None => check(unsafe {
                     lwext4::oscar_fd_read(fd, off, out[8..].as_mut_ptr().cast(), len, &mut n)
-                })?;
+                })?,
             }
             out.truncate(8 + n);
         }
@@ -1144,6 +1199,14 @@ fn main(boot: Handle) -> i32 {
         return 1;
     }
     let mut unmounting = false;
+    // Faults on files' memory arrive here, and clusters are read through this.
+    let Ok((pager_kernel, pager_requests)) = sys::channel_create() else { return 1 };
+    if sys::channel_bind(pager_requests, ready, 1).is_err() {
+        return 1;
+    }
+    let mut pager_request = [0u8; 16];
+    let mut next_uid = 0;
+    let mut scratch = alloc::vec![0u8; CLUSTER as usize];
     let mut clients: Vec<Client> = Vec::new();
     let mut background: Vec<Background> = Vec::new();
     let mut mapped: Vec<Mapped> = Vec::new();
@@ -1167,11 +1230,32 @@ fn main(boot: Handle) -> i32 {
                 }
             }
         }
+        // A program waits for a page: first in line, a cluster per pass, with other requests between.
+        match sys::channel_read(pager_requests, &mut pager_request, &mut [], 0) {
+            Ok((16, _)) => {
+                progress = true;
+                let id = u64::from_le_bytes(pager_request[..8].try_into().unwrap());
+                let cluster = u64::from_le_bytes(pager_request[8..].try_into().unwrap());
+                if let Some(m) = mapped.iter_mut().find(|m| m.uid == id >> 16) {
+                    let index = (id & 0xffff) as usize;
+                    if let Err(e) = m.load(index, cluster, &mut scratch) {
+                        println!("loading a mapped file: {e}");
+                        if let Some(part) = m.parts.get(index) {
+                            let _ = sys::mem_supply_failed(part.memory, cluster * CLUSTER);
+                        }
+                    } else if let Some(part) = m.parts.get(index) {
+                        let off = part.start + cluster * CLUSTER;
+                        m.asked(off);
+                    }
+                }
+            }
+            _ => {}
+        }
         if !mapped.is_empty() {
             for _ in 0..mapped.len() {
                 next_map = if next_map + 1 < mapped.len() { next_map + 1 } else { 0 };
                 let m = &mut mapped[next_map];
-                if m.waiting.is_empty() && m.allocating.is_none() {
+                if m.waiting.is_empty() {
                     continue;
                 }
                 match map_turn(m, &mut clients) {
@@ -1190,11 +1274,20 @@ fn main(boot: Handle) -> i32 {
                     }
                 }
             }
+            // Reading ahead for one of them, when nothing else asked this pass.
+            if !progress {
+                for m in mapped.iter_mut() {
+                    if m.step_ahead(&mut scratch) {
+                        progress = true;
+                        break;
+                    }
+                }
+            }
             // What nothing uses any more: a last unmap writes its stores back here.
             let mut i = 0;
             while i < mapped.len() {
                 let m = &mapped[i];
-                if m.holders == 0 && m.waiting.is_empty() && m.allocating.is_none() {
+                if m.holders == 0 && m.waiting.is_empty() {
                     let code = mapped.swap_remove(i).release();
                     if code != 0 {
                         println!("releasing a mapped file: {code}");
@@ -1219,7 +1312,7 @@ fn main(boot: Handle) -> i32 {
                         let parse = || -> Option<(bool, u64)> {
                             Some((u32::from_le_bytes(req.get(4..8)?.try_into().ok()?) != 0, u64::from_le_bytes(req.get(8..16)?.try_into().ok()?)))
                         };
-                        let started = parse().ok_or(-22).and_then(|(write, need)| map_file(&mut mapped, fd, hs[0], write, need, ready));
+                        let started = parse().ok_or(-22).and_then(|(write, need)| map_file(&mut mapped, fd, hs[0], write, need, pager_kernel, &mut next_uid));
                         if started.is_err() {
                             let _ = sys::close(hs[0]);
                         }

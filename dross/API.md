@@ -11,6 +11,12 @@ of the Unix tree. The kernel keeps `/dev`, `/proc`, `/sys`, `/tmp` and `/run`. `
 (`sys::unix_image`) gives the holder of the system resource the memory of a file in that
 tree, to pass to `spawn_linux`, so that init can start a program from a root on disk.
 
+`MEM_CREATE_PAGED` (`sys::mem_create_paged`) makes memory with no frames, on `unix` kernels, for its creator to fill
+as it is touched. A fault on it, or a system call needing it, writes `u64 id, u64 cluster` to the given channel and
+waits; the holder of the other end answers with `MEM_SUPPLY`: whole clusters (`PAGER_CLUSTER` bytes, or to the end) of
+page-sized data, or a failure, which ends a faulting program with SIGBUS. A page has one frame from then on. DMA mapping
+waits for every page it covers.
+
 New Rust clients can use the [owned SDK](user/rt/README.md) for handle ownership,
 fallible messages, mappings, typed deadlines and direct native process launch.
 The low-level `sys` interface remains available for existing programs.

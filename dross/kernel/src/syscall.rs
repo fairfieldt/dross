@@ -149,7 +149,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
     let outputs = match n {
         sys::CHANNEL_CREATE => 2,
         sys::CHANNEL_READ => (a[4] as usize).min(MSG_HANDLES),
-        sys::UNIX_IMAGE | sys::THREAD_START | sys::THREAD_CREATE | sys::TIMER_CREATE | sys::EVENT_QUEUE_CREATE
+        sys::UNIX_IMAGE | sys::MEM_CREATE_PAGED | sys::THREAD_START | sys::THREAD_CREATE | sys::TIMER_CREATE | sys::EVENT_QUEUE_CREATE
         | sys::ACCOUNT_CREATE | sys::ACCOUNT_CHILD | sys::MEM_CREATE | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL | sys::VM_MEMORY | sys::SPAWN | sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN
         | sys::HANDLE_DUP | sys::NOTIFY_CREATE | sys::RESOURCE_SUB | sys::IRQ_MSI | sys::DMA_DOMAIN_CREATE => 1,
@@ -175,6 +175,20 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let path = copy_in(&p, a[2], a[3].min(4096))?;
             let path = core::str::from_utf8(&path).map_err(|_| Error::InvalidArgs)?;
             crate::linux::unix::vfs::mount(path, crate::linux::unix::mount::Mount::new(ch)).map(|_| 0).map_err(|_| Error::InvalidArgs)
+        }
+        #[cfg(feature = "unix")]
+        sys::MEM_CREATE_PAGED => {
+            let pager = get_obj!(p.handles.lock(), a[1] as u32, Channel, rights::WRITE)?;
+            let m = Memory::paged(a[0], pager, a[2], crate::account::current())?;
+            insert(&mut incoming, Object::Memory(Arc::new(m)))
+        }
+        #[cfg(feature = "unix")]
+        sys::MEM_SUPPLY => {
+            let m = get_obj!(p.handles.lock(), a[0] as u32, Memory, rights::WRITE)?;
+            if a[2] == 0 { return m.supply_failed(a[1]).map(|_| 0); }
+            // Frames first: taking them can reclaim memory, not under the address space's lock.
+            let frames = Memory::supply_frames(a[3])?;
+            p.aspace.with_user(a[2], a[3], false, |source| m.supply(a[1], source, a[3], &frames))?.map(|_| 0)
         }
         #[cfg(feature = "unix")]
         sys::UNIX_IMAGE => {
@@ -547,6 +561,9 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             let m = m.clone();
             drop(t);
+            // A device can't wait for a page: everything it may touch comes first.
+            #[cfg(feature = "unix")]
+            m.fault_in(a[2], a[3])?;
             d.map(m, a[2], a[3], a[4], a[5]).map(|_| 0)
         }
         sys::DMA_UNMAP => {

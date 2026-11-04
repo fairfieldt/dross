@@ -306,6 +306,21 @@ pub fn unix_image(system: Handle, path: &str) -> Result<Handle> {
     syscall(n::UNIX_IMAGE, [system.0 as u64, path.as_ptr() as u64, path.len() as u64, 0, 0, 0]).map(|h| Handle(h as u32))
 }
 
+/// Memory with no frames yet: a fault on it asks on `pager` (`u64 id, u64 cluster`), for `mem_supply` to answer.
+pub fn mem_create_paged(size: u64, pager: Handle, id: u64) -> Result<Handle> {
+    syscall(n::MEM_CREATE_PAGED, [size, pager.0 as u64, id, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+
+/// Gives paged memory its pages at `offset`, from `source`.
+pub fn mem_supply(memory: Handle, offset: u64, source: &[u8]) -> Result<()> {
+    syscall(n::MEM_SUPPLY, [memory.0 as u64, offset, source.as_ptr() as u64, source.len() as u64, 0, 0]).map(|_| ())
+}
+
+/// Tells those waiting on the cluster at `offset` that it can't be had.
+pub fn mem_supply_failed(memory: Handle, offset: u64) -> Result<()> {
+    syscall(n::MEM_SUPPLY, [memory.0 as u64, offset, 0, 0, 0, 0]).map(|_| ())
+}
+
 pub fn unix_net_register(system: Handle, service: Handle) -> Result<()> {
     syscall(n::UNIX_NET_REGISTER, [system.0 as u64, service.0 as u64, 0, 0, 0, 0]).map(|_| ())
 }
