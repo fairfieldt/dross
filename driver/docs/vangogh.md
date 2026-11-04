@@ -256,3 +256,26 @@ SDMA, PFP, ME, CE, MEC, MEC2, RLC, ASD and TOC. This runs
 The test still has a process-scoped lifecycle. Persistent driver service,
 four-level client address spaces, RADV initialization and GPU composition
 remain pending; the display flip acceptance used CPU-filled pixels.
+
+Boot 36 repeated all twelve PSP-backed engine/IB tests after a full SteamOS
+shutdown and AC detach/attach. The cold start exited 0, received 16 MSI
+notifications and returned to SteamOS with watchdog bootstatus 0. The direct
+SDMA loader's boot 33 cold-start failure does not reproduce on the PSP path.
+
+Boot 37 added client VMID 1 with sparse four-level page tables. PDEs use the
+real GMC address/flag callback; VRAM leaves use the APU's physical VRAM base,
+host leaves retain their IOMMU addresses, and executable flags are preserved
+on Van Gogh. SI clears executable/PRT bits as its upstream GMC does. SDMA,
+graphics and compute fetched IBs above 512 GiB and wrote to both host and
+VRAM targets. Replacing a VRAM leaf with a host leaf then submitting again
+wrote only to the new target. KIQ-backed GART invalidation was exercised by
+allocating/retiring host buffers while KIQ was ready. The run received 20 MSI
+notifications, disabled the engines/contexts and exited 0. Source and camera
+evidence are in `results/deck-20261103/boot37`.
+
+The CPU table check independently walks high/last-page addresses, cross-leaf
+mappings, physical and system entries, fragments, unmap and replacement. A
+limited VRAM carve-out forces allocation failure and verifies existing
+mappings survive without a partially mapped new range. It also checks SI's
+two-level directory and VRAM-offset leaf format. Eleven Linux gpud regression
+tests pass. Persistent serving and RADV/GPU composition remain pending.

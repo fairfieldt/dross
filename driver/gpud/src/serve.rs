@@ -62,10 +62,12 @@ const VA_OP_CLEAR: u32 = 3;
 const VA_OP_REPLACE: u32 = 4;
 const VM_PAGE_READABLE: u32 = 1 << 1;
 const VM_PAGE_WRITEABLE: u32 = 1 << 2;
+const VM_PAGE_EXECUTABLE: u32 = 1 << 3;
 const VM_PAGE_PRT: u32 = 1 << 4;
 const PTE_VALID: u64 = 1 << 0;
 const PTE_SYSTEM: u64 = 1 << 1;
 const PTE_SNOOPED: u64 = 1 << 2;
+const PTE_EXECUTABLE: u64 = 1 << 4;
 const PTE_READABLE: u64 = 1 << 5;
 const PTE_WRITEABLE: u64 = 1 << 6;
 const PAGE: u64 = 4096;
@@ -664,6 +666,9 @@ impl Client {
                 }
                 if req.flags & VM_PAGE_WRITEABLE != 0 {
                     flags |= PTE_WRITEABLE;
+                }
+                if req.flags & VM_PAGE_EXECUTABLE != 0 {
+                    flags |= PTE_EXECUTABLE;
                 }
                 let addr = match &bo.placement {
                     Placement::Vram { offset } => offset + req.offset,

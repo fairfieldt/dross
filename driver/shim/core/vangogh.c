@@ -9,6 +9,8 @@
 #include "sdma_v5_2.h"
 #include "navi10_ih.h"
 #include "gfx_v10_0.h"
+#include "nvd.h"
+#include "navi10_sdma_pkt_open.h"
 
 extern const struct gpud_platform *lkpi_platform;
 extern int gpud_mem_create(struct amdgpu_device *, const struct gpud_device_info *);
@@ -74,6 +76,68 @@ static int hwip(u32 id)
 	case 255: return MP0_HWIP;
 	default: return -1;
 	}
+}
+
+/* Exercise the client submission path at VAs above 512 GiB, with both host
+ * and VRAM leaves, then replace a mapping to check TLB invalidation. */
+static int client_vm_test(struct amdgpu_device *a)
+{
+	const u64 code_va = 0x8000000000, data_va = 0x9000000000;
+	const u64 rwx = AMDGPU_PTE_VALID | AMDGPU_PTE_READABLE | AMDGPU_PTE_WRITEABLE | AMDGPU_PTE_EXECUTABLE;
+	struct gpud_vm *vm = gpud_vm_create(a, 1);
+	struct amdgpu_bo *host = NULL, *local = NULL;
+	u32 *cpu = NULL, *vram = NULL;
+	int r = -ENOMEM;
+	if (!vm) return r;
+	dev_info(a->dev, "VM: allocating client code and targets\n");
+	r = amdgpu_bo_create_kernel(a, 4 * PAGE_SIZE, PAGE_SIZE, AMDGPU_GEM_DOMAIN_GTT, &host, NULL, (void **)&cpu);
+	if (r) goto done;
+	r = amdgpu_bo_create_kernel(a, PAGE_SIZE, PAGE_SIZE, AMDGPU_GEM_DOMAIN_VRAM, &local, NULL, (void **)&vram);
+	if (r) goto done;
+	r = gpud_vm_map(vm, code_va, host->size, host->iova, rwx | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_SNOOPED);
+	if (r) goto done;
+	r = gpud_vm_map(vm, data_va, PAGE_SIZE, local->vram_offset, rwx); if (r) goto done;
+	u32 *dma = cpu, *gfx = cpu + PAGE_SIZE / 4, *compute = cpu + 2 * PAGE_SIZE / 4;
+	u64 host_target = code_va + 3 * PAGE_SIZE;
+	dma[0] = SDMA_PKT_HEADER_OP(SDMA_OP_WRITE) | SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_WRITE_LINEAR);
+	dma[1] = lower_32_bits(host_target); dma[2] = upper_32_bits(host_target);
+	dma[3] = SDMA_PKT_WRITE_UNTILED_DW_3_COUNT(0); dma[4] = 0x53444d41;
+	for (unsigned i = 5; i < 8; i++) dma[i] = SDMA_PKT_NOP_HEADER_OP(SDMA_OP_NOP);
+	gfx[0] = compute[0] = PACKET3(PACKET3_WRITE_DATA, 3);
+	gfx[1] = compute[1] = WRITE_DATA_DST_SEL(5) | WR_CONFIRM;
+	gfx[2] = lower_32_bits(data_va); gfx[3] = upper_32_bits(data_va); gfx[4] = 0x47584631;
+	compute[2] = lower_32_bits(host_target + 4); compute[3] = upper_32_bits(host_target + 4); compute[4] = 0x434f4d50;
+	u32 types[] = { AMDGPU_HW_IP_DMA, AMDGPU_HW_IP_GFX, AMDGPU_HW_IP_COMPUTE };
+	for (unsigned i = 0; i < ARRAY_SIZE(types); i++) {
+		int ring = gpud_ring_for(a, types[i], 0);
+		struct gpud_ib ib = { .va = code_va + i * PAGE_SIZE, .size_dw = i ? 5 : 8,
+			.flags = AMDGPU_IB_FLAG_EMIT_MEM_SYNC };
+		u64 seq;
+		dev_info(a->dev, "VM: submitting client IB on type %u\n", types[i]);
+		r = gpud_submit(a, ring, vm, &ib, 1, &seq); if (r) goto done;
+		r = gpud_fence_wait(a, ring, seq, 500 * NSEC_PER_MSEC);
+		if (r) { dev_err(a->dev, "VM: client fence timed out on type %u\n", types[i]); abort(); }
+		amdgpu_device_invalidate_hdp(a, NULL);
+		u32 actual = i == 1 ? readl(vram) : READ_ONCE(cpu[3 * PAGE_SIZE / 4 + (i == 2)]);
+		u32 expected = i == 0 ? dma[4] : i == 1 ? gfx[4] : compute[4];
+		if (actual != expected) { r = -EIO; goto done; }
+	}
+	r = gpud_vm_map(vm, data_va, PAGE_SIZE, host->iova + 3 * PAGE_SIZE,
+		rwx | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_SNOOPED); if (r) goto done;
+	gfx[4] = 0x52454d41;
+	struct gpud_ib ib = { .va = code_va + PAGE_SIZE, .size_dw = 5, .flags = AMDGPU_IB_FLAG_EMIT_MEM_SYNC };
+	u64 seq; int ring = gpud_ring_for(a, AMDGPU_HW_IP_GFX, 0);
+	r = gpud_submit(a, ring, vm, &ib, 1, &seq); if (r) goto done;
+	if (gpud_fence_wait(a, ring, seq, 500 * NSEC_PER_MSEC)) abort();
+	amdgpu_device_invalidate_hdp(a, NULL);
+	if (READ_ONCE(cpu[3 * PAGE_SIZE / 4]) != gfx[4] || readl(vram) != 0x47584631) { r = -EIO; goto done; }
+	r = gpud_vm_unmap(vm, data_va, PAGE_SIZE); if (r) goto done;
+	dev_info(a->dev, "VM: four-level host/VRAM writes and remap passed\n");
+done:
+	/* Every submitted job completed before its tables or BOs are retired. */
+	gpud_vm_destroy(vm);
+	gpud_bo_retire_kernel(a, &host); gpud_bo_retire_kernel(a, &local);
+	return r;
 }
 
 int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct gpud_device_info *info,
@@ -289,6 +353,7 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 			gfx_hw = true;
 			r = gpud_device_ib_tests(adev, HZ); if (r) goto finish;
 			dev_info(adev->dev, "GFX: all graphics and compute IB tests passed\n");
+			r = client_vm_test(adev); if (r) goto finish;
 		}
 	}
 finish:
