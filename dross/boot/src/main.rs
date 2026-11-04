@@ -204,7 +204,9 @@ fn main() -> Status {
     });
     let watchdog = watchdog::prepare(rsdp, &modules);
     trace.note(format_args!("tables ready; pml4 {:#x}; direct map {phys_limit:#x}; framebuffer {framebuffer:?}; watchdog prepared", tables.pml4));
-    if let Some(w) = &watchdog { w.arm(); }
+    if let Some(w) = &watchdog {
+        w.arm(|expected, counts| trace.note(format_args!("watchdog expected {expected}; after STOP/REBOOT/COUNTDOWN/RUN/RESET: {counts:?}")));
+    }
     trace.note(format_args!("watchdog armed; entering ExitBootServices"));
     drop(trace);
     info!("rsdp {:#x}, framebuffer {}x{} at {:#x}, direct map up to {} GiB", rsdp, framebuffer.width, framebuffer.height, framebuffer.base, phys_limit >> 30);
@@ -214,7 +216,7 @@ fn main() -> Status {
     let mm = unsafe { boot::exit_boot_services(None) };
     if tracing { unsafe { framebuffer.trace_marker(0, 1); } }
     // Firmware may disable its hardware watchdog while leaving boot services.
-    if let Some(w) = &watchdog { w.arm(); }
+    if let Some(w) = &watchdog { w.arm(|_, _| {}); }
     if tracing { unsafe { framebuffer.trace_marker(0, 2); } }
 
     // SAFETY: info_phys is a zeroed allocation of `info_pages` pages, identity-mapped.

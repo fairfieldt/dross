@@ -36,14 +36,30 @@ minutes for recovery, not just a short SSH timeout.
 SteamOS exposes `/dev/watchdog0` (SP5100 TCO, MMIO `fed80b00`) and
 `/dev/watchdog1` (WDAT, table-defined MMIO `feb00000`). Both intentional Linux
 expiry tests returned to SteamOS. The first WDAT-enabled EFI/dross attempt
-failed to recover after handoff; post-EBS arming is implemented but needs a
-physical retest. Do not assume the Linux test proves handoff recovery.
+failed to recover after handoff. Boots 2–5 subsequently exposed a loader panic
+before ExitBootServices: the WDAT legacy view kept reporting 600 instead of the
+requested 120. Disabling the standard UEFI watchdog and moving RESET before
+COUNTDOWN did not fix it; those candidate changes were removed.
+
+For this AMD EFCH controller the loader now performs Linux's decode/clock setup,
+uses the enabled ACPI MMIO watchdog alias and issues START then TRIGGER as
+distinct writes. Boot 6 verified counts `[600,600,600,600,120]` after
+STOP/REBOOT/COUNTDOWN/START/TRIGGER, reached "leaving boot services", then
+recovered to SteamOS without an AC cycle. `/sys/class/watchdog/watchdog0/bootstatus`
+was 32 (hardware watchdog reset). This proves recovery from that attempted
+handoff, not successful kernel execution or post-EBS timer operation.
 
 The Logitech C922 (`046d:085c`) on the development Mac sees the whole screen.
 Capture a frame with `sh scripts/deck-camera.sh OUTPUT.jpg` from the repository
 root. Use bounded continuous FFmpeg captures for short boot attempts so no
 transient console output is missed. Firmware renders in the panel's portrait
 800x1280 orientation; camera frames may need rotation for inspection.
+The default automatic exposure washed out the loader text. For readable console
+captures, `uvc-util` from `jtfrey/uvc-util` commit `8110da7025c9` was built in
+`/tmp/deck-uvc-util`; select vendor/product `0x046d:0x085c`, set
+`auto-exposure-mode=1`, `exposure-time-abs=50`, `auto-focus=false`, `focus-abs=40`.
+These settings are appropriate for the bright boot console; SteamOS looks dim.
+Restore `auto-exposure-mode=8` and `auto-focus=true` for ordinary automatic use.
 
 ## Isolated first image
 
@@ -75,9 +91,10 @@ successfully. The Deck's high framebuffer BAR also needs explicit coverage:
 its GOP address may lie outside firmware memory-map descriptors. That correction
 is built but not yet verified on the unit.
 
-The first physical attempt reached the loader and hung at kernel entry. It did
-not reach `boot ok`. A forced power-button recovery is required before the next
-attempt; a camera-visible logo does not establish kernel progress.
+The first physical attempt stopped before any confirmed kernel output; it did
+not reach `boot ok`. Later, readable captures distinguished the pre-EBS watchdog
+panic from the remaining handoff problem. A camera-visible logo does not
+establish kernel progress.
 
 The initial firmware inventory had no IVRS or IOMMU PCI function. On 2026-11-03,
 the exact installed F7A0131 image's `CbsSetupDxeFF3` IFR identified IOMMU at

@@ -23,6 +23,7 @@ unsafe fn table(phys: u64) -> Option<Sdt<'static>> {
 pub struct Watchdog {
     table: Wdat<'static>,
     count: u32,
+    efch_mmio: bool,
 }
 
 pub fn prepare(rsdp: u64, modules: &[Module]) -> Option<Watchdog> {
@@ -65,26 +66,99 @@ pub fn prepare(rsdp: u64, modules: &[Module]) -> Option<Watchdog> {
         "watchdog: WDAT recovery timeout {} ms",
         count as u64 * w.period_ms as u64
     );
-    Some(Watchdog { table: w, count })
+    // Linux sp5100_tco enables decode and one-second resolution separately
+    // from the WDAT register actions on AMD Zen embedded FCH (SMBus rev 51+).
+    let efch_registers = w.period_ms == 1000
+        && w.instructions(SET_COUNTDOWN)
+            .any(|i| i.register.space == Gas::MEMORY && i.register.address == 0xfeb0_0004)
+        && w.instructions(SET_RUNNING)
+            .any(|i| i.register.space == Gas::MEMORY && i.register.address == 0xfeb0_0000);
+    let efch_mmio = efch_registers
+        && acpi::root_entries(&root)
+            .filter_map(|p| unsafe { table(p) })
+            .find(|t| t.header.signature == *b"MCFG")
+            .and_then(|t| {
+                acpi::mcfg::ranges(&t)
+                    .ok()?
+                    .find(|r| r.segment == 0)?
+                    .function(0, 20, 0)
+            })
+            .is_some_and(|cfg| unsafe {
+                (cfg as *const u32).read_volatile() == 0x790b_1022
+                    && ((cfg + 8) as *const u8).read_volatile() >= 0x51
+            });
+    log::info!("watchdog: AMD EFCH MMIO setup {efch_mmio}");
+    Some(Watchdog {
+        table: w,
+        count,
+        efch_mmio,
+    })
 }
 
 impl Watchdog {
+    fn register(&self, mut g: Gas) -> Gas {
+        if self.efch_mmio
+            && g.space == Gas::MEMORY
+            && (0xfeb0_0000..0xfeb0_0008).contains(&g.address)
+        {
+            // SteamOS uses the enabled ACPI MMIO alias for this controller.
+            // Its WDAT legacy view can keep stale values even after writes.
+            let isa = unsafe { (0xfed8_0304 as *const u8).read_volatile() };
+            if isa & 2 != 0 {
+                g.address = 0xfed8_0b00 + (g.address - 0xfeb0_0000);
+            }
+        }
+        g
+    }
+
     /// Does not allocate or call firmware: also valid immediately after ExitBootServices while identity mapped.
-    pub fn arm(&self) {
-        for action in [SET_STOPPED, SET_REBOOT, SET_COUNTDOWN, RESET, SET_RUNNING] {
+    pub fn arm(&self, inspect: impl FnOnce(u32, [u32; 5])) {
+        if self.efch_mmio {
+            // Architectural EFCH ACPI PM window, as in Linux sp5100_tco.c.
+            // Bit 7 enables both watchdog decode and the timer's operation.
+            unsafe {
+                let decode = 0xfed8_0300 as *mut u8;
+                let config = decode.add(3);
+                decode.write_volatile(decode.read_volatile() | 0x80);
+                config.write_volatile(config.read_volatile() & !0x0c | 3);
+                core::arch::asm!("mfence", options(nostack));
+                assert!(
+                    decode.read_volatile() & 0x80 != 0,
+                    "EFCH watchdog decode unavailable"
+                );
+                assert_eq!(
+                    config.read_volatile() & 15,
+                    3,
+                    "EFCH watchdog clock disabled"
+                );
+            }
+        }
+        let mut counts = [0; 5];
+        // Linux's sp5100_tco start sets START first, then TRIGGER in a distinct
+        // write. A reset while stopped cannot replace that post-start trigger.
+        for (index, action) in [SET_STOPPED, SET_REBOOT, SET_COUNTDOWN, SET_RUNNING, RESET]
+            .into_iter()
+            .enumerate()
+        {
             for i in self.table.instructions(action) {
                 // SAFETY: validated firmware-defined watchdog accesses; no other owner runs in this loader.
                 unsafe {
-                    let g = i.register;
+                    let g = self.register(i.register);
                     let old = if i.opcode & 0x80 == 0 { 0 } else { read(g) };
                     write(g, i.write_value(old, self.count));
                 }
             }
+            if let Some(i) = self.table.instructions(GET_COUNTDOWN).next() {
+                counts[index] =
+                    (unsafe { read(self.register(i.register)) } >> i.register.bit_offset) & i.mask;
+            }
         }
+        inspect(self.count, counts);
         // Query firmware-provided read actions instead of assuming that MMIO writes took effect.
         for action in [GET_RUNNING, GET_COUNTDOWN] {
             for i in self.table.instructions(action) {
-                let value = (unsafe { read(i.register) } >> i.register.bit_offset) & i.mask;
+                let value =
+                    (unsafe { read(self.register(i.register)) } >> i.register.bit_offset) & i.mask;
                 if action == GET_RUNNING {
                     assert_eq!(value, i.value, "watchdog did not enter running state");
                 } else {
