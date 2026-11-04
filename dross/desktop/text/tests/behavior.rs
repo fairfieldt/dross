@@ -627,6 +627,32 @@ fn emoji_and_symbols_come_from_whichever_face_has_them() {
 }
 
 #[test]
+fn check_marks_and_keyboard_keys_come_from_the_symbols_face() {
+    let mut system = faces();
+    let emoji = system.register(load("fonts/NotoEmoji-Regular.ttf"))[0];
+    let symbols = system.register(load("fonts/NotoSansSymbols2-Regular.ttf"))[0];
+    let style = Style::default();
+    let mono = Style { family: oscar_text::Family::Mono, ..Style::default() };
+    for text in ["⌘", "✓", "✗", "⇧", "⌥", "✦", "☒"] {
+        for style in [&style, &mono] {
+            let runs = system.layout(text, style, None).runs();
+            assert!(runs.iter().all(|r| r.missing == 0 && r.font == symbols), "{text} {runs:?}");
+        }
+    }
+    // Emoji stay with the emoji face, arrows with the text faces, and words with their own.
+    assert_eq!(system.layout("✅", &style, None).runs()[0].font, emoji);
+    assert_ne!(system.layout("→", &style, None).runs()[0].font, symbols);
+    let sans = system.layout("a", &style, None).runs()[0].font;
+    let runs = system.layout("⌘K saves", &style, None).runs();
+    assert_eq!(runs.first().unwrap().font, symbols);
+    assert_eq!(runs.last().unwrap().font, sans);
+    let mut drawn = 0;
+    let layout = system.layout("⌘✓", &style, None);
+    system.paint(&layout, 0, 0, |mask| drawn += mask.coverage.iter().filter(|c| **c > 128).count());
+    assert!(drawn > 10);
+}
+
+#[test]
 fn with_no_emoji_face_an_emoji_is_a_box_with_the_right_layout() {
     let mut system = latin();
     let runs = system.layout("a😀", &Style::default(), None).runs();

@@ -104,7 +104,7 @@ fn tables(ui: &mut Ui<Headless>, app: &mut App) {
 fn main() {
     let desktop = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(4 << 20);
-    for font in ["NotoSans-Regular", "NotoSans-Bold", "NotoSans-Italic", "NotoSans-BoldItalic", "NotoSansMono-Regular", "NotoSansMono-Bold", "NotoEmoji-Regular"] {
+    for font in ["NotoSans-Regular", "NotoSans-Bold", "NotoSans-Italic", "NotoSans-BoldItalic", "NotoSansMono-Regular", "NotoSansMono-Bold", "NotoEmoji-Regular", "NotoSansSymbols2-Regular"] {
         let bytes = fs::read(desktop.join(format!("fonts/{font}.ttf"))).unwrap();
         text.register(Box::leak(bytes.into_boxed_slice()));
     }

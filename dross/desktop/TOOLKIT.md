@@ -352,6 +352,7 @@ discovery, but the baseline fallback list is fixed data.
 | Noto Sans Mono, for the terminal | 582 KiB |
 | Noto Sans Mono Bold, for `RichLayout` | 597 KiB |
 | Noto Emoji | 1.9 MiB |
+| Noto Sans Symbols 2 | 656 KiB |
 
 - **Image size.** Development images leave out the CJK font, keeping netboot fast. CJK
   then renders as `.notdef` boxes with correct layout. Release images include it.
@@ -369,8 +370,9 @@ discovery, but the baseline fallback list is fixed data.
   sequence (a family, a flag, a skin tone) as one glyph. Color would take a painter for skrifa's
   COLR graph or a PNG decoder for CBDT in the no-`std` text crate, a glyph cache and blit for
   RGBA, and a much larger font, for pictures that read fine without it.
-- **Symbols.** Noto Sans has no arrows or box drawing, so it falls back to Noto Sans Mono, and
-  then to Noto Emoji. These apply to every style, since symbols aren't one script.
+- **Symbols.** Noto Sans has no arrows or box drawing, so it falls back to Noto Sans Mono, then
+  Noto Emoji, then Noto Sans Symbols 2 for check marks and Mac keys. These apply to every style,
+  since symbols aren't one script.
 - **Immutability.** `oscar-text` hands fonts to Parley as `&[u8]`, but
   `API-DESIGN.md` notes that read-only mappings don't prove nobody else can write. The
   kernel has no sealing. Until it does, the supervisor must close every writable handle

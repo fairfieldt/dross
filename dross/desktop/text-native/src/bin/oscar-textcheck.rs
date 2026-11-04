@@ -160,21 +160,22 @@ fn show(system: &mut TextSystem, b: &Bootstrap, display: Handle) -> Option<()> {
     Some(())
 }
 
-/// Emoji under native conditions, apart from the corpus, whose goldens have none. The file comes
-/// as `emoji` so that the corpus doesn't get it.
+/// Emoji and symbols under native conditions, apart from the corpus, whose goldens have none. The
+/// files come as `emoji` and `symbols` so that the corpus doesn't get them.
 fn check_emoji(b: &Bootstrap) -> usize {
-    let (Some(sans), Some(emoji)) = (b.handle("file/NotoSans-Regular.ttf"), b.handle("emoji")) else {
+    let fonts = (b.handle("file/NotoSans-Regular.ttf"), b.handle("emoji"), b.handle("symbols"));
+    let (Some(sans), Some(emoji), Some(symbols)) = fonts else {
         println!("textcheck: emoji FAILED: no font");
         return 1;
     };
     let mut system = TextSystem::new(1 << 20);
-    for handle in [sans, emoji] {
+    for handle in [sans, emoji, symbols] {
         if let Ok(bytes) = oscar_text_native::map_font(handle) {
             system.register(bytes);
         }
     }
     let start = sys::clock();
-    let layout = system.layout("Done ✅ 🚀 👨\u{200d}👩\u{200d}👧", &Style::default(), None);
+    let layout = system.layout("Done ✅ 🚀 ✓ ⌘ 👨\u{200d}👩\u{200d}👧", &Style::default(), None);
     let took = (sys::clock() - start) / 1000;
     let missing: usize = layout.runs().iter().map(|r| r.missing).sum();
     let mut covered = 0usize;
