@@ -103,6 +103,8 @@ static AP_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::ne
 static TIMER_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static ONLINE: AtomicU32 = AtomicU32::new(1);
 static IPIS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+#[cfg(feature = "audit-test")]
+static AUDIT_SHOOTDOWN_IPI: AtomicU32 = AtomicU32::new(u32::MAX);
 
 extern "sysv64" fn ap_main(index: u64) -> ! {
     let apic_id = cpu::cpuid(1, 0).1 >> 24;
@@ -123,7 +125,25 @@ pub fn online() -> u32 {
 }
 
 pub fn ipi_received() {
+    #[cfg(feature = "audit-test")]
+    if AUDIT_SHOOTDOWN_IPI.compare_exchange(cpu::index(), u32::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        // Deliberately withhold the IPI acknowledgement until the BSP handles
+        // this TLB request. Its interrupt-disabled IPI wait must cooperate.
+        crate::paging::shootdown(1);
+    }
     IPIS[cpu::index() as usize].fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(feature = "audit-test")]
+pub fn audit_ipi_shootdown() {
+    if online() < 2 { return; }
+    assert_eq!(cpu::index(), 0);
+    assert!(!x86_64::instructions::interrupts::are_enabled());
+    AUDIT_SHOOTDOWN_IPI.store(online() - 1, Ordering::Release);
+    ipi_check();
+    assert_eq!(AUDIT_SHOOTDOWN_IPI.load(Ordering::Acquire), u32::MAX);
+    assert!(!cpu::this().sched.flush_pending.load(Ordering::Acquire));
+    println!("smp: interrupt-disabled IPI wait serviced AP TLB shootdown");
 }
 
 /// Starts every enabled CPU in the MADT, one at a time. Returns the number online, the BSP included.
@@ -201,10 +221,14 @@ pub fn ipi_check() {
     for i in 1..online {
         let mut n = 0;
         while IPIS[i].load(Ordering::Acquire) == before[i] {
+            // An AP may need this CPU's TLB acknowledgement before it can
+            // reach an interruptible boundary and take the test IPI.
+            crate::paging::serve_shootdown();
             assert!(n < 100_000, "cpu{i} did not take its IPI");
             time::delay_us(1);
             n += 1;
         }
     }
+    crate::paging::serve_shootdown();
     println!("smp: {} cpus took an IPI in {:.3} ms", online - 1, time::ms_since(t0));
 }

@@ -94,8 +94,8 @@ fn rtc_check(b: &Bootstrap) -> i32 {
         println!("deck-power: RTC check requires rtc ports 0x70/2");
         return 1;
     }
-    // Deck LCD FADT DAY_ALRM=0x0d, MON_ALRM=0. This one-shot must run before
-    // Linux-ABI clients, whose kernel clock path also accesses ports 70/71.
+    // Deck LCD FADT DAY_ALRM=0x0d, MON_ALRM=0. Kernel clock initialization has
+    // already read the RTC before init; this one-shot is its exclusive owner.
     let mut rtc = Rtc::new(RtcPorts { nmi_masked }, 50_000, 0x0d, 0);
     println!("deck-power: RTC check begin, +30s, NMI masked={nmi_masked}");
     match rtc.check_relative(30) {

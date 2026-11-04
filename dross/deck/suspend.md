@@ -102,8 +102,9 @@ It reads the clock, arms and verifies a 30-second alarm, then immediately
 cancels it and verifies the original alarm/control fields before reporting
 success. It requires a dedicated `rtc` IO-port capability for `0x70/2` and
 `%rtc-nmi-mask=0` or `1` from the OS policy; it never guesses the mask from
-port 0x70 readback. Run it with `native-check` before Linux-ABI clients so the
-kernel's existing RTC clock reader cannot interleave index/data operations:
+port 0x70 readback. Run it as a one-shot `native-check` with exclusive RTC
+ownership. The kernel's existing RTC read runs during clock initialization
+before `init`; it does not run for each Linux-ABI process:
 
 ```
 ioport rtc 0x70 2
@@ -149,6 +150,18 @@ real-mode vector, and the checkpoint verifies FS/GS, x87, MXCSR and YMM state.
 The default audit separately checks mock restoration and cold AP startup.
 Evidence is `results/deck-20261104/cpu-pm-foundation/`. These are CPU/firmware
 checks before DMA and userspace, not Deck device-resume tests.
+
+The retained-IOMMU QEMU audit exposed a reciprocal wait after AP release:
+an AP needed the BSP's TLB-shootdown acknowledgement while the BSP waited for
+that AP's test IPI. Both APIC requests were pending; all PM states were already
+running. SMP/PM waits now service the existing lock-free TLB request without
+enabling other interrupts. A deliberate AP-to-BSP shootdown reproduces the
+failure before the fix; both CPU families now pass it, parked-AP shootdowns,
+mock/cold AP restore and actual firmware S3. The eight-CPU AMD-Vi test also
+passes retained DTE/domain/mapping checks, post-resume DMA, 102 native
+selftests, EDU MSI/DMA/revocation and USB input, exiting 33. Evidence is
+`results/deck-20261104/cpu-pm-shootdown/`. This wait correction has no separate
+native Deck acceptance yet.
 
 Those checks exposed AP cache-disable and missing write-protect/numeric-error
 bits after INIT. The separate correction copies the BSP's PAT/MTRR policy,

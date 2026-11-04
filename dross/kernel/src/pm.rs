@@ -260,6 +260,7 @@ pub fn idle_safe_point() {
     if resumed != 0 {
         STATES[index].store(RESTORED, Ordering::Release);
         while !RELEASE.load(Ordering::Acquire) {
+            paging::serve_shootdown();
             core::hint::spin_loop();
         }
     }
@@ -279,6 +280,9 @@ unsafe extern "C" fn ap_wait(index: u64) -> u64 {
                 restore_entry(context(index as usize));
             }
         }
+        // Retained kernel mapping maintenance must not wait for a parked CPU
+        // to re-enable interrupts. This flush takes no locks or allocations.
+        paging::serve_shootdown();
         core::hint::spin_loop();
     }
     0
@@ -310,6 +314,7 @@ pub fn park_aps(deadline_ns: u64) -> Result<(), Error> {
         if all {
             return Ok(());
         }
+        paging::serve_shootdown();
         if time::now_ns() >= deadline_ns {
             abort_park()?;
             return Err(Error::TimedOut);
@@ -328,6 +333,7 @@ pub fn abort_park() -> Result<(), Error> {
         .iter()
         .any(|state| state.load(Ordering::Acquire) != RUNNING)
     {
+        paging::serve_shootdown();
         if time::now_ns() >= deadline {
             return Err(Error::TimedOut);
         }
@@ -535,6 +541,7 @@ pub unsafe fn resume_aps(deadline_ns: u64) -> Result<(), Error> {
         apic::send_ipi(id, apic::ICR_STARTUP | page >> 12);
         while STATES[index].load(Ordering::Acquire) != RESTORED {
             SYNC_TSC.store(cpu::rdtsc(), Ordering::Release);
+            paging::serve_shootdown();
             if time::now_ns() >= deadline_ns {
                 return Err(Error::TimedOut);
             }
@@ -555,7 +562,11 @@ pub fn audit_test() {
         cpu::Features::detect().hypervisor,
         "PM mock wake is QEMU-only"
     );
+    #[cfg(feature = "audit-test")]
+    smp::audit_ipi_shootdown();
     park_aps(time::now_ns() + 2_000_000_000).expect("park APs for PM audit");
+    paging::shootdown(u64::MAX >> (64 - smp::online()));
+    crate::println!("pm: parked APs serviced retained mapping shootdown");
     prepare_wake_vector().expect("PM wake vector");
     unsafe extern "C" fn mock_bsp(_arg: u64) -> u64 {
         unsafe {

@@ -19,6 +19,22 @@ pub fn init(acpi: &Acpi) {
 pub fn present() -> bool {
     intel::present() || amd::present()
 }
+
+/// # Safety
+/// Every device must be quiesced with bus mastering off and the other CPUs
+/// parked. No domain operation may run until resume_for_pm completes.
+pub unsafe fn suspend_for_pm() -> Result<(), Error> {
+    if !amd::present() { return Err(Error::NotFound); }
+    unsafe { amd::suspend() }
+}
+
+/// # Safety
+/// Called before restoring any device bus mastering or releasing parked CPUs.
+/// An error requires retaining every domain and device allocation.
+pub unsafe fn resume_for_pm() -> Result<(), Error> {
+    if !amd::present() { return Err(Error::NotFound); }
+    unsafe { amd::resume() }
+}
 pub fn fault_interrupt() {
     if amd::present() {
         amd::fault_interrupt();

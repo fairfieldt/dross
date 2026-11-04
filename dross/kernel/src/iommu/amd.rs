@@ -44,7 +44,13 @@ struct Unit {
     tail: Cell<u64>,
     sequence: Cell<u64>,
     covered: Vec<bool>,
+    msi: Cell<Option<EventMsi>>,
+    saved_control: Cell<Option<u64>>,
+    features: u64,
 }
+
+#[derive(Clone, Copy)]
+struct EventMsi { config: u64, cap: u64, control: u16, address: u32, data_offset: u64 }
 
 static UNIT: Mutex<Option<Unit>> = Mutex::new(None);
 static PRESENT: AtomicBool = AtomicBool::new(false);
@@ -202,7 +208,7 @@ pub fn init(acpi: &Acpi) {
         "unaligned AMD IOMMU base"
     );
     let covered = coverage(h); // Validate all firmware requirements before changing hardware.
-    let u = Unit {
+    let mut u = Unit {
         regs: mem::map_mmio(h.base, 0x4000),
         devices: mem::alloc_zeroed(512, PAGE) - bootinfo::DIRECT_MAP,
         commands: mem::alloc_phys_zeroed(1),
@@ -211,6 +217,9 @@ pub fn init(acpi: &Acpi) {
         tail: Cell::new(0),
         sequence: Cell::new(0),
         covered,
+        msi: Cell::new(None),
+        saved_control: Cell::new(None),
+        features: 0,
     };
     assert_eq!(
         u.read(CONTROL) & 1,
@@ -218,6 +227,7 @@ pub fn init(acpi: &Acpi) {
         "AMD IOMMU already active; firmware takeover needs support"
     );
     let features = u.read(FEATURES);
+    u.features=features;
     assert!(features != u64::MAX, "AMD IOMMU MMIO unavailable");
     assert!(
         features & (1 << 6) != 0,
@@ -241,7 +251,7 @@ pub fn init(acpi: &Acpi) {
     u.write(COMMAND_TAIL, 0);
     u.write(EVENT_HEAD, 0);
     u.write(EVENT_TAIL, 0);
-    enable_event_msi(acpi, h);
+    u.msi.set(Some(enable_event_msi(acpi, h)));
     // Coherent table access, command buffer, event log and event interrupts, then DMA translation.
     u.write(CONTROL, 1 << 10 | 1 << 12 | 1 << 2 | 1 << 3 | 1);
     u.enqueue([8 << 60, 0]);
@@ -260,7 +270,7 @@ pub fn init(acpi: &Acpi) {
     PRESENT.store(true, Ordering::Release);
 }
 
-fn enable_event_msi(acpi: &Acpi, h: Hardware<'_>) {
+fn enable_event_msi(acpi: &Acpi, h: Hardware<'_>) -> EventMsi {
     let ecam = acpi
         .mcfg
         .as_ref()
@@ -308,13 +318,78 @@ fn enable_event_msi(acpi: &Acpi, h: Hardware<'_>) {
                     cap + 8
                 };
                 ((base + data) as *mut u16).write_volatile(crate::interrupts::IOMMU_FAULT as u16);
-                ctrl.write_volatile(v & !(7 << 4) | 1);
-                return;
+                let control=v & !(7 << 4) | 1;
+                ctrl.write_volatile(control);
+                return EventMsi{config:base,cap,control,address:0xfee0_0000 | apic << 12,data_offset:data};
             }
             cap = (r8(cap + 1) & !3) as u64;
         }
     }
     panic!("AMD IOMMU MSI capability chain too long");
+}
+
+/// The PM owner must have quiesced every DMA engine, disabled device bus
+/// mastering and parked the other CPUs. Preserve every DTE, domain root and
+/// allocation; firmware must be able to run without the OS translation unit.
+pub unsafe fn suspend() -> Result<(), Error> {
+    without_interrupts(|| {
+        let unit=UNIT.lock();let u=unit.as_ref().ok_or(Error::NotFound)?;
+        if u.saved_control.get().is_some(){return Err(Error::Busy);}
+        u.sync();
+        let control=u.read(CONTROL);
+        if control&1==0{return Err(Error::Busy);}
+        let msi=u.msi.get().ok_or(Error::NotFound)?;
+        unsafe{((msi.config+msi.cap+2) as *mut u16).write_volatile(msi.control&!1);}
+        // Stop command fetch before event logging, then translation. All
+        // backing remains pinned even if a controller fails to acknowledge.
+        u.write(CONTROL,control&!(1<<12));
+        u.write(CONTROL,control&!(1<<12|1<<3|1<<2));
+        u.write(CONTROL,control&!(1<<12|1<<3|1<<2|1));
+        u.saved_control.set(Some(control));
+        let end=crate::time::now_ns()+100_000_000;
+        while u.read(STATUS)&0x18!=0 {
+            if crate::time::now_ns()>=end{return Err(Error::TimedOut);}
+            core::hint::spin_loop();
+        }
+        println!("iommu: AMD-Vi suspended; device tables and domains retained");
+        Ok(())
+    })
+}
+
+/// Restore translation before any PCI bus master or driver is resumed. A
+/// failed restore retains all mappings and leaves devices quiesced.
+pub unsafe fn resume() -> Result<(), Error> {
+    without_interrupts(|| {
+        let unit=UNIT.lock();let u=unit.as_ref().ok_or(Error::NotFound)?;
+        let control=u.saved_control.get().ok_or(Error::Busy)?;
+        if u.read(FEATURES)!=u.features{return Err(Error::NotFound);}
+        u.write(CONTROL,0);
+        u.write(EXCLUSION,0);
+        u.write(DEVICE_TABLE,u.devices|511);
+        u.write(COMMAND_BASE,u.commands|8<<56);
+        u.write(EVENT_BASE,u.events|8<<56);
+        u.write(COMMAND_HEAD,0);u.write(COMMAND_TAIL,0);u.tail.set(0);
+        u.write(EVENT_HEAD,0);u.write(EVENT_TAIL,0);u.write(STATUS,u.read(STATUS)&3);
+        let msi=u.msi.get().ok_or(Error::NotFound)?;
+        unsafe {
+            ((msi.config+msi.cap+2) as *mut u16).write_volatile(msi.control&!1);
+            ((msi.config+msi.cap+4) as *mut u32).write_volatile(msi.address);
+            if msi.control&0x80!=0 {((msi.config+msi.cap+8) as *mut u32).write_volatile(0);}
+            ((msi.config+msi.data_offset) as *mut u16).write_volatile(crate::interrupts::IOMMU_FAULT as u16);
+        }
+        core::sync::atomic::fence(Ordering::Release);
+        u.write(CONTROL,control);
+        if u.read(CONTROL)&control!=control || u.read(DEVICE_TABLE)!=u.devices|511 {
+            return Err(Error::NotFound);
+        }
+        // Invalidate-all is required and checked at boot. It covers DTE,
+        // translation and interrupt caches while preserving every domain ID.
+        u.enqueue([8<<60,0]);u.sync();
+        unsafe{((msi.config+msi.cap+2) as *mut u16).write_volatile(msi.control);}
+        u.saved_control.set(None);
+        println!("iommu: AMD-Vi resumed with original device tables and domains");
+        Ok(())
+    })
 }
 
 pub fn fault_interrupt() {
@@ -622,9 +697,73 @@ fn audit_unattached_dma(acpi: &Acpi) {
             0,
             "granted edu DMA did not reach its target"
         );
+        audit_retained_pm(acpi, &domain);
+        // Exercise the original live domain again after translation was
+        // disabled and restored. Recreating it would hide lost DTE state.
+        sentinel.write_volatile(0xaabb_ccdd);
+        ((regs + 0x98) as *mut u32).write_volatile(3);
+        let deadline = crate::time::now_ns() + 1_000_000_000;
+        while ((regs + 0x98) as *const u32).read_volatile() & 1 != 0 {
+            assert!(crate::time::now_ns() < deadline, "retained-domain DMA timed out");
+            core::hint::spin_loop();
+        }
+        assert_eq!(sentinel.read_volatile(), 0, "retained-domain DMA failed");
         drop(domain);
         attempt();
         command.write_volatile(old_command);
     }
     println!("iommu: AMD blocks unattached DMA and revokes domain teardown access");
+}
+
+/// Early QEMU-only retained-domain check. No OS device driver has started;
+/// firmware has exited boot services and the one test DMA engine is idle.
+#[cfg(feature = "audit-test")]
+fn audit_retained_pm(acpi: &Acpi, domain: &Domain) {
+    assert!(crate::cpu::Features::detect().hypervisor);
+    let ranges: Vec<_> = acpi.mcfg.as_ref().and_then(|t| acpi::mcfg::ranges(t).ok())
+        .expect("PM audit ECAM").collect();
+    let mut commands = Vec::new();
+    for range in ranges {
+        assert_eq!(range.segment, 0);
+        let config = mem::map_mmio(range.base, (range.end_bus as u64 - range.start_bus as u64 + 1) << 20);
+        for bus in range.start_bus..=range.end_bus {
+            for dev in 0..32u64 {
+                for function in 0..8u64 {
+                    let at = config + ((bus as u64 - range.start_bus as u64) << 20 | dev << 15 | function << 12);
+                    unsafe {
+                        if (at as *const u16).read_volatile() == 0xffff { continue; }
+                        let command = ((at + 4) as *const u16).read_volatile();
+                        commands.push((at + 4, command));
+                        ((at + 4) as *mut u16).write_volatile(command & !4);
+                        assert_eq!(((at + 4) as *const u16).read_volatile() & 4, 0);
+                    }
+                }
+            }
+        }
+    }
+    let (table, roots, dte) = without_interrupts(|| {
+        let unit = UNIT.lock(); let u = unit.as_ref().unwrap();
+        let dte = unsafe { core::array::from_fn::<_, 4, _>(|i| u.dte(0x10).add(i).read_volatile()) };
+        (u.devices, (domain.id, domain.root), dte)
+    });
+    crate::pm::park_aps(crate::time::now_ns() + 2_000_000_000).expect("PM audit park APs");
+    // SAFETY: every PCI bus master is verified off, the test DMA completed,
+    // and no AP or driver can touch translation/domain state in this window.
+    unsafe {
+        super::suspend_for_pm().expect("AMD PM suspend");
+        super::resume_for_pm().expect("AMD PM resume");
+    }
+    without_interrupts(|| {
+        let unit = UNIT.lock(); let u = unit.as_ref().unwrap();
+        assert_eq!(u.devices, table, "PM replaced the device table");
+        assert_eq!((domain.id, domain.root), roots, "PM replaced the live domain");
+        let after = unsafe { core::array::from_fn::<_, 4, _>(|i| u.dte(0x10).add(i).read_volatile()) };
+        assert_eq!(dte, after, "PM changed the attached DTE");
+    });
+    crate::pm::abort_park().expect("PM audit release APs");
+    for (at, command) in commands {
+        unsafe { (at as *mut u16).write_volatile(command); }
+    }
+    crate::smp::ipi_check();
+    println!("iommu: AMD retained PM restored original DTE, domain and mappings");
 }
