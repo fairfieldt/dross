@@ -170,6 +170,33 @@ RAS blocks are rejected. The unsupported UMC 8.7 RAS symbols are weak/unlinked;
 the native entry requires Van Gogh's UMC 10.0 before GMC early init. No GPU
 composition or measured bandwidth is claimed.
 
+## SDMA ring
+
+Boot 27 accepted the unchanged SDMA 5.2 block's direct firmware loader and
+ring test on the Deck. The captured SteamOS `vangogh_sdma.bin` is 135,424 bytes,
+SHA-256 `7e81b24cb357e3373bf0d7b94bff53c8b0225fd87d07d6940d98241d9ec572fd`,
+firmware version 70 / feature 52. The adapter validates its v1.0 header, IP
+version and payload bounds before writes. A CPU check accepts this image and
+rejects six malformed layouts. Firmware stays outside the branch.
+
+The test uses upstream's register-WPTR path and no doorbells, KIQ, GFXOFF or
+queue reset/replay. Linux's ring test changed a host writeback word from
+`0xcafedead` to `0xdeadbeef` via the GPU. This proves SDMA command fetch, GART
+translation and the IOMMU-backed host write, beyond the GMC readback checks.
+It then halted SDMA, checked idle, disabled both GMC contexts and exited 0;
+SteamOS returned with watchdog bootstatus 0. Boot 26 passed the same ring test
+but aborted during cleanup: Linux's `wait_for_idle` reads four engines
+unconditionally. The adapter now bounds a wait around its instance-aware
+`is_idle` method, preserving the direct-register range guard. Imported sources
+remain unchanged. Hardware evidence is in `results/deck-20261103/boot26` and
+`boot27`; Linux gpud regression checks pass.
+
+Build with `python3 deck/build-gpu-probe.py --sdma-firmware PATH/vangogh_sdma.bin`.
+The image includes the explicitly provided firmware under `/lib/firmware` and
+runs `gpud deck-sdma-test --discovery /discovery.bin 0000:04:00.0`. Interrupts,
+indirect-buffer tests, bulk copying, graphics rendering and GPU composition
+remain pending.
+
 The previously captured Deck VFCT does pass the existing VBIOS parser: exact
 `0000:04:00.0`/`1002:163f` selection returns a 45,056-byte ATOM image, header
 `0x18c`, part `113-AMDAerithJ-005`. This is an offline check of the actual

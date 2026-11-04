@@ -6,10 +6,12 @@
 #include "gmc_v10_0.h"
 #include "hdp_v5_0.h"
 #include "nbio_v7_2.h"
+#include "sdma_v5_2.h"
 
 extern const struct gpud_platform *lkpi_platform;
 extern int gpud_mem_create(struct amdgpu_device *, const struct gpud_device_info *);
 extern int gpud_mem_scratch_init(struct amdgpu_device *);
+extern const char *lkpi_firmware_dir;
 
 static u32 direct_read(struct amdgpu_device *adev, u32 reg, u32 flags, u32 hwip, u32 inst)
 {
@@ -37,12 +39,13 @@ static int hwip(u32 id)
 	case 108: return NBIO_HWIP;
 	case 271: return DCE_HWIP;
 	case 150: return UMC_HWIP;
+	case 42: return SDMA0_HWIP;
 	default: return -1;
 	}
 }
 
 int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct gpud_device_info *info,
-	const struct gpud_ip *ips, size_t count, const u32 geometry[22])
+	const struct gpud_ip *ips, size_t count, const u32 geometry[22], u32 sdma_test)
 {
 	struct amdgpu_device *adev = NULL;
 	struct pci_dev pdev = {0};
@@ -52,7 +55,9 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	const struct amd_ip_funcs *f = block.version->funcs;
 	int r = -EINVAL;
 	bool sw = false, hw = false;
-	if (!platform || !info || !ips || !geometry || count > 64 || info->vendor != 0x1002 || info->device != 0x163f ||
+	bool sdma_early = false, sdma_sw = false, sdma_hw = false, wb = false;
+	struct amdgpu_ip_block *dma_block = NULL;
+	if (sdma_test > 1 || !platform || !info || !ips || !geometry || count > 64 || info->vendor != 0x1002 || info->device != 0x163f ||
 	    !info->mmio || ((uintptr_t)info->mmio & 3) || info->mmio_size != 0x80000 ||
 	    !info->vram || info->vram_size < (64 << 20) || !info->bios || !info->bios_size ||
 	    geometry[0] != 1 || geometry[16] != 1 || geometry[1] != 4 || geometry[2] != 0)
@@ -62,7 +67,7 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	for (size_t i = 0; i < count; i++) {
 		int ip = hwip(ips[i].hw_id);
 		if (ip < 0) continue;
-		unsigned expected = ip == GC_HWIP || ip == MMHUB_HWIP || ip == ATHUB_HWIP ? 3 :
+		unsigned expected = ip == GC_HWIP || ip == SDMA0_HWIP || ip == MMHUB_HWIP || ip == ATHUB_HWIP ? 3 :
 			ip == NBIO_HWIP ? 6 : ip == DCE_HWIP ? 5 : 2;
 		if (ips[i].instance >= HWIP_MAX_INSTANCE || ips[i].count == 0 || ips[i].count > 16 ||
 		    ips[i].count != expected || adev->reg_offset[ip][ips[i].instance]) goto out;
@@ -74,6 +79,7 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	    amdgpu_ip_version(adev, HDP_HWIP, 0) != IP_VERSION(5, 0, 4) ||
 	    amdgpu_ip_version(adev, NBIO_HWIP, 0) != IP_VERSION(7, 2, 0) ||
 	    amdgpu_ip_version(adev, UMC_HWIP, 0) != IP_VERSION(10, 0, 0)) goto out;
+	if (sdma_test && (amdgpu_ip_version(adev, SDMA0_HWIP, 0) != IP_VERSION(5, 2, 1) || !info->firmware_dir)) goto out;
 	/* Bound each required direct segment before an upstream register macro can
 	 * add its 32-bit offset. Unused SMN segments can legitimately be larger. */
 	if (adev->reg_offset[GC_HWIP][0][0] > 0x18000 ||
@@ -81,6 +87,7 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	    adev->reg_offset[HDP_HWIP][0][0] > 0x1f000 ||
 	    adev->reg_offset[NBIO_HWIP][0][2] > 0x1f000) goto out;
 	lkpi_platform = platform;
+	if (info->firmware_dir) lkpi_firmware_dir = info->firmware_dir;
 	bus.number = info->bus;
 	pdev.bus = &bus; pdev.devfn = info->devfn; pdev.platform = platform;
 	pdev.vendor = info->vendor; pdev.device = info->device;
@@ -96,6 +103,11 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 	adev->gfx.config.max_sh_per_se = geometry[16];
 	adev->gfx.config.max_cu_per_sh = 2 * (geometry[1] + geometry[2]);
 	adev->nbio.funcs = &nbio_v7_2_funcs; adev->hdp.funcs = &hdp_v5_0_funcs;
+	spin_lock_init(&adev->reg.pcie.lock);
+	spin_lock_init(&adev->wb.lock);
+	spin_lock_init(&adev->irq.lock);
+	adev->reg.pcie.port_rreg = amdgpu_device_pcie_port_rreg;
+	adev->reg.pcie.port_wreg = amdgpu_device_pcie_port_wreg;
 	block.adev = adev;
 	r = f->early_init(&block); if (r) goto out;
 	r = amdgpu_atombios_init(adev); if (r) goto out;
@@ -129,7 +141,40 @@ int gpud_vangogh_memory_test(const struct gpud_platform *platform, const struct 
 		if (!(RREG32(hub->vm_inv_eng0_ack + 17 * hub->eng_distance) & 1)) { r = -ETIMEDOUT; goto finish; }
 	}
 	dev_info(adev->dev, "GMC: host IOVA %#llx mapped; both hub invalidations completed\n", (unsigned long long)host->iova);
+	if (sdma_test) {
+		adev->sdma.num_instances = 1;
+		adev->firmware.load_type = AMDGPU_FW_LOAD_DIRECT;
+		adev->debug_disable_gpu_ring_reset = true;
+		adev->nbio.hdp_flush_reg = &nbio_v7_2_hdp_flush_reg;
+		amdgpu_device_ip_block_add(adev, &sdma_v5_2_ip_block);
+		dma_block = amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_SDMA);
+		r = dma_block->version->funcs->early_init(dma_block); if (r) goto finish;
+		sdma_early = true;
+		r = amdgpu_wb_init(adev); if (r) goto finish;
+		wb = true;
+		r = dma_block->version->funcs->sw_init(dma_block); if (r) goto finish;
+		sdma_sw = true;
+		/* The first acceptance uses upstream's register WPTR path, without
+		 * granting or advertising a doorbell aperture to clients. */
+		adev->sdma.instance[0].ring.use_doorbell = false;
+		sdma_hw = true;
+		r = dma_block->version->funcs->hw_init(dma_block); if (r) goto finish;
+		dev_info(adev->dev, "SDMA: GPU ring write to host memory passed\n");
+	}
 finish:
+	if (sdma_hw) {
+		dma_block->version->funcs->hw_fini(dma_block);
+		/* Linux's wait_for_idle helper reads four engines unconditionally.
+		 * Van Gogh has one: use the instance-aware is_idle method instead. */
+		u64 deadline = lkpi_ktime_ns() + 100000000;
+		while (!dma_block->version->funcs->is_idle(dma_block)) {
+			if (lkpi_ktime_ns() >= deadline) abort();
+			udelay(10);
+		}
+	}
+	if (sdma_sw) dma_block->version->funcs->sw_fini(dma_block);
+	else if (sdma_early) amdgpu_sdma_destroy_inst_ctx(adev, true);
+	if (wb) amdgpu_wb_fini(adev);
 	if (hw) {
 		f->hw_fini(&block);
 		for (unsigned h = 0; h < AMDGPU_MAX_VMHUBS; h++)

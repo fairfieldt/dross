@@ -29,6 +29,8 @@
 #include "amdgpu_gfxhub.h"
 #include "amdgpu_mmhub.h"
 #include "amdgpu_vmhub.h"
+#include "amdgpu_mqd.h"
+#include "v10_structs.h"
 
 /* ---- module parameters (amdgpu_drv.c), at their defaults ---- */
 extern int amdgpu_pcie_gen2;
@@ -42,6 +44,7 @@ extern int amdgpu_vm_block_size;
 extern int amdgpu_gart_size;
 extern int amdgpu_gtt_size;
 extern int amdgpu_agp;
+extern uint amdgpu_sdma_phase_quantum;
 extern uint amdgpu_cg_mask;
 extern uint amdgpu_pg_mask;
 extern int amdgpu_disable_cu_count;
@@ -440,6 +443,8 @@ void amdgpu_sdma_set_vm_pte_scheds(struct amdgpu_device *adev, const struct amdg
 
 /* ---- SDMA (amdgpu_sdma.h, trimmed) ---- */
 struct amdgpu_sdma_instance {
+	struct mutex engine_reset_mutex;
+	const struct amdgpu_sdma_funcs *funcs;
 	const struct firmware *fw;
 	uint32_t fw_version;
 	uint32_t feature_version;
@@ -454,7 +459,31 @@ struct amdgpu_sdma {
 	int num_instances;
 	uint32_t srbm_soft_reset;
 	bool has_page_queue;
+	u32 supported_reset;
+	u32 *ip_dump;
 };
+struct amdgpu_sdma_funcs {
+	int (*stop_kernel_queue)(struct amdgpu_ring *);
+	int (*start_kernel_queue)(struct amdgpu_ring *);
+	int (*soft_reset_kernel_queue)(struct amdgpu_device *, u32);
+};
+struct amdgpu_hwip_reg_entry { u32 hwip, inst, seg, reg_offset; const char *reg_name; };
+struct amdgpu_sdma_instance *amdgpu_sdma_get_instance_from_ring(struct amdgpu_ring *);
+int amdgpu_sdma_get_index_from_ring(struct amdgpu_ring *, u32 *);
+u64 amdgpu_sdma_get_csa_mc_addr(struct amdgpu_ring *, unsigned);
+int amdgpu_sdma_init_microcode(struct amdgpu_device *, u32, bool);
+void amdgpu_sdma_destroy_inst_ctx(struct amdgpu_device *, bool);
+int amdgpu_sdma_sysfs_reset_mask_init(struct amdgpu_device *);
+void amdgpu_sdma_sysfs_reset_mask_fini(struct amdgpu_device *);
+int amdgpu_sdma_reset_engine(struct amdgpu_device *, u32, bool);
+void amdgpu_amdkfd_suspend(struct amdgpu_device *, bool);
+int amdgpu_amdkfd_resume(struct amdgpu_device *, bool);
+void amdgpu_gfx_off_ctrl(struct amdgpu_device *, bool);
+void amdgpu_hdp_flush(struct amdgpu_device *, struct amdgpu_ring *);
+u32 gpud_rreg_no_kiq(struct amdgpu_device *, u32);
+#define RREG32_KIQ(reg) gpud_rreg_no_kiq(adev, reg)
+#define AMDGPU_FENCE_MES_QUEUE_FLAG 0x1000000u
+#define AMDGPU_COPY_FLAGS_TMZ (1 << 0)
 struct amdgpu_buffer_funcs {
 	uint32_t copy_max_bytes;
 	unsigned copy_num_dw;
@@ -668,6 +697,9 @@ struct amdgpu_device {
 	void __iomem *rmmio;
 	struct { u32 reg_offset; resource_size_t bus_addr; struct amdgpu_bo *bo; } rmmio_remap;
 	struct amdgpu_doorbell doorbell;
+	struct amdgpu_doorbell_index doorbell_index;
+	struct amdgpu_mqd mqds[AMDGPU_HW_IP_NUM];
+	bool debug_disable_gpu_ring_reset;
 	struct amdgpu_nbio nbio;
 	struct amdgpu_gfxhub gfxhub;
 	struct amdgpu_mmhub mmhub;

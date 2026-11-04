@@ -637,6 +637,8 @@ int amdgpu_ucode_request(struct amdgpu_device *adev, const struct firmware **fw,
 	r = request_firmware(fw, fname, adev->dev);
 	if (r)
 		return -ENODEV;
+	if ((*fw)->size < sizeof(struct common_firmware_header))
+		return -EINVAL;
 	hdr = (const struct common_firmware_header *)(*fw)->data;
 	if ((*fw)->size != le32_to_cpu(hdr->size_bytes)) {
 		dev_err(adev->dev, "\"%s\" failed to validate\n", fname);

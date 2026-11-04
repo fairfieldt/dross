@@ -39,6 +39,7 @@ struct drm_device {
 #define DRM_DEV_INFO(dev, fmt, ...) lkpi_log(LKPI_INFO, fmt, ##__VA_ARGS__)
 #define DRM_DEV_DEBUG(dev, fmt, ...) lkpi_log(LKPI_DEBUG, fmt, ##__VA_ARGS__)
 #define DRM_DEV_DEBUG_DRIVER DRM_DEV_DEBUG
+#define drm_printf(p, fmt, ...) lkpi_log(LKPI_INFO, fmt, ##__VA_ARGS__)
 
 static inline bool drm_need_swiotlb(int dma_bits) { (void)dma_bits; return false; }
 static inline bool drm_dev_enter(struct drm_device *d, int *idx) { (void)d; *idx = 0; return true; }

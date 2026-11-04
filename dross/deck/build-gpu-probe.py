@@ -15,6 +15,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--display', action='store_true', help='test scanout flips and restoration')
     mode.add_argument('--memory', action='store_true', help='test GMC initialization and invalidation')
+    mode.add_argument('--sdma-firmware', type=Path, help='test the SDMA ring with this vangogh_sdma.bin')
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     driver = ROOT.parent / 'driver'
@@ -33,8 +34,15 @@ def main():
         entry.size = len(discovery)
         entry.mode = 0o444
         archive.addfile(entry, io.BytesIO(discovery))
+        if args.sdma_firmware:
+            firmware = args.sdma_firmware.read_bytes()
+            entry = tarfile.TarInfo('lib/firmware/amdgpu/vangogh_sdma.bin')
+            entry.size = len(firmware)
+            entry.mode = 0o444
+            archive.addfile(entry, io.BytesIO(firmware))
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd']}
-    command = ('deck-memory-test --discovery /discovery.bin' if args.memory else
+    command = ('deck-sdma-test --discovery /discovery.bin' if args.sdma_firmware else
+               'deck-memory-test --discovery /discovery.bin' if args.memory else
                'deck-display-test --discovery /discovery.bin' if args.display
                else 'probe --read-only --discovery /discovery.bin')
     files.update({'dross.elf': (binaries / 'dross').read_bytes(),

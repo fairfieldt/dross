@@ -36,6 +36,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check the Van Gogh SDMA ring with direct firmware loading.
+    DeckSdmaTest {
+        address: String,
+        #[arg(long)]
+        discovery: PathBuf,
+        #[arg(long, default_value = "/lib/firmware")]
+        firmware_dir: String,
+    },
     /// Check Van Gogh GMC initialization, table readback and invalidation.
     DeckMemoryTest {
         address: String,
@@ -99,13 +107,24 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::DeckSdmaTest { address, discovery, firmware_dir } => {
+            #[cfg(target_os = "linux")]
+            {
+                anyhow::ensure!(gpud_platform::on_dross(), "SDMA acceptance requires dross");
+                let bytes = std::fs::read(discovery)?;
+                let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
+                hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes, Some(&firmware_dir))
+            }
+            #[cfg(not(target_os = "linux"))]
+            { let _ = (address, discovery, firmware_dir); anyhow::bail!("SDMA acceptance requires dross"); }
+        }
         Command::DeckMemoryTest { address, discovery } => {
             #[cfg(target_os = "linux")]
             {
                 anyhow::ensure!(gpud_platform::on_dross(), "GMC acceptance requires dross");
                 let bytes = std::fs::read(discovery)?;
                 let (dma, dev) = gpud_platform::open(address.parse()?, 1 << 20..1 << 40)?;
-                hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes)
+                hw::vangogh_memory_test(std::sync::Arc::from(dev), std::sync::Arc::from(dma), &bytes, None)
             }
             #[cfg(not(target_os = "linux"))]
             { let _ = (address, discovery); anyhow::bail!("GMC acceptance requires dross"); }

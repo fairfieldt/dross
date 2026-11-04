@@ -180,3 +180,19 @@ GFXHUB/MMHUB/ATHUB dependencies and headers, from Linux 7.3-rc7 commit
 | `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_5_0_0_offset.h` | cfb1f3e0d207e354bb232ff75ecaaaf7002c2ccc2e18520abb6dbfa18373e9ef |
 | `drivers/gpu/drm/amd/include/ivsrcid/vmc/irqsrcs_vmc_1_0.h` | dfd9bd398a623299a2af4b68e6dc53cc99e23b4f764c92592668e7fa47f2f8ea |
 | `drivers/gpu/drm/amd/include/soc15_hw_ip.h` | c5600b5f4d64c76eae11c2bc28b8c40a316d0b6831a7adfc26ff22a508838813 |
+
+
+Additional unchanged SDMA 5.2 source, packet/MQD and interrupt-source headers
+from Linux 7.3-rc7 commit 24a19b953e2a.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/navi10_sdma_pkt_open.h` | ff093a7c887625f20b21c2e64ee1f464d942c6da36e145cf69e1e9f530d3e01d |
+| `drivers/gpu/drm/amd/amdgpu/sdma_common.h` | 1e9d9423508df288bb3804fb42bc060605445dd14d31a5ea9ac5df7e6ce7c80b |
+| `drivers/gpu/drm/amd/amdgpu/sdma_v5_2.c` | 4c66e5001f85a619ecebe0f2d4b631a15065e563c390366bb9158b28e1e70b06 |
+| `drivers/gpu/drm/amd/amdgpu/sdma_v5_2.h` | cb0cad48195fb83127b1d45f0a0d54b119ea7e8a12684993851c418ee7ee12b6 |
+| `drivers/gpu/drm/amd/include/ivsrcid/sdma0/irqsrcs_sdma0_5_0.h` | 5f2729a1f2a65e9d58f7f206c084b1db09d4cd7620f5553429d212a118a446a3 |
+| `drivers/gpu/drm/amd/include/ivsrcid/sdma1/irqsrcs_sdma1_5_0.h` | 21e5d44b4482728132b78f32af799abdb4b898580a19d95b79ae40b9b6957ea9 |
+| `drivers/gpu/drm/amd/include/ivsrcid/sdma2/irqsrcs_sdma2_5_0.h` | e7a3c79a1ff8cb2ef031d5d63620fe8a28cac2cf8640430f4c4192609d23a34e |
+| `drivers/gpu/drm/amd/include/ivsrcid/sdma3/irqsrcs_sdma3_5_0.h` | de2a4d847d63361bfccb49c074da89c57edd4c8860af8a92fb73b5d44b0e5c08 |
+| `drivers/gpu/drm/amd/include/v10_structs.h` | 907f1822aae243e49cf1565c46262e0b6064bed678553d497250382759a90059 |
