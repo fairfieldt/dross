@@ -587,6 +587,53 @@ fn lines_can_be_counted_and_limited() {
 }
 
 #[test]
+fn emoji_and_symbols_come_from_whichever_face_has_them() {
+    let mut system = faces();
+    let emoji = system.register(load("fonts/NotoEmoji-Regular.ttf"))[0];
+    let style = Style::default();
+    for text in ["😀", "✅", "❌", "🚀", "⚠\u{fe0f}", "❤\u{fe0f}", "👍🏽", "👨\u{200d}👩\u{200d}👧", "🇺🇸", "1\u{fe0f}\u{20e3}"] {
+        let runs = system.layout(text, &style, None).runs();
+        assert!(runs.iter().all(|r| r.missing == 0 && r.font == emoji), "{text} {runs:?}");
+        assert_eq!(runs.iter().map(|r| r.glyphs).sum::<usize>().min(1), 1);
+    }
+    // A sequence that makes one picture draws one glyph, not one for each person.
+    assert_eq!(system.layout("👨\u{200d}👩\u{200d}👧", &style, None).runs()[0].glyphs, 1);
+    // Text keeps its own face, around an emoji and in digits and marks that emoji fonts also have.
+    let sans = system.layout("a", &style, None).runs()[0].font;
+    let runs = system.layout("1#* 😀 a", &style, None).runs();
+    assert_eq!(runs.first().unwrap().font, sans);
+    assert_eq!(runs.last().unwrap().font, sans);
+    assert!(runs.iter().any(|r| r.font == emoji));
+    assert!(runs.iter().all(|r| r.missing == 0));
+    // Fixed-width text and styled text get them too, and they make it to pixels.
+    let mono = Style { family: oscar_text::Family::Mono, ..Style::default() };
+    assert!(system.layout("x 😀", &mono, None).runs().iter().all(|r| r.missing == 0));
+    let spans = [Span { range: 0..4, bold: true, ..Span::default() }];
+    let rich = system.layout_rich("😀 a", &style, &spans, None);
+    assert!(rich.runs().iter().all(|r| r.missing == 0));
+    let mut drawn = 0;
+    system.paint_rich(&rich, 0, 0, None, |mark| {
+        if let Mark::Glyph { mask, .. } = mark {
+            drawn += mask.coverage.iter().filter(|c| **c > 128).count();
+        }
+    });
+    assert!(drawn > 20);
+    // What Noto Sans lacks and the fixed-width face has.
+    for text in ["→", "←", "≈", "≤", "─", "├", "▸"] {
+        let runs = system.layout(text, &style, None).runs();
+        assert!(runs.iter().all(|r| r.missing == 0), "{text}");
+        assert_ne!(runs[0].font, sans);
+    }
+}
+
+#[test]
+fn with_no_emoji_face_an_emoji_is_a_box_with_the_right_layout() {
+    let mut system = latin();
+    let runs = system.layout("a😀", &Style::default(), None).runs();
+    assert_eq!(runs.iter().map(|r| r.missing).sum::<usize>(), 1);
+}
+
+#[test]
 fn text_set_in_blocks_has_no_tab_to_miss_a_glyph() {
     let mut system = faces();
     assert_eq!(clean::block("a\tb\u{7}"), "a    b\u{fffd}");
