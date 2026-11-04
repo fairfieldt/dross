@@ -133,6 +133,7 @@ extern "C" fn syscall_dispatch(f: &mut Frame) {
     crate::linux::unix::user_return(f);
     crate::ipc::reap_deferred();
     crate::linux::reap_socket_cycles();
+    crate::mem::reap_stack_tables();
     crate::heap::reap_deferred();
     let me = sched::current();
     if me.killed() {
@@ -385,6 +386,16 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let c = get_obj!(p.handles.lock(), a[0] as u32, Process, rights::WAIT)?;
             let code = c.exit.wait(sched::deadline_from_ns(a[1]), |c| *c).map_err(wait_err)?;
             Ok(code as u64)
+        }
+        sys::SYSTEM_MEMORY_INFO => {
+            let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::READ)?;
+            resource.check(Kind::System, 0, 1)?;
+            let (committed, used, pending) = crate::heap::stats();
+            let counters = [crate::mem::free_bytes(), committed, used, crate::mem::stack_table_bytes(), (pending || crate::mem::stack_reclaim_pending()) as u64];
+            let mut bytes = [0u8; 40];
+            for (dst, value) in bytes.chunks_exact_mut(8).zip(counters) { dst.copy_from_slice(&value.to_le_bytes()); }
+            copy_out(&p, a[1], &bytes)?;
+            Ok(0)
         }
         sys::CHANNEL_COLLECT => {
             let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::WRITE)?;

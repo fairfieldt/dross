@@ -728,6 +728,7 @@ fn main(boot: Handle) -> i32 {
         }
         if let (Some(r), false, (true, true, true, true)) = (report, reported, x.seen) {
             let _ = sys::channel_write(r, b"keyboard and mouse ok", &[]);
+            let _ = sys::close(r);
             reported = true;
         }
         if let Some(ch) = block {

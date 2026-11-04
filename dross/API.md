@@ -61,6 +61,21 @@ Sending its handle does not remove existing writable mappings. A service requiri
 a stable snapshot must enforce its ownership or take a copy. A completed wait or
 a timeout alone is not evidence that a device has stopped accessing a buffer.
 
+`SYSTEM_MEMORY_INFO` (53) requires READ on a System resource. Its output is five
+little-endian `u64` values: free physical bytes, committed kernel-heap bytes,
+occupied kernel-heap bytes, live kernel-stack page-table bytes, and a
+heap-or-stack-table reclamation-pending flag (0 or 1). The runtime exposes named fields
+through `sys::system_memory_info`. Ordinary application accounts do not grant
+this authority. Reading the counters allocates nothing and does not force
+collection; the usual syscall-return deferred cleanup still runs.
+The fields are sequential observations, not a globally atomic snapshot; collect
+repeated readings after workload cleanup before comparing them. Heap occupancy
+includes allocator padding and is not application payload size. Stack-table bytes
+identify frames allocated for stack mappings, excluding common boot-created
+kernel roots. Empty descendants are reclaimed after global translation
+invalidation; the shared roots persist. The SDK's `reclaim_pending` field covers
+both heap and stack-table cleanup. Table bytes do not measure stack backing.
+
 See [Memory ownership and allocation](MEMORY.md) for accounting and reclamation
 details, including ancestor budgets, overhead admission charges and the absence
 of demand paging.

@@ -187,6 +187,23 @@ pub fn spawn(name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>) -> 
     spawn_in(name, image, cpu, bootstrap, None)
 }
 pub fn spawn_in(name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>, account: Option<Arc<crate::account::Account>>) -> Result<Arc<Process>, Error> {
+    let (p, entry, arg) = prepare(name, image, bootstrap, account)?;
+    // As if called: the return address slot keeps rsp 8 mod 16 at entry.
+    sched::spawn_user(p.clone(), cpu, entry, STACK_TOP - 8, arg)?;
+    Ok(p)
+}
+
+#[cfg(feature = "audit-test")]
+static FAIL_STEP: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(-1);
+fn prepare_step(step: isize) -> Result<(), Error> {
+    #[cfg(feature = "audit-test")]
+    if FAIL_STEP.load(Ordering::Relaxed) == step { return Err(Error::NoMemory); }
+    let _ = step;
+    Ok(())
+}
+
+/// Preparation owns all resources locally until the first thread is published.
+fn prepare(name: &str, image: &Memory, bootstrap: Option<Entry>, account: Option<Arc<crate::account::Account>>) -> Result<(Arc<Process>, u64, u64), Error> {
     let mut hdr = [0u8; 64];
     image.read(0, &mut hdr).map_err(|_| Error::BadElf)?;
     if &hdr[..4] != b"\x7fELF" || hdr[4] != 2 || hdr[5] != 1 || u16_at(&hdr, 16) != 2 || u16_at(&hdr, 18) != 0x3e {
@@ -198,6 +215,7 @@ pub fn spawn_in(name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>, 
         return Err(Error::BadElf);
     }
     let p = match account { Some(account) => Process::new_in(name, account)?, None => Process::new(name)? };
+    prepare_step(0)?;
     for i in 0..phnum {
         let mut ph = [0u8; 56];
         let phaddr = phoff.checked_add(i * phentsize).ok_or(Error::BadElf)?;
@@ -222,14 +240,46 @@ pub fn spawn_in(name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>, 
             f |= vm::EXECUTE;
         }
         p.aspace.map(Arc::new(seg), 0, end - start, start, f)?;
+        prepare_step(1)?;
     }
     let stack = Memory::anonymous_in(STACK_SIZE, false, false, p.account.clone())?;
     p.aspace.map(Arc::new(stack), 0, STACK_SIZE, STACK_TOP - STACK_SIZE, vm::READ | vm::WRITE)?;
+    prepare_step(2)?;
     let arg = match bootstrap {
         Some(e) => p.handles.lock().insert(e)? as u64,
         None => 0,
     };
-    // As if called: the return address slot keeps rsp 8 mod 16 at entry.
-    sched::spawn_user(p.clone(), cpu, entry, STACK_TOP - 8, arg)?;
-    Ok(p)
+    prepare_step(3)?;
+    Ok((p, entry, arg))
+}
+
+#[cfg(feature = "audit-test")]
+pub fn audit_prepare() {
+    let image = Memory::anonymous(4096, false, false).unwrap();
+    let mut elf = [0u8; 128];
+    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&0x3eu16.to_le_bytes());
+    elf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+    elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+    elf[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
+    elf[96..104].copy_from_slice(&128u64.to_le_bytes());
+    elf[104..112].copy_from_slice(&4096u64.to_le_bytes());
+    image.write(0, &elf).unwrap();
+    let account = crate::account::Account::new(8 << 20);
+    for step in 0..4 {
+        FAIL_STEP.store(step, Ordering::Relaxed);
+        assert!(matches!(prepare("partial-launch", &image, None, Some(account.clone())), Err(Error::NoMemory)));
+        FAIL_STEP.store(-1, Ordering::Relaxed);
+        assert_eq!(account.stats()[0], 0);
+        let (p, entry, arg) = prepare("launch-retry", &image, None, Some(account.clone())).unwrap();
+        assert_eq!((entry, arg), (0x400000, 0));
+        drop(p);
+        assert_eq!(account.stats()[0], 0);
+    }
+    crate::println!("recovery: all 4 partial ELF preparation failures reclaim account and retry");
 }

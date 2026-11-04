@@ -107,13 +107,28 @@ const AUTO_BASE: u64 = 0x0000_1000_0000_0000;
 pub fn audit_test() {
     use x86_64::structures::paging::{Translate, mapper::TranslateResult};
     let present = |space: &AddressSpace, addr| space.mapper().translate_addr(VirtAddr::new(addr)).is_some();
-    let s = AddressSpace::new().unwrap();
-    let m = Arc::new(Memory::anonymous(2 * PAGE, false, false).unwrap());
-    TABLES_BEFORE_FAILURE.store(3, Ordering::Relaxed);
-    assert!(matches!(s.map(m, 0, 2 * PAGE, 0x3ff000, vm::READ), Err(Error::NoMemory)));
-    assert!(!present(&s, 0x3ff000) && !present(&s, 0x400000));
-    assert!(s.lookup(0x3ff000).is_none());
-    TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
+    // The range crosses a PT boundary: fail each of its four table allocations,
+    // including the allocation after the first page has already been installed.
+    for fail_after in 0..4 {
+        let account = crate::account::Account::new(64 * PAGE);
+        let s = AddressSpace::new_in(account.clone()).unwrap();
+        let m = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        let before = account.stats()[0];
+        TABLES_BEFORE_FAILURE.store(fail_after, Ordering::Relaxed);
+        let failed = s.map(m.clone(), 0, 2 * PAGE, 0x3ff000, vm::READ);
+        TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
+        assert!(matches!(failed, Err(Error::NoMemory)));
+        assert!(!present(&s, 0x3ff000) && !present(&s, 0x400000));
+        assert!(s.lookup(0x3ff000).is_none() && s.lookup(0x400000).is_none());
+        assert_eq!(account.stats()[0], before);
+        s.map(m.clone(), 0, 2 * PAGE, 0x3ff000, vm::READ).unwrap();
+        assert!(present(&s, 0x3ff000) && present(&s, 0x400000));
+        s.unmap(0x3ff000, 2 * PAGE).unwrap();
+        assert_eq!(account.stats()[0], before);
+        drop(m); drop(s);
+        assert_eq!(account.stats()[0], 0);
+    }
+    crate::println!("recovery: all 4 page-table allocation failures roll back and retry");
 
     let s = AddressSpace::new().unwrap();
     let m = Arc::new(Memory::anonymous(PAGE, false, false).unwrap());

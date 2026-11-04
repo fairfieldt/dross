@@ -56,7 +56,7 @@ PY
 set +e
 injector=$!
 set -o pipefail
-timeout "$TIMEOUT" qemu-system-x86_64 \
+python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 \
     -machine q35,i8042=off -accel tcg,thread=multi \
     -cpu IvyBridge,+x2apic \
     -smp "$SMP",sockets=1,threads=$threads -m "$MEM" \

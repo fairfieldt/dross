@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Build and run an isolated native-window Doom test image. Never alters normal ESP."""
-import os,shutil,socket,subprocess,tarfile,time
+import os,shutil,socket,subprocess,tarfile,time,sys
 from pathlib import Path
 here=Path(__file__).resolve().parent
 workspace=here.parent
 dross=workspace.parent
+sys.path.insert(0,str(dross/'stability'))
+from watch import capture
 out=workspace/'target/doom-qemu'
 profile='release'
 def run(args,**kwargs):subprocess.run([str(a) for a in args],check=True,**kwargs)
@@ -41,6 +43,7 @@ with (out/'qemu.log').open('w') as log:
     captured=False
     while process.poll() is None:
         if time.monotonic()>deadline:
+            capture(monitor,out/'hang.json')
             process.kill();process.wait();raise SystemExit(f'QEMU timed out; see {out}/qemu.log')
         if not captured and 'windowcheck: capture' in (out/'qemu.log').read_text(errors='replace'):
             with socket.socket(socket.AF_UNIX) as connection:

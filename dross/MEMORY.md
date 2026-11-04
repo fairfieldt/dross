@@ -36,7 +36,18 @@ therefore preserve identity and status without preserving the program's RAM.
 
 Small status objects and the address-space root page remain until the last
 reference to the process goes away. The kernel's shared stack page-table branches
-also remain allocated; stack virtual addresses are not reused.
+have permanent shared roots. Empty descendant branches are unlinked under the
+mapper lock, then freed only after every online CPU acknowledges translation
+invalidation. This runs at lock-free cleanup points, not inside stack destruction.
+Stack virtual addresses are not reused and occupy a bounded 8 TiB window.
+
+Supervisors with READ on a System resource can call `SYSTEM_MEMORY_INFO` (53)
+through `sys::system_memory_info`. It samples global physical free bytes,
+kernel-heap committed/occupied bytes, live stack-table bytes and pending heap or
+stack-table reclamation. These sequential counters complement account charges;
+they are not an atomic snapshot or a complete per-process memory attribution. The bounded
+churn test compares repeated settled readings after every account has drained.
+See [the stability plan](STABILITY.md) for the workload and exact comparison gates.
 
 User stacks have a separate lifetime. The low-level `THREAD_CREATE` API receives
 a caller-supplied stack address and does not own its mapping. The native runtime's
@@ -122,6 +133,12 @@ necessarily free RAM if an active user still holds the backing.
 Writable mounts read bounded ranges through their service rather than retaining
 whole-file snapshots for ordinary reads. Mappings and executable loading still
 use explicit snapshots.
+
+The in-kernel RAM filesystem limits logical contents to 8 MiB per file and
+24 MiB total. Stream writes grow vector capacity geometrically, bounded by the
+per-file limit, rather than copying the whole file on every small append. The
+logical quota excludes spare vector capacity. Destroying a node releases both
+its logical-byte charge and its backing allocation.
 
 Futex registry entries exist only while wait/wake callers retain them. Their
 identity follows the backing physical page and offset, including across mapping

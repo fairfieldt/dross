@@ -1,5 +1,8 @@
 # dross
 
+See [Stability plan and validation](STABILITY.md) for the test matrix, failure and
+retry checks, evidence format, and remaining milestones.
+
 See [Native program interfaces](API.md) for handles, memory objects, messages,
 object-wait subscriptions and deadlines, and [Memory ownership and allocation](MEMORY.md)
 for reclamation and allocation budgets.
@@ -208,6 +211,8 @@ kernel's `display-width` and so on); a `native usbd` line replaces the usbd init
 CODE ARGS`, `native-check PROG CODE ARGS`, `sleep MS` and `reboot`.
 `native-check` starts a native program, waits for its exit code and supplies only
 the capabilities named on that line; it does not add a PCI connection.
+`check-timeout MS` sets the deadline for subsequent `check` and `native-check`
+commands (default ten minutes, maximum 25 hours). A timed-out check fails the boot.
 
 ### Oscar's desktop
 

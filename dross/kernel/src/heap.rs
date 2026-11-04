@@ -69,6 +69,16 @@ pub fn init() {
     crate::println!("heap: {} MiB initial reserve", INITIAL_BYTES >> 20);
 }
 pub fn has_retired() -> bool { RETIRED.load(Ordering::Acquire) }
+/// Committed bytes, occupied allocator bytes, and whether reclamation is pending.
+/// Sampling allocates nothing and never holds the frame allocator lock.
+pub fn stats() -> (u64, u64, bool) {
+    let segments = HEAP.0.lock();
+    let committed = segments.iter().map(|s| s.bytes as u64).sum();
+    let used = segments.iter().filter(|s| s.bytes != 0).map(|s| s.heap.used() as u64).sum();
+    let pending = RETIRED.load(Ordering::Acquire) || COLLECTING.load(Ordering::Acquire)
+        || DIRTY_TABLES.load(Ordering::Acquire);
+    (committed, used, pending)
+}
 /// Must be called without another kernel lock: shootdown may wait for CPUs
 /// that are finishing unrelated kernel operations. No allocator lock spans it.
 pub fn reap_deferred() {

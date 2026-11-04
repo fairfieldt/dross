@@ -2,7 +2,26 @@
 use dross_rt::{Handle, sys};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+fn reclaimed(expected: u64) {
+    let charged = || sys::account_info(Handle(0)).unwrap()[0];
+    let first = charged();
+    let mut current = first;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // A collector on another CPU can hold an endpoint snapshot after the failed
+    // call drops its unpublished pair. Require exact eventual reclamation rather
+    // than assuming the other CPU has already dropped its temporary Arc.
+    // Hardware evidence: results/stability/indite-recovery-20261103/.
+    while current != expected && Instant::now() < deadline {
+        sys::yield_now();
+        current = charged();
+    }
+    assert_eq!(current, expected, "socket rollback did not settle; first charge {first}");
+    if first != expected {
+        println!("socket rollback: deferred charge {first} settled to {expected}");
+    }
+}
 
 fn pair(ty: i32) -> (OwnedFd, OwnedFd) {
     let mut fds = [-1; 2];
@@ -67,7 +86,7 @@ pub fn check() {
     // Failure to copy out either descriptor must publish neither endpoint and
     // must roll back the pair's account reservation.
     let baseline = sys::account_info(Handle(0)).unwrap()[0];
-    for _ in 0..4 {
+    for _ in 0..128 {
         assert_eq!(
             unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, std::ptr::null_mut()) },
             -1
@@ -81,8 +100,8 @@ pub fn check() {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EFAULT)
         );
+        reclaimed(baseline);
     }
-    assert_eq!(sys::account_info(Handle(0)).unwrap()[0], baseline);
     failed_receive_group();
     cycle(); // Warm descriptor tables/allocator before comparing backing charges.
     let before = sys::account_info(Handle(0)).unwrap()[0];

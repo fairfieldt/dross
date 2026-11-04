@@ -150,13 +150,29 @@ fn main(boot: Handle) -> i32 {
             ok &= code == Ok(0);
         }
     }
+    // Complete the automatic QEMU input fixture before configured checks.
+    // Otherwise its queued report can change global memory during a soak.
+    if let Some(r) = usb_report {
+        let mut buf = [0u8; 64];
+        let got = sys::channel_read(r, &mut buf, &mut [], sys::after_ms(120_000));
+        println!("usbd: {:?}", got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
+        ok &= matches!(got, Ok((n, 0)) if &buf[..n] == b"keyboard and mouse ok");
+        sys::close(r).unwrap();
+    }
     // Then init.conf's `check`, `sleep MS`, `wait CHANNEL [MS]` (one message from the program holding the
     // channel's other end, e.g. netd's `ready`), the remaining `start` lines and `reboot` in order (`reboot` ends
     // the run when everything else is done: QEMU exits, hardware resets).
     let mut reboot = false;
+    let mut check_timeout_ms = 600_000;
     let mut li = 0;
     for (i, words) in all.iter().enumerate() {
         match words[0] {
+            "check-timeout" => {
+                match words.get(1).and_then(|v| v.parse::<u64>().ok()).filter(|&v| v > 0 && v <= 90_000_000) {
+                    Some(ms) if words.len() == 2 => check_timeout_ms = ms,
+                    _ => { println!("init.conf: invalid check-timeout"); ok = false; }
+                }
+            }
             "wait" => {
                 let ms = words.get(2).and_then(|v| v.parse().ok()).unwrap_or(30_000);
                 let Some(end) = words.get(1).and_then(|c| channels.iter_mut().find(|(n, _)| n == c)).and_then(|(_, e)| e.pop()) else {
@@ -195,7 +211,7 @@ fn main(boot: Handle) -> i32 {
                 };
                 match process {
                     Some(p) => {
-                        let code = sys::process_wait(p, sys::after_ms(600_000));
+                        let code = sys::process_wait(p, sys::after_ms(check_timeout_ms));
                         println!("{} exited with {code:?}", args.argv.join(" "));
                         ok &= code.ok() == want;
                         let _ = sys::close(p);
@@ -205,13 +221,6 @@ fn main(boot: Handle) -> i32 {
             }
             _ => println!("init.conf: unknown line {:?}", words.join(" ")),
         }
-    }
-    if let Some(r) = usb_report {
-        let mut buf = [0u8; 64];
-        let mut hs = [Handle(0); 1];
-        let got = sys::channel_read(r, &mut buf, &mut hs, sys::after_ms(120_000));
-        println!("usbd: {:?}", got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
-        ok &= got.is_ok();
     }
     if !test {
         println!("{}", if ok { "all checks passed" } else { "checks FAILED" });

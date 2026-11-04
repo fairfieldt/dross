@@ -69,6 +69,23 @@ pub fn cpu_count() -> u32 {
 /// Supervisor collection of unreachable native queued-capability cycles.
 pub fn channel_collect(system: Handle) -> Result<u64> { syscall(n::CHANNEL_COLLECT, [system.0 as u64, 0, 0, 0, 0, 0]) }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemMemoryInfo {
+    pub physical_free: u64,
+    pub heap_committed: u64,
+    pub heap_used: u64,
+    pub stack_tables: u64,
+    /// Deferred heap or stack-table reclamation is still pending.
+    pub reclaim_pending: bool,
+}
+/// Supervisor-only global counters. Fields are sequential samples, not an atomic snapshot.
+pub fn system_memory_info(system: Handle) -> Result<SystemMemoryInfo> {
+    let mut values = [0u64; 5];
+    syscall(n::SYSTEM_MEMORY_INFO, [system.0 as u64, values.as_mut_ptr() as u64, 0, 0, 0, 0])?;
+    Ok(SystemMemoryInfo { physical_free: values[0], heap_committed: values[1], heap_used: values[2],
+        stack_tables: values[3], reclaim_pending: values[4] != 0 })
+}
+
 pub fn close(h: Handle) -> Result<()> {
     syscall(n::HANDLE_CLOSE, [h.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())
 }

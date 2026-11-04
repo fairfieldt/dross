@@ -1,0 +1,177 @@
+"""Failure reporting is part of the validation contract."""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import socket
+import threading
+import json
+from unittest.mock import patch
+import unittest
+from hardware import guest_failed
+
+spec = importlib.util.spec_from_file_location('runner', Path(__file__).with_name('run.py'))
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_diagnostic_failure_still_terminates_guest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'target').mkdir(); (root/'target/monitor.sock').touch()
+            with patch.object(runner,'capture',side_effect=OSError('diagnostic disk full')):
+                result = runner.execute([sys.executable,'-c','import time; time.sleep(60)'],
+                                        root,os.environ.copy(),root/'log',.1)
+            self.assertEqual(result['status'],'timeout')
+            self.assertIn('diagnostic disk full',(root/'log').read_text())
+            result = subprocess.run([sys.executable,str(Path(__file__).with_name('watch.py')),
+                '--seconds','.1','--monitor',str(root/'missing.sock'),'--out',str(root/'absent/hang.json'),
+                '--',sys.executable,'-c','import time; time.sleep(60)'],capture_output=True,text=True,timeout=5)
+            self.assertEqual(result.returncode,124)
+            self.assertIn('diagnostic capture failed',result.stderr)
+
+    def test_expected_unwind_is_not_a_hardware_failure(self):
+        self.assertFalse(guest_failed("posixtest: thread 'main' (360) panicked at src/main.rs:280:46:\n"
+                                     'posixtest: expected panic\nposixtest: ok   unwinding\n'
+                                     'posixtest: 28 passed, 0 failed\n'))
+        for failure in ['selftest: panic: assertion failed', 'panic on cpu 2: deadlock',
+                        'init: checks FAILED', 'posixtest: FAIL unwinding']:
+            self.assertTrue(guest_failed(failure), failure)
+
+    def test_staging_rejects_failed_or_incomplete_cohort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for status in ['running', 'fail']:
+                (root/'result.json').write_text(json.dumps({'status':status,'suite':'full'}))
+                result = subprocess.run([sys.executable, str(Path(__file__).with_name('stage-hardware.py')),
+                    '--baseline',str(root),'--machine','indite','--receiver-ip','100.121.199.1',
+                    '--receiver-mac','24:6e:96:37:bf:40','--port','6678','--duration-ms','30000',
+                    '--out',str(root/'image')],capture_output=True,text=True)
+                self.assertEqual(result.returncode,2)
+                self.assertIn('baseline suite must have completed successfully',result.stderr)
+                self.assertFalse((root/'image').exists())
+
+    def test_timeout_kills_descendants_and_preserves_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            child = root / 'child.pid'
+            script = ('import subprocess,sys,time; from pathlib import Path; '
+                      'p=subprocess.Popen([sys.executable,"-c","import time; time.sleep(60)"]); '
+                      f'Path({str(child)!r}).write_text(str(p.pid)); '
+                      'print("last operation",flush=True); time.sleep(60)')
+            result = runner.execute([sys.executable, '-c', script], root, os.environ.copy(), root / 'log', 1)
+            self.assertEqual(result['status'], 'timeout')
+            self.assertIn('last operation', (root / 'log').read_text())
+            # A dead child may briefly remain as a zombie until the OS reaps it.
+            state = subprocess.run(['ps', '-o', 'stat=', '-p', child.read_text()], capture_output=True, text=True).stdout.strip()
+            self.assertTrue(not state or state.startswith('Z'), state)
+
+    def test_zero_exit_without_guest_evidence_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'output.log').write_text('qemu: boot ok\n')
+            result = {'status': 'pass'}
+            runner.check_required('native-audit-test-smp1', root, result)
+            self.assertEqual(result['status'], 'fail')
+            self.assertIn('Missing required evidence', result['error'])
+
+    def test_missing_executable_is_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = runner.execute([str(root / 'absent')], root, os.environ.copy(), root / 'log', 1)
+            self.assertEqual(result['status'], 'error')
+            self.assertTrue((root / 'log').read_text())
+
+    def test_complete_guest_evidence_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'output.log').write_text(
+                'qemu: boot ok\n'
+                'selftest: ok   recovery: 32 quota, peer-close, timeout and mapping retries reclaim backing\n'
+                'selftest: ok   recovery: 8 failed launches preserve bootstrap and successful children reclaim account\n'
+                'selftest: ok   recovery: 4 exhausted IPC admission cycles preserve ownership and recover\n'
+                'recovery: all 4 page-table allocation failures roll back and retry\n'
+                'memory: stack table reclamation preserves neighbors and retries all 5 allocation failures\n'
+                'recovery: event subscribe preparation and rearm failures retry without publication\n'
+                'recovery: all 4 partial ELF preparation failures reclaim account and retry\n'
+                'recovery: all 4 partial thread failures reclaim account and scheduler count\n'
+                'race: controlled close/send schedules preserve attachment ownership\n'
+                'race: controlled event-rearm schedules deliver exactly once\n'
+                'race: controlled exit/wait schedules retain exit status\n')
+            result = {'status': 'pass'}
+            runner.check_required('native-audit-test-smp1', root, result)
+            self.assertEqual(result['status'], 'pass')
+
+    def test_snapshot_includes_untracked_source_and_excludes_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            root.mkdir()
+            subprocess.run(['git', 'init', '-q', str(root)], check=True)
+            (root / 'new.rs').write_text('source')
+            (root / 'results').mkdir()
+            (root / 'results/old.log').write_text('old evidence')
+            (root / 'target').mkdir()
+            (root / 'target/stale').write_text('stale binary')
+            self.assertEqual(runner.source_files(root), ['new.rs'])
+
+    def test_full_plan_contains_both_cpu_counts_and_audit_builds(self):
+        names = [step[0] for step in runner.plan('full')]
+        for cpus in [1, 4]:
+            for kind in ['native-normal', 'native-audit-test', 'native-soak', 'unix', 'desktop']:
+                self.assertIn(f'{kind}-smp{cpus}', names)
+
+    def test_physical_and_table_memory_must_both_return_to_baseline(self):
+        samples = [dict(epoch=i, physical_free=1 << 30, stack_tables=4096,
+                        heap_committed=4096, heap_used=2048) for i in range(13)]
+        self.assertIsNone(runner.check_memory(samples))
+        samples[-1]['physical_free'] -= 4096
+        samples[-1]['stack_tables'] += 4096
+        self.assertEqual(runner.check_memory(samples), 'Physical memory did not return to baseline')
+        samples[-1]['physical_free'] += 4096
+        self.assertEqual(runner.check_memory(samples), 'Stack table frames did not return to baseline')
+
+    def test_heap_growth_and_missing_samples_fail(self):
+        samples = [dict(epoch=i, physical_free=1 << 30, stack_tables=4096,
+                        heap_committed=4096, heap_used=2048) for i in range(13)]
+        self.assertIsNotNone(runner.check_memory(samples[:-1]))
+        samples[-1]['heap_used'] += 16
+        self.assertEqual(runner.check_memory(samples), 'Kernel heap changed after warmup')
+
+    def test_timed_soak_requires_contiguous_exact_samples(self):
+        samples = [dict(epoch=i, physical_free=1 << 30, stack_tables=4096,
+                        heap_committed=4096, heap_used=2048) for i in range(50)]
+        self.assertIsNone(runner.check_memory(samples, epochs=None))
+        self.assertIsNotNone(runner.check_memory(samples[:1], epochs=None))
+        del samples[4]
+        self.assertIsNotNone(runner.check_memory(samples, epochs=None))
+
+    def test_watchdog_captures_monitor_before_termination(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            root = Path(tmp)
+            monitor = root / 'm.sock'
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(monitor)); server.listen(1)
+                commands = []
+                def serve():
+                    connection, _ = server.accept()
+                    with connection:
+                        while block := connection.recv(4096):
+                            commands.append(block.decode().strip())
+                            connection.sendall(b'CPU #0 halted RIP=1234\n(qemu) ')
+                worker = threading.Thread(target=serve)
+                worker.start()
+                result = subprocess.run([sys.executable, str(Path(__file__).with_name('watch.py')),
+                    '--seconds', '.2', '--monitor', str(monitor), '--out', str(root/'hang.json'),
+                    '--', sys.executable, '-c', 'import time; time.sleep(60)'], timeout=10)
+                worker.join(timeout=2)
+            self.assertEqual(result.returncode, 124)
+            self.assertEqual(commands[0], 'stop')
+            self.assertIn('info registers -a', commands)
+            self.assertIn('RIP=1234', (root/'hang.json').read_text())
+
+
+if __name__ == '__main__':
+    unittest.main()

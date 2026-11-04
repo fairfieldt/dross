@@ -598,7 +598,11 @@ pub fn write(node: &Node, offset: usize, bytes: &[u8], append: bool) -> Result<(
             return Err(28);
         }
         let extra = end - data.len();
-        data.try_reserve_exact(extra).map_err(|_| ENOMEM)?;
+        // Exact stream-write reservations repeatedly copy the entire file while
+        // TREE is locked (results/stability/overnight-gate-full-20261103/).
+        // Grow geometrically, still bounded by the power-of-two file limit.
+        let reserve = end.next_power_of_two() - data.len();
+        data.try_reserve_exact(reserve).map_err(|_| ENOMEM)?;
         data.resize(end, 0);
         BYTES.fetch_add(extra, Ordering::Relaxed);
     }

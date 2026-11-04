@@ -77,6 +77,8 @@ pub mod sys {
     pub const SPAWN_LINUX_IN: u64 = 51;
     /// (system resource): trace unreachable native channel queues; returns packets reclaimed.
     pub const CHANNEL_COLLECT: u64 = 52;
+    /// (system resource with READ, output): five u64 memory counters; API.md.
+    pub const SYSTEM_MEMORY_INFO: u64 = 53;
 }
 
 /// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).
