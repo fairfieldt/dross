@@ -106,7 +106,8 @@ and router-advertisement configuration are not implemented.
 
 Optional `@native/connect`, `@native/listen`, `@native/network` and
 `@native/datagram` handles seed connect-only, listen-only, combined connect/listen,
-and UDP factories. The existing combined grant does not gain UDP implicitly.
+and UDP factories. The existing combined grant does not gain UDP implicitly. Each serves one client; for
+more, add a name under it, as `@native/connect/chat`.
 `@native/resolver` seeds a separate resolver and requires explicit `dns-server`
 configuration; `dns-port` defaults to 53 and `dns-scope` selects a link-local scope. Applications receive
 the other channel ends explicitly. The test supervisor delegates separate

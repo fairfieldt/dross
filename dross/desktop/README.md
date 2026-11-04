@@ -96,7 +96,7 @@ webb3 takes `network` and `resolver` from netd, `key` (a memory object holding i
 
 ```
 channel webb3net
-native unix-netd ... @webb3net=native/connect
+native unix-netd ... @webb3net=native/connect/webb3
 native oscar-launcher ... @module/oscar-webb3=module/oscar-webb3 @webb3net=grant/oscar-webb3/network @module/webb3-key=grant/oscar-webb3/key %webb3=HOST:PORT
 ```
 
@@ -123,7 +123,7 @@ conversation. Arguments to either are an opening message, said first.
 
 The command's server comes from `--server HOST:PORT`, `OSCAR_CHAT_SERVER`, a `server HOST:PORT` line in
 `/etc/oscar-chat.conf`, else 127.0.0.1:8000. The window's comes from its `server` value, else 127.0.0.1:8000. It reaches
-the server through a `network` capability from netd (`native/connect`), and a `resolver` capability
+the server through a `network` capability from netd (`native/connect/chat`), and a `resolver` capability
 (`native/resolver`) if the server is named by a hostname.
 
 `http/` is the HTTP/1.1 client over any `Transport`, with TCP from `std::net` or Oscar's network service.

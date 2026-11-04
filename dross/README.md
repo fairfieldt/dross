@@ -311,7 +311,7 @@ can stop reading a request and still send its response.
 ```
 channel chatwin
 channel chatnet
-native unix-netd ... @chatnet=native/connect
+native unix-netd ... @chatnet=native/connect/chat
 native oscar-chat-gui @chatwin=window @chatnet=network %server=127.0.0.1:8000
 native oscar-session ... @chatwin=client/chat
 ```
