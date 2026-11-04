@@ -1,7 +1,11 @@
 # Steam Deck LCD bring-up
 
 Worktree: `../dross-deck`, branch `deck-bringup`. Merge `7589de5` includes main
-through `5184510`; the original worktree remains untouched.
+through `5184510`; the original worktree remains untouched. The separate
+`../dross-deck-integration` checkout merges main through `e927f0a` with the
+later Deck changes. Its fresh desktop build and emulated S3 checks pass;
+boot96 also accepted exact native rendering, Memory imports, physical scanout,
+retained window pause/resume and a 1 MiB Ethernet round trip on that image.
 
 The LCD Deck now runs a landscape GPU-composited desktop with a real Unix
 shell, native shared-window input and dock Ethernet/SSH. The driver uses the
@@ -21,6 +25,9 @@ entering S3. Following Linux's GPU IP ordering improved retained-cycle
 rendering from 1,340 to 6,582–6,721 exact frames per 15 seconds in boot83.
 Post-cycle voltage, power and idle clocks still differ from cold startup,
 and rendering remains 26–28% slower; full DPM recovery is not accepted.
+Boot94's controlled removal of two resume clock-limit writes did not establish
+an improvement: 9,021 cold versus 6,732 resumed exact frames in 15 seconds.
+The candidate is archived and absent from the working driver.
 
 Accepted checks include eight-CPU startup, AMD-Vi isolation, PSP firmware
 loading, all 12 GPU rings, four-level client address spaces, exact RADV pixels,
@@ -35,9 +42,12 @@ feeder stopped. Exact images, source and logs are archived under
 
 Boot83 also stopped both firmware storage controllers with interrupts and
 BME off, retaining their leases without issuing media I/O. This supports
-suspend preparation; it does not provide NVMe or SD storage drivers. The LPC
-fabric gate still refuses eSPI bus-master permission until its independent
-slave configuration and outstanding-transaction requirements are established.
+suspend preparation; it does not provide NVMe or SD storage drivers. Boot91
+accepted checked kernel ownership of LPC/eSPI with fresh slave configuration
+and bus mastering disabled on the slave. Native kernel sleep preflight and
+physical S3 still require separate evidence. Boot92 accepted a complete
+driver preparation/abort cycle, including checked dock-keyboard reset and
+touch resume; physical input after that cycle remains unverified.
 
 ## Hardware and recovery
 
