@@ -87,6 +87,9 @@ pub struct Server {
     total_pixels: usize,
     /// What changed since the last render. Painting and scanout touch only this.
     damage: Vec<Rect>,
+    /// Nothing has been painted yet, so there's something to do even with no damage.
+    first_frame: bool,
+    /// Whether `screen` holds the scene as of the last render. A renderer's own frame doesn't update it.
     screen_valid: bool,
     keyboard: (u8, [u8; 6]),
 }
@@ -106,6 +109,7 @@ impl Server {
             capture: None,
             total_pixels: TOTAL_PIXELS,
             damage: Vec::new(),
+            first_frame: true,
             screen_valid: false,
             keyboard: (0, [0; 6]),
         })
@@ -118,7 +122,7 @@ impl Server {
         (self.screen.width(), self.screen.height())
     }
     pub fn is_dirty(&self) -> bool {
-        !self.screen_valid || !self.damage.is_empty()
+        self.first_frame || !self.damage.is_empty()
     }
     fn add_damage(&mut self, rect: Rect) {
         let rect = rect.intersect(self.screen.bounds());
@@ -472,6 +476,7 @@ impl Server {
             self.damage.push(self.screen.bounds());
             self.screen_valid = true;
         }
+        self.first_frame = false;
         let damage = core::mem::take(&mut self.damage);
         for rect in &damage {
             let mut clipped = Clipped {
@@ -490,6 +495,7 @@ impl Server {
             return Err(Fault::Geometry);
         }
         Self::paint_scene(&self.windows, self.focus, self.pointer, painter);
+        self.first_frame = false;
         self.screen_valid = false;
         self.damage.clear();
         Ok(())

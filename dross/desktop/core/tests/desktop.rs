@@ -965,3 +965,23 @@ fn dragging_a_window_repaints_where_it_was_and_where_it_is() {
     assert!(grabbed.is_some(), "no press started a drag");
     check_matches(&mut s, "after drag");
 }
+
+#[test]
+fn nothing_changed_means_nothing_to_paint_for_either_renderer() {
+    let mut s = Server::new(800, 600).unwrap();
+    assert!(s.is_dirty(), "the first frame");
+    s.render();
+    assert!(!s.is_dirty());
+    create(&mut s, 1, 200, 100);
+    assert!(s.is_dirty());
+    // A renderer of its own paints through `paint`, which must also leave the server idle.
+    let mut frame = Canvas::new(800, 600).unwrap();
+    s.paint(&mut frame).unwrap();
+    assert!(!s.is_dirty(), "an idle desktop draws nothing");
+    s.input(Input::Pointer { x: 5, y: 5, down: false });
+    assert!(s.is_dirty());
+    s.paint(&mut frame).unwrap();
+    assert!(!s.is_dirty());
+    // And the CPU screen, unused meanwhile, catches up when it's next asked for.
+    check_matches(&mut s, "after a renderer's frames");
+}

@@ -18,7 +18,7 @@ use std::{
 };
 
 // How long a message waits for a server that isn't accepting connections yet, as while it loads its model.
-const SERVER_WAIT: Duration = Duration::from_secs(180);
+const SERVER_WAIT: Duration = Duration::from_secs(600);
 const SERVER_RETRY: Duration = Duration::from_secs(3);
 
 enum News {
