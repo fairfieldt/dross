@@ -256,19 +256,27 @@ impl AddressSpace {
 
     /// Unlink empty user table branches while mappings are serialized. Frames
     /// stay reserved until this batch's own cross-CPU invalidation completes.
-    fn prune_tables(&self) -> u64 {
+    /// Unlinks page tables left empty by a change to [start, end), and returns the batch to release
+    /// after the shootdown, zero if there's none. Only tables over that range can have become empty,
+    /// and a process with a large model mapped has thousands of others.
+    fn prune_tables(&self, start: u64, end: u64) -> u64 {
         let Ok(batch) = NEXT_RETIREMENT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else { return 0 };
         let _inner = self.inner.lock();
         let mut allocations = self.tables.lock();
-        fn empty(phys: u64, level: u32, allocations: &mut [TableAllocation], batch: u64) -> bool {
+        let mut retired = false;
+        // A table at `level` covers addresses from `base`, each entry 4 KiB << 9 * (level - 1).
+        fn empty(phys: u64, level: u32, base: u64, range: (u64, u64), allocations: &mut [TableAllocation], batch: u64, retired: &mut bool) -> bool {
+            let span = PAGE << (9 * (level - 1));
             let mut unused = true;
-            for entry in table(phys).iter_mut() {
+            for (index, entry) in table(phys).iter_mut().enumerate() {
                 if *entry & 1 == 0 { continue; }
-                if level > 1 && *entry & F::HUGE_PAGE.bits() == 0 {
+                let at = base + index as u64 * span;
+                if level > 1 && *entry & F::HUGE_PAGE.bits() == 0 && at < range.1 && at + span > range.0 {
                     let child = *entry & 0x000f_ffff_ffff_f000;
-                    if empty(child, level - 1, allocations, batch) {
+                    if empty(child, level - 1, at, range, allocations, batch, retired) {
                         *entry = 0;
                         allocations.iter_mut().find(|a| a.phys == child).unwrap().retired = batch;
+                        *retired = true;
                         continue;
                     }
                 }
@@ -276,15 +284,17 @@ impl AddressSpace {
             }
             unused
         }
-        for entry in &mut table(self.pml4)[..256] {
-            if *entry & 1 == 0 { continue; }
+        for (index, entry) in table(self.pml4)[..256].iter_mut().enumerate() {
+            let at = (index as u64) << 39;
+            if *entry & 1 == 0 || at >= end || at + (1 << 39) <= start { continue; }
             let child = *entry & 0x000f_ffff_ffff_f000;
-            if empty(child, 3, &mut allocations, batch) {
+            if empty(child, 3, at, (start, end), &mut allocations, batch, &mut retired) {
                 *entry = 0;
                 allocations.iter_mut().find(|a| a.phys == child).unwrap().retired = batch;
+                retired = true;
             }
         }
-        batch
+        if retired { batch } else { 0 }
     }
     fn release_tables(&self, batch: u64) {
         if batch == 0 { return; }
@@ -500,7 +510,7 @@ impl AddressSpace {
         }
         drop(inner);
         if !removed.is_empty() || r.is_err() {
-            self.finish(removed);
+            self.finish(addr, len, removed);
         }
         r.map(|_| addr)
     }
@@ -546,8 +556,8 @@ impl AddressSpace {
 
     /// After the page tables changed: flush the other CPUs' TLBs, then free what was unmapped. Called without
     /// `inner` held, since another CPU may be spinning on it with interrupts off and couldn't take the IPI.
-    fn finish(&self, removed: Vec<Mapping>) {
-        let batch = self.prune_tables();
+    fn finish(&self, addr: u64, len: u64, removed: Vec<Mapping>) {
+        let batch = self.prune_tables(addr, addr + len);
         shootdown(self.cpus.load(Ordering::Acquire));
         self.release_tables(batch);
         drop(removed);
@@ -572,7 +582,7 @@ impl AddressSpace {
             changed = true;
         }
         drop(inner);
-        if changed { self.finish(Vec::new()); }
+        if changed { self.finish(base, len, Vec::new()); }
     }
 
     /// Removes the whole mapping that starts at `addr` (dross `VM_UNMAP`).
@@ -584,7 +594,7 @@ impl AddressSpace {
         }
         let removed = self.remove_locked(&mut inner, addr, len)?;
         drop(inner);
-        self.finish(removed);
+        self.finish(addr, len, removed);
         Ok(())
     }
 
@@ -594,7 +604,7 @@ impl AddressSpace {
         let mut inner = self.inner.lock();
         let removed = self.remove_locked(&mut inner, addr, len)?;
         drop(inner);
-        self.finish(removed);
+        self.finish(addr, len, removed);
         Ok(())
     }
 
@@ -654,7 +664,7 @@ impl AddressSpace {
                     self.install(*old_k, old).expect("restore existing page tables");
                 }
                 drop(inner);
-                self.finish(Vec::new());
+                self.finish(addr, len, Vec::new());
                 drop(prepared);
                 return Err(e);
             }
@@ -663,7 +673,7 @@ impl AddressSpace {
             inner.mappings.insert(k, m);
         }
         drop(inner);
-        self.finish(Vec::new());
+        self.finish(addr, len, Vec::new());
         Ok(())
     }
 
