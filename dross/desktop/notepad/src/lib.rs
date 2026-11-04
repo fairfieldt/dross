@@ -100,10 +100,10 @@ impl Notepad {
                 .menu(
                     m::file(),
                     vec![
-                        item(m::new(), "Ctrl+N", NEW),
-                        item(m::open(), "Ctrl+O", OPEN),
-                        item(m::save(), "Ctrl+S", SAVE),
-                        item(m::save_as(), "Ctrl+Shift+S", SAVE_AS),
+                        item(m::new(), "Cmd+N", NEW),
+                        item(m::open(), "Cmd+O", OPEN),
+                        item(m::save(), "Cmd+S", SAVE),
+                        item(m::save_as(), "Cmd+Shift+S", SAVE_AS),
                         MenuEntry::Separator,
                         item(m::quit(), "", QUIT),
                     ],
@@ -111,14 +111,14 @@ impl Notepad {
                 .menu(
                     m::edit(),
                     vec![
-                        item(m::undo(), "Ctrl+Z", UNDO),
-                        item(m::redo(), "Ctrl+Y", REDO),
+                        item(m::undo(), "Cmd+Z", UNDO),
+                        item(m::redo(), "Cmd+Y", REDO),
                         MenuEntry::Separator,
-                        item(m::cut(), "Ctrl+X", CUT),
-                        item(m::copy(), "Ctrl+C", COPY),
-                        item(m::paste(), "Ctrl+V", PASTE),
+                        item(m::cut(), "Cmd+X", CUT),
+                        item(m::copy(), "Cmd+C", COPY),
+                        item(m::paste(), "Cmd+V", PASTE),
                         MenuEntry::Separator,
-                        item(m::select_all(), "Ctrl+A", SELECT_ALL),
+                        item(m::select_all(), "Cmd+A", SELECT_ALL),
                     ],
                 ),
         );
@@ -344,7 +344,7 @@ impl Notepad {
             Event::UnhandledKey {
                 key: Key::Character(c),
                 mods,
-            } if mods.has(Mods::CTRL) => match (c.to_ascii_lowercase(), mods.has(Mods::SHIFT)) {
+            } if mods.shortcut() => match (c.to_ascii_lowercase(), mods.has(Mods::SHIFT)) {
                 ('n', _) => self.guarded(ui, After::New),
                 ('o', _) => self.guarded(ui, After::Prompt),
                 ('s', true) => self.ask_path(ui, Prompt::Save),

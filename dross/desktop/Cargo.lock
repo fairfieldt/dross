@@ -847,6 +847,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-launcher"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop-native",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+]
+
+[[package]]
 name = "oscar-msgc"
 version = "0.1.0"
 

@@ -1,0 +1,266 @@
+//! oscar-launcher: the program that holds the desktop's program images. The window server tells it when
+//! the hot key is pressed; it opens its window, and starts what's chosen on a new connection it hands the
+//! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
+//! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `server` for the
+//! chat, `webb3` for the webb3 client, `start`, a command to start at once, `small`, for windows that fit
+//! the CPU window server's smaller budget, and `locale`.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{format, string::String, vec, vec::Vec};
+use dross_abi::rights;
+use dross_rt::{
+    Error, Handle,
+    bootstrap::{Bootstrap, Builder},
+    println, sys,
+};
+use oscar_desktop_native::windowd::{
+    LAUNCHER_CONNECT, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
+};
+use oscar_intl::Intl;
+use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, WIDTH, m};
+use oscar_text::TextSystem;
+use oscar_text_native::map_font;
+use oscar_ui::{BackendError, Event, Ui, UiOptions};
+use oscar_ui_native::{WindowBackend, preferences};
+
+const WINDOW_SERVER_BIT: u64 = 40;
+
+/// What it takes to start one program.
+struct Entry {
+    command: &'static str,
+    module: &'static str,
+    name: fn() -> oscar_intl::Msg,
+    size: (u32, u32),
+}
+const ENTRIES: &[Entry] = &[
+    Entry {
+        command: "terminal",
+        module: "module/oscar-term",
+        name: m::terminal,
+        size: (760, 500),
+    },
+    Entry {
+        command: "notepad",
+        module: "module/oscar-notepad",
+        name: m::notepad,
+        size: (560, 420),
+    },
+    Entry {
+        command: "oscar chat",
+        module: "module/oscar-chat-gui",
+        name: m::chat,
+        size: (520, 400),
+    },
+    Entry {
+        command: "doom",
+        module: "module/oscar-doom",
+        name: m::doom,
+        size: (640, 400),
+    },
+    Entry {
+        command: "webb3",
+        module: "module/oscar-webb3",
+        name: m::webb3,
+        size: (900, 640),
+    },
+];
+
+struct Desktop<'a> {
+    b: &'a Bootstrap,
+    windowd: Handle,
+    fonts: Vec<Handle>,
+    font_bytes: Vec<&'static [u8]>,
+    tags: Vec<String>,
+    available: Vec<&'static Entry>,
+    running: Vec<Handle>,
+}
+impl Desktop<'_> {
+    fn text(&self) -> TextSystem {
+        let mut system = TextSystem::new(1 << 20);
+        for font in &self.font_bytes {
+            system.register(font);
+        }
+        system
+    }
+
+    fn start(&mut self, entry: &Entry) -> Result<(), Error> {
+        let (ours, theirs) = sys::channel_create()?;
+        if let Err(error) = sys::channel_write(self.windowd, LAUNCHER_CONNECT, &[theirs]) {
+            let _ = sys::close(ours);
+            let _ = sys::close(theirs);
+            return Err(error);
+        }
+        let (width, height) = if self.b.value("small").is_some() {
+            (entry.size.0 * 3 / 4, entry.size.1 * 3 / 4)
+        } else {
+            entry.size
+        };
+        let mut boot = Builder::default()
+            .handle("window", ours)
+            .value("width", &format!("{width}"))
+            .value("height", &format!("{height}"));
+        if let Some(locale) = self.b.value("locale") {
+            boot = boot.value("locale", locale);
+        }
+        for name in ["server", "webb3"] {
+            if let Some(value) = self.b.value(name) {
+                boot = boot.value(name, value);
+            }
+        }
+        for (name, handle) in &self.b.handles {
+            if name.starts_with("file/") {
+                boot = boot.handle(
+                    name,
+                    sys::dup(*handle, rights::READ | rights::MAP | rights::TRANSFER)?,
+                );
+            }
+        }
+        let image = self.b.handle(entry.module).ok_or(Error::InvalidArgs)?;
+        let boot = boot.send()?;
+        let program = entry.module.trim_start_matches("module/");
+        let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
+        let doom = ["oscar-doom", "-iwad", iwad, "-warp", "1", "1", "-nosound"];
+        let plain = [program];
+        let argv: &[&str] = if entry.command == "doom" {
+            &doom
+        } else {
+            &plain
+        };
+        let process = sys::spawn_linux(image, argv, &["HOME=/root"], Some(boot))?;
+        self.running.push(process);
+        println!("launcher: started {program}");
+        Ok(())
+    }
+
+    /// Lets go of programs that have ended.
+    fn reap(&mut self) {
+        self.running
+            .retain(|process| match sys::process_wait(*process, 0) {
+                Ok(_) => {
+                    let _ = sys::close(*process);
+                    false
+                }
+                Err(_) => true,
+            });
+    }
+
+    fn programs(&self) -> Vec<Program> {
+        self.available
+            .iter()
+            .map(|e| Program {
+                command: e.command,
+                name: (e.name)(),
+            })
+            .collect()
+    }
+
+    /// The window, until it's dismissed or something is chosen. A hot key while open closes it.
+    fn run_window(&mut self, notify: Handle) -> Result<Option<&'static Entry>, BackendError> {
+        let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
+        sys::channel_write(self.windowd, LAUNCHER_CONNECT_CENTERED, &[theirs])
+            .map_err(|_| BackendError::Disconnected)?;
+        let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
+        let intl = Intl::new(&tags);
+        let title = intl.format(&m::title());
+        let backend = WindowBackend::open_shared(ours, WIDTH, HEIGHT, &title, notify)
+            .map_err(|_| BackendError::Disconnected)?;
+        let options = UiOptions {
+            width: WIDTH,
+            height: HEIGHT,
+            scale: 1,
+            text: self.text(),
+            intl,
+        };
+        let mut ui = Ui::open(backend, options)?;
+        let programs = self.programs();
+        let mut launcher = Launcher::build(&mut ui, &programs);
+        loop {
+            match ui.wait(sys::after_ms(100))? {
+                Event::Timeout => {}
+                Event::Ready(_) => {}
+                event => match launcher.handle(&mut ui, event) {
+                    Outcome::Stay => {}
+                    Outcome::Dismiss => return Ok(None),
+                    Outcome::Launch(index) => return Ok(Some(self.available[index])),
+                },
+            }
+            if self.hot_key_pressed() {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn hot_key_pressed(&mut self) -> bool {
+        let mut bytes = [0u8; 16];
+        let mut pressed = false;
+        while let Ok((n, _)) = sys::channel_read(self.windowd, &mut bytes, &mut [], 0) {
+            pressed |= &bytes[..n] == LAUNCHER_HOT_KEY;
+        }
+        pressed
+    }
+}
+
+dross_rt::main!(main);
+fn main(bootstrap: Handle) -> i32 {
+    let b = Bootstrap::read(bootstrap).expect("bootstrap");
+    let _ = sys::close(bootstrap);
+    let windowd = b.handle("windowd").expect("window server channel");
+    let notify = sys::notify_create().expect("notification");
+    sys::channel_bind(windowd, notify, 1 << WINDOW_SERVER_BIT).expect("bind window server");
+    let mut fonts = vec![];
+    let mut font_bytes = vec![];
+    for (name, handle) in &b.handles {
+        if name.starts_with("file/") {
+            fonts.push(*handle);
+            font_bytes.push(map_font(*handle).expect("font"));
+        }
+    }
+    let available: Vec<&'static Entry> = ENTRIES
+        .iter()
+        .filter(|e| b.handle(e.module).is_some())
+        .collect();
+    let tags = preferences(&b);
+    let mut desktop = Desktop {
+        b: &b,
+        windowd,
+        fonts,
+        font_bytes,
+        tags,
+        available,
+        running: Vec::new(),
+    };
+    let _ = &desktop.fonts;
+    println!("launcher: {} programs", desktop.available.len());
+    if let Some(entry) = b
+        .value("start")
+        .and_then(|c| ENTRIES.iter().find(|e| e.command == c))
+    {
+        if let Err(error) = desktop.start(entry) {
+            println!("launcher: {} didn't start: {error:?}", entry.command);
+        }
+    }
+    loop {
+        match sys::notify_wait(notify, sys::after_ms(1000)) {
+            Ok(_) | Err(Error::TimedOut | Error::ShouldWait) => {}
+            Err(_) => return 1,
+        }
+        desktop.reap();
+        if !desktop.hot_key_pressed() {
+            continue;
+        }
+        match desktop.run_window(notify) {
+            Ok(Some(entry)) => {
+                if let Err(error) = desktop.start(entry) {
+                    println!("launcher: {} didn't start: {error:?}", entry.command);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // The window server has gone: the session is over.
+                println!("launcher: {error:?}");
+                return 0;
+            }
+        }
+    }
+}

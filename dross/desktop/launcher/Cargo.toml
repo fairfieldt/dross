@@ -1,0 +1,30 @@
+[package]
+name = "oscar-launcher"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Type a program's name to start it"
+
+[features]
+# The native program. It holds the program images and hands the window server new connections.
+native = ["dep:dross-rt", "dep:dross-abi", "dross-rt/runtime", "dep:oscar-ui-native", "dep:oscar-text-native", "dep:oscar-desktop-native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+dross-abi = { path = "../../abi", optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+oscar-desktop-native = { path = "../native", optional = true }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-launcher"
+path = "src/bin/oscar-launcher.rs"
+required-features = ["native"]
+test = false
+bench = false

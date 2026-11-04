@@ -97,7 +97,7 @@ impl Seat {
 }
 
 fn mods(m: u8) -> Mods {
-    // Left and right Ctrl, Shift, Alt.
+    // Left and right Ctrl, Shift, Alt, GUI.
     let mut v = 0;
     if m & 0x11 != 0 {
         v |= Mods::CTRL;
@@ -107,6 +107,9 @@ fn mods(m: u8) -> Mods {
     }
     if m & 0x44 != 0 {
         v |= Mods::ALT;
+    }
+    if m & 0x88 != 0 {
+        v |= Mods::SUPER;
     }
     Mods(v)
 }

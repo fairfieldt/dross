@@ -476,7 +476,7 @@ impl TextArea {
             }
             Key::PageUp if self.fill => self.page(cx, false, extend),
             Key::PageDown if self.fill => self.page(cx, true, extend),
-            Key::Character(c) if mods.has(Mods::CTRL) => match c.to_ascii_lowercase() {
+            Key::Character(c) if mods.shortcut() => match c.to_ascii_lowercase() {
                 'a' => self.select_all(cx),
                 'c' => self.copy(cx),
                 'x' => self.cut(cx),

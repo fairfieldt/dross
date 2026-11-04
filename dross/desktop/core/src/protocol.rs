@@ -44,8 +44,15 @@ impl Mods {
     pub const SHIFT: u8 = 1;
     pub const CTRL: u8 = 2;
     pub const ALT: u8 = 4;
+    /// The Command or Windows key.
+    pub const SUPER: u8 = 8;
     pub fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
+    }
+    /// The modifier application shortcuts use. Super is the primary one; Ctrl works too, as PC
+    /// keyboards teach, except in a terminal, which passes Ctrl through to the shell.
+    pub fn shortcut(self) -> bool {
+        self.has(Self::SUPER) || self.has(Self::CTRL)
     }
 }
 
@@ -315,7 +322,7 @@ impl Packet {
                 y: get(p, 4)? as i32,
                 down: boolean(p[8])?,
             }),
-            (11, 5) if p[4] & !7 == 0 => Message::Input(Input::Key {
+            (11, 5) if p[4] & !15 == 0 => Message::Input(Input::Key {
                 key: decode_key(get(p, 0)?)?,
                 mods: Mods(p[4]),
             }),

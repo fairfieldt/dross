@@ -136,13 +136,15 @@ def apps():
                    'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
         '-p', 'oscar-term', '-p', 'oscar-notepad', '--features', 'oscar-term/app,oscar-notepad/app', env=environment)
-    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
-        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     native = desktop / 'target/x86_64-unknown-none/release'
     musl = desktop / 'target/x86_64-unknown-linux-musl/release'
     unix = Path(os.environ['OSCAR_UNIX_MODULES'])
     modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session']]
     modules += [(n, musl / n) for n in ['oscar-term', 'oscar-notepad']]
+    modules.append(('oscar-launcher', native / 'oscar-launcher'))
     modules += [(n, desktop / 'fonts' / n) for n in FONTS]
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-apps-init.conf', '--rootfs', unix / 'rootfs.tar',
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
@@ -156,10 +158,11 @@ def apps():
     monitor = destination / 'monitor.sock'
     monitor.unlink(missing_ok=True)
     log.write_text('')
-    keys = ['alt-tab'] + list('echo') + ['spc'] + list('hello') + ['ret'] + list('ls') + ['spc', 'slash', 'b', 'i', 'n', 'ret']
+    # The terminal starts by itself. A second tab, then the launcher starts Notepad; write and save a file.
+    keys = list('echo') + ['spc'] + list('hello') + ['ret']
     keys += ['ctrl-shift-t', 'pause', 'pause'] + list('uname') + ['spc', 'minus', 'a', 'ret']
-    # Alt-Tab to Notepad, type, then save with Ctrl+S, the path prompt, and Enter.
-    keys += ['alt-tab'] + list('notes') + ['ret'] + list('saved') + ['ctrl-s'] + list('a') + ['ret']
+    keys += ['meta_l-spc', 'pause', 'n', 'o', 'pause', 'ret', 'pause', 'pause', 'pause', 'pause']
+    keys += list('notes') + ['ret'] + list('saved') + ['meta_l-s', 'pause'] + list('a') + ['ret']
     global out
     out = destination
     threading.Thread(target=driver, args=(log, monitor, 'input ready', keys), daemon=True).start()
@@ -177,7 +180,7 @@ def apps():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
     for line in text.splitlines():
-        if 'oscar-term' in line or 'oscar-notepad' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
+        if 'launcher:' in line or 'oscar-term:' in line or 'oscar-notepad:' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
 

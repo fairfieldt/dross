@@ -1011,3 +1011,76 @@ fn the_pointer_is_an_arrow_with_its_tip_at_the_position() {
     });
     check_matches(&mut s, "corner");
 }
+
+#[test]
+fn super_space_goes_to_a_listening_launcher_and_otherwise_to_the_window() {
+    let mut s = Server::new(800, 600).unwrap();
+    create(&mut s, 1, 200, 100);
+    let hot_key = Input::Key {
+        key: Key::Character(' '),
+        mods: Mods(Mods::SUPER),
+    };
+    assert_eq!(s.input(hot_key).len(), 1, "no launcher: the window gets it");
+    assert!(!s.take_launcher_request());
+    s.set_launcher();
+    assert!(s.input(hot_key).is_empty(), "taken");
+    assert!(s.take_launcher_request());
+    assert!(!s.take_launcher_request(), "once");
+    let space = Input::Key {
+        key: Key::Character(' '),
+        mods: Mods::default(),
+    };
+    assert_eq!(s.input(space).len(), 1, "a plain space still types");
+}
+
+#[test]
+fn the_super_modifier_survives_the_wire() {
+    let packet = Packet::new(
+        0,
+        3,
+        Message::Input(Input::Key {
+            key: Key::Character('c'),
+            mods: Mods(Mods::SUPER | Mods::SHIFT),
+        }),
+    );
+    assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);
+    let mut bad = packet.encode().unwrap();
+    let at = bad.len() - 1;
+    bad[at] = 16;
+    assert!(
+        Packet::decode(&bad).is_err(),
+        "unknown modifiers are still refused"
+    );
+}
+
+#[test]
+fn titles_change_and_repaint_and_stay_bounded() {
+    let mut s = Server::new(800, 600).unwrap();
+    let id = create(&mut s, 1, 200, 100);
+    s.render();
+    let before = s.render().pixels().to_vec();
+    assert!(reply(&mut s, 1, id, Message::SetTitle("Changed".into())).is_empty());
+    assert_ne!(s.render().pixels(), before);
+    check_matches(&mut s, "title");
+    let long = Packet::new(1, id, Message::SetTitle("x".repeat(500)));
+    assert!(long.encode().is_err());
+    let hostile = Packet::new(1, id, Message::SetTitle("a\u{7}b".into()));
+    assert!(hostile.encode().is_err());
+    let other = s.request(2, Packet::new(1, id, Message::SetTitle("stolen".into())));
+    assert_eq!(other[0].packet.message, Message::Error(Fault::Ownership));
+}
+
+#[test]
+fn a_centered_client_opens_in_the_middle_and_leaves_others_placed_as_usual() {
+    let mut s = Server::new(800, 600).unwrap();
+    s.set_centered(9);
+    let a = create(&mut s, 1, 200, 100);
+    let _ = a;
+    create(&mut s, 9, 200, 100);
+    s.render();
+    let pixels = s.render().pixels().to_vec();
+    // The window's yellow title tab is near the screen's middle, across.
+    let row = (600 - 127) / 3 + 10;
+    let middle = &pixels[row * 800 + 280..row * 800 + 520];
+    assert!(middle.contains(&0xf3c54d), "the focused title tab");
+}

@@ -106,6 +106,11 @@ pub struct Server {
     down: bool,
     drag: Option<(u32, i32, i32)>,
     capture: Option<u32>,
+    /// A launcher listens for its hot key.
+    launcher: bool,
+    launcher_wanted: bool,
+    /// Clients whose windows open in the middle of the screen.
+    centered: Vec<Client>,
     total_pixels: usize,
     /// What changed since the last render. Painting and scanout touch only this.
     damage: Vec<Rect>,
@@ -129,6 +134,9 @@ impl Server {
             down: false,
             drag: None,
             capture: None,
+            launcher: false,
+            launcher_wanted: false,
+            centered: Vec::new(),
             total_pixels: TOTAL_PIXELS,
             damage: Vec::new(),
             first_frame: true,
@@ -139,6 +147,18 @@ impl Server {
     /// Allows more window pixels in total, for a server whose memory isn't the runtime's fixed heap.
     pub fn set_total_pixels(&mut self, pixels: usize) {
         self.total_pixels = pixels;
+    }
+    /// Says a launcher is listening, so that its hot key is taken rather than passed to a window.
+    pub fn set_launcher(&mut self) {
+        self.launcher = true;
+    }
+    /// Whether the launcher's hot key was pressed since last asked.
+    pub fn take_launcher_request(&mut self) -> bool {
+        core::mem::take(&mut self.launcher_wanted)
+    }
+    /// This client's windows open centered, as a launcher's does.
+    pub fn set_centered(&mut self, client: Client) {
+        self.centered.push(client);
     }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.screen.width(), self.screen.height())
@@ -269,7 +289,15 @@ impl Server {
                 .iter()
                 .map(|w| w.x + (w.front.width() + BORDER * 2) as i32)
                 .max();
-            let (x, y) = match right {
+            let frame_w = width + BORDER * 2;
+            let frame_h = height + TITLE_H + BORDER;
+            let centered = self.centered.contains(&client).then(|| {
+                (
+                    (self.screen.width().saturating_sub(frame_w) / 2) as i32,
+                    (self.screen.height().saturating_sub(frame_h) / 3) as i32,
+                )
+            });
+            let (x, y) = centered.unwrap_or_else(|| match right {
                 Some(r) if r as u32 + 16 + width + BORDER * 2 <= self.screen.width() => {
                     (r + 16, 42)
                 }
@@ -280,7 +308,7 @@ impl Server {
                         (42 + step).min(self.screen.height() - height - TITLE_H - BORDER) as i32,
                     )
                 }
-            };
+            });
             self.windows.push(Window {
                 id,
                 owner: client,
@@ -408,6 +436,13 @@ impl Server {
                     self.damage_window(Some(id));
                     self.set_focus(Some(id), &mut out);
                 }
+            }
+            // Super-Space opens the launcher, when a launcher is listening.
+            Input::Key {
+                key: Key::Character(' '),
+                mods,
+            } if mods.has(Mods::SUPER) && self.launcher => {
+                self.launcher_wanted = true;
             }
             Input::Key { .. } | Input::KeyboardState { .. } => {
                 if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {

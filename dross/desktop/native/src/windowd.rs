@@ -111,6 +111,15 @@ fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
         }
     }
 }
+/// What a launcher hears when its hot key is pressed.
+pub const LAUNCHER_HOT_KEY: &[u8] = b"HOTK";
+/// What it sends, with one channel endpoint, to connect a new client.
+pub const LAUNCHER_CONNECT: &[u8] = b"CONN";
+/// The same, for a client whose windows open centered.
+pub const LAUNCHER_CONNECT_CENTERED: &[u8] = b"CENT";
+const LAUNCHER_BIT: u64 = 62;
+const MAX_CONNECTIONS: usize = 32;
+
 // How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
 const SEAT_BATCH: usize = 256;
 
@@ -257,6 +266,13 @@ pub fn run_with(
             });
         }
     }
+    // A launcher, if the session has one: it hears the hot key and hands over new connections.
+    let launcher = b.handle("launcher");
+    if let Some(channel) = launcher {
+        sys::channel_bind(channel, notify, 1 << LAUNCHER_BIT).expect("bind launcher");
+        server.set_launcher();
+    }
+    let mut next_connection = connections.len() as u32 + 1;
     let mut bytes = vec![0; MAX_PACKET];
     loop {
         match read(control, &mut bytes, 0) {
@@ -291,6 +307,51 @@ pub fn run_with(
         }
         if let Some(motion) = motion {
             queue(&mut connections, server.input(motion));
+        }
+        if let Some(channel) = launcher {
+            if server.take_launcher_request() {
+                // A launcher that's behind misses a press rather than holding up the desktop.
+                let _ = sys::channel_write(channel, LAUNCHER_HOT_KEY, &[]);
+            }
+            for _ in 0..8 {
+                let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+                match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                    Ok((n, 1))
+                        if matches!(&bytes[..n], LAUNCHER_CONNECT | LAUNCHER_CONNECT_CENTERED) =>
+                    {
+                        let id = next_connection;
+                        next_connection += 1;
+                        let live = connections.iter().filter(|c| !c.dead).count();
+                        let bit = 1 + (id as u64 % (LAUNCHER_BIT - 1));
+                        if live >= MAX_CONNECTIONS
+                            || sys::channel_bind(handles[0], notify, 1 << bit).is_err()
+                        {
+                            let _ = sys::close(handles[0]);
+                            continue;
+                        }
+                        if &bytes[..n] == LAUNCHER_CONNECT_CENTERED {
+                            server.set_centered(id);
+                        }
+                        connections.push(Connection {
+                            id,
+                            channel: handles[0],
+                            pending: VecDeque::new(),
+                            surfaces: Vec::new(),
+                            dead: false,
+                        });
+                    }
+                    Ok((_, count)) => {
+                        // Not what the launcher protocol allows: it's this server's own supervisor's
+                        // program, so stop listening to it rather than guess.
+                        for handle in &handles[..count] {
+                            let _ = sys::close(*handle);
+                        }
+                        return 1;
+                    }
+                    Err(e) if idle(e) => break,
+                    Err(_) => break,
+                }
+            }
         }
         for i in 0..connections.len() {
             if connections[i].dead {
@@ -378,6 +439,8 @@ pub fn run_with(
                 connections[i].surfaces.clear();
             }
         }
+        // Connections come and go now, so finished ones don't stay on the list.
+        connections.retain(|c| c.channel.0 != 0);
         if server.is_dirty() && render(&mut server, &mut display).is_err() {
             return 1;
         }

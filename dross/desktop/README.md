@@ -61,6 +61,9 @@ session supervisor
 | `ui-gallery/` | A form in every language, for tests |
 | `msgc/`, `intl/` | Message catalogs compiled at build time, and the runtime that formats them |
 | `chat-window/` | The chat window |
+| `term/` | A terminal with tabs |
+| `notepad/` | A basic text editor |
+| `launcher/` | Cmd+Space, type a program's name, Enter |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
 | `core/src/app.rs` | Trash/Terminal client, dock and front panel, upload/acknowledgement lifecycle |
@@ -100,6 +103,7 @@ cargo test --workspace
 text-native/test-qemu.py
 ui-native/test-qemu.py
 ui-native/test-qemu.py --chat
+ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --demo
 ui-native/test-qemu.py --play   # the demo in a window, to use by hand
 cargo clippy --workspace --all-targets -- -D warnings

@@ -488,7 +488,7 @@ independent of the transition.
 | Clipboard | Text controls | See below |
 | Scale, direction | Layout, mirroring | `Configure` carries `scale`; `Create` carries a direction flag |
 | Budgets | Large windows | Today's 512 Ki pixel total can't hold one maximized 1600×1200 window (1.92 Mi). Surfaces become `Memory` outside windowd's heap, ideally charged to the client's account |
-| Connections | Launching apps | A session capability creates new connections, through the service directory. Today every client channel is provisioned in `init.conf` |
+| Connections | Launching apps | A launcher holding the program images hands windowd new connections over a private channel (`launcher/`). A session capability through the service directory can follow |
 
 **Keyboard layouts** belong to a small data-driven layer between seat and windowd: per-layout
 tables by modifier level, and dead-key sequences. usbd reports physical usages only and

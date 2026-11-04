@@ -28,6 +28,10 @@ fn main(bootstrap: Handle) -> i32 {
             wb = wb.value(name, value);
         }
     }
+    // The launcher's private channel to the window server.
+    if let Some(launcher) = b.handle("launcher") {
+        wb = wb.handle("launcher", launcher);
+    }
     // More applications' window connections (`client/NAME`, e.g. the chat window, a Linux program init starts).
     for (n, h) in &b.handles {
         if n.starts_with("client/") {

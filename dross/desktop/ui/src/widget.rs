@@ -206,6 +206,10 @@ impl Cx<'_> {
     pub fn text_system(&mut self) -> &mut TextSystem {
         &mut self.shared.text
     }
+    /// The text system, when a style borrowed from this context is in hand.
+    pub fn shared_text(&mut self) -> &mut TextSystem {
+        &mut self.shared.text
+    }
     pub fn intl(&self) -> &Intl {
         &self.shared.intl
     }

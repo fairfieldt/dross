@@ -665,7 +665,7 @@ impl<B: Backend> Ui<B> {
             let mut at = Some(focus);
             while let Some(index) = at {
                 let event = match key {
-                    Key::Character(c) if !mods.has(Mods::CTRL) && !mods.has(Mods::ALT) => {
+                    Key::Character(c) if !mods.shortcut() && !mods.has(Mods::ALT) => {
                         let mut buffer = [0u8; 4];
                         let text: &str = c.encode_utf8(&mut buffer);
                         dispatch_text(&mut self.tree, &mut self.shared, index, text)

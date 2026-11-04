@@ -246,11 +246,13 @@ impl Widget for TerminalView {
                 key: Key::PageDown,
                 mods,
             } if mods.has(Mods::SHIFT) => self.scroll(cx, -SCROLL_LINES),
-            // Ctrl+Shift belongs to the window, for its tabs.
+            // Super and Ctrl+Shift belong to the window, for its tabs.
             InputEvent::Key {
                 key: Key::Character(_),
                 mods,
-            } if mods.has(Mods::CTRL) && mods.has(Mods::SHIFT) => Handled::No,
+            } if mods.has(Mods::SUPER) || (mods.has(Mods::CTRL) && mods.has(Mods::SHIFT)) => {
+                Handled::No
+            }
             // Ctrl+Page Up and Down move between tabs.
             InputEvent::Key {
                 key: Key::PageUp | Key::PageDown,
@@ -407,14 +409,16 @@ impl Tabs {
             Event::UnhandledKey {
                 key: Key::Character(c),
                 mods,
-            } if mods.has(Mods::CTRL) && mods.has(Mods::SHIFT) => match c.to_ascii_lowercase() {
-                't' => self.add_tab(ui),
-                'w' => {
-                    let index = self.showing(ui);
-                    self.close_tab(ui, index);
+            } if mods.has(Mods::SUPER) || (mods.has(Mods::CTRL) && mods.has(Mods::SHIFT)) => {
+                match c.to_ascii_lowercase() {
+                    't' => self.add_tab(ui),
+                    'w' => {
+                        let index = self.showing(ui);
+                        self.close_tab(ui, index);
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Event::UnhandledKey {
                 key: key @ (Key::PageUp | Key::PageDown),
                 mods,

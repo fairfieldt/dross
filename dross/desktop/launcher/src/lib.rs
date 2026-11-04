@@ -1,0 +1,267 @@
+//! The launcher's window: a box to type in and the programs that match. Enter starts the
+//! highlighted one and Escape dismisses it. The program does the starting.
+#![no_std]
+
+extern crate alloc;
+
+use alloc::{string::String, vec::Vec};
+use oscar_intl::Msg;
+use oscar_text::TextLayout;
+use oscar_ui::{
+    Action, Backend, Cx, Event, Handled, Id, InputEvent, Key, PaintCx, Proposal, Rect, Role,
+    Semantics, Size, Ui, Widget,
+    widgets::{Column, TextArea},
+};
+
+include!(concat!(env!("OUT_DIR"), "/messages.rs"));
+
+pub const WIDTH: u32 = 420;
+pub const HEIGHT: u32 = 190;
+
+const ROW_PAD: u32 = 4;
+
+/// A program the launcher can start.
+#[derive(Clone)]
+pub struct Program {
+    /// Also matches what's typed.
+    pub command: &'static str,
+    pub name: Msg,
+}
+
+/// What's left to do after an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Stay,
+    Dismiss,
+    /// Start this program, by its position in the list given to `build`.
+    Launch(usize),
+}
+
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// The programs matching what's typed, best first: names starting with it, then containing it.
+/// Nothing typed matches everything, in order.
+pub fn matches(names: &[(String, &str)], query: &str) -> Vec<usize> {
+    let query = fold(query.trim());
+    let mut starts = Vec::new();
+    let mut contains = Vec::new();
+    for (index, (name, command)) in names.iter().enumerate() {
+        let (name, command) = (fold(name), fold(command));
+        if name.starts_with(&query) || command.starts_with(&query) {
+            starts.push(index);
+        } else if name.contains(&query) || command.contains(&query) {
+            contains.push(index);
+        }
+    }
+    starts.extend(contains);
+    starts
+}
+
+struct Row {
+    index: usize,
+    layout: TextLayout,
+}
+
+/// The matching programs, one highlighted.
+pub struct Results {
+    rows: Vec<Row>,
+    names: Vec<String>,
+    highlighted: usize,
+    row_height: u32,
+}
+impl Results {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            names: Vec::new(),
+            highlighted: 0,
+            row_height: 20,
+        }
+    }
+    fn show(&mut self, cx: &mut Cx, names: &[String], matching: &[usize]) {
+        let size = cx.theme().text_size;
+        let language = String::from(cx.intl().language());
+        let base = cx.interface_style(size);
+        let style = oscar_text::Style {
+            size: base.size,
+            family: base.family,
+            direction: base.direction,
+            align: base.align,
+            locale: Some(&language),
+        };
+        self.rows.clear();
+        self.names = names.into();
+        for &index in matching {
+            let layout = cx.shared_text().layout(&names[index], &style, None);
+            self.row_height = cx.to_logical(layout.height()) + ROW_PAD * 2;
+            self.rows.push(Row { index, layout });
+        }
+        self.highlighted = 0;
+    }
+    fn step(&mut self, down: bool) {
+        let count = self.rows.len();
+        if count > 0 {
+            self.highlighted = if down {
+                (self.highlighted + 1) % count
+            } else {
+                (self.highlighted + count - 1) % count
+            };
+        }
+    }
+    fn chosen(&self) -> Option<usize> {
+        self.rows.get(self.highlighted).map(|row| row.index)
+    }
+}
+impl Widget for Results {
+    fn measure(&mut self, _cx: &mut Cx, proposal: Proposal) -> Size {
+        Size {
+            width: proposal.width.unwrap_or(0),
+            height: self.rows.len() as u32 * self.row_height,
+        }
+    }
+    fn paint(&self, cx: &mut PaintCx) {
+        let width = cx.width();
+        let (selection, selected_ink, ink) =
+            (cx.theme().selection, cx.theme().selection_ink, cx.ink());
+        for (at, row) in self.rows.iter().enumerate() {
+            let y = at as i32 * self.row_height as i32;
+            let lit = at == self.highlighted;
+            if lit {
+                cx.fill(Rect::new(0, y, width, self.row_height), selection);
+            }
+            cx.text(
+                &row.layout,
+                ROW_PAD as i32 * 2,
+                y + ROW_PAD as i32,
+                if lit { selected_ink } else { ink },
+            );
+        }
+    }
+    fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+        match *event {
+            InputEvent::PointerMove { y, .. } => {
+                let at = (y.max(0) as u32 / self.row_height.max(1)) as usize;
+                if at < self.rows.len() && at != self.highlighted {
+                    self.highlighted = at;
+                    cx.repaint();
+                }
+                Handled::Yes
+            }
+            InputEvent::PointerUp { y, .. } => {
+                let at = (y.max(0) as u32 / self.row_height.max(1)) as usize;
+                if at < self.rows.len() {
+                    self.highlighted = at;
+                    let id = cx.id();
+                    cx.emit(Event::Activated(id));
+                }
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
+    }
+    fn semantics(&self) -> Semantics {
+        let mut name = String::new();
+        for row in &self.rows {
+            name.push_str(&self.names[row.index]);
+            name.push(' ');
+        }
+        Semantics {
+            role: Role::Menu,
+            name: String::from(name.trim_end()),
+            value: self
+                .chosen()
+                .map(|i| alloc::format!("{i}"))
+                .unwrap_or_default(),
+        }
+    }
+    fn action(&mut self, cx: &mut Cx, action: &Action) {
+        if *action == Action::Activate {
+            let id = cx.id();
+            cx.emit(Event::Activated(id));
+        }
+    }
+}
+
+/// The launcher's window.
+pub struct Launcher {
+    field: Id<TextArea>,
+    results: Id<Results>,
+    names: Vec<String>,
+    commands: Vec<&'static str>,
+}
+impl Launcher {
+    pub fn build<B: Backend>(ui: &mut Ui<B>, programs: &[Program]) -> Self {
+        let names: Vec<String> = programs.iter().map(|p| ui.intl().format(&p.name)).collect();
+        let commands = programs.iter().map(|p| p.command).collect();
+        let root = ui.root();
+        let body = ui.add(root, Column::new().padding(8).gap(6));
+        ui.set_flex(body, 1);
+        let field = ui.add(
+            body,
+            TextArea::field()
+                .label(m::search())
+                .submit_on_enter()
+                .max_bytes(128),
+        );
+        let results = ui.add(body, Results::new());
+        ui.focus(field);
+        let launcher = Self {
+            field,
+            results,
+            names,
+            commands,
+        };
+        launcher.refresh(ui);
+        launcher
+    }
+
+    fn refresh<B: Backend>(&self, ui: &mut Ui<B>) {
+        let query = ui.get(self.field).map(|f| f.text()).unwrap_or_default();
+        let pairs: Vec<(String, &str)> = self
+            .names
+            .iter()
+            .cloned()
+            .zip(self.commands.iter().copied())
+            .collect();
+        let matching = matches(&pairs, &query);
+        let names = &self.names;
+        ui.update(self.results, |results, cx| {
+            results.show(cx, names, &matching)
+        });
+    }
+
+    fn chosen<B: Backend>(&self, ui: &Ui<B>) -> Outcome {
+        match ui.get(self.results).and_then(|r| r.chosen()) {
+            Some(index) => Outcome::Launch(index),
+            None => Outcome::Stay,
+        }
+    }
+
+    /// Responds to one event from `Ui::wait`.
+    pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> Outcome {
+        match event {
+            Event::Changed(id) if id == self.field => {
+                self.refresh(ui);
+                Outcome::Stay
+            }
+            Event::Submitted(id) if id == self.field => self.chosen(ui),
+            Event::Activated(id) if id == self.results => self.chosen(ui),
+            Event::UnhandledKey { key: Key::Down, .. } => {
+                ui.update(self.results, |r, _| r.step(true));
+                Outcome::Stay
+            }
+            Event::UnhandledKey { key: Key::Up, .. } => {
+                ui.update(self.results, |r, _| r.step(false));
+                Outcome::Stay
+            }
+            Event::UnhandledKey {
+                key: Key::Escape, ..
+            } => Outcome::Dismiss,
+            // Clicking on another window, or closing this one, is the same as Escape.
+            Event::WindowFocus(false) | Event::CloseRequested => Outcome::Dismiss,
+            _ => Outcome::Stay,
+        }
+    }
+}
