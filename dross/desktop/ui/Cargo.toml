@@ -1,0 +1,17 @@
+[package]
+name = "oscar-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Oscar's GUI toolkit: a retained tree of controls and an event loop the application owns"
+
+[dependencies]
+oscar-desktop = { path = "../core" }
+oscar-text = { path = "../text" }
+oscar-intl = { path = "../intl" }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[dev-dependencies]
+png = "0.17"

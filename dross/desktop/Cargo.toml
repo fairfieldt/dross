@@ -1,6 +1,6 @@
 [workspace]
-members = ["core", "text", "text-native", "host", "native", "chat", "gpu", "doom"]
-default-members = ["core", "text", "text-native", "host", "chat"]
+members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "host", "native", "chat", "gpu", "doom"]
+default-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "host", "chat"]
 resolver = "2"
 
 [profile.release]

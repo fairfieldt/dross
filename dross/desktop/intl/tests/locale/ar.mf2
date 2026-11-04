@@ -1,0 +1,10 @@
+save = {{حفظ}}
+hello = {{مرحبا {$name}.}}
+files = .input {$count :number}
+  .match $count
+  0 {{لا ملفات}}
+  one {{ملف واحد}}
+  two {{ملفان}}
+  few {{{$count} ملفات}}
+  many {{{$count} ملفا}}
+  * {{{$count} ملف}}

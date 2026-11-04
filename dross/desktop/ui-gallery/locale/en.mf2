@@ -1,0 +1,13 @@
+title = {{Save File}}
+name = {{File name}}
+folder = {{Folder}}
+notes = {{Notes}}
+intro = {{Choose a name for this file. It is saved in the folder you select, and replaces any file with the same name.}}
+count = .input {$count :number}
+  .match $count
+  one {{{$count} file selected}}
+  * {{{$count} files selected}}
+saved_as = {{Saved as {$name}}}
+cancel = {{Cancel}}
+save = {{Save}}
+long_action = {{Save a Copy to Another Folder}}

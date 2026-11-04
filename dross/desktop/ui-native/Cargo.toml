@@ -1,0 +1,27 @@
+[package]
+name = "oscar-ui-native"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "oscar-ui on the dross window server"
+
+[features]
+native = ["dross-rt/runtime"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+oscar-desktop = { path = "../core" }
+oscar-desktop-native = { path = "../native" }
+oscar-text-native = { path = "../text-native" }
+oscar-ui-gallery = { path = "../ui-gallery" }
+oscar-chat-window = { path = "../chat-window" }
+dross-rt = { path = "../../user/rt", default-features = false }
+dross-abi = { path = "../../abi" }
+
+[[bin]]
+name = "oscar-uicheck"
+required-features = ["native"]
+test = false
+bench = false

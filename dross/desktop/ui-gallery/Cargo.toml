@@ -1,0 +1,17 @@
+[package]
+name = "oscar-ui-gallery"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Windows that exercise every control, shared by host tests and the native check"
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[dev-dependencies]
+png = "0.17"

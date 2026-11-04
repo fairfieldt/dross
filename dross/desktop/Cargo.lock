@@ -198,6 +198,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
+name = "fixed_decimal"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2214fb00f669ee96bee5bb29dfb1ddabe058b2bc426817efc79afa03c9bc55ae"
+dependencies = [
+ "displaydoc",
+ "smallvec",
+ "writeable",
+]
+
+[[package]]
 name = "flate2"
 version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -372,6 +383,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_decimal"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1150ad5e272740670464934ee76facda43ef2e11f85c27b7ba76ccb33edf2d05"
+dependencies = [
+ "displaydoc",
+ "fixed_decimal",
+ "icu_decimal_data",
+ "icu_locale_core",
+ "icu_locale_fallback",
+ "icu_plurals",
+ "icu_provider",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_decimal_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5595ab78370d48abd24a062f3db115d5108dd0b65634352036cae532aebb0df8"
+
+[[package]]
 name = "icu_locale_core"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -424,6 +458,25 @@ name = "icu_normalizer_data"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc"
+
+[[package]]
+name = "icu_plurals"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ef046647b445acf95ce0f8083fa292467d3df649959fa9a20f3f8abfd957c5d"
+dependencies = [
+ "fixed_decimal",
+ "icu_locale_fallback",
+ "icu_plurals_data",
+ "icu_provider",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_plurals_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43ff7df2c1a1d41588a6ddcba354d513d4a3e10eec22c06fe56d13c12a848ea"
 
 [[package]]
 name = "icu_properties"
@@ -712,10 +765,25 @@ dependencies = [
 name = "oscar-chat"
 version = "0.1.0"
 dependencies = [
- "dross-abi",
  "dross-rt",
- "oscar-desktop",
+ "oscar-chat-window",
+ "oscar-intl",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
  "serde_json",
+]
+
+[[package]]
+name = "oscar-chat-window"
+version = "0.1.0"
+dependencies = [
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-ui",
+ "png",
 ]
 
 [[package]]
@@ -767,6 +835,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-intl"
+version = "0.1.0"
+dependencies = [
+ "fixed_decimal",
+ "icu_decimal",
+ "icu_locale_core",
+ "icu_plurals",
+ "oscar-msgc",
+ "writeable",
+]
+
+[[package]]
+name = "oscar-msgc"
+version = "0.1.0"
+
+[[package]]
 name = "oscar-text"
 version = "0.1.0"
 dependencies = [
@@ -784,6 +868,44 @@ dependencies = [
  "dross-abi",
  "dross-rt",
  "oscar-text",
+]
+
+[[package]]
+name = "oscar-ui"
+version = "0.1.0"
+dependencies = [
+ "oscar-desktop",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "png",
+]
+
+[[package]]
+name = "oscar-ui-gallery"
+version = "0.1.0"
+dependencies = [
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-ui",
+ "png",
+]
+
+[[package]]
+name = "oscar-ui-native"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-chat-window",
+ "oscar-desktop",
+ "oscar-desktop-native",
+ "oscar-intl",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-gallery",
 ]
 
 [[package]]

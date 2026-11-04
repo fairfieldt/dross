@@ -1,0 +1,145 @@
+use crate::{
+    Action, Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics,
+    Size, Widget, widget::DefaultRole,
+};
+use alloc::string::String;
+use oscar_text::TextLayout;
+
+const PAD_X: u32 = 10;
+const PAD_Y: u32 = 4;
+
+pub struct Button {
+    message: Msg,
+    text: Option<String>,
+    layout: Option<TextLayout>,
+    pressed: bool,
+    role: DefaultRole,
+}
+impl Button {
+    pub fn new(message: Msg) -> Self {
+        Self {
+            message,
+            text: None,
+            layout: None,
+            pressed: false,
+            role: DefaultRole::None,
+        }
+    }
+    /// Enter activates it when no control takes the key.
+    pub fn default(mut self) -> Self {
+        self.role = DefaultRole::Default;
+        self
+    }
+    /// Escape activates it.
+    pub fn cancel(mut self) -> Self {
+        self.role = DefaultRole::Cancel;
+        self
+    }
+    fn ensure_layout(&mut self, cx: &mut Cx) {
+        if self.layout.is_none() {
+            let text = cx.format(&self.message);
+            let size = cx.theme().text_size;
+            let language = alloc::string::ToString::to_string(cx.intl().language());
+            let style = oscar_text::Style {
+                locale: Some(&language),
+                ..cx.interface_style(size)
+            };
+            self.layout = Some(cx.text_system().layout(&text, &style, None));
+            self.text = Some(text);
+        }
+    }
+    fn activate(cx: &mut Cx) {
+        let id = cx.id();
+        cx.emit(Event::Activated(id));
+    }
+}
+impl Widget for Button {
+    fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {
+        self.ensure_layout(cx);
+        let layout = self.layout.as_ref().unwrap();
+        Size {
+            width: cx.to_logical(layout.width()) + PAD_X * 2,
+            height: cx.to_logical(layout.height()) + PAD_Y * 2,
+        }
+    }
+    fn paint(&self, cx: &mut PaintCx) {
+        let (w, h) = (cx.width(), cx.height());
+        let face = cx.theme().face;
+        cx.bevel(Rect::new(0, 0, w, h), face, self.pressed);
+        if let Some(layout) = &self.layout {
+            let scale = cx.scale() as i32;
+            let shift = i32::from(self.pressed);
+            let ink = cx.ink();
+            let x = (w as i32 * scale - layout.width() as i32) / 2 / scale + shift;
+            let y = (h as i32 * scale - layout.height() as i32) / 2 / scale + shift;
+            cx.text(layout, x, y, ink);
+        }
+        if cx.focused() && w >= 6 && h >= 6 {
+            cx.focus_ring(Rect::new(3, 3, w - 6, h - 6));
+        }
+    }
+    fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+        match event {
+            InputEvent::PointerDown { .. } => {
+                self.pressed = true;
+                cx.capture_pointer();
+                cx.repaint();
+                Handled::Yes
+            }
+            InputEvent::PointerMove { x, y } => {
+                let size = cx.size();
+                let inside =
+                    *x >= 0 && *y >= 0 && (*x as u32) < size.width && (*y as u32) < size.height;
+                if self.pressed != inside && cx.has_capture() {
+                    self.pressed = inside;
+                    cx.repaint();
+                }
+                Handled::Yes
+            }
+            InputEvent::PointerUp { x, y } => {
+                let size = cx.size();
+                let inside =
+                    *x >= 0 && *y >= 0 && (*x as u32) < size.width && (*y as u32) < size.height;
+                let was_pressed = core::mem::replace(&mut self.pressed, false);
+                cx.release_pointer();
+                cx.repaint();
+                if was_pressed && inside {
+                    Self::activate(cx);
+                }
+                Handled::Yes
+            }
+            InputEvent::Key {
+                key: Key::Enter, ..
+            } => {
+                Self::activate(cx);
+                Handled::Yes
+            }
+            InputEvent::Text(" ") => {
+                Self::activate(cx);
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
+    }
+    fn focusable(&self) -> bool {
+        true
+    }
+    fn baseline(&self) -> Option<i32> {
+        self.layout.as_ref().map(|l| l.baseline() + PAD_Y as i32)
+    }
+    fn semantics(&self) -> Semantics {
+        Semantics {
+            role: Role::Button,
+            name: self.text.clone().unwrap_or_default(),
+            value: String::new(),
+        }
+    }
+    fn action(&mut self, cx: &mut Cx, action: &Action) {
+        if *action == Action::Activate {
+            Self::activate(cx);
+        }
+    }
+    fn default_role(&self) -> DefaultRole {
+        self.role
+    }
+}

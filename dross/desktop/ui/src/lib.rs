@@ -1,0 +1,32 @@
+//! Oscar's GUI toolkit. The toolkit keeps a tree of controls; the application owns the loop,
+//! pulling [`Event`]s with [`Ui::wait`], so its state stays its own and no callbacks run.
+//! `no_std + alloc`: the same code runs natively, in Linux programs and in tests.
+//!
+//! All coordinates in the API are logical pixels, physical pixels divided by an integer scale.
+//! Text is never passed as a bare string that came from the program: `Label::new` takes a [`Msg`],
+//! and `Label::plain` is for content that isn't the program's own words.
+#![no_std]
+
+extern crate alloc;
+
+pub mod backend;
+mod paint;
+mod theme;
+mod tree;
+mod ui;
+mod widget;
+pub mod widgets;
+
+pub use backend::{Backend, BackendError, BackendEvent, Headless};
+pub use oscar_desktop::canvas::Rect;
+pub use oscar_desktop::protocol::{Input, Key, Mods};
+pub use oscar_intl::{Dir, Intl, Msg};
+pub use oscar_text::TextSystem;
+pub use paint::PaintCx;
+pub use theme::Theme;
+pub use tree::{AnyId, Id};
+pub use ui::{Event, Info, Ui, UiOptions};
+pub use widget::{
+    Action, Container, Cx, DefaultRole, Handled, InputEvent, Proposal, Role, Semantics, Size,
+    Widget,
+};

@@ -1,0 +1,862 @@
+//! The window: the tree, the frame cycle and input routing.
+use crate::{
+    Action, AnyId, Backend, BackendError, BackendEvent, Container, Handled, Id, Input, InputEvent,
+    Key, Mods, PaintCx, Proposal, Rect, Role, Size, Theme, Widget,
+    tree::{self, Tree},
+    widget::{Cx, DefaultRole, Shared},
+    widgets::Column,
+};
+use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
+use core::any::Any;
+use oscar_desktop::canvas::Canvas;
+use oscar_intl::Intl;
+use oscar_text::TextSystem;
+
+/// What the application hears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A button or menu item was used.
+    Activated(AnyId),
+    /// A control's value changed.
+    Changed(AnyId),
+    /// Enter in a text control that asks for it.
+    Submitted(AnyId),
+    /// A key no control wanted, such as Page Up in a window whose list lacks focus.
+    UnhandledKey {
+        key: Key,
+        mods: Mods,
+    },
+    CloseRequested,
+    WindowFocus(bool),
+    /// Another thread called the program's waker.
+    Woken,
+    /// A watched channel is readable.
+    Ready(u32),
+    /// The deadline passed to [`Ui::wait`].
+    Timeout,
+}
+
+pub struct UiOptions {
+    /// In physical pixels.
+    pub width: u32,
+    pub height: u32,
+    pub scale: u32,
+    pub text: TextSystem,
+    pub intl: Intl,
+}
+
+/// What a query finds out about a control.
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub id: AnyId,
+    pub role: Role,
+    pub name: String,
+    pub value: String,
+    pub enabled: bool,
+    pub focused: bool,
+    /// In window coordinates.
+    pub rect: Rect,
+}
+
+pub struct Ui<B: Backend> {
+    backend: B,
+    tree: Tree,
+    shared: Shared,
+    canvas: Canvas,
+    root: u32,
+    pointer: (i32, i32),
+    pointer_down: bool,
+    last_click: Option<(i32, i32, u64, u8)>,
+    /// Inputs applied since the last frame.
+    since_frame: usize,
+    width: u32,
+    height: u32,
+}
+
+// Bounded work per wake, so a flood of input can't starve painting.
+const BATCH: usize = 32;
+const DOUBLE_CLICK: u64 = 400_000_000;
+
+impl<B: Backend> Ui<B> {
+    pub fn open(backend: B, options: UiOptions) -> Result<Self, BackendError> {
+        let scale = options.scale.max(1);
+        let canvas =
+            Canvas::new(options.width, options.height).map_err(|_| BackendError::Protocol)?;
+        let language = String::from(options.intl.language());
+        let mut tree = Tree::default();
+        let theme = Theme::default();
+        // The root's background is what damaged areas are repainted over.
+        let (root, _) = tree.insert(Box::new(Column::new().background(theme.face)), None);
+        let (width, height) = (options.width / scale, options.height / scale);
+        let mut ui = Self {
+            backend,
+            tree,
+            shared: Shared {
+                text: options.text,
+                intl: options.intl,
+                theme,
+                scale,
+                events: VecDeque::new(),
+                needs_layout: true,
+                damage: Vec::new(),
+                focus: None,
+                capture: None,
+                window_focused: true,
+                now: 0,
+                language,
+            },
+            canvas,
+            root,
+            pointer: (-1, -1),
+            pointer_down: false,
+            last_click: None,
+            since_frame: 0,
+            width,
+            height,
+        };
+        ui.shared.now = ui.backend.now();
+        ui.shared.add_damage(Rect::new(0, 0, width, height));
+        Ok(ui)
+    }
+
+    /// The top-level column.
+    pub fn root(&self) -> Id<Column> {
+        tree::typed(self.root, self.tree.nodes[self.root as usize].generation)
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+    pub fn intl(&self) -> &Intl {
+        &self.shared.intl
+    }
+    pub fn text_system(&mut self) -> &mut TextSystem {
+        &mut self.shared.text
+    }
+    pub fn theme(&self) -> &Theme {
+        &self.shared.theme
+    }
+    pub fn canvas(&self) -> &Canvas {
+        &self.canvas
+    }
+
+    /// Adds a control at the end of a container. If the parent is gone, the control is added
+    /// nowhere and its handle finds nothing.
+    pub fn add<C: Container, W: Widget>(&mut self, parent: Id<C>, widget: W) -> Id<W> {
+        let parent_id = AnyId::from(parent);
+        if !self.tree.valid(parent_id) {
+            return tree::typed(u32::MAX, 0);
+        }
+        let (index, generation) = self.tree.insert(Box::new(widget), Some(parent.index));
+        self.tree.invalidate(index);
+        self.shared.needs_layout = true;
+        tree::typed(index, generation)
+    }
+
+    /// Removes a control and everything inside it. Stale handles are ignored.
+    pub fn remove(&mut self, id: impl Into<AnyId>) {
+        let id = id.into();
+        if !self.tree.valid(id) || id.index == self.root {
+            return;
+        }
+        let parent = self.tree.nodes[id.index as usize].parent;
+        let mut gone = vec![id.index];
+        let mut at = 0;
+        while at < gone.len() {
+            gone.extend_from_slice(&self.tree.nodes[gone[at] as usize].children);
+            at += 1;
+        }
+        if self.shared.focus.is_some_and(|f| gone.contains(&f)) {
+            set_focus(&mut self.tree, &mut self.shared, None);
+        }
+        if self.shared.capture.is_some_and(|c| gone.contains(&c)) {
+            self.shared.capture = None;
+        }
+        let (x, y) = self.tree.origin(id.index);
+        let rect = self.tree.nodes[id.index as usize].rect;
+        self.shared.add_damage(Rect::new(x, y, rect.w, rect.h));
+        self.tree.remove(id.index);
+        if let Some(parent) = parent {
+            self.tree.invalidate(parent);
+            self.shared.needs_layout = true;
+        }
+    }
+
+    /// Reads a control. `None` for a stale handle.
+    pub fn get<W: Widget>(&self, id: Id<W>) -> Option<&W> {
+        let node = self.tree.nodes.get(id.index as usize)?;
+        if !self.tree.valid(id.into()) {
+            return None;
+        }
+        (node.widget.as_deref()? as &dyn Any).downcast_ref()
+    }
+
+    /// Changes a control, with access to the toolkit, and redraws and re-measures it.
+    pub fn update<W: Widget, R>(
+        &mut self,
+        id: Id<W>,
+        change: impl FnOnce(&mut W, &mut Cx) -> R,
+    ) -> Option<R> {
+        if !self.tree.valid(id.into()) {
+            return None;
+        }
+        let mut widget = self.tree.nodes[id.index as usize].widget.take()?;
+        let result = {
+            let mut cx = Cx {
+                tree: &mut self.tree,
+                shared: &mut self.shared,
+                node: id.index,
+            };
+            let result = (&mut *widget as &mut dyn Any)
+                .downcast_mut()
+                .map(|w| change(w, &mut cx));
+            cx.relayout();
+            cx.repaint();
+            result
+        };
+        self.tree.nodes[id.index as usize].widget = Some(widget);
+        result
+    }
+
+    /// Sets how a control shares spare room along its parent's axis.
+    pub fn set_flex(&mut self, id: impl Into<AnyId>, flex: u16) {
+        let id = id.into();
+        if self.tree.valid(id) {
+            self.tree.nodes[id.index as usize].params.flex = flex;
+            self.tree.invalidate(id.index);
+            self.shared.needs_layout = true;
+        }
+    }
+
+    /// Sets the smallest size a control may have. Prefer sizes from the text it holds.
+    pub fn set_min_size(&mut self, id: impl Into<AnyId>, width: u32, height: u32) {
+        let id = id.into();
+        if self.tree.valid(id) {
+            let params = &mut self.tree.nodes[id.index as usize].params;
+            params.min_width = width;
+            params.min_height = height;
+            self.tree.invalidate(id.index);
+            self.shared.needs_layout = true;
+        }
+    }
+
+    pub fn set_enabled(&mut self, id: impl Into<AnyId>, enabled: bool) {
+        let id = id.into();
+        if !self.tree.valid(id) || self.tree.nodes[id.index as usize].enabled == enabled {
+            return;
+        }
+        self.tree.nodes[id.index as usize].enabled = enabled;
+        if !enabled && self.shared.focus == Some(id.index) {
+            set_focus(&mut self.tree, &mut self.shared, None);
+        }
+        let (x, y) = self.tree.origin(id.index);
+        let rect = self.tree.nodes[id.index as usize].rect;
+        self.shared.add_damage(Rect::new(x, y, rect.w, rect.h));
+    }
+
+    pub fn focus(&mut self, id: impl Into<AnyId>) {
+        let id = id.into();
+        if self.tree.valid(id) && focusable(&self.tree, id.index) {
+            set_focus(&mut self.tree, &mut self.shared, Some(id.index));
+        }
+    }
+
+    /// The next event, doing layout, painting and input routing meanwhile. Sleeps only when
+    /// nothing is pending, until `deadline` in the backend's clock.
+    pub fn wait(&mut self, deadline: u64) -> Result<Event, BackendError> {
+        loop {
+            if let Some(event) = self.shared.events.pop_front() {
+                return Ok(event);
+            }
+            self.shared.now = self.backend.now();
+            self.pump()?;
+            // Each input can produce an event, so a flood mustn't keep painting away.
+            if self.since_frame >= BATCH {
+                self.frame()?;
+            }
+            if !self.shared.events.is_empty() {
+                continue;
+            }
+            self.fire_timers();
+            if !self.shared.events.is_empty() {
+                continue;
+            }
+            self.frame()?;
+            if !self.shared.events.is_empty() {
+                continue;
+            }
+            let now = self.backend.now();
+            if now >= deadline {
+                return Ok(Event::Timeout);
+            }
+            let next = self.next_timer().map_or(deadline, |t| t.min(deadline));
+            self.backend.wait(next)?;
+        }
+    }
+
+    /// Reads what the window server sent, up to the first thing the application must see: it
+    /// answers each event before later input is applied, so text typed after Enter can't land
+    /// in the field that Enter just submitted.
+    fn pump(&mut self) -> Result<(), BackendError> {
+        for _ in 0..BATCH {
+            if !self.shared.events.is_empty() {
+                return Ok(());
+            }
+            let Some(event) = self.backend.poll()? else {
+                return Ok(());
+            };
+            match event {
+                BackendEvent::Input(input) => {
+                    self.since_frame = self.since_frame.saturating_add(1);
+                    self.input(input);
+                }
+                BackendEvent::Focus(focused) => {
+                    self.shared.window_focused = focused;
+                    self.shared.events.push_back(Event::WindowFocus(focused));
+                    if let Some(focus) = self.shared.focus {
+                        let event = if focused {
+                            InputEvent::FocusIn
+                        } else {
+                            InputEvent::FocusOut
+                        };
+                        dispatch(&mut self.tree, &mut self.shared, focus, &event);
+                    }
+                }
+                BackendEvent::CloseRequested => self.shared.events.push_back(Event::CloseRequested),
+                BackendEvent::Woken => self.shared.events.push_back(Event::Woken),
+                BackendEvent::Ready(source) => self.shared.events.push_back(Event::Ready(source)),
+            }
+        }
+        Ok(())
+    }
+
+    fn next_timer(&self) -> Option<u64> {
+        self.tree
+            .nodes
+            .iter()
+            .filter(|n| n.live)
+            .filter_map(|n| n.timer)
+            .min()
+    }
+
+    fn fire_timers(&mut self) {
+        let now = self.shared.now;
+        for index in 0..self.tree.nodes.len() {
+            let node = &mut self.tree.nodes[index];
+            if node.live && node.timer.is_some_and(|t| t <= now) {
+                node.timer = None;
+                let Some(mut widget) = node.widget.take() else {
+                    continue;
+                };
+                let mut cx = Cx {
+                    tree: &mut self.tree,
+                    shared: &mut self.shared,
+                    node: index as u32,
+                };
+                widget.timer(&mut cx);
+                self.tree.nodes[index].widget = Some(widget);
+            }
+        }
+    }
+
+    /// Lays out and paints what changed, if the previous frame was taken. Changes wait and
+    /// coalesce until it has been.
+    pub fn frame(&mut self) -> Result<(), BackendError> {
+        self.since_frame = 0;
+        if self.shared.needs_layout {
+            self.layout();
+        }
+        if self.shared.damage.is_empty() || !self.backend.can_present() {
+            return Ok(());
+        }
+        let bounds = Rect::new(0, 0, self.width, self.height);
+        let damage: Vec<Rect> = core::mem::take(&mut self.shared.damage)
+            .into_iter()
+            .map(|r| r.intersect(bounds))
+            .filter(|r| r.w != 0 && r.h != 0)
+            .collect();
+        if damage.is_empty() {
+            return Ok(());
+        }
+        let scale = self.shared.scale;
+        let mut physical = Vec::with_capacity(damage.len());
+        for rect in &damage {
+            let clip = Rect::new(
+                rect.x * scale as i32,
+                rect.y * scale as i32,
+                rect.w * scale,
+                rect.h * scale,
+            );
+            physical.push(clip);
+            self.paint_node(self.root, (0, 0), clip);
+        }
+        self.backend
+            .present(self.canvas.pixels(), self.canvas.width(), &physical)
+    }
+
+    fn layout(&mut self) {
+        self.shared.needs_layout = false;
+        let proposal = Proposal {
+            width: Some(self.width),
+            height: Some(self.height),
+        };
+        measure_node(&mut self.tree, &mut self.shared, self.root, proposal);
+        arrange_node(
+            &mut self.tree,
+            &mut self.shared,
+            self.root,
+            Rect::new(0, 0, self.width, self.height),
+        );
+    }
+
+    /// Paints a control and its children, in physical pixels, parents first.
+    fn paint_node(&mut self, index: u32, parent_origin: (i32, i32), clip: Rect) {
+        let node = &self.tree.nodes[index as usize];
+        let scale = self.shared.scale;
+        let origin = (
+            parent_origin
+                .0
+                .saturating_add(node.rect.x.saturating_mul(scale as i32)),
+            parent_origin
+                .1
+                .saturating_add(node.rect.y.saturating_mul(scale as i32)),
+        );
+        let area = Rect::new(origin.0, origin.1, node.rect.w * scale, node.rect.h * scale);
+        let clip = clip.intersect(area);
+        if clip.w == 0 || clip.h == 0 {
+            return;
+        }
+        let Some(widget) = node.widget.as_deref() else {
+            return;
+        };
+        let mut cx = PaintCx {
+            canvas: &mut self.canvas,
+            text: &mut self.shared.text,
+            theme: &self.shared.theme,
+            scale,
+            origin,
+            clip,
+            width: node.rect.w,
+            height: node.rect.h,
+            focused: self.shared.focus == Some(index),
+            window_focused: self.shared.window_focused,
+            enabled: node.enabled,
+        };
+        widget.paint(&mut cx);
+        let count = self.tree.nodes[index as usize].children.len();
+        for at in 0..count {
+            let child = self.tree.nodes[index as usize].children[at];
+            self.paint_node(child, origin, clip);
+        }
+    }
+
+    /// Routes one input from the window server. Public so that tests and synthetic input
+    /// follow the same path as real input.
+    pub fn input(&mut self, input: Input) {
+        match input {
+            Input::Pointer { x, y, down } => self.pointer(x, y, down),
+            Input::Key { key, mods } => self.key(key, mods),
+            Input::KeyboardState { .. } => {}
+        }
+    }
+
+    fn pointer(&mut self, x: i32, y: i32, down: bool) {
+        let scale = self.shared.scale as i32;
+        let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
+        let was_down = core::mem::replace(&mut self.pointer_down, down);
+        let moved = self.pointer != (x, y);
+        self.pointer = (x, y);
+        let target = self
+            .shared
+            .capture
+            .or_else(|| hit(&self.tree, self.root, x, y));
+        let Some(target) = target else {
+            return;
+        };
+        let (ox, oy) = self.tree.origin(target);
+        let (lx, ly) = (x.saturating_sub(ox), y.saturating_sub(oy));
+        if down && !was_down {
+            let now = self.backend.now();
+            let clicks = match self.last_click {
+                Some((cx, cy, at, count))
+                    if (cx - x).abs() <= 4
+                        && (cy - y).abs() <= 4
+                        && now.saturating_sub(at) <= DOUBLE_CLICK =>
+                {
+                    count % 3 + 1
+                }
+                _ => 1,
+            };
+            self.last_click = Some((x, y, now, clicks));
+            // A press moves focus to the nearest focusable control, or clears it.
+            let focus = focus_ancestor(&self.tree, target);
+            if focus != self.shared.focus {
+                set_focus(&mut self.tree, &mut self.shared, focus);
+            }
+            dispatch(
+                &mut self.tree,
+                &mut self.shared,
+                target,
+                &InputEvent::PointerDown {
+                    x: lx,
+                    y: ly,
+                    clicks,
+                },
+            );
+        } else if !down && was_down {
+            dispatch(
+                &mut self.tree,
+                &mut self.shared,
+                target,
+                &InputEvent::PointerUp { x: lx, y: ly },
+            );
+            self.shared.capture = None;
+        } else if moved {
+            dispatch(
+                &mut self.tree,
+                &mut self.shared,
+                target,
+                &InputEvent::PointerMove { x: lx, y: ly },
+            );
+        }
+    }
+
+    fn key(&mut self, key: Key, mods: Mods) {
+        if key == Key::Tab {
+            self.move_focus(mods.has(Mods::SHIFT));
+            return;
+        }
+        let mut handled = Handled::No;
+        if let Some(focus) = self.shared.focus {
+            // Keys bubble from the focused control toward the root.
+            let mut at = Some(focus);
+            while let Some(index) = at {
+                let event = match key {
+                    Key::Character(c) if !mods.has(Mods::CTRL) && !mods.has(Mods::ALT) => {
+                        let mut buffer = [0u8; 4];
+                        let text: &str = c.encode_utf8(&mut buffer);
+                        dispatch_text(&mut self.tree, &mut self.shared, index, text)
+                    }
+                    _ => dispatch(
+                        &mut self.tree,
+                        &mut self.shared,
+                        index,
+                        &InputEvent::Key { key, mods },
+                    ),
+                };
+                if event == Handled::Yes {
+                    handled = Handled::Yes;
+                    break;
+                }
+                at = self.tree.nodes[index as usize].parent;
+            }
+        }
+        if handled == Handled::No {
+            let role = match key {
+                Key::Enter => Some(DefaultRole::Default),
+                Key::Escape => Some(DefaultRole::Cancel),
+                _ => None,
+            };
+            if let Some(index) = role.and_then(|role| find_default(&self.tree, self.root, role)) {
+                self.invoke_index(index, &Action::Activate);
+                return;
+            }
+            self.shared
+                .events
+                .push_back(Event::UnhandledKey { key, mods });
+        }
+    }
+
+    fn move_focus(&mut self, backward: bool) {
+        let mut order = Vec::new();
+        collect_focusable(&self.tree, self.root, &mut order);
+        if order.is_empty() {
+            return;
+        }
+        let at = self
+            .shared
+            .focus
+            .and_then(|f| order.iter().position(|o| *o == f));
+        let next = match (at, backward) {
+            (Some(at), false) => (at + 1) % order.len(),
+            (Some(at), true) => (at + order.len() - 1) % order.len(),
+            (None, false) => 0,
+            (None, true) => order.len() - 1,
+        };
+        set_focus(&mut self.tree, &mut self.shared, Some(order[next]));
+    }
+
+    /// Every control in the tree, in tab order.
+    fn all(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut pending = vec![self.root];
+        while let Some(index) = pending.pop() {
+            out.push(index);
+            pending.extend(self.tree.nodes[index as usize].children.iter().rev());
+        }
+        out
+    }
+
+    fn info_of(&self, index: u32) -> Option<Info> {
+        let node = &self.tree.nodes[index as usize];
+        let semantics = node.widget.as_ref()?.semantics();
+        let (x, y) = self.tree.origin(index);
+        Some(Info {
+            id: self.tree.any_id(index),
+            role: semantics.role,
+            name: semantics.name,
+            value: semantics.value,
+            enabled: node.enabled,
+            focused: self.shared.focus == Some(index),
+            rect: Rect::new(x, y, node.rect.w, node.rect.h),
+        })
+    }
+
+    /// A description of every control, for tests. Lays out first.
+    pub fn describe(&mut self) -> Vec<Info> {
+        if self.shared.needs_layout {
+            self.layout();
+        }
+        self.all()
+            .into_iter()
+            .filter_map(|index| self.info_of(index))
+            .collect()
+    }
+
+    /// The first control with this role and name, ignoring the marks that isolate values.
+    pub fn find(&mut self, role: Role, name: &str) -> Option<Info> {
+        self.describe().into_iter().find(|info| {
+            info.role == role
+                && info
+                    .name
+                    .chars()
+                    .filter(|c| !matches!(c, '\u{2068}' | '\u{2069}'))
+                    .eq(name.chars())
+        })
+    }
+
+    /// Performs an action as assistive technology or a test would.
+    pub fn invoke(&mut self, id: AnyId, action: Action) {
+        if self.tree.valid(id) && self.tree.nodes[id.index as usize].enabled {
+            self.invoke_index(id.index, &action);
+        }
+    }
+
+    fn invoke_index(&mut self, index: u32, action: &Action) {
+        let Some(mut widget) = self.tree.nodes[index as usize].widget.take() else {
+            return;
+        };
+        let mut cx = Cx {
+            tree: &mut self.tree,
+            shared: &mut self.shared,
+            node: index,
+        };
+        widget.action(&mut cx, action);
+        self.tree.nodes[index as usize].widget = Some(widget);
+    }
+
+    /// True when nothing is waiting to be laid out or painted.
+    pub fn is_clean(&self) -> bool {
+        !self.shared.needs_layout && self.shared.damage.is_empty()
+    }
+
+    /// For tests: a control's name and text as a debug string.
+    pub fn summary(&mut self) -> String {
+        let mut out = String::new();
+        for info in self.describe() {
+            if !info.name.is_empty() || !info.value.is_empty() {
+                out.push_str(&alloc::format!(
+                    "{:?} {:?} {:?}\n",
+                    info.role,
+                    info.name,
+                    info.value
+                ));
+            }
+        }
+        out
+    }
+}
+
+fn focusable(tree: &Tree, index: u32) -> bool {
+    let node = &tree.nodes[index as usize];
+    node.enabled && node.widget.as_ref().is_some_and(|w| w.focusable())
+}
+
+fn focus_ancestor(tree: &Tree, mut index: u32) -> Option<u32> {
+    loop {
+        if focusable(tree, index) {
+            return Some(index);
+        }
+        index = tree.nodes[index as usize].parent?;
+    }
+}
+
+fn collect_focusable(tree: &Tree, index: u32, out: &mut Vec<u32>) {
+    let node = &tree.nodes[index as usize];
+    if !node.enabled {
+        return;
+    }
+    if focusable(tree, index) {
+        out.push(index);
+    }
+    for child in &node.children {
+        collect_focusable(tree, *child, out);
+    }
+}
+
+fn find_default(tree: &Tree, index: u32, role: DefaultRole) -> Option<u32> {
+    let node = &tree.nodes[index as usize];
+    if node.enabled
+        && node
+            .widget
+            .as_ref()
+            .is_some_and(|w| w.default_role() == role)
+    {
+        return Some(index);
+    }
+    node.children
+        .iter()
+        .find_map(|child| find_default(tree, *child, role))
+}
+
+fn hit(tree: &Tree, index: u32, x: i32, y: i32) -> Option<u32> {
+    let node = &tree.nodes[index as usize];
+    let (lx, ly) = (x.saturating_sub(node.rect.x), y.saturating_sub(node.rect.y));
+    if lx < 0 || ly < 0 || lx as u32 >= node.rect.w || ly as u32 >= node.rect.h || !node.enabled {
+        return None;
+    }
+    // Later children draw on top.
+    for child in node.children.iter().rev() {
+        if let Some(found) = hit(tree, *child, lx, ly) {
+            return Some(found);
+        }
+    }
+    Some(index)
+}
+
+pub(crate) fn dispatch(
+    tree: &mut Tree,
+    shared: &mut Shared,
+    index: u32,
+    event: &InputEvent,
+) -> Handled {
+    let Some(mut widget) = tree
+        .nodes
+        .get_mut(index as usize)
+        .and_then(|n| n.widget.take())
+    else {
+        return Handled::No;
+    };
+    let mut cx = Cx {
+        tree,
+        shared,
+        node: index,
+    };
+    let handled = widget.event(&mut cx, event);
+    if tree.nodes[index as usize].live {
+        tree.nodes[index as usize].widget = Some(widget);
+    }
+    handled
+}
+
+fn dispatch_text(tree: &mut Tree, shared: &mut Shared, index: u32, text: &str) -> Handled {
+    dispatch(tree, shared, index, &InputEvent::Text(text))
+}
+
+pub(crate) fn set_focus(tree: &mut Tree, shared: &mut Shared, focus: Option<u32>) {
+    let previous = core::mem::replace(&mut shared.focus, focus);
+    if previous == focus {
+        return;
+    }
+    if let Some(previous) = previous {
+        dispatch(tree, shared, previous, &InputEvent::FocusOut);
+        damage_node(tree, shared, previous);
+    }
+    if let Some(focus) = focus {
+        dispatch(tree, shared, focus, &InputEvent::FocusIn);
+        damage_node(tree, shared, focus);
+    }
+}
+
+fn damage_node(tree: &Tree, shared: &mut Shared, index: u32) {
+    let node = &tree.nodes[index as usize];
+    if node.live {
+        let (x, y) = tree.origin(index);
+        shared.add_damage(Rect::new(x, y, node.rect.w, node.rect.h));
+    }
+}
+
+pub(crate) fn measure_node(
+    tree: &mut Tree,
+    shared: &mut Shared,
+    index: u32,
+    proposal: Proposal,
+) -> Size {
+    let node = &tree.nodes[index as usize];
+    for entry in node.measures.iter().flatten() {
+        if entry.0 == proposal {
+            return entry.1;
+        }
+    }
+    let params = node.params;
+    let Some(mut widget) = tree.nodes[index as usize].widget.take() else {
+        return Size::default();
+    };
+    let mut size = {
+        let mut cx = Cx {
+            tree,
+            shared,
+            node: index,
+        };
+        widget.measure(&mut cx, proposal)
+    };
+    size.width = size.width.max(params.min_width);
+    size.height = size.height.max(params.min_height);
+    let node = &mut tree.nodes[index as usize];
+    node.widget = Some(widget);
+    node.measures[1] = node.measures[0];
+    node.measures[0] = Some((proposal, size));
+    size
+}
+
+pub(crate) fn arrange_node(tree: &mut Tree, shared: &mut Shared, index: u32, rect: Rect) {
+    let node = &tree.nodes[index as usize];
+    let old = node.rect;
+    let resized = old.w != rect.w || old.h != rect.h;
+    let moved = old.x != rect.x || old.y != rect.y;
+    if moved || resized {
+        // The old area needs its background back, and the new area needs this control.
+        if old.w != 0 && old.h != 0 {
+            let (x, y) = tree.origin(index);
+            shared.add_damage(Rect::new(x, y, old.w, old.h));
+        }
+        tree.nodes[index as usize].rect = rect;
+        let (x, y) = tree.origin(index);
+        shared.add_damage(Rect::new(x, y, rect.w, rect.h));
+    }
+    if !resized && !tree.nodes[index as usize].needs_arrange {
+        return;
+    }
+    tree.nodes[index as usize].needs_arrange = false;
+    let Some(mut widget) = tree.nodes[index as usize].widget.take() else {
+        return;
+    };
+    {
+        let mut cx = Cx {
+            tree,
+            shared,
+            node: index,
+        };
+        widget.arrange(
+            &mut cx,
+            Size {
+                width: rect.w,
+                height: rect.h,
+            },
+        );
+    }
+    tree.nodes[index as usize].widget = Some(widget);
+}

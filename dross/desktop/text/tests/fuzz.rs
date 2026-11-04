@@ -180,3 +180,76 @@ fn many_lines() {
 fn many_zero_width_joiners() {
     bounded("joiners", &"\u{1F468}\u{200D}".repeat(2048));
 }
+
+#[test]
+fn random_edits() {
+    use oscar_text::EditOp::*;
+    let rounds = env::var("TEXT_FUZZ_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200u64);
+    let trace = env::var_os("TEXT_FUZZ_TRACE").is_some();
+    let mut system = system();
+    for seed in 1..=rounds {
+        let mut rng = Rng(seed.wrapping_mul(0xD1342543DE82EF95) | 1);
+        let length = rng.below(40);
+        let start = text(&mut rng, length);
+        let mut editor = system.editor(&Style::default());
+        editor.set_text(&start);
+        editor.set_width((rng.below(2) == 0).then(|| rng.below(200) as u32));
+        for _ in 0..40 {
+            let extend = rng.below(3) == 0;
+            let (x, y) = (rng.below(300) as f32, rng.below(100) as f32);
+            let insert = text(&mut rng, 6);
+            let op = match rng.below(22) {
+                0 => Insert(&insert),
+                1 => Backspace,
+                2 => Delete,
+                3 => BackspaceWord,
+                4 => DeleteWord,
+                5 => Left { extend },
+                6 => Right { extend },
+                7 => WordLeft { extend },
+                8 => WordRight { extend },
+                9 => Up { extend },
+                10 => Down { extend },
+                11 => LineStart { extend },
+                12 => LineEnd { extend },
+                13 => TextStart { extend },
+                14 => TextEnd { extend },
+                15 => SelectAll,
+                16 => PointTo { x, y, extend },
+                17 => SelectWordAt { x, y },
+                18 => Compose {
+                    text: &insert,
+                    cursor: None,
+                },
+                19 => CancelCompose,
+                20 => FinishCompose,
+                _ => SelectLineAt { x, y },
+            };
+            if trace {
+                eprintln!("seed {seed} text {:?} op {op:?}", editor.raw_text());
+            }
+            editor.apply(&mut system, op);
+            editor.refresh(&mut system);
+            let raw = editor.raw_text();
+            let selection = editor.selection();
+            assert!(
+                selection.start <= selection.end && selection.end <= raw.len(),
+                "seed {seed}"
+            );
+            assert!(
+                raw.is_char_boundary(selection.start) && raw.is_char_boundary(selection.end),
+                "seed {seed}"
+            );
+            let _ = (
+                editor.caret(),
+                editor.selection_rects(),
+                editor.width(),
+                editor.height(),
+            );
+            editor.paint(&mut system, 0, 0, |_| {});
+        }
+    }
+}

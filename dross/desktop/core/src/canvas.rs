@@ -130,6 +130,25 @@ impl Canvas {
             cx = cx.saturating_add(char_w());
         }
     }
+    /// Blends `color` through 8-bit coverage: `width * height` bytes, top row first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mask(&mut self, x: i32, y: i32, width: u32, height: u32, coverage: &[u8], color: u32, clip: Rect) {
+        let area = Rect::new(x, y, width, height).intersect(clip.intersect(self.bounds()));
+        if area.w == 0 || area.h == 0 || coverage.len() < width as usize * height as usize {
+            return;
+        }
+        for py in area.y..area.y + area.h as i32 {
+            let row = (py - y) as usize * width as usize;
+            let line = py as usize * self.width as usize;
+            for px in area.x..area.x + area.w as i32 {
+                let alpha = coverage[row + (px - x) as usize] as u32;
+                if alpha != 0 {
+                    let pixel = &mut self.pixels[line + px as usize];
+                    *pixel = blend(*pixel, color, alpha);
+                }
+            }
+        }
+    }
     pub fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
         let visible = self
             .bounds()

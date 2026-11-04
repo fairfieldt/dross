@@ -1,38 +1,32 @@
 //! oscar-chat-gui: the chat window on Oscar's desktop. A Linux program on dross: the window server on its
-//! `window` channel (bootstrap), the trashcan server over TCP from a second thread, which wakes the window's loop
-//! through a dross notification. Bootstrap values: `width`, `height` (the window's), `server` (HOST:PORT; else
-//! as for oscar-chat). Arguments, if any, are an opening message, sent once the window is open.
+//! `window` channel (bootstrap), the trashcan server over TCP from a second thread, which wakes the window's loop.
+//! Bootstrap values: `width`, `height` (the window's), `server` (HOST:PORT; else as for oscar-chat), `locale`
+//! (BCP 47 tags separated by commas). Fonts are bootstrap handles `file/NAME`. Arguments, if any, are an opening
+//! message, sent once the window is open.
 
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
+use dross_rt::{Handle, bootstrap::Bootstrap, sys};
 use oscar_chat::{Chat, plain, server_address};
-use oscar_desktop::{
-    chat::{ChatWindow, HEIGHT, Request, WIDTH},
-    protocol::{MAX_PACKET, Packet},
-};
+use oscar_chat_window::{ChatWindow, Failure, HEIGHT, Request, WIDTH, m};
+use oscar_intl::Intl;
+use oscar_text::TextSystem;
+use oscar_text_native::register_fonts;
+use oscar_ui::{Event, Ui, UiOptions};
+use oscar_ui_native::{WindowBackend, preferences};
 use std::sync::mpsc;
 
-enum Event {
+enum News {
     Start,
     Text(String),
     Done,
-    Failed(String),
+    Failed(Failure),
 }
 
-fn send(ch: Handle, p: &Packet) -> Result<(), Error> {
-    let bytes = p.encode().map_err(|_| Error::InvalidArgs)?;
-    sys::channel_write(ch, &bytes, &[])
-}
-
-/// A failure, short enough for the status line.
-fn status(e: &str) -> String {
-    if e.starts_with("can't reach") {
-        return String::from("Can't reach the server");
+fn failure(error: &str) -> Failure {
+    if error.starts_with("can't reach") {
+        Failure::Unreachable
+    } else {
+        Failure::Other(String::from(error))
     }
-    let mut s: String = e.chars().take(44).collect();
-    if s.len() < e.len() {
-        s.push_str("...");
-    }
-    s
 }
 
 fn main() {
@@ -41,89 +35,99 @@ fn main() {
     let window = b.handle("window").expect("window channel");
     let width = b.value_u64("width").map_or(WIDTH, |v| v as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |v| v as u32);
-    let mut app = ChatWindow::new(width, height).expect("window size");
-    let notify = sys::notify_create().expect("notification");
-    sys::channel_bind(window, notify, 1).expect("bind window");
+
+    let mut text = TextSystem::new(4 << 20);
+    let rejected = register_fonts(&mut text, &b);
+    if !rejected.is_empty() {
+        eprintln!("not fonts: {rejected:?}");
+    }
+    if text.families().is_empty() {
+        eprintln!("no fonts: pass them to this program as file/NAME");
+        return;
+    }
+    let tags = preferences(&b);
+    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let intl = Intl::new(&tags);
+    let title = intl.format(&m::title());
+    let backend = match WindowBackend::open(window, width, height, &title) {
+        Ok(backend) => backend,
+        Err(e) => {
+            eprintln!("the window server refused the window: {e:?}");
+            return;
+        }
+    };
+    let waker = backend.waker();
+    let mut ui = match Ui::open(
+        backend,
+        UiOptions {
+            width,
+            height,
+            scale: 1,
+            text,
+            intl,
+        },
+    ) {
+        Ok(ui) => ui,
+        Err(e) => {
+            eprintln!("can't open the window: {e:?}");
+            return;
+        }
+    };
+    let mut app = ChatWindow::build(&mut ui);
 
     let (requests, work) = mpsc::channel::<Request>();
-    let (events, news) = mpsc::channel::<Event>();
+    let (news, arrivals) = mpsc::channel::<News>();
     let server = server_address(b.value("server").map(String::from));
     std::thread::spawn(move || {
         let mut chat = Chat::new(server);
-        let tell = |e: Event| {
-            let _ = events.send(e);
-            let _ = sys::notify_signal(notify, 2);
+        let tell = |item: News| {
+            let _ = news.send(item);
+            waker.wake();
         };
-        for r in work {
-            match r {
+        for request in work {
+            match request {
                 Request::Reset => chat.reset(),
                 Request::Send(text) => {
-                    tell(Event::Start);
-                    match chat.ask(&text, |d| tell(Event::Text(plain(d)))) {
-                        Ok(_) => tell(Event::Done),
-                        Err(e) => tell(Event::Failed(status(&e))),
+                    tell(News::Start);
+                    match chat.ask(&text, |delta| tell(News::Text(plain(delta)))) {
+                        Ok(_) => tell(News::Done),
+                        Err(e) => tell(News::Failed(failure(&e))),
                     }
                 }
             }
         }
     });
 
-    let mut opening = Some(std::env::args().skip(1).collect::<Vec<_>>().join(" ")).filter(|m| !m.is_empty());
-    send(window, &app.create()).expect("create window");
-    let mut bytes = vec![0u8; MAX_PACKET];
-    let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+    let opening = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    if !opening.is_empty() {
+        app.say(&mut ui, &opening);
+    }
     loop {
-        for _ in 0..16 {
-            match sys::channel_read(window, &mut bytes, &mut handles, 0) {
-                Ok((n, 0)) => match Packet::decode(&bytes[..n]) {
-                    Ok(p) => {
-                        if let Err(e) = app.receive(p) {
-                            eprintln!("the window server refused the window: {e:?}");
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("bad message from the window server: {e:?}");
-                        return;
-                    }
-                },
-                Ok((_, nh)) => {
-                    for &h in &handles[..nh] {
-                        let _ = sys::close(h);
-                    }
-                    return;
-                }
-                Err(Error::ShouldWait | Error::TimedOut) => break,
-                Err(e) => {
-                    eprintln!("lost the window server: {e:?}");
-                    return;
-                }
-            }
-        }
-        for e in news.try_iter() {
-            match e {
-                Event::Start => app.reply_start(),
-                Event::Text(t) => app.reply_text(&t),
-                Event::Done => app.reply_done(),
-                Event::Failed(why) => app.reply_failed(&why),
-            }
-        }
-        if app.window != 0 {
-            if let Some(m) = opening.take() {
-                app.say(&m);
-            }
-        }
-        for r in app.take_requests() {
-            let _ = requests.send(r);
+        for request in app.take_requests() {
+            let _ = requests.send(request);
         }
         if app.closed {
-            let _ = send(window, &app.close_packet());
             return;
         }
-        if app.frame(|p| send(window, &p).map_err(|_| oscar_desktop::protocol::Fault::Limit)).is_err() {
-            eprintln!("the window server stopped taking frames");
-            return;
+        let event = match ui.wait(u64::MAX) {
+            Ok(event) => event,
+            Err(e) => {
+                eprintln!("lost the window server: {e:?}");
+                return;
+            }
+        };
+        match event {
+            Event::Woken => {
+                for item in arrivals.try_iter() {
+                    match item {
+                        News::Start => app.reply_start(&mut ui),
+                        News::Text(text) => app.reply_text(&mut ui, &text),
+                        News::Done => app.reply_done(&mut ui),
+                        News::Failed(why) => app.reply_failed(&mut ui, &why),
+                    }
+                }
+            }
+            event => app.handle(&mut ui, event),
         }
-        let _ = sys::notify_wait(notify, sys::after_ms(100));
     }
 }

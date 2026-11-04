@@ -1,0 +1,9 @@
+title = {{Oscar}}
+you = {{You}}
+oscar = {{Oscar}}
+typing = {{Oscar is typing…}}
+clear = {{Clear}}
+send = {{Send}}
+message = {{Message}}
+unreachable = {{Can't reach the server}}
+failed = {{Failed: {$why}}}

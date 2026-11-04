@@ -8,6 +8,7 @@ extern crate alloc;
 mod cache;
 pub mod clean;
 pub mod corpus;
+mod editor;
 mod raster;
 mod truncate;
 
@@ -19,6 +20,7 @@ use parley::{
 };
 
 pub use cache::CacheStats;
+pub use editor::{Bounds, EditOp, Editor};
 pub use truncate::Truncate;
 
 use cache::{GlyphCache, GlyphKey};
@@ -288,8 +290,18 @@ impl TextSystem {
 
     /// Calls `draw` with each glyph's mask, with the layout's top-left corner at `x, y`.
     /// Glyphs are drawn in visual order; a caller composites them with "over".
-    pub fn paint(&mut self, layout: &TextLayout, x: i32, y: i32, mut draw: impl FnMut(GlyphMask)) {
-        for line in layout.inner.lines() {
+    pub fn paint(&mut self, layout: &TextLayout, x: i32, y: i32, draw: impl FnMut(GlyphMask)) {
+        self.paint_layout(&layout.inner, x, y, draw);
+    }
+
+    pub(crate) fn paint_layout(
+        &mut self,
+        layout: &Layout<()>,
+        x: i32,
+        y: i32,
+        mut draw: impl FnMut(GlyphMask),
+    ) {
+        for line in layout.lines() {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyphs) = item else {
                     continue;

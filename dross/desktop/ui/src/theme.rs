@@ -1,0 +1,40 @@
+//! What things look like, by purpose. One theme for now.
+use oscar_desktop::ui::Theme as Desktop;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    pub face: u32,
+    pub light: u32,
+    pub shadow: u32,
+    pub ink: u32,
+    pub disabled_ink: u32,
+    pub paper: u32,
+    pub panel: u32,
+    pub selection: u32,
+    pub selection_ink: u32,
+    pub caret: u32,
+    /// Default body text size in logical pixels.
+    pub text_size: u32,
+    /// Space between controls.
+    pub gap: u32,
+    pub scrollbar: u32,
+}
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            face: Desktop::FACE,
+            light: Desktop::LIGHT,
+            shadow: Desktop::SHADOW,
+            ink: Desktop::INK,
+            disabled_ink: 0x6e6e6e,
+            paper: Desktop::PAPER,
+            panel: Desktop::PANEL,
+            selection: 0x2b3a55,
+            selection_ink: 0xffffff,
+            caret: Desktop::INK,
+            text_size: 13,
+            gap: 8,
+            scrollbar: 18,
+        }
+    }
+}

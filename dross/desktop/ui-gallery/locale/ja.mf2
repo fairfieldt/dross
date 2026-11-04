@@ -1,0 +1,12 @@
+title = {{ファイルを保存}}
+name = {{ファイル名}}
+folder = {{フォルダ}}
+notes = {{メモ}}
+intro = {{このファイルの名前を選択してください。選択したフォルダに保存され、同じ名前のファイルは置き換えられます。}}
+count = .input {$count :number}
+  .match $count
+  * {{{$count} 個のファイルを選択中}}
+saved_as = {{{$name} として保存しました}}
+cancel = {{キャンセル}}
+save = {{保存}}
+long_action = {{別のフォルダにコピーを保存}}

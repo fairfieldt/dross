@@ -1,0 +1,93 @@
+//! What the toolkit needs from a window system, and a headless one for tests.
+use crate::{Input, Rect};
+use alloc::{collections::VecDeque, vec, vec::Vec};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendError {
+    /// The window server went away or refused the window.
+    Disconnected,
+    /// The window server sent something this client can't read.
+    Protocol,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendEvent {
+    Input(Input),
+    Focus(bool),
+    CloseRequested,
+    /// Another thread called the program's waker.
+    Woken,
+    /// A channel added with the backend's own watch call is readable.
+    Ready(u32),
+}
+
+pub trait Backend {
+    /// The next pending event, without waiting.
+    fn poll(&mut self) -> Result<Option<BackendEvent>, BackendError>;
+    /// Whether the previous frame has been taken, so another may be presented.
+    fn can_present(&self) -> bool;
+    /// Publishes pixels; only `damage`, in physical pixels, differs from the previous frame.
+    fn present(&mut self, pixels: &[u32], width: u32, damage: &[Rect]) -> Result<(), BackendError>;
+    /// Sleeps until an event may be pending or `deadline` passes, in the clock of `now`.
+    fn wait(&mut self, deadline: u64) -> Result<(), BackendError>;
+    /// Monotonic nanoseconds.
+    fn now(&self) -> u64;
+}
+
+/// A window with no screen: time moves only when told, and frames are acknowledged by
+/// [`Headless::acknowledge`]. Deterministic, so tests can compare pixels.
+#[derive(Default)]
+pub struct Headless {
+    pub pending: VecDeque<BackendEvent>,
+    pub clock: u64,
+    pub frames: u32,
+    pub pixels: Vec<u32>,
+    pub last_damage: Vec<Rect>,
+    /// Hold frames unacknowledged, as a slow server does.
+    pub hold_frames: bool,
+    in_flight: bool,
+    /// Set when `wait` would have slept with nothing pending.
+    pub idle: bool,
+}
+impl Headless {
+    pub fn acknowledge(&mut self) {
+        self.in_flight = false;
+    }
+}
+impl Backend for Headless {
+    fn poll(&mut self) -> Result<Option<BackendEvent>, BackendError> {
+        Ok(self.pending.pop_front())
+    }
+    fn can_present(&self) -> bool {
+        !self.in_flight
+    }
+    fn present(&mut self, pixels: &[u32], width: u32, damage: &[Rect]) -> Result<(), BackendError> {
+        if self.pixels.len() != pixels.len() {
+            self.pixels = vec![0; pixels.len()];
+        }
+        // Only what's declared damaged arrives, so a wrong damage list shows up in comparisons.
+        for rect in damage {
+            for y in rect.y..rect.y + rect.h as i32 {
+                let start = y as usize * width as usize + rect.x as usize;
+                self.pixels[start..start + rect.w as usize]
+                    .copy_from_slice(&pixels[start..start + rect.w as usize]);
+            }
+        }
+        self.last_damage = damage.to_vec();
+        self.frames += 1;
+        self.in_flight = self.hold_frames;
+        Ok(())
+    }
+    fn wait(&mut self, deadline: u64) -> Result<(), BackendError> {
+        if self.pending.is_empty() {
+            self.idle = true;
+            if deadline != u64::MAX {
+                self.clock = self.clock.max(deadline);
+            }
+        }
+        Ok(())
+    }
+    fn now(&self) -> u64 {
+        self.clock
+    }
+}

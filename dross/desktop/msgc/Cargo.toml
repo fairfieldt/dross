@@ -1,0 +1,6 @@
+[package]
+name = "oscar-msgc"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Compiles message catalogs for oscar-intl at build time"

@@ -1,0 +1,323 @@
+//! What a control is, and what it may ask of the toolkit.
+use crate::{AnyId, Event, Key, Mods, PaintCx, Rect, Theme, tree::Tree};
+use alloc::{string::String, vec::Vec};
+use core::any::Any;
+use oscar_intl::{Dir, Intl, Msg};
+use oscar_text::{Direction, Style, TextLayout, TextSystem};
+
+/// The most room a parent offers, in logical pixels. `None` is unconstrained.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Proposal {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handled {
+    Yes,
+    No,
+}
+
+/// Input as a control sees it, with coordinates relative to its own corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputEvent<'a> {
+    PointerDown {
+        x: i32,
+        y: i32,
+        clicks: u8,
+    },
+    PointerUp {
+        x: i32,
+        y: i32,
+    },
+    PointerMove {
+        x: i32,
+        y: i32,
+    },
+    Key {
+        key: Key,
+        mods: Mods,
+    },
+    /// Text from the keyboard.
+    Text(&'a str),
+    FocusIn,
+    FocusOut,
+}
+
+/// A control's role for tests and, later, for assistive technology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Group,
+    Label,
+    Button,
+    TextField,
+    ScrollArea,
+    Image,
+}
+
+/// What a control reports about itself.
+#[derive(Clone, Debug)]
+pub struct Semantics {
+    pub role: Role,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Activate,
+    SetValue(String),
+}
+
+/// A control. Coordinates are logical; `measure` and `arrange` may recurse through `Cx`.
+pub trait Widget: Any {
+    /// The size wanted within `proposal`. Must be a pure result of the state and proposal.
+    fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size;
+    /// Takes the final size and places children. Children are relative to this control.
+    fn arrange(&mut self, _cx: &mut Cx, _size: Size) {}
+    /// Draws the control. Children paint themselves afterward, clipped to this control.
+    fn paint(&self, _cx: &mut PaintCx) {}
+    fn event(&mut self, _cx: &mut Cx, _event: &InputEvent) -> Handled {
+        Handled::No
+    }
+    /// Whether keyboard focus can land here.
+    fn focusable(&self) -> bool {
+        false
+    }
+    /// The first text baseline from the control's top, for aligning along a row.
+    fn baseline(&self) -> Option<i32> {
+        None
+    }
+    /// A timer set with [`Cx::set_timer`] expired.
+    fn timer(&mut self, _cx: &mut Cx) {}
+    fn semantics(&self) -> Semantics {
+        Semantics {
+            role: Role::Group,
+            name: String::new(),
+            value: String::new(),
+        }
+    }
+    fn action(&mut self, _cx: &mut Cx, _action: &Action) {}
+    /// Responds to Enter or Escape when nothing focused took it.
+    fn default_role(&self) -> DefaultRole {
+        DefaultRole::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultRole {
+    None,
+    /// Enter activates it.
+    Default,
+    /// Escape activates it.
+    Cancel,
+}
+
+/// A control that can hold others, so `Ui::add` can check its parent at compile time.
+pub trait Container: Widget {}
+
+/// State shared by every control in a window.
+pub(crate) struct Shared {
+    pub text: TextSystem,
+    pub intl: Intl,
+    pub theme: Theme,
+    pub scale: u32,
+    pub events: alloc::collections::VecDeque<Event>,
+    pub needs_layout: bool,
+    pub damage: Vec<Rect>,
+    pub focus: Option<u32>,
+    pub capture: Option<u32>,
+    pub window_focused: bool,
+    pub now: u64,
+    pub language: String,
+}
+
+// More damage rectangles than this aren't worth tracking separately.
+const MAX_DAMAGE: usize = 8;
+
+impl Shared {
+    /// Adds a rectangle, in logical window coordinates, to what must be redrawn.
+    pub fn add_damage(&mut self, rect: Rect) {
+        if rect.w == 0 || rect.h == 0 {
+            return;
+        }
+        if self.damage.iter().any(|d| contains(*d, rect)) {
+            return;
+        }
+        self.damage.retain(|d| !contains(rect, *d));
+        self.damage.push(rect);
+        if self.damage.len() > MAX_DAMAGE {
+            let all = self.damage.iter().copied().reduce(union).unwrap();
+            self.damage.clear();
+            self.damage.push(all);
+        }
+    }
+}
+
+fn contains(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x as i64 + inner.w as i64 <= outer.x as i64 + outer.w as i64
+        && inner.y as i64 + inner.h as i64 <= outer.y as i64 + outer.h as i64
+}
+
+pub(crate) fn union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x as i64 + a.w as i64).max(b.x as i64 + b.w as i64);
+    let bottom = (a.y as i64 + a.h as i64).max(b.y as i64 + b.h as i64);
+    Rect::new(x, y, (right - x as i64) as u32, (bottom - y as i64) as u32)
+}
+
+/// A control's view of the toolkit while one of its methods runs.
+pub struct Cx<'a> {
+    pub(crate) tree: &'a mut Tree,
+    pub(crate) shared: &'a mut Shared,
+    pub(crate) node: u32,
+}
+impl Cx<'_> {
+    pub fn theme(&self) -> &Theme {
+        &self.shared.theme
+    }
+    pub fn scale(&self) -> u32 {
+        self.shared.scale
+    }
+    pub fn direction(&self) -> Dir {
+        self.shared.intl.direction()
+    }
+    pub fn text_system(&mut self) -> &mut TextSystem {
+        &mut self.shared.text
+    }
+    pub fn intl(&self) -> &Intl {
+        &self.shared.intl
+    }
+    pub fn format(&self, message: &Msg) -> String {
+        self.shared.intl.format(message)
+    }
+    /// The style of the program's own words at this size: its language and reading direction.
+    pub fn interface_style(&self, size: u32) -> Style<'_> {
+        Style {
+            size: size.saturating_mul(self.shared.scale),
+            locale: Some(&self.shared.language),
+            direction: match self.direction() {
+                Dir::Ltr => Direction::Ltr,
+                Dir::Rtl => Direction::Rtl,
+            },
+            ..Style::default()
+        }
+    }
+    /// The style of content that isn't the program's: direction from the content itself.
+    pub fn content_style(&self, size: u32) -> Style<'_> {
+        Style {
+            size: size.saturating_mul(self.shared.scale),
+            locale: Some(&self.shared.language),
+            direction: Direction::Auto,
+            ..Style::default()
+        }
+    }
+    /// Lays out text with the shared text system.
+    pub fn layout_text(&mut self, text: &str, style: &Style, width: Option<u32>) -> TextLayout {
+        self.shared.text.layout(text, style, width)
+    }
+    /// Physical pixels to logical, rounding up so that contents always fit.
+    pub fn to_logical(&self, physical: u32) -> u32 {
+        physical.div_ceil(self.shared.scale)
+    }
+    pub fn to_physical(&self, logical: u32) -> u32 {
+        logical.saturating_mul(self.shared.scale)
+    }
+
+    pub fn children(&self) -> &[u32] {
+        &self.tree.nodes[self.node as usize].children
+    }
+    pub fn measure_child(&mut self, child: u32, proposal: Proposal) -> Size {
+        crate::ui::measure_node(self.tree, self.shared, child, proposal)
+    }
+    /// Places a child relative to this control.
+    pub fn place_child(&mut self, child: u32, rect: Rect) {
+        crate::ui::arrange_node(self.tree, self.shared, child, rect);
+    }
+    pub fn child_flex(&self, child: u32) -> u16 {
+        self.tree.nodes[child as usize].params.flex
+    }
+    pub fn child_baseline(&self, child: u32) -> Option<i32> {
+        self.tree.nodes[child as usize]
+            .widget
+            .as_ref()
+            .and_then(|w| w.baseline())
+    }
+    /// Moves a child without remeasuring it, as scrolling does.
+    pub fn move_child(&mut self, child: u32, x: i32, y: i32) {
+        let rect = &mut self.tree.nodes[child as usize].rect;
+        rect.x = x;
+        rect.y = y;
+    }
+    pub fn size(&self) -> Size {
+        let rect = self.tree.nodes[self.node as usize].rect;
+        Size {
+            width: rect.w,
+            height: rect.h,
+        }
+    }
+
+    pub fn id(&self) -> AnyId {
+        self.tree.any_id(self.node)
+    }
+    pub fn emit(&mut self, event: Event) {
+        self.shared.events.push_back(event);
+    }
+    /// The content changed: redraw this control.
+    pub fn repaint(&mut self) {
+        let size = self.size();
+        self.repaint_rect(Rect::new(0, 0, size.width, size.height));
+    }
+    /// Redraw part of this control.
+    pub fn repaint_rect(&mut self, rect: Rect) {
+        let (x, y) = self.tree.origin(self.node);
+        self.shared.add_damage(Rect::new(
+            x.saturating_add(rect.x),
+            y.saturating_add(rect.y),
+            rect.w,
+            rect.h,
+        ));
+    }
+    /// The size may have changed: measure again before the next frame.
+    pub fn relayout(&mut self) {
+        self.tree.invalidate(self.node);
+        self.shared.needs_layout = true;
+    }
+    /// Keep receiving pointer events until released.
+    pub fn capture_pointer(&mut self) {
+        self.shared.capture = Some(self.node);
+    }
+    pub fn has_capture(&self) -> bool {
+        self.shared.capture == Some(self.node)
+    }
+    pub fn release_pointer(&mut self) {
+        if self.shared.capture == Some(self.node) {
+            self.shared.capture = None;
+        }
+    }
+    pub fn request_focus(&mut self) {
+        crate::ui::set_focus(self.tree, self.shared, Some(self.node));
+    }
+    pub fn is_focused(&self) -> bool {
+        self.shared.focus == Some(self.node)
+    }
+    pub fn window_focused(&self) -> bool {
+        self.shared.window_focused
+    }
+    /// Calls `timer` after this many nanoseconds.
+    pub fn set_timer(&mut self, after: u64) {
+        self.tree.nodes[self.node as usize].timer = Some(self.shared.now.saturating_add(after));
+    }
+    pub fn cancel_timer(&mut self) {
+        self.tree.nodes[self.node as usize].timer = None;
+    }
+}

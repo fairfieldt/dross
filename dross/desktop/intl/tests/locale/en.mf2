@@ -1,0 +1,12 @@
+# Test catalog.
+save = {{Save}}
+hello = {{Hello, {$name}.}}
+files = .input {$count :number}
+  .match $count
+  0 {{No files}}
+  one {{{$count} file}}
+  * {{{$count} files}}
+kind = .match $what
+  folder {{Folder}}
+  * {{Item}}
+only_english = {{Only English}}

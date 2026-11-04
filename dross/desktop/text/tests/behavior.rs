@@ -229,3 +229,218 @@ fn offsets_snap_to_graphemes_from_anywhere() {
     }
     assert_eq!(clean::snap_to_grapheme("", 5), 0);
 }
+
+fn rtl_system() -> TextSystem {
+    let mut system = TextSystem::new(1 << 20);
+    system.register(load("fonts/NotoSans-Regular.ttf"));
+    system.register(load("fonts/NotoSansHebrew-Regular.ttf"));
+    system.register(load("fonts/NotoSansDevanagari-Regular.ttf"));
+    system
+}
+
+#[test]
+fn editing_keeps_graphemes_whole() {
+    use oscar_text::EditOp::*;
+    let mut system = rtl_system();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("e\u{301}x");
+    editor.refresh(&mut system);
+    editor.apply(&mut system, TextEnd { extend: false });
+    editor.apply(&mut system, Backspace);
+    assert_eq!(editor.text(), "e\u{301}");
+    editor.apply(&mut system, Left { extend: false });
+    assert_eq!(
+        editor.selection(),
+        0..0,
+        "one press crosses the whole grapheme"
+    );
+    editor.apply(&mut system, Right { extend: true });
+    assert_eq!(editor.selected_text(), Some("e\u{301}"));
+}
+
+#[test]
+fn arrows_move_visually_and_deletion_is_logical_in_mixed_text() {
+    use oscar_text::EditOp::*;
+    let mut system = rtl_system();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("ab שלום cd");
+    editor.refresh(&mut system);
+    editor.apply(&mut system, TextStart { extend: false });
+    let mut offsets = vec![editor.selection().start];
+    for _ in 0..10 {
+        editor.apply(&mut system, Right { extend: false });
+        offsets.push(editor.selection().start);
+    }
+    assert_eq!(
+        offsets,
+        [0, 1, 2, 3, 9, 7, 5, 3, 12, 13, 14],
+        "the caret crosses the Hebrew visually"
+    );
+    editor.apply(&mut system, TextEnd { extend: false });
+    for _ in 0..3 {
+        editor.apply(&mut system, Backspace);
+    }
+    assert_eq!(editor.text(), "ab שלום");
+    editor.apply(&mut system, Backspace);
+    assert_eq!(
+        editor.text(),
+        "ab שלו",
+        "the last logical letter goes, on the visual left"
+    );
+}
+
+#[test]
+fn composition_is_separate_until_committed() {
+    use oscar_text::EditOp::*;
+    let mut system = rtl_system();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("ab");
+    editor.refresh(&mut system);
+    editor.apply(&mut system, TextEnd { extend: false });
+    editor.apply(
+        &mut system,
+        Compose {
+            text: "に",
+            cursor: None,
+        },
+    );
+    assert!(editor.is_composing());
+    assert_eq!(editor.text(), "ab");
+    assert_eq!(editor.raw_text(), "abに");
+    editor.apply(
+        &mut system,
+        Compose {
+            text: "日本",
+            cursor: None,
+        },
+    );
+    assert_eq!(editor.composition(), Some(2..8));
+    editor.apply(&mut system, CancelCompose);
+    assert_eq!(editor.raw_text(), "ab");
+    editor.apply(
+        &mut system,
+        Compose {
+            text: "日本",
+            cursor: None,
+        },
+    );
+    editor.apply(&mut system, FinishCompose);
+    assert!(!editor.is_composing());
+    assert_eq!(editor.text(), "ab日本");
+}
+
+#[test]
+fn any_other_operation_commits_a_composition() {
+    use oscar_text::EditOp::*;
+    let mut system = rtl_system();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("ab");
+    editor.refresh(&mut system);
+    editor.apply(&mut system, TextEnd { extend: false });
+    editor.apply(
+        &mut system,
+        Compose {
+            text: "に",
+            cursor: None,
+        },
+    );
+    editor.apply(&mut system, Insert("x"));
+    assert!(!editor.is_composing());
+    assert_eq!(editor.text(), "abにx");
+}
+
+#[test]
+fn typing_after_a_commit_goes_after_the_committed_text() {
+    use oscar_text::EditOp::*;
+    let mut system = rtl_system();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("ab");
+    editor.refresh(&mut system);
+    editor.apply(&mut system, TextEnd { extend: false });
+    editor.apply(
+        &mut system,
+        Compose {
+            text: "日本",
+            cursor: None,
+        },
+    );
+    editor.apply(&mut system, FinishCompose);
+    editor.apply(&mut system, Insert("x"));
+    assert_eq!(editor.text(), "ab日本x");
+}
+
+#[test]
+fn editor_geometry_follows_the_text() {
+    use oscar_text::EditOp::*;
+    let mut system = rtl_system();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("hello world");
+    editor.set_width(Some(40));
+    editor.refresh(&mut system);
+    assert!(editor.lines() >= 2);
+    assert!(editor.height() > 0);
+    editor.apply(&mut system, TextStart { extend: false });
+    editor.refresh(&mut system);
+    let start = editor.caret().unwrap();
+    assert_eq!(start.x, 0);
+    editor.apply(&mut system, TextEnd { extend: false });
+    editor.refresh(&mut system);
+    let end = editor.caret().unwrap();
+    assert!(end.y > start.y, "{start:?} {end:?}");
+    editor.apply(&mut system, SelectAll);
+    editor.refresh(&mut system);
+    assert!(editor.selection_rects().len() >= 2);
+    let mut drawn = 0;
+    editor.paint(&mut system, 0, 0, |_| drawn += 1);
+    assert_eq!(drawn, 10);
+}
+
+#[test]
+fn editor_offsets_snap() {
+    let mut system = rtl_system();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("e\u{301}x");
+    editor.refresh(&mut system);
+    editor.select_bytes(&mut system, 1, 100);
+    assert_eq!(editor.selection(), 0..4);
+}
+
+#[test]
+fn word_movement_returns_on_text_where_visual_steps_cycle() {
+    use oscar_text::EditOp::*;
+    // Found by fuzzing: Parley's own word movement never returns on this.
+    let text =
+        "A\u{2068}\u{2067}\u{2068}\u{2068}\u{1F3FF}\u{1F3FC}\u{1F3FE}\u{1F3FC}\u{1F3FF}\u{1F3FD}";
+    let mut system = rtl_system();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text(text);
+    editor.refresh(&mut system);
+    for op in [
+        TextStart { extend: false },
+        WordRight { extend: false },
+        WordRight { extend: true },
+        TextEnd { extend: false },
+        WordLeft { extend: false },
+        WordLeft { extend: true },
+    ] {
+        editor.apply(&mut system, op);
+    }
+    assert!(editor.raw_text().is_char_boundary(editor.selection().start));
+}
+
+#[test]
+fn word_movement_stops_at_words() {
+    use oscar_text::EditOp::*;
+    let mut system = rtl_system();
+    let mut editor = system.editor(&Style::default());
+    editor.set_text("one two three");
+    editor.refresh(&mut system);
+    editor.apply(&mut system, TextStart { extend: false });
+    editor.apply(&mut system, WordRight { extend: false });
+    assert_eq!(editor.selection(), 3..3);
+    editor.apply(&mut system, WordRight { extend: true });
+    assert_eq!(editor.selected_text(), Some(" two"));
+    editor.apply(&mut system, TextEnd { extend: false });
+    editor.apply(&mut system, WordLeft { extend: false });
+    assert_eq!(editor.selection(), 8..8);
+}

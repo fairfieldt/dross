@@ -1,6 +1,6 @@
 # Oscar GUI toolkit design
 
-Status: design agreed 2026-11-03. Phase 1 (`text/`) is done; the rest is not implemented. It replaces the
+Status: design agreed 2026-11-03. Phases 1 and 2 are done (`text/`, `intl/`, `msgc/`, `ui/`); the rest is not implemented. It replaces the
 small immediate-mode toolkit in `core/src/ui.rs` and extends the provisional window
 protocol in [DESIGN.md](DESIGN.md). The visual recipe in [README.md](README.md) is
 unchanged.
@@ -238,7 +238,9 @@ lockfile. If it stops working out, the fallback is our own paragraph layout over
 HarfRust and ICU4X, without changing `oscar-ui`.
 
 Two things Parley doesn't provide and `oscar-text` adds: ellipsis truncation, and undo
-in phase 3.
+in phase 3. `oscar-text` also guards two Parley hazards the fuzz test found: editing during
+a composition panics in release builds, and word movement never returns on some bidi text
+(its visual steps cycle). Any sequence of `EditOp`s is safe.
 
 ### Measured
 
@@ -409,8 +411,8 @@ ui.add(row, Label::new(m::delete_files(count)));
 - A build fails if a translation has a syntax error or uses variables the source
   message doesn't declare. A missing translation falls back through the locale chain
   to English, and the toolchain reports coverage.
-- English is embedded in the binary so that a message is always available. Other
-  catalogs are read-only `Memory`, like fonts.
+- Catalogs are embedded in the binary, English so that a message is always available
+  and translations because they are a few KiB each.
 - The runtime is small and `no_std`: table lookup, plural and select, FSI…PDI around
   each placeholder.
 
@@ -537,8 +539,8 @@ Each phase ends in something usable and removes what it replaces.
 | Phase | Deliverable | Done when |
 |---|---|---|
 | 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; skrifa with zeno chosen over swash | Done 2026-11-03. Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above measured on dross |
-| 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; `Label`, `Button`, `Row`, `Column`, `Scroll` | `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; `chars().count()` gone from it |
-| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; `TextField`, `TextArea` with undo | Editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
+| 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; message catalogs; `Label`, `Button`, `Row`, `Column`, `Frame`, `Scroll`, `TextArea` on the existing key events | Done 2026-11-03. `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; goldens match on host, QEMU and Mac Pro; `chars().count()` gone from it |
+| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
 | 4. Windows | Resize, popups, cursors, budgets, title masks, connections | `Menu`, `Select`, `Split` and a resizable window work on hardware |
 | 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | All controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
 | 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | One demo application using every control, driven by tests on hardware |

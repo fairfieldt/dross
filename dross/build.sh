@@ -30,6 +30,8 @@ cp target/c-api-test/c-api-test "$esp/modules/c-api-test"
 for m in oscar-session oscar-windowd oscar-terminal trash; do
     cp "desktop/target/x86_64-unknown-none/$PROFILE/$m" "$esp/modules/$m"
 done
+# The toolkit's fonts, read-only memory objects programs get as file/NAME.
+cp desktop/fonts/*.ttf "$esp/modules/"
 # Linux programs and their files, if build-linux.sh made them.
 if [ -d target/linux ]; then
     cp target/linux/* "$esp/modules/"

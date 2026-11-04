@@ -1,0 +1,133 @@
+//! oscar-ui on dross: a window through the window server's channel, in native and Linux programs.
+#![no_std]
+extern crate alloc;
+use alloc::{string::String, vec::Vec};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
+use oscar_desktop_native::window::{Event as WindowEvent, Window};
+use oscar_ui::{Backend, BackendError, BackendEvent, Rect};
+
+const WINDOW_BIT: u64 = 1;
+const WAKE_BIT: u64 = 2;
+const FIRST_SOURCE: u32 = 2;
+
+/// A window on the dross window server.
+pub struct WindowBackend {
+    window: Window,
+    notify: Handle,
+    bits: u64,
+    next_source: u32,
+    width: u32,
+}
+
+/// Wakes a program's event loop from another thread.
+#[derive(Clone, Copy)]
+pub struct Waker(Handle);
+impl Waker {
+    pub fn wake(&self) {
+        let _ = sys::notify_signal(self.0, WAKE_BIT);
+    }
+}
+
+fn disconnected(_: Error) -> BackendError {
+    BackendError::Disconnected
+}
+
+impl WindowBackend {
+    /// Asks the window server on `channel` for a window. The title is the program's to translate.
+    pub fn open(channel: Handle, width: u32, height: u32, title: &str) -> Result<Self, Error> {
+        let notify = sys::notify_create()?;
+        sys::channel_bind(channel, notify, WINDOW_BIT)?;
+        let window = Window::open(channel, width, height, title)?;
+        Ok(Self {
+            window,
+            notify,
+            bits: 0,
+            next_source: FIRST_SOURCE,
+            width,
+        })
+    }
+
+    pub fn waker(&self) -> Waker {
+        Waker(self.notify)
+    }
+
+    /// Reports `Event::Ready` with the returned number when `channel` is readable. Reading it is
+    /// up to the program, which must drain it, as it reports only new messages.
+    pub fn watch(&mut self, channel: Handle) -> Result<u32, Error> {
+        if self.next_source >= 64 {
+            return Err(Error::NoResources);
+        }
+        let source = self.next_source;
+        sys::channel_bind(channel, self.notify, 1 << source)?;
+        self.next_source += 1;
+        Ok(source)
+    }
+}
+
+impl Backend for WindowBackend {
+    fn poll(&mut self) -> Result<Option<BackendEvent>, BackendError> {
+        if self.bits & WAKE_BIT != 0 {
+            self.bits &= !WAKE_BIT;
+            return Ok(Some(BackendEvent::Woken));
+        }
+        let sources = self.bits & !(WINDOW_BIT | WAKE_BIT);
+        if sources != 0 {
+            let source = sources.trailing_zeros();
+            self.bits &= !(1 << source);
+            return Ok(Some(BackendEvent::Ready(source)));
+        }
+        // The notification is only a hint; the channel says what's really there.
+        loop {
+            match self.window.poll(0) {
+                Ok(None) => continue,
+                Ok(Some(WindowEvent::Input(input))) => return Ok(Some(BackendEvent::Input(input))),
+                Ok(Some(WindowEvent::Focus(focused))) => {
+                    return Ok(Some(BackendEvent::Focus(focused)));
+                }
+                Ok(Some(WindowEvent::Close)) => return Ok(Some(BackendEvent::CloseRequested)),
+                Err(Error::ShouldWait | Error::TimedOut) => return Ok(None),
+                Err(Error::PeerClosed) => return Err(BackendError::Disconnected),
+                Err(_) => return Err(BackendError::Protocol),
+            }
+        }
+    }
+    fn can_present(&self) -> bool {
+        self.window.can_present()
+    }
+    fn present(
+        &mut self,
+        pixels: &[u32],
+        _width: u32,
+        damage: &[Rect],
+    ) -> Result<(), BackendError> {
+        self.window
+            .present_damage(pixels, self.width, damage)
+            .map_err(disconnected)
+    }
+    fn wait(&mut self, deadline: u64) -> Result<(), BackendError> {
+        match sys::notify_wait(self.notify, deadline) {
+            Ok(bits) => {
+                self.bits |= bits;
+                Ok(())
+            }
+            Err(Error::TimedOut | Error::ShouldWait) => Ok(()),
+            Err(e) => Err(disconnected(e)),
+        }
+    }
+    fn now(&self) -> u64 {
+        sys::clock()
+    }
+}
+
+/// The user's language preferences from the bootstrap: `locale`, BCP 47 tags separated by commas.
+/// English when there are none. Passed explicitly, as the native API has no environment.
+pub fn preferences(bootstrap: &Bootstrap) -> Vec<String> {
+    match bootstrap.value("locale") {
+        Some(list) => list
+            .split(',')
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect(),
+        None => alloc::vec![String::from("en")],
+    }
+}

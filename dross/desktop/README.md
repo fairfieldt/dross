@@ -55,7 +55,12 @@ session supervisor
 | `text/` | Unicode text: fonts from memory, shaping, bidi, line breaking, truncation, glyph masks and cache |
 | `text-native/` | Fonts as memory objects on dross; a check that renders the text corpus there |
 | `fonts/` | Noto fonts and license; `fetch.sh` downloads the CJK fonts, which are too large to track |
-| `core/src/ui.rs` | Theme, bevels, row layout, buttons, scrollbar, stable IDs and keyboard/pointer focus |
+| `core/src/ui.rs` | The immediate-mode toolkit Trash and the terminal still use; `ui/` replaces it |
+| `ui/` | The GUI toolkit: retained tree of controls, layout, damage, focus, events, semantics. [TOOLKIT.md](TOOLKIT.md) |
+| `ui-native/` | The toolkit on the window server; `test-qemu.py`, and `oscar-uicheck` |
+| `ui-gallery/` | A form in every language, for tests |
+| `msgc/`, `intl/` | Message catalogs compiled at build time, and the runtime that formats them |
+| `chat-window/` | The chat window |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
 | `core/src/app.rs` | Trash/Terminal client, dock and front panel, upload/acknowledgement lifecycle |
@@ -76,8 +81,8 @@ assets. Controls have concrete actions; the UI carries no infrastructure labels.
 ## Oscar chat
 
 `chat/` talks to Oscar the Grouch through a trashcan server's Responses API: `oscar-chat` in a terminal, and
-`oscar-chat-gui`, the chat window (`core/src/chat.rs`), a Linux program on dross that connects to windowd as a
-`client/NAME` that `oscar-session` passes through. Enter sends; Page Up and Page Down scroll; Clear starts a new
+`oscar-chat-gui`, the chat window (`chat-window/`), a Linux program on dross that connects to windowd as a
+`client/NAME` that `oscar-session` passes through, with its fonts passed as `file/NAME`. Enter sends; Page Up and Page Down scroll; Clear starts a new
 conversation. Arguments to either are an opening message, said first. The server comes from `--server HOST:PORT` (or the window's `server` value), `OSCAR_CHAT_SERVER`,
 a `server HOST:PORT` line in `/etc/oscar-chat.conf`, else 127.0.0.1:8000.
 
@@ -93,6 +98,8 @@ A new window opens beside the open ones when it fits on the screen, else cascade
 fonts/fetch.sh
 cargo test --workspace
 text-native/test-qemu.py
+ui-native/test-qemu.py
+ui-native/test-qemu.py --chat
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build -p oscar-desktop-native --features native --bins --target x86_64-unknown-none
 cargo clippy -p oscar-desktop-native --features native --bins --target x86_64-unknown-none -- -D warnings

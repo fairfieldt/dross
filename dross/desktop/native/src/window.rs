@@ -2,6 +2,7 @@
 //! this module works in native and Linux-compat programs without Mesa or DRM.
 use alloc::{vec, vec::Vec};
 use dross_rt::{Error, Handle, sys};
+use oscar_desktop::canvas::Rect;
 use oscar_desktop::protocol::{Input, MAX_PACKET, Message, Packet};
 
 pub enum Event {
@@ -116,6 +117,30 @@ impl Window {
             // SAFETY: fixed-size server-owned memory mapped writable above.
             unsafe {
                 (self.at as *mut u32).add(i).write_volatile(p);
+            }
+        }
+        self.present_ready()
+    }
+    /// Like `present` for a frame that differs from the last only in `damage`, in pixels. The
+    /// shared buffer keeps what isn't rewritten. Rectangles outside the window are clipped.
+    pub fn present_damage(&mut self, pixels: &[u32], stride: u32, damage: &[Rect]) -> Result<(), Error> {
+        if self.in_flight {
+            return Err(Error::ShouldWait);
+        }
+        if stride != self.width || pixels.len() != (self.width * self.height) as usize {
+            return Err(Error::InvalidArgs);
+        }
+        let bounds = Rect::new(0, 0, self.width, self.height);
+        for rect in damage {
+            let rect = rect.intersect(bounds);
+            for y in rect.y..rect.y + rect.h as i32 {
+                let start = y as usize * self.width as usize + rect.x as usize;
+                for (i, &p) in pixels[start..start + rect.w as usize].iter().enumerate() {
+                    // SAFETY: inside the fixed-size server-owned memory mapped writable above.
+                    unsafe {
+                        (self.at as *mut u32).add(start + i).write_volatile(p);
+                    }
+                }
             }
         }
         self.present_ready()
