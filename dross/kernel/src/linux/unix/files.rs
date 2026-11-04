@@ -213,6 +213,8 @@ pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
     {
         return None;
     }
+    // A memfd has no path, and growing one zeroes its new memory: every lookup would wait for that behind the guard.
+    if n == 77 && linux(p).files.get(a[0] as i32).is_ok_and(|f| matches!(f.kind, Kind::Memfd(_))) { return Some(fs::syscall(p, n, a)); }
     Some(match vfs::namespace_guard(){Ok(_guard)=>inner(p,n,a),Err(e)=>Err(e)})
 }
 fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {

@@ -419,7 +419,7 @@ fn mmap(p: &Process, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u
         if f == 0 {
             place(&|at, replace| p.aspace.reserve(len, at, replace))
         } else {
-            map_memory(Arc::new(crate::memory::Memory::anonymous_paged(len).map_err(|_| ENOMEM)?), 0, all_permissions)
+            map_memory(Arc::new(crate::memory::Memory::anonymous_paged_preemptible(len).map_err(|_| ENOMEM)?), 0, all_permissions)
         }
     } else {
         let file = linux(p).files.get(fd as i32)?;

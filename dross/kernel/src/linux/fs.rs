@@ -967,14 +967,18 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             let size = a[1];
             if size > i64::MAX as u64 { return Err(EINVAL); }
             let rounded = size.checked_add(4095).ok_or(EINVAL)? & !4095;
-            let mut g = m.lock();
-            let cur = g.as_ref().map_or(0, |m| m.size());
+            // Zeroing gigabytes takes a while: outside the lock, and with interrupts. A size set meanwhile by another
+            // thread wins if it is at least this large.
+            let cur = m.lock().as_ref().map_or(0, |m| m.size());
             if rounded > cur {
-                let new = Arc::new(Memory::anonymous(rounded.max(4096), false, false).map_err(|_| ENOMEM)?);
-                if let Some(old) = g.as_ref() {
-                    new.copy_from(0, old, 0, old.size()).map_err(|_| EINVAL)?;
+                let new = Arc::new(Memory::anonymous_preemptible(rounded.max(4096), false, false, crate::account::current()).map_err(|_| ENOMEM)?);
+                let mut g = m.lock();
+                if g.as_ref().map_or(0, |m| m.size()) < rounded {
+                    if let Some(old) = g.as_ref() {
+                        new.copy_from(0, old, 0, old.size()).map_err(|_| EINVAL)?;
+                    }
+                    *g = Some(new);
                 }
-                *g = Some(new);
             }
             f.size.store(size, Ordering::Relaxed);
             Ok(0)

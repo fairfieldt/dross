@@ -3,18 +3,21 @@
 
 use alloc::vec::Vec;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, Ordering};
 use crate::account::{Account, Charge};
 use dross_abi::Error;
 
 use crate::mem;
 
 const PAGE: u64 = 4096;
+/// Long allocations take interrupts every 2 MiB, about 200 us of zeroing.
+const WINDOW_PAGES: usize = 512;
 
 enum Kind {
     /// Owned frames, one per page.
     Pages(Vec<u64>),
     /// Linux anonymous ranges: independent page ownership permits partial unmap.
-    SharedPages(Vec<Arc<OwnedPage>>),
+    SharedPages(Vec<PageRef>),
     /// Owned contiguous frames.
     Contiguous(u64),
     /// Frames the kernel doesn't own (boot modules): never freed.
@@ -27,20 +30,63 @@ enum Kind {
 }
 
 #[cfg(feature = "unix")]
-pub struct PageCopies(alloc::collections::BTreeMap<u64, Arc<OwnedPage>>);
+pub struct PageCopies(alloc::collections::BTreeMap<u64, PageRef>);
 
 #[cfg(feature = "unix")]
 impl PageCopies {
     pub fn new() -> Self { Self(alloc::collections::BTreeMap::new()) }
 }
 
-struct OwnedPage {
-    phys: u64,
-    _charge: Charge,
+/// Frames allocated together, each freed when its last reference goes. A kernel heap object per page would make a
+/// gigabyte a quarter of a million allocations in a first-fit list, with the heap lock held and interrupts off (15 s
+/// on a Mac Pro, results/dross/stall-fix-20261103); references to these cost only counts.
+struct FrameSet {
+    frames: Vec<Frame>,
+    /// For the frames not yet freed.
+    charge: spin::Mutex<Charge>,
 }
 
-impl Drop for OwnedPage {
-    fn drop(&mut self) { mem::free_phys(self.phys, 1); }
+struct Frame {
+    phys: u64,
+    references: AtomicU32,
+}
+
+struct PageRef {
+    set: Arc<FrameSet>,
+    index: u32,
+}
+
+impl FrameSet {
+    /// Takes ownership of `frames` and `charge`; the caller makes a reference to each frame with `page`.
+    fn new(frames: impl ExactSizeIterator<Item = u64>, charge: Charge) -> Result<Arc<FrameSet>, Charge> {
+        let mut v = Vec::new();
+        if v.try_reserve_exact(frames.len()).is_err() { return Err(charge); }
+        v.extend(frames.map(|phys| Frame { phys, references: AtomicU32::new(0) }));
+        Ok(Arc::new(FrameSet { frames: v, charge: spin::Mutex::new(charge) }))
+    }
+
+    fn page(self: &Arc<Self>, index: usize) -> PageRef {
+        self.frames[index].references.fetch_add(1, Ordering::Relaxed);
+        PageRef { set: self.clone(), index: index as u32 }
+    }
+}
+
+impl PageRef {
+    fn phys(&self) -> u64 { self.set.frames[self.index as usize].phys }
+}
+
+impl Clone for PageRef {
+    fn clone(&self) -> PageRef { self.set.page(self.index as usize) }
+}
+
+impl Drop for PageRef {
+    fn drop(&mut self) {
+        let frame = &self.set.frames[self.index as usize];
+        if frame.references.fetch_sub(1, Ordering::AcqRel) == 1 {
+            mem::free_phys(frame.phys, 1);
+            drop(self.set.charge.lock().split(PAGE));
+        }
+    }
 }
 
 pub struct Memory {
@@ -75,6 +121,16 @@ impl Memory {
     }
 
     pub fn anonymous_in(size: u64, contiguous: bool, below_4g: bool, account: Arc<Account>) -> Result<Memory, Error> {
+        Self::allocate_in(size, contiguous, below_4g, account, false)
+    }
+
+    /// `anonymous_in` for a caller that holds no spin lock: gigabytes take a second to zero, and this CPU keeps taking
+    /// interrupts and running other threads meanwhile.
+    pub fn anonymous_preemptible(size: u64, contiguous: bool, below_4g: bool, account: Arc<Account>) -> Result<Memory, Error> {
+        Self::allocate_in(size, contiguous, below_4g, account, true)
+    }
+
+    fn allocate_in(size: u64, contiguous: bool, below_4g: bool, account: Arc<Account>, preemptible: bool) -> Result<Memory, Error> {
         if size == 0 || size % PAGE != 0 || size > 1 << 40 {
             return Err(Error::InvalidArgs);
         }
@@ -85,13 +141,20 @@ impl Memory {
         let kind = if contiguous {
             let align = if size >= 2 << 20 { 2 << 20 } else { PAGE };
             let p = allocate(pages, align, ceiling).ok_or(Error::NoMemory)?;
-            mem::zero_phys(p, pages);
+            let mut done = 0;
+            while done < pages {
+                let n = (pages - done).min(WINDOW_PAGES);
+                mem::zero_phys(p + done as u64 * PAGE, n);
+                done += n;
+                if preemptible { crate::sched::preemption_window(); }
+            }
             Kind::Contiguous(p)
         } else {
             let mut v = Vec::new();
             v.try_reserve_exact(pages).map_err(|_| Error::NoMemory)?;
             ensure_free(size)?;
-            for _ in 0..pages {
+            for i in 0..pages {
+                if preemptible && i % WINDOW_PAGES == 0 { crate::sched::preemption_window(); }
                 match allocate(1, PAGE, ceiling) {
                     Some(p) => {
                         mem::zero_phys(p, 1);
@@ -117,12 +180,27 @@ impl Memory {
     }
 
     pub fn anonymous_paged_in(size: u64, account: Arc<Account>) -> Result<Memory, Error> {
-        let mut memory = Self::anonymous_in(size, false, false, account)?;
+        Self::paged_in(size, account, false)
+    }
+
+    /// `anonymous_paged` for a caller that holds no spin lock (see `anonymous_preemptible`).
+    pub fn anonymous_paged_preemptible(size: u64) -> Result<Memory, Error> {
+        Self::paged_in(size, crate::account::current(), true)
+    }
+
+    fn paged_in(size: u64, account: Arc<Account>, preemptible: bool) -> Result<Memory, Error> {
+        let mut memory = Self::allocate_in(size, false, false, account, preemptible)?;
+        let count = (size / PAGE) as usize;
         let mut pages = Vec::new();
-        pages.try_reserve_exact((size / PAGE) as usize).map_err(|_| Error::NoMemory)?;
-        let Kind::Pages(frames) = core::mem::replace(&mut memory.kind, Kind::Pages(Vec::new())) else { unreachable!() };
-        let mut charge = memory._charge.take().unwrap();
-        for phys in frames { pages.push(Arc::new(OwnedPage { phys, _charge: charge.split(PAGE) })); }
+        pages.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
+        let Kind::Pages(frames) = &memory.kind else { unreachable!() };
+        // On failure `memory` still owns its frames and charge.
+        let set = match FrameSet::new(frames.iter().copied(), memory._charge.take().unwrap()) {
+            Ok(set) => set,
+            Err(charge) => { memory._charge = Some(charge); return Err(Error::NoMemory); }
+        };
+        memory.kind = Kind::Pages(Vec::new());
+        pages.extend((0..count).map(|i| set.page(i)));
         memory.kind = Kind::SharedPages(pages);
         Ok(memory)
     }
@@ -131,20 +209,34 @@ impl Memory {
     #[cfg(feature = "unix")]
     pub fn copy_for_fork(&self, account: Arc<Account>, copies: &mut PageCopies) -> Result<Memory, Error> {
         if !self.is_ram() { return Err(Error::AccessDenied); }
+        let count = (self.size / PAGE) as usize;
         let mut pages = Vec::new();
-        pages.try_reserve_exact((self.size / PAGE) as usize).map_err(|_| Error::NoMemory)?;
-        for index in 0..self.size / PAGE {
-            let source = self.page_phys(index as usize);
-            let page = if let Some(page) = copies.0.get(&source) { page.clone() } else {
-                let charge = account.reserve(PAGE)?;
+        pages.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
+        // The pages not copied yet, once each: frees what it holds if a later step fails.
+        struct Fresh(Vec<(u64, u64)>);
+        impl Drop for Fresh {
+            fn drop(&mut self) { for &(_, phys) in &self.0 { mem::free_phys(phys, 1); } }
+        }
+        let mut fresh = Fresh(Vec::new());
+        let mut seen = alloc::collections::BTreeSet::new();
+        for index in 0..count {
+            let source = self.page_phys(index);
+            if !copies.0.contains_key(&source) && seen.insert(source) {
+                fresh.0.try_reserve(1).map_err(|_| Error::NoMemory)?;
                 let phys = allocate(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
                 // SAFETY: both frames are resident RAM, the destination is fresh.
                 unsafe { core::ptr::copy_nonoverlapping(mem::virt(source) as *const u8, mem::virt(phys) as *mut u8, PAGE as usize) };
-                let page = Arc::new(OwnedPage { phys, _charge: charge });
-                copies.0.insert(source, page.clone());
-                page
-            };
-            pages.push(page);
+                fresh.0.push((source, phys));
+            }
+        }
+        let charge = account.reserve(fresh.0.len() as u64 * PAGE)?;
+        let set = FrameSet::new(fresh.0.iter().map(|&(_, phys)| phys), charge).map_err(|_| Error::NoMemory)?;
+        let made: Vec<(u64, u64)> = core::mem::take(&mut fresh.0);
+        for (i, &(source, _)) in made.iter().enumerate() {
+            copies.0.insert(source, set.page(i));
+        }
+        for index in 0..count {
+            pages.push(copies.0[&self.page_phys(index)].clone());
         }
         Ok(Memory { size: self.size, kind: Kind::SharedPages(pages), writable: self.writable, _charge: None })
     }
@@ -208,7 +300,7 @@ impl Memory {
     pub fn page_phys(&self, i: usize) -> u64 {
         match &self.kind {
             Kind::Pages(v) => v[i],
-            Kind::SharedPages(v) => v[i].phys,
+            Kind::SharedPages(v) => v[i].phys(),
             Kind::Contiguous(p) | Kind::Borrowed(p) | Kind::Device(p) | Kind::Display(p) => p + i as u64 * PAGE,
         }
     }

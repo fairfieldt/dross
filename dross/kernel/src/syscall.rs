@@ -255,7 +255,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::MEM_CREATE_IN => {
             let account = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Account, rights::WRITE)?;
             if a[2] & !(vm::CONTIGUOUS | vm::BELOW_4G) != 0 { return Err(Error::InvalidArgs); }
-            let m = Memory::anonymous_in(a[1], a[2] & vm::CONTIGUOUS != 0, a[2] & vm::BELOW_4G != 0, account)?;
+            let m = Memory::anonymous_preemptible(a[1], a[2] & vm::CONTIGUOUS != 0, a[2] & vm::BELOW_4G != 0, account)?;
             insert(&mut incoming, Object::Memory(Arc::new(m)))
         }
         sys::LOG => {
@@ -302,7 +302,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             drop(t); incoming.one(d)
         }
         sys::MEM_CREATE => {
-            let m = Memory::anonymous(a[0], a[1] & vm::CONTIGUOUS != 0, a[1] & vm::BELOW_4G != 0)?;
+            let m = Memory::anonymous_preemptible(a[0], a[1] & vm::CONTIGUOUS != 0, a[1] & vm::BELOW_4G != 0, p.account.clone())?;
             insert(&mut incoming, Object::Memory(Arc::new(m)))
         }
         sys::MEM_SIZE => {
