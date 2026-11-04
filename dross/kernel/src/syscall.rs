@@ -149,7 +149,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
     let outputs = match n {
         sys::CHANNEL_CREATE => 2,
         sys::CHANNEL_READ => (a[4] as usize).min(MSG_HANDLES),
-        sys::THREAD_START | sys::THREAD_CREATE | sys::TIMER_CREATE | sys::EVENT_QUEUE_CREATE
+        sys::UNIX_IMAGE | sys::THREAD_START | sys::THREAD_CREATE | sys::TIMER_CREATE | sys::EVENT_QUEUE_CREATE
         | sys::ACCOUNT_CREATE | sys::ACCOUNT_CHILD | sys::MEM_CREATE | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL | sys::VM_MEMORY | sys::SPAWN | sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN
         | sys::HANDLE_DUP | sys::NOTIFY_CREATE | sys::RESOURCE_SUB | sys::IRQ_MSI | sys::DMA_DOMAIN_CREATE => 1,
@@ -175,6 +175,15 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let path = copy_in(&p, a[2], a[3].min(4096))?;
             let path = core::str::from_utf8(&path).map_err(|_| Error::InvalidArgs)?;
             crate::linux::unix::vfs::mount(path, crate::linux::unix::mount::Mount::new(ch)).map(|_| 0).map_err(|_| Error::InvalidArgs)
+        }
+        #[cfg(feature = "unix")]
+        sys::UNIX_IMAGE => {
+            let resource = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::WRITE)?;
+            resource.check(Kind::System, 0, 1)?;
+            let path = copy_in(&p, a[1], a[2].min(4096))?;
+            let path = core::str::from_utf8(&path).map_err(|_| Error::InvalidArgs)?;
+            let image = crate::linux::unix::vfs::program(path).map_err(|_| Error::NotFound)?;
+            insert(&mut incoming, Object::Memory(image))
         }
         #[cfg(feature = "unix")]
         sys::RANDOM => {

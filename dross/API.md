@@ -6,6 +6,11 @@ Rust wrappers. Linux programs can use the same wrappers through the native sysca
 namespace. Linux compatibility supplies its own file descriptors and conventions
 over these mechanisms.
 
+`UNIX_MOUNT` (`sys::unix_mount`) with the path `/` makes a filesystem server the root
+of the Unix tree. The kernel keeps `/dev`, `/proc`, `/sys`, `/tmp` and `/run`. `UNIX_IMAGE`
+(`sys::unix_image`) gives the holder of the system resource the memory of a file in that
+tree, to pass to `spawn_linux`, so that init can start a program from a root on disk.
+
 New Rust clients can use the [owned SDK](user/rt/README.md) for handle ownership,
 fallible messages, mappings, typed deadlines and direct native process launch.
 The low-level `sys` interface remains available for existing programs.

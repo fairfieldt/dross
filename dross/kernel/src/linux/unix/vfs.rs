@@ -61,9 +61,16 @@ impl ContentCache {
     const fn new(limit: u64) -> Self {
         Self { entries: [const { None }; CONTENT_CACHE_ENTRIES], next: 0, bytes: 0, limit }
     }
+    fn forget(&mut self, ino: u64) -> Option<Arc<crate::memory::Memory>> {
+        let entry = self.entries.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.ino == ino))?.take()?;
+        self.bytes -= entry.memory.size();
+        Some(entry.memory)
+    }
     fn retain(&mut self, ino: u64, memory: Arc<crate::memory::Memory>) {
         let size = memory.size();
-        if size > self.limit || self.entries.iter().flatten().any(|e| e.ino == ino) { return; }
+        if self.entries.iter().flatten().any(|e| e.ino == ino && Arc::ptr_eq(&e.memory, &memory)) { return; }
+        let _old = self.forget(ino);
+        if size > self.limit { return; }
         // FIFO bounds both bytes and metadata without allocating cache metadata.
         loop {
             if let Some(old) = self.entries[self.next].take() { self.bytes -= old.memory.size(); }
@@ -136,7 +143,7 @@ impl Node {
     /// A file's size.
     pub fn len(&self) -> u64 {
         match &self.remote {
-            Some(r) if self.attr.lock().mode & 0o170000 == REG => r.size.load(Ordering::Acquire),
+            Some(r) if self.attr.lock().mode & 0o170000 != LINK => r.size.load(Ordering::Acquire),
             _ => self.data.lock().len() as u64,
         }
     }
@@ -154,12 +161,41 @@ impl Node {
     pub fn sync(&self) -> Result<(), Errno> {
         self.remote.as_ref().map_or(Ok(()), |r| r.mount.sync())
     }
+    /// What names this file in the content cache, on a writable mount.
+    fn cache_key(&self, r: &Remote) -> u64 { 1 << 63 | r.mount.device << 48 | r.inode.load(Ordering::Acquire) }
+    /// A file's memory on a writable mount, of at least `end` bytes and all of the file. `write`: mappings may change it.
+    pub fn mapped(&self, file: &super::mount::OpenFile, end: u64, write: bool) -> Result<Arc<crate::memory::Memory>, Errno> {
+        let r = self.remote.as_ref().ok_or(EINVAL)?;
+        let need = end.max(self.len()).max(1).checked_add(4095).ok_or(ENOMEM)? & !4095;
+        let m = r.mount.view(self.inode(), need, write, file)?;
+        // What programs may write isn't kept: the server stops looking at it when the last mapping goes.
+        if write { drop(CONTENT_CACHE.lock().forget(self.cache_key(r))); } else { CONTENT_CACHE.lock().retain(self.cache_key(r), m.clone()); }
+        Ok(m)
+    }
+    /// Whatever cache entry keeps this file open, once it has lost a name.
+    fn forget_content(&self) {
+        if let Some(r) = &self.remote { drop(CONTENT_CACHE.lock().forget(self.cache_key(r))); }
+    }
+    /// A file's whole contents as memory, to load a program from.
+    pub fn image(&self) -> Result<Arc<crate::memory::Memory>, Errno> {
+        if let Some(m) = self.content()? { return Ok(m); }
+        let data = self.data.lock();
+        let m = crate::memory::Memory::anonymous((data.len() as u64).next_multiple_of(4096).max(4096), false, false).map_err(|_| ENOMEM)?;
+        m.write(0, &data).map_err(|_| EFAULT)?;
+        Ok(Arc::new(m))
+    }
     /// A mounted file's contents, shared with active readers and the bounded cache.
     pub fn content(&self) -> Result<Option<Arc<crate::memory::Memory>>, Errno> {
         let Some(r) = self.remote.as_ref().filter(|_| self.attr.lock().mode & 0o170000 == REG) else {
             return Ok(None);
         };
-        if r.mount.writable()? { let path = r.path.lock().clone(); return r.mount.open(&path).map(Some); }
+        if r.mount.writable()? {
+            let path = r.path.lock().clone();
+            let need = self.len().max(1).checked_add(4095).ok_or(ENOMEM)? & !4095;
+            if let Some((view, _)) = r.mount.cached_view(self.inode(), need) { return Ok(Some(view)); }
+            let file = r.mount.open_file(&path, 0)?;
+            return self.mapped(&file, 0, false).map(Some);
+        }
         if let Some(m) = r.content.lock().upgrade() {
             return Ok(Some(m));
         }
@@ -255,13 +291,80 @@ fn new_node(tree: &mut Tree, attr: Attr, data: Vec<u8>, remote: Option<Remote>) 
     tree.next += 1;
     Arc::new(Node { attr: Mutex::new(attr), data: Mutex::new(data), ino, links: AtomicU64::new(if attr.mode & 0o170000 == DIR { 2 } else { 1 }), remote })
 }
+/// What the kernel itself provides, whatever is on a root disk with the same names.
+const KERNEL_DIRS: [&str; 5] = ["/dev", "/proc", "/sys", "/tmp", "/run"];
+/// Every mount, for /proc/mounts.
+static MOUNTS: Mutex<Vec<(String, Arc<super::mount::Mount>)>> = Mutex::new(Vec::new());
+/// Makes the filesystem `mount` serves the root. The tree from a boot archive goes; what the kernel provides stays.
+fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
+    MOUNTS.lock().push((String::from("/"), mount.clone()));
+    for dir in KERNEL_DIRS {
+        import_dir(dir);
+    }
+    let now = clock_ns(0);
+    let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()) };
+    let mut tree = TREE.lock();
+    let keep = |path: &str, node: &Node| node.remote.is_some() || KERNEL_DIRS.iter().any(|d| path == *d || path.strip_prefix(*d).is_some_and(|rest| rest.starts_with('/')));
+    let archive: Vec<String> = tree.nodes.iter().filter(|(path, node)| !keep(path, node)).map(|(path, _)| path.clone()).collect();
+    let mut gone = Vec::new();
+    for path in archive { gone.extend(tree.nodes.remove(&path)); }
+    let node = new_node(&mut tree, Attr { mode: DIR | 0o755, uid: 0, gid: 0, atime: now, mtime: now, ctime: now }, Vec::new(), Some(remote));
+    tree.nodes.insert(String::from("/"), node);
+    drop(tree);
+    drop(gone);
+    Ok(())
+}
+fn import_dir(path: &str) {
+    let mut tree = TREE.lock();
+    if !tree.nodes.contains_key(path) {
+        let _ = insert(&mut tree, String::from(path), DIR | if path == "/tmp" { 0o1777 } else { 0o755 }, 0, 0, Vec::new());
+    }
+}
+/// A file with these contents and no name, such as /proc/mounts.
+pub fn text_file(text: String) -> Arc<Node> {
+    let mut tree = TREE.lock();
+    let now = clock_ns(0);
+    new_node(&mut tree, Attr { mode: REG | 0o444, uid: 0, gid: 0, atime: now, mtime: now, ctime: now }, text.into_bytes(), None)
+}
+/// /proc/mounts.
+pub fn mounts_text() -> String {
+    let mut out = String::new();
+    for (path, mount) in MOUNTS.lock().iter() {
+        let options = if mount.writable().unwrap_or(false) { "rw" } else { "ro" };
+        out.push_str(&alloc::format!("fsd{} {path} ext4 {options} 0 0\n", mount.device));
+    }
+    for (dir, kind) in [("/dev", "devtmpfs"), ("/proc", "proc"), ("/sys", "sysfs"), ("/tmp", "tmpfs"), ("/run", "tmpfs")] {
+        out.push_str(&alloc::format!("{kind} {dir} {kind} rw 0 0\n"));
+    }
+    out
+}
+/// `statfs(2)`'s fields: a mounted filesystem's, or the bounds of the kernel's own tree.
+pub fn statfs(node: &Node) -> Result<[u8; 120], Errno> {
+    let (kind, stats) = match &node.remote {
+        Some(r) => (0xef53u64, r.mount.statfs()?),
+        None => {
+            let (total, used) = (MAX_TOTAL as u64 / 4096, BYTES.load(Ordering::Relaxed) as u64 / 4096);
+            let nodes = TREE.lock().nodes.len() as u64;
+            (0x0102_1994, [total, total.saturating_sub(used), MAX_NODES as u64, (MAX_NODES as u64).saturating_sub(nodes), 4096])
+        }
+    };
+    let [blocks, free, files, free_files, block_size] = stats;
+    let mut out = [0u8; 120];
+    let device = node.device();
+    // type, bsize, blocks, bfree, bavail, files, ffree, fsid, namelen, frsize
+    for (i, value) in [kind, block_size, blocks, free, free, files, free_files, device, 255, block_size].into_iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(out)
+}
 /// Puts the filesystem `mount` serves at `path` (an empty directory, made if missing).
 pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
     let _namespace=namespace_guard()?;
     let path = normalize(path);
     if path == "/" {
-        return Err(EBUSY);
+        return mount_root(mount);
     }
+    MOUNTS.lock().push((path.clone(), mount.clone()));
     import(&path, DIR | 0o755, &[]);
     let mut tree = TREE.lock();
     if tree.nodes.keys().any(|k| k.starts_with(&alloc::format!("{path}/"))) {
@@ -347,7 +450,10 @@ pub fn import(path: &str, mode: u32, bytes: &[u8]) {
         }
     }
     tree.nodes.remove(&path);
-    let _ = insert(&mut tree, path, mode, 0, 0, bytes.to_vec());
+    // Over MAX_FILE, or past the tree's limits: a file a boot archive promised shouldn't just be missing.
+    if insert(&mut tree, path.clone(), mode, 0, 0, bytes.to_vec()).is_err() {
+        crate::println!("vfs: {path}: {} bytes doesn't fit in the RAM tree: dropped", bytes.len());
+    }
 }
 pub fn archive(bytes: &'static [u8]) {
     init();
@@ -530,8 +636,11 @@ pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<N
         let credentials = state(p).credentials.lock();
         (credentials.uid[1], credentials.gid[1])
     };
-    let (_, parent_node) = lookup_as(p, parent(&path), true)?;
+    let (at, parent_node) = lookup_as(p, parent(&path), true)?;
     if let Some(r) = &parent_node.remote {
+        // ext4_dir_mk succeeds on a directory that exists, and the tree doesn't know of entries it hasn't listed.
+        list(&parent_node, &at)?;
+        if TREE.lock().nodes.contains_key(&path) { return Err(EEXIST); }
         let name = path.rsplit('/').next().ok_or(EINVAL)?;
         let remote_path = alloc::format!("{}/{}", r.path.lock().trim_end_matches('/'), name);
         r.mount.create(&remote_path, mode, uid, gid, &data)?;
@@ -654,6 +763,7 @@ pub fn remove(p: &Process, path: &str, directory: bool) -> R {
     if let Some(r) = &node.remote {
         let path = r.path.lock().clone();
         r.mount.remove(&path, directory)?;
+        node.forget_content();
     }
     TREE.lock().nodes.remove(&path);
     if node.remote.is_none(){node.links.fetch_sub(1,Ordering::AcqRel);}
@@ -684,6 +794,7 @@ pub fn rename(p: &Process, old: &str, new: &str) -> R {
             let path = src.path.lock().clone();
             let directory = node.attr.lock().mode & 0o170000 == DIR;
             src.mount.rename(&path, &next, directory)?;
+            if let Ok((_, replaced)) = lookup(&new, false) { replaced.forget_content(); }
         }
         (None, None) => {}
         _ => return Err(18),
@@ -720,14 +831,29 @@ pub fn link(p:&Process,old:&str,new:&str,follow:bool)->R{
         _=>return Err(18),
     }Ok(0)
 }
-pub fn read_executable(p: &Process, path: &str) -> Result<Vec<u8>, Errno> {
-    let _namespace=namespace_guard()?;
-    let (_, node) = lookup_as(p, path, true)?;
-    if node.attr.lock().mode & 0o170000 != REG {
-        return Err(EACCES);
-    }
-    check(p, &node, 1)?;
-    node.read_at(0, node.len() as usize)
+/// A file's memory, to start a program from outside any process.
+pub fn program(path: &str) -> Result<Arc<crate::memory::Memory>, Errno> {
+    let node = {
+        let _namespace=namespace_guard()?;
+        let (_, node) = lookup(path, true)?;
+        node.refresh()?;
+        if node.attr.lock().mode & 0o170000 != REG { return Err(EACCES); }
+        node
+    };
+    node.image()
+}
+/// A program's file and its length. Reading a large one takes a while, so only the lookup holds up the namespace.
+pub fn executable(p: &Process, path: &str) -> Result<(Arc<crate::memory::Memory>, u64), Errno> {
+    let node = {
+        let _namespace=namespace_guard()?;
+        let (_, node) = lookup_as(p, path, true)?;
+        if node.attr.lock().mode & 0o170000 != REG {
+            return Err(EACCES);
+        }
+        check(p, &node, 1)?;
+        node
+    };
+    Ok((node.image()?, node.len()))
 }
 
 pub fn device_node(path: &str, uid: u32) -> Result<Arc<Node>, Errno> {

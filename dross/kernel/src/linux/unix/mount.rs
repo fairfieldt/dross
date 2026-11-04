@@ -13,6 +13,9 @@ pub struct Mount {
     endpoint: Arc<ChannelEnd>,
     busy: WaitCell<bool>,
     mode: core::sync::atomic::AtomicU8,
+    /// Each mapped inode's memory, and whether the server has been told it may be written. A live view keeps its
+    /// inode open, so its number can't have been reused.
+    views: Mutex<alloc::collections::BTreeMap<u64,(Weak<Memory>,bool)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,7 +53,24 @@ impl OpenFile {
     pub fn setattr(&self,mode:u32,uid:u32,gid:u32)->Result<(),Errno>{let mut r=5u32.to_le_bytes().to_vec();for v in[mode,uid,gid]{r.extend_from_slice(&v.to_le_bytes());}self.rpc(r).map(|_|())}
     pub fn times(&self,times:[Option<u64>;2])->Result<(),Errno>{let mut r=6u32.to_le_bytes().to_vec();let flags=times[0].is_some()as u32|(times[1].is_some()as u32)<<1;r.extend_from_slice(&flags.to_le_bytes());for v in times{r.extend_from_slice(&v.unwrap_or(0).to_le_bytes());}self.rpc(r).map(|_|())}
     pub fn sync(&self)->Result<(),Errno>{self.rpc(7u32.to_le_bytes().to_vec()).map(|_|())}
-    pub fn snapshot(&self)->Result<Arc<Memory>,Errno>{memory_reply(self.rpc(8u32.to_le_bytes().to_vec())?)}
+    /// This file's memory, of at least `need` bytes. Reading a large file takes as long as the disk does, so the reply
+    /// comes on a channel of its own, which stays open as long as anything uses the memory.
+    fn map(&self,need:u64,write:bool)->Result<Arc<Memory>,Errno>{
+        let(endpoint,server)=ChannelEnd::try_pair().map_err(|_|12)?;
+        let mut req=9u32.to_le_bytes().to_vec();req.extend_from_slice(&(write as u32).to_le_bytes());req.extend_from_slice(&need.to_le_bytes());
+        rpc(&self.endpoint,&self.busy,req,alloc::vec![Entry::new(Object::Channel(server))])?;
+        let mut parts=Vec::new();
+        loop{
+            let mut reply=endpoint.read_transaction(dross_abi::MSG_BYTES,1,u64::MAX).map_err(|_|5)?;
+            let status=reply.bytes.get(..8).map(|b|i64::from_le_bytes(b.try_into().unwrap())).ok_or(5)?;
+            if status<0{return Err(-status)}
+            let count=reply.bytes.get(8..12).map(|b|u32::from_le_bytes(b.try_into().unwrap())).ok_or(5)? as usize;
+            let entry=reply.handles.pop().ok_or(5)?;let Object::Memory(part)=entry.object else{return Err(5)};
+            parts.try_reserve(1).map_err(|_|ENOMEM)?;parts.push(part);
+            if parts.len()>=count{break}
+        }
+        Ok(Arc::new(Memory::file_view(parts,Arc::new(OpenFile{endpoint,busy:WaitCell::new(false)}))))
+    }
 }
 // The server must not keep a way to change it.
 fn memory_reply(mut reply:Message)->Result<Arc<Memory>,Errno>{let entry=reply.handles.pop().ok_or(5)?;let Object::Memory(m)=entry.object else{return Err(5)};let m=Arc::try_unwrap(m).map_err(|_|5)?;Ok(Arc::new(m.read_only()))}
@@ -81,7 +101,7 @@ impl Drop for Guard<'_> {
 
 impl Mount {
     pub fn new(endpoint: Arc<ChannelEnd>) -> Arc<Mount> {
-        Arc::new(Mount { device:NEXT_DEVICE.fetch_add(1,Ordering::Relaxed), endpoint, busy: WaitCell::new(false), mode: core::sync::atomic::AtomicU8::new(0) })
+        Arc::new(Mount { device:NEXT_DEVICE.fetch_add(1,Ordering::Relaxed), endpoint, busy: WaitCell::new(false), mode: core::sync::atomic::AtomicU8::new(0), views: Mutex::new(alloc::collections::BTreeMap::new()) })
     }
 
     /// One request and its reply; one at a time per mount.
@@ -90,6 +110,23 @@ impl Mount {
         let(endpoint,b)=ChannelEnd::try_pair().map_err(|_|12)?;let mut req=14u32.to_le_bytes().to_vec();req.extend_from_slice(&(flags&3).to_le_bytes());req.extend_from_slice(path.as_bytes());
         rpc(&self.endpoint,&self.busy,req,alloc::vec![Entry::new(Object::Channel(b))])?;
         Ok(Arc::new(OpenFile{endpoint,busy:WaitCell::new(false)}))
+    }
+    /// The one memory object of a file open as `file`. While it lives the server keeps it equal to the file, so mapping
+    /// the file again needs no request.
+    pub fn view(&self,inode:u64,need:u64,write:bool,file:&OpenFile)->Result<Arc<Memory>,Errno>{
+        let told=if let Some((view,told))=self.views.lock().get(&inode){
+            if let Some(m)=view.upgrade().filter(|m|m.size()>=need && (*told||!write)){return Ok(m)}
+            *told && view.strong_count()!=0
+        }else{false};
+        let m=file.map(need,write)?;
+        let mut views=self.views.lock();
+        if views.len()>=256{views.retain(|_,(view,_)|view.strong_count()!=0);}
+        views.insert(inode,(Arc::downgrade(&m),write||told));
+        Ok(m)
+    }
+    pub fn cached_view(&self,inode:u64,need:u64)->Option<(Arc<Memory>,bool)>{
+        let views=self.views.lock();let(view,told)=views.get(&inode)?;
+        view.upgrade().filter(|m|m.size()>=need).map(|m|(m,*told))
     }
     pub fn info(&self,path:&str)->Result<Info,Errno>{let mut r=15u32.to_le_bytes().to_vec();r.extend_from_slice(path.as_bytes());Info::decode(self.rpc(r)?.bytes.get(8..).ok_or(5)?)}
     pub fn link(&self,old:&str,new:&str)->Result<(),Errno>{let mut r=16u32.to_le_bytes().to_vec();r.extend_from_slice(&(old.len()as u32).to_le_bytes());r.extend_from_slice(old.as_bytes());r.extend_from_slice(new.as_bytes());self.rpc(r).map(|_|())}
@@ -160,6 +197,13 @@ impl Mount {
         for t in times{req.extend_from_slice(&t.unwrap_or(0).to_le_bytes());}req.extend_from_slice(path.as_bytes());self.rpc(req).map(|_|())
     }
     pub fn sync(&self) -> Result<(), Errno> { self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ()) }
+    /// Blocks, free blocks, inodes, free inodes, block size.
+    pub fn statfs(&self) -> Result<[u64; 5], Errno> {
+        let reply = self.rpc(18u32.to_le_bytes().to_vec())?;
+        let mut out = [0; 5];
+        for (i, v) in out.iter_mut().enumerate() { *v = reply.bytes.get(8 + i * 8..16 + i * 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or(5)?; }
+        Ok(out)
+    }
 
     /// Everything in the directory at `path` (below the mount root).
     pub fn list(&self, path: &str) -> Result<Vec<Listed>, Errno> {

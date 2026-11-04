@@ -301,6 +301,11 @@ pub fn unix_mount(system: Handle, service: Handle, path: &str) -> Result<()> {
     syscall(n::UNIX_MOUNT, [system.0 as u64, service.0 as u64, path.as_ptr() as u64, path.len() as u64, 0, 0]).map(|_| ())
 }
 
+/// The memory of a file in the Unix tree, to start as a program. Needs the system resource; Unix kernels only.
+pub fn unix_image(system: Handle, path: &str) -> Result<Handle> {
+    syscall(n::UNIX_IMAGE, [system.0 as u64, path.as_ptr() as u64, path.len() as u64, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+
 pub fn unix_net_register(system: Handle, service: Handle) -> Result<()> {
     syscall(n::UNIX_NET_REGISTER, [system.0 as u64, service.0 as u64, 0, 0, 0, 0]).map(|_| ())
 }

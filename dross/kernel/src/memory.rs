@@ -24,6 +24,9 @@ enum Kind {
     Borrowed(u64),
     /// A device's registers or other non-RAM range.
     Device(u64),
+    /// A file on a writable mount: the server's memory objects, end to end. The file keeps them alive.
+    #[cfg(feature = "unix")]
+    View(Vec<Arc<Memory>>),
     /// The firmware's framebuffer: mapped with the caching the firmware's MTRRs give it (write-combining on the
     /// Mac Pro), and while mapped anywhere the kernel log stays off it (`fbcon::Claim`).
     Display(u64),
@@ -94,6 +97,9 @@ pub struct Memory {
     kind: Kind,
     writable: bool,
     _charge: Option<Charge>,
+    /// What tells a filesystem server, by closing, that nothing maps this file any more.
+    #[cfg(feature = "unix")]
+    file: Option<Arc<crate::linux::unix::mount::OpenFile>>,
 }
 
 /// Reclaim only cache-owned references, outside the frame allocator lock.
@@ -170,7 +176,7 @@ impl Memory {
             }
             Kind::Pages(v)
         };
-        Ok(Memory { size, kind, writable: true, _charge: Some(charge) })
+        Ok(Memory { size, kind, writable: true, _charge: Some(charge), #[cfg(feature = "unix")] file: None })
     }
 
     /// Anonymous Linux memory can release pages independently when a mapping splits.
@@ -238,7 +244,7 @@ impl Memory {
         for index in 0..count {
             pages.push(copies.0[&self.page_phys(index)].clone());
         }
-        Ok(Memory { size: self.size, kind: Kind::SharedPages(pages), writable: self.writable, _charge: None })
+        Ok(Memory { size: self.size, kind: Kind::SharedPages(pages), writable: self.writable, _charge: None, #[cfg(feature = "unix")] file: None })
     }
 
     /// Returns an independent view for range-owned backing; explicit native objects
@@ -253,20 +259,32 @@ impl Memory {
         let mut view = Vec::new();
         view.try_reserve_exact(end - start).map_err(|_| Error::NoMemory)?;
         view.extend(pages[start..end].iter().cloned());
-        Ok(Some(Memory { size: len, kind: Kind::SharedPages(view), writable: self.writable, _charge: None }))
+        Ok(Some(Memory { size: len, kind: Kind::SharedPages(view), writable: self.writable, _charge: None, #[cfg(feature = "unix")] file: None }))
     }
 
     /// A boot module: read-only, its frames stay where the loader put them.
     pub fn module(phys: u64, size: u64) -> Memory {
-        Memory { size: size.next_multiple_of(PAGE), kind: Kind::Borrowed(phys), writable: false, _charge: None }
+        Memory { size: size.next_multiple_of(PAGE), kind: Kind::Borrowed(phys), writable: false, _charge: None, #[cfg(feature = "unix")] file: None }
     }
 
     pub fn device(phys: u64, size: u64) -> Memory {
-        Memory { size, kind: Kind::Device(phys), writable: true, _charge: None }
+        Memory { size, kind: Kind::Device(phys), writable: true, _charge: None, #[cfg(feature = "unix")] file: None }
     }
 
     pub fn display(phys: u64, size: u64) -> Memory {
-        Memory { size, kind: Kind::Display(phys), writable: true, _charge: None }
+        Memory { size, kind: Kind::Display(phys), writable: true, _charge: None, #[cfg(feature = "unix")] file: None }
+    }
+
+    /// A file's memory on a writable mount, one object per file, however often it is mapped.
+    #[cfg(feature = "unix")]
+    pub fn file_view(parts: Vec<Arc<Memory>>, file: Arc<crate::linux::unix::mount::OpenFile>) -> Memory {
+        Memory { size: parts.iter().map(|p| p.size).sum(), kind: Kind::View(parts), writable: true, _charge: None, file: Some(file) }
+    }
+
+    /// The file behind a file's memory.
+    #[cfg(feature = "unix")]
+    pub fn file(&self) -> Option<&Arc<crate::linux::unix::mount::OpenFile>> {
+        self.file.as_ref()
     }
 
     /// The same memory, no longer writable (a filesystem's file contents).
@@ -302,6 +320,16 @@ impl Memory {
             Kind::Pages(v) => v[i],
             Kind::SharedPages(v) => v[i].phys(),
             Kind::Contiguous(p) | Kind::Borrowed(p) | Kind::Device(p) | Kind::Display(p) => p + i as u64 * PAGE,
+            #[cfg(feature = "unix")]
+            Kind::View(parts) => {
+                let mut i = i;
+                for part in parts {
+                    let pages = (part.size / PAGE) as usize;
+                    if i < pages { return part.page_phys(i); }
+                    i -= pages;
+                }
+                panic!("page beyond a file's memory");
+            }
         }
     }
 
@@ -373,6 +401,8 @@ impl Drop for Memory {
             Kind::Pages(v) => v.iter().for_each(|&p| mem::free_phys(p, 1)),
             Kind::Contiguous(p) => mem::free_phys(*p, (self.size / PAGE) as usize),
             Kind::SharedPages(_) | Kind::Borrowed(_) | Kind::Device(_) | Kind::Display(_) => {}
+            #[cfg(feature = "unix")]
+            Kind::View(_) => {}
         }
     }
 }

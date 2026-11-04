@@ -114,16 +114,19 @@ fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error>
 }
 
 /// The interpreter's file, from the rootfs (with `unix`, the VFS), as a memory object.
-fn interpreter(path: &str) -> Result<Memory, Error> {
+fn interpreter(path: &str) -> Result<Arc<Memory>, Error> {
     #[cfg(feature = "unix")]
-    let (_, node) = super::unix::vfs::lookup(path, true).map_err(|_| Error::NotFound)?;
-    #[cfg(feature = "unix")]
-    let data = node.read_at(0, node.len() as usize).map_err(|_| Error::NotFound)?;
+    {
+        let (_, node) = super::unix::vfs::lookup(path, true).map_err(|_| Error::NotFound)?;
+        node.image().map_err(|_| Error::NotFound)
+    }
     #[cfg(not(feature = "unix"))]
-    let data = super::fs::tree_file(path).ok_or(Error::NotFound)?;
-    let m = Memory::anonymous((data.len() as u64).next_multiple_of(4096).max(4096), false, false)?;
-    m.write(0, &data[..])?;
-    Ok(m)
+    {
+        let data = super::fs::tree_file(path).ok_or(Error::NotFound)?;
+        let m = Memory::anonymous((data.len() as u64).next_multiple_of(4096).max(4096), false, false)?;
+        m.write(0, data)?;
+        Ok(Arc::new(m))
+    }
 }
 
 /// `execfn` is the path the program was started by (AT_EXECFN).
@@ -139,7 +142,7 @@ pub(super) fn load(image: &Memory, execfn: &[u8], argv: &[u8], envp: &[u8], ids:
     // A dynamically linked program starts in its interpreter, which finds the program by AT_PHDR.
     let (entry, interp_base) = match &prog.interp {
         Some(path) => {
-            let ld = map_image(&p, &interpreter(path)?, INTERP_BASE)?;
+            let ld = map_image(&p, &*interpreter(path)?, INTERP_BASE)?;
             if ld.interp.is_some() || ld.base != INTERP_BASE {
                 return Err(Error::BadElf);
             }

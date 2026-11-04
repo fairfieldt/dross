@@ -79,6 +79,9 @@ pub mod sys {
     pub const CHANNEL_COLLECT: u64 = 52;
     /// (system resource with READ, output): five u64 memory counters; API.md.
     pub const SYSTEM_MEMORY_INFO: u64 = 53;
+    /// (system resource, path, path length): a handle to the memory of the file at the path in the Unix tree, as a
+    /// Linux program sees it, so that init can start a program from a root on disk (`unix` kernels).
+    pub const UNIX_IMAGE: u64 = 54;
 }
 
 /// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).

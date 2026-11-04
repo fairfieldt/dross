@@ -181,8 +181,51 @@ fn wait_errno(e: WaitError) -> Errno {
     }
 }
 
-/// A wall clock for programs that want one: boot is taken to be 2026-01-01 (the Mac Pro's RTC isn't read yet).
-const BOOT_EPOCH_S: u64 = 1_767_225_600;
+/// A wall clock for programs that want one: when the machine booted, from its RTC.
+static BOOT_EPOCH_S: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1_767_225_600);
+
+/// The battery clock (UTC), as Unix time; None if it reads as nonsense.
+fn rtc_seconds() -> Option<u64> {
+    let read = |register: u8| -> u8 {
+        let value: u8;
+        // SAFETY: the CMOS index and data ports, which only select and read a clock register. Bit 7 clear keeps NMIs on.
+        unsafe {
+            core::arch::asm!("out 0x70, al", in("al") register, options(nomem, nostack));
+            core::arch::asm!("in al, 0x71", out("al") value, options(nomem, nostack));
+        }
+        value
+    };
+    let fields = || [read(0), read(2), read(4), read(7), read(8), read(9)];
+    // Twice the same, outside an update.
+    let mut values = None;
+    for _ in 0..100_000 {
+        if read(10) & 0x80 != 0 { continue; }
+        let first = fields();
+        if read(10) & 0x80 == 0 && first == fields() { values = Some(first); break; }
+    }
+    let [s, m, h, day, month, year] = values?;
+    let status = read(11);
+    let number = |v: u8| if status & 4 != 0 { v as u64 } else { (v >> 4) as u64 * 10 + (v & 15) as u64 };
+    let (s, m, day, month, year) = (number(s), number(m), number(day), number(month), 2000 + number(year));
+    let pm = status & 2 == 0 && h & 0x80 != 0;
+    let h = (number(h & 0x7f) % if status & 2 == 0 { 12 } else { 24 }) + if pm { 12 } else { 0 };
+    if s > 59 || m > 59 || h > 23 || !(1..=31).contains(&day) || !(1..=12).contains(&month) || year < 2020 { return None; }
+    // Days from civil dates (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + h * 3_600 + m * 60 + s)
+}
+
+/// Sets the wall clock from the battery clock, if it can be read. Returns when the machine booted.
+pub fn set_clock() -> u64 {
+    if let Some(now) = rtc_seconds() {
+        BOOT_EPOCH_S.store(now.saturating_sub(time::now_ns() / 1_000_000_000), core::sync::atomic::Ordering::Relaxed);
+    }
+    BOOT_EPOCH_S.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 fn timespec(ns: u64) -> [u8; 16] {
     let mut b = [0u8; 16];
@@ -204,7 +247,7 @@ fn read_timespec(p: &Process, ptr: u64) -> Result<u64, Errno> {
 fn clock_ns(clock: u64) -> u64 {
     let now = time::now_ns();
     match clock {
-        0 | 5 => now + BOOT_EPOCH_S * 1_000_000_000,
+        0 | 5 => now + BOOT_EPOCH_S.load(core::sync::atomic::Ordering::Relaxed) * 1_000_000_000,
         _ => now,
     }
 }
@@ -427,11 +470,15 @@ fn mmap(p: &Process, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u
         // Reading a private copy is still an access to its source backing.
         if max_flags & vm::READ == 0 { return Err(EACCES); }
         if flags & MAP_SHARED != 0 && file.flags.load(core::sync::atomic::Ordering::Relaxed) & 3 == 0 { max_flags &= !vm::WRITE; }
-        match file.backing(off, len)? {
+        match file.backing(off, len, flags & MAP_SHARED != 0 && max_flags & vm::WRITE != 0)? {
             // Read-only memory (a mounted file's contents) can't be written through any mapping, so a private
             // read-only mapping shares it too (a 7 GB model file isn't copied).
             Some(mem) if !mem.writable() && prot & 2 != 0 && flags & MAP_SHARED != 0 => return Err(EACCES),
             Some(mem) if flags & MAP_SHARED != 0 || (!mem.writable() && prot & 2 == 0) => map_memory(mem, off, max_flags),
+            // So does a private one of a file on a writable mount, which can't be made writable: it sees later changes
+            // to the file, as on Linux until the first write to a page.
+            #[cfg(feature = "unix")]
+            Some(mem) if mem.file().is_some() && prot & 2 == 0 => map_memory(mem, off, max_flags & !vm::WRITE),
             // Nothing writes a copy back: a shared mapping of a regular file is only a copy if read-only.
             None if flags & MAP_SHARED != 0 && prot & 2 != 0 => return Err(EACCES),
             _ => map_memory(Arc::new(file.copy(off, len)?), 0, all_permissions),

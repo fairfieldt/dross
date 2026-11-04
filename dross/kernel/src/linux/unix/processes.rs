@@ -135,13 +135,19 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
     let mut path = super::files::absolute(p, &path);
     // AT_EXECFN: the path as given, also for a script.
     let execfn = path.clone();
-    let mut contents = vfs::read_executable(p, &path)?;
+    let (mut image, mut len) = vfs::executable(p, &path)?;
+    let start = |image: &Memory, len: u64| -> Result<Vec<u8>, Errno> {
+        let mut head = alloc::vec![0; len.min(256) as usize];
+        image.read(0, &mut head).map_err(|_| EFAULT)?;
+        Ok(head)
+    };
+    let mut contents = start(&image, len)?;
     // Interpret at most four shebang layers. Preserve argv[1..], replacing argv[0].
     for _ in 0..4 {
         if !contents.starts_with(b"#!") {
             break;
         }
-        let line = contents[..contents.len().min(256)]
+        let line = contents
             .split(|&b| b == b'\n')
             .next()
             .ok_or(8)?;
@@ -162,18 +168,12 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
         }
         argv = replacement;
         path = String::from(interpreter);
-        contents = vfs::read_executable(p, &path)?;
+        (image, len) = vfs::executable(p, &path)?;
+        contents = start(&image, len)?;
     }
     if contents.starts_with(b"#!") {
         return Err(40);
     }
-    let image = Memory::anonymous(
-        (contents.len() as u64).next_multiple_of(4096).max(4096),
-        false,
-        false,
-    )
-    .map_err(|_| ENOMEM)?;
-    image.write(0, &contents).map_err(|_| EFAULT)?;
     let (loaded, entry, sp) = super::super::exec::load(&image, execfn.as_bytes(), &argv, &envp, {
         let c = state(p).credentials.lock();
         [

@@ -86,6 +86,9 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
         time::ms_since(info.tsc_at_entry)
     );
     // Linux programs' files: the rootfs module and the firmware tables.
+    // The kernel's own directories exist with or without an archive: a root on disk needs none.
+    #[cfg(feature = "unix")]
+    linux::unix::vfs::init();
     if let Some(m) = info.modules().iter().find(|m| m.name() == "rootfs.tar") {
         // SAFETY: the loader's module pages, which are never freed.
         linux::init_rootfs(unsafe { core::slice::from_raw_parts(mem::virt(m.phys) as *const u8, m.size as usize) });
@@ -136,7 +139,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         add("display", Object::Memory(Arc::new(Memory::display(fb.base, fb.size.next_multiple_of(4096)))), &mut text);
         text.push_str(&alloc::format!("display-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-format {format}\n", fb.width, fb.height, fb.stride));
     }
-    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8));
+    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\nboot-epoch {}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8, linux::set_clock()));
     if let Some(r) = acpi.mcfg.as_ref().and_then(|t| ::acpi::mcfg::ranges(t).ok()).and_then(|mut r| r.next()) {
         text.push_str(&alloc::format!("ecam {:#x}\necam-buses {} {}\n", r.base, r.start_bus, r.end_bus));
     }

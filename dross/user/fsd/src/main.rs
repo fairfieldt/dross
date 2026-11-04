@@ -235,6 +235,25 @@ unsafe extern "C" fn fsd_blocks(write: i32, at: u64, count: u32, buf: *mut u8) -
     };
     d.blocks(write != 0, at, count, buf, len).err().unwrap_or(0) as i32
 }
+/// The memory the adapter queues writes in: more than this process's heap should hold, and only writable mounts use it.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fsd_queue_memory(bytes: usize) -> *mut core::ffi::c_void {
+    let bytes = (bytes as u64 + 4095) & !4095;
+    let Ok(memory) = sys::mem_create(bytes, 0) else { return core::ptr::null_mut() };
+    match sys::vm_map(memory, 0, bytes, 0, vm::READ | vm::WRITE) {
+        Ok(at) => at as *mut core::ffi::c_void,
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+/// When the machine booted, in seconds of Unix time, from `%epoch`.
+static EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[unsafe(no_mangle)]
+extern "C" fn fsd_now_ns() -> u64 {
+    match EPOCH.load(Ordering::Relaxed) {
+        0 => 0,
+        epoch => epoch * 1_000_000_000 + sys::clock(),
+    }
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fsd_flush() -> i32 {
     let disk = DISK.load(Ordering::Relaxed);
@@ -300,7 +319,8 @@ fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
                 core::str::from_utf8(name).map_err(|_| -22)?
             ))
             .map_err(|_| -22)?;
-            let s = stat(&full)?;
+            let mut s = lwext4::Info::default();
+            check(unsafe { lwext4::oscar_inode_info(e.inode, &mut s) })?;
             let mut target = Vec::new();
             if s.mode & 0o170000 == 0o120000 {
                 target.resize(4096, 0);
@@ -323,7 +343,7 @@ fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
             out.extend_from_slice(&s.uid.to_le_bytes());
             out.extend_from_slice(&s.gid.to_le_bytes());
             out.extend_from_slice(&s.size.to_le_bytes());
-            out.extend_from_slice(&(s.mtime as u64 * 1_000_000_000).to_le_bytes());
+            out.extend_from_slice(&s.mtime.to_le_bytes());
             out.extend_from_slice(&(e.inode as u64).to_le_bytes());
             out.extend_from_slice(&(name.len() as u16).to_le_bytes());
             out.extend_from_slice(&(target.len() as u16).to_le_bytes());
@@ -531,7 +551,314 @@ fn snapshot(p: &CString) -> Result<(Vec<u8>, Handle), i64> {
         (Err(e), _) => Err(e),
     }
 }
-fn handle_file(req: &[u8], fd: i32) -> Result<(Vec<u8>, Option<Handle>), i64> {
+/// A file's memory, one object per inode, while anything maps it or may soon. It equals the file below `loaded` (past
+/// the end of the file, zero), so nothing that maps it ever needs to be told the file changed: writes go to both.
+/// What programs store in it reaches the file on sync, every 5 s and at the last unmap.
+struct Mapped {
+    inode: u64,
+    /// fsd's own description of the file, which keeps it open.
+    fd: i32,
+    parts: Vec<Part>,
+    capacity: u64,
+    size: u64,
+    loaded: u64,
+    /// Waiting for it to load: their channels.
+    waiting: Vec<Handle>,
+    /// How many channels hold it (`Client::mapped`).
+    holders: usize,
+    /// A hash of each chunk as the file has it, once mappings may write: what shows a store, without page tables.
+    hashes: Vec<u64>,
+    /// Chunks hashed so far; replies wait for this too.
+    hashed: usize,
+    writes: bool,
+    allocating: Option<Box<Allocating>>,
+}
+struct Part {
+    memory: Handle,
+    at: u64,
+    start: u64,
+    bytes: u64,
+}
+const CHUNK: u64 = 64 << 10;
+/// Beyond this, the kernel's half-second of zeroing happens on another thread.
+const ALLOCATE_INLINE: u64 = 64 << 20;
+/// Growing by more than the need leaves room for the next growth, so a file growing a bit at a time stays a few parts.
+const GROW_MIN: u64 = 1 << 20;
+const GROW_MAX: u64 = 64 << 20;
+fn chunk_hash(at: *const u8, bytes: usize) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ bytes as u64;
+    let mut i = 0;
+    while i + 8 <= bytes {
+        // SAFETY: inside a mapping of this process. Programs may be changing it: any value will do, a change shows next time.
+        let w = unsafe { at.add(i).cast::<u64>().read_volatile() };
+        h = (h ^ w).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 32;
+        i += 8;
+    }
+    while i < bytes {
+        h = (h ^ unsafe { at.add(i).read_volatile() } as u64).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        i += 1;
+    }
+    h
+}
+impl Mapped {
+    /// Where bytes of the file are here, and how many follow in one piece.
+    fn locate(&self, off: u64, len: u64) -> Option<(*mut u8, u64)> {
+        let part = self.parts.iter().find(|p| off >= p.start && off < p.start + p.bytes)?;
+        Some(((part.at + (off - part.start)) as *mut u8, len.min(part.start + part.bytes - off)))
+    }
+    fn add_part(&mut self, memory: (Handle, u64, u64)) {
+        let (memory, at, bytes) = memory;
+        self.parts.push(Part { memory, at, start: self.capacity, bytes });
+        self.capacity += bytes;
+    }
+    fn hash_at(&self, chunk: usize) -> Option<u64> {
+        let off = chunk as u64 * CHUNK;
+        let n = CHUNK.min(self.loaded.saturating_sub(off));
+        if n == 0 { return Some(0); }
+        // A chunk may span two parts.
+        let (at, here) = self.locate(off, n)?;
+        let mut h = chunk_hash(at, here as usize);
+        if here < n {
+            let (rest, more) = self.locate(off + here, n - here)?;
+            h ^= chunk_hash(rest, more as usize).rotate_left(1);
+        }
+        Some(h)
+    }
+    fn chunks(&self) -> usize {
+        self.loaded.div_ceil(CHUNK) as usize
+    }
+    /// Reads or hashes a bit more; true when it is ready for those waiting.
+    fn step(&mut self) -> Result<bool, i64> {
+        if self.allocating.is_some() {
+            return Ok(false);
+        }
+        let end = self.size.min(self.capacity);
+        if self.loaded < end {
+            let (at, n) = self.locate(self.loaded, (end - self.loaded).min(1 << 20)).ok_or(-5)?;
+            let mut done = 0;
+            check(unsafe { lwext4::oscar_fd_read(self.fd, self.loaded, at.cast(), n as usize, &mut done) })?;
+            if done != n as usize {
+                return Err(-5);
+            }
+            self.loaded += n;
+            return Ok(false);
+        }
+        if self.writes && self.hashed < self.chunks() {
+            let stop = self.chunks().min(self.hashed + 256);
+            if self.hashes.len() < stop {
+                self.hashes.try_reserve(stop - self.hashes.len()).map_err(|_| -12)?;
+                self.hashes.resize(stop, 0);
+            }
+            for chunk in self.hashed..stop {
+                self.hashes[chunk] = self.hash_at(chunk).ok_or(-5)?;
+            }
+            self.hashed = stop;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+    /// A write to the file: the same bytes here.
+    fn wrote(&mut self, off: u64, data: *const u8, len: u64) {
+        let old = self.size;
+        self.size = self.size.max(off + len);
+        // Fully loaded: what lies between the old end and the write is zero here too.
+        if self.loaded >= old && off > self.loaded && off <= self.capacity {
+            self.loaded = off;
+        }
+        if off > self.loaded {
+            return;
+        }
+        let end = (off + len).min(self.capacity);
+        let mut at = off;
+        while at < end {
+            let Some((to, n)) = self.locate(at, end - at) else { return };
+            // SAFETY: `data` has `len` bytes, the part is mapped here.
+            unsafe { core::ptr::copy_nonoverlapping(data.add((at - off) as usize), to, n as usize) };
+            at += n;
+        }
+        self.loaded = self.loaded.max(end);
+        if end > off {
+            self.rehash((off / CHUNK) as usize, ((end - 1) / CHUNK) as usize);
+        }
+    }
+    /// Those chunks now hash as the file has them, and any after the last hashed exist.
+    fn rehash(&mut self, first: usize, last: usize) {
+        if !self.writes || self.hashes.try_reserve((last + 1).saturating_sub(self.hashes.len())).is_err() {
+            return;
+        }
+        let from = first.min(self.hashes.len());
+        if self.hashes.len() <= last {
+            self.hashes.resize(last + 1, 0);
+        }
+        for chunk in from..=last {
+            if let Some(h) = self.hash_at(chunk) { self.hashes[chunk] = h; }
+        }
+        self.hashed = self.hashed.max(last + 1);
+    }
+    /// The file shrank or grew without a write.
+    fn resized(&mut self, size: u64) {
+        let mut at = size;
+        let end = self.size.min(self.loaded);
+        while at < end {
+            let Some((to, n)) = self.locate(at, end - at) else { break };
+            // SAFETY: a part mapped here.
+            unsafe { core::ptr::write_bytes(to, 0, n as usize) };
+            at += n;
+        }
+        self.size = size;
+        if size < end {
+            self.rehash((size / CHUNK) as usize, ((end - 1) / CHUNK) as usize);
+        }
+    }
+    /// Sends what programs stored to the file. The chunks that changed, so a mapped gigabyte with one store costs a chunk.
+    fn write_back(&mut self) -> Result<(), i64> {
+        if !self.writes {
+            return Ok(());
+        }
+        let end = self.size.min(self.loaded);
+        for chunk in 0..(end.div_ceil(CHUNK) as usize).min(self.hashes.len()) {
+            let h = self.hash_at(chunk).ok_or(-5)?;
+            if h == self.hashes[chunk] {
+                continue;
+            }
+            let off = chunk as u64 * CHUNK;
+            let stop = (off + CHUNK).min(end);
+            let mut at = off;
+            while at < stop {
+                let (from, n) = self.locate(at, stop - at).ok_or(-5)?;
+                let (mut done, mut last) = (0, 0);
+                check(unsafe { lwext4::oscar_fd_write(self.fd, at, from.cast(), n as usize, &mut done, &mut last) })?;
+                at += n;
+            }
+            self.hashes[chunk] = h;
+        }
+        Ok(())
+    }
+    /// Nothing uses it: what programs stored goes to the file, and the memory goes.
+    fn release(mut self) -> i64 {
+        let result = self.write_back().err().unwrap_or(0);
+        if let Some(a) = self.allocating.take() {
+            core::mem::forget(a); // Only at exit: a thread still allocating keeps using this.
+        }
+        for part in &self.parts {
+            let _ = sys::vm_unmap(part.at, part.bytes);
+            let _ = sys::close(part.memory);
+        }
+        for ch in &self.waiting {
+            let _ = sys::close(*ch);
+        }
+        let closed = check(unsafe { lwext4::oscar_close(self.fd) }).err().unwrap_or(0);
+        if result != 0 { result } else { closed }
+    }
+}
+/// What reaches the disk at a sync: everything programs stored, then the file system's own queue.
+fn sync_all(mapped: &mut [Mapped]) -> Result<(), i64> {
+    let mut result = Ok(());
+    for m in mapped.iter_mut() {
+        if let Err(e) = m.write_back() { result = Err(e); }
+    }
+    check(unsafe { lwext4::oscar_sync() })?;
+    result
+}
+/// A request for a file's memory, on the file's channel. `ch` gets the answer, and is held open until nothing uses it.
+fn map_file(mapped: &mut Vec<Mapped>, fd: i32, ch: Handle, write: bool, need: u64, wake: Handle) -> Result<(), i64> {
+    let info = file_info(fd)?;
+    let wanted = need.max(info.size).max(1).checked_add(4095).ok_or(-27)? & !4095;
+    let index = match mapped.iter().position(|m| m.inode == info.inode) {
+        Some(index) => index,
+        None => {
+            let mut own = 0;
+            check(unsafe { lwext4::oscar_dup(fd, &mut own) })?;
+            mapped.try_reserve(1).map_err(|_| -12)?;
+            mapped.push(Mapped { inode: info.inode, fd: own, parts: Vec::new(), capacity: 0, size: info.size, loaded: 0, waiting: Vec::new(), holders: 0, hashes: Vec::new(), hashed: 0, writes: false, allocating: None });
+            mapped.len() - 1
+        }
+    };
+    let m = &mut mapped[index];
+    m.size = info.size;
+    if m.capacity < wanted && m.allocating.is_none() {
+        let grow = if m.capacity == 0 { wanted } else { (wanted - m.capacity).max(m.capacity.clamp(GROW_MIN, GROW_MAX)) };
+        let bytes = grow.checked_add(4095).ok_or(-27)? & !4095;
+        if bytes >= ALLOCATE_INLINE {
+            let mut a = Box::new(Allocating { size: bytes, wake, thread: Handle(0), done: false.into(), result: Err(-5).into() });
+            match sys::thread_start(allocating as *const () as u64, &*a as *const Allocating as u64, u64::MAX, 64 << 10) {
+                Ok(thread) => { a.thread = thread; m.allocating = Some(a); }
+                Err(_) => m.add_part(Snapshot::allocate(bytes)?),
+            }
+        } else {
+            m.add_part(Snapshot::allocate(bytes)?);
+        }
+    }
+    if write && !m.writes {
+        m.writes = true;
+        m.hashed = 0;
+    }
+    m.waiting.try_reserve(1).map_err(|_| -12)?;
+    m.waiting.push(ch);
+    Ok(())
+}
+/// One turn for a file's memory: the next megabyte, a thread that finished allocating, or answers.
+fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>) -> Result<bool, i64> {
+    if let Some(a) = &m.allocating {
+        if !a.done.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let _ = sys::close(a.thread);
+        // SAFETY: `done`: the thread has finished with it.
+        let result = core::mem::replace(unsafe { &mut *a.result.get() }, Err(-5));
+        m.allocating = None;
+        m.add_part(result?);
+    }
+    // Those who stopped waiting (a killed thread's reply channel closes).
+    let mut i = 0;
+    while i < m.waiting.len() {
+        match sys::channel_read(m.waiting[i], &mut [], &mut [], 0) {
+            Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => i += 1,
+            _ => { let _ = sys::close(m.waiting.swap_remove(i)); }
+        }
+    }
+    if m.waiting.is_empty() {
+        return Ok(true);
+    }
+    if !m.step()? {
+        return Ok(true);
+    }
+    for ch in core::mem::take(&mut m.waiting) {
+        let count = m.parts.len() as u32;
+        let mut sent = true;
+        for part in &m.parts {
+            let mut out = 0i64.to_le_bytes().to_vec();
+            out.extend_from_slice(&count.to_le_bytes());
+            let handle = sys::dup(part.memory, dross_abi::rights::ALL).map_err(|_| -12)?;
+            if sys::channel_write(ch, &out, &[handle]).is_err() {
+                let _ = sys::close(handle);
+                sent = false;
+                break;
+            }
+        }
+        if !sent || clients.try_reserve(1).is_err() {
+            let _ = sys::close(ch);
+            continue;
+        }
+        let mut own = 0;
+        if unsafe { lwext4::oscar_dup(m.fd, &mut own) } != 0 {
+            let _ = sys::close(ch);
+            continue;
+        }
+        m.holders += 1;
+        clients.push(Client { ch, fd: own, mapped: Some(m.inode) });
+    }
+    Ok(true)
+}
+/// One holder of a file's channel, an open description or a file's memory.
+struct Client {
+    ch: Handle,
+    fd: i32,
+    /// The inode whose memory it holds.
+    mapped: Option<u64>,
+}
+fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, Option<Handle>), i64> {
     let u32at = |at: usize| -> Result<u32, i64> {
         Ok(u32::from_le_bytes(
             req.get(at..at + 4).ok_or(-22)?.try_into().unwrap(),
@@ -548,9 +875,23 @@ fn handle_file(req: &[u8], fd: i32) -> Result<(Vec<u8>, Option<Handle>), i64> {
             let len = (u32at(12)? as usize).min(60 * 1024);
             out.resize(8 + len, 0);
             let mut n = 0;
-            check(unsafe {
-                lwext4::oscar_fd_read(fd, u64at(4)?, out[8..].as_mut_ptr().cast(), len, &mut n)
-            })?;
+            let off = u64at(4)?;
+            // While it has memory, the file is what's there, including what programs just stored.
+            let inode = if mapped.is_empty() { None } else { Some(file_info(fd)?.inode) };
+            let held = mapped.iter().find(|m| Some(m.inode) == inode && off < m.loaded.min(m.size));
+            if let Some(m) = held {
+                let total = (len as u64).min(m.size - off).min(m.loaded - off);
+                while (n as u64) < total {
+                    let (from, part) = m.locate(off + n as u64, total - n as u64).ok_or(-5)?;
+                    // SAFETY: a part mapped here, and room in `out`.
+                    unsafe { core::ptr::copy_nonoverlapping(from, out[8 + n..].as_mut_ptr(), part as usize) };
+                    n += part as usize;
+                }
+            } else {
+                check(unsafe {
+                    lwext4::oscar_fd_read(fd, off, out[8..].as_mut_ptr().cast(), len, &mut n)
+                })?;
+            }
             out.truncate(8 + n);
         }
         2 => {
@@ -566,23 +907,33 @@ fn handle_file(req: &[u8], fd: i32) -> Result<(Vec<u8>, Option<Handle>), i64> {
                     &mut end,
                 )
             })?;
+            if !mapped.is_empty() {
+                let inode = file_info(fd)?.inode;
+                if let Some(m) = mapped.iter_mut().find(|m| m.inode == inode) {
+                    m.wrote(end - n as u64, data.as_ptr(), n as u64);
+                }
+            }
             out.extend_from_slice(&end.to_le_bytes());
             out.extend_from_slice(&(n as u64).to_le_bytes());
         }
         3 => encode_info(file_info(fd)?, &mut out),
-        4 => check(unsafe { lwext4::oscar_fd_truncate(fd, u64at(4)?) })?,
+        4 => {
+            check(unsafe { lwext4::oscar_fd_truncate(fd, u64at(4)?) })?;
+            if !mapped.is_empty() {
+                let info = file_info(fd)?;
+                if let Some(m) = mapped.iter_mut().find(|m| m.inode == info.inode) {
+                    m.resized(info.size);
+                }
+            }
+        }
         5 => check(unsafe { lwext4::oscar_fd_setattr(fd, u32at(4)?, u32at(8)?, u32at(12)?) })?,
         6 => check(unsafe { lwext4::oscar_fd_times(fd, u32at(4)?, u64at(8)?, u64at(16)?) })?,
-        7 => check(unsafe { lwext4::oscar_sync() })?,
-        8 => {
-            let (out, h) = snapshot_file(fd)?;
-            return Ok((out, Some(h)));
-        }
+        7 => sync_all(mapped)?,
         _ => return Err(-22),
     }
     Ok((out, None))
 }
-fn handle(req: &[u8], readonly: bool) -> Result<(Vec<u8>, Option<Handle>), i64> {
+fn handle(req: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<(Vec<u8>, Option<Handle>), i64> {
     let u32at = |at: usize| -> Result<u32, i64> {
         Ok(u32::from_le_bytes(
             req.get(at..at + 4).ok_or(-22)?.try_into().unwrap(),
@@ -615,6 +966,13 @@ fn handle(req: &[u8], readonly: bool) -> Result<(Vec<u8>, Option<Handle>), i64> 
         4 => {
             let p = path(req.get(12..).ok_or(-22)?)?;
             check(unsafe { lwext4::oscar_truncate(p.as_ptr(), u64at(4)?) })?;
+            if !mapped.is_empty() {
+                let mut info = lwext4::Info::default();
+                check(unsafe { lwext4::oscar_info(p.as_ptr(), &mut info) })?;
+                if let Some(m) = mapped.iter_mut().find(|m| m.inode == info.inode) {
+                    m.resized(info.size);
+                }
+            }
         }
         5 => {
             let length = u32at(12)? as usize;
@@ -648,8 +1006,13 @@ fn handle(req: &[u8], readonly: bool) -> Result<(Vec<u8>, Option<Handle>), i64> 
             let target = CString::new(req.get(8 + length..).ok_or(-22)?).map_err(|_| -22)?;
             check(unsafe { lwext4::oscar_symlink(p.as_ptr(), target.as_ptr()) })?;
         }
-        9 => {
-            check(unsafe { lwext4::oscar_sync() })?;
+        9 => sync_all(mapped)?,
+        18 => {
+            let mut stats = [0u64; 5];
+            check(unsafe { lwext4::oscar_statfs(stats.as_mut_ptr()) })?;
+            for v in stats {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
         }
         10 => {
             let p = path(req.get(16..).ok_or(-22)?)?;
@@ -697,6 +1060,13 @@ fn handle(req: &[u8], readonly: bool) -> Result<(Vec<u8>, Option<Handle>), i64> 
         _ => return Err(-22),
     }
     Ok((out, None))
+}
+fn close_client(client: Client, mapped: &mut [Mapped]) {
+    if let Some(m) = client.mapped.and_then(|inode| mapped.iter_mut().find(|m| m.inode == inode)) {
+        m.holders -= 1;
+    }
+    let _ = unsafe { lwext4::oscar_close(client.fd) };
+    let _ = sys::close(client.ch);
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
@@ -761,6 +1131,11 @@ fn main(boot: Handle) -> i32 {
         return 1;
     }
     println!("ext4 ready");
+    EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
+    // For `root` in init.conf: the root can move here.
+    if let Some(ready) = b.handle("ready") {
+        let _ = sys::channel_write(ready, b"ready", &[]);
+    }
     let ready = match sys::notify_create() {
         Ok(h) => h,
         Err(_) => return 1,
@@ -768,16 +1143,17 @@ fn main(boot: Handle) -> i32 {
     if sys::channel_bind(service, ready, 1).is_err() {
         return 1;
     }
-    let mut clients: Vec<(Handle, i32)> = Vec::new();
+    let mut clients: Vec<Client> = Vec::new();
     let mut background: Vec<Background> = Vec::new();
+    let mut mapped: Vec<Mapped> = Vec::new();
     let mut next = 0;
+    let mut next_map = 0;
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
     loop {
         let mut progress = false;
-        // A megabyte of one large read at a time, then whatever else has come in. A writable mount finishes the read
-        // first, so that it doesn't see a later write.
-        while !background.is_empty() {
-            let mut waiting = true;
+        let _ = unsafe { lwext4::oscar_maintain() };
+        // A megabyte of one large read at a time, then whatever else has come in.
+        if !background.is_empty() {
             for _ in 0..background.len() {
                 next = if next + 1 < background.len() { next + 1 } else { 0 };
                 let turn = background[next].turn();
@@ -785,43 +1161,87 @@ fn main(boot: Handle) -> i32 {
                     background.swap_remove(next).close();
                 }
                 if turn != Turn::Waiting {
-                    waiting = false;
+                    progress = true;
                     break;
                 }
             }
-            progress |= !waiting;
-            if readonly {
-                break;
+        }
+        if !mapped.is_empty() {
+            for _ in 0..mapped.len() {
+                next_map = if next_map + 1 < mapped.len() { next_map + 1 } else { 0 };
+                let m = &mut mapped[next_map];
+                if m.waiting.is_empty() && m.allocating.is_none() {
+                    continue;
+                }
+                match map_turn(m, &mut clients) {
+                    Ok(true) => {
+                        progress = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        for ch in core::mem::take(&mut m.waiting) {
+                            let _ = sys::channel_write(ch, &e.to_le_bytes(), &[]);
+                            let _ = sys::close(ch);
+                        }
+                        progress = true;
+                        break;
+                    }
+                }
             }
-            if waiting {
-                sys::yield_now();
+            // What nothing uses any more: a last unmap writes its stores back here.
+            let mut i = 0;
+            while i < mapped.len() {
+                let m = &mapped[i];
+                if m.holders == 0 && m.waiting.is_empty() && m.allocating.is_none() {
+                    let code = mapped.swap_remove(i).release();
+                    if code != 0 {
+                        println!("releasing a mapped file: {code}");
+                    }
+                    progress = true;
+                } else {
+                    i += 1;
+                }
             }
         }
         // Observe closed file capabilities before allocating another inode.
         let mut i = 0;
         while i < clients.len() {
-            let (ch, fd) = clients[i];
-            match sys::channel_read(ch, &mut req, &mut [], 0) {
-                Ok((n, _)) => {
+            let (ch, fd) = (clients[i].ch, clients[i].fd);
+            let mut hs = [Handle(0); 1];
+            match sys::channel_read(ch, &mut req, &mut hs, 0) {
+                Ok((n, nh)) => {
                     progress = true;
-                    let (out, h) = handle_file(&req[..n], fd)
-                        .unwrap_or_else(|e| (e.to_le_bytes().to_vec(), None));
+                    let _ = unsafe { lwext4::oscar_maintain() };
+                    let op = req.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                    let result = if op == Some(9) && nh == 1 && !readonly {
+                        let parse = || -> Option<(bool, u64)> {
+                            Some((u32::from_le_bytes(req.get(4..8)?.try_into().ok()?) != 0, u64::from_le_bytes(req.get(8..16)?.try_into().ok()?)))
+                        };
+                        let started = parse().ok_or(-22).and_then(|(write, need)| map_file(&mut mapped, fd, hs[0], write, need, ready));
+                        if started.is_err() {
+                            let _ = sys::close(hs[0]);
+                        }
+                        started.map(|()| (0i64.to_le_bytes().to_vec(), None))
+                    } else {
+                        for h in hs.into_iter().take(nh) {
+                            let _ = sys::close(h);
+                        }
+                        handle_file(&req[..n], fd, &mut mapped)
+                    };
+                    let (out, h) = result.unwrap_or_else(|e| (e.to_le_bytes().to_vec(), None));
                     if sys::channel_write(ch, &out, h.as_slice()).is_err() {
                         if let Some(h) = h {
                             let _ = sys::close(h);
                         }
-                        let _ = unsafe { lwext4::oscar_close(fd) };
-                        let _ = sys::close(ch);
-                        clients.swap_remove(i);
+                        close_client(clients.swap_remove(i), &mut mapped);
                         continue;
                     }
                 }
                 Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
                 Err(_) => {
                     progress = true;
-                    let _ = unsafe { lwext4::oscar_close(fd) };
-                    let _ = sys::close(ch);
-                    clients.swap_remove(i);
+                    close_client(clients.swap_remove(i), &mut mapped);
                     continue;
                 }
             }
@@ -837,7 +1257,7 @@ fn main(boot: Handle) -> i32 {
                 let result = if op == Some(14) && nh == 1 {
                     let ch = hs[0];
                     let opened = (|| {
-                        if clients.len() >= 256 {
+                        if clients.len() >= 1000 {
                             return Err(-24);
                         }
                         clients.try_reserve(1).map_err(|_| -12)?;
@@ -855,7 +1275,7 @@ fn main(boot: Handle) -> i32 {
                             let _ = unsafe { lwext4::oscar_close(fd) };
                             return Err(-5);
                         }
-                        clients.push((ch, fd));
+                        clients.push(Client { ch, fd, mapped: None });
                         Ok((0i64.to_le_bytes().to_vec(), None))
                     })();
                     if opened.is_err() {
@@ -878,7 +1298,7 @@ fn main(boot: Handle) -> i32 {
                     for h in hs.into_iter().take(nh) {
                         let _ = sys::close(h);
                     }
-                    handle(&req[..n], readonly)
+                    handle(&req[..n], readonly, &mut mapped)
                 };
                 let (out, h) = result.unwrap_or_else(|e| (e.to_le_bytes().to_vec(), None));
                 if sys::channel_write(service, &out, h.as_slice()).is_err() {
@@ -891,13 +1311,23 @@ fn main(boot: Handle) -> i32 {
             Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {}
             Err(_) => break,
         }
-        if !progress && sys::notify_wait(ready, dross_rt::FOREVER).is_err() {
-            break;
+        if !progress {
+            // Like ext4's commit interval: what wasn't synced reaches the disk within 5 s, and a crash loses no more.
+            let dirty = unsafe { lwext4::oscar_dirty() } != 0 || mapped.iter().any(|m| m.writes);
+            match sys::notify_wait(ready, if dirty { sys::after_ms(5000) } else { dross_rt::FOREVER }) {
+                Ok(_) => {}
+                Err(dross_rt::Error::TimedOut) => {
+                    let _ = sync_all(&mut mapped);
+                }
+                Err(_) => break,
+            }
         }
     }
-    for (ch, fd) in clients {
-        let _ = unsafe { lwext4::oscar_close(fd) };
-        let _ = sys::close(ch);
+    for client in clients {
+        close_client(client, &mut mapped);
+    }
+    for m in mapped {
+        let _ = m.release();
     }
     for b in background {
         b.close();
