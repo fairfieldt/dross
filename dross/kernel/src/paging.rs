@@ -382,14 +382,25 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Removes the page table entries of [addr, addr+len); the caller shoots down other CPUs' TLBs.
+    /// Removes the page table entries of [addr, addr+len). The caller's `finish` flushes every CPU's TLB, this one's
+    /// too, before anything unmapped is freed or this thread returns to user mode. Interrupts stay off here, so a
+    /// leaf table is cleared in one go instead of walking from the root for each of a large mapping's pages.
     fn uninstall(&self, addr: u64, len: u64) {
-        let mut mapper = self.mapper();
-        for i in 0..len / PAGE {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr + i * PAGE));
-            if let Ok((_, f)) = mapper.unmap(page) {
-                f.flush();
+        const HUGE: u64 = F::HUGE_PAGE.bits();
+        const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+        let end = addr + len;
+        let mut at = addr;
+        while at < end {
+            let entry = table(self.pml4)[(at >> 39 & 511) as usize];
+            if entry & 1 == 0 { at = (at | ((1 << 39) - 1)) + 1; continue; }
+            let entry = table(entry & ADDRESS)[(at >> 30 & 511) as usize];
+            if entry & 1 == 0 || entry & HUGE != 0 { at = (at | ((1 << 30) - 1)) + 1; continue; }
+            let entry = table(entry & ADDRESS)[(at >> 21 & 511) as usize];
+            let next = ((at | ((1 << 21) - 1)) + 1).min(end);
+            if entry & 1 != 0 && entry & HUGE == 0 {
+                table(entry & ADDRESS)[(at >> 12 & 511) as usize..][..((next - at) / PAGE) as usize].fill(0);
             }
+            at = next;
         }
     }
 
@@ -693,6 +704,11 @@ impl Drop for AddressSpace {
 /// serves requests aimed at this CPU, so two CPUs shooting at each other don't deadlock.
 static SHOOTDOWN_LOCK: Mutex<()> = Mutex::new(());
 pub fn shootdown(mask: u64) {
+    // A space only this CPU has loaded: nothing to wait for, so no waiting behind a shootdown of a busy CPU either.
+    if mask & !(1 << cpu::this().index) == 0 {
+        x86_64::instructions::tlb::flush_all();
+        return;
+    }
     let _serial = loop {
         if let Some(guard) = SHOOTDOWN_LOCK.try_lock() { break guard; }
         serve_shootdown();
