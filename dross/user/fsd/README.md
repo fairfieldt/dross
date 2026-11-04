@@ -106,7 +106,8 @@ What a shared mapping guarantees:
   shrink the mapping stays valid and reads zero.
 - A private read-only mapping shares the object, so it sees later changes, as on Linux
   until a first write. A private writable mapping is a copy made when it is mapped.
-  The kernel's RAM tree (`/tmp`, `/run`) doesn't have shared writable mappings.
+  The kernel's RAM tree (`/run`, and `/tmp` without a writable root on disk) doesn't have
+  shared writable mappings.
 
 A write-back hashes what has been loaded of a file mapped writable, so an fsync of one takes about a second per 5 GiB
 loaded.

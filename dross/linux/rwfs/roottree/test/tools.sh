@@ -12,12 +12,19 @@ if [ "$1" = write ]; then
     df /tmp | tail -1
     mount > /tmp/mounts; cat /tmp/mounts
     check 'grep -q " on / type ext4 (rw)" /tmp/mounts'
-    check 'grep -q "/tmp" /tmp/mounts'
+    # /tmp is on the disk, with no limit of its own and shared mappings.
+    check '! grep -q " /tmp " /proc/mounts'
+    check '[ "$(stat -c %a /tmp)" = 1777 ]'
+    dd if=/dev/zero of=/tmp/big bs=1M count=16 2>/dev/null
+    check '[ "$(wc -c < /tmp/big)" = 16777216 ]'
+    rm /tmp/big
+    check '/test/maptest /tmp'
     # The kernel's directories are the kernel's.
     check '[ -c /dev/null ] || [ -e /dev/null ]'
-    echo in-ram > /tmp/x; check '[ "$(cat /tmp/x)" = in-ram ]'
+    echo from-tmp > /tmp/x; check '[ "$(cat /tmp/x)" = from-tmp ]'
     check 'mv /tmp/x /root/moved-from-tmp'
-    check '[ "$(cat /root/moved-from-tmp)" = in-ram ] && [ ! -e /tmp/x ]'
+    check '[ "$(cat /root/moved-from-tmp)" = from-tmp ] && [ ! -e /tmp/x ]'
+    mkdir -p /tmp/d/e; echo leftover > /tmp/d/e/f; echo leftover > /tmp/leftover
     # Files anywhere you would expect.
     mkdir -p /root/a/b/c /var/log /home/user/docs /usr/local/bin
     check '[ -d /root/a/b/c ]'
@@ -97,7 +104,9 @@ if [ "$1" = write ]; then
 else
     check '[ "$(cat /etc/hostname)" = hosted ]'
     check '[ "$(wc -l < /var/log/messages)" = 2 ]'
-    check '[ "$(cat /root/moved-from-tmp)" = in-ram ]'
+    check '[ "$(cat /root/moved-from-tmp)" = from-tmp ]'
+    check '[ -z "$(ls -A /tmp)" ]'
+    check '[ "$(stat -c %a /tmp)" = 1777 ]'
     check '[ "$(cat /root/a/uno)" = one ] && [ "$(cat /root/a/cc/three)" = three ] && [ "$(cat /root/a/replaced)" = new ]'
     check '[ "$(stat -c %a /root/secret)" = 600 ]'
     check '[ "$(/usr/local/bin/hello)" = ran-from-disk ]'

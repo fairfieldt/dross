@@ -305,8 +305,9 @@ fn new_node(tree: &mut Tree, attr: Attr, data: Vec<u8>, remote: Option<Remote>) 
     tree.next += 1;
     Arc::new(Node { attr: Mutex::new(attr), data: Mutex::new(data), ino, links: AtomicU64::new(if attr.mode & 0o170000 == DIR { 2 } else { 1 }), remote })
 }
-/// What the kernel itself provides, whatever is on a root disk with the same names.
-const KERNEL_DIRS: [&str; 5] = ["/dev", "/proc", "/sys", "/tmp", "/run"];
+/// What the kernel itself provides, whatever is on a root disk with the same names. /tmp isn't among them: with a disk
+/// there is no reason to hold it in memory, with a limit per file and no shared mappings, so it is a directory on the disk.
+const KERNEL_DIRS: [&str; 4] = ["/dev", "/proc", "/sys", "/run"];
 /// Every mount, for /proc/mounts.
 static MOUNTS: Mutex<Vec<(String, Arc<super::mount::Mount>)>> = Mutex::new(Vec::new());
 /// Makes the filesystem `mount` serves the root. The tree from a boot archive goes; what the kernel provides stays.
@@ -315,10 +316,21 @@ fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
     for dir in KERNEL_DIRS {
         import_dir(dir);
     }
+    // A disk that can't be written has no use for /tmp: that stays in memory.
+    let tmp_on_disk = mount.writable()?;
+    if tmp_on_disk {
+        match mount.create("/tmp", DIR | 0o1777, 0, 0, &[]) {
+            Ok(()) | Err(EEXIST) => mount.setattr("/tmp", DIR | 0o1777, 0, 0)?,
+            Err(e) => return Err(e),
+        }
+        clear_directory(&mount, "/tmp");
+    } else {
+        import_dir("/tmp");
+    }
     let now = clock_ns(0);
     let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX) };
     let mut tree = TREE.lock();
-    let keep = |path: &str, node: &Node| node.remote.is_some() || KERNEL_DIRS.iter().any(|d| path == *d || path.strip_prefix(*d).is_some_and(|rest| rest.starts_with('/')));
+    let keep = |path: &str, node: &Node| node.remote.is_some() || KERNEL_DIRS.iter().chain(if tmp_on_disk { None } else { Some(&"/tmp") }).any(|d| path == *d || path.strip_prefix(*d).is_some_and(|rest| rest.starts_with('/')));
     let archive: Vec<String> = tree.nodes.iter().filter(|(path, node)| !keep(path, node)).map(|(path, _)| path.clone()).collect();
     let mut gone = Vec::new();
     for path in archive { gone.extend(tree.nodes.remove(&path)); }
@@ -327,6 +339,22 @@ fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
     drop(tree);
     drop(gone);
     Ok(())
+}
+/// Empties a directory, as /tmp is at each boot. What can't go stays: it is only a directory of leftovers.
+fn clear_directory(mount: &super::mount::Mount, top: &str) {
+    let mut pending = alloc::vec![(String::from(top), false)];
+    while let Some((path, listed)) = pending.pop() {
+        if listed {
+            if path != top { let _ = mount.remove(&path, true); }
+            continue;
+        }
+        pending.push((path.clone(), true));
+        let Ok(entries) = mount.list(&path) else { continue };
+        for entry in entries {
+            let child = alloc::format!("{path}/{}", entry.name);
+            if entry.mode & 0o170000 == DIR { pending.push((child, false)); } else { let _ = mount.remove(&child, false); }
+        }
+    }
 }
 fn import_dir(path: &str) {
     let mut tree = TREE.lock();
@@ -363,7 +391,9 @@ pub fn mounts_text() -> String {
         let options = if mount.writable().unwrap_or(false) { "rw" } else { "ro" };
         out.push_str(&alloc::format!("fsd{} {path} ext4 {options} 0 0\n", mount.device));
     }
+    let tmp_on_disk = MOUNTS.lock().iter().any(|(path, mount)| path == "/" && mount.writable().unwrap_or(false));
     for (dir, kind) in [("/dev", "devtmpfs"), ("/proc", "proc"), ("/sys", "sysfs"), ("/tmp", "tmpfs"), ("/run", "tmpfs")] {
+        if tmp_on_disk && dir == "/tmp" { continue; }
         out.push_str(&alloc::format!("{kind} {dir} {kind} rw 0 0\n"));
     }
     out
