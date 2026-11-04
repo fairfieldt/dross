@@ -3,9 +3,8 @@
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    os::fd::AsRawFd,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,34 +48,11 @@ pub struct Client {
     pub key: String,
 }
 
-/// A socket that gives up on reading after a while. It waits with `poll` because dross's sockets
-/// don't have `SO_RCVTIMEO`.
-struct Timed {
-    stream: TcpStream,
-    timeout: Duration,
-}
-impl Read for Timed {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        let waited = Instant::now();
-        loop {
-            let left = self.timeout.saturating_sub(waited.elapsed());
-            // SAFETY: one `pollfd`, alive for the call.
-            match unsafe { libc::poll(&mut poll, 1, left.as_millis() as libc::c_int) } {
-                0 => return Err(io::ErrorKind::TimedOut.into()),
-                -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
-                -1 => return Err(io::Error::last_os_error()),
-                _ => return self.stream.read(buf),
-            }
-        }
-    }
-}
-
 struct Response {
     status: u16,
     chunked: bool,
     length: Option<usize>,
-    reader: BufReader<Timed>,
+    reader: BufReader<TcpStream>,
 }
 
 impl Client {
@@ -93,6 +69,8 @@ impl Client {
             }
         }
         let mut stream = stream.ok_or(last)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(READ_TIMEOUT))?;
         let body = body.unwrap_or("");
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nCookie: webb3_session={}\r\nAccept: {accept}\r\nConnection: close\r\n",
@@ -104,7 +82,7 @@ impl Client {
         head.push_str("\r\n");
         head.push_str(body);
         stream.write_all(head.as_bytes())?;
-        let mut reader = BufReader::new(Timed { stream, timeout });
+        let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line)?;
         let status = line
@@ -234,7 +212,7 @@ impl Client {
 
 /// One line of a body that may be chunked. Bounded, so a line with no end can't grow forever: a
 /// longer line is cut, which makes its event oversized or unparsable, and it gets dropped.
-fn read_stream_line(reader: &mut BufReader<Timed>, chunked: bool, pending: &mut usize, out: &mut Vec<u8>) -> Result<bool, Error> {
+fn read_stream_line(reader: &mut BufReader<TcpStream>, chunked: bool, pending: &mut usize, out: &mut Vec<u8>) -> Result<bool, Error> {
     loop {
         if chunked && *pending == 0 {
             let mut size = String::new();
@@ -286,14 +264,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_silent_socket_times_out_and_a_closed_one_ends() {
+    fn a_silent_server_times_out() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (peer, _) = listener.accept().unwrap();
-        let mut timed = Timed { stream, timeout: Duration::from_millis(30) };
-        let mut buf = [0; 8];
-        assert_eq!(timed.read(&mut buf).unwrap_err().kind(), io::ErrorKind::TimedOut);
-        drop(peer);
-        assert_eq!(timed.read(&mut buf).unwrap(), 0);
+        let client = Client { address: listener.local_addr().unwrap().to_string(), key: "k".into() };
+        let error = client.open("GET", "/", None, Duration::from_millis(30), "*/*").err().unwrap();
+        let Error::Io(error) = error else { panic!("{error}") };
+        assert!(matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{error}");
+        drop(listener);
     }
 }

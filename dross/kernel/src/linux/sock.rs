@@ -5,6 +5,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use super::fs::{File, Kind, POLLERR, POLLHUP, POLLIN, POLLOUT};
@@ -62,6 +63,15 @@ struct Rx {
     closed: bool,
 }
 
+/// Whether a socket option is `SO_SNDTIMEO` (true) or `SO_RCVTIMEO` (false).
+fn timeout_option(level: u64, name: u64) -> Option<bool> {
+    match (level, name) {
+        (1, 20 | 66) => Some(false),
+        (1, 21 | 67) => Some(true),
+        _ => None,
+    }
+}
+
 fn trim_packets(rx: &mut Rx) {
     let len = rx.packets.len();
     if len == 0 {
@@ -83,6 +93,48 @@ pub struct Endpoint {
     pipe: bool,
     /// A pipe's write end (its peer is the read end; a read end has no peer).
     writer: bool,
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO` in nanoseconds. Zero means wait forever.
+    read_timeout: AtomicU64,
+    write_timeout: AtomicU64,
+}
+
+/// A wait's deadline in the scheduler's clock for a timeout in nanoseconds.
+fn wait_deadline(timeout: &AtomicU64) -> u64 {
+    match timeout.load(Ordering::Relaxed) {
+        0 => u64::MAX,
+        ns => crate::time::tsc_at_ns(crate::time::now_ns().saturating_add(ns)),
+    }
+}
+
+/// Reads a `struct timeval` socket option as nanoseconds.
+pub(super) fn read_timeval(p: &Process, ptr: u64, len: u64) -> Result<u64, Errno> {
+    if len < 16 {
+        return Err(EINVAL);
+    }
+    let bytes = read_user(p, ptr, 16)?;
+    let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let micros = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+    if !(0..1_000_000).contains(&micros) {
+        return Err(33);
+    }
+    // A negative time means no timeout, as on Linux.
+    if seconds < 0 {
+        return Ok(0);
+    }
+    Ok((seconds as u64).saturating_mul(1_000_000_000).saturating_add(micros as u64 * 1000))
+}
+
+/// Writes nanoseconds as a `struct timeval` socket option.
+pub(super) fn write_timeval(p: &Process, ptr: u64, len_ptr: u64, ns: u64) -> Result<u64, Errno> {
+    if read_u32(p, len_ptr)? < 16 {
+        return Err(EINVAL);
+    }
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+    bytes[8..].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
+    write_user(p, ptr, &bytes)?;
+    write_u32(p, len_ptr, 16)?;
+    Ok(0)
 }
 
 impl Endpoint {
@@ -98,6 +150,8 @@ impl Endpoint {
             peer: Mutex::new(Weak::new()),
             pipe,
             writer,
+            read_timeout: AtomicU64::new(0),
+            write_timeout: AtomicU64::new(0),
         }
     }
 
@@ -137,6 +191,7 @@ impl Endpoint {
             return Ok(0);
         }
         let peer = self.peer.lock().clone();
+        let deadline = if nonblock { 0 } else { wait_deadline(&self.write_timeout) };
         let bytes = core::mem::size_of::<Packet>()
             .checked_add(data.len())
             .and_then(|bytes| bytes.checked_add(fds.capacity() * core::mem::size_of::<Arc<File>>()))
@@ -184,7 +239,7 @@ impl Endpoint {
             // Closing the last receiver therefore closes this queue and wakes us.
             waiting
                 .1
-                .wait(if nonblock { 0 } else { u64::MAX }, |rx| {
+                .wait(deadline, |rx| {
                     (rx.closed
                         || ((rx.bytes == 0 || rx.bytes.saturating_add(n) <= RX_LIMIT)
                             && rx.packets.len() < 4096))
@@ -212,6 +267,11 @@ impl Endpoint {
         let _collect = CollectOnReturn;
         let peek = flags & MSG_PEEK != 0;
         let stream = self.ty == SOCK_STREAM;
+        let deadline = if nonblock || flags & MSG_DONTWAIT != 0 {
+            0
+        } else {
+            wait_deadline(&self.read_timeout)
+        };
         let r = (|| loop {
             let attempt = {
                 let _graph = gc::mutation();
@@ -276,11 +336,7 @@ impl Endpoint {
                 return Ok(value);
             }
             self.rx.wait(
-                if nonblock || flags & MSG_DONTWAIT != 0 {
-                    0
-                } else {
-                    u64::MAX
-                },
+                deadline,
                 |rx| (!rx.packets.is_empty() || rx.closed).then_some(()),
             )?;
         })();
@@ -777,10 +833,22 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             }
             Ok(0)
         }
-        // setsockopt: accepted; getsockopt: SO_TYPE and SO_ERROR answered, the rest zero.
-        54 => get(a[0]).map(|_| 0),
+        // setsockopt: timeouts kept, the rest accepted; getsockopt: timeouts, SO_TYPE and SO_ERROR
+        // answered, the rest zero.
+        54 => {
+            let f = get(a[0])?;
+            if let (Kind::Stream(e), Some(write)) = (&f.kind, timeout_option(a[1], a[2])) {
+                let timeout = if write { &e.write_timeout } else { &e.read_timeout };
+                timeout.store(read_timeval(p, a[3], a[4])?, Ordering::Relaxed);
+            }
+            Ok(0)
+        }
         55 => {
             let f = get(a[0])?;
+            if let (Kind::Stream(e), Some(write)) = (&f.kind, timeout_option(a[1], a[2])) {
+                let timeout = if write { &e.write_timeout } else { &e.read_timeout };
+                return write_timeval(p, a[3], a[4], timeout.load(Ordering::Relaxed));
+            }
             let v = match (a[1], a[2]) {
                 (1, 3) => socket_type(&f).ok_or(ENOTSOCK)?,
                 _ => 0,

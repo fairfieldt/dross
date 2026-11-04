@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 mod memory_rights;
 mod socket_cycles;
+mod socket_timeouts;
 mod account_budget;
 
 struct Tally(u32, u32);
@@ -272,6 +273,9 @@ fn main() {
         u64::from_ne_bytes(b)
     };
     t.check("eventfd", v == 3, String::new());
+
+    socket_timeouts::check();
+    t.check("socket timeouts", true, "reads and writes give up with EAGAIN; a time out of range is refused".into());
 
     socket_cycles::check();
     t.check("SCM_RIGHTS lifetimes and peer-close races", true, String::new());

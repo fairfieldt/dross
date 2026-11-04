@@ -956,7 +956,6 @@ name = "oscar-webb3"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
- "libc",
  "oscar-intl",
  "oscar-msgc",
  "oscar-text",
