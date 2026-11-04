@@ -100,6 +100,8 @@ impl Directory {
 
 /// Runs one of the mount's operations, whose reply starts with 8 bytes of status. The rest is the result.
 fn mount_op(request: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<Vec<u8>, i32> {
+    // As for the kernel's requests: only writes to open files may share a transaction.
+    let _ = unsafe { lwext4::oscar_end_run() };
     let (out, _) = handle(request, readonly, mapped).map_err(wire_code)?;
     Ok(out[8..].to_vec())
 }
