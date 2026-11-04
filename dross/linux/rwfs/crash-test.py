@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Power-loss test on disposable images. Boots dross in QEMU on an NBD disk with a volatile write cache
+(nbddisk.py), runs crash-workload on it, kills QEMU at a random moment, and makes the disk what a power cut could leave:
+everything flushed, plus none, all or a random subset of the writes since. Then, on a copy, Linux's e2fsck replays the journal
+and must find nothing to repair, and everything the guest reported durable must be there. Then it boots the crashed
+image, fsd recovers it, and the guest checks every file and carries on. Each run's log also gives crash points in
+between, checked without booting. usage: crash-test.py OUT [--iterations N] [--workers N] [--samples N] [--mmap]"""
+import argparse, json, os, random, shutil, signal, struct, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+here = Path(__file__).resolve().parent
+dross = here.parent.parent
+sys.path.insert(0, str(here))
+import nbddisk
+sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+BAD = ['Fix?', 'Clear?', 'Salvage?', 'count wrong', 'bitmap differences', 'has zero dtime', 'UNEXPECTED INCONSISTENCY', 'Connect to', 'Unattached', 'Relocate']
+MAGIC = 0x31574353
+ROT = [bytes((base + i) & 255 for i in range(4096)) for base in range(256)]
+SECTOR_FILE = 64 << 10
+
+
+def expected(off, n, seed):
+    """crash-workload's fill()."""
+    out = bytearray()
+    at = off
+    end = off + n
+    while at < end:
+        page, inner = at // 4096, at % 4096
+        take = min(4096 - inner, end - at)
+        base = (seed * 31 + page * 7 + 1) & 255
+        out += ROT[base][inner:inner + take]
+        at += take
+    return bytes(out)
+
+
+class Model:
+    """What the guest has said: for each name, what it may hold now."""
+    def __init__(self):
+        self.allowed = {}
+        self.logs = {}
+        self.sectors = {}
+        self.boot_have = None
+
+    def line(self, line):
+        if 'CW ' not in line:
+            return
+        w = line[line.index('CW '):].split()
+        if w[1] == 'intent':
+            self.allowed.setdefault(w[2], set()).add(int(w[3]))
+        elif w[1] == 'ack':
+            self.allowed[w[2]] = {int(w[3])}
+        elif w[1] == 'logack':
+            self.logs[w[2]] = max(self.logs.get(w[2], 0), int(w[3]))
+        elif w[1] == 'sector':
+            self.sectors[(w[2], int(w[3]))] = max(self.sectors.get((w[2], int(w[3])), 0), int(w[4]))
+
+    def copy(self):
+        m = Model()
+        m.allowed = {k: set(v) for k, v in self.allowed.items()}
+        m.logs = dict(self.logs)
+        m.sectors = dict(self.sectors)
+        return m
+
+    def adopt(self, tree):
+        """After recovery, what is there is what the next run starts from."""
+        for name, seed in list(self.allowed.items()):
+            self.allowed[name] = {tree.get(name, 0)}
+
+
+def check_tree(root, model):
+    """Bad things found under a dumped tree; and each f-file's seed."""
+    bad, seeds = [], {}
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink() or not path.is_file():
+            continue
+        name = str(path.relative_to(root))
+        data = path.read_bytes()
+        base = path.name
+        if base[0] == 'l':
+            if data != expected(0, len(data), 7):
+                bad.append(f'{name}: log content')
+        elif base[0] in 'om':
+            if len(data) % 512:
+                bad.append(f'{name}: size {len(data)}')
+            for i in range(0, len(data) - 511, 512):
+                counter, sector = struct.unpack_from('<QQ', data, i)
+                if counter == 0 and sector == 0:
+                    if any(data[i:i + 512]):
+                        bad.append(f'{name}: sector {i // 512} neither zero nor a record')
+                elif sector != i // 512 or data[i + 16:i + 512] != bytes([(counter * 13 + sector) & 255]) * 496:
+                    bad.append(f'{name}: sector {i // 512} torn or misplaced')
+        elif base[0] in 'ftbnh' or base == 'open-unlinked':
+            if not data and base[0] != 'f':
+                continue
+            if len(data) < 24:
+                if base[0] == 'f':
+                    bad.append(f'{name}: {len(data)} bytes')
+                continue
+            magic, _, seed, size = struct.unpack_from('<IIQQ', data)
+            if magic != MAGIC:
+                bad.append(f'{name}: header {data[:8].hex()}')
+                continue
+            if base[0] == 'f':
+                seeds[name] = seed
+                if size != len(data):
+                    bad.append(f'{name}: {len(data)} bytes, header says {size}')
+            if data[24:] != expected(24, len(data) - 24, seed):
+                bad.append(f'{name}: content')
+    for name, allowed in model.allowed.items():
+        here_seed = seeds.get(name, 0)
+        if here_seed not in allowed:
+            bad.append(f'{name}: seed {here_seed}, allowed {sorted(allowed)[:6]}')
+    for name, length in model.logs.items():
+        p = root / name
+        if not p.exists() or p.stat().st_size < length:
+            bad.append(f'{name}: {p.stat().st_size if p.exists() else "missing"} < durable {length}')
+    for (name, sector), counter in model.sectors.items():
+        p = root / name
+        if not p.exists():
+            bad.append(f'{name}: missing')
+            continue
+        with open(p, 'rb') as f:
+            f.seek(sector * 512)
+            head = f.read(16)
+        got = struct.unpack('<QQ', head)[0] if len(head) == 16 else 0
+        if got < counter:
+            bad.append(f'{name}: sector {sector} counter {got} < durable {counter}')
+    return bad, seeds
+
+
+def fsck(image):
+    """Independent replay, then a read-only check. Returns what is wrong."""
+    env = dict(os.environ, LC_ALL='C')
+    for args in (['-E', 'journal_only', '-y'], ['-fn']):
+        r = subprocess.run([sbin / 'e2fsck', *args, str(image)], text=True, capture_output=True, env=env)
+        out = r.stdout + r.stderr
+        if r.returncode != 0:
+            return f'e2fsck {args} exit {r.returncode}:\n{out}'
+        for b in BAD:
+            if b.lower() in out.lower():
+                return f'e2fsck {args} said {b}:\n{out}'
+    return None
+
+
+def check_image(image, model, work, subdir='w'):
+    """Checks a crashed image in place (a copy: this replays its journal). Returns (problems, seeds)."""
+    problem = fsck(image)
+    if problem:
+        return [problem], {}
+    dump = Path(tempfile.mkdtemp(dir=work))
+    try:
+        r = subprocess.run([sbin / 'debugfs', '-R', f'rdump /{subdir} {dump}', str(image)], text=True, capture_output=True)
+        root = dump / subdir
+        if not root.exists():
+            root.mkdir()
+        return check_tree(root, model)
+    finally:
+        shutil.rmtree(dump, ignore_errors=True)
+
+
+def clone(source, dest):
+    subprocess.run(['cp', '-c', str(source), str(dest)], check=True)
+
+
+def subset(rng, pending, mode):
+    if mode == 'none':
+        return []
+    if mode == 'all':
+        return pending
+    if mode == 'prefix':
+        return pending[:rng.randint(0, len(pending))]
+    keep = rng.random()
+    return [w for w in pending if rng.random() < keep]
+
+
+def sample_log(log_path, base, model, work, rng, samples, report):
+    """Rebuilds the disk along a run's log and checks random moments with random unflushed subsets."""
+    records = 0
+    for _ in nbddisk.read_log(log_path):
+        records += 1
+    if not records:
+        return 0
+    points = sorted(rng.randrange(records) for _ in range(samples))
+    live = work / 'sample-live.img'
+    clone(base, live)
+    fd = os.open(live, os.O_RDWR)
+    m = model.copy()
+    pending = []
+    checked = 0
+    try:
+        for i, (kind, offset, data) in enumerate(nbddisk.read_log(log_path)):
+            if kind == nbddisk.LOG_WRITE:
+                pending.append((offset, data))
+            elif kind == nbddisk.LOG_FLUSH:
+                for off, d in pending:
+                    os.pwrite(fd, d, off)
+                pending = []
+            else:
+                m.line(data.decode(errors='replace'))
+            while points and points[0] == i:
+                points.pop(0)
+                state = work / 'sample.img'
+                clone(live, state)
+                mode = rng.choice(['none', 'all', 'random', 'random', 'prefix'])
+                sfd = os.open(state, os.O_RDWR)
+                for off, d in subset(rng, pending, mode):
+                    os.pwrite(sfd, d, off)
+                os.close(sfd)
+                bad, _ = check_image(state, m, work)
+                checked += 1
+                if bad:
+                    keep = report(f'sample at record {i}/{records} mode {mode}', bad)
+                    if keep:
+                        shutil.copy(state, keep)
+                state.unlink()
+    finally:
+        os.close(fd)
+        live.unlink()
+    return checked
+
+
+class Worker:
+    def __init__(self, index, args, esp, firmware, out, seed):
+        self.index, self.args, self.esp, self.firmware, self.out = index, args, esp, firmware, out / f'w{index}'
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.rng = random.Random(seed)
+        self.work = Path(tempfile.mkdtemp(prefix=f'crash{index}-', dir=args.scratch))
+        self.image = self.work / 'disk.img'
+        self.failures = []
+        self.iterations = self.samples = 0
+        self.kills = {}
+
+    def report(self, what, bad):
+        text = f'worker {self.index} iteration {self.iterations}: {what}\n' + '\n'.join(str(b) for b in bad[:20])
+        print('FAIL', text, flush=True)
+        self.failures.append(text)
+        keep = self.out / f'fail-{len(self.failures)}.img'
+        return keep
+
+    def boot(self, log):
+        sock = str(self.work / 'nbd.sock')
+        disk = nbddisk.Disk(str(self.image), sock, log=log)
+        vars_ = self.work / 'vars.fd'
+        shutil.copy(self.firmware[1], vars_)
+        cmd = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi', '-cpu', 'IvyBridge,+x2apic', '-smp', str(self.args.smp), '-m', '1G',
+               '-device', 'intel-iommu,intremap=off', '-device', 'qemu-xhci,id=xhci',
+               '-drive', f'if=pflash,format=raw,readonly=on,file={self.firmware[0]}', '-drive', f'if=pflash,format=raw,file={vars_}',
+               '-drive', f'format=raw,file=fat:ro:{self.esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+               '-blockdev', f'driver=nbd,node-name=stick,server.type=unix,server.path={sock},export=disk', '-device', 'usb-storage,bus=xhci.0,drive=stick',
+               '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none', '-monitor', 'none']
+        return disk, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, errors='replace')
+
+    def iteration(self, model):
+        i = self.iterations
+        base = self.work / 'base.img'
+        clone(self.image, base)
+        log_path = self.work / 'run.log'
+        log = nbddisk.Log(log_path)
+        disk, qemu = self.boot(log)
+        console = self.out / 'last-console.log'
+        run_model = model.copy()
+        live_model = model.copy()
+        have = {}
+        synced = threading.Event()
+        problems = []
+        tail = []
+
+        def reader():
+            with open(console, 'w') as f:
+                for line in qemu.stdout:
+                    f.write(line)
+                    f.flush()
+                    tail.append(line)
+                    del tail[:-40]
+                    line = line.rstrip()
+                    if 'CW ' in line:
+                        log.add(nbddisk.LOG_LINE, 0, line.encode())
+                        w = line[line.index('CW '):].split()
+                        if w[1] == 'have':
+                            have[w[2]] = (int(w[3]), int(w[4]))
+                        elif w[1] == 'bad':
+                            problems.append(line)
+                        elif w[1] == 'synced':
+                            synced.set()
+                        elif w[1] != 'have':
+                            live_model.line(line)
+                    elif 'panic' in line or 'checks FAILED' in line:
+                        problems.append(line)
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        deadline = time.time() + self.args.boot_timeout
+        while not synced.is_set() and time.time() < deadline and not problems and qemu.poll() is None:
+            time.sleep(0.05)
+        booted = synced.is_set()
+        if booted:
+            # What the guest found after recovery must be allowed too.
+            seeds = {k: v[0] for k, v in have.items() if not '/' in k and k[0] == 'f'}
+            for name, allowed in model.allowed.items():
+                if seeds.get(name, 0) not in allowed:
+                    problems.append(f'guest found {name}: seed {seeds.get(name, 0)}, allowed {sorted(allowed)[:6]}')
+            for name, length in model.logs.items():
+                if have.get(name, (0, 0))[1] < length:
+                    problems.append(f'guest found {name}: {have.get(name, (0, 0))[1]} bytes < durable {length}')
+            for name in model.allowed:
+                model.allowed[name] = {seeds.get(name, 0)}
+            live_model = model.copy()
+            live_model.logs = dict(model.logs)
+            live_model.sectors = dict(model.sectors)
+            run_model = model.copy()
+            # The next run's log starts from here, so a sample before this line uses the model after recovery.
+            wait = self.rng.uniform(0.05, self.args.max_run)
+            time.sleep(wait)
+        else:
+            problems.append('no sync within the boot timeout: ' + ''.join(tail[-10:]))
+        qemu.kill()
+        qemu.wait()
+        thread.join(timeout=5)
+        qemu.stdout.close()
+        log.close()
+        mode = self.rng.choice(['none', 'all', 'random', 'random', 'prefix'])
+        pending = len(disk.pending)
+        disk.crash(lambda p: subset(self.rng, p, mode))
+        stats = (disk.writes, disk.flushes, disk.written)
+        disk.close()
+        self.kills[mode] = self.kills.get(mode, 0) + 1
+        if problems:
+            self.report('boot or guest', problems)
+            shutil.copy(self.image, self.out / f'fail-{len(self.failures)}.img')
+            shutil.copy(console, self.out / f'fail-{len(self.failures)}-console.log')
+            return False
+        # Linux's view of what the crash left, on a copy.
+        copy = self.work / 'copy.img'
+        clone(self.image, copy)
+        bad, seeds = check_image(copy, live_model, self.work)
+        if bad:
+            keep = self.report(f'after kill, mode {mode}, {pending} writes unflushed', bad)
+            shutil.copy(self.image, keep)
+            shutil.copy(console, str(keep) + '.console')
+            return False
+        copy.unlink()
+        if self.args.samples:
+            self.samples += sample_log(log_path, base, run_model, self.work, self.rng, self.args.samples, self.report)
+        base.unlink()
+        for name in live_model.allowed:
+            model.allowed[name] = live_model.allowed[name]
+        model.logs = live_model.logs
+        model.sectors = live_model.sectors
+        self.iterations += 1
+        with open(self.out / 'progress.txt', 'a') as f:
+            f.write(f'{i} ok mode {mode} unflushed {pending} writes {stats[0]} flushes {stats[1]} MiB {stats[2] >> 20} durable-files {sum(1 for v in model.allowed.values() if len(v) == 1 and 0 not in v)}\n')
+        return True
+
+    def run(self):
+        env = dict(os.environ)
+        subprocess.run([sbin / 'mkfs.ext4', '-q', '-b', '4096', '-O', '^orphan_file,^metadata_csum_seed', '-L', 'crash', str(self.image), f'{self.args.image_mib}M'], check=True)
+        model = Model()
+        fails = 0
+        while self.iterations < self.args.iterations and fails == 0:
+            if not self.iteration(model):
+                fails += 1
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def build_esp(out, mmap):
+    """Only what a crash boot needs: the kernel, init, the disk's drivers and the workload."""
+    target = dross / 'target'
+    subprocess.run(['zig', 'cc', '-target', 'x86_64-linux-musl', '-static', '-O2', str(here / 'crash-workload.c'), '-o', str(target / 'linux/crash-workload')], check=True)
+    conf = out / 'init.conf'
+    conf.write_text(f'''channel disk
+mount root /disk
+native usbd @disk=block
+native fsd @disk=block @root=service %writable=1
+check crash-workload 0 /disk/w {'mmap' if mmap else ''}
+''')
+    env = dict(os.environ, KERNEL_FEATURES='unix', PROFILE='release', INIT_CONF=str(conf))
+    subprocess.run([dross / 'build.sh'], cwd=dross, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    esp = out / 'esp'
+    shutil.rmtree(esp, ignore_errors=True)
+    (esp / 'EFI/BOOT').mkdir(parents=True)
+    (esp / 'modules').mkdir()
+    source = target / 'esp'
+    shutil.copy(source / 'EFI/BOOT/BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
+    shutil.copy(source / 'dross.elf', esp / 'dross.elf')
+    for m in ['init', 'pcid', 'usbd', 'fsd', 'crash-workload', 'init.conf']:
+        shutil.copy(source / 'modules' / m, esp / 'modules' / m)
+    return esp
+
+
+def firmware():
+    for d in ['/opt/homebrew/share/qemu', '/usr/local/share/qemu', '/usr/share/qemu', '/usr/share/OVMF']:
+        if os.path.isfile(f'{d}/edk2-x86_64-code.fd'):
+            return f'{d}/edk2-x86_64-code.fd', f'{d}/edk2-i386-vars.fd'
+    raise SystemExit('no OVMF firmware found')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('out')
+    ap.add_argument('--iterations', type=int, default=20, help='kills per worker, each on the image the last one left')
+    ap.add_argument('--workers', type=int, default=6)
+    ap.add_argument('--samples', type=int, default=8, help='extra crash points per run, checked without booting')
+    ap.add_argument('--smp', type=int, default=2)
+    ap.add_argument('--image-mib', type=int, default=128)
+    ap.add_argument('--max-run', type=float, default=12.0, help='longest time to let the workload run before the kill')
+    ap.add_argument('--boot-timeout', type=int, default=240)
+    ap.add_argument('--mmap', action='store_true', help='also rewrite files through shared mappings')
+    ap.add_argument('--scratch', default=None)
+    ap.add_argument('--seed', type=int, default=None)
+    args = ap.parse_args()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    seed = args.seed if args.seed is not None else random.randrange(1 << 32)
+    print('seed', seed, flush=True)
+    esp = build_esp(out, args.mmap)
+    t0 = time.time()
+    workers = [Worker(i, args, esp, firmware(), out, seed + i) for i in range(args.workers)]
+    threads = [threading.Thread(target=w.run, daemon=True) for w in workers]
+    for t in threads:
+        t.start()
+    while any(t.is_alive() for t in threads):
+        time.sleep(5)
+        done = sum(w.iterations for w in workers)
+        print(f'{time.time() - t0:.0f} s: {done} kills, {sum(w.samples for w in workers)} samples, {sum(len(w.failures) for w in workers)} failures', flush=True)
+    total = {'seed': seed, 'kills': sum(w.iterations for w in workers), 'samples': sum(w.samples for w in workers), 'failures': sum(len(w.failures) for w in workers), 'seconds': time.time() - t0,
+             'modes': {m: sum(w.kills.get(m, 0) for w in workers) for m in ['none', 'all', 'random', 'prefix']}}
+    (out / 'result.json').write_text(json.dumps(total, indent=1))
+    print(json.dumps(total))
+    for w in workers:
+        for f in w.failures:
+            print(f)
+    sys.exit(1 if total['failures'] else 0)
+
+
+if __name__ == '__main__':
+    main()
