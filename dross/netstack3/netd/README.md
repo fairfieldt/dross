@@ -11,7 +11,8 @@ The required bootstrap handles are `ethernet` and `ready`. Optional `service`
 is the private ONET connection from the kernel. Optional `native/connect`,
 `native/listen` and `native/network` grant native CONNECT, LISTEN or both.
 `native/network` continues to grant CONNECT|LISTEN only. `native/datagram`
-grants datagram creation; `native/resolver` grants lookup through the explicitly
+grants datagram creation; each serves one client. `services`, an admin connection to the service broker, registers
+`net/connect`, `net/listen`, `net/network` and `net/datagram` for any number of clients; `native/resolver` grants lookup through the explicitly
 configured DNS server. At least one service or factory grant is required. There is no global lookup
 path. `ip`, `prefix` and `gateway` select IPv4 configuration. The default is
 10.0.2.15/24 with gateway 10.0.2.2; an explicit IP has no default gateway unless

@@ -124,8 +124,8 @@ What a shared mapping guarantees:
   shrink the mapping stays valid and reads zero.
 - A private read-only mapping shares the object, so it sees later changes, as on Linux
   until a first write. A private writable mapping is a copy made when it is mapped.
-  In the kernel's RAM tree (`/tmp`, `/run`, `/dev/shm`), a shared writable mapping fixes the file's
-  size at what the mapping covers: a later write past that returns ENOSPC.
+  In the kernel's RAM tree (`/run`, `/dev/shm`, and `/tmp` without a writable root on disk), a shared
+  writable mapping fixes the file's size at what the mapping covers: a later write past that returns ENOSPC.
 
 A write-back hashes what has been loaded of a file mapped writable, so an fsync of one takes about a second per 5 GiB
 loaded.
@@ -176,10 +176,18 @@ checkpoint comes within 30 s, when half the journal is used, when the queue is f
 metadata, and at unmount. An error reported by a commit may arrive on a later call than
 the write it belongs to.
 
+A run of writes to open files shares one transaction, whichever files they go to. Any
+other operation that isn't a read ends it, as does a sync, the 5 s timer, or a transaction of
+an eighth of the journal. Nothing else joins it: a call that fails can abort its
+transaction, which would take the run's metadata with it.
+
 File data can't go just anywhere. Data for a block freed since the last commit waits for
 a commit, or a crash could show it in the file that held the block. Data for a block
 journaled since the last checkpoint waits for a checkpoint, or replay could write old
 metadata over it.
+
+The reverse also matters: metadata for a block whose data is still queued first sends that
+data with a commit, as a transaction waiting to commit may still say it is a file's.
 
 The adapter refuses device writes independently when mounted read-only. It latches
 write and flush failures, failed reads of metadata and detected metadata checksum
@@ -248,6 +256,11 @@ A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 | LINK (16) | `u32 old_len, old, new` | none |
 | STATFS (18) | none | `u64 blocks, free_blocks, inodes, free_inodes, block_size` |
 | UNMOUNT (19) | none | none, once the disk is clean; the server then exits |
+
+The kernel is this server's only client, so it counts its own requests that may change
+something, and asks for a file's details again only after one. A lookup beside a large
+read of a mapped file needs no request at all. The one exception is a mapped file's
+modification time when written back on the timer: it shows after the next change or msync.
 
 LIST entries are `u32 mode, uid, gid, u64 size, mtime_ns, inode,
 u16 name_len, target_len`, followed by name and symlink target.

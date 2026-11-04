@@ -1132,11 +1132,11 @@ fn close_client(client: Client, mapped: &mut [Mapped]) {
 }
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
-    // At least one way in: the kernel's mount, `service`, or `files` for native programs.
+    // At least one way in: the kernel's mount, `service`, or `files` or the broker's `services` for native programs.
     let (Some(block), service, files) = (b.handle("block"), b.handle("service"), b.handle("files")) else {
         return 1;
     };
-    if service.is_none() && files.is_none() {
+    if service.is_none() && files.is_none() && b.handle("services").is_none() {
         return 1;
     }
     let mut disk = match Disk::open(block) {
@@ -1198,10 +1198,6 @@ fn main(boot: Handle) -> i32 {
     }
     println!("ext4 ready");
     EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
-    // For `root` in init.conf: the root can move here.
-    if let Some(ready) = b.handle("ready") {
-        let _ = sys::channel_write(ready, b"ready", &[]);
-    }
     let ready = match sys::notify_create() {
         Ok(h) => h,
         Err(_) => return 1,
@@ -1209,13 +1205,17 @@ fn main(boot: Handle) -> i32 {
     if service.is_some_and(|service| sys::channel_bind(service, ready, 1).is_err()) {
         return 1;
     }
-    let mut native = match native::start(files, b.value("files-root").unwrap_or("/"), !readonly, ready) {
+    let mut native = match native::start(files, b.handle("services"), b.value("files-root").unwrap_or("/"), !readonly, ready) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");
             return 1;
         }
     };
+    // For `root` in init.conf: the root can move here. Its services are registered by now.
+    if let Some(ready) = b.handle("ready") {
+        let _ = sys::channel_write(ready, b"ready", &[]);
+    }
     let mut unmounting = false;
     // Faults on files' memory arrive here, and clusters are read through this.
     let Ok((pager_kernel, pager_requests)) = sys::channel_create() else { return 1 };
@@ -1350,6 +1350,10 @@ fn main(boot: Handle) -> i32 {
                     progress = true;
                     let _ = unsafe { lwext4::oscar_maintain() };
                     let op = req.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                    // Writes may share a transaction, and reads and asking for the size don't change anything.
+                    if !matches!(op, Some(1..=3)) {
+                        let _ = unsafe { lwext4::oscar_end_run() };
+                    }
                     let result = if op == Some(9) && nh == 1 && !readonly {
                         let parse = || -> Option<(bool, u64)> {
                             Some((u32::from_le_bytes(req.get(4..8)?.try_into().ok()?) != 0, u64::from_le_bytes(req.get(8..16)?.try_into().ok()?)))
@@ -1392,6 +1396,7 @@ fn main(boot: Handle) -> i32 {
             Ok((n, nh)) => {
                 let service = service.unwrap();
                 progress = true;
+                let _ = unsafe { lwext4::oscar_end_run() };
                 let op = req
                     .get(..4)
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()));

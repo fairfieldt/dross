@@ -265,8 +265,9 @@ start /bin/busybox sh /etc/rc
 ```
 
 `root NAME READY [MS]` moves `/` to the filesystem server once it reports on channel READY. The kernel keeps `/dev`,
-`/proc`, `/sys`, `/tmp` and `/run`, whatever the disk has under those names; everything else, including what
-`rootfs.tar` provided, comes from the disk. If the server doesn't report within MS (30 s by default), the boot stays
+`/proc`, `/sys` and `/run`, whatever the disk has under those names; everything else, including what `rootfs.tar`
+provided, comes from the disk. On a writable disk that includes `/tmp`, which is emptied at each boot; a read-only disk
+leaves `/tmp` in memory, 8 MiB a file. If the server doesn't report within MS (30 s by default), the boot stays
 on `rootfs.tar`, without which only the kernel's directories exist, and checks are marked failed. Only what reaches
 the disk has to be a boot module (init, pcid, usbd, fsd), since a program name starting with `/` is a file on the
 root. Without a `root` line nothing changes: QEMU tests and native-only images boot as they did.

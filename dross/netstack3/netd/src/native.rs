@@ -285,6 +285,39 @@ fn factory(d: &mut Daemon, f: &mut Factory, m: Message) {
         }
     });
 }
+/// Takes the broker's offers: each is a new client, with a factory of its own.
+pub fn providers(d: &mut Daemon) {
+    use dross_rt::protocol::directory::{decode_offer, offer_reply};
+    let mut i = 0;
+    while i < d.providers.len() {
+        match owned::receive(d.providers[i].endpoint.as_handle(), Deadline::IMMEDIATE) {
+            Ok(m) => {
+                let accepted = decode_offer(m).ok().and_then(|offer| {
+                    let id = offer.id;
+                    d.factories.try_reserve(1).ok()?;
+                    d.factories.push(crate::service::Factory {
+                        endpoint: offer.endpoint,
+                        rights: d.providers[i].rights,
+                        reply: None,
+                        last_id: 0,
+                        dead: false,
+                        wait: None,
+                    });
+                    offer_reply(id, 0).ok()
+                });
+                // The broker gives up on a provider that doesn't answer properly: so does this.
+                let answered = accepted.is_some_and(|m| owned::try_send(d.providers[i].endpoint.as_handle(), m).is_ok());
+                if !answered {
+                    d.providers.remove(i);
+                }
+            }
+            Err(Error::ShouldWait | Error::TimedOut) => i += 1,
+            Err(_) => {
+                d.providers.remove(i);
+            }
+        }
+    }
+}
 pub fn factories(d: &mut Daemon) -> Result<(), Error> {
     let count = d.factories.len();
     for _ in 0..count {

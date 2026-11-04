@@ -438,6 +438,93 @@ def typed_keys(text):
     return keys
 
 
+def services():
+    """A desktop on the service broker. Two Pythons share a file, and the first ends with Ctrl-D, leaving the desktop;
+    Notepad opens; two chat windows each reach the server. Before this, a program's second start had no connection."""
+    sys.path.insert(0, str(here))
+    import fake_trashcan
+    destination = desktop / 'target/ui-services'
+    destination.mkdir(parents=True, exist_ok=True)
+    build_chat()
+    run(sys.executable, dross / 'user/python/build.py', stdout=subprocess.DEVNULL)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-notepad', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-terminal', 'oscar-launcher', 'oscar-notepad', 'oscar-chat-gui']]
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules.append(('oscar-python', dross / 'target/micropython/cargo/x86_64-unknown-none/release/oscar-python'))
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        (Path(tree) / 'home').mkdir()
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    server = fake_trashcan.Server()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-services-init.conf').read_text().replace('PORT', str(server.port)))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    machine = NetworkedMachine(destination, ['-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
+                                             '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick'])
+    log = lambda: machine.log.read_text(errors='replace')
+    started = lambda name: log().count(f'launcher: started {name}')
+    machine.until('the first Python', lambda: started('oscar-python') == 1 or "didn't start" in log())
+    if "didn't start" in log():
+        raise SystemExit(f'services failed: the first Python did not start; see {machine.log}')
+    time.sleep(4)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(str(machine.monitor))
+        def open_program(typed, name, count):
+            machine.press(connection, 'meta_l-spc')
+            time.sleep(1)
+            machine.press(connection, *typed, 'ret')
+            machine.until(f'{name} {count}', lambda: started(name) == count)
+            time.sleep(3)
+        for line in ['import oscar\n', 'oscar.write("one.txt", "from the first")\n']:
+            machine.press(connection, *typed_keys(line))
+            time.sleep(1)
+        open_program('py', 'oscar-python', 2)
+        for line in ['import oscar\n', 'oscar.write("two.txt", oscar.read("one.txt") + b" and the second")\n']:
+            machine.press(connection, *typed_keys(line))
+            time.sleep(1)
+        time.sleep(1)
+        machine.shot(connection, 'pythons')
+        machine.press(connection, 'ctrl-d')
+        time.sleep(3)
+        open_program('no', 'oscar-notepad', 1)
+        for count in [1, 2]:
+            open_program('osc', 'oscar-chat-gui', count)
+            machine.press(connection, *'hi')
+            machine.press(connection, 'ret')
+            machine.until(f'message {count}', lambda: len(server.seen('POST', '/v1/responses')) == count)
+            time.sleep(1)
+        machine.shot(connection, 'desktop')
+        connection.sendall(b'quit\n')
+    machine.qemu.wait(timeout=30)
+    server.shutdown()
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+    debugfs = str(sbin / 'debugfs') if sbin.exists() else 'debugfs'
+    # Quit doesn't unmount: the commit timer has had its 5 s since the write, and the journal has it.
+    e2fsck = str(sbin / 'e2fsck') if sbin.exists() else 'e2fsck'
+    subprocess.run([e2fsck, '-fy', str(disk)], capture_output=True)
+    wrote = subprocess.run([debugfs, '-R', 'cat /home/two.txt', str(disk)], capture_output=True).stdout
+    if wrote != b'from the first and the second':
+        raise SystemExit(f'services failed: two.txt holds {wrote!r}; see {machine.log}')
+    print('services: ok')
+
+
 def python():
     """Native MicroPython. Runs a script over the whole language and library, then one that fails and one that exits
     with a code, by what init sees. Then a prompt in the terminal, typed at, with what it writes read from outside."""
@@ -523,6 +610,8 @@ native fsd @disk=block @files=files %writable=1 %files-root=/home
 def main():
     if '--python' in sys.argv:
         return python()
+    if '--services' in sys.argv:
+        return services()
     if '--chat-network' in sys.argv:
         return chat_network()
     if '--play' in sys.argv:

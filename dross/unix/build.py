@@ -46,7 +46,7 @@ env=os.environ.copy();env.update(CC=str(here/'cc'),AR='zig ar',RANLIB='zig ar s'
 run(['./configure','--host=x86_64-linux-musl','--disable-zlib','--disable-syslog','--disable-lastlog','--disable-utmp','--disable-utmpx','--disable-wtmp','--disable-wtmpx','--enable-static'],source,env,log='dropbear-config.log')
 run(['make',f'-j{min(os.cpu_count() or 2,8)}','PROGRAMS=dropbear dropbearkey dropbearconvert dbclient','AR=zig ar','RANLIB=zig ar s'],source,env,log='dropbear-build.log')
 env=os.environ.copy();env['CARGO_TARGET_DIR']=str(out/'kernel')
-run(['cargo','build','--locked','-p','dross','-p','pcid','--features','dross/unix','--target','x86_64-unknown-none','--release'],dross,env)
+run(['cargo','build','--locked','-p','dross','-p','pcid','-p','dross-serviced','--features','dross/unix','--target','x86_64-unknown-none','--release'],dross,env)
 run(['cargo','build','--locked','-p','dross-boot','--target','x86_64-unknown-uefi','--release'],dross,env)
 env['CARGO_TARGET_DIR']=str(out/'native')
 run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-init','-p','unix-nic','--target','x86_64-unknown-none','--release'],dross,env)

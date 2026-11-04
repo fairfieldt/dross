@@ -187,10 +187,17 @@ pub struct Factory {
     pub dead: bool,
     pub wait: Option<crate::wait::Registration>,
 }
+/// The broker's control channel for one of this daemon's services.
+pub struct Provider {
+    pub endpoint: OwnedHandle,
+    pub rights: u32,
+    pub wait: Option<crate::wait::Registration>,
+}
 pub struct Daemon {
     pub engine: Engine,
     pub connections: Vec<Connection>,
     pub factories: Vec<Factory>,
+    pub providers: Vec<Provider>,
     pub resolver: Option<oscar_resolver::Resolver>,
     pub resolver_factory: Option<Factory>,
     pub queries: Vec<crate::query::Query>,
@@ -309,9 +316,6 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         .try_reserve_exact(MAX_CONNECTIONS)
         .map_err(|_| Error::NoMemory)?;
     let mut factories = Vec::new();
-    factories
-        .try_reserve_exact(4)
-        .map_err(|_| Error::NoMemory)?;
     for (name, rights) in [
         ("native/connect", 1),
         ("native/listen", 2),
@@ -324,6 +328,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 endpoint.as_handle(),
                 dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
             )?;
+            factories.try_reserve(1).map_err(|_| Error::NoMemory)?;
             factories.push(Factory {
                 endpoint,
                 rights,
@@ -332,6 +337,36 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 dead: false,
                 wait: Some(wait),
             });
+        }
+    }
+    // `services`: an admin connection to the broker. Each client it sends gets a factory of its own.
+    let mut providers = Vec::new();
+    if let Some(admin) = seed.take("services") {
+        let mut admin = dross_rt::protocol::directory::Client::new(admin);
+        for (name, rights) in [
+            ("net/connect", 1),
+            ("net/listen", 2),
+            ("net/network", 3),
+            ("net/datagram", 4),
+        ] {
+            let (ours, theirs) = dross_rt::owned::Channel::pair()?;
+            let ours = ours.into_untyped();
+            admin
+                .register(
+                    name,
+                    dross_rt::protocol::schema::PROTOCOL_NETWORK,
+                    dross_rt::protocol::directory::ENDPOINT_RIGHTS,
+                    theirs.into_untyped(),
+                    Deadline::from_now(dross_rt::deadline::Duration::from_secs(10)),
+                )
+                .map_err(|_| Error::NoResources)?;
+            let wait = crate::wait::Registration::new(
+                queue.as_handle().as_raw(),
+                ours.as_handle(),
+                dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
+            )?;
+            providers.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            providers.push(Provider { endpoint: ours, rights, wait: Some(wait) });
         }
     }
     let resolver_endpoint = seed.take("native/resolver");
@@ -387,7 +422,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     queries
         .try_reserve_exact(oscar_resolver::MAX_JOBS)
         .map_err(|_| Error::NoMemory)?;
-    if legacy.is_none() && factories.is_empty() && resolver_factory.is_none() {
+    if legacy.is_none() && factories.is_empty() && providers.is_empty() && resolver_factory.is_none() {
         return Err(Error::BadHandle);
     }
     if seed.remaining() != 0 {
@@ -398,6 +433,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         engine,
         connections,
         factories,
+        providers,
         resolver,
         resolver_factory,
         queries,
@@ -450,6 +486,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 }
             }
         }
+        crate::native::providers(&mut daemon);
         crate::native::factories(&mut daemon)?;
         crate::query::process(&mut daemon)?;
         let count = daemon.connections.len();
@@ -499,6 +536,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         }
         if legacy.is_none()
             && daemon.factories.is_empty()
+            && daemon.providers.is_empty()
             && daemon.connections.is_empty()
             && daemon.resolver_factory.is_none()
             && daemon.queries.is_empty()
@@ -535,6 +573,19 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         }
         nic.wait(&mut nic_wait, queue, delivered)?;
         let mut failed_endpoint = false;
+        for p in &mut daemon.providers {
+            if crate::wait::Registration::update(
+                &mut p.wait,
+                queue,
+                p.endpoint.as_handle(),
+                PEER_CLOSED | READABLE,
+                delivered,
+            )
+            .is_err()
+            {
+                failed_endpoint = true;
+            }
+        }
         for f in &mut daemon.factories {
             let signals = PEER_CLOSED
                 | if f.reply.is_some() {

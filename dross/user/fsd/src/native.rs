@@ -10,7 +10,12 @@ use dross_rt::protocol::{
     network::reply_message,
     schema,
 };
-use dross_rt::{sys, Error, Handle};
+use dross_rt::{
+    deadline::{Deadline, Duration},
+    owned::{self, Channel, OwnedHandle},
+    protocol::directory,
+    sys, Error, Handle,
+};
 
 const MAX_OBJECTS: usize = 1000;
 const S_IFDIR: u32 = 0o040000;
@@ -31,6 +36,9 @@ pub struct Objects {
     directories: Vec<Directory>,
     files: Vec<(Client, bool)>,
     notify: Handle,
+    /// The broker's control channels for `files` and `files-read`, with whether each client may write.
+    providers: Vec<(OwnedHandle, bool)>,
+    root: String,
 }
 
 /// What a filesystem error is called on this interface.
@@ -146,10 +154,14 @@ fn parse(bytes: &[u8], handles: usize, protocol: u32) -> Option<(u32, u64, &[u8]
 
 impl Objects {
     /// `root` is what the capability on `channel` reaches.
-    pub fn new(channel: Handle, root: &str, writable: bool, notify: Handle) -> Result<Self, i32> {
-        sys::channel_bind(channel, notify, 1).map_err(|_| code::FAILED)?;
+    pub fn new(channel: Option<Handle>, root: &str, writable: bool, notify: Handle) -> Result<Self, i32> {
         let root = String::from(root.trim_end_matches('/'));
-        Ok(Self { directories: alloc::vec![Directory { channel, root, writable }], files: Vec::new(), notify })
+        let mut directories = Vec::new();
+        if let Some(channel) = channel {
+            sys::channel_bind(channel, notify, 1).map_err(|_| code::FAILED)?;
+            directories.push(Directory { channel, root: root.clone(), writable });
+        }
+        Ok(Self { directories, files: Vec::new(), notify, providers: Vec::new(), root })
     }
 
     fn count(&self) -> usize {
@@ -318,8 +330,60 @@ impl Objects {
     }
 
     /// Answers one request from each object that has one. True if anything happened.
-    pub fn poll(&mut self, buffer: &mut [u8], readonly: bool, mapped: &mut [Mapped]) -> bool {
+    /// Registers with the broker on `admin`: each client it sends gets a directory of its own.
+    fn register(&mut self, admin: Handle, writable: bool) -> Result<(), String> {
+        // SAFETY: the bootstrap's handle, which this program uses only here.
+        let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
+        for (name, may_write) in [("files", writable), ("files-read", false)] {
+            let (ours, theirs) = Channel::pair().map_err(|e| format!("services: {e:?}"))?;
+            let ours = ours.into_untyped();
+            sys::channel_bind(ours.as_handle().as_raw(), self.notify, 1).map_err(|e| format!("services: {e:?}"))?;
+            let until = Deadline::from_now(Duration::from_secs(10));
+            admin
+                .register(name, schema::PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, theirs.into_untyped(), until)
+                .map_err(|e| format!("services: {name}: {e:?}"))?;
+            self.providers.push((ours, may_write));
+        }
+        Ok(())
+    }
+
+    /// Takes the broker's offers. A provider that can't answer is finished, as the broker sees it too.
+    fn offers(&mut self) -> bool {
         let mut progress = false;
+        let mut i = 0;
+        while i < self.providers.len() {
+            match owned::receive(self.providers[i].0.as_handle(), Deadline::IMMEDIATE) {
+                Ok(message) => {
+                    progress = true;
+                    let answer = directory::decode_offer(message).ok().and_then(|offer| {
+                        let channel = offer.endpoint.into_raw();
+                        let room = self.count() < MAX_OBJECTS
+                            && self.directories.try_reserve(1).is_ok()
+                            && sys::channel_bind(channel, self.notify, 1).is_ok();
+                        if room {
+                            let (root, writable) = (self.root.clone(), self.providers[i].1);
+                            self.directories.push(Directory { channel, root, writable });
+                        } else {
+                            let _ = sys::close(channel);
+                        }
+                        directory::offer_reply(offer.id, if room { 0 } else { schema::STATUS_UNAVAILABLE }).ok()
+                    });
+                    let sent = answer.is_some_and(|m| owned::try_send(self.providers[i].0.as_handle(), m).is_ok());
+                    if !sent {
+                        self.providers.remove(i);
+                    }
+                }
+                Err(Error::TimedOut | Error::ShouldWait) => i += 1,
+                Err(_) => {
+                    self.providers.remove(i);
+                }
+            }
+        }
+        progress
+    }
+
+    pub fn poll(&mut self, buffer: &mut [u8], readonly: bool, mapped: &mut [Mapped]) -> bool {
+        let mut progress = self.offers();
         let mut i = 0;
         while i < self.directories.len() {
             let channel = self.directories[i].channel;
@@ -427,14 +491,20 @@ fn file_request(ordinal: u32, request: &[u8], fd: i32, writable: bool, mapped: &
     }
 }
 
-/// Starts from the capability on `channel`, if the bootstrap has one, reaching `root`. A root that isn't a directory
-/// is an error for the boot's log.
-pub fn start(channel: Option<Handle>, root: &str, writable: bool, notify: Handle) -> Result<Option<Objects>, String> {
-    let Some(channel) = channel else { return Ok(None) };
+/// Starts from the capability on `channel` and the broker's admin connection on `services`, if the bootstrap has
+/// them, each reaching `root`. A root that isn't a directory is an error for the boot's log.
+pub fn start(channel: Option<Handle>, services: Option<Handle>, root: &str, writable: bool, notify: Handle) -> Result<Option<Objects>, String> {
+    if channel.is_none() && services.is_none() {
+        return Ok(None);
+    }
     let name = CString::new(root).map_err(|_| String::from("bad files-root"))?;
     let mode = stat_mode(&name).map_err(|e| format!("files-root {root}: {e}"))?;
     if mode & S_IFMT != S_IFDIR {
         return Err(format!("files-root {root} isn't a directory"));
     }
-    Objects::new(channel, root, writable, notify).map(Some).map_err(|e| format!("files: {e}"))
+    let mut objects = Objects::new(channel, root, writable, notify).map_err(|e| format!("files: {e}"))?;
+    if let Some(admin) = services {
+        objects.register(admin, writable)?;
+    }
+    Ok(Some(objects))
 }
