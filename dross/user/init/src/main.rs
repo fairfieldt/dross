@@ -331,7 +331,7 @@ fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
                 for (name,h) in b.handles.iter().filter(|(n,_)|n.starts_with("acpi/")) {
                     if let Ok(h)=sys::dup(*h,rights::ALL) {args.handles.push((name.clone(),h));}
                 }
-                for (name,value) in b.values.iter().filter(|(n,_)|n.starts_with("acpi-range/") || n=="rsdp") {
+                for (name,value) in b.values.iter().filter(|(n,_)|n.starts_with("acpi-range/") || n.starts_with("acpi-map/") || n.starts_with("acpi-region/") || n=="rsdp") {
                     args.values.push((name.clone(),value.clone()));
                 }
                 continue;

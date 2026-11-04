@@ -11,6 +11,7 @@ mod cpu;
 mod events;
 mod fbcon;
 mod firmware;
+mod firmware_regions;
 mod heap;
 mod interrupts;
 mod iommu;
@@ -150,11 +151,17 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     let f=info.framebuffer;
     let display_handle=usize::from(f.base!=0 && f.width!=0 && f.base%4096==0);
     let table_budget=dross_abi::MSG_HANDLES.saturating_sub(module_handles+5+display_handle);
-    for (i,&(phys,len,writable)) in acpi.regions.iter().take(table_budget).enumerate() {
-        let base=phys & !4095;let bytes=(phys-base+len).next_multiple_of(4096);
-        add(&alloc::format!("acpi/{i}"),Object::Memory(Arc::new(Memory::firmware(base,bytes,writable))),&mut text);
-        text.push_str(&alloc::format!("acpi-range/{i} {base:#x} {bytes:#x} {phys:#x} {len:#x} {}\n",u8::from(writable)));
+    let firmware_maps=firmware_regions::plan(&acpi.regions).expect("invalid ACPI backing range");
+    assert!(firmware_maps.len()<=table_budget,"insufficient bootstrap handles for complete ACPI firmware");
+    for (i,map) in firmware_maps.iter().enumerate() {
+        add(&alloc::format!("acpi/{i}"),Object::Memory(Arc::new(Memory::firmware(map.base,map.size,map.writable))),&mut text);
+        text.push_str(&alloc::format!("acpi-map/{i} {:#x} {:#x} {}\n",map.base,map.size,u8::from(map.writable)));
     }
+    for (i,&(phys,len,writable)) in acpi.regions.iter().enumerate() {
+        let map=firmware_maps.iter().position(|m|m.contains(phys,len,writable)).expect("unmapped ACPI table");
+        text.push_str(&alloc::format!("acpi-region/{i} {map} {phys:#x} {len:#x}\n"));
+    }
+    println!("firmware: {} exact ACPI regions in {} memory handles",acpi.regions.len(),firmware_maps.len());
     // The firmware's framebuffer, for a display server: `display` and its geometry.
     let fb = info.framebuffer;
     if fb.base != 0 && fb.width != 0 && fb.base % 4096 == 0 {
@@ -163,7 +170,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         add("display", Object::Memory(Arc::new(Memory::display(fb.base, fb.size.next_multiple_of(4096)))), &mut text);
         text.push_str(&alloc::format!("display-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-format {format}\n", fb.width, fb.height, fb.stride));
     }
-    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\nboot-epoch {}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8, linux::set_clock()));
+    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\nboot-epoch {}\npm-wake-vector {:#x}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8, linux::set_clock(),pm::wake_vector_address().unwrap_or(0)));
     if let Some(r) = acpi.mcfg.as_ref().and_then(|t| ::acpi::mcfg::ranges(t).ok()).and_then(|mut r| r.next()) {
         text.push_str(&alloc::format!("ecam {:#x}\necam-buses {} {}\n", r.base, r.start_bus, r.end_bus));
     }

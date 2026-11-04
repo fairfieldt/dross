@@ -64,28 +64,51 @@ impl Platform {
                 .strip_prefix("firmware/")
                 .or_else(|| name.strip_prefix("acpi/"))
             {
-                let info = b
-                    .value(&alloc::format!("firmware-range/{index}"))
-                    .or_else(|| b.value(&alloc::format!("acpi-range/{index}")))
-                    .expect("ACPI range metadata");
-                let f = fields(info);
-                assert_eq!(f.len(), 5, "ACPI range metadata fields");
-                let (page, size, exact, len, writable) = (f[0], f[1], f[2], f[3], f[4] != 0);
-                assert!(
-                    page % 4096 == 0
-                        && size % 4096 == 0
-                        && exact >= page
-                        && exact.checked_add(len).is_some_and(|end| end <= page + size)
-                );
+                let (page, size, writable, exacts) =
+                    if let Some(info) = b.value(&alloc::format!("acpi-map/{index}")) {
+                        let f = fields(info);
+                        assert_eq!(f.len(), 3, "ACPI mapping metadata fields");
+                        assert!(f[2] <= 1, "ACPI mapping permissions");
+                        let index = number(index).expect("ACPI mapping index");
+                        let mut exacts = Vec::new();
+                        for (_, info) in b
+                            .values
+                            .iter()
+                            .filter(|(name, _)| name.starts_with("acpi-region/"))
+                        {
+                            let r = fields(info);
+                            assert_eq!(r.len(), 3, "ACPI exact-region metadata fields");
+                            if r[0] == index {
+                                exacts.push((r[1], r[2]));
+                            }
+                        }
+                        assert!(!exacts.is_empty(), "ACPI mapping has no exact regions");
+                        (f[0], f[1], f[2] != 0, exacts)
+                    } else {
+                        let info = b
+                            .value(&alloc::format!("firmware-range/{index}"))
+                            .or_else(|| b.value(&alloc::format!("acpi-range/{index}")))
+                            .expect("ACPI range metadata");
+                        let f = fields(info);
+                        assert_eq!(f.len(), 5, "ACPI range metadata fields");
+                        (f[0], f[1], f[4] != 0, alloc::vec![(f[2], f[3])])
+                    };
+                let end = page.checked_add(size).expect("ACPI mapping overflow");
+                assert!(page % 4096 == 0 && size != 0 && size % 4096 == 0);
+                assert!(exacts.iter().all(|&(exact, len)| len != 0
+                    && exact >= page
+                    && exact.checked_add(len).is_some_and(|e| e <= end)));
                 let at = sys::vm_map(*handle, 0, size, 0, if writable { 3 } else { 1 })
                     .expect("ACPI firmware mapping");
                 let _ = sys::close(*handle);
-                regions.push(Region {
-                    base: exact,
-                    len,
-                    at: at + exact - page,
-                    writable,
-                });
+                for (exact, len) in exacts {
+                    regions.push(Region {
+                        base: exact,
+                        len,
+                        at: at + exact - page,
+                        writable,
+                    });
+                }
             } else if let Some(info) = name.strip_prefix("region/") {
                 let (base, size) = info.split_once('/').expect("MMIO range name");
                 let base = number(base).expect("MMIO base");

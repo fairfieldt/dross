@@ -117,6 +117,13 @@ unsafe extern "C" {
 fn context(index: usize) -> *mut Context {
     CONTEXTS[index].load(Ordering::Acquire) as *mut Context
 }
+
+/// Reserved low-memory firmware entry. The final privileged sleep operation
+/// installs its BSP wake image only after the APs have parked.
+pub fn wake_vector_address() -> Option<u64> {
+    let page = TRAMPOLINE.load(Ordering::Acquire);
+    (page != 0).then_some(page)
+}
 fn table(physical: u64) -> &'static mut [u64; 512] {
     unsafe { &mut *(mem::virt(physical) as *mut [u64; 512]) }
 }

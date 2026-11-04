@@ -28,6 +28,22 @@ handles use `region/BASE/LENGTH`; IO-port resource handles use
 `ports/BASE/LENGTH`. Every range is granted explicitly. Missing mappings and
 denied IO are logged and rejected.
 
+New kernels pack adjacent backing pages with the same permissions into fewer
+`acpi/N` memory handles, with separate metadata:
+
+```
+acpi-map/N PAGE_BASE MAPPED_LENGTH WRITABLE
+acpi-region/T MAPPING_INDEX EXACT_PHYS EXACT_LENGTH
+```
+
+The service maps each handle once and exposes only its exact table subranges
+to the interpreter. FACS write authority remains separate. A complete plan
+must fit the bootstrap handle budget; tables are never silently truncated.
+Boot 67 accepted all 34 regions in four handles, the complete 13-blob namespace,
+166 devices/one thermal zone, and exact GPU rendering/display reacquisition.
+Evidence is `results/deck-20261104/boot67/native-latest-log.txt` and the camera
+capture. Legacy `acpi-range/N` remains supported.
+
 The default native `acpid` stage loads the namespace and validates S3/S4/S5
 packages. It retains the SCI callback without unmasking the IOAPIC or polling
 it. Boot 54 accepted the complete 13-table namespace and actual GNVS `DAS3=1`.
