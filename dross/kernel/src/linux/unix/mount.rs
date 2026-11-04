@@ -52,6 +52,7 @@ impl OpenFile {
     pub fn sync(&self)->Result<(),Errno>{self.rpc(7u32.to_le_bytes().to_vec()).map(|_|())}
     pub fn snapshot(&self)->Result<Arc<Memory>,Errno>{memory_reply(self.rpc(8u32.to_le_bytes().to_vec())?)}
 }
+// The server must not keep a way to change it.
 fn memory_reply(mut reply:Message)->Result<Arc<Memory>,Errno>{let entry=reply.handles.pop().ok_or(5)?;let Object::Memory(m)=entry.object else{return Err(5)};let m=Arc::try_unwrap(m).map_err(|_|5)?;Ok(Arc::new(m.read_only()))}
 fn rpc(endpoint:&Arc<ChannelEnd>,busy:&WaitCell<bool>,request:Vec<u8>,handles:Vec<Entry>)->Result<Message,Errno>{
     busy.wait_uninterruptible(u64::MAX,|v|(!*v).then(||*v=true)).map_err(|_|EINTR)?;let _guard=Guard(busy);
@@ -83,7 +84,7 @@ impl Mount {
         Arc::new(Mount { device:NEXT_DEVICE.fetch_add(1,Ordering::Relaxed), endpoint, busy: WaitCell::new(false), mode: core::sync::atomic::AtomicU8::new(0) })
     }
 
-    /// One request and its reply; one at a time per mount. Reading a large file takes as long as the disk does.
+    /// One request and its reply; one at a time per mount.
     fn rpc(&self,request:Vec<u8>)->Result<Message,Errno>{rpc(&self.endpoint,&self.busy,request,Vec::new())}
     pub fn open_file(&self,path:&str,flags:u32)->Result<Arc<OpenFile>,Errno>{
         let(endpoint,b)=ChannelEnd::try_pair().map_err(|_|12)?;let mut req=14u32.to_le_bytes().to_vec();req.extend_from_slice(&(flags&3).to_le_bytes());req.extend_from_slice(path.as_bytes());
@@ -195,17 +196,24 @@ impl Mount {
         }
     }
 
-    /// The file at `path`, whole, read-only.
+    /// The file at `path`, whole, read-only. Reading a large file takes as long as the disk does, so the reply comes
+    /// on a channel of its own and the mount serves other requests meanwhile.
     pub fn open(&self, path: &str) -> Result<Arc<Memory>, Errno> {
-        let mut req = 2u32.to_le_bytes().to_vec();
+        let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
+        let mut req = 17u32.to_le_bytes().to_vec();
         req.extend_from_slice(path.as_bytes());
-        let mut reply = self.rpc(req)?;
-        let entry = reply.handles.pop().ok_or(5)?;
-        let Object::Memory(m) = entry.object else {
-            return Err(5);
-        };
-        // The server must not keep a way to change it.
-        let m = Arc::try_unwrap(m).map_err(|_| 5)?;
-        Ok(Arc::new(m.read_only()))
+        match rpc(&self.endpoint, &self.busy, req, alloc::vec![Entry::new(Object::Channel(server))]) {
+            Ok(_) => {}
+            // An fsd from before this request: one read, holding up the mount.
+            Err(22) => {
+                let mut req = 2u32.to_le_bytes().to_vec();
+                req.extend_from_slice(path.as_bytes());
+                return memory_reply(self.rpc(req)?);
+            }
+            Err(e) => return Err(e),
+        }
+        let reply = endpoint.read_transaction(dross_abi::MSG_BYTES, 1, u64::MAX).map_err(|_| 5)?;
+        let status = reply.bytes.get(..8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).ok_or(5)?;
+        if status < 0 { Err(-status) } else { memory_reply(reply) }
     }
 }

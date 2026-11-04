@@ -122,11 +122,13 @@ Every request starts with a little-endian `u32 op`. Every reply starts with
 `i64 status` (zero or a negative errno). Paths are UTF-8 bytes without a NUL,
 absolute below the mount root; `..` components are rejected. The kernel serializes
 requests per mount and consumes each response before exposing ordinary signals.
+A read-only mount serves other requests between the megabytes of a SNAPSHOT_ON.
 
 | Operation | Request after op | Success reply after status |
 |---|---|---|
 | LIST (1) | `u64 cookie, path` | `u64 next_cookie`, entries; zero cookie ends enumeration |
 | SNAPSHOT (2) | path | `u64 size`, one transferred read-only memory object |
+| SNAPSHOT_ON (17) | path, one transferred channel | none; SNAPSHOT's reply follows on that channel |
 | CREATE (3) | `u32 mode, uid, gid, path` | none |
 | TRUNCATE (4) | `u64 size, path` | none |
 | WRITE (5) | `u64 offset, u32 path_len, path, data` | `u64 end_offset, written_count`; max offset means append |

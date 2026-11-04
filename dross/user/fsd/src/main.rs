@@ -349,42 +349,120 @@ fn encode_info(info: lwext4::Info, out: &mut Vec<u8>) {
         out.extend_from_slice(&v.to_le_bytes());
     }
 }
-fn snapshot_file(fd: i32) -> Result<(Vec<u8>, Handle), i64> {
-    let size = file_info(fd)?.size;
-    let bytes = (size.checked_add(4095).ok_or(-27)? & !4095).max(4096);
-    let mem = sys::mem_create(bytes, 0).map_err(|_| -12)?;
-    let at = match sys::vm_map(mem, 0, bytes, 0, vm::READ | vm::WRITE) {
-        Ok(at) => at,
-        Err(_) => {
-            let _ = sys::close(mem);
-            return Err(-12);
+/// A file on its way into a memory object.
+struct Snapshot {
+    fd: i32,
+    size: u64,
+    off: u64,
+    /// The object and where it is mapped here, once the first step has made them.
+    memory: Option<(Handle, u64, u64)>,
+}
+impl Snapshot {
+    fn new(fd: i32) -> Result<Snapshot, i64> {
+        Ok(Snapshot { fd, size: file_info(fd)?.size, off: 0, memory: None })
+    }
+    /// Reads the next megabyte; true when the whole file has been read.
+    fn step(&mut self) -> Result<bool, i64> {
+        let at = match self.memory {
+            Some((_, at, _)) => at,
+            None => {
+                let bytes = (self.size.checked_add(4095).ok_or(-27)? & !4095).max(4096);
+                let mem = sys::mem_create(bytes, 0).map_err(|_| -12)?;
+                let at = match sys::vm_map(mem, 0, bytes, 0, vm::READ | vm::WRITE) {
+                    Ok(at) => at,
+                    Err(_) => {
+                        let _ = sys::close(mem);
+                        return Err(-12);
+                    }
+                };
+                self.memory = Some((mem, at, bytes));
+                at
+            }
+        };
+        if self.off == self.size {
+            return Ok(true);
         }
-    };
-    let mut off = 0;
-    let mut result = Ok(());
-    while off < size {
-        let n = (size - off).min(1 << 20) as usize;
+        let n = (self.size - self.off).min(1 << 20) as usize;
         let mut done = 0;
-        if let Err(e) =
-            check(unsafe { lwext4::oscar_fd_read(fd, off, (at + off) as *mut _, n, &mut done) })
-        {
-            result = Err(e);
-            break;
-        }
+        check(unsafe { lwext4::oscar_fd_read(self.fd, self.off, (at + self.off) as *mut _, n, &mut done) })?;
         if done != n {
-            result = Err(-5);
-            break;
+            return Err(-5);
         }
-        off += n as u64;
+        self.off += n as u64;
+        Ok(self.off == self.size)
     }
-    let unmap = sys::vm_unmap(at, bytes).map_err(|_| -5);
-    if let Err(e) = result.and(unmap) {
-        let _ = sys::close(mem);
-        return Err(e);
+    /// The reply carrying the object.
+    fn finish(mut self) -> Result<(Vec<u8>, Handle), i64> {
+        let (mem, at, bytes) = self.memory.take().ok_or(-5)?;
+        if let Err(e) = sys::vm_unmap(at, bytes).map_err(|_| -5) {
+            let _ = sys::close(mem);
+            return Err(e);
+        }
+        let mut out = 0i64.to_le_bytes().to_vec();
+        out.extend_from_slice(&self.size.to_le_bytes());
+        Ok((out, mem))
     }
-    let mut out = 0i64.to_le_bytes().to_vec();
-    out.extend_from_slice(&size.to_le_bytes());
-    Ok((out, mem))
+}
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if let Some((mem, at, bytes)) = self.memory.take() {
+            let _ = sys::vm_unmap(at, bytes);
+            let _ = sys::close(mem);
+        }
+    }
+}
+fn snapshot_file(fd: i32) -> Result<(Vec<u8>, Handle), i64> {
+    let mut snapshot = Snapshot::new(fd)?;
+    while !snapshot.step()? {}
+    snapshot.finish()
+}
+/// A SNAPSHOT_ON request in progress: it gets a turn between other requests, whose reply goes on its own channel.
+struct Background {
+    ch: Handle,
+    snapshot: Snapshot,
+}
+impl Background {
+    fn start(ch: Handle, p: &CString) -> Result<Background, i64> {
+        let mut fd = 0;
+        check(unsafe { lwext4::oscar_open(p.as_ptr(), 0, &mut fd) })?;
+        match Snapshot::new(fd) {
+            Ok(snapshot) => Ok(Background { ch, snapshot }),
+            Err(e) => {
+                let _ = unsafe { lwext4::oscar_close(fd) };
+                Err(e)
+            }
+        }
+    }
+    /// One turn; true when this one is over and its reply sent.
+    fn turn(&mut self) -> bool {
+        // The kernel closes its end when the thread waiting for this reply is killed.
+        if matches!(sys::channel_read(self.ch, &mut [], &mut [], 0), Err(e) if !matches!(e, dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait)) {
+            return true;
+        }
+        match self.snapshot.step() {
+            Ok(false) => false,
+            Ok(true) => {
+                let empty = Snapshot { fd: self.snapshot.fd, size: 0, off: 0, memory: None };
+                match core::mem::replace(&mut self.snapshot, empty).finish() {
+                    Ok((out, mem)) => {
+                        if sys::channel_write(self.ch, &out, &[mem]).is_err() {
+                            let _ = sys::close(mem);
+                        }
+                    }
+                    Err(e) => { let _ = sys::channel_write(self.ch, &e.to_le_bytes(), &[]); }
+                }
+                true
+            }
+            Err(e) => {
+                let _ = sys::channel_write(self.ch, &e.to_le_bytes(), &[]);
+                true
+            }
+        }
+    }
+    fn close(self) {
+        let _ = unsafe { lwext4::oscar_close(self.snapshot.fd) };
+        let _ = sys::close(self.ch);
+    }
 }
 fn snapshot(p: &CString) -> Result<(Vec<u8>, Handle), i64> {
     let mut fd = 0;
@@ -638,9 +716,23 @@ fn main(boot: Handle) -> i32 {
         return 1;
     }
     let mut clients: Vec<(Handle, i32)> = Vec::new();
+    let mut background: Vec<Background> = Vec::new();
+    let mut next = 0;
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
     loop {
         let mut progress = false;
+        // A megabyte of one large read at a time, then whatever else has come in. A writable mount finishes the read
+        // first, so that it doesn't see a later write.
+        while !background.is_empty() {
+            next = if next + 1 < background.len() { next + 1 } else { 0 };
+            progress = true;
+            if background[next].turn() {
+                background.swap_remove(next).close();
+            }
+            if readonly {
+                break;
+            }
+        }
         // Observe closed file capabilities before allocating another inode.
         let mut i = 0;
         while i < clients.len() {
@@ -706,6 +798,18 @@ fn main(boot: Handle) -> i32 {
                         let _ = sys::close(ch);
                     }
                     opened
+                } else if op == Some(17) && nh == 1 {
+                    let ch = hs[0];
+                    let started = (|| {
+                        background.try_reserve(1).map_err(|_| -12)?;
+                        let p = path(req.get(4..n).ok_or(-22)?)?;
+                        background.push(Background::start(ch, &p)?);
+                        Ok((0i64.to_le_bytes().to_vec(), None))
+                    })();
+                    if started.is_err() {
+                        let _ = sys::close(ch);
+                    }
+                    started
                 } else {
                     for h in hs.into_iter().take(nh) {
                         let _ = sys::close(h);
@@ -730,6 +834,9 @@ fn main(boot: Handle) -> i32 {
     for (ch, fd) in clients {
         let _ = unsafe { lwext4::oscar_close(fd) };
         let _ = sys::close(ch);
+    }
+    for b in background {
+        b.close();
     }
     let _ = unsafe { lwext4::oscar_unmount() };
     0
