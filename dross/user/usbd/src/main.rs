@@ -149,13 +149,27 @@ struct Xhci {
 }
 
 impl Xhci {
-    fn wait(&self, what: &str, mut done: impl FnMut() -> bool) {
-        let end = sys::after_ms(1000);
-        while !done() {
-            if sys::clock() > end {
-                panic!("timed out waiting for {what}");
+    fn wait(&self, what: &str, done: impl FnMut() -> bool) {
+        self.wait_ms(what, 1000, done);
+    }
+
+    fn wait_ms(&self, what: &str, ms: u64, mut done: impl FnMut() -> bool) {
+        let start = sys::clock();
+        let end = sys::after_ms(ms);
+        loop {
+            // Read the clock first: a pause of this thread between the two must not look like the device's delay.
+            let late = sys::clock() > end;
+            if done() {
+                break;
+            }
+            if late {
+                panic!("timed out waiting for {what}: USBCMD {:#x} USBSTS {:#x}", self.opr(USBCMD), self.opr(USBSTS));
             }
             sys::yield_now();
+        }
+        let took = (sys::clock() - start) / 1_000_000;
+        if took >= 100 {
+            println!("{what} took {took} ms");
         }
     }
 
@@ -208,13 +222,15 @@ impl Xhci {
     /// The first event `want` accepts, before `end` (other events wait in `pending`).
     fn try_wait_event(&mut self, end: u64, want: impl Fn(&Trb) -> bool) -> Option<Trb> {
         loop {
+            // Read the clock first: a pause of this thread must not lose an event that arrived during it.
+            let late = sys::clock() > end;
             while let Some(t) = self.poll_event() {
                 if want(&t) {
                     return Some(t);
                 }
                 self.pending.push_back(t);
             }
-            if sys::clock() > end {
+            if late {
                 return None;
             }
             // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
@@ -308,7 +324,9 @@ impl Xhci {
         xh.opw(USBCMD, xh.opr(USBCMD) & !CMD_RUN);
         xh.wait("halt", || xh.opr(USBSTS) & STS_HALTED != 0);
         xh.opw(USBCMD, CMD_RESET);
-        xh.wait("reset", || xh.opr(USBCMD) & CMD_RESET == 0 && xh.opr(USBSTS) & STS_NOT_READY == 0);
+        // Usually 100 us, but one boot in dozens took over a second, and a failure here leaves the whole disk
+        // unavailable. Linux allows 10 s.
+        xh.wait_ms("reset", 10_000, || xh.opr(USBCMD) & CMD_RESET == 0 && xh.opr(USBSTS) & STS_NOT_READY == 0);
 
         xh.opw(CONFIG, max_slots as u32);
         if scratch > 0 {
