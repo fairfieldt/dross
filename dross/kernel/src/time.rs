@@ -82,6 +82,11 @@ pub fn tsc_at_ns(ns: u64) -> u64 {
     TSC_ZERO.load(Ordering::Relaxed).saturating_add(ns_to_tsc(ns))
 }
 
+/// A length of time in TSC ticks, in ns.
+pub fn tsc_to_ns(tsc: u64) -> u64 {
+    (tsc as u128 * 1_000_000_000 / tsc_hz().max(1) as u128) as u64
+}
+
 pub fn ms_since(tsc: u64) -> f64 {
     (rdtsc() - tsc) as f64 * 1000.0 / tsc_hz() as f64
 }

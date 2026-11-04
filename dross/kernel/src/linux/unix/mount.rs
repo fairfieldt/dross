@@ -16,6 +16,9 @@ pub struct Mount {
     /// Each mapped inode's memory, and whether the server has been told it may be written. A live view keeps its
     /// inode open, so its number can't have been reused.
     views: Mutex<alloc::collections::BTreeMap<u64,(Weak<Memory>,bool)>>,
+    /// Goes up after anything that may have changed the filesystem. All changes pass through here: what was looked up
+    /// since is still true, and needn't wait behind a program's large read to be asked again.
+    changes: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy)]
@@ -30,9 +33,14 @@ impl Info {
 }
 /// One capability per open description. Closing its last endpoint tells fsd to
 /// release the inode; kernel destructors never wait for a filesystem response.
-pub struct OpenFile {endpoint:Arc<ChannelEnd>,busy:WaitCell<bool>}
+pub struct OpenFile {endpoint:Arc<ChannelEnd>,busy:WaitCell<bool>,changes:Arc<AtomicU64>}
 impl OpenFile {
-    fn rpc(&self,request:Vec<u8>)->Result<Message,Errno>{rpc(&self.endpoint,&self.busy,request,Vec::new())}
+    fn rpc(&self,request:Vec<u8>)->Result<Message,Errno>{
+        let change=!matches!(request.get(..4),Some([1|3,0,0,0]));
+        let reply=rpc(&self.endpoint,&self.busy,request,Vec::new());
+        if change{self.changes.fetch_add(1,Ordering::Release);}
+        reply
+    }
     pub fn info(&self)->Result<Info,Errno>{Info::decode(self.rpc(3u32.to_le_bytes().to_vec())?.bytes.get(8..).ok_or(5)?)}
     pub fn read(&self,offset:u64,len:usize)->Result<Vec<u8>,Errno>{
         let mut out=Vec::new();out.try_reserve_exact(len).map_err(|_|ENOMEM)?;
@@ -59,6 +67,7 @@ impl OpenFile {
         let(endpoint,server)=ChannelEnd::try_pair().map_err(|_|12)?;
         let mut req=9u32.to_le_bytes().to_vec();req.extend_from_slice(&(write as u32).to_le_bytes());req.extend_from_slice(&need.to_le_bytes());
         rpc(&self.endpoint,&self.busy,req,alloc::vec![Entry::new(Object::Channel(server))])?;
+        self.changes.fetch_add(1,Ordering::Release);
         let mut parts=Vec::new();
         loop{
             let mut reply=endpoint.read_transaction(dross_abi::MSG_BYTES,1,u64::MAX).map_err(|_|5)?;
@@ -69,7 +78,7 @@ impl OpenFile {
             parts.try_reserve(1).map_err(|_|ENOMEM)?;parts.push(part);
             if parts.len()>=count{break}
         }
-        Ok(Arc::new(Memory::file_view(parts,Arc::new(OpenFile{endpoint,busy:WaitCell::new(false)}))))
+        Ok(Arc::new(Memory::file_view(parts,Arc::new(OpenFile{endpoint,busy:WaitCell::new(false),changes:self.changes.clone()}))))
     }
 }
 // The server must not keep a way to change it.
@@ -101,15 +110,22 @@ impl Drop for Guard<'_> {
 
 impl Mount {
     pub fn new(endpoint: Arc<ChannelEnd>) -> Arc<Mount> {
-        Arc::new(Mount { device:NEXT_DEVICE.fetch_add(1,Ordering::Relaxed), endpoint, busy: WaitCell::new(false), mode: core::sync::atomic::AtomicU8::new(0), views: Mutex::new(alloc::collections::BTreeMap::new()) })
+        Arc::new(Mount { device:NEXT_DEVICE.fetch_add(1,Ordering::Relaxed), endpoint, busy: WaitCell::new(false), mode: core::sync::atomic::AtomicU8::new(0), changes: Arc::new(AtomicU64::new(0)), views: Mutex::new(alloc::collections::BTreeMap::new()) })
     }
 
     /// One request and its reply; one at a time per mount.
-    fn rpc(&self,request:Vec<u8>)->Result<Message,Errno>{rpc(&self.endpoint,&self.busy,request,Vec::new())}
+    fn rpc(&self,request:Vec<u8>)->Result<Message,Errno>{
+        // What only asks: listing, reading, a file's details and the filesystem's, and whether it can write.
+        let change=!matches!(request.get(..4),Some([1|2|10|11|15|18,0,0,0]));
+        let reply=rpc(&self.endpoint,&self.busy,request,Vec::new());
+        if change{self.changes.fetch_add(1,Ordering::Release);}
+        reply
+    }
+    pub fn changes(&self)->u64{self.changes.load(Ordering::Acquire)}
     pub fn open_file(&self,path:&str,flags:u32)->Result<Arc<OpenFile>,Errno>{
         let(endpoint,b)=ChannelEnd::try_pair().map_err(|_|12)?;let mut req=14u32.to_le_bytes().to_vec();req.extend_from_slice(&(flags&3).to_le_bytes());req.extend_from_slice(path.as_bytes());
         rpc(&self.endpoint,&self.busy,req,alloc::vec![Entry::new(Object::Channel(b))])?;
-        Ok(Arc::new(OpenFile{endpoint,busy:WaitCell::new(false)}))
+        Ok(Arc::new(OpenFile{endpoint,busy:WaitCell::new(false),changes:self.changes.clone()}))
     }
     /// The one memory object of a file open as `file`. While it lives the server keeps it equal to the file, so mapping
     /// the file again needs no request.
@@ -197,6 +213,15 @@ impl Mount {
         for t in times{req.extend_from_slice(&t.unwrap_or(0).to_le_bytes());}req.extend_from_slice(path.as_bytes());self.rpc(req).map(|_|())
     }
     pub fn sync(&self) -> Result<(), Errno> { self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ()) }
+    /// Asks the server to finish and mark its disk clean, by `deadline` (TSC). It serves nothing afterwards.
+    pub fn unmount(&self, deadline: u64) -> Result<(), Errno> {
+        self.busy.wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true)).map_err(|_| ETIMEDOUT)?;
+        let _guard = Guard(&self.busy);
+        self.endpoint.write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new())).map_err(|_| 5)?;
+        let reply = self.endpoint.read_transaction(dross_abi::MSG_BYTES, 1, deadline).map_err(|_| 5)?;
+        let status = reply.bytes.get(..8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).ok_or(5)?;
+        if status < 0 { Err(-status) } else { Ok(()) }
+    }
     /// Blocks, free blocks, inodes, free inodes, block size.
     pub fn statfs(&self) -> Result<[u64; 5], Errno> {
         let reply = self.rpc(18u32.to_le_bytes().to_vec())?;

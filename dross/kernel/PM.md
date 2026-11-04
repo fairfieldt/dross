@@ -1,6 +1,6 @@
 # Private platform S3 boundary
 
-`SYSTEM_SUSPEND` (55) is a privileged development boundary. It requires a
+`SYSTEM_SUSPEND` (59) is a privileged development boundary. It requires a
 System resource with WRITE, a pointer to `dross_abi::pm::Request`, and the exact
 64-byte size; the three other syscall arguments must be zero. The caller must
 run on CPU 0. It does not quiesce applications or drivers, prepare AML, arm RTC,

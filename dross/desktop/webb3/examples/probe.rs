@@ -15,7 +15,7 @@ fn main() {
     std::io::stdin().read_to_string(&mut key).unwrap();
     let seconds = args.get(2).map_or(20, |s| s.parse().unwrap());
     let (tell, news) = mpsc::channel();
-    let mut net = Net::start(Client { address: args[1].clone(), key: key.trim().to_string() }, move |n| {
+    let mut net = Net::start(Client { connector: oscar_http::host::HostNetwork, address: args[1].clone(), key: key.trim().to_string() }, move |n| {
         let _ = tell.send(n);
     });
     let end = Instant::now() + Duration::from_secs(seconds);

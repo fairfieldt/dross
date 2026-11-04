@@ -306,21 +306,19 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         .try_reserve_exact(MAX_CONNECTIONS)
         .map_err(|_| Error::NoMemory)?;
     let mut factories = Vec::new();
-    factories
-        .try_reserve_exact(4)
-        .map_err(|_| Error::NoMemory)?;
-    for (name, rights) in [
-        ("native/connect", 1),
-        ("native/listen", 2),
-        ("native/network", 3),
-        ("native/datagram", 4),
+    for (name, under, rights) in [
+        ("native/connect", "native/connect/", 1),
+        ("native/listen", "native/listen/", 2),
+        ("native/network", "native/network/", 3),
+        ("native/datagram", "native/datagram/", 4),
     ] {
-        if let Some(endpoint) = seed.take(name) {
+        while let Some(endpoint) = seed.take(name).or_else(|| seed.take_under(under)) {
             let wait = crate::wait::Registration::new(
                 queue.as_handle().as_raw(),
                 endpoint.as_handle(),
                 dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
             )?;
+            factories.try_reserve(1).map_err(|_| Error::NoMemory)?;
             factories.push(Factory {
                 endpoint,
                 rights,

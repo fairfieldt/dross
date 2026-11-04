@@ -1,0 +1,193 @@
+//! Checks fsd's directory and file capabilities from a native program with nothing else: what a directory reaches, what
+//! it can't, and that files keep what is written. `%phase=write` makes changes; `%phase=verify`, on the next boot, checks
+//! they lasted. linux/rwfs/native-files-test.py sets up the disk: /docs is what this program is given.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{format, string::String, vec::Vec};
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    owned::OwnedHandle,
+    println,
+    protocol::filesystem::{Directory, FileError, open_flags::{CREATE, EXCLUSIVE, READ, TRUNCATE, WRITE}},
+    sys,
+};
+
+const LARGE: usize = 3 << 20;
+
+fn soon() -> Deadline {
+    Deadline::from_now(Duration::from_secs(60))
+}
+
+/// Bytes that show if any part of them moved.
+fn pattern(length: usize) -> Vec<u8> {
+    (0..length).map(|at| (at ^ (at >> 8) ^ (at >> 16)) as u8).collect()
+}
+
+struct Checks {
+    failed: u32,
+}
+impl Checks {
+    fn check(&mut self, name: &str, ok: bool, detail: impl core::fmt::Debug) {
+        if ok {
+            println!("ok   {name}");
+        } else {
+            self.failed += 1;
+            println!("FAIL {name}: {detail:?}");
+        }
+    }
+    fn refused(&mut self, name: &str, result: Result<impl core::fmt::Debug, FileError>, expected: FileError) {
+        match result {
+            Err(error) => self.check(name, error == expected, error),
+            Ok(value) => self.check(name, false, format!("allowed: {value:?}")),
+        }
+    }
+}
+
+fn read_all(directory: &mut Directory, path: &str) -> Result<Vec<u8>, FileError> {
+    directory.open(path, READ, soon())?.read_to_end(16 << 20, soon())
+}
+
+fn write_all(directory: &mut Directory, path: &str, bytes: &[u8]) -> Result<(), FileError> {
+    let mut file = directory.open(path, WRITE | CREATE | TRUNCATE, soon())?;
+    file.write_all(0, bytes, soon())?;
+    file.sync(soon())
+}
+
+fn names(directory: &mut Directory) -> Result<Vec<String>, FileError> {
+    let mut all = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let (entries, next) = directory.list(cursor, soon())?;
+        all.extend(entries.into_iter().map(|entry| entry.name));
+        if next == 0 {
+            return Ok(all);
+        }
+        cursor = next;
+    }
+}
+
+fn confinement(t: &mut Checks, docs: &mut Directory) {
+    use FileError::{Denied, Invalid};
+    // /docs/link -> /secret.txt, /docs/inside -> hello.txt, /docs/up -> /, /docs/sub/back -> ..
+    let got = read_all(docs, "hello.txt");
+    t.check("reads what it was given", got.as_deref() == Ok(b"hello\n".as_slice()), got);
+    for path in ["../secret.txt", "sub/../../secret.txt", "..", "./hello.txt", "sub//hello", "/secret.txt", "/docs/hello.txt", "hello.txt/", ""] {
+        t.refused(&format!("refuses {path:?}"), docs.open(path, READ, soon()).map(|_| ()), Invalid);
+    }
+    t.refused("refuses a link leading out", docs.open("link", READ, soon()).map(|_| ()), Denied);
+    t.refused("refuses a link even staying in", docs.open("inside", READ, soon()).map(|_| ()), Denied);
+    t.refused("refuses a path through a directory link", docs.open("up/secret.txt", READ, soon()).map(|_| ()), Denied);
+    t.refused("refuses a relative link upward", docs.open("sub/back/secret.txt", READ, soon()).map(|_| ()), Denied);
+    t.refused("refuses a directory through a link", docs.open_directory("up", true, soon()).map(|_| ()), Denied);
+    t.refused("refuses info through a link", docs.info("up/secret.txt", soon()), Denied);
+    t.refused("refuses writing through a link", docs.open("link", WRITE, soon()).map(|_| ()), Denied);
+    t.refused("refuses creating through a link", docs.open("up/made", WRITE | CREATE, soon()).map(|_| ()), Denied);
+    t.refused("refuses a directory through a link", docs.create_directory("up/made", soon()), Denied);
+    t.refused("refuses removing through a link", docs.remove("up/secret.txt", soon()), Denied);
+    t.refused("refuses renaming out", docs.rename("hello.txt", "../stolen", soon()), Invalid);
+    t.refused("refuses renaming in", docs.rename("../secret.txt", "got", soon()), Invalid);
+    t.refused("refuses renaming through a link", docs.rename("up/secret.txt", "got", soon()), Denied);
+    t.refused("refuses replacing a link", docs.rename("hello.txt", "link", soon()), Denied);
+    t.refused("refuses removing itself", docs.remove("", soon()), Invalid);
+}
+
+fn narrowing(t: &mut Checks, docs: &mut Directory) {
+    // A narrower capability is narrower still.
+    let mut below = docs.open_directory("sub", true, soon()).expect("sub");
+    let got = read_all(&mut below, "note.txt");
+    t.check("a directory below reads its own", got.as_deref() == Ok(b"note\n".as_slice()), got);
+    t.refused("a directory below can't reach up", below.open("../hello.txt", READ, soon()).map(|_| ()), FileError::Invalid);
+    t.refused("a directory below doesn't see above", below.open("hello.txt", READ, soon()).map(|_| ()), FileError::NotFound);
+    let mut read_only = docs.open_directory("sub", false, soon()).expect("read-only sub");
+    let got = read_all(&mut read_only, "note.txt");
+    t.check("read-only reads", got.as_deref() == Ok(b"note\n".as_slice()), got);
+    use FileError::Denied;
+    t.refused("read-only refuses opening to write", read_only.open("note.txt", WRITE, soon()).map(|_| ()), Denied);
+    t.refused("read-only refuses creating", read_only.open("new", WRITE | CREATE, soon()).map(|_| ()), Denied);
+    t.refused("read-only refuses a directory", read_only.create_directory("new", soon()), Denied);
+    t.refused("read-only refuses removing", read_only.remove("note.txt", soon()), Denied);
+    t.refused("read-only refuses renaming", read_only.rename("note.txt", "n", soon()), Denied);
+    let mut wider = read_only.open_directory("", true, soon()).expect("the same directory");
+    t.refused("writing can't be asked back", wider.open("new", WRITE | CREATE, soon()).map(|_| ()), Denied);
+    let mut file = docs.open("hello.txt", READ, soon()).expect("hello");
+    t.refused("a file opened to read refuses writing", file.write(0, b"x", soon()), Denied);
+    t.refused("a file opened to read refuses truncating", file.truncate(0, soon()), Denied);
+}
+
+fn writing(t: &mut Checks, docs: &mut Directory) {
+    let large = pattern(LARGE);
+    let wrote = write_all(docs, "large.bin", &large);
+    t.check("writes a large file", wrote.is_ok(), wrote);
+    let got = read_all(docs, "large.bin");
+    t.check("reads it back the same", got.as_deref() == Ok(large.as_slice()), got.map(|bytes| bytes.len()));
+    let info = docs.info("large.bin", soon());
+    t.check("knows its size", info.is_ok_and(|info| info.size == LARGE as u64 && !info.is_directory()), info);
+    t.refused("won't create over a file", docs.open("large.bin", WRITE | CREATE | EXCLUSIVE, soon()).map(|_| ()), FileError::Exists);
+    t.refused("won't open a missing file", docs.open("missing", READ, soon()).map(|_| ()), FileError::NotFound);
+    t.refused("won't create under a missing directory", docs.open("no/file", WRITE | CREATE, soon()).map(|_| ()), FileError::NotFound);
+    t.refused("won't treat a file as a directory", docs.open("hello.txt/x", READ, soon()).map(|_| ()), FileError::NotDirectory);
+    t.refused("won't open a directory as a file", docs.open("sub", READ, soon()).map(|_| ()), FileError::IsDirectory);
+    let made = docs.create_directory("made", soon());
+    t.check("makes a directory", made.is_ok(), made);
+    t.refused("won't make it twice", docs.create_directory("made", soon()), FileError::Exists);
+    let wrote = write_all(docs, "made/first.txt", b"first version\n");
+    t.check("writes inside it", wrote.is_ok(), wrote);
+    t.refused("won't remove a full directory", docs.remove("made", soon()), FileError::NotEmpty);
+    let moved = docs.rename("made/first.txt", "made/second.txt", soon());
+    t.check("renames", moved.is_ok(), moved);
+    let got = read_all(docs, "made/second.txt");
+    t.check("finds it renamed", got.as_deref() == Ok(b"first version\n".as_slice()), got);
+    let wrote = write_all(docs, "swap.txt", b"replacement\n");
+    let replaced = wrote.and_then(|_| docs.rename("swap.txt", "made/second.txt", soon()));
+    t.check("replaces by renaming", replaced.is_ok(), replaced);
+    let got = read_all(docs, "made/second.txt");
+    t.check("finds what replaced it", got.as_deref() == Ok(b"replacement\n".as_slice()), got);
+    let mut file = docs.open("made/second.txt", READ | WRITE, soon()).expect("second");
+    let cut = file.truncate(4, soon());
+    let got = file.read_to_end(100, soon());
+    t.check("truncates", cut.is_ok() && got.as_deref() == Ok(b"repl".as_slice()), got);
+    drop(file);
+    // Many open and close, more than the service holds open at once if it leaked them.
+    let mut opened = true;
+    for _ in 0..2000 {
+        opened &= docs.open("hello.txt", READ, soon()).is_ok();
+    }
+    t.check("closing a file releases it", opened, "");
+    let wrote = write_all(docs, "gone.txt", b"gone");
+    let removed = wrote.and_then(|_| docs.remove("gone.txt", soon()));
+    t.check("removes", removed.is_ok() && docs.info("gone.txt", soon()) == Err(FileError::NotFound), removed);
+    let listed = names(docs).unwrap_or_default();
+    let has = |name: &str| listed.iter().any(|n| n == name);
+    t.check("lists", has("hello.txt") && has("sub") && has("made") && !has("gone.txt") && !has("."), listed.clone());
+    let synced = docs.sync(soon());
+    t.check("syncs", synced.is_ok(), synced);
+}
+
+fn verify(t: &mut Checks, docs: &mut Directory) {
+    let got = read_all(docs, "large.bin");
+    t.check("the large file lasted", got.as_deref() == Ok(pattern(LARGE).as_slice()), got.map(|bytes| bytes.len()));
+    let got = read_all(docs, "made/second.txt");
+    t.check("the truncated file lasted", got.as_deref() == Ok(b"repl".as_slice()), got);
+    t.check("the removed file stayed removed", docs.info("gone.txt", soon()) == Err(FileError::NotFound), "");
+}
+
+dross_rt::main!(main);
+fn main(bootstrap: Handle) -> i32 {
+    let b = Bootstrap::read(bootstrap).expect("bootstrap");
+    let _ = sys::close(bootstrap);
+    let files = b.handle("files").expect("files capability");
+    // SAFETY: the bootstrap gave this one handle to this program.
+    let mut docs = Directory::new(unsafe { OwnedHandle::from_raw(files) }).expect("directory");
+    let mut t = Checks { failed: 0 };
+    confinement(&mut t, &mut docs);
+    narrowing(&mut t, &mut docs);
+    match b.value("phase") {
+        Some("verify") => verify(&mut t, &mut docs),
+        _ => writing(&mut t, &mut docs),
+    }
+    println!("filetest: {} failed", t.failed);
+    i32::from(t.failed != 0)
+}

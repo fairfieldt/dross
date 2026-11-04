@@ -105,6 +105,8 @@ const EXCEPTIONS: [&str; 32] = [
 extern "C" fn isr_dispatch(f: &mut Frame) {
     let from_user = f.cs & 3 != 0;
     match f.vector as u8 {
+        #[cfg(feature = "unix")]
+        14 if from_user && sched::current_process().aspace.fault(x86_64::registers::control::Cr2::read_raw(), f.error) => {}
         v @ 0..32 if from_user => user_fault(f, EXCEPTIONS[v as usize]),
         v @ 0..32 => fatal(f, EXCEPTIONS[v as usize]),
         TIMER => {
@@ -163,6 +165,17 @@ fn user_fault(f: &Frame, name: &str) {
         "{}: {} (vector {}, error {:#x}) at {:#x}, cr2 {:#x}, rsp {:#x}: process killed",
         p.name, name, f.vector, f.error, f.rip, cr2, f.rsp
     );
+    // As a signal to its parent: a file's page that couldn't be read is SIGBUS, as on Linux.
+    #[cfg(feature = "unix")]
+    if p.linux.is_some() {
+        let signal = match f.vector {
+            0 | 16 | 19 => 8,
+            6 => 4,
+            14 if p.aspace.lookup(cr2).is_some_and(|(mem, _)| mem.is_paged()) => 7,
+            _ => 11,
+        };
+        crate::linux::unix::state(&p).term_signal.store(signal, core::sync::atomic::Ordering::Relaxed);
+    }
     p.kill(-(f.vector as i64) - 1000);
 }
 

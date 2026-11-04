@@ -32,9 +32,6 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
     if let Some(fd) = path.strip_prefix("/proc/self/fd/").and_then(|s| s.parse::<i32>().ok()) {
         return linux(p).files.get(fd).map_err(|_| ENOENT);
     }
-    if matches!(path.as_str(), "/proc/mounts" | "/proc/self/mounts") {
-        return Ok(File::new(Kind::Node(vfs::text_file(vfs::mounts_text())), flags & !0x80000));
-    }
     if matches!(
         path.as_str(),
         "/dev/null" | "/dev/zero" | "/dev/random" | "/dev/urandom" | "/dev/kmsg" | "/dev/console"
@@ -187,8 +184,13 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
         ),
         (String::from(".."), vfs::lookup_as(p, "/", true)?.1)
     ];
-    vfs::ensure_listed(p, &alloc::format!("/{path}"))?;
-    entries.extend(vfs::entries(&alloc::format!("/{path}")));
+    match super::procfs::entries(&alloc::format!("/{path}")) {
+        Some(found) => entries.extend(found),
+        None => {
+            vfs::ensure_listed(p, &alloc::format!("/{path}"))?;
+            entries.extend(vfs::entries(&alloc::format!("/{path}")));
+        }
+    }
     let mut offset = file.pos.lock();
     let mut bytes = Vec::new();
     while let Some((name, node)) = entries.get(*offset as usize) {

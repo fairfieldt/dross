@@ -3,6 +3,7 @@
 //! wrote that this client doesn't know shows as an event with its text behind a chevron, so a newer
 //! server never shows markup here. Cards the web client draws for its own tools aren't here yet;
 //! those calls show as ordinary tool rows.
+use alloc::{string::{String, ToString}, vec::Vec};
 use crate::api::{Item, ItemBody, Part, ToolCall, UserMessage};
 use crate::markdown::{self, CODE_BACKGROUND};
 use crate::tags::{self, Segment, Source, Tag};
@@ -13,8 +14,8 @@ use oscar_text::{Span, clean};
 use oscar_ui::Msg;
 use oscar_ui::widgets::{Block, BlockRow, Picture, Section};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 
 /// The pictures asked for, by blob: `None` while one is on its way, or if it can't be shown.
 pub type Pictures = BTreeMap<String, Option<Arc<Picture>>>;

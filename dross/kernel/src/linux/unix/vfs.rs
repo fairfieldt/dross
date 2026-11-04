@@ -41,6 +41,8 @@ pub struct Remote {
     links: AtomicU64,
     /// A directory whose entries are in the tree.
     listed: core::sync::atomic::AtomicBool,
+    /// The mount's count of changes when this was last asked about.
+    asked: AtomicU64,
     /// Active users retain backing; the node alone must not pin the file in RAM.
     content: Mutex<Weak<crate::memory::Memory>>,
 }
@@ -85,6 +87,10 @@ impl ContentCache {
 }
 static CONTENT_CACHE: Mutex<ContentCache> = Mutex::new(ContentCache::new(CONTENT_CACHE_BYTES));
 
+/// What the content cache holds, which a need for memory can have back.
+pub fn content_cache_bytes() -> u64 {
+    CONTENT_CACHE.lock().bytes
+}
 /// Drops cache ownership; open descriptions and mappings remain valid.
 pub fn reclaim_content_cache() -> u64 {
     let (entries, bytes) = {
@@ -120,7 +126,7 @@ pub fn audit_content_cache() {
 }
 impl Node {
     pub fn open_view(&self)->Arc<Self>{
-        let remote=self.remote.as_ref().map(|r|Remote{mount:r.mount.clone(),path:Mutex::new(r.path.lock().clone()),size:AtomicU64::new(r.size.load(Ordering::Acquire)),inode:AtomicU64::new(r.inode.load(Ordering::Acquire)),links:AtomicU64::new(r.links.load(Ordering::Acquire)),listed:false.into(),content:Mutex::new(Weak::new())});
+        let remote=self.remote.as_ref().map(|r|Remote{mount:r.mount.clone(),path:Mutex::new(r.path.lock().clone()),size:AtomicU64::new(r.size.load(Ordering::Acquire)),inode:AtomicU64::new(r.inode.load(Ordering::Acquire)),links:AtomicU64::new(r.links.load(Ordering::Acquire)),listed:false.into(),content:Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX)});
         // Writable regular files keep no bytes in Node.data; this detached view
         // prevents an old open target's metadata from changing its replacement.
         Arc::new(Self{attr:Mutex::new(*self.attr.lock()),data:Mutex::new(Cow::Owned(Vec::new())),ino:self.ino,links:AtomicU64::new(self.links()),remote})
@@ -135,7 +141,15 @@ impl Node {
         if let Some(r)=&self.remote{r.inode.store(info.inode,Ordering::Release);r.size.store(info.size,Ordering::Release);r.links.store(info.links as u64,Ordering::Release);}
         *self.attr.lock()=Attr{mode:info.mode,uid:info.uid,gid:info.gid,atime:info.atime,mtime:info.mtime,ctime:info.ctime};
     }
-    pub fn refresh(&self)->Result<(),Errno>{if let Some(r)=&self.remote{let path=r.path.lock().clone();let info=r.mount.info(&path)?;self.apply_info(info);}Ok(())}
+    pub fn refresh(&self)->Result<(),Errno>{
+        let Some(r)=&self.remote else{return Ok(())};
+        // Read before asking: a change finishing during the question is asked about again next time.
+        let changes=r.mount.changes();
+        if r.asked.load(Ordering::Acquire)==changes{return Ok(())}
+        let path=r.path.lock().clone();let info=r.mount.info(&path)?;self.apply_info(info);
+        r.asked.store(changes,Ordering::Release);
+        Ok(())
+    }
     pub fn open_file(&self,flags:u32)->Result<Option<Arc<super::mount::OpenFile>>,Errno>{
         let Some(r)=&self.remote else{return Ok(None)};
         if !r.mount.writable()?{return Ok(None)}
@@ -336,8 +350,9 @@ pub fn audit_boot_files() {
     assert_eq!(BYTES.load(Ordering::Relaxed), before);
     crate::println!("vfs: archive backing and writable quota tests passed");
 }
-/// What the kernel itself provides, whatever is on a root disk with the same names.
-const KERNEL_DIRS: [&str; 5] = ["/dev", "/proc", "/sys", "/tmp", "/run"];
+/// What the kernel itself provides, whatever is on a root disk with the same names. /tmp isn't among them: with a disk
+/// there is no reason to hold it in memory, with a limit per file and no shared mappings, so it is a directory on the disk.
+const KERNEL_DIRS: [&str; 4] = ["/dev", "/proc", "/sys", "/run"];
 /// Every mount, for /proc/mounts.
 static MOUNTS: Mutex<Vec<(String, Arc<super::mount::Mount>)>> = Mutex::new(Vec::new());
 /// Makes the filesystem `mount` serves the root. The tree from a boot archive goes; what the kernel provides stays.
@@ -346,10 +361,21 @@ fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
     for dir in KERNEL_DIRS {
         import_dir(dir);
     }
+    // A disk that can't be written has no use for /tmp: that stays in memory.
+    let tmp_on_disk = mount.writable()?;
+    if tmp_on_disk {
+        match mount.create("/tmp", DIR | 0o1777, 0, 0, &[]) {
+            Ok(()) | Err(EEXIST) => mount.setattr("/tmp", DIR | 0o1777, 0, 0)?,
+            Err(e) => return Err(e),
+        }
+        clear_directory(&mount, "/tmp");
+    } else {
+        import_dir("/tmp");
+    }
     let now = clock_ns(0);
-    let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()) };
+    let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX) };
     let mut tree = TREE.lock();
-    let keep = |path: &str, node: &Node| node.remote.is_some() || KERNEL_DIRS.iter().any(|d| path == *d || path.strip_prefix(*d).is_some_and(|rest| rest.starts_with('/')));
+    let keep = |path: &str, node: &Node| node.remote.is_some() || KERNEL_DIRS.iter().chain(if tmp_on_disk { None } else { Some(&"/tmp") }).any(|d| path == *d || path.strip_prefix(*d).is_some_and(|rest| rest.starts_with('/')));
     let archive: Vec<String> = tree.nodes.iter().filter(|(path, node)| !keep(path, node)).map(|(path, _)| path.clone()).collect();
     let mut gone = Vec::new();
     for path in archive { gone.extend(tree.nodes.remove(&path)); }
@@ -359,6 +385,22 @@ fn mount_root(mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
     drop(gone);
     Ok(())
 }
+/// Empties a directory, as /tmp is at each boot. What can't go stays: it is only a directory of leftovers.
+fn clear_directory(mount: &super::mount::Mount, top: &str) {
+    let mut pending = alloc::vec![(String::from(top), false)];
+    while let Some((path, listed)) = pending.pop() {
+        if listed {
+            if path != top { let _ = mount.remove(&path, true); }
+            continue;
+        }
+        pending.push((path.clone(), true));
+        let Ok(entries) = mount.list(&path) else { continue };
+        for entry in entries {
+            let child = alloc::format!("{path}/{}", entry.name);
+            if entry.mode & 0o170000 == DIR { pending.push((child, false)); } else { let _ = mount.remove(&child, false); }
+        }
+    }
+}
 fn import_dir(path: &str) {
     let mut tree = TREE.lock();
     if !tree.nodes.contains_key(path) {
@@ -367,9 +409,25 @@ fn import_dir(path: &str) {
 }
 /// A file with these contents and no name, such as /proc/mounts.
 pub fn text_file(text: String) -> Arc<Node> {
+    special(REG | 0o444, text.into_bytes(), 0, 0)
+}
+/// A node that isn't in the tree, made as it is looked up.
+pub fn special(mode: u32, data: Vec<u8>, uid: u32, gid: u32) -> Arc<Node> {
     let mut tree = TREE.lock();
     let now = clock_ns(0);
-    new_node(&mut tree, Attr { mode: REG | 0o444, uid: 0, gid: 0, atime: now, mtime: now, ctime: now }, text.into_bytes(), None)
+    new_node(&mut tree, Attr { mode, uid, gid, atime: now, mtime: now, ctime: now }, data, None)
+}
+/// The machine is about to reset: every disk finishes and is marked clean, so nothing needs replaying at the next boot.
+/// Mounts under others go first. A disk that doesn't answer in time stays as it is, which is what a power cut leaves.
+pub fn unmount_all() {
+    let mounts: Vec<_> = core::mem::take(&mut *MOUNTS.lock());
+    let deadline = time::tsc_at_ns(time::now_ns().saturating_add(20_000_000_000));
+    for (path, mount) in mounts.into_iter().rev() {
+        match mount.unmount(deadline) {
+            Ok(()) => crate::println!("vfs: {path} unmounted"),
+            Err(e) => crate::println!("vfs: {path}: not unmounted: {e}"),
+        }
+    }
 }
 /// /proc/mounts.
 pub fn mounts_text() -> String {
@@ -378,7 +436,9 @@ pub fn mounts_text() -> String {
         let options = if mount.writable().unwrap_or(false) { "rw" } else { "ro" };
         out.push_str(&alloc::format!("fsd{} {path} ext4 {options} 0 0\n", mount.device));
     }
+    let tmp_on_disk = MOUNTS.lock().iter().any(|(path, mount)| path == "/" && mount.writable().unwrap_or(false));
     for (dir, kind) in [("/dev", "devtmpfs"), ("/proc", "proc"), ("/sys", "sysfs"), ("/tmp", "tmpfs"), ("/run", "tmpfs")] {
+        if tmp_on_disk && dir == "/tmp" { continue; }
         out.push_str(&alloc::format!("{kind} {dir} {kind} rw 0 0\n"));
     }
     out
@@ -416,7 +476,7 @@ pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {
         return Err(EBUSY);
     }
     let now = clock_ns(0);
-    let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()) };
+    let remote = Remote { mount, path: Mutex::new(String::from("/")), size: AtomicU64::new(0), inode: AtomicU64::new(2), links: AtomicU64::new(2), listed: false.into(), content: Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX) };
     let node = new_node(&mut tree, Attr { mode: DIR | 0o755, uid: 0, gid: 0, atime: now, mtime: now, ctime: now }, Vec::new(), Some(remote));
     tree.nodes.insert(path, node);
     Ok(())
@@ -436,7 +496,7 @@ fn list(dir: &Arc<Node>, at: &str) -> Result<(), Errno> {
         }
         let base = r.path.lock();
         let remote_path = if *base == "/" { alloc::format!("/{}", e.name) } else { alloc::format!("{}/{}", *base, e.name) };
-        let remote = Remote { mount: r.mount.clone(), path: Mutex::new(remote_path), size: AtomicU64::new(e.size), inode: AtomicU64::new(e.inode), links: AtomicU64::new(1), listed: false.into(), content: Mutex::new(Weak::new()) };
+        let remote = Remote { mount: r.mount.clone(), path: Mutex::new(remote_path), size: AtomicU64::new(e.size), inode: AtomicU64::new(e.inode), links: AtomicU64::new(1), listed: false.into(), content: Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX) };
         let attr = Attr { mode: e.mode, uid: e.uid, gid: e.gid, atime: e.mtime, mtime: e.mtime, ctime: e.mtime };
         let node = new_node(&mut tree, attr, e.target, Some(remote));
         tree.nodes.insert(path, node);
@@ -546,6 +606,17 @@ pub fn lookup(path: &str, follow: bool) -> Result<(String, Arc<Node>), Errno> {
     lookup_listing(None, path, follow)
 }
 pub fn lookup_as(p: &Process, path: &str, follow: bool) -> Result<(String, Arc<Node>), Errno> {
+    if path.starts_with("/proc") {
+        // /proc/self as the last part of a path is a link; otherwise only what's here is here.
+        if let Some(found) = super::procfs::lookup(p, path) {
+            if follow && found.1.attr.lock().mode & 0o170000 == LINK {
+                let target = String::from_utf8_lossy(&found.1.data.lock()).into_owned();
+                return lookup_as(p, &if target.starts_with('/') { target } else { alloc::format!("/proc/{target}") }, true);
+            }
+            return Ok(found);
+        }
+        if normalize(path).starts_with("/proc/") { return Err(ENOENT); }
+    }
     let found=lookup_listing(Some(p),path,follow)?;found.1.refresh()?;Ok(found)
 }
 /// Why a lookup stopped: an error, or a mounted directory whose entries aren't in the tree yet.
@@ -675,6 +746,7 @@ fn writable_parent(p: &Process, path: &str) -> Result<(), Errno> {
     check(p, &node, 3)
 }
 pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<Node>, Errno> {
+    if normalize(path).starts_with("/proc/") { return Err(ENOENT); }
     let path = destination(p, path)?;
     writable_parent(p, &path)?;
     let (uid, gid) = {
@@ -690,7 +762,7 @@ pub fn create(p: &Process, path: &str, mode: u32, data: Vec<u8>) -> Result<Arc<N
         let remote_path = alloc::format!("{}/{}", r.path.lock().trim_end_matches('/'), name);
         r.mount.create(&remote_path, mode, uid, gid, &data)?;
         let now = clock_ns(0);
-        let remote = Remote { mount: r.mount.clone(), path: Mutex::new(remote_path), size: AtomicU64::new(data.len() as u64), inode: AtomicU64::new(0), links: AtomicU64::new(1), listed: false.into(), content: Mutex::new(Weak::new()) };
+        let remote = Remote { mount: r.mount.clone(), path: Mutex::new(remote_path), size: AtomicU64::new(data.len() as u64), inode: AtomicU64::new(0), links: AtomicU64::new(1), listed: false.into(), content: Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX) };
         let mut tree = TREE.lock();
         let node = new_node(&mut tree, Attr { mode, uid, gid, atime: now, mtime: now, ctime: now }, data, Some(remote));
         tree.nodes.insert(path, node.clone());
@@ -886,7 +958,7 @@ pub fn link(p:&Process,old:&str,new:&str,follow:bool)->R{
     match(&source.remote,&parent_node.remote){
         (Some(src),Some(dst))if Arc::ptr_eq(&src.mount,&dst.mount)=>{
             let old=src.path.lock().clone();let next=alloc::format!("{}/{}",dst.path.lock().trim_end_matches('/'),new.rsplit('/').next().ok_or(EINVAL)?);src.mount.link(&old,&next)?;
-            let remote=Remote{mount:src.mount.clone(),path:Mutex::new(next),size:AtomicU64::new(source.len()),inode:AtomicU64::new(source.inode()),links:AtomicU64::new(source.links()+1),listed:false.into(),content:Mutex::new(Weak::new())};
+            let remote=Remote{mount:src.mount.clone(),path:Mutex::new(next),size:AtomicU64::new(source.len()),inode:AtomicU64::new(source.inode()),links:AtomicU64::new(source.links()+1),listed:false.into(),content:Mutex::new(Weak::new()), asked: AtomicU64::new(u64::MAX)};
             let attr=*source.attr.lock();let mut tree=TREE.lock();let node=new_node(&mut tree,attr,source.data.lock().to_vec(),Some(remote));tree.nodes.insert(new,node);drop(tree);source.refresh()?;
         }
         (None,None)=>{source.links.fetch_add(1,Ordering::AcqRel);TREE.lock().nodes.insert(new,source);}

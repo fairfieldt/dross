@@ -52,6 +52,11 @@ impl Drop for UserStack {
     }
 }
 
+impl Thread {
+    /// On a CPU or waiting for one.
+    pub fn runnable(&self) -> bool { matches!(self.state(), State::Running | State::Runnable | State::Woken) }
+}
+
 pub struct Thread {
     /// A number for Linux programs (`gettid`).
     pub tid: u32,
@@ -148,6 +153,9 @@ pub struct Cpu {
     resched_at: AtomicU64,
     /// The last system call entered on this CPU (for that report).
     pub last_syscall: AtomicU64,
+    /// Time threads have run here, and when that was last counted (TSC).
+    busy: AtomicU64,
+    counted: AtomicU64,
     /// Set by another CPU asking this one to flush its TLB.
     pub flush_pending: AtomicBool,
 }
@@ -168,6 +176,8 @@ impl Cpu {
             need_resched: AtomicBool::new(false),
             resched_at: AtomicU64::new(0),
             last_syscall: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
+            counted: AtomicU64::new(0),
             flush_pending: AtomicBool::new(false),
         }
     }
@@ -512,12 +522,23 @@ pub fn timer_interrupt() {
 }
 
 /// Picks the next thread on this CPU and switches to it.
+/// How long threads have run on a CPU (TSC).
+pub fn busy_tsc(index: usize) -> u64 {
+    cpu::get(index).map_or(0, |pc| pc.sched.busy.load(Ordering::Relaxed))
+}
+
 pub fn schedule() {
     let pc: &'static PerCpu = cpu::this();
     pc.sched.resched_at.store(0, Ordering::Relaxed);
     let mut rq = pc.sched.rq.lock();
     let cur = rq.current.clone().expect("no current thread");
     let is_idle = cur.process.is_none();
+    let now = cpu::rdtsc();
+    let ran = now.saturating_sub(pc.sched.counted.swap(now, Ordering::Relaxed));
+    if let Some(p) = &cur.process {
+        p.add_cpu_tsc(ran);
+        pc.sched.busy.fetch_add(ran, Ordering::Relaxed);
+    }
     match cur.state() {
         State::Running if !is_idle => {
             cur.set(State::Runnable);

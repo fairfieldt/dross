@@ -1,3 +1,4 @@
+use oscar_http::host::HostNetwork;
 use oscar_webb3::http::{Client, Error};
 use serde_json::json;
 use std::{
@@ -9,7 +10,7 @@ use std::{
 };
 
 /// A server that gives each connection one canned response, then holds it open or closes it.
-fn serve(responses: Vec<&'static [u8]>) -> (Client, thread::JoinHandle<Vec<String>>) {
+fn serve(responses: Vec<&'static [u8]>) -> (Client<HostNetwork>, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let handle = thread::spawn(move || {
@@ -23,7 +24,7 @@ fn serve(responses: Vec<&'static [u8]>) -> (Client, thread::JoinHandle<Vec<Strin
         }
         requests
     });
-    (Client { address, key: "secret".into() }, handle)
+    (Client { connector: HostNetwork, address, key: "secret".into() }, handle)
 }
 
 #[test]
@@ -79,7 +80,7 @@ fn events_are_read_across_chunks_and_oversized_ones_dropped() {
 fn stop_ends_a_stream_at_its_next_line() {
     // The stream's keep-alives let it see `stop`.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = Client { address: listener.local_addr().unwrap().to_string(), key: "k".into() };
+    let client = Client { connector: HostNetwork, address: listener.local_addr().unwrap().to_string(), key: "k".into() };
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         let _ = socket.read(&mut [0; 4096]).unwrap();
@@ -159,7 +160,7 @@ fn net_fetches_pictures_on_their_own_thread_and_a_refusal_is_only_a_name() {
         }
     });
     let (tell, news) = mpsc::channel();
-    let mut net = Net::start(Client { address, key: "k".into() }, move |n| {
+    let mut net = Net::start(Client { connector: HostNetwork, address, key: "k".into() }, move |n| {
         let _ = tell.send(n);
     });
     let refused = "bb00000000000000000000000000000000000000000000000000000000000000";

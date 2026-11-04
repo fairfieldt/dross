@@ -1,19 +1,18 @@
 //! The client's threads. One carries out requests in order; each event stream has its own, one for
 //! the lists and one for the open task. News goes back through a callback, which wakes the window.
+use alloc::{string::{String, ToString}, vec::Vec};
 use crate::api::{InboxItem, Item, Machine, Page, Permission, Session, rows};
 use crate::http::{Client, Error};
+use crate::platform::{Receiver, Sender, channel, sleep, spawn};
 use crate::image;
 use oscar_ui::widgets::Picture;
 use serde_json::{Value, json};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
+use alloc::sync::Arc;
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+use oscar_http::Connector;
 
 /// How many transcript entries to read at a time. Tool output can be 64 KiB each.
 pub const PAGE: usize = 60;
@@ -79,10 +78,13 @@ impl Drop for Stream {
     }
 }
 
-fn follow(client: Client, path: String, tell: Arc<dyn Fn(News) + Send + Sync>, event: impl Fn(&str, &str) -> Option<News> + Send + 'static) -> Stream {
+fn follow<C>(client: Client<C>, path: String, tell: Arc<dyn Fn(News) + Send + Sync>, event: impl Fn(&str, &str) -> Option<News> + Send + 'static) -> Stream
+where
+    C: Connector + Clone + Send + 'static,
+{
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
-    thread::spawn(move || {
+    spawn(move || {
         let mut wait = RETRY_MIN;
         while !stopped.load(Ordering::Relaxed) {
             let result = client.events(&path, &stopped, |name, data| {
@@ -99,7 +101,7 @@ fn follow(client: Client, path: String, tell: Arc<dyn Fn(News) + Send + Sync>, e
                 Err(e) if !stopped.load(Ordering::Relaxed) => tell(News::Offline(e.to_string())),
                 _ => {}
             }
-            thread::sleep(wait);
+            sleep(wait);
             wait = (wait * 2).min(RETRY_MAX);
         }
     });
@@ -140,20 +142,20 @@ fn encoded(text: &str) -> String {
     out
 }
 
-fn get(client: &Client, path: &str) -> Result<Value, Error> {
+fn get<C: Connector + Clone>(client: &Client<C>, path: &str) -> Result<Value, Error> {
     let mut tries = 0;
     loop {
         match client.json("GET", path, None) {
             Err(Error::Status(502..=504, _)) if tries < 2 => {
                 tries += 1;
-                thread::sleep(RETRY_MIN);
+                sleep(RETRY_MIN);
             }
             result => return result,
         }
     }
 }
 
-fn lists(client: &Client) -> Result<News, Error> {
+fn lists<C: Connector + Clone>(client: &Client<C>) -> Result<News, Error> {
     let sessions = get(client, "/api/sessions?archived=false&kind=tasks&limit=200")?;
     let inbox = get(client, "/api/inbox")?;
     let permissions = get(client, "/api/permissions")?;
@@ -170,7 +172,7 @@ fn items_path(session: &str, query: &str) -> String {
     format!("/api/sessions/{}/items?{query}&kinds={KINDS}", encoded(session))
 }
 
-fn carry_out(client: &Client, request: Request, tell: &(dyn Fn(News) + Send + Sync)) -> Result<(), Error> {
+fn carry_out<C: Connector + Clone>(client: &Client<C>, request: Request, tell: &(dyn Fn(News) + Send + Sync)) -> Result<(), Error> {
     match request {
         Request::Watch(_) | Request::Image(_) | Request::ForgetImages => {}
         Request::Refresh => tell(lists(client)?),
@@ -244,14 +246,14 @@ fn carry_out(client: &Client, request: Request, tell: &(dyn Fn(News) + Send + Sy
 }
 
 /// A new task exists once its machine has taken the command.
-fn start_result(client: &Client, command: &Value) -> Result<String, Error> {
+fn start_result<C: Connector + Clone>(client: &Client<C>, command: &Value) -> Result<String, Error> {
     let id = |value: &Value| value.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
     if let Some(session) = id(command) {
         return Ok(session);
     }
     let name = command.get("id").and_then(Value::as_str).ok_or(Error::Protocol("no command id"))?;
     for _ in 0..60 {
-        thread::sleep(Duration::from_millis(500));
+        sleep(Duration::from_millis(500));
         let state = get(client, &format!("/api/commands/{}", encoded(name)))?;
         if let Some(session) = id(&state) {
             return Ok(session);
@@ -266,7 +268,7 @@ fn start_result(client: &Client, command: &Value) -> Result<String, Error> {
 
 /// One picture at a time on a thread of its own, so a slow one holds up nothing and only one is ever
 /// being decoded. The newest asked for goes first.
-fn image_worker(client: Client, requests: mpsc::Receiver<Request>, tell: Arc<dyn Fn(News) + Send + Sync>) {
+fn image_worker<C: Connector + Clone>(client: Client<C>, requests: Receiver<Request>, tell: Arc<dyn Fn(News) + Send + Sync>) {
     let mut waiting: Vec<String> = Vec::new();
     loop {
         if waiting.is_empty() {
@@ -295,21 +297,21 @@ pub fn image_path(blob: &str) -> String {
 }
 
 /// The running threads.
-pub struct Net {
-    work: mpsc::Sender<Request>,
-    images: mpsc::Sender<Request>,
-    client: Client,
+pub struct Net<C> {
+    work: Sender<Request>,
+    images: Sender<Request>,
+    client: Client<C>,
     tell: Arc<dyn Fn(News) + Send + Sync>,
     _list: Stream,
     task: Option<Stream>,
 }
-impl Net {
-    pub fn start(client: Client, tell: impl Fn(News) + Send + Sync + 'static) -> Self {
+impl<C: Connector + Clone + Send + 'static> Net<C> {
+    pub fn start(client: Client<C>, tell: impl Fn(News) + Send + Sync + 'static) -> Self {
         let tell: Arc<dyn Fn(News) + Send + Sync> = Arc::new(tell);
-        let (work, requests) = mpsc::channel::<Request>();
+        let (work, requests) = channel::<Request>();
         let (worker, told) = (client.clone(), tell.clone());
-        thread::spawn(move || {
-            for request in requests {
+        spawn(move || {
+            while let Ok(request) = requests.recv() {
                 match carry_out(&worker, request, &*told) {
                     Err(e) if e.unauthorized() => told(News::SignedOut),
                     Err(Error::Status(code, words)) => told(News::Failed(format!("{code} {words}"))),
@@ -318,9 +320,9 @@ impl Net {
                 }
             }
         });
-        let (images, wanted) = mpsc::channel::<Request>();
+        let (images, wanted) = channel::<Request>();
         let (loader, shown) = (client.clone(), tell.clone());
-        thread::spawn(move || image_worker(loader, wanted, shown));
+        spawn(move || image_worker(loader, wanted, shown));
         let list = follow(client.clone(), String::from("/api/events?list=1"), tell.clone(), list_event);
         Self { work, images, client, tell, _list: list, task: None }
     }

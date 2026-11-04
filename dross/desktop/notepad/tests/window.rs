@@ -96,7 +96,7 @@ fn saving_a_new_document_asks_for_a_path() {
     assert!(visible(&mut ui, Role::TextField, "File path"));
     assert_eq!(
         ui.find(Role::TextField, "File path").unwrap().value,
-        "/tmp/"
+        ""
     );
     typed(&mut ui, "note.txt");
     ui.input(Input::Key {
@@ -106,20 +106,20 @@ fn saving_a_new_document_asks_for_a_path() {
     settle(&mut ui, &mut app);
     assert_eq!(
         app.take_requests(),
-        [Request::Save("/tmp/note.txt".into(), "words".into())]
+        [Request::Save("note.txt".into(), "words".into())]
     );
-    app.saved(&mut ui, "/tmp/note.txt", "words");
+    app.saved(&mut ui, "note.txt", "words");
     settle(&mut ui, &mut app);
     assert!(!app.is_changed());
     assert_eq!(title(&ui, &app), "note.txt - Notepad");
-    assert!(ui.find(Role::Label, "Saved /tmp/note.txt").is_some());
+    assert!(ui.find(Role::Label, "Saved note.txt").is_some());
     // Saving again goes straight to the same file.
     typed(&mut ui, "!");
     ctrl(&mut ui, 's');
     settle(&mut ui, &mut app);
     assert_eq!(
         app.take_requests(),
-        [Request::Save("/tmp/note.txt".into(), "words!".into())]
+        [Request::Save("note.txt".into(), "words!".into())]
     );
 }
 
@@ -132,11 +132,11 @@ fn opening_replaces_the_document() {
     let ok = ui.find(Role::Button, "OK").unwrap().id;
     ui.invoke(ok, oscar_ui::Action::Activate);
     settle(&mut ui, &mut app);
-    assert_eq!(app.take_requests(), [Request::Open("/tmp/a.txt".into())]);
-    app.opened(&mut ui, "/tmp/a.txt", "contents\nhere");
+    assert_eq!(app.take_requests(), [Request::Open("a.txt".into())]);
+    app.opened(&mut ui, "a.txt", "contents\nhere");
     settle(&mut ui, &mut app);
     assert_eq!(document(&mut ui), "contents\nhere");
-    assert_eq!(app.path(), Some("/tmp/a.txt"));
+    assert_eq!(app.path(), Some("a.txt"));
     assert!(!app.is_changed());
     // Typing goes to the document.
     typed(&mut ui, "x");

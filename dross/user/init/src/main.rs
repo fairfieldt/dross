@@ -410,7 +410,12 @@ fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Hand
         return None;
     };
     let cpu=args.values.iter().find(|(name,_)|name=="cpu").and_then(|(_,v)|v.parse::<u64>().ok()).unwrap_or(u64::MAX);
-    match bootstrap::spawn(img, &args.argv[0], builder(args, pci), cpu) {
+    // A native program has no argument vector: the arguments are one value.
+    let mut boot = builder(args, pci);
+    if args.argv.len() > 1 {
+        boot = boot.value("args", &args.argv[1..].join(" "));
+    }
+    match bootstrap::spawn(img, &args.argv[0], boot, cpu) {
         Ok(process) => Some(process),
         Err(e) => {
             println!("{}: {e:?}", args.argv.join(" "));

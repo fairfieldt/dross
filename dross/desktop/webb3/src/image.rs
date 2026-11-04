@@ -1,15 +1,26 @@
 //! Pictures from outside, decoded under limits. What comes back is small enough to keep: only what
 //! a thumbnail can show. Anything this can't read, or won't, is `None`, and its name shows instead.
+use alloc::vec::Vec;
 use oscar_ui::widgets::{Picture, THUMB_HEIGHT, THUMB_WIDTH, fit};
+use zune_core::{bit_depth::BitDepth, bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+use zune_jpeg::JpegDecoder;
+use zune_png::PngDecoder;
 
-/// The most memory one decode may use: a 6K screenshot with alpha, a 5K JPEG or a progressive 4K one.
+/// The most memory one decode may use: a 5000x5000 PNG, a 7000x7000 JPEG or a 4400x4400 progressive one.
 /// One picture is decoded at a time, so this is also what all of them can use together.
-pub const MAX_DECODED: usize = 96 << 20;
+pub const MAX_DECODED: usize = 192 << 20;
 /// The largest encoded file fetched.
 pub const MAX_FILE: usize = 16 << 20;
 /// How large a picture is kept: a thumbnail at twice the density.
 pub const KEPT_WIDTH: u32 = THUMB_WIDTH * 2;
 pub const KEPT_HEIGHT: u32 = THUMB_HEIGHT * 2;
+
+// Bytes the decoders hold for each pixel, at most, measured in tests/image_memory.rs: a PNG's inflated data and its
+// output, a JPEG's planes and output, and a progressive one's coefficients as well.
+const PNG_HELD: u64 = 8;
+const PNG_16_BIT_HELD: u64 = 16;
+const JPEG_HELD: u64 = 4;
+const JPEG_PROGRESSIVE_HELD: u64 = 10;
 
 /// Whether it's a format this reads, from what the server says it is.
 pub fn readable(media_type: &str) -> bool {
@@ -47,50 +58,47 @@ fn kept(data: &[u8], width: u32, height: u32, channels: usize) -> Option<Picture
     })
 }
 
-fn png(bytes: &[u8]) -> Option<Picture> {
-    let mut decoder = png::Decoder::new_with_limits(bytes, png::Limits { bytes: MAX_DECODED });
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().ok()?;
-    let (width, height) = reader.info().size();
-    if !allowed(width, height, 4) {
-        return None;
-    }
-    let size = reader.output_buffer_size();
-    if size > MAX_DECODED {
-        return None;
-    }
-    let mut data = vec![0; size];
-    // An animated one shows its first frame.
-    let frame = reader.next_frame(&mut data).ok()?;
-    let channels = frame.color_type.samples();
-    kept(&data[..frame.buffer_size().min(size)], frame.width, frame.height, channels)
+/// Room for what a decode will use, or `None`. The decoders' own allocations can't fail politely, and a program
+/// is out of memory when its budget is, so this asks first. One picture is decoded at a time.
+fn room_for(bytes: u64) -> Option<()> {
+    let mut room: Vec<u8> = Vec::new();
+    room.try_reserve_exact(usize::try_from(bytes).ok()?).ok()
 }
 
-fn jpeg(bytes: &[u8]) -> Option<Picture> {
-    let mut decoder = jpeg_decoder::Decoder::new(bytes);
-    decoder.set_max_decoding_buffer_size(MAX_DECODED);
-    decoder.read_info().ok()?;
-    let info = decoder.info()?;
-    let (width, height) = (u32::from(info.width), u32::from(info.height));
-    // Measured in tests/image_memory.rs: the decoder holds each plane and then the result, and for a
-    // progressive file each plane's coefficients as well, in two bytes each.
-    let planes = info.pixel_format.pixel_bytes() as u64;
-    let held = if info.coding_process == jpeg_decoder::CodingProcess::DctProgressive { planes * 4 } else { planes * 2 };
+fn png(bytes: &[u8]) -> Option<Picture> {
+    let options = DecoderOptions::new_safe().png_set_strip_to_8bit(true).png_set_decode_animated(false);
+    let mut decoder = PngDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    let (width, height) = decoder.dimensions()?;
+    let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    let held = if decoder.depth()? == BitDepth::Sixteen { PNG_16_BIT_HELD } else { PNG_HELD };
     if !allowed(width, height, held) {
         return None;
     }
-    let data = decoder.decode().ok()?;
-    match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 => kept(&data, width, height, 1),
-        jpeg_decoder::PixelFormat::RGB24 => kept(&data, width, height, 3),
-        // Big-endian: the high bytes are every other one.
-        jpeg_decoder::PixelFormat::L16 => {
-            let high: Vec<u8> = data.iter().step_by(2).copied().collect();
-            kept(&high, width, height, 1)
-        }
-        // Print files, not screenshots.
-        jpeg_decoder::PixelFormat::CMYK32 => None,
+    room_for(u64::from(width) * u64::from(height) * held)?;
+    let channels = decoder.colorspace()?.num_components();
+    // An animated one shows its first frame.
+    let data = decoder.decode_raw().ok()?;
+    kept(&data, width, height, channels)
+}
+
+fn jpeg(bytes: &[u8]) -> Option<Picture> {
+    let options = DecoderOptions::new_safe().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().ok()?;
+    let info = decoder.info()?;
+    let (width, height) = (u32::from(info.width), u32::from(info.height));
+    // Print files, not screenshots.
+    if matches!(decoder.input_colorspace()?, ColorSpace::CMYK | ColorSpace::YCCK) {
+        return None;
     }
+    let held = if info.sof.is_progressive() { JPEG_PROGRESSIVE_HELD } else { JPEG_HELD };
+    if !allowed(width, height, held) {
+        return None;
+    }
+    room_for(u64::from(width) * u64::from(height) * held)?;
+    let data = decoder.decode().ok()?;
+    kept(&data, width, height, 3)
 }
 
 /// Reads a picture by what its bytes are, not what it was called.

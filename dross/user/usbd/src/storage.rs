@@ -2,7 +2,8 @@
 //! a read/write DMA window. INFO=0, READ=1, WRITE=2, FLUSH=3; read/write requests
 //! carry a u64 LBA and u32 count. Replies start with a negative errno or zero.
 //! FLUSH uses SYNCHRONIZE CACHE with IMMED clear, and must succeed before fsync
-//! may report durability. See user/fsd/README.md for the full block contract.
+//! may report durability, unless the disk rejects it and reports no write cache,
+//! leaving nothing to flush. See user/fsd/README.md for the full block contract.
 
 use super::*;
 use dross_abi::rights;
@@ -13,6 +14,8 @@ const CBW_SIGNATURE: u32 = 0x4342_5355;
 const CSW_SIGNATURE: u32 = 0x5342_5355;
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
+/// The most one command carries below USB 3, Linux's limit for USB storage. Old sticks write far more slowly above it.
+const USB2_TRANSFER: usize = 120 << 10;
 
 pub struct Storage {
     slot: u8,
@@ -26,6 +29,10 @@ pub struct Storage {
     tag: u32,
     pub block_size: u32,
     pub blocks: u64,
+    /// The disk rejected SYNCHRONIZE CACHE and has no write cache.
+    no_flush: bool,
+    /// The most one command carries.
+    max_transfer: usize,
 }
 
 /// A bulk-only mass storage interface's endpoints, from the configuration descriptor: (OUT, IN), each as
@@ -53,10 +60,10 @@ impl Xhci {
     }
 
     /// Brings the disk up: waits until it is ready and reads its capacity.
-    pub(crate) fn storage_start(&mut self, slot: u8, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
+    pub(crate) fn storage_start(&mut self, slot: u8, speed: u32, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
         let window = self.space.alloc(WINDOW).ok()?;
         let small = self.space.alloc(4096).ok()?;
-        let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, block_size: 0, blocks: 0 };
+        let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, block_size: 0, blocks: 0, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER } };
         // A disk can take a while to spin up or report ready.
         let end = sys::after_ms(5000);
         while self.scsi(&mut s, &[0x00, 0, 0, 0, 0, 0], 0).is_none() {
@@ -90,10 +97,11 @@ impl Xhci {
 
     /// One SCSI command with `len` bytes coming back into the window; None if it failed.
     fn scsi(&mut self, s: &mut Storage, cdb: &[u8], len: usize) -> Option<()> {
-        self.scsi_transfer(s, cdb, len, true)
+        self.scsi_transfer(s, cdb, 0, len, true)
     }
 
-    fn scsi_transfer(&mut self, s: &mut Storage, cdb: &[u8], len: usize, input: bool) -> Option<()> {
+    /// A command whose data is `len` bytes at `at` in the window.
+    fn scsi_transfer(&mut self, s: &mut Storage, cdb: &[u8], at: usize, len: usize, input: bool) -> Option<()> {
         s.tag = s.tag.wrapping_add(1);
         let mut cbw = [0u8; 31];
         cbw[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
@@ -106,7 +114,7 @@ impl Xhci {
         let small = s.small.iova;
         self.bulk(s.slot, &mut s.out, s.out_dci, small, 31)?;
         if len > 0 {
-            let window = s.window.iova;
+            let window = s.window.iova + at as u64;
             if input { self.bulk(s.slot, &mut s.inp, s.in_dci, window, len)?; }
             else { self.bulk(s.slot, &mut s.out, s.out_dci, window, len)?; }
         }
@@ -116,7 +124,26 @@ impl Xhci {
             && u32::from_le_bytes(csw[4..8].try_into().unwrap()) == s.tag
             && u32::from_le_bytes(csw[8..12].try_into().unwrap()) == 0
             && csw[12] == 0;
+        if !ok {
+            println!("disk: command {:02x} of {len} bytes failed: status {}", cdb[0], csw[12]);
+        }
         ok.then_some(())
+    }
+
+    /// The write cache enable bit of the caching mode page (MODE SENSE (6)): the header first, for the length.
+    fn write_cache(&mut self, s: &mut Storage) -> Option<bool> {
+        self.scsi(s, &[0x1a, 0, 0x08, 0, 4, 0], 4)?;
+        let len = s.window.slice()[0] as usize + 1;
+        self.scsi(s, &[0x1a, 0, 0x08, 0, len as u8, 0], len)?;
+        let w = &s.window.slice()[..len];
+        let mut at = 4 + w[3] as usize;
+        while at + 2 < len {
+            if w[at] & 0x3f == 8 {
+                return Some(w[at + 2] & 4 != 0);
+            }
+            at += 2 + w[at + 1] as usize;
+        }
+        None
     }
 
     /// One transfer on a bulk endpoint, split into TRBs that don't cross 64 KiB; None on an error or timeout.
@@ -135,7 +162,11 @@ impl Xhci {
         let ev = self.try_wait_event(sys::after_ms(5000), |e| {
             trb_type(e) == EV_TRANSFER && addrs.contains(&(e[0] as u64 | (e[1] as u64) << 32))
         })?;
-        matches!(code(&ev), 1 | 13).then_some(())
+        let ok = matches!(code(&ev), 1 | 13);
+        if !ok {
+            println!("disk: endpoint {dci}: transfer of {len} bytes ended with code {}", code(&ev));
+        }
+        ok.then_some(())
     }
 
     /// Serves the block protocol: one request from the client, if there is one.
@@ -175,28 +206,45 @@ impl Xhci {
                     // The client sees only the delegated range. Both the bounds
                     // check above and checked view geometry precede translation.
                     let lba=base+lba;
-                    let cdb = if lba + count as u64 <= u32::MAX as u64 && count <= u16::MAX as u32 {
-                        let (l, c) = ((lba as u32).to_be_bytes(), (count as u16).to_be_bytes());
-                        alloc::vec![if op == 1 { 0x28 } else { 0x2a }, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0]
-                    } else {
-                        let (l, c) = (lba.to_be_bytes(), count.to_be_bytes());
-                        let mut v = alloc::vec![if op == 1 { 0x88 } else { 0x8a }, 0];
-                        v.extend_from_slice(&l);
-                        v.extend_from_slice(&c);
-                        v.extend_from_slice(&[0, 0]);
-                        v
-                    };
-                    match self.scsi_transfer(&mut s, &cdb, len, op == 1) {
-                        Some(()) => 0,
-                        None => EIO,
+                    let per_command = (s.max_transfer / s.block_size as usize).max(1) as u32;
+                    let mut done = 0;
+                    let mut status = 0;
+                    while done < count && status == 0 {
+                        let (at, n) = (lba + done as u64, (count - done).min(per_command));
+                        let cdb = if at + n as u64 <= u32::MAX as u64 && n <= u16::MAX as u32 {
+                            let (l, c) = ((at as u32).to_be_bytes(), (n as u16).to_be_bytes());
+                            alloc::vec![if op == 1 { 0x28 } else { 0x2a }, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0]
+                        } else {
+                            let (l, c) = (at.to_be_bytes(), n.to_be_bytes());
+                            let mut v = alloc::vec![if op == 1 { 0x88 } else { 0x8a }, 0];
+                            v.extend_from_slice(&l);
+                            v.extend_from_slice(&c);
+                            v.extend_from_slice(&[0, 0]);
+                            v
+                        };
+                        let bytes = s.block_size as usize;
+                        if self.scsi_transfer(&mut s, &cdb, done as usize * bytes, n as usize * bytes, op == 1).is_none() {
+                            status = EIO;
+                        }
+                        done += n;
                     }
+                    status
                 };
                 sys::channel_write(ch, &status.to_le_bytes(), &[])
             }
             (1, 3) => {
                 // SYNCHRONIZE CACHE (10), IMMED clear: success means the device
                 // reports all preceding writes on stable storage, not just queued.
-                let status = if self.scsi(&mut s, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0).is_some() { 0i64 } else { EIO };
+                let status = if s.no_flush || self.scsi(&mut s, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0).is_some() {
+                    0i64
+                } else {
+                    // Illegal request, and no cache for it to flush. Asked only now, so disks that flush never see it.
+                    let sense = self.scsi(&mut s, &[0x03, 0, 0, 0, 18, 0], 18).map(|()| s.window.slice()[2] & 0xf);
+                    let cache = if sense == Some(5) { self.write_cache(&mut s) } else { None };
+                    s.no_flush = cache == Some(false);
+                    println!("disk: flush rejected, sense key {sense:?}, write cache {cache:?}");
+                    if s.no_flush { 0 } else { EIO }
+                };
                 sys::channel_write(ch, &status.to_le_bytes(), &[])
             }
             _ => sys::channel_write(ch, &EINVAL.to_le_bytes(), &[]),

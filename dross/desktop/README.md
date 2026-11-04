@@ -61,10 +61,13 @@ session supervisor
 | `ui-gallery/` | A form in every language, for tests |
 | `msgc/`, `intl/` | Message catalogs compiled at build time, and the runtime that formats them |
 | `chat-window/` | The chat window |
+| `http/` | HTTP/1.1 over any byte stream, on either network |
+| `tls/` | TLS 1.3 between that and TCP: `rustls` and `ring` |
 | `term/` | A terminal with tabs |
-| `notepad/` | A basic text editor |
+| `notepad/` | A basic text editor; native, in the directory it is given as `files` |
 | `launcher/` | Cmd+Space, type a program's name, Enter |
-| `webb3/` | A webb3 client: tasks, inbox, new tasks; Linux program with plain HTTP and a device key |
+| `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
+| `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
 | `core/src/app.rs` | Trash/Terminal client, dock and front panel, upload/acknowledgement lifecycle |
@@ -82,19 +85,70 @@ dock), 30% CDE (inset front panel, slate surfaces, grouped controls), 10% System
 tabs). These are toolkit theme constants and rendering primitives, not image
 assets. Controls have concrete actions; the UI carries no infrastructure labels.
 
+## Launching
+
+`launcher/` starts each program in its environment: native or Linux. A handle it was given as `grant/PROGRAM/NAME`
+reaches only that program, as `NAME`. A network service's connection serves one client, so a grant goes to the
+program's first start.
+
+webb3 takes `network` and `resolver` from netd, `key` (a memory object holding its device key), and a `webb3` value
+(HOST:PORT):
+
+```
+channel webb3net
+native unix-netd ... @webb3net=native/connect/webb3
+native oscar-launcher ... @module/oscar-webb3=module/oscar-webb3 @webb3net=grant/oscar-webb3/network @module/webb3-key=grant/oscar-webb3/key %webb3=HOST:PORT
+```
+
+With a `ca` grant, a memory object of PEM certificates, webb3 uses TLS 1.3 and trusts only those. Pass `%epoch=$boot-epoch`
+for checking dates; without it no certificate is accepted. `webb3/ca/roots.pem` has the roots for Let's Encrypt, which
+signs `webb3.tdf.sh`. With `%webb3-at=ADDRESS:PORT` it connects there, for a server whose name leads somewhere this
+machine can't reach, and the server must still prove it is the name in `webb3`. Without a `ca` grant it uses plain HTTP.
+`%open=NUMBER` opens a task once the list comes. The log has counts and errors, not what tasks say.
+
+The real server, from indite, whose LAN address is the only one its port admits (homelab's `hosts/webb3`):
+
+```
+native oscar-launcher ... @webb3net=grant/oscar-webb3/network @module/webb3-key=grant/oscar-webb3/key @module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch %webb3=webb3.tdf.sh:8789 %webb3-at=192.168.0.199:8789
+```
+
+`webb3-ca` is `webb3/ca/roots.pem`, and `webb3-key` a boot module holding the device key, so that image is a secret.
+
 ## Oscar chat
 
 `chat/` talks to Oscar the Grouch through a trashcan server's Responses API: `oscar-chat` in a terminal, and
-`oscar-chat-gui`, the chat window (`chat-window/`), a Linux program on dross that connects to windowd as a
+`oscar-chat-gui`, the chat window (`chat-window/`), a native program on dross that connects to windowd as a
 `client/NAME` that `oscar-session` passes through, with its fonts passed as `file/NAME`. Enter sends; Page Up and Page Down scroll; Clear starts a new
-conversation. Arguments to either are an opening message, said first. The server comes from `--server HOST:PORT` (or the window's `server` value), `OSCAR_CHAT_SERVER`,
-a `server HOST:PORT` line in `/etc/oscar-chat.conf`, else 127.0.0.1:8000.
+conversation. Arguments to either are an opening message, said first.
+
+The command's server comes from `--server HOST:PORT`, `OSCAR_CHAT_SERVER`, a `server HOST:PORT` line in
+`/etc/oscar-chat.conf`, else 127.0.0.1:8000. The window's comes from its `server` value, else 127.0.0.1:8000. It reaches
+the server through a `network` capability from netd (`native/connect/chat`), and a `resolver` capability
+(`native/resolver`) if the server is named by a hostname.
+
+`http/` is the HTTP/1.1 client over any `Transport`, with TCP from `std::net` or Oscar's network service.
 
 ```sh
 cargo run -p oscar-chat --bin oscar-chat -- --server HOST:8000
 ```
 
 A new window opens beside the open ones when it fits on the screen, else cascaded over them.
+
+## Python
+
+`user/python` is MicroPython 1.29 as a native program, `oscar-python`. `user/python/build.py` fetches its pinned source
+and builds it. It takes `console` for its prompt and `files` for scripts, `import` and module `oscar`; an argument is a
+script to run, whose exit code is the program's:
+
+```
+channel term
+channel files
+native fsd @disk=block @files=files %writable=1 %files-root=/home
+native oscar-session ... @module/oscar-terminal=module/oscar-terminal @term=terminal %app=terminal
+native oscar-python @term=console @files=files
+```
+
+Module `oscar` has `read`, `write`, `remove`, `mkdir`, `listdir`, `ticks_ms` and `sleep_ms`. Paths are relative to `files`.
 
 ## Build and verify
 
@@ -105,6 +159,11 @@ text-native/test-qemu.py
 ui-native/test-qemu.py
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
+ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
+ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl
 ui-native/test-qemu.py --demo
 ui-native/test-qemu.py --play   # the demo in a window, to use by hand
 cargo clippy --workspace --all-targets -- -D warnings

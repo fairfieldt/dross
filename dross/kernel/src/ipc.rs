@@ -112,6 +112,11 @@ impl ChannelEnd {
         1 - self.side
     }
 
+    /// Whether the other end has gone.
+    pub fn peer_closed(&self) -> bool {
+        self.pair.closed[self.peer()].load(Ordering::Acquire)
+    }
+
     pub fn write(&self, mut m: Message) -> Result<(), (Error, Message)> {
         if m._charge.is_none() {
             let bytes = (core::mem::size_of::<Message>() + m.bytes.capacity()

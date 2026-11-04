@@ -1,0 +1,25 @@
+diff --git a/include/ext4_blockdev.h b/include/ext4_blockdev.h
+index ce8ef65..cffbe35 100644
+--- a/include/ext4_blockdev.h
++++ b/include/ext4_blockdev.h
+@@ -162,6 +162,8 @@ enum { EXT4_WRITE_DATA, EXT4_WRITE_UNJOURNALED, EXT4_WRITE_JOURNAL, EXT4_WRITE_C
+ extern int ext4_write_class;
+ /* The next device reads are a file's bytes, not metadata. */
+ extern bool ext4_read_is_data;
++/* A block's metadata goes into the journal. Until a checkpoint, replay could write it again. */
++void ext4_port_block_journaled(uint64_t block);
+ /* Blocks stop belonging to anything. Until the journal forgets them, replay could write them again. */
+ void ext4_port_blocks_freed(uint64_t lba, uint32_t count);
+ 
+diff --git a/src/ext4_journal.c b/src/ext4_journal.c
+index 6ab5f93..56cb3ac 100644
+--- a/src/ext4_journal.c
++++ b/src/ext4_journal.c
+@@ -1925,6 +1925,7 @@ static int jbd_journal_prepare(struct jbd_journal *journal,
+ 			ext4_free(jbd_buf);
+ 			continue;
+ 		}
++		ext4_port_block_journaled(jbd_buf->block_rec->lba);
+ 		checksum = jbd_block_csum(journal->jbd_fs,
+ 					  jbd_buf->block.data,
+ 					  checksum,

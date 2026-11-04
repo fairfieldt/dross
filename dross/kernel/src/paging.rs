@@ -378,6 +378,12 @@ impl AddressSpace {
 
     /// Writes the page table entries of a mapping at `addr` (or none if it maps nothing).
     fn install(&self, addr: u64, m: &Mapping) -> Result<(), Error> {
+        self.install_pages(addr, m, 0, m.len / PAGE)
+    }
+
+    /// Installs `count` pages of a mapping at `addr`, from page `first`. A page of paged memory with no frame yet stays
+    /// out, for a fault to bring, and one already in is left alone.
+    fn install_pages(&self, addr: u64, m: &Mapping, first: u64, count: u64) -> Result<(), Error> {
         let Some(mem) = &m.mem else { return Ok(()) };
         if m.flags & (vm::READ | vm::WRITE | vm::EXECUTE) == 0 {
             return Ok(());
@@ -394,18 +400,71 @@ impl AddressSpace {
         }
         let parent = F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE;
         let mut mapper = self.mapper();
-        for i in 0..m.len / PAGE {
+        #[cfg(feature = "unix")]
+        let paged = mem.is_paged();
+        #[cfg(not(feature = "unix"))]
+        let paged = false;
+        for i in first..first + count {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr + i * PAGE));
-            let frame = PhysFrame::containing_address(PhysAddr::new(mem.page_phys(((m.offset + i * PAGE) / PAGE) as usize)));
-            // SAFETY: a user-half page of a checked range, to a frame the memory object owns or may expose.
-            if unsafe { mapper.map_to_with_table_flags(page, frame, pf, parent, &mut TableFrames(self)) }.map(|f| f.ignore()).is_err() {
-                // A partially installed mapping must not outlive its backing object.
-                drop(mapper);
-                self.uninstall(addr, i * PAGE);
-                return Err(Error::NoMemory);
+            let phys = mem.page_phys(((m.offset + i * PAGE) / PAGE) as usize);
+            if paged && phys == 0 { continue; }
+            let frame = PhysFrame::containing_address(PhysAddr::new(phys));
+            // SAFETY: a user-half page of a checked range, to a frame the memory object owns or borrows.
+            match unsafe { mapper.map_to_with_table_flags(page, frame, pf, parent, &mut TableFrames(self)) } {
+                Ok(flush) => flush.ignore(),
+                Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) if paged => {}
+                Err(_) => {
+                    // A partially installed mapping must not outlive its backing object.
+                    drop(mapper);
+                    self.uninstall(addr + first * PAGE, (i - first) * PAGE);
+                    return Err(Error::NoMemory);
+                }
             }
         }
         Ok(())
+    }
+
+    /// A user-mode fault on a page not present. True if it is now there and the program can go on.
+    #[cfg(feature = "unix")]
+    pub fn fault(&self, addr: u64, error: u64) -> bool {
+        const WINDOW: u64 = dross_abi::PAGER_CLUSTER;
+        if error & 1 != 0 { return false; }
+        let need = if error & 2 != 0 { vm::WRITE } else if error & 16 != 0 { vm::EXECUTE } else { vm::READ };
+        let at = addr & !(PAGE - 1);
+        loop {
+            let (mem, offset) = {
+                let inner = self.inner.lock();
+                let Some((&s, m)) = inner.mappings.range(..=addr).next_back() else { return false };
+                if addr >= s + m.len || m.flags & need == 0 { return false; }
+                let Some(mem) = m.mem.clone().filter(|mem| mem.is_paged()) else { return false };
+                let offset = m.offset + (at - s);
+                if mem.page_phys((offset / PAGE) as usize) != 0 {
+                    // With its neighbours, so that a run through the file doesn't fault on every page.
+                    let first = at.max(s).saturating_sub(at & (WINDOW - 1)).max(s);
+                    let stop = (first + WINDOW).min(s + m.len);
+                    return self.install_pages(s, m, (first - s) / PAGE, (stop - first) / PAGE).is_ok();
+                }
+                (mem, offset)
+            };
+            if mem.fault_in(offset, PAGE).is_err() { return false; }
+        }
+    }
+
+    /// With the lock held: the first page in [ptr, end) of a mapping of paged memory with no frame yet, and otherwise
+    /// installs those pages, since the kernel is about to touch them and can't take a fault.
+    #[cfg(feature = "unix")]
+    fn prepare_user(&self, s: u64, m: &Mapping, ptr: u64, end: u64) -> Result<Option<(Arc<Memory>, u64)>, Error> {
+        let Some(mem) = m.mem.as_ref().filter(|mem| mem.is_paged()) else { return Ok(None) };
+        let first = ptr.max(s) & !(PAGE - 1);
+        let stop = end.min(s + m.len);
+        let mut at = first;
+        while at < stop {
+            let offset = m.offset + (at - s);
+            if mem.page_phys((offset / PAGE) as usize) == 0 { return Ok(Some((mem.clone(), offset))); }
+            at += PAGE;
+        }
+        self.install_pages(s, m, (first - s) / PAGE, (stop.next_multiple_of(PAGE) - first) / PAGE)?;
+        Ok(None)
     }
 
     /// Removes the page table entries of [addr, addr+len). The caller's `finish` flushes every CPU's TLB, this one's
@@ -681,28 +740,56 @@ impl AddressSpace {
     /// Runs `f` on user memory [ptr, ptr+len) if mappings cover all of it with the needed access. The lock
     /// keeps them in place meanwhile. This space must be the loaded one.
     pub fn with_user<R>(&self, ptr: u64, len: u64, write: bool, f: impl FnOnce(*mut u8) -> R) -> Result<R, Error> {
-        let inner = self.inner.lock();
         if len == 0 {
+            let _inner = self.inner.lock();
             return Ok(f(ptr as *mut u8));
         }
         let end = ptr.checked_add(len).ok_or(Error::InvalidArgs)?;
         let need = if write { vm::WRITE } else { vm::READ };
-        let mut at = ptr;
-        let (&first, _) = inner.mappings.range(..=ptr).next_back().ok_or(Error::InvalidArgs)?;
-        for (&s, m) in inner.mappings.range(first..) {
-            if s > at {
-                return Err(Error::InvalidArgs);
+        #[cfg(feature = "unix")]
+        let mut missing;
+        loop {
+            #[cfg(feature = "unix")]
+            { missing = None; }
+            let inner = self.inner.lock();
+            let mut at = ptr;
+            let (&first, _) = inner.mappings.range(..=ptr).next_back().ok_or(Error::InvalidArgs)?;
+            let mut covered = false;
+            for (&s, m) in inner.mappings.range(first..) {
+                if s > at {
+                    return Err(Error::InvalidArgs);
+                }
+                let writable = m.mem.as_ref().is_some_and(|mm| mm.writable());
+                if m.flags & need == 0 || m.mem.is_none() || (write && !writable) {
+                    return Err(Error::InvalidArgs);
+                }
+                #[cfg(feature = "unix")]
+                {
+                    missing = self.prepare_user(s, m, ptr, end)?;
+                    if missing.is_some() { break; }
+                }
+                at = s + m.len;
+                if at >= end {
+                    covered = true;
+                    break;
+                }
             }
-            let writable = m.mem.as_ref().is_some_and(|mm| mm.writable());
-            if m.flags & need == 0 || m.mem.is_none() || (write && !writable) {
-                return Err(Error::InvalidArgs);
+            #[cfg(feature = "unix")]
+            if let Some((mem, offset)) = missing.take() {
+                // Not with the lock: this can wait for a disk.
+                drop(inner);
+                mem.fault_in(offset, PAGE).map_err(|_| Error::InvalidArgs)?;
+                continue;
             }
-            at = s + m.len;
-            if at >= end {
-                return Ok(f(ptr as *mut u8));
-            }
+            if !covered { return Err(Error::InvalidArgs); }
+            return Ok(f(ptr as *mut u8));
         }
-        Err(Error::InvalidArgs)
+    }
+
+    /// Bytes of address space in use, and of those with memory behind them.
+    pub fn sizes(&self) -> (u64, u64) {
+        let inner = self.inner.lock();
+        inner.mappings.values().fold((0, 0), |(all, backed), m| (all + m.len, backed + if m.mem.is_some() { m.len } else { 0 }))
     }
 
     /// The memory object and offset behind a user address (for futexes keyed by memory, and checks).

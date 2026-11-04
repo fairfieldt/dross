@@ -112,6 +112,11 @@ pub fn firmware_ram(phys:u64,size:u64)->Result<bool,Error> {
     Err(Error::InvalidArgs)
 }
 
+/// All the RAM there is.
+pub fn total_bytes() -> u64 {
+    RAM.lock().iter().map(|&(s, e)| e - s).sum()
+}
+
 pub fn overlaps_ram(phys: u64, size: u64) -> bool {
     RAM.lock().iter().any(|&(s, e)| phys < e && phys + size > s)
 }

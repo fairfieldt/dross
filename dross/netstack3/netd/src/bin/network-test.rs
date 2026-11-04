@@ -223,6 +223,7 @@ fn run(boot: Handle) -> Result<(), Failure> {
     // owner is dropped first, then a terminal high request ID avoids reuse.
     let raw_factory = connect_cap.try_duplicate(network::TRANSPORT_RIGHTS)?;
     let mut connect = Network::new(connect_cap)?;
+    let mut second = seed.take("connect2").map(Network::new).transpose()?;
     let mut listen = Network::new(seed.take("listen").ok_or(Error::BadHandle)?)?;
     let mut datagram = Network::new(seed.take("datagram").ok_or(Error::BadHandle)?)?;
     let mut resolver = dross_rt::protocol::resolver::Resolver::new(
@@ -281,6 +282,25 @@ fn run(boot: Handle) -> Result<(), Failure> {
         ),
         "listen cannot connect",
     )?;
+    if let Some(second) = &mut second {
+        check(second.describe(deadline)?.rights == network::CONNECT, "second connect grant")?;
+        check(
+            matches!(
+                second.listen_tcp(Endpoint::v4([127, 0, 0, 1], 0), lr::ALL, sr::ALL, 1, deadline),
+                Err(NetworkError::Denied)
+            ),
+            "second connect grant cannot listen",
+        )?;
+        let mut listener = listen.listen_tcp(Endpoint::v4([127, 0, 0, 1], 0), lr::ALL, sr::ALL, 2, deadline)?;
+        let local = listener.info(deadline)?.local.ok_or(Failure::Check("two clients' listener"))?;
+        for (client, key) in [(&mut connect, 50), (second, 51)] {
+            let mut stream = client.begin_connect(local, sr::ALL, deadline)?;
+            let mut connected = stream.observe(signals::CONNECTED | signals::ERROR | signals::PEER_CLOSED, key, deadline)?;
+            let event = connected.receive(deadline)?;
+            check(event.error == 0 && event.signals & signals::CONNECTED != 0, "both connect grants connect")?;
+            stream.cancel(&mut connected, deadline)?;
+        }
+    }
     extended::run(
         &mut connect,
         &mut listen,

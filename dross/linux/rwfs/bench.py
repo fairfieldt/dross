@@ -15,6 +15,10 @@ ap.add_argument('--files', default='2000')
 ap.add_argument('--mib', default='256')
 ap.add_argument('--image-mib', type=int, default=1024)
 ap.add_argument('--timeout', type=int, default=1200)
+ap.add_argument('--fsyncs', default='200')
+ap.add_argument('--chunk', default='1048576', help='bytes per write of the large file')
+ap.add_argument('--per', default='', help='what to divide the disk counts by, named')
+ap.add_argument('--per-count', type=float, default=1)
 args = ap.parse_args()
 out = Path(args.out)
 out.mkdir(parents=True, exist_ok=True)
@@ -30,7 +34,7 @@ channel disk
 mount root /disk
 native usbd @disk=block
 native fsd @disk=block @root=service %writable=1
-check fsbench 0 /disk {args.files} {args.mib}
+check fsbench 0 /disk {args.files} {args.mib} {args.fsyncs} {args.chunk}
 reboot
 ''')
 disk = None
@@ -50,7 +54,9 @@ for line in log.read_text(errors='replace').splitlines():
         print(line)
 print('qemu exit', code, f'{time.time() - t0:.1f} s')
 if disk:
-    print(f'disk: {disk.writes} writes, {disk.written >> 20} MiB, {disk.flushes} flushes, read {disk.read_bytes >> 20} MiB')
+    print(f'disk: {disk.writes} writes, {disk.jumps} jumps, {disk.regions} regions over flushes, {disk.written >> 20} MiB, {disk.flushes} flushes, read {disk.read_bytes >> 20} MiB')
+    if args.per:
+        print(f'per {args.per}: {disk.writes / args.per_count:.1f} writes, {disk.jumps / args.per_count:.1f} jumps, {disk.regions / args.per_count:.1f} regions, {disk.flushes / args.per_count:.1f} flushes, {disk.written / args.per_count / 1024:.0f} KiB')
     disk.close()
 subprocess.run([sbin / 'e2fsck', '-E', 'journal_only', '-y', str(image)], capture_output=True)
 fsck = subprocess.run([sbin / 'e2fsck', '-fn', str(image)], capture_output=True, text=True)

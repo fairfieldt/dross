@@ -40,6 +40,19 @@ that revision. Local changes are recorded in `patches/`:
 - `0010-journal-checksum-byte-order.patch` writes the commit checksum and hashes the
   sequence number big-endian, as JBD2 specifies. Linux turns on checksummed journals at
   mount, and refused to replay what lwext4 wrote to one, leaving a crash half applied.
+- `0011-clear-recovery-flag-after-the-journal.patch` resets the journal before clearing
+  needs_recovery at unmount, for the same reason as in recovery.
+- `0012-read-errors-and-full-disk.patch` marks reads of a file's own bytes, so the port can
+  tell a failed one from a failed read of metadata; makes `ext4_fwrite` return the error it
+  met, where it returned the result of releasing the inode, so a full disk wrote 0 bytes with
+  no error; and keeps the allocator's goal on the disk. After a file took the disk's last
+  block, the next goal was in a group that doesn't exist, whose zeroed descriptor failed its
+  checksum and latched the mount.
+- `0013-tell-the-port-what-is-journaled.patch` tells the port which blocks go into the journal,
+  so that it holds back file data for them until a checkpoint.
+- `0014-replayed-inode-block-before-the-journal-forgets.patch` writes the block holding the
+  journal's own inode before recovery resets the journal. It was still held, so it reached the
+  disk after the reset, and a crash in between lost the first inode table block's changes.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

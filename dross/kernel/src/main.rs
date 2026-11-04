@@ -23,6 +23,7 @@ mod mem;
 mod memory;
 mod object;
 mod paging;
+mod park;
 mod pm;
 #[cfg(any(feature = "pm-s3-test", feature = "pm-platform-test"))]
 mod pm_qemu;
@@ -79,7 +80,7 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     #[cfg(feature = "audit-test")]
     paging::audit_test();
     #[cfg(feature = "audit-test")]
-    { heap::audit_test(); mem::audit_test(); account::audit_test(); process::audit_prepare(); sched::audit_test(); linux::audit_futex(); linux::audit_socket_cycles(); events::audit_lifetimes(); }
+    { heap::audit_test(); mem::audit_test(); account::audit_test(); process::audit_prepare(); sched::audit_test(); park::audit_test(); linux::audit_socket_cycles(); events::audit_lifetimes(); }
     #[cfg(all(feature = "audit-test", feature = "unix"))]
     linux::unix::vfs::audit_content_cache();
     #[cfg(all(feature = "audit-test", feature = "unix"))]

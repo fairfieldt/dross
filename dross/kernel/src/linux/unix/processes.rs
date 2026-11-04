@@ -45,6 +45,8 @@ fn inherit(parent: &Arc<Process>, child: &Arc<Process>) {
     dst.sid.store(sid(parent), Ordering::Relaxed);
     *dst.ctty.lock() = src.ctty.lock().clone();
     *dst.saved_signals.lock() = src.saved_signals.lock().clone();
+    *dst.cmdline.lock() = src.cmdline.lock().clone();
+    *dst.exe.lock() = src.exe.lock().clone();
 }
 fn fork(p: &Arc<Process>, f: &Frame, stack: u64, shared: bool) -> R {
     // Stop-the-world fork of a multithreaded address space is not implemented yet.
@@ -202,6 +204,8 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
         }
     }
     state(p).saved_signals.lock().clear();
+    *state(p).cmdline.lock() = argv;
+    *state(p).exe.lock() = vfs::lookup(&path, true).map_or(path, |(resolved, _)| resolved);
     sched::set_fs_base(0);
     sched::current().clear_tid.store(0, Ordering::Relaxed);
     // SAFETY: overwrite the user frame with initialized registers, preserving selectors.
@@ -386,6 +390,15 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             } else {
                 track(p);
                 let target = a[0] as i32;
+                // PID 1 is init, which isn't a Linux program here: as with BusyBox's, SIGTERM asks it to reboot.
+                if n == 62 && target == 1 {
+                    if state(p).credentials.lock().uid[1] != 0 { return Err(1); }
+                    if sig == 15 {
+                        vfs::unmount_all();
+                        crate::qemu::reset(&alloc::format!("reboot by {}", p.name), true, 300);
+                    }
+                    return Ok(0);
+                }
                 let targets: Vec<_> = PROCESSES
                     .lock()
                     .values()

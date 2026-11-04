@@ -39,6 +39,7 @@ fn main(handle: Handle) -> i32 {
     assert_eq!(status, 0, "register network service");
     let (driver, ethernet) = sys::channel_create().unwrap();
     let (connect_factory, connect_client) = sys::channel_create().unwrap();
+    let (second_factory, second_client) = sys::channel_create().unwrap();
     let (listen_factory, listen_client) = sys::channel_create().unwrap();
     let (datagram_factory, datagram_client) = sys::channel_create().unwrap();
     let (resolver_factory, resolver_client) = sys::channel_create().unwrap();
@@ -51,6 +52,7 @@ fn main(handle: Handle) -> i32 {
         .handle("service", daemon)
         .handle("ready", ready)
         .handle("native/connect", connect_factory)
+        .handle("native/connect/second", second_factory)
         .handle("native/listen", listen_factory)
         .handle("native/datagram", datagram_factory)
         .handle("native/resolver", resolver_factory)
@@ -65,6 +67,7 @@ fn main(handle: Handle) -> i32 {
         "native-net-test",
         Builder::default()
             .handle("connect", connect_client)
+            .handle("connect2", second_client)
             .handle("listen", listen_client)
             .handle("datagram", datagram_client)
             .handle("resolver", resolver_client)

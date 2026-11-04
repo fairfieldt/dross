@@ -715,6 +715,9 @@ pub(crate) struct Rpc {
     next: u64,
     cookie: u64,
 }
+// SAFETY: an Rpc is the only owner of its endpoint, and the kernel serializes channel operations. Its `&mut self`
+// calls keep one reader; moving it to another thread doesn't add one.
+unsafe impl Send for Rpc {}
 impl Rpc {
     pub(crate) fn new(endpoint: OwnedHandle, protocol: u32) -> Result<Self, NetworkError> {
         let cookie = NEXT_COOKIE
@@ -1019,33 +1022,8 @@ impl Network {
             return Err(NetworkError::Denied);
         }
         let mut stream = self.begin_connect(remote, rights, deadline)?;
-        let info = stream.info(deadline).map_err(admitted_error)?;
-        if info.error != 0 {
-            return Err(status_error(info.error));
-        }
-        if info.signals & signals::CONNECTED != 0 {
-            return Ok(stream);
-        }
-        let mut watch = stream
-            .observe(
-                signals::CONNECTED | signals::ERROR | signals::PEER_CLOSED,
-                0,
-                deadline,
-            )
-            .map_err(admitted_error)?;
-        loop {
-            let event = watch.receive(deadline).map_err(admitted_error)?;
-            if event.error != 0 {
-                return Err(status_error(event.error));
-            }
-            if event.signals & signals::CONNECTED != 0 {
-                return Ok(stream);
-            }
-            if event.signals & signals::PEER_CLOSED != 0 {
-                return Err(NetworkError::Closed);
-            }
-            stream.rearm(&mut watch, deadline).map_err(admitted_error)?;
-        }
+        stream.wait_connected(deadline)?;
+        Ok(stream)
     }
     pub fn listen_tcp(
         &mut self,
@@ -1108,6 +1086,36 @@ impl WriteAllError {
     }
 }
 impl TcpStream {
+    /// Waits for a stream from `begin_connect` to finish its handshake. Needs INFO and OBSERVE.
+    pub fn wait_connected(&mut self, deadline: Deadline) -> Result<(), NetworkError> {
+        let info = self.info(deadline).map_err(admitted_error)?;
+        if info.error != 0 {
+            return Err(status_error(info.error));
+        }
+        if info.signals & signals::CONNECTED != 0 {
+            return Ok(());
+        }
+        let mut watch = self
+            .observe(
+                signals::CONNECTED | signals::ERROR | signals::PEER_CLOSED,
+                0,
+                deadline,
+            )
+            .map_err(admitted_error)?;
+        loop {
+            let event = watch.receive(deadline).map_err(admitted_error)?;
+            if event.error != 0 {
+                return Err(status_error(event.error));
+            }
+            if event.signals & signals::CONNECTED != 0 {
+                return Ok(());
+            }
+            if event.signals & signals::PEER_CLOSED != 0 {
+                return Err(NetworkError::Closed);
+            }
+            self.rearm(&mut watch, deadline).map_err(admitted_error)?;
+        }
+    }
     /// For explicitly delegated fresh stream connections, never reused control
     /// channels. Server checks the protocol and logical rights on every call.
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {

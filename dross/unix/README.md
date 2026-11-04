@@ -106,7 +106,8 @@ and router-advertisement configuration are not implemented.
 
 Optional `@native/connect`, `@native/listen`, `@native/network` and
 `@native/datagram` handles seed connect-only, listen-only, combined connect/listen,
-and UDP factories. The existing combined grant does not gain UDP implicitly.
+and UDP factories. The existing combined grant does not gain UDP implicitly. Each serves one client; for
+more, add a name under it, as `@native/connect/chat`.
 `@native/resolver` seeds a separate resolver and requires explicit `dns-server`
 configuration; `dns-port` defaults to 53 and `dns-scope` selects a link-local scope. Applications receive
 the other channel ends explicitly. The test supervisor delegates separate
@@ -157,8 +158,14 @@ separate exclusive framebuffer/input handoff before hardware use.
   rename, symlinks, working directories, mode/ownership checks and timestamps.
   Eight MiB per file, 24 MiB total live file contents, 4096 namespace entries.
   File descriptions survive unlink. This is volatile storage, not a disk port.
+* fcntl byte-range locks (`F_GETLK`, `F_SETLK`, `F_SETLKW`, and the `F_OFD_` forms), in the kernel, on any file: a
+  process's go when it closes any descriptor of the file or ends, an open file description's with its last close. A
+  blocking request is refused with EDEADLK if it would close a cycle of processes. `flock` is separate, as on Linux.
+* `/proc`: `meminfo`, `stat`, `uptime`, `cpuinfo`, `mounts`, `loadavg` (always zero: nothing samples it), and per
+  process `stat`, `status`, `cmdline`, `comm`, `statm`, `exe`, `cwd`, native services included, each made as it is
+  opened. CPU time counts as user time: there is no split. Not a complete `/proc`.
 * Real UID/GID changes and privilege-drop checks replace success stubs for this
-  personality. Set-id executable transitions, chroot, a complete `/proc`, full
+  personality. Set-id executable transitions, chroot, full
   Linux filesystem semantics and all BusyBox applet behaviors are not provided.
 * Ordinary signal handlers, masked pending signals, handler return, XSAVE
   preservation, process groups and terminal signals. Full Linux siginfo/ucontext,

@@ -108,10 +108,11 @@ fn a_file_is_never_allowed_more_memory_than_the_limit() {
     // JPEGs, whose decoder holds more for each pixel, the most for a progressive one.
     use jpeg_encoder::SamplingFactor::{F_1_1, F_2_2};
     for (shows, progressive, sampling, width, height) in [
-        (true, false, F_1_1, 4000u16, 4000u16),
-        (true, false, F_2_2, 4000, 4000),
-        (true, true, F_1_1, 2800, 2900),
-        (false, false, F_1_1, 4200, 4200),
+        (true, false, F_1_1, 6000u16, 6000u16),
+        (true, false, F_2_2, 6000, 6000),
+        (true, true, F_1_1, 4000, 4000),
+        (true, true, F_2_2, 4000, 4000),
+        (false, false, F_1_1, 7500, 7500),
         (false, true, F_1_1, 4000, 6000),
     ] {
         let (w, h) = (width as usize, height as usize);

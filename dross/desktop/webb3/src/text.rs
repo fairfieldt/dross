@@ -1,4 +1,5 @@
 //! Making transcript text readable without a browser.
+use alloc::string::String;
 
 /// Removes terminal escape sequences, which tool and shell output carries.
 pub fn strip_ansi(text: &str) -> String {

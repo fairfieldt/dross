@@ -1243,6 +1243,11 @@ int jbd_recover(struct jbd_fs *jbd_fs)
 		return r;
 
 	r = jbd_iterate_log(jbd_fs, &info, ACTION_RECOVER);
+	/* Replayed blocks go to the disk as they are released, except the one
+	 * holding the journal's own inode, which is held open: it is the first
+	 * inode table block. It must be there before the journal forgets it. */
+	if (r == EOK)
+		r = ext4_block_flush_buf(jbd_fs->bdev, jbd_fs->inode_ref.block.buf);
 	if (r == EOK) {
 		/* If we successfully replay the journal,
 		 * clear EXT4_FINCOM_RECOVER flag on the
@@ -1463,6 +1468,17 @@ int jbd_journal_stop(struct jbd_journal *journal)
 			 DBG_WARN "There are still block records "
 			 	  "in this journal session!\n");
 
+	/* The journal first, as in recovery: the flag clear with records still
+	 * in the journal would make other implementations doubt them. */
+	journal->start = 0;
+	/* Preserve the next transaction generation across clean mounts. Resetting
+	 * this to zero lets recovery accept stale records from a prior session. */
+	journal->trans_id = journal->alloc_trans_id;
+	jbd_journal_write_sb(journal);
+	r = jbd_write_sb(journal->jbd_fs);
+	if (r != EOK)
+		return r;
+
 	features_incompatible =
 		ext4_get32(&jbd_fs->inode_ref.fs->sb,
 			   features_incompatible);
@@ -1470,17 +1486,8 @@ int jbd_journal_stop(struct jbd_journal *journal)
 	ext4_set32(&jbd_fs->inode_ref.fs->sb,
 			features_incompatible,
 			features_incompatible);
-	r = ext4_sb_write(jbd_fs->bdev,
+	return ext4_sb_write(jbd_fs->bdev,
 			&jbd_fs->inode_ref.fs->sb);
-	if (r != EOK)
-		return r;
-
-	journal->start = 0;
-	/* Preserve the next transaction generation across clean mounts. Resetting
-	 * this to zero lets recovery accept stale records from a prior session. */
-	journal->trans_id = journal->alloc_trans_id;
-	jbd_journal_write_sb(journal);
-	return jbd_write_sb(journal->jbd_fs);
 }
 
 /**@brief  Allocate a block in the journal.
@@ -1923,6 +1930,7 @@ static int jbd_journal_prepare(struct jbd_journal *journal,
 			ext4_free(jbd_buf);
 			continue;
 		}
+		ext4_port_block_journaled(jbd_buf->block_rec->lba);
 		checksum = jbd_block_csum(journal->jbd_fs,
 					  jbd_buf->block.data,
 					  checksum,

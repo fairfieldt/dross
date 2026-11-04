@@ -46,6 +46,41 @@ entries (results/dross/rwfs-20261103/tuning). Its allocation failures return err
 through the adapter. Other library
 metadata and journal allocations use fsd's existing bounded process heap.
 
+## A root on an existing disk
+
+To make `/` a disk that already holds files, from Linux with the partition mounted: extract the root's
+files over it (a rootfs tar, `/bin/busybox` and its links), `mkdir -p dev proc sys tmp run root`, and
+`ln -s / disk` if programs use the older `/disk` paths. Then in `init.conf`, in place of `mount`:
+
+```
+channel disk
+channel rootup
+native usbd @disk=block
+native fsd @disk=block @rootfs=service @rootup=ready %writable=1 %epoch=$boot-epoch
+root rootfs rootup 60000
+```
+
+and start programs by path, as `start /bin/busybox sh /etc/rc`. `linux/mkroot.py` makes a new root image
+instead, which erases what's on the partition.
+
+## Capabilities for native programs
+
+A `@files=NAME` channel gives native programs a directory capability, with or without the kernel's mount. `%files-root=PATH`
+is what it reaches, `/` by default; it is read-only unless the mount is writable:
+
+```
+channel disk
+channel files
+native usbd @disk=block
+native fsd @disk=block @files=files %writable=1 %files-root=/home
+native PROGRAM @files=files
+```
+
+`dross_rt::protocol::filesystem` is the client. A directory reaches only what is below it. A path is relative, with no
+`..`, and fails if any part of it is a symbolic link, whether or not the link stays inside. `open_directory` gives a
+capability for a directory below, which can drop writing and can't regain it, to hand to another program. A file
+capability opened to read can't write. `linux/rwfs/native-files-test.py` checks all of this, and the disk from outside.
+
 ## Current operations and limits
 
 Writable mounts support file and directory creation, reads, writes, append,
@@ -62,11 +97,16 @@ snapshots for model and library access, with the separate bounded kernel cache.
 
 ## File mappings on a writable mount
 
-mmap and exec use one memory object per inode, which fsd owns and the kernel maps.
-fsd loads it a megabyte at a time between other requests, so a large file holds up
-neither the mount nor lookups. Mapping a file that is already mapped, or was run
-recently, makes no request. While the object exists, read and write go through it as
-well as the file, so it can't go stale and there is nothing to invalidate.
+mmap and exec use one memory object per inode, which fsd owns and the kernel maps. It starts with no memory behind it:
+a fault asks fsd for the 1 MiB around the page and waits, and fsd reads it between other requests, reading on ahead
+of a program going through the file in order. So mapping a file of any size takes no time and no memory, a large file
+holds up neither the mount nor lookups, and mapping a file already mapped, or run recently, makes no request. While the
+object exists, read and write go through it as well as the file, so it can't go stale and there is nothing to invalidate.
+
+A page that can't be read ends the program that touched it, with SIGBUS, whether it faulted itself or a system call
+did it for it (which returns EFAULT). What has been loaded stays until the last mapping goes: nothing evicts it, so a
+file read all the way through costs its size in memory until then. Read-only mounts still read a whole file when it
+is first mapped.
 
 What a shared mapping guarantees:
 
@@ -84,11 +124,11 @@ What a shared mapping guarantees:
   shrink the mapping stays valid and reads zero.
 - A private read-only mapping shares the object, so it sees later changes, as on Linux
   until a first write. A private writable mapping is a copy made when it is mapped.
-  The kernel's RAM tree (`/tmp`, `/run`) doesn't have shared writable mappings.
+  The kernel's RAM tree (`/run`, and `/tmp` without a writable root on disk) doesn't have
+  shared writable mappings.
 
-Each mapped file costs its whole size in memory, however little of it is touched:
-dross has no paging. A write-back hashes the whole object, so an fsync of a mapped
-writable file takes about a second per 5 GiB.
+A write-back hashes what has been loaded of a file mapped writable, so an fsync of one takes about a second per 5 GiB
+loaded.
 
 Each writable regular-file open description owns a separate channel capability.
 Reads, writes, fstat, truncation and metadata updates use that inode identity after
@@ -112,33 +152,57 @@ descriptions are active at once, including one per mapped file.
 
 WRITE completion means the USB transport completed, not that data is durable.
 FLUSH issues SCSI SYNCHRONIZE CACHE (10), with IMMED clear, and checks command
-status and zero residue. An unsupported flush or transport failure returns an
-error.
+status and zero residue. A transport failure returns an error, and so does a
+rejected flush, unless the disk also reports no write cache (MODE SENSE, asked only
+after the rejection), which leaves nothing to flush. Some USB sticks do this.
 
-A writable mount queues device writes in 32 MiB of memory, and a drain sends them in
-this order, with a flush after each step:
+A writable mount queues device writes in 32 MiB of memory. A commit sends part of them,
+with a flush after each step:
 
 1. file data and journal blocks, so a commit block never describes what isn't stable;
-2. commit blocks: if one is lost, replay stops there and ignores later transactions;
+2. commit blocks: if one is lost, replay stops there and ignores later transactions.
+
+Metadata for its home location and the journal's tail stay in the queue, where reads
+see them. A checkpoint commits and then sends those:
+
 3. metadata in its home location, the last version of each block;
 4. the journal's tail.
 
-Every committed transaction is checkpointed, so the journal is empty after a drain
-and replay only sees transactions of the current queue. Data for a block freed since
-the last drain drains first: replay could otherwise write an old metadata block over
-it. fsync, fdatasync, syncfs and sync drain and wait. Otherwise a drain comes within
-5 s, or when the queue or half the journal fills, so as on ext4 a crash can lose the
-last seconds of operations that weren't synced, and leaves the filesystem consistent
-with those operations in order. An error reported by a drain may therefore arrive on
-a later call than the write it belongs to.
+So replay can see every transaction since the last checkpoint. fsync, fdatasync, syncfs
+and sync commit and wait, which is two flushes. Otherwise a commit comes within 5 s, or
+when the queue fills, so as on ext4 a crash can lose the last seconds of operations that
+weren't synced, and leaves the filesystem consistent with those operations in order. A
+checkpoint comes within 30 s, when half the journal is used, when the queue is full of
+metadata, and at unmount. An error reported by a commit may arrive on a later call than
+the write it belongs to.
+
+A run of writes to open files shares one transaction, whichever files they go to. Any
+other operation that isn't a read ends it, as does a sync, the 5 s timer, or a transaction of
+an eighth of the journal. Nothing else joins it: a call that fails can abort its
+transaction, which would take the run's metadata with it.
+
+File data can't go just anywhere. Data for a block freed since the last commit waits for
+a commit, or a crash could show it in the file that held the block. Data for a block
+journaled since the last checkpoint waits for a checkpoint, or replay could write old
+metadata over it.
+
+The reverse also matters: metadata for a block whose data is still queued first sends that
+data with a commit, as a transaction waiting to commit may still say it is a file's.
 
 The adapter refuses device writes independently when mounted read-only. It latches
-block I/O failures and detected metadata checksum failures, returns EIO for those
-failures and refuses subsequent writes. This also
+write and flush failures, failed reads of metadata and detected metadata checksum
+failures, returns EIO for those failures and refuses subsequent writes. A failed read of
+a file's own data is not latched, as on Linux: that read gets EIO, a program touching a
+mapped page there gets SIGBUS, and the rest of the disk goes on working. A full disk
+gets ENOSPC and works again once there is room. This also
 covers library paths that do not propagate every lower-level write failure.
 After an I/O failure, remount and recovery are required. An error may follow a
 partially completed write; recovery is not a promise of application-level atomicity.
 A device must truthfully implement SYNCHRONIZE CACHE for those guarantees to hold.
+
+A planned reboot (`reboot`, `reboot -f`, init.conf's `reboot`) asks each mount to finish: UNMOUNT writes back mappings,
+checkpoints, stops the journal and marks the disk clean, then fsd exits, and nothing needs replaying at the next mount. The
+kernel waits 20 s at most and resets anyway; a disk left unfinished is what a power cut leaves, and just as safe.
 
 ## Block channel
 
@@ -190,6 +254,13 @@ A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 | OPEN (14) | `u32 flags, path`, one transferred channel endpoint | none; endpoint becomes an open-inode service |
 | STAT (15) | path | inode information |
 | LINK (16) | `u32 old_len, old, new` | none |
+| STATFS (18) | none | `u64 blocks, free_blocks, inodes, free_inodes, block_size` |
+| UNMOUNT (19) | none | none, once the disk is clean; the server then exits |
+
+The kernel is this server's only client, so it counts its own requests that may change
+something, and asks for a file's details again only after one. A lookup beside a large
+read of a mapped file needs no request at all. The one exception is a mapped file's
+modification time when written back on the timer: it shows after the next change or msync.
 
 LIST entries are `u32 mode, uid, gid, u64 size, mtime_ns, inode,
 u16 name_len, target_len`, followed by name and symlink target.
@@ -200,8 +271,8 @@ SNAPSHOT relinquishes all fsd mappings/handles before transferring the backing.
 Open-inode endpoints accept READ (1: `u64 offset, u32 len`), WRITE (2: `u64 offset, data`), STAT (3), TRUNCATE (4: `u64 size`), SETATTR (5: `u32 mode,
 uid, gid`), TIMES (6: `u32 flags, u64 atime_ns, mtime_ns`), SYNC (7) and
 MAP (9: `u32 writable, u64 need`, one transferred channel). Their reply layouts match
-the corresponding mount operations. MAP's own answer comes on the transferred channel
-once the file has loaded: one message for each part of its memory, `i64 status,
+the corresponding mount operations. MAP's own answer comes on the transferred channel:
+one message for each part of its memory, `i64 status,
 u32 parts`, with a handle, in file order. That channel then acts as an open-inode
 endpoint, and its closing means nothing uses the memory.
 The peer closing releases the inode without a blocking kernel destructor.
@@ -220,6 +291,8 @@ It can't show that a physical disk or USB bridge honours SYNCHRONIZE CACHE, what
 during its write (writes are lost or kept whole, at the 512-byte blocks QEMU sends), or how a real Linux kernel, rather
 than e2fsck, reads the result. Removing either flush around the commit makes it fail.
 
+`linux/rwfs/lock-test.sh` checks fcntl locks between processes, and `linux/rwfs/sqlite-test.py` real SQLite: two writers in
+rollback and WAL modes, then power cuts during commits, every reported commit still there and integrity checks clean.
 `linux/rwfs/root-test.sh` checks ordinary tools as root over two boots, `linux/rwfs/map-test.sh` shared mappings between
 two processes over two boots, `linux/rwfs/large-map.sh` a large mapping with lookups beside it, and
 `linux/rwfs/bench.py` throughput, counting flushes at the disk.

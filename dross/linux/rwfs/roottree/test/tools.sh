@@ -12,12 +12,19 @@ if [ "$1" = write ]; then
     df /tmp | tail -1
     mount > /tmp/mounts; cat /tmp/mounts
     check 'grep -q " on / type ext4 (rw)" /tmp/mounts'
-    check 'grep -q "/tmp" /tmp/mounts'
+    # /tmp is on the disk, with no limit of its own and shared mappings.
+    check '! grep -q " /tmp " /proc/mounts'
+    check '[ "$(stat -c %a /tmp)" = 1777 ]'
+    dd if=/dev/zero of=/tmp/big bs=1M count=16 2>/dev/null
+    check '[ "$(wc -c < /tmp/big)" = 16777216 ]'
+    rm /tmp/big
+    check '/test/maptest /tmp'
     # The kernel's directories are the kernel's.
     check '[ -c /dev/null ] || [ -e /dev/null ]'
-    echo in-ram > /tmp/x; check '[ "$(cat /tmp/x)" = in-ram ]'
+    echo from-tmp > /tmp/x; check '[ "$(cat /tmp/x)" = from-tmp ]'
     check 'mv /tmp/x /root/moved-from-tmp'
-    check '[ "$(cat /root/moved-from-tmp)" = in-ram ] && [ ! -e /tmp/x ]'
+    check '[ "$(cat /root/moved-from-tmp)" = from-tmp ] && [ ! -e /tmp/x ]'
+    mkdir -p /tmp/d/e; echo leftover > /tmp/d/e/f; echo leftover > /tmp/leftover
     # Files anywhere you would expect.
     mkdir -p /root/a/b/c /var/log /home/user/docs /usr/local/bin
     check '[ -d /root/a/b/c ]'
@@ -63,6 +70,32 @@ if [ "$1" = write ]; then
     check '/usr/bin/dyntest'
     # Directories have a size, and the root its free space from statfs.
     check '[ "$(stat -c %s /root)" -ge 4096 ]'
+    # /proc: what free, ps and top read.
+    free > /tmp/free; cat /tmp/free
+    check '[ "$(grep -c "^Mem:" /tmp/free)" = 1 ] && [ "$(sed -n 2p /tmp/free | tr -s " " | cut -d" " -f2)" -gt 100000 ]'
+    sleep 30 & sleeper=$!
+    ps > /tmp/ps; cat /tmp/ps
+    check 'grep -q "fsd" /tmp/ps && grep -q "usbd" /tmp/ps'
+    check 'grep -q "^ *$sleeper .*sleep 30" /tmp/ps'
+    check 'grep -q "^ *$$ " /tmp/ps'
+    check '[ "$(tr "\\0" " " < /proc/$sleeper/cmdline)" = "sleep 30 " ]'
+    check '[ "$(cat /proc/$sleeper/comm)" = sleep ]'
+    check 'grep -q "^State:.S" /proc/$sleeper/status'
+    check '[ "$(cut -d" " -f4 /proc/$sleeper/stat)" = "$$" ]'
+    check '[ "$(readlink /proc/self/exe)" = /bin/busybox ]'
+    check '[ "$(readlink /proc/$$/cwd)" = "$(pwd)" ]'
+    check 'ls /proc | grep -q "^$sleeper$"'
+    check 'ls /proc/$sleeper | grep -q "^cmdline$"'
+    kill $sleeper; wait $sleeper 2>/dev/null || true
+    check '[ ! -e /proc/$sleeper ]'
+    check '[ ! -e /proc/nonesuch ]'
+    check 'head -1 /proc/meminfo | grep -q "^MemTotal: *[1-9]"'
+    check 'grep -q "^cpu " /proc/stat && grep -q "^btime " /proc/stat'
+    check '[ "$(cut -d. -f1 /proc/uptime)" -lt 3600 ]'
+    check '! touch /proc/newfile 2>/dev/null'
+    check 'uptime | grep -q load'
+    check 'top -b -n 1 > /tmp/top && grep -q "^Mem:" /tmp/top && grep -q "fsd" /tmp/top && grep -q "CPU" /tmp/top'
+    head -14 /tmp/top
     # Times come from a real clock now.
     now=$(date +%s); then=$(stat -c %Y /root/secret)
     check '[ $((now - then)) -lt 600 ] && [ $then -gt 1700000000 ]'
@@ -71,7 +104,9 @@ if [ "$1" = write ]; then
 else
     check '[ "$(cat /etc/hostname)" = hosted ]'
     check '[ "$(wc -l < /var/log/messages)" = 2 ]'
-    check '[ "$(cat /root/moved-from-tmp)" = in-ram ]'
+    check '[ "$(cat /root/moved-from-tmp)" = from-tmp ]'
+    check '[ -z "$(ls -A /tmp)" ]'
+    check '[ "$(stat -c %a /tmp)" = 1777 ]'
     check '[ "$(cat /root/a/uno)" = one ] && [ "$(cat /root/a/cc/three)" = three ] && [ "$(cat /root/a/replaced)" = new ]'
     check '[ "$(stat -c %a /root/secret)" = 600 ]'
     check '[ "$(/usr/local/bin/hello)" = ran-from-disk ]'
@@ -87,4 +122,8 @@ else
     sync
 fi
 [ "$failed" = 0 ] && say passed
-exit $failed
+[ "$failed" = 0 ] || exit 1
+# Ending the boot unmounts the disk: `reboot` here, `reboot -f` after the second boot, each checked from outside.
+if [ "$1" = write ]; then reboot; else reboot -f; fi
+sleep 30
+exit 1

@@ -139,6 +139,87 @@ static void coherence(const char *dir) {
     for (int i = 0; i < 100; i++) usleep(1000);
     sync();
 }
+/* A file mapped on demand: some of it in memory, some still only on the disk. */
+static void partly_loaded(const char *dir) {
+    enum { MIB = 1 << 20, SIZE = 5 * MIB };
+    char path[256];
+    snprintf(path, sizeof path, "%s/partly", dir);
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    CHECK(fd >= 0);
+    static unsigned char block[SIZE], back[SIZE];
+    for (int i = 0; i < SIZE; i++) block[i] = (unsigned char)(i / 4096 * 7 + i);
+    CHECK(pwrite(fd, block, SIZE, 0) == SIZE);
+    /* Through a new description, so that this is the file and not what was just written. */
+    fsync(fd);
+    unsigned char *a = mmap(0, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(a != MAP_FAILED);
+    /* Only the second megabyte comes in. */
+    CHECK(a[MIB + 5] == block[MIB + 5]);
+    /* A read across what is loaded and what isn't must be whole: a short read looks like the end of the file. */
+    CHECK(pread(fd, back, 3 * MIB, MIB / 2) == 3 * MIB && !memcmp(back, block + MIB / 2, 3 * MIB));
+    /* A store in a loaded part shows in a read at once; a write to a part not loaded shows when that part comes in. */
+    a[MIB + 9] = 0xa5;
+    CHECK(pread(fd, back, 1, MIB + 9) == 1 && back[0] == 0xa5);
+    block[MIB + 9] = 0xa5;
+    block[3 * MIB + 3] = 0x5a;
+    CHECK(pwrite(fd, block + 3 * MIB + 3, 1, 3 * MIB + 3) == 1);
+    CHECK(a[3 * MIB + 3] == 0x5a);
+    /* And a write to a loaded part shows in the mapping. */
+    block[MIB + 11] = 0x3c;
+    CHECK(pwrite(fd, block + MIB + 11, 1, MIB + 11) == 1 && a[MIB + 11] == 0x3c);
+    /* Stores beside a write are kept: the chunk isn't called clean. */
+    a[MIB + 13] = 0x77;
+    block[MIB + 13] = 0x77;
+    CHECK(msync(a, SIZE, MS_SYNC) == 0);
+    CHECK(pread(fd, back, SIZE, 0) == SIZE && !memcmp(back, block, SIZE));
+    /* Truncated in the part not loaded, then in the part that is; grown again, it's zero. */
+    CHECK(ftruncate(fd, 4 * MIB + 100) == 0);
+    CHECK(ftruncate(fd, MIB + 100) == 0);
+    CHECK(a[MIB + 200] == 0);
+    CHECK(ftruncate(fd, 2 * MIB) == 0);
+    CHECK(pread(fd, back, MIB, MIB) == MIB && !memcmp(back, block + MIB, 100));
+    int zeros = 1;
+    for (int i = 100; i < MIB; i++) if (back[i]) zeros = 0;
+    CHECK(zeros);
+    munmap(a, SIZE);
+    /* A program's own file: read through memory, copied by a private mapping, across a fork. */
+    unsigned char *p = mmap(0, 2 * MIB, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    CHECK(p != MAP_FAILED && p[MIB + 50] == block[MIB + 50]);
+    p[0] = 0x11;
+    CHECK(pread(fd, back, 1, 0) == 1 && back[0] != 0x11);
+    munmap(p, 2 * MIB);
+    unsigned char *ro = mmap(0, 2 * MIB, PROT_READ, MAP_PRIVATE, fd, 0);
+    pid_t c = fork();
+    if (c == 0) _exit(ro[MIB + 60] == block[MIB + 60] ? 0 : 1);
+    int status;
+    waitpid(c, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* The kernel reading a page of it for a system call, not yet loaded in this mapping's clusters. */
+    int out = open(path, O_RDWR);
+    char other[256];
+    snprintf(other, sizeof other, "%s/copied", dir);
+    int w = open(other, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    munmap(ro, 2 * MIB);
+    ro = mmap(0, 2 * MIB, PROT_READ, MAP_SHARED, out, 0);
+    CHECK(write(w, ro + MIB + 4096, 4096) == 4096);
+    close(w);
+    w = open(other, O_RDONLY);
+    /* (Truncated above: past the first hundred bytes of this megabyte, zero.) */
+    static const unsigned char nothing[4096];
+    CHECK(read(w, back, 4096) == 4096 && !memcmp(back, nothing, 4096));
+    close(w);
+    munmap(ro, 2 * MIB);
+    close(out);
+    close(fd);
+}
+static long free_kb(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[128];
+    long kb = -1;
+    while (f && fgets(line, sizeof line, f)) if (sscanf(line, "MemFree: %ld", &kb) == 1) break;
+    if (f) fclose(f);
+    return kb;
+}
 static void large(const char *path) {
     struct stat st;
     if (stat(path, &st)) { perror(path); exit(1); }
@@ -151,35 +232,66 @@ static void large(const char *path) {
     if (prober == 0) {
         /* Beside the mapping: lookups in the same mount, and listing its directory. */
         close(pipefd[1]);
-        double worst = 0, sum = 0;
-        long count = 0;
+        /* While only reading goes on, and then with this changing the filesystem too: the parent says when. */
+        double worst[2] = {0}, sum[2] = {0}, worst_change = 0, sum_change = 0;
+        long count[2] = {0};
+        int changing = 0;
         fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
         char c;
-        while (read(pipefd[0], &c, 1) != 0) {
+        char other[300], temp[300];
+        snprintf(temp, sizeof temp, "%s/prober", dir);
+        for (;;) {
+            ssize_t got = read(pipefd[0], &c, 1);
+            if (got == 0) break;
+            if (got == 1) changing = 1;
+            /* As ls -l does. */
             double t0 = now();
             struct stat s;
             stat(dir, &s);
             DIR *d = opendir(dir);
-            if (d) { while (readdir(d)) {} closedir(d); }
+            if (d) {
+                struct dirent *e;
+                while ((e = readdir(d))) { snprintf(other, sizeof other, "%s/%s", dir, e->d_name); lstat(other, &s); }
+                closedir(d);
+            }
             double t = now() - t0;
-            if (t > worst) worst = t;
-            sum += t;
-            count++;
+            if (t > worst[changing]) worst[changing] = t;
+            sum[changing] += t;
+            count[changing]++;
+            usleep(2000);
+            if (!changing) continue;
+            t0 = now();
+            int f = open(temp, O_CREAT | O_WRONLY, 0644);
+            if (f >= 0) { close(f); unlink(temp); }
+            t = now() - t0;
+            if (t > worst_change) worst_change = t;
+            sum_change += t;
             usleep(2000);
         }
-        printf("maptest: beside it, %ld stat+readdir: worst %.1f ms, mean %.2f ms\n", count, worst * 1000, sum / count * 1000);
+        for (int i = 0; i < 2; i++)
+            printf("maptest: beside it, %s, %ld listings with lstat: worst %.1f ms, mean %.2f ms\n", i ? "changing files too" : "only reading", count[i], worst[i] * 1000, count[i] ? sum[i] / count[i] * 1000 : 0);
+        printf("maptest: beside it, %ld create+unlink: worst %.1f ms, mean %.2f ms\n", count[1], worst_change * 1000, count[1] ? sum_change / count[1] * 1000 : 0);
         fflush(stdout);
         _exit(0);
     }
     close(pipefd[0]);
     int fd = open(path, O_RDONLY);
+    long before = free_kb();
     double t0 = now();
     void *a = mmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     double t1 = now();
     if (a == MAP_FAILED) { perror("mmap"); exit(1); }
-    printf("maptest: first mmap of %lld MiB: %.2f s, %.0f MiB/s\n", (long long)st.st_size >> 20, t1 - t0, (st.st_size >> 20) / (t1 - t0));
+    printf("maptest: first mmap of %lld MiB: %.2f s, %.0f MiB/s, %ld MiB of memory taken\n", (long long)st.st_size >> 20, t1 - t0, (st.st_size >> 20) / (t1 - t0), (before - free_kb()) / 1024);
+    t1 = now();
+    volatile unsigned char one = ((unsigned char *)a)[st.st_size / 2];
+    (void)one;
+    printf("maptest: one page from its middle: %.1f ms, %ld MiB of memory taken\n", (now() - t1) * 1000, (before - free_kb()) / 1024);
+    t1 = now();
     uint64_t sum = 0;
-    for (off_t i = 0; i < st.st_size; i += 4096) sum += ((unsigned char *)a)[i];
+    for (off_t i = 0; i < st.st_size; i += 4096) {
+        sum += ((unsigned char *)a)[i];
+        if (i == st.st_size / 2 / 4096 * 4096 && write(pipefd[1], "c", 1) != 1) failures++;
+    }
     printf("maptest: touching every page %.2f s, sum %llu\n", now() - t1, (unsigned long long)sum);
     double t2 = now();
     void *b = mmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
@@ -224,7 +336,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 2 && !strcmp(argv[2], "large")) large(argv[1]);
     else if (argc > 2 && !strcmp(argv[2], "verify")) verify(argv[1]);
-    else coherence(argv[1]);
+    else { coherence(argv[1]); partly_loaded(argv[1]); }
     printf("maptest: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

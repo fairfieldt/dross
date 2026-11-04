@@ -1,5 +1,6 @@
 //! System calls (`dross-abi` describes the interface).
 
+use core::sync::atomic::AtomicU32;
 use dross_abi::{sys as n, Error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -232,6 +233,22 @@ pub fn notify_wait(h: Handle, deadline: u64) -> Result<u64> {
     syscall(n::NOTIFY_WAIT, [h.0 as u64, deadline, 0, 0, 0, 0])
 }
 
+/// Sleeps while `word` holds `expected`, until `unpark` or the deadline. ShouldWait if it doesn't hold it.
+/// A wake may have no matching change, so check the word in a loop.
+pub fn park(word: &AtomicU32, expected: u32, deadline: u64) -> Result<()> {
+    park_address(word.as_ptr() as u64, expected, deadline)
+}
+
+/// `park` by address. The kernel checks the address.
+pub fn park_address(address: u64, expected: u32, deadline: u64) -> Result<()> {
+    syscall(n::PARK, [address, expected as u64, deadline, 0, 0, 0]).map(|_| ())
+}
+
+/// Wakes up to `count` threads parked on `word`, oldest first. Returns how many.
+pub fn unpark(word: &AtomicU32, count: u64) -> Result<u64> {
+    syscall(n::UNPARK, [word.as_ptr() as u64, count, 0, 0, 0, 0])
+}
+
 pub fn resource_sub(r: Handle, base: u64, size: u64) -> Result<Handle> {
     syscall(n::RESOURCE_SUB, [r.0 as u64, base, size, 0, 0, 0]).map(|h| Handle(h as u32))
 }
@@ -310,6 +327,21 @@ pub fn unix_mount(system: Handle, service: Handle, path: &str) -> Result<()> {
 /// The memory of a file in the Unix tree, to start as a program. Needs the system resource; Unix kernels only.
 pub fn unix_image(system: Handle, path: &str) -> Result<Handle> {
     syscall(n::UNIX_IMAGE, [system.0 as u64, path.as_ptr() as u64, path.len() as u64, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+
+/// Memory with no frames yet: a fault on it asks on `pager` (`u64 id, u64 cluster`), for `mem_supply` to answer.
+pub fn mem_create_paged(size: u64, pager: Handle, id: u64) -> Result<Handle> {
+    syscall(n::MEM_CREATE_PAGED, [size, pager.0 as u64, id, 0, 0, 0]).map(|h| Handle(h as u32))
+}
+
+/// Gives paged memory its pages at `offset`, from `source`.
+pub fn mem_supply(memory: Handle, offset: u64, source: &[u8]) -> Result<()> {
+    syscall(n::MEM_SUPPLY, [memory.0 as u64, offset, source.as_ptr() as u64, source.len() as u64, 0, 0]).map(|_| ())
+}
+
+/// Tells those waiting on the cluster at `offset` that it can't be had.
+pub fn mem_supply_failed(memory: Handle, offset: u64) -> Result<()> {
+    syscall(n::MEM_SUPPLY, [memory.0 as u64, offset, 0, 0, 0, 0]).map(|_| ())
 }
 
 pub fn unix_net_register(system: Handle, service: Handle) -> Result<()> {

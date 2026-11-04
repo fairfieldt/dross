@@ -19,7 +19,7 @@ struct Buffers {
     session: u32,
 }
 pub struct Pty {
-    id: u32,
+    pub id: u32,
     pub node: Arc<vfs::Node>,
     buffers: WaitCell<Buffers>,
 }

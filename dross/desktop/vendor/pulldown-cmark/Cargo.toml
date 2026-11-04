@@ -1,0 +1,24 @@
+[package]
+name = "pulldown-cmark"
+version = "0.13.6"
+edition = "2021"
+license = "MIT"
+description = "pulldown-cmark's parser without std: see PROVENANCE.md"
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+bitflags = { version = "2", default-features = false }
+memchr = { version = "2.5", default-features = false, features = ["alloc"] }
+unicase = { version = "2.6", default-features = false }
+
+[lints.rust]
+# Upstream's optional features, which this copy does not have.
+unexpected_cfgs = "allow"
+
+[lints.clippy]
+# Upstream's style.
+all = "allow"
+pedantic = "allow"
