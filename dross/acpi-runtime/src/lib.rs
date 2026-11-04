@@ -9,6 +9,7 @@ use core::{
 };
 
 mod callbacks;
+pub mod control;
 mod work;
 #[cfg(test)]
 static TEST_QUEUE_LOCK: spin::Mutex<()> = spin::Mutex::new(());
@@ -97,9 +98,25 @@ unsafe extern "C" {
     fn dross_acpi_install_power_button() -> Status;
     fn dross_acpi_remove_handlers();
     fn uacpi_set_interrupt_model(model: u32) -> Status;
+    fn dross_acpi_s3_prepare(vector: u32) -> Status;
+    fn dross_acpi_s3_arm(values: *mut SleepValues) -> Status;
+    fn dross_acpi_s3_rtc_enable() -> Status;
+    fn dross_acpi_s3_restore_enable() -> Status;
+    fn dross_acpi_s3_finish() -> Status;
+    fn dross_acpi_rtc_alarm_fields() -> u16;
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SleepValues {
+    pub a: u64,
+    pub b: u64,
 }
 fn check(status: Status) -> Result<()> {
     if status == OK { Ok(()) } else { Err(status) }
+}
+fn operation_status(status: Status) -> Result<()> {
+    check(status)?;
+    host().cancellation_error().map_or(Ok(()), Err)
 }
 
 /// A single global interpreter. The token cannot be moved between threads and
@@ -194,6 +211,55 @@ impl Runtime {
     /// Execute queued GPE/Notify callbacks outside interrupt context on CPU 0.
     pub fn drain_work(&mut self) -> usize {
         work::drain()
+    }
+    /// Pause the host's SCI source before draining. Check the host deadline
+    /// between batches as well as in interpreter and synchronization callbacks.
+    pub fn drain_work_bounded(&mut self) -> Result<()> {
+        loop {
+            if let Some(error) = host().cancellation_error() {
+                return Err(error);
+            }
+            let count = work::drain_checked(|| host().cancellation_error().map_or(Ok(()), Err))?;
+            if let Some(error) = host().cancellation_error() {
+                return Err(error);
+            }
+            if count == 0 {
+                return Ok(());
+            }
+        }
+    }
+    /// Snapshot fixed registers/FACS and run strict optional _PTS(3)/_SST(3).
+    /// A failed preparation may require finish_s3 before normal SCI resumes.
+    pub fn prepare_s3(&mut self, vector: u32) -> Result<()> {
+        if !self.initialized {
+            return Err(INVALID_ARGUMENT);
+        }
+        unsafe { operation_status(dross_acpi_s3_prepare(vector)) }
+    }
+    /// Set wake GPEs and SLP_TYP, always with SLP_EN clear. Returned values
+    /// include SLP_EN for a separate privileged coordinator; none are written.
+    pub fn arm_s3(&mut self) -> Result<SleepValues> {
+        let mut values = SleepValues::default();
+        unsafe {
+            operation_status(dross_acpi_s3_arm(&mut values))?;
+        }
+        Ok(values)
+    }
+    /// Only fixed-register enable/readback: no AML or allocation after RTC arm.
+    pub fn enable_rtc_wake(&mut self) -> Result<()> {
+        unsafe { operation_status(dross_acpi_s3_rtc_enable()) }
+    }
+    pub fn restore_sleep_enables(&mut self) -> Result<()> {
+        unsafe { operation_status(dross_acpi_s3_restore_enable()) }
+    }
+    /// Restore S0, strict _WAK, runtime GPEs, saved enables and FACS. On failure
+    /// the snapshot remains owned so an explicit Abort can retry restoration.
+    pub fn finish_s3(&mut self) -> Result<()> {
+        unsafe { operation_status(dross_acpi_s3_finish()) }
+    }
+    pub fn rtc_alarm_fields(&self) -> (u8, u8) {
+        let fields = unsafe { dross_acpi_rtc_alarm_fields() };
+        (fields as u8, (fields >> 8) as u8)
     }
     pub fn namespace_initialized(&self) -> bool {
         self.initialized

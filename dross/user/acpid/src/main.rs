@@ -5,6 +5,7 @@
 #![no_main]
 extern crate alloc;
 
+mod control;
 mod platform;
 use acpi_runtime::Runtime;
 use alloc::boxed::Box;
@@ -88,6 +89,14 @@ fn main(handle: Handle) -> i32 {
         return 1;
     }
     host.startup_complete();
+    let mut control = match control::Control::new(&b, host, &runtime) {
+        Ok(control) => control,
+        Err(status) => {
+            println!("acpid: private preparation configuration failed {status}");
+            ready(&b, status, loaded, runtime.namespace_initialized());
+            return 1;
+        }
+    };
     ready(&b, 0, loaded, runtime.namespace_initialized());
     println!(
         "acpid: firmware ready, initialized={}",
@@ -95,7 +104,10 @@ fn main(handle: Handle) -> i32 {
     );
     let wake = sys::notify_create().expect("ACPI idle timer");
     loop {
-        if initialize {
+        if let Some(control) = &mut control {
+            control.step(&mut runtime);
+        }
+        if initialize && control.as_ref().is_none_or(|c| c.running()) {
             host.poll_irqs();
             runtime.drain_work();
         }

@@ -62,32 +62,34 @@ fn main() {
         run(cc.arg("-c").arg(&source).arg("-o").arg(&object));
         objects.push(object);
     }
-    let object = out.join("shim.o");
-    let mut cc = Command::new(&clang);
-    cc.args([
-        "-std=c11",
-        "-O2",
-        "-ffreestanding",
-        "-fPIC",
-        "-fno-stack-protector",
-        "-DUACPI_USE_BUILTIN_STRING",
-        "-include",
-        "dross_arch_hooks.h",
-        "-Ivendor/uacpi/include",
-    ]);
-    if target == "x86_64-unknown-none" {
+    for source in ["shim.c", "sleep_control.c"] {
+        let object = out.join(format!("{source}.o"));
+        let mut cc = Command::new(&clang);
         cc.args([
-            "--target=x86_64-none-elf",
-            "-mno-red-zone",
-            "-mno-sse",
-            "-mno-sse2",
-            "-mno-mmx",
+            "-std=c11",
+            "-O2",
+            "-ffreestanding",
+            "-fPIC",
+            "-fno-stack-protector",
+            "-DUACPI_USE_BUILTIN_STRING",
+            "-include",
+            "dross_arch_hooks.h",
+            "-Ivendor/uacpi/include",
         ]);
-    } else {
-        cc.arg(format!("--target={target}"));
+        if target == "x86_64-unknown-none" {
+            cc.args([
+                "--target=x86_64-none-elf",
+                "-mno-red-zone",
+                "-mno-sse",
+                "-mno-sse2",
+                "-mno-mmx",
+            ]);
+        } else {
+            cc.arg(format!("--target={target}"));
+        }
+        run(cc.arg("-c").arg(source).arg("-o").arg(&object));
+        objects.push(object);
     }
-    run(cc.arg("-c").arg("shim.c").arg("-o").arg(&object));
-    objects.push(object);
     let archive = out.join("libuacpi.a");
     run(Command::new(ar).arg("crs").arg(&archive).args(&objects));
     println!("cargo:rustc-link-search=native={}", out.display());
@@ -95,6 +97,7 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/uacpi/source");
     println!("cargo:rerun-if-changed=vendor/uacpi/include");
     println!("cargo:rerun-if-changed=shim.c");
+    println!("cargo:rerun-if-changed=sleep_control.c");
     println!("cargo:rerun-if-changed=dross_arch_hooks.h");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=AR");

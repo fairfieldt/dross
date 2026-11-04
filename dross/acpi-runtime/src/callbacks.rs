@@ -76,6 +76,10 @@ extern "C" fn uacpi_kernel_get_nanoseconds_since_boot() -> u64 {
     host().now_ns()
 }
 #[unsafe(no_mangle)]
+extern "C" fn dross_acpi_operation_status() -> Status {
+    host().cancellation_error().unwrap_or(OK)
+}
+#[unsafe(no_mangle)]
 extern "C" fn uacpi_kernel_stall(us: u8) {
     host().stall_us(us);
 }

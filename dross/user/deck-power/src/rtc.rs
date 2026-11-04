@@ -41,7 +41,7 @@ impl Time {
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Saved {
     control: u8,
     second: u8,
@@ -70,6 +70,7 @@ pub struct Rtc<I> {
     timeout_us: u64,
     day_alarm: Option<u8>,
     month_alarm: Option<u8>,
+    pending_restore: Option<Saved>,
 }
 impl<I: RtcIo> Rtc<I> {
     /// Alarm register indices are the FADT's DAY_ALRM/MON_ALRM (zero = absent).
@@ -82,6 +83,7 @@ impl<I: RtcIo> Rtc<I> {
             timeout_us,
             day_alarm: (day_alarm != 0).then_some(day_alarm),
             month_alarm: (month_alarm != 0).then_some(month_alarm),
+            pending_restore: None,
         }
     }
     pub fn into_inner(self) -> I {
@@ -197,6 +199,9 @@ impl<I: RtcIo> Rtc<I> {
     /// alarm date fields are set to don't-care so midnight/month rollover is
     /// valid. All original alarm/configuration fields are retained for cancel.
     pub fn arm_relative(&mut self, seconds: u32) -> Result<ArmedAlarm> {
+        if self.pending_restore.is_some() {
+            return Err(Error::AlarmStillArmed);
+        }
         if !(2..=3600).contains(&seconds) {
             return Err(Error::Range);
         }
@@ -218,6 +223,9 @@ impl<I: RtcIo> Rtc<I> {
             day: saved.day.map(|_| 0xff),
             month: saved.month.map(|_| 0xff),
         };
+        // Retain the original even when the initial programming or rollback
+        // fails before an ArmedAlarm token can be returned.
+        self.pending_restore = Some(saved);
         let result = (|| {
             self.program(desired, start)?;
             if self.read(0x0a, start)? & 0x80 != 0
@@ -230,6 +238,7 @@ impl<I: RtcIo> Rtc<I> {
         if let Err(error) = result {
             let rollback = self.io.now_us();
             return if self.program(saved, rollback).is_ok() {
+                self.pending_restore = None;
                 Err(error)
             } else {
                 Err(Error::RollbackFailed)
@@ -242,8 +251,26 @@ impl<I: RtcIo> Rtc<I> {
         })
     }
     pub fn cancel(&mut self, alarm: ArmedAlarm) -> Result<()> {
+        self.cancel_checked(&alarm)
+    }
+    /// Keep the caller's token and our snapshot on failure so Abort can retry.
+    pub fn cancel_checked(&mut self, alarm: &ArmedAlarm) -> Result<()> {
+        if self.pending_restore != Some(alarm.saved) {
+            return Err(Error::Readback);
+        }
         let start = self.io.now_us();
-        self.program(alarm.saved, start)
+        self.program(alarm.saved, start)?;
+        self.pending_restore = None;
+        Ok(())
+    }
+    /// Retry the retained original, including a failed arm which returned no
+    /// token. A failed full restore still independently attempts to clear AIE.
+    pub fn recover(&mut self) -> Result<()> {
+        if let Some(saved) = self.pending_restore {
+            self.recover_disarmed(saved)?;
+            self.pending_restore = None;
+        }
+        Ok(())
     }
     fn recover_disarmed(&mut self, saved: Saved) -> Result<()> {
         let start = self.io.now_us();
@@ -288,14 +315,14 @@ impl<I: RtcIo> Rtc<I> {
             Ok(alarm) => alarm,
             Err(error) => {
                 if error == Error::RollbackFailed {
-                    self.recover_disarmed(saved)?;
+                    self.recover()?;
                 }
                 return Err(error);
             }
         };
         let target = alarm.target;
         if let Err(error) = self.cancel(alarm) {
-            self.recover_disarmed(saved)?;
+            self.recover()?;
             return Err(error);
         }
         let start = self.io.now_us();
@@ -663,5 +690,28 @@ mod tests {
         let mut rtc = Rtc::new(io, 100, 0xd, 0);
         assert_eq!(rtc.check_relative(30).unwrap_err(), Error::RollbackFailed);
         assert_eq!(rtc.io.regs[0xb] & 0x20, 0);
+    }
+    #[test]
+    fn failed_cancel_and_failed_arm_retain_original_for_retry() {
+        let mut rtc = Rtc::new(Io::new(2, 0x10, 0, 0), 100, 0xd, 0);
+        let original = rtc.io.regs;
+        let alarm = rtc.arm_relative(20).unwrap();
+        rtc.io.readback_fault = true;
+        rtc.io.persistent_readback_fault = true;
+        assert_eq!(rtc.cancel_checked(&alarm), Err(Error::Readback));
+        assert!(rtc.pending_restore.is_some());
+        assert!(rtc.arm_relative(20).is_err());
+        rtc.io.readback_fault = false;
+        rtc.cancel_checked(&alarm).unwrap();
+        assert_eq!(rtc.io.regs, original);
+        rtc.io.writes.clear();
+        rtc.io.readback_fault = true;
+        rtc.io.persistent_readback_fault = true;
+        assert_eq!(rtc.arm_relative(20).unwrap_err(), Error::RollbackFailed);
+        assert!(rtc.pending_restore.is_some());
+        rtc.io.readback_fault = false;
+        rtc.recover().unwrap();
+        assert_eq!(rtc.io.regs, original);
+        assert!(rtc.pending_restore.is_none());
     }
 }

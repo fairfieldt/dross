@@ -1,3 +1,121 @@
+/// Exact read-only grants are independent of interpreter state and hardware.
+pub(crate) mod scoped_ro {
+    pub const VM_FLAGS: u64 = 1;
+    pub const WRITABLE: bool = false;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Grant {
+        pub page: u64,
+        pub size: u64,
+        pub exact: u64,
+        pub len: u64,
+    }
+    fn number(value: &str) -> Option<u64> {
+        if value.is_empty() || value.starts_with('+') {
+            return None;
+        }
+        match value.strip_prefix("0x") {
+            Some(v) => u64::from_str_radix(v, 16).ok(),
+            None => value.parse().ok(),
+        }
+    }
+    impl Grant {
+        pub fn parse(name: &str) -> Option<Self> {
+            let mut fields = name.strip_prefix("region-ro/")?.split('/');
+            let grant = Self {
+                page: number(fields.next()?)?,
+                size: number(fields.next()?)?,
+                exact: number(fields.next()?)?,
+                len: number(fields.next()?)?,
+            };
+            if fields.next().is_some()
+                || grant.page % 4096 != 0
+                || grant.size == 0
+                || grant.size % 4096 != 0
+                || grant.len == 0
+                || grant.exact < grant.page
+            {
+                return None;
+            }
+            if grant.exact.checked_add(grant.len)? > grant.page.checked_add(grant.size)? {
+                return None;
+            }
+            Some(grant)
+        }
+        #[allow(dead_code)] // Also used by the independent read-only NVS fixture.
+        pub fn contains(self, address: u64, length: u64) -> bool {
+            address >= self.exact
+                && address
+                    .checked_add(length)
+                    .zip(self.exact.checked_add(self.len))
+                    .is_some_and(|(end, limit)| end <= limit)
+        }
+        pub fn mapped_exact(self, mapped_page: u64) -> Option<u64> {
+            mapped_page.checked_add(self.size)?;
+            mapped_page.checked_add(self.exact.checked_sub(self.page)?)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn exact_read_only_view_excludes_other_bytes_in_the_mapped_page() {
+            let g = Grant::parse("region-ro/0x7cf7a000/0x1000/0x7cf7a0f0/1").unwrap();
+            assert!(g.contains(0x7cf7a0f0, 1));
+            assert!(!g.contains(0x7cf7a0ef, 1));
+            assert!(!g.contains(0x7cf7a0f0, 2));
+            assert_eq!(g.mapped_exact(0x100000), Some(0x1000f0));
+            assert_eq!(VM_FLAGS, 1);
+            assert_eq!(VM_FLAGS & 2, 0);
+            assert!(!WRITABLE);
+        }
+        #[test]
+        fn decimal_and_multiple_pages_have_the_same_checked_contract() {
+            let g = Grant::parse("region-ro/4096/8192/8192/4096").unwrap();
+            assert_eq!((g.page, g.size, g.exact, g.len), (4096, 8192, 8192, 4096));
+            assert!(g.contains(12287, 1));
+            assert!(!g.contains(12288, 1));
+        }
+        #[test]
+        fn malformed_arity_permissions_and_numbers_never_become_grants() {
+            for name in [
+                "region/4096/4096/4096/1",
+                "region-ro/4096/4096/4096",
+                "region-ro/4096/4096/4096/1/1",
+                "region-ro//4096/4096/1",
+                "region-ro/+4096/4096/4096/1",
+                "region-ro/0x/4096/4096/1",
+                "region-ro/4096/4096/no/1",
+            ] {
+                assert_eq!(Grant::parse(name), None, "{name}");
+            }
+        }
+        #[test]
+        fn alignment_empty_ranges_and_outside_exact_views_are_rejected() {
+            for name in [
+                "region-ro/4097/4096/4097/1",
+                "region-ro/4096/4097/4096/1",
+                "region-ro/4096/0/4096/1",
+                "region-ro/4096/4096/4096/0",
+                "region-ro/4096/4096/4095/1",
+                "region-ro/4096/4096/8191/2",
+            ] {
+                assert_eq!(Grant::parse(name), None, "{name}");
+            }
+        }
+        #[test]
+        fn physical_and_virtual_wraparound_cannot_extend_a_grant() {
+            assert!(
+                Grant::parse("region-ro/0xfffffffffffff000/0x1000/0xfffffffffffff000/1").is_none()
+            );
+            assert!(Grant::parse("region-ro/0/4096/1/18446744073709551615").is_none());
+            let g = Grant::parse("region-ro/4096/4096/4096/1").unwrap();
+            assert_eq!(g.mapped_exact(u64::MAX - 4095), None);
+            assert!(!g.contains(4096, u64::MAX));
+        }
+    }
+}
+// End of standalone scoped_ro parser/tests.
+
 use acpi_runtime::{
     Host, INVALID_ARGUMENT, InterruptHandler, NOT_FOUND, PciAddress, Result, Status, TIMEOUT,
 };
@@ -21,10 +139,13 @@ impl Region {
         address >= self.base
             && address
                 .checked_add(length as u64)
-                .is_some_and(|end| end <= self.base + self.len)
+                .zip(self.base.checked_add(self.len))
+                .is_some_and(|(end, limit)| end <= limit)
     }
     fn pointer(&self, address: u64) -> *mut c_void {
-        (self.at + address - self.base) as *mut c_void
+        self.at
+            .checked_add(address.checked_sub(self.base).expect("ACPI physical view"))
+            .expect("ACPI virtual view") as *mut c_void
     }
 }
 struct Irq {
@@ -109,6 +230,20 @@ impl Platform {
                         writable,
                     });
                 }
+            } else if name.starts_with("region-ro/") {
+                let grant = scoped_ro::Grant::parse(name).expect("ACPI exact read-only grant");
+                let memory = sys::mem_physical(*handle, grant.page, grant.size)
+                    .expect("ACPI scoped read-only memory");
+                let at = sys::vm_map(memory, 0, grant.size, 0, scoped_ro::VM_FLAGS)
+                    .expect("ACPI read-only mapping");
+                let _ = sys::close(memory);
+                let _ = sys::close(*handle);
+                regions.push(Region {
+                    base: grant.exact,
+                    len: grant.len,
+                    at: grant.mapped_exact(at).expect("ACPI exact virtual range"),
+                    writable: scoped_ro::WRITABLE,
+                });
             } else if let Some(info) = name.strip_prefix("region/") {
                 let (base, size) = info.split_once('/').expect("MMIO range name");
                 let base = number(base).expect("MMIO base");
@@ -168,6 +303,16 @@ impl Platform {
     }
     pub fn enable_polling(&self) {
         self.polling.store(true, Ordering::Release);
+    }
+    pub fn pause_polling(&self) {
+        self.polling.store(false, Ordering::Release);
+    }
+    pub fn begin_operation(&self) {
+        self.startup_deadline
+            .store(sys::after_ms(5_000), Ordering::Release);
+    }
+    pub fn has_rtc_ports(&self) -> bool {
+        self.io_allowed(0x70, 1) && self.io_allowed(0x71, 1)
     }
     fn io_allowed(&self, port: u16, width: u8) -> bool {
         self.ports
