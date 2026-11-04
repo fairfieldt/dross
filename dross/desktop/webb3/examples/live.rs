@@ -59,7 +59,7 @@ fn main() {
     };
     let mut key = String::new();
     std::io::stdin().read_to_string(&mut key).unwrap();
-    let client = Client { address: address.clone(), key: key.trim().to_string() };
+    let client = Client { connector: oscar_http::host::HostNetwork, address: address.clone(), key: key.trim().to_string() };
     let (tell, news) = channel();
     let mut net = Net::start(client.clone(), move |item| {
         let _ = tell.send(item);
@@ -150,7 +150,7 @@ fn main() {
 }
 
 /// Refreshes until the task isn't working.
-fn wait_idle(net: &mut Net, news: &Receiver<News>, session: &str) {
+fn wait_idle(net: &mut Net<oscar_http::host::HostNetwork>, news: &Receiver<News>, session: &str) {
     let start = Instant::now();
     while start.elapsed() < STEP {
         std::thread::sleep(Duration::from_secs(2));
@@ -166,7 +166,7 @@ fn wait_idle(net: &mut Net, news: &Receiver<News>, session: &str) {
     panic!("FAIL: still working after {STEP:?}");
 }
 
-fn find_inbox(net: &mut Net, news: &Receiver<News>) -> InboxItem {
+fn find_inbox(net: &mut Net<oscar_http::host::HostNetwork>, news: &Receiver<News>) -> InboxItem {
     let start = Instant::now();
     while start.elapsed() < STEP {
         std::thread::sleep(Duration::from_secs(2));
@@ -184,7 +184,7 @@ fn find_inbox(net: &mut Net, news: &Receiver<News>) -> InboxItem {
     panic!("FAIL: no question in the inbox after {STEP:?}");
 }
 
-fn find_permission(net: &mut Net, news: &Receiver<News>) -> Permission {
+fn find_permission(net: &mut Net<oscar_http::host::HostNetwork>, news: &Receiver<News>) -> Permission {
     let start = Instant::now();
     while start.elapsed() < STEP {
         std::thread::sleep(Duration::from_secs(2));

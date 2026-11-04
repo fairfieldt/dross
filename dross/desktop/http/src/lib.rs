@@ -287,6 +287,28 @@ impl<T: Transport> Response<T> {
         }
     }
 
+    /// The next line of the body, without its line ending, keeping at most `maximum` bytes of it. For a stream,
+    /// where a line too long to keep can be dropped by its reader. `None` at the end of the body.
+    pub fn read_line_cut(&mut self, maximum: usize) -> Result<Option<Vec<u8>>, Error> {
+        let mut line = Vec::new();
+        loop {
+            if self.body_at == self.body.len() && !self.fill_body()? {
+                return Ok(if line.is_empty() { None } else { Some(trim_line_end(&line).to_vec()) });
+            }
+            let rest = &self.body[self.body_at..];
+            let (piece, found) = match rest.iter().position(|&b| b == b'\n') {
+                Some(at) => (&rest[..at], true),
+                None => (rest, false),
+            };
+            let room = maximum.saturating_sub(line.len());
+            line.extend_from_slice(&piece[..piece.len().min(room)]);
+            self.body_at += piece.len() + found as usize;
+            if found {
+                return Ok(Some(trim_line_end(&line).to_vec()));
+            }
+        }
+    }
+
     /// The whole body, which must be no more than `maximum` bytes.
     pub fn read_to_end(&mut self, maximum: usize) -> Result<Vec<u8>, Error> {
         let mut all = Vec::new();
@@ -391,6 +413,14 @@ mod tests {
         assert_eq!(body.read_line(10).unwrap(), None);
         let mut long = response(b"HTTP/1.1 200 OK\r\n\r\nmore than four\n", 5);
         assert_eq!(long.read_line(4), Err(Error::Protocol("line too long")));
+    }
+
+    #[test]
+    fn a_cut_line_loses_only_its_end() {
+        let mut body = response(b"HTTP/1.1 200 OK\r\n\r\nmore than four\nnext\n", 5);
+        assert_eq!(body.read_line_cut(4).unwrap().unwrap(), b"more");
+        assert_eq!(body.read_line_cut(4).unwrap().unwrap(), b"next");
+        assert_eq!(body.read_line_cut(4).unwrap(), None);
     }
 
     #[test]

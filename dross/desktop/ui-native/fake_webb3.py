@@ -1,5 +1,5 @@
 """A webb3 server for test-qemu.py --webb3: one task, with a message and a picture. Records what the client asks."""
-import hashlib, json, struct, threading, zlib
+import base64, hashlib, json, struct, threading, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 KEY = 'webb3-test-key'
@@ -16,6 +16,40 @@ def png(width, height, colour):
 
 PICTURE = png(96, 64, (40, 120, 220))
 BLOB = hashlib.sha256(PICTURE).hexdigest()
+# A left-to-right, top-to-bottom gradient, 160x96, so that a wrong decode shows.
+JPEG = base64.b64decode(
+    '/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQA'
+    'AAABAAAAoKADAAQAAAABAAAAYAAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmA'
+    'CZjs+EJ+/8AAEQgAYACgAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQE'
+    'AAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldY'
+    'WVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk'
+    '5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMR'
+    'BAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdo'
+    'aWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz'
+    '9PX29/j5+v/bAEMAAgICAgICBAICBAYEBAQGCAYGBgYICggICAgICgwKCgoKCgoMDAwMDAwMDA4ODg4ODhAQEBAQEhISEhISEhIS'
+    'Ev/bAEMBAwMDBQQFCAQECBMNCw0TExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE//dAAQA'
+    'Cv/aAAwDAQACEQMRAD8A/FGOx9qvR2PtXRx2PtV+Kx9q/oqeKPn8LjTnY7H2q/HY+1dHHY+1X47H2rkniz6LC47zOcjsfatCOx9q'
+    '6KOx9qvxWPtXJPFn0WFxvmc7HY+1X4rH2ro47H2q/HY+1cc8UfRYXGnOR2PtWhHY+1dFHY+1X47H2rkniz6LC4052Kx9qvx2PtXR'
+    'x2PtV+Ox9q454s+iwuO8znI7H2rQjsfauijsfar8dj7VyTxZ9Fhcb5nOx2PtV+Ox9q6OOx9qvx2PtXHPFn0WFxpzsdj7Vejsfauj'
+    'jsfar8Vj7VyTxZ9Fhcac7HY+1X47H2ro47H2q/HY+1cc8WfRYXHeZ//Q/LSOx9q0I7H2roo7H2rQjsfav2WeLPy/C405yOx9qvx2'
+    'PtXRx2PtV+Ox9q454s+jwuN8znY7H2q/HY+1dFHY+1aEdj7VyTxZ9Dhcd5nOR2PtV+Ox9q6OOx9qvx2PtXHPFn0eFx3mc7HY+1X4'
+    '7H2roo7H2rQjsfauSeLPocLjTnI7H2q/HY+1dHHY+1X47H2rkniz6LC43zOdjsfar8dj7V0Udj7VoR2PtXHPFn0WFx3mc5HY+1X4'
+    '7H2ro47H2q/HY+1ck8WfRYXHeZzkdj7VoR2PtXRR2PtWhHY+1cc8WfRYXGnOR2PtV+Ox9q6OOx9qvx2PtXJPFn0WFxvmf//R+GI7'
+    'H2q/HY+1dHHY+1X47H2r7+eLPwDC47zOdjsfar8dj7V0Udj7VoR2PtXJPFn0WFxvmc5HY+1X4rH2ro47H2q/HY+1cc8WfRYXHeZz'
+    'kdj7VoR2PtXRR2PtWhHY+1ck8WfRYXG+Zzkdj7Vfisfaujjsfar8dj7VxzxZ9Fhcd5nOR2PtWhHY+1dFHY+1aEdj7VyTxZ9Fhcb5'
+    'nOR2PtV+Ox9q6OOx9qvx2PtXJPFn0WFx3mc7HY+1X47H2roo7H2rQjsfauOeKPosLjfM5yOx9qvx2PtXRx2PtV+Ox9q5J4s+iwuO'
+    '8znY7H2q/HY+1dFHY+1aEdj7VxzxZ9Fhcb5n/9L58jsfar8Vj7V0cdj7Vfjsfavaniz+UcLjvM5yOx9q0I7H2roo7H2rQjsfauOe'
+    'LPosLjvM5yOx9qvx2PtXRx2PtV+Ox9q5J4s+iwuN8znY7H2q/HY+1dFHY+1aEdj7VxzxZ9Fhcac5HY+1X47H2ro47H2q/HY+1ck8'
+    'WfQ4XHeZzsdj7Vfjsfaujjsfar8dj7VxzxZ9Fhcd5nOR2PtV+Ox9q6OOx9qvx2PtXJPFn0WFxvmc7HY+1X47H2roo7H2rQjsfauS'
+    'eLPosLjTnI7H2q/FY+1dHHY+1X47H2rjniz6LC47zOcjsfatCOx9q6KOx9q0I7H2rkniz6LC47zP/9PAjsfar8dj7V0Udj7VoR2P'
+    'tXJPFn8Q4XHHOR2PtV+Ox9q6OOx9qvx2PtXHPFn0WFxvmc7HY+1X47H2ro47H2q/HY+1cc8WfRYXHHOR2PtV+Ox9q6OOx9qvx2Pt'
+    'XJPFn0WFxpzsdj7VfisfauijsfatCOx9q454s+iwuOOcjsfar8dj7V0cdj7VfjsfauSeLPosLjfM5yOx9q0I7H2roo7H2rQjsfau'
+    'SeLPosLjjnI7H2q/HY+1dHHY+1X47H2rjniz6LC4052Ox9qvx2PtXRR2PtWhHY+1ck8WfRYXHHOR2PtV+Ox9q6OOx9qvx2PtXHPF'
+    'n0WFxvmf/9T0WOx9qvx2PtXRx2PtV+Ox9q+Oniz/ADywuOOcjsfar8dj7V0cdj7VfjsfauOeLPosLjvM52Ox9qvx2PtXRx2PtV+O'
+    'x9q5J4s+iwuO8znI7H2q/HY+1dHHY+1X47H2rjniz6LC4052Ox9qvx2PtXRx2PtV+Ox9q5J4s+iwuOOcjsfar8dj7V0cdj7Vfjsf'
+    'auOeLPosLjvM52Ox9qvx2PtXRx2PtV+Ox9q5J4s+iwuO8znI7H2q/HY+1dHHY+1X47H2rjniz6LC4052Ox9qvx2PtXRx2PtV+Ox9'
+    'q5J4s+iwuOOcjsfar8dj7V0cdj7VfjsfauSeLPosLjvM/9k=')
+JPEG_BLOB = hashlib.sha256(JPEG).hexdigest()
 SESSION = {'id': TASK, 'number': 1, 'title': 'Check the fuses', 'lifecycle': 'waiting', 'machineName': 'trashcan',
            'project': 'dross', 'createdAt': 1, 'headSeq': 2, 'epoch': 1, 'reviewed': True,
            'control': {'can': {'send': True, 'interrupt': True}}}
@@ -23,7 +57,8 @@ ITEMS = [
     {'id': 'i1', 'ord': 1, 'seq': 1, 'kind': 'userMessage', 'content': [{'type': 'text', 'text': 'How are the fuses?'}]},
     {'id': 'i2', 'ord': 2, 'seq': 2, 'kind': 'agentMessage', 'content': [
         {'type': 'text', 'text': 'All **fine**. Here they are:'},
-        {'type': 'image', 'mediaType': 'image/png', 'blob': BLOB}]},
+        {'type': 'image', 'mediaType': 'image/png', 'blob': BLOB},
+        {'type': 'image', 'mediaType': 'image/jpeg', 'blob': JPEG_BLOB}]},
 ]
 
 
@@ -54,6 +89,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.events()
         if path == f'/api/blobs/{BLOB}':
             return self.respond(PICTURE, 'image/png')
+        if path == f'/api/blobs/{JPEG_BLOB}':
+            return self.respond(JPEG, 'image/jpeg')
         document = {
             '/api/sessions': {'sessions': [SESSION]},
             '/api/inbox': {'items': []},

@@ -65,7 +65,8 @@ session supervisor
 | `term/` | A terminal with tabs |
 | `notepad/` | A basic text editor |
 | `launcher/` | Cmd+Space, type a program's name, Enter |
-| `webb3/` | A webb3 client: tasks, inbox, new tasks; Linux program with plain HTTP and a device key |
+| `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
+| `vendor/` | `pulldown-cmark` without `std`, for Markdown in native programs |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
 | `core/src/app.rs` | Trash/Terminal client, dock and front panel, upload/acknowledgement lifecycle |
@@ -82,6 +83,21 @@ dock), 30% CDE (inset front panel, slate surfaces, grouped controls), 10% System
 (monochrome marks, crisp borders, stippled desktop), plus 10% BeOS (yellow title
 tabs). These are toolkit theme constants and rendering primitives, not image
 assets. Controls have concrete actions; the UI carries no infrastructure labels.
+
+## Launching
+
+`launcher/` starts each program in its environment: native or Linux. A handle it was given as `grant/PROGRAM/NAME`
+reaches only that program, as `NAME`. A network service's connection serves one client, so a grant goes to the
+program's first start.
+
+webb3 takes `network` and `resolver` from netd, `key` (a memory object holding its device key), and a `webb3` value
+(HOST:PORT):
+
+```
+channel webb3net
+native unix-netd ... @webb3net=native/connect
+native oscar-launcher ... @module/oscar-webb3=module/oscar-webb3 @webb3net=grant/oscar-webb3/network @module/webb3-key=grant/oscar-webb3/key %webb3=HOST:PORT
+```
 
 ## Oscar chat
 
@@ -113,7 +129,7 @@ ui-native/test-qemu.py
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
-ui-native/test-qemu.py --webb3  # webb3 against a fake server; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --demo
 ui-native/test-qemu.py --play   # the demo in a window, to use by hand
 cargo clippy --workspace --all-targets -- -D warnings

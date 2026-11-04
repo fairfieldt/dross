@@ -1,6 +1,6 @@
 //! TCP through Oscar's network service, with capabilities the program was given.
 use crate::{Connector, Error, Transport};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{net::IpAddr, time::Duration};
 use dross_rt::{
     Handle,
@@ -10,6 +10,7 @@ use dross_rt::{
         network::{Endpoint, Network, ReadResult, TcpStream, stream_rights},
         resolver::{self, QueryType, Resolver},
     },
+    sync::Mutex,
 };
 
 const STREAM_RIGHTS: u32 =
@@ -21,36 +22,43 @@ fn deadline_after(timeout: Duration) -> Deadline {
     Deadline::from_now(deadline::Duration::from_nanos(nanos))
 }
 
-/// Connections through a network capability, naming hosts through a resolver capability if it has one.
-pub struct NativeNetwork {
-    network: Option<Network>,
-    resolver: Option<Resolver>,
+struct Capabilities {
+    network: Mutex<Option<Network>>,
+    resolver: Mutex<Option<Resolver>>,
 }
+
+/// Connections through a network capability, naming hosts through a resolver capability if it has one. A clone uses
+/// the same capabilities. Each is held only to admit a request, so that a slow peer delays nobody else.
+#[derive(Clone)]
+pub struct NativeNetwork(Arc<Capabilities>);
 
 impl NativeNetwork {
     /// Takes ownership of fresh capabilities. Without `network`, every connection fails.
     pub fn new(network: Option<Handle>, resolver: Option<Handle>) -> Self {
         // SAFETY: the caller gives up these handles.
         let owned = |handle| unsafe { OwnedHandle::from_raw(handle) };
-        Self {
-            network: network.and_then(|handle| Network::new(owned(handle)).ok()),
-            resolver: resolver.and_then(|handle| Resolver::new(owned(handle)).ok()),
-        }
+        Self(Arc::new(Capabilities {
+            network: Mutex::new(network.and_then(|handle| Network::new(owned(handle)).ok())),
+            resolver: Mutex::new(resolver.and_then(|handle| Resolver::new(owned(handle)).ok())),
+        }))
     }
 
     /// Addresses for a host: itself if it is an address, else what the resolver says, IPv4 first.
-    fn addresses(&mut self, host: &str, port: u16, deadline: Deadline) -> Result<Vec<Endpoint>, String> {
+    fn addresses(&self, host: &str, port: u16, deadline: Deadline) -> Result<Vec<Endpoint>, String> {
         match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
             Ok(IpAddr::V4(address)) => return Ok(alloc::vec![Endpoint::v4(address.octets(), port)]),
             Ok(IpAddr::V6(address)) => return Ok(alloc::vec![Endpoint::v6(address.octets(), 0, port)]),
             Err(_) => {}
         }
-        let resolver = self.resolver.as_mut().ok_or(String::from("no resolver"))?;
         let rights = resolver::rights::COLLECT | resolver::rights::OBSERVE;
         let mut found = Vec::new();
         let mut last = String::from("no address");
         for kind in [QueryType::A, QueryType::Aaaa] {
-            match resolver.lookup_wait(host, kind, rights, deadline) {
+            let query = match self.0.resolver.lock().as_mut() {
+                Some(resolver) => resolver.lookup(host, kind, rights, deadline),
+                None => return Err(String::from("no resolver")),
+            };
+            match query.and_then(|mut query| query.wait(deadline)) {
                 Ok(answers) => found.extend(answers.addresses().map(|peer| Endpoint { port, ..peer })),
                 Err(e) => last = format!("{e:?}"),
             }
@@ -67,10 +75,14 @@ impl Connector for NativeNetwork {
         let (host, port) = address.rsplit_once(':').ok_or(failed(String::from("no port")))?;
         let port = port.parse().map_err(|_| failed(String::from("bad port")))?;
         let peers = self.addresses(host, port, deadline).map_err(failed)?;
-        let network = self.network.as_mut().ok_or(failed(String::from("no network")))?;
         let mut last = String::from("no address");
         for peer in peers {
-            match network.connect_tcp(peer, STREAM_RIGHTS, deadline) {
+            let admitted = match self.0.network.lock().as_mut() {
+                Some(network) => network.begin_connect(peer, STREAM_RIGHTS, deadline),
+                None => return Err(failed(String::from("no network"))),
+            };
+            let connected = admitted.and_then(|mut stream| stream.wait_connected(deadline).map(|_| stream));
+            match connected {
                 Ok(stream) => return Ok(stream),
                 Err(e) => last = format!("{e:?}"),
             }

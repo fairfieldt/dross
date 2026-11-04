@@ -73,14 +73,15 @@ const ENTRIES: &[Entry] = &[
         module: "module/oscar-webb3",
         name: m::webb3,
         size: (800, 640),
-        environment: Environment::Linux,
+        environment: Environment::Native,
     },
 ];
 
 struct Desktop<'a> {
     b: &'a Bootstrap,
-    /// A network service's connections serve one client, so these go to the first native program started.
-    network_grants: Vec<(&'static str, Handle)>,
+    /// `grant/PROGRAM/NAME` handles, which reach only that program, as NAME. A network service's connections serve one
+    /// client, so a grant goes to the first start of its program.
+    grants: Vec<(String, Handle)>,
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
     tags: Vec<String>,
@@ -128,10 +129,9 @@ impl Desktop<'_> {
                 );
             }
         }
-        if entry.environment == Environment::Native {
-            for (name, handle) in self.network_grants.drain(..) {
-                boot = boot.handle(name, handle);
-            }
+        let granted = format!("grant/{}/", entry.module.trim_start_matches("module/"));
+        for (name, handle) in self.grants.extract_if(.., |(name, _)| name.starts_with(&granted)) {
+            boot = boot.handle(&name[granted.len()..], handle);
         }
         let image = self.b.handle(entry.module).ok_or(Error::InvalidArgs)?;
         let boot = boot.send()?;
@@ -242,13 +242,15 @@ fn main(bootstrap: Handle) -> i32 {
         .filter(|e| b.handle(e.module).is_some())
         .collect();
     let tags = preferences(&b);
-    let network_grants = ["network", "resolver"]
-        .into_iter()
-        .filter_map(|name| Some((name, b.handle(name)?)))
+    let grants = b
+        .handles
+        .iter()
+        .filter(|(name, _)| name.starts_with("grant/"))
+        .map(|(name, handle)| (name.clone(), *handle))
         .collect();
     let mut desktop = Desktop {
         b: &b,
-        network_grants,
+        grants,
         windowd,
         font_bytes,
         tags,

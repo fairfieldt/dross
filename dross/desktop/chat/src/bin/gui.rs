@@ -90,10 +90,10 @@ fn main(bootstrap: Handle) -> i32 {
     let (requests, work) = channel::<Request>();
     let (news, arrivals) = channel::<News>();
     let server = String::from(b.value("server").unwrap_or(DEFAULT_SERVER));
-    let (network, resolver) = (b.handle("network"), b.handle("resolver"));
+    let network = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
     let worker = Options { stack_bytes: WORKER_STACK, ..Options::default() };
     let started = thread::spawn_with(worker, move || {
-        let mut chat = Chat::new(NativeNetwork::new(network, resolver), server);
+        let mut chat = Chat::new(network, server);
         let tell = |item: News| {
             let _ = news.send(item);
             waker.wake();

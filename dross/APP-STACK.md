@@ -8,14 +8,13 @@ scope until these foundations exist.
 
 ## Starting point
 
-webb3 is the first full target. It uses the native window stack already. Its Linux
-use is threads, `mpsc`, one file read, TCP, hostname lookup, a growable heap, and
-three parsers that need `std` (`png`, `jpeg-decoder`, `pulldown-cmark`).
+`oscar-chat-gui` and webb3 are native. `oscar-term` and `oscar-notepad` are still
+Linux programs.
 
 ## Tests
 
-`desktop/ui-native/test-qemu.py --webb3` boots webb3 against a fake server. It lists
-tasks, opens one, loads its picture and sends a message. Set `OSCAR_UNIX_MODULES` to
+`desktop/ui-native/test-qemu.py --webb3` boots native webb3 against a fake server. It
+lists tasks, opens one, loads a PNG and a JPEG and sends a message. Set `OSCAR_UNIX_MODULES` to
 `unix/target/esp/modules` after `unix/build.sh`. The selftest's `sync_tests.rs`
 checks the runtime's primitives and heap. `test-qemu.py --chat-network` boots the
 native chat window against a fake server it finds by name, with no Linux socket
@@ -28,8 +27,8 @@ service in the image.
 | 0 (done) | Build webb3 in a script. Boot test against a fake server. | The Linux build passes the test |
 | 1 (done) | Runtime: parking, `Mutex`, `Condvar`, channels, CPU placement, stack size, sleep, growable heap, fallible large allocations | Selftest stress checks pass; oversized input fails cleanly |
 | 2 (done) | Network: blocking stream with deadlines and buffering, hostname lookup through `Resolver` | `oscar-chat-gui` runs natively |
-| 3 | Launch: per-app grants instead of one network grant for the first native program, network and secret handles, a Linux or native choice for every entry | Native webb3 connects with only its grants |
-| 4 | `no_std` PNG, JPEG and Markdown; lower memory limits | Native webb3 matches the Linux build, including pictures |
+| 3 (done) | Launch: per-app grants, network and secret handles, a Linux or native choice for every entry | Native webb3 connects with only its grants |
+| 4 (done) | `no_std` PNG, JPEG and Markdown; lower memory limits | Native webb3 matches the Linux build, including pictures |
 | 5 | TLS for native network clients | webb3 reaches a TLS server and rejects a bad certificate |
 | 6 | Files: shared fsd framing, Rust file and directory client | `oscar-notepad` runs natively, including saving |
 | 7 | Console: stdio convention, native PTY or line discipline | A native REPL runs in `oscar-terminal` |
@@ -39,13 +38,15 @@ CPython on Linux compatibility is a separate track and depends on none of these.
 
 ## Constraints
 
-Pictures stay supported throughout: a native webb3 without them doesn't complete
-phase 4. Decoded images must stay within the program's memory account and fail by
-showing the picture's name. `webb3/tests/image_memory.rs` fails today: `jpeg-decoder`
-peaks at 107 MiB on a 4000x4000 JPEG that it accepts. Phase 4's decoder must pass it.
+Pictures stay supported: decoded images stay within the program's memory account and
+fail by showing the picture's name. `webb3/tests/image_memory.rs` holds the limits.
 
-The device key travels in cleartext until phase 5. Native webb3 must not make TLS
-harder to add, so its HTTP client reads and writes through a stream interface.
+The device key travels in cleartext until phase 5. webb3's HTTP client reads and
+writes through a `Transport`, so TLS goes between it and TCP.
+
+A network grant serves one client, so a program's second start has no network until
+the service can create new connections to a factory. A native program's key comes
+from a boot module until phase 6 gives it files.
 
 Follow the [development guidelines](../AGENTS.md): remove candidates and switches
 that don't show a benefit, and measure performance claims end to end.

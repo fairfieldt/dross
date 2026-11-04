@@ -244,33 +244,31 @@ class NetworkedMachine:
 
 
 def webb3():
-    """webb3 under the CPU window server, against a fake server on this machine, through the e1000 and Netstack3.
-    Lists its tasks, opens one with its picture and sends it a message."""
+    """Native webb3 under the CPU window server, against a fake server on this machine, through the e1000 and
+    Netstack3. It has its network and key by grant. Lists its tasks, opens one with its picture and sends it a message."""
     sys.path.insert(0, str(here))
     import fake_webb3
     destination = desktop / 'target/ui-webb3'
     destination.mkdir(parents=True, exist_ok=True)
-    environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
-                   'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
-    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
-        '-p', 'oscar-webb3', '--features', 'oscar-webb3/app', env=environment)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app',
+        '--bin', 'oscar-webb3', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     for package in ['oscar-desktop-native', 'oscar-launcher']:
         run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
             '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     native = desktop / 'target/x86_64-unknown-none/release'
     unix = Path(os.environ['OSCAR_UNIX_MODULES'])
-    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-launcher']]
-    modules.append(('oscar-webb3', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-webb3'))
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-launcher', 'oscar-webb3']]
     modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
     modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
     seed = destination / 'entropy.seed'
     seed.write_bytes(os.urandom(32))
     modules.append(('entropy.seed', seed))
-    rootfs = destination / 'root.tar'
-    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT) as tar:
-        key = tarfile.TarInfo('etc/oscar/webb3-key')
-        key.size = len(fake_webb3.KEY)
-        tar.addfile(key, io.BytesIO(fake_webb3.KEY.encode()))
+    key = destination / 'webb3-key'
+    key.write_text(fake_webb3.KEY)
+    modules.append(('webb3-key', key))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
     server = fake_webb3.Server()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     conf = destination / 'init.conf'
@@ -292,7 +290,8 @@ def webb3():
         press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
         until('the task', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
         until('the task\'s stream', lambda: server.seen('GET', '/api/events?sessions='))
-        until('the picture', lambda: server.seen('GET', f'/api/blobs/{fake_webb3.BLOB}'))
+        until('the pictures', lambda: server.seen('GET', f'/api/blobs/{fake_webb3.BLOB}')
+              and server.seen('GET', f'/api/blobs/{fake_webb3.JPEG_BLOB}'))
         time.sleep(3)
         shot(connection, 'task')
         press(connection, *'hi')
