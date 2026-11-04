@@ -1,0 +1,180 @@
+//! Private staged hardware acceptance. On uncertainty keep all service
+//! capabilities alive; init's timeout/watchdog resets the retained machine.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use dross_abi::pm;
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, println, sys};
+use system_pmcheck::{Backend, Mode, Stage};
+dross_rt::main!(main);
+
+fn receive<const N: usize>(channel: Handle, timeout: u64) -> Result<[u8; N], Error> {
+    let mut bytes = [0; N];
+    let mut handles = [Handle(0); 64];
+    let (n, count) = sys::channel_read(channel, &mut bytes, &mut handles, sys::after_ms(timeout))?;
+    for handle in &handles[..count] { let _ = sys::close(*handle); }
+    if n != N || count != 0 { return Err(Error::InvalidArgs); }
+    Ok(bytes)
+}
+fn q(bytes: &[u8], at: usize) -> u64 { u64::from_le_bytes(bytes[at..at+8].try_into().unwrap()) }
+fn d(bytes: &[u8], at: usize) -> u32 { u32::from_le_bytes(bytes[at..at+4].try_into().unwrap()) }
+fn gpu_status(channel: Handle) -> Result<(), Error> {
+    let response = receive::<8>(channel, 10_000)?;
+    if i64::from_le_bytes(response) != 0 {
+        println!("system-pmcheck: GPU status {}", i64::from_le_bytes(response));
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+struct Native<'a> {
+    bootstrap: &'a Bootstrap,
+    sequence: u64,
+    usb_sequence: [u8; 2],
+    window_sequence: u64,
+    epoch: u64,
+    request: pm::Request,
+    kernel_ready: bool,
+}
+impl Native<'_> {
+    fn handle(&self, name: &str) -> Result<Handle, Error> { self.bootstrap.handle(name).ok_or(Error::BadHandle) }
+    fn gpu(&self, opcode: u32) -> Result<(), Error> {
+        let channel = self.handle("gpu")?;
+        sys::channel_write(channel, &opcode.to_le_bytes(), &[])?;
+        gpu_status(channel)
+    }
+    fn usb(&mut self, index: usize, suspend: bool) -> Result<(), Error> {
+        let channel = self.handle(if index == 0 { "usb0" } else { "usb1" })?;
+        self.usb_sequence[index] += 1;
+        let token = self.usb_sequence[index];
+        let request = [b'U', b'P', b'M', b'1', if suspend { 1 } else { 2 }, token, 0, 0];
+        sys::channel_write(channel, &request, &[])?;
+        let reply = receive::<16>(channel, 5000)?;
+        if &reply[..4] != b"UPM1" || reply[4] != token || reply[5] != u8::from(suspend)
+            || reply[6..8] != [0; 2] || q(&reply, 8) != 0 {
+            println!("system-pmcheck: USB{index} response {reply:02x?}");
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+    fn pci(&self, opcode: u8, expected: u8) -> Result<(), Error> {
+        if opcode == 2 && !self.kernel_ready { return Err(Error::AccessDenied); }
+        let channel = self.handle("pci-power")?;
+        let mut request = [0; 16];
+        request[..4].copy_from_slice(b"PPM1"); request[4] = opcode;
+        request[5] = u8::from(opcode == 2); request[8..].copy_from_slice(&self.epoch.to_le_bytes());
+        sys::channel_write(channel, &request, &[])?;
+        let reply = receive::<32>(channel, 5000)?;
+        if &reply[..4] != b"PPM1" || reply[4] != expected || reply[6..8] != [0; 2]
+            || q(&reply, 8) != 0 || q(&reply, 16) != self.epoch || reply[30..32] != [0; 2] {
+            println!("system-pmcheck: PCI opcode{opcode} response {reply:02x?}");
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+    fn acpi(&mut self, opcode: u32, expected: u32) -> Result<(), Error> {
+        let channel = self.handle("acpi")?;
+        self.sequence += 1;
+        let mut request = [0; 16];
+        request[..4].copy_from_slice(b"APM1"); request[4..8].copy_from_slice(&opcode.to_le_bytes());
+        request[8..].copy_from_slice(&self.sequence.to_le_bytes());
+        sys::channel_write(channel, &request, &[])?;
+        let reply = receive::<64>(channel, 7000)?;
+        if &reply[..4] != b"APA1" || d(&reply, 4) != opcode || q(&reply, 8) != self.sequence
+            || d(&reply, 16) != 0 || d(&reply, 20) != expected || reply[48..] != [0; 16] {
+            println!("system-pmcheck: ACPI opcode{opcode} response {reply:02x?}");
+            return Err(Error::Busy);
+        }
+        if opcode == 2 {
+            self.request.earliest_fire_ns = q(&reply, 24);
+            self.request.pm1a_sleep_value = q(&reply, 32);
+            self.request.pm1b_sleep_value = q(&reply, 40);
+            self.request.validate(sys::clock())?;
+            println!("system-pmcheck: checked RTC deadline {} ns; PM1 {:#x}/{:#x}",
+                self.request.earliest_fire_ns, self.request.pm1a_sleep_value, self.request.pm1b_sleep_value);
+        }
+        Ok(())
+    }
+    fn window(&mut self, pause: bool) -> Result<(), Error> {
+        let channel = self.handle("window")?; self.window_sequence += 1;
+        let opcode = if pause { 1u32 } else { 2 };
+        let mut request = [0; 16]; request[..4].copy_from_slice(b"DWP1");
+        request[4..8].copy_from_slice(&opcode.to_le_bytes());
+        request[8..].copy_from_slice(&self.window_sequence.to_le_bytes());
+        sys::channel_write(channel, &request, &[])?;
+        let reply = receive::<32>(channel, 10_000)?;
+        if &reply[..4] != b"DWA1" || d(&reply, 4) != opcode || q(&reply, 8) != self.window_sequence
+            || d(&reply, 16) != 0 || d(&reply, 20) != u32::from(pause) || q(&reply, 24) == 0 {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+}
+impl Backend for Native<'_> {
+    type Error = Error;
+    fn perform(&mut self, stage: Stage) -> Result<(), Error> {
+        println!("system-pmcheck: begin {stage:?}");
+        use Stage::*;
+        match stage {
+            WindowPause => self.window(true), WindowResume => self.window(false),
+            GpuSuspend => self.gpu(3), GpuResume => self.gpu(4),
+            Usb0Suspend => self.usb(0, true), Usb1Suspend => self.usb(1, true),
+            Usb0Resume => self.usb(0, false), Usb1Resume => self.usb(1, false),
+            PciFreeze => self.pci(1, 1), PciRestore => self.pci(2, 2), PciThaw => self.pci(3, 0),
+            AcpiPrepare => self.acpi(1, 1), AcpiArm => self.acpi(2, 2),
+            AcpiAbort => self.acpi(4, 0), AcpiWake => self.acpi(3, 0),
+            KernelPreflight | KernelEnter => {
+                self.request.operation = if stage == KernelEnter { pm::ENTER } else { pm::PREFLIGHT };
+                let flags = sys::system_suspend(self.handle("system")?, &self.request)?;
+                if flags & pm::KERNEL_READY == 0 || flags & !(pm::KERNEL_READY | pm::RESUMED) != 0 { return Err(Error::Busy); }
+                if stage == KernelEnter && flags & pm::RESUMED == 0 {
+                    println!("system-pmcheck: sleep write returned without a FACS wake");
+                    return Err(Error::Busy);
+                }
+                self.kernel_ready = true;
+                println!("system-pmcheck: kernel flags {flags:#x}");
+                Ok(())
+            }
+        }?;
+        println!("system-pmcheck: completed {stage:?}");
+        // Separate private phase acknowledgements in the external 5fps camera
+        // and let the SSH observer drain logs before its own dock is paused.
+        let notify = sys::notify_create()?;
+        let pause = sys::notify_wait(notify, sys::after_ms(250));
+        let _ = sys::close(notify);
+        if pause != Err(Error::TimedOut) { return Err(Error::Busy); }
+        Ok(())
+    }
+}
+fn main(handle: Handle) -> i32 {
+    let bootstrap = Bootstrap::read(handle).expect("system PM bootstrap"); let _ = sys::close(handle);
+    let mode = match bootstrap.value("stage") {
+        Some("acpi-abort") => Mode::AcpiAbort, Some("preflight") => Mode::Preflight,
+        Some("sleep") => Mode::Sleep, _ => { println!("system-pmcheck: stage required"); return 1; }
+    };
+    let mut native = Native { bootstrap: &bootstrap, sequence: 0, usb_sequence: [0; 2], window_sequence: 0,
+        epoch: sys::clock().max(1), request: pm::Request { version: pm::VERSION, ..pm::Request::default() }, kernel_ready: false };
+    if let Err(error) = native.handle("gpu").and_then(gpu_status) {
+        println!("system-pmcheck: GPU readiness failed {error:?}"); return 1;
+    }
+    let window = bootstrap.handle("window").is_some();
+    if let Err((stage, error)) = system_pmcheck::run(&mut native, mode, window) {
+        if mode == Mode::AcpiAbort && matches!(stage, Stage::AcpiPrepare | Stage::AcpiArm | Stage::AcpiAbort) {
+            println!("system-pmcheck: preparation failed at {stage:?}: {error:?}; attempting checked firmware abort");
+            match system_pmcheck::recover_preparation(&mut native, stage, window) {
+                Ok(()) => {
+                    println!("system-pmcheck: preparation failed; checked abort restored firmware and drivers");
+                    // Give the external observer time to capture the failure.
+                    let notify = sys::notify_create().expect("failure observation");
+                    let _ = sys::notify_wait(notify, sys::after_ms(5000));
+                    return 1;
+                }
+                Err((cleanup, error)) => println!("system-pmcheck: checked recovery stopped at {cleanup:?}: {error:?}"),
+            }
+        }
+        println!("system-pmcheck: stopped at {stage:?}: {error:?}; retaining service capabilities until reset");
+        let notify = sys::notify_create().expect("retention wait");
+        loop { let _ = sys::notify_wait(notify, dross_rt::FOREVER); }
+    }
+    println!("system-pmcheck: {mode:?} completed; external desktop/input/network verification required");
+    0
+}

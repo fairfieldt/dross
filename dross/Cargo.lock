@@ -69,6 +69,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deck-park"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "deck-power"
 version = "0.1.0"
 dependencies = [
@@ -143,6 +151,13 @@ name = "fsd"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "gpu-pmcheck"
+version = "0.1.0"
+dependencies = [
  "dross-rt",
 ]
 
@@ -344,6 +359,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "system-pmcheck"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
 ]
 
 [[package]]

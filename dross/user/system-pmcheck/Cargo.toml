@@ -1,0 +1,14 @@
+[package]
+name = "system-pmcheck"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[[bin]]
+name = "system-pmcheck"
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt" }
+dross-abi = { path = "../../abi" }
