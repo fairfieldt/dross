@@ -1,0 +1,109 @@
+diff --git a/include/ext4_blockdev.h b/include/ext4_blockdev.h
+index 2571917..ce8ef65 100644
+--- a/include/ext4_blockdev.h
++++ b/include/ext4_blockdev.h
+@@ -160,6 +160,8 @@ struct ext4_blockdev {
+  * journal's tail moves past it. */
+ enum { EXT4_WRITE_DATA, EXT4_WRITE_UNJOURNALED, EXT4_WRITE_JOURNAL, EXT4_WRITE_COMMIT, EXT4_WRITE_HOME, EXT4_WRITE_TAIL };
+ extern int ext4_write_class;
++/* The next device reads are a file's bytes, not metadata. */
++extern bool ext4_read_is_data;
+ /* Blocks stop belonging to anything. Until the journal forgets them, replay could write them again. */
+ void ext4_port_blocks_freed(uint64_t lba, uint32_t count);
+ 
+diff --git a/src/ext4.c b/src/ext4.c
+index 2e5c610..6b64a5c 100644
+--- a/src/ext4.c
++++ b/src/ext4.c
+@@ -1761,9 +1761,13 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt)
+ 				count++;
+ 			}
+ 			len = (size_t)count * block_size;
++			ext4_read_is_data = true;
+ 			r = ext4_blocks_get_direct(fs->bdev, u8_buf, fblock, count);
++			ext4_read_is_data = false;
+ 		} else {
++			ext4_read_is_data = true;
+ 			r = ext4_block_readbytes(fs->bdev, fblock * block_size + unalg, u8_buf, len);
++			ext4_read_is_data = false;
+ 		}
+ 		if (r != EOK)
+ 			goto Finish;
+@@ -1867,7 +1871,9 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
+ 			goto Finish;
+ 
+ 		off = fblk * block_size + unalg;
++		ext4_read_is_data = true;
+ 		r = ext4_block_writebytes(file->mp->fs.bdev, off, u8_buf, len);
++		ext4_read_is_data = false;
+ 		if (r != EOK)
+ 			goto Finish;
+ 
+@@ -1894,8 +1900,10 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
+ 			if (iblk_idx < ifile_blocks) {
+ 				r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx,
+ 								&fblk);
+-				if (r != EOK)
++				if (r != EOK) {
++					ext4_block_cache_write_back(file->mp->fs.bdev, 0);
+ 					goto Finish;
++				}
+ 			} else {
+ 				rr = ext4_fs_append_inode_dblk(&ref, &fblk,
+ 							       &iblk_idx);
+@@ -1963,7 +1971,9 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
+ 		}
+ 
+ 		off = fblk * block_size;
++		ext4_read_is_data = true;
+ 		r = ext4_block_writebytes(file->mp->fs.bdev, off, u8_buf, size);
++		ext4_read_is_data = false;
+ 		if (r != EOK)
+ 			goto Finish;
+ 
+@@ -1984,15 +1994,15 @@ out_fsize:
+ 		ext4_port_changed(&ref, true);
+ 
+ Finish:
+-	r = ext4_fs_put_inode_ref(&ref);
++	rr = ext4_fs_put_inode_ref(&ref);
+ 
+-	if (r != EOK)
++	if (rr != EOK)
+ 		ext4_trans_abort(file->mp);
+ 	else
+ 		ext4_trans_stop(file->mp);
+ 
+ 	EXT4_MP_UNLOCK(file->mp);
+-	return r;
++	return r != EOK ? r : rr;
+ }
+ 
+ int ext4_fseek(ext4_file *file, int64_t offset, uint32_t origin)
+diff --git a/src/ext4_balloc.c b/src/ext4_balloc.c
+index fe8656e..73e2714 100644
+--- a/src/ext4_balloc.c
++++ b/src/ext4_balloc.c
+@@ -363,6 +363,10 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
+ 	int r;
+ 	struct ext4_sblock *sb = &inode_ref->fs->sb;
+ 
++	/* The block after a file's last can be past the end of the disk. */
++	if (goal >= ext4_sb_get_blocks_cnt(sb))
++		goal = ext4_get32(sb, first_data_block);
++
+ 	/* Load block group number for goal and relative index */
+ 	uint32_t bg_id = ext4_balloc_get_bgid_of_block(sb, goal);
+ 	uint32_t idx_in_bg = ext4_fs_addr_to_idx_bg(sb, goal);
+diff --git a/src/ext4_blockdev.c b/src/ext4_blockdev.c
+index 4da265d..210cfc2 100644
+--- a/src/ext4_blockdev.c
++++ b/src/ext4_blockdev.c
+@@ -66,6 +66,7 @@ static void ext4_bdif_unlock(struct ext4_blockdev *bdev)
+ }
+ 
+ int ext4_write_class = EXT4_WRITE_DATA;
++bool ext4_read_is_data;
+ 
+ static int ext4_bdif_bread(struct ext4_blockdev *bdev, void *buf,
+ 			   uint64_t blk_id, uint32_t blk_cnt)

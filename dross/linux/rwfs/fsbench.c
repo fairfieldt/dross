@@ -1,4 +1,4 @@
-/* Filesystem throughput from a program's view: small files, one large file, fsync. usage: fsbench DIR [FILES] [MIB] */
+/* Filesystem throughput from a program's view: small files, one large file, fsync. usage: fsbench DIR [FILES] [MIB] [FSYNCS] [CHUNK]; 0 skips a part */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdio.h>
@@ -53,13 +53,17 @@ static void small(const char *dir, int files) {
     snprintf(path, sizeof path, "%s/small", dir);
     if (rmdir(path)) die("rmdir small");
 }
+static size_t chunk = sizeof block;
 static void large(const char *dir, int mib) {
     char path[256];
     snprintf(path, sizeof path, "%s/large", dir);
     int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
     if (fd < 0) die("large");
     double t0 = now();
-    for (int i = 0; i < mib; i++) { memset(block, i, sizeof block); if (write(fd, block, sizeof block) != sizeof block) die("large write"); }
+    for (int i = 0; i < mib; i++) {
+        memset(block, i, sizeof block);
+        for (size_t at = 0; at < sizeof block; at += chunk) { if (write(fd, block + at, chunk) != (ssize_t)chunk) die("large write"); }
+    }
     double t1 = now();
     if (fsync(fd)) die("fsync");
     double t2 = now();
@@ -88,9 +92,11 @@ int main(int argc, char **argv) {
     if (argc < 2) return 2;
     setvbuf(stdout, 0, _IOLBF, 0);
     int files = argc > 2 ? atoi(argv[2]) : 2000, mib = argc > 3 ? atoi(argv[3]) : 256;
-    small(argv[1], files);
-    large(argv[1], mib);
-    fsyncs(argv[1], 200);
+    if (argc > 5) chunk = atol(argv[5]);
+    if (files) small(argv[1], files);
+    if (mib) large(argv[1], mib);
+    int count = argc > 4 ? atoi(argv[4]) : 200;
+    if (count) fsyncs(argv[1], count);
     printf("fsbench: done\n");
     return 0;
 }

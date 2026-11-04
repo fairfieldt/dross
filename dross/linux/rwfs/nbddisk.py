@@ -55,6 +55,10 @@ class Disk:
         self.flush_delay = flush_delay
         self.lock = threading.Lock()
         self.writes = self.flushes = self.written = self.read_bytes = 0
+        # What costs a flash stick or a disk: a write not following the last, and how many places a flush covers.
+        self.jumps = self.regions = 0
+        self.next_write = None
+        self.touched = set()
         self.socket_path = socket_path
         self.server = socket.socket(socket.AF_UNIX)
         try:
@@ -132,6 +136,10 @@ class Disk:
                 self.overlay[offset // SECTOR + i] = (data, i * SECTOR)
             self.writes += 1
             self.written += len(data)
+            if offset != self.next_write:
+                self.jumps += 1
+            self.next_write = offset + len(data)
+            self.touched.add(offset >> 20)
             if self.log:
                 self.log.add(LOG_WRITE, offset, data)
 
@@ -147,6 +155,8 @@ class Disk:
             self.pending = []
             self.overlay = {}
             self.flushes += 1
+            self.regions += len(self.touched)
+            self.touched = set()
             if self.log:
                 self.log.add(LOG_FLUSH)
 

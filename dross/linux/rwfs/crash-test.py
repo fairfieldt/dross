@@ -176,6 +176,15 @@ def subset(rng, pending, mode):
     return [w for w in pending if rng.random() < keep]
 
 
+# Of the sampled crash points, how many left how many transactions for replay.
+REPLAYS = {}
+
+
+def transactions_to_replay(image):
+    r = subprocess.run([sbin / 'debugfs', '-R', 'logdump', str(image)], text=True, capture_output=True)
+    return r.stdout.count('(commit block)')
+
+
 def sample_log(log_path, base, model, work, rng, samples, report, tail=0):
     """Rebuilds the disk along a run's log and checks random moments with random unflushed subsets."""
     records = 0
@@ -216,6 +225,9 @@ def sample_log(log_path, base, model, work, rng, samples, report, tail=0):
                 os.close(sfd)
                 unreplayed = work / 'sample-unreplayed.img'
                 clone(state, unreplayed)
+                n = transactions_to_replay(unreplayed)
+                n = '10+' if n >= 10 else '2-9' if n >= 2 else str(n)
+                REPLAYS[n] = REPLAYS.get(n, 0) + 1
                 ahead = m.copy()
                 for at, line in intents:
                     if i < at <= i + LOG_LAG:
@@ -507,7 +519,7 @@ def main():
         done = sum(w.iterations for w in workers)
         print(f'{time.time() - t0:.0f} s: {done} kills, {sum(w.samples for w in workers)} samples, {sum(len(w.failures) for w in workers)} failures', flush=True)
     total = {'seed': seed, 'kills': sum(w.iterations for w in workers), 'samples': sum(w.samples for w in workers), 'failures': sum(len(w.failures) for w in workers), 'seconds': time.time() - t0,
-             'modes': {m: sum(w.kills.get(m, 0) for w in workers) for m in ['none', 'all', 'random', 'prefix']}}
+             'modes': {m: sum(w.kills.get(m, 0) for w in workers) for m in ['none', 'all', 'random', 'prefix']}, 'transactions to replay': REPLAYS}
     (out / 'result.json').write_text(json.dumps(total, indent=1))
     print(json.dumps(total))
     for w in workers:

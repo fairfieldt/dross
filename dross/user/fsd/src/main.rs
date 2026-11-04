@@ -809,6 +809,8 @@ impl Mapped {
         if result != 0 { result } else { closed }
     }
 }
+const COMMIT_MS: u64 = 5000;
+const CHECKPOINT_MS: u64 = 30_000;
 /// What reaches the disk at a sync: everything programs stored, then the file system's own queue.
 fn sync_all(mapped: &mut [Mapped]) -> Result<(), i64> {
     let mut result = Ok(());
@@ -1213,9 +1215,33 @@ fn main(boot: Handle) -> i32 {
     let mut next = 0;
     let mut next_map = 0;
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
+    let mut commit_at = sys::after_ms(COMMIT_MS);
+    let mut checkpoint_at = sys::after_ms(CHECKPOINT_MS);
     loop {
         let mut progress = false;
         let _ = unsafe { lwext4::oscar_maintain() };
+        // Like ext4's commit interval: what wasn't synced reaches the disk within 5 s, however busy this is, and a crash
+        // loses no more. The clocks start when there is something to do.
+        let (uncommitted, unfinished) = {
+            let now = sys::clock();
+            let dirty = unsafe { lwext4::oscar_dirty() };
+            let uncommitted = dirty & 1 != 0 || mapped.iter().any(|m| m.writes);
+            if !uncommitted {
+                commit_at = now.saturating_add(COMMIT_MS * 1_000_000);
+            } else if now >= commit_at {
+                let _ = sync_all(&mut mapped);
+                commit_at = now.saturating_add(COMMIT_MS * 1_000_000);
+            }
+            if dirty & 2 == 0 {
+                checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
+            } else if now >= checkpoint_at {
+                let _ = sync_all(&mut mapped);
+                let _ = unsafe { lwext4::oscar_checkpoint() };
+                checkpoint_at = now.saturating_add(CHECKPOINT_MS * 1_000_000);
+            }
+            let dirty = unsafe { lwext4::oscar_dirty() };
+            (dirty & 1 != 0 || mapped.iter().any(|m| m.writes), dirty & 2 != 0)
+        };
         // A megabyte of one large read at a time, then whatever else has come in.
         if !background.is_empty() {
             for _ in 0..background.len() {
@@ -1411,13 +1437,14 @@ fn main(boot: Handle) -> i32 {
             Err(_) => break,
         }
         if !progress {
-            // Like ext4's commit interval: what wasn't synced reaches the disk within 5 s, and a crash loses no more.
-            let dirty = unsafe { lwext4::oscar_dirty() } != 0 || mapped.iter().any(|m| m.writes);
-            match sys::notify_wait(ready, if dirty { sys::after_ms(5000) } else { dross_rt::FOREVER }) {
-                Ok(_) => {}
-                Err(dross_rt::Error::TimedOut) => {
-                    let _ = sync_all(&mut mapped);
-                }
+            let deadline = match (uncommitted, unfinished) {
+                (false, false) => dross_rt::FOREVER,
+                (true, false) => commit_at,
+                (false, true) => checkpoint_at,
+                (true, true) => commit_at.min(checkpoint_at),
+            };
+            match sys::notify_wait(ready, deadline) {
+                Ok(_) | Err(dross_rt::Error::TimedOut) => {}
                 Err(_) => break,
             }
         }

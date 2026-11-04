@@ -23,17 +23,22 @@ static int flush_device(void) {int e=fsd_flush();if(e)io_error=e;return e?e:io_e
 static int dev_open(struct ext4_blockdev *b) { (void)b; return 0; }
 static int dev_close(struct ext4_blockdev *b) { (void)b; return flush_device(); }
 static int q_on_read(void *buf,uint64_t at,uint32_t n);
-static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;int e=fsd_blocks(0,at,n,buf);if(e)io_error=e;return e?e:q_on_read(buf,at,n); }
+static int dev_read(struct ext4_blockdev *b, void *buf, uint64_t at, uint32_t n) { (void)b;int e=fsd_blocks(0,at,n,buf);if(e && !ext4_read_is_data)io_error=e;return e?e:q_on_read(buf,at,n); }
 static unsigned char physical[4096];
 static struct ext4_blockdev_iface iface;
 static struct ext4_blockdev device={.bdif=&iface};
-/* Device writes wait here, in memory, and reach the device in the order a crash needs (results/dross/rwfs-20261103):
+/* Device writes wait here, in memory, and reach the device in the order a crash needs (results/dross/rwfs-20261103).
+ * A commit:
  *   1. file data and journal blocks, flush: a commit block never describes what isn't stable;
- *   2. commit blocks, flush: if one is lost, replay stops there, and later transactions are ignored with it;
- *   3. metadata in its home, flush: the last version of each block, after the commit that protects it;
+ *   2. commit blocks, flush: if one is lost, replay stops there, and later transactions are ignored with it.
+ * Metadata for its home and the journal's tail stay here, and reads see them. A checkpoint, when the journal is half
+ * used, on a timer and at unmount, commits and then:
+ *   3. metadata in its home, flush: the last version of each block, after the commits that protect it;
  *   4. the journal's tail, flush: only now can replay skip those transactions.
- * Everything is checkpointed each time, so the journal is empty after a drain and replay only ever sees transactions
- * of the current queue. A block freed since the last drain may still be replayed, so data for it drains first. */
+ * So replay may see every transaction since the last checkpoint. The tail on the disk stays valid and nonzero from the
+ * start of the journal session. Two kinds of file data can't simply be written:
+ *   - into a block freed since the last commit: a crash before that commit would show it in the file that held the block;
+ *   - into a block journaled since the last checkpoint: replay could write the old metadata over it. */
 extern void *fsd_queue_memory(size_t bytes);
 #define QUEUE_BYTES (32u<<20)
 #define QUEUE_FREED 256
@@ -42,16 +47,21 @@ static uint64_t *q_lba;
 static uint32_t *q_hash,*q_at,*q_order;
 static unsigned char *q_class;
 static uint32_t q_slots,q_limit,q_mask,q_count,q_block,q_journal;
-static int q_on,q_draining;
+static int q_on,q_draining,q_uncommitted;
 static struct {uint64_t start,count;} q_freed[QUEUE_FREED];
 static uint32_t q_freed_count,q_freed_lost,q_units;
 #define Q_RUN (1u<<20)
+/* Blocks journaled since the last checkpoint. */
+#define Q_JOURNALED 32768u
+static uint64_t *q_journaled;
+static uint32_t q_journaled_count;
+static int q_journaled_lost;
 static int queue_init(uint32_t block){
     q_block=block;q_slots=QUEUE_BYTES/block;q_limit=q_slots/4*3;
     uint32_t table=4;while(table<q_slots*2)table*=2;q_mask=table-1;
-    size_t bytes=QUEUE_BYTES+Q_RUN+q_slots*(size_t)(8+4+4+1)+table*(size_t)4;
+    size_t bytes=QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4+1)+table*(size_t)4;
     unsigned char *m=fsd_queue_memory(bytes);if(!m)return ENOMEM;
-    q_data=m;m+=QUEUE_BYTES;q_run=m;m+=Q_RUN;q_lba=(void*)m;m+=q_slots*(size_t)8;q_at=(void*)m;m+=q_slots*(size_t)4;
+    q_data=m;m+=QUEUE_BYTES;q_run=m;m+=Q_RUN;q_journaled=(void*)m;m+=Q_JOURNALED*(size_t)8;q_lba=(void*)m;m+=q_slots*(size_t)8;q_at=(void*)m;m+=q_slots*(size_t)4;
     q_order=(void*)m;m+=q_slots*(size_t)4;q_hash=(void*)m;m+=table*(size_t)4;q_class=m;
     return 0;
 }
@@ -88,39 +98,88 @@ static void q_sort(uint32_t from,uint32_t to){
     for(uint32_t i=n/2;i-->0;)q_sift(o,i,n);
     for(uint32_t i=n;i-->1;){uint32_t t=o[0];o[0]=o[i];o[i]=t;q_sift(o,0,i);}
 }
-static void q_clear(void){for(uint32_t i=0;i<q_count;i++)q_hash[q_at[i]]=0;q_count=0;q_journal=0;q_freed_count=0;q_freed_lost=0;}
 static int q_flush_if(int wrote){if(wrote && !io_error)flush_device();return io_error;}
-int oscar_drain(void){
-    struct ext4_mountpoint *mp=ext4_get_mount("/");
-    if(!q_on || q_draining)return io_error;
+/* After a commit: only what waits for a checkpoint stays. */
+static void q_keep_unfinished(void){
+    for(uint32_t i=0;i<q_count;i++)q_hash[q_at[i]]=0;
+    uint32_t kept=0;
+    for(uint32_t i=0;i<q_count;i++){
+        if(q_stage(i)<2)continue;
+        if(kept!=i){memcpy(q_data+(size_t)kept*q_block,q_data+(size_t)i*q_block,q_block);q_lba[kept]=q_lba[i];q_class[kept]=q_class[i];}
+        uint32_t h=q_probe(q_lba[kept]);while(q_hash[h])h=(h+1)&q_mask;
+        q_hash[h]=kept+1;q_at[kept]=h;kept++;
+    }
+    q_count=kept;
+}
+static int q_commit(void){
+    if(!q_on || q_draining || io_error)return io_error;
+    uint32_t n=0;for(uint32_t i=0;i<q_count;i++)if(q_stage(i)<2)q_order[n++]=i;
+    q_sort(0,n);
+    q_order_end=n;
+    uint32_t at=0,next=q_write_stage(0,0);q_flush_if(next>at);at=next;
+    next=q_write_stage(at,1);q_flush_if(next>at);
     if(io_error)return io_error;
+    if(n)q_keep_unfinished();
+    q_uncommitted=0;q_freed_count=0;q_freed_lost=0;
+    return 0;
+}
+int oscar_checkpoint(void){
+    struct ext4_mountpoint *mp=ext4_get_mount("/");
+    if(q_commit() || !q_on || q_draining)return io_error;
     struct jbd_journal *journal=mp?mp->fs.jbd_journal:NULL;
-    if(!q_count && !(journal && !TAILQ_EMPTY(&journal->cp_queue)))return 0;
     q_draining=1;
+    /* Every transaction is committed: finish them. Their blocks join what is still to be written. */
+    if(journal && !TAILQ_EMPTY(&journal->cp_queue)){int e=jbd_journal_checkpoint(journal);if(e && !io_error)io_error=e;}
     for(uint32_t i=0;i<q_count;i++)q_order[i]=i;
     q_sort(0,q_count);
     q_order_end=q_count;
-    uint32_t at=0,next=q_write_stage(0,0);q_flush_if(next>at);at=next;
-    next=q_write_stage(at,1);q_flush_if(next>at);at=next;
-    /* Every transaction is committed: finish them. Their blocks join what is still to be written. */
-    if(!io_error && journal){int e=jbd_journal_checkpoint(journal);if(e && !io_error)io_error=e;}
-    uint32_t w=at;for(uint32_t i=0;i<q_count;i++)if(q_stage(i)>=2)q_order[w++]=i;
-    q_sort(at,w);
-    q_order_end=w;
-    next=q_write_stage(at,2);q_flush_if(next>at);at=next;
-    next=q_write_stage(at,3);q_flush_if(next>at);
-    q_clear();
+    /* A dirty block outside any transaction may have joined them too: that goes first, as in a commit. */
+    uint32_t at=0;
+    for(int stage=0;stage<4;stage++){uint32_t next=q_write_stage(at,stage);q_flush_if(next>at);at=next;}
+    if(!io_error){
+        for(uint32_t i=0;i<q_count;i++)q_hash[q_at[i]]=0;
+        q_count=0;q_journal=0;
+        if(q_journaled_count){memset(q_journaled,0,Q_JOURNALED*(size_t)8);q_journaled_count=0;}
+        q_journaled_lost=0;
+    }
     q_draining=0;
     return io_error;
+}
+/* Half the journal used since the last checkpoint. lwext4 moves the journal's start as soon as metadata reaches this
+ * queue, so it can't say what is really in use. */
+static uint32_t q_journal_size(void){
+    struct ext4_mountpoint *mp=ext4_get_mount("/");
+    if(!mp || !mp->fs.jbd_journal)return UINT32_MAX;
+    struct jbd_journal *j=mp->fs.jbd_journal;
+    return jbd_get32(&j->jbd_fs->sb,maxlen)-jbd_get32(&j->jbd_fs->sb,first);
+}
+static int q_journal_half_used(void){return q_journal/q_units>q_journal_size()/2;}
+static int q_make_room(uint32_t n){
+    if(q_journal_half_used())return oscar_checkpoint();
+    if(q_count+n<=q_limit)return io_error;
+    int e=q_commit();if(e)return e;
+    return q_count+n>q_limit?oscar_checkpoint():io_error;
 }
 /* Between requests: room in the queue and the journal for whatever the next one commits. */
 int oscar_maintain(void){
     struct ext4_mountpoint *mp=ext4_get_mount("/");
     if(!q_on || !mp || !mp->fs.jbd_journal || mp->fs.curr_trans)return io_error;
-    struct jbd_journal *j=mp->fs.jbd_journal;
-    /* lwext4 moves the journal's start as soon as metadata reaches this queue, so it can't say what is really in use. */
-    uint32_t size=jbd_get32(&j->jbd_fs->sb,maxlen)-jbd_get32(&j->jbd_fs->sb,first);
-    return q_count>q_limit || q_journal/q_units>size/2?oscar_drain():io_error;
+    return q_make_room(1);
+}
+void ext4_port_block_journaled(uint64_t block){
+    if(!q_on)return;
+    uint32_t h=(uint32_t)((block*0x9e3779b97f4a7c15ull)>>32)&(Q_JOURNALED-1);
+    for(;q_journaled[h];h=(h+1)&(Q_JOURNALED-1))if(q_journaled[h]==block+1)return;
+    if(q_journaled_count==Q_JOURNALED/4*3){q_journaled_lost=1;return;}
+    q_journaled[h]=block+1;q_journaled_count++;
+}
+static int q_was_journaled(uint64_t at,uint32_t n){
+    if(q_journaled_lost)return 1;
+    if(!q_journaled_count)return 0;
+    for(uint64_t block=at/q_units;block<=(at+n-1)/q_units;block++)
+        for(uint32_t h=(uint32_t)((block*0x9e3779b97f4a7c15ull)>>32)&(Q_JOURNALED-1);q_journaled[h];h=(h+1)&(Q_JOURNALED-1))
+            if(q_journaled[h]==block+1)return 1;
+    return 0;
 }
 static int q_freed_overlaps(uint64_t at,uint32_t n){
     if(q_freed_lost)return 1;
@@ -134,15 +193,21 @@ void ext4_port_blocks_freed(uint64_t lba,uint32_t count){
 }
 static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     int class=ext4_write_class;
-    /* Only file data may wait for a drain here: the other writes come from inside a commit, whose buffers a checkpoint
-     * would change under it. oscar_maintain keeps room for them between requests. */
-    if(class==EXT4_WRITE_DATA && !q_draining && (q_freed_overlaps(at,n)||q_count+n>q_limit)){int e=oscar_drain();if(e)return e;}
+    /* Only file data may wait here: the other writes come from inside a commit, whose buffers a checkpoint would change
+     * under it. oscar_maintain keeps room for them between requests. */
+    if(class==EXT4_WRITE_DATA && !q_draining){
+        int e=q_freed_overlaps(at,n)?q_commit():io_error;if(e)return e;
+        e=q_was_journaled(at,n)?oscar_checkpoint():q_make_room(n);if(e)return e;
+    }
+    /* Past the journal's tail on the disk: what replay needs would be gone. */
+    if((class==EXT4_WRITE_JOURNAL||class==EXT4_WRITE_COMMIT) && q_journal/q_units+n/q_units>=q_journal_size())return io_error=EIO;
+    if(class!=EXT4_WRITE_HOME && class!=EXT4_WRITE_TAIL)q_uncommitted=1;
     for(uint32_t i=0;i<n;i++){
         int64_t s=q_find(at+i);
         if(s>=0 && (class==EXT4_WRITE_JOURNAL||class==EXT4_WRITE_COMMIT))return io_error=EIO; /* The journal wrapped onto its own queue. */
         if(s<0){
             if(q_count==q_slots){
-                /* Everything is committed in a drain, so its own writes may go straight out. Elsewhere, stop: this order can't be kept. */
+                /* Everything is committed in a checkpoint, so its own writes may go straight out. Elsewhere, stop: this order can't be kept. */
                 if(!q_draining)return io_error=EIO;
                 int e=fsd_blocks(1,at+i,1,(void*)(buf+i*(size_t)q_block));if(e)return io_error=e;
                 continue;
@@ -185,14 +250,19 @@ int oscar_mount(uint32_t block_size,uint64_t blocks,int readonly) {
         e=ext4_journal_start("/");
         if(!e){q_units=(1024u<<to_le32(sb->log_block_size))/block_size;e=queue_init(block_size);}
         if(!e){flush_device();q_on=!io_error;e=recover_orphans();}
-        if(!e)e=oscar_drain();
+        if(!e)e=oscar_checkpoint();
     }
     return e?e:io_error;
 }
-int oscar_sync(void) { int e=ext4_cache_flush("/");if(e)return e;if(q_on)return oscar_drain();return flush_device(); }
-/* Whether anything waits for a drain. */
-int oscar_dirty(void) { return q_on && q_count!=0; }
-int oscar_unmount(void) {int e=oscar_sync();if(e)return e;q_on=0;e=ext4_journal_stop("/");if(e)return e;return ext4_umount("/");}
+int oscar_sync(void) { int e=ext4_cache_flush("/");if(e)return e;if(q_on)return q_commit();return flush_device(); }
+/* Whether anything waits for a commit (1) and for a checkpoint (2). */
+int oscar_dirty(void) {
+    if(!q_on)return 0;
+    struct ext4_mountpoint *mp=ext4_get_mount("/");
+    int unfinished=q_count!=0 || (mp && mp->fs.jbd_journal && !TAILQ_EMPTY(&mp->fs.jbd_journal->cp_queue));
+    return (q_uncommitted?1:0)|(unfinished?2:0);
+}
+int oscar_unmount(void) {int e=ext4_cache_flush("/");if(e)return e;e=oscar_checkpoint();if(e)return e;q_on=0;e=ext4_journal_stop("/");if(e)return e;return ext4_umount("/");}
 struct oscar_stat { uint64_t size; uint32_t mode,uid,gid,mtime; };
 int oscar_stat(const char *path,struct oscar_stat *s) {
     struct ext4_inode inode;int e=ext4_raw_inode_fill(path,0,&inode);if(e)return e;
@@ -403,7 +473,10 @@ int oscar_fd_info(int fd,struct oscar_info *info){ext4_file *f=file_of(fd);retur
 int oscar_fd_read(int fd,uint64_t off,void *data,size_t len,size_t *done){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_WRONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off>=i.size){*done=0;return 0;}e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fread(f,data,len,done);return e?e:io_error;}
 int oscar_fd_write(int fd,uint64_t off,const void *data,size_t len,size_t *done,uint64_t *end){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_RDONLY)return EBADF;if(io_error)return io_error;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off==UINT64_MAX)off=i.size;
     if(off>i.size)e=grow(f,off);
-    if(!e)e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fwrite(f,data,len,done);*end=off+*done;return e?e:io_error;}
+    if(!e)e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fwrite(f,data,len,done);*end=off+*done;
+    /* Some of it went in: a short count, and the next write meets whatever stopped this one. */
+    if(e && *done && !io_error)e=0;
+    return e?e:io_error;}
 static int shrink(ext4_file *f,uint64_t size){
     int e=ext4_ftruncate(f,size);if(e)return e;
     struct ext4_mountpoint *mp=f->mp;e=ext4_trans_start(mp);if(e)return e;
