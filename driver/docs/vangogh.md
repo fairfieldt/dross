@@ -14,7 +14,7 @@ Linux sources consulted are the local tree at commit
 | Requirement | Linux source |
 |---|---|
 | Firmware IP versions and register segment bases | `drivers/gpu/drm/amd/include/discovery.h`, `amdgpu/amdgpu_discovery.c`, `include/soc15_hw_ip.h` |
-| Common register access, PCI and doorbells | `amdgpu/nv.c`, `amdgpu/soc15_common.h`, `amdgpu/nbio_v7_0.c` |
+| Common register access, PCI and doorbells | `amdgpu/nv.c`, `amdgpu/soc15_common.h`, `amdgpu/nbio_v7_2.c` (NBIO 7.2.0) |
 | GPU address translation and APU memory | `amdgpu/gmc_v10_0.c`, `amdgpu/gfxhub_v2_1.c`, `amdgpu/mmhub_v2_3.c`, `amdgpu/mmhub_v2_0.c` (select by MMHUB version) |
 | Graphics/compute | `amdgpu/gfx_v10_0.c` (GC 10.3.1) |
 | DMA | `amdgpu/sdma_v5_2.c` (SDMA 5.2.1) |
@@ -62,11 +62,14 @@ cargo check -p gpud-platform --no-default-features
 sh gpud/build-musl.sh
 ```
 
-Tests currently use synthetic discovery layouts and mocked PCI/BAR mappings.
+Tests use synthetic discovery layouts, the captured Deck table and mocked PCI/BAR mappings.
 They cover checksum, truncation, version/width and register bounds, plus D700
 probe regression and rejection of SI writes on Van Gogh. The x86-64 Linux musl
-build succeeds. No physical discovery fixture, BAR5 probe, Van Gogh ring test
-or GPU composition has passed yet.
+build succeeds. All 36 IP instances in the actual Deck discovery table match
+Linux's independently decoded sysfs versions and register bases. The captured
+table identifies GC 10.3.1, SDMA 5.2.1, OSSSYS 5.2.0, MMHUB 2.3.0, NBIO 7.2.0,
+MP0/MP1 11.5.0 and DMU 3.0.1. No physical BAR5 probe, Van Gogh ring test or GPU
+composition has passed yet.
 
 The previously captured Deck VFCT does pass the existing VBIOS parser: exact
 `0000:04:00.0`/`1002:163f` selection returns a 45,056-byte ATOM image, header

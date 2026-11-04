@@ -57,3 +57,27 @@ fn mac_requires_twelve_hex_digits_and_unicast_address() {
     b[3] = 1;
     assert!(mac_string(&b).is_none());
 }
+
+#[test]
+fn captured_anker_rtl8153_superspeed_configuration() {
+    let bytes = include_bytes!("../tests/data/anker-rtl8153-superspeed.bin");
+    let mut pos = bytes[0] as usize;
+    let mut configs = Vec::new();
+    while pos < bytes.len() {
+        assert_eq!(bytes[pos + 1], 2);
+        let size = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        if let Some(c) = Config::parse(&bytes[pos..pos + size]) {
+            configs.push(c);
+        }
+        pos += size;
+    }
+    assert_eq!(configs.len(), 1);
+    let c = configs[0];
+    assert_eq!((c.value, c.control, c.data, c.alternate), (2, 0, 1, 1));
+    assert_eq!(
+        (c.input.number, c.output.number, c.notify.number),
+        (1, 2, 3)
+    );
+    assert_eq!((c.input.mps, c.output.mps, c.notify.mps), (1024, 1024, 16));
+    assert_eq!((c.input.burst, c.output.burst), (3, 3));
+}

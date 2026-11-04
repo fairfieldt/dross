@@ -187,6 +187,26 @@ impl Discovery {
 mod tests {
     use super::*;
 
+    #[test]
+    fn deck_firmware_matches_all_linux_decoded_instances() {
+        let d = Discovery::parse(include_bytes!("../tests/data/steamdeck-lcd-discovery.bin")).unwrap();
+        assert_eq!((d.binary_version, d.table_version, d.binary_size), ([1, 2], 2, 1068));
+        let oracle = include_str!("../tests/data/steamdeck-lcd-discovery.txt");
+        assert_eq!(d.ips.len(), oracle.lines().count());
+        for line in oracle.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let ip =
+                d.find(fields[0].parse().unwrap(), fields[1].parse().unwrap(), fields[2].parse().unwrap()).unwrap();
+            assert_eq!(
+                ip.version,
+                [fields[3].parse().unwrap(), fields[4].parse().unwrap(), fields[5].parse().unwrap()]
+            );
+            let bases: Vec<u64> =
+                fields[6..].iter().map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap()).collect();
+            assert_eq!(ip.bases, bases, "Linux instance {line}");
+        }
+    }
+
     // Synthetic layout, deliberately not an acceptance fixture from a real GPU.
     fn fixture(version: u16, wide: bool) -> Vec<u8> {
         let mut b = vec![0; 64 + IP_HEADER + 4 + 8 + if wide { 16 } else { 8 }];

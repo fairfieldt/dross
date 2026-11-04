@@ -18,7 +18,11 @@ The USB hub and Ethernet work consulted Linux commit
 QEMU v11.1.0 `hw/usb/dev-network.c` provides the CDC-ECM acceptance device. The
 test chooses ECM by descriptors rather than assuming an index or configuration
 value. Realtek configuration availability and the Anker's high-speed/SuperSpeed
-hub behavior still need physical acceptance.
+hub behavior still need physical acceptance. The owner's Anker A8380 RTL8153
+SuperSpeed descriptors are captured in `tests/data/anker-rtl8153-superspeed.bin`.
+They confirm and test parsing of ECM configuration 2, bulk maximum packet size
+1024 and bursts of four packets. This is descriptor evidence, not a physical
+link or packet test.
 
 The driver exposes the existing OETH v1 channel protocol described in
 `../../unix/ethernet/PROTOCOL.md`. It is one Ethernet-port capability; clients
