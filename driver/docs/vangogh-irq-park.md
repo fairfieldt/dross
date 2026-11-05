@@ -93,6 +93,21 @@ changes helper execution, mapping lifetime and timing, so the comparison does
 not isolate framebuffer traffic. A rebuild with different ABI/RT inputs needs
 its own ELF identity and native acceptance.
 
+Boot 141 supplied that acceptance for the primary `64dd123` rebuild, SHA-256
+`b6d0be3c3783a4871b7e6576fea27747083dc92435f816f5b3d5269b5d6ebf9b`.
+Only GPUD changed from the exact 138 image. All driver/C inputs matched the
+earlier freeze; three ABI/RT source inputs and build context differed. It
+acknowledged Parked(1) at 50.697777 s, completed GPU suspend at 50.745817 s,
+acknowledged Running(1) at 53.756516 s and completed resume at 53.759926 s.
+The NoWrite boundary with `flags=1`, exact restored ACK, retained Vulkan pixels,
+fresh windows and independent 1 MiB wired transfers all passed. SteamOS
+returned without a forced reset. Evidence is in
+`results/deck-20261104/boot141/{acceptance.json,IRQ-park-proof.json,native-full-proof-log.txt,ethernet-after.json}`;
+the matched package/source comparison is in
+`results/deck-20261104/gpu-irq-primary-image-141-1`. The same NoHold D0
+qualifications apply: this accepts the integrated IRQ protocol and retained
+recovery, without identifying the GUI-busy cause or a DPM benefit.
+
 ## CPU and compiled-path checks
 
 The frozen ASAN/UBSAN fixture includes the actual worker and adapter lifecycle,
