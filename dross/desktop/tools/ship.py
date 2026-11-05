@@ -21,6 +21,7 @@ PROGRAMS = {
     'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
     'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
     'oscar-doom': (None, musl),
+    'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
     'oscar-python': (dross / 'user/python/build.py', dross / 'target/micropython/cargo/x86_64-unknown-none/release'),
     'oscar-terminal': (DESKTOP, native),
 }

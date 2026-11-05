@@ -1055,6 +1055,26 @@ fn super_space_goes_to_a_listening_launcher_and_otherwise_to_the_window() {
 }
 
 #[test]
+fn the_steam_button_opens_a_listening_launcher_once_per_press() {
+    const STEAM: u32 = 1 << 8;
+    let gamepad = |buttons| Input::Gamepad { buttons, axes: [0; 6] };
+    let mut s = Server::new(800, 600).unwrap();
+    create(&mut s, 1, 200, 100);
+    s.input(gamepad(STEAM));
+    assert!(!s.take_launcher_request(), "no launcher");
+    s.input(gamepad(0));
+    s.set_launcher();
+    assert_eq!(s.input(gamepad(STEAM)).len(), 1, "the window still hears the gamepad");
+    assert!(s.take_launcher_request());
+    s.input(gamepad(STEAM | 1));
+    assert!(!s.take_launcher_request(), "still held");
+    s.input(gamepad(1));
+    assert!(!s.take_launcher_request(), "let go");
+    s.input(gamepad(STEAM));
+    assert!(s.take_launcher_request(), "pressed again");
+}
+
+#[test]
 fn the_super_modifier_survives_the_wire() {
     let packet = Packet::new(
         0,

@@ -13,6 +13,8 @@ pub const BORDER: u32 = 3;
 pub const MAX_WINDOWS: usize = 16;
 /// All windows' pixels together, the same for every renderer, so that a program runs the same on each.
 pub const TOTAL_PIXELS: usize = 8 * 1024 * 1024;
+/// The Steam button's bit in `Input::Gamepad`.
+const GAMEPAD_STEAM: u32 = 1 << 8;
 /// How far outside the frame a press still takes a window's edge.
 const GRAB: i32 = 4;
 /// How far along an edge from a corner a press takes the corner.
@@ -766,7 +768,17 @@ impl Server {
         if let Input::KeyboardState { modifiers, keys } = input {
             self.keyboard = (modifiers, keys);
         }
-        if matches!(input,Input::Gamepad { .. }) { self.gamepad=Some(input); }
+        if let Input::Gamepad { buttons, .. } = input {
+            // The gamepad's Steam button opens the launcher, for a machine with no keyboard.
+            let before = match self.gamepad {
+                Some(Input::Gamepad { buttons, .. }) => buttons,
+                _ => 0,
+            };
+            if self.launcher && buttons & GAMEPAD_STEAM != 0 && before & GAMEPAD_STEAM == 0 {
+                self.launcher_wanted = true;
+            }
+            self.gamepad = Some(input);
+        }
         match input {
             Input::Key {
                 key: Key::Tab,

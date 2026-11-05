@@ -67,7 +67,7 @@ session supervisor
 | `notepad/` | A basic text editor; native, in the directory it is given as `files` |
 | `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
 | `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
-| `launcher/` | Cmd+Space, type a program's name, Enter |
+| `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
 | `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
@@ -216,8 +216,9 @@ dependencies into the driver and kernel workspaces and should be avoided here.
 ## Graphics and native-window application checks
 
 See [gpu/README.md](gpu/README.md) for the Vulkan renderer and Linux-compat windowd
-adapter, and [doom/README.md](doom/README.md) for DoomGeneric using native shared
-surfaces and physical keyboard state. The QEMU Doom test uses an isolated ESP and
+adapter, [doom/README.md](doom/README.md) for DoomGeneric using native shared
+surfaces and physical keyboard state, and [quake/README.md](quake/README.md) for vkQuake,
+which renders with Vulkan into its window's native Memory. The QEMU Doom test uses an isolated ESP and
 captures real guest scanout; it does not change the installed desktop. These
 protocol additions are provisional while the native application API is designed.
 

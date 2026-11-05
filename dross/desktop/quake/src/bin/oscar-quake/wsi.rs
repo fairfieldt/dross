@@ -1,0 +1,592 @@
+//! The Vulkan surface and swapchain vkQuake asks for, without any window system in Mesa.
+//!
+//! The engine finds these through the `vkGetInstanceProcAddr` `SDL_Vulkan_GetVkGetInstanceProcAddr` gives it, and gets
+//! Mesa for everything else. Its swapchain images are ordinary images on the GPU. Presenting one copies it into the
+//! window's native Memory, imported as a Vulkan buffer, as `oscar-vkdraw` does; once the copy's fence is seen and the
+//! window server is done with the last frame, the window server gets this one. A frame that comes while the last is
+//! still on its way is dropped, and waits are bounded, so a stuck window server can't hold the GPU.
+use crate::platform;
+use ash::vk::{self, Handle as _};
+use std::{
+    ffi::{CStr, c_char, c_int, c_uint, c_void},
+    sync::Mutex,
+    time::Duration,
+};
+
+/// How long the next frame waits for the last one's copy.
+const COPY_LIMIT_NS: u64 = 500_000_000;
+/// How long it waits for the window server to take the last one.
+const SERVER_LIMIT: Duration = Duration::from_millis(100);
+const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+const IMAGES: u32 = 2;
+/// The one surface, as a handle: the driver never sees it.
+const SURFACE: u64 = 0x05ca_0001;
+const SWAPCHAIN: u64 = 0x05ca_0002;
+
+unsafe extern "system" {
+    fn vkGetInstanceProcAddr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction;
+}
+unsafe extern "C" {
+    fn oscar_quake_queue() -> *mut c_void;
+    fn oscar_quake_queue_family() -> c_uint;
+    fn oscar_quake_lock_queue();
+    fn oscar_quake_unlock_queue();
+}
+
+static INSTANCE: Mutex<vk::Instance> = Mutex::new(vk::Instance::null());
+static CHAIN: Mutex<Option<Chain>> = Mutex::new(None);
+
+fn instance() -> vk::Instance {
+    *INSTANCE.lock().unwrap()
+}
+
+/// Loads a function by its type.
+macro_rules! load {
+    ($loader:expr, $handle:expr, $name:literal, $type:ty) => {{
+        // SAFETY: Vulkan names this function as this type.
+        unsafe { std::mem::transmute::<vk::PFN_vkVoidFunction, Option<$type>>($loader($handle, $name.as_ptr())) }
+    }};
+}
+
+fn device_loader(device: vk::Device, name: *const c_char) -> vk::PFN_vkVoidFunction {
+    let real = load!(vkGetInstanceProcAddr, instance(), c"vkGetDeviceProcAddr", vk::PFN_vkGetDeviceProcAddr).unwrap();
+    // SAFETY: a live device and a C string.
+    unsafe { real(device, name) }
+}
+
+struct Chain {
+    device: vk::Device,
+    f: ash::DeviceFnV1_0,
+    images: Vec<(vk::Image, vk::DeviceMemory)>,
+    pool: vk::CommandPool,
+    /// Copies each image to `buffer`.
+    copies: Vec<vk::CommandBuffer>,
+    /// Does nothing: for signalling and waiting on semaphores when there's nothing to do.
+    nothing: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    buffer_memory: vk::DeviceMemory,
+    fence: vk::Fence,
+    /// A copy was submitted and the window server hasn't got it.
+    copying: bool,
+    next: u32,
+}
+// SAFETY: Vulkan handles and function pointers, used under CHAIN's lock.
+unsafe impl Send for Chain {}
+
+impl Chain {
+    fn new(device: vk::Device, info: &vk::SwapchainCreateInfoKHR) -> Result<Self, vk::Result> {
+        let f = ash::DeviceFnV1_0::load(|name| {
+            // SAFETY: the type comes from the name, as ash's loader expects.
+            unsafe { std::mem::transmute(device_loader(device, name.as_ptr())) }
+        });
+        let mut chain = Self {
+            device,
+            f,
+            images: Vec::new(),
+            pool: vk::CommandPool::null(),
+            copies: Vec::new(),
+            nothing: vk::CommandBuffer::null(),
+            buffer: vk::Buffer::null(),
+            buffer_memory: vk::DeviceMemory::null(),
+            fence: vk::Fence::null(),
+            copying: false,
+            next: 0,
+        };
+        match chain.build(info) {
+            Ok(()) => Ok(chain),
+            Err(error) => {
+                chain.destroy();
+                Err(error)
+            }
+        }
+    }
+
+    fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Result<u32, vk::Result> {
+        let get = load!(
+            vkGetInstanceProcAddr,
+            instance(),
+            c"vkGetPhysicalDeviceMemoryProperties",
+            vk::PFN_vkGetPhysicalDeviceMemoryProperties
+        )
+        .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+        let mut properties = vk::PhysicalDeviceMemoryProperties::default();
+        // SAFETY: the device the swapchain is for; see PHYSICAL_DEVICE.
+        unsafe { get(*PHYSICAL_DEVICE.lock().unwrap(), &mut properties) };
+        (0..properties.memory_type_count)
+            .find(|&i| bits & (1 << i) != 0 && properties.memory_types[i as usize].property_flags.contains(wanted))
+            .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)
+    }
+
+    fn build(&mut self, info: &vk::SwapchainCreateInfoKHR) -> Result<(), vk::Result> {
+        let device = self.device;
+        let extent = info.image_extent;
+        let (window_width, window_height) = platform::window_size();
+        if (extent.width, extent.height) != (window_width, window_height) {
+            println!("oscar-quake: swapchain {}x{} on a {window_width}x{window_height} window", extent.width, extent.height);
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
+        let host_properties = load!(
+            device_loader,
+            device,
+            c"vkGetMemoryHostPointerPropertiesEXT",
+            vk::PFN_vkGetMemoryHostPointerPropertiesEXT
+        )
+        .ok_or(vk::Result::ERROR_EXTENSION_NOT_PRESENT)?;
+        // SAFETY: valid structures, on the device these functions came from, for all the calls below.
+        unsafe {
+            for _ in 0..IMAGES {
+                let create = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(info.image_format)
+                    .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(info.image_usage | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .initial_layout(vk::ImageLayout::UNDEFINED);
+                let mut image = vk::Image::null();
+                (self.f.create_image)(device, &create, std::ptr::null(), &mut image).result()?;
+                let mut needs = vk::MemoryRequirements::default();
+                (self.f.get_image_memory_requirements)(device, image, &mut needs);
+                let allocate = vk::MemoryAllocateInfo::default()
+                    .allocation_size(needs.size)
+                    .memory_type_index(self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?);
+                let mut memory = vk::DeviceMemory::null();
+                let allocated = (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut memory).result();
+                self.images.push((image, memory));
+                allocated?;
+                (self.f.bind_image_memory)(device, image, memory, 0).result()?;
+            }
+
+            let (pointer, bytes) = platform::surface();
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+            let create = vk::BufferCreateInfo::default()
+                .size(bytes)
+                .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .push_next(&mut external);
+            (self.f.create_buffer)(device, &create, std::ptr::null(), &mut self.buffer).result()?;
+            let mut needs = vk::MemoryRequirements::default();
+            (self.f.get_buffer_memory_requirements)(device, self.buffer, &mut needs);
+            let mut host = vk::MemoryHostPointerPropertiesEXT::default();
+            host_properties(device, vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT, pointer.cast(), &mut host).result()?;
+            let kind = self.memory_type(
+                host.memory_type_bits & needs.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+                .host_pointer(pointer.cast());
+            let allocate = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(kind).push_next(&mut import);
+            (self.f.allocate_memory)(device, &allocate, std::ptr::null(), &mut self.buffer_memory).result()?;
+            (self.f.bind_buffer_memory)(device, self.buffer, self.buffer_memory, 0).result()?;
+
+            let create = vk::FenceCreateInfo::default();
+            (self.f.create_fence)(device, &create, std::ptr::null(), &mut self.fence).result()?;
+            let create = vk::CommandPoolCreateInfo::default().queue_family_index(oscar_quake_queue_family());
+            (self.f.create_command_pool)(device, &create, std::ptr::null(), &mut self.pool).result()?;
+            let allocate = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(IMAGES + 1);
+            let mut buffers = vec![vk::CommandBuffer::null(); IMAGES as usize + 1];
+            (self.f.allocate_command_buffers)(device, &allocate, buffers.as_mut_ptr()).result()?;
+            self.nothing = buffers.pop().unwrap();
+            self.copies = buffers;
+            for index in 0..IMAGES as usize {
+                self.record_copy(index, extent)?;
+            }
+            self.record_nothing()?;
+        }
+        Ok(())
+    }
+
+    /// # Safety: from `build`, with this chain's command buffers.
+    unsafe fn record_copy(&self, index: usize, extent: vk::Extent2D) -> Result<(), vk::Result> {
+        let commands = self.copies[index];
+        let image = self.images[index].0;
+        let whole = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        let barrier = |from, to, source, destination| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(from)
+                .new_layout(to)
+                .src_access_mask(source)
+                .dst_access_mask(destination)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(whole)
+        };
+        // SAFETY: as this function's.
+        unsafe {
+            let begin = vk::CommandBufferBeginInfo::default();
+            (self.f.begin_command_buffer)(commands, &begin).result()?;
+            let to_source = barrier(
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+            );
+            (self.f.cmd_pipeline_barrier)(
+                commands,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                1,
+                &to_source,
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
+            (self.f.cmd_copy_image_to_buffer)(commands, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.buffer, 1, &region);
+            let to_host = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.buffer)
+                .size(vk::WHOLE_SIZE);
+            let to_present = barrier(
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::empty(),
+            );
+            (self.f.cmd_pipeline_barrier)(
+                commands,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                0,
+                std::ptr::null(),
+                1,
+                &to_host,
+                1,
+                &to_present,
+            );
+            (self.f.end_command_buffer)(commands).result()
+        }
+    }
+
+    /// # Safety: from `build`, with this chain's command buffer.
+    unsafe fn record_nothing(&self) -> Result<(), vk::Result> {
+        // SAFETY: as this function's. An empty submit would take a path in Mesa that needs sync files, which gpud's DRM
+        // adapter doesn't have; a command buffer with one barrier in it is an ordinary submission.
+        unsafe {
+            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+            (self.f.begin_command_buffer)(self.nothing, &begin).result()?;
+            let barrier = vk::MemoryBarrier::default();
+            (self.f.cmd_pipeline_barrier)(
+                self.nothing,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                1,
+                &barrier,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            );
+            (self.f.end_command_buffer)(self.nothing).result()
+        }
+    }
+
+    fn destroy(&mut self) {
+        let device = self.device;
+        // SAFETY: the device is idle or these were never used, and each is only destroyed here.
+        unsafe {
+            let _ = (self.f.device_wait_idle)(device);
+            if self.pool != vk::CommandPool::null() {
+                (self.f.destroy_command_pool)(device, self.pool, std::ptr::null());
+            }
+            if self.fence != vk::Fence::null() {
+                (self.f.destroy_fence)(device, self.fence, std::ptr::null());
+            }
+            if self.buffer != vk::Buffer::null() {
+                (self.f.destroy_buffer)(device, self.buffer, std::ptr::null());
+            }
+            if self.buffer_memory != vk::DeviceMemory::null() {
+                (self.f.free_memory)(device, self.buffer_memory, std::ptr::null());
+            }
+            for (image, memory) in self.images.drain(..) {
+                (self.f.destroy_image)(device, image, std::ptr::null());
+                if memory != vk::DeviceMemory::null() {
+                    (self.f.free_memory)(device, memory, std::ptr::null());
+                }
+            }
+        }
+    }
+}
+
+static PHYSICAL_DEVICE: Mutex<vk::PhysicalDevice> = Mutex::new(vk::PhysicalDevice::null());
+
+/// The engine's `vkCreateDevice`, by way of a define in `build.rs`: the swapchain's copy needs the device to import host
+/// memory. It can't simply have that name, which would be what the loader finds for itself too.
+///
+/// # Safety
+/// As `vkCreateDevice`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn oscar_quake_create_device(
+    physical: vk::PhysicalDevice,
+    info: *const vk::DeviceCreateInfo,
+    allocator: *const vk::AllocationCallbacks,
+    device: *mut vk::Device,
+) -> vk::Result {
+    *PHYSICAL_DEVICE.lock().unwrap() = physical;
+    let Some(real) = load!(vkGetInstanceProcAddr, instance(), c"vkCreateDevice", vk::PFN_vkCreateDevice) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    // SAFETY: the caller's valid structure and its names.
+    unsafe {
+        let mut info = *info;
+        let mut names: Vec<*const c_char> =
+            std::slice::from_raw_parts(info.pp_enabled_extension_names, info.enabled_extension_count as usize).to_vec();
+        for wanted in [c"VK_EXT_external_memory_host", c"VK_KHR_external_memory"] {
+            if !names.iter().any(|&name| CStr::from_ptr(name) == wanted) {
+                names.push(wanted.as_ptr());
+            }
+        }
+        info.enabled_extension_count = names.len() as u32;
+        info.pp_enabled_extension_names = names.as_ptr();
+        real(physical, &info, allocator, device)
+    }
+}
+
+/// # Safety
+/// `surface` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SDL_Vulkan_CreateSurface(_window: *mut c_void, instance: vk::Instance, surface: *mut u64) -> c_int {
+    *INSTANCE.lock().unwrap() = instance;
+    // SAFETY: the caller's.
+    unsafe { *surface = SURFACE };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn SDL_Vulkan_GetVkGetInstanceProcAddr() -> *const c_void {
+    get_instance_proc_addr as *const c_void
+}
+
+/// What's answered here, in Vulkan's own names. All else is Mesa's.
+fn ours(name: &CStr) -> vk::PFN_vkVoidFunction {
+    // SAFETY: the engine calls each with the signature its name stands for, which is the one given here.
+    unsafe {
+        use std::mem::transmute as t;
+        Some(match name.to_bytes() {
+            b"vkGetInstanceProcAddr" => t(get_instance_proc_addr as *const ()),
+            b"vkGetDeviceProcAddr" => t(get_device_proc_addr as *const ()),
+            b"vkDestroySurfaceKHR" => t(destroy_surface as *const ()),
+            b"vkGetPhysicalDeviceSurfaceSupportKHR" => t(surface_support as *const ()),
+            b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => t(surface_capabilities as *const ()),
+            b"vkGetPhysicalDeviceSurfaceCapabilities2KHR" => t(surface_capabilities2 as *const ()),
+            b"vkGetPhysicalDeviceSurfaceFormatsKHR" => t(surface_formats as *const ()),
+            b"vkGetPhysicalDeviceSurfacePresentModesKHR" => t(present_modes as *const ()),
+            b"vkCreateSwapchainKHR" => t(create_swapchain as *const ()),
+            b"vkDestroySwapchainKHR" => t(destroy_swapchain as *const ()),
+            b"vkGetSwapchainImagesKHR" => t(swapchain_images as *const ()),
+            b"vkAcquireNextImageKHR" => t(acquire as *const ()),
+            b"vkQueuePresentKHR" => t(present as *const ()),
+            _ => return None,
+        })
+    }
+}
+
+unsafe extern "system" fn get_instance_proc_addr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction {
+    // SAFETY: the caller's C string, and its instance.
+    unsafe { ours(CStr::from_ptr(name)).or_else(|| vkGetInstanceProcAddr(instance, name)) }
+}
+
+unsafe extern "system" fn get_device_proc_addr(device: vk::Device, name: *const c_char) -> vk::PFN_vkVoidFunction {
+    // SAFETY: the caller's C string.
+    ours(unsafe { CStr::from_ptr(name) }).or_else(|| device_loader(device, name))
+}
+
+unsafe extern "system" fn destroy_surface(_instance: vk::Instance, _surface: u64, _allocator: *const c_void) {}
+
+unsafe extern "system" fn surface_support(_physical: vk::PhysicalDevice, _family: u32, _surface: u64, supported: *mut vk::Bool32) -> vk::Result {
+    // SAFETY: the caller's.
+    unsafe { *supported = vk::TRUE };
+    vk::Result::SUCCESS
+}
+
+fn capabilities() -> vk::SurfaceCapabilitiesKHR {
+    let (width, height) = platform::window_size();
+    let extent = vk::Extent2D { width, height };
+    vk::SurfaceCapabilitiesKHR {
+        min_image_count: IMAGES,
+        max_image_count: IMAGES,
+        current_extent: extent,
+        min_image_extent: extent,
+        max_image_extent: extent,
+        max_image_array_layers: 1,
+        supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
+        current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
+        supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
+        supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+    }
+}
+
+unsafe extern "system" fn surface_capabilities(_physical: vk::PhysicalDevice, _surface: u64, out: *mut vk::SurfaceCapabilitiesKHR) -> vk::Result {
+    // SAFETY: the caller's.
+    unsafe { *out = capabilities() };
+    vk::Result::SUCCESS
+}
+
+/// Leaves whatever is chained on `out` as it came: none of the features they ask about are here.
+unsafe extern "system" fn surface_capabilities2(
+    _physical: vk::PhysicalDevice,
+    _info: *const c_void,
+    out: *mut vk::SurfaceCapabilities2KHR<'static>,
+) -> vk::Result {
+    // SAFETY: the caller's.
+    unsafe { (*out).surface_capabilities = capabilities() };
+    vk::Result::SUCCESS
+}
+
+/// Vulkan's two-call way of returning a list.
+///
+/// # Safety
+/// `count` is writable, and `out` null or as long as `*count` says.
+unsafe fn list<T: Copy>(values: &[T], count: *mut u32, out: *mut T) -> vk::Result {
+    // SAFETY: as this function's.
+    unsafe {
+        if out.is_null() {
+            *count = values.len() as u32;
+            return vk::Result::SUCCESS;
+        }
+        let written = values.len().min(*count as usize);
+        std::ptr::copy_nonoverlapping(values.as_ptr(), out, written);
+        *count = written as u32;
+        if written < values.len() { vk::Result::INCOMPLETE } else { vk::Result::SUCCESS }
+    }
+}
+
+unsafe extern "system" fn surface_formats(
+    _physical: vk::PhysicalDevice,
+    _surface: u64,
+    count: *mut u32,
+    out: *mut vk::SurfaceFormatKHR,
+) -> vk::Result {
+    let format = vk::SurfaceFormatKHR { format: FORMAT, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+    // SAFETY: the caller's.
+    unsafe { list(&[format], count, out) }
+}
+
+unsafe extern "system" fn present_modes(_physical: vk::PhysicalDevice, _surface: u64, count: *mut u32, out: *mut vk::PresentModeKHR) -> vk::Result {
+    // SAFETY: the caller's.
+    unsafe { list(&[vk::PresentModeKHR::FIFO], count, out) }
+}
+
+unsafe extern "system" fn create_swapchain(
+    device: vk::Device,
+    info: *const vk::SwapchainCreateInfoKHR<'static>,
+    _allocator: *const c_void,
+    swapchain: *mut u64,
+) -> vk::Result {
+    // SAFETY: the caller's valid structure.
+    match Chain::new(device, unsafe { &*info }) {
+        Ok(chain) => {
+            *CHAIN.lock().unwrap() = Some(chain);
+            // SAFETY: the caller's.
+            unsafe { *swapchain = SWAPCHAIN };
+            vk::Result::SUCCESS
+        }
+        Err(error) => error,
+    }
+}
+
+unsafe extern "system" fn destroy_swapchain(_device: vk::Device, _swapchain: u64, _allocator: *const c_void) {
+    if let Some(mut chain) = CHAIN.lock().unwrap().take() {
+        chain.destroy();
+    }
+}
+
+unsafe extern "system" fn swapchain_images(_device: vk::Device, _swapchain: u64, count: *mut u32, out: *mut vk::Image) -> vk::Result {
+    let chain = CHAIN.lock().unwrap();
+    let Some(chain) = chain.as_ref() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
+    let images: Vec<vk::Image> = chain.images.iter().map(|(image, _)| *image).collect();
+    // SAFETY: the caller's.
+    unsafe { list(&images, count, out) }
+}
+
+/// Hands the last frame to the window server if its copy is done, and lets it finish. The new image's semaphore is
+/// signalled at once, since nothing is using the image: the engine waits for a frame's own fences before reusing one.
+unsafe extern "system" fn acquire(
+    _device: vk::Device,
+    _swapchain: u64,
+    _timeout: u64,
+    semaphore: vk::Semaphore,
+    _fence: vk::Fence,
+    index: *mut u32,
+) -> vk::Result {
+    let (submit, nothing) = {
+        let mut guard = CHAIN.lock().unwrap();
+        let Some(chain) = guard.as_mut() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
+        if chain.copying {
+            // SAFETY: this chain's device and fence.
+            let waited = unsafe { (chain.f.wait_for_fences)(chain.device, 1, &chain.fence, vk::TRUE, COPY_LIMIT_NS) };
+            if waited == vk::Result::SUCCESS {
+                // SAFETY: as above, and the fence is no longer in use.
+                unsafe {
+                    let _ = (chain.f.reset_fences)(chain.device, 1, &chain.fence);
+                }
+                chain.copying = false;
+                platform::present_ready();
+            }
+        }
+        platform::wait_for_frame(SERVER_LIMIT);
+        // SAFETY: the caller's.
+        unsafe { *index = chain.next };
+        chain.next = (chain.next + 1) % IMAGES;
+        (chain.f.queue_submit, chain.nothing)
+    };
+    let semaphores = [semaphore];
+    let buffers = [nothing];
+    let info = vk::SubmitInfo::default().command_buffers(&buffers).signal_semaphores(&semaphores);
+    // SAFETY: the engine's lock on its queue, which is also what it holds around using it.
+    unsafe {
+        oscar_quake_lock_queue();
+        let result = submit(vk::Queue::from_raw(oscar_quake_queue() as u64), 1, &info, vk::Fence::null());
+        oscar_quake_unlock_queue();
+        result
+    }
+}
+
+/// The engine holds its queue lock around this. If the window isn't free for this frame the frame is dropped, though
+/// its semaphores are still waited for.
+unsafe extern "system" fn present(queue: vk::Queue, info: *const vk::PresentInfoKHR<'static>) -> vk::Result {
+    // SAFETY: the caller's valid structure, naming one swapchain.
+    let (index, waits, results) = unsafe {
+        let info = &*info;
+        (
+            *info.p_image_indices as usize,
+            std::slice::from_raw_parts(info.p_wait_semaphores, info.wait_semaphore_count as usize),
+            info.p_results,
+        )
+    };
+    let mut guard = CHAIN.lock().unwrap();
+    let Some(chain) = guard.as_mut() else { return vk::Result::ERROR_SURFACE_LOST_KHR };
+    let free = !chain.copying && platform::can_present();
+    let buffers = [if free { chain.copies[index] } else { chain.nothing }];
+    let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+    let submit = vk::SubmitInfo::default().wait_semaphores(waits).wait_dst_stage_mask(&stages).command_buffers(&buffers);
+    let fence = if free { chain.fence } else { vk::Fence::null() };
+    // SAFETY: the engine holds the queue, and the buffers and fence are idle: `copying` was false, and `nothing` is
+    // recorded for simultaneous use.
+    let result = unsafe { (chain.f.queue_submit)(queue, 1, &submit, fence) };
+    if result == vk::Result::SUCCESS {
+        chain.copying = free;
+    }
+    if !results.is_null() {
+        // SAFETY: one result per swapchain.
+        unsafe { *results = result };
+    }
+    result
+}

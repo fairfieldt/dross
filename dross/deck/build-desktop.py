@@ -13,6 +13,7 @@ from build import ROOT, package, run
 
 OUT = ROOT / 'target/deck-desktop'
 FW_NAMES = ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc', 'dmcub']
+LAUNCHER_FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 # Scoped OpRegion grants from the tested LCD F7A0131 firmware. The service
 # rejects any access outside these ranges; readiness is required before DMA.
 ACPI_PORTS = [(0x62, 1), (0x66, 1), (0x64, 1), (0x6c, 1), (0x72, 2),
@@ -63,6 +64,12 @@ def session_check_line(geometry, values):
             f'{geometry} {values}')
 
 
+def launcher_line(values):
+    """The launcher and what it can start. It needs Mesa's environment for Quake, whose data is the player's own."""
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in LAUNCHER_FONTS)
+    return f'native oscar-launcher @launch=windowd @module/oscar-quake=module/oscar-quake {fonts} {values}'
+
+
 def check_observation_ms(args):
     # A cold8MiB Wi-Fi phase took46.8s in results/deck-20261104/boot113/host-proof/report.json.
     # Keep a finite window for the current ONET/SSH proof after desktop/PTY checks.
@@ -111,6 +118,7 @@ def main():
     desktop = ROOT / 'desktop'
     environment = dict(os.environ, DROSS_MUSL_LIBC=str(mesa / 'lib/ld-musl-x86_64.so.1'))
     subprocess.run(['sh', 'gpu/build-musl.sh'], cwd=desktop, env=environment, check=True)
+    subprocess.run(['sh', 'quake/build-musl.sh'], cwd=desktop, check=True)
     sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
     environment.update(CC=str(desktop / 'target/gpu-musl/tools/cc'),
         OSCAR_MUSL_SHARED=environment['DROSS_MUSL_LIBC'],
@@ -130,6 +138,8 @@ def main():
     run(['cargo', 'build', '-p', 'deck-input', '-p', 'deck-power', '-p', 'acpid', '--features', 'native',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native',
+         '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
+    run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-launcher',
          '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
     stage(args, mesa, target)
 
@@ -154,6 +164,11 @@ def stage(args, mesa, target):
     if args.check:
         files['oscar-windowpowercheck'] = (gpu / 'oscar-windowpowercheck').read_bytes()
         files['oscar-sessioncheck'] = (desktop / 'target/x86_64-unknown-none/release/oscar-sessioncheck').read_bytes()
+    else:
+        files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
+        files['oscar-quake'] = (desktop / 'target/quake-musl/bin/oscar-quake').read_bytes()
+        for name in LAUNCHER_FONTS:
+            files[name] = (desktop / 'fonts' / name).read_bytes()
     files['busybox'] = (busybox / 'busybox').read_bytes()
     wifi = getattr(args, 'wifi_credentials', None) is not None
     if wifi:
@@ -234,10 +249,12 @@ def stage(args, mesa, target):
     else:
         conf += ['native deck-watchdog @watchdog=resource/physical',
                  'start unix-terminal-bridge @terminal=terminal %columns=100 %rows=27',
-                 'native oscar-session @display=display @scanout=scanout @seat=input @terminal=terminal '
+                 'channel launch',
+                 'native oscar-session @display=display @scanout=scanout @seat=input @terminal=terminal @launch=launcher '
                  '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
                  '@module/oscar-terminal=module/oscar-terminal %app=terminal '
-                 f'%client-width=800 %client-height=500 {geometry} {values}']
+                 f'%client-width=800 %client-height=500 {geometry} {values}',
+                 launcher_line(values)]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n', 'boot.trace': b'1\n'})
     (OUT / 'init.conf').write_bytes(files['init.conf'])

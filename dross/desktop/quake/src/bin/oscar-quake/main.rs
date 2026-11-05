@@ -1,0 +1,42 @@
+//! vkQuake in an Oscar window. The engine is unchanged: it renders with Vulkan through Mesa, and calls SDL 2 for
+//! everything else. Here is what those calls reach: `platform/sdl.c` and `platform.rs`, and `wsi.rs`, a Vulkan
+//! swapchain whose frames land in the window's native Memory. Bootstrap: `window`, and values `width` and `height`.
+//! The argument `-basedir` says where the player's data is.
+mod platform;
+mod wsi;
+
+use dross_rt::{Handle, bootstrap::Bootstrap, sys};
+use oscar_desktop_native::window::Window;
+use oscar_quake::data;
+use std::ffi::{CString, c_char, c_int};
+
+const WIDTH: u32 = 960;
+const HEIGHT: u32 = 600;
+
+unsafe extern "C" {
+    /// The engine's `main`; see `build.rs`.
+    fn quake_main(argc: c_int, argv: *mut *mut c_char) -> c_int;
+}
+
+fn main() {
+    let b = Bootstrap::read(Handle(1)).expect("Quake bootstrap");
+    let _ = sys::close(Handle(1));
+    let width = b.value_u64("width").map_or(WIDTH, |w| w as u32);
+    let height = b.value_u64("height").map_or(HEIGHT, |h| h as u32);
+    let window = Window::open(b.handle("window").expect("window capability"), width, height, "Quake").expect("Quake window");
+    platform::install(window);
+    let argv: Vec<String> = std::env::args().collect();
+    let (arguments, directory) = data::engine_arguments(&argv, width, height);
+    if let Some(message) = data::missing(&directory) {
+        println!("oscar-quake: {message}");
+        platform::show(&message);
+        return;
+    }
+    let arguments: Vec<CString> = arguments.into_iter().map(|a| CString::new(a).expect("argument contains NUL")).collect();
+    let mut pointers: Vec<*mut c_char> = arguments.iter().map(|a| a.as_ptr() as *mut c_char).collect();
+    pointers.push(std::ptr::null_mut());
+    // SAFETY: the arguments outlive the engine, which ends the process itself.
+    unsafe {
+        quake_main(arguments.len() as c_int, pointers.as_mut_ptr());
+    }
+}

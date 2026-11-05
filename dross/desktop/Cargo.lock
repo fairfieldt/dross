@@ -934,6 +934,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-quake"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "cc",
+ "dross-rt",
+ "miniz_oxide 0.8.9",
+ "oscar-desktop",
+ "oscar-desktop-native",
+]
+
+[[package]]
 name = "oscar-scrawl"
 version = "0.1.0"
 dependencies = [

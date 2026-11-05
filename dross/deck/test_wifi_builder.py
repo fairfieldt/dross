@@ -53,6 +53,15 @@ class WifiBuilderTests(unittest.TestCase):
         self.assertNotIn('power', line)
         self.assertTrue(line.endswith('GEOMETRY ENVIRONMENT'))
 
+    def test_the_launcher_offers_quake_with_no_game_data(self):
+        line = desktop.launcher_line('%VK_DRIVER_FILES=/x')
+        self.assertIn('@launch=windowd', line)
+        self.assertIn('@module/oscar-quake=module/oscar-quake', line)
+        self.assertTrue(line.endswith('%VK_DRIVER_FILES=/x'))
+        self.assertNotIn('pak', line)
+        source = Path(__file__).with_name('build-desktop.py').read_text()
+        self.assertNotIn('pak0', source)
+
     def test_wifi_remote_observation_is_finite_without_a_new_option(self):
         self.assertEqual(desktop.check_observation_ms(types.SimpleNamespace(wifi_credentials=None)), 5000)
         self.assertEqual(desktop.check_observation_ms(types.SimpleNamespace(wifi_credentials=Path('/private/profile'))), 120000)
