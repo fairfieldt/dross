@@ -1,0 +1,145 @@
+//! A toolbar's parts: small buttons with pictures on them, and the line between groups of them.
+use crate::{
+    Action, Cx, Event, Handled, InputEvent, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Widget,
+};
+use alloc::string::String;
+
+const SIZE: u32 = 22;
+
+/// A 16 × 16 picture in one color, a row to a number, the leftmost pixel in the top bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Icon(pub [u16; 16]);
+
+/// A small square button with a picture. It never takes the keyboard from what's being edited, so
+/// the program must offer each one's action some other way too, as a menu item does.
+pub struct ToolButton {
+    icon: Icon,
+    label: Msg,
+    name: String,
+    on: bool,
+    pressed: bool,
+}
+impl ToolButton {
+    /// `label` names it for tests and assistive technology.
+    pub fn new(icon: Icon, label: Msg) -> Self {
+        Self {
+            icon,
+            label,
+            name: String::new(),
+            on: false,
+            pressed: false,
+        }
+    }
+    /// Shows it pressed in, as a toggle that's on. Call through `Ui::update`.
+    pub fn set_on(&mut self, on: bool) {
+        self.on = on;
+    }
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+}
+impl Widget for ToolButton {
+    fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {
+        if self.name.is_empty() {
+            self.name = cx.format(&self.label);
+        }
+        Size {
+            width: SIZE,
+            height: SIZE,
+        }
+    }
+    fn paint(&self, cx: &mut PaintCx) {
+        let (w, h) = (cx.width(), cx.height());
+        let down = self.on || self.pressed;
+        let face = if self.on && !self.pressed {
+            cx.theme().panel
+        } else {
+            cx.theme().face
+        };
+        cx.bevel(Rect::new(0, 0, w, h), face, down);
+        let ink = cx.ink();
+        let shift = i32::from(down);
+        let (left, top) = ((w as i32 - 16) / 2 + shift, (h as i32 - 16) / 2 + shift);
+        for (y, row) in self.icon.0.iter().enumerate() {
+            let mut bits = *row;
+            let mut x = 0;
+            while bits != 0 {
+                let skip = bits.leading_zeros() as i32;
+                bits <<= skip;
+                x += skip;
+                let run = bits.leading_ones();
+                let rect = Rect::new(left + x, top + y as i32, run, 1);
+                cx.fill(rect, ink);
+                bits = bits.checked_shl(run).unwrap_or(0);
+                x += run as i32;
+            }
+        }
+    }
+    fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+        let size = cx.size();
+        let within = |x: i32, y: i32| x >= 0 && y >= 0 && (x as u32) < size.width && (y as u32) < size.height;
+        match *event {
+            InputEvent::PointerDown { .. } => {
+                self.pressed = true;
+                cx.capture_pointer();
+                cx.repaint();
+                Handled::Yes
+            }
+            InputEvent::PointerMove { x, y } => {
+                if cx.has_capture() && self.pressed != within(x, y) {
+                    self.pressed = within(x, y);
+                    cx.repaint();
+                }
+                Handled::Yes
+            }
+            InputEvent::PointerUp { x, y } => {
+                let was = core::mem::replace(&mut self.pressed, false);
+                cx.release_pointer();
+                cx.repaint();
+                if was && within(x, y) {
+                    let id = cx.id();
+                    cx.emit(Event::Activated(id));
+                }
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
+    }
+    fn semantics(&self) -> Semantics {
+        Semantics {
+            role: Role::Button,
+            name: self.name.clone(),
+            value: String::from(if self.on { "on" } else { "" }),
+        }
+    }
+    fn action(&mut self, cx: &mut Cx, action: &Action) {
+        if *action == Action::Activate {
+            let id = cx.id();
+            cx.emit(Event::Activated(id));
+        }
+    }
+}
+
+/// A short upright line between groups of controls in a row.
+#[derive(Default)]
+pub struct Separator;
+impl Separator {
+    pub fn new() -> Self {
+        Self
+    }
+}
+impl Widget for Separator {
+    fn measure(&mut self, _cx: &mut Cx, _proposal: Proposal) -> Size {
+        Size {
+            width: 2,
+            height: SIZE - 4,
+        }
+    }
+    fn paint(&self, cx: &mut PaintCx) {
+        let h = cx.height();
+        let (shadow, light) = (cx.theme().shadow, cx.theme().light);
+        cx.fill(Rect::new(0, 0, 1, h), shadow);
+        cx.fill(Rect::new(1, 0, 1, h), light);
+    }
+}

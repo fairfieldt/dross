@@ -1,10 +1,9 @@
 //! Editable text. Caret movement is visual, deletion logical, and every position a grapheme
 //! boundary, all from Parley's editor, which this keeps out of the toolkit's sight.
-use crate::{Direction, Family, GlyphMask, Style, TextSystem, alignment};
+use crate::{Direction, GlyphMask, Style, TextSystem, alignment};
 use alloc::{string::String, vec::Vec};
 use parley::{
-    BaseDirection, FontFamily, GenericFamily, PlainEditor, PlainEditorDriver, Selection,
-    StyleProperty, fontique::Language,
+    BaseDirection, PlainEditor, PlainEditorDriver, Selection, StyleProperty, fontique::Language,
 };
 
 /// A rectangle in layout coordinates.
@@ -306,12 +305,8 @@ impl TextSystem {
     pub fn editor(&mut self, style: &Style) -> Editor {
         let mut inner: PlainEditor<()> =
             PlainEditor::new(style.size.clamp(1, crate::MAX_SIZE) as f32);
-        let family = match style.family {
-            Family::Sans => GenericFamily::SansSerif,
-            Family::Mono => GenericFamily::Monospace,
-        };
         let styles = inner.edit_styles();
-        styles.insert(StyleProperty::FontFamily(FontFamily::from(family)));
+        styles.insert(StyleProperty::FontFamily(style.family.font()));
         if let Some(locale) = style.locale.and_then(|l| Language::parse(l).ok()) {
             styles.insert(StyleProperty::Locale(Some(locale)));
         }

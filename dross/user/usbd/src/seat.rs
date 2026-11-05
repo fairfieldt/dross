@@ -15,6 +15,7 @@ pub struct Seat {
     x: i32,
     y: i32,
     down: bool,
+    secondary: bool,
     /// The newest held key, its modifiers and when it repeats next.
     held: Option<(Key, Mods, u64)>,
     pending_keyboard: Option<Input>,
@@ -23,7 +24,7 @@ pub struct Seat {
 impl Seat {
     pub fn new(ch: Handle, width: u32, height: u32) -> Seat {
         let (width, height) = (width.max(1) as i32, height.max(1) as i32);
-        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, held: None, pending_keyboard: None };
+        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, secondary: false, held: None, pending_keyboard: None };
         // The pointer starts where this says, so that a wheel before any move finds the right window.
         seat.send(Input::Pointer { x: seat.x, y: seat.y, down: false });
         seat
@@ -77,6 +78,11 @@ impl Seat {
             self.down = down;
             self.send(Input::Pointer { x: self.x, y: self.y, down });
         }
+        let secondary = buttons & 2 != 0;
+        if secondary && !self.secondary {
+            self.send(Input::SecondaryPress { x: 0, y: 0 });
+        }
+        self.secondary = secondary;
         if wheel != 0 {
             self.send(Input::Wheel { x: 0, y: 0, delta: wheel });
         }

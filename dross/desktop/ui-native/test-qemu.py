@@ -102,6 +102,10 @@ def driver(log, monitor, mark, keys):
                 send(f'mouse_move 0 0 {key[5:]}')
             elif key.startswith('shot-'):
                 send(f'screendump {out}/{key[5:]}.ppm')
+            elif key.startswith('move'):
+                send(f'mouse_move {key[4:].replace(",", " ")}')
+            elif key.startswith('button'):
+                send(f'mouse_button {key[6:]}')
             elif key != 'pause':
                 send(f'sendkey {key}')
             time.sleep(0.8)
@@ -213,6 +217,87 @@ def apps():
     print('status', status)
     if b'saved' not in saved:
         raise SystemExit(f'Notepad saved {saved!r}; see {log}')
+
+
+def scrawl():
+    """Scrawl under the CPU window server: types a letter, formats it, uses the menus and saves it."""
+    destination = desktop / 'target/ui-scrawl'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-scrawl', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-scrawl', 'oscar-launcher']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules.append(('en-words.txt', desktop / 'scrawl/data/en-words.txt'))
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        (Path(tree) / 'home').mkdir()
+        (Path(tree) / 'home/.keep').write_text('')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    fonts = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+    for family in ['texgyretermes', 'texgyreheros']:
+        fonts += [f'{family}-{face}.otf' for face in ['regular', 'bold', 'italic', 'bolditalic']]
+    fonts += [f'IBMPlexMono-{face}.ttf' for face in ['Regular', 'Bold', 'Italic', 'BoldItalic']]
+    modules += [(n, desktop / 'fonts' / n) for n in fonts]
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    conf = destination / 'init.conf'
+    grants = ' '.join(f'@module/{n}=file/{n}' for n in fonts + ['en-words.txt'])
+    conf.write_text((here / 'qemu-scrawl-init.conf').read_text().replace('FILES', grants))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', '', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    esp = destination / 'esp'
+    shutil.rmtree(esp, ignore_errors=True)
+    (esp / 'EFI/BOOT').mkdir(parents=True)
+    shutil.copy2(destination / 'BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
+    code, variables = firmware()
+    shutil.copy2(variables, destination / 'vars.fd')
+    log = destination / 'qemu.log'
+    monitor = destination / 'monitor.sock'
+    monitor.unlink(missing_ok=True)
+    log.write_text('')
+    typed = lambda text: [{' ': 'spc', '.': 'dot', ',': 'comma'}.get(c, c) for c in text]
+    keys = ['pause'] + typed('i recieve') + ['spc', 'meta_l-b'] + typed('bold') + ['meta_l-b'] + typed(' words.') + ['ret', 'pause']
+    keys += typed('second line') + ['pause', 'shot-typed-page']
+    # A menu by its access letter, then an item the same way: Format, Italic, on the whole document.
+    keys += ['meta_l-a', 'alt-o', 'pause', 'shot-menu', 'i', 'pause', 'ctrl-end']
+    keys += ['meta_l-m', 'pause', 'pause', 'shot-markdown', 'meta_l-m', 'pause']
+    # The next misspelling, by keyboard, with its first suggestion.
+    keys += ['ctrl-home', 'meta_l-semicolon', 'pause', 'shot-spelling', 'ret', 'pause']
+    # The mouse's other button on the page.
+    keys += ['move60,20', 'button2', 'button0', 'pause', 'shot-context', 'esc', 'pause']
+    keys += ['meta_l-s', 'pause'] + list('letter') + ['dot', 'm', 'd', 'ret', 'pause', 'pause', 'shot-saved']
+    global out
+    out = destination
+    threading.Thread(target=driver, args=(log, monitor, 'input ready', keys), daemon=True).start()
+    with log.open('w') as stream:
+        status = subprocess.run(
+            ['timeout', os.getenv('TIMEOUT', '180'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+             '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+             '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
+             '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+             '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick',
+             '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
+            stdout=stream, stderr=subprocess.STDOUT).returncode
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    saved = subprocess.run([debugfs, '-R', 'cat /home/letter.md', str(disk)], capture_output=True).stdout
+    print('saved', repr(saved))
+    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'saved', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'oscar-scrawl' in line or 'panic' in line or 'FAILED' in line:
+            print(line[:170])
+    print('status', status)
+    if b'receive' not in saved or b'*' not in saved:
+        raise SystemExit(f'Scrawl saved {saved!r}; see {log}')
 
 
 class NetworkedMachine:
@@ -529,6 +614,8 @@ def main():
         return play()
     if '--apps' in sys.argv:
         return apps()
+    if '--scrawl' in sys.argv:
+        return scrawl()
     if '--webb3' in sys.argv:
         return webb3()
     if '--webb3-tls' in sys.argv:

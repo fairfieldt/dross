@@ -27,8 +27,16 @@ pub enum Event {
     TabClosed(AnyId, usize),
     /// A tab bar's new-tab button was used.
     TabAdded(AnyId),
-    /// A list's row was chosen, by click or by an arrow key.
+    /// A list's or a select's row was chosen, by click or by an arrow key.
     RowChosen(AnyId, usize),
+    /// The caret or selection moved in a rich editor.
+    Selected(AnyId),
+    /// The other mouse button was pressed on a rich editor, at this point in it.
+    ContextMenu {
+        id: AnyId,
+        x: i32,
+        y: i32,
+    },
     /// The user resized the window, to this logical size. Laid out by the next frame.
     Resized {
         width: u32,
@@ -550,6 +558,7 @@ impl<B: Backend> Ui<B> {
         match input {
             Input::Pointer { x, y, down } => self.pointer(x, y, down),
             Input::Wheel { x, y, delta } => self.wheel(x, y, delta),
+            Input::SecondaryPress { x, y } => self.secondary(x, y),
             Input::Key { key, mods } => self.key(key, mods),
             Input::KeyboardState { .. } => {}
         }
@@ -717,6 +726,36 @@ impl<B: Backend> Ui<B> {
         }
     }
 
+    /// Offers the other button to what the pointer is over, then what's around it. It moves focus as
+    /// a press does. An open popup closes, and the press goes no further.
+    fn secondary(&mut self, x: i32, y: i32) {
+        if self.shared.overlay.is_some() {
+            self.close_overlay();
+            return;
+        }
+        let scale = self.shared.scale as i32;
+        let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
+        let mut at = hit(&self.tree, self.root, x, y);
+        if let Some(target) = at {
+            let focus = focus_ancestor(&self.tree, target);
+            if focus.is_some() && focus != self.shared.focus {
+                set_focus(&mut self.tree, &mut self.shared, focus);
+            }
+        }
+        while let Some(index) = at {
+            let (ox, oy) = self.tree.origin(index);
+            let event = InputEvent::SecondaryPress {
+                x: x.saturating_sub(ox),
+                y: y.saturating_sub(oy),
+            };
+            if dispatch(&mut self.tree, &mut self.shared, index, &event) == Handled::Yes {
+                break;
+            }
+            at = self.tree.nodes[index as usize].parent;
+        }
+        self.settle_overlay();
+    }
+
     fn key(&mut self, key: Key, mods: Mods) {
         // An open popup takes the keyboard.
         if let Some(overlay) = self.shared.overlay {
@@ -727,6 +766,15 @@ impl<B: Backend> Ui<B> {
             }
             self.settle_overlay();
             return;
+        }
+        if let (Key::Character(c), true) = (key, mods.has(Mods::ALT)) {
+            let letter = c.to_lowercase().next().unwrap_or(c);
+            for index in self.all() {
+                if access_key(&mut self.tree, &mut self.shared, index, letter) == Handled::Yes {
+                    self.settle_overlay();
+                    return;
+                }
+            }
         }
         let wants_tab = self.shared.focus.is_some_and(|focus| {
             self.tree.nodes[focus as usize]
@@ -975,6 +1023,23 @@ pub(crate) fn dispatch(
     if tree.nodes[index as usize].live {
         tree.nodes[index as usize].widget = Some(widget);
     }
+    handled
+}
+
+fn access_key(tree: &mut Tree, shared: &mut Shared, index: u32, letter: char) -> Handled {
+    if !tree.nodes[index as usize].enabled {
+        return Handled::No;
+    }
+    let Some(mut widget) = tree.nodes[index as usize].widget.take() else {
+        return Handled::No;
+    };
+    let mut cx = Cx {
+        tree,
+        shared,
+        node: index,
+    };
+    let handled = widget.access_key(&mut cx, letter);
+    tree.nodes[index as usize].widget = Some(widget);
     handled
 }
 

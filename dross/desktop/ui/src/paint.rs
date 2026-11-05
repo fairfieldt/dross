@@ -64,6 +64,14 @@ impl PaintCx<'_> {
         let area = self.physical(rect).intersect(self.clip);
         area.w != 0 && area.h != 0
     }
+    /// The logical heights of this control that are being drawn, so that long content can start
+    /// at the right place.
+    pub fn visible_heights(&self) -> core::ops::Range<i32> {
+        let scale = self.scale as i32;
+        let top = (self.clip.y - self.origin.1).div_euclid(scale);
+        let bottom = (self.clip.y + self.clip.h as i32 - self.origin.1 + scale - 1).div_euclid(scale);
+        top..bottom
+    }
     pub fn fill(&mut self, rect: Rect, color: u32) {
         let visible = self.physical(rect).intersect(self.clip);
         self.canvas.fill(visible, color);

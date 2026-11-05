@@ -878,6 +878,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-image"
+version = "0.1.0"
+dependencies = [
+ "oscar-ui",
+ "zune-core",
+ "zune-jpeg",
+ "zune-png",
+]
+
+[[package]]
 name = "oscar-intl"
 version = "0.1.0"
 dependencies = [
@@ -919,6 +929,22 @@ dependencies = [
  "oscar-text-native",
  "oscar-ui",
  "oscar-ui-native",
+]
+
+[[package]]
+name = "oscar-scrawl"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-image",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
+ "png",
+ "pulldown-cmark",
 ]
 
 [[package]]
@@ -1014,6 +1040,7 @@ dependencies = [
  "dross-rt",
  "jpeg-encoder",
  "oscar-http",
+ "oscar-image",
  "oscar-intl",
  "oscar-msgc",
  "oscar-text",
@@ -1024,9 +1051,6 @@ dependencies = [
  "png",
  "pulldown-cmark",
  "serde_json",
- "zune-core",
- "zune-jpeg",
- "zune-png",
 ]
 
 [[package]]

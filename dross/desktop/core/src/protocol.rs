@@ -75,6 +75,12 @@ pub enum Input {
         y: i32,
         delta: i32,
     },
+    /// The mouse's other button was pressed, usually to ask for a context menu. From the seat, `x`
+    /// and `y` are zero; a window hears where the pointer is on it.
+    SecondaryPress {
+        x: i32,
+        y: i32,
+    },
     /// USB HID keyboard usage, independent of text layout and key repeat.
     KeyboardState {
         modifiers: u8,
@@ -251,6 +257,11 @@ impl Packet {
                 put(&mut p, *delta as u32);
                 21
             }
+            Message::Input(Input::SecondaryPress { x, y }) => {
+                put(&mut p, *x as u32);
+                put(&mut p, *y as u32);
+                25
+            }
             Message::ClipboardOffer { len } => {
                 put(&mut p, *len);
                 22
@@ -386,6 +397,10 @@ impl Packet {
                 x: get(p, 0)? as i32,
                 y: get(p, 4)? as i32,
                 delta: get(p, 8)? as i32,
+            }),
+            (25, 8) => Message::Input(Input::SecondaryPress {
+                x: get(p, 0)? as i32,
+                y: get(p, 4)? as i32,
             }),
             (22, 4) => Message::ClipboardOffer {
                 len: get(p, 0)?,

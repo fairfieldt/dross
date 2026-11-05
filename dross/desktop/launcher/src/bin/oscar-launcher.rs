@@ -55,6 +55,13 @@ const ENTRIES: &[Entry] = &[
         environment: Environment::Native,
     },
     Entry {
+        command: "scrawl",
+        module: "module/oscar-scrawl",
+        name: m::scrawl,
+        size: (800, 600),
+        environment: Environment::Native,
+    },
+    Entry {
         command: "oscar chat",
         module: "module/oscar-chat-gui",
         name: m::chat,

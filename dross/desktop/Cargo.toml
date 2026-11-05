@@ -1,6 +1,6 @@
 [workspace]
-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "notepad", "launcher", "webb3", "host", "native", "chat", "http", "tls", "gpu", "doom"]
-default-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "term", "notepad", "launcher", "webb3", "host", "chat", "http", "tls"]
+members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "notepad", "scrawl", "image", "launcher", "webb3", "host", "native", "chat", "http", "tls", "gpu", "doom"]
+default-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "term", "notepad", "scrawl", "image", "launcher", "webb3", "host", "chat", "http", "tls"]
 resolver = "2"
 
 [patch.crates-io]
@@ -13,3 +13,9 @@ debug = "line-tables-only"
 
 [profile.dev]
 panic = "abort"
+
+# Parley asserts that a line's last cluster is its newline, which a combining mark right after the newline
+# breaks. What follows only reads that cluster's font metrics. Release builds have no such check, so with this
+# the tests run what ships. text/tests/behavior.rs holds the case.
+[profile.dev.package.parley]
+debug-assertions = false

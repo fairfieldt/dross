@@ -21,10 +21,7 @@ oscar-http = { path = "../http" }
 oscar-tls = { path = "../tls", optional = true }
 # Markdown in transcripts. No HTML output or command line.
 pulldown-cmark = { path = "../vendor/pulldown-cmark" }
-# Pictures in transcripts: nearly all PNG and JPEG.
-zune-core = { version = "0.5", default-features = false }
-zune-png = { version = "0.5", default-features = false }
-zune-jpeg = { version = "0.5", default-features = false }
+oscar-image = { path = "../image" }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
 dross-abi = { path = "../../abi", optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }

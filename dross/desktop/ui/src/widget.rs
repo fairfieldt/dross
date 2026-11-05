@@ -40,6 +40,11 @@ pub enum InputEvent<'a> {
         x: i32,
         y: i32,
     },
+    /// The mouse's other button was pressed, usually to ask for a context menu.
+    SecondaryPress {
+        x: i32,
+        y: i32,
+    },
     Key {
         key: Key,
         mods: Mods,
@@ -140,6 +145,10 @@ pub trait Widget: Any {
     /// Responds to Enter or Escape when nothing focused took it.
     fn default_role(&self) -> DefaultRole {
         DefaultRole::None
+    }
+    /// Alt and this lowercase letter were pressed. Yes if it's this control's access letter.
+    fn access_key(&mut self, _cx: &mut Cx, _letter: char) -> Handled {
+        Handled::No
     }
 }
 
@@ -436,6 +445,10 @@ impl Cx<'_> {
             anchor.w,
             anchor.h,
         );
+        self.shared.open_overlay = Some((alloc::boxed::Box::new(widget), anchor));
+    }
+    /// Like `open_popup`, with `anchor` in window coordinates.
+    pub(crate) fn open_popup_at(&mut self, widget: impl Widget, anchor: Rect) {
         self.shared.open_overlay = Some((alloc::boxed::Box::new(widget), anchor));
     }
     pub fn close_popup(&mut self) {

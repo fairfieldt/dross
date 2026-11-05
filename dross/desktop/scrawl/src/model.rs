@@ -1,0 +1,780 @@
+//! The document: its Markdown text, what that parses to, and every way of changing it. Each change
+//! rewrites only the bytes it has to, and one undo history covers them all.
+use crate::doc::{
+    self, Alignment, Attr, Block, Doc, Kind, Marker, Run, Style, from_source, new_run, normalized,
+    parse, split_runs, style_at, to_source, write,
+};
+use alloc::{format, string::String, vec, vec::Vec};
+use core::ops::Range;
+use oscar_ui::widgets::Place;
+
+/// A selection: where it starts and where the caret is.
+pub type Selection = (Place, Place);
+
+const UNDO_STEPS: usize = 1024;
+const UNDO_BYTES: usize = 4 << 20;
+
+struct Change {
+    at: usize,
+    removed: String,
+    inserted: String,
+    before: Selection,
+    after: Selection,
+    typing: bool,
+}
+
+/// Which heading a paragraph is, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Body,
+    Heading(u8),
+}
+
+/// One replacement in the text.
+type Edit = (Range<usize>, String);
+
+pub struct Model {
+    source: String,
+    doc: Doc,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+}
+
+fn caret(block: usize, byte: usize) -> Selection {
+    let place = Place { block, byte };
+    (place, place)
+}
+
+/// Applies replacements that don't overlap.
+fn applied(source: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(source.len());
+    let mut at = 0;
+    for (range, text) in edits {
+        if range.start < at {
+            continue;
+        }
+        out.push_str(&source[at..range.start]);
+        out.push_str(&text);
+        at = range.end;
+    }
+    out.push_str(&source[at..]);
+    out
+}
+
+impl Model {
+    pub fn new(source: &str) -> Self {
+        Self {
+            source: String::from(source),
+            doc: parse(source),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+    pub fn doc(&self) -> &Doc {
+        &self.doc
+    }
+    /// Replaces everything, forgetting the history, as opening a file does.
+    pub fn load(&mut self, source: &str) {
+        *self = Self::new(source);
+    }
+
+    /// Makes `next` the text. The history keeps only what differs.
+    fn commit(&mut self, next: String, before: Selection, after: Selection, typing: bool) {
+        let doc = parse(&next);
+        self.commit_parsed(next, doc, before, after, typing);
+    }
+    fn commit_parsed(&mut self, next: String, doc: Doc, before: Selection, after: Selection, typing: bool) {
+        let (old, new) = (self.source.as_bytes(), next.as_bytes());
+        let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        while !self.source.is_char_boundary(start) || !next.is_char_boundary(start) {
+            start -= 1;
+        }
+        let room = old.len().min(new.len()) - start;
+        let mut tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+        while !self.source.is_char_boundary(old.len() - tail) || !next.is_char_boundary(new.len() - tail) {
+            tail -= 1;
+        }
+        let removed = String::from(&self.source[start..old.len() - tail]);
+        let inserted = String::from(&next[start..new.len() - tail]);
+        self.source = next;
+        self.doc = doc;
+        if removed.is_empty() && inserted.is_empty() {
+            return;
+        }
+        self.redo.clear();
+        // A word typed undoes as one step; a space ends the word.
+        if typing
+            && removed.is_empty()
+            && let Some(last) = self.undo.last_mut()
+            && last.typing
+            && last.at + last.inserted.len() == start
+            && !last.inserted.ends_with(char::is_whitespace)
+        {
+            last.inserted.push_str(&inserted);
+            last.after = after;
+            return;
+        }
+        self.undo.push(Change {
+            at: start,
+            removed,
+            inserted,
+            before,
+            after,
+            typing,
+        });
+        let mut bytes: usize = self.undo.iter().map(|c| c.removed.len() + c.inserted.len()).sum();
+        while self.undo.len() > UNDO_STEPS || (bytes > UNDO_BYTES && self.undo.len() > 1) {
+            let gone = self.undo.remove(0);
+            bytes -= gone.removed.len() + gone.inserted.len();
+        }
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn undo(&mut self) -> Option<Selection> {
+        let change = self.undo.pop()?;
+        self.source.replace_range(change.at..change.at + change.inserted.len(), &change.removed);
+        self.doc = parse(&self.source);
+        let selection = change.before;
+        self.redo.push(change);
+        Some(selection)
+    }
+    pub fn redo(&mut self) -> Option<Selection> {
+        let change = self.redo.pop()?;
+        self.source.replace_range(change.at..change.at + change.removed.len(), &change.inserted);
+        self.doc = parse(&self.source);
+        let selection = change.after;
+        self.undo.push(change);
+        Some(selection)
+    }
+
+    /// The place that shows this byte of the file.
+    pub fn place_of(&self, at: usize) -> Place {
+        let (block, byte) = from_source(&self.doc, at);
+        Place { block, byte }
+    }
+    /// The byte of the file at this place.
+    pub fn offset_of(&self, place: Place) -> usize {
+        self.doc
+            .blocks
+            .get(place.block)
+            .map_or(self.source.len(), |block| to_source(block, place.byte))
+    }
+
+    /// Whether this text parsed as these blocks, with a block now showing what it should.
+    fn check(&self, next: &str, block: usize, expected: &str) -> Option<Doc> {
+        let doc = parse(next);
+        let same = doc.blocks.len() == self.doc.blocks.len()
+            && doc.blocks.get(block).is_some_and(|b| b.text() == expected);
+        same.then_some(doc)
+    }
+
+    /// A block's text written anew from runs. What marks it as a heading or list item stays.
+    fn rewrite(&self, block: usize, runs: Vec<Run>) -> (Edit, Vec<Run>) {
+        let target = &self.doc.blocks[block];
+        let single_line = matches!(target.kind, Kind::Heading(_));
+        let runs = normalized(runs);
+        ((target.inline.clone(), write(&runs, single_line, false)), runs)
+    }
+    /// As `rewrite`, trying the plainer spelling of emphasis if CommonMark misreads the usual one.
+    fn rewrite_checked(&self, block: usize, runs: Vec<Run>) -> Edit {
+        let (edit, runs) = self.rewrite(block, runs);
+        let expected: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let next = applied(&self.source, vec![edit.clone()]);
+        let good = parse(&next);
+        let fine = good.blocks.get(block).is_some_and(|b| b.text() == expected && same_styles(&b.runs, &runs));
+        if fine {
+            return edit;
+        }
+        let single_line = matches!(self.doc.blocks[block].kind, Kind::Heading(_));
+        (edit.0, write(&runs, single_line, true))
+    }
+
+    /// What's typing, pasting or deleting. `style` is what new text should look like, when the user
+    /// chose it ahead of typing.
+    pub fn replace(&mut self, from: Place, to: Place, text: &str, style: Option<Style>) -> Selection {
+        let before = (from, to);
+        if text.contains('\n') {
+            return self.replace_lines(from, to, text);
+        }
+        if from.block == to.block {
+            self.replace_in_block(from, to, text, style, before)
+        } else {
+            self.replace_across(from, to, text, before)
+        }
+    }
+
+    fn replace_in_block(&mut self, from: Place, to: Place, text: &str, style: Option<Style>, before: Selection) -> Selection {
+        let Some(block) = self.doc.blocks.get(from.block).cloned() else {
+            return before;
+        };
+        let index = from.block;
+        match block.kind {
+            Kind::Picture { .. } | Kind::Rule => {
+                if from.byte != to.byte {
+                    let edit = self.removal(&block);
+                    let at = edit.0.start;
+                    let mut next = applied(&self.source, vec![edit]);
+                    if !text.is_empty() {
+                        next.insert_str(at, text);
+                    }
+                    let after_at = at + text.len();
+                    self.commit(next, before, before, false);
+                    return self.selection_at(after_at);
+                }
+                // Typing beside a picture starts a paragraph on that side of it.
+                let (at, piece) = if from.byte == 0 {
+                    (block.source.start, format!("{text}\n\n"))
+                } else {
+                    (block.source.end, format!("\n\n{text}"))
+                };
+                let mut next = self.source.clone();
+                next.insert_str(at, &piece);
+                let landed = if from.byte == 0 { at + text.len() } else { at + piece.len() };
+                self.commit(next, before, before, false);
+                self.selection_at(landed)
+            }
+            Kind::Code | Kind::Raw => {
+                let (start, end) = (to_source(&block, from.byte), to_source(&block, to.byte));
+                let mut next = self.source.clone();
+                next.replace_range(start..end, text);
+                let landed = start + text.len();
+                self.commit(next, before, before, true);
+                self.selection_at(landed)
+            }
+            _ => {
+                let shown = block.text();
+                let expected = format!("{}{}{}", &shown[..from.byte], text, &shown[to.byte..]);
+                let after = caret(index, from.byte + text.len());
+                let (start, end) = (to_source(&block, from.byte), to_source(&block, to.byte));
+                // The bytes themselves, if that's still what it says afterward.
+                let selected = &shown[from.byte..to.byte];
+                if style.is_none() && self.source.get(start..end) == Some(selected) {
+                    let needs_space = block.marker.is_some()
+                        && block.runs.is_empty()
+                        && !self.source[..start].ends_with(' ');
+                    let mut next = self.source.clone();
+                    let piece = if needs_space { format!(" {text}") } else { String::from(text) };
+                    next.replace_range(start..end, &piece);
+                    if let Some(doc) = self.check(&next, index, &expected) {
+                        let typing = selected.is_empty();
+                        self.commit_parsed(next, doc, before, after, typing);
+                        return after;
+                    }
+                }
+                // Otherwise written out with whatever escapes it needs.
+                let new_style = style.unwrap_or_else(|| style_at(&block, from.byte));
+                let (mut runs, _) = split_runs(&block.runs, from.byte);
+                let (_, right) = split_runs(&block.runs, to.byte);
+                runs.push(new_run(text, new_style));
+                runs.extend(right);
+                let edit = self.rewrite_checked(index, runs);
+                let next = applied(&self.source, vec![edit]);
+                self.commit(next, before, after, text.len() == 1);
+                after
+            }
+        }
+    }
+
+    /// What takes a picture or a line out of the file, with the blank line after it.
+    fn removal(&self, block: &Block) -> Edit {
+        let mut range = block.source.clone();
+        let rest = &self.source[range.end..];
+        if rest.starts_with("\n\n") {
+            range.end += 2;
+        } else if rest.starts_with('\n') {
+            range.end += 1;
+        }
+        (range, String::new())
+    }
+
+    fn selection_at(&self, at: usize) -> Selection {
+        let place = self.place_of(at);
+        (place, place)
+    }
+
+    fn replace_across(&mut self, from: Place, to: Place, text: &str, before: Selection) -> Selection {
+        let (Some(first), Some(last)) = (
+            self.doc.blocks.get(from.block).cloned(),
+            self.doc.blocks.get(to.block).cloned(),
+        ) else {
+            return before;
+        };
+        // Backspace at the start of a heading or a list item takes that away first.
+        let joining = text.is_empty()
+            && to.block == from.block + 1
+            && to.byte == 0
+            && from.byte == first.len();
+        if joining && (last.marker.is_some() || matches!(last.kind, Kind::Heading(_)) || last.quote > 0) {
+            return self.strip_prefix(to.block, before);
+        }
+        let mergeable = (from.block..=to.block).all(|index| {
+            let block = &self.doc.blocks[index];
+            block.footnote.is_none()
+        }) && first.is_inline()
+            && last.is_inline();
+        if mergeable {
+            let (mut runs, _) = split_runs(&first.runs, from.byte);
+            if !text.is_empty() {
+                runs.push(new_run(text, style_at(&first, from.byte)));
+            }
+            let (_, right) = split_runs(&last.runs, to.byte);
+            runs.extend(right);
+            let runs = normalized(runs);
+            let single_line = matches!(first.kind, Kind::Heading(_));
+            let end = if matches!(last.kind, Kind::Heading(_)) {
+                last.source.end.max(last.inline.end)
+            } else {
+                last.inline.end
+            };
+            let written = write(&runs, single_line, false);
+            let next = applied(&self.source, vec![(first.inline.start..end, written)]);
+            let after = caret(from.block, from.byte + text.len());
+            self.commit(next, before, after, false);
+            return after;
+        }
+        // Blocks that can't run together, such as code: each loses what was selected of it.
+        let mut edits = Vec::new();
+        for index in from.block..=to.block {
+            let block = &self.doc.blocks[index];
+            let start = if index == from.block { from.byte } else { 0 };
+            let end = if index == to.block { to.byte } else { block.len() };
+            if start == end {
+                continue;
+            }
+            match block.kind {
+                Kind::Picture { .. } | Kind::Rule => edits.push(self.removal(block)),
+                Kind::Code | Kind::Raw => {
+                    edits.push((to_source(block, start)..to_source(block, end), String::new()));
+                }
+                _ => {
+                    let (mut runs, _) = split_runs(&block.runs, start);
+                    let (_, right) = split_runs(&block.runs, end);
+                    runs.extend(right);
+                    edits.push(self.rewrite_checked(index, runs));
+                }
+            }
+        }
+        let start = edits.iter().map(|e| e.0.start).min().unwrap_or(0);
+        let mut next = applied(&self.source, edits);
+        if !text.is_empty() {
+            next.insert_str(start, text);
+        }
+        self.commit(next, before, before, false);
+        self.selection_at(start + text.len())
+    }
+
+    /// Makes a block a plain paragraph, leaving its text and the caret at its start.
+    fn strip_prefix(&mut self, index: usize, before: Selection) -> Selection {
+        let block = &self.doc.blocks[index];
+        let mut edits = vec![(block.source.start..block.inline.start, String::new())];
+        if matches!(block.kind, Kind::Heading(_)) && block.source.end > block.inline.end {
+            edits.push((block.inline.end..block.source.end, String::new()));
+        }
+        let next = applied(&self.source, edits);
+        let after = caret(index, 0);
+        self.commit(next, before, after, false);
+        after
+    }
+
+    /// Text with line breaks in it: each line escaped on its own, a blank line making a paragraph.
+    fn replace_lines(&mut self, from: Place, to: Place, text: &str) -> Selection {
+        let start = self.replace(from, to, "", None).1;
+        let code = self
+            .doc
+            .blocks
+            .get(start.block)
+            .is_some_and(|b| matches!(b.kind, Kind::Code | Kind::Raw));
+        let piece = if code {
+            String::from(text)
+        } else {
+            let lines: Vec<String> = text
+                .split('\n')
+                .map(|line| write(&[new_run(line, Style::default())], false, false))
+                .collect();
+            lines.join("\n")
+        };
+        self.insert_markdown(start, &piece)
+    }
+
+    /// Inserts Markdown as it is, as a paste of what Scrawl itself copied is.
+    pub fn insert_markdown(&mut self, at: Place, markdown: &str) -> Selection {
+        let offset = self.offset_of(at);
+        let mut next = self.source.clone();
+        next.insert_str(offset, markdown);
+        let before = (at, at);
+        self.commit(next, before, before, false);
+        self.selection_at(offset + markdown.len())
+    }
+
+    /// Enter, or with `hard` a line break inside the paragraph.
+    pub fn break_at(&mut self, from: Place, to: Place, hard: bool) -> Selection {
+        let start = if from == to { from } else { self.replace(from, to, "", None).1 };
+        let before = (start, start);
+        let Some(block) = self.doc.blocks.get(start.block).cloned() else {
+            return before;
+        };
+        let at = to_source(&block, start.byte);
+        match block.kind {
+            Kind::Picture { .. } | Kind::Rule => {
+                let spot = if start.byte == 0 { block.source.start } else { block.source.end };
+                let mut next = self.source.clone();
+                next.insert_str(spot, "\n\n");
+                let landed = spot + 2;
+                self.commit(next, before, before, false);
+                return self.selection_at(landed);
+            }
+            Kind::Code | Kind::Raw => {
+                let mut next = self.source.clone();
+                next.insert(at, '\n');
+                self.commit(next, before, before, false);
+                return self.selection_at(at + 1);
+            }
+            _ => {}
+        }
+        // Enter on an empty list item ends the list.
+        if !hard && block.marker.is_some() && block.runs.is_empty() {
+            let landed = block.source.start + 1;
+            let next = applied(&self.source, vec![(block.source.start..block.inline.start, String::from("\n"))]);
+            self.commit(next, before, before, false);
+            return self.selection_at(landed);
+        }
+        let separator = if hard {
+            String::from("\\\n")
+        } else if block.footnote.is_some() {
+            String::from("\n\n    ")
+        } else if let Some(marker) = &block.marker {
+            let line_start = self.source[..block.source.start].rfind('\n').map_or(0, |n| n + 1);
+            let indent = &self.source[line_start..block.source.start];
+            format!("\n{indent}{}", doc::next_marker(marker))
+        } else if block.quote > 0 {
+            let prefix: String = core::iter::repeat_n("> ", block.quote as usize).collect();
+            format!("\n{}\n{prefix}", prefix.trim_end())
+        } else {
+            String::from("\n\n")
+        };
+        // Inside emphasis, the markers must close before the break and open again after it.
+        if self.at_plain_boundary(&block, start.byte) {
+            let mut next = self.source.clone();
+            next.insert_str(at, &separator);
+            self.commit(next, before, before, false);
+            return self.selection_at(at + separator.len());
+        }
+        let (left, right) = split_runs(&block.runs, start.byte);
+        let single_line = matches!(block.kind, Kind::Heading(_));
+        let left_text = write(&normalized(left), single_line, false);
+        let right_text = write(&normalized(right), false, false);
+        let written = format!("{left_text}{separator}{right_text}");
+        let landed = block.inline.start + left_text.len() + separator.len();
+        let next = applied(&self.source, vec![(block.inline.clone(), written)]);
+        self.commit(next, before, before, false);
+        self.selection_at(landed)
+    }
+    /// Whether a place has only unstyled text around it, so that bytes can go there as they are.
+    fn at_plain_boundary(&self, block: &Block, byte: usize) -> bool {
+        let (left, right) = split_runs(&block.runs, byte);
+        let plain = |run: Option<&Run>| run.is_none_or(|r| r.style == Style::default());
+        plain(left.last()) && plain(right.first())
+    }
+
+    /// Whether every selected character has this, for toggling it.
+    fn all_have(&self, from: Place, to: Place, attr: &Attr) -> bool {
+        let mut any = false;
+        for index in from.block..=to.block {
+            let Some(block) = self.doc.blocks.get(index).filter(|b| b.is_inline()) else {
+                continue;
+            };
+            let start = if index == from.block { from.byte } else { 0 };
+            let end = if index == to.block { to.byte } else { block.len() };
+            let (_, rest) = split_runs(&block.runs, start);
+            let (middle, _) = split_runs(&rest, end - start);
+            for run in middle.iter().filter(|r| !r.text.trim().is_empty()) {
+                any = true;
+                if !attr.is_on(&run.style) {
+                    return false;
+                }
+            }
+        }
+        any
+    }
+    /// Turns something on or off across a selection, or sets a font or size on it. The text doesn't
+    /// change, so the selection stays where it is.
+    pub fn format(&mut self, from: Place, to: Place, attr: &Attr) {
+        let on = !attr.toggles() || !self.all_have(from, to, attr);
+        let mut edits = Vec::new();
+        for index in from.block..=to.block {
+            let Some(block) = self.doc.blocks.get(index).filter(|b| b.is_inline()) else {
+                continue;
+            };
+            let start = if index == from.block { from.byte } else { 0 };
+            let end = if index == to.block { to.byte } else { block.len() };
+            if start == end {
+                continue;
+            }
+            let (mut runs, rest) = split_runs(&block.runs, start);
+            let (mut middle, right) = split_runs(&rest, end - start);
+            for run in &mut middle {
+                attr.apply(&mut run.style, on);
+            }
+            runs.extend(middle);
+            runs.extend(right);
+            edits.push(self.rewrite_checked(index, runs));
+        }
+        let next = applied(&self.source, edits);
+        self.commit(next, (from, to), (from, to), false);
+    }
+    /// Makes selected paragraphs body text or a heading.
+    pub fn set_level(&mut self, from: Place, to: Place, level: Level) {
+        let mut edits = Vec::new();
+        for index in from.block..=to.block {
+            let Some(block) = self.doc.blocks.get(index) else {
+                continue;
+            };
+            if !block.is_inline() || block.marker.is_some() || block.quote > 0 || block.footnote.is_some() {
+                continue;
+            }
+            let prefix = match level {
+                Level::Body => String::new(),
+                Level::Heading(n) => {
+                    let marks: String = core::iter::repeat_n('#', n as usize).collect();
+                    format!("{marks} ")
+                }
+            };
+            let single_line = level != Level::Body;
+            let text = write(&normalized(block.runs.clone()), single_line, false);
+            let end = block.source.end.max(block.inline.end);
+            edits.push((block.source.start..end, format!("{prefix}{text}")));
+        }
+        let next = applied(&self.source, edits);
+        self.commit(next, (from, to), (from, to), false);
+    }
+    /// Makes selected paragraphs list items, or plain again if they're already that kind.
+    pub fn toggle_list(&mut self, from: Place, to: Place, numbered: bool) {
+        let chosen = |marker: &Option<Marker>| match marker {
+            Some(Marker::Bullet) => !numbered,
+            Some(Marker::Number(_)) => numbered,
+            None => false,
+        };
+        let selected = || (from.block..=to.block).filter_map(|i| self.doc.blocks.get(i)).filter(|b| b.is_inline() && b.footnote.is_none());
+        let all_on = selected().all(|b| chosen(&b.marker));
+        let mut number = 0;
+        let mut edits = Vec::new();
+        for block in selected() {
+            number += 1;
+            let prefix = match (all_on, numbered) {
+                (true, _) => String::new(),
+                (false, true) => format!("{number}. "),
+                (false, false) => String::from("- "),
+            };
+            edits.push((block.source.start..block.inline.start, prefix));
+        }
+        let next = applied(&self.source, edits);
+        self.commit(next, (from, to), (from, to), false);
+    }
+    /// Aligns selected blocks by writing the fences around them. A fence takes in the blocks next to
+    /// it only if they stay as they are.
+    pub fn set_alignment(&mut self, from: Place, to: Place, alignment: Alignment) {
+        let fits = |block: &Block| block.footnote.is_none() && block.depth == 0 && block.quote == 0;
+        let mut edits: Vec<Edit> = Vec::new();
+        // Each div the selection touches is written again, with its other blocks kept as they were.
+        let mut done: Vec<usize> = Vec::new();
+        for index in from.block..=to.block {
+            let Some(block) = self.doc.blocks.get(index).filter(|b| fits(b)) else {
+                continue;
+            };
+            let div = self.doc.divs.iter().position(|d| {
+                d.open.end <= block.source.start
+                    && d.close.as_ref().is_none_or(|c| block.source.start < c.start)
+            });
+            match div {
+                Some(div) if done.contains(&div) => {}
+                Some(div) => {
+                    done.push(div);
+                    edits.push(self.rewrite_div(div, from, to, alignment));
+                }
+                None => {
+                    if alignment != Alignment::Left {
+                        let open = fence_open(alignment);
+                        let text = &self.source[block.source.clone()];
+                        edits.push((block.source.clone(), format!("{open}\n{text}\n:::")));
+                    }
+                }
+            }
+        }
+        let next = applied(&self.source, edits);
+        self.commit(next, (from, to), (from, to), false);
+    }
+    fn rewrite_div(&self, div: usize, from: Place, to: Place, alignment: Alignment) -> Edit {
+        let fence = &self.doc.divs[div];
+        let end = fence.close.as_ref().map_or(self.source.len(), |c| c.end);
+        let mut groups: Vec<(Alignment, Range<usize>)> = Vec::new();
+        for (index, block) in self.doc.blocks.iter().enumerate() {
+            if block.source.start < fence.open.end || block.source.end > end || block.footnote.is_some() {
+                continue;
+            }
+            let wanted = if index >= from.block && index <= to.block { alignment } else { fence.align };
+            match groups.last_mut() {
+                Some((align, range)) if *align == wanted => range.end = block.source.end,
+                _ => groups.push((wanted, block.source.clone())),
+            }
+        }
+        let parts: Vec<String> = groups
+            .into_iter()
+            .map(|(align, range)| {
+                let text = &self.source[range];
+                if align == Alignment::Left {
+                    String::from(text)
+                } else {
+                    format!("{}\n{text}\n:::", fence_open(align))
+                }
+            })
+            .collect();
+        (fence.open.start..end, parts.join("\n\n"))
+    }
+
+    /// Adds a picture: in an empty paragraph, or as a new paragraph after this one.
+    pub fn insert_picture(&mut self, at: Place, dest: &str, alt: &str) -> Selection {
+        self.insert_block(at, &format!("![{alt}]({dest})"))
+    }
+    /// Adds a line across the page, as a new paragraph after this one.
+    pub fn insert_rule(&mut self, at: Place) -> Selection {
+        self.insert_block(at, "---")
+    }
+    fn insert_block(&mut self, at: Place, markdown: &str) -> Selection {
+        let before = (at, at);
+        let Some(block) = self.doc.blocks.get(at.block) else {
+            return before;
+        };
+        let (spot, piece, landed) = if block.is_inline() && block.runs.is_empty() && block.marker.is_none() {
+            (block.inline.start, String::from(markdown), markdown.len())
+        } else {
+            let piece = format!("\n\n{markdown}");
+            let landed = piece.len();
+            (block.source.end, piece, landed)
+        };
+        let mut next = self.source.clone();
+        next.insert_str(spot, &piece);
+        self.commit(next, before, before, false);
+        self.selection_at(spot + landed)
+    }
+    /// Adds a footnote here and goes to it, at the end of the document.
+    pub fn insert_footnote(&mut self, at: Place) -> Selection {
+        let before = (at, at);
+        let mut number = 1;
+        while self.source.contains(&format!("[^{number}]")) {
+            number += 1;
+        }
+        let reference = format!("[^{number}]");
+        let offset = self.offset_of(at);
+        let mut next = self.source.clone();
+        next.insert_str(offset, &reference);
+        let trimmed = next.trim_end_matches('\n').len();
+        next.truncate(trimmed);
+        next.push_str(&format!("\n\n[^{number}]: "));
+        let end = next.len();
+        self.commit(next, before, before, false);
+        self.selection_at(end)
+    }
+
+    /// Sets a line in the metadata block, making the block if there isn't one.
+    fn set_front(&mut self, key: &str, value: &str, before: Selection) {
+        let line = format!("{key}: {value}");
+        let next = match &self.doc.front {
+            Some(front) => {
+                let block = &self.source[front.range.clone()];
+                let found = block.lines().scan(0, |at, text| {
+                    let start = *at;
+                    *at += text.len() + 1;
+                    Some((start, text))
+                }).find(|(_, text)| text.split_once(':').is_some_and(|(k, _)| k.trim() == key));
+                match found {
+                    Some((start, text)) => applied(&self.source, vec![(start..start + text.len(), line)]),
+                    None => applied(&self.source, vec![(4..4, format!("{line}\n"))]),
+                }
+            }
+            None => format!("---\n{line}\n---\n\n{}", self.source),
+        };
+        self.commit(next, before, before, false);
+    }
+    /// The document's margins, in thousandths of an inch.
+    pub fn set_margins(&mut self, left: u32, right: u32, before: Selection) {
+        let page = self.doc.front.as_ref().map(|f| f.page).unwrap_or_default();
+        let size = if (page.width, page.height) == (8268, 11693) {
+            "a4"
+        } else if page.height == 14000 {
+            "legal"
+        } else {
+            "letter"
+        };
+        let value = format!(
+            "{{ size: {size}, left: {}in, right: {}in, top: {}in, bottom: {}in }}",
+            doc::inches(left),
+            doc::inches(right),
+            doc::inches(page.top),
+            doc::inches(page.bottom)
+        );
+        self.set_front("page", &value, before);
+    }
+    /// The font and size of everything not set otherwise.
+    pub fn set_default_font(&mut self, name: &str, size: u32, before: Selection) {
+        self.set_front("font", &format!("{name} {size}"), before);
+    }
+
+    /// Replaces bytes of the file, as the Markdown pane does.
+    pub fn edit_source(&mut self, range: Range<usize>, text: &str, before: Selection) -> usize {
+        let mut next = self.source.clone();
+        next.replace_range(range.clone(), text);
+        let landed = range.start + text.len();
+        self.commit(next, before, before, range.is_empty());
+        landed
+    }
+
+    /// A selection as Markdown, for pasting back with its formatting.
+    pub fn markdown_of(&self, from: Place, to: Place) -> String {
+        if from.block == to.block
+            && let Some(block) = self.doc.blocks.get(from.block)
+        {
+            if !block.is_inline() {
+                let (start, end) = (to_source(block, from.byte), to_source(block, to.byte));
+                return String::from(self.source.get(start..end).unwrap_or(""));
+            }
+            let (_, rest) = split_runs(&block.runs, from.byte);
+            let (middle, _) = split_runs(&rest, to.byte - from.byte);
+            return write(&normalized(middle), false, false);
+        }
+        let (start, end) = (self.offset_of(from), self.offset_of(to));
+        String::from(self.source.get(start..end.max(start)).unwrap_or(""))
+    }
+    /// What the toolbar shows for the caret.
+    pub fn style_of(&self, place: Place) -> Style {
+        self.doc
+            .blocks
+            .get(place.block)
+            .map(|block| style_at(block, place.byte))
+            .unwrap_or_default()
+    }
+}
+
+/// Whether two sets of runs show the same text alike. A space between words can go either way.
+fn same_styles(a: &[Run], b: &[Run]) -> bool {
+    let visible = |runs: &[Run]| -> Vec<(char, Style)> {
+        runs.iter()
+            .flat_map(|run| run.text.chars().map(move |c| (c, run.style.clone())))
+            .filter(|(c, _)| !c.is_whitespace())
+            .collect()
+    };
+    visible(a) == visible(b)
+}
+
+fn fence_open(alignment: Alignment) -> String {
+    let name = match alignment {
+        Alignment::Left => "left",
+        Alignment::Center => "center",
+        Alignment::Right => "right",
+    };
+    format!("::: {{align={name}}}")
+}

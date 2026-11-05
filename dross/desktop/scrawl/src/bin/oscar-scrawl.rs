@@ -1,0 +1,217 @@
+//! oscar-scrawl: a native program on dross, for files in the directory it is given. Bootstrap: `window`, `files` (a
+//! directory capability), fonts and `file/en-words.txt` (a sorted word list) as `file/NAME`, values `width`, `height`,
+//! `locale`, `args` (a file to open). A file's path is relative to the directory; a leading slash means the same.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{format, string::String, vec::Vec};
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    owned::OwnedHandle,
+    println,
+    protocol::filesystem::{Directory, FileError, open_flags},
+    sys,
+};
+use oscar_intl::Intl;
+use oscar_scrawl::{Failure, HEIGHT, MAX_FILE, MIN_HEIGHT, MIN_WIDTH, Request, Scrawl, WIDTH, WORDS_FILE, autosave_path, m, spell::Dictionary};
+use oscar_text::TextSystem;
+use oscar_text_native::{map_font, register_fonts};
+use oscar_ui::{Ui, UiOptions};
+use oscar_ui_native::{WindowBackend, preferences};
+
+const WORDS: &str = "file/en-words.txt";
+
+fn soon() -> Deadline {
+    Deadline::from_now(Duration::from_secs(60))
+}
+
+fn failure(intl: &Intl, error: FileError) -> Failure {
+    Failure::Other(match error {
+        FileError::NotFound => intl.format(&m::not_found()),
+        FileError::Denied => intl.format(&m::not_allowed()),
+        FileError::IsDirectory | FileError::NotDirectory | FileError::Invalid => intl.format(&m::bad_name()),
+        FileError::NoSpace => intl.format(&m::disk_full()),
+        FileError::TooLarge => return Failure::TooLarge,
+        error => format!("{error:?}"),
+    })
+}
+
+fn relative(path: &str) -> &str {
+    path.trim_start_matches('/')
+}
+
+fn read_bytes(files: &mut Option<Directory>, path: &str, most: usize) -> Result<Vec<u8>, FileError> {
+    let files = files.as_mut().ok_or(FileError::Denied)?;
+    let mut file = files.open(relative(path), open_flags::READ, soon())?;
+    file.read_to_end(most, soon())
+}
+
+fn read(files: &mut Option<Directory>, path: &str, intl: &Intl) -> Result<String, Failure> {
+    let bytes = read_bytes(files, path, MAX_FILE).map_err(|e| failure(intl, e))?;
+    String::from_utf8(bytes).map_err(|_| Failure::NotText)
+}
+
+fn read_text(files: &mut Option<Directory>, path: &str) -> Option<String> {
+    String::from_utf8(read_bytes(files, path, MAX_FILE).ok()?).ok()
+}
+
+/// Replaces the file only once the new bytes are on the disk, so that a crash leaves one or the other.
+fn write_bytes(files: &mut Option<Directory>, path: &str, content: &[u8]) -> Result<(), FileError> {
+    let files = files.as_mut().ok_or(FileError::Denied)?;
+    let path = relative(path);
+    let writing = match path.rsplit_once('/') {
+        Some((above, name)) => format!("{above}/.{name}.saving"),
+        None => format!(".{path}.saving"),
+    };
+    let saved = (|| {
+        let flags = open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE;
+        let mut file = files.open(&writing, flags, soon())?;
+        file.write_all(0, content, soon())?;
+        file.sync(soon())?;
+        drop(file);
+        files.rename(&writing, path, soon())?;
+        files.sync(soon())
+    })();
+    saved.inspect_err(|_| {
+        let _ = files.remove(&writing, soon());
+    })
+}
+
+fn make_parent(files: &mut Option<Directory>, path: &str) {
+    if let (Some(files), Some((above, _))) = (files.as_mut(), relative(path).rsplit_once('/')) {
+        let _ = files.create_directory(above, soon());
+    }
+}
+
+fn serve<B: oscar_ui::Backend>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut Option<Directory>, messages: &Intl) -> bool {
+    let requests = app.take_requests();
+    let any = !requests.is_empty();
+    for request in requests {
+        match request {
+            Request::Open(path) => match read(files, &path, messages) {
+                Ok(content) => {
+                    let autosave = read_text(files, &autosave_path(Some(&path)));
+                    app.opened(ui, &path, &content, autosave);
+                }
+                Err(failure) => app.open_failed(ui, &path, &failure),
+            },
+            Request::Save { path, text, backup } => {
+                if let Some((backup, previous)) = backup {
+                    let _ = write_bytes(files, &backup, previous.as_bytes());
+                }
+                match write_bytes(files, &path, text.as_bytes()) {
+                    Ok(()) => app.saved(ui, &path, &text),
+                    Err(error) => app.save_failed(ui, &path, &failure(messages, error)),
+                }
+            }
+            Request::Autosave { path, text } => {
+                if let Err(error) = write_bytes(files, &path, text.as_bytes()) {
+                    println!("autosave: {error:?}");
+                }
+            }
+            Request::DropAutosave(path) => {
+                if let Some(files) = files.as_mut() {
+                    let _ = files.remove(relative(&path), soon());
+                }
+            }
+            Request::ReadPicture(path) => {
+                let bytes = read_bytes(files, &path, oscar_image::MAX_FILE).ok();
+                app.picture_read(ui, &path, bytes.as_deref());
+            }
+            Request::CopyPicture { from, to } => {
+                let bytes = read_bytes(files, &from, oscar_image::MAX_FILE).ok();
+                let good = bytes.as_deref().is_some_and(|b| oscar_image::decode(b, 1, 1).is_some());
+                make_parent(files, &to);
+                let copied = good && bytes.as_deref().is_some_and(|b| write_bytes(files, &to, b).is_ok());
+                app.picture_copied(ui, copied.then_some(to.as_str()), &from);
+            }
+            Request::SaveWords(text) => {
+                if let Err(error) = write_bytes(files, WORDS_FILE, text.as_bytes()) {
+                    println!("own words: {error:?}");
+                }
+            }
+        }
+    }
+    any
+}
+
+dross_rt::main!(main);
+fn main(bootstrap: Handle) -> i32 {
+    let b = Bootstrap::read(bootstrap).expect("scrawl bootstrap");
+    let _ = sys::close(bootstrap);
+    let window = b.handle("window").expect("window channel");
+    let width = b.value_u64("width").map_or(WIDTH, |v| v as u32);
+    let height = b.value_u64("height").map_or(HEIGHT, |v| v as u32);
+    let mut text = TextSystem::new(4 << 20);
+    let _ = register_fonts(&mut text, &b);
+    if text.families().is_empty() {
+        println!("no fonts: pass them to this program as file/NAME");
+        return 1;
+    }
+    let words = b.handle(WORDS).and_then(|handle| map_font(handle).ok()).unwrap_or(&[]);
+    // SAFETY: the launcher gave this one handle to this program.
+    let mut files = b.handle("files").and_then(|handle| Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok());
+    let tags = preferences(&b);
+    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let intl = Intl::new(&tags);
+    let messages = Intl::new(&tags);
+    let title = intl.format(&m::title());
+    let backend = match WindowBackend::open(window, width, height, &title) {
+        Ok(backend) => backend,
+        Err(e) => {
+            println!("the window server refused the window: {e:?}");
+            return 1;
+        }
+    };
+    let mut ui = match Ui::open(backend, UiOptions { width, height, scale: 1, text, intl }) {
+        Ok(ui) => ui,
+        Err(e) => {
+            println!("can't open the window: {e:?}");
+            return 1;
+        }
+    };
+    let mut app = Scrawl::build(&mut ui, Dictionary::new(words));
+    let _ = ui.set_resizable(MIN_WIDTH, MIN_HEIGHT);
+    if let Some(own) = read_text(&mut files, WORDS_FILE) {
+        app.set_own_words(&mut ui, &own);
+    }
+    match b.value("args") {
+        Some(path) => match read(&mut files, path, &messages) {
+            Ok(content) => {
+                let autosave = read_text(&mut files, &autosave_path(Some(path)));
+                app.opened(&mut ui, path, &content, autosave);
+            }
+            Err(failure) => app.open_failed(&mut ui, path, &failure),
+        },
+        None => {
+            let autosave = read_text(&mut files, &autosave_path(None));
+            app.started(&mut ui, autosave);
+        }
+    }
+    let mut retitle = true;
+    loop {
+        if serve(&mut app, &mut ui, &mut files, &messages) {
+            retitle = true;
+        }
+        if retitle {
+            retitle = false;
+            let title = ui.intl().format(&app.title());
+            // A title too long for the protocol keeps the previous one.
+            let title: String = title.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect();
+            let _ = ui.set_title(&title);
+        }
+        if app.closed {
+            return 0;
+        }
+        let event = match ui.wait(app.deadline()) {
+            Ok(event) => event,
+            Err(e) => {
+                println!("lost the window server: {e:?}");
+                return 1;
+            }
+        };
+        retitle |= app.handle(&mut ui, event);
+    }
+}

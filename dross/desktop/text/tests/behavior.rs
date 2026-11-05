@@ -24,6 +24,48 @@ fn latin() -> TextSystem {
 }
 
 #[test]
+fn a_selection_can_cross_any_kind_of_line_break() {
+    let mut system = latin();
+    for text in ["a\u{2029}b", "a\u{2028}b", "a\u{85}b", "a\u{b}b", "a\u{c}b", "a\r\nb", "a\nb", "\u{5b9}\n\u{30f}"] {
+        let layout = system.layout_rich(text, &Style::default(), &[], Some(200));
+        assert!(!layout.rects(0..text.len()).is_empty(), "{text:?}");
+    }
+}
+
+#[test]
+fn a_caret_moves_through_styled_text_and_stays_in_it() {
+    let mut system = latin();
+    let text = "one two three";
+    let spans = [Span { range: 4..7, bold: true, size: Some(30), family: Some("No Such Font".into()), ..Span::default() }];
+    let layout = system.layout_rich(text, &Style::default(), &spans, None);
+    let mut caret = oscar_text::Caret::at(0);
+    let mut stops = Vec::new();
+    for _ in 0..text.len() {
+        caret = layout.caret_right(caret);
+        stops.push(caret.byte);
+    }
+    assert_eq!(*stops.last().unwrap(), text.len());
+    assert!(stops.windows(2).all(|w| w[0] <= w[1]));
+    assert_eq!(layout.caret_word_right(oscar_text::Caret::at(0)).byte, 4);
+    assert_eq!(layout.caret_word_left(oscar_text::Caret::at(6)).byte, 4);
+    assert_eq!(layout.caret_line_end(oscar_text::Caret::at(0)).byte, text.len());
+    assert_eq!(layout.caret_line_start(oscar_text::Caret::at(9)).byte, 0);
+    // The bigger size makes the line taller than the same text without it.
+    let plain = system.layout_rich(text, &Style::default(), &[], None);
+    assert!(layout.height() > plain.height());
+}
+
+#[test]
+fn words_are_what_the_segmenter_says_they_are() {
+    let words = |text: &str| -> Vec<String> { clean::words(text).into_iter().map(|r| text[r].to_string()).collect() };
+    assert_eq!(words("one two, three."), ["one", "two", "three"]);
+    assert_eq!(words("don't stop"), ["don't", "stop"]);
+    assert_eq!(words("  ...  "), Vec::<String>::new());
+    assert_eq!(words("1999 was"), ["1999", "was"]);
+    assert_eq!(words(""), Vec::<String>::new());
+}
+
+#[test]
 fn language_selects_the_regional_han_face() {
     let mut system = TextSystem::new(1 << 20);
     system.register(load("fonts/NotoSans-Regular.ttf"));

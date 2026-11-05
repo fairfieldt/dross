@@ -54,7 +54,7 @@ session supervisor
 | `core/src/server.rs` | Window ownership, quotas, staging/presentation, focus, stacking, decoration, drag, input capture and composition |
 | `text/` | Unicode text: fonts from memory, shaping, bidi, line breaking, truncation, glyph masks and cache |
 | `text-native/` | Fonts as memory objects on dross; a check that renders the text corpus there |
-| `fonts/` | Noto fonts and their licenses; `fetch.sh` downloads the CJK fonts, which are too large to track |
+| `fonts/` | Noto fonts for the interface, TeX Gyre and IBM Plex Mono for documents, and their licenses; `fetch.sh` downloads the CJK fonts, which are too large to track |
 | `core/src/ui.rs` | The immediate-mode toolkit Trash and the terminal still use; `ui/` replaces it |
 | `ui/` | The GUI toolkit: retained tree of controls, layout, damage, focus, events, semantics. [TOOLKIT.md](TOOLKIT.md) |
 | `ui-native/` | The toolkit on the window server; `test-qemu.py`, and `oscar-uicheck` |
@@ -65,6 +65,8 @@ session supervisor
 | `tls/` | TLS 1.3 between that and TCP: `rustls` and `ring` |
 | `term/` | A terminal with tabs |
 | `notepad/` | A basic text editor; native, in the directory it is given as `files` |
+| `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
+| `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space, type a program's name, Enter |
 | `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
@@ -159,6 +161,7 @@ text-native/test-qemu.py
 ui-native/test-qemu.py
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --scrawl  # Scrawl: types, formats, uses the menus and saves
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES

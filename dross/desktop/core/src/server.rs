@@ -781,6 +781,27 @@ impl Server {
                     ));
                 }
             }
+            // Raises what the pointer is over, as a press does. The title and edges do nothing with it.
+            Input::SecondaryPress { .. } => {
+                let (x, y) = self.pointer;
+                if let Some(i) = self.windows.iter().rposition(|w| w.content().contains(x, y)) {
+                    let w = self.windows.remove(i);
+                    let id = w.id;
+                    self.windows.push(w);
+                    self.damage_window(Some(id));
+                    self.set_focus(Some(id), &mut out);
+                    let w = self.windows.last().unwrap();
+                    let content = w.content();
+                    out.push(Self::delivery(
+                        w,
+                        0,
+                        Message::Input(Input::SecondaryPress {
+                            x: x - content.x,
+                            y: y - content.y,
+                        }),
+                    ));
+                }
+            }
             Input::Pointer { x, y, down } => {
                 let x = x.clamp(0, self.screen.width() as i32 - 1);
                 let y = y.clamp(0, self.screen.height() as i32 - 1);

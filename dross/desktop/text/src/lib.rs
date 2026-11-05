@@ -22,7 +22,7 @@ use parley::{
 
 pub use cache::CacheStats;
 pub use editor::{Bounds, EditOp, Editor};
-pub use rich::{Mark, RichLayout, Span};
+pub use rich::{Caret, Mark, RichLayout, Span};
 pub use truncate::Truncate;
 
 use cache::{GlyphCache, GlyphKey};
@@ -72,6 +72,14 @@ pub enum Family {
     #[default]
     Sans,
     Mono,
+}
+impl Family {
+    pub(crate) fn font(self) -> FontFamily<'static> {
+        match self {
+            Self::Sans => FontFamily::from(GenericFamily::SansSerif),
+            Self::Mono => FontFamily::from(GenericFamily::Monospace),
+        }
+    }
 }
 
 /// Paragraph direction. `Auto` follows the first strong character, which suits user
@@ -155,6 +163,16 @@ impl TextLayout {
     }
     pub fn is_rtl(&self) -> bool {
         self.inner.is_rtl()
+    }
+    /// Where a byte range is drawn. Mixed-direction text can have several rectangles per line.
+    pub fn rects(&self, range: core::ops::Range<usize>) -> Vec<Bounds> {
+        let anchor = parley::Cursor::from_byte_index(&self.inner, range.start, parley::Affinity::Downstream);
+        let focus = parley::Cursor::from_byte_index(&self.inner, range.end, parley::Affinity::Upstream);
+        parley::Selection::new(anchor, focus)
+            .geometry(&self.inner)
+            .into_iter()
+            .map(|(b, _)| editor::bounds(b))
+            .collect()
     }
     /// Line-break for a new width. `None` keeps each paragraph on one line.
     pub fn rewrap(&mut self, width: Option<u32>) {
@@ -278,11 +296,7 @@ impl TextSystem {
         let mut builder = self
             .layouts
             .ranged_builder(&mut self.fonts, text, 1.0, true);
-        let family = match style.family {
-            Family::Sans => GenericFamily::SansSerif,
-            Family::Mono => GenericFamily::Monospace,
-        };
-        builder.push_default(StyleProperty::FontFamily(FontFamily::from(family)));
+        builder.push_default(StyleProperty::FontFamily(style.family.font()));
         builder.push_default(StyleProperty::FontSize(style.size.clamp(1, MAX_SIZE) as f32));
         if let Some(locale) = style.locale.and_then(|l| Language::parse(l).ok()) {
             builder.push_default(StyleProperty::Locale(Some(locale)));

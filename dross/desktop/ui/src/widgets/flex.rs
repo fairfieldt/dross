@@ -26,6 +26,9 @@ struct Flex {
     align: Align,
     main_end: bool,
     background: Option<u32>,
+    /// A line along the top and bottom edges, as between a toolbar or status bar and the rest.
+    rule_top: bool,
+    rule_bottom: bool,
 }
 
 /// Children in reading order along a line. Mirrors in right-to-left locales.
@@ -225,6 +228,14 @@ impl Flex {
             let (w, h) = (cx.width(), cx.height());
             cx.fill(Rect::new(0, 0, w, h), color);
         }
+        let (w, h) = (cx.width(), cx.height());
+        let shadow = cx.theme().shadow;
+        if self.rule_top {
+            cx.fill(Rect::new(0, 0, w, 1), shadow);
+        }
+        if self.rule_bottom {
+            cx.fill(Rect::new(0, h as i32 - 1, w, 1), shadow);
+        }
     }
 }
 
@@ -239,7 +250,19 @@ macro_rules! flex_widget {
                     align: $align,
                     main_end: false,
                     background: None,
+                    rule_top: false,
+                    rule_bottom: false,
                 })
+            }
+            /// A line along the top edge, as above a status bar.
+            pub fn rule_top(mut self) -> Self {
+                self.0.rule_top = true;
+                self
+            }
+            /// A line along the bottom edge, as below a toolbar.
+            pub fn rule_bottom(mut self) -> Self {
+                self.0.rule_bottom = true;
+                self
             }
             /// Space between children. Defaults to the theme's.
             pub fn gap(mut self, gap: u32) -> Self {

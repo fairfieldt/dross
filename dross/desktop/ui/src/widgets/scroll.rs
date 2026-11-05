@@ -22,6 +22,8 @@ pub struct Scroll {
     /// The child's width when last placed, and the place to hold when that next happens.
     child_width: u32,
     anchor: Option<Anchor>,
+    /// What shows where a short child leaves room.
+    background: Option<u32>,
 }
 impl Scroll {
     pub fn new() -> Self {
@@ -35,7 +37,13 @@ impl Scroll {
             rtl: false,
             child_width: 0,
             anchor: None,
+            background: None,
         }
+    }
+    /// The color behind a child too short to fill the view.
+    pub fn background(mut self, color: u32) -> Self {
+        self.background = Some(color);
+        self
     }
     /// Stays at the end as content grows, unless the user scrolled away, as a transcript does.
     pub fn follow_end(mut self) -> Self {
@@ -167,6 +175,9 @@ impl Widget for Scroll {
     fn paint(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());
         let x = self.bar_x(w);
+        if let Some(color) = self.background {
+            cx.fill(Rect::new(0, 0, w, h), color);
+        }
         let (face, shadow) = (cx.theme().face, cx.theme().shadow);
         cx.bevel(Rect::new(x, 0, self.bar_width, h), shadow, true);
         let (y, height) = self.thumb();
