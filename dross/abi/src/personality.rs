@@ -1,0 +1,93 @@
+//! Private per-call channels are the authority to complete or copy memory for that call.
+//! All words are little endian. No application-supplied handle enters a request.
+pub const VERSION: u64 = 1;
+pub const REQUEST_BYTES: usize = 80;
+pub const HEADER_BYTES: usize = 32;
+pub const MAX_COPY: usize = 60 * 1024;
+pub const COMPLETE: u64 = 0;
+pub const LEGACY: u64 = 1;
+pub const READ: u64 = 2;
+pub const WRITE: u64 = 3;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub number: u64,
+    pub pid: u64,
+    pub tid: u64,
+    pub args: [u64; 6],
+}
+impl Request {
+    pub fn encode(self) -> [u8; REQUEST_BYTES] {
+        let mut out = [0; REQUEST_BYTES];
+        for (slot, word) in out.chunks_exact_mut(8).zip(
+            [VERSION, self.number, self.pid, self.tid]
+                .into_iter()
+                .chain(self.args),
+        ) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != REQUEST_BYTES {
+            return None;
+        }
+        let mut words = [0; 10];
+        for (word, slot) in words.iter_mut().zip(bytes.chunks_exact(8)) {
+            *word = u64::from_le_bytes(slot.try_into().ok()?);
+        }
+        if words[0] != VERSION {
+            return None;
+        }
+        Some(Self {
+            number: words[1],
+            pid: words[2],
+            tid: words[3],
+            args: words[4..].try_into().ok()?,
+        })
+    }
+}
+pub fn header(op: u64, value: u64, address: u64, length: u64) -> [u8; HEADER_BYTES] {
+    let mut out = [0; HEADER_BYTES];
+    for (slot, word) in out.chunks_exact_mut(8).zip([op, value, address, length]) {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+pub fn decode_header(bytes: &[u8]) -> Option<[u64; 4]> {
+    let mut words = [0; 4];
+    for (word, slot) in words
+        .iter_mut()
+        .zip(bytes.get(..HEADER_BYTES)?.chunks_exact(8))
+    {
+        *word = u64::from_le_bytes(slot.try_into().ok()?);
+    }
+    Some(words)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn request_roundtrip_and_framing() {
+        let r = Request {
+            number: 63,
+            pid: 7,
+            tid: 9,
+            args: [u64::MAX, 2, 3, 4, 5, 6],
+        };
+        let b = r.encode();
+        assert_eq!(Request::decode(&b), Some(r));
+        for n in 0..REQUEST_BYTES {
+            assert_eq!(Request::decode(&b[..n]), None);
+        }
+        let mut oversized = [0; REQUEST_BYTES + 1];
+        oversized[..REQUEST_BYTES].copy_from_slice(&b);
+        assert_eq!(Request::decode(&oversized), None);
+        let mut b = b;
+        b[0] = 2;
+        assert_eq!(Request::decode(&b), None);
+        assert_eq!(
+            decode_header(&header(WRITE, 0, 4096, 3)),
+            Some([WRITE, 0, 4096, 3])
+        );
+    }
+}

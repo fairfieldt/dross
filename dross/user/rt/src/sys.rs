@@ -357,3 +357,13 @@ pub fn mem_supply_failed(memory: Handle, offset: u64) -> Result<()> {
 pub fn unix_net_register(system: Handle, service: Handle) -> Result<()> {
     syscall(n::UNIX_NET_REGISTER, [system.0 as u64, service.0 as u64, 0, 0, 0, 0]).map(|_| ())
 }
+
+/// Start a Linux process with a userspace syscall server. The endpoint is retained,
+/// bootstrap is moved, and descendants inherit the server through fork and exec.
+pub fn spawn_linux_served(endpoint: Handle, image: Handle, argv: &[&str], envp: &[&str], bootstrap: Option<Handle>, account: Option<Handle>) -> Result<Handle> {
+    let join = |v: &[&str]| v.iter().flat_map(|s| s.bytes().chain(core::iter::once(0))).collect::<alloc::vec::Vec<u8>>();
+    let (argv, envp) = (join(argv), join(envp));
+    let args = dross_abi::LinuxSpawnArgs { image: image.0 as u64, argv: argv.as_ptr() as u64, argv_bytes: argv.len() as u64,
+        envp: envp.as_ptr() as u64, envp_bytes: envp.len() as u64, bootstrap: bootstrap.map_or(0, |h| h.0 as u64) };
+    syscall(n::SPAWN_LINUX_SERVED, [endpoint.0 as u64, &args as *const _ as u64, account.map_or(0, |h| h.0 as u64), 0, 0, 0]).map(|h| Handle(h as u32))
+}

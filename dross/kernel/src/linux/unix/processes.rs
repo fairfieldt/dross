@@ -31,6 +31,7 @@ pub(super) fn group_in_session(group: u32, session: u32) -> bool {
         .any(|p| pgid(&p) == group && sid(&p) == session)
 }
 fn inherit(parent: &Arc<Process>, child: &Arc<Process>) {
+    *linux(child).personality.lock() = linux(parent).personality.lock().clone();
     let src = state(parent);
     let dst = state(child);
     linux(child).files.inherit(&linux(parent).files);

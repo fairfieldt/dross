@@ -172,6 +172,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dross-unixd"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "edutest"
 version = "0.1.0"
 dependencies = [
@@ -265,6 +272,13 @@ name = "pcid"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "personality-test"
+version = "0.1.0"
+dependencies = [
  "dross-rt",
 ]
 

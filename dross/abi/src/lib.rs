@@ -5,11 +5,14 @@
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
 pub mod pm;
+pub mod personality;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// (endpoint READ|WRITE, &LinuxSpawnArgs, account WRITE or 0): Linux process served by endpoint.
+    pub const SPAWN_LINUX_SERVED: u64 = 64;
     pub const LOG: u64 = 0;
     pub const PROCESS_EXIT: u64 = 1;
     pub const THREAD_EXIT: u64 = 2;

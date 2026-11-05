@@ -11,7 +11,7 @@ use dross_rt::{println, sys, Handle};
 dross_rt::main!(main);
 
 fn main(boot: Handle) -> i32 {
-    let b = Bootstrap::read(boot).expect("bootstrap");
+    let mut b = Bootstrap::read(boot).expect("bootstrap");
     let names: alloc::vec::Vec<_> = b.handles.iter().map(|(n, _)| n.as_str()).collect();
     println!("started with {}", names.join(" "));
     let system = b.handle("resource/system").expect("system resource");
@@ -24,8 +24,14 @@ fn main(boot: Handle) -> i32 {
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
-    // `channel NAME` makes a channel; `@NAME=HANDLE` on a start or check line gives that program the next end of
-    // it as bootstrap handle HANDLE (so a driver and its client can be connected, e.g. ethd and netd).
+    // Install the Unix service before any Linux process starts.
+    if all.iter().any(|w| w.as_slice() == ["personality", "unixd"]) {
+        let image = b.handle("module/unixd").expect("personality: missing unixd");
+        let (client, server) = sys::channel_create().expect("personality channel");
+        bootstrap::spawn(image, "unixd", Builder::default().handle("service", server), u64::MAX).expect("start unixd");
+        b.handles.push(("personality".into(), client));
+    }
+    // Named channel ends wire independently started services and clients.
     let mut channels: Channels = alloc::vec::Vec::new();
     for w in all.iter().filter(|w| w[0] == "channel" && (2..=3).contains(&w.len())) {
         let senders = w.get(2).map_or(Some(1), |s| s.parse::<usize>().ok());
@@ -505,7 +511,10 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let img = image(b, argv[0])?;
     let boot = builder(args, pci).send().ok()?;
     let env = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];
-    match sys::spawn_linux(img, &argv, &env, Some(boot)) {
+    let process = if let Some(endpoint) = b.handle("personality") {
+        sys::spawn_linux_served(endpoint, img, &argv, &env, Some(boot), None)
+    } else { sys::spawn_linux(img, &argv, &env, Some(boot)) };
+    match process {
         Ok(p) => Some(p),
         Err(e) => {
             println!("{}: {e:?}", argv.join(" "));

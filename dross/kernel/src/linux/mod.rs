@@ -12,6 +12,7 @@
 //! and ../../unix/README.md.
 
 mod exec;
+pub mod personality;
 mod fs;
 mod sock;
 #[cfg(feature = "unix")]
@@ -29,7 +30,6 @@ use crate::process::Process;
 use crate::sched::{self, Thread, WaitCell, WaitError};
 use crate::{cpu, time};
 
-pub use exec::spawn_in;
 pub use fs::{init_rootfs, memory_fd, notification_fd, publish_table, Files};
 
 pub fn reclaim_socket_cycles() -> usize { sock::collect_cycles() }
@@ -67,6 +67,7 @@ const TRACE: bool = false;
 
 /// What a Linux process has beyond a dross one.
 pub struct Linux {
+    pub personality: Mutex<Option<Arc<crate::ipc::ChannelEnd>>>,
     pub files: Files,
     #[cfg(feature = "unix")]
     pub unix: unix::State,
@@ -76,7 +77,7 @@ pub struct Linux {
 
 impl Linux {
     pub fn new(name: &str) -> Linux {
-        Linux { #[cfg(feature = "unix")] unix: unix::State::new(), files: Files::new(name), sigmask: Mutex::new(0), sigactions: Mutex::new([[0; 4]; 64]) }
+        Linux { personality: Mutex::new(None), #[cfg(feature = "unix")] unix: unix::State::new(), files: Files::new(name), sigmask: Mutex::new(0), sigactions: Mutex::new([[0; 4]; 64]) }
     }
 }
 

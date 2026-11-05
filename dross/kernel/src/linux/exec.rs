@@ -29,10 +29,10 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
-/// `argv` and `envp` are NUL-separated strings. `bootstrap` becomes native handle 1.
-pub fn spawn_in(image: &Memory, argv: &[u8], envp: &[u8], bootstrap: Option<Entry>, account: Option<Arc<crate::account::Account>>) -> Result<Arc<Process>, Error> {
+pub fn spawn_served(image: &Memory, argv: &[u8], envp: &[u8], bootstrap: Option<Entry>, account: Option<Arc<crate::account::Account>>, endpoint: Option<Arc<crate::ipc::ChannelEnd>>) -> Result<Arc<Process>, Error> {
     let execfn = argv.split(|&b| b == 0).next().unwrap_or_default();
     let (p, entry, sp) = load(image, execfn, argv, envp, [0; 4], account)?;
+    *p.linux.as_ref().unwrap().personality.lock() = endpoint;
     if let Some(e) = bootstrap { let h = p.handles.lock().insert(e)?; debug_assert_eq!(h, 1); }
     sched::spawn_user(p.clone(), sched::pick_cpu(), entry, sp, 0)?;
     Ok(p)

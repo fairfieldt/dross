@@ -121,7 +121,7 @@ extern "C" fn syscall_dispatch(f: &mut Frame) {
     let is_linux = sched::current_process().linux.is_some();
     crate::cpu::this().sched.last_syscall.store(f.rax, core::sync::atomic::Ordering::Relaxed);
     if is_linux && f.rax & dross_abi::NATIVE == 0 {
-        f.rax = crate::linux::syscall(f);
+        f.rax = crate::linux::personality::syscall(f);
     } else {
         let (rax, rdx) = match dispatch(f.rax & !dross_abi::NATIVE, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]) {
             Ok(v) => (0, v),
@@ -153,7 +153,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UNIX_IMAGE | sys::MEM_CREATE_PAGED | sys::THREAD_START | sys::THREAD_CREATE | sys::TIMER_CREATE | sys::EVENT_QUEUE_CREATE
         | sys::ACCOUNT_CREATE | sys::ACCOUNT_CHILD | sys::MEM_CREATE | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL | sys::VM_MEMORY | sys::SPAWN | sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN
-        | sys::HANDLE_DUP | sys::NOTIFY_CREATE | sys::RESOURCE_SUB | sys::IRQ_MSI | sys::DMA_DOMAIN_CREATE => 1,
+        | sys::SPAWN_LINUX_SERVED | sys::HANDLE_DUP | sys::NOTIFY_CREATE | sys::RESOURCE_SUB | sys::IRQ_MSI | sys::DMA_DOMAIN_CREATE => 1,
         _ => 0,
     };
     let mut incoming = IncomingHandles::new(p.clone(), outputs)?;
@@ -641,14 +641,24 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let d = get_obj!(p.handles.lock(), a[0] as u32, Domain, rights::MAP)?;
             d.unmap(a[1], a[2]).map(|_| 0)
         }
-        sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN => {
+        sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN | sys::SPAWN_LINUX_SERVED => {
+            let (endpoint, a, served_account) = if n == sys::SPAWN_LINUX_SERVED {
+                let t = p.handles.lock();
+                let endpoint = get_obj!(t, u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Channel, rights::READ | rights::WRITE)?;
+                let account = if a[2] == 0 { None } else { Some(get_obj!(t, u32::try_from(a[2]).map_err(|_| Error::BadHandle)?, Account, rights::WRITE)?) };
+                drop(t);
+                let bytes = copy_in(&p, a[1], 48)?;
+                let mut args = [0; 6];
+                for (arg, bytes) in args.iter_mut().zip(bytes.chunks_exact(8)) { *arg = u64::from_le_bytes(bytes.try_into().unwrap()); }
+                (Some(endpoint), args, account)
+            } else { (None, a, None) };
             let (a, selected) = if n == sys::SPAWN_LINUX_IN {
                 let account = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Account, rights::WRITE)?;
                 let bytes = copy_in(&p, a[1], 48)?;
                 let mut args = [0u64; 6];
                 for (arg, bytes) in args.iter_mut().zip(bytes.chunks_exact(8)) { *arg = u64::from_le_bytes(bytes.try_into().unwrap()); }
                 (args, Some(account))
-            } else { (a, None) };
+            } else { (a, served_account) };
             let argv = copy_in(&p, a[1], a[2].min(64 << 10))?;
             let envp = copy_in(&p, a[3], a[4].min(64 << 10))?;
             let (image, boot) = {
@@ -664,7 +674,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 };
                 (image, boot)
             };
-            let child = crate::linux::spawn_in(&image, &argv, &envp, boot.as_ref().map(|(entry, _)| entry.clone()), selected);
+            let child = crate::linux::personality::spawn(&image, &argv, &envp, boot.as_ref().map(|(entry, _)| entry.clone()), selected, endpoint);
             if let Some((boot, token)) = boot {
                 let restore = if child.is_err() { Some(boot) } else { drop(boot); None };
                 let left = p.handles.lock().finish_transfer(a[5] as u32, token, restore);
