@@ -2,6 +2,7 @@
 """Boots the text corpus check on dross in QEMU from an isolated image. Never touches target/esp."""
 import os, shutil, socket, subprocess, sys, tarfile, threading, time
 from pathlib import Path
+ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 
 here = Path(__file__).resolve().parent
 desktop = here.parent
@@ -71,7 +72,7 @@ def main():
     threading.Thread(target=input_fixture, args=(log, monitor), daemon=True).start()
     with log.open('w') as stream:
         status = subprocess.run(
-            ['timeout', os.getenv('TIMEOUT', '900'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+            ['timeout', os.getenv('TIMEOUT', '900'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
              '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={out}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',

@@ -5,7 +5,7 @@
 # monitor). Exits 0 when init reports that every check passed and the IOMMU stopped the edu driver's deliberate
 # DMA to an unmapped address.
 # NETBOOT=1 boots the network-boot loader (kernel and modules built in) from an otherwise empty volume.
-# ACCEL=kvm for a host that can.
+# KVM where there is one; ACCEL chooses otherwise.
 #   SMP=24 MEM=8G ./run-qemu.sh [extra qemu args]
 set -eu
 cd "$(dirname "$0")"
@@ -33,6 +33,8 @@ done
 cp "$vars" target/ovmf-vars.fd
 
 # 12 cores x 2 threads, as on the E5-2697 v2.
+accel=${ACCEL:-}
+[ -n "$accel" ] || { [ -w /dev/kvm ] && accel=kvm || accel=tcg,thread=multi; }
 threads=1
 [ "$SMP" -ge 2 ] && [ $((SMP % 2)) -eq 0 ] && threads=2
 log=target/qemu.log
@@ -61,7 +63,7 @@ set +e
 injector=$!
 set -o pipefail
 python3 stability/watch.py --seconds "$TIMEOUT" --monitor target/monitor.sock --out target/hang.json -- qemu-system-x86_64 \
-    -machine q35,i8042=off -accel "${ACCEL:-tcg,thread=multi}" \
+    -machine q35,i8042=off -accel "$accel" \
     -cpu IvyBridge,+x2apic \
     -smp "$SMP",sockets=1,threads=$threads -m "$MEM" \
     -device intel-iommu,intremap=off \

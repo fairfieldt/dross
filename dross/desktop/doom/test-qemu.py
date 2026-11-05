@@ -7,6 +7,7 @@ workspace=here.parent
 dross=workspace.parent
 sys.path.insert(0,str(dross/'stability'))
 from watch import capture
+ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 out=workspace/'target/doom-qemu'
 profile='release'
 def run(args,**kwargs):subprocess.run([str(a) for a in args],check=True,**kwargs)
@@ -34,7 +35,7 @@ for directory in ['/opt/homebrew/share/qemu','/usr/share/qemu','/usr/share/OVMF'
         if (directory/code).exists():firmware=directory/code;shutil.copy2(directory/variables,out/'vars.fd');break
     if firmware:break
 if not firmware:raise SystemExit('OVMF not found')
-cmd=['qemu-system-x86_64','-machine','q35','-accel','tcg,thread=multi','-cpu','IvyBridge,+x2apic','-smp',os.getenv('SMP','4'),'-m','2G','-device','intel-iommu,intremap=off','-drive',f'if=pflash,format=raw,readonly=on,file={firmware}','-drive',f'if=pflash,format=raw,file={out}/vars.fd','-drive',f'format=raw,file=fat:rw:{esp}','-device','isa-debug-exit,iobase=0xf4,iosize=4','-monitor',f'unix:{out}/monitor.sock,server,nowait','-serial','stdio','-display','none','-no-reboot','-net','none']
+cmd=['qemu-system-x86_64','-machine','q35','-accel',ACCEL,'-cpu','IvyBridge,+x2apic','-smp',os.getenv('SMP','4'),'-m','2G','-device','intel-iommu,intremap=off','-drive',f'if=pflash,format=raw,readonly=on,file={firmware}','-drive',f'if=pflash,format=raw,file={out}/vars.fd','-drive',f'format=raw,file=fat:rw:{esp}','-device','isa-debug-exit,iobase=0xf4,iosize=4','-monitor',f'unix:{out}/monitor.sock,server,nowait','-serial','stdio','-display','none','-no-reboot','-net','none']
 monitor=out/'monitor.sock'
 if monitor.exists():monitor.unlink()
 with (out/'qemu.log').open('w') as log:

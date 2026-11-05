@@ -13,7 +13,7 @@ linux/python/summarize.py target/python/regr.py.log      # results, and the comm
 
 `run-test.sh` needs the staged Unix userland (`unix/stage-hw.py`) and the network programs (`unix/build.sh`).
 
-QEMU emulates x86 by default. To build here and boot on a machine with KVM and no Rust:
+QEMU uses KVM where there is one. To build here and boot on a machine with KVM and no Rust:
 
 ```sh
 ACCEL=kvm REMOTE=voyage.tdf.sh:/storage/work/dross-qemu linux/python/run-test.sh regr.py -v test_pty

@@ -11,6 +11,7 @@ spec = importlib.util.spec_from_file_location('crash_test', here / 'crash-test.p
 ct = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ct)
 import nbddisk
+ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 ap = argparse.ArgumentParser()
 ap.add_argument('out')
 ap.add_argument('sqlite3')
@@ -46,7 +47,7 @@ def boot(lines):
     disk = nbddisk.Disk(str(image), sock)
     vars_ = work / 'vars.fd'
     shutil.copy(firmware[1], vars_)
-    cmd = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi', '-cpu', 'IvyBridge,+x2apic', '-smp', str(args.smp), '-m', '2G',
+    cmd = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL, '-cpu', 'IvyBridge,+x2apic', '-smp', str(args.smp), '-m', '2G',
            '-device', 'intel-iommu,intremap=off', '-device', 'qemu-xhci,id=xhci',
            '-drive', f'if=pflash,format=raw,readonly=on,file={firmware[0]}', '-drive', f'if=pflash,format=raw,file={vars_}',
            '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',

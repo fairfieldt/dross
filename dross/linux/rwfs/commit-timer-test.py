@@ -10,6 +10,7 @@ spec = importlib.util.spec_from_file_location('crash_test', here / 'crash-test.p
 ct = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ct)
 import nbddisk
+ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 target = dross / 'target'
@@ -83,7 +84,7 @@ def boot_until(mark):
     sock = str(work / 'nbd.sock')
     disk = nbddisk.Disk(str(image), sock)
     shutil.copy(fw[1], work / 'vars.fd')
-    cmd = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi', '-cpu', 'IvyBridge,+x2apic', '-smp', '2', '-m', '1G', '-device', 'intel-iommu,intremap=off', '-device', 'qemu-xhci,id=xhci',
+    cmd = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL, '-cpu', 'IvyBridge,+x2apic', '-smp', '2', '-m', '1G', '-device', 'intel-iommu,intremap=off', '-device', 'qemu-xhci,id=xhci',
            '-drive', f'if=pflash,format=raw,readonly=on,file={fw[0]}', '-drive', f'if=pflash,format=raw,file={work / "vars.fd"}', '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
            '-blockdev', f'driver=nbd,node-name=stick,server.type=unix,server.path={sock},export=disk', '-device', 'usb-storage,bus=xhci.0,drive=stick', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none', '-monitor', 'none']
     qemu = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, errors='replace')

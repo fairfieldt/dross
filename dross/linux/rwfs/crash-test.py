@@ -11,6 +11,7 @@ here = Path(__file__).resolve().parent
 dross = here.parent.parent
 sys.path.insert(0, str(here))
 import nbddisk
+ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
 BAD = ['Fix?', 'Clear?', 'Salvage?', 'count wrong', 'bitmap differences', 'has zero dtime', 'UNEXPECTED INCONSISTENCY', 'Connect to', 'Unattached', 'Relocate']
 MAGIC = 0x31574353
@@ -279,7 +280,7 @@ class Worker:
         disk = nbddisk.Disk(str(self.image), sock, log=log)
         vars_ = self.work / 'vars.fd'
         shutil.copy(self.firmware[1], vars_)
-        cmd = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi', '-cpu', 'IvyBridge,+x2apic', '-smp', str(self.args.smp), '-m', '1G',
+        cmd = ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL, '-cpu', 'IvyBridge,+x2apic', '-smp', str(self.args.smp), '-m', '1G',
                '-device', 'intel-iommu,intremap=off', '-device', 'qemu-xhci,id=xhci',
                '-drive', f'if=pflash,format=raw,readonly=on,file={self.firmware[0]}', '-drive', f'if=pflash,format=raw,file={vars_}',
                '-drive', f'format=raw,file=fat:rw:{self.esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',

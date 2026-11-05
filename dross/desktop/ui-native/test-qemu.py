@@ -2,6 +2,7 @@
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
 import io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
+ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 
 here = Path(__file__).resolve().parent
 desktop = here.parent
@@ -129,7 +130,7 @@ def play():
     code, variables = firmware()
     shutil.copy2(variables, destination / 'vars.fd')
     display = 'cocoa' if sys.platform == 'darwin' else 'gtk'
-    subprocess.run(['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi', '-cpu', 'IvyBridge,+x2apic',
+    subprocess.run(['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL, '-cpu', 'IvyBridge,+x2apic',
                     '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
                     '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
                     '-drive', f'if=pflash,format=raw,file={destination}/vars.fd', '-drive', f'format=raw,file=fat:rw:{esp}',
@@ -193,7 +194,7 @@ def apps():
     threading.Thread(target=driver, args=(log, monitor, 'input ready', keys), daemon=True).start()
     with log.open('w') as stream:
         status = subprocess.run(
-            ['timeout', os.getenv('TIMEOUT', '200'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+            ['timeout', os.getenv('TIMEOUT', '200'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
              '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
@@ -236,7 +237,7 @@ def boot_and_type(destination, disk, keys, ready='input ready'):
     threading.Thread(target=driver, args=(log, monitor, ready, keys), daemon=True).start()
     with log.open('w') as stream:
         status = subprocess.run(
-            ['timeout', os.getenv('TIMEOUT', '180'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+            ['timeout', os.getenv('TIMEOUT', '180'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
              '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
@@ -396,7 +397,7 @@ class NetworkedMachine:
         self.end = time.monotonic() + int(os.getenv('TIMEOUT', '400'))
         with self.log.open('w') as stream:
             self.qemu = subprocess.Popen(
-                ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+                ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
                  '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
                  '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
                  '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
@@ -827,7 +828,7 @@ def main():
     threading.Thread(target=driver, args=(log, monitor, mark, keys), daemon=True).start()
     with log.open('w') as stream:
         status = subprocess.run(
-            ['timeout', os.getenv('TIMEOUT', '400'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+            ['timeout', os.getenv('TIMEOUT', '400'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
              '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={out}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',

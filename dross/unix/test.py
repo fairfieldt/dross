@@ -5,6 +5,7 @@ import os, sys, subprocess, time, tempfile, socket, shutil, pty, fcntl, termios,
 here=Path(__file__).resolve().parent; out=here/'target'; os.chdir(here)
 sys.path.insert(0, str(here.parent/'stability'))
 from watch import capture
+ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 port=int(os.environ.get('SSH_PORT','2222'))
 # Keep the forwarded listener on the host's private network interface.
 if shutil.which('tailscale'):
@@ -20,7 +21,7 @@ for root in ['/opt/homebrew/share/qemu','/usr/local/share/qemu','/usr/share/qemu
  if firmware:break
 if not firmware:raise SystemExit('No OVMF firmware found')
 shutil.copy2(firmware[1],out/'vars.fd')
-args=['qemu-system-x86_64','-machine','q35,i8042=off','-accel','tcg,thread=multi','-cpu','IvyBridge,+x2apic','-smp',os.environ.get('SMP','4'),'-m','2G','-device','intel-iommu,intremap=off',
+args=['qemu-system-x86_64','-machine','q35,i8042=off','-accel',ACCEL,'-cpu','IvyBridge,+x2apic','-smp',os.environ.get('SMP','4'),'-m','2G','-device','intel-iommu,intremap=off',
  '-drive',f'if=pflash,format=raw,readonly=on,file={firmware[0]}','-drive',f'if=pflash,format=raw,file={out}/vars.fd','-drive',f'format=raw,file=fat:rw:{out}/esp',
  '-device','isa-debug-exit,iobase=0xf4,iosize=4','-serial',f'file:{out}/qemu.log','-display','none','-no-reboot','-netdev',f'user,id=net0,hostfwd=tcp:{host_address}:{port}-:22','-device','e1000,netdev=net0']
 known=out/'known_hosts';known.write_text(f'[{host_address}]:{port} '+(out/'test-hostkey.pub').read_text())

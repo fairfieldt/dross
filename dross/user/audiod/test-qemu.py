@@ -16,6 +16,8 @@ run(['cargo','build','-p','audiod','--features','native','--bins','--release','-
 # Package the exact self-contained EFI artifact that can later be selected for
 # a coordinated physical acceptance boot. The tested kernel stays unchanged.
 import tarfile
+import os
+ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 (out/'init.conf').write_text('# Dedicated native audio acceptance boot.\n')
 with tarfile.open(out/'rootfs.tar','w',format=tarfile.USTAR_FORMAT):pass
 native=out/'cargo/x86_64-unknown-none/release'
@@ -34,7 +36,7 @@ for directory in ['/opt/homebrew/share/qemu','/usr/share/qemu','/usr/share/OVMF'
         if (directory/code).exists():firmware=directory/code;shutil.copy2(directory/variables,out/'vars.fd');break
     if firmware:break
 if not firmware:raise SystemExit('OVMF not found')
-cmd=['qemu-system-x86_64','-machine','q35','-accel','tcg,thread=multi','-cpu','IvyBridge,+x2apic','-smp',str(args.smp),'-m','2G','-device','intel-iommu,intremap=off','-drive',f'if=pflash,format=raw,readonly=on,file={firmware}','-drive',f'if=pflash,format=raw,file={out}/vars.fd','-drive',f'format=raw,file=fat:rw:{esp}','-device','isa-debug-exit,iobase=0xf4,iosize=4','-serial','stdio','-display','none','-no-reboot','-net','none','-audiodev',f'wav,id=audio,path={out}/capture.wav,out.frequency=48000,out.channels=2,out.format=s16','-device','intel-hda,id=hda','-device','hda-output,bus=hda.0,audiodev=audio']
+cmd=['qemu-system-x86_64','-machine','q35','-accel',ACCEL,'-cpu','IvyBridge,+x2apic','-smp',str(args.smp),'-m','2G','-device','intel-iommu,intremap=off','-drive',f'if=pflash,format=raw,readonly=on,file={firmware}','-drive',f'if=pflash,format=raw,file={out}/vars.fd','-drive',f'format=raw,file=fat:rw:{esp}','-device','isa-debug-exit,iobase=0xf4,iosize=4','-serial','stdio','-display','none','-no-reboot','-net','none','-audiodev',f'wav,id=audio,path={out}/capture.wav,out.frequency=48000,out.channels=2,out.format=s16','-device','intel-hda,id=hda','-device','hda-output,bus=hda.0,audiodev=audio']
 (out/'command.json').write_text(json.dumps(cmd,indent=2)+'\n')
 with (out/'qemu.log').open('w') as log:
     process=subprocess.Popen(cmd,stdout=log,stderr=subprocess.STDOUT)
