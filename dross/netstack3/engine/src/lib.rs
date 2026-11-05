@@ -31,8 +31,8 @@ use oscar_netstack3_native::time::Instant;
 use oscar_netstack3_native::{Bindings, DeviceState, Identifier, TxAllocator};
 use packet::Buf;
 
-pub const MAX_SOCKETS: usize = 32;
-pub const MAX_BACKLOG: usize = 4;
+pub const MAX_SOCKETS: usize = 1024;
+pub const MAX_BACKLOG: usize = 128;
 pub const BUFFER_BYTES: usize = 32 * 1024;
 const ABANDON_NS: u64 = 5_000_000_000;
 const TIMER_BATCH: usize = 64;
@@ -319,9 +319,11 @@ impl Engine {
         self.core.api(&mut self.bindings)
     }
     fn index(&self, id: SocketId) -> Result<usize, Error> {
+        // In order of id: new ones go last and `remove` keeps the order.
         self.sockets
-            .iter()
-            .position(|s| s.id == id && s.closing.is_none())
+            .binary_search_by_key(&id.0, |s| s.id.0)
+            .ok()
+            .filter(|&i| self.sockets[i].closing.is_none())
             .ok_or(Error::BadSocket)
     }
     fn accounted(&self) -> usize {
@@ -834,7 +836,7 @@ impl Engine {
         }
     }
     fn remove(&mut self, i: usize) {
-        let socket = self.sockets.swap_remove(i);
+        let socket = self.sockets.remove(i);
         match socket.core {
             CoreSocket::V4(c) => self.api().tcp::<Ipv4>().close(c),
             CoreSocket::V6(c) => self.api().tcp::<Ipv6>().close(c),
@@ -1026,7 +1028,9 @@ impl Engine {
             if let Some(deadline) = self.sockets[i].closing {
                 let core = self.sockets[i].core.clone();
                 let state = tcp!(self, &core, get_tcp_info()).state;
-                if state == TcpSocketState::Close || deadline <= self.now {
+                // By TIME_WAIT everything sent has been acknowledged. Waiting there holds a slot for nothing: the peer has
+                // finished too, and all a retransmitted FIN can get is a reset.
+                if matches!(state, TcpSocketState::Close | TcpSocketState::TimeWait) || deadline <= self.now {
                     if state != TcpSocketState::Close {
                         self.force(i)
                     }

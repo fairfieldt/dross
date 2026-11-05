@@ -1,3 +1,4 @@
+use alloc::collections::VecDeque;
 use crate::{ethernet::Ethernet, seed::Seed};
 use alloc::vec::Vec;
 use dross_rt::{
@@ -8,7 +9,7 @@ use dross_rt::{
 };
 use oscar_netstack3_engine::{Engine, Error as NetError, IpEndpoint, SocketId};
 
-pub const MAX_CONNECTIONS: usize = 32;
+pub const MAX_CONNECTIONS: usize = 1024;
 pub const CHANNEL_RIGHTS: u32 = dross_abi::rights::READ
     | dross_abi::rights::WRITE
     | dross_abi::rights::WAIT
@@ -52,6 +53,9 @@ pub struct Connection {
     pub retire_after_reply: bool,
     pub last_id: u64,
     pub wait: Option<crate::wait::Registration>,
+    /// Its channel may hold a request. Set by its event and cleared when it holds none: an armed registration
+    /// fires at once if there is one already, so asking only then misses nothing and costs no system call per wake.
+    pub readable: bool,
 }
 impl Connection {
     pub fn new(
@@ -76,6 +80,7 @@ impl Connection {
             retire_after_reply: false,
             last_id: 0,
             wait: Some(wait),
+            readable: true,
         }
     }
     pub fn refresh(&mut self, engine: &mut Engine) {
@@ -195,7 +200,7 @@ pub struct Provider {
 }
 pub struct Daemon {
     pub engine: Engine,
-    pub connections: Vec<Connection>,
+    pub connections: VecDeque<Connection>,
     pub factories: Vec<Factory>,
     pub providers: Vec<Provider>,
     pub resolver: Option<oscar_resolver::Resolver>,
@@ -214,7 +219,7 @@ impl Daemon {
         if connection.wait.is_none() {
             return Err(Error::InvalidArgs);
         }
-        self.connections.push(connection);
+        self.connections.push_back(connection);
         Ok(())
     }
     pub fn observer_id(&mut self) -> Result<u64, Error> {
@@ -309,9 +314,10 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         })
         .map_err(|_| Error::InvalidArgs)?;
     engine.set_link(nic.info.link.up);
-    let queue = EventQueue::create(128)?;
+    // Every connection subscribes, and factories, providers and queries besides.
+    let queue = EventQueue::create(MAX_CONNECTIONS + 128)?;
     ipv6_startup(&mut engine, &mut nic, &queue)?;
-    let mut connections = Vec::new();
+    let mut connections = VecDeque::new();
     connections
         .try_reserve_exact(MAX_CONNECTIONS)
         .map_err(|_| Error::NoMemory)?;
@@ -491,24 +497,27 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         crate::query::process(&mut daemon)?;
         let count = daemon.connections.len();
         for _ in 0..count {
-            let mut c = daemon.connections.remove(0);
+            let mut c = daemon.connections.pop_front().unwrap();
             daemon.processing = true;
+            if c.wait.as_ref().is_some_and(|wait| Some(wait.id()) == delivered) {
+                c.readable = true;
+            }
             c.expire_connect(&mut daemon.engine, sys::clock());
             c.refresh(&mut daemon.engine);
             crate::native::notify(&mut c);
-            if !c.dead && c.flush_reply() {
+            if !c.dead && c.flush_reply() && c.readable {
                 match owned::receive(c.endpoint.as_handle(), Deadline::IMMEDIATE) {
                     Ok(m) => match c.role {
                         Role::Legacy(_) => crate::legacy::handle(&mut daemon, &mut c, m),
                         _ => crate::native::handle(&mut daemon, &mut c, m),
                     },
-                    Err(Error::ShouldWait | Error::TimedOut) => {}
+                    Err(Error::ShouldWait | Error::TimedOut) => c.readable = false,
                     Err(_) => c.dead = true,
                 }
             }
             daemon.processing = false;
             if !c.dead {
-                daemon.connections.push(c);
+                daemon.connections.push_back(c);
             } else {
                 if c.engine_alive {
                     let _ = daemon.engine.close(c.socket);

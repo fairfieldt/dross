@@ -9,6 +9,7 @@ linux/python/run-test.sh probe.py                # what CPython's platform featu
 linux/python/run-test.sh regr.py -v test_pty     # CPython's regrtest, on these modules
 linux/python/run-test.sh one.py test.test_pty.PtyTest    # unittest by dotted name, with tracebacks
 linux/python/summarize.py target/python/regr.py.log      # results, and the commonest errors
+linux/python/run-test.sh netload.py 14 256 500   # netd with this many connected pairs
 ```
 
 `run-test.sh` needs the staged Unix userland (`unix/stage-hw.py`) and the network programs (`unix/build.sh`).
@@ -34,10 +35,12 @@ ACCEL=kvm REMOTE=voyage.tdf.sh:/storage/work/dross-qemu linux/python/run-test.sh
 | `test_shutil` | 8 errors | `copy_file_range`, `mkfifo` |
 | `test_os` | 29 errors, 2 failures | timerfd, `sendfile`, `mkfifo`, non-UTF-8 file names, priorities, `sched_setaffinity` |
 
-`test_socket` isn't among them. A full run reaches 172 ok and 117 not, then hangs in `SendfileUsingSendTest`, whose
-client didn't set up. Twelve of its classes run alone gave 107 ok, 16 skipped and 18 not, of which 12 were `ENOBUFS`
-from `socket()`: netd has 32 sockets, which closing connections count against. The rest of those 18 include
-`/etc/services`, which the root doesn't have, `sethostname` and `SO_REUSEPORT`.
+`test_socket` runs separately, 749 tests in 1 min 51 s: 401 ok, 322 skipped, 17 errors, 13 failures. What's left is
+`sendfile`, netlink, `/etc/services` (the root has none), `sethostname`, `SO_REUSEPORT`, `TCP_QUICKACK`, abstract socket
+names and `MSG_TRUNC` on `recvmsg`.
+
+`netload.py PAIRS...` measures netd with many sockets: opening them, using one with the rest idle, moving data, a burst
+before any accept, and short connections.
 
 Python falls back without epoll (`selectors.DefaultSelector` is `PollSelector`) and without `sendfile`,
 `copy_file_range` or `splice`.

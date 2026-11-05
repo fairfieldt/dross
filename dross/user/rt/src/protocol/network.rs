@@ -55,7 +55,7 @@ pub mod signals {
     pub const QUERY: u32 = COMPLETE | PEER_CLOSED | ERROR;
 }
 pub const MAX_INLINE: usize = MAX_NETWORK_BYTES;
-pub const MAX_BACKLOG: u32 = 4;
+pub const MAX_BACKLOG: u32 = 128;
 pub const TRANSPORT_RIGHTS: u32 = dross_abi::rights::READ
     | dross_abi::rights::WRITE
     | dross_abi::rights::WAIT

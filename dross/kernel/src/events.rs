@@ -4,7 +4,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use dross_abi::{event::Event, Error, EVENT_LIMIT};
+use dross_abi::{event::Event, Error, EVENT_LIMIT, EVENT_QUEUE_LIMIT};
 use spin::Mutex;
 use crate::sched::WaitCell;
 
@@ -144,7 +144,7 @@ pub struct EventQueue {
 }
 impl EventQueue {
     pub fn new(capacity: usize) -> Result<Self, Error> {
-        if capacity == 0 || capacity > EVENT_LIMIT { return Err(Error::InvalidArgs); }
+        if capacity == 0 || capacity > EVENT_QUEUE_LIMIT { return Err(Error::InvalidArgs); }
         let charge = crate::account::current().reserve(512 + capacity as u64 * 256)?;
         let mut slots = Vec::new();
         slots.try_reserve_exact(capacity).map_err(|_| Error::NoMemory)?;

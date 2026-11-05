@@ -188,7 +188,9 @@ pub mod dma {
     pub const WRITE: u64 = 1 << 1;
 }
 
-/// Bounded registrations per queue, active observers per object, and registrations per source handle.
+/// Registrations per queue, charged to whoever creates it. A service has one for each of its clients.
+pub const EVENT_QUEUE_LIMIT: usize = 4096;
+/// Bounded active observers per object, and registrations per source handle.
 pub const EVENT_LIMIT: usize = 256;
 pub mod event {
     pub const READABLE: u64 = 1 << 0;

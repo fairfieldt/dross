@@ -67,7 +67,7 @@ use zerocopy::SplitByteSlice;
 
 pub const MAX_FRAMES: usize = 64;
 pub const MAX_FRAME_BYTES: usize = 2048;
-pub const MAX_TIMERS: usize = 256;
+pub const MAX_TIMERS: usize = 8192;
 const MAX_DEFERRED: usize = 64;
 
 struct TimerEntry {

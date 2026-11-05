@@ -1,5 +1,5 @@
 use super::*;
-use dross_abi::{event as e, EVENT_LIMIT};
+use dross_abi::{event as e, EVENT_LIMIT, EVENT_QUEUE_LIMIT};
 fn take(q: Handle, id: u64, key: u64, bit: u64) {
     let event = sys::event_queue_wait(q, sys::after_ms(5000)).unwrap();
     assert_eq!(event.subscription, id); assert_eq!(event.key, key); assert_ne!(event.observed & bit, 0);
@@ -74,7 +74,7 @@ pub fn run(t: &mut Tally, boot: &Bootstrap) {
 
     let limited = sys::event_queue_create(1).unwrap();
     assert_eq!(sys::event_queue_create(0), Err(Error::InvalidArgs));
-    assert_eq!(sys::event_queue_create(EVENT_LIMIT + 1), Err(Error::InvalidArgs));
+    assert_eq!(sys::event_queue_create(EVENT_QUEUE_LIMIT + 1), Err(Error::InvalidArgs));
     let id = sys::object_subscribe(limited, n, e::PENDING, 14).unwrap();
     assert_eq!(sys::object_subscribe(limited, n, e::PENDING, 15), Err(Error::NoResources));
     take(limited, id, 14, e::PENDING);

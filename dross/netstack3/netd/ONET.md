@@ -39,7 +39,7 @@ is kept in the kernel, which sends to that peer and drops what others send.
 All request integers are little endian unless stated otherwise. Replies are at
 least eight bytes. Only accept transfers a handle. Receive and send chunks are at
 most 60 KiB; TCP buffers are 32 KiB in each direction. The service limits live
-socket channels to 32 and listening backlogs to four. It reserves bound ports
+socket channels to 1024 and listening backlogs to 128. It reserves bound ports
 exclusively; it does not implement SO_REUSEADDR sharing. The kernel checks Unix
 credentials before binding privileged ports. Bind accepts loopback, the configured
 local address or INADDR_ANY; port zero allocates a free ephemeral port.

@@ -17,6 +17,9 @@ impl Drop for Registration {
     }
 }
 impl Registration {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
     pub fn new(
         queue: Handle,
         source: BorrowedHandle<'_, Untyped>,

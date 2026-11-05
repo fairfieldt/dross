@@ -171,7 +171,7 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                     return Err(NetError::WrongState);
                 }
                 let backlog = u32::from_le_bytes(arg.try_into().unwrap()) as usize;
-                d.engine.listen(c.socket, backlog.clamp(1, 4))?;
+                d.engine.listen(c.socket, backlog)?;
                 c.role = Role::Legacy(Phase::Listen);
             }
             3 => {

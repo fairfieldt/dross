@@ -90,14 +90,14 @@ NoRoute, while local streams and listeners remain available.
 
 ## Bounds and remaining account limits
 
-- At most 32 admitted socket states, counting listener backlog reservations and
+- At most 1024 admitted socket states, counting listener backlog reservations and
   closing objects, across both families and TCP/UDP. Backlogs are clamped to
-  1–4. Both TCP directions use fixed 32 KiB rings. UDP receive queues retain
+  1–128. Both TCP directions use fixed 32 KiB rings. UDP receive queues retain
   at most 16 packets and 32 KiB payload each, including a packet slot for empty
   datagrams; overflow drops the new packet. The combined admitted payload
-  allowance is at most 2 MiB (all TCP). Small queue metadata allocations and
+  allowance is at most 64 MiB (all TCP). Small queue metadata allocations and
   core internals remain additional.
-- Up to 32 additional 127/8 aliases, with fixed interface and route configuration.
+- Up to 1024 additional 127/8 aliases, with fixed interface and route configuration.
 - At most 64 outbound Ethernet frames, each at most 2,048 bytes. The service adds
   its own bounded channel queues and retains backpressured frames/replies.
 - At most 256 scheduled bindings timers and 64 tracked deferred removals.

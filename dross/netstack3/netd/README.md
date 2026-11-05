@@ -49,15 +49,17 @@ most one service-owned pending event; older events may remain in the kernel's
 bounded channel queue. Observer channel type and WAIT authority are validated before ACK; invalid
 reverse messages or later read/write failures retire only that watch.
 
-There are 32 engine socket slots, including listener backlog reservations and
-closing sockets; backlog is 1–4, and each TCP ring holds 32 KiB. The daemon keeps
-at most 32 socket channels, four network factories, one resolver factory and
-32 queued Ethernet frames. Up to eight query channels retain pending or terminal
-DNS jobs; their UDP/TCP transport sockets share the same 32 engine slots. Reply
+There are 1024 engine socket slots, including listener backlog reservations and
+closing sockets; backlog is 1–128, and each TCP ring holds 32 KiB, so an open TCP
+socket takes 64 KiB when it is created. The daemon keeps at most 1024 socket
+channels, four network factories, one resolver factory and 32 queued Ethernet
+frames. Up to eight query channels retain pending or terminal DNS jobs; their
+UDP/TCP transport sockets share the same engine slots. Reply
 storage and fresh endpoint registrations are prepared before destructive
 reads or accepts. Capacity exhaustion reports native NoResources and Unix
 ENOBUFS. Closing an established stream permits up to five seconds of FIN cleanup,
-then forces removal. A pending connection is aborted immediately. Link loss stops affected Ethernet connections
+then forces removal; one that reaches TIME_WAIT leaves at once, as all it has sent is
+acknowledged. A pending connection is aborted immediately. Link loss stops affected Ethernet connections
 while preserving loopback traffic. Important driver events and unexpected
 attachments are handled explicitly.
 

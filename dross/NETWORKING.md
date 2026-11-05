@@ -181,7 +181,7 @@ acceptance and makes no delivery promise. A zero-byte successful send transmits
 an empty packet. Payloads larger than the supported path MTU return
 MessageTooLarge. IP fragmentation and jumbo frames are not enabled. The receive
 queue holds at most 16 packets and 32 KiB; excess incoming packets are dropped.
-UDP, TCP, listener reservations and closing connections share the 32-socket
+UDP, TCP, listener reservations and closing connections share the 1024-socket
 admission budget.
 
 Datagrams use the same one-shot observers and absolute deadlines as TCP.
