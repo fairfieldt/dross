@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Ships a new version of a program to a running dross machine over SSH, with no new image. See README.md."""
-import argparse, hashlib, os, re, shlex, subprocess, sys
+import argparse, hashlib, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 desktop = Path(__file__).resolve().parents[1]
@@ -55,17 +55,21 @@ def main():
     build, directory, environment = PROGRAMS[args.program]
     subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
                    env={**os.environ, **environment}, check=True)
-    program = directory / args.program
-    digest = hashlib.sha256(program.read_bytes()).hexdigest()
-    with program.open('rb') as stream:
-        remote(args.host, f'mkdir -p {folder} && cat > {new}', stdin=stream)
+    # Stripped as the image's are: the launcher reads all of it at each start.
+    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+    objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
+    with tempfile.NamedTemporaryFile() as stripped:
+        subprocess.run([objcopy, '--strip-all', directory / args.program, stripped.name], check=True)
+        bytes = Path(stripped.name).read_bytes()
+    digest = hashlib.sha256(bytes).hexdigest()
+    remote(args.host, f'mkdir -p {folder} && cat > {new}', input=bytes)
     arrived = remote(args.host, f'sha256sum {new}', capture_output=True, text=True).stdout.split()[0]
     if arrived != digest:
         remote(args.host, f'rm -f {new}')
         sys.exit(f'the copy on {args.host} differs: {arrived}, not {digest}')
     # The rename replaces it whole, once what it names is on the disk.
     remote(args.host, f'sync && {{ ! test -e {path} || ln -f {path} {previous}; }} && mv {new} {path} && sync')
-    print(f'{args.program} shipped, {program.stat().st_size} bytes. Close it and open it again to use it.')
+    print(f'{args.program} shipped, {len(bytes)} bytes. Close it and open it again to use it.')
 
 
 if __name__ == '__main__':
