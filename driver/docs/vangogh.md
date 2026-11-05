@@ -409,10 +409,13 @@ counters. They require the caller to exclude all requests and retirement,
 and to acknowledge firmware scanout restore first. Suspend drains every
 ring under one 500 ms deadline, stops SDMA then GFX, notifies SMU before
 stopping RLC, unloads ASD/TMR and stops the PSP ring, disables interrupt sources,
-stops IH and its worker, and disables GMC contexts. The PSP stop keeps its
+stops IH, and disables GMC contexts. The persistent IRQ worker acknowledges
+park before the first IP stop and retains its thread/context through resume;
+the [IRQ park contract and acceptance](vangogh-irq-park.md) describe this
+CPU exclusion boundary. The PSP stop keeps its
 backing; `ring_destroy` would free an allocation needed on resume.
 
-Resume restores NBIO remapping, GMC/GART, IH and its worker, PSP/TMR and IP
+Resume restores NBIO remapping, GMC/GART, IH, PSP/TMR and IP
 firmware, interrupt sources, SMU table/AUTO limits, GFX and SDMA. `in_suspend`
 selects the upstream backed-up MQD path. Drained queue pointers/shadows
 restart at zero while completed fences and their sequences remain intact.
