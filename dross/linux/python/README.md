@@ -46,4 +46,8 @@ socket options, datagram truncation and Unix socket names. `pidfd_open` is missi
 `netload.py PAIRS...` measures netd with many sockets: opening them, using one with the rest idle, moving data, a poll
 and an epoll server, a burst before any accept, and short connections.
 
+On a Mac Pro 6,1 (`indite`) with the desktop up, an epoll server with 300 connections over Ethernet has a median round trip
+of 1.6 ms and receives 16 MB/s, from one run. With a poll server and before published readiness, those were 111 ms and
+0.3 MB/s. `results/stability/indite-event-20261105/`
+
 Python falls back without `sendfile`, `copy_file_range` or `splice`. `selectors.DefaultSelector` is `EpollSelector`.
