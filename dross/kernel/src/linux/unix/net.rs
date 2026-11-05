@@ -354,7 +354,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         46 => {
             let hdr = read_user(p, a[1], 56)?;
             let u = |at| u64::from_le_bytes(hdr[at..at + 8].try_into().unwrap());
-            let data = gather(p, &read_iov(p, u(16), u(24))?)?;
+            let data = gather_at_most(p, &read_iov(p, u(16), u(24))?, 60 * 1024)?;
             if socket.datagram && u(0) != 0 {
                 let destination = address(p, u(0), u(8) & 0xffff_ffff)?;
                 return socket.send_to(&destination, &data, nb || a[2] & 0x40 != 0).map(|n| n as u64);

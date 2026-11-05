@@ -368,6 +368,15 @@ impl File {
         }
     }
 
+    /// The most one write can take, where that's known to be less than any size it could be asked for.
+    pub fn most_written(&self) -> u64 {
+        match &self.kind {
+            #[cfg(feature = "unix")]
+            Kind::Net(_) => 60 * 1024,
+            _ => u64::MAX,
+        }
+    }
+
     pub fn unpoll(&self, me: &Arc<dyn sched::Waiter>) {
         match &self.kind {
             #[cfg(feature = "unix")]
@@ -925,7 +934,7 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         // write, pwrite64
         1 | 18 => {
             let f = files.get(fd)?;
-            let d = read_user(p, a[1], a[2].min(16 << 20))?;
+            let d = read_user(p, a[1], a[2].min(16 << 20).min(f.most_written()))?;
             f.write(&d, (n == 18).then_some(a[3])).map(|n| n as u64)
         }
         19 => {
@@ -938,7 +947,7 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         20 => {
             let f = files.get(fd)?;
             let iov = read_iov(p, a[1], a[2])?;
-            let d = gather(p, &iov)?;
+            let d = gather_at_most(p, &iov, f.most_written())?;
             f.write(&d, None).map(|n| n as u64)
         }
         // preadv, pwritev, and their forms with flags, of which an offset of -1 means the file's position.
