@@ -40,8 +40,8 @@ a display owner, enter platform sleep, or establish application idleness.
 The combined artifact uses the restored C/shim baseline from `3a523bb`. It
 does not include the failed GFXOFF initialization/disallow candidate from boot
 66. The baseline's observed 200 MHz GFX clock after a hot engine cycle remains
-unresolved. This protocol change does not establish platform S3, DCN/DMUB/eDP
-recovery or post-suspend clock behavior.
+unresolved. This protocol change does not establish platform S3 or DCN/DMUB/eDP
+recovery.
 
 The host tests compile the actual `power_gate.rs` module independently of
 device code. They verify that cleanup blocks until explicit release, abandoned
@@ -54,3 +54,17 @@ record private commands 3/4 completing while the same live Vulkan device
 retained its BOs and VM, with exact pixels before and afterward. Boot79 repeats
 that proof around GPU + both USB pauses and checked ACPI Prepare/Arm/Abort.
 Neither run enters platform S3.
+
+## Clocks after a transition
+
+The roughly 27% loss after commands 3 and 4 comes from cycling the engines without
+power loss. It is not a gpud ordering defect, and no further driver change is planned.
+Stock SteamOS 3.9.5 shows the same state after `pm_test=devices`: 6,165–6,359 frames
+against 8,434–8,477 cold, 1,600 MHz reported, 1,034–1,057 MHz measured from shader cycles,
+700 mV, with no recovery in 10 minutes. One such cycle fell to 200 MHz until a real S3.
+
+Real S3 returns to cold performance. In `results/deck-20261105-power/main-b/` the same
+gpud gave 9,132 exact frames in 15 s cold, then 9,182, 9,237 and 9,125 at about 1.4, 6 and
+11 minutes after wake. In the same conditions, an earlier build reported about 1,580 MHz,
+895 mV and 14 W under load after wake (1,588 MHz, 900 mV, 14 W cold) and 200 MHz at idle.
+A live Vulkan client kept exact pixels across the sleep. Judge performance after real S3.

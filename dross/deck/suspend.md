@@ -145,6 +145,9 @@ general session suspend API. A user-facing API additionally needs a scheduler
 freezer, complete device/client participation, bounded rollback, and handling
 of time elapsed asleep. The GPU's accepted retained engine cycle does not
 restore DCN/DMUB/eDP after platform S3 by itself.
+Real S3 now enters and wakes natively; see "Native S3" in [PM.md](../kernel/PM.md).
+Stock SteamOS leaves the panel dark too if amdgpu is not loaded, so firmware does not
+restore it.
 
 Final sleep entry is privileged: the user service cannot execute the required
 WBINVD or control CPU interrupt state. uACPI's architecture hook is explicitly
@@ -164,6 +167,8 @@ syscall is exposed yet.
 Both the Intel four-CPU and AMD eight-CPU QEMU checks pass actual firmware S3:
 QMP reports the suspended machine, `system_wakeup` follows the shared FACS
 real-mode vector, and the checkpoint verifies FS/GS, x87, MXCSR and YMM state.
+QEMU does not model AMD's fixed-MTRR RdMem and WrMem bits, so these checks did not
+find the AP startup defect described in PM.md.
 The default audit separately checks mock restoration and cold AP startup.
 Evidence is `results/deck-20261104/cpu-pm-foundation/`. These are CPU/firmware
 checks before DMA and userspace, not Deck device-resume tests.

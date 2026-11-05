@@ -720,8 +720,10 @@ unsafe extern "C" fn enter(arg: u64) -> u64 {
         return 0;
     }
     unsafe {
+        mark(0x40);
         asm!("wbinvd", options(nostack));
         Port::<u16>::new(args.control[0]).write(args.request.pm1a_sleep_value as u16);
+        mark(0x41);
         if args.control[1] != 0 {
             Port::<u16>::new(args.control[1]).write(args.request.pm1b_sleep_value as u16);
         }
@@ -757,7 +759,13 @@ struct Final {
     #[cfg(feature="pm-no-sleep-write")]
     no_write_completed:AtomicBool,
 }
+#[inline(always)]
+fn mark(_code: u8) {
+    #[cfg(feature = "pm-probe")]
+    pm::probe_mark(_code);
+}
 fn fail_stop(stage: &str, error: Error) -> ! {
+    mark(0x7d);
     crate::log::emergency(format_args!(
         "pm: {stage} failed {error:?}; retaining parked CPUs, device gates and DMA backing"
     ));
@@ -799,6 +807,7 @@ fn system_suspend_with(
     }
     #[cfg(feature="pm-no-sleep-write")]
     let fch_before=super::fch::diagnostic_snapshot();
+    mark(0x10);
     pm::park_aps(time::now_ns() + 2_000_000_000)?;
     if let Err(error) = p.preflight(&request).and_then(|()| p.save_hpet()) {
         if let Err(abort) = pm::abort_park() {
@@ -822,9 +831,11 @@ fn system_suspend_with(
     // From this point, uncertain restoration cannot return to userspace:
     // resuming a driver could free or reuse memory still reachable by DMA.
     CONSUMED_RECOVERY.store(request.earliest_fire_ns, Ordering::Release);
+    mark(0x20);
     if let Err(error) = unsafe { iommu::suspend_for_pm() } {
         fail_stop("retained IOMMU stop", error);
     }
+    mark(0x30);
     let final_args = Final {
         request,
         #[cfg(not(feature="pm-no-sleep-write"))]
@@ -837,11 +848,16 @@ fn system_suspend_with(
         Ok(v) => v,
         Err(error) => fail_stop("BSP checkpoint", error),
     };
+    if resumed {
+        mark(0x6f);
+        super::fch::restart_watchdog_after_wake();
+    }
     // Firmware may have enabled a bus master. Clear it before restoring OS
     // translation, and keep every peripheral disabled for pcid's Restore.
     if let Err(error) = p.resume_bus_masters_off() {
         fail_stop("wake BME exclusion", error);
     }
+    mark(0x71);
     if let Err(error) = p.kernel.restore() {
         fail_stop("AMDVI PCI restore", error);
     }
@@ -856,18 +872,22 @@ fn system_suspend_with(
     }
     // The retained eSPI owner requires its command IRQ masked before a fresh
     // firmware-wake query. No-sleep rollback keeps the stricter Owned state.
+    mark(0x73);
     if let Err(error)=super::fch::resume(resumed) {
         fail_stop("LPC/eSPI wake proof",error);
     }
+    mark(0x74);
     if let Err(error) = p.restore_hpet() {
         fail_stop("HPET restore", error);
     }
     if let Err(error)=p.resume_bus_masters_off() {
         fail_stop("final wake BME exclusion",error);
     }
+    mark(0x76);
     if let Err(error) = unsafe { iommu::resume_for_pm() } {
         fail_stop("retained IOMMU restore", error);
     }
+    mark(0x77);
     if resumed {
         // acpid owns this RTC exclusively and is paused across the syscall.
         // Keep monotonic time excluding S3, but resync wall time from battery
@@ -882,6 +902,7 @@ fn system_suspend_with(
     } else if let Err(error) = pm::abort_park() {
         fail_stop("no-sleep AP release", error);
     }
+    mark(0x78);
     // AP release must complete before the coordinator can restore MSI routes.
     if let Err(error) = pm::wait_for_running(time::now_ns() + 2_000_000_000) {
         fail_stop("AP running acknowledgement", error);
@@ -897,6 +918,7 @@ fn system_suspend_with(
         if !completed {return Err(Error::TimedOut);}
         if resumed {return Err(Error::InvalidArgs);}
     }
+    mark(if resumed { 0x7f } else { 0x43 });
     crate::println!("pm: private return, resumed={resumed}, kernel ready, peripheral BME off");
     Ok(abi::KERNEL_READY | if resumed { abi::RESUMED } else { 0 })
 }

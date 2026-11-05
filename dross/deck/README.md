@@ -35,9 +35,10 @@ checked child/compositor exits, firmware display restoration and another exact
 8 MiB SSH transfer each way. The bounded compositor queue now flushes writable
 clients before declaring overflow; the original scheduling defect also has a
 CPU reproduction. See `desktop/native/{SESSIONCHECK,WINDOWD-QUEUE}.md` and
-`results/deck-20261104/boot121/`. Physical S3 remains unaccepted; boot79 passed
-preparation, RTC arming and checked abort without
-entering S3. Following Linux's GPU IP ordering improved retained-cycle
+`results/deck-20261104/boot121/`. Real S3 enters and wakes natively, and GPU, USB, touch
+and network return with cold GPU performance; the display does not return yet. See
+"Native S3" in [PM.md](../kernel/PM.md). Boot79 passed preparation, RTC arming and checked
+abort without entering S3. Following Linux's GPU IP ordering improved retained-cycle
 rendering from 1,340 to 6,582–6,721 exact frames per 15 seconds in boot83.
 Post-cycle voltage, power and idle clocks still differ from cold startup,
 and rendering remains 26–28% slower; full DPM recovery is not accepted.
@@ -73,13 +74,12 @@ BME off, retaining their leases without issuing media I/O. This supports
 suspend preparation; it does not provide NVMe or SD storage drivers. Boot91
 accepted checked kernel ownership of LPC/eSPI with fresh slave configuration
 and bus mastering disabled on the slave. That boot did not exercise kernel sleep preflight. Native110 later accepted
-its no-final-write lifecycle; physical S3 remains unaccepted. Boot92 accepted a complete
+its no-final-write lifecycle. Boot92 accepted a complete
 driver preparation/abort cycle, including checked dock-keyboard reset and
 touch resume; physical input after that cycle remains unverified.
 Boot98 attempted the guarded entry path but returned no visible entry, wake or
 recovery acknowledgement. Watchdog, charger cycling and a brief Power press
-did not restore observed access; a hard power cycle was requested. Physical
-S3 and its recovery remain unaccepted. The owner hard-cycled it and SteamOS
+did not restore observed access; a hard power cycle was requested. The owner hard-cycled it and SteamOS
 recovery was verified. Boot99 then accepted the corrected FCH RTC date-alarm
 encoding: a fresh alarm fired while awake and its original settings were
 restored before ACPI initialization. This does not establish boot98's cause
@@ -134,8 +134,8 @@ before ACPI sleep preparation; native boot110 retained D0. The reference used
 `amd_iommu=off`, so it does not validate native AMDVI across firmware sleep.
 Trace settings were restored and no records were lost. Source, capture and
 ownership gaps are archived in
-`results/deck-20261104/linux-s3-reference-110-1/`. Native D3 and S3 remain
-unaccepted.
+`results/deck-20261104/linux-s3-reference-110-1/`. Native S3 later worked without
+Linux's endpoint D3 transitions.
 
 A separate stock deep-target `pm_test=devices` reference completed normal
 GPU, GFX, SDMA and PSP suspend/resume callbacks with no trace loss. It stopped
@@ -183,7 +183,7 @@ were repeated and passed. Evidence is `results/deck-20261104/boot124/`.
 
 ## Hardware and recovery
 
-Test unit: Jupiter LCD, BIOS F7A0131, AMD Van Gogh `1002:163f`, eight logical CPUs.
+Test unit: Jupiter LCD, BIOS F7A0133 since 2026-11-05 (F7A0131 before), AMD Van Gogh `1002:163f`, eight logical CPUs.
 The Anker A8380 dock contains an RTL8153 (`0bda:8153`) and VIA USB hubs.
 The recovered SteamOS CPU inventory confirms no x2APIC or TSC-deadline support.
 The kernel now selects MMIO xAPIC and its calibrated one-shot timer on this CPU.
@@ -270,7 +270,9 @@ No filesystem or boot-service calls happen after exit. `python3 deck/test-boot.p
 checks the native timer, FAT trace and persisted stage in QEMU with a real FAT
 image; vvfat is unsuitable for repeated trace replacement.
 
-The image lives at `EFI/DROSS/DROSS.EFI` on the Cruzer. Test entry `BootD030`
+A SteamOS update can flash the BIOS and remove three things this setup needs: the
+`BootD030` entry, the IOMMU setting below and passwordless sudo. Check all three after
+any update. The image lives at `EFI/DROSS/DROSS.EFI` on the Cruzer. Test entry `BootD030`
 was created using `efibootmgr --create-only`; BootOrder remains
 `0000,2001,2002,2003`. Select tests with BootNext, never by replacing the default
 SteamOS entry. Verify the USB serial, image hash and absence of an existing
@@ -313,6 +315,10 @@ Disabled=0 / Enabled=1. The 1,474-byte efivarfs object (four attribute bytes plu
 as `/home/deck/dross-bringup/AmdSetup-before-IOMMU-F7A0131.bin`. Only data byte
 0xCF changed from 0 to 1; attributes and all other bytes were verified unchanged,
 and the variable's immutable flag was restored.
+
+F7A0133 reset this byte to 0. Its CBS setup module is byte-identical to F7A0131's, so
+the same offset applies; the byte was set again, with a backup at
+`/home/deck/dross-bringup/AmdSetup-before-IOMMU-F7A0133.bin`.
 
 SteamOS subsequently booted successfully with the new `00:00.2` Van Gogh IOMMU
 and a 420-byte IVRS table. Its Linux command line still says `amd_iommu=off`.

@@ -203,6 +203,20 @@ pub fn diagnostic_snapshot()->Option<DiagnosticSnapshot> {
     })
 }
 
+/// Firmware leaves the recovery watchdog stopped after S3. Run it again before
+/// restoring anything else, so a hang during restoration still resets the machine.
+pub fn restart_watchdog_after_wake() {
+    let Some(guard) = OWNER.try_lock() else { return };
+    let Some(owner) = guard.as_ref() else { return };
+    let (control, count) = ((owner.io.pm + 0x800) as *mut u32, (owner.io.pm + 0x804) as *mut u32);
+    unsafe {
+        let before = control.read_volatile();
+        count.write_volatile(120);
+        control.write_volatile((before | 1) & !(1 << 3));
+        control.write_volatile(control.read_volatile() | 0x80);
+    }
+}
+
 pub fn owned_bdf() -> Option<u16> {
     OWNED.load(Ordering::Acquire).then_some(policy::LPC_BDF)
 }

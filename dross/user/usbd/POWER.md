@@ -141,3 +141,16 @@ and ordering cases. Working code/fixtures match the frozen source archive;
 only these evidence docs changed afterward. Physical key/mouse reports after
 the leaf reset and touchscreen contact after this cycle remain unverified.
 No actual S3 entry occurred in this abort test.
+
+## Real S3
+
+Real S3 loses the controller's saved state. Save succeeds, but Restore reports a
+Save/Restore Error (`USBSTS 0x411`, seen on both controllers). As in Linux `xhci_resume`,
+usbd then resets the controller, builds new rings and enumerates every port with the
+startup path. The DMA domain, MSI and the `seat` and `ethernet` channels stay the same;
+old ring memory stays allocated. Clients keep their channels, but devices are new, so
+in-flight transfers and USB link state do not survive. A no-power-loss cycle still takes
+the retained path above.
+
+The dock adapter returned with an exact 1 MiB round trip after wake in
+`results/deck-20261105-power/main-b/`. Physical input after wake has no operator check yet.

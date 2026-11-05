@@ -208,9 +208,18 @@ impl Power {
         self.stage="controller restore";
         x.opw64(CRCR, x.cmd.buf.iova | 1);
         x.opw(USBCMD, (s.command & !CMD_RUN) | 1 << 9);
-        wait(x, 1 << 9, 0, 100)?;
-        if x.opr(USBSTS) & (1 << 10 | 1 << 12) != 0 {
-            return Err(Error::Busy);
+        // Real S3 loses the controller's saved state. As in Linux xhci_resume,
+        // a failed restore means a reset and fresh enumeration: the devices
+        // lost power too. DMA domain, MSI and client channels stay the same.
+        let restored = wait(x, 1 << 9, 0, 100);
+        if restored.is_err() || x.opr(USBSTS) & (1 << 10 | 1 << 12) != 0 {
+            println!("xhci power: state not restored (STS {:#x}), reinitializing", x.opr(USBSTS));
+            self.stage = "reinitialize";
+            x.reinitialize()?;
+            self.saved = None;
+            self.stage = "running";
+            println!("xhci power: controller reinitialized and ports enumerated");
+            return Ok(());
         }
         self.stage="controller run";
         x.opw(USBCMD, s.command | CMD_RUN);

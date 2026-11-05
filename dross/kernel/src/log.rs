@@ -239,6 +239,8 @@ pub fn read_record(cursor: &mut u64) -> Option<alloc::vec::Vec<u8>> {
 }
 
 pub fn print(args: fmt::Arguments) {
+    #[cfg(feature = "pm-probe")]
+    crate::pm::probe_log(args);
     // Interrupts off while holding the lock, so a handler on this CPU that logs can't deadlock on it.
     x86_64::instructions::interrupts::without_interrupts(|| line(&mut SERIAL.lock(), args));
 }

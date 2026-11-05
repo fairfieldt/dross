@@ -18,7 +18,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 use oscar_desktop::hid::{MouseFormat, MouseReport, parse_mouse};
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci};
-use dross_rt::{println, sys, Handle};
+use dross_rt::{println, sys, Error, Handle};
 use usbd::topology::Path;
 use usbd::ep0;
 
@@ -444,6 +444,78 @@ impl Xhci {
         xh.wait("run", || xh.opr(USBSTS) & STS_HALTED == 0);
         core::mem::forget(dev);
         xh
+    }
+
+    /// Reset the controller after it lost its state and enumerate again, keeping the
+    /// DMA domain, interrupt and client channels. Old ring memory stays allocated.
+    fn reinitialize(&mut self) -> Result<(), Error> {
+        let halted = |x: &Xhci| x.opr(USBSTS) & STS_HALTED != 0;
+        self.opw(USBCMD, self.opr(USBCMD) & !CMD_RUN);
+        let end = sys::after_ms(100);
+        while !halted(self) && sys::clock() < end {
+            core::hint::spin_loop();
+        }
+        self.opw(USBCMD, CMD_RESET);
+        let end = sys::after_ms(10_000);
+        while self.opr(USBCMD) & CMD_RESET != 0 || self.opr(USBSTS) & STS_NOT_READY != 0 {
+            if sys::clock() >= end {
+                return Err(Error::TimedOut);
+            }
+            sys::yield_now();
+        }
+        let slots = self.contexts.len();
+        self.contexts = (0..slots).map(|_| None).collect();
+        self.ep0 = (0..slots).map(|_| None).collect();
+        self.devices = (0..slots).map(|_| None).collect();
+        self.hid_leaves = (0..slots).map(|_| None).collect();
+        self.endpoints.clear();
+        self.pending.clear();
+        self.network = None;
+        self.storage = None;
+        self.completed_control_stall = None;
+        self.last_control_length = None;
+        self.resume_scratch = None;
+        self.cmd = Ring::new(&mut self.space);
+        self.events = self.space.alloc(RING_TRBS * 16)?;
+        self.ev_idx = 0;
+        self.ev_cycle = 1;
+        let erst = self.space.alloc(4096)?;
+        // Slot 0 keeps the firmware-required scratchpad array.
+        for slot in 1..slots {
+            self.dcbaa.write32(slot * 8, 0);
+            self.dcbaa.write32(slot * 8 + 4, 0);
+        }
+        self.opw(CONFIG, (slots - 1) as u32);
+        self.opw64(DCBAAP, self.dcbaa.iova);
+        self.opw64(CRCR, self.cmd.buf.iova | 1);
+        erst.write32(0, self.events.iova as u32);
+        erst.write32(4, (self.events.iova >> 32) as u32);
+        erst.write32(8, RING_TRBS as u32);
+        let ir = self.rt + 0x20;
+        self.m.write32(ir + 0x08, 1);
+        self.m.write32(ir + 0x18, self.events.iova as u32);
+        self.m.write32(ir + 0x1c, (self.events.iova >> 32) as u32);
+        self.m.write32(ir + 0x10, erst.iova as u32);
+        self.m.write32(ir + 0x14, (erst.iova >> 32) as u32);
+        core::mem::forget(erst);
+        self.m.write32(ir + 0x04, 1000);
+        self.m.write32(ir, 0b11);
+        self.opw(USBCMD, CMD_RUN | CMD_INTE);
+        let end = sys::after_ms(100);
+        while halted(self) {
+            if sys::clock() >= end {
+                return Err(Error::TimedOut);
+            }
+            core::hint::spin_loop();
+        }
+        // Give devices time to connect after the reset, as at startup.
+        let _ = self.irq.wait(sys::after_ms(50));
+        for port in 1..=(self.m.read32(0x04) >> 24) as usize {
+            if self.portsc(port) & PORT_CONNECTED != 0 {
+                self.enumerate(port);
+            }
+        }
+        Ok(())
     }
 
     fn input_context(&mut self) -> DmaBuffer {

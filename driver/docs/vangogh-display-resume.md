@@ -1,9 +1,11 @@
 # Van Gogh display resume prerequisites
 
-Platform S3 display resume is unverified. The accepted retained GPU hardware
-cycle leaves DCN and the panel powered, so its success does not establish
-power-loss recovery. The current-mode adapter can use a preserved firmware
-surface; it cannot reconstruct a lost timing generator, link or panel mode.
+Display does not return after real S3, and restoring it is the main remaining S3
+work. Native S3 ends with `DCN scanout: no active DCN surface`. Firmware does not
+restore the panel: stock SteamOS without amdgpu, with the firmware framebuffer in use,
+wakes with a dark panel that stays dark after repainting
+(`results/deck-20261105-power/gop-*.jpg`). The current-mode adapter can use a preserved
+firmware surface; it cannot reconstruct a lost timing generator, link or panel mode.
 
 The source baseline is Linux 7.3-rc7, commit `24a19b953e2a`. Paths below are
 relative to `drivers/gpu/drm/amd/`. The division between the display manager,

@@ -111,7 +111,31 @@ The `pm-platform-test` feature is QEMU-only and runs before native device driver
 Its optional interpreter/RTC dependencies are absent from the normal kernel.
 Native ACPI preparation/arm/abort passed in `results/deck-20261104/boot79/`,
 with GPU and both USB controllers paused and exact post-resume Vulkan/wired
-checks. The privileged ENTER path and complete Deck S3 remain untested.
+checks. See Native S3 below for ENTER and complete Deck S3.
+
+## Native S3
+
+The LCD Deck enters S3 and wakes natively, on BIOS F7A0133: ENTER returned
+READY|RESUMED with all eight CPUs, followed by PCI Restore, ACPI wake, PCI Thaw and
+GPU, USB and touch resume. Display output does not return; see
+`driver/docs/vangogh-display-resume.md`. The stage list, matched measurements and
+images are in `results/deck-20261105-power/RESULT.md`.
+
+Two defects behind boots 98 and 104 needed real hardware to find:
+
+- Restore wrote the fixed MTRRs with `SYSCFG.MtrrFixDramModEn` set. Capture reads their
+  RdMem and WrMem bits as 0 without it, so that write sent the CPU's low 1 MiB to MMIO.
+  The BSP's own cache hid this, but its writes to the trampoline never reached the DRAM
+  an AP starts from, and the AP ran stale or empty code. The bit now stays clear. QEMU
+  does not model these bits.
+- Firmware leaves the FCH watchdog stopped after S3 (control `0x10`), so a checked
+  fail-stop during restoration halted forever. The BSP now restarts it first.
+
+The `pm-probe` feature is a bring-up aid for runs with no network or display. The
+kernel records stages and coordinator log lines in CMOS bank 2, which survive S3 and
+reset. Read them with `deck/pm-marks.py` on SteamOS. Linux's `/dev/mem` shows RAM below
+1 MiB as zeros, which is why the boot107 RAM collector read nothing. The ring uses bytes
+seen to stay zero across boots on this unit; `0xf6` does not hold data.
 
 ## Exact Deck LPC owner
 

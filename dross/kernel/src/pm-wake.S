@@ -3,7 +3,7 @@
 .section .rodata.pm_wake,"a"
 .global PM_WAKE_START, PM_WAKE_END, PM_WAKE_FAR, PM_WAKE_GDT, PM_WAKE_GDTR
 .global PM_WAKE_LONG, PM_WAKE_CR3, PM_WAKE_STACK, PM_WAKE_CONTEXT, PM_WAKE_ENTRY
-.global PM_WAKE_REAL_FAR
+.global PM_WAKE_REAL_FAR, PM_WAKE_PROBE
 .global PM_AUDIT_ENTER64, PM_AUDIT_REAL_FAR, PM_AUDIT_GDTR64, PM_AUDIT_GDT16
 .code16
 PM_WAKE_START:
@@ -16,6 +16,13 @@ PM_WAKE_REAL_FAR:
 PM_WAKE_REAL:
     movw %cs, %ax
     movw %ax, %ds
+    cmpb $0, (PM_WAKE_PROBE - PM_WAKE_START)
+    je 1f
+    movb $0xfe, %al
+    outb %al, $0x72
+    movb (PM_WAKE_PROBE - PM_WAKE_START), %al
+    outb %al, $0x73
+1:
     movl %cr4, %eax
     orl $0x20, %eax
     movl %eax, %cr4
@@ -55,6 +62,9 @@ PM_WAKE_STACK:
 PM_WAKE_CONTEXT:
     .quad 0
 PM_WAKE_ENTRY:
+    .quad 0
+// pm-probe: the stage to record first thing on the BSP's firmware wake, or zero.
+PM_WAKE_PROBE:
     .quad 0
 .code64
 PM_WAKE_LONG:

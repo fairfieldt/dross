@@ -119,6 +119,8 @@ unsafe extern "C" {
     static PM_WAKE_CONTEXT: u8;
     static PM_WAKE_ENTRY: u8;
     static PM_WAKE_REAL_FAR: u8;
+    #[cfg(feature = "pm-probe")]
+    static PM_WAKE_PROBE: u8;
     static PM_AUDIT_ENTER64: u8;
     static PM_AUDIT_REAL_FAR: u8;
     static PM_AUDIT_GDTR64: u8;
@@ -410,6 +412,8 @@ fn install_wake(index: usize) {
         );
         write64(ptr::addr_of!(PM_WAKE_STACK), (*c).scratch_top);
         write64(ptr::addr_of!(PM_WAKE_CONTEXT), c as u64);
+        #[cfg(feature = "pm-probe")]
+        write64(ptr::addr_of!(PM_WAKE_PROBE), if index == 0 { 0x60 } else { 0 });
         write64(
             ptr::addr_of!(PM_WAKE_ENTRY),
             restore_entry as *const () as u64,
@@ -460,8 +464,71 @@ pub unsafe fn checkpoint_bsp(
 
 unsafe extern "C" fn restore_entry(c: *mut Context) -> ! {
     unsafe {
+        #[cfg(feature = "pm-probe")]
+        if (*c).index == 0 {
+            probe_mark(0x61);
+        }
         restore_arch(&*c);
         pm_restore_checkpoint(c)
+    }
+}
+/// Development record of how far a sleep or wake got, for when the machine resets
+/// or the network is down: the last stage in CMOS bank 2 byte 0xfe, recent stages in a
+/// ring of bytes seen to stay zero across boots on the LCD Deck, its count at 0xf8.
+#[cfg(feature = "pm-probe")]
+pub fn probe_mark(code: u8) {
+    const RING: [u8; 15] = [
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf7, 0xe0, 0xe2, 0xe3, 0xe4, 0xeb, 0xec, 0xee, 0xdc,
+    ];
+    static NEXT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    let cell = |at: u8, value: u8| unsafe {
+        asm!("out dx, al", in("dx") 0x72u16, in("al") at, options(nostack));
+        asm!("out dx, al", in("dx") 0x73u16, in("al") value, options(nostack));
+    };
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    cell(0xfe, code);
+    cell(RING[n as usize % RING.len()], code);
+    cell(0xf8, n.wrapping_add(1));
+}
+/// Turn coordinator stage and failure log lines into marks: the network that
+/// would carry the log is down for most of a transition.
+#[cfg(feature = "pm-probe")]
+pub fn probe_log(args: core::fmt::Arguments) {
+    use core::fmt::Write;
+    const STAGES: [&str; 19] = [
+        "WindowPause", "TouchPause", "GpuSuspend", "Usb0Suspend", "Usb1Suspend", "PciFreeze",
+        "AcpiPrepare", "AcpiArm", "KernelPreflight", "KernelEnter", "PciRestore", "PciThaw",
+        "GpuResume", "Usb0Resume", "Usb1Resume", "AcpiAbort", "AcpiWake", "TouchResume",
+        "WindowResume",
+    ];
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    struct Line {
+        bytes: [u8; 200],
+        len: usize,
+    }
+    impl Write for Line {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let take = s.len().min(self.bytes.len() - self.len);
+            self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+            self.len += take;
+            Ok(())
+        }
+    }
+    let mut line = Line { bytes: [0; 200], len: 0 };
+    let _ = line.write_fmt(args);
+    let Ok(text) = core::str::from_utf8(&line.bytes[..line.len]) else { return };
+    if text.contains("system-pmcheck: begin") {
+        ACTIVE.store(true, Ordering::Relaxed);
+    }
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    if text.contains("system-pmcheck:") {
+        let stage = STAGES.iter().position(|stage| text.contains(stage));
+        let base = if text.contains("completed") { 0xc0 } else { 0x80 };
+        probe_mark(stage.map_or(0x7e, |index| base | index as u8));
+    } else if text.contains("panic") || text.contains("failed") || text.contains("refus") {
+        probe_mark(0x7c);
     }
 }
 unsafe fn restore_arch(c: &Context) {
@@ -477,7 +544,11 @@ unsafe fn restore_arch(c: &Context) {
         if c.has_mtrr {
             cpu::wrmsr(0x2ff, c.mtrr_default & !(1 << 11));
             if c.has_amd_memory {
-                cpu::wrmsr(0xc0010010, c.amd_syscfg | 1 << 19);
+                // MtrrFixDramModEn stays clear. The fixed MTRRs were captured without it,
+                // so their RdMem and WrMem bits read as 0; writing them back with it set
+                // sends this CPU's low 1 MiB to MMIO, where BSP writes never reach the
+                // DRAM an AP starts from (results/deck-20261105-power/probe-g, probe-h).
+                cpu::wrmsr(0xc0010010, c.amd_syscfg & !(1 << 19));
                 cpu::wrmsr(0xc001001a, c.amd_top_mem);
                 cpu::wrmsr(0xc001001d, c.amd_top_mem2);
             }

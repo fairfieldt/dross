@@ -84,8 +84,10 @@ Neither fixture's zero exit alone proves retained client state or display
 output. Boot83's corrected Linux IP ordering improved post-cycle rendering
 to 6,582–6,721 exact frames per 15 seconds, compared with the earlier 1,340 at
 200 MHz. Post-cycle voltage, power and idle clocks remain abnormal and work
-remains 26–28% below cold startup. The guarded boot98 entry attempt did not
-return observable entry/wake/recovery evidence; full system sleep is unaccepted.
+remains 26–28% below cold startup. Stock Linux shows the same state after
+`pm_test=devices`, and real S3 does not; see `driver/gpud/POWER.md`. The guarded boot98
+entry attempt returned no evidence. `stage=sleep` now completes through real S3, apart
+from display; see "Native S3" in `kernel/PM.md`.
 
 The optional touch path has CPU ordering/failure coverage. Boots86/87/92
 accepted its pause and resume acknowledgements. Physical input after this
