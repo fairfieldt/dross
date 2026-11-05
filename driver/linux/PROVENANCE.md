@@ -280,3 +280,60 @@ by this diagnostic. Field/read semantics also follow the same commit’s
 | File | sha256 |
 |---|---|
 | `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_0_1_offset.h` | 767140f3316706005ab2c00c0f6f48dcf8f4c17e97d1a78576a030fa9d007e0d |
+
+## DMUB service
+
+Unmodified Linux 7.3-rc7 commit 24a19b953e2a files for the display microcontroller. `driver/shim/core/dmub.c` is the
+native side. Other ASICs' DMUB functions, referenced by `dmub_srv.c`, are stubs in `driver/shim/core/dmub_other_asics.c`.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/display/dc/dc_ddc_types.h` | 4fbfe303430d9d2a08873c474efec99770c8185f9c4b6a7570029e18ce9f894d |
+| `drivers/gpu/drm/amd/display/dc/dc_dp_types.h` | c551d8a21ce2171189d17da8467bb02a7ad2dc22b5e80686da263fab9ded5b26 |
+| `drivers/gpu/drm/amd/display/dc/dc_hdmi_types.h` | 0bab1eb048ad28c26641b1a4502d5449c625419ee19ff6fb1b4eb0ad3ca11a67 |
+| `drivers/gpu/drm/amd/display/dc/dc_hw_types.h` | b3dce150852433fc03bf927f2f0747bf278b27ae2a05ca7f819388851578507b |
+| `drivers/gpu/drm/amd/display/dc/dc_types.h` | 05a8e1c7122f5094e323126752dea67813d799090b18ecba17c8bbfe46a3c3a1 |
+| `drivers/gpu/drm/amd/display/dc/dm_cp_psp.h` | 38c73cfcab47f1ca0f11ca323c0901de9a605a06603c34c644ee6e0d6bb8de4a |
+| `drivers/gpu/drm/amd/display/dc/irq_types.h` | 10dd7afa49e6d5a697c0728c5bb835ac2abd1eb947c212c9b7450d725b483c7d |
+| `drivers/gpu/drm/amd/display/dc/os_types.h` | 21db11053a1a37766eb3e200796caff45c7fafebff5a0f0dbe1384727090da02 |
+| `drivers/gpu/drm/amd/display/dmub/dmub_srv.h` | b53b03327932c06809f503a72f132aef699283a0da02ace0a76eaedb930af665 |
+| `drivers/gpu/drm/amd/display/dmub/dmub_srv_stat.h` | 340accc6049e2b677edd342ecb6a1ca47756860c7b6bd2428832493327029940 |
+| `drivers/gpu/drm/amd/display/dmub/inc/dmub_cmd.h` | 49e149cb2f349037fa269bac7c287c4b2f97d0feb51572841f38f1e29ba236cc |
+| `drivers/gpu/drm/amd/display/dmub/inc/dmub_trace_buffer.h` | 9d28a62396fdf15c6dcaeea7874ce26224a84ef31e8f0dae0a213b3543c8a923 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn20.c` | bb269012538d48ea646c1c530a719ea81d467f6beda210b4163707ec7935af6d |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn20.h` | 3e00d0698249cb96ab8938cf7f05f37422c723b8c45f4d7d83636d357a4ca0ed |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn21.h` | 43433e50be96f2c568391b5586f8d66132fb530c9893149a9fbf34ee355658b9 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn30.c` | 07c898fa5f08b15c8d84436b40e499adb33f9853a21bb3ba84d7ba342761f056 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn30.h` | f330862c86dac1bbbbc4b7a7dc08bb54c18f458c5b6ae61c398dfe395461e30e |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn301.c` | f5ee2793a2beebf5c7887502f995e7ffda23e93223d7b2fba91e136e9d2eeec3 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn301.h` | c08ff7d7c31e7ed9d51a525e9e8eaa69357640f00e9dfb000d96f71897d3ea7f |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn302.h` | 8814e03a5f71ef811e345816d4d7456460ff5cea177974f2da85fefc4a62c29b |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn303.h` | 0d08bdb560a49028075d70b1e1fd25de134210483313955081c1e38c0eb526d8 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn31.h` | cb15ad2f4e02a1f276e78e8a786338139412875f67fe3f638217709333313401 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn314.h` | 7724cef77a8231f5d0e2d174fd3b399a77d201a9f6c16e93386d2254c6624091 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn315.h` | 2ac45c7e0c2bf67383967414c79e0f7e65542a73609233fb35e6264d581b1265 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn316.h` | 3c90414a077862ecf4d691bc1d4219a05bbd2615488f6f2b633a2a6dd08e3443 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn32.h` | b30e56ff4658851b481beea10047478b58760ecbc1639a454c3f0df7006f4fc4 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn35.h` | 8068da20bf96547d9a98596275c75eb4776e7b63dcb4e389e0c7234968db852a |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn351.h` | 23faf84a5399bf2436f9f5f7164984648102139392e9f4a512a44d33791ad622 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn36.h` | 25f2ff139d92f217b5ed792f5b37d1a1250c060a54c915b550c38374f2f340af |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn401.h` | 9fcd2e3fb8c8f180a39751c4a9150ae764abe99872aea84b7657612faac56c52 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn42.h` | c27f97e14c5bb81693e7d6c6de1b971b42534b14c3a814f52112f6a405210fb2 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn42b.h` | 8a69b1a304e8f01e8e8d8c03d1ba1697cffbe4ca0d6f0efaeef8dade8e8b1398 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_dcn60.h` | 2b4dfbe3558a45f435cba74737f99195f4700b6f5d7353981f6739264f9297f6 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_reg.c` | eb00110a2753b4cf0cecb6d3f12f92ed00b6c3d35853818fd9920f887b549cb0 |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_reg.h` | 8d06d2d6117c3107a80724b537b552b73ed21d71db282c53a9ee2b867385ef1f |
+| `drivers/gpu/drm/amd/display/dmub/src/dmub_srv.c` | 147dafa31989525eb3ee477ea370d295dcb23ece7e9304a14bfa3d28e527b24f |
+| `drivers/gpu/drm/amd/display/include/dal_types.h` | 5e0c2aea418e68541bc6de0a30536289b1248aa853cd78a82fbfdf1882f648a5 |
+| `drivers/gpu/drm/amd/display/include/fixed31_32.h` | dc33f8df7929cc8efad6e625700f12829a1be870d2ad50977e9d48fa9c5f24a0 |
+| `drivers/gpu/drm/amd/display/include/grph_object_ctrl_defs.h` | e52eefcf7d642fef61a53b5e1f8817d25a9c36c949dbe46ef145f0c4372a679e |
+| `drivers/gpu/drm/amd/display/include/grph_object_defs.h` | ef112a3b1338225c65f1117a70e528ecb3367b85859244279e63807fbdba4ead |
+| `drivers/gpu/drm/amd/display/include/grph_object_id.h` | 4b02583978ce86eb4022aa02c88ace41ce753bfe8a3456a77a9e8df7aab354ca |
+| `drivers/gpu/drm/amd/display/include/signal_types.h` | df6c423456158ebf618188281fbc567f99957f3f3d3b65d76d6ad211903fbb1d |
+| `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_0_0_offset.h` | 285a961103ab7b6f5b470804e7f33abe32568e74efe4fe777098ac0a7ba8275f |
+| `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_0_0_sh_mask.h` | 518b5078c8811b6bc14f5564e1cc577bea5c2c94577e70ef8c1d714f3425f960 |
+| `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_0_1_sh_mask.h` | 36f3cdcf18fdceffa3d9f3d3b9804b9ee856dda6312046289f17046d82b162a1 |
+| `drivers/gpu/drm/amd/include/cgs_common.h` | aa104e8465ca6a447315fd0658c6951ca019945af5b68d8aaee90e1b890a5bee |
+| `drivers/gpu/drm/amd/include/sienna_cichlid_ip_offset.h` | 27ce382f43a5df3fffdfb5abdaafc85dc8beb940f68e6b10f52f5731068f3bbd |
+| `drivers/gpu/drm/amd/include/vangogh_ip_offset.h` | 596b3964f6abb2a7d5218ab2f27149a38c5ec91e6615f0dffec9c5e5f759caff |
+| `drivers/gpu/drm/amd/include/vega10_ip_offset.h` | 0eafce93ac395bf5d20fdb2a227fc320ec21d3d67be8c4f0d252cfe1ee9dbead |

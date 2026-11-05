@@ -32,8 +32,13 @@ takes the preserved-firmware path and waits up to 100 ms for
 DMUB initialization. That path needs `amdgpu/vangogh_dmcub.bin`, firmware and
 VBIOS buffers, stack/BSS, code/data windows and mailbox state. With PSP loading,
 the signed instruction payload is also registered as `AMDGPU_UCODE_ID_DMCUB`.
-The present PSP adapter supports the graphics firmware set and does not yet
-load DMCUB firmware or own a DMUB mailbox.
+gpud now loads and starts DMCUB through PSP (`driver/shim/core/dmub.c`), after the
+other IP blocks and before any display change. It stops before PSP and GMC on a
+transition, and starts again after them. On the LCD Deck it reports load status 0 and
+boot status `0x3` (firmware running, mailbox ready) at cold boot and after real S3, with
+firmware scanout unchanged and cold GPU performance (`results/deck-20261105-power/dmub-a/`).
+Nothing sends it display commands yet. Without `vangogh_dmcub.bin`, gpud keeps the firmware
+display and logs that DMUB did not load.
 
 Those flags establish Linux's firmware readiness condition; they do not grant
 ownership of a firmware-created mailbox or prove that an eDP receiver has a
@@ -78,8 +83,7 @@ measurement; source hashes and raw records accompany the private source map.
 The private `vangogh_dmcub.bin` in that directory is 85,620 bytes, SHA-256
 `a9fd60b41b5924f8826a7d604c667716ef38c9af156ef42ad2651807b4fb2654`.
 Its header is version 1.0, IP 3.0, firmware `0x0300000a`, with an 85,364-byte
-instruction region and no BSS payload. Capturing this file does not add a
-DMCUB loader or license adoption of the GOP's existing firmware/mailbox.
+instruction region and no BSS payload.
 
 ## Read-only before/after snapshot
 
@@ -131,8 +135,10 @@ not establish S3 preservation or sink readiness following power loss.
 
 ## If display state is lost
 
-The minimum supported fixed-panel restore needs explicit state and upstream
-sequencing for:
+The plan is Linux's Display Core, unchanged under `driver/linux`, behind a small native
+layer. The Deck VBIOS has only 8 of its 81 command tables; the encoder, transmitter
+and pixel-clock tables are empty, so a restore needs DMUB and can't be register replay.
+A restore needs explicit state and upstream sequencing for:
 
 1. Platform PCI decoding, retained memory/GMC addressability, display clocks,
    DCCG and matching SMU watermarks.

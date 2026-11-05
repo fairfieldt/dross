@@ -82,6 +82,9 @@ void gpud_vangogh_close(struct amdgpu_device *);
 /* Caller excludes every request/retirement and restores firmware scanout.
  * These retain all device/client backing. A partial failure must quarantine
  * that backing; do not close/reallocate a failed device. */
+int gpud_dmub_request(struct amdgpu_device *);
+int gpud_dmub_start(struct amdgpu_device *);
+void gpud_dmub_stop(struct amdgpu_device *);
 int gpud_vangogh_suspend(struct amdgpu_device *);
 int gpud_vangogh_resume(struct amdgpu_device *);
 /* Read-only ATOM scratch6/7 at the firmware-reported, range-checked base.

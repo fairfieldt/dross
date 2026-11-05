@@ -498,6 +498,10 @@ int gpud_psp_payload(struct amdgpu_device *a, struct amdgpu_firmware_info *u,
 	case AMDGPU_UCODE_ID_CP_PFP:
 	case AMDGPU_UCODE_ID_CP_ME:
 	case AMDGPU_UCODE_ID_RLC_G: break;
+	case AMDGPU_UCODE_ID_DMCUB:
+		if (u->fw->size < sizeof(struct dmcub_firmware_header_v1_0)) return -EINVAL;
+		n = le32_to_cpu(((const struct dmcub_firmware_header_v1_0 *)h)->inst_const_bytes);
+		break;
 	case AMDGPU_UCODE_ID_CP_MEC1:
 	case AMDGPU_UCODE_ID_CP_MEC2:
 		if (u->fw->size < sizeof(*cp) || le32_to_cpu(cp->jt_size) > n / 4) return -EINVAL;
@@ -523,6 +527,14 @@ rlc:;
 
 int gpud_psp_firmware(const char *name, const void *data, size_t size)
 {
+	if (!strcmp(name, "amdgpu/vangogh_dmcub.bin")) {
+		const struct dmcub_firmware_header_v1_0 *d = data;
+		if (!data || size < sizeof(*d) || le32_to_cpu(d->header.size_bytes) != size) return -EINVAL;
+		u64 off = le32_to_cpu(d->header.ucode_array_offset_bytes);
+		u64 inst = le32_to_cpu(d->inst_const_bytes), bss = le32_to_cpu(d->bss_data_bytes);
+		return le16_to_cpu(d->header.header_version_major) == 1 && inst && !(inst & 3) &&
+			inst <= PSP_1_MEG && off + inst + bss <= size ? 0 : -EINVAL;
+	}
 	if (strcmp(name, "amdgpu/vangogh_asd.bin") && strcmp(name, "amdgpu/vangogh_toc.bin")) return 0;
 	if (!data || size < sizeof(struct psp_firmware_header_v1_0) || size > PSP_1_MEG) return -EINVAL;
 	const struct common_firmware_header *h = data;

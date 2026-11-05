@@ -12,7 +12,7 @@ import tarfile
 from build import ROOT, package, run
 
 OUT = ROOT / 'target/deck-desktop'
-FW_NAMES = ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc']
+FW_NAMES = ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc', 'dmcub']
 # Scoped OpRegion grants from the tested LCD F7A0131 firmware. The service
 # rejects any access outside these ranges; readiness is required before DMA.
 ACPI_PORTS = [(0x62, 1), (0x66, 1), (0x64, 1), (0x6c, 1), (0x72, 2),

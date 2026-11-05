@@ -30,8 +30,13 @@ const IMPORTED: &[&str] = &[
     "pm/legacy-dpm/si_dpm",
     "pm/legacy-dpm/si_smc",
     "pm/legacy-dpm/legacy_dpm",
+    "display/dmub/src/dmub_srv",
+    "display/dmub/src/dmub_reg",
+    "display/dmub/src/dmub_dcn20",
+    "display/dmub/src/dmub_dcn30",
+    "display/dmub/src/dmub_dcn301",
 ];
-const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display", "soc15", "gmc", "vangogh", "vangogh_pm", "sdma", "gfx", "psp"];
+const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display", "soc15", "gmc", "vangogh", "vangogh_pm", "sdma", "gfx", "psp", "dmub", "dmub_other_asics"];
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "linux" {
@@ -63,6 +68,12 @@ fn main() {
         .include(amd.join("pm/legacy-dpm"))
         .include(amd.join("include"))
         .include(amd.join("include/asic_reg"))
+        .include(amd.join("display"))
+        .include(amd.join("display/dc"))
+        .include(amd.join("display/include"))
+        .include(amd.join("display/dmub"))
+        .include(amd.join("display/dmub/inc"))
+        .include(amd.join("display/dmub/src"))
         .include(root.join("linux/include"))
         .include(root.join("linux/include/uapi"));
     for f in IMPORTED {

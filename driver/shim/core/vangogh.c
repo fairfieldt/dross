@@ -507,6 +507,7 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 			dev_info(adev->dev, "GFX: software init\n");
 			r = s->gfx_block->version->funcs->sw_init(s->gfx_block); if (r) goto finish;
 			s->gfx_sw = true;
+			r = gpud_dmub_request(adev); if (r) goto finish;
 			dev_info(adev->dev, "PSP: firmware handoff\n");
 			r = gpud_psp_start(adev);
 			if (r) { dev_err(adev->dev, "PSP: handoff failed %d\n", r); abort(); }
@@ -549,6 +550,8 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 			r = gpud_device_ib_tests(adev, HZ); if (r) goto finish;
 			dev_info(adev->dev, "GFX: all graphics and compute IB tests passed\n");
 			r = client_vm_test(adev); if (r) goto finish;
+			r = gpud_dmub_start(adev);
+			if (r) dev_err(adev->dev, "DMUB: start failed %d; firmware display kept\n", r);
 		}
 	}
 	if (retained && graphics && !r) {
@@ -586,6 +589,7 @@ finish:
 
 static int vangogh_finish(struct vangogh_lifetime *s, int r)
 {
+	gpud_dmub_stop(s->adev);
 	struct amdgpu_device *adev = s->adev;
 	const struct amd_ip_funcs *f = s->block.version->funcs;
 	BUG_ON(s->power_state == VANGOGH_FAILED || s->power_state == VANGOGH_TRANSITION);
@@ -752,6 +756,7 @@ int gpud_vangogh_suspend(struct amdgpu_device *adev)
 		if (r) return r;
 	}
 	s->power_state = VANGOGH_TRANSITION;
+	gpud_dmub_stop(adev);
 	stage = "IRQ park";
 	if (!s->worker || !s->irq.event || !s->ih_block ||
 	    s->ih_block->version != &navi10_ih_ip_block || !adev->irq.ih.enabled ||
@@ -896,6 +901,8 @@ int gpud_vangogh_resume(struct amdgpu_device *adev)
 	}
 	r = atomic_read(&s->irq.error); if (r) goto failed;
 	adev->in_suspend = false;
+	r = gpud_dmub_start(adev);
+	if (r) dev_err(adev->dev, "DMUB: restart failed %d; firmware display kept\n", r);
 	s->power_state = VANGOGH_RUNNING;
 	dev_info(adev->dev, "GPU resume: all rings passed; BOs, VMs and fence sequences retained\n");
 	return 0;
