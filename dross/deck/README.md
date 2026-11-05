@@ -21,15 +21,21 @@ both volume keys, and the ACPI Power event. These establish input delivery;
 volume changes and a Power-to-suspend action are not yet connected.
 Battery/EC telemetry and the stock SMU automatic policy work. Native Wi-Fi
 associated with WPA2/CCMP and passed an exact 8 MiB SSH upload/download using
-Wi-Fi as the sole network interface. Full system suspend/resume remains in
-progress; boot79 passed preparation, RTC arming and checked abort without
-entering S3. Following Linux's GPU IP ordering improved retained-cycle
+Wi-Fi as the sole network interface in boot72. The current retained Wi-Fi
+power path still needs its own data and resume acceptance. Full system
+suspend/resume remains in progress; boot79 passed preparation, RTC arming and
+checked abort without entering S3. Following Linux's GPU IP ordering improved retained-cycle
 rendering from 1,340 to 6,582–6,721 exact frames per 15 seconds in boot83.
 Post-cycle voltage, power and idle clocks still differ from cold startup,
 and rendering remains 26–28% slower; full DPM recovery is not accepted.
 Boot94's controlled removal of two resume clock-limit writes did not establish
 an improvement: 9,021 cold versus 6,732 resumed exact frames in 15 seconds.
 The candidate is archived and absent from the working driver.
+The matched ABI59 control in boot101 produced 9,163 cold and 6,556 resumed
+frames. Boot102's workload-lifecycle candidate produced 9,139 and 1,335,
+respectively, despite passing the same exact-pixel and retained-client checks.
+That severe regression is rejected and absent from the shared driver; passing
+functional checks alone does not establish a power-policy improvement.
 
 Accepted checks include eight-CPU startup, AMD-Vi isolation, PSP firmware
 loading, all 12 GPU rings, four-level client address spaces, exact RADV pixels,
@@ -58,6 +64,20 @@ recovery was verified. Boot99 then accepted the corrected FCH RTC date-alarm
 encoding: a fresh alarm fired while awake and its original settings were
 restored before ACPI initialization. This does not establish boot98's cause
 or a native S3 wake.
+Boot103 stopped before suspend because its input-witness duration exceeded
+the validated limit. Corrected boot104 again became black and unreachable
+after dock handoff, with no observed entry, wake or full-graph acknowledgement.
+A hard power cycle restored SteamOS. Neither attempt establishes S3 entry or
+recovery; the next attempt needs evidence across the loss of dock access.
+Stock SteamOS reports `s2idle [deep]` and the Deck quirk disables s2idle.
+
+Boot105 delivered LinkUp to native-only netd and 1,025 decrypted Ethernet
+frames, including 148 ARP frames, before its first TCP accept timed out.
+No data phase or Wi-Fi power transition ran. The Mac Python connector also
+failed immediately with errno65 against both SteamOS addresses while SSH
+reached the same Deck, so this run cannot establish a guest networking
+regression. Its host-side cause is still being checked. Evidence is archived
+in `results/deck-20261104/boot104/` and `boot105/`.
 
 ## Hardware and recovery
 
@@ -402,12 +422,12 @@ SSH listens on the supplied IPv4 address, port 2222. `logdump` drains the kernel
 log without waiting for future records.
 
 RTL8822CE (`10ec:c822`, `03:00.0`) has a native driver in `driver/wifi` using
-unchanged Linux chip/RF code. Boots 59–61 accepted passive reception and the
-firmware startup commands. Association, WPA2 and the OETH data path remain in
-progress. The stock SMU automatic policy scales from 200 to 1600 MHz under
-load, with exact-pixel checks; an isolated retained GPU cycle currently leaves
-the clock at 200 MHz afterward and is being corrected. Firmware display timing
-is preserved. Retained GPU/USB engine tests establish individual driver
+unchanged Linux chip/RF code. Boot72 accepted WPA2/CCMP and exact 8 MiB SSH
+transfers; the current retained power path needs separate acceptance. The
+stock SMU automatic policy scales from 200 to 1600 MHz under load, with
+exact-pixel checks. Corrected IP ordering improved retained GPU performance,
+but resumed throughput remains 26–28% below cold startup. Firmware display
+timing is preserved. Retained GPU/USB engine tests establish individual driver
 lifecycles, not full platform S3. See [suspend.md](suspend.md) for the accepted
 CPU/ACPI/RTC foundation and remaining system-resume work.
 
@@ -433,5 +453,4 @@ Inside this RAM-root development image, `reboot -f` returns to the ordinary
 SteamOS boot order; that path passed after boot 47 with watchdog bootstatus 0.
 The native watchdog reset test (boot 46) instead reported 32. The EFI entry
 D030 and normal BootOrder remain as documented above. Physical keyboard and
-keyboard operation still requires an operator check; the owner subsequently
-verified the touchpad. No synthetic physical input is injected into the session.
+touch input after the retained controller cycle still need an operator check. No synthetic physical input is injected into the session.
