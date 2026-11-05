@@ -221,19 +221,29 @@ protocol additions are provisional while the native application API is designed.
 
 ## Shipping a program
 
-A new version of a program needs no new image:
+The boot image holds only the kernel and what reaches the disk and the network. The rest of the desktop is on the root disk under
+`/oscar`, so a new version of any of it needs no new image:
 
 ```sh
 tools/ship.py oscar-scrawl             # builds it and copies it over SSH
 tools/ship.py oscar-scrawl --rollback  # back to the one before
-tools/ship.py oscar-scrawl --remove    # back to the one built into the image
+tools/ship.py --apps                   # the list of programs, oscar/apps.conf
+tools/ship.py --system indite          # all of the desktop: programs, fonts, configuration
+tools/boot-image.py indite OUT         # the boot image, for what's left
 ```
 
-It goes to `/oscar/bin/VERSION/NAME` on the root disk, `VERSION` being the window protocol's. The launcher reads that at each
-start of the program, so closing and reopening it runs the new one, and uses the image's copy if it's not there. A change to the
-window protocol changes `VERSION`, so older programs aren't found, and the window server and programs need a new image together.
-The launcher, the session and the window server themselves are still in the image.
+Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remembers the host's key in `~/.ssh/known_hosts.oscar`.
 
-Set `OSCAR_HOST` to the machine's address, or use `--host`. The program's first ship remembers the host's key in
-`~/.ssh/known_hosts.oscar`. The session needs `%programs-root=/oscar` on fsd, and `programs:files` in the broker's rules.
+| On the disk | What it's for | When a new one applies |
+|---|---|---|
+| `/oscar/bin/VERSION/NAME` | Programs, by window protocol version | Closing and reopening it, or rebooting for the launcher, session and window server |
+| `/oscar/apps.conf` | What the launcher lists | The launcher's next opening |
+| `/oscar/desktop.conf` | Starts the session and the launcher; read by init after the root is up | Reboot |
+| `/oscar/fonts`, `/oscar/data`, `/oscar/bin/gpud` | Handed out when the desktop starts | Reboot |
+| `/root/.oscar/webb3-key` | webb3's device key, readable by root only | Reboot |
 
+A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. A change to the window protocol
+changes `VERSION`: run `--system` for the new one, and the window server and programs change together at the reboot.
+
+SSH starts before the desktop, so a desktop that won't come up can still be fixed by shipping again. To add a machine, write its
+`oscar/boot-NAME.conf` and `oscar/desktop-NAME.conf`. Its `/oscar` must be in place before it boots this image.

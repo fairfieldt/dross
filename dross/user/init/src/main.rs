@@ -104,7 +104,7 @@ fn main(boot: Handle) -> i32 {
     let mut li = 0;
     for words in &all[..early] {
         if matches!(words[0], "start" | "native") {
-            ok &= start(&b, &mut channels, words, ends[li].take().unwrap());
+            ok &= start(&b, &mut channels, words, ends[li].take());
         }
         li += matches!(words[0], "start" | "native" | "check" | "native-check") as usize;
     }
@@ -188,18 +188,7 @@ fn main(boot: Handle) -> i32 {
                     _ => { println!("init.conf: invalid check-timeout"); ok = false; }
                 }
             }
-            "wait" => {
-                let ms = words.get(2).and_then(|v| v.parse().ok()).unwrap_or(30_000);
-                let Some(end) = words.get(1).and_then(|c| channels.iter_mut().find(|(n, _)| n == c)).and_then(|(_, e)| e.pop()) else {
-                    println!("init.conf: wait: no free end of channel {:?}", words.get(1));
-                    ok = false;
-                    continue;
-                };
-                let mut buf = [0u8; 64];
-                let got = sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms));
-                println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
-                ok &= got.is_ok();
-            }
+            "wait" => ok &= wait(&mut channels, words),
             "root" if words.len() >= 3 => {
                 let ms = words.get(3).and_then(|v| v.parse().ok()).unwrap_or(30_000);
                 let Some(end) = channels.iter_mut().find(|(n, _)| *n == words[2]).and_then(|(_, e)| e.pop()) else {
@@ -221,14 +210,14 @@ fn main(boot: Handle) -> i32 {
                 }
             }
             "start" | "native" if i > early => {
-                ok &= start(&b, &mut channels, words, ends[li].take().unwrap());
+                ok &= start(&b, &mut channels, words, ends[li].take());
                 li += 1;
             }
-            "sleep" => {
-                let ms = words.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000);
-                let _ = sys::notify_wait(sys::notify_create().unwrap(), sys::after_ms(ms));
-            }
+            "sleep" => sleep(words),
             "reboot" => reboot = true,
+            // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
+            // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
+            "include" if words.len() == 2 => ok &= include(&b, &mut channels, words[1]),
             "channel" | "netservice" | "mount" | "root" | "broker" => {}
             "start" | "native" => li += 1,
             "check" | "native-check" => {
@@ -242,7 +231,7 @@ fn main(boot: Handle) -> i32 {
                     let _ = sys::close(end);
                     launch_native(&b, &args, None)
                 } else {
-                    launch(&b, &args, end)
+                    launch(&b, &args, Some(end))
                 };
                 match process {
                     Some(p) => {
@@ -279,13 +268,73 @@ struct Args {
 }
 
 /// A `start` or `native` line: runs the program; false if it could not be started.
-fn start(b: &Bootstrap, channels: &mut Channels, words: &[&str], pci: Handle) -> bool {
+fn start(b: &Bootstrap, channels: &mut Channels, words: &[&str], pci: Option<Handle>) -> bool {
     let args = take_ends(b, channels, &words[1..]);
-    if words[0] == "native" { launch_native(b, &args, Some(pci)).is_some() } else { launch(b, &args, pci).is_some() }
+    if words[0] == "native" { launch_native(b, &args, pci).is_some() } else { launch(b, &args, pci).is_some() }
+}
+
+/// `wait CHANNEL [MS]`: false if nothing came.
+fn wait(channels: &mut Channels, words: &[&str]) -> bool {
+    let ms = words.get(2).and_then(|v| v.parse().ok()).unwrap_or(30_000);
+    let Some(end) = words.get(1).and_then(|c| channels.iter_mut().find(|(n, _)| n == c)).and_then(|(_, e)| e.pop()) else {
+        println!("init.conf: wait: no free end of channel {:?}", words.get(1));
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let got = sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms));
+    println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
+    got.is_ok()
+}
+
+fn sleep(words: &[&str]) {
+    let ms = words.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000);
+    let _ = sys::notify_wait(sys::notify_create().unwrap(), sys::after_ms(ms));
+}
+
+/// A file on the root as memory, for a program's image or for a program to read. Unix kernels only.
+fn from_file(b: &Bootstrap, path: &str) -> Option<Handle> {
+    match b.handle("resource/system").map(|system| sys::unix_image(system, path)) {
+        Some(Ok(memory)) => Some(memory),
+        got => {
+            println!("init.conf: no file {path}: {:?}", got.map(|g| g.err()));
+            None
+        }
+    }
+}
+
+/// Runs the lines of a file on the root. False if it's missing or any of them failed, and the rest still run.
+fn include(b: &Bootstrap, channels: &mut Channels, path: &str) -> bool {
+    let Some(memory) = from_file(b, path) else {
+        return false;
+    };
+    // They name channels for as long as there's a machine.
+    let text: &'static str = alloc::string::String::leak(read_module(memory));
+    let _ = sys::close(memory);
+    let mut ok = true;
+    for line in text.lines() {
+        let words: alloc::vec::Vec<&str> = line.split_whitespace().collect();
+        match words.first().copied() {
+            None => {}
+            Some(first) if first.starts_with('#') => {}
+            Some("channel") if words.len() == 2 => {
+                let (a, b) = sys::channel_create().unwrap();
+                channels.push((words[1], alloc::vec![b, a]));
+            }
+            Some("start" | "native") => ok &= start(b, channels, &words, None),
+            Some("wait") => ok &= wait(channels, &words),
+            Some("sleep") => sleep(&words),
+            _ => {
+                println!("{path}: unknown line {line:?}");
+                ok = false;
+            }
+        }
+    }
+    ok
 }
 
 /// A line's arguments: `@NAME=HANDLE` passes the next free end of channel NAME, or else a duplicate of init's
-/// own handle NAME (`module/...`, `display`), as bootstrap handle HANDLE; `%KEY=VALUE` passes a value, and
+/// own handle NAME (`module/...`, `display`), or for `@/PATH=HANDLE` a file on the root as memory, whose bytes
+/// mustn't be changed in place, as bootstrap handle HANDLE; `%KEY=VALUE` passes a value, and
 /// `%KEY=$NAME` init's own value NAME (the kernel's `display-width` and so on); the rest are arguments.
 fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
     let mut args = Args::default();
@@ -303,8 +352,13 @@ fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
             };
             args.values.push((alloc::string::String::from(k), alloc::string::String::from(v)));
         } else if let Some((chan, name)) = a.strip_prefix('@').and_then(|r| r.split_once('=')) {
-            let end = channels.iter_mut().find(|(n, _)| *n == chan).and_then(|(_, ends)| ends.pop());
-            match end.or_else(|| b.handle(chan).and_then(|h| sys::dup(h, rights::ALL).ok())) {
+            let end = if chan.starts_with('/') {
+                from_file(b, chan)
+            } else {
+                let end = channels.iter_mut().find(|(n, _)| *n == chan).and_then(|(_, ends)| ends.pop());
+                end.or_else(|| b.handle(chan).and_then(|h| sys::dup(h, rights::ALL).ok()))
+            };
+            match end {
                 Some(h) => args.handles.push((alloc::string::String::from(name), h)),
                 None => println!("init.conf: no free end of channel {chan} and no handle of that name"),
             }
@@ -384,25 +438,10 @@ fn read_module(h: Handle) -> alloc::string::String {
 
 /// Starts the Linux program `argv[0]` (a module) with a pcid connection, the line's handles and values in its
 /// bootstrap message.
-fn launch(b: &Bootstrap, args: &Args, pci: Handle) -> Option<Handle> {
+fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let argv: alloc::vec::Vec<&str> = args.argv.iter().map(|s| s.as_str()).collect();
-    // A path is a file on the root; anything else a boot module.
-    let img = if argv[0].starts_with('/') {
-        match b.handle("resource/system").map(|system| sys::unix_image(system, argv[0])) {
-            Some(Ok(img)) => img,
-            got => {
-                println!("init.conf: no program {}: {:?}", argv[0], got.map(|g| g.err()));
-                return None;
-            }
-        }
-    } else {
-        let Some(img) = b.handle(&alloc::format!("module/{}", argv[0])) else {
-            println!("init.conf: no module {}", argv[0]);
-            return None;
-        };
-        img
-    };
-    let boot = builder(args, Some(pci)).send().ok()?;
+    let img = image(b, argv[0])?;
+    let boot = builder(args, pci).send().ok()?;
     let env = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];
     match sys::spawn_linux(img, &argv, &env, Some(boot)) {
         Ok(p) => Some(p),
@@ -413,18 +452,28 @@ fn launch(b: &Bootstrap, args: &Args, pci: Handle) -> Option<Handle> {
     }
 }
 
-/// Starts a native module with explicit handles/values and an optional pcid connection.
+/// A path is a file on the root; anything else a boot module.
+fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
+    if program.starts_with('/') {
+        return from_file(b, program);
+    }
+    let image = b.handle(&alloc::format!("module/{program}"));
+    if image.is_none() {
+        println!("init.conf: no module {program}");
+    }
+    image
+}
+
+/// Starts a native program with explicit handles/values and an optional pcid connection.
 fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
-    let Some(img) = b.handle(&alloc::format!("module/{}", args.argv[0])) else {
-        println!("init.conf: no module {}", args.argv[0]);
-        return None;
-    };
+    let img = image(b, &args.argv[0])?;
     // A native program has no argument vector: the arguments are one value.
     let mut boot = builder(args, pci);
     if args.argv.len() > 1 {
         boot = boot.value("args", &args.argv[1..].join(" "));
     }
-    match bootstrap::spawn(img, &args.argv[0], boot, u64::MAX) {
+    let name = args.argv[0].rsplit('/').next().unwrap_or(&args.argv[0]);
+    match bootstrap::spawn(img, name, boot, u64::MAX) {
         Ok(process) => Some(process),
         Err(e) => {
             println!("{}: {e:?}", args.argv.join(" "));

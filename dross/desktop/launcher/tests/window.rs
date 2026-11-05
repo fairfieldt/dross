@@ -1,5 +1,5 @@
 use oscar_intl::Intl;
-use oscar_launcher::{Launcher, Outcome, Program, m, matches};
+use oscar_launcher::{Launcher, Outcome, Program, matches};
 use oscar_text::TextSystem;
 use oscar_ui::{BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
 use std::{fs, path::Path};
@@ -7,20 +7,20 @@ use std::{fs, path::Path};
 fn programs() -> Vec<Program> {
     vec![
         Program {
-            command: "terminal",
-            name: m::terminal(),
+            command: "terminal".into(),
+            name: "Terminal".into(),
         },
         Program {
-            command: "notepad",
-            name: m::notepad(),
+            command: "notepad".into(),
+            name: "Notepad".into(),
         },
         Program {
-            command: "oscar chat",
-            name: m::chat(),
+            command: "oscar chat".into(),
+            name: "Oscar".into(),
         },
         Program {
-            command: "doom",
-            name: m::doom(),
+            command: "doom".into(),
+            name: "Doom".into(),
         },
     ]
 }
@@ -179,4 +179,29 @@ fn clicking_a_row_starts_it() {
     ui.input(Input::Pointer { x, y, down: true });
     ui.input(Input::Pointer { x, y, down: false });
     assert_eq!(settle(&mut ui, &mut l), Outcome::Launch(1));
+}
+
+#[test]
+fn the_list_of_programs_says_how_to_start_each() {
+    let line = oscar_launcher::app_line("oscar-chat oscar-chat-gui native 520x400 network Oscar Chat").unwrap();
+    assert_eq!(line.command, "oscar-chat");
+    assert_eq!(line.program, "oscar-chat-gui");
+    assert!(line.native);
+    assert_eq!(line.size, (520, 400));
+    assert_eq!(line.reach, oscar_launcher::Reach::Network);
+    assert_eq!(line.name, "Oscar Chat");
+    let line = oscar_launcher::app_line("doom oscar-doom linux 640x400 - Doom").unwrap();
+    assert!(!line.native);
+    assert_eq!(line.reach, oscar_launcher::Reach::Nothing);
+    for bad in [
+        "",
+        "# a comment here native 1x1 - X",
+        "a b native 1x1 -",
+        "a b windows 1x1 - X",
+        "a b native wide - X",
+        "a b native 1x1 everything X",
+        "a ../b native 1x1 - X",
+    ] {
+        assert!(oscar_launcher::app_line(bad).is_none(), "{bad}");
+    }
 }

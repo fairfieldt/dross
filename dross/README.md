@@ -270,7 +270,8 @@ provided, comes from the disk. On a writable disk that includes `/tmp`, which is
 leaves `/tmp` in memory, 8 MiB a file. If the server doesn't report within MS (30 s by default), the boot stays
 on `rootfs.tar`, without which only the kernel's directories exist, and checks are marked failed. Only what reaches
 the disk has to be a boot module (init, pcid, usbd, fsd), since a program name starting with `/` is a file on the
-root. Without a `root` line nothing changes: QEMU tests and native-only images boot as they did.
+root, for `start` and `native`, and `@/PATH=NAME` hands a program a file on the root as memory. `include PATH` runs
+more lines from a file on the root; what they start has no PCI. Without a `root` line nothing changes: QEMU tests and native-only images boot as they did.
 
 `linux/mkroot.py IMAGE MIB SOURCE...` makes a root image from directories and tar files, for example
 `linux/mkroot.py target/root.img 2048 target/linux/rootfs.tar`. It works on regular files only; its help says how to

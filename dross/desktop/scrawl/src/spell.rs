@@ -22,9 +22,11 @@ fn folded(word: &str) -> String {
 }
 
 impl Dictionary {
+    /// A list read from a file may be padded with zeros to a whole page.
     pub fn new(words: &'static [u8]) -> Self {
+        let end = words.iter().rposition(|byte| *byte != 0).map_or(0, |at| at + 1);
         Self {
-            words,
+            words: &words[..end],
             own: BTreeSet::new(),
             ignored: BTreeSet::new(),
         }

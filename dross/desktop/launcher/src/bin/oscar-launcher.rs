@@ -4,8 +4,9 @@
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `server` for the
 //! chat, `webb3` for the webb3 client, `start`, a command to start at once, and `locale`.
 //! `services`, a view of the service broker: every start of a
-//! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds newer
-//! versions of the images, as `bin/VERSION/NAME` for this window protocol, read at each start. See `tools/ship.py`.
+//! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds the
+//! list of programs as `apps.conf`, read at each opening, and their images as `bin/VERSION/NAME` for this window protocol,
+//! read at each start. They take the place of what's built in. See `tools/ship.py`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -29,7 +30,7 @@ use oscar_desktop_native::windowd::{
     LAUNCHER_CONNECT, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
 };
 use oscar_intl::Intl;
-use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, WIDTH, m};
+use oscar_launcher::{HEIGHT, Launcher, Outcome, Program, Reach, WIDTH, app_line, m};
 use oscar_text::TextSystem;
 use oscar_text_native::map_font;
 use oscar_ui::{BackendError, Event, Ui, UiOptions};
@@ -114,6 +115,42 @@ const ENTRIES: &[Entry] = &[
         services: FILES,
     },
 ];
+/// A program that can be started, from either list.
+#[derive(Clone)]
+struct App {
+    command: String,
+    program: String,
+    name: String,
+    size: (u32, u32),
+    environment: Environment,
+    services: &'static [(&'static str, &'static str, u32)],
+}
+impl App {
+    fn from_entry(entry: &Entry, intl: &Intl) -> Self {
+        Self {
+            command: String::from(entry.command),
+            program: String::from(entry.module.trim_start_matches("module/")),
+            name: intl.format(&(entry.name)()),
+            size: entry.size,
+            environment: entry.environment,
+            services: entry.services,
+        }
+    }
+    fn from_line(line: oscar_launcher::AppLine) -> Self {
+        Self {
+            command: line.command,
+            program: line.program,
+            name: line.name,
+            size: line.size,
+            environment: if line.native { Environment::Native } else { Environment::Linux },
+            services: match line.reach {
+                Reach::Nothing => &[],
+                Reach::Files => FILES,
+                Reach::Network => NETWORK,
+            },
+        }
+    }
+}
 /// Python has no window of its own: it's the console of a terminal started with it.
 const TERMINAL: &str = "module/oscar-terminal";
 
@@ -126,7 +163,7 @@ struct Desktop<'a> {
     windowd: Handle,
     font_bytes: Vec<&'static [u8]>,
     tags: Vec<String>,
-    available: Vec<&'static Entry>,
+    available: Vec<App>,
     running: Vec<Handle>,
 }
 impl Desktop<'_> {
@@ -139,7 +176,7 @@ impl Desktop<'_> {
     }
 
     /// A new connection for this start of the program, for each service its entry names.
-    fn connect(&mut self, entry: &Entry, mut boot: Builder) -> Result<Builder, Error> {
+    fn connect(&mut self, entry: &App, mut boot: Builder) -> Result<Builder, Error> {
         let Some(broker) = &mut self.services else { return Ok(boot) };
         for (name, service, protocol) in entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
@@ -154,19 +191,7 @@ impl Desktop<'_> {
 
     /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
     fn shipped(&mut self, program: &str) -> Option<Handle> {
-        let until = || Deadline::from_now(Duration::from_secs(35));
-        let connection = self.services.as_mut()?.connect("programs", PROTOCOL_FILES, ENDPOINT_RIGHTS, until()).ok()?;
-        let mut programs = Directory::new(connection.endpoint).ok()?;
-        let path = format!("bin/{VERSION}/{program}");
-        let bytes = programs
-            .open(&path, open_flags::READ, until())
-            .and_then(|mut file| file.read_to_end(MAX_PROGRAM, until()))
-            .inspect_err(|error| {
-                if !matches!(error, FileError::NotFound) {
-                    println!("launcher: {path}: {error:?}");
-                }
-            })
-            .ok()?;
+        let bytes = self.read_shipped(&format!("bin/{VERSION}/{program}"))?;
         let size = (bytes.len() as u64).next_multiple_of(4096);
         let memory = sys::mem_create(size, 0).ok()?;
         let at = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).ok();
@@ -180,7 +205,40 @@ impl Desktop<'_> {
         Some(memory)
     }
 
-    fn start(&mut self, entry: &Entry) -> Result<(), Error> {
+    /// A file from the `programs` service, if it's there.
+    fn read_shipped(&mut self, path: &str) -> Option<Vec<u8>> {
+        let until = || Deadline::from_now(Duration::from_secs(35));
+        let connection = self.services.as_mut()?.connect("programs", PROTOCOL_FILES, ENDPOINT_RIGHTS, until()).ok()?;
+        let mut programs = Directory::new(connection.endpoint).ok()?;
+        programs
+            .open(path, open_flags::READ, until())
+            .and_then(|mut file| file.read_to_end(MAX_PROGRAM, until()))
+            .inspect_err(|error| {
+                if !matches!(error, FileError::NotFound) {
+                    println!("launcher: {path}: {error:?}");
+                }
+            })
+            .ok()
+    }
+
+    /// Finds out what can be started: the list on the disk, or else what's built in.
+    fn refresh(&mut self) {
+        if let Some(text) = self.read_shipped("apps.conf").and_then(|bytes| String::from_utf8(bytes).ok()) {
+            self.available = text.lines().filter_map(app_line).map(App::from_line).collect();
+            return;
+        }
+        let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
+        let intl = Intl::new(&tags);
+        let b = self.b;
+        self.available = ENTRIES
+            .iter()
+            .filter(|e| b.handle(e.module).is_some())
+            .filter(|e| e.command != "python" || b.handle(TERMINAL).is_some())
+            .map(|e| App::from_entry(e, &intl))
+            .collect();
+    }
+
+    fn start(&mut self, entry: &App) -> Result<(), Error> {
         let (ours, theirs) = sys::channel_create()?;
         if let Err(error) = sys::channel_write(self.windowd, LAUNCHER_CONNECT, &[theirs]) {
             let _ = sys::close(ours);
@@ -208,7 +266,7 @@ impl Desktop<'_> {
                 );
             }
         }
-        let granted = format!("grant/{}/", entry.module.trim_start_matches("module/"));
+        let granted = format!("grant/{}/", entry.program);
         let mut used = Vec::new();
         for (at, (name, handle)) in self.grants.iter().enumerate() {
             if let Some(name) = name.strip_prefix(&granted) {
@@ -223,9 +281,9 @@ impl Desktop<'_> {
         for at in used.into_iter().rev() {
             self.grants.remove(at);
         }
-        let program = entry.module.trim_start_matches("module/");
+        let program = entry.program.as_str();
         let shipped = self.shipped(program);
-        let image = shipped.or(self.b.handle(entry.module)).ok_or(Error::InvalidArgs)?;
+        let image = shipped.or(self.b.handle(&format!("module/{program}"))).ok_or(Error::InvalidArgs)?;
         let started = self.run(entry, boot, image, program);
         if let Some(memory) = shipped {
             let _ = sys::close(memory);
@@ -236,13 +294,18 @@ impl Desktop<'_> {
         started
     }
 
-    fn run(&mut self, entry: &Entry, boot: Builder, image: Handle, program: &str) -> Result<(), Error> {
+    fn run(&mut self, entry: &App, boot: Builder, image: Handle, program: &str) -> Result<(), Error> {
         // The window goes to the terminal, and the program gets the other end of the terminal's stream.
         if entry.command == "python" {
-            let terminal = self.b.handle(TERMINAL).ok_or(Error::InvalidArgs)?;
+            let shipped = self.shipped("oscar-terminal");
+            let terminal = shipped.or(self.b.handle(TERMINAL)).ok_or(Error::InvalidArgs)?;
             let (stream, console) = sys::channel_create()?;
             let window = boot.handle("terminal", stream).send()?;
-            self.running.push(sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX)?);
+            let started = sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX);
+            if let Some(memory) = shipped {
+                let _ = sys::close(memory);
+            }
+            self.running.push(started?);
             let python = self.connect(entry, Builder::default().handle("console", console))?.send()?;
             self.running.push(sys::spawn(image, program, Some(python), u64::MAX)?);
             return Ok(());
@@ -282,14 +345,15 @@ impl Desktop<'_> {
         self.available
             .iter()
             .map(|e| Program {
-                command: e.command,
-                name: (e.name)(),
+                command: e.command.clone(),
+                name: e.name.clone(),
             })
             .collect()
     }
 
     /// The window, until it's dismissed or something is chosen. A hot key while open closes it.
-    fn run_window(&mut self, notify: Handle) -> Result<Option<&'static Entry>, BackendError> {
+    fn run_window(&mut self, notify: Handle) -> Result<Option<App>, BackendError> {
+        self.refresh();
         let (ours, theirs) = sys::channel_create().map_err(|_| BackendError::Disconnected)?;
         sys::channel_write(self.windowd, LAUNCHER_CONNECT_CENTERED, &[theirs])
             .map_err(|_| BackendError::Disconnected)?;
@@ -315,7 +379,7 @@ impl Desktop<'_> {
                 event => match launcher.handle(&mut ui, event) {
                     Outcome::Stay => {}
                     Outcome::Dismiss => return Ok(None),
-                    Outcome::Launch(index) => return Ok(Some(self.available[index])),
+                    Outcome::Launch(index) => return Ok(Some(self.available[index].clone())),
                 },
             }
             if self.hot_key_pressed() {
@@ -347,11 +411,6 @@ fn main(bootstrap: Handle) -> i32 {
             font_bytes.push(map_font(*handle).expect("font"));
         }
     }
-    let available: Vec<&'static Entry> = ENTRIES
-        .iter()
-        .filter(|e| b.handle(e.module).is_some())
-        .filter(|e| e.command != "python" || b.handle(TERMINAL).is_some())
-        .collect();
     let tags = preferences(&b);
     let grants = b
         .handles
@@ -367,15 +426,17 @@ fn main(bootstrap: Handle) -> i32 {
         windowd,
         font_bytes,
         tags,
-        available,
+        available: Vec::new(),
         running: Vec::new(),
     };
+    desktop.refresh();
     println!("launcher: {} programs", desktop.available.len());
     let first = b
         .value("start")
-        .and_then(|c| ENTRIES.iter().find(|e| e.command == c));
+        .and_then(|c| desktop.available.iter().find(|e| e.command == c))
+        .cloned();
     if let Some(entry) = first
-        && let Err(error) = desktop.start(entry)
+        && let Err(error) = desktop.start(&entry)
     {
         println!("launcher: {} didn't start: {error:?}", entry.command);
     }
@@ -390,7 +451,7 @@ fn main(bootstrap: Handle) -> i32 {
         }
         match desktop.run_window(notify) {
             Ok(Some(entry)) => {
-                if let Err(error) = desktop.start(entry) {
+                if let Err(error) = desktop.start(&entry) {
                     println!("launcher: {} didn't start: {error:?}", entry.command);
                 }
             }

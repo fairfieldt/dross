@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ships a new version of a program to a running dross machine over SSH, with no new image. See README.md."""
+"""Ships programs and the rest of the desktop to a running dross machine over SSH, with no new image. See README.md."""
 import argparse, hashlib, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -8,16 +8,36 @@ dross = desktop.parent
 native = desktop / 'target/x86_64-unknown-none/release'
 musl = desktop / 'target/x86_64-unknown-linux-musl/release'
 NONE = ('--target', 'x86_64-unknown-none')
+MUSL = ('--target', 'x86_64-unknown-linux-musl')
 MUSL_ENV = {'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
             'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
-# Program: what builds it, where it lands, and what it needs in the environment.
+MUSL_LIBC = {'DROSS_MUSL_LIBC': str(Path.home() / 'dev/trashcan/dross/target/rootfs/lib/ld-musl-x86_64.so.1')}
+DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
+# Program: what builds it and where it lands. A list is cargo's arguments, a path a program to run, and None is built elsewhere.
 PROGRAMS = {
-    'oscar-scrawl': (('-p', 'oscar-scrawl', '--features', 'app', '--bins', *NONE), native, {}),
-    'oscar-notepad': (('-p', 'oscar-notepad', '--features', 'app', '--bins', *NONE), native, {}),
-    'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native, {}),
-    'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native, {}),
-    'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', '--target', 'x86_64-unknown-linux-musl'), musl, MUSL_ENV),
+    'oscar-scrawl': (('-p', 'oscar-scrawl', '--features', 'app', '--bins', *NONE), native),
+    'oscar-notepad': (('-p', 'oscar-notepad', '--features', 'app', '--bins', *NONE), native),
+    'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native),
+    'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
+    'oscar-term': (('-p', 'oscar-term', '--features', 'oscar-term/app', *MUSL), musl),
+    'oscar-doom': (None, musl),
+    'oscar-python': (dross / 'user/python/build.py', dross / 'target/micropython/cargo/x86_64-unknown-none/release'),
+    'oscar-terminal': (DESKTOP, native),
 }
+# The desktop itself: a new one runs after a reboot.
+CORE = {
+    'oscar-session': (DESKTOP, native),
+    'oscar-launcher': (('-p', 'oscar-launcher', '--features', 'native', '--bins', *NONE), native),
+    'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
+}
+FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
+         desktop / 'target/fonts/NotoSansCJKjp-Regular.otf']
+DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem'}
+KEY = Path.home() / '.config/oscar-webb3/key'
+
+
+def protocol_version():
+    return re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
 
 
 def remote(host, command, **kwargs):
@@ -27,49 +47,106 @@ def remote(host, command, **kwargs):
     return subprocess.run(ssh, check=True, **kwargs)
 
 
+def built(name, build, directory):
+    """The program's bytes, stripped, as the launcher reads all of them at each start."""
+    if isinstance(build, Path):
+        environment = MUSL_LIBC if build.name == 'build-musl.sh' else {}
+        subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], env={**os.environ, **environment},
+                       check=True, stdout=subprocess.DEVNULL)
+    elif build:
+        subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
+                       env={**os.environ, **(MUSL_ENV if build[-1].endswith('musl') else {})}, check=True, stderr=subprocess.DEVNULL)
+    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+    objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
+    with tempfile.NamedTemporaryFile() as stripped:
+        subprocess.run([objcopy, '--strip-all', directory / name, stripped.name], check=True)
+        return Path(stripped.name).read_bytes()
+
+
+def put(host, path, content, keep=False, mode=None):
+    """Replaces a file whole, once what it names is on the disk and checked. False if it was already the same."""
+    digest = hashlib.sha256(content).hexdigest()
+    folder, name = path.rsplit('/', 1)
+    new, previous = f'{folder}/.{name}.new', f'{path}.prev'
+    there = remote(host, f'sha256sum {path} 2>/dev/null || true', capture_output=True, text=True).stdout.split()
+    if there and there[0] == digest:
+        return False
+    remote(host, f'mkdir -p {folder} && cat > {new}', input=content)
+    arrived = remote(host, f'sha256sum {new}', capture_output=True, text=True).stdout.split()[0]
+    if arrived != digest:
+        remote(host, f'rm -f {new}')
+        sys.exit(f'the copy of {path} on {host} differs: {arrived}, not {digest}')
+    keeping = f'{{ ! test -e {path} || ln -f {path} {previous}; }} && ' if keep else ''
+    chmod = f'chmod {mode} {new} && ' if mode else ''
+    remote(host, f'{chmod}sync && {keeping}mv {new} {path} && sync')
+    return True
+
+
+def boot_lines(machine):
+    """What the machine's desktop runs, which init reads from the disk."""
+    fonts = '\n'.join(f'  @/oscar/fonts/{font.name}=file/{font.name} \\' for font in FONTS)
+    template = (desktop / f'oscar/desktop-{machine}.conf').read_text().replace('@FONTS@ \\', fonts)
+    # init reads one line to a program: the backslashes are for reading this.
+    return template.replace(' \\\n', ' ').replace('  ', ' ').replace('@VERSION@', protocol_version())
+
+
+def ship_system(host, machine):
+    version = protocol_version()
+    missing = [str(path) for path in [*FONTS, *DATA.values(), KEY] if not path.exists()]
+    if missing:
+        sys.exit(f'missing: {" ".join(missing)}')
+    changed = 0
+    for name, (build, directory) in {**CORE, **PROGRAMS}.items():
+        changed += put(host, f'/oscar/bin/{version}/{name}', built(name, build, directory), keep=True)
+    changed += put(host, '/oscar/bin/gpud', (dross / 'target/linux/gpud').read_bytes(), keep=True)
+    for font in FONTS:
+        changed += put(host, f'/oscar/fonts/{font.name}', font.read_bytes())
+    for name, path in DATA.items():
+        changed += put(host, f'/oscar/data/{name}', path.read_bytes())
+    changed += put(host, '/root/.oscar/webb3-key', KEY.read_bytes(), mode='600')
+    changed += put(host, '/oscar/apps.conf', (desktop / 'oscar/apps.conf').read_bytes())
+    changed += put(host, '/oscar/desktop.conf', boot_lines(machine).encode())
+    print(f'{changed} files changed. Reboot to use them.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('program', choices=sorted(PROGRAMS))
+    parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
     parser.add_argument('--host', default=os.environ.get('OSCAR_HOST'))
     what = parser.add_mutually_exclusive_group()
     what.add_argument('--rollback', action='store_true', help='back to the version before')
-    what.add_argument('--remove', action='store_true', help="back to the one built into the image")
+    what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
+    what.add_argument('--apps', action='store_true', help='just the list of programs, which applies at once')
+    what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
     args = parser.parse_args()
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
-    version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
-    folder = f'/oscar/bin/{version}'
+    if not (args.program or args.apps or args.system):
+        parser.error('name a program, or use --apps or --system')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
         sys.exit(f'{args.host} is running {running.strip()}, not dross')
-    path, new, previous = f'{folder}/{args.program}', f'{folder}/.{args.program}.new', f'{folder}/{args.program}.prev'
+    if args.system:
+        ship_system(args.host, args.system)
+        return
+    if args.apps:
+        put(args.host, '/oscar/apps.conf', (desktop / 'oscar/apps.conf').read_bytes())
+        print('The list of programs is shipped. The launcher shows it when it next opens.')
+        return
+    folder = f'/oscar/bin/{protocol_version()}'
+    path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'
+    after = 'Reboot to use it.' if args.program in CORE else 'Close it and open it again to use it.'
     if args.rollback:
         remote(args.host, f'test -e {previous} && mv {previous} {path} && sync')
-        print(f'{args.program} rolled back. Close it and open it again to use it.')
-        return
-    if args.remove:
+        print(f'{args.program} rolled back. {after}')
+    elif args.remove:
         remote(args.host, f'rm -f {path} {previous} && sync')
-        print(f'{args.program} removed. Close it and open it again to use the built-in one.')
-        return
-    build, directory, environment = PROGRAMS[args.program]
-    subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
-                   env={**os.environ, **environment}, check=True)
-    # Stripped as the image's are: the launcher reads all of it at each start.
-    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
-    objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
-    with tempfile.NamedTemporaryFile() as stripped:
-        subprocess.run([objcopy, '--strip-all', directory / args.program, stripped.name], check=True)
-        bytes = Path(stripped.name).read_bytes()
-    digest = hashlib.sha256(bytes).hexdigest()
-    remote(args.host, f'mkdir -p {folder} && cat > {new}', input=bytes)
-    arrived = remote(args.host, f'sha256sum {new}', capture_output=True, text=True).stdout.split()[0]
-    if arrived != digest:
-        remote(args.host, f'rm -f {new}')
-        sys.exit(f'the copy on {args.host} differs: {arrived}, not {digest}')
-    # The rename replaces it whole, once what it names is on the disk.
-    remote(args.host, f'sync && {{ ! test -e {path} || ln -f {path} {previous}; }} && mv {new} {path} && sync')
-    print(f'{args.program} shipped, {len(bytes)} bytes. Close it and open it again to use it.')
+        print(f'{args.program} removed. {after}')
+    else:
+        content = built(args.program, *{**CORE, **PROGRAMS}[args.program])
+        put(args.host, path, content, keep=True)
+        print(f'{args.program} shipped, {len(content)} bytes. {after}')
 
 
 if __name__ == '__main__':
