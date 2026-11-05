@@ -155,11 +155,24 @@ retained backing and refused before PCI or kernel entry. Stock SteamOS
 returned automatically. Boot120's earlier observer recorded zero reads, so
 its default GRBM words remain invalid. Sources, exact images and native logs
 are archived under `results/deck-20261104/{boot120,boot123}/`.
+Boot125 moved that same idle proof after the existing SMU notification and
+RLC stop. It still refused with 8,392 reads and the same first/last status;
+the ordering hypothesis is rejected and absent from the shared driver.
 
 Boot122's separate cold HDA probe found D0 with PCI Command0 and refused
 before BAR mapping because memory decode was off. It retained its PCI lease
 without hardware writes. This supplies no HDA inactivity or power-readiness
 proof; see `results/deck-20261104/boot122/`.
+Boot126 then verified INTx-mask/MSE-only command transitions while retaining
+BME0/MSIoff, and read GCTL0, WAKEEN0 and STATESTS0 through a read-only mapping.
+Its controller-reset observations support an isolated owner-policy proposal;
+no HDA power transition, runtime audio or S3 readiness was accepted.
+
+Boot124 rebuilt the complete canonical Wi-Fi image from merged source
+`17cb7c7`, including the framebuffer guard foundation with default unix-only
+kernel features. All 19 ELF modules had loaded differences from boot121, so
+the full graphics, GUI/PTY/cleanup and fresh 8 MiB-per-direction SSH checks
+were repeated and passed. Evidence is `results/deck-20261104/boot124/`.
 
 ## Hardware and recovery
 
