@@ -93,6 +93,54 @@ def burst(count):
     print(f"netload: burst of {count}: accepted {len(accepted)}", flush=True)
 
 
+def polled(pairs):
+    """An echo server like a real one: one thread, poll over all its connections. Each poll asks netd about every socket."""
+    import selectors
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(128)
+    selector = selectors.PollSelector()
+    selector.register(listener, selectors.EVENT_READ)
+    stop = []
+
+    def serve():
+        while not stop:
+            for key, _ in selector.select(0.2):
+                if key.fileobj is listener:
+                    selector.register(listener.accept()[0], selectors.EVENT_READ)
+                else:
+                    data = key.fileobj.recv(1024)
+                    if data:
+                        key.fileobj.sendall(data)
+                    else:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    clients = [socket.create_connection(listener.getsockname(), timeout=30) for _ in range(pairs)]
+    times = []
+    for _ in range(30):
+        start = time.perf_counter()
+        clients[0].sendall(b"x")
+        clients[0].recv(1)
+        times.append(time.perf_counter() - start)
+    times.sort()
+    start = time.perf_counter()
+    for c in clients:
+        c.sendall(b"y")
+        c.recv(1)
+    each = (time.perf_counter() - start) / pairs
+    for c in clients:
+        c.close()
+    stop.append(1)
+    thread.join()
+    listener.close()
+    print(f"netload: poll server, {pairs} clients: round trip median {times[15] * 1e6:.0f} us worst {times[-1] * 1e6:.0f} us, "
+          f"one from each {each * 1e6:.0f} us", flush=True)
+
+
 def measure(pairs):
     before = netd_kib()
     listener = socket.socket()
@@ -134,6 +182,9 @@ if __name__ == "__main__":
     for pairs in map(int, sys.argv[1:]):
         measure(pairs)
         # Closing connections hold their slots for up to five seconds.
+        time.sleep(6)
+    for pairs in (10, 100, 300):
+        polled(pairs)
         time.sleep(6)
     burst(4)
     burst(64)
