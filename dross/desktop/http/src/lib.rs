@@ -24,26 +24,49 @@ pub enum Error {
     Io(String),
     /// The server's bytes are not what HTTP allows, or exceed a limit.
     Protocol(&'static str),
+    /// Asked not to wait, this can't go on yet. Nothing is lost: call it again later.
+    WouldBlock,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::Connect(what) | Error::Io(what) => f.write_str(what),
             Error::Protocol(what) => f.write_str(what),
+            Error::WouldBlock => f.write_str("would block"),
         }
     }
 }
 
-/// A connection. `read` returns 0 at the end of the stream.
+/// A connection. `read` returns 0 at the end of the stream. With a zero timeout, `read` and `write` don't wait for the
+/// network: they return `Error::WouldBlock` until they can go on, and finish connecting along the way.
 pub trait Transport {
     fn read(&mut self, buffer: &mut [u8], timeout: Duration) -> Result<usize, Error>;
-    fn write_all(&mut self, bytes: &[u8], timeout: Duration) -> Result<(), Error>;
+    /// Sends some of `bytes`, at least one if it doesn't fail, and says how many.
+    fn write(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error>;
+    fn write_all(&mut self, mut bytes: &[u8], timeout: Duration) -> Result<(), Error> {
+        while !bytes.is_empty() {
+            match self.write(bytes, timeout)? {
+                0 => return Err(Error::Io(String::from("the connection took no bytes"))),
+                count => bytes = &bytes[count..],
+            }
+        }
+        Ok(())
+    }
+    /// After `Error::WouldBlock`, what would let this go on.
+    #[cfg(feature = "native")]
+    fn waiting_on(&self) -> Option<native::WaitingOn<'_>> {
+        None
+    }
 }
 
 /// Makes connections to `HOST:PORT`.
 pub trait Connector {
     type Stream: Transport;
     fn connect(&mut self, address: &str, timeout: Duration) -> Result<Self::Stream, Error>;
+    /// Starts a connection that finishes as its stream is used with a zero timeout. By default, it waits for it here.
+    fn begin(&mut self, address: &str, timeout: Duration) -> Result<Self::Stream, Error> {
+        self.connect(address, timeout)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +92,19 @@ pub fn send<C: Connector>(
     timeouts: Timeouts,
 ) -> Result<Response<C::Stream>, Error> {
     let mut stream = connector.connect(address, timeouts.connect)?;
+    stream.write_all(&request_bytes(address, request), timeouts.write)?;
+    Response::read_head(stream, timeouts.read)
+}
+
+/// Starts a request that goes as far as it can each time something asks more of its `Response`, never waiting:
+/// `advance` until its head is there, then `read` or `read_line_cut`, which return `Error::WouldBlock` until they can go
+/// on. A connection takes up to `connect` to be made.
+pub fn begin<C: Connector>(connector: &mut C, address: &str, request: &Request, connect: Duration) -> Result<Response<C::Stream>, Error> {
+    let stream = connector.begin(address, connect)?;
+    Ok(Response::new(stream, Duration::ZERO, request_bytes(address, request)))
+}
+
+fn request_bytes(address: &str, request: &Request) -> Vec<u8> {
     let mut head = format!("{} {} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n", request.method, request.path);
     for (name, value) in request.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -79,8 +115,7 @@ pub fn send<C: Connector>(
     head.push_str("\r\n");
     let mut bytes = head.into_bytes();
     bytes.extend_from_slice(request.body.unwrap_or(&[]));
-    stream.write_all(&bytes, timeouts.write)?;
-    Response::read_head(stream, timeouts.read)
+    bytes
 }
 
 enum Framing {
@@ -102,11 +137,23 @@ pub struct Response<T> {
     /// Body bytes not yet returned, at `body[body_at..]`.
     body: Vec<u8>,
     body_at: usize,
+    /// Request bytes not yet sent, at `outgoing[sent..]`.
+    outgoing: Vec<u8>,
+    sent: usize,
+    /// The head so far.
+    head_done: bool,
+    head_lines: usize,
+    chunked: bool,
+    length: Option<usize>,
+    /// The start of a line `read_line_cut` is still reading.
+    line: Vec<u8>,
+    /// Bytes sent and received so far.
+    moved: u64,
 }
 
 impl<T: Transport> Response<T> {
-    fn read_head(stream: T, timeout: Duration) -> Result<Self, Error> {
-        let mut response = Self {
+    fn new(stream: T, timeout: Duration, outgoing: Vec<u8>) -> Self {
+        Self {
             status: 0,
             status_line: String::new(),
             stream,
@@ -116,36 +163,78 @@ impl<T: Transport> Response<T> {
             framing: Framing::UntilClose,
             body: Vec::new(),
             body_at: 0,
-        };
-        let line = response.raw_line()?.ok_or(Error::Protocol("no response from the server"))?;
-        response.status_line = String::from_utf8_lossy(&line).into_owned();
-        response.status = response
-            .status_line
-            .split_ascii_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse().ok())
-            .ok_or(Error::Protocol("bad status line"))?;
-        let (mut chunked, mut length) = (false, None);
-        for _ in 0..MAX_HEADERS {
-            let line = response.raw_line()?.ok_or(Error::Protocol("short head"))?;
+            outgoing,
+            sent: 0,
+            head_done: false,
+            head_lines: 0,
+            chunked: false,
+            length: None,
+            line: Vec::new(),
+            moved: 0,
+        }
+    }
+
+    fn read_head(stream: T, timeout: Duration) -> Result<Self, Error> {
+        let mut response = Self::new(stream, timeout, Vec::new());
+        response.advance()?;
+        Ok(response)
+    }
+
+    /// Sends what's left of the request and reads what's left of the response's head.
+    pub fn advance(&mut self) -> Result<(), Error> {
+        while self.sent < self.outgoing.len() {
+            let count = self.stream.write(&self.outgoing[self.sent..], self.timeout)?;
+            if count == 0 {
+                return Err(Error::Io(String::from("the connection took no bytes")));
+            }
+            self.sent += count;
+            self.moved += count as u64;
+        }
+        while !self.head_done {
+            if self.status_line.is_empty() {
+                let line = self.raw_line()?.ok_or(Error::Protocol("no response from the server"))?;
+                self.status_line = String::from_utf8_lossy(&line).into_owned();
+                self.status = self
+                    .status_line
+                    .split_ascii_whitespace()
+                    .nth(1)
+                    .and_then(|code| code.parse().ok())
+                    .ok_or(Error::Protocol("bad status line"))?;
+            }
+            if self.head_lines == MAX_HEADERS {
+                return Err(Error::Protocol("too many headers"));
+            }
+            let line = self.raw_line()?.ok_or(Error::Protocol("short head"))?;
+            self.head_lines += 1;
             if line.is_empty() {
                 // Chunking takes precedence over a Content-Length.
-                response.framing = match (chunked, length) {
+                self.framing = match (self.chunked, self.length) {
                     (true, _) => Framing::Chunked { left: 0, done: false },
                     (false, Some(left)) => Framing::Sized { left },
                     (false, None) => Framing::UntilClose,
                 };
-                return Ok(response);
+                self.head_done = true;
+                break;
             }
             let line = String::from_utf8_lossy(&line);
             let Some((name, value)) = line.split_once(':') else { continue };
             let value = value.trim();
-            chunked |= name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked");
+            self.chunked |= name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked");
             if name.eq_ignore_ascii_case("content-length") {
-                length = Some(value.parse().map_err(|_| Error::Protocol("bad content length"))?);
+                self.length = Some(value.parse().map_err(|_| Error::Protocol("bad content length"))?);
             }
         }
-        Err(Error::Protocol("too many headers"))
+        Ok(())
+    }
+
+    /// Bytes sent and received so far.
+    pub fn moved(&self) -> u64 {
+        self.moved
+    }
+
+    /// The connection, to see what it is waiting on.
+    pub fn stream(&self) -> &T {
+        &self.stream
     }
 
     pub fn status(&self) -> u16 {
@@ -166,7 +255,9 @@ impl<T: Transport> Response<T> {
         self.raw.resize(used + READ_SIZE, 0);
         let count = self.stream.read(&mut self.raw[used..], self.timeout);
         self.raw.truncate(used + *count.as_ref().unwrap_or(&0));
-        Ok(count? != 0)
+        let count = count?;
+        self.moved += count as u64;
+        Ok(count != 0)
     }
 
     /// A line without its line ending, or `None` at the end of the stream with nothing read.
@@ -241,6 +332,8 @@ impl<T: Transport> Response<T> {
                         self.framing = Framing::Chunked { left: 0, done: true };
                         return Ok(false);
                     }
+                    // The size line is gone now, whatever becomes of the read below.
+                    self.framing = Framing::Chunked { left, done: false };
                 }
                 let piece = self.raw_read(left.min(READ_SIZE))?.to_vec();
                 if piece.is_empty() {
@@ -290,9 +383,9 @@ impl<T: Transport> Response<T> {
     /// The next line of the body, without its line ending, keeping at most `maximum` bytes of it. For a stream,
     /// where a line too long to keep can be dropped by its reader. `None` at the end of the body.
     pub fn read_line_cut(&mut self, maximum: usize) -> Result<Option<Vec<u8>>, Error> {
-        let mut line = Vec::new();
         loop {
             if self.body_at == self.body.len() && !self.fill_body()? {
+                let line = core::mem::take(&mut self.line);
                 return Ok(if line.is_empty() { None } else { Some(trim_line_end(&line).to_vec()) });
             }
             let rest = &self.body[self.body_at..];
@@ -300,10 +393,11 @@ impl<T: Transport> Response<T> {
                 Some(at) => (&rest[..at], true),
                 None => (rest, false),
             };
-            let room = maximum.saturating_sub(line.len());
-            line.extend_from_slice(&piece[..piece.len().min(room)]);
+            let room = maximum.saturating_sub(self.line.len());
+            self.line.extend_from_slice(&piece[..piece.len().min(room)]);
             self.body_at += piece.len() + found as usize;
             if found {
+                let line = core::mem::take(&mut self.line);
                 return Ok(Some(trim_line_end(&line).to_vec()));
             }
         }
@@ -349,9 +443,9 @@ mod tests {
             self.at += count;
             Ok(count)
         }
-        fn write_all(&mut self, bytes: &[u8], _: Duration) -> Result<(), Error> {
+        fn write(&mut self, bytes: &[u8], _: Duration) -> Result<usize, Error> {
             self.written.extend_from_slice(bytes);
-            Ok(())
+            Ok(bytes.len())
         }
     }
     struct OneScript(Vec<u8>, usize);
@@ -421,6 +515,73 @@ mod tests {
         assert_eq!(body.read_line_cut(4).unwrap().unwrap(), b"more");
         assert_eq!(body.read_line_cut(4).unwrap().unwrap(), b"next");
         assert_eq!(body.read_line_cut(4).unwrap(), None);
+    }
+
+    /// A connection that has nothing ready before every piece, and takes one byte at a time.
+    struct Stingy {
+        bytes: Vec<u8>,
+        at: usize,
+        ready: bool,
+        written: Vec<u8>,
+    }
+    impl Transport for Stingy {
+        fn read(&mut self, buffer: &mut [u8], _: Duration) -> Result<usize, Error> {
+            self.ready = !self.ready;
+            if !self.ready {
+                return Err(Error::WouldBlock);
+            }
+            let count = buffer.len().min(1).min(self.bytes.len() - self.at);
+            buffer[..count].copy_from_slice(&self.bytes[self.at..self.at + count]);
+            self.at += count;
+            Ok(count)
+        }
+        fn write(&mut self, bytes: &[u8], _: Duration) -> Result<usize, Error> {
+            self.ready = !self.ready;
+            if !self.ready {
+                return Err(Error::WouldBlock);
+            }
+            self.written.push(bytes[0]);
+            Ok(1)
+        }
+    }
+
+    fn stingy(bytes: &[u8]) -> Response<Stingy> {
+        let stream = Stingy { bytes: bytes.to_vec(), at: 0, ready: false, written: Vec::new() };
+        let mut response = Response::new(stream, Duration::ZERO, b"GET / HTTP/1.1\r\n\r\n".to_vec());
+        while response.advance() == Err(Error::WouldBlock) {}
+        response
+    }
+
+    #[test]
+    fn nothing_is_lost_or_sent_twice_when_it_has_to_wait() {
+        let chunks = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\none\n\r\n3\r\ntwo\r\n1\r\n\n\r\n0\r\n\r\n";
+        let mut response = stingy(chunks);
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.stream.written, b"GET / HTTP/1.1\r\n\r\n");
+        let mut lines = Vec::new();
+        loop {
+            match response.read_line_cut(100) {
+                Err(Error::WouldBlock) => {}
+                Ok(Some(line)) => lines.push(line),
+                Ok(None) => break,
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(lines, [&b"one"[..], b"two"]);
+        for reply in [&b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd"[..], b"HTTP/1.1 200 OK\r\n\r\nabcd"] {
+            let mut response = stingy(reply);
+            let (mut all, mut piece) = (Vec::new(), [0; 8]);
+            loop {
+                match response.read(&mut piece) {
+                    Err(Error::WouldBlock) => {}
+                    Ok(0) => break,
+                    Ok(count) => all.extend_from_slice(&piece[..count]),
+                    Err(other) => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(all, b"abcd");
+            assert_eq!(response.moved(), reply.len() as u64 + 18);
+        }
     }
 
     #[test]

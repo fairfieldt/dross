@@ -35,6 +35,9 @@ loop {
 With 64 sockets on one thread, under KVM, an echo takes about 270 µs with an observer
 per socket, 170 µs with `watch` on what netd publishes, and 115 µs with `read_async` too.
 
+webb3's network thread, `desktop/webb3/src/net.rs`, works this way, with one queue for
+its connections, its timeouts and the requests other threads post to it.
+
 ## Handles and messages
 
 `owned::Channel`, `Memory`, `Process`, `Timer` and `EventQueue` own their handles

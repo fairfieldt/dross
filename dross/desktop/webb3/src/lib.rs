@@ -1,5 +1,5 @@
 //! A webb3 client: tasks, what they say, the inbox, and starting new tasks. `window` is the
-//! window's logic, `net` talks to the server on threads of its own, and the program in
+//! window's logic, `net` talks to the server on a thread of its own, and the program in
 //! `bin/oscar-webb3.rs` joins them.
 #![cfg_attr(not(feature = "std"), no_std)]
 

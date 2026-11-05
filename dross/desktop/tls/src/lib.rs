@@ -80,28 +80,44 @@ pub struct TlsConnector<C> {
     pub peer: Option<String>,
 }
 
-impl<C: Connector> Connector for TlsConnector<C> {
-    type Stream = TlsStream<C::Stream>;
-    fn connect(&mut self, address: &str, timeout: Duration) -> Result<Self::Stream, Error> {
+impl<C: Connector> TlsConnector<C> {
+    /// A stream with its handshake still to do, over whatever `connect` makes.
+    fn stream(
+        &mut self,
+        address: &str,
+        connect: impl FnOnce(&mut C, &str) -> Result<C::Stream, Error>,
+    ) -> Result<TlsStream<C::Stream>, Error> {
         let failed = |why: String| Error::Connect(format!("can't connect to {address}: {why}"));
         let (host, _) = address.rsplit_once(':').ok_or_else(|| failed(String::from("no port")))?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let name = ServerName::try_from(host.to_string()).map_err(|e| failed(e.to_string()))?;
         let connection = UnbufferedClientConnection::new(self.config.clone(), name).map_err(|e| failed(e.to_string()))?;
-        let inner = self.inner.connect(self.peer.as_deref().unwrap_or(address), timeout)?;
-        let mut stream = TlsStream {
+        let inner = connect(&mut self.inner, self.peer.as_deref().unwrap_or(address))?;
+        Ok(TlsStream {
             connection,
             inner,
             incoming: vec![0; INCOMING],
             incoming_used: 0,
             outgoing: vec![0; READ_SIZE],
             outgoing_used: 0,
+            outgoing_sent: 0,
             plain: Vec::new(),
             plain_at: 0,
             closed: false,
-        };
-        stream.pump(&mut Goal::Handshake, timeout).map_err(|e| failed(e.to_string()))?;
+            handshake: Some(address.to_string()),
+        })
+    }
+}
+
+impl<C: Connector> Connector for TlsConnector<C> {
+    type Stream = TlsStream<C::Stream>;
+    fn connect(&mut self, address: &str, timeout: Duration) -> Result<Self::Stream, Error> {
+        let mut stream = self.stream(address, |inner, peer| inner.connect(peer, timeout))?;
+        stream.finish_handshake(timeout)?;
         Ok(stream)
+    }
+    fn begin(&mut self, address: &str, timeout: Duration) -> Result<Self::Stream, Error> {
+        self.stream(address, |inner, peer| inner.begin(peer, timeout))
     }
 }
 
@@ -120,17 +136,50 @@ pub struct TlsStream<T> {
     inner: T,
     incoming: Vec<u8>,
     incoming_used: usize,
+    /// Records to send, of which `outgoing[outgoing_sent..outgoing_used]` are still to go.
     outgoing: Vec<u8>,
     outgoing_used: usize,
+    outgoing_sent: usize,
     plain: Vec<u8>,
     plain_at: usize,
     closed: bool,
+    /// Where to, while the handshake isn't finished.
+    handshake: Option<String>,
 }
 
 impl<T: Transport> TlsStream<T> {
+    /// Sends the records waiting, which go before anything else this connection does.
+    fn flush(&mut self, timeout: Duration) -> Result<(), Error> {
+        while self.outgoing_sent < self.outgoing_used {
+            match self.inner.write(&self.outgoing[self.outgoing_sent..self.outgoing_used], timeout)? {
+                0 => return Err(Error::Io(String::from("TLS: the connection took no bytes"))),
+                count => self.outgoing_sent += count,
+            }
+        }
+        self.outgoing_sent = 0;
+        self.outgoing_used = 0;
+        Ok(())
+    }
+
+    /// A handshake that fails, unlike one that has to wait, means no connection.
+    fn finish_handshake(&mut self, timeout: Duration) -> Result<(), Error> {
+        let Some(address) = &self.handshake else { return Ok(()) };
+        let address = address.clone();
+        match self.pump(&mut Goal::Handshake, timeout) {
+            Ok(()) => {
+                self.handshake = None;
+                Ok(())
+            }
+            // Its connection failing says that for itself.
+            Err(e @ (Error::WouldBlock | Error::Connect(_))) => Err(e),
+            Err(e) => Err(Error::Connect(format!("can't connect to {address}: {e}"))),
+        }
+    }
+
     fn pump(&mut self, goal: &mut Goal, timeout: Duration) -> Result<(), Error> {
         let tls = |e: rustls::Error| Error::Io(format!("TLS: {e}"));
         loop {
+            self.flush(timeout)?;
             let UnbufferedStatus { mut discard, state } =
                 self.connection.process_tls_records(&mut self.incoming[..self.incoming_used]);
             let mut done = false;
@@ -156,11 +205,8 @@ impl<T: Transport> TlsStream<T> {
                         Err(e) => return Err(Error::Io(format!("TLS: {e}"))),
                     }
                 },
-                ConnectionState::TransmitTlsData(transmit) => {
-                    self.inner.write_all(&self.outgoing[..self.outgoing_used], timeout)?;
-                    self.outgoing_used = 0;
-                    transmit.done();
-                }
+                // They go first thing next time round, once what was read has been discarded.
+                ConnectionState::TransmitTlsData(transmit) => transmit.done(),
                 ConnectionState::BlockedHandshake => need_more = true,
                 ConnectionState::WriteTraffic(mut writer) => match goal {
                     Goal::Handshake => done = true,
@@ -173,7 +219,7 @@ impl<T: Transport> TlsStream<T> {
                                 Err(e) => return Err(Error::Io(format!("TLS: {e}"))),
                             }
                         };
-                        self.inner.write_all(&self.outgoing[..count], timeout)?;
+                        self.outgoing_used = count;
                         done = true;
                     }
                 },
@@ -193,7 +239,11 @@ impl<T: Transport> TlsStream<T> {
                 self.incoming_used -= discard;
             }
             if done {
-                return Ok(());
+                // What was encrypted has been accepted. If it can't go now, it goes before the next thing does.
+                return match self.flush(timeout) {
+                    Err(Error::WouldBlock) => Ok(()),
+                    result => result,
+                };
             }
             if need_more {
                 if self.incoming_used == self.incoming.len() {
@@ -212,6 +262,7 @@ impl<T: Transport> TlsStream<T> {
 
 impl<T: Transport> Transport for TlsStream<T> {
     fn read(&mut self, buffer: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        self.finish_handshake(timeout)?;
         while self.plain_at == self.plain.len() {
             self.plain.clear();
             self.plain_at = 0;
@@ -225,8 +276,14 @@ impl<T: Transport> Transport for TlsStream<T> {
         self.plain_at += count;
         Ok(count)
     }
-    fn write_all(&mut self, bytes: &[u8], timeout: Duration) -> Result<(), Error> {
-        self.pump(&mut Goal::Write(bytes), timeout)
+    fn write(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error> {
+        self.finish_handshake(timeout)?;
+        self.pump(&mut Goal::Write(bytes), timeout)?;
+        Ok(bytes.len())
+    }
+    #[cfg(feature = "native")]
+    fn waiting_on(&self) -> Option<oscar_http::native::WaitingOn<'_>> {
+        self.inner.waiting_on()
     }
 }
 
@@ -250,6 +307,12 @@ impl<C: Connector> Connector for MaybeTls<C> {
             MaybeTls::Tls(inner) => inner.connect(address, timeout).map(|stream| MaybeTlsStream::Tls(Box::new(stream))),
         }
     }
+    fn begin(&mut self, address: &str, timeout: Duration) -> Result<Self::Stream, Error> {
+        match self {
+            MaybeTls::Plain(inner) => inner.begin(address, timeout).map(MaybeTlsStream::Plain),
+            MaybeTls::Tls(inner) => inner.begin(address, timeout).map(|stream| MaybeTlsStream::Tls(Box::new(stream))),
+        }
+    }
 }
 
 impl<T: Transport> Transport for MaybeTlsStream<T> {
@@ -259,10 +322,23 @@ impl<T: Transport> Transport for MaybeTlsStream<T> {
             MaybeTlsStream::Tls(inner) => inner.read(buffer, timeout),
         }
     }
+    fn write(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error> {
+        match self {
+            MaybeTlsStream::Plain(inner) => inner.write(bytes, timeout),
+            MaybeTlsStream::Tls(inner) => inner.write(bytes, timeout),
+        }
+    }
     fn write_all(&mut self, bytes: &[u8], timeout: Duration) -> Result<(), Error> {
         match self {
             MaybeTlsStream::Plain(inner) => inner.write_all(bytes, timeout),
             MaybeTlsStream::Tls(inner) => inner.write_all(bytes, timeout),
+        }
+    }
+    #[cfg(feature = "native")]
+    fn waiting_on(&self) -> Option<oscar_http::native::WaitingOn<'_>> {
+        match self {
+            MaybeTlsStream::Plain(inner) => inner.waiting_on(),
+            MaybeTlsStream::Tls(inner) => inner.waiting_on(),
         }
     }
 }
@@ -288,11 +364,29 @@ mod tests {
     struct TcpTransport(TcpStream);
     impl Transport for TcpTransport {
         fn read(&mut self, buffer: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+            if timeout.is_zero() {
+                self.0.set_nonblocking(true).unwrap();
+                let result = Read::read(&mut self.0, buffer);
+                self.0.set_nonblocking(false).unwrap();
+                return result.map_err(|e| match e.kind() {
+                    std::io::ErrorKind::WouldBlock => Error::WouldBlock,
+                    _ => Error::Io(e.to_string()),
+                });
+            }
             self.0.set_read_timeout(Some(timeout)).unwrap();
             Read::read(&mut self.0, buffer).map_err(|e| Error::Io(e.to_string()))
         }
-        fn write_all(&mut self, bytes: &[u8], _: Duration) -> Result<(), Error> {
-            Write::write_all(&mut self.0, bytes).map_err(|e| Error::Io(e.to_string()))
+        fn write(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error> {
+            if timeout.is_zero() {
+                self.0.set_nonblocking(true).unwrap();
+                let result = Write::write(&mut self.0, bytes);
+                self.0.set_nonblocking(false).unwrap();
+                return result.map_err(|e| match e.kind() {
+                    std::io::ErrorKind::WouldBlock => Error::WouldBlock,
+                    _ => Error::Io(e.to_string()),
+                });
+            }
+            Write::write(&mut self.0, bytes).map_err(|e| Error::Io(e.to_string()))
         }
     }
     impl Connector for Tcp {
@@ -391,6 +485,49 @@ mod tests {
         assert_eq!(&all[..5], b"hello");
         assert_eq!(&all[5..], &tail[..]);
         assert!(server.join().unwrap());
+    }
+
+    /// Calls `step` until it doesn't have to wait.
+    fn patiently<R>(mut step: impl FnMut() -> Result<R, Error>) -> Result<R, Error> {
+        loop {
+            match step() {
+                Err(Error::WouldBlock) => thread::sleep(Duration::from_millis(1)),
+                result => return result,
+            }
+        }
+    }
+
+    #[test]
+    fn the_handshake_and_data_go_on_without_waiting() {
+        let authority = authority();
+        let tail = vec![7; 100_000];
+        let (address, server) = serve(&authority, "good.test", 2035, tail.clone(), true);
+        let mut stream = client(&authority, june_2030).begin(&address, TIMEOUT).unwrap();
+        assert!(stream.handshake.is_some());
+        patiently(|| stream.write(b"hello", Duration::ZERO)).unwrap();
+        let mut all = Vec::new();
+        let mut piece = [0; 4096];
+        loop {
+            let count = patiently(|| stream.read(&mut piece, Duration::ZERO)).unwrap();
+            if count == 0 {
+                break;
+            }
+            all.extend_from_slice(&piece[..count]);
+        }
+        assert_eq!(&all[..5], b"hello");
+        assert_eq!(&all[5..], &tail[..]);
+        assert!(server.join().unwrap());
+    }
+
+    #[test]
+    fn a_handshake_that_fails_without_waiting_means_no_connection() {
+        let (ours, theirs) = (authority(), authority());
+        let (address, _server) = serve(&theirs, "good.test", 2035, vec![], true);
+        let mut stream = client(&ours, june_2030).begin(&address, TIMEOUT).unwrap();
+        match patiently(|| stream.write(b"hello", Duration::ZERO)) {
+            Err(Error::Connect(why)) => assert!(why.contains("certificate"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

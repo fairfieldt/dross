@@ -536,6 +536,84 @@ def webb3(tls=None):
     print('webb3: ok')
 
 
+def webb3_net(tls=False):
+    """webb3's network thread against a server that fails each way it can: `oscar-webb3-netcheck`, with no window. What
+    the program can't see, this checks at the server's end."""
+    sys.path.insert(0, str(here))
+    import fake_webb3
+    destination = desktop / 'target/ui-webb3-net'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app',
+        '--bin', 'oscar-webb3-netcheck', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [('oscar-webb3-netcheck', native / 'oscar-webb3-netcheck')]
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    grant = ''
+    served = {}
+    if tls:
+        trusted, certificate, private, _ = certificates(destination, fake_webb3.NAME)
+        modules.append(('webb3-ca', trusted))
+        grant = '@module/webb3-ca=ca %epoch=$boot-epoch'
+        served = {'certificate': certificate, 'key': private}
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    server = fake_webb3.FaultServer(**served)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # On loopback, as the server is: QEMU's user network connects from this machine for the guest's 10.0.2.2.
+    with socket.socket() as closed:
+        closed.bind(('127.0.0.1', 0))
+        closed_port = closed.getsockname()[1]
+    silent = socket.socket()
+    silent.bind(('127.0.0.1', 0))
+    silent.listen(16)
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-webb3-net-init.conf').read_text().replace('TLS', grant).replace('DNSPORT', str(server.dns.port))
+                    .replace('PORT', str(server.port)).replace('CLOSED', str(closed_port)).replace('SILENT', str(silent.getsockname()[1])))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    machine = NetworkedMachine(destination)
+    log = machine.log
+    text = lambda: log.read_text(errors='replace')
+    machine.until('it to let everything go', lambda: 'netcheck: dropping' in text())
+    dropping = time.monotonic()
+    machine.until('it to finish', lambda: 'netcheck: done' in text())
+    finished = time.monotonic()
+    machine.qemu.kill()
+    machine.qemu.wait(timeout=30)
+    report = text()
+    for line in report.splitlines():
+        if 'netcheck:' in line:
+            print(line[line.index('netcheck:'):])
+    wrong = []
+    if 'netcheck: done, 0 failed' not in report or any('webb3' in line and 'panic' in line for line in report.splitlines()):
+        wrong.append('the program reported a failure')
+    alphabet = bytes(range(ord('a'), ord('z') + 1))
+    if not server.big or json.loads(server.big)['payload']['content'][0]['text'].encode() != (alphabet * (161320))[:4 << 20]:
+        wrong.append('the big request did not arrive whole')
+    # One stream at a time, and an old one goes when the next opens, well before its next keep-alive would show it.
+    times = server.times
+    leaving_closed, next_opened = times.get(('sessions=leaving', 'closed')), times.get(('sessions=next', 'opened'))
+    if not leaving_closed or not next_opened or abs(leaving_closed - next_opened) > 3:
+        wrong.append(f'the stream of a task it left stayed open: {times}')
+    flood_closed, after_opened = times.get(('sessions=flood', 'closed')), times.get(('sessions=after', 'opened'))
+    if not flood_closed or not after_opened or abs(flood_closed - after_opened) > 3:
+        wrong.append(f'closing with data unread left its sender going: {times}')
+    for name in ['/api/blobs/hold', 'hold', 'sessions=hold']:
+        closed_at = times.get((name, 'closed'))
+        if not closed_at or closed_at < dropping - 1 or closed_at > finished - 1:
+            wrong.append(f'{name} was not closed when it should be: {closed_at} after dropping at {dropping}, finishing at {finished}')
+    if server.seen('GET', '/api/machines/queued/'):
+        wrong.append('it asked for what was only queued')
+    if wrong:
+        raise SystemExit(f'webb3-net failed: {wrong}; see {log}')
+    print('webb3-net: ok')
+
+
 def chat_network():
     """The native chat window against a fake server it finds by name, through the e1000 and Netstack3. Its only
     network authority is connect and resolver capabilities; this image has no Linux socket service."""
@@ -806,6 +884,10 @@ def main():
         return webb3('good')
     if '--webb3-untrusted' in sys.argv:
         return webb3('other')
+    if '--webb3-net' in sys.argv:
+        return webb3_net()
+    if '--webb3-net-tls' in sys.argv:
+        return webb3_net(tls=True)
     # With --chat, the real chat program, with no server to reach. With --demo, the demo beside
     # Doom, with a short hold. Otherwise the toolkit check.
     chat = '--chat' in sys.argv
