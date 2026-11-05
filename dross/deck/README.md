@@ -140,6 +140,23 @@ and runtime policy, PM test controls and trace settings were restored. This
 does not prove D0 throughout or establish the native performance-gap cause.
 Evidence is `results/deck-20261104/gpu-devices-reference-1/live-capture-3/`.
 
+Boot123 captured the intermittent post-GFX-shutdown idle refusal with the
+correct installed register-read path: 8,399 predicate reads remained busy;
+the first and last GRBM_STATUS words were both `0xa0003028`. The GC10.3 fields
+report CP_BUSY and GUI_ACTIVE, while the defined shader-engine busy fields
+are clear. This does not establish continuing shader work or its cause.
+SMUIO snapshots before shutdown and at refusal both reported state2
+(not GFXOFF); they do not prove the state throughout the interval. The driver
+retained backing and refused before PCI or kernel entry. Stock SteamOS
+returned automatically. Boot120's earlier observer recorded zero reads, so
+its default GRBM words remain invalid. Sources, exact images and native logs
+are archived under `results/deck-20261104/{boot120,boot123}/`.
+
+Boot122's separate cold HDA probe found D0 with PCI Command0 and refused
+before BAR mapping because memory decode was off. It retained its PCI lease
+without hardware writes. This supplies no HDA inactivity or power-readiness
+proof; see `results/deck-20261104/boot122/`.
+
 ## Hardware and recovery
 
 Test unit: Jupiter LCD, BIOS F7A0131, AMD Van Gogh `1002:163f`, eight logical CPUs.
