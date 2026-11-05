@@ -25,6 +25,10 @@ impl ToolKind {
             ToolKind::Spelling => m::spell_title(),
         }
     }
+    /// Whether it opens on top of the page. The ones that work with the page stay beside it if there's room.
+    pub fn over_page(self) -> bool {
+        matches!(self, ToolKind::Open | ToolKind::SaveAs | ToolKind::Picture)
+    }
     /// Its window's size.
     pub fn size(self) -> (u32, u32) {
         match self {

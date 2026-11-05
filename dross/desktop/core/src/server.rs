@@ -282,6 +282,8 @@ pub struct Server {
     launcher_wanted: bool,
     /// Clients whose windows open in the middle of the screen.
     centered: Vec<Client>,
+    /// Clients whose windows open over this window of the client that connected them.
+    over: Vec<(Client, u32)>,
     /// What the user last copied.
     clipboard: Vec<u8>,
     /// The focused window has had a key or a press since it last pasted.
@@ -314,6 +316,7 @@ impl Server {
             launcher: false,
             launcher_wanted: false,
             centered: Vec::new(),
+            over: Vec::new(),
             clipboard: Vec::new(),
             may_paste: false,
             total_pixels: TOTAL_PIXELS,
@@ -334,6 +337,17 @@ impl Server {
     /// Whether the launcher's hot key was pressed since last asked.
     pub fn take_launcher_request(&mut self) -> bool {
         core::mem::take(&mut self.launcher_wanted)
+    }
+    /// `client`'s windows open over this window, if it's `owner`'s.
+    pub fn open_over(&mut self, owner: Client, window: u32, client: Client) {
+        if self.windows.iter().any(|w| w.id == window && w.owner == owner) {
+            self.over.push((client, window));
+        }
+    }
+    /// Where a window's frame is, and how big.
+    pub fn window_rect(&self, id: u32) -> Option<(i32, i32, u32, u32)> {
+        let w = self.windows.iter().find(|w| w.id == id)?;
+        Some((w.x, w.y, w.front.width() + BORDER * 2, w.front.height() + TITLE_H + BORDER))
     }
     /// This client's windows open centered, as a launcher's does.
     pub fn set_centered(&mut self, client: Client) {
@@ -476,7 +490,15 @@ impl Server {
                     (self.screen.height().saturating_sub(frame_h) / 3) as i32,
                 )
             });
-            let (x, y) = centered.unwrap_or_else(|| match right {
+            let (screen_w, screen_h) = (self.screen.width() as i32, self.screen.height() as i32);
+            let over = self.over.iter().find(|(c, _)| *c == client).and_then(|(_, parent)| self.window_rect(*parent));
+            let over = over.map(|(x, y, w, h)| {
+                (
+                    (x + (w as i32 - frame_w as i32) / 2).clamp(0, (screen_w - frame_w as i32).max(0)),
+                    (y + (h as i32 - frame_h as i32) / 3).clamp(0, (screen_h - frame_h as i32).max(0)),
+                )
+            });
+            let (x, y) = over.or(centered).unwrap_or_else(|| match right {
                 Some(r) if r as u32 + 16 + width + BORDER * 2 <= self.screen.width() => {
                     (r + 16, 42)
                 }
@@ -728,6 +750,7 @@ impl Server {
         }
     }
     pub fn disconnect(&mut self, client: Client) -> Vec<Delivery> {
+        self.over.retain(|(c, _)| *c != client);
         let mut out = Vec::new();
         while let Some(i) = self.windows.iter().position(|w| w.owner == client) {
             self.remove(i, &mut out);

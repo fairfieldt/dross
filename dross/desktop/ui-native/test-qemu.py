@@ -275,7 +275,7 @@ def scrawl():
     keys += ['ctrl-end', 'ret'] + typed('teh') + ['pause', 'alt-t', 'pause', 'shot-tools', 'w', 'pause', 'pause', 'shot-word-count', 'esc', 'pause']
     keys += ['alt-t', 'pause', 's', 'pause', 'pause', 'shot-spelling-window', 'ret', 'pause', 'pause', 'esc', 'pause', 'pause']
     keys += ['meta_l-s', 'pause', 'pause', 'shot-save-as'] + list('letter') + ['ret', 'pause', 'pause', 'shot-saved']
-    # The saved file is in the list, and opens by name.
+    # The saved file is in the list, on top of the page, and opens by name.
     keys += ['meta_l-o', 'pause', 'pause', 'shot-open'] + list('letter') + ['dot', 'm', 'd', 'ret', 'pause', 'pause', 'shot-reopened']
     global out
     out = destination

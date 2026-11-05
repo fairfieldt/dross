@@ -229,9 +229,9 @@ impl Window {
             .map_err(|_| Error::InvalidArgs)?;
         sys::channel_write(self.channel, &packet, &[])
     }
-    /// A new connection to the window server, on which to open another window of this program.
-    pub fn connection(&self) -> Result<Handle, Error> {
-        let packet = Packet::new(self.serial, self.id, Message::Connect)
+    /// A new connection to the window server, on which to open another window of this program, over this one if `over`.
+    pub fn connection(&self, over: bool) -> Result<Handle, Error> {
+        let packet = Packet::new(self.serial, self.id, Message::Connect { over })
             .encode()
             .map_err(|_| Error::InvalidArgs)?;
         let (ours, theirs) = sys::channel_create()?;

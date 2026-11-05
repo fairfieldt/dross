@@ -426,7 +426,7 @@ pub fn run_with(
                     let is_offer = matches!(
                         packet,
                         Ok(Packet {
-                            message: Message::ClipboardOffer { .. } | Message::Connect,
+                            message: Message::ClipboardOffer { .. } | Message::Connect { .. },
                             ..
                         })
                     );
@@ -504,9 +504,12 @@ pub fn run_with(
                                     let _ = sys::close(handles[0]);
                                     Vec::new()
                                 }
-                                Message::Connect => {
+                                Message::Connect { over } => {
                                     // A refusal closes the channel, which the program sees as no window.
-                                    connect(&mut connections, &mut next_connection, notify, handles[0]);
+                                    let new = next_connection;
+                                    if connect(&mut connections, &mut next_connection, notify, handles[0]) && over {
+                                        server.open_over(id, p.window, new);
+                                    }
                                     Vec::new()
                                 }
                                 Message::ClipboardRequest => {

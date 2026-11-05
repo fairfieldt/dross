@@ -498,7 +498,7 @@ independent of the transition.
 | Change | Needed by | Detail |
 |---|---|---|
 | Resize | `Split`, any real app | Done. `SetResizable` allows it. The user drags an edge; the server sends `Configure(generation, size)` with a new surface, and the window takes the size with `PresentConfigured(generation)`, the client's first frame of it. The server makes one offer at a time, so a slow client sees fewer sizes, never a partial frame |
-| More windows | Spelling and the like | Done. `Message::Connect`, with a channel, makes a new connection for another window of the program: `WindowBackend::open_another`. Windows aren't related to one another yet, so one doesn't stay over another |
+| More windows | Spelling and the like | Done. `Message::Connect`, with a channel, makes a new connection for another window of the program, which can open centered over the one asking: `WindowBackend::open_another`. Windows aren't related to one another yet, so one doesn't stay over another once the other is clicked |
 | Popups | `Menu`, `Select` | New window kind: no decoration, no size minimum, positioned against an anchor rectangle in the parent. Server flips and clamps it to the screen and replies with the placement. Dismissed on an outside press |
 | Keys | All text input, shortcuts | `Key { usage, logical, state: press/repeat/release, mods }`. Adds Super, Caps Lock, function keys and keypad |
 | Text | All text input | `Text { utf8 }` commits. One key can produce several scalars, or none |

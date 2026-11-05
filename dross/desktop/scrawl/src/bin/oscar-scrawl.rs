@@ -126,7 +126,7 @@ impl Windows<'_> {
         let intl = Intl::new(self.tags);
         let title = intl.format(&tool.title());
         let title: String = title.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect();
-        let window = ui.backend().open_another(width, height, &title).ok().and_then(|backend| {
+        let window = ui.backend().open_another(width, height, &title, tool.over_page()).ok().and_then(|backend| {
             Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(1 << 20), intl }).ok()
         });
         match window {
