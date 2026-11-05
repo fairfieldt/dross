@@ -85,6 +85,19 @@ reached the same Deck, so this run cannot establish a guest networking
 regression. Its host-side cause is still being checked. Evidence is archived
 in `results/deck-20261104/boot104/` and `boot105/`.
 
+Boot107 checked a private RAM-breadcrumb collector with validation-only
+preparation. It returned automatically to SteamOS and consumed its one-shot
+record, but all 4096 saved bytes were zero. This is inconclusive for native
+preflight. The experimental source was archived and removed; its private EFI
+variable was checked and cleared after collection.
+
+Boot108 used the user-launched Terminal test service to avoid the failing Mac
+worker connector. Current Wi-Fi code then passed an exact 8 MiB echo in each
+direction with clean EOF and a separate closed-connection barrier. Pause
+failed before DMA stop because the TX descriptor allowlist rejected the
+intended deauthentication frame. No Resume or post-resume data phase ran.
+The narrow subtype fix is under test; radio/crypto policy is unchanged.
+
 ## Hardware and recovery
 
 Test unit: Jupiter LCD, BIOS F7A0131, AMD Van Gogh `1002:163f`, eight logical CPUs.
