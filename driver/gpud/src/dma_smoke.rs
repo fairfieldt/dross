@@ -116,6 +116,7 @@ fn wait_for(f: impl Fn() -> bool) -> bool {
 
 /// Returns how many checks failed.
 pub fn run(out: &mut dyn Write, dev: &dyn PciDevice, dma: &dyn DmaSpace) -> anyhow::Result<u32> {
+    si::require_tahiti(dev)?;
     let regs = dev.map(Region::Bar(si::REGISTER_BAR))?;
     let vram = dev.map(Region::Bar(si::VRAM_BAR))?;
     let (fb_base, _) = si::fb_location(regs.read32(si::MC_VM_FB_LOCATION as usize * 4));

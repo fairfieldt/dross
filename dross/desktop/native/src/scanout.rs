@@ -1,6 +1,30 @@
 //! Provisional exclusive current-mode display channel. The capability is provided
 //! by the supervisor; application/window channels cannot reach it.
 use dross_rt::{Error, Handle, sys};
+
+fn finish_release(
+    released: &mut bool,
+    pending: &mut bool,
+    mut send: impl FnMut() -> Result<(), Error>,
+    mut receive: impl FnMut() -> Result<i64, Error>,
+) -> Result<(), Error> {
+    if *released {
+        return Ok(());
+    }
+    if !*pending {
+        send()?;
+        *pending = true;
+    }
+    // Transport timeout is not cancellation. Consume the outstanding response
+    // on retry before issuing any further operation on the reusable endpoint.
+    let status = receive()?;
+    *pending = false;
+    if status != 0 {
+        return Err(Error::NoResources);
+    }
+    *released = true;
+    Ok(())
+}
 pub struct Scanout {
     channel: Handle,
     memory: Handle,
@@ -13,6 +37,7 @@ pub struct Scanout {
     pub presents: u64,
     pub index: u32,
     released: bool,
+    release_pending: bool,
 }
 impl Scanout {
     pub fn acquire(channel: Handle) -> Result<Self, Error> {
@@ -70,6 +95,7 @@ impl Scanout {
             frame,
             index,
             released: false,
+            release_pending: false,
             presents: 0,
         })
     }
@@ -83,6 +109,9 @@ impl Scanout {
     }
     /// Publish staging only after the compositor's GPU completion fence.
     pub fn present_ready(&mut self) -> Result<u32, Error> {
+        if self.released || self.release_pending {
+            return Err(Error::Busy);
+        }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         let mut request = [0u8; 8];
         request[..4].copy_from_slice(&1u32.to_le_bytes());
@@ -107,29 +136,102 @@ impl Scanout {
     }
     /// Restore the retained firmware plane and wait for driver acknowledgement.
     pub fn release(&mut self) -> Result<(), Error> {
-        if self.released {
-            return Ok(());
-        }
-        self.released = true;
-        let mut request = [0u8; 8];
-        request[..4].copy_from_slice(&2u32.to_le_bytes());
-        sys::channel_write(self.channel, &request, &[])?;
-        let mut reply = [0u8; 8];
-        let mut handles = [Handle(0); 64];
-        let (n, nh) =
-            sys::channel_read(self.channel, &mut reply, &mut handles, sys::after_ms(1000))?;
-        for &h in &handles[..nh] {
-            let _ = sys::close(h);
-        }
-        if n != 8 || nh != 0 || i64::from_le_bytes(reply) != 0 {
-            return Err(Error::NoResources);
-        }
-        Ok(())
+        let channel = self.channel;
+        finish_release(
+            &mut self.released,
+            &mut self.release_pending,
+            || {
+                let mut request = [0u8; 8];
+                request[..4].copy_from_slice(&2u32.to_le_bytes());
+                sys::channel_write(channel, &request, &[])
+            },
+            || {
+                let mut reply = [0u8; 8];
+                let mut handles = [Handle(0); 64];
+                let (n, nh) =
+                    sys::channel_read(channel, &mut reply, &mut handles, sys::after_ms(1000))?;
+                for &h in &handles[..nh] {
+                    let _ = sys::close(h);
+                }
+                if n != 8 || nh != 0 {
+                    return Err(Error::InvalidArgs);
+                }
+                Ok(i64::from_le_bytes(reply))
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn release_timeout_retry_waits_for_original_acknowledgement() {
+        let mut released = false;
+        let mut pending = false;
+        let sends = Cell::new(0);
+        let mut send = || {
+            sends.set(sends.get() + 1);
+            Ok(())
+        };
+        assert_eq!(
+            finish_release(&mut released, &mut pending, &mut send, || Err(
+                Error::TimedOut
+            )),
+            Err(Error::TimedOut)
+        );
+        assert!(!released && pending);
+        assert_eq!(sends.get(), 1);
+        assert_eq!(
+            finish_release(&mut released, &mut pending, &mut send, || Ok(0)),
+            Ok(())
+        );
+        assert!(released && !pending);
+        assert_eq!(
+            sends.get(),
+            1,
+            "retry must not queue a second reply before reacquire"
+        );
+        assert_eq!(
+            finish_release(&mut released, &mut pending, &mut send, || panic!(
+                "already released"
+            )),
+            Ok(())
+        );
+        assert_eq!(sends.get(), 1);
+    }
+    #[test]
+    fn failed_restore_acknowledgement_allows_an_explicit_release_retry() {
+        let mut released = false;
+        let mut pending = false;
+        let sends = Cell::new(0);
+        let mut send = || {
+            sends.set(sends.get() + 1);
+            Ok(())
+        };
+        assert_eq!(
+            finish_release(&mut released, &mut pending, &mut send, || Ok(-110)),
+            Err(Error::NoResources)
+        );
+        assert!(!released && !pending);
+        assert_eq!(
+            finish_release(&mut released, &mut pending, &mut send, || Ok(0)),
+            Ok(())
+        );
+        assert!(released);
+        assert_eq!(sends.get(), 2);
     }
 }
 impl Drop for Scanout {
     fn drop(&mut self) {
-        let _ = self.release();
+        // A timed-out request is still in flight. Keep its endpoint and staging
+        // mapping live; a release retry consumes that request's acknowledgement
+        // instead of sending another request and poisoning the next lease.
+        if self.release().is_err() {
+            return;
+        }
         let _ = sys::close(self.channel);
         let _ = sys::vm_unmap(self.at, self.bytes);
         let _ = sys::close(self.memory);

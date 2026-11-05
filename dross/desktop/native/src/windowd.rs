@@ -72,12 +72,30 @@ impl Drop for Surface {
         let _ = sys::close(self.memory);
     }
 }
+const MAX_PENDING: usize = 32;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseReason {
+    PendingLimit(&'static str),
+    Encode,
+    Send(Error),
+    Surface,
+    Attachments,
+    Decode,
+    Read(Error),
+}
 struct Connection {
     id: Client,
     channel: Handle,
     pending: VecDeque<Pending>,
     surfaces: Vec<Surface>,
     dead: bool,
+    fault: Option<CloseReason>,
+}
+fn mark_dead(connection: &mut Connection, reason: CloseReason) {
+    connection.dead = true;
+    if connection.fault.is_none() {
+        connection.fault = Some(reason);
+    }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -87,14 +105,19 @@ impl Drop for Connection {
     }
 }
 fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
+    queue_with(connections, out, &mut sys::channel_write);
+}
+fn queue_with(
+    connections: &mut [Connection],
+    out: Vec<Delivery>,
+    send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
+) {
     for delivery in out {
         if let Some(c) = connections
             .iter_mut()
             .find(|c| c.id == delivery.client && !c.dead)
         {
-            if c.pending.len() >= 32 {
-                c.dead = true;
-            } else {
+            if pending_room_with(c, send, delivery_kind(&delivery.packet.message)) {
                 let shape = match delivery.packet.message {
                     Message::CreatedShared { width, height } => Some((0, width, height)),
                     Message::Configure {
@@ -112,7 +135,7 @@ fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
                                 Some(client)
                             }
                             Err(_) => {
-                                c.dead = true;
+                                mark_dead(c, CloseReason::Surface);
                                 continue;
                             }
                         }
@@ -130,6 +153,64 @@ fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
         }
     }
 }
+fn delivery_kind(message: &Message) -> &'static str {
+    match message {
+        Message::Input(Input::Gamepad { .. }) => "gamepad",
+        Message::Input(Input::KeyboardState { .. }) => "keyboard-state",
+        Message::Input(Input::Key { .. }) => "key",
+        Message::Input(Input::Pointer { .. }) => "pointer",
+        Message::Input(Input::Wheel { .. }) => "wheel",
+        Message::FrameDone => "frame-done",
+        Message::Focus(_) => "focus",
+        _ => "protocol",
+    }
+}
+fn pending_room_with(
+    connection: &mut Connection,
+    send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
+    kind: &'static str,
+) -> bool {
+    // The Seat batch can exceed the pending limit while its peer is writable.
+    // First attempt the same bounded nonblocking flush used by the main loop.
+    if connection.pending.len() >= MAX_PENDING {
+        flush_with(connection, send);
+    }
+    if connection.dead {
+        return false;
+    }
+    if connection.pending.len() >= MAX_PENDING {
+        mark_dead(connection, CloseReason::PendingLimit(kind));
+        return false;
+    }
+    true
+}
+fn flush_with(
+    connection: &mut Connection,
+    send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
+) {
+    while let Some(pending) = connection.pending.front() {
+        let encoded = match pending.packet.encode() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                mark_dead(connection, CloseReason::Encode);
+                break;
+            }
+        };
+        let handles = pending.memory.as_slice();
+        match send(connection.channel, &encoded, handles) {
+            Ok(()) => {
+                let mut sent = connection.pending.pop_front().unwrap();
+                sent.memory = None;
+            }
+            Err(Error::ShouldWait) => break,
+            Err(error) => {
+                mark_dead(connection, CloseReason::Send(error));
+                break;
+            }
+        }
+    }
+}
+
 /// Copies text out of memory a client offered, which it could still be writing.
 fn read_text(memory: Handle, len: u32) -> Option<Vec<u8>> {
     let len = len as u64;
@@ -190,6 +271,7 @@ fn connect(connections: &mut Vec<Connection>, next: &mut Client, notify: Handle,
         pending: VecDeque::new(),
         surfaces: Vec::new(),
         dead: false,
+        fault: None,
     });
     true
 }
@@ -272,6 +354,39 @@ pub fn run_with(
     total_pixels: usize,
     mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
 ) -> i32 {
+    run_common(b, total_pixels, None, move |server, display| {
+        if server.is_dirty() { render(server, display) } else { Ok(()) }
+    })
+}
+/// A compositor may use logical window coordinates independent of a rotated
+/// panel. The original physical framebuffer mapping retains its own bounds.
+pub fn run_with_dimensions(
+    b: Bootstrap,
+    total_pixels: usize,
+    logical: (u32, u32),
+    mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
+) -> i32 {
+    run_common(b, total_pixels, Some(logical), move |server, display| {
+        if server.is_dirty() { render(server, display) } else { Ok(()) }
+    })
+}
+/// Private compositor lifecycle adapter. The step runs once per event-loop
+/// iteration, including when no client damage exists. It owns rendering policy
+/// while this loop retains the same Server, client surfaces and connections.
+pub fn run_with_dimensions_step(
+    b: Bootstrap,
+    total_pixels: usize,
+    logical: (u32, u32),
+    step: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
+) -> i32 {
+    run_common(b, total_pixels, Some(logical), step)
+}
+fn run_common(
+    b: Bootstrap,
+    total_pixels: usize,
+    logical: Option<(u32, u32)>,
+    mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
+) -> i32 {
     let width: u32 = b
         .value_u64("width")
         .expect("display width")
@@ -288,7 +403,8 @@ pub fn run_with(
         "bgr" => false,
         _ => return 1,
     };
-    let mut server = Server::new(width, height).expect("display dimensions");
+    let (logical_width, logical_height) = logical.unwrap_or((width, height));
+    let mut server = Server::new(logical_width, logical_height).expect("display dimensions");
     server.set_total_pixels(total_pixels);
     let framebuffer = b.handle("display").expect("exclusive display memory");
     let len = sys::mem_size(framebuffer).expect("framebuffer size");
@@ -337,6 +453,7 @@ pub fn run_with(
                 pending: VecDeque::new(),
                 surfaces: Vec::new(),
                 dead: false,
+                fault: None,
             });
         }
     }
@@ -440,7 +557,7 @@ pub fn run_with(
                     }
                 });
                 if offer.is_some() {
-                    connections[i].dead = true;
+                    mark_dead(&mut connections[i], CloseReason::Attachments);
                     break;
                 }
                 match received.map(|(n, _)| n) {
@@ -513,12 +630,27 @@ pub fn run_with(
                                     Vec::new()
                                 }
                                 Message::ClipboardRequest => {
-                                    let text = server.paste(id, p.window);
-                                    let memory = memory_with(text);
-                                    let len = if memory.is_some() { text.len() as u32 } else { 0 };
-                                    let packet =
-                                        Packet::new(p.serial, p.window, Message::ClipboardData { len });
-                                    connections[i].pending.push_back(Pending { packet, memory });
+                                    if pending_room_with(
+                                        &mut connections[i],
+                                        &mut sys::channel_write,
+                                        "clipboard-data",
+                                    ) {
+                                        let text = server.paste(id, p.window);
+                                        let memory = memory_with(text);
+                                        let len = if memory.is_some() {
+                                            text.len() as u32
+                                        } else {
+                                            0
+                                        };
+                                        let packet = Packet::new(
+                                            p.serial,
+                                            p.window,
+                                            Message::ClipboardData { len },
+                                        );
+                                        connections[i]
+                                            .pending
+                                            .push_back(Pending { packet, memory });
+                                    }
                                     Vec::new()
                                 }
                                 _ => server.request(id, p),
@@ -526,41 +658,34 @@ pub fn run_with(
                             queue(&mut connections, out);
                         }
                         Err(_) => {
-                            connections[i].dead = true;
+                            mark_dead(&mut connections[i], CloseReason::Decode);
                             break;
                         }
                     },
                     Err(e) if idle(e) => break,
-                    Err(_) => {
-                        connections[i].dead = true;
+                    Err(error) => {
+                        mark_dead(&mut connections[i], CloseReason::Read(error));
                         break;
                     }
                 }
             }
-            while let Some(pending) = connections[i].pending.front() {
-                let encoded = match pending.packet.encode() {
-                    Ok(bytes) => bytes,
-                    Err(_) => {
-                        connections[i].dead = true;
-                        break;
-                    }
-                };
-                let handles = pending.memory.as_slice();
-                match sys::channel_write(connections[i].channel, &encoded, handles) {
-                    Ok(()) => {
-                        let mut sent = connections[i].pending.pop_front().unwrap();
-                        sent.memory = None;
-                    }
-                    Err(Error::ShouldWait) => break,
-                    Err(_) => {
-                        connections[i].dead = true;
-                        break;
-                    }
-                }
-            }
+            flush_with(&mut connections[i], &mut sys::channel_write);
         }
         for i in 0..connections.len() {
             if connections[i].dead && connections[i].channel.0 != 0 {
+                if !matches!(
+                    connections[i].fault,
+                    Some(
+                        CloseReason::Read(Error::PeerClosed) | CloseReason::Send(Error::PeerClosed)
+                    )
+                ) {
+                    dross_rt::println!(
+                        "windowd: client{} disconnect {:?}, pending{}",
+                        connections[i].id,
+                        connections[i].fault,
+                        connections[i].pending.len()
+                    );
+                }
                 let out = server.disconnect(connections[i].id);
                 queue(&mut connections, out);
                 let _ = sys::close(connections[i].channel);
@@ -571,7 +696,7 @@ pub fn run_with(
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
-        if server.is_dirty() && render(&mut server, &mut display).is_err() {
+        if render(&mut server, &mut display).is_err() {
             return 1;
         }
         // A deadline also retries backpressure: channel bindings signal readable,
@@ -583,3 +708,7 @@ pub fn run_with(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "windowd_pending_tests.rs"]
+mod pending_tests;

@@ -14,6 +14,7 @@ const HEIGHT: u32 = 400;
 struct Game {
     window: Window,
     keys: [bool; 256],
+    gamepad_keys: [bool; 256],
     delivered: [bool; 256],
     quit: bool,
     frames: u64,
@@ -59,7 +60,19 @@ impl Game {
                     self.quit = true;
                     break;
                 }
-                Ok(Some(Event::Focus(false))) => self.keys.fill(false),
+                Ok(Some(Event::Focus(false))) => { self.keys.fill(false); self.gamepad_keys.fill(false); }
+                Ok(Some(Event::Input(Input::Gamepad { buttons, axes }))) => {
+                    self.gamepad_keys.fill(false);
+                    let button=|bit:u32|buttons & (1u32 << bit)!=0;
+                    for (pressed,key) in [
+                        (button(12)||axes[1]< -8000,0xad), (button(14)||axes[1]>8000,0xaf),
+                        (button(15)||axes[0]< -8000,0xac), (button(13)||axes[0]>8000,0xae),
+                        (axes[2]< -8000,b','), (axes[2]>8000,b'.'),
+                        (button(2)||axes[5]>4000,0xa3), (button(0),0xa2),
+                        (button(1)||button(8),27), (button(3)||button(7),13),
+                        (axes[4]>4000,0xb6),
+                    ] { if pressed { self.gamepad_keys[key as usize]=true; } }
+                }
                 Ok(Some(Event::Input(Input::KeyboardState { modifiers, keys }))) => {
                     self.keys.fill(false);
                     for usage in keys {
@@ -99,6 +112,7 @@ pub extern "C" fn DG_Init() {
     *GAME.lock().unwrap() = Some(Game {
         window,
         keys: [false; 256],
+        gamepad_keys: [false; 256],
         delivered: [false; 256],
         quit: false,
         frames: 0,
@@ -150,11 +164,12 @@ pub unsafe extern "C" fn DG_GetKey(pressed: *mut c_int, out: *mut u8) -> c_int {
     let game = game.as_mut().unwrap();
     game.events();
     for i in 0..256 {
-        if game.keys[i] != game.delivered[i] {
-            game.delivered[i] = game.keys[i];
+        let pressed_now=game.keys[i] || game.gamepad_keys[i];
+        if pressed_now != game.delivered[i] {
+            game.delivered[i] = pressed_now;
             // SAFETY: DoomGeneric passes live output pointers.
             unsafe {
-                *pressed = c_int::from(game.keys[i]);
+                *pressed = c_int::from(pressed_now);
                 *out = i as u8;
             }
             return 1;

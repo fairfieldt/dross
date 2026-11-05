@@ -3,6 +3,8 @@
 #![no_std]
 extern crate alloc;
 pub mod scanout;
+pub mod session_check;
+pub mod session_finish;
 pub mod window;
 pub mod windowd;
 

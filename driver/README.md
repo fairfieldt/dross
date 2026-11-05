@@ -14,6 +14,10 @@ interpreter, si_dpm and the SMC firmware), so clocks follow load as under amdgpu
 decodes at 20.7 tok/s against amdgpu's 24.7. With one `gpud serve` per D700, the engine's tensor parallelism runs across
 both (40.5 tok/s against amdgpu's 50.5). The plan is `docs/plan.md`.
 
+Steam Deck LCD bring-up is tracked in [Van Gogh support](docs/vangogh.md).
+It currently has a read-only BAR5 probe and firmware IP discovery parsing;
+engine and display support remain to be ported.
+
 On dross, the Mac Pro now also passes Vulkan graphics and native Memory import
 checks, GPU window composition, and current-mode DCE6 page flips. Real Doom and a
 native Vulkan application run together in Oscar windows; display close restores

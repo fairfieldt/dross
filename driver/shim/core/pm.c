@@ -76,6 +76,3 @@ struct amdgpu_i2c_chan *amdgpu_i2c_lookup(struct amdgpu_device *adev, const stru
 	(void)i2c_bus;
 	return NULL;
 }
-uint32_t amdgpu_atomfirmware_query_firmware_capability(struct amdgpu_device *adev) { (void)adev; return 0; }
-void amdgpu_atomfirmware_scratch_regs_init(struct amdgpu_device *adev) { (void)adev; }
-int amdgpu_atomfirmware_allocate_fb_scratch(struct amdgpu_device *adev) { (void)adev; return 0; }

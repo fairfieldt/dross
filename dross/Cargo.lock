@@ -3,8 +3,26 @@
 version = 4
 
 [[package]]
+name = "acpi-runtime"
+version = "0.1.0"
+dependencies = [
+ "deck-power",
+ "spin",
+]
+
+[[package]]
 name = "acpi-tables"
 version = "0.1.0"
+
+[[package]]
+name = "acpid"
+version = "0.1.0"
+dependencies = [
+ "acpi-runtime",
+ "deck-power",
+ "dross-rt",
+ "spin",
+]
 
 [[package]]
 name = "audiod"
@@ -43,11 +61,77 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
 
 [[package]]
+name = "deck-acp-controlcheck"
+version = "0.1.0"
+dependencies = [
+ "deck-acpcheck",
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "deck-acpcheck"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "deck-hdacheck"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "pcid",
+]
+
+[[package]]
+name = "deck-input"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop",
+]
+
+[[package]]
+name = "deck-park"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "deck-power"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
+name = "deck-spcheck"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "deck-watchdog"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "dross"
 version = "0.1.0"
 dependencies = [
+ "acpi-runtime",
  "acpi-tables",
  "bootinfo",
+ "deck-power",
  "dross-abi",
  "linked_list_allocator",
  "noto-sans-mono-bitmap",
@@ -66,6 +150,7 @@ version = "0.1.0"
 name = "dross-boot"
 version = "0.1.0"
 dependencies = [
+ "acpi-tables",
  "bootinfo",
  "log",
  "uefi",
@@ -103,10 +188,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "framebuffer-iocheck"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "fsd"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "gpu-pmcheck"
+version = "0.1.0"
+dependencies = [
  "dross-rt",
 ]
 
@@ -165,10 +265,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-ethernet"
+version = "0.1.0"
+
+[[package]]
 name = "pcid"
 version = "0.1.0"
 dependencies = [
  "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
+name = "platform-smoke"
+version = "0.1.0"
+dependencies = [
  "dross-rt",
 ]
 
@@ -300,6 +411,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-pmcheck"
+version = "0.1.0"
+dependencies = [
+ "deck-hdacheck",
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "ucs2"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -358,12 +478,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "usb-nettest"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-ethernet",
+]
+
+[[package]]
+name = "usb-pmcheck"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+]
+
+[[package]]
 name = "usbd"
 version = "0.1.0"
 dependencies = [
+ "deck-input",
  "dross-abi",
  "dross-rt",
  "oscar-desktop",
+ "oscar-ethernet",
 ]
 
 [[package]]

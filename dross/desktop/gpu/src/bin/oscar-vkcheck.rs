@@ -123,5 +123,27 @@ fn main() -> Result<()> {
     server.paint(&mut frame).unwrap();
     compare(gpu.render(&frame)?, server.render().pixels(), 0)?;
     println!("ok: disconnect clears window content");
+    drop(gpu);
+    let mut gpu = Renderer::new_rotated(width, height, bus, library)?;
+    frame.reset();
+    let mut reference = Canvas::new(width, height).unwrap();
+    for target in [&mut frame as &mut dyn Painter, &mut reference as &mut dyn Painter] {
+        target.desktop(0x5b6469);
+        target.fill(Rect::new(-8, 7, 120, 90), 0x123456);
+        target.fill(Rect::new(630, 460, 300, 300), 0xff0055);
+        target.blit(&texture, 120, 33);
+        target.blit(&texture, -11, 400);
+        target.text(45, 120, "Quarter turn", 0xe0d090, Rect::new(60, 115, 170, 30));
+    }
+    // Independently rotate the CPU oracle, including asymmetric clipping,
+    // texture coordinates, desktop pattern and alpha-blended glyphs.
+    let mut expected = vec![0; (width * height) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            expected[(x * height + height - 1 - y) as usize] = reference.pixels()[(y * width + x) as usize];
+        }
+    }
+    compare(gpu.render(&frame)?, &expected, 1)?;
+    println!("ok: clockwise output, clipped textures, desktop pattern and glyphs");
     Ok(())
 }

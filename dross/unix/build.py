@@ -54,6 +54,7 @@ run(['python3',dross/'netstack3/build-netd.py'])
 env['CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER']='rust-lld';env['CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS']='-C link-self-contained=yes'
 run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-terminal-bridge','-p','oscar-native-run','--target','x86_64-unknown-linux-musl','--release'],dross,env)
 run([here/'cc','-O2','-static',here/'probe/main.c','-o',out/'unix-probe'])
+run([here/'cc','-O2','-static',here/'probe/sigwait.c','-o',out/'sigwait-check'])
 for name in ['test-hostkey','test-client','test-stranger']:
  if not (out/name).exists():run(['ssh-keygen','-q','-t','ed25519','-N','','-C','oscar-test','-f',out/name])
 (out/'musl-COPYRIGHT').write_bytes((Path(json.loads(subprocess.check_output(['zig','env']))['lib_dir'])/'libc/musl/COPYRIGHT').read_bytes())

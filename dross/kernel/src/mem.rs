@@ -83,12 +83,33 @@ pub fn reclaim_boot_services(info: &BootInfo) {
 
 /// RAM ranges (usable or the kernel's) from the memory map, to keep `MEM_PHYSICAL` off them.
 static RAM: Mutex<alloc::vec::Vec<(u64, u64)>> = Mutex::new(alloc::vec::Vec::new());
+/// ACPI RAM is retained and uses the same WB attributes as the direct map.
+/// It is not device MMIO even when delegated through a physical resource.
+static FIRMWARE_RAM: Mutex<alloc::vec::Vec<(u64,u64)>> = Mutex::new(alloc::vec::Vec::new());
 
 pub fn record_ram(info: &BootInfo) {
     let mut r = RAM.lock();
     for reg in info.regions().iter().filter(|r| matches!(r.kind, RegionKind::Usable | RegionKind::Kernel)) {
         r.push((reg.start, reg.end()));
     }
+    let mut firmware=FIRMWARE_RAM.lock();
+    firmware.extend(info.regions().iter().filter(|r|matches!(r.kind,RegionKind::AcpiTables|RegionKind::AcpiNvs)).map(|r|(r.start,r.end())));
+    firmware.sort_unstable();
+}
+
+/// Reject a mapping that combines firmware RAM and device memory: one Memory
+/// object cannot give its pages incompatible caching with existing aliases.
+pub fn firmware_ram(phys:u64,size:u64)->Result<bool,Error> {
+    let end=phys.checked_add(size).ok_or(Error::OutOfRange)?;
+    let ranges=FIRMWARE_RAM.lock();
+    if !ranges.iter().any(|&(s,e)|phys<e && end>s){return Ok(false);}
+    let mut covered=phys;
+    for &(s,e) in ranges.iter() {
+        if s>covered{break;}
+        if e>covered{covered=e;}
+        if covered>=end{return Ok(true);}
+    }
+    Err(Error::InvalidArgs)
 }
 
 /// All the RAM there is.

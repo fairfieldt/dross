@@ -10,7 +10,7 @@ extern crate alloc;
 use core::time::Duration;
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::Pci;
-use dross_rt::{println, Handle};
+use dross_rt::{println, sys, Handle};
 use gpud_platform::{DmaAccess, DmaSpace, IrqEvent, Mmio, PciAddress, PciDevice, Region};
 
 dross_rt::main!(main);
@@ -31,10 +31,14 @@ const EDU_BUFFER: u64 = 0x40000;
 const DMA_IRQ: u32 = 0x100;
 
 fn dma(m: &Mmio, irq: &IrqEvent, src: u64, dst: u64, to_ram: bool) -> bool {
+    dma_bytes(m, irq, src, dst, to_ram, 4096)
+}
+
+fn dma_bytes(m: &Mmio, irq: &IrqEvent, src: u64, dst: u64, to_ram: bool, bytes: u32) -> bool {
     // Device addresses stay below 4 GiB, so the low halves of the 64-bit registers are enough.
     m.write32(DMA_SRC, src as u32);
     m.write32(DMA_DST, dst as u32);
-    m.write32(DMA_COUNT, 4096);
+    m.write32(DMA_COUNT, bytes);
     m.write32(DMA_CMD, 1 | (to_ram as u32) << 1 | 4);
     let ok = irq.wait(Some(Duration::from_secs(5))).is_ok() && m.read32(IRQ_STATUS) & DMA_IRQ != 0;
     m.write32(IRQ_ACK, DMA_IRQ);
@@ -92,9 +96,41 @@ fn main(boot: Handle) -> i32 {
     check("dma to device and back", to_dev && to_ram && same);
     println!("dma buffers at iova {:#x} and {:#x}", src.iova(), dst.iova());
 
+    // Keep both backing pages alive while replacing a mapping at the same IOVA.
+    // This detects stale translations rather than relying only on a fault log.
+    let native = pci.open(bdf).expect("same-owner PCI view");
+    let domain = native.dma_space().expect("same DMA domain").domain();
+    let a = sys::mem_create(4096, 0).unwrap();
+    let z = sys::mem_create(4096, 0).unwrap();
+    let pa = sys::vm_map(a, 0, 4096, 0, 3).unwrap() as *mut u32;
+    let pz = sys::vm_map(z, 0, 4096, 0, 3).unwrap() as *mut u32;
+    unsafe { pa.write_volatile(0x11111111); pz.write_volatile(0x22222222); }
+    let test_iova = 0x0100_0000;
+    sys::dma_map(domain, a, 0, 4096, test_iova, dross_abi::dma::READ | dross_abi::dma::WRITE).unwrap();
+    dma_bytes(&m, &irq, test_iova, EDU_BUFFER, false, 4);
+    sys::dma_unmap(domain, test_iova, 4096).unwrap();
+    unsafe { pa.write_volatile(0x33333333); }
+    let completed = dma_bytes(&m, &irq, EDU_BUFFER, test_iova, true, 4);
+    check("DMA unmap revokes cached write access", completed && unsafe { pa.read_volatile() == 0x33333333 });
+    sys::dma_map(domain, z, 0, 4096, test_iova, dross_abi::dma::WRITE).unwrap();
+    let completed = dma_bytes(&m, &irq, EDU_BUFFER, test_iova, true, 4);
+    check("DMA remap reaches new backing", completed && unsafe { pz.read_volatile() == 0x11111111 && pa.read_volatile() == 0x33333333 });
+    sys::dma_unmap(domain, test_iova, 4096).unwrap();
+    sys::dma_map(domain, a, 0, 4096, test_iova, dross_abi::dma::READ).unwrap();
+    dma_bytes(&m, &irq, test_iova, EDU_BUFFER, false, 4);
+    unsafe { pa.write_volatile(0x44444444); }
+    let completed = dma_bytes(&m, &irq, EDU_BUFFER, test_iova, true, 4);
+    check("DMA write protection", completed && unsafe { pa.read_volatile() == 0x44444444 });
+    sys::dma_unmap(domain, test_iova, 4096).unwrap();
+    for (h, ptr) in [(a, pa), (z, pz)] {
+        sys::vm_unmap(ptr as u64, 4096).unwrap();
+        sys::close(h).unwrap();
+    }
+    sys::close(domain).unwrap();
+
     // Nothing is mapped here: the IOMMU must block the write (the device still reports completion).
     let unmapped = dst.iova() + 64 * 4096;
-    dma(&m, &irq, EDU_BUFFER, unmapped, true);
+    dma_bytes(&m, &irq, EDU_BUFFER, unmapped, true, 4);
     println!("dma to unmapped iova {unmapped:#x} issued");
     dev.disable_irqs().expect("disable interrupts");
 

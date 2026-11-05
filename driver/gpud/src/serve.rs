@@ -15,10 +15,13 @@ use std::ffi::{CString, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex, RwLock, RwLockWriteGuard,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
+
+#[path = "power_gate.rs"]
+mod power_gate;
 
 #[repr(C)]
 struct GpudVm {
@@ -62,10 +65,12 @@ const VA_OP_CLEAR: u32 = 3;
 const VA_OP_REPLACE: u32 = 4;
 const VM_PAGE_READABLE: u32 = 1 << 1;
 const VM_PAGE_WRITEABLE: u32 = 1 << 2;
+const VM_PAGE_EXECUTABLE: u32 = 1 << 3;
 const VM_PAGE_PRT: u32 = 1 << 4;
 const PTE_VALID: u64 = 1 << 0;
 const PTE_SYSTEM: u64 = 1 << 1;
 const PTE_SNOOPED: u64 = 1 << 2;
+const PTE_EXECUTABLE: u64 = 1 << 4;
 const PTE_READABLE: u64 = 1 << 5;
 const PTE_WRITEABLE: u64 = 1 << 6;
 const PAGE: u64 = 4096;
@@ -90,6 +95,7 @@ pub(crate) struct Shared {
     pub(crate) accepting: RwLock<bool>,
     pub(crate) submitted: Mutex<LastUse>,
     pub(crate) display_live: AtomicBool,
+    power_state: power_gate::State,
 }
 
 // SAFETY: the C core locks its own state (submission, VM tables, VRAM allocator); the raw pointer is the device.
@@ -100,7 +106,70 @@ impl Shared {
     pub(crate) fn adev(&self) -> *mut AmdgpuDevice {
         self.device.adev()
     }
+
+    pub(crate) fn exclusive_access(&self) -> std::result::Result<RwLockWriteGuard<'_,bool>,i32> {
+        let access=self.power_state.acquire(&self.accepting,Instant::now()+Duration::from_secs(2)).map_err(power_errno)?;
+        if !*access { return Err(libc::ESHUTDOWN); }
+        Ok(access)
+    }
+    pub(crate) fn power_admission(&self) -> std::result::Result<(),i32> {
+        self.power_state.require_running().map_err(power_errno)
+    }
+    fn suspend_named(&self, label: &'static str) -> std::result::Result<RetainedGpu<'_>,i32> {
+        if !self.device.supports_suspend() { return Err(libc::EOPNOTSUPP); }
+        let access=self.exclusive_access()?;
+        if self.display_live.load(Ordering::Acquire) { return Err(libc::EBUSY); }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !self.submitted.lock().unwrap().complete(|ring| unsafe { gpud_fence_read(self.adev(), ring) }) {
+            if Instant::now() >= deadline { return Err(libc::EBUSY); }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let held=self.power_state.hold(access).map_err(power_errno)?;
+        crate::hw::log("info", &format!("{label}: suspending retained device"));
+        if let Err(errno)=self.device.suspend() {
+            crate::hw::log("error", &format!(
+                "{label} suspend failed ({errno}); requests blocked and backing retained until reset"));
+            drop(held); // quarantines rather than unlocking cleanup
+            return Err(errno);
+        }
+        crate::hw::log("info", &format!("{label}: suspended; client BOs and VMs retained"));
+        Ok(RetainedGpu {shared:self,held,label})
+    }
+    pub(crate) fn suspend_retained(&self) -> std::result::Result<RetainedGpu<'_>,i32> {
+        self.suspend_named("GPU PM")
+    }
+    /// Acceptance cycle of retained GPU hardware. This does not enter S3 or
+    /// power off DCN. Public requests and cleanup remain blocked throughout.
+    pub(crate) fn power_cycle(&self) -> std::result::Result<(), i32> {
+        let paused=self.suspend_named("GPU cycle")?;
+        std::thread::sleep(Duration::from_millis(100));
+        paused.resume()?.release();
+        Ok(())
+    }
 }
+
+fn power_errno(error:power_gate::Fault)->i32 {
+    match error {power_gate::Fault::Busy=>libc::EBUSY,_=>libc::EIO}
+}
+/// This token is intentionally !Send through RwLockWriteGuard. The supervisor
+/// keeps it on its own thread until resume; Drop permanently quarantines it.
+pub(crate) struct RetainedGpu<'a> {
+    shared:&'a Shared,
+    held:power_gate::Held<'a,bool>,
+    label:&'static str,
+}
+pub(crate) struct ResumedGpu<'a> {held:power_gate::Held<'a,bool>}
+impl<'a> RetainedGpu<'a> {
+    pub(crate) fn resume(self)->std::result::Result<ResumedGpu<'a>,i32> {
+        if let Err(errno)=self.shared.device.resume() {
+            crate::hw::log("error",&format!("{} resume failed ({errno}); requests blocked and backing retained until reset",self.label));
+            return Err(errno);
+        }
+        crate::hw::log("info",&format!("{}: resumed; client BOs and VMs retained",self.label));
+        Ok(ResumedGpu {held:self.held})
+    }
+}
+impl ResumedGpu<'_> {pub(crate) fn release(self) {self.held.release();}}
 
 enum Placement {
     Vram { offset: u64 },
@@ -139,7 +208,7 @@ struct Client {
     last_fence: LastUse,
 }
 
-pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, socket: &str) -> Result<()> {
+pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, socket: &str, discovery: Option<&[u8]>) -> Result<()> {
     // SIGINT and SIGTERM run the teardown before exiting, so the next owner finds the engines stopped; SIGUSR1 logs
     // the GPU's state (for a stuck submission). They are blocked before any thread starts (Device::create starts the
     // interrupt thread): every thread inherits the mask, and only the waiter below sees them, after init.
@@ -150,10 +219,11 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         libc::sigaddset(&mut set, libc::SIGINT);
         libc::sigaddset(&mut set, libc::SIGTERM);
         libc::sigaddset(&mut set, libc::SIGUSR1);
+        libc::sigaddset(&mut set, libc::SIGUSR2);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         set
     };
-    let device = Device::create(pci.clone(), dma.clone(), firmware_dir)?;
+    let device = Device::create(pci.clone(), dma.clone(), firmware_dir, discovery)?;
     device.init()?;
     let failed = device.ib_tests(std::time::Duration::from_secs(1));
     if failed > 0 {
@@ -167,6 +237,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         accepting: RwLock::new(true),
         submitted: Mutex::new(LastUse::default()),
         display_live: AtomicBool::new(false),
+        power_state: power_gate::State::new(),
     });
     crate::display::start(shared.clone());
     let s = shared.clone();
@@ -176,7 +247,14 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
             // SAFETY: waits on the set blocked above.
             unsafe { libc::sigwait(&signals, &mut sig) };
             if sig == libc::SIGUSR1 {
+                let _access = s.accepting.read().unwrap();
                 s.device.dump();
+                continue;
+            }
+            if sig == libc::SIGUSR2 {
+                if let Err(errno) = s.power_cycle() {
+                    crate::hw::log("error", &format!("GPU cycle request failed: {errno}"));
+                }
                 continue;
             }
             // Once draining, no request may queue more GPU work. If a fence has
@@ -203,7 +281,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
 
     let listener = listen(socket)?;
     crate::supervisor::start(shared.clone());
-    eprintln!("[info] gpud serving {} on {socket}", shared.pci.address());
+    eprintln!("[info] gpud serving {} on {socket} pid={}", shared.pci.address(), std::process::id());
     loop {
         // SAFETY: accept on our listening socket.
         let fd = unsafe {
@@ -664,6 +742,9 @@ impl Client {
                 }
                 if req.flags & VM_PAGE_WRITEABLE != 0 {
                     flags |= PTE_WRITEABLE;
+                }
+                if req.flags & VM_PAGE_EXECUTABLE != 0 {
+                    flags |= PTE_EXECUTABLE;
                 }
                 let addr = match &bo.placement {
                     Placement::Vram { offset } => offset + req.offset,

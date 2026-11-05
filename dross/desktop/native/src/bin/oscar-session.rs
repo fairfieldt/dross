@@ -23,7 +23,7 @@ fn main(bootstrap: Handle) -> i32 {
     if let Some(scanout) = b.handle("scanout") {
         wb = wb.handle("scanout", scanout);
     }
-    for name in ["width", "height", "stride", "format", "offset", "gpu-bus"] {
+    for name in ["width", "height", "stride", "format", "offset", "gpu-bus", "rotation"] {
         if let Some(value) = b.value(name) {
             wb = wb.value(name, value);
         }
@@ -139,10 +139,11 @@ fn main(bootstrap: Handle) -> i32 {
             return 1;
         }
     };
-    let result = sys::process_wait(app, FOREVER).unwrap_or(1);
-    let _ = sys::close(control);
-    let _ = sys::process_wait(windowd, FOREVER);
-    result as i32
+    oscar_desktop_native::session_finish::finish(
+        || sys::process_wait(app, FOREVER),
+        || sys::close(control),
+        || sys::process_wait(windowd, FOREVER),
+    )
 }
 
 fn graphics_environment(b: &Bootstrap) -> alloc::vec::Vec<alloc::string::String> {

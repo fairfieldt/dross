@@ -1,0 +1,1 @@
+/* The standalone CCMP functions need no wlantest process state. */

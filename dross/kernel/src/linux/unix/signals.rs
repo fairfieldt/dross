@@ -333,13 +333,7 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             let deadline = if a[2] == 0 {
                 u64::MAX
             } else {
-                let bytes = read_user(p, a[2], 16)?;
-                let seconds = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-                let nanos = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-                if nanos >= 1_000_000_000 {
-                    return Err(EINVAL);
-                }
-                time::now_ns().saturating_add(seconds.saturating_mul(1_000_000_000)).saturating_add(nanos)
+                time::now_ns().saturating_add(read_timespec(p, a[2])?)
             };
             loop {
                 let own = me.linux_signals.lock().pending;

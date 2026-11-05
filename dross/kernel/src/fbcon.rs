@@ -75,6 +75,8 @@ pub struct Console {
 unsafe impl Send for Console {}
 
 impl Console {
+    #[cfg(feature = "framebuffer-io-test")]
+    pub(crate) fn poison_for_test(&mut self) { self.base = 0xffff_dead_dead_0000 as *mut u32; }
     pub fn clear(&mut self) {
         self.col = 0;
         self.row = 0;
@@ -122,6 +124,9 @@ impl Console {
     }
 
     fn pixel(&self, x: usize, y: usize, level: u8) {
+        // Power exclusion is independent of presentation claims, including a
+        // panic's override. Hold drains preceding writers under SERIAL.
+        if !crate::log::framebuffer_io_allowed() { return; }
         let l = level as u32;
         // A light grey on black.
         let (r, g, b) = (l * 0xd0 / 255, l * 0xd0 / 255, l * 0xd0 / 255);
@@ -131,6 +136,8 @@ impl Console {
         };
         // SAFETY: x < width, y < height, inside the framebuffer.
         unsafe { self.base.add(y * self.stride + x).write_volatile(v) };
+        #[cfg(feature = "framebuffer-io-test")]
+        crate::log::audit_pixel_written();
     }
 
     /// Blacks out what `row` shows.

@@ -1,0 +1,248 @@
+use super::*;
+fn connection(id: Client) -> Connection {
+    // No host/native syscalls: the injected transport is the only sender,
+    // and a zero placeholder prevents the test connection's Drop closing.
+    Connection {
+        id,
+        channel: Handle(0),
+        pending: VecDeque::new(),
+        surfaces: Vec::new(),
+        dead: false,
+        fault: None,
+    }
+}
+fn input(client: Client, sequence: u32) -> Delivery {
+    Delivery {
+        client,
+        packet: Packet::new(
+            sequence,
+            client,
+            Message::Input(Input::Gamepad {
+                buttons: sequence & 1,
+                axes: [sequence as i16, 0, 0, 0, 0, 0],
+            }),
+        ),
+    }
+}
+#[test]
+fn writable_peer_accepts_256_input_burst_in_exact_order() {
+    let mut clients = vec![connection(1)];
+    let mut received = Vec::new();
+    let mut send = |_: Handle, bytes: &[u8], handles: &[Handle]| {
+        assert!(handles.is_empty());
+        assert!(received.len() < 256);
+        received.push(Packet::decode(bytes).unwrap());
+        Ok(())
+    };
+    for sequence in 0..256 {
+        queue_with(&mut clients, vec![input(1, sequence)], &mut send);
+    }
+    flush_with(&mut clients[0], &mut send);
+    assert!(!clients[0].dead);
+    assert!(clients[0].pending.is_empty());
+    assert_eq!(received.len(), 256);
+    for (sequence, p) in received.iter().enumerate() {
+        assert_eq!(*p, input(1, sequence as u32).packet);
+    }
+}
+#[test]
+fn existing32_boundary_flushes_before33rd_without_raising_capacity() {
+    assert_eq!(MAX_PENDING, 32);
+    let mut clients = vec![connection(1)];
+    let mut calls = 0;
+    let mut send = |_: Handle, _: &[u8], _: &[Handle]| {
+        calls += 1;
+        Ok(())
+    };
+    for sequence in 0..32 {
+        queue_with(&mut clients, vec![input(1, sequence)], &mut send);
+    }
+    assert_eq!(clients[0].pending.len(), 32);
+    // The first send only occurs at the original pending boundary.
+    drop(send);
+    assert_eq!(calls, 0);
+    let mut send = |_: Handle, _: &[u8], _: &[Handle]| {
+        calls += 1;
+        Ok(())
+    };
+    queue_with(&mut clients, vec![input(1, 32)], &mut send);
+    assert!(!clients[0].dead);
+    assert_eq!(clients[0].pending.len(), 1);
+    drop(send);
+    assert_eq!(calls, 32);
+}
+#[test]
+fn shouldwait_retains_head_and_order_then_recovers_when_writable() {
+    let mut c = connection(1);
+    for sequence in 0..32 {
+        c.pending.push_back(Pending {
+            packet: input(1, sequence).packet,
+            memory: None,
+        });
+    }
+    let mut attempts = 0;
+    flush_with(&mut c, &mut |_, _, _| {
+        attempts += 1;
+        Err(Error::ShouldWait)
+    });
+    assert_eq!(attempts, 1);
+    assert!(!c.dead);
+    assert_eq!(c.pending.len(), 32);
+    let mut received = Vec::new();
+    assert!(pending_room_with(
+        &mut c,
+        &mut |_, bytes, _| {
+            received.push(Packet::decode(bytes).unwrap().serial);
+            Ok(())
+        },
+        "gamepad"
+    ));
+    assert!(!c.dead);
+    assert!(c.pending.is_empty());
+    assert_eq!(received, (0..32).collect::<Vec<_>>());
+}
+#[test]
+fn real_slow_peer_remains_bounded_and_does_not_block_other_client() {
+    let mut clients = vec![connection(1), connection(2)];
+    let mut slow_attempts = 0;
+    let mut healthy = Vec::new();
+    let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
+        let p = Packet::decode(bytes).unwrap();
+        if p.window == 1 {
+            slow_attempts += 1;
+            Err(Error::ShouldWait)
+        } else {
+            healthy.push(p.serial);
+            Ok(())
+        }
+    };
+    for sequence in 0..33 {
+        queue_with(
+            &mut clients,
+            vec![input(1, sequence), input(2, sequence)],
+            &mut send,
+        );
+    }
+    flush_with(&mut clients[1], &mut send);
+    drop(send);
+    assert!(clients[0].dead);
+    assert_eq!(clients[0].pending.len(), 32);
+    assert_eq!(slow_attempts, 1);
+    assert_eq!(clients[0].fault, Some(CloseReason::PendingLimit("gamepad")));
+    assert!(!clients[1].dead);
+    assert_eq!(healthy, (0..33).collect::<Vec<_>>());
+}
+#[test]
+fn hard_send_failure_keeps_first_fault_and_stops_without_spinning() {
+    let mut clients = vec![connection(1)];
+    for sequence in 0..32 {
+        clients[0].pending.push_back(Pending {
+            packet: input(1, sequence).packet,
+            memory: None,
+        });
+    }
+    let mut calls = 0;
+    queue_with(&mut clients, vec![input(1, 32)], &mut |_, _, _| {
+        calls += 1;
+        Err(Error::WrongType)
+    });
+    assert_eq!(calls, 1);
+    assert!(clients[0].dead);
+    assert_eq!(clients[0].pending.len(), 32);
+    assert_eq!(clients[0].fault, Some(CloseReason::Send(Error::WrongType)));
+    mark_dead(&mut clients[0], CloseReason::Decode);
+    assert_eq!(clients[0].fault, Some(CloseReason::Send(Error::WrongType)));
+}
+#[test]
+fn attachment_owner_is_retained_on_shouldwait_and_disarmed_after_send() {
+    let mut c = connection(1);
+    c.pending.push_back(Pending {
+        packet: Packet::new(1, 1, Message::ClipboardData { len: 4 }),
+        memory: Some(Handle(77)),
+    });
+    flush_with(&mut c, &mut |_, _, handles| {
+        assert_eq!(handles, [Handle(77)]);
+        Err(Error::ShouldWait)
+    });
+    assert_eq!(c.pending.front().unwrap().memory, Some(Handle(77)));
+    let mut sent = 0;
+    flush_with(&mut c, &mut |_, _, handles| {
+        assert_eq!(handles, [Handle(77)]);
+        sent += 1;
+        Ok(())
+    });
+    assert_eq!(sent, 1);
+    assert!(c.pending.is_empty());
+    // The fake capability never reaches Drop: successful native send MOVEs
+    // it, and the same code disarms it before dropping the pending packet.
+}
+
+#[test]
+fn mixed_input_edges_and_control_replies_preserve_full_fifo_semantics() {
+    use oscar_desktop::protocol::{Key, Mods};
+    let messages = [
+        Message::Input(Input::Key {
+            key: Key::Character('x'),
+            mods: Mods(0),
+        }),
+        Message::Input(Input::KeyboardState {
+            modifiers: 0,
+            keys: [0; 6],
+        }),
+        Message::Input(Input::Gamepad {
+            buttons: 1,
+            axes: [1, 2, 3, 4, 5, 6],
+        }),
+        Message::Input(Input::Gamepad {
+            buttons: 0,
+            axes: [0; 6],
+        }),
+        Message::Input(Input::Pointer {
+            x: 4,
+            y: 5,
+            down: true,
+        }),
+        Message::Input(Input::Pointer {
+            x: 6,
+            y: 7,
+            down: false,
+        }),
+        Message::Input(Input::Wheel {
+            x: 6,
+            y: 7,
+            delta: 1,
+        }),
+        Message::FrameDone,
+        Message::Focus(false),
+        Message::Focus(true),
+    ];
+    let expected = (0..80)
+        .map(|serial| {
+            Packet::new(
+                serial,
+                1,
+                messages[serial as usize % messages.len()].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut clients = vec![connection(1)];
+    let mut received = Vec::new();
+    let mut send = |_: Handle, bytes: &[u8], handles: &[Handle]| {
+        assert!(handles.is_empty());
+        received.push(Packet::decode(bytes).unwrap());
+        Ok(())
+    };
+    for packet in &expected {
+        queue_with(
+            &mut clients,
+            vec![Delivery {
+                client: 1,
+                packet: packet.clone(),
+            }],
+            &mut send,
+        );
+    }
+    flush_with(&mut clients[0], &mut send);
+    assert!(!clients[0].dead);
+    assert_eq!(received, expected);
+}

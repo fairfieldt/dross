@@ -11,6 +11,7 @@ static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static TSC_ZERO: AtomicU64 = AtomicU64::new(0);
 static HPET_REGS: AtomicU64 = AtomicU64::new(0);
 static HPET_FS: AtomicU64 = AtomicU64::new(0);
+static HPET_MASK: AtomicU64 = AtomicU64::new(u64::MAX);
 
 const HPET_CAP: usize = 0x0;
 const HPET_CONFIG: usize = 0x10;
@@ -23,7 +24,19 @@ fn hpet_reg(off: usize) -> *mut u64 {
 /// The HPET main counter.
 pub fn hpet_count() -> u64 {
     // SAFETY: mapped in `init`.
-    unsafe { hpet_reg(HPET_COUNTER).read_volatile() }
+    unsafe {
+        if HPET_MASK.load(Ordering::Relaxed) == u64::MAX {
+            hpet_reg(HPET_COUNTER).read_volatile()
+        } else {
+            hpet_reg(HPET_COUNTER).cast::<u32>().read_volatile() as u64
+        }
+    }
+}
+
+/// The Deck exposes a 32-bit main counter. Calibration may straddle its wrap;
+/// the measured interval must be shorter than one whole counter cycle.
+fn hpet_elapsed(start: u64, end: u64, mask: u64) -> u64 {
+    end.wrapping_sub(start) & mask
 }
 
 pub fn tsc_hz() -> u64 {
@@ -57,7 +70,11 @@ fn audit_deadlines() {
     assert_eq!(ticks_for_ns(u64::MAX - 1, 3_000_000_000), u64::MAX);
     assert_eq!(ticks_for_ns(u64::MAX, u64::MAX), u64::MAX);
     assert!(tsc_at_ns(u64::MAX - 1) >= tsc_at_ns(1_000_000_000));
+    assert_eq!(hpet_elapsed(0xffff_fff0, 0x10, u32::MAX as u64), 32);
+    assert_eq!(hpet_elapsed(u64::MAX - 15, 16, u64::MAX), 32);
+    assert_eq!(hpet_elapsed(100, 200, u32::MAX as u64), 100);
     println!("time: deadline rounding and overflow checks passed");
+    println!("time: 32/64-bit HPET wrap checks passed");
 }
 
 /// The TSC value at `ns` on the `now_ns` clock.
@@ -85,17 +102,19 @@ pub fn delay_us(us: u64) {
 fn measure(ms: u64) -> u64 {
     let fs = HPET_FS.load(Ordering::Relaxed);
     let ticks = ms * 1_000_000_000_000 / fs;
+    let mask = HPET_MASK.load(Ordering::Relaxed);
+    assert!(ticks > 0 && ticks < mask / 2, "HPET calibration interval exceeds counter range");
     let h0 = hpet_count();
     let t0 = rdtsc();
-    let mut h1;
+    let mut elapsed;
     loop {
-        h1 = hpet_count();
-        if h1 - h0 >= ticks {
+        elapsed = hpet_elapsed(h0, hpet_count(), mask);
+        if elapsed >= ticks {
             break;
         }
     }
     let t1 = rdtsc();
-    ((t1 - t0) as u128 * 1_000_000_000_000_000 / ((h1 - h0) as u128 * fs as u128)) as u64
+    ((t1 - t0) as u128 * 1_000_000_000_000_000 / (elapsed as u128 * fs as u128)) as u64
 }
 
 pub fn init(acpi: &Acpi) {
@@ -104,6 +123,7 @@ pub fn init(acpi: &Acpi) {
     HPET_REGS.store(crate::mem::map_mmio(h.base.address, 0x400), Ordering::Relaxed);
     // SAFETY: the HPET's registers, just mapped.
     let cap = unsafe { hpet_reg(HPET_CAP).read_volatile() };
+    HPET_MASK.store(if cap & (1 << 13) != 0 { u64::MAX } else { u32::MAX as u64 }, Ordering::Relaxed);
     let fs = cap >> 32;
     assert!(fs > 0 && fs <= 100_000_000, "HPET period {fs} fs");
     HPET_FS.store(fs, Ordering::Relaxed);
@@ -118,9 +138,10 @@ pub fn init(acpi: &Acpi) {
     #[cfg(feature = "audit-test")]
     audit_deadlines();
     println!(
-        "time: hpet {:#x}, {} timers, {}.{:06} MHz; tsc {} Hz (spread {} Hz)",
+        "time: hpet {:#x}, {} timers, {}-bit, {}.{:06} MHz; tsc {} Hz (spread {} Hz)",
         h.base.address,
         (cap >> 8 & 0x1f) + 1,
+        if cap & (1 << 13) != 0 { 64 } else { 32 },
         1_000_000_000 / fs,
         1_000_000_000_000_000 / fs % 1_000_000,
         m[1],

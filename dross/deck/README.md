@@ -1,0 +1,558 @@
+# Steam Deck LCD bring-up
+
+Worktree: `../dross-deck`, branch `deck-bringup`. Merge `bc582cf` includes main
+through `e7f707b`; the original worktree remains untouched. Integration was
+prepared in `../dross-deck-integration`. Its fresh desktop build through
+`e927f0a` and emulated S3 checks pass;
+boot96 also accepted exact native rendering, Memory imports, physical scanout,
+retained window pause/resume and a 1 MiB Ethernet round trip on that image.
+Boot99 accepted the final service-broker image's rendering, Memory imports,
+physical scanout, retained windows and exact 1 MiB Ethernet round trip.
+
+The LCD Deck now runs a landscape GPU-composited desktop with a real Unix
+shell, native shared-window input and dock Ethernet/SSH. The driver uses the
+unchanged Linux GPU IP blocks through gpud's native adapter. Both xHCI
+controllers enumerate their supported HID interfaces. The owner verified
+physical touchpad operation on 2026-11-04. Boot80 also recorded physical
+A/B/X/Y, shoulder, Steam, QAM, stick-click and trigger presses/releases, plus
+both stick and trigger axes. Boot83 recorded IRQ-driven touchscreen reports,
+decoded pointer motion/press/release, all four grips and D-pad directions,
+both volume keys, and the ACPI Power event. These establish input delivery;
+volume changes and a Power-to-suspend action are not yet connected.
+Battery/EC telemetry and the stock SMU automatic policy work. Native Wi-Fi
+associated with WPA2/CCMP and passed an exact 8 MiB SSH upload/download using
+Wi-Fi as the sole network interface in boot72. Boot109 accepted the current
+retained owner’s stop/reinitialize/rejoin with exact data before/after; boot111
+separately accepted its no-power branch’s data and EOF cleanup. Boot113 accepted
+Wi-Fi in the integrated S0 preparation/abort graph, both8MiB-per-direction
+data phases and EOF, retained Vulkan pixels, later window checks and exact
+wired data. Host job9789298207214cd58f911d43534ceac8 exited0, and stock SteamOS
+return/noBootNext/unchanged BootOrder were verified. Boot114 then accepted
+the current canonical Wi-Fi-only Unix ONET/SSH path with an exact 8 MiB
+upload/download and all four graphics checks. Boot121 accepted the complete
+canonical Wi-Fi desktop: real GUI input, a fresh computed shell reply, PTY EOF,
+checked child/compositor exits, firmware display restoration and another exact
+8 MiB SSH transfer each way. The bounded compositor queue now flushes writable
+clients before declaring overflow; the original scheduling defect also has a
+CPU reproduction. See `desktop/native/{SESSIONCHECK,WINDOWD-QUEUE}.md` and
+`results/deck-20261104/boot121/`. Physical S3 remains unaccepted; boot79 passed
+preparation, RTC arming and checked abort without
+entering S3. Following Linux's GPU IP ordering improved retained-cycle
+rendering from 1,340 to 6,582–6,721 exact frames per 15 seconds in boot83.
+Post-cycle voltage, power and idle clocks still differ from cold startup,
+and rendering remains 26–28% slower; full DPM recovery is not accepted.
+Boot94's controlled removal of two resume clock-limit writes did not establish
+an improvement: 9,021 cold versus 6,732 resumed exact frames in 15 seconds.
+The candidate is archived and absent from the working driver.
+The matched ABI59 control in boot101 produced 9,163 cold and 6,556 resumed
+frames. Boot102's workload-lifecycle candidate produced 9,139 and 1,335,
+respectively, despite passing the same exact-pixel and retained-client checks.
+That severe regression is rejected and absent from the shared driver; passing
+functional checks alone does not establish a power-policy improvement.
+Boot106 combined that lifecycle with the earlier clock-limit-write removal.
+All 11 functional checks passed, but 9,140 cold versus 6,641 resumed frames
+still leaves a 27.3% gap. This is not an accepted performance improvement.
+Boot112 tested coherent workload-policy state and resume ordering. All 11
+functional checks passed, but 9,120 cold versus 6,636 resumed frames still
+leaves a 27.2% gap. The candidate was archived and removed. Reported SMU
+clock/voltage values do not establish the cause of the measured slowdown.
+
+Accepted checks include eight-CPU startup, AMD-Vi isolation, PSP firmware
+loading, all 12 GPU rings, four-level client address spaces, exact RADV pixels,
+native Memory imports, physical landscape flips and firmware restoration.
+Ethernet passed authenticated transfers up to 8 MiB, including a retained USB
+controller cycle. Wi-Fi endpoint closure drained pending frames and stopped
+the MAC before releasing its PCI lease in boot76. The
+interactive watchdog survived beyond two minutes and recovered after its
+feeder stopped. Exact images, source and logs are archived under
+`results/deck-20261103/` and `results/deck-20261104/`; see the later sections and
+`driver/docs/vangogh.md`.
+
+Boot83 also stopped both firmware storage controllers with interrupts and
+BME off, retaining their leases without issuing media I/O. This supports
+suspend preparation; it does not provide NVMe or SD storage drivers. Boot91
+accepted checked kernel ownership of LPC/eSPI with fresh slave configuration
+and bus mastering disabled on the slave. That boot did not exercise kernel sleep preflight. Native110 later accepted
+its no-final-write lifecycle; physical S3 remains unaccepted. Boot92 accepted a complete
+driver preparation/abort cycle, including checked dock-keyboard reset and
+touch resume; physical input after that cycle remains unverified.
+Boot98 attempted the guarded entry path but returned no visible entry, wake or
+recovery acknowledgement. Watchdog, charger cycling and a brief Power press
+did not restore observed access; a hard power cycle was requested. Physical
+S3 and its recovery remain unaccepted. The owner hard-cycled it and SteamOS
+recovery was verified. Boot99 then accepted the corrected FCH RTC date-alarm
+encoding: a fresh alarm fired while awake and its original settings were
+restored before ACPI initialization. This does not establish boot98's cause
+or a native S3 wake.
+Boot103 stopped before suspend because its input-witness duration exceeded
+the validated limit. Corrected boot104 again became black and unreachable
+after dock handoff, with no observed entry, wake or full-graph acknowledgement.
+A hard power cycle restored SteamOS. Neither attempt establishes S3 entry or
+recovery; the next attempt needs evidence across the loss of dock access.
+Stock SteamOS reports `s2idle [deep]` and the Deck quirk disables s2idle.
+The test's feeder may continue for 900 guest-running seconds before the
+120-second hardware timer expires. Manual recovery occurred before that
+complete horizon, so boot104 does not establish watchdog failure.
+
+Boot105 delivered LinkUp to native-only netd and 1,025 decrypted Ethernet
+frames, including 148 ARP frames, before its first TCP accept timed out.
+No data phase or Wi-Fi power transition ran. The Mac Python connector also
+failed immediately with errno65 against both SteamOS addresses while SSH
+reached the same Deck, so this run cannot establish a guest networking
+regression. Its host-side cause is still being checked. Evidence is archived
+in `results/deck-20261104/boot104/` and `boot105/`.
+
+Boot107 checked a private RAM-breadcrumb collector with validation-only
+preparation. It returned automatically to SteamOS and consumed its one-shot
+record, but all 4096 saved bytes were zero. This is inconclusive for native
+preflight. The experimental source was archived and removed; its private EFI
+variable was checked and cleared after collection.
+
+Boot108 used the user-launched Terminal test service to avoid the failing Mac
+worker connector. Current Wi-Fi code then passed an exact 8 MiB echo in each
+direction with clean EOF and a separate closed-connection barrier. Pause
+failed before DMA stop because the TX descriptor allowlist rejected the
+intended deauthentication frame. No Resume or post-resume data phase ran.
+Boot109 accepted the narrow subtype fix and the complete private Wi-Fi power
+cycle: RSN erased, TX/RX idle, MAC/interrupts/BME off with backing retained,
+fresh firmware/radio calibration and WPA2 rejoin, then an exact second 8 MiB
+echo in each direction. Both replay acknowledgements and healthy control EOF
+passed. The same DMA/OETH owner survived the cycle. This is not platform S3,
+WoWLAN, retained association or a TCP stream across pause. Source, host/native
+proofs and cold/post-rejoin hashes are in `results/deck-20261104/boot109/`.
+
+Boot110 accepted the kernel boundary with its final sleep-register writes
+omitted: CPU/AMDVI shutdown and checked restoration, READY1 without RESUMED,
+PCI Restore/Thaw and GPU, USB and touch resume. Exact retained Vulkan pixels, a
+fresh window/display check and a 1 MiB Ethernet round trip passed. This gives
+native preflight and retained D0 PCI recovery evidence; actual S3, the FACS
+wake vector and physical input after the graph remain separate checks.
+
+A bounded stock SteamOS reference later completed deep S3 and RTC wake in
+22.03 seconds. Its PCI PM logs report D3hot for fifteen endpoints/root ports
+before ACPI sleep preparation; native boot110 retained D0. The reference used
+`amd_iommu=off`, so it does not validate native AMDVI across firmware sleep.
+Trace settings were restored and no records were lost. Source, capture and
+ownership gaps are archived in
+`results/deck-20261104/linux-s3-reference-110-1/`. Native D3 and S3 remain
+unaccepted.
+
+A separate stock deep-target `pm_test=devices` reference completed normal
+GPU, GFX, SDMA and PSP suspend/resume callbacks with no trace loss. It stopped
+before late/noirq and PCI-core sleep entry; GPU PMCSR was D0 before and after,
+and runtime policy, PM test controls and trace settings were restored. This
+does not prove D0 throughout or establish the native performance-gap cause.
+Evidence is `results/deck-20261104/gpu-devices-reference-1/live-capture-3/`.
+
+Boot123 captured the intermittent post-GFX-shutdown idle refusal with the
+correct installed register-read path: 8,399 predicate reads remained busy;
+the first and last GRBM_STATUS words were both `0xa0003028`. The GC10.3 fields
+report CP_BUSY and GUI_ACTIVE, while the defined shader-engine busy fields
+are clear. This does not establish continuing shader work or its cause.
+SMUIO snapshots before shutdown and at refusal both reported state2
+(not GFXOFF); they do not prove the state throughout the interval. The driver
+retained backing and refused before PCI or kernel entry. Stock SteamOS
+returned automatically. Boot120's earlier observer recorded zero reads, so
+its default GRBM words remain invalid. Sources, exact images and native logs
+are archived under `results/deck-20261104/{boot120,boot123}/`.
+Boot125 moved that same idle proof after the existing SMU notification and
+RLC stop. It still refused with 8,392 reads and the same first/last status;
+the ordering hypothesis is rejected and absent from the shared driver.
+
+Boot122's separate cold HDA probe found D0 with PCI Command0 and refused
+before BAR mapping because memory decode was off. It retained its PCI lease
+without hardware writes. This supplies no HDA inactivity or power-readiness
+proof; see `results/deck-20261104/boot122/`.
+Boot126 then verified INTx-mask/MSE-only command transitions while retaining
+BME0/MSIoff, and read GCTL0, WAKEEN0 and STATESTS0 through a read-only mapping.
+Its controller-reset observations support an isolated owner-policy proposal;
+no HDA power transition, runtime audio or S3 readiness was accepted.
+Boot129 accepted that reset owner's D0 NoWrite lifecycle: fresh checks before
+GPU shutdown and after checked PCI/GPU restoration, final cached liveness
+Query before completion, and coordinator/control retention through reset.
+The retained Vulkan client, fresh window checks and exact 1 MiB Ethernet
+round trip passed. This was a NoHold control; otherwise-identical held128
+stopped at the existing GPU idle refusal before HDA restoration. The pair
+does not establish Hold causality, PCI D3 or physical S3 recovery.
+
+Boot124 rebuilt the complete canonical Wi-Fi image from merged source
+`17cb7c7`, including the framebuffer guard foundation with default unix-only
+kernel features. All 19 ELF modules had loaded differences from boot121, so
+the full graphics, GUI/PTY/cleanup and fresh 8 MiB-per-direction SSH checks
+were repeated and passed. Evidence is `results/deck-20261104/boot124/`.
+
+## Hardware and recovery
+
+Test unit: Jupiter LCD, BIOS F7A0131, AMD Van Gogh `1002:163f`, eight logical CPUs.
+The Anker A8380 dock contains an RTL8153 (`0bda:8153`) and VIA USB hubs.
+The recovered SteamOS CPU inventory confirms no x2APIC or TSC-deadline support.
+The kernel now selects MMIO xAPIC and its calibrated one-shot timer on this CPU.
+Eight-CPU AMD QEMU checks with `-x2apic` passed startup, timers, IPIs, DMA and
+nested-hub input; the Intel x2APIC regression also passed.
+The removable SanDisk Cruzer has serial `4C530000270104204405` and FAT UUID
+`1E41-5AEB` (`DROSSBOOT`). Resolve by identity, never by a remembered `/dev/sdX`:
+enumeration order changes across boots. SteamOS is on the Kingston NVMe disk.
+
+SSH is `deck@192.168.0.206` on Ethernet (`192.168.0.94` is Wi-Fi). The SSH host
+key was enrolled under the Wi-Fi address, so use `-o HostKeyAlias=192.168.0.94`
+with the wired address. There is no known tailnet hostname for this Deck. The
+tailnet machine named `steamdeck` is a different computer.
+
+Passwordless sudo is configured by the owner in
+`/etc/sudoers.d/zz-deck-nopasswd`. SSH is enabled at boot.
+
+macOS Shortcuts `computer2poweroff` and `computer2poweron` operate the charger's
+smart plug. AC attach was proven without a button press after a clean shutdown,
+20 seconds to finish shutdown, 15 seconds with the plug off, then power on.
+This does not turn off a hung Deck while its battery is connected. Allow several
+minutes for recovery, not just a short SSH timeout.
+
+SteamOS exposes `/dev/watchdog0` (SP5100 TCO, MMIO `fed80b00`) and
+`/dev/watchdog1` (WDAT, table-defined MMIO `feb00000`). Both intentional Linux
+expiry tests returned to SteamOS. The first WDAT-enabled EFI/dross attempt
+failed to recover after handoff. Boots 2–5 subsequently exposed a loader panic
+before ExitBootServices: the WDAT legacy view kept reporting 600 instead of the
+requested 120. Disabling the standard UEFI watchdog and moving RESET before
+COUNTDOWN did not fix it; those candidate changes were removed.
+
+For this AMD EFCH controller the loader now performs Linux's decode/clock setup,
+uses the enabled ACPI MMIO watchdog alias and issues START then TRIGGER as
+distinct writes. Boot 6 verified counts `[600,600,600,600,120]` after
+STOP/REBOOT/COUNTDOWN/START/TRIGGER, reached "leaving boot services", then
+recovered to SteamOS without an AC cycle. `/sys/class/watchdog/watchdog0/bootstatus`
+was 32 (hardware watchdog reset). This proves recovery from that attempted
+handoff, not successful kernel execution or post-EBS timer operation.
+
+Boots 9–10 isolated a separate firmware handoff failure. A runtime variable
+checkpoint stayed at stage 0, and a raw CF9 reset immediately after the exit
+call was never reached; the hardware watchdog recovered both attempts. Boot 11
+changed only the handover allocation type from OS-defined `0x80000001` to
+standard EFI LoaderData and kept that reset probe. It returned to SteamOS
+within 45 seconds with watchdog bootstatus 0, establishing that the exit call
+returned. This matches [uefi-rs issue 1375](https://github.com/rust-osdev/uefi-rs/issues/1375).
+The reset probe was removed. The loader now records every handover allocation
+and splits the final EFI descriptors to mark those exact pages Kernel in
+BootInfo. It rejects overflow and missing allocations instead of truncating
+the map. Host checks cover reclaim safety, descriptor boundaries and errors;
+the eight-CPU xAPIC/native timer regression also passed.
+
+The Logitech C922 (`046d:085c`) on the development Mac sees the whole screen.
+Run `python3 dross/deck/camera-server.py` in a Terminal with Camera permission.
+It binds to the Mac's tailnet address and serves the latest frame at
+`http://ms.tdf.sh:8766/frame.jpg`, with capture health at `/healthz`. Keep that
+Terminal open; agents retrieve frames over HTTP. This avoids the background
+worker's camera authorization failure, which coincided with its executable being replaced.
+Use bounded periodic HTTP captures for boot attempts so transient console
+output is retained. Firmware renders in the panel's portrait
+800x1280 orientation; camera frames may need rotation for inspection.
+The default automatic exposure washed out the loader text. For readable console
+captures, `uvc-util` from `jtfrey/uvc-util` commit `8110da7025c9` was built in
+`/tmp/deck-uvc-util`; select vendor/product `0x046d:0x085c`, set
+`auto-exposure-mode=1`, `exposure-time-abs=50`, `auto-focus=false`, `focus-abs=40`.
+These settings are appropriate for the bright boot console; SteamOS looks dim.
+Restore `auto-exposure-mode=8` and `auto-focus=true` for ordinary automatic use.
+
+## Isolated first image
+
+From `dross/`, run `python3 deck/build.py`. It writes only
+`target/deck-smoke/`: kernel, native `platform-smoke` as init, a 120-second
+`watchdog.seconds` module, `boot.trace`, and the bundled EFI loader `DROSS.EFI`, with a hash
+manifest. The native program waits for a notification deadline for 20 seconds,
+then asks the kernel to reset. It does not touch PCI or start DMA devices.
+`boot.trace` flushes `DROSS-BOOT.LOG` to the test volume before leaving firmware.
+After handoff, lower-right green/blue/magenta blocks mark ExitBootServices,
+watchdog rearming and the final jump; yellow marks kernel entry, before its
+console clears the panel. With `boot.trace` only, runtime-variable writes mark
+stages 0 (before exit), 1 (exit returned), 2 (watchdog rearmed), and 3 (before
+the page-table switch). `DrossBootTrace-14be9f1c-227c-4464-bb34-b563545be911`
+contains `DROS` and the stage byte, following efivarfs's four attribute bytes.
+No filesystem or boot-service calls happen after exit. `python3 deck/test-boot.py`
+checks the native timer, FAT trace and persisted stage in QEMU with a real FAT
+image; vvfat is unsuitable for repeated trace replacement.
+
+The image lives at `EFI/DROSS/DROSS.EFI` on the Cruzer. Test entry `BootD030`
+was created using `efibootmgr --create-only`; BootOrder remains
+`0000,2001,2002,2003`. Select tests with BootNext, never by replacing the default
+SteamOS entry. Verify the USB serial, image hash and absence of an existing
+BootNext before each attempt. Unmount and sync the USB filesystem first.
+
+## Evidence and remaining work
+
+Source, machine inventory, ACPI tables and camera frames are archived under
+`results/deck-20261103` outside this branch.
+
+The initial emulated AMD boot exposed a loader bug above 512 GiB. The direct map
+now uses all needed PML4 slots, and kernel paging clears the whole identity
+half. An eight-CPU AMD QEMU boot subsequently reached native init and returned
+successfully. The Deck's high framebuffer BAR also needs explicit coverage:
+its GOP address may lie outside firmware memory-map descriptors. That correction
+is built but not yet verified on the unit.
+
+The first physical attempt stopped before any confirmed kernel output; it did
+not reach `boot ok`. Later, readable captures distinguished the pre-EBS watchdog
+panic from the remaining handoff problem. A camera-visible logo does not
+establish kernel progress.
+
+Boot 12 passed the physical CPU/timer check with the standard EFI allocations
+and explicit preservation map. The camera captured all eight CPUs online,
+the xAPIC timer self-test, AMD-Vi initialization at `0xa0200000`, native init,
+and `platform-smoke: timer wake passed; returning to firmware`, followed by
+`system: exit requested by init with code 0`. SteamOS returned with runtime
+stage 3 and watchdog bootstatus 0. This establishes kernel, SMP, timer and
+basic IOMMU initialization; physical USB DMA and networking still need their
+own acceptance. The early framebuffer uses an uncached BAR mapping, and COM1
+is enabled only after a bounded loopback test (the Deck reads status zero for
+its absent UART). The exact image, manifest, source patch and frames are in
+`results/deck-20261103/boot12`, with the completion visible in frame 39.
+
+The initial firmware inventory had no IVRS or IOMMU PCI function. On 2026-11-03,
+the exact installed F7A0131 image's `CbsSetupDxeFF3` IFR identified IOMMU at
+`AmdSetup-3a997502-647a-4c82-998e-52ef9486a247`, data offset `0xCF`, one byte,
+Disabled=0 / Enabled=1. The 1,474-byte efivarfs object (four attribute bytes plus
+0x5BE data bytes) was backed up locally in the results archive and on the Deck
+as `/home/deck/dross-bringup/AmdSetup-before-IOMMU-F7A0131.bin`. Only data byte
+0xCF changed from 0 to 1; attributes and all other bytes were verified unchanged,
+and the variable's immutable flag was restored.
+
+SteamOS subsequently booted successfully with the new `00:00.2` Van Gogh IOMMU
+and a 420-byte IVRS table. Its Linux command line still says `amd_iommu=off`.
+Physical acceptance of the dross backend remains necessary; never bypass DMA
+isolation to get a driver running.
+
+An AMD-Vi backend is now implemented behind the same DMA capability API as
+VT-d. It uses IVRS discovery, explicit blocked device entries, four-level page
+tables, a command ring with bounded completion waits and an MSI event log. It
+currently rejects multiple units/segments, firmware reserved DMA regions and
+takeover of an already active unit. The captured Deck IVRS now has routing
+coverage tests: shared aliases, ACPI-only devices and interrupt-source IDs
+cannot receive independent PCI DMA domains. Their firmware interrupt/System
+Management flags are retained in blocked entries. Tests additionally prove
+ordinary DMA is denied with SysMgt=1/IW=1 while TV remains zero.
+
+QEMU 11.1 checks on AMD with SMP 1/4/8 passed, including allocation rollback,
+sentinels proving denial before attachment and after domain teardown, normal
+DMA round trips, write protection, unmap of cached access and reuse of the same
+IOVA for different backing. USB boot keyboard and mouse also pass through AMD-Vi.
+The host ACPI suite includes truncated/invalid IVRS and variable-length entries.
+Run from `dross/`:
+
+```
+IOMMU=amd PROFILE=release SMP=8 INIT_CONF=/dev/null KERNEL_FEATURES=audit-test ./run-qemu.sh
+```
+
+QEMU must have `dma-remap=on`; its default off mode bypasses translation. QEMU's
+AMD fault records report synthetic access flags and zero addresses in this
+version, so the test asserts the actual backing-memory contents in addition to
+requiring an IOMMU fault record. This is emulator correctness evidence, not
+acceptance on the Deck.
+
+`usbd` now traverses boot-attached USB hubs with bounded power/reset waits, nested
+xHCI routes and transaction-translator ancestry. Unit checks cover inherited TT
+paths and route-depth limits. QEMU tests pass with keyboard and mouse behind two
+nested full-speed hubs through AMD-Vi, and one hub through VT-d. Physical boot 16
+also accepted the Anker's high-speed and SuperSpeed hubs, read the Cruzer's
+capacity and passed Ethernet traffic behind the SuperSpeed hub. Hub hotplug is
+not implemented. Reproduce emulation with `USB_HUBS=2` added to the QEMU command above.
+
+After CPU/timer/framebuffer and dock acceptance, proceed to the second xHCI
+controller (the Deck's built-in input), portrait-panel orientation and the GPU.
+
+The I/O image now starts a separate usbd on `04:00.4` with bootstrap value
+`controller=0x0404`; the default instance owns the dock's `04:00.3`. QEMU checks
+exercise two independent xHCI instances with Ethernet on one and keyboard/mouse
+behind a hub on the other. The Deck's `28de:1205` mouse interface is not boot
+subclass. Its captured 65-byte report descriptor is verified before using the
+fixed byte-oriented mouse decoder, and SET_PROTOCOL is not sent to it.
+
+Physical boot 19 initialized both internal keyboard and mouse endpoints while
+the dock again passed all six Ethernet echo sizes. Two hardware defects were
+fixed: ports left enabled by firmware still needed reset to clear their old
+device addresses, and optional SET_IDLE requests stalled both internal HID
+interfaces. EP0 now recovers through Reset Endpoint and Set TR Dequeue Pointer,
+skipping the rejected TD before the next setup. The actual device exercised
+this recovery twice and completed the following descriptor/configuration
+requests. Bluetooth enumerated but has no driver. No physical key or touchpad
+motion events have been accepted yet; the owner was AFK. HID descriptor captures
+and the complete console are in `results/deck-20261103/hid-reports.json` and
+`boot17` through `boot19`. No vendor gamepad, touchscreen or haptic support is
+claimed.
+The native USB CDC-ECM driver now scans the device's configurations, selects ECM
+by its descriptors/union, reads the station MAC, configures the data alternate
+setting and handles bulk Ethernet plus link notifications. An `ethernet`
+bootstrap channel exposes the existing OETH v1 protocol to netd without passing
+PCI/USB/interrupt authority. TX/RX software queues are bounded at 32 packets;
+fatal errors close the channel while retaining DMA backing until teardown.
+
+Linux `drivers/net/usb/r8153_ecm.c` supports the RTL8153 in this mode, with vendor
+access only needed for optional PHY management. No vendor-mode register or
+firmware port is needed for the accepted ECM path.
+The recovered dock descriptors confirm configuration 2 is ECM: control interface
+0, data interface 1 alternate 1, interrupt IN 3, bulk IN 1 / OUT 2 at 1024 bytes.
+Boot 16 passed link-up, ARP and exact, checksum-checked ICMP echoes of 60, 64,
+128, 512, 1024 and 1514 bytes to the wired Linux host at `192.168.0.82`. That
+host independently captured every request/reply, with the expected MAC and IP
+addresses. This verifies physical USB DMA and packets, not throughput or the
+full IP-service integration. The current DHCP lease `192.168.0.206` was reused
+only while SteamOS was offline. Gateway/Mac-target attempts had no ARP reply;
+the USB packet trace showed successful TX and incoming multicast/broadcast.
+
+Reproduce the hardware image with `python3 deck/build.py --io --address
+192.168.0.206 --gateway 192.168.0.82` (the latter is the echo peer for this test).
+The address must belong to the dock MAC on the current LAN. The image starts
+pcid/usbd and the native packet client, leaves results visible for five seconds,
+then reboots. It omits the general selftest and all disk-writing clients.
+
+The first dock test stalled for about 32 seconds during firmware takeover and
+missed its client deadline. usbd now keeps bus mastering disabled during
+ownership handoff, domain attachment and controller reset, enables it before
+installing live rings, and clears legacy SMI events as Linux does. Ownership
+handoff then completed in milliseconds and device setup in about 1.4 seconds.
+Enabling bus mastering only after the interrupter was enabled failed in QEMU;
+that candidate ordering was removed. Packet dumps used for diagnosis were
+also removed. Evidence is in `results/deck-20261103/boot13` through `boot16`.
+
+`python3 deck/test-ecm.py` builds an isolated test image and runs QEMU's USB
+Ethernet device behind a hub through AMD-Vi. Acceptance passed: Info first,
+link-up notification, ARP and exact, checksum-checked ICMP echoes in 60, 64,
+128, 512, 1024 and 1514-byte frames. The multiple-of-64 cases check explicit
+zero-length-packet termination. This verifies native channel-to-USB-to-network
+traffic independently of the physical acceptance above; IP-service integration
+and throughput remain untested.
+
+gpud currently initializes SI engine blocks; its NBIO 7.2 register bridge is
+the first accepted modern block. Van Gogh needs modern
+GFX/GMC/IH/SDMA, firmware/PSP/SMU handling, APU memory support and a new display
+handoff. Preserve the D700 path while extending the platform and driver.
+The new [Van Gogh source map and discovery intake](../../driver/docs/vangogh.md)
+records the Linux blocks, read-only probe and firmware-table parser. The capture
+script collects the dock's full USB descriptors and GPU IP descriptions from
+SteamOS before any driver detach. Parser/probe tests and the Linux musl build
+pass. `python3 deck/build-gpu-probe.py` builds a bounded native Linux-ABI image
+with the musl gpud and `probe --read-only 0000:04:00.0`. Physical boot 20 passed:
+the correct VFCT VBIOS, BAR5 register mapping, `RCC_CONFIG_MEMSIZE=0x400` and
+1024 MiB UMA, followed by gpud exit 0 and clean reset. Engine initialization
+and GPU composition remain pending. Boot 21 additionally passed the unmodified
+Linux NBIO function table with the explicitly supplied captured discovery
+binary; the GPU probe build now includes it as `/discovery.bin`. This is a
+register-access bridge, with automatic hardware discovery and initialization
+still pending. Source, Linux mock checks and camera evidence are in `boot21`.
+
+SteamOS reports a 32-bit HPET main counter on this Deck. TSC calibration now
+reads the reported counter width and computes elapsed HPET ticks across a
+32/64-bit wrap. Kernel audit checks exercise both wrap widths; physical timer
+calibration and notification deadlines passed on physical boot 12.
+
+## GPU desktop and Ethernet service
+
+Boot 44 passed RADV native-Memory imports, the GPU compositor and physical LCD
+scanout: 481 completed flips in the bounded fixture, with both windows closed
+and firmware ownership restored. The display currently uses the panel's
+800×1280 firmware coordinates. The evidence is
+`results/deck-20261103/boot44/{kmsg.txt,contact.png,manifest.json}`.
+
+The dock's CDC-ECM endpoint now also feeds the existing Netstack3 service. Its
+static IPv4 address reused the dock's active DHCP lease, 192.168.0.206/24, with
+gateway 192.168.0.1. Authenticated Dropbear SSH on port 2222 executed commands
+inside dross over Ethernet. This is separate from SteamOS SSH on port 22.
+The image used a dedicated development client key and host key, kept only in
+ignored build output; it does not reuse the QEMU suite's identities. Dropbear
+is compiled without syslog, so its `-E` flag is unavailable. Password
+authentication and forwarding are disabled in its build.
+
+Network bootstrapping uses `channel ethernet`, `netservice network`, dock
+`usbd @ethernet=ethernet`, and
+`unix-netd @ethernet=ethernet @network=service` with explicit `ip`, `prefix`
+and `gateway` values. The internal controller still runs as a second usbd
+instance (`controller=0x0404`). HID enumeration and decoder checks passed;
+physical typing/pointing has not been observed while the operator is away.
+
+## Interactive watchdog
+
+`deck-watchdog` feeds the loader's already-armed 120-second EFCH timer once per
+second. It verifies the LCD Deck GPU/SMBus IDs, decode, ACPI alias, resolution,
+running state and countdown before writing; every trigger must reload 119–120
+seconds. It receives only the explicit 4 KiB MMIO resource, not all physical
+memory. It never changes the timeout, enables decode or disarms recovery.
+
+Boot 46 ran the interactive GPU shell past 187 seconds. The test service fed
+for 140 seconds, then stopped. The watchdog subsequently reset the Deck before
+init's 330-second fallback; SteamOS reported watchdog bootstatus 32. Evidence
+includes `kmsg-fed.txt`, `kmsg-before-expiry.txt`, `interactive.png` and
+`recovery.txt` under `results/deck-20261103/boot46`. A missing/hung feeder or
+stalled OS therefore still permits hardware recovery. This does not detect
+every application stall while the separate feeder remains healthy; SSH can
+restart a driver or reboot a responsive OS.
+
+The explicit init directives used here are `physical NAME BASE SIZE` (a
+page-aligned subresource) and `channel NAME SENDERS` (duplicated sender end,
+then one receiver). Existing two-token channel declarations keep one sender.
+Both xHCI drivers send seat events to the GPU session. Per-controller pointer
+state and held-key policy remain in usbd; a centralized multi-device seat is
+not implemented. The AMD-IOMMU QEMU run with two USB hubs passed native/API,
+DMA-fault, keyboard and mouse regression checks after these init changes.
+
+## Build the desktop image
+
+From the repository root, with the Rust targets, Zig, glslc, make and Python
+used by the existing driver/Unix builds installed:
+
+```sh
+python3 dross/deck/build-desktop.py \
+  --firmware /path/to/captured-firmware \
+  --host-key /path/to/dedicated-dropbear-hostkey \
+  --authorized-key /path/to/development-client.pub \
+  --address 192.168.0.206/24 --gateway 192.168.0.1
+```
+
+Use the dock's reserved address, not another machine's address. Supply the
+nine captured `vangogh_*.bin` files and dedicated development SSH keys. The
+Dropbear private host key stays in local build output and the image; do not
+commit or publish that image. The QEMU test keys are not used.
+
+`fetch-mesa.py` downloads the 28 pinned Alpine packages in `mesa-packages.json`
+and verifies every SHA-256 before extraction. No host packages are installed.
+The desktop builder compiles the driver, DRM adapter, native services, Vulkan
+renderer and Unix tools. Output is `dross/target/deck-desktop/DROSS.EFI`, with
+component hashes, init configuration and package provenance beside it. It
+does not write USB, change boot entries or boot a machine.
+
+The normal image runs exact offscreen and native-Memory checks, starts the
+watchdog feeder, and opens a real BusyBox shell in the landscape GPU desktop.
+`--check` instead runs the bounded two-window presentation/restore fixture and
+reboots. The shell's PTY is 100×27 cells, matching its 800×500 native frontend.
+SSH listens on the supplied IPv4 address, port 2222. `logdump` drains the kernel
+log without waiting for future records.
+
+RTL8822CE (`10ec:c822`, `03:00.0`) has a native driver in `driver/wifi` using
+unchanged Linux chip/RF code. Boot72 accepted WPA2/CCMP and exact 8 MiB SSH
+transfers; the current retained power path needs separate acceptance. The
+stock SMU automatic policy scales from 200 to 1600 MHz under load, with
+exact-pixel checks. Corrected IP ordering improved retained GPU performance,
+but resumed throughput remains 26–28% below cold startup. Firmware display
+timing is preserved. Retained GPU/USB engine tests establish individual driver
+lifecycles, not full platform S3. See [suspend.md](suspend.md) for the accepted
+CPU/ACPI/RTC foundation and remaining system-resume work.
+
+## Earlier interactive acceptance
+
+Boot 48 used source `8f41bab` and the repeatable desktop builder. All offscreen
+and native-Memory checks exited 0. The GPU shell and authenticated Ethernet
+SSH remained live beyond 140 seconds with the permanent watchdog feeder; its
+PTY reports 27 rows × 100 columns. The exact image/source, `kmsg-final.txt` and `desktop.png` are in
+`results/deck-20261103/boot48`; image SHA-256 is
+`782128e02771496b52e1363ab93e54355e25bb7ba4c5679589753a5248cd4b14`.
+
+For the dedicated keys created during this bring-up, from this worktree root:
+
+```sh
+ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=dross/target/deck-ssh/known_hosts \
+  -i dross/target/deck-ssh/client -p 2222 root@192.168.0.206
+```
+
+Inside this RAM-root development image, `reboot -f` returns to the ordinary
+SteamOS boot order; that path passed after boot 47 with watchdog bootstatus 0.
+The native watchdog reset test (boot 46) instead reported 32. The EFI entry
+D030 and normal BootOrder remain as documented above. Physical keyboard and
+touch input after the retained controller cycle still need an operator check. No synthetic physical input is injected into the session.

@@ -19,12 +19,13 @@ pub struct Seat {
     /// The newest held key, its modifiers and when it repeats next.
     held: Option<(Key, Mods, u64)>,
     pending_keyboard: Option<Input>,
+    pending_gamepad: Option<Input>,
 }
 
 impl Seat {
     pub fn new(ch: Handle, width: u32, height: u32) -> Seat {
         let (width, height) = (width.max(1) as i32, height.max(1) as i32);
-        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, secondary: false, held: None, pending_keyboard: None };
+        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, secondary: false, held: None, pending_keyboard: None, pending_gamepad: None };
         // The pointer starts where this says, so that a wheel before any move finds the right window.
         seat.send(Input::Pointer { x: seat.x, y: seat.y, down: false });
         seat
@@ -89,10 +90,39 @@ impl Seat {
     }
 
     /// Sends a repeat if one is due; the time of the next one, if a key is held.
+    pub fn gamepad(&mut self, state: deck_input::Controller) {
+        self.pending_gamepad=Some(Input::Gamepad{buttons:state.buttons,axes:state.axes});
+        self.flush_keyboard();
+    }
+    /// A reset loses the old device's held input state. Deliver releases before
+    /// fresh leaf TDs or a successful resume acknowledgement; do not leave a
+    /// repeating key active across reset or drop a pointer release under load.
+    pub fn release_reset_hid(&mut self,keyboard:bool,mouse:bool,end:u64)->Result<(),dross_rt::Error> {
+        if keyboard {self.held=None;self.pending_keyboard=None;}
+        for input in [keyboard.then_some(Input::KeyboardState{modifiers:0,keys:[0;6]}),
+            mouse.then_some(Input::Pointer{x:self.x,y:self.y,down:false})].into_iter().flatten() {
+            let bytes=Packet::new(0,0,Message::Input(input)).encode().map_err(|_|dross_rt::Error::InvalidArgs)?;
+            loop {
+                match sys::channel_write(self.ch,&bytes,&[]) {
+                    Ok(())=>break,
+                    Err(dross_rt::Error::ShouldWait) if sys::clock()<end=>sys::yield_now(),
+                    Err(dross_rt::Error::ShouldWait)=>return Err(dross_rt::Error::TimedOut),
+                    Err(error)=>return Err(error),
+                }
+            }
+        }
+        if mouse {self.down=false;}
+        Ok(())
+    }
     fn flush_keyboard(&mut self) {
         if let Some(input)=self.pending_keyboard {
             if let Ok(bytes)=Packet::new(0,0,Message::Input(input)).encode() {
                 if sys::channel_write(self.ch,&bytes,&[]).is_ok() { self.pending_keyboard=None; }
+            }
+        }
+        if let Some(input)=self.pending_gamepad {
+            if let Ok(bytes)=Packet::new(0,0,Message::Input(input)).encode() {
+                if sys::channel_write(self.ch,&bytes,&[]).is_ok() { self.pending_gamepad=None; }
             }
         }
     }
@@ -103,7 +133,7 @@ impl Seat {
             if now>=at { self.send(Input::Key { key,mods }); self.held=Some((key,mods,now+REPEAT_EVERY_NS)); }
         }
         let repeat=self.held.map(|(..,at)|at);
-        match (repeat,self.pending_keyboard.is_some()) {
+        match (repeat,self.pending_keyboard.is_some() || self.pending_gamepad.is_some()) {
             (Some(at),true)=>Some(at.min(now+1_000_000)),
             (None,true)=>Some(now+1_000_000),
             (at,false)=>at,

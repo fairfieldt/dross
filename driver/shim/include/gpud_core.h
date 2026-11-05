@@ -16,6 +16,22 @@ extern "C" {
 
 struct amdgpu_device;
 
+struct gpud_nbio_info {
+	uint32_t memsize, revision, hdp_request, hdp_done;
+	uint32_t pcie_index, pcie_data, port_index, port_data;
+};
+/* Only NBIO 7.2.0 direct reads and register-offset queries; no device creation or writes. */
+int gpud_nbio_probe(void *mmio, size_t length, const uint32_t *bases, size_t count,
+		   uint32_t version, struct gpud_nbio_info *out);
+struct gpud_hub_info {
+	uint64_t framebuffer, physical;
+	uint32_t gfx_pt, mm_pt, gfx_req, mm_req, gfx_fault, mm_fault;
+};
+/* Van Gogh GC 10.3.1 / MMHUB 2.3.0: framebuffer reads and CPU-side register-map initialization. */
+int gpud_vangogh_hub_probe(void *mmio, size_t length,
+	const uint32_t *gc, size_t gc_count, const uint32_t *mm, size_t mm_count,
+	struct gpud_hub_info *out);
+
 struct gpud_platform {
 	void *ctx;
 	/* level: 3 error, 4 warning, 5 notice, 6 info, 7 debug */
@@ -29,7 +45,7 @@ struct gpud_platform {
 };
 
 struct gpud_device_info {
-	void *mmio;		/* BAR2 mapping */
+	void *mmio;		/* Register BAR: SI BAR2, Van Gogh BAR5 */
 	size_t mmio_size;
 	void *vram;		/* BAR0 mapping: the CPU's window on the start of VRAM */
 	size_t vram_size;
@@ -40,7 +56,37 @@ struct gpud_device_info {
 	const char *firmware_dir; /* holds amdgpu/tahiti_*.bin */
 	const uint8_t *bios;	  /* the VBIOS image (ACPI VFCT), or NULL: then no power management */
 	size_t bios_size;
+	void *doorbell;
+	size_t doorbell_size;
+	uint64_t doorbell_bar_addr;
 };
+
+struct gpud_ip {
+	uint32_t hw_id, instance, version, count;
+	uint32_t bases[16];
+};
+struct gpud_test_irq {
+	void *ctx;
+	/* Positive = interrupt notification, zero = timeout, negative = error. */
+	int (*wait)(void *ctx, uint32_t timeout_ms);
+};
+/* Bounded Van Gogh GMC/SDMA acceptance; graphics adds PSP, GFX and compute.
+ * This path does not initialize SI hardware blocks. */
+int gpud_vangogh_memory_test(const struct gpud_platform *, const struct gpud_device_info *,
+	const struct gpud_ip *, size_t count, const uint32_t geometry[22], const struct gpud_test_irq *, int graphics);
+/* Fully initialized device; caller retains every input until close returns.
+ * Close stops/joins the IRQ worker before releasing any device backing. */
+struct amdgpu_device *gpud_vangogh_open(const struct gpud_platform *, const struct gpud_device_info *,
+	const struct gpud_ip *, size_t, const uint32_t geometry[22], const struct gpud_test_irq *);
+void gpud_vangogh_close(struct amdgpu_device *);
+/* Caller excludes every request/retirement and restores firmware scanout.
+ * These retain all device/client backing. A partial failure must quarantine
+ * that backing; do not close/reallocate a failed device. */
+int gpud_vangogh_suspend(struct amdgpu_device *);
+int gpud_vangogh_resume(struct amdgpu_device *);
+/* Read-only ATOM scratch6/7 at the firmware-reported, range-checked base.
+ * Caller holds the request gate and has restored PCI D0/BAR decoding. */
+int gpud_vangogh_bios_scratch(struct amdgpu_device *, uint32_t *base, uint32_t values[2]);
 
 struct amdgpu_device *gpud_device_create(const struct gpud_platform *platform, const struct gpud_device_info *info);
 /* Runs every supported IP block's early, software, hardware and late init in amdgpu's order. 0 or -errno. */
@@ -65,6 +111,11 @@ int gpud_display_acquire(struct amdgpu_device *adev,unsigned index,void **cpu,ui
 int gpud_display_upload(struct amdgpu_device *adev,unsigned index,unsigned buffer,int *ring,uint64_t *sequence);
 int gpud_display_flip(struct amdgpu_device *adev,unsigned index,unsigned buffer,uint32_t *frame);
 int gpud_display_release(struct amdgpu_device *adev,unsigned index);
+/* DCN registers and completion remain with the native scanout guard. These
+ * helpers share only the staging/copy allocator with the DCE adapter. */
+int gpud_display_configure_vangogh(struct amdgpu_device *,const struct gpud_display_info *);
+int gpud_display_buffer(struct amdgpu_device *,unsigned index,unsigned buffer,uint64_t *address);
+int gpud_display_retire_vangogh(struct amdgpu_device *,unsigned index);
 
 /* ---- clients ---- */
 struct gpud_vm;

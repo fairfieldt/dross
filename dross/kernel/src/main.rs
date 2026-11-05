@@ -10,7 +10,11 @@ mod apic;
 mod cpu;
 mod events;
 mod fbcon;
+mod framebuffer_io;
+mod framebuffer_io_state;
+mod framebuffer_io_binding;
 mod firmware;
+mod firmware_regions;
 mod heap;
 mod interrupts;
 mod iommu;
@@ -23,6 +27,9 @@ mod memory;
 mod object;
 mod paging;
 mod park;
+mod pm;
+#[cfg(any(feature = "pm-s3-test", feature = "pm-platform-test"))]
+mod pm_qemu;
 mod process;
 mod qemu;
 mod resource;
@@ -46,11 +53,16 @@ use crate::resource::{Kind, Resource};
 #[unsafe(link_section = ".text.entry")]
 pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     assert_eq!(info.magic, bootinfo::MAGIC, "bad BootInfo");
+    if info.modules().iter().any(|m| m.name() == "boot.trace") {
+        unsafe { info.framebuffer.trace_marker(bootinfo::DIRECT_MAP, 4); }
+    }
     log::init(&info.framebuffer);
     println!("dross {}", env!("CARGO_PKG_VERSION"));
     let features = cpu::Features::detect();
     println!("cpu: {} (family {:#x} model {:#x}), {}", features.brand(), features.family, features.model, features);
     features.require();
+    #[cfg(feature = "framebuffer-io-test")]
+    assert!(features.hypervisor, "framebuffer I/O poison test is QEMU-only");
 
     mem::init(info);
     heap::init();
@@ -65,17 +77,30 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     let cpus = smp::start_aps(info, &acpi);
     smp::ipi_check();
     paging::init_kernel_space();
+    pm::init(info);
+    #[cfg(feature = "audit-test")]
+    if features.hypervisor {pm::audit_test();}
+    #[cfg(feature="pm-s3-test")]
+    pm_qemu::s3_test(info,&acpi);
     #[cfg(feature = "audit-test")]
     paging::audit_test();
     #[cfg(feature = "audit-test")]
     { heap::audit_test(); mem::audit_test(); account::audit_test(); process::audit_prepare(); sched::audit_test(); park::audit_test(); linux::audit_socket_cycles(); events::audit_lifetimes(); }
     #[cfg(all(feature = "audit-test", feature = "unix"))]
     linux::unix::vfs::audit_content_cache();
+    #[cfg(all(feature = "audit-test", feature = "unix"))]
+    linux::unix::vfs::audit_boot_files();
     #[cfg(feature = "audit-test")]
     object::audit_test();
     iommu::init(&acpi);
+    pm::configure_platform(&acpi);
+    if let Ok(bdf) = pm::bind_framebuffer(info.framebuffer) {
+        println!("fbio: boot GOP span bound to retained PCI {bdf:04x}");
+    }
+    #[cfg(feature = "pm-platform-test")]
+    pm_qemu::platform_test(info, &acpi);
     #[cfg(feature = "audit-test")]
-    iommu::audit_test();
+    iommu::audit_test(&acpi);
     firmware::power_on_after_power_loss(&acpi);
 
     println!(
@@ -94,7 +119,7 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
         // SAFETY: the loader's module pages, which are never freed.
         linux::init_rootfs(unsafe { core::slice::from_raw_parts(mem::virt(m.phys) as *const u8, m.size as usize) });
     }
-    for t in [&Some(acpi.madt), &acpi.hpet, &acpi.mcfg, &acpi.dmar, &acpi.fadt, &acpi.dsdt, &acpi.vfct].into_iter().flatten() {
+    for t in [&Some(acpi.madt), &acpi.hpet, &acpi.mcfg, &acpi.dmar, &acpi.ivrs, &acpi.fadt, &acpi.dsdt, &acpi.vfct].into_iter().flatten() {
         linux::publish_table(core::str::from_utf8(&t.header.signature).unwrap_or("?"), t.bytes);
     }
     start_init(info, &acpi);
@@ -113,6 +138,14 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     let image = Memory::module(m.phys, m.size);
     let (mine, theirs) = ChannelEnd::pair();
     let mut text = alloc::string::String::new();
+    let owners = [iommu::kernel_owned_bdf(), pm::platform_owned_bdf()];
+    if owners.iter().any(Option::is_some) {
+        text.push_str("kernel-owned-bdfs");
+        for bdf in owners.into_iter().flatten() {
+            text.push_str(&alloc::format!(" {bdf:#06x}"));
+        }
+        text.push('\n');
+    }
     let mut handles = Vec::new();
     let mut add = |name: &str, o: Object, text: &mut alloc::string::String| {
         text.push('@');
@@ -132,6 +165,23 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     ] {
         add(&alloc::format!("resource/{name}"), Object::Resource(Arc::new(Resource::root(kind, size))), &mut text);
     }
+    // Give the platform service actual firmware tables, with page-rounded
+    // mappings and exact subrange metadata. Avoid exposing unrelated RAM.
+    let module_handles=info.modules().iter().filter(|m|m.name()!="init" && m.name()!="rootfs.tar").count();
+    let f=info.framebuffer;
+    let display_handle=usize::from(f.base!=0 && f.width!=0 && f.base%4096==0);
+    let table_budget=dross_abi::MSG_HANDLES.saturating_sub(module_handles+5+display_handle);
+    let firmware_maps=firmware_regions::plan(&acpi.regions).expect("invalid ACPI backing range");
+    assert!(firmware_maps.len()<=table_budget,"insufficient bootstrap handles for complete ACPI firmware");
+    for (i,map) in firmware_maps.iter().enumerate() {
+        add(&alloc::format!("acpi/{i}"),Object::Memory(Arc::new(Memory::firmware(map.base,map.size,map.writable))),&mut text);
+        text.push_str(&alloc::format!("acpi-map/{i} {:#x} {:#x} {}\n",map.base,map.size,u8::from(map.writable)));
+    }
+    for (i,&(phys,len,writable)) in acpi.regions.iter().enumerate() {
+        let map=firmware_maps.iter().position(|m|m.contains(phys,len,writable)).expect("unmapped ACPI table");
+        text.push_str(&alloc::format!("acpi-region/{i} {map} {phys:#x} {len:#x}\n"));
+    }
+    println!("firmware: {} exact ACPI regions in {} memory handles",acpi.regions.len(),firmware_maps.len());
     // The firmware's framebuffer, for a display server: `display` and its geometry.
     let fb = info.framebuffer;
     if fb.base != 0 && fb.width != 0 && fb.base % 4096 == 0 {
@@ -140,7 +190,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         add("display", Object::Memory(Arc::new(Memory::display(fb.base, fb.size.next_multiple_of(4096)))), &mut text);
         text.push_str(&alloc::format!("display-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-format {format}\n", fb.width, fb.height, fb.stride));
     }
-    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\nboot-epoch {}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8, linux::set_clock()));
+    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\nboot-epoch {}\npm-wake-vector {:#x}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8, linux::set_clock(),pm::wake_vector_address().unwrap_or(0)));
     if let Some(r) = acpi.mcfg.as_ref().and_then(|t| ::acpi::mcfg::ranges(t).ok()).and_then(|mut r| r.next()) {
         text.push_str(&alloc::format!("ecam {:#x}\necam-buses {} {}\n", r.base, r.start_bus, r.end_bus));
     }

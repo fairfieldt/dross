@@ -1,0 +1,65 @@
+[package]
+name = "deck-wifi"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "Native RTL8822CE transport and firmware bring-up"
+
+[workspace]
+
+[features]
+native = ["dep:dross-rt", "dep:dross-abi", "dep:oscar-ethernet"]
+
+[dependencies]
+dross-rt = { path = "../../dross/user/rt", optional = true }
+dross-abi = { path = "../../dross/abi", optional = true }
+oscar-ethernet = { path = "../../dross/unix/ethernet", optional = true }
+
+[[bin]]
+name = "deck-wifi"
+path = "src/bin/native.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "wifi-portcheck"
+path = "src/bin/portcheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "wifi-pmcheck"
+path = "src/bin/pmcheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "wifi-pm-datacheck"
+path = "src/bin/pm-datacheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "wifi-datacheck"
+path = "src/bin/datacheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "wifi-system-datacheck"
+path = "src/bin/system-datacheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = "line-tables-only"

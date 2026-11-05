@@ -1,0 +1,8 @@
+[package]
+name = "platform-smoke"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+dross-rt = { path = "../rt" }

@@ -4,13 +4,16 @@
 use core::arch::x86_64::__cpuid_count;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
-use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS};
+use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS, FS, GS};
 use x86_64::instructions::tables::{lidt, load_tss};
 use x86_64::registers::control::{Cr4, Cr4Flags};
-use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable};
+use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable,SegmentSelector};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::structures::DescriptorTablePointer;
 use x86_64::VirtAddr;
+
+#[path="cpu_cache.rs"]
+mod cache;
 
 pub const MAX_CPUS: usize = 64;
 
@@ -61,6 +64,7 @@ pub struct Features {
     pub family: u32,
     pub model: u32,
     pub x2apic: bool,
+    pub apic: bool,
     pub tsc_deadline: bool,
     pub invariant_tsc: bool,
     pub xsave: bool,
@@ -77,7 +81,7 @@ impl Features {
         vendor[0..4].copy_from_slice(&b.to_le_bytes());
         vendor[4..8].copy_from_slice(&d.to_le_bytes());
         vendor[8..12].copy_from_slice(&c.to_le_bytes());
-        let (a1, _, c1, _) = if max >= 1 { cpuid(1, 0) } else { (0, 0, 0, 0) };
+        let (a1, _, c1, d1) = if max >= 1 { cpuid(1, 0) } else { (0, 0, 0, 0) };
         let family = (a1 >> 8 & 0xf) + if a1 >> 8 & 0xf == 0xf { a1 >> 20 & 0xff } else { 0 };
         let model = (a1 >> 4 & 0xf) | if family >= 6 { (a1 >> 16 & 0xf) << 4 } else { 0 };
         let (ext_max, ..) = cpuid(0x8000_0000, 0);
@@ -88,6 +92,7 @@ impl Features {
             family,
             model,
             x2apic: c1 & 1 << 21 != 0,
+            apic: d1 & 1 << 9 != 0,
             tsc_deadline: c1 & 1 << 24 != 0,
             xsave: c1 & 1 << 26 != 0,
             avx: c1 & 1 << 28 != 0,
@@ -100,7 +105,7 @@ impl Features {
 
     /// What the kernel can't run without (all present on the Xeon E5-2697 v2).
     pub fn require(&self) {
-        assert!(self.x2apic, "the kernel needs x2APIC");
+        assert!(self.apic, "the kernel needs a local APIC");
         assert!(self.nx, "the kernel needs NX");
         assert!(self.xsave, "the kernel needs XSAVE");
     }
@@ -250,17 +255,13 @@ pub fn xsave_mask() -> u64 {
 }
 
 /// Extended state for user code: SSE and, where present, AVX, saved with XSAVE.
-fn init_fpu() {
+fn init_fpu(index:u32) {
     // SAFETY: enabling FXSR/XMM exceptions/XSAVE in CR4, then XCR0 with the components the CPU has.
     unsafe {
         Cr4::update(|f| *f |= Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE);
         let mask = xsave_mask();
         core::arch::asm!("xsetbv", in("ecx") 0, in("eax") mask as u32, in("edx") (mask >> 32) as u32);
-        // CR0: monitor coprocessor on, emulation off, no lazy switching (TS stays clear).
-        let mut cr0: u64;
-        core::arch::asm!("mov {}, cr0", out(reg) cr0);
-        cr0 = (cr0 | 1 << 1) & !(1 << 2 | 1 << 3);
-        core::arch::asm!("mov cr0, {}", in(reg) cr0);
+        cache::initialize(index);
     }
 }
 
@@ -312,12 +313,17 @@ pub fn init_cpu(index: u32, apic_id: u32) {
         SS::set_reg(data);
         DS::set_reg(data);
         ES::set_reg(data);
+        // Firmware selectors refer to its old GDT. In particular FS/GS may
+        // name a slot now occupied by our TSS; resume must be able to reload
+        // their selectors before restoring the saved base MSRs.
+        FS::set_reg(SegmentSelector(0));
+        GS::set_reg(SegmentSelector(0));
         load_tss(tss_sel);
         wrmsr(IA32_GS_BASE, pc as *const PerCpu as u64);
         wrmsr(IA32_KERNEL_GS_BASE, 0);
     }
     load_idt();
-    init_fpu();
+    init_fpu(index);
     init_syscall();
     PERCPUS[index as usize].store(pc as *const PerCpu as u64, Ordering::Release);
     APIC_IDS[index as usize].store(apic_id, Ordering::Release);

@@ -296,6 +296,7 @@ pub struct Server {
     /// Whether `screen` holds the scene as of the last render. A renderer's own frame doesn't update it.
     screen_valid: bool,
     keyboard: (u8, [u8; 6]),
+    gamepad: Option<Input>,
 }
 impl Server {
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
@@ -324,6 +325,7 @@ impl Server {
             first_frame: true,
             screen_valid: false,
             keyboard: (0, [0; 6]),
+            gamepad: None,
         })
     }
     /// Allows more window pixels in total, for a server whose memory isn't the runtime's fixed heap.
@@ -418,6 +420,7 @@ impl Server {
                     }),
                 ));
             }
+            if let Some(state)=self.gamepad { out.push(Self::delivery(w,0,Message::Input(state))); }
         }
     }
     pub fn request(&mut self, client: Client, packet: Packet) -> Vec<Delivery> {
@@ -763,6 +766,7 @@ impl Server {
         if let Input::KeyboardState { modifiers, keys } = input {
             self.keyboard = (modifiers, keys);
         }
+        if matches!(input,Input::Gamepad { .. }) { self.gamepad=Some(input); }
         match input {
             Input::Key {
                 key: Key::Tab,
@@ -783,7 +787,7 @@ impl Server {
             } if mods.has(Mods::SUPER) && self.launcher => {
                 self.launcher_wanted = true;
             }
-            Input::Key { .. } | Input::KeyboardState { .. } => {
+            Input::Key { .. } | Input::KeyboardState { .. } | Input::Gamepad { .. } => {
                 if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
                     out.push(Self::delivery(w, 0, Message::Input(input)));
                     self.may_paste |= matches!(input, Input::Key { .. });

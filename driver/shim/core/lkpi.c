@@ -135,6 +135,12 @@ int request_firmware(const struct firmware **out, const char *name, struct devic
 		return -EIO;
 	}
 	fclose(f);
+	extern int gpud_vangogh_gfx_firmware(const char *, const void *, size_t);
+	extern int gpud_psp_firmware(const char *, const void *, size_t);
+	if (gpud_vangogh_gfx_firmware(name, data, n) || gpud_psp_firmware(name, data, n)) {
+		free(fw); free(data);
+		return -EINVAL;
+	}
 	fw->size = n;
 	fw->data = data;
 	*out = fw;

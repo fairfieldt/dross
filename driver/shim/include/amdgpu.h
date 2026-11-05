@@ -24,6 +24,14 @@
 #include "amdgpu_wb.h"
 #include "clearstate_defs.h"
 #include "amdgpu_rlc.h"
+#include "amdgpu_nbio.h"
+#include "amdgpu_doorbell.h"
+#include "amdgpu_gfxhub.h"
+#include "amdgpu_mmhub.h"
+#include "amdgpu_vmhub.h"
+#include "amdgpu_mqd.h"
+#include "amdgpu_psp.h"
+#include "v10_structs.h"
 
 /* ---- module parameters (amdgpu_drv.c), at their defaults ---- */
 extern int amdgpu_pcie_gen2;
@@ -36,6 +44,8 @@ extern int amdgpu_vm_size;
 extern int amdgpu_vm_block_size;
 extern int amdgpu_gart_size;
 extern int amdgpu_gtt_size;
+extern int amdgpu_agp;
+extern uint amdgpu_sdma_phase_quantum;
 extern uint amdgpu_cg_mask;
 extern uint amdgpu_pg_mask;
 extern int amdgpu_disable_cu_count;
@@ -61,8 +71,8 @@ extern int amdgpu_lockup_timeout;
 #define AMDGPU_GFX_MAX_SH_PER_SE 2
 #define AMDGPU_MAX_GC_INSTANCES 8
 #define AMDGPU_MAX_SDMA_INSTANCES 16
-#define AMDGPU_MAX_GFX_QUEUES 8
-#define AMDGPU_MAX_COMPUTE_QUEUES 8
+#define AMDGPU_MAX_GFX_QUEUES 128
+#define AMDGPU_MAX_COMPUTE_QUEUES 128
 #define AMDGPU_IB_POOL_SIZE (1024 * 1024)
 #define AMDGPU_RESET_MAGIC_NUM 64
 #define AMDGPU_REGS_NO_KIQ (1 << 1)
@@ -121,11 +131,21 @@ enum amd_reset_method {
 #define amdgpu_sriov_vf(adev) false
 #define amdgpu_sriov_runtime(adev) false
 #define amdgpu_sriov_is_pp_one_vf(adev) false
+#define amdgpu_sriov_reg_indirect_ih(adev) false
+/* The physical-function path programs IH directly. SR-IOV PSP register
+ * programming is unavailable; discard its opaque, absent PSP argument. */
+/* Both backends grant PCI BARs, not an unrestricted mapping of APU RAM.
+ * Use Linux's BAR-aperture policy even on native dross. */
+#define amdgpu_passthrough(adev) true
+#define AMDGPU_RAS_BLOCK__UMC 0
+#define amdgpu_ras_is_supported(adev, block) false
 #define amdgpu_reset_domain_schedule(domain, work) false
 void amdgpu_vmid_reset_all(struct amdgpu_device *adev);
 
 /* ---- buffer objects: gpud's kernel allocations, never moved ---- */
 struct amdgpu_bo {
+	struct amdgpu_device *adev;
+	u64 flags;
 	u32 domain;
 	u64 size;
 	u64 gpu_addr;  /* MC address */
@@ -158,6 +178,18 @@ void amdgpu_vm_flush(struct amdgpu_ring *ring, struct amdgpu_job *job, bool *nee
 		     bool *emit_gds);
 
 /* ---- GFX (amdgpu_gfx.h, trimmed) ---- */
+#include "amdgpu_gfx_queues.h"
+#define AMDGPU_GFX_NORMAL_MODE 0
+#define AMDGPU_GFX_PIPE_PRIO_NORMAL AMDGPU_RING_PRIO_1
+#define AMDGPU_GFX_PIPE_PRIO_HIGH AMDGPU_RING_PRIO_2
+#define AMDGPU_GFX_QUEUE_PRIORITY_MAXIMUM 15
+enum { AMDGPU_CP_KIQ_IRQ_DRIVER0 = 0, AMDGPU_CP_KIQ_IRQ_LAST };
+#define AMDGPU_PREAMBLE_IB_PRESENT (1 << 0)
+#define AMDGPU_PREAMBLE_IB_PRESENT_FIRST (1 << 1)
+#define AMDGPU_IB_PREEMPTED (1 << 3)
+#define AMDGPU_CSA_SIZE (128 * 1024)
+extern int amdgpu_async_gfx_ring;
+extern uint amdgpu_pp_feature_mask;
 struct amdgpu_rb_config {
 	uint32_t rb_backend_disable;
 	uint32_t user_rb_backend_disable;
@@ -174,6 +206,7 @@ struct gb_addr_config {
 	uint8_t num_pkrs;
 };
 struct amdgpu_gfx_config {
+	u32 pa_sc_tile_steering_override, num_sc_per_sh, num_packer_per_sc;
 	unsigned max_shader_engines;
 	unsigned max_tile_pipes;
 	unsigned max_cu_per_sh;
@@ -242,6 +275,28 @@ struct amdgpu_gfx_funcs {
 	void (*get_hdp_flush_mask)(struct amdgpu_ring *ring, uint32_t *ref_and_mask, uint32_t *reg_mem_engine);
 };
 struct amdgpu_gfx {
+	struct amdgpu_kiq kiq[AMDGPU_MAX_GC_INSTANCES];
+	struct amdgpu_pfp pfp;
+	struct amdgpu_ce ce;
+	struct amdgpu_me me;
+	struct amdgpu_mec mec;
+	struct amdgpu_mec_bitmap mec_bitmap[AMDGPU_MAX_GC_INSTANCES];
+	u32 mec_fw_version, mec2_fw_version, mec_feature_version, mec2_feature_version;
+	u32 rlc_srlc_fw_version, rlc_srlc_feature_version, rlc_srlg_fw_version, rlc_srlg_feature_version;
+	u32 rlc_srls_fw_version, rlc_srls_feature_version;
+	u32 rlcp_ucode_version, rlcp_ucode_feature_version, rlcv_ucode_version, rlcv_ucode_feature_version;
+	bool cp_fw_write_wait, mcbp;
+	unsigned num_xcc_per_xcp;
+	struct amdgpu_irq_src bad_op_irq;
+	u32 gfx_current_status;
+	u32 *ip_dump_core, *ip_dump_compute_queues, *ip_dump_gfx_queues;
+	struct delayed_work idle_work;
+	struct amdgpu_bo *cleaner_shader_obj;
+	unsigned cleaner_shader_size;
+	u64 cleaner_shader_gpu_addr;
+	void *cleaner_shader_cpu_ptr;
+	const void *cleaner_shader_ptr;
+	bool enable_cleaner_shader;
 	struct mutex gpu_clock_mutex;
 	struct amdgpu_gfx_config config;
 	struct amdgpu_rlc rlc;
@@ -305,6 +360,11 @@ struct amdgpu_gmc_funcs {
 	bool (*need_reset_on_init)(struct amdgpu_device *adev);
 };
 struct amdgpu_gmc {
+	spinlock_t invalidate_lock;
+	struct amdgpu_irq_src ecc_irq;
+	struct { u64 physical_node_id, node_segment_size; } xgmi;
+	u64 mall_size, noretry_flags;
+	bool flush_pasid_uses_kiq;
 	resource_size_t aper_size;
 	resource_size_t aper_base;
 	u64 mc_vram_size;
@@ -337,6 +397,21 @@ struct amdgpu_gmc {
 	u64 private_aperture_end;
 	const struct amdgpu_gmc_funcs *gmc_funcs;
 	u64 pte_addr_mask;
+	bool translate_further;
+	int noretry;
+	u64 VM_L2_CNTL, VM_L2_CNTL2, VM_DUMMY_PAGE_FAULT_CNTL;
+	u64 VM_DUMMY_PAGE_FAULT_ADDR_LO32, VM_DUMMY_PAGE_FAULT_ADDR_HI32;
+	u64 VM_L2_PROTECTION_FAULT_CNTL, VM_L2_PROTECTION_FAULT_CNTL2;
+	u64 VM_L2_PROTECTION_FAULT_MM_CNTL3, VM_L2_PROTECTION_FAULT_MM_CNTL4;
+	u64 VM_L2_PROTECTION_FAULT_ADDR_LO32, VM_L2_PROTECTION_FAULT_ADDR_HI32;
+	u64 VM_DEBUG, VM_L2_MM_GROUP_RT_CLASSES;
+	u64 VM_L2_BANK_SELECT_RESERVED_CID, VM_L2_BANK_SELECT_RESERVED_CID2;
+	u64 VM_L2_CACHE_PARITY_CNTL, VM_L2_IH_LOG_CNTL;
+	u64 VM_CONTEXT_CNTL[16];
+	u64 VM_CONTEXT_PAGE_TABLE_BASE_ADDR_LO32[16], VM_CONTEXT_PAGE_TABLE_BASE_ADDR_HI32[16];
+	u64 VM_CONTEXT_PAGE_TABLE_START_ADDR_LO32[16], VM_CONTEXT_PAGE_TABLE_START_ADDR_HI32[16];
+	u64 VM_CONTEXT_PAGE_TABLE_END_ADDR_LO32[16], VM_CONTEXT_PAGE_TABLE_END_ADDR_HI32[16];
+	u64 MC_VM_MX_L1_TLB_CNTL;
 };
 #define amdgpu_gmc_emit_flush_gpu_tlb(r, vmid, addr) (r)->adev->gmc.gmc_funcs->emit_flush_gpu_tlb((r), (vmid), (addr))
 #define amdgpu_gmc_get_vm_pde(adev, level, dst, flags) (adev)->gmc.gmc_funcs->get_vm_pde((adev), (level), (dst), (flags))
@@ -348,6 +423,8 @@ void amdgpu_gmc_gart_location(struct amdgpu_device *adev, struct amdgpu_gmc *mc,
 void amdgpu_gmc_set_agp_default(struct amdgpu_device *adev, struct amdgpu_gmc *mc);
 void amdgpu_gmc_set_gart_size(struct amdgpu_device *adev, u64 default_size);
 int amdgpu_gmc_vram_checking(struct amdgpu_device *adev);
+u64 amdgpu_gmc_pd_addr(struct amdgpu_bo *bo);
+u64 amdgpu_gmc_vram_mc2pa(struct amdgpu_device *adev, u64 address);
 
 /* ---- VM (amdgpu_vm.h, trimmed) ---- */
 #define AMDGPU_VM_PTE_COUNT(adev) (1 << (adev)->vm_manager.block_size)
@@ -359,10 +436,18 @@ int amdgpu_gmc_vram_checking(struct amdgpu_device *adev);
 #define AMDGPU_PTE_WRITEABLE (1ULL << 6)
 #define AMDGPU_PTE_FRAG(x) ((x & 0x1fULL) << 7)
 #define AMDGPU_PTE_PRT (1ULL << 51)
-#define AMDGPU_VM_PDB0 0
-#define AMDGPU_VM_PDB1 1
-#define AMDGPU_VM_PDB2 2
-#define AMDGPU_VM_PTB 3
+#define AMDGPU_PDE_PTE (1ULL << 54)
+#define AMDGPU_PTE_LOG (1ULL << 55)
+#define AMDGPU_PTE_TF (1ULL << 56)
+#define AMDGPU_PTE_NOALLOC (1ULL << 58)
+#define AMDGPU_PDE_BFS(a) ((u64)(a) << 59)
+#define AMDGPU_PTE_MTYPE_NV10(flags, mtype) (((u64)(flags) & ~(7ULL << 48)) | ((u64)(mtype) << 48))
+#define AMDGPU_VM_NORETRY_FLAGS_TF (AMDGPU_PTE_VALID | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_PRT)
+#define AMDGPU_VM_PDB3 0
+#define AMDGPU_VM_PDB2 1
+#define AMDGPU_VM_PDB1 2
+#define AMDGPU_VM_PDB0 3
+#define AMDGPU_VM_PTB 4
 #define AMDGPU_NUM_VMID 16
 #define AMDGPU_VM_RESERVED_VRAM (8ULL << 20)
 struct amdgpu_vm_pte_funcs {
@@ -373,6 +458,7 @@ struct amdgpu_vm_pte_funcs {
 			    uint64_t flags);
 };
 struct amdgpu_vm_manager {
+	struct { unsigned num_ids; } id_mgr[AMDGPU_MAX_VMHUBS];
 	unsigned seqno[AMDGPU_MAX_RINGS];
 	uint64_t max_pfn;
 	uint32_t num_level;
@@ -396,6 +482,8 @@ void amdgpu_sdma_set_vm_pte_scheds(struct amdgpu_device *adev, const struct amdg
 
 /* ---- SDMA (amdgpu_sdma.h, trimmed) ---- */
 struct amdgpu_sdma_instance {
+	struct mutex engine_reset_mutex;
+	const struct amdgpu_sdma_funcs *funcs;
 	const struct firmware *fw;
 	uint32_t fw_version;
 	uint32_t feature_version;
@@ -410,7 +498,31 @@ struct amdgpu_sdma {
 	int num_instances;
 	uint32_t srbm_soft_reset;
 	bool has_page_queue;
+	u32 supported_reset;
+	u32 *ip_dump;
 };
+struct amdgpu_sdma_funcs {
+	int (*stop_kernel_queue)(struct amdgpu_ring *);
+	int (*start_kernel_queue)(struct amdgpu_ring *);
+	int (*soft_reset_kernel_queue)(struct amdgpu_device *, u32);
+};
+struct amdgpu_hwip_reg_entry { u32 hwip, inst, seg, reg_offset; const char *reg_name; };
+struct amdgpu_sdma_instance *amdgpu_sdma_get_instance_from_ring(struct amdgpu_ring *);
+int amdgpu_sdma_get_index_from_ring(struct amdgpu_ring *, u32 *);
+u64 amdgpu_sdma_get_csa_mc_addr(struct amdgpu_ring *, unsigned);
+int amdgpu_sdma_init_microcode(struct amdgpu_device *, u32, bool);
+void amdgpu_sdma_destroy_inst_ctx(struct amdgpu_device *, bool);
+int amdgpu_sdma_sysfs_reset_mask_init(struct amdgpu_device *);
+void amdgpu_sdma_sysfs_reset_mask_fini(struct amdgpu_device *);
+int amdgpu_sdma_reset_engine(struct amdgpu_device *, u32, bool);
+void amdgpu_amdkfd_suspend(struct amdgpu_device *, bool);
+int amdgpu_amdkfd_resume(struct amdgpu_device *, bool);
+void amdgpu_gfx_off_ctrl(struct amdgpu_device *, bool);
+void amdgpu_hdp_flush(struct amdgpu_device *, struct amdgpu_ring *);
+u32 gpud_rreg_no_kiq(struct amdgpu_device *, u32);
+#define RREG32_KIQ(reg) gpud_rreg_no_kiq(adev, reg)
+#define AMDGPU_FENCE_MES_QUEUE_FLAG 0x1000000u
+#define AMDGPU_COPY_FLAGS_TMZ (1 << 0)
 struct amdgpu_buffer_funcs {
 	uint32_t copy_max_bytes;
 	unsigned copy_num_dw;
@@ -487,6 +599,7 @@ enum amdgpu_thermal_irq {
 	AMDGPU_THERMAL_IRQ_LAST
 };
 struct amdgpu_mman {
+	void __iomem *aper_base_kaddr;
 	struct { int dummy; } gtt_mgr;
 	void *gtt_mgr_priv; /* gpud: kernel memory allocator state */
 	bool buffer_funcs_enabled;
@@ -502,7 +615,52 @@ void amdgpu_gem_force_release(struct amdgpu_device *adev);
 
 /* ---- ASIC functions (amdgpu.h) ---- */
 struct amdgpu_video_codecs;
-enum amdgpu_reg_state { AMDGPU_REG_STATE_TYPE_INVALID = 0 };
+#include "amdgpu_reg_state.h"
+
+/* Modern blocks used by the Van Gogh GMC path. RAS stays unavailable. */
+#define MAX_UMA_OPTION_NAME 28
+#define MAX_UMA_OPTION_ENTRIES 19
+struct amdgpu_uma_carveout_option { char name[MAX_UMA_OPTION_NAME]; u32 memory_carved_mb; u8 flags; };
+struct amdgpu_uma_carveout_info {
+	u8 num_entries, uma_option_index;
+	struct mutex update_lock;
+	struct amdgpu_uma_carveout_option entries[MAX_UMA_OPTION_ENTRIES];
+};
+struct amdgpu_umc_ras;
+/* RAS for UMC 8.7 is not linked. The Van Gogh discovery table has UMC 10.0;
+ * native creation must reject other IPs before calling GMC early_init. */
+extern struct amdgpu_umc_ras umc_v8_7_ras __attribute__((weak));
+extern const u32 umc_v8_7_channel_idx_tbl[8][2] __attribute__((weak));
+struct amdgpu_umc_funcs { void (*init_registers)(struct amdgpu_device *adev); };
+struct amdgpu_umc {
+	u32 max_ras_err_cnt_per_query, channel_inst_num, umc_inst_num, channel_offs, retire_unit;
+	const u32 *channel_idx_tbl;
+	struct amdgpu_umc_ras *ras;
+	const struct amdgpu_umc_funcs *funcs;
+};
+struct amdgpu_hdp_funcs {
+	void (*flush_hdp)(struct amdgpu_device *, struct amdgpu_ring *);
+	void (*invalidate_hdp)(struct amdgpu_device *, struct amdgpu_ring *);
+	void (*update_clock_gating)(struct amdgpu_device *, bool);
+	void (*get_clock_gating_state)(struct amdgpu_device *, u64 *);
+	void (*init_registers)(struct amdgpu_device *);
+};
+struct amdgpu_hdp { const struct amdgpu_hdp_funcs *funcs; };
+void amdgpu_hdp_generic_flush(struct amdgpu_device *, struct amdgpu_ring *);
+struct amdgpu_task_info;
+struct amdgpu_task_info *amdgpu_vm_get_task_info_pasid(struct amdgpu_device *, u32);
+void amdgpu_vm_print_task_info(struct amdgpu_device *, struct amdgpu_task_info *);
+void amdgpu_vm_put_task_info(struct amdgpu_task_info *);
+#define AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY 0x80
+#define AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE 0x20
+void amdgpu_gmc_set_vm_fault_masks(struct amdgpu_device *, int, bool);
+int amdgpu_gmc_handle_retry_fault(struct amdgpu_device *, struct amdgpu_iv_entry *, u64, u32, u32, bool);
+int amdgpu_umc_process_ecc_irq(struct amdgpu_device *, struct amdgpu_irq_src *, struct amdgpu_iv_entry *);
+void amdgpu_gmc_fw_reg_write_reg_wait(struct amdgpu_device *, u32, u32, u32, u32, u32);
+int amdgpu_gmc_allocate_vm_inv_eng(struct amdgpu_device *);
+int amdgpu_gmc_get_vram_info(struct amdgpu_device *, int *, int *, int *);
+void amdgpu_gmc_agp_location(struct amdgpu_device *, struct amdgpu_gmc *);
+int amdgpu_gmc_ras_sw_init(struct amdgpu_device *);
 struct amdgpu_asic_funcs {
 	bool (*read_disabled_bios)(struct amdgpu_device *adev);
 	bool (*read_bios_from_rom)(struct amdgpu_device *adev, u8 *bios, u32 length_bytes);
@@ -548,6 +706,7 @@ struct amdgpu_asic_funcs {
 
 /* ---- the device ---- */
 struct amdgpu_device {
+	bool in_s3, in_s4;
 	struct device *dev;
 	struct pci_dev *pdev;
 	struct drm_device ddev;
@@ -560,6 +719,13 @@ struct amdgpu_device {
 	int usec_timeout;
 	const struct amdgpu_asic_funcs *asic_funcs;
 	bool shutdown;
+	bool in_s0ix, enable_mes;
+	bool enable_mes_kiq;
+	struct { bool enable_legacy_queue_map; } mes;
+	bool ras_default_ecc_enabled;
+	struct amdgpu_umc umc;
+	struct amdgpu_hdp hdp;
+	struct psp_context psp;
 	bool need_swiotlb;
 	bool accel_working;
 	struct mutex srbm_mutex;
@@ -573,6 +739,18 @@ struct amdgpu_device {
 	resource_size_t rmmio_base;
 	resource_size_t rmmio_size;
 	void __iomem *rmmio;
+	struct { u32 reg_offset; resource_size_t bus_addr; struct amdgpu_bo *bo; } rmmio_remap;
+	struct amdgpu_doorbell doorbell;
+	struct amdgpu_doorbell_index doorbell_index;
+	struct amdgpu_mqd mqds[AMDGPU_HW_IP_NUM];
+	bool debug_disable_gpu_ring_reset;
+	struct amdgpu_nbio nbio;
+	struct amdgpu_gfxhub gfxhub;
+	struct amdgpu_mmhub mmhub;
+	struct amdgpu_vmhub vmhub[AMDGPU_MAX_VMHUBS];
+	u32 *reg_offset[MAX_HWIP][HWIP_MAX_INSTANCE];
+	u32 ip_versions[MAX_HWIP][HWIP_MAX_INSTANCE];
+	struct amdgpu_ip_map_info ip_map;
 	spinlock_t mmio_idx_lock;
 	struct amdgpu_reg_access reg;
 	struct amdgpu_clock clock;
@@ -596,6 +774,7 @@ struct amdgpu_device {
 	u32 pg_flags;
 	struct amdgpu_gfx gfx;
 	struct amdgpu_sdma sdma;
+	struct { u32 gds_size, gws_size, oa_size, gds_compute_max_wave_id; } gds;
 	struct amdgpu_firmware firmware;
 	struct amdgpu_ip_block ip_blocks[AMDGPU_MAX_IP_NUM];
 	int num_ip_blocks;
@@ -608,12 +787,16 @@ struct amdgpu_device {
 	long sdma_timeout;
 	long compute_timeout;
 	void *reset_domain;
-	struct { struct work_struct flr_work; } virt;
+	struct { struct work_struct flr_work; bool is_dynamic_crit_regn_enabled; void *csa_cpu_addr; } virt;
 	/* gpud */
 	void *gpud;
 };
 static inline struct drm_device *adev_to_drm(struct amdgpu_device *adev) { return &adev->ddev; }
 static inline struct amdgpu_device *drm_to_adev(struct drm_device *ddev) { return container_of(ddev, struct amdgpu_device, ddev); }
+static inline u32 amdgpu_ip_version(const struct amdgpu_device *adev, u8 ip, u8 inst)
+{
+	return adev->ip_versions[ip][inst] & ~0xffU;
+}
 
 /* ---- VRAM the firmware uses (amdgpu_ttm.h): kept out of gpud's client VRAM ---- */
 enum amdgpu_resv_region_id {
@@ -689,5 +872,11 @@ void amdgpu_atombios_scratch_regs_engine_hung(struct amdgpu_device *adev, bool h
 int amdgpu_ucode_request(struct amdgpu_device *adev, const struct firmware **fw, enum amdgpu_ucode_required required,
 			 const char *fmt, ...);
 void amdgpu_ucode_release(const struct firmware **fw);
+
+#include "amdgpu_gfx_core.h"
+#define amdgpu_in_reset(adev) false
+u64 amdgpu_csa_vaddr(struct amdgpu_device *adev);
+u32 amdgpu_sriov_rreg(struct amdgpu_device *, u32, u32, u32, u32);
+void amdgpu_sriov_wreg(struct amdgpu_device *, u32, u32, u32, u32, u32);
 
 #endif

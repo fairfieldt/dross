@@ -212,3 +212,12 @@ SMP=4 PROFILE=release INIT_CONF=unix/regression-init.conf TIMEOUT=120 ./run-qemu
 The four-CPU and one-CPU acceptance logs are `unix/target/acceptance-smp4.log` and
 `unix/target/acceptance-smp1.log`. These are correctness results in QEMU; the Unix
 image has not yet been validated on the Mac Pro's physical NIC.
+
+Boot archive regular files borrow their retained module bytes. They can exceed
+the writable RAM filesystem's 8 MiB per-file / 24 MiB total limits (for example,
+RADV and LLVM). The first write creates a private copy within those limits;
+large files must be truncated before becoming writable. Removing a pathname
+does not invalidate open references. Kernel audit checks cover large reads,
+failed writes, truncation, copy isolation and quota reclamation. The complete
+Unix/SSH suite passed with this representation; the Deck's RADV offscreen
+pixel checks also passed in `results/deck-20261103/boot42`.

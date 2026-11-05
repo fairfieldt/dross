@@ -176,7 +176,8 @@ static bool connect_one(struct gdev *g, const char *path)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
 	struct stat st;
-	int fd;
+	int fd = -1;
+	int hello_status;
 
 	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
 	g->sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -189,9 +190,11 @@ static bool connect_one(struct gdev *g, const char *path)
 	pthread_mutex_init(&g->sync_lock, NULL);
 	pthread_cond_init(&g->sync_cond, NULL);
 	g->next_ctx = 1;
-	if (rpc(g, GPUD_HELLO, NULL, 0, NULL, 0, &g->hello, sizeof(g->hello), &fd) || fd < 0 ||
+	hello_status = rpc(g, GPUD_HELLO, NULL, 0, NULL, 0, &g->hello, sizeof(g->hello), &fd);
+	if (hello_status || fd < 0 ||
 	    g->hello.version != GPUD_PROTO_VERSION) {
-		fprintf(stderr, "gpud_drm: gpud handshake failed on %s\n", path);
+		fprintf(stderr, "gpud_drm: gpud handshake failed on %s: status %d, fd %d, version %u, errno %d\n",
+		        path, hello_status, fd, g->hello.version, errno);
 		goto fail;
 	}
 	/* Out of the way of the application's own low fds. */

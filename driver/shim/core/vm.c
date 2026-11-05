@@ -14,6 +14,14 @@
 
 void *gpud_vram_cpu(struct amdgpu_device *adev, u64 offset, u64 size);
 
+/* Van Gogh uses four levels of 512 entries. Allocate only populated branches
+ * of its 48-bit address space, keeping all tables pinned in kernel VRAM. */
+struct gpud_vm_node {
+	struct amdgpu_bo *bo;
+	u64 *cpu;
+	struct gpud_vm_node *child[512];
+};
+
 struct gpud_vm {
 	struct amdgpu_device *adev;
 	unsigned vmid;
@@ -23,9 +31,49 @@ struct gpud_vm {
 	u64 *pd_cpu;
 	struct amdgpu_bo **pt;
 	u64 **pt_cpu;
+	struct gpud_vm_node *root;
 	bool dirty; /* entries changed since the last TLB flush */
 	struct mutex lock;
 };
+
+static struct gpud_vm_node *node_create(struct amdgpu_device *a)
+{
+	struct gpud_vm_node *node = calloc(1, sizeof(*node));
+	if (!node) return NULL;
+	if (amdgpu_bo_create_kernel(a, PAGE_SIZE, PAGE_SIZE, AMDGPU_GEM_DOMAIN_VRAM,
+		&node->bo, NULL, (void **)&node->cpu)) { free(node); return NULL; }
+	return node;
+}
+
+static void node_destroy(struct amdgpu_device *a, struct gpud_vm_node *node, unsigned depth)
+{
+	if (depth) for (unsigned i = 0; i < 512; i++)
+		if (node->child[i]) node_destroy(a, node->child[i], depth - 1);
+	gpud_bo_retire_kernel(a, &node->bo);
+	free(node);
+}
+
+static u64 *modern_pt(struct gpud_vm *vm, u64 pfn, bool create)
+{
+	struct gpud_vm_node *node = vm->root;
+	for (unsigned depth = 3; depth; depth--) {
+		unsigned index = (pfn >> (9 * depth)) & 511;
+		if (!node->child[index]) {
+			if (!create) return NULL;
+			struct gpud_vm_node *next = node_create(vm->adev);
+			if (!next) return NULL;
+			u64 address = next->bo->gpu_addr, flags = AMDGPU_PTE_VALID;
+			/* The callback's level names the parent directory, as in
+			 * Linux amdgpu_vm_pt.c's PDE update. */
+			vm->adev->gmc.gmc_funcs->get_vm_pde(vm->adev, AMDGPU_VM_PDB2 + 3 - depth, &address, &flags);
+			node->child[index] = next;
+			writeq(address | flags, &node->cpu[index]);
+			vm->dirty = true;
+		}
+		node = node->child[index];
+	}
+	return node->cpu;
+}
 
 struct gpud_vm *gpud_vm_create(struct amdgpu_device *adev, unsigned vmid)
 {
@@ -38,6 +86,15 @@ struct gpud_vm *gpud_vm_create(struct amdgpu_device *adev, unsigned vmid)
 	vm->adev = adev;
 	vm->vmid = vmid;
 	vm->block_size = adev->vm_manager.block_size;
+	if (adev->asic_type >= CHIP_VEGA10) {
+		if (adev->asic_type != CHIP_VANGOGH || adev->vm_manager.num_level != 3 || vm->block_size != 9 ||
+		    !adev->vm_manager.max_pfn || adev->vm_manager.max_pfn > (1ULL << 36)) goto fail;
+		vm->root = node_create(adev); if (!vm->root) goto fail;
+		vm->pd = vm->root->bo; vm->pd_cpu = vm->root->cpu;
+		mutex_init(&vm->lock);
+		dev_info(adev->dev, "VM %u: four-level root at %#llx\n", vmid, (unsigned long long)amdgpu_gmc_pd_addr(vm->pd));
+		return vm;
+	}
 	vm->num_pde = adev->vm_manager.max_pfn >> vm->block_size;
 	vm->pt = calloc(vm->num_pde, sizeof(*vm->pt));
 	vm->pt_cpu = calloc(vm->num_pde, sizeof(*vm->pt_cpu));
@@ -65,19 +122,23 @@ void gpud_vm_destroy(struct gpud_vm *vm)
     if(!vm)return;
     /* Caller has observed every ring's last fence and prevents new submissions.
      * No stale client may reach these page tables when their VRAM is reused. */
-    for(u64 i=0;i<vm->num_pde;i++)
-        gpud_bo_retire_kernel(vm->adev,&vm->pt[i]);
-    gpud_bo_retire_kernel(vm->adev,&vm->pd);
+    if (vm->root) node_destroy(vm->adev, vm->root, 3);
+    else {
+        for(u64 i=0;i<vm->num_pde;i++)
+            gpud_bo_retire_kernel(vm->adev,&vm->pt[i]);
+        gpud_bo_retire_kernel(vm->adev,&vm->pd);
+    }
     mutex_destroy(&vm->lock);
     free(vm->pt);free(vm->pt_cpu);free(vm);
 }
 
-u64 gpud_vm_pd_addr(struct gpud_vm *vm) { return vm->pd->gpu_addr; }
+u64 gpud_vm_pd_addr(struct gpud_vm *vm) { return amdgpu_gmc_pd_addr(vm->pd); }
 unsigned gpud_vm_vmid(struct gpud_vm *vm) { return vm->vmid; }
 
 static u64 *vm_pt(struct gpud_vm *vm, u64 pde, bool create)
 {
 	u64 gpu;
+	if (vm->root) return modern_pt(vm, pde << vm->block_size, create);
 
 	if (vm->pt_cpu[pde] || !create)
 		return vm->pt_cpu[pde];
@@ -100,9 +161,23 @@ int gpud_vm_map(struct gpud_vm *vm, u64 va, u64 size, u64 addr, u64 flags)
 	u64 pages[10] = { 0 }; /* by fragment size, for the debug log */
 	int r = 0;
 
-	if ((va | size | addr) & AMDGPU_GPU_PAGE_MASK || first + n > vm->adev->vm_manager.max_pfn)
+	if ((va | size | addr) & AMDGPU_GPU_PAGE_MASK || first > vm->adev->vm_manager.max_pfn ||
+	    n > vm->adev->vm_manager.max_pfn - first || size > U64_MAX - addr)
 		return -EINVAL;
+	if (vm->root) {
+		if (!(flags & AMDGPU_PTE_SYSTEM)) {
+			if (addr > vm->adev->gmc.real_vram_size || size > vm->adev->gmc.real_vram_size - addr) return -EINVAL;
+			addr += vm->adev->vm_manager.vram_base_offset;
+		}
+		if (addr > vm->adev->gmc.pte_addr_mask || (size && size - 1 > (vm->adev->gmc.pte_addr_mask | 0xfff) - addr)) return -EINVAL;
+	} else flags &= ~(AMDGPU_PTE_EXECUTABLE | AMDGPU_PTE_PRT); /* Linux gmc_v6_0_get_vm_pte */
 	mutex_lock(&vm->lock);
+	/* Create empty branches first so an allocation failure does not leave a
+	 * partially replaced mapping. Published empty tables contain no valid PTEs. */
+	if (vm->root) for (u64 i = 0; i < n;) {
+		if (!modern_pt(vm, first + i, true)) { r = -ENOMEM; goto unlock; }
+		i += min_t(u64, n - i, 512 - ((first + i) & 511));
+	}
 	for (u64 i = 0; i < n;) {
 		u64 pfn = first + i;
 		u64 *pt = vm_pt(vm, pfn >> vm->block_size, true);
@@ -117,10 +192,11 @@ int gpud_vm_map(struct gpud_vm *vm, u64 va, u64 size, u64 addr, u64 flags)
 			frag++;
 		pages[frag] += 1ULL << frag;
 		for (u64 k = 0; k < (1ULL << frag); k++, i++)
-			writeq(((addr + (i << 12)) & 0x000000FFFFFFF000ULL) | flags | AMDGPU_PTE_FRAG(frag),
+			writeq(((addr + (i << 12)) & (vm->root ? vm->adev->gmc.pte_addr_mask : 0x000000FFFFFFF000ULL)) | flags | AMDGPU_PTE_FRAG(frag),
 			       &pt[(first + i) & mask]);
 	}
 	vm->dirty = true;
+unlock:
 	mutex_unlock(&vm->lock);
 	if (size >= (2ULL << 20)) {
 		unsigned top = 0;
@@ -140,7 +216,7 @@ int gpud_vm_unmap(struct gpud_vm *vm, u64 va, u64 size)
 	u64 first = va >> AMDGPU_GPU_PAGE_SHIFT, n = size >> AMDGPU_GPU_PAGE_SHIFT;
 	u64 mask = (1ULL << vm->block_size) - 1;
 
-	if ((va | size) & AMDGPU_GPU_PAGE_MASK || first + n > vm->adev->vm_manager.max_pfn)
+	if ((va | size) & AMDGPU_GPU_PAGE_MASK || first > vm->adev->vm_manager.max_pfn || n > vm->adev->vm_manager.max_pfn - first)
 		return -EINVAL;
 	mutex_lock(&vm->lock);
 	for (u64 i = 0; i < n; i++) {
@@ -320,7 +396,7 @@ int gpud_submit(struct amdgpu_device *adev, int ring_key, struct gpud_vm *vm, co
 		return -ENODEV;
 	if (vm) {
 		job.vmid = vm->vmid;
-		job.vm_pd_addr = vm->pd->gpu_addr;
+		job.vm_pd_addr = gpud_vm_pd_addr(vm);
 	}
 	for (unsigned i = 0; i < n; i++) {
 		memset(&ib[i], 0, sizeof(ib[i]));

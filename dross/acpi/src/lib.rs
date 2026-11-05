@@ -7,8 +7,10 @@
 pub mod dmar;
 pub mod fadt;
 pub mod hpet;
+pub mod ivrs;
 pub mod madt;
 pub mod mcfg;
+pub mod wdat;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

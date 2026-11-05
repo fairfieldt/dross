@@ -6,6 +6,15 @@ pub const VENDOR_ATI: u16 = 0x1002;
 /// Tahiti XT; the D700 is 1002:6798 with Apple subsystem IDs 106b:0127 and 106b:0128.
 pub const DEVICE_TAHITI_XT: u16 = 0x6798;
 
+/// Reject other ASICs before mapping BARs or executing any SI register sequence.
+pub fn require_tahiti(dev: &dyn gpud_platform::PciDevice) -> anyhow::Result<()> {
+    let vendor = dev.config_u16(0)?;
+    let device = dev.config_u16(2)?;
+    anyhow::ensure!((vendor, device) == (VENDOR_ATI, DEVICE_TAHITI_XT),
+        "Southern Islands initialization requires Tahiti XT, found {vendor:04x}:{device:04x}");
+    Ok(())
+}
+
 pub const REGISTER_BAR: u8 = 2;
 pub const VRAM_BAR: u8 = 0;
 

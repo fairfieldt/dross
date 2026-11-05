@@ -1,14 +1,19 @@
 //! The UEFI loader: reads `\dross.elf` from the volume it was started from, loads it at its link address,
 //! builds the page tables described in `bootinfo`, leaves boot services and jumps to the kernel.
 //!
-//! Everything handed over (kernel image, page tables, stack, `BootInfo`, the AP trampoline page) is allocated
-//! as `bootinfo::EFI_KERNEL_TYPE`, so the memory map tells the kernel what it must keep.
+//! Handover pages use standard EFI LoaderData. Their allocation ranges are recorded separately and marked
+//! Kernel in BootInfo; some firmware hangs in ExitBootServices with OS-defined EFI memory types.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-use bootinfo::{BootInfo, Framebuffer, Module, PixelFormat, Region, DIRECT_MAP, EFI_KERNEL_TYPE, MAX_MODULES, MAX_REGIONS};
+mod watchdog;
+mod trace;
+
+use bootinfo::{BootInfo, Framebuffer, Module, PixelFormat, Region, RegionMap, DIRECT_MAP, MAX_MODULES};
+use alloc::vec::Vec;
+use core::ops::Range;
 use core::arch::asm;
 use core::ptr;
 use log::info;
@@ -19,21 +24,42 @@ use uefi::proto::console::gop::{self, GraphicsOutput};
 use uefi::table::cfg::ConfigTableEntry;
 
 const PAGE: u64 = 4096;
-const KERNEL_TYPE: MemoryType = MemoryType::custom(EFI_KERNEL_TYPE);
 const STACK_PAGES: usize = 16;
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
 const HUGE: u64 = 1 << 7;
 const NO_EXECUTE: u64 = 1 << 63;
+const UNCACHED: u64 = 1 << 3 | 1 << 4;
 
-/// Pages the kernel keeps, zeroed. `below`: highest address + 1 the allocation may reach (0: anywhere).
-fn alloc_pages(count: usize, below: u64) -> u64 {
-    let ty = if below == 0 { AllocateType::AnyPages } else { AllocateType::MaxAddress(below - 1) };
-    let p = boot::allocate_pages(ty, KERNEL_TYPE, count).expect("out of memory").as_ptr();
-    // SAFETY: freshly allocated, identity-mapped by the firmware.
-    unsafe { ptr::write_bytes(p, 0, count * PAGE as usize) };
-    p as u64
+#[derive(Default)]
+struct Pages(Vec<Range<u64>>);
+
+impl Pages {
+    /// Pages the kernel keeps, zeroed. `below` is the exclusive address limit (0: anywhere).
+    fn alloc(&mut self, count: usize, below: u64) -> u64 {
+        let ty = if below == 0 { AllocateType::AnyPages } else { AllocateType::MaxAddress(below - 1) };
+        let p = boot::allocate_pages(ty, MemoryType::LOADER_DATA, count).expect("out of memory").as_ptr();
+        // SAFETY: freshly allocated, identity-mapped by the firmware.
+        unsafe { ptr::write_bytes(p, 0, count * PAGE as usize) };
+        let start = p as u64;
+        self.0.push(start..start + count as u64 * PAGE);
+        start
+    }
+
+    fn coalesce(&mut self) {
+        self.0.sort_unstable_by_key(|r| r.start);
+        let mut n = 0;
+        for i in 0..self.0.len() {
+            if n != 0 && self.0[n - 1].end == self.0[i].start {
+                self.0[n - 1].end = self.0[i].end;
+            } else {
+                self.0[n] = self.0[i].clone();
+                n += 1;
+            }
+        }
+        self.0.truncate(n);
+    }
 }
 
 /// Page tables in pages below 4 GiB (the AP trampoline loads CR3 from 32-bit code).
@@ -42,8 +68,8 @@ struct Tables {
 }
 
 impl Tables {
-    fn table() -> u64 {
-        alloc_pages(1, 1 << 32)
+    fn table(pages: &mut Pages) -> u64 {
+        pages.alloc(1, 1 << 32)
     }
 
     fn entry(table: u64, index: u64) -> *mut u64 {
@@ -51,21 +77,21 @@ impl Tables {
     }
 
     /// The next level under `table[index]`, created if absent.
-    fn next(table: u64, index: u64) -> u64 {
+    fn next(pages: &mut Pages, table: u64, index: u64) -> u64 {
         let e = Self::entry(table, index);
         // SAFETY: page tables are identity-mapped pages this loader allocated.
         unsafe {
             if *e & PRESENT == 0 {
-                *e = Self::table() | PRESENT | WRITABLE;
+                *e = Self::table(pages) | PRESENT | WRITABLE;
             }
             *e & 0x000f_ffff_ffff_f000
         }
     }
 
-    fn map_4k(&self, virt: u64, phys: u64, flags: u64) {
-        let pdpt = Self::next(self.pml4, (virt >> 39) & 511);
-        let pd = Self::next(pdpt, (virt >> 30) & 511);
-        let pt = Self::next(pd, (virt >> 21) & 511);
+    fn map_4k(&self, pages: &mut Pages, virt: u64, phys: u64, flags: u64) {
+        let pdpt = Self::next(pages, self.pml4, (virt >> 39) & 511);
+        let pd = Self::next(pages, pdpt, (virt >> 30) & 511);
+        let pt = Self::next(pages, pd, (virt >> 21) & 511);
         // SAFETY: as in `next`.
         unsafe { *Self::entry(pt, (virt >> 12) & 511) = phys | flags | PRESENT };
     }
@@ -117,24 +143,34 @@ impl<'a> Elf<'a> {
 #[entry]
 fn main() -> Status {
     uefi::helpers::init().unwrap();
+    let mut pages = Pages::default();
     info!("dross loader: firmware {} rev {:#x}", uefi::system::firmware_vendor(), uefi::system::firmware_revision());
 
     #[cfg(feature = "bundle")]
-    let (image, modules) = load_bundle();
+    let (image, modules) = load_bundle(&mut pages);
     #[cfg(not(feature = "bundle"))]
     let (image, modules) = {
         let mut fs = uefi::fs::FileSystem::new(boot::get_image_file_system(boot::image_handle()).expect("no boot volume"));
         let image = fs.read(cstr16!("\\dross.elf")).expect("cannot read \\dross.elf");
-        (image, load_modules(&mut fs))
+        (image, load_modules(&mut fs, &mut pages))
     };
     let elf = Elf(&image);
     elf.check();
+    let tracing = modules.iter().any(|m| m.name() == "boot.trace");
+    let mut trace = trace::Trace::new(tracing);
+    let (cr0, cr3, cr4): (u64, u64, u64);
+    unsafe {
+        asm!("mov {}, cr0", out(reg) cr0);
+        asm!("mov {}, cr3", out(reg) cr3);
+        asm!("mov {}, cr4", out(reg) cr4);
+    }
+    trace.note(format_args!("image loaded; entry {:#x}; firmware CR0 {cr0:#x} CR3 {cr3:#x} CR4 {cr4:#x}", elf.entry()));
 
     // The kernel image, one contiguous block from its lowest to highest page.
     let lo = elf.loads().map(|s| s.vaddr & !(PAGE - 1)).min().expect("no loadable segments");
     let hi = elf.loads().map(|s| (s.vaddr + s.memsz).next_multiple_of(PAGE)).max().unwrap();
     let kernel_pages = ((hi - lo) / PAGE) as usize;
-    let kernel_phys = alloc_pages(kernel_pages, 0);
+    let kernel_phys = pages.alloc(kernel_pages, 0);
     for s in elf.loads() {
         // SAFETY: inside the block just allocated; the file range was bounds-checked by the slice.
         unsafe {
@@ -146,21 +182,33 @@ fn main() -> Status {
 
     // Highest address in the memory map, MMIO included, rounded up to 1 GiB; at least 4 GiB so the local
     // APIC, I/O APICs, HPET and ECAM below 4 GiB are covered.
+    let framebuffer = framebuffer();
+    let firmware_fb_mapping = if tracing { trace::mapping(framebuffer.base) } else { None };
+    let firmware_fb_identity = firmware_fb_mapping.is_some_and(|(phys, _)| phys == framebuffer.base);
+    trace.note(format_args!("firmware framebuffer translation: {firmware_fb_mapping:x?}"));
     let phys_limit = {
         let mm = boot::memory_map(MemoryType::LOADER_DATA).expect("no memory map");
-        mm.entries().map(|d| d.phys_start + d.page_count * PAGE).max().unwrap_or(0).max(1 << 32).next_multiple_of(1 << 30)
+        mm.entries().map(|d| d.phys_start + d.page_count * PAGE).max().unwrap_or(0)
+            .max(framebuffer.base.checked_add(framebuffer.size).expect("framebuffer address overflow"))
+            .max(1 << 32).next_multiple_of(1 << 30)
     };
 
-    let tables = Tables { pml4: Tables::table() };
-    // Direct map with 2 MiB pages, from PML4 slot 256, one slot per 512 GiB. The identity half (slot 0) shares its first.
+    let tables = Tables { pml4: Tables::table(&mut pages) };
+    // Direct map with 2 MiB pages. Firmware MMIO descriptors can extend beyond one 512 GiB PML4 slot.
+    assert!(phys_limit <= 1 << 46, "firmware physical map exceeds 64 TiB");
     for addr in (0..phys_limit).step_by(1 << 21) {
-        let pdpt = Tables::next(tables.pml4, ((DIRECT_MAP + addr) >> 39) & 511);
-        let pd = Tables::next(pdpt, (addr >> 30) & 511);
+        let pdpt = Tables::next(&mut pages, tables.pml4, ((DIRECT_MAP + addr) >> 39) & 511);
+        let pd = Tables::next(&mut pages, pdpt, (addr >> 30) & 511);
         // SAFETY: as in `Tables::next`.
-        unsafe { *Tables::entry(pd, (addr >> 21) & 511) = addr | PRESENT | WRITABLE | HUGE };
+        let fb_page = framebuffer.base < addr + (1 << 21) && addr < framebuffer.base + framebuffer.size;
+        // The early console writes this device BAR before the kernel's MMIO
+        // mapper exists. Never give it the direct map's normal RAM cache type.
+        unsafe { *Tables::entry(pd, (addr >> 21) & 511) = addr | PRESENT | WRITABLE | HUGE | if fb_page { UNCACHED } else { 0 } };
     }
     // SAFETY: as above.
-    unsafe { *Tables::entry(tables.pml4, 0) = *Tables::entry(tables.pml4, (DIRECT_MAP >> 39) & 511) };
+    for slot in 0..phys_limit.div_ceil(1 << 39) {
+        unsafe { *Tables::entry(tables.pml4, slot) = *Tables::entry(tables.pml4, (DIRECT_MAP >> 39 & 511) + slot) };
+    }
     // The kernel image at its link address, with its segments' permissions.
     for s in elf.loads() {
         let mut flags = 0;
@@ -172,24 +220,41 @@ fn main() -> Status {
         }
         let first = s.vaddr & !(PAGE - 1);
         for v in (first..s.vaddr + s.memsz).step_by(PAGE as usize) {
-            tables.map_4k(v, kernel_phys + v - lo, flags);
+            tables.map_4k(&mut pages, v, kernel_phys + v - lo, flags);
         }
     }
 
-    let stack = alloc_pages(STACK_PAGES, 0);
-    let trampoline = alloc_pages(1, 0x10_0000);
+    let stack = pages.alloc(STACK_PAGES, 0);
+    let trampoline = pages.alloc(1, 0x10_0000);
     let info_pages = size_of::<BootInfo>().div_ceil(PAGE as usize);
-    let info_phys = alloc_pages(info_pages, 0);
+    let info_phys = pages.alloc(info_pages, 0);
+    pages.coalesce();
 
     let rsdp = uefi::system::with_config_table(|t: &[ConfigTableEntry]| {
         t.iter().find(|e| e.guid == ConfigTableEntry::ACPI2_GUID).map_or(0, |e| e.address as u64)
     });
-    let framebuffer = framebuffer();
+    let watchdog = watchdog::prepare(rsdp, &modules);
+    trace.note(format_args!("tables ready; pml4 {:#x}; direct map {phys_limit:#x}; framebuffer {framebuffer:?}; watchdog prepared", tables.pml4));
+    if let Some(w) = &watchdog {
+        w.arm(|expected, counts| trace.note(format_args!("watchdog expected {expected}; after STOP/REBOOT/COUNTDOWN/RUN/RESET: {counts:?}")));
+    }
+    trace.note(format_args!("watchdog armed; entering ExitBootServices"));
+    if tracing {
+        let result = trace::stage(0);
+        trace.note(format_args!("runtime checkpoint available: {result:?}"));
+    }
+    drop(trace);
     info!("rsdp {:#x}, framebuffer {}x{} at {:#x}, direct map up to {} GiB", rsdp, framebuffer.width, framebuffer.height, framebuffer.base, phys_limit >> 30);
     info!("leaving boot services");
 
     // SAFETY: nothing from boot services is used after this point.
     let mm = unsafe { boot::exit_boot_services(None) };
+    if tracing { let _ = trace::stage(1); }
+    if tracing && firmware_fb_identity { unsafe { framebuffer.trace_marker(0, 1); } }
+    // Firmware may disable its hardware watchdog while leaving boot services.
+    if let Some(w) = &watchdog { w.arm(|_, _| {}); }
+    if tracing { let _ = trace::stage(2); }
+    if tracing && firmware_fb_identity { unsafe { framebuffer.trace_marker(0, 2); } }
 
     // SAFETY: info_phys is a zeroed allocation of `info_pages` pages, identity-mapped.
     let bi = unsafe { &mut *(info_phys as *mut BootInfo) };
@@ -203,24 +268,16 @@ fn main() -> Status {
     bi.module_count = modules.len() as u64;
     bi.modules[..modules.len()].copy_from_slice(&modules);
     bi.pml4 = tables.pml4;
-    let mut n = 0;
+    let mut map = RegionMap::new(&mut bi.regions);
     for d in mm.entries() {
         let r = Region { start: d.phys_start, pages: d.page_count, kind: bootinfo::classify(d.ty.0), efi_type: d.ty.0 };
-        // Merge with the previous region when contiguous and of the same kind and type.
-        if n > 0 {
-            let p = &mut bi.regions[n - 1];
-            if p.end() == r.start && p.kind == r.kind && p.efi_type == r.efi_type {
-                p.pages += r.pages;
-                continue;
-            }
-        }
-        if n == MAX_REGIONS {
-            break;
-        }
-        bi.regions[n] = r;
-        n += 1;
+        map.push(r, &pages.0).expect("handoff memory map overflow or invalid allocation");
     }
-    bi.region_count = n as u64;
+    let expected_pages: u64 = pages.0.iter().map(|r| (r.end - r.start) / PAGE).sum();
+    assert_eq!(map.kernel_pages(), expected_pages, "handoff allocation missing from EFI memory map");
+    bi.region_count = map.len() as u64;
+    if tracing { let _ = trace::stage(3); }
+    if tracing && firmware_fb_identity { unsafe { framebuffer.trace_marker(0, 3); } }
 
     // SAFETY: the new tables map this code (identity half), the stack and BootInfo (direct map) and the
     // kernel. NXE must be on before tables with NX bits are live.
@@ -267,7 +324,7 @@ fn framebuffer() -> Framebuffer {
 
 /// Every file in `\\modules`, each in pages of its own.
 #[cfg(not(feature = "bundle"))]
-fn load_modules(fs: &mut uefi::fs::FileSystem) -> alloc::vec::Vec<Module> {
+fn load_modules(fs: &mut uefi::fs::FileSystem, pages: &mut Pages) -> alloc::vec::Vec<Module> {
     let mut out = alloc::vec::Vec::new();
     let Ok(dir) = fs.read_dir(cstr16!("\\modules")) else {
         info!("no \\modules directory");
@@ -281,7 +338,7 @@ fn load_modules(fs: &mut uefi::fs::FileSystem) -> alloc::vec::Vec<Module> {
         path.push_str(&name);
         let p = uefi::CString16::try_from(path.as_str()).unwrap();
         let data = fs.read(p.as_ref()).expect("cannot read a module");
-        out.push(place_module(&name, &data));
+        out.push(place_module(pages, &name, &data));
     }
     out
 }
@@ -290,7 +347,7 @@ fn load_modules(fs: &mut uefi::fs::FileSystem) -> alloc::vec::Vec<Module> {
 /// no volume to read them from. Format: "DROSSBND", then per file a u16 name length, the name, a u64 size and
 /// the data; a zero name length ends it.
 #[cfg(feature = "bundle")]
-fn load_bundle() -> (alloc::vec::Vec<u8>, alloc::vec::Vec<Module>) {
+fn load_bundle(pages: &mut Pages) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<Module>) {
     static BUNDLE: &[u8] = include_bytes!(env!("DROSS_BUNDLE"));
     assert!(BUNDLE.starts_with(b"DROSSBND"), "bad bundle");
     let (mut at, mut image, mut out) = (8, alloc::vec::Vec::new(), alloc::vec::Vec::new());
@@ -307,7 +364,7 @@ fn load_bundle() -> (alloc::vec::Vec<u8>, alloc::vec::Vec<Module>) {
             image = data.to_vec();
         } else {
             assert!(out.len() < MAX_MODULES, "more than {MAX_MODULES} modules");
-            out.push(place_module(name, data));
+            out.push(place_module(pages, name, data));
         }
     }
     assert!(!image.is_empty(), "no dross.elf in the bundle");
@@ -315,8 +372,8 @@ fn load_bundle() -> (alloc::vec::Vec<u8>, alloc::vec::Vec<Module>) {
 }
 
 /// A module in pages of its own.
-fn place_module(name: &str, data: &[u8]) -> Module {
-    let phys = alloc_pages(data.len().div_ceil(PAGE as usize).max(1), 0);
+fn place_module(pages: &mut Pages, name: &str, data: &[u8]) -> Module {
+    let phys = pages.alloc(data.len().div_ceil(PAGE as usize).max(1), 0);
     // SAFETY: a fresh allocation of at least data.len() bytes.
     unsafe { ptr::copy_nonoverlapping(data.as_ptr(), phys as *mut u8, data.len()) };
     let mut m = Module { name: [0; 32], phys, size: data.len() as u64 };

@@ -1,0 +1,19 @@
+[package]
+name = "deck-spcheck"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Config-only cold Steam Deck LCD SP observation fixture"
+
+[features]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "deck-spcheck"
+required-features = ["native"]
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt", default-features = false }
+dross-abi = { path = "../../abi" }

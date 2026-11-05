@@ -1,0 +1,17 @@
+[package]
+name = "deck-power"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+native = ["dep:dross-rt"]
+
+[[bin]]
+name = "deck-power"
+required-features = ["native"]
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt", optional = true }

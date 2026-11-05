@@ -712,7 +712,7 @@ impl<B: Backend> Ui<B> {
             Input::Wheel { x, y, delta } => self.wheel(x, y, delta),
             Input::SecondaryPress { x, y } => self.secondary(x, y),
             Input::Key { key, mods } => self.key(key, mods),
-            Input::KeyboardState { .. } => {}
+            Input::KeyboardState { .. } | Input::Gamepad { .. } => {}
         }
     }
 

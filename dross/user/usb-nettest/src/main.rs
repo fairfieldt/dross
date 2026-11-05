@@ -1,0 +1,146 @@
+//! Native Ethernet acceptance client: ARP and exact ICMP echoes via OETH.
+//! Defaults to QEMU's network; hardware tests supply address and gateway bootstrap values.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{vec, vec::Vec};
+use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
+use oscar_ethernet::{MAX_PACKET, Packet, decode, encode};
+dross_rt::main!(main);
+
+fn receive(ch: Handle, end: u64) -> Vec<u8> {
+    try_receive(ch, end).expect("Ethernet receive deadline")
+}
+
+fn try_receive(ch: Handle, end: u64) -> Result<Vec<u8>, dross_rt::Error> {
+    let mut b = [0u8; MAX_PACKET];
+    let mut handles = [Handle(0); 64];
+    let (n, nh) = sys::channel_read(ch, &mut b, &mut handles, end)?;
+    assert_eq!(nh, 0);
+    Ok(b[..n].to_vec())
+}
+
+fn send(ch: Handle, frame: &[u8]) {
+    sys::channel_write(ch, &encode(Packet::Frame(frame)).unwrap(), &[]).expect("Ethernet transmit");
+}
+
+fn checksum(bytes: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for c in bytes.chunks(2) {
+        sum += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn main(boot: Handle) -> i32 {
+    let b = Bootstrap::read(boot).unwrap();
+    let our_ip = b.value("address").unwrap_or("10.0.2.15")
+        .parse::<core::net::Ipv4Addr>().expect("test IPv4 address").octets();
+    let router_ip = b.value("gateway").unwrap_or("10.0.2.2")
+        .parse::<core::net::Ipv4Addr>().expect("test IPv4 gateway").octets();
+    let ch = b.handle("ethernet").unwrap();
+    let initial = receive(ch, sys::after_ms(30_000));
+    let Ok(Packet::Info(info)) = decode(&initial) else {
+        panic!("Info must be first");
+    };
+    let mut up = info.link.up;
+    let end = sys::after_ms(10_000);
+    while !up {
+        let packet = receive(ch, end);
+        if let Ok(Packet::Link(link)) = decode(&packet) {
+            up = link.up;
+        }
+    }
+    println!("CDC-ECM: Info and link notification passed");
+    let mac = info.mac;
+    let mut arp = [0u8; 60];
+    arp[..6].fill(0xff);
+    arp[6..12].copy_from_slice(&mac);
+    arp[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
+    arp[22..28].copy_from_slice(&mac);
+    arp[28..32].copy_from_slice(&our_ip);
+    arp[38..42].copy_from_slice(&router_ip);
+    let mut router_mac = None;
+    for _ in 0..30 {
+        send(ch, &arp);
+        let end = sys::after_ms(1000);
+        loop {
+            let packet = match try_receive(ch, end) {
+                Ok(packet) => packet,
+                Err(dross_rt::Error::TimedOut) => break,
+                Err(error) => panic!("ARP receive: {error:?}"),
+            };
+            let Ok(Packet::Frame(f)) = decode(&packet) else { continue; };
+            if f.len() >= 42
+                && f[12..14] == [8, 6]
+                && f[20..22] == [0, 2]
+                && f[28..32] == router_ip
+                && f[38..42] == our_ip
+            {
+                router_mac = Some(<[u8; 6]>::try_from(&f[22..28]).unwrap());
+                break;
+            }
+        }
+        if router_mac.is_some() { break; }
+    }
+    let router_mac = router_mac.expect("ARP reply after 30 attempts");
+    println!("CDC-ECM: ARP round trip passed");
+    for (sequence, size) in [60usize, 64, 128, 512, 1024, 1514].into_iter().enumerate() {
+        let mut frame = vec![0u8; size];
+        frame[..6].copy_from_slice(&router_mac);
+        frame[6..12].copy_from_slice(&mac);
+        frame[12..14].copy_from_slice(&[8, 0]);
+        let ip = &mut frame[14..34];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&((size - 14) as u16).to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 1;
+        ip[12..16].copy_from_slice(&our_ip);
+        ip[16..20].copy_from_slice(&router_ip);
+        let sum = checksum(ip);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+        let icmp = &mut frame[34..];
+        icmp[0] = 8;
+        icmp[4..6].copy_from_slice(&[0x44, 0x45]);
+        icmp[6..8].copy_from_slice(&(sequence as u16).to_be_bytes());
+        for (i, c) in icmp[8..].iter_mut().enumerate() {
+            *c = (i * 17 + sequence) as u8;
+        }
+        let sum = checksum(icmp);
+        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+        send(ch, &frame);
+        let end = sys::after_ms(5000);
+        loop {
+            let packet = receive(ch, end);
+            let Ok(Packet::Frame(f)) = decode(&packet) else {
+                continue;
+            };
+            if f.len() < 42
+                || f[12..14] != [8, 0]
+                || f[23] != 1
+                || f[26..30] != router_ip
+                || f[30..34] != our_ip
+            {
+                continue;
+            }
+            let hlen = (f[14] & 15) as usize * 4;
+            let total = u16::from_be_bytes([f[16], f[17]]) as usize;
+            if hlen < 20 || total < hlen + 8 || f.len() < 14 + total {
+                continue;
+            }
+            let reply = &f[14 + hlen..14 + total];
+            if reply[0] != 0 || reply[4..8] != frame[38..42] {
+                continue;
+            }
+            assert_eq!(checksum(&f[14..14 + hlen]), 0);
+            assert_eq!(checksum(reply), 0);
+            assert_eq!(&reply[4..], &frame[38..]);
+            break;
+        }
+        println!("CDC-ECM: {size}-byte echo passed");
+    }
+    0
+}

@@ -1555,3 +1555,32 @@ fn only_the_focused_window_after_input_can_paste() {
     s.input(Input::Key { key: Key::Tab, mods: Mods(Mods::ALT) });
     assert_eq!(s.paste(8, front), b"");
 }
+
+#[test]
+fn captured_lcd_deck_mouse_preserves_buttons_motion_and_wheel() {
+    use oscar_desktop::hid::{parse_mouse, MouseReport};
+    let format = parse_mouse(include_bytes!("data/steamdeck-mouse.hid")).unwrap();
+    assert!(format.has_wheel());
+    assert_eq!(format.read(&[3, 0xf9, 12, 0xff, 0]),
+        Some(MouseReport {buttons:3,dx:-7,dy:12,wheel:-1}));
+    assert_eq!(format.read(&[0,0,0]), None);
+}
+
+#[test]
+fn gamepad_snapshots_roundtrip_follow_focus_and_reject_injection() {
+    let state=Input::Gamepad{buttons:(1<<0)|(1<<23),axes:[-32767,32767,15,-15,0,32767]};
+    let packet=Packet::new(0,0,Message::Input(state));
+    assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(),packet);
+    let mut bad=packet.encode().unwrap();
+    bad[oscar_desktop::protocol::HEADER+3]=0x80;
+    assert!(Packet::decode(&bad).is_err());
+    assert!(Packet::new(0,0,Message::Input(Input::Gamepad{buttons:0,axes:[0,0,0,0,-1,0]})).encode().is_err());
+    let mut server=Server::new(640,480).unwrap();
+    assert!(server.input(state).is_empty());
+    let replies=server.request(1,Packet::new(1,0,Message::CreateShared{width:160,height:100,title:"Game".into()}));
+    assert!(replies.iter().any(|d|d.packet.message==Message::Input(state)));
+    let rejected=server.request(1,packet);
+    assert!(rejected.iter().all(|d|!matches!(d.packet.message,Message::Input(_))));
+    let released=Input::Gamepad{buttons:0,axes:[0;6]};
+    assert_eq!(server.input(released).last().unwrap().packet.message,Message::Input(released));
+}

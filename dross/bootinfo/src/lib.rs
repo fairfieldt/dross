@@ -7,13 +7,16 @@
 //! physical unless the field says otherwise.
 #![no_std]
 
+mod region_map;
+pub use region_map::{RegionMap, RegionMapError};
+
 /// Where the direct map of physical memory starts (PML4 slot 256).
 pub const DIRECT_MAP: u64 = 0xffff_8000_0000_0000;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"DROSSBI2");
 
-/// UEFI memory types the loader allocates its handover in, so the kernel can tell them apart (UEFI reserves
-/// 0x8000_0000 and up for OS loaders).
+/// Legacy loader type, still recognized when decoding old handovers. New loaders allocate LoaderData and
+/// mark their recorded allocation ranges as RegionKind::Kernel after leaving firmware.
 pub const EFI_KERNEL_TYPE: u32 = 0x8000_0001;
 
 #[repr(u32)]
@@ -64,6 +67,32 @@ pub struct Framebuffer {
     /// Pixels per scan line.
     pub stride: u32,
     pub format: PixelFormat,
+}
+
+impl Framebuffer {
+    /// Paint a bounded boot checkpoint without firmware, allocation or a console.
+    /// Stages 1/2/3/4 are green/blue/magenta/yellow at the panel's lower right.
+    ///
+    /// # Safety
+    /// `base + map_offset` must map this framebuffer, with exclusive write access.
+    pub unsafe fn trace_marker(&self, map_offset: u64, stage: u32) {
+        if self.base == 0 || self.width < 128 || self.height < 128 || !(1..=4).contains(&stage) {
+            return;
+        }
+        let colors = [0x00008000, 0x00000080, 0x00800080, 0x00808000];
+        let color = colors[stage as usize - 1];
+        let color = if self.format == PixelFormat::Rgb {
+            (color & 255) << 16 | color & 0xff00 | color >> 16
+        } else { color };
+        for y in (self.height - stage * 32)..(self.height - (stage - 1) * 32) {
+            for x in self.width - 128..self.width {
+                let pixel = (y as u64 * self.stride as u64 + x as u64) * 4;
+                if pixel + 4 > self.size { return; }
+                // SAFETY: the caller owns the mapped framebuffer and the offset is in bounds.
+                unsafe { ((self.base + map_offset + pixel) as *mut u32).write_volatile(color); }
+            }
+        }
+    }
 }
 
 pub const MAX_REGIONS: usize = 512;

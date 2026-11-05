@@ -495,6 +495,8 @@ int amdgpu_irq_put(struct amdgpu_device *adev, struct amdgpu_irq_src *src, unsig
 	return 0;
 }
 
+#include "vangogh_irq.h"
+
 void amdgpu_irq_dispatch(struct amdgpu_device *adev, struct amdgpu_ih_ring *ih)
 {
 	u32 ring_index = ih->rptr >> 2;
@@ -507,12 +509,15 @@ void amdgpu_irq_dispatch(struct amdgpu_device *adev, struct amdgpu_ih_ring *ih)
 	entry.timestamp = 0;
 	entry.timestamp_src = 0;
 	amdgpu_ih_decode_iv(adev, &entry);
+	if (!gpud_vangogh_irq_before_dispatch(adev, &entry))
+		return;
 
 	if (entry.client_id >= AMDGPU_IRQ_CLIENTID_MAX || entry.src_id >= AMDGPU_MAX_IRQ_SRC_ID) {
 		dev_dbg(adev->dev, "invalid IV client %u src %u\n", entry.client_id, entry.src_id);
 	} else if (adev->irq.client[entry.client_id].sources &&
 		   (src = adev->irq.client[entry.client_id].sources[entry.src_id])) {
 		r = src->funcs->process(adev, src, &entry);
+		gpud_vangogh_irq_after_dispatch(adev, r);
 		if (r < 0)
 			dev_err(adev->dev, "error processing interrupt (%d)\n", r);
 	} else {
@@ -586,39 +591,6 @@ void amdgpu_gfx_csb_preamble_end(u32 *buffer, u32 count)
 	buffer[count++] = cpu_to_le32(0);
 }
 
-int amdgpu_gfx_rlc_init_sr(struct amdgpu_device *adev, u32 dws)
-{
-	const u32 *src_ptr;
-	u32 *dst_ptr;
-	u32 i;
-	int r;
-
-	r = amdgpu_bo_create_reserved(adev, dws * 4, PAGE_SIZE, AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT,
-				      &adev->gfx.rlc.save_restore_obj, &adev->gfx.rlc.save_restore_gpu_addr,
-				      (void **)&adev->gfx.rlc.sr_ptr);
-	if (r) {
-		dev_warn(adev->dev, "(%d) create RLC sr bo failed\n", r);
-		amdgpu_gfx_rlc_fini(adev);
-		return r;
-	}
-	src_ptr = adev->gfx.rlc.reg_list;
-	dst_ptr = adev->gfx.rlc.sr_ptr;
-	for (i = 0; i < adev->gfx.rlc.reg_list_size; i++)
-		dst_ptr[i] = cpu_to_le32(src_ptr[i]);
-	return 0;
-}
-
-void amdgpu_gfx_rlc_fini(struct amdgpu_device *adev)
-{
-	if (adev->gfx.rlc.save_restore_obj)
-		amdgpu_bo_free_kernel(&adev->gfx.rlc.save_restore_obj, &adev->gfx.rlc.save_restore_gpu_addr,
-				      (void **)&adev->gfx.rlc.sr_ptr);
-	amdgpu_bo_free_kernel(&adev->gfx.rlc.clear_state_obj, &adev->gfx.rlc.clear_state_gpu_addr,
-			      (void **)&adev->gfx.rlc.cs_ptr);
-	amdgpu_bo_free_kernel(&adev->gfx.rlc.cp_table_obj, &adev->gfx.rlc.cp_table_gpu_addr,
-			      (void **)&adev->gfx.rlc.cp_table_ptr);
-}
-
 /* ---- microcode (Linux 7.3 amdgpu_ucode.c) ---- */
 int amdgpu_ucode_request(struct amdgpu_device *adev, const struct firmware **fw, enum amdgpu_ucode_required required,
 			 const char *fmt, ...)
@@ -637,6 +609,8 @@ int amdgpu_ucode_request(struct amdgpu_device *adev, const struct firmware **fw,
 	r = request_firmware(fw, fname, adev->dev);
 	if (r)
 		return -ENODEV;
+	if ((*fw)->size < sizeof(struct common_firmware_header))
+		return -EINVAL;
 	hdr = (const struct common_firmware_header *)(*fw)->data;
 	if ((*fw)->size != le32_to_cpu(hdr->size_bytes)) {
 		dev_err(adev->dev, "\"%s\" failed to validate\n", fname);

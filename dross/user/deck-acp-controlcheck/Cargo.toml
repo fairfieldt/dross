@@ -1,0 +1,20 @@
+[package]
+name = "deck-acp-controlcheck"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Fixed cold ACP control-context observation"
+
+[features]
+native = ["dross-rt/runtime"]
+
+[[bin]]
+name = "deck-acp-controlcheck"
+required-features = ["native"]
+test = false
+bench = false
+
+[dependencies]
+deck-acpcheck = { path = "../deck-acpcheck" }
+dross-rt = { path = "../rt", default-features = false }
+dross-abi = { path = "../../abi" }

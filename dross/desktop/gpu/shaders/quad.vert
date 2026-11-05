@@ -5,5 +5,7 @@ void main() {
     const vec2 corners[6] = vec2[6](vec2(0,0),vec2(1,0),vec2(0,1),vec2(0,1),vec2(1,0),vec2(1,1));
     uv = corners[gl_VertexIndex];
     vec2 pixel = vec2(p.rect.xy) + uv * vec2(p.rect.zw);
-    gl_Position = vec4(pixel / vec2(p.target.xy) * 2.0 - 1.0, 0, 1);
+    vec2 position = pixel / vec2(p.target.xy) * 2.0 - 1.0;
+    if (p.source.z == 1) position = vec2(-position.y, position.x);
+    gl_Position = vec4(position, 0, 1);
 }

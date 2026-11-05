@@ -27,9 +27,30 @@ fn main(boot: Handle) -> i32 {
     // `channel NAME` makes a channel; `@NAME=HANDLE` on a start or check line gives that program the next end of
     // it as bootstrap handle HANDLE (so a driver and its client can be connected, e.g. ethd and netd).
     let mut channels: Channels = alloc::vec::Vec::new();
-    for w in all.iter().filter(|w| w[0] == "channel" && w.len() == 2) {
+    for w in all.iter().filter(|w| w[0] == "channel" && (2..=3).contains(&w.len())) {
+        let senders = w.get(2).map_or(Some(1), |s| s.parse::<usize>().ok());
+        let Some(senders) = senders.filter(|s| (1..=16).contains(s)) else {
+            println!("init.conf: invalid channel sender count"); ok = false; continue;
+        };
         let (a, b) = sys::channel_create().unwrap();
-        channels.push((w[1], alloc::vec![b, a]));
+        let mut ends = alloc::vec![b, a];
+        for _ in 1..senders { ends.push(sys::dup(a, rights::ALL).expect("channel sender")); }
+        channels.push((w[1], ends));
+    }
+    // Delegate only the explicitly configured physical range to a fixed-MMIO
+    // driver (for example, the EFCH watchdog), rather than all physical memory.
+    for w in all.iter().filter(|w| matches!(w[0], "physical" | "ioport") && w.len() == 4) {
+        let number = |s: &str| s.strip_prefix("0x").map_or_else(|| s.parse::<u64>(), |s| u64::from_str_radix(s, 16));
+        let range = number(w[2]).ok().zip(number(w[3]).ok());
+        let physical = w[0] == "physical";
+        let cap = range.filter(|(base, size)| *size != 0 && if physical {
+                base % 4096 == 0 && size % 4096 == 0
+            } else { base.checked_add(*size).is_some_and(|end| end <= 65536) })
+            .and_then(|(base, size)| sys::resource_sub(b.handle(if physical { "resource/physical" } else { "resource/ioport" })?, base, size).ok());
+        match cap {
+            Some(cap) => channels.push((w[1], alloc::vec![cap])),
+            None => { println!("init.conf: invalid {} resource {}", w[0], w[1]); ok = false; }
+        }
     }
     // `mount NAME PATH`: a channel whose one end serves a filesystem at PATH (Unix kernels); the other
     // end goes to the filesystem server as `@NAME=service`.
@@ -80,6 +101,11 @@ fn main(boot: Handle) -> i32 {
         .handle("resource/iommu", sys::dup(b.handle("resource/iommu").unwrap(), rights::ALL).unwrap())
         .value("ecam", &alloc::format!("{ecam:#x}"))
         .value("ecam-buses", buses);
+    // This endpoint is private to the platform coordinator, never a PCI client.
+    if let Some(end)=channels.iter_mut().find(|(name,_)|*name=="pcid-power").and_then(|(_,ends)|ends.pop()) {
+        pb=pb.handle("power",end);
+    }
+    if let Some(owned)=b.value("kernel-owned-bdfs") {pb=pb.value("kernel-owned-bdfs",owned);}
     let test = b.value("hypervisor") == Some("1");
     // QEMU's edu device only exists under QEMU; init.conf can start usbd itself (`native usbd @seat=input`).
     let conf_usbd = lines.iter().any(|w| w[0] == "native" && w.get(1) == Some(&"usbd"));
@@ -100,7 +126,7 @@ fn main(boot: Handle) -> i32 {
     // init.conf's `start` and `native` lines up to the first `wait` (services such as ethd's network log) before
     // anything else, so their output covers the rest of the run; the rest run in order below.
     let mut ends: alloc::vec::Vec<Option<Handle>> = conf_ends.into_iter().map(Some).collect();
-    let early = all.iter().position(|w| matches!(w[0], "wait" | "root")).unwrap_or(all.len());
+    let early = all.iter().position(|w| matches!(w[0], "wait" | "require" | "root")).unwrap_or(all.len());
     let mut li = 0;
     for words in &all[..early] {
         if matches!(words[0], "start" | "native") {
@@ -189,6 +215,29 @@ fn main(boot: Handle) -> i32 {
                 }
             }
             "wait" => ok &= wait(&mut channels, words),
+            "require" => {
+                let ms = words.get(2).and_then(|v| v.parse().ok()).unwrap_or(30_000);
+                let Some(end) = words.get(1).and_then(|c| channels.iter_mut().find(|(n, _)| n == c)).and_then(|(_, e)| e.pop()) else {
+                    println!("init.conf: wait: no free end of channel {:?}", words.get(1));
+                    ok = false;
+                    if words[0]=="require" {sys::system_exit(system,1);}
+                    continue;
+                };
+                let mut buf = [0u8; 64];
+                let got = sys::channel_read(end, &mut buf, &mut [], sys::after_ms(ms));
+                println!("{}: {:?}", words.join(" "), got.map(|(n, _)| core::str::from_utf8(&buf[..n]).unwrap_or("?")));
+                let accepted=if words[0]=="require" {
+                    let expected=words.get(3).filter(|s|!s.is_empty() && s.len()%2==0).and_then(|s| {
+                        s.as_bytes().chunks_exact(2).map(|b|core::str::from_utf8(b).ok().and_then(|s|u8::from_str_radix(s,16).ok())).collect::<Option<alloc::vec::Vec<_>>>()
+                    });
+                    match (got,expected) { (Ok((n,0)),Some(bytes))=>buf[..n]==bytes, _=>false }
+                }else{got.is_ok()};
+                ok &= accepted;
+                if words[0]=="require" && !accepted {
+                    println!("required service was not ready; stopping this boot");
+                    sys::system_exit(system,1);
+                }
+            }
             "root" if words.len() >= 3 => {
                 let ms = words.get(3).and_then(|v| v.parse().ok()).unwrap_or(30_000);
                 let Some(end) = channels.iter_mut().find(|(n, _)| *n == words[2]).and_then(|(_, e)| e.pop()) else {
@@ -218,7 +267,7 @@ fn main(boot: Handle) -> i32 {
             // `include PATH`: more lines from a file on the root, run here. They can be `channel`, `start`, `native`,
             // `sleep` and `wait`, and what they start has no PCI, as pcid has its connections by then.
             "include" if words.len() == 2 => ok &= include(&b, &mut channels, words[1]),
-            "channel" | "netservice" | "mount" | "root" | "broker" => {}
+            "channel" | "netservice" | "mount" | "physical" | "ioport" | "root" | "broker" => {}
             "start" | "native" => li += 1,
             "check" | "native-check" => {
                 let end = ends[li].take().unwrap();
@@ -228,8 +277,7 @@ fn main(boot: Handle) -> i32 {
                 words_argv.extend_from_slice(&words[3..]);
                 let args = take_ends(&b, &mut channels, &words_argv);
                 let process = if words[0] == "native-check" {
-                    let _ = sys::close(end);
-                    launch_native(&b, &args, None)
+                    launch_native(&b, &args, Some(end))
                 } else {
                     launch(&b, &args, Some(end))
                 };
@@ -352,10 +400,24 @@ fn take_ends(b: &Bootstrap, channels: &mut Channels, words: &[&str]) -> Args {
             };
             args.values.push((alloc::string::String::from(k), alloc::string::String::from(v)));
         } else if let Some((chan, name)) = a.strip_prefix('@').and_then(|r| r.split_once('=')) {
+            if (chan,name)==("acpi","firmware") {
+                for (name,h) in b.handles.iter().filter(|(n,_)|n.starts_with("acpi/")) {
+                    if let Ok(h)=sys::dup(*h,rights::ALL) {args.handles.push((name.clone(),h));}
+                }
+                for (name,value) in b.values.iter().filter(|(n,_)|n.starts_with("acpi-range/") || n.starts_with("acpi-map/") || n.starts_with("acpi-region/") || n=="rsdp") {
+                    args.values.push((name.clone(),value.clone()));
+                }
+                continue;
+            }
+            // A trusted client may reconnect to a service through a retained
+            // endpoint; init keeps its reference across the client's lifetime.
+            let (chan,retain)=chan.strip_prefix('+').map_or((chan,false),|n|(n,true));
             let end = if chan.starts_with('/') {
                 from_file(b, chan)
             } else {
-                let end = channels.iter_mut().find(|(n, _)| *n == chan).and_then(|(_, ends)| ends.pop());
+                let end = channels.iter_mut().find(|(n, _)| *n == chan).and_then(|(_, ends)| {
+                    if retain { ends.last().and_then(|h| sys::dup(*h, rights::ALL).ok()) } else { ends.pop() }
+                });
                 end.or_else(|| b.handle(chan).and_then(|h| sys::dup(h, rights::ALL).ok()))
             };
             match end {
@@ -467,13 +529,14 @@ fn image(b: &Bootstrap, program: &str) -> Option<Handle> {
 /// Starts a native program with explicit handles/values and an optional pcid connection.
 fn launch_native(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let img = image(b, &args.argv[0])?;
+    let cpu=args.values.iter().find(|(name,_)|name=="cpu").and_then(|(_,v)|v.parse::<u64>().ok()).unwrap_or(u64::MAX);
     // A native program has no argument vector: the arguments are one value.
     let mut boot = builder(args, pci);
     if args.argv.len() > 1 {
         boot = boot.value("args", &args.argv[1..].join(" "));
     }
     let name = args.argv[0].rsplit('/').next().unwrap_or(&args.argv[0]);
-    match bootstrap::spawn(img, name, boot, u64::MAX) {
+    match bootstrap::spawn(img, name, boot, cpu) {
         Ok(process) => Some(process),
         Err(e) => {
             println!("{}: {e:?}", args.argv.join(" "));

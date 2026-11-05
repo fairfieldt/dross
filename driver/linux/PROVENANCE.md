@@ -92,3 +92,191 @@ Additional unmodified import for current-mode display handover: Linux commit
 The retained file is a source/reference import; the bounded current-mode adapter
 in `driver/shim/core/display.c` uses its vblank/flip sequence and preserves its AMD
 MIT license provenance. No connector-training or general modeset port is implied.
+
+
+## Van Gogh NBIO imports
+
+The retained `/tmp/linux-amd/amd` source cache supplies these unmodified files.
+All 72 AMD files already in this import matched that cache byte-for-byte before
+adding them. The NBIO function table runs through a bounded read-only bridge
+using explicit captured IP discovery metadata; physical boot 21 passed its
+memory/revision getters and register-offset queries. The shim header
+`amdgpu_nbio.h` retains its upstream function tables and omits the unused
+embedded RAS block definition.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_doorbell.h` | 43baa3fc530e3a22f458b2202c1b16db974de53b6d35e45d88514791ee4680a6 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v7_2.c` | d8b85807c1a5db098326c25f5438448c10fedc971eb1f9a5f1054ee0aa45ccbd |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v7_2.h` | 4a853adec3ebbe5144a10b2ed4c5af0822ef57b57a15bff1f97f25b4f98d0dbc |
+| `drivers/gpu/drm/amd/amdgpu/soc15_common.h` | 3bd3e7f95e5ff9637e4608be639355a3fa82b9dad6635623104f6e084e9bfda6 |
+| `drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_offset.h` | b27be322b67223c4e38addeedbbc5fa9612b869e266c023a54f784d45a49ae57 |
+| `drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_2_0_sh_mask.h` | 8da0f07db36a44c631ba338b6a13da8894593af6e45b2a24018e02a0aad8f4a5 |
+
+
+Additional unmodified GFXHUB 2.1 and MMHUB 2.3 sources and register headers
+from the same Linux 7.3-rc7 cache (commit 24a19b953e2a). The shim provides
+fixed buffer placement and the read-only bridge; imported files are unchanged.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_gfxhub.h` | 15eb5958598e864d0cf4c340ec5df01c0213362d0b3c9d1ce1528acca4eaaf35 |
+| `drivers/gpu/drm/amd/amdgpu/gfxhub_v2_1.c` | 94b1a294f030020ba2e71849a0762430e6d66839e3ddeee1129bb9862369fe86 |
+| `drivers/gpu/drm/amd/amdgpu/gfxhub_v2_1.h` | f344bf372e1ac8798d19ad776c3b6f81612a4185a90811f16130b94b0b116d47 |
+| `drivers/gpu/drm/amd/amdgpu/mmhub_v2_3.c` | d119efc78edcefdc830fd41f0538c5c756f3ec5876bfa8f7089498d6e4af829e |
+| `drivers/gpu/drm/amd/amdgpu/mmhub_v2_3.h` | dfa7431d8db2f991ea69b0b25d2b1756a2c37bbc160cd831455c4cb9b9887b56 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_default.h` | 5fa196574c17d6603b5d2e89fb38da1ff799be40f967a979b9fe4743b310cc51 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_offset.h` | abd09080e4b06fd2d3e14145e5ceafa580a1987da59f076d2598e8753957b614 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_3_0_sh_mask.h` | 96352168616063a2715ee676e8290b99e9fd0596ad442434ab08687450ecbda5 |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_3_0_default.h` | 31e0159a7b8e04c580f12b2b5e4dff4e0fb124e804ec04fcbf8ce7d25bf25acc |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_3_0_offset.h` | 599b26300e240061fb43a329dc7693af15379d99124c9656312b3b9773003d20 |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_3_0_sh_mask.h` | ab7133b05cfc3b4c692dc0c0e0eb06550deb73d37d7d47f2f15972ce5e426cc9 |
+| `drivers/gpu/drm/amd/include/navi10_enum.h` | 26bf943bd92a5282814385cf80f3c7ced99ba0c534ae1b932d1bf4293fa2feed |
+
+
+Additional unmodified GMC 10, ATOM firmware and HDP 5 sources, their
+GFXHUB/MMHUB/ATHUB dependencies and headers, from Linux 7.3-rc7 commit
+24a19b953e2a. They are byte-identical to the same cached source baseline.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_atomfirmware.c` | de59a1fd434475ce1805dacce31cdcef4f7464cdd463d002c42cf1d86736601c |
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_atomfirmware.h` | 012890d4a9f93f7e5c3c368853484146c8b4a1dbc4a9ea25162ebd807f724e1f |
+| `drivers/gpu/drm/amd/amdgpu/athub_v2_0.c` | 3b5ca8231971d7c6523f94dd517e6397021a128fe1e0428d55cfe4b422742859 |
+| `drivers/gpu/drm/amd/amdgpu/athub_v2_0.h` | 8e72d6b9ca1159ae53ebabcabed30475d776e7b8f4692d146c3a038e8907985a |
+| `drivers/gpu/drm/amd/amdgpu/athub_v2_1.c` | 3cd58ec22a1e6a6d26549affd20c7b0b37188198c34c971674da90fe8872a0a8 |
+| `drivers/gpu/drm/amd/amdgpu/athub_v2_1.h` | 286bc6c6d53dd1a46edcce85cad2b9968631e6128b773914c3611462a0afc09a |
+| `drivers/gpu/drm/amd/amdgpu/gfxhub_v2_0.c` | bf032415958358b04ffb63f699c37bb0457032dcd89d54ad2e1d974526a9e472 |
+| `drivers/gpu/drm/amd/amdgpu/gfxhub_v2_0.h` | 71de761cf1bfb23cbb01aa954a58588799b4e8bb419bc64d90f68f775fa82946 |
+| `drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c` | 69b5db518f67697d15cdac885a93718d6e1b93386522ca4e323145c2fbb2a344 |
+| `drivers/gpu/drm/amd/amdgpu/gmc_v10_0.h` | c730c36ed729266040f7c8924870ba1e570b3d5e5ce620bf45f4b085d2813666 |
+| `drivers/gpu/drm/amd/amdgpu/hdp_v5_0.c` | 60dffbbf78b43bd1fabed6630d900af78e0db32a596369ac0fc557266115132b |
+| `drivers/gpu/drm/amd/amdgpu/hdp_v5_0.h` | 12161ed1a49a0959140828c132c57ff47d377d0fd8b1607c32c456f0ac00abc0 |
+| `drivers/gpu/drm/amd/amdgpu/mmhub_v2_0.c` | 7de8ec66eb7ef33fade89921bac7d39ae95c7182b868b0c6e46526964fe24003 |
+| `drivers/gpu/drm/amd/amdgpu/mmhub_v2_0.h` | f8e3d7b6e6912eb7b8d76afab6d3fbc185176294e4b563ba1c32a6254957bc58 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v2_3.h` | 3f2a978fd44a765e0d821d4b56d8b0b512ee223efed6b66ca3036c9e378ad639 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v6_1.h` | aa4038ee733f52bf5416b8b1e7fae24f14a00678f5ae7c1e51ba84efc6a284a3 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v7_0.h` | a7b657001984988b0e43408cc5a32472449a0c76973ea7d2caad2088fcda84d6 |
+| `drivers/gpu/drm/amd/amdgpu/nbio_v7_4.h` | 3f33742318ee5bf3a806e97e2b8a1738336feaa39e9d4006fd0afd6626218503 |
+| `drivers/gpu/drm/amd/amdgpu/soc15.h` | 60919148939508a57f830313c6ee11d51cec873b88cacf6e7263f2cd56e35bfa |
+| `drivers/gpu/drm/amd/amdgpu/soc15d.h` | f39adef602b90ac33036d15a7710e51242ec822f826e8a9823ab466a493325f1 |
+| `drivers/gpu/drm/amd/amdgpu/umc_v8_7.h` | 9053d723dc0969cea177325e8984241bbd067c882a3c51c9e858c92c34fef64b |
+| `drivers/gpu/drm/amd/include/amdgpu_reg_state.h` | 3aec6d96ed6b6496e3ecfbe4d2f1189b197964c8ac7992be223dd25d324ae5fc |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_0_0_default.h` | 9ae45d5718ce04569f2f34eaedc63a0cb35bf474358342d32b9fabd17cdd753c |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_0_0_offset.h` | fb9ac3e80d307f4087ba87261d684811416f3f5e8b873bc0de28d1d6c99c8861 |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_0_0_sh_mask.h` | b935bca6aa235579ee3014e959861ccdfa24905775e8f952ec16fb10c2593bff |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_1_0_offset.h` | c6c0fbdfbc43f96407c8b12fd056c3d3cda074ce798e633a4af37e5cb8ca864c |
+| `drivers/gpu/drm/amd/include/asic_reg/athub/athub_2_1_0_sh_mask.h` | 2db945b5ac0a3e8b262f0bdcd2b29c34415fe134f7965da980410d1c6e346308 |
+| `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_2_0_0_offset.h` | b32d5cbbf34bb39a93ff7513314db9a44352c9ba7b68d66a265b8b78490360cf |
+| `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_2_0_0_sh_mask.h` | ab89a83137abdb3ffa1ec22d4b813f2a653bfe3945586f8364a2fed3ef3194cd |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_default.h` | 71591e59bdc749504017499be70483851534d8c17c76a724f48fdf1ecd0b9124 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_offset.h` | a0ad8bffb3c07ec3824d306aff49c77bc40057f8760aec7a76ee58a60cc8e6a2 |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_10_1_0_sh_mask.h` | cba20414ecf02e91bafdcfbff7d4ba686326f0bdaf236d1a883364f08410c167 |
+| `drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_5_0_0_offset.h` | ad22bc29e81be169bd6c775311c6087ae89dcc148e69c47ef854496a71204c51 |
+| `drivers/gpu/drm/amd/include/asic_reg/hdp/hdp_5_0_0_sh_mask.h` | 79591bdf610c254f6906d900ae8f815b6b4248a2e93f3ff8ec9fe8a44befc03c |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_0_0_default.h` | 61409d9a0ace85624a06144d6c80f5882a04341b0c755db7cc024021f0301f41 |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_0_0_offset.h` | 8160f69caa71331f305d8b8fc3f82b4c1c213e48a81c529efce47c4c6ea0c291 |
+| `drivers/gpu/drm/amd/include/asic_reg/mmhub/mmhub_2_0_0_sh_mask.h` | 90c66fa3730d8450bcdacdaef8ed1d8f525957ce1a75ba5e552f92fef206cdee |
+| `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_5_0_0_offset.h` | cfb1f3e0d207e354bb232ff75ecaaaf7002c2ccc2e18520abb6dbfa18373e9ef |
+| `drivers/gpu/drm/amd/include/ivsrcid/vmc/irqsrcs_vmc_1_0.h` | dfd9bd398a623299a2af4b68e6dc53cc99e23b4f764c92592668e7fa47f2f8ea |
+| `drivers/gpu/drm/amd/include/soc15_hw_ip.h` | c5600b5f4d64c76eae11c2bc28b8c40a316d0b6831a7adfc26ff22a508838813 |
+
+
+Additional unchanged SDMA 5.2 source, packet/MQD and interrupt-source headers
+from Linux 7.3-rc7 commit 24a19b953e2a.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/navi10_sdma_pkt_open.h` | ff093a7c887625f20b21c2e64ee1f464d942c6da36e145cf69e1e9f530d3e01d |
+| `drivers/gpu/drm/amd/amdgpu/sdma_common.h` | 1e9d9423508df288bb3804fb42bc060605445dd14d31a5ea9ac5df7e6ce7c80b |
+| `drivers/gpu/drm/amd/amdgpu/sdma_v5_2.c` | 4c66e5001f85a619ecebe0f2d4b631a15065e563c390366bb9158b28e1e70b06 |
+| `drivers/gpu/drm/amd/amdgpu/sdma_v5_2.h` | cb0cad48195fb83127b1d45f0a0d54b119ea7e8a12684993851c418ee7ee12b6 |
+| `drivers/gpu/drm/amd/include/ivsrcid/sdma0/irqsrcs_sdma0_5_0.h` | 5f2729a1f2a65e9d58f7f206c084b1db09d4cd7620f5553429d212a118a446a3 |
+| `drivers/gpu/drm/amd/include/ivsrcid/sdma1/irqsrcs_sdma1_5_0.h` | 21e5d44b4482728132b78f32af799abdb4b898580a19d95b79ae40b9b6957ea9 |
+| `drivers/gpu/drm/amd/include/ivsrcid/sdma2/irqsrcs_sdma2_5_0.h` | e7a3c79a1ff8cb2ef031d5d63620fe8a28cac2cf8640430f4c4192609d23a34e |
+| `drivers/gpu/drm/amd/include/ivsrcid/sdma3/irqsrcs_sdma3_5_0.h` | de2a4d847d63361bfccb49c074da89c57edd4c8860af8a92fb73b5d44b0e5c08 |
+| `drivers/gpu/drm/amd/include/v10_structs.h` | 907f1822aae243e49cf1565c46262e0b6064bed678553d497250382759a90059 |
+
+
+Additional unmodified Navi10 IH source/header and OSSSYS masks from Linux
+7.3-rc7 commit 24a19b953e2a.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/navi10_ih.c` | 465cdd203c48d2b35d8ac954354be24eee2b366b96fd11cb90607a1e93ff8563 |
+| `drivers/gpu/drm/amd/amdgpu/navi10_ih.h` | f5819ff2537aa55cce3997ded6de49a50398050b808c2df8730ff3dd38459a09 |
+| `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_5_0_0_sh_mask.h` | 7de95f6de08d14cae300ecc3614de639cfff3a08623db1e6841c340423a9b7f5 |
+
+Additional unchanged GFX10 and RLC sources and headers from Linux 7.3-rc7
+commit 24a19b953e2a. Queue, MQD, doorbell and register-sequence helper bodies
+are selected from the same tree in `shim/core/gfx.c`.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c` | b0cb9ed35ad99e7ef15e1c229b18903c50a03feb887981f4d823d518894bb370 |
+| `drivers/gpu/drm/amd/amdgpu/clearstate_gfx10.h` | e6ca3544dd51a657d9200243be9e6d05c4dcfa052a239dadebbc6cd7409e64cd |
+| `drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c` | 3b2013dcb603845c3785fe02fc9aeee848b391f10d462e9384a1e4f370a4fb1b |
+| `drivers/gpu/drm/amd/amdgpu/gfx_v10_0.h` | 4fb196dfb9617515c6c4706994aeeaec447ee94cc9492dc9d4c9d895afa1b210 |
+| `drivers/gpu/drm/amd/amdgpu/gfx_v10_0_cleaner_shader.h` | abfaa32556e770cc5bcb11c2a794521d76491cdb0648f591219f14f478b1c51a |
+| `drivers/gpu/drm/amd/amdgpu/nv.h` | 8c601195260a52f1ec573fdfe42bce66441af093652c444a5f21c29cfcc8ea08 |
+| `drivers/gpu/drm/amd/amdgpu/nvd.h` | 0a4de0b61f8be33d83e7dc1af4b96370898af36d211f296daf018e72820ea0eb |
+| `drivers/gpu/drm/amd/include/asic_reg/smuio/smuio_11_0_0_offset.h` | 6e56a7eb344d3e68912889a0d8d0356136ded1f97146a2733eb9fd66028ff407 |
+| `drivers/gpu/drm/amd/include/asic_reg/smuio/smuio_11_0_0_sh_mask.h` | c54eb7e64aeaab41ed2d79e91b8d075d33d8efe2ccec89748793aa6be0dc45b0 |
+| `drivers/gpu/drm/amd/include/ivsrcid/gfx/irqsrcs_gfx_10_1.h` | 940eda0af423d130acb295e2262a3225e766bab994e167619b7238e9cd3bac05 |
+
+Unchanged PSP 11 hardware, packet and mailbox headers from the same
+Linux 7.3-rc7 commit 24a19b953e2a. The bounded single-APU command runner and
+selected core helpers are in `shim/core/psp.c`.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/amdgpu/psp_gfx_if.h` | e12b7894cc9cb30a7de5e6707d7af60908941e85fcdcd562dc27b58a9d80f6ee |
+| `drivers/gpu/drm/amd/amdgpu/psp_v11_0.c` | de669f64d59a8b90b5a313452bd075fb506bcb99837ddc0c543344d0c7ca0af5 |
+| `drivers/gpu/drm/amd/amdgpu/psp_v11_0.h` | 4f6323f9504ca150244e78f65134270f5715ff074e2fefa58c89760cca27b28d |
+| `drivers/gpu/drm/amd/include/asic_reg/gc/gc_9_0_offset.h` | 5ba77de30c7c0d749b84b79a59866fb067fa02271fb931926d073fffaa681c6c |
+| `drivers/gpu/drm/amd/include/asic_reg/mp/mp_11_0_offset.h` | 085538cc9ae20027564682395fd3958dab2553fdf739c101d294f42fd4b63df7 |
+| `drivers/gpu/drm/amd/include/asic_reg/mp/mp_11_0_sh_mask.h` | 9f6e5f556511d3b1bf3d27595fbb3a8416a88170af3aa7fbcf56627d67cd7a5c |
+| `drivers/gpu/drm/amd/include/asic_reg/nbio/nbio_7_4_offset.h` | 40ac60464b1e99a94a7bd1e87013ff2d242ce4d9e9fba49b977337c7ba1baee7 |
+| `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_0_offset.h` | 3343107366a30a6bb689ec78ead4c46ddbe46fbbcc6b1d59b6060cc062ddb046 |
+| `drivers/gpu/drm/amd/include/asic_reg/oss/osssys_4_0_sh_mask.h` | 9f996a052720a34d5d4d8e06cdc17c72190ed6443c159bbae78fd3879d964c6e |
+| `drivers/gpu/drm/amd/include/asic_reg/sdma0/sdma0_4_0_offset.h` | 4778572bcc912eb2f928e55e307db2e93fdc7beb7157ab07e1c54bb0595f9aae |
+| `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_5_ppsmc.h` | 37cb775fce8e5538955905ab28a5d1eff7a3226ea474cb301a96bbacc3d5a394 |
+
+## Van Gogh SMU power management interface
+
+Unmodified firmware interface headers from the same Linux 7.3-rc7 commit
+24a19b953e2a. The bounded adapter in `driver/shim/core/vangogh_pm.c` follows
+`smu_cmn.c` table/mailbox ordering and `smu11/vangogh_ppt.c` clock limits and
+metrics layout selection. The platform SMU firmware remains running, as in
+Linux’s APU direct-load path; this does not enable GFXOFF or GPU suspend.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu11_driver_if_vangogh.h` | d3974daf644ac34a09a79144e2d6a8c3b72f91f61887b283b5a5a74140c989c5 |
+| `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_5_pmfw.h` | a356c9a974cbacd66bd4799e83ffad3d6566097bf5c26d48bbcc95bf60f5f2ce |
+
+The native `SIGUSR1` SMU diagnostic also follows the same pinned Linux
+`pm/swsmu/smu11/vangogh_ppt.c`: `vangogh_emit_clk_levels` queries
+`GetGfxclkFrequency`, while `vangogh_get_gpu_metrics_v2_4` exposes separate
+current/average metrics. The helper queries features and refreshes the existing
+metrics buffer under its mutex, without policy writes or normal-loop polling.
+Unknown metric units remain raw. Primary source and exact snapshot evidence:
+`results/deck-20261104/gpu-smu-diag-1/` and `boot85/`.
+
+| Reference (no additional C import) | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/pm/swsmu/smu11/vangogh_ppt.c` | 06bfecc934bcd3aead979093e9f4ad7febdf21d7e038f6d5d0186789d9b17dcb |
+| `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu_v11_5_ppsmc.h` | 37cb775fce8e5538955905ab28a5d1eff7a3226ea474cb301a96bbacc3d5a394 |
+
+## DCN301 read-only readiness register definitions
+
+Unmodified Linux 7.3-rc7 commit 24a19b953e2a offset definitions. The register
+whitelist in `driver/gpud/src/dcn_status.rs` is verified against this file by
+host tests. No display hardware block, modeset or link training is imported
+by this diagnostic. Field/read semantics also follow the same commit’s
+`dcn_3_0_1_sh_mask.h`, `dmub_dcn20.c`, `dcn10_optc.c`,
+`dcn20_link_encoder.c` and `dcn301_panel_cntl.c`.
+
+| File | sha256 |
+|---|---|
+| `drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_0_1_offset.h` | 767140f3316706005ab2c00c0f6f48dcf8f4c17e97d1a78576a030fa9d007e0d |
