@@ -14,6 +14,7 @@ shutil.copy2(out/'native/x86_64-unknown-none/release/unix-netd',esp/'modules/uni
 shutil.copy2(out/'native/x86_64-unknown-none/release/native-net-test',esp/'modules/native-net-test')
 shutil.copy2(out/'native/x86_64-unknown-none/release/unix-nic',esp/'modules/unix-nic')
 shutil.copy2(out/'kernel/x86_64-unknown-none/release/pcid',esp/'modules/pcid')
+shutil.copy2(out/'kernel/x86_64-unknown-none/release/serviced',esp/'modules/serviced')
 busybox=out/'src/busybox-1.37.0/busybox_unstripped'
 with tarfile.open(esp/'modules/rootfs.tar','w',format=tarfile.USTAR_FORMAT) as tar:
  def data(name,content,mode=0o644):

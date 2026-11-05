@@ -78,11 +78,6 @@ impl Seed {
         let i = self.caps.iter().position(|(n, _)| n == name)?;
         Some(self.caps.remove(i).1)
     }
-    /// A capability named `prefix` then anything: several programs can each have their own.
-    pub fn take_under(&mut self, prefix: &str) -> Option<OwnedHandle> {
-        let i = self.caps.iter().position(|(n, _)| n.starts_with(prefix))?;
-        Some(self.caps.remove(i).1)
-    }
     pub fn value(&self, name: &str) -> Option<&str> {
         self.values
             .iter()
