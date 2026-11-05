@@ -16,6 +16,13 @@ that window’s native Memory as the Vulkan transfer destination; it does not co
 the frame through a CPU pixel buffer. `oscar-vkshare` checks 32 exact frames in an
 imported native Memory object before that path is used for presentation.
 
+`oscar-clockcheck` and `oscar-clockslope` are bounded Van Gogh shader-clock
+diagnostics. Their GLSL is compiled into Cargo's output directory with the
+same flags as the validated Deck probes; no generated SPIR-V belongs in the
+source tree. They compare checked scalar work against same-wave cycles and a
+calibrated RTC, reporting MHz-equivalent values rather than a physical PLL
+frequency. See [CLOCKS.md](CLOCKS.md) for commands, limits and native evidence.
+
 A session supervisor selects the GPU server when explicitly supplied
 `@module/oscar-windowd-gpu`; it otherwise uses native `@module/oscar-windowd`.
 It forwards bootstrap values `LD_LIBRARY_PATH`, `LD_PRELOAD`, `VK_DRIVER_FILES`

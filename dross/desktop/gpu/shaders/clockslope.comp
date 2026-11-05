@@ -1,0 +1,33 @@
+#version 450
+#extension GL_ARB_shader_clock : require
+#extension GL_EXT_shader_realtime_clock : require
+#if !defined(ITERATIONS) || (ITERATIONS != 256 && ITERATIONS != 512 && ITERATIONS != 768 && ITERATIONS != 1024)
+#error ITERATIONS must be one of the four fixed diagnostic counts
+#endif
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) buffer Output { uint words[]; } result;
+layout(push_constant) uniform Input { uint seed; } input_data;
+
+void main()
+{
+    uint value = input_data.seed;
+    uvec2 rtc0 = clockRealtime2x32EXT();
+    uvec2 cycles0 = clock2x32ARB();
+    // Fixed work with a checked result; no memory traffic in the timed loop.
+    for (uint i = 0; i < ITERATIONS; i++)
+        value = (value ^ i) * 1664525u + 1013904223u;
+    uvec2 cycles1 = clock2x32ARB();
+    uvec2 rtc1 = clockRealtime2x32EXT();
+    result.words[0] = 0xc10cc10cu;
+    result.words[1] = input_data.seed;
+    result.words[2] = value;
+    result.words[3] = ITERATIONS;
+    result.words[4] = cycles0.x;
+    result.words[5] = cycles0.y;
+    result.words[6] = cycles1.x;
+    result.words[7] = cycles1.y;
+    result.words[8] = rtc0.x;
+    result.words[9] = rtc0.y;
+    result.words[10] = rtc1.x;
+    result.words[11] = rtc1.y;
+}
