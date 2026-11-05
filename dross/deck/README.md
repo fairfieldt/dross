@@ -173,7 +173,8 @@ Query before completion, and coordinator/control retention through reset.
 The retained Vulkan client, fresh window checks and exact 1 MiB Ethernet
 round trip passed. This was a NoHold control; otherwise-identical held128
 stopped at the existing GPU idle refusal before HDA restoration. The pair
-does not establish Hold causality, PCI D3 or physical S3 recovery.
+does not establish Hold causality, PCI D3 or physical S3 recovery. The framebuffer
+Hold experiment was later removed: real S3 passes without it and it showed no benefit.
 
 Boot124 rebuilt the complete canonical Wi-Fi image from merged source
 `17cb7c7`, including the framebuffer guard foundation with default unix-only

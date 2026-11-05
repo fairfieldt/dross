@@ -92,12 +92,6 @@ pub fn system_memory_info(system: Handle) -> Result<SystemMemoryInfo> {
 pub fn system_suspend(system: Handle, request: &dross_abi::pm::Request) -> Result<u64> {
     syscall(n::SYSTEM_SUSPEND, [system.0 as u64, request as *const _ as u64, dross_abi::pm::Request::BYTES as u64, 0, 0, 0])
 }
-/// Privileged console I/O exclusion. RELEASE requires the trusted caller's
-/// positive firmware-plane restoration proof; token possession is not proof.
-pub fn system_framebuffer_io(system: Handle, request: &dross_abi::framebuffer_io::Request) -> Result<u64> {
-    syscall(n::SYSTEM_FRAMEBUFFER_IO, [system.0 as u64, request as *const _ as u64,
-        dross_abi::framebuffer_io::Request::BYTES as u64, 0, 0, 0])
-}
 
 pub fn close(h: Handle) -> Result<()> {
     syscall(n::HANDLE_CLOSE, [h.0 as u64, 0, 0, 0, 0, 0]).map(|_| ())

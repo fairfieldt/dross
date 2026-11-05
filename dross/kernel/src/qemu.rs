@@ -19,8 +19,6 @@ pub fn exit(success: bool) -> ! {
 /// Resets the machine after `delay_ms` (or ends QEMU with `success`).
 pub fn reset(why: &str, success: bool, delay_ms: u64) -> ! {
     if crate::cpu::Features::detect().hypervisor {
-        #[cfg(feature = "framebuffer-io-test")]
-        if success { crate::log::audit_framebuffer_exclusion(); }
         // SAFETY: QEMU's debug-exit port; real hardware never gets here.
         unsafe { Port::<u32>::new(0xf4).write(if success { 0x10 } else { 0x11 }) };
     }

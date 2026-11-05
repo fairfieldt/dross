@@ -5,7 +5,6 @@
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
 pub mod pm;
-pub mod framebuffer_io;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -100,8 +99,7 @@ pub mod sys {
     pub const UNPARK: u64 = 58;
     /// Private system PM boundary: (system WRITE, &pm::Request, 64). See pm.
     pub const SYSTEM_SUSPEND: u64 = 59;
-    /// System-WRITE-owned exclusion of kernel framebuffer aperture writes.
-    pub const SYSTEM_FRAMEBUFFER_IO: u64 = 60;
+    // 60 was SYSTEM_FRAMEBUFFER_IO, removed.
     /// (queue, &[subscription], count, &mut [Event], capacity, deadline): arms each subscription again, then takes every
     /// event waiting, up to capacity and `EVENT_BATCH_LIMIT`; the count of them, or TimedOut. One that can't be armed again
     /// is reported as an event with `event::CANCELLED`, so the count may not exceed the capacity.

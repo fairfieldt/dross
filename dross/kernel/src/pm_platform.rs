@@ -208,7 +208,6 @@ struct Platform {
     hpet_counter: u64,
     hpet_mask: u64,
     inventory: Vec<Presence>,
-    framebuffer: Option<crate::framebuffer_io_binding::Binding>,
 }
 struct Presence {
     bdf: u16,
@@ -237,40 +236,6 @@ impl Presence {
 }
 static PLATFORM: Mutex<Option<Platform>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
-pub(crate) struct Idle;
-impl Drop for Idle {
-    fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
-}
-pub(crate) fn try_idle() -> Result<Idle, Error> {
-    BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .map(|_| Idle).map_err(|_| Error::Busy)
-}
-/// Boot-only binding; GOP supplies a surface span, never a probed BAR size.
-pub(crate) fn bind_framebuffer(fb: bootinfo::Framebuffer) -> Result<u16, Error> {
-    let required = u64::from(fb.stride).checked_mul(u64::from(fb.height))
-        .and_then(|n| n.checked_mul(4)).ok_or(Error::OutOfRange)?;
-    if fb.width == 0 || fb.stride < fb.width || required == 0 || required > fb.size { return Err(Error::InvalidArgs); }
-    let mut slot = PLATFORM.try_lock().ok_or(Error::Busy)?;
-    let p = slot.as_mut().ok_or(Error::NotFound)?;
-    let functions: Vec<_> = p.inventory.iter().map(|f| crate::framebuffer_io_binding::Function {
-        bdf: f.bdf, id: f.id, class: f.class, header: f.header,
-    }).collect();
-    let root = p.ranges.iter().map(|r| r.ecam.start_bus).min().ok_or(Error::NotFound)?;
-    let binding = crate::framebuffer_io_binding::Binding::capture(&functions, root, fb.base, fb.size,
-        &|bdf, at, width| p.read_configuration(bdf, at, width))?;
-    let bdf = binding.bdf();
-    p.framebuffer = Some(binding);
-    Ok(bdf)
-}
-pub(crate) fn validate_framebuffer_release() -> Result<(), Error> {
-    // Caller reserved BUSY before this readonly validation, excluding a CPU/S3
-    // checkpoint. SERIAL is acquired only after all potentially failing reads.
-    if !BUSY.load(Ordering::Acquire) { return Err(Error::Busy); }
-    let slot = PLATFORM.try_lock().ok_or(Error::Busy)?;
-    let p = slot.as_ref().ok_or(Error::NotFound)?;
-    p.framebuffer.as_ref().ok_or(Error::NotFound)?
-        .verify(&|bdf, at, width| p.read_configuration(bdf, at, width))
-}
 static CONSUMED_RECOVERY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 fn r8(at: u64) -> u8 {
     unsafe { (at as *const u8).read_volatile() }
@@ -499,7 +464,6 @@ fn parse(acpi: &Acpi) -> Result<Platform, Error> {
         hpet_counter: 0,
         hpet_mask,
         inventory: Vec::new(),
-        framebuffer: None,
     };
     let mut inventory = Vec::new();
     platform.functions(|bdf, at| {
@@ -542,13 +506,6 @@ pub fn configure(acpi: &Acpi) {
     }
 }
 impl Platform {
-    fn read_configuration(&self, bdf: u16, offset: u16, width: u8) -> Result<u32, Error> {
-        if !matches!(width, 1 | 2 | 4) || offset as u32 + width as u32 > 4096
-            || offset % u16::from(width) != 0 { return Err(Error::InvalidArgs); }
-        let index = self.inventory.binary_search_by_key(&bdf, |f| f.bdf).map_err(|_| Error::NotFound)?;
-        let at = self.inventory[index].at + u64::from(offset);
-        Ok(match width { 1 => u32::from(r8(at)), 2 => u32::from(r16(at)), _ => r32(at) })
-    }
     fn functions(&self, mut visit: impl FnMut(u16, u64) -> Result<(), Error>) -> Result<(), Error> {
         for range in &self.ranges {
             for bus in range.ecam.start_bus..=range.ecam.end_bus {
@@ -798,7 +755,16 @@ fn system_suspend_with(
     if cpu::index() != 0 || x86_64::instructions::interrupts::are_enabled() {
         return Err(Error::InvalidArgs);
     }
-    let _busy = try_idle()?;
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return Err(Error::Busy);
+    }
+    struct Busy;
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
+    let _busy = Busy;
     let mut slot = PLATFORM.lock();
     let p = slot.as_mut().ok_or(Error::NotFound)?;
     p.preflight(&request)?;
