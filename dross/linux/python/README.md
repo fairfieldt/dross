@@ -1,0 +1,43 @@
+# CPython on the Linux personality
+
+Alpine 3.24's CPython 3.14 (musl, dynamically linked) runs unchanged under the `unix` kernel, on a root on disk.
+Its own test package is the measure of the compatibility work.
+
+```sh
+linux/python/fetch-alpine.py                     # once: the packages pinned in packages.lock
+linux/python/run-test.sh probe.py                # what CPython's platform features do; the log is target/python/probe.py.log
+linux/python/run-test.sh regr.py -v test_pty     # CPython's regrtest, on these modules
+linux/python/run-test.sh one.py test.test_pty.PtyTest    # unittest by dotted name, with tracebacks
+linux/python/summarize.py target/python/regr.py.log      # results, and the commonest errors
+```
+
+`run-test.sh` needs the staged Unix userland (`unix/stage-hw.py`) and the network programs (`unix/build.sh`).
+
+QEMU emulates x86 by default. To build here and boot on a machine with KVM and no Rust:
+
+```sh
+ACCEL=kvm REMOTE=voyage.tdf.sh:/storage/work/dross-qemu linux/python/run-test.sh regr.py -v test_pty
+```
+
+`test_threading` takes over 240 s under TCG on a loaded Mac and 18 s this way.
+
+## Results
+
+14 modules, SMP 4, under KVM, in 2 min 23 s: 1,672 tests, 278 skipped, 3 failures, 60 errors, of which 9 modules pass.
+
+| Module | Result | What's left |
+|---|---|---|
+| `test_threading`, `test_thread`, `test_mmap`, `test_fork1`, `test_select`, `test_tempfile`, `test_fcntl`, `test_pty`, `test_time` | pass | |
+| `test_subprocess` | 1 failure | Writes 4 MiB + 1 to overflow any pipe; ours hold 8 MiB |
+| `test_signal` | 4 errors | `ITIMER_VIRTUAL`, `ITIMER_PROF` |
+| `test_selectors` | 19 errors | epoll |
+| `test_shutil` | 8 errors | `copy_file_range`, `mkfifo` |
+| `test_os` | 29 errors, 2 failures | timerfd, `sendfile`, `mkfifo`, non-UTF-8 file names, priorities, `sched_setaffinity` |
+
+`test_socket` isn't among them. A full run reaches 172 ok and 117 not, then hangs in `SendfileUsingSendTest`, whose
+client didn't set up. Twelve of its classes run alone gave 107 ok, 16 skipped and 18 not, of which 12 were `ENOBUFS`
+from `socket()`: netd has 32 sockets, which closing connections count against. The rest of those 18 include
+`/etc/services`, which the root doesn't have, `sethostname` and `SO_REUSEPORT`.
+
+Python falls back without epoll (`selectors.DefaultSelector` is `PollSelector`) and without `sendfile`,
+`copy_file_range` or `splice`.

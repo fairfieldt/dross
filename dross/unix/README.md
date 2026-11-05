@@ -170,10 +170,12 @@ separate exclusive framebuffer/input handoff before hardware use.
 * Signal handlers, per-thread masks and pending signals, `tkill`/`tgkill`, alternate
   stacks, `sigsuspend`, `sigtimedwait`, handler return, XSAVE preservation, process
   groups and terminal signals. A signal sent to a process goes to its first thread,
-  or another that doesn't block it if the first does. `SA_SIGINFO` handlers get a siginfo and a ucontext that are
-  read-only: changing one doesn't change what the thread resumes with. `alarm` and
+  or another that doesn't block it if the first does. `SA_SIGINFO` handlers get a
+  siginfo and a ucontext that are read-only: changing one doesn't change what the thread resumes with. `alarm` and
   `ITIMER_REAL` work; `ITIMER_VIRTUAL` and `ITIMER_PROF` return EINVAL. Synchronous
   user faults still end the process, so a handler for one doesn't run.
+* A thread killed during a request to fsd or netd waits for the answer, as a Linux
+  thread waits for a disk, so killing a process can take as long as its request.
 * PTYs: canonical/raw input, erase/kill/EOF, echo and CR/LF output, dimensions,
   controlling terminals, foreground groups, hangup and poll. Full termios timing,
   software flow control and every tty ioctl are not implemented.
