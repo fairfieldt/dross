@@ -468,53 +468,80 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     drop(ready);
     sys::log("netd: Netstack3 ready");
     let mut reported_dad_failure = false;
+    // Whether anything may have changed since the stack and every client were last looked at. Polling asks about each
+    // socket in turn and a blocked call asks again every millisecond: going over them all to answer each is what makes
+    // a server with hundreds of clients slow, and all that such a wake has to do is answer.
+    let mut changed = true;
+    let mut deadline = u64::MAX;
     loop {
-        let mut more = nic.service(&mut daemon.engine)?;
-        let progress = daemon.engine.pump(sys::clock());
-        if progress.failed {
-            return Err(Error::NoResources);
-        }
-        more |= progress.more_work;
-        if let Some(resolver) = &mut daemon.resolver {
-            more |= resolver.pump(sys::clock(), &mut daemon.engine);
-        }
-        if let Some(root) = legacy.as_ref() {
-            for batch in 0..8 {
-                match owned::receive(root.as_handle(), Deadline::IMMEDIATE) {
-                    Ok(m) => {
-                        crate::legacy::admit(&mut daemon, m)?;
-                        if batch == 7 {
-                            more = true;
-                        }
-                    }
-                    Err(Error::ShouldWait | Error::TimedOut) => break,
-                    Err(Error::PeerClosed) => {
-                        legacy.take();
-                        break;
-                    }
-                    Err(e) => return Err(e),
-                }
+        let mut client_events = 0;
+        for c in &mut daemon.connections {
+            if c.wait.as_ref().is_some_and(|wait| delivered.binary_search(&wait.id()).is_ok()) {
+                c.readable = true;
+                client_events += 1;
             }
         }
-        crate::native::providers(&mut daemon);
-        crate::native::factories(&mut daemon)?;
-        crate::query::process(&mut daemon)?;
+        let full = changed || client_events == 0 || client_events != delivered.len() || sys::clock() >= deadline;
+        changed = false;
+        let mut more = false;
+        if full {
+            more |= nic.service(&mut daemon.engine)?;
+            let progress = daemon.engine.pump(sys::clock());
+            if progress.failed {
+                return Err(Error::NoResources);
+            }
+            more |= progress.more_work;
+            if let Some(resolver) = &mut daemon.resolver {
+                more |= resolver.pump(sys::clock(), &mut daemon.engine);
+            }
+            if let Some(root) = legacy.as_ref() {
+                for batch in 0..8 {
+                    match owned::receive(root.as_handle(), Deadline::IMMEDIATE) {
+                        Ok(m) => {
+                            crate::legacy::admit(&mut daemon, m)?;
+                            if batch == 7 {
+                                more = true;
+                            }
+                        }
+                        Err(Error::ShouldWait | Error::TimedOut) => break,
+                        Err(Error::PeerClosed) => {
+                            legacy.take();
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            crate::native::providers(&mut daemon);
+            crate::native::factories(&mut daemon)?;
+            crate::query::process(&mut daemon)?;
+        }
         let count = daemon.connections.len();
         for _ in 0..count {
             let mut c = daemon.connections.pop_front().unwrap();
             daemon.processing = true;
-            if c.wait.as_ref().is_some_and(|wait| delivered.binary_search(&wait.id()).is_ok()) {
-                c.readable = true;
+            if full {
+                c.expire_connect(&mut daemon.engine, sys::clock());
+                c.refresh(&mut daemon.engine);
+                crate::native::notify(&mut c);
             }
-            c.expire_connect(&mut daemon.engine, sys::clock());
-            c.refresh(&mut daemon.engine);
-            crate::native::notify(&mut c);
             if !c.dead && c.flush_reply() && c.readable {
                 match owned::receive(c.endpoint.as_handle(), Deadline::IMMEDIATE) {
-                    Ok(m) => match c.role {
-                        Role::Legacy(_) => crate::legacy::handle(&mut daemon, &mut c, m),
-                        _ => crate::native::handle(&mut daemon, &mut c, m),
-                    },
+                    Ok(m) => {
+                        let op = m.bytes().get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                        match c.role {
+                            Role::Legacy(_) => {
+                                crate::legacy::handle(&mut daemon, &mut c, m);
+                                changed |= !crate::legacy::left_unchanged(op, c.reply.as_ref());
+                            }
+                            _ => {
+                                crate::native::handle(&mut daemon, &mut c, m);
+                                changed = true;
+                            }
+                        }
+                        // Now: later would mean another wake and a registration for writing, per request.
+                        c.flush_reply();
+                    }
                     Err(Error::ShouldWait | Error::TimedOut) => c.readable = false,
                     Err(_) => c.dead = true,
                 }
@@ -523,26 +550,41 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             if !c.dead {
                 daemon.connections.push_back(c);
             } else {
+                changed = true;
                 if c.engine_alive {
                     let _ = daemon.engine.close(c.socket);
                 }
             }
         }
-        let progress = daemon.engine.pump(sys::clock());
-        if progress.failed {
-            return Err(Error::NoResources);
+        if full || changed {
+            changed = false;
+            let progress = daemon.engine.pump(sys::clock());
+            if progress.failed {
+                return Err(Error::NoResources);
+            }
+            more |= progress.more_work;
+            if let Some(resolver) = &mut daemon.resolver {
+                more |= resolver.pump(sys::clock(), &mut daemon.engine);
+            }
+            more |= nic.service(&mut daemon.engine)?;
+            for c in &mut daemon.connections {
+                c.expire_connect(&mut daemon.engine, sys::clock());
+                c.refresh(&mut daemon.engine);
+                crate::native::notify(c);
+            }
+            crate::query::refresh_all(&mut daemon);
+            deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX);
+            if let Some(resolver) = &daemon.resolver {
+                if let Some(d) = resolver.next_deadline() {
+                    deadline = deadline.min(d);
+                }
+            }
+            for c in &daemon.connections {
+                if let Some(d) = c.connect_deadline {
+                    deadline = deadline.min(d)
+                }
+            }
         }
-        more |= progress.more_work;
-        if let Some(resolver) = &mut daemon.resolver {
-            more |= resolver.pump(sys::clock(), &mut daemon.engine);
-        }
-        more |= nic.service(&mut daemon.engine)?;
-        for c in &mut daemon.connections {
-            c.expire_connect(&mut daemon.engine, sys::clock());
-            c.refresh(&mut daemon.engine);
-            crate::native::notify(c);
-        }
-        crate::query::refresh_all(&mut daemon);
         if daemon.engine.ipv6_dad_failed() && !reported_dad_failure {
             sys::log("netd: IPv6 duplicate address detected; local and IPv4 service retained");
             reported_dad_failure = true;
@@ -556,18 +598,8 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         {
             return Ok(());
         }
-        let mut deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX);
-        if let Some(resolver) = &daemon.resolver {
-            if let Some(d) = resolver.next_deadline() {
-                deadline = deadline.min(d);
-            }
-        }
-        for c in &daemon.connections {
-            if let Some(d) = c.connect_deadline {
-                deadline = deadline.min(d)
-            }
-        }
         if more {
+            changed = true;
             sys::yield_now();
             continue;
         }
@@ -650,6 +682,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         if failed_endpoint {
             // These are armed again, and arming one twice would count as its failure.
             delivered.clear();
+            changed = true;
             sys::yield_now();
             continue;
         }

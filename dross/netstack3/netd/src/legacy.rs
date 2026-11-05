@@ -100,6 +100,11 @@ pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
     }
     Ok(())
 }
+/// Whether answering this left the stack as it was: asking about a socket, or a call that would have to wait.
+pub fn left_unchanged(op: Option<u32>, reply: Option<&Message>) -> bool {
+    let status = reply.and_then(|m| m.bytes().get(..8)).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
+    op == Some(7) || (matches!(op, Some(4 | 5 | 6 | 12 | 13)) && status == Some(-11))
+}
 pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
     if m.handle_count() != 0 || m.bytes().len() < 4 {
         c.dead = true;
