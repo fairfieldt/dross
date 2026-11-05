@@ -149,7 +149,8 @@ impl Node {
         if size > MAX_FILE as u64 {
             return Err(ENOMEM);
         }
-        let m = Arc::new(crate::memory::Memory::anonymous_paged_preemptible(size).map_err(|_| ENOMEM)?);
+        // TREE and the backing locks must stay on this CPU until the move is complete.
+        let m = Arc::new(crate::memory::Memory::anonymous_paged(size).map_err(|_| ENOMEM)?);
         m.write(0, &data).map_err(|_| EFAULT)?;
         self.shared_len.store(data.len() as u64, Ordering::Release);
         let charged = match &*data { Cow::Owned(v) => v.len(), Cow::Borrowed(_) => 0 };
