@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod bootstrap;
 pub mod deadline;
+pub mod framebuffer_io;
 pub mod launch;
 pub mod owned;
 pub mod pci;

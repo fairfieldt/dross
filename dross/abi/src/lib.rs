@@ -5,6 +5,7 @@
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
 pub mod pm;
+pub mod framebuffer_io;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
@@ -99,6 +100,8 @@ pub mod sys {
     pub const UNPARK: u64 = 58;
     /// Private system PM boundary: (system WRITE, &pm::Request, 64). See pm.
     pub const SYSTEM_SUSPEND: u64 = 59;
+    /// System-WRITE-owned exclusion of kernel framebuffer aperture writes.
+    pub const SYSTEM_FRAMEBUFFER_IO: u64 = 60;
 }
 
 /// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).

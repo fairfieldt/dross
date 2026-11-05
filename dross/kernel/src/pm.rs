@@ -23,6 +23,8 @@ pub use platform::audit_no_sleep;
 #[cfg(all(feature="pm-platform-test",feature="pm-no-sleep-write"))]
 pub use platform::audit_expired_no_write;
 pub use platform::{configure as configure_platform, system_suspend};
+pub(crate) use platform::try_idle;
+pub(crate) use platform::{bind_framebuffer, validate_framebuffer_release};
 pub use fch::{configuration_mmio_owned, controller_io_owned, owned_bdf as platform_owned_bdf};
 
 const RUNNING: u32 = 0;

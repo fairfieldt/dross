@@ -10,6 +10,9 @@ mod apic;
 mod cpu;
 mod events;
 mod fbcon;
+mod framebuffer_io;
+mod framebuffer_io_state;
+mod framebuffer_io_binding;
 mod firmware;
 mod firmware_regions;
 mod heap;
@@ -58,6 +61,8 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     let features = cpu::Features::detect();
     println!("cpu: {} (family {:#x} model {:#x}), {}", features.brand(), features.family, features.model, features);
     features.require();
+    #[cfg(feature = "framebuffer-io-test")]
+    assert!(features.hypervisor, "framebuffer I/O poison test is QEMU-only");
 
     mem::init(info);
     heap::init();
@@ -89,6 +94,9 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     object::audit_test();
     iommu::init(&acpi);
     pm::configure_platform(&acpi);
+    if let Ok(bdf) = pm::bind_framebuffer(info.framebuffer) {
+        println!("fbio: boot GOP span bound to retained PCI {bdf:04x}");
+    }
     #[cfg(feature = "pm-platform-test")]
     pm_qemu::platform_test(info, &acpi);
     #[cfg(feature = "audit-test")]

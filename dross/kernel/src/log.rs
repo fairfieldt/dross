@@ -2,6 +2,7 @@
 //! Machines without a UART may read either zero or all ones from its line-status port.
 
 use core::fmt::{self, Write};
+use alloc::sync::{Arc, Weak};
 use spin::Mutex;
 use x86_64::instructions::port::Port;
 
@@ -10,6 +11,10 @@ static UART_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 
 struct Serial {
     fb: Option<crate::fbcon::Console>,
+    io_state: crate::framebuffer_io_state::State,
+    // Weak retains allocation identity even after process death; no PID reuse.
+    io_owner: Option<Weak<crate::process::Process>>,
+    needs_clear: bool,
 }
 
 impl Serial {
@@ -28,10 +33,15 @@ impl Serial {
                 Port::<u8>::new(COM1).write(b);
             }
         }
-        if let Some(fb) = &mut self.fb {
+        if framebuffer_io_allowed() {
+          if let Some(fb) = &mut self.fb {
             if !crate::fbcon::claimed() || EMERGENCY.load(core::sync::atomic::Ordering::Relaxed) {
+                if self.needs_clear && !crate::fbcon::claimed() {
+                    fb.clear(); self.needs_clear = false;
+                }
                 fb.put(b as char);
             }
+          }
         }
     }
 }
@@ -48,7 +58,91 @@ impl Write for Serial {
     }
 }
 
-static SERIAL: Mutex<Serial> = Mutex::new(Serial { fb: None });
+static SERIAL: Mutex<Serial> = Mutex::new(Serial {
+    fb: None, io_state: crate::framebuffer_io_state::State::new(),
+    io_owner: None, needs_clear: false,
+});
+static FRAMEBUFFER_IO_ALLOWED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+pub(crate) fn framebuffer_io_allowed() -> bool {
+    FRAMEBUFFER_IO_ALLOWED.load(core::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn framebuffer_hold(owner: &Arc<crate::process::Process>) -> Result<u64, dross_abi::Error> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut serial = SERIAL.try_lock().ok_or(dross_abi::Error::Busy)?;
+        if serial.fb.is_none() { return Err(dross_abi::Error::NotFound); }
+        let token = serial.io_state.hold(Arc::as_ptr(owner) as usize)?;
+        serial.io_owner = Some(Arc::downgrade(owner));
+        serial.needs_clear = true;
+        FRAMEBUFFER_IO_ALLOWED.store(false, core::sync::atomic::Ordering::Release);
+        // Complete prior possible WC stores before the caller may power down.
+        unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)); }
+        #[cfg(feature = "framebuffer-io-test")]
+        {
+            assert!(crate::cpu::Features::detect().hypervisor);
+            AUDIT_AT_HOLD.store(AUDIT_PIXEL_WRITES.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
+            serial.fb.as_mut().unwrap().poison_for_test();
+        }
+        Ok(token)
+    })
+}
+#[cfg(feature = "framebuffer-io-test")]
+static AUDIT_PIXEL_WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "framebuffer-io-test")]
+static AUDIT_AT_HOLD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "framebuffer-io-test")]
+pub(crate) fn audit_busy_hold(owner: &Arc<crate::process::Process>) {
+    static ONCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if ONCE.swap(true, core::sync::atomic::Ordering::Relaxed) { return; }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let serial = SERIAL.lock();
+        assert!(!serial.io_state.held());
+        assert_eq!(framebuffer_hold(owner), Err(dross_abi::Error::Busy));
+        assert!(framebuffer_io_allowed());
+        assert!(!serial.io_state.held());
+    });
+    crate::println!("fbio-test: busy SERIAL rejects Hold without partial gate change");
+}
+#[cfg(feature = "framebuffer-io-test")]
+pub(crate) fn audit_pixel_written() { AUDIT_PIXEL_WRITES.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
+#[cfg(feature = "framebuffer-io-test")]
+pub(crate) fn audit_framebuffer_exclusion() {
+    assert!(crate::cpu::Features::detect().hypervisor);
+    assert!(SERIAL.lock().io_state.held());
+    assert!(!framebuffer_io_allowed());
+    crate::println!("fbio-test: normal log while held");
+    emergency(format_args!("fbio-test: emergency log while held"));
+    resume_framebuffer();
+    drop(crate::fbcon::Claim::new());
+    // Deliberately exercise central pixel defense, bypassing outer clear checks.
+    if let Some(fb) = &mut SERIAL.lock().fb { fb.clear(); }
+    assert_eq!(AUDIT_PIXEL_WRITES.load(core::sync::atomic::Ordering::Relaxed), AUDIT_AT_HOLD.load(core::sync::atomic::Ordering::Relaxed));
+    crate::println!("fbio-test: poisoned aperture untouched by normal/emergency/clear/last-Claim; kmsg continues");
+}
+pub(crate) fn framebuffer_release_authorized(owner: &Arc<crate::process::Process>, token: u64)
+    -> Result<crate::framebuffer_io_state::Release, dross_abi::Error> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let serial = SERIAL.try_lock().ok_or(dross_abi::Error::Busy)?;
+        serial.io_state.authorize_release(Arc::as_ptr(owner) as usize, token)
+    })
+}
+/// Caller has validated the retained PCI binding and owns positive display
+/// restoration proof. No error/owner death/Drop invokes this completion.
+pub(crate) fn framebuffer_release(owner: &Arc<crate::process::Process>, token: u64) -> Result<(), dross_abi::Error> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut serial = SERIAL.try_lock().ok_or(dross_abi::Error::Busy)?;
+        if serial.io_state.authorize_release(Arc::as_ptr(owner) as usize, token)? == crate::framebuffer_io_state::Release::Replay {
+            return Ok(());
+        }
+        serial.io_state.release(Arc::as_ptr(owner) as usize, token)?;
+        FRAMEBUFFER_IO_ALLOWED.store(true, core::sync::atomic::Ordering::Release);
+        if !crate::fbcon::claimed() {
+            if let Some(fb) = &mut serial.fb { fb.clear(); }
+            serial.needs_clear = false;
+        }
+        Ok(())
+    })
+}
 
 pub fn init(fb: &bootinfo::Framebuffer) {
     SERIAL.lock().fb = crate::fbcon::Console::new(fb);
@@ -153,7 +247,11 @@ pub fn print(args: fmt::Arguments) {
 /// console resumes; fbcon serializes this with acquisition by another owner.
 pub fn resume_framebuffer() {
     x86_64::instructions::interrupts::without_interrupts(|| {
-        if let Some(fb) = &mut SERIAL.lock().fb { fb.clear(); }
+        let mut serial = SERIAL.lock();
+        if framebuffer_io_allowed() {
+            if let Some(fb) = &mut serial.fb { fb.clear(); }
+            serial.needs_clear = false;
+        } else { serial.needs_clear = true; }
     });
 }
 
@@ -166,12 +264,12 @@ pub fn emergency(args: fmt::Arguments) {
     match SERIAL.try_lock() {
         Some(mut s) => {
             // A program's pixels aren't in the console's copy of the text, so it wouldn't erase them.
-            if first && crate::fbcon::claimed() {
+            if first && crate::fbcon::claimed() && framebuffer_io_allowed() {
                 if let Some(fb) = &mut s.fb { fb.clear(); }
             }
             line(&mut s, args)
         }
-        None => line(&mut Serial { fb: None }, args),
+        None => line(&mut Serial { fb: None, io_state: crate::framebuffer_io_state::State::new(), io_owner: None, needs_clear: false }, args),
     }
 }
 
