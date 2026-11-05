@@ -2,6 +2,11 @@
 /* Native Van Gogh bring-up using Linux's unchanged GMC and hub blocks. */
 #include "amdgpu.h"
 #include "gpud_core.h"
+#include "vangogh_irq.h"
+#include <unistd.h>
+#include "ivsrcid/gfx/irqsrcs_gfx_10_1.h"
+#include "ivsrcid/vmc/irqsrcs_vmc_1_0.h"
+#include "ivsrcid/sdma0/irqsrcs_sdma0_5_0.h"
 #include "amdgpu_atombios.h"
 #include "amdgpu_atomfirmware.h"
 #include "gmc_v10_0.h"
@@ -13,6 +18,9 @@
 #include "nvd.h"
 #include "navi10_sdma_pkt_open.h"
 #include "vangogh_pm.h"
+#include "soc15_common.h"
+#include "gc/gc_10_1_0_offset.h"
+#include "gc/gc_10_1_0_sh_mask.h"
 
 extern const struct gpud_platform *lkpi_platform;
 extern int gpud_mem_create(struct amdgpu_device *, const struct gpud_device_info *);
@@ -22,28 +30,137 @@ extern int gpud_ib_pool_init(struct amdgpu_device *);
 extern void gpud_nv_init_doorbell_index(struct amdgpu_device *);
 extern void gpud_vangogh_gfx_status(struct amdgpu_device *);
 
+/* The protocol memory and thread stay alive across every retained transition.
+ * PARKED is CPU callback exclusion, not an IH/DMA drain acknowledgement. */
 struct irq_context {
-	struct amdgpu_device *adev;
-	const struct gpud_test_irq *event;
-	atomic_t stop;
-	atomic_t serviced;
-	u64 notifications;
-	int error;
+ struct amdgpu_device *adev;
+ const struct gpud_test_irq *event;
+ atomic_t stop, exited, serviced, error;
+ atomic64_t request, parked, permit, running;
+ u64 notifications; /* worker-owned; read only after final join */
 };
+
+static void irq_fault(struct irq_context *ctx, int error)
+{
+ if (error < 0) atomic_cmpxchg(&ctx->error, 0, error);
+}
+
+static void irq_context_init(struct irq_context *ctx, struct amdgpu_device *adev)
+{
+ ctx->adev = adev;
+ atomic_set(&ctx->stop, 0); atomic_set(&ctx->exited, 0);
+ atomic_set(&ctx->serviced, 0); atomic_set(&ctx->error, 0);
+ atomic64_set(&ctx->request, 0); atomic64_set(&ctx->parked, 0);
+ atomic64_set(&ctx->permit, 0); atomic64_set(&ctx->running, 0);
+ ctx->notifications = 0;
+}
+
+/* This loop touches only private protocol memory. In particular it never
+ * consumes the device notification or accesses adev/IH/ring backing. */
+static bool irq_parked_wait(struct irq_context *ctx, u64 epoch)
+{
+ u64 previous = (u64)atomic64_read(&ctx->running);
+ if (!epoch || previous == U64_MAX || epoch != previous + 1 ||
+     (u64)atomic64_read(&ctx->permit) != previous) {
+  irq_fault(ctx, -EPROTO);
+  return false;
+ }
+ /* Seq-cst shim atomics provide the release/acquire publication required by
+  * this protocol. All callbacks, logging and callback locks are behind us. */
+ atomic64_set(&ctx->parked, epoch);
+ while (!atomic_read(&ctx->stop)) {
+  u64 request = (u64)atomic64_read(&ctx->request);
+  u64 permit = (u64)atomic64_read(&ctx->permit);
+  if (request != epoch || (permit != previous && permit != epoch))
+   irq_fault(ctx, -EPROTO);
+  if (!atomic_read(&ctx->error) && permit == epoch) {
+   atomic64_set(&ctx->running, epoch);
+   return true;
+  }
+  lkpi_msleep(1);
+ }
+ return false;
+}
 
 static void *irq_worker(void *arg)
 {
-	struct irq_context *ctx = arg;
-	while (!atomic_read(&ctx->stop)) {
-		int r = ctx->event->wait(ctx->event->ctx, 50);
-		if (r < 0) { ctx->error = r; break; }
-		if (r > 0) {
-			ctx->notifications += r;
-			gpud_irq_process(ctx->adev);
-			atomic_inc(&ctx->serviced);
-		}
-	}
-	return NULL;
+ struct irq_context *ctx = arg;
+ while (!atomic_read(&ctx->stop)) {
+  u64 request = (u64)atomic64_read(&ctx->request);
+  if (request != (u64)atomic64_read(&ctx->running)) {
+   if (!irq_parked_wait(ctx, request)) break;
+   continue;
+  }
+  if (atomic_read(&ctx->error)) { lkpi_msleep(1); continue; }
+  int r = ctx->event->wait(ctx->event->ctx, 50);
+  if (r < 0) irq_fault(ctx, r);
+  if (atomic_read(&ctx->stop)) break;
+  /* A wake racing the request must not enter another GPU callback. */
+  if ((u64)atomic64_read(&ctx->request) != (u64)atomic64_read(&ctx->running) ||
+      atomic_read(&ctx->error)) continue;
+  if (r > 0) {
+   ctx->notifications += r;
+   gpud_irq_process(ctx->adev); /* imported loop is deliberately unchanged */
+   atomic_inc(&ctx->serviced);
+  }
+ }
+ atomic_set(&ctx->exited, 1);
+ return NULL;
+}
+
+/* Finite owner observations cannot cancel a blocked callback/MMIO or make a
+ * real-time scheduling guarantee. Failure leaves the worker/backing retained. */
+static int irq_park(struct irq_context *ctx)
+{
+ int r = atomic_read(&ctx->error);
+ u64 epoch = (u64)atomic64_read(&ctx->request);
+ if (r) return r;
+ if (atomic_read(&ctx->stop) || atomic_read(&ctx->exited) || epoch == U64_MAX ||
+     (u64)atomic64_read(&ctx->running) != epoch ||
+     (u64)atomic64_read(&ctx->permit) != epoch ||
+     (u64)atomic64_read(&ctx->parked) != epoch) {
+  irq_fault(ctx, -EPROTO); return atomic_read(&ctx->error);
+ }
+ ++epoch;
+ atomic64_set(&ctx->request, epoch);
+ u64 deadline = lkpi_ktime_ns() + 100 * NSEC_PER_MSEC;
+ while ((u64)atomic64_read(&ctx->parked) != epoch) {
+  if ((r = atomic_read(&ctx->error))) return r;
+  if (atomic_read(&ctx->exited)) return -EIO;
+  if (lkpi_ktime_ns() >= deadline) return -ETIMEDOUT;
+  udelay(10);
+ }
+ return atomic_read(&ctx->error);
+}
+
+static int irq_parked_status(struct irq_context *ctx)
+{
+ int r = atomic_read(&ctx->error);
+ u64 epoch = (u64)atomic64_read(&ctx->request);
+ if (r) return r;
+ if (!epoch || atomic_read(&ctx->stop) || atomic_read(&ctx->exited) ||
+     (u64)atomic64_read(&ctx->parked) != epoch ||
+     (u64)atomic64_read(&ctx->running) != epoch - 1 ||
+     (u64)atomic64_read(&ctx->permit) != epoch - 1) {
+  irq_fault(ctx, -EPROTO); return atomic_read(&ctx->error);
+ }
+ return 0;
+}
+
+static int irq_resume_worker(struct irq_context *ctx)
+{
+ int r = irq_parked_status(ctx);
+ u64 epoch = (u64)atomic64_read(&ctx->request);
+ if (r) return r;
+ atomic64_set(&ctx->permit, epoch);
+ u64 deadline = lkpi_ktime_ns() + 100 * NSEC_PER_MSEC;
+ while ((u64)atomic64_read(&ctx->running) != epoch) {
+  if ((r = atomic_read(&ctx->error))) return r;
+  if (atomic_read(&ctx->exited)) return -EIO;
+  if (lkpi_ktime_ns() >= deadline) return -ETIMEDOUT;
+  udelay(10);
+ }
+ return atomic_read(&ctx->error);
 }
 
 static u32 direct_read(struct amdgpu_device *adev, u32 reg, u32 flags, u32 hwip, u32 inst)
@@ -159,6 +276,59 @@ struct vangogh_lifetime {
 	struct irq_context irq;
 };
 
+/* This is a deliberately enumerated VG fault policy, not a claim that all
+ * possible interrupt/error states are recognized. Preserve normal callbacks. */
+static struct irq_context *vangogh_irq_context(struct amdgpu_device *adev)
+{
+ if (adev->asic_type != CHIP_VANGOGH || !adev->gpud) return NULL;
+ struct vangogh_lifetime *s = adev->gpud;
+ return s->irq.adev == adev && s->irq.event ? &s->irq : NULL;
+}
+
+bool gpud_vangogh_irq_before_dispatch(struct amdgpu_device *adev, const struct amdgpu_iv_entry *entry)
+{
+ struct irq_context *ctx = vangogh_irq_context(adev);
+ if (!ctx) return true;
+ if (entry->ih != &adev->irq.ih) { irq_fault(ctx, -EOPNOTSUPP); return false; }
+ if (entry->client_id == SOC15_IH_CLIENTID_IH && entry->src_id == 0 &&
+     (entry->ring_id == 1 || entry->ring_id == 2)) {
+  /* Exact VG owns only ring0; do not let the vendor self callback enqueue
+   * an unowned detached IH1/2 consumer, even on malformed/late input. */
+  irq_fault(ctx, -EOPNOTSUPP); return false;
+ }
+ bool fault = (entry->client_id == SOC15_IH_CLIENTID_VMC && entry->src_id == VMC_1_0__SRCID__VM_FAULT) ||
+  (entry->client_id == SOC15_IH_CLIENTID_UTCL2 && entry->src_id == UTCL2_1_0__SRCID__FAULT) ||
+  (entry->client_id == SOC15_IH_CLIENTID_DF && entry->src_id == 0) ||
+  (entry->client_id == SOC15_IH_CLIENTID_GRBM_CP &&
+   (entry->src_id == GFX_10_1__SRCID__CP_BAD_OPCODE_ERROR ||
+    entry->src_id == GFX_10_1__SRCID__CP_PRIV_REG_FAULT ||
+    entry->src_id == GFX_10_1__SRCID__CP_PRIV_INSTR_FAULT));
+ if (entry->client_id == SOC15_IH_CLIENTID_SDMA0) {
+  switch (entry->src_id) {
+  case SDMA0_5_0__SRCID__SDMA_ATOMIC_TIMEOUT:
+  case SDMA0_5_0__SRCID__SDMA_ECC:
+  case SDMA0_5_0__SRCID__SDMA_PAGE_FAULT:
+  case SDMA0_5_0__SRCID__SDMA_PAGE_NULL:
+  case SDMA0_5_0__SRCID__SDMA_XNACK:
+  case SDMA0_5_0__SRCID__SDMA_SEM_INCOMPLETE_TIMEOUT:
+  case SDMA0_5_0__SRCID__SDMA_SEM_WAIT_FAIL_TIMEOUT:
+  case SDMA0_5_0__SRCID__SDMA_SRAM_ECC:
+  case SDMA0_5_0__SRCID__SDMA_VM_HOLE:
+  case SDMA0_5_0__SRCID__SDMA_DOORBELL_INVALID:
+   fault = true; break;
+  default: break;
+  }
+ }
+ if (fault) irq_fault(ctx, -EIO);
+ return true;
+}
+
+void gpud_vangogh_irq_after_dispatch(struct amdgpu_device *adev, int result)
+{
+ struct irq_context *ctx = vangogh_irq_context(adev);
+ if (ctx && result < 0) irq_fault(ctx, result);
+}
+
 static int vangogh_finish(struct vangogh_lifetime *s, int r);
 
 static int vangogh_start(const struct gpud_platform *platform, const struct gpud_device_info *info,
@@ -184,6 +354,7 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 	adev = calloc(1, sizeof(*adev));
 	if (!adev) { free(s); return -ENOMEM; }
 	s->adev = adev;
+	adev->gpud = s;
 	for (size_t i = 0; i < count; i++) {
 		int ip = hwip(ips[i].hw_id);
 		if (ip < 0) continue;
@@ -357,7 +528,7 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 			r = amdgpu_irq_get(adev, ring->fence_drv.irq_src, ring->fence_drv.irq_type); if (r) goto finish;
 			s->ring_irq[i] = true;
 		}
-		s->irq.adev = adev; atomic_set(&s->irq.stop, 0); atomic_set(&s->irq.serviced, 0);
+		irq_context_init(&s->irq, adev);
 		if (pthread_create(&s->thread, NULL, irq_worker, &s->irq)) { r = -EIO; goto finish; }
 		s->worker = true;
 		s->sdma_hw = true;
@@ -391,6 +562,13 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 			adev->ip_blocks[i].status.valid = true;
 			adev->ip_blocks[i].status.sw = true;
 			adev->ip_blocks[i].status.hw = true;
+		}
+		/* A worker fault cannot become a successful initialization or release
+		 * the caller's boxed callbacks/MMIO while hardware ownership is live. */
+		if (atomic_read(&s->irq.error)) {
+			s->power_state = VANGOGH_FAILED;
+			dev_err(adev->dev, "IRQ initialization fault %d; backing retained until reset\n", atomic_read(&s->irq.error));
+			for (;;) pause();
 		}
 		adev->accel_working = true;
 		struct drm_amdgpu_info query = { .query = AMDGPU_INFO_DEV_INFO };
@@ -438,9 +616,13 @@ static int vangogh_finish(struct vangogh_lifetime *s, int r)
 	else if (s->psp_allocated) gpud_psp_release(adev);
 	if (s->worker) {
 		atomic_set(&s->irq.stop, 1);
-		pthread_join(s->thread, NULL);
-		if (!r && (s->irq.error || !s->irq.notifications)) r = -EIO;
-		dev_info(adev->dev, "IH: %llu MSI notifications, status %d\n", (unsigned long long)s->irq.notifications, s->irq.error);
+		if (pthread_join(s->thread, NULL)) {
+			s->power_state = VANGOGH_FAILED;
+			dev_err(adev->dev, "IRQ final join unverified; backing retained until reset\n");
+			for (;;) pause();
+		}
+		if (!r && (atomic_read(&s->irq.error) || !s->irq.notifications)) r = -EIO;
+		dev_info(adev->dev, "IH: %llu MSI notifications, status %d\n", (unsigned long long)s->irq.notifications, atomic_read(&s->irq.error));
 	}
 	if (s->sdma_irq) amdgpu_irq_put(adev, &adev->sdma.trap_irq, 0);
 	for (unsigned i = 0; i < adev->num_rings; i++)
@@ -498,11 +680,55 @@ void gpud_vangogh_close(struct amdgpu_device *adev)
 	vangogh_finish(adev->gpud, 0);
 }
 
+static u32 gfx_power_status(struct amdgpu_device *adev)
+{
+	/* vangogh_ppt.c: always-on SMUIO, bits2:1. A snapshot is not a wake or
+	 * exclusion guarantee: 0=off, 1=leaving, 2=notGFXOFF, 3=entering. */
+	return RREG32(adev->reg_offset[SMUIO_HWIP][0][0] + 0x00c5);
+}
+
+struct gfx_idle_observation { u32 first, last, reads; };
+
+static bool gfx_idle_observable(struct amdgpu_ip_block *block)
+{
+	struct amdgpu_device *adev = block->adev;
+	struct vangogh_lifetime *s = adev->gpud;
+	return adev->asic_type == CHIP_VANGOGH && s && s->gfx_block == block &&
+		amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 3, 1) &&
+		block->version == &gfx_v10_0_ip_block;
+}
+
+static bool gfx_idle_observed(struct amdgpu_ip_block *block,
+			      struct gfx_idle_observation *observation)
+{
+	struct amdgpu_device *adev = block->adev;
+	/* Exact gfx_v10_0_is_idle read/predicate for the guarded block above.
+	 * Record its one returned word; do not read again. The installed RLC
+	 * register table remains untouched (early_init replaces direct_access). */
+	u32 value = RREG32_SOC15(GC, 0, mmGRBM_STATUS);
+	if (!observation->reads) observation->first = value;
+	observation->last = value;
+	observation->reads++;
+	return !REG_GET_FIELD(value, GRBM_STATUS, GUI_ACTIVE);
+}
+
 static int block_idle(struct amdgpu_ip_block *block)
 {
+	struct amdgpu_device *adev = block->adev;
+	bool observe = gfx_idle_observable(block);
+	struct gfx_idle_observation observation = { 0 };
 	u64 deadline = lkpi_ktime_ns() + 100000000;
-	while (!block->version->funcs->is_idle(block)) {
-		if (lkpi_ktime_ns() >= deadline) return -ETIMEDOUT;
+	while (!(observe ? gfx_idle_observed(block, &observation) :
+		 block->version->funcs->is_idle(block))) {
+		if (lkpi_ktime_ns() >= deadline) {
+			if (observe) {
+				u32 status = gfx_power_status(adev);
+				dev_err(adev->dev, "GPU GFX idle refusal: observed_grbm_reads=%u first=%#x last=%#x smuio_gfx_misc=%#x gfxoff_state=%u\n",
+					observation.reads, observation.first, observation.last,
+					status, (status >> 1) & 3);
+			}
+			return -ETIMEDOUT;
+		}
 		udelay(10);
 	}
 	return 0;
@@ -526,7 +752,15 @@ int gpud_vangogh_suspend(struct amdgpu_device *adev)
 		if (r) return r;
 	}
 	s->power_state = VANGOGH_TRANSITION;
+	stage = "IRQ park";
+	if (!s->worker || !s->irq.event || !s->ih_block ||
+	    s->ih_block->version != &navi10_ih_ip_block || !adev->irq.ih.enabled ||
+	    amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(10, 3, 1) ||
+	    adev->irq.ih1.ring_size || adev->irq.ih2.ring_size) { r = -EINVAL; goto failed; }
+	r = irq_park(&s->irq); if (r) goto failed;
 	adev->in_suspend = true;
+	dev_info(adev->dev, "GPU IRQ parked: epoch %llu; CPU callbacks excluded, backing retained\n",
+		(unsigned long long)atomic64_read(&s->irq.parked));
 	/* PSP-loaded Linux IP order is SMU, GFX, SDMA; suspend walks it in
 	 * reverse. Keep RLC active until both queue engines have stopped. */
 	stage = "SDMA stop";
@@ -534,6 +768,9 @@ int gpud_vangogh_suspend(struct amdgpu_device *adev)
 	r = block_idle(s->dma_block); if (r) goto failed;
 	s->sdma_hw = false;
 	stage = "GFX stop";
+	u32 gfx_status = gfx_power_status(adev);
+	dev_info(adev->dev, "GPU pre-GFX stop: smuio_gfx_misc=%#x gfxoff_state=%u\n",
+		gfx_status, (gfx_status >> 1) & 3);
 	r = s->gfx_block->version->funcs->suspend(s->gfx_block); if (r) goto failed;
 	r = block_idle(s->gfx_block); if (r) goto failed;
 	s->gfx_hw = false;
@@ -567,9 +804,7 @@ int gpud_vangogh_suspend(struct amdgpu_device *adev)
 	stage = "IH stop";
 	r = s->ih_block->version->funcs->suspend(s->ih_block); if (r) goto failed;
 	s->ih_hw = false;
-	atomic_set(&s->irq.stop, 1);
-	pthread_join(s->thread, NULL); /* event wait is bounded to 50 ms */
-	s->worker = false;
+	/* The same worker remains parked; no join, cancellation or thread replacement. */
 	adev->nbio.funcs->enable_doorbell_selfring_aperture(adev, false);
 	adev->nbio.funcs->enable_doorbell_aperture(adev, false);
 	s->doorbell = false;
@@ -597,6 +832,10 @@ int gpud_vangogh_resume(struct amdgpu_device *adev)
 	int r;
 	if (adev->asic_type != CHIP_VANGOGH || !s || s->power_state != VANGOGH_SUSPENDED) return -EINVAL;
 	s->power_state = VANGOGH_TRANSITION;
+	stage = "IRQ parked state";
+	if (!s->worker || adev->irq.ih1.ring_size || adev->irq.ih2.ring_size) { r = -EINVAL; goto failed; }
+	r = irq_parked_status(&s->irq); if (r) goto failed;
+	stage = "GMC resume";
 	adev->nbio.funcs->set_reg_remap(adev);
 	adev->nbio.funcs->remap_hdp_registers(adev);
 	r = s->block.version->funcs->resume(&s->block); if (r) goto failed;
@@ -611,10 +850,7 @@ int gpud_vangogh_resume(struct amdgpu_device *adev)
 	stage = "IH resume";
 	r = s->ih_block->version->funcs->resume(s->ih_block); if (r) goto failed;
 	s->ih_hw = true;
-	s->irq.error = 0;
-	atomic_set(&s->irq.stop, 0);
-	if (pthread_create(&s->thread, NULL, irq_worker, &s->irq)) { r = -EIO; goto failed; }
-	s->worker = true;
+	/* Restore all hardware with the persistent worker still parked. */
 	stage = "PSP resume";
 	r = gpud_psp_resume(adev); if (r) goto failed;
 	s->psp = true;
@@ -643,6 +879,10 @@ int gpud_vangogh_resume(struct amdgpu_device *adev)
 	stage = "SDMA resume";
 	r = s->dma_block->version->funcs->resume(s->dma_block); if (r) goto failed;
 	s->sdma_hw = true;
+	stage = "IRQ resume permit";
+	r = irq_resume_worker(&s->irq); if (r) goto failed;
+	dev_info(adev->dev, "GPU IRQ running: epoch %llu; restored hardware, gate still held\n",
+		(unsigned long long)atomic64_read(&s->irq.running));
 	stage = "IB validation";
 	for (unsigned i = 0; i < adev->num_rings; i++)
 		if (!adev->rings[i]->sched.ready) { r = -EIO; goto failed; }
@@ -654,6 +894,7 @@ int gpud_vangogh_resume(struct amdgpu_device *adev)
 		if (lkpi_ktime_ns() >= deadline) { r = -ETIMEDOUT; goto failed; }
 		udelay(10);
 	}
+	r = atomic_read(&s->irq.error); if (r) goto failed;
 	adev->in_suspend = false;
 	s->power_state = VANGOGH_RUNNING;
 	dev_info(adev->dev, "GPU resume: all rings passed; BOs, VMs and fence sequences retained\n");

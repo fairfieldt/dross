@@ -495,6 +495,8 @@ int amdgpu_irq_put(struct amdgpu_device *adev, struct amdgpu_irq_src *src, unsig
 	return 0;
 }
 
+#include "vangogh_irq.h"
+
 void amdgpu_irq_dispatch(struct amdgpu_device *adev, struct amdgpu_ih_ring *ih)
 {
 	u32 ring_index = ih->rptr >> 2;
@@ -507,12 +509,15 @@ void amdgpu_irq_dispatch(struct amdgpu_device *adev, struct amdgpu_ih_ring *ih)
 	entry.timestamp = 0;
 	entry.timestamp_src = 0;
 	amdgpu_ih_decode_iv(adev, &entry);
+	if (!gpud_vangogh_irq_before_dispatch(adev, &entry))
+		return;
 
 	if (entry.client_id >= AMDGPU_IRQ_CLIENTID_MAX || entry.src_id >= AMDGPU_MAX_IRQ_SRC_ID) {
 		dev_dbg(adev->dev, "invalid IV client %u src %u\n", entry.client_id, entry.src_id);
 	} else if (adev->irq.client[entry.client_id].sources &&
 		   (src = adev->irq.client[entry.client_id].sources[entry.src_id])) {
 		r = src->funcs->process(adev, src, &entry);
+		gpud_vangogh_irq_after_dispatch(adev, r);
 		if (r < 0)
 			dev_err(adev->dev, "error processing interrupt (%d)\n", r);
 	} else {
