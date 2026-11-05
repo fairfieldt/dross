@@ -670,6 +670,7 @@ impl Platform {
         Ok(())
     }
 }
+#[cfg(not(feature="pm-no-sleep-write"))]
 unsafe extern "C" fn enter(arg: u64) -> u64 {
     let args = unsafe { &*(arg as *const Final) };
     if args.request.validate(time::now_ns()).is_err() {
@@ -690,9 +691,28 @@ unsafe extern "C" fn enter(arg: u64) -> u64 {
     }
     0
 }
+/// Private diagnostic selector. Its successful callback performs only the
+/// final cache flush; the normal SLP_EN stores are not compiled in this path.
+#[cfg(feature="pm-no-sleep-write")]
+#[inline(never)]
+unsafe extern "C" fn enter(arg:u64)->u64 {
+    let args=unsafe{&*(arg as *const Final)};
+    unsafe{no_write_at(args,time::now_ns())}
+}
+#[cfg(feature="pm-no-sleep-write")]
+#[inline(always)]
+unsafe fn no_write_at(args:&Final,now:u64)->u64 {
+    if args.request.validate(now).is_err() {return 0;}
+    unsafe{asm!("wbinvd",options(nostack));}
+    args.no_write_completed.store(true,Ordering::Release);
+    0
+}
 struct Final {
     request: Request,
+    #[cfg(not(feature="pm-no-sleep-write"))]
     control: [u16; 2],
+    #[cfg(feature="pm-no-sleep-write")]
+    no_write_completed:AtomicBool,
 }
 fn fail_stop(stage: &str, error: Error) -> ! {
     crate::log::emergency(format_args!(
@@ -710,6 +730,15 @@ pub fn audit_no_sleep(request: Request) -> Result<u64, Error> {
         0
     }
     system_suspend_with(request, no_sleep)
+}
+#[cfg(all(feature="pm-platform-test",feature="pm-no-sleep-write"))]
+pub fn audit_expired_no_write(request:Request)->Result<u64,Error> {
+    assert!(cpu::Features::detect().hypervisor);
+    unsafe extern "C" fn expired(arg:u64)->u64 {
+        let args=unsafe{&*(arg as *const Final)};
+        unsafe{no_write_at(args,args.request.earliest_fire_ns)}
+    }
+    system_suspend_with(request,expired)
 }
 fn system_suspend_with(
     request: Request,
@@ -734,6 +763,8 @@ fn system_suspend_with(
     if request.operation == abi::PREFLIGHT {
         return Ok(abi::KERNEL_READY);
     }
+    #[cfg(feature="pm-no-sleep-write")]
+    let fch_before=super::fch::diagnostic_snapshot();
     pm::park_aps(time::now_ns() + 2_000_000_000)?;
     if let Err(error) = p.preflight(&request).and_then(|()| p.save_hpet()) {
         if let Err(abort) = pm::abort_park() {
@@ -762,7 +793,10 @@ fn system_suspend_with(
     }
     let final_args = Final {
         request,
+        #[cfg(not(feature="pm-no-sleep-write"))]
         control: p.control,
+        #[cfg(feature="pm-no-sleep-write")]
+        no_write_completed:AtomicBool::new(false),
     };
     let resumed = match unsafe { pm::checkpoint_bsp(callback, &final_args as *const Final as u64) }
     {
@@ -819,6 +853,16 @@ fn system_suspend_with(
         fail_stop("AP running acknowledgement", error);
     }
     smp::ipi_check();
+    #[cfg(feature="pm-no-sleep-write")]
+    {
+        let completed=final_args.no_write_completed.load(Ordering::Acquire);
+        crate::println!("pm: no-final-SLP_EN diagnostic: flush_completed={completed}, resumed={resumed}; kernel owners/CPUs restored");
+        crate::println!("pm: read-only FCH before {fch_before:x?}; restored {:x?}",super::fch::diagnostic_snapshot());
+        // The receipt is checked only after the ordinary restoration proof.
+        // It grants no early authority; expiry cannot pass this diagnostic.
+        if !completed {return Err(Error::TimedOut);}
+        if resumed {return Err(Error::InvalidArgs);}
+    }
     crate::println!("pm: private return, resumed={resumed}, kernel ready, peripheral BME off");
     Ok(abi::KERNEL_READY | if resumed { abi::RESUMED } else { 0 })
 }
