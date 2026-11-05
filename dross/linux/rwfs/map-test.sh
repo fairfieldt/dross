@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 d=target/maptest
 sbin=/opt/homebrew/opt/e2fsprogs/sbin
+[ -d "$sbin" ] || sbin=/usr/sbin
 mkdir -p "$d"
 rm -f "$d/disk.img"
 "$sbin/mkfs.ext4" -q -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/disk.img" 64M

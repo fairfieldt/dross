@@ -10,7 +10,7 @@ To put it on a disk, from Linux, with the partition unmounted: `dd if=IMAGE of=P
 `resize2fs PARTITION`. That erases what is there."""
 import os, stat, subprocess, sys, tarfile, tempfile
 from pathlib import Path
-sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin'))
+sbin = Path(os.environ.get('E2FSPROGS', '/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin'))
 if not sbin.exists():
     sbin = Path('/usr/sbin')
 KERNEL_DIRS = ['dev', 'proc', 'sys', 'tmp', 'run']

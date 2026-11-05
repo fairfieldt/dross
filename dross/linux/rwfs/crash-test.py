@@ -12,7 +12,7 @@ dross = here.parent.parent
 sys.path.insert(0, str(here))
 import nbddisk
 ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
-sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
 BAD = ['Fix?', 'Clear?', 'Salvage?', 'count wrong', 'bitmap differences', 'has zero dtime', 'UNEXPECTED INCONSISTENCY', 'Connect to', 'Unattached', 'Relocate']
 MAGIC = 0x31574353
 ROT = [bytes((base + i) & 255 for i in range(4096)) for base in range(256)]
@@ -488,6 +488,8 @@ def firmware():
     for d in ['/opt/homebrew/share/qemu', '/usr/local/share/qemu', '/usr/share/qemu', '/usr/share/OVMF']:
         if os.path.isfile(f'{d}/edk2-x86_64-code.fd'):
             return f'{d}/edk2-x86_64-code.fd', f'{d}/edk2-i386-vars.fd'
+        if os.path.isfile(f'{d}/OVMF_CODE_4M.fd'):
+            return f'{d}/OVMF_CODE_4M.fd', f'{d}/OVMF_VARS_4M.fd'
     raise SystemExit('no OVMF firmware found')
 
 

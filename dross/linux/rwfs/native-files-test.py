@@ -6,7 +6,7 @@ from pathlib import Path
 
 dross = Path(__file__).resolve().parents[2]
 out = dross / 'target/native-files'
-sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
 CONF = '''channel disk
 channel files
 native usbd @disk=block

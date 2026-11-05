@@ -32,7 +32,7 @@ shutil.copy2(out/'BOOTX64.EFI',esp/'EFI/BOOT/BOOTX64.EFI')
 firmware=None
 for directory in ['/opt/homebrew/share/qemu','/usr/share/qemu','/usr/share/OVMF']:
     directory=Path(directory)
-    for code,variables in [('edk2-x86_64-code.fd','edk2-i386-vars.fd'),('OVMF_CODE.fd','OVMF_VARS.fd')]:
+    for code,variables in [('edk2-x86_64-code.fd','edk2-i386-vars.fd'),('OVMF_CODE.fd','OVMF_VARS.fd'),('OVMF_CODE_4M.fd','OVMF_VARS_4M.fd')]:
         if (directory/code).exists():firmware=directory/code;shutil.copy2(directory/variables,out/'vars.fd');break
     if firmware:break
 if not firmware:raise SystemExit('OVMF not found')

@@ -1,10 +1,12 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+sbin=/opt/homebrew/opt/e2fsprogs/sbin
+[ -d "$sbin" ] || sbin=/usr/sbin
 d=../../target/fsd-adapter
 mkdir -p "$d"
-mkfs=${MKFS_EXT4:-/opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4}
-fsck=${E2FSCK:-/opt/homebrew/opt/e2fsprogs/sbin/e2fsck}
+mkfs=${MKFS_EXT4:-$sbin/mkfs.ext4}
+fsck=${E2FSCK:-$sbin/e2fsck}
 sources=$(find vendor/lwext4/src -name '*.c' ! -name ext4_mkfs.c ! -name ext4_mbr.c ! -name ext4.c)
 cc -O2 -std=gnu11 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_HAVE_OWN_ERRNO=1 -DCONFIG_DEBUG_PRINTF=0 -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_BLOCK_DEV_CACHE_SIZE=8192 -DCONFIG_MAX_TRUNCATE_SIZE=1048576 -Ivendor/lwext4/include $sources c/adapter.c tests/adapter-test.c -o "$d/adapter-test"
 "$mkfs" -q -F -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/base.img" 64M
@@ -72,7 +74,7 @@ with open(sys.argv[1], 'r+b') as f:
 PYCODE
 "$d/adapter-test" "$d/unsupported.img" reject
 cp "$d/base.img" "$d/large.img"
-debugfs=${DEBUGFS:-/opt/homebrew/opt/e2fsprogs/sbin/debugfs}
+debugfs=${DEBUGFS:-$sbin/debugfs}
 "$debugfs" -w -R 'write /dev/null /large' "$d/large.img" >/dev/null 2>&1
 "$debugfs" -w -R 'set_inode_field /large size 5368709243' "$d/large.img" >/dev/null 2>&1
 "$d/adapter-test" "$d/large.img" large
@@ -92,7 +94,7 @@ PYSEED
 "$mkfs" -q -F -b 4096 -O orphan_file,metadata_csum_seed -d "$d/seed-source" "$d/seed.img" 64M
 "$debugfs" -w -f "$d/seed-debugfs.cmd" "$d/seed.img" >/dev/null 2>&1
 "$fsck" -fyD "$d/seed.img"
-tune2fs=${TUNE2FS:-/opt/homebrew/opt/e2fsprogs/sbin/tune2fs}
+tune2fs=${TUNE2FS:-$sbin/tune2fs}
 "$tune2fs" -U random "$d/seed.img"
 cc -O2 -std=gnu11 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_HAVE_OWN_ERRNO=1 -DCONFIG_DEBUG_PRINTF=1 -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_BLOCK_DEV_CACHE_SIZE=8192 -DCONFIG_MAX_TRUNCATE_SIZE=1048576 -Ivendor/lwext4/include $sources c/adapter.c tests/adapter-test.c -o "$d/adapter-seed-test"
 python3 - "$d" <<'PYCHECK'

@@ -16,7 +16,7 @@ else:
 subprocess.run([sys.executable,'stage.py'],check=True)
 firmware=None
 for root in ['/opt/homebrew/share/qemu','/usr/local/share/qemu','/usr/share/qemu','/usr/share/OVMF']:
- for code,variables in [('edk2-x86_64-code.fd','edk2-i386-vars.fd'),('OVMF_CODE.fd','OVMF_VARS.fd')]:
+ for code,variables in [('edk2-x86_64-code.fd','edk2-i386-vars.fd'),('OVMF_CODE.fd','OVMF_VARS.fd'),('OVMF_CODE_4M.fd','OVMF_VARS_4M.fd')]:
   if (Path(root)/code).is_file() and (Path(root)/variables).is_file():firmware=(Path(root)/code,Path(root)/variables);break
  if firmware:break
 if not firmware:raise SystemExit('No OVMF firmware found')

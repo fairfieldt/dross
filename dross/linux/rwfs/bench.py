@@ -22,7 +22,7 @@ ap.add_argument('--per-count', type=float, default=1)
 args = ap.parse_args()
 out = Path(args.out)
 out.mkdir(parents=True, exist_ok=True)
-sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
 target = dross / 'target'
 subprocess.run(['zig', 'cc', '-target', 'x86_64-linux-musl', '-static', '-O2', str(here / 'fsbench.c'), '-o', str(target / 'linux/fsbench')], check=True)
 image = out / 'disk.img'

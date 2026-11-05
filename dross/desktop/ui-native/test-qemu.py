@@ -64,7 +64,7 @@ def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
 
 def firmware():
     for directory in ['/opt/homebrew/share/qemu', '/usr/local/share/qemu', '/usr/share/qemu', '/usr/share/OVMF']:
-        for code, variables in [('edk2-x86_64-code.fd', 'edk2-i386-vars.fd'), ('OVMF_CODE.fd', 'OVMF_VARS.fd')]:
+        for code, variables in [('edk2-x86_64-code.fd', 'edk2-i386-vars.fd'), ('OVMF_CODE.fd', 'OVMF_VARS.fd'),('OVMF_CODE_4M.fd','OVMF_VARS_4M.fd')]:
             if (Path(directory) / code).exists():
                 return Path(directory) / code, Path(directory) / variables
     raise SystemExit('OVMF not found')
@@ -692,7 +692,7 @@ def services():
         connection.sendall(b'quit\n')
     machine.qemu.wait(timeout=30)
     server.shutdown()
-    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
     debugfs = str(sbin / 'debugfs') if sbin.exists() else 'debugfs'
     # Quit doesn't unmount: the commit timer has had its 5 s since the write, and the journal has it.
     e2fsck = str(sbin / 'e2fsck') if sbin.exists() else 'e2fsck'
@@ -722,7 +722,7 @@ def python():
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
         pass
     disk = destination / 'disk.img'
-    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
     debugfs = str(sbin / 'debugfs') if sbin.exists() else 'debugfs'
     with tempfile.TemporaryDirectory() as tree:
         tree = Path(tree)

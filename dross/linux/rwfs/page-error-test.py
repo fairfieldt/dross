@@ -16,7 +16,7 @@ ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 target = dross / 'target'
-sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin')
+sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
 fw = ct.firmware()
 failures = []
 GUEST = r"""

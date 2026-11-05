@@ -35,7 +35,7 @@ def image(init_conf, destination, extra=()):
 
 def firmware():
     for directory in ['/opt/homebrew/share/qemu', '/usr/local/share/qemu', '/usr/share/qemu', '/usr/share/OVMF']:
-        for code, variables in [('edk2-x86_64-code.fd', 'edk2-i386-vars.fd'), ('OVMF_CODE.fd', 'OVMF_VARS.fd')]:
+        for code, variables in [('edk2-x86_64-code.fd', 'edk2-i386-vars.fd'), ('OVMF_CODE.fd', 'OVMF_VARS.fd'),('OVMF_CODE_4M.fd','OVMF_VARS_4M.fd')]:
             if (Path(directory) / code).exists():
                 return Path(directory) / code, Path(directory) / variables
     raise SystemExit('OVMF not found')
