@@ -7,8 +7,8 @@ use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w};
 use std::{ffi::CStr, path::Path};
 
-/// The window server's budget. Every window is uploaded with each frame, so this sets the storage.
-pub const TOTAL_PIXELS: usize = 8 * 1024 * 1024;
+/// Every window is uploaded with each frame, so the window server's budget sets the storage.
+pub use oscar_desktop::server::TOTAL_PIXELS;
 /// Window pixels, then the title bars' glyphs.
 const MAX_WORDS: usize = TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 8192;

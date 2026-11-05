@@ -11,7 +11,8 @@ pub type Client = u32;
 pub const TITLE_H: u32 = 24;
 pub const BORDER: u32 = 3;
 pub const MAX_WINDOWS: usize = 16;
-pub const TOTAL_PIXELS: usize = 512 * 1024;
+/// All windows' pixels together, the same for every renderer, so that a program runs the same on each.
+pub const TOTAL_PIXELS: usize = 8 * 1024 * 1024;
 /// How far outside the frame a press still takes a window's edge.
 const GRAB: i32 = 4;
 /// How far along an edge from a corner a press takes the corner.

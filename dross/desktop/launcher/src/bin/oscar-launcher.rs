@@ -2,8 +2,8 @@
 //! the hot key is pressed; it opens its window, and starts what's chosen on a new connection it hands the
 //! window server. Bootstrap: `windowd`, the private channel; `module/NAME`, images of the programs that
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `server` for the
-//! chat, `webb3` for the webb3 client, `start`, a command to start at once, `small`, for windows that fit
-//! the CPU window server's smaller budget, and `locale`. `services`, a view of the service broker: every start of a
+//! chat, `webb3` for the webb3 client, `start`, a command to start at once, and `locale`.
+//! `services`, a view of the service broker: every start of a
 //! program connects it afresh to the services its entry names, so any number can run.
 #![no_std]
 #![no_main]
@@ -154,11 +154,7 @@ impl Desktop<'_> {
             let _ = sys::close(theirs);
             return Err(error);
         }
-        let (width, height) = if self.b.value("small").is_some() {
-            (entry.size.0 * 3 / 4, entry.size.1 * 3 / 4)
-        } else {
-            entry.size
-        };
+        let (width, height) = entry.size;
         let mut boot = Builder::default()
             .handle("window", ours)
             .value("width", &format!("{width}"))

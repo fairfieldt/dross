@@ -55,9 +55,8 @@ which exceeds its event queue. Seat and each client get bounded batches per loop
 | Terminal | 256×128 cells maximum, 256 history lines, 128-byte CSI buffer |
 | Shell | 4096 input bytes, 64 history entries, output capped at 32 KiB per command |
 
-The server's largest framebuffer is 8 MiB; window storage is at most 4 MiB. This
-fits the existing 16 MiB dross runtime heap with room for metadata and bounded
-packet scratch space. The default 1024×768 display and 760×500 client use less.
+Window storage is at most 8 Mi pixels, 32 MiB, on either renderer. It comes from
+the dross runtime heap, which gives large allocations memory objects of their own.
 This is capacity accounting, not a throughput measurement. No D700 performance,
 frame-rate target or hardware upper bound is claimed. CPU software composition is
 the baseline until the display/driver path exists and an end-to-end measurement

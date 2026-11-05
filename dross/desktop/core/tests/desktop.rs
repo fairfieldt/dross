@@ -224,6 +224,7 @@ fn upload_is_atomic_at_present_and_bounds_are_checked() {
 #[test]
 fn quota_disconnect_and_stale_ids() {
     let mut s = Server::new(1024, 768).unwrap();
+    s.set_total_pixels(512 * 1024);
     let id = create(&mut s, 1, 760, 500);
     let out = s.request(
         2,
