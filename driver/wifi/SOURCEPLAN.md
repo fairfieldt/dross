@@ -1,12 +1,11 @@
-# Next source boundaries after boot109
+# Next source boundaries after boots109/111
 
-This is a plan, not implemented coordinator/default acceptance. Keep the
-accepted109 driver, netd, witness and private image frozen. No kernel,
-coordinator or canonical builder change is part of this checkpoint.
-
-Boot109 accepts the retained owner's S0 disconnect/stop/reinitialize/rejoin
-cycle and exact data on fresh TCP connections before/after. It does not cover
-system S3 or the current ordinary no-power cleanup branch.
+Boot109 accepts the retained owner's S0 stop/reinitialize/rejoin and fresh
+TCP data before/after. Boot111 separately accepts the ordinary no-power
+branch's data, sole-factory EOF, MAC-off, driver exit0 and PCI release.
+Keep driver653c and the accepted fixtures/images frozen. Optional coordinator
+integration, canonical Wi-Fi ONET/desktop wiring and actual S3 remain separate.
+No coordinator, kernel or canonical builder change is in this checkpoint.
 
 ## Optional coordinator participant
 
@@ -55,24 +54,20 @@ acceptance should use `acpi-abort` without ENTER, require the full graph and
 fresh exact Wi-Fi data, then test kernel preflight. Actual S3 remains dependent
 on the separately validated platform entry/wake path and a new serialized test.
 
-## Separate current no-power data/EOF image
+## Accepted current no-power data/EOF image
 
-Use the accepted109 driver ELF unchanged, with no `power` handle. Keep wired
-`.206` as the only ONET/dropbear service and Wi-Fi `.94` as LISTEN-only netd,
-with the same firmware/US48 credentials and private packaging. Omit GPU/window
-workloads initially. No new runtime mode, CLI switch or driver policy is needed.
+Boot111 used the exact109 driver without a power handle, with wired.206 as
+the only ONET/dropbear service and Wi-Fi.94 as LISTEN-only netd. The new
+purpose-specific wifi-datacheck fixture consumes exact netdready before
+Describe, runs both exact8MiB-per-direction phases and the closed37004 barrier,
+then waits for final TCPstateClose before dropping the sole factory. It makes
+no WIP1 calls and reuses the fixed2c28 host client/Terminal service.
 
-Add a purpose-specific `wifi-datacheck` native fixture under `driver/wifi`.
-Keep the accepted PM fixture unchanged. The new fixture uses the same phase0,
-closed37004 barrier and phase1 header/pattern/EOF protocol but makes no WIP1
-calls. Reuse the fixed2c28 host client and existing Terminal service. A pure
-data fixture must never fabricate a PM acknowledgement.
-
-For an explicit ordinary-driver exit check, prelaunch the Wi-Fi netd and data
-witness, then run the driver with `native-check ... 0`. Give netd's `ready`
-peer to the witness so it waits boundedly for exact `ready` before describing
-the native factory; init must not wait on that peer before starting the driver.
-This permits the services to progress while init waits for the driver exit:
+Init prelaunches netd and the witness before native-checking the unchanged
+driver. The witness consumes netdready itself, avoiding an init wait for a
+driver that has not started. Driver exit0 and a distinct data ACK are both
+required, so a failed payload test cannot pass merely because EOF cleaned up.
+The accepted Wi-Fi group is:
 
 ```text
 check-timeout 390000
@@ -86,27 +81,21 @@ native-check deck-wifi 0 @wifi-ethernet=ethernet @module/rtw8822c_fw.bin=file/rt
 require wifi-proof-ready 2000 776966692d64617461636865636b2072656164790a
 ```
 
-Set `check-timeout 390000` before this group to cover both120s phases, the30s
-barrier, bounded startup and ordinary cleanup. The distinct new data-success
-acknowledgement is `wifi-datacheck ready\n` with the hex above. After both exact
-phases, the new witness closes every socket/listener and its sole factory,
-sends its distinct data-success acknowledgement and exits. Netd then closes
-OETH; require driver exit0, RSN/key cleanup, MAC power-off and PCI release.
-Both the data acknowledgement and driver exit are required: EOF alone must
-not turn a failed payload test into success. Ordinary transferred endpoints
-leave no init duplicate holding the factory/OETH peer alive.
+The data ACK is wifi-datacheck ready\n. All peers transfer ordinarily; no init
+duplicate holds the factory/OETH endpoint. The390s check bound covers both120s
+phases, the30s barrier, startup and ordinary cleanup. Private packaging redacts
+credential/EFI metadata and retains isolated Cargo outputs. Three controller
+failure/readiness/drop tests and seven init endpoint/deadlock/ACK checks pass.
+Physical evidence: results/deck-20261104/boot111/acceptance.json.
 
-Validate init endpoint counts, one ONET registration, no private power cap,
-unchanged frozen driver bytes and credential/EFI manifest redaction. Keep the
-new image/Cargo outputs private and do not stage it without root's serialized
-hardware review. After this isolated proof, separately rebuild/test the
-canonical optional Wi-Fi image with its single Wi-Fi ONET port and desktop
-workload; the earlier wired-debug topology does not establish that wiring.
+This proves the ordinary driver branch in the wired-debug/native-Wi-Fi
+configuration. A separate canonical image must exercise its single Wi-Fi
+ONET port plus desktop workload; that wiring is not established here.
 
 ## Evidence still required
 
-- Current no-power cold data, sole-peer EOF, driver exit and PCI release.
 - Optional coordinator full-graph abort/recovery with Wi-Fi and fresh data.
+- Canonical single-Wi-Fi-ONET desktop wiring on the accepted ordinary branch.
 - System S3 entry/wake plus Wi-Fi rejoin/data after the platform path is proven.
 - AP-initiated rekey and other existing unsupported radio/channel features
   retain their previous acceptance limits.

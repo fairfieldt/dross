@@ -27,7 +27,10 @@ another8MiB exact echo in each direction. The original DMA/OETH backing stayed
 owned. The final power-channel EOF detached cleanly while the factory stayed
 alive. This is an S0 stop/rejoin test; it does not prove system S3, WoWLAN,
 retained association or TCP continuity. See [POWER.md](POWER.md) and
-`results/deck-20261104/boot109/acceptance.json`.
+`results/deck-20261104/boot109/acceptance.json`. Boot111 separately accepts
+the same driver without the private power endpoint: both exact data phases,
+final TCP close, sole-factory EOF, MAC shutdown, driver exit0 and PCI release.
+Canonical Wi-Fi ONET/desktop wiring and system S3 remain separate targets.
 
 The Deck captured on 2026-11-04 has Wi-Fi at `03:00.0`, BAR2 `80400000` / 64 KiB.
 Do not hard-code this address: the binary finds the PCI vendor/device ID.
@@ -140,9 +143,9 @@ Keep configuration and boot images containing this module private and ignored.
 
 ## Desktop image
 
-The current no-power canonical Wi-Fi image needs separate acceptance; the
-shared `Port` and fresh-ring refactors are not covered by the historical
-native72 binary. Add `--wifi-credentials /path/to/private/wifi.credentials` to the canonical
+Boot111 accepts the current no-power driver using native-only Wi-Fi and wired
+debug ONET. The canonical single-Wi-Fi-ONET desktop image still needs separate
+acceptance. Add `--wifi-credentials /path/to/private/wifi.credentials` to the canonical
 `dross/deck/build-desktop.py` command. Put `rtw8822c_fw.bin` in its existing
 `--firmware` directory. The prepacked DWFI file must be private and must select
 US/channel48; the builder rejects other configurations. Use `--address` and
@@ -201,7 +204,10 @@ It disconnects and powers the radio off while keeping the original PCI/DMA/OETH
 capabilities, then reinitializes and completes a fresh WPA2 association on
 Resume. The private credential owner is retained only for that explicit rejoin
 path. Boot109 accepts this private S0 lifecycle and new data afterward.
-Canonical images do not receive the private power endpoint; their current
-no-power branch still needs its own fresh data/EOF regression. Coordinator
-integration and actual system S3 remain separate work; [SOURCEPLAN.md](SOURCEPLAN.md)
+Canonical images do not receive the private power endpoint. Boot111 accepts
+the current ordinary branch's data/EOF cleanup with `wifi-datacheck`; final
+TCP close is acknowledged before the sole factory is dropped, and init requires
+both driver exit0 and the distinct data acknowledgement. Coordinator
+integration, canonical desktop wiring and actual system S3 remain separate work;
+[SOURCEPLAN.md](SOURCEPLAN.md)
 records those next boundaries.

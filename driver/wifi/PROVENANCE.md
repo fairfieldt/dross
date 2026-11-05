@@ -262,3 +262,23 @@ healthy Running control EOF and retained DMA/OETH/factory ownership.
 limits and host/native evidence. This is S0 stop/rejoin acceptance, not S3,
 WoWLAN, retained association, TCP continuity or current canonical no-power
 acceptance. No private credential or enclosing-image hash is published.
+
+Boot111 separately accepts the ordinary no-power branch with that unchanged
+driver. Fixture `wifi-datacheck` SHA256
+`982a7627c99749f5b7ff0822dd1a84353cd0eefa75de5d90fda4d932efe361ed`
+reuses the accepted data header/pattern/EOF and closed-barrier protocol while
+making no WIP1 calls. Its final INFO/OBSERVE wait relies on netd
+`Connection::refresh` mapping engine `readiness.hangup` to PEER_CLOSED;
+the engine requires `TcpSocketState::Close`. This is the proof needed before
+dropping the final native factory and allowing netd to close OETH. No driver,
+netd, radio, crypto or host-client policy changed.
+
+Guest source archive SHA256 is
+`82b30421c7a9f667f25977a48e4004ad12076a4a1ddef8d2aea3d45c5fe41a5a`.
+The new controller's readiness/ownership/failure tests pass, as do seven init
+endpoint/deadlock/ACK checks and its native ABI59 build. Physical111 required
+both exact8MiB-per-direction phases, host SHA/EOF, acknowledged final TCP
+closure, sole-factory EOF, MAC-off, driver exit0, PCI release and the distinct
+data acknowledgement. `results/deck-20261104/boot111/acceptance.json` archives
+the complete boundary. Canonical single-Wi-Fi-ONET desktop wiring and actual
+system S3 remain unaccepted.

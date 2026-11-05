@@ -3,10 +3,10 @@
 Optional bootstrap handle `power` enables a retained owner only in persistent
 `station` mode with an `ethernet` capability. The canonical builder does not wire
 this private endpoint automatically. Boot109 accepts the private S0
-disconnect/reinitialize/rejoin path and exact data before/after. Actual S3 and
-the current no-power canonical branch require separate acceptance: both
-branches use the new `Port` and shared fresh-ring setup, so native72's older
-data proof does not automatically cover the current default.
+disconnect/reinitialize/rejoin path and exact data before/after. Boot111
+separately accepts the current no-power branch's data/EOF cleanup on that same
+driver. Actual S3, optional coordinator integration and canonical desktop
+wiring remain separate acceptance targets.
 
 This follows Linux's non-WoW lifecycle: disconnect and stop the device, then
 reinitialize and establish a new authenticated association. No association,
@@ -239,5 +239,31 @@ Evidence: `results/deck-20261104/boot109/acceptance.json`,
 `native-latest-log.txt` and the archived host job files. This accepts private
 S0 quiescence/reinitialization/rejoin and fresh data on the retained owner.
 No system suspend syscall ran. It proves neither actual S3 nor WoWLAN, retained
-association, same-TCP continuity or the current no-power cleanup branch.
-See [SOURCEPLAN.md](SOURCEPLAN.md) for the separate coordinator/default tests.
+association, same-TCP continuity or the ordinary cleanup branch; the latter
+was separately tested in boot111 below.
+See [SOURCEPLAN.md](SOURCEPLAN.md) for coordinator and canonical wiring tests.
+
+## Boot111 ordinary data and EOF acceptance
+
+Boot111 reused the exact109 driver (`653c0761…`), firmware, netd and host
+client, with no private power handle or WIP1 call. New native fixture
+`wifi-datacheck` (`982a7627…`) waited for exact netd readiness before describing
+its sole LISTEN factory. It performed both8MiB-per-direction echo phases and
+the closed-connection barrier without a PM transition. Before dropping the
+factory, the final stream waited on INFO/OBSERVE for TCP state Close with no
+error, so OETH EOF could not discard the queued FIN. It uses the existing120s
+phase deadline rather than a delay or a changed host protocol.
+
+Final TCP close was acknowledged at101.145836s, data PASS at101.147183s,
+MAC-off at101.172979s, driver exit0 at101.174238s, exact data acknowledgement
+at101.174414s and PCI03:00.0 release at101.174785s. Init ran the ordinary
+driver with `native-check` and required the independent data ACK; neither a
+data log nor EOF alone could satisfy both conditions.
+
+Host job `63305fc549ff4bd99a4c7a32270731dc` exited0 with both SHA/EOF checks
+passed (32MiB checked payload). Wired `.206` stayed the sole ONET/debug path;
+Wi-Fi `.94` remained native LISTEN-only. Three controller/readiness/drop/failure
+tests, seven init endpoint/deadlock/ACK checks and the native ABI59 fixture
+build passed. Evidence is `results/deck-20261104/boot111/acceptance.json` and
+its native/host archives. This accepts the current ordinary driver branch;
+it does not establish canonical Wi-Fi ONET/desktop wiring or system S3.
