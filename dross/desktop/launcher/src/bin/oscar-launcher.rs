@@ -4,7 +4,8 @@
 //! can be started; `file/NAME`, fonts passed on to them; values `iwad` for Doom, `server` for the
 //! chat, `webb3` for the webb3 client, `start`, a command to start at once, and `locale`.
 //! `services`, a view of the service broker: every start of a
-//! program connects it afresh to the services its entry names, so any number can run.
+//! program connects it afresh to the services its entry names, so any number can run. Its `programs` service holds newer
+//! versions of the images, as `bin/VERSION/NAME` for this window protocol, read at each start. See `tools/ship.py`.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -20,8 +21,10 @@ use dross_rt::{
         schema::{PROTOCOL_FILES, PROTOCOL_NETWORK},
     },
     owned::OwnedHandle,
+    protocol::filesystem::{Directory, FileError, open_flags},
     sys,
 };
+use oscar_desktop::protocol::VERSION;
 use oscar_desktop_native::windowd::{
     LAUNCHER_CONNECT, LAUNCHER_CONNECT_CENTERED, LAUNCHER_HOT_KEY,
 };
@@ -46,6 +49,8 @@ struct Entry {
 }
 const NETWORK: &[(&str, &str, u32)] = &[("network", "net/connect", PROTOCOL_NETWORK)];
 const FILES: &[(&str, &str, u32)] = &[("files", "files", PROTOCOL_FILES)];
+/// The largest program it reads from the disk.
+const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Environment {
     Linux,
@@ -147,6 +152,34 @@ impl Desktop<'_> {
         Ok(boot)
     }
 
+    /// The shipped version of a program, as memory, if there is one. Anything wrong with it leaves the built-in one.
+    fn shipped(&mut self, program: &str) -> Option<Handle> {
+        let until = || Deadline::from_now(Duration::from_secs(35));
+        let connection = self.services.as_mut()?.connect("programs", PROTOCOL_FILES, ENDPOINT_RIGHTS, until()).ok()?;
+        let mut programs = Directory::new(connection.endpoint).ok()?;
+        let path = format!("bin/{VERSION}/{program}");
+        let bytes = programs
+            .open(&path, open_flags::READ, until())
+            .and_then(|mut file| file.read_to_end(MAX_PROGRAM, until()))
+            .inspect_err(|error| {
+                if !matches!(error, FileError::NotFound) {
+                    println!("launcher: {path}: {error:?}");
+                }
+            })
+            .ok()?;
+        let size = (bytes.len() as u64).next_multiple_of(4096);
+        let memory = sys::mem_create(size, 0).ok()?;
+        let at = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE).ok();
+        let Some(at) = at else {
+            let _ = sys::close(memory);
+            return None;
+        };
+        // SAFETY: the mapping just made holds at least this many bytes, and nothing else has it yet.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        let _ = sys::vm_unmap(at, size);
+        Some(memory)
+    }
+
     fn start(&mut self, entry: &Entry) -> Result<(), Error> {
         let (ours, theirs) = sys::channel_create()?;
         if let Err(error) = sys::channel_write(self.windowd, LAUNCHER_CONNECT, &[theirs]) {
@@ -190,8 +223,20 @@ impl Desktop<'_> {
         for at in used.into_iter().rev() {
             self.grants.remove(at);
         }
-        let image = self.b.handle(entry.module).ok_or(Error::InvalidArgs)?;
         let program = entry.module.trim_start_matches("module/");
+        let shipped = self.shipped(program);
+        let image = shipped.or(self.b.handle(entry.module)).ok_or(Error::InvalidArgs)?;
+        let started = self.run(entry, boot, image, program);
+        if let Some(memory) = shipped {
+            let _ = sys::close(memory);
+        }
+        if started.is_ok() {
+            println!("launcher: started {program}{}", if shipped.is_some() { " from disk" } else { "" });
+        }
+        started
+    }
+
+    fn run(&mut self, entry: &Entry, boot: Builder, image: Handle, program: &str) -> Result<(), Error> {
         // The window goes to the terminal, and the program gets the other end of the terminal's stream.
         if entry.command == "python" {
             let terminal = self.b.handle(TERMINAL).ok_or(Error::InvalidArgs)?;
@@ -200,14 +245,12 @@ impl Desktop<'_> {
             self.running.push(sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX)?);
             let python = self.connect(entry, Builder::default().handle("console", console))?.send()?;
             self.running.push(sys::spawn(image, program, Some(python), u64::MAX)?);
-            println!("launcher: started {program}");
             return Ok(());
         }
         let boot = self.connect(entry, boot)?.send()?;
         if entry.environment == Environment::Native {
             let process = sys::spawn(image, program, Some(boot), u64::MAX)?;
             self.running.push(process);
-            println!("launcher: started {program}");
             return Ok(());
         }
         let iwad = self.b.value("iwad").unwrap_or("/freedoom1.wad");
@@ -220,7 +263,6 @@ impl Desktop<'_> {
         };
         let process = sys::spawn_linux(image, argv, &["HOME=/root"], Some(boot))?;
         self.running.push(process);
-        println!("launcher: started {program}");
         Ok(())
     }
 

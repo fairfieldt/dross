@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import io, json, os, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
+import io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -530,7 +530,8 @@ def typed_keys(text):
 
 def services():
     """A desktop on the service broker. Two Pythons share a file, and the first ends with Ctrl-D, leaving the desktop;
-    Notepad opens; two chat windows each reach the server. Before this, a program's second start had no connection."""
+    Notepad opens, from its shipped copy on the disk; two chat windows each reach the server. Before this, a program's
+    second start had no connection."""
     sys.path.insert(0, str(here))
     import fake_trashcan
     destination = desktop / 'target/ui-services'
@@ -557,8 +558,16 @@ def services():
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
         pass
     disk = destination / 'disk.img'
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
     with tempfile.TemporaryDirectory() as tree:
         (Path(tree) / 'home').mkdir()
+        shipped = Path(tree) / 'oscar/bin' / version
+        shipped.mkdir(parents=True)
+        shutil.copy2(native / 'oscar-notepad', shipped / 'oscar-notepad')
+        # Made for another window server: it mustn't be run.
+        other = Path(tree) / 'oscar/bin' / str(int(version) + 1)
+        other.mkdir()
+        (other / 'oscar-python').write_bytes(b'not this one')
         run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
     server = fake_trashcan.Server()
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -594,6 +603,10 @@ def services():
         machine.press(connection, 'ctrl-d')
         time.sleep(3)
         open_program('no', 'oscar-notepad', 1)
+        if 'launcher: started oscar-notepad from disk' not in log():
+            raise SystemExit(f'services failed: Notepad did not come from the disk; see {machine.log}')
+        if 'launcher: started oscar-python from disk' in log():
+            raise SystemExit(f'services failed: a program for another window server ran; see {machine.log}')
         for count in [1, 2]:
             open_program('osc', 'oscar-chat-gui', count)
             machine.press(connection, *'hi')

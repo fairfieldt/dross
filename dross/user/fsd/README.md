@@ -65,6 +65,9 @@ instead, which erases what's on the partition.
 
 ## Capabilities for native programs
 
+`%programs-root=PATH` registers one more service with the broker, `programs`, reading that directory, for the launcher. A
+program that has `files` can't reach it, and nothing can write through it.
+
 A `@files=NAME` channel gives native programs a directory capability, with or without the kernel's mount. `%files-root=PATH`
 is what it reaches, `/` by default; it is read-only unless the mount is writable:
 

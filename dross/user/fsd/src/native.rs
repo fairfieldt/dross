@@ -36,8 +36,8 @@ pub struct Objects {
     directories: Vec<Directory>,
     files: Vec<(Client, bool)>,
     notify: Handle,
-    /// The broker's control channels for `files` and `files-read`, with whether each client may write.
-    providers: Vec<(OwnedHandle, bool)>,
+    /// The broker's control channels for each service, with what its clients reach and whether they may write.
+    providers: Vec<(OwnedHandle, String, bool)>,
     root: String,
 }
 
@@ -331,10 +331,13 @@ impl Objects {
 
     /// Answers one request from each object that has one. True if anything happened.
     /// Registers with the broker on `admin`: each client it sends gets a directory of its own.
-    fn register(&mut self, admin: Handle, writable: bool) -> Result<(), String> {
+    /// `programs` is a directory that clients of `programs` can read, which `files` needn't reach.
+    fn register(&mut self, admin: Handle, writable: bool, programs: Option<&str>) -> Result<(), String> {
         // SAFETY: the bootstrap's handle, which this program uses only here.
         let mut admin = directory::Client::new(unsafe { OwnedHandle::from_raw(admin) });
-        for (name, may_write) in [("files", writable), ("files-read", false)] {
+        let root = self.root.clone();
+        let programs = programs.map(|programs| ("programs", programs.trim_end_matches('/'), false));
+        for (name, root, may_write) in [("files", root.as_str(), writable), ("files-read", root.as_str(), false)].into_iter().chain(programs) {
             let (ours, theirs) = Channel::pair().map_err(|e| format!("services: {e:?}"))?;
             let ours = ours.into_untyped();
             sys::channel_bind(ours.as_handle().as_raw(), self.notify, 1).map_err(|e| format!("services: {e:?}"))?;
@@ -342,7 +345,7 @@ impl Objects {
             admin
                 .register(name, schema::PROTOCOL_FILES, directory::ENDPOINT_RIGHTS, theirs.into_untyped(), until)
                 .map_err(|e| format!("services: {name}: {e:?}"))?;
-            self.providers.push((ours, may_write));
+            self.providers.push((ours, String::from(root), may_write));
         }
         Ok(())
     }
@@ -361,7 +364,7 @@ impl Objects {
                             && self.directories.try_reserve(1).is_ok()
                             && sys::channel_bind(channel, self.notify, 1).is_ok();
                         if room {
-                            let (root, writable) = (self.root.clone(), self.providers[i].1);
+                            let (root, writable) = (self.providers[i].1.clone(), self.providers[i].2);
                             self.directories.push(Directory { channel, root, writable });
                         } else {
                             let _ = sys::close(channel);
@@ -493,7 +496,7 @@ fn file_request(ordinal: u32, request: &[u8], fd: i32, writable: bool, mapped: &
 
 /// Starts from the capability on `channel` and the broker's admin connection on `services`, if the bootstrap has
 /// them, each reaching `root`. A root that isn't a directory is an error for the boot's log.
-pub fn start(channel: Option<Handle>, services: Option<Handle>, root: &str, writable: bool, notify: Handle) -> Result<Option<Objects>, String> {
+pub fn start(channel: Option<Handle>, services: Option<Handle>, root: &str, programs: Option<&str>, writable: bool, notify: Handle) -> Result<Option<Objects>, String> {
     if channel.is_none() && services.is_none() {
         return Ok(None);
     }
@@ -504,7 +507,7 @@ pub fn start(channel: Option<Handle>, services: Option<Handle>, root: &str, writ
     }
     let mut objects = Objects::new(channel, root, writable, notify).map_err(|e| format!("files: {e}"))?;
     if let Some(admin) = services {
-        objects.register(admin, writable)?;
+        objects.register(admin, writable, programs)?;
     }
     Ok(Some(objects))
 }

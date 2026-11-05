@@ -1,6 +1,8 @@
 //! Versioned little-endian messages; never cast untrusted bytes to Rust structs.
 use alloc::{string::String, vec::Vec};
 
+/// Change this with any change to the messages. Programs and the window server must have the same one, and shipped
+/// programs are kept by it, so that a window server only finds those made for it.
 pub const VERSION: u16 = 1;
 pub const MAX_PACKET: usize = 60 * 1024;
 pub const HEADER: usize = 20;
