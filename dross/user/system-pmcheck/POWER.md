@@ -11,6 +11,17 @@ resumes it after firmware and driver restoration, before compositor repaint.
 Its TIP1/TIA1 sequence, status, state and reserved fields are checked exactly.
 Supply this endpoint whenever the image runs the touch service; omitting it
 is valid only when that service is absent.
+
+Optional `wifi` pauses the retained station after touch and before GPU/USB/PCI.
+It rejoins after firmware/PCI thaw and GPU/USB restoration, before touch/window
+resume. This restores the wired log transport before the radio rejoin. The
+coordinator is the sole WIP1 peer: exact16-byte requests carry a nonzero
+increasing sequence; exact32-byte WIA1 replies must echo it with status0, the
+expected Paused1/Running0 state, zero reserved bytes and no attachments. Pause
+allows30s and Resume70s. Without this handle, the existing stage trace is
+unchanged. See `driver/wifi/POWER.md` for retained ownership and new-association
+semantics. Boot113 accepts optional Wi-Fi in the full-graph `acpi-abort` path with
+fresh data before/after. This does not establish actual S3.
 `stage=preflight` and `stage=sleep` additionally require `pci-power` and
 `system` (the system resource with WRITE rights).
 
@@ -43,8 +54,9 @@ return; failed cleanup still retains every capability. Otherwise the fixture sto
 keeps all service capabilities alive, and waits for init's bounded check
 timeout or the hardware watchdog to reset the machine. It does not release
 DMA backing, resume another engine, or claim rollback succeeded. A running
-Wi-Fi service must also be quiesced before using full system sleep; this
-fixture currently has no Wi-Fi suspend endpoint.
+Wi-Fi service must supply its retained endpoint before full system sleep. A
+failed Wi-Fi pause/rejoin also stops the graph; it does not permit speculative
+resume, owner release or later client operations.
 
 The CPU tests check ordering and inject a failure at every stage to ensure
 that later hardware operations cannot run. Native GPU/USB/ACPI preparation
@@ -122,3 +134,46 @@ accepted. Boot98 independently repeated the kernel preflight gates before
 its entry attempt. It did not recover observable access through the RTC,
 watchdog, charger cycle or a brief Power press, so no actual entry or wake
 is established. Its sources and recovery observations are archived separately.
+
+## Gated Wi-Fi data witness
+
+`wifi-system-datacheck` has only the native LISTEN factory and readiness/data
+channels, with no WIP1 peer. It consumes netdready before Describe, completes
+the first exact8MiB echo and the explicit closed-TCP barrier, then signals
+`wifi-system-datacheck phase0 ready\n`. Init may only launch the coordinator
+after that exact gate. The witness keeps the original factory through the
+cycle and waits for exact `system-pmcheck ready\n` with no handles before
+opening the second proof listener. A validated-preflight or NoSleepRestored
+marker cannot substitute for the complete ACPI-abort graph.
+
+Init native-checks the coordinator for exit0, then requires the witness's
+separate `wifi-system-datacheck ready\n` after a fresh exact second8MiB echo,
+EOF and final TCP close. The factory stays alive until reset. Payload, gate or
+full-graph failure produces no final acknowledgement. The retained driver
+quarantines ownership if the factory/OETH peer disappears during a transition.
+
+The accepted boot113 image is based on the vetted boot110 full-graph bundle, with
+its no-sleep-write kernel unchanged and mode strictly `acpi-abort`. Existing
+cold GPU/window, storage, input and scoped ACPI gates stay intact. Wired.206
+is the sole ONET/dropbear service; Wi-Fi.94 is native LISTEN-only. No canonical
+builder change or system sleep acceptance is implied.
+
+Boot113 completed the first exact8MiB echo and closed barrier before its start
+gate at80.049590s. WifiPause acknowledged Paused at101.314429s; ACPI
+Prepare/Arm/Abort and GPU/USB restoration completed before WifiResume. Both
+USB resume acknowledgements preceded the new WPA2 association and Running
+reply at108.287865s. The witness consumed exact full-graph-ready at108.874954s,
+the coordinator exited0, and healthy Running control EOF detached. Final TCP
+close and second exact8MiB echo preceded the distinct init data ACK at154.236756s.
+The original factory stayed retained. The same live Vulkan client produced
+exact pixels at140.709932s, and the later window fixture passed at200.203398s.
+A wired1MiB round trip matched exactly after restoration.
+
+Host job `9789298207214cd58f911d43534ceac8` exited0, verified both phase SHA256
+values and EOF in each direction (32MiB checked payload), and recorded the
+closed barrier. `results/deck-20261104/boot113/{acceptance.json,host-proof/,
+native-full-proof-log.txt,ethernet-after-graph.json,recovery-evidence.txt}`
+archives the proof and verified return to SteamOS: BootCurrent0000, noBootNext,
+unchanged BootOrder. This accepts the integrated S0 preparation/abort graph;
+no kernel/PCI freeze/entry or S3 stage ran, and no same-association or retained
+TCP continuity is claimed. Physical post-cycle input remains a separate check.

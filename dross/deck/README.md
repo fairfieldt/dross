@@ -21,10 +21,16 @@ both volume keys, and the ACPI Power event. These establish input delivery;
 volume changes and a Power-to-suspend action are not yet connected.
 Battery/EC telemetry and the stock SMU automatic policy work. Native Wi-Fi
 associated with WPA2/CCMP and passed an exact 8 MiB SSH upload/download using
-Wi-Fi as the sole network interface in boot72. The current retained Wi-Fi
-power path still needs its own data and resume acceptance. Full system
-suspend/resume remains in progress; boot79 passed preparation, RTC arming and
-checked abort without entering S3. Following Linux's GPU IP ordering improved retained-cycle
+Wi-Fi as the sole network interface in boot72. Boot109 accepted the current
+retained owner’s stop/reinitialize/rejoin with exact data before/after; boot111
+separately accepted its no-power branch’s data and EOF cleanup. Boot113 accepted
+Wi-Fi in the integrated S0 preparation/abort graph, both8MiB-per-direction
+data phases and EOF, retained Vulkan pixels, later window checks and exact
+wired data. Host job9789298207214cd58f911d43534ceac8 exited0, and stock SteamOS
+return/noBootNext/unchanged BootOrder were verified. Current canonical
+Wi-Fi ONET/desktop wiring still needs its own proof. Physical S3 remains
+unaccepted; boot79 passed preparation, RTC arming and checked abort without
+entering S3. Following Linux's GPU IP ordering improved retained-cycle
 rendering from 1,340 to 6,582–6,721 exact frames per 15 seconds in boot83.
 Post-cycle voltage, power and idle clocks still differ from cold startup,
 and rendering remains 26–28% slower; full DPM recovery is not accepted.

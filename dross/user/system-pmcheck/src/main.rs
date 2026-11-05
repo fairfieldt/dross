@@ -32,6 +32,7 @@ struct Native<'a> {
     usb_sequence: [u8; 2],
     window_sequence: u64,
     touch_sequence: u64,
+    wifi_sequence: u64,
     epoch: u64,
     request: pm::Request,
     kernel_ready: bool,
@@ -113,6 +114,20 @@ impl Native<'_> {
         }
         Ok(())
     }
+    fn wifi(&mut self, pause: bool) -> Result<(), Error> {
+        use system_pmcheck::wifi;
+        let channel = self.handle("wifi")?;
+        self.wifi_sequence = self.wifi_sequence.checked_add(1).ok_or(Error::NoResources)?;
+        let request = wifi::request(pause, self.wifi_sequence).ok_or(Error::InvalidArgs)?;
+        sys::channel_write(channel, &request, &[])?;
+        let timeout = if pause { wifi::PAUSE_TIMEOUT_MS } else { wifi::RESUME_TIMEOUT_MS };
+        let reply = receive::<32>(channel, timeout)?;
+        if !wifi::valid_reply(&reply, 0, pause, self.wifi_sequence) {
+            println!("system-pmcheck: Wi-Fi response {reply:02x?}");
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
     fn window(&mut self, pause: bool) -> Result<(), Error> {
         let channel = self.handle("window")?; self.window_sequence += 1;
         let opcode = if pause { 1u32 } else { 2 };
@@ -136,6 +151,7 @@ impl Backend for Native<'_> {
         match stage {
             WindowPause => self.window(true), WindowResume => self.window(false),
             TouchPause => self.touch(true), TouchResume => self.touch(false),
+            WifiPause => self.wifi(true), WifiResume => self.wifi(false),
             GpuSuspend => self.gpu(3), GpuResume => self.gpu(4),
             Usb0Suspend => self.usb(0, true), Usb1Suspend => self.usb(1, true),
             Usb0Resume => self.usb(0, false), Usb1Resume => self.usb(1, false),
@@ -182,19 +198,20 @@ fn main(handle: Handle) -> i32 {
         Some("acpi-abort") => Mode::AcpiAbort, Some("preflight") => Mode::Preflight,
         Some("sleep") => Mode::Sleep, _ => { println!("system-pmcheck: stage required"); return 1; }
     };
-    let mut native = Native { bootstrap: &bootstrap, sequence: 0, usb_sequence: [0; 2], window_sequence: 0, touch_sequence: 0,
+    let mut native = Native { bootstrap: &bootstrap, sequence: 0, usb_sequence: [0; 2], window_sequence: 0, touch_sequence: 0, wifi_sequence: 0,
         epoch: sys::clock().max(1), request: pm::Request { version: pm::VERSION, ..pm::Request::default() }, kernel_ready: false };
     if let Err(error) = native.handle("gpu").and_then(gpu_status) {
         println!("system-pmcheck: GPU readiness failed {error:?}"); return 1;
     }
     let window = bootstrap.handle("window").is_some();
     let touch = bootstrap.handle("touch").is_some();
-    let outcome = match system_pmcheck::run(&mut native, mode, window, touch) {
+    let wifi = bootstrap.handle("wifi").is_some();
+    let outcome = match system_pmcheck::run(&mut native, mode, window, touch, wifi) {
         Ok(outcome) => outcome,
         Err((stage, error)) => {
             if mode == Mode::AcpiAbort && matches!(stage, Stage::AcpiPrepare | Stage::AcpiArm | Stage::AcpiAbort) {
                 println!("system-pmcheck: preparation failed at {stage:?}: {error:?}; attempting checked firmware abort");
-                match system_pmcheck::recover_preparation(&mut native, stage, window, touch) {
+                match system_pmcheck::recover_preparation(&mut native, stage, window, touch, wifi) {
                     Ok(()) => {
                         println!("system-pmcheck: preparation failed; checked abort restored firmware and drivers");
                         // Give the external observer time to capture the failure.

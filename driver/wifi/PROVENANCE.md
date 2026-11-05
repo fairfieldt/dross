@@ -236,8 +236,8 @@ register definitions for a full shutdown/reinitialize does not enable WoW.
 `rtw_mac_power_switch` identifies MAC-off by CR=ea. Fresh radio/RFK/power/join
 uses the already imported/translated paths described below. No Linux GPL body
 is copied into the new Rust protocol/owner; `POWER.md` records the complete
-boundary. Boot109 accepted that private S0 boundary; system S3 and coordinator
-integration remain untested with Wi-Fi.
+boundary. Boot109 accepted that private S0 boundary; boot113 additionally accepted
+the integrated ACPI-abort coordinator graph. System S3 remains unaccepted.
 
 The station-leaving frame uses Linux's `IEEE80211_STYPE_DEAUTH=0x00c0` and
 `WLAN_REASON_DEAUTH_LEAVING=3` definitions from `include/linux/ieee80211.h`.
@@ -282,3 +282,25 @@ closure, sole-factory EOF, MAC-off, driver exit0, PCI release and the distinct
 data acknowledgement. `results/deck-20261104/boot111/acceptance.json` archives
 the complete boundary. Canonical single-Wi-Fi-ONET desktop wiring and actual
 system S3 remain unaccepted.
+
+Boot113 accepts the optional system coordinator with Wi-Fi in `acpi-abort`.
+The native coordinator is SHA256
+`1548f4895ad6d28950320e11b5e75f12363e9f42f117a1e771c09403cb1c06fe`;
+the separate WIP-free `wifi-system-datacheck` witness is
+`a943cc420c31684061129fc42ef4466d931b1703442261b0b5df8e0a1f3a3e95`.
+It preserves the accepted driver653c, netdfa9c and boot110 module identities
+except documented init/coordinator/netd replacement and Wi-Fi additions.
+Source archive SHA256 is
+`d326f4516f7e4a41e8ab98740a3e54ca00765fe99de0f84a90a175a2f090e71c`.
+Fourteen coordinator tests, three data-controller tests, eight private init
+wiring tests and both native ABI59 builds passed before the run.
+
+Evidence in `results/deck-20261104/boot113/acceptance.json` and `host-proof/`
+records host job `9789298207214cd58f911d43534ceac8`, exit0, exact SHA/EOF for
+both8MiB-per-direction phases and the explicit closed-TCP barrier. Native
+proofs establish Paused, firmware abort and wired USB restoration before fresh
+WPA2/Running, exact complete-graph ACK, healthy control EOF, post-data ACK and
+retained factory. The same Vulkan client and later window checks passed;
+post-graph wired1MiB data matched. `recovery-evidence.txt` verifies stock
+SteamOS return, noBootNext and unchanged BootOrder. No kernel preflight, PCI
+freeze/restore, sleep entry, WoW or retained association/TCP claim is made.

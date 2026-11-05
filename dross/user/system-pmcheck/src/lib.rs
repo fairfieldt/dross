@@ -1,13 +1,14 @@
 //! Bounded private hardware acceptance, not a public suspend service.
 //! Failed transitions retain their capabilities and backing until reset.
 #![no_std]
+pub mod wifi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    WindowPause, TouchPause, GpuSuspend, Usb0Suspend, Usb1Suspend,
+    WindowPause, TouchPause, WifiPause, GpuSuspend, Usb0Suspend, Usb1Suspend,
     PciFreeze, AcpiPrepare, AcpiArm, KernelPreflight, KernelEnter,
     PciRestore, PciThaw, GpuResume, Usb0Resume, Usb1Resume,
-    AcpiAbort, AcpiWake, TouchResume, WindowResume,
+    AcpiAbort, AcpiWake, WifiResume, TouchResume, WindowResume,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { AcpiAbort, Preflight, Sleep }
@@ -30,10 +31,11 @@ fn step<B: Backend>(backend: &mut B, stage: Stage) -> Result<(), (Stage,B::Error
 }
 /// A missing reply is an uncertain hardware state. Do not speculate about
 /// rollback after an error: stop with every service capability still alive.
-pub fn run<B: Backend>(backend: &mut B, mode: Mode, window: bool, touch: bool) -> Result<RunOutcome, (Stage, B::Error)> {
+pub fn run<B: Backend>(backend: &mut B, mode: Mode, window: bool, touch: bool, wifi: bool) -> Result<RunOutcome, (Stage, B::Error)> {
     use Stage::*;
     if window { step(backend,WindowPause)?; }
     if touch { step(backend,TouchPause)?; }
+    if wifi { step(backend,WifiPause)?; }
     // Keep the dock's log transport until the internal controller is stopped.
     for stage in [GpuSuspend, Usb1Suspend, Usb0Suspend] { step(backend,stage)?; }
     if mode != Mode::AcpiAbort { step(backend,PciFreeze)?; }
@@ -52,6 +54,7 @@ pub fn run<B: Backend>(backend: &mut B, mode: Mode, window: bool, touch: bool) -
     step(backend,if entered==Some(EnterOutcome::Resumed) { AcpiWake } else { AcpiAbort })?;
     if entered.is_some() { step(backend,PciThaw)?; }
     for stage in [GpuResume, Usb0Resume, Usb1Resume] { step(backend,stage)?; }
+    if wifi { step(backend,WifiResume)?; }
     if touch { step(backend,TouchResume)?; }
     if window { step(backend,WindowResume)?; }
     Ok(match entered {
@@ -64,12 +67,13 @@ pub fn run<B: Backend>(backend: &mut B, mode: Mode, window: bool, touch: bool) -
 /// Only preparation-only acceptance may take this path: no CPU/IOMMU or PCI
 /// transition happened, and both USB controllers are known stopped. Abort's
 /// Running acknowledgement is the proof required before restarting drivers.
-pub fn recover_preparation<B: Backend>(backend: &mut B, failed: Stage, window: bool, touch: bool) -> Result<(), (Stage, B::Error)> {
+pub fn recover_preparation<B: Backend>(backend: &mut B, failed: Stage, window: bool, touch: bool, wifi: bool) -> Result<(), (Stage, B::Error)> {
     use Stage::*;
     assert!(matches!(failed, AcpiPrepare | AcpiArm | AcpiAbort));
     for stage in [AcpiAbort, GpuResume, Usb0Resume, Usb1Resume] {
         backend.perform(stage).map_err(|error| (stage, error))?;
     }
+    if wifi { backend.perform(WifiResume).map_err(|error| (WifiResume, error))?; }
     if touch { backend.perform(TouchResume).map_err(|error| (TouchResume, error))?; }
     if window { backend.perform(WindowResume).map_err(|error| (WindowResume, error))?; }
     Ok(())
@@ -102,7 +106,7 @@ mod tests {
     fn sleep_restores_isolation_before_dma_or_clients() {
         use Stage::*;
         let mut fake = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
-        assert_eq!(run(&mut fake, Mode::Sleep, true, true), Ok(RunOutcome::Resumed));
+        assert_eq!(run(&mut fake, Mode::Sleep, true, true, false), Ok(RunOutcome::Resumed));
         let at = |stage| fake.seen.iter().position(|s| *s == stage).unwrap();
         assert!(at(WindowPause) < at(TouchPause));
         assert!(at(TouchPause) < at(GpuSuspend));
@@ -122,7 +126,7 @@ mod tests {
     fn checked_no_sleep_return_restores_pci_then_aborts_before_restarting_drivers() {
         use Stage::*;
         let mut fake = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::NoSleep };
-        assert_eq!(run(&mut fake, Mode::Sleep, true, true), Ok(RunOutcome::NoSleepRestored));
+        assert_eq!(run(&mut fake, Mode::Sleep, true, true, false), Ok(RunOutcome::NoSleepRestored));
         assert_eq!(fake.seen, [WindowPause, TouchPause, GpuSuspend,
             Usb1Suspend, Usb0Suspend, PciFreeze, AcpiPrepare, AcpiArm,
             KernelPreflight, KernelEnter, PciRestore, AcpiAbort, PciThaw,
@@ -132,10 +136,10 @@ mod tests {
     #[test]
     fn every_failed_stage_stops_before_later_hardware_mutation() {
         let mut successful = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
-        run(&mut successful, Mode::Sleep, true, true).unwrap();
+        run(&mut successful, Mode::Sleep, true, true, false).unwrap();
         for (index, stage) in successful.seen.iter().copied().enumerate() {
             let mut fake = Fake { seen: Vec::new(), fail: Some(stage), entered: EnterOutcome::Resumed };
-            assert_eq!(run(&mut fake, Mode::Sleep, true, true), Err((stage, ())));
+            assert_eq!(run(&mut fake, Mode::Sleep, true, true, false), Err((stage, ())));
             assert_eq!(fake.seen, successful.seen[..=index]);
         }
     }
@@ -143,18 +147,18 @@ mod tests {
     fn uncertain_no_sleep_recovery_keeps_all_later_participants_stopped() {
         use Stage::*;
         let mut successful = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::NoSleep };
-        run(&mut successful, Mode::Sleep, true, true).unwrap();
+        run(&mut successful, Mode::Sleep, true, true, false).unwrap();
         let restore = successful.seen.iter().position(|s| *s == PciRestore).unwrap();
         for (index, stage) in successful.seen.iter().copied().enumerate().skip(restore) {
             let mut fake = Fake { seen: Vec::new(), fail: Some(stage), entered: EnterOutcome::NoSleep };
-            assert_eq!(run(&mut fake, Mode::Sleep, true, true), Err((stage, ())));
+            assert_eq!(run(&mut fake, Mode::Sleep, true, true, false), Err((stage, ())));
             assert_eq!(fake.seen, successful.seen[..=index]);
         }
     }
     #[test]
     fn failed_enter_grants_no_restore_or_abort_authority() {
         let mut fake = Fake { seen: Vec::new(), fail: Some(Stage::KernelEnter), entered: EnterOutcome::NoSleep };
-        assert_eq!(run(&mut fake, Mode::Sleep, true, true), Err((Stage::KernelEnter, ())));
+        assert_eq!(run(&mut fake, Mode::Sleep, true, true, false), Err((Stage::KernelEnter, ())));
         assert_eq!(fake.seen.last(), Some(&Stage::KernelEnter));
         for forbidden in [Stage::PciRestore, Stage::AcpiAbort, Stage::PciThaw,
             Stage::GpuResume, Stage::Usb0Resume, Stage::Usb1Resume,
@@ -165,7 +169,7 @@ mod tests {
     #[test]
     fn preparation_test_never_enters_kernel_or_touches_pci_freeze() {
         let mut fake = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
-        assert_eq!(run(&mut fake, Mode::AcpiAbort, false, false), Ok(RunOutcome::PreparationAborted));
+        assert_eq!(run(&mut fake, Mode::AcpiAbort, false, false, false), Ok(RunOutcome::PreparationAborted));
         assert!(!fake.seen.contains(&Stage::TouchPause));
         assert!(!fake.seen.contains(&Stage::TouchResume));
         assert!(!fake.seen.iter().any(|s| matches!(s, Stage::PciFreeze | Stage::PciRestore | Stage::PciThaw | Stage::KernelEnter | Stage::KernelPreflight)));
@@ -174,7 +178,7 @@ mod tests {
     #[test]
     fn preflight_retains_every_gate_without_authorizing_restore() {
         let mut fake = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::NoSleep };
-        assert_eq!(run(&mut fake, Mode::Preflight, true, true), Ok(RunOutcome::PreflightValidated));
+        assert_eq!(run(&mut fake, Mode::Preflight, true, true, false), Ok(RunOutcome::PreflightValidated));
         assert!(fake.seen.contains(&Stage::KernelPreflight));
         assert!(!fake.seen.contains(&Stage::KernelEnter));
         assert_eq!(fake.seen.last(), Some(&Stage::KernelPreflight));
@@ -187,10 +191,57 @@ mod tests {
     #[test]
     fn recovery_requires_checked_firmware_abort_before_any_engine_restart() {
         let mut fake = Fake { seen: Vec::new(), fail: Some(Stage::AcpiAbort), entered: EnterOutcome::Resumed };
-        assert_eq!(recover_preparation(&mut fake, Stage::AcpiArm, true, true), Err((Stage::AcpiAbort, ())));
+        assert_eq!(recover_preparation(&mut fake, Stage::AcpiArm, true, true, false), Err((Stage::AcpiAbort, ())));
         assert_eq!(fake.seen, [Stage::AcpiAbort]);
         fake.seen.clear(); fake.fail = None;
-        recover_preparation(&mut fake, Stage::AcpiPrepare, true, true).unwrap();
+        recover_preparation(&mut fake, Stage::AcpiPrepare, true, true, false).unwrap();
         assert_eq!(fake.seen, [Stage::AcpiAbort, Stage::GpuResume, Stage::Usb0Resume, Stage::Usb1Resume, Stage::TouchResume, Stage::WindowResume]);
+    }
+    #[test]
+    fn wifi_quiesces_before_pci_and_rejoins_after_wired_restore() {
+        use Stage::*;
+        let mut fake = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
+        assert_eq!(run(&mut fake, Mode::Sleep, true, true, true), Ok(RunOutcome::Resumed));
+        let at = |stage| fake.seen.iter().position(|s| *s == stage).unwrap();
+        assert!(at(TouchPause) < at(WifiPause));
+        assert!(at(WifiPause) < at(GpuSuspend));
+        assert!(at(WifiPause) < at(PciFreeze));
+        assert!(at(PciThaw) < at(WifiResume));
+        assert!(at(Usb0Resume) < at(WifiResume));
+        assert!(at(Usb1Resume) < at(WifiResume));
+        assert!(at(WifiResume) < at(TouchResume));
+        assert!(at(WifiResume) < at(WindowResume));
+    }
+    #[test]
+    fn wifi_abort_and_every_failure_preserve_the_closed_stage_boundary() {
+        use Stage::*;
+        let mut good = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
+        assert_eq!(run(&mut good, Mode::AcpiAbort, true, true, true), Ok(RunOutcome::PreparationAborted));
+        assert!(!good.seen.iter().any(|s| matches!(s, PciFreeze | PciRestore | PciThaw | KernelPreflight | KernelEnter | AcpiWake)));
+        for (index, stage) in good.seen.iter().copied().enumerate() {
+            let mut bad = Fake { seen: Vec::new(), fail: Some(stage), entered: EnterOutcome::Resumed };
+            assert_eq!(run(&mut bad, Mode::AcpiAbort, true, true, true), Err((stage, ())));
+            assert_eq!(bad.seen, good.seen[..=index]);
+        }
+    }
+    #[test]
+    fn wifi_preflight_remains_parked_without_restore_authority() {
+        use Stage::*;
+        let mut fake = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::NoSleep };
+        assert_eq!(run(&mut fake, Mode::Preflight, false, false, true), Ok(RunOutcome::PreflightValidated));
+        assert!(fake.seen.contains(&WifiPause));
+        assert_eq!(fake.seen.last(), Some(&KernelPreflight));
+        assert!(!fake.seen.contains(&WifiResume));
+        assert!(!fake.seen.contains(&PciThaw));
+    }
+    #[test]
+    fn checked_wifi_recovery_keeps_clients_stopped_until_rejoin() {
+        use Stage::*;
+        let mut good = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
+        recover_preparation(&mut good, AcpiArm, true, true, true).unwrap();
+        assert_eq!(good.seen, [AcpiAbort,GpuResume,Usb0Resume,Usb1Resume,WifiResume,TouchResume,WindowResume]);
+        let mut failed = Fake { seen: Vec::new(), fail: Some(WifiResume), entered: EnterOutcome::Resumed };
+        assert_eq!(recover_preparation(&mut failed, AcpiPrepare, true, true, true), Err((WifiResume,())));
+        assert_eq!(failed.seen, [AcpiAbort,GpuResume,Usb0Resume,Usb1Resume,WifiResume]);
     }
 }

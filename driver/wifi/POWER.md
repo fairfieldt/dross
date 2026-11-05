@@ -5,8 +5,8 @@ Optional bootstrap handle `power` enables a retained owner only in persistent
 this private endpoint automatically. Boot109 accepts the private S0
 disconnect/reinitialize/rejoin path and exact data before/after. Boot111
 separately accepts the current no-power branch's data/EOF cleanup on that same
-driver. Actual S3, optional coordinator integration and canonical desktop
-wiring remain separate acceptance targets.
+driver. Boot113 accepts optional coordinator integration for the S0 ACPI-abort
+graph. Actual S3 and canonical desktop wiring remain separate targets.
 
 This follows Linux's non-WoW lifecycle: disconnect and stop the device, then
 reinitialize and establish a new authenticated association. No association,
@@ -267,3 +267,33 @@ tests, seven init endpoint/deadlock/ACK checks and the native ABI59 fixture
 build passed. Evidence is `results/deck-20261104/boot111/acceptance.json` and
 its native/host archives. This accepts the current ordinary driver branch;
 it does not establish canonical Wi-Fi ONET/desktop wiring or system S3.
+
+## Optional full-graph coordinator
+
+The isolated `system-pmcheck` integration owns the sole power peer. It pauses
+Wi-Fi after touch and before GPU/USB/PCI, then rejoins after firmware/PCI and
+GPU/USB restoration, before touch/window clients. Missing or malformed WIA1
+replies stop the graph. Omitting the Wi-Fi handle leaves the original stage
+trace unchanged. Boot113 accepts preparation-only `acpi-abort`; S3 and
+canonical desktop integration remain unaccepted.
+
+The separate `wifi-system-datacheck` witness sends no WIP1. It proves first
+data and the closed-connection barrier before allowing coordinator launch,
+keeps the original LISTEN factory, consumes exact full-graph-ready, then proves
+new data/EOF/final TCP close and emits its distinct ready marker. Init requires
+both coordinator exit0 and that final marker. Only the wired debug netd owns
+ONET; Wi-Fi uses native LISTEN. The reviewed private image preserves boot110
+cold GPU/window/storage/input gates and its no-sleep-write kernel, with no
+actual ENTER or PCI Freeze stages. See [SOURCEPLAN.md](SOURCEPLAN.md).
+
+Boot113 passed with driver653c unchanged, coordinator1548 and data witnessa943.
+The host-closed barrier preceded WifiPause; both USB controllers resumed before
+fresh WPA2 authorization/Running and the full graph ACK. Both8MiB-per-direction
+phases, EOF and host SHA256 passed with job
+`9789298207214cd58f911d43534ceac8`/exit0. Final data ACK, healthy Running power
+EOF, retained Vulkan pixels, later window checks and exact1MiB wired data also
+passed. The original factory/DMA/OETH remained owned. SteamOS return was
+verified with noBootNext and unchanged BootOrder. Evidence:
+`results/deck-20261104/boot113/acceptance.json` and `host-proof/`. This is S0
+disconnect/rejoin within the integrated graph; no kernel/PCI freeze or actual
+sleep stage ran, and no association/TCP continuity is claimed.

@@ -3,16 +3,24 @@
 Boot109 accepts the retained owner's S0 stop/reinitialize/rejoin and fresh
 TCP data before/after. Boot111 separately accepts the ordinary no-power
 branch's data, sole-factory EOF, MAC-off, driver exit0 and PCI release.
-Keep driver653c and the accepted fixtures/images frozen. Optional coordinator
-integration, canonical Wi-Fi ONET/desktop wiring and actual S3 remain separate.
-No coordinator, kernel or canonical builder change is in this checkpoint.
+Keep driver653c and the accepted fixtures/images frozen. Boot113 additionally accepts optional coordinator integration for the S0
+ACPI-abort graph. Canonical Wi-Fi ONET/desktop wiring and actual S3 remain
+separate.
+The coordinator checkpoint changes only private fixture source; no kernel or
+canonical builder change is included.
 
 ## Optional coordinator participant
 
-Changes belong only in `dross/user/system-pmcheck/src/{lib,main}.rs` and a
-private test repacker. Add optional bootstrap `wifi`; without it, preserve the
-existing stage sequence and all canonical defaults. Do not link the complete
-Wi-Fi/RSN workspace into the coordinator just to encode this private message.
+The accepted boot113 source implements `wifi` in
+`dross/user/system-pmcheck/src/{lib,main,wifi}.rs`, plus a separate
+`wifi-system-datacheck` witness and private test repacker. Without the optional
+handle, the existing stage sequence and all canonical defaults are preserved.
+The coordinator uses a small closed codec and does not link the Wi-Fi/RSN
+workspace. Boot113 passed the full-graph S0 ACPI-abort data test with host
+job9789298207214cd58f911d43534ceac8, exact data/EOF/closed-barrier, retained
+Vulkan and later window checks, and exact wired1MiB. Stock SteamOS recovery,
+noBootNext and unchanged BootOrder were verified. Evidence is archived in
+results/deck-20261104/boot113/.
 
 - Add `WifiPause` after optional TouchPause and before GpuSuspend. It must
   complete before PciFreeze/KernelPreflight, with the driver retaining its
@@ -47,12 +55,16 @@ The witness can consume that acknowledgement while init requires the final
 data-proof acknowledgement. Keep the original LISTEN factory through the
 cycle; hold no proof TCP connection across Pause.
 
-CPU tests should establish optional-participant ordering, unchanged absent
-behavior, exact reply validation, retained failure at every Wi-Fi boundary,
-preflight retention and checked preparation-abort recovery. First hardware
-acceptance should use `acpi-abort` without ENTER, require the full graph and
-fresh exact Wi-Fi data, then test kernel preflight. Actual S3 remains dependent
-on the separately validated platform entry/wake path and a new serialized test.
+Fourteen coordinator CPU tests establish optional-participant ordering,
+unchanged absent behavior, exact reply validation, retained failure at every
+ACPI-abort boundary, preflight retention and checked preparation-abort recovery.
+Three witness controller tests check data/gate ordering, factory lifetime and
+stop-on-failure; eight private init tests check endpoint ownership, gates,
+preserved cold checks and explicit budgets. Both native binaries build for
+ABI59. Boot113 supplies `acpi-abort` acceptance without ENTER: the full graph and
+fresh exact Wi-Fi data passed. Kernel preflight/PCI transitions with Wi-Fi
+remain separate. Actual S3 remains dependent on the separately validated
+platform entry/wake path and a new serialized test.
 
 ## Accepted current no-power data/EOF image
 
@@ -94,7 +106,7 @@ ONET port plus desktop workload; that wiring is not established here.
 
 ## Evidence still required
 
-- Optional coordinator full-graph abort/recovery with Wi-Fi and fresh data.
+- Kernel/PCI transitions with the optional Wi-Fi participant.
 - Canonical single-Wi-Fi-ONET desktop wiring on the accepted ordinary branch.
 - System S3 entry/wake plus Wi-Fi rejoin/data after the platform path is proven.
 - AP-initiated rekey and other existing unsupported radio/channel features

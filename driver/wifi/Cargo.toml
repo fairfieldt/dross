@@ -50,6 +50,13 @@ required-features = ["native"]
 test = false
 bench = false
 
+[[bin]]
+name = "wifi-system-datacheck"
+path = "src/bin/system-datacheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
 [profile.dev]
 panic = "abort"
 
