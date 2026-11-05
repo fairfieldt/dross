@@ -170,12 +170,19 @@ pub fn scatter(p: &Process, iov: &[(u64, u64)], data: &[u8]) -> Result<usize, Er
 }
 
 pub fn gather(p: &Process, iov: &[(u64, u64)]) -> Result<Vec<u8>, Errno> {
-    let total = iov.iter().try_fold(0u64, |total, &(_, len)| total.checked_add(len)).ok_or(EINVAL)?;
+    gather_at_most(p, iov, u64::MAX)
+}
+
+/// The first `most` bytes. What a call can't send shouldn't have to fit on the kernel's heap: an 8 MiB `sendmsg` to a
+/// socket that takes 60 KiB failed with ENOMEM, now and then, and a program takes that for the end of its connection.
+pub fn gather_at_most(p: &Process, iov: &[(u64, u64)], most: u64) -> Result<Vec<u8>, Errno> {
+    let total = iov.iter().try_fold(0u64, |total, &(_, len)| total.checked_add(len)).ok_or(EINVAL)?.min(most);
     if total > 64 << 20 { return Err(EINVAL); }
     let mut v = Vec::new();
     v.try_reserve_exact(total as usize).map_err(|_| ENOMEM)?;
     for &(base, len) in iov {
-        v.extend_from_slice(&read_user(p, base, len)?);
+        if v.len() as u64 == total { break; }
+        v.extend_from_slice(&read_user(p, base, len.min(total - v.len() as u64))?);
     }
     Ok(v)
 }

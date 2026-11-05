@@ -34,7 +34,9 @@ use packet::Buf;
 pub const MAX_SOCKETS: usize = 1024;
 pub const MAX_BACKLOG: usize = 128;
 pub const BUFFER_BYTES: usize = 32 * 1024;
-const ABANDON_NS: u64 = 5_000_000_000;
+/// How long a closed socket waits for its peer to take more of its data, or to finish. Giving up sends a reset, which
+/// loses what is undelivered, and shows a reader that hasn't reached the end yet an error instead.
+const ABANDON_NS: u64 = 30_000_000_000;
 const TIMER_BATCH: usize = 64;
 const LOOPBACK_BATCH: usize = 8;
 mod ipv6;
@@ -153,6 +155,11 @@ enum Mode {
     Connecting,
     Connected,
 }
+struct Closing {
+    deadline: u64,
+    /// Bytes its peer hasn't acknowledged.
+    unsent: usize,
+}
 struct Socket {
     id: SocketId,
     core: CoreSocket,
@@ -163,7 +170,9 @@ struct Socket {
     error: Option<Error>,
     send_closed: bool,
     receive_closed: bool,
-    closing: Option<u64>,
+    /// Its peer finished sending. A reset after that doesn't change where a reader's stream ends.
+    peer_finished: bool,
+    closing: Option<Closing>,
 }
 
 pub struct Engine {
@@ -361,6 +370,7 @@ impl Engine {
             error: None,
             send_closed: false,
             receive_closed: false,
+            peer_finished: false,
             closing: None,
         });
         Ok(id)
@@ -585,6 +595,9 @@ impl Engine {
             }
         }
         let state = tcp!(self, &core, get_tcp_info()).state;
+        if eof(state) && state != TcpSocketState::Close {
+            self.sockets[i].peer_finished = true;
+        }
         if self.sockets[i].mode == Mode::Connecting && connected(state) {
             self.sockets[i].mode = Mode::Connected;
             self.attach_buffers(i);
@@ -617,6 +630,9 @@ impl Engine {
                 }
                 return Ok(count);
             }
+        }
+        if self.sockets[i].peer_finished {
+            return Ok(0);
         }
         if let Some(error) = self.sockets[i].error {
             return Err(error);
@@ -801,10 +817,17 @@ impl Engine {
             self.remove(i);
             return Ok(());
         }
+        // Data no one will read: its sender should know that now, as nothing else will tell it.
+        if self.unread(i) != 0 {
+            self.force(i);
+            self.remove(i);
+            return Ok(());
+        }
         let core = self.sockets[i].core.clone();
         let _ = tcp!(self, &core, shutdown(ShutdownType::Send));
         self.sockets[i].send_closed = true;
-        self.sockets[i].closing = Some(self.now.saturating_add(ABANDON_NS));
+        let unsent = self.unsent(i);
+        self.sockets[i].closing = Some(Closing { deadline: self.now.saturating_add(ABANDON_NS), unsent });
         Ok(())
     }
     pub fn abort(&mut self, id: SocketId) -> Result<(), Error> {
@@ -815,6 +838,21 @@ impl Engine {
         self.force(i);
         self.remove(i);
         Ok(())
+    }
+    fn unread(&self, i: usize) -> usize {
+        self.sockets[i].buffers.as_ref().map_or(0, ClientBuffers::readable)
+    }
+    fn unsent(&mut self, i: usize) -> usize {
+        let core = self.sockets[i].core.clone();
+        tcp!(
+            self,
+            &core,
+            with_send_buffer(|buffer| {
+                use netstack3_tcp::Buffer as _;
+                buffer.limits().len
+            })
+        )
+        .unwrap_or(0)
     }
     fn force(&mut self, i: usize) {
         let core = self.sockets[i].core.clone();
@@ -994,7 +1032,7 @@ impl Engine {
             .next_deadline()
             .map(|x| x.0)
             .into_iter()
-            .chain(self.sockets.iter().filter_map(|s| s.closing))
+            .chain(self.sockets.iter().filter_map(|s| s.closing.as_ref().map(|c| c.deadline)))
             .min()
     }
     pub fn pump(&mut self, now_ns: u64) -> Pump {
@@ -1025,12 +1063,20 @@ impl Engine {
         let mut i = 0;
         while i < self.sockets.len() {
             self.refresh(i);
-            if let Some(deadline) = self.sockets[i].closing {
+            if self.sockets[i].closing.is_some() {
+                let unsent = self.unsent(i);
+                let now = self.now;
+                let closing = self.sockets[i].closing.as_mut().unwrap();
+                if unsent < closing.unsent {
+                    closing.unsent = unsent;
+                    closing.deadline = now.saturating_add(ABANDON_NS);
+                }
+                let deadline = closing.deadline;
                 let core = self.sockets[i].core.clone();
                 let state = tcp!(self, &core, get_tcp_info()).state;
                 // By TIME_WAIT everything sent has been acknowledged. Waiting there holds a slot for nothing: the peer has
                 // finished too, and all a retransmitted FIN can get is a reset.
-                if matches!(state, TcpSocketState::Close | TcpSocketState::TimeWait) || deadline <= self.now {
+                if matches!(state, TcpSocketState::Close | TcpSocketState::TimeWait) || deadline <= self.now || self.unread(i) != 0 {
                     if state != TcpSocketState::Close {
                         self.force(i)
                     }

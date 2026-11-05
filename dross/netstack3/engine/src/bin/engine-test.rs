@@ -21,6 +21,8 @@ fn config(index: u8) -> Config {
 struct Lab {
     engines: [Engine; 2],
     now: u64,
+    /// Time stops here until `pass` is done.
+    ceiling: u64,
     steps: usize,
     arps: usize,
     syn_drops: usize,
@@ -36,6 +38,7 @@ impl Lab {
                 Engine::new(config(2), 0).unwrap(),
             ],
             now: 0,
+            ceiling: u64::MAX,
             steps: 0,
             arps: 0,
             syn_drops: 0,
@@ -86,12 +89,13 @@ impl Lab {
         if let Some(next) = next {
             assert!(next >= self.now);
             assert!(next <= self.now.saturating_add(300 * SECOND));
-            self.now = next;
+            self.now = next.min(self.ceiling);
             true
         } else {
             false
         }
     }
+    #[track_caller]
     fn until(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
         for _ in 0..10000 {
             if done(self) {
@@ -100,6 +104,16 @@ impl Lab {
             assert!(self.step(), "engine stalled without a deadline");
         }
         panic!("engine condition failed")
+    }
+    /// Runs until `time`, which needs nothing to be due.
+    fn pass(&mut self, time: u64) {
+        self.ceiling = time;
+        while self.now < time {
+            if !self.step() {
+                self.now = time;
+            }
+        }
+        self.ceiling = u64::MAX;
     }
     fn receive(&mut self, side: usize, socket: SocketId, expected: &[u8]) {
         let mut offset = 0;
@@ -220,6 +234,103 @@ fn wire(drop_syn: bool, drop_data: bool) {
         drop_data,
         lab.arps
     );
+}
+fn connected_pair() -> (Lab, SocketId, SocketId) {
+    let mut lab = Lab::new(false, false);
+    let listener = lab.engines[1].create().unwrap();
+    let remote = Endpoint { address: [192, 0, 2, 2], port: 22223 };
+    lab.engines[1].bind(listener, remote).unwrap();
+    lab.engines[1].listen(listener, 4).unwrap();
+    let client = lab.engines[0].create().unwrap();
+    assert_eq!(lab.engines[0].connect(client, remote), Err(Error::WouldBlock));
+    let mut accepted = None;
+    lab.until(|lab| {
+        if lab.engines[1].readiness(listener).unwrap().accept {
+            accepted = Some(lab.engines[1].accept(listener).unwrap().0);
+            true
+        } else {
+            false
+        }
+    });
+    lab.until(|lab| lab.engines[0].connect(client, remote) == Ok(()));
+    (lab, client, accepted.unwrap())
+}
+/// A connected client that has written `data` and closed: its peer has taken what fits in its buffer and no more.
+fn closed_with_data_unsent(data: &[u8]) -> (Lab, SocketId, SocketId) {
+    let (mut lab, client, server) = connected_pair();
+    let mut offset = 0;
+    while offset < data.len() {
+        lab.until(|lab| lab.engines[0].readiness(client).unwrap().writable);
+        offset += lab.engines[0].write(client, &data[offset..]).unwrap();
+    }
+    lab.engines[0].close(client).unwrap();
+    (lab, client, server)
+}
+fn close_resets_unread_data() {
+    // Closed with data unread.
+    let (mut lab, client, server) = connected_pair();
+    lab.engines[0].write(client, b"unread").unwrap();
+    lab.until(|lab| lab.engines[1].readiness(server).unwrap().readable);
+    lab.engines[1].close(server).unwrap();
+    let closed = lab.now;
+    lab.until(|lab| lab.engines[0].readiness(client).unwrap().error);
+    assert!(lab.now - closed < SECOND);
+    // Data arrives after closing. The sender has seen the end of the stream, and nothing else would tell it.
+    let (mut lab, client, server) = connected_pair();
+    lab.engines[1].close(server).unwrap();
+    let mut end = [0; 8];
+    lab.until(|lab| matches!(lab.engines[0].read(client, &mut end, false), Ok(0)));
+    lab.engines[0].write(client, b"too late").unwrap();
+    let closed = lab.now;
+    lab.until(|lab| lab.engines[0].readiness(client).unwrap().error);
+    assert!(lab.now - closed < SECOND);
+    dross_rt::println!("engine-test: closing resets a sender with data no one will read PASS");
+}
+fn close_delivers_to_slow_reader() {
+    // More than a receive buffer holds, so some stays with the closed socket until the reader makes room.
+    let data: Vec<u8> = (0..BUFFER_BYTES + BUFFER_BYTES / 2).map(|n| (n * 29 + 5) as u8).collect();
+    let (mut lab, _client, server) = closed_with_data_unsent(&data);
+    let mut got = Vec::new();
+    let mut scratch = [0; 4096];
+    let started = lab.now;
+    while got.len() < data.len() {
+        // In all, longer than a closed socket will wait without any of its data being taken.
+        lab.pass(lab.now + 12 * SECOND);
+        match lab.engines[1].read(server, &mut scratch, false) {
+            Ok(n) => {
+                assert!(n > 0, "end of stream at {} of {}", got.len(), data.len());
+                got.extend_from_slice(&scratch[..n]);
+            }
+            Err(Error::WouldBlock) => {}
+            e => panic!("slow reader lost its data at {} of {}: {:?}", got.len(), data.len(), e),
+        }
+    }
+    assert!(got == data);
+    assert!(lab.now - started > 60 * SECOND);
+    lab.until(|lab| matches!(lab.engines[1].read(server, &mut scratch, false), Ok(0)));
+    dross_rt::println!("engine-test: close delivers to a slow reader PASS");
+}
+fn close_gives_up_on_stuck_reader() {
+    let data: Vec<u8> = (0..BUFFER_BYTES + BUFFER_BYTES / 2).map(|n| n as u8).collect();
+    let (mut lab, _client, server) = closed_with_data_unsent(&data);
+    let closed = lab.now;
+    lab.pass(closed + 25 * SECOND);
+    assert!(!lab.engines[1].readiness(server).unwrap().error, "gave up while the wait for progress had time left");
+    lab.pass(closed + 31 * SECOND);
+    // What it had taken is still there, and then the error: its window was shut, so reading is what shows the sender gone.
+    let mut scratch = [0; 4096];
+    let mut got = 0;
+    lab.until(|lab| match lab.engines[1].read(server, &mut scratch, false) {
+        Ok(n) => {
+            assert!(n > 0 && scratch[..n].iter().enumerate().all(|(i, b)| *b == (got + i) as u8));
+            got += n;
+            false
+        }
+        Err(Error::WouldBlock) => false,
+        Err(_) => true,
+    });
+    assert!(got > 0 && got < data.len());
+    dross_rt::println!("engine-test: close gives up on a stuck reader PASS");
 }
 fn local(address: [u8; 4]) {
     let mut e = Engine::new(config(1), 0).unwrap();
@@ -529,6 +640,9 @@ fn main(_bootstrap: Handle) -> i32 {
     for loss in [(false, false), (true, false), (false, true)] {
         wire(loss.0, loss.1);
     }
+    close_resets_unread_data();
+    close_delivers_to_slow_reader();
+    close_gives_up_on_stuck_reader();
     local([127, 0, 0, 1]);
     local([127, 0, 0, 2]);
     local([192, 0, 2, 1]);

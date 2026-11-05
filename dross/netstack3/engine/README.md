@@ -91,7 +91,9 @@ NoRoute, while local streams and listeners remain available.
 ## Bounds and remaining account limits
 
 - At most 1024 admitted socket states, counting listener backlog reservations and
-  closing objects, across both families and TCP/UDP. Backlogs are clamped to
+  closing objects, across both families and TCP/UDP. A closed socket stays until its
+  peer finishes, or until 30 s after its peer last took any of its data. Closing with
+  unread data, or receiving data after closing, sends a reset, as Linux does. Backlogs are clamped to
   1–128. Both TCP directions use fixed 32 KiB rings. UDP receive queues retain
   at most 16 packets and 32 KiB payload each, including a packet slot for empty
   datagrams; overflow drops the new packet. The combined admitted payload

@@ -367,6 +367,35 @@ def epoll_across_kinds_of_file():
 
 
 @check
+def large_socket_sends_copy_what_fits():
+    # asyncio sends all it has buffered with sendmsg, which can be megabytes.
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    a = socket.create_connection(listener.getsockname())
+    b, _ = listener.accept()
+    a.setblocking(False)
+    big = bytes(48 << 20)
+    sent = received = 0
+    for send in (a.send, lambda d: a.sendmsg([d]), lambda d: os.write(a.fileno(), d), lambda d: os.writev(a.fileno(), [d, d])):
+        n = send(big)
+        assert 0 < n <= 60 * 1024, n
+        sent += n
+        while received < sent:
+            received += len(b.recv(1 << 16))
+    # What C's stdio does: an empty buffer first. Over a socket, and over a pipe.
+    assert os.writev(a.fileno(), [b"", b"after", b"", b"empty"]) == 10
+    assert b.recv(10) == b"afterempty"
+    r, w = os.pipe()
+    assert os.writev(w, [b"", b"after", b"", b"empty"]) == 10
+    assert os.read(r, 10) == b"afterempty"
+    os.close(r)
+    os.close(w)
+    for s in (a, b, listener):
+        s.close()
+
+
+@check
 def write_end_sees_its_reader_close():
     # asyncio waits on a child's stdin this way: asked only for input, with room to write the whole time.
     import select
