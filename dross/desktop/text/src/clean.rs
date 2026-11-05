@@ -1,7 +1,8 @@
 //! Making text from outside safe and honest to display. These never change stored text;
 //! they produce what to draw.
-use alloc::{borrow::Cow, string::String};
-use icu_segmenter::GraphemeClusterSegmenter;
+use alloc::{borrow::Cow, string::String, vec::Vec};
+use core::ops::Range;
+use icu_segmenter::{GraphemeClusterSegmenter, WordSegmenter};
 
 const PLACEHOLDER: char = '\u{FFFD}';
 
@@ -64,6 +65,30 @@ pub fn isolate(value: &str) -> String {
     out.push_str(value);
     out.push('\u{2069}');
     out
+}
+
+/// Where the words are, by the segmenter's rules: numbers count, spaces and punctuation don't.
+pub fn words(text: &str) -> Vec<Range<usize>> {
+    let mut breaks = WordSegmenter::new_dictionary(Default::default()).segment_str(text);
+    let mut out = Vec::new();
+    let mut start = 0;
+    while let Some(end) = breaks.next() {
+        if end > start && breaks.is_word_like() {
+            out.push(start..end);
+        }
+        start = end;
+    }
+    out
+}
+
+/// The first grapheme boundary after `offset`, or the end of the text. Accepts any offset.
+pub fn next_grapheme(text: &str, offset: usize) -> usize {
+    for boundary in GraphemeClusterSegmenter::new().segment_str(text) {
+        if boundary > offset {
+            return boundary;
+        }
+    }
+    text.len()
 }
 
 /// The nearest grapheme boundary at or before `offset`. Accepts any offset.

@@ -1,0 +1,1324 @@
+//! The window, driven as a user would, with a pretend disk.
+use oscar_intl::Intl;
+use oscar_scrawl::{HEIGHT, Request, Scrawl, ToolKind, WIDTH, spell::Dictionary};
+use oscar_text::TextSystem;
+use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Role, Ui, UiOptions, BackendEvent};
+use std::{collections::BTreeMap, fs, path::Path};
+
+const FONTS: &[&str] = &[
+    "NotoSans-Regular.ttf",
+    "NotoSansMono-Regular.ttf",
+    "texgyretermes-regular.otf",
+    "texgyretermes-bold.otf",
+    "texgyretermes-italic.otf",
+    "texgyretermes-bolditalic.otf",
+    "texgyreheros-regular.otf",
+    "texgyreheros-bold.otf",
+    "texgyreheros-italic.otf",
+    "texgyreheros-bolditalic.otf",
+    "IBMPlexMono-Regular.ttf",
+    "IBMPlexMono-Bold.ttf",
+    "IBMPlexMono-Italic.ttf",
+    "IBMPlexMono-BoldItalic.ttf",
+];
+
+fn desktop() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
+}
+fn leak(path: &Path) -> &'static [u8] {
+    Box::leak(fs::read(path).unwrap().into_boxed_slice())
+}
+
+struct World {
+    ui: Ui<Headless>,
+    app: Scrawl,
+    /// The Tools menu's window.
+    tool: Option<Ui<Headless>>,
+    disk: BTreeMap<String, Vec<u8>>,
+}
+
+fn text_system() -> TextSystem {
+    let mut text = TextSystem::new(4 << 20);
+    for font in FONTS {
+        assert!(!text.register(leak(&desktop().join("fonts").join(font))).is_empty(), "{font}");
+    }
+    text
+}
+
+fn dictionary() -> Dictionary {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/en-words.txt");
+    Dictionary::new(leak(&path))
+}
+
+impl World {
+    fn new() -> Self {
+        let options = UiOptions {
+            width: WIDTH,
+            height: HEIGHT,
+            scale: 1,
+            text: text_system(),
+            intl: Intl::new(&["en"]),
+        };
+        let mut ui = Ui::open(Headless::default(), options).unwrap();
+        let app = Scrawl::build(&mut ui, dictionary());
+        let mut world = Self {
+            ui,
+            app,
+            tool: None,
+            disk: BTreeMap::new(),
+        };
+        world.settle();
+        world
+    }
+    /// Runs until nothing is left to do, serving what the app asks of the disk.
+    fn settle(&mut self) {
+        loop {
+            let now = self.ui.backend().clock;
+            let mut any = false;
+            loop {
+                match self.ui.wait(now).unwrap() {
+                    Event::Timeout => break,
+                    event => {
+                        any = true;
+                        self.app.handle(&mut self.ui, event);
+                    }
+                }
+            }
+            if let Some(window) = &mut self.tool {
+                window.backend_mut().clock = now;
+                self.app.sync_tool(&self.ui, window);
+                loop {
+                    let event = window.wait(now).unwrap();
+                    any |= event != Event::Timeout;
+                    self.app.handle_tool(&mut self.ui, window, event);
+                    if event == Event::Timeout || !self.app.tool_open() {
+                        break;
+                    }
+                }
+            }
+            if !self.app.tool_open() {
+                self.tool = None;
+            }
+            let requests = self.app.take_requests();
+            any |= !requests.is_empty();
+            for request in requests {
+                self.serve(request);
+            }
+            if !any {
+                return;
+            }
+        }
+    }
+    fn serve(&mut self, request: Request) {
+        match request {
+            Request::OpenTool(tool) => {
+                let (width, height) = tool.size();
+                let options = UiOptions { width, height, scale: 1, text: text_system(), intl: Intl::new(&["en"]) };
+                let mut window = Ui::open(Headless::default(), options).unwrap();
+                self.app.tool_opened(&mut self.ui, &mut window, tool);
+                self.tool = Some(window);
+            }
+            Request::ListFiles(folder) => {
+                let prefix = if folder.is_empty() { String::new() } else { format!("{folder}/") };
+                let mut found = BTreeMap::new();
+                for path in self.disk.keys() {
+                    if let Some(below) = path.strip_prefix(&prefix) {
+                        match below.split_once('/') {
+                            Some((directory, _)) => found.insert(directory.to_string(), true),
+                            None => found.insert(below.to_string(), false),
+                        };
+                    }
+                }
+                let entries = found.into_iter().map(|(name, is_directory)| FileEntry { name, is_directory }).collect();
+                let window = self.tool.as_mut().unwrap();
+                self.app.files_listed(window, &folder, entries);
+            }
+            Request::Open(path) => match self.disk.get(&path).cloned() {
+                Some(bytes) => {
+                    let text = String::from_utf8(bytes).unwrap();
+                    let autosave = self
+                        .disk
+                        .get(&oscar_scrawl::autosave_path(Some(&path)))
+                        .map(|b| String::from_utf8(b.clone()).unwrap());
+                    self.app.opened(&mut self.ui, &path, &text, autosave);
+                }
+                None => self.app.open_failed(&mut self.ui, &path, &oscar_scrawl::Failure::Other("no".into())),
+            },
+            Request::Save { path, text, backup } => {
+                if let Some((backup, previous)) = backup {
+                    self.disk.insert(backup, previous.into_bytes());
+                }
+                self.disk.insert(path.clone(), text.clone().into_bytes());
+                self.app.saved(&mut self.ui, &path, &text);
+            }
+            Request::Autosave { path, text } => {
+                self.disk.insert(path, text.into_bytes());
+            }
+            Request::DropAutosave(path) => {
+                self.disk.remove(&path);
+            }
+            Request::ReadPicture(path) => {
+                let bytes = self.disk.get(&path).cloned();
+                self.app.picture_read(&mut self.ui, &path, bytes.as_deref());
+            }
+            Request::CopyPicture { from, to } => match self.disk.get(&from).cloned() {
+                Some(bytes) => {
+                    self.disk.insert(to.clone(), bytes);
+                    self.app.picture_copied(&mut self.ui, Some(&to), &from);
+                }
+                None => self.app.picture_copied(&mut self.ui, None, &from),
+            },
+            Request::SaveWords(text) => {
+                self.disk.insert(oscar_scrawl::WORDS_FILE.into(), text.into_bytes());
+            }
+        }
+    }
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            let key = if c == '\n' { Key::Enter } else { Key::Character(c) };
+            self.ui.input(Input::Key { key, mods: Mods::default() });
+            self.settle();
+        }
+    }
+    fn press(&mut self, key: Key, mods: u8) {
+        self.ui.input(Input::Key { key, mods: Mods(mods) });
+        self.settle();
+    }
+    fn shortcut(&mut self, c: char) {
+        self.press(Key::Character(c), Mods::SUPER);
+    }
+    fn click(&mut self, x: i32, y: i32) {
+        self.ui.input(Input::Pointer { x, y, down: true });
+        self.ui.input(Input::Pointer { x, y, down: false });
+        self.settle();
+    }
+    fn click_named(&mut self, role: Role, name: &str) {
+        let info = self
+            .ui
+            .describe()
+            .into_iter()
+            .find(|i| i.role == role && i.name == name && i.rect.w != 0)
+            .unwrap_or_else(|| panic!("no {name}"));
+        self.click(info.rect.x + info.rect.w as i32 / 2, info.rect.y + info.rect.h as i32 / 2);
+    }
+    fn has(&mut self, role: Role, name: &str) -> bool {
+        self.ui.find(role, name).is_some_and(|i| i.rect.w != 0)
+    }
+    fn status(&mut self) -> String {
+        self.ui.summary()
+    }
+    fn after(&mut self, nanos: u64) {
+        self.ui.backend_mut().clock += nanos;
+        let deadline = self.app.deadline();
+        if deadline != u64::MAX && self.ui.backend().clock >= deadline {
+            self.app.handle(&mut self.ui, Event::Timeout);
+        }
+        self.settle();
+    }
+    fn screenshot(&mut self, name: &str) {
+        self.ui.frame().unwrap();
+        write_png(&self.ui, name);
+    }
+    /// Takes up the Tools menu by its access letter, and then the item by its own.
+    fn tool_menu(&mut self, letter: char) {
+        self.ui.input(Input::Key { key: Key::Character('t'), mods: Mods(Mods::ALT) });
+        self.settle();
+        self.press(Key::Character(letter), 0);
+    }
+    fn tool(&mut self) -> &mut Ui<Headless> {
+        self.tool.as_mut().expect("a tool window")
+    }
+    /// Clicks a button in the tool's window.
+    fn press_in_tool(&mut self, name: &str) {
+        let tool = self.tool();
+        let button = tool.find(Role::Button, name).unwrap();
+        let (x, y) = (button.rect.x + 4, button.rect.y + 4);
+        tool.input(Input::Pointer { x, y, down: true });
+        tool.input(Input::Pointer { x, y, down: false });
+        self.settle();
+    }
+    fn type_in_tool(&mut self, text: &str) {
+        for c in text.chars() {
+            let key = if c == '\n' { Key::Enter } else { Key::Character(c) };
+            self.tool().input(Input::Key { key, mods: Mods::default() });
+            self.settle();
+        }
+    }
+    fn tool_file_name(&mut self) -> String {
+        self.tool().find(Role::TextField, "File name:").unwrap().value
+    }
+    fn tool_field(&mut self) -> String {
+        self.tool().find(Role::TextField, "Replace with:").unwrap().value
+    }
+    fn open(&mut self, path: &str, text: &str) {
+        self.disk.insert(path.into(), text.as_bytes().to_vec());
+        self.serve(Request::Open(path.into()));
+        self.settle();
+    }
+}
+
+const LETTER: &str = "---\nfont: TeX Gyre Termes 12\n---\n\n# Spring plans\n\nDear Jean,\n\nI hope this note finds you well. I am writing to share our **spring plans** and to see if you can recieve the materials next week. We will be planting the *new* varieties in early April, and I would like your [input]{.underline} on the schedule.\n\n[The garden is ready at last.]{font=\"TeX Gyre Heros\" size=14}\n\nHere are the next steps:\n\n- Review the seed order and confirm quantities.\n- Arrange for delivery by March 28.\n- Let me know if we should add compost.\n\nI look forward to your thoughts. We can meet in person[^1] if that is easier.\n\n::: {align=right}\nBest regards,\\\nOscar\n:::\n\n[^1]: At the campus office.\n";
+
+#[test]
+fn typing_makes_a_document() {
+    let mut world = World::new();
+    world.type_text("Hello there");
+    assert_eq!(world.app.text(), "Hello there");
+    assert_eq!(world.app.word_count(), 2);
+    assert!(world.app.is_changed());
+    world.press(Key::Enter, 0);
+    world.type_text("second");
+    assert_eq!(world.app.text(), "Hello there\n\nsecond");
+    assert_eq!(world.app.word_count(), 3);
+}
+
+#[test]
+fn the_shot_of_a_real_letter() {
+    let mut world = World::new();
+    world.open("letter.md", LETTER);
+    let text = world.status();
+    assert!(text.contains("Page 1 of 1"), "{text}");
+    world.screenshot("01-main");
+    world.shortcut('m');
+    assert!(world.app.pane_shown());
+    world.screenshot("02-markdown");
+    world.shortcut('m');
+    world.ui.input(Input::Key { key: Key::Character('o'), mods: Mods(Mods::ALT) });
+    world.settle();
+    world.screenshot("03-format-menu");
+    world.press(Key::Escape, 0);
+    world.shortcut(';');
+    assert!(world.status().contains("receive"), "{}", world.status());
+    world.screenshot("04-spelling");
+}
+
+#[test]
+fn shortcuts_format_and_toolbar_shows_it() {
+    let mut world = World::new();
+    world.type_text("one two");
+    world.shortcut('a');
+    world.shortcut('b');
+    assert_eq!(world.app.text(), "**one two**");
+    assert!(world.ui.find(Role::Button, "Bold").unwrap().value == "on");
+    world.shortcut('z');
+    assert_eq!(world.app.text(), "one two");
+}
+
+#[test]
+fn bold_with_no_selection_applies_to_what_is_typed_next() {
+    let mut world = World::new();
+    world.type_text("a ");
+    world.shortcut('b');
+    assert!(world.ui.find(Role::Button, "Bold").unwrap().value == "on");
+    world.type_text("bee");
+    world.shortcut('b');
+    world.type_text(" c");
+    assert_eq!(world.app.text(), "a **bee** c");
+}
+
+#[test]
+fn alt_opens_a_menu_and_the_keyboard_works_it() {
+    let mut world = World::new();
+    world.type_text("words");
+    world.shortcut('a');
+    world.ui.input(Input::Key { key: Key::Character('o'), mods: Mods(Mods::ALT) });
+    world.settle();
+    assert!(world.ui.summary().contains("Bold"), "{}", world.ui.summary());
+    // Its access letter chooses an item.
+    world.press(Key::Character('i'), 0);
+    assert_eq!(world.app.text(), "*words*");
+}
+
+#[test]
+fn arrows_move_from_menu_to_menu() {
+    let mut world = World::new();
+    world.ui.input(Input::Key { key: Key::Character('f'), mods: Mods(Mods::ALT) });
+    world.settle();
+    assert!(world.ui.summary().contains("Save As"), "{}", world.ui.summary());
+    world.press(Key::Right, 0);
+    assert!(world.ui.summary().contains("Select All"), "{}", world.ui.summary());
+    world.press(Key::Left, 0);
+    world.press(Key::Left, 0);
+    assert!(world.ui.summary().contains("Next Misspelling"), "{}", world.ui.summary());
+    world.press(Key::Escape, 0);
+    assert!(!world.ui.summary().contains("Next Misspelling"));
+}
+
+#[test]
+fn saving_writes_the_file_and_keeps_the_last_version() {
+    let mut world = World::new();
+    world.open("a.md", "first\n");
+    world.press(Key::Home, Mods::CTRL);
+    world.type_text("new ");
+    world.shortcut('s');
+    assert_eq!(world.disk["a.md"], b"new first\n");
+    assert_eq!(world.disk[".a.md.bak"], b"first\n");
+    assert!(!world.app.is_changed());
+}
+
+fn write_png(ui: &Ui<Headless>, name: &str) {
+    let canvas = ui.canvas();
+    let (width, height) = (canvas.width(), canvas.height());
+    let bytes: Vec<u8> = canvas.pixels().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    let directory = desktop().join("target/scrawl-shots");
+    fs::create_dir_all(&directory).unwrap();
+    let file = fs::File::create(directory.join(format!("{name}.png"))).unwrap();
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header().unwrap().write_image_data(&bytes).unwrap();
+}
+
+#[test]
+fn the_word_count_window_follows_the_document() {
+    let mut world = World::new();
+    world.type_text("one two three\nfour");
+    world.tool_menu('w');
+    let tool = world.tool();
+    tool.frame().unwrap();
+    let summary = tool.summary();
+    assert!(summary.contains("Label \"4\""), "{summary}");
+    write_png(world.tool(), "09-word-count");
+    world.type_text(" five");
+    let summary = world.tool().summary();
+    assert!(summary.contains("Label \"5\""), "{summary}");
+    assert!(summary.contains("Label \"2\""), "two paragraphs: {summary}");
+    world.press_in_tool("Close");
+    assert!(world.tool.is_none());
+    assert_eq!(world.app.text(), "one two three\n\nfour five");
+}
+
+#[test]
+fn escape_closes_a_tool_window() {
+    let mut world = World::new();
+    world.tool_menu('w');
+    world.tool().input(Input::Key { key: Key::Escape, mods: Mods(0) });
+    world.settle();
+    assert!(world.tool.is_none());
+}
+
+#[test]
+fn another_tool_replaces_the_one_open() {
+    let mut world = World::new();
+    world.tool_menu('w');
+    assert!(world.tool().find(Role::Button, "Skip Once").is_none());
+    world.tool_menu('s');
+    assert!(world.tool().find(Role::Button, "Skip Once").is_some());
+}
+
+#[test]
+fn the_spelling_window_goes_through_the_document() {
+    let mut world = World::new();
+    world.type_text("teh cat recieve dogg zzzqqq teh");
+    world.press(Key::Home, Mods::CTRL);
+    world.tool_menu('s');
+    let tool = world.tool();
+    tool.frame().unwrap();
+    let summary = tool.summary();
+    assert!(summary.contains("teh"), "{summary}");
+    assert_eq!(world.tool_field(), "the");
+    write_png(world.tool(), "10-spelling");
+    world.screenshot("11-spelling-page");
+    // Enter takes what's in the field.
+    world.tool().input(Input::Key { key: Key::Enter, mods: Mods(0) });
+    world.settle();
+    assert_eq!(world.app.text(), "the cat recieve dogg zzzqqq teh");
+    assert!(world.tool().summary().contains("recieve"));
+    // Typing there replaces the suggestion.
+    for c in "received".chars() {
+        world.tool().input(Input::Key { key: Key::Character(c), mods: Mods::default() });
+        world.settle();
+    }
+    world.press_in_tool("Replace");
+    assert_eq!(world.app.text(), "the cat received dogg zzzqqq teh");
+    world.press_in_tool("Skip Once");
+    assert!(world.tool().summary().contains("zzzqqq"));
+    world.press_in_tool("Add");
+    assert!(world.disk[oscar_scrawl::WORDS_FILE].starts_with(b"zzzqqq"));
+    assert!(world.tool().summary().contains("teh"));
+    // It doesn't go round again.
+    world.press_in_tool("Skip Always");
+    let summary = world.tool().summary();
+    assert!(summary.contains("No more misspelled words"), "{summary}");
+    write_png(world.tool(), "12-spelling-done");
+    // And with nothing to ask, Replace does nothing.
+    world.press_in_tool("Replace");
+    assert_eq!(world.app.text(), "the cat received dogg zzzqqq teh");
+    world.press_in_tool("Close");
+    assert!(world.tool.is_none());
+}
+
+#[test]
+fn choosing_a_suggestion_fills_in_the_replacement() {
+    let mut world = World::new();
+    world.type_text("recieve");
+    world.tool_menu('s');
+    let tool = world.tool();
+    tool.frame().unwrap();
+    let heading = tool.find(Role::Label, "Suggestions:").unwrap().rect;
+    let first = tool.find(Role::TextField, "Replace with:").unwrap().value;
+    // The second row down.
+    let (x, y) = (heading.x + 8, heading.y + heading.h as i32 + 34);
+    tool.input(Input::Pointer { x, y, down: true });
+    tool.input(Input::Pointer { x, y, down: false });
+    world.settle();
+    let chosen = world.tool_field();
+    assert!(!chosen.is_empty() && chosen != first, "{chosen}");
+}
+
+#[test]
+fn the_spelling_window_keeps_up_with_edits_on_the_page() {
+    let mut world = World::new();
+    world.type_text("teh cat recieve");
+    world.tool_menu('s');
+    assert!(world.tool().summary().contains("teh"));
+    // The user fixes it on the page. The window won't take the caret from them, and moves on when asked.
+    world.press(Key::Home, Mods::CTRL);
+    world.type_text("xx ");
+    world.press_in_tool("Replace");
+    assert_eq!(world.app.text(), "xx teh cat recieve");
+    assert!(world.tool().summary().contains("Not found"));
+}
+
+#[test]
+fn a_shortcut_in_a_tool_window_reaches_the_document() {
+    let mut world = World::new();
+    world.open("a.md", "first\n");
+    world.press(Key::End, 0);
+    world.type_text("x");
+    world.tool_menu('w');
+    world.tool().input(Input::Key { key: Key::Character('s'), mods: Mods(Mods::SUPER) });
+    world.settle();
+    assert_eq!(world.disk["a.md"], b"firstx\n");
+    assert!(world.tool.is_some());
+}
+
+#[test]
+fn no_room_for_a_tool_says_so() {
+    let mut world = World::new();
+    world.app.tool_refused(&mut world.ui, ToolKind::Spelling);
+    assert!(world.status().contains("No room for another window"));
+}
+
+/// Where a row of the Open window's list is, in that window.
+fn file_row(world: &mut World, row: i32) -> (i32, i32) {
+    let tool = world.tool();
+    tool.frame().unwrap();
+    let list = tool.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    (list.x + 8, list.y + 12 + 24 * row)
+}
+
+fn click_file(world: &mut World, row: i32, times: u32) {
+    let (x, y) = file_row(world, row);
+    for _ in 0..times {
+        let tool = world.tool();
+        tool.input(Input::Pointer { x, y, down: true });
+        tool.input(Input::Pointer { x, y, down: false });
+        world.settle();
+    }
+    // The next press isn't part of a double click.
+    world.after(1_000_000_000);
+}
+
+fn files_shown(world: &mut World) -> String {
+    world.tool().describe().into_iter().find(|i| i.role == Role::Menu).unwrap().name
+}
+
+fn with_files() -> World {
+    let mut world = World::new();
+    for path in ["b.md", "A.md", ".b.md.autosave", ".scrawl-words", "drafts/c.md", "drafts/old/d.md"] {
+        world.disk.insert(path.into(), format!("text of {path}\n").into_bytes());
+    }
+    world
+}
+
+#[test]
+fn open_lists_the_folder() {
+    let mut world = with_files();
+    world.shortcut('o');
+    // Folders first, in order regardless of case, and nothing hidden.
+    assert_eq!(files_shown(&mut world), "drafts/\nA.md\nb.md");
+    write_png(world.tool(), "13-open");
+    assert!(world.tool().find(Role::Label, "/").is_some());
+}
+
+#[test]
+fn a_click_and_open_opens_the_file() {
+    let mut world = with_files();
+    world.shortcut('o');
+    click_file(&mut world, 2, 1);
+    assert_eq!(world.tool().find(Role::TextField, "File name:").unwrap().value, "b.md");
+    world.press_in_tool("Open");
+    assert!(world.tool.is_none());
+    assert_eq!(world.app.path(), Some("b.md"));
+    assert_eq!(world.app.text(), "text of b.md\n");
+}
+
+#[test]
+fn double_clicks_go_into_folders_and_open_files() {
+    let mut world = with_files();
+    world.shortcut('o');
+    click_file(&mut world, 0, 2);
+    assert_eq!(files_shown(&mut world), "../\nold/\nc.md");
+    assert!(world.tool().find(Role::Label, "/drafts").is_some());
+    write_png(world.tool(), "14-open-folder");
+    // Further down, and back up.
+    click_file(&mut world, 1, 2);
+    assert_eq!(files_shown(&mut world), "../\nd.md");
+    click_file(&mut world, 0, 2);
+    assert_eq!(files_shown(&mut world), "../\nold/\nc.md");
+    click_file(&mut world, 2, 2);
+    assert_eq!(world.app.path(), Some("drafts/c.md"));
+    assert!(world.tool.is_none());
+}
+
+#[test]
+fn open_starts_where_the_document_is() {
+    let mut world = with_files();
+    world.open("drafts/c.md", "text\n");
+    world.shortcut('o');
+    assert_eq!(files_shown(&mut world), "../\nold/\nc.md");
+    click_file(&mut world, 0, 2);
+    assert_eq!(files_shown(&mut world), "drafts/\nA.md\nb.md");
+}
+
+#[test]
+fn typing_a_name_in_open_works_from_the_folder_shown() {
+    let mut world = with_files();
+    world.shortcut('o');
+    click_file(&mut world, 0, 2);
+    for key in "c.md".chars().map(Key::Character).chain([Key::Enter]) {
+        world.tool().input(Input::Key { key, mods: Mods::default() });
+        world.settle();
+    }
+    assert_eq!(world.app.path(), Some("drafts/c.md"));
+}
+
+#[test]
+fn enter_on_a_selected_folder_goes_in() {
+    let mut world = with_files();
+    world.shortcut('o');
+    click_file(&mut world, 0, 1);
+    world.tool().input(Input::Key { key: Key::Enter, mods: Mods::default() });
+    world.settle();
+    assert_eq!(files_shown(&mut world), "../\nold/\nc.md");
+}
+
+#[test]
+fn cancelling_open_changes_nothing() {
+    let mut world = with_files();
+    world.type_text("kept");
+    world.shortcut('o');
+    world.tool().input(Input::Key { key: Key::Escape, mods: Mods::default() });
+    world.settle();
+    assert!(world.tool.is_none());
+    assert_eq!(world.app.text(), "kept");
+    assert_eq!(world.app.path(), None);
+}
+
+#[test]
+fn opening_a_file_over_unsaved_changes_asks_first() {
+    let mut world = with_files();
+    world.shortcut('o');
+    // The window doesn't stop the page being edited, so it's asked when the file's chosen.
+    world.type_text("unsaved");
+    click_file(&mut world, 2, 2);
+    assert!(world.tool.is_none());
+    assert_eq!(world.app.text(), "unsaved");
+    world.click_named(Role::Button, "Cancel");
+    assert_eq!(world.app.text(), "unsaved");
+    world.shortcut('o');
+    click_file(&mut world, 2, 2);
+    world.click_named(Role::Button, "Discard");
+    assert_eq!(world.app.path(), Some("b.md"));
+    assert_eq!(world.app.text(), "text of b.md\n");
+}
+
+#[test]
+fn save_as_goes_to_the_folder_shown_keeping_the_name() {
+    let mut world = with_files();
+    world.type_text("new");
+    world.shortcut('s');
+    assert_eq!(files_shown(&mut world), "drafts/\nA.md\nb.md");
+    click_file(&mut world, 0, 2);
+    assert_eq!(world.tool_file_name(), "untitled.md");
+    // Typing still replaces only the name.
+    world.type_in_tool("letter\n");
+    assert_eq!(world.disk["drafts/letter.md"], b"new");
+    assert_eq!(world.app.path(), Some("drafts/letter.md"));
+}
+
+#[test]
+fn enter_on_a_folder_in_save_as_goes_in_and_keeps_the_name() {
+    let mut world = with_files();
+    world.type_text("new");
+    world.shortcut('s');
+    click_file(&mut world, 0, 1);
+    assert_eq!(world.tool_file_name(), "untitled.md");
+    world.type_in_tool("\n");
+    assert_eq!(files_shown(&mut world), "../\nold/\nc.md");
+    assert!(world.tool.is_some());
+    world.type_in_tool("\n");
+    assert_eq!(world.disk["drafts/untitled.md"], b"new");
+}
+
+#[test]
+fn save_as_over_another_file_asks_first() {
+    let mut world = with_files();
+    world.type_text("new");
+    world.shortcut('s');
+    click_file(&mut world, 2, 1);
+    assert_eq!(world.tool_file_name(), "b.md");
+    world.press_in_tool("Save");
+    // Nothing's written yet, and the window says what would go.
+    assert_eq!(world.disk["b.md"], b"text of b.md\n");
+    assert!(world.tool().summary().contains("Replace"), "{}", world.tool().summary());
+    write_png(world.tool(), "15-replace");
+    // Changing the name is a new question, and the button says Save again.
+    let field = world.tool().find(Role::TextField, "File name:").unwrap().rect;
+    let tool = world.tool();
+    tool.input(Input::Pointer { x: field.x + 4, y: field.y + 4, down: true });
+    tool.input(Input::Pointer { x: field.x + 4, y: field.y + 4, down: false });
+    world.settle();
+    world.type_in_tool("x");
+    assert!(world.tool().find(Role::Button, "Save").is_some());
+    assert!(world.tool().find(Role::Button, "Replace").is_none());
+    world.tool().input(Input::Key { key: Key::Character('a'), mods: Mods(Mods::SUPER) });
+    world.settle();
+    world.type_in_tool("b.md\n");
+    assert_eq!(world.disk["b.md"], b"text of b.md\n");
+    world.press_in_tool("Replace");
+    assert_eq!(world.disk["b.md"], b"new");
+    assert!(world.tool.is_none());
+}
+
+#[test]
+fn typing_the_extension_too_still_asks_before_replacing() {
+    let mut world = with_files();
+    world.type_text("new");
+    world.shortcut('s');
+    world.type_in_tool("b.md\n");
+    assert_eq!(world.disk["b.md"], b"text of b.md\n");
+    assert!(world.tool().find(Role::Button, "Replace").is_some());
+}
+
+#[test]
+fn saving_as_the_documents_own_name_doesnt_ask() {
+    let mut world = with_files();
+    world.open("A.md", "text\n");
+    world.press(Key::End, 0);
+    world.type_text("x");
+    world.press(Key::Character('s'), Mods::SUPER | Mods::SHIFT);
+    world.type_in_tool("\n");
+    assert_eq!(world.disk["A.md"], b"textx\n");
+    assert!(world.tool.is_none());
+}
+
+#[test]
+fn insert_picture_lists_pictures_and_folders() {
+    let mut world = with_files();
+    world.open("a.md", "text\n");
+    for path in ["can.png", "BIG.JPG", "notes.txt"] {
+        world.disk.insert(path.into(), b"picture".to_vec());
+    }
+    world.ui.input(Input::Key { key: Key::Character('i'), mods: Mods(Mods::ALT) });
+    world.settle();
+    world.press(Key::Character('p'), 0);
+    assert_eq!(files_shown(&mut world), "drafts/\nBIG.JPG\ncan.png");
+    assert!(world.tool().find(Role::Button, "Insert").is_some());
+    write_png(world.tool(), "16-insert-picture");
+    click_file(&mut world, 2, 2);
+    assert!(world.tool.is_none());
+    assert!(world.app.text().contains("a.assets/can.png"), "{}", world.app.text());
+    assert!(world.disk.contains_key("a.assets/can.png"));
+}
+
+#[test]
+fn insert_picture_still_asks_for_a_saved_document_first() {
+    let mut world = with_files();
+    world.ui.input(Input::Key { key: Key::Character('i'), mods: Mods(Mods::ALT) });
+    world.settle();
+    world.press(Key::Character('p'), 0);
+    assert!(world.tool.is_none());
+    assert!(world.status().contains("Save the document"), "{}", world.status());
+}
+
+#[test]
+fn with_no_room_for_the_window_save_as_and_picture_ask_for_a_path() {
+    let mut world = World::new();
+    world.type_text("hi");
+    world.app.tool_refused(&mut world.ui, ToolKind::SaveAs);
+    world.settle();
+    let field = world.ui.find(Role::TextField, "File path").unwrap();
+    assert_eq!(field.value, "untitled.md");
+    world.type_text("notes.md\n");
+    assert_eq!(world.disk["notes.md"], b"hi");
+    world.app.tool_refused(&mut world.ui, ToolKind::Picture);
+    world.settle();
+    assert!(world.has(Role::TextField, "File path"));
+}
+
+#[test]
+fn with_no_room_for_the_window_open_asks_for_a_path() {
+    let mut world = with_files();
+    world.app.tool_refused(&mut world.ui, ToolKind::Open);
+    world.settle();
+    world.type_text("b.md\n");
+    assert_eq!(world.app.path(), Some("b.md"));
+}
+
+#[test]
+fn save_as_asks_where() {
+    let mut world = World::new();
+    world.type_text("hi");
+    world.shortcut('s');
+    assert_eq!(world.tool_file_name(), "untitled.md");
+    // Only the name is selected, so that typing a new one keeps the extension.
+    write_png(world.tool(), "06-save-as");
+    world.type_in_tool("notes\n");
+    assert!(world.tool.is_none());
+    assert_eq!(world.disk["notes.md"], b"hi");
+    assert_eq!(world.app.path(), Some("notes.md"));
+}
+
+#[test]
+fn saving_again_elsewhere_starts_from_the_current_name() {
+    let mut world = World::new();
+    world.open("dir/first.md", "hi");
+    world.press(Key::Character('s'), Mods::SUPER | Mods::SHIFT);
+    assert_eq!(world.tool_file_name(), "first.md");
+    assert!(world.tool().find(Role::Label, "/dir").is_some());
+    world.type_in_tool("second\n");
+    assert_eq!(world.disk["dir/second.md"], b"hi");
+}
+
+#[test]
+fn typing_the_extension_too_doesnt_double_it() {
+    let mut world = World::new();
+    world.type_text("hi");
+    world.shortcut('s');
+    world.type_in_tool("notes.md\n");
+    assert_eq!(world.disk["notes.md"], b"hi");
+}
+
+#[test]
+fn the_saved_message_goes_when_the_text_changes() {
+    let mut world = World::new();
+    world.open("a.md", "first\n");
+    world.press(Key::End, 0);
+    world.type_text("x");
+    world.shortcut('s');
+    assert!(world.status().contains("Saved") && world.status().contains("a.md"), "{}", world.status());
+    world.screenshot("07-saved");
+    // At the far end of the status bar, stopping where the page's scrollbar starts.
+    let canvas = world.ui.canvas();
+    let (width, height) = (canvas.width() as usize, canvas.height() as usize);
+    let edge = width - world.ui.theme().scrollbar as usize;
+    let dark = |x: usize, y: usize| canvas.pixels()[y * width + x] & 0xff < 0x40;
+    assert!((height - 20..height - 4).any(|y| (edge - 8..edge).any(|x| dark(x, y))));
+    assert!(!(height - 20..height - 4).any(|y| (edge..width - 2).any(|x| dark(x, y))));
+    assert!(!(height - 20..height - 4).any(|y| (width / 2..edge - 90).any(|x| dark(x, y))));
+    world.type_text("y");
+    assert!(!world.status().contains("Saved"), "{}", world.status());
+}
+
+#[test]
+fn a_tool_says_what_it_is_when_the_pointer_rests_on_it() {
+    let mut world = World::new();
+    let bold = world.ui.find(Role::Button, "Bold").unwrap();
+    let (x, y) = (bold.rect.x + 4, bold.rect.y + 4);
+    world.ui.input(Input::Pointer { x, y, down: false });
+    world.settle();
+    assert_eq!(world.ui.tooltip(), None);
+    world.ui.backend_mut().clock += 700_000_000;
+    world.settle();
+    assert_eq!(world.ui.tooltip(), Some("Bold  Cmd+B"));
+    world.screenshot("08-tooltip");
+    assert_eq!(world.ui.backend().pixels, world.ui.canvas().pixels());
+    // Moving within the control leaves it up, and off the control takes it away.
+    world.ui.input(Input::Pointer { x: x + 1, y, down: false });
+    world.settle();
+    assert_eq!(world.ui.tooltip(), Some("Bold  Cmd+B"));
+    world.ui.input(Input::Pointer { x: 400, y: 300, down: false });
+    world.settle();
+    assert_eq!(world.ui.tooltip(), None);
+    world.ui.frame().unwrap();
+    assert_eq!(world.ui.backend().pixels, world.ui.canvas().pixels());
+}
+
+#[test]
+fn a_tooltip_goes_away_for_anything_the_user_does() {
+    let mut world = World::new();
+    let bold = world.ui.find(Role::Button, "Bold").unwrap();
+    let (x, y) = (bold.rect.x + 4, bold.rect.y + 4);
+    let rest = |world: &mut World| {
+        world.ui.input(Input::Pointer { x: 400, y: 300, down: false });
+        world.ui.input(Input::Pointer { x, y, down: false });
+        world.settle();
+        world.ui.backend_mut().clock += 700_000_000;
+        world.settle();
+        assert!(world.ui.tooltip().is_some());
+    };
+    rest(&mut world);
+    world.type_text("a");
+    assert_eq!(world.ui.tooltip(), None);
+    assert_eq!(world.app.text(), "a");
+    // Pressing it doesn't bring the tooltip back while the pointer stays there.
+    rest(&mut world);
+    world.click(x, y);
+    assert_eq!(world.ui.tooltip(), None);
+    world.ui.backend_mut().clock += 700_000_000;
+    world.settle();
+    assert_eq!(world.ui.tooltip(), None);
+    // And it doesn't stay for good if the pointer has left the window.
+    rest(&mut world);
+    world.ui.backend_mut().clock += 7_000_000_000;
+    world.settle();
+    assert_eq!(world.ui.tooltip(), None);
+}
+
+#[test]
+fn a_tooltip_stays_on_the_window() {
+    let mut world = World::new();
+    let last = world.ui.find(Role::Button, "Align Right").unwrap();
+    world.ui.input(Input::Pointer { x: last.rect.x + 4, y: last.rect.y + 4, down: false });
+    world.settle();
+    world.ui.backend_mut().clock += 700_000_000;
+    world.settle();
+    assert_eq!(world.ui.tooltip(), Some("Align Right"));
+}
+
+#[test]
+fn a_tooltip_doesnt_cover_an_open_menu() {
+    let mut world = World::new();
+    let bold = world.ui.find(Role::Button, "Bold").unwrap();
+    world.ui.input(Input::Pointer { x: bold.rect.x + 4, y: bold.rect.y + 4, down: false });
+    world.ui.input(Input::Key { key: Key::Character('f'), mods: Mods(Mods::ALT) });
+    world.settle();
+    world.ui.backend_mut().clock += 700_000_000;
+    world.settle();
+    assert_eq!(world.ui.tooltip(), None);
+}
+
+#[test]
+fn autosave_goes_beside_the_file_after_a_pause_and_a_save_removes_it() {
+    let mut world = World::new();
+    world.open("a.md", "first\n");
+    world.press(Key::Home, Mods::CTRL);
+    world.type_text("x");
+    assert!(!world.disk.contains_key(".a.md.autosave"));
+    world.after(oscar_scrawl::AUTOSAVE_AFTER + 1);
+    assert_eq!(world.disk[".a.md.autosave"], b"xfirst\n");
+    assert_eq!(world.disk["a.md"], b"first\n");
+    world.shortcut('s');
+    assert!(!world.disk.contains_key(".a.md.autosave"));
+}
+
+#[test]
+fn undoing_back_to_what_is_saved_removes_the_autosave() {
+    let mut world = World::new();
+    world.open("a.md", "first\n");
+    world.press(Key::Home, Mods::CTRL);
+    world.type_text("x");
+    world.after(oscar_scrawl::AUTOSAVE_AFTER + 1);
+    assert!(world.disk.contains_key(".a.md.autosave"));
+    world.shortcut('z');
+    assert!(!world.app.is_changed());
+    assert!(!world.disk.contains_key(".a.md.autosave"));
+}
+
+#[test]
+fn the_status_bar_and_ruler_are_right_before_anything_is_typed() {
+    let mut world = World::new();
+    assert!(world.status().contains("Page 1 of 1"), "{}", world.status());
+    assert!(world.status().contains("Words 0"), "{}", world.status());
+    world.screenshot("00-new");
+}
+
+#[test]
+fn an_autosave_newer_than_the_file_is_offered_back() {
+    let mut world = World::new();
+    world.disk.insert(".a.md.autosave".into(), b"unsaved work\n".to_vec());
+    world.open("a.md", "saved\n");
+    assert_eq!(world.app.text(), "saved\n");
+    assert!(world.has(Role::Button, "Restore"));
+    world.click_named(Role::Button, "Restore");
+    assert_eq!(world.app.text(), "unsaved work\n");
+    assert!(world.app.is_changed());
+    // And undo goes back to what the file said.
+    world.shortcut('z');
+    assert_eq!(world.app.text(), "saved\n");
+}
+
+#[test]
+fn an_autosave_can_be_discarded() {
+    let mut world = World::new();
+    world.disk.insert(".a.md.autosave".into(), b"unsaved work\n".to_vec());
+    world.open("a.md", "saved\n");
+    world.click_named(Role::Button, "Don't Restore");
+    assert_eq!(world.app.text(), "saved\n");
+    assert!(!world.disk.contains_key(".a.md.autosave"));
+}
+
+#[test]
+fn closing_with_unsaved_changes_asks() {
+    let mut world = World::new();
+    world.type_text("x");
+    world.ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    world.settle();
+    assert!(!world.app.closed);
+    world.click_named(Role::Button, "Discard");
+    assert!(world.app.closed);
+}
+
+#[test]
+fn the_markdown_pane_shows_the_file_and_edits_it() {
+    let mut world = World::new();
+    world.open("a.md", "one **two**\n");
+    world.shortcut('m');
+    let pane = world.ui.find(Role::TextField, "Markdown Source").unwrap();
+    assert_eq!(pane.value, "one **two**\n");
+    world.click(pane.rect.x + 60, pane.rect.y + 12);
+    world.press(Key::End, 0);
+    world.type_text(" three");
+    assert_eq!(world.app.text(), "one **two** three\n");
+    let page = world.ui.find(Role::TextField, "Page").unwrap();
+    assert_eq!(page.value, "one two three");
+    // What the page does shows there too.
+    let page_rect = page.rect;
+    world.click(page_rect.x + page_rect.w as i32 / 2, page_rect.y + 90);
+    world.type_text("!");
+    let pane = world.ui.find(Role::TextField, "Markdown Source").unwrap();
+    assert!(pane.value.contains('!'), "{}", pane.value);
+    // Typing markup in the pane is markup.
+    world.click(pane.rect.x + 60, pane.rect.y + 12);
+    world.press(Key::Home, 0);
+    world.type_text("# ");
+    assert!(world.app.text().starts_with("# "));
+}
+
+#[test]
+fn misspelled_words_are_marked_and_fixed_from_the_menu() {
+    let mut world = World::new();
+    world.type_text("I recieve teh mail");
+    let wrong = world.app.misspelled();
+    assert!(wrong.contains("recieve") && wrong.contains("teh"), "{wrong:?}");
+    assert_eq!(wrong.len(), 2);
+    world.press(Key::Home, Mods::CTRL);
+    world.shortcut(';');
+    assert!(world.ui.summary().contains("receive"), "{}", world.ui.summary());
+    world.press(Key::Enter, 0);
+    // Nothing's highlighted yet by the keyboard's arrow? The first choice is, as it opened by key.
+    assert_eq!(world.app.text(), "I receive teh mail");
+}
+
+#[test]
+fn a_word_can_be_added_and_is_remembered() {
+    let mut world = World::new();
+    world.type_text("Scrawlish thing");
+    assert!(world.app.misspelled().contains("Scrawlish"));
+    world.press(Key::Home, Mods::CTRL);
+    world.shortcut(';');
+    world.press(Key::Character('a'), 0);
+    assert!(world.app.misspelled().is_empty());
+    assert_eq!(world.disk[oscar_scrawl::WORDS_FILE], b"scrawlish\n");
+    assert_eq!(world.app.text(), "Scrawlish thing");
+}
+
+#[test]
+fn the_other_button_offers_spellings_over_the_word() {
+    let mut world = World::new();
+    world.type_text("recieve");
+    let page = world.ui.find(Role::TextField, "Page").unwrap();
+    // The first line of text, a little in from the margin.
+    let (x, y) = (page.rect.x + 84 + 10 + 22, page.rect.y + 84 + 6);
+    world.ui.input(Input::SecondaryPress { x, y });
+    world.settle();
+    assert!(world.ui.summary().contains("receive"), "{}", world.ui.summary());
+}
+
+#[test]
+fn page_keys_and_lines_count() {
+    let mut world = World::new();
+    let long: String = (0..200).map(|n| format!("Paragraph {n}\n\n")).collect();
+    world.open("long.md", &long);
+    let text = world.status();
+    assert!(text.contains("Page 1 of"), "{text}");
+    assert!(!text.contains("Page 1 of 1\u{20}"), "{text}");
+    world.press(Key::PageDown, 0);
+    let page = world.ui.find(Role::ScrollArea, "").unwrap();
+    assert!(!page.value.starts_with("0/"), "{}", page.value);
+    world.press(Key::End, Mods::CTRL);
+    assert!(world.status().contains("Line "), "{}", world.status());
+    world.screenshot("05-long");
+}
+
+#[test]
+fn a_toolbar_button_works_and_leaves_the_keyboard_alone() {
+    let mut world = World::new();
+    world.type_text("word");
+    world.shortcut('a');
+    world.click_named(Role::Button, "Italic");
+    assert_eq!(world.app.text(), "*word*");
+    world.press(Key::End, Mods::CTRL);
+    world.type_text("!");
+    // Typing at the end of italic text carries on in italic, and the keyboard never left the page.
+    assert_eq!(world.app.text(), "*word!*");
+}
+
+#[test]
+fn choosing_a_font_and_size_from_the_toolbar() {
+    let mut world = World::new();
+    world.type_text("word");
+    world.shortcut('a');
+    world.click_named(Role::Button, "Font");
+    assert!(world.ui.summary().contains("TeX Gyre Heros"), "{}", world.ui.summary());
+    let id = world.ui.find(Role::Button, "Font").unwrap().id;
+    world.ui.invoke(id, oscar_ui::Action::Choose(1));
+    world.settle();
+    assert_eq!(world.app.text(), "[word]{font=\"TeX Gyre Heros\"}");
+    let id = world.ui.find(Role::Button, "Size").unwrap().id;
+    world.ui.invoke(id, oscar_ui::Action::Choose(6));
+    world.settle();
+    assert_eq!(world.app.text(), "[word]{font=\"TeX Gyre Heros\" size=16}");
+}
+
+#[test]
+fn style_and_alignment_from_the_toolbar() {
+    let mut world = World::new();
+    world.type_text("title");
+    let id = world.ui.find(Role::Button, "Style").unwrap().id;
+    world.ui.invoke(id, oscar_ui::Action::Choose(1));
+    world.settle();
+    assert_eq!(world.app.text(), "# title");
+    world.click_named(Role::Button, "Center");
+    assert_eq!(world.app.text(), "::: {align=center}\n# title\n:::");
+    assert_eq!(world.ui.find(Role::Button, "Center").unwrap().value, "on");
+}
+
+#[test]
+fn a_footnote_from_the_toolbar_goes_to_the_end_to_be_typed() {
+    let mut world = World::new();
+    world.type_text("words");
+    world.click_named(Role::Button, "Footnote");
+    world.type_text("the note");
+    assert_eq!(world.app.text(), "words[^1]\n\n[^1]: the note");
+}
+
+#[test]
+fn undo_and_cut_and_paste_keep_formatting() {
+    let mut world = World::new();
+    world.type_text("one **two** three");
+    // What was typed stays literal.
+    assert_eq!(world.ui.find(Role::TextField, "Page").unwrap().value, "one **two** three");
+    world.shortcut('a');
+    world.press(Key::Backspace, 0);
+    assert_eq!(world.app.text(), "");
+    world.shortcut('z');
+    assert_eq!(world.ui.find(Role::TextField, "Page").unwrap().value, "one **two** three");
+}
+
+#[test]
+fn copied_text_pastes_with_its_formatting() {
+    let mut world = World::new();
+    world.open("a.md", "one **two** three\n\nnext\n");
+    let page = world.ui.find(Role::TextField, "Page").unwrap();
+    assert_eq!(page.value, "one two three\nnext");
+    world.shortcut('a');
+    world.shortcut('c');
+    world.press(Key::End, Mods::CTRL);
+    world.shortcut('v');
+    assert!(world.app.text().matches("**two**").count() == 2, "{}", world.app.text());
+}
+
+#[test]
+fn a_picture_is_copied_beside_the_document() {
+    let mut world = World::new();
+    world.open("dir/a.md", "text\n");
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, 2, 2);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.write_header().unwrap().write_image_data(&[255; 12]).unwrap();
+    }
+    world.disk.insert("dir/can.png".into(), encoded);
+    world.click_named(Role::Button, "Picture");
+    world.type_in_tool("can.png\n");
+    assert!(world.disk.contains_key("dir/a.assets/can.png"), "{:?}", world.disk.keys());
+    assert_eq!(world.app.text(), "text\n\n![can](a.assets/can.png)\n");
+}
+
+#[test]
+fn the_ruler_sets_the_margins() {
+    let mut world = World::new();
+    world.type_text("text");
+    let ruler = world.ui.find(Role::Group, "Ruler").unwrap();
+    let x = ruler.rect.x + (ruler.rect.w as i32 - 18 - 714) / 2 + 84;
+    let y = ruler.rect.y + 10;
+    world.ui.input(Input::Pointer { x, y, down: true });
+    world.ui.input(Input::Pointer { x: x + 21, y, down: true });
+    world.ui.input(Input::Pointer { x: x + 21, y, down: false });
+    world.settle();
+    assert!(world.app.text().contains("left: 1.25in"), "{}", world.app.text());
+    assert!(world.ui.find(Role::TextField, "Page").unwrap().value.ends_with("text"));
+}
+
+fn selection(world: &World) -> (oscar_ui::widgets::Place, oscar_ui::widgets::Place) {
+    world.app.page_selection_for_tests(&world.ui)
+}
+fn place(block: usize, byte: usize) -> oscar_ui::widgets::Place {
+    oscar_ui::widgets::Place { block, byte }
+}
+
+#[test]
+fn arrows_cross_paragraphs() {
+    let mut world = World::new();
+    world.open("a.md", "one\n\ntwo\n");
+    world.press(Key::Right, 0);
+    world.press(Key::Right, 0);
+    world.press(Key::Right, 0);
+    assert_eq!(selection(&world).1, place(0, 3));
+    world.press(Key::Right, 0);
+    assert_eq!(selection(&world).1, place(1, 0));
+    world.press(Key::Left, 0);
+    assert_eq!(selection(&world).1, place(0, 3));
+    world.press(Key::Down, 0);
+    assert_eq!(selection(&world).1.block, 1);
+    world.press(Key::Up, 0);
+    assert_eq!(selection(&world).1.block, 0);
+}
+
+#[test]
+fn shift_extends_and_typing_replaces_across_paragraphs() {
+    let mut world = World::new();
+    world.open("a.md", "one\n\ntwo\n");
+    world.press(Key::Right, 0);
+    world.press(Key::Down, Mods::SHIFT);
+    assert_eq!(selection(&world), (place(0, 1), place(1, 1)));
+    world.type_text("X");
+    assert_eq!(world.ui.find(Role::TextField, "Page").unwrap().value, "oXwo");
+    assert_eq!(world.app.text(), "oXwo\n");
+}
+
+#[test]
+fn backspace_and_delete_join_paragraphs_at_their_edges() {
+    let mut world = World::new();
+    world.open("a.md", "one\n\ntwo\n");
+    world.press(Key::Down, 0);
+    world.press(Key::Home, 0);
+    world.press(Key::Backspace, 0);
+    assert_eq!(world.app.text(), "onetwo\n");
+    assert_eq!(selection(&world).1, place(0, 3));
+    world.press(Key::Enter, 0);
+    assert_eq!(world.app.text(), "one\n\ntwo\n");
+    world.press(Key::Left, 0);
+    world.press(Key::Delete, 0);
+    assert_eq!(world.app.text(), "onetwo\n");
+}
+
+#[test]
+fn a_click_puts_the_caret_and_a_double_click_takes_the_word() {
+    let mut world = World::new();
+    world.open("a.md", "hello world\n");
+    let page = world.ui.find(Role::TextField, "Page").unwrap();
+    let (x, y) = (page.rect.x + 34 + 84 + 70, page.rect.y + 84 + 6);
+    world.click(x, y);
+    let (from, to) = selection(&world);
+    assert_eq!(from, to);
+    assert!(to.byte > 5, "{to:?}");
+    world.click(x, y);
+    let (from, to) = selection(&world);
+    assert_eq!((from, to), (place(0, 6), place(0, 11)));
+    world.type_text("there");
+    assert_eq!(world.app.text(), "hello there\n");
+}
+
+#[test]
+fn dragging_selects() {
+    let mut world = World::new();
+    world.open("a.md", "hello world\n");
+    let page = world.ui.find(Role::TextField, "Page").unwrap();
+    let (x, y) = (page.rect.x + 34 + 84, page.rect.y + 84 + 6);
+    world.ui.input(Input::Pointer { x, y, down: true });
+    world.ui.input(Input::Pointer { x: x + 200, y, down: true });
+    world.ui.input(Input::Pointer { x: x + 200, y, down: false });
+    world.settle();
+    assert_eq!(selection(&world), (place(0, 0), place(0, 11)));
+}
+
+#[test]
+fn the_status_bar_counts_a_selection() {
+    let mut world = World::new();
+    world.open("a.md", "one two three\n");
+    assert!(world.status().contains("Words 3"), "{}", world.status());
+    world.press(Key::End, Mods::SHIFT);
+    assert!(world.status().contains("Words 3 of 3"), "{}", world.status());
+}
+
+#[test]
+fn damage_never_leaves_stale_pixels() {
+    let mut world = World::new();
+    world.open("a.md", LETTER);
+    world.press(Key::End, Mods::CTRL);
+    world.type_text("and more");
+    world.shortcut('m');
+    world.press(Key::PageUp, 0);
+    world.type_text("x");
+    world.shortcut('m');
+    world.ui.frame().unwrap();
+    assert_eq!(world.ui.backend().pixels, world.ui.canvas().pixels());
+}
+
+#[test]
+fn random_keys_cant_break_it() {
+    let mut world = World::new();
+    world.open("a.md", LETTER);
+    world.shortcut('m');
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |limit: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % limit
+    };
+    let keys = [
+        Key::Left,
+        Key::Right,
+        Key::Up,
+        Key::Down,
+        Key::Home,
+        Key::End,
+        Key::Backspace,
+        Key::Delete,
+        Key::Enter,
+        Key::PageUp,
+        Key::PageDown,
+        Key::Tab,
+    ];
+    let characters = "aZ *_`[]#-1.>\\é".chars().collect::<Vec<_>>();
+    for _ in 0..1500 {
+        match next(12) {
+            0..=4 => {
+                let c = characters[next(characters.len() as u64) as usize];
+                world.press(Key::Character(c), 0);
+            }
+            5..=8 => {
+                let key = keys[next(keys.len() as u64) as usize];
+                let mods = [0, Mods::SHIFT, Mods::CTRL, Mods::SHIFT | Mods::CTRL][next(4) as usize];
+                world.press(key, mods);
+            }
+            9 => {
+                let c = ['z', 'y', 'b', 'i', 'u', 'x', 'c', 'v', 'a', 'm'][next(10) as usize];
+                world.shortcut(c);
+            }
+            10 => {
+                let (x, y) = (next(800) as i32, next(600) as i32);
+                world.click(x, y);
+                // A click can land on a menu or a prompt: leave it, and any prompt, behind.
+                world.press(Key::Escape, 0);
+            }
+            _ => world.press(Key::Escape, 0),
+        }
+    }
+    world.ui.frame().unwrap();
+    assert_eq!(world.ui.backend().pixels, world.ui.canvas().pixels());
+}

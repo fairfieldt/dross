@@ -65,6 +65,11 @@ impl Label {
         self.align = TextAlign::Center;
         self
     }
+    /// At the end of the room it has.
+    pub fn end(mut self) -> Self {
+        self.align = TextAlign::End;
+        self
+    }
     /// Replaces the text. Call through `Ui::update`.
     pub fn set_message(&mut self, message: Msg) {
         self.source = Text::Message(message);

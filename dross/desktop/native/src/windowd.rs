@@ -174,6 +174,26 @@ pub const LAUNCHER_CONNECT_CENTERED: &[u8] = b"CENT";
 const LAUNCHER_BIT: u64 = 62;
 const MAX_CONNECTIONS: usize = 32;
 
+/// Adds a client on this channel, unless there are too many, and then closes it.
+fn connect(connections: &mut Vec<Connection>, next: &mut Client, notify: Handle, channel: Handle) -> bool {
+    let id = *next;
+    *next += 1;
+    let live = connections.iter().filter(|c| !c.dead).count();
+    let bit = 1 + (id as u64 % (LAUNCHER_BIT - 1));
+    if live >= MAX_CONNECTIONS || sys::channel_bind(channel, notify, 1 << bit).is_err() {
+        let _ = sys::close(channel);
+        return false;
+    }
+    connections.push(Connection {
+        id,
+        channel,
+        pending: VecDeque::new(),
+        surfaces: Vec::new(),
+        dead: false,
+    });
+    true
+}
+
 // How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
 const SEAT_BATCH: usize = 256;
 
@@ -374,25 +394,11 @@ pub fn run_with(
                         if matches!(&bytes[..n], LAUNCHER_CONNECT | LAUNCHER_CONNECT_CENTERED) =>
                     {
                         let id = next_connection;
-                        next_connection += 1;
-                        let live = connections.iter().filter(|c| !c.dead).count();
-                        let bit = 1 + (id as u64 % (LAUNCHER_BIT - 1));
-                        if live >= MAX_CONNECTIONS
-                            || sys::channel_bind(handles[0], notify, 1 << bit).is_err()
+                        if connect(&mut connections, &mut next_connection, notify, handles[0])
+                            && &bytes[..n] == LAUNCHER_CONNECT_CENTERED
                         {
-                            let _ = sys::close(handles[0]);
-                            continue;
-                        }
-                        if &bytes[..n] == LAUNCHER_CONNECT_CENTERED {
                             server.set_centered(id);
                         }
-                        connections.push(Connection {
-                            id,
-                            channel: handles[0],
-                            pending: VecDeque::new(),
-                            surfaces: Vec::new(),
-                            dead: false,
-                        });
                     }
                     Ok((_, count)) => {
                         // Not what the launcher protocol allows: it's this server's own supervisor's
@@ -414,13 +420,13 @@ pub fn run_with(
             for _ in 0..8 {
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
                 let received = sys::channel_read(connections[i].channel, &mut bytes, &mut handles, 0);
-                // Only an offer brings a capability, the memory holding its text.
+                // Only an offer brings a capability, the memory holding its text, and a new connection its channel.
                 let offer = received.as_ref().ok().and_then(|(n, count)| {
                     let packet = Packet::decode(&bytes[..*n]);
                     let is_offer = matches!(
                         packet,
                         Ok(Packet {
-                            message: Message::ClipboardOffer { .. },
+                            message: Message::ClipboardOffer { .. } | Message::Connect { .. },
                             ..
                         })
                     );
@@ -496,6 +502,14 @@ pub fn run_with(
                                         let _ = server.set_clipboard(id, p.window, text);
                                     }
                                     let _ = sys::close(handles[0]);
+                                    Vec::new()
+                                }
+                                Message::Connect { over } => {
+                                    // A refusal closes the channel, which the program sees as no window.
+                                    let new = next_connection;
+                                    if connect(&mut connections, &mut next_connection, notify, handles[0]) && over {
+                                        server.open_over(id, p.window, new);
+                                    }
                                     Vec::new()
                                 }
                                 Message::ClipboardRequest => {

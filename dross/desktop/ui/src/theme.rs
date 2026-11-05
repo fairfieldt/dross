@@ -18,6 +18,11 @@ pub struct Theme {
     /// Space between controls.
     pub gap: u32,
     pub scrollbar: u32,
+    /// Fixed-width text on a dark ground, as in the terminal.
+    pub terminal: u32,
+    pub terminal_ink: u32,
+    pub accent: u32,
+    pub tooltip: u32,
 }
 impl Default for Theme {
     fn default() -> Self {
@@ -35,6 +40,10 @@ impl Default for Theme {
             text_size: 13,
             gap: 8,
             scrollbar: 18,
+            terminal: Desktop::TERMINAL,
+            terminal_ink: Desktop::TERMINAL_TEXT,
+            accent: Desktop::TAB,
+            tooltip: 0xf7e9b0,
         }
     }
 }

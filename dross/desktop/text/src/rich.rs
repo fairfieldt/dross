@@ -1,14 +1,43 @@
-//! Text with more than one style in it, for reading rather than editing: bold, italic and
-//! fixed-width runs, colors, underlines, and finding where a point or a range falls.
+//! Text with more than one style in it: bold, italic and fixed-width runs, other fonts and sizes,
+//! colors, underlines, finding where a point or a range falls, and moving a caret through it.
 use crate::editor::{Bounds, bounds};
 use crate::{Align, Direction, Family, FontId, GlyphMask, RunInfo, Style, TextSystem, alignment};
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::ops::Range;
 use parley::{
-    Affinity, AlignmentOptions, BaseDirection, Cursor, FontFamily, FontStyle, FontWeight,
-    GenericFamily, Layout, OverflowWrap, PositionedLayoutItem, Selection, StyleProperty,
-    fontique::Language,
+    Affinity, AlignmentOptions, BaseDirection, Cursor, FontStyle, FontWeight, Layout, OverflowWrap,
+    PositionedLayoutItem, Selection, StyleProperty, fontique::Language,
 };
+
+/// A place between characters. Where a line wraps, one byte offset is both the end of one line and
+/// the start of the next; `upstream` says it's the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caret {
+    pub byte: usize,
+    pub upstream: bool,
+}
+impl Caret {
+    pub fn at(byte: usize) -> Self {
+        Self {
+            byte,
+            upstream: false,
+        }
+    }
+    fn of(cursor: Cursor) -> Self {
+        Self {
+            byte: cursor.index(),
+            upstream: cursor.affinity() == Affinity::Upstream,
+        }
+    }
+    fn cursor<B: parley::style::Brush>(self, layout: &Layout<B>) -> Cursor {
+        let affinity = if self.upstream {
+            Affinity::Upstream
+        } else {
+            Affinity::Downstream
+        };
+        Cursor::from_byte_index(layout, self.byte, affinity)
+    }
+}
 
 /// A run's text color, carried through layout. `None` is the color given when painting.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -26,6 +55,10 @@ pub struct Span {
     pub underline: bool,
     pub strike: bool,
     pub color: Option<u32>,
+    /// Another registered family. One nobody registered draws as the default.
+    pub family: Option<String>,
+    /// Another size, in physical pixels.
+    pub size: Option<u32>,
 }
 
 /// One thing to draw from [`TextSystem::paint_rich`]. A `None` color means the caller's own.
@@ -138,6 +171,69 @@ impl RichLayout {
         }
         crate::ceil(width)
     }
+    /// A caret at a point, in physical pixels from the layout's corner.
+    pub fn caret_at(&self, x: i32, y: i32) -> Caret {
+        Caret::of(Cursor::from_point(&self.inner, x as f32, y as f32))
+    }
+    /// Where a caret is drawn, one pixel wide.
+    pub fn caret_bounds(&self, caret: Caret) -> Bounds {
+        bounds(caret.cursor(&self.inner).geometry(&self.inner, 1.0))
+    }
+    /// One character to the right as the text is seen. The same caret at the end of the text.
+    pub fn caret_right(&self, caret: Caret) -> Caret {
+        Caret::of(caret.cursor(&self.inner).next_visual(&self.inner))
+    }
+    pub fn caret_left(&self, caret: Caret) -> Caret {
+        Caret::of(caret.cursor(&self.inner).previous_visual(&self.inner))
+    }
+    /// The next word boundary after the caret, in the text's order rather than as it's seen: Parley's
+    /// visual word steps can cycle forever in bidi text, and these can't.
+    pub fn caret_word_right(&self, caret: Caret) -> Caret {
+        Caret::of(caret.cursor(&self.inner).next_logical_word(&self.inner))
+    }
+    /// The word boundary before the caret, in the text's order.
+    pub fn caret_word_left(&self, caret: Caret) -> Caret {
+        Caret::of(caret.cursor(&self.inner).previous_logical_word(&self.inner))
+    }
+    pub fn caret_line_start(&self, caret: Caret) -> Caret {
+        let selection = Selection::from(caret.cursor(&self.inner));
+        Caret::of(selection.line_start(&self.inner, false).focus())
+    }
+    pub fn caret_line_end(&self, caret: Caret) -> Caret {
+        let selection = Selection::from(caret.cursor(&self.inner));
+        Caret::of(selection.line_end(&self.inner, false).focus())
+    }
+    /// The index of the line a caret is on.
+    pub fn caret_line(&self, caret: Caret) -> usize {
+        let top = caret.cursor(&self.inner).geometry(&self.inner, 0.0);
+        let middle = ((top.y0 + top.y1) / 2.0) as f32;
+        self.inner
+            .lines()
+            .position(|line| middle < line.metrics().block_max_coord)
+            .unwrap_or(self.inner.len().saturating_sub(1))
+    }
+    /// The caret nearest this distance along a line, in physical pixels.
+    pub fn caret_on_line(&self, line: usize, x: i32) -> Caret {
+        let Some(line) = self.inner.get(line) else {
+            return Caret::at(0);
+        };
+        let metrics = line.metrics();
+        let y = (metrics.block_max_coord + metrics.block_min_coord) / 2.0;
+        Caret::of(Cursor::from_point(&self.inner, x as f32, y))
+    }
+    /// The top and bottom of each line, in physical pixels from the layout's corner.
+    pub fn line_extents(&self) -> Vec<(u32, u32)> {
+        self.inner
+            .lines()
+            .map(|line| {
+                let metrics = line.metrics();
+                (
+                    metrics.block_min_coord.max(0.0) as u32,
+                    crate::ceil(metrics.block_max_coord),
+                )
+            })
+            .collect()
+    }
     pub fn runs(&self) -> Vec<RunInfo> {
         let mut runs = Vec::new();
         for line in self.inner.lines() {
@@ -158,13 +254,6 @@ impl RichLayout {
     }
 }
 
-fn family_of(family: Family) -> GenericFamily {
-    match family {
-        Family::Sans => GenericFamily::SansSerif,
-        Family::Mono => GenericFamily::Monospace,
-    }
-}
-
 fn snap(text: &str, range: &Range<usize>) -> Option<Range<usize>> {
     let start = text.floor_char_boundary(range.start);
     let end = text.floor_char_boundary(range.end);
@@ -181,9 +270,7 @@ impl TextSystem {
         width: Option<u32>,
     ) -> RichLayout {
         let mut builder = self.rich.ranged_builder(&mut self.fonts, text, 1.0, true);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::from(family_of(
-            style.family,
-        ))));
+        builder.push_default(StyleProperty::FontFamily(style.family.font()));
         builder.push_default(StyleProperty::FontSize(
             style.size.clamp(1, crate::MAX_SIZE) as f32
         ));
@@ -202,8 +289,18 @@ impl TextSystem {
                 builder.push(FontStyle::Italic, range.clone());
             }
             if span.mono {
-                let family = FontFamily::from(family_of(Family::Mono));
-                builder.push(StyleProperty::FontFamily(family), range.clone());
+                builder.push(StyleProperty::FontFamily(Family::Mono.font()), range.clone());
+            }
+            if let Some(family) = &span.family {
+                let font = parley::FontFamily::List(alloc::borrow::Cow::Owned(alloc::vec![
+                    parley::FontFamilyName::named(family),
+                    parley::FontFamilyName::Generic(parley::GenericFamily::SansSerif),
+                ]));
+                builder.push(StyleProperty::FontFamily(font), range.clone());
+            }
+            if let Some(size) = span.size {
+                let size = size.clamp(1, crate::MAX_SIZE) as f32;
+                builder.push(StyleProperty::FontSize(size), range.clone());
             }
             if span.underline {
                 builder.push(StyleProperty::Underline(true), range.clone());

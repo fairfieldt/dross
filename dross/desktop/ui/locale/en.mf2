@@ -2,3 +2,9 @@
 scroll = {{Scroll}}
 copy = {{Copy}}
 copied = {{Copied}}
+file_name = {{File name:}}
+open_file = {{Open}}
+save_file = {{Save}}
+replace_file = {{Replace}}
+replace_prompt = {{Replace {$name}?}}
+cancel = {{Cancel}}

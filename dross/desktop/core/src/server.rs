@@ -11,7 +11,8 @@ pub type Client = u32;
 pub const TITLE_H: u32 = 24;
 pub const BORDER: u32 = 3;
 pub const MAX_WINDOWS: usize = 16;
-pub const TOTAL_PIXELS: usize = 512 * 1024;
+/// All windows' pixels together, the same for every renderer, so that a program runs the same on each.
+pub const TOTAL_PIXELS: usize = 8 * 1024 * 1024;
 /// How far outside the frame a press still takes a window's edge.
 const GRAB: i32 = 4;
 /// How far along an edge from a corner a press takes the corner.
@@ -281,6 +282,8 @@ pub struct Server {
     launcher_wanted: bool,
     /// Clients whose windows open in the middle of the screen.
     centered: Vec<Client>,
+    /// Clients whose windows open over this window of the client that connected them.
+    over: Vec<(Client, u32)>,
     /// What the user last copied.
     clipboard: Vec<u8>,
     /// The focused window has had a key or a press since it last pasted.
@@ -313,6 +316,7 @@ impl Server {
             launcher: false,
             launcher_wanted: false,
             centered: Vec::new(),
+            over: Vec::new(),
             clipboard: Vec::new(),
             may_paste: false,
             total_pixels: TOTAL_PIXELS,
@@ -333,6 +337,17 @@ impl Server {
     /// Whether the launcher's hot key was pressed since last asked.
     pub fn take_launcher_request(&mut self) -> bool {
         core::mem::take(&mut self.launcher_wanted)
+    }
+    /// `client`'s windows open over this window, if it's `owner`'s.
+    pub fn open_over(&mut self, owner: Client, window: u32, client: Client) {
+        if self.windows.iter().any(|w| w.id == window && w.owner == owner) {
+            self.over.push((client, window));
+        }
+    }
+    /// Where a window's frame is, and how big.
+    pub fn window_rect(&self, id: u32) -> Option<(i32, i32, u32, u32)> {
+        let w = self.windows.iter().find(|w| w.id == id)?;
+        Some((w.x, w.y, w.front.width() + BORDER * 2, w.front.height() + TITLE_H + BORDER))
     }
     /// This client's windows open centered, as a launcher's does.
     pub fn set_centered(&mut self, client: Client) {
@@ -475,7 +490,15 @@ impl Server {
                     (self.screen.height().saturating_sub(frame_h) / 3) as i32,
                 )
             });
-            let (x, y) = centered.unwrap_or_else(|| match right {
+            let (screen_w, screen_h) = (self.screen.width() as i32, self.screen.height() as i32);
+            let over = self.over.iter().find(|(c, _)| *c == client).and_then(|(_, parent)| self.window_rect(*parent));
+            let over = over.map(|(x, y, w, h)| {
+                (
+                    (x + (w as i32 - frame_w as i32) / 2).clamp(0, (screen_w - frame_w as i32).max(0)),
+                    (y + (h as i32 - frame_h as i32) / 3).clamp(0, (screen_h - frame_h as i32).max(0)),
+                )
+            });
+            let (x, y) = over.or(centered).unwrap_or_else(|| match right {
                 Some(r) if r as u32 + 16 + width + BORDER * 2 <= self.screen.width() => {
                     (r + 16, 42)
                 }
@@ -727,6 +750,7 @@ impl Server {
         }
     }
     pub fn disconnect(&mut self, client: Client) -> Vec<Delivery> {
+        self.over.retain(|(c, _)| *c != client);
         let mut out = Vec::new();
         while let Some(i) = self.windows.iter().position(|w| w.owner == client) {
             self.remove(i, &mut out);
@@ -777,6 +801,27 @@ impl Server {
                             x: x - content.x,
                             y: y - content.y,
                             delta,
+                        }),
+                    ));
+                }
+            }
+            // Raises what the pointer is over, as a press does. The title and edges do nothing with it.
+            Input::SecondaryPress { .. } => {
+                let (x, y) = self.pointer;
+                if let Some(i) = self.windows.iter().rposition(|w| w.content().contains(x, y)) {
+                    let w = self.windows.remove(i);
+                    let id = w.id;
+                    self.windows.push(w);
+                    self.damage_window(Some(id));
+                    self.set_focus(Some(id), &mut out);
+                    let w = self.windows.last().unwrap();
+                    let content = w.content();
+                    out.push(Self::delivery(
+                        w,
+                        0,
+                        Message::Input(Input::SecondaryPress {
+                            x: x - content.x,
+                            y: y - content.y,
                         }),
                     ));
                 }

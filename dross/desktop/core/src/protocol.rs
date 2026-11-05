@@ -1,6 +1,8 @@
 //! Versioned little-endian messages; never cast untrusted bytes to Rust structs.
 use alloc::{string::String, vec::Vec};
 
+/// Change this with any change to the messages. Programs and the window server must have the same one, and shipped
+/// programs are kept by it, so that a window server only finds those made for it.
 pub const VERSION: u16 = 1;
 pub const MAX_PACKET: usize = 60 * 1024;
 pub const HEADER: usize = 20;
@@ -75,6 +77,12 @@ pub enum Input {
         y: i32,
         delta: i32,
     },
+    /// The mouse's other button was pressed, usually to ask for a context menu. From the seat, `x`
+    /// and `y` are zero; a window hears where the pointer is on it.
+    SecondaryPress {
+        x: i32,
+        y: i32,
+    },
     /// USB HID keyboard usage, independent of text layout and key repeat.
     KeyboardState {
         modifiers: u8,
@@ -140,6 +148,9 @@ pub enum Message {
     },
     /// The user asked to paste. Only the focused window, after input from the user, gets the text.
     ClipboardRequest,
+    /// Exactly one channel endpoint accompanies this: a new connection, for another window of the program, which opens
+    /// over this window if `over`.
+    Connect { over: bool },
     /// The answer: `len` bytes of UTF-8 in the one memory capability with it. Zero, with none, if
     /// there's nothing to paste or the window may not have it.
     ClipboardData {
@@ -251,11 +262,20 @@ impl Packet {
                 put(&mut p, *delta as u32);
                 21
             }
+            Message::Input(Input::SecondaryPress { x, y }) => {
+                put(&mut p, *x as u32);
+                put(&mut p, *y as u32);
+                25
+            }
             Message::ClipboardOffer { len } => {
                 put(&mut p, *len);
                 22
             }
             Message::ClipboardRequest => 23,
+            Message::Connect { over } => {
+                p.push(u8::from(*over));
+                26
+            }
             Message::ClipboardData { len } => {
                 put(&mut p, *len);
                 24
@@ -387,10 +407,15 @@ impl Packet {
                 y: get(p, 4)? as i32,
                 delta: get(p, 8)? as i32,
             }),
+            (25, 8) => Message::Input(Input::SecondaryPress {
+                x: get(p, 0)? as i32,
+                y: get(p, 4)? as i32,
+            }),
             (22, 4) => Message::ClipboardOffer {
                 len: get(p, 0)?,
             },
             (23, 0) => Message::ClipboardRequest,
+            (26, 1) => Message::Connect { over: boolean(p[0])? },
             (24, 4) => Message::ClipboardData {
                 len: get(p, 0)?,
             },

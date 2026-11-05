@@ -10,7 +10,7 @@ use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
 use core::any::Any;
 use oscar_desktop::canvas::Canvas;
 use oscar_intl::Intl;
-use oscar_text::TextSystem;
+use oscar_text::{TextLayout, TextSystem};
 
 /// What the application hears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,8 +27,18 @@ pub enum Event {
     TabClosed(AnyId, usize),
     /// A tab bar's new-tab button was used.
     TabAdded(AnyId),
-    /// A list's row was chosen, by click or by an arrow key.
+    /// A list's or a select's row was chosen, by click or by an arrow key.
     RowChosen(AnyId, usize),
+    /// A list's row was double-clicked, after the `RowChosen` of its first click.
+    RowActivated(AnyId, usize),
+    /// The caret or selection moved in a rich editor.
+    Selected(AnyId),
+    /// The other mouse button was pressed on a rich editor, at this point in it.
+    ContextMenu {
+        id: AnyId,
+        x: i32,
+        y: i32,
+    },
     /// The user resized the window, to this logical size. Laid out by the next frame.
     Resized {
         width: u32,
@@ -88,11 +98,29 @@ pub struct Ui<B: Backend> {
     since_frame: usize,
     width: u32,
     height: u32,
+    /// The control with a tooltip that the pointer is resting on, and when to show it.
+    hover: Option<AnyId>,
+    tip_at: Option<u64>,
+    tip: Option<Tip>,
+}
+
+/// A tooltip showing. It's only drawn: it takes no input, and anything the user does removes it.
+struct Tip {
+    text: String,
+    layout: TextLayout,
+    rect: Rect,
+    until: u64,
 }
 
 // Bounded work per wake, so a flood of input can't starve painting.
 const BATCH: usize = 32;
 const DOUBLE_CLICK: u64 = 400_000_000;
+/// How long the pointer rests before a tooltip shows, and how long it stays. Nothing says when the
+/// pointer has left the window, so it can't stay for good.
+const TIP_DELAY: u64 = 600_000_000;
+const TIP_HOLD: u64 = 6_000_000_000;
+const TIP_PAD_X: u32 = 5;
+const TIP_PAD_Y: u32 = 2;
 
 impl<B: Backend> Ui<B> {
     pub fn open(backend: B, options: UiOptions) -> Result<Self, BackendError> {
@@ -139,6 +167,9 @@ impl<B: Backend> Ui<B> {
             since_frame: 0,
             width,
             height,
+            hover: None,
+            tip_at: None,
+            tip: None,
         };
         ui.shared.system_clipboard = ui.backend.has_clipboard();
         ui.shared.now = ui.backend.now();
@@ -365,6 +396,7 @@ impl<B: Backend> Ui<B> {
                     self.input(input);
                 }
                 BackendEvent::Focus(focused) => {
+                    self.quiet_tip();
                     self.shared.window_focused = focused;
                     self.shared.events.push_back(Event::WindowFocus(focused));
                     if let Some(focus) = self.shared.focus {
@@ -386,16 +418,141 @@ impl<B: Backend> Ui<B> {
         Ok(())
     }
 
-    fn next_timer(&self) -> Option<u64> {
+    /// When this window next has something to do by itself, for a program waiting on several.
+    pub fn next_timer(&self) -> Option<u64> {
         self.tree
             .nodes
             .iter()
             .filter(|n| n.live)
             .filter_map(|n| n.timer)
+            .chain(self.tip_at)
+            .chain(self.tip.as_ref().map(|t| t.until))
             .min()
     }
 
+    /// The tooltip showing now, for tests.
+    pub fn tooltip(&self) -> Option<&str> {
+        self.tip.as_ref().map(|t| t.text.as_str())
+    }
+
+    fn hide_tip(&mut self) {
+        if let Some(tip) = self.tip.take() {
+            self.shared.add_damage(tip.rect);
+        }
+    }
+
+    /// The user did something: no tooltip, until the pointer goes to another control and rests.
+    fn quiet_tip(&mut self) {
+        self.tip_at = None;
+        self.hide_tip();
+    }
+
+    /// Notes what the pointer is over now. A tooltip belongs to one control.
+    fn track_hover(&mut self, x: i32, y: i32) {
+        let over = hit(&self.tree, self.root, x, y)
+            .filter(|_| self.shared.overlay.is_none() && self.shared.capture.is_none())
+            .filter(|index| {
+                self.tree.nodes[*index as usize]
+                    .widget
+                    .as_ref()
+                    .is_some_and(|w| w.tooltip().is_some())
+            })
+            .map(|index| self.tree.any_id(index));
+        if over != self.hover {
+            self.hover = over;
+            self.hide_tip();
+            self.tip_at = over.map(|_| self.backend.now().saturating_add(TIP_DELAY));
+        }
+    }
+
+    fn fire_tip(&mut self) {
+        let now = self.shared.now;
+        if self.tip.as_ref().is_some_and(|t| t.until <= now) {
+            self.hide_tip();
+        }
+        if self.tip_at.is_some_and(|at| at <= now) {
+            self.tip_at = None;
+            self.show_tip();
+        }
+    }
+
+    fn show_tip(&mut self) {
+        let Some(id) = self.hover.filter(|id| self.tree.valid(*id)) else {
+            return;
+        };
+        if self.shared.overlay.is_some() {
+            return;
+        }
+        let text = match self.tree.nodes[id.index as usize].widget.as_ref().and_then(|w| w.tooltip()) {
+            Some(text) => String::from(text),
+            None => return,
+        };
+        let scale = self.shared.scale;
+        let style = oscar_text::Style {
+            size: self.shared.theme.text_size.saturating_mul(scale),
+            locale: Some(&self.shared.language),
+            ..oscar_text::Style::default()
+        };
+        let layout = self.shared.text.layout(&text, &style, None);
+        let width = layout.width().div_ceil(scale) + TIP_PAD_X * 2;
+        let height = layout.height().div_ceil(scale) + TIP_PAD_Y * 2;
+        // Below the control, kept on screen.
+        let (x, y) = self.tree.origin(id.index);
+        let control = self.tree.nodes[id.index as usize].rect;
+        let below = y + control.h as i32 + 2;
+        let tip_y = if below + height as i32 <= self.height as i32 {
+            below
+        } else {
+            (y - height as i32 - 2).max(0)
+        };
+        let tip_x = x.clamp(0, (self.width as i32 - width as i32).max(0));
+        let rect = Rect::new(tip_x, tip_y, width, height);
+        self.shared.add_damage(rect);
+        self.tip = Some(Tip {
+            text,
+            layout,
+            rect,
+            until: self.shared.now.saturating_add(TIP_HOLD),
+        });
+    }
+
+    /// Draws the tooltip over everything, in physical pixels, within what's being repainted.
+    fn paint_tip(&mut self, clip: Rect) {
+        let Some(tip) = &self.tip else {
+            return;
+        };
+        let scale = self.shared.scale;
+        let origin = (tip.rect.x * scale as i32, tip.rect.y * scale as i32);
+        let area = Rect::new(origin.0, origin.1, tip.rect.w * scale, tip.rect.h * scale);
+        let clip = clip.intersect(area);
+        if clip.w == 0 || clip.h == 0 {
+            return;
+        }
+        let (w, h) = (tip.rect.w, tip.rect.h);
+        let mut cx = PaintCx {
+            canvas: &mut self.canvas,
+            text: &mut self.shared.text,
+            theme: &self.shared.theme,
+            scale,
+            origin,
+            clip,
+            width: w,
+            height: h,
+            focused: false,
+            window_focused: self.shared.window_focused,
+            enabled: true,
+        };
+        let (fill, ink) = (cx.theme().tooltip, cx.theme().ink);
+        cx.fill(Rect::new(0, 0, w, h), fill);
+        cx.fill(Rect::new(0, 0, w, 1), ink);
+        cx.fill(Rect::new(0, h as i32 - 1, w, 1), ink);
+        cx.fill(Rect::new(0, 0, 1, h), ink);
+        cx.fill(Rect::new(w as i32 - 1, 0, 1, h), ink);
+        cx.text(&tip.layout, TIP_PAD_X as i32, TIP_PAD_Y as i32, ink);
+    }
+
     fn fire_timers(&mut self) {
+        self.fire_tip();
         let now = self.shared.now;
         for index in 0..self.tree.nodes.len() {
             let node = &mut self.tree.nodes[index];
@@ -432,6 +589,8 @@ impl<B: Backend> Ui<B> {
         self.canvas = Canvas::new(width, height).map_err(|_| BackendError::Protocol)?;
         let scale = self.shared.scale;
         (self.width, self.height) = (width / scale, height / scale);
+        self.tip = None;
+        self.tip_at = None;
         self.shared.close_overlay = self.shared.overlay.is_some();
         self.shared.needs_layout = true;
         self.shared.damage.clear();
@@ -483,6 +642,7 @@ impl<B: Backend> Ui<B> {
             if let Some(overlay) = self.shared.overlay {
                 self.paint_node(overlay, (0, 0), clip);
             }
+            self.paint_tip(clip);
         }
         self.backend
             .present(self.canvas.pixels(), self.canvas.width(), &physical)
@@ -550,6 +710,7 @@ impl<B: Backend> Ui<B> {
         match input {
             Input::Pointer { x, y, down } => self.pointer(x, y, down),
             Input::Wheel { x, y, delta } => self.wheel(x, y, delta),
+            Input::SecondaryPress { x, y } => self.secondary(x, y),
             Input::Key { key, mods } => self.key(key, mods),
             Input::KeyboardState { .. } => {}
         }
@@ -638,6 +799,11 @@ impl<B: Backend> Ui<B> {
         let was_down = core::mem::replace(&mut self.pointer_down, down);
         let moved = self.pointer != (x, y);
         self.pointer = (x, y);
+        if down {
+            self.quiet_tip();
+        } else if moved {
+            self.track_hover(x, y);
+        }
         if self.pointer_overlay(x, y, moved, down, was_down) {
             return;
         }
@@ -703,6 +869,7 @@ impl<B: Backend> Ui<B> {
 
     /// Offers the wheel to what the pointer is over, then what's around it.
     fn wheel(&mut self, x: i32, y: i32, delta: i32) {
+        self.quiet_tip();
         if self.shared.overlay.is_some() {
             return;
         }
@@ -717,7 +884,39 @@ impl<B: Backend> Ui<B> {
         }
     }
 
+    /// Offers the other button to what the pointer is over, then what's around it. It moves focus as
+    /// a press does. An open popup closes, and the press goes no further.
+    fn secondary(&mut self, x: i32, y: i32) {
+        self.quiet_tip();
+        if self.shared.overlay.is_some() {
+            self.close_overlay();
+            return;
+        }
+        let scale = self.shared.scale as i32;
+        let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
+        let mut at = hit(&self.tree, self.root, x, y);
+        if let Some(target) = at {
+            let focus = focus_ancestor(&self.tree, target);
+            if focus.is_some() && focus != self.shared.focus {
+                set_focus(&mut self.tree, &mut self.shared, focus);
+            }
+        }
+        while let Some(index) = at {
+            let (ox, oy) = self.tree.origin(index);
+            let event = InputEvent::SecondaryPress {
+                x: x.saturating_sub(ox),
+                y: y.saturating_sub(oy),
+            };
+            if dispatch(&mut self.tree, &mut self.shared, index, &event) == Handled::Yes {
+                break;
+            }
+            at = self.tree.nodes[index as usize].parent;
+        }
+        self.settle_overlay();
+    }
+
     fn key(&mut self, key: Key, mods: Mods) {
+        self.quiet_tip();
         // An open popup takes the keyboard.
         if let Some(overlay) = self.shared.overlay {
             let event = InputEvent::Key { key, mods };
@@ -727,6 +926,15 @@ impl<B: Backend> Ui<B> {
             }
             self.settle_overlay();
             return;
+        }
+        if let (Key::Character(c), true) = (key, mods.has(Mods::ALT)) {
+            let letter = c.to_lowercase().next().unwrap_or(c);
+            for index in self.all() {
+                if access_key(&mut self.tree, &mut self.shared, index, letter) == Handled::Yes {
+                    self.settle_overlay();
+                    return;
+                }
+            }
         }
         let wants_tab = self.shared.focus.is_some_and(|focus| {
             self.tree.nodes[focus as usize]
@@ -975,6 +1183,23 @@ pub(crate) fn dispatch(
     if tree.nodes[index as usize].live {
         tree.nodes[index as usize].widget = Some(widget);
     }
+    handled
+}
+
+fn access_key(tree: &mut Tree, shared: &mut Shared, index: u32, letter: char) -> Handled {
+    if !tree.nodes[index as usize].enabled {
+        return Handled::No;
+    }
+    let Some(mut widget) = tree.nodes[index as usize].widget.take() else {
+        return Handled::No;
+    };
+    let mut cx = Cx {
+        tree,
+        shared,
+        node: index,
+    };
+    let handled = widget.access_key(&mut cx, letter);
+    tree.nodes[index as usize].widget = Some(widget);
     handled
 }
 

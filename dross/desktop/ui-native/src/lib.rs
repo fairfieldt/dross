@@ -57,6 +57,13 @@ impl WindowBackend {
         })
     }
 
+    /// Another window of this program, on top of this one if `over`, else wherever there's room. It wakes the same
+    /// notification, so that this one's `wait` covers both. A program with two windows must ask each `Ui` what's there
+    /// without waiting, then wait once.
+    pub fn open_another(&self, width: u32, height: u32, title: &str, over: bool) -> Result<Self, Error> {
+        Self::open_shared(self.window.connection(over)?, width, height, title, self.notify)
+    }
+
     pub fn waker(&self) -> Waker {
         Waker(self.notify)
     }

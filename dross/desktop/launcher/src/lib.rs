@@ -5,7 +5,6 @@
 extern crate alloc;
 
 use alloc::{string::String, vec::Vec};
-use oscar_intl::Msg;
 use oscar_text::TextLayout;
 use oscar_ui::{
     Action, Backend, Cx, Event, Handled, Id, InputEvent, Key, PaintCx, Proposal, Rect, Role,
@@ -24,8 +23,56 @@ const ROW_PAD: u32 = 4;
 #[derive(Clone)]
 pub struct Program {
     /// Also matches what's typed.
-    pub command: &'static str,
-    pub name: Msg,
+    pub command: String,
+    pub name: String,
+}
+
+/// What a program reaches through the service broker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Nothing,
+    Files,
+    Network,
+}
+
+/// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT files|network|- NAME...`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppLine {
+    pub command: String,
+    pub program: String,
+    pub native: bool,
+    pub size: (u32, u32),
+    pub reach: Reach,
+    pub name: String,
+}
+
+/// One line of the list, or `None` if it isn't one. Blank lines and comments aren't.
+pub fn app_line(line: &str) -> Option<AppLine> {
+    let mut words = line.split_whitespace();
+    let command = words.next().filter(|word| !word.starts_with('#'))?;
+    let program = words.next().filter(|word| !word.contains('/'))?;
+    let native = match words.next()? {
+        "native" => true,
+        "linux" => false,
+        _ => return None,
+    };
+    let (width, height) = words.next()?.split_once('x')?;
+    let size = (width.parse().ok()?, height.parse().ok()?);
+    let reach = match words.next()? {
+        "-" => Reach::Nothing,
+        "files" => Reach::Files,
+        "network" => Reach::Network,
+        _ => return None,
+    };
+    let name: Vec<&str> = words.collect();
+    (!name.is_empty()).then(|| AppLine {
+        command: String::from(command),
+        program: String::from(program),
+        native,
+        size,
+        reach,
+        name: name.join(" "),
+    })
 }
 
 /// What's left to do after an event.
@@ -189,12 +236,12 @@ pub struct Launcher {
     field: Id<TextArea>,
     results: Id<Results>,
     names: Vec<String>,
-    commands: Vec<&'static str>,
+    commands: Vec<String>,
 }
 impl Launcher {
     pub fn build<B: Backend>(ui: &mut Ui<B>, programs: &[Program]) -> Self {
-        let names: Vec<String> = programs.iter().map(|p| ui.intl().format(&p.name)).collect();
-        let commands = programs.iter().map(|p| p.command).collect();
+        let names: Vec<String> = programs.iter().map(|p| p.name.clone()).collect();
+        let commands = programs.iter().map(|p| p.command.clone()).collect();
         let root = ui.root();
         let body = ui.add(root, Column::new().padding(8).gap(6));
         ui.set_flex(body, 1);
@@ -223,7 +270,7 @@ impl Launcher {
             .names
             .iter()
             .cloned()
-            .zip(self.commands.iter().copied())
+            .zip(self.commands.iter().map(String::as_str))
             .collect();
         let matching = matches(&pairs, &query);
         let names = &self.names;

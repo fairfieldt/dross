@@ -202,13 +202,19 @@ and semantics.
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
 | `List` | Virtualized; single and multiple selection; type-ahead |
 | `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons |
-| `Menu`, `MenuBar`, context menu | Popups; shortcuts displayed per locale |
+| `Menu`, `MenuBar`, context menu | Popups; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
+| `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
+| `Ruler` | Inches over a page, with margin markers to drag |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers |
-| `Tooltip` | Only for controls whose meaning or text is otherwise hidden |
+| Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
+| `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 
+`Select` and `Split` exist. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
+`Row` with a rule above it.
+
 **Next, after the baseline is proven.** `Table` (sortable, resizable columns), `Tree`,
-`Toolbar`, status bar, file dialog, date and time fields, and an editable `Select`.
+date and time fields, and an editable `Select`.
 
 The toolkit's own strings (Cut, Copy, Paste, OK, Cancel) come from its own catalog and
 follow the short, plain copy rules. It adds no decoration, status indicators or
@@ -353,6 +359,8 @@ discovery, but the baseline fallback list is fixed data.
 | Noto Sans Mono Bold, for `RichLayout` | 597 KiB |
 | Noto Emoji | 1.9 MiB |
 | Noto Sans Symbols 2 | 656 KiB |
+| TeX Gyre Termes and Heros, for documents, four faces each | 134 to 144 KiB a face |
+| IBM Plex Mono, for documents, four faces | 136 to 145 KiB a face |
 
 - **Image size.** Development images leave out the CJK font, keeping netboot fast. CJK
   then renders as `.notdef` boxes with correct layout. Release images include it.
@@ -377,8 +385,8 @@ discovery, but the baseline fallback list is fixed data.
   `API-DESIGN.md` notes that read-only mappings don't prove nobody else can write. The
   kernel has no sealing. Until it does, the supervisor must close every writable handle
   before delegating, and only supervisor-provided fonts are loaded.
-- **Licensing.** Noto is under the SIL OFL and ships with its license alongside the
-  MIT source. The main Rust crates are MIT, Apache-2.0 or Unicode-3.0; the full
+- **Licensing.** Noto and IBM Plex are under the SIL OFL and ship with their licenses alongside the
+  MIT source. TeX Gyre is under the GUST Font License, a form of the LPPL, and ships unmodified with it. The main Rust crates are MIT, Apache-2.0 or Unicode-3.0; the full
   dependency tree gets a license check in phase 1.
 
 The kernel console and windowd's fallback title text keep the existing bitmap font.
@@ -490,11 +498,12 @@ independent of the transition.
 | Change | Needed by | Detail |
 |---|---|---|
 | Resize | `Split`, any real app | Done. `SetResizable` allows it. The user drags an edge; the server sends `Configure(generation, size)` with a new surface, and the window takes the size with `PresentConfigured(generation)`, the client's first frame of it. The server makes one offer at a time, so a slow client sees fewer sizes, never a partial frame |
-| Popups | `Menu`, `Select`, `Tooltip` | New window kind: no decoration, no size minimum, positioned against an anchor rectangle in the parent. Server flips and clamps it to the screen and replies with the placement. Dismissed on an outside press |
+| More windows | Spelling and the like | Done. `Message::Connect`, with a channel, makes a new connection for another window of the program, which can open centered over the one asking: `WindowBackend::open_another`. Windows aren't related to one another yet, so one doesn't stay over another once the other is clicked |
+| Popups | `Menu`, `Select` | New window kind: no decoration, no size minimum, positioned against an anchor rectangle in the parent. Server flips and clamps it to the screen and replies with the placement. Dismissed on an outside press |
 | Keys | All text input, shortcuts | `Key { usage, logical, state: press/repeat/release, mods }`. Adds Super, Caps Lock, function keys and keypad |
 | Text | All text input | `Text { utf8 }` commits. One key can produce several scalars, or none |
 | Composition | `TextField`, `TextArea` | `Preedit { utf8, cursor, segments }`. Client sends `TextState { enabled, content_type, caret_rect }`. Password and number types are hints to the input method |
-| Pointer | `List`, `Scroll`, context menus | Wheel done: usbd reads a mouse's report descriptor (`core/src/hid.rs`) and uses its report format, or the boot format if it can't describe it. The wheel goes to the window under the pointer, then to the control there and what's around it. Button mask, enter and leave to come |
+| Pointer | `List`, `Scroll`, context menus | The other button done: usbd sends `SecondaryPress` on its press, and it goes to the window under the pointer, raising it, then to the control there and what's around it. Wheel done: usbd reads a mouse's report descriptor (`core/src/hid.rs`) and uses its report format, or the boot format if it can't describe it. The wheel goes to the window under the pointer, then to the control there and what's around it. Enter and leave to come |
 | Cursor | `TextField`, `Split` | Client sets a named shape: arrow, I-beam, resize |
 | Titles | All windows | See below |
 | Clipboard | Text controls | See below |

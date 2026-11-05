@@ -86,11 +86,31 @@ fn exercise_rich(system: &mut TextSystem, rng: &mut Rng, sample: &str, style: &S
             underline: rng.below(3) == 0,
             strike: rng.below(5) == 0,
             color: (rng.below(2) == 0).then_some(0xff),
+            family: (rng.below(4) == 0).then(|| String::from(if rng.below(2) == 0 { "Noto Sans" } else { "No Such Font" })),
+            size: (rng.below(4) == 0).then(|| rng.below(600) as u32),
         })
         .collect();
     let mut layout = system.layout_rich(sample, style, &spans, width);
     system.paint_rich(&layout, 0, 0, Some(1 + rng.below(3) as usize), |_| {});
     layout.rewrap((rng.below(2) == 0).then(|| rng.below(300) as u32));
+    // A caret goes anywhere from anywhere, and stays in the text. Each call returns: word movement
+    // on bidi text is where visual steps can cycle.
+    let mut caret = oscar_text::Caret::at(rng.below(reach) as usize);
+    for _ in 0..12 {
+        caret = match rng.below(8) {
+            0 => layout.caret_left(caret),
+            1 => layout.caret_right(caret),
+            2 => layout.caret_word_left(caret),
+            3 => layout.caret_word_right(caret),
+            4 => layout.caret_line_start(caret),
+            5 => layout.caret_line_end(caret),
+            6 => layout.caret_on_line(rng.below(layout.lines() as u64 + 2) as usize, rng.below(400) as i32 - 50),
+            _ => layout.caret_at(rng.below(400) as i32 - 50, rng.below(200) as i32 - 50),
+        };
+        assert!(caret.byte <= sample.len());
+        let _ = (layout.caret_bounds(caret), layout.caret_line(caret));
+    }
+    let _ = layout.line_extents();
     let (w, h) = (layout.width() as i32 + 20, layout.height() as i32 + 20);
     for _ in 0..4 {
         let (x, y) = (rng.below(w as u64) as i32 - 10, rng.below(h as u64) as i32 - 10);

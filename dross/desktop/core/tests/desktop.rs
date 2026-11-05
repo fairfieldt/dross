@@ -222,8 +222,30 @@ fn upload_is_atomic_at_present_and_bounds_are_checked() {
     assert_ne!(s.render().pixels(), before);
 }
 #[test]
+fn a_window_opens_over_the_one_that_asked() {
+    let mut s = Server::new(1920, 1080).unwrap();
+    let page = create(&mut s, 1, 800, 600);
+    let spot = |s: &Server, id: u32| s.window_rect(id).unwrap();
+    let (x, y, w, h) = spot(&s, page);
+    s.open_over(1, page, 2);
+    let tool = create(&mut s, 2, 400, 200);
+    let (tx, ty, tw, th) = spot(&s, tool);
+    assert!(tx > x && ty > y && tx + tw as i32 <= x + w as i32 && ty + th as i32 <= y + h as i32);
+    assert_eq!(s.focused(), Some(tool));
+    // It stays on the screen, however large it is.
+    s.open_over(1, page, 3);
+    let large = create(&mut s, 3, 1800, 1000);
+    let (lx, ly, ..) = spot(&s, large);
+    assert!(lx >= 0 && ly >= 0);
+    // Another client's window isn't one to be placed against.
+    s.open_over(7, page, 4);
+    let elsewhere = create(&mut s, 4, 200, 100);
+    assert_ne!(spot(&s, elsewhere).0, x + (w as i32 - spot(&s, elsewhere).2 as i32) / 2);
+}
+#[test]
 fn quota_disconnect_and_stale_ids() {
     let mut s = Server::new(1024, 768).unwrap();
+    s.set_total_pixels(512 * 1024);
     let id = create(&mut s, 1, 760, 500);
     let out = s.request(
         2,
@@ -1495,6 +1517,7 @@ fn only_the_focused_window_after_input_can_paste() {
     for packet in [
         Packet::new(1, 2, Message::ClipboardOffer { len: 5 }),
         Packet::new(1, 2, Message::ClipboardRequest),
+        Packet::new(1, 2, Message::Connect { over: true }),
         Packet::new(1, 2, Message::ClipboardData { len: 5 }),
     ] {
         assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);

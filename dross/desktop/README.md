@@ -54,7 +54,7 @@ session supervisor
 | `core/src/server.rs` | Window ownership, quotas, staging/presentation, focus, stacking, decoration, drag, input capture and composition |
 | `text/` | Unicode text: fonts from memory, shaping, bidi, line breaking, truncation, glyph masks and cache |
 | `text-native/` | Fonts as memory objects on dross; a check that renders the text corpus there |
-| `fonts/` | Noto fonts and their licenses; `fetch.sh` downloads the CJK fonts, which are too large to track |
+| `fonts/` | Noto fonts for the interface, TeX Gyre and IBM Plex Mono for documents, and their licenses; `fetch.sh` downloads the CJK fonts, which are too large to track |
 | `core/src/ui.rs` | The immediate-mode toolkit Trash and the terminal still use; `ui/` replaces it |
 | `ui/` | The GUI toolkit: retained tree of controls, layout, damage, focus, events, semantics. [TOOLKIT.md](TOOLKIT.md) |
 | `ui-native/` | The toolkit on the window server; `test-qemu.py`, and `oscar-uicheck` |
@@ -65,6 +65,8 @@ session supervisor
 | `tls/` | TLS 1.3 between that and TCP: `rustls` and `ring` |
 | `term/` | A terminal with tabs |
 | `notepad/` | A basic text editor; native, in the directory it is given as `files` |
+| `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
+| `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space, type a program's name, Enter |
 | `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
@@ -105,7 +107,7 @@ native oscar-launcher ... @services=services
 ```
 
 A view reaches only the names in its rules. netd registers `net/connect`, `net/listen`, `net/network` and `net/datagram`;
-fsd registers `files` and `files-read`, reaching `files-root`.
+fsd registers `files` and `files-read`, reaching `files-root`, and with `%programs-root`, `programs`, read-only, reaching that.
 
 webb3 takes `network` and `resolver` from netd, `key` (a memory object holding its device key), and a `webb3` value
 (HOST:PORT):
@@ -175,6 +177,7 @@ text-native/test-qemu.py
 ui-native/test-qemu.py
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --scrawl  # Scrawl: types, formats, uses the menus and saves
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
@@ -215,3 +218,32 @@ adapter, and [doom/README.md](doom/README.md) for DoomGeneric using native share
 surfaces and physical keyboard state. The QEMU Doom test uses an isolated ESP and
 captures real guest scanout; it does not change the installed desktop. These
 protocol additions are provisional while the native application API is designed.
+
+## Shipping a program
+
+The boot image holds only the kernel and what reaches the disk and the network. The rest of the desktop is on the root disk under
+`/oscar`, so a new version of any of it needs no new image:
+
+```sh
+tools/ship.py oscar-scrawl             # builds it and copies it over SSH
+tools/ship.py oscar-scrawl --rollback  # back to the one before
+tools/ship.py --apps                   # the list of programs, oscar/apps.conf
+tools/ship.py --system indite          # all of the desktop: programs, fonts, configuration
+tools/boot-image.py indite OUT         # the boot image, for what's left
+```
+
+Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remembers the host's key in `~/.ssh/known_hosts.oscar`.
+
+| On the disk | What it's for | When a new one applies |
+|---|---|---|
+| `/oscar/bin/VERSION/NAME` | Programs, by window protocol version | Closing and reopening it, or rebooting for the launcher, session and window server |
+| `/oscar/apps.conf` | What the launcher lists | The launcher's next opening |
+| `/oscar/desktop.conf` | Starts the session and the launcher; read by init after the root is up | Reboot |
+| `/oscar/fonts`, `/oscar/data`, `/oscar/bin/gpud` | Handed out when the desktop starts | Reboot |
+| `/root/.oscar/webb3-key` | webb3's device key, readable by root only | Reboot |
+
+A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. A change to the window protocol
+changes `VERSION`: run `--system` for the new one, and the window server and programs change together at the reboot.
+
+SSH starts before the desktop, so a desktop that won't come up can still be fixed by shipping again. To add a machine, write its
+`oscar/boot-NAME.conf` and `oscar/desktop-NAME.conf`. Its `/oscar` must be in place before it boots this image.

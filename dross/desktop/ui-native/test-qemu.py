@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import io, json, os, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
+import io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -102,6 +102,10 @@ def driver(log, monitor, mark, keys):
                 send(f'mouse_move 0 0 {key[5:]}')
             elif key.startswith('shot-'):
                 send(f'screendump {out}/{key[5:]}.ppm')
+            elif key.startswith('move'):
+                send(f'mouse_move {key[4:].replace(",", " ")}')
+            elif key.startswith('button'):
+                send(f'mouse_button {key[6:]}')
             elif key != 'pause':
                 send(f'sendkey {key}')
             time.sleep(0.8)
@@ -213,6 +217,166 @@ def apps():
     print('status', status)
     if b'saved' not in saved:
         raise SystemExit(f'Notepad saved {saved!r}; see {log}')
+
+
+def boot_and_type(destination, disk, keys, ready='input ready'):
+    """Runs the staged image with this disk, types the keys once the log says `ready`, and returns the log and QEMU's status."""
+    esp = destination / 'esp'
+    shutil.rmtree(esp, ignore_errors=True)
+    (esp / 'EFI/BOOT').mkdir(parents=True)
+    shutil.copy2(destination / 'BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
+    code, variables = firmware()
+    shutil.copy2(variables, destination / 'vars.fd')
+    log = destination / 'qemu.log'
+    monitor = destination / 'monitor.sock'
+    monitor.unlink(missing_ok=True)
+    log.write_text('')
+    global out
+    out = destination
+    threading.Thread(target=driver, args=(log, monitor, ready, keys), daemon=True).start()
+    with log.open('w') as stream:
+        status = subprocess.run(
+            ['timeout', os.getenv('TIMEOUT', '180'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', 'tcg,thread=multi',
+             '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+             '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
+             '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+             '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick',
+             '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
+            stdout=stream, stderr=subprocess.STDOUT).returncode
+    return log, status
+
+
+def disk_desktop():
+    """A desktop with nothing but the core in the boot image. init reads the rest from the root: the session, the window server,
+    the launcher, fonts and the word list. The launcher's list comes from the disk too, and has a program it wasn't built with."""
+    destination = desktop / 'target/ui-disk'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-scrawl', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-notepad', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
+    fonts = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'texgyretermes-regular.otf']
+    grants = ' '.join(f'@/oscar/fonts/{n}=file/{n}' for n in fonts)
+    bin = f'/oscar/bin/{version}'
+    conf = (f"""native {bin}/oscar-session @{bin}/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher
+ %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=0
+native {bin}/oscar-launcher @launch=windowd @services=services {grants} @/oscar/data/en-words.txt=file/en-words.txt %start=scrawl
+""").replace('\n %app', ' %app')
+    apps = 'scrawl oscar-scrawl native 800x600 files Scrawl\nzebra oscar-notepad native 560x420 files Zebra Notes\n'
+    sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())
+    objcopy = next(sysroot.glob('lib/rustlib/*/bin/llvm-objcopy'))
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        root = Path(tree)
+        for folder in ['home', f'oscar/bin/{version}', 'oscar/fonts', 'oscar/data']:
+            (root / folder).mkdir(parents=True)
+        for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher', 'oscar-scrawl', 'oscar-notepad']:
+            run(objcopy, '--strip-all', native / name, root / f'oscar/bin/{version}' / name)
+        for name in fonts:
+            shutil.copy2(desktop / 'fonts' / name, root / 'oscar/fonts' / name)
+        shutil.copy2(desktop / 'scrawl/data/en-words.txt', root / 'oscar/data/en-words.txt')
+        (root / 'oscar/desktop.conf').write_text(conf)
+        (root / 'oscar/apps.conf').write_text(apps)
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 96, tree, stdout=subprocess.DEVNULL)
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-disk-init.conf', '--rootfs', rootfs,
+        '--features', 'unix', f'--module=fsd={dross}/target/x86_64-unknown-none/release/fsd', cwd=dross, stdout=subprocess.DEVNULL)
+    # The word list is whole pages on the disk, and the spelling window's first suggestion needs it read right.
+    keys = ['pause', 't', 'e', 'h', 'pause', 'alt-t', 'pause', 's', 'pause', 'pause', 'shot-spelling', 'ret', 'pause', 'pause', 'esc', 'pause', 'pause']
+    keys += ['meta_l-s', 'pause', 'pause'] + list('letter') + ['ret', 'pause', 'pause', 'shot-saved']
+    # A program only the list on the disk knows.
+    keys += ['meta_l-spc', 'pause', 'pause', 'z', 'e', 'pause', 'shot-launcher', 'ret', 'pause', 'pause', 'pause', 'shot-zebra']
+    log, status = boot_and_type(destination, disk, keys, ready='started oscar-scrawl')
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    saved = subprocess.run([debugfs, '-R', 'cat /home/letter.md', str(disk)], capture_output=True).stdout
+    print('saved', repr(saved))
+    for name in ['windows', 'spelling', 'saved', 'launcher', 'zebra', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'init.conf' in line or 'panic' in line or 'FAILED' in line or 'no file' in line:
+            print(line[:170])
+    print('status', status)
+    for wanted in ['root is on disk', 'launcher: 2 programs', 'launcher: started oscar-scrawl from disk', 'launcher: started oscar-notepad from disk']:
+        if wanted not in text:
+            raise SystemExit(f'disk desktop: no {wanted!r}; see {log}')
+    if b'the' not in saved:
+        raise SystemExit(f'disk desktop saved {saved!r}; see {log}')
+    print('disk desktop: ok')
+
+
+def scrawl():
+    """Scrawl under the CPU window server: types a letter, formats it, uses the menus and saves it."""
+    destination = desktop / 'target/ui-scrawl'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-scrawl', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-scrawl', 'oscar-launcher']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules.append(('en-words.txt', desktop / 'scrawl/data/en-words.txt'))
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        (Path(tree) / 'home').mkdir()
+        (Path(tree) / 'home/.keep').write_text('')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    fonts = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+    for family in ['texgyretermes', 'texgyreheros']:
+        fonts += [f'{family}-{face}.otf' for face in ['regular', 'bold', 'italic', 'bolditalic']]
+    fonts += [f'IBMPlexMono-{face}.ttf' for face in ['Regular', 'Bold', 'Italic', 'BoldItalic']]
+    modules += [(n, desktop / 'fonts' / n) for n in fonts]
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    conf = destination / 'init.conf'
+    grants = ' '.join(f'@module/{n}=file/{n}' for n in fonts + ['en-words.txt'])
+    conf.write_text((here / 'qemu-scrawl-init.conf').read_text().replace('FILES', grants))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', '', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    typed = lambda text: [{' ': 'spc', '.': 'dot', ',': 'comma'}.get(c, c) for c in text]
+    keys = ['pause'] + typed('i recieve') + ['spc', 'meta_l-b'] + typed('bold') + ['meta_l-b'] + typed(' words.') + ['ret', 'pause']
+    keys += typed('second line') + ['pause', 'shot-typed-page']
+    # A menu by its access letter, then an item the same way: Format, Italic, on the whole document.
+    keys += ['meta_l-a', 'alt-o', 'pause', 'shot-menu', 'i', 'pause', 'ctrl-end']
+    keys += ['meta_l-m', 'pause', 'pause', 'shot-markdown', 'meta_l-m', 'pause']
+    # The next misspelling, by keyboard, with its first suggestion.
+    keys += ['ctrl-home', 'meta_l-semicolon', 'pause', 'shot-spelling', 'ret', 'pause']
+    # The mouse's other button on the page.
+    keys += ['move60,20', 'button2', 'button0', 'pause', 'shot-context', 'esc', 'pause']
+    # The Tools menu's windows. The spelling window takes its first suggestion for the word typed here.
+    keys += ['ctrl-end', 'ret'] + typed('teh') + ['pause', 'alt-t', 'pause', 'shot-tools', 'w', 'pause', 'pause', 'shot-word-count', 'esc', 'pause']
+    keys += ['alt-t', 'pause', 's', 'pause', 'pause', 'shot-spelling-window', 'ret', 'pause', 'pause', 'esc', 'pause', 'pause']
+    keys += ['meta_l-s', 'pause', 'pause', 'shot-save-as'] + list('letter') + ['ret', 'pause', 'pause', 'shot-saved']
+    # The saved file is in the list, on top of the page, and opens by name.
+    keys += ['meta_l-o', 'pause', 'pause', 'shot-open'] + list('letter') + ['dot', 'm', 'd', 'ret', 'pause', 'pause', 'shot-reopened']
+    log, status = boot_and_type(destination, disk, keys)
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    saved = subprocess.run([debugfs, '-R', 'cat /home/letter.md', str(disk)], capture_output=True).stdout
+    print('saved', repr(saved))
+    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'save-as', 'saved', 'open', 'reopened', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'oscar-scrawl' in line or 'panic' in line or 'FAILED' in line:
+            print(line[:170])
+    print('status', status)
+    if b'receive' not in saved or b'*' not in saved or b'the' not in saved:
+        raise SystemExit(f'Scrawl saved {saved!r}; see {log}')
 
 
 class NetworkedMachine:
@@ -440,7 +604,8 @@ def typed_keys(text):
 
 def services():
     """A desktop on the service broker. Two Pythons share a file, and the first ends with Ctrl-D, leaving the desktop;
-    Notepad opens; two chat windows each reach the server. Before this, a program's second start had no connection."""
+    Notepad opens, from its shipped copy on the disk; two chat windows each reach the server. Before this, a program's
+    second start had no connection."""
     sys.path.insert(0, str(here))
     import fake_trashcan
     destination = desktop / 'target/ui-services'
@@ -467,8 +632,16 @@ def services():
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
         pass
     disk = destination / 'disk.img'
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
     with tempfile.TemporaryDirectory() as tree:
         (Path(tree) / 'home').mkdir()
+        shipped = Path(tree) / 'oscar/bin' / version
+        shipped.mkdir(parents=True)
+        shutil.copy2(native / 'oscar-notepad', shipped / 'oscar-notepad')
+        # Made for another window server: it mustn't be run.
+        other = Path(tree) / 'oscar/bin' / str(int(version) + 1)
+        other.mkdir()
+        (other / 'oscar-python').write_bytes(b'not this one')
         run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
     server = fake_trashcan.Server()
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -504,6 +677,10 @@ def services():
         machine.press(connection, 'ctrl-d')
         time.sleep(3)
         open_program('no', 'oscar-notepad', 1)
+        if 'launcher: started oscar-notepad from disk' not in log():
+            raise SystemExit(f'services failed: Notepad did not come from the disk; see {machine.log}')
+        if 'launcher: started oscar-python from disk' in log():
+            raise SystemExit(f'services failed: a program for another window server ran; see {machine.log}')
         for count in [1, 2]:
             open_program('osc', 'oscar-chat-gui', count)
             machine.press(connection, *'hi')
@@ -610,6 +787,8 @@ native fsd @disk=block @files=files %writable=1 %files-root=/home
 def main():
     if '--python' in sys.argv:
         return python()
+    if '--disk-desktop' in sys.argv:
+        return disk_desktop()
     if '--services' in sys.argv:
         return services()
     if '--chat-network' in sys.argv:
@@ -618,6 +797,8 @@ def main():
         return play()
     if '--apps' in sys.argv:
         return apps()
+    if '--scrawl' in sys.argv:
+        return scrawl()
     if '--webb3' in sys.argv:
         return webb3()
     if '--webb3-tls' in sys.argv:

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -62,8 +63,10 @@ def main():
             parser.error(f'duplicate module: {name}')
         supplied.add(name)
         inputs[name] = Path(path).resolve()
-    if len(inputs) - 1 > 64:
-        parser.error('too many modules')
+    # The loader stops on more than this, before it can show or log anything.
+    limit = int(re.search(r'MAX_MODULES: usize = (\d+)', (ROOT / 'bootinfo/src/lib.rs').read_text())[1])
+    if len(inputs) - 1 > limit:
+        parser.error(f'{len(inputs) - 1} modules, and the loader takes at most {limit}')
     manifest = {}
     # Stripped test copies keep the ESP artifact compact. Originals stay intact.
     sysroot = Path(subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip())

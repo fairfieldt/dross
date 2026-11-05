@@ -183,6 +183,16 @@ impl TextArea {
     pub fn select_all(&mut self, cx: &mut Cx) {
         self.apply(cx, EditOp::SelectAll, false);
     }
+    /// Selects these bytes, so that what's typed next replaces them. Call through `Ui::update`.
+    pub fn select(&mut self, cx: &mut Cx, range: core::ops::Range<usize>) {
+        self.ensure_editor(cx);
+        if let Some(editor) = &mut self.editor {
+            editor.refresh(&mut cx.shared.text);
+            editor.select_bytes(&mut cx.shared.text, range.start, range.end);
+        }
+        self.run = Run::None;
+        self.edited(cx, false);
+    }
     /// Undoes the last edit. Call through `Ui::update`.
     pub fn undo(&mut self, cx: &mut Cx) {
         if let Some(step) = self.undo.pop() {
@@ -330,8 +340,8 @@ impl TextArea {
             self.scroll_y = caret.y + caret.height as i32 - view as i32;
         }
         self.scroll_y = self.scroll_y.max(0);
-        if !self.multi_line {
-            // Keep the caret in view along a single line.
+        // Keep the caret in view along a single line, once there's a width to keep it in.
+        if !self.multi_line && self.field_width != 0 {
             let width = self.field_width;
             if caret.x < self.scroll_x {
                 self.scroll_x = caret.x;
@@ -593,18 +603,21 @@ impl Widget for TextArea {
             self.text_left() - self.scroll_x.div_euclid(scale),
             PAD as i32 + self.text_shift().div_euclid(scale),
         );
+        let ink = cx.ink();
+        cx.editor(editor, x, y, ink);
         if cx.focused() || !editor.selection().is_empty() {
             let selection = if cx.focused() {
                 cx.theme().selection
             } else {
                 cx.theme().shadow
             };
+            let selected = cx.theme().selection_ink;
+            // Over the text, so that none of its dark edges show around the light.
             for rect in editor.selection_rects() {
                 cx.fill_physical(x, y, rect, selection);
+                cx.editor_within(editor, x, y, selected, rect);
             }
         }
-        let ink = cx.ink();
-        cx.editor(editor, x, y, ink);
         if cx.focused()
             && self.caret_on
             && editor.selection().is_empty()

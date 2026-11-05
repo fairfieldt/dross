@@ -229,6 +229,19 @@ impl Window {
             .map_err(|_| Error::InvalidArgs)?;
         sys::channel_write(self.channel, &packet, &[])
     }
+    /// A new connection to the window server, on which to open another window of this program, over this one if `over`.
+    pub fn connection(&self, over: bool) -> Result<Handle, Error> {
+        let packet = Packet::new(self.serial, self.id, Message::Connect { over })
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        let (ours, theirs) = sys::channel_create()?;
+        if let Err(error) = sys::channel_write(self.channel, &packet, &[theirs]) {
+            let _ = sys::close(ours);
+            let _ = sys::close(theirs);
+            return Err(error);
+        }
+        Ok(ours)
+    }
     /// Lets the user resize the window, down to this size.
     pub fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), Error> {
         let packet = Packet::new(
