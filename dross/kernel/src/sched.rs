@@ -64,6 +64,8 @@ pub struct Thread {
     pub exited: WaitCell<bool>,
     user_stack: Mutex<Option<UserStack>>,
     kernel_charge: Mutex<Option<crate::account::Charge>>,
+    /// How long this thread has run, as of its last switch (TSC).
+    pub cpu_tsc: AtomicU64,
     /// The user FS base (thread-local storage), loaded at every switch.
     pub fs_base: AtomicU64,
     /// Linux `CLONE_CHILD_CLEARTID`: zeroed and woken (futex) when the thread exits.
@@ -251,6 +253,7 @@ pub fn init_cpu() {
         exited: WaitCell::new(false),
         user_stack: Mutex::new(None),
         kernel_charge: Mutex::new(None),
+        cpu_tsc: AtomicU64::new(0),
         fs_base: AtomicU64::new(0),
         clear_tid: AtomicU64::new(0),
         #[cfg(feature = "unix")]
@@ -368,6 +371,7 @@ fn spawn_with_stack(process: Arc<Process>, cpu_index: u32, mut regs: [u64; 22], 
         exited: WaitCell::new(false),
         user_stack: Mutex::new(user_stack),
         kernel_charge: Mutex::new(Some(kernel_charge)),
+        cpu_tsc: AtomicU64::new(0),
         fs_base: AtomicU64::new(fs_base),
         clear_tid: AtomicU64::new(0),
         #[cfg(feature = "unix")]
@@ -551,6 +555,11 @@ pub fn busy_tsc(index: usize) -> u64 {
     cpu::get(index).map_or(0, |pc| pc.sched.busy.load(Ordering::Relaxed))
 }
 
+/// How long the calling thread has run since the scheduler last counted it (TSC).
+pub fn uncounted_tsc() -> u64 {
+    cpu::rdtsc().saturating_sub(cpu::this().sched.counted.load(Ordering::Relaxed))
+}
+
 pub fn schedule() {
     let pc: &'static PerCpu = cpu::this();
     pc.sched.resched_at.store(0, Ordering::Relaxed);
@@ -559,6 +568,7 @@ pub fn schedule() {
     let is_idle = cur.process.is_none();
     let now = cpu::rdtsc();
     let ran = now.saturating_sub(pc.sched.counted.swap(now, Ordering::Relaxed));
+    cur.cpu_tsc.fetch_add(ran, Ordering::Relaxed);
     if let Some(p) = &cur.process {
         p.add_cpu_tsc(ran);
         pc.sched.busy.fetch_add(ran, Ordering::Relaxed);
@@ -795,7 +805,17 @@ impl<T> WaitCell<T> {
         self.wait_inner(deadline_tsc, f, interruptible, Some(serial))
     }
 
-    fn wait_inner<R>(&self, deadline_tsc: u64, mut f: impl FnMut(&mut T) -> Option<R>, _interruptible: bool, serial: Option<&Mutex<()>>) -> Result<R, WaitError> {
+    /// As `wait_serialized`, uninterruptible, and if not `killable` going on after a kill.
+    #[cfg(feature = "unix")]
+    pub fn wait_message<R>(&self, deadline_tsc: u64, killable: bool, serial: &Mutex<()>, f: impl FnMut(&mut T) -> Option<R>) -> Result<R, WaitError> {
+        self.wait_inner_killable(deadline_tsc, f, false, Some(serial), killable)
+    }
+
+    fn wait_inner<R>(&self, deadline_tsc: u64, f: impl FnMut(&mut T) -> Option<R>, interruptible: bool, serial: Option<&Mutex<()>>) -> Result<R, WaitError> {
+        self.wait_inner_killable(deadline_tsc, f, interruptible, serial, true)
+    }
+
+    fn wait_inner_killable<R>(&self, deadline_tsc: u64, mut f: impl FnMut(&mut T) -> Option<R>, _interruptible: bool, serial: Option<&Mutex<()>>, killable: bool) -> Result<R, WaitError> {
         let me = current();
         loop {
             let serial = serial.map(Mutex::lock);
@@ -805,7 +825,7 @@ impl<T> WaitCell<T> {
             }
             #[cfg(feature = "unix")]
             if _interruptible && me.process.as_ref().is_some_and(|p| p.linux.is_some() && crate::linux::unix::interrupted(p)) { return Err(WaitError::Killed); }
-            if me.killed() {
+            if killable && me.killed() {
                 return Err(WaitError::Killed);
             }
             if cpu::rdtsc() >= deadline_tsc {

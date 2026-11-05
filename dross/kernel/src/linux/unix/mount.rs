@@ -2,17 +2,16 @@
 //! documented in user/fsd/README.md. Requests are serialized per mount.
 use super::*;
 use crate::{
-    ipc::{ChannelEnd, Message, ReadError},
+    ipc::{ChannelEnd, Message},
     memory::Memory,
     object::{Entry, Object},
 };
-use core::sync::atomic::AtomicBool;
 
 static NEXT_DEVICE:AtomicU64=AtomicU64::new(2);
 pub struct Mount {
     pub device:u64,
     endpoint: Arc<ChannelEnd>,
-    turn: Turn,
+    busy: WaitCell<bool>,
     mode: core::sync::atomic::AtomicU8,
     /// Each mapped inode's memory, and whether the server has been told it may be written. A live view keeps its
     /// inode open, so its number can't have been reused.
@@ -34,11 +33,11 @@ impl Info {
 }
 /// One capability per open description. Closing its last endpoint tells fsd to
 /// release the inode; kernel destructors never wait for a filesystem response.
-pub struct OpenFile {endpoint:Arc<ChannelEnd>,turn:Turn,changes:Arc<AtomicU64>}
+pub struct OpenFile {endpoint:Arc<ChannelEnd>,busy:WaitCell<bool>,changes:Arc<AtomicU64>}
 impl OpenFile {
     fn rpc(&self,request:Vec<u8>)->Result<Message,Errno>{
         let change=!matches!(request.get(..4),Some([1|3,0,0,0]));
-        let reply=rpc(&self.endpoint,&self.turn,request,Vec::new());
+        let reply=rpc(&self.endpoint,&self.busy,request,Vec::new());
         if change{self.changes.fetch_add(1,Ordering::Release);}
         reply
     }
@@ -67,7 +66,7 @@ impl OpenFile {
     fn map(&self,need:u64,write:bool)->Result<Arc<Memory>,Errno>{
         let(endpoint,server)=ChannelEnd::try_pair().map_err(|_|12)?;
         let mut req=9u32.to_le_bytes().to_vec();req.extend_from_slice(&(write as u32).to_le_bytes());req.extend_from_slice(&need.to_le_bytes());
-        rpc(&self.endpoint,&self.turn,req,alloc::vec![Entry::new(Object::Channel(server))])?;
+        rpc(&self.endpoint,&self.busy,req,alloc::vec![Entry::new(Object::Channel(server))])?;
         self.changes.fetch_add(1,Ordering::Release);
         let mut parts=Vec::new();
         loop{
@@ -79,24 +78,15 @@ impl OpenFile {
             parts.try_reserve(1).map_err(|_|ENOMEM)?;parts.push(part);
             if parts.len()>=count{break}
         }
-        Ok(Arc::new(Memory::file_view(parts,Arc::new(OpenFile{endpoint,turn:Turn::new(),changes:self.changes.clone()}))))
+        Ok(Arc::new(Memory::file_view(parts,Arc::new(OpenFile{endpoint,busy:WaitCell::new(false),changes:self.changes.clone()}))))
     }
 }
 // The server must not keep a way to change it.
 fn memory_reply(mut reply:Message)->Result<Arc<Memory>,Errno>{let entry=reply.handles.pop().ok_or(5)?;let Object::Memory(m)=entry.object else{return Err(5)};let m=Arc::try_unwrap(m).map_err(|_|5)?;Ok(Arc::new(m.read_only()))}
-fn rpc(endpoint:&Arc<ChannelEnd>,turn:&Turn,request:Vec<u8>,handles:Vec<Entry>)->Result<Message,Errno>{rpc_by(endpoint,turn,request,handles,u64::MAX)}
-/// A wait ends early only because this thread was killed or `deadline` passed. Either way the reply is still coming.
-fn rpc_by(endpoint:&Arc<ChannelEnd>,turn:&Turn,request:Vec<u8>,handles:Vec<Entry>,deadline:u64)->Result<Message,Errno>{
-    turn.busy.wait_uninterruptible(deadline,|v|(!*v).then(||*v=true)).map_err(|_|ETIMEDOUT)?;let _guard=Guard(&turn.busy);
-    if turn.unread.load(Ordering::Relaxed){
-        match endpoint.read_transaction(dross_abi::MSG_BYTES,1,deadline){Err(ReadError::Wait(_))=>return Err(ETIMEDOUT),Err(_)=>return Err(5),Ok(_)=>turn.unread.store(false,Ordering::Relaxed)}
-    }
+fn rpc(endpoint:&Arc<ChannelEnd>,busy:&WaitCell<bool>,request:Vec<u8>,handles:Vec<Entry>)->Result<Message,Errno>{
+    busy.wait_uninterruptible(u64::MAX,|v|(!*v).then(||*v=true)).map_err(|_|EINTR)?;let _guard=Guard(busy);
     endpoint.write(Message::new(request,handles)).map_err(|_|5)?;
-    let reply=match endpoint.read_transaction(dross_abi::MSG_BYTES,1,deadline){
-        Ok(reply)=>reply,
-        Err(ReadError::Wait(_))=>{turn.unread.store(true,Ordering::Relaxed);return Err(ETIMEDOUT)}
-        Err(_)=>return Err(5),
-    };
+    let reply=endpoint.read_reply(dross_abi::MSG_BYTES,1,u64::MAX).map_err(|_|5)?;
     let status=reply.bytes.get(..8).map(|b|i64::from_le_bytes(b.try_into().unwrap())).ok_or(5)?;if status<0{Err(-status)}else{Ok(reply)}
 }
 
@@ -111,10 +101,6 @@ pub struct Listed {
     pub target: Vec<u8>,
 }
 
-/// One request at a time on a channel. A thread that stops waiting leaves its reply unread: the next request takes
-/// it first, or would read it as its own, and every later reply would then belong to the request before it.
-struct Turn {busy:WaitCell<bool>,unread:AtomicBool}
-impl Turn {fn new()->Self{Self{busy:WaitCell::new(false),unread:AtomicBool::new(false)}}}
 struct Guard<'a>(&'a WaitCell<bool>);
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
@@ -124,22 +110,22 @@ impl Drop for Guard<'_> {
 
 impl Mount {
     pub fn new(endpoint: Arc<ChannelEnd>) -> Arc<Mount> {
-        Arc::new(Mount { device:NEXT_DEVICE.fetch_add(1,Ordering::Relaxed), endpoint, turn: Turn::new(), mode: core::sync::atomic::AtomicU8::new(0), changes: Arc::new(AtomicU64::new(0)), views: Mutex::new(alloc::collections::BTreeMap::new()) })
+        Arc::new(Mount { device:NEXT_DEVICE.fetch_add(1,Ordering::Relaxed), endpoint, busy: WaitCell::new(false), mode: core::sync::atomic::AtomicU8::new(0), changes: Arc::new(AtomicU64::new(0)), views: Mutex::new(alloc::collections::BTreeMap::new()) })
     }
 
     /// One request and its reply; one at a time per mount.
     fn rpc(&self,request:Vec<u8>)->Result<Message,Errno>{
         // What only asks: listing, reading, a file's details and the filesystem's, and whether it can write.
         let change=!matches!(request.get(..4),Some([1|2|10|11|15|18,0,0,0]));
-        let reply=rpc(&self.endpoint,&self.turn,request,Vec::new());
+        let reply=rpc(&self.endpoint,&self.busy,request,Vec::new());
         if change{self.changes.fetch_add(1,Ordering::Release);}
         reply
     }
     pub fn changes(&self)->u64{self.changes.load(Ordering::Acquire)}
     pub fn open_file(&self,path:&str,flags:u32)->Result<Arc<OpenFile>,Errno>{
         let(endpoint,b)=ChannelEnd::try_pair().map_err(|_|12)?;let mut req=14u32.to_le_bytes().to_vec();req.extend_from_slice(&(flags&3).to_le_bytes());req.extend_from_slice(path.as_bytes());
-        rpc(&self.endpoint,&self.turn,req,alloc::vec![Entry::new(Object::Channel(b))])?;
-        Ok(Arc::new(OpenFile{endpoint,turn:Turn::new(),changes:self.changes.clone()}))
+        rpc(&self.endpoint,&self.busy,req,alloc::vec![Entry::new(Object::Channel(b))])?;
+        Ok(Arc::new(OpenFile{endpoint,busy:WaitCell::new(false),changes:self.changes.clone()}))
     }
     /// The one memory object of a file open as `file`. While it lives the server keeps it equal to the file, so mapping
     /// the file again needs no request.
@@ -229,7 +215,12 @@ impl Mount {
     pub fn sync(&self) -> Result<(), Errno> { self.rpc(9u32.to_le_bytes().to_vec()).map(|_| ()) }
     /// Asks the server to finish and mark its disk clean, by `deadline` (TSC). It serves nothing afterwards.
     pub fn unmount(&self, deadline: u64) -> Result<(), Errno> {
-        rpc_by(&self.endpoint, &self.turn, 19u32.to_le_bytes().to_vec(), Vec::new(), deadline).map(|_| ())
+        self.busy.wait_uninterruptible(deadline, |v| (!*v).then(|| *v = true)).map_err(|_| ETIMEDOUT)?;
+        let _guard = Guard(&self.busy);
+        self.endpoint.write(Message::new(19u32.to_le_bytes().to_vec(), Vec::new())).map_err(|_| 5)?;
+        let reply = self.endpoint.read_reply(dross_abi::MSG_BYTES, 1, deadline).map_err(|_| 5)?;
+        let status = reply.bytes.get(..8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).ok_or(5)?;
+        if status < 0 { Err(-status) } else { Ok(()) }
     }
     /// Blocks, free blocks, inodes, free inodes, block size.
     pub fn statfs(&self) -> Result<[u64; 5], Errno> {
@@ -280,7 +271,7 @@ impl Mount {
         let (endpoint, server) = ChannelEnd::try_pair().map_err(|_| 12)?;
         let mut req = 17u32.to_le_bytes().to_vec();
         req.extend_from_slice(path.as_bytes());
-        match rpc(&self.endpoint, &self.turn, req, alloc::vec![Entry::new(Object::Channel(server))]) {
+        match rpc(&self.endpoint, &self.busy, req, alloc::vec![Entry::new(Object::Channel(server))]) {
             Ok(_) => {}
             // An fsd from before this request: one read, holding up the mount.
             Err(22) => {

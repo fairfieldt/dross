@@ -1008,7 +1008,9 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         16 => {
             let f = files.get(fd)?;
             #[cfg(feature = "unix")]
-            if let Kind::Pty(end) = &f.kind { return end.ioctl(p, a[1] as u32 as u64, a[2]); }
+            if let Kind::Pty(end) = &f.kind {
+                if !matches!(a[1], 0x5421 | 0x5451 | 0x5450) { return end.ioctl(p, a[1] as u32 as u64, a[2]); }
+            }
             match a[1] {
                 // FIONBIO
                 0x5421 => {

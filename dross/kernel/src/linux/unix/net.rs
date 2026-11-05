@@ -17,6 +17,16 @@ pub fn register(channel: Arc<ChannelEnd>) -> Result<(), dross_abi::Error> {
     *service = Some(channel);
     Ok(())
 }
+/// `SO_REUSEADDR`, `SO_KEEPALIVE`, `TCP_NODELAY` and, on UDP, `SO_BROADCAST`.
+fn option_bit(level: u64, name: u64, datagram: bool) -> Option<u32> {
+    match (level, name) {
+        (1, 2) => Some(1),
+        (1, 9) => Some(2),
+        (6, 1) => Some(4),
+        (1, 6) if datagram => Some(8),
+        _ => None,
+    }
+}
 pub struct Socket {
     endpoint: Arc<ChannelEnd>,
     busy: WaitCell<bool>,
@@ -24,6 +34,8 @@ pub struct Socket {
     /// `SO_RCVTIMEO` and `SO_SNDTIMEO` in nanoseconds. Zero means wait forever.
     read_timeout: AtomicU64,
     write_timeout: AtomicU64,
+    /// Which options in `option_bit` a program has turned on. Nothing acts on them; they read back as on Linux.
+    options: core::sync::atomic::AtomicU32,
     /// UDP rather than TCP.
     datagram: bool,
     /// A connected UDP socket's peer, which the kernel keeps.
@@ -43,6 +55,7 @@ impl Socket {
             dead: AtomicBool::new(false),
             read_timeout: AtomicU64::new(0),
             write_timeout: AtomicU64::new(0),
+            options: core::sync::atomic::AtomicU32::new(0),
             datagram,
             peer: Mutex::new(None),
         }
@@ -80,7 +93,7 @@ impl Socket {
             .map_err(|_| EPIPE)?;
         let reply = match self
             .endpoint
-            .read_transaction(dross_abi::MSG_BYTES, 1, deadline)
+            .read_reply(dross_abi::MSG_BYTES, 1, deadline)
         {
             Ok(reply) => reply,
             Err(_) => {
@@ -347,8 +360,12 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             if let Some(timeout) = socket.timeout_option(a[1], a[2]) {
                 timeout.store(super::super::sock::read_timeval(p, a[3], a[4])?, Ordering::Relaxed);
                 Ok(0)
-            } else if a[1] == 1 && matches!(a[2], 2 | 9) || a[1] == 6 && a[2] == 1 || socket.datagram && a[1] == 1 && a[2] == 6 {
-                read_user(p, a[3], 4)?;
+            } else if let Some(bit) = option_bit(a[1], a[2], socket.datagram) {
+                if read_u32(p, a[3])? != 0 {
+                    socket.options.fetch_or(bit, Ordering::Relaxed);
+                } else {
+                    socket.options.fetch_and(!bit, Ordering::Relaxed);
+                }
                 Ok(0)
             } else {
                 Err(92)
@@ -363,6 +380,12 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 u64::from_le_bytes(reply.bytes[..8].try_into().unwrap()) as u32
             } else if a[1] == 1 && a[2] == 3 {
                 if socket.datagram { 2 } else { 1 }
+            } else if a[1] == 1 && a[2] == 39 {
+                2
+            } else if a[1] == 1 && a[2] == 38 {
+                if socket.datagram { 17 } else { 6 }
+            } else if let Some(bit) = option_bit(a[1], a[2], socket.datagram) {
+                u32::from(socket.options.load(Ordering::Relaxed) & bit != 0)
             } else {
                 return Err(92);
             };

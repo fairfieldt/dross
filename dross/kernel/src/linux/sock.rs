@@ -856,10 +856,28 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         }
         // getsockname, getpeername: an unnamed AF_UNIX address.
         51 | 52 => {
-            get(a[0])?;
+            let f = get(a[0])?;
+            if socket_type(&f).is_none() {
+                return Err(ENOTSOCK);
+            }
+            // A socket's own name; a peer's isn't kept, nor whether a name was abstract.
+            let name = match &f.kind {
+                Kind::Socket(s) if n == 51 => match &*s.lock() {
+                    State::Bound { path, .. } => Some(path.clone()),
+                    State::Fresh { .. } => None,
+                },
+                Kind::Listener(l) if n == 51 => Some(l.path.clone()),
+                _ => None,
+            };
+            let mut address = 1u16.to_le_bytes().to_vec();
+            if let Some(name) = name {
+                address.extend_from_slice(name.as_bytes());
+                address.push(0);
+            }
             if a[1] != 0 && a[2] != 0 {
-                write_user(p, a[1], &1u16.to_le_bytes())?;
-                write_u32(p, a[2], 2)?;
+                let room = read_u32(p, a[2])? as usize;
+                write_user(p, a[1], &address[..address.len().min(room)])?;
+                write_u32(p, a[2], address.len() as u32)?;
             }
             Ok(0)
         }

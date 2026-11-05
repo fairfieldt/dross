@@ -177,8 +177,21 @@ impl ChannelEnd {
     /// Internal RPC receive: consume the response before exposing ordinary signals.
     #[cfg(feature = "unix")]
     pub fn read_transaction(&self, max_bytes: usize, max_handles: usize, deadline: u64) -> Result<Message, ReadError> {
+        self.read_message(max_bytes, max_handles, deadline, true)
+    }
+
+    /// The answer to a request this thread has sent on a channel others share, or that changes what the kernel records
+    /// when it is answered: being killed doesn't end this wait. Leaving would give the next request this answer, and
+    /// leave the kernel not knowing what was done. The peer closing does end it.
+    #[cfg(feature = "unix")]
+    pub fn read_reply(&self, max_bytes: usize, max_handles: usize, deadline: u64) -> Result<Message, ReadError> {
+        self.read_message(max_bytes, max_handles, deadline, false)
+    }
+
+    #[cfg(feature = "unix")]
+    fn read_message(&self, max_bytes: usize, max_handles: usize, deadline: u64, killable: bool) -> Result<Message, ReadError> {
         let closed = &self.pair.closed[self.peer()];
-        self.pair.sides[self.side].wait_serialized(deadline, false, &GRAPH, |s| match s.queue.front() {
+        self.pair.sides[self.side].wait_message(deadline, killable, &GRAPH, |s| match s.queue.front() {
             Some(m) if m.bytes.len() > max_bytes || m.handles.len() > max_handles => Some(Err(ReadError::TooSmall(m.bytes.len(), m.handles.len()))),
             Some(_) => {
                 let message = s.queue.pop_front().unwrap();

@@ -673,7 +673,17 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             Ok(0)
         }
         // Time.
-        228 => write_user(p, a[1], &timespec(clock_ns(a[0]))).map(|_| 0),
+        228 => {
+            // CPU time. Other threads' current slices aren't counted until they next switch.
+            let ns = match a[0] {
+                2 => time::tsc_to_ns(p.cpu_tsc() + sched::uncounted_tsc()),
+                3 => time::tsc_to_ns(sched::current().cpu_tsc.load(core::sync::atomic::Ordering::Relaxed) + sched::uncounted_tsc()),
+                clock => clock_ns(clock),
+            };
+            write_user(p, a[1], &timespec(ns)).map(|_| 0)
+        }
+        // clock_settime: the clock comes from the hardware.
+        227 => Err(1),
         229 => {
             if a[1] != 0 {
                 write_user(p, a[1], &timespec(1))?;

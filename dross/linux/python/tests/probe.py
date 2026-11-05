@@ -280,6 +280,41 @@ def selectors_default():
 
 
 @check
+def pty_spawn_within_a_pty():
+    import pty
+
+    pid, fd = pty.fork()
+    if pid == pty.CHILD:
+        try:
+            pty.spawn([sys.executable, "-c", 'print("hi there")'])
+        finally:
+            os._exit(0)
+    output = b""
+    try:
+        while data := os.read(fd, 1024):
+            output += data
+    except OSError:
+        pass
+    os.close(fd)
+    assert os.waitpid(pid, 0)[1] == 0 and output == b"hi there\r\n", output
+
+
+@check
+def unix_socket_names():
+    with tempfile.TemporaryDirectory() as d:
+        path, client_path = os.path.join(d, "server"), os.path.join(d, "client")
+        with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+            server.bind(path)
+            assert server.getsockname() == path
+            server.listen()
+            assert server.getsockname() == path
+            client.bind(client_path)
+            assert client.getsockname() == client_path
+            client.connect(server.getsockname())
+            server.accept()[0].close()
+
+
+@check
 def unix_socket():
     a, b = socket.socketpair()
     a.sendall(b"x")
@@ -309,13 +344,20 @@ def files_after_killing_a_process_using_them():
         for round in range(200):
             pid = os.fork()
             if pid == 0:
+                # Changes, as a repeated stat is answered without asking the disk.
+                churn = os.path.join(d, "churn")
                 while True:
-                    os.stat(small)
+                    open(churn, "w").close()
+                    os.unlink(churn)
             time.sleep(0.001 * (round % 5))
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
+            # What may be in the channel is the child's: a change here makes these ask the disk.
             for _ in range(2):
-                assert os.stat(small).st_size == 1 and os.stat(large).st_size == 2, f"round {round}"
+                open(os.path.join(d, "mark"), "w").close()
+                assert os.stat(small).st_size == 1, f"round {round}"
+                open(os.path.join(d, "mark"), "w").close()
+                assert os.stat(large).st_size == 2, f"round {round}"
 
 
 @check
