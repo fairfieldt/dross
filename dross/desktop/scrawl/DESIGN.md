@@ -75,14 +75,18 @@ page; optional Markdown pane; status bar with sunken cells for page, line and wo
 end. A selection also shows its word count. The toolbar's buttons say what they are when the pointer rests on them. Shortcuts are
 Cmd-based like the rest of Oscar. Alt plus a letter opens a menu, and the arrow keys and letters work it from there.
 
-The default window is 800x600. The CPU window server allows 512 Ki pixels in total across all windows, so other windows
-may leave too little room for it there. The GPU server has room.
+The default window is 800x600.
 
 A page is 84 logical pixels to the inch, so letter paper fits an 800-pixel window with its scrollbar and twelve-point text
 comes out at fourteen pixels.
 
 ## Features
 
+- **Choosing files:** Open, Save As and Insert Picture show the document's folder in a window: folders first, hidden files left
+  out, and for pictures only PNG and JPEG. A double-click goes into a folder or takes a file, and a name can be typed. Save As
+  starts with the name selected without its extension, keeps the name when moving between folders, and asks before replacing a
+  file shown in the list. Open asks about unsaved changes once a file's chosen, since the page can still be edited while the
+  window is open.
 - **Word count:** visible text by the segmenter's word boundaries, never markup. Tools > Word Count opens a window of its
   own with the document's pages, paragraphs, words and characters, and the words selected, which follow the document.
 - **Spelling:** `data/en-words.txt`, passed as a read-only `file/en-words.txt`, searched where it lies, plus the user's own
@@ -102,7 +106,7 @@ new one has its own text system over the same mapped fonts.
 ## What it added to the toolkit
 
 `ui/`: `RichEditor` (styled text in blocks that the user edits, with an optional sheet of paper), `Select`, `Split`,
-`Ruler`, `ToolButton` with `Icon`, `Separator`, tooltips, rules on `Row` and `Column`, access letters and keyboard use in `MenuBar`,
+`Ruler`, `ToolButton` with `Icon`, `Separator`, tooltips, `FileDialog`, double clicks on `List`, rules on `Row` and `Column`, access letters and keyboard use in `MenuBar`,
 `open_context_menu`. `text/`: fonts and sizes in `Span`, a caret API on `RichLayout`, `TextLayout::rects`, `clean::words`.
 `core/`: `Input::SecondaryPress`, for the mouse's other button, from usbd through windowd to `InputEvent::SecondaryPress`;
 `Message::Connect`, which gives a program another connection to the window server, for another window.
@@ -111,8 +115,8 @@ new one has its own text system over the same mapped fonts.
 ## Limits
 
 - 512 KiB per file. Undo keeps up to 1024 steps and 4 MiB.
-- The CPU window server's budget has room for Word Count beside a full-size Scrawl, not Spelling. Scrawl then says there's no
-  room. The launcher's smaller sizes, and the GPU server, leave room for both.
+- With no room for another window, Scrawl says so, or for files asks for a path in the foot of its window.
+- Save As only asks before replacing a file in the folder shown, so a typed path into another folder replaces without asking.
 - Save As doesn't move a document's pictures. Their links are relative, so a document saved to another directory loses them
   until they're copied.
 - Paper size is set in the file; there's no dialog for it.

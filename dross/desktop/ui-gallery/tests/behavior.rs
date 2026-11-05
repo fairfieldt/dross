@@ -1254,3 +1254,28 @@ fn the_wheel_reaches_a_document_area_and_passes_over_a_short_one() {
     ui.frame().unwrap();
     assert_ne!(ui.canvas().pixels(), before.as_slice());
 }
+
+#[test]
+fn a_selection_made_before_a_field_has_its_size_stays_in_view() {
+    let field = |early: bool| {
+        let mut ui = open("en");
+        let root = ui.root();
+        let field = ui.add(root, TextArea::field());
+        let select = |ui: &mut Ui<Headless>| {
+            ui.update(field, |f, cx| {
+                f.set_text(cx, "untitled.md");
+                f.select(cx, 0..8);
+            })
+        };
+        if early {
+            select(&mut ui);
+        }
+        ui.frame().unwrap();
+        if !early {
+            select(&mut ui);
+        }
+        ui.frame().unwrap();
+        ui.canvas().pixels().to_vec()
+    };
+    assert!(field(true) == field(false));
+}

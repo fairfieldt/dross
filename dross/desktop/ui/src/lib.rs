@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod backend;
+mod file_dialog;
 mod paint;
 mod theme;
 mod tree;
@@ -20,6 +21,7 @@ pub mod widgets;
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
 pub use backend::{Backend, BackendError, BackendEvent, Headless};
+pub use file_dialog::{FileChoice, FileDialog, FileEntry};
 pub use oscar_desktop::canvas::Rect;
 pub use oscar_desktop::protocol::{Input, Key, Mods};
 pub use oscar_intl::{Dir, Intl, Msg};

@@ -23,7 +23,7 @@ use doc::{Alignment, Attr, Block, Kind, Length, Marker, Page, Style};
 use model::{Level, Model, Selection};
 use oscar_text::{Align as TextAlign, Span, Truncate, clean};
 use oscar_ui::{
-    Backend, Event, Id, Key, Mods, Msg, Ui,
+    Backend, Event, FileDialog, Id, Key, Mods, Msg, Ui,
     widgets::{
         Align, Button, Column, Frame, Icon, Label, MenuBar, MenuEntry, MenuItem, Picture, Place, RichBlock,
         RichColors, RichContent, RichEdit, RichEditor, Row, Ruler, Scroll, Select, Separator, Sheet,
@@ -106,6 +106,8 @@ pub enum Request {
     Open(String),
     /// Opens this window, closing any other tool's, and answers with `tool_opened` or `tool_refused`.
     OpenTool(ToolKind),
+    /// Lists this directory, "" being the top, and answers with `files_listed`.
+    ListFiles(String),
     /// Writes the file, after writing what it replaces to the backup.
     Save {
         path: String,
@@ -163,6 +165,7 @@ fn beside(document: Option<&str>, relative: &str) -> String {
 enum After {
     New,
     Prompt,
+    OpenChosen,
     Quit,
 }
 
@@ -264,6 +267,8 @@ pub struct Scrawl {
     /// The Tools menu's window, if one's open, and whether what it shows has gone out of date.
     tool: Option<ToolWindow>,
     tool_stale: bool,
+    /// The file chosen in the Open window, until unsaved changes have been dealt with.
+    chosen: Option<String>,
     words: usize,
     /// Whether the caret needs bringing into view after the next layout.
     reveal: bool,
@@ -445,6 +450,9 @@ impl Scrawl {
         let words_cell = status_cell(ui, page_row, 130);
         let status = ui.add(page_row, Label::plain("").truncate(Truncate::Middle).end());
         ui.set_flex(status, 1);
+        // It ends where the page's scrollbar starts, past the row's padding and gap.
+        let inset = ui.add(page_row, Label::plain(""));
+        ui.set_min_size(inset, ui.theme().scrollbar - 6, 0);
 
         let prompt_row = ui.add(foot, Row::new().padding(4).gap(6).rule_top());
         let prompt_label = ui.add(prompt_row, Label::new(m::open_prompt()));
@@ -511,6 +519,7 @@ impl Scrawl {
             saying: false,
             tool: None,
             tool_stale: false,
+            chosen: None,
             words: 0,
             reveal: false,
         };
@@ -1193,7 +1202,7 @@ impl Scrawl {
         ui.frame().ok();
         ui.focus(self.prompt_field);
         // The name selected without its extension, so that typing a new one keeps it.
-        let name = name_part(&start);
+        let name = FileDialog::name_part(&start);
         ui.update(self.prompt_field, |f, cx| {
             f.set_text(cx, &start);
             if prompt == Prompt::Save {
@@ -1228,6 +1237,11 @@ impl Scrawl {
                 ui.focus(self.page);
             }
             After::Prompt => self.ask_path(ui, Prompt::Open),
+            After::OpenChosen => {
+                if let Some(path) = self.chosen.take() {
+                    self.requests.push(Request::Open(path));
+                }
+            }
             After::Quit => {
                 self.drop_autosave();
                 self.closed = true;
@@ -1246,10 +1260,10 @@ impl Scrawl {
         ui.update(self.page, |page, _| page.set_selection(start, start));
         self.show_after_edit(ui);
     }
-    fn save<B: Backend>(&mut self, ui: &mut Ui<B>) {
+    fn save(&mut self) {
         match self.path.clone() {
             Some(path) => self.save_to(path),
-            None => self.ask_path(ui, Prompt::Save),
+            None => self.ask_for_tool(ToolKind::SaveAs),
         }
     }
     fn save_to(&mut self, path: String) {
@@ -1270,8 +1284,7 @@ impl Scrawl {
         }
         match self.prompt {
             Some(Prompt::Open) => self.requests.push(Request::Open(path)),
-            // Typing the extension as well as the one kept for you still means the one.
-            Some(Prompt::Save) => self.save_to(path.strip_suffix(".md.md").map_or(path.clone(), |stem| format!("{stem}.md"))),
+            Some(Prompt::Save) => self.save_to(String::from(FileDialog::one_extension(&path))),
             Some(Prompt::Picture) => self.add_picture(path),
             None => {}
         }
@@ -1290,9 +1303,9 @@ impl Scrawl {
     fn command<B: Backend>(&mut self, ui: &mut Ui<B>, command: u32) {
         match command {
             NEW => self.guarded(ui, After::New),
-            OPEN => self.guarded(ui, After::Prompt),
-            SAVE => self.save(ui),
-            SAVE_AS => self.ask_path(ui, Prompt::Save),
+            OPEN => self.ask_for_tool(ToolKind::Open),
+            SAVE => self.save(),
+            SAVE_AS => self.ask_for_tool(ToolKind::SaveAs),
             QUIT => self.guarded(ui, After::Quit),
             UNDO => self.undo(ui, false),
             REDO => self.undo(ui, true),
@@ -1320,7 +1333,7 @@ impl Scrawl {
             }
             PICTURE => {
                 if self.path.is_some() {
-                    self.ask_path(ui, Prompt::Picture);
+                    self.ask_for_tool(ToolKind::Picture);
                 } else {
                     self.say(ui, Some(m::save_first()));
                 }
@@ -1604,13 +1617,6 @@ impl Scrawl {
         }
         out
     }
-}
-
-/// Which bytes of a path are the file's name, without its directory or extension.
-fn name_part(path: &str) -> Range<usize> {
-    let start = path.rfind('/').map_or(0, |at| at + 1);
-    let end = path[start..].rfind('.').filter(|at| *at > 0).map_or(path.len(), |at| start + at);
-    start..end
 }
 
 fn dim(range: Range<usize>) -> Span {

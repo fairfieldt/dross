@@ -207,13 +207,14 @@ and semantics.
 | `Ruler` | Inches over a page, with margin markers to drag |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers |
 | Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
+| `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 
 `Select` and `Split` exist. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it.
 
 **Next, after the baseline is proven.** `Table` (sortable, resizable columns), `Tree`,
-file dialog, date and time fields, and an editable `Select`.
+date and time fields, and an editable `Select`.
 
 The toolkit's own strings (Cut, Copy, Paste, OK, Cancel) come from its own catalog and
 follow the short, plain copy rules. It adds no decoration, status indicators or

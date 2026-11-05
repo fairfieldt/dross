@@ -1,31 +1,45 @@
-//! The Tools menu's windows, for word count and spelling. Each is a `Ui` of its own, which the driver opens when asked and
-//! runs beside the page. One is open at a time.
+//! The windows beside the page, for choosing files, word count and spelling. Each is a `Ui` of its own, which the driver
+//! opens when asked. One is open at a time.
 use super::*;
-use oscar_ui::widgets::{List, ListRow};
+use oscar_ui::{
+    FileChoice, FileDialog, FileEntry,
+    widgets::{List, ListRow},
+};
 
-/// A window the Tools menu opens.
+/// A window beside the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
+    Open,
+    SaveAs,
+    Picture,
     WordCount,
     Spelling,
 }
 impl ToolKind {
     pub fn title(self) -> Msg {
         match self {
+            ToolKind::Open => m::open_title(),
+            ToolKind::SaveAs => m::save_title(),
+            ToolKind::Picture => m::picture_title(),
             ToolKind::WordCount => m::count_title(),
             ToolKind::Spelling => m::spell_title(),
         }
     }
-    /// Its window's size. The word count fits beside a full-size page in the CPU window server's budget.
+    /// Its window's size.
     pub fn size(self) -> (u32, u32) {
         match self {
+            ToolKind::Open | ToolKind::SaveAs | ToolKind::Picture => (440, 320),
             ToolKind::WordCount => (260, 170),
             ToolKind::Spelling => (400, 270),
         }
     }
 }
 
+/// What pictures can be: what `oscar_image` decodes.
+const PICTURES: &[&str] = &["png", "jpg", "jpeg"];
+
 pub(crate) enum ToolWindow {
+    Files(FileDialog, ToolKind),
     Count(CountWindow),
     Spelling(SpellingWindow),
 }
@@ -81,7 +95,7 @@ fn build_count<B: Backend>(window: &mut Ui<B>) -> CountWindow {
 }
 
 fn build_spelling<B: Backend>(window: &mut Ui<B>) -> SpellingWindow {
-    let row = window.add(window.root(), Row::new().padding(12).gap(12));
+    let row = window.add(window.root(), Row::new().padding(12).gap(12).align(Align::Stretch));
     window.set_flex(row, 1);
     let left = window.add(row, Column::new().gap(4));
     window.set_flex(left, 1);
@@ -107,6 +121,18 @@ impl Scrawl {
     /// The driver opened the window a `Request::OpenTool` asked for. Fills it in.
     pub fn tool_opened<B: Backend>(&mut self, ui: &mut Ui<B>, window: &mut Ui<B>, tool: ToolKind) {
         self.tool = Some(match tool {
+            ToolKind::Open => self.file_window(FileDialog::open(window), tool),
+            ToolKind::SaveAs => {
+                let new_name = ui.intl().format(&m::new_file_name());
+                let path = self.path.as_deref().unwrap_or(&new_name);
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let dialog = FileDialog::save(window, name, self.path.as_deref());
+                self.file_window(dialog, tool)
+            }
+            ToolKind::Picture => {
+                let dialog = FileDialog::open(window).only(PICTURES);
+                self.file_window(dialog.action(window, m::insert_picture()), tool)
+            }
             ToolKind::WordCount => ToolWindow::Count(build_count(window)),
             ToolKind::Spelling => {
                 let mut spelling = build_spelling(window);
@@ -118,9 +144,27 @@ impl Scrawl {
         self.tool_stale = true;
         self.sync_tool(ui, window);
     }
-    /// The window server has no room for that window.
-    pub fn tool_refused<B: Backend>(&mut self, ui: &mut Ui<B>) {
-        self.say(ui, Some(m::no_room()));
+    /// Starts in the document's folder.
+    fn file_window(&mut self, dialog: FileDialog, tool: ToolKind) -> ToolWindow {
+        let path = self.path.as_deref().unwrap_or("").trim_start_matches('/');
+        let folder = path.rsplit_once('/').map_or("", |(above, _)| above);
+        self.requests.push(Request::ListFiles(String::from(folder)));
+        ToolWindow::Files(dialog, tool)
+    }
+    /// The window server has no room for that window. Files can still be chosen by typing a path.
+    pub fn tool_refused<B: Backend>(&mut self, ui: &mut Ui<B>, tool: ToolKind) {
+        match tool {
+            ToolKind::Open => self.guarded(ui, After::Prompt),
+            ToolKind::SaveAs => self.ask_path(ui, Prompt::Save),
+            ToolKind::Picture => self.ask_path(ui, Prompt::Picture),
+            _ => self.say(ui, Some(m::no_room())),
+        }
+    }
+    /// What a `Request::ListFiles` found, for the window asking.
+    pub fn files_listed<B: Backend>(&mut self, window: &mut Ui<B>, folder: &str, entries: Vec<FileEntry>) {
+        if let Some(ToolWindow::Files(dialog, _)) = &mut self.tool {
+            dialog.show(window, folder, entries);
+        }
     }
     /// Whether a window the driver holds should stay. It closes the window if not.
     pub fn tool_open(&self) -> bool {
@@ -150,13 +194,33 @@ impl Scrawl {
             self.shortcut(ui, c, mods.has(Mods::SHIFT));
         }
         let close = match &mut tool {
+            ToolWindow::Files(dialog, kind) => match dialog.handle(window, &event) {
+                Some(FileChoice::List(folder)) => {
+                    self.requests.push(Request::ListFiles(folder));
+                    false
+                }
+                Some(FileChoice::Chosen(path)) => {
+                    match kind {
+                        ToolKind::SaveAs => self.save_to(path),
+                        ToolKind::Picture => self.add_picture(path),
+                        // Asked only now, as the page can be edited while this is open.
+                        _ => {
+                            self.chosen = Some(path);
+                            self.guarded(ui, After::OpenChosen);
+                        }
+                    }
+                    true
+                }
+                Some(FileChoice::Cancel) => true,
+                None => false,
+            },
             ToolWindow::Count(count) => matches!(event, Event::Activated(id) if id == count.close),
             ToolWindow::Spelling(spelling) => {
                 self.spelling_event(ui, window, spelling, &event);
                 matches!(event, Event::Activated(id) if id == spelling.close)
             }
         };
-        // A shortcut there can't ask for a tool, so this window is still the one.
+        // A shortcut there that asks for another window replaces this one when the driver opens it.
         if !close && event != Event::CloseRequested {
             self.tool = Some(tool);
         }

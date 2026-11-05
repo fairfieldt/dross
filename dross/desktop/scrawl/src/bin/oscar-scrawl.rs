@@ -18,7 +18,7 @@ use oscar_intl::Intl;
 use oscar_scrawl::{Failure, HEIGHT, MAX_FILE, MIN_HEIGHT, MIN_WIDTH, Request, Scrawl, ToolKind, WIDTH, WORDS_FILE, autosave_path, m, spell::Dictionary};
 use oscar_text::TextSystem;
 use oscar_text_native::map_font;
-use oscar_ui::{Backend, Event, Ui, UiOptions};
+use oscar_ui::{Backend, Event, FileEntry, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 const WORDS: &str = "file/en-words.txt";
@@ -79,6 +79,29 @@ fn write_bytes(files: &mut Option<Directory>, path: &str, content: &[u8]) -> Res
     })
 }
 
+/// What's in a directory, "" being the top.
+fn list_files(files: &mut Option<Directory>, folder: &str) -> Result<Vec<FileEntry>, FileError> {
+    let top = files.as_mut().ok_or(FileError::Denied)?;
+    let mut below;
+    let directory = if folder.is_empty() {
+        top
+    } else {
+        below = top.open_directory(folder, false, soon())?;
+        &mut below
+    };
+    let (mut listed, mut cursor) = (Vec::new(), 0);
+    loop {
+        let (entries, next) = directory.list(cursor, soon())?;
+        for entry in entries {
+            listed.push(FileEntry { is_directory: entry.mode & 0o170000 == 0o040000, name: entry.name });
+        }
+        if next == 0 {
+            return Ok(listed);
+        }
+        cursor = next;
+    }
+}
+
 fn make_parent(files: &mut Option<Directory>, path: &str) {
     if let (Some(files), Some((above, _))) = (files.as_mut(), relative(path).rsplit_once('/')) {
         let _ = files.create_directory(above, soon());
@@ -112,7 +135,7 @@ impl Windows<'_> {
                 Some(window)
             }
             None => {
-                app.tool_refused(ui);
+                app.tool_refused(ui, tool);
                 None
             }
         }
@@ -135,6 +158,12 @@ fn serve(
                 // Its pixels go back to the window server's budget first.
                 *tool = None;
                 *tool = windows.open_tool(app, ui, chosen);
+            }
+            Request::ListFiles(folder) => {
+                if let Some(window) = tool {
+                    let entries = list_files(files, &folder).unwrap_or_default();
+                    app.files_listed(window, &folder, entries);
+                }
             }
             Request::Open(path) => match read(files, &path, messages) {
                 Ok(content) => {
@@ -225,7 +254,7 @@ fn main(bootstrap: Handle) -> i32 {
         }
     };
     let mut app = Scrawl::build(&mut ui, Dictionary::new(words));
-    // The server refuses a minimum over the window's own size, which a small session's is.
+    // The server refuses a minimum over the window's own size.
     let _ = ui.set_resizable(MIN_WIDTH.min(width), MIN_HEIGHT.min(height));
     if let Some(own) = read_text(&mut files, WORDS_FILE) {
         app.set_own_words(&mut ui, &own);

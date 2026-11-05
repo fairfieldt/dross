@@ -220,10 +220,13 @@ impl Widget for List {
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         let id = cx.id();
         match *event {
-            InputEvent::PointerDown { y, .. } => {
+            InputEvent::PointerDown { y, clicks, .. } => {
                 if let Some(row) = self.at(y) {
                     self.selected = Some(row);
                     cx.emit(Event::RowChosen(id, row));
+                    if clicks == 2 {
+                        cx.emit(Event::RowActivated(id, row));
+                    }
                     cx.repaint();
                 }
                 Handled::Yes

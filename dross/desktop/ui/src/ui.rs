@@ -29,6 +29,8 @@ pub enum Event {
     TabAdded(AnyId),
     /// A list's or a select's row was chosen, by click or by an arrow key.
     RowChosen(AnyId, usize),
+    /// A list's row was double-clicked, after the `RowChosen` of its first click.
+    RowActivated(AnyId, usize),
     /// The caret or selection moved in a rich editor.
     Selected(AnyId),
     /// The other mouse button was pressed on a rich editor, at this point in it.
