@@ -41,6 +41,14 @@ required-features = ["app"]
 test = false
 bench = false
 
+# The network thread against a misbehaving server. See test-qemu.py --webb3-net.
+[[bin]]
+name = "oscar-webb3-netcheck"
+path = "src/bin/oscar-webb3-netcheck.rs"
+required-features = ["app"]
+test = false
+bench = false
+
 [[example]]
 name = "cost"
 required-features = ["std"]

@@ -9,7 +9,8 @@ description = "HTTP/1.1 over any byte stream, on Oscar's native network service 
 # TCP through std::net, for programs with an operating system's standard library.
 std = []
 # TCP through Oscar's network service.
-native = ["dep:dross-rt"]
+native = ["dep:dross-rt", "dep:dross-abi"]
 
 [dependencies]
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+dross-abi = { path = "../../abi", optional = true }

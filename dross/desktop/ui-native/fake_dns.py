@@ -1,4 +1,5 @@
-"""A name server for test-qemu.py: one name, at 10.0.2.2, the guest's address for this machine."""
+"""A name server for test-qemu.py: one name, at 10.0.2.2, the guest's address for this machine. It doesn't answer for
+silent.test."""
 import socket, struct, threading
 
 
@@ -26,6 +27,8 @@ class NameServer:
             question = query[12:at + 5]
             name = '.'.join(labels)
             self.names.append((name, kind))
+            if name == 'silent.test':
+                continue
             answer = b''
             if name == self.name and kind == 1:
                 answer = b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + bytes([10, 0, 2, 2])

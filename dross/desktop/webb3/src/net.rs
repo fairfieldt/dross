@@ -1,24 +1,25 @@
-//! The client's threads. One carries out requests in order; each event stream has its own, one for
-//! the lists and one for the open task. News goes back through a callback, which wakes the window.
-use alloc::{string::{String, ToString}, vec::Vec};
+//! The client's network thread, which waits on one queue for everything: requests carried out in order, pictures one
+//! at a time, and two event streams, one for the lists and one for the open task. A picture is decoded on a thread of
+//! its own. News goes back through a callback, which wakes the window.
+use alloc::{boxed::Box, collections::VecDeque, string::{String, ToString}, vec::Vec};
 use crate::api::{InboxItem, Item, Machine, Page, Permission, Session, rows};
-use crate::http::{Client, Error};
-use crate::platform::{Receiver, Sender, channel, sleep, spawn};
+use crate::http::{Client, Error, Exchange, Expect, Patience, Reply};
+use crate::platform::{ANYTHING, Reactor, Receiver, Ringer, Sender, Watch, channel, now, spawn};
 use crate::image;
 use oscar_ui::widgets::Picture;
 use serde_json::{Value, json};
 use alloc::sync::Arc;
-use core::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
-use oscar_http::Connector;
+use core::time::Duration;
+use oscar_http::{Connector, Transport};
 
 /// How many transcript entries to read at a time. Tool output can be 64 KiB each.
 pub const PAGE: usize = 60;
 const KINDS: &str = "userMessage,agentMessage,notice,toolCall";
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+/// How often to ask whether a machine has started a task, and how many times.
+const START_POLL: Duration = Duration::from_millis(500);
+const START_POLLS: u32 = 60;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
@@ -70,44 +71,6 @@ pub enum News {
     SignedOut,
 }
 
-/// A stream's thread stops within one keep-alive of this being set.
-struct Stream(Arc<AtomicBool>);
-impl Drop for Stream {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
-fn follow<C>(client: Client<C>, path: String, tell: Arc<dyn Fn(News) + Send + Sync>, event: impl Fn(&str, &str) -> Option<News> + Send + 'static) -> Stream
-where
-    C: Connector + Clone + Send + 'static,
-{
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
-    spawn(move || {
-        let mut wait = RETRY_MIN;
-        while !stopped.load(Ordering::Relaxed) {
-            let result = client.events(&path, &stopped, |name, data| {
-                wait = RETRY_MIN;
-                if let Some(news) = event(name, data) {
-                    tell(news);
-                }
-            });
-            match result {
-                Err(e) if e.unauthorized() => {
-                    tell(News::SignedOut);
-                    return;
-                }
-                Err(e) if !stopped.load(Ordering::Relaxed) => tell(News::Offline(e.to_string())),
-                _ => {}
-            }
-            sleep(wait);
-            wait = (wait * 2).min(RETRY_MAX);
-        }
-    });
-    Stream(stop)
-}
-
 fn list_event(name: &str, data: &str) -> Option<News> {
     match name {
         "hello" | "resync" => Some(News::Stale),
@@ -142,153 +105,193 @@ fn encoded(text: &str) -> String {
     out
 }
 
-fn get<C: Connector + Clone>(client: &Client<C>, path: &str) -> Result<Value, Error> {
-    let mut tries = 0;
-    loop {
-        match client.json("GET", path, None) {
-            Err(Error::Status(502..=504, _)) if tries < 2 => {
-                tries += 1;
-                sleep(RETRY_MIN);
-            }
-            result => return result,
-        }
-    }
-}
-
-fn lists<C: Connector + Clone>(client: &Client<C>) -> Result<News, Error> {
-    let sessions = get(client, "/api/sessions?archived=false&kind=tasks&limit=200")?;
-    let inbox = get(client, "/api/inbox")?;
-    let permissions = get(client, "/api/permissions")?;
-    let machines = get(client, "/api/machines")?;
-    Ok(News::Lists {
-        sessions: rows(&sessions, "sessions").iter().filter_map(Session::parse).collect(),
-        inbox: rows(&inbox, "items").iter().filter_map(InboxItem::parse).collect(),
-        permissions: rows(&permissions, "permissions").iter().filter_map(Permission::parse).collect(),
-        machines: rows(&machines, "machines").iter().filter_map(Machine::parse).collect(),
-    })
-}
-
 fn items_path(session: &str, query: &str) -> String {
     format!("/api/sessions/{}/items?{query}&kinds={KINDS}", encoded(session))
 }
 
-fn carry_out<C: Connector + Clone>(client: &Client<C>, request: Request, tell: &(dyn Fn(News) + Send + Sync)) -> Result<(), Error> {
-    match request {
-        Request::Watch(_) | Request::Image(_) | Request::ForgetImages => {}
-        Request::Refresh => tell(lists(client)?),
+/// One request of the server.
+struct Step {
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+}
+fn get(path: String) -> Step {
+    Step { method: "GET", path, body: None }
+}
+fn post(path: String, body: Value) -> Step {
+    Step { method: "POST", path, body: Some(body) }
+}
+
+/// What the answer to the present step is for.
+enum Job {
+    /// The lists so far, in the order of `LISTS`.
+    Lists(Vec<Value>),
+    Page { session: String, older: bool },
+    CatchUp(String),
+    Send,
+    /// Only a failure is news.
+    Quiet,
+    Permission,
+    Reply,
+    Reviewed,
+    Folders(String),
+    Start,
+    /// Waiting for a machine to take the command called this, asking this many more times.
+    Starting { name: String, left: u32 },
+}
+const LISTS: [&str; 4] = ["/api/sessions?archived=false&kind=tasks&limit=200", "/api/inbox", "/api/permissions", "/api/machines"];
+
+/// The first step of a request for the work queue.
+fn first_step(request: Request) -> Option<(Job, Step)> {
+    Some(match request {
+        Request::Watch(_) | Request::Image(_) | Request::ForgetImages => return None,
+        Request::Refresh => (Job::Lists(Vec::new()), get(LISTS[0].to_string())),
         Request::Open(session) => {
-            let page = Page::parse(&get(client, &items_path(&session, &format!("tail={PAGE}")))?);
-            tell(News::Page { session, page, older: false });
+            let path = items_path(&session, &format!("tail={PAGE}"));
+            (Job::Page { session, older: false }, get(path))
         }
         Request::Older(session, before) => {
             let path = items_path(&session, &format!("beforeOrd={before}&limit={PAGE}"));
-            let page = Page::parse(&get(client, &path)?);
-            tell(News::Page { session, page, older: true });
+            (Job::Page { session, older: true }, get(path))
         }
         Request::CatchUp(session, after) => {
-            let value = get(client, &items_path(&session, &format!("afterSeq={after}&limit={PAGE}")))?;
-            let count = rows(&value, "items").len();
-            tell(News::CaughtUp { session, page: Page::parse(&value), count });
+            let path = items_path(&session, &format!("afterSeq={after}&limit={PAGE}"));
+            (Job::CatchUp(session), get(path))
         }
         Request::Send { session, text, client_id } => {
             let body = json!({"kind": "send", "payload": {"content": [{"type": "text", "text": text}], "delivery": "auto"}, "clientMessageId": client_id});
-            match client.json("POST", &format!("/api/sessions/{}/commands", encoded(&session)), Some(&body)) {
-                Ok(_) => tell(News::Sent),
-                Err(e) if e.unauthorized() => return Err(e),
-                Err(e) => tell(News::SendFailed(e.to_string())),
-            }
+            (Job::Send, post(format!("/api/sessions/{}/commands", encoded(&session)), body))
         }
         Request::Interrupt { session, client_id } => {
             let body = json!({"kind": "interrupt", "payload": {}, "clientMessageId": client_id});
-            client.json("POST", &format!("/api/sessions/{}/commands", encoded(&session)), Some(&body))?;
+            (Job::Quiet, post(format!("/api/sessions/{}/commands", encoded(&session)), body))
         }
         Request::Permission { id, decision, client_id } => {
             let body = json!({"decision": decision, "answers": {}, "clientMessageId": client_id});
-            client.json("POST", &format!("/api/permissions/{}", encoded(&id)), Some(&body))?;
+            (Job::Permission, post(format!("/api/permissions/{}", encoded(&id)), body))
+        }
+        Request::Reply { id, body } => (Job::Reply, post(format!("/api/inbox/{}", encoded(&id)), body)),
+        Request::Seen { id, revision } => {
+            (Job::Quiet, post(String::from("/api/inbox/seen"), json!({"ids": [id], "expectedRevision": revision})))
+        }
+        // A task that started working again has nothing to review.
+        Request::Reviewed { session, item } => {
+            (Job::Reviewed, post(format!("/api/sessions/{}/reviewed", encoded(&session)), json!({"itemId": item})))
+        }
+        Request::Folders(machine) => {
+            let path = format!("/api/machines/{}/folders", encoded(&machine));
+            (Job::Folders(machine), get(path))
+        }
+        Request::Start { machine, harness, folder, prompt, client_id } => {
+            let body = json!({"machineId": machine, "harness": harness, "cwd": folder, "prompt": prompt, "model": null, "effort": null, "clientMessageId": client_id});
+            (Job::Start, post(String::from("/api/sessions"), body))
+        }
+    })
+}
+
+/// What's next for a request.
+enum Next {
+    Done,
+    Then(Job, Step),
+    After(Duration, Job, Step),
+}
+
+fn lists_news(all: &[Value]) -> News {
+    News::Lists {
+        sessions: rows(&all[0], "sessions").iter().filter_map(Session::parse).collect(),
+        inbox: rows(&all[1], "items").iter().filter_map(InboxItem::parse).collect(),
+        permissions: rows(&all[2], "permissions").iter().filter_map(Permission::parse).collect(),
+        machines: rows(&all[3], "machines").iter().filter_map(Machine::parse).collect(),
+    }
+}
+
+/// A new task exists once its machine has taken the command.
+fn started_session(value: &Value) -> Option<String> {
+    value.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn ask_again(name: String, left: u32) -> Next {
+    let path = format!("/api/commands/{}", encoded(&name));
+    Next::After(START_POLL, Job::Starting { name, left }, get(path))
+}
+
+fn start_answer(job: Job, answer: Value) -> Result<Result<String, Next>, Error> {
+    if let Some(session) = started_session(&answer) {
+        return Ok(Ok(session));
+    }
+    match job {
+        Job::Starting { name, left } => {
+            if let Some("failed" | "expired" | "canceled") = answer.get("state").and_then(Value::as_str) {
+                let why = answer.get("error").and_then(Value::as_str).unwrap_or("").to_string();
+                return Err(Error::Status(422, why));
+            }
+            if left == 0 {
+                return Err(Error::Protocol("the machine didn't start the task"));
+            }
+            Ok(Err(ask_again(name, left - 1)))
+        }
+        _ => {
+            let name = answer.get("id").and_then(Value::as_str).ok_or(Error::Protocol("no command id"))?;
+            Ok(Err(ask_again(name.to_string(), START_POLLS - 1)))
+        }
+    }
+}
+
+/// Takes the answer to a job's step. An error here is for the caller to report.
+fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send + Sync)) -> Result<Next, Error> {
+    match job {
+        Job::Lists(mut all) => {
+            all.push(answer?);
+            if let Some(path) = LISTS.get(all.len()) {
+                return Ok(Next::Then(Job::Lists(all), get(path.to_string())));
+            }
+            tell(lists_news(&all));
+        }
+        Job::Page { session, older } => tell(News::Page { session, page: Page::parse(&answer?), older }),
+        Job::CatchUp(session) => {
+            let value = answer?;
+            let count = rows(&value, "items").len();
+            tell(News::CaughtUp { session, page: Page::parse(&value), count });
+        }
+        Job::Send => match answer {
+            Ok(_) => tell(News::Sent),
+            Err(e) if e.unauthorized() => return Err(e),
+            Err(e) => tell(News::SendFailed(e.to_string())),
+        },
+        Job::Quiet => {
+            answer?;
+        }
+        Job::Permission => {
+            answer?;
             tell(News::Changed);
         }
-        Request::Reply { id, body } => {
-            client.json("POST", &format!("/api/inbox/{}", encoded(&id)), Some(&body))?;
+        Job::Reply => {
+            answer?;
             tell(News::Replied);
             tell(News::Changed);
         }
-        Request::Seen { id, revision } => {
-            let body = json!({"ids": [id], "expectedRevision": revision});
-            client.json("POST", "/api/inbox/seen", Some(&body))?;
-        }
-        Request::Reviewed { session, item } => {
-            // A task that started working again has nothing to review.
-            match client.json("POST", &format!("/api/sessions/{}/reviewed", encoded(&session)), Some(&json!({"itemId": item}))) {
-                Err(Error::Status(409, _)) => {}
-                result => {
-                    result?;
-                }
+        Job::Reviewed => match answer {
+            Err(Error::Status(409, _)) => {}
+            other => {
+                other?;
             }
-        }
-        Request::Folders(machine) => {
-            let value = get(client, &format!("/api/machines/{}/folders", encoded(&machine)))?;
+        },
+        Job::Folders(machine) => {
+            let value = answer?;
             let folders = rows(&value, "folders")
                 .iter()
                 .filter_map(|f| f.as_str().map(str::to_string).or_else(|| f.get("path")?.as_str().map(str::to_string)))
                 .collect();
             tell(News::Folders(machine, folders));
         }
-        Request::Start { machine, harness, folder, prompt, client_id } => {
-            let body = json!({"machineId": machine, "harness": harness, "cwd": folder, "prompt": prompt, "model": null, "effort": null, "clientMessageId": client_id});
-            match client.json("POST", "/api/sessions", Some(&body)).and_then(|command| start_result(client, &command)) {
-                Ok(session) => tell(News::Started(session)),
-                Err(e) if e.unauthorized() => return Err(e),
-                Err(e) => tell(News::StartFailed(e.to_string())),
-            }
-        }
+        job @ (Job::Start | Job::Starting { .. }) => match answer.and_then(|value| start_answer(job, value)) {
+            Ok(Ok(session)) => tell(News::Started(session)),
+            Ok(Err(next)) => return Ok(next),
+            Err(e) if e.unauthorized() => return Err(e),
+            Err(e) => tell(News::StartFailed(e.to_string())),
+        },
     }
-    Ok(())
-}
-
-/// A new task exists once its machine has taken the command.
-fn start_result<C: Connector + Clone>(client: &Client<C>, command: &Value) -> Result<String, Error> {
-    let id = |value: &Value| value.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    if let Some(session) = id(command) {
-        return Ok(session);
-    }
-    let name = command.get("id").and_then(Value::as_str).ok_or(Error::Protocol("no command id"))?;
-    for _ in 0..60 {
-        sleep(Duration::from_millis(500));
-        let state = get(client, &format!("/api/commands/{}", encoded(name)))?;
-        if let Some(session) = id(&state) {
-            return Ok(session);
-        }
-        if let Some("failed" | "expired" | "canceled") = state.get("state").and_then(Value::as_str) {
-            let why = state.get("error").and_then(Value::as_str).unwrap_or("").to_string();
-            return Err(Error::Status(422, why));
-        }
-    }
-    Err(Error::Protocol("the machine didn't start the task"))
-}
-
-/// One picture at a time on a thread of its own, so a slow one holds up nothing and only one is ever
-/// being decoded. The newest asked for goes first.
-fn image_worker<C: Connector + Clone>(client: Client<C>, requests: Receiver<Request>, tell: Arc<dyn Fn(News) + Send + Sync>) {
-    let mut waiting: Vec<String> = Vec::new();
-    loop {
-        if waiting.is_empty() {
-            match requests.recv() {
-                Ok(Request::Image(blob)) => waiting.push(blob),
-                Ok(_) => {}
-                Err(_) => return,
-            }
-        }
-        for request in requests.try_iter() {
-            match request {
-                Request::Image(blob) => waiting.push(blob),
-                _ => waiting.clear(),
-            }
-        }
-        let Some(blob) = waiting.pop() else { continue };
-        let bytes = client.bytes(&image_path(&blob), image::MAX_FILE).ok();
-        let picture = bytes.and_then(|b| image::decode(&b)).map(Arc::new);
-        tell(News::Image { blob, picture });
-    }
+    Ok(Next::Done)
 }
 
 /// Where a picture is. The server's `GET /api/blobs/{sha256}`.
@@ -296,48 +299,368 @@ pub fn image_path(blob: &str) -> String {
     format!("/api/blobs/{}", encoded(blob))
 }
 
-/// The running threads.
-pub struct Net<C> {
-    work: Sender<Request>,
-    images: Sender<Request>,
-    client: Client<C>,
-    tell: Arc<dyn Fn(News) + Send + Sync>,
-    _list: Stream,
-    task: Option<Stream>,
+/// A connection the network thread is seeing to.
+struct Lane<T> {
+    exchange: Option<Exchange<T>>,
+    watch: Option<Watch>,
+    /// What its events are reported as. New for each connection, so that one left over from the last means nothing.
+    key: u64,
+    ready: bool,
 }
-impl<C: Connector + Clone + Send + 'static> Net<C> {
-    pub fn start(client: Client<C>, tell: impl Fn(News) + Send + Sync + 'static) -> Self {
-        let tell: Arc<dyn Fn(News) + Send + Sync> = Arc::new(tell);
-        let (work, requests) = channel::<Request>();
-        let (worker, told) = (client.clone(), tell.clone());
-        spawn(move || {
-            while let Ok(request) = requests.recv() {
-                match carry_out(&worker, request, &*told) {
-                    Err(e) if e.unauthorized() => told(News::SignedOut),
-                    Err(Error::Status(code, words)) => told(News::Failed(format!("{code} {words}"))),
-                    Err(e) => told(News::Failed(e.to_string())),
-                    Ok(()) => {}
+impl<T: Transport> Lane<T> {
+    fn new() -> Self {
+        Self { exchange: None, watch: None, key: 0, ready: false }
+    }
+    fn busy(&self) -> bool {
+        self.exchange.is_some()
+    }
+    fn start(&mut self, exchange: Exchange<T>, keys: &mut u64) {
+        *keys += 1;
+        self.key = *keys;
+        self.exchange = Some(exchange);
+        self.ready = true;
+    }
+    fn stop(&mut self, reactor: &mut Reactor) {
+        reactor.forget(&mut self.watch);
+        self.exchange = None;
+        self.ready = false;
+    }
+    /// If it can go on: as far as it can. How it ended, if it did.
+    fn poll(&mut self, reactor: &mut Reactor, event: &mut dyn FnMut(&str, &str)) -> Option<Result<Reply, Error>> {
+        if !core::mem::take(&mut self.ready) {
+            return None;
+        }
+        let exchange = self.exchange.as_mut()?;
+        let result = exchange.advance(event);
+        match result {
+            Err(e) if e.waiting() => {
+                if exchange.take_again() {
+                    self.ready = true;
+                    return None;
+                }
+                let followed = reactor.follow(&mut self.watch, exchange.stream(), self.key);
+                let why = followed.err()?;
+                self.stop(reactor);
+                Some(Err(oscar_http::Error::Io(why).into()))
+            }
+            result => {
+                self.stop(reactor);
+                Some(result)
+            }
+        }
+    }
+    /// When it needs to be looked at, whatever else happens.
+    fn wake_at(&self) -> u64 {
+        match &self.exchange {
+            _ if self.ready => 0,
+            Some(exchange) => exchange.due(),
+            None => u64::MAX,
+        }
+    }
+    /// It's been told something, or its time has come.
+    fn notice(&mut self, keys: &[u64], now: u64) {
+        if self.busy() && (self.wake_at() <= now || keys.iter().any(|&key| key == self.key || key == ANYTHING)) {
+            self.ready = true;
+        }
+    }
+}
+
+type EventNews = Box<dyn Fn(&str, &str) -> Option<News>>;
+
+/// An event stream, kept open as long as it is wanted.
+struct Follow<T> {
+    path: String,
+    event: EventNews,
+    lane: Lane<T>,
+    /// When to connect again, and how long the time after that.
+    at: u64,
+    retry: Duration,
+}
+
+fn later(interval: Duration) -> u64 {
+    now().saturating_add(u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// One item of work for the network thread.
+enum Inbox {
+    Request(Request),
+    /// The picture being decoded is finished with.
+    Decoded,
+    Stop,
+}
+
+struct Core<C: Connector> {
+    client: Client<C>,
+    patience: Patience,
+    tell: Arc<dyn Fn(News) + Send + Sync>,
+    reactor: Reactor,
+    keys: u64,
+
+    queue: VecDeque<Request>,
+    work: Lane<C::Stream>,
+    job: Option<(Job, Step)>,
+    /// When to send the job's step, if it hasn't been yet.
+    step_at: Option<u64>,
+    tries: u32,
+
+    /// One picture at a time, so a slow one holds up nothing and only one is ever being decoded. The newest asked for
+    /// goes first, as a task opens at its end.
+    images: Vec<String>,
+    image: Lane<C::Stream>,
+    fetching: Option<String>,
+    decoding: bool,
+    decoder: Sender<(String, Vec<u8>)>,
+
+    list: Option<Follow<C::Stream>>,
+    task: Option<Follow<C::Stream>>,
+}
+
+impl<C: Connector + Clone> Core<C> {
+    /// Keeps a stream going. Its lane is `None` once the server has refused the key.
+    fn pump_stream(slot: &mut Option<Follow<C::Stream>>, client: &Client<C>, patience: &Patience, tell: &(dyn Fn(News) + Send + Sync), reactor: &mut Reactor, keys: &mut u64) {
+        let Some(follow) = slot else { return };
+        loop {
+            let ended = if follow.lane.busy() {
+                let (event, retry) = (&follow.event, &mut follow.retry);
+                let polled = follow.lane.poll(reactor, &mut |name, data| {
+                    *retry = RETRY_MIN;
+                    if let Some(news) = event(name, data) {
+                        tell(news);
+                    }
+                });
+                let Some(ended) = polled else { return };
+                ended
+            } else {
+                if now() < follow.at {
+                    return;
+                }
+                match client.begin("GET", &follow.path, None, Expect::Events, patience) {
+                    Ok(exchange) => {
+                        follow.lane.start(exchange, keys);
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            match ended {
+                Err(e) if e.unauthorized() => {
+                    tell(News::SignedOut);
+                    *slot = None;
+                    return;
+                }
+                Err(e) => tell(News::Offline(e.to_string())),
+                Ok(_) => {}
+            }
+            follow.at = later(follow.retry);
+            follow.retry = (follow.retry * 2).min(RETRY_MAX);
+        }
+    }
+
+    fn follow(&self, path: String, event: impl Fn(&str, &str) -> Option<News> + 'static) -> Follow<C::Stream> {
+        Follow { path, event: Box::new(event), lane: Lane::new(), at: 0, retry: RETRY_MIN }
+    }
+
+    fn pump_images(&mut self) {
+        loop {
+            if self.image.busy() {
+                let Some(ended) = self.image.poll(&mut self.reactor, &mut |_, _| {}) else { return };
+                let blob = self.fetching.take().unwrap_or_default();
+                match ended {
+                    Ok(Reply::File(bytes)) => {
+                        self.decoding = self.decoder.send((blob.clone(), bytes)).is_ok();
+                        if !self.decoding {
+                            (self.tell)(News::Image { blob, picture: None });
+                        }
+                    }
+                    _ => (self.tell)(News::Image { blob, picture: None }),
+                }
+                continue;
+            }
+            if self.decoding {
+                return;
+            }
+            let Some(blob) = self.images.pop() else { return };
+            match self.client.begin("GET", &image_path(&blob), None, Expect::File(image::MAX_FILE), &self.patience) {
+                Ok(exchange) => {
+                    self.fetching = Some(blob);
+                    self.image.start(exchange, &mut self.keys);
+                }
+                Err(_) => (self.tell)(News::Image { blob, picture: None }),
+            }
+        }
+    }
+
+    /// The present step has had its answer.
+    fn step_answered(&mut self, answer: Result<Reply, Error>) {
+        let Some((job, step)) = self.job.take() else { return };
+        // A proxy with no server behind it, for the moment. Asking again changes nothing, as it does after a POST.
+        if step.method == "GET" && self.tries < 2 && matches!(answer, Err(Error::Status(502..=504, _))) {
+            self.tries += 1;
+            self.job = Some((job, step));
+            self.step_at = Some(later(RETRY_MIN));
+            return;
+        }
+        self.tries = 0;
+        let answer = answer.map(|reply| match reply {
+            Reply::Json(value) => value,
+            _ => Value::Null,
+        });
+        match answered(job, answer, &*self.tell) {
+            Ok(Next::Done) => {}
+            Ok(Next::Then(job, step)) => {
+                self.job = Some((job, step));
+                self.step_at = Some(0);
+            }
+            Ok(Next::After(delay, job, step)) => {
+                self.job = Some((job, step));
+                self.step_at = Some(later(delay));
+            }
+            Err(e) if e.unauthorized() => (self.tell)(News::SignedOut),
+            Err(Error::Status(code, words)) => (self.tell)(News::Failed(format!("{code} {words}"))),
+            Err(e) => (self.tell)(News::Failed(e.to_string())),
+        }
+    }
+
+    fn pump_work(&mut self) {
+        loop {
+            if self.work.busy() {
+                let Some(answer) = self.work.poll(&mut self.reactor, &mut |_, _| {}) else { return };
+                self.step_answered(answer);
+                continue;
+            }
+            if let Some(at) = self.step_at {
+                if now() < at {
+                    return;
+                }
+                self.step_at = None;
+                let Some((_, step)) = &self.job else { continue };
+                match self.client.begin(step.method, &step.path, step.body.as_ref(), Expect::Json, &self.patience) {
+                    Ok(exchange) => self.work.start(exchange, &mut self.keys),
+                    Err(e) => self.step_answered(Err(e)),
+                }
+                continue;
+            }
+            let Some(request) = self.queue.pop_front() else { return };
+            if let Some((job, step)) = first_step(request) {
+                self.job = Some((job, step));
+                self.step_at = Some(0);
+            }
+        }
+    }
+
+    fn take(&mut self, request: Request) {
+        match request {
+            Request::Watch(session) => {
+                // Closed now, whatever it was up to.
+                if let Some(mut old) = self.task.take() {
+                    old.lane.stop(&mut self.reactor);
+                }
+                self.task = session.map(|session| {
+                    let path = format!("/api/events?sessions={}", encoded(&session));
+                    self.follow(path, move |name, data| task_event(&session, name, data))
+                });
+            }
+            Request::Image(blob) => self.images.push(blob),
+            Request::ForgetImages => self.images.clear(),
+            request => self.queue.push_back(request),
+        }
+    }
+
+    fn run(mut self, inbox: Receiver<Inbox>) {
+        self.list = Some(self.follow(String::from("/api/events?list=1"), list_event));
+        let mut ready = Vec::new();
+        loop {
+            for message in inbox.try_iter() {
+                match message {
+                    Inbox::Request(request) => self.take(request),
+                    Inbox::Decoded => self.decoding = false,
+                    Inbox::Stop => return,
                 }
             }
+            for slot in [&mut self.list, &mut self.task] {
+                Self::pump_stream(slot, &self.client, &self.patience, &*self.tell, &mut self.reactor, &mut self.keys);
+            }
+            self.pump_images();
+            self.pump_work();
+            let streams = [&self.list, &self.task];
+            let until = streams
+                .iter()
+                .filter_map(|slot| slot.as_ref())
+                .map(|follow| if follow.lane.busy() { follow.lane.wake_at() } else { follow.at })
+                .chain([self.image.wake_at(), self.work.wake_at(), self.step_at.unwrap_or(u64::MAX)])
+                .min()
+                .unwrap_or(u64::MAX);
+            ready.clear();
+            if let Err(why) = self.reactor.wait(until, &mut ready) {
+                (self.tell)(News::Offline(why));
+                return;
+            }
+            let at = now();
+            self.work.notice(&ready, at);
+            self.image.notice(&ready, at);
+            for follow in [&mut self.list, &mut self.task].into_iter().flatten() {
+                follow.lane.notice(&ready, at);
+            }
+        }
+    }
+}
+
+/// The running network thread. Dropping this ends it, closing every connection.
+pub struct Net {
+    inbox: Sender<Inbox>,
+    ringer: Ringer,
+}
+impl Net {
+    pub fn start<C: Connector + Clone + Send + 'static>(client: Client<C>, tell: impl Fn(News) + Send + Sync + 'static) -> Self {
+        Self::start_with(client, Patience::default(), tell)
+    }
+    pub fn start_with<C: Connector + Clone + Send + 'static>(client: Client<C>, patience: Patience, tell: impl Fn(News) + Send + Sync + 'static) -> Self {
+        let tell: Arc<dyn Fn(News) + Send + Sync> = Arc::new(tell);
+        let (reactor, ringer) = Reactor::new().expect("an event queue");
+        let (inbox, messages) = channel::<Inbox>();
+        let (decoder, wanted) = channel::<(String, Vec<u8>)>();
+        let (shown, finished, bell) = (tell.clone(), inbox.clone(), ringer.clone());
+        spawn(move || {
+            while let Ok((blob, bytes)) = wanted.recv() {
+                let picture = image::decode(&bytes).map(Arc::new);
+                drop(bytes);
+                shown(News::Image { blob, picture });
+                let _ = finished.send(Inbox::Decoded);
+                bell.ring();
+            }
         });
-        let (images, wanted) = channel::<Request>();
-        let (loader, shown) = (client.clone(), tell.clone());
-        spawn(move || image_worker(loader, wanted, shown));
-        let list = follow(client.clone(), String::from("/api/events?list=1"), tell.clone(), list_event);
-        Self { work, images, client, tell, _list: list, task: None }
+        spawn(move || {
+            Core {
+                client,
+                patience,
+                tell,
+                reactor,
+                keys: 0,
+                queue: VecDeque::new(),
+                work: Lane::new(),
+                job: None,
+                step_at: None,
+                tries: 0,
+                images: Vec::new(),
+                image: Lane::new(),
+                fetching: None,
+                decoding: false,
+                decoder,
+                list: None,
+                task: None,
+            }
+            .run(messages)
+        });
+        Self { inbox, ringer }
     }
     pub fn request(&mut self, request: Request) {
-        if let Request::Watch(session) = &request {
-            self.task = session.clone().map(|session| {
-                let path = format!("/api/events?sessions={}", encoded(&session));
-                follow(self.client.clone(), path, self.tell.clone(), move |name, data| task_event(&session, name, data))
-            });
-            return;
-        }
-        if matches!(request, Request::Image(_) | Request::ForgetImages) {
-            let _ = self.images.send(request);
-            return;
-        }
-        let _ = self.work.send(request);
+        let _ = self.inbox.send(Inbox::Request(request));
+        self.ringer.ring();
+    }
+}
+impl Drop for Net {
+    fn drop(&mut self) {
+        let _ = self.inbox.send(Inbox::Stop);
+        self.ringer.ring();
     }
 }

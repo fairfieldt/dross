@@ -4,7 +4,6 @@ use serde_json::json;
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    sync::atomic::AtomicBool,
     thread,
     time::Duration,
 };
@@ -71,34 +70,9 @@ fn events_are_read_across_chunks_and_oversized_ones_dropped() {
     let (client, _server) = serve(vec![Box::leak(response.into_boxed_str()).as_bytes()]);
     let mut seen = Vec::new();
     client
-        .events("/api/events", &AtomicBool::new(false), |name, data| seen.push((name.to_string(), data.to_string())))
+        .events("/api/events", |name, data| seen.push((name.to_string(), data.to_string())))
         .unwrap();
     assert_eq!(seen, [("hello".to_string(), "{}".to_string()), ("item".to_string(), "one\ntwo".to_string())]);
-}
-
-#[test]
-fn stop_ends_a_stream_at_its_next_line() {
-    // The stream's keep-alives let it see `stop`.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = Client { connector: HostNetwork, address: listener.local_addr().unwrap().to_string(), key: "k".into() };
-    let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        let _ = socket.read(&mut [0; 4096]).unwrap();
-        socket.write_all(b"HTTP/1.1 200 OK\r\n\r\nevent: a\ndata: 1\n\n").unwrap();
-        thread::sleep(Duration::from_millis(200));
-        let _ = socket.write_all(b": keep-alive\n\n");
-        thread::sleep(Duration::from_millis(200));
-    });
-    let stop = AtomicBool::new(false);
-    let mut count = 0;
-    client
-        .events("/", &stop, |_, _| {
-            count += 1;
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        })
-        .unwrap();
-    assert_eq!(count, 1);
-    server.join().unwrap();
 }
 
 #[test]
@@ -123,7 +97,7 @@ fn a_file_comes_whole_or_not_at_all() {
 /// A picture is fetched from the path the window server's rules must allow, and a refusal from
 /// that path doesn't sign the client out.
 #[test]
-fn net_fetches_pictures_on_their_own_thread_and_a_refusal_is_only_a_name() {
+fn net_fetches_pictures_and_a_refusal_is_only_a_name() {
     use oscar_webb3::{Net, News, Request, net::image_path};
     use std::sync::mpsc;
     const BLOB: &str = "aa00000000000000000000000000000000000000000000000000000000000000";

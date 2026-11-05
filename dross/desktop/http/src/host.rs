@@ -2,7 +2,7 @@
 use crate::{Connector, Error, Transport};
 use std::{
     format,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     string::{String, ToString},
     time::Duration,
@@ -27,13 +27,29 @@ impl Connector for HostNetwork {
     }
 }
 
+/// Runs one call the way `timeout` asks: not waiting if it is zero.
+fn attempt<T>(
+    stream: &mut TcpStream,
+    timeout: Duration,
+    set_timeout: fn(&TcpStream, Option<Duration>) -> std::io::Result<()>,
+    call: impl FnOnce(&mut TcpStream) -> std::io::Result<T>,
+) -> Result<T, Error> {
+    let failed = |e: std::io::Error| Error::Io(e.to_string());
+    if timeout.is_zero() {
+        stream.set_nonblocking(true).map_err(failed)?;
+        let result = call(stream);
+        stream.set_nonblocking(false).map_err(failed)?;
+        return result.map_err(|e| if e.kind() == ErrorKind::WouldBlock { Error::WouldBlock } else { failed(e) });
+    }
+    set_timeout(stream, Some(timeout)).map_err(failed)?;
+    call(stream).map_err(failed)
+}
+
 impl Transport for TcpStream {
     fn read(&mut self, buffer: &mut [u8], timeout: Duration) -> Result<usize, Error> {
-        self.set_read_timeout(Some(timeout)).map_err(|e| Error::Io(e.to_string()))?;
-        Read::read(self, buffer).map_err(|e| Error::Io(e.to_string()))
+        attempt(self, timeout, TcpStream::set_read_timeout, |stream| Read::read(stream, buffer))
     }
-    fn write_all(&mut self, bytes: &[u8], timeout: Duration) -> Result<(), Error> {
-        self.set_write_timeout(Some(timeout)).map_err(|e| Error::Io(e.to_string()))?;
-        Write::write_all(self, bytes).map_err(|e| Error::Io(e.to_string()))
+    fn write(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error> {
+        attempt(self, timeout, TcpStream::set_write_timeout, |stream| Write::write(stream, bytes))
     }
 }

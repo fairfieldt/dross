@@ -1,5 +1,5 @@
 """A webb3 server for test-qemu.py --webb3: one task, with a message and a picture. Records what the client asks."""
-import base64, hashlib, json, ssl, struct, threading, zlib
+import base64, hashlib, json, socket, ssl, struct, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fake_dns import NameServer
@@ -132,6 +132,101 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
 
+class FaultHandler(Handler):
+    """For test-qemu.py --webb3-net. Its streams end when the client goes, and it sees exactly when."""
+
+    def hold(self):
+        try:
+            while self.connection.recv(4096):
+                pass
+        except OSError:
+            pass
+
+    def do_GET(self):
+        s = self.server
+        s.record('GET', self.path, None, True)
+        cookie = self.headers.get('Cookie', '')
+        if 'webb3_session=wrong' in cookie:
+            return self.respond(b'{"error":"key"}', status=401)
+        path, _, query = self.path.partition('?')
+        if path == '/api/events':
+            return self.stream(query, 'silent-stream' in cookie and 'list=1' in query)
+        if path.startswith('/api/machines/'):
+            return self.machine(path.split('/')[3])
+        if path == '/api/blobs/good':
+            return self.respond(PICTURE, 'image/png')
+        if path == '/api/blobs/hold':
+            return self.held(path)
+        if path.startswith('/api/blobs/'):
+            return self.respond(b'', status=403)
+        self.respond(b'{}')
+
+    def held(self, name):
+        self.server.note(name, 'opened')
+        self.hold()
+        self.server.note(name, 'closed')
+        self.close_connection = True
+
+    def machine(self, name):
+        if name == 'error':
+            return self.respond(b'{"error":"it broke"}', status=500)
+        if name == 'silent':
+            return self.held(name)
+        if name == 'hold':
+            return self.held(name)
+        if name == 'cut':
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nx')
+            self.close_connection = True
+            return
+        if name == 'reset':
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nx')
+            self.wfile.flush()
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+            self.close_connection = True
+            return
+        self.respond(b'{"folders":[]}')
+
+    def stream(self, query, silent):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Transfer-Encoding', 'chunked')
+        self.end_headers()
+        if not silent:
+            text = 'event: hello\ndata: {}\n\n'
+            self.wfile.write(f'{len(text):x}\r\n{text}\r\n'.encode())
+        self.wfile.flush()
+        if 'flood' in query:
+            return self.flood(query)
+        self.held(query)
+
+    def flood(self, name):
+        """As much as it will take, so that closing leaves data unread, until a write fails."""
+        self.server.note(name, 'opened')
+        text = ': ' + 'n' * 60000 + '\n'
+        piece = f'{len(text):x}\r\n{text}\r\n'.encode()
+        try:
+            while True:
+                self.wfile.write(piece)
+                self.wfile.flush()
+        except OSError:
+            pass
+        self.server.note(name, 'closed')
+        self.close_connection = True
+
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length', 0))
+        if '/big/' not in self.path:
+            self.rfile.read(length)
+            return self.respond(b'{}')
+        # Slowly, so that the client has to wait to write.
+        body = b''
+        while len(body) < length:
+            body += self.rfile.read(min(1 << 17, length - len(body)))
+            time.sleep(0.05)
+        self.server.big = body
+        self.respond(b'{}')
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -169,3 +264,15 @@ class Server(ThreadingHTTPServer):
     def seen(self, method, path):
         with self.lock:
             return [r for r in self.requests if r[0] == method and r[1].startswith(path)]
+
+
+class FaultServer(Server):
+    def __init__(self, certificate=None, key=None):
+        super().__init__(certificate, key)
+        self.RequestHandlerClass = FaultHandler
+        self.big = None
+        self.times = {}
+
+    def note(self, name, what):
+        with self.lock:
+            self.times[name, what] = time.monotonic()

@@ -16,7 +16,9 @@ native programs don't use.
 
 `desktop/ui-native/test-qemu.py --webb3` boots native webb3 against a fake server. It
 lists tasks, opens one, loads a PNG and a JPEG and sends a message. `--webb3-tls` does
-so over TLS, and `--webb3-untrusted` checks that nothing reaches an untrusted server. Set `OSCAR_UNIX_MODULES` to
+so over TLS, and `--webb3-untrusted` checks that nothing reaches an untrusted server. `--webb3-net` and
+`--webb3-net-tls` run its network thread, which waits on one `events::Events` queue, against a server that fails each
+way it can. Set `OSCAR_UNIX_MODULES` to
 `unix/target/esp/modules` after `unix/build.sh`. The selftest's `sync_tests.rs`
 checks the runtime's primitives and heap. `test-qemu.py --chat-network` boots the
 native chat window against a fake server it finds by name, with no Linux socket
