@@ -167,6 +167,13 @@ Boot126 then verified INTx-mask/MSE-only command transitions while retaining
 BME0/MSIoff, and read GCTL0, WAKEEN0 and STATESTS0 through a read-only mapping.
 Its controller-reset observations support an isolated owner-policy proposal;
 no HDA power transition, runtime audio or S3 readiness was accepted.
+Boot129 accepted that reset owner's D0 NoWrite lifecycle: fresh checks before
+GPU shutdown and after checked PCI/GPU restoration, final cached liveness
+Query before completion, and coordinator/control retention through reset.
+The retained Vulkan client, fresh window checks and exact 1 MiB Ethernet
+round trip passed. This was a NoHold control; otherwise-identical held128
+stopped at the existing GPU idle refusal before HDA restoration. The pair
+does not establish Hold causality, PCI D3 or physical S3 recovery.
 
 Boot124 rebuilt the complete canonical Wi-Fi image from merged source
 `17cb7c7`, including the framebuffer guard foundation with default unix-only
