@@ -48,9 +48,12 @@ and has no new total-time bound; a failed join retains backing.
 
 The functional source checkpoint is `db1ec818e4cc454bd921e2163f9e17aa1106313d`.
 It changes only `shim/core/vangogh.c`, `shim/core/ring.c` and the private
-`shim/include/vangogh_irq.h`. It adds no register operation, firmware message,
-clock policy, reset, selector operation or runtime option. The frozen musl
-GPUD is SHA-256
+`shim/include/vangogh_irq.h`. The IRQ protocol adds no register operation,
+firmware message, clock policy, reset, selector operation or runtime option.
+The checkpoint also carries frozen 123's GFX diagnostic into its parent
+baseline: one existing GRBM result per idle iteration, plus the pre-GFX and
+idle-refusal SMUIO snapshots. Those snapshots are observations, not a wake or
+exclusion guarantee. The frozen musl GPUD is SHA-256
 `c6417564f0253343147da7bef7d5eefcd5c3d5533fa68a78323cdc99fb6c9f8c`.
 Source, compiler inputs, compiled-path checks and CPU fixtures are in
 `results/deck-20261104/gpu-irq-park-2`.
