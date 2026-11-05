@@ -45,6 +45,10 @@ functional checks alone does not establish a power-policy improvement.
 Boot106 combined that lifecycle with the earlier clock-limit-write removal.
 All 11 functional checks passed, but 9,140 cold versus 6,641 resumed frames
 still leaves a 27.3% gap. This is not an accepted performance improvement.
+Boot112 tested coherent workload-policy state and resume ordering. All 11
+functional checks passed, but 9,120 cold versus 6,636 resumed frames still
+leaves a 27.2% gap. The candidate was archived and removed. Reported SMU
+clock/voltage values do not establish the cause of the measured slowdown.
 
 Accepted checks include eight-CPU startup, AMD-Vi isolation, PSP firmware
 loading, all 12 GPU rings, four-level client address spaces, exact RADV pixels,
@@ -116,6 +120,15 @@ PCI Restore/Thaw and GPU, USB and touch resume. Exact retained Vulkan pixels, a
 fresh window/display check and a 1 MiB Ethernet round trip passed. This gives
 native preflight and retained D0 PCI recovery evidence; actual S3, the FACS
 wake vector and physical input after the graph remain separate checks.
+
+A bounded stock SteamOS reference later completed deep S3 and RTC wake in
+22.03 seconds. Its PCI PM logs report D3hot for fifteen endpoints/root ports
+before ACPI sleep preparation; native boot110 retained D0. The reference used
+`amd_iommu=off`, so it does not validate native AMDVI across firmware sleep.
+Trace settings were restored and no records were lost. Source, capture and
+ownership gaps are archived in
+`results/deck-20261104/linux-s3-reference-110-1/`. Native D3 and S3 remain
+unaccepted.
 
 ## Hardware and recovery
 
