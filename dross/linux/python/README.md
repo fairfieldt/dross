@@ -24,14 +24,13 @@ ACCEL=kvm REMOTE=voyage.tdf.sh:/storage/work/dross-qemu linux/python/run-test.sh
 
 ## Results
 
-14 modules, SMP 4, under KVM, in 2 min 23 s: 1,672 tests, 278 skipped, 3 failures, 60 errors, of which 9 modules pass.
+14 modules, SMP 4, under KVM, in 2 min 45 s: 1,672 tests, 278 skipped, 3 failures, 41 errors, of which 10 modules pass.
 
 | Module | Result | What's left |
 |---|---|---|
-| `test_threading`, `test_thread`, `test_mmap`, `test_fork1`, `test_select`, `test_tempfile`, `test_fcntl`, `test_pty`, `test_time` | pass | |
+| `test_threading`, `test_thread`, `test_mmap`, `test_fork1`, `test_select`, `test_selectors`, `test_tempfile`, `test_fcntl`, `test_pty`, `test_time` | pass | |
 | `test_subprocess` | 1 failure | Writes 4 MiB + 1 to overflow any pipe; ours hold 8 MiB |
 | `test_signal` | 4 errors | `ITIMER_VIRTUAL`, `ITIMER_PROF` |
-| `test_selectors` | 19 errors | epoll |
 | `test_shutil` | 8 errors | `copy_file_range`, `mkfifo` |
 | `test_os` | 29 errors, 2 failures | timerfd, `sendfile`, `mkfifo`, non-UTF-8 file names, priorities, `sched_setaffinity` |
 
@@ -39,8 +38,12 @@ ACCEL=kvm REMOTE=voyage.tdf.sh:/storage/work/dross-qemu linux/python/run-test.sh
 `sendfile`, netlink, `/etc/services` (the root has none), `sethostname`, `SO_REUSEPORT`, `TCP_QUICKACK`, abstract socket
 names and `MSG_TRUNC` on `recvmsg`.
 
-`netload.py PAIRS...` measures netd with many sockets: opening them, using one with the rest idle, moving data, a burst
-before any accept, and short connections.
+`test_epoll` runs separately, with 1 failure: it expects data sent over loopback to have arrived when `send` returns.
 
-Python falls back without epoll (`selectors.DefaultSelector` is `PollSelector`) and without `sendfile`,
-`copy_file_range` or `splice`.
+`test_asyncio` runs separately, 2,854 tests in 2 min 9 s, of which 23 of 32 modules pass. What's left is `sendfile`, `mkfifo`,
+socket options, datagram truncation and Unix socket names. `pidfd_open` is missing, so it watches children from a thread.
+
+`netload.py PAIRS...` measures netd with many sockets: opening them, using one with the rest idle, moving data, a poll
+and an epoll server, a burst before any accept, and short connections.
+
+Python falls back without `sendfile`, `copy_file_range` or `splice`. `selectors.DefaultSelector` is `EpollSelector`.

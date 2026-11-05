@@ -8,6 +8,34 @@ Use `default-features = false` when using the SDK inside another runtime, includ
 a Linux-compatible program. The default `runtime` feature supplies the native
 entry point, a heap and panic handler.
 
+## Waiting
+
+`events::Events` is what one thread waits for: make one per thread. `watch` reports
+a key from `wait` for as long as a handle shows a signal, re-arming by itself, and
+`wait` returns everything ready in one call. `poster` lets other threads add events.
+Threads that should take turns over the same sources use `try_clone`.
+
+`call_async` sends a request and reports its reply as an event. `TcpStream::read_async`
+and `finish_read` do this for reads, so that a thread with many ready sockets sends
+all its reads before waiting for any answer.
+
+```rust,ignore
+use dross_abi::event;
+use dross_rt::events::Events;
+
+let mut events = Events::new(1024)?;
+events.watch(stream.as_handle().unwrap(), event::SOCKET_READABLE, 7)?;
+loop {
+    for ready in events.wait(deadline)? {
+        // ready.key is 7: read from stream.
+    }
+}
+```
+
+With 64 sockets on one thread, under KVM, an echo takes 1.4 to 1.5 ms with an observer
+per socket, 161 to 213 µs with `watch` on what netd publishes, and 58 to 100 µs with
+`read_async` too.
+
 ## Handles and messages
 
 `owned::Channel`, `Memory`, `Process`, `Timer` and `EventQueue` own their handles

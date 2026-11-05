@@ -100,10 +100,36 @@ pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
     }
     Ok(())
 }
-/// Whether answering this left the stack as it was: asking about a socket, or a call that would have to wait.
+/// Whether answering this left the stack as it was: a call that would have to wait.
 pub fn left_unchanged(op: Option<u32>, reply: Option<&Message>) -> bool {
     let status = reply.and_then(|m| m.bytes().get(..8)).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
-    op == Some(7) || (matches!(op, Some(4 | 5 | 6 | 12 | 13)) && status == Some(-11))
+    matches!(op, Some(4 | 5 | 6 | 12 | 13)) && status == Some(-11)
+}
+/// A socket's state as its client's kernel sees it, on its channel.
+pub fn publish(c: &mut Connection) {
+    use dross_abi::event::{SOCKET_ERROR, SOCKET_HANGUP, SOCKET_READABLE, SOCKET_WRITABLE, USER};
+    use dross_rt::protocol::network::{listener_rights, stream_rights};
+    let listening = (if c.snapshot.signals & 8 != 0 { SOCKET_READABLE } else { 0 })
+        | if c.snapshot.signals & 16 != 0 { SOCKET_HANGUP } else { 0 }
+        | if c.error.is_some() { SOCKET_ERROR } else { 0 };
+    let connected = (if c.snapshot.signals & 1 != 0 { SOCKET_READABLE } else { 0 })
+        | if c.snapshot.signals & 2 != 0 { SOCKET_WRITABLE } else { 0 }
+        | if c.snapshot.signals & 16 != 0 { SOCKET_HANGUP } else { 0 }
+        | if c.error.is_some() { SOCKET_ERROR | SOCKET_WRITABLE } else { 0 };
+    let bits = match c.role {
+        Role::Legacy(Phase::New | Phase::DatagramNew) => SOCKET_WRITABLE,
+        Role::Legacy(Phase::Listen) => listening & SOCKET_READABLE,
+        Role::Legacy(_) => connected,
+        // A native handle sees this with the right to observe it, as its observers do.
+        Role::Stream { rights } if rights & stream_rights::OBSERVE != 0 => connected,
+        Role::Listener { rights, .. } if rights & listener_rights::OBSERVE != 0 => listening,
+        _ => return,
+    };
+    if c.published != Some(bits) {
+        c.published = Some(bits);
+        // Gone only if the client is, which its channel shows.
+        let _ = sys::channel_signal_peer(c.endpoint.as_handle().as_raw(), USER, bits);
+    }
 }
 pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
     if m.handle_count() != 0 || m.bytes().len() < 4 {
@@ -268,29 +294,6 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                 }
                 let count = d.engine.write(c.socket, &arg[..arg.len().min(MAX_IO)])?;
                 scalar.bytes_mut()[..8].copy_from_slice(&(count as i64).to_le_bytes());
-            }
-            7 => {
-                if !arg.is_empty() {
-                    return Err(NetError::Invalid);
-                }
-                c.refresh(&mut d.engine);
-                let flags = match c.role {
-                    Role::Legacy(Phase::New | Phase::DatagramNew) => 4,
-                    Role::Legacy(Phase::Listen) => {
-                        if c.snapshot.signals & 8 != 0 {
-                            1
-                        } else {
-                            0
-                        }
-                    }
-                    _ => {
-                        u64::from(c.snapshot.signals & 1 != 0)
-                            | if c.snapshot.signals & 2 != 0 { 4 } else { 0 }
-                            | if c.snapshot.signals & 16 != 0 { 16 } else { 0 }
-                            | if c.error.is_some() { 8 | 4 } else { 0 }
-                    }
-                };
-                scalar.bytes_mut()[..8].copy_from_slice(&(flags as i64).to_le_bytes());
             }
             8 => {
                 if arg.len() != 4 || !matches!(c.role, Role::Legacy(Phase::Stream)) {

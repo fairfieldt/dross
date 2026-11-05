@@ -4,9 +4,9 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use dross_abi::{event::Event, Error, EVENT_LIMIT, EVENT_QUEUE_LIMIT};
+use dross_abi::{event::Event, Error, EVENT_BATCH_LIMIT, EVENT_LIMIT, EVENT_QUEUE_LIMIT};
 use spin::Mutex;
-use crate::sched::WaitCell;
+use crate::sched::{Waiter, WaitCell};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -26,19 +26,39 @@ pub struct Signals {
 struct SignalState {
     bits: u64,
     observers: Vec<Weak<Subscription>>,
+    /// Waiting in the kernel, as a `WaitCell`'s are: told of the next change, then forgotten.
+    waiters: Vec<Arc<dyn Waiter>>,
 }
 impl Signals {
     pub fn new(bits: u64) -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(SignalState { bits, observers: Vec::new() }) })
+        Arc::new(Self { inner: Mutex::new(SignalState { bits, observers: Vec::new(), waiters: Vec::new() }) })
     }
     pub fn set(&self, mask: u64, bits: u64) {
         let mut state = self.inner.lock();
+        let before = state.bits;
         state.bits = (state.bits & !mask) | (bits & mask);
         let observed = state.bits;
         state.observers.retain(|weak| {
             let Some(sub) = weak.upgrade() else { return false };
             !sub.deliver(observed)
         });
+        if observed != before {
+            for waiter in state.waiters.drain(..) {
+                waiter.notify();
+            }
+        }
+    }
+    /// As `WaitCell::poll`.
+    pub fn poll(&self, me: &Arc<dyn Waiter>, ready: impl FnOnce(u64) -> u16) -> u16 {
+        let mut state = self.inner.lock();
+        let r = ready(state.bits);
+        if r == 0 || me.always() {
+            state.waiters.push(me.clone());
+        }
+        r
+    }
+    pub fn unregister(&self, me: &Arc<dyn Waiter>) {
+        self.inner.lock().waiters.retain(|w| !core::ptr::addr_eq(Arc::as_ptr(w), Arc::as_ptr(me)));
     }
 }
 
@@ -80,7 +100,7 @@ impl HandleLife {
 }
 
 struct SubState { active: bool, queued: bool, closed: bool }
-struct Subscription {
+pub struct Subscription {
     id: u64,
     key: u64,
     mask: u64,
@@ -106,6 +126,15 @@ impl Subscription {
         }
         true
     }
+    /// For a registration with no source: something it watches has changed.
+    pub fn fire(&self) {
+        self.deliver(dross_abi::event::READABLE);
+    }
+    /// Ready for `fire` again, unless it is still waiting to be taken.
+    pub fn arm(&self) {
+        let mut state = self.state.lock();
+        state.active = !state.closed && !state.queued;
+    }
     fn source_closed(&self) {
         let source = self.source.upgrade();
         let mut source = source.as_ref().map(|s| s.inner.lock());
@@ -123,20 +152,31 @@ impl Subscription {
         state.closed = true;
         if let Some(source) = &mut source { source.observers.retain(|w| w.upgrade().is_some_and(|s| s.id != self.id)); }
         if let Some(queue) = self.queue.upgrade() {
+            let queued = state.queued;
             queue.inner.with(|q| {
-                q.ready.retain(|e| e.subscription != self.id);
-                for slot in &mut q.slots {
-                    if slot.as_ref().is_some_and(|s| s.id == self.id) { *slot = None; break; }
-                }
+                if queued { q.ready.retain(|e| e.subscription != self.id); }
+                let index = (self.id & SLOT_MASK) as usize;
+                if q.slots[index].take().is_some() { q.free.push(index as u16); }
             });
         }
         state.queued = false;
     }
 }
 
+/// A subscription's id is a counter and its slot, so finding one takes no search under the queue's lock.
+const SLOT_BITS: u32 = EVENT_QUEUE_LIMIT.trailing_zeros();
+const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 struct QueueState {
     slots: Vec<Option<Arc<Subscription>>>,
+    free: Vec<u16>,
+    /// Events from `post` waiting, each holding one free slot.
+    posted: usize,
     ready: VecDeque<Event>,
+}
+impl QueueState {
+    fn find(&self, id: u64) -> Option<&Arc<Subscription>> {
+        self.slots.get((id & SLOT_MASK) as usize)?.as_ref().filter(|s| s.id == id)
+    }
 }
 pub struct EventQueue {
     _charge: crate::account::Charge,
@@ -151,7 +191,10 @@ impl EventQueue {
         slots.resize_with(capacity, || None);
         let mut ready = VecDeque::new();
         ready.try_reserve_exact(capacity).map_err(|_| Error::NoMemory)?;
-        Ok(Self { _charge: charge, inner: WaitCell::new(QueueState { slots, ready }) })
+        let mut free = Vec::new();
+        free.try_reserve_exact(capacity).map_err(|_| Error::NoMemory)?;
+        free.extend((0..capacity as u16).rev());
+        Ok(Self { _charge: charge, inner: WaitCell::new(QueueState { slots, free, posted: 0, ready }) })
     }
     pub fn subscribe(self: &Arc<Self>, source: Arc<Signals>, life: Arc<HandleLife>, mask: u64, key: u64) -> Result<u64, Error> {
         let mut signals = source.inner.lock();
@@ -166,10 +209,12 @@ impl EventQueue {
         handles.try_reserve(1).map_err(|_| Error::NoMemory)?;
         prepare_step(2)?;
         let sub = self.inner.with(|q| {
-            let slot = q.slots.iter_mut().find(|s| s.is_none()).ok_or(Error::NoResources)?;
-            let id = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).map_err(|_| Error::NoResources)?;
+            if q.free.len() <= q.posted { return Err(Error::NoResources); }
+            let count = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1).filter(|id| id >> (64 - SLOT_BITS) == 0)).map_err(|_| Error::NoResources)?;
+            let index = q.free.pop().unwrap();
+            let id = count << SLOT_BITS | index as u64;
             let sub = Arc::new(Subscription { id, key, mask, source: Arc::downgrade(&source), life: Arc::downgrade(&life), queue: Arc::downgrade(self), state: Mutex::new(SubState { active: true, queued: false, closed: false }) });
-            *slot = Some(sub.clone());
+            q.slots[index as usize] = Some(sub.clone());
             Ok::<_, Error>(sub)
         })?;
         handles.push(Arc::downgrade(&sub));
@@ -177,7 +222,7 @@ impl EventQueue {
         Ok(sub.id)
     }
     fn get(&self, id: u64) -> Result<Arc<Subscription>, Error> {
-        self.inner.with(|q| q.slots.iter().flatten().find(|s| s.id == id).cloned().ok_or(Error::NotFound))
+        self.inner.with(|q| q.find(id).cloned().ok_or(Error::NotFound))
     }
     pub fn rearm(&self, id: u64) -> Result<(), Error> {
         let sub = self.get(id)?;
@@ -208,11 +253,74 @@ impl EventQueue {
             let event = *q.ready.front()?;
             if let Err(e) = copy(event) { return Some(Err(e)); }
             q.ready.pop_front();
-            let sub = q.slots.iter().flatten().find(|s| s.id == event.subscription).cloned();
-            Some(Ok(sub))
+            if event.subscription == 0 { q.posted -= 1; }
+            Some(Ok(q.find(event.subscription).cloned()))
         }).map_err(|e| match e { crate::sched::WaitError::TimedOut => Error::TimedOut, crate::sched::WaitError::Killed => Error::PeerClosed })??;
         if let Some(sub) = result { sub.state.lock().queued = false; }
         Ok(())
+    }
+    /// Takes every event waiting, up to `max`, waiting for the first until `deadline`. As with `wait`, one is gone only
+    /// if `copy` takes it. Their registrations stay disarmed until `rearm` or `arm`.
+    pub fn wait_batch(&self, deadline: u64, max: usize, mut copy: impl FnMut(&[Event]) -> Result<(), Error>) -> Result<usize, Error> {
+        let max = max.min(EVENT_BATCH_LIMIT);
+        let (count, taken) = self.inner.wait(deadline, |q| {
+            let count = q.ready.len().min(max);
+            if count == 0 { return None; }
+            let mut events = [Event::default(); EVENT_BATCH_LIMIT];
+            for (event, ready) in events.iter_mut().zip(q.ready.iter()).take(count) { *event = *ready; }
+            if let Err(e) = copy(&events[..count]) { return Some(Err(e)); }
+            let mut taken = [const { None }; EVENT_BATCH_LIMIT];
+            for slot in taken.iter_mut().take(count) {
+                let event = q.ready.pop_front().unwrap();
+                if event.subscription == 0 { q.posted -= 1; }
+                *slot = q.find(event.subscription).cloned();
+            }
+            Some(Ok((count, taken)))
+        }).map_err(|e| match e { crate::sched::WaitError::TimedOut => Error::TimedOut, crate::sched::WaitError::Killed => Error::PeerClosed })??;
+        let taken: [Option<Arc<Subscription>>; EVENT_BATCH_LIMIT] = taken;
+        for sub in taken.iter().flatten() { sub.state.lock().queued = false; }
+        Ok(count)
+    }
+    /// The key of a subscription, for reporting that it can't be armed.
+    pub fn key_of(&self, id: u64) -> u64 {
+        self.inner.with(|q| q.find(id).map_or(0, |s| s.key))
+    }
+    /// An event from the program itself, to wake or hand work to whoever waits on this queue.
+    pub fn post(&self, key: u64, value: u64) -> Result<(), Error> {
+        self.inner.update(|q| {
+            if q.free.len() <= q.posted { return Err(Error::NoResources); }
+            q.posted += 1;
+            q.ready.push_back(Event { subscription: 0, key, observed: value });
+            Ok(())
+        })
+    }
+    /// A registration with no source, which the kernel fires itself: an epoll's interest in a file.
+    #[cfg(feature = "unix")]
+    pub fn entry(self: &Arc<Self>, key: u64) -> Result<Arc<Subscription>, Error> {
+        self.inner.with(|q| {
+            if q.free.len() <= q.posted { return Err(Error::NoResources); }
+            let count = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1).filter(|id| id >> (64 - SLOT_BITS) == 0)).map_err(|_| Error::NoResources)?;
+            let index = q.free.pop().unwrap();
+            let id = count << SLOT_BITS | index as u64;
+            let sub = Arc::new(Subscription { id, key, mask: u64::MAX, source: Weak::new(), life: Weak::new(), queue: Arc::downgrade(self), state: Mutex::new(SubState { active: true, queued: false, closed: false }) });
+            q.slots[index as usize] = Some(sub.clone());
+            Ok(sub)
+        })
+    }
+    /// Lets `poll` watch whether this queue has anything waiting.
+    #[cfg(feature = "unix")]
+    pub fn poll_ready(&self, me: &Arc<dyn Waiter>) -> u16 {
+        self.inner.poll(me, |q| u16::from(!q.ready.is_empty()))
+    }
+    #[cfg(feature = "unix")]
+    pub fn unpoll(&self, me: &Arc<dyn Waiter>) {
+        self.inner.unregister(me);
+    }
+}
+#[cfg(feature = "unix")]
+impl Subscription {
+    pub fn remove(&self) {
+        self.detach();
     }
 }
 

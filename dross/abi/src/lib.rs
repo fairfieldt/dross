@@ -102,6 +102,16 @@ pub mod sys {
     pub const SYSTEM_SUSPEND: u64 = 59;
     /// System-WRITE-owned exclusion of kernel framebuffer aperture writes.
     pub const SYSTEM_FRAMEBUFFER_IO: u64 = 60;
+    /// (queue, &[subscription], count, &mut [Event], capacity, deadline): arms each subscription again, then takes every
+    /// event waiting, up to capacity and `EVENT_BATCH_LIMIT`; the count of them, or TimedOut. One that can't be armed again
+    /// is reported as an event with `event::CANCELLED`, so the count may not exceed the capacity.
+    pub const EVENT_WAIT: u64 = 61;
+    /// (queue, key, value): an event from this program, as (subscription 0, key, value). It takes a registration's place
+    /// until it is taken; NoResources if there is none free.
+    pub const EVENT_POST: u64 = 62;
+    /// (channel, mask, bits): sets `event::USER` bits on the other end, where it can see them with no message.
+    /// A service publishes its state this way; PeerClosed if there's no one there.
+    pub const CHANNEL_SIGNAL_PEER: u64 = 63;
 }
 
 /// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).
@@ -194,6 +204,8 @@ pub mod dma {
     pub const WRITE: u64 = 1 << 1;
 }
 
+/// Events one `EVENT_WAIT` takes and registrations it arms.
+pub const EVENT_BATCH_LIMIT: usize = 64;
 /// Registrations per queue, charged to whoever creates it. A service has one for each of its clients.
 pub const EVENT_QUEUE_LIMIT: usize = 4096;
 /// Bounded active observers per object, and registrations per source handle.
@@ -205,6 +217,15 @@ pub mod event {
     pub const PENDING: u64 = 1 << 3;
     pub const EXITED: u64 = 1 << 4;
     pub const EXPIRED: u64 = 1 << 5;
+    /// Bits the other end of a channel sets with `CHANNEL_SIGNAL_PEER`. Their meaning is the protocol's.
+    pub const USER: u64 = 0xff << 8;
+    /// `EVENT_WAIT` couldn't arm this subscription again: its handle has closed.
+    pub const CANCELLED: u64 = 1 << 62;
+    /// What a network service publishes about a socket, in `USER`.
+    pub const SOCKET_READABLE: u64 = 1 << 8;
+    pub const SOCKET_WRITABLE: u64 = 1 << 9;
+    pub const SOCKET_ERROR: u64 = 1 << 10;
+    pub const SOCKET_HANGUP: u64 = 1 << 11;
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Event {

@@ -273,6 +273,148 @@ def dns_over_udp():
 
 
 @check
+def epoll_level_edge_and_oneshot():
+    import select
+
+    a, b = socket.socketpair()
+    ep = select.epoll()
+    ep.register(a.fileno(), select.EPOLLIN)
+    assert ep.poll(0) == []
+    b.send(b"x")
+    # Level: until it is read.
+    assert ep.poll(1) == [(a.fileno(), select.EPOLLIN)]
+    assert ep.poll(1) == [(a.fileno(), select.EPOLLIN)]
+    a.recv(1)
+    assert ep.poll(0) == []
+    # Edge: once for each arrival.
+    ep.modify(a.fileno(), select.EPOLLIN | select.EPOLLET)
+    b.send(b"x")
+    assert ep.poll(1) == [(a.fileno(), select.EPOLLIN)]
+    assert ep.poll(0) == []
+    b.send(b"y")
+    assert ep.poll(1) == [(a.fileno(), select.EPOLLIN)]
+    a.recv(2)
+    # One shot: off until modified.
+    ep.modify(a.fileno(), select.EPOLLIN | select.EPOLLONESHOT)
+    b.send(b"z")
+    assert ep.poll(1) == [(a.fileno(), select.EPOLLIN)]
+    b.send(b"z")
+    assert ep.poll(0) == []
+    ep.modify(a.fileno(), select.EPOLLIN | select.EPOLLONESHOT)
+    assert ep.poll(1) == [(a.fileno(), select.EPOLLIN)]
+    ep.unregister(a.fileno())
+    assert ep.poll(0) == []
+    ep.close()
+
+
+@check
+def epoll_across_kinds_of_file():
+    import select
+
+    ep = select.epoll()
+    r, w = os.pipe()
+    ep.register(r, select.EPOLLIN)
+    event = os.eventfd(0)
+    ep.register(event, select.EPOLLIN)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    ep.register(listener.fileno(), select.EPOLLIN)
+    assert ep.poll(0) == []
+    os.write(w, b"x")
+    os.eventfd_write(event, 1)
+    client = socket.create_connection(listener.getsockname())
+    found, deadline = {}, time.monotonic() + 5
+    while len(found) < 3 and time.monotonic() < deadline:
+        found.update(ep.poll(1))
+    assert set(found) == {r, event, listener.fileno()}, found
+    conn, _ = listener.accept()
+    # A socket over netd: blocks until the data arrives from another thread, and sees its peer close.
+    ep2 = select.epoll()
+    ep2.register(conn.fileno(), select.EPOLLIN | select.EPOLLRDHUP)
+    threading.Timer(0.05, lambda: client.send(b"hello")).start()
+    start = time.monotonic()
+    assert ep2.poll(5) == [(conn.fileno(), select.EPOLLIN)]
+    assert 0.02 < time.monotonic() - start < 4
+    assert conn.recv(5) == b"hello"
+    client.close()
+    assert ep2.poll(5)[0][1] & (select.EPOLLIN | select.EPOLLHUP | select.EPOLLRDHUP)
+    assert conn.recv(5) == b""
+    # A closed file leaves its epoll by itself.
+    os.close(w)
+    assert ep.poll(1) != []
+    os.read(r, 1)
+    ep.unregister(r)
+    os.close(r)
+    # A file's limits: an epoll can't hold itself or a regular file.
+    for bad in [ep.fileno()]:
+        try:
+            ep.register(bad, select.EPOLLIN)
+            raise AssertionError("registered an epoll")
+        except OSError:
+            pass
+    with tempfile.TemporaryFile() as f:
+        try:
+            ep.register(f.fileno(), select.EPOLLIN)
+            raise AssertionError("registered a file")
+        except PermissionError:
+            pass
+    for s in (conn, listener):
+        s.close()
+    os.close(event)
+    ep2.close()
+    ep.close()
+
+
+@check
+def write_end_sees_its_reader_close():
+    # asyncio waits on a child's stdin this way: asked only for input, with room to write the whole time.
+    import select
+
+    for wait in ("poll", "epoll"):
+        r, w = os.pipe()
+        if wait == "poll":
+            waiter = select.poll()
+            waiter.register(w, select.POLLIN)
+            ask = lambda: waiter.poll(5000)
+        else:
+            waiter = select.epoll()
+            waiter.register(w, select.EPOLLIN)
+            ask = lambda: waiter.poll(5)
+        threading.Timer(0.05, lambda: os.close(r)).start()
+        start = time.monotonic()
+        found = ask()
+        assert time.monotonic() - start < 4, wait
+        assert found and found[0][1] & select.POLLERR, (wait, found)
+        os.close(w)
+
+
+@check
+def poll_blocks_without_spinning():
+    # Asleep in poll and in a blocked read: this process takes almost no CPU, and netd too.
+    a, b = socket.socketpair()
+    p = select_module = __import__("select").poll()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    c = socket.create_connection(listener.getsockname())
+    s, _ = listener.accept()
+    p.register(s.fileno(), __import__("select").POLLIN)
+    before = time.process_time()
+    assert p.poll(500) == []
+    used = time.process_time() - before
+    assert used < 0.1, used
+    threading.Timer(0.05, lambda: c.send(b"x")).start()
+    assert p.poll(5000) != []
+    s.setblocking(True)
+    assert s.recv(1) == b"x"
+    threading.Timer(0.05, lambda: c.send(b"y")).start()
+    assert s.recv(1) == b"y"
+    for x in (a, b, c, s, listener):
+        x.close()
+
+
+@check
 def selectors_default():
     import selectors
 

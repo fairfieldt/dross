@@ -253,7 +253,7 @@ impl End {
         }
         Ok(done)
     }
-    pub fn poll(&self, thread: &Arc<Thread>, events: u16) -> u16 {
+    pub fn poll(&self, thread: &Arc<dyn crate::sched::Waiter>, events: u16) -> u16 {
         self.pty.buffers.poll(thread, |s| {
             let (read, write, hup) = if self.master {
                 (
@@ -274,7 +274,7 @@ impl End {
                 & (events | POLLHUP)
         })
     }
-    pub fn unpoll(&self, thread: &Arc<Thread>) {
+    pub fn unpoll(&self, thread: &Arc<dyn crate::sched::Waiter>) {
         self.pty.buffers.unregister(thread);
     }
     pub fn ioctl(&self, p: &Arc<Process>, request: u64, arg: u64) -> R {

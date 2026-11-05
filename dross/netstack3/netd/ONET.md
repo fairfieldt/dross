@@ -25,7 +25,6 @@ little endian, port in network order, four IPv4 bytes, eight reserved bytes.
 | 4, accept | Empty | Peer address and one transferred socket endpoint |
 | 5, receive | u32 maximum bytes, u32 peek boolean | Count, followed by bytes |
 | 6, send | Bytes | Count accepted into the TCP send buffer |
-| 7, readiness | Empty | Linux poll bits in the result field |
 | 8, shutdown | u32 direction | 0; receive, send, or both according to direction |
 | 9, local address | Empty | Address |
 | 10, peer address | Empty | Address |
@@ -33,8 +32,14 @@ little endian, port in network order, four IPv4 bytes, eight reserved bytes.
 | 12, UDP send to | Address, then the datagram | Count sent; binds to an available port first if unbound |
 | 13, UDP receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, bytes; the rest of a longer datagram is lost |
 
-A UDP socket uses bind, readiness, local address and socket error as above. Connect
-is kept in the kernel, which sends to that peer and drops what others send.
+A UDP socket uses bind, local address and socket error as above. Connect is kept
+in the kernel, which sends to that peer and drops what others send.
+
+Nothing asks for a socket's readiness. The service keeps it on the client's end of
+the channel with `CHANNEL_SIGNAL_PEER`, as `event::SOCKET_READABLE`, `SOCKET_WRITABLE`,
+`SOCKET_ERROR` and `SOCKET_HANGUP`, and updates them before answering a request that
+changes them, so a reply of EAGAIN and the bits agree. A native stream or listener
+with the OBSERVE right has them too.
 
 All request integers are little endian unless stated otherwise. Replies are at
 least eight bytes. Only accept transfers a handle. Receive and send chunks are at
@@ -45,8 +50,8 @@ credentials before binding privileged ports. Bind accepts loopback, the configur
 local address or INADDR_ANY; port zero allocates a free ephemeral port.
 
 The service returns EAGAIN instead of blocking on network progress. The kernel
-implements blocking calls, nonblocking flags and poll/select deadlines around
-those results. A kernel RPC has a two-second bound. An incomplete transaction
+implements blocking calls, nonblocking flags and poll, select and epoll around
+those results and the bits. A kernel RPC has a two-second bound. An incomplete transaction
 makes that socket unusable; it never consumes a later response as a new reply.
 Ordinary signals are deferred until the transaction is consumed. Process death
 still cancels the wait.

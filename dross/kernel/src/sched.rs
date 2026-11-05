@@ -746,10 +746,25 @@ pub enum WaitError {
     Killed,
 }
 
+/// Something a state change tells: a thread waiting, or an event queue's registration. Told once, then forgotten, and
+/// told with the lock of what changed held.
+pub trait Waiter: Send + Sync {
+    fn notify(self: Arc<Self>);
+    /// Keeps it told of changes even when it finds its answer ready: an edge-triggered registration.
+    fn always(&self) -> bool {
+        false
+    }
+}
+impl Waiter for Thread {
+    fn notify(self: Arc<Self>) {
+        wake(&self);
+    }
+}
+
 /// Object state and the threads waiting on it, under one lock: a waiter checks the state and registers
 /// atomically, and every change through `update` wakes the waiters, so no wakeup is lost.
 pub struct WaitCell<T> {
-    inner: Mutex<(T, Vec<Arc<Thread>>)>,
+    inner: Mutex<(T, Vec<Arc<dyn Waiter>>)>,
 }
 
 impl<T> WaitCell<T> {
@@ -767,24 +782,24 @@ impl<T> WaitCell<T> {
         let mut g = self.inner.lock();
         let r = f(&mut g.0);
         for t in g.1.drain(..) {
-            wake(&t);
+            t.notify();
         }
         r
     }
 
     /// For waiting on several cells (poll): checks the state with `ready`; if it reports nothing (0), registers
     /// `me` to be woken by the next `update`. The caller has called `prepare_block` already.
-    pub fn poll(&self, me: &Arc<Thread>, ready: impl FnOnce(&mut T) -> u16) -> u16 {
+    pub fn poll(&self, me: &Arc<dyn Waiter>, ready: impl FnOnce(&mut T) -> u16) -> u16 {
         let mut g = self.inner.lock();
         let r = ready(&mut g.0);
-        if r == 0 {
+        if r == 0 || me.always() {
             g.1.push(me.clone());
         }
         r
     }
 
-    pub fn unregister(&self, me: &Arc<Thread>) {
-        self.inner.lock().1.retain(|t| !Arc::ptr_eq(t, me));
+    pub fn unregister(&self, me: &Arc<dyn Waiter>) {
+        self.inner.lock().1.retain(|t| !core::ptr::addr_eq(Arc::as_ptr(t), Arc::as_ptr(me)));
     }
 
     /// Blocks until `f` returns `Some`, the deadline (TSC) passes or the thread is killed.
@@ -837,7 +852,7 @@ impl<T> WaitCell<T> {
             drop(g);
             drop(serial);
             schedule();
-            self.inner.lock().1.retain(|t| !Arc::ptr_eq(t, &me));
+            self.inner.lock().1.retain(|t| !core::ptr::addr_eq(Arc::as_ptr(t), Arc::as_ptr(&me)));
         }
     }
 }

@@ -158,6 +158,16 @@ pub fn subscription_rearm(queue: Handle, subscription: u64) -> Result<()> {
 pub fn subscription_cancel(queue: Handle, subscription: u64) -> Result<()> {
     syscall(n::SUBSCRIPTION_CANCEL, [queue.0 as u64, subscription, 0, 0, 0, 0]).map(|_| ())
 }
+/// Arms `rearm` again and takes every event waiting into `out`, at least one or TimedOut. `rearm` may not be longer than `out`.
+pub fn event_wait(queue: Handle, rearm: &[u64], out: &mut [dross_abi::event::Event], deadline_ns: u64) -> Result<usize> {
+    syscall(n::EVENT_WAIT, [queue.0 as u64, rearm.as_ptr() as u64, rearm.len() as u64, out.as_mut_ptr() as u64, out.len() as u64, deadline_ns]).map(|count| count as usize)
+}
+pub fn event_post(queue: Handle, key: u64, value: u64) -> Result<()> {
+    syscall(n::EVENT_POST, [queue.0 as u64, key, value, 0, 0, 0]).map(|_| ())
+}
+pub fn channel_signal_peer(channel: Handle, mask: u64, bits: u64) -> Result<()> {
+    syscall(n::CHANNEL_SIGNAL_PEER, [channel.0 as u64, mask, bits, 0, 0, 0]).map(|_| ())
+}
 pub fn event_queue_wait(queue: Handle, deadline_ns: u64) -> Result<dross_abi::event::Event> {
     let mut event = dross_abi::event::Event::default();
     syscall(n::EVENT_QUEUE_WAIT, [queue.0 as u64, &mut event as *mut _ as u64, deadline_ns, 0, 0, 0])?;

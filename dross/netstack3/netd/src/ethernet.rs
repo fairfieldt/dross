@@ -138,10 +138,11 @@ impl Ethernet {
         slot: &mut Option<crate::wait::Registration>,
         queue: Handle,
         delivered: &[u64],
+        rearm: &mut Vec<u64>,
     ) -> Result<(), Error> {
         use dross_abi::event::{PEER_CLOSED, READABLE, WRITABLE};
         let signals = READABLE | PEER_CLOSED | if self.tx.is_empty() { 0 } else { WRITABLE };
-        crate::wait::Registration::update(slot, queue, self.channel.as_handle(), signals, delivered)
+        crate::wait::Registration::update(slot, queue, self.channel.as_handle(), signals, delivered, rearm)
     }
 }
 fn receive(ch: &OwnedHandle, bytes: &mut [u8], deadline: u64) -> Result<usize, Error> {

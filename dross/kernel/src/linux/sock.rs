@@ -404,7 +404,9 @@ impl Endpoint {
         }
     }
 
-    pub fn poll(&self, me: &Arc<Thread>, events: u16) -> u16 {
+    pub fn poll(&self, me: &Arc<dyn crate::sched::Waiter>, events: u16) -> u16 {
+        // Only what was asked for counts as ready, or `me` wouldn't stay registered for what was.
+        let asked = events | POLLERR | POLLHUP;
         let mut r = self.rx.poll(me, |rx| {
             let mut r = 0;
             if !rx.packets.is_empty() {
@@ -413,20 +415,26 @@ impl Endpoint {
             if rx.closed {
                 r |= POLLIN | POLLHUP;
             }
-            r
+            r & asked
         });
-        // Writable while the peer is there; a pipe's write end without its reader is an error.
-        let peer_alive = self.peer.lock().strong_count() > 0;
-        if peer_alive {
-            r |= POLLOUT;
+        // Writable while the peer has room; a pipe's write end without its reader is an error.
+        let peer = self.peer.lock().upgrade();
+        if let Some(peer) = peer {
+            if !self.pipe || self.writer {
+                let limit = peer.capacity.load(Ordering::Relaxed);
+                r |= peer.rx.poll(me, |rx| if rx.closed || (rx.bytes < limit && rx.packets.len() < 4096) { POLLOUT & asked } else { 0 });
+            }
         } else if self.writer {
             r |= POLLERR;
         }
-        r & (events | POLLERR | POLLHUP)
+        r
     }
 
-    pub fn unpoll(&self, me: &Arc<Thread>) {
+    pub fn unpoll(&self, me: &Arc<dyn crate::sched::Waiter>) {
         self.rx.unregister(me);
+        if let Some(peer) = self.peer.lock().upgrade() {
+            peer.rx.unregister(me);
+        }
     }
 }
 
@@ -454,12 +462,12 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub fn poll(&self, me: &Arc<Thread>) -> u16 {
+    pub fn poll(&self, me: &Arc<dyn crate::sched::Waiter>) -> u16 {
         self.queue
             .poll(me, |q| if q.is_empty() { 0 } else { POLLIN })
     }
 
-    pub fn unpoll(&self, me: &Arc<Thread>) {
+    pub fn unpoll(&self, me: &Arc<dyn crate::sched::Waiter>) {
         self.queue.unregister(me);
     }
 }

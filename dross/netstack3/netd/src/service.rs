@@ -56,6 +56,8 @@ pub struct Connection {
     /// Its channel may hold a request. Set by its event and cleared when it holds none: an armed registration
     /// fires at once if there is one already, so asking only then misses nothing and costs no system call per wake.
     pub readable: bool,
+    /// What its client's channel was last told, for a socket that publishes it.
+    pub published: Option<u64>,
 }
 impl Connection {
     pub fn new(
@@ -81,6 +83,7 @@ impl Connection {
             last_id: 0,
             wait: Some(wait),
             readable: true,
+            published: None,
         }
     }
     pub fn refresh(&mut self, engine: &mut Engine) {
@@ -449,11 +452,12 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     };
     let mut legacy_wait = None;
     let mut nic_wait = None;
-    // What fired. Taking one event per wake made a thousand sockets closing together a thousand passes over them all.
-    let mut delivered = Vec::new();
-    delivered
-        .try_reserve_exact(MAX_CONNECTIONS + 128)
-        .map_err(|_| Error::NoMemory)?;
+    // What fired, and what to arm again. Taking one event per wake made a thousand sockets closing together a thousand
+    // passes over them all.
+    let mut delivered: Vec<u64> = Vec::new();
+    delivered.try_reserve_exact(dross_abi::EVENT_BATCH_LIMIT).map_err(|_| Error::NoMemory)?;
+    let mut rearm: Vec<u64> = Vec::new();
+    rearm.try_reserve_exact(dross_abi::EVENT_BATCH_LIMIT).map_err(|_| Error::NoMemory)?;
     if let Some(root) = &legacy {
         crate::wait::Registration::update(
             &mut legacy_wait,
@@ -461,9 +465,10 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             root.as_handle(),
             dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
             &[],
+            &mut rearm,
         )?;
     }
-    nic.wait(&mut nic_wait, daemon.queue.as_handle().as_raw(), &[])?;
+    nic.wait(&mut nic_wait, daemon.queue.as_handle().as_raw(), &[], &mut rearm)?;
     sys::channel_write(ready.as_handle().as_raw(), b"ready", &[])?;
     drop(ready);
     sys::log("netd: Netstack3 ready");
@@ -524,6 +529,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 c.expire_connect(&mut daemon.engine, sys::clock());
                 c.refresh(&mut daemon.engine);
                 crate::native::notify(&mut c);
+                crate::legacy::publish(&mut c);
             }
             if !c.dead && c.flush_reply() && c.readable {
                 match owned::receive(c.endpoint.as_handle(), Deadline::IMMEDIATE) {
@@ -532,11 +538,18 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                         match c.role {
                             Role::Legacy(_) => {
                                 crate::legacy::handle(&mut daemon, &mut c, m);
-                                changed |= !crate::legacy::left_unchanged(op, c.reply.as_ref());
+                                if !crate::legacy::left_unchanged(op, c.reply.as_ref()) {
+                                    changed = true;
+                                    // Before the answer, so that what it says and what's published agree.
+                                    c.refresh(&mut daemon.engine);
+                                    crate::legacy::publish(&mut c);
+                                }
                             }
                             _ => {
                                 crate::native::handle(&mut daemon, &mut c, m);
                                 changed = true;
+                                c.refresh(&mut daemon.engine);
+                                crate::legacy::publish(&mut c);
                             }
                         }
                         // Now: later would mean another wake and a registration for writing, per request.
@@ -571,6 +584,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 c.expire_connect(&mut daemon.engine, sys::clock());
                 c.refresh(&mut daemon.engine);
                 crate::native::notify(c);
+                crate::legacy::publish(c);
             }
             crate::query::refresh_all(&mut daemon);
             deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX);
@@ -612,11 +626,12 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 root.as_handle(),
                 READABLE | PEER_CLOSED,
                 &delivered,
+                &mut rearm,
             )?;
         } else {
             legacy_wait.take();
         }
-        nic.wait(&mut nic_wait, queue, &delivered)?;
+        nic.wait(&mut nic_wait, queue, &delivered, &mut rearm)?;
         let mut failed_endpoint = false;
         for p in &mut daemon.providers {
             if crate::wait::Registration::update(
@@ -625,6 +640,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 p.endpoint.as_handle(),
                 PEER_CLOSED | READABLE,
                 &delivered,
+                &mut rearm,
             )
             .is_err()
             {
@@ -644,6 +660,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 f.endpoint.as_handle(),
                 signals,
                 &delivered,
+                &mut rearm,
             )
             .is_err()
             {
@@ -664,6 +681,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 c.endpoint.as_handle(),
                 signals,
                 &delivered,
+                &mut rearm,
             )
             .is_err()
             {
@@ -673,32 +691,23 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             let bad_watch = c
                 .observer
                 .as_mut()
-                .is_some_and(|o| o.wait(queue, &delivered).is_err());
+                .is_some_and(|o| o.wait(queue, &delivered, &mut rearm).is_err());
             if bad_watch {
                 c.observer.take();
             }
         }
-        failed_endpoint |= crate::query::wait(&mut daemon, &delivered);
-        if failed_endpoint {
-            // These are armed again, and arming one twice would count as its failure.
-            delivered.clear();
-            changed = true;
-            sys::yield_now();
-            continue;
-        }
+        failed_endpoint |= crate::query::wait(&mut daemon, &delivered, &mut rearm);
+        // After a failed registration, look again straight away.
+        changed |= failed_endpoint;
+        let until = if failed_endpoint { 0 } else { Deadline::at_monotonic_ns(deadline).as_monotonic_ns() };
+        let mut events = [dross_abi::event::Event::default(); dross_abi::EVENT_BATCH_LIMIT];
         delivered.clear();
-        match daemon.queue.wait_until(Deadline::at_monotonic_ns(deadline)) {
-            Ok(event) => delivered.push(event.subscription),
+        match sys::event_wait(daemon.queue.as_handle().as_raw(), &rearm, &mut events, until) {
+            Ok(count) => delivered.extend(events[..count].iter().map(|event| event.subscription)),
             Err(Error::TimedOut) => {}
             Err(e) => return Err(e),
         }
-        while !delivered.is_empty() && delivered.len() < delivered.capacity() {
-            match daemon.queue.wait_until(Deadline::IMMEDIATE) {
-                Ok(event) => delivered.push(event.subscription),
-                Err(Error::TimedOut | Error::ShouldWait) => break,
-                Err(e) => return Err(e),
-            }
-        }
+        rearm.clear();
         delivered.sort_unstable();
     }
 }
@@ -730,7 +739,11 @@ fn ipv6_startup(engine: &mut Engine, nic: &mut Ethernet, queue: &EventQueue) -> 
             sys::yield_now();
             continue;
         }
-        nic.wait(&mut wait, queue.as_handle().as_raw(), delivered.as_slice())?;
+        let mut rearm = Vec::new();
+        nic.wait(&mut wait, queue.as_handle().as_raw(), delivered.as_slice(), &mut rearm)?;
+        for id in rearm {
+            sys::subscription_rearm(queue.as_handle().as_raw(), id)?;
+        }
         delivered = None;
         let wake = engine.next_deadline().unwrap_or(deadline).min(deadline);
         match queue.wait_until(Deadline::at_monotonic_ns(wake)) {

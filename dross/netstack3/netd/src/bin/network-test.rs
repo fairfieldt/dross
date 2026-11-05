@@ -23,6 +23,8 @@ use dross_rt::{
     sys,
 };
 dross_rt::main!(main);
+#[path = "../load.rs"]
+mod load;
 #[derive(Debug)]
 enum Failure {
     Network(NetworkError),
@@ -471,6 +473,7 @@ fn run(boot: Handle) -> Result<(), Failure> {
     client.cancel(&mut probe, deadline)?;
     client.abort(deadline)?;
     check(client.is_retired(), "abort retires local control")?;
+    load::run(&mut connect, &mut listen)?;
     drop(connect);
     no_wait_observer(&raw_factory, local, deadline)?;
     check(

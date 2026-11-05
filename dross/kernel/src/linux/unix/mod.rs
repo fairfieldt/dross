@@ -7,6 +7,7 @@ mod multiplex;
 pub mod mount;
 pub mod net;
 mod processes;
+pub mod epoll;
 mod procfs;
 pub mod pty;
 mod signals;
@@ -98,6 +99,9 @@ pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Opt
         return Some(result);
     }
     if let Some(result) = multiplex::dispatch(p, n, a) {
+        return Some(result);
+    }
+    if let Some(result) = epoll::dispatch(p, n, a) {
         return Some(result);
     }
     files::dispatch(p, n, a)

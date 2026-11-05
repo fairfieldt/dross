@@ -253,7 +253,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 let entry = handles.get(u32::try_from(a[1]).map_err(|_| Error::BadHandle)?)?;
                 if entry.rights & rights::WAIT == 0 { return Err(Error::AccessDenied); }
                 let (source, supported) = match &entry.object {
-                    Object::Channel(c) => (c.signals(), dross_abi::event::READABLE | dross_abi::event::WRITABLE | dross_abi::event::PEER_CLOSED),
+                    Object::Channel(c) => (c.signals(), dross_abi::event::READABLE | dross_abi::event::WRITABLE | dross_abi::event::PEER_CLOSED | dross_abi::event::USER),
                     Object::Notification(n) => (n.signals.clone(), dross_abi::event::PENDING),
                     Object::Process(p) => (p.signals.clone(), dross_abi::event::EXITED),
                     Object::Thread(t) => (t.signals.clone(), dross_abi::event::EXITED),
@@ -278,6 +278,50 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 out[16..].copy_from_slice(&event.observed.to_le_bytes());
                 copy_out(&p, a[1], &out)
             }).map(|_| 0)
+        }
+        sys::EVENT_WAIT => {
+            let queue = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, EventQueue, rights::READ | rights::WAIT | rights::WRITE)?;
+            let capacity = usize::try_from(a[4]).map_err(|_| Error::InvalidArgs)?;
+            let count = usize::try_from(a[2]).map_err(|_| Error::InvalidArgs)?;
+            if capacity == 0 || capacity > dross_abi::EVENT_BATCH_LIMIT || count > capacity { return Err(Error::InvalidArgs); }
+            let write = |events: &[dross_abi::event::Event], at: usize| -> Result<(), Error> {
+                let mut bytes = [0u8; 24 * dross_abi::EVENT_BATCH_LIMIT];
+                for (out, event) in bytes.chunks_exact_mut(24).zip(events) {
+                    out[..8].copy_from_slice(&event.subscription.to_le_bytes());
+                    out[8..16].copy_from_slice(&event.key.to_le_bytes());
+                    out[16..].copy_from_slice(&event.observed.to_le_bytes());
+                }
+                copy_out(&p, a[3] + at as u64 * 24, &bytes[..events.len() * 24])
+            };
+            let mut gone = [dross_abi::event::Event::default(); dross_abi::EVENT_BATCH_LIMIT];
+            let mut failed = 0;
+            if count != 0 {
+                for id in copy_in(&p, a[1], count as u64 * 8)?.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)) {
+                    match queue.rearm(id) {
+                        Ok(()) | Err(Error::Busy) => {}
+                        Err(_) => {
+                            gone[failed] = dross_abi::event::Event { subscription: id, key: queue.key_of(id), observed: dross_abi::event::CANCELLED };
+                            failed += 1;
+                        }
+                    }
+                }
+            }
+            write(&gone[..failed], 0)?;
+            let deadline = if failed != 0 { 0 } else { sched::deadline_from_ns(a[5]) };
+            match queue.wait_batch(deadline, capacity - failed, |events| write(events, failed)) {
+                Ok(taken) => Ok((failed + taken) as u64),
+                Err(Error::TimedOut) if failed != 0 => Ok(failed as u64),
+                Err(e) => Err(e),
+            }
+        }
+        sys::EVENT_POST => {
+            let queue = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, EventQueue, rights::WRITE)?;
+            queue.post(a[1], a[2]).map(|_| 0)
+        }
+        sys::CHANNEL_SIGNAL_PEER => {
+            let channel = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Channel, rights::WRITE)?;
+            if a[1] & !dross_abi::event::USER != 0 { return Err(Error::InvalidArgs); }
+            channel.signal_peer(a[1], a[2]).map(|_| 0)
         }
         sys::ACCOUNT_CREATE => {
             let resource = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Resource, rights::WRITE)?;

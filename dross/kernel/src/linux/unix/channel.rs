@@ -80,14 +80,12 @@ impl Stream {
             }
         }
     }
-    pub fn poll(&self, events: u16) -> u16 {
-        let flags = self.end.readiness()
-            | if !self.pending.lock().is_empty() {
-                1
-            } else {
-                0
-            };
-        flags & (events | 0x18)
+    pub fn poll(&self, me: &Arc<dyn crate::sched::Waiter>, events: u16) -> u16 {
+        let pending = u16::from(!self.pending.lock().is_empty());
+        self.end.signals().poll(me, |_| (self.end.readiness() | pending) & (events | 0x18))
+    }
+    pub fn unpoll(&self, me: &Arc<dyn crate::sched::Waiter>) {
+        self.end.signals().unregister(me);
     }
 }
 pub fn fd(p: &Process, end: Arc<ChannelEnd>) -> R {

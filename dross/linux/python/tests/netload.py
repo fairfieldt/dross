@@ -93,14 +93,14 @@ def burst(count):
     print(f"netload: burst of {count}: accepted {len(accepted)}", flush=True)
 
 
-def polled(pairs):
-    """An echo server like a real one: one thread, poll over all its connections. Each poll asks netd about every socket."""
+def polled(pairs, kind):
+    """An echo server like a real one: one thread, waiting on all its connections."""
     import selectors
 
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(128)
-    selector = selectors.PollSelector()
+    selector = getattr(selectors, kind)()
     selector.register(listener, selectors.EVENT_READ)
     stop = []
 
@@ -117,7 +117,7 @@ def polled(pairs):
                         selector.unregister(key.fileobj)
                         key.fileobj.close()
 
-    thread = threading.Thread(target=serve)
+    thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     clients = [socket.create_connection(listener.getsockname(), timeout=30) for _ in range(pairs)]
     times = []
@@ -134,10 +134,16 @@ def polled(pairs):
     each = (time.perf_counter() - start) / pairs
     for c in clients:
         c.close()
+    # The server sees each close and closes its side; what it hasn't by then goes with the selector.
+    deadline = time.monotonic() + 5
+    while len(selector.get_map()) > 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
     stop.append(1)
     thread.join()
-    listener.close()
-    print(f"netload: poll server, {pairs} clients: round trip median {times[15] * 1e6:.0f} us worst {times[-1] * 1e6:.0f} us, "
+    for key in list(selector.get_map().values()):
+        key.fileobj.close()
+    selector.close()
+    print(f"netload: {kind}, {pairs} clients: round trip median {times[15] * 1e6:.0f} us worst {times[-1] * 1e6:.0f} us, "
           f"one from each {each * 1e6:.0f} us", flush=True)
 
 
@@ -183,9 +189,10 @@ if __name__ == "__main__":
         measure(pairs)
         # Closing connections hold their slots for up to five seconds.
         time.sleep(6)
-    for pairs in (10, 100, 300):
-        polled(pairs)
-        time.sleep(6)
+    for kind in ("PollSelector", "EpollSelector"):
+        for pairs in (10, 100, 300):
+            polled(pairs, kind)
+            time.sleep(6)
     burst(4)
     burst(64)
     burst(128)

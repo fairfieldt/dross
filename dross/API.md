@@ -117,7 +117,7 @@ protocols. An event subscription does not supply those protocols automatically.
 
 ## Object wait subscriptions
 
-Create an event queue with capacity from 1 through 256, then register conditions
+Create an event queue with capacity from 1 through 4096, then register conditions
 on handles. The runtime provides:
 
 | Call | Result |
@@ -127,15 +127,20 @@ on handles. The runtime provides:
 | `subscription_rearm(queue, id)` | Registration armed or an error |
 | `subscription_cancel(queue, id)` | Registration removed or an error |
 | `event_queue_wait(queue, deadline_ns)` | One `Event { subscription, key, observed }` or an error |
+| `event_wait(queue, rearm, out, deadline_ns)` | Arms each ID in `rearm`, then fills `out` with up to 64 events; their count or an error |
+| `event_post(queue, key, value)` | An event `{ 0, key, value }`, which holds a free registration's place until taken |
+| `channel_signal_peer(channel, mask, bits)` | Sets `event::USER` bits on the other end, which shows them with no message |
 
 The current waitable objects are:
 
 | Object | Conditions |
 |---|---|
-| Channel | `READABLE`, `WRITABLE`, `PEER_CLOSED` |
+| Channel | `READABLE`, `WRITABLE`, `PEER_CLOSED`, `USER` bits (a socket from netd: `SOCKET_READABLE`, `SOCKET_WRITABLE`, `SOCKET_ERROR`, `SOCKET_HANGUP`) |
 | Notification | `PENDING` |
 | Process or thread | `EXITED` |
 | Timer | `EXPIRED` |
+
+`dross_rt::events::Events` wraps these for one thread: see `user/rt/README.md`.
 
 Notification observation does not clear its pending bits. Channel observation does
 not consume messages. Reading one event removes that queue entry, without changing

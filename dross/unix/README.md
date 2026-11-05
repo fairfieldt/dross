@@ -73,9 +73,12 @@ comes from that endpoint, not a client-supplied socket ID. A fork shares an open
 socket description, with serialized bounded RPCs. Ordinary signals are deferred
 until an internal RPC response is consumed, so replies cannot become misaligned.
 
-Socket `poll`/`select` currently query readiness on a bounded timer. They preserve
-the caller's timeout and nonblocking behavior; this is a correctness baseline, not
-a performance result. Frames and socket buffers are bounded. No GPU is used.
+`poll`, `select`, `epoll` and blocked socket calls sleep until a socket's channel
+shows the readiness netd publishes on it, with no request per socket. An `epoll` is
+a native event queue with one registration per interest, which `epoll_wait` re-arms
+for what is level-triggered. It takes up to 1024 interests, and files of every kind
+but regular ones, which Linux refuses too. Frames and socket buffers are bounded.
+No GPU is used.
 
 ## NIC interface and hardware boundary
 

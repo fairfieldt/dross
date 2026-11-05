@@ -110,22 +110,48 @@ impl Socket {
     }
     /// Repeats a request the service can't complete yet, for up to `timeout` nanoseconds if set.
     fn retry(&self, op: u32, bytes: &[u8], nonblocking: bool, timeout: &AtomicU64) -> Result<Message, Errno> {
+        use dross_abi::event::{SOCKET_ERROR, SOCKET_HANGUP, SOCKET_READABLE, SOCKET_WRITABLE};
         let timeout = timeout.load(Ordering::Relaxed);
         let deadline = (timeout != 0).then(|| time::now_ns().saturating_add(timeout));
+        // What would let this go on: netd sets it before it answers, so "try again" and the bit agree.
+        let wanted = match op {
+            4 => SOCKET_READABLE | SOCKET_ERROR,
+            5 | 13 => SOCKET_READABLE | SOCKET_ERROR | SOCKET_HANGUP,
+            _ => SOCKET_WRITABLE | SOCKET_ERROR | SOCKET_HANGUP,
+        };
         loop {
             match self.rpc(op, bytes) {
                 Err(EAGAIN) if !nonblocking => {
                     if deadline.is_some_and(|deadline| time::now_ns() >= deadline) {
                         return Err(EAGAIN);
                     }
-                    if super::interrupted(&sched::current_process()) {
-                        return Err(EINTR);
+                    if !self.wait_for(wanted, deadline)? {
+                        // It says there is something and netd says there isn't: don't spin on that.
+                        sched::sleep_ns(200_000).map_err(|_| EINTR)?;
                     }
-                    sched::sleep_ns(1_000_000).map_err(|_| EINTR)?;
                 }
                 result => return result,
             }
         }
+    }
+    /// Blocks until netd publishes one of `wanted`, for up to `deadline` (ns). Whether it had to block.
+    fn wait_for(&self, wanted: u64, deadline: Option<u64>) -> Result<bool, Errno> {
+        let me = sched::current();
+        let waiter: Arc<dyn sched::Waiter> = me.clone();
+        let signals = self.endpoint.signals();
+        sched::prepare_block(&me, deadline.map_or(u64::MAX, time::tsc_at_ns));
+        let found = signals.poll(&waiter, |bits| u16::from(bits & (wanted | dross_abi::event::PEER_CLOSED) != 0));
+        let stop = super::interrupted(&sched::current_process()) || me.killed();
+        if found != 0 || stop {
+            sched::cancel_block(&me);
+        } else {
+            sched::schedule();
+        }
+        signals.unregister(&waiter);
+        if stop || super::interrupted(&sched::current_process()) || me.killed() {
+            return Err(EINTR);
+        }
+        Ok(found == 0)
     }
     fn send_to(&self, address: &[u8], bytes: &[u8], nonblocking: bool) -> Result<usize, Errno> {
         let mut request = address.to_vec();
@@ -180,10 +206,23 @@ impl Socket {
             _ => None,
         }
     }
-    pub fn poll(&self, events: u16) -> u16 {
-        self.rpc(7, &[])
-            .map(|r| u64::from_le_bytes(r.bytes[..8].try_into().unwrap()) as u16 & (events | 0x18))
-            .unwrap_or(0x18)
+    /// What netd last published, with no request: a thread polling hundreds of these asks no one.
+    pub fn poll(&self, me: &Arc<dyn sched::Waiter>, events: u16) -> u16 {
+        use dross_abi::event::{PEER_CLOSED, SOCKET_ERROR, SOCKET_HANGUP, SOCKET_READABLE, SOCKET_WRITABLE};
+        let dead = self.dead.load(Ordering::Acquire);
+        self.endpoint.signals().poll(me, |bits| {
+            if dead || bits & PEER_CLOSED != 0 {
+                return 0x18;
+            }
+            let flags = u16::from(bits & SOCKET_READABLE != 0)
+                | if bits & SOCKET_WRITABLE != 0 { 4 } else { 0 }
+                | if bits & SOCKET_ERROR != 0 { 8 } else { 0 }
+                | if bits & SOCKET_HANGUP != 0 { 16 } else { 0 };
+            flags & (events | 0x18)
+        })
+    }
+    pub fn unpoll(&self, me: &Arc<dyn sched::Waiter>) {
+        self.endpoint.signals().unregister(me);
     }
 }
 fn get(p: &Process, fd: u64) -> Result<Arc<Socket>, Errno> {
@@ -247,7 +286,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             Ok(0)
         }
         50 => {
-            socket.rpc(2, &(a[1].min(16) as u32).to_le_bytes())?;
+            socket.rpc(2, &(a[1].min(128) as u32).to_le_bytes())?;
             Ok(0)
         }
         42 if socket.datagram => {

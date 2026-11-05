@@ -143,6 +143,8 @@ pub enum Kind {
     Net(Arc<super::unix::net::Socket>),
     #[cfg(feature = "unix")]
     Channel(Arc<super::unix::channel::Stream>),
+    #[cfg(feature = "unix")]
+    Epoll(Arc<super::unix::epoll::Epoll>),
     Null,
     Zero,
     Random,
@@ -347,27 +349,35 @@ impl File {
     }
 
     /// Readiness for poll; registers `me` with whatever would change it if nothing is ready.
-    pub fn poll(&self, me: &Arc<Thread>, events: u16) -> u16 {
+    pub fn poll(&self, me: &Arc<dyn sched::Waiter>, events: u16) -> u16 {
         match &self.kind {
             #[cfg(feature = "unix")]
             Kind::Pty(end) => end.poll(me, events),
             #[cfg(feature = "unix")]
-            Kind::Net(socket) => socket.poll(events),
+            Kind::Net(socket) => socket.poll(me, events),
             #[cfg(feature = "unix")]
-            Kind::Channel(stream) => stream.poll(events),
+            Kind::Channel(stream) => stream.poll(me, events),
+            #[cfg(feature = "unix")]
+            Kind::Epoll(epoll) => epoll.poll(me) & events,
             Kind::Stream(e) => e.poll(me, events),
             Kind::Listener(l) => l.poll(me),
-            Kind::EventFd(c, _) => c.poll(me, |v| if *v > 0 { POLLIN } else { 0 } | if *v < EVENTFD_MAX { POLLOUT } else { 0 }) & (events | POLLERR | POLLHUP),
+            Kind::EventFd(c, _) => c.poll(me, |v| (if *v > 0 { POLLIN } else { 0 } | if *v < EVENTFD_MAX { POLLOUT } else { 0 }) & (events | POLLERR | POLLHUP)),
             Kind::Notify(n) => n.poll(me),
             Kind::Socket(_) => POLLOUT & events,
             _ => (POLLIN | POLLOUT) & events,
         }
     }
 
-    pub fn unpoll(&self, me: &Arc<Thread>) {
+    pub fn unpoll(&self, me: &Arc<dyn sched::Waiter>) {
         match &self.kind {
             #[cfg(feature = "unix")]
             Kind::Pty(end) => end.unpoll(me),
+            #[cfg(feature = "unix")]
+            Kind::Net(socket) => socket.unpoll(me),
+            #[cfg(feature = "unix")]
+            Kind::Channel(stream) => stream.unpoll(me),
+            #[cfg(feature = "unix")]
+            Kind::Epoll(epoll) => epoll.unpoll(me),
             Kind::Stream(e) => e.unpoll(me),
             Kind::Listener(l) => l.unpoll(me),
             Kind::EventFd(c, _) => c.unregister(me),
@@ -382,6 +392,8 @@ impl File {
             Kind::Pty(end) => end.read(buf_len, self.nonblocking()),
             #[cfg(feature = "unix")]
             Kind::Net(socket) => socket.read(buf_len, self.nonblocking(), false),
+            #[cfg(feature = "unix")]
+            Kind::Epoll(_) => Err(EINVAL),
             #[cfg(feature = "unix")]
             Kind::Channel(stream) => stream.read(buf_len, self.nonblocking()),
             #[cfg(feature = "unix")]
@@ -484,6 +496,8 @@ impl File {
             Kind::Pty(end) => end.write(data, self.nonblocking()),
             #[cfg(feature = "unix")]
             Kind::Net(socket) => socket.write(data, self.nonblocking()),
+            #[cfg(feature = "unix")]
+            Kind::Epoll(_) => Err(EINVAL),
             #[cfg(feature = "unix")]
             Kind::Channel(stream) => stream.write(data, self.nonblocking()),
             #[cfg(feature = "unix")]
@@ -859,6 +873,7 @@ fn poll(p: &Process, ptr: u64, n: u64, deadline: u64) -> R {
     let fds: Vec<(i32, u16)> = raw.chunks_exact(8).map(|c| (i32::from_le_bytes(c[..4].try_into().unwrap()), u16::from_le_bytes(c[4..6].try_into().unwrap()))).collect();
     let files: Vec<Option<Arc<File>>> = fds.iter().map(|&(fd, _)| if fd < 0 { None } else { linux(p).files.get(fd).ok() }).collect();
     let me = sched::current();
+    let waiter: Arc<dyn sched::Waiter> = me.clone();
     loop {
         sched::prepare_block(&me, deadline);
         let mut rev = alloc::vec![0u16; fds.len()];
@@ -867,7 +882,7 @@ fn poll(p: &Process, ptr: u64, n: u64, deadline: u64) -> R {
             rev[i] = match (&files[i], fd) {
                 (_, fd) if fd < 0 => 0,
                 (None, _) => POLLNVAL,
-                (Some(f), _) => f.poll(&me, ev),
+                (Some(f), _) => f.poll(&waiter, ev),
             };
             if rev[i] != 0 {
                 ready += 1;
@@ -879,7 +894,7 @@ fn poll(p: &Process, ptr: u64, n: u64, deadline: u64) -> R {
             sched::schedule();
         }
         for f in files.iter().flatten() {
-            f.unpoll(&me);
+            f.unpoll(&waiter);
         }
         if ready > 0 || cpu::rdtsc() >= deadline {
             let mut out = raw.clone();

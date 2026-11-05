@@ -2,6 +2,7 @@ use super::*;
 use alloc::vec::Vec;
 use dross_abi::{CHANNEL_DEPTH, MSG_BYTES, MSG_HANDLES, event};
 use dross_rt::deadline::{Deadline, Duration};
+use dross_rt::events::Events;
 use dross_rt::owned::{self, Channel, EventQueue, Memory, Message, Timer};
 
 const EXHAUSTION_LIMIT: u64 = 32 << 20;
@@ -286,6 +287,77 @@ pub fn run(t: &mut Tally, boot: &Bootstrap) {
         true,
         "",
     );
+
+    // A watch reports for as long as its source shows the signal, and stops when held or forgotten.
+    let mut events = Events::new(4).unwrap();
+    let (a, b) = Channel::pair().unwrap();
+    let watch = events.watch(a.as_handle(), event::READABLE, 5).unwrap();
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap_err(), Error::TimedOut);
+    b.try_send(Message::try_from_bytes(b"x").unwrap()).unwrap();
+    for _ in 0..3 {
+        let taken = events.wait(Deadline::IMMEDIATE).unwrap();
+        assert_eq!((taken.len(), taken[0].key, taken[0].subscription), (1, 5, watch));
+    }
+    events.hold(watch);
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap_err(), Error::TimedOut);
+    events.release(watch);
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap()[0].key, 5);
+    a.receive(Deadline::IMMEDIATE).unwrap();
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap_err(), Error::TimedOut);
+    b.try_send(Message::try_from_bytes(b"x").unwrap()).unwrap();
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap()[0].key, 5);
+    events.forget(watch).unwrap();
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap_err(), Error::TimedOut);
+    a.receive(Deadline::IMMEDIATE).unwrap();
+    // A closed source just stops, and its place comes back.
+    let (c, d) = Channel::pair().unwrap();
+    events.watch(c.as_handle(), event::READABLE, 6).unwrap();
+    d.try_send(Message::try_from_bytes(b"x").unwrap()).unwrap();
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap()[0].key, 6);
+    drop(c);
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap_err(), Error::TimedOut);
+    // A call's reply is one event with its key, and the registration ends with it.
+    let call = a.as_handle().as_untyped();
+    events.call_async(call, Message::try_from_bytes(b"ask").unwrap(), 7).unwrap();
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap_err(), Error::TimedOut);
+    assert_eq!(b.receive(Deadline::IMMEDIATE).unwrap().bytes(), b"ask");
+    b.try_send(Message::try_from_bytes(b"answer").unwrap()).unwrap();
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap()[0].key, 7);
+    assert_eq!(a.receive(Deadline::IMMEDIATE).unwrap().bytes(), b"answer");
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap_err(), Error::TimedOut);
+    // A call that can't be sent gives its message back and holds no place.
+    drop(b);
+    for _ in 0..8 {
+        let failure = events.call_async(call, Message::try_from_bytes(b"ask").unwrap(), 9).unwrap_err();
+        assert_eq!((failure.error, failure.message.bytes()), (Error::PeerClosed, &b"ask"[..]));
+    }
+    drop(a);
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap_err(), Error::TimedOut);
+    t.check("SDK events watch, hold, forget and call", true, "");
+
+    // Another thread can add events; and with a clone, take its turn at them.
+    let poster = events.poster().unwrap();
+    poster.post(11, 110).unwrap();
+    {
+        let taken = events.wait(Deadline::IMMEDIATE).unwrap();
+        assert_eq!((taken[0].subscription, taken[0].key, taken[0].observed), (0, 11, 110));
+    }
+    let mut other = events.try_clone().unwrap();
+    let (e, f) = Channel::pair().unwrap();
+    let shared = events.watch(e.as_handle(), event::READABLE, 12).unwrap();
+    f.try_send(Message::try_from_bytes(b"x").unwrap()).unwrap();
+    assert_eq!(other.wait(Deadline::IMMEDIATE).unwrap()[0].key, 12);
+    // Until the one that has it waits again.
+    assert_eq!(events.wait(Deadline::IMMEDIATE).unwrap_err(), Error::TimedOut);
+    assert_eq!(other.wait(Deadline::IMMEDIATE).unwrap()[0].key, 12);
+    events.forget(shared).unwrap();
+    other.hold(shared);
+    let woken = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
+        assert_eq!(other.wait(Deadline::from_now(Duration::from_secs(5))).unwrap()[0].key, 13);
+    }).unwrap();
+    poster.post(13, 0).unwrap();
+    woken.join().unwrap();
+    t.check("SDK events posted across threads and a shared queue", true, "");
 
     let transport = Memory::create(4096, 0).unwrap().into_untyped();
     let error = owned::try_send(

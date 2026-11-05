@@ -1,5 +1,4 @@
-//! Poll/select compatibility across ordinary fds and userspace network capabilities.
-//! The current transport has no readiness subscription, so waits use a bounded timer.
+//! Poll and select: every file registers the thread with whatever would change its answer, and it blocks.
 use super::*;
 pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
     if !matches!(n, 7 | 23 | 270 | 271) {
@@ -80,30 +79,34 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
     } else {
         u64::MAX
     };
-    let deadline = time::now_ns().saturating_add(duration);
+    let deadline = if duration == u64::MAX { u64::MAX } else { time::tsc_at_ns(time::now_ns().saturating_add(duration)) };
     let me = sched::current();
+    let waiter: Arc<dyn sched::Waiter> = me.clone();
+    let files: Vec<_> = wanted.iter().map(|&(fd, _)| if fd < 0 { None } else { linux(p).files.get(fd).ok() }).collect();
     loop {
+        sched::prepare_block(&me, deadline);
         let mut ready = Vec::with_capacity(wanted.len());
         let mut count = 0;
-        for &(fd, events) in &wanted {
-            let flags = if fd < 0 {
-                0
-            } else {
-                match linux(p).files.get(fd) {
-                    Ok(file) => {
-                        let flags = file.poll(&me, events);
-                        file.unpoll(&me);
-                        flags
-                    }
-                    Err(_) => 32,
-                }
+        for (&(fd, events), file) in wanted.iter().zip(&files) {
+            let flags = match file {
+                Some(file) => file.poll(&waiter, events),
+                None if fd < 0 => 0,
+                None => 32,
             };
             if flags != 0 {
                 count += 1;
             }
             ready.push(flags);
         }
-        if count != 0 || time::now_ns() >= deadline {
+        if count != 0 || crate::cpu::rdtsc() >= deadline || super::interrupted(p) || me.killed() {
+            sched::cancel_block(&me);
+        } else {
+            sched::schedule();
+        }
+        for file in files.iter().flatten() {
+            file.unpoll(&waiter);
+        }
+        if count != 0 || crate::cpu::rdtsc() >= deadline {
             if select {
                 let mut output = [
                     alloc::vec![0u8; size],
@@ -139,7 +142,8 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         if super::interrupted(p) {
             return Err(EINTR);
         }
-        sched::sleep_ns((deadline.saturating_sub(time::now_ns())).min(1_000_000))
-            .map_err(|_| EINTR)?;
+        if me.killed() {
+            return Err(EINTR);
+        }
     }
 }

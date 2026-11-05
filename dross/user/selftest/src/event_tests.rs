@@ -86,6 +86,66 @@ pub fn run(t: &mut Tally, boot: &Bootstrap) {
     let m = sys::mem_create(4096, 0).unwrap();
     assert_eq!(sys::object_subscribe(q, m, e::PENDING, 0), Err(Error::WrongType)); close(&[m, limited, n]);
     t.check("event bounded resources and stable subscription IDs", true, "");
+
+    // One call arms what was taken and takes everything waiting.
+    let batch = sys::event_queue_create(8).unwrap();
+    let (first, second) = (sys::notify_create().unwrap(), sys::notify_create().unwrap());
+    let one = sys::object_subscribe(batch, first, e::PENDING, 1).unwrap();
+    let two = sys::object_subscribe(batch, second, e::PENDING, 2).unwrap();
+    let mut out = [e::Event::default(); 4];
+    assert_eq!(sys::event_wait(batch, &[], &mut out, 0), Err(Error::TimedOut));
+    sys::notify_signal(first, 1).unwrap();
+    sys::notify_signal(second, 1).unwrap();
+    assert_eq!(sys::event_wait(batch, &[], &mut out, 0), Ok(2));
+    assert_eq!((out[0].subscription, out[0].key, out[1].subscription, out[1].key), (one, 1, two, 2));
+    assert_eq!(sys::event_wait(batch, &[], &mut out, 0), Err(Error::TimedOut));
+    // Still signalled, so arming them delivers them again, in the same call.
+    assert_eq!(sys::event_wait(batch, &[one, two], &mut out, 0), Ok(2));
+    assert_eq!(sys::event_wait(batch, &[one, one, two], &mut out[..2], 0), Err(Error::InvalidArgs));
+    assert_eq!(sys::event_wait(batch, &[], &mut [], 0), Err(Error::InvalidArgs));
+    // An id that can't be armed is reported, not fatal to the rest.
+    sys::notify_wait(first, 0).unwrap();
+    sys::notify_wait(second, 0).unwrap();
+    sys::subscription_cancel(batch, one).unwrap();
+    assert_eq!(sys::event_wait(batch, &[one, two], &mut out, 0), Ok(1));
+    assert_eq!((out[0].subscription, out[0].key, out[0].observed), (one, 0, e::CANCELLED));
+    sys::subscription_cancel(batch, two).unwrap();
+    close(&[first, second]);
+    t.check("event wait arms and takes batches", true, "");
+
+    // Posted events take a slot while they wait, so they can't crowd out registrations' packets.
+    sys::event_post(batch, 7, 70).unwrap();
+    assert_eq!(sys::event_wait(batch, &[], &mut out, 0), Ok(1));
+    assert_eq!((out[0].subscription, out[0].key, out[0].observed), (0, 7, 70));
+    for key in 0..8 { sys::event_post(batch, key, 0).unwrap(); }
+    assert_eq!(sys::event_post(batch, 8, 0), Err(Error::NoResources));
+    let notify = sys::notify_create().unwrap();
+    assert_eq!(sys::object_subscribe(batch, notify, e::PENDING, 0), Err(Error::NoResources));
+    let mut all = [e::Event::default(); dross_abi::EVENT_BATCH_LIMIT];
+    assert_eq!(sys::event_wait(batch, &[], &mut all, 0), Ok(8));
+    assert!(all[..8].iter().enumerate().all(|(key, event)| event.key == key as u64));
+    close(&[notify, batch]);
+    t.check("event post is bounded and takes a registration's place", true, "");
+
+    // A service publishes state on its client's end, with no message and without touching the kernel's own bits.
+    let published = sys::event_queue_create(4).unwrap();
+    let (service, client) = sys::channel_create().unwrap();
+    let id = sys::object_subscribe(published, client, e::SOCKET_READABLE, 5).unwrap();
+    assert_eq!(sys::event_wait(published, &[], &mut out, 0), Err(Error::TimedOut));
+    assert_eq!(sys::channel_signal_peer(service, e::READABLE, e::READABLE), Err(Error::InvalidArgs));
+    sys::channel_signal_peer(service, e::USER, e::SOCKET_WRITABLE).unwrap();
+    assert_eq!(sys::event_wait(published, &[], &mut out, 0), Err(Error::TimedOut));
+    sys::channel_signal_peer(service, e::USER, e::SOCKET_READABLE).unwrap();
+    assert_eq!(sys::event_wait(published, &[], &mut out, 0), Ok(1));
+    assert_eq!((out[0].subscription, out[0].key, out[0].observed & e::USER), (id, 5, e::SOCKET_READABLE));
+    let mut nothing = [0u8; 8];
+    assert!(sys::channel_read(client, &mut nothing, &mut [], 0).is_err());
+    let reply_only = sys::dup(service, rights::READ).unwrap();
+    assert_eq!(sys::channel_signal_peer(reply_only, e::USER, 0), Err(Error::AccessDenied));
+    sys::close(client).unwrap();
+    assert_eq!(sys::channel_signal_peer(service, e::USER, 0), Err(Error::PeerClosed));
+    close(&[reply_only, service, published]);
+    t.check("event channel peers publish user bits only", true, "");
     let n = sys::notify_create().unwrap();
     let full = sys::event_queue_create(EVENT_LIMIT).unwrap();
     let extra = sys::event_queue_create(1).unwrap();

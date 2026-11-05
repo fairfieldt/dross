@@ -17,6 +17,7 @@ use super::{
 use crate::{
     Error,
     deadline::Deadline,
+    events::Events,
     owned::{self, BorrowedHandle, Channel, EventQueue, Message, OwnedHandle, Untyped},
 };
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -714,6 +715,8 @@ pub(crate) struct Rpc {
     protocol: u32,
     next: u64,
     cookie: u64,
+    /// A request sent and not yet answered, from `begin`: its ordinal and id.
+    outstanding: Option<(u32, u64)>,
 }
 // SAFETY: an Rpc is the only owner of its endpoint, and the kernel serializes channel operations. Its `&mut self`
 // calls keep one reader; moving it to another thread doesn't add one.
@@ -728,6 +731,7 @@ impl Rpc {
             protocol,
             next: 1,
             cookie,
+            outstanding: None,
         })
     }
     pub(crate) fn retired(&self) -> bool {
@@ -740,15 +744,20 @@ impl Rpc {
         self.retire();
         Err(NetworkError::InvalidReply(error))
     }
-    pub(crate) fn call(
+    /// The next request's message and its id.
+    fn request(
         &mut self,
         ordinal: u32,
         parts: &[&[u8]],
         attachment: Option<OwnedHandle>,
         deadline: Deadline,
-    ) -> Result<Message, NetworkError> {
+    ) -> Result<(Message, u64), NetworkError> {
         if self.endpoint.is_none() {
             return Err(NetworkError::Retired);
+        }
+        // Its reply is next on the channel.
+        if self.outstanding.is_some() {
+            return Err(NetworkError::NotSent(Error::Busy));
         }
         if self.next == u64::MAX {
             self.retire();
@@ -772,6 +781,45 @@ impl Rpc {
                 .try_push_handle(cap)
                 .map_err(|_| NetworkError::Protocol(ProtocolError::Allocation))?;
         }
+        Ok((message, id))
+    }
+    /// Sends a request whose reply `events` reports as `key`, for `finish` to take.
+    pub(crate) fn begin(
+        &mut self,
+        events: &mut Events,
+        ordinal: u32,
+        parts: &[&[u8]],
+        deadline: Deadline,
+        key: u64,
+    ) -> Result<(), NetworkError> {
+        let (message, id) = self.request(ordinal, parts, None, deadline)?;
+        let endpoint = self.endpoint.as_ref().unwrap().as_handle();
+        events
+            .call_async(endpoint, message, key)
+            .map_err(|failure| match failure.error {
+                Error::ShouldWait => NetworkError::WouldBlock,
+                error => NetworkError::NotSent(error),
+            })?;
+        self.outstanding = Some((ordinal, id));
+        Ok(())
+    }
+    pub(crate) fn finish(&mut self, deadline: Deadline) -> Result<Message, NetworkError> {
+        let Some((ordinal, id)) = self.outstanding.take() else {
+            return Err(NetworkError::NotSent(Error::InvalidArgs));
+        };
+        if self.endpoint.is_none() {
+            return Err(NetworkError::Retired);
+        }
+        self.reply(ordinal, id, deadline)
+    }
+    pub(crate) fn call(
+        &mut self,
+        ordinal: u32,
+        parts: &[&[u8]],
+        attachment: Option<OwnedHandle>,
+        deadline: Deadline,
+    ) -> Result<Message, NetworkError> {
+        let (mut message, id) = self.request(ordinal, parts, attachment, deadline)?;
         let endpoint = self.endpoint.as_ref().unwrap();
         let mut queue = None;
         loop {
@@ -806,6 +854,10 @@ impl Rpc {
                 }
             }
         }
+        self.reply(ordinal, id, deadline)
+    }
+    fn reply(&mut self, ordinal: u32, id: u64, deadline: Deadline) -> Result<Message, NetworkError> {
+        let endpoint = self.endpoint.as_ref().unwrap();
         let reply = match owned::receive(endpoint.as_handle(), deadline) {
             Ok(m) => m,
             Err(error) => {
@@ -940,6 +992,8 @@ pub struct Network {
 #[derive(Debug)]
 pub struct TcpStream {
     rpc: Rpc,
+    /// The `maximum` of the read `read_async` started.
+    reading: usize,
 }
 #[derive(Debug)]
 pub struct TcpListener {
@@ -1006,6 +1060,7 @@ impl Network {
         let cap = received_endpoint(&mut self.rpc, reply, rights)?;
         Ok(TcpStream {
             rpc: Rpc::new(cap, PROTOCOL_TCP_STREAM)?,
+            reading: 0,
         })
     }
     pub fn connect_tcp(
@@ -1121,6 +1176,7 @@ impl TcpStream {
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {
         Ok(Self {
             rpc: Rpc::new(endpoint, PROTOCOL_TCP_STREAM)?,
+            reading: 0,
         })
     }
     pub fn is_retired(&self) -> bool {
@@ -1137,6 +1193,37 @@ impl TcpStream {
         tail[..4].copy_from_slice(&(maximum as u32).to_le_bytes());
         let m = self.rpc.call(TCP_STREAM_READ, &[&tail], None, deadline)?;
         match decode_read_reply(&m.bytes()[32..], m.handle_count(), maximum) {
+            Ok(ReadReply::Data(_)) => Ok(ReadResult::Data(ReadData { message: m })),
+            Ok(ReadReply::Eof) => Ok(ReadResult::Eof),
+            Ok(ReadReply::Error(status)) => Err(status_error(status)),
+            Err(error) => self.rpc.invalid(error),
+        }
+    }
+    /// Its channel, for `Events::watch`: with the OBSERVE right, it shows `event::SOCKET_*` for as long as they hold.
+    pub fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
+        self.rpc.endpoint.as_ref().map(|e| e.as_handle().as_untyped())
+    }
+    /// A `read` that doesn't wait for its reply: `events` reports `key` when it is there, and `finish_read` returns what
+    /// it read. Until then, no other call can be made on this stream, and it shouldn't be closed.
+    pub fn read_async(
+        &mut self,
+        events: &mut Events,
+        maximum: usize,
+        deadline: Deadline,
+        key: u64,
+    ) -> Result<(), NetworkError> {
+        if maximum == 0 || maximum > MAX_INLINE {
+            return Err(ProtocolError::Limit.into());
+        }
+        let mut tail = [0; 8];
+        tail[..4].copy_from_slice(&(maximum as u32).to_le_bytes());
+        self.rpc.begin(events, TCP_STREAM_READ, &[&tail], deadline, key)?;
+        self.reading = maximum;
+        Ok(())
+    }
+    pub fn finish_read(&mut self, deadline: Deadline) -> Result<ReadResult, NetworkError> {
+        let m = self.rpc.finish(deadline)?;
+        match decode_read_reply(&m.bytes()[32..], m.handle_count(), self.reading) {
             Ok(ReadReply::Data(_)) => Ok(ReadResult::Data(ReadData { message: m })),
             Ok(ReadReply::Eof) => Ok(ReadResult::Eof),
             Ok(ReadReply::Error(status)) => Err(status_error(status)),
@@ -1263,6 +1350,10 @@ impl TcpStream {
     }
 }
 impl TcpListener {
+    /// Its channel, for `Events::watch`: with the OBSERVE right, it shows `event::SOCKET_READABLE` while one can be accepted.
+    pub fn as_handle(&self) -> Option<BorrowedHandle<'_, Untyped>> {
+        self.rpc.endpoint.as_ref().map(|e| e.as_handle().as_untyped())
+    }
     pub fn new(endpoint: OwnedHandle) -> Result<Self, NetworkError> {
         Ok(Self {
             rpc: Rpc::new(endpoint, PROTOCOL_TCP_LISTENER)?,

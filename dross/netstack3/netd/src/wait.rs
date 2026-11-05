@@ -28,20 +28,21 @@ impl Registration {
         let id = sys::object_subscribe(queue, source.as_raw(), signals, 0)?;
         Ok(Self { queue, id, signals })
     }
-    /// `delivered` is what the queue just gave, in order.
+    /// `delivered` is what the queue just gave, in order: those it holds go on `rearm`, for the next `event_wait`.
     pub fn update(
         slot: &mut Option<Self>,
         queue: Handle,
         source: BorrowedHandle<'_, Untyped>,
         signals: u64,
         delivered: &[u64],
+        rearm: &mut alloc::vec::Vec<u64>,
     ) -> Result<(), Error> {
         if slot.as_ref().is_some_and(|s| s.signals != signals) {
             slot.take();
         }
         if let Some(s) = slot {
             if delivered.binary_search(&s.id).is_ok() {
-                sys::subscription_rearm(queue, s.id)?;
+                rearm.push(s.id);
             }
             return Ok(());
         }

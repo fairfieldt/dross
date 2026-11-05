@@ -34,11 +34,11 @@ impl Notification {
     }
 
     /// For poll on a notification fd: POLLIN while bits are pending.
-    pub fn poll(&self, me: &alloc::sync::Arc<crate::sched::Thread>) -> u16 {
+    pub fn poll(&self, me: &alloc::sync::Arc<dyn crate::sched::Waiter>) -> u16 {
         self.bits.poll(me, |b| if *b != 0 { 1 } else { 0 })
     }
 
-    pub fn unpoll(&self, me: &alloc::sync::Arc<crate::sched::Thread>) {
+    pub fn unpoll(&self, me: &alloc::sync::Arc<dyn crate::sched::Waiter>) {
         self.bits.unregister(me);
     }
 
@@ -106,6 +106,12 @@ impl ChannelEnd {
     }
     pub fn pair() -> (Arc<ChannelEnd>, Arc<ChannelEnd>) { Self::try_pair().expect("boot channel allocation") }
 
+    /// Sets bits on the other end's signals: what `event::USER` is for.
+    pub fn signal_peer(&self, mask: u64, bits: u64) -> Result<(), Error> {
+        if self.pair.closed[self.peer()].load(Ordering::Acquire) { return Err(Error::PeerClosed); }
+        self.pair.signals[self.peer()].set(mask, bits);
+        Ok(())
+    }
     pub fn signals(&self) -> Arc<crate::events::Signals> { self.pair.signals[self.side].clone() }
 
     fn peer(&self) -> usize {
