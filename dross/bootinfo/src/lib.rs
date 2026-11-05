@@ -67,8 +67,9 @@ pub struct Framebuffer {
 }
 
 pub const MAX_REGIONS: usize = 512;
-/// With the kernel's resources, these must fit in init's bootstrap message (`MSG_HANDLES`, 64).
-pub const MAX_MODULES: usize = 48;
+/// These must fit in init's bootstrap message (`MSG_HANDLES`, 64), along with the kernel's five resources and the
+/// display. `init` and `rootfs.tar` aren't sent, so 64 - 6 + 2.
+pub const MAX_MODULES: usize = 60;
 
 /// A file from the boot volume's `\modules` directory, loaded for the kernel (user programs).
 #[repr(C)]
