@@ -6,7 +6,8 @@ prepared in `../dross-deck-integration`. Its fresh desktop build through
 `e927f0a` and emulated S3 checks pass;
 boot96 also accepted exact native rendering, Memory imports, physical scanout,
 retained window pause/resume and a 1 MiB Ethernet round trip on that image.
-The final service-broker image builds; its combined native check is pending.
+Boot99 accepted the final service-broker image's rendering, Memory imports,
+physical scanout, retained windows and exact 1 MiB Ethernet round trip.
 
 The LCD Deck now runs a landscape GPU-composited desktop with a real Unix
 shell, native shared-window input and dock Ethernet/SSH. The driver uses the
@@ -52,8 +53,11 @@ touch resume; physical input after that cycle remains unverified.
 Boot98 attempted the guarded entry path but returned no visible entry, wake or
 recovery acknowledgement. Watchdog, charger cycling and a brief Power press
 did not restore observed access; a hard power cycle was requested. Physical
-S3 and its recovery remain unaccepted. RTC alarm encoding is being checked
-against the FCH documentation before another attempt.
+S3 and its recovery remain unaccepted. The owner hard-cycled it and SteamOS
+recovery was verified. Boot99 then accepted the corrected FCH RTC date-alarm
+encoding: a fresh alarm fired while awake and its original settings were
+restored before ACPI initialization. This does not establish boot98's cause
+or a native S3 wake.
 
 ## Hardware and recovery
 
