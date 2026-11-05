@@ -43,7 +43,7 @@ queue. Clients do not replay a write after an uncertain reply.
 The loop waits on one-shot kernel event subscriptions. It requests WRITABLE
 only while a reply, Ethernet frame or observer event is pending. Otherwise it
 waits for input, peer closure or the engine's actual TCP/connect deadlines.
-Readiness is refreshed after frames, requests and timers, including before a
+Readiness is refreshed, for the sockets they reached, after frames, requests and timers, including before a
 request consumes readable data. One observer registration per object has at
 most one service-owned pending event; older events may remain in the kernel's
 bounded channel queue. Observer channel type and WAIT authority are validated before ACK; invalid

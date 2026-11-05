@@ -1,0 +1,47 @@
+--- a/core/tcp/src/socket.rs
++++ b/core/tcp/src/socket.rs
+@@ -504,6 +504,10 @@
+     fn new_passive_open_buffers(
+         buffer_sizes: BufferSizes,
+     ) -> (Self::ReceiveBuffer, Self::SendBuffer, Self::ReturnedBuffers);
++
++    /// Oscar: a segment, timer or ICMP error reached the socket with this cookie, outside any
++    /// call from the bindings, so what it reports may have changed.
++    fn on_socket_activity(&mut self, _cookie: u64) {}
+ }
+ 
+ /// Allows passing a TCP socket to bindings, which can wait for it to
+@@ -3794,6 +3798,7 @@
+             None => return,
+         };
+         let (core_ctx, bindings_ctx) = self.contexts();
++        bindings_ctx.on_socket_activity(id.socket_cookie().export_value());
+         debug!("handle_timer on {id:?}");
+         // Alias refs so we can move weak_id to the closure.
+         let id_alias = &id;
+@@ -4121,6 +4126,7 @@
+         seq: SeqNum,
+         error: IcmpErrorCode,
+     ) {
++        bindings_ctx.on_socket_activity(id.socket_cookie().export_value());
+         let destroy = core_ctx.with_socket_mut_transport_demux(&id, |core_ctx, socket_state| {
+             let (conn_and_addr, timer) = assert_matches!(
+                 &mut socket_state.socket_state,
+--- a/core/tcp/src/socket/demux.rs
++++ b/core/tcp/src/socket/demux.rs
+@@ -651,6 +651,7 @@
+     CC: TcpContext<SockI, BC>,
+     H: IpHeaderInfo<WireI>,
+ {
++    bindings_ctx.on_socket_activity(conn_id.socket_cookie().export_value());
+     core_ctx.with_socket_mut_transport_demux(conn_id, |core_ctx, socket_state| {
+         let TcpSocketState { socket_state, sharing: _, ip_options: _, socket_options } =
+             socket_state;
+@@ -778,6 +779,7 @@
+         + TcpCounterContext<SockI, CC::WeakDeviceId, BC>
+         + CoreTxMetadataContext<TcpSocketTxMetadata<SockI, CC::WeakDeviceId, BC>, BC>,
+ {
++    bindings_ctx.on_socket_activity(conn_id.socket_cookie().export_value());
+     let Connection { accept_queue, state, ip_sock, defunct, soft_error: _, handshake_status } =
+         conn;
+ 

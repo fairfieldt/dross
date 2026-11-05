@@ -1,4 +1,3 @@
-use alloc::collections::VecDeque;
 use crate::{ethernet::Ethernet, seed::Seed};
 use alloc::vec::Vec;
 use dross_rt::{
@@ -58,6 +57,119 @@ pub struct Connection {
     pub readable: bool,
     /// What its client's channel was last told, for a socket that publishes it.
     pub published: Option<u64>,
+    /// Where it is in `Connections`.
+    pub slot: u32,
+}
+/// Clients by slot, so that an event or a changed socket finds its connection with no search, and a wake only goes over
+/// the connections it has to do with.
+pub struct Connections {
+    slots: Vec<Option<Connection>>,
+    free: Vec<u32>,
+    live: usize,
+    /// In order of socket.
+    sockets: Vec<(SocketId, u32)>,
+    /// To look at next, and which those are.
+    pub active: Vec<u32>,
+    is_active: Vec<bool>,
+    /// To register again before waiting, and which those are.
+    pub waiting: Vec<u32>,
+    is_waiting: Vec<bool>,
+}
+impl Connections {
+    fn new() -> Result<Self, Error> {
+        fn reserved<T>() -> Result<Vec<T>, Error> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(MAX_CONNECTIONS).map_err(|_| Error::NoMemory)?;
+            Ok(v)
+        }
+        Ok(Self {
+            slots: reserved()?,
+            free: reserved()?,
+            live: 0,
+            sockets: reserved()?,
+            active: reserved()?,
+            is_active: reserved()?,
+            waiting: reserved()?,
+            is_waiting: reserved()?,
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.live
+    }
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+    /// The event key of the next connection added.
+    pub fn next_key(&self) -> u64 {
+        u64::from(self.free.last().copied().unwrap_or(self.slots.len() as u32)) + 1
+    }
+    fn add(&mut self, mut connection: Connection) -> u32 {
+        let slot = self.next_key() as u32 - 1;
+        connection.slot = slot;
+        let at = self.sockets.partition_point(|s| s.0 < connection.socket);
+        self.sockets.insert(at, (connection.socket, slot));
+        if self.free.pop().is_some() {
+            self.slots[slot as usize] = Some(connection);
+        } else {
+            self.slots.push(Some(connection));
+            self.is_active.push(false);
+            self.is_waiting.push(false);
+        }
+        self.live += 1;
+        self.touch(slot);
+        slot
+    }
+    pub fn get_mut(&mut self, slot: u32) -> Option<&mut Connection> {
+        self.slots.get_mut(slot as usize)?.as_mut()
+    }
+    /// While it is being dealt with, which can add others. Goes back with `put` or `remove`.
+    pub fn take(&mut self, slot: u32) -> Option<Connection> {
+        let connection = self.slots.get_mut(slot as usize)?.take()?;
+        self.live -= 1;
+        Some(connection)
+    }
+    pub fn put(&mut self, slot: u32, connection: Connection) {
+        self.slots[slot as usize] = Some(connection);
+        self.live += 1;
+    }
+    pub fn remove(&mut self, slot: u32, socket: SocketId) {
+        if let Ok(at) = self.sockets.binary_search_by_key(&socket, |s| s.0) {
+            self.sockets.remove(at);
+        }
+        self.free.push(slot);
+    }
+    pub fn touch(&mut self, slot: u32) {
+        if let Some(flag) = self.is_active.get_mut(slot as usize) {
+            if !*flag {
+                *flag = true;
+                self.active.push(slot);
+            }
+        }
+    }
+    pub fn untouch(&mut self, slot: u32) {
+        self.is_active[slot as usize] = false;
+    }
+    pub fn needs_wait(&mut self, slot: u32) {
+        if !self.is_waiting[slot as usize] {
+            self.is_waiting[slot as usize] = true;
+            self.waiting.push(slot);
+        }
+    }
+    pub fn waited(&mut self, slot: u32) {
+        self.is_waiting[slot as usize] = false;
+    }
+    fn touch_socket(&mut self, socket: SocketId) {
+        if let Ok(at) = self.sockets.binary_search_by_key(&socket, |s| s.0) {
+            self.touch(self.sockets[at].1);
+        }
+    }
+    fn touch_all(&mut self) {
+        for slot in 0..self.slots.len() as u32 {
+            if self.slots[slot as usize].is_some() {
+                self.touch(slot);
+            }
+        }
+    }
 }
 impl Connection {
     pub fn new(
@@ -84,6 +196,7 @@ impl Connection {
             wait: Some(wait),
             readable: true,
             published: None,
+            slot: 0,
         }
     }
     pub fn refresh(&mut self, engine: &mut Engine) {
@@ -203,7 +316,9 @@ pub struct Provider {
 }
 pub struct Daemon {
     pub engine: Engine,
-    pub connections: VecDeque<Connection>,
+    pub connections: Connections,
+    /// Slots of those with a connection deadline.
+    pub connecting: Vec<u32>,
     pub factories: Vec<Factory>,
     pub providers: Vec<Provider>,
     pub resolver: Option<oscar_resolver::Resolver>,
@@ -222,8 +337,39 @@ impl Daemon {
         if connection.wait.is_none() {
             return Err(Error::InvalidArgs);
         }
-        self.connections.push_back(connection);
+        let connecting = connection.connect_deadline.is_some();
+        let slot = self.connections.add(connection);
+        if connecting {
+            self.connecting.push(slot);
+        }
         Ok(())
+    }
+    /// Marks the connections that have changed by themselves, as opposed to by what they asked for.
+    fn look_at_changes(&mut self, sockets: &mut Vec<SocketId>) {
+        if self.engine.take_changed(sockets) {
+            self.connections.touch_all();
+        }
+        for socket in sockets.drain(..) {
+            self.connections.touch_socket(socket);
+        }
+        let now = sys::clock();
+        let mut at = 0;
+        while at < self.connecting.len() {
+            let slot = self.connecting[at];
+            match self.connections.get_mut(slot) {
+                Some(c) if c.connect_deadline.is_some() => {
+                    let revision = c.revision;
+                    c.expire_connect(&mut self.engine, now);
+                    if c.revision != revision {
+                        self.connections.touch(slot);
+                    }
+                    at += 1;
+                }
+                _ => {
+                    self.connecting.swap_remove(at);
+                }
+            }
+        }
     }
     pub fn observer_id(&mut self) -> Result<u64, Error> {
         let id = self.next_observer;
@@ -320,10 +466,9 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     // Every connection subscribes, and factories, providers and queries besides.
     let queue = EventQueue::create(MAX_CONNECTIONS + 128)?;
     ipv6_startup(&mut engine, &mut nic, &queue)?;
-    let mut connections = VecDeque::new();
-    connections
-        .try_reserve_exact(MAX_CONNECTIONS)
-        .map_err(|_| Error::NoMemory)?;
+    let connections = Connections::new()?;
+    let mut connecting = Vec::new();
+    connecting.try_reserve_exact(MAX_CONNECTIONS).map_err(|_| Error::NoMemory)?;
     let mut factories = Vec::new();
     for (name, rights) in [
         ("native/connect", 1),
@@ -441,6 +586,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     let mut daemon = Daemon {
         engine,
         connections,
+        connecting,
         factories,
         providers,
         resolver,
@@ -452,8 +598,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     };
     let mut legacy_wait = None;
     let mut nic_wait = None;
-    // What fired, and what to arm again. Taking one event per wake made a thousand sockets closing together a thousand
-    // passes over them all.
+    // What fired, and what to arm again.
     let mut delivered: Vec<u64> = Vec::new();
     delivered.try_reserve_exact(dross_abi::EVENT_BATCH_LIMIT).map_err(|_| Error::NoMemory)?;
     let mut rearm: Vec<u64> = Vec::new();
@@ -473,20 +618,31 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     drop(ready);
     sys::log("netd: Netstack3 ready");
     let mut reported_dad_failure = false;
-    // Whether anything may have changed since the stack and every client were last looked at. Polling asks about each
-    // socket in turn and a blocked call asks again every millisecond: going over them all to answer each is what makes
-    // a server with hundreds of clients slow, and all that such a wake has to do is answer.
+    // Whether anything may have changed since the stack was last looked at. All that a wake for a request that changes
+    // nothing has to do is answer it.
     let mut changed = true;
     let mut deadline = u64::MAX;
+    let mut taken = [dross_abi::event::Event::default(); dross_abi::EVENT_BATCH_LIMIT];
+    let mut taken_count = 0;
+    let mut batch: Vec<u32> = Vec::new();
+    batch.try_reserve_exact(MAX_CONNECTIONS).map_err(|_| Error::NoMemory)?;
+    let mut sockets: Vec<SocketId> = Vec::new();
+    sockets.try_reserve_exact(MAX_CONNECTIONS).map_err(|_| Error::NoMemory)?;
     loop {
         let mut client_events = 0;
-        for c in &mut daemon.connections {
-            if c.wait.as_ref().is_some_and(|wait| delivered.binary_search(&wait.id()).is_ok()) {
-                c.readable = true;
+        for event in &taken[..taken_count] {
+            if event.key != 0 {
+                let slot = (event.key - 1) as u32;
+                if let Some(c) = daemon.connections.get_mut(slot) {
+                    if c.wait.as_ref().is_some_and(|wait| wait.id() == event.subscription) {
+                        c.readable = true;
+                    }
+                }
+                daemon.connections.touch(slot);
                 client_events += 1;
             }
         }
-        let full = changed || client_events == 0 || client_events != delivered.len() || sys::clock() >= deadline;
+        let full = changed || client_events == 0 || client_events != taken_count || sys::clock() >= deadline;
         changed = false;
         let mut more = false;
         if full {
@@ -520,17 +676,16 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             crate::native::providers(&mut daemon);
             crate::native::factories(&mut daemon)?;
             crate::query::process(&mut daemon)?;
+            daemon.look_at_changes(&mut sockets);
         }
-        let count = daemon.connections.len();
-        for _ in 0..count {
-            let mut c = daemon.connections.pop_front().unwrap();
+        core::mem::swap(&mut batch, &mut daemon.connections.active);
+        for &slot in &batch {
+            daemon.connections.untouch(slot);
+            let Some(mut c) = daemon.connections.take(slot) else { continue };
             daemon.processing = true;
-            if full {
-                c.expire_connect(&mut daemon.engine, sys::clock());
-                c.refresh(&mut daemon.engine);
-                crate::native::notify(&mut c);
-                crate::legacy::publish(&mut c);
-            }
+            c.refresh(&mut daemon.engine);
+            crate::native::notify(&mut c);
+            crate::legacy::publish(&mut c);
             if !c.dead && c.flush_reply() && c.readable {
                 match owned::receive(c.endpoint.as_handle(), Deadline::IMMEDIATE) {
                     Ok(m) => {
@@ -561,14 +716,17 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             }
             daemon.processing = false;
             if !c.dead {
-                daemon.connections.push_back(c);
+                daemon.connections.put(slot, c);
+                daemon.connections.needs_wait(slot);
             } else {
                 changed = true;
                 if c.engine_alive {
                     let _ = daemon.engine.close(c.socket);
                 }
+                daemon.connections.remove(slot, c.socket);
             }
         }
+        batch.clear();
         if full || changed {
             changed = false;
             let progress = daemon.engine.pump(sys::clock());
@@ -580,12 +738,23 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 more |= resolver.pump(sys::clock(), &mut daemon.engine);
             }
             more |= nic.service(&mut daemon.engine)?;
-            for c in &mut daemon.connections {
-                c.expire_connect(&mut daemon.engine, sys::clock());
+            daemon.look_at_changes(&mut sockets);
+            // What changed, and what was just made; those that die here are dealt with on their next turn.
+            core::mem::swap(&mut batch, &mut daemon.connections.active);
+            for &slot in &batch {
+                daemon.connections.untouch(slot);
+                let Some(c) = daemon.connections.get_mut(slot) else { continue };
                 c.refresh(&mut daemon.engine);
                 crate::native::notify(c);
                 crate::legacy::publish(c);
+                let dead = c.dead;
+                daemon.connections.needs_wait(slot);
+                if dead {
+                    daemon.connections.touch(slot);
+                    changed = true;
+                }
             }
+            batch.clear();
             crate::query::refresh_all(&mut daemon);
             deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX);
             if let Some(resolver) = &daemon.resolver {
@@ -593,8 +762,8 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                     deadline = deadline.min(d);
                 }
             }
-            for c in &daemon.connections {
-                if let Some(d) = c.connect_deadline {
+            for &slot in &daemon.connecting {
+                if let Some(d) = daemon.connections.get_mut(slot).and_then(|c| c.connect_deadline) {
                     deadline = deadline.min(d)
                 }
             }
@@ -668,7 +837,10 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 failed_endpoint = true;
             }
         }
-        for c in &mut daemon.connections {
+        core::mem::swap(&mut batch, &mut daemon.connections.waiting);
+        for &slot in &batch {
+            daemon.connections.waited(slot);
+            let Some(c) = daemon.connections.get_mut(slot) else { continue };
             let signals = PEER_CLOSED
                 | if c.reply.is_some() {
                     WRITABLE
@@ -687,6 +859,8 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             {
                 c.dead = true;
                 failed_endpoint = true;
+                daemon.connections.touch(slot);
+                continue;
             }
             let bad_watch = c
                 .observer
@@ -696,14 +870,18 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 c.observer.take();
             }
         }
+        batch.clear();
         failed_endpoint |= crate::query::wait(&mut daemon, &delivered, &mut rearm);
         // After a failed registration, look again straight away.
         changed |= failed_endpoint;
         let until = if failed_endpoint { 0 } else { Deadline::at_monotonic_ns(deadline).as_monotonic_ns() };
-        let mut events = [dross_abi::event::Event::default(); dross_abi::EVENT_BATCH_LIMIT];
         delivered.clear();
-        match sys::event_wait(daemon.queue.as_handle().as_raw(), &rearm, &mut events, until) {
-            Ok(count) => delivered.extend(events[..count].iter().map(|event| event.subscription)),
+        taken_count = 0;
+        match sys::event_wait(daemon.queue.as_handle().as_raw(), &rearm, &mut taken, until) {
+            Ok(count) => {
+                taken_count = count;
+                delivered.extend(taken[..count].iter().map(|event| event.subscription));
+            }
             Err(Error::TimedOut) => {}
             Err(e) => return Err(e),
         }

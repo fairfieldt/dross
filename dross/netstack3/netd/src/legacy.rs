@@ -58,10 +58,11 @@ pub fn admit(d: &mut Daemon, mut m: Message) -> Result<(), Error> {
         return Ok(());
     }
     let endpoint = m.take_handle(0).ok_or(Error::BadHandle)?;
-    let wait = match crate::wait::Registration::new(
+    let wait = match crate::wait::Registration::with_key(
         d.queue.as_handle().as_raw(),
         endpoint.as_handle(),
         dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
+        d.connections.next_key(),
     ) {
         Ok(wait) => wait,
         Err(_) => {
@@ -245,10 +246,11 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, m: Message) {
                     return Err(NetError::NoResources);
                 }
                 let (server, client) = Channel::pair().map_err(|_| NetError::NoResources)?;
-                let wait = crate::wait::Registration::new(
+                let wait = crate::wait::Registration::with_key(
                     d.queue.as_handle().as_raw(),
                     server.as_handle().as_untyped(),
                     dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
+                    d.connections.next_key(),
                 )
                 .map_err(|_| NetError::NoResources)?;
                 let mut response = message_with_space(24).map_err(|_| NetError::NoResources)?;

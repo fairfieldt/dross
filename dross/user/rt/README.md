@@ -32,9 +32,8 @@ loop {
 }
 ```
 
-With 64 sockets on one thread, under KVM, an echo takes 1.4 to 1.5 ms with an observer
-per socket, 161 to 213 µs with `watch` on what netd publishes, and 58 to 100 µs with
-`read_async` too.
+With 64 sockets on one thread, under KVM, an echo takes about 270 µs with an observer
+per socket, 170 µs with `watch` on what netd publishes, and 115 µs with `read_async` too.
 
 ## Handles and messages
 

@@ -94,7 +94,7 @@ pub struct DatagramRead {
     pub interface: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SocketId(u64);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Endpoint {
@@ -170,6 +170,8 @@ struct Socket {
     error: Option<Error>,
     send_closed: bool,
     receive_closed: bool,
+    /// Whether a connection was last reported waiting to be accepted, for a listener.
+    accept_reported: bool,
     /// Its peer finished sending. A reset after that doesn't change where a reader's stream ends.
     peer_finished: bool,
     closing: Option<Closing>,
@@ -190,6 +192,19 @@ pub struct Engine {
     now: u64,
     loopback_pending: bool,
     aliases: Vec<[u8; 4]>,
+    /// Socket cookies, in order, as the stack names a socket by its cookie.
+    cookies: Vec<(u64, SocketId)>,
+    listeners: Vec<SocketId>,
+    /// Closed sockets still finishing, and the earliest any of them gives up.
+    closing: Vec<SocketId>,
+    next_closing: u64,
+    /// Scratch for cookies, to save allocating it for each pass.
+    active: Vec<u64>,
+    /// What to report: nothing else can have changed since the last report but sockets the caller just used.
+    changed: Vec<SocketId>,
+    all_changed: bool,
+    /// Sockets last time aliases were looked at.
+    alias_check: usize,
 }
 impl Engine {
     pub fn new(config: Config, now_ns: u64) -> Result<Self, Error> {
@@ -322,6 +337,14 @@ impl Engine {
             now: now_ns,
             loopback_pending: false,
             aliases: Vec::new(),
+            cookies: Vec::new(),
+            listeners: Vec::new(),
+            closing: Vec::new(),
+            next_closing: u64::MAX,
+            active: Vec::new(),
+            changed: Vec::new(),
+            all_changed: false,
+            alias_check: 0,
         })
     }
     fn api(&mut self) -> CoreApi<'_, &mut Bindings> {
@@ -360,6 +383,12 @@ impl Engine {
     ) -> Result<SocketId, Error> {
         let id = SocketId(self.next_id);
         self.next_id = self.next_id.checked_add(1).ok_or(Error::NoResources)?;
+        let cookie = match &core {
+            CoreSocket::V4(c) => c.socket_cookie().export_value(),
+            CoreSocket::V6(c) => c.socket_cookie().export_value(),
+        };
+        let at = self.cookies.partition_point(|c| c.0 < cookie);
+        self.cookies.insert(at, (cookie, id));
         self.sockets.push(Socket {
             id,
             core,
@@ -370,6 +399,7 @@ impl Engine {
             error: None,
             send_closed: false,
             receive_closed: false,
+            accept_reported: false,
             peer_finished: false,
             closing: None,
         });
@@ -450,6 +480,7 @@ impl Engine {
             _ => Error::WrongState,
         })?;
         self.sockets[i].mode = Mode::Listening(backlog);
+        self.listeners.push(self.sockets[i].id);
         Ok(())
     }
     pub fn connect(&mut self, id: SocketId, remote: Endpoint) -> Result<(), Error> {
@@ -827,7 +858,10 @@ impl Engine {
         let _ = tcp!(self, &core, shutdown(ShutdownType::Send));
         self.sockets[i].send_closed = true;
         let unsent = self.unsent(i);
-        self.sockets[i].closing = Some(Closing { deadline: self.now.saturating_add(ABANDON_NS), unsent });
+        let deadline = self.now.saturating_add(ABANDON_NS);
+        self.sockets[i].closing = Some(Closing { deadline, unsent });
+        self.closing.push(id);
+        self.next_closing = self.next_closing.min(deadline);
         Ok(())
     }
     pub fn abort(&mut self, id: SocketId) -> Result<(), Error> {
@@ -875,12 +909,26 @@ impl Engine {
     }
     fn remove(&mut self, i: usize) {
         let socket = self.sockets.remove(i);
+        let cookie = match &socket.core {
+            CoreSocket::V4(c) => c.socket_cookie().export_value(),
+            CoreSocket::V6(c) => c.socket_cookie().export_value(),
+        };
+        if let Ok(at) = self.cookies.binary_search_by_key(&cookie, |c| c.0) {
+            self.cookies.remove(at);
+        }
+        if matches!(socket.mode, Mode::Listening(_)) {
+            self.listeners.retain(|l| *l != socket.id);
+        }
+        if socket.closing.is_some() {
+            self.closing.retain(|c| *c != socket.id);
+        }
         match socket.core {
             CoreSocket::V4(c) => self.api().tcp::<Ipv4>().close(c),
             CoreSocket::V6(c) => self.api().tcp::<Ipv6>().close(c),
         };
     }
     pub fn set_link(&mut self, up: bool) {
+        self.all_changed = true;
         if self.link != up && self.ipv6.is_some() {
             let device = self.ethernet.as_ref().unwrap().clone().into();
             if self
@@ -1032,8 +1080,76 @@ impl Engine {
             .next_deadline()
             .map(|x| x.0)
             .into_iter()
-            .chain(self.sockets.iter().filter_map(|s| s.closing.as_ref().map(|c| c.deadline)))
+            .chain((!self.closing.is_empty()).then_some(self.next_closing))
             .min()
+    }
+    /// A closed socket: true once it is gone.
+    fn finish_closing(&mut self, i: usize) -> bool {
+        self.refresh(i);
+        let unsent = self.unsent(i);
+        let now = self.now;
+        let closing = self.sockets[i].closing.as_mut().unwrap();
+        if unsent < closing.unsent {
+            closing.unsent = unsent;
+            closing.deadline = now.saturating_add(ABANDON_NS);
+        }
+        let deadline = closing.deadline;
+        let core = self.sockets[i].core.clone();
+        let state = tcp!(self, &core, get_tcp_info()).state;
+        // By TIME_WAIT everything sent has been acknowledged. Waiting there holds a slot for nothing: the peer has
+        // finished too, and all a retransmitted FIN can get is a reset.
+        if matches!(state, TcpSocketState::Close | TcpSocketState::TimeWait) || deadline <= self.now || self.unread(i) != 0 {
+            if state != TcpSocketState::Close {
+                self.force(i)
+            }
+            self.remove(i);
+            return true;
+        }
+        false
+    }
+    /// Goes through the sockets that activity has reached, which is all that can have changed by itself.
+    fn collect_activity(&mut self) {
+        // No one has asked for a while, as a test needn't.
+        if self.changed.len() >= MAX_SOCKETS {
+            self.changed.clear();
+            self.all_changed = true;
+        }
+        let mut active = core::mem::take(&mut self.active);
+        self.all_changed |= self.bindings.take_active_sockets(&mut active);
+        active.sort_unstable();
+        active.dedup();
+        for cookie in active.drain(..) {
+            let Ok(at) = self.cookies.binary_search_by_key(&cookie, |c| c.0) else { continue };
+            let id = self.cookies[at].1;
+            let Ok(i) = self.sockets.binary_search_by_key(&id.0, |s| s.id.0) else { continue };
+            if self.sockets[i].closing.is_some() {
+                self.finish_closing(i);
+            } else {
+                self.refresh(i);
+                self.changed.push(id);
+            }
+        }
+        self.active = active;
+        for at in 0..self.listeners.len() {
+            let id = self.listeners[at];
+            let Ok(i) = self.sockets.binary_search_by_key(&id.0, |s| s.id.0) else { continue };
+            let ready = self.sockets[i].extra.accept_ready();
+            if ready != self.sockets[i].accept_reported {
+                self.sockets[i].accept_reported = ready;
+                self.changed.push(id);
+            }
+        }
+        // A datagram can arrive for any of these, with nothing saying which. There are few.
+        for d in &self.datagrams {
+            self.changed.push(d.id);
+        }
+    }
+    /// Adds the sockets whose readiness may have changed since this was last asked, not counting what the caller did to
+    /// them itself. True if that could be any socket.
+    pub fn take_changed(&mut self, into: &mut Vec<SocketId>) -> bool {
+        self.collect_activity();
+        into.append(&mut self.changed);
+        core::mem::take(&mut self.all_changed)
     }
     pub fn pump(&mut self, now_ns: u64) -> Pump {
         self.now = self.now.max(now_ns);
@@ -1060,33 +1176,28 @@ impl Engine {
             }
         }
         self.loopback_pending |= self.bindings.take_rx_pending();
-        let mut i = 0;
-        while i < self.sockets.len() {
-            self.refresh(i);
-            if self.sockets[i].closing.is_some() {
-                let unsent = self.unsent(i);
-                let now = self.now;
-                let closing = self.sockets[i].closing.as_mut().unwrap();
-                if unsent < closing.unsent {
-                    closing.unsent = unsent;
-                    closing.deadline = now.saturating_add(ABANDON_NS);
-                }
-                let deadline = closing.deadline;
-                let core = self.sockets[i].core.clone();
-                let state = tcp!(self, &core, get_tcp_info()).state;
-                // By TIME_WAIT everything sent has been acknowledged. Waiting there holds a slot for nothing: the peer has
-                // finished too, and all a retransmitted FIN can get is a reset.
-                if matches!(state, TcpSocketState::Close | TcpSocketState::TimeWait) || deadline <= self.now || self.unread(i) != 0 {
-                    if state != TcpSocketState::Close {
-                        self.force(i)
+        self.collect_activity();
+        if self.now >= self.next_closing {
+            self.next_closing = u64::MAX;
+            let closing = core::mem::take(&mut self.closing);
+            for id in &closing {
+                if let Ok(i) = self.sockets.binary_search_by_key(&id.0, |s| s.id.0) {
+                    if !self.finish_closing(i) {
+                        let deadline = self.sockets[i].closing.as_ref().unwrap().deadline;
+                        self.next_closing = self.next_closing.min(deadline);
                     }
-                    self.remove(i);
-                    continue;
                 }
             }
-            i += 1;
+            // `remove` found none in the list, which was empty: those still here go back.
+            self.closing = closing;
+            let sockets = &self.sockets;
+            self.closing.retain(|id| sockets.binary_search_by_key(&id.0, |s| s.id.0).is_ok());
         }
-        self.prune_aliases();
+        let sockets = self.sockets.len() + self.datagrams.len();
+        if !self.aliases.is_empty() && sockets < self.alias_check {
+            self.prune_aliases();
+        }
+        self.alias_check = sockets;
         Pump {
             more_work: self.loopback_pending
                 || self

@@ -17,6 +17,10 @@ direction with the same strict context and no interactive direction guessing.
   established, unexpired flows remain protected. If space cannot be made, the
   existing TableFull packet-drop result is used. The patch also records layout
   sizes through the existing Inspector API and adds mixed-flow unit regressions.
+- `0003-socket-activity.patch` adds a bindings hook that names the socket a segment,
+  timer or ICMP error has reached. Nothing else tells the bindings that a connection's
+  state changed, so the engine would have to ask every socket. It only reports; TCP
+  behaves as before.
 
 The mixed-flow regressions fill the table with one-entry self flows, advance them
 past expiry, then insert two-entry normal flows. Both IPv4 and IPv6 cases failed

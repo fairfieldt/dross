@@ -145,16 +145,18 @@ fn prepare_channel(
     if d.connections.len() + usize::from(d.processing) >= MAX_CONNECTIONS {
         return Err(STATUS_LIMIT);
     }
-    prepare_transport(d.queue.as_handle().as_raw())
+    prepare_transport(d.queue.as_handle().as_raw(), d.connections.next_key())
 }
 pub(crate) fn prepare_transport(
     queue: Handle,
+    key: u64,
 ) -> Result<(OwnedHandle, OwnedHandle, crate::wait::Registration), i32> {
     let (server, client) = Channel::pair().map_err(|_| STATUS_LIMIT)?;
-    let wait = crate::wait::Registration::new(
+    let wait = crate::wait::Registration::with_key(
         queue,
         server.as_handle().as_untyped(),
         dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
+        key,
     )
     .map_err(|_| STATUS_LIMIT)?;
     let client = client
@@ -482,7 +484,7 @@ pub fn handle(d: &mut Daemon, c: &mut Connection, mut m: Message) {
                 let id = d.observer_id().map_err(|_| STATUS_LIMIT)?;
                 let sink = m.take_handle(0).ok_or(STATUS_MALFORMED)?;
                 let observer =
-                    Observer::register(sink, d.queue.as_handle().as_raw(), id, key, mask)?;
+                    Observer::register(sink, d.queue.as_handle().as_raw(), id, key, mask, u64::from(c.slot) + 1)?;
                 out.bytes_mut()[40..48].copy_from_slice(&id.to_le_bytes());
                 c.observer = Some(observer);
                 Ok(out)

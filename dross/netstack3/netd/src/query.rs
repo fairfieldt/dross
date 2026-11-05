@@ -131,7 +131,7 @@ fn factory(d: &mut Daemon, f: &mut Factory, m: Message) {
                     return Err(STATUS_LIMIT);
                 }
                 let (endpoint, client, wait) =
-                    native::prepare_transport(d.queue.as_handle().as_raw())?;
+                    native::prepare_transport(d.queue.as_handle().as_raw(), 0)?;
                 let mut out = native::reply(h, 8, 1).map_err(|_| STATUS_LIMIT)?;
                 out.bytes_mut()[36..40].copy_from_slice(&rights.to_le_bytes());
                 out.try_push_handle(client).map_err(|_| STATUS_LIMIT)?;
@@ -295,6 +295,7 @@ fn handle(d: &mut Daemon, q: &mut Query, mut m: Message) {
                     id,
                     key,
                     mask,
+                    0,
                 )?;
                 out.bytes_mut()[40..48].copy_from_slice(&id.to_le_bytes());
                 q.observer = Some(watch);

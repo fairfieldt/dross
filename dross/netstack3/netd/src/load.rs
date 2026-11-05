@@ -1,5 +1,5 @@
 //! One thread answering many clients, each way it can wait for them: the echo checks they work, and the times compare them.
-//! Measured with 20 rounds and 5 repeats: `results/stability/event-wait-20261105/native-load.txt`.
+//! Measured: `results/stability/event-wait-20261105/sweep.txt`.
 use alloc::vec::Vec;
 use dross_abi::event::{self, Event};
 use dross_rt::{

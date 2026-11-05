@@ -28,11 +28,13 @@ impl Observer {
         id: u64,
         key: u64,
         mask: u32,
+        wake_key: u64,
     ) -> Result<Self, i32> {
-        let wait = crate::wait::Registration::new(
+        let wait = crate::wait::Registration::with_key(
             queue,
             sink.as_handle(),
             dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
+            wake_key,
         )
         .map_err(|e| match e {
             Error::NoMemory | Error::NoResources => STATUS_LIMIT,

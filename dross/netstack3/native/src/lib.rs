@@ -69,6 +69,7 @@ pub const MAX_FRAMES: usize = 64;
 pub const MAX_FRAME_BYTES: usize = 2048;
 pub const MAX_TIMERS: usize = 8192;
 const MAX_DEFERRED: usize = 64;
+const MAX_ACTIVE: usize = 4096;
 
 struct TimerEntry {
     id: u64,
@@ -123,6 +124,10 @@ struct State {
     failed: AtomicBool,
     ipv6_dad_failed: AtomicBool,
     rx_pending: AtomicBool,
+    /// Cookies of the TCP sockets that activity has reached since the engine last asked.
+    active_sockets: Mutex<Vec<u64>>,
+    /// More than that could hold: it should look at them all.
+    active_overflow: AtomicBool,
 }
 
 pub struct Bindings {
@@ -152,6 +157,8 @@ impl Bindings {
                 failed: AtomicBool::new(false),
                 ipv6_dad_failed: AtomicBool::new(false),
                 rx_pending: AtomicBool::new(false),
+                active_sockets: Mutex::new(Vec::with_capacity(MAX_ACTIVE)),
+                active_overflow: AtomicBool::new(false),
             }),
             settings: TcpSettings {
                 receive_buffer: bound,
@@ -193,6 +200,11 @@ impl Bindings {
     }
     pub fn failed(&self) -> bool {
         self.state.failed.load(Ordering::Acquire)
+    }
+    /// Moves out the cookies of sockets that activity has reached. True if there were too many to say.
+    pub fn take_active_sockets(&self, into: &mut Vec<u64>) -> bool {
+        into.append(&mut self.state.active_sockets.lock());
+        self.state.active_overflow.swap(false, Ordering::AcqRel)
     }
     pub fn take_rx_pending(&self) -> bool {
         self.state.rx_pending.swap(false, Ordering::AcqRel)
@@ -394,6 +406,18 @@ impl TcpBindingsTypes for Bindings {
         sizes: BufferSizes,
     ) -> (Self::ReceiveBuffer, Self::SendBuffer, Self::ReturnedBuffers) {
         buffers::new_buffers(sizes)
+    }
+    fn on_socket_activity(&mut self, cookie: u64) {
+        let mut active = self.state.active_sockets.lock();
+        // The last one again is most of them: a burst of segments for one connection.
+        if active.last() == Some(&cookie) {
+            return;
+        }
+        if active.len() < MAX_ACTIVE {
+            active.push(cookie);
+        } else {
+            self.state.active_overflow.store(true, Ordering::Release);
+        }
     }
 }
 
