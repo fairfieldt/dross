@@ -36,6 +36,9 @@ frames. Boot102's workload-lifecycle candidate produced 9,139 and 1,335,
 respectively, despite passing the same exact-pixel and retained-client checks.
 That severe regression is rejected and absent from the shared driver; passing
 functional checks alone does not establish a power-policy improvement.
+Boot106 combined that lifecycle with the earlier clock-limit-write removal.
+All 11 functional checks passed, but 9,140 cold versus 6,641 resumed frames
+still leaves a 27.3% gap. This is not an accepted performance improvement.
 
 Accepted checks include eight-CPU startup, AMD-Vi isolation, PSP firmware
 loading, all 12 GPU rings, four-level client address spaces, exact RADV pixels,
@@ -70,6 +73,9 @@ after dock handoff, with no observed entry, wake or full-graph acknowledgement.
 A hard power cycle restored SteamOS. Neither attempt establishes S3 entry or
 recovery; the next attempt needs evidence across the loss of dock access.
 Stock SteamOS reports `s2idle [deep]` and the Deck quirk disables s2idle.
+The test's feeder may continue for 900 guest-running seconds before the
+120-second hardware timer expires. Manual recovery occurred before that
+complete horizon, so boot104 does not establish watchdog failure.
 
 Boot105 delivered LinkUp to native-only netd and 1,025 decrypted Ethernet
 frames, including 148 ARP frames, before its first TCP accept timed out.
