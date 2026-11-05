@@ -5,7 +5,8 @@
 extern crate alloc;
 use dross_abi::pm;
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, println, sys};
-use system_pmcheck::{Backend, EnterOutcome, Mode, RunOutcome, Stage};
+use system_pmcheck::{Backend, D0NoWriteBackend, EnterOutcome, Mode, RunOutcome, Stage};
+use deck_hdacheck::retained::wire as hda_wire;
 dross_rt::main!(main);
 
 fn receive<const N: usize>(channel: Handle, timeout: u64) -> Result<[u8; N], Error> {
@@ -36,8 +37,26 @@ struct Native<'a> {
     epoch: u64,
     request: pm::Request,
     kernel_ready: bool,
+    hda: Option<system_pmcheck::hda::Session>,
+    no_write_enter: bool,
+    pci_restored: bool,
+    pci_thawed: bool,
+    gpu_resumed: bool,
 }
 impl Native<'_> {
+    fn hda(&mut self,operation:hda_wire::Operation)->Result<(),Error> {
+        if operation==hda_wire::Operation::Restore && !(self.no_write_enter && self.pci_restored && self.pci_thawed && self.gpu_resumed) {return Err(Error::AccessDenied);}
+        let channel=self.handle("hda")?;
+        let session=self.hda.as_mut().ok_or(Error::BadHandle)?;
+        let request=session.request(operation).map_err(|_|Error::InvalidArgs)?;
+        let result=(|| {
+            sys::channel_write(channel,&request.encode(),&[])?;
+            let reply=receive::<64>(channel,if operation==hda_wire::Operation::Query{1000}else{7000})?;
+            session.accept(&reply).map_err(|_|Error::Busy)
+        })();
+        if result.is_err(){session.fail();}result
+    }
+
     fn handle(&self, name: &str) -> Result<Handle, Error> { self.bootstrap.handle(name).ok_or(Error::BadHandle) }
     fn gpu(&self, opcode: u32) -> Result<(), Error> {
         let channel = self.handle("gpu")?;
@@ -149,6 +168,7 @@ impl Backend for Native<'_> {
         println!("system-pmcheck: begin {stage:?}");
         use Stage::*;
         match stage {
+            HdaSeal=>self.hda(hda_wire::Operation::Seal), HdaQuery=>self.hda(hda_wire::Operation::Query), HdaRestore=>self.hda(hda_wire::Operation::Restore),
             WindowPause => self.window(true), WindowResume => self.window(false),
             TouchPause => self.touch(true), TouchResume => self.touch(false),
             WifiPause => self.wifi(true), WifiResume => self.wifi(false),
@@ -168,6 +188,7 @@ impl Backend for Native<'_> {
             }
             KernelEnter => Err(Error::InvalidArgs),
         }?;
+        match stage {PciFreeze=>{self.pci_restored=false;self.pci_thawed=false;},PciRestore=>self.pci_restored=true,PciThaw=>self.pci_thawed=true,GpuSuspend=>self.gpu_resumed=false,GpuResume=>self.gpu_resumed=true,_=>{}}
         println!("system-pmcheck: completed {stage:?}");
         // Separate private phase acknowledgements in the external 5fps camera
         // and let the SSH observer drain logs before its own dock is paused.
@@ -192,6 +213,45 @@ impl Backend for Native<'_> {
         Ok(outcome)
     }
 }
+impl D0NoWriteBackend for Native<'_> {
+    fn enter_d0_no_write(&mut self)->Result<(),Error> {
+        self.no_write_enter=false;
+        match self.enter()? {
+            EnterOutcome::NoSleep=>{self.no_write_enter=true;Ok(())},
+            EnterOutcome::Resumed=>{self.kernel_ready=false;Err(Error::AccessDenied)},
+        }
+    }
+}
+fn retain_hda_controls(native:&Native<'_>)->! {
+    let _live=native;
+    match sys::notify_create() {
+        Ok(notification)=>loop{let _=sys::notify_wait(notification,dross_rt::FOREVER);},
+        Err(_)=>loop{sys::yield_now();},
+    }
+}
+impl system_pmcheck::hda::Publication for Native<'_> {
+    type Error=Error;
+    type Held=core::convert::Infallible;
+    fn observation(&mut self,milliseconds:u64)->Result<(),Error> {
+        println!("system-pmcheck: observing checked HDA no-sleep recovery for {milliseconds} ms");
+        let notify=sys::notify_create()?;
+        let result=sys::notify_wait(notify,sys::after_ms(milliseconds));
+        let _=sys::close(notify);
+        if result==Err(Error::TimedOut){Ok(())}else{Err(Error::Busy)}
+    }
+    fn final_query(&mut self)->Result<(),Error>{self.hda(hda_wire::Operation::Query)}
+    fn acknowledge(&mut self)->Result<(),Error>{
+        // No delay or progress log between the fresh cached reply and publish.
+        sys::channel_write(self.handle("ready")?,b"system-pmcheck no-sleep-restored\n",&[])
+    }
+    fn retain(&mut self,result:Result<(),(system_pmcheck::hda::PublicationStage,Error)>)->Self::Held {
+        match result {
+            Ok(())=>println!("system-pmcheck: HDA completion published; retaining coordinator/control until reset"),
+            Err((stage,error))=>println!("system-pmcheck: HDA publication stopped at {stage:?}: {error:?}; retaining capabilities, no completion"),
+        }
+        retain_hda_controls(self)
+    }
+}
 fn main(handle: Handle) -> i32 {
     let bootstrap = Bootstrap::read(handle).expect("system PM bootstrap"); let _ = sys::close(handle);
     let mode = match bootstrap.value("stage") {
@@ -199,14 +259,22 @@ fn main(handle: Handle) -> i32 {
         Some("sleep") => Mode::Sleep, _ => { println!("system-pmcheck: stage required"); return 1; }
     };
     let mut native = Native { bootstrap: &bootstrap, sequence: 0, usb_sequence: [0; 2], window_sequence: 0, touch_sequence: 0, wifi_sequence: 0,
-        epoch: sys::clock().max(1), request: pm::Request { version: pm::VERSION, ..pm::Request::default() }, kernel_ready: false };
+        epoch: sys::clock().max(1), request: pm::Request { version: pm::VERSION, ..pm::Request::default() }, kernel_ready: false, hda:None, no_write_enter:false, pci_restored:false, pci_thawed:false, gpu_resumed:false };
+    if bootstrap.handle("hda").is_some() {
+        if mode!=Mode::Sleep {
+            println!("system-pmcheck: HDA role requires the reviewed D0 NoWrite image; retaining capabilities");
+            let notify=sys::notify_create().expect("HDA invalid mode retention");loop{let _=sys::notify_wait(notify,dross_rt::FOREVER);}
+        }
+        native.hda=system_pmcheck::hda::Session::new(native.epoch);
+    }
     if let Err(error) = native.handle("gpu").and_then(gpu_status) {
         println!("system-pmcheck: GPU readiness failed {error:?}"); return 1;
     }
     let window = bootstrap.handle("window").is_some();
     let touch = bootstrap.handle("touch").is_some();
     let wifi = bootstrap.handle("wifi").is_some();
-    let outcome = match system_pmcheck::run(&mut native, mode, window, touch, wifi) {
+    let run=if native.hda.is_some() {system_pmcheck::run_d0_no_write_with_hda(&mut native,window,touch,wifi)}else{system_pmcheck::run(&mut native,mode,window,touch,wifi)};
+    let outcome = match run {
         Ok(outcome) => outcome,
         Err((stage, error)) => {
             if mode == Mode::AcpiAbort && matches!(stage, Stage::AcpiPrepare | Stage::AcpiArm | Stage::AcpiAbort) {
@@ -238,6 +306,14 @@ fn main(handle: Handle) -> i32 {
         loop { let _ = sys::notify_wait(notify, dross_rt::FOREVER); }
     }
     println!("system-pmcheck: {outcome:?}; external desktop/input/network verification required");
+    if native.hda.is_some() {
+        if outcome!=RunOutcome::NoSleepRestored {
+            println!("system-pmcheck: unsupported HDA publication outcome; retaining capabilities");
+            retain_hda_controls(&native);
+        }
+        // Infallible cannot return to main's ordinary exit0/endpoint-close path.
+        system_pmcheck::hda::finalize(&mut native);
+    }
     if outcome == RunOutcome::NoSleepRestored {
         // The sleep image rejects this outcome's distinct acknowledgement.
         // Recovery is already complete; let the restored log transport drain

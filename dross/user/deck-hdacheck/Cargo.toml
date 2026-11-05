@@ -1,0 +1,36 @@
+[package]
+name = "deck-hdacheck"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Read-only retained Steam Deck LCD HDA snapshot fixture"
+
+[features]
+native = ["dep:dross-rt", "dep:dross-abi"]
+
+[[bin]]
+name = "deck-hdacheck"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "deck-hda-mmio-observe"
+path = "src/bin/deck-hda-mmio-observe.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "deck-hda-owner"
+path = "src/bin/deck-hda-owner.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt", optional = true }
+dross-abi = { path = "../../abi", optional = true }
+
+[dev-dependencies]
+pcid = { path = "../pcid" }

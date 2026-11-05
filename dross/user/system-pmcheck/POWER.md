@@ -177,3 +177,36 @@ archives the proof and verified return to SteamOS: BootCurrent0000, noBootNext,
 unchanged BootOrder. This accepts the integrated S0 preparation/abort graph;
 no kernel/PCI freeze/entry or S3 stage ran, and no same-association or retained
 TCP continuity is claimed. Physical post-cycle input remains a separate check.
+
+## Reset-HDA D0 NoWrite participant
+
+The optional private `hda` endpoint selects an additive typed D0 NoWrite path,
+without adding stages to the existing graph. It seals a freshly checked already-reset
+HDAU before any GPU quiesce and uses cached, bounded liveness Query before
+each phase. Only actual ENTER returning exact KERNEL_READY/NoSleep permits
+PCI Restore → ACPI Abort → Thaw → GPU Resume → fresh HDA reset revalidation.
+RESUMED or uncertain entry stops without granting this private restore path.
+USB/touch/window progression stops if HDA revalidation or liveness fails.
+The normal path with no HDA handle is unchanged. No D3 or actual S3 support
+is added. The trusted init-held endpoint/flags are not public identity proof;
+a reviewed image must bind the exact NoWrite kernel and D0 pcid. See
+`../deck-hdacheck/RETAINED-OWNER.md` for framing, obligations, failure semantics
+and the bounded native129 D0 NoWrite NoHold acceptance.
+
+For the HDA-only path, a fresh cached Query occurs after the5s observation
+and immediately before completion publication. Observation/query/publish
+failure retains all capabilities without a successful ACK. A successful ACK
+also retains the coordinator/control endpoint until planned reset, preventing
+normal main exit from turning into HDA owner EOF/quarantine. The absent-HDA
+path keeps its previous lifecycle. Liveness is checked at handoffs and does
+not atomically pin process life through ENTER or publication.
+
+Native129 accepted this HDA-enabled path in the NoHold control: Seal before
+GPU quiesce, ENTER NoSleep/flags1, checked PCI/firmware/GPU restoration, fresh
+HDA Restore, final post5s cached Query, exact ACK and coordinator/control
+retention. The same Vulkan client passed exact pixels at90.063184s, fresh
+window checks passed at111.706154s and wired1MiB matched exactly. Native128
+had reached only cold/Seal before its GPU GFX-stop-110 refusal. No Hold
+causality, FBHold/D3/audio/S3 or FACS result is claimed. See
+results/deck-20261104/boot129/{acceptance.json,HDA-phase-proof.json,
+native-latest-log.txt,ethernet-after.json} and ../deck-hdacheck/RETAINED-OWNER.md.

@@ -12,3 +12,4 @@ bench = false
 [dependencies]
 dross-rt = { path = "../rt" }
 dross-abi = { path = "../../abi" }
+deck-hdacheck = { path = "../deck-hdacheck" }

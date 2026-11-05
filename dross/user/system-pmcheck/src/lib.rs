@@ -2,9 +2,11 @@
 //! Failed transitions retain their capabilities and backing until reset.
 #![no_std]
 pub mod wifi;
+pub mod hda;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
+    HdaSeal, HdaQuery, HdaRestore,
     WindowPause, TouchPause, WifiPause, GpuSuspend, Usb0Suspend, Usb1Suspend,
     PciFreeze, AcpiPrepare, AcpiArm, KernelPreflight, KernelEnter,
     PciRestore, PciThaw, GpuResume, Usb0Resume, Usb1Resume,
@@ -62,6 +64,32 @@ pub fn run<B: Backend>(backend: &mut B, mode: Mode, window: bool, touch: bool, w
         Some(EnterOutcome::NoSleep)=>RunOutcome::NoSleepRestored,
         None=>RunOutcome::PreparationAborted,
     })
+}
+
+/// Additive private path for the exact NoWrite kernel image only. A backend
+/// must reject any RESUMED/unknown/missing-READY result. No PREFLIGHT authority
+/// or hardware S3 support is inferred by attaching the HDA role endpoint.
+pub trait D0NoWriteBackend: Backend {
+    fn enter_d0_no_write(&mut self)->Result<(),Self::Error>;
+}
+pub fn run_d0_no_write_with_hda<B:D0NoWriteBackend>(backend:&mut B,window:bool,touch:bool,wifi:bool)->Result<RunOutcome,(Stage,B::Error)> {
+    use Stage::*;
+    step(backend,HdaSeal)?;
+    let mut checked=|stage| {step(backend,HdaQuery)?;step(backend,stage)};
+    if window {checked(WindowPause)?;}
+    if touch {checked(TouchPause)?;}
+    if wifi {checked(WifiPause)?;}
+    for stage in [GpuSuspend,Usb1Suspend,Usb0Suspend,PciFreeze,AcpiPrepare,AcpiArm,KernelPreflight] {checked(stage)?;}
+    step(backend,HdaQuery)?;
+    backend.enter_d0_no_write().map_err(|error|(KernelEnter,error))?;
+    for stage in [PciRestore,AcpiAbort,PciThaw,GpuResume,HdaRestore,Usb0Resume,Usb1Resume] {
+        step(backend,HdaQuery)?;step(backend,stage)?;
+    }
+    if wifi {step(backend,HdaQuery)?;step(backend,WifiResume)?;}
+    if touch {step(backend,HdaQuery)?;step(backend,TouchResume)?;}
+    if window {step(backend,HdaQuery)?;step(backend,WindowResume)?;}
+    step(backend,HdaQuery)?;
+    Ok(RunOutcome::NoSleepRestored)
 }
 
 /// Only preparation-only acceptance may take this path: no CPU/IOMMU or PCI
@@ -244,4 +272,25 @@ mod tests {
         assert_eq!(recover_preparation(&mut failed, AcpiPrepare, true, true, true), Err((WifiResume,())));
         assert_eq!(failed.seen, [AcpiAbort,GpuResume,Usb0Resume,Usb1Resume,WifiResume]);
     }
+}
+
+#[cfg(test)]mod hda_order_tests{
+ extern crate std;
+ use super::*;use std::vec::Vec;
+ struct Fake{seen:Vec<Stage>,fail:Option<usize>,outcome:EnterOutcome}
+ impl Fake{fn record(&mut self,s:Stage)->Result<(),()>{let at=self.seen.len();self.seen.push(s);if self.fail==Some(at){Err(())}else{Ok(())}}}
+ impl Backend for Fake{type Error=();fn perform(&mut self,s:Stage)->Result<(),()>{self.record(s)}fn enter(&mut self)->Result<EnterOutcome,()>{self.record(Stage::KernelEnter)?;Ok(self.outcome)}}
+ impl D0NoWriteBackend for Fake{fn enter_d0_no_write(&mut self)->Result<(),()>{match self.enter()?{EnterOutcome::NoSleep=>Ok(()),EnterOutcome::Resumed=>Err(())}}}
+ fn fake(outcome:EnterOutcome)->Fake{Fake{seen:Vec::new(),fail:None,outcome}}
+ #[test]fn reset_owner_seals_before_gpu_and_rechecks_after_checked_pci_and_gpu_restore(){use Stage::*;let mut f=fake(EnterOutcome::NoSleep);
+  assert_eq!(run_d0_no_write_with_hda(&mut f,true,true,true),Ok(RunOutcome::NoSleepRestored));assert_eq!(f.seen[0],HdaSeal);
+  let at=|s|f.seen.iter().position(|v|*v==s).unwrap();
+  assert!(at(HdaSeal)<at(WindowPause));assert!(at(HdaSeal)<at(GpuSuspend));assert!(at(KernelEnter)<at(PciRestore));assert!(at(PciRestore)<at(AcpiAbort));assert!(at(AcpiAbort)<at(PciThaw));
+  assert!(at(PciThaw)<at(GpuResume));assert!(at(GpuResume)<at(HdaRestore));assert!(at(HdaRestore)<at(Usb0Resume));assert!(at(HdaRestore)<at(WindowResume));assert!(!f.seen.contains(&AcpiWake));
+  for i in 1..f.seen.len(){if f.seen[i]!=HdaQuery{assert_eq!(f.seen[i-1],HdaQuery);}}}
+ #[test]fn owner_eof_timeout_or_any_failed_phase_stops_every_later_action(){let mut good=fake(EnterOutcome::NoSleep);run_d0_no_write_with_hda(&mut good,true,true,true).unwrap();
+  for index in 0..good.seen.len(){let mut bad=fake(EnterOutcome::NoSleep);bad.fail=Some(index);assert_eq!(run_d0_no_write_with_hda(&mut bad,true,true,true),Err((good.seen[index],())));assert_eq!(bad.seen,good.seen[..=index]);}}
+ #[test]fn resumed_result_does_not_grant_private_d0_restore_or_hda_authority(){let mut f=fake(EnterOutcome::Resumed);assert_eq!(run_d0_no_write_with_hda(&mut f,false,false,false),Err((Stage::KernelEnter,())));
+  assert_eq!(f.seen.last(),Some(&Stage::KernelEnter));for s in[Stage::PciRestore,Stage::AcpiWake,Stage::AcpiAbort,Stage::PciThaw,Stage::GpuResume,Stage::HdaRestore]{assert!(!f.seen.contains(&s));}}
+ #[test]fn absent_hda_original_path_never_acquires_or_queries_hda_role(){let mut f=fake(EnterOutcome::NoSleep);run(&mut f,Mode::Sleep,true,true,true).unwrap();assert!(!f.seen.iter().any(|s|matches!(s,Stage::HdaSeal|Stage::HdaQuery|Stage::HdaRestore)));}
 }
