@@ -1,10 +1,36 @@
 # Fixed cold ACP control snapshot
 
-Source implementation only: no package or hardware acceptance. This separate
+Native140 completed the partial cold observation described below. This separate
 crate leaves every native135 source path and frozen binary unchanged. It
 composes the existing deck-acpcheck::pgfsm::Probe/Io and actual APR codec/policy;
 no provider, kernel, init, old observer or old PGFSM implementation is changed.
 Workspace membership and one lockfile package entry are the only common edits.
+
+## Native140 partial observation
+
+Root ran the reviewed ELF28e76222407f6a8883a96a99b0db2ebff992cf7a69a1a03ecad1a48125064e7b
+in the unchanged135 module slot/init, with every other blob unchanged. All four
+cold graphics checks passed. The fixture completed its guard protocol with
+two COMMAND16 attempts and four fresh, stable APR replies. At
+29.428608365–29.429897316s it returned PGFSM0, CONTROL1 and CLKMUX0. Reset was
+not read: its attempted flag is false and raw/timestamps are absent. The exact
+result was `Partial(Clockmux(0))`, `post_guards_complete=true` and
+`legacy_context_qualified=false`; the keeper retained the owner and mapping.
+
+After that observation, root verified exact1MiB wired transfers each way and a
+fresh Vulkan solid/texture/desktop check with exit0. The first marker substring
+was too narrow; root corrected it against the original stdout without a rerun.
+Stock returned normally with BootCurrent0000/no BootNext and no root reset.
+Evidence is `results/deck-20261104/boot140/diagnostic-result.json`,
+`native-control-terminal-log.txt`, `ethernet-after.json`,
+`postprobe-vkcheck.{json,stdout}` and `stock-return.txt`.
+
+This accepts the conditional observation and post-probe isolation witnesses.
+It supplies no reset sample, clock-off/frequency meaning, engine/DMA idle,
+deinit, retained ACP power owner, D3 or S3 proof. In particular the absent reset
+field is not zero. The fixed CLK3 prerequisite remains unchanged in this binary;
+Linux's reset-before-CLK3 init ordering may justify a separate future read
+review, not reinterpret this Partial or authorize new access.
 
 The native program has one fixed sequence. It uses the same owned0405 identity,
 BAR, cap, cold parent/routing guards, retained quiet endpoint, two literal
@@ -76,7 +102,7 @@ See SEMANTICS.md for the pinned legacy and SOF sources. In particular CLKMUX0
 must not be called clock-off, and CONTROL0 is not an idle/accessibility receipt.
 No DMA/DSP/wake register is sampled here.
 
-The first future image should retain135's cold context and keep GPU/USB/Ethernet
+Any future image should retain135's cold context and keep GPU/USB/Ethernet
 live, with no PM coordinator/System role. Root must approve packaging and
 serialize hardware separately. No image, reset, device or network-probe action
 was performed to implement this source.
@@ -101,4 +127,4 @@ cargo build -p deck-acp-controlcheck --features native --bin deck-acp-controlche
 
 Use the isolated reused target directories named in the review manifest. These
 CPU tests do not establish actual register responsiveness or legacy context on
-the Deck. A partial first hardware observation would still be useful evidence.
+the Deck. Native140 supplies only the explicit partial samples recorded above.
