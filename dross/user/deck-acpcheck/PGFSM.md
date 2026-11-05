@@ -1,10 +1,10 @@
 # Fixed cold PGFSM status observation
 
-`deck-acp-pgfsm` is a separate source-only experimental fixture. It has CPU/
-native-build evidence, no package or physical acceptance. The original
+`deck-acp-pgfsm` is a separate experimental fixture. Native135 completed the
+bounded cold observation below. The original
 `deck-acpcheck` main, guard/protocol bodies, tests, native130 evidence and frozen
 ELF are unchanged. The package adds this bin and one library module declaration;
-no original observer mode is replaced. Root must approve any image separately.
+no original observer mode is replaced. Later images require separate review.
 
 The approved source scope is two fixed COMMAND-word attempts followed, only
 after all guards, by one32-bit `ACP_PGFSM_STATUS` observation. No PMCSR,
@@ -13,6 +13,32 @@ is present. There is no System/suspend, power-control, result or readiness role,
 public option, retry, fallback, poll, engine-inactivity proof or storage/ACP
 driver claim. Completion means the bounded sample and post-guards succeeded;
 it supplies no PM readiness.
+
+## Native135 accepted observation
+
+Native135 ran the exact frozen provider e946486f and fixture f9d3e5f after all four
+inherited cold graphics checks. It completed the two COMMAND16 preparations
+0000→0400→0402 and its one1428 load returned raw 0, the Linux power-on FSM value
+at that sample. The actual result was stageComplete/complete=true, with two
+command attempts and one load attempt. This does not establish DMA/engine idle,
+clock ownership, reset state, power quiescence or readiness for S3.
+
+All four fresh APR replies had the same nonce, sequences1..4, cold Running/
+epoch0/saved0 and stable 22-field first/last parent snapshots. Root independently
+checked parent3.end≤read-before≤read-after≤parent4.start. The returned read was
+bracketed by guest nanoseconds29383679340..29384164938; that bracket includes
+intent logging/syscalls and is not a measured bus-load latency. The final keeper
+log followed, retaining the owner/endpoints/mapping until full reset.
+
+Root verified normal return to Stock with BootCurrent0000 and no BootNext,
+without issuing a reset. No additional post-probe Vulkan or bulk Ethernet test
+was run; do not infer one from the initial graphics gates or log access.
+Evidence is in results/deck-20261104/boot135/diagnostic-result.json and
+native-ACP-status-proof-log.txt; recovery was independently confirmed by root.
+The source/runtime checkpoint is 56e278a and the exact freeze remains
+target/acp-pgfsm-review-2. This docs-only acceptance update changes no runtime
+source or ELF. It accepts one experimental status observation, no ACP power
+owner, always-on clock, engine-inactivity, D3 or physical S3 result.
 
 ## Source context and limits
 
@@ -152,5 +178,6 @@ distinct cases twice. No CPU model establishes actual ACP clock responsiveness.
 Native provider and fixture build for x86_64-unknown-none; strict fixture host/
 native Clippy and formatting checks accompany the frozen source. The emitted
 one-load helper and ELF metadata are archived in the successor review directory.
-The initial parent-receipt freeze remains intact. There is no package/physical
-result to claim, and no inactivity, full ACP driver, D3 or physical S3 acceptance.
+The initial parent-receipt freeze remains intact. Native135's accepted result
+is limited to the observation above; no inactivity, full ACP driver, D3 or
+physical S3 acceptance follows.

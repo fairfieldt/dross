@@ -1,10 +1,24 @@
 # Fixed cold ACP parent receipt
 
-Source implementation and CPU/native-build evidence only. No image or device
-test, ACP BAR access, PGFSM observation, command preparation, bridge lease or
-power authority is included. Existing deck-acpcheck/native130 and its ELF stay
+Native135 accepted the cold parent receipts in the bounded observation below.
+This provider operation itself supplies no ACP BAR access, command preparation,
+bridge lease or power authority. Existing deck-acpcheck/native130 and its ELF stay
 unchanged. This isolated branch starts at663fcfa and does not include the
 unaccepted storage-D3 provider from132;132's storage/ENTER phase remains unknown.
+
+Native135 ran exact provider e946486f with the separate fixture f9d3e5f. All four
+initial cold graphics checks passed, then APR phases1..4 returned fresh positive
+same-nonce/sequence-correlated replies with 22 stable parent fields, Running/
+epoch0/saved0, fixed path0041→0405 and BAR80380000/40000. The fixture's two
+COMMAND16 preparations and one1428 read completed with raw 0. Root independently
+ordered parent3.end≤read-before≤read-after≤parent4.start and observed the retained
+keeper. Root verified normal Stock return with BootCurrent0000 and no BootNext without resetting it.
+There was no separate post-probe Vulkan or bulk Ethernet test. Evidence:
+results/deck-20261104/boot135/{diagnostic-result.json,native-ACP-status-proof-log.txt}.
+These receipts prove sampled cold configuration/ancestry only; raw 0 is a
+power FSM value and supplies no engine-idle, clock-owner, ACP park, D3 or S3
+authority. The runtime source/ELFs remain exact 56e278a/frozen2; this update is
+docs only.
 
 `acp_parent::Observer::route` is wired before the normal PCI request decoder on
 the **same current0405 owner's client channel**. Ordinary requests and PPM1 do
@@ -184,6 +198,7 @@ cargo test -p pcid --lib --offline --locked --target-dir /Users/fairfieldt/dev/d
 cargo build -p pcid --bin pcid --release --target x86_64-unknown-none --offline --locked --target-dir /Users/fairfieldt/dev/dross-deck-storage-d3/target/storage-d3-native
 ```
 
-The native provider builds successfully; there is no physical execution claim.
+The native provider builds successfully; physical acceptance is limited to135's
+cold receipt/one-status observation described above.
 Source, exact ELF and logs are frozen separately for review. Kernel/init,
 existing generic PCI operations, power.rs, SDK and ACP fixture are unchanged.
