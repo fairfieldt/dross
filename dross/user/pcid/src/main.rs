@@ -33,15 +33,51 @@ struct Function {
 struct Pcid {
     ecam: u64,
     first_bus: u8,
+    last_bus: u8,
     physical: Handle,
     irq: Handle,
     iommu: Handle,
     functions: Vec<Function>,
     kernel_owned: Vec<u16>,
     power: pcid::power::Session,
+    acp_parent: pcid::acp_parent::Observer,
 }
 
 impl Pcid {
+    fn acp_parent_request(&mut self, client: usize, bytes: &[u8], handles: &[Handle]) -> Option<Vec<u8>> {
+        use pcid::acp_parent::{Bar, Bridge, Context, LEAF, Leaf};
+        if !pcid::acp_parent::is_request(bytes) {
+            return None;
+        }
+        // Metadata only. This exact client must already own0405; no OPEN,
+        // borrowed bridge lease, generation claim or resource change follows.
+        let leaf = self.functions.iter().find(|f| f.info.bdf == LEAF);
+        let bridges: Vec<_> = self.functions.iter().filter(|f| f.info.class >> 8 == 0x0604)
+            .map(|f| Bridge {
+                bdf: f.info.bdf,
+                id: ((f.info.device as u32) << 16) | f.info.vendor as u32,
+                class: f.info.class,
+            }).collect();
+        let context = Context {
+            client, owner: leaf.and_then(|f| f.owner),
+            domain: leaf.and_then(|f| f.domain.map(|h| h.0)),
+            irq_count: leaf.map_or(0, |f| f.irqs.len()),
+            running: self.power.running(), power_epoch: self.power.epoch(), saved_count: self.power.count(),
+            first_bus: self.first_bus, last_bus: self.last_bus,
+            leaf: leaf.map(|f| Leaf {
+                bdf: f.info.bdf, id: ((f.info.device as u32) << 16) | f.info.vendor as u32,
+                class: f.info.class,
+                bars: f.info.bars.map(|b| Bar { phys: b.phys, size: b.size, flags: b.flags }),
+            }),
+            bridges: &bridges,
+        };
+        let mut observer = core::mem::take(&mut self.acp_parent);
+        let reply = observer.route(&mut AcpParentHost(self), &context, bytes, handles.len());
+        self.acp_parent = observer;
+        // Reject-message aliases only; original owned resources remain held.
+        for &handle in handles { let _ = sys::close(handle); }
+        reply.map(|r| r.to_vec())
+    }
     fn cfg(&self, bdf: u16, off: u16) -> u64 {
         self.ecam + ((((bdf >> 8) as u64) - self.first_bus as u64) << 20 | ((bdf & 0xff) as u64) << 12) + off as u64
     }
@@ -448,6 +484,15 @@ impl Pcid {
 
 }
 
+/// This adapter exposes configuration reads/clock only. It cannot map a BAR,
+/// touch an MSI-X table, allocate resources or invoke the power Host writer.
+struct AcpParentHost<'a>(&'a Pcid);
+impl pcid::acp_parent::Host for AcpParentHost<'_> {
+    fn now_ns(&mut self) -> u64 { sys::clock() }
+    fn read(&mut self, bdf: u16, offset: u16, width: u8) -> u32 {
+        self.0.read(bdf, offset, width)
+    }
+}
 struct PowerHost<'a>(&'a Pcid);
 impl pcid::power::Host for PowerHost<'_> {
     fn root_bus(&self)->u8 {self.0.first_bus}
@@ -502,6 +547,7 @@ fn main(boot: Handle) -> i32 {
     let mut p = Pcid {
         ecam,
         first_bus: first,
+        last_bus: last,
         physical: b.handle("resource/physical").expect("physical"),
         irq: b.handle("resource/irq").expect("irq"),
         iommu: b.handle("resource/iommu").expect("iommu"),
@@ -510,6 +556,7 @@ fn main(boot: Handle) -> i32 {
             v.strip_prefix("0x").map_or_else(||v.parse::<u16>(),|hex|u16::from_str_radix(hex,16)).expect("kernel-owned BDF")
         }).collect(),
         power:pcid::power::Session::default(),
+        acp_parent:pcid::acp_parent::Observer::default(),
     };
     let t0 = sys::clock();
     p.enumerate(last);
@@ -575,11 +622,18 @@ fn main(boot: Handle) -> i32 {
             loop {
                 match sys::channel_read(c, &mut buf, &mut hs, 0) {
                     Ok((nb, nh)) => {
-                        let reply = match Request::decode(&buf[..nb]) {
-                            Some(r) => p.handle(i, r, &hs[..nh]),
-                            None => (pci::reply(Err(Error::InvalidArgs), &[]), Vec::new()),
+                        let acp_frame = pcid::acp_parent::is_request(&buf[..nb]);
+                        let reply = if let Some(bytes) = p.acp_parent_request(i, &buf[..nb], &hs[..nh]) {
+                            (bytes, Vec::new())
+                        } else {
+                            match Request::decode(&buf[..nb]) {
+                                Some(r) => p.handle(i, r, &hs[..nh]),
+                                None => (pci::reply(Err(Error::InvalidArgs), &[]), Vec::new()),
+                            }
                         };
-                        let _ = sys::channel_write(c, &reply.0, &reply.1);
+                        if sys::channel_write(c, &reply.0, &reply.1).is_err() && acp_frame {
+                            p.acp_parent.delivery_failed(i);
+                        }
                     }
                     Err(Error::PeerClosed) => {
                         p.release(i);

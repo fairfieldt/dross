@@ -14,6 +14,13 @@ required-features = ["native"]
 test = false
 bench = false
 
+[[bin]]
+name = "deck-acp-pgfsm"
+path = "src/bin/deck-acp-pgfsm.rs"
+required-features = ["native"]
+test = false
+bench = false
+
 [dependencies]
 dross-rt = { path = "../rt", default-features = false }
 dross-abi = { path = "../../abi" }

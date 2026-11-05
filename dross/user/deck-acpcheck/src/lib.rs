@@ -2,6 +2,8 @@
 #![no_std]
 extern crate alloc;
 
+pub mod pgfsm;
+
 use alloc::vec::Vec;
 use dross_rt::pci::{INFO_LEN, Info, Request, op};
 
