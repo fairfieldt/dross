@@ -17,6 +17,7 @@ struct Fake {
     delays: Vec<u32>,
     refuse: Option<(u16, u16)>,
     route_guard: bool,
+    change_on_read: Option<(u16, u16, u8, usize, u32)>,
 }
 impl Fake {
     fn new() -> Self {
@@ -27,6 +28,7 @@ impl Fake {
             delays: Vec::new(),
             refuse: None,
             route_guard: false,
+            change_on_read: None,
         }
     }
     fn put(&mut self, bdf: u16, at: u16, width: u8, value: u32) {
@@ -99,6 +101,16 @@ impl Fake {
 }
 impl Host for Fake {
     fn read(&mut self, bdf: u16, at: u16, width: u8) -> u32 {
+        if let Some((device, offset, size, remaining, value)) = &mut self.change_on_read {
+            if (*device, *offset, *size) == (bdf, at, width) {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    let value = *value;
+                    self.change_on_read = None;
+                    self.put(bdf, at, width, value);
+                }
+            }
+        }
         if self.route_guard
             && bdf == CHILD
             && (self.get(BRIDGE, 0x18, 4) != 0x0001_0100 || self.get(BRIDGE, 4, 2) & 3 != 3)
@@ -496,4 +508,263 @@ fn known_amd_vendor_metadata_is_verified_but_never_replayed() {
     assert!(!h.writes.iter().any(
         |w| w.bdf == CHILD && ((0xc0..0xc8).contains(&w.at) || (0x100..0x110).contains(&w.at))
     ));
+}
+
+fn link_companion_fixture() -> (Fake, Vec<Function>, Session) {
+    let (mut h, mut f, s) = fixture();
+    f[1].retention = Retention { owner: None, domain: None, irqs: Vec::new() };
+    h.put(CHILD, 4, 2, 0x403); // Decoding retained, bus mastering already off.
+    h.put(CHILD, 0x62, 2, 0x180); // MSI disabled.
+    for bdf in [BRIDGE, CHILD] {
+        h.put(bdf, 0x100, 4, 0x1001e);
+        h.put(bdf, 0x108, 4, 0x40b6_1e0f);
+        h.put(bdf, 0x10c, 4, 0x79);
+    }
+    (h, f, s)
+}
+
+#[test]
+fn unbound_inactive_link_partner_retains_configuration_without_lease_or_dma() {
+    let (mut h, f, mut s) = link_companion_fixture();
+    let unowned = f[1].retention.clone();
+    s.command(&mut h, &f, request(1, 1)).unwrap();
+    assert_eq!(s.count(), 2);
+    assert!(s.saved.iter().find(|s| s.bdf == CHILD).unwrap().link_companion);
+    h.power_lost();
+    s.command(&mut h, &f, request(2, 1)).unwrap();
+    assert_eq!(s.state(), State::Restored);
+    assert_eq!(h.get(CHILD, 0x10, 4), 0x8000_0004);
+    assert_eq!(h.get(CHILD, 0x108, 4), 0x40b6_1e0f);
+    s.command(&mut h, &f, request(3, 1)).unwrap();
+    assert_eq!(s.state(), State::Running);
+    assert_eq!(f[1].retention, unowned);
+    assert!(unowned.owner.is_none() && unowned.domain.is_none() && unowned.irqs.is_empty());
+    assert_eq!(h.get(CHILD, 4, 2), 0x403);
+    assert!(h.writes.iter().filter(|w| w.bdf == CHILD && w.at == 4).all(|w| w.value & 4 == 0));
+    assert_eq!(h.get(CHILD, 0x62, 2) & 1, 0);
+}
+
+#[test]
+fn link_companion_does_not_relax_unknown_dma_or_active_configuration_refusals() {
+    for mutation in 0..9 {
+        let (mut h, f, mut s) = link_companion_fixture();
+        match mutation {
+            0 => h.put(CHILD, 4, 2, 0x407), // Still an unknown bus master.
+            1 => h.put(CHILD, 0x62, 2, 0x181), // No IRQ owner for enabled MSI.
+            2 => h.put(CHILD, 0x8a, 2, 0x20), // Transactions pending.
+            3 => h.put(CHILD, 0x92, 2, 0x800), // Link training.
+            4 => h.put(CHILD, 0x44, 2, 3), // Unknown D3 engine state.
+            5 => {
+                h.put(CHILD, 0x100, 4, 0x1101_000f);
+                h.put(CHILD, 0x106, 2, 0x8000); // ATS enabled.
+                h.put(CHILD, 0x110, 4, 0x0001_001e);
+            }
+            6 => h.put(CHILD, 0x82, 2, 0x92), // Root-complex integrated endpoint.
+            7 => h.put(CHILD, 0x80, 1, 0x7f), // Unknown capability.
+            _ => {
+                h.put(CHILD, 0x81, 1, 0xc0);
+                h.put(CHILD, 0xc0, 2, 0x11);
+                h.put(CHILD, 0xc2, 2, 0x8000); // Active MSI-X without a mapping.
+            }
+        }
+        assert!(s.command(&mut h, &f, request(1, 1)).is_err(), "mutation {mutation}");
+        assert_eq!(s.state(), State::Running);
+        assert!(h.writes.is_empty(), "mutation {mutation}");
+    }
+}
+
+#[test]
+fn companion_with_an_orphaned_domain_or_irq_is_not_adopted() {
+    for irq in [false, true] {
+        let (mut h, mut f, mut s) = link_companion_fixture();
+        if irq { f[1].retention.irqs.push(88); }
+        else { f[1].retention.domain = Some(77); }
+        assert_eq!(s.command(&mut h, &f, request(1, 1)).unwrap_err().error, Error::Retention);
+        assert!(h.writes.is_empty());
+    }
+}
+
+#[test]
+fn only_the_immediate_device_zero_function_zero_link_partner_is_selected() {
+    for bdf in [CHILD + 1, CHILD + 8, 0x200] {
+        let (mut h, mut f, mut s) = link_companion_fixture();
+        let config = h.config.remove(&CHILD).unwrap();
+        h.config.insert(bdf, config);
+        f[1].bdf = bdf;
+        // A nested bus in an enclosing interval is not the physical partner.
+        h.put(BRIDGE, 0x18, 4, 0x0002_0100);
+        assert_eq!(s.command(&mut h, &f, request(1, 1)).unwrap_err().error, Error::Unsupported);
+        assert!(h.writes.is_empty());
+    }
+}
+
+#[test]
+fn companion_snapshot_must_remain_stable_before_any_write() {
+    let (mut h, f, mut s) = link_companion_fixture();
+    h.change_on_read = Some((CHILD, 0x10, 4, 2, 0x9000_0004));
+    assert_eq!(s.command(&mut h, &f, request(1, 1)).unwrap_err().error, Error::Readback);
+    assert_eq!(s.state(), State::Running);
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn ambiguous_secondary_bus_routing_cannot_adopt_a_companion() {
+    let (mut h, mut f, mut s) = link_companion_fixture();
+    let duplicate = BRIDGE + 8;
+    h.config.insert(duplicate, *h.config.get(&BRIDGE).unwrap());
+    f.push(Function { bdf: duplicate, kernel_owned: false,
+        retention: Retention { owner: None, domain: None, irqs: Vec::new() } });
+    assert_eq!(s.command(&mut h, &f, request(1, 1)).unwrap_err().error, Error::Topology);
+    assert_eq!(s.state(), State::Running);
+    assert!(h.writes.is_empty());
+}
+
+#[test]
+fn asserted_intx_or_multifunction_endpoint_cannot_become_a_link_companion() {
+    for multifunction in [false, true] {
+        let (mut h, f, mut s) = link_companion_fixture();
+        if multifunction { h.put(CHILD, 0xe, 1, 0x80); }
+        else { h.put(CHILD, 6, 2, 0xa518); }
+        assert_eq!(s.command(&mut h, &f, request(1, 1)).unwrap_err().error, Error::Retention);
+        assert_eq!(s.state(), State::Running);
+        assert!(h.writes.is_empty());
+    }
+}
+
+#[test]
+fn second_snapshot_rechecks_raw_header_and_legacy_interrupt_state() {
+    for multifunction in [false, true] {
+        let (mut h, f, mut s) = link_companion_fixture();
+        h.change_on_read = Some(if multifunction {
+            // Each capture reads the identity header then the raw metadata.
+            (CHILD, 0xe, 1, 3, 0x80)
+        } else {
+            // Each capture reads capability status then pending INTx status.
+            (CHILD, 6, 2, 4, 0xa518)
+        });
+        assert_eq!(s.command(&mut h, &f, request(1, 1)).unwrap_err().error, Error::Retention);
+        assert_eq!(s.state(), State::Running);
+        assert!(h.writes.is_empty());
+    }
+}
+
+#[test]
+fn changed_companion_raw_header_after_firmware_methods_refuses_thaw() {
+    let (mut h, f, mut s) = link_companion_fixture();
+    s.command(&mut h, &f, request(1, 1)).unwrap();
+    s.command(&mut h, &f, request(2, 1)).unwrap();
+    h.writes.clear();
+    h.put(CHILD, 0xe, 1, 0x80);
+    assert_eq!(s.command(&mut h, &f, request(3, 1)).unwrap_err().error, Error::Identity);
+    assert_eq!(s.state(), State::Quarantined);
+    assert!(h.writes.iter().filter(|w| w.at == 4).all(|w| w.value & 4 == 0));
+}
+
+#[test]
+fn companion_identity_and_unowned_resource_state_are_required_on_restore() {
+    for change_owner in [false, true] {
+        let (mut h, mut f, mut s) = link_companion_fixture();
+        s.command(&mut h, &f, request(1, 1)).unwrap();
+        h.writes.clear();
+        if change_owner { f[1].retention.owner = Some(9); }
+        else { h.put(CHILD, 0, 4, 0x2222_3333); }
+        assert!(s.command(&mut h, &f, request(2, 1)).is_err());
+        assert_eq!(s.state(), State::Quarantined);
+        assert!(!h.writes.iter().any(|w| w.bdf == CHILD && w.at == 0x10));
+    }
+}
+
+#[test]
+fn an_unbound_bme_off_leaf_is_not_selected_without_an_active_link_dependency() {
+    let (mut h, f, mut s) = link_companion_fixture();
+    h.put(BRIDGE, 0x108, 4, 0);
+    s.command(&mut h, &f, request(1, 1)).unwrap();
+    assert_eq!(s.count(), 1);
+    assert!(!h.writes.iter().any(|w| w.bdf == CHILD));
+}
+
+const SD_ORACLE: u16 = 0x200;
+fn default_vc0_fixture() -> (Fake, Vec<Function>, Session) {
+    let mut h = Fake::new();
+    h.device(BRIDGE, true);
+    h.put(BRIDGE, 0x18, 4, 0x0002_0200);
+    h.put(BRIDGE, 0x100, 4, 0x1001e);
+    h.put(BRIDGE, 0x108, 4, 15);
+    h.config.insert(SD_ORACLE, *include_bytes!("fixtures/deck-sd-steamos70.bin"));
+    // Only native deck-park's independently checked BME/MSI closure is modeled.
+    h.put(SD_ORACLE, 4, 2, 0x402);
+    h.put(SD_ORACLE, 0x4a, 2, 0x180);
+    h.put(SD_ORACLE, 0x58, 4, 1);
+    let mut f = functions();
+    f[1].bdf = SD_ORACLE;
+    f[1].retention.domain = None;
+    f[1].retention.irqs.clear();
+    (h, f, Session::default())
+}
+
+#[test]
+fn captured_o2micro_default_vc0_is_retained_without_virtual_channel_writes() {
+    let (mut h, f, mut s) = default_vc0_fixture();
+    assert_eq!(capabilities(&mut h, SD_ORACLE).unwrap(), [(0x6c, 1), (0x48, 5), (0x80, 0x10)]);
+    let original = f[1].retention.clone();
+    s.command(&mut h, &f, request(1, 1)).unwrap();
+    assert_eq!(s.saved.iter().find(|s| s.bdf == SD_ORACLE).unwrap().default_vc0, Some(0x100));
+    h.put(SD_ORACLE, 0x10, 4, 0);
+    s.command(&mut h, &f, request(2, 1)).unwrap();
+    assert_eq!(h.get(SD_ORACLE, 0x10, 4), 0x8050_1000);
+    s.command(&mut h, &f, request(3, 1)).unwrap();
+    assert_eq!(f[1].retention, original);
+    assert_eq!(h.get(SD_ORACLE, 4, 2), 0x402);
+    assert!(!h.writes.iter().any(|w| w.bdf == SD_ORACLE && (0x100..0x11c).contains(&w.at)));
+}
+
+#[test]
+fn extra_virtual_channels_arbitration_negotiation_or_unknown_profile_refuse() {
+    for (at, width, value) in [
+        (0x104, 4, 1), // Additional VC.
+        (0x104, 4, 0x10), // Low-priority VC.
+        (0x108, 4, 0x100_0000), // Arbitration table.
+        (0x10c, 2, 1), // Table-load command.
+        (0x10c, 2, 2), // Non-default arbitration selection.
+        (0x10e, 2, 1), // Port table operation pending.
+        (0x110, 4, 0x100_0000), // Resource arbitration table.
+        (0x114, 4, 0x8000_0001), // Not all TCs mapped to default VC0.
+        (0x114, 4, 0x8100_00ff), // Different VC ID.
+        (0x114, 4, 0xff), // VC0 not enabled.
+        (0x118, 2, 2), // Negotiation pending.
+        (0x100, 4, 0x2002_0002), // Different capability version.
+        (0, 4, 0x8620_1217), // Different controller.
+        (8, 4, 0x0805_0102), // Different revision.
+    ] {
+        let (mut h, f, mut s) = default_vc0_fixture();
+        h.put(SD_ORACLE, at, width, value);
+        assert!(s.command(&mut h, &f, request(1, 1)).is_err(), "offset {at:x}");
+        assert_eq!(s.state(), State::Running);
+        assert!(h.writes.is_empty(), "offset {at:x}");
+    }
+}
+
+#[test]
+fn changed_vc0_state_on_restore_quarantines_without_replaying_it() {
+    let (mut h, f, mut s) = default_vc0_fixture();
+    s.command(&mut h, &f, request(1, 1)).unwrap();
+    h.writes.clear();
+    h.put(SD_ORACLE, 0x118, 2, 2);
+    assert!(s.command(&mut h, &f, request(2, 1)).is_err());
+    assert_eq!(s.state(), State::Quarantined);
+    assert!(!h.writes.iter().any(|w| w.bdf == SD_ORACLE && (0x100..0x11c).contains(&w.at)));
+    assert!(h.writes.iter().filter(|w| w.at == 4).all(|w| w.value & 4 == 0));
+}
+
+#[test]
+fn firmware_wake_cannot_change_default_vc0_between_restore_and_thaw() {
+    let (mut h, f, mut s) = default_vc0_fixture();
+    s.command(&mut h, &f, request(1, 1)).unwrap();
+    s.command(&mut h, &f, request(2, 1)).unwrap();
+    h.writes.clear();
+    h.put(SD_ORACLE, 0x114, 4, 0x8000_0001);
+    assert!(s.command(&mut h, &f, request(3, 1)).is_err());
+    assert_eq!(s.state(), State::Quarantined);
+    assert!(!h.writes.iter().any(|w| w.bdf == SD_ORACLE && (0x100..0x11c).contains(&w.at)));
+    assert!(h.writes.iter().filter(|w| w.at == 4).all(|w| w.value & 4 == 0));
 }

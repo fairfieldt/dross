@@ -29,6 +29,28 @@ functions from BAR sizing, public OPEN and every power write; the kernel
 separately saves/restores its AMD-Vi PCI function. There is no class-based
 kernel ownership inference.
 
+An enabled L1-substate link also needs its inactive endpoint retained even
+when no driver has opened it. Freeze includes only an otherwise-unselected
+type0 PCIe Endpoint/Legacy Endpoint at device0/function0 on the exact secondary
+bus of an already-selected downstream port with enabled L1SS and no saved
+partner. It requires BME off, D0, disabled MSI/MSI-X, no Transactions Pending
+or link training, no asserted legacy INTx, a single-function raw header, and
+no owner, DMA domain or IRQ handles. The existing strict
+capability checks still apply, including disabled ATS/PRI/PASID/SR-IOV and no
+unknown control layout. A second complete snapshot must match before the
+first hardware write. An ambiguous route or changing configuration refuses.
+This retains standard configuration for paired L1SS restoration; it allocates
+no lease/domain/IRQ and never enables that endpoint's BME, including at Thaw.
+Unknown unowned bus masters remain a refusal before companion selection.
+
+The exact O2Micro1217:8621/rev01 SD controller's VC capability at100 is
+accepted only with its observed single default VC0: version1, no additional
+VCs or arbitration tables, fixed arbitration, VC0 enabled/ID0/all traffic
+classes mapped, and no table operation or negotiation pending. These fields
+are checked retention invariants, including again before Thaw after firmware
+wake methods. No virtual-channel control, enable, table-load or status write
+is issued. Different identities, layouts or changed state still refuse.
+
 The exact AMD1022:790e/rev51/class060100 LPC function receives no standard
 BAR sizing writes: its config0x10 is a write-only internal IOAPIC base which
 reads zero. Skipping that invalid probe grants no ownership; without trusted
@@ -90,9 +112,10 @@ fixture explicitly owns the exact Q35 platform models and stops AHCI command
 and FIS engines before clearing their bus-master bit; this is test setup,
 not a production ownership exception. Intel 4-CPU and AMD 8-CPU QEMU runs passed
 the retained DMA/MSI sequence. This does not enter platform S3 or prove native
-Deck PCI recovery. Native unowned-leaf preflight acceptance remains pending.
+Deck PCI recovery. Boot110 later accepted the combined native D0 graph
+described below.
 
-The 17 host tests cover bridge/BAR-before-BME ordering, retained domain/IRQ
+The 32 host tests cover bridge/BAR-before-BME ordering, retained domain/IRQ
 identity, MSI/MSI-X restoration and mask readback, W1C preservation, malformed
 capabilities, identity changes, and the exact LPC write-only BAR exception.
 Archived host/build and Intel/AMD QEMU evidence is in
@@ -101,3 +124,35 @@ unchanged init hash and frozen PCID artifact are in `pci-private-pm-3/`.
 Native boots78 and81 exercised the corrected enumeration and init wiring,
 without performing a PCI power transition. Their boot success does not prove
 native Freeze/Restore/Thaw or platform S3.
+
+Boot93's first refusal was `Running Preflight fault: 000c offset0x378:
+Unsupported`, before any PCI power writes. BDF000c is 00:01.4,
+AMD1022:1647/class060400, whose L1SS Control1 is cap370+8. Its Wi-Fi partner
+03:00.0 (Realtek10ec:c822) was unbound and therefore absent from the snapshot.
+The six error-inventory rows were the already-selected type1 bridges
+000a/000b/000c (1022:1647) and0041/0042/0043 (1022:1648), all class060400;
+they were not AMD class060000 host bridges. The coordinator retained its
+capabilities and never reached ACPI preparation or kernel preflight.
+Raw camera evidence is in `results/deck-20261104/boot93/camera/` frames0319,
+0330 and0341. The companion correction's host/source/build evidence is in
+`results/deck-20261104/pci-link-companion-1/`; native acceptance is pending.
+
+Boot95 used that first companion artifact and stopped before PCI writes at
+SD controller0200, Unsupported offset100. The blurry camera offset was
+resolved with independent no-write replays of the exact cached SD config:
+its standard chain is PM6c/MSI48/PCIe80, c0 is zero, and extended100 is VCid2.
+That capability had no supported handler. The combined strict companion and
+default-VC0 candidate has captured-config regression coverage; its source,
+build and test evidence is in `results/deck-20261104/pci-link-companion-2/`.
+Neither run reached ACPI preparation or kernel preflight, and no S3 was entered.
+
+Boot110 accepted the combined ABI59 PCID artifact `055f0235…` in a real
+Freeze/Restore/Thaw graph. The kernel took actual ENTER, parked CPUs/stopped
+AMDVI and completed checked restoration, while a private callback omitted the
+final sleep-port writes. READY1 without RESUMED then authorized the existing
+PCI Restore/ACPI Abort/Thaw sequence. The exact full-graph acknowledgement,
+same retained Vulkan pixels, fresh display/window checks and an exact 1 MiB
+Ethernet round trip all passed. This establishes the strict companion/VC0
+configuration and retained D0 lifecycle on this Deck; it does not establish
+firmware-reset configuration, endpoint D3 transitions or platform S3. See
+`results/deck-20261104/boot110/acceptance.json` and `native-full-proof-log.txt`.

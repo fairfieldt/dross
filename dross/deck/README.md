@@ -55,8 +55,8 @@ Boot83 also stopped both firmware storage controllers with interrupts and
 BME off, retaining their leases without issuing media I/O. This supports
 suspend preparation; it does not provide NVMe or SD storage drivers. Boot91
 accepted checked kernel ownership of LPC/eSPI with fresh slave configuration
-and bus mastering disabled on the slave. Native kernel sleep preflight and
-physical S3 still require separate evidence. Boot92 accepted a complete
+and bus mastering disabled on the slave. That boot did not exercise kernel sleep preflight. Native110 later accepted
+its no-final-write lifecycle; physical S3 remains unaccepted. Boot92 accepted a complete
 driver preparation/abort cycle, including checked dock-keyboard reset and
 touch resume; physical input after that cycle remains unverified.
 Boot98 attempted the guarded entry path but returned no visible entry, wake or
@@ -103,6 +103,13 @@ echo in each direction. Both replay acknowledgements and healthy control EOF
 passed. The same DMA/OETH owner survived the cycle. This is not platform S3,
 WoWLAN, retained association or a TCP stream across pause. Source, host/native
 proofs and cold/post-rejoin hashes are in `results/deck-20261104/boot109/`.
+
+Boot110 accepted the kernel boundary with its final sleep-register writes
+omitted: CPU/AMDVI shutdown and checked restoration, READY1 without RESUMED,
+PCI Restore/Thaw and GPU, USB and touch resume. Exact retained Vulkan pixels, a
+fresh window/display check and a 1 MiB Ethernet round trip passed. This gives
+native preflight and retained D0 PCI recovery evidence; actual S3, the FACS
+wake vector and physical input after the graph remain separate checks.
 
 ## Hardware and recovery
 

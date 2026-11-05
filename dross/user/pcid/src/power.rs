@@ -97,7 +97,7 @@ pub trait Host {
     fn table_write(&mut self, bdf: u16, entry: u16, word: u8, value: u32) -> bool;
     fn delay_ms(&mut self, ms: u32);
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Register {
     offset: u16,
     width: u8,
@@ -186,7 +186,7 @@ fn extended(host: &mut impl Host, bdf: u16) -> Result<Vec<(u16, u16)>> {
         at = next;
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Msi {
     at: u16,
     control: u16,
@@ -205,7 +205,7 @@ impl Msi {
         self.at + if self.control & 0x80 != 0 { 16 } else { 12 }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Msix {
     at: u16,
     control: u16,
@@ -213,11 +213,12 @@ struct Msix {
     pba: u32,
     entries: Vec<[u32; 4]>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Saved {
     bdf: u16,
     retention: Retention,
     identity: [u32; 3],
+    raw_header: u8,
     command: u16,
     caps: Vec<(u16, u8)>,
     ext: Vec<(u16, u16)>,
@@ -229,6 +230,8 @@ struct Saved {
     msi: Option<Msi>,
     msix: Option<Msix>,
     l1ss: Option<(Register, Register)>,
+    link_companion: bool,
+    default_vc0: Option<u16>,
 }
 fn identity(host: &mut impl Host, bdf: u16) -> [u32; 3] {
     [
@@ -266,6 +269,7 @@ fn capture(host: &mut impl Host, f: &Function) -> Result<Saved> {
         bdf,
         retention: f.retention.clone(),
         identity,
+        raw_header: host.read(bdf, 0xe, 1) as u8,
         command: host.read(bdf, 4, 2) as u16,
         caps: capabilities(host, bdf)?,
         ext: Vec::new(),
@@ -277,6 +281,8 @@ fn capture(host: &mut impl Host, f: &Function) -> Result<Saved> {
         msi: None,
         msix: None,
         l1ss: None,
+        link_companion: false,
+        default_vc0: None,
     };
     for off in (0x10..if bridge { 0x18 } else { 0x28 }).step_by(4) {
         s.bars.push(reg(host, bdf, off, 4, u32::MAX));
@@ -506,6 +512,7 @@ fn capture(host: &mut impl Host, f: &Function) -> Result<Saved> {
     let aer_root = matches!(pcie_kind, Some(4) | Some(10));
     for &(at, id) in &s.ext {
         let length = match id {
+            2 => 0x1c,
             1 => {
                 if aer_root {
                     0x38
@@ -531,6 +538,14 @@ fn capture(host: &mut impl Host, f: &Function) -> Result<Saved> {
             return Err(fault(Error::Capability, bdf, at));
         }
         match id {
+            2 => {
+                check_default_vc0(host, &s, at)?;
+                for &(offset, width, _) in &DEFAULT_VC0 {
+                    s.invariants.push(reg(host, bdf, at + offset, width,
+                        if width == 2 { 65535 } else { u32::MAX }));
+                }
+                s.default_vc0 = Some(at);
+            }
             1 => {
                 // AER control/masks only; never error status or header log.
                 for offset in [8, 12, 20] {
@@ -625,6 +640,90 @@ fn capture(host: &mut impl Host, f: &Function) -> Result<Saved> {
         }
     }
     Ok(s)
+}
+
+// Only the observed O2Micro single-default-VC0 layout is retained. Linux vc.c
+// documents VC0 as hardwired enabled; there are no extended VCs or arbitration
+// tables here. Require its complete default state to survive; never write a
+// VC enable, table-load/selection command, or status register.
+const DEFAULT_VC0: [(u16, u8, u32); 8] = [
+    (0, 4, 0x2001_0002), // VC v1, next AER at200.
+    (4, 4, 0),          // EVCC/LPEVCC0; no port arbitration table.
+    (8, 4, 0),
+    (12, 2, 0),         // Fixed arbitration, no table-load command.
+    (14, 2, 0),         // No table operation pending.
+    (16, 4, 0),         // VC0 resource has no arbitration table.
+    (20, 4, 0x8000_00ff), // VC0 enabled, ID0, all traffic classes mapped.
+    (24, 2, 0),         // No negotiation or table operation pending.
+];
+fn check_default_vc0(host: &mut impl Host, s: &Saved, at: u16) -> Result<()> {
+    if s.identity[0] != 0x8621_1217 || s.identity[1] != 0x0805_0101
+        || at != 0x100 || host.read(s.bdf, 0xe, 1) != 0
+    {
+        return Err(fault(Error::Unsupported, s.bdf, at));
+    }
+    for &(offset, width, expected) in &DEFAULT_VC0 {
+        if host.read(s.bdf, at + offset, width) != expected {
+            return Err(fault(Error::Unsupported, s.bdf, at + offset));
+        }
+    }
+    Ok(())
+}
+
+/// Linux pci_pm_suspend_noirq saves even unbound devices; aspm.c restores
+/// L1SS as a pair from the endpoint. Retaining this exact configuration does
+/// not grant a driver lease, IRQ or DMA domain. See POWER.md and
+/// results/deck-20261104/pci-link-companion-1/ for sources and validation.
+fn capture_link_companion(host: &mut impl Host, f: &Function) -> Result<Saved> {
+    if f.kernel_owned || f.retention.owner.is_some()
+        || f.retention.domain.is_some() || !f.retention.irqs.is_empty()
+    {
+        return Err(fault(Error::Retention, f.bdf, 0));
+    }
+    let mut s = capture(host, f)?;
+    if s.raw_header != 0 || s.identity[1] >> 24 == 6 || s.command & 4 != 0 {
+        return Err(fault(Error::Retention, f.bdf, 4));
+    }
+    let at = s.caps.iter().find(|&&(_, id)| id == 0x10)
+        .map(|&(at, _)| at).ok_or(fault(Error::Capability, f.bdf, 0x34))?;
+    let kind = (host.read(f.bdf, at + 2, 2) >> 4) & 15;
+    if ![0, 1].contains(&kind) || s.l1ss.is_none() {
+        return Err(fault(Error::Unsupported, f.bdf, at));
+    }
+    if s.msi.as_ref().is_some_and(|m| m.control & 1 != 0)
+        || s.msix.as_ref().is_some_and(|m| m.control & 0x8000 != 0)
+        || host.read(f.bdf, 6, 2) & 8 != 0
+        || host.read(f.bdf, at + 10, 2) & 0x20 != 0
+        || host.read(f.bdf, at + 18, 2) & 0x800 != 0
+    {
+        return Err(fault(Error::Retention, f.bdf, at));
+    }
+    s.link_companion = true;
+    Ok(s)
+}
+
+fn missing_link_partner(saved: &[Saved], bdf: u16) -> Result<bool> {
+    // A downstream PCIe port's immediate partner is device0/function0 on
+    // its secondary bus. Do not adopt unrelated leaves in its bus interval.
+    if bdf & 255 != 0 { return Ok(false); }
+    let Some(p) = parent(saved, bdf) else { return Ok(false); };
+    let Some((at, _)) = p.caps.iter().find(|&&(_, id)| id == 0x10) else { return Ok(false); };
+    let Some(flags) = p.invariants.iter().find(|r| r.offset == at + 2) else { return Ok(false); };
+    if ![4, 6].contains(&((flags.value >> 4) & 15)) { return Ok(false); }
+    let Some((control, _)) = &p.l1ss else { return Ok(false); };
+    let Some(buses) = p.bars.iter().find(|r| r.offset == 0x18) else { return Ok(false); };
+    if control.value & 15 == 0 || (buses.value >> 8) & 255 != u32::from(bdf >> 8) {
+        return Ok(false);
+    }
+    if saved.iter().filter(|s| s.identity[2] == 1).filter(|s| {
+        s.bars.iter().any(|r| r.offset == 0x18
+            && (r.value >> 8) & 255 == u32::from(bdf >> 8)
+            && (r.value >> 16) & 255 >= u32::from(bdf >> 8))
+    }).count() != 1 {
+        return Err(fault(Error::Topology, bdf, 0x18));
+    }
+    Ok(!saved.iter().any(|child| child.l1ss.is_some()
+        && parent(saved, child.bdf).is_some_and(|up| up.bdf == p.bdf)))
 }
 
 #[derive(Debug)]
@@ -807,6 +906,18 @@ impl Session {
                 functions.iter().find(|f| f.bdf == bdf).unwrap(),
             )?);
         }
+        // Unknown bus masters were rejected above. Add only inactive standard
+        // link partners needed by the selected port's paired L1SS restore.
+        let mut companions = Vec::new();
+        for f in functions {
+            if !f.kernel_owned && !saved.iter().any(|s| s.bdf == f.bdf)
+                && missing_link_partner(&saved, f.bdf)?
+            {
+                companions.push(capture_link_companion(host, f)?);
+            }
+        }
+        saved.extend(companions);
+        saved.sort_unstable_by_key(|s| s.bdf);
         for s in &saved {
             if s.identity[2] == 1 && s.identity[1] >> 16 != 0x0604 {
                 return Err(fault(Error::Unsupported, s.bdf, 0xe));
@@ -824,6 +935,14 @@ impl Session {
                         s.l1ss.as_ref().unwrap().0.offset,
                     ));
                 }
+            }
+        }
+        // No public lease mutation can run concurrently in pcid. Refuse any
+        // firmware/config change observed while building the snapshot too.
+        for s in saved.iter().filter(|s| s.link_companion) {
+            let f = functions.iter().find(|f| f.bdf == s.bdf).unwrap();
+            if capture_link_companion(host, f)? != *s {
+                return Err(fault(Error::Readback, s.bdf, 4));
             }
         }
         self.saved = saved;
@@ -878,7 +997,9 @@ impl Session {
         self.stage = Stage::Identity;
         self.retained(functions)?;
         for s in &self.saved {
-            if identity(host, s.bdf) != s.identity {
+            if identity(host, s.bdf) != s.identity
+                || (s.link_companion && host.read(s.bdf, 0xe, 1) != u32::from(s.raw_header))
+            {
                 return Err(fault(Error::Identity, s.bdf, 0));
             }
             if capabilities(host, s.bdf)? != s.caps
@@ -1041,11 +1162,16 @@ impl Session {
         self.stage = Stage::Thaw;
         self.retained(functions)?;
         for s in &self.saved {
-            if identity(host, s.bdf) != s.identity {
+            if identity(host, s.bdf) != s.identity
+                || (s.link_companion && host.read(s.bdf, 0xe, 1) != u32::from(s.raw_header))
+            {
                 return Err(fault(Error::Identity, s.bdf, 0));
             }
             if host.read(s.bdf, 4, 2) & 4 != 0 {
                 return Err(fault(Error::Readback, s.bdf, 4));
+            }
+            if let Some(at) = s.default_vc0 {
+                check_default_vc0(host, s, at)?;
             }
         }
         for s in &self.saved {

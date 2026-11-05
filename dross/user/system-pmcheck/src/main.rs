@@ -221,6 +221,15 @@ fn main(handle: Handle) -> i32 {
         loop { let _ = sys::notify_wait(notify, dross_rt::FOREVER); }
     }
     println!("system-pmcheck: {outcome:?}; external desktop/input/network verification required");
+    if outcome == RunOutcome::NoSleepRestored {
+        // The sleep image rejects this outcome's distinct acknowledgement.
+        // Recovery is already complete; let the restored log transport drain
+        // before init observes the mismatch and performs its bounded reset.
+        println!("system-pmcheck: observing checked no-sleep recovery for 5000 ms");
+        let notify = sys::notify_create().expect("no-sleep observation timer");
+        assert_eq!(sys::notify_wait(notify, sys::after_ms(5000)), Err(Error::TimedOut));
+        let _ = sys::close(notify);
+    }
     let acknowledgement: &[u8] = if outcome == RunOutcome::NoSleepRestored {
         b"system-pmcheck no-sleep-restored\n"
     } else {

@@ -32,6 +32,14 @@ Each log and retained report is bounded64KiB. The child inherits the wrapper's
 exclusive lease, preventing another server from overlapping an orphaned proof.
 No worker restart, privacy setting change, boot, SSH or camera operation occurs.
 
+For a new checkout, prepare the pinned client from the tracked source before
+starting the server. Startup verifies its exact hash and refuses a changed copy.
+
+```sh
+mkdir -p target/deck-wifi-host-client-diag-1
+cp driver/wifi/scripts/pm-echo-client.py target/deck-wifi-host-client-diag-1/
+```
+
 CPU checks (fake children/local pipes; no TCP listener or Deck connection):
 
 ```sh
