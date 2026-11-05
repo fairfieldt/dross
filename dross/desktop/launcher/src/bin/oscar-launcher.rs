@@ -74,6 +74,7 @@ const ENTRIES: &[Entry] = &[
         name: m::scrawl,
         size: (800, 600),
         environment: Environment::Native,
+        services: FILES,
     },
     Entry {
         command: "oscar chat",
