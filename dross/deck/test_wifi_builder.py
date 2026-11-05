@@ -42,6 +42,24 @@ class WifiBuilderTests(unittest.TestCase):
         self.assertIn('%wifi-country=US %wifi-channel=48', wifi[1])
         self.assertNotIn('/private/profile', '\n'.join(wifi))
 
+    def test_bounded_session_uses_the_real_images_and_one_seat(self):
+        line = desktop.session_check_line('GEOMETRY', 'ENVIRONMENT')
+        self.assertTrue(line.startswith('native-check oscar-sessioncheck 0 '))
+        self.assertEqual(line.count('@seat=input'), 1)
+        self.assertNotIn('@+seat', line)
+        for source, target in [('oscar-session', 'session'), ('oscar-terminal', 'terminal-image'),
+                               ('oscar-windowd-gpu', 'windowd-gpu'), ('unix-terminal-bridge', 'terminal-bridge')]:
+            self.assertIn(f'@module/{source}={target}', line)
+        self.assertNotIn('power', line)
+        self.assertTrue(line.endswith('GEOMETRY ENVIRONMENT'))
+
+    def test_wifi_remote_observation_is_finite_without_a_new_option(self):
+        self.assertEqual(desktop.check_observation_ms(types.SimpleNamespace(wifi_credentials=None)), 5000)
+        self.assertEqual(desktop.check_observation_ms(types.SimpleNamespace(wifi_credentials=Path('/private/profile'))), 120000)
+        # Four45s graphics gates +45s PTY check +1.5s GPU startup +120s
+        # observation fit the finite390s feeder, with43.5s margin.
+        self.assertLess(4 * 45 + 45 + 1.5 + 120, 390)
+
 
 if __name__ == '__main__':
     unittest.main()

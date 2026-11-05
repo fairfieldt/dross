@@ -52,6 +52,19 @@ def network_driver_lines(args):
     return lines
 
 
+def session_check_line(geometry, values):
+    return ('native-check oscar-sessioncheck 0 @display=display @+scanout=scanout @seat=input '
+            '@module/oscar-session=session @module/oscar-terminal=terminal-image '
+            '@module/oscar-windowd-gpu=windowd-gpu @module/unix-terminal-bridge=terminal-bridge '
+            f'{geometry} {values}')
+
+
+def check_observation_ms(args):
+    # A cold8MiB Wi-Fi phase took46.8s in results/deck-20261104/boot113/host-proof/report.json.
+    # Keep a finite window for the current ONET/SSH proof after desktop/PTY checks.
+    return 120000 if getattr(args, 'wifi_credentials', None) is not None else 5000
+
+
 def main():
     global OUT
     parser = argparse.ArgumentParser(description=__doc__)
@@ -132,6 +145,7 @@ def stage(args, mesa, target):
         files[name] = (gpu / name).read_bytes()
     if args.check:
         files['oscar-windowpowercheck'] = (gpu / 'oscar-windowpowercheck').read_bytes()
+        files['oscar-sessioncheck'] = (desktop / 'target/x86_64-unknown-none/release/oscar-sessioncheck').read_bytes()
     files['busybox'] = (busybox / 'busybox').read_bytes()
     wifi = getattr(args, 'wifi_credentials', None) is not None
     if wifi:
@@ -196,6 +210,7 @@ def stage(args, mesa, target):
         'wait netready 15000',
         'native deck-input @touch-i2c=i2c @touch-gpio=gpio @seat=seat',
         f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222',
+        *(['native deck-watchdog @watchdog=resource/physical %seconds=390'] if args.check else []),
         'start gpud @scanout=display serve --discovery /discovery.bin --socket /tmp/gpud.sock 0000:04:00.0',
         'sleep 1500',
         f'check busybox 0 env {environment} /usr/bin/oscar-vkcheck --bus 4',
@@ -205,7 +220,7 @@ def stage(args, mesa, target):
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
             conf.append(f'check {fixture} 0 @display=display @+scanout=scanout '
                         f'@module/oscar-windowd-gpu=windowd-gpu {geometry} {values}')
-        conf += ['sleep 5000', 'reboot']
+        conf += [session_check_line(geometry, values), f'sleep {check_observation_ms(args)}', 'reboot']
     else:
         conf += ['native deck-watchdog @watchdog=resource/physical',
                  'start unix-terminal-bridge @terminal=terminal %columns=100 %rows=27',
