@@ -96,7 +96,13 @@ worker connector. Current Wi-Fi code then passed an exact 8 MiB echo in each
 direction with clean EOF and a separate closed-connection barrier. Pause
 failed before DMA stop because the TX descriptor allowlist rejected the
 intended deauthentication frame. No Resume or post-resume data phase ran.
-The narrow subtype fix is under test; radio/crypto policy is unchanged.
+Boot109 accepted the narrow subtype fix and the complete private Wi-Fi power
+cycle: RSN erased, TX/RX idle, MAC/interrupts/BME off with backing retained,
+fresh firmware/radio calibration and WPA2 rejoin, then an exact second 8 MiB
+echo in each direction. Both replay acknowledgements and healthy control EOF
+passed. The same DMA/OETH owner survived the cycle. This is not platform S3,
+WoWLAN, retained association or a TCP stream across pause. Source, host/native
+proofs and cold/post-rejoin hashes are in `results/deck-20261104/boot109/`.
 
 ## Hardware and recovery
 

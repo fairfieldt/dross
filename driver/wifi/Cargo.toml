@@ -29,6 +29,20 @@ required-features = ["native"]
 test = false
 bench = false
 
+[[bin]]
+name = "wifi-pmcheck"
+path = "src/bin/pmcheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "wifi-pm-datacheck"
+path = "src/bin/pm-datacheck.rs"
+required-features = ["native"]
+test = false
+bench = false
+
 [profile.dev]
 panic = "abort"
 

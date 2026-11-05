@@ -21,6 +21,8 @@ mod connection;
 mod network;
 #[path = "native/transport.rs"]
 mod transport;
+#[path = "native/retained.rs"]
+mod retained;
 struct FirmwareDma {
     _space: DmaSpace,
     ring: DmaBuffer,
@@ -203,6 +205,7 @@ fn diagnostics(io: &Native, phase: &str) {
 const RX_COUNT: usize = 64;
 const RX_BUFFER_SIZE: usize = 11478;
 fn setup_receive(io: &mut Native) -> core::result::Result<(), alloc::string::String> {
+    if io.receive.is_some() {return reset_receive(io);}
     let space = &mut io.dma.as_mut().ok_or_else(|| alloc::format!("missing DMA domain"))?._space;
     let ring = space.alloc(4096).map_err(|e| alloc::format!("RX descriptor ring: {e:?}"))?;
     let mut buffers = alloc::vec::Vec::new();
@@ -216,6 +219,25 @@ fn setup_receive(io: &mut Native) -> core::result::Result<(), alloc::string::Str
     }
     let command_ring = space.alloc(4096).map_err(|e| alloc::format!("H2C descriptor ring: {e:?}"))?;
     let command_packet = space.alloc(4096).map_err(|e| alloc::format!("H2C packet: {e:?}"))?;
+    io.receive = Some(Receive { ring, buffers, next: 0, tag: 0 });
+    io.commands = Some(Commands { ring: command_ring, packet: command_packet, next: 0 });
+    reset_receive(io)
+}
+/// MAC/firmware reinitialization owns this reset. All prior DMA was stopped
+/// before suspend; no new mappings or backing are allocated on resume.
+fn reset_receive(io:&mut Native)->core::result::Result<(),alloc::string::String> {
+    let receive=io.receive.as_mut().ok_or_else(||alloc::format!("missing retained RX ring"))?;
+    receive.ring.slice().fill(0);receive.next=0;receive.tag=0;
+    for (index,buffer) in receive.buffers.iter().enumerate() {
+        let descriptor=&mut receive.ring.slice()[index*8..index*8+8];
+        descriptor[..2].copy_from_slice(&(RX_BUFFER_SIZE as u16).to_le_bytes());
+        descriptor[4..8].copy_from_slice(&(buffer.iova as u32).to_le_bytes());
+    }
+    let receive_address=u32::try_from(receive.ring.iova).map_err(|_|alloc::format!("retained RX IOVA exceeds32 bits"))?;
+    let commands=io.commands.as_mut().ok_or_else(||alloc::format!("missing retained H2C ring"))?;
+    commands.ring.slice().fill(0);commands.packet.slice().fill(0);commands.next=0;
+    let command_address=u32::try_from(commands.ring.iova).map_err(|_|alloc::format!("retained H2C IOVA exceeds32 bits"))?;
+    io.mailbox=0;io.command_sequence=0;
     // Every TX queue gets a valid empty descriptor ring even though no TX
     // queue is submitted. BCN retains its own transport ring.
     let empty = io.dma.as_ref().unwrap().ring.iova as u32;
@@ -226,17 +248,15 @@ fn setup_receive(io: &mut Native) -> core::result::Result<(), alloc::string::Str
         io.write32(address, empty);
         io.write16(count, 4);
     }
-    io.write32(0x1320, u32::try_from(command_ring.iova).map_err(|_| alloc::format!("H2C IOVA exceeds 32 bits"))?);
+    io.write32(0x1320, command_address);
     io.write16(0x1328, h2c::QUEUE_COUNT);
-    io.write32(0x0338, ring.iova as u32);
+    io.write32(0x0338, receive_address);
     io.write16(0x0382, RX_COUNT as u16);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     io.write32(0x039c, u32::MAX);
     io.update32(0x1330, (1 << 16) | (1 << 8), (1 << 16) | (1 << 8));
     io.update32(0x0300, (1 << 20) | (1 << 15), (1 << 20) | (1 << 15));
-    println!("deck-wifi: RX ring IOVA {:#x}, {} buffers of {} bytes", ring.iova, RX_COUNT, RX_BUFFER_SIZE);
-    io.receive = Some(Receive { ring, buffers, next: 0, tag: 0 });
-    io.commands = Some(Commands { ring: command_ring, packet: command_packet, next: 0 });
+    println!("deck-wifi: RX ring IOVA {receive_address:#x}, {} retained buffers of {} bytes", RX_COUNT, RX_BUFFER_SIZE);
     Ok(())
 }
 fn send_command(
@@ -320,6 +340,9 @@ fn dump(name: &str, bytes: &[u8]) {
 }
 fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
     let mode = b.value("wifi-mode").unwrap_or("probe");
+    if b.handle("power").is_some() && (mode!="station" || b.handle("ethernet").is_none()) {
+        return Err(alloc::format!("private Wi-Fi power requires persistent station/OETH"));
+    }
     if mode == "rsn-check" {
         rsn::self_check().map_err(|e| alloc::format!("native RSN platform check: {e:?}"))?;
         println!("deck-wifi: native RSN entropy/allocator/timer/PBKDF2/M1-M2 check passed; controlled port closed");
@@ -554,8 +577,8 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
                     None
                 };
                 let grant_deadline = io.now_us() + 100_000;
-                let grant = coex::receive_path(&mut io, channel, grant_deadline)
-                    .map_err(|e| alloc::format!("passive antenna grants: {e:?}"))?;
+                let mut grant = Some(coex::receive_path(&mut io, channel, grant_deadline)
+                    .map_err(|e| alloc::format!("passive antenna grants: {e:?}"))?);
                 println!("deck-wifi: passive antenna grants configured, saved {grant:?}");
                 diagnostics(&io, "before");
                 let reception = (|| {
@@ -589,10 +612,19 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
                             &mut io,
                             calibration.mac,
                             &candidate,
-                            private.take().unwrap(),
+                            private.as_ref().unwrap(),
                         )?;
+                        if b.handle("power").is_none(){drop(private.take());}
                         let deadline = io.now_us() + 10_000_000;
                         connection.handshake(&mut io, deadline)?;
+                        if let Some(power)=b.handle("power") {
+                            let context=retained::Context{device:&device,firmware:firmware.as_ref().unwrap(),id,
+                                physical:&physical,logical:&logical,calibration,paths,channel,command:next_command,
+                                bar_index,credentials:private.as_ref().unwrap(),grant:&mut grant};
+                            retained::serve(&mut io,&mut connection,b.handle("ethernet").unwrap(),power,context);
+                        }
+                        // Ordinary stations retain no extra copy after joining.
+                        drop(private.take());
                         network::serve(&mut io, &mut connection, b.handle("ethernet"))
                     } else {
                         let receive_deadline = io.now_us() + 2_000_000;
@@ -604,7 +636,7 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
                 io.pause_transmit();
                 diagnostics(&io, "after");
                 let restore_deadline = io.now_us() + 100_000;
-                let restored = grant
+                let restored = grant.as_ref().unwrap()
                     .restore(&mut io, restore_deadline)
                     .map_err(|e| alloc::format!("restore antenna grants: {e:?}"));
                 reception.and(restored)?;
@@ -621,7 +653,14 @@ fn run(b: &Bootstrap) -> core::result::Result<(), alloc::string::String> {
         println!("deck-wifi: MAC power off");
         let cleanup_deadline = io.now_us() + 2_000_000;
         let cleanup = power::off(&mut io, cleanup_deadline).map_err(|e| alloc::format!("power off: {e:?}"));
-        result.and(dma_stop).and(cleanup)
+        let result=result.and(dma_stop).and(cleanup);
+        if result.is_err() {
+            if let Some(channel)=b.handle("power") {
+                println!("deck-wifi: private startup failed; all native backing/capabilities retained");
+                retained::failed(channel);
+            }
+        }
+        result
     })();
     // Keep DMA blocked after a failed power/firmware operation even if the
     // device arrived with bus mastering set. Backing is still live here.
@@ -637,6 +676,13 @@ fn main(handle: Handle) -> i32 {
             return 1;
         }
     };
+    // Same-endpoint duplicate keeps pcid ownership alive if a bounded SDK call
+    // closes its active channel on error. Never reuse a timed-out connection.
+    let _quiet_pci=if bootstrap.handle("power").is_some() {
+        match bootstrap.handle("pci").and_then(|h|sys::dup(h,dross_abi::rights::ALL).ok()) {
+            Some(handle)=>Some(handle),None=>return 1,
+        }
+    }else{None};
     match run(&bootstrap) {
         Ok(()) => {
             println!("deck-wifi: done");
@@ -644,6 +690,7 @@ fn main(handle: Handle) -> i32 {
         }
         Err(e) => {
             println!("deck-wifi: failed: {e}");
+            if let Some(channel)=bootstrap.handle("power") {retained::failed(channel);}
             1
         }
     }

@@ -265,6 +265,18 @@ impl Session {
     pub fn authorized(&self) -> bool {
         unsafe { self.inner.as_ref().authorized() }
     }
+    /// Build a leaving notification using this connection's sequence space.
+    /// The owner must close RSN before reporting link down and never transmit
+    /// queued Ethernet after this boundary. No key state is encoded here.
+    pub fn leaving_frame(&mut self)->Result<Vec<u8>> {
+        let _enter=Enter::try_new(self.inner.as_ptr())?;
+        unsafe {
+            let inner=self.inner.as_mut();let mut frame=vec![0;26];
+            station::Peer{own:inner.own,bssid:inner.bssid}.deauthentication(&mut frame,inner.sequence)?;
+            inner.sequence=(inner.sequence+1)&4095;
+            Ok(frame)
+        }
+    }
     /// Close the controlled port and erase temporal keys and the core PMK before
     /// link-down is announced. A new connection needs a new private session.
     pub fn close(&mut self) -> Result<()> {
@@ -742,11 +754,20 @@ mod tests {
         assert_eq!(size, 52);
         assert_eq!(&session.receive_data(&incoming[..52]).unwrap().unwrap()[..6], &[255; 6]);
         assert!(session.receive_data(&incoming[..52]).is_err());
+        let leaving=session.leaving_frame().unwrap();
+        let next=session.leaving_frame().unwrap();
+        assert_eq!(&leaving[24..],&[3,0]);
+        assert_eq!(u16::from_le_bytes(next[22..24].try_into().unwrap())>>4,
+            ((u16::from_le_bytes(leaving[22..24].try_into().unwrap())>>4)+1)&4095);
         session.close().unwrap();
         assert!(!session.authorized());
         assert!(session.receive_data(&incoming[..52]).is_err());
         assert!(session.ethernet(&ethernet).is_err());
         drop(session);
+        let mut fresh=Session::new(own,ap,b"IEEE",&[0x11;32],RSN_IE,&[]).unwrap();
+        fresh.associated(2).unwrap();assert!(!fresh.authorized());
+        assert!(fresh.receive_data(&incoming[..52]).is_err());
+        assert!(fresh.ethernet(&ethernet).is_err());drop(fresh);
         // RSNXE must be bound to the selected beacon too. An authenticator
         // omitting that advertised extension cannot authorize this station.
         assert!(Session::new(own, ap, b"IEEE", &[0x11; 32], RSN_IE, &[244, 2, 0]).is_err());

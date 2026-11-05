@@ -72,8 +72,15 @@ impl Native {
         Ok(Some(parsed))
     }
     pub(super) fn setup_transmit(&mut self) -> Result<(), String> {
-        if self.transmit.is_some() || self.transmit_enabled {
+        if self.transmit_enabled {
             return Err(alloc::format!("TX ring already initialized"));
+        }
+        if let Some(transmit)=self.transmit.as_mut() {
+            transmit.ring.slice().fill(0);transmit.next=0;
+            let address=transmit.ring.iova as u32;
+            self.write32(0x0310,address);self.write16(0x0380,tx::QUEUE_COUNT);
+            if self.read32(0x03b0)&0x0fff0fff!=0{return Err(alloc::format!("retained management queue is not empty"));}
+            return Ok(());
         }
         let space = &mut self.dma.as_mut().ok_or_else(|| alloc::format!("missing DMA domain"))?._space;
         let ring = space.alloc(4096).map_err(|e| alloc::format!("management TX ring: {e:?}"))?;

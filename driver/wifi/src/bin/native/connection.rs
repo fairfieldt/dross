@@ -123,8 +123,13 @@ impl Connection {
         io: &mut Native,
         own: [u8; 6],
         candidate: &Candidate,
-        credentials: Credentials,
+        credentials: &Credentials,
     ) -> Result<Self, String> {
+        Self::associate_until(io,own,candidate,credentials,u64::MAX)
+    }
+    pub(super) fn associate_until(
+        io:&mut Native,own:[u8;6],candidate:&Candidate,credentials:&Credentials,deadline:u64,
+    )->Result<Self,String> {
         let peer = Peer { own, bssid: candidate.bssid };
         let mut session = match credentials.secret() {
             Secret::Passphrase(passphrase) => rsn::Session::with_passphrase(
@@ -146,14 +151,14 @@ impl Connection {
         io.enable_transmit()?;
         let mut frame = [0; 256];
         let length = peer.authentication(&mut frame, 0).map_err(|e| alloc::format!("authentication frame: {e:?}"))?;
-        exchange(io, peer, &frame[..length], false)?;
+        exchange(io, peer, &frame[..length], false,deadline)?;
         println!("deck-wifi: open authentication accepted");
         let length = peer
             .association(&mut frame, 1, credentials.ssid(), &candidate.rates)
             .map_err(|e| alloc::format!("association frame: {e:?}"))?;
-        // The copied secret is no longer needed; the RSN core owns its PMK.
-        drop(credentials);
-        let aid = exchange(io, peer, &frame[..length], true)?;
+        // The caller owns and erases credentials, or retains them privately
+        // for the explicit disconnect/rejoin power lifecycle.
+        let aid = exchange(io, peer, &frame[..length], true,deadline)?;
         station::configure_port(io, peer, Some(aid), candidate.interval)
             .map_err(|e| alloc::format!("associated port: {e:?}"))?;
         let mailbox_deadline = io.now_us() + 50_000;
@@ -261,9 +266,10 @@ impl Connection {
         ))
     }
 }
-fn exchange(io: &mut Native, peer: Peer, frame: &[u8], association: bool) -> Result<u16, String> {
+fn exchange(io: &mut Native, peer: Peer, frame: &[u8], association: bool, overall:u64) -> Result<u16, String> {
     for attempt in 0..3 {
-        let deadline = io.now_us() + 800_000;
+        if io.now_us()>=overall{return Err(alloc::format!("station exchange deadline"));}
+        let deadline = (io.now_us() + 800_000).min(overall);
         io.submit_frame(frame, deadline)?;
         println!(
             "deck-wifi: {} request submitted, attempt {}",

@@ -9,9 +9,13 @@ extern crate alloc;
 pub mod coex;
 pub mod credentials;
 pub mod efuse;
+pub mod ethernet_diag;
 pub mod firmware;
 pub mod h2c;
 pub mod power;
+pub mod pm;
+#[cfg(test)]
+mod proof_fixture;
 pub mod radio;
 pub mod rfk;
 #[cfg(any(not(target_os = "none"), feature = "native"))]

@@ -10,6 +10,7 @@ pub struct Ethernet {
     pub info: Info,
     tx: VecDeque<Vec<u8>>,
     pub dropped_rx: u64,
+    arp: crate::ethernet_diag::Witness,
 }
 impl Ethernet {
     pub fn new(channel: OwnedHandle) -> Result<Self, Error> {
@@ -25,6 +26,7 @@ impl Ethernet {
             info,
             tx,
             dropped_rx: 0,
+            arp: crate::ethernet_diag::Witness::default(),
         })
     }
     pub fn service(&mut self, engine: &mut Engine) -> Result<bool, Error> {
@@ -34,23 +36,46 @@ impl Ethernet {
             match receive(&self.channel, &mut bytes, 0) {
                 Ok(n) => {
                     match decode(&bytes[..n]).map_err(|_| Error::InvalidArgs)? {
-                        Packet::Frame(frame) => match engine.receive_ethernet(frame) {
-                            Ok(()) => {}
-                            Err(
-                                oscar_netstack3_engine::Error::Invalid
-                                | oscar_netstack3_engine::Error::NoResources,
-                            ) => {
-                                self.dropped_rx = self.dropped_rx.saturating_add(1);
+                        Packet::Frame(frame) => {
+                            if let Some(arp) = self.arp.rx(frame) {
+                                sys::log(&alloc::format!(
+                                    "netd: NIC {:02x?} first OETH ARP RX observed {arp:?}",
+                                    self.info.mac
+                                ));
                             }
-                            Err(_) => return Err(Error::InvalidArgs),
-                        },
+                            match engine.receive_ethernet(frame) {
+                                Ok(()) => {}
+                                Err(
+                                    oscar_netstack3_engine::Error::Invalid
+                                    | oscar_netstack3_engine::Error::NoResources,
+                                ) => {
+                                    self.dropped_rx = self.dropped_rx.saturating_add(1);
+                                }
+                                Err(_) => return Err(Error::InvalidArgs),
+                            }
+                        }
                         Packet::Link(link) => {
+                            if self.info.link != link {
+                                sys::log(&alloc::format!(
+                                    "netd: NIC {:02x?} link {:?} -> {link:?}",
+                                    self.info.mac,
+                                    self.info.link
+                                ));
+                            }
                             self.info.link = link;
                             engine.set_link(link.up);
                         }
                         Packet::Info(info)
                             if info.mac == self.info.mac && info.mtu == self.info.mtu =>
                         {
+                            if self.info.link != info.link {
+                                sys::log(&alloc::format!(
+                                    "netd: NIC {:02x?} info link {:?} -> {:?}",
+                                    self.info.mac,
+                                    self.info.link,
+                                    info.link
+                                ));
+                            }
                             self.info.link = info.link;
                             engine.set_link(info.link.up);
                         }
@@ -94,6 +119,12 @@ impl Ethernet {
                 &[],
             ) {
                 Ok(()) => {
+                    if let Some(arp) = self.arp.tx(frame) {
+                        sys::log(&alloc::format!(
+                            "netd: NIC {:02x?} first OETH ARP TX delivered to driver {arp:?}",
+                            self.info.mac
+                        ));
+                    }
                     self.tx.pop_front();
                 }
                 Err(Error::ShouldWait) => break,

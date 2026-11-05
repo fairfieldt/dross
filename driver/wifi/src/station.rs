@@ -96,6 +96,13 @@ impl Peer {
         out[26] = 1;
         Ok(30)
     }
+    /// Legacy non-PMF station leaving the ESS, IEEE802.11 reason3. This path
+    /// only admits WPA2 peers without mandatory protected management frames.
+    pub fn deauthentication(&self,out:&mut [u8],sequence:u16)->Result<usize> {
+        self.header(out,0xc0,sequence,26)?;
+        out[24..26].copy_from_slice(&3u16.to_le_bytes());
+        Ok(26)
+    }
     /// A legacy 5GHz association request with OFDM6..54 rates, no WMM/HT or PMF.
     /// The AP must first pass `supports_wpa2_ccmp`; no protected-only AP fallback.
     pub fn association(&self, out: &mut [u8], sequence: u16, ssid: &[u8], ap_rates: &[u8]) -> Result<usize> {
@@ -261,6 +268,16 @@ pub fn supports_wpa2_ccmp(payload: &[u8]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn leaving_notification_has_exact_peer_sequence_and_reason_without_keys() {
+        let p=Peer{own:[2,1,2,3,4,5],bssid:[2,6,7,8,9,10]};let mut b=[0u8;26];
+        assert_eq!(p.deauthentication(&mut b,0x123),Ok(26));
+        assert_eq!(&b[..4],&[0xc0,0,0,0]);assert_eq!(&b[4..10],&p.bssid);
+        assert_eq!(&b[10..16],&p.own);assert_eq!(&b[16..22],&p.bssid);
+        assert_eq!(&b[22..26],&[0x30,0x12,3,0]);
+        assert!(p.deauthentication(&mut b[..25],1).is_err());
+        assert!(p.deauthentication(&mut b,4096).is_err());
+    }
     fn peer() -> Peer {
         Peer { own: [2, 0, 0, 0, 0, 1], bssid: [2, 0, 0, 0, 0, 2] }
     }

@@ -25,6 +25,12 @@ pub fn descriptors(frame: &[u8], iova: u64) -> Result<Descriptors> {
     let subtype = fc & 0x00fc;
     let valid = match subtype {
         0 | 0x40 | 0xb0 => fc & 0x4300 == 0,
+        // The private stop path emits this exact legacy, unprotected reason3
+        // station-leaving frame. Do not open other management subtypes/flags.
+        0xc0 => fc == 0x00c0 && frame.len() == 26 && frame[24..26] == [3, 0]
+            && frame[4..10] == frame[16..22]
+            && [4, 10].into_iter().all(|offset| frame[offset] & 1 == 0
+                && frame[offset..offset + 6].iter().any(|&byte| byte != 0)),
         8 => fc & 0x0300 == 0x0100,
         _ => false,
     };
@@ -97,5 +103,51 @@ mod tests {
         frame[1] = 0;
         frame[22] = 1;
         assert!(descriptors(&frame, 0x100000).is_err());
+    }
+    #[test]
+    fn actual_station_leaving_frame_matches_linux_descriptor_oracle() {
+        let peer = crate::station::Peer { own: [2, 0, 0, 0, 0, 1], bssid: [2, 0, 0, 0, 0, 2] };
+        for sequence in [0, 15, 4095] {
+            let mut frame = [0; 26];
+            assert_eq!(peer.deauthentication(&mut frame, sequence), Ok(26));
+            assert_eq!(&frame[..2], &[0xc0, 0]);
+            assert_eq!(&frame[24..], &[3, 0]);
+            let descriptor = descriptors(&frame, 0x100000).unwrap();
+            let mut oracle = [0; HEADER_SIZE];
+            unsafe { deck_tx_descriptor_oracle(oracle.as_mut_ptr(), 26, 0) };
+            assert_eq!(descriptor.packet, oracle);
+            assert_eq!(&descriptor.buffer[..4], &[48, 0, 1, 0]);
+            assert_eq!(&descriptor.buffer[8..10], &[26, 0]);
+            assert_eq!(&descriptor.buffer[12..16], &0x100030u32.to_le_bytes());
+            assert!(descriptors(&frame, 0xffff_fff0).is_err());
+        }
+    }
+    #[test]
+    fn rejects_malformed_or_other_leaving_frames() {
+        let peer = crate::station::Peer { own: [2, 0, 0, 0, 0, 1], bssid: [2, 0, 0, 0, 0, 2] };
+        let mut frame = [0; 26];
+        peer.deauthentication(&mut frame, 42).unwrap();
+        for length in 0..26 { assert!(descriptors(&frame[..length], 0x100000).is_err()); }
+        let mut extended = [0; 27];
+        extended[..26].copy_from_slice(&frame);
+        assert!(descriptors(&extended, 0x100000).is_err());
+        for control in [0x00c1u16, 0x01c0, 0x02c0, 0x04c0, 0x08c0, 0x10c0, 0x20c0, 0x40c0, 0x80c0, 0x00a0] {
+            let mut invalid = frame;
+            invalid[..2].copy_from_slice(&control.to_le_bytes());
+            assert!(descriptors(&invalid, 0x100000).is_err());
+        }
+        for reason in [0u16, 2, 0x103] {
+            let mut invalid = frame;
+            invalid[24..26].copy_from_slice(&reason.to_le_bytes());
+            assert!(descriptors(&invalid, 0x100000).is_err());
+        }
+        let mut invalid = frame; invalid[22] |= 1;
+        assert!(descriptors(&invalid, 0x100000).is_err());
+        let mut invalid = frame; invalid[16] ^= 4;
+        assert!(descriptors(&invalid, 0x100000).is_err());
+        let mut invalid = frame; invalid[4] |= 1;
+        assert!(descriptors(&invalid, 0x100000).is_err());
+        let mut invalid = frame; invalid[10..16].fill(0);
+        assert!(descriptors(&invalid, 0x100000).is_err());
     }
 }

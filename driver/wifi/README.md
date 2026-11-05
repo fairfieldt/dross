@@ -20,6 +20,15 @@ sole-endpoint EOF with `oeth-eof-40dcf036`: the live port reported factory MAC
 closure, powered the MAC off and released PCI ownership. Evidence is
 `results/deck-20261104/boot76/native-latest-log.txt`.
 
+Boot109 also accepts the current retained private owner: cold8MiB exact echo
+in each direction, complete disconnect/MAC-DMA-IRQ-BME stop, exact Paused
+replay, full reinitialization/fresh WPA2 association, exact Running replay and
+another8MiB exact echo in each direction. The original DMA/OETH backing stayed
+owned. The final power-channel EOF detached cleanly while the factory stayed
+alive. This is an S0 stop/rejoin test; it does not prove system S3, WoWLAN,
+retained association or TCP continuity. See [POWER.md](POWER.md) and
+`results/deck-20261104/boot109/acceptance.json`.
+
 The Deck captured on 2026-11-04 has Wi-Fi at `03:00.0`, BAR2 `80400000` / 64 KiB.
 Do not hard-code this address: the binary finds the PCI vendor/device ID.
 The serialized native read-only probe passed in
@@ -131,8 +140,9 @@ Keep configuration and boot images containing this module private and ignored.
 
 ## Desktop image
 
-The canonical builder wiring is prepared in the working tree; final private-image
-acceptance is pending. Add `--wifi-credentials /path/to/private/wifi.credentials` to the canonical
+The current no-power canonical Wi-Fi image needs separate acceptance; the
+shared `Port` and fresh-ring refactors are not covered by the historical
+native72 binary. Add `--wifi-credentials /path/to/private/wifi.credentials` to the canonical
 `dross/deck/build-desktop.py` command. Put `rtw8822c_fw.bin` in its existing
 `--firmware` directory. The prepacked DWFI file must be private and must select
 US/channel48; the builder rejects other configurations. Use `--address` and
@@ -158,7 +168,8 @@ diagnostics, not retroactive classification of boot71 traffic. Boot76 classified
 all56 drops as peer/BSSID policy, with zero replay or integrity failures; all8
 queued Ethernet frames were delivered without backpressure.
 
-Closing the final OETH peer erases RSN key/timer state, pauses TX, blocks bus
+For an ordinary station without the private power handle, closing the final
+OETH peer erases RSN key/timer state, pauses TX, blocks bus
 mastering before freeing DMA and powers the WLAN MAC off. Pairwise rekey pauses
 bounded Ethernet backlog and has a10-second deadline; group rekey and replay/
 key-reinstallation handling use the upstream state machine. Hardware EOF passed
@@ -184,3 +195,13 @@ release and exit0 from the driver. Kernel CHANNEL_WRITE moves attachments out
 of init's handle table; SPAWN also moves the bootstrap endpoint. Ordinary init
 launches therefore retain no endpoint duplicate after successful transfer.
 The fixture is an explicit lifecycle test, not a runtime Wi-Fi option.
+
+The optional private retained power owner is described in [POWER.md](POWER.md).
+It disconnects and powers the radio off while keeping the original PCI/DMA/OETH
+capabilities, then reinitializes and completes a fresh WPA2 association on
+Resume. The private credential owner is retained only for that explicit rejoin
+path. Boot109 accepts this private S0 lifecycle and new data afterward.
+Canonical images do not receive the private power endpoint; their current
+no-power branch still needs its own fresh data/EOF regression. Coordinator
+integration and actual system S3 remain separate work; [SOURCEPLAN.md](SOURCEPLAN.md)
+records those next boundaries.

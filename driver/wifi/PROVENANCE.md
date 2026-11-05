@@ -167,6 +167,15 @@ subsequently passed boot71; Wi-Fi-only OETH traffic passed boot72.
 
 ## Accepted station and data path
 
+The separate private PM attempt boot100 reached cold authorization but timed
+out accepting its first TCP peer. It did not execute Pause or Resume and does
+not invalidate the ordinary station/data acceptance below. The follow-up
+bounded ARP diagnostics use the Ethernet/IPv4 field order and network-byte-order
+opcodes from [RFC826](https://www.rfc-editor.org/rfc/rfc826.html). They only
+observe existing packets and successful channel/TX submissions; they do not
+change filtering, queues, crypto, radio programming or PM sequencing. See
+`POWER.md` for the diagnostic results and subsequent109 acceptance limits.
+
 Frozen native binary `station-2e4ddd83` (SHA256
 `2e4ddd835b4cabd39f347be27a6e2af42be20bd9f6915e499319e3fd73368024`)
 passed Open System authentication, association AID9 and the real WPA2 four-way
@@ -199,3 +208,57 @@ This classifies boot76 only; it does not retrospectively classify boot71.
 Live AP rekey hardware acceptance remains pending. Canonical image packaging keeps the credential module and its
 EFI container private, omits their hashes/lengths from manifests, and confines
 credential-derived Cargo output to that private build directory.
+# Retained private power references
+
+The new private endpoint follows Linux's non-WoW disconnect/stop/reconfigure
+path. It does not port WoW firmware or restore an association. The primary
+reference remains Linux `5619b098e2fbf3a23bf13d91897056a1fe238c6d`:
+
+| Source | SHA-256 |
+|---|---|
+| `net/mac80211/pm.c` | `5230f94f0c827082fe168441a858e5687ec11b1a6979894dad086767a862caca` |
+| `net/mac80211/util.c` | `bffd2b03bcc6ee4821c5543a785a66312e7b7e8443ba7c2f9c98cab1c44aa610` |
+| `net/mac80211/mlme.c` | `22b40a32df71a0612512665d1b41c956f6160c481cbe223db202df79c6e123f6` |
+| `drivers/net/wireless/realtek/rtw88/pci.c` | `07ded8141cc52892df330b6185a39f64f849ad87dd5a4b174a72f4e045e43f7e` |
+| `drivers/net/wireless/realtek/rtw88/wow.c` | `d7607ff5050e359b6508a9776413353ed06a5492a37cd24f22385bec4411bf8b` |
+| `drivers/net/wireless/realtek/rtw88/mac.c` | `ec8a96ef305231f15af22bc94ad5708e0daf3bfb3ff470ec96757913e2be59f6` |
+
+`__ieee80211_suspend` stops/flushes queues, disconnects non-WoW interfaces and
+stops the device; resume uses `ieee80211_reconfig` to restart hardware.
+`ieee80211_mgd_quiesce` supplies station-leaving deauthentication semantics.
+`rtw_core_stop`/`rtw_power_off` stop HCI then power off the MAC. The RFE5 PCI PM
+callbacks add no RFE6 CLKREQ quirk. `rtw_pci_setup`/`rtw_pci_reset_buf_desc`
+reprogram existing ring bases/indices; the native owner reuses its allocations.
+
+The narrow engine primitives in `rtw_wow_bb_stop`, `rtw_wow_rx_dma_stop/start`
+define management FIFO empty, TXPAUSE, RX release and RXDMA_IDLE. Reusing these
+register definitions for a full shutdown/reinitialize does not enable WoW.
+`rtw_mac_power_switch` identifies MAC-off by CR=ea. Fresh radio/RFK/power/join
+uses the already imported/translated paths described below. No Linux GPL body
+is copied into the new Rust protocol/owner; `POWER.md` records the complete
+boundary. Boot109 accepted that private S0 boundary; system S3 and coordinator
+integration remain untested with Wi-Fi.
+
+The station-leaving frame uses Linux's `IEEE80211_STYPE_DEAUTH=0x00c0` and
+`WLAN_REASON_DEAUTH_LEAVING=3` definitions from `include/linux/ieee80211.h`.
+Native108 exposed a missing descriptor-admission case after its exact cold
+data proof. The109 fix changes only that admission rule: actual26-byte
+`Peer::deauthentication` output must be unprotected/flags-zero, reason3, with
+valid unicast station/AP addresses and matching BSSID. The descriptor bytes
+still match the unchanged `rtw_tx_fill_tx_desc` oracle. Tests reject truncated
+or extended frames, unsupported flags/reasons, fragments, malformed addresses
+and invalid DMA bounds. No radio or encryption policy changed.
+
+Frozen driver SHA256
+`653c07618b5850bc4f1955dc3536a27b93754c6cb530687188c2340cca7641ff`
+passed all46 Rust host tests and the ABI59 native release build. Guest source
+archive SHA256 is
+`276443aa9131cfefff3fdf74956f5bfd6a1ca26e34b0f003787fcd9a9c06ce45`.
+Every other bundle module was byte-identical to105/108. Boot109 verified both
+exact8MiB-per-direction TCP phases, the closed-connection barrier, full
+Paused/BME-off proof, fresh WPA2 authorization and exact replay replies,
+healthy Running control EOF and retained DMA/OETH/factory ownership.
+`results/deck-20261104/boot109/acceptance.json` and `POWER.md` give the full
+limits and host/native evidence. This is S0 stop/rejoin acceptance, not S3,
+WoWLAN, retained association, TCP continuity or current canonical no-power
+acceptance. No private credential or enclosing-image hash is published.

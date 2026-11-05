@@ -4,6 +4,7 @@
 #![no_main]
 extern crate alloc;
 mod ethernet;
+mod ethernet_diag;
 mod legacy;
 mod native;
 mod observer;
