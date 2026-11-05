@@ -271,7 +271,10 @@ def scrawl():
     keys += ['ctrl-home', 'meta_l-semicolon', 'pause', 'shot-spelling', 'ret', 'pause']
     # The mouse's other button on the page.
     keys += ['move60,20', 'button2', 'button0', 'pause', 'shot-context', 'esc', 'pause']
-    keys += ['meta_l-s', 'pause'] + list('letter') + ['dot', 'm', 'd', 'ret', 'pause', 'pause', 'shot-saved']
+    # The Tools menu's windows. The spelling window takes its first suggestion for the word typed here.
+    keys += ['ctrl-end', 'ret'] + typed('teh') + ['pause', 'alt-t', 'pause', 'shot-tools', 'w', 'pause', 'pause', 'shot-word-count', 'esc', 'pause']
+    keys += ['alt-t', 'pause', 's', 'pause', 'pause', 'shot-spelling-window', 'ret', 'pause', 'pause', 'esc', 'pause', 'pause']
+    keys += ['meta_l-s', 'pause'] + list('letter') + ['ret', 'pause', 'pause', 'shot-saved']
     global out
     out = destination
     threading.Thread(target=driver, args=(log, monitor, 'input ready', keys), daemon=True).start()
@@ -288,7 +291,7 @@ def scrawl():
     debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
     saved = subprocess.run([debugfs, '-R', 'cat /home/letter.md', str(disk)], capture_output=True).stdout
     print('saved', repr(saved))
-    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'saved', 'typed']:
+    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'saved', 'typed']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -296,7 +299,7 @@ def scrawl():
         if 'launcher:' in line or 'oscar-scrawl' in line or 'panic' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
-    if b'receive' not in saved or b'*' not in saved:
+    if b'receive' not in saved or b'*' not in saved or b'the' not in saved:
         raise SystemExit(f'Scrawl saved {saved!r}; see {log}')
 
 

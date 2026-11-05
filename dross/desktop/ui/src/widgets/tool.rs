@@ -11,12 +11,15 @@ const SIZE: u32 = 22;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Icon(pub [u16; 16]);
 
-/// A small square button with a picture. It never takes the keyboard from what's being edited, so
-/// the program must offer each one's action some other way too, as a menu item does.
+/// A small square button with a picture, which says what it is when the pointer rests on it. It never
+/// takes the keyboard from what's being edited, so the program must offer each one's action some other
+/// way too, as a menu item does.
 pub struct ToolButton {
     icon: Icon,
     label: Msg,
     name: String,
+    shortcut: &'static str,
+    tip: String,
     on: bool,
     pressed: bool,
 }
@@ -27,9 +30,16 @@ impl ToolButton {
             icon,
             label,
             name: String::new(),
+            shortcut: "",
+            tip: String::new(),
             on: false,
             pressed: false,
         }
+    }
+    /// Shown in its tooltip, for instance "Cmd+B". The program handles the keys.
+    pub fn shortcut(mut self, shortcut: &'static str) -> Self {
+        self.shortcut = shortcut;
+        self
     }
     /// Shows it pressed in, as a toggle that's on. Call through `Ui::update`.
     pub fn set_on(&mut self, on: bool) {
@@ -43,6 +53,11 @@ impl Widget for ToolButton {
     fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {
         if self.name.is_empty() {
             self.name = cx.format(&self.label);
+            self.tip = self.name.clone();
+            if !self.shortcut.is_empty() {
+                self.tip.push_str("  ");
+                self.tip.push_str(self.shortcut);
+            }
         }
         Size {
             width: SIZE,
@@ -105,6 +120,9 @@ impl Widget for ToolButton {
             }
             _ => Handled::No,
         }
+    }
+    fn tooltip(&self) -> Option<&str> {
+        Some(&self.tip)
     }
     fn semantics(&self) -> Semantics {
         Semantics {

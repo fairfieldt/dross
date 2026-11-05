@@ -195,6 +195,20 @@ impl PaintCx<'_> {
             );
         });
     }
+    /// Like `editor`, showing only what falls inside one of its `selection_rects`.
+    pub fn editor_within(&mut self, editor: &Editor, x: i32, y: i32, color: u32, rect: oscar_text::Bounds) {
+        let (px, py) = self.text_origin(x, y);
+        let target = Rect::new(
+            px.saturating_add(rect.x),
+            py.saturating_add(rect.y),
+            rect.width,
+            rect.height,
+        );
+        let outer = self.clip;
+        self.clip = outer.intersect(target);
+        self.editor(editor, x, y, color);
+        self.clip = outer;
+    }
     /// Draws pixels at their own size, with their corner at a logical position.
     pub fn image(&mut self, image: &Canvas, x: i32, y: i32) {
         let (px, py) = self.text_origin(x, y);

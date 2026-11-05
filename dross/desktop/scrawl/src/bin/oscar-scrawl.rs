@@ -15,10 +15,10 @@ use dross_rt::{
     sys,
 };
 use oscar_intl::Intl;
-use oscar_scrawl::{Failure, HEIGHT, MAX_FILE, MIN_HEIGHT, MIN_WIDTH, Request, Scrawl, WIDTH, WORDS_FILE, autosave_path, m, spell::Dictionary};
+use oscar_scrawl::{Failure, HEIGHT, MAX_FILE, MIN_HEIGHT, MIN_WIDTH, Request, Scrawl, ToolKind, WIDTH, WORDS_FILE, autosave_path, m, spell::Dictionary};
 use oscar_text::TextSystem;
-use oscar_text_native::{map_font, register_fonts};
-use oscar_ui::{Ui, UiOptions};
+use oscar_text_native::map_font;
+use oscar_ui::{Backend, Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 const WORDS: &str = "file/en-words.txt";
@@ -85,11 +85,57 @@ fn make_parent(files: &mut Option<Directory>, path: &str) {
     }
 }
 
-fn serve<B: oscar_ui::Backend>(app: &mut Scrawl, ui: &mut Ui<B>, files: &mut Option<Directory>, messages: &Intl) -> bool {
+/// What every window needs to open: the mapped fonts and the user's languages.
+struct Windows<'a> {
+    fonts: &'a [&'static [u8]],
+    tags: &'a [&'a str],
+}
+impl Windows<'_> {
+    fn text(&self, cache: usize) -> TextSystem {
+        let mut text = TextSystem::new(cache);
+        for font in self.fonts {
+            text.register(font);
+        }
+        text
+    }
+    fn open_tool(&self, app: &mut Scrawl, ui: &mut Ui<WindowBackend>, tool: ToolKind) -> Option<Ui<WindowBackend>> {
+        let (width, height) = tool.size();
+        let intl = Intl::new(self.tags);
+        let title = intl.format(&tool.title());
+        let title: String = title.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect();
+        let window = ui.backend().open_another(width, height, &title).ok().and_then(|backend| {
+            Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(1 << 20), intl }).ok()
+        });
+        match window {
+            Some(mut window) => {
+                app.tool_opened(ui, &mut window, tool);
+                Some(window)
+            }
+            None => {
+                app.tool_refused(ui);
+                None
+            }
+        }
+    }
+}
+
+fn serve(
+    app: &mut Scrawl,
+    ui: &mut Ui<WindowBackend>,
+    tool: &mut Option<Ui<WindowBackend>>,
+    windows: &Windows,
+    files: &mut Option<Directory>,
+    messages: &Intl,
+) -> bool {
     let requests = app.take_requests();
     let any = !requests.is_empty();
     for request in requests {
         match request {
+            Request::OpenTool(chosen) => {
+                // Its pixels go back to the window server's budget first.
+                *tool = None;
+                *tool = windows.open_tool(app, ui, chosen);
+            }
             Request::Open(path) => match read(files, &path, messages) {
                 Ok(content) => {
                     let autosave = read_text(files, &autosave_path(Some(&path)));
@@ -144,8 +190,16 @@ fn main(bootstrap: Handle) -> i32 {
     let window = b.handle("window").expect("window channel");
     let width = b.value_u64("width").map_or(WIDTH, |v| v as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |v| v as u32);
-    let mut text = TextSystem::new(4 << 20);
-    let _ = register_fonts(&mut text, &b);
+    let fonts: Vec<&'static [u8]> = b
+        .handles
+        .iter()
+        .filter(|(name, _)| name.starts_with("file/") && name != WORDS)
+        .filter_map(|(_, handle)| map_font(*handle).ok())
+        .collect();
+    let tags = preferences(&b);
+    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let windows = Windows { fonts: &fonts, tags: &tags };
+    let text = windows.text(4 << 20);
     if text.families().is_empty() {
         println!("no fonts: pass them to this program as file/NAME");
         return 1;
@@ -153,8 +207,6 @@ fn main(bootstrap: Handle) -> i32 {
     let words = b.handle(WORDS).and_then(|handle| map_font(handle).ok()).unwrap_or(&[]);
     // SAFETY: the launcher gave this one handle to this program.
     let mut files = b.handle("files").and_then(|handle| Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok());
-    let tags = preferences(&b);
-    let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
     let intl = Intl::new(&tags);
     let messages = Intl::new(&tags);
     let title = intl.format(&m::title());
@@ -173,7 +225,8 @@ fn main(bootstrap: Handle) -> i32 {
         }
     };
     let mut app = Scrawl::build(&mut ui, Dictionary::new(words));
-    let _ = ui.set_resizable(MIN_WIDTH, MIN_HEIGHT);
+    // The server refuses a minimum over the window's own size, which a small session's is.
+    let _ = ui.set_resizable(MIN_WIDTH.min(width), MIN_HEIGHT.min(height));
     if let Some(own) = read_text(&mut files, WORDS_FILE) {
         app.set_own_words(&mut ui, &own);
     }
@@ -190,12 +243,30 @@ fn main(bootstrap: Handle) -> i32 {
             app.started(&mut ui, autosave);
         }
     }
+    let mut tool = None;
     let mut retitle = true;
     loop {
-        if serve(&mut app, &mut ui, &mut files, &messages) {
-            retitle = true;
+        // Each window answers what's there, and then both sleep on the one notification.
+        let event = match ui.wait(sys::clock()) {
+            Ok(event) => event,
+            Err(e) => {
+                println!("lost the window server: {e:?}");
+                return 1;
+            }
+        };
+        let mut idle = event == Event::Timeout;
+        retitle |= app.handle(&mut ui, event);
+        if let Some(window) = &mut tool {
+            app.sync_tool(&ui, window);
+            let event = window.wait(sys::clock()).unwrap_or(Event::CloseRequested);
+            idle &= event == Event::Timeout;
+            app.handle_tool(&mut ui, window, event);
         }
-        if retitle {
+        if !app.tool_open() {
+            tool = None;
+        }
+        let served = serve(&mut app, &mut ui, &mut tool, &windows, &mut files, &messages);
+        if retitle || served {
             retitle = false;
             let title = ui.intl().format(&app.title());
             // A title too long for the protocol keeps the previous one.
@@ -205,13 +276,12 @@ fn main(bootstrap: Handle) -> i32 {
         if app.closed {
             return 0;
         }
-        let event = match ui.wait(app.deadline()) {
-            Ok(event) => event,
-            Err(e) => {
-                println!("lost the window server: {e:?}");
+        if idle && !served {
+            let next = tool.as_ref().and_then(Ui::next_timer).into_iter().chain(ui.next_timer()).fold(app.deadline(), u64::min);
+            if ui.backend_mut().wait(next).is_err() {
+                println!("lost the window server");
                 return 1;
             }
-        };
-        retitle |= app.handle(&mut ui, event);
+        }
     }
 }

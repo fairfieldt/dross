@@ -1,5 +1,5 @@
 //! Fitting one line into a width with an ellipsis, cutting only between graphemes.
-use crate::{Direction, Style, TextLayout, TextSystem};
+use crate::{Align, Direction, Style, TextLayout, TextSystem};
 use alloc::{string::String, vec::Vec};
 use icu_segmenter::GraphemeClusterSegmenter;
 
@@ -24,8 +24,12 @@ impl TextSystem {
         width: u32,
         mode: Truncate,
     ) -> (TextLayout, bool) {
-        let full = self.layout(text, style, None);
+        let mut full = self.layout(text, style, None);
         if full.width() <= width && full.lines() <= 1 {
+            if style.align != Align::Start {
+                // Its alignment needs the width.
+                full.rewrap(Some(width));
+            }
             return (full, false);
         }
         let mut fixed = *style;
@@ -49,6 +53,9 @@ impl TextSystem {
             } else {
                 high = middle - 1;
             }
+        }
+        if style.align != Align::Start {
+            best.rewrap(Some(width));
         }
         (best, true)
     }

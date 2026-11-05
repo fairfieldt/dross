@@ -146,6 +146,8 @@ pub enum Message {
     },
     /// The user asked to paste. Only the focused window, after input from the user, gets the text.
     ClipboardRequest,
+    /// Exactly one channel endpoint accompanies this: a new connection, for another window of the program.
+    Connect,
     /// The answer: `len` bytes of UTF-8 in the one memory capability with it. Zero, with none, if
     /// there's nothing to paste or the window may not have it.
     ClipboardData {
@@ -267,6 +269,7 @@ impl Packet {
                 22
             }
             Message::ClipboardRequest => 23,
+            Message::Connect => 26,
             Message::ClipboardData { len } => {
                 put(&mut p, *len);
                 24
@@ -406,6 +409,7 @@ impl Packet {
                 len: get(p, 0)?,
             },
             (23, 0) => Message::ClipboardRequest,
+            (26, 0) => Message::Connect,
             (24, 4) => Message::ClipboardData {
                 len: get(p, 0)?,
             },

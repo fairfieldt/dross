@@ -1495,6 +1495,7 @@ fn only_the_focused_window_after_input_can_paste() {
     for packet in [
         Packet::new(1, 2, Message::ClipboardOffer { len: 5 }),
         Packet::new(1, 2, Message::ClipboardRequest),
+        Packet::new(1, 2, Message::Connect),
         Packet::new(1, 2, Message::ClipboardData { len: 5 }),
     ] {
         assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);

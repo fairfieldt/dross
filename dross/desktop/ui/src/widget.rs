@@ -146,6 +146,10 @@ pub trait Widget: Any {
     fn default_role(&self) -> DefaultRole {
         DefaultRole::None
     }
+    /// What to say about this control when the pointer rests on it, if its meaning is otherwise hidden.
+    fn tooltip(&self) -> Option<&str> {
+        None
+    }
     /// Alt and this lowercase letter were pressed. Yes if it's this control's access letter.
     fn access_key(&mut self, _cx: &mut Cx, _letter: char) -> Handled {
         Handled::No

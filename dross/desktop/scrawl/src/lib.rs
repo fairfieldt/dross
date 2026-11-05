@@ -8,6 +8,7 @@ pub mod doc;
 mod icons;
 pub mod model;
 pub mod spell;
+mod tools;
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -24,12 +25,14 @@ use oscar_text::{Align as TextAlign, Span, Truncate, clean};
 use oscar_ui::{
     Backend, Event, Id, Key, Mods, Msg, Ui,
     widgets::{
-        Align, Button, Column, Icon, Label, MenuBar, MenuEntry, MenuItem, Picture, Place, RichBlock,
+        Align, Button, Column, Frame, Icon, Label, MenuBar, MenuEntry, MenuItem, Picture, Place, RichBlock,
         RichColors, RichContent, RichEdit, RichEditor, Row, Ruler, Scroll, Select, Separator, Sheet,
         Split, Stack, TextArea, ToolButton, open_context_menu,
     },
 };
 use spell::Dictionary;
+pub use tools::ToolKind;
+use tools::ToolWindow;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
@@ -92,6 +95,8 @@ const DEFAULT_FONT: u32 = 25;
 const NEXT_MISSPELLING: u32 = 26;
 const ADD_WORD: u32 = 27;
 const IGNORE_WORD: u32 = 28;
+const WORD_COUNT: u32 = 29;
+const SPELLING: u32 = 30;
 /// A suggested spelling's command is this plus which it is.
 const SUGGESTION: u32 = 100;
 
@@ -99,6 +104,8 @@ const SUGGESTION: u32 = 100;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Open(String),
+    /// Opens this window, closing any other tool's, and answers with `tool_opened` or `tool_refused`.
+    OpenTool(ToolKind),
     /// Writes the file, after writing what it replaces to the backup.
     Save {
         path: String,
@@ -213,7 +220,9 @@ pub struct Scrawl {
     size: Id<Select>,
     fonts: Vec<String>,
     status: Id<Label>,
-    position: Id<Label>,
+    page_cell: Id<Label>,
+    line_cell: Id<Label>,
+    words_cell: Id<Label>,
     foot: Id<Stack>,
     prompt_label: Id<Label>,
     prompt_field: Id<TextArea>,
@@ -250,6 +259,11 @@ pub struct Scrawl {
     autosave_at: Option<u64>,
     /// Whether an autosave file may be there.
     autosaved: bool,
+    /// Whether the status bar has something to say.
+    saying: bool,
+    /// The Tools menu's window, if one's open, and whether what it shows has gone out of date.
+    tool: Option<ToolWindow>,
+    tool_stale: bool,
     words: usize,
     /// Whether the caret needs bringing into view after the next layout.
     reveal: bool,
@@ -264,8 +278,31 @@ fn item(label: Msg, shortcut: &'static str, command: u32) -> MenuEntry {
 }
 
 fn tool<B: Backend>(ui: &mut Ui<B>, row: Id<Row>, icon: Icon, label: Msg, command: u32, tools: &mut Vec<Tool>) {
-    let id = ui.add(row, ToolButton::new(icon, label));
+    let shortcut = match command {
+        NEW => "Cmd+N",
+        OPEN => "Cmd+O",
+        SAVE => "Cmd+S",
+        UNDO => "Cmd+Z",
+        REDO => "Cmd+Y",
+        CUT => "Cmd+X",
+        COPY => "Cmd+C",
+        PASTE => "Cmd+V",
+        SHOW_MARKDOWN => "Cmd+M",
+        BOLD => "Cmd+B",
+        ITALIC => "Cmd+I",
+        UNDERLINE => "Cmd+U",
+        _ => "",
+    };
+    let id = ui.add(row, ToolButton::new(icon, label).shortcut(shortcut));
     tools.push(Tool { id, command });
+}
+
+/// A sunken cell in the status bar, with a label in it that keeps at least this width.
+fn status_cell<B: Backend>(ui: &mut Ui<B>, row: Id<Row>, width: u32) -> Id<Label> {
+    let face = ui.theme().face;
+    let cell = ui.add(row, Frame::sunken().color(face).padding(3));
+    ui.set_min_size(cell, width, 0);
+    ui.add(cell, Label::plain(""))
 }
 
 fn menus() -> MenuBar {
@@ -321,7 +358,14 @@ fn menus() -> MenuBar {
                 item(m::default_font(), "", DEFAULT_FONT),
             ],
         )
-        .menu(m::tools(), vec![item(m::next_misspelling(), "Cmd+;", NEXT_MISSPELLING)])
+        .menu(
+            m::tools(),
+            vec![
+                item(m::word_count(), "", WORD_COUNT),
+                item(m::spelling(), "", SPELLING),
+                item(m::next_misspelling(), "Cmd+;", NEXT_MISSPELLING),
+            ],
+        )
 }
 
 impl Scrawl {
@@ -395,9 +439,11 @@ impl Scrawl {
         let pane = ui.add(pane_scroll, RichEditor::new(m::markdown()).colors(colors));
 
         let foot = ui.add(root, Stack::new());
-        let page_row = ui.add(foot, Row::new().padding(3).gap(16).align(Align::Center).rule_top());
-        let position = ui.add(page_row, Label::plain(""));
-        let status = ui.add(page_row, Label::plain("").truncate(Truncate::Middle));
+        let page_row = ui.add(foot, Row::new().padding(3).gap(3).align(Align::Center).rule_top());
+        let page_cell = status_cell(ui, page_row, 90);
+        let line_cell = status_cell(ui, page_row, 70);
+        let words_cell = status_cell(ui, page_row, 130);
+        let status = ui.add(page_row, Label::plain("").truncate(Truncate::Middle).end());
         ui.set_flex(status, 1);
 
         let prompt_row = ui.add(foot, Row::new().padding(4).gap(6).rule_top());
@@ -431,7 +477,9 @@ impl Scrawl {
             size,
             fonts,
             status,
-            position,
+            page_cell,
+            line_cell,
+            words_cell,
             foot,
             prompt_label,
             prompt_field,
@@ -460,6 +508,9 @@ impl Scrawl {
             context: None,
             autosave_at: None,
             autosaved: false,
+            saying: false,
+            tool: None,
+            tool_stale: false,
             words: 0,
             reveal: false,
         };
@@ -772,6 +823,7 @@ impl Scrawl {
     }
     /// Shows what the caret's in: the toolbar's state, and the status bar.
     fn sync_status<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.tool_stale = true;
         let (from, to) = self.page_selection(ui);
         let style = self.pending.clone().unwrap_or_else(|| {
             // Selected text shows what its first character is, not what's before it.
@@ -822,14 +874,13 @@ impl Scrawl {
             let chosen = clean::words(&selected).len().to_string();
             ui.intl().format(&m::status_selected(chosen, words))
         };
-        let spot = format!(
-            "{}     {}     {}",
-            ui.intl().format(&m::status_page((page + 1).to_string(), pages.to_string())),
-            ui.intl().format(&m::status_line((line + 1).to_string())),
-            counted
-        );
-        let spot: String = spot.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect();
-        ui.update(self.position, |label, _| label.set_plain(&spot));
+        let shown = |text: String| -> String { text.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect() };
+        let page = shown(ui.intl().format(&m::status_page((page + 1).to_string(), pages.to_string())));
+        let line = shown(ui.intl().format(&m::status_line((line + 1).to_string())));
+        let counted = shown(counted);
+        ui.update(self.page_cell, |label, _| label.set_plain(page));
+        ui.update(self.line_cell, |label, _| label.set_plain(line));
+        ui.update(self.words_cell, |label, _| label.set_plain(counted));
     }
     /// After the text changed: show it, put the selection where it belongs and keep it in view.
     fn changed_text<B: Backend>(&mut self, ui: &mut Ui<B>, selection: Selection) {
@@ -840,7 +891,11 @@ impl Scrawl {
         self.show_after_edit(ui);
     }
     /// Starts the wait before autosaving. Undone back to what's saved, there's nothing to keep.
-    fn note_change<B: Backend>(&mut self, ui: &Ui<B>) {
+    fn note_change<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        // "Saved" isn't true for long.
+        if core::mem::take(&mut self.saying) {
+            ui.update(self.status, |status, _| status.set_plain(""));
+        }
         let now = ui.backend().now();
         self.changed = self.model.source() != self.saved;
         self.autosave_at = self.changed.then_some(now.saturating_add(AUTOSAVE_AFTER));
@@ -1006,28 +1061,25 @@ impl Scrawl {
     /// Goes to the next misspelled word after the caret, and offers what it might be.
     fn next_misspelling<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let (_, start) = self.page_selection(ui);
-        let doc = self.model.doc();
-        let count = doc.blocks.len();
-        let mut found = None;
-        for step in 0..=count {
-            let index = (start.block + step) % count.max(1);
-            let Some(block) = doc.blocks.get(index) else {
-                continue;
-            };
-            let wrong = self.wrong_in(block);
-            let hit = wrong.into_iter().find(|range| step != 0 || range.start >= start.byte);
-            if let Some(range) = hit {
-                found = Some((index, range));
-                break;
-            }
-        }
-        let Some((block, range)) = found else {
+        let found = self.wrong_after(start).or_else(|| self.wrong_after(Place { block: 0, byte: 0 }));
+        let Some((from, to)) = found else {
             return;
         };
-        let (from, to) = (
-            Place { block, byte: range.start },
-            Place { block, byte: range.end },
-        );
+        self.select_on_page(ui, from, to);
+        self.offer_spellings(ui, from, to, None);
+    }
+    /// The first misspelled word at or after this place, not going round to the start.
+    fn wrong_after(&self, start: Place) -> Option<(Place, Place)> {
+        for (block, text) in self.model.doc().blocks.iter().enumerate().skip(start.block) {
+            let hit = self.wrong_in(text).into_iter().find(|range| block != start.block || range.start >= start.byte);
+            if let Some(range) = hit {
+                return Some((Place { block, byte: range.start }, Place { block, byte: range.end }));
+            }
+        }
+        None
+    }
+    /// Selects these on the page and brings them into view.
+    fn select_on_page<B: Backend>(&mut self, ui: &mut Ui<B>, from: Place, to: Place) {
         ui.update(self.page, |page, _| page.set_selection(from, to));
         self.in_pane = false;
         ui.focus(self.page);
@@ -1035,7 +1087,6 @@ impl Scrawl {
         let _ = ui.frame();
         self.reveal_caret(ui);
         let _ = ui.frame();
-        self.offer_spellings(ui, from, to, None);
     }
     /// The context menu for a stretch of text: spellings if it's misspelled, and the clipboard.
     fn offer_spellings<B: Backend>(&mut self, ui: &mut Ui<B>, from: Place, to: Place, at: Option<(i32, i32)>) {
@@ -1111,7 +1162,8 @@ impl Scrawl {
     fn show_foot<B: Backend>(&self, ui: &mut Ui<B>, page: usize) {
         ui.update(self.foot, |foot, _| foot.show(page));
     }
-    fn say<B: Backend>(&self, ui: &mut Ui<B>, message: Option<Msg>) {
+    fn say<B: Backend>(&mut self, ui: &mut Ui<B>, message: Option<Msg>) {
+        self.saying = message.is_some();
         ui.update(self.status, |status, _| match message {
             Some(message) => status.set_message(message),
             None => status.set_plain(""),
@@ -1134,12 +1186,20 @@ impl Scrawl {
         ui.update(self.prompt_label, |l, _| l.set_message(label));
         let start = match (&self.path, prompt) {
             (Some(path), Prompt::Save) => path.clone(),
+            (None, Prompt::Save) => ui.intl().format(&m::new_file_name()),
             _ => String::new(),
         };
-        ui.update(self.prompt_field, |f, cx| f.set_text(cx, &start));
         self.show_foot(ui, PROMPT_PAGE);
         ui.frame().ok();
         ui.focus(self.prompt_field);
+        // The name selected without its extension, so that typing a new one keeps it.
+        let name = name_part(&start);
+        ui.update(self.prompt_field, |f, cx| {
+            f.set_text(cx, &start);
+            if prompt == Prompt::Save {
+                f.select(cx, name);
+            }
+        });
     }
     /// Runs `after` now, or asks first if that would lose unsaved changes.
     fn guarded<B: Backend>(&mut self, ui: &mut Ui<B>, after: After) {
@@ -1210,7 +1270,8 @@ impl Scrawl {
         }
         match self.prompt {
             Some(Prompt::Open) => self.requests.push(Request::Open(path)),
-            Some(Prompt::Save) => self.save_to(path),
+            // Typing the extension as well as the one kept for you still means the one.
+            Some(Prompt::Save) => self.save_to(path.strip_suffix(".md.md").map_or(path.clone(), |stem| format!("{stem}.md"))),
             Some(Prompt::Picture) => self.add_picture(path),
             None => {}
         }
@@ -1303,6 +1364,8 @@ impl Scrawl {
                 }
             }
             NEXT_MISSPELLING => self.next_misspelling(ui),
+            WORD_COUNT => self.ask_for_tool(ToolKind::WordCount),
+            SPELLING => self.ask_for_tool(ToolKind::Spelling),
             ADD_WORD | IGNORE_WORD => self.spelling_command(ui, command),
             command if command >= SUGGESTION => self.spelling_command(ui, command),
             _ => {}
@@ -1348,6 +1411,10 @@ impl Scrawl {
     }
 
     /// Responds to one event from `Ui::wait`. Returns whether the title should change.
+    fn ask_for_tool(&mut self, tool: ToolKind) {
+        self.tool = None;
+        self.requests.push(Request::OpenTool(tool));
+    }
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> bool {
         let before = (self.changed, self.path.clone());
         match event {
@@ -1537,6 +1604,13 @@ impl Scrawl {
         }
         out
     }
+}
+
+/// Which bytes of a path are the file's name, without its directory or extension.
+fn name_part(path: &str) -> Range<usize> {
+    let start = path.rfind('/').map_or(0, |at| at + 1);
+    let end = path[start..].rfind('.').filter(|at| *at > 0).map_or(path.len(), |at| start + at);
+    start..end
 }
 
 fn dim(range: Range<usize>) -> Span {
