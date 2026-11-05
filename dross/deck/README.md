@@ -29,10 +29,14 @@ data phases and EOF, retained Vulkan pixels, later window checks and exact
 wired data. Host job9789298207214cd58f911d43534ceac8 exited0, and stock SteamOS
 return/noBootNext/unchanged BootOrder were verified. Boot114 then accepted
 the current canonical Wi-Fi-only Unix ONET/SSH path with an exact 8 MiB
-upload/download and all four graphics checks. Its isolated desktop/PTY witness
-remains unaccepted; boot116 fixed its moved-handle cleanup but still encountered
-an unattributed closed peer before the shell command. Physical S3 remains
-unaccepted; boot79 passed preparation, RTC arming and checked abort without
+upload/download and all four graphics checks. Boot121 accepted the complete
+canonical Wi-Fi desktop: real GUI input, a fresh computed shell reply, PTY EOF,
+checked child/compositor exits, firmware display restoration and another exact
+8 MiB SSH transfer each way. The bounded compositor queue now flushes writable
+clients before declaring overflow; the original scheduling defect also has a
+CPU reproduction. See `desktop/native/{SESSIONCHECK,WINDOWD-QUEUE}.md` and
+`results/deck-20261104/boot121/`. Physical S3 remains unaccepted; boot79 passed
+preparation, RTC arming and checked abort without
 entering S3. Following Linux's GPU IP ordering improved retained-cycle
 rendering from 1,340 to 6,582–6,721 exact frames per 15 seconds in boot83.
 Post-cycle voltage, power and idle clocks still differ from cold startup,
