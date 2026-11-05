@@ -449,17 +449,21 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     };
     let mut legacy_wait = None;
     let mut nic_wait = None;
-    let mut delivered = None;
+    // What fired. Taking one event per wake made a thousand sockets closing together a thousand passes over them all.
+    let mut delivered = Vec::new();
+    delivered
+        .try_reserve_exact(MAX_CONNECTIONS + 128)
+        .map_err(|_| Error::NoMemory)?;
     if let Some(root) = &legacy {
         crate::wait::Registration::update(
             &mut legacy_wait,
             daemon.queue.as_handle().as_raw(),
             root.as_handle(),
             dross_abi::event::READABLE | dross_abi::event::PEER_CLOSED,
-            None,
+            &[],
         )?;
     }
-    nic.wait(&mut nic_wait, daemon.queue.as_handle().as_raw(), None)?;
+    nic.wait(&mut nic_wait, daemon.queue.as_handle().as_raw(), &[])?;
     sys::channel_write(ready.as_handle().as_raw(), b"ready", &[])?;
     drop(ready);
     sys::log("netd: Netstack3 ready");
@@ -499,7 +503,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         for _ in 0..count {
             let mut c = daemon.connections.pop_front().unwrap();
             daemon.processing = true;
-            if c.wait.as_ref().is_some_and(|wait| Some(wait.id()) == delivered) {
+            if c.wait.as_ref().is_some_and(|wait| delivered.binary_search(&wait.id()).is_ok()) {
                 c.readable = true;
             }
             c.expire_connect(&mut daemon.engine, sys::clock());
@@ -575,12 +579,12 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 queue,
                 root.as_handle(),
                 READABLE | PEER_CLOSED,
-                delivered,
+                &delivered,
             )?;
         } else {
             legacy_wait.take();
         }
-        nic.wait(&mut nic_wait, queue, delivered)?;
+        nic.wait(&mut nic_wait, queue, &delivered)?;
         let mut failed_endpoint = false;
         for p in &mut daemon.providers {
             if crate::wait::Registration::update(
@@ -588,7 +592,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 queue,
                 p.endpoint.as_handle(),
                 PEER_CLOSED | READABLE,
-                delivered,
+                &delivered,
             )
             .is_err()
             {
@@ -607,7 +611,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 queue,
                 f.endpoint.as_handle(),
                 signals,
-                delivered,
+                &delivered,
             )
             .is_err()
             {
@@ -627,7 +631,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                 queue,
                 c.endpoint.as_handle(),
                 signals,
-                delivered,
+                &delivered,
             )
             .is_err()
             {
@@ -637,22 +641,32 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             let bad_watch = c
                 .observer
                 .as_mut()
-                .is_some_and(|o| o.wait(queue, delivered).is_err());
+                .is_some_and(|o| o.wait(queue, &delivered).is_err());
             if bad_watch {
                 c.observer.take();
             }
         }
-        failed_endpoint |= crate::query::wait(&mut daemon, delivered);
+        failed_endpoint |= crate::query::wait(&mut daemon, &delivered);
         if failed_endpoint {
+            // These are armed again, and arming one twice would count as its failure.
+            delivered.clear();
             sys::yield_now();
             continue;
         }
-        delivered = None;
+        delivered.clear();
         match daemon.queue.wait_until(Deadline::at_monotonic_ns(deadline)) {
-            Ok(event) => delivered = Some(event.subscription),
+            Ok(event) => delivered.push(event.subscription),
             Err(Error::TimedOut) => {}
             Err(e) => return Err(e),
         }
+        while !delivered.is_empty() && delivered.len() < delivered.capacity() {
+            match daemon.queue.wait_until(Deadline::IMMEDIATE) {
+                Ok(event) => delivered.push(event.subscription),
+                Err(Error::TimedOut | Error::ShouldWait) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        delivered.sort_unstable();
     }
 }
 
@@ -661,7 +675,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
 fn ipv6_startup(engine: &mut Engine, nic: &mut Ethernet, queue: &EventQueue) -> Result<(), Error> {
     let deadline = sys::after_ms(5000);
     let mut wait = None;
-    let mut delivered = None;
+    let mut delivered = None::<u64>;
     loop {
         let mut more = nic.service(engine)?;
         let p = engine.pump(sys::clock());
@@ -683,7 +697,7 @@ fn ipv6_startup(engine: &mut Engine, nic: &mut Ethernet, queue: &EventQueue) -> 
             sys::yield_now();
             continue;
         }
-        nic.wait(&mut wait, queue.as_handle().as_raw(), delivered)?;
+        nic.wait(&mut wait, queue.as_handle().as_raw(), delivered.as_slice())?;
         delivered = None;
         let wake = engine.next_deadline().unwrap_or(deadline).min(deadline);
         match queue.wait_until(Deadline::at_monotonic_ns(wake)) {

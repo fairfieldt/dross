@@ -28,18 +28,19 @@ impl Registration {
         let id = sys::object_subscribe(queue, source.as_raw(), signals, 0)?;
         Ok(Self { queue, id, signals })
     }
+    /// `delivered` is what the queue just gave, in order.
     pub fn update(
         slot: &mut Option<Self>,
         queue: Handle,
         source: BorrowedHandle<'_, Untyped>,
         signals: u64,
-        delivered: Option<u64>,
+        delivered: &[u64],
     ) -> Result<(), Error> {
         if slot.as_ref().is_some_and(|s| s.signals != signals) {
             slot.take();
         }
         if let Some(s) = slot {
-            if delivered == Some(s.id) {
+            if delivered.binary_search(&s.id).is_ok() {
                 sys::subscription_rearm(queue, s.id)?;
             }
             return Ok(());

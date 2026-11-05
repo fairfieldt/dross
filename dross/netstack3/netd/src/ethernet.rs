@@ -106,7 +106,7 @@ impl Ethernet {
         &self,
         slot: &mut Option<crate::wait::Registration>,
         queue: Handle,
-        delivered: Option<u64>,
+        delivered: &[u64],
     ) -> Result<(), Error> {
         use dross_abi::event::{PEER_CLOSED, READABLE, WRITABLE};
         let signals = READABLE | PEER_CLOSED | if self.tx.is_empty() { 0 } else { WRITABLE };

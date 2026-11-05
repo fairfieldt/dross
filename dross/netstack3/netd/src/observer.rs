@@ -49,7 +49,7 @@ impl Observer {
             wait: Some(wait),
         })
     }
-    pub fn wait(&mut self, queue: Handle, delivered: Option<u64>) -> Result<(), Error> {
+    pub fn wait(&mut self, queue: Handle, delivered: &[u64]) -> Result<(), Error> {
         use dross_abi::event::{PEER_CLOSED, READABLE, WRITABLE};
         let signals = READABLE | PEER_CLOSED | if self.pending.is_some() { WRITABLE } else { 0 };
         crate::wait::Registration::update(

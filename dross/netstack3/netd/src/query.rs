@@ -365,7 +365,7 @@ pub fn refresh_all(d: &mut Daemon) {
         }
     }
 }
-pub fn wait(d: &mut Daemon, delivered: Option<u64>) -> bool {
+pub fn wait(d: &mut Daemon, delivered: &[u64]) -> bool {
     use dross_abi::event::{PEER_CLOSED, READABLE, WRITABLE};
     let queue = d.queue.as_handle().as_raw();
     let mut failed = false;
