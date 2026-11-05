@@ -27,8 +27,11 @@ separately accepted its no-power branch’s data and EOF cleanup. Boot113 accept
 Wi-Fi in the integrated S0 preparation/abort graph, both8MiB-per-direction
 data phases and EOF, retained Vulkan pixels, later window checks and exact
 wired data. Host job9789298207214cd58f911d43534ceac8 exited0, and stock SteamOS
-return/noBootNext/unchanged BootOrder were verified. Current canonical
-Wi-Fi ONET/desktop wiring still needs its own proof. Physical S3 remains
+return/noBootNext/unchanged BootOrder were verified. Boot114 then accepted
+the current canonical Wi-Fi-only Unix ONET/SSH path with an exact 8 MiB
+upload/download and all four graphics checks. Its isolated desktop/PTY witness
+remains unaccepted; boot116 fixed its moved-handle cleanup but still encountered
+an unattributed closed peer before the shell command. Physical S3 remains
 unaccepted; boot79 passed preparation, RTC arming and checked abort without
 entering S3. Following Linux's GPU IP ordering improved retained-cycle
 rendering from 1,340 to 6,582–6,721 exact frames per 15 seconds in boot83.
@@ -129,6 +132,13 @@ Trace settings were restored and no records were lost. Source, capture and
 ownership gaps are archived in
 `results/deck-20261104/linux-s3-reference-110-1/`. Native D3 and S3 remain
 unaccepted.
+
+A separate stock deep-target `pm_test=devices` reference completed normal
+GPU, GFX, SDMA and PSP suspend/resume callbacks with no trace loss. It stopped
+before late/noirq and PCI-core sleep entry; GPU PMCSR was D0 before and after,
+and runtime policy, PM test controls and trace settings were restored. This
+does not prove D0 throughout or establish the native performance-gap cause.
+Evidence is `results/deck-20261104/gpu-devices-reference-1/live-capture-3/`.
 
 ## Hardware and recovery
 
