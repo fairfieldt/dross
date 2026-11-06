@@ -11,6 +11,10 @@ pub fn device_fence() {
     unsafe {
         core::arch::asm!("fence iorw, iorw", options(nostack));
     }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack));
+    }
 }
 
 /// Publish coherent descriptor contents before their ownership/cycle store.
@@ -21,6 +25,10 @@ pub fn dma_release() {
     unsafe {
         core::arch::asm!("fence rw, w", options(nostack));
     }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dmb oshst", options(nostack));
+    }
 }
 
 /// Observe coherent descriptor contents after its ownership/cycle load.
@@ -30,5 +38,66 @@ pub fn dma_acquire() {
     unsafe {
         core::arch::asm!("fence r, rw", options(nostack));
     }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dmb oshld", options(nostack));
+    }
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
+}
+
+/// A 32-bit device register load. On AArch64 this is one plain load, the only form a hypervisor can decode when it
+/// emulates the access; a volatile read may compile to one with write-back.
+#[inline(always)]
+pub fn read32(address: u64) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let value: u32;
+        core::arch::asm!("ldr {v:w}, [{a}]", v = out(reg) value, a = in(reg) address, options(nostack));
+        value
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        (address as *const u32).read_volatile()
+    }
+}
+
+/// A 32-bit device register store. See `read32`.
+#[inline(always)]
+pub fn write32(address: u64, value: u32) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("str {v:w}, [{a}]", v = in(reg) value, a = in(reg) address, options(nostack));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        (address as *mut u32).write_volatile(value)
+    }
+}
+
+/// A 64-bit device register load. See `read32`.
+#[inline(always)]
+pub fn read64(address: u64) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let value: u64;
+        core::arch::asm!("ldr {v}, [{a}]", v = out(reg) value, a = in(reg) address, options(nostack));
+        value
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        (address as *const u64).read_volatile()
+    }
+}
+
+/// A 64-bit device register store. See `read32`.
+#[inline(always)]
+pub fn write64(address: u64, value: u64) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("str {v}, [{a}]", v = in(reg) value, a = in(reg) address, options(nostack));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        (address as *mut u64).write_volatile(value)
+    }
 }
