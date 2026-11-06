@@ -5,12 +5,12 @@
 #![no_main]
 extern crate alloc;
 use alloc::{format, vec};
-use dross_rt::{bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println, protocol::filesystem::{Directory, FileError, open_flags}, sys, Handle};
+use dross_rt::{bootstrap::Bootstrap, deadline::{Deadline, Duration}, owned::OwnedHandle, println, protocol::filesystem::{Directory, FileError, MAX_TRANSFER, open_flags}, sys, Handle};
 use rv_storage::probe::{MARKER_CONTENT, MARKER_PATH};
 dross_rt::main!(main);
 const BOOTS: &str = "boots.txt";
 const LARGE: &str = "large.bin";
-const CHUNK: usize = 64 << 10;
+const CHUNK: usize = MAX_TRANSFER;
 fn fill(chunk: &mut [u8], offset: u64, seed: u64) {
     let mut x = offset ^ seed ^ 0x9e37_79b9_7f4a_7c15;
     for word in chunk.chunks_exact_mut(8) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; word.copy_from_slice(&x.to_le_bytes()); }
@@ -44,7 +44,7 @@ fn run(boot: &Bootstrap) -> Result<(), FileError> {
     if large_bytes != 0 {
         let mut chunk = vec![0; CHUNK];
         let started = sys::clock();
-        let mut large = directory.open(LARGE, open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, end)?;
+        let mut large = directory.open(LARGE, open_flags::READ | open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE, end)?;
         for offset in (0..large_bytes).step_by(CHUNK) {
             fill(&mut chunk, offset, boots);
             large.write_all(offset, &chunk, end)?;
