@@ -3,6 +3,17 @@
 use super::*;
 use atom::display::{Connector, Timing, integer_pixel_pll};
 
+/// Whether this path can drive the mode: within its link and surface limits,
+/// with an exact pixel PLL solution.
+pub fn supports(image: &atom::Image<'_>, mode: Timing) -> bool {
+    mode.clock_10khz <= 16500
+        && mode.width >= 64
+        && mode.width <= 1920
+        && mode.height >= 64
+        && mode.height <= 1200
+        && integer_pixel_pll(image, mode.clock_10khz).is_ok()
+}
+
 pub fn start(
     image: &atom::Image<'_>,
     card: &mut AtomCard<'_>,
@@ -29,14 +40,7 @@ pub fn start(
     // separate; the Unmatched card's UNIPHY1 link B requires DIG3.
     let dig = transmitter * 2 + link;
     let source = [3, 9, 10, 11, 12, 13][dig as usize];
-    assert!(
-        connector.hdmi()
-            && mode.clock_10khz <= 16500
-            && mode.width >= 64
-            && mode.width <= 1920
-            && mode.height >= 64
-            && mode.height <= 1200
-    );
+    assert!(connector.hdmi() && supports(image, mode));
     let pll = integer_pixel_pll(image, mode.clock_10khz).expect("pixel PLL within ROM limits");
     let expected = [
         (4, 1, 2),

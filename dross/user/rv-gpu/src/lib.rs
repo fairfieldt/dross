@@ -444,37 +444,8 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         "I2C command ABI"
     );
     let i2c = atom::execute::Plan::compile(&image, 54).expect("I2C command preflight");
-    let mut args = [0; 16];
-    // One-byte write sets the display's EDID address pointer to zero.
-    args[0] = 50;
-    args[1] = 1 | (0xa0 << 16) | ((line as u32) << 24);
-    i2c.execute(&mut hardware, &mut args)
-        .expect("DDC offset command");
-    println!("rv-gpu: HDMI DDC offset status {}", (args[0] >> 8) & 255);
-    assert_eq!((args[0] >> 8) & 255, 1, "DDC address write");
-    args.fill(0);
-    args[0] = 50;
-    args[1] = (128 << 8) | (0xa0 << 16) | ((line as u32) << 24);
-    let mut edid = [0; 128];
-    i2c.execute_scratch(&mut hardware, &mut args, &mut edid)
-        .expect("DDC read command");
-    println!("rv-gpu: HDMI DDC read status {}", (args[0] >> 8) & 255);
-    assert_eq!((args[0] >> 8) & 255, 1, "DDC EDID read");
-    for (i, chunk) in edid.chunks_exact(16).enumerate() {
-        println!("rv-gpu: EDID {:02x} {:02x?}", i * 16, chunk);
-    }
-    assert_eq!(
-        &edid[..8],
-        &[0, 255, 255, 255, 255, 255, 255, 0],
-        "EDID signature"
-    );
-    assert_eq!(
-        edid.iter().fold(0u8, |s, &v| s.wrapping_add(v)),
-        0,
-        "EDID checksum"
-    );
-    println!("rv-gpu: native HDMI EDID read PASS");
-    let cta = if edid[126] > 0 {
+    let edid = read_edid(&i2c, &mut hardware, line);
+    let cta = if edid.is_some_and(|edid| edid[126] > 0) {
         match atom::ddc::read_cta_extension(&i2c, &mut hardware, line) {
             Ok(cta) => {
                 for (i, chunk) in cta.chunks_exact(16).enumerate() {
@@ -485,7 +456,13 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
             Err(error) => { println!("rv-gpu: CTA read unavailable: {error:?}"); None }
         }
     } else { None };
-    let mode = atom::display::Timing::preferred(&edid).expect("EDID preferred timing");
+    let mode = edid
+        .and_then(|edid| atom::display::Timing::preferred(&edid).ok())
+        .filter(|&mode| scanout::supports(&image, mode))
+        .unwrap_or_else(|| {
+            println!("rv-gpu: no usable EDID; using the default display mode");
+            atom::display::Timing::fallback()
+        });
     let audio = cta.and_then(|cta| match atom::audio::HdmiAudio::new(
         &rom_bytes, 0x1002, 0x68f9, hdmi, mode, &cta,
     ) {
@@ -529,6 +506,45 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         height: mode.height as u32,
         pitch,
     }
+}
+
+/// The sink's EDID base block, or None when nothing answers on DDC or the block
+/// is invalid. A missing monitor is a normal state for this board.
+fn read_edid(
+    i2c: &atom::execute::Plan<'_>,
+    hardware: &mut AtomCard<'_>,
+    line: u8,
+) -> Option<[u8; 128]> {
+    let mut args = [0; 16];
+    // One-byte write sets the display's EDID address pointer to zero.
+    args[0] = 50;
+    args[1] = 1 | (0xa0 << 16) | ((line as u32) << 24);
+    i2c.execute(hardware, &mut args)
+        .expect("DDC offset command");
+    println!("rv-gpu: HDMI DDC offset status {}", (args[0] >> 8) & 255);
+    if (args[0] >> 8) & 255 != 1 {
+        return None;
+    }
+    args.fill(0);
+    args[0] = 50;
+    args[1] = (128 << 8) | (0xa0 << 16) | ((line as u32) << 24);
+    let mut edid = [0; 128];
+    i2c.execute_scratch(hardware, &mut args, &mut edid)
+        .expect("DDC read command");
+    println!("rv-gpu: HDMI DDC read status {}", (args[0] >> 8) & 255);
+    if (args[0] >> 8) & 255 != 1 {
+        return None;
+    }
+    for (i, chunk) in edid.chunks_exact(16).enumerate() {
+        println!("rv-gpu: EDID {:02x} {:02x?}", i * 16, chunk);
+    }
+    if edid[..8] != [0, 255, 255, 255, 255, 255, 255, 0]
+        || edid.iter().fold(0u8, |s, &v| s.wrapping_add(v)) != 0
+    {
+        return None;
+    }
+    println!("rv-gpu: native HDMI EDID read PASS");
+    Some(edid)
 }
 
 /// The only display authority passed to the compositor is this mapped surface.
