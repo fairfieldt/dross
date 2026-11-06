@@ -12,7 +12,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use dross_abi::{EVENT_BATCH_LIMIT, EVENT_QUEUE_LIMIT, Error, event::Event};
 use dross_rt::sys;
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 
 struct SignalState {
     bits: u64,

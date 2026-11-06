@@ -8,15 +8,19 @@ pub fn map_mmio(phys: u64, _: u64) -> u64 {
 // Shared high-half roots are allocated before process creation. Stack guard
 // pages remain unmapped; backing pages and empty tables are released together.
 const STACK_BASE: u64 = 0xffff_fff0_0000_0000;
-const STACK_SLOT: u64 = 17 * 4096;
-static STACK_USED: Mutex<[u64; 120]> = Mutex::new([0; 120]);
+const STACK_PAGES: usize = 20;
+const STACK_SLOT: u64 = (STACK_PAGES as u64 + 1) * 4096;
+// Keep all guarded slots below the kernel heap, even with debug-sized stacks.
+const STACK_WORDS: usize = 97;
+const _: () = assert!(STACK_WORDS as u64 * 64 * STACK_SLOT <= 0x2000_0000);
+static STACK_USED: Mutex<[u64; STACK_WORDS]> = Mutex::new([0; STACK_WORDS]);
 static KERNEL_MAP: Mutex<()> = Mutex::new(());
 pub fn alloc_stack(pages: usize) -> u64 {
     try_alloc_stack(pages).expect("boot stack")
 }
 pub fn try_alloc_stack(pages: usize) -> Result<u64, Error> {
     let _guard = KERNEL_MAP.lock();
-    if pages == 0 || pages > 16 {
+    if pages == 0 || pages > STACK_PAGES {
         return Err(Error::InvalidArgs);
     }
     let mut used = STACK_USED.lock();

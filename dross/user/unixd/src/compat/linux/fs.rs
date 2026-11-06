@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 
 use super::abi;
 use super::sock::{self, Endpoint, Listener};

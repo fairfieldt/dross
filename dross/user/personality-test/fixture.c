@@ -50,7 +50,19 @@ void entry(U *stack) {
         quit(100);
     }
     if (stack[0] > 1 && argv[1][0] == 'c') {
-        U data = 0x12345678; CHECK(call(1000, (U)&data, 0, 0, 0, 0, 0) == 0); CHECK(data == 0xabcdef); quit(0);
+        U data = 0x12345678;
+#if defined(__riscv)
+        U fp = 0x123456789abcdef0UL;
+        __asm__ volatile("fmv.d.x f31, %0; li t0, 0x60; fscsr t0; li tp, 0xfedcba9876543210" : : "r"(fp) : "f31", "t0", "tp");
+#endif
+        CHECK(call(1000, (U)&data, 0, 0, 0, 0, 0) == 0);
+        CHECK(data == 0xabcdef);
+#if defined(__riscv)
+        U value, fcsr, tp;
+        __asm__ volatile("fmv.x.d %0, f31; frcsr %1; mv %2, tp" : "=r"(value), "=r"(fcsr), "=r"(tp));
+        CHECK(value == fp); CHECK(fcsr == 0x60); CHECK(tp == 0xfedcba9876543210UL);
+#endif
+        quit(0);
     }
     long pid = call(GETPID, 0, 0, 0, 0, 0, 0);
     if (stack[0] > 1 && argv[1][0] == 'f') { CHECK(pid == -5); quit(0); }

@@ -1,11 +1,11 @@
 //! A private stopped-caller capability. Every memory/context operation is scoped
 //! to this channel; the server never dereferences a guest virtual address.
+use crate::compat::lock::Mutex;
 use crate::{control::Execution, interrupts::Frame, process::Process};
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
-use dross_abi::{personality as wire, rights};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use dross_abi::{Error, personality as wire, rights};
 use dross_rt::{Handle, sys};
-use spin::Mutex;
 
 struct Owned(Handle);
 impl Drop for Owned {
@@ -26,7 +26,7 @@ struct State {
     replacement: Option<Owned>,
 }
 pub struct Call {
-    reply: Owned,
+    reply: AtomicU32,
     pub request: wire::Request,
     state: Mutex<State>,
     finished: AtomicBool,
@@ -35,7 +35,7 @@ pub struct Call {
 impl Call {
     pub fn new(reply: Handle, request: wire::Request) -> Self {
         Self {
-            reply: Owned(reply),
+            reply: AtomicU32::new(reply.0),
             request,
             state: Mutex::new(State {
                 captured: None,
@@ -45,8 +45,13 @@ impl Call {
             replacement_committed: AtomicBool::new(false),
         }
     }
-    pub fn accept(&self) -> Result<(), i64> {
-        sys::channel_write(self.reply.0, &wire::header(wire::ACCEPT, 0, 0, 0), &[]).map_err(|_| -5)
+    fn reply(&self) -> Handle {
+        Handle(self.reply.load(Ordering::Relaxed))
+    }
+    /// Gives up the reply channel, to finish the call in PERSONALITY_NEXT.
+    pub fn release(&self) -> Handle {
+        self.finished.store(true, Ordering::Release);
+        Handle(self.reply.swap(0, Ordering::Relaxed))
     }
     pub fn completed(&self) -> bool {
         self.finished.load(Ordering::Acquire)
@@ -87,30 +92,50 @@ impl Call {
             }
             return Ok(output);
         }
-        while output.len() < length as usize {
-            let count = (length as usize - output.len()).min(wire::MAX_COPY);
-            sys::channel_write(
-                self.reply.0,
-                &wire::header(wire::READ, 0, address + output.len() as u64, count as u64),
-                &[],
-            )
-            .map_err(|_| -5)?;
-            let mut bytes = alloc::vec![0; 8 + count];
-            let (n, nh) =
-                sys::channel_read(self.reply.0, &mut bytes, &mut [], u64::MAX).map_err(|_| -5)?;
-            if nh != 0 || n < 8 {
-                return Err(-5);
+        output.resize(length as usize, 0);
+        for (index, chunk) in output.chunks_mut(wire::MAX_COPY).enumerate() {
+            let at = address + (index * wire::MAX_COPY) as u64;
+            match sys::raw(
+                dross_abi::sys::PERSONALITY_READ,
+                [
+                    self.reply().0 as u64,
+                    at,
+                    chunk.as_mut_ptr() as u64,
+                    chunk.len() as u64,
+                    0,
+                    0,
+                ],
+            ) {
+                Ok(_) => {}
+                Err(Error::WrongType) => self.read_through_caller(at, chunk)?,
+                Err(error) => return Err(copy_status(error)),
             }
-            let status = i64::from_le_bytes(bytes[..8].try_into().unwrap());
-            if status != 0 {
-                return Err(status);
-            }
-            if n != 8 + count {
-                return Err(-5);
-            }
-            output.extend_from_slice(&bytes[8..]);
         }
         Ok(output)
+    }
+    /// What the kernel can't copy from here: the stopped caller faults it in itself.
+    fn read_through_caller(&self, address: u64, output: &mut [u8]) -> Result<(), i64> {
+        sys::channel_write(
+            self.reply(),
+            &wire::header(wire::READ, 0, address, output.len() as u64),
+            &[],
+        )
+        .map_err(|_| -5)?;
+        let mut bytes = alloc::vec![0; 8 + output.len()];
+        let (n, nh) =
+            sys::channel_read(self.reply(), &mut bytes, &mut [], u64::MAX).map_err(|_| -5)?;
+        if nh != 0 || n < 8 {
+            return Err(-5);
+        }
+        let status = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        if status != 0 {
+            return Err(status);
+        }
+        if n != 8 + output.len() {
+            return Err(-5);
+        }
+        output.copy_from_slice(&bytes[8..]);
+        Ok(())
     }
     pub fn write(&self, address: u64, bytes: &[u8]) -> Result<(), i64> {
         if bytes.len() > 64 << 20 {
@@ -137,25 +162,38 @@ impl Call {
             return Ok(());
         }
         for (index, chunk) in bytes.chunks(wire::MAX_COPY).enumerate() {
-            let mut message = wire::header(
-                wire::WRITE,
-                0,
-                address + (index * wire::MAX_COPY) as u64,
-                chunk.len() as u64,
-            )
-            .to_vec();
-            message.extend_from_slice(chunk);
-            sys::channel_write(self.reply.0, &message, &[]).map_err(|_| -5)?;
-            let mut status = [0; 8];
-            let (n, nh) =
-                sys::channel_read(self.reply.0, &mut status, &mut [], u64::MAX).map_err(|_| -5)?;
-            if n != 8 || nh != 0 {
-                return Err(-5);
+            let at = address + (index * wire::MAX_COPY) as u64;
+            match sys::raw(
+                dross_abi::sys::PERSONALITY_WRITE,
+                [
+                    self.reply().0 as u64,
+                    at,
+                    chunk.as_ptr() as u64,
+                    chunk.len() as u64,
+                    0,
+                    0,
+                ],
+            ) {
+                Ok(_) => {}
+                Err(Error::WrongType) => self.write_through_caller(at, chunk)?,
+                Err(error) => return Err(copy_status(error)),
             }
-            let status = i64::from_le_bytes(status);
-            if status != 0 {
-                return Err(status);
-            }
+        }
+        Ok(())
+    }
+    fn write_through_caller(&self, address: u64, chunk: &[u8]) -> Result<(), i64> {
+        let mut message = wire::header(wire::WRITE, 0, address, chunk.len() as u64).to_vec();
+        message.extend_from_slice(chunk);
+        sys::channel_write(self.reply(), &message, &[]).map_err(|_| -5)?;
+        let mut status = [0; 8];
+        let (n, nh) =
+            sys::channel_read(self.reply(), &mut status, &mut [], u64::MAX).map_err(|_| -5)?;
+        if n != 8 || nh != 0 {
+            return Err(-5);
+        }
+        let status = i64::from_le_bytes(status);
+        if status != 0 {
+            return Err(status);
         }
         Ok(())
     }
@@ -163,11 +201,11 @@ impl Call {
         let mut state = self.state.lock();
         self.check_live()?;
         if state.captured.is_none() {
-            sys::channel_write(self.reply.0, &wire::header(wire::CAPTURE, 0, 0, 0), &[])
+            sys::channel_write(self.reply(), &wire::header(wire::CAPTURE, 0, 0, 0), &[])
                 .map_err(|_| -5)?;
             let mut bytes = [0; 8 + dross_abi::task::CONTEXT_BYTES];
             let mut handles = [Handle(0); 4];
-            let (n, nh) = sys::channel_read(self.reply.0, &mut bytes, &mut handles, u64::MAX)
+            let (n, nh) = sys::channel_read(self.reply(), &mut bytes, &mut handles, u64::MAX)
                 .map_err(|_| -5)?;
             let mut owned = handles[..nh].iter().copied().map(Owned).collect::<Vec<_>>();
             if n != bytes.len()
@@ -216,7 +254,7 @@ impl Call {
         let _guard = self.state.lock();
         self.check_live()?;
         sys::channel_write(
-            self.reply.0,
+            self.reply(),
             &wire::header(wire::COMPLETE, value, 0, 0),
             &[],
         )
@@ -228,7 +266,7 @@ impl Call {
         let _guard = self.state.lock();
         self.check_live()?;
         sys::channel_write(
-            self.reply.0,
+            self.reply(),
             &wire::header(wire::EXIT, code as u64, process as u64, 0),
             &[],
         )
@@ -279,7 +317,7 @@ impl Call {
                 }
             }
         }
-        if sys::channel_write(self.reply.0, &message, &handles).is_err() {
+        if sys::channel_write(self.reply(), &message, &handles).is_err() {
             for h in handles {
                 let _ = sys::close(h);
             }
@@ -288,7 +326,7 @@ impl Call {
         if operation == wire::REPLACE {
             let mut status = [0; 8];
             let (count, handles) =
-                sys::channel_read(self.reply.0, &mut status, &mut [], u64::MAX).map_err(|_| -5)?;
+                sys::channel_read(self.reply(), &mut status, &mut [], u64::MAX).map_err(|_| -5)?;
             if count != 8 || handles != 0 || i64::from_le_bytes(status) != 0 {
                 return Err(-5);
             }
@@ -330,5 +368,19 @@ impl Call {
         snapshot: Option<&Execution>,
     ) -> Result<(), i64> {
         self.terminal(wire::REPLACE, Some(process.handle()), frame, tls, snapshot)
+    }
+}
+impl Drop for Call {
+    fn drop(&mut self) {
+        let reply = self.reply();
+        if reply.0 != 0 {
+            let _ = sys::close(reply);
+        }
+    }
+}
+fn copy_status(error: Error) -> i64 {
+    match error {
+        Error::PeerClosed | Error::BadHandle => -5,
+        _ => -14,
     }
 }

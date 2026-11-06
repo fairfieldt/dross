@@ -29,18 +29,24 @@ services continue to use fsd/netd's existing channel protocols.
 
 Privileged mount, network-registration, image-lookup, and publication requests
 carry a real System WRITE proof capability. A reserved request number alone
-never grants administrative authority. Caller process/thread identities are
-checked against native capability metadata before selecting existing Unix state.
+never grants administrative authority. A call selects existing Unix state by its
+process/thread identities only if the kernel attests the request came from its
+forwarding path; any other request, and the first call of a thread not yet known
+here, has its identities checked against native capability metadata from CAPTURE.
 
 ## Execution boundary
 
 `abi/src/personality.rs` defines the transport. Every stopped caller receives a
-fresh reply channel. READ/WRITE commands copy bounded chunks through the native
-kernel, so the daemon never dereferences a guest virtual address. CAPTURE returns
-the current user register context, an immutable kernel-owned FPU snapshot, and
-native process/thread/account capabilities. RESUME installs a validated user
-context; REPLACE atomically installs a prepared address space and context. User
-selectors and privileged flags remain under kernel control.
+fresh reply channel, and a forwarded call carries the caller's register context.
+PERSONALITY_READ/WRITE copy bounded chunks through the native kernel with the
+authority of that channel, so the daemon never dereferences a guest virtual
+address and the caller stays stopped. Device memory and pages that have to be
+faulted in are left to READ/WRITE commands, which the stopped caller performs
+itself. CAPTURE returns the current user register context, an immutable
+kernel-owned FPU snapshot, and native process/thread/account capabilities. A call
+that leaves the context alone finishes with COMPLETE and a value; RESUME installs
+a validated user context; REPLACE atomically installs a prepared address space and
+context. User selectors and privileged flags remain under kernel control.
 
 Initial ELF interpretation, dynamic-interpreter lookup, shebang processing,
 argument/environment packing, and auxiliary-vector construction run in the
@@ -57,17 +63,38 @@ interrupts request a supervisor upcall even for a task running without syscalls.
 FPU restoration uses sealed snapshots; writable guest signal frames cannot
 supply privileged execution state.
 
-A dynamic native worker queue allows one blocked Unix call to coexist with
+Workers wait on the service channel directly, and one call at a time wakes one
+of them, preferably on the caller's CPU, where it runs as soon as the caller
+blocks. Each CPU keeps a worker waiting, so one blocked Unix call coexists with
 other callers. Native status watchers retain live proxy state and release it
 when tasks exit, while Unix parents retain only the zombies they can reap.
 Object/account charges for retained Unix resources remain tied to the guest's
 backing budget; transient supervisor transport belongs to the service budget.
 
-A call starts with a bounded acceptance deadline. ACCEPT permits a genuinely
-blocking transaction to wait while the service remains alive. A private reply
-channel prevents a late reply from completing another call. Service death and
+A call starts with a bounded acceptance deadline. PERSONALITY_NEXT taking the
+request, or an ACCEPT from a server that reads the channel itself, permits a
+genuinely blocking transaction to wait while the service remains alive. A private
+reply channel prevents a late reply from completing another call. Service death and
 malformed replies never cause a syscall to be executed again. Native termination
 remains available if the supervisor fails.
+
+## Cost of a forwarded call
+
+A forwarded call costs a kernel entry, a switch to a worker, the work, and a switch back. Measured on the LCD Steam Deck
+with `results/deck-20261105-power/ub.c`, p50, where each sample also includes the benchmark's own clock reads:
+
+| Call | In-kernel, before this service | First unixd | Now |
+|---|---|---|---|
+| getpid | 0.9 us | 242 us | 21 us |
+| clock_gettime | 1.0 us | 341 us | 23 us |
+| pipe write+read | 2.2 us | 461 us | 38 us |
+| Unix stream round trip | 10.8 us | 601 us | 70 us |
+| mmap+munmap 4 KiB | 10 us | 421 us | 42 us |
+
+`oscar-dpmcheck` frames in 15 s on the same Deck: about 8830, 1018 to 1321, and 4329 to 5427 (`ub-old`, `main-cold`, `dc-p`,
+`ub-fix`). It makes about 40 calls per frame, so the remaining gap is the next thing to measure. Three real S3 cycles passed
+with this path (`dc-u`). A run with the USB disk mounted failed once in three (`usb-s3-b`); its log stops at USB suspend
+and the cause is not established. KVM measurements are in `results/unixd-perf-20261105/`.
 
 ## Validation
 
@@ -85,8 +112,9 @@ runs QEMU at low CPU/I/O priority, and saves its output under
 
 It covers concurrent callers, fork/exec inheritance, malformed ELF rollback,
 static and dynamic loading, TLS and dlopen, mapping/descriptor rights, failed
-copies, service failure, expired reply channels, saved registers/FPU state,
-CPU upcalls, and atomic execution replacement. It also runs the existing
+copies, copies that leave the caller stopped, forged requests, service failure,
+expired reply channels, saved registers/FPU state, CPU upcalls, and atomic
+execution replacement. It also runs the existing
 29-check Rust/musl compatibility program through the userspace server.
 
 The separate `unix/` regression harness exercises the BusyBox/Dropbear Unix and

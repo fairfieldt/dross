@@ -437,3 +437,11 @@ pub fn process_icache(process: Handle, start: u64, end: u64) -> Result<()> {
 pub fn process_barrier(process: Handle) -> Result<()> {
     syscall(n::PROCESS_BARRIER,[process.0 as u64,0,0,0,0,0]).map(|_|())
 }
+
+/// Finish a forwarded call with `value` if there is one, then wait for the next message. Bytes, handles, and
+/// whether the kernel's forwarding path wrote it.
+pub fn personality_next(service: Handle, finish: Option<(Handle, u64)>, bytes: &mut [u8], handles: &mut [Handle]) -> Result<(usize, usize, bool)> {
+    let (reply, value) = finish.map_or((0, 0), |(reply, value)| (reply.0 as u64, value));
+    let result = syscall(n::PERSONALITY_NEXT, [service.0 as u64, reply, value, bytes.as_mut_ptr() as u64, bytes.len() as u64 | (handles.len() as u64) << 32, handles.as_mut_ptr() as u64])?;
+    Ok((result as u32 as usize, ((result >> 32) & 0xffff) as usize, result & dross_abi::personality::NEXT_FORWARDED != 0))
+}

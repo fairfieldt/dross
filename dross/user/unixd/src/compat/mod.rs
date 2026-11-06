@@ -7,6 +7,7 @@ pub mod interrupts;
 pub mod ipc;
 pub(crate) mod lifecycle;
 pub mod linux;
+pub mod lock;
 pub mod log;
 pub mod mem;
 pub mod memory;

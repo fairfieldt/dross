@@ -2,7 +2,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use dross_abi::Error;
 use dross_rt::{Handle, sys};
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 pub const METADATA_BYTES: u64 = 128;
 pub struct Account {
     handle: Handle,

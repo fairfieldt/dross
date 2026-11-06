@@ -75,6 +75,8 @@ pub struct Message {
     pub bytes: Vec<u8>,
     pub handles: Vec<Entry>,
     _charge: Option<crate::account::Charge>,
+    /// Written by the forwarding path; user messages can't set this.
+    pub forwarded: bool,
 }
 impl Message {
     pub fn new(bytes: Vec<u8>, handles: Vec<Entry>) -> Self {
@@ -82,6 +84,7 @@ impl Message {
             bytes,
             handles,
             _charge: None,
+            forwarded: false,
         }
     }
 
@@ -93,6 +96,17 @@ impl Message {
     ) -> Result<Self, Error> {
         let mut message = Self::new(bytes, handles);
         message.fund(account)?;
+        Ok(message)
+    }
+
+    /// A forwarded call for the service: bytes and reply channel come from the kernel.
+    pub fn forwarded(
+        bytes: Vec<u8>,
+        reply: Arc<ChannelEnd>,
+        account: Arc<crate::account::Account>,
+    ) -> Result<Self, Error> {
+        let mut message = Self::funded(bytes, alloc::vec![Entry::new(Object::Channel(reply))], account)?;
+        message.forwarded = true;
         Ok(message)
     }
 
@@ -128,6 +142,9 @@ struct Pair {
     sides: [WaitCell<Side>; 2],
     closed: [AtomicBool; 2],
     signals: [Arc<crate::events::Signals>; 2],
+    /// On a forwarded call's reply pair, the caller stopped behind it.
+    caller: Option<Arc<crate::process::Process>>,
+    accepted: AtomicBool,
 }
 
 pub struct ChannelEnd {
@@ -167,6 +184,8 @@ impl ChannelEnd {
                 crate::events::Signals::new(dross_abi::event::WRITABLE),
                 crate::events::Signals::new(dross_abi::event::WRITABLE),
             ],
+            caller: None,
+            accepted: AtomicBool::new(false),
         });
         let a = Arc::new(ChannelEnd {
             pair: pair.clone(),
@@ -179,6 +198,48 @@ impl ChannelEnd {
         *pair.ends.lock() = [Arc::downgrade(&a), Arc::downgrade(&b)];
         registry.push(Arc::downgrade(&pair));
         Ok((a, b))
+    }
+    /// A forwarded call's reply pair. The collector need not know it: the caller's
+    /// end stays on the caller's kernel stack, and only that end writes to the
+    /// other, with no channels or composed memory, so no cycle can pass through.
+    pub fn try_call_pair(
+        account: Arc<crate::account::Account>,
+        caller: Arc<crate::process::Process>,
+    ) -> Result<(Arc<ChannelEnd>, Arc<ChannelEnd>), Error> {
+        let charge = account.reserve(1024)?;
+        let side = || WaitCell::try_new(Side { queue: VecDeque::new(), bound: None });
+        let pair = Arc::new(Pair {
+            ends: Mutex::new([Weak::new(), Weak::new()]),
+            _charge: charge,
+            sides: [side()?, side()?],
+            closed: [AtomicBool::new(false), AtomicBool::new(false)],
+            signals: [
+                crate::events::Signals::new(dross_abi::event::WRITABLE),
+                crate::events::Signals::new(dross_abi::event::WRITABLE),
+            ],
+            caller: Some(caller),
+            accepted: AtomicBool::new(false),
+        });
+        let a = Arc::new(ChannelEnd {
+            pair: pair.clone(),
+            side: 0,
+        });
+        let b = Arc::new(ChannelEnd { pair, side: 1 });
+        Ok((a, b))
+    }
+    /// The caller stopped behind this reply channel, while it is.
+    pub fn caller(&self) -> Result<&Arc<crate::process::Process>, Error> {
+        let caller = self.pair.caller.as_ref().ok_or(Error::WrongType)?;
+        if self.peer_closed() {
+            return Err(Error::PeerClosed);
+        }
+        Ok(caller)
+    }
+    pub fn accepted(&self) -> bool {
+        self.pair.accepted.load(Ordering::Acquire)
+    }
+    pub fn accept(&self) {
+        self.pair.accepted.store(true, Ordering::Release);
     }
     pub fn pair() -> (Arc<ChannelEnd>, Arc<ChannelEnd>) {
         Self::try_pair().expect("boot channel allocation")
@@ -209,9 +270,10 @@ impl ChannelEnd {
         if let Err(error) = m.fund(crate::account::current()) {
             return Err((error, m));
         }
-        let graph = GRAPH.lock();
+        let moved = !m.forwarded && m.handles.iter().any(traced);
+        let graph = self.pair.caller.is_none().then(|| GRAPH.lock());
         let mut m = Some(m);
-        let bound = self.pair.sides[self.peer()].update(|s| {
+        let bound = self.pair.sides[self.peer()].update_one(|s| {
             // Serialize the close check with draining this queue in Drop. Otherwise a
             // writer can enqueue handles after the last reader has drained it.
             if self.pair.closed[self.peer()].load(Ordering::Acquire) {
@@ -235,6 +297,9 @@ impl ChannelEnd {
             Ok(None) => {}
             Err(e) => return Err((e, m.unwrap())),
         }
+        if moved {
+            EDGES_CHANGED.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -246,11 +311,12 @@ impl ChannelEnd {
         deadline_tsc: u64,
     ) -> Result<Message, ReadError> {
         let closed = &self.pair.closed[self.peer()];
-        let r = self.pair.sides[self.side].wait_serialized(deadline_tsc, true, &GRAPH, |s| match s
-            .queue
-            .front()
-        {
+        let cell = &self.pair.sides[self.side];
+        // A write wakes one reader, which may leave more than it takes.
+        let mut more = false;
+        let take = |s: &mut Side| match s.queue.front() {
             Some(m) if m.bytes.len() > max_bytes || m.handles.len() > max_handles => {
+                more = true;
                 Some(Err(ReadError::TooSmall(m.bytes.len(), m.handles.len())))
             }
             Some(_) => {
@@ -258,6 +324,8 @@ impl ChannelEnd {
                 if s.queue.is_empty() {
                     s.queue = VecDeque::new();
                     self.pair.signals[self.side].set(dross_abi::event::READABLE, 0);
+                } else {
+                    more = true;
                 }
                 if !self.pair.closed[self.peer()].load(Ordering::Acquire) {
                     self.pair.signals[self.peer()]
@@ -267,7 +335,15 @@ impl ChannelEnd {
             }
             None if closed.load(Ordering::Acquire) => Some(Err(ReadError::PeerClosed)),
             None => None,
-        });
+        };
+        let r = if self.pair.caller.is_some() {
+            cell.wait(deadline_tsc, take)
+        } else {
+            cell.wait_serialized(deadline_tsc, true, &GRAPH, take)
+        };
+        if more {
+            cell.update_one(|_| ());
+        }
         match r {
             Ok(r) => r,
             Err(e) => Err(ReadError::Wait(e)),
@@ -289,7 +365,7 @@ impl ChannelEnd {
 impl Drop for ChannelEnd {
     fn drop(&mut self) {
         // Messages still queued here go (with their handles) outside the lock.
-        let graph = GRAPH.lock();
+        let graph = self.pair.caller.is_none().then(|| GRAPH.lock());
         let left = self.pair.sides[self.side].with(|s| {
             self.pair.closed[self.side].store(true, Ordering::Release);
             self.pair.signals[self.peer()].set(
@@ -299,6 +375,9 @@ impl Drop for ChannelEnd {
             core::mem::take(&mut s.queue)
         });
         drop(graph);
+        if left.iter().any(|m| m.handles.iter().any(traced)) {
+            COLLECTION_REQUESTED.store(true, Ordering::Release);
+        }
         drop(left);
         let bound = self.pair.sides[self.peer()].update(|s| s.bound.clone());
         if let Some((n, bits)) = bound {
@@ -313,6 +392,36 @@ impl Drop for ChannelEnd {
 /// Scratch allocation failure leaves all queues intact.
 static COLLECTION_REQUESTED: AtomicBool = AtomicBool::new(false);
 static COLLECTING: AtomicBool = AtomicBool::new(false);
+/// A message queued a capability the collector follows since the last close.
+static EDGES_CHANGED: AtomicBool = AtomicBool::new(false);
+fn traced(entry: &Entry) -> bool {
+    match &entry.object {
+        Object::Channel(_) => true,
+        Object::Memory(memory) => memory.has_children(),
+        _ => false,
+    }
+}
+/// Every cycle passes through a queued channel or composed memory, and only the
+/// loss of an outside reference can orphan one. A trace visits every channel in
+/// the system, too much for the closes that cannot do either: results/unixd-perf-20261105.
+/// The request is served before the closing system call returns.
+pub fn closing(entry: &Entry) {
+    let orphans = match &entry.object {
+        Object::Channel(end) => Arc::strong_count(end) > 1,
+        Object::Memory(memory) => memory.has_children(),
+        Object::Process(process) => Arc::strong_count(process) == 1,
+        Object::Thread(thread) => Arc::strong_count(thread) == 1,
+        Object::Execution(_)
+        | Object::Charge(_)
+        | Object::Notification(_)
+        | Object::Account(_)
+        | Object::Resource(_) => false,
+        _ => true,
+    };
+    if EDGES_CHANGED.swap(false, Ordering::AcqRel) || orphans {
+        COLLECTION_REQUESTED.store(true, Ordering::Release);
+    }
+}
 pub fn has_deferred() -> bool {
     COLLECTION_REQUESTED.load(Ordering::Acquire) && !COLLECTING.load(Ordering::Acquire)
 }

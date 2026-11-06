@@ -581,7 +581,7 @@ impl AddressSpace {
         drop(new);
         drop(old);
         x86_64::instructions::tlb::flush_all();
-        shootdown(self.cpus.load(Ordering::Relaxed));
+        shootdown(self.cached_on());
     }
 
     pub fn pml4(&self) -> u64 {
@@ -589,7 +589,16 @@ impl AddressSpace {
     }
 
     pub fn loaded_on(&self, cpu: u32) {
-        self.cpus.fetch_or(1 << cpu, Ordering::Relaxed);
+        self.cpus.fetch_or(1 << cpu, Ordering::SeqCst);
+    }
+    pub fn unloaded_on(&self, cpu: u32) {
+        self.cpus.fetch_and(!(1 << cpu), Ordering::SeqCst);
+    }
+    /// The CPUs that may have translations of this space cached. A CPU sets its bit before it loads the root, and that
+    /// load must see whatever the caller changed: the fence is against the caller's page table writes.
+    fn cached_on(&self) -> u64 {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.cpus.load(Ordering::SeqCst)
     }
 
     fn mapper(&self) -> OffsetPageTable<'static> {
@@ -1117,7 +1126,7 @@ impl AddressSpace {
     /// `inner` held, since another CPU may be spinning on it with interrupts off and couldn't take the IPI.
     fn finish(&self, addr: u64, len: u64, removed: Vec<Mapping>) {
         let batch = self.prune_tables(addr, addr + len);
-        shootdown(self.cpus.load(Ordering::Acquire));
+        shootdown(self.cached_on());
         self.release_tables(batch);
         drop(removed);
     }
@@ -1375,6 +1384,65 @@ impl AddressSpace {
 
     /// Copy controlled task memory without loading that task's CR3. The mapping
     /// lock covers validation and copying; pagers run only after it is released.
+    /// A copy for a stopped caller without its help, with the checks of `with_user`. WrongType if the caller has to do
+    /// this itself: device memory the direct map doesn't cover, or a page to fault in, which would otherwise wait for
+    /// a pager on a thread of whoever asked.
+    pub fn copy_resident(&self, ptr: u64, bytes: &mut [u8], write: bool) -> Result<(), Error> {
+        let end = ptr.checked_add(bytes.len() as u64).ok_or(Error::InvalidArgs)?;
+        let need = if write { vm::WRITE } else { vm::READ };
+        let inner = self.inner.lock();
+        let mut at = ptr;
+        let (&first, _) = inner.mappings.range(..=ptr).next_back().ok_or(Error::InvalidArgs)?;
+        for (&start, mapping) in inner.mappings.range(first..) {
+            if start > at {
+                return Err(Error::InvalidArgs);
+            }
+            let memory = mapping.mem.as_ref().ok_or(Error::InvalidArgs)?;
+            if mapping.flags & need == 0 || (write && !memory.writable()) {
+                return Err(Error::InvalidArgs);
+            }
+            if !memory.is_ram() {
+                return Err(Error::WrongType);
+            }
+            at = start + mapping.len;
+            if at >= end {
+                break;
+            }
+        }
+        if at < end {
+            return Err(Error::InvalidArgs);
+        }
+        let mut at = ptr;
+        // Nothing is copied until every page is known to be here.
+        while at < end {
+            let (&start, mapping) = inner.mappings.range(..=at).next_back().unwrap();
+            let offset = mapping.offset + at - start;
+            if mapping.mem.as_ref().unwrap().page_phys((offset / PAGE) as usize) == 0 {
+                return Err(Error::WrongType);
+            }
+            at += (PAGE - offset % PAGE).min(end - at);
+        }
+        let mut at = ptr;
+        let mut done = 0;
+        while at < end {
+            let (&start, mapping) = inner.mappings.range(..=at).next_back().unwrap();
+            let offset = mapping.offset + at - start;
+            let count = (PAGE - offset % PAGE).min(end - at).min(start + mapping.len - at) as usize;
+            let phys = mapping.mem.as_ref().unwrap().page_phys((offset / PAGE) as usize);
+            let remote = mem::virt(phys + offset % PAGE) as *mut u8;
+            // SAFETY: the mappings stay valid while this lock is held, and remote is in one resident, permitted page of RAM.
+            unsafe {
+                if write {
+                    core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), remote, count);
+                } else {
+                    core::ptr::copy_nonoverlapping(remote, bytes[done..].as_mut_ptr(), count);
+                }
+            }
+            at += count as u64;
+            done += count;
+        }
+        Ok(())
+    }
     pub fn copy_remote(&self, ptr: u64, bytes: &mut [u8], write: bool) -> Result<(), Error> {
         if bytes.is_empty() {
             return Ok(());

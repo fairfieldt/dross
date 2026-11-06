@@ -93,23 +93,20 @@ pub fn decode(bytes: &[u8]) -> Result<Context, Error> {
 pub fn validate(context: &Context) -> Result<(), Error> {
     arch::validate_registers(&context.registers, context.tls)
 }
-
-pub fn encode(frame: &Frame) -> alloc::vec::Vec<u8> {
-    // Frame is repr(C) and exactly REGISTER_WORDS initialized target-native u64s.
-    let words =
-        unsafe { core::slice::from_raw_parts(frame as *const Frame as *const u64, REGISTER_WORDS) };
-    let mut bytes = words
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect::<alloc::vec::Vec<_>>();
+pub fn encode(frame: &Frame, bytes: &mut alloc::vec::Vec<u8>) {
+    // SAFETY: the native frame begins with REGISTER_WORDS initialized integer words.
+    // RV private trap padding and FP state follow that prefix and are never serialized.
+    let words = unsafe {
+        core::slice::from_raw_parts(frame as *const Frame as *const u64, REGISTER_WORDS)
+    };
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
     #[cfg(target_arch = "riscv64")]
     let tls = frame.x[4];
     #[cfg(target_arch = "x86_64")]
-    let tls = crate::sched::current()
-        .fs_base
-        .load(core::sync::atomic::Ordering::Relaxed);
+    let tls = crate::sched::current().fs_base.load(core::sync::atomic::Ordering::Relaxed);
     bytes.extend_from_slice(&tls.to_le_bytes());
-    bytes
 }
 pub fn apply(frame: &mut Frame, context: &Context) {
     let mut registers = context.registers;

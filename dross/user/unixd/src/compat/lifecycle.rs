@@ -3,7 +3,7 @@ use crate::ipc::Notification;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use dross_abi::Error;
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 struct State<T> {
     target: Mutex<Option<Arc<T>>>,
     cancelled: AtomicBool,

@@ -110,6 +110,7 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
         v @ 0..32 => fatal(f, EXCEPTIONS[v as usize]),
         TIMER => {
             apic::TIMER_IRQS[cpu::index() as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            apic::timer_fired();
             apic::eoi();
             sched::timer_interrupt();
         }

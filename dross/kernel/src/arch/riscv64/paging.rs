@@ -124,7 +124,7 @@ pub struct AddressSpace {
     account: Arc<crate::account::Account>,
     tables: Mutex<Vec<TableAllocation>>,
     inner: Mutex<Inner>,
-    /// CPUs that have had this space loaded (TLB shootdowns go to them).
+    /// CPUs that may cache this space. RV shootdowns still conservatively broadcast.
     cpus: AtomicU64,
 }
 
@@ -318,7 +318,7 @@ impl AddressSpace {
         drop(new);
         drop(old);
         serve_shootdown();
-        shootdown(self.cpus.load(Ordering::Relaxed));
+        shootdown(self.cached_on());
         sync_icache();
     }
 
@@ -327,7 +327,15 @@ impl AddressSpace {
     }
 
     pub fn loaded_on(&self, cpu: u32) {
-        self.cpus.fetch_or(1 << cpu, Ordering::Relaxed);
+        self.cpus.fetch_or(1 << cpu, Ordering::SeqCst);
+    }
+    /// The scheduler has loaded another root and completed its local sfence.vma.
+    pub fn unloaded_on(&self, cpu: u32) {
+        self.cpus.fetch_and(!(1 << cpu), Ordering::SeqCst);
+    }
+    fn cached_on(&self) -> u64 {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.cpus.load(Ordering::SeqCst)
     }
 
     fn allocate_table(&self) -> Result<u64, Error> {
@@ -388,7 +396,7 @@ impl AddressSpace {
             }
         }
         if changed {
-            shootdown(self.cpus.load(Ordering::Acquire));
+            shootdown(self.cached_on());
             if m.flags & vm::EXECUTE != 0 {
                 sync_icache();
             }
@@ -827,7 +835,7 @@ impl AddressSpace {
     /// `inner` held, since another CPU may be spinning on it with interrupts off and couldn't take the IPI.
     fn finish(&self, addr: u64, len: u64, removed: Vec<Mapping>) {
         let batch = self.prune_tables(addr, addr + len);
-        shootdown(self.cpus.load(Ordering::Acquire));
+        shootdown(self.cached_on());
         self.release_tables(batch);
         drop(removed);
     }
@@ -1083,7 +1091,70 @@ impl AddressSpace {
         }
     }
 
-    /// Copy controlled task memory without loading that task's CR3. The mapping
+    /// Copy resident RAM without switching roots or waiting on the caller's pager.
+    /// Device or nonresident memory needs the stopped caller's assistance.
+    pub fn copy_resident(&self, ptr: u64, bytes: &mut [u8], write: bool) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = ptr.checked_add(bytes.len() as u64)
+            .filter(|&end| end <= USER_TOP)
+            .ok_or(Error::InvalidArgs)?;
+        let need = if write { vm::WRITE } else { vm::READ };
+        let inner = self.inner.lock();
+        let mut at = ptr;
+        let (&first, _) = inner.mappings.range(..=ptr).next_back().ok_or(Error::InvalidArgs)?;
+        for (&start, mapping) in inner.mappings.range(first..) {
+            if start > at {
+                return Err(Error::InvalidArgs);
+            }
+            let memory = mapping.mem.as_ref().ok_or(Error::InvalidArgs)?;
+            if mapping.flags & need == 0 || (write && !memory.writable()) {
+                return Err(Error::InvalidArgs);
+            }
+            if !memory.is_ram() {
+                return Err(Error::WrongType);
+            }
+            at = start + mapping.len;
+            if at >= end {
+                break;
+            }
+        }
+        if at < end {
+            return Err(Error::InvalidArgs);
+        }
+        let mut at = ptr;
+        // Nothing is copied until every page is known to be here.
+        while at < end {
+            let (&start, mapping) = inner.mappings.range(..=at).next_back().unwrap();
+            let offset = mapping.offset + at - start;
+            if mapping.mem.as_ref().unwrap().page_phys((offset / PAGE) as usize) == 0 {
+                return Err(Error::WrongType);
+            }
+            at += (PAGE - offset % PAGE).min(end - at).min(start + mapping.len - at);
+        }
+        let mut at = ptr;
+        let mut done = 0;
+        while at < end {
+            let (&start, mapping) = inner.mappings.range(..=at).next_back().unwrap();
+            let offset = mapping.offset + at - start;
+            let count = (PAGE - offset % PAGE).min(end - at).min(start + mapping.len - at) as usize;
+            let phys = mapping.mem.as_ref().unwrap().page_phys((offset / PAGE) as usize);
+            let remote = mem::virt(phys + offset % PAGE) as *mut u8;
+            // SAFETY: the mappings stay valid while this lock is held, and remote is in one resident, permitted page of RAM.
+            unsafe {
+                if write {
+                    core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), remote, count);
+                } else {
+                    core::ptr::copy_nonoverlapping(remote, bytes[done..].as_mut_ptr(), count);
+                }
+            }
+            at += count as u64;
+            done += count;
+        }
+        Ok(())
+    }
+    /// Copy controlled task memory without loading that task's root. The mapping
     /// lock covers validation and copying; pagers run only after it is released.
     pub fn copy_remote(&self, ptr: u64, bytes: &mut [u8], write: bool) -> Result<(), Error> {
         if bytes.is_empty() {
@@ -1319,6 +1390,7 @@ pub fn audit_test() {
     audit_reservation_account();
     audit_address_reuse();
     audit_policy();
+    audit_resident_copy();
 }
 
 pub fn fault(address: u64, cause: u64) -> bool {
@@ -1412,6 +1484,46 @@ fn audit_policy() {
     crate::println!(
         "rv64: Unix range, composed pages, fork/vfork, permissions and atomic replacement passed"
     );
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_resident_copy() {
+    let account = crate::account::Account::new(16 << 20);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let resident = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        resident.write(PAGE, &[37]).unwrap();
+        resident.write(2 * PAGE - 1, &[73]).unwrap();
+        // A nonzero backing offset must be applied to direct physical copies.
+        space.map(resident.clone(), PAGE, PAGE, 0x400000, vm::READ | vm::WRITE).unwrap();
+        let mut byte = [0];
+        space.copy_resident(0x400000, &mut byte, false).unwrap();
+        assert_eq!(byte, [37]);
+        let (pager, peer) = crate::ipc::ChannelEnd::try_pair_in(account.clone()).unwrap();
+        let missing = Arc::new(Memory::paged(PAGE, pager, 1, account.clone()).unwrap());
+        space.map(missing.clone(), 0, PAGE, 0x401000, vm::READ | vm::WRITE).unwrap();
+        // Preflight prevents a partial write and never requests the missing page.
+        assert_eq!(space.copy_resident(0x400fff, &mut [1, 2], true), Err(Error::WrongType));
+        space.copy_resident(0x400fff, &mut byte, false).unwrap();
+        assert_eq!(byte, [73]);
+        assert_eq!(missing.page_phys(0), 0);
+        assert!(matches!(peer.read(64, 0, 0), Err(crate::ipc::ReadError::Wait(crate::sched::WaitError::TimedOut))));
+        assert_eq!(space.copy_resident(USER_TOP, &mut byte, false), Err(Error::InvalidArgs));
+        assert_eq!(space.copy_resident(u64::MAX, &mut [0; 2], false), Err(Error::InvalidArgs));
+        assert_eq!(space.copy_resident(u64::MAX, &mut [], true), Ok(()));
+        space.unmap(0x401000, PAGE).unwrap();
+        space.map(resident.clone(), 0, PAGE, 0x401000, vm::READ | vm::WRITE).unwrap();
+        space.copy_resident(0x400fff, &mut [4, 5], true).unwrap();
+        let mut pair = [0; 2];
+        space.copy_resident(0x400fff, &mut pair, false).unwrap();
+        assert_eq!(pair, [4, 5]);
+        space.protect(0x401000, PAGE, vm::READ).unwrap();
+        assert_eq!(space.copy_resident(0x400fff, &mut [8, 9], true), Err(Error::InvalidArgs));
+        space.copy_resident(0x400fff, &mut pair, false).unwrap();
+        assert_eq!(pair, [4, 5]);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("rv64: resident copy offsets, permissions, no partial writes and pager fallback passed");
 }
 
 #[cfg(feature = "audit-test")]

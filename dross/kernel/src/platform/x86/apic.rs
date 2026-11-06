@@ -220,8 +220,31 @@ pub fn timer_selftest() -> Option<u64> {
     Some((rdtsc() - t0) * 1_000_000 / hz)
 }
 
+/// What each CPU's timer was last set to: u64::MAX for nothing, 0 if unknown. Each write is an uncached register
+/// access (or a VM exit), and a forwarded system call's bounded wait would otherwise set and clear it every time.
+static ARMED: [AtomicU64; crate::cpu::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::cpu::MAX_CPUS];
+fn armed() -> &'static AtomicU64 {
+    &ARMED[crate::cpu::index() as usize]
+}
+/// The timer interrupt is here, which ends a one-shot timer.
+pub fn timer_fired() {
+    armed().store(u64::MAX, Ordering::Relaxed);
+}
+
+/// For the scheduler: makes sure the timer fires by TSC `deadline`. One already due earlier is left to fire, once: the
+/// interrupt finds nothing due and asks for the next deadline, which costs less than keeping it exact at each switch.
+pub fn timer_arm_by(deadline: u64) {
+    let current = armed().load(Ordering::Relaxed);
+    if current == 0 || current > deadline {
+        timer_arm(deadline);
+    }
+}
+
 /// Fires the timer interrupt at TSC `deadline` (or right away if it has passed).
 pub fn timer_arm(deadline: u64) {
+    if armed().swap(deadline, Ordering::Relaxed) == deadline {
+        return;
+    }
     if USE_DEADLINE.load(Ordering::Relaxed) {
         // SAFETY: the LVT is in deadline mode.
         unsafe { wrmsr(IA32_TSC_DEADLINE, deadline) };
@@ -234,6 +257,9 @@ pub fn timer_arm(deadline: u64) {
 }
 
 pub fn timer_disarm() {
+    if armed().swap(u64::MAX, Ordering::Relaxed) == u64::MAX {
+        return;
+    }
     // SAFETY: zero stops either mode.
     unsafe {
         if USE_DEADLINE.load(Ordering::Relaxed) {

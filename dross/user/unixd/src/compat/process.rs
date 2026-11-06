@@ -15,7 +15,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use dross_abi::Error;
 use dross_rt::{Handle, sys};
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 static ALL: Mutex<Vec<Weak<Process>>> = Mutex::new(Vec::new());
 static ENDPOINT: Mutex<Option<Weak<ChannelEnd>>> = Mutex::new(None);
 pub struct HandleTable {

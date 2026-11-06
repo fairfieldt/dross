@@ -20,7 +20,7 @@ extern "C" fn rv_trap(f: &mut Frame) {
     match f.cause {
         0x8000_0000_0000_0009 => crate::irq::dispatch(),
         0x8000_0000_0000_0005 => {
-            crate::apic::timer_disarm();
+            crate::apic::timer_fired();
             crate::sched::timer_interrupt();
         }
         0x8000_0000_0000_0001 => {

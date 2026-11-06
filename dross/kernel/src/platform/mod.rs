@@ -6,6 +6,10 @@ pub fn ticks() -> u64 {
 pub fn arm_timer(deadline: u64) {
     crate::apic::timer_arm(deadline);
 }
+/// Keep an earlier timer armed; one obsolete deadline may fire before the next one.
+pub fn arm_timer_by(deadline: u64) {
+    crate::apic::timer_arm_by(deadline);
+}
 pub fn disarm_timer() {
     crate::apic::timer_disarm();
 }

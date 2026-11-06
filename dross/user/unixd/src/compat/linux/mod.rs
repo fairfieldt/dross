@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use dross_abi::vm;
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 
 use crate::interrupts::Frame;
 use crate::park::ParkError;
