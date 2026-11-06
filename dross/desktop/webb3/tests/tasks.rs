@@ -500,6 +500,20 @@ fn a_narrow_window_shows_the_list_or_what_is_open_with_a_way_back() {
 }
 
 #[test]
+fn escape_in_a_narrow_window_goes_back_to_the_list() {
+    let (mut ui, mut app) = opened_in("en", MIN_WIDTH, MIN_HEIGHT);
+    app.news(&mut ui, lists(vec![idle("a", 1, "First")], vec![]));
+    press(&mut ui, Key::Escape, 0);
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Tasks, "with nothing open, it stays");
+    choose(&mut ui, &mut app, "#1 First");
+    press(&mut ui, Key::Escape, 0);
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Tasks);
+    assert!(the_list(&mut ui, &app).shown);
+}
+
+#[test]
 fn a_narrow_window_shows_a_sections_list_until_something_in_it_opens() {
     let (mut ui, mut app) = opened_in("en", MIN_WIDTH, MIN_HEIGHT);
     go(&mut ui, &mut app, "Files");
@@ -518,7 +532,7 @@ fn the_open_task_is_in_the_windows_title() {
     app.news(&mut ui, lists(vec![idle("a", 1, "First")], vec![]));
     app.open_task(&mut ui, "a");
     pump(&mut ui, &mut app);
-    assert!(ui.backend().title.contains("#1 First"), "{}", ui.backend().title);
+    assert_eq!(ui.backend().title, "#1 First - webb3", "with none of the marks that a title would show");
     go(&mut ui, &mut app, "Files");
     assert_eq!(ui.backend().title, "webb3");
 }

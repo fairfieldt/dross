@@ -32,7 +32,7 @@ use new_task::NewTask;
 use oscar_text::Truncate;
 use oscar_ui::{
     Backend, Event, Id, Key, Mods, Ui,
-    widgets::{Button, Column, Document, Frame, Label, List, Row, Scroll, Select, Split, Stack},
+    widgets::{Align, Button, Column, Document, Frame, Label, List, Row, Scroll, Select, Split, Stack},
 };
 use settings::Settings;
 use sidebar::Sidebar;
@@ -54,6 +54,7 @@ const SIDEBAR_MOST: u32 = 260;
 const LIST_WIDTH: u32 = 340;
 const LIST_LEAST: u32 = 240;
 const LIST_MOST: u32 = 480;
+const PANE_MARGIN: u32 = 4;
 /// Below this width the list has no more than this.
 const COMPACT_BELOW: u32 = 900;
 const LIST_COMPACT: u32 = 280;
@@ -268,7 +269,7 @@ pub struct App {
     sidebar_split: Id<Split>,
     list_split: Id<Split>,
     list_pane: Id<Column>,
-    detail: Id<Column>,
+    detail_pane: Id<Row>,
     /// Back to the list, when the two take turns.
     back_row: Id<Row>,
     back: Id<Button>,
@@ -282,6 +283,7 @@ pub struct App {
     sidebar_width: u32,
     list_width: u32,
     list_showing: bool,
+    back_showing: bool,
     title: String,
     /// When the list can next show what the live stream has said.
     live_at: u64,
@@ -324,7 +326,12 @@ impl App {
         // J and K belong to the window, not to finding a row by its first letter.
         let list = ui.add(list_scroll, List::new().label(m::window_list()).without_type_ahead());
 
-        let detail = ui.add(list_split, Column::new().gap(6));
+        // Words on the page keep off the bar.
+        let detail_pane = ui.add(list_split, Row::new().align(Align::Stretch));
+        let margin = ui.add(detail_pane, Column::new());
+        ui.set_min_size(margin, PANE_MARGIN, 0);
+        let detail = ui.add(detail_pane, Column::new().gap(6));
+        ui.set_flex(detail, 1);
         let back_row = ui.add(detail, Row::new());
         let back = ui.add(back_row, Button::new(m::window_back()));
         ui.set_visible(back_row, false);
@@ -346,7 +353,7 @@ impl App {
             sidebar_split,
             list_split,
             list_pane,
-            detail,
+            detail_pane,
             back_row,
             back,
             list,
@@ -357,6 +364,7 @@ impl App {
             sidebar_width: SIDEBAR_WIDTH,
             list_width: LIST_WIDTH,
             list_showing: true,
+            back_showing: false,
             title: String::new(),
             live_at: 0,
             route: Route::Tasks,
@@ -496,10 +504,8 @@ impl App {
                 self.place_list(ui);
                 self.lay_out(ui);
             }
-            Event::Activated(id) if id == self.back => {
-                self.go(ui, self.route.section().top());
-                ui.focus(self.list);
-            }
+            Event::Activated(id) if id == self.back => self.back_to_list(ui),
+            Event::UnhandledKey { key: Key::Escape, .. } if self.back_showing => self.back_to_list(ui),
             Event::RowChosen(id, row) if self.sidebar.owns(id) => {
                 let by_key = self.sidebar.chosen_by_key(ui, id);
                 if let Some(section) = self.sidebar.section_at(id, row) {
@@ -544,6 +550,11 @@ impl App {
             event => self.route_event(ui, event),
         }
         self.settle(ui);
+    }
+
+    fn back_to_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.go(ui, self.route.section().top());
+        ui.focus(self.list);
     }
 
     /// Goes to the next row that opens something, or the one before. At either end it stays.
@@ -832,8 +843,9 @@ impl App {
         self.list_showing = list_shown;
         self.tasks.set_showing(ui, section == Section::Tasks);
         ui.set_visible(self.list_pane, list_shown);
-        ui.set_visible(self.detail, detail_shown);
-        ui.set_visible(self.back_row, stacked && open && !over && !single);
+        ui.set_visible(self.detail_pane, detail_shown);
+        self.back_showing = stacked && open && !over && !single;
+        ui.set_visible(self.back_row, self.back_showing);
     }
 
     /// A window with little room gives the list less, whatever the user gave it in a larger one.
@@ -907,6 +919,8 @@ impl App {
             Some(task) => ui.intl().format(&m::window_title_task(task.as_str())),
             None => ui.intl().format(&m::title()),
         };
+        // A window's title is drawn in order, and the marks that keep a value in order would show.
+        let title = title.replace(['\u{2068}', '\u{2069}'], "");
         if title != self.title {
             let _ = ui.set_title(&title);
             self.title = title;

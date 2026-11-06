@@ -82,7 +82,7 @@ and About.
 | Routes and links | `WebbRoute` parses every `#/` route; same-origin URLs become routes; others go to the OS (W:Core/WebbRoute.cs, TaskViews.cs:269-394) | **Partial**: every route parses and is written (D:route.rs). A link leads to a section that's built, and anything else is copied. Same-origin URLs aren't recognized | None for internal routes | P1 | M |
 | External links | Launch default browser | **N/A**: no browser engine. Keep copying the link (D:window.rs:463-464) | | | |
 | Copy link | Row menu and overflow; `<origin><route>` (W:MainWindow.xaml.cs:905-911) | **Partial**: on a task row's menu, `<origin><route>`. The overflow is section 2.4's | Menu button (T7) | P2 | S |
-| Window title | `#N Title – Webb` when open (W:TaskViews.cs:153) | **Present**: `#N Title – webb3` while a task is open | `Ui::set_title` exists | P2 | S |
+| Window title | `#N Title – Webb` when open (W:TaskViews.cs:153) | **Present**: `#N Title - webb3` while a task is open. The window server draws titles in ASCII, so other characters show as `?` | `Ui::set_title` exists | P2 | S |
 | Window size and place | Saved per window key, clamped to display (W:MainWindow.xaml.cs:105-122) | **Missing** | Local storage; windowd position API unconfirmed | P2 | S |
 | Error strip | Dismissible strip "Couldn't reach Webb" with Retry; "Showing saved content." when stale (W:MainWindow.xaml:38-40, SectionViews.cs:227-232) | **Partial**: a status line, no Retry (D:window.rs:249, 546-553) | None | P1 | S |
 | Multiple full windows | Ctrl+Shift+N; each has its own selection (W:App.xaml.cs:303-309) | **Missing** | `open_another`, `AnyWindow` (exists in working tree) | P2 | L |
@@ -112,7 +112,7 @@ Exact rules are in section 5.
 | Row context menu | Open in new window, Open in its own window, Copy link, Show/Hide subagents, Archive; on inbox rows, Complete (W:MainWindow.xaml.cs:929-958) | **Partial**: Copy link, Show/Hide subagents, Archive; the Menu key and Shift+F10 too. No new windows yet, nor Complete on inbox rows | T7 | P1 | M |
 | Previous and next | J, K, and command bar; skip headings; stop at the ends (W:MainWindow.xaml.cs:884-903) | **Present**: J, K, skip headings, stop at the ends, keep the keyboard. Up and Down the same. Enter goes on to the message box | List v2 scroll-into-view | P1 | S |
 | New task button | `+` in the list header; Ctrl+N (W:MainWindow.xaml:113-115) | **Present**: beside the filter (D:window/tasks.rs) | | | |
-| Mode cache and scroll | All three modes preloaded and restored instantly (W:TaskListCache.cs) | **Missing** | None; measure first | P2 | S |
+| Mode cache and scroll | All three modes preloaded and restored instantly (W:TaskListCache.cs) | **Partial**: each mode keeps its scroll and fetches when chosen. No cache: a fetch is a request away, and its rows take about a millisecond here. Measure a real server first | None; measure first | P2 | S |
 | Keep scroll on update | Reading position held across row changes until input (W:ListScroll.cs) | **Present**: what's at the top stays there by key (UI:list.rs `hold_top`) | List v2 key anchor (T1) | P1 | S |
 | Batch updates | Live rows render at most every 100 ms (W:MainWindow.xaml.cs:158-167, 405-406) | **Present**: what arrives together shows once, at most ten times a second, and a list that would look the same isn't touched. 200 live rows a second cost 200-550 ms a second shown one by one and 5-10 ms like this, on the host (D:examples/list_cost.rs). Not measured on the target | Key-based `set_rows` (T1); measure | P1 | S |
 
@@ -302,15 +302,15 @@ accepted (`Mods::shortcut`). Shortcuts below reach the app through `Event::Unhan
 |---|---|---|---|---|---|
 | Ctrl+1..5 | Inbox, Webb, Tasks, Files, Notes (W:Rules.cs:28) | **Missing** | None | P1 | S |
 | Ctrl+K, Ctrl+E | Focus search | **Missing** | None | P1 | S |
-| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Missing** | None | P1 | S |
+| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Partial**: in Tasks, the filter. The transcript's and Files' are their sections' | None | P1 | S |
 | Ctrl+N | New task | **Missing** | None | P1 | S |
 | Ctrl+Shift+N | New window | **Missing** | Multi-window | P2 | S |
 | Ctrl+, | Settings | **Missing** | None | P1 | S |
 | Ctrl+O | Open task from an inbox item | **Missing** | None | P1 | S |
 | Ctrl+Q | Quit | **Missing** | None | P2 | S |
-| J, K | Next and previous row, not in text fields | **Missing** | None | P1 | S |
-| Esc | Clear filter; back when stacked; close Find; back in Settings | **Missing** | None | P1 | S |
-| Alt+Left, Alt+Right, mouse buttons | History | **Missing**; `TextArea` uses Alt+Left for word moves | T15 | P1 | S |
+| J, K | Next and previous row, not in text fields | **Present**, as 2.2 says | None | P1 | S |
+| Esc | Clear filter; back when stacked; close Find; back in Settings | **Partial**: clears the filter, then leaves it; goes back when stacked. Find's and Settings' are their sections' | None | P1 | S |
+| Alt+Left, Alt+Right, mouse buttons | History | **Present** | T15 | P1 | S |
 | F5, F6, Shift+F6, Shift+F10 | Refresh, next and previous pane, context menu | **Missing**; keys don't exist yet | T15 | P2 | M |
 | Ctrl+Shift+C, M, E | Call controls | **N/A**: no calls | | | |
 | Page Up, Page Down | Scroll | **Present** (D:window.rs:362-367) | | | |
@@ -860,6 +860,7 @@ An unseen final reply doesn't hold a task back from Done. Its row gets the dot. 
 - A collapsed group still lists the selected task, and any row whose subtree contains the selected task.
 - Disclosure state is per window and in memory, not saved (W:MainWindow.xaml.cs:39).
 - **Differences from the web, decide before copying:** the web hides empty groups and labels Done only in Tasks mode; it auto-opens Agent-created while filtering; it shows a dot on a collapsed disclosure that has unread rows; it offers Older as "Show N older" inside Done (web:SessionList.tsx:355-405). Windows's empty "Stopped 0" takes vertical space on a small window.
+- **Oscar** hides empty groups (section 9), opens Agent-created while filtering and has the dot, as the web does, with Windows's other choices.
 
 **Names.** Oscar's "Waiting on you" is now "Needs you", which Windows and the web use.
 
