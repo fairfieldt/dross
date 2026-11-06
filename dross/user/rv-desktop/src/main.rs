@@ -45,7 +45,8 @@ impl Display {
         let physical = gpu.is_some();
         let pci = gpu.as_ref().map(|gpu| gpu.pci_broker());
         // Coherent staging avoids per-pixel PCI writes. End-to-end evidence:
-        // results/rv64/cedar-20261105/present-staged-1.log and present-cpu-1.log.
+        // results/rv64/cedar-20261105/present-repeat-staged-1.log
+        // results/rv64/cedar-20261105/present-repeat-cpu-1.log
         if let (Some(gpu), Some(authority)) = (&mut gpu, authority) {
             if let Err(error) = gpu.prepare_staging(authority) {
                 println!(
