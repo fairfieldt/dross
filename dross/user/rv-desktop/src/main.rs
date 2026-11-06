@@ -191,6 +191,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         .value("format", "bgr");
     if let Some(presenter) = &display.presenter {
         setup = setup.handle("present", presenter.client());
+        if let Some(cursor) = presenter.cursor_client() {
+            setup = setup.handle("cursor", cursor);
+        }
     }
     let server = bootstrap::spawn_in(account, module, "oscar-windowd", setup, u64::MAX)
         .expect("spawn compositor");

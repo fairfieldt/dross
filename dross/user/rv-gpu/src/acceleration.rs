@@ -14,7 +14,7 @@ const TEST_BYTES: u64 = 1 << 20;
 const CURSOR_OFFSET: u64 = RING_OFFSET + (256 << 10);
 const CURSOR_BYTES: u64 = 16 << 10;
 
-struct Registers {
+pub(super) struct Registers {
     base: u64,
 }
 impl Io for Registers {
@@ -43,6 +43,14 @@ impl Io for Registers {
         designware::fence();
     }
 }
+pub(super) struct CursorOwner {
+    pub cursor: cedar_engine::Cursor<Registers>,
+    _mmio: Arc<Mapping>,
+    _vram: Arc<Mapping>,
+}
+// SAFETY: the mappings live in this process, and the cursor registers are written
+// only by this owner.
+unsafe impl Send for CursorOwner {}
 // Drop engine before unmapping its command memory and MMIO authority.
 pub(super) struct Acceleration {
     engine: Engine<Registers>,
@@ -50,7 +58,8 @@ pub(super) struct Acceleration {
     _writeback: Mapping,
     _mmio: Arc<Mapping>,
     table: Mapping,
-    cursors: Mapping,
+    cursors: Arc<Mapping>,
+    cursor: Option<cedar_engine::Cursor<Registers>>,
     gpu_base: u64,
 }
 impl Acceleration {
@@ -99,7 +108,8 @@ impl Acceleration {
             _writeback: writeback,
             _mmio: Arc::new(mmio),
             table: mapping(aperture + TABLE_OFFSET, 32768, true),
-            cursors: mapping(aperture + CURSOR_OFFSET, CURSOR_BYTES * oscar_desktop::server::CURSOR_SHAPES as u64, true),
+            cursors: Arc::new(mapping(aperture + CURSOR_OFFSET, CURSOR_BYTES * oscar_desktop::server::CURSOR_SHAPES as u64, true)),
+            cursor: None,
             gpu_base,
         };
         let source = mapping(aperture + SOURCE_OFFSET, TEST_BYTES, true);
@@ -126,21 +136,33 @@ impl Acceleration {
     }
     /// Write every cursor shape to VRAM and enable the arrow at the top left.
     pub(super) fn start_cursor(&mut self) {
-        self.engine.cursor_start(
-            self.cursors.base as *mut u32,
-            self.gpu_base + CURSOR_OFFSET,
-            |shape, image| oscar_desktop::server::cursor_image(shape, cedar_engine::CURSOR_SIDE, image),
-            oscar_desktop::server::CURSOR_SHAPES,
-        );
+        let io = Registers { base: self._mmio.base };
+        let vram = self.cursors.base as *mut u32;
+        // SAFETY: this mapping is reserved VRAM for the cursor, kept with it by `take_cursor`.
+        self.cursor = Some(unsafe {
+            cedar_engine::Cursor::start(
+                io,
+                vram,
+                self.gpu_base + CURSOR_OFFSET,
+                |shape, image| oscar_desktop::server::cursor_image(shape, cedar_engine::CURSOR_SIDE, image),
+                oscar_desktop::server::CURSOR_SHAPES,
+            )
+        });
     }
     pub(super) fn set_cursor(&mut self, shape: u32, x: i32, y: i32) {
-        self.engine.cursor_set(self.gpu_base + CURSOR_OFFSET, shape, x, y);
+        self.cursor.as_mut().expect("cursor started").set(shape, x, y);
     }
     pub(super) fn cursor_registers(&mut self) -> (u32, u32, u32) {
-        self.engine.cursor_registers()
+        self.cursor.as_mut().expect("cursor started").registers()
     }
     pub(super) fn stop_cursor(&mut self) {
-        self.engine.cursor_stop();
+        if let Some(cursor) = &mut self.cursor {
+            cursor.stop();
+        }
+    }
+    /// The cursor and the mappings it needs, for a thread of its own.
+    pub(super) fn take_cursor(&mut self) -> Option<CursorOwner> {
+        Some(CursorOwner { cursor: self.cursor.take()?, _mmio: self._mmio.clone(), _vram: self.cursors.clone() })
     }
     pub(super) fn map_host(&mut self, bus: u64, bytes: u32) -> Result<(), cedar_engine::Error> {
         unsafe {

@@ -6,6 +6,8 @@ use oscar_desktop_native::present::{self, Request};
 pub struct Presenter {
     channel: Handle,
     worker: Option<dross_rt::thread::JoinHandle>,
+    cursor_channel: Option<Handle>,
+    cursor_worker: Option<dross_rt::thread::JoinHandle>,
 }
 impl Presenter {
     /// A duplicate goes to the compositor; retain this endpoint so a client
@@ -20,8 +22,21 @@ impl Presenter {
         )
         .unwrap()
     }
+    /// The compositor's end of the cursor channel, when there is a cursor.
+    pub fn cursor_client(&self) -> Option<Handle> {
+        self.cursor_channel.map(|channel| {
+            sys::dup(channel, dross_abi::rights::READ | dross_abi::rights::WRITE | dross_abi::rights::WAIT | dross_abi::rights::TRANSFER).unwrap()
+        })
+    }
     /// Call only after the compositor and USB controller have both stopped.
     pub fn stop(mut self) {
+        // With the compositor gone this is the last sender, so the worker sees closure.
+        if let Some(channel) = self.cursor_channel.take() {
+            sys::close(channel).unwrap();
+        }
+        if let Some(worker) = self.cursor_worker.take() {
+            worker.join().expect("cursor worker quiescence");
+        }
         let mut bytes = [0; 8];
         present::encode(&Request::Stop, &mut bytes).unwrap();
         sys::channel_write(self.channel, &bytes, &[]).expect("present worker stop");
@@ -33,11 +48,47 @@ impl Presenter {
         sys::close(self.channel).unwrap();
     }
 }
+/// Moves the pointer on its own thread: rings and frames never hold it up. Only
+/// the newest position queued matters, and a message out of range is ignored.
+fn serve_cursor(mut owner: acceleration::CursorOwner, channel: Handle) {
+    let mut bytes = [0; present::CURSOR_MESSAGE];
+    let mut latest = None;
+    loop {
+        let deadline = if latest.is_some() { 0 } else { dross_rt::FOREVER };
+        match sys::channel_read(channel, &mut bytes, &mut [], deadline) {
+            Ok((n, 0)) => {
+                if let Some(position) = present::decode_cursor(&bytes[..n]) {
+                    latest = Some(position);
+                }
+            }
+            Ok(_) => {}
+            Err(dross_rt::Error::TimedOut | dross_rt::Error::ShouldWait) => {
+                if let Some((shape, x, y)) = latest.take() {
+                    if shape < oscar_desktop::server::CURSOR_SHAPES && x >= 0 && y >= 0 {
+                        owner.cursor.set(shape, x, y);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    owner.cursor.stop();
+    sys::close(channel).unwrap();
+}
 impl Framebuffer {
     /// Move this GPU's exclusive ownership to a worker after staging setup.
     pub fn serve_present(mut self) -> Presenter {
         assert!(self.staging.is_some());
         let (channel, server) = sys::channel_create().unwrap();
+        let (cursor_channel, cursor_worker) = match self.acceleration.take_cursor() {
+            Some(owner) => {
+                let (client, reader) = sys::channel_create().unwrap();
+                let worker = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || serve_cursor(owner, reader))
+                    .expect("cursor worker");
+                (Some(client), Some(worker))
+            }
+            None => (None, None),
+        };
         let worker = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
             let mut bytes = [0; present::MAX_REQUEST];
             let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
@@ -55,17 +106,6 @@ impl Framebuffer {
                 };
                 let status = match request {
                     Ok(Request::Stop) => break,
-                    Ok(Request::Cursor { shape, x, y }) => {
-                        if shape < oscar_desktop::server::CURSOR_SHAPES
-                            && (0..self.width as i32).contains(&x)
-                            && (0..self.height as i32).contains(&y)
-                        {
-                            self.set_cursor(shape, x, y);
-                            0
-                        } else {
-                            -22
-                        }
-                    }
                     Ok(Request::Present(ranges)) => {
                         // Validate the entire transaction before emitting any
                         // command; a client can address only its staging view.
@@ -116,6 +156,8 @@ impl Framebuffer {
         Presenter {
             channel,
             worker: Some(worker),
+            cursor_channel,
+            cursor_worker,
         }
     }
 }
