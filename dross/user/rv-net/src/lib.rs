@@ -20,6 +20,8 @@ pub mod reg {
     pub const IDR: u32 = 0x2c;
     pub const MAN: u32 = 0x34;
     pub const RXCUT: u32 = 0x44;
+    pub const HASH_LOW: u32 = 0x80;
+    pub const HASH_HIGH: u32 = 0x84;
     pub const SA1B: u32 = 0x88;
     pub const MID: u32 = 0xfc;
     pub const DCFG1: u32 = 0x280;
@@ -225,7 +227,14 @@ impl<H: Hardware> Gem<H> {
             2 => 1,
             _ => 0,
         };
-        hw.write(reg::NCFGR, mdc_divider(pclk)? | width << 21 | 1 << 17);
+        // OETH v1 has no multicast membership RPC. As with the USB ECM
+        // adapter, accept multicast so the existing IPv6 stack can use NDP.
+        hw.write(reg::HASH_LOW, u32::MAX);
+        hw.write(reg::HASH_HIGH, u32::MAX);
+        hw.write(
+            reg::NCFGR,
+            mdc_divider(pclk)? | width << 21 | 1 << 17 | 1 << 6,
+        );
         hw.write(reg::NCR, reg::MPE);
         let mut result = Self {
             hw,

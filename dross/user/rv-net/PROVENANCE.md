@@ -9,7 +9,8 @@ in these primary sources. It does not incorporate the Linux or U-Boot runtime.
   https://github.com/torvalds/linux/blob/v6.12/drivers/net/ethernet/cadence/macb.h
   https://github.com/torvalds/linux/blob/v6.12/drivers/net/ethernet/cadence/macb_main.c
   `gem_mdc_clk_div`, `macb_dbw`, `macb_configure_dma`, `macb_reset_hw`,
-  `macb_halt_tx`, `fu540_macb_tx_set_rate`, `gem_rx`, and TX descriptor ownership.
+  `macb_halt_tx`, `fu540_macb_tx_set_rate`, `gem_rx`, `macb_set_rx_mode`,
+  and TX descriptor ownership.
 - U-Boot v2025.01 `drivers/net/macb.c`, `_macb_halt` and `_macb_send`:
   https://github.com/u-boot/u-boot/blob/v2025.01/drivers/net/macb.c
 
@@ -38,7 +39,9 @@ The driver deliberately chooses 32-bit addressing with ordinary 8-byte DMA
 descriptors and requires the entire allocation below 4 GiB. FU740 supports this
 mode; it is selected explicitly in DMACFG. It uses 16 RX descriptors, 8 TX
 descriptors, one complete Ethernet frame per 2048-byte buffer, normal FCS handling
-and hardware TX padding. Checksum, VLAN, jumbo and timestamp offloads are disabled.
+and hardware TX padding. Multicast reception uses the all-multicast hash filter,
+matching the existing USB ECM adapter, because OETH v1 has no membership RPC and
+the native IPv6 stack needs NDP. Checksum, VLAN, jumbo and timestamp offloads are disabled.
 
 Halt disables reception, requests THALT, bounds the wait for TSR.TGO to clear,
 then disables transmit and verifies NCR before clearing queue addresses. This

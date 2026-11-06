@@ -170,6 +170,9 @@ fn invalid_identity_mac_and_mdio_timeout_fail_closed() {
 fn rings_use_32bit_addresses_wrap_and_no_offloads() {
     let g = active();
     let m = g.hardware();
+    assert_eq!(m.read(reg::HASH_LOW), u32::MAX);
+    assert_eq!(m.read(reg::HASH_HIGH), u32::MAX);
+    assert_ne!(m.read(reg::NCFGR) & (1 << 6), 0);
     assert_eq!(g.identity.mac, [0x70, 0xb3, 0xd5, 0x92, 0xf4, 0xae]);
     assert_eq!(m.load((RX_COUNT - 1) * 8) & 3, 2);
     assert_eq!(
