@@ -202,7 +202,12 @@ pub struct Document {
     next_id: u64,
     width: u32,
     height: u32,
+    /// How far in from each side the text is, as of the last layout.
     padding: u32,
+    /// How far in from the top and bottom, which is the least for the sides.
+    margin: u32,
+    /// The longest a line gets. In a wider view, the text keeps to the middle.
+    most_width: Option<u32>,
     anchor: Option<Pos>,
     focus: Option<Pos>,
     press: Option<Press>,
@@ -232,6 +237,8 @@ impl Document {
             width: 0,
             height: 0,
             padding: 6,
+            margin: 6,
+            most_width: None,
             anchor: None,
             focus: None,
             press: None,
@@ -252,6 +259,12 @@ impl Document {
     }
     pub fn padding(mut self, padding: u32) -> Self {
         self.padding = padding;
+        self.margin = padding;
+        self
+    }
+    /// Keeps lines to this length, as a long line is hard to read: in a wider view, the text keeps to the middle.
+    pub fn most_width(mut self, width: u32) -> Self {
+        self.most_width = Some(width);
         self
     }
 
@@ -686,9 +699,10 @@ impl Document {
         }
         let (copy_w, copy_h) = self.copy_size();
         let ellipsis = self.ellipsis.as_ref().map_or(0, |e| cx.to_logical(e.width()));
+        self.padding = self.most_width.map_or(self.margin, |most| self.margin.max(width.saturating_sub(most) / 2));
         let padding = self.padding;
         let mirrored = cx.direction() == Dir::Rtl;
-        let mut y = padding;
+        let mut y = self.margin;
         for section in &mut self.sections {
             section.y = y;
             let mut inner = 0;
@@ -780,7 +794,7 @@ impl Document {
             y += inner;
             y += SECTION_GAP;
         }
-        self.height = y.saturating_sub(SECTION_GAP).saturating_add(padding);
+        self.height = y.saturating_sub(SECTION_GAP).saturating_add(self.margin);
     }
 
     /// The block at a point, and the point in the terms of its text.

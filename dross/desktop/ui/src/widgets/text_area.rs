@@ -833,7 +833,9 @@ impl Widget for TextArea {
             // A wrapped one sits in its width as its own direction says.
             let wide = placeholder.width().div_ceil(cx.scale()) as i32;
             let start = if self.rtl && !self.multi_line { w as i32 - PAD as i32 - wide } else { self.text_left() };
-            cx.text_clipped(placeholder, start, PAD as i32, quiet, area);
+            // On the same line as what's typed there will be, which sits on the strut.
+            let line = PAD as i32 + (self.strut_baseline - placeholder.baseline()).div_euclid(scale);
+            cx.text_clipped(placeholder, start, line, quiet, area);
         }
         let ink = cx.ink();
         cx.editor(editor, x, y, ink);

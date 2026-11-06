@@ -1595,6 +1595,39 @@ mod pseudo_locales {
     }
 }
 
+mod long_lines {
+    use super::*;
+    use oscar_ui::widgets::{Block, Document, Section};
+
+    #[test]
+    fn a_document_with_a_most_width_keeps_its_text_to_the_middle() {
+        let mut ui = open("en");
+        let root = ui.root();
+        let document = ui.add(root, Document::new().most_width(300));
+        let words = "Long enough to reach the end of a line that is no longer than this document's most width allows, and then some more words.";
+        ui.update(document, |document, _| document.set_sections(vec![Section { key: "a".into(), blocks: vec![Block::plain(words)] }]));
+        ui.frame().unwrap();
+        let (width, height) = (ui.canvas().width() as i32, ui.canvas().height() as i32);
+        let pixels = ui.canvas().pixels();
+        let paper = pixels[0];
+        let inked: Vec<i32> = (0..width).filter(|x| (0..height).any(|y| pixels[(y * width + x) as usize] != paper)).collect();
+        let (first, last) = (inked[0], *inked.last().unwrap());
+        assert_eq!(first, (width - 300) / 2, "it starts where the middle does");
+        assert!(last < (width + 300) / 2 && last > (width + 300) / 2 - 60, "{last}: it wraps at the end of the middle");
+        assert!(ui.get(document).unwrap().text_rect("Long").is_some());
+    }
+
+    #[test]
+    fn a_document_in_a_view_narrower_than_its_most_width_uses_all_of_it() {
+        let mut ui = open("en");
+        let root = ui.root();
+        let document = ui.add(root, Document::new().most_width(WIDTH * 2));
+        ui.update(document, |document, _| document.set_sections(vec![Section { key: "a".into(), blocks: vec![Block::plain("Words")] }]));
+        ui.frame().unwrap();
+        assert_eq!(ui.get(document).unwrap().text_rect("Words").unwrap().x, 6);
+    }
+}
+
 mod reading_direction_in_fields {
     use super::*;
 
@@ -1606,6 +1639,28 @@ mod reading_direction_in_fields {
         ui.frame().unwrap();
         ui.focus(field);
         (ui, field)
+    }
+
+    /// How far down the first of the field's words reaches.
+    fn top_of_words(ui: &mut Ui<Headless>) -> i32 {
+        ui.frame().unwrap();
+        let rect = ui.describe().into_iter().find(|i| i.role == Role::TextField).unwrap().rect;
+        let width = ui.canvas().width() as i32;
+        let pixels = ui.canvas().pixels();
+        let paper = pixels[((rect.y + rect.h as i32 / 2) * width + rect.x + 3) as usize];
+        let inked = |y: i32| (rect.x + 3..rect.x + rect.w as i32 - 3).any(|x| pixels[(y * width + x) as usize] != paper);
+        (rect.y + 2..rect.y + rect.h as i32 - 2).find(|y| inked(*y)).unwrap()
+    }
+
+    #[test]
+    fn a_placeholder_sits_on_the_line_its_text_will() {
+        let mut ui = open("en");
+        let root = ui.root();
+        let field = ui.add(root, TextArea::field().placeholder(m::save()));
+        let placeholder = top_of_words(&mut ui);
+        let words = ui.intl().format(&m::save());
+        ui.update(field, |f, cx| f.set_text(cx, &words));
+        assert_eq!(top_of_words(&mut ui), placeholder);
     }
 
     #[test]
