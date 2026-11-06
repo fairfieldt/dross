@@ -103,6 +103,7 @@ fn main() {
                 "evergreen_cp_resume",
                 "evergreen_gpu_init",
                 "evergreen_ring_ib_execute",
+                "evergreen_tiling_fields",
             ][..],
         ),
         ("rs600", &[][..], &["rs600_gart_get_page_entry", "rs600_gart_set_page"][..]),
@@ -136,6 +137,59 @@ fn main() {
         fs::write(out.join(format!("{file}.c")), selected).unwrap();
         println!("cargo:rerun-if-changed={}", path.display());
     }
+    // The checker's register tables, as Linux's mkregtable generates them.
+    for name in ["evergreen", "cayman"] {
+        let list = fs::read_to_string(upstream.join("reg_srcs").join(name)).unwrap();
+        let mut lines = list.lines();
+        let mut last = u32::from_str_radix(lines.next().unwrap().split_whitespace().nth(1).unwrap().trim_start_matches("0x"), 16).unwrap();
+        let offsets: Vec<u32> = lines
+            .filter_map(|line| line.split_whitespace().next()?.strip_prefix("0x"))
+            .map(|hex| u32::from_str_radix(hex, 16).unwrap())
+            .collect();
+        last = offsets.iter().copied().fold(last, u32::max);
+        let mut bits = vec![u32::MAX; (((last >> 2) + 31) / 32) as usize];
+        for offset in offsets {
+            let register = offset >> 2;
+            bits[(register >> 5) as usize] ^= 1 << (register & 31);
+        }
+        let values: Vec<String> = bits.iter().map(|v| format!("{v:#010x}")).collect();
+        fs::write(
+            out.join(format!("{name}_reg_safe.h")),
+            format!("static const unsigned {name}_reg_safe_bm[{}] = {{\n{}\n}};\n", bits.len(), values.join(",\n")),
+        )
+        .unwrap();
+        println!("cargo:rerun-if-changed={}", upstream.join("reg_srcs").join(name).display());
+    }
+    // The whole checker, with Linux's includes replaced by this adapter's.
+    let checker = fs::read_to_string(upstream.join("evergreen_cs.c")).unwrap();
+    let checker: Vec<&str> = checker.lines().filter(|line| !line.starts_with("#include")).collect();
+    fs::write(
+        out.join("evergreen_cs.c"),
+        format!("#include \"cs.h\"\n#include \"r600_cs_formats.h\"\n#include \"evergreen_reg.h\"\n#include \"evergreend.h\"\n#include \"evergreen_reg_safe.h\"\n#include \"cayman_reg_safe.h\"\n{}\n", checker.join("\n")),
+    )
+    .unwrap();
+    println!("cargo:rerun-if-changed={}", upstream.join("evergreen_cs.c").display());
+    let formats = fs::read_to_string(upstream.join("r600_cs.c")).unwrap();
+    let mut selected = String::from("/* Selected verbatim from Linux v6.12 r600_cs.c. */\n#include \"cs.h\"\n#include \"r600_cs_formats.h\"\n#include \"r600d.h\"\n");
+    selected.push_str(&formats[formats.find("struct gpu_formats {").unwrap()..formats.find("static const struct gpu_formats color_formats_table").unwrap()]);
+    selected.push_str(&table(&formats, "color_formats_table"));
+    for symbol in [
+        "r600_fmt_is_valid_color", "r600_fmt_is_valid_texture", "r600_fmt_get_blocksize", "r600_fmt_get_nblocksx",
+        "r600_fmt_get_nblocksy", "r600_mip_minify", "r600_cs_common_vline_parse", "r600_dma_cs_next_reloc",
+    ] {
+        selected.push_str(&select(&formats, symbol));
+        selected.push('\n');
+    }
+    fs::write(out.join("r600_cs.c"), selected).unwrap();
+    println!("cargo:rerun-if-changed={}", upstream.join("r600_cs.c").display());
+    let parser = fs::read_to_string(upstream.join("radeon_cs.c")).unwrap();
+    let mut selected = String::from("/* Selected verbatim from Linux v6.12 radeon_cs.c. */\n#include \"cs.h\"\n");
+    for symbol in ["radeon_cs_packet_parse", "radeon_cs_packet_next_is_pkt3_nop", "radeon_cs_dump_packet", "radeon_cs_packet_next_reloc"] {
+        selected.push_str(&select(&parser, symbol));
+        selected.push('\n');
+    }
+    fs::write(out.join("radeon_cs.c"), selected).unwrap();
+    println!("cargo:rerun-if-changed={}", upstream.join("radeon_cs.c").display());
     let mut cc = cc::Build::new();
     if env::var("TARGET").unwrap() == "riscv64gc-unknown-none-elf" {
         cc.compiler(
@@ -157,8 +211,10 @@ fn main() {
         .flag("-Werror=implicit-function-declaration")
         .include(root.join("c"))
         .include(&upstream)
-        .file(root.join("c/core.c"));
-    for f in ["r600_dma", "evergreen_dma", "r600", "rv770", "evergreen", "rs600"] {
+        .include(&out)
+        .file(root.join("c/core.c"))
+        .file(root.join("c/cs.c"));
+    for f in ["r600_dma", "evergreen_dma", "r600", "rv770", "evergreen", "rs600", "evergreen_cs", "r600_cs", "radeon_cs"] {
         cc.file(out.join(format!("{f}.c")));
     }
     cc.compile("cedar_radeon");

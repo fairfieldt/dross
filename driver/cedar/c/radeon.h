@@ -34,6 +34,17 @@
 #define R600_PTE_READABLE (1 << 5)
 #define R600_PTE_WRITEABLE (1 << 6)
 #include "radeon_family.h"
+/* Linux uapi radeon_drm.h. */
+#define RADEON_TILING_EG_BANKW_SHIFT 8
+#define RADEON_TILING_EG_BANKW_MASK 0xf
+#define RADEON_TILING_EG_BANKH_SHIFT 12
+#define RADEON_TILING_EG_BANKH_MASK 0xf
+#define RADEON_TILING_EG_MACRO_TILE_ASPECT_SHIFT 16
+#define RADEON_TILING_EG_MACRO_TILE_ASPECT_MASK 0xf
+#define RADEON_TILING_EG_TILE_SPLIT_SHIFT 24
+#define RADEON_TILING_EG_TILE_SPLIT_MASK 0xf
+#define RADEON_TILING_EG_STENCIL_TILE_SPLIT_SHIFT 28
+#define RADEON_TILING_EG_STENCIL_TILE_SPLIT_MASK 0xf
 #define DRM_ERROR(...) ((void)0)
 #define DRM_INFO(...) ((void)0)
 typedef uint8_t u8;
@@ -87,7 +98,7 @@ struct radeon_ih {
     bool enabled;
 };
 struct firmware { const u8 *data; };
-struct radeon_ib { int ring; u64 gpu_addr; u32 length_dw; };
+struct radeon_ib { int ring; u64 gpu_addr; u32 length_dw; volatile u32 *ptr; bool is_const_ib; };
 struct radeon_fence { u64 seq; int ring; };
 struct pci_dev { u16 device; };
 struct radeon_sync { unsigned unused; };
@@ -114,7 +125,7 @@ struct radeon_device {
         max_stack_entries, sx_num_of_sets, sx_max_export_size, sx_max_export_pos_size, sx_max_export_smx_size, max_hw_contexts,
         sq_num_cf_insts, sc_prim_fifo_size, sc_hiz_tile_fifo_size, sc_earlyz_tile_fifo_size, tile_config, backend_map, shader_engine_tile_size,
         mem_row_size_in_kb, mem_max_burst_length_bytes, multi_gpu_tile_size, max_tile_pipes_unused, num_tile_pipes, backend_enable_mask, active_simds; } evergreen;
-        struct { u32 max_shader_engines, max_simds_per_se; } cayman; } config;
+        struct { u32 max_shader_engines, max_simds_per_se, tile_config; } cayman; } config;
     const struct firmware *rlc_fw, *pfp_fw, *me_fw;
     struct firmware fw[3];
     struct pci_dev *pdev, pdev_id;
