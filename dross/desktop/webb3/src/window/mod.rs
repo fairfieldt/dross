@@ -6,6 +6,7 @@
 //! route of it opens, `handle` takes its controls' events, `news` hears the server, and `rows` is the list beside the page.
 //! `Shared::list` is that list, whose rows' other events reach `handle` too, and a section can put controls above it in the
 //! list pane, as `Tasks::build` does.
+mod board;
 mod commands;
 mod display;
 mod files;
@@ -40,6 +41,7 @@ use crate::endpoints::{Answer, LIST_LIMIT};
 use crate::rules::{TaskFilter, badge_count, merge_fetched};
 use crate::servers::ServerList;
 use crate::store::Store;
+use board::Board;
 use commands::DetailCommands;
 use files::Files;
 use inbox::Inbox;
@@ -96,6 +98,7 @@ const PAGE_WEBB: usize = 4;
 const PAGE_FILES: usize = 5;
 const PAGE_SETTINGS: usize = 6;
 const PAGE_TODOS: usize = 7;
+const PAGE_BOARD: usize = 8;
 
 /// The preference that says which section the window was last in, by the route of its top.
 const SECTION_PREF: &str = "section";
@@ -329,7 +332,7 @@ fn section_ready(section: Section) -> bool {
         Section::Webb | Section::Notes | Section::Scouts => Webb::READY,
         Section::Files => Files::READY,
         Section::Settings => Settings::READY,
-        Section::Board => false,
+        Section::Board => true,
     }
 }
 
@@ -383,6 +386,7 @@ pub struct App {
     files: Files,
     settings: Settings,
     todos: Todos,
+    board: Board,
     pub closed: bool,
 }
 
@@ -405,6 +409,7 @@ impl App {
         let list_pane = ui.add(list_split, Column::new().gap(6));
         let tasks = Tasks::build(ui, list_pane);
         let inbox_tools = ui.add(list_pane, Row::new().gap(4));
+        let board_tools = ui.add(list_pane, Row::new().gap(4));
         let above_list = ui.add(list_pane, Column::new().gap(4));
         let frame = ui.add(list_pane, Frame::sunken());
         ui.set_flex(frame, 1);
@@ -430,6 +435,7 @@ impl App {
         let files = Files::build(ui, pages);
         let settings = Settings::build(ui, pages);
         let todos = Todos::build(ui, pages, inbox_tools);
+        let board = Board::build(ui, pages, board_tools);
 
         let status = ui.add(body, Label::plain("").truncate(Truncate::End).color(QUIET));
 
@@ -512,6 +518,7 @@ impl App {
             files,
             settings,
             todos,
+            board,
             closed: false,
         };
         app.place_list(ui);
@@ -781,6 +788,7 @@ impl App {
             || self.webb.handle(ui, shared, event)
             || self.files.handle(ui, shared, event)
             || self.settings.handle(ui, shared, event)
+            || self.board.handle(ui, shared, event)
     }
 
     /// Goes where a section asked to, now that it has finished, and shows what's changed.
@@ -887,6 +895,7 @@ impl App {
                 self.files.news(ui, shared, &news);
                 self.settings.news(ui, shared, &news);
                 self.search.news(shared, &news);
+                self.board.news(ui, shared, &news);
                 self.presence.news(&news, ui.backend().now());
             }
         }
@@ -1095,6 +1104,7 @@ impl App {
             self.new_task.hide();
         }
         self.webb.show(ui, &mut self.shared, &route);
+        self.board.show(ui, &mut self.shared, &route);
         // Going to something under Webb shows it.
         if matches!(section, Section::Notes | Section::Scouts) && self.sidebar.folded() {
             self.sidebar.set_folded(&mut self.shared.store, false);
@@ -1180,6 +1190,7 @@ impl App {
             Route::Task { .. } => PAGE_TASK,
             Route::Permission(_) | Route::Inbox(Some(_)) => PAGE_INBOX,
             Route::Todos { id: Some(_), .. } => PAGE_TODOS,
+            Route::Board(Some(_)) => PAGE_BOARD,
             Route::NewTask => PAGE_NEW,
             Route::Webb(_) | Route::Scouts(_) if self.webb.task_of(route).is_some() => PAGE_TASK,
             Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => PAGE_WEBB,
@@ -1222,7 +1233,7 @@ impl App {
             Section::Webb | Section::Notes | Section::Scouts => self.webb.rows(ui, shared, &self.route),
             Section::Files => self.files.rows(ui, shared, &self.route),
             Section::Settings => self.settings.rows(ui, shared, &self.route),
-            Section::Board => Vec::new(),
+            Section::Board => self.board.rows(ui, shared),
         };
         let open = self.open_place();
         self.rows = list::show_rows(ui, self.list, rows, &open);

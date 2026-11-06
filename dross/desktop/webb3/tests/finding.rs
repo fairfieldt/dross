@@ -1309,6 +1309,167 @@ fn webbs_badge_is_asked_for_at_the_start_and_shows_from_anywhere() {
     assert_eq!(webb.badge, Some(3));
 }
 
+// The board.
+
+fn post(id: &str, subject: &str, from: &str, body: &str) -> Value {
+    json!({"id": id, "threadId": "p1", "from": {"kind": "task", "name": from}, "to": [], "subject": subject, "body": body, "createdAt": CLOCK_NOW - 60_000})
+}
+fn posts(values: Vec<Value>) -> Vec<oscar_webb3::api::BoardPost> {
+    values.iter().filter_map(oscar_webb3::api::BoardPost::parse).collect()
+}
+/// A thread open, with what its list and it have said.
+fn on_the_board() -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = clocked();
+    app.go(&mut ui, Route::Board(Some("p1".into())));
+    let requests = pump(&mut ui, &mut app);
+    assert!(asks(&requests, |call| matches!(call, Api::Board(_))), "{requests:?}");
+    assert!(asks(&requests, |call| matches!(call, Api::BoardThread(id) if id == "p1")), "{requests:?}");
+    app.news(&mut ui, News::Answer(Answer::Board(posts(vec![post("p1", "Deploy notes", "builds", "First")]))));
+    app.news(&mut ui, News::Answer(Answer::BoardThread { id: "p1".into(), posts: posts(vec![post("p1", "Deploy notes", "builds", "First words"), post("p2", "Deploy notes", "you", "Second **words**")]) }));
+    pump(&mut ui, &mut app);
+    (ui, app)
+}
+fn board_says(ui: &mut Ui<Headless>, words: &str) -> bool {
+    ui.frame().unwrap();
+    ui.describe().into_iter().any(|info| info.role == Role::Document && info.shown && info.value.contains(words))
+}
+
+#[test]
+fn a_link_leads_to_a_post_and_its_thread() {
+    let (mut ui, mut app) = in_a_message_box();
+    app.news(&mut ui, page(vec![agent("i1", 1, "[the post](#/board/p1)")], false));
+    let requests = use_control(&mut ui, &mut app, "the post");
+    assert_eq!(app.route(), &Route::Board(Some("p1".into())));
+    assert!(asks(&requests, |call| matches!(call, Api::BoardThread(id) if id == "p1")), "{requests:?}");
+}
+
+#[test]
+fn a_thread_shows_who_said_what_under_its_subject() {
+    let (mut ui, app) = on_the_board();
+    assert!(has_label(&mut ui, "Deploy notes"));
+    assert!(board_says(&mut ui, "First words"));
+    assert!(board_says(&mut ui, "Second words"));
+    assert!(board_says(&mut ui, "builds"));
+    assert_eq!(names(&mut ui, &app), ["Deploy notes"]);
+    assert_eq!(selected_name(&mut ui, &app).as_deref(), Some("Deploy notes"));
+}
+
+#[test]
+fn the_board_has_no_sidebar_row_of_its_own() {
+    let (mut ui, app) = on_the_board();
+    ui.frame().unwrap();
+    let sidebar = ui.get(app.sidebar()).unwrap();
+    assert_eq!(sidebar.selected(), None);
+    assert!((0..sidebar.len()).filter_map(|at| sidebar.row(at)).all(|row| !row.key.contains("board")));
+}
+
+#[test]
+fn a_reply_posts_under_the_same_subject_and_clears_when_it_has_gone() {
+    let (mut ui, mut app) = on_the_board();
+    let reply = field(&mut ui, "Reply").id;
+    ui.focus(reply);
+    assert!(!button_named(&mut ui, "Post").unwrap().enabled, "there's nothing to post");
+    ui.type_text("My answer");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Post");
+    let requests = pump(&mut ui, &mut app);
+    let call = Api::PostBoard { to: vec![], subject: "Deploy notes".into(), body: "My answer".into(), reply_to: Some("p1".into()) };
+    assert!(requests.contains(&Request::Api(call.clone())), "{requests:?}");
+    assert_eq!(field(&mut ui, "Reply").value, "My answer", "not until it has gone");
+    app.news(&mut ui, News::Answer(Answer::Done(call)));
+    let requests = pump(&mut ui, &mut app);
+    assert_eq!(field(&mut ui, "Reply").value, "");
+    assert!(asks(&requests, |call| matches!(call, Api::BoardThread(id) if id == "p1")), "{requests:?}");
+}
+
+#[test]
+fn a_reply_that_fails_keeps_its_words_and_says_so() {
+    let (mut ui, mut app) = on_the_board();
+    let reply = field(&mut ui, "Reply").id;
+    ui.focus(reply);
+    ui.type_text("My answer");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Post");
+    pump(&mut ui, &mut app);
+    let call = Api::PostBoard { to: vec![], subject: "Deploy notes".into(), body: "My answer".into(), reply_to: Some("p1".into()) };
+    app.news(&mut ui, News::ApiFailed { call, status: Some(500), why: "no".into() });
+    assert_eq!(field(&mut ui, "Reply").value, "My answer");
+    assert!(has_label(&mut ui, "Couldn't post. Try again."));
+    assert!(button_named(&mut ui, "Post").unwrap().enabled);
+}
+
+#[test]
+fn a_new_post_says_where_it_goes_and_needs_something_to_say() {
+    let (mut ui, mut app) = on_the_board();
+    click(&mut ui, "New post");
+    pump(&mut ui, &mut app);
+    let in_dialog = |ui: &mut Ui<Headless>, name: &str, text: &str| {
+        let window = ui.dialog_window().expect("a dialog");
+        let id = window.find(Role::TextField, name).unwrap().id;
+        window.focus(id);
+        window.type_text(text);
+    };
+    let confirm = |ui: &mut Ui<Headless>| {
+        let window = ui.dialog_window().expect("a dialog");
+        let button = window.find(Role::Button, "Post").unwrap();
+        window.invoke(button.id, Action::Activate);
+    };
+    in_dialog(&mut ui, "To", "12, webb  7");
+    in_dialog(&mut ui, "Subject", "Hello");
+    pump(&mut ui, &mut app);
+    confirm(&mut ui);
+    let requests = pump(&mut ui, &mut app);
+    assert!(!asks(&requests, |call| matches!(call, Api::PostBoard { .. })), "{requests:?}");
+    assert!(ui.dialog_window().is_some(), "it stays");
+    in_dialog(&mut ui, "Post", "Some words");
+    pump(&mut ui, &mut app);
+    confirm(&mut ui);
+    let requests = pump(&mut ui, &mut app);
+    let call = Api::PostBoard { to: vec!["12".into(), "webb".into(), "7".into()], subject: "Hello".into(), body: "Some words".into(), reply_to: None };
+    assert!(requests.contains(&Request::Api(call.clone())), "{requests:?}");
+    assert!(ui.dialog_window().is_some(), "until it has gone");
+    app.news(&mut ui, News::ApiFailed { call: call.clone(), status: None, why: "no".into() });
+    pump(&mut ui, &mut app);
+    assert!(ui.dialog_window().unwrap().find(Role::Label, "Couldn't post. Try again.").is_some());
+    app.news(&mut ui, News::Answer(Answer::Done(call)));
+    let requests = pump(&mut ui, &mut app);
+    assert!(ui.dialog_window().is_none());
+    assert!(asks(&requests, |call| matches!(call, Api::Board(_))), "{requests:?}");
+}
+
+#[test]
+fn a_post_elsewhere_brings_the_list_and_the_thread_up_to_date() {
+    let (mut ui, mut app) = on_the_board();
+    app.news(&mut ui, News::Post("p9".into()));
+    let requests = pump(&mut ui, &mut app);
+    assert!(asks(&requests, |call| matches!(call, Api::Board(_))), "{requests:?}");
+    assert!(asks(&requests, |call| matches!(call, Api::BoardThread(id) if id == "p1")), "{requests:?}");
+}
+
+#[test]
+fn an_empty_board_says_so() {
+    let (mut ui, mut app) = clocked();
+    app.go(&mut ui, Route::Board(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Answer(Answer::Board(vec![])));
+    assert_eq!(names(&mut ui, &app), ["No posts yet."]);
+}
+
+#[test]
+fn a_reply_being_written_is_kept_for_its_post() {
+    let (mut ui, mut app) = on_the_board();
+    let reply = field(&mut ui, "Reply").id;
+    ui.focus(reply);
+    ui.type_text("half a");
+    pump(&mut ui, &mut app);
+    app.go(&mut ui, Route::Board(Some("p2".into())));
+    pump(&mut ui, &mut app);
+    assert_eq!(field(&mut ui, "Reply").value, "");
+    app.go(&mut ui, Route::Board(Some("p1".into())));
+    pump(&mut ui, &mut app);
+    assert_eq!(field(&mut ui, "Reply").value, "half a");
+}
+
 // Pictures to look at, in each language.
 
 fn write_png(ui: &Ui<Headless>, name: &str) {
@@ -1369,6 +1530,17 @@ fn every_scene_draws_in_each_language() {
         // Every key there is.
         app.go(&mut ui, Route::Settings(Some("device".into())));
         shot(&mut ui, &mut app, locale, "6-keys");
+
+        // The board.
+        app.go(&mut ui, Route::Board(Some("p1".into())));
+        pump(&mut ui, &mut app);
+        app.news(&mut ui, News::Answer(Answer::Board(posts(vec![post("p1", "Deploy notes", "builds", "First"), post("p3", "Which machine", "you", "x")]))));
+        app.news(&mut ui, News::Answer(Answer::BoardThread { id: "p1".into(), posts: posts(vec![post("p1", "Deploy notes", "builds", "It finished at **14:02**."), post("p2", "Deploy notes", "you", "Thanks.")]) }));
+        shot(&mut ui, &mut app, locale, "6-board");
+        click(&mut ui, &word(locale, oscar_webb3::m::board_new()));
+        pump(&mut ui, &mut app);
+        ui.dialog_window().unwrap().frame().unwrap();
+        write_png(ui.dialog_window().unwrap(), &format!("6-board-new-{locale}"));
 
         // A narrow window's turn for the page.
         let (mut ui, mut app) = opened_in(locale, 600, 460);

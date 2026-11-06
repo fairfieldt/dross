@@ -797,9 +797,9 @@ fn closing_what_is_open_leaves_the_section_at_its_list() {
 #[test]
 fn a_link_to_a_section_not_built_yet_is_copied() {
     let (mut ui, mut app) = one_task();
-    app.news(&mut ui, page(vec![agent("i", 1, "[board](#/board/p1)")], false));
-    use_control(&mut ui, &mut app, "board");
-    assert_eq!(ui.clipboard(), "#/board/p1");
+    app.news(&mut ui, page(vec![agent("i", 1, "[a file](#/files/f1)")], false));
+    use_control(&mut ui, &mut app, "a file");
+    assert_eq!(ui.clipboard(), "#/files/f1");
     assert_eq!(app.route(), &Route::task("a"));
 }
 
