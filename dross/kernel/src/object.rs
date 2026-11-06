@@ -56,6 +56,9 @@ impl Entry {
 
 pub struct HandleTable {
     slots: Vec<Slot>,
+    /// No slot below this is free. A server's table can hold thousands, with a receive reserving and releasing some on
+    /// every message, under this lock.
+    first_free: usize,
     next_transfer: u64,
     account: Arc<crate::account::Account>,
     storage: Option<crate::account::Charge>,
@@ -68,7 +71,7 @@ pub struct ClosedHandles { _slots: Vec<Slot>, _storage: Option<crate::account::C
 
 impl HandleTable {
     pub fn new(account: Arc<crate::account::Account>) -> Self {
-        HandleTable { slots: Vec::new(), next_transfer: 0, account, storage: None }
+        HandleTable { slots: Vec::new(), first_free: 1, next_transfer: 0, account, storage: None }
     }
 
     /// Reserve real slot identities before a fallible or blocking operation.
@@ -81,8 +84,11 @@ impl HandleTable {
         if count > dross_abi::MSG_HANDLES { return Err(Error::InvalidArgs); }
         let mut ids = [0; dross_abi::MSG_HANDLES];
         if count == 0 { return Ok((0, ids)); }
-        let empty = self.slots.iter().skip(1).filter(|s| matches!(s, Slot::Empty)).count();
-        let required = self.slots.len().max(1).checked_add(count.saturating_sub(empty)).ok_or(Error::NoResources)?;
+        // Free slots matter only if the rest of the capacity isn't enough.
+        let required = if self.slots.len().max(1) + count <= self.slots.capacity() { 0 } else {
+            let empty = self.slots.iter().skip(1).filter(|s| matches!(s, Slot::Empty)).count();
+            self.slots.len().max(1).checked_add(count.saturating_sub(empty)).ok_or(Error::NoResources)?
+        };
         if required > LIMIT { return Err(Error::NoResources); }
         if required > self.slots.capacity() {
             let capacity = required.max(self.slots.capacity().saturating_mul(2)).max(16).min(LIMIT);
@@ -95,9 +101,11 @@ impl HandleTable {
         self.next_transfer = token;
         if self.slots.is_empty() { self.slots.push(Slot::Empty); }
         for id in ids.iter_mut().take(count) {
-            let index = if let Some(index) = self.slots.iter().skip(1).position(|s| matches!(s, Slot::Empty)) { index + 1 }
+            let start = self.first_free.min(self.slots.len());
+            let index = if let Some(index) = self.slots[start..].iter().position(|s| matches!(s, Slot::Empty)) { start + index }
                 else { self.slots.push(Slot::Empty); self.slots.len() - 1 };
             self.slots[index] = Slot::Reserved(token); *id = index as u32;
+            self.first_free = index + 1;
         }
         Ok((token, ids))
     }
@@ -136,6 +144,7 @@ impl HandleTable {
     pub fn remove(&mut self, h: u32) -> Result<Entry, Error> {
         let slot = self.slots.get_mut(h as usize).ok_or(Error::BadHandle)?;
         if !matches!(slot, Slot::Occupied(_)) { return Err(Error::BadHandle); }
+        self.first_free = self.first_free.min(h as usize);
         match core::mem::replace(slot, Slot::Empty) { Slot::Occupied(e) => Ok(e), _ => unreachable!() }
     }
 
@@ -159,6 +168,7 @@ impl HandleTable {
     pub fn finish_transfer(&mut self, h: u32, token: u64, entry: Option<Entry>) -> Option<Entry> {
         let Some(slot) = self.slots.get_mut(h as usize) else { return entry };
         if matches!(&*slot, Slot::Reserved(id) if *id == token) {
+            if entry.is_none() { self.first_free = self.first_free.min(h as usize); }
             *slot = entry.map_or(Slot::Empty, Slot::Occupied);
             None
         } else { entry }
