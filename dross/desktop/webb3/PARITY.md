@@ -114,7 +114,7 @@ Exact rules are in section 5.
 | New task button | `+` in the list header; Ctrl+N (W:MainWindow.xaml:113-115) | **Present**: beside the filter (D:window/tasks.rs) | | | |
 | Mode cache and scroll | All three modes preloaded and restored instantly (W:TaskListCache.cs) | **Partial**: each mode keeps its scroll and fetches when chosen. No cache: a fetch is a request away, and its rows take about a millisecond here. Measure a real server first | None; measure first | P2 | S |
 | Keep scroll on update | Reading position held across row changes until input (W:ListScroll.cs) | **Present**: what's at the top stays there by key (UI:list.rs `hold_top`) | List v2 key anchor (T1) | P1 | S |
-| Batch updates | Live rows render at most every 100 ms (W:MainWindow.xaml.cs:158-167, 405-406) | **Present**: what arrives together shows once, at most ten times a second, and a list that would look the same isn't touched. On a busy host (load 80 to 180), 200 live rows a second took 0.2 to 8.9 s of each second shown one by one, and 5 to 410 ms like this (D:examples/list_cost.rs). Not measured on the target | Key-based `set_rows` (T1); measure | P1 | S |
+| Batch updates | Live rows render at most every 100 ms (W:MainWindow.xaml.cs:158-167, 405-406) | **Present**: what arrives together shows once, at most ten times a second, and a list that would look the same isn't touched. On an M3 Ultra, unthrottled, 200 live rows a second took 55 to 280 ms of each second shown one by one, and 3 to 15 ms like this (D:examples/list_cost.rs). Not measured on the target | Key-based `set_rows` (T1); measure | P1 | S |
 
 ### 2.3 Task view: transcript
 
@@ -1404,7 +1404,7 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 - A SHA-256 usable from webb3 for checking downloads: not looked for beyond `oscar-tls` being TLS 1.3.
 - How `~/.config/oscar-webb3/key` is minted: `tools/ship.py` only copies it.
 - Whether `Event::UnhandledKey` reaches the app for every shortcut with a `TextArea` focused. It should from reading `TextArea::key`, which returns `Handled::No` for unknown shortcut letters, but this wasn't run.
-- List performance on the target. On a busy host, `examples/list_cost.rs` has a refresh of 200 tasks at 0.4 to 0.9 ms, with 600 under one of them 1.1 to 2.3 ms, and with all 600 showing 3.3 to 15 ms, with only what shows shaped.
+- List performance on the target. On an M3 Ultra, unthrottled, `examples/list_cost.rs` has a refresh of 200 tasks at 0.38 ms, with 600 under one of them 0.98 ms, and with all 600 showing 1.44 ms, with only what shows shaped.
 - `docs/ui-coverage/` holds per-change records, such as `1415-windows-sidebar.toml` and `1371-windows-tasks-find.toml`, not a list of surfaces. It was used to check behavior against the docs, and doesn't add features beyond those above. Not all 255 records were read.
 - iOS, macOS and Android clients weren't audited. Web pages Windows doesn't use, such as Home, the full Register, and Apps, aren't parity targets here.
 - The toolkit was changing during the audit. `UI:` citations name symbols; recheck T3, T4 and menu scrolling against the branch before building them.
