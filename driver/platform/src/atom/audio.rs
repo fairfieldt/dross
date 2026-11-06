@@ -126,14 +126,20 @@ impl Afmt{
         // advertise just the verified48kHz profile used by this finite stream.
         let rates=if cta[3]&0x40!=0{7}else{4};write(hw,0x5f84,1|rates<<8|1<<16|rates<<24)?;
         write(hw,0x5fe8,0xffff)?;update(hw,HOTPLUG,0,1<<31|1<<24)?;
-        update(hw,PACKET+o,1<<12|1<<24,1<<11|1<<26|1)?;
+        // This finite backend polls HDA and has no GPU IH consumer. Linux
+        // evergreen_irq_set enables these bits only for registered IRQ users.
+        update(hw,PACKET+o,1<<12|1<<24|1<<27|1<<28,1<<11|1<<26|1)?;
         write(hw,INFO+o,0x33)?;update(hw,0x7058+o,1,0)?;
         if read(hw,PACKET+o)?&1==0 || read(hw,INFO+o)?&0x33!=0x33 || read(hw,HOTPLUG)?&(1<<31|1<<24)!=(1<<31|1<<24){return Err(invalid("AFMT enable readback"));}Ok(())
     }
-    fn restore(&self,hw:&mut impl Hardware)->Result<()>{
+    fn quiesce(&self,hw:&mut impl Hardware)->Result<()>{
         let mut error=None;
         if let Err(e)=update(hw,PACKET+self.offset,1,0){error=Some(e);}
         if let Err(e)=write(hw,INFO+self.offset,0){if error.is_none(){error=Some(e);}}
+        match error{Some(e)=>Err(e),None=>Ok(())}
+    }
+    fn restore(&self,hw:&mut impl Hardware)->Result<()>{
+        let mut error=self.quiesce(hw).err();
         for &(reg,value)in self.saved.iter().rev(){if let Err(e)=write(hw,reg,value){if error.is_none(){error=Some(e);}}}
         match error{Some(e)=>Err(e),None=>Ok(())}
     }
@@ -143,7 +149,7 @@ impl HdmiAudio{
     /// Construct/preflight only. Caller supplies the validated active Cedar
     /// CRTC0 connector/timing and serializes its display register authority.
     pub fn new(rom:&[u8],vendor:u16,device:u16,connector:&Connector,timing:Timing,cta:&[u8])->Result<Self>{
-        if vendor!=0x1002{return Err(invalid("Radeon HDMI identity"));}sink_pcm48(cta)?;
+        if (vendor,device)!=(0x1002,0x68f9){return Err(invalid("Cedar HDMI identity"));}sink_pcm48(cta)?;
         let image=Image::parse(rom,vendor,device)?;let mode=Mode::new(&image,connector,timing)?;
         let length=rom[2]as usize*512;
         let mut owned=Vec::new();owned.try_reserve_exact(length).map_err(|_|Error::Exhausted("HDMI ROM snapshot".into()))?;owned.extend_from_slice(&rom[..length]);
@@ -163,11 +169,17 @@ impl HdmiAudio{
     /// snapshot restore is attempted even when one register operation fails.
     pub fn stop(&mut self,hw:&mut impl Hardware)->Result<()>{
         let mut result=Ok(());
-        if let Some(afmt)=&self.afmt{match afmt.restore(hw){Ok(())=>self.afmt=None,Err(e)=>result=Err(e)}}
+        // Gate packets before changing encoder/PLL mode. ATOM restoration may
+        // itself write HDMI registers, so the saved MMIO image must be last.
+        if let Some(afmt)=&self.afmt{if let Err(e)=afmt.quiesce(hw){result=Err(e);}}
         if self.mode_active{
             let restored=(||{let image=Image::parse(&self.rom,self.vendor,self.device)?;self.mode.set(&image,hw,false)})();
-            match restored{Ok(())=>self.mode_active=false,Err(e)=>if result.is_ok(){result=Err(e)}}
+            if let Err(e)=restored{if result.is_ok(){result=Err(e);}}
         }
+        if let Some(afmt)=&self.afmt{if let Err(e)=afmt.restore(hw){if result.is_ok(){result=Err(e);}}}
+        // Treat mode and MMIO as one rollback transaction. A partial failure
+        // retains both for a complete retry, including the final saved gates.
+        if result.is_ok(){self.afmt=None;self.mode_active=false;}
         result
     }
     pub fn status(&self,hw:&mut impl Hardware)->Result<Status>{
@@ -215,4 +227,65 @@ mod tests{
         assert_eq!(hw.writes.len()-before,state.saved.len()+2);
         state.restore(&mut hw).unwrap();for&(r,v)in &state.saved{assert_eq!(hw.regs[&r],v);}
     }
+    fn rollback_rom()->Vec<u8>{
+        let mut rom=super::super::tests::fixture();
+        fn put(rom:&mut[u8],at:usize,value:u16){rom[at..at+2].copy_from_slice(&value.to_le_bytes());}
+        put(&mut rom,0x11e,0x500);put(&mut rom,0x500,4+43*2);
+        // A valid synthetic mode graph deliberately writes an AFMT register
+        // at the end. This checks coupled rollback, not this card's bytecode.
+        for(index,table,revision,register,value)in[
+            (12,0x600,5,0x8800u32,12u32),
+            (42,0x640,2,0x8804,42),
+            (4,0x680,2,INFO+0xa400,0xbaad0004),
+        ]{
+            let mut code=alloc::vec![1,5];code.extend(((register/4) as u16).to_le_bytes());
+            code.extend(value.to_le_bytes());code.push(91);
+            put(&mut rom,0x504+index*2,table as u16);
+            put(&mut rom,table,(6+code.len())as u16);rom[table+2]=1;rom[table+3]=revision;
+            rom[table+6..table+6+code.len()].copy_from_slice(&code);
+        }
+        super::super::tests::sum(&mut rom);rom
+    }
+    fn pending_audio(hw:&mut Mock)->HdmiAudio{
+        let mode=mode();let afmt=Afmt::capture(hw,&mode).unwrap();
+        afmt.program(hw,&mode,&cta()).unwrap();
+        HdmiAudio{rom:rollback_rom(),vendor:0x1002,device:0x68f9,mode,cta:cta(),afmt:Some(afmt),mode_active:true}
+    }
+    #[test]fn final_snapshot_follows_all_dvi_atom_commands(){
+        let mut hw=mock();let mut audio=pending_audio(&mut hw);
+        let saved=audio.afmt.as_ref().unwrap().saved.clone();
+        audio.stop(&mut hw).unwrap();assert!(!audio.active());
+        let mode_write=hw.writes.iter().rposition(|&(r,v)|r==INFO+0xa400&&v==0xbaad0004).unwrap();
+        let final_write=hw.writes.iter().rposition(|&(r,v)|r==INFO+0xa400&&v==0).unwrap();
+        assert!(mode_write<final_write);
+        for(r,v)in saved{assert_eq!(hw.regs[&r],v,"register {r:x}");}
+    }
+    #[test]fn failed_dvi_keeps_complete_snapshot_and_retry_restores_everything(){
+        let mut hw=mock();let mut audio=pending_audio(&mut hw);
+        let saved=audio.afmt.as_ref().unwrap().saved.clone();hw.fail=Some(0x8804);
+        assert!(audio.stop(&mut hw).is_err());assert!(audio.mode_active&&audio.afmt.is_some());
+        for&(r,v)in &saved{assert_eq!(hw.regs[&r],v,"register {r:x}");}
+        audio.stop(&mut hw).unwrap();assert!(!audio.active());
+        for(r,v)in saved{assert_eq!(hw.regs[&r],v,"register {r:x}");}
+    }
+    #[test]fn failed_snapshot_keeps_mode_and_snapshot_for_complete_retry(){
+        let mut hw=mock();let mut audio=pending_audio(&mut hw);
+        let saved=audio.afmt.as_ref().unwrap().saved.clone();hw.fail=Some(0x5b4);
+        assert!(audio.stop(&mut hw).is_err());assert!(audio.mode_active&&audio.afmt.is_some());
+        audio.stop(&mut hw).unwrap();assert!(!audio.active());
+        assert_eq!(hw.writes.iter().filter(|&&(r,_)|r==0x8800).count(),2);
+        for(r,v)in saved{assert_eq!(hw.regs[&r],v,"register {r:x}");}
+    }
+    #[test]fn finite_polled_audio_disables_gpu_afmt_interrupts_and_restores_them(){
+        let mut hw=mock();let packet=PACKET+0xa400;
+        hw.regs.insert(packet,1<<27|1<<28);let afmt=Afmt::capture(&mut hw,&mode()).unwrap();
+        afmt.program(&mut hw,&mode(),&cta()).unwrap();assert_eq!(hw.regs[&packet]&(1<<27|1<<28),0);
+        afmt.restore(&mut hw).unwrap();assert_eq!(hw.regs[&packet]&(1<<27|1<<28),1<<27|1<<28);
+    }
+    #[test]fn rejects_non_cedar_before_parsing_rom_or_programming_io(){
+        let connector=Connector{object:0x310c,device:8,encoder:0x2220,i2c:None,hpd:None};
+        let timing=Timing{clock_10khz:16200,width:1600,height:1200,hblank:560,vblank:50,hfront:64,hsync:192,vfront:1,vsync:3,negative_hsync:false,negative_vsync:false};
+        assert!(matches!(HdmiAudio::new(&[],0x1002,0x679a,&connector,timing,&cta()),Err(Error::Invalid(reason)) if reason=="Cedar HDMI identity"));
+    }
+
 }
