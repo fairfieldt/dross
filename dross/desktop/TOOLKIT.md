@@ -441,7 +441,7 @@ delete_files = .input {$count :number}
 ui.add(row, Label::new(m::delete_files(count)));
 ```
 
-- The syntax is a subset of Unicode MessageFormat 2: variables, `:number`, `:date`,
+- The syntax is a subset of Unicode MessageFormat 2: variables, `:number`, `:date`, `:datetime`
   and `.match` over plural and select values. Translators and tools then use a
   standard format.
 - `msgc`, a host build tool, checks catalogs and compiles each one into a flat binary

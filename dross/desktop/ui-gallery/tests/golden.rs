@@ -544,7 +544,7 @@ fn rich_editor(s: &mut Stage) {
     let heading = RichBlock { below: 8, ..RichBlock::text(s.say(m::heading()), 20) };
     let mut paragraph = RichBlock::text(s.say(m::paragraph()), 13);
     paragraph.below = 8;
-    paragraph.squiggles = vec![2..6];
+    paragraph.squiggles = vec![2..6, 12..16];
     let item = |text: String| RichBlock { indent: 18, marker: Some("•".into()), below: 2, ..RichBlock::text(text, 13) };
     let quote = RichBlock { bar: true, indent: 12, above: 6, below: 6, ..RichBlock::text(s.say(m::quotation()), 13) };
     let centered = RichBlock { align: TextAlign::Center, ..RichBlock::text(s.say(m::centered()), 13) };
