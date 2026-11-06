@@ -19,6 +19,24 @@ case "$program" in
     rv-net) image=target/dross-rv64-rv-net.Image ;;
     rv-storage) image=target/dross-rv64-rv-storage.Image ;;
     rv-board) image=target/dross-rv64-rv-board.Image ;;
+    rv-audio) image=target/dross-rv64-rv-audio.Image ;;
+    rv-usb-fs)
+        image=target/dross-rv64-rv-usb-fs.Image
+        cargo build --release --target riscv64gc-unknown-none-elf --config profile.release.debug=0 \
+            -p fsd -p rv-storage --bin fsd --bin rv-file-probe
+        export DROSS_RV_FSD="$PWD/target/riscv64gc-unknown-none-elf/release/fsd"
+        export DROSS_RV_FILE_PROBE="$PWD/target/riscv64gc-unknown-none-elf/release/rv-file-probe"
+        : "${DROSS_RV_FIXTURE:?set DROSS_RV_FIXTURE to a disposable 16 MiB ext4 image}"
+        ;;
+    rv-net-stack)
+        image=target/dross-rv64-rv-net-stack.Image
+        cargo build --release --target riscv64gc-unknown-none-elf --config profile.release.debug=0 -p rv-net --features native --bin rv-net
+        cargo build --release --target riscv64gc-unknown-none-elf --config profile.release.debug=0 -p rv-net-stack --bin rv-net-client
+        export DROSS_RV_ETHERNET_DRIVER="$PWD/target/riscv64gc-unknown-none-elf/release/rv-net"
+        export DROSS_RV_NET_CLIENT="$PWD/target/riscv64gc-unknown-none-elf/release/rv-net-client"
+        : "${DROSS_RV_NETD:?set DROSS_RV_NETD to the native RV64 Netstack3 ELF (netstack3/build-netd.py --arch riscv64)}"
+        ;;
+
     rv-desktop)
         image=target/dross-rv64-rv-desktop.Image
         cargo build --manifest-path desktop/Cargo.toml --release \
@@ -27,13 +45,14 @@ case "$program" in
         export DROSS_RV_WINDOWD="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/oscar-windowd"
         export DROSS_RV_TRASH="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/trash"
         ;;
-    *) echo 'usage: build.sh [rv-smoke|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-net|rv-storage|rv-board]' >&2; exit 2 ;;
+    *) echo 'usage: build.sh [rv-smoke|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-net|rv-storage|rv-board|rv-audio|rv-usb-fs|rv-net-stack]' >&2; exit 2 ;;
 esac
 package=$program
 case "$program" in rv-usb|rv-usb-storage) package=rv-gpu ;; esac
 features=""
-[ "$program" != rv-net ] || features="--features native"
+case "$program" in rv-net) features="--features native" ;; rv-net-stack) features="--features supervisor" ;; esac
 cargo build --release --target riscv64gc-unknown-none-elf -p "$package" --bin "$program" $features
-DROSS_RV_INIT="$PWD/target/riscv64gc-unknown-none-elf/release/$program" \
+python3 rv64/module.py "target/riscv64gc-unknown-none-elf/release/$program" "target/rv64-modules/$program.elf"
+DROSS_RV_INIT="$PWD/target/rv64-modules/$program.elf" \
     cargo build --release --target riscv64gc-unknown-none-elf -p dross --features audit-test
 python3 rv64/image.py target/riscv64gc-unknown-none-elf/release/dross "$image"
