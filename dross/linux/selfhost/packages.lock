@@ -4,6 +4,7 @@
  "cargo-1.99.1-x86_64-unknown-linux-musl.tar.xz": "f70f6f9b251a2d9cbb0f5792c612fde478e06cfa76abb639aceaada2c6453b1f",
  "cargo-nightly-x86_64-unknown-linux-musl.tar.xz": "36e975f2fea03bfadc573d51528281d72a928e54bc14b79e103b988411c4a423",
  "e2fsprogs-1.47.4-r0.apk": "c7a99a18206827b09f0cfa2373e6f1db0963845ad8468a378a3b99a7e716a0e8",
+ "e2fsprogs-extra-1.47.4-r0.apk": "602afe1eaa5838a25a82254a549df0490a4f94ee8bad07443eb36375b609aa5c",
  "e2fsprogs-libs-1.47.4-r0.apk": "2e067395a6981b06cfd2cd3abf0e6c6574f7ef64d02e01f75fc5323d4a337fb9",
  "gcc-15.2.0-r5.apk": "d1d482472ed91240731c60dbae8176bc1e32e1dfb694856da6759f6d32716325",
  "gdbm-1.26-r0.apk": "3278ccba30b241168ca4ab93c919be805411b918fdc062f06d3684d12dc33ae3",
