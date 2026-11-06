@@ -150,7 +150,6 @@ UNUSED(dml21_rq_dlg_get_rq_reg)
 UNUSED(dml2_copy)
 UNUSED(dml2_create)
 UNUSED(dml2_create_copy)
-UNUSED(dml2_destroy)
 UNUSED(dml314_ModeSupportAndSystemConfigurationFull)
 UNUSED(dml314_recalculate)
 UNUSED(dml314_rq_dlg_get_dlg_reg)
@@ -176,3 +175,11 @@ UNUSED(scaler_settings_calculation)
 UNUSED(spl_calculate_scaler_params)
 UNUSED(translate_SPL_in_params_from_pipe_ctx)
 UNUSED(translate_SPL_out_params_to_pipe_ctx)
+
+/* dc_state_destruct calls this with the null pointer a state without DML2 holds. */
+struct dml2_context;
+void dml2_destroy(struct dml2_context *dml2)
+{
+	if (dml2)
+		gpud_dc_unexpected("dml2_destroy");
+}
