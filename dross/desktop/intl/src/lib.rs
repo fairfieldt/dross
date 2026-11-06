@@ -68,6 +68,7 @@ impl Tongue {
 
 /// The user's language preferences. Fixed for the life of the process.
 pub struct Intl {
+    preferences: Vec<String>,
     tongues: Vec<Tongue>,
     english: Tongue,
     direction: Dir,
@@ -100,10 +101,17 @@ impl Intl {
             .collect();
         let first = preferences.first().copied().unwrap_or("en");
         Self {
+            preferences: preferences.iter().map(|tag| String::from(*tag)).collect(),
             tongues,
             english: Tongue::new("en"),
             direction: direction_of(first),
         }
+    }
+
+    /// The same preferences again, for another window of the program.
+    pub fn another(&self) -> Self {
+        let tags: Vec<&str> = self.preferences.iter().map(String::as_str).collect();
+        Self::new(&tags)
     }
 
     pub fn direction(&self) -> Dir {

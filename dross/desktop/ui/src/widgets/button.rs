@@ -42,12 +42,18 @@ impl Button {
     }
     /// Enter activates it when no control takes the key.
     pub fn default(mut self) -> Self {
-        self.role = DefaultRole::Default;
+        self.role = match self.role {
+            DefaultRole::Cancel => DefaultRole::Both,
+            _ => DefaultRole::Default,
+        };
         self
     }
     /// Escape activates it.
     pub fn cancel(mut self) -> Self {
-        self.role = DefaultRole::Cancel;
+        self.role = match self.role {
+            DefaultRole::Default => DefaultRole::Both,
+            _ => DefaultRole::Cancel,
+        };
         self
     }
     fn ensure_layout(&mut self, cx: &mut Cx) {

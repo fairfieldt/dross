@@ -4,7 +4,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::{Event as WindowEvent, Window};
-use oscar_ui::{Backend, BackendError, BackendEvent, Rect};
+use oscar_ui::{Backend, BackendError, BackendEvent, Rect, Relation};
 
 const WINDOW_BIT: u64 = 1;
 const WAKE_BIT: u64 = 2;
@@ -140,6 +140,17 @@ impl Backend for WindowBackend {
     }
     fn now(&self) -> u64 {
         sys::clock()
+    }
+    fn open_child(&self, width: u32, height: u32, title: &str, relation: Relation) -> Result<(Self, u32, u32), BackendError> {
+        let (modal, over) = match relation {
+            Relation::Modal => (true, true),
+            Relation::Child => (false, true),
+            Relation::Beside => (false, false),
+        };
+        let channel = self.window.child_connection(modal, over).map_err(disconnected)?;
+        let child = Self::open_shared(channel, width, height, title, self.notify).map_err(disconnected)?;
+        let (width, height) = child.window.dimensions();
+        Ok((child, width, height))
     }
     fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
         self.window.set_title(title).map_err(disconnected)

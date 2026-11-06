@@ -16,3 +16,4 @@ edit = {{Edit}}
 open = {{Open}}
 undo = {{Undo}}
 new_tab = {{New tab}}
+say = {{{$text}}}
