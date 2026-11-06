@@ -5,3 +5,6 @@ pub mod sd;
 pub mod native;
 #[cfg(not(test))]
 pub mod probe;
+
+#[cfg(not(test))]
+pub mod platform;

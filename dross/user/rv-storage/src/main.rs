@@ -5,8 +5,12 @@ use dross_rt::{bootstrap::Bootstrap, println, sys, Handle};
 use rv_storage::{native::{BlockService, Spi}, sd::Card};
 dross_rt::main!(main);
 fn main(handle: Handle) -> i32 {
-    let boot = Bootstrap::read(handle).expect("storage bootstrap");
-    let spi = match Spi::from_boot(&boot) { Ok(s) => s, Err(e) => { println!("rv-storage: SPI grant {e:?}"); return 1; } };
+    let (boot, system) = rv_storage::platform::read(handle).expect("storage bootstrap");
+    let code = run(&boot);
+    rv_storage::platform::finish(boot, handle, system, code)
+}
+fn run(boot: &Bootstrap) -> i32 {
+    let spi = match Spi::from_boot(boot) { Ok(s) => s, Err(e) => { println!("rv-storage: SPI grant {e:?}"); return 1; } };
     let mut card = match Card::initialize(spi) { Ok(c) => c, Err(e) => { println!("rv-storage: SD init {e:?}"); return 1; } };
     println!("rv-storage: SD {} blocks of 512 bytes", card.blocks());
     let mut block = [0; 512];
