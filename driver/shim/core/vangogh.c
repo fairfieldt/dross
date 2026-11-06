@@ -550,8 +550,9 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 			r = gpud_device_ib_tests(adev, HZ); if (r) goto finish;
 			dev_info(adev->dev, "GFX: all graphics and compute IB tests passed\n");
 			r = client_vm_test(adev); if (r) goto finish;
-			r = gpud_dmub_start(adev);
-			if (r) dev_err(adev->dev, "DMUB: start failed %d; firmware display kept\n", r);
+			/* The firmware display doesn't need DMUB, so this doesn't fail the device. */
+			int dmub = gpud_dmub_start(adev);
+			if (dmub) dev_err(adev->dev, "DMUB: start failed %d; firmware display kept\n", dmub);
 		}
 	}
 	if (retained && graphics && !r) {
@@ -901,8 +902,8 @@ int gpud_vangogh_resume(struct amdgpu_device *adev)
 	}
 	r = atomic_read(&s->irq.error); if (r) goto failed;
 	adev->in_suspend = false;
-	r = gpud_dmub_start(adev);
-	if (r) dev_err(adev->dev, "DMUB: restart failed %d; firmware display kept\n", r);
+	int dmub = gpud_dmub_start(adev);
+	if (dmub) dev_err(adev->dev, "DMUB: restart failed %d; firmware display kept\n", dmub);
 	s->power_state = VANGOGH_RUNNING;
 	dev_info(adev->dev, "GPU resume: all rings passed; BOs, VMs and fence sequences retained\n");
 	return 0;
