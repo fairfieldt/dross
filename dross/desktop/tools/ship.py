@@ -22,7 +22,7 @@ PROGRAMS = {
     'oscar-doom': (None, musl),
     'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
     'oscar-python': (dross / 'user/python/build.py', dross / 'target/micropython/cargo/x86_64-unknown-none/release'),
-    'oscar-terminal': (DESKTOP, native),
+    'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
 }
 # The desktop itself: a new one runs after a reboot.
 CORE = {

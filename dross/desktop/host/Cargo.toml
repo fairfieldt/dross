@@ -6,5 +6,9 @@ license = "MIT"
 
 [dependencies]
 oscar-desktop = { path = "../core" }
+oscar-trash = { path = "../trash" }
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
 minifb = "0.28"
 portable-pty = "0.9"

@@ -17,6 +17,7 @@ import time
 from guest import Guest, ROOT, UNIX, VIRTIOD
 
 DESKTOP = ROOT / 'desktop/target/aarch64-unknown-none/release'
+FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 
 
 def tree(work):
@@ -219,16 +220,18 @@ def desktop(work, accel):
     socket_path.unlink(missing_ok=True)
     qmp_path.unlink(missing_ok=True)
     session = ('%width=$display-width %height=$display-height %stride=$display-stride %format=$display-format')
+    fonts = ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
     conf = ('channel disk\nchannel seat\nchannel term\nmount root /disk\n'
             + VIRTIOD.format(extra='@disk=disk @seat=seat @display=display %display-phys=$display-phys '
                                    '%width=$display-width %height=$display-height %stride=$display-stride')
             + 'native fsd @disk=block @root=service %writable=1\n'
-            'start unix-terminal-bridge @term=terminal %columns=94 %rows=27\n'
+            'start unix-terminal-bridge @term=terminal %columns=82 %rows=24\n'
             'native oscar-session @module/oscar-windowd=module/oscar-windowd @module/oscar-terminal=module/oscar-terminal '
-            f'@display=display @seat=input @term=terminal %app=terminal {session}\n'
+            f'{fonts} @display=display @seat=input @term=terminal %app=terminal {session}\n'
             'sleep 3000000\nreboot\n')
     modules = [('unix-terminal-bridge', UNIX / 'esp/modules/unix-terminal-bridge'),
-               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-terminal']]]
+               *[(name, DESKTOP / name) for name in ['oscar-session', 'oscar-windowd', 'oscar-terminal']],
+               *[(name, ROOT / 'desktop/fonts' / name) for name in FONTS]]
     guest = Guest(work, conf, disk=image, accel=accel, modules=modules, monitor=f'unix:{socket_path},server,nowait',
                   arguments=['-qmp', f'unix:{qmp_path},server,nowait',
                              '-device', 'virtio-gpu-device', '-device', 'virtio-keyboard-device',

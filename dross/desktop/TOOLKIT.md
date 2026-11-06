@@ -1,7 +1,7 @@
 # Oscar GUI toolkit design
 
-Status: design agreed 2026-11-03. Phases 1 and 2 are done, and phases 3 to 5 in part: the [plan](#plan) says
-which parts. It replaces the small immediate-mode toolkit in `core/src/ui.rs` and extends the provisional
+Status: design agreed 2026-11-03. Phases 1 and 2 are done, and phases 3 to 6 in part: the [plan](#plan) says
+which parts. It replaced the small immediate-mode toolkit Trash began with and extends the provisional
 window protocol in [DESIGN.md](DESIGN.md). The visual recipe in [README.md](README.md) is unchanged.
 
 ## Goals
@@ -83,7 +83,7 @@ loop {
 }
 ```
 
-Why retained, when the current toolkit is immediate mode:
+Why retained, rather than immediate mode:
 
 - A text field holds real state: its buffer, selection, composition, undo history and
   shaped layout. Measurements below show that shaping should not be repeated each
@@ -583,7 +583,7 @@ Each phase ends in something usable and removes what it replaces.
 | 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Part done: pointer, wheel, clipboard and undo. Done when editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
 | 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Part done: resize, connections, budgets, and `Menu`, `Select` and `Split` with popups inside the window. Done when popups, cursors and title masks work on hardware |
 | 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, and most mirroring. Done when all controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
-| 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | One demo application using every control, driven by tests on hardware |
+| 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | Part done: Trash and the terminal chrome are on the toolkit (`trash/`), and `ui.rs` is gone. Done when one demo application uses every control, driven by tests on hardware |
 
 From phase 2 on, toolkit and ported applications take strings only through the catalog
 mechanism, even before translations exist. Phase 5 adds formats and locales, not a

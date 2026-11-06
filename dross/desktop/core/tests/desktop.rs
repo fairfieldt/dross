@@ -1,11 +1,10 @@
 use oscar_desktop::{
-    app::Trash,
     canvas::{Canvas, Rect},
     protocol::*,
     server::Server,
     shell::{self, Environment, Shell},
     terminal::{self, Terminal},
-    ui::Ui,
+    theme::Theme,
 };
 
 #[derive(Default)]
@@ -347,46 +346,6 @@ fn canvas_clips_completely_disjoint_and_extreme_rectangles() {
     assert_eq!(c.pixels().iter().filter(|&&p| p == 0xff00).count(), 4);
 }
 #[test]
-fn widget_requires_press_and_release_on_same_button() {
-    let mut c = Canvas::new(200, 100).unwrap();
-    let mut ui = Ui::default();
-    let r = Rect::new(10, 10, 80, 24);
-    ui.begin(Some(Input::Pointer {
-        x: 20,
-        y: 20,
-        down: true,
-    }));
-    assert!(!ui.button(&mut c, 1, r, "Clear"));
-    ui.end();
-    ui.begin(Some(Input::Pointer {
-        x: 190,
-        y: 90,
-        down: false,
-    }));
-    assert!(!ui.button(&mut c, 1, r, "Clear"));
-    ui.end();
-    ui.begin(Some(Input::Pointer {
-        x: 20,
-        y: 20,
-        down: true,
-    }));
-    ui.button(&mut c, 1, r, "Clear");
-    ui.end();
-    ui.begin(Some(Input::Pointer {
-        x: 20,
-        y: 20,
-        down: false,
-    }));
-    assert!(ui.button(&mut c, 1, r, "Clear"));
-    ui.end();
-    ui.begin(Some(Input::Key {
-        key: Key::Enter,
-        mods: Mods(0),
-    }));
-    assert!(ui.button(&mut c, 1, r, "Clear"));
-    ui.end();
-}
-#[test]
 fn terminal_chunk_boundaries_do_not_change_output() {
     let bytes = b"hello\r\n\x1b[31;1mred\x1b[0m \xc3\xa9\x1b[2;3H!\x1b]0;ignored\x07ok";
     let mut full = Terminal::new(20, 4).unwrap();
@@ -430,11 +389,8 @@ fn terminal_scroll_regions_and_bounded_history() {
     }
     assert_eq!(t.history_len(), 256);
     t.scroll_view(10000);
-    t.draw(
-        &mut Canvas::new(100, 100).unwrap(),
-        Rect::new(0, 0, 100, 100),
-        true,
-    );
+    assert_eq!(t.view_offset(), 256);
+    assert!(t.visible().iter().any(|cell| cell.ch == 'l'));
 }
 #[test]
 fn terminal_escape_flood_and_invalid_utf8_recover() {
@@ -498,134 +454,37 @@ fn shell_editing_history_and_files() {
 #[test]
 fn complete_session_uses_wire_upload_ack_and_disconnect() {
     let mut server = Server::new(1024, 768).unwrap();
-    let mut app = Trash::new(760, 500).unwrap();
-    let mut env = Files;
-    let wire = app.create().encode().unwrap();
-    for d in server.request(1, Packet::decode(&wire).unwrap()) {
-        app.receive(
-            Packet::decode(&d.packet.encode().unwrap()).unwrap(),
-            &mut env,
-        )
-        .unwrap();
-    }
-    for c in "echo works".chars() {
-        for d in server.input(Input::Key {
-            key: Key::Character(c),
-            mods: Mods(0),
-        }) {
-            app.receive(d.packet, &mut env).unwrap();
+    let (width, height) = (760, 500);
+    let create = Packet::new(1, 0, Message::Create { width, height, title: "Test".into() });
+    let mut window = 0;
+    for d in server.request(1, Packet::decode(&create.encode().unwrap()).unwrap()) {
+        let packet = Packet::decode(&d.packet.encode().unwrap()).unwrap();
+        if packet.message == (Message::Created { width, height }) {
+            window = packet.window;
         }
     }
-    for d in server.input(Input::Key {
-        key: Key::Enter,
-        mods: Mods(0),
-    }) {
-        app.receive(d.packet, &mut env).unwrap();
+    assert_ne!(window, 0);
+    // What's typed arrives at the window with focus, as sent.
+    let key = Input::Key { key: Key::Character('a'), mods: Mods(0) };
+    let out = server.input(key);
+    assert!(out.iter().any(|d| d.client == 1 && d.packet.window == window && d.packet.message == Message::Input(key)));
+    // A whole frame in packets that fit a channel's limit shows only once it's presented.
+    let surface = vec![0x123456; (width * height) as usize];
+    let chunk = (MAX_PACKET - HEADER - 4) / 4;
+    for (i, pixels) in surface.chunks(chunk).enumerate() {
+        let upload = Message::Upload { offset: (i * chunk) as u32, pixels: pixels.into() };
+        let wire = Packet::new(2, window, upload).encode().unwrap();
+        assert!(server.request(1, Packet::decode(&wire).unwrap()).is_empty());
     }
-    assert!(app.terminal.line(1).starts_with("works"));
-    let mut out = Vec::new();
-    app.frame(&mut env, |packet| {
-        out.extend(server.request(1, Packet::decode(&packet.encode()?)?));
-        Ok(())
-    })
-    .unwrap();
-    assert!(out.iter().any(|d| d.packet.message == Message::FrameDone));
-    // No second frame before the acknowledgement.
-    app.dirty = true;
-    app.frame(&mut env, |_| panic!("must apply backpressure"))
-        .unwrap();
-    for d in out {
-        app.receive(d.packet, &mut env).unwrap();
-    }
-    assert!(server.render().pixels().contains(&0xf3c54d));
-    server.request(1, app.close_packet());
+    assert!(!server.render().pixels().contains(&0x123456));
+    let wire = Packet::new(2, window, Message::Present).encode().unwrap();
+    let out = server.request(1, Packet::decode(&wire).unwrap());
+    assert!(out.iter().any(|d| d.packet.serial == 2 && d.packet.message == Message::FrameDone));
+    let pixels = server.render().pixels();
+    assert!(pixels.contains(&0x123456));
+    assert!(pixels.contains(&Theme::TAB), "the title tab of the window with focus");
+    server.request(1, Packet::new(3, window, Message::Close));
     assert_eq!(server.window_count(), 0);
-}
-
-#[test]
-fn widget_tab_order_wraps_in_both_directions() {
-    let mut c = Canvas::new(200, 100).unwrap();
-    let mut ui = Ui::default();
-    let mut paint = |ui: &mut Ui, input| {
-        ui.begin(input);
-        for id in 1..=3 {
-            ui.button(&mut c, id, Rect::new(id as i32 * 50, 10, 40, 24), "Go");
-        }
-        ui.end();
-    };
-    let tab = |shift| {
-        Some(Input::Key {
-            key: Key::Tab,
-            mods: Mods(if shift { Mods::SHIFT } else { 0 }),
-        })
-    };
-    paint(&mut ui, tab(false));
-    assert_eq!(ui.focused(), Some(1));
-    paint(&mut ui, tab(false));
-    assert_eq!(ui.focused(), Some(2));
-    paint(&mut ui, tab(false));
-    assert_eq!(ui.focused(), Some(3));
-    paint(&mut ui, tab(false));
-    assert_eq!(ui.focused(), Some(1));
-    paint(&mut ui, tab(true));
-    assert_eq!(ui.focused(), Some(3));
-    paint(&mut ui, tab(true));
-    assert_eq!(ui.focused(), Some(2));
-}
-
-#[test]
-fn scrollbar_pointer_capture_and_keyboard() {
-    let mut c = Canvas::new(100, 200).unwrap();
-    let mut ui = Ui::default();
-    let r = Rect::new(10, 10, 18, 100);
-    ui.begin(Some(Input::Pointer {
-        x: 20,
-        y: 10,
-        down: true,
-    }));
-    let value = ui.scrollbar(&mut c, 1, r, 100, 50, 20);
-    ui.end();
-    assert_eq!(value, 0);
-    ui.begin(Some(Input::Pointer {
-        x: 90,
-        y: 190,
-        down: true,
-    }));
-    let value = ui.scrollbar(&mut c, 1, r, 100, value, 20);
-    ui.end();
-    assert_eq!(value, 100);
-    ui.begin(Some(Input::Pointer {
-        x: 90,
-        y: 190,
-        down: false,
-    }));
-    ui.scrollbar(&mut c, 1, r, 100, value, 20);
-    ui.end();
-    ui.begin(Some(Input::Key {
-        key: Key::PageUp,
-        mods: Mods(0),
-    }));
-    assert_eq!(ui.scrollbar(&mut c, 1, r, 100, value, 20), 80);
-    ui.end();
-}
-
-#[test]
-fn byte_stream_client_does_not_run_trash_commands() {
-    let mut app = Trash::new(760, 500).unwrap();
-    let mut env = Files;
-    app.use_byte_stream();
-    app.input(
-        Input::Key {
-            key: Key::Character('c'),
-            mods: Mods(Mods::CTRL),
-        },
-        &mut env,
-    );
-    assert_eq!(app.take_input(), b"\x03");
-    assert!(app.take_input().is_empty());
-    app.feed(b"\x1b[32mexternal peer\x1b[0m\r\n");
-    assert!(app.terminal.line(0).starts_with("external peer"));
-    assert_eq!(app.shell.line(), "");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use crate::{
     canvas::{Canvas, Clipped, Painter, Rect},
     protocol::{Fault, Input, Key, MAX_DIMENSION, Message, Mods, Packet},
-    ui::Theme,
+    theme::{Theme, bevel},
 };
 use alloc::{string::String, vec, vec::Vec};
 
@@ -1004,7 +1004,7 @@ impl Server {
                 ),
                 0x24282a,
             );
-            crate::ui::bevel(c, w.frame(), Theme::FACE, false);
+            bevel(c, w.frame(), Theme::FACE, false);
             let active = Some(w.id) == focus;
             let title = Rect::new(w.x + 3, w.y + 3, w.frame().w - 6, TITLE_H - 5);
             c.fill(title, if active { Theme::TITLE } else { 0x686a6b });
@@ -1016,7 +1016,7 @@ impl Server {
                     .min(title.w / 2),
                 title.h,
             );
-            crate::ui::bevel(
+            bevel(
                 c,
                 tab,
                 if active { Theme::TAB } else { Theme::SHADOW },
@@ -1042,7 +1042,7 @@ impl Server {
                     c.fill(notch, 0x24282a);
                 }
             }
-            crate::ui::bevel(c, w.close(), Theme::FACE, false);
+            bevel(c, w.close(), Theme::FACE, false);
             c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
             c.blit(&w.front, w.content().x, w.content().y);
         }
