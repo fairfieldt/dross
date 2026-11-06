@@ -1,13 +1,13 @@
 //! USB CDC-ECM to the OETH capability protocol. One bounded in-flight RX/TX transfer;
 //! all DMA backing stays owned until the controller/driver's teardown.
-use crate::{
+use super::{
     DmaBuffer, Handle, Path, Ring, TRB_CONFIGURE_EP, TRB_NORMAL, Trb, Xhci, code, println, sys,
 };
 use alloc::{collections::VecDeque, vec::Vec};
 use dross_rt::Error;
 use oscar_ethernet::{Info, Link, MAX_PACKET, Packet, decode, encode};
-use usbd::ecm::{self, Config};
-use usbd::ecm_pm::{self, Host, Target};
+use crate::ecm::{self, Config};
+use crate::ecm_pm::{self, Host, Target};
 
 struct Pipe {
     ring: Ring,
@@ -77,7 +77,7 @@ impl Host for EndpointHost<'_> {
                     dequeue as u32,
                     (dequeue >> 32) as u32,
                     0,
-                    crate::TRB_SET_DEQUEUE << 10
+                    super::TRB_SET_DEQUEUE << 10
                         | (endpoint as u32) << 16
                         | (self.slot as u32) << 24,
                 ],
@@ -318,17 +318,17 @@ impl Network {
         // before clearing software ownership and submitting any new TD.
         let mut deferred = VecDeque::new();
         while let Some(event) = x.pending.pop_front() {
-            if crate::trb_type(&event) != crate::EV_TRANSFER || !self.event(x, &event) {
+            if super::trb_type(&event) != super::EV_TRANSFER || !self.event(x, &event) {
                 deferred.push_back(event);
             }
         }
         let mut empty = false;
-        for _ in 0..crate::RING_TRBS {
+        for _ in 0..super::RING_TRBS {
             let Some(event) = x.poll_event() else {
                 empty = true;
                 break;
             };
-            if crate::trb_type(&event) != crate::EV_TRANSFER || !self.event(x, &event) {
+            if super::trb_type(&event) != super::EV_TRANSFER || !self.event(x, &event) {
                 deferred.push_back(event);
             }
         }

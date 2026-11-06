@@ -47,7 +47,6 @@ mod irq;
 #[path = "platform/rv64/irq.rs"]
 mod irq;
 mod supervisor;
-mod random;
 #[cfg(target_arch = "x86_64")]
 mod log;
 mod log_ring;
@@ -58,6 +57,7 @@ mod mem;
 #[path = "arch/riscv64/mem.rs"]
 mod mem;
 mod memory;
+mod random;
 #[path = "mem/physical.rs"]
 mod physical;
 #[cfg(target_arch = "riscv64")]

@@ -13,11 +13,14 @@ from pathlib import Path
 import re
 import select
 import subprocess
+import struct
+import stat
 import sys
 import termios
 import time
 
 from private_dtb import install_private_seed
+from fdt_entropy import MAX_DTB
 
 
 def tcl_path(path):
@@ -27,25 +30,148 @@ def tcl_path(path):
     return "{" + value + "}"
 
 
+IMAGE_LOAD = 0x84000000
+IMAGE_RUN = 0x80200000
+DTB_LOAD = 0x88000000
+INITRD_LOAD = 0x90000000
+MAX_INITRD = 64 * 1024 * 1024
+RESUME_MONITOR = "init; targets riscv.cpu0; resume; shutdown"
+
+
+def read_payload(path, maximum, label):
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= maximum:
+        raise ValueError(f"invalid {label} file or size")
+    with path.open('rb') as source:
+        data = source.read(maximum + 1)
+    if not 0 < len(data) <= maximum:
+        raise ValueError(f"invalid {label} size")
+    return data
+
+
+def validate_layout(image, initrd_size=None):
+    if not 64 <= len(image) <= 32 * 1024 * 1024 or image[48:56] != b"RISCV\0\0\0":
+        raise ValueError("expected a flat RISC-V boot Image, at most 32 MiB")
+    text_offset, memory_size = struct.unpack_from('<QQ', image, 8)
+    if text_offset != 0x200000 or memory_size < len(image):
+        raise ValueError("invalid fixed-address Image memory range")
+    ranges = [("Image upload", IMAGE_LOAD, IMAGE_LOAD + memory_size),
+              ("Image relocation", IMAGE_RUN, IMAGE_RUN + memory_size),
+              ("DTB", DTB_LOAD, DTB_LOAD + MAX_DTB)]
+    if initrd_size is not None:
+        if not 0 < initrd_size <= MAX_INITRD:
+            raise ValueError("initrd must be nonempty and at most 64 MiB")
+        ranges.append(("initrd", INITRD_LOAD, INITRD_LOAD + initrd_size))
+    for i, (name, start, end) in enumerate(ranges):
+        for other, lo, hi in ranges[i + 1:]:
+            if start < hi and lo < end:
+                raise ValueError(f"overlapping RAM ranges: {name} and {other}")
+
+
+def validate_bundle(bundle):
+    # Native bundle ABI: kernel/platform/rv64/boot.rs and rv64/pack.py.
+    if not 4096 <= len(bundle) <= MAX_INITRD or len(bundle) % 4096 or bundle[:8] != b'DROSSRV1':
+        raise ValueError("expected a page-aligned native initrd module bundle, at most 64 MiB")
+    count = struct.unpack_from('<Q', bundle, 8)[0]
+    if not 0 < count <= 48:
+        raise ValueError("invalid initrd module count")
+    names, ranges = set(), []
+    for index in range(count):
+        at = 16 + index * 80
+        field = bytes(bundle[at:at + 64])
+        name, terminator, padding = field.partition(b'\0')
+        if not name or not terminator or any(padding) or not all(c in b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_' for c in name) or name in names:
+            raise ValueError("invalid or duplicate initrd module name")
+        if name == b'entropy.seed':
+            raise ValueError("initrd must be seedless; fresh entropy is supplied privately through the DTB")
+        offset, size = struct.unpack_from('<QQ', bundle, at + 64)
+        end = offset + ((size + 4095) & ~4095)
+        if offset < 4096 or offset % 4096 or not size or end > len(bundle):
+            raise ValueError("invalid initrd module range")
+        if any(offset < hi and lo < end for lo, hi in ranges):
+            raise ValueError("overlapping initrd modules")
+        names.add(name)
+        ranges.append((offset, end))
+    if b'init' not in names:
+        raise ValueError("initrd module bundle has no init")
+
+
+def evidence_paths(log, initrd=False):
+    paths = [log, log.with_suffix('.Image'), log.with_suffix('.openocd.log')]
+    if initrd:
+        paths.append(log.with_suffix('.initrd'))
+    if len({path.resolve() for path in paths}) != len(paths):
+        raise ValueError("evidence paths must be distinct")
+    for path in paths:
+        tcl_path(path)  # Validate every monitor path before reset or evidence creation.
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(path)
+    return paths
+
+
+def monitor_load_script(path, address, verify=False):
+    action = f"load_image {tcl_path(path)} 0x{address:x} bin"
+    if verify:
+        action += f"; verify_image {tcl_path(path)} 0x{address:x} bin"
+    return ("init; targets riscv.cpu0; halt; set failed [catch {" + action +
+            "} message]; set resume_failed [catch {resume} resume_message]; "
+            "if {$failed} {error $message}; if {$resume_failed} {error $resume_message}; shutdown")
+
+
+def run_jtag(config, debug, script, timeout=120, resume_on_failure=False):
+    debug.write(("\nCOMMAND: " + script + "\n").encode()); debug.flush()
+    try:
+        subprocess.run(["openocd", "-f", str(config), "-c", script],
+                       stdout=debug, stderr=subprocess.STDOUT, check=True, timeout=timeout)
+    except BaseException:
+        if resume_on_failure:
+            try:
+                subprocess.run(["openocd", "-f", str(config), "-c", RESUME_MONITOR],
+                               stdout=debug, stderr=subprocess.STDOUT, check=False, timeout=30)
+            except BaseException:
+                pass
+        raise
+    finally:
+        debug.flush()
+
+
+def boot_command(initrd_size=None):
+    # U-Boot v2021.01 common/image.c boot_get_ramdisk parses raw size in hex;
+    # boot_ramdisk_high treats initrd_high == ~0UL as an in-place reservation.
+    # https://github.com/u-boot/u-boot/blob/v2021.01/common/image.c
+    if initrd_size is None:
+        return "booti 0x84000000 - 0x88000000"
+    if not 0 < initrd_size <= MAX_INITRD:
+        raise ValueError("initrd must be nonempty and at most 64 MiB")
+    return f"booti 0x84000000 0x90000000:{initrd_size:x} 0x88000000"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("--port", required=True, help="UART channel B, e.g. /dev/cu.usbserial-201201")
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--expect", required=True)
+    parser.add_argument("--initrd", type=Path, help="seedless native module bundle, at most 64 MiB")
     parser.add_argument("--live", action="store_true", help="stop capture at the required marker and leave the native system running")
     args = parser.parse_args()
-    payload = args.image.read_bytes()
-    if not 64 <= len(payload) <= 32 * 1024 * 1024 or payload[48:56] != b"RISCV\0\0\0":
-        raise ValueError("expected a flat RISC-V boot Image, at most 32 MiB")
+    tcl_path(args.image)
+    payload = read_payload(args.image, 32 * 1024 * 1024, "Image")
+    bundle = None
+    if args.initrd is not None:
+        tcl_path(args.initrd)
+        bundle = read_payload(args.initrd, MAX_INITRD, "initrd")
+        validate_bundle(bundle)
+    validate_layout(payload, None if bundle is None else len(bundle))
+    outputs = evidence_paths(args.log, bundle is not None)
     config = Path(__file__).with_name("unmatched.cfg")
     args.log.parent.mkdir(parents=True, exist_ok=True)
     # Snapshot the exact payload before touching hardware; keep all evidence.
-    snapshot = args.log.with_suffix(".Image")
-    jtag_log = args.log.with_suffix(".openocd.log")
-    for path in (args.log, snapshot, jtag_log):
-        if path.exists(): raise FileExistsError(path)
+    _, snapshot, jtag_log = outputs[:3]
+    initrd_snapshot = outputs[3] if bundle is not None else None
     with snapshot.open("xb") as out: out.write(payload)
+    if initrd_snapshot is not None:
+        with initrd_snapshot.open("xb") as out: out.write(bundle)
     with args.log.open("xb") as log, jtag_log.open("xb") as debug:
         fd = os.open(args.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         try:
@@ -92,11 +218,8 @@ def main():
                 write(text.encode("ascii") + b"\r")
                 return until(b"=> ", 30)
 
-            def jtag(script):
-                debug.write(("\nCOMMAND: " + script + "\n").encode()); debug.flush()
-                subprocess.run(["openocd", "-f", str(config), "-c", script],
-                               stdout=debug, stderr=subprocess.STDOUT, check=True, timeout=120)
-                debug.flush()
+            def jtag(script, timeout=120, resume_on_failure=False):
+                run_jtag(config, debug, script, timeout, resume_on_failure)
 
             print("Resetting through JTAG; waiting for U-Boot.", flush=True)
             jtag("init; reset run; shutdown")
@@ -106,11 +229,14 @@ def main():
             # Core 0 is the excluded S7 monitor, parked by firmware. Program-
             # buffer access works; this chip has no usable debug system-bus
             # access. Resume it on normal and handled load-error paths.
-            script = ("init; targets riscv.cpu0; halt; "
-                      "set failed [catch {load_image " + tcl_path(snapshot) +
-                      " 0x84000000 bin} message]; resume; "
-                      "if {$failed} {error $message}; shutdown")
-            jtag(script)
+            script = monitor_load_script(snapshot, IMAGE_LOAD)
+            # Upload evidence: results/rv64/cedar-20261105/native-usb-hid-1.openocd.log.
+            # Budget conservatively for larger embedded native modules.
+            jtag(script, 30 + len(payload) / 16384, resume_on_failure=True)
+            if initrd_snapshot is not None:
+                jtag(monitor_load_script(initrd_snapshot, INITRD_LOAD, verify=True),
+                     30 + 2 * len(bundle) / 16384, resume_on_failure=True)
+                print(f"RAM initrd verified; SHA256 {hashlib.sha256(bundle).hexdigest()}", flush=True)
             write(b"\r"); until(b"=> ", 5)
             command("pci enum")
             loaded = command("fatload mmc 0:3 0x88000000 /hifive-unmatched-a00.dtb")
@@ -123,7 +249,9 @@ def main():
             if not crc or int(crc[1], 16) != binascii.crc32(payload) & 0xffffffff:
                 raise RuntimeError("RAM payload CRC32 mismatch; not booting")
             print(f"RAM image verified; SHA256 {hashlib.sha256(payload).hexdigest()}", flush=True)
-            write(b"booti 0x84000000 - 0x88000000\r")
+            if bundle is not None:
+                command("setenv initrd_high ffffffffffffffff")  # RAM environment only; never saveenv.
+            write(boot_command(None if bundle is None else len(bundle)).encode("ascii") + b"\r")
             marker = args.expect.encode() if args.live else b"rv64: shutdown unavailable; halted (success)"
             output = until(marker, 120)
             if args.expect.encode() not in output: raise RuntimeError("required native success marker missing")

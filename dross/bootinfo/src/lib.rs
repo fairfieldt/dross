@@ -7,6 +7,7 @@
 //! physical unless the field says otherwise.
 #![no_std]
 
+pub mod fu740;
 pub mod fdt_seed;
 mod region_map;
 pub use region_map::{RegionMap, RegionMapError};

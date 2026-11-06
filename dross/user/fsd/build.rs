@@ -2,7 +2,8 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap();
-    let freestanding = target == "x86_64-unknown-none";
+    let rv64 = target == "riscv64gc-unknown-none-elf";
+    let freestanding = target == "x86_64-unknown-none" || rv64;
     let mut objects = Vec::new();
     let mut sources: Vec<_> = fs::read_dir("vendor/lwext4/src")
         .unwrap()
@@ -25,14 +26,14 @@ fn main() {
         let mut cmd = Command::new(if freestanding { "zig" } else { "cc" });
         if freestanding {
             cmd.args([
-                "cc",
-                "-target",
-                "x86_64-linux-musl",
-                "-ffreestanding",
-                "-fno-stack-protector",
-                "-mno-red-zone",
-                "-fno-pic",
+                "cc", "-target", if rv64 { "riscv64-linux-musl" } else { "x86_64-linux-musl" },
+                "-ffreestanding", "-fno-stack-protector", "-fno-pic",
             ]);
+            if rv64 {
+                cmd.args(["-mcpu=generic_rv64+m+a+f+d+c", "-mabi=lp64d"]);
+            } else {
+                cmd.arg("-mno-red-zone");
+            }
         }
         cmd.args([
             "-O2",
@@ -73,4 +74,5 @@ fn main() {
     println!("cargo:rustc-link-lib=static=lwext4");
     println!("cargo:rerun-if-changed=vendor/lwext4");
     println!("cargo:rerun-if-changed=c");
+    println!("cargo:rerun-if-changed=build.rs");
 }

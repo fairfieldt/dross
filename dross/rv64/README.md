@@ -54,9 +54,9 @@ physical U74 core acceptance result.
 Validated on the original HiFive Unmatched A00, PCB revision 3, with 16 GiB
 RAM, four U74 application harts, and the stock 2021-04-07 U-Boot 2021.01.
 The acceptance suite passed on hardware, including repeated PLIC/UART delivery.
-Current setup: microSD supplies the stock firmware; the roughly 1 GB FAT16 USB
-stick supplies the fixed Dross image, board DTB and `extlinux/extlinux.conf`.
-Keep that USB stick connected to boot the currently validated image.
+Current development boots use JTAG RAM uploads and the stock microSD firmware
+and DTB. Earlier USB boot files are no longer a supported boot source: the
+disposable USB stick now holds native storage acceptance data.
 
 Keep the board's SPL/OpenSBI/U-Boot firmware. Do not flash firmware for this
 port. It requires SBI TIME, IPI, RFENCE and HSM, an S-mode entry with paging
@@ -120,8 +120,9 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   mappings reuse freed ranges after the allocation cursor wraps. Empty user
   page tables are reclaimed after local and SBI remote translation invalidation.
   Executable mappings synchronize instruction caches on all application harts.
-- Device memory is restricted to the discovered UART's PMA-defined MMIO page
-  and the FU740 PCIe DBI/config/memory windows described by firmware. Separate
+- Device memory includes the discovered UART's PMA-defined MMIO page,
+  FU740 PCIe DBI/config/memory windows and separately granted known FU740
+  GEM, SPI and I2C ranges. Separate
   range capabilities are delegated in a second bootstrap message. Drivers
   must use device fences; volatile accesses alone do not order MMIO. Device
   mappings cannot be executable. `dross-rt::io` supplies MMIO and coherent DMA
@@ -134,9 +135,12 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   handle disables and releases the binding. Existing x86 IRQ_MSI is unchanged.
 - There is **no identity-DMA fallback**. RV64 DMA-domain creation returns
   NotFound; the x86 Intel/AMD IOMMU backends retain their existing behavior.
-  FU740 DMA authority/coherency, NVMe, GEM Ethernet and other drivers are
-  subsequent work. PCIe configuration and Cedar register reads work through
-  the firmware-initialized host; see [GRAPHICS.md](GRAPHICS.md). No virtio
-  drivers were added.
+  Trusted FU740 drivers instead require an explicit coherent physical-DMA
+  grant under call 104; see [DMA.md](DMA.md). This mode provides no device
+  DMA isolation. Native USB input, USB ext4 reads, microSD reads, board
+  temperature/RTC reads and Cedar GPU copies have passed physical acceptance.
+  GEM and HDMI audio have separate bounded acceptance programs. See
+  [GRAPHICS.md](GRAPHICS.md) and `user/rv-*/README.md`. No virtio drivers
+  were added; NVMe has no installed endpoint on the tested board.
 
 See `VALIDATION.md` for commands and recorded results.

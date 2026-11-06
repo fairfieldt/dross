@@ -8,7 +8,22 @@ name = "rv-gpu"
 test = false
 bench = false
 [dependencies]
+oscar-desktop-native = { path = "../../desktop/native" }
+cedar-engine = { path = "../../../driver/cedar" }
 dross-rt = { path = "../rt", features = ["runtime"] }
 dross-abi = { path = "../../abi" }
+usbd = { path = "../usbd" }
 pcid = { path = "../pcid" }
 gpud-platform = { path = "../../../driver/platform", default-features = false }
+
+[[bin]]
+name = "rv-usb"
+path = "src/bin/rv-usb.rs"
+test = false
+bench = false
+
+[[bin]]
+name="rv-usb-storage"
+path="src/bin/rv-usb-storage.rs"
+test=false
+bench=false

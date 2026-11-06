@@ -141,18 +141,23 @@ Video uses DVI-compatible TMDS through HDMI; HDMI infoframes/audio, GPU
 acceleration and host DMA are not enabled. The monitor continues displaying
 the pattern after CPU halt. The `rv-gpu` image remains the bring-up acceptance payload. The separate
 [`rv-desktop` image](DESKTOP.md) now runs the existing compositor and native
-terminal using this surface, with shared-window checks and serial seat input.
+terminal using this surface, with shared-window checks and USB/serial seat input.
 
 ## Next steps
 
-1. Bring up USB input; native window surfaces and serial seat input are validated.
+1. Profile input, client painting, composition and VRAM writes before optimizing latency.
+   Native USB keyboard/mouse input and combined DMA/desktop teardown are validated.
 2. Add hotplug, additional EDID timings and display lifecycle handling.
-3. Add acceleration separately. Cedar needs its own engine/firmware support;
-   the current Tahiti/D700 engine path cannot be selected by changing the ID.
+3. Extend the validated Cedar upload path to hardware cursor and rendering.
+   The current Tahiti/D700 shader path cannot be selected by changing the ID.
 
 DMA-domain creation still returns NotFound on RV64. No identity-DMA fallback
-or claim of IOMMU isolation was added. Any subsequent DMA support needs an
-explicit FU740 coherency and device-trust design, plus interrupt routing.
+or claim of IOMMU isolation was added. Explicit coherent physical DMA and the
+DesignWare MSI receiver now support the USB host; see [DMA.md](DMA.md) and
+[USB.md](USB.md). Cedar's bounded DMA ring, GART, fences and quiescent teardown
+are now validated; the engine polls fences and does not claim MSI. Concurrent
+GPU/USB MSI use will need shared host receiver/vector ownership rather than
+two drivers claiming the same PLIC source independently.
 
 ## Other hardware
 
@@ -160,13 +165,40 @@ explicit FU740 coherency and device-trust design, plus interrupt routing.
 | --- | --- | --- |
 | U74 cores, RAM, Sv39, SBI timers/IPIs | Tested with four application harts | Further workloads and platform coverage |
 | PLIC and SiFive UART | Native RX/ACK/teardown tested | UART remains the development console |
-| FU740 PCIe and ASMedia switch | Native config reads through firmware handoff | Cold host initialization, interrupts, DMA policy |
-| ASMedia `1b21:1142` xHCI | Native registers read; driver cross-builds | Native broker resources, interrupts and DMA |
-| GEM Ethernet and PHY | Firmware node present; no native driver | Controller/PHY driver, DMA and network-service connection |
-| microSD over SiFive SPI | Firmware loads files; no native storage driver | SPI/MMC support and block-service connection |
+| FU740 PCIe and ASMedia switch | Native config reads through firmware handoff | Cold host initialization; broker/multiplex MSI vectors across devices |
+| ASMedia `1b21:1142` xHCI | Native DMA/MSI, hubs, keyboard/mouse, USB block writes and ext4 marker-file read validated; shared PCI broker | Hotplug and wider device coverage |
+| GEM Ethernet and PHY | Native 1 Gb/s full duplex, DHCP and external binary TCP echo through Netstack3 validated; clean DMA/account teardown | DHCP renewal, physical IPv6 and sustained throughput |
+| microSD over SiFive SPI | Native capacity and block-zero read; SPI state restoration validated | Filesystem/write integration; preserve boot firmware during development |
 | NVMe / M.2 Wi-Fi | No endpoint found in this inventory | Optional if hardware is installed; platform and device drivers |
-| Cedar HDMI audio | Function enumerated | Audio/display-clock setup and audio service |
-| I²C, TMP451, DA9063 PMIC/RTC, GPIO, PWM | Firmware nodes present | Board management, temperature, power/reset and optional indicators |
+| Cedar HDMI audio | Native HDA, HDMI mode/AFMT, finite quiet PCM and teardown validated; digital capture contains stereo test data | Capture timing/quality audit and persistent audio-service integration |
+| I²C, TMP451, DA9063 PMIC/RTC | Native identity, temperature and RTC reads with state restoration validated | RTC time setting and power/reset transitions |
+| GPIO, PWM | Firmware nodes present | No native consumer tested |
 
 The physical acceptance evidence and source/image fingerprints are recorded
 in [VALIDATION.md](VALIDATION.md) and `results/rv64/cedar-20261105/` outside Git.
+
+## Acceleration boundary
+
+Frame production uses CPU painting/composition. On this Cedar board the
+compositor now stages damaged pixels in coherent system RAM and a bounded GPU
+DMA upload copies them through the GART to scanout VRAM. CPU framebuffer
+presentation remains the path for platforms without this backend. Shared presentation snapshots and
+marks the entire client content area damaged; the 1000×700 terminal therefore
+republishes 2.8 MB of pixels per client frame. This is a data-volume calculation,
+not measured throughput or a diagnosis of the user's observed lag. Pointer-only
+damage can be smaller. Input is serviced on a bounded 10 ms supervisor loop;
+client/compositor notification waits are interruptible, not mandatory frame delays.
+No end-to-end latency profile has yet separated these costs.
+
+The existing gpud engine backend accepts Tahiti/D700 or the distinct Van Gogh
+path. Cedar display bring-up does not make that command/shader backend usable.
+A staged Cedar path now has bounded DMA-ring copy/fence tests with full
+readback and staged damaged-region uploads. Hardware cursor, VRAM composition
+and shader rendering remain subsequent work.
+Linux's radeon Evergreen implementation is the engine reference; Mesa's r600
+backend is the later shader/OpenGL reference. The compositor's Painter interface
+already separates scene description from a concrete renderer.
+
+References: [Evergreen DMA](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/radeon/evergreen_dma.c),
+[Evergreen initialization](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/gpu/drm/radeon/evergreen.c),
+[Mesa r600](https://cgit.freedesktop.org/mesa/mesa/tree/src/gallium/drivers/r600/r600_pipe.c).

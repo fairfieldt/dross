@@ -57,7 +57,7 @@ fn grant(
     Some(())
 }
 
-pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
+fn pcie_bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
     let mut text = String::from("platform none\n");
     let mut handles = Vec::new();
     let Some(host) = fdt.find_compatible(&["sifive,fu740-pcie"]) else {
@@ -136,6 +136,33 @@ pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
                 1,
             )))));
         }
+        // The host's MSI receiver is one PLIC source, not an x86 MSI vector.
+        // Keep controller routing in userspace and delegate only this source.
+        let msi = || -> Option<u32> {
+            let plic = fdt.find_compatible(&["sifive,plic-1.0.0", "riscv,plic0"])?;
+            if host.property("interrupt-parent")?.as_usize()?
+                != plic.property("phandle")?.as_usize()?
+                || host
+                    .property("interrupt-names")?
+                    .value
+                    .split(|b| *b == 0)
+                    .next()?
+                    != b"msi"
+            {
+                return None;
+            }
+            let interrupts = host.property("interrupts")?.value;
+            let source = u32::from_be_bytes(interrupts.get(..4)?.try_into().ok()?);
+            (source > 0 && source < 1024).then_some(source)
+        };
+        if let Some(source) = msi() {
+            text.push_str(&format!("@resource/pcie-msi\npcie-msi {}\n", source));
+            handles.push(Entry::new(Object::Resource(Arc::new(Resource {
+                kind: Kind::Irq,
+                base: source as u64,
+                size: 1,
+            }))));
+        }
         text.push_str(&format!("windows {}\n", parsed.len()));
         Some((text, handles))
     };
@@ -147,5 +174,183 @@ pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
         WINDOWS.lock().clear();
         crate::println!("rv64: invalid PCIe resources; not delegated");
     }
+    Message::new(text.into_bytes(), handles)
+}
+
+/// Add enabled on-chip devices independently of the optional PCIe host.
+/// Clock values are snapshots, not authority over PRCI or global reset controls.
+pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
+    let mut message = pcie_bootstrap(fdt);
+    let Some(prci) = fdt.find_compatible(&["sifive,fu740-c000-prci"]) else {
+        return message;
+    };
+    let Some(reg) = prci.reg().and_then(|mut r| r.next()) else {
+        return message;
+    };
+    if reg.starting_address as u64 != 0x10000000 || reg.size.is_none_or(|s| s < 4096) {
+        return message;
+    }
+    let hf = prci
+        .property("clocks")
+        .and_then(|p| p.value.get(..4))
+        .map(|p| u32::from_be_bytes(p.try_into().unwrap()) as usize)
+        .and_then(|ph| {
+            fdt.all_nodes()
+                .find(|n| n.property("phandle").and_then(|p| p.as_usize()) == Some(ph))
+        })
+        .filter(|n| {
+            n.compatible()
+                .is_some_and(|c| c.all().any(|s| s == "fixed-clock"))
+        })
+        .and_then(|n| n.property("clock-frequency").and_then(|p| p.as_usize()))
+        .unwrap_or(0) as u64;
+    let read = |off: u64| {
+        dross_abi::io::device_fence();
+        let v = unsafe { (mem::virt(0x10000000 + off) as *const u32).read_volatile() };
+        dross_abi::io::device_fence();
+        v
+    };
+    let clocks = bootinfo::fu740::rates(
+        hf,
+        read(0x1c),
+        read(0x20),
+        read(0x28),
+        read(0x50),
+        read(0x54),
+        read(0x58),
+        read(0x5c),
+    );
+    let mut text = String::from_utf8(core::mem::take(&mut message.bytes)).unwrap();
+    let mut handles = core::mem::take(&mut message.handles);
+    text.push_str("soc fu740\n");
+    let plic = fdt
+        .find_compatible(&["sifive,plic-1.0.0", "riscv,plic0"])
+        .and_then(|n| n.property("phandle").and_then(|p| p.as_usize()));
+    for (path, name, expected, size, hz) in [
+        (
+            "/soc/ethernet@10090000",
+            "gem",
+            0x10090000,
+            8192,
+            clocks.gem,
+        ),
+        (
+            "/soc/spi@10050000",
+            "spi0",
+            0x10050000,
+            4096,
+            clocks.peripheral,
+        ),
+        (
+            "/soc/i2c@10030000",
+            "i2c0",
+            0x10030000,
+            4096,
+            clocks.peripheral,
+        ),
+        (
+            "/soc/gpio@10060000",
+            "gpio",
+            0x10060000,
+            4096,
+            clocks.peripheral,
+        ),
+    ] {
+        let Some(node) = fdt.find_node(path) else {
+            continue;
+        };
+        if node
+            .property("status")
+            .and_then(|p| p.as_str())
+            .is_some_and(|s| s != "okay" && s != "ok")
+        {
+            continue;
+        }
+        let Some(reg) = node.reg().and_then(|mut r| r.next()) else {
+            continue;
+        };
+        if reg.starting_address as u64 != expected || reg.size.is_none_or(|s| s < size as usize) {
+            continue;
+        }
+        if grant(&mut text, &mut handles, name, expected, size).is_none() {
+            continue;
+        }
+        if let Some(hz) = hz {
+            text.push_str(&format!("{name}-hz {hz}\n"));
+        }
+        let parent = node.property("interrupt-parent").and_then(|p| p.as_usize());
+        if parent.is_some() && parent == plic {
+            if let Some(source) = node
+                .property("interrupts")
+                .and_then(|p| p.value.get(..4))
+                .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+                .filter(|&s| s > 0 && s < 1024)
+            {
+                text.push_str(&format!("@resource/{name}-irq\n{name}-irq {source}\n"));
+                handles.push(Entry::new(Object::Resource(Arc::new(Resource {
+                    kind: Kind::Irq,
+                    base: source as u64,
+                    size: 1,
+                }))));
+            }
+        }
+        if name == "gem" {
+            // FU740 GEM is L2 master11 (manual Table72); the inclusive L2 is
+            // its coherence hub. Linux RISC-V defaults OF DMA to coherent.
+            // Keep this a named platform attestation, honoring explicit DT
+            // noncoherence; no generic identity/IOMMU fallback is introduced.
+            let coherent = [Some(node), fdt.find_node("/soc"), fdt.find_node("/")]
+                .into_iter()
+                .flatten()
+                .all(|n| n.property("dma-noncoherent").is_none())
+                && node
+                    .property("dma-ranges")
+                    .is_none_or(|p| p.value.is_empty());
+            if coherent {
+                text.push_str("@resource/gem-dma\ngem-dma-coherent 1\n");
+                handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(
+                    Kind::PhysicalDma,
+                    1,
+                )))));
+                COHERENT_DMA.store(true, Ordering::Release);
+            }
+            if let Some(mgmt) = node.reg().and_then(|mut r| r.nth(1)).filter(|r| {
+                r.starting_address as u64 == 0x100a0000 && r.size.is_some_and(|s| s >= 4096)
+            }) {
+                let _ = grant(
+                    &mut text,
+                    &mut handles,
+                    "gem-mgmt",
+                    mgmt.starting_address as u64,
+                    4096,
+                );
+            }
+            if let Some(hz) = hz {
+                text.push_str(&format!("gem-pclk-hz {hz}\n"));
+            }
+            // Firmware may leave DT's address zero while programming SA1..4.
+            for i in 0..4u64 {
+                let lo =
+                    unsafe { (mem::virt(expected + 0x88 + i * 8) as *const u32).read_volatile() }
+                        .to_le_bytes();
+                let hi =
+                    unsafe { (mem::virt(expected + 0x8c + i * 8) as *const u32).read_volatile() }
+                        .to_le_bytes();
+                let mac = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]];
+                if mac.iter().any(|&b| b != 0) && mac[0] & 1 == 0 {
+                    text.push_str(&format!(
+                        "mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
+                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    crate::println!(
+        "rv64: FU740 clock snapshot: peripheral {:?}, GEM {:?} Hz",
+        clocks.peripheral,
+        clocks.gem
+    );
     Message::new(text.into_bytes(), handles)
 }

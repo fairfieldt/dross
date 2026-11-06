@@ -3,7 +3,14 @@
 Native call 104, `DMA_BUFFER`, is separate from IOMMU domains. It requires
 WRITE on the explicit `PhysicalDma` resource. The FU740 bootstrap grants this
 resource only for a validated PCIe host marked `dma-coherent`, with absent or
-empty `dma-ranges` (identity bus addressing). Other platforms receive no grant.
+empty `dma-ranges` (identity bus addressing). The recognized FU740 GEM controller now receives a separate `resource/gem-dma`
+attestation, unless its node or ancestors explicitly declare `dma-noncoherent`.
+The manual identifies GEMGXL as master11 of the inclusive L2 coherence hub;
+Linux RISC-V selects ARCH_DMA_DEFAULT_COHERENT and OF device setup uses that
+default when no contrary property exists. This is a platform-specific inference
+from hardware topology and the upstream operating-system contract, to be
+checked with physical DMA acceptance. It is not inferred from the PCIe flag.
+Other platforms receive no grant.
 `DMA_DOMAIN_CREATE` continues to fail when no IOMMU backend exists.
 
 ALLOCATE returns a non-executable memory handle and physical/bus address.
@@ -46,3 +53,7 @@ acceptance before USB device operation is claimed.
 
 FU740 coherence reference: SiFive FU740-C000 manual v1p2, section 24.1,
 [official manual](https://sifive.cdn.prismic.io/sifive/18febb04-50b6-4880-9bf3-631e40daa809_fu740-c000-manual-v1p2.pdf).
+
+GEM coherence references: FU740 manual sections1.5/14 and Table72;
+[Linux RISC-V Kconfig](https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/riscv/Kconfig),
+[OF DMA coherence](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/of/address.c).

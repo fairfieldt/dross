@@ -27,6 +27,8 @@ pub struct Storage {
     /// Command and status wrappers.
     small: DmaBuffer,
     tag: u32,
+    /// A timed-out/short transport may still own the rings and window.
+    poisoned: bool,
     pub block_size: u32,
     pub blocks: u64,
     /// The disk rejected SYNCHRONIZE CACHE and has no write cache.
@@ -77,16 +79,17 @@ impl Xhci {
             None => self.space.alloc(WINDOW).ok()?,
         };
         let small = self.space.alloc(4096).ok()?;
-        let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, block_size: 0, blocks: 0, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER }, max_packet };
+        let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, poisoned: false, block_size: 0, blocks: 0, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER }, max_packet };
         // A disk can take a while to spin up or report ready.
         let end = sys::after_ms(5000);
         while self.scsi(&mut s, &[0x00, 0, 0, 0, 0, 0], 0).is_none() {
+            if s.poisoned { return None; }
             if sys::clock() > end {
                 println!("disk: not ready");
                 return None;
             }
             let _ = self.scsi(&mut s, &[0x03, 0, 0, 0, 18, 0], 18);
-            let _ = sys::notify_wait(sys::notify_create().ok()?, sys::after_ms(100));
+            let _ = self.irq.wait(sys::after_ms(100));
         }
         self.scsi(&mut s, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8)?;
         let w = s.window.slice();
@@ -95,7 +98,7 @@ impl Xhci {
             // READ CAPACITY (16) for disks of 2 TiB and more.
             self.scsi(&mut s, &[0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0], 32)?;
             let w = s.window.slice();
-            s.blocks = u64::from_be_bytes(w[0..8].try_into().unwrap()) + 1;
+            s.blocks = u64::from_be_bytes(w[0..8].try_into().unwrap()).checked_add(1)?;
             s.block_size = u32::from_be_bytes(w[8..12].try_into().unwrap());
         } else {
             s.blocks = last as u64 + 1;
@@ -122,6 +125,7 @@ impl Xhci {
 
     /// A command whose data is `len` bytes at `at` in the window.
     fn scsi_transfer(&mut self, s: &mut Storage, cdb: &[u8], at: usize, len: usize, input: bool) -> Option<()> {
+        if s.poisoned || cdb.is_empty() || cdb.len()>16 || at.checked_add(len).is_none_or(|end|end>WINDOW) {return None;}
         s.tag = s.tag.wrapping_add(1);
         let mut cbw = [0u8; 31];
         cbw[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
@@ -132,18 +136,24 @@ impl Xhci {
         cbw[15..15 + cdb.len()].copy_from_slice(cdb);
         s.small.slice()[..31].copy_from_slice(&cbw);
         let small = s.small.iova;
-        self.bulk(s.slot, &mut s.out, s.out_dci, small, 31, s.max_packet)?;
+        if self.bulk(s.slot, &mut s.out, s.out_dci, small, 31, s.max_packet).is_none() {s.poisoned=true;return None;}
         if len > 0 {
             let window = s.window.iova + at as u64;
-            if input { self.bulk(s.slot, &mut s.inp, s.in_dci, window, len, s.max_packet)?; }
-            else { self.bulk(s.slot, &mut s.out, s.out_dci, window, len, s.max_packet)?; }
+            let result=if input { self.bulk(s.slot, &mut s.inp, s.in_dci, window, len, s.max_packet) }
+                else { self.bulk(s.slot, &mut s.out, s.out_dci, window, len, s.max_packet) };
+            if result.is_none() {s.poisoned=true;return None;}
         }
-        self.bulk(s.slot, &mut s.inp, s.in_dci, small + 512, 13, s.max_packet)?;
+        if self.bulk(s.slot, &mut s.inp, s.in_dci, small + 512, 13, s.max_packet).is_none() {s.poisoned=true;return None;}
         let csw = &s.small.slice()[512..525];
-        let ok = u32::from_le_bytes(csw[0..4].try_into().unwrap()) == CSW_SIGNATURE
+        let residue = u32::from_le_bytes(csw[8..12].try_into().unwrap());
+        let framed = u32::from_le_bytes(csw[0..4].try_into().unwrap()) == CSW_SIGNATURE
             && u32::from_le_bytes(csw[4..8].try_into().unwrap()) == s.tag
-            && u32::from_le_bytes(csw[8..12].try_into().unwrap()) == 0
-            && csw[12] == 0;
+            && residue as usize <= len && csw[12] <= 1;
+        // A command failure (status 1) permits REQUEST SENSE. Bad framing or a
+        // phase error requires BOT reset recovery, which this driver cannot yet
+        // prove; leave every backing allocation pinned until controller stop.
+        if !framed { s.poisoned = true; }
+        let ok = framed && residue == 0 && csw[12] == 0;
         if !ok {
             println!("disk: command {:02x} of {len} bytes failed: status {}", cdb[0], csw[12]);
         }
@@ -169,28 +179,81 @@ impl Xhci {
     /// One transfer on a bulk endpoint, split into TRBs that don't cross 64 KiB; None on an error or timeout.
     fn bulk(&mut self, slot: u8, ring: &mut Ring, dci: u8, iova: u64, len: usize, max_packet: u32) -> Option<()> {
         let mut addrs = Vec::new();
-        let (mut at, end) = (iova, iova + len as u64);
-        while at < end {
-            let n = ((at | 0xffff) + 1).min(end) - at;
-            let last = at + n == end;
-            // Interrupt on short packet; chain all but the last, which interrupts on completion.
-            let flags = TRB_NORMAL << 10 | 1 << 2 | if last { 1 << 5 } else { 1 << 4 };
-            // TD Size: the packets still to come after this TRB, at most 31. Without it, a Cruzer on the Deck
-            // answered the first read with a babble on the status and stopped enumerating until replugged
-            // (results/deck-20261105-power/quake-d); with it, reads and writes pass (quake-e, usb-s3-a).
-            let left = ((end - (at + n)).div_ceil(max_packet as u64)).min(31) as u32;
-            addrs.push(ring.push([at as u32, (at >> 32) as u32, n as u32 | left << 17, flags]));
-            at += n;
+        for trb in crate::bulk_td::trbs(iova, len, max_packet)? {
+            addrs.push(ring.push(trb));
         }
         self.doorbell(slot, dci);
         let ev = self.try_wait_event(sys::after_ms(5000), |e| {
             trb_type(e) == EV_TRANSFER && addrs.contains(&(e[0] as u64 | (e[1] as u64) << 32))
         })?;
-        let ok = matches!(code(&ev), 1 | 13);
+        let ok = matches!(code(&ev), 1 | 13) && ev[2]&0xff_ffff==0;
         if !ok {
             println!("disk: endpoint {dci}: transfer of {len} bytes ended with code {}", code(&ev));
         }
         ok.then_some(())
+    }
+
+    fn storage_rw(&mut self,s:&mut Storage,lba:u64,count:u32,input:bool)->i64 {
+        if s.poisoned {return EIO;}
+        let len=count as u64*s.block_size as u64;
+        if count==0 || len>WINDOW as u64 || lba.checked_add(count as u64).is_none_or(|e|e>s.blocks) {return EINVAL;}
+        let per_command=(s.max_transfer/s.block_size as usize).max(1) as u32;
+        let mut done=0;
+        while done<count {
+            let (at,n)=(lba+done as u64,(count-done).min(per_command));
+            let cdb=if at+n as u64<=u32::MAX as u64 && n<=u16::MAX as u32 {
+                let(l,c)=((at as u32).to_be_bytes(),(n as u16).to_be_bytes());
+                alloc::vec![if input{0x28}else{0x2a},0,l[0],l[1],l[2],l[3],0,c[0],c[1],0]
+            }else{
+                let mut v=alloc::vec![if input{0x88}else{0x8a},0];
+                v.extend_from_slice(&at.to_be_bytes());v.extend_from_slice(&n.to_be_bytes());v.extend_from_slice(&[0,0]);v
+            };
+            let bytes=s.block_size as usize;
+            if self.scsi_transfer(s,&cdb,done as usize*bytes,n as usize*bytes,input).is_none(){return EIO;}
+            done+=n;
+        }
+        0
+    }
+    fn storage_sync(&mut self,s:&mut Storage)->i64 {
+        if s.poisoned {return EIO;}
+        if s.no_flush || self.scsi(s, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0).is_some() {
+                    0i64
+                } else {
+                    // Illegal request, and no cache for it to flush. Asked only now, so disks that flush never see it.
+                    let sense = self.scsi(s, &[0x03, 0, 0, 0, 18, 0], 18).map(|()| s.window.slice()[2] & 0xf);
+                    let cache = if sense == Some(5) { self.write_cache(s) } else { None };
+                    s.no_flush = cache == Some(false);
+                    println!("disk: flush rejected, sense key {sense:?}, write cache {cache:?}");
+                    if s.no_flush { 0 } else { EIO }
+                }
+    }
+    #[cfg(target_arch="riscv64")]
+    pub(super) fn storage_transfer(&mut self,lba:u64,out:&mut[u8])->Result<(),StorageError> {
+        let mut s=self.storage.take().ok_or(StorageError::NoDevice)?;
+        let status=if out.is_empty() || out.len()%s.block_size as usize!=0 || out.len()>WINDOW {-22}
+            else {let count=(out.len()/s.block_size as usize)as u32; self.storage_rw(&mut s,lba,count,true)};
+        if status==0 {dma_acquire();out.copy_from_slice(&s.window.slice()[..out.len()]);}
+        self.storage=Some(s);Self::storage_result(status)
+    }
+    #[cfg(target_arch="riscv64")]
+    pub(super) fn storage_write(&mut self,lba:u64,data:&[u8])->Result<(),StorageError> {
+        let mut s=self.storage.take().ok_or(StorageError::NoDevice)?;
+        let status=if s.poisoned {EIO}
+            else if data.is_empty() || data.len()%s.block_size as usize!=0 || data.len()>WINDOW {EINVAL}
+            else {
+                s.window.slice()[..data.len()].copy_from_slice(data);
+                let count=(data.len()/s.block_size as usize)as u32; self.storage_rw(&mut s,lba,count,false)
+            };
+        self.storage=Some(s);Self::storage_result(status)
+    }
+    #[cfg(target_arch="riscv64")]
+    pub(super) fn storage_flush(&mut self)->Result<(),StorageError> {
+        let mut s=self.storage.take().ok_or(StorageError::NoDevice)?;
+        let status=self.storage_sync(&mut s);self.storage=Some(s);Self::storage_result(status)
+    }
+    #[cfg(target_arch="riscv64")]
+    fn storage_result(status:i64)->Result<(),StorageError> {
+        match status {0=>Ok(()),EINVAL=>Err(StorageError::InvalidRange),_=>Err(StorageError::Transport)}
     }
 
     /// Serves the block protocol: one request from the client, if there is one.
@@ -223,52 +286,16 @@ impl Xhci {
             (13, op @ (1 | 2)) => {
                 let lba = u64::from_le_bytes(req[1..9].try_into().unwrap());
                 let count = u32::from_le_bytes(req[9..13].try_into().unwrap());
-                let len = count as usize * s.block_size as usize;
-                let status = if count == 0 || len > WINDOW || lba.checked_add(count as u64).is_none_or(|e| e > blocks) {
+                let len = count as u64 * s.block_size as u64;
+                let status = if count == 0 || len > WINDOW as u64 || lba.checked_add(count as u64).is_none_or(|e| e > blocks) {
                     EINVAL
                 } else {
-                    // The client sees only the delegated range. Both the bounds
-                    // check above and checked view geometry precede translation.
-                    let lba=base+lba;
-                    let per_command = (s.max_transfer / s.block_size as usize).max(1) as u32;
-                    let mut done = 0;
-                    let mut status = 0;
-                    while done < count && status == 0 {
-                        let (at, n) = (lba + done as u64, (count - done).min(per_command));
-                        let cdb = if at + n as u64 <= u32::MAX as u64 && n <= u16::MAX as u32 {
-                            let (l, c) = ((at as u32).to_be_bytes(), (n as u16).to_be_bytes());
-                            alloc::vec![if op == 1 { 0x28 } else { 0x2a }, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0]
-                        } else {
-                            let (l, c) = (at.to_be_bytes(), n.to_be_bytes());
-                            let mut v = alloc::vec![if op == 1 { 0x88 } else { 0x8a }, 0];
-                            v.extend_from_slice(&l);
-                            v.extend_from_slice(&c);
-                            v.extend_from_slice(&[0, 0]);
-                            v
-                        };
-                        let bytes = s.block_size as usize;
-                        if self.scsi_transfer(&mut s, &cdb, done as usize * bytes, n as usize * bytes, op == 1).is_none() {
-                            status = EIO;
-                        }
-                        done += n;
-                    }
-                    status
+                    self.storage_rw(&mut s,base+lba,count,op==1)
                 };
                 sys::channel_write(ch, &status.to_le_bytes(), &[])
             }
             (1, 3) => {
-                // SYNCHRONIZE CACHE (10), IMMED clear: success means the device
-                // reports all preceding writes on stable storage, not just queued.
-                let status = if s.no_flush || self.scsi(&mut s, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0).is_some() {
-                    0i64
-                } else {
-                    // Illegal request, and no cache for it to flush. Asked only now, so disks that flush never see it.
-                    let sense = self.scsi(&mut s, &[0x03, 0, 0, 0, 18, 0], 18).map(|()| s.window.slice()[2] & 0xf);
-                    let cache = if sense == Some(5) { self.write_cache(&mut s) } else { None };
-                    s.no_flush = cache == Some(false);
-                    println!("disk: flush rejected, sense key {sense:?}, write cache {cache:?}");
-                    if s.no_flush { 0 } else { EIO }
-                };
+                let status=self.storage_sync(&mut s);
                 sys::channel_write(ch, &status.to_le_bytes(), &[])
             }
             _ => sys::channel_write(ch, &EINVAL.to_le_bytes(), &[]),

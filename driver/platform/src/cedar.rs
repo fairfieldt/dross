@@ -206,3 +206,85 @@ mod tests {
         }
     }
 }
+
+/// Read actual SCLK/MCLK through this card's ATOM GetEngineClock (48) and
+/// GetMemoryClock (47) v1.1 tables. Unlike FirmwareInfo defaults, these tables
+/// derive their result from live PLL registers. Every register write, delay,
+/// and read outside the clock-register range is rejected before reaching IO.
+/// Returned values use the upstream ATOM ABI's 10 kHz units, not DDR data rate.
+pub fn read_clocks<'a>(
+    image: &'a crate::atom::Image<'a>,
+    hardware: &mut impl crate::atom::execute::Hardware,
+) -> crate::Result<crate::atom::Clocks> {
+    use crate::{Error, atom, atom::execute::Plan};
+    let mut readonly = ReadOnlyClocks(hardware);
+    let mut values = [0; 2];
+    for (at, index) in [48, 47].into_iter().enumerate() {
+        let command = image.command(index)?.ok_or_else(|| Error::NotFound("Cedar clock query table".into()))?;
+        if (command.table.format, command.table.revision, command.parameter_bytes) != (1, 1, 4) {
+            return Err(Error::Unsupported("Cedar clock query table ABI".into()));
+        }
+        let plan = Plan::compile(image, index)?;
+        plan.validate_parameters(16)?;
+        let mut parameters = [0; 16];
+        plan.execute(&mut readonly, &mut parameters)?;
+        values[at] = parameters[0];
+        if !(1..=1_000_000).contains(&parameters[0]) {
+            return Err(Error::Invalid("Cedar clock query result".into()));
+        }
+    }
+    Ok(atom::Clocks { engine_10khz: values[0], memory_10khz: values[1] })
+}
+struct ReadOnlyClocks<'a, H>(&'a mut H);
+impl<H: crate::atom::execute::Hardware> crate::atom::execute::Hardware for ReadOnlyClocks<'_, H> {
+    fn read(&mut self, register: u32) -> crate::Result<u32> {
+        // Linux Evergreen CG_SPLL/MPLL register block; offsets here are ATOM
+        // dwords. The actual Cedar ROM reads 0x600/608 and 0x61c/624.
+        if !(0x600 / 4..=0x630 / 4).contains(&register) {
+            return Err(crate::Error::Unsupported("Cedar clock query read outside PLL block".into()));
+        }
+        self.0.read(register)
+    }
+    fn write(&mut self, _: u32, _: u32) -> crate::Result<()> {
+        Err(crate::Error::Unsupported("register write in read-only Cedar clock query".into()))
+    }
+    fn delay_us(&mut self, _: u32) -> crate::Result<()> {
+        Err(crate::Error::Unsupported("delay in read-only Cedar clock query".into()))
+    }
+    fn now_ns(&mut self) -> u64 {
+        self.0.now_ns()
+    }
+}
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use crate::atom::execute::Hardware;
+    struct Guard {
+        reads: usize,
+    }
+    impl Hardware for Guard {
+        fn read(&mut self, _: u32) -> crate::Result<u32> {
+            self.reads += 1;
+            Ok(0x1234)
+        }
+        fn write(&mut self, _: u32, _: u32) -> crate::Result<()> {
+            panic!("clock write reached IO")
+        }
+        fn delay_us(&mut self, _: u32) -> crate::Result<()> {
+            panic!("clock delay reached IO")
+        }
+        fn now_ns(&mut self) -> u64 {
+            0
+        }
+    }
+    #[test]
+    fn clock_query_never_forwards_writes_delays_or_unrelated_reads() {
+        let mut guard = Guard { reads: 0 };
+        let mut query = ReadOnlyClocks(&mut guard);
+        assert!(query.write(0x600 / 4, 1).is_err());
+        assert!(query.delay_us(1).is_err());
+        assert!(query.read(0xd000 / 4).is_err());
+        assert_eq!(query.read(0x608 / 4).unwrap(), 0x1234);
+        assert_eq!(guard.reads, 1);
+    }
+}

@@ -316,6 +316,42 @@ successful child/account cleanup. Exact image identity is archived in
 `trusted-dma-manifest.json`. The x86 kernel cross-check and SMP2 audit boot
 passed. This checkpoint does not establish controller DMA operation.
 
+### First native xHCI DMA command
+
+`native-usb-noop-1.log` records a valid No Op completion from the physical
+ASMedia ASM1142 through coherent RAM, followed by controller halt, bus-master
+disable, explicit buffer reclamation and successful system halt. The exact
+image and manifest are archived. See [USB.md](USB.md) for bounds and commands.
+This is controller DMA acceptance; USB device operation remains unvalidated.
+
+### PCIe MSI receiver and shared native USB engine
+
+`native-usb-msi-2.log` passed two No Op DMA completions, each with MSI receiver
+pending state, PLIC source 56 notification and ordered ACK/redelivery. It then
+halted, disabled bus mastering and reclaimed all command/event/MSI target RAM.
+The first attempts retain evidence of a test bug: discarding an initial
+notification without acknowledging the masked PLIC claim. Failed INTx trial
+code was removed; those attempts do not establish lack of INTx support.
+
+`native-usb-hid-1.log` then ran the existing usbd engine through an explicit
+FU740 host. It enumerated boot-attached ASMedia hubs, 047d:1020 mouse and
+0853:0145 keyboard, configured two HID interrupt endpoints, observed a mouse
+report, halted and reclaimed its retained DMA buffers before successful system
+halt. The input-only host identified the attached storage device but did not
+configure it. No storage or network operation is claimed.
+
+The reusable engine's x86 PCI/IOMMU/MSI path passed the SMP4 QEMU audit run,
+including emulated keyboard `a`/`b`, mouse movement/click, IOMMU tests and
+`all checks passed` (`usb-library-x86-serial.log`). All 26 USB host parser tests
+passed. Both final four-hart RV64 native smoke and headless desktop suites
+passed. The physical USB desktop reached terminal readiness in
+`native-usb-desktop-1.log`; the user confirmed "Both work" for keyboard and mouse.
+`usb-desktop-confirmed.png` shows `echo usb` / `usb` and pointer movement.
+`usb-desktop-confirmed-cleanup.log` records all four USB observation flags,
+controller halt/all DMA reclaimed, desktop child/surface reclamation and
+successful halt after UART Ctrl-D. The same verified image is restored live
+in `native-usb-desktop-live-2.log`.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB
@@ -323,10 +359,153 @@ has no persistent auto-start setting. Its old SBI firmware does not provide
 the shutdown operation used by this payload, so successful completion halts.
 JTAG warm reset is validated; remote cold power-button control is being assembled.
 
-PCIe configuration, Cedar ASIC initialization and a VRAM page readback are validated. GPU engines, USB device operation, GEM Ethernet, NVMe and DMA isolation have
-not been validated in Dross on this board. Firmware's ability to load from
-USB is not a Dross storage-driver result.
+USB hotplug, persistent HDMI audio service, NVMe, DMA isolation and a cold PCIe host
+initialization remain outside the validated scope. Firmware's ability to load
+from USB is not a Dross storage-driver result.
 
-No CUDA/model workload, bulk transfer or performance optimization was run.
-Clock sampling is not applicable to these functional checks. Neither emulator
-results nor this acceptance run establishes hardware throughput.
+### Native storage and board devices, 2026-11-05
+
+Evidence is under `results/rv64/cedar-20261105/`; every hardware run preserves
+its exact Image, UART transcript and OpenOCD transcript.
+
+- `native-usb-storage-1.log`: 961 MiB USB medium, last-eight-block pattern
+  write/readback and original-data restoration; halt and DMA reclamation.
+- `native-sd-1.log`: 62,333,952 sectors, block-zero CRC16 75c6 and 55aa
+  signature; SPI state restored. No microSD write.
+- `native-board-1.log`: TMP451 local 38.6875 C and remote 38.9375 C;
+  DA9063 identification and RTC read, page state restored. The RTC runs but
+  reports 2000-01-01, so wall-clock time is not configured.
+- `native-usb-fs-1.log`: bounded USB LBAs 2048..34815 installed with the
+  disposable 16 MiB ext4 fixture, flushed/read back, then mounted through
+  a separate fsd process. A separate native client read the exact marker
+  file. Child account charge returned to zero, xHCI halted, all DMA was
+  reclaimed and the kernel halted successfully. Image SHA256
+  `6d8c831850761f3af887ffb225afca83908f1e7aadab556fce812590238c56ab`.
+
+The storage image uses `rv64/module.py` to omit unused ELF section/debug data
+while preserving program headers and load bytes. The filesystem run exercises
+the compact supervisor and child executable modules on real hardware.
+
+### Integrated native regression, 2026-11-05
+
+Four-hart RV64 smoke checks passed on both QEMU `sifive_u` and `virt`
+(`integrated-rv-{sifive,virt}-1.log`), including process/IPC/fault reclamation,
+timer/IRQ redelivery, FP/FCSR/TP and physical-DMA authority checks.
+
+The x86 SMP4 native run passed all 116 self-tests, IOMMU denial/remap and USB
+keyboard/mouse checks (`integrated-x86-2.log`). The exact native-only init
+configuration is `native-x86-init.conf`. The first run passed those checks but
+failed because the default init configuration also requested absent Linux
+test modules; that transcript is retained as `integrated-x86-1.log`.
+
+See [GRAPHICS.md](GRAPHICS.md) for GPU copy/presentation measurements and
+their limits. These checks do not establish hardware throughput.
+
+### Ethernet and audio discovery, 2026-11-05
+
+`native-net-stack-1.log` records a physical 1 Gb/s full-duplex GEM link and a
+DHCP lease of 192.168.0.71/24 from 192.168.0.1, valid for 86400 seconds. The
+native Netstack3 process then stopped because native RANDOM was unavailable;
+no TCP success is claimed. The follow-up `native-net-stack-1-tail.log` records
+four transmitted/twelve received packets, driver DMA reclamation and zero
+remaining account charge before the requested failure halt. Secure entropy
+must be supplied before repeating the full external TCP acceptance.
+
+`native-audio-1.log` records HDA 1.0 GCAP 1001, ATI codec 1002aa01 revision
+00100200, PCM converter 2 and digital pin 3, supporting stereo 16-bit 48 kHz.
+Only getter verbs were sent. Global reset, verified bus-master disable and all
+DMA reclamation passed. Image SHA256
+`71e3c08b7cd0bc282beb58529c68b378923bb67cce6d92ca4c5bef56dc247231`.
+
+`native-cta-1.log` contains the first checksum-valid CTA extension: revision 3,
+Basic Audio set, no explicit short audio descriptors. The read restores the
+EDID pointer, and the same run passed scanout, GPU copy/GART readback and DMA
+reclamation. This establishes advertised basic LPCM capability, not audible
+playback. Image SHA256
+`ab3cb8194efbee71c457235dece8d1b3e0ad0b09419dc3958933cd5ddc070307`.
+
+### Secure native entropy and external TCP, 2026-11-05
+
+Native RANDOM now shares the existing ChaCha20 implementation with Unix.
+The physical runner injects fresh host CSPRNG bytes into `/chosen/rng-seed`
+through a private RAM DTB transfer. The kernel consumes and volatile-wipes the
+property before creating a shared FDT view. No seed is embedded in reusable
+Images, delegated to a process or included in evidence. Missing entropy returns
+ShouldWait. Seeded and property-absent QEMU checks cover that distinction and
+oversized output rejection; seven private-transfer/injector tests cover bounds,
+permissions, suppressed output, cleanup and monitor resume on failure.
+
+`native-net-stack-2.log` established fresh entropy, Netstack3 readiness and ARP,
+but timed out connecting to the Mac's tailnet-bound listener. That Mac has
+`net.inet.ip.check_interface=1`, and the destination address belongs to `utun4`
+while the packets arrive on LAN. The result is consistent with strict ingress
+checking. No host network policy or GEM driver change was needed: the next run
+used the Linux Voyage listener bound to `100.85.35.56:34567`, reached through
+explicit LAN gateway `192.168.0.251`.
+
+`native-net-stack-3.log` passed DHCP, native GEM/OETH/Netstack3, and an isolated
+connect-only Network client sending 65,573 binary bytes, half-closing, and
+checking exact echoed bytes and EOF. `native-net-voyage-echo-1.log` independently
+confirms the payload SHA256
+`3366c837541c7faa055dd88267dc3e8ee79ecfc17d1303b7e133745b4c2bbc28`.
+GEM reported TX114/RX93, zero software drops, controller/DMA reclamation,
+zero remaining child-account charge and successful system halt. Image SHA256
+`1ef58b9364868e602284283bfdde887ee15cccb67d6b77ef657d64c79a601c71`.
+DHCP renewal, physical IPv6 and sustained network throughput are not claimed.
+
+After entropy extraction, x86 SMP4 passed all 120 native checks plus IOMMU/USB
+(`entropy-x86-qemu.log`). The standalone physical-resource derivation fix also
+passed four new read-only/delegation/non-executable-MMIO checks in
+`mmio-rights-x86-1.log`; none of those checks accesses a device register.
+
+### Quiet finite HDMI PCM, 2026-11-05
+
+`native-audio-tone-1.log` passed native HDA preparation, one 12,000-frame
+48 kHz stereo clip, silent drain, HDA reset/BME-off/DMA reclamation, AFMT/DVI
+restoration and successful system halt. The attached capture now advertised
+1920x1080 at 148.5 MHz with a checksum-valid CTA stereo LPCM descriptor. The
+clip is only 250 ms, peak at most 256/32768 (about -42 dBFS), with 10 ms fades;
+there is no automatic playback loop. Image SHA256
+`13401d69de80a9338403b44240a4fb6020cf1c98cb2c030adbd988804bd98aa8`.
+
+`native-audio-tone-1.wav` captures stereo test data from USB3 Digital Audio.
+Intact 512-frame buffers fit the generated left 440/right 660 Hz signal, while
+buffer-boundary discontinuities and missing samples make this an unfaithful
+continuous recording. The evidence establishes data transmission, not audio
+quality or the location of that loss. The capture was analyzed without replay.
+
+Following the happy-path run, source hardening makes display rollback retryable
+and defers it until HDA quiescence is proved. Failed HDA stop retains display
+ownership and backing rather than running rollback/Drop. Host failure-injection
+tests cover those paths; no additional tone was played for those corrections.
+
+### Separate Unix branch on real U74 cores, 2026-11-05
+
+The coordinated finite Unix artifact at source
+`afdfd8f3989f31eea645a52095c2f2118212e361` also passed on this board. This is
+validation of the separate `unix-rv64` integration, not a merge into this
+native platform branch. `native-unix-core-1.log` and `.verify.json` require
+every fixture result independently, init success, exit zero and successful halt:
+
+- `linux-abi: PASSED failures=0`: file/stat layouts, mmap coherence, epoll,
+  descriptor passing, PTY and process architecture checks.
+- `rv-signal: all checks passed`: signal frames, alternate/nested handlers,
+  FP/FCSR/TP, TLS/threads, fork, restart and instruction-cache publication.
+- `vm-reuse: 256 map/unmap cycles passed`.
+- `ram-sparse: all checks passed`, including bounded sparse-write ENOSPC.
+
+The 451,376-byte Image SHA256 is
+`cfb1ae72956626ad84435f088f3d13f3cc4b35284996780f5cb7733586755d00`;
+the 741,376-byte seedless module-bundle SHA256 is
+`e83cbd28af72f86e07124b8e23a63519186f6069096142319ee24bc05f09b7d8`.
+Both exact public payloads and the monitor transcript are preserved beside
+the log. Fresh entropy uses the private DTB handoff and is never archived.
+
+`run-unmatched.py --initrd BUNDLE` now validates a seedless DROSSRV1 bundle,
+preserves it as `.initrd`, loads/verifies it at `0x90000000`, and uses RAM-only
+`initrd_high=ffffffffffffffff` plus the standard raw-initrd `booti` command.
+This run reserved `0x90000000..0x900b5000`; the kernel reported four application
+harts and a 1 MHz timebase. Eight host tests cover bounds, bundle validation,
+evidence collisions and monitor resume/verification failure paths. The normal
+no-initrd command remains unchanged. No flash, media or persistent environment
+write was involved.

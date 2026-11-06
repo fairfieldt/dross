@@ -7,6 +7,17 @@ use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use gpud_platform::{atom, cedar};
 use pcid::designware::{self, Host};
 mod scanout;
+mod acceleration;
+mod presenter;
+mod pci_broker;
+mod clocks;
+pub use clocks::ClockSampler;
+pub use pci_broker::PciBroker;
+pub use presenter::Presenter;
+mod usb;
+mod usb_host;
+mod storage;
+pub use usb_host::UsbHost;
 
 struct Mapping {
     memory: Handle,
@@ -209,6 +220,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
     let mut buses = [false; 256];
     buses[0] = true;
     let mut gpu = None;
+    let mut bridges = Vec::new();
     let mut usb = Vec::new();
     for bus in 0..256u16 {
         if !buses[bus as usize] {
@@ -240,6 +252,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
                     let routing = host.read32(bdf, 0x18).unwrap();
                     let secondary = (routing >> 8 & 255) as usize;
                     let subordinate = (routing >> 16 & 255) as usize;
+                    bridges.push((bdf,secondary,subordinate));
                     if secondary > bus as usize && secondary <= subordinate {
                         buses[secondary] = true;
                     }
@@ -315,7 +328,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
     let rom_bar = host.read32(bdf, 0x30).unwrap();
     assert_ne!(rom_bar & !0x7ff, 0, "ROM BAR not assigned by firmware");
     let rom_map = mapping((rom_bar & !0x7ff) as u64, 128 * 1024, false);
-    let bytes = cedar::read_rom(&mut Rom {
+    let rom_bytes = cedar::read_rom(&mut Rom {
         host: &mut host,
         bdf,
         mmio: &mmio,
@@ -332,8 +345,8 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         state,
         "GPU probe state restoration"
     );
-    dump_rom(&bytes);
-    let image = atom::Image::parse(&bytes, 0x1002, 0x68f9).expect("validate this card's ROM");
+    dump_rom(&rom_bytes);
+    let image = atom::Image::parse(&rom_bytes, 0x1002, 0x68f9).expect("validate this card's ROM");
     let info = gpud_platform::vbios::atom_info(image.bytes()).unwrap();
     println!("rv-gpu: ATOM BIOS {}", info.part_number);
     let clocks = image.default_clocks().expect("ATOM default clocks");
@@ -461,7 +474,24 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         "EDID checksum"
     );
     println!("rv-gpu: native HDMI EDID read PASS");
+    let cta = if edid[126] > 0 {
+        match atom::ddc::read_cta_extension(&i2c, &mut hardware, line) {
+            Ok(cta) => {
+                for (i, chunk) in cta.chunks_exact(16).enumerate() {
+                    println!("rv-gpu: CTA {:02x} {:02x?}", i * 16, chunk);
+                }
+                Some(cta)
+            }
+            Err(error) => { println!("rv-gpu: CTA read unavailable: {error:?}"); None }
+        }
+    } else { None };
     let mode = atom::display::Timing::preferred(&edid).expect("EDID preferred timing");
+    let audio = cta.and_then(|cta| match atom::audio::HdmiAudio::new(
+        &rom_bytes, 0x1002, 0x68f9, hdmi, mode, &cta,
+    ) {
+        Ok(audio) => Some(audio),
+        Err(error) => { println!("rv-gpu: HDMI audio unavailable: {error:?}"); None }
+    });
     let pitch = (mode.width as u32 + 63) & !63;
     let bytes = (pitch as u64 * mode.height as u64 * 4 + 4095) & !4095;
     assert!(bytes <= 16 * 1024 * 1024, "bounded scanout allocation");
@@ -481,7 +511,19 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         gpu_address,
         pitch,
     );
+    let ancestors = bridges.into_iter().filter(|&(_,s,e)|s <= (bdf>>8) as usize && (bdf>>8) as usize <= e)
+        .map(|(bridge,_,_)|(bridge,host.read32(bridge,4).unwrap() as u16)).collect();
+    let acceleration = acceleration::Acceleration::start(
+        mmio, gpu_address - offset, after.vram_mib as u64 * 1024 * 1024, mapping, vram_bus,
+    );
+    let clocks=acceleration.clock_sampler(rom_bytes);
     Framebuffer {
+        audio,
+        clocks,
+        bus:acceleration::BusAuthority::new(PciBroker::from_claimed(host,dbi,config),bdf,ancestors),
+        staging:None,
+        quarantined:false,
+        acceleration,
         surface,
         width: mode.width as u32,
         height: mode.height as u32,
@@ -491,12 +533,83 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
 
 /// The only display authority passed to the compositor is this mapped surface.
 pub struct Framebuffer {
+    audio: Option<atom::audio::HdmiAudio>,
+    clocks:ClockSampler,
+    acceleration: acceleration::Acceleration,
+    bus:acceleration::BusAuthority,
+    staging:Option<acceleration::PinnedMapping>,
+    quarantined:bool,
     surface: Mapping,
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
 }
 impl Framebuffer {
+    /// Start only after the HDA owner is ready; serialize all display MMIO.
+    pub fn audio_start(&mut self) -> gpud_platform::Result<[u8; 128]> {
+        let audio = self.audio.as_mut().ok_or_else(|| gpud_platform::Error::Unsupported("HDMI audio sink".into()))?;
+        let mut hardware = AtomCard { mmio: self.acceleration.mmio(), table: 0, offset: 0 };
+        audio.start(&mut hardware)?;
+        Ok(audio.cta())
+    }
+    /// The HDA owner must stop RUN and disable its bus mastering first.
+    pub fn audio_stop(&mut self) -> gpud_platform::Result<()> {
+        if let Some(audio) = self.audio.as_mut() {
+            let mut hardware = AtomCard { mmio: self.acceleration.mmio(), table: 0, offset: 0 };
+            audio.stop(&mut hardware)?;
+        }
+        Ok(())
+    }
+    pub fn audio_status(&self) -> gpud_platform::Result<atom::audio::Status> {
+        let audio = self.audio.as_ref().ok_or_else(|| gpud_platform::Error::Unsupported("HDMI audio sink".into()))?;
+        let mut hardware = AtomCard { mmio: self.acceleration.mmio(), table: 0, offset: 0 };
+        audio.status(&mut hardware)
+    }
+    pub fn clock_sampler(&self)->ClockSampler {self.clocks.clone()}
+    pub fn pci_broker(&self)->PciBroker {self.bus.broker.clone()}
+    /// Synchronous bounded copy between disjoint local VRAM pages.
+    pub fn copy_pages(&mut self, source_offset: u64, destination_offset: u64, pages: u32) -> Result<(),cedar_engine::Error> {
+        self.acceleration.copy_pages(source_offset,destination_offset,pages)
+    }
+    /// Map explicit coherent RAM through the upstream Radeon GART, then
+    /// enable bus mastering. Caller serializes this with USB PCI setup/stop.
+    pub fn prepare_staging(&mut self,authority:Handle)->Result<(),cedar_engine::Error> {
+        if self.staging.is_some() {return Ok(());}
+        let (staging,bus)=acceleration::PinnedMapping::allocate(authority,self.bytes()).map_err(|_|cedar_engine::Error(-12))?;
+        if let Err(error)=self.acceleration.map_host(bus,self.bytes() as u32) {
+            // BME has never been enabled for this allocation.
+            staging.reclaim();
+            return Err(error);
+        }
+        self.bus.enable();
+        self.staging=Some(staging);
+        Ok(())
+    }
+    pub fn staging_memory(&self)->Option<Handle> { self.staging.as_ref().map(|s|s.memory.memory) }
+    /// Correctness-only host DMA acceptance: upload and full readback using
+    /// the same pinned RAM/GART mapping the compositor will receive.
+    pub fn test_host_staging(&mut self) {
+        assert!(self.staging.as_ref().expect("prepare staging").memory.len>=1<<20);
+        for i in 0..(1<<18) {self.staging.as_ref().unwrap().memory.write(i*4,0x975a_20c3 ^ i.wrapping_mul(0x83c1_9a75));}
+        if let Err(error)=self.acceleration.upload(0,256,20<<20) {
+            self.dma_failed();panic!("Cedar GART upload {error:?}");
+        }
+        for i in 0..(1<<18) {self.staging.as_ref().unwrap().memory.write(i*4,0);}
+        if let Err(error)=self.acceleration.readback(20<<20,0,256) {
+            self.dma_failed();panic!("Cedar GART readback {error:?}");
+        }
+        let passed=(0..(1<<18)).all(|i|self.staging.as_ref().unwrap().memory.read(i*4)==0x975a_20c3 ^ i.wrapping_mul(0x83c1_9a75));
+        if !passed {self.dma_failed();panic!("Cedar coherent host DMA full readback");}
+        println!("rv-gpu: Cedar upstream GART, coherent RAM upload and 1 MiB complete readback PASS");
+    }
+    fn dma_failed(&mut self) {
+        self.quarantined=true;
+        self.acceleration.status();
+        let _=self.acceleration.stop();
+        // Do not alter shared bridge commands while USB may be active.
+        self.bus.disable_device();
+        println!("rv-gpu: Cedar failed DMA; ring disabled, PCI BME off, backing quarantined");
+    }
     pub fn memory(&self) -> Handle {
         self.surface.memory
     }
@@ -504,8 +617,27 @@ impl Framebuffer {
         self.surface.len
     }
 }
+impl Drop for Framebuffer {
+    fn drop(&mut self) {
+        if let Err(error) = self.audio_stop() {
+            println!("rv-gpu: HDMI audio restoration failed: {error:?}");
+        }
+        let stopped=self.acceleration.stop();
+        self.bus.disable();
+        if let Some(staging)=&self.staging {
+            // A timeout quarantines backing in the kernel pin ledger.
+            if stopped.is_ok() && !self.quarantined {
+                staging.reclaim();
+                println!("rv-gpu: Cedar engine halted, PCI BME off and coherent DMA reclaimed PASS");
+            } else {
+                println!("rv-gpu: Cedar DMA backing remains quarantined after BME off");
+            }
+        }
+    }
+}
 #[derive(Clone, Copy)]
-pub struct BootResources {
+pub struct BootResources<'a> {
+    pub platform: &'a Bootstrap,
     pub system: Handle,
     pub dma: Option<Handle>,
     pub resource: Handle,
@@ -516,6 +648,20 @@ pub struct BootResources {
 }
 /// Kernel bootstrap and hardware bring-up shared by the probe and desktop image.
 pub fn run(channel: Handle, after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32) -> i32 {
+    run_inner(channel, after, Probe::Graphics)
+}
+/// Dedicated controller acceptance image; does not change the desktop's startup.
+pub fn run_usb(channel: Handle) -> i32 {
+    run_inner(channel, |_, _| 0, Probe::Usb)
+}
+pub fn run_storage(channel: Handle) -> i32 {run_inner(channel,|_,_|0,Probe::Storage)}
+#[derive(Clone,Copy,PartialEq)]
+enum Probe { Graphics, Usb, Storage }
+fn run_inner(
+    channel: Handle,
+    after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32,
+    mode: Probe,
+) -> i32 {
     let mut initial = [0u8; 32];
     let mut handles = [Handle(0); 8];
     let (n, nh) =
@@ -528,9 +674,19 @@ pub fn run(channel: Handle, after: impl FnOnce(Option<Framebuffer>, BootResource
         println!("rv-gpu: no FU740 PCIe host; probe skipped");
         None
     };
+    if mode!=Probe::Graphics && framebuffer.is_some() {
+        usb::test(&boot);
+        println!("rv-platform: SPI clock {:?}, GEM clock {:?}, MAC {:?}",boot.value_u64("spi0-hz"),boot.value_u64("gem-pclk-hz"),boot.value("mac"));
+        let mut input=if mode==Probe::Storage {UsbHost::start_storage(&boot,None,1600,1200)}else{UsbHost::start(&boot,None,1600,1200)};
+        if mode==Probe::Storage {storage::acceptance(&mut input);}
+        let end=sys::after_ms(2000);
+        while sys::clock()<end {input.poll();input.wait(sys::after_ms(10));}
+        input.stop();
+    }
     let code = after(
         framebuffer,
         BootResources {
+            platform: &boot,
             system: handles[1],
             dma: boot.handle("resource/dma-physical"),
             resource: handles[2],

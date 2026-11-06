@@ -3,5 +3,13 @@
 #![no_main]
 dross_rt::main!(main);
 fn main(channel: dross_rt::Handle) -> i32 {
-    rv_gpu::run(channel, |_, _| 0)
+    rv_gpu::run(channel, |framebuffer, resources| {
+        if let (Some(mut framebuffer), Some(authority)) = (framebuffer, resources.dma) {
+            framebuffer
+                .prepare_staging(authority)
+                .expect("Cedar GART mapping before bus mastering");
+            framebuffer.test_host_staging();
+        }
+        0
+    })
 }

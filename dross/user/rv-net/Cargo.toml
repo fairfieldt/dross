@@ -1,0 +1,16 @@
+[package]
+name = "rv-net"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[features]
+native = ["dross-rt/runtime"]
+[dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt", default-features = false }
+oscar-ethernet = { path = "../../unix/ethernet" }
+[[bin]]
+name = "rv-net"
+required-features = ["native"]
+test = false
+bench = false

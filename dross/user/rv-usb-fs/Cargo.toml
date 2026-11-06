@@ -1,0 +1,16 @@
+[package]
+name = "rv-usb-fs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+build = "build.rs"
+[[bin]]
+name = "rv-usb-fs"
+test = false
+bench = false
+[dependencies]
+dross-rt = { path = "../rt", features = ["runtime"] }
+rv-storage = { path = "../rv-storage" }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+rv-gpu = { path = "../rv-gpu" }

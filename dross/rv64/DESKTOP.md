@@ -19,7 +19,8 @@ The hardware runner resets a powered board through JTAG, loads only RAM,
 verifies the image and boots it. `--live` closes UART capture after the required
 marker and leaves the desktop running. Open the UART at 115200 8N1 to type
 ASCII into the terminal; Ctrl-D stops the desktop supervisor. Keyboard escape
-sequences and USB input are not implemented by this serial adapter.
+sequences are not interpreted by this serial adapter. Physical USB HID input
+is supplied by the shared native USB engine; keep devices attached at boot.
 
 The QEMU runs use an 800×600 RAM framebuffer and terminate after acceptance
 checks. They do not exercise a physical GPU. On the Unmatched, the display is
@@ -76,5 +77,16 @@ acceptance results, not GPU acceleration or throughput measurements.
 ## USB boundary
 
 The explicit trusted physical-DMA API and its lifetime/reclamation checks are
-described in [DMA.md](DMA.md). The desktop currently uses serial seat input.
-USB controller acceptance and USB keyboard/mouse support are separate work.
+described in [DMA.md](DMA.md). Serial input remains available alongside USB.
+The shared USB engine now supplies physical keyboard/mouse input on the
+Unmatched. See [USB.md](USB.md) for the explicit DMA/MSI backend and limits.
+
+## Confirmed physical input and teardown
+
+The user confirmed "Both work" for USB keyboard typing and mouse movement/click.
+`results/rv64/cedar-20261105/usb-desktop-confirmed.png` shows the terminal's
+`echo usb` / `usb` result and a moved pointer. UART Ctrl-D then recorded all
+four USB observation flags, controller halt with all DMA reclaimed, compositor
+and terminal cleanup with zero child-account charge, and successful system halt
+in `usb-desktop-confirmed-cleanup.log`. The same RAM image is restored live
+in `native-usb-desktop-live-2.log`. No media or persistent firmware was written.

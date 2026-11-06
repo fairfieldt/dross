@@ -1,0 +1,23 @@
+[package]
+name = "rv-net-stack"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[features]
+supervisor = []
+[dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt" }
+rv-net = { path = "../rv-net" }
+oscar-ethernet = { path = "../../unix/ethernet" }
+[[bin]]
+name = "rv-net-stack"
+path = "src/main.rs"
+required-features = ["supervisor"]
+test = false
+bench = false
+[[bin]]
+name = "rv-net-client"
+path = "src/bin/client.rs"
+test = false
+bench = false
