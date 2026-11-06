@@ -48,7 +48,14 @@ use `--log PATH` to retain each run separately.
 No Linux personality is implemented for RV64. The x86 personality remains
 unchanged; its userspace-server migration is separate work.
 
-## Unmatched handoff (hardware validation pending)
+## Hardware-tested Unmatched handoff
+
+Validated on the original HiFive Unmatched A00, PCB revision 3, with 16 GiB
+RAM, four U74 application harts, and the stock 2021-04-07 U-Boot 2021.01.
+The acceptance suite passed on hardware, including repeated PLIC/UART delivery.
+Current setup: microSD supplies the stock firmware; the roughly 1 GB FAT16 USB
+stick supplies the fixed Dross image, board DTB and `extlinux/extlinux.conf`.
+Keep that USB stick connected to boot the currently validated image.
 
 Keep the board's SPL/OpenSBI/U-Boot firmware. Do not flash firmware for this
 port. It requires SBI TIME, IPI, RFENCE and HSM, an S-mode entry with paging
@@ -75,8 +82,17 @@ Connect the serial console before booting. Send `Z` after `UART RX ready`,
 then another `Z` after the first `UART RX received`. The suite ends with
 `rv-smoke: PASS`; firmware without shutdown support then halts.
 
-Actual FU740 boot, clocks, firmware reservations, interrupts and SMP still
-need testing on the board. QEMU cannot establish those hardware results.
+FU740 boot, the 1 MHz timebase, four-hart SMP, native execution/reclamation
+and the userspace UART/PLIC path passed on this board. Other board revisions,
+firmware versions and peripherals remain unverified.
+
+The original board does not support a persistent AC-restore auto-start setting.
+It requires its power button after the smart plug restores AC. Rev B added an
+auto-restart switch configuration; those settings do not apply to this PCB.
+A brief externally controlled contact across the power-button header is the
+practical remote-start path for this revision. See the
+[SiFive discussion](https://forums.sifive.com/t/automatic-power-on-when-applying-power/4768)
+and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatched_revb_gsg_v1p5_FINAL.pdf).
 
 ## Boundaries and current limits
 

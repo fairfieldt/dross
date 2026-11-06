@@ -67,13 +67,67 @@ The x86 boot regression preceded the final import cleanup; the final x86 check
 and release rebuild also passed. No Linux runtime compatibility expansion was
 attempted.
 
-## Hardware and performance limits
+## Physical Unmatched: PASS
 
-No physical Unmatched was available. FU740 boot, firmware behavior, UART/PLIC
-integration and SMP remain unverified on hardware. This patch supplies a
-RAM-bootable image and documented U-Boot handoff, not a claim of a completed
-hardware validation.
+Tested source: `7132b9eb9355dc155f82fb8ece34c559a0f073bf`.
+Image SHA-256:
+`f59d45066c73323d6566532866117b69c5f5fd98019efe52da257f7f219e7a6f`.
+Raw logs, the serial responder, stock boot files, source manifest and failed
+attempts are in `results/rv64/unmatched-20261105/` outside Git.
+
+- HiFive Unmatched A00, PCB revision 3, 16 GiB DDR4.
+- Stock SPL/U-Boot 2021.01, built 2021-04-07, retained on the microSD card.
+- Fixed Dross image and the original board DTB loaded from a FAT16 USB stick
+  through its new `/extlinux/extlinux.conf` entry.
+- Four application harts; boot hart 1; Sv39; FDT timebase 1,000,000 Hz.
+- Kernel audits and all native userspace checks passed, including the two
+  UART RX notifications, owner ACK, second delivery and teardown.
+- Final markers: `rv-smoke: PASS`, exit request code 0, and
+  `rv64: shutdown unavailable; halted (success)`.
+
+The exact host serial command, run from the repository root in a terminal, was:
+
+```sh
+python3 -u results/rv64/unmatched-20261105/serial-bridge.py
+```
+
+The archived responder configures `/dev/cu.usbserial-201201` at 115200 8N1,
+logs raw bytes and injects one `Z` after `UART RX ready`, then a second after
+the first `UART RX received`. The host ran `shortcuts run computer3poweron`;
+the operator pressed the physical power button. No new firmware was flashed.
+The microSD and USB payload files were copied, synced, read back with SHA-256
+verification, and safely ejected before reinsertion.
+
+### Failures that led to the hardware fix
+
+The initial ROM capture at 57600 reported `Error 0x0000000000000005`, an SD
+CMD0 initialization failure. The card was readable on Pinkerton; its stock
+firmware was retained. After adding the payload and reinserting the card,
+SPL/U-Boot booted successfully.
+
+The first Dross boot passed the core checks but timed out waiting for UART test
+input. With automatic input, the next run received the first byte but timed out
+on the second. This exposed a PLIC completion bug hidden by the emulators:
+completion of a disabled source is ignored on the real controller.
+
+The fix retains the claim while the source is masked, then enables the source
+before completing it on userspace ACK. Closing an in-flight interrupt binding
+also completes the gateway before disabling it. After this change all four
+QEMU configurations passed again, and the physical board passed both UART
+receives and the complete suite. See the
+[PLIC completion specification](https://docs.riscv.org/reference/plic/plic-completion.html).
+
+### Remaining scope
+
+The board needs its physical power button after AC restore; the original PCB
+has no persistent auto-start setting. Its old SBI firmware does not provide
+the shutdown operation used by this payload, so successful completion halts.
+Warm reboot and remote button control are separate work.
+
+PCIe device operation, graphics, GEM Ethernet, NVMe and DMA isolation have not
+been validated in Dross on this board. Firmware's ability to load from USB is
+not a Dross storage-driver result.
 
 No GPU, Voyage workload, bulk transfer or performance optimization was run.
-Clock sampling is not applicable to these functional emulation checks. Emulator
-success establishes neither FU740 peripheral coverage nor hardware throughput.
+Clock sampling is not applicable to these functional checks. Neither emulator
+results nor this acceptance run establishes hardware throughput.
