@@ -28,7 +28,7 @@ impl Tasks {
             if group != Some(session.lifecycle) {
                 group = Some(session.lifecycle);
                 let name = match session.lifecycle {
-                    Lifecycle::Waiting => m::waiting(),
+                    Lifecycle::Waiting => m::needs_you(),
                     Lifecycle::Working => m::working(),
                     Lifecycle::Stopped => m::stopped(),
                     Lifecycle::Done => m::done(),

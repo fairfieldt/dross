@@ -19,6 +19,7 @@ pub mod tags;
 pub mod text;
 pub mod transcript;
 pub mod window;
+pub mod words;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 

@@ -6,10 +6,40 @@ inbox_count = .input {$count :number}
   0 {{Inbox}}
   * {{Inbox ({$count})}}
 new_task = {{New task}}
-waiting = {{Waiting on you}}
+needs_you = {{Needs you}}
 working = {{Working}}
 stopped = {{Stopped}}
 done = {{Done}}
+older_tasks = {{Older tasks}}
+agent_tasks = {{Agent-created tasks}}
+needs_approval = {{Needs approval}}
+waiting_for_you = {{Waiting for you}}
+task_error = {{Error}}
+waiting_until = {{Waiting until {$time}}}
+thinking = {{Thinking}}
+responding = {{Responding}}
+waiting_for_task = {{Waiting for task}}
+compacting = {{Compacting}}
+waiting_on_tasks = .input {$count :number}
+  .match $count
+  one {{Waiting on {$count} task}}
+  * {{Waiting on {$count} tasks}}
+background_tasks = .input {$count :number}
+  .match $count
+  one {{{$count} background task}}
+  * {{{$count} background tasks}}
+subagents_running = .input {$count :number}
+  .match $count
+  one {{{$count} subagent working}}
+  * {{{$count} subagents working}}
+waiting = {{Waiting}}
+subagent_needs_you = {{Subagent needs you}}
+subagents_working = {{Subagents working}}
+age_now = {{now}}
+age_minutes = {{{$count :number}m}}
+age_hours = {{{$count :number}h}}
+age_days = {{{$count :number}d}}
+age_date = {{{$date}}}
 older = {{Earlier messages}}
 message = {{Message}}
 send = {{Send}}

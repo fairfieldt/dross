@@ -143,7 +143,7 @@ fn tasks_are_grouped_and_a_bad_row_is_skipped() {
     );
     ui.frame().unwrap();
     let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.name.contains("First")).unwrap().name;
-    let want = ["Waiting on you", "#3 Third", "#2 Second", "Done", "#1 First"];
+    let want = ["Needs you", "#3 Third", "#2 Second", "Done", "#1 First"];
     let got: Vec<&str> = list.lines().collect();
     assert_eq!(got, want);
 }

@@ -71,7 +71,7 @@ fn decoded(text: &str) -> String {
 }
 
 /// Percent-encodes all but what a URI leaves as it is everywhere.
-fn encoded(text: &str) -> String {
+pub(crate) fn encoded(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
