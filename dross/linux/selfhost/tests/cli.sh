@@ -54,16 +54,16 @@ ripgrep() {
     rg=$PWD/target/x86_64-unknown-linux-musl/release/rg
     same rg-version 'ripgrep 15.2.0' sh -c "$rg --version | head -1 | cut -d' ' -f1,2"
     fixture
-    same rg-search 'a/b/two.rs:1:fn main() { println!("beta"); }
-a/data.bin: binary file matches (found "\0" byte around offset 5)
-a/one.txt:2:beta' "$rg" --sort path -n beta .
-    same rg-case 'a/one.txt:Gamma 42' "$rg" -i gamma .
-    same rg-hidden-ignored '.hidden/three.txt
-a/b/two.rs
-a/data.bin
-a/one.txt
-skipped/four.txt' "$rg" --sort path -l --hidden --no-ignore beta .
-    same rg-type 'a/b/two.rs' "$rg" -l -t rust beta .
+    # Binary files, here data.bin, are left out of a search of a directory.
+    same rg-search './a/b/two.rs:1:fn main() { println!("beta"); }
+./a/one.txt:2:beta' "$rg" --sort path -n beta .
+    same rg-binary 'a/data.bin: binary file matches (found "\0" byte around offset 5)' "$rg" beta a/data.bin
+    same rg-case './a/one.txt:Gamma 42' "$rg" -i gamma .
+    same rg-hidden-ignored './.hidden/three.txt
+./a/b/two.rs
+./a/one.txt
+./skipped/four.txt' "$rg" --sort path -l --hidden --no-ignore beta .
+    same rg-type './a/b/two.rs' "$rg" -l -t rust beta .
     same rg-only '42' "$rg" -o --no-filename '\d+' a/one.txt
     same rg-replace 'alpha
 BETA
@@ -71,11 +71,11 @@ Gamma 42' "$rg" --passthru -r BETA beta a/one.txt
     same rg-json 'begin
 match
 end
-summary' sh -c "$rg --json Gamma a/one.txt | sed -e 's/{\"type\":\"//' -e 's/\".*//'"
+summary' sh -c "$rg --json Gamma a/one.txt | sed -n 's/.*\"type\":\"\([a-z]*\)\".*/\1/p'"
     same rg-stdin 'two' sh -c "printf 'one\ntwo\n' | $rg tw"
     # A big tree, against BusyBox's grep. Threads, and a read of each file.
     cd /src/dross/user/unixd/src
-    same rg-against-grep "$(grep -rlF current_process . | sed 's,^\./,,' | sort)" sorted "$rg" -j8 -l --no-ignore -F current_process .
+    same rg-against-grep "$(grep -rlF current_process . | sort)" sorted "$rg" -j8 -l --no-ignore -F current_process .
     same rg-count "$(find . -type f | xargs cat | grep -c 'fn ')" sh -c "find . -type f | xargs cat | $rg -c 'fn '"
     # The same search through mmap and read.
     cd /src/dross

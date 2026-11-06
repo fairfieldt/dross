@@ -37,6 +37,8 @@ pub struct State {
     pub children: WaitCell<Vec<Arc<Process>>>,
     /// CPU time of the children waited for, and theirs.
     pub children_cpu: AtomicU64,
+    /// Where private copies of files are mapped, by address and length. `madvise` leaves them.
+    pub file_copies: Mutex<alloc::collections::BTreeMap<u64, u64>>,
     pub pgid: AtomicU32,
     pub sid: AtomicU32,
     pub pending: AtomicU64,
@@ -71,6 +73,7 @@ impl State {
             parent: Mutex::new(Weak::new()),
             children: WaitCell::new(Vec::new()),
             children_cpu: AtomicU64::new(0),
+            file_copies: Mutex::new(alloc::collections::BTreeMap::new()),
             pgid: AtomicU32::new(0),
             sid: AtomicU32::new(0),
             pending: AtomicU64::new(0),

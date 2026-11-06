@@ -154,6 +154,8 @@ static void madvise_checks(void) {
  check("MADV_DONTNEED zeroes what it covers",madvise(m+4096,4096,MADV_DONTNEED)==0&&m[0]=='A'&&m[4096]==0&&m[8191]==0&&m[8192]=='A');
  m[4096]='B';check("and it can be written again",m[4096]=='B'&&madvise(m,size,MADV_DONTNEED)==0&&!m[0]&&!m[4096]&&!m[8192]);munmap(m,size);
  char *s=mmap(0,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);s[0]='A';check("MADV_DONTNEED leaves shared memory",madvise(s,4096,MADV_DONTNEED)==0&&s[0]=='A');munmap(s,4096);
+ int f=open("/tmp/madvise-file",O_CREAT|O_RDWR|O_TRUNC,0600);write(f,"file",4);char *c=mmap(0,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE,f,0);close(f);unlink("/tmp/madvise-file");
+ check("MADV_DONTNEED leaves a private copy of a file",c!=MAP_FAILED&&madvise(c,4096,MADV_DONTNEED)==0&&!memcmp(c,"file",4));munmap(c,4096);
  check("madvise refuses an unaligned address",madvise(m+1,4096,MADV_DONTNEED)==-1&&errno==EINVAL);
 }
 static void usage_checks(void) {

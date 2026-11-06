@@ -390,7 +390,13 @@ fn mmap(p: &Process, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u
             }
             // Nothing writes a copy back: a shared mapping of a regular file is only a copy if read-only.
             None if flags & MAP_SHARED != 0 && prot & 2 != 0 => return Err(EACCES),
-            _ => map_memory(Arc::new(file.copy(off, len)?), 0, all_permissions),
+            _ => {
+                let mapped = map_memory(Arc::new(file.copy(off, len)?), 0, all_permissions);
+                if let Ok(at) = mapped {
+                    unix::state(p).file_copies.lock().insert(at, len);
+                }
+                mapped
+            }
         }
     };
     r.map_err(|e| match e {
@@ -416,14 +422,15 @@ fn madvise(p: &Process, addr: u64, len: u64, advice: u64) -> R {
     let end = addr.checked_add(len).ok_or(EINVAL)?;
     let mut at = addr;
     while at < end {
-        let Some((memory, _, flags, following)) = p.aspace.lookup_mapping(at) else {
+        let Some((_, _, flags, following)) = p.aspace.lookup_mapping(at) else {
             break;
         };
         let n = following.min(end - at);
         if n == 0 {
             break;
         }
-        if memory.is_paged() && flags & crate::paging::FORK_SHARED == 0 {
+        let copy = unix::state(p).file_copies.lock().iter().any(|(&start, &length)| start < at + n && at < start + length);
+        if !copy && flags & crate::paging::FORK_SHARED == 0 {
             let fresh = Arc::new(crate::memory::Memory::anonymous_paged_preemptible(n).map_err(|_| ENOMEM)?);
             p.aspace
                 .map_replace_restricted(fresh, 0, n, at, flags, vm::READ | vm::WRITE | vm::EXECUTE)
@@ -559,6 +566,10 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         }
         11 => {
             let len = a[1].checked_add(4095).ok_or(EINVAL)? & !4095;
+            unix::state(p)
+                .file_copies
+                .lock()
+                .retain(|&start, length| start + *length <= a[0] || a[0].saturating_add(len) <= start);
             p.aspace
                 .unmap_range(a[0], len)
                 .map(|_| 0)

@@ -47,6 +47,7 @@ fn inherit(parent: &Arc<Process>, child: &Arc<Process>) {
     *dst.ctty.lock() = src.ctty.lock().clone();
     *dst.cmdline.lock() = src.cmdline.lock().clone();
     *dst.exe.lock() = src.exe.lock().clone();
+    *dst.file_copies.lock() = src.file_copies.lock().clone();
 }
 fn fork(p: &Arc<Process>, f: &Frame, stack: u64, shared: bool) -> R {
     // Only the calling thread goes on in the child, as on Linux. Memory other threads are changing meanwhile is as
@@ -220,6 +221,7 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
     sched::current().linux_signals.lock().exec();
     *sched::current().linux_name.lock() = [0; 16];
     *state(p).cmdline.lock() = argv;
+    state(p).file_copies.lock().clear();
     *state(p).exe.lock() = vfs::lookup(&path, true).map_or(path, |(resolved, _)| resolved);
     sched::set_fs_base(0).map_err(|_| EFAULT)?;
     sched::current().clear_tid.store(0, Ordering::Relaxed);
