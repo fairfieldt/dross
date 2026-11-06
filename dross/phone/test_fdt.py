@@ -10,6 +10,7 @@ import unittest
 import fdt
 
 FIXTURE = Path(__file__).parent / 'fixtures/sdm845-oneplus-fajita.dtb'
+DROSS_FIXTURE = Path(__file__).parent / 'fixtures/sdm845-oneplus-fajita-dross.dtb'
 DTC = shutil.which('dtc') or '/opt/homebrew/bin/dtc'
 
 
@@ -69,10 +70,11 @@ def nop_out(blob, path, name=None):
 
 
 class FixtureTests(unittest.TestCase):
-    def test_fixture_matches_its_provenance(self):
-        recorded = (FIXTURE.parent / (FIXTURE.name + '.provenance')).read_text()
-        self.assertIn(f'sha256: {hashlib.sha256(FIXTURE.read_bytes()).hexdigest()}', recorded)
-        self.assertIn('linux commit: 5619b098e2fb', recorded)
+    def test_fixtures_match_their_provenance(self):
+        for path in (FIXTURE, DROSS_FIXTURE):
+            recorded = (path.parent / (path.name + '.provenance')).read_text()
+            self.assertIn(f'sha256: {hashlib.sha256(path.read_bytes()).hexdigest()}', recorded)
+        self.assertIn('linux commit: 5619b098e2fb', (FIXTURE.parent / (FIXTURE.name + '.provenance')).read_text())
 
     def test_reads_fajita(self):
         tree = fdt.parse(FIXTURE.read_bytes())
@@ -95,6 +97,7 @@ class FixtureTests(unittest.TestCase):
     def test_dtc_reads_what_pack_writes(self):
         decompile = lambda path: subprocess.run([DTC, '-q', '-I', 'dtb', '-O', 'dts', str(path)], check=True,
                                                 capture_output=True).stdout
+        self.assertIn(b'stock-pil-span@96500000', decompile(DROSS_FIXTURE))
         with tempfile.NamedTemporaryFile() as out:
             out.write(fdt.parse(FIXTURE.read_bytes()).pack())
             out.flush()

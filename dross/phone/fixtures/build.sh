@@ -1,5 +1,6 @@
 #!/bin/sh
-# Compile fajita's device tree from a Linux tree and record where it came from, so tests don't need that tree.
+# Compile fajita's device tree from a Linux tree and record where it came from, so tests don't need that tree. Then add
+# stock's reserved regions for dross's own copy, the one to put in a boot image.
 set -eu
 [ $# = 1 ] || { echo 'usage: build.sh LINUX_TREE' >&2; exit 2; }
 linux=$1
@@ -23,3 +24,12 @@ cc -E -x assembler-with-cpp -nostdinc -I "$linux/scripts/dtc/include-prefixes" -
     echo "sha256: $(shasum -a 256 "$output" | cut -d' ' -f1)"
 } > "$output.provenance"
 cat "$output.provenance"
+dross=$here/sdm845-oneplus-fajita-dross.dtb
+python3 "$here/../no_map.py" "$output" --write "$dross" > /dev/null
+{
+    echo "source: sdm845-oneplus-fajita.dtb, with phone/no_map.py's stock regions added to /reserved-memory"
+    echo "stock regions from: results/oneplus-6t/firmware/abl-findings.md, an offline read of OxygenOS 11.1.2.2"
+    echo "licence: as sdm845-oneplus-fajita.dtb"
+    echo "sha256: $(shasum -a 256 "$dross" | cut -d' ' -f1)"
+} > "$dross.provenance"
+cat "$dross.provenance"
