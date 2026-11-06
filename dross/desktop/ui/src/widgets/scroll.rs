@@ -248,6 +248,7 @@ impl Widget for Scroll {
             role: Role::ScrollArea,
             name: String::new(),
             value: alloc::format!("{}/{}", self.offset, self.max_offset()),
+            ..Semantics::default()
         }
     }
 }

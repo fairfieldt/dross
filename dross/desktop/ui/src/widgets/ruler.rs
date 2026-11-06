@@ -176,6 +176,7 @@ impl Widget for Ruler {
             role: Role::Group,
             name: self.name.clone(),
             value: alloc::format!("{} {}", self.left, self.right),
+            ..Semantics::default()
         }
     }
 }

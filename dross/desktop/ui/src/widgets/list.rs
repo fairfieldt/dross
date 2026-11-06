@@ -261,6 +261,7 @@ impl Widget for List {
             role: Role::Menu,
             name: String::from(name.trim_end()),
             value: self.selected.map(|s| alloc::format!("{s}")).unwrap_or_default(),
+            ..Semantics::default()
         }
     }
 }

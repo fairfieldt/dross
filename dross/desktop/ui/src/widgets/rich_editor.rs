@@ -1102,6 +1102,7 @@ impl Widget for RichEditor {
             role: Role::TextField,
             name: self.name.clone(),
             value,
+            ..Semantics::default()
         }
     }
 }

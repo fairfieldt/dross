@@ -1070,13 +1070,13 @@ fn choosing_a_font_and_size_from_the_toolbar() {
     let mut world = World::new();
     world.type_text("word");
     world.shortcut('a');
-    world.click_named(Role::Button, "Font");
+    world.click_named(Role::Select, "Font");
     assert!(world.ui.summary().contains("TeX Gyre Heros"), "{}", world.ui.summary());
-    let id = world.ui.find(Role::Button, "Font").unwrap().id;
+    let id = world.ui.find(Role::Select, "Font").unwrap().id;
     world.ui.invoke(id, oscar_ui::Action::Choose(1));
     world.settle();
     assert_eq!(world.app.text(), "[word]{font=\"TeX Gyre Heros\"}");
-    let id = world.ui.find(Role::Button, "Size").unwrap().id;
+    let id = world.ui.find(Role::Select, "Size").unwrap().id;
     world.ui.invoke(id, oscar_ui::Action::Choose(6));
     world.settle();
     assert_eq!(world.app.text(), "[word]{font=\"TeX Gyre Heros\" size=16}");
@@ -1086,7 +1086,7 @@ fn choosing_a_font_and_size_from_the_toolbar() {
 fn style_and_alignment_from_the_toolbar() {
     let mut world = World::new();
     world.type_text("title");
-    let id = world.ui.find(Role::Button, "Style").unwrap().id;
+    let id = world.ui.find(Role::Select, "Style").unwrap().id;
     world.ui.invoke(id, oscar_ui::Action::Choose(1));
     world.settle();
     assert_eq!(world.app.text(), "# title");

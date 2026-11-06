@@ -282,6 +282,7 @@ impl Widget for TabBar {
                 .map(|t| t.label.clone())
                 .unwrap_or_default(),
             value: alloc::format!("{}/{}", self.active + 1, self.tabs.len()),
+            ..Semantics::default()
         }
     }
 }

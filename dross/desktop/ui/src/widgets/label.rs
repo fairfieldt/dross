@@ -155,6 +155,7 @@ impl Widget for Label {
             role: Role::Label,
             name: self.resolved.clone().unwrap_or_default(),
             value: String::new(),
+            ..Semantics::default()
         }
     }
 }

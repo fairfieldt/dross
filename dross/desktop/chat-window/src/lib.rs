@@ -300,6 +300,7 @@ impl Widget for BuddyIcon {
             role: Role::Image,
             name: String::new(),
             value: String::new(),
+            ..Semantics::default()
         }
     }
 }
