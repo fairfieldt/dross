@@ -5,7 +5,7 @@
 //! Only rows that show are shaped, when they first do, so a long list costs little more than a short
 //! one. Until then a row's height is a guess, which is right for most rows, and the scrollbar settles
 //! as more of them are seen. The guess is what lets a row be replaced, or the width change, for nothing.
-use super::{Icon, document::chevron};
+use super::{Icon, document::chevron, type_ahead::TypeAhead};
 use crate::{
     Action, Anchor, Cx, Dir, Event, Handled, InputEvent, Item, Key, Mods, Msg, PaintCx, Proposal, Rect,
     Role, Semantics, Size, State, Widget, m,
@@ -25,8 +25,6 @@ const MARK_GAP: u32 = 4;
 const TAIL_GAP: u32 = 6;
 const BADGE_PAD: u32 = 5;
 const DETAIL_SMALLER: u32 = 2;
-/// How long letters typed count as one word to look for.
-const TYPE_AHEAD_FOR: u64 = 1_000_000_000;
 
 /// What a row is, which says what it does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -276,9 +274,8 @@ pub struct List {
     reveal: Option<String>,
     /// The row last pressed, so that a double click only counts on the same row.
     pressed: Option<String>,
-    type_ahead: bool,
-    typed: String,
-    typed_at: u64,
+    /// What's been typed lately, unless letters are for the program.
+    type_ahead: Option<TypeAhead>,
     /// What shows, in this control's heights.
     view: Range<u32>,
     width: u32,
@@ -303,9 +300,7 @@ impl List {
             cursor: None,
             reveal: None,
             pressed: None,
-            type_ahead: true,
-            typed: String::new(),
-            typed_at: 0,
+            type_ahead: Some(TypeAhead::default()),
             view: 0..0,
             width: 0,
             height: 0,
@@ -324,7 +319,7 @@ impl List {
     }
     /// Letters go to the program, for a window that uses them as shortcuts, instead of finding rows.
     pub fn without_type_ahead(mut self) -> Self {
-        self.type_ahead = false;
+        self.type_ahead = None;
         self
     }
 
@@ -707,11 +702,8 @@ impl List {
     }
     fn text(&mut self, cx: &mut Cx, text: &str) -> Handled {
         let now = cx.shared.now;
-        if now.saturating_sub(self.typed_at) > TYPE_AHEAD_FOR {
-            self.typed.clear();
-        }
         // A space between words is part of what's typed, and otherwise it uses the row.
-        if text == " " && self.typed.is_empty() {
+        if text == " " && !self.type_ahead.as_ref().is_some_and(|typed| typed.searching(now)) {
             let usable = self.place().filter(|at| {
                 matches!(self.rows[*at].row.kind, RowKind::Action | RowKind::Disclosure { chevron_only: false, .. })
             });
@@ -723,38 +715,21 @@ impl List {
                 None => Handled::No,
             };
         }
-        if !self.type_ahead {
+        let place = self.place();
+        let Some(typed) = &mut self.type_ahead else {
             return Handled::No;
-        }
-        self.typed_at = now;
-        let count = self.rows.len();
-        let from = self.place().unwrap_or(count.saturating_sub(1));
-        // More letters narrow down from where it is. One letter, or one that doesn't fit, goes on to
-        // the next row it starts.
-        let more = !self.typed.is_empty();
-        self.typed.push_str(text);
-        let mut found = if more { self.find_typed(from, count, &self.typed) } else { None };
-        if found.is_none() {
-            self.typed.clear();
-            self.typed.push_str(text);
-            found = self.find_typed(from + 1, count, text);
-        }
+        };
+        let rows = &self.rows;
+        let found = typed.find(now, text, place, rows.len(), |at| {
+            rows.get(at).filter(|l| l.row.stops()).map(|l| l.row.title.as_str())
+        });
         match found {
             Some(at) => {
                 self.land(cx, at);
                 Handled::Yes
             }
-            None => {
-                self.typed.clear();
-                Handled::No
-            }
+            None => Handled::No,
         }
-    }
-    /// The first row from here, going round, whose title starts with what was typed.
-    fn find_typed(&self, from: usize, count: usize, typed: &str) -> Option<usize> {
-        (0..count)
-            .map(|step| (from + step) % count)
-            .find(|at| self.rows[*at].row.stops() && typed_matches(&self.rows[*at].row.title, typed))
     }
 
     /// Draws a row and its parts.
@@ -901,13 +876,6 @@ fn detail_shown<'a>(row: &ListRow, lines: &'a [RichLayout]) -> impl Iterator<Ite
 /// A pill grows with its digits, and is never narrower than it's tall.
 fn badge_width(badge: &TextLayout, scale: u32) -> u32 {
     (badge.width().div_ceil(scale) + BADGE_PAD * 2).max(badge.height().div_ceil(scale))
-}
-
-/// Whether a title starts with what was typed, whatever the case.
-// Until oscar-intl folds case.
-#[allow(clippy::disallowed_methods)]
-fn typed_matches(title: &str, typed: &str) -> bool {
-    title.to_lowercase().starts_with(&typed.to_lowercase())
 }
 
 /// A waiting event about a row follows it, and goes if it went.
