@@ -359,10 +359,67 @@ has no persistent auto-start setting. Its old SBI firmware does not provide
 the shutdown operation used by this payload, so successful completion halts.
 JTAG warm reset is validated; remote cold power-button control is being assembled.
 
-PCIe configuration, Cedar ASIC initialization and a VRAM page readback are validated. GPU engines, USB storage/network operation, GEM Ethernet, NVMe and DMA isolation have
-not been validated in Dross on this board. Firmware's ability to load from
-USB is not a Dross storage-driver result.
+USB hotplug, HDMI audio playback, NVMe, DMA isolation and a cold PCIe host
+initialization remain outside the validated scope. Firmware's ability to load
+from USB is not a Dross storage-driver result.
 
-No CUDA/model workload, bulk transfer or performance optimization was run.
-Clock sampling is not applicable to these functional checks. Neither emulator
-results nor this acceptance run establishes hardware throughput.
+### Native storage and board devices, 2026-11-05
+
+Evidence is under `results/rv64/cedar-20261105/`; every hardware run preserves
+its exact Image, UART transcript and OpenOCD transcript.
+
+- `native-usb-storage-1.log`: 961 MiB USB medium, last-eight-block pattern
+  write/readback and original-data restoration; halt and DMA reclamation.
+- `native-sd-1.log`: 62,333,952 sectors, block-zero CRC16 75c6 and 55aa
+  signature; SPI state restored. No microSD write.
+- `native-board-1.log`: TMP451 local 38.6875 C and remote 38.9375 C;
+  DA9063 identification and RTC read, page state restored. The RTC runs but
+  reports 2000-01-01, so wall-clock time is not configured.
+- `native-usb-fs-1.log`: bounded USB LBAs 2048..34815 installed with the
+  disposable 16 MiB ext4 fixture, flushed/read back, then mounted through
+  a separate fsd process. A separate native client read the exact marker
+  file. Child account charge returned to zero, xHCI halted, all DMA was
+  reclaimed and the kernel halted successfully. Image SHA256
+  `6d8c831850761f3af887ffb225afca83908f1e7aadab556fce812590238c56ab`.
+
+The storage image uses `rv64/module.py` to omit unused ELF section/debug data
+while preserving program headers and load bytes. The filesystem run exercises
+the compact supervisor and child executable modules on real hardware.
+
+### Integrated native regression, 2026-11-05
+
+Four-hart RV64 smoke checks passed on both QEMU `sifive_u` and `virt`
+(`integrated-rv-{sifive,virt}-1.log`), including process/IPC/fault reclamation,
+timer/IRQ redelivery, FP/FCSR/TP and physical-DMA authority checks.
+
+The x86 SMP4 native run passed all 116 self-tests, IOMMU denial/remap and USB
+keyboard/mouse checks (`integrated-x86-2.log`). The exact native-only init
+configuration is `native-x86-init.conf`. The first run passed those checks but
+failed because the default init configuration also requested absent Linux
+test modules; that transcript is retained as `integrated-x86-1.log`.
+
+See [GRAPHICS.md](GRAPHICS.md) for GPU copy/presentation measurements and
+their limits. These checks do not establish hardware throughput.
+
+### Ethernet and audio discovery, 2026-11-05
+
+`native-net-stack-1.log` records a physical 1 Gb/s full-duplex GEM link and a
+DHCP lease of 192.168.0.71/24 from 192.168.0.1, valid for 86400 seconds. The
+native Netstack3 process then stopped because native RANDOM was unavailable;
+no TCP success is claimed. The follow-up `native-net-stack-1-tail.log` records
+four transmitted/twelve received packets, driver DMA reclamation and zero
+remaining account charge before the requested failure halt. Secure entropy
+must be supplied before repeating the full external TCP acceptance.
+
+`native-audio-1.log` records HDA 1.0 GCAP 1001, ATI codec 1002aa01 revision
+00100200, PCM converter 2 and digital pin 3, supporting stereo 16-bit 48 kHz.
+Only getter verbs were sent. Global reset, verified bus-master disable and all
+DMA reclamation passed. Image SHA256
+`71e3c08b7cd0bc282beb58529c68b378923bb67cce6d92ca4c5bef56dc247231`.
+
+`native-cta-1.log` contains the first checksum-valid CTA extension: revision 3,
+Basic Audio set, no explicit short audio descriptors. The read restores the
+EDID pointer, and the same run passed scanout, GPU copy/GART readback and DMA
+reclamation. This establishes advertised basic LPCM capability, not audible
+playback. Image SHA256
+`ab3cb8194efbee71c457235dece8d1b3e0ad0b09419dc3958933cd5ddc070307`.

@@ -148,14 +148,14 @@ terminal using this surface, with shared-window checks and USB/serial seat input
 1. Profile input, client painting, composition and VRAM writes before optimizing latency.
    Native USB keyboard/mouse input and combined DMA/desktop teardown are validated.
 2. Add hotplug, additional EDID timings and display lifecycle handling.
-3. Add acceleration separately. Cedar needs its own engine/firmware support;
-   the current Tahiti/D700 engine path cannot be selected by changing the ID.
+3. Extend the validated Cedar upload path to hardware cursor and rendering.
+   The current Tahiti/D700 shader path cannot be selected by changing the ID.
 
 DMA-domain creation still returns NotFound on RV64. No identity-DMA fallback
 or claim of IOMMU isolation was added. Explicit coherent physical DMA and the
 DesignWare MSI receiver now support the USB host; see [DMA.md](DMA.md) and
-[USB.md](USB.md). GPU engines still require their own address translation,
-cache/fence handling, bounded submission, and quiescent teardown. Concurrent
+[USB.md](USB.md). Cedar's bounded DMA ring, GART, fences and quiescent teardown
+are now validated; the engine polls fences and does not claim MSI. Concurrent
 GPU/USB MSI use will need shared host receiver/vector ownership rather than
 two drivers claiming the same PLIC source independently.
 
@@ -166,20 +166,23 @@ two drivers claiming the same PLIC source independently.
 | U74 cores, RAM, Sv39, SBI timers/IPIs | Tested with four application harts | Further workloads and platform coverage |
 | PLIC and SiFive UART | Native RX/ACK/teardown tested | UART remains the development console |
 | FU740 PCIe and ASMedia switch | Native config reads through firmware handoff | Cold host initialization; broker/multiplex MSI vectors across devices |
-| ASMedia `1b21:1142` xHCI | Native DMA/MSI, hub traversal, USB keyboard/mouse and teardown validated | Hub hotplug, storage/network integration and shared PCI broker |
-| GEM Ethernet and PHY | Firmware node present; no native driver | Controller/PHY driver, DMA and network-service connection |
-| microSD over SiFive SPI | Firmware loads files; no native storage driver | SPI/MMC support and block-service connection |
+| ASMedia `1b21:1142` xHCI | Native DMA/MSI, hubs, keyboard/mouse, USB block writes and ext4 marker-file read validated; shared PCI broker | Hotplug and wider device coverage |
+| GEM Ethernet and PHY | Native 1 Gb/s full duplex, RX/TX and DHCP lease validated; clean DMA teardown | Full Netstack3 TCP acceptance awaits native secure entropy |
+| microSD over SiFive SPI | Native capacity and block-zero read; SPI state restoration validated | Filesystem/write integration; preserve boot firmware during development |
 | NVMe / M.2 Wi-Fi | No endpoint found in this inventory | Optional if hardware is installed; platform and device drivers |
-| Cedar HDMI audio | Function enumerated | Audio/display-clock setup and audio service |
-| I²C, TMP451, DA9063 PMIC/RTC, GPIO, PWM | Firmware nodes present | Board management, temperature, power/reset and optional indicators |
+| Cedar HDMI audio | Native HDA codec/48 kHz stereo route and teardown validated; display advertises CTA basic audio | Audio packet/display-clock setup and finite playback acceptance |
+| I²C, TMP451, DA9063 PMIC/RTC | Native identity, temperature and RTC reads with state restoration validated | RTC time setting and power/reset transitions |
+| GPIO, PWM | Firmware nodes present | No native consumer tested |
 
 The physical acceptance evidence and source/image fingerprints are recorded
 in [VALIDATION.md](VALIDATION.md) and `results/rv64/cedar-20261105/` outside Git.
 
 ## Acceleration boundary
 
-Current frame production uses CPU painting/composition and volatile 32-bit
-writes for damaged framebuffer rectangles. Shared presentation snapshots and
+Frame production uses CPU painting/composition. On this Cedar board the
+compositor now stages damaged pixels in coherent system RAM and a bounded GPU
+DMA upload copies them through the GART to scanout VRAM. CPU framebuffer
+presentation remains the path for platforms without this backend. Shared presentation snapshots and
 marks the entire client content area damaged; the 1000×700 terminal therefore
 republishes 2.8 MB of pixels per client frame. This is a data-volume calculation,
 not measured throughput or a diagnosis of the user's observed lag. Pointer-only
@@ -189,8 +192,9 @@ No end-to-end latency profile has yet separated these costs.
 
 The existing gpud engine backend accepts Tahiti/D700 or the distinct Van Gogh
 path. Cedar display bring-up does not make that command/shader backend usable.
-A staged Cedar path is hardware cursor, bounded DMA-ring copy/fence tests with
-readback, staged damaged-region uploads/VRAM composition, then shader rendering.
+A staged Cedar path now has bounded DMA-ring copy/fence tests with full
+readback and staged damaged-region uploads. Hardware cursor, VRAM composition
+and shader rendering remain subsequent work.
 Linux's radeon Evergreen implementation is the engine reference; Mesa's r600
 backend is the later shader/OpenGL reference. The compositor's Painter interface
 already separates scene description from a concrete renderer.
