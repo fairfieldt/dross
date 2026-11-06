@@ -159,6 +159,28 @@ fn writing(t: &mut Checks, docs: &mut Directory) {
     let wrote = write_all(docs, "gone.txt", b"gone");
     let removed = wrote.and_then(|_| docs.remove("gone.txt", soon()));
     t.check("removes", removed.is_ok() && docs.info("gone.txt", soon()) == Err(FileError::NotFound), removed);
+    // Removing what it has listed, across more than one reply.
+    let made = docs.create_directory("many", soon());
+    let long = "x".repeat(200);
+    let wrote = made.and_then(|_| (0..600).try_for_each(|i| write_all(docs, &format!("many/{i}-{long}"), b"")));
+    let scanned = wrote.and_then(|_| {
+        let mut many = docs.open_directory("many", true, soon())?;
+        let (mut seen, mut replies, mut cursor) = (0, 0, 0);
+        loop {
+            let (entries, next) = many.list(cursor, soon())?;
+            replies += 1;
+            for entry in entries {
+                many.remove(&entry.name, soon())?;
+                seen += 1;
+            }
+            if next == 0 {
+                return Ok((seen, replies));
+            }
+            cursor = next;
+        }
+    });
+    let emptied = scanned.as_ref().is_ok_and(|&(seen, replies)| seen == 600 && replies > 1);
+    t.check("lists while removing", emptied && docs.remove("many", soon()).is_ok(), scanned);
     let listed = names(docs).unwrap_or_default();
     let has = |name: &str| listed.iter().any(|n| n == name);
     t.check("lists", has("hello.txt") && has("sub") && has("made") && !has("gone.txt") && !has("."), listed.clone());
