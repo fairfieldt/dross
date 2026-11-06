@@ -1,4 +1,5 @@
 //! Alerts and dialogs, driven as a user would: through the window that's asking, and what the program hears.
+use oscar_desktop::protocol::MAX_TITLE;
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
@@ -293,11 +294,14 @@ fn a_window_it_opens_is_modal_with_a_title_the_window_server_takes() {
     let mut ui = opened("en");
     let long = "é".repeat(200);
     Alert::new(m::say(long), m::say("Hello")).open(&mut ui).unwrap();
-    let (relation, title) = asked(&mut ui).backend().related.clone().unwrap();
-    assert_eq!(relation, Relation::Modal);
-    assert!(title.len() <= 80 && title.chars().all(|c| c == 'é'), "{title}");
+    let window = asked(&mut ui).backend();
+    assert_eq!(window.related.clone().unwrap().0, Relation::Modal);
+    let title = &window.title;
+    assert!(!title.is_empty() && title.len() <= MAX_TITLE && title.chars().all(|c| c == 'é'), "{title}");
+    assert!(window.title_mask.is_some(), "it's drawn, as only the toolkit can");
     let child = ui.open_child(300, 200, &m::say("Tool"), Relation::Beside).unwrap();
-    assert_eq!(child.backend().related.clone().unwrap(), (Relation::Beside, "Tool".into()));
+    assert_eq!(child.backend().related.clone().unwrap().0, Relation::Beside);
+    assert_eq!(child.backend().title, "Tool");
 }
 
 #[test]

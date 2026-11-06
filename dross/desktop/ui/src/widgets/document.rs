@@ -2,8 +2,8 @@
 //! that a selection can cross them. All of it is shaped once and only what shows is drawn, the
 //! way a list works; a block that didn't change keeps its shaping, and a new width only rewraps.
 use crate::{
-    Action, Anchor, Cx, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics,
-    Size, Widget,
+    Action, Anchor, Cursor, Cx, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role,
+    Semantics, Size, Widget,
 };
 use super::Picture;
 use alloc::{string::String, sync::Arc, vec::Vec};
@@ -215,6 +215,8 @@ pub struct Document {
     scale: u32,
     /// The section under the pointer, whose Copy buttons show.
     hover: Option<usize>,
+    /// What's under the pointer, for what it should look like.
+    pointer_shape: Cursor,
     /// How far down the top of the view is, as of the last layout.
     view_top: u32,
     scroll_target: Option<ScrollTarget>,
@@ -243,6 +245,7 @@ impl Document {
             autoscrolling: false,
             scale: 1,
             hover: None,
+            pointer_shape: Cursor::Arrow,
             view_top: 0,
             scroll_target: None,
             shaped: 0,
@@ -784,6 +787,18 @@ impl Document {
         })
     }
 
+    /// What the pointer looks like at a point: a hand on a link, and an I-beam on text that selects.
+    fn shape_at(&self, x: i32, y: i32) -> Cursor {
+        match self.control_at(x, y) {
+            Some(Control::Link(..)) => Cursor::Hand,
+            Some(_) => Cursor::Arrow,
+            None => match self.block_at(x, y) {
+                Some((s, b, ..)) if self.sections[s].blocks[b].layout.is_some() => Cursor::IBeam,
+                _ => Cursor::Arrow,
+            },
+        }
+    }
+
     /// What can be used at a point, if anything.
     fn control_at(&self, x: i32, y: i32) -> Option<Control> {
         let (s, b, lx, ly) = self.block_at(x, y)?;
@@ -1139,6 +1154,9 @@ impl Widget for Document {
             cx.focus_ring(rect);
         }
     }
+    fn cursor(&self) -> Cursor {
+        self.pointer_shape
+    }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         match *event {
             InputEvent::PointerDown { x, y, clicks } => {
@@ -1176,6 +1194,7 @@ impl Widget for Document {
             }
             InputEvent::PointerMove { x, y } => {
                 let Some(press) = &mut self.press else {
+                    self.pointer_shape = self.shape_at(x, y);
                     let over = self.block_at(x, y).map(|(s, ..)| s);
                     if over != self.hover {
                         self.repaint_section(cx, self.hover);
@@ -1193,6 +1212,7 @@ impl Widget for Document {
                     return Handled::Yes;
                 }
                 press.control = None;
+                self.pointer_shape = Cursor::IBeam;
                 let view = cx.view_rect();
                 if let Some(view) = view {
                     press.view_y = y - view.y;

@@ -554,7 +554,9 @@ struct Pane {
     rect: Rect,
     /// How much further in the words start, if any line here could have a mark.
     gutter: u32,
-    /// Every line's height together. A menu taller than its window scrolls.
+    /// The width the lines need, without a scrollbar.
+    lines_width: u32,
+    /// Every line's height together. A menu taller than it's allowed to be scrolls.
     content: u32,
     offset: u32,
 }
@@ -567,6 +569,7 @@ impl Pane {
             highlighted,
             rect: Rect::default(),
             gutter: 0,
+            lines_width: 0,
             content: 0,
             offset: 0,
         }
@@ -619,17 +622,19 @@ impl Pane {
         } else {
             SHORTCUT_GAP + keys.div_ceil(scale)
         };
-        let mut width = (labels.div_ceil(scale) + extra + PAD_X * 2 + self.gutter).max(least_width);
+        self.lines_width = (labels.div_ceil(scale) + extra + PAD_X * 2 + self.gutter).max(least_width);
         self.content = self
             .lines
             .last()
             .map_or(4, |l| (l.y + l.height as i32 + 2) as u32);
+        self.fit(most);
+    }
+    /// Its size, no taller than `most`. What doesn't show, it scrolls.
+    fn fit(&mut self, most: Option<u32>) {
         let view = most.map_or(self.content, |h| h.min(self.content));
-        if self.content > view {
-            width += BAR;
-        }
-        self.rect.w = width;
+        self.rect.w = self.lines_width + if self.content > view { BAR } else { 0 };
         self.rect.h = view;
+        self.offset = self.offset.min(self.max_offset());
         self.reveal();
     }
     fn scrolls(&self) -> bool {
@@ -946,24 +951,28 @@ impl MenuPopup {
         from.reveal();
         let (parent, row) = (from.rect, from.lines[line].y - from.offset as i32);
         let mut sub = Pane::new(entries, by_keyboard);
-        sub.lay_out(cx, self.window.1, 0);
+        // What a window server has said, or else the window.
+        let room = cx.popup_room().unwrap_or(Rect::new(
+            0,
+            0,
+            self.window.0.unwrap_or(u32::MAX >> 1),
+            self.window.1.unwrap_or(u32::MAX >> 1),
+        ));
+        sub.lay_out(cx, Some(room.h), 0);
         let (ox, oy) = cx.tree.origin(cx.node);
-        let (window_w, window_h) = (
-            self.window.0.unwrap_or(u32::MAX >> 1) as i32,
-            self.window.1.unwrap_or(u32::MAX >> 1) as i32,
-        );
+        let (right, bottom) = (room.x + room.w as i32, room.y + room.h as i32);
         let (w, h) = (sub.rect.w as i32, sub.rect.h as i32);
         let after = ox + parent.x + parent.w as i32 - OVERLAP;
         let before = ox + parent.x - w + OVERLAP;
         let x = if self.rtl {
-            if before >= 0 { before } else { after }
-        } else if after + w <= window_w {
+            if before >= room.x { before } else { after }
+        } else if after + w <= right {
             after
         } else {
             before
         };
-        let x = x.clamp(0, (window_w - w).max(0));
-        let y = (oy + parent.y + row - 2).clamp(0, (window_h - h).max(0));
+        let x = x.clamp(room.x, (right - w).max(room.x));
+        let y = (oy + parent.y + row - 2).clamp(room.y, (bottom - h).max(room.y));
         sub.rect.x = x - ox;
         sub.rect.y = y - oy;
         self.panes.push(sub);
@@ -1117,8 +1126,21 @@ impl Widget for MenuPopup {
                 pane.lay_out(cx, proposal.height, self.least_width);
                 self.size = Size { width: pane.rect.w, height: pane.rect.h };
             }
+        } else if let ([pane], Some(most)) = (&mut self.panes[..], proposal.height) {
+            // A window server may have cut it down.
+            pane.fit(Some(most));
+            self.size = Size { width: pane.rect.w, height: pane.rect.h };
         }
         self.size
+    }
+    fn arrange(&mut self, _cx: &mut Cx, size: Size) {
+        self.size = size;
+        if let [pane] = &mut self.panes[..] {
+            pane.rect.w = size.width;
+            pane.rect.h = size.height;
+            pane.offset = pane.offset.min(pane.max_offset());
+            pane.reveal();
+        }
     }
     fn paint(&self, cx: &mut PaintCx) {
         for pane in &self.panes {
