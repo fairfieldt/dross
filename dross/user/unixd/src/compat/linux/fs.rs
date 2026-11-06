@@ -177,6 +177,10 @@ const EVENTFD_MAX: u64 = u64::MAX - 1;
 pub struct File {
     pub kind: Kind,
     pub(super) pos: Mutex<u64>,
+    /// In a directory, the position and name after which reading goes on.
+    pub(super) dir_cursor: Mutex<Option<(u64, String)>>,
+    /// An open FIFO's place on its pipe.
+    pub(super) fifo: Mutex<Option<super::unix::fifo::Hold>>,
     pub flags: AtomicU32,
     /// Rights retained by an fd created from a native memory capability.
     memory_rights: Option<u32>,
@@ -215,6 +219,8 @@ impl File {
         Arc::new(File {
             kind,
             pos: Mutex::new(0),
+            dir_cursor: Mutex::new(None),
+            fifo: Mutex::new(None),
             flags: AtomicU32::new(flags),
             memory_rights,
             size: AtomicU64::new(size),

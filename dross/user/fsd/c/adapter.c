@@ -331,7 +331,7 @@ int oscar_create(const char *path,uint32_t mode,uint32_t uid,uint32_t gid) {
     struct ext4_mountpoint *mp=ext4_get_mount(path);if(!mp)return ENOENT;
     int e=ext4_trans_start(mp);if(e)return e;
     ext4_trans_held=true;
-    if((mode&0170000)==0040000)e=ext4_dir_mk(path);else {ext4_file f;e=ext4_fopen2(&f,path,O_WRONLY|O_CREAT|O_EXCL);if(!e)e=ext4_fclose(&f);}
+    if((mode&0170000)==0040000)e=ext4_dir_mk(path);else if((mode&0170000)==0010000)e=ext4_mknod(path,EXT4_DE_FIFO,0);else {ext4_file f;e=ext4_fopen2(&f,path,O_WRONLY|O_CREAT|O_EXCL);if(!e)e=ext4_fclose(&f);}
     if(!e)e=ext4_mode_set(path,mode);
     if(!e)e=ext4_owner_set(path,uid,gid);
     if(!e)e=stamp_new(mp,path);

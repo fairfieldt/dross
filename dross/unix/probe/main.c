@@ -19,6 +19,8 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/file.h>
+#include <sys/resource.h>
+#include <dirent.h>
 #include <time.h>
 extern char **environ;
 static int failures;
@@ -121,6 +123,39 @@ static void namespace_checks(void) {
  for(int i=0;i<count;i++){snprintf(path,sizeof(path),"/tmp/entry-%d",i);unlink(path);}
  fd=posix_openpt(O_RDWR|O_NOCTTY);check("PTY allocation recovers after namespace exhaustion",fd>=0);if(fd>=0)close(fd);
 }
+static void directory_checks(void) {
+ mkdir("/tmp/many",0755);int made=1;char name[64];
+ for(int i=0;i<300;i++){snprintf(name,sizeof(name),"/tmp/many/a-file-with-a-long-enough-name-%d",i);int f=open(name,O_CREAT|O_WRONLY,0600);made&=f>=0;close(f);}
+ /* As rm -r does: what has been read is removed before reading on, and the rest must not be skipped. */
+ DIR *d=opendir("/tmp/many");int seen=0;struct dirent *e;
+ while(d&&(e=readdir(d))){if(e->d_name[0]=='.')continue;seen++;snprintf(name,sizeof(name),"/tmp/many/%.40s",e->d_name);unlink(name);}
+ if(d)closedir(d);check("readdir while removing what it read",made&&seen==300&&rmdir("/tmp/many")==0);
+}
+static void fifo_checks(void) {
+ const char *path="/tmp/fifo";char byte=0;
+ check("mkfifo",mkfifo(path,0600)==0);struct stat st;check("a FIFO is one",stat(path,&st)==0&&S_ISFIFO(st.st_mode));
+ check("mkfifo refuses a name in use",mkfifo(path,0600)==-1&&errno==EEXIST);
+ check("no reader, no non-blocking writer",open(path,O_WRONLY|O_NONBLOCK)==-1&&errno==ENXIO);
+ int r=open(path,O_RDONLY|O_NONBLOCK);check("no writer yet is the end",r>=0&&read(r,&byte,1)==0);
+ int w=open(path,O_WRONLY);check("a writer finds the reader",w>=0&&write(w,"x",1)==1);
+ check("the reader gets it",read(r,&byte,1)==1&&byte=='x');check("empty with a writer would block",read(r,&byte,1)==-1&&errno==EAGAIN);
+ int r2=open(path,O_RDONLY);check("a second open is the same pipe",r2>=0&&write(w,"y",1)==1&&read(r2,&byte,1)==1&&byte=='y');
+ close(w);check("the last writer's close is the end",read(r,&byte,1)==0);
+ pid_t child=fork();if(!child){int peer=open(path,O_WRONLY);_exit(peer>=0&&write(peer,"z",1)==1?0:1);}
+ int blocked=open(path,O_RDONLY);int status=0;waitpid(child,&status,0);check("a blocking open meets the other side",blocked>=0&&WIFEXITED(status)&&WEXITSTATUS(status)==0&&read(blocked,&byte,1)==1&&byte=='z');
+ close(blocked);close(r2);close(r);
+ r=open(path,O_RDONLY|O_NONBLOCK);w=open(path,O_WRONLY);close(r);signal(SIGPIPE,SIG_IGN);check("no reader left is EPIPE",write(w,"x",1)==-1&&errno==EPIPE);signal(SIGPIPE,SIG_DFL);close(w);
+ check("mknod makes a file",mknod("/tmp/plain",S_IFREG|0600,0)==0&&stat("/tmp/plain",&st)==0&&S_ISREG(st.st_mode)&&unlink("/tmp/plain")==0);
+ check("mknod refuses a device",mknod("/tmp/device",S_IFCHR|0600,0)==-1&&errno==EPERM);
+ check("a FIFO goes like a file",unlink(path)==0);
+}
+static void usage_checks(void) {
+ pid_t child=fork();if(!child){pid_t inner=fork();if(!inner){for(volatile long i=0;i<100000000;i++);_exit(0);}wait(0);_exit(0);}
+ struct rusage used={0},all={0};int status;
+ int waited=wait4(child,&status,0,&used)==child&&getrusage(RUSAGE_CHILDREN,&all)==0;
+ long us=used.ru_utime.tv_sec*1000000L+used.ru_utime.tv_usec;
+ check("wait4 reports the CPU time of a child and its children",waited&&us>1000&&all.ru_utime.tv_sec*1000000L+all.ru_utime.tv_usec>=us);
+}
 int main(int argc,char **argv) {
  if(argc==3&&!strcmp(argv[1],"--check-fd"))return fcntl(atoi(argv[2]),F_GETFD)==-1&&errno==EBADF?0:1;
  int local=argc==2&&!strcmp(argv[1],"--local");
@@ -178,7 +213,7 @@ int main(int argc,char **argv) {
 #else
  check("dynamic linker as a command",run("/lib/ld-musl-x86_64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
 #endif
- flock_checks();network_checks();namespace_checks();
+ flock_checks();network_checks();namespace_checks();directory_checks();fifo_checks();usage_checks();
  check("missing executable",run("/does-not-exist")==127);
  check("host key provisioning",run("/usr/sbin/dropbearconvert openssh dropbear /etc/test-hostkey /etc/dropbear/hostkey")==0);
  pid_t server=fork();if(!server){execl("/usr/sbin/dropbear","dropbear","-F","-r","/etc/dropbear/hostkey","-p","22",(char*)0);_exit(127);}

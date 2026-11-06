@@ -2,6 +2,7 @@
 pub mod channel;
 pub mod entropy;
 pub mod epoll;
+pub mod fifo;
 pub mod files;
 pub mod locks;
 pub mod mount;
@@ -34,6 +35,8 @@ pub struct State {
     pub credentials: Mutex<Credentials>,
     pub parent: Mutex<Weak<Process>>,
     pub children: WaitCell<Vec<Arc<Process>>>,
+    /// CPU time of the children waited for, and theirs.
+    pub children_cpu: AtomicU64,
     pub pgid: AtomicU32,
     pub sid: AtomicU32,
     pub pending: AtomicU64,
@@ -67,6 +70,7 @@ impl State {
             }),
             parent: Mutex::new(Weak::new()),
             children: WaitCell::new(Vec::new()),
+            children_cpu: AtomicU64::new(0),
             pgid: AtomicU32::new(0),
             sid: AtomicU32::new(0),
             pending: AtomicU64::new(0),

@@ -247,7 +247,7 @@ fn waitid(p: &Arc<Process>, a: [u64; 6]) -> R {
     if options & WEXITED == 0 {
         return Err(EINVAL);
     }
-    let Some((pid, status)) = wait_for(p, wanted, options & (1 | 2 | 8), options & WNOWAIT != 0)?
+    let Some((pid, status, cpu)) = wait_for(p, wanted, options & (1 | 2 | 8), options & WNOWAIT != 0)?
     else {
         if a[2] != 0 {
             write_user(p, a[2], &[0; 128])?;
@@ -272,7 +272,7 @@ fn waitid(p: &Arc<Process>, a: [u64; 6]) -> R {
         write_user(p, a[2], &info)?;
     }
     if a[4] != 0 {
-        write_user(p, a[4], &[0; 144])?;
+        write_user(p, a[4], &super::super::rusage(cpu))?;
     }
     Ok(0)
 }
@@ -280,25 +280,25 @@ fn wait(p: &Arc<Process>, a: [u64; 6]) -> R {
     if a[2] & !0xb != 0 {
         return Err(EINVAL);
     }
-    let Some((pid, status)) = wait_for(p, a[0] as i32, a[2], false)? else {
+    let Some((pid, status, cpu)) = wait_for(p, a[0] as i32, a[2], false)? else {
         return Ok(0);
     };
     if a[1] != 0 {
         write_u32(p, a[1], status)?;
     }
     if a[3] != 0 {
-        write_user(p, a[3], &[0; 144])?;
+        write_user(p, a[3], &super::super::rusage(cpu))?;
     }
     Ok(pid as u64)
 }
-/// A child that matches and has something to report: its pid and wait status. `None` with WNOHANG if none yet.
-/// `peek` leaves it to be asked about again.
+/// A child that matches and has something to report: its pid, wait status and, if it has ended, the CPU time of it and of the
+/// children it waited for. `None` with WNOHANG if none yet. `peek` leaves it to be asked about again.
 fn wait_for(
     p: &Arc<Process>,
     wanted: i32,
     options: u64,
     peek: bool,
-) -> Result<Option<(u32, u32)>, Errno> {
+) -> Result<Option<(u32, u32, u64)>, Errno> {
     loop {
         let result = state(p).children.with(|children| {
             let mut any = false;
@@ -325,10 +325,11 @@ fn wait_for(
         })?;
         if let Some((pid, code, exited)) = result {
             // Validate output before consuming the zombie.
-            let signal = state(p).children.with(|v| {
-                v.iter()
-                    .find(|c| c.pid() == pid)
-                    .map_or(0, |c| state(c).term_signal.load(Ordering::Relaxed))
+            let (signal, cpu) = state(p).children.with(|v| {
+                v.iter().find(|c| c.pid() == pid).map_or((0, 0), |c| {
+                    let cpu = if exited { c.cpu_tsc() + state(c).children_cpu.load(Ordering::Relaxed) } else { 0 };
+                    (state(c).term_signal.load(Ordering::Relaxed), cpu)
+                })
             });
             let status = if !exited {
                 code as u32
@@ -338,9 +339,10 @@ fn wait_for(
                 (code as u32 & 255) << 8
             };
             if peek {
-                return Ok(Some((pid, status)));
+                return Ok(Some((pid, status, cpu)));
             }
             if exited {
+                state(p).children_cpu.fetch_add(cpu, Ordering::Relaxed);
                 state(p)
                     .children
                     .update(|v| v.retain(|child| child.pid() != pid));
@@ -352,7 +354,7 @@ fn wait_for(
                     }
                 });
             }
-            return Ok(Some((pid, status)));
+            return Ok(Some((pid, status, cpu)));
         }
         if options & 1 != 0 {
             return Ok(None);

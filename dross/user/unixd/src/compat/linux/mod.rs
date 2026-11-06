@@ -767,15 +767,14 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             Ok(0)
         }
         160 => Ok(0),
-        // getrusage: time on a CPU, not divided between user and kernel. Of the process, or nothing of its children.
+        // getrusage: of the process, or of the children it waited for.
         98 => {
-            let mut usage = [0u8; 144];
-            if a[0] == 0 {
-                let ns = time::tsc_to_ns(p.cpu_tsc());
-                usage[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-                usage[8..16].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
-            }
-            write_user(p, a[1], &usage).map(|_| 0)
+            let cpu = match a[0] as i32 {
+                0 => p.cpu_tsc(),
+                -1 => unix::state(p).children_cpu.load(core::sync::atomic::Ordering::Relaxed),
+                _ => 0,
+            };
+            write_user(p, a[1], &rusage(cpu)).map(|_| 0)
         }
         // sysinfo.
         99 => {
@@ -791,6 +790,8 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         100 => {
             let mut ticks = [0u8; 32];
             ticks[..8].copy_from_slice(&(time::tsc_to_ns(p.cpu_tsc()) / 10_000_000).to_le_bytes());
+            let children = unix::state(p).children_cpu.load(core::sync::atomic::Ordering::Relaxed);
+            ticks[16..24].copy_from_slice(&(time::tsc_to_ns(children) / 10_000_000).to_le_bytes());
             if a[0] != 0 {
                 write_user(p, a[0], &ticks)?;
             }
@@ -811,6 +812,15 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             Err(ENOSYS)
         }
     }
+}
+
+/// A `struct rusage` holding time on a CPU, which isn't divided between user and kernel, so it all counts as user time.
+fn rusage(cpu_tsc: u64) -> [u8; 144] {
+    let ns = time::tsc_to_ns(cpu_tsc);
+    let mut usage = [0u8; 144];
+    usage[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+    usage[8..16].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
+    usage
 }
 
 #[cfg(target_arch = "riscv64")]

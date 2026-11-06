@@ -89,6 +89,9 @@ pub fn open(p: &Process, path: &str, flags: u32, mode: u32) -> Result<Arc<File>,
         _ => return Err(EINVAL),
     };
     vfs::check(p, &node, need)?;
+    if node.attr.lock().mode & 0o170000 == vfs::FIFO {
+        return fifo::open(&node, flags);
+    }
     if need & 2 != 0 && node.remote.is_some() && !node.writable_remote()? {
         return Err(30);
     }
@@ -219,9 +222,17 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
             entries.extend(vfs::entries(&alloc::format!("/{path}")));
         }
     }
+    entries[2..].sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut offset = file.pos.lock();
+    let mut cursor = file.dir_cursor.lock();
+    // A program may remove what it has read before asking for more, as `rm -r` does, and the rest move up. So go on from
+    // the name last returned, in order, unless it has moved the position since.
+    let mut next = match &*cursor {
+        Some((at, name)) if *at == *offset => 2 + entries[2..].partition_point(|entry| entry.0 <= *name),
+        _ => *offset as usize,
+    };
     let mut bytes = Vec::new();
-    while let Some((name, node)) = entries.get(*offset as usize) {
+    while let Some((name, node)) = entries.get(next) {
         let len = super::super::abi::dirent64_size(name.len());
         if bytes.len() + len > size as usize {
             break;
@@ -238,8 +249,12 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
         entry[19..19 + name.len()].copy_from_slice(name.as_bytes());
         bytes.extend(entry);
         *offset += 1;
+        if next >= 2 {
+            *cursor = Some((*offset, name.clone()));
+        }
+        next += 1;
     }
-    if bytes.is_empty() && *offset < entries.len() as u64 {
+    if bytes.is_empty() && next < entries.len() {
         return Err(EINVAL);
     }
     write_user(p, ptr, &bytes)?;
@@ -381,7 +396,7 @@ pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
     if n == 73 {
         return Some(flock(p, a[0] as i32, a[1]));
     }
-    if !matches!(n, 2 | 4 | 6 | 21 | 74 | 75 | 86 | 265 | 162 | 306 | 137 | 138 | 76..=95 | 257 | 258 | 260..=269 | 235 | 280 | 316 | 332 | 439 | 217 | 102 | 104..=108 | 113..=120 | 122 | 123)
+    if !matches!(n, 2 | 4 | 6 | 21 | 74 | 75 | 86 | 265 | 162 | 306 | 137 | 138 | 76..=95 | 133 | 257 | 258 | 259 | 260..=269 | 235 | 280 | 316 | 332 | 439 | 217 | 102 | 104..=108 | 113..=120 | 122 | 123)
     {
         return None;
     }
@@ -408,9 +423,13 @@ pub fn dispatch(p: &Arc<Process>, n: u64, a: [u64; 6]) -> Option<R> {
         162 => return Some(vfs::sync_mounts().map(|_| 0)),
         _ => {}
     }
-    Some(match vfs::namespace_guard() {
+    let result = match vfs::namespace_guard() {
         Ok(_guard) => inner(p, n, a),
         Err(e) => Err(e),
+    };
+    Some(match (n, result) {
+        (2 | 257, Ok(fd)) => fifo::open_wait(p, fd),
+        (_, result) => result,
     })
 }
 fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
@@ -503,6 +522,20 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             vfs::check(p, &node, 1)?;
             *state(p).cwd.lock() = path;
             Ok(0)
+        }
+        133 | 259 => {
+            let (path, mode) = if n == 133 {
+                (at(p, -100, a[0])?, a[1] as u32)
+            } else {
+                (at(p, a[0] as i32, a[1])?, a[2] as u32)
+            };
+            let perm = mode & 0o7777 & !state(p).mask.load(Ordering::Relaxed);
+            let kind = match mode & 0o170000 {
+                0 | vfs::REG => vfs::REG,
+                vfs::FIFO => vfs::FIFO,
+                _ => return Err(1),
+            };
+            vfs::create(p, &path, kind | perm, Vec::new()).map(|_| 0)
         }
         83 | 258 => {
             let path = if n == 83 {

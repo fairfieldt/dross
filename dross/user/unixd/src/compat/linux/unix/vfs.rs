@@ -7,6 +7,7 @@ use alloc::collections::BTreeMap;
 pub const REG: u32 = 0o100000;
 pub const DIR: u32 = 0o040000;
 pub const LINK: u32 = 0o120000;
+pub const FIFO: u32 = 0o010000;
 use core::sync::atomic::AtomicUsize;
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 const MAX_FILE: usize = 8 << 20;
@@ -1329,7 +1330,8 @@ pub fn entries(path: &str) -> Vec<(String, Arc<Node>)> {
     };
     TREE.lock()
         .nodes
-        .iter()
+        .range(prefix.clone()..)
+        .take_while(|(name, _)| name.starts_with(&prefix))
         .filter_map(|(name, node)| {
             name.strip_prefix(&prefix)
                 .filter(|name| !name.is_empty() && !name.contains('/'))
