@@ -14,6 +14,8 @@ use spin::Mutex;
 
 use crate::object::{Entry, Object};
 use crate::sched::{WaitCell, WaitError};
+#[cfg(feature = "audit-test")]
+use crate::sched;
 
 pub struct Notification {
     _charge: crate::account::Charge,
@@ -26,7 +28,7 @@ impl Notification {
         let charge = crate::account::current().reserve(4096)?;
         Ok(Notification {
             _charge: charge,
-            bits: WaitCell::new(0),
+            bits: WaitCell::try_new(0)?,
             signals: crate::events::Signals::new(0),
         })
     }
@@ -148,20 +150,18 @@ impl ChannelEnd {
         account: Arc<crate::account::Account>,
     ) -> Result<(Arc<ChannelEnd>, Arc<ChannelEnd>), Error> {
         let charge = account.reserve(1024)?;
+        // Reserve both receive wait lists before publishing either endpoint or
+        // changing the registry. Failure releases the first list and the charge.
+        let side = || WaitCell::try_new(Side { queue: VecDeque::new(), bound: None });
+        let sides = [side()?, side()?];
         let _graph = GRAPH.lock();
         let mut registry = PAIRS.lock();
         registry.retain(|p| p.strong_count() != 0);
         registry.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        let side = || {
-            WaitCell::new(Side {
-                queue: VecDeque::new(),
-                bound: None,
-            })
-        };
         let pair = Arc::new(Pair {
             ends: Mutex::new([Weak::new(), Weak::new()]),
             _charge: charge,
-            sides: [side(), side()],
+            sides,
             closed: [AtomicBool::new(false), AtomicBool::new(false)],
             signals: [
                 crate::events::Signals::new(dross_abi::event::WRITABLE),
@@ -614,7 +614,95 @@ fn collect_once() -> usize {
 }
 
 #[cfg(feature = "audit-test")]
+fn audit_wait_storage() {
+    struct WakeCount(core::sync::atomic::AtomicUsize);
+    impl sched::Waiter for WakeCount {
+        fn notify(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); }
+    }
+    let account = crate::account::current();
+    let used = account.stats()[0];
+    let heap_used = || crate::heap::stats().1;
+    let pair_account = crate::account::Account::new(1024);
+    // Failure of either receive-list reservation cannot publish a partial pair
+    // or retain its charge, first list, or registry capacity.
+    for fail_after in 0..2 {
+        let heap_before = heap_used();
+        let registry_before = { let pairs = PAIRS.lock(); (pairs.len(), pairs.capacity()) };
+        sched::audit_fail_waiter_reservation(fail_after);
+        let result = ChannelEnd::try_pair_in(pair_account.clone());
+        sched::audit_fail_waiter_reservation(-1);
+        assert!(matches!(result, Err(Error::NoMemory)));
+        assert_eq!(pair_account.stats()[0], 0);
+        assert_eq!(heap_used(), heap_before);
+        assert_eq!({ let pairs = PAIRS.lock(); (pairs.len(), pairs.capacity()) }, registry_before);
+    }
+    let heap_before = heap_used();
+    sched::audit_fail_waiter_reservation(0);
+    let result = Notification::new();
+    sched::audit_fail_waiter_reservation(-1);
+    assert!(matches!(result, Err(Error::NoMemory)));
+    assert_eq!(account.stats()[0], used);
+    assert_eq!(heap_used(), heap_before);
+
+    let count = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
+    let waiter: Arc<dyn sched::Waiter> = count.clone();
+    {
+        let heap_before = heap_used();
+        let notification = Notification::new().unwrap();
+        // The 4096-byte owner reservation covers the actual dynamic storage,
+        // plus its outer object and Arc header when placed in a capability.
+        assert!(heap_used() - heap_before + core::mem::size_of::<Notification>() as u64 + 16 <= 4096);
+        let owner_heap = heap_used();
+        for _ in 0..8 {
+            assert_eq!(notification.poll(&waiter), 0);
+            notification.unpoll(&waiter);
+            assert_eq!(heap_used(), owner_heap);
+            assert_eq!(notification.poll(&waiter), 0);
+            notification.signal(1);
+            assert_eq!(notification.wait(0), Ok(1));
+            assert_eq!(heap_used(), owner_heap);
+        }
+    }
+    assert_eq!(account.stats()[0], used);
+    {
+        let heap_before = heap_used();
+        let registry_before = PAIRS.lock().capacity();
+        let (left, right) = ChannelEnd::try_pair_in(pair_account.clone()).unwrap();
+        let registry_bytes = (PAIRS.lock().capacity() - registry_before) * core::mem::size_of::<Weak<Pair>>();
+        // Registry growth is shared metadata; all pair-owned allocations,
+        // including both preallocated receive lists, fit the existing charge.
+        assert!(heap_used() - heap_before - registry_bytes as u64 <= 1024);
+        assert_eq!(pair_account.stats()[0], 1024);
+        let owner_heap = heap_used();
+        for (sender, receiver) in [(&left, &right), (&right, &left)] {
+            for _ in 0..8 {
+                // Reply queued before a read: no waiter registration occurs.
+                sender.write(Message::new(Vec::new(), Vec::new())).unwrap_or_else(|_| panic!("queue ready reply"));
+                drop(receiver.read(0, 0, 0).unwrap_or_else(|_| panic!("read reply")));
+                assert_eq!(heap_used(), owner_heap);
+                // Read registered before a reply: exercise the same receive
+                // WaitCell list and delivery wakeup as a blocked CAPTURE read.
+                assert_eq!(receiver.pair.sides[receiver.side].poll(&waiter, |_| 0), 0);
+                sender.write(Message::new(Vec::new(), Vec::new())).unwrap_or_else(|_| panic!("queue waited reply"));
+                drop(receiver.read(0, 0, 0).unwrap_or_else(|_| panic!("read reply")));
+                assert_eq!(heap_used(), owner_heap);
+                // A timeout/cancellation must retain exactly the same footprint.
+                assert_eq!(receiver.pair.sides[receiver.side].poll(&waiter, |_| 0), 0);
+                receiver.pair.sides[receiver.side].unregister(&waiter);
+                assert_eq!(heap_used(), owner_heap);
+            }
+        }
+    }
+    collect_cycles();
+    assert_eq!(pair_account.stats()[0], 0);
+    assert_eq!(account.stats()[0], used);
+    assert_eq!(count.0.load(Ordering::Relaxed), 24);
+    crate::println!("ipc: owner-funded waiter allocation failures and wait-history footprints passed");
+}
+
+#[cfg(feature = "audit-test")]
 pub fn audit_test() {
+    audit_wait_storage();
     use crate::memory::Memory;
     let account = crate::account::current();
     let baseline = account.stats()[0];

@@ -955,7 +955,30 @@ pub struct WaitCell<T> {
     inner: Mutex<(T, Vec<Arc<dyn Waiter>>)>,
 }
 
+#[cfg(feature = "audit-test")]
+static WAITER_RESERVATIONS_BEFORE_FAILURE: core::sync::atomic::AtomicIsize =
+    core::sync::atomic::AtomicIsize::new(-1);
+#[cfg(feature = "audit-test")]
+pub(crate) fn audit_fail_waiter_reservation(after: isize) {
+    WAITER_RESERVATIONS_BEFORE_FAILURE.store(after, Ordering::Relaxed);
+}
+
 impl<T> WaitCell<T> {
+    /// Owned IPC objects reserve their first waiter storage at creation. Whether
+    /// the first reply arrives before or after a read must not change their
+    /// retained kernel footprint.
+    pub fn try_new(v: T) -> Result<Self, Error> {
+        #[cfg(feature = "audit-test")]
+        if WAITER_RESERVATIONS_BEFORE_FAILURE.load(Ordering::Relaxed) >= 0
+            && WAITER_RESERVATIONS_BEFORE_FAILURE.fetch_sub(1, Ordering::Relaxed) == 0
+        {
+            return Err(Error::NoMemory);
+        }
+        let mut waiters = Vec::new();
+        waiters.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
+        Ok(Self { inner: Mutex::new((v, waiters)) })
+    }
+
     pub const fn new(v: T) -> Self {
         WaitCell {
             inner: Mutex::new((v, Vec::new())),
