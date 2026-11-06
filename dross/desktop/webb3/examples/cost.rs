@@ -96,7 +96,7 @@ fn tables(ui: &mut Ui<Headless>, app: &mut App) {
     app.open_task(ui, "t");
     let item = Item::parse(&json!({"id": "t", "ord": 1, "seq": 1, "kind": "agentMessage", "content": [{"type": "text", "text": table}]})).unwrap();
     let start = Instant::now();
-    app.news(ui, News::Page { session: "t".into(), page: Page { epoch: 1, head_seq: 1, has_more: false, items: vec![item] }, older: false });
+    app.news(ui, News::Page { session: "t".into(), page: Page { epoch: 1, head_seq: 1, has_more: false, items: vec![item], ..Page::default() }, older: false });
     ui.frame().unwrap();
     println!("{:<44}{:>10.2}", "a table of 100 rows, parsed, shaped, drawn", ms(start));
 }
@@ -124,7 +124,7 @@ fn main() {
         let items: Vec<Item> = (0..count).map(|n| Item::parse(&item(count, n)).unwrap()).collect();
         let before = LIVE.load(Relaxed);
         let start = Instant::now();
-        app.news(&mut ui, News::Page { session: "a".into(), page: Page { epoch: 1, head_seq: count, has_more: false, items }, older: false });
+        app.news(&mut ui, News::Page { session: "a".into(), page: Page { epoch: 1, head_seq: count, has_more: false, items, ..Page::default() }, older: false });
         ui.frame().unwrap();
         let after = LIVE.load(Relaxed).max(before);
         println!("{:<44}{:>10.2}{:>10.2}", format!("open {count} items, first frame"), ms(start), (after - before) as f64 / (1 << 20) as f64);

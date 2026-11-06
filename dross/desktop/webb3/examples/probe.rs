@@ -1,6 +1,6 @@
 //! Checks the client's networking against a real server, with no window:
 //! `probe HOST:PORT [SECONDS] [start MACHINE HARNESS FOLDER PROMPT]`, with the key on standard input.
-use oscar_webb3::{Net, News, Request, api::Lifecycle, http::{Client, uuid4}};
+use oscar_webb3::{Net, News, Request, api::Lifecycle, endpoints::NewSession, http::{Client, uuid4}};
 use std::{io::Read, sync::mpsc, time::{Duration, Instant}};
 
 fn random() -> [u8; 16] {
@@ -25,7 +25,7 @@ fn main() {
         match item {
             News::Stale => {
                 println!("stale: refreshing");
-                net.request(Request::Refresh);
+                net.request(Request::Refresh(Default::default()));
             }
             News::Changed => println!("changed"),
             News::Lists { sessions, inbox, permissions, machines } => {
@@ -43,13 +43,14 @@ fn main() {
                 }
                 if args.get(3).is_some_and(|a| a == "start") && !started {
                     started = true;
-                    net.request(Request::Start {
+                    net.request(Request::Start(Box::new(NewSession {
                         machine: args[4].clone(),
                         harness: args[5].clone(),
                         folder: args[6].clone(),
                         prompt: args[7].clone(),
                         client_id: uuid4(random()),
-                    });
+                        ..NewSession::default()
+                    })));
                 }
             }
             News::Session(session) => println!("session {} {:?}", session.number, session.lifecycle),

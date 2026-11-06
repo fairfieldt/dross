@@ -1,7 +1,7 @@
 //! New task: a page in the Tasks section.
-use alloc::{string::{String, ToString}, vec::Vec};
+use alloc::{boxed::Box, string::{String, ToString}, vec::Vec};
 use super::{MAX_INPUT, Shared, list::show_names};
-use crate::{api::Machine, m, net::{News, Request}, route::Route};
+use crate::{api::Machine, endpoints::NewSession, m, net::{News, Request}, route::Route};
 use oscar_ui::{
     Backend, Event, Id, Ui,
     widgets::{Button, Column, Frame, Label, List, Row, Scroll, Stack, TextArea},
@@ -127,7 +127,7 @@ impl NewTask {
 
     fn choose_machine<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, row: usize) {
         let Some(id) = self.machine_ids.get(row).cloned() else { return };
-        let harnesses = shared.machines.iter().find(|m| m.id == id).map_or(Vec::new(), |m| m.harnesses.clone());
+        let harnesses: Vec<String> = shared.machines.iter().find(|m| m.id == id).map_or(Vec::new(), |m| m.harnesses.keys().cloned().collect());
         show_names(ui, self.harness_list, &harnesses, Some(0));
         self.harness = harnesses.first().cloned();
         self.harnesses = harnesses;
@@ -156,6 +156,6 @@ impl NewTask {
             _ => shared.new_id(),
         };
         self.start_id = Some((prompt.clone(), client_id.clone()));
-        shared.ask(Request::Start { machine, harness, folder, prompt, client_id });
+        shared.ask(Request::Start(Box::new(NewSession { machine, harness, folder, prompt, client_id, ..NewSession::default() })));
     }
 }

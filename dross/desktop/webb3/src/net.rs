@@ -2,8 +2,10 @@
 //! at a time, and two event streams, one for the lists and one for the open task. A picture is decoded on a thread of
 //! its own. News goes back through a callback, which wakes the window.
 use alloc::{boxed::Box, collections::VecDeque, string::{String, ToString}, vec::Vec};
-use crate::api::{InboxItem, Item, Machine, Page, Permission, Session, rows};
+use crate::api::{Command, Delta, InboxItem, Item, Machine, Page, Permission, Session, folders, rows, texts};
+use crate::endpoints::{Answer, Answers, Api, NewSession, Step, encoded, get, new_session_json, post, sessions_path};
 use crate::http::{Client, Error, Exchange, Expect, Patience, Reply};
+use crate::rules::TaskFilter;
 use crate::platform::{ANYTHING, Reactor, Receiver, Ringer, Sender, Watch, channel, now, spawn};
 use crate::image;
 use oscar_ui::widgets::Picture;
@@ -14,7 +16,7 @@ use oscar_http::{Connector, Transport};
 
 /// How many transcript entries to read at a time. Tool output can be 64 KiB each.
 pub const PAGE: usize = 60;
-const KINDS: &str = "userMessage,agentMessage,notice,toolCall";
+pub const KINDS: &str = "userMessage,agentMessage,notice,toolCall";
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 /// How often to ask whether a machine has started a task, and how many times.
@@ -23,25 +25,32 @@ const START_POLLS: u32 = 60;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
-    Refresh,
+    /// All the lists, with the tasks narrowed to the filter.
+    Refresh(TaskFilter),
     Watch(Option<String>),
     Open(String),
     Older(String, i64),
     CatchUp(String, i64),
     Send { session: String, text: String, client_id: String },
     Interrupt { session: String, client_id: String },
-    Permission { id: String, decision: &'static str, client_id: String },
+    /// `decision` is the kind of the option chosen, and `answers` are for the questions it came with, if any.
+    Permission { id: String, decision: String, answers: Answers, client_id: String },
     Reply { id: String, body: Value },
     Seen { id: String, revision: i64 },
     Reviewed { session: String, item: String },
     Folders(String),
-    Start { machine: String, harness: String, folder: String, prompt: String, client_id: String },
+    /// Starts a task, and says when it's there.
+    Start(Box<NewSession>),
     /// A picture, by its blob's id. The latest asked for comes first, as a task opens at its end.
     Image(String),
     /// Don't start on the pictures still waiting: their task has closed.
     ForgetImages,
+    /// Anything else there is to ask. See `endpoints`.
+    Api(Api),
 }
 
+// News is sent once and then read: boxing a row or an answer would only make it harder to match on.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
     /// The stream connected, or fell behind: everything may be out of date.
@@ -54,6 +63,23 @@ pub enum News {
     /// The open task's stream connected, or its history was replaced.
     TaskStale(String),
     TaskReset(String),
+    /// Text as a task produces it.
+    Delta(Delta),
+    /// The streams open when the task's stream connected. Text streams that aren't here have ended.
+    Streams { session: String, streams: Vec<Delta> },
+    StreamsEnded { session: String, streams: Vec<String> },
+    /// A command of the open task changed.
+    Command(Command),
+    /// A To-do changed.
+    Todo(String),
+    /// A note changed, by its path.
+    Note(String),
+    /// A post on the board.
+    Post(String),
+    /// A file was shared.
+    File,
+    /// A setting changed, by its key: `webb-display`, `webb-read`…
+    Settings(String),
     Page { session: String, page: Page, older: bool },
     CaughtUp { session: String, page: Page, count: usize },
     Sent,
@@ -66,9 +92,21 @@ pub enum News {
     Image { blob: String, picture: Option<Arc<Picture>> },
     Started(String),
     StartFailed(String),
+    /// What an `Api` request came to.
+    Answer(Answer),
+    /// It didn't work. `status` is the server's, if it got that far, and `why` its words or what went wrong instead.
+    ApiFailed { call: Api, status: Option<u16>, why: String },
     Failed(String),
     Offline(String),
+    /// The server won't do this for this key, which can still do other things.
+    Refused(String),
     SignedOut,
+}
+
+/// The one field of an event's data.
+fn field(data: &str, key: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(data).ok()?;
+    value.get(key)?.as_str().map(str::to_string)
 }
 
 fn list_event(name: &str, data: &str) -> Option<News> {
@@ -76,6 +114,11 @@ fn list_event(name: &str, data: &str) -> Option<News> {
         "hello" | "resync" => Some(News::Stale),
         "session" => serde_json::from_str(data).ok().as_ref().and_then(Session::parse).map(News::Session),
         "inbox" | "permission" | "machine" => Some(News::Changed),
+        "action" => field(data, "id").map(News::Todo),
+        "note" => field(data, "path").map(News::Note),
+        "post" => field(data, "id").map(News::Post),
+        "file" => Some(News::File),
+        "settings" => field(data, "key").map(News::Settings),
         _ => None,
     }
 }
@@ -88,38 +131,24 @@ fn task_event(session: &str, name: &str, data: &str) -> Option<News> {
             let value: Value = serde_json::from_str(data).ok()?;
             Some(News::Item(session.to_string(), Item::parse(&value)?))
         }
+        "session" => serde_json::from_str(data).ok().as_ref().and_then(Session::parse).map(News::Session),
+        "delta" => serde_json::from_str(data).ok().as_ref().and_then(Delta::parse).map(News::Delta),
+        "streams" => {
+            let value: Value = serde_json::from_str(data).ok()?;
+            let streams = rows(&value, "streams").iter().filter_map(Delta::parse).collect();
+            Some(News::Streams { session: session.to_string(), streams })
+        }
+        "streamsEnded" => {
+            let value: Value = serde_json::from_str(data).ok()?;
+            Some(News::StreamsEnded { session: session.to_string(), streams: texts(&value, "streams") })
+        }
+        "command" => serde_json::from_str(data).ok().as_ref().and_then(Command::parse).map(News::Command),
         _ => None,
     }
 }
 
-/// A character for a query string. Ids are `harness:id`, and a path may hold anything.
-fn encoded(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~:".contains(&byte) {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 fn items_path(session: &str, query: &str) -> String {
     format!("/api/sessions/{}/items?{query}&kinds={KINDS}", encoded(session))
-}
-
-/// One request of the server.
-struct Step {
-    method: &'static str,
-    path: String,
-    body: Option<Value>,
-}
-fn get(path: String) -> Step {
-    Step { method: "GET", path, body: None }
-}
-fn post(path: String, body: Value) -> Step {
-    Step { method: "POST", path, body: Some(body) }
 }
 
 /// What the answer to the present step is for.
@@ -138,14 +167,16 @@ enum Job {
     Start,
     /// Waiting for a machine to take the command called this, asking this many more times.
     Starting { name: String, left: u32 },
+    Api(Api),
 }
-const LISTS: [&str; 4] = ["/api/sessions?archived=false&kind=tasks&limit=200", "/api/inbox", "/api/permissions", "/api/machines"];
+/// The lists after the tasks, in the order they're asked for.
+const LISTS: [&str; 3] = ["/api/inbox", "/api/permissions", "/api/machines"];
 
 /// The first step of a request for the work queue.
 fn first_step(request: Request) -> Option<(Job, Step)> {
     Some(match request {
         Request::Watch(_) | Request::Image(_) | Request::ForgetImages => return None,
-        Request::Refresh => (Job::Lists(Vec::new()), get(LISTS[0].to_string())),
+        Request::Refresh(filter) => (Job::Lists(Vec::new()), get(sessions_path(&filter))),
         Request::Open(session) => {
             let path = items_path(&session, &format!("tail={PAGE}"));
             (Job::Page { session, older: false }, get(path))
@@ -166,8 +197,8 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
             let body = json!({"kind": "interrupt", "payload": {}, "clientMessageId": client_id});
             (Job::Quiet, post(format!("/api/sessions/{}/commands", encoded(&session)), body))
         }
-        Request::Permission { id, decision, client_id } => {
-            let body = json!({"decision": decision, "answers": {}, "clientMessageId": client_id});
+        Request::Permission { id, decision, answers, client_id } => {
+            let body = json!({"decision": decision, "answers": answers, "clientMessageId": client_id});
             (Job::Permission, post(format!("/api/permissions/{}", encoded(&id)), body))
         }
         Request::Reply { id, body } => (Job::Reply, post(format!("/api/inbox/{}", encoded(&id)), body)),
@@ -182,9 +213,10 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
             let path = format!("/api/machines/{}/folders", encoded(&machine));
             (Job::Folders(machine), get(path))
         }
-        Request::Start { machine, harness, folder, prompt, client_id } => {
-            let body = json!({"machineId": machine, "harness": harness, "cwd": folder, "prompt": prompt, "model": null, "effort": null, "clientMessageId": client_id});
-            (Job::Start, post(String::from("/api/sessions"), body))
+        Request::Start(new) => (Job::Start, post(String::from("/api/sessions"), new_session_json(&new))),
+        Request::Api(call) => {
+            let step = call.step();
+            (Job::Api(call), step)
         }
     })
 }
@@ -242,7 +274,7 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
     match job {
         Job::Lists(mut all) => {
             all.push(answer?);
-            if let Some(path) = LISTS.get(all.len()) {
+            if let Some(path) = LISTS.get(all.len() - 1) {
                 return Ok(Next::Then(Job::Lists(all), get(path.to_string())));
             }
             tell(lists_news(&all));
@@ -276,14 +308,23 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
                 other?;
             }
         },
-        Job::Folders(machine) => {
-            let value = answer?;
-            let folders = rows(&value, "folders")
-                .iter()
-                .filter_map(|f| f.as_str().map(str::to_string).or_else(|| f.get("path")?.as_str().map(str::to_string)))
-                .collect();
-            tell(News::Folders(machine, folders));
-        }
+        Job::Folders(machine) => tell(News::Folders(machine, folders(&answer?))),
+        Job::Api(call) => match answer {
+            Ok(value) => match call.answer(&value) {
+                Some(said) => tell(News::Answer(said)),
+                None => tell(News::ApiFailed { call: call.forgetful(), status: None, why: String::from("not the answer asked for") }),
+            },
+            Err(e) => {
+                let (status, why) = match &e {
+                    Error::Status(code, words) => (Some(*code), words.clone()),
+                    other => (None, other.to_string()),
+                };
+                tell(News::ApiFailed { call: call.forgetful(), status, why });
+                if e.unauthorized() {
+                    return Err(e);
+                }
+            }
+        },
         job @ (Job::Start | Job::Starting { .. }) => match answer.and_then(|value| start_answer(job, value)) {
             Ok(Ok(session)) => tell(News::Started(session)),
             Ok(Err(next)) => return Ok(next),
@@ -448,6 +489,7 @@ impl<C: Connector + Clone> Core<C> {
                     *slot = None;
                     return;
                 }
+                Err(Error::Status(403, words)) => tell(News::Refused(words)),
                 Err(e) => tell(News::Offline(e.to_string())),
                 Ok(_) => {}
             }
@@ -516,6 +558,7 @@ impl<C: Connector + Clone> Core<C> {
                 self.step_at = Some(later(delay));
             }
             Err(e) if e.unauthorized() => (self.tell)(News::SignedOut),
+            Err(Error::Status(403, words)) => (self.tell)(News::Refused(words)),
             Err(Error::Status(code, words)) => (self.tell)(News::Failed(format!("{code} {words}"))),
             Err(e) => (self.tell)(News::Failed(e.to_string())),
         }
@@ -534,7 +577,8 @@ impl<C: Connector + Clone> Core<C> {
                 }
                 self.step_at = None;
                 let Some((_, step)) = &self.job else { continue };
-                match self.client.begin(step.method, &step.path, step.body.as_ref(), Expect::Json, &self.patience) {
+                let headers: Vec<(&str, &str)> = step.headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+                match self.client.begin_with(step.method, &step.path, step.body.as_ref(), &headers, Expect::Json, &self.patience) {
                     Ok(exchange) => self.work.start(exchange, &mut self.keys),
                     Err(e) => self.step_answered(Err(e)),
                 }

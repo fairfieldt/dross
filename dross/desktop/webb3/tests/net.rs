@@ -2,7 +2,9 @@
 use oscar_http::host::HostNetwork;
 use oscar_webb3::{
     Net, News, Request,
+    endpoints::{Answer as Said, Api, NewSession},
     http::{Client, MAX_EVENT, Patience},
+    rules::{Mode, TaskFilter},
     net::image_path,
 };
 use serde_json::{Value, json};
@@ -29,6 +31,7 @@ type Routes = Arc<Mutex<Vec<(String, Answer)>>>;
 #[derive(Clone)]
 struct Seen {
     line: String,
+    head: String,
     body: String,
     closed: Arc<Mutex<Option<Instant>>>,
 }
@@ -42,7 +45,7 @@ struct Server {
     most_open: Arc<AtomicUsize>,
 }
 
-fn read_request(socket: &mut TcpStream) -> Option<(String, String)> {
+fn read_request(socket: &mut TcpStream) -> Option<(String, String, String)> {
     let mut bytes = Vec::new();
     let mut piece = [0; 65536];
     loop {
@@ -54,7 +57,7 @@ fn read_request(socket: &mut TcpStream) -> Option<(String, String)> {
                 .unwrap_or(0);
             if bytes.len() >= end + 4 + length {
                 let body = String::from_utf8_lossy(&bytes[end + 4..end + 4 + length]).into_owned();
-                return Some((head.lines().next().unwrap().to_string(), body));
+                return Some((head.lines().next().unwrap().to_string(), head.clone(), body));
             }
         }
         let count = socket.read(&mut piece).ok()?;
@@ -80,9 +83,9 @@ impl Server {
                 let mut socket = socket.unwrap();
                 let shared = shared.clone();
                 thread::spawn(move || {
-                    let Some((line, body)) = read_request(&mut socket) else { return };
+                    let Some((line, head, body)) = read_request(&mut socket) else { return };
                     let closed = Arc::new(Mutex::new(None));
-                    shared.seen.lock().unwrap().push(Seen { line: line.clone(), body: body.clone(), closed: closed.clone() });
+                    shared.seen.lock().unwrap().push(Seen { line: line.clone(), head, body: body.clone(), closed: closed.clone() });
                     let open = shared.open.fetch_add(1, Ordering::SeqCst) + 1;
                     shared.most_open.fetch_max(open, Ordering::SeqCst);
                     let route = shared.routes.lock().unwrap().iter().find(|(start, _)| line.starts_with(start.as_str())).map(|(_, a)| a.clone());
@@ -521,7 +524,7 @@ fn a_request_too_big_for_the_sockets_goes_whole_while_the_streams_go_on() {
             let count = socket.peek(&mut first).unwrap();
             if String::from_utf8_lossy(&first[..count]).starts_with("POST") {
                 gate.lock().unwrap().recv().unwrap();
-                let (_, body) = read_request(&mut socket).unwrap();
+                let (_, _, body) = read_request(&mut socket).unwrap();
                 body_seen.lock().unwrap().push(body);
                 json_answer(&mut socket, 200, "{}");
             } else {
@@ -664,13 +667,14 @@ fn a_start_waits_for_its_machine_and_reports_how_that_went() {
     });
     server.route("GET /api/commands/c2", |_, s| json_answer(s, 200, "{\"state\":\"failed\",\"error\":\"no room\"}"));
     let (mut net, news) = server.start();
-    let start = |machine: &str| Request::Start {
+    let start = |machine: &str| Request::Start(Box::new(NewSession {
         machine: machine.into(),
         harness: "h".into(),
         folder: "/".into(),
         prompt: "p".into(),
         client_id: "c".into(),
-    };
+        ..NewSession::default()
+    }));
     let started = |news: &Receiver<News>| until(news, "a start", |n| match n {
         News::Started(session) => Some(Ok(session.clone())),
         News::StartFailed(why) => Some(Err(why.clone())),
@@ -697,14 +701,196 @@ fn lists_come_together_and_any_failure_is_the_whole_refresh_failing() {
     server.route("GET /api/permissions", |_, s| json_answer(s, 200, "{\"permissions\":[]}"));
     server.route("GET /api/machines", |_, s| json_answer(s, 200, "{\"machines\":[{\"id\":\"m\",\"name\":\"m\",\"online\":true}]}"));
     let (mut net, news) = server.start();
-    net.request(Request::Refresh);
+    net.request(Request::Refresh(Default::default()));
     let listed = until(&news, "the lists", |n| match n {
         News::Lists { machines, .. } => Some(machines.len()),
         _ => None,
     });
     assert_eq!(listed, 1);
     server.route("GET /api/permissions", |_, s| json_answer(s, 500, "{\"error\":\"no\"}"));
-    net.request(Request::Refresh);
+    net.request(Request::Refresh(Default::default()));
     assert_eq!(failure(&news), "500 no");
     assert_eq!(server.count("GET /api/machines"), 1);
+}
+
+#[test]
+fn a_request_of_the_api_hears_what_it_asked_for() {
+    let server = Server::new();
+    server.route("GET /api/notes", |_, s| json_answer(s, 200, "{\"notes\":[{\"path\":\"a.md\"}]}"));
+    server.route("POST /api/notes", |_, s| json_answer(s, 200, "{\"note\":{\"path\":\"a.md\",\"version\":2}}"));
+    server.route("DELETE /api/devices/d", |_, s| json_answer(s, 200, "{}"));
+    let (mut net, news) = server.start();
+    net.request(Request::Api(Api::Notes));
+    let notes = until(&news, "the notes", |n| match n {
+        News::Answer(Said::Notes(notes)) => Some(notes.clone()),
+        _ => None,
+    });
+    assert_eq!(notes[0].path, "a.md");
+    net.request(Request::Api(Api::WriteNote { path: "a.md".into(), content: "new".into(), version: 1 }));
+    let version = until(&news, "the note", |n| match n {
+        News::Answer(Said::Note(note)) => Some(note.version),
+        _ => None,
+    });
+    assert_eq!(version, 2);
+    assert_eq!(server.last("POST /api/notes").body, "{\"content\":\"new\",\"path\":\"a.md\",\"version\":1}");
+    net.request(Request::Api(Api::RemoveDevice("d".into())));
+    until(&news, "the removal", |n| matches!(n, News::Answer(Said::Done(Api::RemoveDevice(d))) if d == "d").then_some(()));
+    server.wait_for("DELETE /api/devices/d", 1);
+}
+
+#[test]
+fn a_request_of_the_api_that_fails_says_which_and_why() {
+    let server = Server::new();
+    server.route("POST /api/notes", |_, s| json_answer(s, 409, "{\"error\":\"it changed\"}"));
+    server.route("GET /api/webb", |_, s| json_answer(s, 200, "not json"));
+    server.route("GET /api/mcp", |_, s| json_answer(s, 401, ""));
+    server.route("GET /api/files/f", |_, s| json_answer(s, 200, "{\"not\":\"a file\"}"));
+    let (mut net, news) = server.start();
+    let failed = |news: &Receiver<News>| until(news, "a failure", |n| match n {
+        News::ApiFailed { call, status, why } => Some((call.clone(), *status, why.clone())),
+        _ => None,
+    });
+    let write = Api::WriteNote { path: "a".into(), content: "c".into(), version: 1 };
+    net.request(Request::Api(write.clone()));
+    assert_eq!(failed(&news), (write, Some(409), "it changed".to_string()));
+    net.request(Request::Api(Api::Webb));
+    assert_eq!(failed(&news), (Api::Webb, None, "not JSON".to_string()));
+    net.request(Request::Api(Api::File("f".into())));
+    assert_eq!(failed(&news), (Api::File("f".into()), None, "not the answer asked for".to_string()));
+    // A key that's gone says so too, whatever the request was.
+    net.request(Request::Api(Api::Mcp));
+    assert_eq!(failed(&news).1, Some(401));
+    until(&news, "signing out", |n| matches!(n, News::SignedOut).then_some(()));
+}
+
+#[test]
+fn a_credential_goes_with_its_headers_and_is_not_kept() {
+    let server = Server::new();
+    server.route("POST /api/settings/auth-keys/codex", |_, s| json_answer(s, 428, "{}"));
+    let (mut net, news) = server.start();
+    net.request(Request::Api(Api::SaveAuthKey { provider: "codex".into(), owner: "me".into(), credential: "secret".into() }));
+    let call = until(&news, "the failure", |n| match n {
+        News::ApiFailed { call, status: Some(428), .. } => Some(call.clone()),
+        _ => None,
+    });
+    assert!(!format!("{call:?}").contains("secret"));
+    let sent = server.last("POST /api/settings/auth-keys/codex");
+    assert_eq!(sent.body, "{\"credential\":\"secret\"}");
+    assert!(sent.head.contains("X-Webb3-Auth-Owner: me"), "{}", sent.head);
+    assert!(sent.head.contains("Cache-Control: no-store"), "{}", sent.head);
+    assert!(sent.head.contains("Cookie: webb3_session=k"), "{}", sent.head);
+}
+
+#[test]
+fn a_403_is_about_what_was_asked_and_not_the_key() {
+    let server = Server::new();
+    server.route("GET /api/machines/m", |_, s| json_answer(s, 403, "{\"error\":\"not for you\"}"));
+    server.route("GET /api/settings/auth-keys", |_, s| json_answer(s, 403, "{\"error\":\"not for you\"}"));
+    let fails = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = fails.clone();
+    server.route(LIST_STREAM, move |body, s| {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            json_answer(s, 403, "");
+        } else {
+            hold_stream(body, s);
+        }
+    });
+    let (mut net, news) = server.start();
+    let refused = |news: &Receiver<News>| until(news, "a refusal", |n| match n {
+        News::Refused(why) => Some(why.clone()),
+        News::SignedOut => panic!("a 403 isn't a dead key"),
+        _ => None,
+    });
+    assert_eq!(refused(&news), "");
+    // The stream goes on being tried, unlike one with a dead key.
+    until(&news, "hello", |n| match n {
+        News::Stale => Some(()),
+        News::SignedOut => panic!("a 403 isn't a dead key"),
+        _ => None,
+    });
+    net.request(folders("m"));
+    assert_eq!(refused(&news), "not for you");
+    net.request(Request::Api(Api::AuthKeys));
+    let status = until(&news, "the failure", |n| match n {
+        News::ApiFailed { status, .. } => Some(*status),
+        News::SignedOut => panic!("a 403 isn't a dead key"),
+        _ => None,
+    });
+    assert_eq!(status, Some(403));
+}
+
+#[test]
+fn the_list_stream_says_what_changed() {
+    let server = Server::new();
+    server.route(LIST_STREAM, |_, s| {
+        let _ = write!(s, "{STREAM_HEAD}");
+        for event in [
+            "event: action\ndata: {\"id\":\"t\"}\n\n",
+            "event: note\ndata: {\"path\":\"a.md\"}\n\n",
+            "event: post\ndata: {\"id\":\"p\"}\n\n",
+            "event: file\ndata: {}\n\n",
+            "event: settings\ndata: {\"key\":\"webb-display\"}\n\n",
+            "event: action\ndata: not json\n\n",
+            "event: brand-new\ndata: {}\n\n",
+            "event: hello\ndata: {}\n\n",
+        ] {
+            let _ = chunk(s, event);
+        }
+        until_closed(s);
+    });
+    let (_net, news) = server.start();
+    let heard: Vec<News> = std::iter::from_fn(|| news.recv_timeout(LONG).ok()).take_while(|n| !matches!(n, News::Stale)).collect();
+    assert_eq!(heard, vec![News::Todo("t".into()), News::Note("a.md".into()), News::Post("p".into()), News::File, News::Settings("webb-display".into())]);
+}
+
+#[test]
+fn the_task_stream_says_what_a_task_is_doing() {
+    let server = Server::new();
+    server.route("GET /api/events?sessions=", |_, s| {
+        let _ = write!(s, "{STREAM_HEAD}");
+        for event in [
+            "event: session\ndata: {\"id\":\"a\",\"state\":\"running\"}\n\n",
+            "event: delta\ndata: {\"session\":\"a\",\"stream\":\"x\",\"kind\":\"text\",\"text\":\"hi\",\"off\":0}\n\n",
+            "event: streams\ndata: {\"streams\":[{\"session\":\"a\",\"stream\":\"x\",\"kind\":\"text\",\"text\":\"hi\"}]}\n\n",
+            "event: streamsEnded\ndata: {\"streams\":[\"x\"]}\n\n",
+            "event: command\ndata: {\"id\":\"c\",\"kind\":\"send\",\"state\":\"queued\"}\n\n",
+            "event: hello\ndata: {}\n\n",
+        ] {
+            let _ = chunk(s, event);
+        }
+        until_closed(s);
+    });
+    let (mut net, news) = server.start();
+    net.request(Request::Watch(Some("a".into())));
+    let mut heard = Vec::new();
+    while let Ok(item) = news.recv_timeout(LONG) {
+        if matches!(item, News::TaskStale(_)) {
+            break;
+        }
+        if !matches!(item, News::Stale) {
+            heard.push(item);
+        }
+    }
+    assert!(matches!(&heard[0], News::Session(s) if s.id == "a" && s.state == "running"));
+    assert!(matches!(&heard[1], News::Delta(d) if d.stream == "x" && d.text == "hi" && d.off == Some(0)));
+    assert!(matches!(&heard[2], News::Streams { session, streams } if session == "a" && streams.len() == 1));
+    assert!(matches!(&heard[3], News::StreamsEnded { session, streams } if session == "a" && streams == &["x".to_string()]));
+    assert!(matches!(&heard[4], News::Command(c) if c.id == "c" && c.state == "queued"));
+}
+
+#[test]
+fn a_refresh_lists_the_tasks_of_its_filter() {
+    let server = Server::new();
+    server.route("GET /api/sessions?", |_, s| json_answer(s, 200, "{\"sessions\":[{\"id\":\"a\"}]}"));
+    let (mut net, news) = server.start();
+    net.request(Request::Refresh(TaskFilter { mode: Mode::Agents, query: "x".into(), ..TaskFilter::default() }));
+    let count = until(&news, "the lists", |n| match n {
+        News::Lists { sessions, .. } => Some(sessions.len()),
+        _ => None,
+    });
+    assert_eq!(count, 1);
+    assert_eq!(server.last("GET /api/sessions?").line, "GET /api/sessions?archived=false&kind=agents&limit=200&q=x HTTP/1.1");
+    for later in ["GET /api/inbox ", "GET /api/permissions ", "GET /api/machines "] {
+        assert_eq!(server.count(later), 1, "{later}");
+    }
 }

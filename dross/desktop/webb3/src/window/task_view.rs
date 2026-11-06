@@ -137,7 +137,7 @@ impl TaskPage {
             return true;
         }
         if let Some((_, allow)) = self.ask_choices.iter().find(|(b, _)| id == *b) {
-            shared.ask(Request::Permission { id: allow.id.clone(), decision: allow.decision, client_id: shared.new_id() });
+            shared.ask(Request::Permission { id: allow.id.clone(), decision: allow.decision.to_string(), answers: Default::default(), client_id: shared.new_id() });
             return true;
         }
         false
@@ -281,7 +281,7 @@ impl TaskPage {
         let Some(open) = &self.open else { return };
         let session = shared.sessions.iter().find(|s| s.id == open.id);
         let label = session.map_or(String::new(), Session::label);
-        let (can_send, can_interrupt) = session.map_or((false, false), |s| (s.can_send, s.can_interrupt));
+        let (can_send, can_interrupt) = session.map_or((false, false), |s| (s.control.can.send, s.control.can.interrupt));
         ui.update(self.heading, |heading, _| heading.set_plain(label));
         ui.set_enabled(self.send, can_send);
         ui.set_enabled(self.input, can_send);
@@ -328,8 +328,8 @@ impl TaskPage {
         for permission in pending {
             let row = ui.add(self.asks, Column::new().gap(2));
             ui.add(row, Label::new(m::permission(permission.tool.as_str())));
-            if !permission.detail.is_empty() {
-                ui.add(row, Label::plain(truncated(&permission.detail)).color(QUIET));
+            if !permission.summary.is_empty() {
+                ui.add(row, Label::plain(truncated(&permission.summary)).color(QUIET));
             }
             let buttons = ui.add(row, Row::new().gap(4));
             for (message, decision) in [(m::allow_once(), "allowOnce"), (m::allow_always(), "allowAlways"), (m::deny(), "deny")] {
@@ -464,7 +464,7 @@ impl TaskPage {
     fn send_message<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         let Some(open) = &self.open else { return };
         let id = open.id.clone();
-        if !shared.sessions.iter().any(|s| s.id == id && s.can_send) {
+        if !shared.sessions.iter().any(|s| s.id == id && s.control.can.send) {
             return;
         }
         let Some(text) = ui.get(self.input).map(|i| i.text().to_string()) else { return };

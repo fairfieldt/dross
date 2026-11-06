@@ -22,7 +22,7 @@ impl Tasks {
     pub(super) fn rows<B: Backend>(&self, ui: &Ui<B>, shared: &Shared) -> Vec<Row> {
         let mut rows = Vec::new();
         let mut sessions: Vec<&Session> = shared.sessions.iter().collect();
-        sessions.sort_by(|a, b| a.lifecycle.cmp(&b.lifecycle).then(b.order.cmp(&a.order)));
+        sessions.sort_by(|a, b| a.lifecycle.cmp(&b.lifecycle).then(b.order().cmp(&a.order())));
         let mut group = None;
         for session in sessions {
             if group != Some(session.lifecycle) {

@@ -64,11 +64,11 @@ impl Inbox {
         let mut rows = Vec::new();
         for permission in &shared.permissions {
             let title = ui.intl().format(&m::permission(permission.tool.as_str()));
-            rows.push(ListEntry::item(title, permission.detail.clone(), Route::Permission(permission.id.clone())));
+            rows.push(ListEntry::item(title, permission.summary.clone(), Route::Permission(permission.id.clone())));
         }
         for item in &shared.inbox {
-            let unread = if item.seen { "" } else { "• " };
-            rows.push(ListEntry::item(format!("{unread}{}", first_line(&item.text)), item.from.clone(), Route::Inbox(Some(item.id.clone()))));
+            let unread = if item.seen() { "" } else { "• " };
+            rows.push(ListEntry::item(format!("{unread}{}", first_line(&item.text)), item.from_name().unwrap_or_default(), Route::Inbox(Some(item.id.clone()))));
         }
         rows
     }
@@ -140,7 +140,7 @@ impl Inbox {
         self.choices.clear();
         self.chosen.clear();
 
-        ui.update(self.from, |from, _| from.set_plain(item.from.clone()));
+        ui.update(self.from, |from, _| from.set_plain(item.from_name().unwrap_or_default()));
         ui.update(self.text, |body, _| body.set_plain(truncated(&text::strip_ansi(&item.text))));
         ui.update(self.answer, |answer, cx| answer.set_text(cx, ""));
         let mut wants_text = false;
@@ -163,7 +163,7 @@ impl Inbox {
                 action(ui, self, m::approve(), json!({"action": "approve"}));
                 action(ui, self, m::deny(), json!({"action": "deny"}));
             }
-            _ if item.needs => {
+            _ if item.needs.is_some() => {
                 wants_text = true;
                 action(ui, self, m::reply(), json!({"action": "reply"}));
                 action(ui, self, m::complete(), json!({"action": "dismiss"}));
@@ -176,7 +176,7 @@ impl Inbox {
         } else {
             ui.focus(list);
         }
-        if !item.seen {
+        if !item.seen() {
             shared.ask(Request::Seen { id: item.id.clone(), revision: item.revision });
         }
     }
@@ -188,8 +188,8 @@ impl Inbox {
         ui.add(group, Label::plain(question.text.clone()));
         let row = ui.add(group, Column::new().gap(2));
         for option in &question.options {
-            let button = ui.add(row, Button::plain(option.clone()));
-            self.choices.push((button, Choice { question: question.id.clone(), label: option.clone(), multiple: question.multi }));
+            let button = ui.add(row, Button::plain(option.label.clone()));
+            self.choices.push((button, Choice { question: question.id.clone(), label: option.label.clone(), multiple: question.multi }));
         }
         let chosen = ui.add(group, Label::plain("").color(QUIET));
         self.chosen.insert(question.id.clone(), (chosen, Vec::new()));

@@ -138,7 +138,7 @@ fn main(bootstrap: Handle) -> i32 {
                             }
                             News::Page { page, .. } => println!("webb3: a page of {} items", page.items.len()),
                             News::Image { picture, .. } => println!("webb3: a picture, shown: {}", picture.is_some()),
-                            News::Offline(why) | News::Failed(why) => println!("webb3: {why}"),
+                            News::Offline(why) | News::Failed(why) | News::Refused(why) => println!("webb3: {why}"),
                             News::SignedOut => println!("webb3: the server refused the key"),
                             _ => {}
                         }

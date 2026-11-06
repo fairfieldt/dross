@@ -60,10 +60,10 @@ fn agent(id: &str, ord: i64, text: &str) -> Item {
                         "content": [{"type": "text", "text": text}]})).unwrap()
 }
 fn page_of(session: &str, items: Vec<Item>) -> News {
-    News::Page { session: session.into(), page: Page { epoch: 1, head_seq: 5, has_more: false, items }, older: false }
+    News::Page { session: session.into(), page: Page { epoch: 1, head_seq: 5, has_more: false, items, ..Page::default() }, older: false }
 }
 fn page(items: Vec<Item>, has_more: bool) -> News {
-    News::Page { session: "a".into(), page: Page { epoch: 1, head_seq: 5, has_more, items }, older: false }
+    News::Page { session: "a".into(), page: Page { epoch: 1, head_seq: 5, has_more, items, ..Page::default() }, older: false }
 }
 fn has_label(ui: &mut Ui<Headless>, name: &str) -> bool {
     ui.find(Role::Label, name).is_some()
@@ -338,7 +338,7 @@ fn earlier_messages_load_at_the_top() {
     assert_eq!(use_control(&mut ui, &mut app, "Earlier messages"), vec![Request::Older("a".into(), 5)]);
     app.news(
         &mut ui,
-        News::Page { session: "a".into(), page: Page { epoch: 1, head_seq: 5, has_more: false, items: vec![agent("i1", 1, "Sooner")] }, older: true },
+        News::Page { session: "a".into(), page: Page { epoch: 1, head_seq: 5, has_more: false, items: vec![agent("i1", 1, "Sooner")], ..Page::default() }, older: true },
     );
     assert!(shows(&mut ui, "Sooner") && shows(&mut ui, "Later"));
     let text = transcript_text(&mut ui);
@@ -414,7 +414,7 @@ fn a_permission_is_answered_from_its_task() {
     assert!(has_label(&mut ui, "Permission: Bash"));
     click(&mut ui, "Deny");
     let requests = pump(&mut ui, &mut app);
-    assert!(matches!(requests.as_slice(), [Request::Permission { id, decision: "deny", .. }] if id == "p1"));
+    assert!(matches!(requests.as_slice(), [Request::Permission { id, decision, .. }] if id == "p1" && decision == "deny"));
 }
 
 #[test]
@@ -501,9 +501,9 @@ fn a_new_task_needs_a_machine_a_folder_and_a_prompt() {
     pump(&mut ui, &mut app);
     click(&mut ui, "Start");
     let requests = pump(&mut ui, &mut app);
-    let [Request::Start { machine, harness, folder, prompt, .. }] = requests.as_slice() else { panic!("{requests:?}") };
+    let [Request::Start(new)] = requests.as_slice() else { panic!("{requests:?}") };
     assert_eq!(
-        (machine.as_str(), harness.as_str(), folder.as_str(), prompt.as_str()),
+        (new.machine.as_str(), new.harness.as_str(), new.folder.as_str(), new.prompt.as_str()),
         ("m1", "claude", "/src/x", "Do it")
     );
     app.news(&mut ui, News::Started("new".into()));
@@ -521,11 +521,11 @@ fn a_stale_stream_catches_up_once_at_a_time() {
     assert_eq!(pump(&mut ui, &mut app), vec![Request::CatchUp("a".into(), 5)]);
     app.news(
         &mut ui,
-        News::CaughtUp { session: "a".into(), page: Page { epoch: 1, head_seq: 7, has_more: false, items: vec![agent("i7", 7, "Seven")] }, count: 1 },
+        News::CaughtUp { session: "a".into(), page: Page { epoch: 1, head_seq: 7, has_more: false, items: vec![agent("i7", 7, "Seven")], ..Page::default() }, count: 1 },
     );
     assert_eq!(pump(&mut ui, &mut app), vec![Request::CatchUp("a".into(), 7)]);
     // A replaced history reloads.
-    app.news(&mut ui, News::CaughtUp { session: "a".into(), page: Page { epoch: 2, head_seq: 1, has_more: false, items: vec![] }, count: 0 });
+    app.news(&mut ui, News::CaughtUp { session: "a".into(), page: Page { epoch: 2, head_seq: 1, has_more: false, items: vec![], ..Page::default() }, count: 0 });
     assert_eq!(pump(&mut ui, &mut app), vec![Request::Open("a".into())]);
 }
 

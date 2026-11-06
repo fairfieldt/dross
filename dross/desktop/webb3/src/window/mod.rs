@@ -19,6 +19,7 @@ use crate::http::uuid4;
 use crate::m;
 use crate::net::{News, Request};
 use crate::route::{History, Route, Section};
+use crate::rules::TaskFilter;
 use files::Files;
 use inbox::Inbox;
 use list::Row as ListEntry;
@@ -95,7 +96,7 @@ impl Shared {
             self.refresh_again = true;
         } else {
             self.refreshing = true;
-            self.requests.push(Request::Refresh);
+            self.requests.push(Request::Refresh(TaskFilter::default()));
         }
     }
     fn go_to(&mut self, route: Route) {
@@ -359,6 +360,10 @@ impl App {
             News::Offline(why) => {
                 shared.refreshing = false;
                 shared.say(ui, m::offline(why.as_str()));
+            }
+            News::Refused(_) => {
+                shared.refreshing = false;
+                shared.say(ui, m::refused());
             }
             News::SignedOut => shared.say(ui, m::signed_out()),
             _ => {}
