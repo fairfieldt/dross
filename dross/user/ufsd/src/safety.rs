@@ -24,15 +24,50 @@ const WRITABLE: &str = "userdata";
 /// A LUN holding any of these is not touched again: boot chain and modem state, none of it replaceable from an image alone.
 /// Exact, once lower case and without a slot suffix.
 const LUN_FORBIDDEN: &[&str] = &[
-    "abl", "aop", "bootloader", "cdt", "cmnlib", "cmnlib64", "ddr", "devcfg", "devinfo", "fsc", "fsg", "hyp", "keymaster", "pmic", "qupfw",
-    "rpm", "sdi", "storsec", "tz",
+    "abl",
+    "aop",
+    "bootloader",
+    "cdt",
+    "cmnlib",
+    "cmnlib64",
+    "ddr",
+    "devcfg",
+    "devinfo",
+    "fsc",
+    "fsg",
+    "hyp",
+    "keymaster",
+    "pmic",
+    "qupfw",
+    "rpm",
+    "sdi",
+    "storsec",
+    "tz",
 ];
 /// The same, with any ending.
 const LUN_FORBIDDEN_PREFIXES: &[&str] = &["xbl", "modemst"];
 /// May share a LUN with `userdata`, but are never served themselves.
 const PARTITION_FORBIDDEN: &[&str] = &[
-    "bluetooth", "boot", "dsp", "dtbo", "frp", "keystore", "logo", "mdtp", "mdtpsecapp", "misc", "modem", "oem_stanvbk", "op1", "param",
-    "partition", "persist", "ssd", "system", "vbmeta", "vendor",
+    "bluetooth",
+    "boot",
+    "dsp",
+    "dtbo",
+    "frp",
+    "keystore",
+    "logo",
+    "mdtp",
+    "mdtpsecapp",
+    "misc",
+    "modem",
+    "oem_stanvbk",
+    "op1",
+    "param",
+    "partition",
+    "persist",
+    "ssd",
+    "system",
+    "vbmeta",
+    "vendor",
 ];
 const PARTITION_FORBIDDEN_PREFIXES: &[&str] = &["fw_"];
 
@@ -54,7 +89,9 @@ pub fn forbids_lun(name: &str) -> bool {
 /// Whether this partition may never be served, wherever it is.
 pub fn forbids_partition(name: &str) -> bool {
     let base = normal(name);
-    forbids_lun(name) || PARTITION_FORBIDDEN.contains(&base.as_str()) || PARTITION_FORBIDDEN_PREFIXES.iter().any(|prefix| base.starts_with(prefix))
+    forbids_lun(name)
+        || PARTITION_FORBIDDEN.contains(&base.as_str())
+        || PARTITION_FORBIDDEN_PREFIXES.iter().any(|prefix| base.starts_with(prefix))
 }
 
 /// What was asked for at startup.
@@ -69,7 +106,13 @@ pub struct Selection {
 
 impl Selection {
     /// From the bootstrap's values, unparsed. Anything missing or strange is a refusal, not a default.
-    pub fn from_values(lun: Option<&str>, partition: Option<&str>, start: Option<&str>, count: Option<&str>, writable: Option<&str>) -> Result<Selection> {
+    pub fn from_values(
+        lun: Option<&str>,
+        partition: Option<&str>,
+        start: Option<&str>,
+        count: Option<&str>,
+        writable: Option<&str>,
+    ) -> Result<Selection> {
         let refuse = |what| Error::Refused(Refusal::BadValue(what));
         let (Some(lun), Some(partition)) = (lun, partition) else {
             return Err(Error::Refused(Refusal::NotConfigured));
@@ -196,6 +239,8 @@ impl<H: Hardware, C: DmaMemory, W: DmaMemory> Disk<H, C, W> {
         let partitions = read_table(ufs, blocks, block_size)?;
         let (first, end) = choose(&partitions, selection).map_err(refuse)?;
         ufs.open_fence(Fence { lun, first, end, block_size, writable: selection.writable })?;
+        // The client will map this, and it has seen only tables so far: nothing from outside the view goes with it.
+        ufs.window().write(0, &alloc::vec![0; WINDOW_BYTES]);
         Ok((View { lun, first, blocks: end - first, block_size, writable: selection.writable }, partitions))
     }
 
@@ -324,8 +369,32 @@ mod tests {
     #[test]
     fn forbidden_lun_names_in_every_form() {
         for name in [
-            "xbl_a", "xbl_b", "xbl_config_a", "xbl_config_b", "XBL_A", "xbl", "abl", "abl_a", "abl_b", "ABL_A", "modemst1", "modemst2", "MODEMST1", "fsg",
-            "fsc", "tz_a", "hyp_b", "aop_a", "cdt", "ddr", "devcfg_a", "keymaster_a", "cmnlib_a", "cmnlib64_b", "qupfw_a", "storsec_b",
+            "xbl_a",
+            "xbl_b",
+            "xbl_config_a",
+            "xbl_config_b",
+            "XBL_A",
+            "xbl",
+            "abl",
+            "abl_a",
+            "abl_b",
+            "ABL_A",
+            "modemst1",
+            "modemst2",
+            "MODEMST1",
+            "fsg",
+            "fsc",
+            "tz_a",
+            "hyp_b",
+            "aop_a",
+            "cdt",
+            "ddr",
+            "devcfg_a",
+            "keymaster_a",
+            "cmnlib_a",
+            "cmnlib64_b",
+            "qupfw_a",
+            "storsec_b",
         ] {
             assert!(forbids_lun(name), "{name}");
             assert!(forbids_partition(name), "{name}");
@@ -335,8 +404,26 @@ mod tests {
     #[test]
     fn forbidden_partition_names_that_may_share_a_lun() {
         for name in [
-            "persist", "PERSIST", "persist_a", "boot_a", "boot_b", "dtbo_a", "vbmeta_a", "system_a", "vendor_b", "modem_a", "dsp_a", "frp", "misc", "ssd",
-            "LOGO_a", "oem_stanvbk_a", "fw_4j1ed_a", "keystore", "op1", "param",
+            "persist",
+            "PERSIST",
+            "persist_a",
+            "boot_a",
+            "boot_b",
+            "dtbo_a",
+            "vbmeta_a",
+            "system_a",
+            "vendor_b",
+            "modem_a",
+            "dsp_a",
+            "frp",
+            "misc",
+            "ssd",
+            "LOGO_a",
+            "oem_stanvbk_a",
+            "fw_4j1ed_a",
+            "keystore",
+            "op1",
+            "param",
         ] {
             assert!(forbids_partition(name), "{name}");
             assert!(!forbids_lun(name), "{name}");

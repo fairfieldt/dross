@@ -48,7 +48,7 @@ fn first_blocks(disk: &mut Disk<Registers, Buffer, Buffer>, bytes: usize) -> Vec
 
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("bootstrap");
-    let pci = Pci::new(b.handle("pci").expect("pci"));
+    let pci = Pci::with_timeout(b.handle("pci").expect("pci"), 10_000);
     let device = pci.find_class(PCI_CLASS).and_then(|bdf| pci.open(bdf)).expect("no controller");
     device.enable().expect("enable");
     let registers = device.map_bar(0).expect("registers");

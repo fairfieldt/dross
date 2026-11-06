@@ -65,7 +65,12 @@ impl Server {
 
     /// Serves one request of the given length, which may be longer than the array holds. Nothing in a request reaches
     /// the disk until it is exactly the right shape.
-    pub fn serve<H: Hardware, C: DmaMemory, W: DmaMemory>(&mut self, disk: &mut Disk<H, C, W>, request: &[u8; REQUEST_BYTES], length: usize) -> Reply {
+    pub fn serve<H: Hardware, C: DmaMemory, W: DmaMemory>(
+        &mut self,
+        disk: &mut Disk<H, C, W>,
+        request: &[u8; REQUEST_BYTES],
+        length: usize,
+    ) -> Reply {
         match (length, request[0]) {
             (1, INFO) => {
                 let view = disk.view();

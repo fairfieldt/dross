@@ -42,10 +42,15 @@ fn refusal(rig: &Rig, selection: &Selection) -> Error {
 }
 
 fn scsi_events(rig: &Rig, opcode: u8) -> Vec<(u8, u64, u32)> {
-    rig.fake.borrow().log.iter().filter_map(|&event| match event {
-        Event::Scsi { lun, opcode: seen, lba, count } if seen == opcode => Some((lun, lba, count)),
-        _ => None,
-    }).collect()
+    rig.fake
+        .borrow()
+        .log
+        .iter()
+        .filter_map(|&event| match event {
+            Event::Scsi { lun, opcode: seen, lba, count } if seen == opcode => Some((lun, lba, count)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn pattern(seed: u8, bytes: usize) -> Vec<u8> {
@@ -75,7 +80,12 @@ mod bring_up {
         let log = rig.fake.borrow().log.clone();
         assert_eq!(log[0], Event::Nop);
         assert_eq!(log[1], Event::Query { function: upiu::QUERY_WRITE, opcode: upiu::OP_SET_FLAG, idn: upiu::FLAG_DEVICE_INIT, index: 0 });
-        assert_eq!(log.iter().filter(|&&event| event == Event::Query { function: upiu::QUERY_READ, opcode: upiu::OP_READ_FLAG, idn: 1, index: 0 }).count(), 4);
+        assert_eq!(
+            log.iter()
+                .filter(|&&event| event == Event::Query { function: upiu::QUERY_READ, opcode: upiu::OP_READ_FLAG, idn: 1, index: 0 })
+                .count(),
+            4
+        );
         assert_eq!(ufs.device_info().unwrap().logical_units, 1);
         assert_eq!(ufs.device_info().unwrap().specification, 0x0210);
         let unit = ufs.unit_info(0).unwrap();
@@ -828,6 +838,15 @@ mod safety {
     }
 
     #[test]
+    fn the_window_a_client_gets_holds_nothing_from_outside_its_view() {
+        let rig = Rig::phone();
+        let disk = open(&rig, &userdata(true));
+        let mut window = vec![0xff; WINDOW_BYTES];
+        disk.window().read(0, &mut window);
+        assert!(window.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
     fn opening_reads_only_the_configured_lun_and_writes_nothing() {
         let rig = Rig::phone();
         let before = all_data(&rig);
@@ -1014,7 +1033,9 @@ mod safety {
 
     #[test]
     fn a_sub_range_outside_the_partition_is_refused() {
-        for (start, count) in [(USERDATA - 1, 1), (USERDATA - 1, 2), (USERDATA + USERDATA_BLOCKS, 1), (USERDATA + USERDATA_BLOCKS - 1, 2), (0, 1), (10, 5)] {
+        for (start, count) in
+            [(USERDATA - 1, 1), (USERDATA - 1, 2), (USERDATA + USERDATA_BLOCKS, 1), (USERDATA + USERDATA_BLOCKS - 1, 2), (0, 1), (10, 5)]
+        {
             let rig = Rig::phone();
             let selection = Selection { range: Some((start, count)), ..userdata(true) };
             assert_eq!(refusal(&rig, &selection), Error::Refused(Refusal::BadRange), "{start} {count}");
@@ -1086,6 +1107,23 @@ mod safety {
         assert_eq!(rig.fake.borrow().doorbells, doorbells);
     }
 
+    #[test]
+    fn more_than_the_window_is_a_range_error_however_big_the_view() {
+        let mut luns = BTreeMap::new();
+        luns.insert(0, Lu::new(BLOCK, 1024).with_table(&[("userdata", 6, 999)]));
+        let rig = Rig::with_luns(luns);
+        let mut disk = open(&rig, &userdata(true));
+        let window_blocks = (WINDOW_BYTES / BLOCK) as u32;
+        let doorbells = rig.fake.borrow().doorbells;
+        assert_eq!(disk.write(0, window_blocks + 1), Err(Error::OutOfRange));
+        assert_eq!(disk.read(0, window_blocks + 1), Err(Error::OutOfRange));
+        assert_eq!(rig.fake.borrow().doorbells, doorbells);
+        rig.window.write(0, &vec![0x33; WINDOW_BYTES]);
+        disk.write(0, window_blocks).unwrap();
+        disk.read(0, window_blocks).unwrap();
+        rig.assert_clean();
+    }
+
     /// Requests no client should send and many a broken one might, for as long as a test is willing to run. Every byte
     /// outside the view stays as it was, everything inside is what was written, and the device was asked for nothing else.
     #[test]
@@ -1146,13 +1184,21 @@ mod safety {
             rig.window.write(0, &vec![stamp; bytes]);
             let reply = server.serve(&mut disk, &request, length);
             let status = i64::from_le_bytes(reply.as_bytes()[..8].try_into().unwrap());
-            let valid = length == 13 && opcode == 2 && count != 0 && count as u64 <= window_blocks && lba.checked_add(count as u64).is_some_and(|end| end <= USERDATA_BLOCKS);
+            let valid = length == 13
+                && opcode == 2
+                && count != 0
+                && count as u64 <= window_blocks
+                && lba.checked_add(count as u64).is_some_and(|end| end <= USERDATA_BLOCKS);
             if valid {
                 assert_eq!(status, 0);
                 model[(USERDATA + lba) as usize * BLOCK..][..count as usize * BLOCK].fill(stamp);
                 written += 1;
             } else if opcode == 2 || opcode == 1 {
-                let read_ok = length == 13 && opcode == 1 && count != 0 && count as u64 <= window_blocks && lba.checked_add(count as u64).is_some_and(|end| end <= USERDATA_BLOCKS);
+                let read_ok = length == 13
+                    && opcode == 1
+                    && count != 0
+                    && count as u64 <= window_blocks
+                    && lba.checked_add(count as u64).is_some_and(|end| end <= USERDATA_BLOCKS);
                 if !read_ok {
                     assert_eq!(status, -22, "{opcode} {lba} {count} {length}");
                 }
@@ -1182,10 +1228,19 @@ mod safety {
         let mut ufs = rig.bring_up().unwrap();
         ufs.begin_probe(0).unwrap();
         ufs.set_capacity(256, BLOCK as u32).unwrap();
-        ufs.open_fence(crate::ufs::Fence { lun: 0, first: USERDATA, end: USERDATA + USERDATA_BLOCKS, block_size: BLOCK as u32, writable: true }).unwrap();
+        ufs.open_fence(crate::ufs::Fence {
+            lun: 0,
+            first: USERDATA,
+            end: USERDATA + USERDATA_BLOCKS,
+            block_size: BLOCK as u32,
+            writable: true,
+        })
+        .unwrap();
         let before = all_data(&rig);
         let doorbells = rig.fake.borrow().doorbells;
-        for (lba, count) in [(0, 1), (10, 1), (USERDATA - 1, 1), (USERDATA + USERDATA_BLOCKS, 1), (USERDATA + USERDATA_BLOCKS - 1, 2), (255, 1)] {
+        for (lba, count) in
+            [(0, 1), (10, 1), (USERDATA - 1, 1), (USERDATA + USERDATA_BLOCKS, 1), (USERDATA + USERDATA_BLOCKS - 1, 2), (255, 1)]
+        {
             assert_eq!(ufs.write_blocks(lba, count), Err(Error::Refused(Refusal::Gate)), "{lba} {count}");
             assert_eq!(ufs.read_blocks(lba, count), Err(Error::Refused(Refusal::Gate)), "{lba} {count}");
         }
@@ -1448,7 +1503,6 @@ mod qualcomm {
 
     fn full(rig: &Rig, soc: RecordingSoc) -> crate::Result<TestUfs> {
         let mut platform = Sdm845::new(soc);
-        platform.vote()?;
         platform.prepare_full()?;
         Ufs::bring_up(rig.hci(), rig.control.clone(), rig.window.clone(), &mut platform)
     }
@@ -1460,10 +1514,23 @@ mod qualcomm {
         rig.assert_clean();
         let trace = rig.fake.borrow().trace.borrow().clone();
         let sequence = [
+            "rate Axi 200000000",
+            "rate Unipro 150000000",
+            "rate Ice 300000000",
             "supply Gdsc",
             "supply L20Vcc",
+            "supply L1PhyCore",
+            "supply L26PhyPll",
+            "supply UfsToDdrVote",
+            "supply CpuToUfsVote",
+            "clock Cxo",
             "clock Ahb",
-            "rate Axi 200000000",
+            "clock Axi",
+            "clock AggreAxi",
+            "clock Unipro",
+            "clock Ice",
+            "clock PhyAux",
+            "clock ClkRef",
             "device reset true",
             "delay 15",
             "device reset false",
@@ -1506,12 +1573,27 @@ mod qualcomm {
     }
 
     #[test]
+    fn the_lane_clocks_wait_for_the_phy_that_drives_them() {
+        let (rig, soc) = rig();
+        full(&rig, soc).unwrap();
+        let trace = rig.fake.borrow().trace.borrow().clone();
+        let started = at(&trace, "phy 0xc00=0x1");
+        for clock in ["clock TxSymbol0", "clock RxSymbol0", "clock RxSymbol1"] {
+            assert!(at(&trace, clock) > started, "{clock}");
+            assert!(at(&trace, clock) < at(&trace, "HCE=1"), "{clock}");
+        }
+    }
+
+    #[test]
     fn nothing_touches_a_controller_register_before_its_clock_is_on() {
         let (rig, soc) = rig();
         full(&rig, soc).unwrap();
         let trace = rig.fake.borrow().trace.borrow().clone();
         let ahb = at(&trace, "clock Ahb");
-        let first_register = trace.iter().position(|line| line.starts_with("vendor") || line.starts_with("HCE") || line.starts_with("UIC") || line.starts_with("list")).unwrap();
+        let first_register = trace
+            .iter()
+            .position(|line| line.starts_with("vendor") || line.starts_with("HCE") || line.starts_with("UIC") || line.starts_with("list"))
+            .unwrap();
         assert!(ahb < first_register);
     }
 

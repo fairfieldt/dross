@@ -34,7 +34,12 @@ impl Memory {
     }
     fn new(address: u64, length: usize) -> Memory {
         let lines = length / CACHE_LINE + 1;
-        Memory { view: SplitView::new(address, length), dirty: RefCell::new(vec![false; lines]), skip_flush: Cell::new(None), skip_invalidate: Cell::new(None) }
+        Memory {
+            view: SplitView::new(address, length),
+            dirty: RefCell::new(vec![false; lines]),
+            skip_flush: Cell::new(None),
+            skip_invalidate: Cell::new(None),
+        }
     }
     fn lines(offset: usize, length: usize) -> core::ops::Range<usize> {
         offset / CACHE_LINE..(offset + length).div_ceil(CACHE_LINE)
@@ -642,7 +647,15 @@ impl Fake {
         response[32..32 + descriptor.len()].copy_from_slice(descriptor);
     }
 
-    fn command(&mut self, request: &[u8; 32], direction: u32, total: usize, regions: &[(u64, usize)], fault: Option<Fault>, response: &mut [u8; 512]) {
+    fn command(
+        &mut self,
+        request: &[u8; 32],
+        direction: u32,
+        total: usize,
+        regions: &[(u64, usize)],
+        fault: Option<Fault>,
+        response: &mut [u8; 512],
+    ) {
         response[0] = upiu::RESPONSE;
         let lun = request[2];
         let cdb: [u8; 16] = request[16..32].try_into().unwrap();
@@ -866,7 +879,16 @@ impl Rig {
     /// Sizes are small so that a test can look at every byte. Blocks are 4 KiB.
     pub fn phone() -> Rig {
         let mut luns = BTreeMap::new();
-        luns.insert(0, Lu::new(4096, 256).with_table(&[("ssd", 6, 9), ("persist", 10, 19), ("misc", 20, 29), ("userdata", 30, 199), ("frp", 200, 209)]));
+        luns.insert(
+            0,
+            Lu::new(4096, 256).with_table(&[
+                ("ssd", 6, 9),
+                ("persist", 10, 19),
+                ("misc", 20, 29),
+                ("userdata", 30, 199),
+                ("frp", 200, 209),
+            ]),
+        );
         let mut boot = Lu::new(4096, 64).with_table(&[("xbl_a", 6, 19), ("xbl_config_a", 20, 39)]);
         boot.boot_lun = 1;
         luns.insert(1, boot);

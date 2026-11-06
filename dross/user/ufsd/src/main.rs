@@ -20,9 +20,17 @@ use ufsd::safety::{Disk, Selection};
 use ufsd::ufs::{CONTROL_BYTES, NoPlatform, Ufs, WINDOW_BYTES};
 dross_rt::main!(main);
 
+const PCI_MS: u64 = 10_000;
+
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).expect("ufsd bootstrap");
-    let selection = match Selection::from_values(b.value("lun"), b.value("partition"), b.value("block-start"), b.value("block-count"), b.value("writable")) {
+    let selection = match Selection::from_values(
+        b.value("lun"),
+        b.value("partition"),
+        b.value("block-start"),
+        b.value("block-count"),
+        b.value("writable"),
+    ) {
         Ok(selection) => selection,
         Err(error) => {
             println!("ufsd: refused: {error:?}");
@@ -33,7 +41,7 @@ fn main(boot: Handle) -> i32 {
         println!("ufsd: needs block and pci handles");
         return 1;
     };
-    let pci = Pci::new(pci);
+    let pci = Pci::with_timeout(pci, PCI_MS);
     let device = match pci.find_class(PCI_CLASS).and_then(|bdf| pci.open(bdf)) {
         Ok(device) => device,
         Err(error) => {

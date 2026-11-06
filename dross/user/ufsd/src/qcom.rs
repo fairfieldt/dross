@@ -6,10 +6,10 @@
 //! Left out, as neither needed to reach a device nor safe to write unproven: hardware clock gating, interrupt aggregation
 //! timers, ICE, and Linux's per-vendor device quirks (PA_TACTIVATE and friends), which a real device may turn out to need.
 //!
-//! Whether ABL's state can be inherited is an open question, so both are possible. `vote` is needed either way, since
-//! reading a register with its clock off can hang the bus or reset the phone. Then either `Ufs::inherit`, which touches no
-//! reset, PHY register or attribute, or `prepare_full` and `Ufs::bring_up` with this as its `Platform`. `Handoff` is what to
-//! read to choose. The SMMU stream (`0x100`, mask `0xf`) belongs to the DMA backend, not to this.
+//! Whether ABL's state can be inherited is an open question, so both are possible. Reading a register with its clock off can
+//! hang the bus or reset the phone, so `vote` comes first. Then `Handoff` is what to read to choose: either `Ufs::inherit`,
+//! which touches no reset, PHY register or attribute, or `prepare_full` and `Ufs::bring_up` with this as its `Platform`. The
+//! SMMU stream (`0x100`, mask `0xf`) belongs to the DMA backend, not to this.
 use crate::hci::{Hardware, Hci, PowerMode, State, attr};
 use crate::ufs::Platform;
 use crate::{Error, Result};
@@ -218,11 +218,13 @@ impl<S: Soc> Sdm845<S> {
         Ok(())
     }
 
-    /// Before a full init: the rates of the device tree's fast operating point, and a pulse on the device's reset line.
+    /// Before a full init: the rates of the device tree's fast operating point, which Linux sets before enabling anything,
+    /// the votes, and a pulse on the device's reset line.
     pub fn prepare_full(&mut self) -> Result<()> {
         self.soc.clock_rate(Clock::Axi, CORE_CLOCK_HZ)?;
         self.soc.clock_rate(Clock::Unipro, UNIPRO_CLOCK_HZ)?;
         self.soc.clock_rate(Clock::Ice, ICE_CLOCK_HZ)?;
+        self.vote()?;
         self.soc.device_reset(true)?;
         self.soc.delay_us(DEVICE_RESET_US);
         self.soc.device_reset(false)?;

@@ -5,6 +5,7 @@ make-luns.py DIR                  builds DIR/lun{0..3}.img, with DIR/fs.img as L
 make-luns.py DIR verify           everything outside userdata is as built
 make-luns.py DIR userdata-blocks  prints userdata's size in blocks
 make-luns.py DIR extract          copies userdata to DIR/after.img, for e2fsck
+make-luns.py DIR restore          copies DIR/after.img back
 make-luns.py DIR hash             remembers the images as they are
 make-luns.py DIR unchanged        every byte of them, userdata too, is as remembered
 """
@@ -126,6 +127,11 @@ def main():
         with open(os.path.join(directory, "lun0.img"), "rb") as lun, open(os.path.join(directory, "after.img"), "wb") as out:
             lun.seek(first * BLOCK)
             out.write(lun.read((last - first + 1) * BLOCK))
+    elif action == "restore":
+        first, _ = userdata_range(directory)
+        with open(os.path.join(directory, "lun0.img"), "r+b") as lun, open(os.path.join(directory, "after.img"), "rb") as source:
+            lun.seek(first * BLOCK)
+            lun.write(source.read())
     elif action in ("hash", "unchanged"):
         names = [f"lun{lun}.img" for lun in range(4)]
         found = {name: digest(directory, name, 0, os.path.getsize(os.path.join(directory, name))) for name in names}
