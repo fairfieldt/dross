@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Host-only preflight/command tests; no UART, JTAG or board is accessed."""
+import importlib.util
+import io
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location('run_unmatched', Path(__file__).with_name('run-unmatched.py'))
+RUN = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(RUN)
+
+
+def image(memory_size=4096):
+    payload = bytearray(64)
+    struct.pack_into('<QQ', payload, 8, 0x200000, memory_size)
+    payload[48:56] = b'RISCV\0\0\0'
+    return payload
+
+
+def bundle(names=(b'init',)):
+    data = bytearray(4096 * (len(names) + 1))
+    data[:8] = b'DROSSRV1'
+    struct.pack_into('<Q', data, 8, len(names))
+    for i, name in enumerate(names):
+        start = 16 + 80 * i
+        data[start:start + len(name)] = name
+        struct.pack_into('<QQ', data, start + 64, 4096 * (i + 1), 1)
+    return data
+
+
+class BootHandoffTests(unittest.TestCase):
+    def test_boot_commands_preserve_existing_no_initrd_and_use_hex_raw_size(self):
+        self.assertEqual(RUN.boot_command().encode() + b'\r', b'booti 0x84000000 - 0x88000000\r')
+        self.assertEqual(RUN.boot_command(741376), 'booti 0x84000000 0x90000000:b5000 0x88000000')
+        self.assertEqual(RUN.INITRD_LOAD + 741376, 0x900b5000)
+        for size in (0, -1, RUN.MAX_INITRD + 1):
+            with self.assertRaises(ValueError):
+                RUN.boot_command(size)
+
+    def test_input_files_are_bounded_before_read(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / 'large'
+            with path.open('wb') as out:
+                out.truncate(RUN.MAX_INITRD + 1)
+            with patch.object(Path, 'open') as read:
+                with self.assertRaises(ValueError):
+                    RUN.read_payload(path, RUN.MAX_INITRD, 'initrd')
+                read.assert_not_called()
+            with self.assertRaises(ValueError):
+                RUN.read_payload(root, RUN.MAX_INITRD, 'initrd')
+
+    def test_layout_bounds_and_image_declared_memory_overlap(self):
+        RUN.validate_layout(image())
+        RUN.validate_layout(image(), RUN.MAX_INITRD)
+        for size in (0, -1, RUN.MAX_INITRD + 1):
+            with self.assertRaises(ValueError):
+                RUN.validate_layout(image(), size)
+        with self.assertRaisesRegex(ValueError, 'overlapping'):
+            RUN.validate_layout(image(0x4000000), 741376)
+        for bad in (bytes(63), image(1)):
+            with self.assertRaises(ValueError):
+                RUN.validate_layout(bad, 741376)
+
+    def test_bundle_rejects_entropy_and_invalid_ranges(self):
+        RUN.validate_bundle(bundle())
+        for data in (bundle((b'init', b'entropy.seed')), bundle((b'other',)), bundle((b'init', b'init')), bytes(4096)):
+            with self.assertRaises(ValueError):
+                RUN.validate_bundle(data)
+        for field, value in ((8, 49), (80, 4097), (88, 99999999)):
+            data = bundle()
+            struct.pack_into('<Q', data, field, value)
+            with self.assertRaises(ValueError):
+                RUN.validate_bundle(data)
+        data = bundle((b'init', b'other'))
+        struct.pack_into('<Q', data, 16 + 80 + 64, 4096)
+        with self.assertRaisesRegex(ValueError, 'overlapping'):
+            RUN.validate_bundle(data)
+
+    def test_evidence_collision_symlink_and_tcl_paths_fail_before_writes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            log = root / 'boot.log'
+            paths = RUN.evidence_paths(log, True)
+            self.assertEqual(paths[3], root / 'boot.initrd')
+            self.assertEqual(list(root.iterdir()), [])
+            paths[3].symlink_to(root / 'missing')
+            with self.assertRaises(FileExistsError):
+                RUN.evidence_paths(log, True)
+            with self.assertRaises(ValueError):
+                RUN.evidence_paths(root / 'boot.Image')
+            for text in ('bad{path', 'bad\\path', 'bad\npath'):
+                with self.assertRaises(ValueError):
+                    RUN.evidence_paths(root / text)
+
+    def test_main_rejects_seeded_bundle_and_existing_snapshot_before_hardware(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            kernel, initrd, log = root / 'kernel.Image', root / 'modules', root / 'run.log'
+            kernel.write_bytes(image())
+            args = ['run-unmatched.py', str(kernel), '--initrd', str(initrd), '--port', 'unused', '--log', str(log), '--expect', 'PASS']
+            with patch.object(sys, 'argv', args), patch.object(RUN.os, 'open') as uart, patch.object(RUN, 'run_jtag') as jtag:
+                initrd.write_bytes(bundle((b'init', b'entropy.seed')))
+                with self.assertRaisesRegex(ValueError, 'seedless'):
+                    RUN.main()
+                initrd.write_bytes(bundle())
+                evidence = log.with_suffix('.initrd')
+                evidence.write_bytes(b'preserve')
+                with self.assertRaises(FileExistsError):
+                    RUN.main()
+                self.assertEqual(evidence.read_bytes(), b'preserve')
+                self.assertFalse(log.with_suffix('.Image').exists())
+                uart.assert_not_called()
+                jtag.assert_not_called()
+
+    @unittest.skipUnless(shutil.which('tclsh'), 'Tcl interpreter unavailable')
+    def test_monitor_script_verifies_and_resumes_on_load_or_verify_failure(self):
+        script = RUN.monitor_load_script(Path('/tmp/modules'), RUN.INITRD_LOAD, verify=True)
+        for failure in ('load', 'verify', None):
+            with self.subTest(failure=failure):
+                prefix = 'proc init {} {}; proc targets {args} {}; proc halt {} {}; proc shutdown {} {puts shutdown}; '
+                for operation, command in (('load', 'load_image'), ('verify', 'verify_image')):
+                    body = 'puts ' + operation
+                    if operation == failure:
+                        body += '; error {' + operation + ' failed}'
+                    prefix += 'proc ' + command + ' {args} {' + body + '}; '
+                prefix += 'proc resume {} {puts resumed}; '
+                result = subprocess.run(['tclsh'], input=prefix + 'set code [catch {' + script + '} message]; puts [list $code $message]\n', text=True, capture_output=True, check=True)
+                expected = ['load']
+                if failure != 'load':
+                    expected.append('verify')
+                expected.append('resumed')
+                expected += ['shutdown', '0 {}'] if failure is None else ['1 {' + failure + ' failed}']
+                self.assertEqual(result.stdout.splitlines(), expected)
+        self.assertIn('verify_image {' + str(Path('/tmp/modules').resolve()) + '} 0x90000000 bin', script)
+
+    def test_monitor_timeout_attempts_private_hart_resume(self):
+        calls = []
+        def run(command, **kwargs):
+            calls.append(command)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(command, 1)
+            return subprocess.CompletedProcess(command, 0)
+        with patch.object(RUN.subprocess, 'run', run):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                RUN.run_jtag('config.cfg', io.BytesIO(), 'load command', 1, resume_on_failure=True)
+        self.assertEqual(calls[1][-1], RUN.RESUME_MONITOR)
+
+
+if __name__ == '__main__':
+    unittest.main()
