@@ -3,3 +3,5 @@
 pub mod sd;
 #[cfg(not(test))]
 pub mod native;
+#[cfg(not(test))]
+pub mod probe;

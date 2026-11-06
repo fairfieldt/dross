@@ -61,3 +61,18 @@ Register and protocol references:
 - [Linux SiFive SPI driver](https://github.com/torvalds/linux/blob/master/drivers/spi/spi-sifive.c).
 - [Linux MMC SPI driver](https://github.com/torvalds/linux/blob/master/drivers/mmc/host/mmc_spi.c).
 - [SD Association simplified specifications](https://www.sdcard.org/downloads/pls/).
+
+`rv-file-probe` is a native acceptance client. Install `/storage-probe.txt` in a
+disposable ext4 volume with exact contents `Dross native storage\n` (one trailing
+newline). It reads the file through `dross_rt::protocol::filesystem`, checks size
+and content, and reports `PASS` through its `report` channel.
+
+`probe::FileProbe::launch(account, fsd_elf, probe_elf, partition)` spawns read-only
+fsd and that client. The returned `block()` endpoint must be bound and serviced
+by the caller's USB or SD driver. `poll()` returns `Waiting` or `Passed`; mount
+and client failures are errors. After success, call `request_stop()` and keep
+servicing block requests until `poll_stopped()` returns true. Then
+`finish_nonblocking()` releases its channels and process handles. The caller
+must put an overall deadline around both loops. Do not wait synchronously for
+fsd while leaving its block channel unserved. The helper supplies no PCI, MMIO,
+DMA, or interrupt capabilities to either child.
