@@ -1,5 +1,6 @@
 //! The standard controls.
 mod button;
+mod check;
 mod document;
 mod flex;
 mod frame;
@@ -18,6 +19,7 @@ mod text_area;
 mod tool;
 
 pub use button::Button;
+pub use check::Checkbox;
 pub use document::{Activated, Block, BlockRow, Cell, Document, Section, THUMB_HEIGHT, THUMB_WIDTH};
 pub use flex::{Align, Column, Row};
 pub use frame::Frame;
