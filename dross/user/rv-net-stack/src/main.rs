@@ -60,7 +60,7 @@ fn main(channel: Handle) -> i32 {
     let mut driver_boot = Builder::default()
         .handle("ethernet", driver_endpoint)
         .value("run-ms", run_ms);
-    for name in ["resource/gem", "resource/gem-mgmt", "resource/gem-dma"] {
+    for name in ["resource/gem", "resource/gem-mgmt", "resource/gem-dma", "resource/gem-irq"] {
         let cap = boot.handle(name).expect("device grant");
         driver_boot = driver_boot.handle(
             name,
@@ -68,7 +68,7 @@ fn main(channel: Handle) -> i32 {
                 .expect("narrow device grant"),
         );
     }
-    for key in ["gem", "gem-mgmt", "gem-pclk-hz", "gem-dma-coherent"] {
+    for key in ["gem", "gem-mgmt", "gem-pclk-hz", "gem-dma-coherent", "gem-irq"] {
         driver_boot = driver_boot.value(key, value(&boot, key));
     }
     if let Some(mac) = boot.value("mac") {

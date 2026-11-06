@@ -16,6 +16,7 @@ pub mod reg {
     pub const TBQP: u32 = 0x1c;
     pub const RSR: u32 = 0x20;
     pub const ISR: u32 = 0x24;
+    pub const IER: u32 = 0x28;
     pub const IDR: u32 = 0x2c;
     pub const MAN: u32 = 0x34;
     pub const RXCUT: u32 = 0x44;
@@ -39,6 +40,8 @@ pub mod reg {
     pub const USED: u32 = 1 << 31;
     pub const WRAP: u32 = 1 << 30;
     pub const LAST: u32 = 1 << 15;
+    /// A frame received or sent, and a bus error. `reap` reads and clears them, before looking at the rings.
+    pub const INTERRUPTS: u32 = 1 << 1 | 1 << 7 | 1 << 11;
 }
 /// Comfortably more than two TCP windows of full frames, which at 12 us each arrive faster than the driver can always
 /// be looking: 16 lost more frames than it received, in results/rv64-net-20261106/logs/baseline.log.
@@ -390,6 +393,7 @@ impl<H: Hardware> Gem<H> {
         self.tx_tail = 0;
         self.tx_count = 0;
         self.hw.write(reg::NCR, reg::MPE | reg::TE | reg::RE);
+        self.hw.write(reg::IER, reg::INTERRUPTS);
         self.running = true;
         Ok(())
     }

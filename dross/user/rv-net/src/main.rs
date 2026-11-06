@@ -78,6 +78,62 @@ fn run_boot(boot: &Bootstrap) -> i32 {
         }
     }
 }
+/// What the driver sleeps on: its interrupt and its channel.
+struct Wake {
+    queue: Handle,
+    notification: Handle,
+    irq: Handle,
+    /// The interrupt fired and hasn't been acknowledged. The kernel keeps it masked until it is.
+    fired: bool,
+    rearm: [u64; 2],
+    rearming: usize,
+}
+impl Wake {
+    fn new(boot: &Bootstrap, channel: Option<Handle>) -> Result<Self, Error> {
+        let resource = boot.handle("resource/gem-irq").ok_or(Error::NotFound)?;
+        let source = boot.value_u64("gem-irq").ok_or(Error::InvalidArgs)? as u32;
+        let queue = sys::event_queue_create(4)?;
+        let notification = sys::notify_create()?;
+        let irq = sys::irq_bind(resource, source, notification, 1, 0)?;
+        sys::object_subscribe(queue, notification, dross_abi::event::PENDING, 1)?;
+        if let Some(channel) = channel {
+            use dross_abi::event::{PEER_CLOSED, READABLE};
+            sys::object_subscribe(queue, channel, READABLE | PEER_CLOSED, 2)?;
+        }
+        Ok(Self { queue, notification, irq, fired: false, rearm: [0; 2], rearming: 0 })
+    }
+    /// The rings have been emptied since the last `reap`, so an interrupt from here on is for something new.
+    fn wait(&mut self, deadline: u64) -> Result<(), Error> {
+        if self.fired {
+            self.fired = false;
+            let _ = sys::notify_wait(self.notification, 0);
+            sys::irq_ack(self.irq)?;
+        }
+        let mut events = [dross_abi::event::Event::default(); 2];
+        match sys::event_wait(self.queue, &self.rearm[..self.rearming], &mut events, deadline) {
+            Ok(count) => {
+                self.rearming = count;
+                for (slot, event) in self.rearm.iter_mut().zip(&events[..count]) {
+                    *slot = event.subscription;
+                    self.fired |= event.key == 1;
+                }
+                Ok(())
+            }
+            Err(Error::TimedOut) => {
+                self.rearming = 0;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+impl Drop for Wake {
+    fn drop(&mut self) {
+        let _ = sys::close(self.irq);
+        let _ = sys::close(self.notification);
+        let _ = sys::close(self.queue);
+    }
+}
 fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
     let endpoint = boot.handle("ethernet");
     let ip = boot.value("ipv4").and_then(diagnostic::parse_ipv4);
@@ -92,6 +148,7 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
                 sys::after_ms(10_000)
             }
         });
+    let mut wake = Wake::new(boot, endpoint).map_err(|_| rv_net::Error::DmaFault)?;
     let mut outgoing: VecDeque<Vec<u8>> = VecDeque::new();
     let mut received: VecDeque<Vec<u8>> = VecDeque::new();
     let info = encode(Packet::Info(Info {
@@ -199,7 +256,10 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
         if moved {
             sys::yield_now();
         } else {
-            thread::sleep(Duration::from_nanos(1_000_000));
+            // Queues that are waiting on something else get looked at again soon. The ring has interrupts.
+            let soon = !received.is_empty() || !outgoing.is_empty() || gem.pending_transmit() != 0;
+            let deadline = if soon { sys::after_ms(1) } else { next_link };
+            wake.wait(deadline.min(until)).map_err(|_| rv_net::Error::DmaFault)?;
         }
     }
     // Bounded completion before halt makes a diagnostic TX count meaningful.
