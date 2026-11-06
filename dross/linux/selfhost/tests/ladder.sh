@@ -29,3 +29,4 @@ fi
 cd /src/dross
 step kernel cargo build --offline --release -p dross --target x86_64-unknown-none --config 'target.x86_64-unknown-none.rustflags=["--remap-path-prefix=/src=/s"]'
 sha256sum target/x86_64-unknown-none/release/dross
+sync
