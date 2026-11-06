@@ -63,6 +63,48 @@ pub fn check() {
             libc::MAP_PRIVATE, unreadable.as_raw_fd(), 0), libc::MAP_FAILED);
         assert_eq!(*libc::__errno_location(), libc::EACCES);
     }
+    // A write-only native capability remains usable without granting reads.
+    let write_only = sys::dup(memory, rights::WRITE | rights::MAP | rights::DUPLICATE).unwrap();
+    let writable = unsafe { OwnedFd::from_raw_fd(sys::handle_fd(write_only).unwrap()) };
+    unsafe {
+        let mut byte = 0u8;
+        assert_eq!(
+            libc::pwrite(writable.as_raw_fd(), b"!".as_ptr().cast(), 1, 1),
+            1
+        );
+        assert_eq!((original as *const u8).add(1).read_volatile(), b'!');
+        assert_eq!(
+            libc::pread(writable.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, 0),
+            -1
+        );
+        assert_eq!(*libc::__errno_location(), libc::EBADF);
+    }
+    drop(writable);
+    sys::close(write_only).unwrap();
+    // Notification fd adaptation may consume pending bits but cannot amplify
+    // WAIT into SIGNAL authority, even when the source permits duplication.
+    let notification = sys::notify_create().unwrap();
+    let wait_only = sys::dup(notification, rights::WAIT | rights::DUPLICATE).unwrap();
+    let notified = unsafe { OwnedFd::from_raw_fd(sys::handle_fd(wait_only).unwrap()) };
+    unsafe {
+        assert_eq!(
+            libc::write(notified.as_raw_fd(), 1u64.to_le_bytes().as_ptr().cast(), 8),
+            -1
+        );
+        assert_eq!(*libc::__errno_location(), libc::EBADF);
+    }
+    assert_eq!(sys::notify_wait(notification, 0), Err(Error::TimedOut));
+    sys::notify_signal(notification, 4).unwrap();
+    let mut observed = [0; 8];
+    assert_eq!(
+        unsafe { libc::read(notified.as_raw_fd(), observed.as_mut_ptr().cast(), 8) },
+        8
+    );
+    assert_eq!(u64::from_le_bytes(observed), 1);
+    assert_eq!(sys::notify_wait(notification, 0), Err(Error::TimedOut));
+    drop(notified);
+    sys::close(wait_only).unwrap();
+    sys::close(notification).unwrap();
     drop(unreadable);
     drop(fd);
     sys::close(no_read).unwrap();
