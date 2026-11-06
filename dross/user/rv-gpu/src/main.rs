@@ -9,6 +9,9 @@ fn main(channel: dross_rt::Handle) -> i32 {
                 .prepare_staging(authority)
                 .expect("Cedar GART mapping before bus mastering");
             framebuffer.test_host_staging();
+            framebuffer
+                .prepare_interrupts(resources.platform)
+                .expect("Cedar interrupts");
         }
         0
     })

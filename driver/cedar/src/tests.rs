@@ -124,6 +124,10 @@ impl Io for Mock {
         self.0.borrow_mut().delays += us;
     }
     fn barrier(&mut self) {}
+    fn wait_interrupt(&mut self, us: u32) -> u32 {
+        self.0.borrow_mut().delays += us;
+        us
+    }
 }
 fn start(device: &Rc<RefCell<Device>>) -> Result<Engine<Mock>, Error> {
     let p = device.borrow_mut().memory.as_mut_ptr();

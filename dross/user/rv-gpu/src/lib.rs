@@ -501,6 +501,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         bus:acceleration::BusAuthority::new(PciBroker::from_claimed(host,dbi,config),bdf,ancestors),
         staging:None,
         quarantined:false,
+        interrupt:None,
         acceleration,
         surface,
         width: mode.width as u32,
@@ -560,6 +561,7 @@ pub struct Framebuffer {
     bus:acceleration::BusAuthority,
     staging:Option<acceleration::PinnedMapping>,
     quarantined:bool,
+    interrupt:Option<(pci_broker::MsiVector,Handle,u16,u16)>,
     surface: Mapping,
     pub width: u32,
     pub height: u32,
@@ -606,6 +608,38 @@ impl Framebuffer {
         self.staging=Some(staging);
         Ok(())
     }
+    /// Take fences from the IH ring over MSI. Needs bus mastering, so call this
+    /// after `prepare_staging`. On failure fences stay polled.
+    pub fn prepare_interrupts(&mut self,boot:&Bootstrap)->Result<(),cedar_engine::Error> {
+        if self.staging.is_none() || self.interrupt.is_some() {return Err(cedar_engine::Error(-22));}
+        let notification=sys::notify_create().map_err(|_|cedar_engine::Error(-12))?;
+        let vector=self.bus.broker.msi_vector(boot,notification,1).map_err(|_|cedar_engine::Error(-12))?;
+        let bdf=self.bus.bdf;
+        let (cap,control)={
+            let mut host=self.bus.broker.lock();
+            let mut cap=host.read32(bdf,0x34).unwrap()&0xfc;
+            let mut found=None;
+            for _ in 0..48 {
+                if cap<0x40 {break;}
+                let header=host.read32(bdf,cap as u16).unwrap();
+                if header&255==5 {found=Some((cap as u16,(header>>16) as u16));break;}
+                cap=header>>8&0xfc;
+            }
+            let (cap,control)=found.ok_or(cedar_engine::Error(-19))?;
+            host.write32(bdf,cap+4,vector.address as u32).unwrap();
+            let data=if control&0x80!=0 {host.write32(bdf,cap+8,(vector.address>>32) as u32).unwrap();cap+12}else{cap+8};
+            host.write16(bdf,data,vector.data).unwrap();
+            host.write16(bdf,cap+2,(control&!0x70)|1).unwrap();
+            (cap,control)
+        };
+        self.interrupt=Some((vector,notification,cap,control));
+        self.acceleration.start_interrupts(notification)?;
+        self.acceleration.copy_pages(20<<20,21<<20,1)?;
+        let counts=self.acceleration.interrupt_counts();
+        if counts[0]==0 {return Err(cedar_engine::Error(-110));}
+        println!("rv-gpu: Cedar RLC, IH ring and MSI DMA trap PASS: vector {}, counts {counts:?}",self.interrupt.as_ref().unwrap().0.data);
+        Ok(())
+    }
     pub fn staging_memory(&self)->Option<Handle> { self.staging.as_ref().map(|s|s.memory.memory) }
     /// Correctness-only host DMA acceptance: upload and full readback using
     /// the same pinned RAM/GART mapping the compositor will receive.
@@ -645,6 +679,11 @@ impl Drop for Framebuffer {
         }
         let stopped=self.acceleration.stop();
         self.bus.disable();
+        if let Some((vector,notification,cap,control))=self.interrupt.take() {
+            self.bus.broker.lock().write16(self.bus.bdf,cap+2,control&!1).unwrap();
+            vector.release();
+            sys::close(notification).unwrap();
+        }
         if let Some(staging)=&self.staging {
             // A timeout quarantines backing in the kernel pin ledger.
             if stopped.is_ok() && !self.quarantined {

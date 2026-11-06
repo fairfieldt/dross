@@ -1,8 +1,8 @@
 //! Cedar's synchronous local-VRAM DMA engine, hosted from Linux Radeon C.
 //!
 //! The owner must initialize the ASIC/VRAM first and exclusively own the GPU.
-//! This interface never enables PCI bus mastering, IRQs or shaders. Host DMA
-//! requires an explicit coherent pinned-buffer mapping and owner-managed BME.
+//! This interface never enables PCI bus mastering. Host DMA and interrupts
+//! need an explicit coherent pinned-buffer mapping and owner-managed BME/MSI.
 #![no_std]
 extern crate alloc;
 use alloc::{boxed::Box, vec};
@@ -14,6 +14,15 @@ pub trait Io {
     fn write(&mut self, register: u32, value: u32);
     fn delay_us(&mut self, us: u32);
     fn barrier(&mut self);
+    /// Wait for the interrupt notification or `timeout_us`; return elapsed us.
+    /// Only called after `start_interrupts`.
+    fn wait_interrupt(&mut self, timeout_us: u32) -> u32;
+}
+/// Linux firmware for this chip, unmodified: `driver/linux/firmware/radeon`.
+pub mod firmware {
+    pub static RLC: &[u8; 3072] = include_bytes!("../../linux/firmware/radeon/CEDAR_rlc.bin");
+    pub static PFP: &[u8; 4480] = include_bytes!("../../linux/firmware/radeon/CEDAR_pfp.bin");
+    pub static ME: &[u8; 5504] = include_bytes!("../../linux/firmware/radeon/CEDAR_me.bin");
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Error(pub i32);
@@ -24,6 +33,7 @@ struct Callbacks {
     write: unsafe extern "C" fn(*mut c_void, u32, u32),
     delay: unsafe extern "C" fn(*mut c_void, u32),
     barrier: unsafe extern "C" fn(*mut c_void),
+    wait_interrupt: unsafe extern "C" fn(*mut c_void, u32) -> u32,
 }
 unsafe extern "C" {
     fn cedar_state_size() -> usize;
@@ -41,6 +51,8 @@ unsafe extern "C" {
     fn cedar_map_host(state: *mut c_void, table: *mut u64, table_gpu: u64, bus: u64, bytes: u32) -> i32;
     fn cedar_copy_pages(state: *mut c_void, src: u64, dst: u64, pages: u32) -> i32;
     fn cedar_stop(state: *mut c_void) -> i32;
+    fn cedar_irq_start(state: *mut c_void, rlc: *const u8, ih: *mut u32, ih_gpu: u64) -> i32;
+    fn cedar_irq_stats(state: *mut c_void, out: *mut u32);
 }
 unsafe extern "C" fn read<I: Io>(ctx: *mut c_void, r: u32) -> u32 {
     unsafe { &mut *ctx.cast::<I>() }.read(r)
@@ -53,6 +65,9 @@ unsafe extern "C" fn delay<I: Io>(ctx: *mut c_void, us: u32) {
 }
 unsafe extern "C" fn barrier<I: Io>(ctx: *mut c_void) {
     unsafe { &mut *ctx.cast::<I>() }.barrier();
+}
+unsafe extern "C" fn wait_interrupt<I: Io>(ctx: *mut c_void, us: u32) -> u32 {
+    unsafe { &mut *ctx.cast::<I>() }.wait_interrupt(us)
 }
 
 /// Reserved local VRAM mappings. Ring is 16 KiB, writeback is 4 KiB.
@@ -92,6 +107,7 @@ impl<I: Io> Engine<I> {
             write: write::<I>,
             delay: delay::<I>,
             barrier: barrier::<I>,
+            wait_interrupt: wait_interrupt::<I>,
         };
         let result = unsafe {
             cedar_start(
@@ -110,6 +126,9 @@ impl<I: Io> Engine<I> {
             return Err(Error(result));
         }
         Ok(Self { state, _io: io, running: true })
+    }
+    pub fn io_mut(&mut self) -> &mut I {
+        &mut self._io
     }
     /// Install upstream Radeon GART mapping for one coherent host buffer.
     /// The returned GPU aperture begins at `HOST_APERTURE`.
@@ -133,6 +152,28 @@ impl<I: Io> Engine<I> {
         }
         let result = unsafe { cedar_map_host(self.state.as_mut_ptr().cast(), table.as_ptr(), table_gpu, bus, bytes) };
         if result == 0 { Ok(()) } else { Err(Error(result)) }
+    }
+    /// Start the interrupt handler ring and take fences from interrupts.
+    ///
+    /// # Safety
+    /// `ih` must exclusively map 64 KiB of local VRAM at `ih_gpu`, 256-byte
+    /// aligned and disjoint from everything else, for this engine's lifetime.
+    /// The owner must already have enabled the function's MSI and bus
+    /// mastering, with a route that `Io::wait_interrupt` wakes on.
+    pub unsafe fn start_interrupts(&mut self, ih: NonNull<u32>, ih_gpu: u64) -> Result<(), Error> {
+        if !self.running {
+            return Err(Error(-5));
+        }
+        let result = unsafe {
+            cedar_irq_start(self.state.as_mut_ptr().cast(), firmware::RLC.as_ptr(), ih.as_ptr(), ih_gpu)
+        };
+        if result == 0 { Ok(()) } else { Err(Error(result)) }
+    }
+    /// Interrupt vectors seen: DMA trap, CP end of pipe, other, missed.
+    pub fn interrupt_counts(&mut self) -> [u32; 4] {
+        let mut out = [0; 4];
+        unsafe { cedar_irq_stats(self.state.as_mut_ptr().cast(), out.as_mut_ptr()) };
+        out
     }
     /// Copy disjoint, page-aligned VRAM ranges. Each submission is at most
     /// 1 MiB and completes before the next starts. Reserved engine pages and
