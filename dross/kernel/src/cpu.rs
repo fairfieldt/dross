@@ -3,7 +3,7 @@
 
 use core::arch::x86_64::__cpuid_count;
 use core::fmt;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS, FS, GS};
 use x86_64::instructions::tables::{lidt, load_tss};
 use x86_64::registers::control::{Cr4, Cr4Flags};
@@ -250,8 +250,11 @@ pub fn xsave_size() -> usize {
 }
 
 /// The components saved and restored on every switch between user threads.
+static XSAVE_MASK: AtomicU64 = AtomicU64::new(0);
+/// Read at every switch, so not from CPUID, which takes five slow serializing instructions (and VM exits).
+#[inline]
 pub fn xsave_mask() -> u64 {
-    if Features::detect().avx { 0b111 } else { 0b11 }
+    XSAVE_MASK.load(Ordering::Relaxed)
 }
 
 /// Extended state for user code: SSE and, where present, AVX, saved with XSAVE.
@@ -259,7 +262,8 @@ fn init_fpu(index:u32) {
     // SAFETY: enabling FXSR/XMM exceptions/XSAVE in CR4, then XCR0 with the components the CPU has.
     unsafe {
         Cr4::update(|f| *f |= Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE | Cr4Flags::OSXSAVE);
-        let mask = xsave_mask();
+        let mask = if Features::detect().avx { 0b111 } else { 0b11 };
+        XSAVE_MASK.store(mask, Ordering::Relaxed);
         core::arch::asm!("xsetbv", in("ecx") 0, in("eax") mask as u32, in("edx") (mask >> 32) as u32);
         cache::initialize(index);
     }
