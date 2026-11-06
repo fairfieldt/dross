@@ -133,3 +133,33 @@ fn mirrored_pseudo_locale_runs_right_to_left_with_values_their_own_way() {
 fn a_pseudo_locale_wanted_second_is_still_found() {
     assert_eq!(Intl::new(&["de", "en-XA"]).format(&m::save()), "[Šåṽé]");
 }
+
+#[test]
+fn sorting_follows_the_language_not_the_bytes() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let en = Intl::new(&["en"]);
+    assert_eq!(en.compare("apple", "Banana"), Less, "bytes put capitals first");
+    assert_eq!(en.compare("résumé", "rosé"), Less, "bytes put accents last");
+    assert_eq!(en.compare("same", "same"), Equal);
+    assert_eq!(en.compare("z", "ä"), Greater);
+    // In Swedish, ä is a letter after z.
+    assert_eq!(Intl::new(&["sv"]).compare("z", "ä"), Less);
+    assert_eq!(Intl::new(&["de"]).compare("z", "ä"), Greater);
+    // The next language is used if the first can't be read, and root sorting if none can.
+    assert_eq!(Intl::new(&["not a locale!", "sv"]).compare("z", "ä"), Less);
+    assert_eq!(Intl::new(&[]).compare("apple", "Banana"), Less);
+    assert_eq!(Intl::new(&["en-XA"]).compare("apple", "Banana"), Less);
+}
+
+#[test]
+fn case_follows_the_language() {
+    let en = Intl::new(&["en"]);
+    assert_eq!(en.uppercase("file"), "FILE");
+    assert_eq!(en.lowercase("FILE"), "file");
+    assert_eq!(en.uppercase("Straße"), "STRASSE", "one scalar can become two");
+    let tr = Intl::new(&["tr"]);
+    assert_eq!(tr.uppercase("file"), "FİLE");
+    assert_eq!(tr.lowercase("FILE"), "fıle");
+    assert_eq!(Intl::new(&["el"]).uppercase("άμα"), "ΑΜΑ", "Greek drops the accent");
+    assert_eq!(Intl::new(&[]).uppercase("file"), "FILE");
+}

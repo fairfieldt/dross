@@ -30,7 +30,7 @@ Japanese or Chinese input method. The design leaves room for each of these.
 | Pointer | Both buttons and the wheel; touch arrives as the pointer | More cursor shapes, enter and leave, gestures |
 | Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`; popups drawn inside their window | Popups past the window, related and modal windows, programs asking for a size |
 | Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
-| Locale | Preferences, catalogs, plurals, numbers and pseudo-locales; most controls mirror | Dates, collation, case mapping, the window server's direction flag |
+| Locale | Preferences, catalogs, plurals, numbers, sorting, case mapping and pseudo-locales; most controls mirror | Dates, the window server's direction flag |
 
 ## Architecture
 
@@ -472,7 +472,11 @@ mapping. Sizes with all locales' compiled data on the native target:
 | Dates, one format set | 0.82 MiB |
 | Plurals, numbers, case mapping, collator, one date set | 1.97 MiB |
 
-Each program pays only for what it calls. With text, a full-featured program is about
+Each program pays only for what it calls. `Intl::compare` took Scrawl, the one program that sorts,
+through `FileDialog`, up by 1.15 MiB to 7.3 MiB. Other toolkit programs hold none of the collator's
+code or data, but grew 10 to 13 KiB of 5.2 to 7.3 MiB because Cargo unifies features: `icu_collator`
+turns on smallvec's `union`, which alone accounts for the growth. Programs without the toolkit didn't
+change. With text, a full-featured program is about
 7 MiB before the toolkit's own code. The `complex-scripts` dictionaries, at 2.9 MiB of that, are the obvious
 data to move into a shared `Memory` object if per-program size becomes a problem.
 

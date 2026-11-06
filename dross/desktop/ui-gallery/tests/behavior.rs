@@ -1550,3 +1550,19 @@ mod reachable {
         assert!(first.backend().clock >= deadline);
     }
 }
+
+#[test]
+fn the_file_dialog_sorts_as_the_language_does() {
+    use oscar_ui::{FileDialog, FileEntry};
+    let listed = |locale: &str| {
+        let mut ui = open(locale);
+        let mut dialog = FileDialog::open(&mut ui);
+        let file = |name: &str| FileEntry { name: name.into(), is_directory: false };
+        let folder = FileEntry { name: "zoo".into(), is_directory: true };
+        let entries = vec![file("zebra"), file("Apple"), file("äpple"), folder, file("apple"), file("banana")];
+        dialog.show(&mut ui, "", entries);
+        ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().name
+    };
+    assert_eq!(listed("en"), "zoo/\napple\nApple\näpple\nbanana\nzebra");
+    assert_eq!(listed("sv"), "zoo/\napple\nApple\nbanana\nzebra\näpple");
+}

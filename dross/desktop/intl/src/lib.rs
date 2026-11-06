@@ -6,9 +6,12 @@
 extern crate alloc;
 
 use alloc::{string::String, vec::Vec};
+use core::{cell::OnceCell, cmp::Ordering};
 use fixed_decimal::Decimal;
+use icu_casemap::CaseMapperBorrowed;
+use icu_collator::{CollatorBorrowed, options::CollatorOptions};
 use icu_decimal::DecimalFormatter;
-use icu_locale_core::Locale;
+use icu_locale_core::{LanguageIdentifier, Locale};
 use icu_plurals::{PluralCategory, PluralRules};
 use writeable::Writeable;
 
@@ -71,6 +74,8 @@ pub struct Intl {
     tongues: Vec<Tongue>,
     english: Tongue,
     direction: Dir,
+    /// Made when first asked for, so that a program that never sorts doesn't carry its data.
+    collator: OnceCell<Option<CollatorBorrowed<'static>>>,
 }
 
 /// Each tag, then what remains as subtags are removed: `ar-EG` then `ar`.
@@ -103,6 +108,7 @@ impl Intl {
             tongues,
             english: Tongue::new("en"),
             direction: direction_of(first),
+            collator: OnceCell::new(),
         }
     }
 
@@ -113,6 +119,37 @@ impl Intl {
     /// The most wanted language, for shaping and line breaking of interface text.
     pub fn language(&self) -> &str {
         self.tongues.first().map_or("en", |t| &t.tag)
+    }
+
+    /// The first language with a usable tag, for what depends on the language itself.
+    fn locale(&self) -> Option<Locale> {
+        self.tongues.iter().find_map(|t| Locale::try_from_str(&t.tag).ok())
+    }
+
+    /// How two strings sort for this user, never by bytes. A program that doesn't call this doesn't
+    /// pay for the collator's data, about 1.2 MiB. Strings that differ can compare equal, so a list
+    /// that must keep one order breaks the tie itself.
+    pub fn compare(&self, a: &str, b: &str) -> Ordering {
+        let collator = self.collator.get_or_init(|| {
+            let wanted = self.locale().as_ref().map_or(Default::default(), Into::into);
+            CollatorBorrowed::try_new(wanted, CollatorOptions::default()).ok()
+        });
+        // Compiled data has an answer for every locale, if only the root's.
+        collator.as_ref().map_or_else(|| a.cmp(b), |c| c.compare(a, b))
+    }
+
+    fn language_id(&self) -> LanguageIdentifier {
+        self.locale().map_or(LanguageIdentifier::UNKNOWN, |l| l.id)
+    }
+
+    /// In capitals, as this user's language writes them: Turkish `i` becomes `İ`.
+    pub fn uppercase(&self, text: &str) -> String {
+        CaseMapperBorrowed::new().uppercase_to_string(text, &self.language_id()).into_owned()
+    }
+
+    /// Without capitals, as this user's language writes it: Turkish `I` becomes `ı`.
+    pub fn lowercase(&self, text: &str) -> String {
+        CaseMapperBorrowed::new().lowercase_to_string(text, &self.language_id()).into_owned()
     }
 
     /// The message in the first preferred language that has it, else English. A damaged catalog

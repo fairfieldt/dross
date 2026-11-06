@@ -114,9 +114,14 @@ impl FileDialog {
             only.is_empty() || only.contains(&extension.as_str())
         };
         entries.retain(|entry| !entry.name.starts_with('.') && (entry.is_directory || wanted(&entry.name)));
-        // Until oscar-intl has a collator.
-        #[allow(clippy::disallowed_methods)]
-        entries.sort_by_key(|entry| (!entry.is_directory, entry.name.to_lowercase()));
+        // Names the language can't tell apart still keep one order.
+        let intl = window.intl();
+        entries.sort_by(|a, b| {
+            (!a.is_directory)
+                .cmp(&!b.is_directory)
+                .then_with(|| intl.compare(&a.name, &b.name))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         if !folder.is_empty() {
             entries.insert(0, FileEntry { name: String::from(".."), is_directory: true });
         }

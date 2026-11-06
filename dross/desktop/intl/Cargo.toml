@@ -3,12 +3,14 @@ name = "oscar-intl"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Locale, message catalogs, numbers and plurals"
+description = "Locale, message catalogs, numbers, plurals, sorting and case"
 
 [dependencies]
 icu_locale_core = { version = "2", default-features = false, features = ["alloc"] }
 icu_plurals = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_decimal = { version = "2", default-features = false, features = ["compiled_data"] }
+icu_collator = { version = "2", default-features = false, features = ["compiled_data"] }
+icu_casemap = { version = "2", default-features = false, features = ["compiled_data"] }
 fixed_decimal = { version = "0.7", default-features = false }
 writeable = { version = "0.6", default-features = false }
 
