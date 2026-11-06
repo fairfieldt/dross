@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).parent))
 SPEC = importlib.util.spec_from_file_location('run_unmatched', Path(__file__).with_name('run-unmatched.py'))
 RUN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUN)
@@ -102,6 +103,7 @@ class BootHandoffTests(unittest.TestCase):
             log = root / 'boot.log'
             paths = RUN.evidence_paths(log, True)
             self.assertEqual(paths[3], root / 'boot.initrd')
+            self.assertEqual(paths[4], root / 'boot.server.log')
             self.assertEqual(list(root.iterdir()), [])
             paths[3].symlink_to(root / 'missing')
             with self.assertRaises(FileExistsError):
@@ -112,13 +114,28 @@ class BootHandoffTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     RUN.evidence_paths(root / text)
 
+    def test_private_keys_are_refused_before_serving(self):
+        RUN.netboot.check_public(b'-----BEGIN PRIVATE KEY----- is just a string in a library', 'Image')
+        key = b'-----BEGIN OPENSSH PRIVATE KEY-----\n' + b'A' * 70
+        with self.assertRaisesRegex(ValueError, 'private key'):
+            RUN.netboot.check_public(b'x' + key, 'Image')
+
+    def test_seed_command_and_readback(self):
+        seed = bytes(range(1, 33))
+        self.assertTrue(RUN.netboot.seed_command(seed).startswith('fdt set /chosen rng-seed [01 02 03 '))
+        self.assertTrue(RUN.netboot.seed_command(seed).endswith(' 20]'))
+        cells = b' '.join(b'0x' + seed[i:i + 4].hex().encode() for i in range(0, 32, 4))
+        self.assertTrue(RUN.netboot.readback_matches(b'rng-seed = <' + cells + b'>', seed))
+        self.assertFalse(RUN.netboot.readback_matches(b'rng-seed = <' + cells + b'>', bytes(32)))
+        self.assertFalse(RUN.netboot.readback_matches(b'not found', seed))
+
     def test_main_rejects_seeded_bundle_and_existing_snapshot_before_hardware(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             kernel, initrd, log = root / 'kernel.Image', root / 'modules', root / 'run.log'
             kernel.write_bytes(image())
             args = ['run-unmatched.py', str(kernel), '--initrd', str(initrd), '--port', 'unused', '--log', str(log), '--expect', 'PASS']
-            with patch.object(sys, 'argv', args), patch.object(RUN.os, 'open') as uart, patch.object(RUN, 'run_jtag') as jtag:
+            with patch.object(sys, 'argv', args), patch.object(RUN.netboot.os, 'open') as uart, patch.object(RUN, 'run_jtag') as jtag:
                 initrd.write_bytes(bundle((b'init', b'entropy.seed')))
                 with self.assertRaisesRegex(ValueError, 'seedless'):
                     RUN.main()
