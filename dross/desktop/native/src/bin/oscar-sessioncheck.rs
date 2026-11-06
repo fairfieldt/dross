@@ -454,20 +454,20 @@ fn main(handle: Handle) -> i32 {
         owner.diagnostic.trace.pci_close_status = sys::close(pci).err().map_or(0, |e| e as i64);
     }
     let result = start(&b, &mut owner).and_then(|()| interaction(&b, &mut owner));
-    if let Err(error) = result {
-        if let Some(frame) = owner.diagnostic.fail(error as i64) {
+    if let Err(error) = result
+        && let Some(frame) = owner.diagnostic.fail(error as i64)
+    {
+        println!(
+            "sessioncheck: FIRST_ERROR before cleanup propagated={error:?} source={:?} context={frame:?}",
+            Error::from_status(frame.source)
+        );
+        if frame.site.bridge_transport()
+            && let Some(process) = owner.pty
+        {
             println!(
-                "sessioncheck: FIRST_ERROR before cleanup propagated={error:?} source={:?} context={frame:?}",
-                Error::from_status(frame.source)
+                "sessioncheck: bridge-origin process {process:?} pre-cleanup status {:?}",
+                sys::process_wait(process, 0)
             );
-            if frame.site.bridge_transport() {
-                if let Some(process) = owner.pty {
-                    println!(
-                        "sessioncheck: bridge-origin process {process:?} pre-cleanup status {:?}",
-                        sys::process_wait(process, 0)
-                    );
-                }
-            }
         }
     }
     let cleanup = owner.cleanup();

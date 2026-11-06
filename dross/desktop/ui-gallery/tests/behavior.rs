@@ -811,7 +811,9 @@ mod controls {
         assert_eq!(ui.backend().pixels, ui.canvas().pixels());
     }
 
-    fn tabs() -> (Ui<Headless>, oscar_ui::Id<TabBar>, oscar_ui::Id<Stack>, oscar_ui::Id<TextArea>, oscar_ui::Id<TextArea>) {
+    type Tabs = (Ui<Headless>, oscar_ui::Id<TabBar>, oscar_ui::Id<Stack>, oscar_ui::Id<TextArea>, oscar_ui::Id<TextArea>);
+
+    fn tabs() -> Tabs {
         let mut ui = open("en");
         let root = ui.root();
         let bar = ui.add(root, TabBar::new().with_new_button(m::new_tab()));

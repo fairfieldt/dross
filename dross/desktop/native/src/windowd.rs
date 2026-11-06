@@ -116,40 +116,39 @@ fn queue_with(
         if let Some(c) = connections
             .iter_mut()
             .find(|c| c.id == delivery.client && !c.dead)
+            && pending_room_with(c, send, delivery_kind(&delivery.packet.message))
         {
-            if pending_room_with(c, send, delivery_kind(&delivery.packet.message)) {
-                let shape = match delivery.packet.message {
-                    Message::CreatedShared { width, height } => Some((0, width, height)),
-                    Message::Configure {
-                        generation,
-                        width,
-                        height,
-                    } => Some((generation, width, height)),
-                    _ => None,
-                };
-                let memory = match shape {
-                    Some((generation, width, height)) => {
-                        match Surface::new(delivery.packet.window, generation, width, height) {
-                            Ok((surface, client)) => {
-                                c.surfaces.push(surface);
-                                Some(client)
-                            }
-                            Err(_) => {
-                                mark_dead(c, CloseReason::Surface);
-                                continue;
-                            }
+            let shape = match delivery.packet.message {
+                Message::CreatedShared { width, height } => Some((0, width, height)),
+                Message::Configure {
+                    generation,
+                    width,
+                    height,
+                } => Some((generation, width, height)),
+                _ => None,
+            };
+            let memory = match shape {
+                Some((generation, width, height)) => {
+                    match Surface::new(delivery.packet.window, generation, width, height) {
+                        Ok((surface, client)) => {
+                            c.surfaces.push(surface);
+                            Some(client)
+                        }
+                        Err(_) => {
+                            mark_dead(c, CloseReason::Surface);
+                            continue;
                         }
                     }
-                    None => None,
-                };
-                if matches!(delivery.packet.message, Message::Closed) {
-                    c.surfaces.retain(|s| s.window != delivery.packet.window);
                 }
-                c.pending.push_back(Pending {
-                    packet: delivery.packet,
-                    memory,
-                });
+                None => None,
+            };
+            if matches!(delivery.packet.message, Message::Closed) {
+                c.surfaces.retain(|s| s.window != delivery.packet.window);
             }
+            c.pending.push_back(Pending {
+                packet: delivery.packet,
+                memory,
+            });
         }
     }
 }
