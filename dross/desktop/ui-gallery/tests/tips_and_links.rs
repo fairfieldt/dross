@@ -171,17 +171,14 @@ fn a_link_with_too_little_room_says_what_fits_and_the_rest_in_a_tooltip() {
     let mut ui = open("en");
     let root = ui.root();
     let row = ui.add(root, Row::new());
-    let space = ui.add(row, Row::new());
-    ui.set_min_size(space, 40, 0);
-    let words = "A link with a great many more words than will ever fit in its room";
-    let button = ui.add(row, Button::plain(words).link());
-    ui.set_min_size(row, 0, 20);
-    ui.update(row, |_, _| {});
+    let words = "A link with more words than its room can hold. ".repeat(4);
+    let button = ui.add(row, Button::plain(words.clone()).link());
+    ui.set_flex(button, 1);
     ui.frame().unwrap();
     let rect = rect_of(&mut ui, button);
     assert!(rect.w <= oscar_ui_gallery::WIDTH, "{rect:?}");
     rest_on(&mut ui, rect);
-    assert_eq!(ui.tooltip(), Some(words), "cut short, so it says the rest");
+    assert_eq!(ui.tooltip(), Some(words.as_str()), "cut short, so it says the rest");
 }
 
 #[test]
