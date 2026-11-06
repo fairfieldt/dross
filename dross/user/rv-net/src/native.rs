@@ -92,9 +92,7 @@ impl Native {
         if boot.value("gem-dma-coherent") != Some("1") {
             return Err(Error::AccessDenied);
         }
-        let resource = boot
-            .handle("resource/gem-dma")
-            .ok_or(Error::NotFound)?;
+        let resource = boot.handle("resource/gem-dma").ok_or(Error::NotFound)?;
         let (memory, physical) = sys::dma_buffer_create(resource, DMA_BYTES as u64)?;
         match sys::vm_map(memory, 0, DMA_BYTES as u64, 0, vm::READ | vm::WRITE) {
             Ok(at) => {
@@ -212,17 +210,18 @@ pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
 
 /// A standalone native init receives the kernel's stable execution-test message
 /// before platform resources. A supervised service receives named bootstrap only.
-pub fn read_bootstrap(channel: Handle) -> Result<Bootstrap, Error> {
+pub fn read_bootstrap(channel: Handle) -> Result<(Bootstrap, Option<Handle>), Error> {
     let mut bytes = vec![0; dross_abi::MSG_BYTES];
     let mut handles = vec![Handle(0); dross_abi::MSG_HANDLES];
     let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, dross_rt::FOREVER)?;
     if n == 16 && nh == 4 && bytes[..n].contains(&0) {
-        for &handle in &handles[..nh] {
-            sys::close(handle)?;
+        let system = handles[1];
+        for index in [0, 2, 3] {
+            sys::close(handles[index])?;
         }
-        return Bootstrap::read(channel);
+        return Bootstrap::read(channel).map(|boot| (boot, Some(system)));
     }
-    parse_bootstrap(&bytes[..n], &handles[..nh])
+    parse_bootstrap(&bytes[..n], &handles[..nh]).map(|boot| (boot, None))
 }
 fn parse_bootstrap(bytes: &[u8], handles: &[Handle]) -> Result<Bootstrap, Error> {
     let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgs)?;

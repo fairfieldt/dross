@@ -10,8 +10,18 @@ use rv_net::{
 };
 dross_rt::main!(main);
 fn main(channel: Handle) -> i32 {
-    let boot = read_bootstrap(channel).expect("GEM bootstrap");
-    let hw = Native::map(&boot).expect("GEM MMIO grants");
+    let (boot, system) = read_bootstrap(channel).expect("GEM bootstrap");
+    let code = run_boot(&boot);
+    if code == 0 {
+        println!("rv-net: native controller and DMA reclamation PASS");
+    }
+    if let Some(system) = system {
+        sys::system_exit(system, code as u64);
+    }
+    code
+}
+fn run_boot(boot: &Bootstrap) -> i32 {
+    let hw = Native::map(boot).expect("GEM MMIO grants");
     let mut gem = Gem::probe(
         hw,
         boot.value_u64("gem-pclk-hz").expect("validated GEM clock"),
@@ -37,11 +47,11 @@ fn main(channel: Handle) -> i32 {
         gem.negotiated.full_duplex,
         gem.hardware().management_status()
     );
-    if let Err(e) = gem.hardware_mut().allocate(&boot) {
+    if let Err(e) = gem.hardware_mut().allocate(boot) {
         println!("rv-net: DMA not enabled: {e:?}");
         return 2;
     }
-    let result = run(&mut gem, &boot);
+    let result = run(&mut gem, boot);
     if let Err(e) = gem.stop() {
         println!("rv-net: halt failed {e:?}; DMA pin retained");
         return 3;
