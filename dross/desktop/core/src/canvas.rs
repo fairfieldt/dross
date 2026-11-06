@@ -9,6 +9,22 @@ pub fn char_w() -> i32 {
     get_raster_width(FontWeight::Regular, RasterHeight::Size16) as i32
 }
 
+/// What the bitmap font shows for a letter it doesn't have, as any other font's `.notdef` is: a box in the letter's place.
+pub fn notdef_box(painter: &mut impl Painter, x: i32, y: i32, color: u32, clip: Rect) {
+    let (width, height) = (char_w() as u32 - 2, 12);
+    let (left, top) = (x.saturating_add(1), y.saturating_add(2));
+    let (right, bottom) = (left.saturating_add(width as i32 - 1), top.saturating_add(height as i32 - 1));
+    let edges = [
+        Rect::new(left, top, width, 1),
+        Rect::new(left, bottom, width, 1),
+        Rect::new(left, top, 1, height),
+        Rect::new(right, top, 1, height),
+    ];
+    for edge in edges {
+        painter.fill(edge.intersect(clip), color);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
@@ -130,9 +146,7 @@ impl Canvas {
             if cx as i64 >= clip.x as i64 + clip.w as i64 {
                 break;
             }
-            if let Some(raster) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
-                .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
-            {
+            if let Some(raster) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16) {
                 for (dy, row) in raster.rows().enumerate() {
                     for (dx, &alpha) in row.iter().enumerate() {
                         let px = cx.saturating_add(dx as i32);
@@ -143,6 +157,8 @@ impl Canvas {
                         }
                     }
                 }
+            } else {
+                notdef_box(self, cx, y, color, clip);
             }
             cx = cx.saturating_add(char_w());
         }

@@ -801,6 +801,26 @@ fn focus_cycle_drag_close_and_pointer_capture() {
     assert!(out.iter().any(|d| d.packet.window == a && matches!(d.packet.message, Message::Input(Input::Pointer { x, down: false, .. }) if x < 0)));
 }
 #[test]
+fn the_bitmap_font_shows_a_box_for_a_letter_it_doesnt_have() {
+    let drawn = |letter: &str| {
+        let mut c = Canvas::new(20, 20).unwrap();
+        c.text(0, 0, letter, 0xffffff, Rect::new(0, 0, 20, 20));
+        c
+    };
+    let missing = drawn("日");
+    assert_ne!(missing.pixels(), drawn("?").pixels());
+    // Each corner of the box is lit, and its middle isn't.
+    let lit = |x: i32, y: i32| missing.pixels()[(y * 20 + x) as usize] == 0xffffff;
+    let right = oscar_desktop::canvas::char_w() - 2;
+    assert!(lit(1, 2) && lit(right, 2) && lit(1, 13) && lit(right, 13));
+    assert!(!lit(right / 2, 7));
+    // It stays inside what it's given.
+    let mut c = Canvas::new(20, 20).unwrap();
+    c.text(0, 0, "日", 0xffffff, Rect::new(0, 0, 3, 4));
+    assert!(c.pixels().chunks(20).enumerate().all(|(y, row)| row.iter().enumerate().all(|(x, p)| *p == 0 || (x < 3 && y < 4))));
+}
+
+#[test]
 fn canvas_clips_completely_disjoint_and_extreme_rectangles() {
     let mut c = Canvas::new(10, 10).unwrap();
     for r in [

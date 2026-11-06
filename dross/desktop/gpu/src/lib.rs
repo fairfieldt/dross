@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
-use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w};
+use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w, notdef_box};
 use std::{ffi::CStr, path::Path};
 
 #[doc(hidden)]
@@ -146,9 +146,7 @@ impl Painter for Frame {
             if x as i64 >= clip.x as i64 + clip.w as i64 {
                 break;
             }
-            if let Some(glyph) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
-                .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
-            {
+            if let Some(glyph) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16) {
                 let n = glyph.width() * glyph.height();
                 let words = glyph
                     .rows()
@@ -163,6 +161,8 @@ impl Painter for Frame {
                         glyph.width() as u32,
                     );
                 }
+            } else {
+                notdef_box(self, x, y, color, clip);
             }
             x = x.saturating_add(char_w());
         }
