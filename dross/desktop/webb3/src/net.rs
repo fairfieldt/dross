@@ -162,6 +162,8 @@ enum Job {
     Send { session: String, client_id: String },
     /// Only a failure is news.
     Quiet,
+    /// The command it made is news, as the event may be behind.
+    Command,
     Permission,
     Reply,
     Reviewed,
@@ -202,7 +204,7 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
         }
         Request::Interrupt { session, client_id } => {
             let body = json!({"kind": "interrupt", "payload": {}, "clientMessageId": client_id});
-            (Job::Quiet, post(format!("/api/sessions/{}/commands", encoded(&session)), body))
+            (Job::Command, post(format!("/api/sessions/{}/commands", encoded(&session)), body))
         }
         Request::Permission { id, decision, answers, client_id } => {
             let body = json!({"decision": decision, "answers": answers, "clientMessageId": client_id});
@@ -309,6 +311,11 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
         },
         Job::Quiet => {
             answer?;
+        }
+        Job::Command => {
+            if let Some(command) = Command::parse(&answer?) {
+                tell(News::Command(command));
+            }
         }
         Job::Permission => {
             answer?;

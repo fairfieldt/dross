@@ -1132,13 +1132,12 @@ fn every_agent_tool_has_a_card_or_a_title_of_its_own() {
 
 #[test]
 fn every_agent_tool_shows_something_with_no_data_and_never_its_raw_input() {
+    let calls: Vec<_> = AGENT_TOOLS.iter().map(|name| webb3_tool(name, name, "completed", json!({"secret": "UNSHOWN"}), serde_json::Value::Null)).collect();
+    let (mut ui, app) = idle(calls);
+    let text = transcript_text(&mut ui);
+    assert!(!text.contains("UNSHOWN") && !text.contains('{'), "{text}");
     for name in AGENT_TOOLS {
-        let call = webb3_tool("t", name, "completed", json!({"secret": "UNSHOWN"}), serde_json::Value::Null);
-        let (mut ui, _app) = idle(vec![call]);
-        let text = transcript_text(&mut ui);
-        assert!(!text.trim().is_empty(), "{name} shows nothing");
-        assert!(!text.contains("UNSHOWN"), "{name}: {text}");
-        assert!(!text.contains('{'), "{name}: {text}");
+        assert!(ui.get(app.transcript()).unwrap().section_rect(name).is_some(), "{name} shows nothing");
     }
 }
 
@@ -1206,4 +1205,81 @@ fn a_message_the_server_did_not_send_says_so() {
     assert!(!says(&mut ui, "Delivery unconfirmed"));
     let (mut ui, _app) = idle(vec![webb3_tool("u", "message_user", "completed", json!({"text": "Paused."}), serde_json::Value::Null)]);
     assert!(says(&mut ui, "Delivery unconfirmed"));
+}
+
+fn shaped(ui: &oscar_ui::Ui<oscar_ui::Headless>, app: &oscar_webb3::App) -> u64 {
+    ui.get(app.transcript()).unwrap().shaped()
+}
+
+#[test]
+fn a_growing_paragraph_shapes_only_itself_however_long_the_conversation() {
+    let items: Vec<_> = (0..300).map(|n| agent(&format!("i{n}"), n, "Words")).collect();
+    let (mut ui, mut app) = working(items);
+    app.news(&mut ui, delta("s", "text", "One paragraph.\n\nAnother", Some(0)));
+    next(&mut ui, &mut app);
+    let before = shaped(&ui, &app);
+    app.news(&mut ui, delta("s", "text", " growing", Some(23)));
+    next(&mut ui, &mut app);
+    assert_eq!(shaped(&ui, &app), before + 1);
+}
+
+#[test]
+fn many_deltas_in_a_frame_are_drawn_once() {
+    let (mut ui, mut app) = working(vec![]);
+    app.news(&mut ui, delta("s", "text", "One", Some(0)));
+    next(&mut ui, &mut app);
+    let before = shaped(&ui, &app);
+    for at in 0..20 {
+        app.news(&mut ui, delta("s", "text", "x", Some(3 + at)));
+    }
+    pump(&mut ui, &mut app);
+    assert_eq!(shaped(&ui, &app), before);
+    next(&mut ui, &mut app);
+    assert_eq!(shaped(&ui, &app), before + 1);
+}
+
+#[test]
+fn a_reply_that_lands_keeps_what_was_shaped_while_it_was_written() {
+    let (mut ui, mut app) = working(vec![]);
+    let words = "One paragraph here.\n\nAnother paragraph there.\n\nAnd a third.";
+    app.news(&mut ui, delta("s", "text", words, Some(0)));
+    next(&mut ui, &mut app);
+    let before = shaped(&ui, &app);
+    let reply = item(json!({"id": "r", "ord": 1, "seq": 1, "kind": "agentMessage", "status": "completed", "streamId": "s", "content": [{"type": "text", "text": words}]}));
+    app.news(&mut ui, News::Item("a".into(), reply));
+    ui.frame().unwrap();
+    assert!(shaped(&ui, &app) <= before + 1, "only its heading, which says more once it's whole");
+    assert_eq!(transcript_text(&mut ui).matches("Another paragraph").count(), 1);
+    assert!(ui.get(app.transcript()).unwrap().section_rect("r").is_some());
+}
+
+#[test]
+fn a_row_open_on_what_is_being_thought_stays_open_on_the_item() {
+    let (mut ui, mut app) = working(vec![]);
+    app.news(&mut ui, delta("t", "reasoning", "Deep thought", Some(0)));
+    next(&mut ui, &mut app);
+    use_control(&mut ui, &mut app, "Thinking");
+    assert!(shows(&mut ui, "Deep thought"));
+    let done = item(json!({"id": "t2", "ord": 1, "seq": 1, "kind": "reasoning", "status": "completed", "streamId": "t", "text": "Deep thought"}));
+    app.news(&mut ui, News::Item("a".into(), done));
+    assert!(shows(&mut ui, "Deep thought"));
+}
+
+#[test]
+fn the_header_fits_the_smallest_window_however_long_what_it_says() {
+    let (mut ui, mut app) = opened();
+    ui.backend_mut().pending.push_back(oscar_ui::BackendEvent::Resize { width: oscar_webb3::MIN_WIDTH, height: oscar_webb3::MIN_HEIGHT });
+    pump(&mut ui, &mut app);
+    let row = session("a", 7, &"A very long title ".repeat(10), "running", json!({
+        "machineDisplayName": "A machine with a long name", "cwd": format!("/srv/{}", "deep/".repeat(40)), "gitBranch": "feature/".repeat(10), "model": "a-model-name-of-some-length"}));
+    app.news(&mut ui, lists(vec![row], vec![], vec![], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    for info in ui.describe() {
+        if info.shown && matches!(info.role, Role::Label) && info.rect.w != 0 {
+            assert!(info.rect.x + info.rect.w as i32 <= oscar_webb3::MIN_WIDTH as i32, "{} at {:?}", info.name, info.rect);
+        }
+    }
+    let send = ui.find(Role::TextField, "Message").unwrap().rect;
+    assert!(send.y + send.h as i32 <= oscar_webb3::MIN_HEIGHT as i32, "{send:?}");
 }

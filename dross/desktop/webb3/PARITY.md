@@ -25,7 +25,7 @@ catch-up. It isn't yet a place to run your work from. These findings matter most
    WebView2 (W:Webb.Windows/Platform/TaskWebViewAdapter.cs:212). Oscar has no browser engine, so the parity target for the
    transcript is `web:SessionView.tsx`, `ItemView.tsx` and `AgentTools.tsx` (about 4,000 lines), not C#. Live streaming
    text, activity lines, pending sends with Unsend and Send now, thinking, plans, agent cards, call cards, background
-   tasks, inline questions and Find all come from there. This is the largest single block of work.
+   tasks, inline questions and Find all come from there. Built in D:window/transcript_view.rs: section 2.3 says what's left.
 2. **Ended tasks can't be messaged on Oscar.** Windows and the web allow a send when `resume || control.can.send`, where
    `resume = !live && harness != null && relation != "subagent"` (web:SessionView.tsx:1453-1456). Dross reads only
    `control.can.send` (D:api.rs:66, D:window.rs:684-687), so every finished task has a disabled message box.
