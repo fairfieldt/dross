@@ -3,6 +3,7 @@
 use oscar_webb3::{
     Net, News, Request,
     api::{InboxItem, ItemBody, Lifecycle, Part, Permission},
+    endpoints::NewSession,
     http::{Client, uuid4},
 };
 use serde_json::json;
@@ -26,7 +27,7 @@ fn until<T>(news: &Receiver<News>, what: &str, mut found: impl FnMut(News) -> Op
     loop {
         let left = STEP.checked_sub(start.elapsed()).unwrap_or_else(|| panic!("FAIL: no {what} in {STEP:?}"));
         match news.recv_timeout(left) {
-            Ok(News::Failed(why) | News::StartFailed(why) | News::SendFailed(why)) => panic!("FAIL: {what}: {why}"),
+            Ok(News::Failed(why) | News::StartFailed(why) | News::SendFailed { why, .. }) => panic!("FAIL: {what}: {why}"),
             Ok(item) => {
                 if let Some(value) = found(item) {
                     println!("ok   {what} after {:.1} s", start.elapsed().as_secs_f32());
@@ -69,13 +70,14 @@ fn main() {
     // A new task.
     net.request(Request::Folders(machine.clone()));
     until(&news, "folders", |item| matches!(item, News::Folders(..)).then_some(()));
-    net.request(Request::Start {
+    net.request(Request::Start(Box::new(NewSession {
         machine: machine.clone(),
         harness: harness.clone(),
         folder: folder.clone(),
         prompt: "Oscar client test. Reply with only the word ready, then wait for my next message.".into(),
         client_id: id(),
-    });
+        ..NewSession::default()
+    })));
     let session = until(&news, "a started task", |item| match item {
         News::Started(session) => Some(session),
         _ => None,
@@ -140,10 +142,10 @@ fn main() {
     })).unwrap();
     client.json("POST", "/api/sessions", Some(&command)).expect("FAIL: start a task that asks");
     let permission = find_permission(&mut net, &news);
-    println!("     permission for {}: {}", permission.tool, permission.detail);
+    println!("     permission for {}: {}", permission.tool, permission.summary);
     let asking = permission.session.clone();
     net.request(Request::Watch(Some(asking.clone())));
-    net.request(Request::Permission { id: permission.id.clone(), decision: "allowOnce", client_id: id() });
+    net.request(Request::Permission { id: permission.id.clone(), decision: "allowOnce".into(), answers: Default::default(), client_id: id() });
     agent_says(&news, &asking, "the agent going on after being allowed", "wrote");
 
     println!("ALL OK; tasks {session} {asking}");
@@ -154,9 +156,9 @@ fn wait_idle(net: &mut Net, news: &Receiver<News>, session: &str) {
     let start = Instant::now();
     while start.elapsed() < STEP {
         std::thread::sleep(Duration::from_secs(2));
-        net.request(Request::Refresh);
+        net.request(Request::Refresh(Default::default()));
         let done = until(news, "lists", |item| match item {
-            News::Lists { sessions, .. } => Some(sessions.iter().any(|s| s.id == session && s.lifecycle != Lifecycle::Working && s.can_send)),
+            News::Lists { sessions, .. } => Some(sessions.iter().any(|s| s.id == session && s.lifecycle != Lifecycle::Working && s.control.can.send)),
             _ => None,
         });
         if done {
@@ -170,7 +172,7 @@ fn find_inbox(net: &mut Net, news: &Receiver<News>) -> InboxItem {
     let start = Instant::now();
     while start.elapsed() < STEP {
         std::thread::sleep(Duration::from_secs(2));
-        net.request(Request::Refresh);
+        net.request(Request::Refresh(Default::default()));
         let found = until(news, "lists", |item| match item {
             News::Lists { inbox, .. } => Some(inbox.into_iter().find(|i| {
                 i.kind == "question" && i.questions.iter().any(|q| q.text.contains("Oscar client test")) && !i.questions.is_empty()
@@ -188,9 +190,9 @@ fn find_permission(net: &mut Net, news: &Receiver<News>) -> Permission {
     let start = Instant::now();
     while start.elapsed() < STEP {
         std::thread::sleep(Duration::from_secs(2));
-        net.request(Request::Refresh);
+        net.request(Request::Refresh(Default::default()));
         let found = until(news, "lists", |item| match item {
-            News::Lists { permissions, .. } => Some(permissions.into_iter().find(|p| p.detail.contains("oscar-client-test") || p.tool == "Bash")),
+            News::Lists { permissions, .. } => Some(permissions.into_iter().find(|p| p.summary.contains("oscar-client-test") || p.tool == "Bash")),
             _ => None,
         });
         if let Some(permission) = found {

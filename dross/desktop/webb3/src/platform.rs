@@ -8,6 +8,7 @@ pub use std::sync::mpsc::{Receiver, Sender, channel};
 pub use dross_rt::sync::{Receiver, Sender, channel};
 
 /// The key `Reactor::wait` gives for a `Ringer`. Connections have any other, from 1.
+#[cfg(not(feature = "std"))]
 pub const RUNG: u64 = 0;
 /// The key `Reactor::wait` gives to say anything may be ready.
 pub const ANYTHING: u64 = u64::MAX;
