@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep a native RV64 ELF's loadable bytes and headers for RAM boot embedding."""
+"""Keep a native ELF's loadable bytes and headers for RAM boot embedding."""
 import struct
 import sys
 from pathlib import Path
@@ -7,8 +7,8 @@ from pathlib import Path
 
 def compact(data):
     if (len(data) < 64 or data[:6] != b"\x7fELF\x02\x01"
-            or struct.unpack_from("<HH", data, 16) != (2, 243)):
-        raise ValueError("expected a static RV64 executable")
+            or struct.unpack_from("<HH", data, 16) not in ((2, 243), (2, 183))):
+        raise ValueError("expected a static RV64 or AArch64 executable")
     ph = struct.unpack_from("<Q", data, 32)[0]
     width, count = struct.unpack_from("<HH", data, 54)
     if width != 56 or count == 0 or ph + width * count > len(data):
@@ -48,4 +48,4 @@ if __name__ == "__main__":
     result = compact(original)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(result)
-    print(f"rv64 module: {len(original)} -> {len(result)} bytes")
+    print(f"module: {len(original)} -> {len(result)} bytes")

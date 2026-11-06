@@ -6,6 +6,9 @@
 extern crate alloc;
 
 mod account;
+#[cfg(not(target_arch = "x86_64"))]
+#[path = "mem/address_space.rs"]
+mod address_space;
 mod barrier;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/apic.rs"]
@@ -13,11 +16,17 @@ mod apic;
 #[cfg(target_arch = "riscv64")]
 #[path = "platform/rv64/apic.rs"]
 mod apic;
+#[cfg(target_arch = "aarch64")]
+#[path = "platform/aarch64/apic.rs"]
+mod apic;
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/cpu.rs"]
 mod cpu;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/cpu.rs"]
+mod cpu;
+#[cfg(target_arch = "aarch64")]
+#[path = "arch/aarch64/cpu.rs"]
 mod cpu;
 mod control;
 mod events;
@@ -33,11 +42,14 @@ mod interrupts;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/interrupts.rs"]
 mod interrupts;
+#[cfg(target_arch = "aarch64")]
+#[path = "arch/aarch64/interrupts.rs"]
+mod interrupts;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/iommu.rs"]
 mod iommu;
-#[cfg(target_arch = "riscv64")]
-#[path = "platform/rv64/iommu.rs"]
+#[cfg(not(target_arch = "x86_64"))]
+#[path = "platform/fdt/iommu.rs"]
 mod iommu;
 mod ipc;
 #[cfg(target_arch = "x86_64")]
@@ -46,6 +58,9 @@ mod irq;
 #[cfg(target_arch = "riscv64")]
 #[path = "platform/rv64/irq.rs"]
 mod irq;
+#[cfg(target_arch = "aarch64")]
+#[path = "platform/aarch64/irq.rs"]
+mod irq;
 mod supervisor;
 #[cfg(target_arch = "x86_64")]
 mod log;
@@ -53,14 +68,14 @@ mod log_ring;
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/mem.rs"]
 mod mem;
-#[cfg(target_arch = "riscv64")]
-#[path = "arch/riscv64/mem.rs"]
+#[cfg(not(target_arch = "x86_64"))]
+#[path = "mem/guarded.rs"]
 mod mem;
 mod memory;
 mod random;
 #[path = "mem/physical.rs"]
 mod physical;
-#[cfg(target_arch = "riscv64")]
+#[cfg(not(target_arch = "x86_64"))]
 mod physical_dma;
 mod object;
 #[cfg(target_arch = "x86_64")]
@@ -68,6 +83,9 @@ mod object;
 mod paging;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/paging.rs"]
+mod paging;
+#[cfg(target_arch = "aarch64")]
+#[path = "arch/aarch64/paging.rs"]
 mod paging;
 mod park;
 #[cfg(target_arch = "x86_64")]
@@ -82,24 +100,27 @@ mod sched;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/smp.rs"]
 mod smp;
-#[cfg(target_arch = "riscv64")]
-#[path = "platform/rv64/smp.rs"]
+#[cfg(not(target_arch = "x86_64"))]
+#[path = "platform/fdt/smp.rs"]
 mod smp;
 mod syscall;
 #[cfg(target_arch = "x86_64")]
 #[path = "platform/x86/time.rs"]
 mod time;
-#[cfg(target_arch = "riscv64")]
-#[path = "platform/rv64/time.rs"]
+#[cfg(not(target_arch = "x86_64"))]
+#[path = "platform/fdt/time.rs"]
 mod time;
 mod timer;
 mod arch;
 mod platform;
 #[cfg(target_arch = "riscv64")]
 #[path = "platform/rv64/mod.rs"]
-mod rv64;
-#[cfg(target_arch = "riscv64")]
-use rv64::{log, pm, qemu};
+mod board;
+#[cfg(target_arch = "aarch64")]
+#[path = "platform/aarch64/mod.rs"]
+mod board;
+#[cfg(not(target_arch = "x86_64"))]
+use board::{log, pm, qemu};
 
 #[cfg(target_arch = "x86_64")]
 use alloc::sync::Arc;

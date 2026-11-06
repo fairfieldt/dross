@@ -5,4 +5,7 @@ mod context;
 #[cfg(target_arch = "riscv64")]
 #[path = "riscv64/context.rs"]
 mod context;
+#[cfg(target_arch = "aarch64")]
+#[path = "aarch64/context.rs"]
+mod context;
 pub use context::*;

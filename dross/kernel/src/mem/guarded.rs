@@ -2,9 +2,7 @@ pub use crate::physical::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::Error;
 use spin::Mutex;
-pub fn map_mmio(phys: u64, _: u64) -> u64 {
-    virt(phys)
-}
+pub use crate::paging::map_mmio;
 // Shared high-half roots are allocated before process creation. Stack guard
 // pages remain unmapped; backing pages and empty tables are released together.
 const STACK_BASE: u64 = 0xffff_fff0_0000_0000;

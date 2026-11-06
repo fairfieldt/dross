@@ -1,6 +1,13 @@
-//! Immutable native boot modules from the SBI /chosen initrd range.
-use super::*;
-use alloc::string::String;
+//! Immutable native boot modules from the firmware's /chosen initrd range.
+use crate::{
+    ipc::{ChannelEnd, Message},
+    mem,
+    memory::Memory,
+    object::{Entry, Object},
+    process,
+    resource::{Kind, Resource},
+};
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 /// Returns false when the firmware supplied no module bundle.
 pub fn start(fdt: &fdt::Fdt<'_>) -> bool {

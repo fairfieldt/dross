@@ -33,7 +33,8 @@ impl Execution {
         account: alloc::sync::Arc<crate::account::Account>,
         frame: &Frame,
     ) -> Result<Self, Error> {
-        #[cfg(target_arch = "x86_64")]
+        // Where the kernel keeps off the FP registers, they still hold the stopped thread's state.
+        #[cfg(not(target_arch = "riscv64"))]
         {
             let _ = frame;
             Self::capture_in(account)
@@ -57,7 +58,7 @@ impl Execution {
         }
     }
     pub fn restore_frame(&self, frame: &mut Frame) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(not(target_arch = "riscv64"))]
         {
             let _ = frame;
             self.restore();
@@ -95,7 +96,7 @@ pub fn validate(context: &Context) -> Result<(), Error> {
 }
 pub fn encode(frame: &Frame, bytes: &mut alloc::vec::Vec<u8>) {
     // SAFETY: the native frame begins with REGISTER_WORDS initialized integer words.
-    // RV private trap padding and FP state follow that prefix and are never serialized.
+    // Private trap fields and FP state follow that prefix and are never serialized.
     let words = unsafe {
         core::slice::from_raw_parts(frame as *const Frame as *const u64, REGISTER_WORDS)
     };
@@ -104,6 +105,8 @@ pub fn encode(frame: &Frame, bytes: &mut alloc::vec::Vec<u8>) {
     }
     #[cfg(target_arch = "riscv64")]
     let tls = frame.x[4];
+    #[cfg(target_arch = "aarch64")]
+    let tls = frame.tls;
     #[cfg(target_arch = "x86_64")]
     let tls = crate::sched::current().fs_base.load(core::sync::atomic::Ordering::Relaxed);
     bytes.extend_from_slice(&tls.to_le_bytes());

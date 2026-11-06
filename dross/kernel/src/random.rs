@@ -14,7 +14,7 @@ pub fn initialize(seed: Option<crate::memory::Memory>) {
     }
     #[cfg(target_arch = "x86_64")]
     let hardware = crate::cpu::cpuid(1, 0).2 & (1 << 30) != 0;
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(not(target_arch = "x86_64"))]
     let hardware = false;
     assert!(
         hardware || bytes.iter().any(|&b| b != 0),
@@ -98,6 +98,16 @@ pub fn fill(bytes: &mut [u8]) -> Result<(), dross_abi::Error> {
                     in("rdi") &mut request as *mut Fill,
                     out("r12") _,
                     clobber_abi("C"),
+                );
+            }
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!(
+                    "mov x20, sp", "mov sp, {top}", "blr {function}", "mov sp, x20",
+                    top = in(reg) top,
+                    function = in(reg) fill_on_stack as extern "C" fn(*mut Fill) as u64,
+                    in("x0") &mut request as *mut Fill,
+                    out("x20") _, clobber_abi("C"),
                 );
             }
             #[cfg(target_arch = "riscv64")]

@@ -1,4 +1,4 @@
-//! No DMA-remapping backend on FU740. Never turn a domain into identity DMA.
+//! No DMA-remapping backend on device-tree boards. Never turn a domain into identity DMA.
 use crate::memory::Memory;
 use alloc::sync::Arc;
 use dross_abi::Error;
