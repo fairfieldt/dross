@@ -20,7 +20,8 @@ The clock must describe the current PRCI configuration; the driver does not
 change PRCI. Initialization clocks the card at at most 400 kHz, enables command
 and data CRC checks, decodes CSD v1/v2 capacity, and then uses at most the DT's
 20 MHz. It supports SD/SDSC and SDHC/SDXC cards in SPI mode. MMC, SDIO, SDUC,
-bit-shifted response recovery, hotplug, and multiblock acceleration are absent.
+bit-shifted response recovery and hotplug are absent. A block request of more than
+one block is one CMD18 or CMD25, always ended under its deadline.
 
 Without a `block` channel, the binary reports geometry, reads block zero, prints
 its CRC/signature, and stops. With `block`, it serves the existing fsd block
@@ -33,8 +34,16 @@ Storage is read-only by default. `write-start` and `write-count` explicitly allo
 writes only inside that physical block interval. Optional `block-start` and
 `block-count` independently restrict the range visible through the channel;
 requests use LBAs relative to that view. Both pairs must be supplied together.
-Do not allow writes to the firmware SD before boot firmware and the DTB have
-been preserved. The driver never discovers or accesses host disks.
+The driver never discovers or accesses host disks.
+
+The card holds the board's SPL, U-Boot and DTB, so `Card` also enforces a boundary
+it reads from the card itself (`gpt.rs`). No write can be enabled until the GPT has
+checked out, with its CRCs, and partitions 1, 2 and 3 (`mmc 0:3`) exist. A range or
+write is then refused unless it is wholly above partition 3 and below the backup
+table. A write range cannot widen this.
+
+`block::Device` and `native::BlockService` are independent of the card: any driver
+with whole-block read, write and flush can serve fsd with them.
 
 A platform launcher can wire `rv-storage @disk=block` to the existing
 `fsd @disk=block @files=files` and pass a file capability to a client. fsd remains
@@ -50,10 +59,14 @@ cargo test -p rv-storage --lib --target aarch64-apple-darwin
 ```
 
 The scripted bus tests cover initialization and geometry, published CRC vectors,
-read CRC failure, permission/range checks before I/O, missing responses/tokens,
-post-error transport exclusion, write busy/status completion, and clean stop.
-They do not establish real-card compatibility. Board geometry/read/write and
-fsd mount/file-read acceptance must be recorded separately.
+read CRC failure, permission/range checks before I/O, firmware refusal, missing
+responses/tokens, post-error transport exclusion, write busy/status completion,
+multiblock stops and clean stop.
+
+`rv-sd-dump` (`DROSS_RV_SD_DUMP`) reads the table and firmware over UART and never
+enables a write; `rv64/sd-archive.py` rebuilds images from its transcripts and compares
+CRCs. `rv-sd-bench` (`DROSS_RV_SD_BENCH=START:COUNT`) proves refusal on the real card
+and times raw transfers. [`rv-sd-fs`](../rv-sd-fs/README.md) is the filesystem acceptance.
 
 Register and protocol references:
 
