@@ -1,0 +1,189 @@
+extern crate std;
+use super::*;
+use alloc::{collections::BTreeMap, rc::Rc};
+use core::cell::RefCell;
+const BASE: u64 = 0xf_0000_0000;
+const RING: usize = 0;
+const WB: usize = 16384;
+const SRC: usize = 32768;
+const DST: usize = 49152;
+struct Device {
+    memory: Box<[u32]>,
+    registers: BTreeMap<u32, u32>,
+    stalls: bool,
+    delays: u32,
+    commits: u32,
+}
+impl Device {
+    fn new() -> Self {
+        Self {
+            memory: vec![0; 1024 * 1024 / 4].into_boxed_slice(),
+            registers: BTreeMap::new(),
+            stalls: false,
+            delays: 0,
+            commits: 0,
+        }
+    }
+    fn word(&self, offset: usize) -> u32 {
+        unsafe { self.memory.as_ptr().add(offset / 4).read_volatile() }
+    }
+    fn put(&mut self, offset: usize, v: u32) {
+        unsafe {
+            self.memory.as_mut_ptr().add(offset / 4).write_volatile(v);
+        }
+    }
+    fn next(&self, ptr: &mut u32) -> u32 {
+        let v = self.word(RING + *ptr as usize * 4);
+        *ptr = (*ptr + 1) & 4095;
+        v
+    }
+    fn address(&self, low: u32, high: u32) -> usize {
+        let address = ((high as u64) << 32) | low as u64;
+        assert!(address >= BASE && address < BASE + self.memory.len() as u64 * 4, "address {address:#x}");
+        (address - BASE) as usize
+    }
+    // Packet-level emulator validates the imported C's command ABI and high
+    // address handling, not engine hardware behavior or measured performance.
+    fn execute(&mut self, wptr: u32) {
+        let mut p = self.registers.get(&0xd008).copied().unwrap_or(0) / 4;
+        while p != wptr {
+            let header = self.next(&mut p);
+            let n = header & 0xfffff;
+            match header >> 28 {
+                2 => {
+                    let lo = self.next(&mut p);
+                    let hi = self.next(&mut p);
+                    let at = self.address(lo, hi);
+                    for i in 0..n {
+                        let v = self.next(&mut p);
+                        self.put(at + i as usize * 4, v);
+                    }
+                }
+                3 => {
+                    let dst = self.next(&mut p);
+                    let src = self.next(&mut p);
+                    let dh = self.next(&mut p);
+                    let sh = self.next(&mut p);
+                    let src = self.address(src, sh);
+                    let dst = self.address(dst, dh);
+                    for i in 0..n as usize {
+                        self.put(dst + i * 4, self.word(src + i * 4));
+                    }
+                }
+                6 => {
+                    let lo = self.next(&mut p);
+                    let hi = self.next(&mut p);
+                    let v = self.next(&mut p);
+                    self.put(self.address(lo, hi), v);
+                }
+                7 => {
+                    assert_eq!(self.registers.get(&0xd02c).copied().unwrap_or(0) & 1, 0, "trap IRQ must stay disabled")
+                }
+                9 => {
+                    let reg = self.next(&mut p);
+                    let value = self.next(&mut p);
+                    assert_eq!(reg, (0xf << 16) | (0x5480 >> 2));
+                    assert_eq!(value, 1);
+                }
+                15 => {}
+                other => panic!("unsupported packet {other:x}"),
+            }
+        }
+        self.registers.insert(0xd008, p * 4);
+        self.registers.insert(0xd034, 1);
+        self.commits += 1;
+    }
+}
+#[derive(Clone)]
+struct Mock(Rc<RefCell<Device>>);
+impl Io for Mock {
+    fn read(&mut self, r: u32) -> u32 {
+        self.0.borrow().registers.get(&r).copied().unwrap_or(if r == 0xd034 { 1 } else { 0 })
+    }
+    fn write(&mut self, r: u32, v: u32) {
+        let mut d = self.0.borrow_mut();
+        d.registers.insert(r, v);
+        if r == 0xd00c && d.registers.get(&0xd000).copied().unwrap_or(0) & 1 != 0 && !d.stalls {
+            d.execute(v / 4);
+        }
+    }
+    fn delay_us(&mut self, us: u32) {
+        self.0.borrow_mut().delays += us;
+    }
+    fn barrier(&mut self) {}
+}
+fn start(device: &Rc<RefCell<Device>>) -> Result<Engine<Mock>, Error> {
+    let p = device.borrow_mut().memory.as_mut_ptr();
+    unsafe {
+        Engine::start(
+            Mock(device.clone()),
+            Memory {
+                ring: NonNull::new_unchecked(p),
+                ring_gpu: BASE,
+                writeback: NonNull::new_unchecked(p.add(WB / 4)),
+                writeback_gpu: BASE + WB as u64,
+                vram_start: BASE,
+                vram_end: BASE + 1024 * 1024,
+            },
+            50,
+        )
+    }
+}
+#[test]
+fn upstream_ring_fence_copy_and_wrap() {
+    let d = Rc::new(RefCell::new(Device::new()));
+    let mut e = start(&d).unwrap();
+    assert_eq!(d.borrow().word(WB + 4), 0xdeadbeef);
+    for iteration in 0..600u32 {
+        for i in 0..1024 {
+            d.borrow_mut().put(SRC + i * 4, iteration ^ i as u32 ^ 0x12345678);
+        }
+        e.copy_pages(BASE + SRC as u64, BASE + DST as u64, 1).unwrap();
+        for i in 0..1024 {
+            assert_eq!(d.borrow().word(DST + i * 4), iteration ^ i as u32 ^ 0x12345678);
+        }
+    }
+    e.stop().unwrap();
+    assert_eq!(d.borrow().registers[&0xd000] & 1, 0);
+    assert_eq!(d.borrow().word(WB + 16), 600);
+    assert_eq!(d.borrow().commits, 601);
+}
+#[test]
+fn rejects_host_reserved_overlap_and_unbounded_submissions_before_commit() {
+    let d = Rc::new(RefCell::new(Device::new()));
+    let mut e = start(&d).unwrap();
+    for (src, dst, pages) in [
+        (0, BASE + DST as u64, 1),
+        (BASE, BASE + DST as u64, 1),
+        (BASE + WB as u64, BASE + DST as u64, 1),
+        (BASE + SRC as u64, BASE + SRC as u64, 1),
+        (BASE + SRC as u64 + 4, BASE + DST as u64, 1),
+        (BASE + SRC as u64, BASE + DST as u64, 0),
+        (BASE + SRC as u64, BASE + DST as u64, 257),
+        (u64::MAX - 4095, BASE + DST as u64, 1),
+    ] {
+        assert_eq!(e.copy_pages(src, dst, pages), Err(Error(-22)));
+    }
+    assert_eq!(d.borrow().commits, 1);
+}
+#[test]
+fn timeout_stops_ring_and_poison_prevents_retry() {
+    let d = Rc::new(RefCell::new(Device::new()));
+    let mut e = start(&d).unwrap();
+    d.borrow_mut().stalls = true;
+    assert_eq!(e.copy_pages(BASE + SRC as u64, BASE + DST as u64, 1), Err(Error(-110)));
+    assert_eq!(d.borrow().delays, 50);
+    assert_eq!(d.borrow().registers[&0xd000] & 1, 0);
+    assert_eq!(e.copy_pages(BASE + SRC as u64, BASE + DST as u64, 1), Err(Error(-5)));
+}
+#[test]
+fn failed_ring_test_is_bounded_and_existing_owner_is_preserved() {
+    let d = Rc::new(RefCell::new(Device::new()));
+    d.borrow_mut().stalls = true;
+    assert!(matches!(start(&d), Err(Error(-22))));
+    assert_eq!(d.borrow().delays, 50);
+    assert_eq!(d.borrow().registers[&0xd000] & 1, 0);
+    d.borrow_mut().registers.insert(0xd000, 0x1235);
+    assert!(matches!(start(&d), Err(Error(-16))));
+    assert_eq!(d.borrow().registers[&0xd000], 0x1235);
+}

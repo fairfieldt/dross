@@ -1,0 +1,8 @@
+[package]
+name = "cedar-engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Bounded Evergreen DMA engine hosted from Linux Radeon C"
+[build-dependencies]
+cc = "1"

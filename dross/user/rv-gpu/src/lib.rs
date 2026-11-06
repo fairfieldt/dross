@@ -7,6 +7,7 @@ use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use gpud_platform::{atom, cedar};
 use pcid::designware::{self, Host};
 mod scanout;
+mod acceleration;
 mod usb;
 mod usb_host;
 mod storage;
@@ -485,7 +486,11 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         gpu_address,
         pitch,
     );
+    let acceleration = acceleration::Acceleration::start(
+        mmio, gpu_address - offset, after.vram_mib as u64 * 1024 * 1024, mapping, vram_bus,
+    );
     Framebuffer {
+        acceleration,
         surface,
         width: mode.width as u32,
         height: mode.height as u32,
@@ -495,12 +500,17 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
 
 /// The only display authority passed to the compositor is this mapped surface.
 pub struct Framebuffer {
+    acceleration: acceleration::Acceleration,
     surface: Mapping,
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
 }
 impl Framebuffer {
+    /// Synchronous bounded copy between disjoint local VRAM pages.
+    pub fn copy_pages(&mut self, source_offset: u64, destination_offset: u64, pages: u32) -> Result<(),cedar_engine::Error> {
+        self.acceleration.copy_pages(source_offset,destination_offset,pages)
+    }
     pub fn memory(&self) -> Handle {
         self.surface.memory
     }

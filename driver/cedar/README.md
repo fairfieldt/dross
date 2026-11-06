@@ -1,0 +1,45 @@
+# Cedar local VRAM DMA
+
+This freestanding `no_std` host runs selected **unchanged Linux Radeon C
+function bodies**. `build.rs` extracts only the listed functions from the
+checksummed v6.12 import, avoiding both the Linux DRM/TTM runtime and the
+existing `amdgpu_device` ABI. D700 and Van Gogh code is unchanged.
+
+The first interface covers Cedar's R600-style DMA ring setup/read/write
+pointers, bounded upstream ring test, and Evergreen copy/fence emission. The
+upstream physical-address cache/TLB helper (`evergreen_agp_enable`) is used
+without AGP/PCI configuration. The adapter restricts requests to disjoint,
+page-aligned local VRAM, at most 1 MiB per synchronous submission. Ring,
+writeback and CPU readback all live in local VRAM. Completion polls fences
+and the read pointer, with a maximum 100 ms bound. Timeouts disable and
+poison the ring. No operation enables bus mastering or device interrupts,
+programs clocks, loads firmware, or waits on host events.
+
+The native `rv-gpu` integration reserves a 16 KiB ring at VRAM +16 MiB and a
+4 KiB writeback page immediately after it. It tests a complete 1 MiB copy
+from +20 MiB to +21 MiB and verifies every dword. Scanout stays at +32 MiB.
+These offsets are owned by the native display process; no allocator or DRM
+winsys is implied. The owner initializes memory through the existing ATOM
+path before starting this engine.
+
+Host packet emulation checks emitted packet formats, 40-bit GPU addresses,
+ring wrapping, range rejection, and bounded failure. It is not evidence
+that physical DMA initialization works or that compositor performance has
+improved. Hardware acceptance and timings must be recorded separately.
+
+```sh
+cargo test --manifest-path driver/Cargo.toml -p cedar-engine
+CC_riscv64gc_unknown_none_elf=/opt/homebrew/opt/llvm/bin/clang \
+AR_riscv64gc_unknown_none_elf=/opt/homebrew/opt/llvm/bin/llvm-ar \
+    dross/rv64/build.sh rv-gpu
+```
+
+Use LLVM with the RISC-V backend; Apple's system clang lacks that backend.
+On other hosts set the same conventional target CC/AR environment variables
+to appropriate tools. No hardware access is performed by these commands.
+
+Remaining: physical board validation; useful measured compositor integration;
+optional system-memory staging would require separately authorized physical
+DMA and a Radeon GART implementation. Shader/CP firmware, classic Radeon DRM
+ioctls/winsys, and Mesa r600/OpenGL remain separate work. The amdgpu winsys
+cannot serve this pre-GCN GPU.

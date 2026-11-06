@@ -1,0 +1,139 @@
+//! Cedar's synchronous local-VRAM DMA engine, hosted from Linux Radeon C.
+//!
+//! The owner must initialize the ASIC/VRAM first and exclusively own the GPU.
+//! This interface never enables PCI bus mastering, IRQs, host DMA or shaders.
+#![no_std]
+extern crate alloc;
+use alloc::{boxed::Box, vec};
+use core::{ffi::c_void, ptr::NonNull};
+
+/// MMIO offsets are bytes. Implementations must order device and VRAM accesses.
+pub trait Io {
+    fn read(&mut self, register: u32) -> u32;
+    fn write(&mut self, register: u32, value: u32);
+    fn delay_us(&mut self, us: u32);
+    fn barrier(&mut self);
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error(pub i32);
+#[repr(C)]
+struct Callbacks {
+    context: *mut c_void,
+    read: unsafe extern "C" fn(*mut c_void, u32) -> u32,
+    write: unsafe extern "C" fn(*mut c_void, u32, u32),
+    delay: unsafe extern "C" fn(*mut c_void, u32),
+    barrier: unsafe extern "C" fn(*mut c_void),
+}
+unsafe extern "C" {
+    fn cedar_state_size() -> usize;
+    fn cedar_start(
+        state: *mut c_void,
+        callbacks: *const Callbacks,
+        ring: *mut u32,
+        ring_gpu: u64,
+        wb: *mut u32,
+        wb_gpu: u64,
+        vram_start: u64,
+        vram_end: u64,
+        timeout_us: u32,
+    ) -> i32;
+    fn cedar_copy_pages(state: *mut c_void, src: u64, dst: u64, pages: u32) -> i32;
+    fn cedar_stop(state: *mut c_void) -> i32;
+}
+unsafe extern "C" fn read<I: Io>(ctx: *mut c_void, r: u32) -> u32 {
+    unsafe { &mut *ctx.cast::<I>() }.read(r)
+}
+unsafe extern "C" fn write<I: Io>(ctx: *mut c_void, r: u32, v: u32) {
+    unsafe { &mut *ctx.cast::<I>() }.write(r, v);
+}
+unsafe extern "C" fn delay<I: Io>(ctx: *mut c_void, us: u32) {
+    unsafe { &mut *ctx.cast::<I>() }.delay_us(us);
+}
+unsafe extern "C" fn barrier<I: Io>(ctx: *mut c_void) {
+    unsafe { &mut *ctx.cast::<I>() }.barrier();
+}
+
+/// Reserved local VRAM mappings. Ring is 16 KiB, writeback is 4 KiB.
+#[derive(Clone, Copy)]
+pub struct Memory {
+    pub ring: NonNull<u32>,
+    pub ring_gpu: u64,
+    pub writeback: NonNull<u32>,
+    pub writeback_gpu: u64,
+    pub vram_start: u64,
+    pub vram_end: u64,
+}
+pub struct Engine<I: Io> {
+    state: Box<[u64]>,
+    // Box keeps C's callback context stable when Engine is moved.
+    _io: Box<I>,
+    running: bool,
+}
+impl<I: Io> Engine<I> {
+    /// Run the upstream bounded ring write/readback test and start the ring.
+    ///
+    /// # Safety
+    /// Ring and writeback must be disjoint, uncached/device mapped VRAM with
+    /// at least 16 KiB and 4 KiB respectively. Both mappings and the MMIO
+    /// authority in `io` must outlive this engine, remain exclusively owned,
+    /// and survive failed/timeout commands until the GPU has stopped. All
+    /// addresses are GPU local addresses (not PCI BAR/CPU addresses).
+    pub unsafe fn start(io: I, memory: Memory, timeout_us: u32) -> Result<Self, Error> {
+        let bytes = unsafe { cedar_state_size() };
+        let mut state = vec![0u64; bytes.div_ceil(8)].into_boxed_slice();
+        let mut io = Box::new(io);
+        let callbacks = Callbacks {
+            context: (&mut *io as *mut I).cast(),
+            read: read::<I>,
+            write: write::<I>,
+            delay: delay::<I>,
+            barrier: barrier::<I>,
+        };
+        let result = unsafe {
+            cedar_start(
+                state.as_mut_ptr().cast(),
+                &callbacks,
+                memory.ring.as_ptr(),
+                memory.ring_gpu,
+                memory.writeback.as_ptr(),
+                memory.writeback_gpu,
+                memory.vram_start,
+                memory.vram_end,
+                timeout_us,
+            )
+        };
+        if result != 0 {
+            return Err(Error(result));
+        }
+        Ok(Self { state, _io: io, running: true })
+    }
+    /// Copy disjoint, page-aligned VRAM ranges. Each submission is at most
+    /// 1 MiB and completes before the next starts. Reserved engine pages and
+    /// out-of-VRAM addresses are rejected before writing the ring.
+    pub fn copy_pages(&mut self, src: u64, dst: u64, pages: u32) -> Result<(), Error> {
+        if !self.running {
+            return Err(Error(-5));
+        }
+        // C validates the entire request before enqueue; split only after all
+        // arithmetic and range checks in the single-submission API succeed.
+        let result = unsafe { cedar_copy_pages(self.state.as_mut_ptr().cast(), src, dst, pages) };
+        if result == 0 { Ok(()) } else { Err(Error(result)) }
+    }
+    /// Drain within the configured bound, then disable the ring. A timeout
+    /// still disables the ring and permanently rejects future submissions.
+    pub fn stop(&mut self) -> Result<(), Error> {
+        if !self.running {
+            return Ok(());
+        }
+        self.running = false;
+        let result = unsafe { cedar_stop(self.state.as_mut_ptr().cast()) };
+        if result == 0 { Ok(()) } else { Err(Error(result)) }
+    }
+}
+impl<I: Io> Drop for Engine<I> {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+#[cfg(test)]
+mod tests;
