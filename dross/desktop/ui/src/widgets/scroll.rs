@@ -1,5 +1,5 @@
 use crate::{
-    Anchor, Container, Cx, Dir, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Anchor, Container, Cx, Dir, Event, Handled, InputEvent, Key, Mods, PaintCx, Proposal, Rect, Role, Semantics, Size,
     Widget,
 };
 use alloc::string::String;
@@ -273,12 +273,13 @@ impl Widget for Scroll {
                 cx.release_pointer();
                 Handled::Yes
             }
-            InputEvent::Key { key, .. } => {
+            InputEvent::Key { key, mods } => {
                 match key {
                     Key::Up => self.scroll_to(cx, self.offset.saturating_sub(LINE)),
                     Key::Down => self.scroll_to(cx, self.offset.saturating_add(LINE)),
-                    Key::PageUp => self.page(cx, -1),
-                    Key::PageDown => self.page(cx, 1),
+                    // With Ctrl it's the program's, as going between tabs is.
+                    Key::PageUp if !mods.has(Mods::CTRL) => self.page(cx, -1),
+                    Key::PageDown if !mods.has(Mods::CTRL) => self.page(cx, 1),
                     Key::Home => self.scroll_to(cx, 0),
                     Key::End => self.scroll_to(cx, self.max_offset()),
                     _ => return Handled::No,

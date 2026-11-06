@@ -874,8 +874,9 @@ impl RichEditor {
             Key::End if word => self.document_edge(cx, true, extend),
             Key::Home => self.line_edge(cx, false, extend),
             Key::End => self.line_edge(cx, true, extend),
-            Key::PageUp => self.page(cx, false, extend),
-            Key::PageDown => self.page(cx, true, extend),
+            // With Ctrl it's the program's, as going between tabs is.
+            Key::PageUp if !word => self.page(cx, false, extend),
+            Key::PageDown if !word => self.page(cx, true, extend),
             Key::Backspace => self.delete(cx, false, word_delete),
             Key::Delete => self.delete(cx, true, word_delete),
             Key::Enter => {

@@ -334,6 +334,53 @@ def trash():
     print('trash: ok')
 
 
+def controls():
+    """The window with every control in a language that reads each way, used from the keyboard: each kind of control, its
+    menus past the edge of the window, alerts, a form and the file window, each page, and the menu that ends it."""
+    native = desktop / 'target/x86_64-unknown-none/release'
+    for locale, forward, inward in [('en', 'right', 'right'), ('ar-XB', 'left', 'left')]:
+        destination = desktop / f'target/ui-controls/{locale}'
+        destination.mkdir(parents=True, exist_ok=True)
+        conf = destination / 'init.conf'
+        conf.write_text((here / 'qemu-controls-init.conf').read_text().replace('LOCALE', locale))
+        image(conf, destination, extra=[('oscar-controls', native / 'oscar-controls')])
+        keys = ['pause', 'shot-choices'] + typed_keys('hi') + ['tab'] + typed_keys('x') + ['tab', 'up']
+        # A select's list, with the first line. Then the slider, as the window reads, the checkboxes and the radio buttons.
+        keys += ['tab', 'down', 'pause', 'shot-select', 'down', 'ret', 'pause', 'tab', forward, forward, 'tab', 'spc', 'tab', 'spc', 'tab', 'down', 'pause', 'shot-marked']
+        # An alert, and a question that Enter says no to, on its buttons. A form takes what's typed in it.
+        keys += ['tab', 'ret', 'pause', 'pause', 'shot-alert', 'ret', 'pause', 'tab', 'ret', 'pause', 'pause', 'shot-question', 'ret', 'pause']
+        keys += ['tab', 'ret', 'pause', 'pause'] + typed_keys('fd') + ['pause', 'shot-form', 'ret', 'pause']
+        # Menus, a line with a mark in one, and another menu to the side of it.
+        keys += ['alt-v', 'pause', 'shot-menu', 'w', 'pause', 'alt-v', 'z', 'pause', 'pause', 'shot-submenu', 'l', 'pause']
+        keys += ['alt-f', 'o', 'pause', 'pause', 'shot-files'] + typed_keys('report.txt\n') + ['pause', 'pause']
+        # The other pages, with something done on each.
+        keys += ['ctrl-pgdn', 'pause', 'shot-text'] + typed_keys('n') + ['ctrl-pgdn', 'pause', 'shot-lists', 'down', 'pause']
+        keys += ['ctrl-pgdn', 'pause', 'shot-paper'] + typed_keys('q') + ['pause', 'ctrl-pgdn', 'pause', 'shot-pictures', 'alt-f', 'q']
+        log, status = boot_and_type(destination, None, keys, ready='controls: open')
+        shots = {}
+        names = ['windows', 'choices', 'select', 'marked', 'alert', 'question', 'form', 'menu', 'submenu', 'files', 'text', 'lists', 'paper', 'pictures']
+        for name in names:
+            if (destination / f'{name}.ppm').exists():
+                to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+                shots[name] = (destination / f'{name}.ppm').read_bytes()
+        text = log.read_text(errors='replace')
+        for line in text.splitlines():
+            if 'controls:' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
+                print(line[:170])
+        print('status', status)
+        if status != 33 or 'init: all checks passed' not in text or 'controls: closed' not in text or 'panic' in text:
+            raise SystemExit(f'controls failed in {locale}: QEMU status {status}; see {log}')
+        # In a pseudo-locale, what it said reads backwards and these only hold the values.
+        wanted = ['File name: hi', 'Copies: 2', 'Size: Small', 'Volume: 32', 'Read only: on', 'Size: Large', "Can't Save", 'report.txt', 'fd', 'Command 10', 'Command 14', 'Opened report.txt', 'Used Text', 'Used Pictures']
+        missing = missing_any(text, wanted) if locale == 'en' else [value for value in ['hi', '32', 'fd', 'report.txt'] if value not in text]
+        if missing:
+            raise SystemExit(f'controls in {locale} never said {missing}; see {log}')
+        same = [pair for pair in zip(names[1:], names[2:]) if shots.get(pair[0]) == shots.get(pair[1])]
+        if same or len(shots) != len(names):
+            raise SystemExit(f'controls in {locale}: nothing changed between {same}, or a picture is missing; see {destination}')
+    print('controls: ok')
+
+
 def disk_desktop():
     """A desktop with nothing but the core in the boot image. init reads the rest from the root: the session, the window server,
     the launcher, fonts and the word list. The launcher's list comes from the disk too, and has a program it wasn't built with."""
@@ -1202,6 +1249,8 @@ def main():
         return apps()
     if '--scrawl' in sys.argv:
         return scrawl()
+    if '--controls' in sys.argv:
+        return controls()
     if '--webb3' in sys.argv:
         return webb3()
     if '--webb3-tls' in sys.argv:

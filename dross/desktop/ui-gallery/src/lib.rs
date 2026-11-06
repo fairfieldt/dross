@@ -13,6 +13,8 @@ use oscar_ui::{
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
+pub mod controls;
+
 pub const WIDTH: u32 = 480;
 pub const HEIGHT: u32 = 360;
 

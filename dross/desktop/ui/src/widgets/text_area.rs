@@ -822,8 +822,9 @@ impl TextArea {
                 };
                 self.apply(cx, op, false);
             }
-            Key::PageUp if self.fill => self.page(cx, false, extend),
-            Key::PageDown if self.fill => self.page(cx, true, extend),
+            // With Ctrl it's the program's, as going between tabs is.
+            Key::PageUp if self.fill && !word => self.page(cx, false, extend),
+            Key::PageDown if self.fill && !word => self.page(cx, true, extend),
             Key::Character(c) if mods.shortcut() => match c.to_ascii_lowercase() {
                 'a' => self.select_all(cx),
                 'c' => self.copy(cx),

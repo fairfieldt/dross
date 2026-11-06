@@ -15,12 +15,16 @@ use oscar_text::{Align as TextAlign, Span, Truncate};
 use oscar_ui::{
     Alert, AnyId, Dialog, FileDialog, FileEntry, Headless, Id, Input, Key, Mods, TextSystem, Ui, UiOptions,
     widgets::{
-        Align, Block, BlockRow, Button, Cell, Checkbox, Column, Document, Frame, Grid, Icon, IconView, Image, Label, List,
+        Align, Block, BlockRow, Button, Cell, Checkbox, Column, Document, Frame, Grid, IconView, Image, Label, List,
         ListRow, Mark, MenuBar, MenuButton, MenuEntry, MenuItem, NumberField, Picture, Place, ProgressBar, RadioGroup, RichBlock,
         RichEditor, RichLine, Row, Ruler, Scroll, Section, Select, Separator, Sheet, Slider, Split, TabBar, TextArea, ToolButton,
     },
 };
-use oscar_ui_gallery::{SCENES, m, manifest_line, play};
+use oscar_ui_gallery::{
+    SCENES,
+    controls::{ARROW, CONTROLS_HEIGHT, CONTROLS_WIDTH, CORNER, Controls},
+    m, manifest_line, play,
+};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -182,6 +186,11 @@ const CONTROLS: &[Control] = &[
     Control { name: "alert-long", width: 300, height: 200, build: alert_long },
     Control { name: "dialog", width: 300, height: 200, build: dialog },
     Control { name: "dialog-tall", width: 300, height: 200, build: dialog_tall },
+    Control { name: "controls-choices", width: CONTROLS_WIDTH, height: CONTROLS_HEIGHT, build: |s| controls_page(s, 0) },
+    Control { name: "controls-text", width: CONTROLS_WIDTH, height: CONTROLS_HEIGHT, build: |s| controls_page(s, 1) },
+    Control { name: "controls-lists", width: CONTROLS_WIDTH, height: CONTROLS_HEIGHT, build: |s| controls_page(s, 2) },
+    Control { name: "controls-paper", width: CONTROLS_WIDTH, height: CONTROLS_HEIGHT, build: |s| controls_page(s, 3) },
+    Control { name: "controls-pictures", width: CONTROLS_WIDTH, height: CONTROLS_HEIGHT, build: |s| controls_page(s, 4) },
 ];
 
 /// A scene's window, and what a user can do to it.
@@ -526,16 +535,6 @@ fn tab_bar(s: &mut Stage) {
     });
     s.ui.focus(bar);
 }
-
-const ARROW: Icon = Icon([
-    0x0000, 0x0000, 0x0100, 0x0300, 0x0700, 0x0F00, 0x1FFC, 0x3FFC, 0x1FFC, 0x0F00, 0x0700, 0x0300, 0x0100,
-    0x0000, 0x0000, 0x0000,
-]);
-
-const CORNER: Icon = Icon([
-    0x0000, 0x7F00, 0x7F00, 0x7F00, 0x7F00, 0x7F00, 0x7F00, 0x7F00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
-    0x0000, 0x0000, 0x0000,
-]);
 
 fn tool_button(s: &mut Stage) {
     let root = s.ui.root();
@@ -963,6 +962,15 @@ fn dialog_tall(s: &mut Stage) {
         window.add(body, Checkbox::new(m::show_hidden()));
     }
     form.open(&mut s.ui).unwrap();
+}
+
+/// A page of the window with every control.
+fn controls_page(s: &mut Stage, page: usize) {
+    let mut controls = Controls::build(&mut s.ui);
+    s.ui.frame().unwrap();
+    controls.go_to(&mut s.ui, page);
+    let now = s.ui.backend().clock;
+    assert!(controls.serve(&mut s.ui, now).unwrap());
 }
 
 /// Without the CJK fonts, which nothing here needs, so that these work before `fonts/fetch.sh` has run.
