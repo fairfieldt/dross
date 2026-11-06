@@ -13,3 +13,14 @@ The QEMU emulator source [intel-hda.c](https://github.com/qemu/qemu/blob/master/
 Hardware identity evidence: `results/dross/hardware-20261103/final-memory-fs-netlog.txt` (PCI enumeration), and `results/dross/hardware-20261103/gpu3-netlog.txt` (the earlier Linux CS4208 probe, speaker pin12/headphone pin10). Results are archived outside the branch. Audible analogue route validation is still required.
 
 Output completion follows Intel HDA 1.0a sections 3.3.36–3.3.37: output BCIS reports descriptor data fetched into the DMA FIFO, while LPIB reports link progress. The service checks LPIB independently and waits at most 1 ms between checks, retaining the original request deadline. On enlight, the last 12,000-frame IOC reported position 67,016 against target 67,200; a later timer observation reached 67,488 with BCIS clear. The 24,000-frame clip showed the same ordering. Physical before/after evidence, including clean timeout/reuse and DMA teardown, is archived in `results/dross/enlight-audio-20261103` and `results/dross/enlight-audio-fix-20261103`. These logs do not prove audible analogue output, and headphone switching was not tested.
+
+Native RV64 Cedar HDA reuses the existing CORB/RIRB layout and finite command
+contract through a shared transport. Linux's current HDA controller table lists
+1002:aa68 as ATIHDMI with the normal snoop preset, not ATIHDMI_NS; it uses the
+standard CORBRP reset handshake and avoids the Intel TCSEL quirk. Its digital
+codec topology uses standard HDA getter verbs. Pre-rev3 ATI sink handling is
+vendor-specific: GET_SPEAKER_ALLOCATION=0xf70 rather than standard ELD. These
+facts were checked against [controllers/intel.c](https://github.com/torvalds/linux/blob/master/sound/hda/controllers/intel.c)
+and [v6.12 hda_eld.c](https://github.com/torvalds/linux/blob/v6.12/sound/pci/hda/hda_eld.c).
+The initial RV64 probe does not configure a digital stream or Radeon AFMT and
+does not infer sink audio support from an unread EDID extension.

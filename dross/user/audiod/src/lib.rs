@@ -2,6 +2,9 @@
 #![no_std]
 extern crate alloc;
 
+pub mod corb;
+pub mod hdmi;
+
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
 pub const FRAME_BYTES: u32 = 4;
@@ -100,6 +103,8 @@ pub fn connections(raw: &[u16], long: bool) -> Option<alloc::vec::Vec<u8>> {
 
 #[cfg(feature = "native")]
 pub mod hda;
+#[cfg(all(feature = "native",target_arch="riscv64"))]
+pub mod native;
 
 #[cfg(test)]
 mod tests {
