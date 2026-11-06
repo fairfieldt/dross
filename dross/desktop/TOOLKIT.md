@@ -30,7 +30,7 @@ Japanese or Chinese input method. The design leaves room for each of these.
 | Pointer | Both buttons and the wheel; touch arrives as the pointer | More cursor shapes, enter and leave, gestures |
 | Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`; popups drawn inside their window | Popups past the window, related and modal windows, programs asking for a size |
 | Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
-| Locale | Preferences, catalogs, plurals, numbers, sorting, case mapping and pseudo-locales; most controls mirror | Dates, the window server's direction flag |
+| Locale | Preferences, catalogs, plurals, numbers, dates, sorting, case mapping and pseudo-locales; most controls mirror | The window server's direction flag |
 
 ## Architecture
 
@@ -469,8 +469,13 @@ mapping. Sizes with all locales' compiled data on the native target:
 |---|---|
 | Plurals, numbers and case mapping, each | about 0.05 MiB |
 | Collator | 1.15 MiB |
-| Dates, one format set | 0.82 MiB |
-| Plurals, numbers, case mapping, collator, one date set | 1.97 MiB |
+| Dates and times, medium length, Gregorian calendar | 0.33 MiB |
+| Plurals, numbers, case mapping, collator, those dates | 1.48 MiB |
+
+A message shows a moment with `{$x :date}` or `{$x :datetime}`, given an `oscar_intl::Moment` made from
+Unix time and the user's offset from UTC, which nothing on dross knows yet. Only the Gregorian calendar is
+built in: all of them cost 0.88 MiB. How long ago something happened needs no data, being a plural message:
+`{$minutes} minutes ago`.
 
 Each program pays only for what it calls. `Intl::compare` took Scrawl, the one program that sorts,
 through `FileDialog`, up by 1.15 MiB to 7.3 MiB. Other toolkit programs hold none of the collator's

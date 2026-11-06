@@ -11,7 +11,8 @@
 //!   *   {{Delete {$count} files?}}
 //! ```
 //!
-//! `{$x}` is text and `{$x :number}` a number. `.match` selects on a number by plural category
+//! `{$x}` is text, `{$x :number}` a number, and `{$x :date}` and `{$x :datetime}` a moment shown with
+//! or without its time, for which a program pays only if it has such a message. `.match` selects on a number by plural category
 //! or exact value, or on text by exact value; `*` is required. English generates a typed function
 //! per message, so a bad ID or argument doesn't compile, and a translation that uses variables
 //! the source doesn't declare fails the build.
@@ -24,6 +25,8 @@ use std::{collections::BTreeMap, env, fmt, fs, path::Path};
 pub enum VarKind {
     Text,
     Number,
+    Date,
+    DateTime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +122,8 @@ impl Cursor<'_> {
             match self.name().as_str() {
                 "number" => Some(VarKind::Number),
                 "string" => Some(VarKind::Text),
+                "date" => Some(VarKind::Date),
+                "datetime" => Some(VarKind::DateTime),
                 other => return self.error(format!("unknown function :{other}")),
             }
         } else {
@@ -482,6 +487,7 @@ pub fn generate(bundle: &str, source: &[Message], translations: &[String]) -> St
             .map(|(name, kind)| match kind {
                 VarKind::Text => format!("{}: impl Into<String>", rust_name(name)),
                 VarKind::Number => format!("{}: i64", rust_name(name)),
+                VarKind::Date | VarKind::DateTime => format!("{}: oscar_intl::Moment", rust_name(name)),
             })
             .collect();
         let args: Vec<String> = message
@@ -490,6 +496,8 @@ pub fn generate(bundle: &str, source: &[Message], translations: &[String]) -> St
             .map(|(name, kind)| match kind {
                 VarKind::Text => format!("Arg::Text({}.into())", rust_name(name)),
                 VarKind::Number => format!("Arg::Number({})", rust_name(name)),
+                VarKind::Date => format!("Arg::date({})", rust_name(name)),
+                VarKind::DateTime => format!("Arg::datetime({})", rust_name(name)),
             })
             .collect();
         out.push_str(&format!(
@@ -585,6 +593,16 @@ mod tests {
     }
 
     #[test]
+    fn moments() {
+        let m = parse("a = {{{$x :date}}}\nb = {{{$x :datetime} and {$x}}}").unwrap();
+        assert_eq!(m[0].vars[0], ("x".to_string(), VarKind::Date));
+        assert_eq!(m[1].vars[0], ("x".to_string(), VarKind::DateTime));
+        let source = parse("a = {{{$x :date}}}").unwrap();
+        assert!(check(&source, &parse("a = {{{$x :datetime}}}").unwrap()).is_err());
+        assert!(generate("t", &source, &[]).contains("x: oscar_intl::Moment"));
+    }
+
+    #[test]
     fn plural_then_another_message() {
         let text = "files = .input {$count :number}\n  .match $count\n  0 {{None}}\n  one {{One}}\n  * {{{$count} files}}\nnext = {{After}}\n";
         let m = parse(text).unwrap();
@@ -615,7 +633,7 @@ mod tests {
             ("a = {{bad {literal}}}", 1),
             ("a = {{bad } alone}}", 1),
             ("a = {{bad \\q}}", 1),
-            ("a = {{{$x :date}}}", 1),
+            ("a = {{{$x :duration}}}", 1),
             ("a = {{ok}}\nb = .match $x\n one {{no star}}\n", 2),
             ("a = {{{$x} {$x :number}}}", 1),
         ];

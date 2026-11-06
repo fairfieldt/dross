@@ -1,4 +1,4 @@
-use oscar_intl::{Dir, Intl};
+use oscar_intl::{Dir, Intl, Moment};
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
 const FSI: char = '\u{2068}';
@@ -169,4 +169,46 @@ fn numbers_on_their_own_follow_the_language() {
     assert_eq!(Intl::new(&["en"]).number(1234), "1,234");
     assert_eq!(Intl::new(&["fa"]).number(12), "۱۲");
     assert_eq!(Intl::new(&[]).number(7), "7");
+}
+
+/// 2026-11-06 09:02 UTC.
+const WHEN: i64 = 1793955720;
+
+#[test]
+fn moments_are_written_as_the_language_writes_them() {
+    let when = Moment::from_unix(WHEN, 0);
+    let en = Intl::new(&["en"]);
+    assert_eq!(en.format(&m::due(when)), format!("Due {}", iso("Nov 6, 2026")));
+    assert!(en.format(&m::sent(when)).contains("Nov 6, 2026"));
+    assert!(en.format(&m::sent(when)).contains("9:02"));
+    assert_eq!(Intl::new(&["ja"]).format(&m::due(when)), format!("期限 {}", iso("2026/11/06")));
+    let xa = Intl::new(&["en-XA"]);
+    assert_eq!(xa.format(&m::due(when)), format!("[Ðûé {}]", iso("Nov 6, 2026")));
+    let mirrored = Intl::new(&["ar-XB"]).format(&m::due(when));
+    assert!(mirrored.contains("06\u{200f}/11\u{200f}/2026"), "as Arabic writes it: {mirrored}");
+}
+
+#[test]
+fn a_moment_comes_from_unix_time_on_the_right_day() {
+    let on = |seconds, zone| {
+        let text = Intl::new(&["en"]).format(&m::sent(Moment::from_unix(seconds, zone)));
+        text.replace(['\u{2068}', '\u{2069}', '\u{202f}'], " ")
+    };
+    assert!(on(0, 0).contains("Jan 1, 1970"));
+    assert!(on(0, 0).contains("12:00"));
+    assert!(on(-1, 0).contains("Dec 31, 1969"));
+    assert!(on(-1, 0).contains("11:59"));
+    assert!(on(1709208000, 0).contains("Feb 29, 2024"), "a leap day");
+    assert!(on(WHEN, 60).contains("10:02"), "an hour ahead");
+    assert!(on(WHEN, -600).contains("Nov 5, 2026"), "ten hours behind is yesterday");
+    assert!(on(951782400, 0).contains("Feb 29, 2000"), "a leap century");
+    assert!(on(4107542400, 0).contains("Mar 1, 2100"), "not a leap century");
+}
+
+#[test]
+fn a_moment_too_far_off_says_nothing_rather_than_failing() {
+    let intl = Intl::new(&["en"]);
+    for seconds in [i64::MAX, i64::MIN] {
+        assert_eq!(intl.format(&m::due(Moment::from_unix(seconds, 0))), format!("Due {}", iso("")));
+    }
 }
