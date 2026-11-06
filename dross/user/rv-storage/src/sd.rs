@@ -7,7 +7,7 @@
 pub enum Error { Timeout, Controller, Response(u8), Data(u8), Crc, Unsupported, Bounds, ReadOnly, Faulted }
 pub type Result<T> = core::result::Result<T, Error>;
 pub const BLOCK_SIZE: usize = 512;
-use crate::gpt::{self, Boundary};
+use crate::{block::{self, Device}, gpt::{self, Boundary}};
 /// The bus owns its mapping and has no outstanding DMA. exchange returns only
 /// once the byte has left the controller and its matching RX byte is consumed.
 pub trait Bus {
@@ -207,6 +207,18 @@ impl<B: Bus> Card<B> {
         let cleanup = self.bus.exchange(0xff, tail);
         match (result, cleanup) { (Ok(v), Ok(_)) => Ok(v), (Err(e), _) | (_, Err(e)) => Err(e) }
     }
+}
+impl<B: Bus> Device for Card<B> {
+    fn blocks(&self) -> u64 { self.blocks }
+    fn read(&mut self, lba: u64, out: &mut [u8]) -> core::result::Result<(), block::Error> {
+        for (i, b) in out.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() { Card::read(self, lba + i as u64, b)?; }
+        Ok(())
+    }
+    fn write(&mut self, lba: u64, data: &[u8]) -> core::result::Result<(), block::Error> {
+        for (i, b) in data.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() { Card::write(self, lba + i as u64, b)?; }
+        Ok(())
+    }
+    fn flush(&mut self) -> core::result::Result<(), block::Error> { Ok(Card::flush(self)?) }
 }
 impl<B: Bus> Drop for Card<B> { fn drop(&mut self) { let _ = self.stop(); } }
 

@@ -25,3 +25,9 @@ name = "rv-sd-dump"
 path = "src/bin/rv-sd-dump.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "rv-sd-bench"
+path = "src/bin/rv-sd-bench.rs"
+test = false
+bench = false

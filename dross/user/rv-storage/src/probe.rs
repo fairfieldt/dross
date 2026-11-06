@@ -54,16 +54,26 @@ impl FileProbe {
     /// ELF slices are the release RV64 fsd and rv-file-probe images. A partition
     /// selector is optional; fsd's existing GPT/whole-device rules still apply.
     pub fn launch(account: Handle, fsd_elf: &[u8], probe_elf: &[u8], partition: Option<u64>) -> Result<Self, Error> {
+        Self::start(account, fsd_elf, probe_elf, partition, None, &[])
+    }
+    /// The same with a writable mount, whose file times start from `epoch`. fsd
+    /// flushes on exit, so only an exit of 0 means what it wrote has reached the device.
+    pub fn launch_writable(account: Handle, fsd_elf: &[u8], client_elf: &[u8], epoch: u64, client_values: &[(&str, &str)]) -> Result<Self, Error> {
+        Self::start(account, fsd_elf, client_elf, None, Some(epoch), client_values)
+    }
+    fn start(account: Handle, fsd_elf: &[u8], probe_elf: &[u8], partition: Option<u64>, writable: Option<u64>, client_values: &[(&str, &str)]) -> Result<Self, Error> {
         let (block, disk) = pair()?;
         let (files, directory) = pair()?;
         let (control, service) = pair()?;
         let (report, client_report) = pair()?;
         let selector = partition.map(|p| format!("{p}"));
-        let values = selector.as_ref().map(|v| vec![("partition", v.as_str())]).unwrap_or_default();
+        let epoch = writable.map(|e| format!("{e}"));
+        let mut values = selector.as_ref().map(|v| vec![("partition", v.as_str())]).unwrap_or_default();
+        if let Some(e) = &epoch { values.extend([("writable", "1"), ("epoch", e.as_str())]); }
         let server = spawn_image(account, fsd_elf, "fsd", vec![("block", disk), ("files", directory), ("service", service)], &values)?;
         // If client creation fails, control drops and fsd exits through its
         // normal service-channel closure path; it holds no device authority.
-        let client = spawn_image(account, probe_elf, "rv-file-probe", vec![("files", files), ("report", client_report)], &[])?;
+        let client = spawn_image(account, probe_elf, "rv-file-probe", vec![("files", files), ("report", client_report)], client_values)?;
         Ok(Self { block:Some(block), report, control: Some(control), server, client, passed: false, server_exit: None, client_exit: None })
     }
     pub fn block(&self) -> Handle { raw(self.block.as_ref().expect("block service already aborted")) }

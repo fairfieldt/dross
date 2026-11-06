@@ -472,6 +472,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rv-sd-fs"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "rv-storage",
+]
+
+[[package]]
 name = "rv-smoke"
 version = "0.1.0"
 dependencies = [
