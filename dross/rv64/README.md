@@ -106,7 +106,9 @@ need testing on the board. QEMU cannot establish those hardware results.
   Drivers must use device fences; volatile accesses alone do not order MMIO.
 - IRQ_BIND (64) binds a granted wired source to a notification; IRQ_ACK (65)
   re-enables it after the driver drains the device. The kernel masks a source
-  before notifying and completes the PLIC claim. Closing the last interrupt
+  before notifying. ACK re-enables it before completing the PLIC claim, as
+  hardware ignores completion of a disabled source
+  ([PLIC completion semantics](https://docs.riscv.org/reference/plic/plic-completion.html)). Closing the last interrupt
   handle disables and releases the binding. Existing x86 IRQ_MSI is unchanged.
 - There is **no identity-DMA fallback**. RV64 DMA-domain creation returns
   NotFound; the x86 Intel/AMD IOMMU backends retain their existing behavior.

@@ -1,4 +1,4 @@
-//! PLIC capabilities: mask before notification, re-enable only on owner ACK.
+//! PLIC capabilities: mask a claimed source and defer completion to owner ACK.
 use crate::ipc::Notification;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +10,7 @@ struct Binding {
     cpu: u32,
     notification: Arc<Notification>,
     bits: u64,
+    claimed: bool,
 }
 static SOURCES: Mutex<[Option<Binding>; 1024]> = Mutex::new([const { None }; 1024]);
 fn read(off: u64) -> u32 {
@@ -100,6 +101,7 @@ impl Interrupt {
             cpu,
             notification,
             bits,
+            claimed: false,
         });
         write(source as u64 * 4, 1);
         enable(source, cpu, true);
@@ -111,13 +113,33 @@ impl Interrupt {
         })
     }
     pub fn ack(&self) {
-        let _sources = SOURCES.lock();
-        enable(self.source, self.cpu, true);
+        let mut sources = SOURCES.lock();
+        let binding = sources[self.source as usize]
+            .as_mut()
+            .expect("live interrupt binding");
+        if binding.claimed {
+            // PLIC completion is ignored while the source is disabled for this
+            // context. The driver has drained the device; enable before EOI.
+            enable(self.source, self.cpu, true);
+            write(0x20_0004 + context(self.cpu) as u64 * 0x1000, self.source);
+            unsafe {
+                core::arch::asm!("fence iorw, iorw");
+            }
+            binding.claimed = false;
+        }
     }
 }
 impl Drop for Interrupt {
     fn drop(&mut self) {
         let mut sources = SOURCES.lock();
+        if sources[self.source as usize]
+            .as_ref()
+            .is_some_and(|b| b.claimed)
+        {
+            // Release an outstanding gateway even if its userspace owner died.
+            enable(self.source, self.cpu, true);
+            write(0x20_0004 + context(self.cpu) as u64 * 0x1000, self.source);
+        }
         enable(self.source, self.cpu, false);
         sources[self.source as usize] = None;
     }
@@ -132,16 +154,23 @@ pub fn dispatch() {
         }
         let mut delivery = None;
         {
-            let sources = SOURCES.lock();
-            if let Some(Some(b)) = sources.get(source as usize) {
+            let mut sources = SOURCES.lock();
+            if let Some(Some(b)) = sources.get_mut(source as usize) {
                 assert_eq!(cpu, b.cpu);
+                assert!(!b.claimed, "PLIC source claimed twice without completion");
+                b.claimed = true;
                 enable(source, cpu, false);
                 delivery = Some((b.notification.clone(), b.bits));
             }
         }
-        write(claim, source);
         if let Some((n, bits)) = delivery {
             n.signal(bits);
+        } else {
+            // An unexpected enabled source still needs completion before it is
+            // masked; otherwise its gateway could remain in service forever.
+            let _sources = SOURCES.lock();
+            write(claim, source);
+            enable(source, cpu, false);
         }
     }
 }
