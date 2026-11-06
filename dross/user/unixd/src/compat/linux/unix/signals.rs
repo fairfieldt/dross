@@ -131,6 +131,8 @@ fn set_alarm(p: &Arc<Process>, value_ns: u64, interval_ns: u64) -> Result<(u64, 
 fn alarm_fired(p: &Arc<Process>) {
     {
         let mut alarm = state(p).alarm.lock();
+        // A queued event may have been superseded by cancellation or a new arm.
+        if alarm.deadline_ns == 0 || time::now_ns() < alarm.deadline_ns { return; }
         if alarm.interval_ns == 0 {
             alarm.deadline_ns = 0;
         } else {

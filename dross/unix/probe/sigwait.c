@@ -4,12 +4,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #define CHECK(x) do { if(!(x)){fprintf(stderr,"sigwait: line%d errno%d\n",__LINE__,errno);return 1;} }while(0)
 static volatile sig_atomic_t alarm_seen;
-static void alarm_handler(int n){(void)n;alarm_seen=1;}
+static void alarm_handler(int n){(void)n;alarm_seen++;}
+static int sleep_ms(long ms){
+ struct timespec left={ms/1000,(ms%1000)*1000000};
+ while(nanosleep(&left,&left)!=0)if(errno!=EINTR)return -1;
+ return 0;
+}
+static int wait_alarms(int count){
+ for(int i=0;i<500&&alarm_seen<count;i++)if(sleep_ms(2)!=0)return 0;
+ return alarm_seen>=count;
+}
 int main(void){
  sigset_t set,pending;sigemptyset(&set);sigaddset(&set,SIGUSR1);sigaddset(&set,SIGUSR2);
  CHECK(sigprocmask(SIG_BLOCK,&set,NULL)==0);
@@ -39,5 +49,20 @@ int main(void){
  /* musl's public sigtimedwait retries EINTR; check the kernel ABI directly. */
  CHECK(syscall(SYS_rt_sigtimedwait,&set,NULL,&limit,8)==-1&&errno==EINTR&&alarm_seen);
  CHECK(waitpid(child,&status,0)==child&&status==0);
- puts("ok: signal wait ordering, consumption, info, timeout, wakeup and interruption");return 0;
+ /* The timer watcher must own its event queue, consume one-shot expiry once,
+    and keep a cancelled or replaced deadline from delivering another signal. */
+ alarm_seen=0;
+ struct itimerval timer={{0,0},{0,20000}},off={{0,0},{0,0}};
+ CHECK(setitimer(ITIMER_REAL,&timer,NULL)==0);CHECK(wait_alarms(1));
+ CHECK(sleep_ms(80)==0&&alarm_seen==1);
+ timer.it_interval.tv_usec=20000;
+ CHECK(setitimer(ITIMER_REAL,&timer,NULL)==0);CHECK(wait_alarms(4));
+ CHECK(setitimer(ITIMER_REAL,&off,NULL)==0);CHECK(sleep_ms(40)==0);
+ int count=alarm_seen;CHECK(sleep_ms(80)==0&&alarm_seen==count);
+ timer.it_interval.tv_usec=0;timer.it_value.tv_usec=80000;
+ CHECK(setitimer(ITIMER_REAL,&timer,NULL)==0);
+ timer.it_value.tv_usec=15000;CHECK(setitimer(ITIMER_REAL,&timer,NULL)==0);
+ CHECK(wait_alarms(count+1));CHECK(sleep_ms(100)==0&&alarm_seen==count+1);
+ CHECK(setitimer(ITIMER_REAL,&off,NULL)==0);
+ puts("ok: signal wait ordering, consumption, timeout, interruption and realtime timers");return 0;
 }

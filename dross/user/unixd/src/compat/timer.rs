@@ -1,4 +1,5 @@
 //! Native timer events drive userspace alarm policy.
+use crate::loader::Owned;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, Ordering};
 use dross_abi::{Error, event};
@@ -9,13 +10,8 @@ pub struct Timer {
     callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     myself: Weak<Timer>,
     watching: AtomicBool,
+    armed: Mutex<Option<u64>>,
     _charge: crate::account::Charge,
-}
-struct Owned(Handle);
-impl Drop for Owned {
-    fn drop(&mut self) {
-        let _ = sys::close(self.0);
-    }
 }
 impl Timer {
     pub fn new() -> Result<Arc<Self>, Error> {
@@ -26,6 +22,7 @@ impl Timer {
             callback: Mutex::new(None),
             myself: myself.clone(),
             watching: AtomicBool::new(false),
+            armed: Mutex::new(None),
             _charge: charge,
         }))
     }
@@ -39,11 +36,14 @@ impl Timer {
                 return Err(error);
             }
         }
-        sys::timer_arm(self.handle, deadline)
+        let mut armed = self.armed.lock();
+        sys::timer_arm(self.handle, deadline)?;
+        *armed = Some(deadline);
+        Ok(())
     }
     fn start_watcher(&self) -> Result<(), Error> {
-        let queue = Owned(sys::event_queue_create(1)?);
-        let subscription = sys::object_subscribe(queue.0, self.handle, event::EXPIRED, 1)?;
+        let queue = Owned::new(sys::event_queue_create(1)?);
+        let subscription = sys::object_subscribe(queue.handle(), self.handle, event::EXPIRED, 1)?;
         let weak = self.myself.clone();
         let worker = dross_rt::thread::spawn(u64::MAX, move || {
             let mut events = [event::Event::default(); 1];
@@ -52,14 +52,25 @@ impl Timer {
                 if weak.strong_count() == 0 {
                     break;
                 }
-                match sys::event_wait(queue.0, &rearm, &mut events, sys::after_ms(100)) {
+                match sys::event_wait(queue.handle(), &rearm, &mut events, sys::after_ms(100)) {
                     Ok(count) => {
                         rearm.clear();
                         for taken in &events[..count] {
                             if taken.subscription == subscription {
                                 rearm.push(subscription);
                                 if let Some(timer) = weak.upgrade() {
-                                    let callback = timer.callback.lock().clone();
+                                    let callback = {
+                                        let mut armed = timer.armed.lock();
+                                        if armed.is_some_and(|deadline| deadline <= sys::clock()) {
+                                            *armed = None;
+                                            // Clear the level latch before rearming the subscription.
+                                            // A periodic callback may arm the next expiration.
+                                            let _ = sys::timer_cancel(timer.handle);
+                                            timer.callback.lock().clone()
+                                        } else {
+                                            None
+                                        }
+                                    };
                                     if let Some(callback) = callback {
                                         callback()
                                     }
@@ -69,7 +80,7 @@ impl Timer {
                     }
                     Err(Error::TimedOut) => {
                         rearm.clear();
-                        let _ = sys::subscription_rearm(queue.0, subscription);
+                        let _ = sys::subscription_rearm(queue.handle(), subscription);
                     }
                     Err(_) => break,
                 }
@@ -79,7 +90,10 @@ impl Timer {
         Ok(())
     }
     pub fn cancel(&self) -> Result<(), Error> {
-        sys::timer_cancel(self.handle)
+        let mut armed = self.armed.lock();
+        sys::timer_cancel(self.handle)?;
+        *armed = None;
+        Ok(())
     }
 }
 impl Drop for Timer {
