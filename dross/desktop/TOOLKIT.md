@@ -214,7 +214,7 @@ and semantics.
 | `TextField` | Single line; content type; secret variant |
 | `TextArea` | Multi-line; per-paragraph layout |
 | `NumberField` | Accepts the locale's digits and separators; stores a number, not a string |
-| `Select` | Closed list in a popup; type-ahead, folding case until there's a collator |
+| `Select` | Closed list in a popup; type-ahead, folding case until there's a collator. Options can be replaced while it runs, and the choice stays by its text. Options can be disabled. Placeholder, and a width between limits |
 | `Slider` | Value goes with reading direction |
 | `ProgressBar` | Determinate and indeterminate |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
