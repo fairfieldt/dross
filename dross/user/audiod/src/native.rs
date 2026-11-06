@@ -43,6 +43,9 @@ impl Controller {
         let streams=self.streams();
         if streams==0 || 0x80+streams*0x20>self.mmio.len(){return Err(Error::WrongType);}
         self.mmio.write32(0x20,0);write16(&self.mmio,0x0c,0);
+        // No inherited firmware position-buffer address may become an extra
+        // DMA target when the first output stream starts.
+        self.mmio.write32(0x70,0);self.mmio.write32(0x74,0);
         self.stop_engines()?;
         self.mmio.write32(8,self.mmio.read32(8)&!1);
         wait(sys::after_ms(100),||self.mmio.read32(8)&1==0)?;delay_us(100);
