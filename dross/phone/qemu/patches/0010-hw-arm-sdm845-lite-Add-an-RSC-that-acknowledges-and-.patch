@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tom Fairfield <tom@fairfieldt.com>
+Date: Fri, 6 Nov 2026 10:44:38 -0800
+Subject: [PATCH 10/10] hw/arm/sdm845-lite: Add an RSC that acknowledges, and
+ an optional cmd-db
+
+For the Linux cross-check. Triggering a TCS raises its interrupt and no vote goes
+anywhere. A cmd-db file beside the load file makes that region ordinary RAM holding
+the table. Without one it traps like the other no-map regions.
+---
+ hw/arm/sdm845-lite.c          | 41 +++++++++++++++++++---
+ hw/misc/sdm845_regs.c         | 66 ++++++++++++++++++++++++++++++++---
+ include/hw/misc/sdm845_regs.h |  2 ++
+ 3 files changed, 99 insertions(+), 10 deletions(-)
+
+diff --git a/hw/arm/sdm845-lite.c b/hw/arm/sdm845-lite.c
+index c995d79..ccb7879 100644
+--- a/hw/arm/sdm845-lite.c
++++ b/hw/arm/sdm845-lite.c
+@@ -80,6 +80,14 @@
+ #define SDM845_AUTOREFRESH_ENABLE   (1U << 31)
+ #define SDM845_AUTOREFRESH_HANDOFF  (SDM845_AUTOREFRESH_ENABLE | 1)
+ 
++/* The apps RSC's DRV 2, the fajita tree's qcom,drv-id, and its third interrupt. */
++#define SDM845_RSC_DRV2_BASE 0x179e0000ULL
++#define SDM845_RSC_DRV2_SPI 5
++
++/* AOP firmware's table on a phone. Only the Linux cross-check supplies one. */
++#define SDM845_CMD_DB_BASE  0x85fe0000ULL
++#define SDM845_CMD_DB_SIZE  0x20000
++
+ /* uart9, the fajita tree's serial0. */
+ #define SDM845_GENI_BASE    0xa84000ULL
+ #define SDM845_GENI_SPI     354
+@@ -245,12 +253,20 @@ static const MemoryRegionOps sdm845_forbidden_ops = {
+     .valid.max_access_size = 8,
+ };
+ 
+-static void sdm845_create_nomap_windows(Sdm845LiteState *s)
++/*
++ * Software may read AOP's cmd-db, unlike the other regions. With no table supplied
++ * it traps. With one, a file named cmd-db beside the load file, it is ordinary RAM.
++ */
++static void sdm845_create_nomap_windows(Sdm845LiteState *s, bool has_cmd_db)
+ {
+     for (int i = 0; i < ARRAY_SIZE(sdm845_nomap_windows); i++) {
+         const Sdm845NoMapRegion *w = &sdm845_nomap_windows[i];
+         g_autofree char *name = g_strdup_printf("no-map %s", w->name);
+ 
++        if (has_cmd_db && w->base == SDM845_CMD_DB_BASE) {
++            continue;
++        }
++
+         memory_region_init_io(&s->nomap[i], OBJECT(s), &sdm845_nomap_ops, (void *)w,
+                               name, w->size);
+         memory_region_add_subregion_overlap(get_system_memory(), w->base, &s->nomap[i], 1);
+@@ -422,6 +438,7 @@ static void sdm845_load(Sdm845LiteState *s)
+     MachineState *ms = MACHINE(s);
+     g_autofree char *text = NULL;
+     g_autofree char *dir = NULL;
++    g_autofree char *cmd_db = NULL;
+     g_autofree char *image = NULL;
+     g_autofree char *dtb = NULL;
+     g_autofree char *ramdisk = NULL;
+@@ -460,6 +477,15 @@ static void sdm845_load(Sdm845LiteState *s)
+     image = g_build_filename(dir, "Image", NULL);
+     dtb = g_build_filename(dir, "dtb", NULL);
+     ramdisk = g_build_filename(dir, "ramdisk", NULL);
++    cmd_db = g_build_filename(dir, "cmd-db", NULL);
++    sdm845_create_nomap_windows(s, g_file_test(cmd_db, G_FILE_TEST_EXISTS));
++    if (g_file_test(cmd_db, G_FILE_TEST_EXISTS)) {
++        if (get_image_size(cmd_db, NULL) > SDM845_CMD_DB_SIZE ||
++            load_image_targphys(cmd_db, SDM845_CMD_DB_BASE, SDM845_CMD_DB_SIZE, NULL) < 0) {
++            error_report("could not load %s at 0x%llx", cmd_db, SDM845_CMD_DB_BASE);
++            exit(1);
++        }
++    }
+     if (g_file_test(ramdisk, G_FILE_TEST_EXISTS)) {
+         ramdisk_size = get_image_size(ramdisk, NULL);
+     }
+@@ -627,7 +653,8 @@ static void sdm845_create_scanout(Sdm845LiteState *s)
+                                 &s->autorefresh_reg);
+ }
+ 
+-static void sdm845_create_regs(const char *name, hwaddr base, uint64_t size, uint32_t kind)
++static DeviceState *sdm845_create_regs(const char *name, hwaddr base, uint64_t size,
++                                       uint32_t kind)
+ {
+     DeviceState *dev = qdev_new(TYPE_SDM845_REGS);
+ 
+@@ -636,10 +663,15 @@ static void sdm845_create_regs(const char *name, hwaddr base, uint64_t size, uin
+     qdev_prop_set_uint32(dev, "kind", kind);
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
++    return dev;
+ }
+ 
+-static void sdm845_create_stubs(Sdm845LiteState *s)
++static void sdm845_create_stubs(Sdm845LiteState *s, DeviceState *gic)
+ {
++    DeviceState *rsc = sdm845_create_regs("apps-rsc-drv2", SDM845_RSC_DRV2_BASE, 0x10000,
++                                          SDM845_REGS_RSC);
++
++    sysbus_connect_irq(SYS_BUS_DEVICE(rsc), 0, qdev_get_gpio_in(gic, SDM845_RSC_DRV2_SPI));
+     sdm845_create_regs("gcc", 0x00100000, 0x1f0000, SDM845_REGS_GCC);
+     sdm845_create_regs("tlmm", 0x03400000, 0xc00000, SDM845_REGS_TLMM);
+     sdm845_create_regs("pdc", 0x0b220000, 0x30000, SDM845_REGS_PLAIN);
+@@ -733,7 +765,6 @@ static void sdm845_lite_init(MachineState *ms)
+         exit(1);
+     }
+     memory_region_add_subregion(get_system_memory(), SDM845_RAM_BASE, ms->ram);
+-    sdm845_create_nomap_windows(SDM845_LITE_MACHINE(ms));
+     sdm845_load(SDM845_LITE_MACHINE(ms));
+     for (int n = 0; n < SDM845_NUM_CPUS; n++) {
+         sdm845_create_cpu(ms, n);
+@@ -741,7 +772,7 @@ static void sdm845_lite_init(MachineState *ms)
+     gic = sdm845_create_gic();
+     sdm845_create_console(gic);
+     sdm845_create_scanout(SDM845_LITE_MACHINE(ms));
+-    sdm845_create_stubs(SDM845_LITE_MACHINE(ms));
++    sdm845_create_stubs(SDM845_LITE_MACHINE(ms), gic);
+ 
+     /* Everything not modeled reads as zero, ignores writes and logs with -d unimp. */
+     create_unimplemented_device("sdm845-soc", 0, SDM845_ADDR_SPACE);
+diff --git a/hw/misc/sdm845_regs.c b/hw/misc/sdm845_regs.c
+index 11bbdf6..0dc192f 100644
+--- a/hw/misc/sdm845_regs.c
++++ b/hw/misc/sdm845_regs.c
+@@ -1,7 +1,8 @@
+ /*
+- * Register stubs for sdm845-lite: enough for software that polls GCC, TLMM, PDC and
+- * the QUP wrappers to carry on. Nothing here clocks or muxes anything. Registers
+- * read back what was written, and these few rules come from Linux's drivers:
++ * Register stubs for sdm845-lite: enough for software that polls GCC, TLMM, PDC, the
++ * QUP wrappers and the RSC to carry on. Nothing here clocks or muxes anything, and the
++ * RSC only acknowledges: no vote goes anywhere. Registers read back what was written,
++ * and these few rules come from Linux's drivers:
+  *
+  *   GCC branch   CLK_OFF, bit 31, is clear while the enable or vote bit is set
+  *   GCC RCG      CMD_UPDATE, bit 0, clears at once, and CMD_ROOT_OFF is never set
+@@ -9,6 +10,7 @@
+  *                SW_COLLAPSE, bit 0. Every GDSC starts off.
+  *   GCC PLL      always locked and active
+  *   TLMM         GPIO_IN follows GPIO_OUT for an output, and the pull for an input
++ *   RSC          triggering a TCS raises its interrupt at once
+  *
+  * These are this driver-side reading, and the phone's handoff state is unknown.
+  *
+@@ -17,6 +19,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/module.h"
++#include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/misc/sdm845_regs.h"
+@@ -60,6 +63,21 @@ typedef struct {
+ /* Version 1.0. An assumption: no 845 has been read. Linux halves its rate from 2.5. */
+ #define QUP_HW_VER              0x10000000
+ 
++/* RSC layout version 2.7, as rpmh-rsc.c has it. Version and sizes are assumptions. */
++#define RSC_DRV_ID              0
++#define RSC_DRV_ID_V2_7         ((2 << 16) | (7 << 8))
++#define RSC_PRNT_CHLD_CONFIG    0x0c
++/* 16 commands per TCS, and 8 TCSes for DRV 2, the one the fajita tree uses. */
++#define RSC_CONFIG              ((16U << 27) | (8 << 12))
++/* The fajita tree's qcom,tcs-offset. */
++#define RSC_TCS_BASE            0xd00
++#define RSC_TCS_STRIDE          672
++#define RSC_IRQ_ENABLE          (RSC_TCS_BASE + 0)
++#define RSC_IRQ_STATUS          (RSC_TCS_BASE + 4)
++#define RSC_IRQ_CLEAR           (RSC_TCS_BASE + 8)
++#define RSC_TCS_CONTROL         0x14
++#define RSC_AMC_TRIGGER         BIT(24)
++
+ static const Sdm845GccReg *sdm845_gcc_find(uint32_t offset)
+ {
+     size_t lo = 0, hi = ARRAY_SIZE(sdm845_gcc_regs);
+@@ -95,9 +113,37 @@ static uint32_t sdm845_regs_stored(Sdm845RegsState *s, uint32_t offset)
+     if (s->kind == SDM845_REGS_QUP && offset == QUP_HW_VER_REG) {
+         return QUP_HW_VER;
+     }
++    if (s->kind == SDM845_REGS_RSC && offset == RSC_DRV_ID) {
++        return RSC_DRV_ID_V2_7;
++    }
++    if (s->kind == SDM845_REGS_RSC && offset == RSC_PRNT_CHLD_CONFIG) {
++        return RSC_CONFIG;
++    }
+     return 0;
+ }
+ 
++static void sdm845_regs_store(Sdm845RegsState *s, uint32_t offset, uint32_t value)
++{
++    g_hash_table_insert(s->regs, GUINT_TO_POINTER(offset), GUINT_TO_POINTER(value));
++}
++
++static void sdm845_rsc_write(Sdm845RegsState *s, uint32_t offset, uint32_t value)
++{
++    uint32_t status = sdm845_regs_stored(s, RSC_IRQ_STATUS);
++
++    if (offset == RSC_IRQ_CLEAR) {
++        status &= ~value;
++    } else {
++        sdm845_regs_store(s, offset, value);
++        if (offset >= RSC_TCS_BASE && value & RSC_AMC_TRIGGER &&
++            (offset - RSC_TCS_BASE) % RSC_TCS_STRIDE == RSC_TCS_CONTROL) {
++            status |= BIT((offset - RSC_TCS_BASE) / RSC_TCS_STRIDE);
++        }
++    }
++    sdm845_regs_store(s, RSC_IRQ_STATUS, status);
++    qemu_set_irq(s->irq, !!(status & sdm845_regs_stored(s, RSC_IRQ_ENABLE)));
++}
++
+ static uint32_t sdm845_gcc_read(Sdm845RegsState *s, uint32_t offset, uint32_t value)
+ {
+     const Sdm845GccReg *reg = sdm845_gcc_find(offset);
+@@ -157,8 +203,11 @@ static void sdm845_regs_write(void *opaque, hwaddr addr, uint64_t value, unsigne
+ {
+     Sdm845RegsState *s = opaque;
+ 
+-    g_hash_table_insert(s->regs, GUINT_TO_POINTER((uint32_t)addr),
+-                        GUINT_TO_POINTER((uint32_t)value));
++    if (s->kind == SDM845_REGS_RSC) {
++        sdm845_rsc_write(s, addr, value);
++    } else {
++        sdm845_regs_store(s, addr, value);
++    }
+ }
+ 
+ static const MemoryRegionOps sdm845_regs_ops = {
+@@ -176,6 +225,11 @@ static void sdm845_regs_reset_hold(Object *obj, ResetType type)
+     g_hash_table_remove_all(SDM845_REGS(obj)->regs);
+ }
+ 
++static void sdm845_regs_reset_exit(Object *obj, ResetType type)
++{
++    qemu_irq_lower(SDM845_REGS(obj)->irq);
++}
++
+ static void sdm845_regs_realize(DeviceState *dev, Error **errp)
+ {
+     Sdm845RegsState *s = SDM845_REGS(dev);
+@@ -183,6 +237,7 @@ static void sdm845_regs_realize(DeviceState *dev, Error **errp)
+     s->regs = g_hash_table_new(g_direct_hash, g_direct_equal);
+     memory_region_init_io(&s->iomem, OBJECT(dev), &sdm845_regs_ops, s, s->name, s->size);
+     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
+ }
+ 
+ static const Property sdm845_regs_properties[] = {
+@@ -199,6 +254,7 @@ static void sdm845_regs_class_init(ObjectClass *klass, const void *data)
+     dc->realize = sdm845_regs_realize;
+     device_class_set_props(dc, sdm845_regs_properties);
+     rc->phases.hold = sdm845_regs_reset_hold;
++    rc->phases.exit = sdm845_regs_reset_exit;
+ }
+ 
+ static const TypeInfo sdm845_regs_info = {
+diff --git a/include/hw/misc/sdm845_regs.h b/include/hw/misc/sdm845_regs.h
+index c8c171b..74f8e68 100644
+--- a/include/hw/misc/sdm845_regs.h
++++ b/include/hw/misc/sdm845_regs.h
+@@ -18,12 +18,14 @@ enum {
+     SDM845_REGS_GCC,
+     SDM845_REGS_TLMM,
+     SDM845_REGS_QUP,
++    SDM845_REGS_RSC,
+ };
+ 
+ struct Sdm845RegsState {
+     SysBusDevice parent_obj;
+ 
+     MemoryRegion iomem;
++    qemu_irq irq;
+     GHashTable *regs;
+     char *name;
+     uint64_t size;

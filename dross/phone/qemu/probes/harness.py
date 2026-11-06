@@ -86,11 +86,13 @@ def make_load_dir(path, image, dtb=None, ramdisk=None, fields=None):
 class Guest:
     """A QEMU bounded by `timeout`, so nothing outlives a dead harness."""
 
-    def __init__(self, probe, args=(), limit=60, ramdisk=None, dtb=None, fields=None,
-                 socket_console=False):
+    def __init__(self, probe=None, args=(), limit=60, ramdisk=None, dtb=None, fields=None,
+                 socket_console=False, cmd_db=None, image=None):
         self.dir = tempfile.TemporaryDirectory(prefix="sdm845-")
         self.path = pathlib.Path(self.dir.name)
-        make_load_dir(self.path, PROBES / f"{probe}.bin", dtb, ramdisk, fields)
+        make_load_dir(self.path, image or PROBES / f"{probe}.bin", dtb, ramdisk, fields)
+        if cmd_db is not None:
+            (self.path / "cmd-db").write_bytes(cmd_db)
         self.ramdisk_addr, self.dtb_addr = abl_layout(len(ramdisk) if ramdisk else 0)
         self.limit = limit
         self.deadline = time.time() + limit

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tom Fairfield <tom@fairfieldt.com>
 Date: Fri, 6 Nov 2026 10:34:05 -0800
-Subject: [PATCH 9/9] hw/misc: Add register stubs for sdm845-lite
+Subject: [PATCH 09/10] hw/misc: Add register stubs for sdm845-lite
 
 GCC, TLMM, PDC and the QUP wrappers, enough that software polling them carries on,
 with rules from Linux's drivers and a GCC table generated from gcc-sdm845.c. The

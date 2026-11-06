@@ -49,11 +49,14 @@ def run_smp(_index):
     return run_probe("smp")
 
 
-def refused(args=(), fields=None, load_text=None, ramdisk=None, dtb=None, image=None, ram="8G"):
+def refused(args=(), fields=None, load_text=None, ramdisk=None, dtb=None, image=None, ram="8G",
+            extra=None):
     """Returns QEMU's stderr if it refuses to start, or None if it starts."""
     with tempfile.TemporaryDirectory(prefix="sdm845-") as tmp:
         path = pathlib.Path(tmp)
         make_load_dir(path, image or PROBES / "abl.bin", dtb, ramdisk, fields)
+        for name, data in (extra or {}).items():
+            (path / name).write_bytes(data)
         if load_text is not None:
             (path / "load.json").write_text(load_text)
         run = subprocess.run(["timeout", "5", str(QEMU), "-accel", "hvf", "-nodefaults", "-m", ram,
@@ -366,6 +369,20 @@ def run_stubs(_index):
                                           0x34ffffc, 0x3504000, 0x3950ffc, 0x3955000)])
     if status is not None or "PROBE PASS trap" not in log or "FAIL" in log:
         problems.append(f"registers beside forbidden pages: status {status}: {stderr}\n{log}")
+
+    # cmd-db traps unless a table is supplied. Then it reads like memory, pairs included.
+    status, stderr, _, _ = trap_guest([("R32", 0x85fe0000)])
+    if status != TRAP_EXIT or "aop-cmd-db-mem" not in stderr:
+        problems.append(f"cmd-db with no table: status {status}: {stderr!r}")
+    status, stderr, log, _ = trap_guest([("LDP", 0x85fe0000), ("RW32", 0x85ffffc0)], cmd_db=b"\xdb" * 64)
+    if status is not None or "PROBE PASS trap" not in log or "FAIL" in log:
+        problems.append(f"cmd-db with a table: status {status}: {stderr}\n{log}")
+    # The regions on either side still trap.
+    status, stderr, _, _ = trap_guest([("R32", 0x85fdfffc)], cmd_db=b"\xdb" * 64)
+    if status != TRAP_EXIT or "aop-mem" not in stderr:
+        problems.append(f"aop-mem beside a supplied cmd-db: status {status}: {stderr!r}")
+    if refused(fields={}, extra={"cmd-db": bytes(0x20001)}) is None:
+        problems.append("a cmd-db larger than its region was accepted")
 
     # The catch-all reads as zero and logs, for register space and past the end of RAM.
     guest_log = pathlib.Path(tempfile.mkdtemp(prefix="sdm845-")) / "unimp.log"

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tom Fairfield <tom@fairfieldt.com>
 Date: Fri, 6 Nov 2026 10:10:06 -0800
-Subject: [PATCH 4/9] hw/char: Add a Qualcomm GENI UART and put it on
+Subject: [PATCH 04/10] hw/char: Add a Qualcomm GENI UART and put it on
  sdm845-lite
 
 FIFO mode as Linux's qcom_geni_serial.c uses it: M and S commands, TX and RX

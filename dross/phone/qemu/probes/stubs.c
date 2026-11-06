@@ -96,10 +96,35 @@ static void test_others(void)
     check("QUP wrap0 version", RD32(0x8c0000 + 4), 0x10000000);
 }
 
+/* What rpmh-rsc.c does to send one active-only request, on the DRV the tree names. */
+static void test_rsc(void)
+{
+    u64 rsc = 0x179e0000, tcs = rsc + 0xd00;
+    u64 control = tcs + 672 + 0x14;
+    u64 pending = GICD_BASE + 0x200 + (37 / 32) * 4;
+    u32 line = 1U << (37 % 32);
+
+    check("RSC version", RD32(rsc), 0x20700);
+    check("commands per TCS", RD32(rsc + 0xc) >> 27, 16);
+    check("TCSes on DRV 2", (RD32(rsc + 0xc) >> 12) & 0x3f, 8);
+    WR32(control, 1U << 16);
+    check("TCS control reads back, as write_tcs_reg_sync needs", RD32(control), 1U << 16);
+    check("not done before the trigger", RD32(tcs + 4), 0);
+    WR32(control, (1U << 16) | (1U << 24));
+    check("TCS 1 done on the trigger", RD32(tcs + 4), 2);
+    check("no line while disabled", RD32(pending) & line, 0);
+    WR32(tcs, 2);
+    check("line on SPI 5 when enabled", RD32(pending) & line, line);
+    WR32(tcs + 8, 2);
+    check("status clears", RD32(tcs + 4), 0);
+    check("line falls", RD32(pending) & line, 0);
+}
+
 void probe_main(u64 dtb, u64 x1, u64 x2, u64 x3)
 {
     (void)dtb; (void)x1; (void)x2; (void)x3;
     test_gcc();
     test_tlmm();
     test_others();
+    test_rsc();
 }

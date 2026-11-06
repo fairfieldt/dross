@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tom Fairfield <tom@fairfieldt.com>
 Date: Fri, 6 Nov 2026 10:17:46 -0800
-Subject: [PATCH 7/9] hw/arm/sdm845-lite: Stop on any access to no-map memory
+Subject: [PATCH 07/10] hw/arm/sdm845-lite: Stop on any access to no-map memory
 
 Windows over all 22 no-map regions of the fajita tree, generated from it, stop
 QEMU with exit 77 and a report naming the region. HVF needs 16 KiB pages, so the

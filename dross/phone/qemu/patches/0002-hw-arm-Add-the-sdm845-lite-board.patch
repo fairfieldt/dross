@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tom Fairfield <tom@fairfieldt.com>
 Date: Fri, 6 Nov 2026 10:00:35 -0800
-Subject: [PATCH 2/9] hw/arm: Add the sdm845-lite board
+Subject: [PATCH 02/10] hw/arm: Add the sdm845-lite board
 
 Snapdragon 845's memory map for bring-up under HVF: RAM at 0x80000000, eight
 CPUs at Aff1 with Kryo MIDRs, PSCI over SMC, software GICv3 at the SoC's
