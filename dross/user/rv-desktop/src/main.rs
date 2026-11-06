@@ -227,11 +227,15 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         });
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
         loop {
-            if let Some(usb) = &mut usb {
+            // A USB report wakes this at once; serial input can wait out the 10 ms.
+            let uart_wait = if let Some(usb) = &mut usb {
                 usb.poll();
-                usb.wait(sys::clock());
-            }
-            let bits = match sys::notify_wait(uart.notify, sys::after_ms(10)) {
+                usb.wait(sys::after_ms(10));
+                sys::clock()
+            } else {
+                sys::after_ms(10)
+            };
+            let bits = match sys::notify_wait(uart.notify, uart_wait) {
                 Ok(bits) => bits,
                 Err(Error::TimedOut | Error::ShouldWait) => 0,
                 Err(e) => panic!("UART wait: {e:?}"),
