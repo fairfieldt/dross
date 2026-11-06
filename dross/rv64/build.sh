@@ -23,6 +23,7 @@ case "$program" in
     rv-usb-storage) image=target/dross-rv64-rv-usb-storage.Image ;;
     rv-net) image=target/dross-rv64-rv-net.Image ;;
     rv-storage) image=target/dross-rv64-rv-storage.Image ;;
+    rv-sd-dump) image=target/dross-rv64-rv-sd-dump.Image ;;
     rv-board) image=target/dross-rv64-rv-board.Image ;;
     rv-audio) image=target/dross-rv64-rv-audio.Image ;;
     rv-audio-tone) image=target/dross-rv64-rv-audio-tone.Image ;;
@@ -61,10 +62,10 @@ case "$program" in
         export DROSS_RV_WINDOWD="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/oscar-windowd"
         export DROSS_RV_TRASH="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/trash"
         ;;
-    *) echo 'usage: build.sh [rv-smoke|rv-unix|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-net|rv-storage|rv-board|rv-audio|rv-audio-tone|rv-usb-fs|rv-net-stack]' >&2; exit 2 ;;
+    *) echo 'usage: build.sh [rv-smoke|rv-unix|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-net|rv-storage|rv-sd-dump|rv-board|rv-audio|rv-audio-tone|rv-usb-fs|rv-net-stack]' >&2; exit 2 ;;
 esac
 package=$program
-case "$program" in rv-usb|rv-usb-storage) package=rv-gpu ;; rv-audio-tone) package=rv-audio ;; esac
+case "$program" in rv-usb|rv-usb-storage) package=rv-gpu ;; rv-audio-tone) package=rv-audio ;; rv-sd-dump) package=rv-storage ;; esac
 features=""
 case "$program" in rv-net) features="--features native" ;; rv-net-stack) features="--features supervisor" ;; esac
 cargo build --release --target riscv64gc-unknown-none-elf -p "$package" --bin "$program" $features

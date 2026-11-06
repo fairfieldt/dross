@@ -7,6 +7,7 @@
 pub enum Error { Timeout, Controller, Response(u8), Data(u8), Crc, Unsupported, Bounds, ReadOnly, Faulted }
 pub type Result<T> = core::result::Result<T, Error>;
 pub const BLOCK_SIZE: usize = 512;
+use crate::gpt::{self, Boundary};
 /// The bus owns its mapping and has no outstanding DMA. exchange returns only
 /// once the byte has left the controller and its matching RX byte is consumed.
 pub trait Bus {
@@ -23,13 +24,14 @@ pub struct Card<B: Bus> {
     bus: B,
     blocks: u64,
     high_capacity: bool,
+    boundary: Option<Boundary>,
     writes: Option<(u64, u64)>,
     faulted: bool,
     stopped: bool,
 }
 impl<B: Bus> Card<B> {
     pub fn initialize(bus: B) -> Result<Self> {
-        let mut c = Self { bus, blocks: 0, high_capacity: false, writes: None, faulted: false, stopped: false };
+        let mut c = Self { bus, blocks: 0, high_capacity: false, boundary: None, writes: None, faulted: false, stopped: false };
         c.init()?;
         Ok(c)
     }
@@ -82,10 +84,26 @@ impl<B: Bus> Card<B> {
         Ok(())
     }
     pub fn blocks(&self) -> u64 { self.blocks }
-    /// Explicitly restrict writes to a physical disposable range. Firmware media
-    /// stays read-only unless its caller deliberately supplies such a range.
+    /// Read the partition table and fix the firmware boundary. Until this has
+    /// proved where the firmware is, no write can be enabled.
+    pub fn load_table(&mut self) -> Result<gpt::Table> {
+        let mut header = [0; BLOCK_SIZE];
+        self.read(1, &mut header)?;
+        let mut entries = [0; (gpt::TABLE_BLOCKS as usize - 2) * BLOCK_SIZE];
+        for (i, block) in entries.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+            self.read(2 + i as u64, block)?;
+        }
+        let table = gpt::parse(&header, &entries, self.blocks)?;
+        self.boundary = Some(gpt::boundary(&table)?);
+        Ok(table)
+    }
+    pub fn boundary(&self) -> Option<Boundary> { self.boundary }
+    /// Explicitly restrict writes to a physical disposable range. The card stays
+    /// read-only unless its caller supplies a range wholly above the firmware.
     pub fn allow_writes(&mut self, start: u64, count: u64) -> Result<()> {
         if count == 0 || start.checked_add(count).is_none_or(|e| e > self.blocks) { return Err(Error::Bounds); }
+        let boundary = self.boundary.ok_or(Error::ReadOnly)?;
+        if !boundary.allows(start, count) { return Err(Error::ReadOnly); }
         self.writes = Some((start, count));
         Ok(())
     }
@@ -105,6 +123,8 @@ impl<B: Bus> Card<B> {
         let arg = self.address(lba)?;
         let (start, count) = self.writes.ok_or(Error::ReadOnly)?;
         if lba < start || lba - start >= count { return Err(Error::ReadOnly); }
+        // Checked again on each write: the firmware boundary outranks any range.
+        if !self.boundary.is_some_and(|b| b.allows(lba, 1)) { return Err(Error::ReadOnly); }
         let end = self.bus.deadline(3000);
         let r = self.transaction(24, arg, end, |c, r, end| {
             Self::ok(r)?;
@@ -309,6 +329,9 @@ mod tests {
         let (mut card, state) = initialized();
         let before = state.borrow().count;
         assert_eq!(card.write(1, &[0; 512]), Err(Error::ReadOnly));
+        // No table read yet, so no range can be enabled at all.
+        assert_eq!(card.allow_writes(10, 2), Err(Error::ReadOnly));
+        card.boundary = Some(Boundary { floor: 10, ceiling: 1000 });
         assert_eq!(card.allow_writes(u64::MAX, 2), Err(Error::Bounds));
         assert_eq!(card.allow_writes(10, 0), Err(Error::Bounds));
         card.allow_writes(10, 2).unwrap();
@@ -329,6 +352,46 @@ mod tests {
         assert_eq!(before, state.borrow().count); assert!(!state.borrow().selected);
         drop(card); assert!(state.borrow().stopped);
     }
+    fn queue_read(s: &mut State, lba: u32, data: &[u8; 512]) {
+        let mut body = Vec::from([0xfe]); body.extend_from_slice(data); body.extend_from_slice(&crc16(data).to_be_bytes());
+        command(s, 17, lba, 0, &body);
+    }
+    #[test]
+    fn firmware_blocks_are_refused_before_any_card_traffic() {
+        // Stock Unmatched layout within this mock's 1,048,576 blocks.
+        let parts = [(34, 2081), (2082, 10273), (16384, 282623), (286720, 900000)];
+        let (header, entries) = gpt::tests::table(1_048_576, &parts);
+        let (mut card, state) = initialized();
+        {
+            let mut s = state.borrow_mut();
+            queue_read(&mut s, 1, &header);
+            for (i, b) in entries.as_chunks::<512>().0.iter().enumerate() { queue_read(&mut s, 2 + i as u32, b); }
+        }
+        card.load_table().unwrap();
+        let before = state.borrow().count;
+        for (first, count) in [(0, 1), (1, 33), (34, 2048), (2082, 8192), (16384, 266240), (282623, 2), (1_048_576 - 33, 33)] {
+            assert_eq!(card.allow_writes(first, count), Err(Error::ReadOnly), "{first}");
+        }
+        // A permitted range cannot be stretched to reach firmware.
+        card.allow_writes(300_000, 10).unwrap();
+        for lba in [0, 34, 2082, 16384, 282623, 299_999, 300_010, 1_048_576 - 1] {
+            assert_eq!(card.write(lba, &[0; 512]), Err(Error::ReadOnly), "{lba}");
+        }
+        assert_eq!(before, state.borrow().count);
+        assert!(!card.faulted);
+    }
+    #[test]
+    fn a_table_that_fails_to_load_leaves_the_card_read_only() {
+        let (header, entries) = gpt::tests::table(1_048_576, &[(34, 2081)]); // no `mmc 0:3`
+        let (mut card, state) = initialized();
+        {
+            let mut s = state.borrow_mut();
+            queue_read(&mut s, 1, &header);
+            for (i, b) in entries.as_chunks::<512>().0.iter().enumerate() { queue_read(&mut s, 2 + i as u32, b); }
+        }
+        assert_eq!(card.load_table(), Err(Error::Unsupported));
+        assert_eq!(card.allow_writes(300_000, 1), Err(Error::ReadOnly));
+    }
     #[test]
     fn absent_response_and_data_token_are_bounded() {
         let (mut card, state) = initialized();
@@ -344,7 +407,9 @@ mod tests {
     }
     #[test]
     fn single_block_write_waits_busy_and_checks_status() {
-        let (mut card, state) = initialized(); card.allow_writes(200, 1).unwrap();
+        let (mut card, state) = initialized();
+        card.boundary = Some(Boundary { floor: 200, ceiling: 1000 });
+        card.allow_writes(200, 1).unwrap();
         let mut s = state.borrow_mut();
         // Remove command's final idle byte so we can append the data-out phase.
         command(&mut s, 24, 200, 0, &[]); s.script.pop_back();

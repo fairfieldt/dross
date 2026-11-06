@@ -162,6 +162,7 @@ def main():
     parser.add_argument("--expect", required=True)
     parser.add_argument("--initrd", type=Path, help="seedless native module bundle, at most 64 MiB")
     parser.add_argument("--live", action="store_true", help="stop capture at the required marker and leave the native system running")
+    parser.add_argument("--timeout", type=float, default=120, help="seconds allowed from boot to the end of the run")
     args = parser.parse_args()
     tcl_path(args.image)
     payload = read_payload(args.image, 32 * 1024 * 1024, "Image")
@@ -263,7 +264,7 @@ def main():
                 command("setenv initrd_high ffffffffffffffff")  # RAM environment only; never saveenv.
             write(boot_command(None if bundle is None else len(bundle)).encode("ascii") + b"\r")
             marker = args.expect.encode() if args.live else b"rv64: shutdown unavailable; halted (success)"
-            output = until(marker, 120)
+            output = until(marker, args.timeout)
             if args.expect.encode() not in output: raise RuntimeError("required native success marker missing")
             print("PASS: required native marker; system left running." if args.live else
                   "PASS: required native marker and successful halt.", flush=True)
