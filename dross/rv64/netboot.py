@@ -49,8 +49,25 @@ FDT_ROOM = 4096
 SEED_SIZE = 32
 
 PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*[A-Za-z0-9+/=]{64}")
-# SHA-256 of files inside a bundle's tar modules that hold a key but are public.
-PUBLIC_KEY_FILES = frozenset()
+# SHA-256 of files inside a bundle's tar modules that hold a key but are public:
+# CPython's test certificates, usr/lib/python3.14/test/certdata/ from Alpine 3.24's
+# python3-tests 3.14.10-r1, pinned in linux/python/packages-riscv64.lock.
+PUBLIC_KEY_FILES = frozenset({
+    "d72b4453f954f87327a84e5f39b84a49d8ee2685fc6d034bf27b36715ff5bc5e",  # allsans.pem
+    "262a107916641c7f211ac5898c0177535cd0bdc5aa872cc6e883842694d8f521",  # badcert.pem
+    "0bcc34d2e706085d6ce3b44efecf295e788994b7d3a4ae4979af82eaeebe2d39",  # idnsans.pem
+    "caff62434dfabca13cc763636c2f5e1147a9460102701c7615b32f3f186cff0c",  # keycert.passwd.pem
+    "7b5b8ea34c11ccb76e0b10e8ab01252d7f835a4f3e7c8bfe93d1c43b0b133fda",  # keycert.pem
+    "0da7e8c363e20ce923eb6236fdb07e4e37cacc779f09545427b559185808678d",  # keycert2.pem
+    "dda7fedbcecf9643c2ba0a55876c7421d777400a56d372f0b2964ee22cacf3fb",  # keycert3.pem
+    "da6920bc4b375c1b3a483751d3e7d80d2d9e9f02d54011bf3fe1026b5ef7f15e",  # keycert4.pem
+    "9ea8731b75c64c130b697a1869cacbc4736a39460249e762e1f121a18a0db7c6",  # keycertecc.pem
+    "e4dd9c09c27d58e5b42dd444f448d17a6def5dcbb8ea10d206417c72ed2f6a68",  # leaf-missing-aki.keycert.pem
+    "e76aeab7c0d2a3fd8d7a0ddb06ba9bfe7efbb8b1d06f8858b5280e45d4addf13",  # nosan.pem
+    "b5bee4f11191546d515be96f8f27d07227434e65214e118c5b9c5f5bb0d2d9b0",  # pycakey.pem
+    "406e1ed28f83ef98b5d174758e2c5c739438834e72bc282fb87a03356ef3e4a2",  # ssl_key.passwd.pem
+    "d22b323888ecf1156674597992341e7f20c2727beb17d4961053d96189538120",  # ssl_key.pem
+})
 
 
 def tar_files(module):
