@@ -1,6 +1,9 @@
 //! A field for a whole number, in the user's own digits.
 use super::TextArea;
-use crate::{Action, Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Role, Semantics, Size, Widget};
+use crate::{
+    Action, ContentType, Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Role, Semantics, Size, TextInput,
+    Widget,
+};
 use alloc::{format, string::String};
 
 /// The zero of each run of decimal digits a keyboard might type, Latin first. Each run goes up in order.
@@ -40,7 +43,7 @@ impl NumberField {
     /// `label` names it for tests and assistive technology.
     pub fn new(label: Msg) -> Self {
         Self {
-            field: TextArea::field().label(label),
+            field: TextArea::field().label(label).content_type(ContentType::Number),
             min: i64::MIN,
             max: i64::MAX,
             step: 1,
@@ -184,6 +187,9 @@ impl Widget for NumberField {
                 handled
             }
         }
+    }
+    fn text_input(&self) -> Option<TextInput> {
+        self.field.text_input()
     }
     fn focusable(&self) -> bool {
         true

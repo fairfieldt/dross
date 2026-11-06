@@ -51,7 +51,7 @@ fn has_button(ui: &mut Ui<Headless>, name: &str) -> bool {
 }
 /// A key the user pressed.
 fn press(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key { key, mods: Mods::default() });
+    ui.input(Input::press(key, Mods::default()));
 }
 /// Clicks a field and types into it.
 fn fill(ui: &mut Ui<Headless>, name: &str, text: &str) {
@@ -75,6 +75,12 @@ fn choose(ui: &mut Ui<Headless>, app: &mut App, name: &str) -> Vec<Request> {
     let at = list.items.iter().position(|item| item.name == name).unwrap_or_else(|| panic!("no row {name}"));
     ui.invoke(list.id, Action::Choose(at));
     pump(ui, app)
+}
+/// The number on Webb's row in the sidebar.
+fn sidebar_badge(ui: &mut Ui<Headless>, app: &App) -> Option<u32> {
+    ui.frame().unwrap();
+    let sidebar = ui.get(app.sidebar()).unwrap();
+    (0..sidebar.len()).filter_map(|at| sidebar.row(at)).find(|row| row.key == "webb").and_then(|row| row.badge)
 }
 /// What a row of the list says under its title.
 fn detail(ui: &Ui<Headless>, app: &App, row: usize) -> String {
@@ -642,18 +648,17 @@ fn with_no_answer_a_link_stays_a_task() {
 fn the_badge_shows_the_servers_count_and_is_gone_at_zero() {
     let (mut ui, mut app) = opened();
     assert_eq!(app.webb_unread(), 0);
-    assert!(has_button(&mut ui, "Webb"));
     app.news(&mut ui, News::Stale);
     pump(&mut ui, &mut app);
     app.news(&mut ui, unread(3, 7));
     pump(&mut ui, &mut app);
     assert_eq!(app.webb_unread(), 3);
-    assert!(has_button(&mut ui, "Webb (3)"));
+    assert_eq!(sidebar_badge(&mut ui, &app), Some(3));
     app.news(&mut ui, News::Settings("webb-read".into()));
     pump(&mut ui, &mut app);
     app.news(&mut ui, unread(0, 7));
     pump(&mut ui, &mut app);
-    assert!(has_button(&mut ui, "Webb"));
+    assert_eq!(sidebar_badge(&mut ui, &app), None);
 }
 
 #[test]
@@ -965,9 +970,7 @@ fn a_new_note_asks_for_a_path_and_opens_what_it_made() {
     pump(&mut ui, &mut app);
     {
         let dialog = ui.dialog_window().expect("a dialog");
-        for c in "project.md".chars() {
-            dialog.input(Input::Key { key: Key::Character(c), mods: Mods::default() });
-        }
+        dialog.type_text("project.md");
         let create = dialog.find(Role::Button, "Create").expect("Create");
         dialog.invoke(create.id, Action::Activate);
     }
@@ -1257,6 +1260,19 @@ fn a_chat_and_a_scout_take_turns_on_the_one_page() {
     app.go(&mut ui, Route::Webb(None));
     assert!(pump(&mut ui, &mut app).contains(&Request::Open(THREAD.into())), "back to the chat");
     assert_eq!(app.route(), &Route::Webb(None));
+}
+
+// The keyboard's find: section 3.2.
+
+#[test]
+fn the_chat_keeps_the_keyboards_find_wherever_the_keyboard_is() {
+    let (mut ui, mut app) = chat();
+    let sidebar = app.sidebar();
+    ui.focus(sidebar);
+    app.handle(&mut ui, Event::UnhandledKey { key: Key::Character('f'), mods: Mods(Mods::CTRL) });
+    pump(&mut ui, &mut app);
+    ui.frame().unwrap();
+    assert!(ui.describe().iter().any(|info| info.role == Role::TextField && info.focused && info.name != "Message"), "{}", ui.summary());
 }
 
 // How it looks. Each scene goes to target/webb-shots to be read, in each language the toolkit tries things out in.

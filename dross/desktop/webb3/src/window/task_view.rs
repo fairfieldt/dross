@@ -43,6 +43,7 @@ struct Sending {
 }
 
 pub(super) struct TaskPage {
+    page: Id<Column>,
     heading: Id<Label>,
     menu: Id<MenuButton>,
     meta: [Id<Label>; META_LABELS],
@@ -185,6 +186,7 @@ impl TaskPage {
         let stop = ui.add(compose, Button::new(m::stop()));
         ui.set_visible(stop, false);
         Self {
+            page: task,
             heading,
             menu,
             meta,
@@ -210,6 +212,11 @@ impl TaskPage {
     /// The task open here, shown or not.
     pub(super) fn open_id(&self) -> Option<&str> {
         self.view.open_id()
+    }
+
+    /// Whether the keyboard is in the conversation, which Super-F then finds in.
+    pub(super) fn has_keyboard<B: Backend>(&self, ui: &Ui<B>) -> bool {
+        ui.focus_within(self.page)
     }
 
     /// The task open here, once what it has said has come.
@@ -427,8 +434,16 @@ impl TaskPage {
         ui.focus(self.input);
     }
 
+    /// Gives the keyboard to the message box.
+    pub(super) fn take_keyboard<B: Backend>(&self, ui: &mut Ui<B>) {
+        ui.focus(self.input);
+    }
+
     /// The open task's heading and what can be done to it.
     fn update_open_task<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        if self.open_id().is_none() {
+            return;
+        }
         self.view.session_changed(ui, shared);
         let session = self.view.session();
         let label = if self.webb_chat { ui.intl().format(&m::webb_name()) } else { session.map_or(String::new(), Session::label) };

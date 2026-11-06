@@ -114,7 +114,7 @@ impl Page {
         self.ui.update(self.doc, |d, _| d.take_activated()).flatten()
     }
     fn key(&mut self, key: Key, mods: Mods) {
-        self.ui.input(Input::Key { key, mods });
+        self.ui.input(Input::press(key, mods));
     }
     fn offset(&mut self) -> u32 {
         self.ui.frame().unwrap();

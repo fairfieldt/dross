@@ -190,7 +190,8 @@ impl UnreadCount {
                 self.unread = answer;
             }
             Some(_) => self.reload = true,
-            None => {}
+            // Nothing asked, but it's the server's word.
+            None => self.unread = answer,
         }
         self.next(now)
     }

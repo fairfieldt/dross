@@ -24,7 +24,8 @@ terminal to type. Ctrl-Tab moves between the terminal and the controls; Tab and
 Shift-Tab move between controls and on to the terminal, and Enter or Space activates a
 button. Alt-Tab cycles windows when more than one connection is provisioned. Page
 Up/Down, the Older/Newer buttons, the wheel and the scrollbar move through terminal
-history.
+history. `%layout=` on `oscar-session` names the keyboard layouts (`us`, `us-intl`, `ar`), separated by
+commas, and Super-Shift-Space goes to the next.
 
 Trash supports `help`, `echo`, `clear`, `history`, `pwd`, `cd`, `ls`, `cat`, and
 `exit`, single and double quotes, backslash escaping, cursor editing, and 64 commands
@@ -71,7 +72,7 @@ session supervisor
 | `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
 | `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
-| `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
+| `webb3/` | A webb3 client: a sidebar of sections, tasks and their filters, inbox, new tasks; native program with TLS or plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
@@ -178,6 +179,7 @@ fonts/fetch.sh
 cargo test --workspace
 text-native/test-qemu.py
 ui-native/test-qemu.py
+ui-native/test-qemu.py --keyboard  # types through the USB seat on each layout, with the test composer
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --trash  # Trash's commands, controls and history, then exit
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES

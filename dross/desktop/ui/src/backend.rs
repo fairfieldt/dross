@@ -1,5 +1,5 @@
 //! What the toolkit needs from a window system, and a headless one for tests.
-use crate::{Input, Rect};
+use crate::{Input, Preedit, Rect, TextState};
 use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 use oscar_desktop::server::{BORDER, MIN_HEIGHT, MIN_WIDTH, TITLE_H};
 
@@ -11,9 +11,13 @@ pub enum BackendError {
     Protocol,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendEvent {
     Input(Input),
+    /// The user typed this.
+    Text(String),
+    /// What the user is composing is now this.
+    Preedit(Preedit),
     Focus(bool),
     CloseRequested,
     /// Another thread called the program's waker.
@@ -77,6 +81,10 @@ pub trait Backend {
     fn take_clipboard(&mut self) -> String {
         String::new()
     }
+    /// Says what the focused control wants from the keyboard.
+    fn set_text_state(&mut self, _state: TextState) -> Result<(), BackendError> {
+        Ok(())
+    }
 }
 
 /// A window with no screen: time moves only when told, and frames are acknowledged by
@@ -95,8 +103,12 @@ pub struct Headless {
     pub idle: bool,
     /// What `set_resizable` was last told.
     pub resizable: Option<(u32, u32)>,
+    /// What `set_title` was last told.
+    pub title: String,
     /// Acts as a window server's clipboard, holding this.
     pub system_clipboard: Option<String>,
+    /// Everything `set_text_state` was told, in order.
+    pub text_states: Vec<TextState>,
     /// What it is to the window that opened it, if one did, and the title it asked for.
     pub related: Option<(Relation, String)>,
     /// Acts as a window server with no room: no more windows. Its children inherit this.
@@ -145,6 +157,10 @@ impl Backend for Headless {
     fn now(&self) -> u64 {
         self.clock
     }
+    fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
+        self.title = String::from(title);
+        Ok(())
+    }
     fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), BackendError> {
         self.resizable = Some((min_width, min_height));
         Ok(())
@@ -177,5 +193,9 @@ impl Backend for Headless {
     }
     fn take_clipboard(&mut self) -> String {
         self.system_clipboard.clone().unwrap_or_default()
+    }
+    fn set_text_state(&mut self, state: TextState) -> Result<(), BackendError> {
+        self.text_states.push(state);
+        Ok(())
     }
 }

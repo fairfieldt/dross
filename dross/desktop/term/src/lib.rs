@@ -11,7 +11,7 @@ use oscar_desktop::{
 };
 use oscar_text::{Family, Style, TextLayout};
 use oscar_ui::{
-    Backend, Cx, Event, Handled, Id, Input, InputEvent, PaintCx, Proposal, Rect, Role, Semantics,
+    Backend, Cx, Event, Handled, Id, InputEvent, PaintCx, Proposal, Rect, Role, Semantics,
     Size, Ui, Widget,
     widgets::{Stack, TabBar},
 };
@@ -300,8 +300,12 @@ impl Widget for TerminalView {
                 key: Key::PageUp | Key::PageDown,
                 mods,
             } if mods.has(Mods::CTRL) => Handled::No,
+            // A key that means nothing to a terminal goes on to the program.
             InputEvent::Key { key, mods } => {
                 let bytes = encode_key(key, mods);
+                if bytes.is_empty() {
+                    return Handled::No;
+                }
                 self.send(cx, &bytes);
                 Handled::Yes
             }
@@ -495,13 +499,12 @@ impl Tabs {
             }
             // Typing on the tab bar goes to the shell.
             Event::UnhandledKey {
-                key: key @ Key::Character(_),
-                mods,
+                key: Key::Character(_),
+                ..
             } => {
                 let at = self.showing(ui);
                 if let Some(view) = self.pages.get(at).map(|p| p.view) {
-                    ui.focus(view);
-                    ui.input(Input::Key { key, mods });
+                    ui.retype_in(view);
                 }
             }
             Event::CloseRequested => self.closed = true,

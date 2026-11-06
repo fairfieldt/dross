@@ -181,10 +181,7 @@ fn attachment_owner_is_retained_on_shouldwait_and_disarmed_after_send() {
 fn mixed_input_edges_and_control_replies_preserve_full_fifo_semantics() {
     use oscar_desktop::protocol::{Key, Mods};
     let messages = [
-        Message::Input(Input::Key {
-            key: Key::Character('x'),
-            mods: Mods(0),
-        }),
+        Message::Input(Input::press(Key::Character('x'), Mods(0))),
         Message::Input(Input::KeyboardState {
             modifiers: 0,
             keys: [0; 6],

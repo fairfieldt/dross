@@ -574,9 +574,9 @@ def webb3(tls=None):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(str(monitor))
         shot(connection, 'lists')
-        # Past the three buttons to the list, and its first task. The task's message box then has focus.
+        # J goes to the first task in the list, and Enter from there to its message box.
         if not tls:
-            press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+            press(connection, 'j', 'ret')
         until('the task', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
         until('the task\'s stream', lambda: server.seen('GET', '/api/events?sessions='))
         until('the pictures', lambda: server.seen('GET', f'/api/blobs/{fake_webb3.BLOB}')
@@ -656,8 +656,8 @@ def webb3_disk():
         connection = socket.socket(socket.AF_UNIX)
         connection.connect(str(machine.monitor))
         opened = len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
-        # Past the three buttons to the list, and its first task. The task's message box then has focus.
-        machine.press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+        # J goes to the first task in the list, and Enter from there to its message box.
+        machine.press(connection, 'j', 'ret')
         machine.until('the task', lambda: len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items')) > opened)
         time.sleep(2)
         machine.shot(connection, name)
@@ -1030,7 +1030,65 @@ native fsd @disk=block @files=files %writable=1 %files-root=/home
     print('python: ok')
 
 
+def keyboard():
+    """Typing through the USB seat on each layout, into the form's name field: Arabic with lam and alef from one key and a
+    shortcut by where its Latin letter is, US dead keys with right Alt, the test composer, and a held key repeating."""
+    base = (here / 'qemu-init.conf').read_text()
+    out.mkdir(parents=True, exist_ok=True)
+    arabic = ['tab', 's', 'b', 'meta_l-a', 'meta_l-c', 'end', 'meta_l-v', 'meta_l-shift-spc', 's']
+    dead = ['tab', 'apostrophe', 'e', 'apostrophe', 'b', 'shift-apostrophe', 'a', 'alt_r-o']
+    composed = ['tab', 'k', 'a', 'n', 'a', 'shot-composing', 'spc', 'h', 'o', 'esc', 'n', 'o', 'ret']
+    cases = [
+        ('ar,us', arabic, lambda name: name == 'سلاسلاs'),
+        ('us-intl', dead, lambda name: name == "é'bäó"),
+        ('test-composer', composed, lambda name: name == 'かなの'),
+        ('us', ['tab', 'a 1000'], lambda name: name.startswith('aaaaa') and set(name) == {'a'}),
+    ]
+    failures = []
+    for layout, keys, wanted in cases:
+        destination = desktop / f'target/ui-keyboard-{layout.replace(",", "-")}'
+        destination.mkdir(parents=True, exist_ok=True)
+        conf = destination / 'init.conf'
+        conf.write_text(base.replace('native oscar-session ', f'native oscar-session %layout={layout} '))
+        loader = image(conf, destination)
+        esp = destination / 'esp'
+        shutil.rmtree(esp, ignore_errors=True)
+        (esp / 'EFI/BOOT').mkdir(parents=True)
+        shutil.copy2(loader, esp / 'EFI/BOOT/BOOTX64.EFI')
+        code, variables = firmware()
+        shutil.copy2(variables, destination / 'vars.fd')
+        log = destination / 'qemu.log'
+        monitor = destination / 'monitor.sock'
+        monitor.unlink(missing_ok=True)
+        log.write_text('')
+        threading.Thread(target=driver, args=(log, monitor, 'uicheck: windows open', keys), daemon=True).start()
+        with log.open('w') as stream:
+            status = subprocess.run(
+                ['timeout', os.getenv('TIMEOUT', '200'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
+                 '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+                 '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
+                 '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
+                 '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
+                 '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
+                stdout=stream, stderr=subprocess.STDOUT).returncode
+        text = log.read_bytes().decode(errors='replace')
+        found = re.search(r'uicheck: form name Some\("(.*)"\)', text)
+        name = found.group(1) if found else None
+        print(f'keyboard {layout}: name {name!r}, QEMU status {status}')
+        if status != 33 or 'panic' in text or name is None or not wanted(name):
+            failures.append(layout)
+    for name in ['composing', 'typed']:
+        path = out / f'{name}.ppm'
+        if path.exists():
+            to_png(path, out / f'{name}.png')
+    if failures:
+        raise SystemExit(f'keyboard failed on {failures}; see {desktop}/target/ui-keyboard-*/qemu.log')
+    print('keyboard: ok')
+
+
 def main():
+    if '--keyboard' in sys.argv:
+        return keyboard()
     if '--trash' in sys.argv:
         return trash()
     if '--python' in sys.argv:

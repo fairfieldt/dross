@@ -26,6 +26,7 @@ const SHOW_STATE: usize = 1;
 const SHOW_NOTE: usize = 2;
 
 pub(super) struct Webb {
+    above_list: Id<Column>,
     pages: Id<Stack>,
     state: Id<Label>,
     action: Id<Button>,
@@ -59,7 +60,9 @@ impl Webb {
         let action = ui.add(row, Button::new(m::webb_start()));
         let notes = Notes::build(ui, own, above_list);
         let scouts = Scouts::build(ui, above_list);
+        ui.set_visible(above_list, false);
         Self {
+            above_list,
             pages: own,
             state,
             action,
@@ -77,8 +80,8 @@ impl Webb {
     }
 
     /// How many of Webb's replies haven't been read, for its place in the sidebar.
-    pub(super) fn unread_count(&self) -> i64 {
-        self.unread.count()
+    pub(super) fn unread_count(&self) -> usize {
+        self.unread.count().max(0) as usize
     }
 
     /// The task this route shows. Nothing, for what shows here or isn't known yet.
@@ -130,6 +133,7 @@ impl Webb {
             _ => None,
         });
         self.scouts.show(ui, matches!(route, Route::Scouts(_)));
+        ui.set_visible(self.above_list, matches!(route, Route::Notes(_) | Route::Scouts(_)));
         if !ours {
             return;
         }
@@ -254,7 +258,7 @@ impl Webb {
         {
             shared.go_to(route);
         }
-        shared.relist = true;
+        shared.list_stale = true;
         self.show_page(ui);
     }
 

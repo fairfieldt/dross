@@ -14,42 +14,57 @@ mod notes;
 mod questions;
 mod scouts;
 mod settings;
+mod sidebar;
 mod task_view;
 mod tasks;
 mod transcript_view;
 mod webb;
 
-use alloc::{collections::BTreeMap, string::{String, ToString}, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, string::{String, ToString}, vec::Vec};
 use crate::api::{InboxItem, Machine, Permission, Session, WebbDisplay};
 use crate::http::uuid4;
 use crate::m;
 use crate::net::{News, Request};
 use crate::route::{History, Route, Section};
-use crate::endpoints::Answer;
+use crate::endpoints::{Answer, LIST_LIMIT};
 use crate::rules::{TaskFilter, badge_count, merge_fetched};
 use crate::store::Store;
 use files::Files;
 use inbox::Inbox;
-use list::Row as ListEntry;
 use new_task::NewTask;
 use oscar_text::Truncate;
 use oscar_ui::{
     Backend, Event, Id, Key, Mods, Ui,
-    widgets::{Align, Button, Column, Document, Frame, Label, List, Row, Scroll, Stack},
+    widgets::{Button, Column, Document, Frame, Label, List, Row, Scroll, Select, Split, Stack},
 };
 use settings::Settings;
+use sidebar::Sidebar;
 use task_view::TaskPage;
 use tasks::Tasks;
 use webb::Webb;
 
 pub use transcript_view::MAX_PICTURES;
 
-pub const WIDTH: u32 = 800;
-pub const HEIGHT: u32 = 640;
+pub const WIDTH: u32 = 1040;
+pub const HEIGHT: u32 = 680;
 /// The smallest size the user can make the window.
 pub const MIN_WIDTH: u32 = 560;
 pub const MIN_HEIGHT: u32 = 360;
-const LEFT_MIN: u32 = 200;
+/// The sidebar's and the list's widths, until the user moves them.
+const SIDEBAR_WIDTH: u32 = 150;
+const SIDEBAR_LEAST: u32 = 110;
+const SIDEBAR_MOST: u32 = 260;
+const LIST_WIDTH: u32 = 340;
+const LIST_LEAST: u32 = 240;
+const LIST_MOST: u32 = 480;
+/// Below this width the list has no more than this.
+const COMPACT_BELOW: u32 = 900;
+const LIST_COMPACT: u32 = 280;
+/// Below this width the list and what's open in it take turns.
+const STACK_BELOW: u32 = 700;
+/// How often the list shows what the live stream says, in nanoseconds. When many tasks are busy, doing it for each row
+/// costs a large part of a core: see `examples/list_cost.rs`.
+const LIVE_EVERY: u64 = 100_000_000;
 const QUIET: u32 = 0x5f5f5f;
 const MAX_INPUT: usize = 64 << 10;
 /// How much of one block of text is laid out.
@@ -66,6 +81,8 @@ const PAGE_SETTINGS: usize = 6;
 
 /// The preference that says which section the window was last in, by the route of its top.
 const SECTION_PREF: &str = "section";
+const SIDEBAR_PREF: &str = "sidebar-width";
+const LIST_PREF: &str = "list-width";
 
 fn truncated(text: &str) -> String {
     if text.len() <= MAX_BLOCK {
@@ -86,6 +103,27 @@ struct Shared {
     changed: Vec<Session>,
     /// What the Tasks list is narrowed to.
     filter: TaskFilter,
+    /// The filter of the refresh on its way, and of the last to come.
+    asked: Option<TaskFilter>,
+    listed: Option<TaskFilter>,
+    /// The last refresh failed.
+    list_failed: bool,
+    /// Tasks that came with "Show more", which a refresh doesn't bring.
+    paged: BTreeSet<String>,
+    /// The order of the oldest task listed, if the server may have more.
+    older_than: Option<i64>,
+    /// The list beside the page, which each section fills with its `rows`.
+    list: Id<List>,
+    list_scroll: Id<Scroll>,
+    /// Something has changed what the list shows, or how the panes share the window. What the live stream has changed
+    /// is apart, as it can wait.
+    list_stale: bool,
+    live_stale: bool,
+    layout_stale: bool,
+    /// The keyboard is to leave the filter, for the list or what's taken its place.
+    leaving_filter: bool,
+    /// What's unread in Webb, for the sidebar.
+    webb_unread: usize,
     inbox: Vec<InboxItem>,
     permissions: Vec<Permission>,
     machines: Vec<Machine>,
@@ -110,8 +148,6 @@ struct Shared {
     closing: Option<Route>,
     /// What Webb's thread shows. See `display`.
     webb_display: display::Keeper,
-    /// A section's list has changed, so the list beside the page needs showing again.
-    relist: bool,
 }
 
 impl Shared {
@@ -133,8 +169,54 @@ impl Shared {
             self.refresh_again = true;
         } else {
             self.refreshing = true;
+            self.list_failed = false;
             self.changed.clear();
+            self.asked = Some(self.filter.clone());
             self.requests.push(Request::Refresh(self.filter.clone()));
+        }
+    }
+    /// A refresh has come: keeps what it doesn't bring and still matters, which is the open task and what "Show more" added.
+    fn take_list(&mut self, fetched: Vec<Session>, open: Option<&str>) {
+        self.refreshing = false;
+        self.listed = Some(self.asked.take().unwrap_or_else(|| self.filter.clone()));
+        self.older_than = if fetched.len() < LIST_LIMIT { None } else { fetched.iter().map(Session::order).min() };
+        let mut merged = merge_fetched(fetched, core::mem::take(&mut self.changed));
+        let known: BTreeSet<&str> = merged.iter().map(|session| session.id.as_str()).collect();
+        let kept: Vec<Session> = self
+            .sessions
+            .drain(..)
+            .filter(|session| !known.contains(session.id.as_str()) && (Some(session.id.as_str()) == open || self.paged.contains(&session.id)))
+            .collect();
+        merged.extend(kept);
+        self.sessions = merged;
+        if core::mem::take(&mut self.refresh_again) {
+            self.refresh();
+        }
+    }
+    /// A refresh failed. One wanted since then is still wanted.
+    fn list_not_taken(&mut self) {
+        if core::mem::take(&mut self.refreshing) {
+            self.list_failed = true;
+        }
+        self.asked = None;
+        if core::mem::take(&mut self.refresh_again) {
+            self.refresh();
+        }
+    }
+    /// The list is of something else now: what "Show more" added isn't part of it.
+    fn scope_changed(&mut self) {
+        self.paged.clear();
+        self.older_than = None;
+        self.list_stale = true;
+    }
+    /// What "Show more" brought. What the live stream said of a task since is newer.
+    fn add_page(&mut self, page: &[Session]) {
+        self.older_than = if page.len() < LIST_LIMIT { None } else { page.iter().map(Session::order).min() };
+        for session in page {
+            self.paged.insert(session.id.clone());
+            if self.session(&session.id).is_none() {
+                self.sessions.push(session.clone());
+            }
         }
     }
     fn now(&self) -> Option<i64> {
@@ -200,20 +282,28 @@ fn section_ready(section: Section) -> bool {
 }
 
 pub struct App {
-    tasks_button: Id<Button>,
-    inbox_button: Id<Button>,
-    new_button: Id<Button>,
-    webb_button: Id<Button>,
-    notes_button: Id<Button>,
-    scouts_button: Id<Button>,
-    /// How many unread replies Webb's button says.
-    webb_shown: i64,
-    left: Id<Column>,
+    sidebar: Sidebar,
+    /// The sidebar beside everything else, and the list beside what's open in it.
+    sidebar_split: Id<Split>,
+    list_split: Id<Split>,
+    list_pane: Id<Column>,
+    detail: Id<Column>,
+    /// Back to the list, when the two take turns.
+    back_row: Id<Row>,
+    back: Id<Button>,
     list: Id<List>,
     list_scroll: Id<Scroll>,
     pages: Id<Stack>,
-    /// The rows of the list now, to find what one opens.
-    rows: Vec<ListEntry>,
+    /// What each row of the list opens.
+    rows: Vec<Option<Route>>,
+    /// How wide the window is, and the widths the user chose.
+    width: u32,
+    sidebar_width: u32,
+    list_width: u32,
+    list_showing: bool,
+    title: String,
+    /// When the list can next show what the live stream has said.
+    live_at: u64,
 
     route: Route,
     history: History,
@@ -235,31 +325,31 @@ pub struct App {
 
 impl App {
     pub fn build<B: Backend>(ui: &mut Ui<B>, random: fn() -> [u8; 16]) -> Self {
+        let width = ui.canvas().width();
         let root = ui.root();
         let body = ui.add(root, Column::new().padding(8).gap(6));
         ui.set_flex(body, 1);
-        let nav = ui.add(body, Row::new().gap(4).wrap());
-        let tasks_button = ui.add(nav, Button::new(m::tasks()));
-        let inbox_button = ui.add(nav, Button::new(m::inbox_count(0)));
-        let new_button = ui.add(nav, Button::new(m::new_task()));
-        let webb_button = ui.add(nav, Button::new(m::webb_count(0)));
-        let notes_button = ui.add(nav, Button::new(m::notes()));
-        let scouts_button = ui.add(nav, Button::new(m::scouts()));
-        let main = ui.add(body, Row::new().gap(8).align(Align::Stretch));
-        ui.set_flex(main, 1);
+        let sidebar_split = ui.add(body, Split::side_by_side(SIDEBAR_WIDTH).limits(SIDEBAR_LEAST, SIDEBAR_MOST).label(m::window_sidebar_bar()));
+        ui.set_flex(sidebar_split, 1);
+        let side = ui.add(sidebar_split, Column::new());
+        let sidebar = Sidebar::build(ui, side);
+        let list_split = ui.add(sidebar_split, Split::side_by_side(LIST_WIDTH).limits(LIST_LEAST, LIST_MOST).label(m::window_list_bar()));
 
-        let left = ui.add(main, Column::new().gap(6));
-        ui.set_flex(left, 1);
-        // Enough for its buttons, however narrow the window.
-        ui.set_min_size(left, LEFT_MIN, 0);
-        let above_list = ui.add(left, Column::new().gap(4));
-        let frame = ui.add(left, Frame::sunken());
+        let list_pane = ui.add(list_split, Column::new().gap(6));
+        let tasks = Tasks::build(ui, list_pane);
+        let above_list = ui.add(list_pane, Column::new().gap(4));
+        let frame = ui.add(list_pane, Frame::sunken());
         ui.set_flex(frame, 1);
         let list_scroll = ui.add(frame, Scroll::new());
-        let list = ui.add(list_scroll, List::new());
+        // J and K belong to the window, not to finding a row by its first letter.
+        let list = ui.add(list_scroll, List::new().label(m::window_list()).without_type_ahead());
 
-        let pages = ui.add(main, Stack::new());
-        ui.set_flex(pages, 2);
+        let detail = ui.add(list_split, Column::new().gap(6));
+        let back_row = ui.add(detail, Row::new());
+        let back = ui.add(back_row, Button::new(m::window_back()));
+        ui.set_visible(back_row, false);
+        let pages = ui.add(detail, Stack::new());
+        ui.set_flex(pages, 1);
         // Nothing open.
         ui.add(pages, Column::new());
         let task = TaskPage::build(ui, pages);
@@ -271,19 +361,24 @@ impl App {
 
         let status = ui.add(body, Label::plain("").truncate(Truncate::End).color(QUIET));
 
-        Self {
-            tasks_button,
-            inbox_button,
-            new_button,
-            webb_button,
-            notes_button,
-            scouts_button,
-            webb_shown: 0,
-            left,
+        let mut app = Self {
+            sidebar,
+            sidebar_split,
+            list_split,
+            list_pane,
+            detail,
+            back_row,
+            back,
             list,
             list_scroll,
             pages,
             rows: Vec::new(),
+            width,
+            sidebar_width: SIDEBAR_WIDTH,
+            list_width: LIST_WIDTH,
+            list_showing: true,
+            title: String::new(),
+            live_at: 0,
             route: Route::Tasks,
             history: History::default(),
             places: BTreeMap::new(),
@@ -292,6 +387,18 @@ impl App {
                 sessions: Vec::new(),
                 changed: Vec::new(),
                 filter: TaskFilter::default(),
+                asked: None,
+                listed: None,
+                list_failed: false,
+                paged: BTreeSet::new(),
+                older_than: None,
+                list,
+                list_scroll,
+                list_stale: false,
+                live_stale: false,
+                layout_stale: false,
+                leaving_filter: false,
+                webb_unread: 0,
                 inbox: Vec::new(),
                 permissions: Vec::new(),
                 machines: Vec::new(),
@@ -308,9 +415,8 @@ impl App {
                 going: None,
                 closing: None,
                 webb_display: display::Keeper::default(),
-                relist: false,
             },
-            tasks: Tasks::default(),
+            tasks,
             task,
             inbox,
             new_task,
@@ -318,12 +424,11 @@ impl App {
             files,
             settings,
             closed: false,
-        }
-    }
-
-    /// The list beside the page.
-    pub fn list(&self) -> Id<List> {
-        self.list
+        };
+        app.place_list(ui);
+        app.lay_out(ui);
+        app.show_list(ui);
+        app
     }
 
     /// The open task's text.
@@ -334,6 +439,21 @@ impl App {
     /// The view it scrolls in.
     pub fn transcript_scroll(&self) -> Id<Scroll> {
         self.task.view.scroll
+    }
+
+    /// The list beside the page.
+    pub fn list(&self) -> Id<List> {
+        self.list
+    }
+
+    /// The controls that narrow the task list: its mode, machine and harness.
+    pub fn task_filters(&self) -> [Id<Select>; 3] {
+        self.tasks.selects()
+    }
+
+    /// The list of sections.
+    pub fn sidebar(&self) -> Id<List> {
+        self.sidebar.list()
     }
 
     /// Says where this server is, for links to copy.
@@ -370,7 +490,15 @@ impl App {
         }
         let section = store.pref(SECTION_PREF).and_then(|hash| hash.as_str()).map(|hash| Route::parse(hash).section());
         self.shared.webb_display.restore(&store);
+        let width = |key: &str| store.pref(key).and_then(|width| width.as_u64()).map(|width| width.min(u32::MAX as u64) as u32);
+        self.sidebar_width = width(SIDEBAR_PREF).unwrap_or(self.sidebar_width).clamp(SIDEBAR_LEAST, SIDEBAR_MOST);
+        self.list_width = width(LIST_PREF).unwrap_or(self.list_width).clamp(LIST_LEAST, LIST_MOST);
+        self.sidebar.attach(&store);
         self.shared.store = store;
+        let sidebar_width = self.sidebar_width;
+        ui.update(self.sidebar_split, |split, _| split.set_position(sidebar_width));
+        self.place_list(ui);
+        self.shared.list_stale = true;
         // Its place isn't kept: what was open may be gone, and restoring has no effects.
         if let Some(section) = section.filter(|section| section_ready(*section)) {
             self.go(ui, section.top());
@@ -391,28 +519,88 @@ impl App {
                 self.shared.focused = focused;
                 self.task.focus_changed(ui, &self.shared);
             }
-            Event::Activated(id) if id == self.tasks_button => self.open_section(ui, Section::Tasks),
-            Event::Activated(id) if id == self.inbox_button => self.open_section(ui, Section::Inbox),
-            Event::Activated(id) if id == self.new_button => self.go(ui, Route::NewTask),
-            Event::Activated(id) if id == self.webb_button => self.open_section(ui, Section::Webb),
-            Event::Activated(id) if id == self.notes_button => self.open_section(ui, Section::Notes),
-            Event::Activated(id) if id == self.scouts_button => self.open_section(ui, Section::Scouts),
-            Event::RowChosen(id, row) if id == self.list => {
-                if let Some(route) = self.rows.get(row).and_then(|row| row.route.clone()) {
-                    self.go(ui, route);
+            Event::Resized { width, .. } => {
+                self.width = width;
+                self.place_list(ui);
+                self.lay_out(ui);
+            }
+            Event::Activated(id) if id == self.back => {
+                self.go(ui, self.route.section().top());
+                ui.focus(self.list);
+            }
+            Event::RowChosen(id, row) if self.sidebar.owns(id) => {
+                let by_key = self.sidebar.chosen_by_key(ui, id);
+                if let Some(section) = self.sidebar.section_at(id, row) {
+                    self.open_section(ui, section);
+                    if by_key {
+                        ui.focus(id);
+                    }
                 }
+            }
+            Event::RowToggled(id, _) if self.sidebar.owns(id) => {
+                let folded = !self.sidebar.folded();
+                self.sidebar.set_folded(&mut self.shared.store, folded);
+                self.shared.list_stale = true;
+            }
+            Event::RowChosen(id, row) if id == self.list => {
+                // The keyboard stays in a list it's moving through.
+                let by_key = ui.get(self.list).is_some_and(List::chosen_by_key);
+                if let Some(route) = self.rows.get(row).cloned().flatten() {
+                    self.go(ui, route);
+                    if by_key {
+                        ui.focus(self.list);
+                    }
+                }
+            }
+            // Enter on a task's row goes on to its message box.
+            Event::RowActivated(id, row) if id == self.list && matches!(self.rows.get(row), Some(Some(Route::Task { .. }))) => {
+                self.task.take_keyboard(ui);
+            }
+            Event::Changed(id) if id == self.sidebar_split => {
+                self.sidebar_width = ui.get(self.sidebar_split).map_or(self.sidebar_width, Split::position);
+                self.shared.store.set_pref(SIDEBAR_PREF, self.sidebar_width.into());
+            }
+            Event::Changed(id) if id == self.list_split => {
+                self.list_width = ui.get(self.list_split).map_or(self.list_width, Split::position);
+                self.shared.store.set_pref(LIST_PREF, self.list_width.into());
             }
             Event::UnhandledKey { key: Key::Left, mods } if mods.0 & Mods::ALT != 0 => self.back(ui),
             Event::UnhandledKey { key: Key::Right, mods } if mods.0 & Mods::ALT != 0 => self.forward(ui),
+            Event::UnhandledKey { key: Key::Back, .. } => self.back(ui),
+            Event::UnhandledKey { key: Key::Forward, .. } => self.forward(ui),
+            Event::UnhandledKey { key: Key::Character(letter @ ('j' | 'k')), mods } if mods.0 & !Mods::CAPS == 0 => self.step(ui, letter == 'j'),
             event => self.route_event(ui, event),
         }
         self.settle(ui);
     }
 
+    /// Goes to the next row that opens something, or the one before. At either end it stays.
+    fn step<B: Backend>(&mut self, ui: &mut Ui<B>, forward: bool) {
+        let place = Some(self.route.place());
+        let opens = |at: &usize| self.rows[*at].is_some();
+        let next = match self.rows.iter().position(|route| *route == place) {
+            Some(at) if forward => (at + 1..self.rows.len()).find(opens),
+            Some(at) => (0..at).rfind(opens),
+            None => (0..self.rows.len()).find(opens),
+        };
+        let Some(route) = next.and_then(|at| self.rows[at].clone()) else { return };
+        self.go(ui, route);
+        ui.focus(self.list);
+        ui.update(self.list, |list, cx| {
+            if let Some(key) = list.selected_key().map(String::from) {
+                list.ensure_visible(cx, &key);
+            }
+        });
+    }
+
     /// Gives an event to the section it's for.
     fn route_event<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
+        // The conversation has the keyboard's find. Outside it, only Tasks keeps its filter.
+        let finding = matches!(event, Event::UnhandledKey { key: Key::Character('f' | 'F'), mods } if mods.shortcut());
+        let listed_first = finding && self.route.section() == Section::Tasks && !self.task.has_keyboard(ui);
         let shared = &mut self.shared;
-        let _ = self.task.handle(ui, shared, event)
+        let _ = (listed_first && self.tasks.handle(ui, shared, event))
+            || self.task.handle(ui, shared, event)
             || self.inbox.handle(ui, shared, event)
             || self.new_task.handle(ui, shared, event)
             || self.tasks.handle(ui, shared, event)
@@ -421,8 +609,27 @@ impl App {
             || self.settings.handle(ui, shared, event);
     }
 
-    /// Goes where a section asked to, now that it has finished.
+    /// Goes where a section asked to, now that it has finished, and shows what's changed.
     fn settle<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.settle_places(ui);
+        self.settle_webb(ui);
+        if core::mem::take(&mut self.shared.layout_stale) {
+            self.lay_out(ui);
+            self.tasks.laid_out(ui);
+        }
+        if core::mem::take(&mut self.shared.leaving_filter) {
+            match self.list_showing {
+                true => ui.focus(self.list),
+                false => self.task.take_keyboard(ui),
+            }
+        }
+        if self.shared.list_stale {
+            self.show_list(ui);
+        }
+        self.shared.store.schedule(ui.backend().now());
+    }
+
+    fn settle_places<B: Backend>(&mut self, ui: &mut Ui<B>) {
         if let Some(route) = self.shared.closing.take() {
             let section = route.section();
             if self.route.section() == section {
@@ -436,11 +643,6 @@ impl App {
         if let Some(route) = self.shared.going.take() {
             self.go(ui, route);
         }
-        self.settle_webb(ui);
-        if core::mem::take(&mut self.shared.relist) {
-            self.show_list(ui);
-        }
-        self.shared.store.schedule(ui.backend().now());
     }
 
     /// Webb's session may have turned out to be the task on show, and its chat may have come to the front or left it.
@@ -454,19 +656,29 @@ impl App {
         let reading = chat.filter(|chat| self.shared.focused && self.task.ready_id() == Some(chat)).map(str::to_string);
         self.webb.reading(ui, &mut self.shared, reading.as_deref());
         let count = self.webb.unread_count();
-        if count != self.webb_shown {
-            self.webb_shown = count;
-            ui.update(self.webb_button, |button, _| button.set_message(m::webb_count(count)));
+        if count != self.shared.webb_unread {
+            self.shared.webb_unread = count;
+            self.shared.list_stale = true;
         }
     }
 
     /// How many of Webb's replies haven't been read.
-    pub fn webb_unread(&self) -> i64 {
+    pub fn webb_unread(&self) -> usize {
         self.webb.unread_count()
     }
 
+    /// What the server said, shown at once.
     pub fn news<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
-        let relist = matches!(news, News::Lists { .. } | News::Session(_) | News::Answer(Answer::Session(_) | Answer::Children { .. }));
+        self.hear(ui, news);
+        self.shared.list_stale |= core::mem::take(&mut self.shared.live_stale);
+        self.settle(ui);
+    }
+
+    /// Takes in what the server said, and leaves showing it in the list to `heard`, so that what arrives together is
+    /// shown together.
+    pub fn hear<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
+        let relist = matches!(news, News::Lists { .. } | News::Answer(Answer::Session(_) | Answer::Children { .. }));
+        self.shared.live_stale |= matches!(news, News::Session(_));
         self.absorb(ui, &news);
         match news {
             news @ (News::Image { .. }
@@ -492,24 +704,33 @@ impl App {
                 self.settings.news(ui, shared, &news);
             }
         }
-        if relist {
-            self.show_list(ui);
-        }
+        self.shared.list_stale |= relist;
+        self.settle_places(ui);
+    }
+
+    /// That's all that has arrived for now. The first change from the live stream after a quiet spell shows at once, and
+    /// those after it wait for the next turn.
+    pub fn heard<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.live_due(ui.backend().now());
         self.settle(ui);
+    }
+
+    fn live_due(&mut self, now: u64) {
+        if self.shared.live_stale && now >= self.live_at {
+            self.shared.live_stale = false;
+            self.shared.list_stale = true;
+        }
     }
 
     /// Keeps what the server has said, before the sections hear of it.
     fn absorb<B: Backend>(&mut self, ui: &mut Ui<B>, news: &News) {
+        let open = self.task.open_id().map(str::to_string);
         let shared = &mut self.shared;
         shared.webb_display.hear(news, &mut shared.requests, &mut shared.store);
         match news {
             News::Stale | News::Changed => shared.refresh(),
             News::Lists { sessions, inbox, permissions, machines } => {
-                shared.refreshing = false;
-                shared.sessions = merge_fetched(sessions.clone(), core::mem::take(&mut shared.changed));
-                if core::mem::take(&mut shared.refresh_again) {
-                    shared.refresh();
-                }
+                shared.take_list(sessions.clone(), open.as_deref());
                 shared.inbox = inbox.clone();
                 shared.permissions = permissions.clone();
                 shared.machines = machines.clone();
@@ -524,15 +745,18 @@ impl App {
             }
             News::Session(session) | News::Answer(Answer::Session(session)) => shared.keep_session(session),
             News::Failed(why) => {
-                shared.refreshing = false;
+                shared.list_not_taken();
+                shared.list_stale = true;
                 shared.say_plain(ui, why);
             }
             News::Offline(why) => {
-                shared.refreshing = false;
+                shared.list_not_taken();
+                shared.list_stale = true;
                 shared.say(ui, m::offline(why.as_str()));
             }
             News::Refused(_) => {
-                shared.refreshing = false;
+                shared.list_not_taken();
+                shared.list_stale = true;
                 shared.say(ui, m::refused());
             }
             News::SignedOut => shared.say(ui, m::signed_out()),
@@ -542,7 +766,8 @@ impl App {
 
     /// When the window next has something to do by itself, on the backend's clock: for `Ui::wait`.
     pub fn wake_at(&self) -> u64 {
-        [self.tasks.wake_at(), self.task.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.shared.store.wake_at()]
+        let live = self.shared.live_stale.then_some(self.live_at);
+        [live, self.tasks.wake_at(), self.task.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.shared.store.wake_at()]
             .into_iter()
             .flatten()
             .min()
@@ -551,6 +776,7 @@ impl App {
 
     fn tick<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let now = ui.backend().now();
+        self.live_due(now);
         let shared = &mut self.shared;
         self.tasks.tick(ui, shared, now);
         self.task.tick(ui, shared, now);
@@ -624,16 +850,23 @@ impl App {
         if !matches!(route, Route::NewTask) {
             self.new_task.hide();
         }
-        // Webb's chat takes the whole width, with no list beside it.
-        ui.set_visible(self.left, section != Section::Webb);
         self.webb.show(ui, &mut self.shared, &route);
+        // Going to something under Webb shows it.
+        if matches!(section, Section::Notes | Section::Scouts) && self.sidebar.folded() {
+            self.sidebar.set_folded(&mut self.shared.store, false);
+        }
         // First, as a control can only take focus once its page is showing.
         let page = self.page_of(&route);
         ui.update(self.pages, |pages, _| pages.show(page));
+        self.tasks.stop_finding();
+        self.lay_out(ui);
         let shared = &mut self.shared;
         self.task.set_showing(ui, shared, page == PAGE_TASK);
         match &route {
-            Route::Task { id, item } => self.task.open(ui, shared, id, item.as_deref()),
+            Route::Task { id, item } => {
+                self.task.open(ui, shared, id, item.as_deref());
+                self.tasks.reveal(shared, id);
+            }
             // It opens its task, where it's answered.
             Route::Permission(id) => {
                 if let Some(session) = shared.permissions.iter().find(|p| p.id == *id).map(|p| p.session.clone()) {
@@ -663,9 +896,33 @@ impl App {
         self.show_list(ui);
         if leaving != section {
             let offset = self.list_offsets.get(&section).copied().unwrap_or(0);
-            ui.update(self.list_scroll, |scroll, cx| scroll.scroll_to(cx, offset));
+            ui.update(self.list_scroll, |scroll, cx| scroll.scroll_to_when_placed(cx, offset));
         }
         self.shared.store.schedule(ui.backend().now());
+    }
+
+    /// Shares the window between the panes, for its width and what's on show. Webb's page has no list; in a narrow window,
+    /// the list and what's open in it take turns.
+    fn lay_out<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let section = self.route.section();
+        let stacked = self.width < STACK_BELOW;
+        // A section's top has nothing in particular open.
+        let open = self.page_of(&self.route) != PAGE_BLANK && self.route != section.top();
+        let over = stacked && open && self.tasks.finding();
+        let single = section == Section::Webb;
+        let list_shown = !single && (!stacked || !open || over);
+        let detail_shown = single || !stacked || (open && !over);
+        self.list_showing = list_shown;
+        self.tasks.set_showing(ui, section == Section::Tasks);
+        ui.set_visible(self.list_pane, list_shown);
+        ui.set_visible(self.detail, detail_shown);
+        ui.set_visible(self.back_row, stacked && open && !over && !single);
+    }
+
+    /// A window with little room gives the list less, whatever the user gave it in a larger one.
+    fn place_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let width = if self.width < COMPACT_BELOW { self.list_width.min(LIST_COMPACT) } else { self.list_width };
+        ui.update(self.list_split, |split, _| split.set_position(width));
     }
 
     /// The page that shows a place. One that has gone shows nothing.
@@ -697,16 +954,20 @@ impl App {
         }
     }
 
-    /// Redraws the list beside the page, and the Inbox count.
+    /// Redraws the list beside the page, the sidebar and the window's title.
     fn show_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.shared.list_stale = false;
+        self.shared.live_stale = false;
+        self.live_at = ui.backend().now().saturating_add(LIVE_EVERY);
         let count = badge_count(&self.shared.inbox, &self.shared.permissions);
-        ui.update(self.inbox_button, |button, _| button.set_message(m::inbox_count(count as i64)));
+        self.sidebar.show(ui, self.route.section(), count, self.shared.webb_unread);
+        self.show_title(ui);
         let shared = &mut self.shared;
         let selected = match &self.route {
             Route::Task { id, .. } => Some(id.as_str()),
             _ => None,
         };
-        self.rows = match self.route.section() {
+        let rows = match self.route.section() {
             Section::Tasks => self.tasks.rows(ui, shared, selected),
             Section::Inbox => self.inbox.rows(ui, shared),
             Section::Webb | Section::Notes | Section::Scouts => self.webb.rows(ui, shared, &self.route),
@@ -714,6 +975,28 @@ impl App {
             Section::Settings => self.settings.rows(ui, shared, &self.route),
             Section::Board => Vec::new(),
         };
-        list::show_rows(ui, self.list, &self.rows, &self.route.place());
+        self.rows = list::show_rows(ui, self.list, rows, &self.route.place());
+        if self.route.section() == Section::Tasks {
+            self.tasks.rows_shown(ui, &self.shared);
+        }
+    }
+
+    /// The open task's name goes in the title.
+    fn show_title<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let task = match &self.route {
+            Route::Task { id, .. } => self.shared.session(id).map(Session::label),
+            Route::Webb(_) => Some(ui.intl().format(&m::sidebar_webb())),
+            Route::Notes(Some(path)) => Some(path.clone()),
+            Route::Scouts(Some(_)) => self.webb.task_of(&self.route).and_then(|id| self.task.open_id().filter(|open| *open == id)).and_then(|id| self.shared.session(id)).map(Session::label),
+            _ => None,
+        };
+        let title = match task {
+            Some(task) => ui.intl().format(&m::window_title_task(task.as_str())),
+            None => ui.intl().format(&m::title()),
+        };
+        if title != self.title {
+            let _ = ui.set_title(&title);
+            self.title = title;
+        }
     }
 }

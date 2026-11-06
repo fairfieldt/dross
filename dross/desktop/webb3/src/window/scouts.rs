@@ -1,7 +1,7 @@
 //! Scouts, under Webb: Webb's child residents, as a list. Opening one shows its task on the task's page. Pausing, resuming
 //! and making Scouts are Webb's tools, and nothing here offers them. PARITY.md section 3.6.
 use alloc::{collections::{BTreeMap, BTreeSet}, string::{String, ToString}, vec::Vec};
-use super::{Shared, list::Row as ListEntry};
+use super::{Shared, list::Row as ListEntry, tasks::UNREAD};
 use crate::{
     api::{Scout, Session, WebbStatus},
     endpoints::{Answer, Api},
@@ -14,11 +14,8 @@ use crate::{
 };
 use oscar_ui::{
     Backend, Event, Id, Key, Ui,
-    widgets::{Column, RichLine, TextArea},
+    widgets::{Column, ListRow, Mark, RichLine, TextArea},
 };
-
-/// The dot on a row with something new.
-const NEW: u32 = 0x1f5f9e;
 
 pub(super) struct Scouts {
     filter: Id<TextArea>,
@@ -43,11 +40,11 @@ impl Scouts {
 
     pub(super) fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
         match event {
-            Event::Changed(id) if id == self.filter => shared.relist = true,
+            Event::Changed(id) if id == self.filter => shared.list_stale = true,
             Event::FocusChanged(id, focused) if id == self.filter => self.filter_focused = focused,
             Event::UnhandledKey { key: Key::Escape, .. } if self.filter_focused && !self.filter_text(ui).is_empty() => {
                 ui.update(self.filter, |filter, cx| filter.set_text(cx, ""));
-                shared.relist = true;
+                shared.list_stale = true;
             }
             _ => return false,
         }
@@ -84,7 +81,7 @@ impl Scouts {
         let known = status.is_some_and(|status| status.scouts.iter().any(|scout| scout.id == session.id));
         if known {
             self.tasks.insert(session.id.clone(), session.clone());
-            shared.relist = true;
+            shared.list_stale = true;
         }
         !known && showing && session.is_agent()
     }
@@ -93,7 +90,7 @@ impl Scouts {
         match news {
             News::Answer(Answer::Session(session)) if self.asked.contains(&session.id) => {
                 self.tasks.insert(session.id.clone(), session.clone());
-                shared.relist = true;
+                shared.list_stale = true;
             }
             // Everything may be out of date, so each is asked for again when it's next said to be a Scout.
             News::Stale => self.asked.clear(),
@@ -138,7 +135,10 @@ impl Scouts {
         let at = task.and_then(|task| task.last_activity_at).or(scout.last_activity_at);
         let age = rules::age(at, shared.now()).map_or(String::new(), |age| intl.format(&words::age(age)));
         let unread = task.is_some_and(|task| rules::unread(task, shared.store.seen(&task.id), shared.store.seen_since()));
-        ListEntry::item(title, line, Route::Scouts(Some(scout.name.clone()))).trailing(age).dot(unread.then_some(NEW))
+        let route = Route::Scouts(Some(scout.name.clone()));
+        let row = ListRow::item(route.to_hash(), title).detail(line);
+        let row = if unread { row.mark(Mark::Dot(UNREAD)) } else { row };
+        ListEntry::of(row, Some(route)).trailing(age)
     }
 
     /// The Scouts that match, or what to say if none do.

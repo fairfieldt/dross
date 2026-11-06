@@ -34,15 +34,16 @@ pub fn open(locale: &str) -> Ui<Headless> {
     Ui::open(Headless::default(), options).unwrap()
 }
 pub fn key(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key { key, mods: Mods::default() });
+    match key {
+        Key::Character(c) => ui.type_text(c.encode_utf8(&mut [0; 4])),
+        _ => ui.input(Input::press(key, Mods::default())),
+    }
 }
 pub fn key_with(ui: &mut Ui<Headless>, key: Key, mods: Mods) {
-    ui.input(Input::Key { key, mods });
+    ui.input(Input::press(key, mods));
 }
 pub fn type_text(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        key(ui, Key::Character(c));
-    }
+    ui.type_text(text);
 }
 /// Runs until idle and returns every event that came out.
 pub fn drain(ui: &mut Ui<Headless>) -> Vec<Event> {

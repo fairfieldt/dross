@@ -1,5 +1,5 @@
 //! What a control is, and what it may ask of the toolkit.
-use crate::{AnyId, Event, Key, Mods, PaintCx, Rect, Theme, tree::Tree, widgets::Scroll};
+use crate::{AnyId, ContentType, Event, Key, Mods, PaintCx, Preedit, Rect, Theme, tree::Tree, widgets::Scroll};
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
 use oscar_intl::{Dir, Intl, Msg};
@@ -22,6 +22,14 @@ pub struct Size {
 pub enum Handled {
     Yes,
     No,
+}
+
+/// What a control that takes typed text tells the input method while it has focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextInput {
+    pub content_type: ContentType,
+    /// Where the caret is, in the control.
+    pub caret: Rect,
 }
 
 /// Input as a control sees it, with coordinates relative to its own corner.
@@ -49,8 +57,13 @@ pub enum InputEvent<'a> {
         key: Key,
         mods: Mods,
     },
-    /// Text from the keyboard.
+    /// Text from the keyboard. Replaces what's being composed, if anything is.
     Text(&'a str),
+    /// What the user is composing is now this, shown at the caret and not yet part of the text. Empty if it was
+    /// cancelled. Only a control with a [`Widget::text_input`] gets it.
+    Preedit(&'a Preedit),
+    /// Keep what's being composed as typed text, as a popup is taking the keyboard.
+    EndComposition,
     /// What the user pasted, after this control's `Cx::request_paste`.
     Paste(&'a str),
     /// The wheel turned, `delta` notches away from the user if positive, over this control.
@@ -79,6 +92,8 @@ pub enum Role {
     Document,
     Select,
     List,
+    /// A list of a window's parts, to go between them.
+    Navigation,
     /// A list's row that can be selected.
     ListItem,
     /// A list's row that names those below it.
@@ -166,6 +181,10 @@ pub trait Widget: Any {
     fn focusable(&self) -> bool {
         false
     }
+    /// Says it takes typed text, as a field does rather than a terminal, with what the input method should know.
+    fn text_input(&self) -> Option<TextInput> {
+        None
+    }
     /// Whether focus comes here only by Tab, so that a press leaves it where it was, as on the bar of a
     /// split: dragging that shouldn't take the keyboard from what's being typed in.
     fn tab_only(&self) -> bool {
@@ -248,6 +267,10 @@ pub(crate) struct Shared {
     /// The control waiting for what's copied, and whether the backend has been asked.
     pub(crate) paste_for: Option<AnyId>,
     pub(crate) paste_asked: bool,
+    /// The key being handled is still held from before.
+    pub key_repeat: bool,
+    /// A control finished what was being composed by itself, so the input method should forget it.
+    pub composition_ended: bool,
     pub overlay: Option<u32>,
     pub open_overlay: Option<(alloc::boxed::Box<dyn Widget>, Rect)>,
     pub close_overlay: bool,
@@ -554,6 +577,15 @@ impl Cx<'_> {
         if self.shared.system_clipboard {
             self.shared.copied = Some(String::from(text));
         }
+    }
+    /// Whether the key being handled is a repeat of one held down, so that a held key doesn't do twice what it should
+    /// do once, such as sending a message.
+    pub fn key_repeat(&self) -> bool {
+        self.shared.key_repeat
+    }
+    /// Says this control has dealt with what was being composed by itself, as when focus leaves it.
+    pub fn end_composition(&mut self) {
+        self.shared.composition_ended = true;
     }
     pub fn request_focus(&mut self) {
         crate::ui::set_focus(self.tree, self.shared, Some(self.node));

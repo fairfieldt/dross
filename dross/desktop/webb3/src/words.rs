@@ -42,6 +42,21 @@ pub fn clock(time: UtcTime) -> alloc::string::String {
     format!("{:02}:{:02} UTC", time.hour, time.minute)
 }
 
+/// A date and time, labeled as UTC.
+pub fn date_time(time: UtcTime) -> alloc::string::String {
+    format!("{}-{:02}-{:02} {}", time.year, time.month, time.day, clock(time))
+}
+
+/// A harness's name, if it's one this client knows.
+pub fn harness(harness: &str) -> Option<Msg> {
+    match harness {
+        "claude" => Some(m::tasks_harness_claude()),
+        "codex" => Some(m::tasks_harness_codex()),
+        "pi" => Some(m::tasks_harness_pi()),
+        _ => None,
+    }
+}
+
 pub fn age(age: Age) -> Msg {
     match age {
         Age::Now => m::age_now(),

@@ -257,11 +257,11 @@ impl Notes {
                 self.drafts.set_text(&path, &text);
                 self.keep_draft(shared, &path);
             }
-            Event::Changed(id) if id == self.filter => shared.relist = true,
+            Event::Changed(id) if id == self.filter => shared.list_stale = true,
             Event::FocusChanged(id, focused) if id == self.filter => self.filter_focused = focused,
             Event::UnhandledKey { key: Key::Escape, .. } if self.filter_focused && !self.filter_text(ui).is_empty() => {
                 ui.update(self.filter, |filter, cx| filter.set_text(cx, ""));
-                shared.relist = true;
+                shared.list_stale = true;
             }
             Event::UnhandledKey { key: Key::PageUp, .. } if self.reads() => ui.update(self.scroll, |scroll, cx| scroll.page(cx, -1)).unwrap_or(()),
             Event::UnhandledKey { key: Key::PageDown, .. } if self.reads() => ui.update(self.scroll, |scroll, cx| scroll.page(cx, 1)).unwrap_or(()),
@@ -296,7 +296,7 @@ impl Notes {
                 self.loading = false;
                 self.loaded = true;
                 self.list = list.clone();
-                shared.relist = true;
+                shared.list_stale = true;
                 if core::mem::take(&mut self.again) {
                     self.load(shared);
                 }
@@ -349,7 +349,7 @@ impl Notes {
             Some(known) => *known = note.clone(),
             None => self.list.insert(0, note.clone()),
         }
-        shared.relist = true;
+        shared.list_stale = true;
         match self.saving.remove(&note.path) {
             Some(submitted) => {
                 self.drafts.saved(&note.path, &submitted, note);

@@ -1,6 +1,7 @@
 //! What the window promises, driven as a user would, through input and semantics.
 use oscar_desktop::{
-    protocol::{Input, Key, MAX_TEXT, Mods},
+    keyboard::ascii_key,
+    protocol::{Input, Key, KeyState, MAX_TEXT, Mods},
     server::Server,
     shell::Environment,
     theme::Theme,
@@ -64,13 +65,18 @@ fn screen<B: Backend>(ui: &mut Ui<B>) -> String {
 }
 fn typed(ui: &mut Ui<Headless>, app: &mut Trash, text: &str) {
     for c in text.chars() {
-        let key = if c == '\n' { Key::Enter } else { Key::Character(c) };
-        ui.input(Input::Key { key, mods: Mods(0) });
+        match c {
+            '\n' => ui.input(Input::press(Key::Enter, Mods(0))),
+            _ => ui.type_text(c.encode_utf8(&mut [0; 4])),
+        }
         settle(ui, app);
     }
 }
 fn press(ui: &mut Ui<Headless>, app: &mut Trash, key: Key, mods: u8) {
-    ui.input(Input::Key { key, mods: Mods(mods) });
+    match key {
+        Key::Character(c) if mods == 0 => ui.type_text(c.encode_utf8(&mut [0; 4])),
+        _ => ui.input(Input::press(key, Mods(mods))),
+    }
     settle(ui, app);
 }
 fn button<B: Backend>(ui: &mut Ui<B>, name: &str) -> Info {
@@ -405,7 +411,7 @@ fn keys_become_what_a_peer_expects_and_return_to_the_end() {
 fn a_peer_that_stops_reading_loses_keys_but_nothing_grows() {
     let (mut ui, mut app) = terminal();
     for _ in 0..MAX_TEXT + 10 {
-        ui.input(Input::Key { key: Key::Character('x'), mods: Mods(0) });
+        ui.type_text("x");
         settle(&mut ui, &mut app);
     }
     assert_eq!(app.take_input().len(), MAX_TEXT);
@@ -464,11 +470,14 @@ fn a_whole_session_goes_over_the_wire_to_a_real_window_server() {
     let mut app = Trash::shell(&mut ui);
     settle(&mut ui, &mut app);
     assert!(ui.backend().can_present(), "the server took the frame");
-    for c in "echo works".chars() {
-        ui.backend_mut().input(Input::Key { key: Key::Character(c), mods: Mods(0) }).unwrap();
+    for byte in "echo works".bytes() {
+        let (usage, _) = ascii_key(byte).unwrap();
+        for state in [KeyState::Press, KeyState::Release] {
+            ui.backend_mut().input(Input::SeatKey { usage, state, modifiers: 0 }).unwrap();
+        }
         settle(&mut ui, &mut app);
     }
-    ui.backend_mut().input(Input::Key { key: Key::Enter, mods: Mods(0) }).unwrap();
+    ui.backend_mut().input(Input::press(Key::Enter, Mods(0))).unwrap();
     settle(&mut ui, &mut app);
     assert_eq!(app.line(&ui, 1).trim_end(), "works");
     // What the toolkit drew is what's on the screen, and the window has the focus's title tab.
@@ -529,4 +538,62 @@ fn random_bytes_never_panic_and_never_leave_stale_pixels() {
             assert_eq!(ui.backend().pixels, ui.canvas().pixels(), "round {round}");
         }
     }
+}
+
+/// A key on an Arabic keyboard: which one it is, what it is there, and with what held.
+fn arabic(usage: u8, letter: char, mods: u8) -> Input {
+    Input::Key { usage, logical: Key::Character(letter), state: KeyState::Press, mods: Mods(mods) }
+}
+
+#[test]
+fn ctrl_and_alt_work_on_a_layout_that_isnt_latin() {
+    let (mut ui, mut app) = terminal();
+    // Ctrl-C is on the key with waw hamza, Alt-F on the key with beh.
+    ui.input(arabic(0x06, 'ؤ', Mods::CTRL));
+    settle(&mut ui, &mut app);
+    assert_eq!(app.take_input(), [3]);
+    ui.input(arabic(0x09, 'ب', Mods::ALT));
+    settle(&mut ui, &mut app);
+    assert_eq!(app.take_input(), b"\x1bf");
+    // In the shell too.
+    let (mut ui, mut app) = shell();
+    typed(&mut ui, &mut app, "x");
+    ui.input(arabic(0x06, 'ؤ', Mods::CTRL));
+    settle(&mut ui, &mut app);
+    assert!(screen(&mut ui).contains("^C"), "{}", screen(&mut ui));
+}
+
+#[test]
+fn text_of_several_scalars_goes_in_whole_and_keys_with_no_meaning_do_nothing() {
+    let (mut ui, mut app) = terminal();
+    ui.input(arabic(0x05, 'ل', 0));
+    ui.text("لا");
+    settle(&mut ui, &mut app);
+    assert_eq!(app.take_input(), "لا".as_bytes());
+    // A modifier on its own doesn't move the view, or come out as an escape under Alt.
+    app.feed(&mut ui, &lines(100));
+    settle(&mut ui, &mut app);
+    press(&mut ui, &mut app, Key::PageUp, 0);
+    let older = screen(&mut ui);
+    for key in [Key::Shift, Key::Control, Key::Alt, Key::Super, Key::CapsLock, Key::Menu, Key::Dead] {
+        press(&mut ui, &mut app, key, Mods::ALT);
+    }
+    assert_eq!(app.take_input(), b"");
+    assert_eq!(screen(&mut ui), older);
+}
+
+#[test]
+fn a_seat_key_through_the_window_server_types_on_its_layout() {
+    let mut server = Server::new(1024, 768).unwrap();
+    server.set_layouts("ar");
+    let backend = LocalWindow::open(server, WIDTH, HEIGHT, "Trash").unwrap();
+    let mut ui = Ui::open(backend, options(WIDTH, HEIGHT, "en")).unwrap();
+    let mut app = Trash::shell(&mut ui);
+    settle(&mut ui, &mut app);
+    for usage in [0x16, 0x05] {
+        ui.backend_mut().input(Input::SeatKey { usage, state: KeyState::Press, modifiers: 0 }).unwrap();
+        ui.backend_mut().input(Input::SeatKey { usage, state: KeyState::Release, modifiers: 0 }).unwrap();
+        settle(&mut ui, &mut app);
+    }
+    assert!(screen(&mut ui).contains("سلا"), "{}", screen(&mut ui));
 }
