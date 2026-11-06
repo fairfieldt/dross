@@ -19,3 +19,9 @@ name = "rv-usb"
 path = "src/bin/rv-usb.rs"
 test = false
 bench = false
+
+[[bin]]
+name="rv-usb-storage"
+path="src/bin/rv-usb-storage.rs"
+test=false
+bench=false

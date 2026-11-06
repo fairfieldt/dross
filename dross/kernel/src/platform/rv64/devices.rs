@@ -295,6 +295,25 @@ pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
             }
         }
         if name == "gem" {
+            // FU740 GEM is L2 master11 (manual Table72); the inclusive L2 is
+            // its coherence hub. Linux RISC-V defaults OF DMA to coherent.
+            // Keep this a named platform attestation, honoring explicit DT
+            // noncoherence; no generic identity/IOMMU fallback is introduced.
+            let coherent = [Some(node), fdt.find_node("/soc"), fdt.find_node("/")]
+                .into_iter()
+                .flatten()
+                .all(|n| n.property("dma-noncoherent").is_none())
+                && node
+                    .property("dma-ranges")
+                    .is_none_or(|p| p.value.is_empty());
+            if coherent {
+                text.push_str("@resource/gem-dma\ngem-dma-coherent 1\n");
+                handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(
+                    Kind::PhysicalDma,
+                    1,
+                )))));
+                COHERENT_DMA.store(true, Ordering::Release);
+            }
             if let Some(mgmt) = node.reg().and_then(|mut r| r.nth(1)).filter(|r| {
                 r.starting_address as u64 == 0x100a0000 && r.size.is_some_and(|s| s >= 4096)
             }) {

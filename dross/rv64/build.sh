@@ -6,6 +6,7 @@ case "$program" in
     rv-smoke) image=target/dross-rv64.Image ;;
     rv-gpu) image=target/dross-rv64-rv-gpu.Image ;;
     rv-usb) image=target/dross-rv64-rv-usb.Image ;;
+    rv-usb-storage) image=target/dross-rv64-rv-usb-storage.Image ;;
     rv-desktop)
         image=target/dross-rv64-rv-desktop.Image
         cargo build --manifest-path desktop/Cargo.toml --release \
@@ -14,10 +15,10 @@ case "$program" in
         export DROSS_RV_WINDOWD="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/oscar-windowd"
         export DROSS_RV_TRASH="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/trash"
         ;;
-    *) echo 'usage: build.sh [rv-smoke|rv-gpu|rv-desktop|rv-usb]' >&2; exit 2 ;;
+    *) echo 'usage: build.sh [rv-smoke|rv-gpu|rv-desktop|rv-usb|rv-usb-storage]' >&2; exit 2 ;;
 esac
 package=$program
-[ "$program" != rv-usb ] || package=rv-gpu
+case "$program" in rv-usb|rv-usb-storage) package=rv-gpu ;; esac
 cargo build --release --target riscv64gc-unknown-none-elf -p "$package" --bin "$program"
 DROSS_RV_INIT="$PWD/target/riscv64gc-unknown-none-elf/release/$program" \
     cargo build --release --target riscv64gc-unknown-none-elf -p dross --features audit-test

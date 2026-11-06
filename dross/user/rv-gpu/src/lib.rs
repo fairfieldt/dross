@@ -9,6 +9,7 @@ use pcid::designware::{self, Host};
 mod scanout;
 mod usb;
 mod usb_host;
+mod storage;
 pub use usb_host::UsbHost;
 
 struct Mapping {
@@ -520,16 +521,19 @@ pub struct BootResources<'a> {
 }
 /// Kernel bootstrap and hardware bring-up shared by the probe and desktop image.
 pub fn run(channel: Handle, after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32) -> i32 {
-    run_inner(channel, after, false)
+    run_inner(channel, after, Probe::Graphics)
 }
 /// Dedicated controller acceptance image; does not change the desktop's startup.
 pub fn run_usb(channel: Handle) -> i32 {
-    run_inner(channel, |_, _| 0, true)
+    run_inner(channel, |_, _| 0, Probe::Usb)
 }
+pub fn run_storage(channel: Handle) -> i32 {run_inner(channel,|_,_|0,Probe::Storage)}
+#[derive(Clone,Copy,PartialEq)]
+enum Probe { Graphics, Usb, Storage }
 fn run_inner(
     channel: Handle,
     after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32,
-    usb: bool,
+    mode: Probe,
 ) -> i32 {
     let mut initial = [0u8; 32];
     let mut handles = [Handle(0); 8];
@@ -543,9 +547,11 @@ fn run_inner(
         println!("rv-gpu: no FU740 PCIe host; probe skipped");
         None
     };
-    if usb && framebuffer.is_some() {
+    if mode!=Probe::Graphics && framebuffer.is_some() {
         usb::test(&boot);
-        let mut input=UsbHost::start(&boot,None,1600,1200);
+        println!("rv-platform: SPI clock {:?}, GEM clock {:?}, MAC {:?}",boot.value_u64("spi0-hz"),boot.value_u64("gem-pclk-hz"),boot.value("mac"));
+        let mut input=if mode==Probe::Storage {UsbHost::start_storage(&boot,None,1600,1200)}else{UsbHost::start(&boot,None,1600,1200)};
+        if mode==Probe::Storage {storage::acceptance(&mut input);}
         let end=sys::after_ms(2000);
         while sys::clock()<end {input.poll();input.wait(sys::after_ms(10));}
         input.stop();

@@ -2,7 +2,7 @@
 //! and explicit physical-DMA authority; no IOMMU fallback or storage service.
 use super::*;
 use dross_rt::pci::{DmaSpace,IrqEvent,Info,Mmio};
-use usbd::driver::Native;
+use usbd::driver::{Native,StorageError};
 pub struct UsbHost {
     native:Option<Native>,host:Host,dbi:Mapping,_config:Mapping,_mmio:Mapping,
     target:Handle,authority:Handle,bdf:u16,command:u16,cap:u16,control:u16,
@@ -10,6 +10,12 @@ pub struct UsbHost {
 }
 impl UsbHost {
     pub fn start(boot:&Bootstrap,seat:Option<Handle>,width:u32,height:u32)->Self {
+        Self::start_with_storage(boot,seat,width,height,false)
+    }
+    pub fn start_storage(boot:&Bootstrap,seat:Option<Handle>,width:u32,height:u32)->Self {
+        Self::start_with_storage(boot,seat,width,height,true)
+    }
+    fn start_with_storage(boot:&Bootstrap,seat:Option<Handle>,width:u32,height:u32,storage:bool)->Self {
     let authority=boot.handle("resource/dma-physical").expect("trusted DMA authority");
     let (dbi_phys, dbi_len) = pair(boot, "dbi");
     let (config_phys, config_len) = pair(boot, "config");
@@ -108,12 +114,18 @@ impl UsbHost {
     let info=Info{bdf,vendor:id as u16,device:(id>>16)as u16,class:0x0c0330,..Default::default()};
     let view=unsafe{Mmio::from_mapping(m.memory,m.base,m.len as usize)};
     let space=unsafe{DmaSpace::trusted_physical(authority)};
-    let native=unsafe{Native::start(info,view,space,irq,||{
+    let native=unsafe{Native::start_with_storage(info,view,space,irq,||{
         for &(bridge,old) in &ancestors {host.write16(bridge,4,old|6).unwrap();}
         host.write16(bdf,4,command|6|0x400).unwrap();
-    },seat,width,height)};
+    },seat,width,height,storage)};
     Self{native:Some(native),host,dbi,_config:config,_mmio:m,target,authority,bdf,command,cap,control,saved_msi,bridges:ancestors}
     }
+    pub fn storage_geometry(&self)->Option<(u32,u64)>{self.native.as_ref().unwrap().storage_geometry()}
+    pub fn storage_read(&mut self,lba:u64,out:&mut[u8])->Result<(),StorageError>{self.native.as_mut().unwrap().storage_read(lba,out)}
+    pub fn storage_write(&mut self,lba:u64,data:&[u8])->Result<(),StorageError>{self.native.as_mut().unwrap().storage_write(lba,data)}
+    pub fn storage_flush(&mut self)->Result<(),StorageError>{self.native.as_mut().unwrap().storage_flush()}
+    pub fn storage_bind(&self,ch:Handle)->Result<(),dross_rt::Error>{self.native.as_ref().unwrap().storage_bind(ch)}
+    pub fn storage_serve(&mut self,ch:Handle,shared:&mut bool,view:Option<(u64,u64)>)->Result<(),dross_rt::Error>{self.native.as_mut().unwrap().storage_serve(ch,shared,view)}
     pub fn poll(&mut self){self.native.as_mut().unwrap().poll();}
     pub fn wait(&self,deadline:u64){self.native.as_ref().unwrap().wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool){self.native.as_ref().unwrap().seen()}
