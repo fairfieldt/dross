@@ -19,6 +19,7 @@ import secrets
 import select
 import shlex
 import subprocess
+import sys
 import termios
 import time
 
@@ -120,10 +121,22 @@ class Console:
                     self.write(b"Z")
                     self.sent = 2
             if any(failure in output for failure in self.FAILURES):
+                self.drain(2)
                 raise RuntimeError("native failure; partial UART transcript retained")
             if marker_received(output, marker):
                 return output
         raise TimeoutError(f"waiting for {marker!r}; transcript retained")
+
+    def drain(self, seconds):
+        """Keep the rest of a failure's message; it arrives after the words that matched."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if select.select([self.fd], [], [], .1)[0]:
+                data = os.read(self.fd, 65536)
+                self.log.write(data)
+                self.log.flush()
+                sys.stdout.write(data.decode(errors="replace"))
+                sys.stdout.flush()
 
     def command(self, text, timeout=30):
         self.write(text.encode("ascii") + b"\r")
