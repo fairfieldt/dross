@@ -94,6 +94,9 @@ rv_start:
     j 3b
 .global rv_secondary
 rv_secondary:
+    // This hart's instruction cache can still hold code that firmware had here
+    // before the boot hart copied the kernel over it. results/rv64-netboot-20261106/.
+    fence.i
     mv tp, zero
     csrci sstatus, 2
     la t0, BOOT_ROOT
