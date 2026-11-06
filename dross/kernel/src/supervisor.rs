@@ -18,10 +18,6 @@ pub fn syscall(frame: &mut Frame) -> u64 {
         {
             frame.cause = frame.x[17];
         }
-        #[cfg(target_arch = "aarch64")]
-        {
-            frame.cause = frame.x[8];
-        }
     }
     let p = sched::current_process();
     let endpoint = p.supervisor.lock().clone();

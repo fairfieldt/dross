@@ -111,7 +111,12 @@ pub fn leaf_slot(
     for shift in [39, 30, 21] {
         let e = &mut table(p)[(va >> shift & 511) as usize];
         if *e & VALID == 0 {
-            *e = allocate()? | VALID | TABLE;
+            let next = allocate()?;
+            // Another CPU's speculative walk can follow the link as soon as it's there: the table must look empty first.
+            unsafe {
+                asm!("dsb ishst");
+            }
+            *e = next | VALID | TABLE;
         }
         if *e & TABLE == 0 {
             return Err(Error::AccessDenied);

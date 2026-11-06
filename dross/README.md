@@ -1,6 +1,7 @@
 # dross
 
 [Native RV64 bring-up](rv64/README.md) covers QEMU and the hardware-tested HiFive Unmatched handoff.
+[AArch64 on QEMU virt](aarch64/README.md) covers the port with virtio devices.
 
 See [Stability plan and validation](STABILITY.md) for the test matrix, failure and
 retry checks, evidence format, and remaining milestones.

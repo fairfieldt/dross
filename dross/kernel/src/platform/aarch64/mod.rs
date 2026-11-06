@@ -73,6 +73,7 @@ _start:
     .word 0
 a64_start:
     msr daifset, #15
+    msr tpidr_el1, xzr
     mov x19, x0
     mrs x0, currentel
     cmp x0, #4
@@ -111,6 +112,7 @@ a64_hang:
 .global a64_secondary
 a64_secondary:
     msr daifset, #15
+    msr tpidr_el1, xzr
     mov x19, x0
     bl a64_mmu_on
     ldr x0, =a64_secondary_high

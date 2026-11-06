@@ -1,0 +1,98 @@
+# AArch64 on QEMU virt
+
+dross on QEMU's `virt` machine: native programs, Linux programs through `unixd`, and a virtio disk, network, display and
+input through `virtiod`. QEMU loads the kernel directly, with no firmware. There's no physical board.
+
+## Build and run
+
+Needs Rust's `aarch64-unknown-none`, `aarch64-unknown-none-softfloat` and `aarch64-unknown-linux-musl` targets,
+`aarch64-unknown-none` on the toolchain in `netstack3/rust-toolchain.toml`, Zig, QEMU, and e2fsprogs for disk images.
+
+```sh
+cd dross
+python3 aarch64/run.py                     # kernel and native acceptance
+python3 unix/build.py --arch aarch64       # the Unix userland
+python3 aarch64/unix.py                    # Unix probe: 73 checks, with SSH over loopback
+python3 aarch64/personality.py             # native controller suite
+./aarch64/build.sh virtio
+python3 aarch64/test-virtio.py             # disk, network, desktop
+python3 aarch64/python.py probe.py         # CPython, on a root on the virtio disk
+```
+
+The runners use HVF on a Mac and KVM on an arm64 Linux host. `--accel tcg` works but is slow.
+
+For the ABI checks, build the fixtures with `linux/a64-signal-test.sh` and `linux/unix-regression-tests.sh`, then:
+
+```sh
+printf 'check linux-abi 0\ncheck a64-signal 0\ncheck vm-reuse 0\ncheck ram-sparse 0\nreboot\n' > target/a64-checks.conf
+python3 aarch64/unix.py --conf target/a64-checks.conf \
+  --module linux-abi=unix/target/aarch64/esp/modules/linux-abi \
+  --module a64-signal=target/linux-abi/a64-signal \
+  --module vm-reuse=target/linux-abi/vm-reuse-aarch64 \
+  --module ram-sparse=target/linux-abi/ram-sparse-aarch64
+```
+
+The native acceptance program is the shared `user/rv-smoke`, which keeps its name.
+
+## Starting the devices
+
+The kernel gives init the transports as `resource/virtio` and `resource/virtio-irq`, the DMA grant as
+`resource/dma-physical`, and their location as `virtio-base`, `virtio-count` and `virtio-irq`. With a GPU present it also
+gives `display` and the `display-*` values a firmware framebuffer has, plus `display-phys`. `virtiod` serves what it is
+given channels for:
+
+```
+channel disk
+channel ethernet
+channel seat
+native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
+native fsd @disk=block @root=service %writable=1
+```
+
+`@disk` speaks usbd's block protocol, `@ethernet` OETH, and `@seat` the desktop's input packets, so `fsd`, `unix-netd` and
+`oscar-session` start as they do on x86.
+
+QEMU needs the modern virtio interface, and the devices:
+
+```sh
+qemu-system-aarch64 -machine virt,gic-version=3 -accel hvf -cpu host -smp 4 -m 2G \
+  -global virtio-mmio.force-legacy=false \
+  -kernel target/dross-aarch64.Image -initrd MODULES -nographic \
+  -drive if=none,id=disk,format=raw,file=DISK -device virtio-blk-device,drive=disk \
+  -netdev user,id=net -device virtio-net-device,netdev=net \
+  -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device
+```
+
+`rv64/pack.py` makes `MODULES`. `aarch64/guest.py` shows a whole boot.
+
+## How it is put together
+
+- **Boot.** A Linux-format Image, loaded at physical `0x40200000` and linked at `0xffffffff80200000`. QEMU enters at EL1 with
+  the device tree's address in x0. `/chosen/rng-seed` seeds the kernel's generator. Other load addresses and entry at EL2
+  aren't supported.
+- **Memory.** 48-bit addresses and 4 KiB pages. User space is TTBR0, below `USER_TOP`, as on x86; the kernel is TTBR1.
+  `DIRECT_MAP` covers the RAM window. Device registers have a second alias with device attributes, the first GiB of
+  physical addresses at `0xffff808000000000`. `mem/address_space.rs` is shared with RV64; `arch/aarch64/paging.rs` has the
+  table format. All user translations use ASID 0 and are invalidated when a CPU changes space. TLB invalidation broadcasts,
+  so it takes no interrupts. A leaf changing to another translation is invalidated in between, as the architecture requires.
+- **Registers and traps.** `REGISTER_WORDS` is x0-x30, sp, pc, pstate and TPIDR_EL0. The kernel is soft-float, so traps
+  leave FP alone and FP state switches with threads, as on x86. Fatal kernel exceptions report from a per-CPU stack.
+- **Interrupts and time.** GICv3, with sources named by INTID. The kernel masks a source when it delivers it, and
+  `IRQ_ACK` unmasks it. Scheduling uses SGIs and the virtual timer. PSCI starts CPUs and powers off. QEMU exits zero
+  either way, so the runners look for `aarch64: shutdown (success)`.
+- **Devices.** `user/virtiod` speaks virtio 1.x over MMIO on wired interrupts. QEMU's transports share 4 KiB pages, so one
+  process owns them all. There's no IOMMU: `virtiod` is trusted with coherent physical DMA under the same grant as RV64's
+  drivers, which provides no device isolation.
+
+## Limits
+
+- QEMU `virt` only. Up to 32 CPUs, and RAM within its window below 256 GiB.
+- virtio-mmio only: no virtio-pci, no MSI, no pcid. One disk and one network device are served; more are ignored.
+- The display is 1280x800, QEMU's default, copied to the device at 30 Hz, however little changed.
+- `AT_HWCAP` reports FP and ASIMD only. No SVE or SME state is saved, and neither is enabled.
+- Zig 0.14.1's `__clear_cache` omits the barrier after `ic ivau`, and on an M3 under HVF that runs stale code. Programs that
+  generate code should use the full sequence: see `linux/a64-signal-test.c`.
+
+## Results
+
+See [VALIDATION.md](VALIDATION.md).
