@@ -410,8 +410,8 @@ pub fn wake(t: &Arc<Thread>) {
     }
 }
 
-/// Gets a thread running on another CPU back into the kernel, where it looks for signals. One on this CPU is here already.
-#[cfg(feature = "unix")]
+/// Interrupt a remote running thread so it observes termination or pending signals.
+/// A thread on this CPU has already entered the kernel.
 pub fn kick(t: &Arc<Thread>) {
     if t.cpu != cpu::this().index && t.state() == State::Running {
         platform::reschedule(t.cpu);
