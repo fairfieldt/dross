@@ -67,15 +67,16 @@ pub fn start(fdt: &fdt::Fdt<'_>) -> bool {
         .iter()
         .find(|m| m.0 == "init")
         .expect("missing init module");
-    let (_, seed_offset, seed_size) = *modules
+    let seed = modules
         .iter()
         .find(|m| m.0 == "entropy.seed")
-        .expect("missing entropy seed");
-    assert!(seed_size >= 32, "short entropy seed");
-    crate::random::initialize(Some(Memory::module(
-        start as u64 + seed_offset as u64,
-        seed_size as u64,
-    )));
+        .map(|&(_, offset, size)| {
+            assert!(size >= 32, "short entropy seed");
+            Memory::module(start as u64 + offset as u64, size as u64)
+        });
+    // The generic initializer keeps an earlier private firmware seed. Without
+    // firmware entropy or a fresh module seed it must fail closed.
+    crate::random::initialize(seed);
     let epoch = modules
         .iter()
         .find(|m| m.0 == "boot-epoch")

@@ -17,6 +17,8 @@ import sys
 import termios
 import time
 
+from private_dtb import install_private_seed
+
 
 def tcl_path(path):
     value = str(path.resolve())
@@ -112,7 +114,10 @@ def main():
             write(b"\r"); until(b"=> ", 5)
             command("pci enum")
             loaded = command("fatload mmc 0:3 0x88000000 /hifive-unmatched-a00.dtb")
-            if b"bytes read" not in loaded: raise RuntimeError("stock DTB not loaded")
+            count = re.search(rb"([0-9]+) bytes read", loaded)
+            if count is None: raise RuntimeError("stock DTB not loaded")
+            install_private_seed(config, int(count[1]), debug)
+            print("Fresh per-boot entropy installed in RAM DTB.", flush=True)
             result = command(f"crc32 0x84000000 {len(payload):x}")
             crc = re.search(rb"==>\s*([0-9a-fA-F]{8})", result)
             if not crc or int(crc[1], 16) != binascii.crc32(payload) & 0xffffffff:

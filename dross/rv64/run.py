@@ -15,6 +15,7 @@ p.add_argument('--cpus', type=int, choices=range(1, 5), default=4, help='applica
 p.add_argument('--timeout', type=float, default=45)
 p.add_argument('--log', type=Path, default=ROOT / 'target/rv64-qemu.log')
 p.add_argument('--no-build', action='store_true')
+p.add_argument('--dtb', type=Path, help='private firmware fixture for native boot regression')
 a = p.parse_args()
 if not a.no_build:
     subprocess.run([str(ROOT / 'rv64/build.sh'), a.program], cwd=ROOT, check=True)
@@ -22,6 +23,8 @@ cmd = ['qemu-system-riscv64', '-machine', a.machine, '-cpu', 'sifive-u54',
        '-smp', str(a.cpus + (a.machine == 'sifive_u')), '-m', '256M',
        '-kernel', str(ROOT / ('target/dross-rv64-rv-desktop.Image' if a.program == 'rv-desktop' else 'target/dross-rv64.Image')),
        '-nographic', '-monitor', 'none', '-no-reboot', '-nic', 'none']
+if a.dtb is not None:
+    cmd += ['-dtb', str(a.dtb.resolve())]
 a.log.parent.mkdir(parents=True, exist_ok=True)
 required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'page-table allocation rollback and retry passed',
@@ -29,6 +32,8 @@ required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'all 4 partial thread failures reclaim account and scheduler count', b'FP, FCSR and untrusted TP preservation passed', b'native process and bootstrap passed', b'timer deadlines and event queue passed',
             b'threads and cross-core wakeups passed', b'process IPC, handle transfer and account reclamation passed',
             b'user fault containment and reclamation passed', b'wired IRQ authority, ACK and UART RX passed', b'rv-smoke: PASS']
+if a.program == 'rv-smoke':
+    required.append(b'rv-smoke: native RANDOM boundary and oversized output passed')
 if a.program == 'rv-desktop':
     required = [b'rv-desktop: shared-window snapshots and framebuffer presentation PASS',
                 b'rv-desktop: native terminal first frame acknowledged PASS',

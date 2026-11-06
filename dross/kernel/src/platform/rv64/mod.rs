@@ -188,6 +188,14 @@ static AP_READY: AtomicU64 = AtomicU64::new(0);
 extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     // OpenSBI supplied a mapped, trusted FDT in physical RAM. Parse before
     // installing paging; preserve it and all firmware reservations below.
+    // Consume private firmware entropy before creating a shared FDT view.
+    // This trusted RAM range is reserved before any user process starts.
+    let total = u32::from_be(unsafe { core::ptr::read_unaligned((dtb + 4) as *const u32) }) as usize;
+    assert!((40..=2 * 1024 * 1024).contains(&total), "FDT size");
+    let seed = bootinfo::fdt_seed::take(unsafe {
+        core::slice::from_raw_parts_mut(dtb as *mut u8, total)
+    }).ok().flatten();
+    if let Some(seed) = seed { let _ = crate::random::initialize_bytes(seed); }
     let fdt = unsafe { fdt::Fdt::from_ptr(dtb as *const u8) }.expect("FDT");
     let uart = fdt
         .chosen()

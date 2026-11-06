@@ -87,6 +87,26 @@ fn main(boot: Handle) -> i32 {
     let irq_resource = handles[3];
     let image = handles[0];
     let system = handles[1];
+    // RANDOM is a native boundary too. Missing boot entropy must not be
+    // replaced by a clock, while a seeded stream must advance between calls.
+    let mut first=[0xa5;32];
+    match sys::random(&mut first) {
+        Err(Error::ShouldWait)=>{
+            assert_eq!(first,[0xa5;32]);
+            sys::log("rv-smoke: unseeded RANDOM returns ShouldWait passed");
+        },
+        Ok(())=>{
+            let mut second=[0xa5;32];sys::random(&mut second).unwrap();
+            assert_ne!(first,[0;32]);assert_ne!(second,[0;32]);
+            assert_ne!(first,[0xa5;32]);assert_ne!(second,[0xa5;32]);assert_ne!(first,second);
+            sys::log("rv-smoke: seeded RANDOM distinct nontrivial buffers passed");
+        },
+        Err(error)=>panic!("native RANDOM: {error:?}"),
+    }
+    let mut oversized=[0xa5;dross_abi::MSG_BYTES+1];
+    assert_eq!(sys::random(&mut oversized),Err(Error::InvalidArgs));
+    assert!(oversized.iter().all(|&b|b==0xa5));
+    sys::log("rv-smoke: native RANDOM boundary and oversized output passed");
     sys::log("rv-smoke: native process and bootstrap passed");
     // A timeout exercises hardware timer interrupts and blocking wakeup.
     let notification = sys::notify_create().unwrap();

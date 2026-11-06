@@ -7,9 +7,13 @@ import struct
 import time
 
 
-def pack(output, modules):
+def pack(output, modules, *, include_entropy=True):
     entries = [(name, Path(path).read_bytes()) for name, path in modules]
-    entries += [('entropy.seed', os.urandom(32)), ('boot-epoch', str(int(time.time())).encode())]
+    if include_entropy:
+        entries.append(('entropy.seed', os.urandom(32)))
+    elif any(name == 'entropy.seed' for name, _ in entries):
+        raise ValueError('external entropy must come from the boot loader')
+    entries.append(('boot-epoch', str(int(time.time())).encode()))
     if len(entries) > 48 or len({name for name, _ in entries}) != len(entries):
         raise ValueError('too many modules or duplicate names')
     header = bytearray(4096)
@@ -33,7 +37,10 @@ def pack(output, modules):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--external-entropy', action='store_true',
+                        help='Use a fresh /chosen/rng-seed supplied by the boot loader.')
     parser.add_argument('output', type=Path)
     parser.add_argument('modules', nargs='+', metavar='NAME=PATH')
     args = parser.parse_args()
-    pack(args.output, [item.split('=', 1) for item in args.modules])
+    pack(args.output, [item.split('=', 1) for item in args.modules],
+         include_entropy=not args.external_entropy)
