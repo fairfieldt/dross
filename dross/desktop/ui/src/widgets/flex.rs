@@ -1,5 +1,6 @@
 use crate::{Container, Cx, Dir, PaintCx, Proposal, Rect, Size, Widget};
 use alloc::vec::Vec;
+use core::ops::Range;
 
 /// Where children sit across the axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +30,17 @@ struct Flex {
     /// A line along the top and bottom edges, as between a toolbar or status bar and the rest.
     rule_top: bool,
     rule_bottom: bool,
+    /// Children go onto more lines when they don't fit on one.
+    wrap: bool,
+}
+
+/// One line of a row that wraps: which children, and how much room they take.
+struct FlowLine {
+    children: Range<usize>,
+    width: u32,
+    height: u32,
+    /// How far down the line the children's shared text baseline is.
+    baseline: i32,
 }
 
 /// Children in reading order along a line. Mirrors in right-to-left locales.
@@ -69,9 +81,99 @@ impl Flex {
         self.gap.unwrap_or(cx.theme().gap)
     }
 
+    /// Breaks the children into lines for this width, with no limit on how many. A child wider than
+    /// the room has a line of its own, and is offered the room, so that text in it can wrap.
+    fn flow(&self, cx: &mut Cx, width: Option<u32>) -> (Vec<u32>, Vec<Size>, Vec<FlowLine>) {
+        let children = cx.shown_children();
+        let room = width.map(|w| w.saturating_sub(self.padding * 2));
+        let gap = self.gap(cx);
+        let mut sizes = Vec::with_capacity(children.len());
+        for child in &children {
+            sizes.push(cx.measure_child(*child, Proposal { width: room, height: None }));
+        }
+        let mut lines = Vec::new();
+        let (mut start, mut reach) = (0, 0u32);
+        for at in 0..children.len() {
+            let wide = sizes[at].width;
+            if at > start && room.is_some_and(|room| reach + gap + wide > room) {
+                lines.push(self.flow_line(cx, &children, &sizes, start..at, reach));
+                (start, reach) = (at, 0);
+            }
+            reach = if at == start { wide } else { reach + gap + wide };
+        }
+        if start < children.len() {
+            lines.push(self.flow_line(cx, &children, &sizes, start..children.len(), reach));
+        }
+        (children, sizes, lines)
+    }
+
+    fn flow_line(&self, cx: &Cx, children: &[u32], sizes: &[Size], range: Range<usize>, width: u32) -> FlowLine {
+        let tallest = sizes[range.clone()].iter().map(|s| s.height).max().unwrap_or(0);
+        let (mut above, mut below) = (0, 0);
+        if self.align == Align::Baseline {
+            for at in range.clone() {
+                if let Some(baseline) = cx.child_baseline(children[at]) {
+                    above = above.max(baseline);
+                    below = below.max(sizes[at].height as i32 - baseline);
+                }
+            }
+        }
+        FlowLine {
+            children: range,
+            width,
+            height: tallest.max((above + below).max(0) as u32),
+            baseline: above,
+        }
+    }
+
+    fn measure_flow(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
+        let (_, _, lines) = self.flow(cx, proposal.width);
+        let gap = self.gap(cx);
+        let tall: u32 = lines.iter().map(|line| line.height).sum();
+        let gaps = gap * (lines.len() as u32).saturating_sub(1);
+        let wide = lines.iter().map(|line| line.width).max().unwrap_or(0);
+        Size {
+            width: wide + self.padding * 2,
+            height: tall + gaps + self.padding * 2,
+        }
+    }
+
+    fn arrange_flow(&mut self, cx: &mut Cx, size: Size) {
+        let (children, sizes, lines) = self.flow(cx, Some(size.width));
+        let room = size.width.saturating_sub(self.padding * 2);
+        let gap = self.gap(cx);
+        let rtl = cx.direction() == Dir::Rtl;
+        let mut y = self.padding as i32;
+        for line in &lines {
+            let mut along = self.padding as i32;
+            if self.main_end {
+                along += room.saturating_sub(line.width) as i32;
+            }
+            for at in line.children.clone() {
+                let child = children[at];
+                let wide = sizes[at].width.min(room);
+                let tall = sizes[at].height;
+                let (down, tall) = match self.align {
+                    Align::Start => (0, tall),
+                    Align::Center => ((line.height.saturating_sub(tall) / 2) as i32, tall),
+                    Align::End => (line.height.saturating_sub(tall) as i32, tall),
+                    Align::Stretch => (0, line.height),
+                    Align::Baseline => match cx.child_baseline(child) {
+                        Some(own) => (line.baseline - own, tall),
+                        None => ((line.height.saturating_sub(tall) / 2) as i32, tall),
+                    },
+                };
+                let x = if rtl { size.width as i32 - along - wide as i32 } else { along };
+                cx.place_child(child, Rect::new(x, y + down, wide, tall));
+                along += wide as i32 + gap as i32;
+            }
+            y += line.height as i32 + gap as i32;
+        }
+    }
+
     /// Main-axis sizes after sharing the spare room among flexible children.
     fn sizes(&self, cx: &mut Cx, main: Option<u32>, cross: Option<u32>) -> (Vec<Size>, u32) {
-        let children: Vec<u32> = cx.children().to_vec();
+        let children = cx.shown_children();
         let padding = self.padding * 2;
         let cross = cross.map(|c| c.saturating_sub(padding));
         let gaps = self
@@ -116,6 +218,9 @@ impl Flex {
     }
 
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
+        if self.wrap {
+            return self.measure_flow(cx, proposal);
+        }
         let (main, cross) = if self.axis == Axis::Horizontal {
             (proposal.width, proposal.height)
         } else {
@@ -128,7 +233,7 @@ impl Flex {
             .max()
             .unwrap_or(0);
         let cross_size = self.aligned_cross(cx, &sizes).max(widest) + self.padding * 2;
-        let flexible = cx.children().iter().any(|c| cx.child_flex(*c) > 0);
+        let flexible = cx.shown_children().iter().any(|c| cx.child_flex(*c) > 0);
         let main_size = match main {
             Some(main) if flexible => main,
             _ => total,
@@ -152,7 +257,7 @@ impl Flex {
             return 0;
         }
         let (mut above, mut below) = (0, 0);
-        for (child, size) in cx.children().iter().zip(sizes) {
+        for (child, size) in cx.shown_children().iter().zip(sizes) {
             if let Some(baseline) = cx.child_baseline(*child) {
                 above = above.max(baseline);
                 below = below.max(cross_of(*size, self.axis) as i32 - baseline);
@@ -162,7 +267,11 @@ impl Flex {
     }
 
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
-        let children: Vec<u32> = cx.children().to_vec();
+        if self.wrap {
+            self.arrange_flow(cx, size);
+            return;
+        }
+        let children = cx.shown_children();
         let main = main_of(size, self.axis);
         let cross = cross_of(size, self.axis);
         let (sizes, total) = self.sizes(cx, Some(main), Some(cross));
@@ -252,6 +361,7 @@ macro_rules! flex_widget {
                     background: None,
                     rule_top: false,
                     rule_bottom: false,
+                    wrap: false,
                 })
             }
             /// A line along the top edge, as above a status bar.
@@ -305,6 +415,15 @@ macro_rules! flex_widget {
         }
         impl Container for $name {}
     };
+}
+impl Row {
+    /// Children that don't fit go onto more lines, with the gap between lines too, and the row is as
+    /// tall as that makes it at the width it's given. Flex weights count for nothing here: a child
+    /// that takes all it's offered, as a field does, has a line to itself.
+    pub fn wrap(mut self) -> Self {
+        self.0.wrap = true;
+        self
+    }
 }
 flex_widget!(Row, Axis::Horizontal, Align::Baseline);
 flex_widget!(Column, Axis::Vertical, Align::Stretch);

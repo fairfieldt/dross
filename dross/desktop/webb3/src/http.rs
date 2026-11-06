@@ -57,9 +57,9 @@ impl From<oscar_http::Error> for Error {
     }
 }
 impl Error {
-    /// The server refused the key, so retrying won't help.
+    /// The server refused the key, so retrying won't help. A 403 isn't this: it's about what was asked for.
     pub fn unauthorized(&self) -> bool {
-        matches!(self, Error::Status(401 | 403, _))
+        matches!(self, Error::Status(401, _))
     }
     /// Not an error: it can't go on yet.
     pub fn waiting(&self) -> bool {
@@ -236,6 +236,11 @@ pub struct Client<C> {
 impl<C: Connector + Clone> Client<C> {
     /// Starts a request. Nothing here waits for the network.
     pub fn begin(&self, method: &str, path: &str, body: Option<&serde_json::Value>, expect: Expect, patience: &Patience) -> Result<Exchange<C::Stream>, Error> {
+        self.begin_with(method, path, body, &[], expect, patience)
+    }
+
+    /// The same, with these headers as well.
+    pub fn begin_with(&self, method: &str, path: &str, body: Option<&serde_json::Value>, extra: &[(&str, &str)], expect: Expect, patience: &Patience) -> Result<Exchange<C::Stream>, Error> {
         let text = body.map(serde_json::Value::to_string);
         let cookie = format!("webb3_session={}", self.key);
         let accept = match expect {
@@ -243,10 +248,13 @@ impl<C: Connector + Clone> Client<C> {
             Expect::File(_) => "*/*",
             Expect::Events => "text/event-stream",
         };
-        let sent = [("Cookie", cookie.as_str()), ("Accept", accept), ("Content-Type", "application/json")];
+        let mut headers = vec![("Cookie", cookie.as_str()), ("Accept", accept)];
         // A GET has no body to describe.
-        let headers = if method == "GET" { &sent[..2] } else { &sent[..] };
-        let request = Request { method, path, headers, body: (method != "GET").then(|| text.as_deref().unwrap_or("").as_bytes()) };
+        if method != "GET" {
+            headers.push(("Content-Type", "application/json"));
+        }
+        headers.extend_from_slice(extra);
+        let request = Request { method, path, headers: &headers, body: (method != "GET").then(|| text.as_deref().unwrap_or("").as_bytes()) };
         let response = oscar_http::begin(&mut self.connector.clone(), &self.address, &request, patience.connect)?;
         Ok(Exchange {
             response,

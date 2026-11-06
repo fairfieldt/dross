@@ -561,8 +561,9 @@ fn a_shortcut_in_a_file_window_stays_there() {
 fn file_row(world: &mut World, row: i32) -> (i32, i32) {
     let tool = world.tool();
     tool.frame().unwrap();
-    let list = tool.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
-    (list.x + 8, list.y + 12 + 24 * row)
+    let list = tool.describe().into_iter().find(|i| i.role == Role::List).unwrap();
+    let rect = list.items[row as usize].rect;
+    (rect.x + 8, rect.y + rect.h as i32 / 2)
 }
 
 fn click_file(world: &mut World, row: i32, times: u32) {
@@ -578,7 +579,8 @@ fn click_file(world: &mut World, row: i32, times: u32) {
 }
 
 fn files_shown(world: &mut World) -> String {
-    world.tool().describe().into_iter().find(|i| i.role == Role::Menu).unwrap().name
+    let list = world.tool().describe().into_iter().find(|i| i.role == Role::List).unwrap();
+    list.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>().join("\n")
 }
 
 fn with_files() -> World {

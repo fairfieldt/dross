@@ -157,8 +157,8 @@ impl Check {
         let during = task_stale(&news, "during");
         self.report("a stream while a big request goes", during, "no hello");
         let sent = within(&news, LONG_MS, |n| match n {
-            News::Sent => Some(true),
-            News::SendFailed(_) => Some(false),
+            News::Sent { .. } => Some(true),
+            News::SendFailed { .. } => Some(false),
             _ => None,
         });
         self.report("the big request", sent == Some(true), "not sent");

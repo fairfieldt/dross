@@ -24,9 +24,21 @@ impl From<&str> for Text {
     }
 }
 
+impl Text {
+    /// What it says in this window.
+    pub(super) fn words(&self, cx: &Cx) -> String {
+        match self {
+            Self::Message(message) => cx.format(message),
+            Self::Plain(text) => String::from(clean::display(text)),
+        }
+    }
+}
+
 /// Text that wraps, or truncates on one line.
 pub struct Label {
     source: Text,
+    tip: Option<Text>,
+    tip_words: String,
     size: Option<u32>,
     color: Option<u32>,
     truncate: Option<Truncate>,
@@ -49,6 +61,8 @@ impl Label {
     fn with(source: Text) -> Self {
         Self {
             source,
+            tip: None,
+            tip_words: String::new(),
             size: None,
             color: None,
             truncate: None,
@@ -85,6 +99,16 @@ impl Label {
     pub fn end(mut self) -> Self {
         self.align = TextAlign::End;
         self
+    }
+    /// Says more when the pointer rests on it, as a full date on an age does.
+    pub fn tooltip(mut self, tip: impl Into<Text>) -> Self {
+        self.tip = Some(tip.into());
+        self
+    }
+    /// Changes what it says then. Call through `Ui::update`.
+    pub fn set_tooltip(&mut self, tip: impl Into<Text>) {
+        self.tip = Some(tip.into());
+        self.tip_words.clear();
     }
     /// Replaces the text. Call through `Ui::update`.
     pub fn set_message(&mut self, message: Msg) {
@@ -147,6 +171,9 @@ impl Label {
 impl Widget for Label {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.lay_out(cx, proposal.width);
+        if let (Some(tip), true) = (&self.tip, self.tip_words.is_empty()) {
+            self.tip_words = tip.words(cx);
+        }
         let layout = self.layout.as_ref().unwrap();
         Size {
             width: cx.to_logical(layout.width()),
@@ -165,6 +192,9 @@ impl Widget for Label {
     }
     fn baseline(&self) -> Option<i32> {
         self.layout.as_ref().map(|l| l.baseline())
+    }
+    fn tooltip(&self) -> Option<&str> {
+        (!self.tip_words.is_empty()).then_some(&self.tip_words)
     }
     fn semantics(&self) -> Semantics {
         Semantics {

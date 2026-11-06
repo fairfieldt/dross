@@ -1,17 +1,30 @@
 //! oscar-webb3: a native program on dross. Bootstrap: `window`, `network` and `resolver` (the network service),
-//! `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
+//! `files` (a directory to keep drafts and preferences under, in `.webb3/SERVER`; without it they last as long as the
+//! program), `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
 //! `file/NAME`, values `webb3` (the server, HOST:PORT), `webb3-at` (with TLS, where to connect if not HOST; the server must
-//! still prove it is HOST), `epoch` (the time at boot, for checking certificates), `open` (a task's number, to open once
-//! the list comes), `width`, `height`, `locale`.
+//! still prove it is HOST), `epoch` (the time at boot, for checking certificates and saying how old things are), `open` (a
+//! task's number, to open once the list comes), `width`, `height`, `locale`.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::{
+    boxed::Box,
+    format,
     string::{String, ToString},
     vec::Vec,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
-use dross_rt::{Handle, bootstrap::Bootstrap, println, sync::channel, sys};
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    owned::OwnedHandle,
+    println,
+    protocol::filesystem::{Directory, FileError, open_flags},
+    sync::{Receiver, Sender, channel},
+    sys,
+    thread::{Options, spawn_with},
+};
 use oscar_http::native::NativeNetwork;
 use oscar_tls::{MaybeTls, TlsConnector};
 use oscar_intl::Intl;
@@ -19,7 +32,7 @@ use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
-use oscar_webb3::{App, HEIGHT, Net, News, WIDTH, http::Client, m};
+use oscar_webb3::{App, Disk, HEIGHT, Net, News, Store, WIDTH, http::Client, m};
 
 fn random() -> [u8; 16] {
     let mut bytes = [0; 16];
@@ -45,13 +58,131 @@ fn now() -> Option<u64> {
     let boot = BOOT_EPOCH.load(Ordering::Relaxed);
     (boot != 0).then(|| boot + sys::clock() / 1_000_000_000)
 }
+/// The same in milliseconds, for the window, once `now` works.
+fn now_ms() -> i64 {
+    (BOOT_EPOCH.load(Ordering::Relaxed) * 1000 + sys::clock() / 1_000_000) as i64
+}
+
+fn soon() -> Deadline {
+    Deadline::from_now(Duration::from_secs(10))
+}
+
+/// Replaces the file only once the new text is on the disk, so that a crash leaves one or the other.
+fn save(directory: &mut Directory, name: &str, bytes: &[u8]) -> Result<(), FileError> {
+    let saving = format!(".{name}.saving");
+    let saved = (|| {
+        let flags = open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE;
+        let mut file = directory.open(&saving, flags, soon())?;
+        file.write_all(0, bytes, soon())?;
+        file.sync(soon())?;
+        drop(file);
+        directory.rename(&saving, name, soon())?;
+        directory.sync(soon())
+    })();
+    saved.inspect_err(|_| {
+        let _ = directory.remove(&saving, soon());
+    })
+}
+
+/// What's for the thread that writes.
+enum Write {
+    File(String, Vec<u8>),
+    Finish,
+}
+
+/// Saves on a thread of its own, as waiting for a disk would hold up the window. It starts at the first write.
+struct DirectoryDisk {
+    directory: Option<Directory>,
+    writes: Option<(Sender<Write>, Receiver<()>)>,
+}
+impl DirectoryDisk {
+    fn start(&mut self) {
+        let Some(mut directory) = self.directory.take() else { return };
+        let (writes, wanted) = channel();
+        let (finished, done) = channel();
+        let writer = spawn_with(Options { stack_bytes: 256 << 10, ..Options::default() }, move || {
+            while let Ok(first) = wanted.recv() {
+                // If it has fallen behind, only the newest of each file matters.
+                let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut finishing = false;
+                for write in core::iter::once(first).chain(wanted.try_iter()) {
+                    match write {
+                        Write::File(name, bytes) => {
+                            files.retain(|(other, _)| *other != name);
+                            files.push((name, bytes));
+                        }
+                        Write::Finish => finishing = true,
+                    }
+                }
+                for (name, bytes) in files {
+                    if let Err(why) = save(&mut directory, &name, &bytes) {
+                        println!("webb3: can't save {name}: {why:?}");
+                    }
+                }
+                if finishing {
+                    let _ = finished.send(());
+                    return;
+                }
+            }
+        });
+        match writer {
+            Ok(writer) => {
+                writer.detach();
+                self.writes = Some((writes, done));
+            }
+            Err(why) => println!("webb3: can't start saving: {why:?}"),
+        }
+    }
+}
+impl Disk for DirectoryDisk {
+    fn read(&mut self, name: &str, limit: usize) -> Option<Vec<u8>> {
+        let mut file = self.directory.as_mut()?.open(name, open_flags::READ, soon()).ok()?;
+        file.read_to_end(limit, soon()).ok()
+    }
+    fn write(&mut self, name: &str, bytes: Vec<u8>) {
+        if self.writes.is_none() {
+            self.start();
+        }
+        if let Some((writes, _)) = &self.writes {
+            let _ = writes.send(Write::File(String::from(name), bytes));
+        }
+    }
+    fn finish(&mut self) {
+        if let Some((writes, done)) = &self.writes
+            && writes.send(Write::Finish).is_ok()
+        {
+            let _ = done.recv_until(soon());
+        }
+    }
+}
+
+/// Somewhere to keep things, in a folder for this server within the directory it was given.
+fn store(b: &Bootstrap, server: &str) -> Option<Store> {
+    // SAFETY: the launcher gave this one handle to this program.
+    let mut files = Directory::new(unsafe { OwnedHandle::from_raw(b.handle("files")?) }).ok()?;
+    let name: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect();
+    let opened = (|| {
+        let made = |directory: &mut Directory, name: &str| match directory.create_directory(name, soon()) {
+            Ok(()) | Err(FileError::Exists) => directory.open_directory(name, true, soon()),
+            Err(why) => Err(why),
+        };
+        let mut ours = made(&mut files, ".webb3")?;
+        made(&mut ours, &name)
+    })();
+    match opened {
+        Ok(directory) => Some(Store::open(Box::new(DirectoryDisk { directory: Some(directory), writes: None }))),
+        Err(why) => {
+            println!("webb3: nowhere to keep drafts: {why:?}");
+            None
+        }
+    }
+}
 
 /// TLS if the program was given certificates to trust. Certificates that can't be read mean no connections.
 fn connector(b: &Bootstrap) -> Result<MaybeTls<NativeNetwork>, String> {
     let inner = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
     let Some(ca) = b.handle("ca") else { return Ok(MaybeTls::Plain(inner)) };
     let roots = read_text(ca).ok_or(String::from("no certificates"))?;
-    BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
     let peer = b.value("webb3-at").map(String::from);
     Ok(MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now)?, peer }))
 }
@@ -89,9 +220,16 @@ fn main(bootstrap: Handle) -> i32 {
         }
     };
     let mut app = App::build(&mut ui, random);
+    BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
+    if now().is_some() {
+        app.set_clock(now_ms);
+    }
     let _ = ui.set_resizable(oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT);
     let key = b.handle("key").and_then(read_text).unwrap_or_default();
     let address = b.value("webb3").map(String::from).unwrap_or_default();
+    if let Some(store) = store(&b, &address) {
+        app.attach_store(&mut ui, store);
+    }
     let mut net = None;
     let connector = connector(&b);
     let mut open = b.value_u64("open");
@@ -117,9 +255,10 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
         if app.closed {
+            app.finish();
             return 0;
         }
-        let event = match ui.wait(u64::MAX) {
+        let event = match ui.wait(app.wake_at()) {
             Ok(event) => event,
             Err(e) => {
                 println!("lost the window server: {e:?}");
@@ -138,7 +277,7 @@ fn main(bootstrap: Handle) -> i32 {
                             }
                             News::Page { page, .. } => println!("webb3: a page of {} items", page.items.len()),
                             News::Image { picture, .. } => println!("webb3: a picture, shown: {}", picture.is_some()),
-                            News::Offline(why) | News::Failed(why) => println!("webb3: {why}"),
+                            News::Offline(why) | News::Failed(why) | News::Refused(why) => println!("webb3: {why}"),
                             News::SignedOut => println!("webb3: the server refused the key"),
                             _ => {}
                         }

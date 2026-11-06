@@ -1971,7 +1971,7 @@ fn keys_text_and_composition_roundtrip() {
         preedit("か", None, &[(3, false)]),
         Message::TextState(TextState {
             enabled: true,
-            content_type: ContentType::Secret,
+            content_type: ContentType::Password,
             caret_rect: Rect::new(-4, 300, 1, 18),
         }),
     ];
@@ -2247,7 +2247,7 @@ fn the_test_composer_works_only_for_a_window_that_takes_composition() {
 
 #[test]
 fn a_password_or_a_number_isnt_composed() {
-    for content_type in [ContentType::Secret, ContentType::Number] {
+    for content_type in [ContentType::Password, ContentType::Number] {
         let mut s = Server::new(800, 600).unwrap();
         s.set_layouts("test-composer");
         let id = create(&mut s, 1, 200, 100);

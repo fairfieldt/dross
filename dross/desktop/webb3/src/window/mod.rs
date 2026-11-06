@@ -1,0 +1,594 @@
+//! The window's state: which section is showing and what each keeps. Each section is a plain struct in its own file
+//! with its page and what it remembers. It asks for things through `Shared::ask`, and the program carries them out and
+//! brings the answers back through `news`; nothing here touches the network.
+//!
+//! To add a section, fill in its file (`webb.rs`, `files.rs`, `settings.rs`): `build` makes its page, `show` runs when a
+//! route of it opens, `handle` takes its controls' events, `news` hears the server, and `rows` is the list beside the page.
+mod files;
+mod inbox;
+mod list;
+mod new_task;
+mod questions;
+mod settings;
+mod task_view;
+mod tasks;
+mod webb;
+
+use alloc::{collections::BTreeMap, string::{String, ToString}, vec::Vec};
+use crate::api::{InboxItem, Machine, Permission, Session};
+use crate::http::uuid4;
+use crate::m;
+use crate::net::{News, Request};
+use crate::route::{History, Route, Section};
+use crate::endpoints::Answer;
+use crate::rules::{TaskFilter, badge_count, merge_fetched};
+use crate::store::Store;
+use files::Files;
+use inbox::Inbox;
+use list::Row as ListEntry;
+use new_task::NewTask;
+use oscar_text::Truncate;
+use oscar_ui::{
+    Backend, Event, Id, Key, Mods, Ui,
+    widgets::{Align, Button, Column, Document, Frame, Label, List, Row, Scroll, Stack},
+};
+use settings::Settings;
+use task_view::TaskPage;
+use tasks::Tasks;
+use webb::Webb;
+
+pub use task_view::MAX_PICTURES;
+
+pub const WIDTH: u32 = 800;
+pub const HEIGHT: u32 = 640;
+/// The smallest size the user can make the window.
+pub const MIN_WIDTH: u32 = 560;
+pub const MIN_HEIGHT: u32 = 360;
+const LEFT_MIN: u32 = 200;
+const QUIET: u32 = 0x5f5f5f;
+const MAX_INPUT: usize = 64 << 10;
+/// How much of one block of text is laid out.
+const MAX_BLOCK: usize = 16 << 10;
+
+// The pages, in the order they're added to the stack.
+const PAGE_BLANK: usize = 0;
+const PAGE_TASK: usize = 1;
+const PAGE_INBOX: usize = 2;
+const PAGE_NEW: usize = 3;
+const PAGE_WEBB: usize = 4;
+const PAGE_FILES: usize = 5;
+const PAGE_SETTINGS: usize = 6;
+
+/// The preference that says which section the window was last in, by the route of its top.
+const SECTION_PREF: &str = "section";
+
+fn truncated(text: &str) -> String {
+    if text.len() <= MAX_BLOCK {
+        return text.to_string();
+    }
+    let mut end = MAX_BLOCK;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// What every section uses: what the server has said, and how to ask it for more.
+struct Shared {
+    /// What's been heard of tasks, from lists and the live stream. What this holds isn't what shows: `rules` decides that.
+    sessions: Vec<Session>,
+    /// What the live stream said while a refresh was on its way, which is newer than what comes.
+    changed: Vec<Session>,
+    /// What the Tasks list is narrowed to.
+    filter: TaskFilter,
+    inbox: Vec<InboxItem>,
+    permissions: Vec<Permission>,
+    machines: Vec<Machine>,
+    requests: Vec<Request>,
+    random: fn() -> [u8; 16],
+    /// Milliseconds since 1970, if this machine knows. Nothing that matters needs it: without it, nothing counts as old.
+    clock: Option<fn() -> i64>,
+    /// Drafts, preferences and what's been seen.
+    store: Store,
+    /// Whether the window has the focus. Nothing counts as seen without it.
+    focused: bool,
+    status: Id<Label>,
+    refreshing: bool,
+    refresh_again: bool,
+    /// Where a section has asked to go, once it has finished what it's doing.
+    going: Option<Route>,
+    /// A detail that's finished with, and the place left in its section.
+    closing: Option<Route>,
+}
+
+impl Shared {
+    fn ask(&mut self, request: Request) {
+        self.requests.push(request);
+    }
+    fn new_id(&self) -> String {
+        uuid4((self.random)())
+    }
+    fn refresh(&mut self) {
+        if self.refreshing {
+            self.refresh_again = true;
+        } else {
+            self.refreshing = true;
+            self.changed.clear();
+            self.requests.push(Request::Refresh(self.filter.clone()));
+        }
+    }
+    fn now(&self) -> Option<i64> {
+        self.clock.map(|clock| clock())
+    }
+    fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+    /// A newer row for a task.
+    fn keep_session(&mut self, session: &Session) {
+        match self.sessions.iter_mut().find(|s| s.id == session.id) {
+            Some(row) => *row = session.clone(),
+            None => self.sessions.push(session.clone()),
+        }
+        if self.refreshing {
+            self.changed.retain(|s| s.id != session.id);
+            self.changed.push(session.clone());
+        }
+    }
+    fn go_to(&mut self, route: Route) {
+        self.going = Some(route);
+    }
+    /// What was open in this route's section has gone. The section is left at the route.
+    fn close_detail(&mut self, route: Route) {
+        self.closing = Some(route);
+    }
+    fn say<B: Backend>(&self, ui: &mut Ui<B>, message: oscar_ui::Msg) {
+        ui.update(self.status, |status, _| status.set_message(message));
+    }
+    fn say_plain<B: Backend>(&self, ui: &mut Ui<B>, text: &str) {
+        ui.update(self.status, |status, _| status.set_plain(text));
+    }
+    /// Follows a link. There's no browser here, so one leading elsewhere is copied.
+    fn follow<B: Backend>(&mut self, ui: &mut Ui<B>, from: Id<Document>, url: &str) {
+        if url.starts_with("#/") {
+            let route = Route::parse(url);
+            if section_ready(route.section()) {
+                return self.go_to(route);
+            }
+        }
+        ui.update(from, |_, cx| cx.set_clipboard(url));
+        self.say(ui, m::link_copied());
+    }
+}
+
+/// Whether the section has been built, so that links can lead to it.
+fn section_ready(section: Section) -> bool {
+    match section {
+        Section::Inbox | Section::Tasks => true,
+        Section::Webb | Section::Notes | Section::Scouts => Webb::READY,
+        Section::Files => Files::READY,
+        Section::Settings => Settings::READY,
+        Section::Board => false,
+    }
+}
+
+pub struct App {
+    tasks_button: Id<Button>,
+    inbox_button: Id<Button>,
+    new_button: Id<Button>,
+    list: Id<List>,
+    list_scroll: Id<Scroll>,
+    pages: Id<Stack>,
+    /// The rows of the list now, to find what one opens.
+    rows: Vec<ListEntry>,
+
+    route: Route,
+    history: History,
+    /// The route last open in each section.
+    places: BTreeMap<Section, Route>,
+    /// How far down each section's list was.
+    list_offsets: BTreeMap<Section, u32>,
+
+    shared: Shared,
+    tasks: Tasks,
+    task: TaskPage,
+    inbox: Inbox,
+    new_task: NewTask,
+    webb: Webb,
+    files: Files,
+    settings: Settings,
+    pub closed: bool,
+}
+
+impl App {
+    pub fn build<B: Backend>(ui: &mut Ui<B>, random: fn() -> [u8; 16]) -> Self {
+        let root = ui.root();
+        let body = ui.add(root, Column::new().padding(8).gap(6));
+        ui.set_flex(body, 1);
+        let main = ui.add(body, Row::new().gap(8).align(Align::Stretch));
+        ui.set_flex(main, 1);
+
+        let left = ui.add(main, Column::new().gap(6));
+        ui.set_flex(left, 1);
+        // Enough for its buttons, however narrow the window.
+        ui.set_min_size(left, LEFT_MIN, 0);
+        let nav = ui.add(left, Row::new().gap(4));
+        let tasks_button = ui.add(nav, Button::new(m::tasks()));
+        let inbox_button = ui.add(nav, Button::new(m::inbox_count(0)));
+        let new_button = ui.add(nav, Button::new(m::new_task()));
+        let frame = ui.add(left, Frame::sunken());
+        ui.set_flex(frame, 1);
+        let list_scroll = ui.add(frame, Scroll::new());
+        let list = ui.add(list_scroll, List::new());
+
+        let pages = ui.add(main, Stack::new());
+        ui.set_flex(pages, 2);
+        // Nothing open.
+        ui.add(pages, Column::new());
+        let task = TaskPage::build(ui, pages);
+        let inbox = Inbox::build(ui, pages);
+        let new_task = NewTask::build(ui, pages);
+        let webb = Webb::build(ui, pages);
+        let files = Files::build(ui, pages);
+        let settings = Settings::build(ui, pages);
+
+        let status = ui.add(body, Label::plain("").truncate(Truncate::End).color(QUIET));
+
+        Self {
+            tasks_button,
+            inbox_button,
+            new_button,
+            list,
+            list_scroll,
+            pages,
+            rows: Vec::new(),
+            route: Route::Tasks,
+            history: History::default(),
+            places: BTreeMap::new(),
+            list_offsets: BTreeMap::new(),
+            shared: Shared {
+                sessions: Vec::new(),
+                changed: Vec::new(),
+                filter: TaskFilter::default(),
+                inbox: Vec::new(),
+                permissions: Vec::new(),
+                machines: Vec::new(),
+                requests: Vec::new(),
+                random,
+                clock: None,
+                store: Store::in_memory(),
+                focused: true,
+                status,
+                refreshing: false,
+                refresh_again: false,
+                going: None,
+                closing: None,
+            },
+            tasks: Tasks::default(),
+            task,
+            inbox,
+            new_task,
+            webb,
+            files,
+            settings,
+            closed: false,
+        }
+    }
+
+    /// The open task's text.
+    pub fn transcript(&self) -> Id<Document> {
+        self.task.transcript
+    }
+
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        core::mem::take(&mut self.shared.requests)
+    }
+
+    /// Replaces the status line. Empty hides what was there.
+    pub fn say<B: Backend>(&mut self, ui: &mut Ui<B>, message: oscar_ui::Msg) {
+        self.shared.say(ui, message);
+    }
+
+    /// The place on show.
+    pub fn route(&self) -> &Route {
+        &self.route
+    }
+
+    /// Tells it the time, as milliseconds since 1970, on a machine that knows. If this is the first it has heard, tracking
+    /// what's unread starts now.
+    pub fn set_clock(&mut self, clock: fn() -> i64) {
+        self.shared.clock = Some(clock);
+        self.shared.store.begin_seen(clock());
+    }
+
+    /// Gives it somewhere to keep drafts and the like, and goes back to the section it was in. Without this it keeps them
+    /// for as long as it runs.
+    pub fn attach_store<B: Backend>(&mut self, ui: &mut Ui<B>, mut store: Store) {
+        if let Some(now) = self.shared.now() {
+            store.begin_seen(now);
+        }
+        let section = store.pref(SECTION_PREF).and_then(|hash| hash.as_str()).map(|hash| Route::parse(hash).section());
+        self.shared.store = store;
+        // Its place isn't kept: what was open may be gone, and restoring has no effects.
+        if let Some(section) = section.filter(|section| section_ready(*section)) {
+            self.go(ui, section.top());
+        }
+        self.settle(ui);
+    }
+
+    /// The program is ending: saves what's unsaved.
+    pub fn finish(&mut self) {
+        self.shared.store.finish();
+    }
+
+    pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
+        match event {
+            Event::CloseRequested => self.closed = true,
+            Event::Timeout => self.tick(ui),
+            Event::WindowFocus(focused) => {
+                self.shared.focused = focused;
+                self.task.focus_changed(ui, &self.shared);
+            }
+            Event::Activated(id) if id == self.tasks_button => self.open_section(ui, Section::Tasks),
+            Event::Activated(id) if id == self.inbox_button => self.open_section(ui, Section::Inbox),
+            Event::Activated(id) if id == self.new_button => self.go(ui, Route::NewTask),
+            Event::RowChosen(id, row) if id == self.list => {
+                if let Some(route) = self.rows.get(row).and_then(|row| row.route.clone()) {
+                    self.go(ui, route);
+                }
+            }
+            Event::UnhandledKey { key: Key::Left, mods } if mods.0 & Mods::ALT != 0 => self.back(ui),
+            Event::UnhandledKey { key: Key::Right, mods } if mods.0 & Mods::ALT != 0 => self.forward(ui),
+            Event::UnhandledKey { key: Key::Back, .. } => self.back(ui),
+            Event::UnhandledKey { key: Key::Forward, .. } => self.forward(ui),
+            event => self.route_event(ui, event),
+        }
+        self.settle(ui);
+    }
+
+    /// Gives an event to the section it's for.
+    fn route_event<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
+        let shared = &mut self.shared;
+        let _ = self.task.handle(ui, shared, event)
+            || self.inbox.handle(ui, shared, event)
+            || self.new_task.handle(ui, shared, event)
+            || self.tasks.handle(ui, shared, event)
+            || self.webb.handle(ui, shared, event)
+            || self.files.handle(ui, shared, event)
+            || self.settings.handle(ui, shared, event);
+    }
+
+    /// Goes where a section asked to, now that it has finished.
+    fn settle<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if let Some(route) = self.shared.closing.take() {
+            let section = route.section();
+            if self.route.section() == section {
+                self.show_route(ui, route);
+                ui.focus(self.list);
+            } else {
+                self.places.insert(section, route);
+                self.drop_unused_task(ui);
+            }
+        }
+        if let Some(route) = self.shared.going.take() {
+            self.go(ui, route);
+        }
+        self.shared.store.schedule(ui.backend().now());
+    }
+
+    pub fn news<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
+        let relist = matches!(news, News::Lists { .. } | News::Session(_) | News::Answer(Answer::Session(_) | Answer::Children { .. }));
+        self.absorb(ui, &news);
+        match news {
+            news @ (News::Image { .. }
+            | News::Item(..)
+            | News::TaskStale(_)
+            | News::TaskReset(_)
+            | News::Page { .. }
+            | News::CaughtUp { .. }
+            | News::Sent { .. }
+            | News::SendFailed { .. }) => self.task.take_news(ui, &mut self.shared, news),
+            news => {
+                let shared = &mut self.shared;
+                self.task.news(ui, shared, &news);
+                self.inbox.news(ui, shared, &news);
+                self.new_task.news(ui, shared, &news);
+                self.tasks.news(ui, shared, &news);
+                self.webb.news(ui, shared, &news);
+                self.files.news(ui, shared, &news);
+                self.settings.news(ui, shared, &news);
+            }
+        }
+        if relist {
+            self.show_list(ui);
+        }
+        self.settle(ui);
+    }
+
+    /// Keeps what the server has said, before the sections hear of it.
+    fn absorb<B: Backend>(&mut self, ui: &mut Ui<B>, news: &News) {
+        let shared = &mut self.shared;
+        match news {
+            News::Stale | News::Changed => shared.refresh(),
+            News::Lists { sessions, inbox, permissions, machines } => {
+                shared.refreshing = false;
+                shared.sessions = merge_fetched(sessions.clone(), core::mem::take(&mut shared.changed));
+                if core::mem::take(&mut shared.refresh_again) {
+                    shared.refresh();
+                }
+                shared.inbox = inbox.clone();
+                shared.permissions = permissions.clone();
+                shared.machines = machines.clone();
+                shared.say_plain(ui, "");
+                // A permission that's been answered is finished with, as an item is.
+                let place = self.places.get(&Section::Inbox);
+                if let Some(Route::Permission(id)) = place
+                    && !shared.permissions.iter().any(|p| p.id == *id)
+                {
+                    shared.close_detail(Route::Inbox(None));
+                }
+            }
+            News::Session(session) | News::Answer(Answer::Session(session)) => shared.keep_session(session),
+            News::Failed(why) => {
+                shared.refreshing = false;
+                shared.say_plain(ui, why);
+            }
+            News::Offline(why) => {
+                shared.refreshing = false;
+                shared.say(ui, m::offline(why.as_str()));
+            }
+            News::Refused(_) => {
+                shared.refreshing = false;
+                shared.say(ui, m::refused());
+            }
+            News::SignedOut => shared.say(ui, m::signed_out()),
+            _ => {}
+        }
+    }
+
+    /// When the window next has something to do by itself, on the backend's clock: for `Ui::wait`.
+    pub fn wake_at(&self) -> u64 {
+        [self.tasks.wake_at(), self.task.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.shared.store.wake_at()]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    fn tick<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let now = ui.backend().now();
+        let shared = &mut self.shared;
+        self.tasks.tick(ui, shared, now);
+        self.task.tick(ui, shared, now);
+        self.webb.tick(ui, shared, now);
+        self.files.tick(ui, shared, now);
+        self.settings.tick(ui, shared, now);
+        shared.store.tick(now);
+    }
+
+    /// Opens a section at its place. A section already showing stays as it is.
+    fn open_section<B: Backend>(&mut self, ui: &mut Ui<B>, section: Section) {
+        if self.route.section() == section {
+            return;
+        }
+        let route = self.places.get(&section).cloned().unwrap_or_else(|| section.top());
+        self.go(ui, route);
+    }
+
+    /// Goes to a place, which then belongs to Back and Forward.
+    pub fn go<B: Backend>(&mut self, ui: &mut Ui<B>, route: Route) {
+        self.history.visit(route.clone());
+        self.show_route(ui, route);
+    }
+
+    fn back<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if let Some(route) = self.history.back() {
+            self.show_route(ui, route);
+        }
+    }
+
+    fn forward<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if let Some(route) = self.history.forward() {
+            self.show_route(ui, route);
+        }
+    }
+
+    pub fn open_task<B: Backend>(&mut self, ui: &mut Ui<B>, id: &str) {
+        self.go(ui, Route::task(id));
+    }
+
+    pub fn open_inbox_item<B: Backend>(&mut self, ui: &mut Ui<B>, id: &str) {
+        self.go(ui, Route::Inbox(Some(id.to_string())));
+    }
+
+    /// Makes a place the one on show, with its page and list.
+    fn show_route<B: Backend>(&mut self, ui: &mut Ui<B>, route: Route) {
+        let (leaving, section) = (self.route.section(), route.section());
+        if leaving != section {
+            let offset = ui.get(self.list_scroll).map_or(0, Scroll::offset);
+            self.list_offsets.insert(leaving, offset);
+            self.shared.store.set_pref(SECTION_PREF, section.top().to_hash().into());
+        }
+        self.route = route.clone();
+        self.places.insert(section, route.clone());
+        if !matches!(route, Route::NewTask) {
+            self.new_task.hide();
+        }
+        // First, as a control can only take focus once its page is showing.
+        let page = self.page_of(&route);
+        ui.update(self.pages, |pages, _| pages.show(page));
+        let shared = &mut self.shared;
+        self.task.set_showing(ui, shared, page == PAGE_TASK);
+        match &route {
+            Route::Task { id, .. } => self.task.open(ui, shared, id),
+            // It opens its task, where it's answered.
+            Route::Permission(id) => {
+                if let Some(session) = shared.permissions.iter().find(|p| p.id == *id).map(|p| p.session.clone()) {
+                    self.task.open(ui, shared, &session);
+                }
+            }
+            Route::Inbox(Some(id)) => self.inbox.show_item(ui, shared, id, self.list.into()),
+            Route::NewTask => self.new_task.show(ui, shared),
+            Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => self.webb.show(ui, shared, &route),
+            Route::Files(_) => self.files.show(ui, shared, &route),
+            Route::Settings(_) | Route::Machines | Route::AddMachine(_) | Route::Phone | Route::Connect | Route::WebbDisplay => {
+                self.settings.show(ui, shared, &route);
+            }
+            Route::Inbox(None) | Route::Todos { .. } | Route::Tasks | Route::Search(_) | Route::Board(_) => {}
+        }
+        self.drop_unused_task(ui);
+        self.show_list(ui);
+        if leaving != section {
+            let offset = self.list_offsets.get(&section).copied().unwrap_or(0);
+            ui.update(self.list_scroll, |scroll, cx| scroll.scroll_to(cx, offset));
+        }
+        self.shared.store.schedule(ui.backend().now());
+    }
+
+    /// The page that shows a place. One that has gone shows nothing.
+    fn page_of(&self, route: &Route) -> usize {
+        let shared = &self.shared;
+        match route {
+            Route::Task { .. } => PAGE_TASK,
+            Route::Permission(id) if shared.permissions.iter().any(|p| p.id == *id) => PAGE_TASK,
+            Route::Inbox(Some(id)) if shared.inbox.iter().any(|i| i.id == *id) => PAGE_INBOX,
+            Route::NewTask => PAGE_NEW,
+            Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => PAGE_WEBB,
+            Route::Files(_) => PAGE_FILES,
+            Route::Settings(_) | Route::Machines | Route::AddMachine(_) | Route::Phone | Route::Connect | Route::WebbDisplay => PAGE_SETTINGS,
+            _ => PAGE_BLANK,
+        }
+    }
+
+    /// Closes the open task once no section's place is its page. A hidden one stays open, so it comes back as it was.
+    fn drop_unused_task<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let Some(open) = self.task.open_id() else { return };
+        let used = self.places.values().any(|place| match place {
+            Route::Task { id, .. } => id == open,
+            Route::Permission(id) => self.shared.permissions.iter().any(|p| p.id == *id && p.session == open),
+            _ => false,
+        });
+        if !used {
+            self.task.leave(ui, &mut self.shared);
+        }
+    }
+
+    /// Redraws the list beside the page, and the Inbox count.
+    fn show_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        let count = badge_count(&self.shared.inbox, &self.shared.permissions);
+        ui.update(self.inbox_button, |button, _| button.set_message(m::inbox_count(count as i64)));
+        let shared = &mut self.shared;
+        let selected = match &self.route {
+            Route::Task { id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        self.rows = match self.route.section() {
+            Section::Tasks => self.tasks.rows(ui, shared, selected),
+            Section::Inbox => self.inbox.rows(ui, shared),
+            Section::Webb | Section::Notes | Section::Scouts => self.webb.rows(ui, shared, &self.route),
+            Section::Files => self.files.rows(ui, shared, &self.route),
+            Section::Settings => self.settings.rows(ui, shared, &self.route),
+            Section::Board => Vec::new(),
+        };
+        list::show_rows(ui, self.list, &self.rows, &self.route.place());
+    }
+}

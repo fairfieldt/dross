@@ -3,7 +3,8 @@ use crate::{
     PreeditSegment, Proposal, Rect, Role, Semantics, Size, TextInput, Widget,
 };
 use alloc::{string::String, vec::Vec};
-use oscar_text::{EditOp, Editor};
+use core::ops::Range;
+use oscar_text::{EditOp, Editor, TextLayout, clean};
 
 const PAD: u32 = 4;
 const BLINK: u64 = 530_000_000;
@@ -14,6 +15,8 @@ const STRUT: &str = "Mgمन日";
 const UNDO_STEPS: usize = 128;
 const UNDO_BYTES: usize = 4 << 20;
 const MIN_THUMB: u32 = 16;
+/// What each grapheme of a secret shows as.
+const MASK: &str = "•";
 
 struct Snapshot {
     text: String,
@@ -71,6 +74,15 @@ pub struct TextArea {
     content_type: ContentType,
     composing: Option<Composing>,
     scale: u32,
+    /// Shows while there's no text.
+    placeholder: Option<Msg>,
+    placeholder_layout: Option<TextLayout>,
+    /// The text of a secret field. The editor only ever has its masks, so the text isn't shaped.
+    secret: Option<String>,
+    read_only: bool,
+    paste_to_program: bool,
+    /// What was pasted, until the program asks for it.
+    pasted: Option<String>,
 }
 impl TextArea {
     /// One line.
@@ -102,6 +114,21 @@ impl TextArea {
             content_type: ContentType::Text,
             composing: None,
             scale: 1,
+            placeholder: None,
+            placeholder_layout: None,
+            secret: None,
+            read_only: false,
+            paste_to_program: false,
+            pasted: None,
+        }
+    }
+    /// One line whose text doesn't show: a mask for each grapheme, with the text itself never shaped. It
+    /// can't be copied or cut, and keeps no history. Clear it with `set_text`.
+    pub fn secret() -> Self {
+        Self {
+            secret: Some(String::new()),
+            content_type: ContentType::Password,
+            ..Self::field()
         }
     }
     /// Takes all the height offered and scrolls within it, as a document does.
@@ -131,7 +158,7 @@ impl TextArea {
         self.submit_on_enter = true;
         self
     }
-    /// Says what it's for, as a hint to the input method: a password or a number isn't composed.
+    /// Says what it's for, as a hint to the input method: a number isn't composed. `secret` says it for itself.
     pub fn content_type(mut self, content_type: ContentType) -> Self {
         self.content_type = content_type;
         self
@@ -140,26 +167,103 @@ impl TextArea {
         self.max_bytes = bytes;
         self
     }
+    /// Shows this, quietly, while there's no text.
+    pub fn placeholder(mut self, placeholder: Msg) -> Self {
+        self.placeholder = Some(placeholder);
+        self
+    }
+    /// The text can be selected and copied, but the user can't change it.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+    /// Call through `Ui::update`.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+    /// A paste raises `Event::Pasted` instead of adding to the text, and [`TextArea::take_pasted`] has
+    /// what was pasted, as it was: for a program that does something else with large pastes.
+    pub fn paste_to_program(mut self) -> Self {
+        self.paste_to_program = true;
+        self
+    }
+    /// What was just pasted. Call through `Ui::update` after `Event::Pasted`.
+    pub fn take_pasted(&mut self) -> Option<String> {
+        self.pasted.take()
+    }
     /// The committed text.
     pub fn text(&self) -> String {
         if let Some(Composing { before: Some(before), .. }) = &self.composing {
             return before.text.clone();
         }
-        match &self.editor {
-            Some(editor) => editor.text(),
-            None => self.initial.clone(),
+        match (&self.secret, &self.editor) {
+            (Some(secret), _) => secret.clone(),
+            (None, Some(editor)) => editor.text(),
+            (None, None) => self.initial.clone(),
         }
+    }
+    /// What's selected, or where the caret is if nothing is, as bytes of the text.
+    pub fn selection(&self) -> Range<usize> {
+        match (&self.secret, &self.editor) {
+            (Some(secret), Some(editor)) => {
+                let shown = editor.selection();
+                secret_byte(secret, shown.start)..secret_byte(secret, shown.end)
+            }
+            (None, Some(editor)) => editor.selection(),
+            (Some(secret), None) => secret.len()..secret.len(),
+            (None, None) => self.initial.len()..self.initial.len(),
+        }
+    }
+    /// Replaces these bytes, snapped to where characters start, as one step to undo, and says where
+    /// the new text is. The caret goes after it: `select` puts it anywhere else. Like `set_text` this
+    /// raises no event. Call through `Ui::update`.
+    pub fn replace(&mut self, cx: &mut Cx, range: Range<usize>, text: &str) -> Range<usize> {
+        self.ensure_editor(cx);
+        if self.secret.is_some() {
+            let inserted = self.secret_splice(cx, range, text);
+            self.edited(cx, false);
+            return inserted;
+        }
+        let Some(editor) = &self.editor else {
+            return 0..0;
+        };
+        let whole = editor.raw_text();
+        let start = clean::snap_to_grapheme(whole, range.start);
+        let end = clean::snap_to_grapheme(whole, range.end).max(start);
+        let room = self.max_bytes.saturating_sub(whole.len() - (end - start));
+        let text = fit(text, room, self.multi_line);
+        self.remember(Run::None);
+        self.run = Run::None;
+        if let Some(editor) = &mut self.editor {
+            editor.refresh(&mut cx.shared.text);
+            editor.select_bytes(&mut cx.shared.text, start, end);
+            if text.is_empty() {
+                if start != end {
+                    editor.apply(&mut cx.shared.text, EditOp::Delete);
+                }
+            } else {
+                editor.apply(&mut cx.shared.text, EditOp::Insert(&text));
+            }
+        }
+        self.edited(cx, false);
+        cx.relayout();
+        start..start + text.len()
     }
     /// Replaces the text. Call through `Ui::update`.
     pub fn set_text(&mut self, cx: &mut Cx, text: &str) {
         self.drop_composing(cx);
         let text = fit(text, self.max_bytes, self.multi_line);
+        let masks = self.secret.is_some().then(|| masks_of(&text));
         match &mut self.editor {
             Some(editor) => {
-                editor.set_text(&text);
+                editor.set_text(masks.as_deref().unwrap_or(&text));
                 editor.apply(cx.text_system(), EditOp::TextEnd { extend: false });
             }
+            None if masks.is_some() => {}
             None => self.initial = String::from(text.as_ref()),
+        }
+        if self.secret.is_some() {
+            self.secret = Some(String::from(text.as_ref()));
         }
         self.scroll_y = 0;
         self.scroll_x = 0;
@@ -177,18 +281,23 @@ impl TextArea {
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
-    /// Copies the selection. Call through `Ui::update`.
+    /// Copies the selection. A secret refuses. Call through `Ui::update`.
     pub fn copy(&mut self, cx: &mut Cx) {
+        if self.secret.is_some() {
+            return;
+        }
         if let Some(text) = self.editor.as_ref().and_then(|e| e.selected_text()) {
             cx.set_clipboard(text);
         }
     }
-    /// Copies the selection and removes it. Call through `Ui::update`.
+    /// Copies the selection and removes it. A secret refuses. Call through `Ui::update`.
     pub fn cut(&mut self, cx: &mut Cx) {
-        if self
-            .editor
-            .as_ref()
-            .is_some_and(|e| !e.selection().is_empty())
+        if self.secret.is_none()
+            && !self.read_only
+            && self
+                .editor
+                .as_ref()
+                .is_some_and(|e| !e.selection().is_empty())
         {
             self.copy(cx);
             self.remember(Run::None);
@@ -197,15 +306,25 @@ impl TextArea {
     }
     /// Replaces the selection with what was last copied. Call through `Ui::update`.
     pub fn paste(&mut self, cx: &mut Cx) {
+        if self.read_only {
+            return;
+        }
         if let Some(text) = cx.request_paste() {
             self.pasted(cx, &text);
         }
     }
     fn pasted(&mut self, cx: &mut Cx, text: &str) {
-        if !text.is_empty() {
-            self.remember(Run::None);
-            self.insert(cx, text);
+        if text.is_empty() {
+            return;
         }
+        if self.paste_to_program {
+            self.pasted = Some(String::from(text));
+            let id = cx.id();
+            cx.emit(Event::Pasted(id));
+            return;
+        }
+        self.remember(Run::None);
+        self.insert(cx, text);
     }
     pub fn select_all(&mut self, cx: &mut Cx) {
         self.apply(cx, EditOp::SelectAll, false);
@@ -214,6 +333,10 @@ impl TextArea {
     pub fn select(&mut self, cx: &mut Cx, range: core::ops::Range<usize>) {
         self.ensure_editor(cx);
         self.commit_composing(cx);
+        let range = match &self.secret {
+            Some(secret) => shown_byte(secret, range.start)..shown_byte(secret, range.end),
+            None => range,
+        };
         if let Some(editor) = &mut self.editor {
             editor.refresh(&mut cx.shared.text);
             editor.select_bytes(&mut cx.shared.text, range.start, range.end);
@@ -223,6 +346,9 @@ impl TextArea {
     }
     /// Undoes the last edit. Call through `Ui::update`.
     pub fn undo(&mut self, cx: &mut Cx) {
+        if self.read_only {
+            return;
+        }
         if let Some(step) = self.undo.pop() {
             if let Some(now) = self.snapshot() {
                 self.redo.push(now);
@@ -232,6 +358,9 @@ impl TextArea {
     }
     /// Redoes what `undo` undid. Call through `Ui::update`.
     pub fn redo(&mut self, cx: &mut Cx) {
+        if self.read_only {
+            return;
+        }
         if let Some(step) = self.redo.pop() {
             if let Some(now) = self.snapshot() {
                 self.undo.push(now);
@@ -240,7 +369,11 @@ impl TextArea {
         }
     }
 
+    /// A secret keeps no history, which is why this has nothing for one.
     fn snapshot(&self) -> Option<Snapshot> {
+        if self.secret.is_some() {
+            return None;
+        }
         let editor = self.editor.as_ref()?;
         let selection = editor.selection();
         Some(Snapshot {
@@ -332,10 +465,18 @@ impl TextArea {
             self.name = cx.format(label);
         }
         let size = cx.theme().text_size;
+        let placeholder = self.placeholder.as_ref().map(|message| cx.format(message));
+        if let Some(words) = placeholder {
+            let (text, style) = cx.interface_text(size);
+            self.placeholder_layout = Some(text.layout(&words, &style, None));
+        }
         // What's typed keeps its own direction, whatever the interface's.
         let (text, style) = cx.content_text(size);
         let mut editor = text.editor(&style);
-        editor.set_text(&self.initial);
+        match &self.secret {
+            Some(secret) => editor.set_text(&masks_of(secret)),
+            None => editor.set_text(&self.initial),
+        }
         editor.apply(text, EditOp::TextEnd { extend: false });
         let strut = text.layout(STRUT, &style, None);
         self.line_height = strut.height().max(1);
@@ -408,6 +549,10 @@ impl TextArea {
             self.cancel_composing(cx);
             return;
         }
+        // A secret is typed as it is, and what can't be changed takes nothing.
+        if self.secret.is_some() || self.read_only {
+            return;
+        }
         let before = match self.composing.take() {
             Some(composing) => composing.before,
             None => self
@@ -467,8 +612,40 @@ impl TextArea {
         }
     }
 
+    /// Replaces bytes of a secret, showing a mask for each grapheme of what results, as they can
+    /// change when characters join up. Says where the new text is, and puts the caret after it.
+    fn secret_splice(&mut self, cx: &mut Cx, range: Range<usize>, text: &str) -> Range<usize> {
+        let max_bytes = self.max_bytes;
+        let Some(secret) = &mut self.secret else {
+            return 0..0;
+        };
+        let start = clean::snap_to_grapheme(secret, range.start);
+        let end = clean::snap_to_grapheme(secret, range.end).max(start);
+        let range = start..end;
+        let text = fit(text, max_bytes.saturating_sub(secret.len() - range.len()), false);
+        secret.replace_range(range.clone(), &text);
+        let caret = range.start + text.len();
+        let (masks, at) = (masks_of(secret), shown_byte(secret, caret));
+        if let Some(editor) = &mut self.editor {
+            editor.set_text(&masks);
+            editor.refresh(&mut cx.shared.text);
+            editor.select_bytes(&mut cx.shared.text, at, at);
+        }
+        range.start..caret
+    }
+
     fn insert(&mut self, cx: &mut Cx, text: &str) {
+        if self.read_only {
+            return;
+        }
         self.commit_composing(cx);
+        if self.secret.is_some() {
+            let range = self.selection();
+            if !self.secret_splice(cx, range, text).is_empty() {
+                self.edited(cx, true);
+            }
+            return;
+        }
         let Some(editor) = &mut self.editor else {
             return;
         };
@@ -492,6 +669,26 @@ impl TextArea {
 
     fn apply(&mut self, cx: &mut Cx, op: EditOp, changes_text: bool) {
         self.commit_composing(cx);
+        if changes_text && self.read_only {
+            return;
+        }
+        if changes_text && let Some(secret) = &self.secret {
+            let range = self.selection();
+            let at = range.start;
+            // The word it's in is all of it, since telling where words are would say something.
+            let gone = match op {
+                _ if !range.is_empty() => range,
+                EditOp::Backspace => clean::snap_to_grapheme(secret, at.saturating_sub(1))..at,
+                EditOp::Delete => at..clean::next_grapheme(secret, at),
+                EditOp::BackspaceWord => 0..at,
+                _ => at..secret.len(),
+            };
+            if !gone.is_empty() {
+                self.secret_splice(cx, gone, "");
+                self.edited(cx, true);
+            }
+            return;
+        }
         if changes_text {
             self.remember(Run::Deleting);
         } else {
@@ -624,6 +821,34 @@ impl TextArea {
     }
 }
 
+/// A mask for each grapheme.
+fn masks_of(text: &str) -> String {
+    MASK.repeat(graphemes_before(text, text.len()))
+}
+
+fn graphemes_before(text: &str, end: usize) -> usize {
+    let (mut at, mut count) = (0, 0);
+    while at < end {
+        at = clean::next_grapheme(text, at);
+        count += 1;
+    }
+    count
+}
+
+/// Where a byte of a secret is among its masks.
+fn shown_byte(secret: &str, byte: usize) -> usize {
+    graphemes_before(secret, clean::snap_to_grapheme(secret, byte)) * MASK.len()
+}
+
+/// Which byte of a secret is at this byte among its masks.
+fn secret_byte(secret: &str, shown: usize) -> usize {
+    let mut at = 0;
+    for _ in 0..shown / MASK.len() {
+        at = clean::next_grapheme(secret, at);
+    }
+    at
+}
+
 /// `text` limited to `room` bytes at a character boundary, on one line unless `multi_line`.
 fn fit(text: &str, room: usize, multi_line: bool) -> alloc::borrow::Cow<'_, str> {
     let mut end = text.len().min(room);
@@ -661,6 +886,9 @@ impl Widget for TextArea {
         } else {
             None
         };
+        if let Some(placeholder) = &mut self.placeholder_layout {
+            placeholder.rewrap(wrap);
+        }
         let height = {
             let system = &mut cx.shared.text;
             let editor = self.editor.as_mut().unwrap();
@@ -709,6 +937,14 @@ impl Widget for TextArea {
             self.text_left() - self.scroll_x.div_euclid(scale),
             PAD as i32 + self.text_shift().div_euclid(scale),
         );
+        if let (Some(placeholder), true) = (&self.placeholder_layout, editor.raw_text().is_empty()) {
+            let quiet = cx.theme().disabled_ink;
+            let area = Rect::new(PAD as i32, PAD as i32, w.saturating_sub(PAD * 2), h.saturating_sub(PAD * 2));
+            // A wrapped one sits in its width as its own direction says.
+            let wide = placeholder.width().div_ceil(cx.scale()) as i32;
+            let start = if self.rtl && !self.multi_line { w as i32 - PAD as i32 - wide } else { self.text_left() };
+            cx.text_clipped(placeholder, start, PAD as i32, quiet, area);
+        }
         let ink = cx.ink();
         cx.editor(editor, x, y, ink);
         // Each piece of a composition gets a line under it, a gap from the next, and the one worked on a thicker line.
@@ -774,6 +1010,8 @@ impl Widget for TextArea {
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         self.ensure_editor(cx);
         match *event {
+            // Not for this to take, since it does nothing with them.
+            InputEvent::Text(_) | InputEvent::Key { key: Key::Enter, .. } if self.read_only => Handled::No,
             InputEvent::PointerDown { x, y, .. } if self.on_bar(cx, x) => {
                 let height = cx.size().height;
                 let (top, thumb) = self.thumb(cx.scale(), height);
@@ -890,6 +1128,9 @@ impl Widget for TextArea {
         true
     }
     fn text_input(&self) -> Option<TextInput> {
+        if self.read_only {
+            return None;
+        }
         let scale = self.scale.max(1) as i32;
         let caret = self.editor.as_ref().and_then(|e| e.caret()).unwrap_or_default();
         Some(TextInput {
@@ -924,7 +1165,7 @@ impl Widget for TextArea {
         Semantics {
             role: Role::TextField,
             name: self.name.clone(),
-            value: self.text(),
+            value: self.secret.as_deref().map_or_else(|| self.text(), masks_of),
             ..Semantics::default()
         }
     }

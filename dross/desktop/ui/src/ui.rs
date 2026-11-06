@@ -24,21 +24,31 @@ pub enum Event {
     Changed(AnyId),
     /// Enter in a text control that asks for it.
     Submitted(AnyId),
+    /// A paste in a text control that gives them to the program: `TextArea::take_pasted`.
+    Pasted(AnyId),
+    /// A control asked about with `Ui::report_focus` took keyboard focus, or lost it to another in
+    /// this window. A window losing focus is `WindowFocus`.
+    FocusChanged(AnyId, bool),
     /// A tab bar's tab was chosen.
     TabSelected(AnyId, usize),
     /// A tab bar's close box was used.
     TabClosed(AnyId, usize),
     /// A tab bar's new-tab button was used.
     TabAdded(AnyId),
-    /// A list's or a select's row was chosen, by click or by an arrow key.
+    /// A list's or a select's row was chosen, by click or by a key. The index is right when this is
+    /// read: a list's waiting events follow their rows when the rows are replaced.
     RowChosen(AnyId, usize),
-    /// A list's row was double-clicked, after the `RowChosen` of its first click.
+    /// A list's row was used: double-clicked after the `RowChosen` of its first click, or Enter was
+    /// pressed on it, or an `Action` row was clicked.
     RowActivated(AnyId, usize),
+    /// A list's disclosure row asks to open or close. The program replaces its rows to do that.
+    RowToggled(AnyId, usize),
     /// The caret or selection moved in a rich editor.
     Selected(AnyId),
-    /// The other mouse button was pressed on a rich editor, at this point in it.
+    /// The other mouse button was pressed on a control, at this point in it: on this row, in a list.
     ContextMenu {
         id: AnyId,
+        row: Option<usize>,
         x: i32,
         y: i32,
     },
@@ -89,7 +99,8 @@ pub struct Info {
     /// Whether it and everything around it are enabled.
     pub enabled: bool,
     pub focused: bool,
-    /// Whether it and everything around it have room. A stack's other pages don't.
+    /// Whether it and everything around it have room. A stack's other pages don't, nor does what
+    /// `Ui::set_visible` hid.
     pub shown: bool,
     /// In window coordinates.
     pub rect: Rect,
@@ -111,7 +122,7 @@ pub struct Ui<B: Backend> {
     width: u32,
     height: u32,
     /// The control with a tooltip that the pointer is resting on, and when to show it.
-    hover: Option<AnyId>,
+    hover: Option<Hover>,
     tip_at: Option<u64>,
     tip: Option<Tip>,
     /// The press whose text is on its way.
@@ -125,6 +136,15 @@ pub struct Ui<B: Backend> {
     /// Dialogs open over this window, which its `wait` serves.
     pub(crate) dialogs: Vec<Held<B>>,
     pub(crate) next_dialog: u32,
+}
+
+/// What the pointer is resting on that has something to say.
+#[derive(PartialEq, Eq)]
+struct Hover {
+    id: AnyId,
+    text: String,
+    /// The part it's about, relative to the control.
+    part: Rect,
 }
 
 /// A tooltip showing. It's only drawn: it takes no input, and anything the user does removes it.
@@ -165,6 +185,9 @@ impl Ui<Headless> {
         Ok(window)
     }
 }
+/// A list shapes rows only as they show, which can change its height and so what shows. Each round
+/// has only the rows it brought into view to shape, so this is more than it needs.
+const LAYOUT_ROUNDS: usize = 8;
 
 impl<B: Backend> Ui<B> {
     pub fn open(backend: B, options: UiOptions) -> Result<Self, BackendError> {
@@ -453,6 +476,47 @@ impl<B: Backend> Ui<B> {
         self.shared.add_damage(Rect::new(x, y, rect.w, rect.h));
     }
 
+    /// Hides a control or shows it again. Hidden, it and what's inside it take no room and no input,
+    /// and what's beside it closes up. It keeps its state, such as its text and where it's scrolled to.
+    pub fn set_visible(&mut self, id: impl Into<AnyId>, visible: bool) {
+        let id = id.into();
+        if !self.tree.valid(id) {
+            if let Some(window) = self.dialog_with(id) {
+                window.set_visible(id, visible);
+            }
+            return;
+        }
+        if id.index == self.root || self.tree.nodes[id.index as usize].visible == visible {
+            return;
+        }
+        damage_node(&self.tree, &mut self.shared, id.index);
+        let node = &mut self.tree.nodes[id.index as usize];
+        node.visible = visible;
+        (node.rect.w, node.rect.h) = (0, 0);
+        self.tree.invalidate(id.index);
+        self.shared.needs_layout = true;
+        if !visible {
+            if self.shared.capture.is_some_and(|c| !usable(&self.tree, c)) {
+                self.shared.capture = None;
+            }
+            if self.hover.as_ref().is_some_and(|h| self.tree.valid(h.id) && !shown_all_around(&self.tree, h.id.index)) {
+                self.hover = None;
+                self.quiet_tip();
+            }
+            self.settle_focus();
+        }
+    }
+
+    /// Raises `Event::FocusChanged` when this control takes keyboard focus or loses it.
+    pub fn report_focus(&mut self, id: impl Into<AnyId>) {
+        let id = id.into();
+        if self.tree.valid(id) {
+            self.tree.nodes[id.index as usize].reports_focus = true;
+        } else if let Some(window) = self.dialog_with(id) {
+            window.report_focus(id);
+        }
+    }
+
     /// Moves focus here, if the control can take it now, here or in a dialog open over this window. Changes
     /// already made count, such as a stack showing the page it's on.
     pub fn focus(&mut self, id: impl Into<AnyId>) {
@@ -561,6 +625,7 @@ impl<B: Backend> Ui<B> {
         let text = self.backend.take_clipboard();
         if let Some(id) = self.shared.paste_for.take()
             && self.tree.valid(id)
+            && usable(&self.tree, id.index)
             && !text.is_empty()
         {
             dispatch(&mut self.tree, &mut self.shared, id.index, &InputEvent::Paste(&text));
@@ -649,21 +714,30 @@ impl<B: Backend> Ui<B> {
         self.hide_tip();
     }
 
-    /// Notes what the pointer is over now. A tooltip belongs to one control.
+    /// What's under this point that has something to say.
+    fn hover_at(&self, x: i32, y: i32) -> Option<Hover> {
+        let index = hit(&self.tree, self.root, x, y)?;
+        let node = &self.tree.nodes[index as usize];
+        let widget = node.widget.as_ref()?;
+        let (ox, oy) = self.tree.origin(index);
+        let whole = Rect::new(0, 0, node.rect.w, node.rect.h);
+        let (text, part) = widget
+            .tooltip_at(x.saturating_sub(ox), y.saturating_sub(oy))
+            .or_else(|| widget.tooltip().map(|text| (text, whole)))?;
+        Some(Hover { id: self.tree.any_id(index), text: String::from(text), part })
+    }
+
+    /// Notes what the pointer is over now. A tooltip belongs to one control, or one part of it.
     fn track_hover(&mut self, x: i32, y: i32) {
-        let over = hit(&self.tree, self.root, x, y)
-            .filter(|_| self.shared.overlay.is_none() && self.shared.capture.is_none())
-            .filter(|index| {
-                self.tree.nodes[*index as usize]
-                    .widget
-                    .as_ref()
-                    .is_some_and(|w| w.tooltip().is_some())
-            })
-            .map(|index| self.tree.any_id(index));
+        let over = if self.shared.overlay.is_none() && self.shared.capture.is_none() {
+            self.hover_at(x, y)
+        } else {
+            None
+        };
         if over != self.hover {
+            self.tip_at = over.as_ref().map(|_| self.backend.now().saturating_add(TIP_DELAY));
             self.hover = over;
             self.hide_tip();
-            self.tip_at = over.map(|_| self.backend.now().saturating_add(TIP_DELAY));
         }
     }
 
@@ -679,16 +753,14 @@ impl<B: Backend> Ui<B> {
     }
 
     fn show_tip(&mut self) {
-        let Some(id) = self.hover.filter(|id| self.tree.valid(*id)) else {
-            return;
-        };
         if self.shared.overlay.is_some() {
             return;
         }
-        let text = match self.tree.nodes[id.index as usize].widget.as_ref().and_then(|w| w.tooltip()) {
-            Some(text) => String::from(text),
-            None => return,
+        // As things are now, since they may have changed while the pointer rested.
+        let Some(hover) = self.hover_at(self.pointer.0, self.pointer.1) else {
+            return;
         };
+        let text = String::from(clean::display(&hover.text));
         let scale = self.shared.scale;
         let rtl = self.shared.intl.direction() == oscar_intl::Dir::Rtl;
         let style = oscar_text::Style {
@@ -700,9 +772,10 @@ impl<B: Backend> Ui<B> {
         let layout = self.shared.text.layout(&text, &style, None);
         let width = layout.width().div_ceil(scale) + TIP_PAD_X * 2;
         let height = layout.height().div_ceil(scale) + TIP_PAD_Y * 2;
-        // Below the control and from its starting side, kept on screen.
-        let (x, y) = self.tree.origin(id.index);
-        let control = self.tree.nodes[id.index as usize].rect;
+        // Below the control or the part of it, and from its starting side, kept on screen.
+        let (x, y) = self.tree.origin(hover.id.index);
+        let (x, y) = (x + hover.part.x, y + hover.part.y);
+        let control = hover.part;
         let below = y + control.h as i32 + 2;
         let tip_y = if below + height as i32 <= self.height as i32 {
             below
@@ -891,19 +964,44 @@ impl<B: Backend> Ui<B> {
     }
 
     fn layout(&mut self) {
-        self.shared.needs_layout = false;
         let proposal = Proposal {
             width: Some(self.width),
             height: Some(self.height),
         };
-        measure_node(&mut self.tree, &mut self.shared, self.root, proposal);
-        arrange_node(
-            &mut self.tree,
-            &mut self.shared,
-            self.root,
-            Rect::new(0, 0, self.width, self.height),
-        );
+        for _ in 0..LAYOUT_ROUNDS {
+            self.shared.needs_layout = false;
+            measure_node(&mut self.tree, &mut self.shared, self.root, proposal);
+            arrange_node(
+                &mut self.tree,
+                &mut self.shared,
+                self.root,
+                Rect::new(0, 0, self.width, self.height),
+            );
+            self.tell_laid_out();
+            if !self.shared.needs_layout {
+                break;
+            }
+        }
         self.settle_focus();
+    }
+
+    fn tell_laid_out(&mut self) {
+        for index in 0..self.tree.nodes.len() {
+            let node = &mut self.tree.nodes[index];
+            if !node.live {
+                continue;
+            }
+            let Some(mut widget) = node.widget.take() else {
+                continue;
+            };
+            let mut cx = Cx {
+                tree: &mut self.tree,
+                shared: &mut self.shared,
+                node: index as u32,
+            };
+            widget.laid_out(&mut cx);
+            self.tree.nodes[index].widget = Some(widget);
+        }
     }
 
     /// When what has focus is hidden or disabled, focus goes to the first control that can take
@@ -1156,6 +1254,10 @@ impl<B: Backend> Ui<B> {
         if core::mem::take(&mut self.overlay_press) && !down {
             return;
         }
+        // A press goes to what's there now, not what was before the program last changed things.
+        if down && !was_down && self.shared.needs_layout {
+            self.layout();
+        }
         let target = self
             .shared
             .capture
@@ -1242,6 +1344,9 @@ impl<B: Backend> Ui<B> {
         if self.shared.overlay.is_some() {
             self.close_overlay();
             return;
+        }
+        if self.shared.needs_layout {
+            self.layout();
         }
         let scale = self.shared.scale as i32;
         let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
@@ -1503,9 +1608,10 @@ impl<B: Backend> Ui<B> {
     }
 }
 
-/// Whether a node has room. The root and a popup stand alone, and have what they're given.
+/// Whether a node has room, and wasn't hidden. The root and a popup stand alone, and have what
+/// they're given.
 fn has_room(node: &tree::Node) -> bool {
-    node.parent.is_none() || (node.rect.w != 0 && node.rect.h != 0)
+    node.visible && (node.parent.is_none() || (node.rect.w != 0 && node.rect.h != 0))
 }
 
 fn enabled_all_around(tree: &Tree, mut index: u32) -> bool {
@@ -1521,7 +1627,7 @@ fn enabled_all_around(tree: &Tree, mut index: u32) -> bool {
     }
 }
 
-fn shown_all_around(tree: &Tree, mut index: u32) -> bool {
+pub(crate) fn shown_all_around(tree: &Tree, mut index: u32) -> bool {
     loop {
         let node = &tree.nodes[index as usize];
         if !has_room(node) {
@@ -1723,10 +1829,19 @@ pub(crate) fn set_focus(tree: &mut Tree, shared: &mut Shared, focus: Option<u32>
     if let Some(previous) = previous {
         dispatch(tree, shared, previous, &InputEvent::FocusOut);
         damage_node(tree, shared, previous);
+        report_focus(tree, shared, previous, false);
     }
     if let Some(focus) = focus {
         dispatch(tree, shared, focus, &InputEvent::FocusIn);
         damage_node(tree, shared, focus);
+        report_focus(tree, shared, focus, true);
+    }
+}
+
+fn report_focus(tree: &Tree, shared: &mut Shared, index: u32, gained: bool) {
+    let node = &tree.nodes[index as usize];
+    if node.live && node.reports_focus {
+        shared.events.push_back(Event::FocusChanged(tree.any_id(index), gained));
     }
 }
 
@@ -1745,6 +1860,9 @@ pub(crate) fn measure_node(
     proposal: Proposal,
 ) -> Size {
     let node = &tree.nodes[index as usize];
+    if !node.visible {
+        return Size::default();
+    }
     for entry in node.measures.iter().flatten() {
         if entry.0 == proposal {
             return entry.1;
@@ -1773,6 +1891,9 @@ pub(crate) fn measure_node(
 
 pub(crate) fn arrange_node(tree: &mut Tree, shared: &mut Shared, index: u32, rect: Rect) {
     let node = &tree.nodes[index as usize];
+    if !node.visible {
+        return;
+    }
     let old = node.rect;
     let resized = old.w != rect.w || old.h != rect.h;
     let moved = old.x != rect.x || old.y != rect.y;

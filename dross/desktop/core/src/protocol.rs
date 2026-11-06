@@ -160,7 +160,7 @@ pub enum ContentType {
     #[default]
     Text,
     /// A password: not composed, and nothing about it is kept.
-    Secret,
+    Password,
     /// Digits and the like: not composed.
     Number,
 }
@@ -700,7 +700,7 @@ impl Packet {
                     enabled: boolean(p[0])?,
                     content_type: match p[1] {
                         0 => ContentType::Text,
-                        1 => ContentType::Secret,
+                        1 => ContentType::Password,
                         2 => ContentType::Number,
                         _ => return Err(Fault::Malformed),
                     },

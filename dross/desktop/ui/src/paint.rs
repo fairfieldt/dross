@@ -117,7 +117,10 @@ impl PaintCx<'_> {
             self.fill(Rect::new(x, rect.y, 1, 1), ink);
             self.fill(Rect::new(x, bottom, 1, 1), ink);
         }
-        for y in (rect.y..=bottom).step_by(2) {
+        // Only what's being drawn, since a long list's ring is far taller than its view.
+        let shown = self.visible_heights();
+        let first = rect.y + (shown.start - rect.y).max(0) / 2 * 2;
+        for y in (first..=bottom.min(shown.end)).step_by(2) {
             self.fill(Rect::new(rect.x, y, 1, 1), ink);
             self.fill(Rect::new(right, y, 1, 1), ink);
         }
@@ -186,6 +189,13 @@ impl PaintCx<'_> {
         outer
     }
     pub(crate) fn clip_end(&mut self, outer: Rect) {
+        self.clip = outer;
+    }
+    /// Like `rich_text`, showing only what falls inside this logical rectangle.
+    pub fn rich_text_within(&mut self, layout: &RichLayout, x: i32, y: i32, color: u32, lines: Option<usize>, rect: Rect) {
+        let outer = self.clip;
+        self.clip = outer.intersect(self.physical(rect));
+        self.rich_text(layout, x, y, color, lines, None);
         self.clip = outer;
     }
     /// Like `text`, showing only what falls inside this logical rectangle.

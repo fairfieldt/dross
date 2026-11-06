@@ -180,11 +180,14 @@ fn the_list_of_programs_says_how_to_start_each() {
     assert_eq!(line.program, "oscar-chat-gui");
     assert!(line.native);
     assert_eq!(line.size, (520, 400));
-    assert_eq!(line.reach, oscar_launcher::Reach::Network);
+    assert_eq!(line.reach, [oscar_launcher::Reach::Network]);
     assert_eq!(line.name, "Oscar Chat");
     let line = oscar_launcher::app_line("doom oscar-doom linux 640x400 - Doom").unwrap();
     assert!(!line.native);
-    assert_eq!(line.reach, oscar_launcher::Reach::Nothing);
+    assert!(line.reach.is_empty());
+    let line = oscar_launcher::app_line("webb3 oscar-webb3 native 800x640 files,network webb3").unwrap();
+    assert_eq!(line.reach, [oscar_launcher::Reach::Files, oscar_launcher::Reach::Network]);
+    assert_eq!(line.name, "webb3");
     for bad in [
         "",
         "# a comment here native 1x1 - X",
@@ -192,6 +195,10 @@ fn the_list_of_programs_says_how_to_start_each() {
         "a b windows 1x1 - X",
         "a b native wide - X",
         "a b native 1x1 everything X",
+        "a b native 1x1 files,everything X",
+        "a b native 1x1 files,files X",
+        "a b native 1x1 files, X",
+        "a b native 1x1 ,files X",
         "a ../b native 1x1 - X",
     ] {
         assert!(oscar_launcher::app_line(bad).is_none(), "{bad}");

@@ -7,8 +7,9 @@ use oscar_desktop::{
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Action, AnyId, BackendEvent, ContentType, Event, Headless, Id, Key, Mods, Rect, Role, Ui, UiOptions,
-    widgets::{Button, Column, RichBlock, RichEdit, RichEditor, Place, TextArea},
+    Action, AnyId, BackendEvent, ContentType, Event, Headless, Id, Key, Mods, Preedit, PreeditSegment, Rect,
+    Role, Ui, UiOptions,
+    widgets::{Button, Column, NumberField, Place, RichBlock, RichEdit, RichEditor, TextArea},
 };
 use oscar_ui_gallery::{HEIGHT, WIDTH, m};
 use std::{fs, path::Path, sync::OnceLock};
@@ -411,6 +412,29 @@ fn a_held_enter_submits_once() {
 }
 
 #[test]
+fn a_held_enter_submits_once_from_every_kind_of_field() {
+    let hold = |field: TextArea| {
+        let mut world = World::new("us");
+        let root = world.ui.root();
+        let field = world.ui.add(root, field.submit_on_enter());
+        world.ui.focus(field);
+        world.settle();
+        world.take_events();
+        world.press(ENTER, 0);
+        for _ in 0..5 {
+            world.seat(ENTER, KeyState::Repeat, 0);
+            world.settle();
+        }
+        world.seat(ENTER, KeyState::Release, 0);
+        world.take_events().iter().filter(|e| matches!(e, Event::Submitted(_))).count()
+    };
+    assert_eq!(hold(TextArea::field().label(m::name()).placeholder(m::notes())), 1);
+    assert_eq!(hold(TextArea::field().label(m::name()).paste_to_program()), 1);
+    assert_eq!(hold(TextArea::secret().label(m::name())), 1);
+    assert_eq!(hold(TextArea::lines(1, 3).label(m::name()).paste_to_program().placeholder(m::notes())), 1);
+}
+
+#[test]
 fn a_held_enter_makes_lines_where_it_makes_lines() {
     let mut world = World::new("us");
     let field = world.field();
@@ -628,7 +652,7 @@ mod composing {
 
     #[test]
     fn a_password_or_a_number_is_typed_as_it_is() {
-        for content_type in [ContentType::Secret, ContentType::Number] {
+        for content_type in [ContentType::Password, ContentType::Number] {
             let mut world = World::new("test-composer");
             let root = world.ui.root();
             let field = world.ui.add(root, TextArea::field().label(m::name()).content_type(content_type));
@@ -639,6 +663,103 @@ mod composing {
             assert_eq!(text_of(&world, field), "ka");
             assert_eq!(composing_in(&world, field), None);
         }
+    }
+
+    fn preedit(text: &str) -> Preedit {
+        Preedit {
+            utf8: text.into(),
+            cursor: Some(text.len() as u32),
+            segments: vec![PreeditSegment { len: text.len() as u32, emphasis: false }],
+        }
+    }
+
+    #[test]
+    fn a_secret_field_says_password_and_takes_no_composition() {
+        let mut world = World::new("test-composer");
+        let root = world.ui.root();
+        let field = world.ui.add(root, TextArea::secret().label(m::name()));
+        world.ui.focus(field);
+        world.settle();
+        assert_eq!(world.server.text_state(world.window).unwrap().content_type, ContentType::Password);
+        // The composer leaves it alone.
+        world.tap_all(&[K, A]);
+        assert_eq!(text_of(&world, field), "ka");
+        // And what any input method sends is ignored.
+        world.ui.preedit(&preedit("か"));
+        world.settle();
+        assert_eq!(composing_in(&world, field), None);
+        assert_eq!(text_of(&world, field), "ka");
+        assert_eq!(world.ui.find(Role::TextField, "File name").unwrap().value.chars().count(), 2);
+        // Text still goes in, as it comes.
+        world.ui.text("か");
+        assert_eq!(text_of(&world, field), "kaか");
+    }
+
+    #[test]
+    fn a_read_only_field_takes_no_text_or_composition() {
+        let mut world = World::new("test-composer");
+        let root = world.ui.root();
+        let field = world.ui.add(root, TextArea::field().label(m::name()).read_only());
+        world.ui.update(field, |f, cx| f.set_text(cx, "kept"));
+        world.ui.focus(field);
+        world.settle();
+        assert!(!world.server.text_state(world.window).unwrap().enabled, "the composer isn't asked");
+        world.take_events();
+        world.tap_all(&[K, A]);
+        assert_eq!(text_of(&world, field), "kept");
+        assert_eq!(composing_in(&world, field), None);
+        // What it doesn't take reaches the program, as with any control that doesn't.
+        assert_eq!(unhandled(&world.take_events()).len(), 2);
+        world.ui.preedit(&preedit("か"));
+        world.ui.text("か");
+        world.settle();
+        assert_eq!(composing_in(&world, field), None);
+        assert_eq!(text_of(&world, field), "kept");
+        // Made so during a composition, it goes away when the server says so.
+        let mut world = World::new("test-composer");
+        let field = world.field();
+        world.tap(K, 0);
+        assert_eq!(composing_in(&world, field).as_deref(), Some("k"));
+        world.ui.update(field, |f, _| f.set_read_only(true));
+        world.settle();
+        assert_eq!(composing_in(&world, field), None);
+        assert_eq!(text_of(&world, field), "");
+    }
+
+    #[test]
+    fn a_placeholder_goes_while_composing_and_comes_back_on_a_cancel() {
+        let mut world = World::new("test-composer");
+        let root = world.ui.root();
+        let field = world.ui.add(root, TextArea::field().label(m::name()).placeholder(m::notes()));
+        world.ui.focus(field);
+        world.settle();
+        let frame = |world: &mut World| {
+            world.ui.frame().unwrap();
+            world.ui.backend_mut().acknowledge();
+            world.ui.canvas().pixels().to_vec()
+        };
+        let empty = frame(&mut world);
+        world.tap(O, 0);
+        assert_ne!(frame(&mut world), empty);
+        assert_eq!(composing_in(&world, field).as_deref(), Some("お"));
+        world.tap(ESCAPE, 0);
+        assert_eq!(frame(&mut world), empty);
+        assert_eq!(text_of(&world, field), "");
+    }
+
+    #[test]
+    fn a_number_field_says_number_and_isnt_composed() {
+        let mut world = World::new("test-composer");
+        let root = world.ui.root();
+        let field = world.ui.add(root, NumberField::new(m::name()));
+        world.ui.focus(field);
+        world.settle();
+        let state = world.server.text_state(world.window).unwrap();
+        assert!(state.enabled);
+        assert_eq!(state.content_type, ContentType::Number);
+        world.tap(0x1e, 0);
+        world.tap(0x1f, 0);
+        assert_eq!(world.ui.get(field).unwrap().value(), Some(12));
     }
 
     #[test]

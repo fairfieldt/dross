@@ -60,11 +60,21 @@ impl Scroll {
             self.anchor = cx.child_anchor_at(child, self.offset);
         }
     }
+    /// The same, for a child that knows the place itself, because it's the one changing.
+    pub(crate) fn hold_at(&mut self, anchor: Anchor) {
+        if self.anchor.is_none() && self.offset != 0 {
+            self.anchor = Some(anchor);
+        }
+    }
     fn max_offset(&self) -> u32 {
         self.content.saturating_sub(self.view)
     }
     pub fn offset(&self) -> u32 {
         self.offset
+    }
+    /// Whether the end of the content is in view.
+    pub fn at_end(&self) -> bool {
+        self.offset >= self.max_offset()
     }
     /// Scrolls by whole pages. Call through `Ui::update`.
     pub fn page(&mut self, cx: &mut Cx, pages: i32) {

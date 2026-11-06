@@ -6,14 +6,46 @@ inbox_count = .input {$count :number}
   0 {{Inbox}}
   * {{Inbox ({$count})}}
 new_task = {{New task}}
-waiting = {{Waiting on you}}
+needs_you = {{Needs you}}
 working = {{Working}}
 stopped = {{Stopped}}
 done = {{Done}}
+older_tasks = {{Older tasks}}
+agent_tasks = {{Agent-created tasks}}
+needs_approval = {{Needs approval}}
+waiting_for_you = {{Waiting for you}}
+task_error = {{Error}}
+waiting_until = {{Waiting until {$time}}}
+thinking = {{Thinking}}
+responding = {{Responding}}
+waiting_for_task = {{Waiting for task}}
+compacting = {{Compacting}}
+waiting_on_tasks = .input {$count :number}
+  .match $count
+  one {{Waiting on {$count} task}}
+  * {{Waiting on {$count} tasks}}
+background_tasks = .input {$count :number}
+  .match $count
+  one {{{$count} background task}}
+  * {{{$count} background tasks}}
+subagents_running = .input {$count :number}
+  .match $count
+  one {{{$count} subagent working}}
+  * {{{$count} subagents working}}
+waiting = {{Waiting}}
+subagent_needs_you = {{Subagent needs you}}
+subagents_working = {{Subagents working}}
+age_now = {{now}}
+age_minutes = {{{$count :number}m}}
+age_hours = {{{$count :number}h}}
+age_days = {{{$count :number}d}}
+age_date = {{{$date}}}
 older = {{Earlier messages}}
 message = {{Message}}
 send = {{Send}}
 stop = {{Stop}}
+will_resume = {{Sending will resume this task.}}
+loading_history = {{Loading history…}}
 you = {{You}}
 agent = {{Agent}}
 from_task = {{From another task}}
@@ -73,15 +105,16 @@ declined = {{Declined}}
 exit_code = {{Exit code {$code :number}}}
 open_agent = {{Open agent session}}
 link_copied = {{Link copied.}}
-approve = {{Approve}}
+allow = {{Allow}}
 deny = {{Deny}}
 mark_read = {{Mark read}}
 complete = {{Complete}}
 skip = {{Skip}}
 reply = {{Reply}}
+answer = {{Answer}}
 answer_label = {{Your answer}}
-allow_once = {{Allow once}}
-allow_always = {{Always allow}}
+another_answer = {{Another answer}}
+answer_in_claude = {{Answer in the Claude app.}}
 permission = {{Permission: {$tool}}}
 machine = {{Machine}}
 folder = {{Folder}}
@@ -94,3 +127,4 @@ offline = {{Can't reach the server: {$why}}}
 no_key = {{No device key. Add one to init.conf.}}
 no_certificates = {{Can't read the certificates to trust. Check them in init.conf.}}
 signed_out = {{The server didn't accept the device key.}}
+refused = {{The server refused this request.}}

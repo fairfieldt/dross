@@ -26,13 +26,13 @@ mod type_ahead;
 
 pub use button::Button;
 pub use check::{Checkbox, RadioGroup};
-pub use document::{Activated, Block, BlockRow, Cell, Document, Section, THUMB_HEIGHT, THUMB_WIDTH};
+pub use document::{Activated, Block, BlockRow, Cell, Document, DocumentPlace, Section, THUMB_HEIGHT, THUMB_WIDTH};
 pub use flex::{Align, Column, Row};
 pub use frame::Frame;
 pub use grid::Grid;
 pub use image::{IconView, Image};
 pub use label::{Label, Text};
-pub use list::{List, ListRow};
+pub use list::{List, ListRow, Mark, RichLine, RowKind};
 pub use menu::{
     MenuBar, MenuButton, MenuEntry, MenuItem, open_context_menu, primary_shift_shortcut, primary_shortcut,
 };
