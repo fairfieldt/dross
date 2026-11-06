@@ -8,6 +8,7 @@
 //! add it to `CONTROLS` with a size, run the command above and look at the pictures: `en-XA` shows
 //! what's hardcoded or cut off, and `ar-XB` what doesn't mirror. A scene's words must come from the
 //! catalog (`s.say(m::...)` where a control takes plain text), or the pseudo-locales can't reach them.
+//! Pictures of the first scale are kept in `golden/controls`; the manifest there covers both.
 use oscar_intl::{Intl, Msg};
 use oscar_text::{Align as TextAlign, Span, Truncate};
 use oscar_ui::{
@@ -594,20 +595,7 @@ fn tooltip(s: &mut Stage) {
     s.rest_on(rested);
 }
 
-fn text_with(paths: &[&str]) -> TextSystem {
-    static LOADED: OnceLock<Mutex<std::collections::BTreeMap<String, &'static [u8]>>> = OnceLock::new();
-    let mut system = TextSystem::new(4 << 20);
-    for path in paths {
-        let bytes = *LOADED.get_or_init(Default::default).lock().unwrap().entry(path.to_string()).or_insert_with(|| {
-            let file = desktop().join(path);
-            let bytes = fs::read(&file).unwrap_or_else(|_| panic!("{} missing", file.display()));
-            Box::leak(bytes.into_boxed_slice())
-        });
-        assert!(!system.register(bytes).is_empty());
-    }
-    system
-}
-
+/// Without the CJK fonts, which nothing here needs, so that these work before `fonts/fetch.sh` has run.
 const CONTROL_FONTS: &[&str] = &[
     "fonts/NotoSans-Regular.ttf",
     "fonts/NotoSans-Bold.ttf",
@@ -617,6 +605,19 @@ const CONTROL_FONTS: &[&str] = &[
     "fonts/NotoSansArabic-Regular.ttf",
     "fonts/NotoSansHebrew-Regular.ttf",
 ];
+
+fn control_text() -> TextSystem {
+    static LOADED: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+    let fonts = LOADED.get_or_init(|| {
+        let read = |font: &&str| -> &'static [u8] { fs::read(desktop().join(font)).unwrap().leak() };
+        CONTROL_FONTS.iter().map(read).collect()
+    });
+    let mut system = TextSystem::new(4 << 20);
+    for font in fonts {
+        assert!(!system.register(font).is_empty());
+    }
+    system
+}
 
 /// What a scene drew.
 #[derive(Clone)]
@@ -634,7 +635,7 @@ fn draw(control: &Control, locale: &str, scale: u32, actual: &Path) -> Drawn {
         width: control.width * scale,
         height: control.height * scale,
         scale,
-        text: text_with(CONTROL_FONTS),
+        text: control_text(),
         intl: Intl::new(&[locale]),
     };
     let mut stage = Stage { ui: Ui::open(Headless::default(), options).unwrap(), scale: scale as i32 };
