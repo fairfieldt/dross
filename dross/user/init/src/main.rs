@@ -146,6 +146,7 @@ fn main(boot: Handle) -> i32 {
     }
 
     if let Some(img) = b.handle("module/selftest") {
+        let physical = b.handle("resource/physical").expect("selftest physical resource");
         let com1 = sys::resource_sub(ioport.expect("selftest requires I/O ports"), 0x3f8, 8).unwrap();
         let mut bb = Builder::default().handle("module/selftest", sys::dup(img, rights::ALL).unwrap()).handle("resource/com1", com1)
             // The test only maps this x86 MMIO page; it never accesses registers.
