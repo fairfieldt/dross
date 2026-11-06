@@ -127,7 +127,7 @@ fn one_task() -> (Ui<Headless>, App) {
     let (mut ui, mut app) = opened();
     app.news(&mut ui, lists(vec![session("a", 1, "First", "waiting")], vec![], vec![], vec![]));
     app.open_task(&mut ui, "a");
-    assert_eq!(pump(&mut ui, &mut app), vec![Request::Open("a".into()), Request::Watch(Some("a".into()))]);
+    assert_eq!(pump(&mut ui, &mut app), vec![Request::Open("a".into()), Request::Watch(Some("a".into())), Request::Api(Api::Commands("a".into()))]);
     (ui, app)
 }
 
@@ -316,7 +316,7 @@ fn links_lead_to_tasks_and_others_are_copied() {
     assert_eq!(ui.clipboard(), "https://example.com/a");
     assert!(has_label(&mut ui, "Link copied."));
     let requests = use_control(&mut ui, &mut app, "the other");
-    assert!(requests.contains(&Request::Open("b:2".into())), "{requests:?}");
+    assert!(requests.contains(&Request::OpenAt { session: "b:2".into(), item: "x".into() }), "{requests:?}");
 }
 
 #[test]
@@ -523,9 +523,10 @@ fn a_new_task_needs_a_machine_a_folder_and_a_prompt() {
 fn a_stale_stream_catches_up_once_at_a_time() {
     let (mut ui, mut app) = one_task();
     app.news(&mut ui, page(vec![agent("i1", 1, "One")], false));
+    app.news(&mut ui, News::Answer(Answer::Commands { session: "a".into(), commands: vec![] }));
     app.news(&mut ui, News::TaskStale("a".into()));
     app.news(&mut ui, News::TaskStale("a".into()));
-    assert_eq!(pump(&mut ui, &mut app), vec![Request::CatchUp("a".into(), 5)]);
+    assert_eq!(pump(&mut ui, &mut app), vec![Request::CatchUp("a".into(), 5), Request::Api(Api::Commands("a".into()))]);
     app.news(
         &mut ui,
         News::CaughtUp { session: "a".into(), page: Page { epoch: 1, head_seq: 7, has_more: false, items: vec![agent("i7", 7, "Seven")], ..Page::default() }, count: 1 },
@@ -785,7 +786,7 @@ fn a_link_to_a_section_not_built_yet_is_copied() {
     assert_eq!(app.route(), &Route::task("a"));
 }
 
-/// The rows of the list beside the page: titles, and details as the second part of each.
+/// The titles of the rows of the list beside the page.
 fn list_rows(ui: &mut Ui<Headless>) -> Vec<String> {
     ui.frame().unwrap();
     let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.rect.w != 0).unwrap();
@@ -1024,7 +1025,7 @@ fn a_permission_with_questions_sends_their_answers() {
     click(&mut ui, "Blue");
     pump(&mut ui, &mut app);
     // Not without every answer.
-    click(&mut ui, "Submit");
+    click(&mut ui, "Answer");
     assert!(pump(&mut ui, &mut app).is_empty());
     let answer = ui.find(Role::TextField, "Your answer").unwrap();
     ui.focus(answer.id);
@@ -1034,7 +1035,7 @@ fn a_permission_with_questions_sends_their_answers() {
     app.news(&mut ui, list(&permission));
     ui.frame().unwrap();
     assert_eq!(ui.find(Role::TextField, "Your answer").unwrap().value, "Because");
-    click(&mut ui, "Submit");
+    click(&mut ui, "Answer");
     let requests = pump(&mut ui, &mut app);
     let [Request::Permission { decision, answers, .. }] = requests.as_slice() else { panic!("{requests:?}") };
     assert_eq!(decision, "allowOnce");
@@ -1044,7 +1045,7 @@ fn a_permission_with_questions_sends_their_answers() {
     app.news(&mut ui, lists(vec![session("b", 2, "Second", "waiting")], vec![], vec![json!({"id": "p2", "sessionId": "b", "tool": "Ask", "options": [{"id": "2", "label": "Refuse", "kind": "deny"}], "questions": [{"id": "q", "question": "Why?", "options": []}]})], vec![]));
     app.open_task(&mut ui, "b");
     pump(&mut ui, &mut app);
-    click(&mut ui, "Refuse");
+    click(&mut ui, "Skip");
     assert!(matches!(pump(&mut ui, &mut app).as_slice(), [Request::Permission { decision, .. }] if decision == "deny"));
 }
 

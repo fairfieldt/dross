@@ -59,16 +59,17 @@ fn main() {
             News::Page { page, older, .. } => {
                 let bytes: usize = page.items.iter().map(|i| kind(&i.body).len()).sum();
                 println!("page: epoch {} head {} more {} older {older}: {} items ({bytes})", page.epoch, page.head_seq, page.has_more, page.items.len());
-                let counts = page.items.iter().fold([0; 4], |mut c, i| {
+                let counts = page.items.iter().fold([0; 5], |mut c, i| {
                     c[match i.body {
                         oscar_webb3::api::ItemBody::User { .. } => 0,
                         oscar_webb3::api::ItemBody::Agent { .. } => 1,
                         oscar_webb3::api::ItemBody::Tool { .. } => 2,
                         oscar_webb3::api::ItemBody::Notice { .. } => 3,
+                        _ => 4,
                     }] += 1;
                     c
                 });
-                println!("  user {} agent {} tool {} notice {}", counts[0], counts[1], counts[2], counts[3]);
+                println!("  user {} agent {} tool {} notice {} other {}", counts[0], counts[1], counts[2], counts[3], counts[4]);
             }
             News::Answer(Answer::Command(command)) => match command.session_id {
                 Some(session) => {
@@ -95,5 +96,6 @@ fn kind(body: &oscar_webb3::api::ItemBody) -> &'static str {
         oscar_webb3::api::ItemBody::Agent { .. } => "agent",
         oscar_webb3::api::ItemBody::Tool { .. } => "tool",
         oscar_webb3::api::ItemBody::Notice { .. } => "notice",
+        _ => "other",
     }
 }

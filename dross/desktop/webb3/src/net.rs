@@ -16,7 +16,7 @@ use oscar_http::{Connector, Transport};
 
 /// How many transcript entries to read at a time. Tool output can be 64 KiB each.
 pub const PAGE: usize = 60;
-pub const KINDS: &str = "userMessage,agentMessage,notice,toolCall";
+pub const KINDS: &str = "userMessage,agentMessage,notice,toolCall,reasoning,plan,compaction";
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 /// The largest file that can be attached, and picture. The server's limits.
@@ -33,6 +33,8 @@ pub enum Request {
     Refresh(TaskFilter),
     Watch(Option<String>),
     Open(String),
+    /// Opens a task far enough back to have this item.
+    OpenAt { session: String, item: String },
     Older(String, i64),
     CatchUp(String, i64),
     Send { session: String, text: String, client_id: String },
@@ -253,6 +255,8 @@ enum Job {
     Send { session: String, client_id: String },
     /// Only a failure is news.
     Quiet,
+    /// The command it made is news, as the event may be behind.
+    Command,
     Permission,
     Reply,
     Reviewed,
@@ -277,6 +281,10 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
             let path = items_path(&session, &format!("tail={PAGE}"));
             (Job::Page { session, older: false }, get(path))
         }
+        Request::OpenAt { session, item } => {
+            let path = items_path(&session, &format!("tail={PAGE}&item={}", encoded(&item)));
+            (Job::Page { session, older: false }, get(path))
+        }
         Request::Older(session, before) => {
             let path = items_path(&session, &format!("beforeOrd={before}&limit={PAGE}"));
             (Job::Page { session, older: true }, get(path))
@@ -297,7 +305,7 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
         }
         Request::Interrupt { session, client_id } => {
             let body = json!({"kind": "interrupt", "payload": {}, "clientMessageId": client_id});
-            (Job::Quiet, post(format!("/api/sessions/{}/commands", encoded(&session)), body))
+            (Job::Command, post(format!("/api/sessions/{}/commands", encoded(&session)), body))
         }
         Request::Permission { id, decision, answers, client_id } => {
             let body = json!({"decision": decision, "answers": answers, "clientMessageId": client_id});
@@ -349,7 +357,13 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
             tell(News::CaughtUp { session, page: Page::parse(&value), count });
         }
         Job::Send { session, client_id } => match answer {
-            Ok(_) => tell(News::Sent { session, client_id }),
+            // Shown even if the event stream is behind, as the event may also come before this.
+            Ok(value) => {
+                if let Some(command) = Command::parse(&value) {
+                    tell(News::Command(command));
+                }
+                tell(News::Sent { session, client_id });
+            }
             Err(e) => {
                 match &e {
                     Error::Status(400..500, words) if !words.is_empty() => tell(News::SendRefused { session, client_id, why: words.clone() }),
@@ -363,6 +377,11 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
         },
         Job::Quiet => {
             answer?;
+        }
+        Job::Command => {
+            if let Some(command) = Command::parse(&answer?) {
+                tell(News::Command(command));
+            }
         }
         Job::Permission => {
             answer?;

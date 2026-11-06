@@ -1,5 +1,6 @@
-"""A webb3 server for test-qemu.py --webb3: one task, with a message and a picture. Records what the client asks."""
-import base64, hashlib, json, socket, ssl, struct, threading, time, zlib
+"""A webb3 server for test-qemu.py --webb3: one task, with a message and a picture, that answers a message the way a task
+does, a few words at a time. Records what the client asks."""
+import base64, hashlib, json, queue, socket, ssl, struct, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fake_dns import NameServer
@@ -64,6 +65,12 @@ ITEMS = [
         {'type': 'image', 'mediaType': 'image/jpeg', 'blob': JPEG_BLOB}]},
 ]
 
+# What the task says back, in pieces, a little at a time.
+REPLY = ('The fuses are **fine**, and here is why.\n\nEach one was checked in turn, and none of them has blown. '
+         'The readings are all where they should be, so nothing needs to change.')
+QUESTION = {'id': 'q1', 'revision': 1, 'sessionId': TASK, 'kind': 'question', 'state': 'open', 'text': 'Replace the old ones?', 'createdAt': 1,
+            'questions': [{'id': 'replace', 'question': 'Replace the old ones?', 'options': [{'label': 'Yes'}, {'label': 'Not yet'}]}]}
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -100,11 +107,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == f'/api/blobs/{JPEG_BLOB}':
             return self.respond(JPEG, 'image/jpeg')
         document = {
-            '/api/sessions': {'sessions': [SESSION]},
-            '/api/inbox': {'items': []},
+            '/api/sessions': {'sessions': [self.server.session]},
+            '/api/inbox': {'items': self.server.inbox},
             '/api/permissions': {'permissions': []},
             '/api/machines': {'machines': []},
-            f'/api/sessions/{TASK}/items': {'epoch': 1, 'headSeq': 2, 'hasMore': False, 'items': ITEMS},
+            f'/api/sessions/{TASK}/items': {'epoch': 1, 'headSeq': len(self.server.items), 'hasMore': False, 'items': self.server.items},
+            f'/api/sessions/{TASK}/commands': {'commands': []},
         }.get(path)
         if document is None:
             return self.respond(b'{"error":"not here"}', status=404)
@@ -113,20 +121,35 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.record('POST', self.path, body.decode(errors='replace'), self.authorized())
-        self.respond(b'{"blob":"feed"}' if self.path == '/api/blobs' else b'{}')
+        answer = {}
+        if self.path == '/api/blobs':
+            answer = {'blob': 'feed'}
+        if self.path == f'/api/sessions/{TASK}/commands':
+            sent = json.loads(body)
+            answer = {'id': f"c-{sent['clientMessageId']}", 'sessionId': TASK, 'kind': sent['kind'], 'state': 'accepted',
+                      'clientMessageId': sent['clientMessageId'], 'payload': sent['payload'], 'createdAt': 1}
+            if sent['kind'] == 'send':
+                threading.Thread(target=self.server.answer, args=(answer,), daemon=True).start()
+        self.respond(json.dumps(answer).encode())
 
     def events(self):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Transfer-Encoding', 'chunked')
         self.end_headers()
-        chunk = lambda text: self.wfile.write(f'{len(text):x}\r\n{text}\r\n'.encode())
+        def chunk(text):
+            raw = text.encode()
+            self.wfile.write(f'{len(raw):x}\r\n'.encode() + raw + b'\r\n')
+            self.wfile.flush()
+        said = self.server.listen('sessions=' in self.path)
         try:
             chunk('event: hello\ndata: {}\n\n')
-            self.wfile.flush()
-            while not self.server.done.wait(5):
-                chunk(': keep-alive\n\n')
-                self.wfile.flush()
+            while not self.server.done.is_set():
+                try:
+                    name, data = said.get(timeout=5)
+                    chunk(f'event: {name}\ndata: {json.dumps(data)}\n\n')
+                except queue.Empty:
+                    chunk(': keep-alive\n\n')
         except OSError:
             pass
         self.close_connection = True
@@ -242,6 +265,61 @@ class Server(ThreadingHTTPServer):
         self.done = threading.Event()
         self.lock = threading.Lock()
         self.requests = []
+        self.session = dict(SESSION)
+        self.items = list(ITEMS)
+        self.inbox = []
+        self.listeners = []
+        # What it has got as far as, for the test to take its pictures by.
+        self.writing = threading.Event()
+        self.written = threading.Event()
+
+    def listen(self, task):
+        said = queue.Queue()
+        with self.lock:
+            self.listeners.append((task, said))
+        return said
+
+    def say(self, name, data, lists=False):
+        """An event for the streams of the open task and, with `lists`, of the lists."""
+        with self.lock:
+            for task, said in self.listeners:
+                if task or lists:
+                    said.put((name, data))
+
+    def change_session(self, **fields):
+        self.session = {**self.session, **fields}
+        self.say('session', self.session, lists=True)
+
+    def answer(self, command):
+        """What a task does with a message: it takes it, thinks, writes, and finishes, and then asks something."""
+        seq = len(self.items) + 1
+        message = {'id': f'm{seq}', 'ord': seq, 'seq': seq, 'kind': 'userMessage', 'status': 'completed', 'origin': 'human',
+                   'clientMessageId': command['clientMessageId'], 'content': command['payload']['content']}
+        self.say('command', command)
+        self.change_session(state='running', activity='thinking', lifecycle='working', live=True)
+        self.items.append(message)
+        self.say('item', message)
+        time.sleep(1)
+        self.say('delta', {'session': TASK, 'stream': 'r', 'kind': 'reasoning', 'text': 'Going through them one by one.', 'off': 0})
+        time.sleep(0.5)
+        self.change_session(activity='responding')
+        self.writing.set()
+        for at in range(0, len(REPLY), 8):
+            self.say('delta', {'session': TASK, 'stream': 's', 'kind': 'text', 'text': REPLY[at:at + 8], 'off': at})
+            time.sleep(0.3)
+        seq = len(self.items) + 1
+        reply = {'id': f'i{seq}', 'ord': seq, 'seq': seq, 'kind': 'agentMessage', 'status': 'completed', 'streamId': 's',
+                 'content': [{'type': 'text', 'text': REPLY}]}
+        self.items.append(reply)
+        self.say('item', reply)
+        self.say('streamsEnded', {'streams': ['r', 's']})
+        self.change_session(state='idle', activity=None, lifecycle='done', headSeq=seq, finalItemId=reply['id'], reviewed=False)
+        self.written.set()
+
+    def ask(self):
+        """Asks a question, as a task's message to the Inbox does."""
+        self.inbox = [QUESTION]
+        self.say('inbox', {'id': QUESTION['id'], 'sessionId': TASK}, lists=True)
 
     def get_request(self):
         connection, peer = super().get_request()

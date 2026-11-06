@@ -6,6 +6,7 @@
 //! route of it opens, `handle` takes its controls' events, `news` hears the server, and `rows` is the list beside the page.
 mod composer;
 mod files;
+mod find;
 mod inbox;
 mod list;
 mod new_task;
@@ -13,6 +14,7 @@ mod questions;
 mod settings;
 mod task_view;
 mod tasks;
+mod transcript_view;
 mod webb;
 
 use alloc::{collections::BTreeMap, string::{String, ToString}, vec::Vec};
@@ -39,7 +41,7 @@ use task_view::TaskPage;
 use tasks::Tasks;
 use webb::Webb;
 
-pub use task_view::MAX_PICTURES;
+pub use transcript_view::MAX_PICTURES;
 
 pub const WIDTH: u32 = 800;
 pub const HEIGHT: u32 = 640;
@@ -90,6 +92,10 @@ struct Shared {
     random: fn() -> [u8; 16],
     /// Milliseconds since 1970, if this machine knows. Nothing that matters needs it: without it, nothing counts as old.
     clock: Option<fn() -> i64>,
+    /// Where this server is, to make a link for elsewhere.
+    origin: String,
+    /// The session whose event stream is open.
+    watching: Option<String>,
     /// Drafts, preferences and what's been seen.
     store: Store,
     /// Whether the window has the focus. Nothing counts as seen without it.
@@ -109,6 +115,13 @@ struct Shared {
 impl Shared {
     fn ask(&mut self, request: Request) {
         self.requests.push(request);
+    }
+    /// Has the event stream be this session's. There's one, for what's on show.
+    fn watch(&mut self, session: Option<&str>) {
+        if self.watching.as_deref() != session {
+            self.watching = session.map(str::to_string);
+            self.requests.push(Request::Watch(self.watching.clone()));
+        }
     }
     fn new_id(&self) -> String {
         uuid4((self.random)())
@@ -261,6 +274,8 @@ impl App {
                 requests: Vec::new(),
                 random,
                 clock: None,
+                origin: String::new(),
+                watching: None,
                 store: Store::in_memory(),
                 focused: true,
                 status,
@@ -285,7 +300,17 @@ impl App {
 
     /// The open task's text.
     pub fn transcript(&self) -> Id<Document> {
-        self.task.transcript
+        self.task.view.document
+    }
+
+    /// The view it scrolls in.
+    pub fn transcript_scroll(&self) -> Id<Scroll> {
+        self.task.view.scroll
+    }
+
+    /// Says where this server is, for links to copy.
+    pub fn set_origin(&mut self, origin: String) {
+        self.shared.origin = origin;
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
@@ -415,7 +440,11 @@ impl App {
             | News::TaskStale(_)
             | News::TaskReset(_)
             | News::Page { .. }
-            | News::CaughtUp { .. }) => self.task.take_news(ui, &mut self.shared, news),
+            | News::CaughtUp { .. }
+            | News::Delta(_)
+            | News::Streams { .. }
+            | News::StreamsEnded { .. }
+            | News::Command(_)) => self.task.take_news(ui, &mut self.shared, news),
             news => {
                 let shared = &mut self.shared;
                 self.task.news(ui, shared, &news);
@@ -553,11 +582,11 @@ impl App {
         let shared = &mut self.shared;
         self.task.set_showing(ui, shared, page == PAGE_TASK);
         match &route {
-            Route::Task { id, .. } => self.task.open(ui, shared, id),
+            Route::Task { id, item } => self.task.open(ui, shared, id, item.as_deref()),
             // It opens its task, where it's answered.
             Route::Permission(id) => {
                 if let Some(session) = shared.permissions.iter().find(|p| p.id == *id).map(|p| p.session.clone()) {
-                    self.task.open(ui, shared, &session);
+                    self.task.open(ui, shared, &session, None);
                 }
             }
             Route::Inbox(Some(id)) => self.inbox.show_item(ui, shared, id, self.list.into()),

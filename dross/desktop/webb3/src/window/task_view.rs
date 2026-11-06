@@ -1,63 +1,26 @@
-//! A task's page: its transcript, what it's waiting on, and the message box.
-use alloc::{collections::BTreeSet, string::{String, ToString}, vec::Vec};
-use super::{QUIET, Shared, truncated};
-use super::composer::Composer;
-use crate::api::{Item, Page, Permission, Session};
+//! A task's page: its heading, its conversation, what it's waiting on, and the message box.
+use alloc::{string::{String, ToString}, vec::Vec};
+use super::{QUIET, Shared, composer::{Attachment, Composer}, questions::QuestionForm, transcript_view::TranscriptView, truncated};
+use crate::api::{Permission, Session};
 use crate::endpoints::{Answer, Answers, Api};
-use crate::net::{News, PAGE, Request};
-use crate::transcript::{self, Pictures};
-use crate::m;
-use super::questions::QuestionForm;
-use oscar_text::Truncate;
+use crate::net::{News, Request};
+use crate::route::Route;
+use crate::rules::{self, machine_color};
+use crate::{m, words};
+use oscar_text::{Truncate, clean};
 use oscar_ui::{
-    AnyId, Backend, Event, Id, Key, Ui,
-    widgets::{Activated, Block, BlockRow, Button, Column, Document, Frame, Label, Picture, Row, Scroll, Section, Stack},
+    Alert, Answer as Said, Backend, Event, Id, OpenDialog, Ui,
+    widgets::{Align, Button, Column, Label, MenuButton, MenuEntry, MenuItem, Row, Stack},
 };
-use alloc::sync::Arc;
+use serde_json::Value;
 
-const MAX_ENTRIES: usize = 400;
-/// The most memory an open task's pictures may keep. Past this, the rest show by name.
-pub const MAX_PICTURES: usize = 64 << 20;
-/// The row that asks for earlier messages. Items' own keys come from the server and have an id in them.
-const OLDER: &str = "older";
-/// The note that history is being rebuilt, at the end of the transcript.
-const REBUILDING: &str = "rebuilding";
-/// How often to ask again while the server rebuilds a task's history.
-const PROJECTION_POLL: u64 = 2_000_000_000;
-/// How long a final reply stays in view before it counts as seen.
-const DWELL: u64 = 800_000_000;
-/// How often to look at whether it's in view, as nothing says when the user scrolls.
-const REVIEW_POLL: u64 = 200_000_000;
-
-struct Entry {
-    item: Item,
-    /// Whether it has a section in the document: some items have nothing to show.
-    shown: bool,
-}
-
-struct OpenTask {
-    id: String,
-    epoch: i64,
-    cursor: i64,
-    has_more: bool,
-    entries: Vec<Entry>,
-    /// The rows opened in this task.
-    opened: BTreeSet<String>,
-    pictures: Pictures,
-    /// What the pictures keep, in bytes.
-    picture_bytes: usize,
-    loaded: bool,
-    /// A catch-up is on its way, and whether another is wanted after it.
-    catching_up: bool,
-    again: bool,
-    /// The final reply reported as seen.
-    reviewed: Option<String>,
-    /// Its row, kept here as a list might not have it.
-    session: Option<Session>,
-    /// The server is rebuilding its history, and when to ask again.
-    rebuilding: bool,
-    poll_at: Option<u64>,
-}
+// What the task's menu says. Only this menu's window has these.
+const COMMAND_FIND: u32 = 0x5740_0001;
+const COMMAND_COPY_LINK: u32 = 0x5740_0002;
+const COMMAND_COPY_CONVERSATION: u32 = 0x5740_0003;
+const COMMAND_ARCHIVE: u32 = 0x5740_0004;
+/// How many things the line under the heading can say.
+const META_LABELS: usize = 9;
 
 /// One button on the permission strip.
 struct Allow {
@@ -68,106 +31,207 @@ struct Allow {
 
 pub(super) struct TaskPage {
     heading: Id<Label>,
-    pub(super) transcript: Id<Document>,
-    scroll: Id<Scroll>,
+    menu: Id<MenuButton>,
+    meta: [Id<Label>; META_LABELS],
+    /// Leads to who started the task.
+    origin: Id<Button>,
+    pub(super) view: TranscriptView,
     asks: Id<Column>,
     composer: Composer,
-    open: Option<OpenTask>,
     /// The permissions on the strip, in order, with the questions each asks.
     ask_ids: Vec<String>,
     ask_forms: Vec<QuestionForm>,
     ask_choices: Vec<(Id<Button>, Allow)>,
     ask_rows: Vec<Id<Column>>,
-    /// Whether its page is the one on show.
-    showing: bool,
-    /// When to look again at whether the final reply is in view, and how long it has been.
-    review_check: Option<u64>,
-    review_since: Option<u64>,
+    /// Asking whether to delete a VM along with its task.
+    archiving: Option<OpenDialog>,
 }
 
-/// Asks for the pictures of an item that haven't been asked for yet, unless they wouldn't fit.
-fn ask_for_pictures(open: &mut OpenTask, shared: &mut Shared, item: &Item) {
-    for blob in item.pictures() {
-        if !open.pictures.contains_key(blob) {
-            open.pictures.insert(blob.to_string(), None);
-            if open.picture_bytes < MAX_PICTURES {
-                shared.ask(Request::Image(blob.to_string()));
-            }
+/// A count as few characters as it can be.
+fn tokens(count: i64) -> String {
+    if count < 1000 {
+        return count.to_string();
+    }
+    if count < 1_000_000 {
+        return if count < 10_000 { format!("{}.{}k", count / 1000, count % 1000 / 100) } else { format!("{}k", (count + 500) / 1000) };
+    }
+    format!("{}.{}M", count / 1_000_000, count % 1_000_000 / 100_000)
+}
+
+/// A folder, with a home at its start said short.
+fn short_path(path: &str) -> String {
+    for prefix in ["/Users/", "/home/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return match rest.split_once('/') {
+                Some((_, under)) => format!("~/{under}"),
+                None => String::from("~"),
+            };
         }
+    }
+    path.to_string()
+}
+
+/// What's known of a task, in order, each with its color and what to say of it when the pointer rests on it. A permission
+/// that only asks questions isn't an approval.
+fn meta_of<B: Backend>(ui: &Ui<B>, session: &Session, asking: bool) -> [(String, Option<u32>, String); META_LABELS] {
+    let intl = ui.intl();
+    let status = rules::task_status(session);
+    let status_words = if asking && session.state == "awaitingApproval" {
+        intl.format(&m::needs_an_answer())
+    } else {
+        words::status(status).map_or(String::new(), |said| intl.format(&said))
+    };
+    let harness = match session.harness.as_deref() {
+        Some("claude") => "Claude",
+        Some("codex") => "Codex",
+        Some("pi") => "Pi",
+        Some(other) => other,
+        None => "",
+    };
+    let usage = &session.usage;
+    let count = |key: &str| usage.get(key).and_then(Value::as_i64);
+    let used = if count("outputTokens").is_some() {
+        let cached = count("cachedInputTokens");
+        let input = count("inputTokens").unwrap_or(0) + cached.unwrap_or(0) + count("cacheWriteTokens").unwrap_or(0);
+        let output = tokens(count("outputTokens").unwrap_or(0));
+        let said = match cached.filter(|_| input > 0) {
+            Some(cached) => m::tokens_cached(tokens(input).as_str(), output.as_str(), (100 * cached + input / 2) / input),
+            None => m::tokens_used(tokens(input).as_str(), output.as_str()),
+        };
+        intl.format(&said)
+    } else {
+        String::new()
+    };
+    let cost = usage.get("costUsd").and_then(Value::as_f64).map_or(String::new(), |cost| format!("${cost:.2}"));
+    let plain = |text: &str| (clean::block(text).into_owned(), None, String::new());
+    [
+        (status_words, Some(rules::status_color(session, status)), String::new()),
+        (clean::block(&session.machine).into_owned(), Some(machine_color(session.machine_color.as_deref())), String::new()),
+        plain(harness),
+        // A folder says more than a project's name, whose last part it usually is.
+        if session.cwd.is_empty() { plain(&session.project) } else { (clean::block(&short_path(&session.cwd)).into_owned(), None, session.cwd.clone()) },
+        plain(session.git_branch.as_deref().unwrap_or("")),
+        plain(session.model.as_deref().unwrap_or("")),
+        plain(&used),
+        plain(&cost),
+        plain(&context_metric(session, intl)),
+    ]
+}
+
+/// How much of the model's context the last prompt took, if the task has said of this model.
+fn context_metric(session: &Session, intl: &oscar_intl::Intl) -> String {
+    let reading = |key: &str| {
+        let reading = session.ext.get(key)?;
+        (reading.get("model")?.as_str()? == session.model.as_deref()?).then(|| reading.get("tokens")?.as_i64())?.filter(|t| *t > 0)
+    };
+    let (used, limit) = (reading("promptContext"), reading("modelContext"));
+    match (used, limit) {
+        (Some(used), Some(limit)) => intl.format(&m::context_percent(tokens(used).as_str(), tokens(limit).as_str(), (100 * used + limit / 2) / limit)),
+        (Some(used), None) => intl.format(&m::context_used(tokens(used).as_str(), "—")),
+        _ => String::new(),
     }
 }
 
 impl TaskPage {
     pub(super) fn build<B: Backend>(ui: &mut Ui<B>, pages: Id<Stack>) -> Self {
         let task = ui.add(pages, Column::new().gap(6));
-        let heading = ui.add(task, Label::plain("").truncate(Truncate::End));
-        let frame = ui.add(task, Frame::sunken());
-        ui.set_flex(frame, 1);
-        let scroll = ui.add(frame, Scroll::new().follow_end());
-        let transcript = ui.add(scroll, Document::new());
+        let head = ui.add(task, Row::new().gap(4).align(Align::Center));
+        let heading = ui.add(head, Label::plain("").truncate(Truncate::End));
+        ui.set_flex(heading, 1);
+        let entries = vec![
+            MenuEntry::Item(MenuItem::new(m::find(), COMMAND_FIND)),
+            MenuEntry::Item(MenuItem::new(m::copy_conversation(), COMMAND_COPY_CONVERSATION)),
+            MenuEntry::Item(MenuItem::new(m::copy_link(), COMMAND_COPY_LINK)),
+            MenuEntry::Item(MenuItem::new(m::archive(), COMMAND_ARCHIVE)),
+        ];
+        let menu = ui.add(head, MenuButton::new(m::task_menu(), entries));
+        let line = ui.add(task, Row::new().wrap().gap(8));
+        let meta = core::array::from_fn(|_| {
+            let label = ui.add(line, Label::plain("").color(QUIET));
+            ui.set_visible(label, false);
+            label
+        });
+        let origin = ui.add(line, Button::plain("").link());
+        ui.set_visible(origin, false);
+        let view = TranscriptView::build(ui, task);
         let asks = ui.add(task, Column::new().gap(4));
         let composer = Composer::build(ui, task);
         Self {
             heading,
-            transcript,
-            scroll,
+            menu,
+            meta,
+            origin,
+            view,
             asks,
             composer,
-            open: None,
             ask_ids: Vec::new(),
             ask_forms: Vec::new(),
             ask_choices: Vec::new(),
             ask_rows: Vec::new(),
-            showing: false,
-            review_check: None,
-            review_since: None,
+            archiving: None,
         }
     }
 
     /// The task open here, shown or not.
     pub(super) fn open_id(&self) -> Option<&str> {
-        self.open.as_ref().map(|o| o.id.as_str())
+        self.view.open_id()
     }
 
     pub(super) fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
+        if let Some(dialog) = &self.archiving
+            && let Some(answer) = dialog.handle(&event)
+        {
+            dialog.close(ui);
+            self.archiving = None;
+            if answer == Said::Confirm {
+                self.archive(shared);
+            }
+            return true;
+        }
         if self.ask_forms.iter_mut().any(|form| form.handle(ui, shared, event)) {
             return true;
         }
         if self.composer.handle(ui, shared, event) {
-            self.look_at_sent(ui);
+            self.show_sent(ui, shared);
             return true;
         }
         match event {
-            Event::UnhandledKey { key: Key::PageUp, .. } if self.showing => {
-                ui.update(self.scroll, |scroll, cx| scroll.page(cx, -1));
+            Event::Activated(id) if id == self.origin => {
+                let session = self.view.session();
+                if let Some(id) = session.and_then(|s| s.launched_by.as_ref().or(s.parent_id.as_ref())) {
+                    shared.go_to(Route::task(id));
+                }
             }
-            Event::UnhandledKey { key: Key::PageDown, .. } if self.showing => {
-                ui.update(self.scroll, |scroll, cx| scroll.page(cx, 1));
+            Event::Command(COMMAND_FIND) => self.view.show_find(ui),
+            Event::Command(COMMAND_COPY_LINK) => {
+                if let Some(id) = self.open_id() {
+                    let link = format!("{}{}", shared.origin, Route::task(id).to_hash());
+                    ui.update(self.menu, |_, cx| cx.set_clipboard(&link));
+                    shared.say(ui, m::link_copied());
+                }
             }
-            Event::Activated(id) => return self.activated(ui, shared, id),
-            _ => return false,
+            Event::Command(COMMAND_COPY_CONVERSATION) => {
+                let text = self.view.conversation_text(ui);
+                ui.update(self.menu, |_, cx| cx.set_clipboard(&text));
+                shared.say(ui, m::conversation_copied());
+            }
+            Event::Command(COMMAND_ARCHIVE) => self.ask_archive(ui, shared),
+            event => {
+                let used = self.view.handle(ui, shared, event) || self.activated(ui, shared, event);
+                if used {
+                    self.take_restored(ui, shared);
+                }
+                if self.view.take_find_closed() {
+                    ui.focus(self.composer.input());
+                }
+                return used;
+            }
         }
         true
     }
 
-    /// What's just been sent shows at the end, so that's where to look.
-    fn look_at_sent<B: Backend>(&mut self, ui: &mut Ui<B>) {
-        while let Some(sent) = self.composer.take_sent() {
-            if self.open_id() == Some(sent.session.as_str()) {
-                ui.update(self.scroll, |scroll, cx| scroll.scroll_to(cx, u32::MAX));
-            }
-        }
-    }
-
-    fn activated<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: AnyId) -> bool {
-        if id == self.transcript {
-            match ui.update(self.transcript, |document, _| document.take_activated()).flatten() {
-                Some(Activated::Row(key)) => self.use_row(ui, shared, key),
-                Some(Activated::Link(url)) => shared.follow(ui, self.transcript, &url),
-                Some(Activated::Image(_)) | None => {}
-            }
-            return true;
-        }
+    fn activated<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
+        let Event::Activated(id) = event else { return false };
         if let Some((_, allow)) = self.ask_choices.iter().find(|(b, _)| id == *b) {
             let (permission, kind) = (allow.id.clone(), allow.kind.clone());
             let questions = shared.permissions.iter().find(|p| p.id == permission).map_or(Vec::new(), |p| p.questions.clone());
@@ -184,220 +248,100 @@ impl TaskPage {
         false
     }
 
+    /// Archiving a task on a VM deletes the VM, so that's asked first.
+    fn ask_archive<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        let Some(session) = self.view.session() else { return };
+        let vm = shared.machines.iter().find(|machine| Some(&machine.id) == session.machine_id.as_ref()).and_then(|machine| machine.vm.as_ref());
+        if !session.archived && vm.is_some_and(|vm| matches!(vm.state.as_str(), "creating" | "ready")) {
+            self.archiving = Alert::new(m::archive(), m::archive_vm_warning()).destructive(m::archive()).open(ui).ok();
+        } else {
+            self.archive(shared);
+        }
+    }
+
+    fn archive(&mut self, shared: &mut Shared) {
+        if let Some(session) = self.view.session() {
+            shared.ask(Request::Api(Api::Archive { session: session.id.clone(), archived: !session.archived }));
+        }
+    }
+
+    /// A send that was taken back goes in the message box, before what's there.
+    fn take_restored<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        if let Some(send) = self.view.take_restored() {
+            let files = send.content().iter().filter_map(Attachment::from_part).collect();
+            self.composer.restore(ui, shared, &send.text(), files);
+        }
+    }
+
+    /// What the message box has just sent shows as on its way.
+    fn show_sent<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        while let Some(sent) = self.composer.take_sent() {
+            if self.open_id() == Some(sent.session.as_str()) {
+                self.view.sending(ui, shared, sent.payload, &sent.client_id);
+            }
+        }
+    }
+
     /// What's only about the open task.
     pub(super) fn take_news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: News) {
-        match news {
-            News::Image { blob, picture } => {
-                self.composer.news(ui, shared, &News::Image { blob: blob.clone(), picture: picture.clone() });
-                self.picture_arrived(ui, blob, picture);
-            }
-            News::Item(session, item) => {
-                if self.open.as_ref().is_some_and(|o| o.id == session && o.loaded) {
-                    if let Some(open) = &mut self.open {
-                        open.cursor = open.cursor.max(item.seq);
-                    }
-                    self.upsert(ui, shared, item);
-                    self.mark_reviewed(ui);
-                }
-            }
-            News::TaskStale(session) => self.catch_up(shared, &session),
-            News::TaskReset(session) => {
-                if self.open.as_ref().is_some_and(|o| o.id == session) {
-                    shared.ask(Request::Open(session));
-                }
-            }
-            News::Page { session, page, older } => self.page(ui, shared, &session, page, older),
-            News::CaughtUp { session, page, count } => self.caught_up(ui, shared, &session, page, count),
-            _ => {}
-        }
+        self.composer.news(ui, shared, &news);
+        self.view.take_news(ui, shared, news);
+        self.take_restored(ui, shared);
+        self.show_sent(ui, shared);
     }
 
     /// What everyone hears.
     pub(super) fn news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: &News) {
         self.composer.news(ui, shared, news);
-        self.look_at_sent(ui);
+        if let News::SendFailed { client_id, .. } | News::SendRefused { client_id, .. } = news {
+            self.view.send_failed(ui, shared, client_id);
+        }
+        self.view.news(ui, shared, news);
+        self.take_restored(ui, shared);
+        self.show_sent(ui, shared);
         match news {
             News::Lists { .. } => {
                 self.update_open_task(ui, shared);
                 self.update_asks(ui, shared);
             }
-            News::Session(_) | News::Answer(Answer::Session(_)) => self.update_open_task(ui, shared),
+            News::Session(_) | News::Answer(Answer::Session(_) | Answer::Command(_) | Answer::Commands { .. }) => self.update_open_task(ui, shared),
             _ => {}
         }
     }
 
     pub(super) fn wake_at(&self) -> Option<u64> {
-        [self.review_check, self.open.as_ref().and_then(|open| open.poll_at), self.composer.wake_at()].into_iter().flatten().min()
+        [self.view.wake_at(), self.composer.wake_at()].into_iter().flatten().min()
     }
 
     pub(super) fn tick<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, now: u64) {
+        self.view.tick(ui, shared, now);
         self.composer.tick(ui, shared, now);
-        if let Some(open) = &mut self.open
-            && open.poll_at.is_some_and(|at| at <= now)
-        {
-            open.poll_at = None;
-            shared.ask(Request::Open(open.id.clone()));
-        }
-        if self.review_check.is_some_and(|at| at <= now) {
-            self.look_for_review(ui, shared, now);
-        }
     }
 
-    pub(super) fn set_showing<B: Backend>(&mut self, ui: &Ui<B>, shared: &mut Shared, showing: bool) {
-        self.showing = showing;
-        self.note_seen(shared);
-        self.mark_reviewed(ui);
+    pub(super) fn set_showing<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, showing: bool) {
+        self.view.set_showing(ui, shared, showing);
     }
 
     pub(super) fn focus_changed<B: Backend>(&mut self, ui: &Ui<B>, shared: &Shared) {
-        if !shared.focused {
-            self.review_since = None;
-        }
-        self.mark_reviewed(ui);
-    }
-
-    /// The final reply that hasn't been reported as seen, if the task has finished with it: text it shows while still
-    /// working isn't its final reply.
-    fn review_target(&self) -> Option<(String, String)> {
-        let open = self.open.as_ref()?;
-        let session = open.session.as_ref()?;
-        if !open.loaded || session.reviewed || session.is_busy() {
-            return None;
-        }
-        let item = session.final_item.as_ref().filter(|item| open.reviewed.as_ref() != Some(*item))?;
-        open.entries.iter().any(|e| e.shown && e.item.id == *item).then(|| (session.id.clone(), item.clone()))
-    }
-
-    /// Whether there's a reply to watch for. Looks soon if so.
-    fn mark_reviewed<B: Backend>(&mut self, ui: &Ui<B>) {
-        if self.review_target().is_none() {
-            self.review_check = None;
-            self.review_since = None;
-        } else if self.review_check.is_none() {
-            self.review_check = Some(ui.backend().now());
-        }
-    }
-
-    /// A final reply counts as seen only once its task's page has been on show, in the focused window, with the end of
-    /// the transcript in view, for a moment. A row in a list or a task behind another page doesn't count. With nothing to
-    /// say where one section of a document is, this asks for the end of it all, which a reply followed by anything else
-    /// asks too much of.
-    fn look_for_review<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, now: u64) {
-        let Some((session, item)) = self.review_target() else {
-            self.review_check = None;
-            self.review_since = None;
-            return;
-        };
-        let in_view = self.showing && shared.focused && ui.get(self.scroll).is_some_and(Scroll::at_end);
-        if !in_view {
-            self.review_since = None;
-        } else if now.saturating_sub(*self.review_since.get_or_insert(now)) >= DWELL {
-            if let Some(open) = &mut self.open {
-                open.reviewed = Some(item.clone());
-            }
-            self.review_since = None;
-            self.review_check = None;
-            shared.ask(Request::Reviewed { session, item });
-            return;
-        }
-        self.review_check = Some(now + REVIEW_POLL);
-    }
-
-    /// While a task is on show, what it has done is seen.
-    fn note_seen(&self, shared: &mut Shared) {
-        if self.showing
-            && let Some(session) = self.open.as_ref().and_then(|open| open.session.as_ref())
-        {
-            shared.store.set_seen(&session.id, session.last_activity_at.unwrap_or(0));
-        }
-    }
-
-    /// A picture came, or won't. Everything that shows it changes, and what's in view stays.
-    fn picture_arrived<B: Backend>(&mut self, ui: &mut Ui<B>, blob: String, picture: Option<Arc<Picture>>) {
-        let Some(open) = &mut self.open else { return };
-        // One asked for by a task that has since closed.
-        if !open.pictures.contains_key(&blob) {
-            return;
-        }
-        let Some(picture) = picture else { return };
-        let size = picture.pixels().len() * 4;
-        if open.picture_bytes + size > MAX_PICTURES {
-            return;
-        }
-        open.picture_bytes += size;
-        open.pictures.insert(blob.clone(), Some(picture));
-        let changed: Vec<Section> = open
-            .entries
-            .iter()
-            .filter(|e| e.shown && e.item.pictures().contains(&blob.as_str()))
-            .filter_map(|e| transcript::section(&e.item, &open.opened, &open.pictures, ui.intl()))
-            .collect();
-        for section in changed {
-            ui.update(self.scroll, |scroll, cx| scroll.hold_position(cx));
-            ui.update(self.transcript, |document, _| document.set_section(section));
-        }
-    }
-
-    fn use_row<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, key: String) {
-        let Some(open) = &mut self.open else { return };
-        if key == OLDER {
-            if let Some(first) = open.entries.first() {
-                shared.ask(Request::Older(open.id.clone(), first.item.ord));
-            }
-            return;
-        }
-        if !open.opened.remove(&key) {
-            open.opened.insert(key.clone());
-        }
-        let Some((item, _)) = key.rsplit_once('#') else { return };
-        let Some(entry) = open.entries.iter().find(|e| e.item.id == item) else { return };
-        let section = transcript::section(&entry.item, &open.opened, &open.pictures, ui.intl());
-        if let Some(section) = section {
-            ui.update(self.transcript, |document, _| document.set_section(section));
-        }
+        self.view.focus_changed(ui, shared);
     }
 
     /// Closes the open task, which nothing shows any more. Its draft stays with it.
     pub(super) fn leave<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
-        if self.open.take().is_some() {
-            ui.update(self.transcript, |document, _| document.clear());
+        if self.open_id().is_some() {
+            self.view.leave(ui, shared);
             self.composer.leave(ui);
-            self.review_check = None;
-            self.review_since = None;
-            shared.ask(Request::ForgetImages);
-            shared.ask(Request::Watch(None));
         }
     }
 
-    pub(super) fn open<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str) {
-        if self.open.as_ref().is_some_and(|o| o.id == id) {
+    pub(super) fn open<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str, item: Option<&str>) {
+        if self.open_id() == Some(id) {
+            self.view.open(ui, shared, id, item);
             return;
         }
         self.leave(ui, shared);
-        self.open = Some(OpenTask {
-            id: id.to_string(),
-            epoch: 0,
-            cursor: 0,
-            has_more: false,
-            entries: Vec::new(),
-            opened: BTreeSet::new(),
-            pictures: Pictures::new(),
-            picture_bytes: 0,
-            loaded: false,
-            catching_up: false,
-            again: false,
-            reviewed: None,
-            session: shared.session(id).cloned(),
-            rebuilding: false,
-            poll_at: None,
-        });
+        self.view.open(ui, shared, id, item);
         self.composer.open(ui, shared, id);
-        shared.ask(Request::Open(id.to_string()));
-        shared.ask(Request::Watch(Some(id.to_string())));
-        // A link can lead to a task no list has.
-        if shared.session(id).is_none() {
-            shared.ask(Request::Api(Api::Session(id.to_string())));
-        }
         self.update_open_task(ui, shared);
         self.update_asks(ui, shared);
         ui.focus(self.composer.input());
@@ -405,32 +349,47 @@ impl TaskPage {
 
     /// The open task's heading and what can be done to it.
     fn update_open_task<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
-        let Some(open) = &mut self.open else { return };
-        if let Some(session) = shared.session(&open.id) {
-            open.session = Some(session.clone());
-        }
-        let session = open.session.as_ref();
+        self.view.session_changed(ui, shared);
+        let session = self.view.session();
         let label = session.map_or(String::new(), Session::label);
+        let mut permissions = shared.permissions.iter().filter(|p| session.is_some_and(|s| s.id == p.session)).peekable();
+        let asking = permissions.peek().is_some() && permissions.all(|p| !p.questions.is_empty());
+        let meta = session.map(|session| meta_of(ui, session, asking));
+        let origin = session.and_then(|s| match (&s.launched_by, &s.parent_id) {
+            (Some(_), _) => Some(s.launched_by_number.filter(|n| *n != 0).map_or_else(m::started_by_task, m::started_by_number)),
+            (None, Some(_)) => Some(m::parent_session()),
+            (None, None) => None,
+        });
+        let archived = session.is_some_and(|s| s.archived);
         ui.update(self.heading, |heading, _| heading.set_plain(label));
-        self.composer.set_session(ui, shared, session);
-        if let Some(session) = session
-            && open.epoch != 0
-            && session.epoch != 0
-            && session.epoch != open.epoch
-        {
-            let (id, epoch) = (session.id.clone(), session.epoch);
-            shared.ask(Request::Open(id));
-            open.epoch = epoch;
+        for (at, label) in self.meta.iter().enumerate() {
+            let (text, color, tip) = meta.as_ref().map_or((String::new(), None, String::new()), |all| all[at].clone());
+            ui.set_visible(*label, !text.is_empty());
+            ui.update(*label, |label, _| {
+                label.set_plain(text);
+                label.set_color(color.unwrap_or(QUIET));
+                label.set_tooltip(tip);
+            });
         }
-        self.note_seen(shared);
-        self.mark_reviewed(ui);
+        ui.set_visible(self.origin, origin.is_some());
+        if let Some(words) = origin {
+            ui.update(self.origin, |button, _| button.set_message(words));
+        }
+        let entries = vec![
+            MenuEntry::Item(MenuItem::new(m::find(), COMMAND_FIND)),
+            MenuEntry::Item(MenuItem::new(m::copy_conversation(), COMMAND_COPY_CONVERSATION)),
+            MenuEntry::Item(MenuItem::new(m::copy_link(), COMMAND_COPY_LINK)),
+            MenuEntry::Item(MenuItem::new(if archived { m::unarchive() } else { m::archive() }, COMMAND_ARCHIVE)),
+        ];
+        ui.update(self.menu, |menu, cx| menu.set_entries(cx, entries));
+        self.composer.set_session(ui, shared, session);
     }
 
-    /// Permissions the open task is waiting on, above its message box. Left alone while they're the same, so that what's
-    /// being typed into one stays.
+    /// Permissions the open task is waiting on with no questions, above its message box. Those with questions are answered
+    /// in the conversation. Left alone while they're the same, so that what's being typed into one stays.
     fn update_asks<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
-        let pending: Vec<Permission> = match &self.open {
-            Some(open) => shared.permissions.iter().filter(|p| p.session == open.id).cloned().collect(),
+        let pending: Vec<Permission> = match self.open_id() {
+            Some(open) => shared.permissions.iter().filter(|p| p.session == open && p.questions.is_empty()).cloned().collect(),
             None => Vec::new(),
         };
         if pending.iter().map(|p| &p.id).eq(self.ask_ids.iter()) {
@@ -463,149 +422,5 @@ impl TaskPage {
             }
             self.ask_rows.push(row);
         }
-    }
-
-    fn catch_up(&mut self, shared: &mut Shared, session: &str) {
-        let Some(open) = &mut self.open else { return };
-        if open.id != session || !open.loaded {
-            return;
-        }
-        if open.catching_up {
-            open.again = true;
-        } else {
-            open.catching_up = true;
-            shared.ask(Request::CatchUp(session.to_string(), open.cursor));
-        }
-    }
-
-    fn page<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, session: &str, page: Page, older: bool) {
-        let Some(open) = &mut self.open else { return };
-        if open.id != session {
-            return;
-        }
-        if page.projecting && !older {
-            // What's there stays until the server has it all. With nothing there, show what it has so far: no cursor is
-            // kept from it, and the finished page replaces it.
-            open.poll_at = Some(ui.backend().now() + PROJECTION_POLL);
-            let notice = !open.rebuilding || open.entries.is_empty();
-            open.rebuilding = true;
-            if open.entries.is_empty() {
-                open.has_more = page.has_more;
-                self.render_all(ui, shared, page.items);
-            }
-            if notice {
-                let block = Block::plain(ui.intl().format(&m::loading_history()));
-                let section = Section { key: REBUILDING.to_string(), blocks: vec![block] };
-                ui.update(self.transcript, |document, _| document.set_section(section));
-            }
-            return;
-        }
-        if !older {
-            open.rebuilding = false;
-            open.poll_at = None;
-            open.entries.clear();
-        }
-        open.epoch = page.epoch;
-        open.has_more = page.has_more;
-        if !older {
-            open.cursor = page.head_seq;
-            open.loaded = true;
-        }
-        let keep: Vec<Entry> = core::mem::take(&mut open.entries);
-        let mut items: Vec<Item> = page.items;
-        items.extend(keep.into_iter().map(|e| e.item));
-        items.sort_by_key(|i| i.ord);
-        items.dedup_by(|a, b| a.id == b.id);
-        self.render_all(ui, shared, items);
-        self.update_open_task(ui, shared);
-    }
-
-    fn caught_up<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, session: &str, page: Page, count: usize) {
-        let Some(open) = &mut self.open else { return };
-        if open.id != session {
-            return;
-        }
-        open.catching_up = false;
-        if page.epoch != open.epoch {
-            open.epoch = page.epoch;
-            shared.ask(Request::Open(session.to_string()));
-            return;
-        }
-        if page.projecting {
-            shared.ask(Request::Open(session.to_string()));
-            return;
-        }
-        let high = page.items.iter().map(|i| i.seq).max().unwrap_or(open.cursor);
-        open.cursor = if count < PAGE { page.head_seq.max(high) } else { high };
-        let again = core::mem::take(&mut open.again) || count >= PAGE;
-        for item in page.items {
-            self.upsert(ui, shared, item);
-        }
-        if again {
-            self.catch_up(shared, session);
-        }
-        self.mark_reviewed(ui);
-    }
-
-    /// Replaces what's shown with these items, in order. What's in view stays in view.
-    fn render_all<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, mut items: Vec<Item>) {
-        let Some(open) = &mut self.open else { return };
-        if items.len() > MAX_ENTRIES {
-            items.drain(..items.len() - MAX_ENTRIES);
-            open.has_more = true;
-        }
-        let mut sections = Vec::with_capacity(items.len() + 1);
-        if open.has_more {
-            let block = Block {
-                row: Some(BlockRow { key: OLDER.to_string(), open: None }),
-                ..Block::plain(ui.intl().format(&m::older()))
-            };
-            sections.push(Section { key: OLDER.to_string(), blocks: vec![block] });
-        }
-        let mut entries = Vec::with_capacity(items.len());
-        for item in items {
-            ask_for_pictures(open, shared, &item);
-            let section = transcript::section(&item, &open.opened, &open.pictures, ui.intl());
-            entries.push(Entry { item, shown: section.is_some() });
-            sections.extend(section);
-        }
-        open.entries = entries;
-        ui.update(self.scroll, |scroll, cx| scroll.hold_position(cx));
-        ui.update(self.transcript, |document, _| document.set_sections(sections));
-    }
-
-    /// Adds an item or changes the one it updates.
-    fn upsert<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, item: Item) {
-        let Some(open) = &mut self.open else { return };
-        ask_for_pictures(open, shared, &item);
-        if let Some(at) = open.entries.iter().position(|e| e.item.id == item.id) {
-            let entry = &mut open.entries[at];
-            let same = entry.item.body == item.body;
-            entry.item = item;
-            if same {
-                return;
-            }
-            let section = transcript::section(&entry.item, &open.opened, &open.pictures, ui.intl());
-            // A section keeps its place when it changes, but it has no place to start from.
-            if let Some(section) = section.filter(|_| entry.shown) {
-                ui.update(self.transcript, |document, _| document.set_section(section));
-            } else {
-                let items: Vec<Item> = open.entries.iter().map(|e| e.item.clone()).collect();
-                self.render_all(ui, shared, items);
-            }
-            return;
-        }
-        if open.entries.last().is_none_or(|e| e.item.ord < item.ord) && open.entries.len() < MAX_ENTRIES {
-            let section = transcript::section(&item, &open.opened, &open.pictures, ui.intl());
-            open.entries.push(Entry { item, shown: section.is_some() });
-            if let Some(section) = section {
-                ui.update(self.transcript, |document, _| document.set_section(section));
-            }
-            return;
-        }
-        let mut items: Vec<Item> = open.entries.iter().map(|e| e.item.clone()).collect();
-        items.push(item);
-        items.sort_by_key(|i| i.ord);
-        self.render_all(ui, shared, items);
     }
 }

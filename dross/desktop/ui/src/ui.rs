@@ -48,6 +48,8 @@ pub enum Event {
     RowToggled(AnyId, usize),
     /// The caret or selection moved in a rich editor.
     Selected(AnyId),
+    /// A scroll view that asks with `Scroll::report_scrolling` moved.
+    Scrolled(AnyId),
     /// The other mouse button was pressed on a control, at this point in it: on this row, in a list.
     ContextMenu {
         id: AnyId,

@@ -79,6 +79,11 @@ fn click(ui: &mut Ui<Headless>, name: &str) {
 fn field(ui: &mut Ui<Headless>, name: &str) -> String {
     ui.find(Role::TextField, name).unwrap_or_else(|| panic!("no field {name}")).value
 }
+/// The open task's text.
+fn transcript(ui: &mut Ui<Headless>) -> String {
+    ui.frame().unwrap();
+    ui.describe().into_iter().find(|info| info.role == Role::Document).expect("a transcript").value
+}
 fn has_label(ui: &mut Ui<Headless>, name: &str) -> bool {
     ui.frame().unwrap();
     ui.find(Role::Label, name).is_some()
@@ -824,6 +829,48 @@ fn a_paste_opens_to_read_and_copy() {
 fn attached(owner: &str, path: &str, media_type: &str, size: u64, picture: bool) -> News {
     let picture = picture.then(|| std::sync::Arc::new(oscar_ui::widgets::Picture::new(4, 2, vec![0xff0000; 8]).unwrap()));
     News::Attached(Attached { owner: owner.into(), path: path.into(), media_type: media_type.into(), size, picture })
+}
+
+#[test]
+fn what_is_sent_shows_at_once_and_goes_if_it_was_refused() {
+    let (mut ui, mut app) = a_task();
+    type_text(&mut ui, "on its way");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Send");
+    let requests = pump(&mut ui, &mut app);
+    let [Request::Send { client_id, .. }] = requests.as_slice() else { panic!("{requests:?}") };
+    assert!(transcript(&mut ui).contains("on its way"));
+    app.news(&mut ui, News::SendRefused { session: "a".into(), client_id: client_id.clone(), why: "no".into() });
+    assert!(!transcript(&mut ui).contains("on its way"));
+}
+
+#[test]
+fn a_message_taken_back_brings_its_files_and_they_need_not_go_up_again() {
+    let (mut ui, mut app) = opened();
+    let mut row = session("a", "running");
+    row["control"]["can"]["unsend"] = json!(true);
+    app.news(&mut ui, lists(vec![row], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    let send = |state: &str| command(json!({"id": "c", "sessionId": "a", "kind": "send", "state": state, "clientMessageId": "m", "createdAt": 200, "payload": {"delivery": "auto", "content": [
+        {"type": "file", "blob": "b1", "mediaType": "application/pdf", "name": "b.pdf"}, {"type": "text", "text": "Take back"}]}}));
+    app.news(&mut ui, News::Command(send("accepted")));
+    ui.frame().unwrap();
+    let info = ui.describe().into_iter().find(|info| info.role == Role::Document).unwrap();
+    let controls = ui.get(app.transcript()).unwrap().controls();
+    let at = controls.iter().position(|control| control == "Unsend").unwrap_or_else(|| panic!("{controls:?}"));
+    ui.invoke(info.id, Action::Choose(at));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Command(send("canceled")));
+    pump(&mut ui, &mut app);
+    assert_eq!(field(&mut ui, "Message"), "Take back");
+    assert!(has_label(&mut ui, "b.pdf"));
+    assert!(has_label(&mut ui, "Attached"));
+    click(&mut ui, "Send");
+    let requests = pump(&mut ui, &mut app);
+    let [Request::SendMessage { payload, .. }] = requests.as_slice() else { panic!("{requests:?}") };
+    assert_eq!(payload["content"][0], json!({"type": "file", "blob": "b1", "mediaType": "application/pdf", "name": "b.pdf"}));
+    assert_eq!(payload["content"][1]["text"], "Take back");
 }
 
 #[test]

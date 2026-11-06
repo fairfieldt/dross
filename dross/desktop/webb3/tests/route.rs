@@ -7,6 +7,10 @@ fn links_open_what_they_name() {
     let cases = [
         ("#/", Route::Inbox(None)),
         ("#/?item=i1", Route::Inbox(id("i1"))),
+        ("#/?item=i:i1", Route::Inbox(id("i1"))),
+        ("#/?item=c:i1", Route::Inbox(id("i1"))),
+        ("#/?item=p:r1", Route::Permission("r1".into())),
+        ("#/inbox/i1", Route::Inbox(id("i1"))),
         ("https://webb3.example/#/?item=i1", Route::Inbox(id("i1"))),
         ("#/s/claude%3A12", Route::task("claude:12")),
         ("#/s/a?item=x%20y", Route::Task { id: "a".into(), item: id("x y") }),

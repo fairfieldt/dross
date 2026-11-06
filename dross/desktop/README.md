@@ -72,7 +72,7 @@ session supervisor
 | `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
 | `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
-| `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
+| `webb3/` | A webb3 client: tasks with live transcripts, inbox, new tasks; native program with plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
@@ -187,7 +187,7 @@ ui-native/test-qemu.py --scrawl  # Scrawl: types, formats, uses the menus and sa
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
-ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --webb3  # native webb3 against a fake server that answers as a task writes; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot and attaching a file from the disk; also needs debugfs
 ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl

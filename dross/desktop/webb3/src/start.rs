@@ -39,21 +39,8 @@ impl SavedStart {
     }
     /// The little that a restart knows of its command, until it's read again.
     pub fn tracker(&self) -> Option<StartTracker> {
-        let id = self.command.clone()?;
-        Some(StartTracker::new(Command {
-            id,
-            session_id: None,
-            machine_id: None,
-            kind: String::new(),
-            state: String::new(),
-            error: None,
-            client_message_id: Some(self.client_id.clone()),
-            payload: Value::Null,
-            result: None,
-            result_item_id: None,
-            sender: None,
-            created_at: None,
-        }))
+        let command = serde_json::json!({"id": self.command.as_ref()?, "clientMessageId": self.client_id});
+        Command::parse(&command).map(StartTracker::new)
     }
 }
 

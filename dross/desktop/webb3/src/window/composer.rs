@@ -11,6 +11,7 @@ use crate::api::{AgentModels, Command, Session};
 use crate::endpoints::{Answer, Api, Message, OutPart, TaskOptions};
 use crate::net::{Attached, FileProblem, News, Request, is_inline_image};
 use crate::pastes::{self, Expansion, Size};
+use crate::pending::stop_pending;
 use crate::rules::{ComposerRules, composer};
 use crate::task_settings::{Settings, efforts_of, match_model, model_info, patch, session_settings};
 use crate::{image, m};
@@ -65,10 +66,20 @@ impl Attachment {
             picture: None,
         })
     }
-    /// One from the server's copy of what was sent.
-    #[allow(dead_code)] // The transcript's Unsend.
-    pub(super) fn on_server(name: String, media_type: String, blob: String) -> Self {
-        Self { name, media_type, size: 0, path: None, blob: Some(blob), picture: None }
+    /// One from what was sent, which only the server has now.
+    pub(super) fn from_part(part: &Value) -> Option<Self> {
+        let text = |key: &str| part.get(key).and_then(Value::as_str).map(str::to_string);
+        if !matches!(part.get("type")?.as_str()?, "image" | "file") {
+            return None;
+        }
+        Some(Self {
+            name: text("name").unwrap_or_else(|| "file".to_string()),
+            media_type: text("mediaType").unwrap_or_else(|| "application/octet-stream".to_string()),
+            size: 0,
+            path: None,
+            blob: Some(text("blob")?),
+            picture: None,
+        })
     }
     fn part(&self, blob: String) -> OutPart {
         let (name, media_type) = (Some(self.name.clone()), self.media_type.clone());
@@ -415,10 +426,9 @@ impl Editor {
         Some(Uploads::new(self.key.as_deref()?, self.files.clone()))
     }
     /// A message taken back: its words go before what's there, and its files before these.
-    #[allow(dead_code)] // The transcript's Unsend.
     pub(super) fn restore<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, words: &str, files: Vec<Attachment>) {
         let there = self.text(ui);
-        let text = if there.is_empty() { words.to_string() } else { format!("{words}\n\n{there}") };
+        let text = if there.trim().is_empty() { words.to_string() } else { format!("{words}\n\n{there}") };
         ui.update(self.input, |input, cx| input.set_text(cx, &text));
         for file in &files {
             if let (true, Some(blob)) = (image::readable(&file.media_type), &file.blob) {
@@ -780,10 +790,10 @@ struct Flight {
 }
 
 /// A message on its way, so that what shows the task can show it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Sent {
     pub(super) session: String,
-    pub(super) text: String,
+    pub(super) payload: Value,
     pub(super) client_id: String,
 }
 
@@ -812,9 +822,8 @@ pub(super) struct Composer {
     /// The task open, and its row if it's been heard of.
     open: Option<String>,
     session: Option<Session>,
+    /// What it's been sent, newest first, as far as what shows the task has asked.
     commands: Vec<Command>,
-    /// Whether its commands have been asked for.
-    asked_commands: bool,
     flights: Vec<Flight>,
     /// Until when Stop waits, and the id of the last Stop.
     stop_guard: Option<u64>,
@@ -834,13 +843,6 @@ pub(super) struct Composer {
 fn offered<'a>(shared: &'a Shared, session: &Session) -> Option<&'a AgentModels> {
     let machine = shared.machines.iter().find(|machine| Some(&machine.id) == session.machine_id.as_ref())?;
     machine.models.get(session.harness.as_deref()?)
-}
-
-/// Interrupt acknowledgments are final for some harnesses, so a Stop is only pending while nothing has come after it.
-fn stop_pending(session: &Session, commands: &[Command], stop: &Command) -> bool {
-    matches!(stop.state.as_str(), "queued" | "sent")
-        && matches!(session.state.as_str(), "running" | "awaitingApproval" | "awaitingInput")
-        && !commands.iter().any(|c| c.kind == "send" && c.state == "applied" && c.created_at > stop.created_at)
 }
 
 impl Composer {
@@ -880,7 +882,6 @@ impl Composer {
             open: None,
             session: None,
             commands: Vec::new(),
-            asked_commands: false,
             flights: Vec::new(),
             stop_guard: None,
             stopping: None,
@@ -918,7 +919,6 @@ impl Composer {
             self.editor.close(ui);
             self.session = None;
             self.commands.clear();
-            self.asked_commands = false;
             self.stop_guard = None;
             self.stopping = None;
             self.configuring = None;
@@ -991,8 +991,8 @@ impl Composer {
         ui.set_enabled(self.stop, show_stop && rules.can_interrupt && !waiting_on_stop && self.stop_guard.is_none());
         // Keep the note quiet unless there's something to say.
         let stop_failed = stop.filter(|stop| matches!(stop.state.as_str(), "failed" | "expired")).map(|stop| match &stop.error {
-            Some(why) if !why.is_empty() => m::composer_couldnt_stop_because(why.as_str()),
-            _ => m::composer_couldnt_stop(),
+            Some(why) if !why.is_empty() => m::couldnt_stop_because(why.as_str()),
+            _ => m::couldnt_stop(),
         });
         let configure_failed = self.configured.as_ref().and_then(|id| self.commands.iter().find(|c| c.client_message_id.as_ref() == Some(id))).filter(|c| matches!(c.state.as_str(), "failed" | "expired")).map(|c| match &c.error {
             Some(why) if !why.is_empty() => m::composer_not_changed_because(why.as_str()),
@@ -1024,10 +1024,6 @@ impl Composer {
         let configurable = rules.can_send && rules.configurable;
         ui.set_visible(self.settings, configurable);
         if let (true, Some(models)) = (configurable, models) {
-            if !self.asked_commands {
-                self.asked_commands = true;
-                shared.ask(Request::Api(Api::Commands(session.id.clone())));
-            }
             self.show_settings(ui, &session, &rules, &models);
         }
     }
@@ -1145,7 +1141,7 @@ impl Composer {
         }
         shared.store.save_now();
         let session = flight.session.clone();
-        self.sent.push_back(Sent { session: session.clone(), text: flight.expansion.text.clone(), client_id: client_id.clone() });
+        self.sent.push_back(Sent { session: session.clone(), payload: payload.clone(), client_id: client_id.clone() });
         shared.ask(if plain {
             Request::Send { session, text: flight.expansion.text.clone(), client_id: client_id.clone() }
         } else {
@@ -1159,6 +1155,7 @@ impl Composer {
         let Some(open) = self.open.clone() else { return };
         let Some(flight) = self.flights.iter_mut().find(|flight| flight.session == open) else { return };
         let Phase::Unconfirmed { client_id, payload } = flight.phase.clone() else { return };
+        self.sent.push_back(Sent { session: open.clone(), payload: payload.clone(), client_id: client_id.clone() });
         shared.ask(Request::SendMessage { session: open, payload: payload.clone(), client_id: client_id.clone() });
         flight.phase = Phase::Sending { client_id, payload, checking: true };
         self.refresh(ui, shared);

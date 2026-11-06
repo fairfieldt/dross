@@ -255,6 +255,8 @@ pub enum Api {
     ClosedInbox { before: Option<String>, limit: u32 },
     /// Items on screen. For reading one, with its revision, see `Request::Seen`.
     MarkSeen(Vec<String>),
+    /// Answers an item from wherever it shows, without closing what the Inbox has open. `body` is as for `Request::Reply`.
+    AnswerInbox { id: String, body: Value },
     RunProposal { item: String, prompt: String, client_id: String },
 
     // To-dos.
@@ -417,6 +419,7 @@ impl Api {
             }
             Api::Search(q) => get(query("/api/search", &[("q", Some(q))])),
             Api::InboxOf(session) => get(query("/api/inbox", &[("session", Some(session))])),
+            Api::AnswerInbox { id, body } => post(format!("/api/inbox/{}", encoded(id)), body.clone()),
             Api::InboxItem(id) => get(format!("/api/inbox/{}", encoded(id))),
             Api::ClosedInbox { before, limit } => {
                 let limit = limit.to_string();
@@ -543,6 +546,7 @@ impl Api {
                 items: rows(value, "items").iter().filter_map(InboxItem::parse).collect(),
             },
             Api::InboxItem(_) => Answer::InboxItem(InboxItem::parse(value)?),
+            Api::AnswerInbox { .. } => Answer::Done(self.forgetful()),
             Api::ClosedInbox { before, .. } => Answer::ClosedInbox { page: InboxPage::parse(value), first: before.is_none() },
             Api::RunProposal { item, .. } => Answer::Run { id: item.clone(), run: value.get("run").and_then(ProposalRun::parse) },
             Api::RunTodo { id, .. } => Answer::Run { id: id.clone(), run: value.get("run").and_then(ProposalRun::parse) },
