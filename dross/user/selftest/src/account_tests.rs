@@ -35,6 +35,20 @@ pub fn hold(boot: &Bootstrap) -> i32 {
 }
 pub fn run(t: &mut Tally, boot: &Bootstrap) {
     let system = boot.handle("resource/system").unwrap();
+    // Narrowing a read-only resource must not recover authority discarded by its parent.
+    let read_resource = sys::dup(system, rights::READ | rights::DUPLICATE).unwrap();
+    let narrow_resource = sys::resource_sub(read_resource, 0, 1).unwrap();
+    let nested_resource = sys::resource_sub(narrow_resource, 0, 1).unwrap();
+    assert_eq!(sys::account_create(narrow_resource, 4096), Err(Error::AccessDenied));
+    assert_eq!(sys::account_create(nested_resource, 4096), Err(Error::AccessDenied));
+    let no_duplicate = sys::dup(system, rights::READ).unwrap();
+    assert_eq!(sys::resource_sub(no_duplicate, 0, 1), Err(Error::AccessDenied));
+    let full_resource = sys::resource_sub(system, 0, 1).unwrap();
+    let allowed_account = sys::account_create(full_resource, 4096).unwrap();
+    for handle in [allowed_account, full_resource, no_duplicate, nested_resource, narrow_resource, read_resource] {
+        sys::close(handle).unwrap();
+    }
+    t.check("derived resources preserve discarded rights through further derivation", true, "");
     let parent = sys::account_create(system, 16384).unwrap();
     let a = sys::account_child(parent, 12288).unwrap(); let b = sys::account_child(parent, 12288).unwrap();
     let baseline = sys::account_info(parent).unwrap()[0];
