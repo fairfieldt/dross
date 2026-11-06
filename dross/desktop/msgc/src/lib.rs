@@ -15,6 +15,9 @@
 //! or exact value, or on text by exact value; `*` is required. English generates a typed function
 //! per message, so a bad ID or argument doesn't compile, and a translation that uses variables
 //! the source doesn't declare fails the build.
+//!
+//! Every build also gets two pseudo-locales made from English, which show what a translation would
+//! do to the interface before there are translators: [`accented`] for `en-XA`, [`mirrored`] for `ar-XB`.
 use std::{collections::BTreeMap, env, fmt, fs, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +309,109 @@ pub fn check(source: &[Message], translation: &[Message]) -> Result<(), String> 
     Ok(())
 }
 
+/// A letter with accents on it, still readable. Each is in Noto Sans, so none draws as a box.
+fn with_accent(c: char) -> char {
+    const LOWER: &[char; 26] = &[
+        'å', 'ƀ', 'ç', 'ð', 'é', 'ƒ', 'ĝ', 'ĥ', 'î', 'ĵ', 'ķ', 'ļ', 'ɱ', 'ñ', 'ö', 'þ', 'ǫ', 'ŕ', 'š', 'ţ', 'û', 'ṽ', 'ŵ', 'ẋ', 'ý', 'ž',
+    ];
+    const UPPER: &[char; 26] = &[
+        'Å', 'Ɓ', 'Ç', 'Ð', 'É', 'Ƒ', 'Ĝ', 'Ĥ', 'Î', 'Ĵ', 'Ķ', 'Ļ', 'Ṁ', 'Ñ', 'Ö', 'Þ', 'Ǫ', 'Ŕ', 'Š', 'Ţ', 'Û', 'Ṽ', 'Ŵ', 'Ẋ', 'Ý', 'Ž',
+    ];
+    match c {
+        'a'..='z' => LOWER[c as usize - 'a' as usize],
+        'A'..='Z' => UPPER[c as usize - 'A' as usize],
+        _ => c,
+    }
+}
+
+/// Text with its letters accented, and how many scalars it shows. What follows an `&` stays as it
+/// is: either the access letter, which a key must still type, or the second of `&&`.
+fn accent(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut shown = 0;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        shown += 1;
+        if c == '&' {
+            out.push('&');
+            out.extend(chars.next());
+        } else {
+            out.push(with_accent(c));
+        }
+    }
+    (out, shown)
+}
+
+/// Runs a change over every pattern, keeping each message's ID, variables and variant keys.
+fn each_pattern(source: &[Message], change: impl Fn(&[Part]) -> Vec<Part>) -> Vec<Message> {
+    let mut out = source.to_vec();
+    for variant in out.iter_mut().flat_map(|m| &mut m.variants) {
+        variant.pattern = change(&variant.pattern);
+    }
+    out
+}
+
+fn add_text(parts: &mut Vec<Part>, text: &str) {
+    match parts.last_mut() {
+        Some(Part::Text(last)) => last.push_str(text),
+        _ => parts.push(Part::Text(text.to_string())),
+    }
+}
+
+/// `en-XA`: `[Šåṽé Ƒîļé öñé]`, at least 40% longer than the English, with words a line can break at.
+/// Text that isn't like this is hardcoded, and a missing bracket means something was cut off.
+pub fn accented(source: &[Message]) -> Vec<Message> {
+    each_pattern(source, |pattern| {
+        if pattern.is_empty() {
+            return Vec::new();
+        }
+        let mut parts = vec![Part::Text("[".to_string())];
+        let mut shown = 0;
+        for part in pattern {
+            match part {
+                Part::Text(text) => {
+                    let (text, count) = accent(text);
+                    shown += count;
+                    add_text(&mut parts, &text);
+                }
+                Part::Var(_) => parts.push(part.clone()),
+            }
+        }
+        // The brackets count, so a short word only gets those, which is already more than 40%.
+        let filler = (shown * 2).div_ceil(5).saturating_sub(2);
+        let words = " one two three four five six seven eight nine ten";
+        let filler: String = words.chars().cycle().take(filler).collect();
+        add_text(&mut parts, &accent(&filler).0);
+        add_text(&mut parts, "]");
+        parts
+    })
+}
+
+const RIGHT_TO_LEFT_MARK: char = '\u{200F}';
+const RIGHT_TO_LEFT_OVERRIDE: char = '\u{202E}';
+const POP_DIRECTIONAL: char = '\u{202C}';
+
+/// `ar-XB`: the English with its letters forced to run right to left, in right-to-left marks, so that
+/// it reads backwards where an Arabic translation would sit. A value keeps its own direction. The
+/// text underneath is unchanged, so `&` still comes before its access letter.
+pub fn mirrored(source: &[Message]) -> Vec<Message> {
+    each_pattern(source, |pattern| {
+        if pattern.is_empty() {
+            return Vec::new();
+        }
+        let mark = RIGHT_TO_LEFT_MARK.to_string();
+        let mut parts = vec![Part::Text(mark.clone())];
+        for part in pattern {
+            match part {
+                Part::Text(text) => add_text(&mut parts, &format!("{RIGHT_TO_LEFT_OVERRIDE}{text}{POP_DIRECTIONAL}")),
+                Part::Var(_) => parts.push(part.clone()),
+            }
+        }
+        add_text(&mut parts, &mark);
+        parts
+    })
+}
+
 /// The table `oscar-intl` reads. All integers are little endian.
 ///
 /// ```text
@@ -424,6 +530,8 @@ pub fn build(bundle: &str, dir: impl AsRef<Path>) {
             catalogs.insert(locale, messages);
         }
     }
+    catalogs.insert(String::from("en-XA"), accented(&source));
+    catalogs.insert(String::from("ar-XB"), mirrored(&source));
     for (locale, messages) in &catalogs {
         fs::write(
             Path::new(&out_dir).join(format!("{bundle}.{locale}.cat")),
@@ -528,6 +636,106 @@ mod tests {
         assert!(check(&source, &parse("zzz = {{no}}").unwrap()).is_err());
         assert!(check(&source, &parse("a = {{{$y}}}").unwrap()).is_err());
         assert!(check(&source, &parse("b = {{{$n}}}").unwrap()).is_err());
+    }
+
+    /// How many scalars a pattern shows: `&` and what it marks are one.
+    fn scalars(pattern: &[Part]) -> usize {
+        pattern
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => accent(text).1,
+                Part::Var(_) => 0,
+            })
+            .sum()
+    }
+
+    const CATALOG: &str = "save = {{Save File}}\n\
+        ok = {{OK}}\n\
+        menu = {{&Edit}}\n\
+        both = {{Fish && &Chips}}\n\
+        hello = {{Hello, {$name}, you have {$count :number}.}}\n\
+        alone = {{{$name}}}\n\
+        none = {{}}\n\
+        files = .input {$count :number}\n  .match $count\n  0 {{No files}}\n  one {{{$count} file}}\n  * {{{$count} files}}\n\
+        pick = .match $kind\n file {{File}}\n * {{Item}}\n";
+
+    #[test]
+    fn accented_text_has_no_plain_letters_except_access_letters() {
+        let source = parse(CATALOG).unwrap();
+        let pseudo = accented(&source);
+        assert_eq!(pseudo[0].variants[0].pattern, vec![Part::Text("[Šåṽé Ƒîļé ö]".into())]);
+        assert_eq!(pseudo[1].variants[0].pattern, vec![Part::Text("[ÖĶ]".into())]);
+        for message in pseudo.iter().filter(|m| !["menu", "both"].contains(&m.id.as_str())) {
+            for part in message.variants.iter().flat_map(|v| &v.pattern) {
+                if let Part::Text(text) = part {
+                    assert!(!text.contains(|c: char| c.is_ascii_alphabetic()), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accented_text_is_at_least_40_percent_longer() {
+        let source = parse(CATALOG).unwrap();
+        let long = parse("a = {{Save a Copy to Another Folder and go on for quite a bit longer than that}}").unwrap();
+        for (message, pseudo) in source.iter().chain(&long).zip(accented(&source).iter().chain(&accented(&long))) {
+            for (variant, longer) in message.variants.iter().zip(&pseudo.variants) {
+                let (before, after) = (scalars(&variant.pattern), scalars(&longer.pattern));
+                assert!(after * 5 >= before * 7, "{}: {before} to {after}", message.id);
+                // No more than the brackets beyond that, or it tests a layout no translation needs.
+                assert!(after * 5 <= before * 7 + 15, "{}: {before} to {after}", message.id);
+            }
+        }
+    }
+
+    #[test]
+    fn pseudo_locales_keep_access_letters() {
+        let source = parse(CATALOG).unwrap();
+        let (accent, mirror) = (accented(&source), mirrored(&source));
+        assert_eq!(accent[2].variants[0].pattern, vec![Part::Text("[&Eðîţ]".into())]);
+        assert_eq!(accent[3].variants[0].pattern, vec![Part::Text("[Ƒîšĥ && &Cĥîþš öñ]".into())]);
+        assert_eq!(
+            mirror[2].variants[0].pattern,
+            vec![Part::Text("\u{200F}\u{202E}&Edit\u{202C}\u{200F}".into())]
+        );
+    }
+
+    #[test]
+    fn pseudo_locales_keep_variables_and_structure() {
+        let source = parse(CATALOG).unwrap();
+        for pseudo in [accented(&source), mirrored(&source)] {
+            assert!(check(&source, &pseudo).is_ok());
+            for (message, made) in source.iter().zip(&pseudo) {
+                assert_eq!(message.id, made.id);
+                assert_eq!(message.vars, made.vars);
+                assert_eq!(message.selector, made.selector);
+                assert_eq!(message.variants.len(), made.variants.len());
+                for (variant, longer) in message.variants.iter().zip(&made.variants) {
+                    assert_eq!(variant.key, longer.key);
+                    let vars = |pattern: &[Part]| -> Vec<Part> {
+                        pattern.iter().filter(|p| matches!(p, Part::Var(_))).cloned().collect()
+                    };
+                    assert_eq!(vars(&variant.pattern), vars(&longer.pattern));
+                }
+            }
+            // Compiling reads every variable against the source, and panics on one it doesn't know.
+            assert!(compile(&source, &pseudo).len() > 8);
+        }
+        assert!(accented(&source)[6].variants[0].pattern.is_empty(), "nothing to lengthen");
+        assert!(mirrored(&source)[6].variants[0].pattern.is_empty(), "nothing to wrap");
+    }
+
+    #[test]
+    fn mirrored_values_stay_outside_the_override() {
+        let source = parse("hello = {{Hello, {$name}!}}").unwrap();
+        assert_eq!(
+            mirrored(&source)[0].variants[0].pattern,
+            vec![
+                Part::Text("\u{200F}\u{202E}Hello, \u{202C}".into()),
+                Part::Var("name".into()),
+                Part::Text("\u{202E}!\u{202C}\u{200F}".into()),
+            ]
+        );
     }
 
     #[test]

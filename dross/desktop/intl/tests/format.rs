@@ -106,3 +106,30 @@ fn damaged_catalog_never_panics() {
     let msg = oscar_intl::Msg::new(&DAMAGED, u32::MAX, vec![]);
     assert_eq!(Intl::new(&["en"]).format(&msg), "");
 }
+
+#[test]
+fn accented_pseudo_locale_keeps_plurals_and_values() {
+    let intl = Intl::new(&["en-XA"]);
+    assert_eq!(intl.language(), "en-XA");
+    assert_eq!(intl.direction(), Dir::Ltr);
+    assert_eq!(intl.format(&m::save()), "[Šåṽé]");
+    assert_eq!(intl.format(&m::files(0)), "[Ñö ƒîļéš ö]");
+    assert_eq!(intl.format(&m::files(1)), "[".to_string() + &iso("1") + " ƒîļé]");
+    assert_eq!(intl.format(&m::files(1234)), "[".to_string() + &iso("1,234") + " ƒîļéš ]");
+    assert_eq!(intl.format(&m::kind("folder")), "[Ƒöļðéŕ ]");
+    assert_eq!(intl.format(&m::kind("anything")), "[Îţéɱ]");
+}
+
+#[test]
+fn mirrored_pseudo_locale_runs_right_to_left_with_values_their_own_way() {
+    let intl = Intl::new(&["ar-XB"]);
+    assert_eq!(intl.direction(), Dir::Rtl);
+    assert_eq!(intl.format(&m::save()), "\u{200F}\u{202E}Save\u{202C}\u{200F}");
+    assert_eq!(intl.format(&m::kind("folder")), "\u{200F}\u{202E}Folder\u{202C}\u{200F}");
+    assert!(intl.format(&m::files(2)).starts_with("\u{200F}\u{2068}"));
+}
+
+#[test]
+fn a_pseudo_locale_wanted_second_is_still_found() {
+    assert_eq!(Intl::new(&["de", "en-XA"]).format(&m::save()), "[Šåṽé]");
+}

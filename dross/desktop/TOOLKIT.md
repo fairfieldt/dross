@@ -30,7 +30,7 @@ Japanese or Chinese input method. The design leaves room for each of these.
 | Pointer | Both buttons and the wheel; touch arrives as the pointer | More cursor shapes, enter and leave, gestures |
 | Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`; popups drawn inside their window | Popups past the window, related and modal windows, programs asking for a size |
 | Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
-| Locale | Preferences, catalogs, plurals and numbers; most controls mirror | Dates, collation, case mapping, pseudo-locales, the window server's direction flag |
+| Locale | Preferences, catalogs, plurals, numbers and pseudo-locales; most controls mirror | Dates, collation, case mapping, the window server's direction flag |
 
 ## Architecture
 
@@ -501,6 +501,12 @@ that doesn't exist yet.
   truncation and tight layouts.
 - `ar-XB` wraps strings in right-to-left marks with mirrored text, showing layout that
   doesn't mirror.
+
+A value keeps its own direction and plural and select structure stays, and so does `&`: an access
+letter isn't accented, so a key still types it. They ship in every build, so that any program can be
+run in one on dross: measured on the native target, they cost Scrawl and webb3, with the largest
+catalogs, 9 and 8 KiB of 6.2 and 7.3 MiB, and the other toolkit programs 1 to 3 KiB. `Intl::new(&["en-XA"])`
+selects one.
 
 Every control's golden images are captured in `en`, `en-XA`, `ar-XB` and real samples,
 so this stays tested while few real translations exist.
