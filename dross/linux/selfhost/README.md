@@ -23,6 +23,9 @@ root on Linux, in a user namespace, as the baseline.
 | dross | 330 s |
 | dross, running the kernel it built | 307 s |
 
+On a Mac Pro 6,1 (`indite`), 12 CPUs, 48 GiB, a 5 Gb/s USB SSD, the kernel from dross has the same hash, in 710 s from one run. Linux
+takes 47, 44 and 46 s on the same disk's files, with its caches dropped first. `results/stability/indite-selfhost-20261106/`
+
 Compare with this root, not with a host toolchain: voyage's glibc toolchain takes 6.5 s and gives other crate hashes, since
 Cargo hashes rustc's version, host included.
 
