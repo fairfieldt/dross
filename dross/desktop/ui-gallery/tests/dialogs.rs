@@ -432,6 +432,40 @@ fn a_dialog_grows_as_far_as_it_says_and_the_screen_lets_it() {
 }
 
 #[test]
+fn a_long_text_to_look_at_scrolls_inside_the_limit() {
+    let mut ui = opened("en");
+    let mut form = Dialog::new(&ui, m::say("Pasted")).dismiss(m::say("Close"));
+    let body = form.body();
+    // A document takes the room it's given, and scrolls itself.
+    let viewer = form.window().add(body, TextArea::document().label(m::say("Text")));
+    form.window().set_min_size(viewer, 480, 360);
+    form.window().update(viewer, |viewer, cx| viewer.set_text(cx, &"a line\n".repeat(300)));
+    let dialog = form.open(&mut ui).unwrap();
+    let window = asked(&mut ui);
+    window.frame().unwrap();
+    all_fits(window);
+    let (width, height) = size(window);
+    assert!(width == 504 && (400..480).contains(&height), "{width}x{height}");
+    assert!(window.describe().iter().all(|i| i.role != Role::ScrollArea));
+    write_png(window, "dialog-long-text");
+    click(window, "Close");
+    assert_eq!(answer(&dialog, &drain(&mut ui)), Some(Answer::Confirm));
+    dialog.close(&mut ui);
+
+    // A window keeps the size it opened at, with no asking the window server for another: a field that grows has to be
+    // opened with its text, or room for it.
+    let mut form = Dialog::new(&ui, m::say("Note"));
+    let body = form.body();
+    let note = form.window().add(body, TextArea::lines(3, 8).label(m::say("Note")));
+    let dialog = form.open(&mut ui).unwrap();
+    let before = size(asked(&mut ui));
+    ui.update(note, |note, cx| note.set_text(cx, &"a line\n".repeat(300)));
+    asked(&mut ui).frame().unwrap();
+    assert_eq!(size(asked(&mut ui)), before);
+    dialog.close(&mut ui);
+}
+
+#[test]
 fn tab_stays_inside_a_dialog() {
     let mut ui = opened("en");
     new_task(&mut ui);

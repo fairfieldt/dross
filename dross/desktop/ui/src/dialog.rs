@@ -28,7 +28,7 @@
 //! ```ignore
 //! let mut form = Dialog::new(ui, m::new_note()).confirm(m::add());
 //! let body = form.body();
-//! let text = form.window().add(body, TextArea::multi_line().label(m::note()));
+//! let text = form.window().add(body, TextArea::field().label(m::note()));
 //! form.window().focus(text);
 //! self.note = form.open(ui).ok().map(|dialog| (dialog, text));
 //!
