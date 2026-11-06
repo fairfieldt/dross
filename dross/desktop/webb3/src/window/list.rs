@@ -25,27 +25,40 @@ impl Row {
     }
 }
 
-/// Shows a section's rows. The row of the place that's open is the selected one.
+/// Shows a section's rows. The row of the place that's open is the selected one. A row is known by where it leads, or
+/// a heading by its words, and rows that come out the same stay apart by their place.
 pub(super) fn show_rows<B: Backend>(ui: &mut Ui<B>, list: Id<List>, rows: &[Row], open: &Route) {
-    let selected = rows.iter().position(|row| row.route.as_ref() == Some(open));
+    let key = |at: usize, row: &Row| match &row.route {
+        Some(route) => format!("{}#{at}", route.to_hash()),
+        None => format!("heading {}", row.title),
+    };
+    let selected = rows.iter().enumerate().find(|(_, row)| row.route.as_ref() == Some(open)).map(|(at, row)| key(at, row));
     let shown = rows
         .iter()
-        .map(|row| match &row.route {
-            Some(_) => ListRow::new(format!("{}{}", "  ".repeat(row.depth), row.title), row.detail.clone()),
-            None => ListRow::heading(row.title.clone()),
+        .enumerate()
+        .map(|(at, row)| match &row.route {
+            Some(_) => ListRow::item(key(at, row), row.title.clone()).detail(row.detail.clone()).depth(row.depth as u8),
+            None => ListRow::heading(key(at, row), row.title.clone()),
         })
         .collect();
-    ui.update(list, |list, _| {
-        list.set_rows(shown);
-        list.select(selected);
+    ui.update(list, |list, cx| {
+        list.set_rows(cx, shown);
+        match &selected {
+            Some(key) => list.select_key(key),
+            None => list.clear_selection(),
+        }
     });
 }
 
 /// Shows a list of plain names, as New task's are.
 pub(super) fn show_names<B: Backend>(ui: &mut Ui<B>, list: Id<List>, names: &[String], selected: Option<usize>) {
-    let shown: Vec<ListRow> = names.iter().map(|name| ListRow::new(name.clone(), "")).collect();
-    ui.update(list, |list, _| {
-        list.set_rows(shown);
-        list.select(selected);
+    let shown: Vec<ListRow> = names.iter().map(|name| ListRow::item(name.clone(), name.clone())).collect();
+    let selected = selected.and_then(|at| names.get(at)).cloned();
+    ui.update(list, |list, cx| {
+        list.set_rows(cx, shown);
+        match &selected {
+            Some(key) => list.select_key(key),
+            None => list.clear_selection(),
+        }
     });
 }

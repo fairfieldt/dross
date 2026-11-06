@@ -14,8 +14,8 @@ use oscar_text::{Align as TextAlign, Span, Truncate};
 use oscar_ui::{
     AnyId, FileDialog, FileEntry, Headless, Id, Input, Key, Mods, TextSystem, Ui, UiOptions,
     widgets::{
-        Align, Block, BlockRow, Button, Cell, Column, Document, Frame, Icon, Label, List, ListRow,
-        MenuBar, MenuEntry, MenuItem, Place, RichBlock, RichEditor, Row, Ruler, Scroll, Section,
+        Align, Block, BlockRow, Button, Cell, Column, Document, Frame, Icon, Label, List, ListRow, Mark,
+        MenuBar, MenuEntry, MenuItem, Place, RichBlock, RichEditor, RichLine, Row, Ruler, Scroll, Section,
         Select, Separator, Sheet, Split, TabBar, TextArea, ToolButton,
     },
 };
@@ -137,8 +137,15 @@ const CONTROLS: &[Control] = &[
     Control { name: "text-lines", width: 300, height: 200, build: text_lines },
     Control { name: "text-document", width: 300, height: 110, build: text_document },
     Control { name: "list", width: 400, height: 200, build: list },
+    Control { name: "list-rows", width: 360, height: 310, build: list_rows },
     Control { name: "select", width: 300, height: 90, build: select },
     Control { name: "select-open", width: 200, height: 120, build: select_open },
+    Control { name: "select-options", width: 300, height: 90, build: select_options },
+    Control { name: "select-disabled", width: 200, height: 120, build: select_disabled },
+    Control { name: "text-empty", width: 300, height: 150, build: text_empty },
+    Control { name: "text-secret", width: 300, height: 130, build: text_secret },
+    Control { name: "row-wrap", width: 240, height: 130, build: row_wrap },
+    Control { name: "button-link", width: 300, height: 40, build: button_link },
     Control { name: "menu-bar", width: 300, height: 40, build: menu_bar },
     Control { name: "menu-open", width: 300, height: 190, build: menu_open },
     Control { name: "menu-keyboard", width: 300, height: 190, build: menu_keyboard },
@@ -274,6 +281,49 @@ fn text_document(s: &mut Stage) {
     s.ui.focus(doc);
 }
 
+fn text_empty(s: &mut Stage) {
+    let body = s.body();
+    s.ui.add(body, TextArea::field().label(m::name()).placeholder(m::type_a_name()));
+    let focused = s.ui.add(body, TextArea::field().label(m::name()).placeholder(m::type_a_name()));
+    s.ui.add(body, TextArea::lines(2, 2).label(m::notes()).placeholder(m::add_notes()));
+    s.ui.focus(focused);
+}
+
+fn text_secret(s: &mut Stage) {
+    let body = s.body();
+    let filled = s.ui.add(body, TextArea::secret().label(m::name()));
+    s.ui.update(filled, |f, cx| f.set_text(cx, "e\u{301}xample"));
+    let selected = s.ui.add(body, TextArea::secret().label(m::name()));
+    s.ui.update(selected, |f, cx| {
+        f.set_text(cx, "example");
+        f.select(cx, 2..5);
+    });
+    s.ui.add(body, TextArea::secret().label(m::name()).placeholder(m::type_a_name()));
+    s.ui.focus(selected);
+}
+
+fn row_wrap(s: &mut Stage) {
+    let body = s.body();
+    let row = s.ui.add(body, Row::new().wrap().gap(4));
+    for message in [m::save(), m::cancel(), m::open(), m::edit(), m::undo()] {
+        s.ui.add(row, Button::new(message));
+    }
+    s.ui.add(row, Label::new(m::size()));
+    let end = s.ui.add(body, Row::new().wrap().gap(4).at_end());
+    s.ui.add(end, Button::new(m::long_action()));
+    s.ui.add(end, Button::new(m::save()));
+}
+
+fn button_link(s: &mut Stage) {
+    let body = s.body();
+    let row = s.ui.add(body, Row::new());
+    s.ui.add(row, Button::new(m::open_it()).link());
+    let focused = s.ui.add(row, Button::new(m::open_it()).link());
+    let off = s.ui.add(row, Button::new(m::open_it()).link());
+    s.ui.set_enabled(off, false);
+    s.ui.focus(focused);
+}
+
 fn list(s: &mut Stage) {
     let root = s.ui.root();
     let row = s.ui.add(root, Row::new().padding(8).align(Align::Stretch));
@@ -285,20 +335,45 @@ fn list(s: &mut Stage) {
         let view = s.ui.add(frame, Scroll::new());
         let list = s.ui.add(view, List::new());
         let rows = vec![
-            ListRow::heading(s.say(m::heading())),
-            ListRow::new(s.say(m::row_title()), s.say(m::row_detail())),
-            ListRow::new(s.say(m::wrap_note()), ""),
-            ListRow::new("مرحبا بالعالم.txt", ""),
-            ListRow::new("report.txt", ""),
+            ListRow::heading("heading", s.say(m::heading())),
+            ListRow::item("title", s.say(m::row_title())).detail(s.say(m::row_detail())),
+            ListRow::item("note", s.say(m::wrap_note())),
+            ListRow::item("arabic", "مرحبا بالعالم.txt"),
+            ListRow::item("report", "report.txt"),
         ];
-        s.ui.update(list, |l, _| {
-            l.set_rows(rows);
-            l.select(Some(1));
+        s.ui.update(list, |l, cx| {
+            l.set_rows(cx, rows);
+            l.select_key("title");
         });
         lists.push((frame, list));
     }
     s.ui.focus(lists[0].1);
     s.ui.set_enabled(lists[1].0, false);
+}
+
+fn list_rows(s: &mut Stage) {
+    let root = s.ui.root();
+    let view = s.ui.add(root, Scroll::new());
+    s.ui.set_flex(view, 1);
+    let list = s.ui.add(view, List::new());
+    let (title, item, age) = (s.say(m::row_title()), s.say(m::list_item()), s.say(m::row_age()));
+    let colored = RichLine::new().push(&s.say(m::folder()), Some(0x1f6f43)).push(" · ", None).push(&s.say(m::row_detail()), None);
+    let rows = vec![
+        ListRow::heading("heading", s.say(m::heading())).trailing("3"),
+        ListRow::item("selected", title.clone()).mark(Mark::Dot(0x2255aa)).trailing(age.clone()).detail(colored.clone()),
+        ListRow::item("badged", title.clone()).badge(12).trailing(age).detail(colored),
+        ListRow::disclosure("open", title.clone(), true),
+        ListRow::item("child", item.clone()).depth(1).mark(Mark::Icon(ARROW, 0x8a3324)),
+        ListRow::item("deeper", item).depth(2).mark(Mark::Dot(0x2255aa)),
+        ListRow::disclosure("closed", title, false).chevron_only(),
+        ListRow::item("wrapped", s.say(m::wrap_note())).title_lines(2),
+        ListRow::action("more", s.say(m::show_more())),
+        ListRow::message("none", s.say(m::no_items())),
+    ];
+    s.ui.update(list, |l, cx| {
+        l.set_rows(cx, rows);
+        l.select_key("selected");
+    });
 }
 
 fn sizes(s: &Stage) -> Vec<String> {
@@ -325,6 +400,29 @@ fn select_open(s: &mut Stage) {
     let open = s.ui.add(body, Row::new());
     let choice = s.ui.add(open, Select::new(m::size(), sizes(s)));
     s.ui.update(choice, |c, _| c.set_chosen(Some(1)));
+    s.press(choice);
+}
+
+fn select_options(s: &mut Stage) {
+    let body = s.body();
+    let top = s.ui.add(body, Row::new());
+    s.ui.add(top, Select::new(m::size(), sizes(s)).placeholder(m::choose_one()));
+    let narrow = s.ui.add(top, Select::new(m::size(), vec![s.say(m::long_action())]).width_between(60, 120));
+    s.ui.update(narrow, |c, _| c.set_chosen(Some(0)));
+    let bottom = s.ui.add(body, Row::new());
+    s.ui.add(bottom, Select::new(m::size(), sizes(s)).placeholder(m::long_action()).width_between(60, 120));
+    let wide = s.ui.add(bottom, Select::new(m::size(), sizes(s)).width_between(140, 140));
+    s.ui.update(wide, |c, _| c.set_chosen(Some(0)));
+}
+
+fn select_disabled(s: &mut Stage) {
+    let body = s.body();
+    let open = s.ui.add(body, Row::new());
+    let choice = s.ui.add(open, Select::new(m::size(), sizes(s)));
+    s.ui.update(choice, |c, _| {
+        c.set_chosen(Some(0));
+        c.set_option_enabled(1, false);
+    });
     s.press(choice);
 }
 

@@ -1,5 +1,6 @@
 use super::check::{draw_check, draw_dot};
 use super::label::Text;
+use super::select::Select;
 use super::type_ahead::TypeAhead;
 use crate::{
     Action, AnyId, Cx, Dir, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role,
@@ -858,14 +859,23 @@ impl MenuPopup {
         }
     }
     /// A list to choose a row from, for a `Select` at least this wide.
-    pub(super) fn choices(options: &[String], chosen: usize, owner: AnyId, least_width: u32) -> Self {
+    pub(super) fn choices(
+        options: &[String],
+        enabled: impl Fn(usize) -> bool,
+        chosen: usize,
+        owner: AnyId,
+        least_width: u32,
+    ) -> Self {
         let entries = options
             .iter()
             .enumerate()
-            .map(|(index, text)| MenuEntry::Plain(text.clone(), index as u32))
+            .map(|(index, text)| match enabled(index) {
+                true => MenuEntry::Plain(text.clone(), index as u32),
+                false => MenuEntry::Item(MenuItem::new(text.as_str(), index as u32).enabled(false)),
+            })
             .collect();
         let mut popup = Self::new(entries, Report::Row(owner), false);
-        popup.panes[0].highlighted = (chosen < options.len()).then_some(chosen);
+        popup.panes[0].highlighted = (chosen < options.len() && enabled(chosen)).then_some(chosen);
         popup.least_width = least_width;
         popup
     }
@@ -980,10 +990,16 @@ impl MenuPopup {
             MenuEntry::Plain(_, command) => *command,
             MenuEntry::Separator => return,
         };
-        cx.emit(match self.report {
-            Report::Commands => Event::Command(command),
-            Report::Row(owner) => Event::RowChosen(owner, command as usize),
-        });
+        // A select's options can change while this shows. What the user saw is what they chose.
+        let row = match (&line.entry, self.report) {
+            (MenuEntry::Plain(text, _), Report::Row(owner)) => Select::row_now(cx, owner, text, command as usize).map(|row| (owner, row)),
+            _ => None,
+        };
+        match (self.report, row) {
+            (Report::Commands, _) => cx.emit(Event::Command(command)),
+            (Report::Row(_), Some((owner, row))) => cx.emit(Event::RowChosen(owner, row)),
+            (Report::Row(_), None) => {}
+        }
         cx.close_popup();
     }
     fn drag_to(&mut self, cx: &mut Cx, y: i32) {

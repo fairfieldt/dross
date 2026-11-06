@@ -1055,7 +1055,7 @@ impl Widget for RichEditor {
                     self.moved(cx);
                 }
                 let id = cx.id();
-                cx.emit(Event::ContextMenu { id, x, y });
+                cx.emit(Event::ContextMenu { id, row: None, x, y });
                 Handled::Yes
             }
             InputEvent::Text(text) => {

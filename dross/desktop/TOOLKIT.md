@@ -129,13 +129,15 @@ trait Widget: Any {
     fn paint(&self, cx: &mut PaintCx) {}
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled { Handled::No }
     fn semantics(&self) -> Semantics { .. }
-    // And focusable, tab_only, wants_tab, baseline, timer, action, anchor_at, anchor_y,
-    // default_role, tooltip and access_key, each with a default.
+    // And laid_out, focusable, tab_only, wants_tab, baseline, timer, action, anchor_at, anchor_y,
+    // default_role, tooltip, tooltip_at and access_key, each with a default.
 }
 ```
 
 A control that's hidden, or inside something hidden, takes no input: no focus, no default action
-and no access letter. A stack's other pages are hidden by having no room. The same goes for a
+and no access letter. A stack's other pages are hidden by having no room. `Ui::set_visible` hides
+any control: it isn't measured, what's beside it closes up with its gap, and it keeps its state,
+such as its text and where it's scrolled to. The same goes for a
 disabled control and everything inside it, which also draws disabled. When what has focus becomes
 either, focus goes to the first control that can take it in what's nearest around it.
 
@@ -208,28 +210,29 @@ and semantics.
 |---|---|
 | `Label` | Wraps or truncates; optional selection |
 | `Image`, `IconView` | A `Picture` scaled to fit, never enlarged, optionally clickable; an `Icon` mask in a theme color, with a `mirrors` flag for directional ones |
-| `Button` | Default and cancel roles; Enter and Escape in dialogs |
+| `Button` | Default and cancel roles; Enter and Escape in dialogs. `Button::link` is underlined text in the link color, with the same keys |
 | `Checkbox` | Includes the mixed state; a detail line beneath the label |
 | `RadioGroup` | Arrow keys move within the group |
-| `TextField` | Single line; content type; secret variant |
-| `TextArea` | Multi-line; per-paragraph layout |
+| `TextField` | Single line; content type; `TextArea::secret` draws a mask per grapheme, never shapes the text, refuses copy and cut and keeps no history |
+| `TextArea` | Multi-line; per-paragraph layout. Placeholder; read-only; `paste_to_program` raises `Event::Pasted` instead of inserting; `selection` and `replace`, one step to undo, in bytes |
 | `NumberField` | Accepts the locale's digits and separators; stores a whole number, not a string |
-| `Select` | Closed list in a popup; type-ahead, folding case until there's a collator |
+| `Select` | Closed list in a popup; type-ahead, folding case until there's a collator. Options can be replaced while it runs, and the choice stays by its text. Options can be disabled. Placeholder, and a width between limits |
 | `Slider` | A whole number; value goes with reading direction |
 | `ProgressBar` | Determinate and indeterminate, which moves only while it's drawn |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
-| `List` | Virtualized; single and multiple selection; type-ahead |
-| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons |
+| `List` | Flat rows with kinds, depth, marks, trailing text, badges, colored detail and tooltips, which a program replaces whenever it likes. Keys say which row is which, so selection, scroll position and shaping follow them. Only rows that show are shaped. Type-ahead. Multiple selection isn't built |
+| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons. Says where a section is and what's at the top of the view, and goes back to either. A change to one section shapes only what changed |
 | `Menu`, `MenuBar`, `MenuButton`, context menu | Popups; items can be disabled and checked, and open submenus to the side; a bar changes by command through `Ui::update`; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
 | `Ruler` | Inches over a page, with margin markers to drag or move from the keyboard |
 | `Grid` | A form's rows and columns: columns as wide as what's in them, which line up and mirror, and rows on a baseline |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, and the program can read and set where it is |
-| Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
+| `Row::wrap` | Children flow onto more lines, as tall as that makes it at the width it's given. Mirrors |
+| Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one, `Label` and `Select` can, and each `List` row can, through `Widget::tooltip_at` |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order. See [Dialogs](#dialogs) |
 
-Not built yet: a secret `TextField`. `TextArea` covers `TextField`
+`TextArea` covers `TextField`
 and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it. A toolbar stays out of tab order, as what's being edited keeps the keyboard, so
 everything on it must also be in a menu.

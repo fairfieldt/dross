@@ -79,6 +79,12 @@ pub enum Role {
     Document,
     Select,
     List,
+    /// A list's row that can be selected.
+    ListItem,
+    /// A list's row that names those below it.
+    Heading,
+    /// A list's row that opens and closes those below it. `State::expanded` says which it is.
+    Disclosure,
     Checkbox,
     Radio,
     RadioGroup,
@@ -126,8 +132,12 @@ pub struct Semantics {
 pub enum Action {
     Activate,
     SetValue(String),
-    /// Chooses a row of a list.
+    /// Chooses a row of a list, as a click does.
     Choose(usize),
+    /// Uses a row of a list, as Enter does.
+    ActivateRow(usize),
+    /// Opens or closes a list's disclosure row.
+    ToggleRow(usize),
 }
 
 /// A place in long content that stays the same place when the content rewraps or grows above it.
@@ -144,6 +154,9 @@ pub trait Widget: Any {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size;
     /// Takes the final size and places children. Children are relative to this control.
     fn arrange(&mut self, _cx: &mut Cx, _size: Size) {}
+    /// Everything has its place. For what depends on what shows, with [`Cx::view_rect`]: a change of
+    /// size here, with [`Cx::relayout`], is laid out again before anything's drawn.
+    fn laid_out(&mut self, _cx: &mut Cx) {}
     /// Draws the control. Children paint themselves afterward, clipped to this control.
     fn paint(&self, _cx: &mut PaintCx) {}
     fn event(&mut self, _cx: &mut Cx, _event: &InputEvent) -> Handled {
@@ -186,6 +199,11 @@ pub trait Widget: Any {
     }
     /// What to say about this control when the pointer rests on it, if its meaning is otherwise hidden.
     fn tooltip(&self) -> Option<&str> {
+        None
+    }
+    /// For a control whose parts say different things: what to say about the part at this point, and
+    /// the part, relative to this control.
+    fn tooltip_at(&self, _x: i32, _y: i32) -> Option<(&str, Rect)> {
         None
     }
     /// Alt and this lowercase letter were pressed. Yes if it's this control's access letter.
@@ -331,6 +349,12 @@ impl Cx<'_> {
     pub fn children(&self) -> &[u32] {
         &self.tree.nodes[self.node as usize].children
     }
+    /// The children that take room, leaving out those hidden with `Ui::set_visible`. A container
+    /// that puts space between its children counts these.
+    pub fn shown_children(&self) -> Vec<u32> {
+        let children = self.children().iter().copied();
+        children.filter(|child| self.tree.nodes[*child as usize].visible).collect()
+    }
     pub fn measure_child(&mut self, child: u32, proposal: Proposal) -> Size {
         crate::ui::measure_node(self.tree, self.shared, child, proposal)
     }
@@ -384,6 +408,14 @@ impl Cx<'_> {
         }
         self.tree.nodes[index as usize].widget = Some(widget);
     }
+    /// Whether this control and everything around it have room.
+    pub(crate) fn shown(&self) -> bool {
+        crate::ui::shown_all_around(self.tree, self.node)
+    }
+    /// Keeps this place at the top of the nearest `Scroll`'s view through the next layout.
+    pub(crate) fn hold_scroll(&mut self, anchor: Anchor) {
+        self.with_scroll(|scroll, _| scroll.hold_at(anchor));
+    }
     /// Moves the nearest `Scroll`'s view by this many logical pixels.
     pub fn scroll_by(&mut self, delta: i32) {
         self.with_scroll(|scroll, cx| {
@@ -391,10 +423,11 @@ impl Cx<'_> {
             scroll.scroll_to(cx, offset);
         });
     }
-    /// Moves the nearest `Scroll`'s view, if need be, so that this part of the control shows.
-    pub fn scroll_to_show(&mut self, rect: Rect) {
+    /// Moves the nearest `Scroll`'s view, if need be, so that this part of the control shows. True if
+    /// that moved it.
+    pub fn scroll_to_show(&mut self, rect: Rect) -> bool {
         let Some(view) = self.view_rect() else {
-            return;
+            return false;
         };
         let delta = if rect.y < view.y {
             rect.y - view.y
@@ -403,9 +436,16 @@ impl Cx<'_> {
         } else {
             0
         };
+        let mut moved = false;
         if delta != 0 {
-            self.scroll_by(delta);
+            self.with_scroll(|scroll, cx| {
+                let before = scroll.offset();
+                let offset = (before as i64 + delta as i64).max(0) as u32;
+                scroll.scroll_to(cx, offset);
+                moved = scroll.offset() != before;
+            });
         }
+        moved
     }
     pub fn child_flex(&self, child: u32) -> u16 {
         self.tree.nodes[child as usize].params.flex
