@@ -1203,6 +1203,7 @@ dependencies = [
 name = "oscar-ui-gallery"
 version = "0.1.0"
 dependencies = [
+ "oscar-desktop",
  "oscar-intl",
  "oscar-msgc",
  "oscar-text",

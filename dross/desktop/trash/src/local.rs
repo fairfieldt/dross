@@ -5,7 +5,7 @@ use oscar_desktop::{
     protocol::{HEADER, Input, MAX_PACKET, Message, Packet},
     server::{Delivery, Server},
 };
-use oscar_ui::{Backend, BackendError, BackendEvent, Rect};
+use oscar_ui::{Backend, BackendError, BackendEvent, Rect, TextState};
 
 const CLIENT: u32 = 1;
 
@@ -57,6 +57,8 @@ impl LocalWindow {
                 Message::Created { .. } => self.window = packet.window,
                 Message::FrameDone if packet.serial == self.serial => self.in_flight = false,
                 Message::Input(input) => self.events.push_back(BackendEvent::Input(input)),
+                Message::Text(text) => self.events.push_back(BackendEvent::Text(text)),
+                Message::Preedit(preedit) => self.events.push_back(BackendEvent::Preedit(preedit)),
                 Message::Focus(focused) => self.events.push_back(BackendEvent::Focus(focused)),
                 Message::CloseRequested => self.events.push_back(BackendEvent::CloseRequested),
                 Message::Error(_) => return Err(BackendError::Protocol),
@@ -100,5 +102,8 @@ impl Backend for LocalWindow {
     }
     fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
         self.send(Message::SetTitle(String::from(title)))
+    }
+    fn set_text_state(&mut self, state: TextState) -> Result<(), BackendError> {
+        self.send(Message::TextState(state))
     }
 }

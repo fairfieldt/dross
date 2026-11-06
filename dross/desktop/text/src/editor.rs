@@ -3,7 +3,8 @@
 use crate::{Direction, GlyphMask, Style, TextSystem, alignment};
 use alloc::{string::String, vec::Vec};
 use parley::{
-    BaseDirection, PlainEditor, PlainEditorDriver, Selection, StyleProperty, fontique::Language,
+    Affinity, BaseDirection, Cursor, PlainEditor, PlainEditorDriver, Selection, StyleProperty,
+    fontique::Language,
 };
 
 /// A rectangle in layout coordinates.
@@ -238,6 +239,20 @@ impl Editor {
         }
         self.inner
             .selection_geometry()
+            .into_iter()
+            .map(|(b, _)| bounds(b))
+            .collect()
+    }
+
+    /// Where a byte range of `raw_text` is drawn, after `refresh`. Mixed-direction text can have several rectangles.
+    pub fn rects(&self, range: core::ops::Range<usize>) -> Vec<Bounds> {
+        let Some(layout) = self.inner.try_layout() else {
+            return Vec::new();
+        };
+        let anchor = Cursor::from_byte_index(layout, range.start, Affinity::Downstream);
+        let focus = Cursor::from_byte_index(layout, range.end, Affinity::Upstream);
+        Selection::new(anchor, focus)
+            .geometry(layout)
             .into_iter()
             .map(|(b, _)| bounds(b))
             .collect()
