@@ -212,7 +212,7 @@ and semantics.
 | `Image`, `IconView` | A `Picture` scaled to fit, never enlarged, optionally clickable; an `Icon` mask in a theme color, with a `mirrors` flag for directional ones |
 | `Button` | Default and cancel roles; Enter and Escape in dialogs. `Button::link` is underlined text in the link color, with the same keys |
 | `Checkbox` | Includes the mixed state; a detail line beneath the label |
-| `RadioGroup` | Arrow keys move within the group |
+| `RadioGroup` | Arrow keys move within the group; each option can have a quieter line beneath it |
 | `TextField` | Single line; content type; `TextArea::secret` draws a mask per grapheme, never shapes the text, refuses copy and cut and keeps no history |
 | `TextArea` | Multi-line; per-paragraph layout. Placeholder; read-only; `paste_to_program` raises `Event::Pasted` instead of inserting; `selection` and `replace`, one step to undo, in bytes |
 | `NumberField` | Accepts the locale's digits and separators; stores a whole number, not a string |

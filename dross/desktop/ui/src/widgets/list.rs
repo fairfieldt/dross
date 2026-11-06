@@ -48,6 +48,8 @@ pub enum RowKind {
 pub enum Mark {
     Dot(u32),
     Icon(Icon, u32),
+    /// The room a dot takes, with nothing in it, so that a row without one lines up with those that have one.
+    NoDot,
 }
 
 /// A line of quieter text, parts of which can have a color.
@@ -211,7 +213,7 @@ impl ListRow {
     fn lead(&self) -> u32 {
         let chevron = if matches!(self.kind, RowKind::Disclosure { .. }) { CHEVRON } else { 0 };
         let mark = match self.mark {
-            Some(Mark::Dot(_)) => DOT + MARK_GAP,
+            Some(Mark::Dot(_) | Mark::NoDot) => DOT + MARK_GAP,
             Some(Mark::Icon(..)) => ICON + MARK_GAP,
             None => 0,
         };
@@ -777,7 +779,7 @@ impl List {
                 let x = self.mirror(row.indent() + chevron_room, ICON);
                 draw_icon(cx, &icon, x, (middle - ICON as i32 / 2).max(y + PAD_Y as i32), over(color), false);
             }
-            None => {}
+            Some(Mark::NoDot) | None => {}
         }
         // The far end: the badge last of all, then what's before it.
         let mut end = PAD_X;

@@ -212,7 +212,7 @@ impl Widget for Checkbox {
         let ink = cx.ink();
         self.label.paint(cx, self.rtl, words_x, top, room, ink);
         if let Some(detail) = &self.detail {
-            let quiet = cx.theme().disabled_ink;
+            let quiet = cx.theme().shadow;
             let below = top + self.label.height(scale) as i32;
             detail.paint(cx, self.rtl, words_x, below, room, quiet);
         }
@@ -333,6 +333,8 @@ pub struct RadioGroup {
     label: Msg,
     name: String,
     options: Vec<Words>,
+    /// A quieter line beneath each option that has one, in step with the options.
+    details: Vec<Option<Words>>,
     chosen: Option<usize>,
     /// The option a press is on.
     pressed: Option<usize>,
@@ -348,12 +350,18 @@ impl RadioGroup {
             label,
             name: String::new(),
             options: options.into_iter().map(|o| Words::new(o.into(), false)).collect(),
+            details: Vec::new(),
             chosen: None,
             pressed: None,
             rtl: false,
             scale: 1,
             width: 0,
         }
+    }
+    /// A quieter line beneath each option that has one, which takes its clicks, as a checkbox's does.
+    pub fn details<T: Into<Text>>(mut self, details: impl IntoIterator<Item = Option<T>>) -> Self {
+        self.details = details.into_iter().map(|d| d.map(|d| Words::new(d.into(), true))).collect();
+        self
     }
     pub fn with_chosen(mut self, chosen: usize) -> Self {
         self.set_chosen(Some(chosen));
@@ -387,18 +395,21 @@ impl RadioGroup {
         };
         self.choose(cx, at);
     }
-    /// An option's height, and how far its mark sits below its top.
-    fn row(&self, words: &Words, scale: u32) -> (u32, u32) {
-        let drop = mark_drop(words, scale);
-        (words.height(scale).max(drop + MARK) + PAD * 2, drop)
+    fn detail(&self, index: usize) -> Option<&Words> {
+        self.details.get(index)?.as_ref()
+    }
+    /// An option's height.
+    fn row(&self, index: usize, scale: u32) -> u32 {
+        let words = &self.options[index];
+        let detail = self.detail(index).map_or(0, |d| d.height(scale));
+        (words.height(scale) + detail).max(mark_drop(words, scale) + MARK) + PAD * 2
     }
     /// Each option's top and height.
     fn rows(&self, scale: u32) -> Vec<(i32, u32)> {
         let mut y = 0;
-        self.options
-            .iter()
-            .map(|words| {
-                let (height, _) = self.row(words, scale);
+        (0..self.options.len())
+            .map(|index| {
+                let height = self.row(index, scale);
                 let at = y;
                 y += height as i32;
                 (at, height)
@@ -416,12 +427,12 @@ impl Widget for RadioGroup {
         let scale = cx.scale();
         self.scale = scale;
         let (mut wide, mut tall) = (0, 0);
-        for words in &mut self.options {
+        for words in self.options.iter_mut().chain(self.details.iter_mut().flatten()) {
             words.lay_out(cx, room);
             wide = wide.max(words.width(scale));
         }
-        for words in &self.options {
-            tall += self.row(words, scale).0;
+        for index in 0..self.options.len() {
+            tall += self.row(index, scale);
         }
         Size {
             width: MARK + GAP + wide,
@@ -431,7 +442,7 @@ impl Widget for RadioGroup {
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
         self.width = size.width;
         let room = size.width.saturating_sub(MARK + GAP);
-        for words in &mut self.options {
+        for words in self.options.iter_mut().chain(self.details.iter_mut().flatten()) {
             words.lay_out(cx, Some(room));
         }
     }
@@ -452,8 +463,13 @@ impl Widget for RadioGroup {
             let mark_y = top + mark_drop(words, scale) as i32;
             draw_radio(cx, mark_x, mark_y, self.pressed == Some(index), self.chosen == Some(index));
             words.paint(cx, self.rtl, words_x, top, room, ink);
+            let detail = self.detail(index);
+            if let Some(detail) = detail {
+                let quiet = cx.theme().shadow;
+                detail.paint(cx, self.rtl, words_x, top + words.height(scale) as i32, room, quiet);
+            }
             if cx.focused() && index == current {
-                let wide = words.width(scale).min(room) + RING_OFF * 2;
+                let wide = words.width(scale).max(detail.map_or(0, |d| d.width(scale))).min(room) + RING_OFF * 2;
                 let x = if self.rtl { room as i32 + RING_OFF as i32 - wide as i32 } else { words_x - RING_OFF as i32 };
                 cx.focus_ring(Rect::new(x, y, wide, height));
             }
@@ -523,13 +539,13 @@ impl Widget for RadioGroup {
             .map(|(index, (words, (y, height)))| Item {
                 role: Role::Radio,
                 name: words.shown.clone(),
+                value: self.detail(index).map_or(String::new(), |d| d.shown.clone()),
                 state: State {
                     checked: self.chosen == Some(index),
                     ..State::default()
                 },
                 enabled: true,
                 rect: Rect::new(0, y, self.width, height),
-                ..Item::default()
             })
             .collect();
         Semantics {

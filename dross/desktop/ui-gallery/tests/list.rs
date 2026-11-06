@@ -1033,3 +1033,24 @@ fn scrolling_up_into_rows_taller_than_guessed_keeps_what_shows_in_place() {
     ui.frame().unwrap();
     assert_eq!(item(&mut ui, list, "k200").rect.y, place + 10);
 }
+
+#[test]
+fn a_row_with_no_dot_can_line_up_with_those_that_have_one() {
+    let mut ui = open("en");
+    const DOT: u32 = 0x2255aa;
+    let list = listed(&mut ui, vec![
+        ListRow::item("dot", "Title").mark(Mark::Dot(DOT)),
+        ListRow::item("room", "Title").mark(Mark::NoDot),
+        ListRow::item("none", "Title"),
+    ]);
+    let ink = ui.theme().ink;
+    let rect = |ui: &mut Ui<Headless>, key: &str| item(ui, list, key).rect;
+    let first_ink = |ui: &mut Ui<Headless>, key: &str| {
+        let rect = rect(ui, key);
+        (0..rect.h as i32).filter_map(|down| color_at(ui, rect.y + down, ink)).min()
+    };
+    assert_eq!(first_ink(&mut ui, "dot"), first_ink(&mut ui, "room"), "the same start");
+    assert!(first_ink(&mut ui, "none") < first_ink(&mut ui, "room"), "and it's more than none");
+    let room = rect(&mut ui, "room");
+    assert!((0..room.h as i32).all(|down| color_at(&ui, room.y + down, DOT).is_none()), "with nothing in it");
+}

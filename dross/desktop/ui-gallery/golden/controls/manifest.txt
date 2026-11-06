@@ -78,8 +78,8 @@ text-secret-ar-XB-1x 300 130 e71bfdf00e9bb595
 text-secret-ar-XB-2x 600 260 ce0570c7923e45f6
 row-wrap-en-1x 240 130 f4d96b79035c1266
 row-wrap-en-2x 480 260 fc821a9ac0d31770
-row-wrap-en-XA-1x 240 130 70598295a9ee2beb
-row-wrap-en-XA-2x 480 260 5392e9123dccfb1e
+row-wrap-en-XA-1x 240 130 aa462db1fc001adc
+row-wrap-en-XA-2x 480 260 ed906638614a5874
 row-wrap-ar-XB-1x 240 130 2ee7376fb7191fec
 row-wrap-ar-XB-2x 480 260 045f66fa7ea473c1
 button-link-en-1x 300 40 7e4c8b548e260503
