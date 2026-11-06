@@ -133,6 +133,7 @@ const CONTROLS: &[Control] = &[
     Control { name: "label", width: 300, height: 270, build: label },
     Control { name: "button", width: 420, height: 80, build: button },
     Control { name: "text-document", width: 300, height: 110, build: text_document },
+    Control { name: "list", width: 400, height: 200, build: list },
     Control { name: "menu-bar", width: 300, height: 40, build: menu_bar },
     Control { name: "tab-bar", width: 400, height: 50, build: tab_bar },
     Control { name: "separator", width: 200, height: 40, build: separator },
@@ -223,6 +224,33 @@ fn text_document(s: &mut Stage) {
     let text = vec![line; 6].join("\n");
     s.ui.update(doc, |f, cx| f.set_text(cx, &text));
     s.ui.focus(doc);
+}
+
+fn list(s: &mut Stage) {
+    let root = s.ui.root();
+    let row = s.ui.add(root, Row::new().padding(8).align(Align::Stretch));
+    s.ui.set_flex(row, 1);
+    let mut lists = Vec::new();
+    for _ in 0..2 {
+        let frame = s.ui.add(row, Frame::sunken().padding(1));
+        s.ui.set_flex(frame, 1);
+        let view = s.ui.add(frame, Scroll::new());
+        let list = s.ui.add(view, List::new());
+        let rows = vec![
+            ListRow::heading(s.say(m::heading())),
+            ListRow::new(s.say(m::row_title()), s.say(m::row_detail())),
+            ListRow::new(s.say(m::wrap_note()), ""),
+            ListRow::new("مرحبا بالعالم.txt", ""),
+            ListRow::new("report.txt", ""),
+        ];
+        s.ui.update(list, |l, _| {
+            l.set_rows(rows);
+            l.select(Some(1));
+        });
+        lists.push((frame, list));
+    }
+    s.ui.focus(lists[0].1);
+    s.ui.set_enabled(lists[1].0, false);
 }
 
 

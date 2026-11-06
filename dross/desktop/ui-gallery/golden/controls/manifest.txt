@@ -16,6 +16,12 @@ text-document-en-XA-1x 300 110 7f47013202ef5713
 text-document-en-XA-2x 600 220 fc97671d6c3286b8
 text-document-ar-XB-1x 300 110 10b8d817c86c02a9
 text-document-ar-XB-2x 600 220 6a37fb5d2322e37b
+list-en-1x 400 200 29456be9ed9f6f5d
+list-en-2x 800 400 7085fd226dfc5e4b
+list-en-XA-1x 400 200 37eb491d9b7a1610
+list-en-XA-2x 800 400 7e7fbbf87b496d9f
+list-ar-XB-1x 400 200 807d0ca9f12da81b
+list-ar-XB-2x 800 400 0141290337da18c7
 menu-bar-en-1x 300 40 1d090b0a2a637def
 menu-bar-en-2x 600 80 ba2acd702d9b4ab5
 menu-bar-en-XA-1x 300 40 1362efa052057f11
