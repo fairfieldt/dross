@@ -375,6 +375,8 @@ pub fn user_return(frame: &mut Frame) {
     };
     match forward(&p, &endpoint, frame, wire::UPCALL, None) {
         Ok(_) => {}
+        // An exiting thread can't wait for its upcall, and has nothing left to deliver it to. Its process goes on.
+        Err(()) if sched::current().killed() => {}
         Err(()) => p.kill(-1),
     }
 }
