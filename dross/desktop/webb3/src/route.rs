@@ -19,7 +19,7 @@ pub enum Section {
 pub enum Route {
     /// The list, and the item open beside it.
     Inbox(Option<String>),
-    /// A permission open in the Inbox. Only the window makes these: no link names one.
+    /// A permission open in the Inbox.
     Permission(String),
     /// `create` is New To-do.
     Todos { id: Option<String>, create: bool },
@@ -129,17 +129,22 @@ impl Route {
                 id: at(1).and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0).map(|n| n.to_string()),
                 create: at(1) == Some("new"),
             },
-            _ => Route::Inbox(item),
+            _ => match item.as_deref().and_then(|item| item.split_once(':')) {
+                // Links say what they name: an open item, a closed one, or a permission.
+                Some(("p", id)) => Route::Permission(id.to_string()),
+                Some(("i" | "c", id)) => Route::Inbox(Some(id.to_string())),
+                _ => Route::Inbox(item),
+            },
         }
     }
 
-    /// The link to this place. A permission has none, so it's the Inbox's.
+    /// The link to this place.
     pub fn to_hash(&self) -> String {
         let item_of = |item: &Option<String>| item.as_ref().map_or(String::new(), |i| format!("?item={}", encoded(i)));
         let id_of = |id: &Option<String>| id.as_ref().map_or(String::new(), |i| format!("/{}", encoded(i)));
         match self {
             Route::Inbox(item) => format!("#/{}", item_of(item)),
-            Route::Permission(_) => String::from("#/"),
+            Route::Permission(id) => format!("#/?item={}", encoded(&format!("p:{id}"))),
             Route::Todos { create: true, .. } => String::from("#/todos/new"),
             Route::Todos { id, .. } => format!("#/todos{}", id_of(id)),
             Route::Tasks => String::from("#/tasks"),

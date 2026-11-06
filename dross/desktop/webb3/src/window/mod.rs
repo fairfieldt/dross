@@ -8,14 +8,17 @@ mod files;
 mod inbox;
 mod list;
 mod new_task;
+mod proposal;
 mod questions;
 mod settings;
 mod task_view;
 mod tasks;
+mod todos;
 mod webb;
 
 use alloc::{collections::BTreeMap, string::{String, ToString}, vec::Vec};
 use crate::api::{InboxItem, Machine, Permission, Session};
+use crate::endpoints::Api;
 use crate::http::uuid4;
 use crate::m;
 use crate::net::{News, Request};
@@ -35,6 +38,7 @@ use oscar_ui::{
 use settings::Settings;
 use task_view::TaskPage;
 use tasks::Tasks;
+use todos::Todos;
 use webb::Webb;
 
 pub use task_view::MAX_PICTURES;
@@ -58,6 +62,7 @@ const PAGE_NEW: usize = 3;
 const PAGE_WEBB: usize = 4;
 const PAGE_FILES: usize = 5;
 const PAGE_SETTINGS: usize = 6;
+const PAGE_TODOS: usize = 7;
 
 /// The preference that says which section the window was last in, by the route of its top.
 const SECTION_PREF: &str = "section";
@@ -95,6 +100,12 @@ struct Shared {
     status: Id<Label>,
     refreshing: bool,
     refresh_again: bool,
+    /// The Inbox alone is being fetched, and whether it should be again, and the first half of what's on its way.
+    refreshing_inbox: bool,
+    refresh_inbox_again: bool,
+    new_inbox: Option<Vec<InboxItem>>,
+    /// A section's rows have changed.
+    relist: bool,
     /// Where a section has asked to go, once it has finished what it's doing.
     going: Option<Route>,
     /// A detail that's finished with, and the place left in its section.
@@ -115,6 +126,26 @@ impl Shared {
             self.refreshing = true;
             self.changed.clear();
             self.requests.push(Request::Refresh(self.filter.clone()));
+        }
+    }
+    /// What's open and what's waiting for permission, together, when only they have changed. One at a time.
+    fn refresh_inbox(&mut self) {
+        if self.refreshing_inbox {
+            self.refresh_inbox_again = true;
+        } else {
+            self.refreshing_inbox = true;
+            self.requests.push(Request::Api(Api::Inbox));
+            self.requests.push(Request::Api(Api::Permissions));
+        }
+    }
+    /// The Inbox came, as far as it did: what didn't is as it was.
+    fn inbox_refreshed(&mut self) {
+        if let Some(inbox) = self.new_inbox.take() {
+            self.inbox = inbox;
+        }
+        self.refreshing_inbox = false;
+        if core::mem::take(&mut self.refresh_inbox_again) {
+            self.refresh_inbox();
         }
     }
     fn now(&self) -> Option<i64> {
@@ -196,6 +227,7 @@ pub struct App {
     webb: Webb,
     files: Files,
     settings: Settings,
+    todos: Todos,
     pub closed: bool,
 }
 
@@ -215,21 +247,24 @@ impl App {
         let tasks_button = ui.add(nav, Button::new(m::tasks()));
         let inbox_button = ui.add(nav, Button::new(m::inbox_count(0)));
         let new_button = ui.add(nav, Button::new(m::new_task()));
+        let inbox_tools = ui.add(left, Row::new().gap(4));
         let frame = ui.add(left, Frame::sunken());
         ui.set_flex(frame, 1);
         let list_scroll = ui.add(frame, Scroll::new());
-        let list = ui.add(list_scroll, List::new());
+        // Letters are shortcuts, not a search of the rows.
+        let list = ui.add(list_scroll, List::new().without_type_ahead());
 
         let pages = ui.add(main, Stack::new());
         ui.set_flex(pages, 2);
         // Nothing open.
         ui.add(pages, Column::new());
         let task = TaskPage::build(ui, pages);
-        let inbox = Inbox::build(ui, pages);
+        let inbox = Inbox::build(ui, pages, list, inbox_tools);
         let new_task = NewTask::build(ui, pages);
         let webb = Webb::build(ui, pages);
         let files = Files::build(ui, pages);
         let settings = Settings::build(ui, pages);
+        let todos = Todos::build(ui, pages, inbox_tools);
 
         let status = ui.add(body, Label::plain("").truncate(Truncate::End).color(QUIET));
 
@@ -260,6 +295,10 @@ impl App {
                 status,
                 refreshing: false,
                 refresh_again: false,
+                refreshing_inbox: false,
+                refresh_inbox_again: false,
+                new_inbox: None,
+                relist: false,
                 going: None,
                 closing: None,
             },
@@ -270,6 +309,7 @@ impl App {
             webb,
             files,
             settings,
+            todos,
             closed: false,
         }
     }
@@ -277,6 +317,11 @@ impl App {
     /// The open task's text.
     pub fn transcript(&self) -> Id<Document> {
         self.task.transcript
+    }
+
+    /// The list beside the page.
+    pub fn list(&self) -> Id<List> {
+        self.list
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
@@ -327,6 +372,7 @@ impl App {
             Event::WindowFocus(focused) => {
                 self.shared.focused = focused;
                 self.task.focus_changed(ui, &self.shared);
+                self.inbox.focus_changed(ui);
             }
             Event::Activated(id) if id == self.tasks_button => self.open_section(ui, Section::Tasks),
             Event::Activated(id) if id == self.inbox_button => self.open_section(ui, Section::Inbox),
@@ -338,6 +384,9 @@ impl App {
             }
             Event::UnhandledKey { key: Key::Left, mods } if mods.0 & Mods::ALT != 0 => self.back(ui),
             Event::UnhandledKey { key: Key::Right, mods } if mods.0 & Mods::ALT != 0 => self.forward(ui),
+            Event::UnhandledKey { key: Key::Character(c @ ('j' | 'J' | 'k' | 'K')), mods } if !mods.shortcut() && !mods.has(Mods::ALT) => {
+                self.step_row(ui, matches!(c, 'j' | 'J'));
+            }
             event => self.route_event(ui, event),
         }
         self.settle(ui);
@@ -348,6 +397,7 @@ impl App {
         let shared = &mut self.shared;
         let _ = self.task.handle(ui, shared, event)
             || self.inbox.handle(ui, shared, event)
+            || self.todos.handle(ui, shared, event)
             || self.new_task.handle(ui, shared, event)
             || self.tasks.handle(ui, shared, event)
             || self.webb.handle(ui, shared, event)
@@ -370,12 +420,18 @@ impl App {
         if let Some(route) = self.shared.going.take() {
             self.go(ui, route);
         }
+        if core::mem::take(&mut self.shared.relist) {
+            self.show_list(ui);
+        }
         self.shared.store.schedule(ui.backend().now());
     }
 
     pub fn news<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
         let relist = matches!(news, News::Lists { .. } | News::Session(_) | News::Answer(Answer::Session(_) | Answer::Children { .. }));
         self.absorb(ui, &news);
+        if let News::Image { blob, picture } = &news {
+            self.inbox.picture_arrived(ui, blob, picture);
+        }
         match news {
             news @ (News::Image { .. }
             | News::Item(..)
@@ -389,6 +445,7 @@ impl App {
                 let shared = &mut self.shared;
                 self.task.news(ui, shared, &news);
                 self.inbox.news(ui, shared, &news);
+                self.todos.news(ui, shared, &news);
                 self.new_task.news(ui, shared, &news);
                 self.tasks.news(ui, shared, &news);
                 self.webb.news(ui, shared, &news);
@@ -396,9 +453,7 @@ impl App {
                 self.settings.news(ui, shared, &news);
             }
         }
-        if relist {
-            self.show_list(ui);
-        }
+        self.shared.relist |= relist;
         self.settle(ui);
     }
 
@@ -417,13 +472,18 @@ impl App {
                 shared.permissions = permissions.clone();
                 shared.machines = machines.clone();
                 shared.say_plain(ui, "");
-                // A permission that's been answered is finished with, as an item is.
-                let place = self.places.get(&Section::Inbox);
-                if let Some(Route::Permission(id)) = place
-                    && !shared.permissions.iter().any(|p| p.id == *id)
-                {
-                    shared.close_detail(Route::Inbox(None));
-                }
+            }
+            News::InboxChanged => shared.refresh_inbox(),
+            News::Answer(Answer::Inbox(inbox)) => shared.new_inbox = Some(inbox.clone()),
+            News::Answer(Answer::Permissions(permissions)) => {
+                shared.permissions = permissions.clone();
+                shared.inbox_refreshed();
+            }
+            // What was there is still the best there is.
+            News::ApiFailed { call: Api::Inbox, .. } => shared.say(ui, m::inbox_refresh_failed()),
+            News::ApiFailed { call: Api::Permissions, .. } => {
+                shared.inbox_refreshed();
+                shared.say(ui, m::inbox_refresh_failed());
             }
             News::Session(session) | News::Answer(Answer::Session(session)) => shared.keep_session(session),
             News::Failed(why) => {
@@ -445,7 +505,7 @@ impl App {
 
     /// When the window next has something to do by itself, on the backend's clock: for `Ui::wait`.
     pub fn wake_at(&self) -> u64 {
-        [self.tasks.wake_at(), self.task.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.shared.store.wake_at()]
+        [self.tasks.wake_at(), self.task.wake_at(), self.inbox.wake_at(), self.todos.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.shared.store.wake_at()]
             .into_iter()
             .flatten()
             .min()
@@ -457,6 +517,8 @@ impl App {
         let shared = &mut self.shared;
         self.tasks.tick(ui, shared, now);
         self.task.tick(ui, shared, now);
+        self.inbox.tick(ui, shared, now);
+        self.todos.tick(shared, now);
         self.webb.tick(ui, shared, now);
         self.files.tick(ui, shared, now);
         self.settings.tick(ui, shared, now);
@@ -465,11 +527,27 @@ impl App {
 
     /// Opens a section at its place. A section already showing stays as it is.
     fn open_section<B: Backend>(&mut self, ui: &mut Ui<B>, section: Section) {
-        if self.route.section() == section {
+        // To-dos are a place within the Inbox, and it's a way back from them.
+        let here = self.route.section() == section;
+        if here && !matches!(self.route, Route::Todos { .. }) {
             return;
         }
-        let route = self.places.get(&section).cloned().unwrap_or_else(|| section.top());
+        let place = if here { section.top() } else { self.places.get(&section).cloned().unwrap_or_else(|| section.top()) };
+        let route = if section == Section::Inbox { self.inbox.entry(ui, &self.shared, place) } else { place };
         self.go(ui, route);
+    }
+
+    /// Goes to the row beside the open one, leaving the keyboard on the list, as J and K are for walking along it.
+    fn step_row<B: Backend>(&mut self, ui: &mut Ui<B>, forward: bool) {
+        if matches!(self.route.section(), Section::Webb) {
+            return;
+        }
+        let Some(next) = list::beside(&self.rows, &self.route.place(), forward).cloned() else { return };
+        if next != self.route.place() {
+            self.go(ui, next.clone());
+            list::reveal(ui, self.list, &self.rows, &next);
+        }
+        ui.focus(self.list);
     }
 
     /// Goes to a place, which then belongs to Back and Forward.
@@ -508,6 +586,8 @@ impl App {
         }
         self.route = route.clone();
         self.places.insert(section, route.clone());
+        self.inbox.set_place(ui, section == Section::Inbox, matches!(route, Route::Todos { .. }));
+        self.todos.set_showing(ui, matches!(route, Route::Todos { .. }));
         if !matches!(route, Route::NewTask) {
             self.new_task.hide();
         }
@@ -518,20 +598,17 @@ impl App {
         self.task.set_showing(ui, shared, page == PAGE_TASK);
         match &route {
             Route::Task { id, .. } => self.task.open(ui, shared, id),
-            // It opens its task, where it's answered.
-            Route::Permission(id) => {
-                if let Some(session) = shared.permissions.iter().find(|p| p.id == *id).map(|p| p.session.clone()) {
-                    self.task.open(ui, shared, &session);
-                }
-            }
-            Route::Inbox(Some(id)) => self.inbox.show_item(ui, shared, id, self.list.into()),
+            Route::Permission(id) => self.inbox.show_permission(ui, shared, id),
+            Route::Inbox(Some(id)) => self.inbox.show_item(ui, shared, id),
+            Route::Inbox(None) => self.inbox.leave(ui),
+            Route::Todos { .. } => self.todos.show(ui, shared, &route),
             Route::NewTask => self.new_task.show(ui, shared),
             Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => self.webb.show(ui, shared, &route),
             Route::Files(_) => self.files.show(ui, shared, &route),
             Route::Settings(_) | Route::Machines | Route::AddMachine(_) | Route::Phone | Route::Connect | Route::WebbDisplay => {
                 self.settings.show(ui, shared, &route);
             }
-            Route::Inbox(None) | Route::Todos { .. } | Route::Tasks | Route::Search(_) | Route::Board(_) => {}
+            Route::Tasks | Route::Search(_) | Route::Board(_) => {}
         }
         self.drop_unused_task(ui);
         self.show_list(ui);
@@ -544,11 +621,10 @@ impl App {
 
     /// The page that shows a place. One that has gone shows nothing.
     fn page_of(&self, route: &Route) -> usize {
-        let shared = &self.shared;
         match route {
             Route::Task { .. } => PAGE_TASK,
-            Route::Permission(id) if shared.permissions.iter().any(|p| p.id == *id) => PAGE_TASK,
-            Route::Inbox(Some(id)) if shared.inbox.iter().any(|i| i.id == *id) => PAGE_INBOX,
+            Route::Permission(_) | Route::Inbox(Some(_)) => PAGE_INBOX,
+            Route::Todos { id: Some(_), .. } => PAGE_TODOS,
             Route::NewTask => PAGE_NEW,
             Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => PAGE_WEBB,
             Route::Files(_) => PAGE_FILES,
@@ -560,11 +636,7 @@ impl App {
     /// Closes the open task once no section's place is its page. A hidden one stays open, so it comes back as it was.
     fn drop_unused_task<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let Some(open) = self.task.open_id() else { return };
-        let used = self.places.values().any(|place| match place {
-            Route::Task { id, .. } => id == open,
-            Route::Permission(id) => self.shared.permissions.iter().any(|p| p.id == *id && p.session == open),
-            _ => false,
-        });
+        let used = self.places.values().any(|place| matches!(place, Route::Task { id, .. } if id == open));
         if !used {
             self.task.leave(ui, &mut self.shared);
         }
@@ -581,6 +653,7 @@ impl App {
         };
         self.rows = match self.route.section() {
             Section::Tasks => self.tasks.rows(ui, shared, selected),
+            Section::Inbox if matches!(self.route, Route::Todos { .. }) => self.todos.rows(ui),
             Section::Inbox => self.inbox.rows(ui, shared),
             Section::Webb | Section::Notes | Section::Scouts => self.webb.rows(ui, shared, &self.route),
             Section::Files => self.files.rows(ui, shared, &self.route),

@@ -7,6 +7,9 @@ fn links_open_what_they_name() {
     let cases = [
         ("#/", Route::Inbox(None)),
         ("#/?item=i1", Route::Inbox(id("i1"))),
+        ("#/?item=i%3Aq", Route::Inbox(id("q"))),
+        ("#/?item=c:q", Route::Inbox(id("q"))),
+        ("#/?item=p:q", Route::Permission("q".into())),
         ("https://webb3.example/#/?item=i1", Route::Inbox(id("i1"))),
         ("#/s/claude%3A12", Route::task("claude:12")),
         ("#/s/a?item=x%20y", Route::Task { id: "a".into(), item: id("x y") }),
@@ -50,6 +53,7 @@ fn a_route_written_out_reads_back_the_same() {
     for route in [
         Route::Inbox(None),
         Route::Inbox(id("i 1")),
+        Route::Permission("p 1".into()),
         Route::Tasks,
         Route::Task { id: "claude:1".into(), item: id("a/b") },
         Route::NewTask,

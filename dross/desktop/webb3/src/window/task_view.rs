@@ -182,14 +182,20 @@ impl TaskPage {
         }
         if let Some((_, allow)) = self.ask_choices.iter().find(|(b, _)| id == *b) {
             let (permission, kind) = (allow.id.clone(), allow.kind.clone());
-            let questions = shared.permissions.iter().find(|p| p.id == permission).map_or(Vec::new(), |p| p.questions.clone());
             let form = self.ask_ids.iter().position(|shown| *shown == permission).and_then(|at| self.ask_forms.get(at));
-            let answers = form.and_then(|form| form.answers(ui, &questions));
+            let answers = form.and_then(|form| form.answers(ui));
             // Allowing needs its questions answered. Denying doesn't.
             if answers.is_none() && kind.starts_with("allow") {
+                if let Some(missing) = form.and_then(|form| form.first_missing(ui)) {
+                    ui.focus(missing);
+                }
+                shared.say(ui, m::inbox_answer_all());
                 return true;
             }
             let answers = answers.unwrap_or_else(Answers::new);
+            if let Some(form) = form {
+                form.clear_secrets(ui);
+            }
             shared.ask(Request::Permission { id: permission, decision: kind, answers, client_id: shared.new_id() });
             return true;
         }
@@ -199,7 +205,12 @@ impl TaskPage {
     /// What's only about the open task.
     pub(super) fn take_news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: News) {
         match news {
-            News::Image { blob, picture } => self.picture_arrived(ui, blob, picture),
+            News::Image { blob, picture } => {
+                for form in &mut self.ask_forms {
+                    form.picture_arrived(ui, &blob, &picture);
+                }
+                self.picture_arrived(ui, blob, picture);
+            }
             News::Item(session, item) => {
                 if self.open.as_ref().is_some_and(|o| o.id == session && o.loaded) {
                     if let Some(open) = &mut self.open {
@@ -474,7 +485,7 @@ impl TaskPage {
 
     /// Permissions the open task is waiting on, above its message box. Left alone while they're the same, so that what's
     /// being typed into one stays.
-    fn update_asks<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
+    fn update_asks<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         let pending: Vec<Permission> = match &self.open {
             Some(open) => shared.permissions.iter().filter(|p| p.session == open.id).cloned().collect(),
             None => Vec::new(),
@@ -496,6 +507,7 @@ impl TaskPage {
             }
             let mut form = QuestionForm::default();
             form.add(ui, row, &permission.questions);
+            form.ask_for_pictures(shared, &permission.questions);
             self.ask_forms.push(form);
             // With no options, only the Claude app can answer it, as the server would say.
             if permission.options.is_empty() {

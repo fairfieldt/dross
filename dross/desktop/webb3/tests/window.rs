@@ -128,6 +128,16 @@ fn click(ui: &mut Ui<Headless>, name: &str) {
     let button = ui.find(Role::Button, name).unwrap_or_else(|| panic!("no button {name}"));
     ui.invoke(button.id, Action::Activate);
 }
+/// Picks an option of a question by what it says.
+fn choose(ui: &mut Ui<Headless>, name: &str) {
+    let controls = ui.describe();
+    if let Some(check) = controls.iter().find(|i| i.role == Role::Checkbox && i.name == name) {
+        return ui.invoke(check.id, Action::Activate);
+    }
+    let group = controls.iter().find(|i| i.role == Role::RadioGroup && i.items.iter().any(|item| item.name == name)).expect(name);
+    let at = group.items.iter().position(|item| item.name == name).unwrap();
+    ui.invoke(group.id, Action::Choose(at));
+}
 fn one_task() -> (Ui<Headless>, App) {
     let (mut ui, mut app) = opened();
     app.news(&mut ui, lists(vec![session("a", 1, "First", "waiting")], vec![], vec![], vec![]));
@@ -435,8 +445,8 @@ fn a_question_needs_every_answer_before_it_is_sent() {
         {"id": "two", "question": "Why?", "other": true, "options": []}]});
     app.news(&mut ui, lists(vec![], vec![item], vec![], vec![]));
     app.open_inbox_item(&mut ui, "q");
-    assert_eq!(pump(&mut ui, &mut app), vec![Request::Api(Api::MarkSeen(vec!["q".into()]))]);
-    click(&mut ui, "Blue");
+    pump(&mut ui, &mut app);
+    choose(&mut ui, "Blue");
     pump(&mut ui, &mut app);
     click(&mut ui, "Answer");
     assert!(pump(&mut ui, &mut app).is_empty());
@@ -450,7 +460,7 @@ fn a_question_needs_every_answer_before_it_is_sent() {
     assert_eq!(id, "q");
     assert_eq!(*body, json!({"action": "answer", "answers": {"one": ["Blue"], "two": ["Because"]}}));
     // Once replied, the page closes.
-    app.news(&mut ui, News::Replied);
+    app.news(&mut ui, News::Replied("q".into()));
     ui.frame().unwrap();
     assert!(ui.find(Role::Button, "Answer").is_none());
 }
@@ -460,7 +470,7 @@ fn messages_and_approvals_offer_what_the_server_accepts() {
     let (mut ui, mut app) = opened();
     let items = vec![
         json!({"id": "m", "kind": "message", "text": "FYI", "seenAt": 1}),
-        json!({"id": "n", "kind": "message", "text": "Plug it in", "needs": "plug", "seenAt": 1}),
+        json!({"id": "n", "kind": "message", "text": "Plug it in", "needs": "plug", "sessionId": "s", "seenAt": 1}),
         json!({"id": "a", "kind": "approval", "text": "Merge?", "seenAt": 1}),
     ];
     app.news(&mut ui, lists(vec![], items, vec![], vec![]));
@@ -474,14 +484,13 @@ fn messages_and_approvals_offer_what_the_server_accepts() {
     assert!(matches!(requests.as_slice(), [Request::Reply { body, .. }] if body["action"] == "approve"));
     app.open_inbox_item(&mut ui, "n");
     pump(&mut ui, &mut app);
-    // Reply says something, so it waits for words.
-    click(&mut ui, "Reply");
-    assert!(pump(&mut ui, &mut app).is_empty());
-    let answer = ui.find(Role::TextField, "Your answer").unwrap();
+    // Send says something, so it waits for words.
+    assert!(!ui.find(Role::Button, "Send").unwrap().enabled);
+    let answer = ui.find(Role::TextField, "Your reply").unwrap();
     ui.focus(answer.id);
     type_text(&mut ui, "Done");
     pump(&mut ui, &mut app);
-    click(&mut ui, "Reply");
+    click(&mut ui, "Send");
     let requests = pump(&mut ui, &mut app);
     assert!(matches!(requests.as_slice(), [Request::Reply { body, .. }] if body["action"] == "reply" && body["text"] == "Done"));
 }
@@ -708,9 +717,7 @@ fn each_section_keeps_what_was_open_in_it() {
     pump(&mut ui, &mut app);
     click(&mut ui, "Inbox");
     pump(&mut ui, &mut app);
-    assert_eq!(app.route(), &Route::Inbox(None));
-    app.open_inbox_item(&mut ui, "m");
-    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("m".into())), "it opens on what's first, in a window this wide");
     // Back in Tasks the task is as it was, with nothing asked of the server.
     click(&mut ui, "Tasks");
     assert_eq!(pump(&mut ui, &mut app), vec![]);
@@ -745,7 +752,7 @@ fn closing_what_is_open_leaves_the_section_at_its_list() {
     app.news(&mut ui, lists(vec![], items, vec![], vec![]));
     app.open_inbox_item(&mut ui, "m");
     pump(&mut ui, &mut app);
-    app.news(&mut ui, News::Replied);
+    app.news(&mut ui, News::Replied("m".into()));
     assert_eq!(app.route(), &Route::Inbox(None));
 }
 
@@ -991,7 +998,7 @@ fn a_permission_with_questions_sends_their_answers() {
     app.news(&mut ui, list(&permission));
     app.open_task(&mut ui, "a");
     pump(&mut ui, &mut app);
-    click(&mut ui, "Blue");
+    choose(&mut ui, "Blue");
     pump(&mut ui, &mut app);
     // Not without every answer.
     click(&mut ui, "Submit");
@@ -1063,7 +1070,8 @@ fn an_open_question_shows_its_questions_and_not_its_text() {
     let shown: Vec<String> = ui.describe().into_iter().filter(|i| i.role == Role::Document && i.shown).map(|i| i.value).collect();
     assert!(shown.iter().any(|v| v.contains("Which one?")), "{shown:?}");
     assert!(!shown.iter().any(|v| v.contains("The text repeats")), "{shown:?}");
-    assert!(has_label(&mut ui, "It's red"));
+    let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup).unwrap();
+    assert_eq!((group.items[0].name.as_str(), group.items[0].value.as_str()), ("Red", "It's red"));
     assert!(ui.find(Role::TextField, "Your answer").is_none());
 }
 
@@ -1091,7 +1099,7 @@ fn typing_replaces_a_single_choice_and_choosing_replaces_what_was_typed() {
     app.news(&mut ui, lists(vec![], vec![item], vec![], vec![]));
     app.open_inbox_item(&mut ui, "q");
     pump(&mut ui, &mut app);
-    click(&mut ui, "Red");
+    choose(&mut ui, "Red");
     pump(&mut ui, &mut app);
     let field = ui.find(Role::TextField, "Another answer").unwrap();
     ui.focus(field.id);
@@ -1099,7 +1107,8 @@ fn typing_replaces_a_single_choice_and_choosing_replaces_what_was_typed() {
     pump(&mut ui, &mut app);
     click(&mut ui, "Answer");
     assert!(matches!(pump(&mut ui, &mut app).as_slice(), [Request::Reply { body, .. }] if body["answers"]["a"] == json!(["Green"])));
-    click(&mut ui, "Red");
+    app.news(&mut ui, News::AnswerFailed { id: "q".into(), status: None, why: "Not yet".into() });
+    choose(&mut ui, "Red");
     pump(&mut ui, &mut app);
     assert_eq!(ui.find(Role::TextField, "Another answer").unwrap().value, "");
     click(&mut ui, "Answer");
@@ -1466,15 +1475,11 @@ fn a_permission_opened_from_the_inbox_closes_once_answered() {
     let first = || session("a", 1, "First", "waiting");
     app.news(&mut ui, lists(vec![first()], vec![], vec![permission.clone()], vec![]));
     click(&mut ui, "Inbox (1)");
-    pump(&mut ui, &mut app);
-    let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.rect.w != 0).unwrap();
-    ui.invoke(list.id, Action::Choose(0));
     let requests = pump(&mut ui, &mut app);
-    assert!(requests.contains(&Request::Open("a".into())), "{requests:?}");
+    assert!(!requests.contains(&Request::Open("a".into())), "it's answered where it is: {requests:?}");
     assert_eq!(app.route(), &Route::Permission("p1".into()));
     click(&mut ui, "Yes");
     pump(&mut ui, &mut app);
     app.news(&mut ui, lists(vec![first()], vec![], vec![], vec![]));
     assert_eq!(app.route(), &Route::Inbox(None));
-    assert!(pump(&mut ui, &mut app).contains(&Request::Watch(None)), "and nothing shows the task now");
 }

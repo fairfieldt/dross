@@ -130,7 +130,7 @@ fn main() {
     net.request(Request::Seen { id: item.id.clone(), revision: item.revision });
     let question = item.questions.first().expect("FAIL: no question").id.clone();
     net.request(Request::Reply { id: item.id.clone(), body: json!({"action": "answer", "answers": {question: ["Blue"]}}) });
-    until(&news, "an answered question", |item| matches!(item, News::Replied).then_some(()));
+    until(&news, "an answered question", |item| matches!(item, News::Replied(_)).then_some(()));
     agent_says(&news, &session, "the agent hearing the answer", "blue");
     wait_idle(&mut net, &news, &session);
 

@@ -4,8 +4,8 @@
 //! Routes are `crates/server/src/main.rs`'s; see PARITY.md section 6.
 use alloc::{boxed::Box, collections::BTreeMap, string::{String, ToString}, vec::Vec};
 use crate::api::{
-    AuthKeys, BlobUpload, BoardPost, CallSettings, Command, DeviceList, InboxItem, InboxPage, MachineRequest, McpInfo, Note, Page, PresenceTiming,
-    ProposalRun, SearchHit, Session, SharedFile, SharedFileList, TaskDirs, TodoItem, TodoList, WebbDisplay, WebbStatus, WebbUnread, NotifySettings,
+    AuthKeys, BlobUpload, BoardPost, CallSettings, Command, DeviceList, InboxItem, InboxPage, MachineRequest, McpInfo, Note, Page, Permission,
+    PresenceTiming, ProposalRun, SearchHit, Session, SharedFile, SharedFileList, TaskDirs, TodoItem, TodoList, WebbDisplay, WebbStatus, WebbUnread, NotifySettings,
     ProposalStart, commands, posts, rows,
 };
 use crate::rules::{Mode, TaskFilter};
@@ -236,6 +236,9 @@ pub enum Api {
     Search(String),
 
     // The Inbox.
+    /// What's open, which with `Permissions` is all the Inbox needs when something in it changes.
+    Inbox,
+    Permissions,
     InboxOf(String),
     InboxItem(String),
     /// A page of closed items, from the cursor of the one before.
@@ -316,6 +319,8 @@ pub enum Answer {
     Command(Command),
     Items { session: String, page: Page },
     Search { query: String, hits: Vec<SearchHit> },
+    Inbox(Vec<InboxItem>),
+    Permissions(Vec<Permission>),
     InboxOf { session: String, items: Vec<InboxItem> },
     InboxItem(InboxItem),
     /// `first` if it's the newest page, so it replaces what's held, rather than going after it.
@@ -411,6 +416,8 @@ impl Api {
                 get(session_path(session, &format!("/items?{}", parts.join("&"))))
             }
             Api::Search(q) => get(query("/api/search", &[("q", Some(q))])),
+            Api::Inbox => get(String::from("/api/inbox")),
+            Api::Permissions => get(String::from("/api/permissions")),
             Api::InboxOf(session) => get(query("/api/inbox", &[("session", Some(session))])),
             Api::InboxItem(id) => get(format!("/api/inbox/{}", encoded(id))),
             Api::ClosedInbox { before, limit } => {
@@ -533,6 +540,8 @@ impl Api {
                 query: query.clone(),
                 hits: rows(value, "hits").iter().filter_map(SearchHit::parse).collect(),
             },
+            Api::Inbox => Answer::Inbox(rows(value, "items").iter().filter_map(InboxItem::parse).collect()),
+            Api::Permissions => Answer::Permissions(rows(value, "permissions").iter().filter_map(Permission::parse).collect()),
             Api::InboxOf(session) => Answer::InboxOf {
                 session: session.clone(),
                 items: rows(value, "items").iter().filter_map(InboxItem::parse).collect(),
