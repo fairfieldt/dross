@@ -2016,3 +2016,19 @@ fn a_row_shares_a_baseline_at_every_scale() {
         assert!(spread < scale, "at scale {scale}, the letters end on rows {rows:?}");
     }
 }
+
+#[test]
+fn a_number_stands_where_the_window_reads_from() {
+    for (locale, at_the_start) in [("en", true), ("ar", false), ("ar-XB", false)] {
+        let mut ui = open(locale);
+        let root = ui.root();
+        ui.add(root, NumberField::new(m::name()).with_value(12));
+        ui.frame().unwrap();
+        let rect = ui.describe().into_iter().find(|i| i.role == Role::NumberField).unwrap().rect;
+        let middle = rect.x as u32 + rect.w / 2;
+        let rows = rect.y as u32 + 3..rect.y as u32 + rect.h - 3;
+        let left = lowest_ink(&ui, rect.x as u32 + 3..middle, rows.clone()).is_some();
+        let right = lowest_ink(&ui, middle..rect.x as u32 + rect.w - 3, rows).is_some();
+        assert_eq!((left, right), (at_the_start, !at_the_start), "{locale}");
+    }
+}

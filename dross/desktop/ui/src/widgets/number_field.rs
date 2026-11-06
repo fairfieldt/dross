@@ -43,7 +43,7 @@ impl NumberField {
     /// `label` names it for tests and assistive technology.
     pub fn new(label: Msg) -> Self {
         Self {
-            field: TextArea::field().label(label).content_type(ContentType::Number),
+            field: TextArea::field().label(label).content_type(ContentType::Number).reads_as_window(),
             min: i64::MIN,
             max: i64::MAX,
             step: 1,

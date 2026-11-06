@@ -83,6 +83,8 @@ pub struct TextArea {
     placeholder_layout: Option<TextLayout>,
     /// The text of a secret field. The editor only ever has its masks, so the text isn't shaped.
     secret: Option<String>,
+    /// Whether it reads as the window does, whatever's in it.
+    as_window: bool,
     read_only: bool,
     paste_to_program: bool,
     /// What was pasted, until the program asks for it.
@@ -123,6 +125,7 @@ impl TextArea {
             placeholder: None,
             placeholder_layout: None,
             secret: None,
+            as_window: false,
             read_only: false,
             paste_to_program: false,
             pasted: None,
@@ -176,6 +179,11 @@ impl TextArea {
     /// Shows this, quietly, while there's no text.
     pub fn placeholder(mut self, placeholder: Msg) -> Self {
         self.placeholder = Some(placeholder);
+        self
+    }
+    /// What's in it is the program's, in the window's language, so it reads as the window does, not as its letters do.
+    pub(super) fn reads_as_window(mut self) -> Self {
+        self.as_window = true;
         self
     }
     /// The text can be selected and copied, but the user can't change it.
@@ -477,7 +485,7 @@ impl TextArea {
             self.placeholder_layout = Some(text.layout(&words, &style, None));
         }
         // What's typed keeps its own direction, whatever the interface's.
-        let (text, style) = cx.content_text(size);
+        let (text, style) = if self.as_window { cx.interface_text(size) } else { cx.content_text(size) };
         let mut editor = text.editor(&style);
         match &self.secret {
             Some(secret) => editor.set_text(&masks_of(secret)),

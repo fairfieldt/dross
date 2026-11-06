@@ -8,15 +8,16 @@
 //! add it to `CONTROLS` with a size, run the command above and look at the pictures: `en-XA` shows
 //! what's hardcoded or cut off, and `ar-XB` what doesn't mirror. A scene's words must come from the
 //! catalog (`s.say(m::...)` where a control takes plain text), or the pseudo-locales can't reach them.
-//! Pictures of the first scale are kept in `golden/controls`; the manifest there covers both.
+//! Pictures of the first scale are kept in `golden/controls`; the manifest there covers both. A scene that opens an
+//! alert or a dialog draws what's in that window, as `Ui::dialog_window` gives it, whatever size it took.
 use oscar_intl::{Intl, Msg};
 use oscar_text::{Align as TextAlign, Span, Truncate};
 use oscar_ui::{
-    AnyId, FileDialog, FileEntry, Headless, Id, Input, Key, Mods, TextSystem, Ui, UiOptions,
+    Alert, AnyId, Dialog, FileDialog, FileEntry, Headless, Id, Input, Key, Mods, TextSystem, Ui, UiOptions,
     widgets::{
-        Align, Block, BlockRow, Button, Cell, Column, Document, Frame, Icon, Label, List, ListRow, Mark,
-        MenuBar, MenuEntry, MenuItem, Place, RichBlock, RichEditor, RichLine, Row, Ruler, Scroll, Section,
-        Select, Separator, Sheet, Split, TabBar, TextArea, ToolButton,
+        Align, Block, BlockRow, Button, Cell, Checkbox, Column, Document, Frame, Grid, Icon, IconView, Image, Label, List,
+        ListRow, Mark, MenuBar, MenuButton, MenuEntry, MenuItem, NumberField, Picture, Place, ProgressBar, RadioGroup, RichBlock,
+        RichEditor, RichLine, Row, Ruler, Scroll, Section, Select, Separator, Sheet, Slider, Split, TabBar, TextArea, ToolButton,
     },
 };
 use oscar_ui_gallery::{SCENES, m, manifest_line, play};
@@ -24,7 +25,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -161,6 +162,26 @@ const CONTROLS: &[Control] = &[
     Control { name: "rich-editor", width: 420, height: 300, build: rich_editor },
     Control { name: "file-open", width: 460, height: 260, build: file_open },
     Control { name: "tooltip", width: 300, height: 70, build: tooltip },
+    Control { name: "checkbox", width: 320, height: 440, build: checkbox },
+    Control { name: "radio-group", width: 320, height: 200, build: radio_group },
+    Control { name: "image", width: 420, height: 120, build: image },
+    Control { name: "icon-view", width: 200, height: 40, build: icon_view },
+    Control { name: "progress-bar", width: 240, height: 120, build: progress_bar },
+    Control { name: "grid", width: 360, height: 250, build: grid },
+    Control { name: "slider", width: 240, height: 140, build: slider },
+    Control { name: "number-field", width: 240, height: 170, build: number_field },
+    Control { name: "menu-button", width: 300, height: 180, build: menu_button },
+    Control { name: "menu-marks", width: 320, height: 210, build: menu_marks },
+    Control { name: "menu-submenu", width: 400, height: 250, build: menu_submenu },
+    Control { name: "split-side", width: 400, height: 110, build: split_side },
+    Control { name: "frame-raised", width: 300, height: 210, build: frame_raised },
+    Control { name: "alert", width: 300, height: 200, build: alert },
+    Control { name: "alert-detail", width: 300, height: 200, build: alert_detail },
+    Control { name: "alert-replace", width: 300, height: 200, build: alert_replace },
+    Control { name: "alert-other", width: 300, height: 200, build: alert_other },
+    Control { name: "alert-long", width: 300, height: 200, build: alert_long },
+    Control { name: "dialog", width: 300, height: 200, build: dialog },
+    Control { name: "dialog-tall", width: 300, height: 200, build: dialog_tall },
 ];
 
 /// A scene's window, and what a user can do to it.
@@ -201,6 +222,15 @@ impl Stage {
         self.ui.backend_mut().clock += 1_000_000_000;
         let now = self.ui.backend().clock;
         while self.ui.wait(now).unwrap() != oscar_ui::Event::Timeout {}
+    }
+    /// Lets this much time pass, in steps as a program's loop would, for what moves by itself.
+    fn wait(&mut self, steps: u32, each: u64) {
+        for _ in 0..steps {
+            self.ui.frame().unwrap();
+            self.ui.backend_mut().clock += each;
+            let now = self.ui.backend().clock;
+            while self.ui.wait(now).unwrap() != oscar_ui::Event::Timeout {}
+        }
     }
     /// A column filling the window, to build in.
     fn body(&mut self) -> Id<Column> {
@@ -683,6 +713,258 @@ fn tooltip(s: &mut Stage) {
     s.rest_on(rested);
 }
 
+fn checkbox(s: &mut Stage) {
+    let body = s.body();
+    s.ui.add(body, Checkbox::new(m::show_hidden()));
+    s.ui.add(body, Checkbox::new(m::show_hidden()).checked(true));
+    let mixed = s.ui.add(body, Checkbox::new(m::read_only()));
+    s.ui.update(mixed, |c, _| c.set_mixed());
+    s.ui.add(body, Checkbox::new(m::show_hidden()).detail(m::hidden_detail()));
+    let off = s.ui.add(body, Checkbox::new(m::show_hidden()).checked(true).detail(m::hidden_detail()));
+    s.ui.set_enabled(off, false);
+    let quiet = s.ui.add(body, Checkbox::new(m::read_only()));
+    s.ui.update(quiet, |c, _| c.set_mixed());
+    s.ui.set_enabled(quiet, false);
+    let focused = s.ui.add(body, Checkbox::new(m::show_hidden()).detail(m::hidden_detail()));
+    let pressed = s.ui.add(body, Checkbox::new(m::read_only()));
+    s.ui.add(body, Checkbox::new(m::wrap_note()).detail(m::wrap_note()));
+    // Someone else's words, reading the other way from the window's.
+    s.ui.add(body, Checkbox::new("مرحبا بالعالم"));
+    s.ui.focus(focused);
+    s.press(pressed);
+}
+
+fn radio_group(s: &mut Stage) {
+    let body = s.body();
+    let details = [Some(m::small_detail()), None, Some(m::large_detail())];
+    let group = RadioGroup::new(m::size(), [m::small(), m::medium(), m::large()]).details(details).with_chosen(0);
+    let focused = s.ui.add(body, group);
+    let row = s.ui.add(body, Row::new().gap(24));
+    s.ui.add(row, RadioGroup::new(m::size(), [m::small(), m::medium()]));
+    let off = s.ui.add(row, RadioGroup::new(m::size(), [m::small(), m::medium()]).with_chosen(1));
+    s.ui.set_enabled(off, false);
+    s.ui.focus(focused);
+}
+
+/// Colors that go a different way down and across, so that it shows if a picture turns around or stretches.
+fn picture(width: u32, height: u32) -> Arc<Picture> {
+    let at = |x: u32, y: u32| (x * 255 / width) << 16 | (y * 255 / height) << 8 | 0x40;
+    let pixels = (0..height).flat_map(|y| (0..width).map(move |x| at(x, y))).collect();
+    Arc::new(Picture::new(width, height, pixels).unwrap())
+}
+
+fn image(s: &mut Stage) {
+    let root = s.ui.root();
+    let row = s.ui.add(root, Row::new().padding(8).gap(12).align(Align::Start));
+    // Scaled down with its shape kept, and never enlarged.
+    s.ui.add(row, Image::new(m::picture_name()).picture(picture(200, 100)).max_size(80, 80));
+    s.ui.add(row, Image::new(m::picture_name()).picture(picture(24, 24)).fixed_size(60, 60));
+    // Its name shows while there's no picture.
+    s.ui.add(row, Image::new(m::picture_name()).fixed_size(80, 60));
+    let off = s.ui.add(row, Image::new(m::picture_name()).picture(picture(40, 40)).max_size(40, 40));
+    s.ui.set_enabled(off, false);
+    let focused = s.ui.add(row, Image::new(m::picture_name()).picture(picture(40, 40)).clickable());
+    s.ui.focus(focused);
+}
+
+fn icon_view(s: &mut Stage) {
+    let root = s.ui.root();
+    let row = s.ui.add(root, Row::new().padding(8).gap(8));
+    // This one points, so it turns around when the window reads the other way.
+    s.ui.add(row, IconView::new(ARROW).mirrors().label(m::undo()));
+    s.ui.add(row, IconView::new(CORNER).label(m::save()));
+    s.ui.add(row, IconView::new(ARROW).mirrors().color(0x8a3324));
+    let off = s.ui.add(row, IconView::new(ARROW).mirrors().color(0x8a3324));
+    s.ui.set_enabled(off, false);
+}
+
+fn progress_bar(s: &mut Stage) {
+    let body = s.body();
+    let bars = [(0, 10), (3, 10), (10, 10)].map(|(done, total)| (s.ui.add(body, ProgressBar::new(m::copying())), done, total));
+    for (bar, done, total) in bars {
+        s.ui.update(bar, |b, _| b.set_progress(done, total));
+    }
+    s.ui.add(body, ProgressBar::new(m::copying()).indeterminate());
+    let off = s.ui.add(body, ProgressBar::new(m::copying()));
+    s.ui.update(off, |b, _| b.set_progress(1, 2));
+    s.ui.set_enabled(off, false);
+    s.wait(12, 100_000_000);
+}
+
+fn grid(s: &mut Stage) {
+    let body = s.body();
+    let grid = s.ui.add(body, Grid::new(2));
+    s.ui.add(grid, Label::new(m::name()));
+    let name = s.ui.add(grid, TextArea::field().label(m::name()));
+    s.ui.set_flex(name, 1);
+    s.ui.update(name, |f, cx| f.set_text(cx, "report.txt"));
+    s.ui.add(grid, Label::new(m::size()));
+    let size = s.ui.add(grid, Select::new(m::size(), sizes(s)));
+    s.ui.update(size, |c, _| c.set_chosen(Some(1)));
+    s.ui.add(grid, Label::new(m::copies()));
+    s.ui.add(grid, NumberField::new(m::copies()).with_value(3));
+    s.ui.add(grid, Label::new(m::notes()));
+    let notes = s.ui.add(grid, TextArea::lines(2, 2).label(m::notes()));
+    s.ui.set_flex(notes, 1);
+    s.ui.add(grid, Label::new(m::read_only()));
+    s.ui.add(grid, Checkbox::new(m::show_hidden()).detail(m::hidden_detail()));
+}
+
+fn slider(s: &mut Stage) {
+    let body = s.body();
+    for value in [0, 40, 100] {
+        s.ui.add(body, Slider::new(m::volume(), 0, 100).with_value(value));
+    }
+    let focused = s.ui.add(body, Slider::new(m::volume(), 0, 100).step(20).with_value(60));
+    let off = s.ui.add(body, Slider::new(m::volume(), 0, 100).with_value(40));
+    s.ui.set_enabled(off, false);
+    s.ui.focus(focused);
+}
+
+fn number_field(s: &mut Stage) {
+    let body = s.body();
+    s.ui.add(body, NumberField::new(m::copies()).with_value(1234567));
+    s.ui.add(body, NumberField::new(m::copies()).with_value(-12));
+    let focused = s.ui.add(body, NumberField::new(m::copies()).range(0, 9));
+    let off = s.ui.add(body, NumberField::new(m::copies()).with_value(3));
+    s.ui.set_enabled(off, false);
+    s.ui.focus(focused);
+    s.key(Key::Character('7'), 0);
+}
+
+fn menu_button(s: &mut Stage) {
+    let body = s.body();
+    let row = s.ui.add(body, Row::new());
+    let open = s.ui.add(row, MenuButton::new(m::more(), file_menu()));
+    s.ui.add(row, MenuButton::new(m::more(), file_menu()));
+    let off = s.ui.add(row, MenuButton::new(m::more(), file_menu()));
+    s.ui.set_enabled(off, false);
+    s.press(open);
+}
+
+/// A menu with what a line of one can be: checked, one of several, disabled, or opening another.
+fn marked_menu() -> Vec<MenuEntry> {
+    let item = |label, command| MenuItem::new(label, command);
+    let zoom = vec![
+        MenuEntry::Item(item(m::item_larger(), 20).shortcut("Ctrl++")),
+        MenuEntry::Item(item(m::item_smaller(), 21).enabled(false).shortcut("Ctrl+-")),
+        MenuEntry::Separator,
+        MenuEntry::Item(item(m::item_actual(), 22).checked(true)),
+    ];
+    vec![
+        MenuEntry::Item(item(m::item_wrap(), 10).checked(true).shortcut("Ctrl+L")),
+        MenuEntry::Item(item(m::item_ruler(), 11)),
+        MenuEntry::Item(item(m::item_paste(), 12).enabled(false).shortcut("Ctrl+V")),
+        MenuEntry::Item(item(m::item_undo(), 13).enabled(false).checked(true)),
+        MenuEntry::Separator,
+        MenuEntry::Item(item(m::small(), 14).radio()),
+        MenuEntry::Item(item(m::medium(), 15).radio().checked(true)),
+        MenuEntry::Separator,
+        MenuEntry::Item(item(m::item_zoom(), 16).submenu(zoom)),
+    ]
+}
+
+fn menu_marks(s: &mut Stage) {
+    let root = s.ui.root();
+    s.ui.add(root, MenuBar::new().menu(m::menu_view(), marked_menu()));
+    s.ui.frame().unwrap();
+    s.key(Key::Character('v'), Mods::ALT);
+}
+
+fn menu_submenu(s: &mut Stage) {
+    menu_marks(s);
+    s.ui.frame().unwrap();
+    // From the first line, up and around to the last, then into what it opens.
+    s.key(Key::Up, 0);
+    s.ui.frame().unwrap();
+    s.key(if s.ui.intl().direction() == oscar_ui::Dir::Rtl { Key::Left } else { Key::Right }, 0);
+}
+
+fn split_side(s: &mut Stage) {
+    let root = s.ui.root();
+    let column = s.ui.add(root, Column::new().padding(8).align(Align::Stretch));
+    s.ui.set_flex(column, 1);
+    let mut splits = Vec::new();
+    for shown in [true, false] {
+        let split = s.ui.add(column, Split::side_by_side(130).label(m::split_bar()));
+        s.ui.set_flex(split, 1);
+        for line in [m::row_title(), m::row_detail()] {
+            let frame = s.ui.add(split, Frame::sunken());
+            s.ui.add(frame, Label::new(line));
+        }
+        s.ui.update(split, |v, _| v.show_lower(shown));
+        splits.push(split);
+    }
+    s.ui.focus(splits[0]);
+}
+
+fn frame_raised(s: &mut Stage) {
+    let body = s.body();
+    let plain = s.ui.add(body, Frame::raised());
+    s.ui.add(plain, Label::new(m::large_text()));
+    let wide = s.ui.add(body, Frame::raised().padding(8));
+    s.ui.add(wide, Label::new(m::wrap_note()));
+    let inside = s.ui.add(body, Frame::raised().padding(6));
+    let sunken = s.ui.add(inside, Frame::sunken());
+    s.ui.add(sunken, Label::new(m::row_title()));
+    let off = s.ui.add(body, Frame::raised());
+    s.ui.add(off, Label::new(m::disabled_label()));
+    s.ui.set_enabled(off, false);
+}
+
+fn alert(s: &mut Stage) {
+    Alert::new(m::full_title(), m::full_message()).open(&mut s.ui).unwrap();
+}
+
+fn alert_detail(s: &mut Stage) {
+    Alert::new(m::full_title(), m::full_message()).detail(m::full_detail()).dismiss(m::create()).open(&mut s.ui).unwrap();
+}
+
+/// What a file window asks before it writes over a file, whose name can be as long as it likes.
+fn alert_replace(s: &mut Stage) {
+    let name = "a very long file name that does not fit in the list at all, however wide it is.txt";
+    Alert::new(m::replace_title(), m::replace_prompt(name)).destructive(m::replace()).open(&mut s.ui).unwrap();
+}
+
+fn alert_other(s: &mut Stage) {
+    Alert::new(m::unsaved_title(), m::unsaved_message())
+        .confirm(m::save())
+        .other(m::dont_save())
+        .open(&mut s.ui)
+        .unwrap();
+}
+
+fn alert_long(s: &mut Stage) {
+    Alert::new(m::unsaved_title(), m::paragraph()).detail(m::add_notes()).confirm(m::close_anyway()).open(&mut s.ui).unwrap();
+}
+
+fn dialog(s: &mut Stage) {
+    let mut form = Dialog::new(&s.ui, m::new_folder()).confirm(m::create());
+    let body = form.body();
+    let window = form.window();
+    let grid = window.add(body, Grid::new(2));
+    window.add(grid, Label::new(m::name()));
+    let name = window.add(grid, TextArea::field().label(m::name()));
+    window.set_flex(name, 1);
+    window.add(grid, Label::new(m::size()));
+    let size = window.add(grid, NumberField::new(m::size()).with_value(12));
+    window.set_flex(size, 1);
+    window.add(body, Checkbox::new(m::read_only()).detail(m::hidden_detail()));
+    window.focus(name);
+    form.open(&mut s.ui).unwrap();
+}
+
+/// A form too tall for its limit: it scrolls, and its buttons still show.
+fn dialog_tall(s: &mut Stage) {
+    let mut form = Dialog::new(&s.ui, m::new_folder()).confirm(m::create()).max_size(300, 150);
+    let body = form.body();
+    let window = form.window();
+    for _ in 0..8 {
+        window.add(body, Checkbox::new(m::show_hidden()));
+    }
+    form.open(&mut s.ui).unwrap();
+}
+
 /// Without the CJK fonts, which nothing here needs, so that these work before `fonts/fetch.sh` has run.
 const CONTROL_FONTS: &[&str] = &[
     "fonts/NotoSans-Regular.ttf",
@@ -730,9 +1012,17 @@ fn draw(control: &Control, locale: &str, scale: u32, actual: &Path) -> Drawn {
     stage.ui.frame().unwrap();
     (control.build)(&mut stage);
     stage.ui.frame().unwrap();
-    let canvas = stage.ui.canvas();
+    // A dialog is the point of a scene that opens one, and it's in a window of its own.
+    let window = match stage.ui.dialog_window() {
+        Some(dialog) => {
+            dialog.frame().unwrap();
+            dialog
+        }
+        None => &mut stage.ui,
+    };
+    let canvas = window.canvas();
     let (width, height) = (canvas.width(), canvas.height());
-    assert_eq!(stage.ui.backend().pixels, canvas.pixels(), "{name}: stale pixels");
+    assert_eq!(window.backend().pixels, canvas.pixels(), "{name}: stale pixels");
     let line = manifest_line(&name, width, height, canvas.pixels());
     write_png(&actual.join(format!("{name}.png")), width, height, canvas.pixels());
     Drawn { name, line, width, height, pixels: canvas.pixels().to_vec() }
