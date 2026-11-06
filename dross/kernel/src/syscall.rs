@@ -829,7 +829,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 entry
             };
             crate::ipc::closing(&e);
+            let collected = crate::ipc::collected(&e);
             drop(e);
+            crate::ipc::closed(collected);
             Ok(0)
         }
         sys::HANDLE_DUP => {
@@ -1322,7 +1324,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 rights::WRITE
             )?;
             resource.check(Kind::System, 0, 1)?;
-            Ok(crate::ipc::collect_cycles() as u64)
+            Ok(crate::ipc::collect_cycles_settled() as u64)
         }
         sys::CHANNEL_CREATE => {
             let (x, y) = ChannelEnd::try_pair()?;
