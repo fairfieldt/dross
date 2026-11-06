@@ -41,9 +41,6 @@ impl Framebuffer {
         let worker = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
             let mut bytes = [0; present::MAX_REQUEST];
             let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-            let mut frames = 0u64;
-            let mut copied = 0u64;
-            let mut elapsed = 0u64;
             loop {
                 let (n, nh) =
                     sys::channel_read(server, &mut bytes, &mut handles, dross_rt::FOREVER)
@@ -56,7 +53,6 @@ impl Framebuffer {
                 } else {
                     Err(dross_rt::Error::InvalidArgs)
                 };
-                let start = sys::clock();
                 let status = match request {
                     Ok(Request::Stop) => break,
                     Ok(Request::Present(ranges)) => {
@@ -83,7 +79,6 @@ impl Framebuffer {
                                         self.dma_failed();
                                         break;
                                     }
-                                    copied += pages as u64 * 4096;
                                     page += pages;
                                     left -= pages;
                                 }
@@ -91,22 +86,16 @@ impl Framebuffer {
                                     break;
                                 }
                             }
-                            frames += 1;
                             status
                         }
                     }
                     Err(_) => -22,
                 };
-                elapsed += sys::clock().saturating_sub(start);
                 let mut response = [0; 8];
                 response[..4].copy_from_slice(&present::MAGIC.to_le_bytes());
                 response[4..].copy_from_slice(&status.to_le_bytes());
                 sys::channel_write(server, &response, &[]).expect("present owner completion");
             }
-            println!(
-                "rv-gpu: compositor GPU uploads {frames}, bytes {copied}, total {} us",
-                elapsed / 1000
-            );
             // Framebuffer's Drop drains the engine, disables BME and reclaims
             // pins. The supervisor joins us before closing bootstrap grants.
             drop(self);

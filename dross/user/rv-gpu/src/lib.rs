@@ -563,7 +563,7 @@ impl Framebuffer {
         let _=self.acceleration.stop();
         // Do not alter shared bridge commands while USB may be active.
         self.bus.disable_device();
-        println!("rv-gpu: Cedar failed DMA stopped; PCI BME off and backing quarantined");
+        println!("rv-gpu: Cedar failed DMA; ring disabled, PCI BME off, backing quarantined");
     }
     pub fn memory(&self) -> Handle {
         self.surface.memory
@@ -582,7 +582,7 @@ impl Drop for Framebuffer {
                 staging.reclaim();
                 println!("rv-gpu: Cedar engine halted, PCI BME off and coherent DMA reclaimed PASS");
             } else {
-                println!("rv-gpu: Cedar engine timeout; PCI BME off, DMA backing remains pinned");
+                println!("rv-gpu: Cedar DMA backing remains quarantined after BME off");
             }
         }
     }

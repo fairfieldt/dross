@@ -44,6 +44,8 @@ impl Display {
     fn new(mut gpu: Option<rv_gpu::Framebuffer>, authority: Option<Handle>) -> Self {
         let physical = gpu.is_some();
         let pci = gpu.as_ref().map(|gpu| gpu.pci_broker());
+        // Coherent staging avoids per-pixel PCI writes. End-to-end evidence:
+        // results/rv64/cedar-20261105/present-staged-1.log and present-cpu-1.log.
         if let (Some(gpu), Some(authority)) = (&mut gpu, authority) {
             if let Err(error) = gpu.prepare_staging(authority) {
                 println!(
@@ -180,16 +182,10 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     sys::close(module).unwrap();
     {
         let mut window = Window::open(probe, 320, 200, "Window").expect("shared window creation");
-        let started = sys::clock();
-        for index in 0..16 {
-            let color = if index % 2 == 0 { 0x1472a6 } else { 0xf28419 };
+        for color in [0x1472a6, 0xf28419] {
             frame(&mut window, color);
             display.wait_color(color);
         }
-        println!(
-            "rv-desktop: 16 window updates with scanout samples {} us",
-            (sys::clock() - started) / 1000
-        );
     }
     println!("rv-desktop: shared-window snapshots and framebuffer presentation PASS");
     let (ready, ready_child) = sys::channel_create().unwrap();

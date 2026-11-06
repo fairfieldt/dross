@@ -309,9 +309,6 @@ pub struct Display {
     present: Option<Handle>,
     offset: u64,
     bytes: u64,
-    present_ns: u64,
-    present_frames: u64,
-    present_bytes: u64,
     at: *mut u32,
     stride: usize,
     rgb: bool,
@@ -324,14 +321,11 @@ impl Display {
     }
     /// Copies only what changed: writing to the framebuffer is the slowest step of a frame.
     pub fn present_damage(&mut self, canvas: &Canvas, damage: &[Rect]) {
-        let started = sys::clock();
-        let mut copied = 0u64;
         let width = canvas.width() as usize;
         let pixels = canvas.pixels();
         dross_rt::io::device_fence();
         for rect in damage {
             let rect = rect.intersect(canvas.bounds());
-            copied += rect.w as u64 * rect.h as u64 * 4;
             for y in rect.y as usize..rect.y as usize + rect.h as usize {
                 let start = y * width + rect.x as usize;
                 for (i, &pixel) in pixels[start..start + rect.w as usize].iter().enumerate() {
@@ -363,14 +357,6 @@ impl Display {
             .expect("staging damage bounds");
             self.submit(ranges);
         }
-        if copied != 0 {
-            self.record_present(started, copied);
-        }
-    }
-    fn record_present(&mut self, started: u64, bytes: u64) {
-        self.present_frames += 1;
-        self.present_bytes += bytes;
-        self.present_ns += sys::clock().saturating_sub(started);
     }
     fn submit(&self, ranges: Vec<crate::present::Range>) {
         let Some(channel) = self.present else {
@@ -398,7 +384,6 @@ impl Display {
         );
     }
     pub fn present_pixels(&mut self, pixels: &[u32], width: u32) {
-        let started = sys::clock();
         assert_eq!(width, self.width);
         assert_eq!(pixels.len(), self.width as usize * self.height as usize);
         dross_rt::io::device_fence();
@@ -428,20 +413,6 @@ impl Display {
             )
             .expect("staging frame bounds");
             self.submit(ranges);
-        }
-        self.record_present(started, pixels.len() as u64 * 4);
-    }
-}
-impl Drop for Display {
-    fn drop(&mut self) {
-        if self.present_frames != 0 {
-            dross_rt::println!(
-                "windowd: presentation frames {}, bytes {}, total {} us, staged {}",
-                self.present_frames,
-                self.present_bytes,
-                self.present_ns / 1000,
-                self.present.is_some()
-            );
         }
     }
 }
@@ -542,9 +513,6 @@ fn run_common(
         present: b.handle("present"),
         offset,
         bytes: len,
-        present_ns: 0,
-        present_frames: 0,
-        present_bytes: 0,
         at: (at + offset) as *mut u32,
         stride: stride as usize,
         rgb,
