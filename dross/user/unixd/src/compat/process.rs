@@ -134,7 +134,11 @@ impl Process {
         {
             return 'T';
         }
-        if self.live_threads() != 0 { 'R' } else { 'S' }
+        if self.threads.lock().iter().any(|thread| thread.runnable()) {
+            'R'
+        } else {
+            'S'
+        }
     }
     pub fn first_thread(&self) -> Option<Arc<Thread>> {
         self.threads.lock().iter().cloned().find(|t| !t.killed())
@@ -233,6 +237,68 @@ pub fn find(pid: u32) -> Option<Arc<Process>> {
 
 pub fn default_endpoint() -> Option<Arc<ChannelEnd>> {
     ENDPOINT.lock().as_ref().and_then(Weak::upgrade)
+}
+
+/// Native task metadata without delegating any task authority to the caller.
+pub struct Snapshot {
+    pub pid: u64,
+    pub threads: usize,
+    pub cpu_ns: u64,
+    pub started_ns: u64,
+    pub virtual_bytes: u64,
+    pub mapped_bytes: u64,
+    pub runnable: bool,
+    pub name: [u8; 32],
+}
+impl Snapshot {
+    pub fn name(&self) -> String {
+        let end = self
+            .name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(self.name.len());
+        String::from_utf8_lossy(&self.name[..end]).into_owned()
+    }
+    pub fn state_letter(&self) -> char {
+        if self.threads == 0 {
+            'Z'
+        } else if self.runnable {
+            'R'
+        } else {
+            'S'
+        }
+    }
+}
+pub fn snapshots() -> Vec<Snapshot> {
+    let Some(system) = crate::mem::system_handle() else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let mut after = 0;
+    loop {
+        let mut task = dross_abi::task::Snapshot::default();
+        let Ok(next) = sys::raw(
+            101,
+            [system.0 as u64, after, &mut task as *mut _ as u64, 0, 0, 0],
+        ) else {
+            break;
+        };
+        if next == 0 || next <= after {
+            break;
+        }
+        result.push(Snapshot {
+            pid: task.pid,
+            threads: task.threads as usize,
+            cpu_ns: task.cpu_ns,
+            started_ns: task.started_ns,
+            virtual_bytes: task.virtual_bytes,
+            mapped_bytes: task.mapped_bytes,
+            runnable: task.runnable != 0,
+            name: task.name,
+        });
+        after = next;
+    }
+    result
 }
 
 pub(crate) struct PreparedReaper {

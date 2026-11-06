@@ -32,6 +32,7 @@ pub fn wait(
     if interrupted() {
         return Err(ParkError::Interrupted);
     }
+    let _sleeping = crate::sched::sleeping();
     sys::raw(
         88,
         [

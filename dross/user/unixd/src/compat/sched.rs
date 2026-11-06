@@ -1,7 +1,7 @@
 //! Logical guest threads use native notifications; all blocking waits release locks.
 use crate::{ipc::Notification, linux::call::Call, process::Process};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use dross_abi::{Error, task};
 use dross_rt::{Handle, sys};
 use spin::Mutex;
@@ -32,6 +32,7 @@ pub struct Thread {
     ready: WaitCell<bool>,
     deadline: AtomicU64,
     blocked: AtomicBool,
+    waiting: AtomicU32,
     _charge: crate::account::Charge,
 }
 impl Thread {
@@ -94,6 +95,7 @@ impl Thread {
             ready: WaitCell::new(ready),
             deadline: AtomicU64::new(u64::MAX),
             blocked: AtomicBool::new(false),
+            waiting: AtomicU32::new(0),
             _charge: prepared.charge,
         });
         process_install_watch(&t, reaper);
@@ -145,6 +147,8 @@ impl Thread {
     }
     pub fn runnable(&self) -> bool {
         !self.killed()
+            && !self.blocked.load(Ordering::Acquire)
+            && self.waiting.load(Ordering::Acquire) == 0
     }
     pub fn set_clear_tid(&self, address: u64) -> Result<(), Error> {
         sys::raw(92, [self.handle.0 as u64, 1, address, 0, 0, 0])?;
@@ -212,6 +216,23 @@ pub fn try_current_process() -> Option<Arc<Process>> {
 }
 pub fn current_process() -> Arc<Process> {
     try_current_process().expect("guest process context")
+}
+/// Mark the hosted thread asleep while its service worker waits in the kernel.
+/// A counter preserves nested waits and Drop covers every error/early return.
+pub(crate) struct Sleeping(Option<Arc<Thread>>);
+pub(crate) fn sleeping() -> Sleeping {
+    let thread = try_current();
+    if let Some(thread) = &thread {
+        thread.waiting.fetch_add(1, Ordering::AcqRel);
+    }
+    Sleeping(thread)
+}
+impl Drop for Sleeping {
+    fn drop(&mut self) {
+        if let Some(thread) = &self.0 {
+            thread.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 pub fn publish(thread: &Arc<Thread>) {
     thread.ready.update(|v| *v = true);

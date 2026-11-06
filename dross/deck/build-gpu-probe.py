@@ -24,7 +24,7 @@ def main():
     target = OUT / 'cargo'
     run(['cargo', 'build', '-p', 'dross', '--features', 'unix', '--release',
          '--target', 'x86_64-unknown-none', '--target-dir', str(target)])
-    run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '--release',
+    run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'dross-unixd', '--release',
          '--target', 'x86_64-unknown-none', '--target-dir', str(target)])
     binaries = target / 'x86_64-unknown-none/release'
     rootfs = io.BytesIO()
@@ -43,7 +43,7 @@ def main():
             entry = tarfile.TarInfo(f'lib/firmware/amdgpu/{path.name}')
             entry.size, entry.mode = len(firmware), 0o444
             archive.addfile(entry, io.BytesIO(firmware))
-    files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd']}
+    files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'unixd']}
     command = ('init --discovery /discovery.bin' if args.graphics_firmware else
                'deck-sdma-test --discovery /discovery.bin' if args.sdma_firmware else
                'deck-memory-test --discovery /discovery.bin' if args.memory else

@@ -36,6 +36,7 @@ impl Notification {
     }
     pub fn wait(&self, deadline: u64) -> Result<u64, WaitError> {
         let h = self.handle().map_err(|_| WaitError::Killed)?;
+        let _sleeping = crate::sched::sleeping();
         let r = sys::notify_wait(h, deadline).map_err(|e| {
             if e == Error::TimedOut {
                 WaitError::TimedOut
@@ -219,7 +220,11 @@ impl ChannelEnd {
             } else {
                 deadline
             };
-            match sys::channel_read(h, &mut bytes, &mut handles, slice) {
+            let result = {
+                let _sleeping = crate::sched::sleeping();
+                sys::channel_read(h, &mut bytes, &mut handles, slice)
+            };
+            match result {
                 Ok((n, nh)) => {
                     bytes.truncate(n);
                     let mut entries = Vec::new();
