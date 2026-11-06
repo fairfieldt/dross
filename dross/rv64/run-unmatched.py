@@ -241,6 +241,7 @@ def main():
             print("Resetting through JTAG; waiting for U-Boot.", flush=True)
             reset_at = time.monotonic()
             jtag("init; reset run; shutdown")
+            console.start_of_boot(30)
             console.until(b"Hit any key to stop autoboot", 30)
             console.write(b"\r"); console.until(b"=> ", 5)
             if args.jtag_upload:

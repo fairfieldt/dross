@@ -79,6 +79,7 @@ def main():
         console = netboot.Console(args.port, log)
         try:
             jtag("init; reset run; shutdown")
+            console.start_of_boot(30)
             console.until(b"Hit any key to stop autoboot", 30)
             console.write(b"\r"); console.until(b"=> ", 5)
             console.command("mmc dev 0")

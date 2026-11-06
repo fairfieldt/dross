@@ -4,6 +4,8 @@ import hashlib
 import importlib.util
 import io
 from pathlib import Path
+import os
+import pty
 import shutil
 import struct
 import subprocess
@@ -63,6 +65,42 @@ class NetworkBootTests(unittest.TestCase):
         self.assertTrue(install.may_overwrite(bytes(4096)))
         self.assertTrue(install.may_overwrite(image()))
         self.assertFalse(install.may_overwrite(bytes(100) + b'x'))
+
+
+class StaleUartTests(unittest.TestCase):
+    def setUp(self):
+        self.board, device = pty.openpty()
+        self.addCleanup(os.close, self.board)
+        self.log = io.BytesIO()
+        self.console = RUN.netboot.Console(os.ttyname(device), self.log)
+        self.addCleanup(self.console.close)
+        os.close(device)
+
+    def test_stale_failure_text_does_not_fail_the_run(self):
+        os.write(self.board, b'rv64: shutdown unavailable; halted (failure)\r\npanic on cpu 1: old\r\n')
+        os.write(self.board, b'\r\nU-Boot SPL 2021.01\r\nHit any key to stop autoboot')
+        self.console.start_of_boot(2)
+        self.assertIn(b'Hit any key', self.console.until(b'Hit any key', 2))
+        self.assertNotIn(b'halted (failure)', self.log.getvalue())
+        self.assertIn(b'bytes from before this boot dropped', self.log.getvalue())
+
+    def test_stale_success_text_does_not_satisfy_a_marker(self):
+        os.write(self.board, b'rv-smoke: PASS\r\nhalted (success)\r\nHit any key\r\n=> \r\n')
+        os.write(self.board, b'U-Boot SPL 2021.01\r\n')
+        self.console.start_of_boot(2)
+        with self.assertRaises(TimeoutError):
+            self.console.until(b'rv-smoke: PASS', .3)
+
+    def test_failure_in_this_boot_still_fails(self):
+        os.write(self.board, b'U-Boot SPL 2021.01\r\npanic on cpu 1: new\r\n')
+        self.console.start_of_boot(2)
+        with self.assertRaisesRegex(RuntimeError, 'native failure'):
+            self.console.until(b'never', 2)
+
+    def test_no_banner_is_an_error(self):
+        os.write(self.board, b'rv-smoke: PASS\r\n')
+        with self.assertRaises(TimeoutError):
+            self.console.start_of_boot(.3)
 
 
 class BootHandoffTests(unittest.TestCase):

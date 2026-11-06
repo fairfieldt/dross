@@ -114,6 +114,7 @@ class Console:
     """The board's UART, recorded to a transcript except for private exchanges."""
 
     FAILURES = (b"panic:", b"panic on cpu", b"halted (failure)")
+    BOOT_START = b"U-Boot "
 
     def __init__(self, port, log):
         self.log = log
@@ -131,6 +132,7 @@ class Console:
             raise
         self.pending = b""
         self.sent = 0
+        self.carry = b""
 
     def close(self):
         os.close(self.fd)
@@ -144,13 +146,38 @@ class Console:
             except BlockingIOError:
                 pass
 
+    def start_of_boot(self, timeout):
+        """Wait for this boot's first output, after the reset, and drop all before it.
+
+        Whatever a previous run or a system still running left in the UART buffer
+        must neither fail this run nor satisfy its markers.
+        """
+        end = time.monotonic() + timeout
+        stale = b""
+        while time.monotonic() < end:
+            if not select.select([self.fd], [], [], .1)[0]:
+                continue
+            stale += os.read(self.fd, 65536)
+            start = stale.find(self.BOOT_START)
+            if start >= 0:
+                self.carry = stale[start:]
+                self.log.write(f"[{start} bytes from before this boot dropped]\n".encode())
+                self.log.flush()
+                return
+            # Enough to find a banner split across two reads.
+            stale = stale[-len(self.BOOT_START):]
+        raise TimeoutError("no U-Boot banner after the reset")
+
     def until(self, marker, timeout):
         end = time.monotonic() + timeout
         output = b""
         while time.monotonic() < end:
-            if not select.select([self.fd], [], [], .1)[0]:
-                continue
-            data = os.read(self.fd, 65536)
+            if self.carry:
+                data, self.carry = self.carry, b""
+            else:
+                if not select.select([self.fd], [], [], .1)[0]:
+                    continue
+                data = os.read(self.fd, 65536)
             if not data:
                 continue
             self.log.write(data)
