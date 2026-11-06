@@ -478,6 +478,11 @@ impl Device {
         self.adev
     }
 
+    /// Whether clients get addresses in the high half (AMDGPU_INFO_DEV_INFO high_va_offset).
+    pub(crate) fn has_high_va(&self) -> bool {
+        self.vangogh
+    }
+
     pub(crate) fn supports_suspend(&self) -> bool {
         self.vangogh && !self.down.load(Ordering::Acquire)
     }
