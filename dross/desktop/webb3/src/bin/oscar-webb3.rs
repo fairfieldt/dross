@@ -209,8 +209,8 @@ fn boot_connection(b: &Bootstrap) -> Option<Connection> {
 }
 
 /// TLS if the program was given certificates to trust. Certificates that can't be read mean no connections.
-fn connector(b: &Bootstrap, connection: &Connection) -> Result<MaybeTls<NativeNetwork>, String> {
-    let inner = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
+fn connector(b: &Bootstrap, network: &NativeNetwork, connection: &Connection) -> Result<MaybeTls<NativeNetwork>, String> {
+    let inner = network.clone();
     let Some(ca) = b.handle("ca") else {
         if connection.tls_only {
             return Err(String::from("no certificates"));
@@ -224,6 +224,7 @@ fn connector(b: &Bootstrap, connection: &Connection) -> Result<MaybeTls<NativeNe
 /// A window's worth of client, for one server: what's kept for it, and the thread that talks to it.
 fn begin(
     b: &Bootstrap,
+    network: &NativeNetwork,
     ui: &mut Ui<WindowBackend>,
     app: &mut App,
     files: &mut Option<Directory>,
@@ -253,7 +254,7 @@ fn begin(
         app.go(ui, Route::Settings(Some(String::from("servers"))));
         return None;
     };
-    let connector = match connector(b, &connection) {
+    let connector = match connector(b, network, &connection) {
         Ok(connector) => connector,
         Err(why) => {
             println!("webb3: {why}");
@@ -311,7 +312,9 @@ fn main(bootstrap: Handle) -> i32 {
     // SAFETY: the launcher gave this one handle to this program.
     let mut files = b.handle("files").and_then(|files| Directory::new(unsafe { OwnedHandle::from_raw(files) }).ok());
     let servers = server_list(&mut files);
-    let mut net = begin(&b, &mut ui, &mut app, &mut files, servers, waker);
+    // Held here, as the last connector to go would close it, and there may be another server to come.
+    let network = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
+    let mut net = begin(&b, &network, &mut ui, &mut app, &mut files, servers, waker);
     let mut open = b.value_u64("open");
     loop {
         if let Some((net, _)) = &mut net {
@@ -334,7 +337,7 @@ fn main(bootstrap: Handle) -> i32 {
             if now().is_some() {
                 app.set_clock(now_ms);
             }
-            net = begin(&b, &mut ui, &mut app, &mut files, servers, waker);
+            net = begin(&b, &network, &mut ui, &mut app, &mut files, servers, waker);
             continue;
         }
         let event = match ui.wait(app.wake_at()) {

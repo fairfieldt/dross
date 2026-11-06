@@ -126,7 +126,7 @@ fn field_text(ui: &mut Ui<Headless>, name: &str) -> String {
 }
 /// Presses a key. Every test's keys come through here, as how they're sent is about to change.
 fn press(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key { key, mods: Mods::default() });
+    ui.input(Input::press(key, Mods::default()));
 }
 /// Uses a button of the alert or dialog on show.
 fn answer_dialog(ui: &mut Ui<Headless>, name: &str) {
@@ -260,10 +260,10 @@ fn pictures_of_each_page() {
 fn pictures_of_other_states() {
     let (mut ui, mut app) = opened();
     let (ui, app) = (&mut ui, &mut app);
-    let list = vec![machine("m1", "pinkerton", json!({"displayName": "Mine"})), machine("m2", "voyage", json!({"color": "#336699"}))];
+    let list = vec![machine("m1", "pinkerton", json!({"displayName": "pinkerton"})), machine("m2", "voyage", json!({"color": "#336699"}))];
     machines(ui, app, list.clone());
     go(ui, app, "#/machines");
-    click(ui, "Mine");
+    click(ui, "pinkerton");
     pump(ui, app);
     fill(ui, "Display name", "A name with <markup>");
     click(ui, "Save");
@@ -273,13 +273,15 @@ fn pictures_of_other_states() {
     click(ui, "Cancel");
     pump(ui, app);
 
-    click(ui, "Change color for voyage");
-    pump(ui, app);
-    let dialog = ui.dialog_window().unwrap();
-    dialog.frame().unwrap();
-    write_png(dialog, "machines-color");
-    answer_dialog(ui, "Cancel");
-    pump(ui, app);
+    for (name, shot) in [("voyage", "machines-color"), ("pinkerton", "machines-color-preset")] {
+        click(ui, &format!("Change color for {name}"));
+        pump(ui, app);
+        let dialog = ui.dialog_window().unwrap();
+        dialog.frame().unwrap();
+        write_png(dialog, shot);
+        answer_dialog(ui, "Cancel");
+        pump(ui, app);
+    }
 
     machines(ui, app, vec![]);
     write_png(ui, "machines-none");
@@ -1473,7 +1475,7 @@ fn keys_with_clipboard(text: &str) -> (Ui<Headless>, App) {
 }
 /// Pastes into the field with the keyboard's focus. Every test's keys come through `press` and here.
 fn paste(ui: &mut Ui<Headless>) {
-    ui.input(Input::Key { key: Key::Character('v'), mods: Mods(Mods::CTRL) });
+    ui.input(Input::press(Key::Character('v'), Mods(Mods::CTRL)));
 }
 
 #[test]

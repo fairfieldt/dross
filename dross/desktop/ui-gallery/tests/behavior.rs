@@ -142,7 +142,7 @@ fn tab_brings_what_it_lands_on_into_view() {
         in_view(&mut ui, at);
     }
     assert!(ui.get(scroll).unwrap().offset() > 0);
-    ui.input(Input::Key { key: Key::Tab, mods: Mods(Mods::SHIFT) });
+    ui.input(Input::press(Key::Tab, Mods(Mods::SHIFT)));
     ui.frame().unwrap();
     in_view(&mut ui, 38);
     // Around to the start.

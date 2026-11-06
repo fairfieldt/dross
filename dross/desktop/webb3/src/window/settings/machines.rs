@@ -222,9 +222,8 @@ impl Machines {
             }
             self.rows = machines.iter().map(|machine| Self::add_row(ui, self.table, machine)).collect();
             if let Some((machine, text)) = typed
-                && let Some(found) = machines.iter().find(|m| m.id == machine)
+                && let Some(found) = machines.iter().find(|m| m.id == machine).copied()
             {
-                let found: &Machine = found;
                 self.open_editor(ui, found, &text);
             }
         }
@@ -479,12 +478,7 @@ impl Machines {
         ui.set_visible(self.requests_box, !self.requests.is_empty());
         for request in &self.requests {
             let root = group(ui, self.requests_box, Some(m::settings_machines_wants(request.name.as_str())));
-            let mut about: Vec<Msg> = [&request.os, &request.arch].into_iter().flatten().filter(|part| !part.is_empty()).map(|part| m::settings_value(part.as_str())).collect();
-            if request.replaces {
-                about.push(m::settings_machines_replaces());
-            }
-            if !about.is_empty() {
-                let words = joined(ui, &about);
+            if let Some(words) = about_request(ui, request) {
                 note(ui, root, words);
             }
             let (dont, add) = decision(ui, root);
@@ -567,6 +561,15 @@ impl Machines {
     }
 }
 
+/// `linux · x86_64 · Replaces the one below`, as far as that's known.
+fn about_request<B: Backend>(ui: &Ui<B>, request: &MachineRequest) -> Option<Msg> {
+    let mut about: Vec<Msg> = [&request.os, &request.arch].into_iter().flatten().filter(|part| !part.is_empty()).map(|part| m::settings_value(part.as_str())).collect();
+    if request.replaces {
+        about.push(m::settings_machines_replaces());
+    }
+    (!about.is_empty()).then(|| joined(ui, &about))
+}
+
 /// The two answers to a machine asking to be added: Don't add, and Add.
 pub(super) fn decision<B: Backend>(ui: &mut Ui<B>, parent: Id<Column>) -> (Id<Button>, Id<Button>) {
     let row = buttons(ui, parent);
@@ -633,11 +636,7 @@ impl AddMachine {
         ui.set_enabled(self.dont, true);
         ui.set_enabled(self.add, true);
         let detail = if pending {
-            let mut about: Vec<Msg> = [&request.os, &request.arch].into_iter().flatten().filter(|part| !part.is_empty()).map(|part| m::settings_value(part.as_str())).collect();
-            if request.replaces {
-                about.push(m::settings_machines_replaces());
-            }
-            (!about.is_empty()).then(|| joined(ui, &about))
+            about_request(ui, request)
         } else if request.state == "expired" {
             Some(m::settings_add_expired_detail())
         } else {
