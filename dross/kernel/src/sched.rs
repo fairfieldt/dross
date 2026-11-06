@@ -172,9 +172,6 @@ pub struct Cpu {
     counted: AtomicU64,
     /// Set by another CPU asking this one to flush its TLB.
     pub flush_pending: AtomicBool,
-    /// Idle and looking at `polled_wake`, so that a wake from another CPU needs no interrupt.
-    polling: AtomicBool,
-    polled_wake: AtomicBool,
 }
 
 impl Cpu {
@@ -196,8 +193,6 @@ impl Cpu {
             busy: AtomicU64::new(0),
             counted: AtomicU64::new(0),
             flush_pending: AtomicBool::new(false),
-            polling: AtomicBool::new(false),
-            polled_wake: AtomicBool::new(false),
         }
     }
 }
@@ -576,10 +571,7 @@ pub fn wake(t: &Arc<Thread>) {
             if t.cpu == cpu::this().index {
                 pc.sched.need_resched.store(true, Ordering::Release);
             } else {
-                pc.sched.polled_wake.store(true, Ordering::SeqCst);
-                if !pc.sched.polling.load(Ordering::SeqCst) {
-                    platform::reschedule(pc.index);
-                }
+                platform::reschedule(pc.index);
             }
         }
         _ => {}
@@ -711,8 +703,6 @@ pub fn busy_tsc(index: usize) -> u64 {
 pub fn schedule() {
     let pc: &'static PerCpu = cpu::this();
     pc.sched.resched_at.store(0, Ordering::Relaxed);
-    // What runs next may not look: wakes interrupt it. Whichever saw this set has its thread on the queue already.
-    pc.sched.polling.store(false, Ordering::SeqCst);
     let mut rq = pc.sched.rq.lock();
     let cur = rq.current.clone().expect("no current thread");
     let is_idle = cur.process.is_none();
@@ -903,8 +893,6 @@ pub fn preemption_window() {
     arch::preemption_window();
 }
 
-const IDLE_POLL_NS: u64 = 50_000;
-
 /// The idle loop of a CPU: halt until an interrupt leaves something to run.
 pub fn idle() -> ! {
     loop {
@@ -923,24 +911,6 @@ pub fn idle() -> ! {
             || crate::mem::stack_reclaim_pending()
             || !cpu::this().sched.rq.lock().queue.is_empty()
         {
-            continue;
-        }
-        // A system call forwarded to a server on another CPU wakes two CPUs. Halted, each takes an interrupt to wake,
-        // far longer than the call itself (results/selfhost-perf/ub1, hello8e), so look for work for a moment first.
-        let sched = &cpu::this().sched;
-        sched.polled_wake.store(false, Ordering::SeqCst);
-        sched.polling.store(true, Ordering::SeqCst);
-        // A wake that saw `polling` clear interrupts, and one that saw it set had its thread on the queue first.
-        let until = platform::ticks().saturating_add(time::ns_to_tsc(IDLE_POLL_NS));
-        while !sched.polled_wake.load(Ordering::Acquire)
-            && sched.polling.load(Ordering::Relaxed)
-            && platform::ticks() < until
-        {
-            preemption_window();
-            core::hint::spin_loop();
-        }
-        sched.polling.store(false, Ordering::SeqCst);
-        if sched.polled_wake.load(Ordering::SeqCst) || !sched.rq.lock().queue.is_empty() {
             continue;
         }
         arch::idle_wait();
