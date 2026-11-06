@@ -74,7 +74,7 @@ session supervisor
 | `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
 | `chat/` | The chat command and window's program, on the chat window and `http/`. See [Oscar chat](#oscar-chat) |
 | `oscar/`, `tools/` | What's on the root disk and how it starts for each machine, and `ship.py` to put it there. See [Shipping a program](#shipping-a-program) |
-| `webb3/` | A webb3 client: a sidebar of sections, tasks and their filters, live transcripts, inbox, new tasks, Webb with its Notes and Scouts; native program with TLS or plain HTTP and a device key |
+| `webb3/` | A webb3 client: a sidebar of sections, search, tasks and their filters, live transcripts, inbox, new tasks, Webb with its Notes and Scouts, the board; native program with TLS or plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
@@ -191,7 +191,7 @@ ui-native/test-qemu.py --chat-network  # the chat window against a fake server; 
 ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
 ui-native/test-qemu.py --disk-desktop  # a desktop with only the core in its boot image, the rest from the root disk
-ui-native/test-qemu.py --webb3  # native webb3 against a fake server that answers as a task writes; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --webb3  # native webb3 against a fake server that answers as a task writes, then search and the window's keys; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-servers  # a key typed into Settings takes it to a second server, over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot and attaching a file from the disk; also needs debugfs

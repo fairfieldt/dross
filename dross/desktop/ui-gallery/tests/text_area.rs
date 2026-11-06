@@ -512,3 +512,15 @@ fn a_limit_of_lines_is_that_many_lines_of_the_text_it_holds() {
     ui.frame().unwrap();
     assert!(height(&mut ui).h >= tall * 3, "{} for lines of {tall}", height(&mut ui).h);
 }
+
+#[test]
+fn shift_enter_on_one_line_is_left_to_the_program() {
+    let mut ui = open("en");
+    let id = field(&mut ui, TextArea::field().submit_on_enter());
+    ui.focus(id);
+    ui.input(oscar_ui::Input::press(Key::Enter, oscar_ui::Mods(oscar_ui::Mods::SHIFT)));
+    let heard = drain(&mut ui);
+    assert!(heard.contains(&Event::UnhandledKey { key: Key::Enter, mods: oscar_ui::Mods(oscar_ui::Mods::SHIFT) }), "{heard:?}");
+    assert!(!heard.iter().any(|event| matches!(event, Event::Submitted(_))), "{heard:?}");
+    assert_eq!(ui.get(id).unwrap().text(), "");
+}

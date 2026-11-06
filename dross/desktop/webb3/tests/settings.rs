@@ -1593,7 +1593,7 @@ fn this_device_says_which_server_and_version() {
     assert!(go(&mut ui, &mut app, "#/settings/device").is_empty());
     assert!(says(&mut ui, ORIGIN));
     assert!(says(&mut ui, env!("CARGO_PKG_VERSION")));
-    assert!(says(&mut ui, "Alt+Left"));
+    assert!(says(&mut ui, "Alt+Left, mouse back button"));
 }
 
 #[test]

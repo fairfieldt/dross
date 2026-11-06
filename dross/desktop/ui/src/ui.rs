@@ -132,6 +132,8 @@ pub struct Ui<B: Backend> {
     hover: Option<Hover>,
     tip_at: Option<u64>,
     tip: Option<Tip>,
+    /// When the user last did anything to this window.
+    last_input: u64,
     /// The press whose text is on its way.
     typed: Option<(Key, Mods)>,
     /// A popup took that press, so its text is for nobody.
@@ -260,6 +262,7 @@ impl<B: Backend> Ui<B> {
         // The root's background is what damaged areas are repainted over.
         let (root, _) = tree.insert(Box::new(Column::new().background(theme.face)), None);
         let (width, height) = (options.width / scale, options.height / scale);
+        let opened_at = backend.now();
         let mut ui = Self {
             backend,
             tree,
@@ -308,6 +311,7 @@ impl<B: Backend> Ui<B> {
             sent_cursor: Cursor::Arrow,
             popup_cursor: Cursor::Arrow,
             title: Title::default(),
+            last_input: opened_at,
             typed: None,
             eat_text: false,
             unhandled: None,
@@ -366,6 +370,11 @@ impl<B: Backend> Ui<B> {
     /// Whether a control has the focus, even if the window doesn't.
     pub(crate) fn has_focus(&self) -> bool {
         self.shared.focus.is_some()
+    }
+
+    /// When the user last did anything to this window, on the backend's clock, or when it opened if they haven't.
+    pub fn last_input(&self) -> u64 {
+        self.last_input
     }
 
     /// Whether the focus is on this control or something in it, even if the window doesn't have it.
@@ -1280,6 +1289,7 @@ impl<B: Backend> Ui<B> {
     /// Routes one input from the window server. Public so that tests and synthetic input
     /// follow the same path as real input.
     pub fn input(&mut self, input: Input) {
+        self.last_input = self.backend.now();
         match input {
             Input::Pointer { x, y, down } => self.pointer(x, y, down),
             Input::Wheel { x, y, delta } => self.wheel(x, y, delta),
@@ -1342,6 +1352,23 @@ impl<B: Backend> Ui<B> {
                 mods: Mods::default(),
             });
         }
+    }
+
+    /// Gives focus to this control, or the first one in it that can take it, as Tab would. Says whether one could.
+    pub fn focus_first_within(&mut self, id: impl Into<AnyId>) -> bool {
+        let id = id.into();
+        if !self.tree.valid(id) {
+            return false;
+        }
+        if self.shared.needs_layout {
+            self.layout();
+        }
+        let mut order = Vec::new();
+        collect_focusable(&self.tree, id.index, &mut order);
+        let Some(first) = order.first().copied() else { return false };
+        set_focus(&mut self.tree, &mut self.shared, Some(first));
+        self.reveal(first);
+        true
     }
 
     /// Whether the key of the event being answered is a repeat, as its `Event::UnhandledKey` doesn't say.

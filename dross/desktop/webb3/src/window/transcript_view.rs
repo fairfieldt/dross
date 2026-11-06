@@ -347,6 +347,28 @@ impl TranscriptView {
         }
     }
 
+    /// The questions and approvals in view, as the server knows them: most of a short card, or a good part of a tall one, as
+    /// the web client counts them.
+    pub(super) fn cards_in_view<B: Backend>(&self, ui: &mut Ui<B>) -> Vec<String> {
+        if self.cards.is_empty() {
+            return Vec::new();
+        }
+        let shown = ui.describe();
+        let rect_of = |id: AnyId| shown.iter().find(|info| info.id == id && info.shown).map(|info| info.rect);
+        let Some(view) = rect_of(self.scroll.into()) else { return Vec::new() };
+        self.cards
+            .iter()
+            .filter(|card| {
+                rect_of(card.group.into()).is_some_and(|card| {
+                    let top = card.y.max(view.y);
+                    let bottom = (card.y + card.h as i32).min(view.y + view.h as i32);
+                    bottom - top >= (card.h as i32 * 6 / 10).min(120)
+                })
+            })
+            .map(|card| card.key.clone())
+            .collect()
+    }
+
     /// The session open here, once what it has said has come.
     pub(super) fn ready_id(&self) -> Option<&str> {
         self.thread.as_ref().filter(|t| t.loaded).map(|t| t.id.as_str())
@@ -491,7 +513,8 @@ impl TranscriptView {
                 return true;
             }
         }
-        match self.find.handle(ui, event) {
+        // Its Find isn't for a window that's showing something else.
+        match if self.showing { self.find.handle(ui, event) } else { FindEvent::Not } {
             FindEvent::Not => {}
             FindEvent::Used => return true,
             FindEvent::Step(step) => {

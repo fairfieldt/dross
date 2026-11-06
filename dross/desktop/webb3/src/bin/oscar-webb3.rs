@@ -32,7 +32,7 @@ use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{AnyWindow, Event, FileEntry, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, Waker, preferences};
-use oscar_webb3::{App, Disk, FileProblem, Files, HEIGHT, Net, News, ServerList, Store, WIDTH, http::Client, m, route::Route, servers::origin_of};
+use oscar_webb3::{App, Disk, FileProblem, Files, HEIGHT, Net, News, ServerList, Store, WIDTH, endpoints::{Answer, Api}, http::Client, m, route::Route, servers::origin_of};
 
 fn random() -> [u8; 16] {
     let mut bytes = [0; 16];
@@ -375,6 +375,15 @@ fn main(bootstrap: Handle) -> i32 {
             }
         }
         if app.closed {
+            // What the server last heard of this window stands for over a minute, unless it hears otherwise.
+            if let Some((_, arrivals)) = net.as_ref().filter(|_| app.said_closing()) {
+                let until = Deadline::from_now(Duration::from_secs(1));
+                while let Ok(news) = arrivals.recv_until(until) {
+                    if matches!(news, News::Answer(Answer::Presence(_)) | News::ApiFailed { call: Api::Presence { .. }, .. }) {
+                        break;
+                    }
+                }
+            }
             app.finish();
             return 0;
         }

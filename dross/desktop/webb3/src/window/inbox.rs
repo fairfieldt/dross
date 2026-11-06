@@ -111,6 +111,8 @@ pub(super) struct Inbox {
     asking_after: Option<String>,
     /// The rows on the page that aren't as they start.
     toggled: BTreeSet<String>,
+    /// Items completed from their rows, on their way.
+    completing: BTreeSet<String>,
     /// What's half typed for items that aren't open. Never a secret.
     kept: BTreeMap<String, Kept>,
     replies: BTreeMap<String, String>,
@@ -218,6 +220,7 @@ impl Inbox {
             open: None,
             waiting: None,
             sending: BTreeSet::new(),
+            completing: BTreeSet::new(),
             asking_after: None,
             toggled: BTreeSet::new(),
             kept: BTreeMap::new(),
@@ -454,6 +457,31 @@ impl Inbox {
             return true;
         }
         false
+    }
+
+    /// What's on the page, as the server knows it: what the user has in front of them. What's been dealt with isn't.
+    pub(super) fn shown_key(&self) -> Option<String> {
+        match &self.open {
+            Some(Showing::Item(item)) if item.state == "open" => Some(format!("inbox:{}", item.id)),
+            Some(Showing::Permission(permission)) => Some(format!("perm:{}", permission.id)),
+            _ => None,
+        }
+    }
+
+    /// Whether a row's menu can complete this: a message, which asks nothing else of the user.
+    pub(super) fn can_complete(&self, shared: &Shared, id: &str) -> bool {
+        shared.inbox.iter().any(|item| item.id == id && item.state == "open" && item.kind == "message")
+    }
+
+    /// Completes an item from its row, whether or not it's the one on the page.
+    pub(super) fn complete<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str) {
+        let body = json!({"action": "dismiss"});
+        if self.open_id() == Some(id) {
+            self.send(ui, shared, body);
+        } else {
+            self.completing.insert(id.to_string());
+            shared.ask(Request::Api(Api::AnswerInbox { id: id.to_string(), body }));
+        }
     }
 
     fn first_control(&self) -> Option<AnyId> {
@@ -993,6 +1021,10 @@ impl Inbox {
                 shared.list_stale = true;
             }
             News::ApiFailed { call: Api::ClosedInbox { .. }, .. } => shared.say(ui, m::inbox_history_failed()),
+            News::Answer(Answer::Done(Api::AnswerInbox { id, .. })) => {
+                self.completing.remove(id);
+            }
+            News::ApiFailed { call: Api::AnswerInbox { id, .. }, .. } if self.completing.remove(id) => shared.say(ui, m::inbox_complete_failed()),
             News::ApiFailed { call: Api::MarkSeen(ids), why, .. } => {
                 self.marked.retain(|(id, _)| !ids.contains(id));
                 shared.say_plain(ui, why);

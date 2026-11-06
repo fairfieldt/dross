@@ -568,10 +568,6 @@ impl NewTask {
         ui.set_visible(self.suggestions_frame, !rows.is_empty());
         self.rows = rows;
     }
-    /// Whether Escape is for this: it puts the suggestions away.
-    pub(super) fn takes_escape(&self) -> bool {
-        self.editing
-    }
     fn can_suggest(&self) -> bool {
         self.showing && !self.is_vm() && self.saved.is_none() && self.waiting == Waiting::Nothing
     }

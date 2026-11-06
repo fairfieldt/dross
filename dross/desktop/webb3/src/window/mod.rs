@@ -6,19 +6,25 @@
 //! route of it opens, `handle` takes its controls' events, `news` hears the server, and `rows` is the list beside the page.
 //! `Shared::list` is that list, whose rows' other events reach `handle` too, and a section can put controls above it in the
 //! list pane, as `Tasks::build` does.
+mod board;
+mod commands;
 mod composer;
 mod display;
 mod files;
 mod find;
 mod inbox;
+mod keys;
 mod list;
 mod new_task;
+mod presence;
 mod proposal;
 mod notes;
 mod questions;
 mod scouts;
+mod search;
 mod settings;
 mod sidebar;
+mod strip;
 mod task_view;
 mod tasks;
 mod todos;
@@ -31,22 +37,27 @@ use crate::endpoints::Api;
 use crate::http::uuid4;
 use crate::m;
 use crate::net::{News, Request};
-use crate::route::{History, Route, Section};
+use crate::route::{self, History, Route, Section};
 use crate::endpoints::{Answer, LIST_LIMIT};
 use crate::rules::{TaskFilter, badge_count, merge_fetched};
 use crate::servers::ServerList;
 use crate::store::Store;
+use board::Board;
+use commands::DetailCommands;
 use composer::FilePicker;
 use files::Files;
 use inbox::Inbox;
 use new_task::NewTask;
 use oscar_text::Truncate;
 use oscar_ui::{
-    Backend, Event, Id, Key, Mods, Ui,
-    widgets::{Align, Button, Column, Document, Frame, Label, List, Row, Scroll, Select, Split, Stack},
+    Backend, Event, Id, Key, Ui,
+    widgets::{Align, Column, Document, Frame, Label, List, Row, Scroll, Select, Split, Stack},
 };
+use presence::Presence;
+use search::Search;
 use settings::Settings;
 use sidebar::Sidebar;
+use strip::Strip;
 use task_view::TaskPage;
 use tasks::Tasks;
 use todos::Todos;
@@ -89,6 +100,7 @@ const PAGE_WEBB: usize = 4;
 const PAGE_FILES: usize = 5;
 const PAGE_SETTINGS: usize = 6;
 const PAGE_TODOS: usize = 7;
+const PAGE_BOARD: usize = 8;
 
 /// The preference that says which section the window was last in, by the route of its top.
 const SECTION_PREF: &str = "section";
@@ -133,6 +145,8 @@ struct Shared {
     layout_stale: bool,
     /// The keyboard is to leave the filter, for the list or what's taken its place.
     leaving_filter: bool,
+    /// The search field has been emptied.
+    leave_search: bool,
     /// What's unread in Webb, for the sidebar.
     webb_unread: usize,
     inbox: Vec<InboxItem>,
@@ -308,11 +322,8 @@ impl Shared {
     }
     /// Follows a link. There's no browser here, so one leading elsewhere is copied.
     fn follow<B: Backend>(&mut self, ui: &mut Ui<B>, from: Id<Document>, url: &str) {
-        if url.starts_with("#/") {
-            let route = Route::parse(url);
-            if section_ready(route.section()) {
-                return self.go_to(route);
-            }
+        if let Some(route) = route::local_route(url, &self.origin).filter(|route| section_ready(route.section())) {
+            return self.go_to(route);
         }
         ui.update(from, |_, cx| cx.set_clipboard(url));
         self.say(ui, m::link_copied());
@@ -326,31 +337,34 @@ fn section_ready(section: Section) -> bool {
         Section::Webb | Section::Notes | Section::Scouts => Webb::READY,
         Section::Files => Files::READY,
         Section::Settings => Settings::READY,
-        Section::Board => false,
+        Section::Board => true,
     }
 }
 
 pub struct App {
     body: Id<Column>,
     sidebar: Sidebar,
+    /// What holds the sidebar's lists.
+    sections: Id<Column>,
     /// The sidebar beside everything else, and the list beside what's open in it.
     sidebar_split: Id<Split>,
     list_split: Id<Split>,
     list_pane: Id<Column>,
     detail_pane: Id<Row>,
-    /// Back to the list, when the two take turns.
-    back_row: Id<Row>,
-    back: Id<Button>,
+    commands: DetailCommands,
     list: Id<List>,
     list_scroll: Id<Scroll>,
     pages: Id<Stack>,
     /// What each row of the list opens.
     rows: Vec<Option<Route>>,
+    /// What the row whose menu is open leads to.
+    menu_row: Option<Route>,
     /// How wide the window is, and the widths the user chose.
     width: u32,
     sidebar_width: u32,
     list_width: u32,
     list_showing: bool,
+    detail_showing: bool,
     back_showing: bool,
     title: String,
     /// When the list can next show what the live stream has said.
@@ -364,6 +378,11 @@ pub struct App {
     list_offsets: BTreeMap<Section, u32>,
 
     shared: Shared,
+    strip: Strip,
+    search: Search,
+    presence: Presence,
+    /// It has said it's closing, and that's on its way.
+    said_closing: bool,
     tasks: Tasks,
     task: TaskPage,
     inbox: Inbox,
@@ -373,6 +392,7 @@ pub struct App {
     settings: Settings,
     files_window: FilePicker,
     todos: Todos,
+    board: Board,
     pub closed: bool,
 }
 
@@ -382,19 +402,24 @@ impl App {
         let root = ui.root();
         let body = ui.add(root, Column::new().padding(8).gap(6));
         ui.set_flex(body, 1);
+        let strip = Strip::build(ui, body);
         let sidebar_split = ui.add(body, Split::side_by_side(SIDEBAR_WIDTH).limits(SIDEBAR_LEAST, SIDEBAR_MOST).label(m::window_sidebar_bar()));
         ui.set_flex(sidebar_split, 1);
-        let side = ui.add(sidebar_split, Column::new());
-        let sidebar = Sidebar::build(ui, side);
+        let side = ui.add(sidebar_split, Column::new().gap(4));
+        let search = Search::build(ui, side);
+        let sections = ui.add(side, Column::new());
+        ui.set_flex(sections, 1);
+        let sidebar = Sidebar::build(ui, sections);
         let list_split = ui.add(sidebar_split, Split::side_by_side(LIST_WIDTH).limits(LIST_LEAST, LIST_MOST).label(m::window_list_bar()));
 
         let list_pane = ui.add(list_split, Column::new().gap(6));
         let tasks = Tasks::build(ui, list_pane);
         let inbox_tools = ui.add(list_pane, Row::new().gap(4));
+        let board_tools = ui.add(list_pane, Row::new().gap(4));
         let above_list = ui.add(list_pane, Column::new().gap(4));
         let frame = ui.add(list_pane, Frame::sunken());
         ui.set_flex(frame, 1);
-        let list_scroll = ui.add(frame, Scroll::new());
+        let list_scroll = ui.add(frame, Scroll::new().report_scrolling());
         // J and K belong to the window, not to finding a row by its first letter.
         let list = ui.add(list_scroll, List::new().label(m::window_list()).without_type_ahead());
 
@@ -404,9 +429,7 @@ impl App {
         ui.set_min_size(margin, PANE_MARGIN, 0);
         let detail = ui.add(detail_pane, Column::new().gap(6));
         ui.set_flex(detail, 1);
-        let back_row = ui.add(detail, Row::new());
-        let back = ui.add(back_row, Button::new(m::window_back()));
-        ui.set_visible(back_row, false);
+        let commands = DetailCommands::build(ui, detail);
         let pages = ui.add(detail, Stack::new());
         ui.set_flex(pages, 1);
         // Nothing open.
@@ -418,26 +441,29 @@ impl App {
         let files = Files::build(ui, pages);
         let settings = Settings::build(ui, pages);
         let todos = Todos::build(ui, pages, inbox_tools);
+        let board = Board::build(ui, pages, board_tools);
 
         let status = ui.add(body, Label::plain("").truncate(Truncate::End).color(QUIET));
 
         let mut app = Self {
             body,
             sidebar,
+            sections,
             sidebar_split,
             list_split,
             list_pane,
             detail_pane,
-            back_row,
-            back,
+            commands,
             list,
             list_scroll,
             pages,
             rows: Vec::new(),
+            menu_row: None,
             width,
             sidebar_width: SIDEBAR_WIDTH,
             list_width: LIST_WIDTH,
             list_showing: true,
+            detail_showing: true,
             back_showing: false,
             title: String::new(),
             live_at: 0,
@@ -460,6 +486,7 @@ impl App {
                 live_stale: false,
                 layout_stale: false,
                 leaving_filter: false,
+                leave_search: false,
                 webb_unread: 0,
                 inbox: Vec::new(),
                 permissions: Vec::new(),
@@ -487,6 +514,10 @@ impl App {
                 servers: ServerList::in_memory(),
                 switching: false,
             },
+            strip,
+            search,
+            presence: Presence::new(uuid4(random())),
+            said_closing: false,
             tasks,
             task,
             inbox,
@@ -496,6 +527,7 @@ impl App {
             settings,
             files_window: FilePicker::default(),
             todos,
+            board,
             closed: false,
         };
         app.place_list(ui);
@@ -631,9 +663,29 @@ impl App {
         self.shared.servers.finish();
     }
 
+    /// Closing: the server hears of it, as what it last heard would stand for over a minute.
+    fn close(&mut self) {
+        self.closed = true;
+        self.said_closing = self.presence.closing(&mut self.shared);
+    }
+
+    /// Whether the window said it's closing, whose answer is worth a moment's wait.
+    pub fn said_closing(&self) -> bool {
+        self.said_closing
+    }
+
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
+        if !matches!(event, Event::Timeout) {
+            self.presence.touch(ui.backend().now());
+        }
+        if let Event::UnhandledKey { key, mods } = event
+            && self.window_key(ui, key, mods)
+        {
+            self.settle(ui);
+            return;
+        }
         match event {
-            Event::CloseRequested => self.closed = true,
+            Event::CloseRequested => self.close(),
             Event::Timeout => self.tick(ui),
             Event::WindowFocus(focused) => {
                 self.shared.focused = focused;
@@ -645,8 +697,9 @@ impl App {
                 self.place_list(ui);
                 self.lay_out(ui);
             }
-            Event::Activated(id) if id == self.back => self.back_to_list(ui),
-            Event::UnhandledKey { key: Key::Escape, .. } if self.back_showing && !self.new_task.takes_escape() => self.back_to_list(ui),
+            Event::Activated(id) if id == self.strip.retry_id() => self.refresh_all(ui),
+            Event::Activated(id) if self.strip.dismissed(ui, id) => {}
+            event if self.command_event(ui, event) => {}
             Event::RowChosen(id, row) if self.sidebar.owns(id) => {
                 let by_key = self.sidebar.chosen_by_key(ui, id);
                 if let Some(section) = self.sidebar.section_at(id, row) {
@@ -683,20 +736,9 @@ impl App {
                 self.list_width = ui.get(self.list_split).map_or(self.list_width, Split::position);
                 self.shared.store.set_pref(LIST_PREF, self.list_width.into());
             }
-            Event::UnhandledKey { key: Key::Left, mods } if mods.0 & Mods::ALT != 0 => self.back(ui),
-            Event::UnhandledKey { key: Key::Right, mods } if mods.0 & Mods::ALT != 0 => self.forward(ui),
-            Event::UnhandledKey { key: Key::Back, .. } => self.back(ui),
-            Event::UnhandledKey { key: Key::Forward, .. } => self.forward(ui),
-            Event::UnhandledKey { key: Key::Character(letter @ ('j' | 'J' | 'k' | 'K')), mods } if mods.0 & !(Mods::CAPS | Mods::SHIFT) == 0 => {
-                self.step(ui, matches!(letter, 'j' | 'J'));
+            event => {
+                self.route_event(ui, event);
             }
-            // With the keyboard in a conversation, Ctrl+F finds in it. Anywhere else in Tasks it's the filter.
-            Event::UnhandledKey { key: Key::Character('f' | 'F'), mods }
-                if mods.shortcut() && self.route.section() == Section::Tasks && !self.keyboard_in_page(ui) =>
-            {
-                self.tasks.find(&mut self.shared);
-            }
-            event => self.route_event(ui, event),
         }
         self.settle(ui);
     }
@@ -712,6 +754,7 @@ impl App {
     fn back_to_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let top = match self.route {
             Route::Todos { .. } => Route::Todos { id: None, create: false },
+            Route::Task { .. } if self.search.listing() => self.search.place(),
             _ => self.route.section().top(),
         };
         self.go(ui, top);
@@ -720,14 +763,7 @@ impl App {
 
     /// Goes to the next row that opens something, or the one before. At either end it stays.
     fn step<B: Backend>(&mut self, ui: &mut Ui<B>, forward: bool) {
-        let place = Some(self.route.place());
-        let opens = |at: &usize| self.rows[*at].is_some();
-        let next = match self.rows.iter().position(|route| *route == place) {
-            Some(at) if forward => (at + 1..self.rows.len()).find(opens),
-            Some(at) => (0..at).rfind(opens),
-            None => (0..self.rows.len()).find(opens),
-        };
-        let Some(route) = next.and_then(|at| self.rows[at].clone()) else { return };
+        let Some(route) = self.next_row(forward).and_then(|at| self.rows[at].clone()) else { return };
         self.go(ui, route);
         ui.focus(self.list);
         ui.update(self.list, |list, cx| {
@@ -737,13 +773,44 @@ impl App {
         });
     }
 
-    /// Gives an event to the section it's for.
-    fn route_event<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
+    /// The next row that opens something, or the one before.
+    fn next_row(&self, forward: bool) -> Option<usize> {
+        let place = Some(self.open_place());
+        let opens = |at: &usize| self.rows[*at].is_some();
+        match self.rows.iter().position(|route| *route == place) {
+            Some(at) if forward => (at + 1..self.rows.len()).find(opens),
+            Some(at) => (0..at).rfind(opens),
+            None => (0..self.rows.len()).find(opens),
+        }
+    }
+
+    /// What the list's rows are compared with. What a search found opens at one place in a task, and there can be several of
+    /// those for a task.
+    fn open_place(&self) -> Route {
+        if self.search.listing() { self.route.clone() } else { self.route.place() }
+    }
+
+    /// Stops listing what a search found. If that's all that was open, the window goes back to where the search began.
+    fn leave_search<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.search.stop(ui, &mut self.shared);
+        if matches!(self.route, Route::Search(_)) {
+            self.places.remove(&Section::Tasks);
+            if self.history.previous().is_some_and(|place| !matches!(place, Route::Search(_))) {
+                self.back(ui);
+            } else {
+                self.go(ui, Route::Tasks);
+            }
+        }
+    }
+
+    /// Gives an event to the section it's for. Whether one wanted it.
+    fn route_event<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> bool {
         // The conversation has the keyboard's find. Outside it, only Tasks keeps its filter.
         let finding = matches!(event, Event::UnhandledKey { key: Key::Character('f' | 'F'), mods } if mods.shortcut());
         let listed_first = finding && self.route.section() == Section::Tasks && !self.task.has_keyboard(ui);
         let shared = &mut self.shared;
-        let _ = (listed_first && self.tasks.handle(ui, shared, event))
+        self.search.handle(ui, shared, event)
+            || (listed_first && self.tasks.handle(ui, shared, event))
             || self.task.handle(ui, shared, event)
             || self.inbox.handle(ui, shared, event)
             || self.todos.handle(ui, shared, event)
@@ -751,7 +818,8 @@ impl App {
             || self.tasks.handle(ui, shared, event)
             || self.webb.handle(ui, shared, event)
             || self.files.handle(ui, shared, event)
-            || self.settings.handle(ui, shared, event);
+            || self.settings.handle(ui, shared, event)
+            || self.board.handle(ui, shared, event)
     }
 
     /// Goes where a section asked to, now that it has finished, and shows what's changed.
@@ -775,6 +843,9 @@ impl App {
     }
 
     fn settle_places<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if core::mem::take(&mut self.shared.leave_search) {
+            self.leave_search(ui);
+        }
         if let Some(route) = self.shared.closing.take() {
             let section = route.section();
             if self.route.section() == section {
@@ -852,6 +923,9 @@ impl App {
                 self.webb.news(ui, shared, &news);
                 self.files.news(ui, shared, &news);
                 self.settings.news(ui, shared, &news);
+                self.search.news(shared, &news);
+                self.board.news(ui, shared, &news);
+                self.presence.news(&news, ui.backend().now());
             }
         }
         self.shared.list_stale |= relist;
@@ -885,6 +959,7 @@ impl App {
                 shared.permissions = permissions.clone();
                 shared.machines = machines.clone();
                 shared.say_plain(ui, "");
+                self.strip.clear(ui);
             }
             News::InboxChanged => shared.refresh_inbox(),
             News::Answer(Answer::Inbox(inbox)) => shared.new_inbox = Some(inbox.clone()),
@@ -902,19 +977,19 @@ impl App {
             News::Failed(why) => {
                 shared.list_not_taken();
                 shared.list_stale = true;
-                shared.say_plain(ui, why);
+                self.strip.show(ui, m::strip_failed(), why, shared.listed.is_some());
             }
             News::Offline(why) => {
                 shared.list_not_taken();
                 shared.list_stale = true;
-                shared.say(ui, m::offline(why.as_str()));
+                self.strip.show(ui, m::strip_offline(), why, shared.listed.is_some());
             }
-            News::Refused(_) => {
+            News::Refused(why) => {
                 shared.list_not_taken();
                 shared.list_stale = true;
-                shared.say(ui, m::refused());
+                self.strip.show(ui, m::refused(), why, shared.listed.is_some());
             }
-            News::SignedOut => shared.say(ui, m::signed_out()),
+            News::SignedOut => self.strip.show(ui, m::signed_out(), "", shared.listed.is_some()),
             News::FilesListed { folder, entries } => self.files_window.listed(folder.clone(), entries.clone()),
             News::Attached(crate::Attached { owner, path, .. }) | News::AttachFailed { owner, path, .. } => {
                 shared.attaching.retain(|(for_draft, file)| !(for_draft == owner && file == path));
@@ -926,7 +1001,7 @@ impl App {
     /// When the window next has something to do by itself, on the backend's clock: for `Ui::wait`.
     pub fn wake_at(&self) -> u64 {
         let live = self.shared.live_stale.then_some(self.live_at);
-        [live, self.tasks.wake_at(), self.task.wake_at(), self.new_task.wake_at(), self.inbox.wake_at(), self.todos.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.shared.store.wake_at()]
+        [live, self.tasks.wake_at(), self.task.wake_at(), self.new_task.wake_at(), self.inbox.wake_at(), self.todos.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.search.wake_at(), self.presence.wake_at(), self.shared.store.wake_at()]
             .into_iter()
             .flatten()
             .min()
@@ -945,13 +1020,46 @@ impl App {
         self.webb.tick(ui, shared, now);
         self.files.tick(ui, shared, now);
         self.settings.tick(ui, shared, now);
+        self.search.tick(ui, shared, now);
         shared.store.tick(now);
+        if self.presence.due(now) {
+            let front = self.shared.focused;
+            let items = if front { self.shown_items(ui) } else { Vec::new() };
+            let idle = (now.saturating_sub(ui.last_input()) / 1_000_000_000).min(u32::MAX as u64) as u32;
+            self.presence.report(&mut self.shared, now, front, items, idle);
+        }
+    }
+
+    /// What in the Inbox the user has in front of them, as the server knows it: see `presence`.
+    fn shown_items<B: Backend>(&self, ui: &mut Ui<B>) -> Vec<String> {
+        let mut keys = Vec::new();
+        if self.route.section() == Section::Inbox && self.list_showing {
+            let rows = ui.get(self.list).map_or(Vec::new(), |list| list.visible_keys().into_iter().map(String::from).collect());
+            for row in rows {
+                match row.split_once(':') {
+                    Some(("i", id)) => keys.push(format!("inbox:{id}")),
+                    Some(("p", id)) => keys.push(format!("perm:{id}")),
+                    _ => {}
+                }
+            }
+        }
+        if self.detail_showing {
+            match self.page_of(&self.route) {
+                PAGE_INBOX => keys.extend(self.inbox.shown_key()),
+                PAGE_TASK => keys.extend(self.task.shown_keys(ui)),
+                _ => {}
+            }
+        }
+        presence::tidied(keys.into_iter())
     }
 
     /// Opens a section at its place. A section already showing stays as it is.
     fn open_section<B: Backend>(&mut self, ui: &mut Ui<B>, section: Section) {
-        // To-dos are a place within the Inbox, and it's a way back from them.
+        // To-dos are a place within the Inbox, and it's a way back from them, as Tasks is from what a search found.
         let here = self.route.section() == section;
+        if here && section == Section::Tasks && self.search.listing() {
+            return self.leave_search_for_list(ui);
+        }
         if here && !matches!(self.route, Route::Todos { .. }) {
             return;
         }
@@ -960,10 +1068,21 @@ impl App {
         self.go(ui, route);
     }
 
-    /// Goes to a place, which then belongs to Back and Forward.
+    fn leave_search_for_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.search.stop(ui, &mut self.shared);
+        if matches!(self.route, Route::Search(_)) {
+            self.go(ui, Route::Tasks);
+        }
+    }
+
+    /// Goes to a place, which then belongs to Back and Forward. What's being searched for is one place however it changes.
     pub fn go<B: Backend>(&mut self, ui: &mut Ui<B>, route: Route) {
         let route = self.webbs_if_so(route);
-        self.history.visit(route.clone());
+        if matches!((&self.route, &route), (Route::Search(_), Route::Search(_))) {
+            self.history.replace(route.clone());
+        } else {
+            self.history.visit(route.clone());
+        }
         self.show_route(ui, route);
     }
 
@@ -1012,12 +1131,14 @@ impl App {
         }
         self.route = route.clone();
         self.places.insert(section, route.clone());
+        self.search.arrive(ui, &mut self.shared, &route);
         self.inbox.set_place(ui, section == Section::Inbox, matches!(route, Route::Todos { .. }));
         self.todos.set_showing(ui, matches!(route, Route::Todos { .. }));
         if !matches!(route, Route::NewTask) {
             self.new_task.hide(ui);
         }
         self.webb.show(ui, &mut self.shared, &route);
+        self.board.show(ui, &mut self.shared, &route);
         // Going to something under Webb shows it.
         if matches!(section, Section::Notes | Section::Scouts) && self.sidebar.folded() {
             self.sidebar.set_folded(&mut self.shared.store, false);
@@ -1062,6 +1183,7 @@ impl App {
             Route::Tasks | Route::Search(_) | Route::Board(_) => {}
         }
         self.show_list(ui);
+        self.presence.touch(ui.backend().now());
         if leaving != section {
             let offset = self.list_offsets.get(&section).copied().unwrap_or(0);
             ui.update(self.list_scroll, |scroll, cx| scroll.scroll_to_when_placed(cx, offset));
@@ -1081,12 +1203,13 @@ impl App {
         let list_shown = !single && (!stacked || !open || over);
         let detail_shown = single || !stacked || (open && !over);
         self.list_showing = list_shown;
+        self.detail_showing = detail_shown;
         self.inbox.set_list_shown(ui, list_shown);
-        self.tasks.set_showing(ui, section == Section::Tasks);
+        self.tasks.set_showing(ui, section == Section::Tasks && !self.search.listing());
         ui.set_visible(self.list_pane, list_shown);
         ui.set_visible(self.detail_pane, detail_shown);
         self.back_showing = stacked && open && !over && !single;
-        ui.set_visible(self.back_row, self.back_showing);
+        self.show_commands(ui, open, over, single);
     }
 
     /// A window with little room gives the list less, whatever the user gave it in a larger one.
@@ -1101,6 +1224,7 @@ impl App {
             Route::Task { .. } => PAGE_TASK,
             Route::Permission(_) | Route::Inbox(Some(_)) => PAGE_INBOX,
             Route::Todos { id: Some(_), .. } => PAGE_TODOS,
+            Route::Board(Some(_)) => PAGE_BOARD,
             Route::NewTask => PAGE_NEW,
             Route::Webb(_) | Route::Scouts(_) if self.webb.task_of(route).is_some() => PAGE_TASK,
             Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => PAGE_WEBB,
@@ -1136,18 +1260,22 @@ impl App {
             _ => None,
         };
         let rows = match self.route.section() {
+            Section::Tasks if self.search.listing() => self.search.rows(ui, shared),
             Section::Tasks => self.tasks.rows(ui, shared, selected),
             Section::Inbox if matches!(self.route, Route::Todos { .. }) => self.todos.rows(ui),
             Section::Inbox => self.inbox.rows(ui, shared),
             Section::Webb | Section::Notes | Section::Scouts => self.webb.rows(ui, shared, &self.route),
             Section::Files => self.files.rows(ui, shared, &self.route),
             Section::Settings => self.settings.rows(ui, shared, &self.route),
-            Section::Board => Vec::new(),
+            Section::Board => self.board.rows(ui, shared),
         };
-        self.rows = list::show_rows(ui, self.list, rows, &self.route.place());
-        if self.route.section() == Section::Tasks {
+        let open = self.open_place();
+        self.rows = list::show_rows(ui, self.list, rows, &open);
+        if self.route.section() == Section::Tasks && !self.search.listing() {
             self.tasks.rows_shown(ui, &self.shared);
         }
+        self.commands.set_ends(ui, self.next_row(false).is_some(), self.next_row(true).is_some());
+        self.presence.touch(ui.backend().now());
     }
 
     /// The open task's name goes in the title.
