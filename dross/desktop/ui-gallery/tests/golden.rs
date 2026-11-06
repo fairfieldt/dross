@@ -15,7 +15,7 @@ const FONTS: &[&str] = &[
     "fonts/NotoSansHebrew-Regular.ttf",
     "fonts/NotoSansDevanagari-Regular.ttf",
     "fonts/NotoSansThai-Regular.ttf",
-    "target/fonts/NotoSansCJKjp-Regular.otf",
+    "fonts/cjk/NotoSansCJKjp-Regular.otf",
 ];
 
 fn desktop() -> PathBuf {
