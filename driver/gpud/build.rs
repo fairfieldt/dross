@@ -36,7 +36,7 @@ const IMPORTED: &[&str] = &[
     "display/dmub/src/dmub_dcn30",
     "display/dmub/src/dmub_dcn301",
 ];
-const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display", "soc15", "gmc", "vangogh", "vangogh_pm", "sdma", "gfx", "psp", "dmub", "dmub_other_asics"];
+const CORE: &[&str] = &["lkpi", "device", "mem", "ring", "vm", "info", "pm", "display", "soc15", "gmc", "vangogh", "vangogh_pm", "sdma", "gfx", "psp", "dmub", "dmub_other_asics", "stall"];
 
 // Display Core for DCN 3.0.1: the link closure from dc_create, with the rest behind shim/core/dc_other_asics.c.
 const DC_IMPORTED: &[&str] = &[

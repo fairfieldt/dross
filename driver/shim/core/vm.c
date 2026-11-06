@@ -380,6 +380,48 @@ int gpud_ring_for(struct amdgpu_device *adev, u32 ip_type, u32 ring)
  */
 static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* The last jobs on each ring, to say whose a stalled one is. A ring holds fewer than this many. */
+#define RECORDED_JOBS 4
+#define RECORDED_IBS 4
+static struct {
+	u32 seq;
+	unsigned vmid, n;
+	struct gpud_ib ibs[RECORDED_IBS];
+} recorded_jobs[AMDGPU_MAX_RINGS][RECORDED_JOBS];
+
+void gpud_vangogh_stall_status(struct amdgpu_device *adev);
+
+void gpud_ring_stall_report(struct amdgpu_device *adev, int ring_key, uint64_t stalled_ms)
+{
+	struct amdgpu_ring *ring;
+	u32 completed;
+
+	if (ring_key < 0 || (unsigned)ring_key >= adev->num_rings)
+		return;
+	ring = adev->rings[ring_key];
+	completed = gpud_fence_read(adev, ring_key);
+	lkpi_log(LKPI_WARN, "ring %s: no progress for %llu ms: fence %u, submitted %u, wptr %llu, rptr(wb) %u\n", ring->name,
+		 (unsigned long long)stalled_ms, completed, READ_ONCE(ring->fence_drv.sync_seq),
+		 (unsigned long long)ring->wptr, ring->rptr_cpu_addr ? *ring->rptr_cpu_addr : 0);
+	pthread_mutex_lock(&submit_lock);
+	for (unsigned i = 0; i < RECORDED_JOBS; i++) {
+		const typeof(recorded_jobs[0][0]) *job = &recorded_jobs[ring_key][i];
+
+		if (!job->n || (int32_t)(job->seq - completed) <= 0)
+			continue;
+		lkpi_log(LKPI_WARN, "  job fence %u%s: VMID %u, %u IBs\n", job->seq,
+			 job->seq == completed + 1 ? " (the one running)" : "", job->vmid, job->n);
+		for (unsigned k = 0; k < job->n && k < RECORDED_IBS; k++)
+			lkpi_log(LKPI_WARN, "    IB %#llx, %u dwords, flags %#x\n", (unsigned long long)job->ibs[k].va,
+				 job->ibs[k].size_dw, job->ibs[k].flags);
+	}
+	pthread_mutex_unlock(&submit_lock);
+	if (adev->asic_type == CHIP_VANGOGH)
+		gpud_vangogh_stall_status(adev);
+	else
+		gpud_debug_dump(adev);
+}
+
 int gpud_submit(struct amdgpu_device *adev, int ring_key, struct gpud_vm *vm, const struct gpud_ib *ibs, unsigned n,
 		uint64_t *seq)
 {
@@ -452,6 +494,14 @@ int gpud_submit(struct amdgpu_device *adev, int ring_key, struct gpud_vm *vm, co
 	}
 	amdgpu_device_invalidate_hdp(adev, ring);
 	*seq = gpud_fence_emit(ring);
+	{
+		typeof(recorded_jobs[0][0]) *job = &recorded_jobs[ring_key][*seq % RECORDED_JOBS];
+
+		job->seq = *seq;
+		job->vmid = vm ? vm->vmid : 0;
+		job->n = n;
+		memcpy(job->ibs, ibs, min(n, (unsigned)RECORDED_IBS) * sizeof(*ibs));
+	}
 	if (ring->funcs->insert_end)
 		ring->funcs->insert_end(ring);
 	amdgpu_ring_commit(ring);

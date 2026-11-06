@@ -59,6 +59,7 @@ unsafe extern "C" {
     fn gpud_vangogh_suspend(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_vangogh_resume(adev: *mut AmdgpuDevice) -> c_int;
     fn gpud_vangogh_gfx_status(adev: *mut AmdgpuDevice);
+    fn gpud_ring_stall_report(adev: *mut AmdgpuDevice, ring_key: i32, stalled_ms: u64);
     fn gpud_vangogh_bios_scratch(adev: *mut AmdgpuDevice, base: *mut u32, values: *mut u32) -> c_int;
     fn gpud_device_create(platform: *const GpudPlatform, info: *const GpudDeviceInfo) -> *mut AmdgpuDevice;
     fn gpud_device_init(adev: *mut AmdgpuDevice) -> c_int;
@@ -483,6 +484,13 @@ impl Device {
         if !self.supports_suspend() { return Err(libc::EOPNOTSUPP); }
         let r = unsafe { gpud_vangogh_resume(self.adev) };
         if r == 0 { Ok(()) } else { Err(-r) }
+    }
+
+    /// Logs a ring that isn't finishing its work, unless the device is down. The caller excludes transitions.
+    pub fn stall_report(&self, ring: i32, stalled_ms: u64) {
+        if self.down.load(Ordering::Acquire) { return; }
+        // SAFETY: adev is valid, and these are register and ring reads.
+        unsafe { gpud_ring_stall_report(self.adev, ring, stalled_ms) };
     }
 
     /// Logs the GPU's state for a stall: CP, RLC, ring pointers, GART and VM faults.

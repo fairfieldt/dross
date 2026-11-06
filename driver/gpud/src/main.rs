@@ -18,6 +18,7 @@ mod dcn;
 mod dcn_status;
 #[cfg(target_os = "linux")]
 mod soc15;
+mod stall;
 mod retirement;
 #[cfg(target_os="linux")]
 mod display;

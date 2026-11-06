@@ -18,6 +18,10 @@ impl LastUse {
             })
             .or_insert(sequence);
     }
+    /// Each ring used, with its last fence.
+    pub fn rings(&self) -> impl Iterator<Item = (i32, u64)> + '_ {
+        self.rings.iter().map(|(&ring, &sequence)| (ring, sequence))
+    }
     pub fn complete(&self, mut read: impl FnMut(i32) -> u64) -> bool {
         self.rings.iter().all(|(&ring, &sequence)| (read(ring) as u32).wrapping_sub(sequence as u32) as i32 >= 0)
     }

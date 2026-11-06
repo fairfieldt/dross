@@ -240,6 +240,8 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
         power_state: power_gate::State::new(),
     });
     crate::display::start(shared.clone());
+    let watched = shared.clone();
+    std::thread::spawn(move || watch_rings(watched));
     let s = shared.clone();
     std::thread::spawn(move || {
         loop {
@@ -389,6 +391,32 @@ fn send(fd: RawFd, status: i32, payload: &[u8], pass_fd: Option<RawFd>) -> Resul
         }
     }
     Ok(())
+}
+
+/// Reports rings that stop finishing their clients' work. It reads fences from memory, and registers only for a report.
+fn watch_rings(shared: Arc<Shared>) -> ! {
+    let start = Instant::now();
+    let mut watch = crate::stall::Watch::default();
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let _access = shared.accepting.read().unwrap();
+        if shared.power_admission().is_err() {
+            continue;
+        }
+        let rings: Vec<(i32, u64)> = shared.submitted.lock().unwrap().rings().collect();
+        let now = start.elapsed().as_millis() as u64;
+        for (ring, target) in rings {
+            // SAFETY: adev is valid, and the ring came from a submission.
+            let completed = unsafe { gpud_fence_read(shared.adev(), ring) } as u32;
+            match watch.observe(ring, now, completed, target as u32) {
+                Some(crate::stall::Note::Stalled(ms)) => shared.device.stall_report(ring, ms),
+                Some(crate::stall::Note::Advanced(ms)) => {
+                    crate::hw::log("warning", &format!("ring key {ring}: progress again after {ms} ms, at fence {completed}"))
+                }
+                None => {}
+            }
+        }
+    }
 }
 
 fn serve_client(shared: Arc<Shared>, conn: OwnedFd) -> Result<()> {
