@@ -129,14 +129,9 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
         if gem.negotiated.link.up && !gem.running() {
             gem.start()?;
         }
-        if !gem.running() {
-            thread::sleep(Duration::from_nanos(10_000_000));
-            continue;
+        if !gem.negotiated.link.up {
+            outgoing.clear();
         }
-        if let Some(arp) = announcement.take() {
-            gem.send(&arp)?;
-        }
-        gem.reap()?;
         if let Some(channel) = endpoint {
             for _ in 0..32 {
                 if outgoing.len() == 32 {
@@ -145,7 +140,9 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
                 match sys::channel_read(channel, &mut buffer, &mut [], 0) {
                     Ok((n, 0)) => {
                         if let Ok(Packet::Frame(f)) = decode(&buffer[..n]) {
-                            outgoing.push_back(f.to_vec());
+                            if gem.negotiated.link.up {
+                                outgoing.push_back(f.to_vec());
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -155,6 +152,14 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
                 }
             }
         }
+        if !gem.running() {
+            thread::sleep(Duration::from_nanos(10_000_000));
+            continue;
+        }
+        if let Some(arp) = announcement.take() {
+            gem.send(&arp)?;
+        }
+        gem.reap()?;
         for _ in 0..16 {
             if endpoint.is_some() && received.len() == 32 {
                 break;
