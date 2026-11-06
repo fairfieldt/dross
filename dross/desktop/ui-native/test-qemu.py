@@ -150,7 +150,11 @@ def driver(log, monitor, mark, keys):
                 send(f'sendkey {key}')
             time.sleep(0.8)
         time.sleep(1.5)
-        send(f'screendump {out}/typed.ppm')
+        # What was typed may have ended the machine.
+        try:
+            send(f'screendump {out}/typed.ppm')
+        except BrokenPipeError:
+            return
         time.sleep(1)
 
 
