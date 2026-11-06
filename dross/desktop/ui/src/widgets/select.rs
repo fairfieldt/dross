@@ -273,8 +273,8 @@ impl Widget for Select {
     fn tooltip(&self) -> Option<&str> {
         (!self.tip_words.is_empty()).then_some(&self.tip_words)
     }
-    fn baseline(&self) -> Option<i32> {
-        self.layouts.first().map(|l| l.baseline() + PAD_Y as i32)
+    fn baseline(&self, scale: u32) -> Option<i32> {
+        self.layouts.first().map(|l| l.baseline().div_euclid(scale as i32) + PAD_Y as i32)
     }
     fn semantics(&self) -> Semantics {
         Semantics {

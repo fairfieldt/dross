@@ -198,9 +198,9 @@ impl Widget for Button {
     fn focusable(&self) -> bool {
         true
     }
-    fn baseline(&self) -> Option<i32> {
+    fn baseline(&self, scale: u32) -> Option<i32> {
         let pad = if self.link { LINK_PAD } else { PAD_Y };
-        self.layout.as_ref().map(|l| l.baseline() + pad as i32)
+        self.layout.as_ref().map(|l| l.baseline().div_euclid(scale as i32) + pad as i32)
     }
     fn semantics(&self) -> Semantics {
         Semantics {

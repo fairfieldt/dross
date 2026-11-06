@@ -493,9 +493,14 @@ impl TextArea {
     }
 
     /// How far the first line is from the strut's, in physical pixels, to keep its baseline on the strut's
-    /// whatever fonts the text uses.
+    /// whatever fonts the text uses. Whole logical pixels, the way `baseline` rounds, so that it stays on a row's.
     fn to_strut(&self) -> i32 {
-        self.editor.as_ref().map_or(0, |e| self.strut_baseline - e.baseline())
+        self.editor.as_ref().map_or(0, |e| self.to_strut_from(e.baseline()))
+    }
+
+    fn to_strut_from(&self, baseline: i32) -> i32 {
+        let scale = self.scale.max(1) as i32;
+        (self.strut_baseline.div_euclid(scale) - baseline.div_euclid(scale)) * scale
     }
 
     /// How far the text sits below the top of its area, in physical pixels.
@@ -955,7 +960,7 @@ impl Widget for TextArea {
             let wide = placeholder.width().div_ceil(cx.scale()) as i32;
             let start = if self.rtl && !self.multi_line { w as i32 - PAD as i32 - wide } else { self.text_left() };
             // On the same line as what's typed there will be, which sits on the strut.
-            let line = PAD as i32 + (self.strut_baseline - placeholder.baseline()).div_euclid(scale);
+            let line = PAD as i32 + self.to_strut_from(placeholder.baseline()) / scale;
             cx.text_clipped(placeholder, start, line, quiet, area);
         }
         let ink = cx.ink();
@@ -1166,10 +1171,10 @@ impl Widget for TextArea {
             ),
         })
     }
-    fn baseline(&self) -> Option<i32> {
+    fn baseline(&self, scale: u32) -> Option<i32> {
         self.editor
             .as_ref()
-            .map(|_| self.strut_baseline + PAD as i32)
+            .map(|_| self.strut_baseline.div_euclid(scale as i32) + PAD as i32)
     }
     fn timer(&mut self, cx: &mut Cx) {
         if cx.is_focused() && cx.window_focused() {

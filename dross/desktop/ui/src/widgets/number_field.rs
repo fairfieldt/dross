@@ -194,8 +194,8 @@ impl Widget for NumberField {
     fn focusable(&self) -> bool {
         true
     }
-    fn baseline(&self) -> Option<i32> {
-        self.field.baseline()
+    fn baseline(&self, scale: u32) -> Option<i32> {
+        self.field.baseline(scale)
     }
     fn timer(&mut self, cx: &mut Cx) {
         self.field.timer(cx);
