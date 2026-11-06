@@ -285,6 +285,10 @@ u32 parts`, with a handle, in file order. That channel then acts as an open-inod
 endpoint, and its closing means nothing uses the memory.
 The peer closing releases the inode without a blocking kernel destructor.
 
+The mount's channel also answers op 20 with a read-only page: a little-endian `u64` at its start that goes up before the
+reply to any change a native program makes through a file or directory capability. Whoever keeps what it read or looked up
+from this channel reads the count at each use. Read-only mounts never change it.
+
 ## Validation
 
 `linux/rwfs/crash-test.py` is the power-loss test, on disposable images. QEMU's disk is an NBD
