@@ -192,6 +192,8 @@ struct Xhci {
     completed_control_stall: Option<(u8,[u8;8])>,
     last_control_length: Option<u32>,
     input_only: bool,
+    /// Native platforms can enable disks independently of networking.
+    storage_enabled: bool,
 }
 
 struct Ep0Host<'a> { x: &'a mut Xhci, slot: u8, end: u64 }
@@ -410,6 +412,7 @@ impl Xhci {
             completed_control_stall: None,
             last_control_length: None,
             input_only: false,
+            storage_enabled: true,
             resume_scratch: None,
         };
 
@@ -741,7 +744,7 @@ impl Xhci {
                     (3, 0, 0) if (vendor, product, cfg[i + 2]) == (0x28de, 0x1205, 2) => Some((2, Hid::DeckController)),
                     _ => None,
                 };
-                msc = !self.input_only && (cfg[i + 5], cfg[i + 6], cfg[i + 7]) == (8, 6, 0x50) && self.storage.is_none();
+                msc = self.storage_enabled && (cfg[i + 5], cfg[i + 6], cfg[i + 7]) == (8, 6, 0x50) && self.storage.is_none();
             }
             // A HID descriptor, right after its interface: the first descriptor it lists is the report's.
             if kind == 0x21 && i + 9 <= cfg.len() && cfg[i + 6] == 0x22 {
@@ -1103,6 +1106,9 @@ pub fn run(boot: Handle) -> i32 {
 /// The platform retains config/MMIO ownership and proves BME-off at shutdown.
 #[cfg(target_arch="riscv64")]
 pub struct Native { x: Xhci }
+/// Native block operations distinguish bad requests from a lost device/transport.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum StorageError { NoDevice, InvalidRange, Transport }
 #[cfg(target_arch="riscv64")]
 impl Native {
     /// # Safety
@@ -1110,8 +1116,22 @@ impl Native {
     /// enable callback must enable only this function's trusted bus mastering.
     pub unsafe fn start(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
         enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32) -> Self {
+        unsafe { Self::start_with_storage(info,m,space,irq,enable,seat,width,height,false) }
+    }
+    /// Starts HID and bulk-only storage; the caller explicitly opts into disks.
+    /// # Safety
+    /// Same ownership and quiescence requirements as start().
+    pub unsafe fn start_storage(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
+        enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32) -> Self {
+        unsafe {Self::start_with_storage(info,m,space,irq,enable,seat,width,height,true)}
+    }
+    /// Starts the same HID engine and optionally enumerates bulk-only disks.
+    /// Networking remains disabled. Safety requirements are those of start().
+    pub unsafe fn start_with_storage(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
+        enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32,storage:bool) -> Self {
         let mut x = Xhci::init_host(info,m,||(space,irq),enable);
         x.input_only=true;
+        x.storage_enabled=storage;
         x.seat=seat.map(|s|seat::Seat::new(s,width,height));
         let _=x.irq.wait(sys::after_ms(50));
         for port in 1..=(x.m.read32(4)>>24) as usize {
@@ -1139,6 +1159,30 @@ impl Native {
     }
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}
+    /// Physical disk geometry (logical block bytes, number of logical blocks).
+    pub fn storage_geometry(&self)->Option<(u32,u64)> {
+        self.x.storage.as_ref().map(|s|(s.block_size,s.blocks))
+    }
+    /// Perform a bounded whole-block transfer through the existing BOT engine.
+    /// The supplied slice must fit the 1 MiB block window. A transport timeout
+    /// poisons the disk until controller teardown; its DMA is never reused.
+    pub fn storage_read(&mut self,lba:u64,out:&mut [u8])->Result<(),StorageError> {
+        self.x.storage_transfer(lba,out)
+    }
+    pub fn storage_write(&mut self,lba:u64,data:&[u8])->Result<(),StorageError> {
+        // The block window owns the transfer data; do not expose caller memory
+        // to DMA, and do not keep an immutable alias of that window.
+        self.x.storage_write(lba,data)
+    }
+    pub fn storage_flush(&mut self)->Result<(),StorageError> {self.x.storage_flush()}
+    /// Bind a block channel to the same notification used by wait().
+    pub fn storage_bind(&self,ch:Handle)->Result<(),Error> {
+        sys::channel_bind(ch,self.x.irq.notification,1<<62)
+    }
+    /// The delegated view is checked before translating any client LBA.
+    pub fn storage_serve(&mut self,ch:Handle,shared:&mut bool,view:Option<(u64,u64)>)->Result<(),Error> {
+        self.x.storage_serve(ch,shared,view)
+    }
     pub fn stop(mut self,disable:impl FnOnce()) {
         self.x.opw(USBCMD,0);
         self.x.wait("native halt",||self.x.opr(USBSTS)&STS_HALTED!=0);
