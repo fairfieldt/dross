@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use dross_abi::vm;
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::{Handle, println, sys};
+mod cache;
 mod lwext4;
 mod native;
 use alloc::ffi::CString;
@@ -38,6 +39,7 @@ struct Disk {
     start: u64,
     len: u64,
     failed: bool,
+    cache: cache::Cache,
 }
 
 impl Disk {
@@ -75,6 +77,7 @@ impl Disk {
             start: 0,
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
+            cache: cache::Cache::new(),
         })
     }
 
@@ -198,7 +201,57 @@ impl Disk {
             return Err(5);
         }
         self.cached = None;
-        let mut block = lba + self.start / size;
+        let block = lba + self.start / size;
+        if !write && self.read_cached(block, buf, len).is_ok() {
+            return Ok(());
+        }
+        self.uncached(write, block, buf, len)
+    }
+    /// A read through the cache, in whole chunks. An error may be from a part nobody asked for.
+    fn read_cached(&mut self, mut block: u64, buf: *mut u8, len: usize) -> Result<(), i64> {
+        let size = self.block_size;
+        let per_chunk = cache::CHUNK / size;
+        if per_chunk == 0 {
+            return Err(22);
+        }
+        let per_window = self.window.len() as u64 / cache::CHUNK;
+        let mut at = 0;
+        while at < len {
+            let chunk = block / per_chunk;
+            let skip = (block % per_chunk * size) as usize;
+            if let Some(memory) = self.cache.get(chunk) {
+                let n = (len - at).min(cache::CHUNK as usize - skip);
+                // SAFETY: a whole chunk, and the read callback supplies an exclusive output buffer.
+                unsafe { core::ptr::copy_nonoverlapping(memory.add(skip), buf.add(at), n) };
+                at += n;
+                block += n as u64 / size;
+                continue;
+            }
+            let wanted = (len - at + skip).div_ceil(cache::CHUNK as usize) as u64;
+            let mut chunks = 1;
+            while chunks < wanted.min(per_window) && !self.cache.holds(chunk + chunks) {
+                chunks += 1;
+            }
+            let count = chunks * per_chunk;
+            if (chunk + chunks).checked_mul(per_chunk).is_none_or(|end| end > self.blocks) {
+                return Err(22);
+            }
+            self.command(1, chunk * per_chunk, count as u32)?;
+            let window = self.window.as_ptr();
+            for i in 0..chunks {
+                // SAFETY: `chunks` chunks fit in the window, which was just read into.
+                self.cache.put(chunk + i, unsafe { window.add((i * cache::CHUNK) as usize) });
+            }
+            let n = (len - at).min((chunks * cache::CHUNK) as usize - skip);
+            // SAFETY: within the window, and as above.
+            unsafe { core::ptr::copy_nonoverlapping(window.add(skip), buf.add(at), n) };
+            at += n;
+            block += n as u64 / size;
+        }
+        Ok(())
+    }
+    fn uncached(&mut self, write: bool, mut block: u64, buf: *mut u8, len: usize) -> Result<(), i64> {
+        let size = self.block_size;
         let mut at = 0;
         while at < len {
             let n = (len - at).min(self.window.len());
@@ -208,7 +261,11 @@ impl Disk {
                 // Do not create a mutable slice for write-source memory.
                 unsafe { core::ptr::copy_nonoverlapping(buf.add(at), self.window.as_mut_ptr(), n) };
             }
-            if let Err(e) = self.command(if write { 2 } else { 1 }, block, count) {
+            let result = self.command(if write { 2 } else { 1 }, block, count);
+            if write {
+                self.cache_wrote(block, n, result.is_ok());
+            }
+            if let Err(e) = result {
                 if write {
                     self.failed = true
                 }
@@ -222,6 +279,27 @@ impl Disk {
             block += count as u64;
         }
         Ok(())
+    }
+    /// The window's first `n` bytes were written at `block`, or may have been.
+    fn cache_wrote(&mut self, block: u64, n: usize, written: bool) {
+        let size = self.block_size;
+        let per_chunk = cache::CHUNK / size;
+        if per_chunk == 0 {
+            return;
+        }
+        let mut done = 0;
+        while done < n {
+            let at = block + done as u64 / size;
+            let offset = (at % per_chunk * size) as usize;
+            let part = (n - done).min(cache::CHUNK as usize - offset);
+            if written {
+                // SAFETY: `done + part` is within the window.
+                self.cache.wrote(at / per_chunk, offset, unsafe { self.window.as_ptr().add(done) }, part);
+            } else {
+                self.cache.forget(at / per_chunk);
+            }
+            done += part;
+        }
     }
 }
 #[unsafe(no_mangle)]
