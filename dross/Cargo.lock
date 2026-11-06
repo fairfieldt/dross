@@ -386,6 +386,7 @@ dependencies = [
  "dross-rt",
  "gpud-platform",
  "pcid",
+ "usbd",
 ]
 
 [[package]]

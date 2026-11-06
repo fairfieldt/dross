@@ -8,6 +8,8 @@ use gpud_platform::{atom, cedar};
 use pcid::designware::{self, Host};
 mod scanout;
 mod usb;
+mod usb_host;
+pub use usb_host::UsbHost;
 
 struct Mapping {
     memory: Handle,
@@ -506,7 +508,8 @@ impl Framebuffer {
     }
 }
 #[derive(Clone, Copy)]
-pub struct BootResources {
+pub struct BootResources<'a> {
+    pub platform: &'a Bootstrap,
     pub system: Handle,
     pub dma: Option<Handle>,
     pub resource: Handle,
@@ -542,10 +545,15 @@ fn run_inner(
     };
     if usb && framebuffer.is_some() {
         usb::test(&boot);
+        let mut input=UsbHost::start(&boot,None,1600,1200);
+        let end=sys::after_ms(2000);
+        while sys::clock()<end {input.poll();input.wait(sys::after_ms(10));}
+        input.stop();
     }
     let code = after(
         framebuffer,
         BootResources {
+            platform: &boot,
             system: handles[1],
             dma: boot.handle("resource/dma-physical"),
             resource: handles[2],

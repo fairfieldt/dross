@@ -324,6 +324,29 @@ disable, explicit buffer reclamation and successful system halt. The exact
 image and manifest are archived. See [USB.md](USB.md) for bounds and commands.
 This is controller DMA acceptance; USB device operation remains unvalidated.
 
+### PCIe MSI receiver and shared native USB engine
+
+`native-usb-msi-2.log` passed two No Op DMA completions, each with MSI receiver
+pending state, PLIC source 56 notification and ordered ACK/redelivery. It then
+halted, disabled bus mastering and reclaimed all command/event/MSI target RAM.
+The first attempts retain evidence of a test bug: discarding an initial
+notification without acknowledging the masked PLIC claim. Failed INTx trial
+code was removed; those attempts do not establish lack of INTx support.
+
+`native-usb-hid-1.log` then ran the existing usbd engine through an explicit
+FU740 host. It enumerated boot-attached ASMedia hubs, 047d:1020 mouse and
+0853:0145 keyboard, configured two HID interrupt endpoints, observed a mouse
+report, halted and reclaimed its retained DMA buffers before successful system
+halt. The input-only host identified the attached storage device but did not
+configure it. No storage or network operation is claimed.
+
+The reusable engine's x86 PCI/IOMMU/MSI path passed the SMP4 QEMU audit run,
+including emulated keyboard `a`/`b`, mouse movement/click, IOMMU tests and
+`all checks passed` (`usb-library-x86-serial.log`). All 26 USB host parser tests
+passed. Both final four-hart RV64 native smoke and headless desktop suites
+passed. The physical USB desktop reached terminal readiness in
+`native-usb-desktop-1.log`; live input acceptance is recorded separately.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB
@@ -331,7 +354,7 @@ has no persistent auto-start setting. Its old SBI firmware does not provide
 the shutdown operation used by this payload, so successful completion halts.
 JTAG warm reset is validated; remote cold power-button control is being assembled.
 
-PCIe configuration, Cedar ASIC initialization and a VRAM page readback are validated. GPU engines, USB device operation, GEM Ethernet, NVMe and DMA isolation have
+PCIe configuration, Cedar ASIC initialization and a VRAM page readback are validated. GPU engines, USB storage/network operation, GEM Ethernet, NVMe and DMA isolation have
 not been validated in Dross on this board. Firmware's ability to load from
 USB is not a Dross storage-driver result.
 

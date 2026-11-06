@@ -136,6 +136,33 @@ pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
                 1,
             )))));
         }
+        // The host's MSI receiver is one PLIC source, not an x86 MSI vector.
+        // Keep controller routing in userspace and delegate only this source.
+        let msi = || -> Option<u32> {
+            let plic = fdt.find_compatible(&["sifive,plic-1.0.0", "riscv,plic0"])?;
+            if host.property("interrupt-parent")?.as_usize()?
+                != plic.property("phandle")?.as_usize()?
+                || host
+                    .property("interrupt-names")?
+                    .value
+                    .split(|b| *b == 0)
+                    .next()?
+                    != b"msi"
+            {
+                return None;
+            }
+            let interrupts = host.property("interrupts")?.value;
+            let source = u32::from_be_bytes(interrupts.get(..4)?.try_into().ok()?);
+            (source > 0 && source < 1024).then_some(source)
+        };
+        if let Some(source) = msi() {
+            text.push_str(&format!("@resource/pcie-msi\npcie-msi {}\n", source));
+            handles.push(Entry::new(Object::Resource(Arc::new(Resource {
+                kind: Kind::Irq,
+                base: source as u64,
+                size: 1,
+            }))));
+        }
         text.push_str(&format!("windows {}\n", parsed.len()));
         Some((text, handles))
     };

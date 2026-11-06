@@ -178,13 +178,15 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
-    // The live board is driven by the granted UART until a USB seat is ready.
+    // Native USB and the granted UART both feed the existing seat channel.
     // Ctrl-D exits the supervisor; other ASCII input uses the existing seat ABI.
     if !headless {
         let mut uart = Uart::new(resources);
+        let mut usb=resources.dma.map(|_|rv_gpu::UsbHost::start(resources.platform,Some(input),display.width,display.height));
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
         loop {
-            let bits = match sys::notify_wait(uart.notify, sys::after_ms(100)) {
+            if let Some(usb)=&mut usb {usb.poll();usb.wait(sys::clock());}
+            let bits = match sys::notify_wait(uart.notify, sys::after_ms(10)) {
                 Ok(bits) => bits,
                 Err(Error::TimedOut | Error::ShouldWait) => 0,
                 Err(e) => panic!("UART wait: {e:?}"),
@@ -218,6 +220,10 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                 Ok(0) => break,
                 other => panic!("terminal exited: {other:?}"),
             }
+        }
+        if let Some(usb)=usb {
+            println!("rv-desktop: USB input observations {:?}",usb.seen());
+            usb.stop();
         }
     }
     sys::close(control).unwrap();

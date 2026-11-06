@@ -1,7 +1,7 @@
 //! Retained xHCI controller state, following the xHCI 1.1 CSS/CRS protocol
 //! used by Linux xhci_suspend/resume. Root ports enter U3 before saving.
 //! The private coordinator channel is the only way to request a transition.
-use crate::{
+use super::{
     CMD_RUN, CONFIG, CRCR, DCBAAP, Handle, PORT_CONNECTED, PORT_ENABLED, PORT_KEEP, STS_HALTED,
     STS_NOT_READY, USBCMD, USBSTS, Xhci, println, sys,
 };
@@ -146,7 +146,7 @@ impl Power {
                 let running=x.contexts[slot].as_ref().is_some_and(|c|c.read32(dci*x.ctx_size)&7==1);
                 if running {
                     let event=x.try_command([0,0,0,15<<10 |(dci as u32)<<16 |1<<23 |(slot as u32)<<24],1000).ok_or(Error::TimedOut)?;
-                    if crate::code(&event)!=1{return Err(Error::Busy);}
+                    if super::code(&event)!=1{return Err(Error::Busy);}
                 }
             }
         }
@@ -258,7 +258,7 @@ impl Power {
         }
         x.m.write32(ir, s.iman | 2);
         self.stage="command ring proof";
-        if x.try_command([0,0,0,23<<10],1000).is_none_or(|e|crate::code(&e)!=1) {return Err(Error::Busy);}
+        if x.try_command([0,0,0,23<<10],1000).is_none_or(|e|super::code(&e)!=1) {return Err(Error::Busy);}
         self.stage="hub/device resume proof";
         x.resume_hubs()?;
         x.refill_reset_hid();

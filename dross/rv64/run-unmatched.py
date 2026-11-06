@@ -90,10 +90,10 @@ def main():
                 write(text.encode("ascii") + b"\r")
                 return until(b"=> ", 30)
 
-            def jtag(script):
+            def jtag(script, timeout=120):
                 debug.write(("\nCOMMAND: " + script + "\n").encode()); debug.flush()
                 subprocess.run(["openocd", "-f", str(config), "-c", script],
-                               stdout=debug, stderr=subprocess.STDOUT, check=True, timeout=120)
+                               stdout=debug, stderr=subprocess.STDOUT, check=True, timeout=timeout)
                 debug.flush()
 
             print("Resetting through JTAG; waiting for U-Boot.", flush=True)
@@ -108,7 +108,9 @@ def main():
                       "set failed [catch {load_image " + tcl_path(snapshot) +
                       " 0x84000000 bin} message]; resume; "
                       "if {$failed} {error $message}; shutdown")
-            jtag(script)
+            # Upload evidence: results/rv64/cedar-20261105/native-usb-hid-1.openocd.log.
+            # Budget conservatively for larger embedded native modules.
+            jtag(script, 30 + len(payload) / 16384)
             write(b"\r"); until(b"=> ", 5)
             command("pci enum")
             loaded = command("fatload mmc 0:3 0x88000000 /hifive-unmatched-a00.dtb")
