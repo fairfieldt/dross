@@ -110,9 +110,14 @@ pub mod sys {
     /// (channel, mask, bits): sets `event::USER` bits on the other end, where it can see them with no message.
     /// A service publishes its state this way; PeerClosed if there's no one there.
     pub const CHANNEL_SIGNAL_PEER: u64 = 63;
+    /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
+    pub const IRQ_BIND: u64 = 64;
+    /// (interrupt with WRITE): re-enable a masked wired interrupt after servicing it.
+    pub const IRQ_ACK: u64 = 65;
+
 }
 
-/// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).
+/// Set in the syscall-number register for a native dross call from a Linux process (whose plain numbers are Linux's).
 pub const NATIVE: u64 = 0x4000_0000;
 
 /// Negative status codes.
@@ -186,7 +191,8 @@ pub mod vm {
 }
 
 /// Where user space ends (exclusive).
-pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
+pub const USER_TOP: u64 = layout::USER_TOP;
+pub mod layout;
 
 /// Channel limits.
 pub const MSG_BYTES: usize = 64 * 1024;

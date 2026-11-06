@@ -100,7 +100,7 @@ pub struct AddressSpace {
     cpus: AtomicU64,
 }
 
-const AUTO_BASE: u64 = 0x0000_1000_0000_0000;
+const AUTO_BASE: u64 = dross_abi::layout::AUTO_BASE;
 
 /// Fault injection runs before user processes exist and is absent from normal kernels.
 #[cfg(feature = "audit-test")]

@@ -1,4 +1,4 @@
-//! Monotonic, one-shot timer objects. The home CPU's APIC services deadlines;
+//! Monotonic, one-shot timer objects. The home CPU's timer backend services deadlines;
 //! registrations are weak and a closed timer cannot keep itself alive.
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -31,7 +31,7 @@ impl Timer {
         let deadline = if deadline_ns == FOREVER { FOREVER } else { time::tsc_at_ns(deadline_ns) };
         // With something to run, even a deadline already past goes through the interrupt: arming can happen inside
         // what runs, and running it from here would recurse.
-        let expired = deadline != FOREVER && deadline <= cpu::rdtsc() && self.expired.lock().is_none();
+        let expired = deadline != FOREVER && deadline <= crate::platform::ticks() && self.expired.lock().is_none();
         state.generation = generation;
         state.deadline = deadline;
         state.armed = deadline != FOREVER && !expired;

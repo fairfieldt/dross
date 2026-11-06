@@ -15,7 +15,7 @@ use crate::paging::AddressSpace;
 use crate::sched::{self, Thread, WaitCell};
 
 const STACK_SIZE: u64 = 1 << 20;
-const STACK_TOP: u64 = 0x0000_7fff_ffff_0000;
+const STACK_TOP: u64 = dross_abi::layout::STACK_TOP;
 
 pub struct Process {
     pub name: String,
@@ -33,6 +33,7 @@ pub struct Process {
     pub signals: Arc<crate::events::Signals>,
     code: Mutex<Option<i64>>,
     /// Linux programs' state (fds, signal dispositions); None for dross programs.
+    #[cfg(target_arch = "x86_64")]
     pub linux: Option<crate::linux::Linux>,
     /// The first thread's id (Linux `getpid`).
     pid: AtomicU32,
@@ -63,10 +64,12 @@ impl Process {
         Self::create(name, None, account)
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub fn new_linux(name: &str) -> Result<Arc<Process>, Error> {
         Self::new_linux_in(name, crate::account::Account::inherited()?)
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub fn new_linux_in(name: &str, account: Arc<crate::account::Account>) -> Result<Arc<Process>, Error> {
         Self::create(name, Some(crate::linux::Linux::new(name)), account)
     }
@@ -88,9 +91,10 @@ impl Process {
         self.pid.load(Ordering::Relaxed)
     }
 
-    fn create(name: &str, linux: Option<crate::linux::Linux>, account: Arc<crate::account::Account>) -> Result<Arc<Process>, Error> {
+    fn create(name: &str, _linux: Option<crate::linux::Linux>, account: Arc<crate::account::Account>) -> Result<Arc<Process>, Error> {
         Ok(Arc::new(Process {
-            linux,
+            #[cfg(target_arch = "x86_64")]
+            linux: _linux,
             pid: AtomicU32::new(0),
             name: String::from(name),
             aspace: AddressSpace::new_in(account.clone())?,
@@ -141,6 +145,7 @@ impl Process {
             let dropped = self.handles.lock().clear();
             drop(dropped);
             crate::ipc::collect_cycles();
+            #[cfg(target_arch = "x86_64")]
             if let Some(l) = &self.linux {
                 l.files.release_all();
             }
@@ -247,7 +252,7 @@ pub fn spawn(name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>) -> 
 pub fn spawn_in(name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>, account: Option<Arc<crate::account::Account>>) -> Result<Arc<Process>, Error> {
     let (p, entry, arg) = prepare(name, image, bootstrap, account)?;
     // As if called: the return address slot keeps rsp 8 mod 16 at entry.
-    sched::spawn_user(p.clone(), cpu, entry, STACK_TOP - 8, arg)?;
+    sched::spawn_user(p.clone(), cpu, entry, crate::arch::entry_stack(STACK_TOP), arg)?;
     Ok(p)
 }
 
@@ -264,7 +269,7 @@ fn prepare_step(step: isize) -> Result<(), Error> {
 fn prepare(name: &str, image: &Memory, bootstrap: Option<Entry>, account: Option<Arc<crate::account::Account>>) -> Result<(Arc<Process>, u64, u64), Error> {
     let mut hdr = [0u8; 64];
     image.read(0, &mut hdr).map_err(|_| Error::BadElf)?;
-    if &hdr[..4] != b"\x7fELF" || hdr[4] != 2 || hdr[5] != 1 || u16_at(&hdr, 16) != 2 || u16_at(&hdr, 18) != 0x3e {
+    if &hdr[..4] != b"\x7fELF" || hdr[4] != 2 || hdr[5] != 1 || u16_at(&hdr, 16) != 2 || u16_at(&hdr, 18) != crate::arch::ELF_MACHINE {
         return Err(Error::BadElf);
     }
     let entry = u64_at(&hdr, 24);
@@ -317,7 +322,7 @@ pub fn audit_prepare() {
     let mut elf = [0u8; 128];
     elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
     elf[16..18].copy_from_slice(&2u16.to_le_bytes());
-    elf[18..20].copy_from_slice(&0x3eu16.to_le_bytes());
+    elf[18..20].copy_from_slice(&crate::arch::ELF_MACHINE.to_le_bytes());
     elf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
     elf[32..40].copy_from_slice(&64u64.to_le_bytes());
     elf[54..56].copy_from_slice(&56u16.to_le_bytes());

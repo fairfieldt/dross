@@ -1,0 +1,116 @@
+# Native RV64 bring-up
+
+Build a native SBI payload and run its acceptance suite:
+
+```sh
+cd dross
+./rv64/build.sh
+python3 rv64/run.py --no-build --machine sifive_u --cpus 4
+python3 rv64/run.py --no-build --machine virt --cpus 4
+```
+
+Requires Rust's `riscv64gc-unknown-none-elf` target, Python 3, and
+`qemu-system-riscv64`. The build enables the kernel's existing `audit-test`
+feature. Boot modules are embedded in RAM; no disk or network is needed.
+Output: `target/dross-rv64.Image`, with a RISC-V boot image header, and an ELF
+with symbols at `target/riscv64gc-unknown-none-elf/release/dross`.
+
+QEMU's `sifive_u` models the FU540 **Unleashed**, not the FU740 Unmatched.
+It exercises SiFive UART/PLIC behavior and skips the monitor hart. `--cpus`
+counts application harts; the runner adds the monitor hart for `sifive_u`.
+Both runners select `sifive-u54`: RV64IMAFDC/Sv39, without vectors, Sv48,
+Sstc, AIA, an IOMMU, or other newer hardware requirements. `virt` supplies a
+16550 UART instead of the SiFive UART. These are functional emulation tests,
+not U74 performance measurements or FU740 PCIe validation.
+
+The runner sends two `Z` bytes after the UART test's prompts. A pass requires
+all test markers and successful shutdown, or the explicit successful-halt
+marker on firmware without shutdown support. A timeout, panic, missing marker,
+or failed-halt marker fails the run. Logs default to `target/rv64-qemu.log`;
+use `--log PATH` to retain each run separately.
+
+## What the suite checks
+
+- Kernel heap expansion beyond 64 MiB and physical backing reclamation.
+- Page-table allocation failures at all three preparation points, rollback,
+  retry, and return of both physical frames and account charges.
+- Existing process/thread preparation, handle-table and parking audits.
+- Native ELF loading, process creation and bootstrap capabilities.
+- Timed blocking, one-shot timer objects and event queues.
+- Threads on every application hart and cross-hart wakeups.
+- Floating-point registers, FCSR and user TP across syscalls/context switches.
+- Shared memory and transferred handles across process channels.
+- Repeated child exits with zero account charges and stable physical free bytes.
+- Rejected over-budget launches and containment/reclamation of a user page fault.
+- Userspace UART RX using a narrowly granted physical page and PLIC source:
+  authority rejection, notification, ACK, second delivery and teardown.
+
+No Linux personality is implemented for RV64. The x86 personality remains
+unchanged; its userspace-server migration is separate work.
+
+## Unmatched handoff (hardware validation pending)
+
+Keep the board's SPL/OpenSBI/U-Boot firmware. Do not flash firmware for this
+port. It requires SBI TIME, IPI, RFENCE and HSM, an S-mode entry with paging
+and interrupts off, `a0 = boot hart ID`, and `a1 = physical FDT address`.
+Use the actual FU740 board device tree with the firmware's reservations.
+The kernel discovers RAM, reserved ranges, timebase, application harts, UART
+and PLIC contexts from that tree. Hart IDs need not start at zero or be dense.
+The existing bootloader UART setup is retained.
+
+Copy `dross-rv64.Image` and the matching `hifive-unmatched-a00.dtb` to an
+existing boot filesystem. For an SD layout whose boot partition is `mmc 0:3`,
+these U-Boot commands load into RAM only:
+
+```text
+load mmc 0:3 0x80200000 dross-rv64.Image
+load mmc 0:3 ${fdt_addr_r} hifive-unmatched-a00.dtb
+booti 0x80200000 - ${fdt_addr_r}
+```
+
+Check the filesystem device/partition and that `fdt_addr_r` does not overlap
+the image before using those commands. This image is fixed at `0x80200000`;
+`bootelf`'s application entry convention is not the required SBI/Linux handoff.
+Connect the serial console before booting. Send `Z` after `UART RX ready`,
+then another `Z` after the first `UART RX received`. The suite ends with
+`rv-smoke: PASS`; firmware without shutdown support then halts.
+
+Actual FU740 boot, clocks, firmware reservations, interrupts and SMP still
+need testing on the board. QEMU cannot establish those hardware results.
+
+## Boundaries and current limits
+
+- `bootinfo::MemoryMap` is the common physical-memory handoff. The x86 UEFI
+  `BootInfo` binary layout is retained and exposes that view; RV64 builds it
+  from the FDT without fabricating x86 register/firmware fields.
+- `kernel/src/mem/physical.rs` owns the shared frame allocator and physical
+  ownership checks. Page tables, guarded stacks and mapping maintenance have
+  separate implementations under `arch/x86_64` and `arch/riscv64`.
+- `arch/*/context.rs` owns register layout, initial stack alignment, context
+  switching, extended state, interrupt masking and address-space installation.
+- `platform/mod.rs` supplies counter ticks, timer programming and rescheduling
+  to the shared scheduler. Existing APIC/HPET/ACPI support is under
+  `platform/x86`; SBI, FDT, PLIC and UART support is under `platform/rv64`.
+- `dross-abi::layout` defines architecture-dependent placement. RV64 currently
+  uses a 2 GiB native user range, a supervisor-only identity image above it,
+  a high Sv39 physical alias and shared guarded kernel mappings. Kernel text
+  is RX, rodata is R and writable mappings are NX; direct aliases are NX.
+  Expanding the native user range requires relocating the kernel image.
+- Up to four application harts and RAM below 128 GiB are supported by the
+  bootstrap layout. The monitor hart is excluded from scheduling.
+- RV64 uses eager native mappings. Partial unmaps and the Unix VM operations
+  are not implemented. Empty user page tables are reclaimed synchronously
+  after local and SBI remote translation invalidation. Executable mappings
+  also synchronize instruction caches on all application harts.
+- Device memory is restricted to the discovered UART's PMA-defined MMIO page.
+  Drivers must use device fences; volatile accesses alone do not order MMIO.
+- IRQ_BIND (64) binds a granted wired source to a notification; IRQ_ACK (65)
+  re-enables it after the driver drains the device. The kernel masks a source
+  before notifying and completes the PLIC claim. Closing the last interrupt
+  handle disables and releases the binding. Existing x86 IRQ_MSI is unchanged.
+- There is **no identity-DMA fallback**. RV64 DMA-domain creation returns
+  NotFound; the x86 Intel/AMD IOMMU backends retain their existing behavior.
+  FU740 DMA authority/coherency, PCIe, NVMe, GEM Ethernet and other drivers are
+  subsequent work. No virtio drivers were added.
+
+See `VALIDATION.md` for commands and recorded results.

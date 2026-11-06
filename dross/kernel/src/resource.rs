@@ -9,7 +9,7 @@ pub enum Kind {
     Physical,
     /// I/O ports: `IOPORT_ENABLE`.
     IoPort,
-    /// Interrupt vectors: `IRQ_MSI`.
+    /// Platform interrupt sources (wired), or MSI allocation authority on x86.
     Irq,
     /// The IOMMU: attaching devices to DMA domains.
     Iommu,

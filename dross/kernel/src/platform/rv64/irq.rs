@@ -1,0 +1,147 @@
+//! PLIC capabilities: mask before notification, re-enable only on owner ACK.
+use crate::ipc::Notification;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
+use dross_abi::Error;
+use spin::Mutex;
+static BASE: AtomicU64 = AtomicU64::new(0);
+static CONTEXTS: Mutex<[(u32, u32); 64]> = Mutex::new([(u32::MAX, u32::MAX); 64]);
+struct Binding {
+    cpu: u32,
+    notification: Arc<Notification>,
+    bits: u64,
+}
+static SOURCES: Mutex<[Option<Binding>; 1024]> = Mutex::new([const { None }; 1024]);
+fn read(off: u64) -> u32 {
+    unsafe { ((BASE.load(Ordering::Relaxed) + off) as *const u32).read_volatile() }
+}
+fn write(off: u64, v: u32) {
+    unsafe {
+        ((BASE.load(Ordering::Relaxed) + off) as *mut u32).write_volatile(v);
+    }
+}
+fn context(cpu: u32) -> u32 {
+    let hart = crate::cpu::get(cpu as usize).unwrap().apic_id;
+    CONTEXTS
+        .lock()
+        .iter()
+        .find(|&&(h, _)| h == hart)
+        .expect("PLIC S-mode context")
+        .1
+}
+fn enable(source: u32, cpu: u32, on: bool) {
+    let off = 0x2000 + context(cpu) as u64 * 0x80 + (source / 32) as u64 * 4;
+    let bit = 1 << (source % 32);
+    let old = read(off);
+    write(off, if on { old | bit } else { old & !bit });
+    unsafe {
+        core::arch::asm!("fence iorw, iorw");
+    }
+}
+pub fn init(fdt: &fdt::Fdt<'_>) {
+    let plic = fdt
+        .find_compatible(&["sifive,plic-1.0.0", "riscv,plic0"])
+        .expect("PLIC");
+    BASE.store(
+        crate::mem::virt(plic.reg().unwrap().next().unwrap().starting_address as u64),
+        Ordering::Relaxed,
+    );
+    let entries = plic.property("interrupts-extended").unwrap().value;
+    let mut contexts = CONTEXTS.lock();
+    let mut used = 0;
+    for (index, pair) in entries.chunks_exact(8).enumerate() {
+        let phandle = u32::from_be_bytes(pair[..4].try_into().unwrap());
+        let irq = u32::from_be_bytes(pair[4..].try_into().unwrap());
+        if irq != 9 {
+            continue;
+        }
+        for cpu in fdt.find_node("/cpus").unwrap().children() {
+            if cpu
+                .children()
+                .any(|c| c.property("phandle").and_then(|p| p.as_usize()) == Some(phandle as usize))
+            {
+                let hart = cpu.property("reg").unwrap().as_usize().unwrap() as u32;
+                assert!(used < contexts.len());
+                contexts[used] = (hart, index as u32);
+                used += 1;
+                write(0x20_0000 + index as u64 * 0x1000, 0);
+                // Do not inherit bootloader enables for an unowned source.
+                for word in 0..32 {
+                    write(0x2000 + index as u64 * 0x80 + word * 4, 0);
+                }
+            }
+        }
+    }
+}
+pub struct Interrupt {
+    pub msi_address: u64,
+    pub msi_data: u32,
+    source: u32,
+    cpu: u32,
+}
+impl Interrupt {
+    pub fn msi(_: u32, _: Arc<Notification>, _: u64) -> Result<Self, Error> {
+        Err(Error::NotFound)
+    }
+    pub fn bind(
+        source: u32,
+        cpu: u32,
+        notification: Arc<Notification>,
+        bits: u64,
+    ) -> Result<Self, Error> {
+        if source == 0 || source >= 1024 || bits == 0 || crate::cpu::get(cpu as usize).is_none() {
+            return Err(Error::InvalidArgs);
+        }
+        let mut sources = SOURCES.lock();
+        if sources[source as usize].is_some() {
+            return Err(Error::Busy);
+        }
+        sources[source as usize] = Some(Binding {
+            cpu,
+            notification,
+            bits,
+        });
+        write(source as u64 * 4, 1);
+        enable(source, cpu, true);
+        Ok(Self {
+            msi_address: 0,
+            msi_data: 0,
+            source,
+            cpu,
+        })
+    }
+    pub fn ack(&self) {
+        let _sources = SOURCES.lock();
+        enable(self.source, self.cpu, true);
+    }
+}
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        let mut sources = SOURCES.lock();
+        enable(self.source, self.cpu, false);
+        sources[self.source as usize] = None;
+    }
+}
+pub fn dispatch() {
+    let cpu = crate::cpu::index();
+    let claim = 0x20_0004 + context(cpu) as u64 * 0x1000;
+    for _ in 0..32 {
+        let source = read(claim);
+        if source == 0 {
+            break;
+        }
+        let mut delivery = None;
+        {
+            let sources = SOURCES.lock();
+            if let Some(Some(b)) = sources.get(source as usize) {
+                assert_eq!(cpu, b.cpu);
+                enable(source, cpu, false);
+                delivery = Some((b.notification.clone(), b.bits));
+            }
+        }
+        write(claim, source);
+        if let Some((n, bits)) = delivery {
+            n.signal(bits);
+        }
+    }
+}

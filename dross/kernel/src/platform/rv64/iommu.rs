@@ -1,0 +1,22 @@
+//! No DMA-remapping backend on FU740. Never turn a domain into identity DMA.
+use crate::memory::Memory;
+use alloc::sync::Arc;
+use dross_abi::Error;
+pub fn present() -> bool {
+    false
+}
+pub enum Domain {}
+impl Domain {
+    pub fn new() -> Result<Self, Error> {
+        Err(Error::NotFound)
+    }
+    pub fn attach(&self, _: u16) -> Result<(), Error> {
+        match *self {}
+    }
+    pub fn map(&self, _: Arc<Memory>, _: u64, _: u64, _: u64, _: u64) -> Result<(), Error> {
+        match *self {}
+    }
+    pub fn unmap(&self, _: u64, _: u64) -> Result<(), Error> {
+        match *self {}
+    }
+}

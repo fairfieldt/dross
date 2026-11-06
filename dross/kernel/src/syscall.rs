@@ -2,9 +2,11 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(target_arch="x86_64")]
 use core::arch::global_asm;
 use dross_abi::{dma, rights, sys, vm, Error, MSG_BYTES, MSG_HANDLES};
 
+#[cfg(target_arch="x86_64")]
 use crate::interrupts::Frame;
 use crate::iommu::Domain;
 use crate::ipc::{ChannelEnd, Message, Notification, ReadError};
@@ -15,8 +17,11 @@ use crate::park::ParkError;
 use crate::process::{self, Process};
 use crate::resource::Kind;
 use crate::sched::{self, WaitError};
-use crate::{cpu, mem, println, time};
+use crate::{mem, println, time};
+#[cfg(target_arch="x86_64")]
+use crate::cpu;
 
+#[cfg(target_arch = "x86_64")]
 global_asm!(
     r#"
 .global syscall_entry
@@ -117,6 +122,7 @@ impl Drop for IncomingHandles {
 fn insert(incoming: &mut IncomingHandles, object: Object) -> R { incoming.one(Entry::new(object)) }
 
 #[unsafe(no_mangle)]
+#[cfg(target_arch = "x86_64")]
 extern "C" fn syscall_dispatch(f: &mut Frame) {
     let is_linux = sched::current_process().linux.is_some();
     crate::cpu::this().sched.last_syscall.store(f.rax, core::sync::atomic::Ordering::Relaxed);
@@ -132,6 +138,11 @@ extern "C" fn syscall_dispatch(f: &mut Frame) {
     }
     #[cfg(feature = "unix")]
     crate::linux::unix::user_return(f);
+    complete();
+}
+
+/// Lock-free trap-return work shared by native architecture entry points.
+pub(crate) fn complete() {
     crate::ipc::reap_deferred();
     crate::linux::reap_socket_cycles();
     crate::mem::reap_stack_tables();
@@ -145,7 +156,7 @@ extern "C" fn syscall_dispatch(f: &mut Frame) {
     sched::preempt_point();
 }
 
-fn dispatch(n: u64, a: [u64; 6]) -> R {
+pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
     let p = sched::current_process();
     let outputs = match n {
         sys::CHANNEL_CREATE => 2,
@@ -153,11 +164,26 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
         sys::UNIX_IMAGE | sys::MEM_CREATE_PAGED | sys::THREAD_START | sys::THREAD_CREATE | sys::TIMER_CREATE | sys::EVENT_QUEUE_CREATE
         | sys::ACCOUNT_CREATE | sys::ACCOUNT_CHILD | sys::MEM_CREATE | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL | sys::VM_MEMORY | sys::SPAWN | sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN
-        | sys::HANDLE_DUP | sys::NOTIFY_CREATE | sys::RESOURCE_SUB | sys::IRQ_MSI | sys::DMA_DOMAIN_CREATE => 1,
+        | sys::IRQ_BIND | sys::HANDLE_DUP | sys::NOTIFY_CREATE | sys::RESOURCE_SUB | sys::IRQ_MSI | sys::DMA_DOMAIN_CREATE => 1,
         _ => 0,
     };
     let mut incoming = IncomingHandles::new(p.clone(), outputs)?;
     match n {
+        #[cfg(target_arch = "riscv64")]
+        sys::IRQ_BIND => {
+            let t=p.handles.lock();
+            let resource=get_obj!(t,a[0] as u32,Resource,rights::WRITE)?;
+            resource.check(Kind::Irq,a[1],1)?;
+            let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
+            drop(t);
+            let irq=Interrupt::bind(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?,notification,a[3])?;
+            insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
+        }
+        #[cfg(target_arch = "riscv64")]
+        sys::IRQ_ACK => {
+            let irq=get_obj!(p.handles.lock(),a[0] as u32,Interrupt,rights::WRITE)?;
+            irq.ack();Ok(0)
+        }
         #[cfg(feature = "unix")]
         sys::UNIX_NET_REGISTER => {
             let t = p.handles.lock();
@@ -572,6 +598,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let s = r.sub(a[1], a[2])?;
             insert(&mut incoming, Object::Resource(Arc::new(s)))
         }
+        #[cfg(target_arch = "x86_64")]
         sys::IOPORT_ENABLE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
             r.check(Kind::IoPort, a[1], a[2])?;
@@ -641,6 +668,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let d = get_obj!(p.handles.lock(), a[0] as u32, Domain, rights::MAP)?;
             d.unmap(a[1], a[2]).map(|_| 0)
         }
+        #[cfg(target_arch = "x86_64")]
         sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN => {
             let (a, selected) = if n == sys::SPAWN_LINUX_IN {
                 let account = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Account, rights::WRITE)?;
@@ -673,6 +701,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             let child = child?;
             insert(&mut incoming, Object::Process(child))
         }
+        #[cfg(target_arch = "x86_64")]
         sys::HANDLE_FD => {
             if p.linux.is_none() {
                 return Err(Error::WrongType);

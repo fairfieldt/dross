@@ -9,7 +9,7 @@ pub struct Handle(pub u32);
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
 fn syscall(_: u64, _: [u64; 6]) -> Result<u64> {
     // Host builds of crates that use this (gpud-platform's dross backend) never run on dross.
     Err(Error::BadSyscall)
@@ -357,3 +357,19 @@ pub fn mem_supply_failed(memory: Handle, offset: u64) -> Result<()> {
 pub fn unix_net_register(system: Handle, service: Handle) -> Result<()> {
     syscall(n::UNIX_NET_REGISTER, [system.0 as u64, service.0 as u64, 0, 0, 0, 0]).map(|_| ())
 }
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
+    let status: i64; let value: u64;
+    unsafe { core::arch::asm!("ecall", in("a7") nr | dross_abi::NATIVE,
+        inlateout("a0") a[0] => status, inlateout("a1") a[1] => value,
+        in("a2") a[2], in("a3") a[3], in("a4") a[4], in("a5") a[5], options(nostack)); }
+    if status == 0 { Ok(value) } else { Err(Error::from_status(status).unwrap_or(Error::BadSyscall)) }
+}
+
+/// Bind a device's wired interrupt capability to a notification.
+pub fn irq_bind(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)->Result<Handle> {
+    syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,0]).map(|h|Handle(h as u32))
+}
+pub fn irq_ack(irq:Handle)->Result<()> {syscall(n::IRQ_ACK,[irq.0 as u64,0,0,0,0,0]).map(|_|())}
