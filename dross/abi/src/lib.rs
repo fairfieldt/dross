@@ -112,9 +112,9 @@ pub mod sys {
     /// A service publishes its state this way; PeerClosed if there's no one there.
     pub const CHANNEL_SIGNAL_PEER: u64 = 63;
     /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
-    pub const IRQ_BIND: u64 = 64;
+    pub const IRQ_BIND: u64 = 102;
     /// (interrupt with WRITE): re-enable a masked wired interrupt after servicing it.
-    pub const IRQ_ACK: u64 = 65;
+    pub const IRQ_ACK: u64 = 103;
 
 }
 

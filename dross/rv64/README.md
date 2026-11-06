@@ -124,7 +124,7 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   must use device fences; volatile accesses alone do not order MMIO. Device
   mappings cannot be executable. `dross-rt::io` supplies MMIO and coherent DMA
   ownership fences for RISC-V; this does not add DMA-domain support.
-- IRQ_BIND (64) binds a granted wired source to a notification; IRQ_ACK (65)
+- IRQ_BIND (102) binds a granted wired source to a notification; IRQ_ACK (103)
   re-enables it after the driver drains the device. The kernel masks a source
   before notifying. ACK re-enables it before completing the PLIC claim, as
   hardware ignores completion of a disabled source
