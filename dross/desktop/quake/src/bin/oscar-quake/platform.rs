@@ -2,7 +2,7 @@
 use dross_rt::Error;
 use oscar_desktop::{
     canvas::{Canvas, Rect, char_w},
-    protocol::{Input, Key},
+    protocol::Input,
 };
 use oscar_desktop_native::window::{Event as WindowEvent, Window};
 use oscar_quake::{
