@@ -119,6 +119,20 @@ impl Scroll {
             }
         }
     }
+    /// Moves the view to show this much of the child, `y` being from the top of the view, and says how far that moved it
+    /// down the view. What's taller than the view is left as it is, as it knows what of itself matters.
+    pub(crate) fn reveal(&mut self, cx: &mut Cx, y: i32, height: u32) -> i32 {
+        if height >= self.view {
+            return 0;
+        }
+        let was = self.offset;
+        if y < 0 {
+            self.scroll_to(cx, was.saturating_sub(y.unsigned_abs()));
+        } else if y as u32 + height > self.view {
+            self.scroll_to(cx, was + (y as u32 + height - self.view));
+        }
+        was as i32 - self.offset as i32
+    }
     fn thumb(&self) -> (i32, u32) {
         if self.content <= self.view || self.view == 0 {
             return (0, self.view);

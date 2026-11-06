@@ -165,3 +165,36 @@ fn a_link_is_smaller_than_a_button_with_the_same_words() {
     let button = rect_of(&mut ui, plain);
     assert!(rect.w < button.w && rect.h < button.h);
 }
+
+#[test]
+fn a_link_with_too_little_room_says_what_fits_and_the_rest_in_a_tooltip() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, Row::new());
+    let words = "A link with more words than its room can hold. ".repeat(4);
+    let button = ui.add(row, Button::plain(words.clone()).link());
+    ui.set_flex(button, 1);
+    ui.frame().unwrap();
+    let rect = rect_of(&mut ui, button);
+    assert!(rect.w <= oscar_ui_gallery::WIDTH, "{rect:?}");
+    rest_on(&mut ui, rect);
+    assert_eq!(ui.tooltip(), Some(words.as_str()), "cut short, so it says the rest");
+}
+
+#[test]
+fn a_link_that_fits_has_no_tooltip() {
+    let mut ui = open("en");
+    let (_, rect) = link(&mut ui);
+    rest_on(&mut ui, rect);
+    assert_eq!(ui.tooltip(), None);
+}
+
+#[test]
+fn a_buttons_label_can_become_someone_elses_words() {
+    let mut ui = open("en");
+    let (button, _) = link(&mut ui);
+    ui.update(button, |button, _| button.set_plain("Elsewhere"));
+    ui.frame().unwrap();
+    assert!(ui.find(oscar_ui::Role::Button, "Elsewhere").is_some());
+    assert!(ui.find(oscar_ui::Role::Button, "Open it").is_none());
+}

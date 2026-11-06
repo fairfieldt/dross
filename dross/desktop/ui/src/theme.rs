@@ -8,6 +8,8 @@ pub struct Theme {
     pub shadow: u32,
     pub ink: u32,
     pub disabled_ink: u32,
+    /// Words that say more about a control that can be used: quieter than `ink`, and not to be taken for disabled.
+    pub detail_ink: u32,
     pub paper: u32,
     pub panel: u32,
     pub selection: u32,
@@ -34,6 +36,7 @@ impl Default for Theme {
             shadow: Desktop::SHADOW,
             ink: Desktop::INK,
             disabled_ink: 0x6e6e6e,
+            detail_ink: 0x383838,
             paper: Desktop::PAPER,
             panel: Desktop::PANEL,
             selection: 0x2b3a55,

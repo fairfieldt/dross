@@ -120,6 +120,58 @@ fn tab_visits_controls_in_order_and_wraps() {
 }
 
 #[test]
+fn tab_brings_what_it_lands_on_into_view() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new());
+    ui.set_flex(scroll, 1);
+    let column = ui.add(scroll, Column::new());
+    let buttons: Vec<_> = (0..40).map(|_| ui.add(column, Button::new(m::save()))).collect();
+    ui.frame().unwrap();
+    let view = ui.describe().into_iter().find(|info| info.id == scroll).unwrap().rect;
+    let in_view = |ui: &mut Ui<Headless>, at: usize| {
+        let rect = ui.describe().into_iter().find(|info| info.id == buttons[at]).unwrap().rect;
+        assert!(rect.y >= view.y && rect.y + rect.h as i32 <= view.y + view.h as i32, "{at}: {rect:?} in {view:?}");
+    };
+    assert_eq!(ui.get(scroll).unwrap().offset(), 0);
+    // The scroll area's own bar is first.
+    key(&mut ui, Key::Tab);
+    for at in 0..40 {
+        key(&mut ui, Key::Tab);
+        ui.frame().unwrap();
+        in_view(&mut ui, at);
+    }
+    assert!(ui.get(scroll).unwrap().offset() > 0);
+    ui.input(Input::press(Key::Tab, Mods(Mods::SHIFT)));
+    ui.frame().unwrap();
+    in_view(&mut ui, 38);
+    // Around to the start.
+    for _ in 0..3 {
+        key(&mut ui, Key::Tab);
+    }
+    ui.frame().unwrap();
+    in_view(&mut ui, 0);
+    assert_eq!(ui.get(scroll).unwrap().offset(), 0);
+}
+
+#[test]
+fn tab_leaves_alone_what_is_taller_than_the_view() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new());
+    ui.set_flex(scroll, 1);
+    let list = ui.add(scroll, List::new());
+    let rows: Vec<ListRow> = (0..200).map(|at| ListRow::item(format!("{at}"), "A row".to_string())).collect();
+    ui.update(list, |list, cx| list.set_rows(cx, rows));
+    ui.frame().unwrap();
+    ui.update(scroll, |scroll, cx| scroll.scroll_to(cx, 300));
+    ui.frame().unwrap();
+    key(&mut ui, Key::Tab);
+    ui.frame().unwrap();
+    assert_eq!(ui.get(scroll).unwrap().offset(), 300);
+}
+
+#[test]
 fn enter_and_escape_reach_default_and_cancel_when_nothing_takes_them() {
     let (mut ui, form) = opened("en");
     key(&mut ui, Key::Enter);

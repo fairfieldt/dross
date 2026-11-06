@@ -18,6 +18,7 @@ pub mod pending;
 mod platform;
 pub mod route;
 pub mod rules;
+pub mod servers;
 pub mod start;
 pub mod store;
 pub mod streams;
@@ -31,5 +32,6 @@ pub mod words;
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
 pub use net::{Attached, FileProblem, Files, Net, News, Request};
+pub use servers::ServerList;
 pub use store::{Disk, Store};
 pub use window::{App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, WIDTH};

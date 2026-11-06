@@ -112,8 +112,8 @@ native oscar-launcher ... @services=services
 A view reaches only the names in its rules. netd registers `net/connect`, `net/listen`, `net/network` and `net/datagram`;
 fsd registers `files` and `files-read`, reaching `files-root`, and with `%programs-root`, `programs`, read-only, reaching that.
 
-webb3 takes `network` and `resolver` from netd, `files` (where it keeps drafts and preferences, under `.webb3/SERVER`; without it
-they last as long as the program), `key` (a memory object holding its device key), and a `webb3` value
+webb3 takes `network` and `resolver` from netd, `files` (where it keeps drafts and preferences, under `.webb3/SERVER`, and keys pasted
+into Settings, as plain text in `.webb3/servers.json`; without it they last as long as the program), `key` (a memory object holding its device key), and a `webb3` value
 (HOST:PORT):
 
 ```
