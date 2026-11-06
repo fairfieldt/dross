@@ -5,45 +5,55 @@ use oscar_ui::{Backend, Id, Ui, widgets::{List, ListRow}};
 
 /// One row of the list beside a section's page.
 pub(super) struct Row {
-    pub(super) title: String,
-    pub(super) detail: String,
+    /// What shows, which has its key.
+    pub(super) shown: ListRow,
     /// What it opens. A heading opens nothing.
     pub(super) route: Option<Route>,
-    /// How many levels it's under another row.
-    pub(super) depth: usize,
 }
 impl Row {
     pub(super) fn heading(title: String) -> Self {
-        Self { title, detail: String::new(), route: None, depth: 0 }
+        Self { shown: ListRow::heading(format!("heading {title}"), title), route: None }
     }
     pub(super) fn item(title: String, detail: String, route: Route) -> Self {
-        Self { title, detail, route: Some(route), depth: 0 }
+        // A row is known by what it opens. A permission has no link of its own.
+        let key = match &route {
+            Route::Permission(id) => format!("permission {id}"),
+            route => route.to_hash(),
+        };
+        let shown = ListRow::item(key, title);
+        let shown = if detail.is_empty() { shown } else { shown.detail(detail) };
+        Self { shown, route: Some(route) }
+    }
+    /// A row with more to it than those, which says what it's known by.
+    pub(super) fn of(shown: ListRow, route: Option<Route>) -> Self {
+        Self { shown, route }
     }
     pub(super) fn at_depth(mut self, depth: usize) -> Self {
-        self.depth = depth;
+        self.shown.depth = depth.min(u8::MAX as usize) as u8;
         self
     }
 }
 
-/// Shows a section's rows. The row of the place that's open is the selected one.
-pub(super) fn show_rows<B: Backend>(ui: &mut Ui<B>, list: Id<List>, rows: &[Row], open: &Route) {
-    // A row is known by what it opens, and a heading by what it says.
-    let key = |row: &Row| match &row.route {
-        Some(route) => route.to_hash(),
-        None => format!("heading {}", row.title),
-    };
-    let selected = rows.iter().find(|row| row.route.as_ref() == Some(open)).map(key);
-    let shown = rows
-        .iter()
-        .map(|row| match &row.route {
-            Some(_) if row.detail.is_empty() => ListRow::item(key(row), row.title.clone()).depth(row.depth as u8),
-            Some(_) => ListRow::item(key(row), row.title.clone()).depth(row.depth as u8).detail(row.detail.clone()),
-            None => ListRow::heading(key(row), row.title.clone()),
-        })
-        .collect();
+/// Shows a section's rows. The row of the place that's open is the selected one. Says what each row opens.
+pub(super) fn show_rows<B: Backend>(ui: &mut Ui<B>, list: Id<List>, rows: Vec<Row>, open: &Route) -> Vec<Option<Route>> {
+    let selected = rows.iter().find(|row| row.route.as_ref() == Some(open)).map(|row| row.shown.key.clone());
+    let (shown, routes) = rows.into_iter().map(|row| (row.shown, row.route)).unzip();
+    replace(ui, list, shown, selected.as_deref());
+    routes
+}
+
+/// Gives a list these rows. If it would look just as it does it's left alone, since changing a control redraws it, and
+/// most of what the server says of tasks doesn't change what a list shows.
+pub(super) fn replace<B: Backend>(ui: &mut Ui<B>, list: Id<List>, rows: Vec<ListRow>, selected: Option<&str>) {
+    let same = ui.get(list).is_some_and(|now| {
+        now.len() == rows.len() && now.selected_key() == selected && rows.iter().enumerate().all(|(at, row)| now.row(at) == Some(row))
+    });
+    if same {
+        return;
+    }
     ui.update(list, |list, cx| {
-        list.set_rows(cx, shown);
-        match &selected {
+        list.set_rows(cx, rows);
+        match selected {
             Some(key) => list.select_key(key),
             None => list.clear_selection(),
         }

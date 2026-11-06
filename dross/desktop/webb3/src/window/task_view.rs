@@ -436,6 +436,11 @@ impl TaskPage {
         ui.focus(self.input);
     }
 
+    /// Gives the keyboard to the message box.
+    pub(super) fn take_keyboard<B: Backend>(&self, ui: &mut Ui<B>) {
+        ui.focus(self.input);
+    }
+
     /// The open task's heading and what can be done to it.
     fn update_open_task<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         let Some(open) = &mut self.open else { return };

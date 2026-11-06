@@ -239,6 +239,8 @@ fn main(bootstrap: Handle) -> i32 {
         println!("webb3: {why}");
         app.say(&mut ui, m::no_certificates());
     } else if let Ok(connector) = connector {
+        let scheme = if b.handle("ca").is_some() { "https" } else { "http" };
+        app.set_origin(format!("{scheme}://{address}"));
         let (news, arrivals) = channel();
         net = Some((
             Net::start(Client { connector, address, key }, move |item| {
@@ -287,12 +289,13 @@ fn main(bootstrap: Handle) -> i32 {
                             }
                             _ => None,
                         };
-                        app.news(&mut ui, item);
+                        app.hear(&mut ui, item);
                         if let Some(task) = task {
                             open = None;
                             app.open_task(&mut ui, &task);
                         }
                     }
+                    app.heard(&mut ui);
                 }
             }
             event => app.handle(&mut ui, event),
