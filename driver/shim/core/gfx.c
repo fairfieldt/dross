@@ -612,6 +612,28 @@ void amdgpu_gfx_mqd_sw_fini(struct amdgpu_device *adev, int xcc_id)
 			      &ring->mqd_ptr);
 }
 
+/*
+ * gpud: let the CP finish before gfx_v10_0_hw_fini halts the MEC. The KIQ ring test reports that the unmaps were processed
+ * while GRBM_STATUS still says busy. Halting then left GUI_ACTIVE set: block_idle saw 0xa0003028 on every read for its whole
+ * 100 ms (results/deck-20261105-power/dc-j-a2, dc-j-a3). With the MEC left running, the same 0xa0003028 was gone by the next
+ * look, under 200 us later, and the rest of the stop and a real S3 passed (dc-k, dc-l). dc-k spent that time logging a dump,
+ * so it bounds the time needed and does not measure it; the log line here does. Why the MEC holds it there is not known.
+ * Linux has neither this wait nor an idle check after the halt. A timeout goes on to block_idle, which refuses.
+ */
+#define CP_SETTLE_NS (50 * NSEC_PER_MSEC)
+
+static void wait_for_cp_after_unmap(struct amdgpu_device *adev)
+{
+	u64 start = lkpi_ktime_ns();
+	u32 first = RREG32_SOC15(GC, 0, mmGRBM_STATUS), status = first;
+	while (REG_GET_FIELD(status, GRBM_STATUS, GUI_ACTIVE) && lkpi_ktime_ns() - start < CP_SETTLE_NS) {
+		udelay(10);
+		status = RREG32_SOC15(GC, 0, mmGRBM_STATUS);
+	}
+	dev_info(adev->dev, "GFX: GRBM_STATUS %#x after the unmaps, %#x after %llu us\n", first, status,
+		(unsigned long long)((lkpi_ktime_ns() - start) / 1000));
+}
+
 int amdgpu_gfx_disable_kcq(struct amdgpu_device *adev, int xcc_id)
 {
 	struct amdgpu_kiq *kiq = &adev->gfx.kiq[xcc_id];
@@ -658,6 +680,7 @@ int amdgpu_gfx_disable_kcq(struct amdgpu_device *adev, int xcc_id)
 	r = amdgpu_ring_test_helper(kiq_ring);
 
 	spin_unlock(&kiq->ring_lock);
+	wait_for_cp_after_unmap(adev);
 
 	return r;
 }
