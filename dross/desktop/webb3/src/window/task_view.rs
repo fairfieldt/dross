@@ -194,10 +194,9 @@ impl TaskPage {
         keys
     }
 
-    /// Where F6 stops in it, in order, each with what the keyboard is in when it's there: what's left of the page goes with
-    /// the conversation.
-    pub(super) fn panes(&self) -> [(AnyId, AnyId); 2] {
-        [(self.page.into(), self.view.document.into()), (self.composer.input().into(), self.composer.input().into())]
+    /// Where F6 stops in it: the conversation and the message box.
+    pub(super) fn panes(&self) -> [AnyId; 2] {
+        [self.view.document.into(), self.composer.input().into()]
     }
 
     /// The task open here, once what it has said has come.

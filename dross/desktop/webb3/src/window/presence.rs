@@ -12,6 +12,9 @@
 //!   whole computer, so input elsewhere doesn't count, and while another window has the focus this means little.
 //! - **`locked`**: never said, as it isn't known.
 //! - `deviceId` is left out, as a browser tab leaves it, as there's no device registration here.
+//!
+//! Choosing another server closes every connection at once, so the last one's report runs out by itself, as the server has
+//! it do for a window that's gone.
 use alloc::{string::String, vec::Vec};
 use super::Shared;
 use crate::{

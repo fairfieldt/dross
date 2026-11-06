@@ -18,7 +18,7 @@ impl App {
         let command = mods.shortcut() && !shift && !alt;
         let bare = !mods.shortcut() && !alt;
         match key {
-            Key::Escape => return self.escape(ui, key, mods),
+            Key::Escape => self.escape(ui, key, mods),
             Key::Left if alt => self.back(ui),
             Key::Right if alt => self.forward(ui),
             Key::Back => self.back(ui),
@@ -70,19 +70,15 @@ impl App {
 
     /// In order: what's asked for in a field or Find, Settings' own way back, and back to the list in a window that has room
     /// for one or the other.
-    fn escape<B: Backend>(&mut self, ui: &mut Ui<B>, key: Key, mods: Mods) -> bool {
+    fn escape<B: Backend>(&mut self, ui: &mut Ui<B>, key: Key, mods: Mods) {
         if self.route_event(ui, oscar_ui::Event::UnhandledKey { key, mods }) {
-            return true;
+            return;
         }
         if self.route.section() == Section::Settings && self.history.previous().is_some_and(|place| place.section() == Section::Settings) {
             self.back(ui);
-            return true;
-        }
-        if self.back_showing {
+        } else if self.back_showing {
             self.back_to_list(ui);
-            return true;
         }
-        false
     }
 
     /// F5, and what the error strip's Retry does: everything is asked for again, as when the stream connects, and the
@@ -111,7 +107,10 @@ impl App {
         }
         if self.detail_showing {
             if self.page_of(&self.route) == PAGE_TASK {
-                panes.extend(self.task.panes());
+                // What's left of what's open goes with the conversation.
+                let [conversation, message_box] = self.task.panes();
+                panes.push((self.detail_pane.into(), conversation));
+                panes.push((message_box, message_box));
             } else {
                 panes.push((self.detail_pane.into(), self.detail_pane.into()));
             }

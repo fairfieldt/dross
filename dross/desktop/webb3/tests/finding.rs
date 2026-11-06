@@ -693,6 +693,15 @@ fn f6_goes_through_the_panes_and_shift_f6_comes_back() {
 }
 
 #[test]
+fn f6_from_a_button_above_a_conversation_goes_on_to_the_message_box() {
+    let (mut ui, mut app) = in_a_message_box();
+    let previous = button_named(&mut ui, "Previous item").unwrap().id;
+    ui.focus(previous);
+    press_key(&mut ui, &mut app, Key::Function(6), 0);
+    assert_eq!(focused_name(&mut ui), "Message");
+}
+
+#[test]
 fn f6_skips_what_has_no_room() {
     let (mut ui, mut app) = opened_in("en", 600, HEIGHT);
     app.news(&mut ui, lists(vec![session("a", 1, "First", "idle", json!({}))], vec![], vec![], vec![]));
@@ -1307,6 +1316,34 @@ fn webbs_badge_is_asked_for_at_the_start_and_shows_from_anywhere() {
     let sidebar = ui.get(app.sidebar()).unwrap();
     let webb = (0..sidebar.len()).filter_map(|at| sidebar.row(at)).find(|row| row.key == "webb").unwrap();
     assert_eq!(webb.badge, Some(3));
+}
+
+// Where a section was left.
+
+#[test]
+fn what_is_open_in_a_section_comes_back_scrolled_as_it_was() {
+    let (mut ui, mut app) = clocked();
+    let long = (0..80).map(|n| format!("Line {n} of a long note.\n\n")).collect::<String>();
+    let item = json!({"id": "m1", "kind": "message", "state": "open", "text": long, "createdAt": CLOCK_NOW - 60_000, "seenAt": 1});
+    app.news(&mut ui, lists(vec![], vec![item], vec![], vec![]));
+    app.open_inbox_item(&mut ui, "m1");
+    pump(&mut ui, &mut app);
+    let scroll = |ui: &mut Ui<Headless>| {
+        ui.frame().unwrap();
+        ui.describe().into_iter().find(|info| info.role == Role::ScrollArea && info.shown && info.rect.x > 500).expect("the page's view")
+    };
+    let view = scroll(&mut ui);
+    let place = (view.rect.x + 20, view.rect.y + 20);
+    for _ in 0..8 {
+        ui.input(Input::Wheel { x: place.0, y: place.1, delta: -120 });
+    }
+    pump(&mut ui, &mut app);
+    let scrolled = scroll(&mut ui).value;
+    assert_ne!(scrolled, view.value, "it moved");
+    press_key(&mut ui, &mut app, Key::Character('3'), CTRL);
+    press_key(&mut ui, &mut app, Key::Character('1'), CTRL);
+    assert_eq!(app.route(), &Route::Inbox(Some("m1".into())));
+    assert_eq!(scroll(&mut ui).value, scrolled);
 }
 
 // The board.

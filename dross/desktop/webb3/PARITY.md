@@ -72,19 +72,19 @@ and About.
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
 | Sections | Inbox, Webb (Notes, Scouts nested), Tasks, Files, then Settings pinned last (W:MainWindow.xaml:74-92) | **Present**: a sidebar with each section, and Settings at the bottom (D:window/sidebar.rs). A section that isn't built yet has an empty page | List v2 or nav list (T1) | P0 | M |
-| Sidebar counts | Numeric badge on Inbox (`InboxRules.BadgeCount`) and Webb (`GET /api/webb/unread`); hidden at 0 (W:InboxCountViews.cs:12-14, WebbUnreadViews.cs:14-16) | **Present** for Inbox, by `BadgeCount`, and for Webb from `Answer::WebbUnread`, hidden at 0 (D:window/sidebar.rs). Webb's section has to ask (3.4) | List v2 badge (T1) | P0 | S |
+| Sidebar counts | Numeric badge on Inbox (`InboxRules.BadgeCount`) and Webb (`GET /api/webb/unread`); hidden at 0 (W:InboxCountViews.cs:12-14, WebbUnreadViews.cs:14-16) | **Present** for Inbox, by `BadgeCount`, and for Webb from `Answer::WebbUnread`, hidden at 0 (D:window/sidebar.rs), asked for when the stream connects, whichever section is on show (3.4) | List v2 badge (T1) | P0 | S |
 | Fold Notes and Scouts | Only the chevron folds; activating Webb opens it; remembered locally; going to a child unfolds (W:SectionTranscripts.cs:357-368, Rules.cs:29-31) | **Present**: only the chevron folds, remembered in `store`, going to a child unfolds, and what's folded away shows as Webb | List v2 disclosure with its own hit area (T1) | P1 | S |
 | Collapsible sidebar and rail | Expanded 307, compact rail 58 with badge under the icon, minimal under 641; toggle in title bar; remembered (W:MainWindow.xaml:41-44, Sidebar.cs:61-71) | **Missing** | Icons, `Event::Resized` (exists) | P2 | M |
 | Three panes | Sidebar, list 360 (300-480), detail (W:MainWindow.xaml:102-106). Stacked below 700 with Back; Webb has no list pane (W:MainWindow.xaml.cs:842-872) | **Present**: side-by-side `Split`s, sidebar 150 (110-260), list 340 (240-480), no more than 280 below 900 wide. Below 700 the list and detail take turns with Back; Webb has no list (D:window/mod.rs `lay_out`) | Hide control (T3) | P1 | M |
 | List splitter | Drag or Left/Right 16 px, 300-480, remembered (W:MainWindow.xaml.cs:1117-1121) | **Present**: drag or Left and Right 16 px on the bar, saved in `store`, with the sidebar's too | Horizontal `Split` (T10); today's is vertical only | P2 | S |
-| Each section keeps its place | Selection, list scroll, detail scroll, filter, draft, per section (W:SectionViews.cs:12-28, 77-145; docs/navigation.md) | **Present** for route, list scroll, filter and draft; a task behind another section stays open as it was. Detail scroll to come | Scroll offsets (exist) | P1 | M |
+| Each section keeps its place | Selection, list scroll, detail scroll, filter, draft, per section (W:SectionViews.cs:12-28, 77-145; docs/navigation.md) | **Present** for route, list scroll, filter and draft; a task behind another section stays open as it was, and an item's page stays scrolled as it was left: its page is kept, so there's nothing to restore | Scroll offsets (exist) | P1 | M |
 | Back and forward | Per-window route history, 200 entries; Alt+Left/Right, mouse back/forward, stacked Back button (W:Core/NavigationHistory.cs, HistoryNavigation.cs:14-30) | **Present**: route history of 200 entries (D:route.rs), Alt+Left and Alt+Right, the mouse's buttons, Back when stacked | Route model; mouse buttons and Alt+Left (T15); TextArea takes Alt+Left today | P1 | M |
-| Routes and links | `WebbRoute` parses every `#/` route; same-origin URLs become routes; others go to the OS (W:Core/WebbRoute.cs, TaskViews.cs:269-394) | **Partial**: every route parses and is written (D:route.rs). A link leads to a section that's built, and anything else is copied. Same-origin URLs aren't recognized | None for internal routes | P1 | M |
+| Routes and links | `WebbRoute` parses every `#/` route; same-origin URLs become routes; others go to the OS (W:Core/WebbRoute.cs, TaskViews.cs:269-394) | **Present**: every route parses and is written, and a link on this server, however it's written, is a place here (D:route.rs `local_route`). A link leads to a section that's built, and anything else is copied | None for internal routes | P1 | M |
 | External links | Launch default browser | **N/A**: no browser engine. Keep copying the link (D:window.rs:463-464) | | | |
-| Copy link | Row menu and overflow; `<origin><route>` (W:MainWindow.xaml.cs:905-911) | **Partial**: on a task row's menu, `<origin><route>`. The overflow is section 2.4's | Menu button (T7) | P2 | S |
+| Copy link | Row menu and overflow; `<origin><route>` (W:MainWindow.xaml.cs:905-911) | **Present**: on every row's menu, the task's menu, and a button above any other page, `<origin><route>`, an Inbox row saying which kind it is as the other clients need (D:window/commands.rs) | Menu button (T7) | P2 | S |
 | Window title | `#N Title – Webb` when open (W:TaskViews.cs:153) | **Present**: `#N Title – webb3` while a task is open | `Ui::set_title` exists | P2 | S |
 | Window size and place | Saved per window key, clamped to display (W:MainWindow.xaml.cs:105-122) | **Missing** | Local storage; windowd position API unconfirmed | P2 | S |
-| Error strip | Dismissible strip "Couldn't reach Webb" with Retry; "Showing saved content." when stale (W:MainWindow.xaml:38-40, SectionViews.cs:227-232) | **Partial**: a status line, no Retry (D:window.rs:249, 546-553) | None | P1 | S |
+| Error strip | Dismissible strip "Couldn't reach Webb" with Retry; "Showing saved content." when stale (W:MainWindow.xaml:38-40, SectionViews.cs:227-232) | **Present** (D:window/strip.rs): "Can't reach the server.", and "Showing saved content." if there's any, with Retry and Dismiss. What the machine said is its tooltip, not its words. Retry is F5's, and connects the streams at once. Dismissed, it stays away until something has worked. What failed once, such as an archive, is still on the status line | None | P1 | S |
 | Multiple full windows | Ctrl+Shift+N; each has its own selection (W:App.xaml.cs:303-309) | **Missing** | `open_another`, `AnyWindow` (exists in working tree) | P2 | L |
 | Pop-out task or Webb window | One per (server, account, target); 720×800; own title; shares draft; closes on sign-out (W:PopoutViews.cs, Core/PopoutRoutes.cs) | **Missing** | As above, plus shared drafts | P2 | L |
 | Mica, title bar, caption buttons, High Contrast | WinUI and OS | **N/A**: windowd draws decorations; one theme | | | |
@@ -104,12 +104,12 @@ Exact rules are in section 5.
 | Groups | Needs you, Working, Stopped, Done, then disclosures Older tasks and Agent-created tasks (W:TaskViews.cs:48-54) | **Present**: all six, empty ones hidden (section 9), with counts. Older and Agent-created are disclosures, still listing the open task; Agent-created opens while filtering and a closed one has a dot for what's new, as on the web | List v2 headings with counts (T1) | P0 | M |
 | Hierarchy promotion | Parent shows in Needs you or Working when a descendant does (W:TaskHierarchy.cs:38-47) | **Present** (D:rules.rs `Hierarchy`) | None | P0 | M |
 | Subagent tree | "Subagents N" disclosure, nested rows, "Completed N" sub-disclosure, auto-opens for attention or selection, `GET /api/sessions?parent=&limit=200` (W:TaskViews.cs:63-112, TaskHierarchy.cs:52-82) | **Present**: a chevron on the row, its count in the detail, nested rows, "Completed N", auto-opens for attention or selection, `GET ?parent=`, loading and failure, ancestors open with a task | List v2 depth and disclosure (T1) | P0 | M |
-| Row content | Dot, `#N Title`, age right with full date tooltip, project, machine chip in its color, harness mark, status in state color (W:MainWindow.xaml:149-169, TaskMetadataView.cs:47-98) | **Partial**: dot, `#N Title`, age right, full date and folder in the row's tooltip; `project · machine · harness · status · N subagents`, machine and status in their readable colors. No boxed chip or harness icon (P2 in 7.2) | List v2 chips, icons, trailing text (T1) | P0 | M |
+| Row content | Dot, `#N Title`, age right with full date tooltip, project, machine chip in its color, harness mark, status in state color (W:MainWindow.xaml:149-169, TaskMetadataView.cs:47-98) | **Partial**: dot, `#N Title`, age right, full date and folder in the row's tooltip; `project · machine · harness · status · N subagents`, machine and status in their readable colors. No boxed chip or harness icon, which stay as 7.2 says | List v2 chips, icons, trailing text (T1) | P0 | M |
 | Status words | "Needs approval", "Waiting for you", "Thinking", "Waiting on 2 tasks", "Waiting until 3:00 PM"… (W:Core/TaskPresentation.cs:11-26) | **Present** (D:rules.rs `task_status`, words.rs), in color. Clock times are labeled UTC, per section 9 | Clock time needs a time zone (L4) | P0 | S |
 | Unread dot | Not working, and either activity newer than `seen[id]` (else install time) or `reviewed == false` (W:TaskViews.cs:60-61) | **Present** (D:rules.rs `unread`) | Local storage for `seen` (L2) | P1 | S |
 | Archive and unarchive | Row menu; `POST /api/sessions/{id}/archive {archived}`. Done never empties otherwise (W:MainWindow.xaml.cs:952) | **Present**: on the row's menu; a failure is reported | Context menu on rows (T7), or a button in the task header at first | P0 | S |
 | Archive warning for VM tasks | Web confirms "Archiving this task deletes its VM." Windows doesn't (web:SessionList.tsx:188) | **Present**: as the web, an `Alert` for a VM creating or ready | Dialog (T6) | P1 | S |
-| Row context menu | Open in new window, Open in its own window, Copy link, Show/Hide subagents, Archive; on inbox rows, Complete (W:MainWindow.xaml.cs:929-958) | **Partial**: Copy link, Show/Hide subagents, Archive; the Menu key and Shift+F10 too. No new windows yet, nor Complete on inbox rows | T7 | P1 | M |
+| Row context menu | Open in new window, Open in its own window, Copy link, Show/Hide subagents, Archive; on inbox rows, Complete (W:MainWindow.xaml.cs:929-958) | **Present**, but for new windows (2.1): Copy link on every row that leads somewhere, Show/Hide subagents and Archive on tasks, Complete on an open message; the Menu key and Shift+F10 too, from anywhere the keyboard is (D:window/commands.rs) | T7 | P1 | M |
 | Previous and next | J, K, and command bar; skip headings; stop at the ends (W:MainWindow.xaml.cs:884-903) | **Present**: J, K, skip headings, stop at the ends, keep the keyboard. Up and Down the same. Enter goes on to the message box | List v2 scroll-into-view | P1 | S |
 | New task button | `+` in the list header; Ctrl+N (W:MainWindow.xaml:113-115) | **Present**: beside the filter (D:window/tasks.rs) | | | |
 | Mode cache and scroll | All three modes preloaded and restored instantly (W:TaskListCache.cs) | **Partial**: each mode keeps its scroll and fetches when chosen. No cache: a fetch is a request away, and its rows take about a millisecond here. Measure a real server first | None; measure first | P2 | S |
@@ -154,7 +154,7 @@ Everything here is `web:` code in Windows's WebView2.
 | Scroll follow | Follows the end unless scrolled away; resumes on send; restores position by section button | **Present**: returning to a task finds its place; a task left at its end opens at its end | | P1 | S |
 | Reviewed rule | Final reply counts as seen only when its end is in view for 800 ms with the page in front (web:review.ts) | **Present**: `section_rect` says where the reply's end is | | P0 | S |
 | Webb display filter | Items hidden by Settings > Webb; linked item still shows (web:SessionView.tsx:970-973, webbDisplay.ts) | **Present** (D:display.rs, window/transcript_view.rs): any view of Webb's session applies it | | P0 | M |
-| Find in conversation | Ctrl+F in the transcript: scans pages of up to 500 messages (user and agent text only), count, Prev/Next, wraps, Enter/Shift+Enter, 500-hit limit with "Earlier results" (web:ConversationFind.tsx) | **Present** (D:window/find.rs), Super-F or Ctrl-F, or the task's menu. Past 500 hits it stops, with no "Earlier results". Shift+Enter doesn't go back: Previous does | | P1 | M |
+| Find in conversation | Ctrl+F in the transcript: scans pages of up to 500 messages (user and agent text only), count, Prev/Next, wraps, Enter/Shift+Enter, 500-hit limit with "Earlier results" (web:ConversationFind.tsx) | **Present** (D:window/find.rs), Super-F or Ctrl-F, or the task's menu. Past 500 hits it stops, with no "Earlier results" | | P1 | M |
 | Raw links | "Raw N" under a tool (web:ItemView.tsx:1024-1032) | **Missing** | No browser; show as text in a window | P2 | S |
 | Copy conversation | All messages as Markdown (web:SessionView.tsx:1119-1124, ItemView.tsx:611-630) | **Partial**: what's loaded, from the task's menu | None | P2 | S |
 | Export conversation | Link to `/api/sessions/{id}/export?format=atif`. WebView2 cancels downloads (W:TaskWebViewAdapter.cs:520-528), so this may do nothing on Windows; not run | **Missing** | Files grant | P2 | S |
@@ -169,7 +169,7 @@ Everything here is `web:` code in Windows's WebView2.
 | Metadata row | Activity, machine chip, harness mark, cwd, git branch, model, tokens, cost (web:SessionView.tsx:1089-1103) | **Present** (D:window/task_view.rs): colored words rather than chips and marks, wrapping | | P1 | M |
 | Parent and started-by links | "Parent session", "Started by #N" (web:SessionView.tsx:1104-1109) | **Present** | | P1 | S |
 | Metrics | Request tok/s (pi only), context used/limit (web:HeaderMetrics.tsx) | **Partial**: context used and limit. No tok/s | None | P2 | S |
-| Detail commands | Previous, Next, Open task on inbox rows; overflow Open in new window, Copy link; pop-out button (W:MainWindow.xaml:188-202) | **Partial**: overflow has Find, Copy conversation, Copy link and Archive | Multi-window | P1 | S |
+| Detail commands | Previous, Next, Open task on inbox rows; overflow Open in new window, Copy link; pop-out button (W:MainWindow.xaml:188-202) | **Present**, but for new windows and pop-outs: Previous item and Next item above what's open from a list, stopping at the ends, and Copy link above what has no menu (D:window/commands.rs). A task's menu has Find, Copy conversation, Copy link and Archive, the last with 2.2's warning. Open task is the link on an Inbox page | Multi-window | P1 | S |
 | Task header context menu | Show subagents, Archive, when it has children (W:TaskViews.cs:236-250) | **Missing** | T7 | P2 | S |
 | Conversation details | Dialog with the same row; hidden in the embedded view, so Windows doesn't show it (web:ConversationDetails.tsx, style.css:1320) | **N/A**: not in Windows; the row itself is the item above | | | |
 
@@ -271,8 +271,8 @@ Everything here is `web:` code in Windows's WebView2.
 
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| Search | Title-bar field; Ctrl+K or Ctrl+E; `GET /api/search?q=` `{hits:[{sessionId,itemId,snippet,title,harness,lastActivityAt,kind,ord}]}`; rows in Tasks titled "Search"; opens at the item; 20 cached; `#/search?q=`; snippet markers `\u0001`,`\u0002` stripped (W:MainWindow.xaml.cs:993-1012, SectionViews.cs:195-196) | **Missing** | Jump to item (T9) | P1 | M |
-| Board | No sidebar entry; `#/board/<id>` opens a thread with a Reply box; New post dialog (W:TaskViews.cs:526-581) | **Missing** | Dialog; low use | P2 | M |
+| Search | Title-bar field; Ctrl+K or Ctrl+E; `GET /api/search?q=` `{hits:[{sessionId,itemId,snippet,title,harness,lastActivityAt,kind,ord}]}`; rows in Tasks titled "Search"; opens at the item; 20 cached; `#/search?q=`; snippet markers `\u0001`,`\u0002` stripped (W:MainWindow.xaml.cs:993-1012, SectionViews.cs:195-196) | **Present** (D:window/search.rs): a field above the sections, Super or Ctrl with K or E. As on the web it searches once typing pauses for 250 ms, and typing more stays one place for Back. Results take the task list's place, with what matched in color, and open at their item. Tasks in the sidebar goes back to the list. The last results are kept for Back; no cache of 20, as nothing has shown it's needed | Jump to item (T9) | P1 | M |
+| Board | No sidebar entry; `#/board/<id>` opens a thread with a Reply box; New post dialog (W:TaskViews.cs:526-581) | **Present** (D:window/board.rs): no sidebar row, a link leads there; the list, threads, a kept reply draft, and New post, which stays open until the post has gone. No attachments | Dialog; low use | P2 | M |
 
 ### 2.11 Servers, sign-in, notifications, presence, calls, updates
 
@@ -284,7 +284,7 @@ Everything here is `web:` code in Windows's WebView2.
 | Credential store | DPAPI per server | **N/A**: DPAPI. The boot key is an init-time memory object, and a pasted key is a plain file under the program's `files` grant, as the boot key is on the disk | | | |
 | Server profiles | Saved list, Switch, Add, Remove; each with its own token, install id, seen map, section (W:ServerProfiles.cs, Core/ServerProfiles.cs) | **Present**: the boot server, and others by a pasted key in `.webb3/servers.json`; drafts and so on are per server (D:servers.rs, window/settings/servers.rs). No install id, as there's no device registration | | P2 | M |
 | Device registration | `POST /api/devices` once per launch and on change (W:App.xaml.cs:105-129) | **Missing** | Server rejects any platform but `ios`,`mac`,`windows`,`web` (srv:notify.rs:550) | P2 | S |
-| Presence | `PUT /api/presence {deviceId,conn,state,items,idle,locked}`, 1 s debounce, heartbeat from the reply, `closing` on exit; only rows actually on screen (W:Presence.cs, Core/Notifications.cs:55-62) | **Missing** | `deviceId` may be omitted, as a browser tab does (srv:alerts.rs:804-807); visible rows (T1) | P1 | M |
+| Presence | `PUT /api/presence {deviceId,conn,state,items,idle,locked}`, 1 s debounce, heartbeat from the reply, `closing` on exit; only rows actually on screen (W:Presence.cs, Core/Notifications.cs:55-62) | **Present** (D:window/presence.rs, which says exactly what's reported): `foreground` with the focus, else `background`, as a window can't tell it's minimized or covered. Items are Inbox rows by `List::visible_keys`, what's open on the page, and what a task's page shows. `idle` is since this window's last input, as there's no idle counter for the computer. `locked` isn't said | `deviceId` may be omitted, as a browser tab does (srv:alerts.rs:804-807); visible rows (T1) | P1 | M |
 | Native notifications | `/api/events?list=1&device=&conn=` carries `notify`, `withdraw`, `notifications`; toasts tagged by key; `POST /api/notifications/displayed` (W:Webb.Windows/Notifications.cs, Core/Notifications.cs) | **N/A**: no notification service on Oscar. The Inbox count and list cover it. An in-window strip is possible; not needed for parity | | P2 | M |
 | Quiet hours | Server setting; see Devices in section 4 | **Present**: section 4.3 | | P2 | S |
 | Tray, taskbar badge | Win32 tray with count; close to tray (W:NativeTray.cs, Notifications.cs:107-115) | **N/A**: no tray or dock badge in windowd | | | |
@@ -292,7 +292,7 @@ Everything here is `web:` code in Windows's WebView2.
 | Calls | Call Webb, call bar, mute, mini window, WebRTC in a hidden WebView2 (W:Platform/NativeCallService.cs, SettingsViews.cs:246-276) | **N/A**: no WebRTC or browser; apps have no audio path | | | |
 | Updates | MSIX and App Installer (W:Platform/NativeUpdates.cs) | **N/A**: `tools/ship.py` | | | |
 | Failure log | `failures.ndjson`, content-free (W:Core/ClientFailureLog.cs) | **Partial**: `println!` of counts and errors (D:bin/oscar-webb3.rs:135-144) | | P2 | S |
-| Exit | Exit Webb, Ctrl+Q; saves drafts; call guard (W:App.xaml.cs:683-715) | **Partial**: closing the window quits (D:window.rs:340) | | P2 | S |
+| Exit | Exit Webb, Ctrl+Q; saves drafts; call guard (W:App.xaml.cs:683-715) | **Present**: closing the window or Super+Q quits, and saves drafts; there are no calls to guard | | P2 | S |
 
 ### 2.12 Keyboard
 
@@ -302,20 +302,21 @@ accepted (`Mods::shortcut`). Shortcuts below reach the app through `Event::Unhan
 
 | Shortcut | Windows (W:MainWindow.xaml.cs:194-206, 1021-1060) | Dross | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| Ctrl+1..5 | Inbox, Webb, Tasks, Files, Notes (W:Rules.cs:28) | **Missing** | None | P1 | S |
-| Ctrl+K, Ctrl+E | Focus search | **Missing** | None | P1 | S |
-| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Partial**: in Tasks, the filter, unless the keyboard is in the conversation, where it's Find. Files' is its section's | None | P1 | S |
-| Ctrl+N | New task | **Missing** | None | P1 | S |
+| Ctrl+1..5 | Inbox, Webb, Tasks, Files, Notes (W:Rules.cs:28) | **Present** (D:window/keys.rs), with the keyboard in the section's list. A layout that needs Shift for digits, as AZERTY does, doesn't have these | None | P1 | S |
+| Ctrl+K, Ctrl+E | Focus search | **Present**, with what's there ready to replace | None | P1 | S |
+| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Present**: in Tasks, the filter, also from what a search found, unless the keyboard is in the conversation, where it's Find. Files' is its section's | None | P1 | S |
+| Ctrl+N | New task, but not on Scouts | **Present** | None | P1 | S |
 | Ctrl+Shift+N | New window | **Missing** | Multi-window | P2 | S |
-| Ctrl+, | Settings | **Missing** | None | P1 | S |
+| Ctrl+, | Settings | **Present** | None | P1 | S |
 | Ctrl+O | Open task from an inbox item | **Present** (D:window/inbox.rs) | None | P1 | S |
-| Ctrl+Q | Quit | **Missing** | None | P2 | S |
+| Ctrl+Q | Quit | **Present** | None | P2 | S |
 | J, K | Next and previous row, not in text fields | **Present**, as 2.2 says. Enter on an Inbox row goes on to what answers it, and letters never answer (D:window/inbox.rs) | None | P1 | S |
-| Esc | Clear filter; back when stacked; close Find; back in Settings | **Partial**: clears the filter, then leaves it; goes back when stacked. Find's and Settings' are their sections' | None | P1 | S |
+| Esc | Clear filter; back when stacked; close Find; back in Settings | **Present**, in that order of who gets it first: the search field and the filter clear, then give the keyboard back; Find closes; Settings goes back through its pages and from adding a machine; stacked goes back to the list (D:window/keys.rs) | None | P1 | S |
 | Alt+Left, Alt+Right, mouse buttons | History | **Present** | T15 | P1 | S |
-| F5, F6, Shift+F6, Shift+F10 | Refresh, next and previous pane, context menu | **Missing**; keys don't exist yet | T15 | P2 | M |
+| F5, F6, Shift+F6, Shift+F10 | Refresh, next and previous pane, context menu | **Present**: F5 is what the stream connecting does, and connects it now. F6 goes through search, the sections, the list, what's open and the message box, skipping what has no room | T15 | P2 | M |
 | Ctrl+Shift+C, M, E | Call controls | **N/A**: no calls | | | |
 | Page Up, Page Down | Scroll | **Present** (D:window.rs:362-367) | | | |
+| J, K, and every key above, from a text box | Letters are typed, and the rest work | **Present**: tests/finding.rs has a test for each, in a list and in a message box. This device lists them, with Super as the modifier and a line saying Ctrl works too | None | P1 | S |
 
 ## 3. The Webb tab
 
@@ -1380,11 +1381,11 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 
 **Step 7: L2 and the composer.** Files grant, drafts on disk, preferences and `seen` are done. Model, effort, permission and fast pickers in composer and New task. Attachments. Large pastes with the rest of T5. New task in full: durable start, Check start, auth hold, folder browsing.
 
-**Step 8: finding things.** T9 in full. Search. Find in conversation. Jump to item. Back and forward. Keyboard. T7 row menus and overflow. Scroll restore.
+**Step 8: finding things.** Done (tests/finding.rs). T9 in full. Search. Find in conversation. Jump to item. Back and forward. Keyboard. T7 row menus and overflow. Scroll restore.
 
 **Step 9: Settings.** Shell, Webb, Machines with `#/add/<code>`. Then Devices, Connect, Calls, Auth keys as use demands. Servers last, after key entry (L1).
 
-**Step 10: the rest.** Files with L3. Presence. Remaining agent cards, call cards, background tasks. Board. Pop-outs, using `AnyWindow`. Prefetch only if measured necessary.
+**Step 10: the rest.** Presence and the Board are done. Files with L3. Remaining agent cards, call cards, background tasks. Pop-outs, using `AnyWindow`. Prefetch only if measured necessary.
 
 **Testing.** `tests/window.rs` drives the headless backend, and section 5 is written to port directly. Per this repository's guidelines, keep caching and prefetch only with a measured benefit on the target; those Windows features exist largely because WebView2 starts slowly, which doesn't apply here.
 
@@ -1402,10 +1403,9 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 
 - Nothing was run: not Windows, not the web, not Oscar. Visual details come from XAML and CSS.
 - Export conversation on Windows: the link shows, but `DownloadStarting` cancels downloads, so it may do nothing.
-- Whether an Oscar window learns it's minimized or fully covered: it doesn't (`core/src/protocol.rs` has no such event). The Webb read rule goes by focus. Presence may want more.
+- Whether an Oscar window learns it's minimized or fully covered: it doesn't (`core/src/protocol.rs` has no such event). The Webb read rule and presence go by focus, so a covered window with the focus says `foreground`, and one on screen without it says `background`.
 - A SHA-256 usable from webb3 for checking downloads: not looked for beyond `oscar-tls` being TLS 1.3.
 - How `~/.config/oscar-webb3/key` is minted: `tools/ship.py` only copies it.
-- Whether `Event::UnhandledKey` reaches the app for every shortcut with a `TextArea` focused. It should from reading `TextArea::key`, which returns `Handled::No` for unknown shortcut letters, but this wasn't run.
 - List performance on the target. On an M3 Ultra, unthrottled, `examples/list_cost.rs` has a refresh of 200 tasks at 0.38 ms, with 600 under one of them 0.98 ms, and with all 600 showing 1.44 ms, with only what shows shaped.
 - `docs/ui-coverage/` holds per-change records, such as `1415-windows-sidebar.toml` and `1371-windows-tasks-find.toml`, not a list of surfaces. It was used to check behavior against the docs, and doesn't add features beyond those above. Not all 255 records were read.
 - iOS, macOS and Android clients weren't audited. Web pages Windows doesn't use, such as Home, the full Register, and Apps, aren't parity targets here.
