@@ -21,7 +21,7 @@ mod type_ahead;
 
 pub use button::Button;
 pub use check::Checkbox;
-pub use document::{Activated, Block, BlockRow, Cell, Document, Section, THUMB_HEIGHT, THUMB_WIDTH};
+pub use document::{Activated, Block, BlockRow, Cell, Document, DocumentPlace, Section, THUMB_HEIGHT, THUMB_WIDTH};
 pub use flex::{Align, Column, Row};
 pub use frame::Frame;
 pub use label::{Label, Text};

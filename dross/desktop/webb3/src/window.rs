@@ -375,7 +375,7 @@ impl App {
             match ui.update(self.transcript, |document, _| document.take_activated()).flatten() {
                 Some(Activated::Row(key)) => self.use_row(ui, key),
                 Some(Activated::Link(url)) => self.follow(ui, &url),
-                None => {}
+                Some(Activated::Image(_)) | None => {}
             }
             return;
         }
