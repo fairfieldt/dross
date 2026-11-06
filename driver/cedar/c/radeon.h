@@ -140,8 +140,20 @@ struct radeon_device {
     u64 vram_start, vram_end;
     bool poisoned;
 };
-#define RREG32(reg) rdev->io.read(rdev->io.context, (reg))
-#define WREG32(reg,val) rdev->io.write(rdev->io.context, (reg), (val))
+/* Linux's r100_mm_rreg/wreg: registers past the BAR go through MM_INDEX/MM_DATA. */
+#define CEDAR_RMMIO_BYTES 0x20000u
+static inline u32 cedar_rreg(struct radeon_device *rdev, u32 reg) {
+    if (reg < CEDAR_RMMIO_BYTES) return rdev->io.read(rdev->io.context, reg);
+    rdev->io.write(rdev->io.context, 0, reg);
+    return rdev->io.read(rdev->io.context, 4);
+}
+static inline void cedar_wreg(struct radeon_device *rdev, u32 reg, u32 value) {
+    if (reg < CEDAR_RMMIO_BYTES) { rdev->io.write(rdev->io.context, reg, value); return; }
+    rdev->io.write(rdev->io.context, 0, reg);
+    rdev->io.write(rdev->io.context, 4, value);
+}
+#define RREG32(reg) cedar_rreg(rdev, (reg))
+#define WREG32(reg,val) cedar_wreg(rdev, (reg), (val))
 #define udelay(us) rdev->io.delay_us(rdev->io.context, (us))
 /* Firmware images have no alignment guarantee. */
 static inline u32 __be32_to_cpu_load(const u32 *p) { const u8 *b = (const u8 *)p; return (u32)b[0] << 24 | (u32)b[1] << 16 | (u32)b[2] << 8 | b[3]; }
