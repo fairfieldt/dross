@@ -4,6 +4,7 @@
 use crate::{Error, Result};
 use alloc::format;
 pub mod display;
+pub mod ddc;
 pub mod execute;
 
 fn invalid(what: &'static str) -> Error {
