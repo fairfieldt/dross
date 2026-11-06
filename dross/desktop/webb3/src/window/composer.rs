@@ -3,8 +3,9 @@
 //! finding out what became of a send. The task page has one, and so can any page showing a task.
 //!
 //! The host gives a `Composer` a column to add itself to, then calls `open` and `leave` as its task changes, `set_session`
-//! with the task's row whenever it's heard, and `handle`, `news`, `wake_at` and `tick` as for a section. Everything else is
-//! its own, including its draft in the store.
+//! with the task's row whenever it's heard, and `handle`, `news`, `wake_at` and `tick` as for a section. After `handle` and
+//! `news`, `take_sent` says what has just gone, to show as on its way, and `restore` puts back a send that was taken back.
+//! Everything else is its own, including its draft in the store. It hears a task's commands from whatever asked for them.
 use alloc::{collections::{BTreeMap, VecDeque}, string::{String, ToString}, sync::Arc, vec::Vec};
 use super::{MAX_INPUT, QUIET, Shared};
 use crate::api::{AgentModels, Command, Session};

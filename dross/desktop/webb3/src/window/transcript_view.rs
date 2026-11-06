@@ -355,7 +355,6 @@ impl TranscriptView {
         self.thread.as_ref().and_then(|t| t.session.as_ref())
     }
 
-
     /// Whether Find has just closed, once, so that the keyboard can go back where it was.
     pub(super) fn take_find_closed(&mut self) -> bool {
         core::mem::take(&mut self.find_was_closed)
