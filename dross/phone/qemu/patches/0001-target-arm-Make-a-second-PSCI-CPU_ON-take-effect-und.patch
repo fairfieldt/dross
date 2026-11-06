@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tom Fairfield <tom@fairfieldt.com>
 Date: Fri, 6 Nov 2026 10:00:35 -0800
-Subject: [PATCH 1/7] target/arm: Make a second PSCI CPU_ON take effect under
+Subject: [PATCH 1/8] target/arm: Make a second PSCI CPU_ON take effect under
  HVF
 
 A vCPU that has run keeps its registers in the accelerator, and

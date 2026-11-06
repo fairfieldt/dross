@@ -19,10 +19,16 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from harness import Guest, PROBES, QEMU, TARGET, minimal_dtb  # noqa: E402
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import gen_nomap  # noqa: E402
+from harness import (Guest, MINIMAL_DTS, PROBES, QEMU, TARGET, abl_layout, compile_dts,  # noqa: E402
+                     make_load_dir)
+
+FAJITA_DTB = None
 
 
-def run_probe(name, **guest_args):
+def run_probe(name, check_guest=None, **guest_args):
+    """Runs a probe to SYSTEM_OFF. check_guest can inspect the stopped guest."""
     guest = Guest(name, limit=30, **guest_args)
     try:
         end = guest.wait_off()
@@ -32,7 +38,8 @@ def run_probe(name, **guest_args):
         # The RAM log restarts on a reset. The console keeps every boot.
         if not serial.endswith(log):
             return False, f"console and RAM log differ.\nconsole:\n{serial}\nlog:\n{log}"
-        return ok, f"end: {end}\n{log}\nstderr: {guest.stderr_text()}"
+        problem = check_guest(guest, log) if ok and check_guest else None
+        return ok and not problem, f"end: {end} {problem or ''}\n{log}\nstderr: {guest.stderr_text()}"
     finally:
         guest.close()
 
@@ -41,33 +48,127 @@ def run_smp(_index):
     return run_probe("smp")
 
 
-def refused(args, load):
+def refused(args=(), fields=None, load_text=None, ramdisk=None, dtb=None, image=None, ram="8G"):
     """Returns QEMU's stderr if it refuses to start, or None if it starts."""
     with tempfile.TemporaryDirectory(prefix="sdm845-") as tmp:
-        path = pathlib.Path(tmp) / "load.json"
-        path.write_text(load)
-        run = subprocess.run(["timeout", "5", str(QEMU), "-accel", "hvf", "-nodefaults",
-                              "-display", "none", "-M", f"sdm845-lite,load={path}"] + args,
-                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        path = pathlib.Path(tmp)
+        make_load_dir(path, image or PROBES / "abl.bin", dtb, ramdisk, fields)
+        if load_text is not None:
+            (path / "load.json").write_text(load_text)
+        run = subprocess.run(["timeout", "5", str(QEMU), "-accel", "hvf", "-nodefaults", "-m", ram,
+                              "-display", "none", "-M", f"sdm845-lite,load={path}/load.json"]
+                             + list(args), capture_output=True, text=True, stdin=subprocess.DEVNULL)
         return run.stderr.strip() if run.returncode not in (0, 124) else None
+
+
+def tree_problems(guest, want_memory, want_initrd=None, want_bootargs=None, seeds=(512, 8)):
+    """Checks the tree the guest received against ABL's edits."""
+    root = gen_nomap.load_tree(guest.saved_dtb())
+    chosen = gen_nomap.child(root, "chosen")["props"]
+    memory = gen_nomap.child(root, "memory")["props"]
+    problems = []
+    if len(chosen.get("rng-seed", b"")) != seeds[0] or len(chosen.get("kaslr-seed", b"")) != seeds[1]:
+        problems.append(f"seed sizes {len(chosen.get('rng-seed', b''))}, {len(chosen.get('kaslr-seed', b''))}")
+    if memory["reg"] != want_memory:
+        problems.append(f"/memory reg {memory['reg'].hex()}")
+    if want_initrd:
+        got = (chosen.get("linux,initrd-start"), chosen.get("linux,initrd-end"))
+        if got != (struct.pack(">Q", want_initrd[0]), struct.pack(">Q", want_initrd[1])):
+            problems.append(f"initrd props {got}")
+    elif "linux,initrd-start" in chosen or "linux,initrd-end" in chosen:
+        problems.append("initrd props without a ramdisk")
+    if chosen.get("bootargs") != want_bootargs:
+        problems.append(f"bootargs {chosen.get('bootargs')}")
+    return problems
+
+
+def expect_x0(log, want):
+    return None if f"x0 = 0x{want:x}\n" in log else f"wanted x0 0x{want:x}"
+
+
+RAM_8G = struct.pack(">QQ", 0x80000000, 8 << 30)
+# The size of stock's ramdisk, from its boot image.
+STOCK_RAMDISK = 0xf2320b
 
 
 def run_abl(index):
     if index == 0:
-        probe = f"{PROBES}/abl.bin"
-        good = json.dumps({"kernel": probe, "kernel_entry": 0x80080000,
-                           "dtb": probe, "dtb_addr": 0x83200000})
-        for what, args, load in [
-            ("-kernel", ["-kernel", probe], good),
-            ("no JSON", [], "not json"),
-            ("no entry", [], json.dumps({"kernel": probe, "dtb": probe, "dtb_addr": 1})),
-            ("missing image", [], good.replace(probe, "/nonexistent")),
-            ("entry below RAM", [], good.replace(str(0x80080000), "4096")),
+        tree_no_chosen = compile_dts("/dts-v1/;\n/ {\n#address-cells=<2>;\n#size-cells=<2>;\n"
+                                     "memory@80000000 {\nreg=<0 0x80000000 0 0>;\n};\n};\n")
+        for what, kwargs in [
+            ("-kernel", dict(args=["-kernel", str(PROBES / "abl.bin")])),
+            ("-dtb", dict(args=["-dtb", str(PROBES / "abl.bin")])),
+            ("no JSON", dict(load_text="not json")),
+            ("the reference's DTB address", dict(fields={"dtb_addr": 0x83200000})),
+            ("the reference's ramdisk address",
+             dict(ramdisk=b"x", fields={"initrd_addr": 0x83400000})),
+            ("a ramdisk address with no ramdisk", dict(fields={"initrd_addr": 0x855ff000})),
+            ("entry below RAM", dict(fields={"entry": 4096})),
+            ("entry in no-map memory", dict(fields={"entry": 0x85700000})),
+            ("a tree with no /chosen", dict(dtb=tree_no_chosen)),
+            ("a bank past RAM", dict(ram="4G", fields={"ram": [{"base": 0x80000000, "size": 8 << 30}]})),
         ]:
-            error = refused(args, load)
-            if not error:
+            if not refused(**kwargs):
                 return False, f"QEMU accepted a bad boot: {what}"
-    return run_probe("abl", initrd=b"INITRD-MAGIC-OK!" + bytes(4096))
+        # Accepted when the file agrees with ABL, as abl_sim.py's output should.
+        agreed = abl_layout(16)
+        if refused(ramdisk=bytes(16), fields={"entry": 0x80080000, "dtb_addr": agreed[1],
+                                              "initrd_addr": agreed[0], "initrd_size": 16,
+                                              "ram": [{"base": 0x80000000, "size": 0x80000000},
+                                                      {"base": 0x100000000, "size": 0x180000000}]}):
+            return False, "QEMU refused a load file that agrees with ABL"
+        if refused(fields={"initrd_addr": None}):
+            return False, "QEMU refused a null initrd_addr"
+
+    # No ramdisk: x0 is 0x853fe000, which isn't 2 MiB aligned.
+    def no_ramdisk(guest, log):
+        problems = tree_problems(guest, RAM_8G)
+        problem = expect_x0(log, 0x853fe000)
+        return "; ".join(problems + ([problem] if problem else []))
+
+    result = run_probe("abl", no_ramdisk)
+    if not result[0]:
+        return result
+
+    # Stock's ramdisk size, a command line, and a bootargs already in the tree.
+    ramdisk = bytes(random.Random(index).randbytes(STOCK_RAMDISK))
+    tree = compile_dts(MINIMAL_DTS.replace("chosen {", 'chosen {\nbootargs = "in-tree";'))
+
+    def with_ramdisk(guest, log):
+        start, dtb = abl_layout(STOCK_RAMDISK)
+        problems = tree_problems(guest, RAM_8G, (start, start + STOCK_RAMDISK),
+                                 b"in-tree console=ttyMSM0\0")
+        problem = expect_x0(log, 0x844da000)
+        if dtb != 0x844da000 or start != 0x846db000:
+            problems.append(f"layout {start:x} {dtb:x}")
+        saved = guest.path / "ramdisk.bin"
+        guest.qmp.cmd("pmemsave", val=start, size=STOCK_RAMDISK, filename=str(saved))
+        if saved.read_bytes() != ramdisk:
+            problems.append("ramdisk contents differ")
+        return "; ".join(problems + ([problem] if problem else []))
+
+    result = run_probe("abl", with_ramdisk, ramdisk=ramdisk, dtb=tree,
+                       fields={"cmdline": "console=ttyMSM0"})
+    if not result[0]:
+        return result
+
+    # A tree abl_sim.py already edited keeps its edits. Nothing else is appended.
+    seeds = ("00 " * 16).strip()
+    edited = compile_dts(MINIMAL_DTS.replace("chosen {", f'chosen {{\nbootargs = "from-abl-sim";\n'
+                                             f'rng-seed = [{seeds}];\nkaslr-seed = [{seeds}];')
+                         .replace("reg = <0 0x80000000 0 0>",
+                                  "reg = <0 0x80000000 0 0x80000000 1 0 1 0x80000000>"))
+    want = struct.pack(">QQQQ", 0x80000000, 0x80000000, 0x100000000, 0x180000000)
+    result = run_probe("abl", lambda guest, log: "; ".join(
+        tree_problems(guest, want, want_bootargs=b"from-abl-sim\0", seeds=(16, 16))), dtb=edited)
+    if not result[0]:
+        return result
+
+    # The real tree.
+    if FAJITA_DTB:
+        return run_probe("abl", lambda guest, log: "; ".join(tree_problems(guest, RAM_8G)),
+                         dtb=FAJITA_DTB.read_bytes())
+    return result
 
 
 def run_geni(index):
@@ -117,18 +218,16 @@ def nomap_tables():
 
 
 def trap_guest(ops, **guest_args):
-    """Runs a list of accesses and returns (exit status or None, stderr, log, guest log)."""
+    """Runs a list of accesses and returns (exit status or None, stderr, log, tree)."""
     blob = b"".join(struct.pack("<QQ", OP[op], addr) for op, addr in ops) + bytes(16)
-    guest = Guest("trap", limit=30, initrd=blob, **guest_args)
+    guest = Guest("trap", limit=30, ramdisk=blob, **guest_args)
     try:
         end = guest.wait_off()
         if end == "exited":
             return guest.proc.returncode, guest.stderr_text(), guest.serial_text(), None
         if end == "timeout":
             return "timeout", guest.stderr_text(), guest.serial_text(), None
-        dtb = guest.path / "loaded.dtb"
-        guest.qmp.cmd("pmemsave", val=0x83200000, size=4096, filename=str(dtb))
-        return None, guest.stderr_text(), guest.ram_log(), dtb.read_bytes()
+        return None, guest.stderr_text(), guest.ram_log(), guest.saved_dtb().read_bytes()
     finally:
         guest.close()
 
@@ -144,14 +243,19 @@ def expect_trap(op, addr, name, problems):
 def run_trap(_index):
     regions, windows = nomap_tables()
     problems = []
-    if len(regions) != 22 or sum(r[1] for r in regions) != 344297472:
-        problems.append(f"table has {len(regions)} regions, {sum(r[1] for r in regions)} bytes")
+    in_tree = [r for r in regions if not r[2].startswith("stock-")]
+    if len(in_tree) != 22 or sum(r[1] for r in in_tree) != 344297472:
+        problems.append(f"table has {len(in_tree)} regions, {sum(r[1] for r in in_tree)} bytes")
+    if (0x96500000, 0x1800000, "stock-pil-span@96500000") not in regions:
+        problems.append("stock's span is missing")
 
     # Both ends of every region. The framebuffer's region traps only past the buffer.
     jobs = []
     for base, size, name in regions:
         first = (0x9dda4000 if name.startswith("splash") else base)
-        jobs.append(("R8", first, name))
+        # The span's first byte is also mba's, and a report gives the tree's name.
+        if not name.startswith("stock-"):
+            jobs.append(("R8", first, name))
         jobs.append(("W8", base + size - 1, name))
     # Every kind of access. Many of these have no syndrome, which HVF can't emulate.
     hyp = regions[0]
@@ -164,12 +268,18 @@ def run_trap(_index):
                          (0xf5d03ffc, "rmtfs-region@f5b00000")]:
         jobs.append(("R32", addr, f"16 KiB padding beside {beside}"))
         jobs.append(("STP", addr & ~15, f"16 KiB padding beside {beside}"))
+    # Stock's map moves these up, past where mainline's regions end.
+    jobs.append(("W32", 0x97c00000, "stock-pil-span@96500000"))
+    jobs.append(("R32", 0x97cffffc, "stock-pil-span@96500000"))
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         reports = list(pool.map(lambda job: expect_trap(*job, problems), jobs))
 
     # RAM right beside every window stays RAM, and the framebuffer's region is RAM up
     # to the window.
     ops = [("RW32", 0x9d400000), ("RW32", FB_END - 4), ("RW32", 0x9dda4000 - 4)]
+    # Stock reserves these but doesn't mark them no-map, so they must not trap.
+    for base, size in [(0x9fff7000, 0x100000), (0xac200000, 0x100000), (0xac700000, 0xb00000)]:
+        ops += [("RW32", base), ("RW32", base + size - 4)]
     starts = {w[0] for w in windows}
     ends = {w[0] + w[1] for w in windows}
     for base, size, _ in windows:
@@ -187,23 +297,25 @@ def run_trap(_index):
         while struct.unpack_from(">QQ", dtb, offset) != (0, 0):
             reserved.append(struct.unpack_from(">QQ", dtb, offset))
             offset += 16
-        if reserved != [(0x8c417000, 0x1000), (0xf5d02000, 0x2000)]:
+        if reserved != [(0x8c417000, 0x1000), (0x97c00000, 0x100000), (0xf5d02000, 0x2000)]:
             problems.append(f"/memreserve/ is {reserved}")
 
-    # An image can't be placed in no-map memory. 35 MiB is ABL's limit, and ends there.
+    # ABL has no ramdisk limit of its own, just this budget: image_size plus the rounded
+    # ramdisk up to 0x537e000, 83.49 MiB. Past it, the DTB would land on the kernel.
+    probe_size = (PROBES / "trap.bin").stat().st_size
+    fits = ((0x537e000 - probe_size) & ~0xfff) - 0x1000
+    if refused(ramdisk=bytes(fits), image=PROBES / "trap.bin"):
+        problems.append(f"a {fits} byte ramdisk should fit")
+    error = refused(ramdisk=bytes(0x537e000), image=PROBES / "trap.bin")
+    if not error or "Not Enough space" not in error:
+        problems.append(f"an 83.49 MiB ramdisk: {error!r}")
     with tempfile.TemporaryDirectory(prefix="sdm845-") as tmp:
-        path = pathlib.Path(tmp)
-        dtb_file = path / "dtb"
-        dtb_file.write_bytes(minimal_dtb())
-        for mib, want_refused in [(35, False), (35 + 1, True)]:
-            initrd = path / f"initrd{mib}"
-            with open(initrd, "wb") as f:
-                f.truncate(mib << 20)
-            load = {"kernel": f"{PROBES}/trap.bin", "kernel_entry": "0x80080000", "dtb": str(dtb_file),
-                    "dtb_addr": "0x83200000", "initrd": str(initrd), "initrd_addr": "0x83400000"}
-            error = refused([], json.dumps(load))
-            if bool(error) != want_refused or (error and "overlaps no-map hyp-mem" not in error):
-                problems.append(f"{mib} MiB initrd: refused={error!r}, wanted {want_refused}")
+        big = pathlib.Path(tmp) / "big"
+        with open(big, "wb") as file:
+            file.truncate(0x537e000 + 0x1000)
+        error = refused(image=big)
+        if not error or "DTB header can get corrupted" not in error:
+            problems.append(f"an oversized Image: {error!r}")
 
     # A pair to ordinary MMIO can't be emulated. It gets a name, not an assert.
     status, stderr, _, _ = trap_guest([("LDP", 0xa84000)])
@@ -211,7 +323,7 @@ def run_trap(_index):
         problems.append(f"LDP to GENI: status {status}: {stderr!r}")
 
     # The monitor can look without tripping it.
-    guest = Guest("trap", limit=30, initrd=struct.pack("<QQ", OP["R8"], 0x80080000) + bytes(16))
+    guest = Guest("trap", limit=30, ramdisk=struct.pack("<QQ", OP["R8"], 0x80080000) + bytes(16))
     try:
         guest.wait_off()
         text = guest.qmp.cmd("human-monitor-command", **{"command-line": "xp /x 0x85700000"})
@@ -260,6 +372,16 @@ def run_scanout(index, results=None):
         guest.qmp.cmd("screendump", filename=str(shot))
         problem = problem or check_frame(shot, 0x40)
         guest.console.sendall(b"g")
+        # Autorefresh off: the guest painted a new frame, and the display must hold the old.
+        seen = guest.expect(b"PAINTED-3\n", seen)
+        guest.qmp.cmd("screendump", filename=str(shot))
+        problem = problem or check_frame(shot, 0x40)
+        guest.console.sendall(b"g")
+        # Autorefresh on again: the display follows memory.
+        seen = guest.expect(b"PAINTED-4\n", seen)
+        guest.qmp.cmd("screendump", filename=str(shot))
+        problem = problem or check_frame(shot, 0x80)
+        guest.console.sendall(b"g")
         end = guest.wait_off()
         log = guest.ram_log() if end == "off" else ""
         ok = end == "off" and "PROBE PASS scanout" in log and "FAIL" not in log and not problem
@@ -285,11 +407,13 @@ def main():
     args.results.mkdir(parents=True, exist_ok=True)
 
     if args.dtb:
-        generator = pathlib.Path(__file__).resolve().parent.parent / "gen-nomap.py"
+        global FAJITA_DTB
+        FAJITA_DTB = args.dtb
+        generator = pathlib.Path(__file__).resolve().parent.parent / "gen_nomap.py"
         fresh = subprocess.run([sys.executable, "-I", str(generator), str(args.dtb)],
                                capture_output=True, text=True, check=True).stdout
         if fresh != (QEMU.parent.parent / "hw/arm/sdm845-lite-nomap.h.inc").read_text():
-            print("the no-map table in the QEMU tree differs from gen-nomap.py's output")
+            print("the no-map table in the QEMU tree differs from gen_nomap.py's output")
             return 1
         print("no-map table matches", args.dtb.name)
 

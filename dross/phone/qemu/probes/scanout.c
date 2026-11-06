@@ -2,6 +2,9 @@
  * Step 4: the framebuffer at 0x9d400000 is real RAM and reaches the display.
  * Paints with store pairs and SIMD, which MMIO could not take under HVF, reads
  * back the same way, and test.py compares every pixel of a screendump.
+ *
+ * Autorefresh is assumed to be running at handoff, from XBL's config and code, not
+ * from a register read. The display must follow memory only while it runs.
  */
 #include "probe.h"
 
@@ -11,6 +14,7 @@ const char probe_name[] = "scanout";
 #define WIDTH 1080UL
 #define HEIGHT 2340UL
 #define STRIDE 4320UL
+#define AUTOREFRESH 0x0ae71030UL
 
 static u32 pixel(u64 x, u64 y, u32 alpha, u32 seed)
 {
@@ -94,5 +98,16 @@ void probe_main(u64 dtb, u64 x1, u64 x2, u64 x3)
     paint(0x00, 0x40);
     check_pairs(0x00, 0x40);
     puts_("PAINTED-2\n");
+    wait_for_harness();
+
+    /* With autorefresh off the panel keeps its last frame. */
+    check("autorefresh running at handoff, divider 1", RD32(AUTOREFRESH), 0x80000001);
+    WR32(AUTOREFRESH, 1);
+    paint(0xff, 0x80);
+    puts_("PAINTED-3\n");
+    wait_for_harness();
+
+    WR32(AUTOREFRESH, 0x80000001);
+    puts_("PAINTED-4\n");
     wait_for_harness();
 }

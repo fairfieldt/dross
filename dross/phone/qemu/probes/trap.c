@@ -7,7 +7,8 @@
 
 const char probe_name[] = "trap";
 
-#define OPS 0x83400000UL
+/* ABL puts the ramdisk this far above the DTB, whatever the ramdisk's size. */
+#define RAMDISK_ABOVE_DTB 0x201000UL
 
 enum {
     OP_END, OP_R8, OP_R16, OP_R32, OP_R64, OP_W8, OP_W16, OP_W32, OP_W64,
@@ -74,8 +75,8 @@ static void run_op(u64 op, u64 a)
 
 void probe_main(u64 dtb, u64 x1, u64 x2, u64 x3)
 {
-    (void)dtb; (void)x1; (void)x2; (void)x3;
-    for (u64 p = OPS; RD64(p); p += 16) {
+    (void)x1; (void)x2; (void)x3;
+    for (u64 p = dtb + RAMDISK_ABOVE_DTB; RD64(p); p += 16) {
         u64 op = RD64(p);
         u64 addr = RD64(p + 8);
 

@@ -49,30 +49,49 @@ class Qmp:
                 raise RuntimeError(f"{name}: {reply['error']}")
 
 
-def minimal_dtb():
-    """An empty FDT: the board loads a DTB without reading it."""
-    structure = struct.pack(">5I", 1, 0, 2, 9, 0)[:16]
-    off_struct = 40 + 16
-    total = off_struct + len(structure)
-    header = struct.pack(">10I", 0xd00dfeed, total, off_struct, total, 40, 17, 16, 0,
-                         0, len(structure))
-    return header + bytes(16) + structure
+MINIMAL_DTS = """/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    chosen {
+    };
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0 0x80000000 0 0>;
+    };
+};
+"""
+
+
+def compile_dts(text):
+    return subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb"], input=text.encode(),
+                          capture_output=True, check=True).stdout
+
+
+def abl_layout(ramdisk_size=0):
+    """Where OnePlus's ABL puts the ramdisk and DTB, in abl-findings.md section 1."""
+    ramdisk = 0x85600000 - (((ramdisk_size + 0xfff) & ~0xfff) + 0x1000)
+    return ramdisk, ramdisk - (0x200000 + 0x1000)
+
+
+def make_load_dir(path, image, dtb=None, ramdisk=None, fields=None):
+    """Lays out a directory as abl_sim.py writes one."""
+    os.symlink(image, path / "Image")
+    (path / "dtb").write_bytes(dtb if dtb is not None else compile_dts(MINIMAL_DTS))
+    if ramdisk is not None:
+        (path / "ramdisk").write_bytes(ramdisk)
+    (path / "load.json").write_text(json.dumps(fields or {}))
 
 
 class Guest:
     """A QEMU bounded by `timeout`, so nothing outlives a dead harness."""
 
-    def __init__(self, probe, args=(), limit=60, initrd=None, load=None, socket_console=False):
+    def __init__(self, probe, args=(), limit=60, ramdisk=None, dtb=None, fields=None,
+                 socket_console=False):
         self.dir = tempfile.TemporaryDirectory(prefix="sdm845-")
         self.path = pathlib.Path(self.dir.name)
-        (self.path / "dtb").write_bytes(minimal_dtb())
-        fields = {"kernel": str(PROBES / f"{probe}.bin"), "kernel_entry": "0x80080000",
-                  "dtb": "dtb", "dtb_addr": "0x83200000"}
-        if initrd is not None:
-            (self.path / "initrd").write_bytes(initrd)
-            fields.update(initrd="initrd", initrd_addr="0x83400000")
-        fields.update(load or {})
-        (self.path / "load.json").write_text(json.dumps(fields))
+        make_load_dir(self.path, PROBES / f"{probe}.bin", dtb, ramdisk, fields)
+        self.ramdisk_addr, self.dtb_addr = abl_layout(len(ramdisk) if ramdisk else 0)
         self.limit = limit
         self.deadline = time.time() + limit
         self.serial = self.path / "serial.txt"
@@ -139,6 +158,12 @@ class Guest:
         if magic != 0x31474f4c:
             return ""
         return data[8:8 + length].decode("latin-1")
+
+    def saved_dtb(self):
+        """Saves the tree the guest received, and returns the file."""
+        out = self.path / "received.dtb"
+        self.qmp.cmd("pmemsave", val=self.dtb_addr, size=0x201000, filename=str(out))
+        return out
 
     def serial_text(self):
         return self.serial.read_text(errors="replace") if self.serial.exists() else ""
