@@ -2,7 +2,7 @@
 use alloc::sync::Arc;
 use dross_abi::{Error, rights};
 use dross_rt::{Handle, sys};
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 #[derive(Clone, Copy, Debug)]
 pub struct Info {
     pub kind: u64,

@@ -80,13 +80,13 @@ fn main(boot: Handle) -> i32 {
         let worker = if mode != 0 {
             Some(
                 dross_rt::thread::spawn(u64::MAX, move || {
-                    let mut bytes = [0; 80];
+                    use dross_rt::abi::personality as wire;
+                    let mut bytes = [0; wire::CALL_BYTES];
                     let mut handles = [Handle(0)];
                     let (_, nh) =
                         sys::channel_read(service, &mut bytes, &mut handles, sys::after_ms(5000))
                             .unwrap();
                     assert_eq!(nh, 1);
-                    use dross_rt::abi::personality as wire;
                     match mode {
                         1 => sys::channel_write(handles[0], b"bad", &[]).unwrap(),
                         2 => sys::channel_write(
@@ -160,18 +160,78 @@ fn main(boot: Handle) -> i32 {
     launch_rights(image);
     copy_test(image);
     println!("personality: memory protocol and expired call capability passed");
+    next_test(image);
+    println!("personality: calls served without waking the caller passed");
     0
+}
+
+/// Copies through a stopped caller's reply channel leave it stopped, and PERSONALITY_NEXT tells the kernel's calls from
+/// anything else written to the service channel.
+fn next_test(image: Handle) {
+    use dross_rt::abi::{personality as wire, sys as number};
+    let (client, service) = sys::channel_create().unwrap();
+    let forger = sys::dup(client, rights::ALL).unwrap();
+    let worker = dross_rt::thread::spawn(u64::MAX, move || {
+        let mut bytes = alloc::vec![0; wire::CALL_BYTES];
+        let mut handles = [Handle(0); 2];
+        // A request anyone with the service channel could write is not the kernel's.
+        let (forged, theirs) = sys::channel_create().unwrap();
+        let request = wire::Request { number: 39, pid: 1, tid: 1, args: [0; 6] };
+        sys::channel_write(forger, &request.encode(), &[theirs]).unwrap();
+        let (n, nh, forwarded) = sys::personality_next(service, None, &mut bytes, &mut handles).unwrap();
+        assert_eq!((n, nh, forwarded), (wire::REQUEST_BYTES, 1, false));
+        let copy = |number: u64, reply: Handle, address: u64, value: &mut u64| {
+            sys::raw(number, [reply.0 as u64, address, value as *mut u64 as u64, 8, 0, 0])
+        };
+        let mut value = 0u64;
+        assert_eq!(copy(number::PERSONALITY_READ, handles[0], 4096, &mut value), Err(Error::WrongType));
+        sys::close(handles[0]).unwrap();
+        sys::close(forged).unwrap();
+        sys::close(forger).unwrap();
+        let (n, nh, forwarded) = sys::personality_next(service, None, &mut bytes, &mut handles).unwrap();
+        assert_eq!((n, nh, forwarded), (wire::CALL_BYTES, 1, true));
+        let request = wire::Request::decode(&bytes[..wire::REQUEST_BYTES]).unwrap();
+        assert_eq!(request.number, 1000);
+        let context = wire::decode_context(&bytes).unwrap();
+        assert_eq!((context[9], context[18]), (request.args[0], 0x23));
+        let reply = handles[0];
+        assert_eq!(copy(number::PERSONALITY_READ, reply, request.args[0], &mut value), Ok(8));
+        assert_eq!(value, 0x12345678);
+        value = 0xabcdef;
+        assert_eq!(copy(number::PERSONALITY_WRITE, reply, request.args[0], &mut value), Ok(8));
+        // Faults as a copy through the caller would, and the caller is still there for the next one.
+        assert_eq!(copy(number::PERSONALITY_READ, reply, 1, &mut value), Err(Error::InvalidArgs));
+        assert_eq!(copy(number::PERSONALITY_WRITE, reply, 1, &mut value), Err(Error::InvalidArgs));
+        let expired = sys::dup(reply, rights::ALL).unwrap();
+        let (_, nh, forwarded) = sys::personality_next(service, Some((reply, 0)), &mut bytes, &mut handles).unwrap();
+        assert!(forwarded);
+        assert_eq!(nh, 1);
+        // That the same thread has called again means the first call is over: its authority has gone.
+        assert_eq!(copy(number::PERSONALITY_READ, expired, request.args[0], &mut value), Err(Error::PeerClosed));
+        sys::close(expired).unwrap();
+        sys::channel_write(handles[0], &wire::header(wire::EXIT, 0, 1, 0), &[]).unwrap();
+        sys::close(handles[0]).unwrap();
+        sys::close(service).unwrap();
+    })
+    .unwrap();
+    let child = load_fixture(client, image, "c");
+    assert_eq!(sys::process_wait(child, sys::after_ms(10_000)).unwrap(), 0);
+    sys::close(child).unwrap();
+    sys::close(client).unwrap();
+    sys::thread_wait(worker, sys::after_ms(5000)).unwrap();
+    sys::close(worker).unwrap();
 }
 
 fn copy_test(image: Handle) {
     use dross_rt::abi::personality as wire;
     let (client, service) = sys::channel_create().unwrap();
     let worker = dross_rt::thread::spawn(u64::MAX, move || {
-        let mut bytes = [0; wire::REQUEST_BYTES];
+        let mut bytes = [0; wire::CALL_BYTES];
         let mut handles = [Handle(0)];
         let (n, nh) =
             sys::channel_read(service, &mut bytes, &mut handles, sys::after_ms(5000)).unwrap();
-        let req = wire::Request::decode(&bytes[..n]).unwrap();
+        assert_eq!(n, wire::CALL_BYTES);
+        let req = wire::Request::decode(&bytes[..wire::REQUEST_BYTES]).unwrap();
         assert_eq!(nh, 1);
         assert_eq!(req.number, 1000);
         let reply = handles[0];
@@ -400,10 +460,10 @@ fn execution_context(image: Handle) {
     .unwrap();
     let source = process.handle();
     let worker = dross_rt::thread::spawn(u64::MAX, move || {
-        let mut bytes = [0; wire::REQUEST_BYTES];
+        let mut bytes = [0; wire::CALL_BYTES];
         let mut handles = [Handle(0)];
         sys::channel_read(service, &mut bytes, &mut handles, sys::after_ms(5000)).unwrap();
-        let request = wire::Request::decode(&bytes).unwrap();
+        let request = wire::Request::decode(&bytes[..wire::REQUEST_BYTES]).unwrap();
         assert_eq!(request.number, 1001);
         let destination = request.args[0];
         sys::channel_write(handles[0], &wire::header(wire::COMPLETE, 0, 0, 0), &[]).unwrap();
@@ -411,7 +471,7 @@ fn execution_context(image: Handle) {
         sys::channel_write(notification, b"ready", &[]).unwrap();
         sys::close(notification).unwrap();
         sys::channel_read(service, &mut bytes, &mut handles, sys::after_ms(5000)).unwrap();
-        assert_eq!(wire::Request::decode(&bytes).unwrap().number, wire::UPCALL);
+        assert_eq!(wire::Request::decode(&bytes[..wire::REQUEST_BYTES]).unwrap().number, wire::UPCALL);
         let reply = handles[0];
         sys::channel_write(reply, &wire::header(wire::CAPTURE, 0, 0, 0), &[]).unwrap();
         let mut context_bytes = [0; 8 + 23 * 8];
@@ -486,10 +546,10 @@ fn execution_replace(image: Handle) {
     for bad in [true, false] {
         let (client, service) = sys::channel_create().unwrap();
         let worker = dross_rt::thread::spawn(u64::MAX, move || {
-            let mut bytes = [0; wire::REQUEST_BYTES];
+            let mut bytes = [0; wire::CALL_BYTES];
             let mut handles = [Handle(0)];
             sys::channel_read(service, &mut bytes, &mut handles, sys::after_ms(5000)).unwrap();
-            assert_eq!(wire::Request::decode(&bytes).unwrap().number, 1002);
+            assert_eq!(wire::Request::decode(&bytes[..wire::REQUEST_BYTES]).unwrap().number, 1002);
             let reply = Owned::new(handles[0]);
             let target = Owned::new(sys::process_create(None, None, "replacement", None).unwrap());
             let memory = Owned::new(sys::mem_create(4096, 0).unwrap());

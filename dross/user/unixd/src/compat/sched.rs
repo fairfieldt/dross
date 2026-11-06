@@ -4,7 +4,7 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use dross_abi::{Error, task};
 use dross_rt::{Handle, sys};
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitError {
     TimedOut,
@@ -163,6 +163,7 @@ impl Thread {
 }
 impl Drop for Thread {
     fn drop(&mut self) {
+        KNOWN.lock().remove(&self.tid);
         let _ = sys::close(self.handle);
     }
 }
@@ -175,41 +176,51 @@ struct Context {
     thread: Arc<Thread>,
     call: Arc<Call>,
 }
-static CONTEXTS: Mutex<BTreeMap<u64, Context>> = Mutex::new(BTreeMap::new());
+/// The call each worker thread is in, by the top of its stack: asking the kernel which thread this is, several times
+/// a call, took a good share of a fast call. Other threads' stacks are never inside a worker's.
+static CONTEXTS: Mutex<BTreeMap<u64, Option<Context>>> = Mutex::new(BTreeMap::new());
+const WORKER_STACK: u64 = dross_rt::thread::DEFAULT_STACK;
+#[inline]
+fn stack_pointer() -> u64 {
+    let here = 0u8;
+    core::ptr::addr_of!(here) as u64
+}
+/// Called at the base of a worker thread, which keeps its slot for its lifetime.
+pub fn register_worker() {
+    CONTEXTS.lock().insert(stack_pointer(), None);
+}
+fn with_context<R>(f: impl FnOnce(&mut Option<Context>) -> R) -> Option<R> {
+    let at = stack_pointer();
+    let mut contexts = CONTEXTS.lock();
+    let (&top, slot) = contexts.range_mut(at..).next()?;
+    (top - at < WORKER_STACK).then(|| f(slot))
+}
 pub struct ContextGuard {
-    id: u64,
+    _private: (),
 }
 impl Drop for ContextGuard {
     fn drop(&mut self) {
-        CONTEXTS.lock().remove(&self.id);
+        let left = with_context(Option::take);
+        // Outside the lock: these can be the last references.
+        drop(left);
     }
 }
 pub fn enter_context(thread: Arc<Thread>, call: Arc<Call>) -> ContextGuard {
-    let id = sys::thread_self();
-    assert!(
-        CONTEXTS
-            .lock()
-            .insert(id, Context { thread, call })
-            .is_none()
-    );
-    ContextGuard { id }
+    let free = with_context(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Context { thread, call });
+    });
+    assert!(free.is_some(), "guest call outside a worker");
+    ContextGuard { _private: () }
 }
 pub fn try_current() -> Option<Arc<Thread>> {
-    CONTEXTS
-        .lock()
-        .get(&sys::thread_self())
-        .map(|v| v.thread.clone())
+    with_context(|slot| slot.as_ref().map(|v| v.thread.clone())).flatten()
 }
 pub fn current() -> Arc<Thread> {
     try_current().expect("guest call context")
 }
 pub fn current_call() -> Arc<Call> {
-    CONTEXTS
-        .lock()
-        .get(&sys::thread_self())
-        .expect("guest call context")
-        .call
-        .clone()
+    with_context(|slot| slot.as_ref().map(|v| v.call.clone())).flatten().expect("guest call context")
 }
 pub fn try_current_process() -> Option<Arc<Process>> {
     try_current().and_then(|t| t.process.clone())
@@ -234,8 +245,14 @@ impl Drop for Sleeping {
         }
     }
 }
+/// Published threads by native identity, which the kernel never reuses.
+static KNOWN: Mutex<BTreeMap<u32, alloc::sync::Weak<Thread>>> = Mutex::new(BTreeMap::new());
 pub fn publish(thread: &Arc<Thread>) {
+    KNOWN.lock().insert(thread.tid, Arc::downgrade(thread));
     thread.ready.update(|v| *v = true);
+}
+pub fn known(tid: u32) -> Option<Arc<Thread>> {
+    KNOWN.lock().get(&tid).and_then(alloc::sync::Weak::upgrade)
 }
 pub fn pick_cpu() -> u32 {
     0
@@ -441,6 +458,13 @@ impl<T> WaitCell<T> {
         serial: Option<&Mutex<()>>,
         killable: bool,
     ) -> Result<R, WaitError> {
+        // Most waits are over at once, with no need for a waiter.
+        {
+            let _serialization = serial.map(Mutex::lock);
+            if let Some(value) = f(&mut self.inner.lock().0) {
+                return Ok(value);
+            }
+        }
         let guest = try_current();
         let local = if guest.is_none() {
             Some(Arc::new(LocalWaiter(

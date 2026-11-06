@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 
 use super::fs::{File, Kind, POLLERR, POLLHUP, POLLIN, POLLOUT};
 use super::*;

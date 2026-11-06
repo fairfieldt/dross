@@ -2,7 +2,7 @@ use crate::object::Cap;
 use alloc::sync::Arc;
 use dross_abi::Error;
 use dross_rt::{Handle, sys};
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 static SYSTEM: Mutex<Option<Arc<Cap>>> = Mutex::new(None);
 pub fn initialize(handle: Handle) -> Result<(), Error> {
     *SYSTEM.lock() = Some(Cap::adopt(handle)?);

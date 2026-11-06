@@ -33,7 +33,7 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     endpoints: Vec::new(),
     listeners: Vec::new(),
 });
-pub(super) fn mutation() -> spin::MutexGuard<'static, ()> {
+pub(super) fn mutation() -> crate::compat::lock::MutexGuard<'static, ()> {
     GRAPH.lock()
 }
 pub(super) fn endpoints(a: &Arc<Endpoint>, b: &Arc<Endpoint>) -> Result<(), Errno> {

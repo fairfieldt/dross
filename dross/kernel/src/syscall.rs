@@ -219,6 +219,74 @@ extern "C" fn syscall_dispatch(f: &mut Frame) {
     sched::preempt_point();
 }
 
+/// Copies for a forwarded call's stopped caller, with the authority of its reply channel.
+fn personality_copy(p: &Arc<Process>, a: [u64; 6], write: bool) -> R {
+    if a[3] > dross_abi::personality::MAX_COPY as u64 {
+        return Err(Error::InvalidArgs);
+    }
+    let reply = get_obj!(p.handles.lock(), a[0] as u32, Channel, rights::WRITE)?;
+    let caller = reply.caller()?;
+    let mut bytes = if write {
+        copy_in(p, a[2], a[3])?
+    } else {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(a[3] as usize).map_err(|_| Error::NoMemory)?;
+        bytes.resize(a[3] as usize, 0);
+        bytes
+    };
+    caller.aspace.copy_resident(a[1], &mut bytes, write)?;
+    if !write {
+        copy_out(p, a[2], &bytes)?;
+    }
+    Ok(a[3])
+}
+
+/// A service worker's one system call between forwarded calls that need nothing else.
+fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
+    use dross_abi::personality as wire;
+    let service = get_obj!(p.handles.lock(), a[0] as u32, Channel, rights::READ)?;
+    if a[1] != 0 {
+        let mut table = p.handles.lock();
+        let reply = get_obj!(table, a[1] as u32, Channel, rights::WRITE)?;
+        let entry = table.remove(a[1] as u32)?;
+        table.compact();
+        drop(table);
+        // The caller may have been killed meanwhile: then no one is waiting.
+        let _ = reply.write(Message::new(wire::header(wire::COMPLETE, a[2], 0, 0).to_vec(), Vec::new()));
+        drop(reply);
+        crate::ipc::closing(&entry);
+        drop(entry);
+    }
+    let (max_bytes, max_handles) = (a[4] as u32 as usize, ((a[4] >> 32) as usize).min(MSG_HANDLES));
+    // Reserved only now: a failure from here on leaves the call above finished.
+    let incoming = IncomingHandles::new(p.clone(), max_handles)?;
+    let m = loop {
+        match service.read(max_bytes, max_handles, u64::MAX) {
+            Ok(m) => break m,
+            Err(ReadError::Wait(e)) => return Err(wait_err(e)),
+            Err(ReadError::PeerClosed) => return Err(Error::PeerClosed),
+            // Too large to be a request, and it must not block the ones behind it.
+            Err(ReadError::TooSmall(..)) => drop(service.read(MSG_BYTES, MSG_HANDLES, 0)),
+        }
+    };
+    let (nb, nh) = (m.bytes.len(), m.handles.len());
+    if m.forwarded {
+        if let Some(Object::Channel(reply)) = m.handles.first().map(|e| &e.object) {
+            reply.accept();
+        }
+    }
+    copy_out(p, a[3], &m.bytes)?;
+    let mut ids = [0u8; MSG_HANDLES * 4];
+    for (out, id) in ids.chunks_exact_mut(4).zip(incoming.ids.iter()).take(nh) {
+        out.copy_from_slice(&id.to_le_bytes());
+    }
+    copy_out(p, a[5], &ids[..nh * 4])?;
+    let forwarded = if m.forwarded { wire::NEXT_FORWARDED } else { 0 };
+    let mut incoming = incoming;
+    incoming.publish(m.handles)?;
+    Ok(nb as u64 | (nh as u64) << 32 | forwarded)
+}
+
 fn dispatch(n: u64, a: [u64; 6]) -> R {
     let p = sched::current_process();
     let outputs = match n {
@@ -732,8 +800,8 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 table.compact();
                 entry
             };
+            crate::ipc::closing(&e);
             drop(e);
-            crate::ipc::collect_cycles();
             Ok(0)
         }
         sys::HANDLE_DUP => {
@@ -833,9 +901,10 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 rights::EXECUTE
             )?;
             drop(t);
+            // Not this CPU: a service worker runs on its caller's, and a thread never moves from where it starts.
             let thread = sched::spawn_snapshot(
                 target,
-                cpu::index(),
+                sched::pick_cpu(),
                 context.registers,
                 context.tls,
                 startup(&p, a[3])?,
@@ -1290,6 +1359,8 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             incoming.publish(m.handles)?;
             Ok(nb as u64 | (nh as u64) << 32)
         }
+        sys::PERSONALITY_READ | sys::PERSONALITY_WRITE => personality_copy(&p, a, n == sys::PERSONALITY_WRITE),
+        sys::PERSONALITY_NEXT => personality_next(&p, a),
         sys::CHANNEL_BIND => {
             let t = p.handles.lock();
             let ch = get_obj!(t, a[0] as u32, Channel, rights::READ)?;

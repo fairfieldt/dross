@@ -12,6 +12,15 @@ pub mod task;
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// (reply channel WRITE, caller address, &mut bytes, length): copy from the caller stopped behind a forwarded
+    /// call's reply channel, without waking it. WrongType asks for the copy through the caller instead.
+    pub const PERSONALITY_READ: u64 = 108;
+    /// (reply channel WRITE, caller address, &bytes, length): as PERSONALITY_READ, to the caller.
+    pub const PERSONALITY_WRITE: u64 = 109;
+    /// (service READ, reply channel WRITE or 0, value, &mut bytes, max bytes | max handles << 32, &mut handles): finish
+    /// a forwarded call with a value and close its channel, then take the next message; that accepts a forwarded call.
+    /// Returns bytes | handles << 32 | personality::NEXT_FORWARDED.
+    pub const PERSONALITY_NEXT: u64 = 110;
     /// (System READ, after identity, &mut task::Snapshot): next live task identity, or 0.
     pub const TASK_NEXT: u64 = 101;
     pub const PROCESS_SUPERVISOR: u64 = 100;

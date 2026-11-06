@@ -931,6 +931,10 @@ impl Memory {
 }
 
 impl Memory {
+    /// Whether this memory keeps other memory or a channel alive, which the cycle collector then has to follow.
+    pub(crate) fn has_children(&self) -> bool {
+        self._lease.is_some() || matches!(self.kind, Kind::Slice(..) | Kind::View(_) | Kind::Paged(_))
+    }
     pub(crate) fn visit_children(
         &self,
         mut memory: impl FnMut(&Arc<Memory>),

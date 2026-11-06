@@ -1,55 +1,79 @@
 //! Concurrent native dispatch for one Unix environment. Kernel requests provide
 //! identities and capabilities; this process owns all Unix interpretation.
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use dross_abi::{personality as wire, rights, Error};
 use dross_rt::{sys, Handle};
-use spin::Mutex;
-use crate::{account::Account, linux, loader::Owned, object::{Entry, Object}, process::Process, sched::{self, Thread}, Environment};
+use crate::compat::lock::Mutex;
+use crate::{account::Account, interrupts::Frame, linux, loader::Owned, object::{Entry, Object}, process::Process, sched::{self, Thread}, Environment};
 
 static ADOPTION: Mutex<()> = Mutex::new(());
+/// The most any request carries: SPAWN's.
+const MAX_HANDLES: usize = 6;
 
-struct Envelope { bytes: Vec<u8>, handles: Vec<Owned>, request: wire::Request }
-struct Work { jobs: VecDeque<Envelope>, idle: usize, stopping: bool }
-struct Queue { work: Mutex<Work>, wake: Owned, _environment: Arc<Environment> }
-impl Queue {
-    fn enqueue(self: &Arc<Self>, envelope: Envelope) -> Result<(), Error> {
-        let mut work = self.work.lock();
-        work.jobs.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        if work.jobs.len() + 1 > work.idle {
-            let queue = self.clone();
-            let worker = dross_rt::thread::spawn(u64::MAX, move || queue.worker())?;
-            let _ = sys::close(worker);
+struct Envelope<'a> { bytes: &'a [u8], handles: Vec<Owned>, request: wire::Request }
+#[repr(align(64))]
+struct Idle(AtomicUsize);
+/// Workers wait on the service channel themselves, since a call runs fastest on the caller's CPU, which the caller
+/// leaves to its worker when it blocks. Each CPU keeps one waiting, however many are in blocking calls.
+struct Pool { service: Owned, idle: Vec<Idle>, stopped: Owned, _environment: Arc<Environment> }
+impl Pool {
+    fn spawn(self: &Arc<Self>, cpu: usize) -> Result<(), Error> {
+        let pool = self.clone();
+        self.idle[cpu].0.fetch_add(1, Ordering::AcqRel);
+        match dross_rt::thread::spawn(cpu as u64, move || pool.worker(cpu)) {
+            Ok(worker) => { let _ = sys::close(worker); Ok(()) }
+            Err(error) => { self.idle[cpu].0.fetch_sub(1, Ordering::AcqRel); Err(error) }
         }
-        work.jobs.push_back(envelope); drop(work);
-        sys::notify_signal(self.wake.handle(), 1)
     }
-    fn worker(&self) {
+    fn worker(self: Arc<Self>, cpu: usize) {
+        sched::register_worker();
+        let mut bytes = alloc::vec![0; dross_abi::MSG_BYTES];
+        let mut handles = [Handle(0); MAX_HANDLES];
+        let mut finish = None;
         loop {
-            let envelope = {
-                let mut work = self.work.lock();
-                if let Some(envelope) = work.jobs.pop_front() {
-                    if !work.jobs.is_empty() { let _ = sys::notify_signal(self.wake.handle(), 1); }
-                    Some(envelope)
-                } else {
-                    if work.stopping { let _ = sys::notify_signal(self.wake.handle(), 1); return; }
-                    work.idle += 1; None
-                }
+            let next = sys::personality_next(self.service.handle(), finish.take(), &mut bytes, &mut handles);
+            let (n, nh, forwarded) = match next {
+                Ok(next) => next,
+                Err(Error::PeerClosed) => { let _ = sys::notify_signal(self.stopped.handle(), 1); return; }
+                // Out of something for now. The call above has been finished, and the next request can wait.
+                Err(_) => { sys::yield_now(); continue; }
             };
-            if let Some(envelope) = envelope { self.dispatch(envelope); }
-            else { let _ = sys::notify_wait(self.wake.handle(), u64::MAX); self.work.lock().idle -= 1; }
+            // Without this another worker may never come to take the request that ends this one's wait. A call that
+            // can't get one still runs, and those behind it time out as they would for a stopped service.
+            if self.idle[cpu].0.fetch_sub(1, Ordering::AcqRel) == 1 { let _ = self.spawn(cpu); }
+            finish = self.dispatch(&bytes[..n], &handles[..nh], forwarded);
+            self.idle[cpu].0.fetch_add(1, Ordering::AcqRel);
         }
     }
-    fn dispatch(&self, mut envelope: Envelope) {
-        let request = envelope.request;
-        let result = match request.number {
-            wire::SPAWN => self.spawn(&mut envelope),
-            wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH => self.control(&mut envelope),
-            wire::HANDLE_FD => self.import(&mut envelope),
-            _ => self.syscall(envelope),
+    fn dispatch(&self, bytes: &[u8], handles: &[Handle], forwarded: bool) -> Option<(Handle, u64)> {
+        let Some(request) = bytes.get(..wire::REQUEST_BYTES).and_then(wire::Request::decode) else {
+            for handle in handles { let _ = sys::close(*handle); }
+            return None;
         };
-        if let Err(error) = result { dross_rt::sys::log(&alloc::format!("unixd: request {} failed {:?}", request.number, error)); }
+        let mut owned = handles.iter().copied().map(Owned::new);
+        let result = if forwarded {
+            let Some(reply) = owned.next() else { return None };
+            self.syscall(reply, bytes, request, true)
+        } else {
+            let mut envelope = Envelope { bytes, handles: owned.collect(), request };
+            if request.number < wire::PUBLISH || matches!(request.number, wire::UPCALL | wire::FAULT) {
+                if let Some(reply) = envelope.handles.first() { let _ = sys::channel_write(reply.handle(), &wire::header(wire::ACCEPT, 0, 0, 0), &[]); }
+            }
+            match request.number {
+                wire::SPAWN => self.spawn_process(&mut envelope).map(|_| None),
+                wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH => self.control(&mut envelope).map(|_| None),
+                wire::HANDLE_FD => self.import(&mut envelope).map(|_| None),
+                _ if envelope.handles.len() == 1 && envelope.bytes.len() == wire::REQUEST_BYTES => self.syscall(envelope.handles.remove(0), bytes, request, false),
+                _ => Err(Error::InvalidArgs),
+            }
+        };
+        match result {
+            Ok(finish) => finish,
+            Err(error) => { dross_rt::sys::log(&alloc::format!("unixd: request {} failed {:?}", request.number, error)); None }
+        }
     }
-    fn spawn(&self, envelope: &mut Envelope) -> Result<(), Error> {
+    fn spawn_process(&self, envelope: &mut Envelope) -> Result<(), Error> {
         if !(4..=6).contains(&envelope.handles.len()) { return Err(Error::InvalidArgs); }
         let reply = envelope.handles.remove(0);
         let result = (|| {
@@ -186,16 +210,29 @@ impl Queue {
         }
         Ok(process)
     }
-    fn syscall(&self, mut envelope: Envelope) -> Result<(), Error> {
-        if envelope.handles.len() != 1 || envelope.bytes.len() != wire::REQUEST_BYTES { return Err(Error::InvalidArgs); }
-        let request = envelope.request;
-        let call = Arc::new(linux::call::Call::new(envelope.handles.remove(0).take(), request));
-        let (process_cap, thread_cap, account_cap) = call.identities().map_err(|_| Error::PeerClosed)?;
-        let process = self.adopt_identities(request, Owned::new(sys::dup(process_cap, rights::ALL)?), Owned::new(sys::dup(thread_cap, rights::ALL)?), Owned::new(sys::dup(account_cap, rights::ALL)?))?;
-        let thread = process.thread_with_tid(request.tid as u32).ok_or(Error::NotFound)?;
-        thread.await_ready();
+    /// A forwarded call from a thread already known here needs nothing from the stopped caller until it reads or
+    /// writes memory or takes a signal, and leaves the caller's context alone unless it says otherwise.
+    fn syscall(&self, reply: Owned, bytes: &[u8], request: wire::Request, forwarded: bool) -> Result<Option<(Handle, u64)>, Error> {
+        let call = Arc::new(linux::call::Call::new(reply.take(), request));
+        let known = if forwarded { sched::known(request.tid as u32).filter(|thread| thread.process.as_ref().is_some_and(|p| p.pid() as u64 == request.pid)) } else { None };
+        let thread = match known {
+            Some(thread) => thread,
+            None => {
+                let (process_cap, thread_cap, account_cap) = call.identities().map_err(|_| Error::PeerClosed)?;
+                let process = self.adopt_identities(request, Owned::new(sys::dup(process_cap, rights::ALL)?), Owned::new(sys::dup(thread_cap, rights::ALL)?), Owned::new(sys::dup(account_cap, rights::ALL)?))?;
+                let thread = process.thread_with_tid(request.tid as u32).ok_or(Error::NotFound)?;
+                thread.await_ready();
+                thread
+            }
+        };
+        let process = thread.process.clone().ok_or(Error::NotFound)?;
         let _context = sched::enter_context(thread.clone(), call.clone());
-        let mut frame = call.frame().map_err(|_| Error::PeerClosed)?;
+        let context = if forwarded { wire::decode_context(bytes) } else { None };
+        let mut frame = match &context {
+            Some(words) => Frame::from_words(words),
+            None => call.frame().map_err(|_| Error::PeerClosed)?,
+        };
+        let entered = frame;
         if request.number == wire::FAULT {
             let signal = match request.args[0] {
                 0 | 16 | 19 => 8, 6 => 4,
@@ -211,12 +248,20 @@ impl Queue {
         let replacing = call.replacing();
         if !call.completed() && !thread.killed() && !replacing { linux::unix::user_return(&mut frame); }
         if !call.completed() && !thread.killed() {
+            let tls = thread.fs_base.load(Ordering::Acquire);
+            if context.as_ref().is_some_and(|words| !replacing && words[22] == tls) {
+                // Only the result changed: the caller goes on with its own registers and FPU state.
+                let mut expected = entered;
+                expected.rax = frame.rax;
+                if expected.words() == frame.words() { return Ok(Some((call.release(), frame.rax))); }
+            }
             if replacing {
                 // Pending signals must observe the committed image, and a vfork
                 // parent may resume as soon as replacement is acknowledged.
                 if let Err(error) = sys::thread_interrupt(thread.handle()) { process.kill(-1); return Err(error); }
+                linux::unix::state(&process).vfork_ending.store(true, Ordering::Release);
             }
-            if call.finalize(&frame, thread.fs_base.load(core::sync::atomic::Ordering::Acquire)).is_err() {
+            if call.finalize(&frame, tls).is_err() {
                 if replacing { process.kill(-1); }
                 return Err(Error::PeerClosed);
             }
@@ -224,25 +269,16 @@ impl Queue {
         if call.replaced() {
             if let Some(gate) = linux::unix::state(&process).vfork.lock().take() { gate.update(|ready| *ready = true); }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
 pub fn run(service: Handle, environment: Environment) -> Result<(), Error> {
     let service = Owned::new(service);
     linux::set_hostname(&environment.hostname);
-    let queue = Arc::new(Queue { work: Mutex::new(Work { jobs: VecDeque::new(), idle: 0, stopping: false }), wake: Owned::new(sys::notify_create()?), _environment: Arc::new(environment) });
-    loop {
-        let mut bytes = alloc::vec![0; dross_abi::MSG_BYTES]; let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-        let (n, nh) = match sys::channel_read(service.handle(), &mut bytes, &mut handles, u64::MAX) {
-            Ok(value) => value,
-            Err(error) => { queue.work.lock().stopping = true; let _ = sys::notify_signal(queue.wake.handle(), 1); return Err(error); }
-        };
-        let owned = handles[..nh].iter().copied().map(Owned::new).collect::<Vec<_>>(); bytes.truncate(n);
-        let Some(request) = bytes.get(..wire::REQUEST_BYTES).and_then(wire::Request::decode) else { continue; };
-        if request.number < wire::PUBLISH || matches!(request.number, wire::UPCALL | wire::FAULT) {
-            if let Some(reply) = owned.first() { let _ = sys::channel_write(reply.handle(), &wire::header(wire::ACCEPT, 0, 0, 0), &[]); }
-        }
-        queue.enqueue(Envelope { bytes, handles: owned, request })?;
-    }
+    let idle = (0..sys::cpu_count()).map(|_| Idle(AtomicUsize::new(0))).collect();
+    let pool = Arc::new(Pool { service, idle, stopped: Owned::new(sys::notify_create()?), _environment: Arc::new(environment) });
+    for cpu in 0..pool.idle.len() { pool.spawn(cpu)?; }
+    sys::notify_wait(pool.stopped.handle(), u64::MAX)?;
+    Err(Error::PeerClosed)
 }

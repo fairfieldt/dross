@@ -4,8 +4,8 @@
 //! blocks, yields or exits, or at the end of an interrupt (timer, reschedule IPI) taken in user mode or idle.
 //!
 //! A CPU arms its timer only when something needs it: the end of the running thread's time slice when others
-//! are waiting, or the earliest deadline of a thread sleeping there. An idle CPU with no deadlines takes no
-//! timer interrupts.
+//! are waiting, or the earliest deadline of a thread sleeping there. An idle CPU with no deadlines takes at most
+//! one timer interrupt, for a deadline that went away.
 
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
@@ -20,8 +20,9 @@ use crate::cpu::{self, PerCpu};
 use crate::process::Process;
 use crate::{apic, interrupts, mem, time};
 
-/// 64 KiB: debug builds take a lot of stack in the system call paths.
-const KSTACK_PAGES: usize = 16;
+/// Debug builds take a lot of stack in the system call paths: 64 KiB of it left a few hundred bytes to spare when
+/// mapping memory. Optimized builds use far less.
+const KSTACK_PAGES: usize = if cfg!(debug_assertions) { 20 } else { 16 };
 /// Time slice when other threads wait for the CPU.
 const SLICE_NS: u64 = 10_000_000;
 
@@ -736,6 +737,8 @@ pub fn schedule() {
         State::Dead => {}
         s => panic!("current thread in state {s:?}"),
     }
+    // Whoever asked for this is at the front of the queue.
+    pc.sched.need_resched.store(false, Ordering::Release);
     let next = rq
         .queue
         .pop_front()
@@ -745,7 +748,11 @@ pub fn schedule() {
         arm_timer(&mut rq);
         return;
     }
-    rq.slice_end = cpu::rdtsc() + time::ns_to_tsc(SLICE_NS);
+    // Two threads handing the CPU to each other, like a caller and its server, stay at the front of the queue. The
+    // slice runs on through their switches, so that it ends for whoever else waits here.
+    if rq.queue.is_empty() || now >= rq.slice_end {
+        rq.slice_end = now + time::ns_to_tsc(SLICE_NS);
+    }
     arm_timer(&mut rq);
     if cur.state() == State::Dead {
         rq.reap = Some(cur.clone());
@@ -764,6 +771,10 @@ pub fn schedule() {
         }
         // SAFETY: a PML4 with the kernel half shared.
         unsafe { core::arch::asm!("mov cr3, {}", in(reg) cr3) };
+        // That flushed what this CPU cached of the space it left, which shootdowns can now pass by.
+        if let Some(p) = &cur.process {
+            p.aspace.unloaded_on(pc.index);
+        }
     }
     if let Some(p) = &next.process {
         // SAFETY: IA32_FS_BASE, the next thread's TLS pointer.
@@ -832,10 +843,8 @@ fn arm_timer(rq: &mut RunQueue) {
     if !rq.queue.is_empty() {
         at = at.min(rq.slice_end);
     }
-    if at == u64::MAX {
-        apic::timer_disarm();
-    } else {
-        apic::timer_arm(at);
+    if at != u64::MAX {
+        apic::timer_arm_by(at);
     }
 }
 
@@ -938,6 +947,10 @@ pub enum WaitError {
 /// told with the lock of what changed held.
 pub trait Waiter: Send + Sync {
     fn notify(self: Arc<Self>);
+    /// The CPU this waiter would run on, if it is a thread.
+    fn cpu(&self) -> Option<u32> {
+        None
+    }
     /// Keeps it told of changes even when it finds its answer ready: an edge-triggered registration.
     fn always(&self) -> bool {
         false
@@ -946,6 +959,9 @@ pub trait Waiter: Send + Sync {
 impl Waiter for Thread {
     fn notify(self: Arc<Self>) {
         wake(&self);
+    }
+    fn cpu(&self) -> Option<u32> {
+        Some(self.cpu)
     }
 }
 
@@ -996,6 +1012,23 @@ impl<T> WaitCell<T> {
         let r = f(&mut g.0);
         for t in g.1.drain(..) {
             t.notify();
+        }
+        r
+    }
+
+    /// Changes the state and wakes one waiter, for state any one of them can consume. One on this CPU runs as soon as
+    /// the caller blocks, with no interrupt to wake that CPU; otherwise the one that waited last has the warmest cache.
+    pub fn update_one<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut g = self.inner.lock();
+        let r = f(&mut g.0);
+        let here = cpu::this().index;
+        let chosen = g
+            .1
+            .iter()
+            .rposition(|t| t.cpu() == Some(here))
+            .or(g.1.len().checked_sub(1));
+        if let Some(chosen) = chosen {
+            g.1.swap_remove(chosen).notify();
         }
         r
     }

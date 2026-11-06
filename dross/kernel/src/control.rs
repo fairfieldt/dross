@@ -59,20 +59,13 @@ pub fn validate(context: &Context) -> Result<(), Error> {
     }
     Ok(())
 }
-pub fn encode(frame: &Frame) -> alloc::vec::Vec<u8> {
+pub fn encode(frame: &Frame, tls: u64, bytes: &mut alloc::vec::Vec<u8>) {
     // SAFETY: Frame is repr(C) and consists of exactly 22 initialized u64s.
     let words = unsafe { core::slice::from_raw_parts(frame as *const Frame as *const u64, 22) };
-    let mut bytes = words
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect::<alloc::vec::Vec<_>>();
-    bytes.extend_from_slice(
-        &sched::current()
-            .fs_base
-            .load(core::sync::atomic::Ordering::Relaxed)
-            .to_le_bytes(),
-    );
-    bytes
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&tls.to_le_bytes());
 }
 pub fn apply(frame: &mut Frame, context: &Context) {
     // SAFETY: the caller validated addresses, and selectors/privileged flags

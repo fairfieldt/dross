@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::AtomicU32;
 use crate::deadline::{Deadline, Duration};
 use crate::sys::{self, Handle};
-const STACK: u64 = 256 << 10;
+pub const DEFAULT_STACK: u64 = 256 << 10;
 /// Lets the kernel choose: the CPU with the fewest threads.
 pub const ANY_CPU: u64 = u64::MAX;
 
@@ -15,7 +15,7 @@ pub struct Options {
 }
 impl Default for Options {
     fn default() -> Self {
-        Self { cpu: ANY_CPU, stack_bytes: STACK }
+        Self { cpu: ANY_CPU, stack_bytes: DEFAULT_STACK }
     }
 }
 

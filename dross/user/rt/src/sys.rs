@@ -397,3 +397,10 @@ pub fn thread_interrupt(thread: Handle) -> Result<()> { syscall(n::THREAD_INTERR
 /// Low-level native escape for system services implementing typed capability protocols.
 #[doc(hidden)]
 pub fn raw(number: u64, arguments: [u64; 6]) -> Result<u64> { syscall(number, arguments) }
+/// Finish a forwarded call with `value` if there is one, then wait for the next message. Bytes, handles, and
+/// whether the kernel's forwarding path wrote it.
+pub fn personality_next(service: Handle, finish: Option<(Handle, u64)>, bytes: &mut [u8], handles: &mut [Handle]) -> Result<(usize, usize, bool)> {
+    let (reply, value) = finish.map_or((0, 0), |(reply, value)| (reply.0 as u64, value));
+    let result = syscall(n::PERSONALITY_NEXT, [service.0 as u64, reply, value, bytes.as_mut_ptr() as u64, bytes.len() as u64 | (handles.len() as u64) << 32, handles.as_mut_ptr() as u64])?;
+    Ok((result as u32 as usize, ((result >> 32) & 0xffff) as usize, result & dross_abi::personality::NEXT_FORWARDED != 0))
+}

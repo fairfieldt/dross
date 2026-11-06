@@ -74,6 +74,7 @@ assert result.returncode == 33, result.returncode
 assert 'checks passed' in log
 assert 'personality: concurrent calls' in log
 assert 'personality: server death' in log
+assert 'personality: calls served without waking' in log
 '''
 result = subprocess.run(['ssh', a.host, 'python3 -c ' + shlex.quote(script) + ' ' + str(a.smp)], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 (out / 'qemu.log').write_bytes(result.stdout)

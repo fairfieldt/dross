@@ -22,11 +22,13 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 
 pub struct State {
     pub registered: AtomicBool,
     pub vfork: Mutex<Option<Arc<WaitCell<bool>>>>,
+    /// The exec that ends a vfork is on its way: the next call, which only the new image can make, is free of its limits.
+    pub vfork_ending: AtomicBool,
     pub cwd: Mutex<String>,
     pub mask: AtomicU32,
     pub credentials: Mutex<Credentials>,
@@ -55,6 +57,7 @@ impl State {
         Self {
             registered: AtomicBool::new(false),
             vfork: Mutex::new(None),
+            vfork_ending: AtomicBool::new(false),
             cwd: Mutex::new(String::from("/")),
             mask: AtomicU32::new(0o022),
             credentials: Mutex::new(Credentials {
@@ -83,7 +86,7 @@ pub fn state(p: &Process) -> &State {
 }
 pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Option<R> {
     processes::track(p);
-    if state(p).vfork.lock().is_some() && matches!(n, 9..=12 | 25 | 56..=58) {
+    if !state(p).vfork_ending.load(Ordering::Acquire) && state(p).vfork.lock().is_some() && matches!(n, 9..=12 | 25 | 56..=58) {
         return Some(Err(ENOSYS));
     }
     if let Some(result) = processes::dispatch(p, frame, n, a) {

@@ -4,7 +4,7 @@ use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, Ordering};
 use dross_abi::{Error, event};
 use dross_rt::{Handle, sys};
-use spin::Mutex;
+use crate::compat::lock::Mutex;
 pub struct Timer {
     handle: Handle,
     callback: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,

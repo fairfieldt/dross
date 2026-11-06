@@ -1,9 +1,9 @@
 //! Syscall transport. Unix policy belongs to the server; native calls bypass it.
 use crate::{
     interrupts::Frame,
-    ipc::{ChannelEnd, Message},
+    ipc::{ChannelEnd, Message, ReadError},
     object::{Entry, Object},
-    sched,
+    sched::{self, WaitError},
 };
 use alloc::{sync::Arc, vec::Vec};
 use dross_abi::personality as wire;
@@ -36,24 +36,23 @@ fn forward(
         .lock()
         .clone()
         .unwrap_or_else(crate::account::current);
-    let (mine, theirs) = ChannelEnd::try_pair_in(budget.clone()).map_err(|_| ())?;
+    let me = sched::current();
+    let (mine, theirs) = ChannelEnd::try_call_pair(budget.clone(), p.clone()).map_err(|_| ())?;
     let req = wire::Request {
         number,
         pid: p.pid() as u64,
-        tid: sched::current().tid as u64,
+        tid: me.tid as u64,
         args: arguments.unwrap_or([
             frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
         ]),
     };
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(wire::CALL_BYTES).map_err(|_| ())?;
+    bytes.extend_from_slice(&req.encode());
+    let tls = me.fs_base.load(core::sync::atomic::Ordering::Relaxed);
+    crate::control::encode(frame, tls, &mut bytes);
     endpoint
-        .write(
-            Message::funded(
-                req.encode().to_vec(),
-                alloc::vec![Entry::new(Object::Channel(theirs))],
-                budget.clone(),
-            )
-            .map_err(|_| ())?,
-        )
+        .write(Message::forwarded(bytes, theirs, budget.clone()).map_err(|_| ())?)
         .map_err(|_| ())?;
     // Bounded even when a live server stops answering. A private reply channel
     // prevents late replies from being mistaken for a subsequent syscall.
@@ -61,14 +60,18 @@ fn forward(
     let deadline = crate::time::tsc_at_ns(deadline_ns);
     let mut accepted = false;
     loop {
-        let reply = mine
-            .read(
-                wire::HEADER_BYTES + wire::MAX_COPY,
-                2,
-                if accepted { u64::MAX } else { deadline },
-            )
-            .map_err(|_| ())?;
-        if !accepted && crate::time::now_ns() >= deadline_ns {
+        accepted = accepted || mine.accepted();
+        let reply = match mine.read(
+            wire::HEADER_BYTES + wire::MAX_COPY,
+            2,
+            if accepted { u64::MAX } else { deadline },
+        ) {
+            Ok(reply) => reply,
+            // PERSONALITY_NEXT took the request, without a message that would wake this thread.
+            Err(ReadError::Wait(WaitError::TimedOut)) if mine.accepted() => continue,
+            Err(_) => return Err(()),
+        };
+        if !accepted && !mine.accepted() && crate::time::now_ns() >= deadline_ns {
             return Err(());
         }
         let [op, value, address, length] = wire::decode_header(&reply.bytes).ok_or(())?;
@@ -91,7 +94,7 @@ fn forward(
                     return Err(());
                 }
                 if address == 0 && p.live_threads() > 1 {
-                    sched::current().kill();
+                    me.kill();
                 } else {
                     p.kill(value as i64);
                 }
@@ -107,8 +110,11 @@ fn forward(
                 }
                 let snapshot =
                     crate::control::Execution::capture_in(budget.clone()).map_err(|_| ())?;
-                let mut bytes = 0u64.to_le_bytes().to_vec();
-                bytes.extend_from_slice(&crate::control::encode(frame));
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(8 + wire::CONTEXT_BYTES).map_err(|_| ())?;
+                bytes.extend_from_slice(&0u64.to_le_bytes());
+                let tls = me.fs_base.load(core::sync::atomic::Ordering::Relaxed);
+                crate::control::encode(frame, tls, &mut bytes);
                 mine.write(
                     Message::funded(
                         bytes,
@@ -121,7 +127,7 @@ fn forward(
                                     | dross_abi::rights::TRANSFER
                             ),
                             Entry::new(Object::Process(p.clone())),
-                            Entry::new(Object::Thread(sched::current())),
+                            Entry::new(Object::Thread(me.clone())),
                             Entry::new(Object::Account(p.account.clone()))
                         ],
                         budget.clone(),
@@ -183,8 +189,7 @@ fn forward(
                         return Err(());
                     }
                     p.aspace.replace_from(&image.aspace);
-                    sched::current()
-                        .clear_tid
+                    me.clear_tid
                         .store(0, core::sync::atomic::Ordering::Relaxed);
                 }
                 if let Some(snapshot) = snapshot {
