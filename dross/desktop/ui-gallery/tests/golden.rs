@@ -143,11 +143,13 @@ const CONTROLS: &[Control] = &[
     Control { name: "menu-keyboard", width: 300, height: 190, build: menu_keyboard },
     Control { name: "menu-tall", width: 200, height: 90, build: menu_tall },
     Control { name: "tab-bar", width: 400, height: 50, build: tab_bar },
+    Control { name: "tool-button", width: 200, height: 40, build: tool_button },
     Control { name: "separator", width: 200, height: 40, build: separator },
     Control { name: "frame", width: 300, height: 130, build: frame },
     Control { name: "scroll", width: 400, height: 110, build: scroll },
     Control { name: "split", width: 400, height: 170, build: split },
     Control { name: "document", width: 420, height: 340, build: document },
+    Control { name: "tooltip", width: 300, height: 70, build: tooltip },
 ];
 
 /// A scene's window, and what a user can do to it.
@@ -387,6 +389,31 @@ fn tab_bar(s: &mut Stage) {
     s.ui.focus(bar);
 }
 
+const ARROW: Icon = Icon([
+    0x0000, 0x0000, 0x0100, 0x0300, 0x0700, 0x0F00, 0x1FFC, 0x3FFC, 0x1FFC, 0x0F00, 0x0700, 0x0300, 0x0100,
+    0x0000, 0x0000, 0x0000,
+]);
+
+const CORNER: Icon = Icon([
+    0x0000, 0x7F00, 0x7F00, 0x7F00, 0x7F00, 0x7F00, 0x7F00, 0x7F00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0000,
+]);
+
+fn tool_button(s: &mut Stage) {
+    let root = s.ui.root();
+    let row = s.ui.add(root, Row::new().padding(4).gap(2).rule_bottom());
+    s.ui.add(row, ToolButton::new(ARROW, m::undo()).mirrors());
+    let on = s.ui.add(row, ToolButton::new(ARROW, m::undo()).mirrors());
+    s.ui.update(on, |t, _| t.set_on(true));
+    s.ui.add(row, Separator::new());
+    let off = s.ui.add(row, ToolButton::new(ARROW, m::undo()).mirrors());
+    s.ui.set_enabled(off, false);
+    let pressed = s.ui.add(row, ToolButton::new(ARROW, m::undo()).mirrors());
+    // This picture doesn't point anywhere, so it stays the same way round.
+    s.ui.add(row, ToolButton::new(CORNER, m::save()));
+    s.press(pressed);
+}
+
 fn separator(s: &mut Stage) {
     let body = s.body();
     let row = s.ui.add(body, Row::new());
@@ -495,6 +522,15 @@ fn document(s: &mut Stage) {
     s.pointer((200, 70), false);
 }
 
+
+fn tooltip(s: &mut Stage) {
+    let root = s.ui.root();
+    let row = s.ui.add(root, Row::new().padding(4).gap(40));
+    s.ui.add(row, ToolButton::new(ARROW, m::undo()).shortcut("Cmd+Z"));
+    let rested = s.ui.add(row, ToolButton::new(ARROW, m::undo()).shortcut("Cmd+Z"));
+    s.ui.add(row, ToolButton::new(ARROW, m::undo()).shortcut("Cmd+Z"));
+    s.rest_on(rested);
+}
 
 fn text_with(paths: &[&str]) -> TextSystem {
     static LOADED: OnceLock<Mutex<std::collections::BTreeMap<String, &'static [u8]>>> = OnceLock::new();

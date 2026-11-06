@@ -76,6 +76,12 @@ tab-bar-en-XA-1x 400 50 d53e8f8f4394a706
 tab-bar-en-XA-2x 800 100 2ed866ed5c2987de
 tab-bar-ar-XB-1x 400 50 155324f5da9063bb
 tab-bar-ar-XB-2x 800 100 d25b91bede5152ed
+tool-button-en-1x 200 40 293a97d11879367d
+tool-button-en-2x 400 80 eec1ae01110443e2
+tool-button-en-XA-1x 200 40 293a97d11879367d
+tool-button-en-XA-2x 400 80 eec1ae01110443e2
+tool-button-ar-XB-1x 200 40 c131eade7fdc03e1
+tool-button-ar-XB-2x 400 80 96b54cec5f3990e2
 separator-en-1x 200 40 c64fa40f5f4aff9f
 separator-en-2x 400 80 d37c419f01f72746
 separator-en-XA-1x 200 40 3601311645dfe236
@@ -106,3 +112,9 @@ document-en-XA-1x 420 340 9347239a3012d564
 document-en-XA-2x 840 680 86b6d632feacb084
 document-ar-XB-1x 420 340 a39977b1242201f5
 document-ar-XB-2x 840 680 1e4bed6a704920ac
+tooltip-en-1x 300 70 5969fc5f5c721102
+tooltip-en-2x 600 140 7b595d734449bf73
+tooltip-en-XA-1x 300 70 c9a21ad89e3976df
+tooltip-en-XA-2x 600 140 1cb1833b83921d0c
+tooltip-ar-XB-1x 300 70 8b0d6e1634f72200
+tooltip-ar-XB-2x 600 140 ea7d5113edae4e11

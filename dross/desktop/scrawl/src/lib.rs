@@ -298,7 +298,10 @@ fn tool<B: Backend>(ui: &mut Ui<B>, row: Id<Row>, icon: Icon, label: Msg, comman
         UNDERLINE => "Cmd+U",
         _ => "",
     };
-    let id = ui.add(row, ToolButton::new(icon, label).shortcut(shortcut));
+    let button = ToolButton::new(icon, label).shortcut(shortcut);
+    // These two point the way time runs, which is the way the language reads.
+    let button = if matches!(command, UNDO | REDO) { button.mirrors() } else { button };
+    let id = ui.add(row, button);
     tools.push(Tool { id, command });
 }
 

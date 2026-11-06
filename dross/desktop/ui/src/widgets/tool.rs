@@ -22,6 +22,8 @@ pub struct ToolButton {
     tip: String,
     on: bool,
     pressed: bool,
+    mirrors: bool,
+    rtl: bool,
 }
 impl ToolButton {
     /// `label` names it for tests and assistive technology.
@@ -34,7 +36,14 @@ impl ToolButton {
             tip: String::new(),
             on: false,
             pressed: false,
+            mirrors: false,
+            rtl: false,
         }
+    }
+    /// Turns the picture around in a right-to-left language, as an arrow must and a check mark must not.
+    pub fn mirrors(mut self) -> Self {
+        self.mirrors = true;
+        self
     }
     /// Shown in its tooltip, for instance "Cmd+B". The program handles the keys.
     pub fn shortcut(mut self, shortcut: &'static str) -> Self {
@@ -51,6 +60,7 @@ impl ToolButton {
 }
 impl Widget for ToolButton {
     fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {
+        self.rtl = cx.direction() == crate::Dir::Rtl;
         if self.name.is_empty() {
             self.name = cx.format(&self.label);
             self.tip = self.name.clone();
@@ -77,7 +87,7 @@ impl Widget for ToolButton {
         let shift = i32::from(down);
         let (left, top) = ((w as i32 - 16) / 2 + shift, (h as i32 - 16) / 2 + shift);
         for (y, row) in self.icon.0.iter().enumerate() {
-            let mut bits = *row;
+            let mut bits = if self.mirrors && self.rtl { row.reverse_bits() } else { *row };
             let mut x = 0;
             while bits != 0 {
                 let skip = bits.leading_zeros() as i32;

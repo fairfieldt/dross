@@ -497,15 +497,17 @@ impl<B: Backend> Ui<B> {
             None => return,
         };
         let scale = self.shared.scale;
+        let rtl = self.shared.intl.direction() == oscar_intl::Dir::Rtl;
         let style = oscar_text::Style {
             size: self.shared.theme.text_size.saturating_mul(scale),
             locale: Some(&self.shared.language),
+            direction: if rtl { oscar_text::Direction::Rtl } else { oscar_text::Direction::Ltr },
             ..oscar_text::Style::default()
         };
         let layout = self.shared.text.layout(&text, &style, None);
         let width = layout.width().div_ceil(scale) + TIP_PAD_X * 2;
         let height = layout.height().div_ceil(scale) + TIP_PAD_Y * 2;
-        // Below the control, kept on screen.
+        // Below the control and from its starting side, kept on screen.
         let (x, y) = self.tree.origin(id.index);
         let control = self.tree.nodes[id.index as usize].rect;
         let below = y + control.h as i32 + 2;
@@ -514,7 +516,8 @@ impl<B: Backend> Ui<B> {
         } else {
             (y - height as i32 - 2).max(0)
         };
-        let tip_x = x.clamp(0, (self.width as i32 - width as i32).max(0));
+        let wanted = if rtl { x + control.w as i32 - width as i32 } else { x };
+        let tip_x = wanted.clamp(0, (self.width as i32 - width as i32).max(0));
         let rect = Rect::new(tip_x, tip_y, width, height);
         self.shared.add_damage(rect);
         self.tip = Some(Tip {
