@@ -224,6 +224,7 @@ and semantics.
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
 | `Ruler` | Inches over a page, with margin markers to drag |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers |
+| `Row::wrap` | Children flow onto more lines, as tall as that makes it at the width it's given. Mirrors |
 | Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
