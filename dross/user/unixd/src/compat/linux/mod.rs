@@ -401,6 +401,39 @@ fn mmap(p: &Process, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u
     })
 }
 
+/// Only MADV_DONTNEED does anything, and only to anonymous private memory, which reads as zeroes after it: jemalloc tries that
+/// when a program starts, and complains on stderr if it doesn't. Other memory stays as it is. A private copy of a file should go
+/// back to the file's contents and doesn't; no program has needed that.
+fn madvise(p: &Process, addr: u64, len: u64, advice: u64) -> R {
+    const MADV_DONTNEED: u64 = 4;
+    if addr % 4096 != 0 {
+        return Err(EINVAL);
+    }
+    if advice != MADV_DONTNEED {
+        return Ok(0);
+    }
+    let len = len.checked_add(4095).ok_or(EINVAL)? & !4095;
+    let end = addr.checked_add(len).ok_or(EINVAL)?;
+    let mut at = addr;
+    while at < end {
+        let Some((memory, _, flags, following)) = p.aspace.lookup_mapping(at) else {
+            break;
+        };
+        let n = following.min(end - at);
+        if n == 0 {
+            break;
+        }
+        if memory.is_paged() && flags & crate::paging::FORK_SHARED == 0 {
+            let fresh = Arc::new(crate::memory::Memory::anonymous_paged_preemptible(n).map_err(|_| ENOMEM)?);
+            p.aspace
+                .map_replace_restricted(fresh, 0, n, at, flags, vm::READ | vm::WRITE | vm::EXECUTE)
+                .map_err(|_| ENOMEM)?;
+        }
+        at += n;
+    }
+    Ok(0)
+}
+
 fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> R {
     const CLONE_VM: u64 = 0x100;
     const CLONE_THREAD: u64 = 0x10000;
@@ -573,10 +606,13 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             p.aspace.unmap_range(a[0], old).map_err(|_| EINVAL)?;
             Ok(at)
         }
-        26 | 28 | 149 | 150 | 151 | 152 => Ok(0),
+        28 => madvise(p, a[0], a[1], a[2]),
+        26 | 149 | 150 | 151 | 152 => Ok(0),
         // Threads and processes.
         56 => clone(p, f, a[0], a[1], a[2], a[3], a[4]),
         57 | 58 | 59 | 61 | 435 => Err(ENOSYS),
+        // perf_event_open: there are no counters to read, as on a Linux built without them.
+        298 => Err(ENOSYS),
         60 => {
             let me = sched::current();
             exit_thread(p, &me)

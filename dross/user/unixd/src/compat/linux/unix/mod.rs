@@ -90,7 +90,7 @@ pub fn state(p: &Process) -> &State {
 }
 pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Option<R> {
     processes::track(p);
-    if !state(p).vfork_ending.load(Ordering::Acquire) && state(p).vfork.lock().is_some() && matches!(n, 9..=12 | 25 | 56..=58) {
+    if !state(p).vfork_ending.load(Ordering::Acquire) && state(p).vfork.lock().is_some() && matches!(n, 9..=12 | 25 | 28 | 56..=58) {
         return Some(Err(ENOSYS));
     }
     if let Some(result) = processes::dispatch(p, frame, n, a) {

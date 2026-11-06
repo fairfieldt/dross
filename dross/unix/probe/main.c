@@ -149,6 +149,13 @@ static void fifo_checks(void) {
  check("mknod refuses a device",mknod("/tmp/device",S_IFCHR|0600,0)==-1&&errno==EPERM);
  check("a FIFO goes like a file",unlink(path)==0);
 }
+static void madvise_checks(void) {
+ size_t size=3*4096;char *m=mmap(0,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);check("madvise setup",m!=MAP_FAILED);memset(m,'A',size);
+ check("MADV_DONTNEED zeroes what it covers",madvise(m+4096,4096,MADV_DONTNEED)==0&&m[0]=='A'&&m[4096]==0&&m[8191]==0&&m[8192]=='A');
+ m[4096]='B';check("and it can be written again",m[4096]=='B'&&madvise(m,size,MADV_DONTNEED)==0&&!m[0]&&!m[4096]&&!m[8192]);munmap(m,size);
+ char *s=mmap(0,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);s[0]='A';check("MADV_DONTNEED leaves shared memory",madvise(s,4096,MADV_DONTNEED)==0&&s[0]=='A');munmap(s,4096);
+ check("madvise refuses an unaligned address",madvise(m+1,4096,MADV_DONTNEED)==-1&&errno==EINVAL);
+}
 static void usage_checks(void) {
  pid_t child=fork();if(!child){pid_t inner=fork();if(!inner){for(volatile long i=0;i<100000000;i++);_exit(0);}wait(0);_exit(0);}
  struct rusage used={0},all={0};int status;
@@ -213,7 +220,7 @@ int main(int argc,char **argv) {
 #else
  check("dynamic linker as a command",run("/lib/ld-musl-x86_64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
 #endif
- flock_checks();network_checks();namespace_checks();directory_checks();fifo_checks();usage_checks();
+ flock_checks();network_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
  check("missing executable",run("/does-not-exist")==127);
  check("host key provisioning",run("/usr/sbin/dropbearconvert openssh dropbear /etc/test-hostkey /etc/dropbear/hostkey")==0);
  pid_t server=fork();if(!server){execl("/usr/sbin/dropbear","dropbear","-F","-r","/etc/dropbear/hostkey","-p","22",(char*)0);_exit(127);}
