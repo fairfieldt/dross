@@ -8,6 +8,9 @@ use rv_net::{
     Gem, Hardware, diagnostic,
     native::{Native, parse_mac, read_bootstrap},
 };
+/// Frames waiting for a channel or for the ring, each way.
+const QUEUE: usize = 64;
+const RX_BATCH: usize = 64;
 dross_rt::main!(main);
 fn main(channel: Handle) -> i32 {
     let (boot, system) = read_bootstrap(channel).expect("GEM bootstrap");
@@ -124,7 +127,7 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
             let changed = gem.update_link()?;
             next_link = sys::after_ms(250);
             if changed && endpoint.is_some() {
-                if received.len() == 32 {
+                if received.len() == QUEUE {
                     received.pop_back();
                 }
                 received.push_back(encode(Packet::Link(gem.negotiated.link)).unwrap());
@@ -137,8 +140,8 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
             outgoing.clear();
         }
         if let Some(channel) = endpoint {
-            for _ in 0..32 {
-                if outgoing.len() == 32 {
+            for _ in 0..QUEUE {
+                if outgoing.len() == QUEUE {
                     break;
                 }
                 match sys::channel_read(channel, &mut buffer, &mut [], 0) {
@@ -164,18 +167,20 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
             gem.send(&arp)?;
         }
         gem.reap()?;
-        for _ in 0..16 {
-            if endpoint.is_some() && received.len() == 32 {
+        let mut moved = false;
+        for _ in 0..RX_BATCH {
+            if endpoint.is_some() && received.len() == QUEUE {
                 break;
             }
             let Some(n) = gem.receive(&mut frame)? else {
                 break;
             };
+            moved = true;
             if endpoint.is_some() {
                 received.push_back(encode(Packet::Frame(&frame[..n])).unwrap());
             } else if let Some(ip) = ip {
                 if let Some(n) = diagnostic::reply(&mut frame[..n], gem.identity.mac, ip) {
-                    if outgoing.len() < 32 {
+                    if outgoing.len() < QUEUE {
                         outgoing.push_back(frame[..n].to_vec());
                     }
                 }
@@ -185,12 +190,17 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
             match gem.send(frame) {
                 Ok(()) => {
                     outgoing.pop_front();
+                    moved = true;
                 }
                 Err(rv_net::Error::QueueFull) => break,
                 Err(e) => return Err(e),
             }
         }
-        thread::sleep(Duration::from_nanos(1_000_000));
+        if moved {
+            sys::yield_now();
+        } else {
+            thread::sleep(Duration::from_nanos(1_000_000));
+        }
     }
     // Bounded completion before halt makes a diagnostic TX count meaningful.
     let end = sys::after_ms(250);

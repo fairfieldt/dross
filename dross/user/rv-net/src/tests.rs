@@ -186,7 +186,7 @@ fn rings_use_32bit_addresses_wrap_and_no_offloads() {
     assert_eq!(m.read(reg::NCFGR) & (3 << 21), 2 << 21);
     assert_eq!(m.read(reg::NCFGR) & (1 << 10), 1 << 10);
     assert_eq!(m.read(reg::RBQP), 0x90000000);
-    assert_eq!(m.read(reg::TBQP), 0x90000100);
+    assert_eq!(m.read(reg::TBQP), 0x90000000 + TX_DESC as u32);
 }
 #[test]
 fn tx_bounded_ring_completion_timeout_and_error() {

@@ -40,10 +40,12 @@ pub mod reg {
     pub const WRAP: u32 = 1 << 30;
     pub const LAST: u32 = 1 << 15;
 }
-pub const RX_COUNT: usize = 16;
-pub const TX_COUNT: usize = 8;
+/// Comfortably more than two TCP windows of full frames, which at 12 us each arrive faster than the driver can always
+/// be looking: 16 lost more frames than it received, in results/rv64-net-20261106/logs/baseline.log.
+pub const RX_COUNT: usize = 256;
+pub const TX_COUNT: usize = 64;
 pub const RX_DESC: usize = 0;
-pub const TX_DESC: usize = 256;
+pub const TX_DESC: usize = 2048;
 pub const RX_DATA: usize = 4096;
 pub const BUFFER: usize = 2048;
 pub const TX_DATA: usize = RX_DATA + RX_COUNT * BUFFER;
