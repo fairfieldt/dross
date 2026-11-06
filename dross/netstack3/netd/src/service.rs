@@ -705,6 +705,9 @@ pub fn run(boot: Handle) -> Result<(), Error> {
                                 changed = true;
                                 c.refresh(&mut daemon.engine);
                                 crate::legacy::publish(&mut c);
+                                // Again after the answer: a new observer of what is already so has an event to send,
+                                // and nothing else about it has changed to bring it up.
+                                daemon.connections.touch(slot);
                             }
                         }
                         // Now: later would mean another wake and a registration for writing, per request.

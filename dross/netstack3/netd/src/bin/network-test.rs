@@ -358,8 +358,9 @@ fn run(boot: Handle) -> Result<(), Failure> {
         "listener engine readiness event",
     )?;
     listener.rearm(&mut watch, deadline)?;
+    // Soon, with nothing else going on to wake the service: it has to send this as it answers.
     check(
-        watch.receive(deadline)?.signals & signals::ACCEPTABLE != 0,
+        watch.receive(Deadline::from_now(Duration::from_millis(200)))?.signals & signals::ACCEPTABLE != 0,
         "ready rearm immediate",
     )?;
     let mut server = loop {
@@ -470,6 +471,17 @@ fn run(boot: Handle) -> Result<(), Failure> {
         probe.receive(deadline)?.signals & signals::WRITABLE != 0,
         "helper watch cleaned before reobserve",
     )?;
+    // What `read_wait` does when data arrives just after a read finds none: an observer of what is already so, with the
+    // connection quiet by then, so that nothing else wakes the service to send its event.
+    client.write(b"q", deadline)?;
+    dross_rt::thread::sleep(Duration::from_millis(500));
+    let mut already = server.observe(signals::READABLE, 47, deadline)?;
+    check(
+        already.receive(Deadline::from_now(Duration::from_millis(200)))?.signals & signals::READABLE != 0,
+        "observer of what is already so",
+    )?;
+    server.cancel(&mut already, deadline)?;
+    check(matches!(server.read(8, deadline)?, ReadResult::Data(d) if d.bytes() == b"q"), "observed data")?;
     client.cancel(&mut probe, deadline)?;
     client.abort(deadline)?;
     check(client.is_retired(), "abort retires local control")?;
