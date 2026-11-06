@@ -1,5 +1,4 @@
 use super::*;
-use oscar_desktop::protocol::{Key, Mods};
 fn connection(id: Client) -> Connection {
     // No host/native syscalls: the injected transport is the only sender,
     // and a zero placeholder prevents the test connection's Drop closing.
@@ -275,14 +274,16 @@ fn a_slow_client_holds_only_the_latest_position_and_stays_connected() {
     assert_eq!(sent, [Input::Pointer { x: 1999, y: 0, down: false }]);
 }
 #[test]
-fn presses_and_keys_keep_their_order_past_held_motion() {
+fn presses_and_other_input_keep_their_order_past_held_motion() {
     let mut clients = vec![connection(1)];
     let mut sent = Vec::new();
     let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
         sent.push(sent_input(bytes));
         Ok(())
     };
-    let key = Delivery { client: 1, packet: Packet::new(0, 7, Message::Input(Input::Key { key: Key::Enter, mods: Mods(0) })) };
+    // Any input that isn't the pointer: this one's shape doesn't change with the keyboard's.
+    let other = Input::Gamepad { buttons: 1, axes: [0; 6] };
+    let key = Delivery { client: 1, packet: Packet::new(0, 7, Message::Input(other)) };
     queue_with(&mut clients, vec![pointer(1, 7, 1, false), pointer(1, 7, 2, false)], &mut send);
     queue_with(&mut clients, vec![pointer(1, 7, 3, true), key, pointer(1, 7, 4, true), pointer(1, 7, 5, false)], &mut send);
     flush_with(&mut clients[0], &mut send);
@@ -290,7 +291,7 @@ fn presses_and_keys_keep_their_order_past_held_motion() {
     // The press and release carry their positions; motion before each of them has nothing left to say.
     assert_eq!(sent, [
         Input::Pointer { x: 3, y: 0, down: true },
-        Input::Key { key: Key::Enter, mods: Mods(0) },
+        other,
         Input::Pointer { x: 5, y: 0, down: false },
     ]);
     assert!(clients[0].motion.is_empty());
