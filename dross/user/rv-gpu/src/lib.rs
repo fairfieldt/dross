@@ -474,6 +474,16 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         "EDID checksum"
     );
     println!("rv-gpu: native HDMI EDID read PASS");
+    if edid[126] > 0 {
+        match atom::ddc::read_cta_extension(&i2c, &mut hardware, line) {
+            Ok(cta) => {
+                for (i, chunk) in cta.chunks_exact(16).enumerate() {
+                    println!("rv-gpu: CTA {:02x} {:02x?}", i * 16, chunk);
+                }
+            }
+            Err(error) => println!("rv-gpu: CTA read unavailable: {error:?}"),
+        }
+    }
     let mode = atom::display::Timing::preferred(&edid).expect("EDID preferred timing");
     let pitch = (mode.width as u32 + 63) & !63;
     let bytes = (pitch as u64 * mode.height as u64 * 4 + 4095) & !4095;
