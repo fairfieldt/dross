@@ -53,7 +53,7 @@ session supervisor
 | --- | --- |
 | `core/src/protocol.rs` | Versioned packets, exact length checking, bounded uploads and typed input |
 | `core/src/canvas.rs` | Clipped XRGB8888 surfaces, text rasterization, blitting |
-| `core/src/server.rs` | Window ownership, quotas, staging/presentation, focus, stacking, decoration, drag, input capture and composition |
+| `core/src/server.rs` | Window ownership, quotas, staging/presentation, focus, stacking, related and modal windows, decoration, drag, input capture and composition |
 | `text/` | Unicode text: fonts from memory, shaping, bidi, line breaking, truncation, glyph masks and cache |
 | `text-native/` | Fonts as memory objects on dross; a check that renders the text corpus there |
 | `fonts/` | Noto fonts for the interface, TeX Gyre and IBM Plex Mono for documents, and their licenses; `fetch.sh` downloads the CJK fonts to `fonts/cjk`, as they are too large to track |

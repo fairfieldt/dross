@@ -201,6 +201,8 @@ pub enum DefaultRole {
     Default,
     /// Escape activates it.
     Cancel,
+    /// Enter and Escape both do, for a button that's the only choice or the safe one.
+    Both,
 }
 
 /// A control that can hold others, so `Ui::add` can check its parent at compile time.

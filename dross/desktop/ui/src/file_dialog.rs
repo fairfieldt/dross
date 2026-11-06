@@ -1,7 +1,8 @@
-//! Choosing a file to open or to save to, in a window of its own. The program reads the directories and does the opening:
-//! this holds the list, and says what the user asked for.
+//! Choosing a file to open or to save to, in a window of its own, which the program opens with `Ui::open_child` as
+//! `Relation::Modal`. The program reads the directories and does the opening: this holds the list, and says what the user
+//! asked for.
 use crate::{
-    Backend, Event, Id, Msg, Ui, m,
+    Alert, Answer, Backend, Event, Id, Msg, OpenDialog, Ui, m,
     widgets::{Align, Button, Column, Frame, Label, List, ListRow, Row, Scroll, TextArea},
 };
 use alloc::{format, string::String, vec::Vec};
@@ -32,8 +33,6 @@ pub struct FileDialog {
     list: Id<List>,
     confirm: Id<Button>,
     cancel: Id<Button>,
-    /// What the main button says.
-    action: Msg,
     folder: String,
     rows: Vec<FileEntry>,
     /// The only files shown, by extension in lower case. Empty shows them all.
@@ -41,8 +40,8 @@ pub struct FileDialog {
     saving: bool,
     /// When saving, the file that's the document's own, which needs no asking.
     own: Option<String>,
-    /// The file the user was asked about replacing.
-    asked: Option<String>,
+    /// Asking the user about replacing this file.
+    asked: Option<(OpenDialog, String)>,
 }
 
 impl FileDialog {
@@ -66,9 +65,8 @@ impl FileDialog {
     }
 
     /// Says this on the main button instead.
-    pub fn action<B: Backend>(mut self, window: &mut Ui<B>, action: Msg) -> Self {
-        window.update(self.confirm, |button, _| button.set_message(action.clone()));
-        self.action = action;
+    pub fn action<B: Backend>(self, window: &mut Ui<B>, action: Msg) -> Self {
+        window.update(self.confirm, |button, _| button.set_message(action));
         self
     }
 
@@ -86,7 +84,7 @@ impl FileDialog {
         let list = window.add(scroll, List::new());
         let right = window.add(row, Column::new().gap(4));
         window.set_min_size(right, 96, 0);
-        let confirm = window.add(right, Button::new(action.clone()).default());
+        let confirm = window.add(right, Button::new(action).default());
         let cancel = window.add(right, Button::new(m::cancel()).cancel());
         window.focus(field);
         Self {
@@ -96,7 +94,6 @@ impl FileDialog {
             list,
             confirm,
             cancel,
-            action,
             folder: String::new(),
             rows: Vec::new(),
             only: &[],
@@ -147,12 +144,18 @@ impl FileDialog {
         });
         self.folder = String::from(folder);
         self.rows = entries;
-        self.stop_asking(window);
+        self.show_place(window);
         window.focus(self.field);
     }
 
     /// Takes the window's event, and says what the user asked for, if anything.
     pub fn handle<B: Backend>(&mut self, window: &mut Ui<B>, event: &Event) -> Option<FileChoice> {
+        if let Some((alert, _)) = &self.asked
+            && let Some(answer) = alert.handle(event)
+        {
+            let (_, path) = self.asked.take()?;
+            return (answer == Answer::Confirm).then_some(FileChoice::Chosen(path));
+        }
         match *event {
             Event::RowChosen(id, row) if id == self.list => {
                 let entry = self.rows.get(row)?;
@@ -165,7 +168,7 @@ impl FileDialog {
                 if let Some(name) = name {
                     window.update(self.field, |field, cx| field.set_text(cx, name));
                 }
-                self.stop_asking(window);
+                self.show_place(window);
                 None
             }
             Event::RowActivated(id, row) if id == self.list => {
@@ -175,10 +178,10 @@ impl FileDialog {
                 }
                 self.choose(window, &entry.name.clone())
             }
-            // Typing is about the name, not the row or the question.
+            // Typing is about the name, not the row.
             Event::Changed(id) if id == self.field => {
                 window.update(self.list, |list, _| list.select(None));
-                self.stop_asking(window);
+                self.show_place(window);
                 None
             }
             Event::Submitted(id) if id == self.field => self.submit(window),
@@ -213,6 +216,10 @@ impl FileDialog {
 
     /// Uses this name, unless it's a folder, or it would replace a file the user hasn't agreed to.
     fn choose<B: Backend>(&mut self, window: &mut Ui<B>, name: &str) -> Option<FileChoice> {
+        // Enter again before the question appeared.
+        if self.asked.is_some() {
+            return None;
+        }
         let name = if self.saving { Self::one_extension(name) } else { name };
         // A leading slash starts from the top.
         let path = name.strip_prefix('/').map_or_else(|| self.path_of(name), String::from);
@@ -221,24 +228,25 @@ impl FileDialog {
         }
         let replaces = self.saving
             && self.rows.iter().any(|entry| !entry.is_directory && entry.name == name)
-            && self.own.as_deref() != Some(path.as_str())
-            && self.asked.as_deref() != Some(path.as_str());
+            && self.own.as_deref() != Some(path.as_str());
         if replaces {
             let shown = clean::identifier(name);
-            window.update(self.place, |place, _| place.set_message(m::replace_prompt(shown.as_ref())));
-            window.update(self.confirm, |button, _| button.set_message(m::replace_file()));
-            self.asked = Some(path);
+            let question = Alert::new(m::replace_title(), m::replace_prompt(shown.as_ref())).destructive(m::replace_file());
+            match question.open(window) {
+                Ok(alert) => self.asked = Some((alert, path)),
+                // Nothing's replaced without asking.
+                Err(_) => {
+                    window.update(self.place, |place, _| place.set_message(m::no_room()));
+                }
+            }
             return None;
         }
         Some(FileChoice::Chosen(path))
     }
 
-    fn stop_asking<B: Backend>(&mut self, window: &mut Ui<B>) {
-        self.asked = None;
+    fn show_place<B: Backend>(&self, window: &mut Ui<B>) {
         let place = format!("/{}", clean::identifier(&self.folder));
-        let action = self.action.clone();
         window.update(self.place, |label, _| label.set_message(m::folder_path(place)));
-        window.update(self.confirm, |button, _| button.set_message(action));
     }
 
     /// Which bytes of a path are the file's name, without its directory or extension.

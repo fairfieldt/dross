@@ -23,7 +23,7 @@ use doc::{Alignment, Attr, Block, Kind, Length, Marker, Page, Style};
 use model::{Level, Model, Selection};
 use oscar_text::{Align as TextAlign, Span, Truncate, clean};
 use oscar_ui::{
-    Backend, Event, FileDialog, Id, Key, Mods, Msg, Ui,
+    Alert, Answer, Backend, Event, FileDialog, Id, Key, Mods, Msg, OpenDialog, Ui,
     widgets::{
         Align, Button, Column, Frame, Icon, Label, MenuBar, MenuEntry, MenuItem, Picture, Place, RichBlock,
         RichColors, RichContent, RichEdit, RichEditor, Row, Ruler, Scroll, Select, Separator, Sheet,
@@ -108,7 +108,7 @@ const SUGGESTION: u32 = 100;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Open(String),
-    /// Opens this window, closing any other tool's, and answers with `tool_opened` or `tool_refused`.
+    /// Closes any tool's window, and opens this one with `open_tool`.
     OpenTool(ToolKind),
     /// Lists this directory, "" being the top, and answers with `files_listed`.
     ListFiles(String),
@@ -182,8 +182,14 @@ enum Prompt {
 
 const STATUS_PAGE: usize = 0;
 const PROMPT_PAGE: usize = 1;
-const CONFIRM_PAGE: usize = 2;
-const RESTORE_PAGE: usize = 3;
+
+/// What an open alert is asking about.
+enum Question {
+    /// Losing unsaved changes, for this.
+    Discard(After),
+    /// Taking this text, autosaved last time, into the document.
+    Restore(String),
+}
 
 /// The toolbar's buttons and what each does.
 struct Tool {
@@ -236,17 +242,11 @@ pub struct Scrawl {
     prompt_field: Id<TextArea>,
     prompt_ok: Id<Button>,
     prompt_cancel: Id<Button>,
-    discard: Id<Button>,
-    keep: Id<Button>,
-    restore: Id<Button>,
-    start_over: Id<Button>,
     prompt: Option<Prompt>,
-    after: Option<After>,
+    asking: Option<(OpenDialog, Question)>,
     path: Option<String>,
     /// The text as last opened or saved.
     saved: String,
-    /// Autosaved text waiting for the user's answer.
-    waiting_restore: Option<String>,
     changed: bool,
     requests: Vec<Request>,
     pub closed: bool,
@@ -481,18 +481,6 @@ impl Scrawl {
         let prompt_cancel = ui.add(prompt_row, Button::new(m::cancel()).cancel());
         let prompt_ok = ui.add(prompt_row, Button::new(m::ok()));
 
-        let confirm = ui.add(foot, Row::new().padding(4).gap(6).align(Align::Center).rule_top());
-        let question = ui.add(confirm, Label::new(m::unsaved()));
-        ui.set_flex(question, 1);
-        let keep = ui.add(confirm, Button::new(m::cancel()));
-        let discard = ui.add(confirm, Button::new(m::discard()));
-
-        let restoring = ui.add(foot, Row::new().padding(4).gap(6).align(Align::Center).rule_top());
-        let question = ui.add(restoring, Label::new(m::restore_prompt()));
-        ui.set_flex(question, 1);
-        let start_over = ui.add(restoring, Button::new(m::dont_restore()));
-        let restore = ui.add(restoring, Button::new(m::restore()));
-
         let mut app = Self {
             bar,
             model: Model::new(""),
@@ -514,15 +502,10 @@ impl Scrawl {
             prompt_field,
             prompt_ok,
             prompt_cancel,
-            discard,
-            keep,
-            restore,
-            start_over,
             prompt: None,
-            after: None,
+            asking: None,
             path: None,
             saved: String::new(),
-            waiting_restore: None,
             changed: false,
             requests: Vec::new(),
             closed: false,
@@ -1256,7 +1239,6 @@ impl Scrawl {
     }
     fn back_to_document<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.prompt = None;
-        self.after = None;
         self.show_foot(ui, STATUS_PAGE);
         ui.focus(if self.in_pane { self.pane } else { self.page });
     }
@@ -1287,13 +1269,15 @@ impl Scrawl {
     }
     /// Runs `after` now, or asks first if that would lose unsaved changes.
     fn guarded<B: Backend>(&mut self, ui: &mut Ui<B>, after: After) {
-        if self.changed {
-            self.after = Some(after);
-            self.show_foot(ui, CONFIRM_PAGE);
-            ui.frame().ok();
-            ui.focus(self.keep);
-        } else {
+        if !self.changed {
             self.proceed(ui, after);
+        } else if self.asking.is_none() {
+            let question = Alert::new(m::unsaved_title(), m::unsaved()).destructive(m::discard());
+            match question.open(ui) {
+                Ok(alert) => self.asking = Some((alert, Question::Discard(after))),
+                // Nothing's lost without asking.
+                Err(_) => self.say(ui, Some(m::no_room())),
+            }
         }
     }
     fn drop_autosave(&mut self) {
@@ -1302,7 +1286,6 @@ impl Scrawl {
         self.requests.push(Request::DropAutosave(autosave_path(self.path.as_deref())));
     }
     fn proceed<B: Backend>(&mut self, ui: &mut Ui<B>, after: After) {
-        self.after = None;
         match after {
             After::New => {
                 self.drop_autosave();
@@ -1508,6 +1491,13 @@ impl Scrawl {
     }
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> bool {
         let before = (self.changed, self.path.clone());
+        if let Some((alert, _)) = &self.asking
+            && let Some(answer) = alert.handle(&event)
+            && let Some((_, question)) = self.asking.take()
+        {
+            self.answered(ui, question, answer);
+            return before != (self.changed, self.path.clone());
+        }
         match event {
             Event::Command(command) => self.command(ui, command),
             Event::Changed(id) if id == self.page => self.apply_page_edits(ui),
@@ -1538,16 +1528,8 @@ impl Scrawl {
                     self.command(ui, command);
                 } else if id == self.prompt_ok {
                     self.submit_prompt(ui);
-                } else if id == self.prompt_cancel || id == self.keep {
+                } else if id == self.prompt_cancel {
                     self.back_to_document(ui);
-                } else if id == self.discard {
-                    if let Some(after) = self.after {
-                        self.proceed(ui, after);
-                    }
-                } else if id == self.restore {
-                    self.answer_restore(ui, true);
-                } else if id == self.start_over {
-                    self.answer_restore(ui, false);
                 }
             }
             Event::Submitted(id) if id == self.prompt_field => self.submit_prompt(ui),
@@ -1557,7 +1539,7 @@ impl Scrawl {
             } if mods.shortcut() => self.shortcut(ui, c, mods.has(Mods::SHIFT)),
             Event::UnhandledKey {
                 key: Key::Escape, ..
-            } if self.prompt.is_some() || self.after.is_some() => self.back_to_document(ui),
+            } if self.prompt.is_some() => self.back_to_document(ui),
             Event::Resized { .. } => {
                 let _ = ui.frame();
                 self.refresh(ui);
@@ -1598,23 +1580,25 @@ impl Scrawl {
         let Some(text) = autosave.filter(|text| *text != self.saved) else {
             return;
         };
-        self.waiting_restore = Some(text);
-        self.show_foot(ui, RESTORE_PAGE);
-        ui.frame().ok();
-        ui.focus(self.restore);
+        let question = Alert::new(m::restore_title(), m::restore_prompt()).confirm(m::restore()).other(m::dont_restore());
+        match question.open(ui) {
+            Ok(alert) => self.asking = Some((alert, Question::Restore(text))),
+            // The autosave file stays for next time.
+            Err(_) => self.say(ui, Some(m::no_room())),
+        }
     }
-    fn answer_restore<B: Backend>(&mut self, ui: &mut Ui<B>, restore: bool) {
-        let text = self.waiting_restore.take();
-        self.show_foot(ui, STATUS_PAGE);
-        ui.focus(self.page);
-        match text.filter(|_| restore) {
-            Some(text) => {
+    fn answered<B: Backend>(&mut self, ui: &mut Ui<B>, question: Question, answer: Answer) {
+        match (question, answer) {
+            (Question::Discard(after), Answer::Confirm) => self.proceed(ui, after),
+            (Question::Restore(text), Answer::Confirm) => {
                 let everything = self.model.source().len();
                 let start = Place::default();
                 self.model.edit_source(0..everything, &text, (start, start));
                 self.changed_text(ui, (start, start));
             }
-            None => self.drop_autosave(),
+            // Don't Restore gives it up. Just cancelling leaves the autosave file for next time.
+            (Question::Restore(_), Answer::Other(_)) => self.drop_autosave(),
+            _ => {}
         }
     }
     /// The driver wrote a file.

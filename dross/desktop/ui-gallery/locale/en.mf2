@@ -51,3 +51,4 @@ link_text = {{A link to follow}}
 cell_name = {{Name}}
 cell_kind = {{Kind}}
 details = {{Details}}
+say = {{{$text}}}

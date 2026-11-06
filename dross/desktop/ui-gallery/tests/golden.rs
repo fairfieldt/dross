@@ -153,7 +153,6 @@ const CONTROLS: &[Control] = &[
     Control { name: "document", width: 420, height: 340, build: document },
     Control { name: "rich-editor", width: 420, height: 300, build: rich_editor },
     Control { name: "file-open", width: 460, height: 260, build: file_open },
-    Control { name: "file-replace", width: 460, height: 260, build: file_replace },
     Control { name: "tooltip", width: 300, height: 70, build: tooltip },
 ];
 
@@ -572,21 +571,6 @@ fn files() -> Vec<FileEntry> {
 fn file_open(s: &mut Stage) {
     let mut dialog = FileDialog::open(&mut s.ui);
     dialog.show(&mut s.ui, "home/oscar", files());
-}
-
-fn file_replace(s: &mut Stage) {
-    let mut dialog = FileDialog::save(&mut s.ui, "report.txt", None);
-    dialog.show(&mut s.ui, "", files());
-    s.ui.frame().unwrap();
-    s.key(Key::Enter, 0);
-    // The program would hear this and hand it to the dialog.
-    let now = s.ui.backend().clock;
-    while let Ok(event) = s.ui.wait(now) {
-        if event == oscar_ui::Event::Timeout {
-            break;
-        }
-        dialog.handle(&mut s.ui, &event);
-    }
 }
 
 fn tooltip(s: &mut Stage) {

@@ -67,6 +67,10 @@ impl LocalWindow {
     }
 }
 impl Backend for LocalWindow {
+    /// Trash on the host has only its one window.
+    fn open_child(&self, _: u32, _: u32, _: &str, _: oscar_ui::Relation) -> Result<(Self, u32, u32), BackendError> {
+        Err(BackendError::Disconnected)
+    }
     fn poll(&mut self) -> Result<Option<BackendEvent>, BackendError> {
         Ok(self.events.pop_front())
     }
