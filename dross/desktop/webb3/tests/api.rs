@@ -379,3 +379,48 @@ fn an_items_page_says_when_it_is_incomplete() {
     assert!(!plain.projecting && !plain.presentation_hidden);
     assert_eq!(plain.found, None);
 }
+
+#[test]
+fn every_kind_of_item_reads_with_its_status_and_times() {
+    use oscar_webb3::api::{Item, ItemBody};
+    let thought = Item::parse(&json!({"id": "r", "ord": 1, "seq": 2, "kind": "reasoning", "status": "completed", "streamId": "s", "createdAt": 5, "completedAt": 6, "summary": ["One", "Two"]})).unwrap();
+    assert_eq!(thought.body, ItemBody::Reasoning { text: "One\n\nTwo".into() });
+    assert_eq!((thought.status.as_str(), thought.stream_id.as_deref(), thought.created_at, thought.completed_at), ("completed", Some("s"), Some(5), Some(6)));
+    let written = Item::parse(&json!({"id": "r", "kind": "reasoning", "text": "Own words", "summary": ["Not this"]})).unwrap();
+    assert_eq!(written.body, ItemBody::Reasoning { text: "Own words".into() });
+    let plan = Item::parse(&json!({"id": "p", "kind": "plan", "entries": [{"text": "Do", "status": "pending"}]})).unwrap();
+    assert_eq!(plan.body, ItemBody::Plan { entries: vec![("Do".into(), "pending".into())] });
+    assert_eq!(Item::parse(&json!({"id": "c", "kind": "compaction"})).unwrap().body, ItemBody::Compaction);
+    assert_eq!(Item::parse(&json!({"id": "n", "kind": "notice", "level": "error", "text": "t", "code": "x"})).unwrap().body, ItemBody::Notice { text: "t".into(), code: "x".into(), level: "error".into() });
+    assert!(Item::parse(&json!({"id": "x", "kind": "fromTheFuture"})).is_none());
+}
+
+#[test]
+fn a_tool_keeps_what_its_card_reads() {
+    use oscar_webb3::api::{Item, ItemBody};
+    let item = Item::parse(&json!({"id": "t", "kind": "toolCall", "status": "failed", "peerTask": {"id": "x", "number": 4, "title": "Four"},
+        "call": {"callId": "c", "tool": {"kind": "mcp", "name": "mcp__plugin_webb3_webb3__spawn_agent", "server": "plugin_webb3_webb3"}, "title": "t",
+                 "input": {"prompt": "p"}, "data": {"status": "held"}, "error": "no", "output": {"parts": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]}}})).unwrap();
+    let ItemBody::Tool(call) = item.body else { panic!("a tool") };
+    assert_eq!(call.webb3_tool(), Some("spawn_agent"));
+    assert_eq!(call.call_id, "c");
+    assert_eq!(call.given, json!({"prompt": "p"}));
+    assert_eq!(call.data, json!({"status": "held"}));
+    assert_eq!(call.error.as_deref(), Some("no"));
+    assert_eq!(call.output_text(), "one\ntwo");
+    assert_eq!(call.peer_task.unwrap().number, Some(4));
+}
+
+#[test]
+fn what_a_message_says_is_kept_apart_from_how_it_shows() {
+    use oscar_webb3::api::{Item, ItemBody};
+    let item = Item::parse(&json!({"id": "u", "kind": "userMessage", "clientMessageId": "cm", "mergedClientMessageIds": ["a", "b"], "peer": {"name": "Pat"}, "peerTask": {"id": "x"},
+        "content": [{"type": "text", "text": " one "}, {"type": "text", "text": "two "}, {"type": "image", "blob": "b1", "mediaType": "image/png"}, {"type": "image", "blob": "b2", "mediaType": "image/gif", "originalSize": [1, 2]}]})).unwrap();
+    let ItemBody::User(message) = item.body else { panic!("a message") };
+    assert_eq!(message.client_id.as_deref(), Some("cm"));
+    assert_eq!(message.merged_ids, ["a", "b"]);
+    assert_eq!(message.peer_name.as_deref(), Some("Pat"));
+    assert_eq!(message.said.text, "one \ntwo");
+    assert_eq!(message.said.blobs, ["b1"]);
+    assert_eq!(message.said.copies, 1);
+}

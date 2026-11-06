@@ -689,6 +689,20 @@ fn an_answer_the_server_refuses_can_be_tried_again() {
 }
 
 #[test]
+fn a_permission_that_only_asks_questions_says_it_needs_an_answer() {
+    let (mut ui, mut app) = opened();
+    let asking = json!({"id": "p1", "sessionId": "a", "tool": "Ask", "state": "pending", "options": [], "questions": [{"id": "q", "question": "Which?", "options": [{"label": "Red"}]}]});
+    app.news(&mut ui, lists(vec![session("a", 1, "First", "awaitingApproval", json!({}))], vec![], vec![asking], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    assert!(has_label(&mut ui, "Needs an answer"));
+    let allowing = json!({"id": "p2", "sessionId": "a", "tool": "Bash", "state": "pending", "summary": "rm", "options": [{"id": "1", "label": "Yes", "kind": "allowOnce"}]});
+    app.news(&mut ui, lists(vec![session("a", 1, "First", "awaitingApproval", json!({}))], vec![], vec![allowing], vec![]));
+    pump(&mut ui, &mut app);
+    assert!(has_label(&mut ui, "Needs approval"));
+}
+
+#[test]
 fn a_permission_with_questions_is_in_the_conversation_and_one_without_above_the_box() {
     let (mut ui, mut app) = opened();
     let asking = json!({"id": "p1", "sessionId": "a", "tool": "Ask", "state": "pending", "options": [], "questions": [{"id": "q", "question": "Which?", "options": [{"label": "Red"}]}]});
@@ -715,6 +729,9 @@ fn a_picture_with_its_bytes_opens_larger() {
     pump(&mut ui, &mut app);
     use_control(&mut ui, &mut app, "Image");
     assert!(ui.dialog_window().is_some(), "the picture opens over the window");
+    ui.dialog_window().unwrap().input(oscar_ui::Input::press(Key::Escape, Mods::default()));
+    pump(&mut ui, &mut app);
+    assert!(ui.dialog_window().is_none());
 }
 
 #[test]
@@ -903,10 +920,13 @@ fn scrolling_near_the_top_asks_for_earlier_messages_once() {
 #[test]
 fn find_goes_through_the_messages_and_marks_what_it_finds() {
     let (mut ui, mut app) = idle(vec![user("u", 1, "Where are the fuses?"), tool("t", 2, "completed"), agent("i", 3, "The **fuses** are fine."), agent("j", 4, "Nothing here.")]);
-    app.handle(&mut ui, Event::UnhandledKey { key: Key::Character('f'), mods: Mods(Mods::SUPER) });
+    // From the message box, as it is when a task opens.
+    assert!(ui.find(Role::TextField, "Message").unwrap().focused);
+    ui.input(oscar_ui::Input::press(Key::Character('f'), Mods(Mods::SUPER)));
     pump(&mut ui, &mut app);
     let field = ui.find(Role::TextField, "Find in conversation").unwrap();
     assert!(field.focused);
+    assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "", "it isn't typed");
     type_text(&mut ui, "FUSES");
     pump(&mut ui, &mut app);
     wait(&mut ui, &mut app, 200);
@@ -922,6 +942,38 @@ fn find_goes_through_the_messages_and_marks_what_it_finds() {
     click(&mut ui, "Close");
     pump(&mut ui, &mut app);
     assert!(ui.find(Role::TextField, "Find in conversation").is_none());
+    assert!(ui.find(Role::TextField, "Message").unwrap().focused, "the keyboard goes back");
+}
+
+#[test]
+fn escape_closes_find_and_what_it_opened_closes_again() {
+    let (mut ui, mut app) = idle(vec![agent("i", 1, "The fuses are fine.")]);
+    ui.input(oscar_ui::Input::press(Key::Character('f'), Mods(Mods::CTRL)));
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, "fuses");
+    pump(&mut ui, &mut app);
+    wait(&mut ui, &mut app, 200);
+    ui.input(oscar_ui::Input::press(Key::Escape, Mods::default()));
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::TextField, "Find in conversation").is_none());
+    assert!(ui.find(Role::TextField, "Message").unwrap().focused);
+}
+
+#[test]
+fn a_find_hit_shows_what_is_folded_around_it() {
+    let text = "<webb3-message name=\"Builder\" id=\"t9\">The hidden words here</webb3-message>";
+    let peer = item(json!({"id": "m", "ord": 1, "seq": 1, "kind": "userMessage", "origin": "peer", "sender": "claude:t9", "status": "completed", "content": [{"type": "text", "text": text}]}));
+    let (mut ui, mut app) = idle(vec![peer]);
+    assert!(!says(&mut ui, "hidden words"));
+    ui.input(oscar_ui::Input::press(Key::Character('f'), Mods(Mods::SUPER)));
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, "hidden");
+    pump(&mut ui, &mut app);
+    wait(&mut ui, &mut app, 200);
+    assert!(says(&mut ui, "hidden words"));
+    click(&mut ui, "Close");
+    pump(&mut ui, &mut app);
+    assert!(!says(&mut ui, "hidden words"), "it closes again with the bar");
 }
 
 #[test]
@@ -1034,4 +1086,200 @@ fn a_reply_scrolled_past_is_not_reviewed() {
     assert!(requests.contains(&Request::Reviewed { session: "a".into(), item: "reply".into() }), "{requests:?}");
     let parsed = Session::parse(&session("a", 1, "F", "idle", json!({}))).unwrap();
     assert!(parsed.reviewed);
+}
+
+/// Every tool an agent can get, as `web/test/agent-tools.json` lists them. Each must read as words.
+const AGENT_TOOLS: [&str; 56] = [
+    "acknowledge_apple_crash", "acknowledge_task_delivery", "add_todo", "ask_user", "call_user", "cancel_wake", "classify_final", "create_scout", "download_file",
+    "find_in_task", "get_file", "get_inbox_item", "get_todo", "get_transcript", "list_files", "list_inbox", "list_machines", "list_projects", "list_scouts", "list_tasks",
+    "list_todos", "list_wakes", "merge_todos", "message_user", "notes_delete", "notes_list", "notes_read", "notes_search", "notes_write", "pause_scout", "post",
+    "publish_scout_health", "read_board", "read_items", "read_task", "recover_task_delivery", "remove_scout", "rename_task", "report", "resolve_todo", "respond_inbox",
+    "resume_scout", "retry_start", "review_todos", "run_inbox_proposal", "say", "scout_health", "search", "send_message", "share_file", "spawn_agent", "stop_task",
+    "update_scout", "update_todo", "wait_tasks", "wake_me",
+];
+
+fn tool_call(name: &str, server: &str, input: serde_json::Value, data: serde_json::Value, output: Option<&str>) -> oscar_webb3::api::ToolCall {
+    let mut call = json!({"callId": name, "tool": {"kind": "mcp", "name": format!("mcp__{server}__{name}"), "server": server}, "title": name, "input": input, "data": data});
+    if let Some(output) = output {
+        call["output"] = json!({"parts": [{"type": "text", "text": output}]});
+    }
+    let item = item(json!({"id": name, "ord": 1, "seq": 1, "kind": "toolCall", "status": "completed", "call": call}));
+    match item.body {
+        oscar_webb3::api::ItemBody::Tool(call) => call,
+        _ => unreachable!(),
+    }
+}
+fn title_of(name: &str, input: serde_json::Value, data: serde_json::Value) -> String {
+    let intl = oscar_intl::Intl::new(&["en"]);
+    let title = oscar_webb3::transcript::agent_title(&tool_call(name, "webb3", input, data, None), &intl);
+    title.replace(['\u{2068}', '\u{2069}'], "")
+}
+
+#[test]
+fn every_agent_tool_has_a_card_or_a_title_of_its_own() {
+    let intl = oscar_intl::Intl::new(&["en"]);
+    for name in AGENT_TOOLS {
+        for server in ["webb3", "plugin_webb3_webb3"] {
+            let call = tool_call(name, server, json!({}), serde_json::Value::Null, None);
+            if !oscar_webb3::transcript::is_agent_action(&call) {
+                let title = oscar_webb3::transcript::agent_title(&call, &intl);
+                assert_ne!(title, name, "{name} has no title");
+                assert!(!title.contains(['{', '}']), "{name}: {title}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_agent_tool_shows_something_with_no_data_and_never_its_raw_input() {
+    let calls: Vec<_> = AGENT_TOOLS.iter().map(|name| webb3_tool(name, name, "completed", json!({"secret": "UNSHOWN"}), serde_json::Value::Null)).collect();
+    let (mut ui, app) = idle(calls);
+    let text = transcript_text(&mut ui);
+    assert!(!text.contains("UNSHOWN") && !text.contains('{'), "{text}");
+    for name in AGENT_TOOLS {
+        assert!(ui.get(app.transcript()).unwrap().section_rect(name).is_some(), "{name} shows nothing");
+    }
+}
+
+#[test]
+fn a_task_by_number_reads_as_words() {
+    assert_eq!(title_of("read_task", json!({"task": "1329"}), serde_json::Value::Null), "Read #1329");
+    assert_eq!(title_of("scout_health", json!({}), serde_json::Value::Null), "Scout health summary");
+    assert_eq!(title_of("publish_scout_health", json!({}), serde_json::Value::Null), "Recorded Scout check metadata");
+    assert_eq!(title_of("acknowledge_apple_crash", json!({}), serde_json::Value::Null), "Acknowledged crash check");
+    assert_eq!(title_of("wake_me", json!({"inMinutes": 180}), serde_json::Value::Null), "Wake-up in 3h");
+    assert_eq!(title_of("list_tasks", json!({"query": "fuses", "mine": true}), serde_json::Value::Null), "Your tasks matching “fuses”");
+    assert_eq!(title_of("add_todo", json!({"title": "Renew"}), json!({"ref": "A12", "title": "Renew the cert"})), "Added To-do A12 Renew the cert");
+    assert_eq!(title_of("merge_todos", json!({"todo": 3, "into": 4}), serde_json::Value::Null), "Merged To-do A3 into A4");
+}
+
+#[test]
+fn an_acknowledgment_says_only_its_title_but_keeps_what_it_was_given() {
+    for output in ["Reading acknowledged.", "Reading acknowledged. Requested work remains separate."] {
+        let saved = item(json!({"id": "k", "ord": 1, "seq": 1, "kind": "toolCall", "status": "completed",
+            "call": {"callId": "k", "tool": {"kind": "mcp", "name": "mcp__webb3__acknowledge_task_delivery", "server": "webb3"}, "title": "ack",
+                     "input": {"deliveryId": "d"}, "output": {"parts": [{"type": "text", "text": output}]}}}));
+        let (mut ui, mut app) = idle(vec![saved]);
+        assert!(shows(&mut ui, "webb3 Acknowledged reading a handoff"));
+        use_control(&mut ui, &mut app, "webb3 Acknowledged reading a handoff");
+        assert!(!says(&mut ui, "Reading acknowledged"));
+        assert!(says(&mut ui, "Input"));
+    }
+}
+
+#[test]
+fn inbox_tools_show_content_and_receipts_without_raw_values() {
+    let detail = json!({"item": {"ref": "inbox:ask", "id": "ask", "text": "Review **the build**.", "classification": "question",
+        "questions": [{"id": "q", "question": "Which build?", "allowsText": true, "options": [{"label": "Existing", "description": "Keep this build", "value": "opaque-value"}]}]}});
+    let (mut ui, mut app) = idle(vec![webb3_tool("g", "get_inbox_item", "completed", json!({}), detail)]);
+    use_control(&mut ui, &mut app, "webb3 Read Inbox item · question");
+    assert!(says(&mut ui, "Which build?"));
+    assert!(says(&mut ui, "Existing · Keep this build"));
+    assert!(says(&mut ui, "You can write an answer."));
+    assert!(says(&mut ui, "Open Inbox item"));
+    assert!(!says(&mut ui, "opaque-value"));
+    let response = json!({"responseRecorded": true, "item": {"ref": "inbox:ask"}, "delivery": {"state": "failed", "error": "Task unavailable"}});
+    let (mut ui, mut app) = idle(vec![webb3_tool("r", "respond_inbox", "completed", json!({}), response)]);
+    use_control(&mut ui, &mut app, "webb3 Respond to Inbox item · Needs attention");
+    assert!(says(&mut ui, "Task unavailable"));
+    let work = json!({"ordinaryCounts": {"total": 1}, "tasks": [{"id": "child", "title": "Build", "status": "working"}],
+                      "coordinators": [{"id": "webb", "title": "Webb", "status": "idle", "coordination": {"activity": "waiting_on_tasks"}}], "residents": []});
+    let (mut ui, mut app) = idle(vec![webb3_tool("l", "list_tasks", "completed", json!({}), work)]);
+    use_control(&mut ui, &mut app, "webb3 Active tasks · 1 active task");
+    assert!(says(&mut ui, "waiting on tasks"));
+    assert!(!says(&mut ui, "idle"));
+}
+
+#[test]
+fn machines_show_friendly_names_with_the_registered_ones() {
+    let data = json!({"machines": [{"id": "stable-id", "name": "registered-worker", "displayName": "Friendly worker", "online": true, "harnesses": [{"harness": "codex"}]}]});
+    let (mut ui, mut app) = idle(vec![webb3_tool("m", "list_machines", "completed", json!({}), data)]);
+    use_control(&mut ui, &mut app, "webb3 Machines · Friendly worker");
+    assert!(says(&mut ui, "Friendly worker · registered-worker · online · Codex"));
+}
+
+#[test]
+fn a_message_the_server_did_not_send_says_so() {
+    let (mut ui, _app) = idle(vec![webb3_tool("u", "message_user", "completed", json!({"text": "Paused."}), json!({"status": "exists", "approval": "r1"}))]);
+    assert!(says(&mut ui, "Not sent"));
+    assert!(!says(&mut ui, "Delivery unconfirmed"));
+    let (mut ui, _app) = idle(vec![webb3_tool("u", "message_user", "completed", json!({"text": "Paused."}), serde_json::Value::Null)]);
+    assert!(says(&mut ui, "Delivery unconfirmed"));
+}
+
+fn shaped(ui: &oscar_ui::Ui<oscar_ui::Headless>, app: &oscar_webb3::App) -> u64 {
+    ui.get(app.transcript()).unwrap().shaped()
+}
+
+#[test]
+fn a_growing_paragraph_shapes_only_itself_however_long_the_conversation() {
+    let items: Vec<_> = (0..300).map(|n| agent(&format!("i{n}"), n, "Words")).collect();
+    let (mut ui, mut app) = working(items);
+    app.news(&mut ui, delta("s", "text", "One paragraph.\n\nAnother", Some(0)));
+    next(&mut ui, &mut app);
+    let before = shaped(&ui, &app);
+    app.news(&mut ui, delta("s", "text", " growing", Some(23)));
+    next(&mut ui, &mut app);
+    assert_eq!(shaped(&ui, &app), before + 1);
+}
+
+#[test]
+fn many_deltas_in_a_frame_are_drawn_once() {
+    let (mut ui, mut app) = working(vec![]);
+    app.news(&mut ui, delta("s", "text", "One", Some(0)));
+    next(&mut ui, &mut app);
+    let before = shaped(&ui, &app);
+    for at in 0..20 {
+        app.news(&mut ui, delta("s", "text", "x", Some(3 + at)));
+    }
+    pump(&mut ui, &mut app);
+    assert_eq!(shaped(&ui, &app), before);
+    next(&mut ui, &mut app);
+    assert_eq!(shaped(&ui, &app), before + 1);
+}
+
+#[test]
+fn a_reply_that_lands_keeps_what_was_shaped_while_it_was_written() {
+    let (mut ui, mut app) = working(vec![]);
+    let words = "One paragraph here.\n\nAnother paragraph there.\n\nAnd a third.";
+    app.news(&mut ui, delta("s", "text", words, Some(0)));
+    next(&mut ui, &mut app);
+    let before = shaped(&ui, &app);
+    let reply = item(json!({"id": "r", "ord": 1, "seq": 1, "kind": "agentMessage", "status": "completed", "streamId": "s", "content": [{"type": "text", "text": words}]}));
+    app.news(&mut ui, News::Item("a".into(), reply));
+    ui.frame().unwrap();
+    assert!(shaped(&ui, &app) <= before + 1, "only its heading, which says more once it's whole");
+    assert_eq!(transcript_text(&mut ui).matches("Another paragraph").count(), 1);
+    assert!(ui.get(app.transcript()).unwrap().section_rect("r").is_some());
+}
+
+#[test]
+fn a_row_open_on_what_is_being_thought_stays_open_on_the_item() {
+    let (mut ui, mut app) = working(vec![]);
+    app.news(&mut ui, delta("t", "reasoning", "Deep thought", Some(0)));
+    next(&mut ui, &mut app);
+    use_control(&mut ui, &mut app, "Thinking");
+    assert!(shows(&mut ui, "Deep thought"));
+    let done = item(json!({"id": "t2", "ord": 1, "seq": 1, "kind": "reasoning", "status": "completed", "streamId": "t", "text": "Deep thought"}));
+    app.news(&mut ui, News::Item("a".into(), done));
+    assert!(shows(&mut ui, "Deep thought"));
+}
+
+#[test]
+fn the_header_fits_the_smallest_window_however_long_what_it_says() {
+    let (mut ui, mut app) = opened();
+    ui.backend_mut().pending.push_back(oscar_ui::BackendEvent::Resize { width: oscar_webb3::MIN_WIDTH, height: oscar_webb3::MIN_HEIGHT });
+    pump(&mut ui, &mut app);
+    let row = session("a", 7, &"A very long title ".repeat(10), "running", json!({
+        "machineDisplayName": "A machine with a long name", "cwd": format!("/srv/{}", "deep/".repeat(40)), "gitBranch": "feature/".repeat(10), "model": "a-model-name-of-some-length"}));
+    app.news(&mut ui, lists(vec![row], vec![], vec![], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    for info in ui.describe() {
+        if info.shown && matches!(info.role, Role::Label) && info.rect.w != 0 {
+            assert!(info.rect.x + info.rect.w as i32 <= oscar_webb3::MIN_WIDTH as i32, "{} at {:?}", info.name, info.rect);
+        }
+    }
+    let send = ui.find(Role::TextField, "Message").unwrap().rect;
+    assert!(send.y + send.h as i32 <= oscar_webb3::MIN_HEIGHT as i32, "{send:?}");
 }

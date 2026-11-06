@@ -1474,7 +1474,7 @@ impl Builder<'_> {
                 block.text.push_str("   ");
             }
             let start = block.text.len();
-            block.text.push_str(label);
+            block.text.push_str(&clean::block(label));
             let end = block.text.len();
             block.spans.push(Span { range: start..end, underline: true, color: Some(LINK), ..Span::default() });
             block.links.push((start..end, action.url()));
@@ -1522,7 +1522,9 @@ pub fn section(item: &Item, context: Context) -> Option<Section> {
             built.add(Block { color: Some(QUIET), align: Align::Center, ..plain(&word) });
         }
     }
-    if context.ends_run && in_run(item) {
+    // An answered question has said when, on its card.
+    let has_when = matches!(&item.body, ItemBody::Tool(call) if answered(call).is_some());
+    if context.ends_run && in_run(item) && !has_when {
         built.when_line();
     }
     (!built.blocks.is_empty()).then(|| Section { key: item.id.clone(), blocks: built.blocks })

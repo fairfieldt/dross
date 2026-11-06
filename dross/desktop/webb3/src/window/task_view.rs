@@ -101,11 +101,16 @@ fn short_path(path: &str) -> String {
     path.to_string()
 }
 
-/// What's known of a task, in order, each with its color and what to say of it when the pointer rests on it.
-fn meta_of<B: Backend>(ui: &Ui<B>, session: &Session) -> [(String, Option<u32>, String); META_LABELS] {
+/// What's known of a task, in order, each with its color and what to say of it when the pointer rests on it. A permission
+/// that only asks questions isn't an approval.
+fn meta_of<B: Backend>(ui: &Ui<B>, session: &Session, asking: bool) -> [(String, Option<u32>, String); META_LABELS] {
     let intl = ui.intl();
     let status = rules::task_status(session);
-    let status_words = words::status(status).map_or(String::new(), |said| intl.format(&said));
+    let status_words = if asking && session.state == "awaitingApproval" {
+        intl.format(&m::needs_an_answer())
+    } else {
+        words::status(status).map_or(String::new(), |said| intl.format(&said))
+    };
     let harness = match session.harness.as_deref() {
         Some("claude") => "Claude",
         Some("codex") => "Codex",
@@ -133,7 +138,8 @@ fn meta_of<B: Backend>(ui: &Ui<B>, session: &Session) -> [(String, Option<u32>, 
         (status_words, Some(rules::status_color(session, status)), String::new()),
         (clean::block(&session.machine).into_owned(), Some(machine_color(session.machine_color.as_deref())), String::new()),
         plain(harness),
-        (clean::block(&short_path(&session.cwd)).into_owned(), None, session.cwd.clone()),
+        // A folder says more than a project's name, whose last part it usually is.
+        if session.cwd.is_empty() { plain(&session.project) } else { (clean::block(&short_path(&session.cwd)).into_owned(), None, session.cwd.clone()) },
         plain(session.git_branch.as_deref().unwrap_or("")),
         plain(session.model.as_deref().unwrap_or("")),
         plain(&used),
@@ -270,6 +276,9 @@ impl TaskPage {
                 let used = self.view.handle(ui, shared, event) || self.activated(ui, shared, event);
                 if used {
                     self.take_restored(ui, shared);
+                }
+                if self.view.take_find_closed() {
+                    ui.focus(self.input);
                 }
                 return used;
             }
@@ -447,7 +456,9 @@ impl TaskPage {
         self.view.session_changed(ui, shared);
         let session = self.view.session();
         let label = if self.webb_chat { ui.intl().format(&m::webb_name()) } else { session.map_or(String::new(), Session::label) };
-        let meta = session.map(|session| meta_of(ui, session));
+        let mut permissions = shared.permissions.iter().filter(|p| session.is_some_and(|s| s.id == p.session)).peekable();
+        let asking = permissions.peek().is_some() && permissions.all(|p| !p.questions.is_empty());
+        let meta = session.map(|session| meta_of(ui, session, asking));
         let origin = session.and_then(|s| match (&s.launched_by, &s.parent_id) {
             (Some(_), _) => Some(s.launched_by_number.filter(|n| *n != 0).map_or_else(m::started_by_task, m::started_by_number)),
             (None, Some(_)) => Some(m::parent_session()),
@@ -503,7 +514,9 @@ impl TaskPage {
                 _ => m::couldnt_stop(),
             };
             shared.say(ui, said);
+            self.stopping = None;
         }
+        let stop = self.stopping.as_ref().and_then(|id| commands.iter().find(|c| c.client_message_id.as_ref() == Some(id)));
         let pending_stop = session.zip(stop).is_some_and(|(session, stop)| pending::stop_pending(session, commands, stop));
         let can_stop = rules.is_some_and(|r| r.can_interrupt) && !pending_stop && self.stop_guard.is_none();
         ui.set_enabled(self.send, can_send);

@@ -24,8 +24,11 @@ use serde_json::{Value, json};
 
 /// How wide a conversation gets, however wide the window.
 const MAX_LINE: u32 = 780;
-/// How many items a conversation keeps. Past this, the oldest go as new ones come, and "Earlier messages" brings them back.
+/// How many items a conversation keeps while its end is on show. Past this, the oldest go as new ones come, and scrolling
+/// up brings them back. A frame of text costs about the same here as at 400: `examples/cost.rs`, with `live`.
 const MAX_ENTRIES: usize = 2000;
+/// How far back scrolling up goes, as a limit on what one conversation can keep, which is the most the server gives at once.
+const MOST_ENTRIES: usize = 5000;
 /// The most memory an open task's pictures may keep. Past this, the rest show by name.
 pub const MAX_PICTURES: usize = 64 << 20;
 /// The row that asks for earlier messages. Items' own keys come from the server and have an id in them.
@@ -292,6 +295,7 @@ pub(super) struct TranscriptView {
     enlarged: Option<OpenDialog>,
     /// Words of a send that was taken back, for the message box.
     restored: Option<String>,
+    find_was_closed: bool,
 }
 
 /// Asks for the pictures of an item that haven't been asked for yet, unless they wouldn't fit.
@@ -339,6 +343,7 @@ impl TranscriptView {
             places: BTreeMap::new(),
             enlarged: None,
             restored: None,
+            find_was_closed: false,
         }
     }
 
@@ -360,6 +365,11 @@ impl TranscriptView {
     /// The commands of the open session, newest first.
     pub(super) fn commands(&self) -> &[Command] {
         self.thread.as_ref().map_or(&[], |t| &t.commands)
+    }
+
+    /// Whether Find has just closed, once, so that the keyboard can go back where it was.
+    pub(super) fn take_find_closed(&mut self) -> bool {
+        core::mem::take(&mut self.find_was_closed)
     }
 
     /// Words of a send taken back, once, for the message box.
@@ -626,6 +636,8 @@ impl TranscriptView {
                 self.set_display(ui, shared, shared.webb_display().clone());
             }
             News::Answer(Answer::Items { session, page }) if self.open_id() == Some(session.as_str()) => self.find_page(ui, shared, page),
+            // Its card goes when the list says it's gone.
+            News::Answer(Answer::Done(Api::AnswerInbox { .. })) => shared.refresh(),
             News::ApiFailed { call, status: _, why } => self.call_failed(ui, shared, call, why),
             _ => {}
         }
@@ -769,7 +781,7 @@ impl TranscriptView {
 
     /// Asks for earlier messages, once for each place they'd start from. Scrolling up does this, as does the row that says so.
     fn ask_older(&mut self, shared: &mut Shared) {
-        let Some(thread) = self.thread.as_mut().filter(|t| t.has_more) else { return };
+        let Some(thread) = self.thread.as_mut().filter(|t| t.has_more && t.entries.len() < MOST_ENTRIES) else { return };
         let Some(first) = thread.entries.first().map(|e| e.item.ord) else { return };
         if thread.older_asked != Some(first) {
             thread.older_asked = Some(first);
@@ -1360,9 +1372,8 @@ impl TranscriptView {
     /// Replaces what's shown with these items, in order. What's in view stays in view.
     pub(super) fn render_all<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, mut items: Vec<Item>) {
         let Some(thread) = &mut self.thread else { return };
-        let keeps_all = thread.target.as_ref().is_some_and(|target| items.iter().any(|i| i.id == *target));
-        if items.len() > MAX_ENTRIES && !keeps_all {
-            items.drain(..items.len() - MAX_ENTRIES);
+        if items.len() > MOST_ENTRIES {
+            items.drain(..items.len() - MOST_ENTRIES);
             thread.has_more = true;
         }
         let now = shared.now();
@@ -1394,14 +1405,9 @@ impl TranscriptView {
             sections.extend(section);
         }
         // Everything after the items goes back on after them.
-        let tail = core::mem::take(&mut thread.tail);
+        thread.tail.clear();
         ui.update(self.scroll, |scroll, cx| scroll.hold_position(cx));
-        ui.update(self.document, |document, _| {
-            for key in &tail {
-                document.remove_section(key);
-            }
-            document.set_sections(sections);
-        });
+        ui.update(self.document, |document, _| document.set_sections(sections));
         self.sync_tail(ui, shared);
         self.show_missing(ui);
     }
@@ -1444,8 +1450,9 @@ impl TranscriptView {
         let at = thread.entries.partition_point(|e| e.item.ord <= item.ord);
         let at_end = at == thread.entries.len();
         let mut at = at;
-        if at_end && thread.entries.len() >= MAX_ENTRIES {
-            // The oldest makes way. Earlier messages bring it back.
+        let following = ui.get(self.scroll).is_none_or(Scroll::at_end);
+        if at_end && following && thread.entries.len() >= MAX_ENTRIES {
+            // The oldest makes way. Scrolling up brings it back.
             let first = thread.entries.remove(0);
             at -= 1;
             let older = (!core::mem::replace(&mut thread.has_more, true)).then(|| older_section(ui));
@@ -1510,7 +1517,8 @@ impl TranscriptView {
             let age = age_of(&thread.entries[at].item, now);
             if age != thread.entries[at].age {
                 thread.entries[at].age = age;
-                if thread.entries[at].shown {
+                // Most of a run of tools says no time, and it's a run of tools that makes a transcript long.
+                if thread.entries[at].shown && (thread.entries[at].ends_run || !thread.in_run(at)) {
                     changed.push(at);
                 }
             }
@@ -1562,6 +1570,7 @@ impl TranscriptView {
     }
 
     fn find_closed<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
+        self.find_was_closed = true;
         let Some(thread) = &mut self.thread else { return };
         let was = thread.find_hit.take();
         let section = was.and_then(|id| thread.at(&id)).and_then(|at| thread.section_of(at, ui.intl(), shared.now(), None));
