@@ -19,7 +19,8 @@ python3 aarch64/test-virtio.py             # disk, network, desktop
 python3 aarch64/python.py probe.py         # CPython, on a root on the virtio disk
 ```
 
-The runners use HVF on a Mac and KVM on an arm64 Linux host. `--accel tcg` works but is slow.
+The runners use HVF on a Mac and KVM on an arm64 Linux host. `aarch64/run.py --accel tcg --cpu cortex-a72` covers a CPU
+without PAN that needs its data cache cleaned for instruction fetch, which an M3 doesn't.
 
 For the ABI checks, build the fixtures with `linux/a64-signal-test.sh` and `linux/unix-regression-tests.sh`, then:
 
