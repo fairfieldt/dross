@@ -21,7 +21,7 @@ from mkboot import build
 
 HERE = Path(__file__).parent
 IMAGE = HERE.parent / 'target/phone-stub.Image'
-DTB = (HERE / 'fixtures/sdm845-oneplus-fajita.dtb').read_bytes()
+DTB = (HERE / 'fixtures/sdm845-oneplus-fajita-dross.dtb').read_bytes()
 QEMU = shutil.which('qemu-system-aarch64')
 FRAMEBUFFER, WIDTH, HEIGHT, STRIDE = 0x9d400000, 1080, 2340, 4320
 SIZE = HEIGHT * STRIDE
@@ -183,8 +183,8 @@ def pipeline_run(directory, image):
     out = Path(directory) / 'loaded'
     abl_sim.write(abl_sim.load(build(image, DTB), 8), out)
     manifest = json.loads((out / 'load.json').read_text())
-    result = normal_run(directory, 'pipeline', (out / 'Image').read_bytes(), manifest['entry'],
-                        dtb=(manifest['dtb_addr'], out / 'dtb'))
+    result = normal_run(directory, 'pipeline', (out / manifest['kernel']).read_bytes(), manifest['kernel_entry'],
+                        dtb=(manifest['dtb_addr'], out / manifest['dtb']))
     return {**result, 'manifest': manifest}
 
 
@@ -252,8 +252,8 @@ class StubOnQemuTests(unittest.TestCase):
                 self.assertLess(result['seconds'], DELAY + 15)
 
     def test_load_json_drove_the_pipeline_run(self):
-        self.assertEqual(self.pipeline['manifest']['entry'], 0x80080000)
-        self.assertEqual(self.pipeline['manifest']['dtb_addr'], 0x83200000)
+        self.assertEqual(self.pipeline['manifest']['kernel_entry'], 0x80080000)
+        self.assertEqual(self.pipeline['manifest']['dtb_addr'], 0x853fe000)
 
     def test_phone_image_has_smc_and_no_hvc(self):
         words = struct.unpack(f'<{len(self.phone) // 4}I', self.phone[:len(self.phone) & ~3])

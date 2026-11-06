@@ -34,7 +34,7 @@ global_asm!(
 _start:
     b       entry
     .word   0
-    .quad   0x80000                 // text_offset. ABL enters at base + 0x80000 whatever this says.
+    .quad   0x80000                 // text_offset, which ABL never reads. It enters at base + 0x80000.
     .quad   __image_end             // image_size, with the stack.
     .quad   0xa                     // Little-endian, 4 KiB pages, anywhere in memory.
     .quad   0, 0, 0
@@ -42,7 +42,7 @@ _start:
     .word   0
 
 entry:
-    msr     daifset, #0xf           // ABL's shutdown names IRQ and asynchronous aborts only.
+    msr     daifset, #0xf           // ABL masks I, F and A, but leaves D.
     msr     tpidr_el1, xzr
     adr     x9, vectors
     msr     vbar_el1, x9            // ABL's vectors are gone with its memory map.

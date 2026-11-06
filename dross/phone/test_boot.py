@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests for mkboot.py and abl_sim.py. Passing says nothing about OnePlus's ABL, only about our reading of Qualcomm's."""
+"""Host tests for mkboot.py and abl_sim.py. They check our offline reading of the 11.1.2.2 ABL, not a phone's behaviour."""
 import gzip
 import hashlib
 import json
@@ -11,14 +11,14 @@ import sys
 import tempfile
 import unittest
 import abl_sim
-from abl_sim import KERNEL_ADDR, KERNEL_LIMIT, RAMDISK_ADDR, RAMDISK_LIMIT, Rejected, TAGS_ADDR
+from abl_sim import BUDGET, DTB_ROOM, KERNEL_ADDR, Rejected, layout
 import fdt
 from mkboot import boot_image, build
 from no_map import regions
 from test_fdt import dump, nop_out
 
 HERE = Path(__file__).parent
-DTB = (HERE / 'fixtures/sdm845-oneplus-fajita.dtb').read_bytes()
+DTB = (HERE / 'fixtures/sdm845-oneplus-fajita-dross.dtb').read_bytes()
 BUNDLE = b'DROSSRV1' + bytes(4088) + b'payload'
 
 
@@ -64,29 +64,33 @@ class RoundTripTests(unittest.TestCase):
         # Undo ABL's edits, and the tree must be fajita's.
         edited, original = fdt.parse(loaded.dtb), fdt.parse(DTB)
         chosen = edited.find('/chosen')
-        for name in ('bootargs', 'kaslr-seed', 'linux,initrd-start', 'linux,initrd-end'):
+        for name in ('bootargs', 'rng-seed', 'kaslr-seed', 'linux,initrd-start', 'linux,initrd-end'):
             del chosen.props[name]
-        edited.find('/memory').props['reg'] = original.find('/memory').props['reg']
+        memory = edited.find('/memory')
+        memory.props = {name: value for name, value in memory.props.items() if not name.startswith('ddr_device_')}
+        memory.props['reg'] = original.find('/memory').props['reg']
         self.assertEqual(dump(edited.root), dump(original.root))
-        self.assertEqual(len(regions(edited)), 22)
+        self.assertEqual(len(regions(edited)), 23)
 
     def test_load_json_and_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / 'out'
             abl_sim.write(abl_sim.load(build(kernel(), DTB, BUNDLE), 8), directory)
             self.assertEqual(sorted(p.name for p in directory.iterdir()), ['Image', 'dtb', 'load.json', 'ramdisk'])
+            ramdisk_addr, dtb_addr = layout(len(BUNDLE))
             self.assertEqual(json.loads((directory / 'load.json').read_text()), {
-                'entry': 0x80080000, 'dtb_addr': 0x83200000, 'initrd_addr': 0x83400000, 'initrd_size': len(BUNDLE),
-                'ram': [{'base': 0x80000000, 'size': 2 << 30}, {'base': 0x100000000, 'size': 6 << 30}]})
+                'kernel': 'Image', 'kernel_entry': 0x80080000, 'dtb': 'dtb', 'dtb_addr': dtb_addr, 'initrd': 'ramdisk',
+                'initrd_addr': ramdisk_addr, 'ram': [{'base': 0x80000000, 'size': 2 << 30}, {'base': 0x100000000, 'size': 6 << 30}]})
             self.assertEqual((directory / 'Image').read_bytes(), kernel())
             self.assertEqual((directory / 'ramdisk').read_bytes(), BUNDLE)
             fdt.parse((directory / 'dtb').read_bytes())
-            # A second run without a ramdisk leaves none behind.
+            # A second run without a ramdisk leaves none behind, and names none.
             abl_sim.write(abl_sim.load(build(kernel(), DTB), 8), directory)
             self.assertFalse((directory / 'ramdisk').exists())
             manifest = json.loads((directory / 'load.json').read_text())
-            self.assertIsNone(manifest['initrd_addr'])
-            self.assertEqual(manifest['initrd_size'], 0)
+            self.assertNotIn('initrd', manifest)
+            self.assertNotIn('initrd_addr', manifest)
+            self.assertEqual(manifest['dtb_addr'], 0x853fe000)
 
     def test_command_lines_run_end_to_end(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -100,6 +104,7 @@ class RoundTripTests(unittest.TestCase):
                        HERE / 'fixtures/sdm845-oneplus-fajita.dtb', '--ramdisk', directory / 'bundle')
             self.assertEqual(made.returncode, 0, made.stderr)
             loaded = run(HERE / 'abl_sim.py', directory / 'boot.img', directory / 'out', '--ram-gib', '6')
+            self.assertIn(f'x0 {layout((directory / "bundle").stat().st_size)[1]:#x}', loaded.stdout)
             self.assertEqual(loaded.returncode, 0, loaded.stderr)
             self.assertEqual((directory / 'out/ramdisk').read_bytes(), (directory / 'bundle').read_bytes())
             bad = directory / 'bad.img'
@@ -119,7 +124,7 @@ class ImageFormatTests(unittest.TestCase):
     def test_header_is_v1_page_4096_with_the_reference_addresses(self):
         img = build(kernel(), DTB, BUNDLE)
         magic, ksize, kaddr, rsize, raddr, ssize, saddr, tags, page, version, os_version = struct.unpack_from('<8s10I', img)
-        self.assertEqual((magic, kaddr, raddr, tags, page, version), (b'ANDROID!', KERNEL_ADDR, RAMDISK_ADDR, TAGS_ADDR, 4096, 1))
+        self.assertEqual((magic, kaddr, (raddr, tags), page, version), (b'ANDROID!', KERNEL_ADDR, layout(len(BUNDLE)), 4096, 1))
         self.assertEqual((rsize, ssize, saddr, os_version), (len(BUNDLE), 0, 0, 0))
         self.assertEqual(struct.unpack_from('<IQI', img, 1632), (0, 0, 1648))
         self.assertEqual(len(img) % 4096, 0)
@@ -140,20 +145,67 @@ class ImageFormatTests(unittest.TestCase):
         self.assertEqual(build(kernel(), DTB, BUNDLE), build(kernel(), DTB, BUNDLE))
 
 
+class LayoutTests(unittest.TestCase):
+    def test_addresses_follow_the_ramdisk(self):
+        self.assertEqual(layout(0), (0x855ff000, 0x853fe000))
+        self.assertEqual(layout(1), (0x855fe000, 0x853fd000))
+        self.assertEqual(layout(4096), (0x855fe000, 0x853fd000))
+        self.assertEqual(layout(0xf2320b), (0x846db000, 0x844da000))  # Stock's ramdisk, per the OTA.
+        self.assertEqual(layout(0x5000000), (0x805ff000, 0x803fe000))
+
+    def test_budget(self):
+        self.assertEqual(BUDGET, 0x537e000)
+
+    def test_x0_is_not_2_mib_aligned(self):
+        for size in (0, 1, 0xf2320b, 0x5000000):
+            self.assertNotEqual(layout(size)[1] % 0x200000, 0)
+            self.assertEqual(layout(size)[1] % 4096, 0)
+
+    def test_no_ramdisk(self):
+        loaded = abl_sim.load(build(kernel(), DTB), 8)
+        self.assertEqual((loaded.dtb_addr, loaded.ramdisk_addr, loaded.ramdisk), (0x853fe000, 0x855ff000, b''))
+
+    def test_large_ramdisk_moves_the_tree_down(self):
+        ramdisk = BUNDLE.ljust(0x5000000, b'\0')
+        loaded = abl_sim.load(build(kernel(), DTB, ramdisk), 8)
+        self.assertEqual((loaded.dtb_addr, loaded.ramdisk_addr), (0x803fe000, 0x805ff000))
+        self.assertEqual(loaded.ramdisk, ramdisk)
+        chosen = fdt.parse(loaded.dtb).find('/chosen')
+        self.assertEqual(struct.unpack('>Q', chosen.props['linux,initrd-start'])[0], 0x805ff000)
+        self.assertEqual(struct.unpack('>Q', chosen.props['linux,initrd-end'])[0], 0x805ff000 + 0x5000000)
+
+    def test_ramdisk_over_the_old_35_mib_limit_is_fine(self):
+        ramdisk = BUNDLE.ljust(36 * 1024 * 1024, b'\0')
+        self.assertEqual(abl_sim.load(build(kernel(), DTB, ramdisk), 8).ramdisk, ramdisk)
+
+    def test_kernel_over_the_old_49_5_mib_limit_is_fine(self):
+        big = kernel(image_size=0x3200000)
+        self.assertEqual(abl_sim.load(build(big, DTB), 8).image, big)
+
+
+
 class MkbootLimitTests(unittest.TestCase):
     def assert_refused(self, text, *args):
         with self.assertRaises(ValueError) as caught:
             build(*args)
         self.assertIn(text, str(caught.exception))
 
-    def test_kernel_image_size_limit(self):
-        self.assert_refused('49.5 MiB', kernel(image_size=KERNEL_LIMIT), DTB)
-        largest = kernel(image_size=KERNEL_LIMIT - 1)
+    def test_image_size_and_ramdisk_share_the_budget(self):
+        self.assert_refused('83.49 MiB', kernel(image_size=BUDGET + 1), DTB)
+        largest = kernel(image_size=BUDGET)
         self.assertEqual(abl_sim.load(build(largest, DTB), 8).image, largest)
+        ramdisk = BUNDLE.ljust(0x1000000, b'\0')
+        self.assert_refused('83.49 MiB', kernel(image_size=BUDGET - 0x1000000 + 1), DTB, ramdisk)
+        fits = kernel(image_size=BUDGET - 0x1000000)
+        self.assertEqual(abl_sim.load(build(fits, DTB, ramdisk), 8).image, fits)
+
+    def test_ramdisk_rounds_up_against_the_budget(self):
+        ramdisk = BUNDLE.ljust(0x1000001, b'\0')
+        self.assert_refused('83.49 MiB', kernel(image_size=BUDGET - 0x1000000), DTB, ramdisk)
 
     def test_compressed_blob_limit(self):
-        noise = random.Random(1).randbytes(KERNEL_LIMIT - 2048)
-        self.assert_refused('gzip Image and DTB', kernel(size=KERNEL_LIMIT - 1)[:64] + noise, DTB)
+        noise = random.Random(1).randbytes(BUDGET - 2048)
+        self.assert_refused('gzip Image and DTB', kernel(size=BUDGET)[:64] + noise, DTB)
 
     def test_dtb_limit(self):
         big = edit_tree(lambda tree: tree.root.set('padding', bytes(2 * 1024 * 1024)))
@@ -161,10 +213,8 @@ class MkbootLimitTests(unittest.TestCase):
         no_room = edit_tree(lambda tree: tree.root.set('padding', bytes(2 * 1024 * 1024 - len(DTB))))
         self.assert_refused('2 MiB', kernel(), no_room)
 
-    def test_ramdisk_limit(self):
-        self.assert_refused('35 MiB', kernel(), DTB, BUNDLE + bytes(RAMDISK_LIMIT))
-        exact = BUNDLE.ljust(RAMDISK_LIMIT, b'\0')
-        self.assertEqual(abl_sim.load(build(kernel(), DTB, exact), 8).ramdisk, exact)
+    def test_bootargs_in_the_tree(self):
+        self.assert_refused('bootargs', kernel(), edit_tree(lambda tree: tree.find('/chosen').set('bootargs', b'x\0')))
 
     def test_refuses_what_is_not_an_image_dtb_or_bundle(self):
         self.assert_refused('ARM64 magic', bytes(4096), DTB)
@@ -220,13 +270,18 @@ class RejectionTests(unittest.TestCase):
 
     def test_raw_image_finds_no_dtb(self):
         # Not gzip, so GZipPkgCheck leaves the offset at zero: the ARM64 magic passes, then the kernel isn't an FDT.
-        self.late(boot_image(kernel() + DTB), 'DTBImgCheckAndAppendDT', 'Appended Device Tree blob not found')
+        self.late(boot_image(kernel() + DTB), 'DTBImgCheckAndAppendDT', 'DTB offset is NULL. Error: Device Tree blob not found')
 
     def test_raw_blob_without_arm64_magic_takes_32_bit_path(self):
         self.late(boot_image(bytes(4096) + DTB), 'GZipPkgCheck', 'AArch32')
 
     def test_patched_kernel_header_is_not_simulated(self):
-        self.late(boot_image(b'UNCOMPRESSED_IMG' + kernel() + DTB), 'GZipPkgCheck', 'UNCOMPRESSED_IMG')
+        self.late(boot_image(b'UNCOMPRESSED_IMG' + kernel() + DTB), 'GZipPkgCheck', 'matches on IDs')
+
+    def test_headers_past_v1_are_not_simulated(self):
+        for version in (2, 3):
+            with self.subTest(version=version):
+                self.late(patched(self.good(), header_version=version), 'BootLinux', 'matches on IDs')
 
     def test_gzip_without_arm64_magic_takes_32_bit_path(self):
         self.late(boot_image(gz(bytes(4096)) + DTB), 'GZipPkgCheck', 'AArch32')
@@ -253,19 +308,30 @@ class RejectionTests(unittest.TestCase):
         self.late(boot_image(bytes(flagged) + DTB), 'decompress', 'Something went wrong')
 
     def test_decompressed_output_over_the_limit(self):
-        self.late(boot_image(gz(kernel(KERNEL_LIMIT + 4096)) + DTB), 'decompress', 'Output buffer full')
+        self.late(boot_image(gz(kernel(BUDGET + 4096)) + DTB), 'decompress', 'Output buffer full')
 
     def test_blob_as_long_as_the_output_space(self):
-        self.late(boot_image(gz(kernel()) + DTB + bytes(KERNEL_LIMIT)), 'decompress', 'not enough')
+        self.late(boot_image(gz(kernel()) + DTB + bytes(BUDGET)), 'decompress', 'not enough')
 
     def test_runtime_image_size_reaches_the_dtb(self):
-        self.late(boot_image(gz(kernel(image_size=KERNEL_LIMIT)) + DTB), 'GZipPkgCheck', 'Dtb header can get corrupted')
+        self.late(boot_image(gz(kernel(image_size=BUDGET + 1)) + DTB), 'GZipPkgCheck', 'DTB header can get corrupted')
+        self.assertTrue(abl_sim.load(boot_image(gz(kernel(image_size=BUDGET)) + DTB), 8).image)
+
+    def test_ramdisk_shrinks_what_the_image_may_reach(self):
+        ramdisk = bytes(0x1000000)
+        img = boot_image(gz(kernel(image_size=BUDGET - 0x1000000 + 1)) + DTB, ramdisk)
+        self.late(img, 'GZipPkgCheck', 'DTB header can get corrupted')
+        self.assertTrue(abl_sim.load(boot_image(gz(kernel(image_size=BUDGET - 0x1000000)) + DTB, ramdisk), 8).image)
+
+    def test_ramdisk_leaves_no_space_for_the_kernel(self):
+        self.late(boot_image(good_kernel_blob(), bytes(BUDGET)), 'BootLinux', 'Not Enough space left')
+        self.assertTrue(abl_sim.load(boot_image(good_kernel_blob(), bytes(BUDGET - 0x100000)), 8).image)
 
     def test_no_dtb_appended(self):
-        self.late(boot_image(gz(kernel())), 'DTBImgCheckAndAppendDT', 'beyond the kernel size')
+        self.late(boot_image(gz(kernel())), 'DTBImgCheckAndAppendDT', 'beyond the image size')
 
     def test_truncated_dtb(self):
-        self.late(boot_image(gz(kernel()) + DTB[:-1]), 'DTBImgCheckAndAppendDT', 'beyond the kernel size')
+        self.late(boot_image(gz(kernel()) + DTB[:-1]), 'DTBImgCheckAndAppendDT', 'beyond the image size')
 
     def test_junk_where_the_dtb_should_be(self):
         self.late(boot_image(gz(kernel()) + bytes(4096)), 'DTBImgCheckAndAppendDT', 'blob not found')
@@ -281,15 +347,9 @@ class RejectionTests(unittest.TestCase):
     def test_two_dtbs(self):
         self.late(boot_image(gz(kernel()) + DTB + DTB), 'DTBImgCheckAndAppendDT', 'Not the single appended DTB')
 
-    def test_dtb_over_2_mib(self):
-        big = edit_tree(lambda tree: tree.root.set('padding', bytes(2 * 1024 * 1024)))
+    def test_dtb_over_its_room(self):
+        big = edit_tree(lambda tree: tree.root.set('padding', bytes(DTB_ROOM + 4096)))
         self.late(boot_image(gz(kernel()) + big), 'DeviceTreeAppended', 'Tag size is over the limit')
-
-    def test_ramdisk_over_35_mib(self):
-        self.late(boot_image(good_kernel_blob(), bytes(RAMDISK_LIMIT + 1)), 'LoadAddrAndDTUpdate', 'Ramdisk size is over')
-
-    def test_ramdisk_at_35_mib_passes(self):
-        self.assertEqual(len(abl_sim.load(boot_image(good_kernel_blob(), bytes(RAMDISK_LIMIT)), 8).ramdisk), RAMDISK_LIMIT)
 
     def test_header_offsets_past_the_tree(self):
         for offset, value in ((32, 1 << 30), (36, 1 << 30), (16, 1 << 30)):
@@ -322,8 +382,8 @@ class RejectionTests(unittest.TestCase):
                 self.late(boot_image(gz(kernel()) + dtb), 'QueryMemoryCellSize', name)
 
     def test_tree_grown_into_the_ramdisk(self):
-        near = edit_tree(lambda tree: tree.root.set('padding', bytes(2 * 1024 * 1024 - len(DTB) - 48)))
-        self.assertLessEqual(len(near), abl_sim.DTB_LIMIT)
+        near = edit_tree(lambda tree: tree.root.set('padding', bytes(DTB_ROOM + 4096 - len(DTB) - 48)))
+        self.assertLessEqual(len(near), DTB_ROOM + 4096)
         self.late(boot_image(gz(kernel()) + near, BUNDLE), 'LoadAddrAndDTUpdate', 'runs into the ramdisk')
         self.assertTrue(abl_sim.load(boot_image(gz(kernel()) + near), 8).dtb)
 
@@ -348,15 +408,24 @@ class WhatAblDoesTests(unittest.TestCase):
         memory = fdt.parse(self.loaded(edit_tree(cells), ram_gib=2).dtb).find('/memory')
         self.assertEqual(memory.cells('reg'), (0x80000000, 0x80000000))
 
-    def test_chosen_gets_bootargs_seed_and_initrd_but_no_rng_seed(self):
+    def test_chosen_gets_bootargs_seeds_and_initrd(self):
         chosen = fdt.parse(self.loaded().dtb).find('/chosen')
+        ramdisk_addr = layout(len(BUNDLE))[0]
         self.assertIn('androidboot.verifiedbootstate=orange', chosen.string('bootargs'))
         self.assertEqual(len(chosen.props['kaslr-seed']), 8)
-        self.assertNotIn('rng-seed', chosen.props)
-        self.assertEqual(struct.unpack('>Q', chosen.props['linux,initrd-start'])[0], RAMDISK_ADDR)
-        self.assertEqual(struct.unpack('>Q', chosen.props['linux,initrd-end'])[0], RAMDISK_ADDR + len(BUNDLE))
+        self.assertEqual(len(chosen.props['rng-seed']), 512)
+        self.assertEqual(struct.unpack('>Q', chosen.props['linux,initrd-start'])[0], ramdisk_addr)
+        self.assertEqual(struct.unpack('>Q', chosen.props['linux,initrd-end'])[0], ramdisk_addr + len(BUNDLE))
         self.assertEqual(chosen.string('stdout-path'), 'serial0:115200n8')
-        self.assertEqual(list(chosen.props)[:4], ['linux,initrd-end', 'linux,initrd-start', 'kaslr-seed', 'bootargs'])
+        self.assertEqual(list(chosen.props)[:5], ['linux,initrd-end', 'linux,initrd-start', 'kaslr-seed', 'rng-seed', 'bootargs'])
+
+    def test_memory_gets_ddr_details(self):
+        memory = fdt.parse(self.loaded().dtb).find('/memory')
+        self.assertEqual(memory.cells('ddr_device_type'), (7,))
+        for name in ('ddr_device_rank_ch0', 'ddr_device_rank_ch1', 'ddr_device_hbb_ch0_rank0', 'ddr_device_hbb_ch0_rank1',
+                     'ddr_device_hbb_ch1_rank0', 'ddr_device_hbb_ch1_rank1'):
+            self.assertEqual(len(memory.props[name]), 4, name)
+        self.assertEqual(memory.string('device_type'), 'memory')
 
     def test_no_ramdisk_no_initrd_properties(self):
         chosen = fdt.parse(self.loaded(ramdisk=b'').dtb).find('/chosen')
@@ -364,8 +433,10 @@ class WhatAblDoesTests(unittest.TestCase):
         self.assertNotIn('linux,initrd-end', chosen.props)
 
     def test_seed_is_fresh_each_boot(self):
-        seed = lambda: fdt.parse(self.loaded().dtb).find('/chosen').props['kaslr-seed']
-        self.assertNotEqual(seed(), seed())
+        seed = lambda: fdt.parse(self.loaded().dtb).find('/chosen').props
+        first, second = seed(), seed()
+        self.assertNotEqual(first['kaslr-seed'], second['kaslr-seed'])
+        self.assertNotEqual(first['rng-seed'], second['rng-seed'])
 
     def test_header_cmdline_comes_first_and_is_cut_at_511(self):
         def with_cmdline(text):
@@ -409,10 +480,10 @@ class WhatAblDoesTests(unittest.TestCase):
             img = boot_image(gz(kernel(text_offset=0x200000)) + DTB)
             abl_sim.write(abl_sim.load(patched(img, kernel_addr=0x8000, ramdisk_addr=0x1000000, tags_addr=0x100), 8), directory)
             manifest = json.loads((directory / 'load.json').read_text())
-            self.assertEqual((manifest['entry'], manifest['dtb_addr']), (0x80080000, 0x83200000))
+            self.assertEqual((manifest['kernel_entry'], manifest['dtb_addr']), (0x80080000, 0x853fe000))
 
-    def test_version_and_v1_fields_are_not_checked(self):
-        for version in (0, 1, 2):
+    def test_v0_and_v1_both_load(self):
+        for version in (0, 1):
             with self.subTest(version=version):
                 self.assertTrue(self.loaded(change=lambda img: patched(img, header_version=version)).image)
 

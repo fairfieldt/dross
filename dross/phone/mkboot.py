@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Build a boot image for reference ABL: gzip Image with one DTB appended, in an Android header v1, page size 4096."""
+"""Build a boot image for OnePlus's ABL: gzip Image with one DTB appended, in an Android header v1, page size 4096.
+
+Limits follow the 11.1.2.2 ABL as read offline in results/oneplus-6t/firmware/abl-findings.md; none of this has run on a phone.
+A raw Image in v0 or v1 would fail with "DTB offset is NULL", and raw otherwise needs a DTB that matches on IDs.
+"""
 import argparse
 import gzip
 import hashlib
 from pathlib import Path
 import struct
 import sys
-from abl_sim import (ARM64_MAGIC, DTB_LIMIT, DTB_PAD, KERNEL_ADDR, KERNEL_LIMIT, RAMDISK_ADDR, RAMDISK_LIMIT, TAGS_ADDR)
+from abl_sim import ARM64_MAGIC, BUDGET, DTB_PAD, DTB_ROOM, KERNEL_ADDR, PAGE, layout
 import fdt
 
-PAGE = 4096
 BUNDLE_MAGIC = b'DROSSRV1'  # rv64/pack.py
 
 
 def boot_image(kernel, ramdisk=b''):
     """A header page, then kernel and ramdisk padded to pages. ABL ignores the addresses, but they say what it will do."""
     header = bytearray(PAGE)
-    struct.pack_into('<8s10I', header, 0, b'ANDROID!', len(kernel), KERNEL_ADDR, len(ramdisk), RAMDISK_ADDR, 0, 0, TAGS_ADDR,
+    ramdisk_addr, dtb_addr = layout(len(ramdisk))
+    struct.pack_into('<8s10I', header, 0, b'ANDROID!', len(kernel), KERNEL_ADDR, len(ramdisk), ramdisk_addr, 0, 0, dtb_addr,
                      PAGE, 1, 0)
     digest = hashlib.sha1()  # As AOSP's mkbootimg forms the id, over kernel, ramdisk, second and recovery dtbo.
     for part in (kernel, ramdisk, b'', b''):
@@ -33,19 +37,22 @@ def build(image, dtb, ramdisk=b''):
     image_size = struct.unpack_from('<Q', image, 16)[0]
     if image_size < len(image):
         raise ValueError(f'kernel header image_size {image_size} is smaller than the file, {len(image)} bytes')
-    if image_size >= KERNEL_LIMIT:
-        raise ValueError(f'kernel image_size {image_size} must be under {KERNEL_LIMIT} bytes (49.5 MiB), where ABL puts the DTB')
-    if len(dtb) + DTB_PAD > DTB_LIMIT:
-        raise ValueError(f'DTB is {len(dtb)} bytes; ABL needs it, with room for its edits, under {DTB_LIMIT} bytes (2 MiB)')
-    fdt.parse(dtb)
-    if len(ramdisk) > RAMDISK_LIMIT:
-        raise ValueError(f'ramdisk is {len(ramdisk)} bytes; the limit is {RAMDISK_LIMIT} (35 MiB)')
+    rounded = (len(ramdisk) + PAGE - 1) & -PAGE
+    if image_size + rounded > BUDGET:
+        raise ValueError(f'kernel image_size {image_size} and rounded ramdisk {rounded} come to {image_size + rounded} bytes; '
+                         f'the limit is {BUDGET} (83.49 MiB)')
+    if len(dtb) + DTB_PAD > DTB_ROOM:
+        raise ValueError(f'DTB is {len(dtb)} bytes; ABL needs it, with room for its edits, under {DTB_ROOM} bytes (2 MiB)')
+    chosen = fdt.parse(dtb).find('/chosen')
+    if chosen is not None and 'bootargs' in chosen.props:
+        raise ValueError("DTB sets /chosen/bootargs; ABL appends after a NUL, where a C string reader misses ABL's arguments")
     if ramdisk and ramdisk[:8] != BUNDLE_MAGIC:
         raise ValueError('ramdisk is not a module bundle from rv64/pack.py')
     # Python's gzip writes the plain 10-byte header, which is all ABL's decompress is sure to read.
     kernel = gzip.compress(image, 9, mtime=0) + dtb
-    if len(kernel) >= KERNEL_LIMIT:
-        raise ValueError(f'gzip Image and DTB come to {len(kernel)} bytes; they must be under {KERNEL_LIMIT} (49.5 MiB)')
+    room = layout(len(ramdisk))[1] - KERNEL_ADDR
+    if len(kernel) >= room:
+        raise ValueError(f'gzip Image and DTB come to {len(kernel)} bytes; with this ramdisk they must be under {room}')
     return boot_image(kernel, ramdisk)
 
 

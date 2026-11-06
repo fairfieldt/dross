@@ -6,7 +6,7 @@ FDT_NOP may appear between any tokens; pack() leaves them out, and rebuilds the 
 import struct
 
 MAGIC = 0xd00dfeed
-MAX_DTB = 2 * 1024 * 1024
+MAX_DTB = 0x200000 + 4096  # The room ABL leaves below the ramdisk.
 BEGIN_NODE, END_NODE, PROP, NOP, END = 1, 2, 3, 4, 9
 
 

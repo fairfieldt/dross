@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Check a boot image as Qualcomm's reference ABL does, then load it the way ABL would.
+"""Check a boot image as OnePlus's ABL does, then load it the way ABL would.
 
-Every rule comes from the reference source, tag LA.UM.7.3.c25-02600-sdm845.0, in QcomModulePkg/Library/BootLib/ unless
-another file is named. That is not OnePlus's binary, and no rule here has been checked against a phone. Passing means only
-that the image satisfies our reading of that source.
+Rules with a hex address come from an offline read of the 11.1.2.2 ABL, results/oneplus-6t/firmware/abl-findings.md. Those
+without one come from the source that read found still fits, Qualcomm's LA.UM.7.3.c25-02600-sdm845.0, in
+QcomModulePkg/Library/BootLib/ unless another file is named. None of it has been checked against a phone.
 
-It assumes a `fastboot boot` on an unlocked phone with dtbo erased on the active slot. Left out: AVB, which continues when
-unlocked unless vbmeta itself is unusable (VerifiedBoot.c); MDTP; overlays from a valid dtbo; the UNCOMPRESSED_IMG path;
-and what depends on fuses or firmware, namely DeviceTreeCompatible's ID match, UpdateGranuleInfo and UpdatePartialGoodsNode.
-With no ID match to go on, this always takes the stricter single appended DTB path.
+It assumes a `fastboot boot` of this build on an unlocked phone with dtbo erased on the active slot. Left out: AVB, which
+continues when unlocked unless vbmeta itself is unusable (VerifiedBoot.c); MDTP; overlays from a valid dtbo; and what depends
+on fuses or firmware, namely DeviceTreeCompatible's ID match, the DTB edits for /mem-offline, demura and partial goods. With
+no ID match to go on, this takes the single appended DTB path, the only one that fits gzip in header v0 or v1. So the wrapper
+and headers v2 and v3, which need an ID match to land on their DTB, are refused as not simulated.
 """
 import argparse
 from collections import namedtuple
@@ -22,13 +23,11 @@ import fdt
 
 U32 = 0xffffffff
 BASE = 0x80000000  # BaseMem reads the RAM partition table. Not read directly; the device tree and Renegade agree.
-KERNEL_ADDR = BASE | 0x00080000  # PcdGet32 (KernelLoadAddress), QcomModulePkg.dec, whatever text_offset says.
-TAGS_ADDR = BASE | 0x03200000  # TagsAddress
-RAMDISK_ADDR = BASE | 0x03400000  # RamdiskLoadAddress
-RAMDISK_END = BASE | 0x05700000  # RamdiskEndAddress
-KERNEL_LIMIT = TAGS_ADDR - KERNEL_ADDR
-DTB_LIMIT = RAMDISK_ADDR - TAGS_ADDR
-RAMDISK_LIMIT = RAMDISK_END - RAMDISK_ADDR
+KERNEL_ADDR = BASE + 0x80000  # 0x255c8-0x25614, whatever text_offset says: that field is never read.
+KERNEL_END = BASE + 0x5600000  # 0x54510
+DTB_ROOM = 0x200000  # 0x2569c, plus a page.
+PAGE = 4096
+BUDGET = KERNEL_END - KERNEL_ADDR - DTB_ROOM - 2 * PAGE  # 0x537e000, 83.49 MiB, for image_size and the rounded ramdisk.
 MAX_DOWNLOAD = 512 * 1024 * 1024  # MAX_DOWNLOAD_SIZE, FastbootCmds2.h
 SIGACTUAL = 4096  # FastbootCmds2.h
 HEADER_SIZE = 1632  # sizeof (boot_img_hdr), BootImage.h
@@ -38,7 +37,7 @@ DTB_PAD = 2048  # DTB_PAD_SIZE, UpdateDeviceTree.c
 # What UEFI's DisplaySplashBufferInfo should hold, from Linux's tree. Unconfirmed on a phone.
 SPLASH = 0x9d400000, 0x02400000
 
-Loaded = namedtuple('Loaded', 'image dtb appended_dtb ramdisk ram')
+Loaded = namedtuple('Loaded', 'image dtb appended_dtb ramdisk ram dtb_addr ramdisk_addr')
 
 
 class Rejected(Exception):
@@ -67,8 +66,14 @@ def _round_to_page(x, page):
     return _add_of(x, page - 1) & ~(page - 1) & U32
 
 
+def layout(ramdisk_size, page=PAGE):
+    """Ramdisk and DTB addresses, down from the kernel region's end, so both move with the ramdisk (0x25670-0x256a8)."""
+    ramdisk = KERNEL_END - (((ramdisk_size + page - 1) & -page) + page)
+    return ramdisk, ramdisk - (DTB_ROOM + page)
+
+
 def check_header(img):
-    """The checks fastboot makes and can still report. Returns (kernel size, ramdisk size, page size, cmdline)."""
+    """The checks fastboot makes and can still report. Returns (kernel size, ramdisk size, page size, version, cmdline)."""
     # CmdDownload, FastbootCmds.c.
     if len(img) > MAX_DOWNLOAD:
         raise _early('CmdDownload', 'Requested download size is more than max allowed')
@@ -76,8 +81,8 @@ def check_header(img):
     if len(img) < HEADER_SIZE:
         raise _early('CmdBoot', 'Invalid Boot image Header')
     # CheckImageHeader, BootLinux.c, called by CmdBoot and again by LoadImageAndAuthVB2. BootIntoRecovery is false for both,
-    # so nothing looks at the header version or the v1 recovery_dtbo and header_size fields. Load addresses go unread too.
-    magic, kernel_size, _, ramdisk_size, _, _, _, _, page_size = struct.unpack_from('<8s8I', img)
+    # so nothing looks at the v1 recovery_dtbo and header_size fields. Load addresses go unread too.
+    magic, kernel_size, _, ramdisk_size, _, _, _, _, page_size, version = struct.unpack_from('<8s9I', img)
     if magic != b'ANDROID!':
         raise _early('CheckImageHeader', 'Invalid boot image header')
     if not kernel_size or not page_size:
@@ -102,15 +107,15 @@ def check_header(img):
     if ((MAX_DOWNLOAD - ((actual - SIGACTUAL) & U32)) & U32) < page_size:
         raise _early('CmdBoot', 'BootImage: Size os greater than boot image buffer can hold')
     # CmdBoot forces the terminator; extra_cmdline goes unread.
-    return kernel_size, ramdisk_size, page_size, bytes(img[64:64 + 511]).split(b'\0', 1)[0]
+    return kernel_size, ramdisk_size, page_size, version, bytes(img[64:64 + 511]).split(b'\0', 1)[0]
 
 
-def _decompress(blob):
+def _decompress(blob, limit):
     """decompress, Decompress.c: raw inflate after a 10-byte header and optional name. Returns (image, end of gzip)."""
     if len(blob) <= 10:
         raise _late('decompress', 'the input data is not a gzip package')
-    if KERNEL_LIMIT <= len(blob):
-        raise _late('decompress', f'the available length {KERNEL_LIMIT} of out_buf is not enough, need {len(blob)}')
+    if limit <= len(blob):
+        raise _late('decompress', f'the available length: {limit} of out_buf is not enough, need {len(blob)}')
     at = 10
     if blob[3] & 8:  # Other flags aren't skipped, so inflate fails on what they add.
         for _ in range(256):
@@ -121,33 +126,33 @@ def _decompress(blob):
                 break
     stream = zlib.decompressobj(-zlib.MAX_WBITS)
     try:
-        image = stream.decompress(blob[at:], KERNEL_LIMIT)
+        image = stream.decompress(blob[at:], limit)
     except zlib.error:
         raise _late('decompress', 'Something went wrong while decompression') from None
     if not stream.eof:
-        reason = 'Output buffer full' if len(image) >= KERNEL_LIMIT else 'Something went wrong while decompression'
+        reason = 'Output buffer full' if len(image) >= limit else 'Something went wrong while decompression'
         raise _late('decompress', reason)
     # next_in - in_buf + 8. The footer's CRC and size go unread.
     return image, len(blob) - len(stream.unused_data) + 8
 
 
-def gzip_pkg_check(blob):
-    """GZipPkgCheck, BootLinux.c. Returns (Image, DTB offset in the kernel blob)."""
+def gzip_pkg_check(blob, limit):
+    """GZipPkgCheck, BootLinux.c. limit is dtb - kernel (0x258fc, 0x259cc). Returns (Image, DTB offset in the kernel blob)."""
     # is_gzip_package, Decompress.c.
     if len(blob) >= 10 and blob[:3] == b'\x1f\x8b\x08':
-        image, dtb_offset = _decompress(blob)
+        image, dtb_offset = _decompress(blob, limit)
         if len(image) <= 8:  # sizeof (struct kernel64_hdr *), a pointer.
             raise _late('GZipPkgCheck', 'Decompress kernel size is smaller than image header size')
     elif blob[:16] == b'UNCOMPRESSED_IMG':
-        raise _late('GZipPkgCheck', 'UNCOMPRESSED_IMG path not simulated; the notes could not confirm OnePlus has it')
+        raise _late('GZipPkgCheck', 'UNCOMPRESSED_IMG wrapper not simulated: it needs a DTB that matches on IDs')
     else:
-        # A raw arm64 Image stops at the DTB check, with offset 0, and would never have been copied to the load address.
+        # A raw arm64 Image is copied, unlike in the reference (0x2599c-0x259b4), but its DTB offset stays 0.
         image, dtb_offset = blob, 0
     if image[56:60] != ARM64_MAGIC:
         raise _late('GZipPkgCheck', 'no ARM64 magic: ABL would take its 32-bit path and enter this as AArch32')
     image_size = struct.unpack_from('<Q', image, 16)[0]
-    if KERNEL_ADDR + image_size >= TAGS_ADDR:
-        raise _late('GZipPkgCheck', f'Dtb header can get corrupted due to runtime kernel size: image_size {image_size}')
+    if image_size > limit:
+        raise _late('GZipPkgCheck', f'DTB header can get corrupted due to runtime kernel size: image_size {image_size}')
     return image, dtb_offset
 
 
@@ -160,27 +165,30 @@ def _is_fdt(img, at):
 
 
 def appended_dtb(img, page_size, kernel_size, dtb_offset):
-    """DTBImgCheckAndAppendDT, BootLinux.c, with no valid dtbo and DeviceTreeAppended finding no ID match."""
+    """DTBImgCheckAndAppendDT, BootLinux.c, 0x25fc4-0x26568, with no valid dtbo and DeviceTreeAppended finding no ID match."""
     function = 'DTBImgCheckAndAppendDT'
     if dtb_offset >= kernel_size:
-        raise _late(function, 'Dtb offset goes beyond the kernel size')
+        raise _late(function, 'Dtb offset goes beyond the image size')
     at = page_size + dtb_offset
     if not _is_fdt(img, at):
-        raise _late(function, 'Error: Appended Device Tree blob not found')
+        # Offset 0 is a raw Image in v0 or v1: DeviceTreeAppended logs this, then the kernel itself is tested as a tree.
+        reason = 'DTB offset is NULL. ' if not dtb_offset else ''
+        raise _late(function, reason + 'Error: Device Tree blob not found')
     total = struct.unpack_from('>I', img, at + 4)[0]
     if kernel_size - dtb_offset < total:
-        raise _late(function, 'Dtb offset goes beyond the kernel size')
+        raise _late(function, 'Dtb offset goes beyond the image size')
     if _is_fdt(img, at + total):
         raise _late(function, 'Not the single appended DTB')
     # DeviceTreeAppended, LocateDeviceTree.c, refuses this on an ID match. The single-DTB path then copies it regardless,
     # and LoadAddrAndDTUpdate's ramdisk copy lands on the end of it.
-    if total > DTB_LIMIT:
+    if total > DTB_ROOM + page_size:
         raise _late('DeviceTreeAppended', f'Tag size is over the limit: {total}')
     return bytes(img[at:at + total])
 
 
 def final_cmdline(cmdline):
-    """UpdateCmdLineParams, UpdateCmdLine.c, and AppendVBCommonCmdLine, VerifiedBoot.c. Values stand in for firmware's."""
+    """UpdateCmdLineParams, UpdateCmdLine.c, and AppendVBCommonCmdLine, VerifiedBoot.c. Values stand in for firmware's, and
+    AppendOemCmdLine's many additions (strings from 0x5af00) are left out, since nothing in dross reads them."""
     final = cmdline + (b' androidboot.verifiedbootstate=orange androidboot.keymaster=1 '
                        b' androidboot.bootdevice=1d84000.ufshc androidboot.serialno=00000000 androidboot.baseband=msm')
     # CmdBoot resets BootDevImage before BootLinux, which sets it again only for a root= in the header's command line.
@@ -204,7 +212,12 @@ def _check_header_ext(dtb):
             off_reserves <= total)
 
 
-def update_device_tree(dtb, cmdline, ramdisk_size, ram):
+def _append(node, name, value):
+    """fdt_appendprop: a new property goes first in the node, an existing one grows."""
+    node.set(name, node.props.get(name, b'') + value)
+
+
+def update_device_tree(dtb, cmdline, ramdisk_size, ram, ramdisk_addr, room):
     """UpdateDeviceTree, UpdateDeviceTree.c. Returns the edited, packed tree."""
     function = 'UpdateDeviceTree'
     if not _is_fdt(dtb, 0) or not _check_header_ext(dtb):
@@ -229,6 +242,12 @@ def update_device_tree(dtb, cmdline, ramdisk_size, ram):
     # dev_tree_add_mem_info and dev_tree_add_mem_infoV64: the first partition replaces reg, later ones append.
     form, mask = ('>I', U32) if address_cells == 1 else ('>Q', 2 ** 64 - 1)
     memory.set('reg', b''.join(struct.pack(form, value & mask) for entry in ram for value in entry))
+    # 0x2b920-0x2c0a4. The binary allows at most 2 channels of 2 ranks. These values are invented; firmware has the real ones.
+    _append(memory, 'ddr_device_type', struct.pack('>I', 7))
+    for channel in range(2):
+        _append(memory, f'ddr_device_rank_ch{channel}', struct.pack('>I', 2))
+        for rank in range(2):
+            _append(memory, f'ddr_device_hbb_ch{channel}_rank{rank}', struct.pack('>I', 15))
     # UpdateSplashMemInfo: only with a reg of exactly four cells. Failure here is ignored, as UpdateDeviceTree does.
     splash = tree.find('/reserved-memory/splash_region')
     if splash is not None and len(splash.props.get('reg', b'')) == 16:
@@ -236,35 +255,40 @@ def update_device_tree(dtb, cmdline, ramdisk_size, ram):
     chosen = tree.find('/chosen')
     if chosen is None:
         raise _late(function, 'ERROR: Could not find chosen node ...')
-    # fdt_appendprop_string: a bootargs already in the tree stays, ahead of a NUL, where a C string reader misses ABL's.
-    chosen.set('bootargs', chosen.props.get('bootargs', b'') + cmdline + b'\0')
-    # GetKaslrSeed, then fdt_appendprop_u64. Nothing adds an rng-seed.
-    chosen.set('kaslr-seed', chosen.props.get('kaslr-seed', b'') + os.urandom(8))
+    # fdt_appendprop_string, 0x2c1a0: a bootargs already in the tree stays, ahead of a NUL, where a C string reader misses ABL's.
+    _append(chosen, 'bootargs', cmdline + b'\0')
+    # 64 appends of 8 bytes, 0x2c318-0x2c3b8. Fresh here, but no substitute for a phone's: it only stands in for firmware's RNG.
+    _append(chosen, 'rng-seed', os.urandom(512))
+    # GetKaslrSeed, 0x2c42c-0x2c55c.
+    _append(chosen, 'kaslr-seed', os.urandom(8))
     if ramdisk_size:
-        chosen.set('linux,initrd-start', struct.pack('>Q', RAMDISK_ADDR))
-        chosen.set('linux,initrd-end', struct.pack('>Q', RAMDISK_ADDR + ramdisk_size))
+        chosen.set('linux,initrd-start', struct.pack('>Q', ramdisk_addr))
+        chosen.set('linux,initrd-end', struct.pack('>Q', ramdisk_addr + ramdisk_size))
     # UpdateFstabNode needs /firmware/android/fstab, which dross's trees don't have. pack() stands for fdt_pack.
     edited = tree.pack()
-    # LoadAddrAndDTUpdate copies the ramdisk after this, over the tail of a tree that grew past RamdiskLoadAddress. ABL
+    # LoadAddrAndDTUpdate copies the ramdisk after this, over the tail of a tree that grew past the ramdisk's address. ABL
     # doesn't notice; the kernel would see a corrupt tree.
-    if ramdisk_size and len(edited) > DTB_LIMIT:
+    if ramdisk_size and len(edited) > room:
         raise _late('LoadAddrAndDTUpdate', f'edited DTB of {len(edited)} bytes runs into the ramdisk')
     return edited
 
 
 def load(img, ram_gib):
     """BootLinux, BootLinux.c, in its order. Raises Rejected, or returns what ABL leaves in memory."""
-    kernel_size, ramdisk_size, page_size, cmdline = check_header(img)
+    kernel_size, ramdisk_size, page_size, version, cmdline = check_header(img)
+    if version >= 2:
+        raise _late('BootLinux', f'header v{version} not simulated: it needs a DTB that matches on IDs (0x25bf8, 0x25d08)')
+    ramdisk_addr, dtb_addr = layout(ramdisk_size, page_size)
+    if dtb_addr <= KERNEL_ADDR:  # 0x256a4
+        raise _late('BootLinux', f'Not Enough space left to load kernel image: ramdisk of {ramdisk_size} bytes')
     blob = bytes(img[page_size:page_size + kernel_size])
-    image, dtb_offset = gzip_pkg_check(blob)
+    image, dtb_offset = gzip_pkg_check(blob, dtb_addr - KERNEL_ADDR)
     dtb = appended_dtb(img, page_size, kernel_size, dtb_offset)
-    # LoadAddrAndDTUpdate.
-    if RAMDISK_LIMIT < ramdisk_size:
-        raise _late('LoadAddrAndDTUpdate', f'Error: Ramdisk size is over the limit: {ramdisk_size}')
     ram = ram_layout(ram_gib)
-    edited = update_device_tree(dtb, final_cmdline(cmdline), ramdisk_size, ram)
+    edited = update_device_tree(dtb, final_cmdline(cmdline), ramdisk_size, ram, ramdisk_addr, ramdisk_addr - dtb_addr)
     ramdisk_at = page_size + _round_to_page(kernel_size, page_size)
-    return Loaded(image, edited, dtb, bytes(img[ramdisk_at:ramdisk_at + ramdisk_size]), ram)
+    ramdisk = bytes(img[ramdisk_at:ramdisk_at + ramdisk_size])
+    return Loaded(image, edited, dtb, ramdisk, ram, dtb_addr, ramdisk_addr)
 
 
 def write(loaded, directory):
@@ -272,11 +296,11 @@ def write(loaded, directory):
     (directory / 'Image').write_bytes(loaded.image)
     (directory / 'dtb').write_bytes(loaded.dtb)
     (directory / 'ramdisk').unlink(missing_ok=True)
+    manifest = {'kernel': 'Image', 'kernel_entry': KERNEL_ADDR, 'dtb': 'dtb', 'dtb_addr': loaded.dtb_addr,
+                'ram': [{'base': base, 'size': size} for base, size in loaded.ram]}
     if loaded.ramdisk:
         (directory / 'ramdisk').write_bytes(loaded.ramdisk)
-    manifest = {'entry': KERNEL_ADDR, 'dtb_addr': TAGS_ADDR,
-                'initrd_addr': RAMDISK_ADDR if loaded.ramdisk else None, 'initrd_size': len(loaded.ramdisk),
-                'ram': [{'base': base, 'size': size} for base, size in loaded.ram]}
+        manifest.update(initrd='ramdisk', initrd_addr=loaded.ramdisk_addr)
     (directory / 'load.json').write_text(json.dumps(manifest, indent=2) + '\n')
 
 
@@ -289,8 +313,9 @@ if __name__ == '__main__':
     if args.ram_gib < 1:
         parser.error('--ram-gib must be at least 1')
     try:
-        write(load(args.image.read_bytes(), args.ram_gib), args.output)
+        loaded = load(args.image.read_bytes(), args.ram_gib)
     except Rejected as error:
         seen = 'after OKAY; USB is stopped, so the phone disconnects' if error.after_usb else 'fastboot reports FAILED'
         sys.exit(f'abl_sim: rejected by {error} ({seen})')
-    print(f'{args.image}: accepted. Entry {KERNEL_ADDR:#x}, x0 {TAGS_ADDR:#x}; wrote {args.output}')
+    write(loaded, args.output)
+    print(f'{args.image}: accepted. Entry {KERNEL_ADDR:#x}, x0 {loaded.dtb_addr:#x}; wrote {args.output}')
