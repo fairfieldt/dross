@@ -95,6 +95,8 @@ pub struct Headless {
     pub idle: bool,
     /// What `set_resizable` was last told.
     pub resizable: Option<(u32, u32)>,
+    /// What `set_title` was last told.
+    pub title: String,
     /// Acts as a window server's clipboard, holding this.
     pub system_clipboard: Option<String>,
     /// What it is to the window that opened it, if one did, and the title it asked for.
@@ -144,6 +146,10 @@ impl Backend for Headless {
     }
     fn now(&self) -> u64 {
         self.clock
+    }
+    fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
+        self.title = String::from(title);
+        Ok(())
     }
     fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), BackendError> {
         self.resizable = Some((min_width, min_height));

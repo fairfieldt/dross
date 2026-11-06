@@ -22,6 +22,8 @@ pub struct Scroll {
     /// The child's width when last placed, and the place to hold when that next happens.
     child_width: u32,
     anchor: Option<Anchor>,
+    /// Where to go when the child is next placed, whatever else it holds.
+    going: Option<u32>,
     /// What shows where a short child leaves room.
     background: Option<u32>,
 }
@@ -37,6 +39,7 @@ impl Scroll {
             rtl: false,
             child_width: 0,
             anchor: None,
+            going: None,
             background: None,
         }
     }
@@ -89,6 +92,12 @@ impl Scroll {
             cx.relayout();
             cx.repaint();
         }
+    }
+    /// Moves the view once the child, which has just changed, has its new height. Call through `Ui::update`.
+    pub fn scroll_to_when_placed(&mut self, cx: &mut Cx, offset: u32) {
+        self.going = Some(offset);
+        cx.relayout();
+        cx.repaint();
     }
     fn thumb(&self) -> (i32, u32) {
         if self.content <= self.view || self.view == 0 {
@@ -167,6 +176,10 @@ impl Widget for Scroll {
         self.child_width = width;
         if self.follow_end && at_end {
             self.offset = self.max_offset();
+        }
+        if let Some(offset) = self.going.take() {
+            self.offset = offset;
+            self.anchor = None;
         }
         self.offset = self.offset.min(self.max_offset());
         let x = if self.rtl { self.bar_width as i32 } else { 0 };

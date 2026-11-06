@@ -1058,6 +1058,50 @@ fn dragging_a_splits_bar_moves_it_within_its_limits_and_says_so() {
 }
 
 #[test]
+fn either_child_of_a_split_can_be_hidden_and_the_other_has_all_the_room() {
+    let (mut ui, id, first, second) = sidebar("en", Split::side_by_side(150));
+    ui.set_visible(first, false);
+    let b = rect_of(&mut ui, second);
+    assert_eq!((b.x, b.w, b.h), (0, WIDTH, HEIGHT));
+    assert!(ui.find(Role::Splitter, "Notes").is_some());
+    ui.focus(id);
+    assert!(!ui.find(Role::Splitter, "Notes").unwrap().focused, "there's no bar to move");
+    ui.set_visible(first, true);
+    ui.set_visible(second, false);
+    let a = rect_of(&mut ui, first);
+    assert_eq!((a.x, a.w, a.h), (0, WIDTH, HEIGHT));
+    ui.set_visible(second, true);
+    assert_eq!(rect_of(&mut ui, first).w, 150, "and it's back where it was");
+    assert_eq!(rect_of(&mut ui, second).x, 156);
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn a_hidden_child_of_a_stacked_split_leaves_the_other_all_the_room() {
+    let (mut ui, _, first, second) = sidebar("en", Split::new(100));
+    ui.set_visible(first, false);
+    let b = rect_of(&mut ui, second);
+    assert_eq!((b.y, b.h), (0, HEIGHT));
+}
+
+#[test]
+fn a_splits_bar_takes_only_its_own_keys() {
+    let (mut ui, id, first, _) = sidebar("en", Split::side_by_side(150));
+    ui.focus(first);
+    ui.frame().unwrap();
+    key(&mut ui, Key::Left);
+    key(&mut ui, Key::Right);
+    key(&mut ui, Key::Right);
+    assert_eq!(ui.get(id).unwrap().position(), 150, "keys on their way up from a child aren't for it");
+    ui.focus(id);
+    ui.input(Input::Key { key: Key::Right, mods: Mods(Mods::ALT) });
+    assert_eq!(ui.get(id).unwrap().position(), 150, "nor those with a modifier, which mean something else");
+    key(&mut ui, Key::Right);
+    assert_eq!(ui.get(id).unwrap().position(), 166);
+}
+
+#[test]
 fn a_split_keeps_room_for_its_other_side_when_the_window_narrows() {
     let (mut ui, id, _, second) = sidebar("en", Split::side_by_side(300));
     ui.backend_mut().pending.push_back(oscar_ui::BackendEvent::Resize { width: 200, height: 200 });
