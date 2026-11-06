@@ -293,6 +293,7 @@ pub fn init_cpu(index: u32, apic_id: u32) {
         core::ptr::addr_of_mut!((*pc).sched).write(crate::sched::Cpu::new());
         &mut *pc
     };
+    ask_for_top_p_state();
     pc.self_ptr = pc as *mut PerCpu as u64;
     pc.index = index;
     pc.apic_id = apic_id;
@@ -339,6 +340,19 @@ pub fn init_bsp() {
     init_cpu(0, apic_id);
     crate::println!("cpu0: gdt, tss, idt loaded; xsave area {} bytes", xsave_size());
     report_p_state();
+}
+
+/// Asks an Intel CPU for its highest speed, which it holds whenever it isn't halted. Candidate: see what the boot line
+/// shows the firmware left and what a build does with this.
+fn ask_for_top_p_state() {
+    let features = Features::detect();
+    if &features.vendor != b"GenuineIntel" || features.hypervisor || features.family != 6 || rdmsr(0x1a0) >> 16 & 1 == 0 {
+        return;
+    }
+    let turbo = cpuid(6, 0).0 & 2 != 0;
+    let top = if turbo { rdmsr(0x1ad) & 0xff } else { rdmsr(0xce) >> 8 & 0xff };
+    // SAFETY: the speed request, on a CPU with speed steps turned on.
+    unsafe { wrmsr(0x199, top << 8) };
 }
 
 /// Nothing here asks for a P-state, so an Intel CPU stays at what the firmware left it: the ratio to 100 MHz to compare
