@@ -65,7 +65,7 @@ rm -rf "$stage"
 cp -R linux/rootfs "$stage"
 mkdir -p "$stage/usr/bin"
 cp "$out/posixtest" "$stage/usr/bin/dross-budget-probe"
-tar -xzf "target/alpine/$alpine" -C "$stage" ./lib/ld-musl-x86_64.so.1
+gzip -dc "target/alpine/$alpine" | tar -xf - -C "$stage" ./lib/ld-musl-x86_64.so.1
 # oscar-chat (also as ocsar-chat) for the shell.
 (cd desktop && CARGO_PROFILE_RELEASE_STRIP=true CARGO_TARGET_DIR=$PWD/../target/chat cargo build --release --target $musl -p oscar-chat)
 mkdir -p "$stage/usr/bin"
@@ -78,5 +78,9 @@ if [ -n "${FIRMWARE:-}" ]; then
     mkdir -p "$stage/lib/firmware"
     cp -R "$FIRMWARE"/. "$stage/lib/firmware/"
 fi
-(cd "$stage" && COPYFILE_DISABLE=1 tar --format ustar -cf "$out/rootfs.tar" .)
+(cd "$stage" && python3 -I -c '
+import sys, tarfile
+with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as tar:
+    tar.add(".")
+' "$out/rootfs.tar")
 ls "$out"

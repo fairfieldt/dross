@@ -13,7 +13,8 @@ sbin=${E2FSPROGS:-/usr/sbin}
 
 ROOT_MIB=${ROOT_MIB:-16384} TIMEOUT=${TIMEOUT:-28800} MEM=${MEM:-32G} linux/selfhost/run-test.sh whole.sh
 grep -q 'WHOLE: done' "$d/whole.sh.log"
-"$sbin/e2fsck" -fn "$d/root.img"
+# Replays fsd's journal, which debugfs below would not read.
+"$sbin/e2fsck" -fp "$d/root.img"
 
 rm -rf "$d/guest"
 mkdir -p "$guest/target/netboot" "$guest/unix/target"
@@ -44,6 +45,14 @@ boot() {
 (cd "$guest" && PREBUILT=1 SMP=4 MEM=4G TIMEOUT=500 boot boot-esp ./run-qemu.sh)
 (cd "$guest" && PREBUILT=1 NETBOOT=1 SMP=4 MEM=4G TIMEOUT=500 boot boot-netboot ./run-qemu.sh)
 (cd "$guest" && PREBUILT=1 SSH_PORT=${SSH_PORT:-2297} boot boot-unix unix/run-qemu.sh)
+# The packaged image, which run-qemu.sh boots as it would a network-boot loader.
+image=$here/$d/guest-image
+rm -rf "$image"
+mkdir -p "$image/target/netboot"
+cp "$guest/target/image/BOOTX64.EFI" "$image/target/netboot/dross.efi"
+cp run-qemu.sh "$image/"
+cp -R stability "$image/"
+(cd "$image" && PREBUILT=1 NETBOOT=1 SMP=4 MEM=4G TIMEOUT=500 boot boot-image ./run-qemu.sh)
 
 rm -rf "$host"
 mkdir -p "$host"
