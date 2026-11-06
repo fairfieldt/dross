@@ -199,6 +199,7 @@ def main():
     parser.add_argument("--expect", required=True)
     parser.add_argument("--initrd", type=Path, help="seedless native module bundle, at most 1 GiB")
     parser.add_argument("--live", action="store_true", help="stop capture at the required marker and leave the native system running")
+    parser.add_argument("--timeout", type=float, default=120, help="seconds from boot to the marker")
     parser.add_argument("--jtag-upload", action="store_true", help="load over JTAG instead of the network, at about 40 KiB/s")
     args = parser.parse_args()
     tcl_path(args.image)
@@ -249,7 +250,7 @@ def main():
             print(f"Booting {time.monotonic() - reset_at:.1f} s after reset.", flush=True)
             console.write(boot_command(None if bundle is None else len(bundle)).encode("ascii") + b"\r")
             marker = args.expect.encode() if args.live else b"rv64: shutdown unavailable; halted (success)"
-            output = console.until(marker, 120)
+            output = console.until(marker, args.timeout)
             if args.expect.encode() not in output: raise RuntimeError("required native success marker missing")
             print("PASS: required native marker; system left running." if args.live else
                   "PASS: required native marker and successful halt.", flush=True)
