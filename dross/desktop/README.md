@@ -242,7 +242,7 @@ Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remem
 | `/oscar/bin/VERSION/NAME` | Programs, by window protocol version | Closing and reopening it, or rebooting for the launcher, session and window server |
 | `/oscar/apps.conf` | What the launcher lists | The launcher's next opening |
 | `/oscar/desktop.conf` | Starts the session and the launcher; read by init after the root is up | Reboot |
-| `/oscar/fonts`, `/oscar/data`, `/oscar/bin/gpud` | Handed out when the desktop starts | Reboot |
+| `/oscar/fonts`, `/oscar/data`, `/oscar/bin/gpud`, `/usr/lib/libgpud-new.so` | Handed out when the desktop starts | Reboot |
 | `/root/.oscar/webb3-key` | webb3's device key, readable by root only | Reboot |
 
 A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. A change to the window protocol

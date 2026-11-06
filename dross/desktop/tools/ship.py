@@ -83,6 +83,14 @@ def put(host, path, content, keep=False, mode=None):
     return True
 
 
+def gpud_client():
+    """What connects a program's Vulkan to gpud. One older than gpud fails what it doesn't know as a lost device."""
+    out = dross / 'target/linux/client'
+    subprocess.run(['bash', 'client/build.sh', str(out)], cwd=dross.parent / 'driver', env={**os.environ, 'CC': 'zig cc -target x86_64-linux-musl'},
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return (out / 'libgpud_drm.so').read_bytes()
+
+
 def boot_lines(machine):
     """What the machine's desktop runs, which init reads from the disk."""
     fonts = '\n'.join(f'  @/oscar/fonts/{font.name}=file/{font.name} \\' for font in FONTS)
@@ -100,6 +108,7 @@ def ship_system(host, machine):
     for name, (build, directory) in {**CORE, **PROGRAMS}.items():
         changed += put(host, f'/oscar/bin/{version}/{name}', built(name, build, directory), keep=True)
     changed += put(host, '/oscar/bin/gpud', (dross / 'target/linux/gpud').read_bytes(), keep=True)
+    changed += put(host, '/usr/lib/libgpud-new.so', gpud_client(), keep=True)
     for font in FONTS:
         changed += put(host, f'/oscar/fonts/{font.name}', font.read_bytes())
     for name, path in DATA.items():
