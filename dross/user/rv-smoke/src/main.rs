@@ -88,6 +88,15 @@ fn context_probe(seed: u64) {
     assert_eq!(unsafe { rv_fp_probe(seed) }, 0);
 }
 
+// A process's last references go just after its exit is published, on the CPU it last ran on.
+fn empty_account(account: Handle) {
+    let deadline = sys::after_ms(2000);
+    while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < deadline {
+        sys::yield_now();
+    }
+    assert_eq!(sys::account_info(account).unwrap()[0], 0);
+}
+
 static DONE: AtomicU32 = AtomicU32::new(0);
 // A PL011: receive interrupt mask, then data. Reading the data clears its interrupt.
 #[cfg(target_arch = "aarch64")]
@@ -252,7 +261,7 @@ fn main(boot: Handle) -> i32 {
         sys::close(mine).unwrap();
         sys::vm_unmap(at, 4096).unwrap();
         sys::close(memory).unwrap();
-        assert_eq!(sys::account_info(account).unwrap()[0], 0);
+        empty_account(account);
         let physical = sys::system_memory_info(system).unwrap().physical_free;
         if iteration == 0 {
             free = physical;
@@ -267,12 +276,17 @@ fn main(boot: Handle) -> i32 {
     assert_eq!(sys::process_wait(p, sys::after_ms(3000)).unwrap(), -1);
     sys::close(p).unwrap();
     sys::close(mine).unwrap();
-    assert_eq!(sys::account_info(account).unwrap()[0], 0);
+    empty_account(account);
     sys::close(account).unwrap();
     sys::log("rv-smoke: user fault containment and reclamation passed");
     let base = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let source = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let sifive = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) != 0;
+    if base == 0 {
+        sys::log("rv-smoke: no UART to receive from: skipped");
+        sys::log("rv-smoke: PASS");
+        return sys::system_exit(system, 0);
+    }
     let memory = sys::mem_physical(physical, base & !4095, 4096).unwrap();
     assert_eq!(
         sys::vm_map(

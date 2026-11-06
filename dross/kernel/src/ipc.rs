@@ -429,25 +429,66 @@ pub fn reap_deferred() -> usize {
     if has_deferred() { collect_cycles() } else { 0 }
 }
 pub fn collect_cycles() -> usize {
+    try_collect_cycles().map_or(0, |(count, _)| count)
+}
+/// A collection holds every channel it found until it ends, so closing the last handle during one leaves the channel to
+/// its end: until then the peer sees no close, and what it charged stays charged. Whoever closed one can go on to look
+/// at either (a program's next system call, on the machines this was seen on: results/selfhost-perf/selftest-loop), so
+/// the close waits. Reply channels of forwarded calls are in no collection. The caller holds no lock.
+pub fn closed(was_collected_channel: bool) {
+    if !was_collected_channel {
+        return;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    while COLLECTING.load(Ordering::SeqCst) {
+        if crate::sched::sleep_ns(20_000).is_err() {
+            return;
+        }
+    }
+}
+/// Whether a collection could hold this handle's channel.
+pub fn collected(entry: &Entry) -> bool {
+    matches!(&entry.object, Object::Channel(end) if end.pair.caller.is_none())
+}
+/// As `collect_cycles`, after any collection already running, which may not have seen what the caller just did, and
+/// again if the graph was busy, so that one trace begun after this call has finished when it returns.
+pub fn collect_cycles_settled() -> usize {
+    let mut total = 0;
+    loop {
+        if let Some((count, traced)) = try_collect_cycles() {
+            total += count;
+            if traced {
+                return total;
+            }
+        }
+        if crate::sched::sleep_ns(20_000).is_err() {
+            return total;
+        }
+    }
+}
+/// How many messages it reclaimed and whether the last pass traced; None if another CPU is collecting.
+fn try_collect_cycles() -> Option<(usize, bool)> {
     COLLECTION_REQUESTED.store(true, Ordering::Release);
     if COLLECTING
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        return 0;
+        return None;
     }
     let mut count = 0;
+    let mut traced = false;
     for _ in 0..2 {
         COLLECTION_REQUESTED.store(false, Ordering::Release);
-        count += collect_once();
+        traced = false;
+        count += collect_once(&mut traced);
         if !COLLECTION_REQUESTED.load(Ordering::Acquire) {
             break;
         }
     }
     COLLECTING.store(false, Ordering::Release);
-    count
+    Some((count, traced))
 }
-fn collect_once() -> usize {
+fn collect_once(traced: &mut bool) -> usize {
     struct Node {
         pair: Arc<Pair>,
         ends: [Option<Arc<ChannelEnd>>; 2],
@@ -495,6 +536,7 @@ fn collect_once() -> usize {
         COLLECTION_REQUESTED.store(true, Ordering::Release);
         return 0;
     };
+    *traced = true;
     {
         let mut registry = PAIRS.lock();
         registry.retain(|p| p.strong_count() != 0);

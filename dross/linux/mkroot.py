@@ -28,6 +28,7 @@ class Root:
         self.dirs = {''}
         self.commands = []
         self.count = 0
+        self.links = {}
 
     def run(self):
         script = self.scratch / 'debugfs.cmd'
@@ -75,6 +76,10 @@ class Root:
         self.mkdir(os.path.dirname(path))
         self.commands.append(f'rm {quote(path)}')
         self.commands.append(f'link {quote(target)} {quote(path)}')
+        # debugfs's link leaves the inode's count alone, and e2fsck rejects that.
+        target = target.strip('/')
+        self.links[target] = self.links.get(target, 1) + 1
+        self.commands.append(f'sif {quote(target)} links_count {self.links[target]}')
         self.count += 1
 
     def add_tree(self, tree):

@@ -105,7 +105,7 @@ impl Pool {
                 handles: owned.collect(),
                 request,
             };
-            if request.number < wire::PUBLISH
+            if request.number < wire::UNMOUNT
                 || matches!(request.number, wire::UPCALL | wire::FAULT)
             {
                 if let Some(reply) = envelope.handles.first() {
@@ -118,7 +118,7 @@ impl Pool {
             }
             match request.number {
                 wire::SPAWN => self.spawn_process(&mut envelope).map(|_| None),
-                wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH => {
+                wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH | wire::UNMOUNT => {
                     self.control(&mut envelope).map(|_| None)
                 }
                 wire::HANDLE_FD => self.import(&mut envelope).map(|_| None),
@@ -249,6 +249,10 @@ impl Pool {
             }
             let path = core::str::from_utf8(body).map_err(|_| Error::InvalidArgs)?;
             match request.number {
+                wire::UNMOUNT => {
+                    linux::unix::vfs::unmount_all();
+                    Ok(None)
+                }
                 wire::NET_REGISTER | wire::MOUNT => {
                     if envelope.handles.len() != 1 {
                         return Err(Error::InvalidArgs);

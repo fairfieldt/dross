@@ -542,7 +542,7 @@ def scrawl():
 class NetworkedMachine:
     """A staged image running in QEMU with an e1000 on its user network, and what a test does to it."""
 
-    def __init__(self, destination, devices=('-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0')):
+    def __init__(self, destination, devices=('-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0'), memory='2G'):
         self.destination = destination
         esp = destination / 'esp'
         shutil.rmtree(esp, ignore_errors=True)
@@ -557,7 +557,7 @@ class NetworkedMachine:
         with self.log.open('w') as stream:
             self.qemu = subprocess.Popen(
                 ['qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
-                 '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+                 '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '4'), '-m', memory, '-device', 'intel-iommu,intremap=off',
                  '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
                  '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
                  '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
@@ -1237,7 +1237,8 @@ def chat_network():
 def typed_keys(text):
     """QEMU's key names for typing `text`."""
     names = {' ': 'spc', '.': 'dot', ',': 'comma', '=': 'equal', '-': 'minus', '/': 'slash', "'": 'apostrophe', ';': 'semicolon', '\n': 'ret'}
-    shifted = {'(': '9', ')': '0', '*': '8', '"': 'apostrophe', '+': 'equal', '_': 'minus', ':': 'semicolon', '!': '1', '>': 'dot', '<': 'comma'}
+    shifted = {'(': '9', ')': '0', '*': '8', '"': 'apostrophe', '+': 'equal', '_': 'minus', ':': 'semicolon', '!': '1', '>': 'dot', '<': 'comma',
+               '$': '4', '&': '7', '?': 'slash'}
     keys = []
     for c in text:
         if c in shifted:
@@ -1348,6 +1349,133 @@ def services():
     if wrote != b'from the first and the second':
         raise SystemExit(f'services failed: two.txt holds {wrote!r}; see {machine.log}')
     print('services: ok')
+
+
+def differing_pixels(first, second):
+    """How many pixels differ between two screendumps."""
+    read = lambda path: path.read_bytes().split(b'\n', 3)[3]
+    a, b = read(first), read(second)
+    return sum(a[i:i + 3] != b[i:i + 3] for i in range(0, min(len(a), len(b)), 3))
+
+
+def selfhost():
+    """Builds Notepad in the desktop's terminal, on dross, with its title changed there. What it built goes on the launcher's
+    list and opens from the disk, takes typing and saves a file. Nothing in the boot image or on the disk at boot holds it.
+    Needs what linux/selfhost/run-test.sh needs."""
+    if ACCEL != 'kvm':
+        raise SystemExit('selfhost needs KVM: the build takes half an hour with it')
+    destination = desktop / 'target/ui-selfhost'
+    destination.mkdir(parents=True, exist_ok=True)
+    environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
+                   'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
+        '-p', 'oscar-term', '--features', 'oscar-term/app', env=environment)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
+    bin = f'/oscar/bin/{version}'
+    grants = ' '.join(f'@/oscar/fonts/{n}=file/{n}' for n in FONTS)
+    conf = (f"""native {bin}/oscar-session @{bin}/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher
+ %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format %offset=0
+native {bin}/oscar-launcher @launch=windowd @services=services {grants} %start=terminal
+""").replace('\n %app', ' %app')
+    selfhosted = dross / 'target/selfhost'
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        root = Path(tree)
+        for folder in ['home', 'work/tmp', f'oscar/bin/{version}', 'oscar/fonts']:
+            (root / folder).mkdir(parents=True)
+        for name in ['oscar-session', 'oscar-windowd', 'oscar-launcher']:
+            shutil.copy2(native / name, root / f'oscar/bin/{version}' / name)
+        shutil.copy2(desktop / 'target/x86_64-unknown-linux-musl/release/oscar-term', root / f'oscar/bin/{version}/oscar-term')
+        for name in FONTS:
+            shutil.copy2(desktop / 'fonts' / name, root / 'oscar/fonts' / name)
+        (root / 'oscar/desktop.conf').write_text(conf)
+        (root / 'oscar/apps.conf').write_text('terminal oscar-term linux 760x500 - Terminal\n')
+        shutil.copytree(dross / 'linux/selfhost/work', root / 'work', dirs_exist_ok=True)
+        run(sys.executable, dross / 'linux/mkroot.py', disk, os.getenv('ROOT_MIB', '12288'), dross / 'target/linux/rootfs.tar',
+            selfhosted / 'rust.tar', selfhosted / 'alpine-cc.tar', selfhosted / 'source', tree, stdout=subprocess.DEVNULL)
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    os.environ.setdefault('TIMEOUT', '7200')
+    # The machine has to outlast the build.
+    init_conf = destination / 'init.conf'
+    init_conf.write_text((here / 'qemu-disk-init.conf').read_text().replace('sleep 160000', f"sleep {int(os.environ['TIMEOUT']) * 1000}"))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', init_conf, '--rootfs', rootfs,
+        '--features', 'unix', f'--module=fsd={dross}/target/x86_64-unknown-none/release/fsd', cwd=dross, stdout=subprocess.DEVNULL)
+    machine = NetworkedMachine(destination, ['-net', 'none', '-drive', f'if=none,id=stick,format=raw,file={disk}',
+                                             '-device', 'usb-storage,bus=xhci.0,drive=stick'], memory=os.getenv('MEM', '16G'))
+    log = lambda: machine.log.read_text(errors='replace')
+    try:
+        machine.until('the terminal', lambda: 'launcher: started oscar-term from disk' in log() or "didn't start" in log())
+        if "didn't start" in log():
+            raise SystemExit(f'selfhost failed: the terminal did not start; see {machine.log}')
+        time.sleep(4)
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(str(machine.monitor))
+            def type_in(text):
+                for key in typed_keys(text):
+                    connection.sendall(f'sendkey {key}\n'.encode())
+                    time.sleep(0.15)
+            def command(name, text):
+                """Runs a command in the terminal, which tells the log how it ended."""
+                start = time.monotonic()
+                type_in(f'{text}; echo STEP-{name} $? > /dev/console\n')
+                ended = lambda: re.search(rf'STEP-{name} (\d+)', log())
+                machine.until(name, ended)
+                status = ended()[1]
+                print(f'{name}: exit {status} in {time.monotonic() - start:.0f} s', flush=True)
+                machine.shot(connection, name)
+                if status != '0':
+                    raise SystemExit(f'selfhost failed: {name} exited {status}; see {destination}/{name}.png')
+            machine.shot(connection, 'desktop')
+            command('rustc', 'cd /work; rustc hello.rs -o hello && ./hello')
+            command('cargo', 'cd /work/nodeps; cargo build --offline && target/debug/nodeps')
+            command('edit', 'cd /src/dross/desktop; sed -i s/Notepad/Homemade/ notepad/locale/en.mf2')
+            command('build', 'cargo build --offline --release -p oscar-notepad --features app --target x86_64-unknown-none')
+            command('install', f'cp target/x86_64-unknown-none/release/oscar-notepad {bin}/homemade && '
+                               'echo homemade homemade native 560x420 files Homemade >> /oscar/apps.conf')
+            machine.press(connection, 'meta_l-spc')
+            time.sleep(2)
+            type_in('homemade')
+            time.sleep(1)
+            machine.shot(connection, 'launcher')
+            machine.press(connection, 'ret')
+            machine.until('the program', lambda: 'launcher: started homemade from disk' in log() or "didn't start" in log())
+            time.sleep(3)
+            machine.shot(connection, 'window')
+            type_in('typed on dross')
+            time.sleep(1)
+            machine.shot(connection, 'typed')
+            machine.press(connection, 'meta_l-s')
+            time.sleep(1)
+            type_in('made')
+            machine.press(connection, 'ret')
+            time.sleep(3)
+            machine.shot(connection, 'saved')
+            connection.sendall(b'quit\n')
+        machine.qemu.wait(timeout=30)
+    finally:
+        machine.qemu.kill()
+    if 'launcher: started homemade from disk' not in log():
+        raise SystemExit(f'selfhost failed: what was built did not start; see {machine.log}')
+    opened = differing_pixels(destination / 'launcher.ppm', destination / 'window.ppm')
+    typed = differing_pixels(destination / 'window.ppm', destination / 'typed.ppm')
+    print(f'pixels: {opened} changed as the window opened, {typed} with typing')
+    # 560x420 is 235200 pixels, and the launcher's window it replaces takes some.
+    if opened < 100000 or typed < 100:
+        raise SystemExit(f'selfhost failed: no window on the screen; see {destination}/window.png and typed.png')
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
+    # Quit doesn't unmount: the journal has it.
+    subprocess.run([sbin / 'e2fsck', '-fy', disk], capture_output=True)
+    saved = subprocess.run([sbin / 'debugfs', '-R', 'cat /home/made', disk], capture_output=True).stdout
+    if saved != b'typed on dross':
+        raise SystemExit(f'selfhost failed: the program saved {saved!r}; see {destination}/saved.png')
+    print('selfhost: ok')
 
 
 def python():
@@ -1498,6 +1626,8 @@ def main():
         return python()
     if '--disk-desktop' in sys.argv:
         return disk_desktop()
+    if '--selfhost' in sys.argv:
+        return selfhost()
     if '--services' in sys.argv:
         return services()
     if '--chat-network' in sys.argv:

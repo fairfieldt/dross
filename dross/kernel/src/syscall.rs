@@ -829,7 +829,9 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 entry
             };
             crate::ipc::closing(&e);
+            let collected = crate::ipc::collected(&e);
             drop(e);
+            crate::ipc::closed(collected);
             Ok(0)
         }
         sys::HANDLE_DUP => {
@@ -1322,7 +1324,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 rights::WRITE
             )?;
             resource.check(Kind::System, 0, 1)?;
-            Ok(crate::ipc::collect_cycles() as u64)
+            Ok(crate::ipc::collect_cycles_settled() as u64)
         }
         sys::CHANNEL_CREATE => {
             let (x, y) = ChannelEnd::try_pair()?;
@@ -1635,6 +1637,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
             r.check(Kind::System, 0, 1)?;
             println!("system: exit requested by {} with code {}", p.name, a[1]);
+            crate::supervisor::unmount();
             crate::qemu::exit(a[1] == 0)
         }
         _ => Err(Error::BadSyscall),

@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tom Fairfield <tom@fairfieldt.com>
+Date: Fri, 6 Nov 2026 10:54:23 -0800
+Subject: [PATCH 2/5] target/arm/hvf: Name an access that can't be emulated,
+ then stop
+
+A pair, SIMD or atomic access to MMIO hit an assert with no address. An
+instruction fetch from MMIO printed and re-entered the guest forever. Report
+the address, region and PC and stop, and let the region report it first.
+Cache maintenance by address still does nothing, but the region is told.
+---
+ target/arm/hvf/hvf.c | 54 +++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 41 insertions(+), 13 deletions(-)
+
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index da3ec52..d21a750 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -2324,6 +2324,28 @@ static void hvf_sync_vtimer(CPUState *cpu)
+     }
+ }
+ 
++/*
++ * For an access this code can't emulate. Names it and stops, where it used to
++ * assert or re-enter the guest forever. The memory region gets the chance to
++ * report the access itself first.
++ */
++static void G_NORETURN hvf_stop_on_access(CPUState *cpu, const char *what,
++                                          uint64_t ipa, bool iswrite,
++                                          uint32_t syndrome)
++{
++    AddressSpace *as = cpu_get_address_space(cpu, ARMASIdx_NS);
++    hwaddr xlat;
++    MemoryRegion *mr = address_space_translate(as, ipa, &xlat, NULL, iswrite,
++                                               MEMTXATTRS_UNSPECIFIED);
++
++    memory_region_access_valid(mr, xlat, 1, iswrite, MEMTXATTRS_UNSPECIFIED);
++    cpu_synchronize_state(cpu);
++    error_report("hvf: %s at IPA 0x%" PRIx64 " in %s, pc 0x%" PRIx64
++                 ", syndrome 0x%x", what, ipa, memory_region_name(mr),
++                 ARM_CPU(cpu)->env.pc, syndrome);
++    exit(1);
++}
++
+ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+ {
+     CPUARMState *env = cpu_env(cpu);
+@@ -2395,7 +2417,14 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+                              iswrite, s1ptw, len, srt);
+ 
+         if (cm) {
+-            /* We don't cache MMIO regions */
++            /* We don't cache MMIO regions, but one may object to being asked. */
++            hwaddr xlat;
++            MemoryRegion *mr = address_space_translate(as, ipa, &xlat, NULL,
++                                                       false,
++                                                       MEMTXATTRS_UNSPECIFIED);
++
++            memory_region_access_valid(mr, xlat, 1, false,
++                                       MEMTXATTRS_UNSPECIFIED);
+             advance_pc = true;
+             break;
+         }
+@@ -2424,17 +2453,16 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+             }
+         }
+ 
+-        /*
+-         * TODO: If s1ptw, this is an error in the guest os page tables.
+-         * Inject the exception into the guest.
+-         */
+-        assert(!s1ptw);
++        /* TODO: If s1ptw, this is an error in the guest os page tables. */
++        if (s1ptw) {
++            hvf_stop_on_access(cpu, "page table walk", ipa, iswrite, syndrome);
++        }
+ 
+-        /*
+-         * TODO: ISV will be 0 for SIMD or SVE accesses.
+-         * Inject the exception into the guest.
+-         */
+-        assert(isv);
++        /* ISV is 0 for pairs, SIMD, SVE, atomics, exclusives and writeback. */
++        if (!isv) {
++            hvf_stop_on_access(cpu, "access with no syndrome", ipa, iswrite,
++                               syndrome);
++        }
+ 
+         /*
+          * Emulate MMIO.
+@@ -2524,8 +2552,8 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
+         uint32_t ifsc = (syndrome >> 0) & 0x3f;
+ 
+         trace_hvf_insn_abort(env->pc, set, fnv, ea, s1ptw, ifsc);
+-
+-        /* fall through */
++        hvf_stop_on_access(cpu, "instruction fetch", excp->physical_address,
++                           false, syndrome);
+     }
+     default:
+         cpu_synchronize_state(cpu);

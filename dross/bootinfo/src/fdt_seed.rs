@@ -2,7 +2,7 @@
 //! views or publishing any userspace handles. No allocator or crypto fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Invalid;
-fn word(b: &[u8], at: usize) -> Result<u32, Invalid> {
+pub(crate) fn word(b: &[u8], at: usize) -> Result<u32, Invalid> {
     Ok(u32::from_be_bytes(
         b.get(at..at.checked_add(4).ok_or(Invalid)?)
             .ok_or(Invalid)?
@@ -10,13 +10,13 @@ fn word(b: &[u8], at: usize) -> Result<u32, Invalid> {
             .unwrap(),
     ))
 }
-fn end(start: usize, len: usize, limit: usize) -> Result<usize, Invalid> {
+pub(crate) fn end(start: usize, len: usize, limit: usize) -> Result<usize, Invalid> {
     start
         .checked_add(len)
         .filter(|&n| n <= limit)
         .ok_or(Invalid)
 }
-fn align(n: usize, limit: usize) -> Result<usize, Invalid> {
+pub(crate) fn align(n: usize, limit: usize) -> Result<usize, Invalid> {
     n.checked_add(3)
         .map(|n| n & !3)
         .filter(|&n| n <= limit)
