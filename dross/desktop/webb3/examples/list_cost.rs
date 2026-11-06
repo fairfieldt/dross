@@ -130,23 +130,27 @@ fn case(name: &str, rows: &[Value], tree: &[Value], all: bool) {
     // 200 live rows a second for a second, each in a wake of its own, as a busy server sends them: every one shown, and
     // as the window's loop does it, no more than ten times a second.
     let row = |n: usize| News::Session(Session::parse(&task(&format!("t{}", n % 50 + 2), (n % 50) as i64 + 2, "running", json!({"activity": activities[n % 2]}))).unwrap());
-    let start = Instant::now();
-    for n in 0..200 {
-        app.news(&mut ui, row(n));
-        ui.frame().unwrap();
-    }
-    println!("{:<56}{:>10.3}", "  a second of 200 live rows a second, each shown", ms(start));
-    let start = Instant::now();
-    for n in 0..200 {
-        ui.backend_mut().clock += 5_000_000;
-        if app.wake_at() <= ui.backend().clock {
-            app.handle(&mut ui, oscar_ui::Event::Timeout);
+    report("  a second of 200 live rows a second, each shown", (0..5).map(|_| {
+        let start = Instant::now();
+        for n in 0..200 {
+            app.news(&mut ui, row(n));
+            ui.frame().unwrap();
         }
-        app.hear(&mut ui, row(n + 1));
-        app.heard(&mut ui);
-        ui.frame().unwrap();
-    }
-    println!("{:<56}{:>10.3}", "  a second of 200 live rows a second, ten times a second", ms(start));
+        ms(start)
+    }).collect());
+    report("  a second of 200 live rows a second, ten times a second", (0..5).map(|_| {
+        let start = Instant::now();
+        for n in 0..200 {
+            ui.backend_mut().clock += 5_000_000;
+            if app.wake_at() <= ui.backend().clock {
+                app.handle(&mut ui, oscar_ui::Event::Timeout);
+            }
+            app.hear(&mut ui, row(n + 1));
+            app.heard(&mut ui);
+            ui.frame().unwrap();
+        }
+        ms(start)
+    }).collect());
 }
 
 fn main() {
