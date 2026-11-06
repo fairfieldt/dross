@@ -373,15 +373,19 @@ impl List {
             height,
         }
     }
-    /// Keeps what's at the top of the view there: the first row at or below it that's still here.
+    /// Keeps what's at the top of the view there: the first row at or below it that's still here. If
+    /// none of what was there is, this is a different list as far as the user can tell, so it starts
+    /// from its top.
     fn hold_top(&self, cx: &mut Cx, old: &[Laid], moved: &[Option<usize>]) {
         let Some(view) = cx.view_rect().filter(|view| view.y > 0) else {
             return;
         };
         let top = view.y as u32;
         let first = old.partition_point(|l| l.y + l.height <= top);
-        if let Some(row) = (first..old.len()).find(|at| moved[*at].is_some()).map(|at| &old[at]) {
-            cx.hold_scroll(Anchor { section: row.id, block: 0, byte: row.y + row.height - top });
+        match (first..old.len()).find(|at| moved[*at].is_some()).map(|at| &old[at]) {
+            Some(row) => cx.hold_scroll(Anchor { section: row.id, block: 0, byte: row.y + row.height - top }),
+            None if moved.iter().all(Option::is_none) => cx.scroll_by(-view.y),
+            None => {}
         }
     }
     fn find_selected(&mut self) {

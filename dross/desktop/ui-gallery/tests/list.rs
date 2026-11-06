@@ -410,6 +410,18 @@ fn if_the_top_row_goes_the_next_one_there_takes_its_place() {
 }
 
 #[test]
+fn a_list_with_none_of_its_rows_left_starts_from_its_top() {
+    let mut ui = open("en");
+    let (scroll, list) = in_scroll(&mut ui);
+    show(&mut ui, list, numbered(200));
+    ui.update(scroll, |scroll, cx| scroll.scroll_to(cx, 1000));
+    ui.frame().unwrap();
+    let rows = (0..200).map(|i| ListRow::item(format!("other{i}"), "Other")).collect();
+    show(&mut ui, list, rows);
+    assert_eq!(ui.get(scroll).unwrap().offset(), 0);
+}
+
+#[test]
 fn a_list_at_its_top_stays_at_its_top_as_rows_arrive_above() {
     let mut ui = open("en");
     let (scroll, list) = in_scroll(&mut ui);

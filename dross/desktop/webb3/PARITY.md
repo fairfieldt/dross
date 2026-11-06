@@ -1307,7 +1307,7 @@ pub enum RowKind {
 
 Required behavior, each tied to a Windows rule:
 
-- **Events.** `RowChosen`, `RowToggled(id,row)`, `RowActivated`, `ContextMenu{id,row,x,y}`. Choosing an Action row doesn't move selection or scroll (W:FilesViews.cs:115-125).
+- **Events.** `RowChosen`, `RowToggled(id,row)`, `RowActivated`, `ContextMenu{id,row,x,y}`. Choosing an Action row doesn't move selection or scroll (W:FilesViews.cs:115-125). Built so: events carry the row's index, which is right when `Ui::wait` returns the event, even if the rows were replaced after it was raised. Read `List::key_of(row)` then, before changing the rows, and keep the key.
 - **Keys.** Up and Down stop at the ends rather than wrap, and skip Heading and Message (W:MainWindow.xaml.cs:884-897). Today's wraps (UI:list.rs `step`). Left and Right close and open a Disclosure (W:ListDisclosure.cs:57-62). Home and End. J and K stay with the app.
 - **Selection by key.** `select_key(&str)`. It survives `set_rows` by key. A row filtered out clears the highlight but doesn't change what's open.
 - **`set_rows` by key.** Today it searches linearly for each row and compares whole rows (UI:list.rs `set_rows`), quadratic on every live event. Match by key; reshape only changed fields.
