@@ -304,7 +304,7 @@ accepted (`Mods::shortcut`). Shortcuts below reach the app through `Event::Unhan
 |---|---|---|---|---|---|
 | Ctrl+1..5 | Inbox, Webb, Tasks, Files, Notes (W:Rules.cs:28) | **Missing** | None | P1 | S |
 | Ctrl+K, Ctrl+E | Focus search | **Missing** | None | P1 | S |
-| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Partial**: in Tasks, the filter, unless the keyboard is in the conversation, where it's Find. Files' is its section's | None | P1 | S |
+| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Present**: in Tasks, the filter, unless the keyboard is in the conversation, where it's Find. In Files, its search | None | P1 | S |
 | Ctrl+N | New task | **Missing** | None | P1 | S |
 | Ctrl+Shift+N | New window | **Missing** | Multi-window | P2 | S |
 | Ctrl+, | Settings | **Missing** | None | P1 | S |
@@ -1384,7 +1384,7 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 
 **Step 9: Settings.** Shell, Webb, Machines with `#/add/<code>`. Then Devices, Connect, Calls, Auth keys as use demands. Servers last, after key entry (L1).
 
-**Step 10: the rest.** Files with L3. Presence. Remaining agent cards, call cards, background tasks. Board. Pop-outs, using `AnyWindow`. Prefetch only if measured necessary.
+**Step 10: the rest.** Files with L3, done. Presence. Remaining agent cards, call cards, background tasks. Board. Pop-outs, using `AnyWindow`. Prefetch only if measured necessary.
 
 **Testing.** `tests/window.rs` drives the headless backend, and section 5 is written to port directly. Per this repository's guidelines, keep caching and prefetch only with a measured benefit on the target; those Windows features exist largely because WebView2 starts slowly, which doesn't apply here.
 

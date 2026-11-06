@@ -617,7 +617,7 @@ fn formats_this_cannot_read_and_odd_blobs_are_never_fetched() {
     ];
     app.news(&mut ui, page(items, false));
     assert!(pump(&mut ui, &mut app).is_empty());
-    assert!(shows(&mut ui, "anim.gif"));
+    assert!(shows(&mut ui, "anim.gif · Download"));
 }
 
 #[test]

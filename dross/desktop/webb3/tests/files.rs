@@ -22,7 +22,7 @@ use std::{
     io::{Read, Write as _},
     net::{Shutdown, TcpListener, TcpStream},
     path::Path,
-    sync::{Arc, Mutex, mpsc::{Receiver, channel}},
+    sync::{Arc, Mutex, atomic::{AtomicI64, Ordering::Relaxed}, mpsc::{Receiver, channel}},
     thread,
     time::{Duration, Instant},
 };
@@ -403,11 +403,20 @@ fn the_search_and_type_stay_for_coming_back() {
     assert!(asks(&asked, |call| matches!(call, Api::Files { kind, .. } if kind == "image")), "{asked:?}");
 }
 
+static LATER: AtomicI64 = AtomicI64::new(CLOCK_NOW);
+fn clock_later() -> i64 {
+    LATER.load(Relaxed)
+}
+
 #[test]
 fn ages_say_afresh_as_time_passes() {
     let (mut ui, mut app) = section(vec![row("f1", "one", json!({}))], false);
+    app.set_clock(clock_later);
+    LATER.store(CLOCK_NOW + 60_000, Relaxed);
+    let due = app.wake_at();
+    assert!(due <= ui.backend().clock + 30_000_000_000, "{due}");
     wait(&mut ui, &mut app, 31_000);
-    assert!(app.wake_at() < u64::MAX);
+    assert_eq!(rows(&mut ui, &app)[0].2, "3m");
 }
 
 // ---- A file's page -----------------------------------------------------------------------------------------------------

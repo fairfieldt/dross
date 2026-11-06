@@ -822,13 +822,14 @@ def webb3_disk():
     print('webb3-disk: ok')
 
 
-def webb3_files():
+def webb3_files(tls=False):
     """Saving shared files to a real disk, through everything real: a file larger than the guest's memory goes to the disk
     whole, with its hash right, while the rest of the client answers. Then a disk that fills up, a connection that's cut, a
-    refusal, a hash that's wrong and a cancel each say so and leave nothing behind. Also shows a text file and a picture."""
+    refusal, a hash that's wrong and a cancel each say so and leave nothing behind. Also shows a text file and a picture.
+    With `tls`, it all goes over TLS, as it does to a real server."""
     sys.path.insert(0, str(here))
     import fake_webb3
-    destination = desktop / 'target/ui-webb3-files'
+    destination = desktop / ('target/ui-webb3-files-tls' if tls else 'target/ui-webb3-files')
     destination.mkdir(parents=True, exist_ok=True)
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app',
         '--bin', 'oscar-webb3', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
@@ -861,7 +862,12 @@ def webb3_files():
         (Path(tree) / 'oscar/bin' / version).mkdir(parents=True)
         (Path(tree) / 'oscar/apps.conf').write_text('webb3 oscar-webb3 native 800x640 files,network webb3\n')
         run(sys.executable, dross / 'linux/mkroot.py', disk, disk_mib, tree, stdout=subprocess.DEVNULL)
-    server = fake_webb3.Server()
+    served = {}
+    if tls:
+        trusted, certificate, private, _ = certificates(destination, fake_webb3.NAME)
+        modules.append(('webb3-ca', trusted))
+        served = {'certificate': certificate, 'key': private}
+    server = fake_webb3.Server(**served)
     # The list is newest first, and J goes down it.
     wrong = fake_webb3.PATTERN[:4096]
     server.files = [
@@ -878,7 +884,10 @@ def webb3_files():
     server.file_behavior = {'text': fake_webb3.TEXT, 'notes': fake_webb3.MARKDOWN, 'picture': fake_webb3.PICTURE, 'cut': 'cut', 'refused': 'refuse', 'wrong': wrong, 'huge': 'slow'}
     threading.Thread(target=server.serve_forever, daemon=True).start()
     conf = destination / 'init.conf'
-    conf.write_text((here / 'qemu-webb3-disk-init.conf').read_text().replace('PORT', str(server.port)))
+    where = f'%webb3=10.0.2.2:{server.port}'
+    if tls:
+        where = f'@module/webb3-ca=grant/oscar-webb3/ca %webb3={fake_webb3.NAME}:{server.port} %webb3-at=10.0.2.2:{server.port}'
+    conf.write_text((here / 'qemu-webb3-disk-init.conf').read_text().replace('%webb3=10.0.2.2:PORT', where))
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
     devices = ['-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
@@ -901,13 +910,13 @@ def webb3_files():
         time.sleep(1)
 
     def download():
-        # Past the list's bar to Download, and Enter takes the name it suggests.
-        machine.press(connection, 'tab', 'tab', 'ret')
+        # From the list to Download, and Enter takes the name it suggests.
+        machine.press(connection, 'tab', 'ret')
         time.sleep(2)
         machine.press(connection, 'ret')
 
-    # To the sidebar, and down from Tasks to Files.
-    machine.press(connection, 'tab', 'down')
+    # Past the sidebar's bar to its sections, and down from Tasks to Files.
+    machine.press(connection, 'tab', 'tab', 'down')
     machine.until('the files', lambda: server.seen('GET', '/api/files'))
     time.sleep(1)
     machine.shot(connection, 'list')
@@ -915,6 +924,19 @@ def webb3_files():
     machine.until('its text', lambda: server.seen('GET', '/api/files/text/content'))
     time.sleep(1)
     machine.shot(connection, 'text')
+    download()
+    machine.until('it to be saved', lambda: logged('webb3: saved file 1'))
+    # Saving it again asks, and Enter on the question is No, so that it takes Tab to say Yes. Download has the keyboard now.
+    newer = fake_webb3.TEXT + b'And a newer one.\n'
+    server.file_behavior['text'] = newer
+    server.files[0]['bytes'] = len(newer)
+    machine.press(connection, 'ret')
+    time.sleep(2)
+    machine.press(connection, 'ret')
+    time.sleep(2)
+    machine.shot(connection, 'replacing')
+    machine.press(connection, 'tab', 'ret')
+    machine.until('it to be replaced', lambda: logged('webb3: saved file 2'))
     next_file('notes')
     machine.until('its text', lambda: server.seen('GET', '/api/files/notes/content'))
     time.sleep(1)
@@ -938,12 +960,15 @@ def webb3_files():
         with server.lock:
             count = sum(1 for request in server.requests if request[1] == '/api/files')
         server.say('file', {}, lists=True)
-        machine.until('the list to be asked for', lambda: sum(1 for request in server.requests if request[1] == '/api/files') > count)
+        while sum(1 for request in server.requests if request[1] == '/api/files') == count:
+            if time.monotonic() - asked > 30:
+                raise SystemExit(f'webb3-files failed: an event brought no request during a download; see {machine.log}')
+            time.sleep(0.002)
         answers.append(time.monotonic() - asked)
         time.sleep(1)
     print(f'webb3-files: during the download an event brought a request in {[round(a, 3) for a in answers]} s')
     during = server.sent.get('large', 0)
-    machine.until('it to be saved', lambda: logged('webb3: saved file 1'))
+    machine.until('it to be saved', lambda: logged('webb3: saved file 3'))
     elapsed = time.monotonic() - started
     print(f'webb3-files: {large >> 20} MiB saved in {elapsed:.1f} s, {(large >> 20) / elapsed:.1f} MiB/s')
     if during >= large:
@@ -964,7 +989,7 @@ def webb3_files():
     time.sleep(2)
     machine.shot(connection, 'canceled')
 
-    expected = [('full', 3, 'NoSpace'), ('cut', 4, 'Network'), ('refused', 5, 'Refused'), ('wrong', 6, 'Mismatch')]
+    expected = [('full', 5, 'NoSpace'), ('cut', 6, 'Network'), ('refused', 7, 'Refused'), ('wrong', 8, 'Mismatch')]
     for wanted, id, problem in expected:
         next_file(wanted)
         download()
@@ -983,8 +1008,10 @@ def webb3_files():
         raise SystemExit(f'webb3-files failed: a panic; see {machine.log}')
     if 'large.bin' not in on_disk('ls -l', '/home'):
         raise SystemExit(f'webb3-files failed: large.bin isn\'t there: {on_disk("ls -l", "/home")}')
+    if on_disk('cat', '/home/fuses.txt').encode() != newer:
+        raise SystemExit(f'webb3-files failed: fuses.txt holds {on_disk("cat", "/home/fuses.txt")}; see {machine.log}')
     saved = destination / 'large.saved'
-    on_disk('dump', '/home/large.bin', saved)
+    on_disk('dump', '/home/large.bin', str(saved))
     digest = hashlib.sha256()
     with saved.open('rb') as stream:
         while piece := stream.read(1 << 20):
@@ -1407,6 +1434,8 @@ def main():
         return scrawl()
     if '--webb3-files' in sys.argv:
         return webb3_files()
+    if '--webb3-files-tls' in sys.argv:
+        return webb3_files(tls=True)
     if '--webb3' in sys.argv:
         return webb3()
     if '--webb3-tls' in sys.argv:

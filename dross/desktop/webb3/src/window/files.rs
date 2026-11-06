@@ -61,7 +61,7 @@ enum Shown {
 }
 
 pub(super) struct Files {
-    above_list: Id<Line>,
+    tools: Id<Line>,
     search: Id<TextArea>,
     search_focused: bool,
     kind: Id<Select>,
@@ -154,7 +154,7 @@ impl Files {
         ui.set_flex(picture, 1);
         ui.set_visible(frame, false);
         Self {
-            above_list: above,
+            tools: above,
             search,
             search_focused: false,
             kind,
@@ -225,8 +225,8 @@ impl Files {
             return;
         }
         self.showing = showing;
-        ui.set_visible(self.above_list, showing);
-        self.ages_at = None;
+        ui.set_visible(self.tools, showing);
+        self.ages_at = showing.then(|| ui.backend().now().saturating_add(AGES_EVERY));
         if showing {
             self.load(ui, shared);
         } else {
@@ -271,7 +271,10 @@ impl Files {
             return;
         };
         let name = clean::identifier(&file.name).into_owned();
-        ui.update(self.title, |title, _| title.set_plain(name));
+        ui.update(self.title, |title, _| {
+            title.set_tooltip(name.clone());
+            title.set_plain(name);
+        });
         let intl = ui.intl();
         let size = intl.format(&words::file_size(intl, u64::try_from(file.bytes).unwrap_or(0)));
         let kind = type_word(ui, &file);
@@ -564,7 +567,10 @@ impl Files {
                 clean::identifier(&file.uploader).as_ref(),
             ));
             let age = rules::age(Some(file.created_at), shared.now()).map_or(String::new(), |age| intl.format(&words::age(age)));
-            rows.push(Row::item(clean::identifier(&file.name).into_owned(), detail, Route::Files(Some(file.id.clone()))).trailing(age));
+            let name = clean::identifier(&file.name).into_owned();
+            let mut row = Row::item(name.clone(), detail, Route::Files(Some(file.id.clone()))).trailing(age);
+            row.shown.tooltip = name;
+            rows.push(row);
         }
         if self.more {
             let words = if self.loading_more.is_some() { m::files_loading() } else { m::files_load_more() };
@@ -589,7 +595,7 @@ impl Files {
             self.search_at = None;
             self.load(ui, shared);
         }
-        if self.showing && self.ages_at.is_none_or(|at| at <= now) {
+        if self.ages_at.is_some_and(|at| at <= now) {
             self.ages_at = Some(now.saturating_add(AGES_EVERY));
             shared.list_stale = true;
         }

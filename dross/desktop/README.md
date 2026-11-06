@@ -72,7 +72,7 @@ session supervisor
 | `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
 | `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
-| `webb3/` | A webb3 client: a sidebar of sections, tasks and their filters, live transcripts, inbox, new tasks, Webb with its Notes and Scouts; native program with TLS or plain HTTP and a device key |
+| `webb3/` | A webb3 client: a sidebar of sections, tasks and their filters, live transcripts, inbox, new tasks, Webb with its Notes and Scouts, shared files; native program with TLS or plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
@@ -112,8 +112,8 @@ native oscar-launcher ... @services=services
 A view reaches only the names in its rules. netd registers `net/connect`, `net/listen`, `net/network` and `net/datagram`;
 fsd registers `files` and `files-read`, reaching `files-root`, and with `%programs-root`, `programs`, read-only, reaching that.
 
-webb3 takes `network` and `resolver` from netd, `files` (where it keeps drafts and preferences, under `.webb3/SERVER`, and keys pasted
-into Settings, as plain text in `.webb3/servers.json`; without it they last as long as the program), `key` (a memory object holding its device key), and a `webb3` value
+webb3 takes `network` and `resolver` from netd, `files` (where it saves and attaches files, keeps drafts and preferences, under `.webb3/SERVER`, and keys pasted
+into Settings, as plain text in `.webb3/servers.json`; without it they last as long as the program, and files can't be saved), `key` (a memory object holding its device key), and a `webb3` value
 (HOST:PORT):
 
 ```
@@ -190,6 +190,8 @@ ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows t
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server that answers as a task writes; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot and attaching a file from the disk; also needs debugfs
+ui-native/test-qemu.py --webb3-files  # saves a file larger than memory to a disk and shows text and pictures, and each way a save fails; also needs debugfs
+ui-native/test-qemu.py --webb3-files-tls  # the same over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl
 ui-native/test-qemu.py --webb3-net  # its network thread against a server that fails each way it can; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-net-tls  # the same over TLS; also needs openssl

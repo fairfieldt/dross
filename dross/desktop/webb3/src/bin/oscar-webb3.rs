@@ -1,6 +1,6 @@
 //! oscar-webb3: a native program on dross. Bootstrap: `window`, `network` and `resolver` (the network service),
-//! `files` (a directory to keep drafts and preferences under, in `.webb3/SERVER`, and pasted keys in `.webb3/servers.json`;
-//! without it they last as long as the program), `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
+//! `files` (a directory to save and attach files from, and to keep drafts and preferences under, in `.webb3/SERVER`, and pasted
+//! keys in `.webb3/servers.json`; without it they last as long as the program, and nothing can be saved), `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
 //! `file/NAME`, values `webb3` (the server, HOST:PORT), `webb3-at` (with TLS, where to connect if not HOST; the server must
 //! still prove it is HOST), `epoch` (the time at boot, for checking certificates and saying how old things are), `open` (a
 //! task's number, to open once the list comes), `width`, `height`, `locale`.
