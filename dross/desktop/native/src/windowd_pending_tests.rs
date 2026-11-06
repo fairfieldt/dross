@@ -6,6 +6,8 @@ fn connection(id: Client) -> Connection {
         id,
         channel: Handle(0),
         pending: VecDeque::new(),
+        motion: Vec::new(),
+        pointer_down: false,
         surfaces: Vec::new(),
         dead: false,
         fault: None,
@@ -245,4 +247,68 @@ fn mixed_input_edges_and_control_replies_preserve_full_fifo_semantics() {
     flush_with(&mut clients[0], &mut send);
     assert!(!clients[0].dead);
     assert_eq!(received, expected);
+}
+fn pointer(client: Client, window: u32, x: i32, down: bool) -> Delivery {
+    Delivery { client, packet: Packet::new(0, window, Message::Input(Input::Pointer { x, y: 0, down })) }
+}
+fn sent_input(bytes: &[u8]) -> Input {
+    match Packet::decode(bytes).unwrap().message {
+        Message::Input(input) => input,
+        other => panic!("not input: {other:?}"),
+    }
+}
+#[test]
+fn a_slow_client_holds_only_the_latest_position_and_stays_connected() {
+    let mut clients = vec![connection(1)];
+    let mut sent = Vec::new();
+    let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
+        sent.push(sent_input(bytes));
+        Ok(())
+    };
+    // Far more than the client queue and the channel hold together.
+    for x in 0..2000 {
+        queue_with(&mut clients, vec![pointer(1, 7, x, false)], &mut send);
+        release_motion(&mut clients[0], &mut |_| 1, &mut send);
+    }
+    assert!(!clients[0].dead);
+    assert_eq!(clients[0].motion.len(), 1);
+    release_motion(&mut clients[0], &mut |_| 0, &mut send);
+    assert!(clients[0].motion.is_empty());
+    assert_eq!(sent, [Input::Pointer { x: 1999, y: 0, down: false }]);
+}
+#[test]
+fn presses_and_other_input_keep_their_order_past_held_motion() {
+    let mut clients = vec![connection(1)];
+    let mut sent = Vec::new();
+    let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
+        sent.push(sent_input(bytes));
+        Ok(())
+    };
+    // Any input that isn't the pointer: this one's shape doesn't change with the keyboard's.
+    let other = Input::Gamepad { buttons: 1, axes: [0; 6] };
+    let key = Delivery { client: 1, packet: Packet::new(0, 7, Message::Input(other)) };
+    queue_with(&mut clients, vec![pointer(1, 7, 1, false), pointer(1, 7, 2, false)], &mut send);
+    queue_with(&mut clients, vec![pointer(1, 7, 3, true), key, pointer(1, 7, 4, true), pointer(1, 7, 5, false)], &mut send);
+    flush_with(&mut clients[0], &mut send);
+    release_motion(&mut clients[0], &mut |_| 0, &mut send);
+    // The press and release carry their positions; motion before each of them has nothing left to say.
+    assert_eq!(sent, [
+        Input::Pointer { x: 3, y: 0, down: true },
+        other,
+        Input::Pointer { x: 5, y: 0, down: false },
+    ]);
+    assert!(clients[0].motion.is_empty());
+}
+#[test]
+fn each_window_of_a_client_keeps_its_own_latest_position() {
+    let mut clients = vec![connection(1)];
+    let mut sent = Vec::new();
+    let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
+        sent.push(sent_input(bytes));
+        Ok(())
+    };
+    queue_with(&mut clients, vec![pointer(1, 7, 1, false), pointer(1, 8, 2, false), pointer(1, 7, 3, false)], &mut send);
+    release_motion(&mut clients[0], &mut |_| 0, &mut send);
+    release_motion(&mut clients[0], &mut |_| 0, &mut send);
+    assert_eq!(sent, [Input::Pointer { x: 3, y: 0, down: false }, Input::Pointer { x: 2, y: 0, down: false }]);
 }

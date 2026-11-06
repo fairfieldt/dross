@@ -6,7 +6,26 @@ fn take(q: Handle, id: u64, key: u64, bit: u64) {
 }
 fn empty(q: Handle) { assert_eq!(sys::event_queue_wait(q, 0), Err(Error::TimedOut)); }
 fn close(handles: &[Handle]) { for &h in handles { sys::close(h).unwrap(); } }
+fn channel_queued(t: &mut Tally) {
+    let (a, b) = sys::channel_create().unwrap();
+    assert_eq!(sys::channel_queued(a), Ok(0));
+    sys::channel_write(a, b"x", &[]).unwrap();
+    sys::channel_write(a, b"y", &[]).unwrap();
+    // What a wrote waits for b: each end sees only its own direction.
+    assert_eq!(sys::channel_queued(a), Ok(2));
+    assert_eq!(sys::channel_queued(b), Ok(0));
+    sys::channel_read(b, &mut [0], &mut [], 0).unwrap();
+    assert_eq!(sys::channel_queued(a), Ok(1));
+    // A handle that can't write the channel can't see this either.
+    let read_only = sys::dup(a, dross_abi::rights::READ).unwrap();
+    assert_eq!(sys::channel_queued(read_only), Err(Error::AccessDenied));
+    sys::close(read_only).unwrap();
+    close(&[a, b]);
+    assert_eq!(sys::channel_queued(a), Err(Error::BadHandle));
+    t.check("channel queued counts what the peer hasn't read", true, "");
+}
 pub fn run(t: &mut Tally, boot: &Bootstrap) {
+    channel_queued(t);
     let q = sys::event_queue_create(4).unwrap();
     let (a, b) = sys::channel_create().unwrap();
     let id = sys::object_subscribe(q, a, e::WRITABLE, 7).unwrap();

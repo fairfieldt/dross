@@ -714,6 +714,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
             channel.signal_peer(a[1], a[2]).map(|_| 0)
         }
+        sys::CHANNEL_QUEUED => {
+            let channel = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Channel,
+                rights::WRITE
+            )?;
+            Ok(channel.queued() as u64)
+        }
         sys::ACCOUNT_CREATE => {
             let resource = get_obj!(
                 p.handles.lock(),

@@ -87,6 +87,9 @@ struct Connection {
     id: Client,
     channel: Handle,
     pending: VecDeque<Pending>,
+    /// The latest pointer position per window, not yet sent. See `hold_motion`.
+    motion: Vec<Packet>,
+    pointer_down: bool,
     surfaces: Vec<Surface>,
     dead: bool,
     fault: Option<CloseReason>,
@@ -104,6 +107,47 @@ impl Drop for Connection {
         }
     }
 }
+/// A client slower than the mouse would get a backlog of positions already past, then lose its connection for it.
+/// Instead pointer motion waits here, each new position replacing the last, until the client has read everything
+/// sent to it (`release_motion`). A press or release carries its own position and goes through the queue in order.
+/// Returns whether `packet` was motion, and so has been dealt with.
+fn hold_motion(connection: &mut Connection, packet: &Packet) -> bool {
+    let Message::Input(Input::Pointer { down, .. }) = packet.message else {
+        return false;
+    };
+    let held = connection.motion.iter_mut().find(|m| m.window == packet.window);
+    if down != connection.pointer_down {
+        connection.pointer_down = down;
+        connection.motion.retain(|m| m.window != packet.window);
+        return false;
+    }
+    match held {
+        Some(held) => *held = packet.clone(),
+        None => connection.motion.push(packet.clone()),
+    }
+    true
+}
+/// Sends a held position to a client that has caught up.
+fn release_motion(
+    connection: &mut Connection,
+    queued: &mut impl FnMut(Handle) -> usize,
+    send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
+) {
+    if connection.dead || connection.motion.is_empty() || !connection.pending.is_empty() || queued(connection.channel) != 0 {
+        return;
+    }
+    let Ok(encoded) = connection.motion[0].encode() else {
+        mark_dead(connection, CloseReason::Encode);
+        return;
+    };
+    match send(connection.channel, &encoded, &[]) {
+        Ok(()) => {
+            connection.motion.remove(0);
+        }
+        Err(Error::ShouldWait) => {}
+        Err(error) => mark_dead(connection, CloseReason::Send(error)),
+    }
+}
 fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
     queue_with(connections, out, &mut sys::channel_write);
 }
@@ -117,6 +161,9 @@ fn queue_with(
             .iter_mut()
             .find(|c| c.id == delivery.client && !c.dead)
         {
+            if hold_motion(c, &delivery.packet) {
+                continue;
+            }
             if pending_room_with(c, send, delivery_kind(&delivery.packet.message)) {
                 let shape = match delivery.packet.message {
                     Message::CreatedShared { width, height } => Some((0, width, height)),
@@ -287,6 +334,8 @@ fn connect(
         id,
         channel,
         pending: VecDeque::new(),
+        motion: Vec::new(),
+        pointer_down: false,
         surfaces: Vec::new(),
         dead: false,
         fault: None,
@@ -556,6 +605,8 @@ fn run_common(
                 id,
                 channel: *h,
                 pending: VecDeque::new(),
+                motion: Vec::new(),
+                pointer_down: false,
                 surfaces: Vec::new(),
                 dead: false,
                 fault: None,
@@ -801,6 +852,9 @@ fn run_common(
                 connections[i].pending.clear();
                 connections[i].surfaces.clear();
             }
+        }
+        for connection in &mut connections {
+            release_motion(connection, &mut |channel| sys::channel_queued(channel).unwrap_or(0), &mut sys::channel_write);
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
