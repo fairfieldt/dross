@@ -119,6 +119,48 @@ fn dump_rom(bytes: &[u8]) {
     }
     println!("rv-gpu: ROM END {crc:08x}");
 }
+struct AtomCard<'a> {
+    mmio: &'a Mapping,
+    table: usize,
+    offset: usize,
+}
+impl atom::execute::Hardware for AtomCard<'_> {
+    fn read(&mut self, register: u32) -> gpud_platform::Result<u32> {
+        if register as u64 >= cedar::REGISTER_BYTES / 4 {
+            return Err(gpud_platform::Error::Invalid(format!(
+                "ATOM register {register:#x}"
+            )));
+        }
+        Ok(self.mmio.read(register * 4))
+    }
+    fn write(&mut self, register: u32, value: u32) -> gpud_platform::Result<()> {
+        if register as u64 >= cedar::REGISTER_BYTES / 4 {
+            return Err(gpud_platform::Error::Invalid(format!(
+                "ATOM register {register:#x}"
+            )));
+        }
+        self.mmio.write(register * 4, value);
+        Ok(())
+    }
+    fn now_ns(&mut self) -> u64 {
+        sys::clock()
+    }
+    fn delay_us(&mut self, us: u32) -> gpud_platform::Result<()> {
+        if us >= 1000 {
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(us as u64 * 1000));
+        } else {
+            let end = sys::clock() + us as u64 * 1000;
+            while sys::clock() < end {
+                core::hint::spin_loop();
+            }
+        }
+        Ok(())
+    }
+    fn location(&mut self, table: usize, offset: usize) {
+        self.table = table;
+        self.offset = offset;
+    }
+}
 fn probe(boot: &Bootstrap) {
     let (dbi_phys, dbi_len) = pair(boot, "dbi");
     let (config_phys, config_len) = pair(boot, "config");
@@ -303,7 +345,7 @@ fn probe(boot: &Bootstrap) {
     );
     let init = image.command(0).unwrap().expect("ASIC_Init table");
     println!(
-        "rv-gpu: ASIC_Init {}.{}, {} bytes, workspace {} dwords, parameters {} bytes; not executed",
+        "rv-gpu: ASIC_Init {}.{}, {} bytes, workspace {} dwords, parameters {} bytes",
         init.table.format,
         init.table.revision,
         init.table.bytes.len(),
@@ -311,6 +353,60 @@ fn probe(boot: &Bootstrap) {
         init.parameter_bytes
     );
     println!("rv-gpu: native PCIe and Cedar ROM probe PASS");
+    let plan = atom::execute::Plan::compile(&image, 0).expect("ATOM command preflight");
+    plan.validate_parameters(16).expect("ATOM frame preflight");
+    println!(
+        "rv-gpu: ATOM preflight passed for {} tables",
+        plan.table_count()
+    );
+    let command = host.read32(bdf, 4).unwrap() as u16;
+    host.write16(bdf, 4, command & !4)
+        .expect("disable PCI bus mastering");
+    let mut params = [0u32; 16];
+    params[0] = clocks.engine_10khz;
+    params[1] = clocks.memory_10khz;
+    let mut hardware = AtomCard {
+        mmio: &mmio,
+        table: 0,
+        offset: 0,
+    };
+    println!("rv-gpu: running ASIC_Init with PCI bus mastering disabled");
+    let result = plan.execute(&mut hardware, &mut params);
+    if let Err(e) = &result {
+        println!(
+            "rv-gpu: ATOM failed in table {} at {:#x}: {e}",
+            hardware.table, hardware.offset
+        );
+    }
+    host.write16(bdf, 4, command & !4)
+        .expect("keep PCI bus mastering disabled");
+    let stats = result.expect("ASIC_Init");
+    println!(
+        "rv-gpu: ASIC_Init completed: {} instructions, {} register writes, {} ms",
+        stats.instructions,
+        stats.writes,
+        stats.elapsed_ns / 1_000_000
+    );
+    let after = cedar::snapshot(|offset| mmio.read(offset));
+    println!(
+        "rv-gpu: initialized VRAM {} MiB, MC framebuffer {:#010x}",
+        after.vram_mib, after.framebuffer_location
+    );
+    assert!(
+        after.vram_mib >= 32 && after.vram_mib <= 8192,
+        "Cedar memory size after initialization"
+    );
+    let test = mapping(vram_bus + 16 * 1024 * 1024, 4096, true);
+    let saved: Vec<u32> = (0..1024).map(|i| test.read(i * 4)).collect();
+    for i in 0..1024 {
+        test.write(i * 4, 0xa5c30000u32 ^ i);
+    }
+    let passed = (0..1024).all(|i| test.read(i * 4) == 0xa5c30000u32 ^ i);
+    for (i, &value) in saved.iter().enumerate() {
+        test.write(i as u32 * 4, value);
+    }
+    assert!(passed, "Cedar VRAM CPU write/readback");
+    println!("rv-gpu: Cedar ASIC initialization and VRAM readback PASS");
 }
 fn main(channel: Handle) -> i32 {
     let mut initial = [0u8; 32];

@@ -3,6 +3,7 @@
 //! This validates tables for inspection; it does not execute their bytecode.
 use crate::{Error, Result};
 use alloc::format;
+pub mod execute;
 
 fn invalid(what: &'static str) -> Error {
     Error::Invalid(what.into())
@@ -150,12 +151,12 @@ mod tests {
     fn put(b: &mut [u8], at: usize, value: u16) {
         b[at..at + 2].copy_from_slice(&value.to_le_bytes());
     }
-    fn sum(b: &mut [u8]) {
+    pub(super) fn sum(b: &mut [u8]) {
         let last = b.len() - 1;
         b[last] = 0;
         b[last] = 0u8.wrapping_sub(b.iter().fold(0u8, |s, b| s.wrapping_add(*b)));
     }
-    fn fixture() -> Vec<u8> {
+    pub(super) fn fixture() -> Vec<u8> {
         let mut b = vec![0; 2048];
         b[..3].copy_from_slice(&[0x55, 0xaa, 4]);
         put(&mut b, 0x18, 0x80);

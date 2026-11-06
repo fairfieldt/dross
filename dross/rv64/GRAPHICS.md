@@ -3,9 +3,10 @@
 The installed GPU is Cedar `1002:68f9`, subsystem `1545:5450`, with HDMI audio
 `1002:aa68`. The native RV64 probe enumerated it at `07:00.0`, read its
 registers, and accessed the first page of its high PCI memory aperture.
-There is no usable framebuffer yet: `CONFIG_MEMSIZE` and
-`MC_VM_FB_LOCATION` both read zero after a cold firmware boot. An aperture
-read returning zero does not establish that video RAM is functioning.
+Cold firmware leaves `CONFIG_MEMSIZE` and `MC_VM_FB_LOCATION` at zero.
+The native ATOM interpreter now initializes this card, reports 2 GiB of VRAM,
+and passes CPU write/readback on a saved-and-restored page. Display timing
+and encoder setup remain; no picture has been produced yet.
 
 ## Build and run
 
@@ -15,7 +16,7 @@ cd dross
 python3 rv64/upload.py /dev/cu.usbserial-201201 \
     target/dross-rv64-rv-gpu.Image \
     --log ../results/rv64/cedar-20261105/native-probe-next.log \
-    --expect 'rv-gpu: native PCIe and Cedar ROM probe PASS'
+    --expect 'rv-gpu: Cedar ASIC initialization and VRAM readback PASS'
 python3 rv64/rom.py ../results/rv64/cedar-20261105/native-probe-next.log \
     ../results/rv64/cedar-20261105/cedar.rom
 ```
@@ -27,7 +28,7 @@ resets it back into stock U-Boot and loads the payload without moving media:
 python3 rv64/run-unmatched.py target/dross-rv64-rv-gpu.Image \
     --port /dev/cu.usbserial-201201 \
     --log ../results/rv64/cedar-20261105/native-rom-next.log \
-    --expect 'rv-gpu: native PCIe and Cedar ROM probe PASS'
+    --expect 'rv-gpu: Cedar ASIC initialization and VRAM readback PASS'
 ```
 
 This needs native OpenOCD and exclusive FTDI channel A/B access. The supplied
@@ -79,10 +80,29 @@ need Linux compatibility, Rust `std`, or the userspace Unix server.
 The ROM stage enables only the already assigned PCI expansion-ROM BAR. If
 needed, it temporarily enables Cedar's internal ROM path using the saved
 VIPH, BUS_CNTL, VGA-control and ROM_CNTL values, then restores those values
-and PCI ROM decoding. It does not enable bus mastering or run initialization
-bytecode. The parser checks the legacy image checksum, PCIR vendor/device
+and PCI ROM decoding. The ROM read does not execute bytecode. The parser checks the legacy image checksum, PCIR vendor/device
 identity, ATOM header, every populated master-table target, and bounds on
-default clocks/ASIC_Init metadata. The captured bytecode is not yet executed.
+default clocks/ASIC_Init metadata.
+The next stage disables PCI bus mastering, preflights every reachable ATOM
+command and parameter frame, then runs this card's ASIC_Init using its own
+default clock parameters. The no_std interpreter bounds call depth, decoded
+bytes, instruction count, elapsed time, scratch accesses and register aperture.
+Unsupported opcodes and direct PLL/MC or PCI/SYSIO operands are rejected.
+Its framebuffer operand is private CPU scratch, not arbitrary system memory.
+A failed initialization can leave the card partly programmed; use the tested
+JTAG reset path before retrying. No accelerated engine or host DMA is started.
+
+The physical run executed 12,066 instructions and 1,145 register writes,
+reported 2,048 MiB with MC framebuffer location `0x0f7f0f00`, and verified a
+4 KiB pattern at VRAM aperture offset 16 MiB before restoring the old contents.
+This establishes that page's CPU accessibility, not a full memory test or
+scanout. The parser/interpreter has 28 host library tests. Inspect a private
+ROM without touching hardware with:
+
+```sh
+cd driver
+cargo run -p gpud-platform --example atom-inspect -- ../results/rv64/cedar-20261105/cedar.rom
+```
 
 The same payload now inspects assigned xHCI capability/operational registers
 without starting the controller. The existing USB driver also builds for
@@ -93,14 +113,10 @@ non-coherent cache maintenance, DMA authority, or an interrupt route.
 
 ## Next steps
 
-1. Run the prepared ROM stage on this card, then implement bounded ATOM
-   command execution and Cedar memory/clock initialization. Existing AMD ATOM
-   interpreter code is a possible starting point; PCI resource access alone
-   cannot replace the card's initialization tables.
-2. Read the connected display's EDID, initialize its output/encoder and pixel
+1. Read the connected display's EDID, initialize its output/encoder and pixel
    clock, then configure linear VRAM scanout and show a CPU-written test image.
-3. Connect that scanout to native window surfaces and bring up USB input.
-4. Add acceleration separately. Cedar needs its own engine/firmware support;
+2. Connect that scanout to native window surfaces and bring up USB input.
+3. Add acceleration separately. Cedar needs its own engine/firmware support;
    the current Tahiti/D700 engine path cannot be selected by changing the ID.
 
 DMA-domain creation still returns NotFound on RV64. No identity-DMA fallback

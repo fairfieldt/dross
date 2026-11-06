@@ -217,14 +217,38 @@ The x86 native regression passed with rebuilt userspace and a release kernel:
 tests and both ROM-extractor tests passed. All raw evidence and the private ROM
 are in `results/rv64/cedar-20261105/`; the ROM is not included in Git.
 
+### Native Cedar ASIC initialization and VRAM readback
+
+`native-post-2.log` records the first execution of ASIC_Init on this card,
+boot hart 1, with four application harts. Its RAM snapshot is 2,532,032 bytes,
+SHA-256 `81eba333b0e2d53eee39c2fa66e68e7fb5cc0fe9a158250053094e53c9def907`,
+U-Boot CRC32 `c9398a75`.
+
+The interpreter preflight found 31 reachable command tables. With PCI bus
+mastering disabled, ASIC_Init completed 12,066 bounded instructions and 1,145
+register writes. The kernel clock reported 4 ms; this is an initialization
+observation, not a performance benchmark. CONFIG_MEMSIZE became 2,048 MiB and
+MC_VM_FB_LOCATION became `0x0f7f0f00`. A native mapping at aperture +16 MiB
+passed 1,024 dword pattern writes/readback and restored the previous contents.
+The process closed its resources and requested a successful system halt.
+No encoder, scanout, acceleration or host DMA was started.
+
+All 28 gpud-platform library tests passed, including field arithmetic,
+parameter-frame inheritance, indirect I/O, instruction boundaries, recursion,
+scratch limits and timeout cases. The actual private ROM also passed offline
+preflight. The runtime is no_std and the native payload cross-build passed.
+`native-post-1.log` used the previous image after a failed build; it correctly
+failed the new required marker and is not initialization evidence. Subsequent
+hardware commands depend on a successful build.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB
 has no persistent auto-start setting. Its old SBI firmware does not provide
 the shutdown operation used by this payload, so successful completion halts.
-Warm reboot and remote button control are separate work.
+JTAG warm reset is validated; remote cold power-button control is being assembled.
 
-PCIe configuration and Cedar register reads are validated. Display output,
+PCIe configuration, Cedar ASIC initialization and a VRAM page readback are validated. Display output,
 GPU engines, USB device operation, GEM Ethernet, NVMe and DMA isolation have
 not been validated in Dross on this board. Firmware's ability to load from
 USB is not a Dross storage-driver result.
