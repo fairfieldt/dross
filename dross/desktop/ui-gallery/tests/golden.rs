@@ -150,6 +150,8 @@ const CONTROLS: &[Control] = &[
     Control { name: "split", width: 400, height: 170, build: split },
     Control { name: "document", width: 420, height: 340, build: document },
     Control { name: "rich-editor", width: 420, height: 300, build: rich_editor },
+    Control { name: "file-open", width: 460, height: 260, build: file_open },
+    Control { name: "file-replace", width: 460, height: 260, build: file_replace },
     Control { name: "tooltip", width: 300, height: 70, build: tooltip },
 ];
 
@@ -543,6 +545,36 @@ fn rich_editor(s: &mut Stage) {
     s.ui.update(editor, |e, _| e.set_selection(Place { block: 1, byte: 2 }, Place { block: 1, byte: 8 }));
 }
 
+fn files() -> Vec<FileEntry> {
+    let file = |name: &str| FileEntry { name: name.into(), is_directory: false };
+    vec![
+        FileEntry { name: "Pictures".into(), is_directory: true },
+        file("report.txt"),
+        file("مرحبا بالعالم.txt"),
+        file("a very long file name that does not fit in the list at all, however wide it is.txt"),
+        file("notes.md"),
+    ]
+}
+
+fn file_open(s: &mut Stage) {
+    let mut dialog = FileDialog::open(&mut s.ui);
+    dialog.show(&mut s.ui, "home/oscar", files());
+}
+
+fn file_replace(s: &mut Stage) {
+    let mut dialog = FileDialog::save(&mut s.ui, "report.txt", None);
+    dialog.show(&mut s.ui, "", files());
+    s.ui.frame().unwrap();
+    s.key(Key::Enter, 0);
+    // The program would hear this and hand it to the dialog.
+    let now = s.ui.backend().clock;
+    while let Ok(event) = s.ui.wait(now) {
+        if event == oscar_ui::Event::Timeout {
+            break;
+        }
+        dialog.handle(&mut s.ui, &event);
+    }
+}
 
 fn tooltip(s: &mut Stage) {
     let root = s.ui.root();

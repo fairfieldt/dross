@@ -3,6 +3,7 @@ scroll = {{Scroll}}
 copy = {{Copy}}
 copied = {{Copied}}
 file_name = {{File name:}}
+folder_path = {{{$path}}}
 open_file = {{Open}}
 save_file = {{Save}}
 replace_file = {{Replace}}
