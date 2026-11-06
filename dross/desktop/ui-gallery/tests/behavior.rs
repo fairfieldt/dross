@@ -1566,3 +1566,54 @@ fn the_file_dialog_sorts_as_the_language_does() {
     assert_eq!(listed("en"), "zoo/\napple\nApple\näpple\nbanana\nzebra");
     assert_eq!(listed("sv"), "zoo/\napple\nApple\nbanana\nzebra\näpple");
 }
+
+mod pseudo_locales {
+    use super::*;
+    use oscar_ui::widgets::{MenuBar, MenuEntry, MenuItem};
+
+    fn menu_window(locale: &str) -> Ui<Headless> {
+        let mut ui = open(locale);
+        let root = ui.root();
+        let item = |label, command| MenuEntry::Item(MenuItem { label, shortcut: "", command });
+        let entries = vec![item(m::item_new(), 1), item(m::item_open(), 2)];
+        ui.add(root, MenuBar::new().menu(m::menu_file(), entries).menu(m::menu_edit(), vec![]));
+        ui.frame().unwrap();
+        ui
+    }
+
+    #[test]
+    fn menus_keep_their_access_letters() {
+        for locale in ["en", "en-XA", "ar-XB"] {
+            let mut ui = menu_window(locale);
+            ui.input(Input::Key { key: Key::Character('f'), mods: Mods(Mods::ALT) });
+            assert!(ui.describe().iter().any(|i| i.role == Role::MenuItem), "{locale}: Alt-F opens it");
+            key(&mut ui, Key::Character('o'));
+            assert_eq!(drain(&mut ui), [Event::Command(2)], "{locale}: O chooses Open");
+        }
+    }
+
+    #[test]
+    fn a_pseudo_locale_reaches_the_toolkits_own_words() {
+        let mut ui = open("en-XA");
+        let mut dialog = oscar_ui::FileDialog::open(&mut ui);
+        dialog.show(&mut ui, "", vec![]);
+        assert!(ui.find(Role::Label, "[Ƒîļé ñåɱé: ö]").is_some());
+        assert!(ui.find(Role::Button, "[Çåñçéļ ]").is_some());
+    }
+
+    #[test]
+    fn right_to_left_mirrors_a_select_but_not_what_it_does() {
+        use oscar_ui::widgets::{Row, Select};
+        let mut ui = open("ar-XB");
+        let root = ui.root();
+        let row = ui.add(root, Row::new());
+        let options = vec!["one".to_string(), "two".to_string()];
+        let select = ui.add(row, Select::new(m::size(), options));
+        ui.frame().unwrap();
+        let rect = ui.describe().into_iter().find(|i| i.id == oscar_ui::AnyId::from(select)).unwrap().rect;
+        assert_eq!(rect.x + rect.w as i32, WIDTH as i32, "at the end of a row that starts at the right");
+        press(&mut ui, rect.x + 4, rect.y + 4);
+        release(&mut ui, rect.x + 4, rect.y + 4);
+        assert!(ui.describe().iter().any(|i| i.role == Role::MenuItem), "its arrow, at the left, opens it");
+    }
+}

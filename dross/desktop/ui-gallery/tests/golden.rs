@@ -134,7 +134,12 @@ const CONTROLS: &[Control] = &[
     Control { name: "button", width: 420, height: 80, build: button },
     Control { name: "text-document", width: 300, height: 110, build: text_document },
     Control { name: "list", width: 400, height: 200, build: list },
+    Control { name: "select", width: 300, height: 90, build: select },
+    Control { name: "select-open", width: 200, height: 120, build: select_open },
     Control { name: "menu-bar", width: 300, height: 40, build: menu_bar },
+    Control { name: "menu-open", width: 300, height: 190, build: menu_open },
+    Control { name: "menu-keyboard", width: 300, height: 190, build: menu_keyboard },
+    Control { name: "menu-tall", width: 200, height: 90, build: menu_tall },
     Control { name: "tab-bar", width: 400, height: 50, build: tab_bar },
     Control { name: "separator", width: 200, height: 40, build: separator },
     Control { name: "frame", width: 300, height: 130, build: frame },
@@ -253,6 +258,32 @@ fn list(s: &mut Stage) {
     s.ui.set_enabled(lists[1].0, false);
 }
 
+fn sizes(s: &Stage) -> Vec<String> {
+    vec![s.say(m::small()), s.say(m::medium()), s.say(m::large())]
+}
+
+fn select(s: &mut Stage) {
+    let body = s.body();
+    let top = s.ui.add(body, Row::new());
+    let chosen = s.ui.add(top, Select::new(m::size(), sizes(s)));
+    s.ui.update(chosen, |c, _| c.set_chosen(Some(1)));
+    let off = s.ui.add(top, Select::new(m::size(), sizes(s)));
+    s.ui.update(off, |c, _| c.set_chosen(Some(0)));
+    s.ui.set_enabled(off, false);
+    let bottom = s.ui.add(body, Row::new());
+    s.ui.add(bottom, Label::new(m::size()));
+    let focused = s.ui.add(bottom, Select::new(m::size(), sizes(s)));
+    s.ui.add(bottom, Select::new(m::size(), sizes(s)));
+    s.ui.focus(focused);
+}
+
+fn select_open(s: &mut Stage) {
+    let body = s.body();
+    let open = s.ui.add(body, Row::new());
+    let choice = s.ui.add(open, Select::new(m::size(), sizes(s)));
+    s.ui.update(choice, |c, _| c.set_chosen(Some(1)));
+    s.press(choice);
+}
 
 fn file_menu() -> Vec<MenuEntry> {
     let item = |label, shortcut, command| MenuEntry::Item(MenuItem { label, shortcut, command });
@@ -277,6 +308,33 @@ fn menus(s: &mut Stage) -> Id<MenuBar> {
 
 fn menu_bar(s: &mut Stage) {
     menus(s);
+}
+
+fn menu_open(s: &mut Stage) {
+    let bar = menus(s);
+    // Opened with the pointer, which then rests on a line.
+    let (_, y) = s.middle(bar);
+    let x = if s.ui.intl().direction() == oscar_ui::Dir::Rtl { 280 } else { 20 };
+    s.pointer((x, y), true);
+    s.pointer((x, y), false);
+    s.ui.frame().unwrap();
+    s.pointer((x, y + 40), false);
+}
+
+fn menu_keyboard(s: &mut Stage) {
+    menus(s);
+    s.ui.frame().unwrap();
+    s.key(Key::Character('f'), Mods::ALT);
+}
+
+fn menu_tall(s: &mut Stage) {
+    let root = s.ui.root();
+    let bar = MenuBar::new().menu(m::menu_file(), file_menu()).menu(m::menu_edit(), vec![]);
+    s.ui.add(root, bar);
+    s.ui.frame().unwrap();
+    s.key(Key::Character('f'), Mods::ALT);
+    s.ui.frame().unwrap();
+    s.key(Key::Up, 0);
 }
 
 fn tab_bar(s: &mut Stage) {
