@@ -43,6 +43,8 @@ struct gpud_platform {
 	/* PCI config space of the function: size 1, 2 or 4. */
 	int (*config_read)(void *ctx, int offset, int size, uint32_t *value);
 	int (*config_write)(void *ctx, int offset, int size, uint32_t value);
+	/* CLOCK_MONOTONIC in ns if the host has it cheaper than clock_gettime(), or NULL. */
+	uint64_t (*clock_ns)(void);
 };
 
 struct gpud_device_info {

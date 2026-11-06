@@ -24,6 +24,7 @@ struct GpudPlatform {
     dma_free: extern "C" fn(*mut c_void, *mut c_void, u64, usize),
     config_read: extern "C" fn(*mut c_void, c_int, c_int, *mut u32) -> c_int,
     config_write: extern "C" fn(*mut c_void, c_int, c_int, u32) -> c_int,
+    clock_ns: Option<extern "C" fn() -> u64>,
 }
 
 #[repr(C)]
@@ -149,7 +150,7 @@ impl PreparedVangogh {
         let ctx = Box::new(Ctx { pci: pci.clone(), dma, buffers: Mutex::new(HashMap::new()) });
         let platform = Box::new(GpudPlatform { ctx: &*ctx as *const Ctx as *mut c_void,
             log: cb_log, dma_alloc: cb_dma_alloc, dma_free: cb_dma_free,
-            config_read: cb_config_read, config_write: cb_config_write });
+            config_read: cb_config_read, config_write: cb_config_write, clock_ns: clock_ns() });
         let firmware = firmware.map(CString::new).transpose()?;
         let info = Box::new(GpudDeviceInfo {
             mmio: mmio.as_ptr().cast(), mmio_size: mmio.len(), vram: vram.as_ptr().cast(), vram_size: vram.len(),
@@ -269,6 +270,14 @@ extern "C" fn cb_config_read(ctx: *mut c_void, offset: c_int, size: c_int, value
     }
 }
 
+/// On dross clock_gettime() is a call into the Unix personality; the native clock is the same one, without that.
+fn clock_ns() -> Option<extern "C" fn() -> u64> {
+    extern "C" fn native() -> u64 {
+        dross_rt::sys::clock()
+    }
+    gpud_platform::on_dross().then_some(native)
+}
+
 extern "C" fn cb_config_write(ctx: *mut c_void, offset: c_int, size: c_int, value: u32) -> c_int {
     // SAFETY: as in cb_dma_alloc.
     let ctx = unsafe { &*(ctx as *const Ctx) };
@@ -343,6 +352,7 @@ impl Device {
             dma_free: cb_dma_free,
             config_read: cb_config_read,
             config_write: cb_config_write,
+            clock_ns: clock_ns(),
         });
         let addr = pci.address();
         let firmware_dir = CString::new(firmware_dir)?;

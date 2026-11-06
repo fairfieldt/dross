@@ -39,6 +39,9 @@ u64 lkpi_ktime_ns(void)
 {
 	struct timespec ts;
 
+	/* Register polling reads the clock around every short delay, and bring-up has hundreds of thousands of them. */
+	if (lkpi_platform && lkpi_platform->clock_ns)
+		return lkpi_platform->clock_ns();
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (u64)ts.tv_sec * NSEC_PER_SEC + ts.tv_nsec;
 }
