@@ -192,7 +192,7 @@ int cedar_start(struct radeon_device *rdev, const struct cedar_io *io,
 static bool valid_copy_range(struct radeon_device *rdev, u64 addr, u32 bytes) {
     if (rdev->gart.ready && addr >= rdev->mc.gtt_start && addr <= rdev->mc.gtt_end && bytes <= rdev->mc.gtt_end+1-addr) return true;
     if (addr < rdev->vram_start || addr > rdev->vram_end || bytes > rdev->vram_end-addr) return false;
-    if (rdev->gart.ptr && addr < rdev->gart.table_addr+32768 && rdev->gart.table_addr < addr+bytes) return false;
+    if (rdev->gart.ptr && addr < rdev->gart.table_addr+rdev->gart.table_size && rdev->gart.table_addr < addr+bytes) return false;
     u64 ring = rdev->ring[R600_RING_TYPE_DMA_INDEX].gpu_addr, wb = rdev->wb.gpu_addr;
     return !(addr < ring+16384 && ring < addr+bytes) && !(addr < wb+4096 && wb < addr+bytes);
 }
@@ -236,6 +236,7 @@ int cedar_map_host(struct radeon_device *rdev, volatile u64 *table, u64 table_gp
     rdev->gart.ptr = (void *)table;
     rdev->gart.robj = (void *)table;
     rdev->gart.table_addr = table_gpu;
+    rdev->gart.table_size = 32768;
     rdev->mc.gtt_start = 0x10000000;
     rdev->mc.gtt_end = rdev->mc.gtt_start + bytes - 1;
     rdev->mc.gtt_size = bytes;
@@ -325,4 +326,70 @@ void cedar_cp_ib_test_write(volatile u32 *ib, u32 value) {
     ib[0] = PACKET3(PACKET3_SET_CONFIG_REG, 1);
     ib[1] = (0x8500 - PACKET3_SET_CONFIG_REG_START) >> 2;
     ib[2] = value;
+}
+
+/* A GTT of `pages` entries, all invalid until bound. The owner keeps bus
+ * mastering off until this succeeds, as for cedar_map_host. */
+int cedar_gart_start(struct radeon_device *rdev, volatile u64 *table, u64 table_gpu, u32 pages) {
+    if (!table || ((uintptr_t)table & 7) || (table_gpu & 4095) || !pages || pages > (1u<<18) || rdev->gart.ptr ||
+        !valid_copy_range(rdev, table_gpu, pages*8) || rdev->poisoned) return -EINVAL;
+    int result = wait_idle(rdev, 0, false);
+    if (result) return result;
+    rdev->gart.ptr = (void *)table;
+    rdev->gart.robj = (void *)table;
+    rdev->gart.table_addr = table_gpu;
+    rdev->gart.table_size = pages*8;
+    rdev->mc.gtt_start = 0x10000000;
+    rdev->mc.gtt_size = (u64)pages << 12;
+    rdev->mc.gtt_end = rdev->mc.gtt_start + rdev->mc.gtt_size - 1;
+    if (!rdev->dummy_page.addr) rdev->dummy_page.addr = rdev->wb.gpu_addr;
+    for (u32 i = 0; i < pages; i++) rs600_gart_set_page(rdev, i, 0);
+    flush(rdev);
+    result = cedar_upstream_gart_enable(rdev);
+    u32 response = (RREG32(VM_CONTEXT0_REQUEST_RESPONSE)&RESPONSE_TYPE_MASK)>>RESPONSE_TYPE_SHIFT;
+    if (result || response != 1) {
+        cedar_local_vm(rdev);
+        rdev->gart.ready = false;
+        rdev->poisoned = true;
+        r600_dma_stop(rdev);
+        return result ? result : -ETIMEDOUT;
+    }
+    return 0;
+}
+/* Bind pinned coherent RAM, or clear with bus 0, then flush the TLB. The caller
+ * has waited for anything that could still reach an entry it clears. */
+int cedar_gart_bind(struct radeon_device *rdev, u32 page, u64 bus, u32 pages) {
+    u64 entries = rdev->mc.gtt_size >> 12;
+    if (!rdev->gart.ready || !pages || page >= entries || pages > entries - page || (bus & 4095) || bus >= (1ull<<40)) return -EINVAL;
+    for (u32 i = 0; i < pages; i++)
+        rs600_gart_set_page(rdev, page + i, bus ? rs600_gart_get_page_entry(bus + (u64)i*4096,
+            RADEON_GART_PAGE_VALID|RADEON_GART_PAGE_READ|RADEON_GART_PAGE_WRITE|RADEON_GART_PAGE_SNOOP) : 0);
+    flush(rdev);
+    evergreen_pcie_gart_tlb_flush(rdev);
+    return 0;
+}
+u64 cedar_gtt_start(struct radeon_device *rdev) { return rdev->mc.gtt_start; }
+int cedar_dma_submit(struct radeon_device *rdev, u64 src, u64 dst, u32 pages, u32 *seq) {
+    if (!pages || pages > 256 || ((src|dst)&4095)) return -EINVAL;
+    u32 bytes = pages << 12;
+    if (!valid_copy_range(rdev,src,bytes) || !valid_copy_range(rdev,dst,bytes) || (src < dst+bytes && dst < src+bytes)) return -EINVAL;
+    if (rdev->poisoned) return -EIO;
+    flush(rdev);
+    struct radeon_fence *fence = evergreen_copy_dma(rdev,src,dst,pages,NULL);
+    if (IS_ERR(fence)) return PTR_ERR(fence);
+    *seq = (u32)fence->seq;
+    return 0;
+}
+void cedar_process_interrupts(struct radeon_device *rdev) { process_ih(rdev); }
+/* The wait side, for an owner that sleeps outside this state. */
+void cedar_poison(struct radeon_device *rdev) { timed_out(rdev); }
+struct cedar_info { u32 tile_config, backend_map, max_backends, max_tile_pipes, max_pipes, num_ses, active_simds; };
+void cedar_get_info(struct radeon_device *rdev, struct cedar_info *out) {
+    out->tile_config = rdev->config.evergreen.tile_config;
+    out->backend_map = rdev->config.evergreen.backend_map;
+    out->max_backends = rdev->config.evergreen.max_backends;
+    out->max_tile_pipes = rdev->config.evergreen.max_tile_pipes;
+    out->max_pipes = rdev->config.evergreen.max_pipes;
+    out->num_ses = rdev->config.evergreen.num_ses;
+    out->active_simds = rdev->config.evergreen.active_simds;
 }

@@ -58,6 +58,17 @@ unsafe extern "C" {
     fn cedar_cp_wait(state: *mut c_void, seq: u32) -> i32;
     fn cedar_cp_scratch(state: *mut c_void) -> u32;
     fn cedar_cp_ib_test_write(ib: *mut u32, value: u32);
+    fn cedar_gart_start(state: *mut c_void, table: *mut u64, table_gpu: u64, pages: u32) -> i32;
+    fn cedar_gart_bind(state: *mut c_void, page: u32, bus: u64, pages: u32) -> i32;
+    fn cedar_gtt_start(state: *mut c_void) -> u64;
+    fn cedar_dma_submit(state: *mut c_void, src: u64, dst: u64, pages: u32, seq: *mut u32) -> i32;
+    fn cedar_process_interrupts(state: *mut c_void);
+    fn cedar_poison(state: *mut c_void);
+    fn cedar_get_info(state: *mut c_void, out: *mut Info);
+    fn cedar_cs_check(state: *mut c_void, ib: *mut u32, out: *mut u32, length_dw: u32, reloc_chunk: *mut u32, reloc_dw: u32,
+        relocs: *const Reloc, nrelocs: u32, list: *mut c_void, bos: *mut c_void, flags: u32, dma: bool) -> i32;
+    fn cedar_cs_scratch_list() -> usize;
+    fn cedar_cs_scratch_bo() -> usize;
 }
 unsafe extern "C" fn read<I: Io>(ctx: *mut c_void, r: u32) -> u32 {
     unsafe { &mut *ctx.cast::<I>() }.read(r)
@@ -74,6 +85,31 @@ unsafe extern "C" fn barrier<I: Io>(ctx: *mut c_void) {
 unsafe extern "C" fn wait_interrupt<I: Io>(ctx: *mut c_void, us: u32) -> u32 {
     unsafe { &mut *ctx.cast::<I>() }.wait_interrupt(us)
 }
+
+/// What `evergreen_gpu_init` configured, for clients that build command streams.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Info {
+    pub tile_config: u32,
+    pub backend_map: u32,
+    pub max_backends: u32,
+    pub max_tile_pipes: u32,
+    pub max_pipes: u32,
+    pub num_ses: u32,
+    pub active_simds: u32,
+}
+/// One buffer a command stream refers to.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reloc {
+    pub gpu_offset: u64,
+    pub size: u64,
+    pub tiling: u32,
+    pub pad: u32,
+}
+/// GPU-side writeback offsets, in dwords, for an owner reading fences itself.
+pub const FENCE_DMA_DWORD: usize = 4;
+pub const FENCE_GFX_DWORD: usize = 768;
 
 /// Reserved local VRAM mappings. Ring is 16 KiB, writeback is 4 KiB.
 #[derive(Clone, Copy)]
@@ -224,6 +260,87 @@ impl<I: Io> Engine<I> {
         self.gfx_wait(seq)?;
         let value = unsafe { cedar_cp_scratch(self.state.as_mut_ptr().cast()) };
         if value == MAGIC { Ok(()) } else { Err(Error(-5)) }
+    }
+    /// A GTT with `pages` entries, all invalid until `gart_bind`.
+    ///
+    /// # Safety
+    /// `table` must exclusively map `pages * 8` bytes of local VRAM at
+    /// `table_gpu` for this engine's lifetime. PCI bus mastering must be off.
+    pub unsafe fn gart_start(&mut self, table: NonNull<u64>, table_gpu: u64, pages: u32) -> Result<u64, Error> {
+        if !self.running {
+            return Err(Error(-5));
+        }
+        let state = self.state.as_mut_ptr().cast();
+        let result = unsafe { cedar_gart_start(state, table.as_ptr(), table_gpu, pages) };
+        if result == 0 { Ok(unsafe { cedar_gtt_start(state) }) } else { Err(Error(result)) }
+    }
+    /// Point GTT entries at pinned coherent RAM, or clear them with `bus` 0.
+    ///
+    /// # Safety
+    /// `bus` must be pinned, contiguous, coherent RAM until the entries are
+    /// cleared, and nothing submitted may still reach entries being cleared.
+    pub unsafe fn gart_bind(&mut self, page: u32, bus: u64, pages: u32) -> Result<(), Error> {
+        let result = unsafe { cedar_gart_bind(self.state.as_mut_ptr().cast(), page, bus, pages) };
+        if result == 0 { Ok(()) } else { Err(Error(result)) }
+    }
+    /// Queue a page copy with a fence and its interrupt, without waiting.
+    pub fn dma_submit(&mut self, src: u64, dst: u64, pages: u32) -> Result<u32, Error> {
+        if !self.running {
+            return Err(Error(-5));
+        }
+        let mut seq = 0;
+        let result = unsafe { cedar_dma_submit(self.state.as_mut_ptr().cast(), src, dst, pages, &mut seq) };
+        if result == 0 { Ok(seq) } else { Err(Error(result)) }
+    }
+    /// Drain the interrupt ring. Moving its read pointer re-arms MSI.
+    pub fn process_interrupts(&mut self) {
+        unsafe { cedar_process_interrupts(self.state.as_mut_ptr().cast()) }
+    }
+    /// A fence missed its bound: stop the rings and refuse further work.
+    pub fn poison(&mut self) {
+        unsafe { cedar_poison(self.state.as_mut_ptr().cast()) }
+    }
+    pub fn info(&mut self) -> Info {
+        let mut info = Info::default();
+        unsafe { cedar_get_info(self.state.as_mut_ptr().cast(), &mut info) };
+        info
+    }
+    /// Run Linux's Evergreen command checker over a private copy of a command
+    /// stream. On success `out` holds the patched commands to submit. Each
+    /// `relocs` entry must describe a buffer pinned at that GPU address.
+    pub fn check_commands(
+        &mut self,
+        commands: &mut [u32],
+        out: &mut [u32],
+        reloc_chunk: &mut [u32],
+        relocs: &[Reloc],
+        flags: u32,
+        dma: bool,
+    ) -> Result<(), Error> {
+        if out.len() < commands.len() || relocs.len() > u32::MAX as usize {
+            return Err(Error(-22));
+        }
+        let list = unsafe { cedar_cs_scratch_list() } * relocs.len().max(1);
+        let bos = unsafe { cedar_cs_scratch_bo() } * relocs.len().max(1);
+        let mut scratch = vec![0u64; (list + bos).div_ceil(8)];
+        let base = scratch.as_mut_ptr().cast::<u8>();
+        let result = unsafe {
+            cedar_cs_check(
+                self.state.as_mut_ptr().cast(),
+                commands.as_mut_ptr(),
+                out.as_mut_ptr(),
+                commands.len() as u32,
+                reloc_chunk.as_mut_ptr(),
+                reloc_chunk.len() as u32,
+                relocs.as_ptr(),
+                relocs.len() as u32,
+                base.cast(),
+                base.add(list).cast(),
+                flags,
+                dma,
+            )
+        };
+        if result == 0 { Ok(()) } else { Err(Error(result)) }
     }
     /// Copy disjoint, page-aligned VRAM ranges. Each submission is at most
     /// 1 MiB and completes before the next starts. Reserved engine pages and

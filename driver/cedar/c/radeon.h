@@ -109,7 +109,7 @@ struct radeon_device {
     struct radeon_ring ring[RADEON_NUM_RINGS];
     struct { bool enabled, use_event; volatile u32 *wb; u64 gpu_addr; } wb;
     struct { u64 visible_vram_size, real_vram_size, gtt_start, gtt_end, gtt_size; } mc;
-    struct { void *robj; void *ptr; u64 table_addr; bool ready; } gart;
+    struct { void *robj; void *ptr; u64 table_addr; u32 table_size; bool ready; } gart;
     struct { u64 addr; } dummy_page;
     u32 flags;
     struct { u64 gpu_addr; u32 scratch_reg; } fence_drv[RADEON_NUM_RINGS];
