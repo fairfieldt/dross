@@ -34,6 +34,8 @@ struct LowTables([[u64; 512]; 8]);
 static mut BOOT_LOW: LowTables = LowTables([[0; 512]; 8]);
 static UART: AtomicU64 = AtomicU64::new(0);
 static UART_KIND: AtomicU64 = AtomicU64::new(0);
+// Set from firmware before the first UART write, independently of time/per-CPU init.
+static UART_WAIT_TICKS: AtomicU64 = AtomicU64::new(1);
 unsafe extern "C" {
     static __kernel_end: u8;
     static __text_end: u8;
@@ -113,24 +115,30 @@ fn uart_put(b: u8) {
         return;
     }
     let base = mem::virt(base);
-    unsafe {
-        if UART_KIND.load(Ordering::Relaxed) == 1 {
-            for _ in 0..100_000 {
+    let sifive = UART_KIND.load(Ordering::Relaxed) == 1;
+    let budget = UART_WAIT_TICKS.load(Ordering::Relaxed);
+    let started = cpu::rdtsc();
+    loop {
+        unsafe {
+            if sifive {
                 if (base as *const u32).read_volatile() & 0x8000_0000 == 0 {
                     (base as *mut u32).write_volatile(b as u32);
                     return;
                 }
-            }
-        } else {
-            for _ in 0..100_000 {
-                if ((base + 5) as *const u8).read_volatile() & 0x20 != 0 {
-                    (base as *mut u8).write_volatile(b);
-                    return;
-                }
+            } else if ((base + 5) as *const u8).read_volatile() & 0x20 != 0 {
+                (base as *mut u8).write_volatile(b);
+                return;
             }
         }
+        // An emulated FIFO drain took 43.541 ms; iteration bounds dropped bytes.
+        // Keep a finite 100 ms bound: results/merged-gpu-20261106/UART.md.
+        if cpu::rdtsc().wrapping_sub(started) >= budget {
+            return;
+        }
+        core::hint::spin_loop();
     }
 }
+
 pub mod log {
     pub use crate::log_ring::read_record;
     use core::fmt::{self, Write};
@@ -197,6 +205,15 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     }).ok().flatten();
     if let Some(seed) = seed { let _ = crate::random::initialize_bytes(seed); }
     let fdt = unsafe { fdt::Fdt::from_ptr(dtb as *const u8) }.expect("FDT");
+    let hz = fdt
+        .find_node("/cpus")
+        .unwrap()
+        .property("timebase-frequency")
+        .unwrap()
+        .as_usize()
+        .unwrap() as u64;
+    assert!(hz > 0);
+    UART_WAIT_TICKS.store(hz.div_ceil(10), Ordering::Relaxed);
     let uart = fdt
         .chosen()
         .stdout()
@@ -350,13 +367,6 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     crate::heap::init();
     mem::record_ram(&info);
     paging::init(root);
-    let hz = fdt
-        .find_node("/cpus")
-        .unwrap()
-        .property("timebase-frequency")
-        .unwrap()
-        .as_usize()
-        .unwrap() as u64;
     crate::time::init(hz);
     cpu::init(0, hart as u32);
     sched::init_cpu();
