@@ -74,6 +74,34 @@ pub fn write32(address: u64, value: u32) {
     }
 }
 
+/// An 8-bit device register load. See `read32`.
+#[inline(always)]
+pub fn read8(address: u64) -> u8 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let value: u32;
+        core::arch::asm!("ldrb {v:w}, [{a}]", v = out(reg) value, a = in(reg) address, options(nostack));
+        value as u8
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        (address as *const u8).read_volatile()
+    }
+}
+
+/// An 8-bit device register store. See `read32`.
+#[inline(always)]
+pub fn write8(address: u64, value: u8) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("strb {v:w}, [{a}]", v = in(reg) value as u32, a = in(reg) address, options(nostack));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        (address as *mut u8).write_volatile(value)
+    }
+}
+
 /// A 64-bit device register load. See `read32`.
 #[inline(always)]
 pub fn read64(address: u64) -> u64 {

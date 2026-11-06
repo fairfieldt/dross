@@ -9,6 +9,8 @@ pub mod log;
 #[path = "../fdt/pm.rs"]
 pub mod pm;
 pub use devices::physical_dma_supported;
+/// Module-bundle boots run without board resources here; the embedded programs get them in a message of their own.
+pub fn boot_resources(_: &fdt::Fdt<'_>, _: &mut alloc::string::String, _: &mut Vec<Entry>) {}
 use crate::{
     cpu,
     ipc::{ChannelEnd, Message},

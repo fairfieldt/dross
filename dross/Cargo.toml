@@ -1,7 +1,7 @@
 # Dross workspace: build.sh builds x86 UEFI/native images; rv64/build.sh builds
 # the native SBI payload. Library crates also build and test on the host.
 [workspace]
-members = ["user/rv-desktop", "user/rv-gpu", "user/rv-smoke", "bootinfo", "abi", "acpi", "acpi-runtime", "pmm", "boot", "kernel", "user/rt", "user/unixd", "user/personality-test", "user/init", "user/filetest", "user/selftest", "user/pcid", "user/edutest", "user/usbd", "user/fsd", "user/audiod", "user/serviced", "user/platform-smoke", "user/usb-nettest", "user/deck-watchdog", "user/deck-power", "user/acpid", "user/deck-input", "user/usb-pmcheck", "user/gpu-pmcheck", "user/system-pmcheck", "user/deck-park", "user/deck-hdacheck", "user/deck-acpcheck", "user/deck-spcheck", "user/deck-acp-controlcheck", "user/rv-audio", "user/rv-net-stack", "user/rv-usb-fs", "user/rv-board", "user/rv-storage", "user/rv-net"]
+members = ["user/rv-desktop", "user/rv-gpu", "user/rv-smoke", "bootinfo", "abi", "acpi", "acpi-runtime", "pmm", "boot", "kernel", "user/rt", "user/unixd", "user/personality-test", "user/init", "user/filetest", "user/selftest", "user/pcid", "user/edutest", "user/usbd", "user/fsd", "user/audiod", "user/serviced", "user/platform-smoke", "user/usb-nettest", "user/deck-watchdog", "user/deck-power", "user/acpid", "user/deck-input", "user/usb-pmcheck", "user/gpu-pmcheck", "user/system-pmcheck", "user/deck-park", "user/deck-hdacheck", "user/deck-acpcheck", "user/deck-spcheck", "user/deck-acp-controlcheck", "user/rv-audio", "user/rv-net-stack", "user/rv-usb-fs", "user/rv-board", "user/rv-storage", "user/rv-net", "user/virtiod"]
 resolver = "2"
 
 [profile.dev]

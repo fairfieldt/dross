@@ -8,7 +8,7 @@ mod memory;
 pub mod log;
 #[path = "../fdt/pm.rs"]
 pub mod pm;
-pub use devices::physical_dma_supported;
+pub use devices::{physical_dma_supported, resources as boot_resources};
 use crate::{
     cpu,
     ipc::{ChannelEnd, Message},

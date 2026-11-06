@@ -113,6 +113,7 @@ pub fn start(fdt: &fdt::Fdt<'_>) -> bool {
         Kind::System,
         1,
     )))));
+    crate::board::boot_resources(fdt, &mut text, &mut handles);
     let (mine, theirs) = ChannelEnd::pair();
     mine.write(Message::new(text.into_bytes(), handles))
         .unwrap_or_else(|_| panic!("module bootstrap"));
