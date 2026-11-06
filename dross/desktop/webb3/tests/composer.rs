@@ -1,7 +1,7 @@
 //! The message box and New task, driven through what the window reports, and the rules behind them.
 use oscar_intl::{Intl, Msg};
 use oscar_text::TextSystem;
-use oscar_ui::{Action, Event, FileEntry, Headless, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, FileEntry, Headless, Input, Key, KeyState, Mods, Role, Ui, UiOptions};
 use oscar_webb3::{
     App, Attached, Disk, FileProblem, HEIGHT, News, Request, Store, WIDTH, m,
     api::{AgentModels, Command, InboxItem, Machine, Permission, Session},
@@ -62,14 +62,15 @@ fn wait(ui: &mut Ui<Headless>, app: &mut App, millis: u64) -> Vec<Request> {
     ui.backend_mut().clock = until;
     pump(ui, app)
 }
-// All keys go through these two, for when `Input::Key` changes.
 fn type_text(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key { key: Key::Character(c), mods: Mods::default() });
-    }
+    ui.type_text(text);
 }
 fn press(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key { key, mods: Mods::default() });
+    ui.input(Input::press(key, Mods::default()));
+}
+/// A key still held, as a seat's timer says.
+fn hold(ui: &mut Ui<Headless>, key: Key) {
+    ui.input(Input::Key { usage: 0, logical: key, state: KeyState::Repeat, mods: Mods::default() });
 }
 fn click(ui: &mut Ui<Headless>, name: &str) {
     let button = ui.find(Role::Button, name).unwrap_or_else(|| panic!("no button {name}"));
@@ -94,7 +95,7 @@ fn paste(ui: &mut Ui<Headless>, app: &mut App, name: &str, words: &str) -> Vec<R
     let info = ui.find(Role::TextField, name).unwrap();
     ui.focus(info.id);
     ui.backend_mut().system_clipboard = Some(words.to_string());
-    ui.input(Input::Key { key: Key::Character('v'), mods: Mods(Mods::CTRL) });
+    ui.input(Input::press(Key::Character('v'), Mods(Mods::CTRL)));
     pump(ui, app)
 }
 /// Chooses a select's option by what it says.
@@ -495,13 +496,31 @@ fn a_saved_start_comes_back_with_its_command() {
 fn enter_sends_and_shift_enter_makes_a_new_line() {
     let (mut ui, mut app) = a_task();
     type_text(&mut ui, "one");
-    ui.input(Input::Key { key: Key::Enter, mods: Mods(Mods::SHIFT) });
+    ui.input(Input::press(Key::Enter, Mods(Mods::SHIFT)));
     type_text(&mut ui, "two");
     pump(&mut ui, &mut app);
     assert_eq!(field(&mut ui, "Message"), "one\ntwo");
     press(&mut ui, Key::Enter);
     let requests = pump(&mut ui, &mut app);
     assert!(matches!(requests.as_slice(), [Request::Send { session, text, .. }] if session == "a" && text == "one\ntwo"), "{requests:?}");
+}
+
+#[test]
+fn enter_held_down_sends_nothing() {
+    let (mut ui, mut app) = a_task();
+    type_text(&mut ui, "words");
+    pump(&mut ui, &mut app);
+    hold(&mut ui, Key::Enter);
+    assert_eq!(pump(&mut ui, &mut app), vec![]);
+    assert_eq!(field(&mut ui, "Message"), "words");
+}
+
+#[test]
+fn enter_held_down_starts_nothing() {
+    let (mut ui, mut app) = filled_form();
+    hold(&mut ui, Key::Enter);
+    assert_eq!(pump(&mut ui, &mut app), vec![]);
+    assert_eq!(field(&mut ui, "What should it do?"), "Do it");
 }
 
 #[test]
@@ -715,7 +734,7 @@ fn a_paste_can_be_edited_in_the_message_removed_and_brought_back_by_undo() {
     pump(&mut ui, &mut app);
     assert_eq!(field(&mut ui, "Message"), format!("{long}\n"), "the break after a paste with none of its own stays the message's");
     assert!(!shown(&mut ui, Role::Button, "Edit in message"));
-    ui.input(Input::Key { key: Key::Character('z'), mods: Mods(Mods::CTRL) });
+    ui.input(Input::press(Key::Character('z'), Mods(Mods::CTRL)));
     pump(&mut ui, &mut app);
     assert_eq!(field(&mut ui, "Message"), "[Pasted text #1 +3 lines]\n");
     assert!(shown(&mut ui, Role::Button, "Edit in message"), "undo brings its row back");
@@ -1634,7 +1653,7 @@ fn pictures_of_the_message_box_and_new_task() {
         ui.focus(prompt.id);
         type_text(&mut ui, "Fix the bug where the window closes.");
         ui.backend_mut().system_clipboard = Some("first\nsecond\nthird\nfourth".to_string());
-        ui.input(Input::Key { key: Key::Character('v'), mods: Mods(Mods::CTRL) });
+        ui.input(Input::press(Key::Character('v'), Mods(Mods::CTRL)));
         pump(&mut ui, &mut app);
         app.news(&mut ui, News::Attached(Attached { owner: "new-task:prompt".into(), path: "pics/screenshot.png".into(), media_type: "image/png".into(), size: 48_000, picture: Some(sample_picture()) }));
         pump(&mut ui, &mut app);
