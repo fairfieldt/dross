@@ -490,6 +490,61 @@ fn a_saved_start_comes_back_with_its_command() {
     assert_eq!(SavedStart { client_id: "request".into(), command: None }.tracker(), None);
 }
 
+// What's kept with a draft.
+
+#[test]
+fn what_a_draft_has_besides_its_words_lasts_until_it_is_told_otherwise() {
+    let files = Files::default();
+    let mut store = Store::open(Box::new(files.clone()));
+    store.set_draft_parts("t", Some(json!({"pastes": {"1": "x"}})));
+    store.save_now();
+    assert!(files.0.borrow().contains_key("draft-parts.json"), "at once, with nothing waiting");
+    assert_eq!(store.wake_at(), None);
+    let mut store = Store::open(Box::new(files.clone()));
+    assert_eq!(store.draft_parts("t"), Some(&json!({"pastes": {"1": "x"}})));
+    store.set_draft_parts("t", None);
+    store.finish();
+    assert_eq!(Store::open(Box::new(files.clone())).draft_parts("t"), None);
+    // Words change often, and saving them doesn't write the parts again.
+    files.0.borrow_mut().clear();
+    let mut store = Store::open(Box::new(files.clone()));
+    store.set_draft("t", "words");
+    store.save_now();
+    assert!(files.0.borrow().contains_key("drafts.json"));
+    assert!(!files.0.borrow().contains_key("draft-parts.json"));
+}
+
+#[test]
+fn the_oldest_draft_parts_go_past_their_limit_and_a_corrupt_file_counts_as_none() {
+    let files = Files::default();
+    let mut store = Store::open(Box::new(files.clone()));
+    let large = || json!({"pastes": {"1": "x".repeat(3 << 20)}});
+    for key in ["first", "second", "third"] {
+        store.set_draft_parts(key, Some(large()));
+    }
+    assert_eq!(store.draft_parts("first"), None);
+    assert!(store.draft_parts("second").is_some() && store.draft_parts("third").is_some());
+    store.finish();
+    files.0.borrow_mut().insert("draft-parts.json".into(), b"{not json".to_vec());
+    assert_eq!(Store::open(Box::new(files)).draft_parts("second"), None);
+}
+
+// What a file is.
+
+#[test]
+fn a_files_type_comes_from_its_first_bytes_if_it_is_a_picture_and_otherwise_its_name() {
+    use oscar_webb3::net::{is_inline_image, media_type};
+    assert_eq!(media_type("a.bin", b"\x89PNG\r\n\x1a\nrest"), "image/png");
+    assert_eq!(media_type("a.png", b"\xff\xd8\xffrest"), "image/jpeg");
+    assert_eq!(media_type("a", b"GIF89a"), "image/gif");
+    assert_eq!(media_type("a", b"RIFF....WEBPrest"), "image/webp");
+    assert_eq!(media_type("a.png", b"words"), "application/octet-stream", "the server would refuse it as a picture");
+    assert_eq!(media_type("NOTES.TXT", b""), "text/plain");
+    assert_eq!(media_type("a.pdf", b""), "application/pdf");
+    assert_eq!(media_type("a", b""), "application/octet-stream");
+    assert!(is_inline_image("image/webp") && !is_inline_image("image/bmp"));
+}
+
 // The message box.
 
 #[test]
@@ -1493,6 +1548,26 @@ fn a_new_tasks_files_go_up_before_it_starts_and_go_with_the_prompt_after_the_tex
 }
 
 #[test]
+fn a_new_tasks_upload_shows_how_far_along_it_is_and_a_failure_gives_the_form_back() {
+    let (mut ui, mut app) = filled_form();
+    app.news(&mut ui, attached("new-task:prompt", "a.png", "image/png", 2000, true));
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Start");
+    pump(&mut ui, &mut app);
+    let bar = |ui: &mut Ui<Headless>| ui.describe().into_iter().find(|info| info.role == Role::ProgressBar && info.shown).map(|info| info.value);
+    assert_eq!(bar(&mut ui).as_deref(), Some("0/2000"));
+    app.news(&mut ui, News::Uploading { owner: "new-task:prompt".into(), path: "a.png".into(), sent: 1, total: 2 });
+    ui.frame().unwrap();
+    assert_eq!(bar(&mut ui).as_deref(), Some("1000/2000"));
+    app.news(&mut ui, News::UploadFailed { owner: "new-task:prompt".into(), path: "a.png".into(), why: "no room".into() });
+    ui.frame().unwrap();
+    assert_eq!(bar(&mut ui), None);
+    assert!(has_label(&mut ui, "Couldn't send a file. Your draft is kept. no room"));
+    assert!(enabled(&mut ui, "Start"));
+    assert_eq!(field(&mut ui, "What should it do?"), "Do it");
+}
+
+#[test]
 fn a_new_task_can_be_only_a_file() {
     let (mut ui, mut app) = new_task_page(vec![machine("m1", "one")]);
     app.news(&mut ui, News::Folders("m1".into(), vec!["/src".into()]));
@@ -1530,6 +1605,33 @@ fn a_machine_list_that_comes_after_the_page_still_finds_the_last_machine() {
     app.news(&mut ui, lists(vec![], vec![machine("m1", "one"), machine("m2", "two")]));
     pump(&mut ui, &mut app);
     assert_eq!(chosen(&mut ui, "Machine"), "two");
+}
+
+#[test]
+fn a_new_vm_comes_back_too_once_the_hosts_are_known() {
+    let files = Files::default();
+    let machines = || vec![machine("m1", "one")];
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, lists(vec![], machines()));
+    app.go(&mut ui, Route::NewTask);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Answer(Answer::VmHosts(vec!["exe.dev".into()])));
+    pump(&mut ui, &mut app);
+    choose(&mut ui, "Machine", "exe.dev (new VM)");
+    pump(&mut ui, &mut app);
+    let terminate = ui.find(Role::Checkbox, "Terminate VM when task is complete").unwrap();
+    ui.invoke(terminate.id, Action::Activate);
+    pump(&mut ui, &mut app);
+    app.finish();
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, lists(vec![], machines()));
+    app.go(&mut ui, Route::NewTask);
+    pump(&mut ui, &mut app);
+    assert_eq!(chosen(&mut ui, "Machine"), "one", "for now");
+    app.news(&mut ui, News::Answer(Answer::VmHosts(vec!["exe.dev".into()])));
+    pump(&mut ui, &mut app);
+    assert_eq!(chosen(&mut ui, "Machine"), "exe.dev (new VM)");
+    assert!(ui.find(Role::Checkbox, "Terminate VM when task is complete").unwrap().state.checked);
 }
 
 #[test]
@@ -1610,6 +1712,17 @@ fn pictures_of_the_message_box_and_new_task() {
         app.news(&mut ui, News::Attached(Attached { owner: "a".into(), path: "notes with a rather long name for its file.txt".into(), media_type: "text/plain".into(), size: 900, picture: None }));
         pump(&mut ui, &mut app);
         write_png(&mut ui, &format!("{tag}-task-draft"));
+        // What it shows in full.
+        for (name, shot) in [(say(&ui, m::composer_open()), "picture"), (say(&ui, m::composer_paste_label("1")), "paste")] {
+            click(&mut ui, &name);
+            pump(&mut ui, &mut app);
+            let window = ui.dialog_window().expect("a window over it");
+            write_png(window, &format!("{tag}-viewer-{shot}"));
+            let close = say(window, m::composer_close());
+            let close = window.find(Role::Button, &close).unwrap();
+            window.invoke(close.id, Action::Activate);
+            pump(&mut ui, &mut app);
+        }
         let send = say(&ui, m::send());
         click(&mut ui, &send);
         pump(&mut ui, &mut app);

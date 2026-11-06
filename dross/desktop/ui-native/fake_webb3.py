@@ -113,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.record('POST', self.path, body.decode(errors='replace'), self.authorized())
-        self.respond(b'{}')
+        self.respond(b'{"blob":"feed"}' if self.path == '/api/blobs' else b'{}')
 
     def events(self):
         self.send_response(200)

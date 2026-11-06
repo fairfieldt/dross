@@ -172,10 +172,10 @@ impl Files for DirectoryFiles {
         let mut cursor = 0;
         loop {
             let (entries, next) = directory.list(cursor, soon()).ok()?;
-            if entries.is_empty() {
+            listed.extend(entries.into_iter().map(|entry| FileEntry { is_directory: entry.mode & 0o170000 == 0o040000, name: entry.name }));
+            if next == 0 {
                 return Some(listed);
             }
-            listed.extend(entries.into_iter().map(|entry| FileEntry { is_directory: entry.mode & 0o170000 == 0o040000, name: entry.name }));
             cursor = next;
         }
     }
@@ -313,10 +313,10 @@ fn main(bootstrap: Handle) -> i32 {
             app.finish();
             return 0;
         }
-        let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
-        open.push(&mut ui);
-        open.extend(file_window.as_mut());
-        let (from, event) = match waiter.wait(&mut open, app.wake_at()) {
+        let mut windows: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
+        windows.push(&mut ui);
+        windows.extend(file_window.as_mut());
+        let (from, event) = match waiter.wait(&mut windows, app.wake_at()) {
             Ok(answer) => answer,
             // A file window that's gone is one the user closed.
             Err((1, _)) => (1, Event::CloseRequested),
@@ -325,7 +325,7 @@ fn main(bootstrap: Handle) -> i32 {
                 return 1;
             }
         };
-        drop(open);
+        drop(windows);
         if let (1, Some(window)) = (from, &mut file_window) {
             if !app.file_window_event(window, event) {
                 file_window = None;

@@ -112,7 +112,7 @@ pub(super) struct NewTask {
     /// What the shown settings came from, to notice when the machine says something else.
     showing_offer: Option<AgentModels>,
     hosts: Vec<String>,
-    /// The machine last used, until it's been seen whether it can be used.
+    /// The machine last used, until it's been seen whether it can be used. A new VM can't be until the hosts are known.
     wanted_machine: Option<String>,
     /// Whether the note says what's wrong with the machines.
     machines_note: bool,
@@ -417,11 +417,11 @@ impl NewTask {
         // One chosen stays chosen, even if it can't be used for now. If it's gone, that's for the user to say.
         let keep = had.clone().filter(|id| rows.iter().any(|row| row.id == *id));
         let wanted = self.wanted_machine.clone().filter(|id| rows.iter().any(|row| row.id == *id && row.enabled));
-        let choose = keep.or(wanted).or(if had.is_some() { None } else { first });
-        self.machine.fill(ui, rows, choose.as_deref());
-        if choose.is_some() {
+        if wanted.is_some() {
             self.wanted_machine = None;
         }
+        let choose = wanted.or(keep).or(if had.is_some() { None } else { first });
+        self.machine.fill(ui, rows, choose.as_deref());
         if choose != had {
             if choose.is_some() {
                 self.machine_changed(ui, shared);
@@ -659,6 +659,7 @@ impl NewTask {
             Event::RowActivated(id, row) if id == self.suggestions => self.choose_suggestion(ui, shared, row),
             Event::RowChosen(id, row) if id == self.machine.select => {
                 let chosen = self.machine.id_of(row).map(str::to_string);
+                self.wanted_machine = None;
                 self.machine.choose(ui, chosen.as_deref());
                 self.say_nothing(ui);
                 self.machine_changed(ui, shared);
@@ -706,6 +707,7 @@ impl NewTask {
         self.editor.save(ui, shared);
         let Some(mut uploads) = self.editor.uploads() else { return };
         if uploads.next(shared) {
+            self.editor.show_progress(ui, Some(uploads.progress()));
             self.uploads = Some(uploads);
             self.say(ui, m::composer_uploading());
             self.update(ui, shared);
@@ -826,6 +828,7 @@ impl NewTask {
                     self.show_machines(ui, shared);
                     self.update(ui, shared);
                 }
+                self.wanted_machine = None;
             }
             News::Folders(machine, folders) if self.machine.chosen() == Some(machine) => {
                 self.recent = folders.clone();
