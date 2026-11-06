@@ -78,11 +78,21 @@ fn matching_prefers_starts_over_contains() {
         ("Notepad".to_string(), "notepad"),
         ("Pad Man".to_string(), "x"),
     ];
-    assert_eq!(matches(&names, ""), [0, 1, 2]);
-    assert_eq!(matches(&names, "te"), [0, 1], "starts first, then contains");
-    assert_eq!(matches(&names, "PAD"), [2, 1], "any case");
-    assert_eq!(matches(&names, "  no "), [1], "spaces around don't count");
-    assert!(matches(&names, "zzz").is_empty());
+    let en = Intl::new(&["en"]);
+    assert_eq!(matches(&en, &names, ""), [0, 1, 2]);
+    assert_eq!(matches(&en, &names, "te"), [0, 1], "starts first, then contains");
+    assert_eq!(matches(&en, &names, "PAD"), [2, 1], "any case");
+    assert_eq!(matches(&en, &names, "  no "), [1], "spaces around don't count");
+    assert!(matches(&en, &names, "zzz").is_empty());
+}
+
+#[test]
+fn matching_folds_case_as_the_users_language_does() {
+    let names = [("ISO".to_string(), "x")];
+    assert_eq!(matches(&Intl::new(&["en"]), &names, "is"), [0]);
+    // In Turkish the capital of `ı` is `I`, and of `i` it's `İ`.
+    assert_eq!(matches(&Intl::new(&["tr"]), &names, "ıs"), [0]);
+    assert!(matches(&Intl::new(&["tr"]), &names, "is").is_empty());
 }
 
 #[test]

@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use oscar_text::TextLayout;
 use oscar_ui::{
-    Action, Backend, Cx, Event, Handled, Id, InputEvent, Key, PaintCx, Proposal, Rect, Role,
+    Action, Backend, Cx, Event, Handled, Id, InputEvent, Intl, Key, PaintCx, Proposal, Rect, Role,
     Semantics, Size, Ui, Widget,
     widgets::{Column, TextArea},
 };
@@ -99,13 +99,10 @@ pub enum Outcome {
     Launch(usize),
 }
 
-fn fold(text: &str) -> String {
-    text.chars().flat_map(char::to_lowercase).collect()
-}
-
-/// The programs matching what's typed, best first: names starting with it, then containing it.
-/// Nothing typed matches everything, in order.
-pub fn matches(names: &[(String, &str)], query: &str) -> Vec<usize> {
+/// The programs matching what's typed, in the user's language, best first: names starting with it, then containing
+/// it. Nothing typed matches everything, in order.
+pub fn matches(intl: &Intl, names: &[(String, &str)], query: &str) -> Vec<usize> {
+    let fold = |text: &str| intl.lowercase(text);
     let query = fold(query.trim());
     let mut starts = Vec::new();
     let mut contains = Vec::new();
@@ -280,7 +277,7 @@ impl Launcher {
             .cloned()
             .zip(self.commands.iter().map(String::as_str))
             .collect();
-        let matching = matches(&pairs, &query);
+        let matching = matches(ui.intl(), &pairs, &query);
         let names = &self.names;
         ui.update(self.results, |results, cx| {
             results.show(cx, names, &matching)

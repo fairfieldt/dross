@@ -761,7 +761,7 @@ impl List {
             return Handled::No;
         };
         let rows = &self.rows;
-        let found = typed.find(now, text, place, rows.len(), |at| {
+        let found = typed.find(cx.intl(), now, text, place, rows.len(), |at| {
             rows.get(at).filter(|l| l.row.stops()).map(|l| l.row.title.as_str())
         });
         match found {

@@ -1407,3 +1407,24 @@ fn the_release_of_the_click_that_opened_a_menu_chooses_nothing() {
 fn the_toolkit_and_the_window_server_agree_on_the_title_bar_mask_limits() {
     assert_eq!(MAX_TITLE_MASK_HEIGHT, oscar_desktop::server::TITLE_H - 5);
 }
+
+#[test]
+fn access_letters_fold_as_the_users_language_does() {
+    // In Turkish the capital of `ı` is `I`, and of `i` it's `İ`.
+    for (locale, opens, doesnt) in [("en", 'i', 'ı'), ("tr", 'ı', 'i')] {
+        let mut ui = open(Headless::default(), locale);
+        let root = ui.root();
+        let line = MenuEntry::Item(MenuItem::new(m::say("&Isı"), 7));
+        ui.add(root, MenuBar::new().menu(m::say("&Isı"), vec![line]));
+        ui.frame().unwrap();
+        ui.input(Input::press(Key::Character(doesnt), Mods(Mods::ALT)));
+        ui.frame().unwrap();
+        assert!(open_menu(&mut ui).is_none(), "{locale}: {doesnt} opened it");
+        drain(&mut ui);
+        ui.input(Input::press(Key::Character(opens), Mods(Mods::ALT)));
+        ui.frame().unwrap();
+        assert!(open_menu(&mut ui).is_some(), "{locale}: {opens} didn't open it");
+        key(&mut ui, Key::Character(opens));
+        assert_eq!(drain(&mut ui), [Event::Command(7)]);
+    }
+}

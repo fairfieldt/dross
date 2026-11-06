@@ -255,7 +255,7 @@ impl Widget for Select {
             // Typing goes to what starts that way. A space belongs to a search already going.
             InputEvent::Text(text) if text != " " || self.type_ahead.searching(cx.shared.now) => {
                 let (options, disabled) = (&self.options, &self.disabled);
-                let found = self.type_ahead.find(cx.shared.now, text, self.chosen, options.len(), |row| {
+                let found = self.type_ahead.find(&cx.shared.intl, cx.shared.now, text, self.chosen, options.len(), |row| {
                     options.get(row).filter(|_| !disabled.contains(&row)).map(String::as_str)
                 });
                 if let Some(row) = found {

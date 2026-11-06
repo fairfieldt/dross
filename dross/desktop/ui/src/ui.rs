@@ -6,7 +6,7 @@ use crate::{
     dialog::Held,
     tree::{self, Tree},
     widget::{Cx, DefaultRole, Shared, merge_damage},
-    widgets::{Column, Scroll},
+    widgets::{Column, Scroll, access_letter},
 };
 use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
 use core::any::Any;
@@ -1713,7 +1713,7 @@ impl<B: Backend> Ui<B> {
 
     /// Offers an access letter to every control the user could use.
     fn offer_access_key(&mut self, c: char) -> Handled {
-        let letter = c.to_lowercase().next().unwrap_or(c);
+        let letter = access_letter(&self.shared.intl, c);
         let reachable = self.all().into_iter().filter(|index| usable(&self.tree, *index));
         for index in reachable.collect::<Vec<u32>>() {
             if access_key(&mut self.tree, &mut self.shared, index, letter) == Handled::Yes {

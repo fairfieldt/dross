@@ -1,5 +1,6 @@
 //! Finding a row by typing the start of it.
 use alloc::string::String;
+use oscar_intl::Intl;
 use oscar_text::clean;
 
 /// A pause this long starts a new search, in nanoseconds.
@@ -17,8 +18,8 @@ impl TypeAhead {
         !self.typed.is_empty() && now.saturating_sub(self.at) <= PAUSE
     }
     /// Forgets what was just typed, as it found nothing and the same key will be tried as something else.
-    pub fn take_back(&mut self, text: &str) {
-        let keep = self.typed.len().saturating_sub(fold(text).len());
+    pub fn take_back(&mut self, intl: &Intl, text: &str) {
+        let keep = self.typed.len().saturating_sub(fold(intl, text).len());
         self.typed.truncate(keep);
     }
     /// Adds what was just typed, and finds the row it means among `count`, where `row` says what a row
@@ -26,6 +27,7 @@ impl TypeAhead {
     /// to the next row starting with it. More of the row's start stays on that row.
     pub fn find<'a>(
         &mut self,
+        intl: &Intl,
         now: u64,
         text: &str,
         current: Option<usize>,
@@ -36,7 +38,7 @@ impl TypeAhead {
             self.typed.clear();
         }
         self.at = now;
-        self.typed.push_str(&fold(text));
+        self.typed.push_str(&fold(intl, text));
         if self.typed.is_empty() {
             return None;
         }
@@ -45,30 +47,25 @@ impl TypeAhead {
         let bytes = self.typed.as_bytes();
         let same = bytes.len().is_multiple_of(first) && bytes.chunks(first).all(|c| c == &bytes[..first]);
         let after = current.map_or(0, |c| c + 1);
-        if !single && let Some(found) = search(&self.typed, current.unwrap_or(0), count, &row) {
+        if !single && let Some(found) = search(intl, &self.typed, current.unwrap_or(0), count, &row) {
             return Some(found);
         }
-        if same { search(&self.typed[..first], after, count, &row) } else { None }
+        if same { search(intl, &self.typed[..first], after, count, &row) } else { None }
     }
 }
 
 /// The first row from `start` around that starts with `wanted`, which is already folded.
-fn search<'a>(wanted: &str, start: usize, count: usize, row: &impl Fn(usize) -> Option<&'a str>) -> Option<usize> {
+fn search<'a>(intl: &Intl, wanted: &str, start: usize, count: usize, row: &impl Fn(usize) -> Option<&'a str>) -> Option<usize> {
     (0..count).map(|step| (start + step) % count.max(1)).find(|at| {
         row(*at).is_some_and(|text| {
-            let text = fold(text);
+            let text = fold(intl, text);
             // The whole of a character the user sees has to match, not part of one.
             text.starts_with(wanted) && clean::snap_to_grapheme(&text, wanted.len()) == wanted.len()
         })
     })
 }
 
-/// A copy of the text for comparing, without case or the marks that isolate values. Case mapping
-/// by language belongs to `oscar-intl`, so this is the one place that changes when it has that.
-#[allow(clippy::disallowed_methods)] // Case maps a scalar at a time; nothing here cuts text apart.
-pub(crate) fn fold(text: &str) -> String {
-    text.chars()
-        .filter(|c| !matches!(c, '\u{2068}' | '\u{2069}'))
-        .flat_map(char::to_lowercase)
-        .collect()
+/// A copy of the text for comparing, without case, as the user's language has it, or the marks that isolate values.
+fn fold(intl: &Intl, text: &str) -> String {
+    intl.lowercase(text).replace(['\u{2068}', '\u{2069}'], "")
 }
