@@ -1,5 +1,5 @@
 //! USB mass storage through bulk-only transport. A single block client receives
-//! a read/write DMA window. INFO=0, READ=1, WRITE=2, FLUSH=3; read/write requests
+//! a read/write DMA window. INFO=0, READ=1, WRITE=2, FLUSH=3, GENERATION=4; read/write requests
 //! carry a u64 LBA and u32 count. Replies start with a negative errno or zero.
 //! FLUSH uses SYNCHRONIZE CACHE with IMMED clear, and must succeed before fsync
 //! may report durability, unless the disk rejects it and reports no write cache,
@@ -153,6 +153,7 @@ impl Xhci {
             return None;
         }
         s.identity = Some(identity);
+        self.storage_generation += 1;
         Some(s)
     }
 
@@ -350,6 +351,11 @@ impl Xhci {
                     self.storage_rw(&mut s,base+lba,count,op==1)
                 };
                 sys::channel_write(ch, &status.to_le_bytes(), &[])
+            }
+            (1, 4) => {
+                let mut reply = alloc::vec::Vec::from(0i64.to_le_bytes());
+                reply.extend_from_slice(&self.storage_generation.to_le_bytes());
+                sys::channel_write(ch, &reply, &[])
             }
             (1, 3) => {
                 let status=self.storage_sync(&mut s);

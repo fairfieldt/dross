@@ -186,6 +186,8 @@ struct Xhci {
     storage: Option<storage::Storage>,
     /// The window of a disk that went away and who it was: its client keeps both.
     storage_kept: Option<(DmaBuffer, Option<storage::Identity>)>,
+    /// How many times a disk has come up, so a client can tell it came back (block protocol GENERATION).
+    storage_generation: u64,
     ethernet: Option<Handle>,
     network: Option<ethernet::Network>,
     /// Keep exact hub/port ancestry, which a route-string nibble can lose for
@@ -423,6 +425,7 @@ impl Xhci {
             seat: None,
             storage: None,
             storage_kept: None,
+            storage_generation: 0,
             ethernet: None,
             network: None,
             devices: (0..=max_slots).map(|_| None).collect(),

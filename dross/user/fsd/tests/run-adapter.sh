@@ -56,6 +56,9 @@ cp "$d/base.img" "$d/rw.img"
 "$d/adapter-test" "$d/rw.img" verify
 "$fsck" -fn "$d/rw.img"
 "$d/adapter-test" "$d/rw.img" readonly
+cp "$d/base.img" "$d/remount.img"
+"$d/adapter-test" "$d/remount.img" remount
+"$fsck" -fn "$d/remount.img"
 cp "$d/base.img" "$d/error.img"
 "$d/adapter-test" "$d/error.img" ioerror
 cp "$d/base.img" "$d/flusherror.img"

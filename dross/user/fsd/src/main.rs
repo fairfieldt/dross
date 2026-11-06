@@ -165,6 +165,14 @@ impl Disk {
 
 static DISK: AtomicPtr<Disk> = AtomicPtr::new(core::ptr::null_mut());
 impl Disk {
+    /// How many times this disk has come up, for a server that can lose it and get it back.
+    fn generation(&mut self) -> Option<u64> {
+        sys::channel_write(self.ch, &[4], &[]).ok()?;
+        let mut reply = [0u8; 16];
+        let (n, _) = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).ok()?;
+        (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
+            .then(|| u64::from_le_bytes(reply[8..].try_into().unwrap()))
+    }
     fn command(&mut self, op: u8, lba: u64, count: u32) -> Result<(), i64> {
         let mut request = alloc::vec![op];
         if op != 3 {
@@ -1278,6 +1286,7 @@ fn main(boot: Handle) -> i32 {
     let blocks = disk.len / block_size as u64;
     // Read-only remains the default. Writable mounts must be requested explicitly.
     let readonly = b.value("writable") != Some("1");
+    let mut generation = disk.generation();
     let disk = Box::into_raw(Box::new(disk));
     DISK.store(disk, Ordering::Relaxed);
     if let Err(e) =
@@ -1585,6 +1594,22 @@ fn main(boot: Handle) -> i32 {
                 (false, true) => checkpoint_at,
                 (true, true) => commit_at.min(checkpoint_at),
             };
+            // After an error, watch for the disk having left and come back: the error then needs no reboot.
+            let failing = generation.is_some() && unsafe { lwext4::oscar_error() } != 0;
+            if failing {
+                // SAFETY: as in fsd_blocks, this thread is the disk's one user.
+                let disk = unsafe { &mut *disk };
+                if let Some(now) = disk.generation().filter(|&now| Some(now) != generation) {
+                    generation = Some(now);
+                    disk.failed = false;
+                    disk.cached = None;
+                    match check(unsafe { lwext4::oscar_remount(block_size as u32, blocks, readonly as i32) }) {
+                        Ok(()) => println!("the disk came back: mounted again"),
+                        Err(e) => println!("the disk came back: mount failed: {e}"),
+                    }
+                }
+            }
+            let deadline = if failing { deadline.min(sys::after_ms(200)) } else { deadline };
             match sys::notify_wait(ready, deadline) {
                 Ok(bits) => pending |= bits,
                 Err(dross_rt::Error::TimedOut) => {}

@@ -4,6 +4,10 @@ behind hubs, while usbd's own accounting must return to where it started and inp
 
 Build with INIT_CONF=linux/qemu-usb-hotplug.conf ./build.sh, then:
   linux/usb-hotplug-test.py ESP_DIR LOG [--cycles N]
+
+With --disk IMAGE (built with INIT_CONF=linux/qemu-usb-hotplug-disk.conf FILETEST=1 and a filetest build) only the
+disk leaves and returns, under fsd and filetest's %phase=hotplug: requests must fail rather than hang, and data must
+read correctly again afterward.
 """
 import argparse, os, re, socket, subprocess, sys, tempfile, time
 
@@ -11,6 +15,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('esp')
 ap.add_argument('log')
 ap.add_argument('--cycles', type=int, default=30)
+ap.add_argument('--disk')
 args = ap.parse_args()
 
 FIRMWARE = next(d for d in ('/usr/share/OVMF', '/usr/share/qemu') if os.path.exists(d + '/OVMF_CODE_4M.fd') or os.path.exists(d + '/OVMF_CODE.fd'))
@@ -20,14 +25,17 @@ open(args.log, 'w').close()
 work = tempfile.mkdtemp(prefix='usb-hotplug-', dir=os.path.dirname(os.path.abspath(args.log)))
 monitor = work + '/monitor.sock'
 subprocess.check_call(['cp', vars_source, work + '/vars.fd'])
+STICK = 'usb-storage,bus=xhci.0,port=1,drive=stick,id=stick'
+devices = (['-blockdev', f'driver=file,node-name=stickfile,filename={args.disk}',
+            '-blockdev', 'driver=raw,node-name=stick,file=stickfile', '-device', STICK] if args.disk else
+           ['-device', 'usb-kbd,bus=xhci.0,port=1,id=rootkbd,usb_version=1',
+            '-device', 'usb-hub,bus=xhci.0,port=2,id=hub',
+            '-device', 'usb-mouse,bus=xhci.0,port=2.1,id=hubmouse',
+            '-device', 'usb-kbd,bus=xhci.0,port=2.2,id=hubkbd,usb_version=1'])
 qemu = subprocess.Popen(
     ['qemu-system-x86_64', '-device', 'intel-iommu,intremap=off', '-machine', 'q35,i8042=off', '-accel', 'kvm',
      '-cpu', 'IvyBridge,+x2apic', '-smp', '4', '-m', '2G',
-     '-device', 'qemu-xhci,id=xhci',
-     '-device', 'usb-kbd,bus=xhci.0,port=1,id=rootkbd,usb_version=1',
-     '-device', 'usb-hub,bus=xhci.0,port=2,id=hub',
-     '-device', 'usb-mouse,bus=xhci.0,port=2.1,id=hubmouse',
-     '-device', 'usb-kbd,bus=xhci.0,port=2.2,id=hubkbd,usb_version=1',
+     '-device', 'qemu-xhci,id=xhci', *devices,
      '-monitor', f'unix:{monitor},server,nowait',
      '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
      '-drive', f'if=pflash,format=raw,file={work}/vars.fd',
@@ -110,11 +118,42 @@ def mouse():
     until('a mouse report', r'mouse dx')
 
 
-until('boot', r'input ready', 180)
+until('boot', r'hotplug: round \d+ read Ok\(true\)' if args.disk else r'input ready', 180)
 s = socket.socket(socket.AF_UNIX)
 s.connect(monitor)
 time.sleep(0.5)
 s.recv(65536)
+
+
+def disk():
+    """Pulls the disk under a reader and writer, and puts it back."""
+    mark()
+    for cycle in range(args.cycles):
+        before = time.time()
+        hmp('device_del stick')
+        failed = until('an error from fsd', r'hotplug: round \d+ read (?!Ok\(true\))[^\n]*', 90)
+        until('the slot to go', r'USB slot \d+: removed')
+        print(f'cycle {cycle}: first error after {time.time() - before:.1f} s: {failed[0]}', flush=True)
+        usage_gone = usage()
+        mark()
+        hmp(f'device_add {STICK}')
+        until('the disk', r'disk: \d+ blocks')
+        back = until('good reads', r'hotplug: round \d+ read Ok\(true\)[^\n]*', 90)
+        print(f'cycle {cycle}: {back[0]}; usage gone {usage_gone}, back {usage()}', flush=True)
+        if cycle and usage() != first:
+            fail(f'usage {usage()}, wanted {first}')
+        if not cycle:
+            first = usage()
+        # Long enough for a write to complete or not, on a different schedule each time.
+        time.sleep(0.2 + cycle % 7 * 0.13)
+        mark()
+    print(f'PASS: {args.cycles} disk cycles, usage {usage()}')
+    qemu.kill()
+    sys.exit(0)
+
+
+if args.disk:
+    disk()
 # Removal is the first thing that prints an accounting line.
 hmp('device_add usb-mouse,bus=xhci.0,port=3,id=extra')
 until('first usage line', r'USB usage')

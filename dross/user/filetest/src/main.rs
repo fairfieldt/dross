@@ -237,12 +237,57 @@ fn writer(t: &mut Checks, docs: &mut Directory) {
 }
 
 dross_rt::main!(main);
+/// Reads and writes for linux/usb-hotplug-test.py, which pulls the disk and puts it back, reporting each change of
+/// outcome. A read is of a new place each time in a file larger than fsd's cache, so it reaches the disk.
+fn hotplug(docs: &mut Directory) -> i32 {
+    const STEP: u64 = 256 << 10;
+    const LENGTH: u64 = 4096;
+    let mut big = docs.open("big.bin", READ, soon()).expect("big.bin");
+    let size = big.info(soon()).expect("big.bin size").size;
+    let pause = sys::notify_create().unwrap();
+    let mut offset = 0;
+    let mut round = 0u32;
+    let mut last = None;
+    let mut reopen = false;
+    loop {
+        // Open files don't survive the disk leaving; paths do.
+        if reopen {
+            match docs.open("big.bin", READ, soon()) {
+                Ok(file) => {big = file;reopen = false;}
+                Err(error) => println!("hotplug: open {error:?}"),
+            }
+        }
+        let start = sys::clock();
+        let read = big.read(offset, LENGTH as usize, soon()).map(|bytes| {
+            bytes.iter().enumerate().all(|(i, b)| {
+                let at = offset as usize + i;
+                *b == (at ^ (at >> 8) ^ (at >> 16)) as u8
+            })
+        });
+        let read_ms = (sys::clock() - start) / 1_000_000;
+        reopen = read.is_err();
+        offset = (offset + STEP) % (size - LENGTH);
+        let start = sys::clock();
+        let wrote = write_all(docs, &format!("hotplug-{}", round % 4), &[round as u8; 4096]);
+        let write_ms = (sys::clock() - start) / 1_000_000;
+        round = round.wrapping_add(1);
+        if last != Some((read, wrote)) {
+            println!("hotplug: round {round} read {read:?} in {read_ms} ms, write {wrote:?} in {write_ms} ms");
+            last = Some((read, wrote));
+        }
+        let _ = sys::notify_wait(pause, sys::after_ms(50));
+    }
+}
+
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("bootstrap");
     let _ = sys::close(bootstrap);
     let files = b.handle("files").expect("files capability");
     // SAFETY: the bootstrap gave this one handle to this program.
     let mut docs = Directory::new(unsafe { OwnedHandle::from_raw(files) }).expect("directory");
+    if b.value("phase") == Some("hotplug") {
+        return hotplug(&mut docs);
+    }
     let mut t = Checks { failed: 0 };
     if b.value("phase") == Some("writer") {
         writer(&mut t, &mut docs);

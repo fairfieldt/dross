@@ -154,6 +154,24 @@ int main(int argc,char **argv){
         ok(oscar_create("/error",0100644,0,0));flush_failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_create("/later",0100644,0,0)==EIO);puts("flush error: propagated");return 0;
     }else if(!strcmp(argv[2],"ioerror")){
         ok(oscar_create("/error",0100644,0,0));failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_write("/error",0,"x",1,&n)==EIO);puts("I/O error: propagated");return 0;
+    }else if(!strcmp(argv[2],"remount")){
+        /* The disk leaves with writes unfinished and returns: synced files stay, old descriptors die, writing works. */
+        extern int oscar_remount(uint32_t,uint64_t,int);
+        struct oscar_info info;size_t n;char data[6];int fd;
+        ok(oscar_create("/kept",0100644,0,0));ok(oscar_write("/kept",0,"kept\n",5,&n));ok(oscar_sync());
+        ok(oscar_open("/kept",0,&fd));
+        for(int round=0;round<3;round++){
+            char path[32];snprintf(path,sizeof path,"/unsynced-%d",round);
+            ok(oscar_create(path,0100644,0,0));
+            failed=1;assert(oscar_write(path,0,"x",1,&n)||oscar_sync());assert(oscar_error());
+            failed=0;ok(oscar_remount(512,st.st_size/512,0));assert(!oscar_error());
+            assert(oscar_fd_info(fd,&info)==EBADF);
+            ok(oscar_read("/kept",0,data,5,&n));assert(n==5 && !memcmp(data,"kept\n",5));
+            snprintf(path,sizeof path,"/after-%d",round);
+            ok(oscar_create(path,0100644,0,0));ok(oscar_write(path,0,"new",3,&n));ok(oscar_sync());
+            ok(oscar_open("/kept",0,&fd));
+        }
+        puts("remount: ok");
     }else if(!strcmp(argv[2],"recover")){ok(oscar_sync());}
     ok(oscar_unmount());close(disk);puts("adapter: ok");return 0;
 }
