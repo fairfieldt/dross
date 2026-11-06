@@ -202,10 +202,10 @@ impl Widget for NumberField {
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {
+        self.prepare(cx);
         if let Action::SetValue(text) = action
             && let Some(value) = self.parse(text)
         {
-            self.prepare(cx);
             self.show(cx, value);
             let id = cx.id();
             cx.emit(Event::Changed(id));

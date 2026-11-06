@@ -128,8 +128,8 @@ trait Widget: Any {
     fn paint(&self, cx: &mut PaintCx) {}
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled { Handled::No }
     fn semantics(&self) -> Semantics { .. }
-    // And focusable, wants_tab, baseline, timer, action, anchor_at, anchor_y, default_role,
-    // tooltip and access_key, each with a default.
+    // And focusable, tab_only, wants_tab, baseline, timer, action, anchor_at, anchor_y,
+    // default_role, tooltip and access_key, each with a default.
 }
 ```
 
@@ -147,7 +147,8 @@ either, focus goes to the first control that can take it in what's nearest aroun
 4. Present once the previous `FrameDone` has arrived. Further changes coalesce, which
    keeps today's one-frame-in-flight rule.
 5. Wait until the next event or timer. Caret blink and key-repeat-like timers are
-   deadlines on this wait, and an idle window does no work.
+   deadlines on this wait, and an idle window does no work. Something that moves asks for
+   its timer while it's painted, so it stops by itself once it isn't drawn.
 
 ### Layout
 
