@@ -45,6 +45,14 @@ impl Mapping {
         designware::fence();
         result
     }
+    /// Every word of the mapping, in one ordered burst.
+    fn fill(&self, value: u32) {
+        designware::fence();
+        for word in 0..self.len / 4 {
+            unsafe { ((self.base + word * 4) as *mut u32).write_volatile(value) };
+        }
+        designware::fence();
+    }
     fn write(&self, offset: u32, value: u32) {
         assert!(offset % 4 == 0 && (offset as u64) < self.len);
         designware::fence();
@@ -630,6 +638,11 @@ impl Drop for Framebuffer {
             println!("rv-gpu: HDMI audio restoration failed: {error:?}");
         }
         let stopped=self.acceleration.stop();
+        // The display keeps scanning this after the system halts: a picture left here looks like a live desktop.
+        // Only once the engine is stopped, so that nothing draws over it.
+        if stopped.is_ok() {
+            scanout::show_halted(&self.surface, self.width, self.height, self.pitch);
+        }
         self.bus.disable();
         if let Some(staging)=&self.staging {
             // A timeout quarantines backing in the kernel pin ledger.
