@@ -98,6 +98,15 @@ def changed_pixels(before, after, box):
                for y in range(top, bottom) for x in range(left, right))
 
 
+def color_pixels(name, box, color):
+    """How many pixels of this box, left, top, right and bottom, have this color in a screen dump."""
+    data = (out / f'{name}.ppm').read_bytes()
+    _, size, _, pixels = data.split(b'\n', 3)
+    width = int(size.split()[0])
+    left, top, right, bottom = box
+    return sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] == color for y in range(top, bottom) for x in range(left, right))
+
+
 def check_past_edge(before, shown, after, box):
     """A popup showed in this box, outside its window, and left nothing behind."""
     showing, left = changed_pixels(before, shown, box), changed_pixels(before, after, box)
@@ -972,6 +981,12 @@ def main():
     missing = missing_any(text, wanted)
     if status != 33 or missing:
         raise SystemExit(f'toolkit check failed: QEMU status {status}, missing {missing}; see {log}')
+    # The form is in Arabic, on top: its yellow title tab is at the right of its title bar, and none is on the left.
+    tab = bytes.fromhex('f3c54d')
+    bar = 94 + 3, 94 + 21
+    right, left = color_pixels('windows', (528, bar[0], 612, bar[1]), tab), color_pixels('windows', (150, bar[0], 500, bar[1]), tab)
+    if right < 300 or left:
+        raise SystemExit(f'the form title bar is not mirrored: {right} tab pixels on the right, {left} on the left; see {out}/windows.png')
 
 
 if __name__ == '__main__':
