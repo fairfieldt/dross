@@ -132,6 +132,8 @@ const SCALES: &[u32] = &[1, 2];
 const CONTROLS: &[Control] = &[
     Control { name: "label", width: 300, height: 270, build: label },
     Control { name: "button", width: 420, height: 80, build: button },
+    Control { name: "text-field", width: 300, height: 180, build: text_field },
+    Control { name: "text-lines", width: 300, height: 200, build: text_lines },
     Control { name: "text-document", width: 300, height: 110, build: text_document },
     Control { name: "list", width: 400, height: 200, build: list },
     Control { name: "select", width: 300, height: 90, build: select },
@@ -219,6 +221,41 @@ fn button(s: &mut Stage) {
     s.ui.add(body, Button::new(m::long_action()));
     s.press(pressed);
     s.ui.focus(focused);
+}
+
+fn text_field(s: &mut Stage) {
+    let body = s.body();
+    let filled = s.ui.add(body, TextArea::field().label(m::name()));
+    s.ui.update(filled, |f, cx| f.set_text(cx, "report.txt"));
+    let other = s.ui.add(body, TextArea::field().label(m::name()));
+    s.ui.update(other, |f, cx| f.set_text(cx, "مرحبا بالعالم"));
+    let selected = s.ui.add(body, TextArea::field().label(m::name()));
+    s.ui.update(selected, |f, cx| f.set_text(cx, "report مرحبا final"));
+    let empty = s.ui.add(body, TextArea::field().label(m::name()));
+    let off = s.ui.add(body, TextArea::field().label(m::name()));
+    s.ui.update(off, |f, cx| f.set_text(cx, "report.txt"));
+    s.ui.set_enabled(off, false);
+    let row = s.ui.add(body, Row::new());
+    s.ui.add(row, Label::new(m::name()));
+    let long = s.ui.add(row, TextArea::field().label(m::name()));
+    s.ui.set_flex(long, 1);
+    let text = s.say(m::cut_note());
+    s.ui.update(long, |f, cx| f.set_text(cx, &text));
+    s.ui.focus(selected);
+    s.ui.update(selected, |f, cx| f.select(cx, 7..17));
+    s.ui.focus(empty);
+}
+
+fn text_lines(s: &mut Stage) {
+    let body = s.body();
+    let two = s.ui.add(body, TextArea::lines(2, 3).label(m::notes()));
+    let text = s.say(m::paragraph());
+    s.ui.update(two, |f, cx| f.set_text(cx, &text));
+    let off = s.ui.add(body, TextArea::lines(2, 2).label(m::notes()));
+    s.ui.update(off, |f, cx| f.set_text(cx, "first line\nשלום second"));
+    s.ui.set_enabled(off, false);
+    let empty = s.ui.add(body, TextArea::lines(2, 3).label(m::notes()));
+    s.ui.focus(empty);
 }
 
 fn text_document(s: &mut Stage) {

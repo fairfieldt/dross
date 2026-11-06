@@ -1617,3 +1617,46 @@ mod pseudo_locales {
         assert!(ui.describe().iter().any(|i| i.role == Role::MenuItem), "its arrow, at the left, opens it");
     }
 }
+
+mod reading_direction_in_fields {
+    use super::*;
+
+    fn field(locale: &str, text: &str) -> (Ui<Headless>, oscar_ui::Id<TextArea>) {
+        let mut ui = open(locale);
+        let root = ui.root();
+        let field = ui.add(root, TextArea::field());
+        ui.update(field, |f, cx| f.set_text(cx, text));
+        ui.frame().unwrap();
+        ui.focus(field);
+        (ui, field)
+    }
+
+    #[test]
+    fn text_that_reads_right_to_left_sits_at_the_right_and_takes_presses_there() {
+        let (mut ui, field) = field("en", "مرحبا");
+        // Its first letter is at the right, so a press there is before all of it.
+        press(&mut ui, WIDTH as i32 - 7, 8);
+        release(&mut ui, WIDTH as i32 - 7, 8);
+        type_text(&mut ui, "x");
+        assert!(ui.get(field).unwrap().text().starts_with('x'));
+    }
+
+    #[test]
+    fn a_press_beyond_text_on_the_right_is_after_left_to_right_text() {
+        let (mut ui, field) = field("en", "report");
+        press(&mut ui, WIDTH as i32 - 7, 8);
+        release(&mut ui, WIDTH as i32 - 7, 8);
+        type_text(&mut ui, "x");
+        assert_eq!(ui.get(field).unwrap().text(), "reportx");
+    }
+
+    #[test]
+    fn typing_into_an_empty_field_in_a_right_to_left_interface_works_from_the_right() {
+        let (mut ui, field) = field("ar", "");
+        type_text(&mut ui, "مرحبا");
+        press(&mut ui, WIDTH as i32 - 7, 8);
+        release(&mut ui, WIDTH as i32 - 7, 8);
+        type_text(&mut ui, "x");
+        assert!(ui.get(field).unwrap().text().starts_with('x'));
+    }
+}
