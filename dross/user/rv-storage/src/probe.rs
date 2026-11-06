@@ -12,7 +12,7 @@ pub enum State { Waiting, Passed }
 /// The parent owns all endpoints/process handles until explicit shutdown.
 /// request_stop is nonblocking; poll_stopped must run alongside block service.
 pub struct FileProbe {
-    block: OwnedHandle,
+    block: Option<OwnedHandle>,
     report: OwnedHandle,
     control: Option<OwnedHandle>,
     server: OwnedHandle,
@@ -64,9 +64,13 @@ impl FileProbe {
         // If client creation fails, control drops and fsd exits through its
         // normal service-channel closure path; it holds no device authority.
         let client = spawn_image(account, probe_elf, "rv-file-probe", vec![("files", files), ("report", client_report)], &[])?;
-        Ok(Self { block, report, control: Some(control), server, client, passed: false, server_exit: None, client_exit: None })
+        Ok(Self { block:Some(block), report, control: Some(control), server, client, passed: false, server_exit: None, client_exit: None })
     }
-    pub fn block(&self) -> Handle { raw(&self.block) }
+    pub fn block(&self) -> Handle { raw(self.block.as_ref().expect("block service already aborted")) }
+    /// Failure cleanup: wake fsd even if it is blocked inside a block RPC.
+    /// Do not call block() or serve the closed endpoint after this point.
+    pub fn abort_io(&mut self) { self.control.take(); self.block.take(); }
+    pub fn exited(&self) -> bool { self.server_exit.is_some() && self.client_exit.is_some() }
     /// Nonblocking. A failed mount/client is surfaced even if it never reports.
     pub fn poll(&mut self) -> Result<State, Error> {
         if self.passed { return Ok(State::Passed); }
