@@ -53,9 +53,65 @@ impl Path {
     }
 }
 
+/// What a port's state asks of the driver: `present` is a device we hold there, `changed` the connect change bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortPlan {
+    pub remove: bool,
+    pub attach: bool,
+}
+
+pub fn port_plan(present: bool, connected: bool, changed: bool) -> PortPlan {
+    PortPlan { remove: present && (!connected || changed), attach: connected && changed }
+}
+
+/// A hub's status change endpoint in its configuration descriptor: (number, max packet size, interval).
+pub fn hub_status_endpoint(cfg: &[u8]) -> Option<(u8, u16, u8)> {
+    let mut i = 0;
+    while i + 2 <= cfg.len() && cfg[i] >= 2 {
+        if cfg[i + 1] == 5 && i + 7 <= cfg.len() && cfg[i + 2] & 0x80 != 0 && cfg[i + 3] & 3 == 3 {
+            return Some((cfg[i + 2] & 0xf, u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) & 0x7ff, cfg[i + 6]));
+        }
+        i += cfg[i] as usize;
+    }
+    None
+}
+
+/// The ports a hub's change bitmap names (bit 0 is the hub itself).
+pub fn changed_ports(bitmap: &[u8], ports: u8) -> impl Iterator<Item = u8> + '_ {
+    (1..=ports).filter(move |&p| bitmap.get(p as usize / 8).is_some_and(|b| b >> (p % 8) & 1 != 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn port_plan_follows_connection() {
+        let plan = |remove, attach| PortPlan { remove, attach };
+        // Unplugged, plugged in, and replugged faster than the driver looked.
+        assert_eq!(port_plan(true, false, true), plan(true, false));
+        assert_eq!(port_plan(false, true, true), plan(false, true));
+        assert_eq!(port_plan(true, true, true), plan(true, true));
+        // Power-off shows no change bit on some hubs, and reset changes aren't connect changes.
+        assert_eq!(port_plan(true, false, false), plan(true, false));
+        assert_eq!(port_plan(true, true, false), plan(false, false));
+        assert_eq!(port_plan(false, true, false), plan(false, false));
+        assert_eq!(port_plan(false, false, true), plan(false, false));
+    }
+    #[test]
+    fn hub_endpoint_skips_other_descriptors() {
+        // Configuration, interface, then an endpoint OUT that doesn't qualify and the status endpoint.
+        let cfg = [9, 2, 32, 0, 1, 1, 0, 0xe0, 0, 9, 4, 0, 0, 2, 9, 0, 0, 0,
+            7, 5, 0x02, 2, 0, 2, 0, 7, 5, 0x81, 3, 1, 0, 12];
+        assert_eq!(hub_status_endpoint(&cfg), Some((1, 1, 12)));
+        assert_eq!(hub_status_endpoint(&cfg[..25]), None);
+    }
+    #[test]
+    fn change_bitmap_names_ports() {
+        assert_eq!(changed_ports(&[0b0001_0011], 7).collect::<alloc::vec::Vec<_>>(), [1, 4]);
+        assert_eq!(changed_ports(&[0, 0b10], 15).collect::<alloc::vec::Vec<_>>(), [9]);
+        // Short report; ports it doesn't reach haven't changed.
+        assert_eq!(changed_ports(&[0], 15).count(), 0);
+    }
     #[test]
     fn nested_routes_and_depth_limit() {
         let mut path = Path::root(7).unwrap();

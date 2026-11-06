@@ -2,7 +2,7 @@
 //! and explicit physical-DMA authority; no IOMMU fallback or storage service.
 use super::*;
 use dross_rt::pci::{DmaSpace,IrqEvent,Info,Mmio};
-use usbd::driver::{Native,StorageError};
+use usbd::driver::{Attached,Native,Place,StorageError,Usage};
 pub struct UsbHost {
     native:Option<Native>,broker:PciBroker,_mmio:Mapping,
     target:Handle,authority:Handle,bdf:u16,command:u16,cap:u16,control:u16,
@@ -126,6 +126,10 @@ impl UsbHost {
     pub fn poll(&mut self){self.native.as_mut().unwrap().poll();}
     pub fn wait(&self,deadline:u64){self.native.as_ref().unwrap().wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool){self.native.as_ref().unwrap().seen()}
+    pub fn usage(&self)->Usage{self.native.as_ref().unwrap().usage()}
+    pub fn attached(&self)->Vec<Attached>{self.native.as_ref().unwrap().attached()}
+    pub fn set_power(&mut self,place:Place,on:bool){self.native.as_mut().unwrap().set_power(place,on);}
+    pub fn check_port(&mut self,place:Place){self.native.as_mut().unwrap().check_port(place);}
     pub fn stop(mut self){
         let mut host=self.broker.lock();
         self.native.take().unwrap().stop(||{

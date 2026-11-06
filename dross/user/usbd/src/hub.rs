@@ -1,6 +1,8 @@
-//! USB hub setup and initial port traversal. Register/descriptor facts checked against
-//! Linux 5619b098e2fb drivers/usb/core/hub.c, host/xhci.c and usb/ch11.h.
-use super::{DmaBuffer, Path, TRB_CONFIGURE_EP, TRB_EVALUATE, Xhci, println, sys};
+//! USB hub setup, port traversal, and the status change endpoint that reports later plugging and
+//! unplugging. Register/descriptor facts checked against Linux 5619b098e2fb drivers/usb/core/hub.c,
+//! host/xhci.c and usb/ch11.h.
+use super::{DmaBuffer, Path, Ring, TRB_CONFIGURE_EP, TRB_EVALUATE, TRB_NORMAL, TRB_RESET_EP, TRB_SET_DEQUEUE, Xhci, code, interval_exponent, println, sys};
+use crate::topology::{changed_ports, port_plan};
 use alloc::vec::Vec;
 use dross_rt::Error;
 use crate::ecm_pm::{self, ParentPort, PortStatus, ResumeNode, RouteHost};
@@ -12,6 +14,38 @@ pub(crate) struct Device {
     pub parent: Option<(u8,u8)>,
     pub hub: bool,
     pub descriptor: [u8;18],
+}
+
+/// A hub's status change endpoint: one TD queued whenever the hub isn't being served.
+pub(crate) struct Pipe {
+    slot: u8,
+    dci: u8,
+    ports: u8,
+    /// One TD of the endpoint's packet size: a shorter report ends it, and a full one never asks for more.
+    length: u32,
+    ring: Ring,
+    report: DmaBuffer,
+    /// For this hub's port status replies.
+    scratch: DmaBuffer,
+    errors: u8,
+    /// wHubCharacteristics' power switching mode: 1 is per port.
+    pub(crate) power_switching: u8,
+}
+
+impl Pipe {
+    pub(crate) fn owns(&self, slot: u8, dci: u8) -> bool {
+        (self.slot, self.dci) == (slot, dci)
+    }
+    pub(crate) fn slot(&self) -> u8 {
+        self.slot
+    }
+    pub(crate) fn scratch_view(&self) -> DmaBuffer {
+        self.scratch.view()
+    }
+    fn queue(&mut self) {
+        let at = self.report.iova;
+        self.ring.push([at as u32, (at >> 32) as u32, self.length, TRB_NORMAL << 10 | 1 << 5 | 1 << 2]);
+    }
 }
 
 struct ResumeHost<'a> { x: &'a mut Xhci, buffer: &'a DmaBuffer, end: u64 }
@@ -102,7 +136,7 @@ impl Xhci {
             let _ = self.irq.wait(end);
         }
     }
-    fn hub_port_feature(&mut self, slot: u8, port: u8, feature: u8, set: bool) -> bool {
+    pub(crate) fn hub_port_feature(&mut self, slot: u8, port: u8, feature: u8, set: bool) -> bool {
         self.control(
             slot,
             [0x23, if set { 3 } else { 1 }, feature, 0, port, 0, 0, 0],
@@ -119,7 +153,7 @@ impl Xhci {
             u16::from_le_bytes([b[2], b[3]]),
         ))
     }
-    pub(crate) fn enumerate_hub(&mut self, slot: u8, path: Path, speed: u32) {
+    pub(crate) fn enumerate_hub(&mut self, slot: u8, path: Path, speed: u32, status_endpoint: Option<(u8, u16, u8)>) {
         let ss = speed >= 4;
         let buf = self.space.alloc(4096).expect("hub descriptor buffer");
         let kind = if ss { 0x2a } else { 0x29 };
@@ -133,6 +167,7 @@ impl Xhci {
             return;
         }
         let ports = d[2];
+        let power_switching = d[3] & 3;
         let power_delay = (d[5] as u64 * 2).max(100);
         let think_time = if speed == 3 {
             (d[3] as u32 >> 5) & 3
@@ -152,72 +187,173 @@ impl Xhci {
         } else {
             TRB_EVALUATE
         };
-        self.command([
+        if self.command([
             input.iova as u32,
             (input.iova >> 32) as u32,
             0,
             command << 10 | (slot as u32) << 24,
-        ]);
+        ]).is_none() {
+            return;
+        }
         for port in 1..=ports {
             self.hub_port_feature(slot, port, 8, true);
         }
         self.hub_delay(power_delay);
         for port in 1..=ports {
-            let Some((status, _)) = self.hub_port_status(slot, port, &buf) else {
+            let Some((status, changes)) = self.hub_port_status(slot, port, &buf) else {
                 continue;
             };
-            if status & 1 == 0 || status & 8 != 0 {
-                continue;
+            self.hub_clear_changes(slot, port, ss, changes);
+            if status & 1 != 0 {
+                self.hub_attach(slot, path, speed, port, &buf);
             }
-            if !self.hub_port_feature(slot, port, 4, true) {
-                continue;
+        }
+        let Some((endpoint, mps, interval)) = status_endpoint else {
+            println!("hub slot {slot}: no status change endpoint; its ports won't report plugging");
+            return;
+        };
+        // A separate command, because the hub's slot context may have gone through Evaluate Context.
+        let dci = endpoint * 2 + 1;
+        let ring = Ring::new(&mut self.space);
+        let c = dci as usize + 1;
+        self.ctx_w(&input, c, 0, interval_exponent(speed, interval) << 16);
+        self.ctx_w(&input, c, 1, 3 << 1 | 7 << 3 | (mps as u32) << 16);
+        self.ctx_w(&input, c, 2, ring.buf.iova as u32 | 1);
+        self.ctx_w(&input, c, 3, (ring.buf.iova >> 32) as u32);
+        self.ctx_w(&input, c, 4, (mps as u32) << 16 | mps as u32);
+        self.ctx_w(&input, 0, 1, 1 | 1 << dci);
+        self.ctx_w(&input, 1, 0, path.slot0(speed, dci) | 1 << 26);
+        if self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24]).is_none() {
+            return;
+        }
+        let Ok(report) = self.space.alloc(4096) else {return;};
+        let mut pipe = Pipe { slot, dci, ports, length: (mps as u32).clamp(1, 8), ring, report, scratch: buf, errors: 0, power_switching };
+        pipe.queue();
+        self.hub_pipes.push(pipe);
+        self.doorbell(slot, dci);
+    }
+
+    fn hub_clear_changes(&mut self, slot: u8, port: u8, ss: bool, changes: u16) {
+        for (bit, feature) in [(0, 16), (1, 17), (2, 18), (3, 19), (4, 20)] {
+            if changes & (1 << bit) != 0 {
+                self.hub_port_feature(slot, port, feature, false);
             }
-            let end = sys::after_ms(1000);
-            let mut ready = None;
-            while sys::clock() < end {
-                self.hub_delay(10);
-                let Some((status, changes)) = self.hub_port_status(slot, port, &buf) else {
-                    break;
-                };
-                if status & 1 == 0 || status & 8 != 0 {
-                    break;
-                }
-                if status & 0x10 == 0 && status & 2 != 0 {
-                    ready = Some((status, changes));
-                    break;
-                }
-            }
-            let Some((status, changes)) = ready else {
-                println!("hub slot {slot} port {port}: reset did not enable device");
-                continue;
-            };
-            for (bit, feature) in [(0, 16), (1, 17), (2, 18), (3, 19), (4, 20)] {
+        }
+        if ss {
+            for (bit, feature) in [(5, 29), (6, 25), (7, 26)] {
                 if changes & (1 << bit) != 0 {
                     self.hub_port_feature(slot, port, feature, false);
                 }
             }
-            if ss {
-                for (bit, feature) in [(5, 29), (6, 25), (7, 26)] {
-                    if changes & (1 << bit) != 0 {
-                        self.hub_port_feature(slot, port, feature, false);
-                    }
-                }
+        }
+    }
+
+    /// Resets a connected port and sets up the device there.
+    fn hub_attach(&mut self, slot: u8, path: Path, speed: u32, port: u8, buf: &DmaBuffer) {
+        let ss = speed >= 4;
+        if !self.hub_port_feature(slot, port, 4, true) {
+            return;
+        }
+        let end = sys::after_ms(1000);
+        let mut ready = None;
+        while sys::clock() < end {
+            self.hub_delay(10);
+            let Some((status, changes)) = self.hub_port_status(slot, port, buf) else {
+                break;
+            };
+            if status & 1 == 0 || status & 8 != 0 {
+                break;
             }
-            self.hub_delay(10); // Reset recovery before the first control transfer.
-            let child_speed = if ss {
-                4
-            } else if status & 0x400 != 0 {
-                3
-            } else if status & 0x200 != 0 {
-                2
-            } else {
-                1
-            };
-            let Some(child) = path.child(slot, speed, port, child_speed) else {
-                println!("hub slot {slot} port {port}: maximum USB depth reached");
-                continue;
-            };
-            self.enumerate_device(child, child_speed, Some((slot,port)));
+            if status & 0x10 == 0 && status & 2 != 0 {
+                ready = Some((status, changes));
+                break;
+            }
+        }
+        let Some((status, changes)) = ready else {
+            println!("hub slot {slot} port {port}: reset did not enable device");
+            return;
+        };
+        self.hub_clear_changes(slot, port, ss, changes);
+        self.hub_delay(10); // Reset recovery before the first control transfer.
+        let child_speed = if ss {
+            4
+        } else if status & 0x400 != 0 {
+            3
+        } else if status & 0x200 != 0 {
+            2
+        } else {
+            1
+        };
+        let Some(child) = path.child(slot, speed, port, child_speed) else {
+            println!("hub slot {slot} port {port}: maximum USB depth reached");
+            return;
+        };
+        self.enumerate_device(child, child_speed, Some((slot, port)));
+    }
+
+    /// The hub's status change endpoint finished a TD.
+    pub(crate) fn hub_event(&mut self, slot: u8, dci: u8, ev: &[u32; 4]) {
+        let Some(pipe) = self.hub_pipes.iter_mut().find(|p| p.owns(slot, dci)) else {return;};
+        if matches!(code(ev), 1 | 13) {
+            pipe.errors = 0;
+            let length = (pipe.length as usize).saturating_sub((ev[2] & 0xff_ffff) as usize);
+            let bitmap = pipe.report.slice()[..length].to_vec();
+            let ports = pipe.ports;
+            let scratch = pipe.scratch.view();
+            if bitmap.first().is_some_and(|b| b & 1 != 0) {self.hub_status_change(slot, &scratch);}
+            for port in changed_ports(&bitmap, ports) {
+                self.hub_port_change(slot, port, &scratch);
+            }
+        } else {
+            // The hub may be leaving, whose removal comes from its parent. If it's still here, go on watching it.
+            pipe.errors += 1;
+            let errors = pipe.errors;
+            println!("hub slot {slot}: status endpoint ended with code {}", code(ev));
+            if errors > 3 || !self.hub_pipe_recover(slot, dci) {
+                println!("hub slot {slot}: not watching its ports");
+                return;
+            }
+        }
+        let Some(pipe) = self.hub_pipes.iter_mut().find(|p| p.owns(slot, dci)) else {return;};
+        pipe.queue();
+        self.doorbell(slot, dci);
+    }
+
+    fn hub_pipe_recover(&mut self, slot: u8, dci: u8) -> bool {
+        let reset = TRB_RESET_EP << 10 | (dci as u32) << 16 | (slot as u32) << 24;
+        if self.try_command([0, 0, 0, reset], 500).is_none_or(|e| code(&e) != 1) {return false;}
+        let Some(pipe) = self.hub_pipes.iter().find(|p| p.owns(slot, dci)) else {return false;};
+        let producer = pipe.ring.buf.iova + pipe.ring.idx as u64 * 16 | pipe.ring.cycle as u64;
+        let dequeue = TRB_SET_DEQUEUE << 10 | (dci as u32) << 16 | (slot as u32) << 24;
+        self.try_command([producer as u32, (producer >> 32) as u32, 0, dequeue], 500).is_some_and(|e| code(&e) == 1)
+    }
+
+    /// A hub-wide local power or over-current change: acknowledged, or the hub reports it forever.
+    fn hub_status_change(&mut self, slot: u8, buf: &DmaBuffer) {
+        if !self.control(slot, [0xa0, 0, 0, 0, 0, 0, 4, 0], Some(buf)) {return;}
+        let changes = u16::from_le_bytes([buf.slice()[2], buf.slice()[3]]);
+        for (bit, feature) in [(0, 0), (1, 1)] {
+            if changes & (1 << bit) != 0 {
+                self.control(slot, [0x20, 1, feature, 0, 0, 0, 0, 0], None);
+            }
+        }
+    }
+
+    /// A hub port changed: the device there left, a new one came, or both.
+    pub(crate) fn hub_port_change(&mut self, slot: u8, port: u8, buf: &DmaBuffer) {
+        let Some(device) = self.devices.get(slot as usize).and_then(|d| *d) else {return;};
+        let Some((status, changes)) = self.hub_port_status(slot, port, buf) else {return;};
+        self.hub_clear_changes(slot, port, device.speed >= 4, changes);
+        let child = (1..self.devices.len()).find(|&c| self.devices[c].is_some_and(|d| d.parent == Some((slot, port))));
+        let plan = port_plan(child.is_some(), status & 1 != 0, changes & 1 != 0);
+        if plan.remove {self.remove_device(child.unwrap() as u8);}
+        if plan.attach {
+            self.settle();
+            match self.hub_port_status(slot, port, buf) {
+                Some((status, _)) if status & 1 != 0 => self.hub_attach(slot, device.path, device.speed, port, buf),
+                _ => {}
+            }
+            self.report_usage();
         }
     }
 }

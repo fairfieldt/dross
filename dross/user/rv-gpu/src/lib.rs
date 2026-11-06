@@ -16,6 +16,7 @@ pub use pci_broker::PciBroker;
 pub use presenter::Presenter;
 mod usb;
 mod usb_host;
+pub mod hotplug;
 mod storage;
 pub use usb_host::UsbHost;
 
@@ -657,12 +658,15 @@ pub fn run(channel: Handle, after: impl FnOnce(Option<Framebuffer>, BootResource
     run_inner(channel, after, Probe::Graphics)
 }
 /// Dedicated controller acceptance image; does not change the desktop's startup.
+pub fn run_usb_hotplug(channel: Handle) -> i32 {
+    run_inner(channel, |_, _| 0, Probe::Hotplug)
+}
 pub fn run_usb(channel: Handle) -> i32 {
     run_inner(channel, |_, _| 0, Probe::Usb)
 }
 pub fn run_storage(channel: Handle) -> i32 {run_inner(channel,|_,_|0,Probe::Storage)}
 #[derive(Clone,Copy,PartialEq)]
-enum Probe { Graphics, Usb, Storage }
+enum Probe { Graphics, Usb, Storage, Hotplug }
 fn run_inner(
     channel: Handle,
     after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32,
@@ -683,8 +687,9 @@ fn run_inner(
     if mode!=Probe::Graphics && framebuffer.is_some() {
         usb::test(&boot);
         println!("rv-platform: SPI clock {:?}, GEM clock {:?}, MAC {:?}",boot.value_u64("spi0-hz"),boot.value_u64("gem-pclk-hz"),boot.value("mac"));
-        let mut input=if mode==Probe::Storage {UsbHost::start_storage(&boot,None,1600,1200)}else{UsbHost::start(&boot,None,1600,1200)};
+        let mut input=if matches!(mode,Probe::Storage|Probe::Hotplug) {UsbHost::start_storage(&boot,None,1600,1200)}else{UsbHost::start(&boot,None,1600,1200)};
         if mode==Probe::Storage {storage::acceptance(&mut input);}
+        if mode==Probe::Hotplug {hotplug::acceptance(&mut input);}
         let end=sys::after_ms(2000);
         while sys::clock()<end {input.poll();input.wait(sys::after_ms(10));}
         input.stop();

@@ -415,6 +415,15 @@ impl hid_pm::Host for Reset<'_> {
     }
 }
 
+impl Leaf {
+    /// Entries at these indices (ascending) left `Xhci::endpoints`; none of them were this leaf's.
+    pub(crate) fn endpoints_removed(&mut self, removed: &[usize]) {
+        for e in &mut self.endpoints {
+            e.index -= removed.iter().filter(|&&r| r < e.index).count();
+        }
+    }
+}
+
 impl Xhci {
     pub(crate) fn retain_hid_leaf(
         &mut self,
