@@ -345,7 +345,12 @@ including emulated keyboard `a`/`b`, mouse movement/click, IOMMU tests and
 `all checks passed` (`usb-library-x86-serial.log`). All 26 USB host parser tests
 passed. Both final four-hart RV64 native smoke and headless desktop suites
 passed. The physical USB desktop reached terminal readiness in
-`native-usb-desktop-1.log`; live input acceptance is recorded separately.
+`native-usb-desktop-1.log`; the user confirmed "Both work" for keyboard and mouse.
+`usb-desktop-confirmed.png` shows `echo usb` / `usb` and pointer movement.
+`usb-desktop-confirmed-cleanup.log` records all four USB observation flags,
+controller halt/all DMA reclaimed, desktop child/surface reclamation and
+successful halt after UART Ctrl-D. The same verified image is restored live
+in `native-usb-desktop-live-2.log`.
 
 ### Remaining scope
 

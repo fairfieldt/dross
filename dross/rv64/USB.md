@@ -76,3 +76,13 @@ compositor and terminal, so device DMA cannot outlive desktop teardown.
 Current USB scope is boot-attached hub traversal and supported HID reports;
 hub hotplug, USB power management and native storage/network services are
 separate work. Capture files and exact images remain in the evidence directory.
+
+## Confirmed physical input and teardown
+
+The user confirmed "Both work" for USB keyboard typing and mouse movement/click.
+`results/rv64/cedar-20261105/usb-desktop-confirmed.png` shows the terminal's
+`echo usb` / `usb` result and a moved pointer. UART Ctrl-D then recorded all
+four USB observation flags, controller halt with all DMA reclaimed, compositor
+and terminal cleanup with zero child-account charge, and successful system halt
+in `usb-desktop-confirmed-cleanup.log`. The same RAM image is restored live
+in `native-usb-desktop-live-2.log`. No media or persistent firmware was written.

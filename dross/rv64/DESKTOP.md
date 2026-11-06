@@ -80,3 +80,13 @@ The explicit trusted physical-DMA API and its lifetime/reclamation checks are
 described in [DMA.md](DMA.md). Serial input remains available alongside USB.
 The shared USB engine now supplies physical keyboard/mouse input on the
 Unmatched. See [USB.md](USB.md) for the explicit DMA/MSI backend and limits.
+
+## Confirmed physical input and teardown
+
+The user confirmed "Both work" for USB keyboard typing and mouse movement/click.
+`results/rv64/cedar-20261105/usb-desktop-confirmed.png` shows the terminal's
+`echo usb` / `usb` result and a moved pointer. UART Ctrl-D then recorded all
+four USB observation flags, controller halt with all DMA reclaimed, compositor
+and terminal cleanup with zero child-account charge, and successful system halt
+in `usb-desktop-confirmed-cleanup.log`. The same RAM image is restored live
+in `native-usb-desktop-live-2.log`. No media or persistent firmware was written.
