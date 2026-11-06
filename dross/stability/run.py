@@ -146,6 +146,7 @@ def plan(suite):
     # Commands always run with dross as cwd, selecting its freestanding config.
     steps = [
         ('host-core', ['cargo', 'test', '--locked', '-p', 'acpi-tables', '-p', 'pmm']),
+        ('host-unixd', ['cargo', 'test', '--locked', '-p', 'dross-unixd', '--no-default-features', '--lib']),
         ('host-ethernet', ['cargo', 'test', '--locked', '--manifest-path', 'unix/Cargo.toml', '-p', 'oscar-ethernet']),
         ('host-desktop', ['cargo', 'test', '--locked', '--manifest-path', 'desktop/Cargo.toml', '-p', 'oscar-desktop', '-p', 'oscar-chat']),
     ]
