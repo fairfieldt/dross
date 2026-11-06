@@ -45,7 +45,7 @@ def load(name, path):
 class NetworkBootTests(unittest.TestCase):
     def test_tftp_request_and_options(self):
         serve = load('serve', 'uboot/serve.py')
-        request = serve.parse_rrq(b'\0\1name\0octet\0blksize\01468\0windowsize\0100\0tsize\0000\0')
+        request = serve.parse_rrq(b'\x00\x01name\x00octet\x00blksize\x001468\x00windowsize\x00100\x00tsize\x000\x00')
         self.assertEqual(request[:2], ('name', 'octet'))
         self.assertEqual(serve.negotiate(request[2], 5000), (1468, 64, {'blksize': '1468', 'windowsize': '64', 'tsize': '5000'}))
         self.assertIsNone(serve.parse_rrq(b'\0\1name\0'))
