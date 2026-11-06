@@ -329,6 +329,9 @@ impl<H: Hardware> Gem<H> {
         self.hw.write(reg::TSR, u32::MAX);
         self.hw.write(reg::RSR, u32::MAX);
         let _ = self.hw.read(reg::ISR);
+        if self.identity.design & (1 << 23) == 0 {
+            self.hw.write(reg::ISR, u32::MAX);
+        }
         self.hw.write(reg::RXCUT, 0);
         for i in 0..RX_COUNT {
             self.hw.store(RX_DESC + i * 8 + 4, 0);
@@ -377,7 +380,11 @@ impl<H: Hardware> Gem<H> {
         Ok(())
     }
     pub fn reap(&mut self) -> Result<usize, Error> {
-        if self.hw.read(reg::ISR) & (1 << 11) != 0 {
+        let status = self.hw.read(reg::ISR);
+        if self.identity.design & (1 << 23) == 0 {
+            self.hw.write(reg::ISR, status);
+        }
+        if status & (1 << 11) != 0 {
             return Err(Error::DmaFault);
         }
         let mut count = 0;

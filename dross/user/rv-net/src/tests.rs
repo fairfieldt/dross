@@ -45,7 +45,10 @@ impl Hardware for Mock {
     }
     fn write(&mut self, r: u32, v: u32) {
         self.writes.push((r, v));
-        if r == reg::MAN {
+        if r == reg::TSR || r == reg::RSR || r == reg::ISR {
+            let previous = *self.regs.get(&r).unwrap_or(&0);
+            self.regs.insert(r, previous & !v);
+        } else if r == reg::MAN {
             let p = ((v >> 18) & 31) as usize;
             if (v >> 28) & 3 == 2 {
                 self.regs.insert(r, v & !0xffff | self.phy[p] as u32);
@@ -244,4 +247,35 @@ fn out_of_range_dma_refused_before_enable() {
     g.hardware_mut().physical = 0xfffff000;
     assert_eq!(g.start(), Err(Error::Address));
     assert_eq!(g.hardware().read(reg::NCR) & (reg::RE | reg::TE), 0);
+}
+
+#[test]
+fn status_clear_mode_and_mdio_write() {
+    let mut g = active();
+    assert!(g.hardware().writes.contains(&(reg::ISR, u32::MAX)));
+    g.hardware_mut().regs.insert(reg::ISR, 1 << 11);
+    assert_eq!(g.reap(), Err(Error::DmaFault));
+    assert_eq!(g.hardware().read(reg::ISR), 0);
+    g.mdio_write(4, 0x01e1).unwrap();
+    assert_eq!(g.mdio_read(4), Ok(0x01e1));
+    let mut m = Mock::new();
+    m.regs.insert(reg::DCFG1, 4 << 25 | 1 << 23);
+    let mut g = Gem::probe(m, 125125000, None).unwrap();
+    g.update_link().unwrap();
+    g.start().unwrap();
+    assert!(!g.hardware().writes.iter().any(|(r, _)| *r == reg::ISR));
+}
+#[test]
+fn mii_speed_uses_phy_clock_and_full_duplex() {
+    let mut m = Mock::new();
+    m.phy[9] = 0;
+    m.phy[10] = 0;
+    m.phy[4] = 1 << 8;
+    m.phy[5] = 1 << 8;
+    let mut g = Gem::probe(m, 125125000, None).unwrap();
+    g.update_link().unwrap();
+    assert_eq!(g.negotiated.link.mbps, 100);
+    assert!(g.negotiated.full_duplex);
+    assert_eq!(g.hardware().read(reg::NCFGR) & ((1 << 10) | 3), 3);
+    assert!(g.hardware().writes.contains(&(0x100a0000, 1)));
 }

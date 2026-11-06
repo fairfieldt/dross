@@ -6,11 +6,11 @@ use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, println,
 use oscar_ethernet::{Info, MAX_PACKET, Packet, decode, encode};
 use rv_net::{
     Gem, diagnostic,
-    native::{Native, parse_mac},
+    native::{Native, parse_mac, read_bootstrap},
 };
 dross_rt::main!(main);
 fn main(channel: Handle) -> i32 {
-    let boot = Bootstrap::read(channel).expect("GEM bootstrap");
+    let boot = read_bootstrap(channel).expect("GEM bootstrap");
     let hw = Native::map(&boot).expect("GEM MMIO grants");
     let mut gem = Gem::probe(
         hw,

@@ -2,6 +2,8 @@
 //! GEM coherence: the platform must separately attest `gem-dma-coherent 1`.
 use crate::{DMA_BYTES, Hardware};
 use dross_abi::{io, vm};
+extern crate alloc;
+use alloc::{string::String, vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 struct Mapping {
     memory: Handle,
@@ -84,6 +86,9 @@ impl Native {
         })
     }
     pub fn allocate(&mut self, boot: &Bootstrap) -> Result<(), Error> {
+        if self.dma.is_some() {
+            return Err(Error::Busy);
+        }
         if boot.value("gem-dma-coherent") != Some("1") {
             return Err(Error::AccessDenied);
         }
@@ -111,6 +116,13 @@ impl Native {
     /// Caller must first successfully stop the GEM. This is deliberately not a
     /// Drop operation: faults/timeouts leave the kernel pin intact.
     pub fn reclaim_after_stop(&mut self) -> Result<(), Error> {
+        if self.gem.read(crate::reg::NCR) & (crate::reg::RE | crate::reg::TE) != 0
+            || self.gem.read(crate::reg::TSR) & crate::reg::TGO != 0
+            || self.gem.read(crate::reg::RBQP) != 0
+            || self.gem.read(crate::reg::TBQP) != 0
+        {
+            return Err(Error::Busy);
+        }
         if let Some(dma) = &self.dma {
             sys::dma_buffer_reclaim(dma.resource, dma.memory)?;
         }
@@ -196,4 +208,63 @@ pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
         return None;
     }
     Some(result)
+}
+
+/// A standalone native init receives the kernel's stable execution-test message
+/// before platform resources. A supervised service receives named bootstrap only.
+pub fn read_bootstrap(channel: Handle) -> Result<Bootstrap, Error> {
+    let mut bytes = vec![0; dross_abi::MSG_BYTES];
+    let mut handles = vec![Handle(0); dross_abi::MSG_HANDLES];
+    let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, dross_rt::FOREVER)?;
+    if n == 16 && nh == 4 && bytes[..n].contains(&0) {
+        for &handle in &handles[..nh] {
+            sys::close(handle)?;
+        }
+        return Bootstrap::read(channel);
+    }
+    parse_bootstrap(&bytes[..n], &handles[..nh])
+}
+fn parse_bootstrap(bytes: &[u8], handles: &[Handle]) -> Result<Bootstrap, Error> {
+    let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgs)?;
+    let mut boot = Bootstrap {
+        handles: vec![],
+        values: vec![],
+    };
+    let mut next = 0;
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix('@') {
+            let handle = *handles.get(next).ok_or(Error::InvalidArgs)?;
+            boot.handles.push((String::from(name), handle));
+            next += 1;
+        } else if let Some((key, value)) = line.split_once(' ') {
+            boot.values.push((String::from(key), String::from(value)));
+        } else if !line.is_empty() {
+            return Err(Error::InvalidArgs);
+        }
+    }
+    if next != handles.len() {
+        return Err(Error::InvalidArgs);
+    }
+    Ok(boot)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn named_bootstrap_preserves_capability_names_and_values() {
+        let b = parse_bootstrap(
+            b"@resource/gem\ngem 0x10090000 0x2000\ngem-pclk-hz 125125000\n",
+            &[Handle(7)],
+        )
+        .unwrap();
+        assert_eq!(b.handle("resource/gem"), Some(Handle(7)));
+        assert_eq!(b.value_u64("gem-pclk-hz"), Some(125125000));
+        assert!(parse_bootstrap(b"@resource/gem\n", &[]).is_err());
+        assert!(parse_bootstrap(b"", &[Handle(7)]).is_err());
+        assert_eq!(
+            parse_mac("70:b3:d5:92:f4:ae"),
+            Some([0x70, 0xb3, 0xd5, 0x92, 0xf4, 0xae])
+        );
+        assert_eq!(parse_mac("00:00:00:00:00:00"), None);
+    }
 }

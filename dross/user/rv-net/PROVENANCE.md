@@ -13,12 +13,26 @@ in these primary sources. It does not incorporate the Linux or U-Boot runtime.
 - U-Boot v2025.01 `drivers/net/macb.c`, `_macb_halt` and `_macb_send`:
   https://github.com/u-boot/u-boot/blob/v2025.01/drivers/net/macb.c
 
-The manual identifies the GEM as an L2 master (table 72); that alone has not yet
-been accepted as sufficient proof of coherent DMA. Linux's FU740 GEM device-tree
-node has no `dma-coherent` property. Native DMA therefore requires a separate
-platform attestation, `gem-dma-coherent 1`, in addition to an explicit physical
-DMA resource. The driver does not infer coherence from PCIe. Its abstract
-Hardware release/acquire interface permits a future cache maintenance adapter.
+The manual describes the inclusive L2 as the system coherence hub (§1.5) and
+identifies GEMGXL as L2 master 11 (table 72). Linux v6.12 RISC-V selects
+ARCH_DMA_DEFAULT_COHERENT; of_dma_is_coherent walks the DMA parents, honors an
+explicit dma-noncoherent override, and otherwise returns dma_default_coherent.
+Thus the lack of a dma-coherent property in the FU740 GEM node does not imply
+noncoherence. These sources together support the inference that this particular
+FU740 GEM attachment uses coherent DMA:
+
+- https://github.com/torvalds/linux/blob/v6.12/arch/riscv/Kconfig
+- https://github.com/torvalds/linux/blob/v6.12/drivers/of/address.c
+- https://github.com/torvalds/linux/blob/v6.12/arch/riscv/mm/dma-noncoherent.c
+- https://github.com/torvalds/linux/blob/v6.12/arch/riscv/boot/dts/sifive/fu740-c000.dtsi
+
+Native DMA still requires a separate platform attestation, gem-dma-coherent 1,
+in addition to an explicit physical DMA resource. The platform must match this
+FU740 integration and reject a conflicting dma-noncoherent property. This does
+not provide DMA address isolation, and the driver does not infer coherence from
+PCIe. Physical descriptor and packet tests remain necessary. Its abstract
+Hardware release/acquire interface also permits a cache maintenance adapter for
+a different integration without silently treating noncoherent memory as coherent.
 
 The driver deliberately chooses 32-bit addressing with ordinary 8-byte DMA
 descriptors and requires the entire allocation below 4 GiB. FU740 supports this
