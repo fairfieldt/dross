@@ -108,7 +108,7 @@ fn items_with_the_full_query() {
     sends(
         Api::Items { session: "s".into(), query: ItemsQuery { tail: Some(5), item: Some("a b".into()), history: true, ..ItemsQuery::default() } },
         "GET",
-        "/api/sessions/s/items?tail=5&item=a%20b&history=true&kinds=userMessage,agentMessage,notice,toolCall",
+        "/api/sessions/s/items?tail=5&item=a%20b&history=true&kinds=userMessage,agentMessage,notice,toolCall,reasoning,plan,compaction",
         None,
     );
     sends(
