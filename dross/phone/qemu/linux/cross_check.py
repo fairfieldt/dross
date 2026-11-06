@@ -48,7 +48,7 @@ def first_touches(trace, out):
             else:
                 order[key] = [1, value, size]
     with open(out, "w") as file:
-        file.write("# Registers Linux touched on sdm845-lite, in order of first touch.\n"
+        file.write("# Registers touched on sdm845-lite, in order of first touch.\n"
                    "# Emulator only: the values are this model's, never a phone's.\n"
                    "# order op address size first-value count region\n")
         for index, ((kind, addr, name), (count, value, size)) in enumerate(order.items()):

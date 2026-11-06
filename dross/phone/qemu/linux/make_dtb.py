@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Edits the fajita tree for the Linux cross-check on sdm845-lite. Needs fdtput.
 
-Usage: make_dtb.py FAJITA.DTB OUTPUT
+Usage: make_dtb.py phone/fixtures/sdm845-oneplus-fajita-dross.dtb OUTPUT
 
 Turns off what has no model, so Linux's view is the GIC, timer, GENI console, GCC, TLMM,
 PDC, RSC and scanout. Anything else here would only exercise the catch-all's zeros. The

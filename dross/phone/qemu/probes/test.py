@@ -25,8 +25,15 @@ import gen_nomap  # noqa: E402
 from harness import (Guest, MINIMAL_DTS, PROBES, QEMU, TARGET, abl_layout, compile_dts,  # noqa: E402
                      make_load_dir)
 
-FAJITA_DTB = None
-PHONE_TOOLS = None
+PHONE_TOOLS = pathlib.Path(__file__).resolve().parents[2]
+DROSS_DTB = PHONE_TOOLS / "fixtures" / "sdm845-oneplus-fajita-dross.dtb"
+NO_MAP_WINDOWS = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import fdt, no_map
+tree = fdt.parse(open(sys.argv[2], "rb").read())
+print(" ".join(f"{w.base:#x}-{w.end:#x}" for w in no_map.windows(no_map.trap_regions(tree))))
+"""
 
 
 def run_probe(name, check_guest=None, **guest_args):
@@ -169,11 +176,9 @@ def run_abl(index):
     if not result[0]:
         return result
 
-    # The real tree.
-    if FAJITA_DTB:
-        return run_probe("abl", lambda guest, log: "; ".join(tree_problems(guest, RAM_8G)),
-                         dtb=FAJITA_DTB.read_bytes())
-    return result
+    # The tree dross boots with, before abl_sim.py edits it.
+    return run_probe("abl", lambda guest, log: "; ".join(tree_problems(guest, RAM_8G)),
+                     dtb=DROSS_DTB.read_bytes())
 
 
 def run_geni(index):
@@ -253,8 +258,8 @@ def run_trap(_index):
     in_tree = [r for r in regions if not r[2].startswith("stock-")]
     if len(in_tree) != 22 or sum(r[1] for r in in_tree) != 344297472:
         problems.append(f"table has {len(in_tree)} regions, {sum(r[1] for r in in_tree)} bytes")
-    if (0x96500000, 0x1800000, "stock-pil-span@96500000") not in regions:
-        problems.append("stock's span is missing")
+    if len(regions) != 23 or (0x96500000, 0x1800000, "stock-pil-span@96500000") not in regions:
+        problems.append(f"{len(regions)} regions, wanted 23 with stock's span")
 
     # Both ends of every region. The framebuffer's region traps only past the buffer.
     jobs = []
@@ -304,7 +309,7 @@ def run_trap(_index):
         while struct.unpack_from(">QQ", dtb, offset) != (0, 0):
             reserved.append(struct.unpack_from(">QQ", dtb, offset))
             offset += 16
-        if reserved != [(0x8c417000, 0x1000), (0x97c00000, 0x100000), (0xf5d02000, 0x2000)]:
+        if reserved != [(0x8c417000, 0x1000), (0xf5d02000, 0x2000)]:
             problems.append(f"/memreserve/ is {reserved}")
 
     # ABL has no ramdisk limit of its own, just this budget: image_size plus the rounded
@@ -345,8 +350,6 @@ def run_trap(_index):
 
 def run_e2e(index):
     """The boot image tools through to this board: mkboot.py, then abl_sim.py, then QEMU."""
-    if not PHONE_TOOLS:
-        return False, "e2e needs --phone, the directory holding mkboot.py and abl_sim.py"
     with tempfile.TemporaryDirectory(prefix="sdm845-") as tmp:
         path = pathlib.Path(tmp)
         fixture = PHONE_TOOLS / "fixtures" / "sdm845-oneplus-fajita-dross.dtb"
@@ -506,23 +509,23 @@ def main():
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--parallel", type=int, default=1)
     parser.add_argument("--results", type=pathlib.Path, default=TARGET / "qemu-probes" / "results")
-    parser.add_argument("--dtb", type=pathlib.Path, help="check the no-map table against this tree")
-    parser.add_argument("--phone", type=pathlib.Path, help="the tools for e2e: dross/phone")
     args = parser.parse_args()
     args.results.mkdir(parents=True, exist_ok=True)
-    global PHONE_TOOLS
-    PHONE_TOOLS = args.phone
-
-    if args.dtb:
-        global FAJITA_DTB
-        FAJITA_DTB = args.dtb
-        generator = pathlib.Path(__file__).resolve().parent.parent / "gen_nomap.py"
-        fresh = subprocess.run([sys.executable, "-I", str(generator), str(args.dtb)],
-                               capture_output=True, text=True, check=True).stdout
-        if fresh != (QEMU.parent.parent / "hw/arm/sdm845-lite-nomap.h.inc").read_text():
-            print("the no-map table in the QEMU tree differs from gen_nomap.py's output")
-            return 1
-        print("no-map table matches", args.dtb.name)
+    # The table in the patches must be what the generator makes from the committed tree, and
+    # must agree with phone/no_map.py, a separate reading of it.
+    generator = PHONE_TOOLS / "qemu" / "gen_nomap.py"
+    fresh = subprocess.run([sys.executable, "-I", str(generator), str(DROSS_DTB)],
+                           capture_output=True, text=True, check=True).stdout
+    if fresh != (QEMU.parent.parent / "hw/arm/sdm845-lite-nomap.h.inc").read_text():
+        print("the no-map table in the QEMU tree differs from gen_nomap.py's output")
+        return 1
+    theirs = subprocess.run([sys.executable, "-c", NO_MAP_WINDOWS, str(PHONE_TOOLS), str(DROSS_DTB)],
+                            capture_output=True, text=True, check=True).stdout.split()
+    ours = [f"{base:#x}-{base + size:#x}" for base, size, _ in nomap_tables()[1]]
+    if theirs != ours:
+        print(f"phone/no_map.py disagrees about the windows:\n{theirs}\n{ours}")
+        return 1
+    print(f"no-map table matches {DROSS_DTB.name} and phone/no_map.py: {len(ours)} windows")
 
     failed = 0
     for name in args.probes:

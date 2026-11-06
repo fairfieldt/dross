@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes an invented cmd-db for the Linux cross-check on sdm845-lite.
 
-Usage: gen_cmd_db.py LINUX_TREE FAJITA.DTB OUTPUT
+Usage: gen_cmd_db.py LINUX_TREE phone/fixtures/sdm845-oneplus-fajita-dross.dtb OUTPUT
 
 On a phone AOP firmware leaves this table at 0x85fe0000. No real one has been read, so
 every address, level and BCM value here is invented, and only self-consistent. It lets

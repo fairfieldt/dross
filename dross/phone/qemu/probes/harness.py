@@ -93,10 +93,12 @@ class Guest:
     """A QEMU bounded by `timeout`, so nothing outlives a dead harness."""
 
     def __init__(self, probe=None, args=(), limit=60, ramdisk=None, dtb=None, fields=None,
-                 socket_console=False, cmd_db=None, image=None):
+                 socket_console=False, cmd_db=None, image=None, load_file=None):
         self.dir = tempfile.TemporaryDirectory(prefix="sdm845-")
         self.path = pathlib.Path(self.dir.name)
-        make_load_dir(self.path, image or PROBES / f"{probe}.bin", dtb, ramdisk, fields, cmd_db)
+        if load_file is None:
+            make_load_dir(self.path, image or PROBES / f"{probe}.bin", dtb, ramdisk, fields, cmd_db)
+            load_file = self.path / "load.json"
         self.ramdisk_addr, self.dtb_addr = abl_layout(len(ramdisk) if ramdisk else 0)
         self.limit = limit
         self.deadline = time.time() + limit
@@ -110,8 +112,9 @@ class Guest:
             chardev = f"socket,id=con,path={self.path}/con"
         else:
             chardev = f"file,id=con,path={self.serial}"
-        cmd = ["timeout", str(limit + 5), str(QEMU), "-accel", "hvf",
-               "-M", f"sdm845-lite,load={self.path}/load.json",
+        # Past the limit there's still reading the stopped guest to do, slowly under load.
+        cmd = ["timeout", str(limit + 30), str(QEMU), "-accel", "hvf",
+               "-M", f"sdm845-lite,load={load_file}",
                "-nodefaults", "-no-shutdown", "-display", "none",
                "-qmp", f"unix:{self.path}/qmp,server=on,wait=off",
                "-chardev", chardev, "-serial", "chardev:con"] + list(args)
