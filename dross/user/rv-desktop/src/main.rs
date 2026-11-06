@@ -201,6 +201,15 @@ impl Display {
 }
 impl Drop for Display {
     fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            let mut bytes = [0; 8];
+            oscar_desktop_native::present::encode(&oscar_desktop_native::present::Request::Stop, &mut bytes).unwrap();
+            sys::channel_write(driver.present, &bytes, &[]).expect("gpud stop");
+            match sys::process_wait(driver.process, sys::after_ms(5000)) {
+                Ok(0) => println!("rv-desktop: gpud stopped its rings PASS"),
+                other => println!("rv-desktop: gpud stop failed: {other:?}"),
+            }
+        }
         if let Some(presenter) = self.presenter.take() {
             presenter.stop();
         }

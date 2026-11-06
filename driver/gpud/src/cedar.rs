@@ -541,7 +541,14 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
         for &handle in &handles[..nh] { let _ = sys::close(handle); }
         let request = if nh == 0 { present::decode(&bytes[..n]) } else { Err(dross_rt::Error::InvalidArgs) };
         let status = match request {
-            Ok(Request::Stop) => return,
+            Ok(Request::Stop) => {
+                // The display owner turns bus mastering off after this exit.
+                let mut engine = device.engine.lock().unwrap();
+                engine.cursor_stop();
+                let stopped = engine.stop();
+                eprintln!("[cedar] stopped: {stopped:?}");
+                std::process::exit(if stopped.is_ok() { 0 } else { 1 });
+            }
             Ok(Request::Cursor { shape, x, y }) => {
                 if shape < oscar_desktop::server::CURSOR_SHAPES && (0..width as i32).contains(&x) && (0..height as i32).contains(&y) {
                     device.engine.lock().unwrap().cursor_set(device.vram_gpu + CURSOR_OFFSET, shape, x, y);
