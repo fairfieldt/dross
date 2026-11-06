@@ -40,7 +40,8 @@ The card holds the board's SPL, U-Boot and DTB, so `Card` also enforces a bounda
 it reads from the card itself (`gpt.rs`). No write can be enabled until the GPT has
 checked out, with its CRCs, and partitions 1, 2 and 3 (`mmc 0:3`) exist. A range or
 write is then refused unless it is wholly above partition 3 and below the backup
-table. A write range cannot widen this.
+table. A write range cannot widen this. LBA 62000000..62199999 is refused too: it holds
+the network boot's chainloaded U-Boot, which that agent writes by its own path.
 
 `block::Device` and `native::BlockService` are independent of the card: any driver
 with whole-block read, write and flush can serve fsd with them.

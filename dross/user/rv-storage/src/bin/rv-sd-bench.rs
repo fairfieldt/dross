@@ -28,12 +28,13 @@ fn rate(name: &str, blocks: u64, started: u64) {
 fn refusals<B: Bus>(card: &mut Card<B>, table: &gpt::Table) -> bool {
     let mut lbas = alloc::vec![0, 1, 33, card.blocks() - 1];
     for p in table.partitions[..gpt::FIRMWARE_PARTITIONS].iter().flatten() { lbas.extend([p.first, p.last]); }
+    if card.blocks() > gpt::RESERVED.1 { lbas.extend([gpt::RESERVED.0, gpt::RESERVED.1 - 1]); }
     let block = [0; BLOCK_SIZE];
     for lba in lbas {
         if card.write(lba, &block) != Err(Error::ReadOnly) { println!("sd-bench: write to {lba} not refused"); return false; }
         if card.allow_writes(lba, 1) != Err(Error::ReadOnly) { println!("sd-bench: range at {lba} not refused"); return false; }
     }
-    println!("sd-bench: firmware and table LBAs refused PASS");
+    println!("sd-bench: firmware, table and reserved LBAs refused PASS");
     true
 }
 fn run(boot: &Bootstrap) -> i32 {

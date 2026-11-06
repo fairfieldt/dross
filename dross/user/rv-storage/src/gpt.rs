@@ -10,6 +10,9 @@ pub const TABLE_BLOCKS: u64 = 34;
 /// The last partition number the firmware needs: `mmc 0:3` holds the DTB.
 pub const FIRMWARE_PARTITIONS: usize = 3;
 pub const MAX_PARTITIONS: usize = 16;
+/// Unallocated, but holds the network boot's chainloaded U-Boot as raw bytes. That
+/// agent writes it by its own path; nothing through this driver may touch it.
+pub const RESERVED: (u64, u64) = (62_000_000, 62_200_000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Partition { pub first: u64, pub last: u64, pub kind: [u8; 16] }
@@ -73,7 +76,9 @@ pub fn boundary(table: &Table) -> Result<Boundary> {
 impl Boundary {
     /// True only when every block of `[start, start + count)` may be written.
     pub fn allows(&self, start: u64, count: u64) -> bool {
-        count != 0 && start >= self.floor && start.checked_add(count).is_some_and(|end| end <= self.ceiling)
+        count != 0 && start >= self.floor && start.checked_add(count).is_some_and(|end| {
+            end <= self.ceiling && (end <= RESERVED.0 || start >= RESERVED.1)
+        })
     }
 }
 
@@ -125,6 +130,15 @@ pub(crate) mod tests {
         assert!(!b.allows(b.ceiling - 1, 2)); // reaches the backup table
         assert!(!b.allows(b.floor, 0));
         assert!(b.allows(b.floor, 1) && b.allows(b.ceiling - 1, 1));
+    }
+    #[test]
+    fn the_reserved_range_is_refused_whole_and_at_both_edges() {
+        let b = Boundary { floor: 282624, ceiling: 62333919 };
+        let (first, end) = RESERVED;
+        for (start, count) in [(first, 1), (end - 1, 1), (first, end - first), (first - 1, 2), (end - 1, 2), (first - 1, end - first + 2), (282624, 62_000_000)] {
+            assert!(!b.allows(start, count), "{start}+{count}");
+        }
+        assert!(b.allows(first - 1, 1) && b.allows(end, 1));
     }
     #[test]
     fn an_unprovable_table_gives_no_boundary() {
