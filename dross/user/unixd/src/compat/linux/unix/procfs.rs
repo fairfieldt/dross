@@ -29,15 +29,107 @@ fn memory() -> (u64, u64, u64) {
     let free = crate::mem::free_bytes();
     (crate::mem::total_bytes(), free, vfs::content_cache_bytes())
 }
-/// A native program has no parent to reap it: gone is gone, whoever still holds its handle.
-fn processes() -> Vec<Arc<Process>> {
-    process::all()
-        .into_iter()
-        .filter(|p| p.linux.is_some() || p.live_threads() != 0)
-        .collect()
+enum ProcessView {
+    Unix(Arc<Process>),
+    Native(process::Snapshot),
 }
-fn find(pid: u32) -> Option<Arc<Process>> {
-    processes().into_iter().find(|p| p.pid() == pid)
+impl ProcessView {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Unix(p) => p.pid(),
+            Self::Native(p) => p.pid as u32,
+        }
+    }
+    fn state_letter(&self) -> char {
+        match self {
+            Self::Unix(p) => p.state_letter(),
+            Self::Native(p) => p.state_letter(),
+        }
+    }
+}
+/// Unix state supplies credentials, ancestry and zombies. Native tasks expose
+/// metadata snapshots only: observing /proc never grants a task capability.
+fn processes() -> Vec<ProcessView> {
+    let mut processes: Vec<_> = process::all()
+        .into_iter()
+        .filter(|p| p.pid() != 0 && (p.linux.is_some() || p.live_threads() != 0))
+        .map(ProcessView::Unix)
+        .collect();
+    for snapshot in process::snapshots() {
+        if snapshot.pid != 0
+            && snapshot.threads != 0
+            && !processes.iter().any(|p| p.pid() as u64 == snapshot.pid)
+        {
+            processes.push(ProcessView::Native(snapshot));
+        }
+    }
+    processes.sort_unstable_by_key(ProcessView::pid);
+    processes
+}
+fn find(pid: u32) -> Option<ProcessView> {
+    if pid == 0 {
+        return None;
+    }
+    if let Some(process) = process::find(pid) {
+        return Some(ProcessView::Unix(process));
+    }
+    process::snapshots()
+        .into_iter()
+        .find(|p| p.pid == pid as u64 && p.threads != 0)
+        .map(ProcessView::Native)
+}
+fn native_comm(p: &process::Snapshot) -> String {
+    p.name().chars().take(15).collect()
+}
+fn native_stat_text(p: &process::Snapshot) -> String {
+    let pid = p.pid;
+    alloc::format!(
+        "{pid} ({}) {} 0 {pid} {pid} 0 -1 0 0 0 0 0 {} 0 0 0 20 0 {} 0 {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        native_comm(p),
+        p.state_letter(),
+        ticks(p.cpu_ns),
+        p.threads,
+        ticks(p.started_ns),
+        p.virtual_bytes,
+        p.mapped_bytes / 4096,
+    )
+}
+fn native_status_text(p: &process::Snapshot) -> String {
+    let letter = p.state_letter();
+    let word = if letter == 'R' { "running" } else { "sleeping" };
+    alloc::format!(
+        "Name:\t{}\nState:\t{letter} ({word})\nTgid:\t{}\nPid:\t{}\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
+        native_comm(p),
+        p.pid,
+        p.pid,
+        p.virtual_bytes / 1024,
+        p.mapped_bytes / 1024,
+        p.threads,
+    )
+}
+fn native_node(p: &process::Snapshot, name: Option<&str>) -> Option<Arc<Node>> {
+    let node = |mode, data| vfs::special(mode, data, 0, 0);
+    Some(match name {
+        None => node(DIR | 0o555, Vec::new()),
+        Some("stat") => node(REG | 0o444, native_stat_text(p).into_bytes()),
+        Some("status") => node(REG | 0o444, native_status_text(p).into_bytes()),
+        Some("comm") => node(
+            REG | 0o444,
+            alloc::format!("{}\n", native_comm(p)).into_bytes(),
+        ),
+        Some("statm") => node(
+            REG | 0o444,
+            alloc::format!(
+                "{} {} 0 0 0 0 0\n",
+                p.virtual_bytes / 4096,
+                p.mapped_bytes / 4096
+            )
+            .into_bytes(),
+        ),
+        Some("cmdline") => node(REG | 0o444, Vec::new()),
+        Some("mounts") => node(REG | 0o444, vfs::mounts_text().into_bytes()),
+        _ => return None,
+    })
 }
 fn is_linux(p: &Process) -> bool {
     p.linux.is_some()
@@ -256,7 +348,10 @@ pub fn lookup(me: &Process, path: &str) -> Option<(String, Arc<Node>)> {
     } else {
         first.parse().ok()?
     };
-    let target = find(pid)?;
+    let target = match find(pid)? {
+        ProcessView::Unix(target) => target,
+        ProcessView::Native(snapshot) => return shown(native_node(&snapshot, more)?),
+    };
     let (uid, gid) = if is_linux(&target) {
         let c = state(&target).credentials.lock();
         (c.uid[1], c.gid[1])
@@ -322,4 +417,45 @@ pub fn entries(path: &str) -> Option<Vec<(String, Arc<Node>)>> {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_stat_matches_linux_field_positions() {
+        let mut name = [0; 32];
+        name[..3].copy_from_slice(b"fsd");
+        let snapshot = process::Snapshot {
+            pid: 42,
+            threads: 3,
+            cpu_ns: 70_000_000,
+            started_ns: 20_000_000,
+            virtual_bytes: 16_384,
+            mapped_bytes: 8_192,
+            runnable: false,
+            name,
+        };
+        let text = native_stat_text(&snapshot);
+        let fields: Vec<_> = text.split_whitespace().collect();
+        for (index, expected) in [
+            (0, "42"),
+            (1, "(fsd)"),
+            (2, "S"),
+            (3, "0"),
+            (4, "42"),
+            (5, "42"),
+            (13, "7"),
+            (19, "3"),
+            (21, "2"),
+            (22, "16384"),
+            (23, "2"),
+        ] {
+            assert_eq!(fields[index], expected, "Linux stat field {}", index + 1);
+        }
+        let status = native_status_text(&snapshot);
+        assert!(status.contains("State:\tS (sleeping)\n"));
+        assert!(status.contains("Uid:\t0\t0\t0\t0\n"));
+    }
 }
