@@ -8,6 +8,7 @@ says nothing about a real phone.
 """
 import argparse
 import concurrent.futures
+import functools
 import json
 import pathlib
 import random
@@ -98,7 +99,53 @@ def run_geni(index):
         guest.close()
 
 
-PROBE_RUNNERS = {"smp": run_smp, "abl": run_abl, "geni": run_geni}
+def check_frame(path, seed):
+    """Compares every pixel of a PPM screendump. Returns a problem or None."""
+    data = pathlib.Path(path).read_bytes()
+    width, height = 1080, 2340
+    header = f"P6\n{width} {height}\n255\n".encode()
+    if not data.startswith(header):
+        return f"bad header {data[:20]!r}"
+    pixels = data[len(header):]
+    if len(pixels) != width * height * 3:
+        return f"{len(pixels)} bytes of pixels"
+    reds = bytes(((x >> 2) + seed) & 0xff for x in range(width))
+    for y in range(height):
+        row = pixels[y * width * 3:(y + 1) * width * 3]
+        green = (y >> 2) & 0xff
+        if row[0::3] != reds or row[1::3] != bytes([green]) * width:
+            return f"row {y} differs"
+        if row[2::3] != bytes(((x ^ y) + seed) & 0xff for x in range(width)):
+            return f"row {y} blue differs"
+    return None
+
+
+def run_scanout(index, results=None):
+    guest = Guest("scanout", limit=60, socket_console=True)
+    try:
+        seen = guest.expect(b"PAINTED-1\n")
+        shot = guest.path / "1.ppm"
+        guest.qmp.cmd("screendump", filename=str(shot))
+        problem = check_frame(shot, 0)
+        if results is not None and index == 0:
+            guest.qmp.cmd("screendump", filename=str(results / "scanout.png"), format="png")
+        guest.console.sendall(b"g")
+        seen = guest.expect(b"PAINTED-2\n", seen)
+        shot = guest.path / "2.ppm"
+        guest.qmp.cmd("screendump", filename=str(shot))
+        problem = problem or check_frame(shot, 0x40)
+        guest.console.sendall(b"g")
+        end = guest.wait_off()
+        log = guest.ram_log() if end == "off" else ""
+        ok = end == "off" and "PROBE PASS scanout" in log and "FAIL" not in log and not problem
+        return ok, f"end: {end}, frames: {problem or 'all pixels match'}\n{log}\nstderr: {guest.stderr_text()}"
+    except (OSError, RuntimeError) as err:
+        return False, f"{err}\n{guest.stderr_text()}"
+    finally:
+        guest.close()
+
+
+PROBE_RUNNERS = {"smp": run_smp, "abl": run_abl, "geni": run_geni, "scanout": run_scanout}
 
 
 def main():
@@ -113,7 +160,10 @@ def main():
     failed = 0
     for name in args.probes:
         with concurrent.futures.ThreadPoolExecutor(args.parallel) as pool:
-            results = list(pool.map(PROBE_RUNNERS[name], range(args.runs)))
+            runner = PROBE_RUNNERS[name]
+            if name == "scanout":
+                runner = functools.partial(run_scanout, results=args.results)
+            results = list(pool.map(runner, range(args.runs)))
         passes = sum(ok for ok, _ in results)
         bad = next((text for ok, text in results if not ok), None)
         print(f"{name}: {passes}/{args.runs} passed, {args.parallel} at once")
