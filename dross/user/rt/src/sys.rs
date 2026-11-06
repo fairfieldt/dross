@@ -159,6 +159,9 @@ pub fn event_wait(queue: Handle, rearm: &[u64], out: &mut [dross_abi::event::Eve
 pub fn event_post(queue: Handle, key: u64, value: u64) -> Result<()> {
     syscall(n::EVENT_POST, [queue.0 as u64, key, value, 0, 0, 0]).map(|_| ())
 }
+pub fn channel_queued(channel: Handle) -> Result<usize> {
+    syscall(n::CHANNEL_QUEUED, [channel.0 as u64, 0, 0, 0, 0, 0]).map(|c| c as usize)
+}
 pub fn channel_signal_peer(channel: Handle, mask: u64, bits: u64) -> Result<()> {
     syscall(n::CHANNEL_SIGNAL_PEER, [channel.0 as u64, mask, bits, 0, 0, 0]).map(|_| ())
 }

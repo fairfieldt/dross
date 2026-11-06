@@ -253,6 +253,10 @@ impl ChannelEnd {
         self.pair.signals[self.peer()].set(mask, bits);
         Ok(())
     }
+    /// Messages this end has written that the other hasn't read.
+    pub fn queued(&self) -> usize {
+        self.pair.sides[self.peer()].update_one(|s| s.queue.len())
+    }
     pub fn signals(&self) -> Arc<crate::events::Signals> {
         self.pair.signals[self.side].clone()
     }
