@@ -580,6 +580,7 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 		r = gpud_info(adev, &query, &device, sizeof(device)); if (r) goto finish;
 		dev_info(adev->dev, "Van Gogh: %u CUs, %u RBs, counter %u kHz\n",
 			device.cu_active_number, device.num_rb_pipes, device.gpu_counter_freq);
+		gpud_dc_start(adev);
 		adev->gpud = s;
 		*retained = adev;
 		return 0;

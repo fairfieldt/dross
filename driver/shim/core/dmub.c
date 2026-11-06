@@ -141,10 +141,17 @@ int gpud_dmub_start(struct amdgpu_device *adev)
 	return 0;
 }
 
+/* For Display Core, while the firmware runs. */
+struct dmub_srv *gpud_dmub_service(void)
+{
+	return dmub.running ? &dmub.srv : NULL;
+}
+
 /* Before PSP and GMC stop, while the windows are still reachable. */
 void gpud_dmub_stop(struct amdgpu_device *adev)
 {
 	if (!dmub.running) return;
+	gpud_dc_suspend();
 	dmub.running = false;
 	if (dmub_srv_hw_reset(&dmub.srv) != DMUB_STATUS_OK) dev_err(adev->dev, "DMUB: stop failed\n");
 }

@@ -117,7 +117,11 @@ typedef size_t __kernel_size_t;
 #define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
 #define OPTIMIZER_HIDE_VAR(var) __asm__("" : "=r"(var) : "0"(var))
 #define unreachable() __builtin_unreachable()
+#ifndef BUILD_BUG_ON /* Display Core's bw_fixed.h asserts on an optimized constant; see gpud_dc_config.h */
 #define BUILD_BUG_ON(c) _Static_assert(!(c), #c)
+#endif
+#define static_assert _Static_assert
+#define noinline_for_stack noinline
 #define BUILD_BUG_ON_ZERO(e) 0
 #define __same_type(a, b) __builtin_types_compatible_p(__typeof__(a), __typeof__(b))
 #define typeof_member(T, m) __typeof__(((T *)0)->m)
@@ -137,6 +141,10 @@ typedef size_t __kernel_size_t;
 #define lower_16_bits(n) ((u16)((n) & 0xffff))
 #define min(a, b) ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a < _b ? _a : _b; })
 #define max(a, b) ({ __typeof__(a) _a = (a); __typeof__(b) _b = (b); _a > _b ? _a : _b; })
+#ifndef MIN /* musl's <sys/param.h> has these too. Unlike min() and max(), they take bit-fields. */
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
 #define min3(a, b, c) min(min(a, b), c)
 #define max3(a, b, c) max(max(a, b), c)
 #define min_t(t, a, b) ({ t _a = (a); t _b = (b); _a < _b ? _a : _b; })
@@ -153,6 +161,9 @@ typedef size_t __kernel_size_t;
 #define div64_u64(n, d) ((u64)(n) / (u64)(d))
 #define div64_s64(n, d) ((s64)(n) / (s64)(d))
 static inline u64 div64_u64_rem(u64 n, u64 d, u64 *rem) { *rem = n % d; return n / d; }
+static inline u64 div_u64_rem(u64 n, u32 d, u32 *rem) { *rem = n % d; return n / d; }
+static inline s64 div_s64(s64 n, s32 d) { return n / d; }
+static inline s64 div_s64_rem(s64 n, s32 d, s32 *rem) { *rem = n % d; return n / d; }
 #define do_div(n, base) ({ u32 _rem = (u64)(n) % (base); (n) = (u64)(n) / (base); _rem; })
 #define ALIGN(x, a) (((x) + ((__typeof__(x))(a) - 1)) & ~((__typeof__(x))(a) - 1))
 #define ALIGN_DOWN(x, a) ((x) & ~((__typeof__(x))(a) - 1))
@@ -227,6 +238,7 @@ static inline unsigned long rounddown_pow_of_two(unsigned long n) { return 1UL <
 #define le64_to_cpu(x) ((u64)(x))
 #define le32_to_cpup(p) (*(const u32 *)(p))
 #define le16_to_cpup(p) (*(const u16 *)(p))
+#define le16_add_cpu(p, v) (*(p) += (v))
 #define be16_to_cpu(x) __builtin_bswap16(x)
 #define cpu_to_be16(x) __builtin_bswap16(x)
 #define be32_to_cpu(x) __builtin_bswap32(x)
@@ -324,6 +336,7 @@ static inline void *kzalloc(size_t n, gfp_t f) { (void)f; return calloc(1, n ? n
 static inline void *kcalloc(size_t n, size_t s, gfp_t f) { (void)f; return calloc(n ? n : 1, s ? s : 1); }
 static inline void *kmalloc_array(size_t n, size_t s, gfp_t f) { return kmalloc(n * s, f); }
 static inline void *krealloc(void *p, size_t n, gfp_t f) { (void)f; return realloc(p, n); }
+static inline void *krealloc_array(void *p, size_t n, size_t s, gfp_t f) { (void)f; return realloc(p, n * s); }
 static inline void kfree(const void *p) { free((void *)p); }
 static inline void *kmemdup(const void *src, size_t n, gfp_t f) { void *p = kmalloc(n, f); if (p) memcpy(p, src, n); return p; }
 #define kvmalloc kmalloc
@@ -339,6 +352,8 @@ static inline void *kmemdup(const void *src, size_t n, gfp_t f) { void *p = kmal
 #define kzalloc_obj(P, ...) ((typeof(P) *)kzalloc(sizeof(typeof(P)), 0))
 #define kmalloc_objs(P, n, ...) ((typeof(P) *)kmalloc_array((n), sizeof(typeof(P)), 0))
 #define kzalloc_objs(P, n, ...) ((typeof(P) *)kcalloc((n), sizeof(typeof(P)), 0))
+#define kvmalloc_obj kmalloc_obj
+#define kvzalloc_obj kzalloc_obj
 #define kfree_sensitive kfree
 static inline void memset32(u32 *s, u32 v, size_t n) { while (n--) *s++ = v; }
 static inline void memset64(u64 *s, u64 v, size_t n) { while (n--) *s++ = v; }
@@ -490,6 +505,8 @@ void lkpi_msleep(unsigned long ms);
 #define msleep(ms) lkpi_msleep(ms)
 #define msleep_interruptible(ms) (lkpi_msleep(ms), 0)
 #define usleep_range(lo, hi) lkpi_udelay(lo)
+#define TASK_UNINTERRUPTIBLE 0
+#define usleep_range_state(lo, hi, state) lkpi_udelay(lo)
 #define fsleep(us) lkpi_udelay(us)
 #if defined(__x86_64__)
 #define cpu_relax() __asm__ __volatile__("pause" ::: "memory")
@@ -510,6 +527,7 @@ void lkpi_msleep(unsigned long ms);
 static inline ktime_t ktime_get(void) { return (ktime_t)lkpi_ktime_ns(); }
 #define ktime_get_ns() lkpi_ktime_ns()
 #define ktime_get_raw ktime_get
+#define ktime_get_raw_ns() lkpi_ktime_ns()
 #define ktime_to_ns(t) ((s64)(t))
 #define ktime_to_us(t) ((s64)(t) / 1000)
 #define ktime_to_ms(t) ((s64)(t) / 1000000)

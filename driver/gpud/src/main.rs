@@ -28,6 +28,12 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DisplayCore {
+    Probe,
+    Takeover,
+}
+
 #[derive(Parser)]
 #[command(about = "Userspace AMD GPU driver")]
 struct Cli {
@@ -99,6 +105,12 @@ enum Command {
         /// Captured IP discovery metadata required by Van Gogh.
         #[arg(long)]
         discovery: Option<PathBuf>,
+        /// Test Linux's Display Core on the LCD Deck: probe stops after boot timing validation, takeover commits.
+        #[arg(long)]
+        display_core: Option<DisplayCore>,
+        /// After a takeover, hold the backlight at this percentage for 3 s through Display Core.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100), requires = "display_core")]
+        display_core_backlight: Option<u8>,
     },
     /// Initialize a supported AMD GPU and run its ring and IB tests.
     Init {
@@ -169,8 +181,12 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Init { address, firmware_dir, discovery } => run_init(&address, &firmware_dir, discovery.as_deref()),
-        Command::Serve { address, firmware_dir, socket, discovery } => {
+        Command::Serve { address, firmware_dir, socket, discovery, display_core, display_core_backlight } => {
             let socket = socket.unwrap_or_else(|| format!("/run/gpud/{address}.sock"));
+            #[cfg(target_os = "linux")]
+            hw::set_display_core(display_core, display_core_backlight);
+            #[cfg(not(target_os = "linux"))]
+            let _ = (display_core, display_core_backlight);
             run_serve(&address, &firmware_dir, &socket, discovery.as_deref())
         }
         Command::DmaSmoke { address } => {

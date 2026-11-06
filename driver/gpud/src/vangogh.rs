@@ -57,7 +57,7 @@ pub fn display_test(dev: &dyn PciDevice, bytes: &[u8]) -> anyhow::Result<()> {
     let regs = dev.map(Region::Bar(REGISTER_BAR))?;
     let hub = crate::soc15::hub_probe(&regs, find(11)?, find(34)?)?;
     let vram = dev.map(Region::Bar(0))?;
-    let (mut scanout, surface) = crate::dcn::Scanout::acquire(&regs, find(271)?)?;
+    let (mut scanout, surface) = crate::dcn::Scanout::acquire(&regs, find(271)?, false)?;
     let size = surface.pitch_field as u64 * surface.height as u64 * 4;
     let original = surface.address.checked_sub(hub.framebuffer)
         .ok_or_else(|| anyhow::anyhow!("scanout precedes framebuffer base"))?;

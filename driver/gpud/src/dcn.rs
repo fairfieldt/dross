@@ -51,15 +51,28 @@ pub struct Scanout<'a> {
     changed: bool,
 }
 
+impl Surface {
+    /// Pixels per line of the accepted LCD surface. Display Core programs pitch minus one
+    /// (hubp2_program_size); firmware leaves 832 in the field for the same 832-pixel surface.
+    pub fn stride(&self) -> u32 {
+        if self.pitch_field == DC_PITCH_FIELD { FIRMWARE_PITCH_FIELD } else { self.pitch_field }
+    }
+}
+
+const FIRMWARE_PITCH_FIELD: u32 = 832;
+const DC_PITCH_FIELD: u32 = 831;
+
 #[cfg(target_os = "linux")]
 impl<'a> Scanout<'a> {
-    pub fn acquire(regs: &'a Mmio, ip: &Ip) -> anyhow::Result<(Self, Surface)> {
+    /// `display_core`: Display Core has programmed this plane, so its pitch field is accepted too.
+    pub fn acquire(regs: &'a Mmio, ip: &Ip, display_core: bool) -> anyhow::Result<(Self, Surface)> {
         let mut active = read(regs, ip)?.into_iter().filter(|s| s.width != 0 && s.height != 0);
         let s = active.next().ok_or_else(|| anyhow::anyhow!("no active DCN surface"))?;
         anyhow::ensure!(active.next().is_none(), "multiple DCN surfaces are active");
         // Start with the accepted LCD firmware mode. In particular, do not
         // reinterpret or reprogram its pitch field as a Linux pitch input.
-        anyhow::ensure!(!s.blank && s.width == 800 && s.height == 1280 && s.pitch_field == 832
+        let pitch = s.pitch_field == FIRMWARE_PITCH_FIELD || (display_core && s.pitch_field == DC_PITCH_FIELD);
+        anyhow::ensure!(!s.blank && s.width == 800 && s.height == 1280 && pitch
             && s.format == 8 && s.rotation == 0 && !s.mirror && s.swizzle == 0
             && !s.compressed && s.vmid == 0 && s.address != 0 && s.address == s.in_use,
             "unsupported firmware surface");
@@ -199,7 +212,7 @@ mod tests {
         regs.write32(offset(IN_USE + 1), 0xf4);
         // Acquiring and dropping an unchanged surface must do no writes.
         let mut before = vec![0; regs.len()/4]; regs.read_dwords(0, &mut before);
-        drop(Scanout::acquire(&regs, &ip).unwrap());
+        drop(Scanout::acquire(&regs, &ip, false).unwrap());
         let mut after = vec![0; regs.len()/4]; regs.read_dwords(0, &mut after);
         assert_eq!(after, before);
         for (reg, bad) in [(FLIP, 0x100), (FLIP, 1), (FLIP, 0x200), (TILING, 4),
@@ -208,10 +221,24 @@ mod tests {
             let saved = regs.read32(offset(reg));
             regs.write32(offset(reg), bad);
             regs.read_dwords(0, &mut before);
-            assert!(Scanout::acquire(&regs, &ip).is_err(), "register {reg:#x}");
+            assert!(Scanout::acquire(&regs, &ip, false).is_err(), "register {reg:#x}");
             regs.read_dwords(0, &mut after);
             assert_eq!(after, before);
             regs.write32(offset(reg), saved);
         }
+        // Display Core's field for the same surface is accepted only once it owns the mode.
+        regs.write32(offset(PITCH), DC_PITCH_FIELD);
+        let (_, surface) = Scanout::acquire(&regs, &ip, true).unwrap();
+        assert_eq!(surface.stride(), 832);
+        regs.write32(offset(PITCH), 830);
+        assert!(Scanout::acquire(&regs, &ip, true).is_err());
+    }
+
+    #[test]
+    fn stride_is_the_surface_width_in_pixels_from_either_owner() {
+        let surface = |pitch_field| Surface { pipe: 0, blank: false, width: 800, height: 1280, pitch_field,
+            format: 8, rotation: 0, mirror: false, swizzle: 0, compressed: false, address: 0, in_use: 0, flip: 0, vmid: 0 };
+        assert_eq!(surface(FIRMWARE_PITCH_FIELD).stride(), 832);
+        assert_eq!(surface(DC_PITCH_FIELD).stride(), 832);
     }
 }

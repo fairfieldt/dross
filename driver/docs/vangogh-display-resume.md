@@ -150,6 +150,26 @@ A restore needs explicit state and upstream sequencing for:
 5. OTG/MPC/OPP/HUBP programming, stream enable and backlight sequencing, with
    completion and pixel proof before retiring any old surface backing.
 
+## Display Core in gpud
+
+Display Core for DCN 3.0.1 is compiled into gpud, unchanged under `driver/linux` (see `PROVENANCE.md`), and off by
+default. `driver/shim/core/dc_dm.c` is the native display manager, `dc_dm_services.c` is what Display Core calls back,
+and `dc_other_asics.c` stubs the code for other ASICs. A stub reports its name and ends the attempt.
+
+`gpud serve --display-core probe` creates Display Core, runs `dc_hardware_init`, detects the eDP link, reads DPCD and
+EDID, compares them with the panel facts above and validates the boot timing. `--display-core takeover` also commits a
+stream and a plane for the GOP surface, without training the link. `--display-core-backlight N` then holds the backlight
+at N percent for 3 s through Display Core and restores it. `dross/deck/build-desktop.py` takes the same options.
+
+Any failure logs its stage and keeps the firmware surface path. Display Core runs on its own thread, and gpud stops
+waiting for it after 10 s. It is never torn down, so a failed attempt leaves it allocated and idle. Once Display Core has
+programmed the plane, `dcn.rs` also accepts its pitch field: it writes pitch minus one (831), where firmware leaves 832.
+
+Limits: this code compiles and links, but has not run on hardware. Display Core has no suspend or resume path yet, so it
+stays idle after a power transition and the panel is still dark after real S3. A takeover sets the ATOM accelerated-mode
+bit, which `dcn10_init_hw` reads as a reason to tear the mode down, so a later gpud in the same boot refuses to start
+Display Core. External DisplayPort is not handled.
+
 The captured Linux oracle retains cached EDID, connector/link settings, the
 DM display-state dump and the private `vangogh_dmcub.bin` firmware. The
 snapshot deliberately cannot replace sink-side AUX reads. A saved register

@@ -15,4 +15,4 @@ dross-rt = {path="../../dross/user/rt",default-features=false}
 dross-abi = {path="../../dross/abi"}
 
 [build-dependencies]
-cc = "1"
+cc = { version = "1", features = ["parallel"] }

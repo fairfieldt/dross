@@ -59,8 +59,8 @@ fn acquire_native(shared: &Shared) -> Result<Option<Scanout<'_>>, i32> {
     match shared.device.native_scanout() {
         Ok(Some((guard, surface))) => {
             let info = Info { index: surface.pipe, width: surface.width, height: surface.height,
-                pitch: surface.pitch_field, base: surface.address,
-                bytes: surface.pitch_field as u64 * surface.height as u64 * 4,
+                pitch: surface.stride(), base: surface.address,
+                bytes: surface.stride() as u64 * surface.height as u64 * 4,
                 flags: 3, ..Info::default() };
             let r = unsafe { gpud_display_configure_vangogh(shared.adev(), &info) };
             if r != 0 {

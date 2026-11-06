@@ -7,6 +7,7 @@
 #ifndef GPUD_CORE_H
 #define GPUD_CORE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -85,6 +86,15 @@ void gpud_vangogh_close(struct amdgpu_device *);
 int gpud_dmub_request(struct amdgpu_device *);
 int gpud_dmub_start(struct amdgpu_device *);
 void gpud_dmub_stop(struct amdgpu_device *);
+struct dmub_srv *gpud_dmub_service(void);
+/* Display Core (dc_dm.c): off unless gpud serve asks. Probe stops after boot timing validation. */
+enum gpud_dc_mode { GPUD_DC_OFF, GPUD_DC_PROBE, GPUD_DC_TAKEOVER };
+void gpud_dc_set_mode(enum gpud_dc_mode mode, int backlight);
+void gpud_dc_start(struct amdgpu_device *);
+void gpud_dc_suspend(void);
+bool gpud_dc_programmed(void);
+struct amdgpu_device *gpud_dc_adev(void);
+void gpud_dc_unexpected(const char *name);
 int gpud_vangogh_suspend(struct amdgpu_device *);
 int gpud_vangogh_resume(struct amdgpu_device *);
 /* Read-only ATOM scratch6/7 at the firmware-reported, range-checked base.

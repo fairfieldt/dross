@@ -49,6 +49,8 @@ struct GpudDeviceInfo {
 }
 
 unsafe extern "C" {
+    fn gpud_dc_set_mode(mode: c_int, backlight: c_int);
+    fn gpud_dc_programmed() -> bool;
     fn gpud_vangogh_memory_test(platform: *const GpudPlatform, info: *const GpudDeviceInfo,
         ips: *const GpudIp, count: usize, geometry: *const u32, irq: *const GpudTestIrq, graphics: c_int) -> c_int;
     fn gpud_vangogh_open(platform: *const GpudPlatform, info: *const GpudDeviceInfo,
@@ -131,7 +133,7 @@ impl PreparedVangogh {
         let doorbell = if gfx { Some(pci.map(Region::Bar(2))?) } else { None };
         let display_ip = discovery.ips.iter().find(|ip| ip.hw_id == 271 && ip.instance == 0)
             .ok_or_else(|| anyhow::anyhow!("missing DCN metadata"))?;
-        let (guard, surface) = crate::dcn::Scanout::acquire(&mmio, display_ip)?;
+        let (guard, surface) = crate::dcn::Scanout::acquire(&mmio, display_ip, false)?;
         let gc = discovery.ips.iter().find(|ip| ip.hw_id == 11 && ip.instance == 0)
             .ok_or_else(|| anyhow::anyhow!("missing GC metadata"))?;
         let mm = discovery.ips.iter().find(|ip| ip.hw_id == 34 && ip.instance == 0)
@@ -167,6 +169,17 @@ impl PreparedVangogh {
         Ok(Self { mmio, vram, doorbell, ctx, platform, info, firmware, vbios, ips,
             geometry: graphics.values, display_ip: display_ip.clone(), event, irq })
     }
+}
+
+/// Asks the next Van Gogh device to try Display Core (GPUD_DC_* in gpud_core.h). Its failure keeps the firmware display.
+pub fn set_display_core(mode: Option<crate::DisplayCore>, backlight: Option<u8>) {
+    let mode = match mode {
+        None => 0,
+        Some(crate::DisplayCore::Probe) => 1,
+        Some(crate::DisplayCore::Takeover) => 2,
+    };
+    // SAFETY: called once, before any device exists.
+    unsafe { gpud_dc_set_mode(mode, backlight.map_or(-1, c_int::from)) };
 }
 
 pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, bytes: &[u8], firmware: Option<&str>, gfx: bool) -> Result<()> {
@@ -418,7 +431,9 @@ impl Device {
     }
 
     pub fn native_scanout(&self) -> Result<Option<(crate::dcn::Scanout<'_>, crate::dcn::Surface)>> {
-        self.display_ip.as_ref().map(|ip| crate::dcn::Scanout::acquire(&self._mmio, ip)).transpose()
+        // SAFETY: reads a flag.
+        let display_core = unsafe { gpud_dc_programmed() };
+        self.display_ip.as_ref().map(|ip| crate::dcn::Scanout::acquire(&self._mmio, ip, display_core)).transpose()
     }
 
     /// Every supported IP block through amdgpu's init sequence: golden registers, memory controller and GART,

@@ -19,6 +19,8 @@ struct drm_device {
 #define drm_info(drm, fmt, ...) lkpi_log(LKPI_INFO, fmt, ##__VA_ARGS__)
 #define drm_dbg(drm, fmt, ...) lkpi_log(LKPI_DEBUG, fmt, ##__VA_ARGS__)
 #define drm_dbg_driver drm_dbg
+#define drm_dbg_dp drm_dbg
+#define drm_dbg_kms drm_dbg
 #define drm_err_once drm_err
 #define drm_warn_once drm_warn
 #define drm_info_once drm_info
