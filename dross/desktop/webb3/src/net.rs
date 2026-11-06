@@ -2,13 +2,13 @@
 //! at a time, and two event streams, one for the lists and one for the open task. A picture is decoded on a thread of
 //! its own. News goes back through a callback, which wakes the window.
 use alloc::{boxed::Box, collections::VecDeque, string::{String, ToString}, vec::Vec};
-use crate::api::{Command, Delta, InboxItem, Item, Machine, Page, Permission, Session, folders, rows, texts};
-use crate::endpoints::{Answer, Answers, Api, NewSession, Step, encoded, get, new_session_json, post, sessions_path};
+use crate::api::{BlobUpload, Command, Delta, InboxItem, Item, Machine, Page, Permission, Session, folders, rows, texts};
+use crate::endpoints::{Answer, Answers, Api, Step, base64, encoded, get, post, sessions_path};
 use crate::http::{Client, Error, Exchange, Expect, Patience, Reply};
 use crate::rules::TaskFilter;
 use crate::platform::{ANYTHING, Reactor, Receiver, Ringer, Sender, Watch, channel, now, spawn};
 use crate::image;
-use oscar_ui::widgets::Picture;
+use oscar_ui::{FileEntry, widgets::Picture};
 use serde_json::{Value, json};
 use alloc::sync::Arc;
 use core::time::Duration;
@@ -19,9 +19,13 @@ pub const PAGE: usize = 60;
 pub const KINDS: &str = "userMessage,agentMessage,notice,toolCall,reasoning,plan,compaction";
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
-/// How often to ask whether a machine has started a task, and how many times.
-const START_POLL: Duration = Duration::from_millis(500);
-const START_POLLS: u32 = 60;
+/// The largest file that can be attached, and picture. The server's limits.
+pub const MAX_ATTACHED_FILE: u64 = 25 << 20;
+pub const MAX_ATTACHED_IMAGE: u64 = 5 << 20;
+/// How much of a text file to show.
+const MAX_SHOWN_TEXT: usize = 64 << 10;
+/// How often to say how an upload is going, in bytes.
+const UPLOAD_TOLD: u64 = 256 << 10;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
@@ -34,6 +38,9 @@ pub enum Request {
     Older(String, i64),
     CatchUp(String, i64),
     Send { session: String, text: String, client_id: String },
+    /// A send with more to it than words, from `endpoints::Message::payload`, or one sent again as it was. It's told of as
+    /// `Send` is.
+    SendMessage { session: String, payload: Value, client_id: String },
     Interrupt { session: String, client_id: String },
     /// `decision` is the kind of the option chosen, and `answers` are for the questions it came with, if any.
     Permission { id: String, decision: String, answers: Answers, client_id: String },
@@ -41,8 +48,14 @@ pub enum Request {
     Seen { id: String, revision: i64 },
     Reviewed { session: String, item: String },
     Folders(String),
-    /// Starts a task, and says when it's there.
-    Start(Box<NewSession>),
+    /// What's in a folder of the program's own files, "" being the top.
+    ListFiles(String),
+    /// Looks at a file to attach, for the draft called `owner`.
+    Attach { owner: String, path: String },
+    /// A text file's words, to show.
+    ReadText { owner: String, path: String },
+    /// Sends a file to the server, for a message. Only one goes at a time, and nothing else waits for it.
+    Upload { owner: String, path: String, media_type: String },
     /// A picture, by its blob's id. The latest asked for comes first, as a task opens at its end.
     Image(String),
     /// Don't start on the pictures still waiting: their task has closed.
@@ -87,7 +100,10 @@ pub enum News {
     Page { session: String, page: Page, older: bool },
     CaughtUp { session: String, page: Page, count: usize },
     Sent { session: String, client_id: String },
+    /// No answer came, or none that says, so it may or may not have arrived. Sending it again with this id is safe.
     SendFailed { session: String, client_id: String, why: String },
+    /// The server said no, so it hasn't arrived.
+    SendRefused { session: String, client_id: String, why: String },
     /// An item's answer or read has gone through.
     Replied(String),
     /// A permission's answer has gone through. It stays pending until its task hears.
@@ -100,8 +116,16 @@ pub enum News {
     /// error to report, whatever the reason: not even a refusal means the key is bad, since only
     /// some paths may be open to this client.
     Image { blob: String, picture: Option<Arc<Picture>> },
-    Started(String),
-    StartFailed(String),
+    /// What a `Request::ListFiles` found.
+    FilesListed { folder: String, entries: Vec<FileEntry> },
+    Attached(Attached),
+    AttachFailed { owner: String, path: String, problem: FileProblem },
+    /// What a `Request::ReadText` found.
+    TextRead { owner: String, path: String, text: String },
+    /// `sent` bytes have gone of about `total`.
+    Uploading { owner: String, path: String, sent: u64, total: u64 },
+    Uploaded { owner: String, path: String, blob: String },
+    UploadFailed { owner: String, path: String, why: String },
     /// What an `Api` request came to.
     Answer(Answer),
     /// It didn't work. `status` is the server's, if it got that far, and `why` its words or what went wrong instead.
@@ -111,6 +135,75 @@ pub enum News {
     /// The server won't do this for this key, which can still do other things.
     Refused(String),
     SignedOut,
+}
+
+/// What the program can read, in the directory it was given. Paths are relative to the top.
+pub trait Files: Send {
+    fn list(&mut self, folder: &str) -> Option<Vec<FileEntry>>;
+    fn size(&mut self, path: &str) -> Result<u64, FileProblem>;
+    fn read(&mut self, path: &str, limit: usize) -> Result<Vec<u8>, FileProblem>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileProblem {
+    TooLarge,
+    Unreadable,
+}
+
+/// A file looked at to attach.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attached {
+    pub owner: String,
+    pub path: String,
+    pub media_type: String,
+    pub size: u64,
+    /// A picture of it, if it's one this can read.
+    pub picture: Option<Arc<Picture>>,
+}
+
+/// The type of a file, by its first bytes if it's a picture and otherwise by its name. The server checks a picture's type
+/// against its bytes, and takes anything for the rest.
+pub fn media_type(name: &str, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return "image/webp";
+    }
+    let extension = name.rsplit_once('.').map_or(String::new(), |(_, extension)| extension.to_ascii_lowercase());
+    match extension.as_str() {
+        "txt" | "log" | "rs" | "c" | "h" | "py" | "sh" | "toml" | "yaml" | "yml" | "ts" | "tsx" | "js" | "cs" | "go" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Whether its name says it may be a picture, so that it's worth reading to find out.
+fn may_be_picture(name: &str) -> bool {
+    let extension = name.rsplit_once('.').map_or(String::new(), |(_, extension)| extension.to_ascii_lowercase());
+    matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "")
+}
+
+/// Whether it goes in a message as a picture.
+pub fn is_inline_image(media_type: &str) -> bool {
+    matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+}
+
+fn name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// The one field of an event's data.
@@ -175,9 +268,6 @@ enum Job {
     Reply(String),
     Reviewed,
     Folders(String),
-    Start,
-    /// Waiting for a machine to take the command called this, asking this many more times.
-    Starting { name: String, left: u32 },
     Api(Api),
 }
 /// The lists after the tasks, in the order they're asked for.
@@ -186,7 +276,13 @@ const LISTS: [&str; 3] = ["/api/inbox", "/api/permissions", "/api/machines"];
 /// The first step of a request for the work queue.
 fn first_step(request: Request) -> Option<(Job, Step)> {
     Some(match request {
-        Request::Watch(_) | Request::Image(_) | Request::ForgetImages => return None,
+        Request::Watch(_)
+        | Request::Image(_)
+        | Request::ForgetImages
+        | Request::ListFiles(_)
+        | Request::Attach { .. }
+        | Request::ReadText { .. }
+        | Request::Upload { .. } => return None,
         Request::Refresh(filter) => (Job::Lists(Vec::new()), get(sessions_path(&filter))),
         Request::Open(session) => {
             let path = items_path(&session, &format!("tail={PAGE}"));
@@ -206,6 +302,11 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
         }
         Request::Send { session, text, client_id } => {
             let body = json!({"kind": "send", "payload": {"content": [{"type": "text", "text": text}], "delivery": "auto"}, "clientMessageId": client_id});
+            let path = format!("/api/sessions/{}/commands", encoded(&session));
+            (Job::Send { session, client_id }, post(path, body))
+        }
+        Request::SendMessage { session, payload, client_id } => {
+            let body = json!({"kind": "send", "payload": payload, "clientMessageId": client_id});
             let path = format!("/api/sessions/{}/commands", encoded(&session));
             (Job::Send { session, client_id }, post(path, body))
         }
@@ -234,19 +335,11 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
             let path = format!("/api/machines/{}/folders", encoded(&machine));
             (Job::Folders(machine), get(path))
         }
-        Request::Start(new) => (Job::Start, post(String::from("/api/sessions"), new_session_json(&new))),
         Request::Api(call) => {
             let step = call.step();
             (Job::Api(call), step)
         }
     })
-}
-
-/// What's next for a request.
-enum Next {
-    Done,
-    Then(Job, Step),
-    After(Duration, Job, Step),
 }
 
 fn lists_news(all: &[Value]) -> News {
@@ -258,55 +351,24 @@ fn lists_news(all: &[Value]) -> News {
     }
 }
 
-/// A new task exists once its machine has taken the command.
-fn started_session(value: &Value) -> Option<String> {
-    value.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
-}
-
-fn ask_again(name: String, left: u32) -> Next {
-    let path = format!("/api/commands/{}", encoded(&name));
-    Next::After(START_POLL, Job::Starting { name, left }, get(path))
-}
-
-fn start_answer(job: Job, answer: Value) -> Result<Result<String, Next>, Error> {
-    if let Some(session) = started_session(&answer) {
-        return Ok(Ok(session));
-    }
-    match job {
-        Job::Starting { name, left } => {
-            if let Some("failed" | "expired" | "canceled") = answer.get("state").and_then(Value::as_str) {
-                let why = answer.get("error").and_then(Value::as_str).unwrap_or("").to_string();
-                return Err(Error::Status(422, why));
-            }
-            if left == 0 {
-                return Err(Error::Protocol("the machine didn't start the task"));
-            }
-            Ok(Err(ask_again(name, left - 1)))
-        }
-        _ => {
-            let name = answer.get("id").and_then(Value::as_str).ok_or(Error::Protocol("no command id"))?;
-            Ok(Err(ask_again(name.to_string(), START_POLLS - 1)))
-        }
-    }
-}
-
 /// Says an answer didn't go through. Only a key the server refuses is more than that.
-fn answer_failed(id: String, error: Error, tell: &(dyn Fn(News) + Send + Sync)) -> Result<Next, Error> {
+fn answer_failed(id: String, error: Error, tell: &(dyn Fn(News) + Send + Sync)) -> Result<Option<(Job, Step)>, Error> {
     let (status, why) = match &error {
         Error::Status(code, words) => (Some(*code), words.clone()),
         other => (None, other.to_string()),
     };
     tell(News::AnswerFailed { id, status, why });
-    if error.unauthorized() { Err(error) } else { Ok(Next::Done) }
+    if error.unauthorized() { Err(error) } else { Ok(None) }
 }
 
 /// Takes the answer to a job's step. An error here is for the caller to report.
-fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send + Sync)) -> Result<Next, Error> {
+/// It says what's next for the request, if anything is.
+fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send + Sync)) -> Result<Option<(Job, Step)>, Error> {
     match job {
         Job::Lists(mut all) => {
             all.push(answer?);
             if let Some(path) = LISTS.get(all.len() - 1) {
-                return Ok(Next::Then(Job::Lists(all), get(path.to_string())));
+                return Ok(Some((Job::Lists(all), get(path.to_string()))));
             }
             tell(lists_news(&all));
         }
@@ -325,7 +387,11 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
                 tell(News::Sent { session, client_id });
             }
             Err(e) => {
-                tell(News::SendFailed { session, client_id, why: e.to_string() });
+                match &e {
+                    Error::Status(400..500, words) if !words.is_empty() => tell(News::SendRefused { session, client_id, why: words.clone() }),
+                    Error::Status(400..500, _) => tell(News::SendRefused { session, client_id, why: e.to_string() }),
+                    _ => tell(News::SendFailed { session, client_id, why: e.to_string() }),
+                }
                 if e.unauthorized() {
                     return Err(e);
                 }
@@ -373,14 +439,8 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
                 }
             }
         },
-        job @ (Job::Start | Job::Starting { .. }) => match answer.and_then(|value| start_answer(job, value)) {
-            Ok(Ok(session)) => tell(News::Started(session)),
-            Ok(Err(next)) => return Ok(next),
-            Err(e) if e.unauthorized() => return Err(e),
-            Err(e) => tell(News::StartFailed(e.to_string())),
-        },
     }
-    Ok(Next::Done)
+    Ok(None)
 }
 
 /// Where a picture is. The server's `GET /api/blobs/{sha256}`.
@@ -402,6 +462,9 @@ impl<T: Transport> Lane<T> {
     }
     fn busy(&self) -> bool {
         self.exchange.is_some()
+    }
+    fn moved(&self) -> u64 {
+        self.exchange.as_ref().map_or(0, Exchange::moved)
     }
     fn start(&mut self, exchange: Exchange<T>, keys: &mut u64) {
         *keys += 1;
@@ -475,7 +538,26 @@ enum Inbox {
     Request(Request),
     /// The picture being decoded is finished with.
     Decoded,
+    /// Where files can be read from.
+    Files(Box<dyn Files>),
     Stop,
+}
+
+/// What to do with a picture once it's decoded.
+enum Decode {
+    /// A picture of a message.
+    Blob(String),
+    /// A file to attach.
+    File(Attached),
+}
+
+/// A file on its way to the server.
+struct Upload {
+    owner: String,
+    path: String,
+    /// About how many bytes it takes.
+    total: u64,
+    told: u64,
 }
 
 struct Core<C: Connector> {
@@ -498,7 +580,13 @@ struct Core<C: Connector> {
     image: Lane<C::Stream>,
     fetching: Option<String>,
     decoding: bool,
-    decoder: Sender<(String, Vec<u8>)>,
+    decoder: Sender<(Decode, Vec<u8>)>,
+
+    files: Option<Box<dyn Files>>,
+    /// A file at a time, on a connection of its own, so that nothing else waits for it.
+    uploads: VecDeque<(String, String, String)>,
+    upload: Lane<C::Stream>,
+    uploading: Option<Upload>,
 
     list: Option<Follow<C::Stream>>,
     task: Option<Follow<C::Stream>>,
@@ -557,7 +645,7 @@ impl<C: Connector + Clone> Core<C> {
                 let blob = self.fetching.take().unwrap_or_default();
                 match ended {
                     Ok(Reply::File(bytes)) => {
-                        self.decoding = self.decoder.send((blob.clone(), bytes)).is_ok();
+                        self.decoding = self.decoder.send((Decode::Blob(blob.clone()), bytes)).is_ok();
                         if !self.decoding {
                             (self.tell)(News::Image { blob, picture: None });
                         }
@@ -580,6 +668,92 @@ impl<C: Connector + Clone> Core<C> {
         }
     }
 
+    /// Reads the next file and starts sending it. Its JSON is written by hand, so that it's only held once.
+    fn start_upload(&mut self, owner: String, path: String, media_type: String) -> Result<(), String> {
+        let files = self.files.as_mut().ok_or(String::new())?;
+        let bytes = files.read(&path, MAX_ATTACHED_FILE as usize).map_err(|_| String::new())?;
+        let data = base64(&bytes);
+        drop(bytes);
+        let mut body = String::with_capacity(data.len() + media_type.len() + 32);
+        body.push_str(&json!({"mediaType": media_type}).to_string());
+        body.pop();
+        body.push_str(",\"data\":\"");
+        body.push_str(&data);
+        body.push_str("\"}");
+        drop(data);
+        let exchange = self.client.begin_text("POST", "/api/blobs", Some(&body), &[], Expect::Json, &self.patience).map_err(|e| e.to_string())?;
+        self.uploading = Some(Upload { owner, path, total: body.len() as u64, told: 0 });
+        self.upload.start(exchange, &mut self.keys);
+        Ok(())
+    }
+
+    fn pump_uploads(&mut self) {
+        loop {
+            if self.upload.busy() {
+                let ended = self.upload.poll(&mut self.reactor, &mut |_, _| {});
+                let moved = self.upload.moved();
+                if let Some(upload) = &mut self.uploading
+                    && moved >= upload.told + UPLOAD_TOLD
+                {
+                    upload.told = moved;
+                    (self.tell)(News::Uploading { owner: upload.owner.clone(), path: upload.path.clone(), sent: moved.min(upload.total), total: upload.total });
+                }
+                let Some(ended) = ended else { return };
+                let Some(Upload { owner, path, .. }) = self.uploading.take() else { continue };
+                let answer = ended.and_then(|reply| match reply {
+                    Reply::Json(value) => BlobUpload::parse(&value).ok_or(Error::Protocol("not the answer asked for")),
+                    _ => Err(Error::Protocol("not the answer asked for")),
+                });
+                match answer {
+                    Ok(upload) => (self.tell)(News::Uploaded { owner, path, blob: upload.blob }),
+                    Err(e) => {
+                        let why = match &e {
+                            Error::Status(_, words) if !words.is_empty() => words.clone(),
+                            other => other.to_string(),
+                        };
+                        (self.tell)(News::UploadFailed { owner, path, why });
+                        if e.unauthorized() {
+                            (self.tell)(News::SignedOut);
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some((owner, path, media_type)) = self.uploads.pop_front() else { return };
+            if let Err(why) = self.start_upload(owner.clone(), path.clone(), media_type) {
+                (self.tell)(News::UploadFailed { owner, path, why });
+            }
+        }
+    }
+
+    /// Looks at a file to attach. A picture's bytes go off to be decoded, so nothing else waits for that.
+    fn attach(&mut self, owner: String, path: String) {
+        let Some(files) = &mut self.files else {
+            return (self.tell)(News::AttachFailed { owner, path, problem: FileProblem::Unreadable });
+        };
+        let name = name_of(&path);
+        let size = match files.size(&path) {
+            Ok(size) if size > MAX_ATTACHED_FILE => Err(FileProblem::TooLarge),
+            other => other,
+        };
+        let read = size.and_then(|size| {
+            let bytes = if may_be_picture(name) { files.read(&path, MAX_ATTACHED_FILE as usize)? } else { Vec::new() };
+            Ok((size, bytes))
+        });
+        let (size, bytes) = match read {
+            Ok(found) => found,
+            Err(problem) => return (self.tell)(News::AttachFailed { owner, path, problem }),
+        };
+        let media_type = media_type(name, &bytes);
+        if is_inline_image(media_type) && size > MAX_ATTACHED_IMAGE {
+            return (self.tell)(News::AttachFailed { owner, path, problem: FileProblem::TooLarge });
+        }
+        let attached = Attached { owner, path, media_type: String::from(media_type), size, picture: None };
+        if !image::readable(media_type) || self.decoder.send((Decode::File(attached.clone()), bytes)).is_err() {
+            (self.tell)(News::Attached(attached));
+        }
+    }
+
     /// The present step has had its answer.
     fn step_answered(&mut self, answer: Result<Reply, Error>) {
         let Some((job, step)) = self.job.take() else { return };
@@ -596,14 +770,10 @@ impl<C: Connector + Clone> Core<C> {
             _ => Value::Null,
         });
         match answered(job, answer, &*self.tell) {
-            Ok(Next::Done) => {}
-            Ok(Next::Then(job, step)) => {
-                self.job = Some((job, step));
+            Ok(None) => {}
+            Ok(next) => {
+                self.job = next;
                 self.step_at = Some(0);
-            }
-            Ok(Next::After(delay, job, step)) => {
-                self.job = Some((job, step));
-                self.step_at = Some(later(delay));
             }
             Err(e) if e.unauthorized() => (self.tell)(News::SignedOut),
             Err(Error::Status(403, words)) => (self.tell)(News::Refused(words)),
@@ -654,6 +824,19 @@ impl<C: Connector + Clone> Core<C> {
             }
             Request::Image(blob) => self.images.push(blob),
             Request::ForgetImages => self.images.clear(),
+            Request::ListFiles(folder) => {
+                let entries = self.files.as_mut().and_then(|files| files.list(&folder)).unwrap_or_default();
+                (self.tell)(News::FilesListed { folder, entries });
+            }
+            Request::Attach { owner, path } => self.attach(owner, path),
+            Request::ReadText { owner, path } => {
+                let read = self.files.as_mut().map(|files| files.read(&path, MAX_ATTACHED_FILE as usize));
+                if let Some(Ok(mut bytes)) = read {
+                    bytes.truncate(MAX_SHOWN_TEXT);
+                    (self.tell)(News::TextRead { owner, path, text: String::from_utf8_lossy(&bytes).into_owned() });
+                }
+            }
+            Request::Upload { owner, path, media_type } => self.uploads.push_back((owner, path, media_type)),
             request => self.queue.push_back(request),
         }
     }
@@ -666,6 +849,7 @@ impl<C: Connector + Clone> Core<C> {
                 match message {
                     Inbox::Request(request) => self.take(request),
                     Inbox::Decoded => self.decoding = false,
+                    Inbox::Files(files) => self.files = Some(files),
                     Inbox::Stop => return,
                 }
             }
@@ -673,13 +857,14 @@ impl<C: Connector + Clone> Core<C> {
                 Self::pump_stream(slot, &self.client, &self.patience, &*self.tell, &mut self.reactor, &mut self.keys);
             }
             self.pump_images();
+            self.pump_uploads();
             self.pump_work();
             let streams = [&self.list, &self.task];
             let until = streams
                 .iter()
                 .filter_map(|slot| slot.as_ref())
                 .map(|follow| if follow.lane.busy() { follow.lane.wake_at() } else { follow.at })
-                .chain([self.image.wake_at(), self.work.wake_at(), self.step_at.unwrap_or(u64::MAX)])
+                .chain([self.image.wake_at(), self.upload.wake_at(), self.work.wake_at(), self.step_at.unwrap_or(u64::MAX)])
                 .min()
                 .unwrap_or(u64::MAX);
             ready.clear();
@@ -690,6 +875,7 @@ impl<C: Connector + Clone> Core<C> {
             let at = now();
             self.work.notice(&ready, at);
             self.image.notice(&ready, at);
+            self.upload.notice(&ready, at);
             for follow in [&mut self.list, &mut self.task].into_iter().flatten() {
                 follow.lane.notice(&ready, at);
             }
@@ -710,15 +896,20 @@ impl Net {
         let tell: Arc<dyn Fn(News) + Send + Sync> = Arc::new(tell);
         let (reactor, ringer) = Reactor::new().expect("an event queue");
         let (inbox, messages) = channel::<Inbox>();
-        let (decoder, wanted) = channel::<(String, Vec<u8>)>();
+        let (decoder, wanted) = channel::<(Decode, Vec<u8>)>();
         let (shown, finished, bell) = (tell.clone(), inbox.clone(), ringer.clone());
         spawn(move || {
-            while let Ok((blob, bytes)) = wanted.recv() {
+            while let Ok((what, bytes)) = wanted.recv() {
                 let picture = image::decode(&bytes).map(Arc::new);
                 drop(bytes);
-                shown(News::Image { blob, picture });
-                let _ = finished.send(Inbox::Decoded);
-                bell.ring();
+                match what {
+                    Decode::Blob(blob) => {
+                        shown(News::Image { blob, picture });
+                        let _ = finished.send(Inbox::Decoded);
+                        bell.ring();
+                    }
+                    Decode::File(attached) => shown(News::Attached(Attached { picture, ..attached })),
+                }
             }
         });
         spawn(move || {
@@ -738,12 +929,21 @@ impl Net {
                 fetching: None,
                 decoding: false,
                 decoder,
+                files: None,
+                uploads: VecDeque::new(),
+                upload: Lane::new(),
+                uploading: None,
                 list: None,
                 task: None,
             }
             .run(messages)
         });
         Self { inbox, ringer }
+    }
+    /// Gives it the directory to read files from, for attachments.
+    pub fn set_files(&mut self, files: Box<dyn Files>) {
+        let _ = self.inbox.send(Inbox::Files(files));
+        self.ringer.ring();
     }
     pub fn request(&mut self, request: Request) {
         let _ = self.inbox.send(Inbox::Request(request));

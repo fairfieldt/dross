@@ -681,7 +681,7 @@ fn a_filter_leaves_the_open_task_alone() {
     assert_eq!(names(&mut ui, &app), ["Done", "#2 Second"]);
     assert_eq!(app.route(), &Route::task("a"));
     assert!(ui.find(Role::Label, "#1 First").is_some(), "its heading");
-    assert!(ui.find(Role::Button, "Send").unwrap().enabled);
+    assert!(ui.find(Role::TextField, "Message").unwrap().enabled, "and its message box");
     // The filter gone, it's the selected row again.
     let field = filter_field(&mut ui);
     ui.focus(field.id);

@@ -13,14 +13,17 @@ pub mod http;
 pub mod image;
 pub mod markdown;
 pub mod net;
+pub mod pastes;
 pub mod pending;
 mod platform;
 pub mod route;
 pub mod rules;
 pub mod servers;
+pub mod start;
 pub mod store;
 pub mod streams;
 pub mod tags;
+pub mod task_settings;
 pub mod text;
 pub mod transcript;
 pub mod webb_rules;
@@ -29,7 +32,7 @@ pub mod words;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
-pub use net::{Net, News, Request};
+pub use net::{Attached, FileProblem, Files, Net, News, Request};
 pub use servers::ServerList;
 pub use store::{Disk, Store};
 pub use window::{App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, WIDTH};

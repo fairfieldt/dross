@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
+import base64, io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
 ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 
@@ -745,7 +745,8 @@ def webb3(tls=None, switch=False):
 
 def webb3_disk():
     """webb3 with both files and the network through the broker, as a line of the list on the disk says. A draft typed into
-    a task reaches the disk, and after a reboot it's back in the task's message box, from where it's sent."""
+    a task reaches the disk, and after a reboot it's back in the task's message box, from where it's sent. A file on the disk
+    is then chosen in the file window and goes up with a message."""
     sys.path.insert(0, str(here))
     import fake_webb3
     destination = desktop / 'target/ui-webb3-disk'
@@ -775,6 +776,7 @@ def webb3_disk():
     version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
     with tempfile.TemporaryDirectory() as tree:
         (Path(tree) / 'home').mkdir()
+        (Path(tree) / 'home/note.txt').write_text('from the disk')
         (Path(tree) / 'oscar/bin' / version).mkdir(parents=True)
         (Path(tree) / 'oscar/apps.conf').write_text('webb3 oscar-webb3 native 800x640 files,network webb3\n')
         run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
@@ -832,16 +834,38 @@ def webb3_disk():
     machine.until('the message', lambda: server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands'))
     time.sleep(7)
     machine.shot(connection, 'sent')
+    # From the message box to Attach, then a file's name in its window, then on to Send.
+    machine.press(connection, 'tab', 'ret')
+    time.sleep(3)
+    machine.shot(connection, 'file-window')
+    machine.press(connection, *'note', 'dot', *'txt', 'ret')
+    time.sleep(3)
+    machine.shot(connection, 'attached')
+    machine.press(connection, 'tab', 'ret')
+    machine.until('the file', lambda: server.seen('POST', '/api/blobs'))
+    machine.until('the message with it', lambda: len(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')) > 1)
+    time.sleep(7)
+    machine.shot(connection, 'sent-file')
     end(machine, connection)
     server.done.set()
     server.shutdown()
     subprocess.run([sbin / 'e2fsck', '-fy', disk], capture_output=True)
-    sent = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')[0][2])
+    sends = server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')
+    sent = json.loads(sends[0][2])
     if sent['payload']['content'][0]['text'] != 'hi':
+        raise SystemExit(f'webb3-disk failed: sent {sent}; see {machine.log}')
+    uploaded = json.loads(server.seen('POST', '/api/blobs')[0][2])
+    if uploaded != {'mediaType': 'text/plain', 'data': base64.b64encode(b'from the disk').decode()}:
+        raise SystemExit(f'webb3-disk failed: uploaded {uploaded}; see {machine.log}')
+    sent = json.loads(sends[1][2])
+    if sent['payload']['content'] != [{'type': 'file', 'blob': 'feed', 'mediaType': 'text/plain', 'name': 'note.txt'}]:
         raise SystemExit(f'webb3-disk failed: sent {sent}; see {machine.log}')
     left = json.loads(on_disk('cat', f'{folder}/drafts.json') or 'null')
     if left != {'drafts': {}}:
         raise SystemExit(f'webb3-disk failed: once sent, the draft on the disk is {left}; see {machine.log}')
+    parts = json.loads(on_disk('cat', f'{folder}/draft-parts.json') or 'null')
+    if parts != {}:
+        raise SystemExit(f'webb3-disk failed: once sent, what the draft had on the disk is {parts}; see {machine.log}')
     print('webb3-disk: ok')
 
 

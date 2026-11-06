@@ -3,7 +3,7 @@ use oscar_text::TextSystem;
 use oscar_ui::{Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
 use oscar_webb3::{
     App, Disk, HEIGHT, MIN_HEIGHT, MIN_WIDTH, News, Request, Store, WIDTH,
-    api::{InboxItem, Item, Machine, Page, Permission, Session},
+    api::{Command, InboxItem, Item, Machine, Page, Permission, Session},
     endpoints::{Answer, Api},
     route::Route,
 };
@@ -118,9 +118,6 @@ fn shown_pictures(ui: &Ui<Headless>, app: &App) -> Vec<String> {
 }
 fn type_text(ui: &mut Ui<Headless>, text: &str) {
     ui.type_text(text);
-}
-fn menu_with(ui: &mut Ui<Headless>, row: &str) -> oscar_ui::AnyId {
-    ui.describe().into_iter().find(|i| i.role == Role::List && i.items.iter().any(|item| item.name == row)).expect(row).id
 }
 fn click(ui: &mut Ui<Headless>, name: &str) {
     let button = ui.find(Role::Button, name).unwrap_or_else(|| panic!("no button {name}"));
@@ -391,20 +388,23 @@ fn a_failed_send_comes_back_and_keeps_its_id() {
     let first = pump(&mut ui, &mut app);
     let [Request::Send { session, text, client_id: first_id }] = first.as_slice() else { panic!("{first:?}") };
     assert_eq!((session.as_str(), text.as_str()), ("a", "Hi there"));
-    let field = ui.find(Role::TextField, "Message").unwrap();
-    assert_eq!(field.value, "");
+    // The words stay until it's known they arrived.
+    assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "Hi there");
 
     app.news(&mut ui, News::SendFailed { session: "a".into(), client_id: first_id.clone(), why: "503".into() });
     ui.frame().unwrap();
     assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "Hi there");
-    assert!(has_label(&mut ui, "503"));
-    click(&mut ui, "Send");
+    assert!(has_label(&mut ui, "Delivery isn't confirmed. Your draft is kept."));
+    assert!(!ui.find(Role::Button, "Send").unwrap().enabled, "only Check delivery can send it again");
+    click(&mut ui, "Check delivery");
     let second = pump(&mut ui, &mut app);
-    let [Request::Send { client_id: second_id, .. }] = second.as_slice() else { panic!("{second:?}") };
+    let [Request::SendMessage { client_id: second_id, .. }] = second.as_slice() else { panic!("{second:?}") };
     assert_eq!(first_id, second_id);
 
     // Once sent, the same words are a new message.
     app.news(&mut ui, News::Sent { session: "a".into(), client_id: second_id.clone() });
+    ui.frame().unwrap();
+    assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "");
     type_text(&mut ui, "Hi there");
     pump(&mut ui, &mut app);
     click(&mut ui, "Send");
@@ -420,8 +420,9 @@ fn stop_and_send_follow_what_the_task_allows() {
     row["control"]["can"]["send"] = json!(false);
     app.news(&mut ui, News::Session(Session::parse(&row).unwrap()));
     ui.frame().unwrap();
-    // Stop takes Send's place while it runs and the box is empty.
     assert!(ui.find(Role::Button, "Send").is_none());
+    assert!(ui.find(Role::TextField, "Message").is_none());
+    // Stop is only for what's going on.
     assert!(ui.find(Role::Button, "Stop").unwrap().enabled);
     click(&mut ui, "Stop");
     let requests = pump(&mut ui, &mut app);
@@ -509,28 +510,26 @@ fn a_new_task_needs_a_machine_a_folder_and_a_prompt() {
     ];
     app.news(&mut ui, lists(vec![], vec![], vec![], machines));
     click(&mut ui, "New task");
-    pump(&mut ui, &mut app);
+    let requests = pump(&mut ui, &mut app);
+    assert!(requests.contains(&Request::Folders("m1".into())), "the one online is chosen: {requests:?}");
     assert!(!ui.find(Role::Button, "Start").unwrap().enabled);
-    let machine_list = menu_with(&mut ui, "one");
-    ui.invoke(machine_list, Action::Choose(0));
-    assert_eq!(pump(&mut ui, &mut app), vec![Request::Folders("m1".into())]);
     app.news(&mut ui, News::Folders("m1".into(), vec!["/src/x".into()]));
     ui.frame().unwrap();
-    let folder_list = menu_with(&mut ui, "/src/x");
-    ui.invoke(folder_list, Action::Choose(0));
-    pump(&mut ui, &mut app);
-    let prompt = ui.find(Role::TextField, "What should it do?").unwrap();
-    ui.focus(prompt.id);
+    assert_eq!(ui.find(Role::TextField, "Folder").unwrap().value, "/src/x", "the likeliest folder");
     type_text(&mut ui, "Do it");
     pump(&mut ui, &mut app);
     click(&mut ui, "Start");
     let requests = pump(&mut ui, &mut app);
-    let [Request::Start(new)] = requests.as_slice() else { panic!("{requests:?}") };
+    let [Request::Api(Api::StartSession(new))] = requests.as_slice() else { panic!("{requests:?}") };
     assert_eq!(
         (new.machine.as_str(), new.harness.as_str(), new.folder.as_str(), new.prompt.as_str()),
         ("m1", "claude", "/src/x", "Do it")
     );
-    app.news(&mut ui, News::Started("new".into()));
+    let applied = json!({"id": "c", "kind": "startSession", "state": "applied", "sessionId": "new", "clientMessageId": new.client_id});
+    app.news(&mut ui, News::Answer(Answer::Command(Command::parse(&applied).unwrap())));
+    assert!(pump(&mut ui, &mut app).contains(&Request::Api(Api::Session("new".into()))));
+    let row = Session::parse(&session("new", 7, "New", "working")).unwrap();
+    app.news(&mut ui, News::Answer(Answer::Session(row)));
     let requests = pump(&mut ui, &mut app);
     assert!(requests.contains(&Request::Open("new".into())));
     assert!(requests.contains(&Request::Watch(Some("new".into()))));
@@ -830,7 +829,6 @@ fn an_ended_task_can_be_messaged_and_says_it_will_resume() {
     app.open_task(&mut ui, "a");
     pump(&mut ui, &mut app);
     assert!(has_label(&mut ui, "Sending will resume this task."));
-    assert!(ui.find(Role::Button, "Send").unwrap().enabled);
     assert!(ui.find(Role::TextField, "Message").unwrap().enabled);
     assert!(ui.find(Role::Button, "Stop").is_none());
     type_text(&mut ui, "Again");
@@ -849,7 +847,7 @@ fn a_subagent_that_ended_cannot_be_messaged() {
     app.news(&mut ui, lists(vec![row], vec![], vec![], vec![]));
     app.open_task(&mut ui, "a");
     pump(&mut ui, &mut app);
-    assert!(!ui.find(Role::Button, "Send").unwrap().enabled);
+    assert!(ui.find(Role::Button, "Send").is_none());
 }
 
 #[test]
@@ -940,7 +938,11 @@ fn a_draft_stays_with_its_task() {
     pump(&mut ui, &mut app);
     assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "for a");
     click(&mut ui, "Send");
-    assert!(matches!(pump(&mut ui, &mut app).as_slice(), [Request::Send { session, text, .. }] if session == "a" && text == "for a"));
+    let requests = pump(&mut ui, &mut app);
+    let [Request::Send { session, text, client_id }] = requests.as_slice() else { panic!("{requests:?}") };
+    assert_eq!((session.as_str(), text.as_str()), ("a", "for a"));
+    app.news(&mut ui, News::Sent { session: "a".into(), client_id: client_id.clone() });
+    ui.frame().unwrap();
     assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "");
     app.open_task(&mut ui, "b");
     pump(&mut ui, &mut app);
@@ -978,17 +980,17 @@ fn a_link_to_a_task_no_list_has_asks_after_it() {
     app.news(&mut ui, page(vec![agent("i", 1, "[child](#/s/sub)")], false));
     let requests = use_control(&mut ui, &mut app, "child");
     assert!(requests.contains(&Request::Api(Api::Session("sub".into()))), "{requests:?}");
-    assert!(!ui.find(Role::Button, "Send").unwrap().enabled);
+    assert!(ui.find(Role::Button, "Send").is_none());
     let row = with(session("sub", 9, "Sub", "done"), json!({"parentId": "a"}));
     app.news(&mut ui, News::Answer(Answer::Session(Session::parse(&row).unwrap())));
     ui.frame().unwrap();
     assert!(has_label(&mut ui, "#9 Sub"));
-    assert!(ui.find(Role::Button, "Send").unwrap().enabled);
+    assert!(ui.find(Role::Button, "Send").is_some());
     // A refresh that doesn't list it leaves the page as it is.
     app.news(&mut ui, lists(vec![session("a", 1, "First", "done")], vec![], vec![], vec![]));
     ui.frame().unwrap();
     assert!(has_label(&mut ui, "#9 Sub"));
-    assert!(ui.find(Role::Button, "Send").unwrap().enabled);
+    assert!(ui.find(Role::Button, "Send").is_some());
 }
 
 #[test]
@@ -1394,7 +1396,9 @@ fn a_draft_comes_back_after_a_restart_and_a_sent_one_does_not() {
     pump(&mut ui, &mut app);
     assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "half a thought");
     click(&mut ui, "Send");
-    pump(&mut ui, &mut app);
+    let requests = pump(&mut ui, &mut app);
+    let [Request::Send { client_id, .. }] = requests.as_slice() else { panic!("{requests:?}") };
+    app.news(&mut ui, News::Sent { session: "a".into(), client_id: client_id.clone() });
     wait(&mut ui, &mut app, 500);
 
     let (mut ui, mut app) = opened_on(&files);
@@ -1475,11 +1479,12 @@ fn new_tasks_form_comes_back_too_and_goes_once_it_starts() {
     pump(&mut ui, &mut app);
     assert_eq!(ui.find(Role::TextField, "What should it do?").unwrap().value, "Do it");
     assert_eq!(ui.find(Role::TextField, "Folder").unwrap().value, "/src");
-    let list = menu_with(&mut ui, "one");
-    ui.invoke(list, Action::Choose(0));
-    pump(&mut ui, &mut app);
     assert!(ui.find(Role::Button, "Start").unwrap().enabled, "as ready as it was");
-    app.news(&mut ui, News::Started("new".into()));
+    click(&mut ui, "Start");
+    let requests = pump(&mut ui, &mut app);
+    let [Request::Api(Api::StartSession(new))] = requests.as_slice() else { panic!("{requests:?}") };
+    let applied = json!({"id": "c", "kind": "startSession", "state": "applied", "sessionId": "new", "clientMessageId": new.client_id});
+    app.news(&mut ui, News::Answer(Answer::Command(Command::parse(&applied).unwrap())));
     pump(&mut ui, &mut app);
     wait(&mut ui, &mut app, 500);
     let (mut ui, mut app) = opened_on(&files);

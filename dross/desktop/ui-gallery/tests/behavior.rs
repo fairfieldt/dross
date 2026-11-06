@@ -1731,3 +1731,76 @@ mod reading_direction_in_fields {
         assert!(ui.get(field).unwrap().text().starts_with('x'));
     }
 }
+
+#[test]
+fn a_grid_row_that_is_hidden_takes_no_cell_and_the_rest_stay_in_their_columns() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let grid = ui.add(root, oscar_ui::widgets::Grid::new(2));
+    for name in ["first", "one"] {
+        ui.add(grid, Label::plain(name));
+    }
+    let (second, two) = (ui.add(grid, Label::plain("second")), ui.add(grid, Label::plain("two")));
+    for name in ["third", "three"] {
+        ui.add(grid, Label::plain(name));
+    }
+    ui.frame().unwrap();
+    let rect_of = |ui: &mut Ui<Headless>, name: &str| ui.find(Role::Label, name).unwrap().rect;
+    let (before, row_three) = (rect_of(&mut ui, "second").y, rect_of(&mut ui, "third"));
+    ui.set_visible(second, false);
+    ui.set_visible(two, false);
+    ui.frame().unwrap();
+    assert_eq!(rect_of(&mut ui, "third").y, before, "it moves up");
+    assert_eq!(rect_of(&mut ui, "three").y, before);
+    assert_eq!(rect_of(&mut ui, "third").x, row_three.x);
+    assert_eq!(rect_of(&mut ui, "three").x, rect_of(&mut ui, "one").x, "and stays in its column");
+}
+
+#[test]
+fn a_scroll_with_a_limit_is_as_tall_as_its_child_up_to_that_with_a_bar_only_past_it() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new().at_most(40));
+    let column = ui.add(scroll, Column::new());
+    ui.add(column, Label::plain("one"));
+    ui.frame().unwrap();
+    let full = ui.find(Role::Label, "one").unwrap().rect;
+    let area = ui.describe().into_iter().find(|info| info.role == Role::ScrollArea).unwrap();
+    assert_eq!(area.rect.h, full.h, "no more than it needs");
+    assert_eq!(full.w, area.rect.w, "with no bar");
+    for _ in 0..10 {
+        ui.add(column, Label::plain("more"));
+    }
+    ui.frame().unwrap();
+    let area = ui.describe().into_iter().find(|info| info.role == Role::ScrollArea).unwrap();
+    assert_eq!(area.rect.h, 40, "no more than it's allowed");
+    assert!(ui.find(Role::Label, "one").unwrap().rect.w < area.rect.w, "with room for its bar");
+    assert_ne!(area.value, "0/0", "and somewhere to go");
+}
+
+#[test]
+fn a_select_reports_its_options_and_which_can_be_chosen() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let select = ui.add(root, oscar_ui::widgets::Select::new(m::name(), vec!["a".into(), "b".into()]));
+    ui.update(select, |select, _| {
+        select.set_option_enabled(1, false);
+        select.set_chosen(Some(0));
+    });
+    ui.frame().unwrap();
+    let info = ui.describe().into_iter().find(|info| info.role == Role::Select).unwrap();
+    let got: Vec<(&str, bool, bool)> = info.items.iter().map(|item| (item.name.as_str(), item.enabled, item.state.selected)).collect();
+    assert_eq!(got, [("a", true, true), ("b", false, false)]);
+}
+
+#[test]
+fn a_column_with_a_limit_keeps_its_children_to_it_in_the_middle_of_what_it_has() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let column = ui.add(root, Column::new().most_width(200));
+    ui.add(column, TextArea::field().label(m::name()));
+    ui.frame().unwrap();
+    let field = ui.find(Role::TextField, &ui.intl().format(&m::name())).unwrap().rect;
+    assert_eq!(field.w, 200);
+    assert_eq!(field.x, (WIDTH as i32 - 200) / 2);
+}

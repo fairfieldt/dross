@@ -1,22 +1,18 @@
 //! A task's page: its heading, its conversation, what it's waiting on, and the message box.
 use alloc::{string::{String, ToString}, vec::Vec};
-use super::{MAX_INPUT, QUIET, Shared, questions::QuestionForm, transcript_view::TranscriptView, truncated};
+use super::{QUIET, Shared, composer::{Attachment, Composer}, questions::QuestionForm, transcript_view::TranscriptView, truncated};
 use crate::api::{Permission, Session};
 use crate::endpoints::{Answer, Answers, Api};
 use crate::net::{News, Request};
-use crate::pending;
 use crate::route::Route;
-use crate::rules::{self, composer, machine_color};
+use crate::rules::{self, machine_color};
 use crate::{m, words};
 use oscar_text::{Truncate, clean};
 use oscar_ui::{
-    Alert, Answer as Said, AnyId, Backend, Event, Id, OpenDialog, Ui,
-    widgets::{Align, Button, Column, Label, MenuButton, MenuEntry, MenuItem, Row, Stack, TextArea},
+    Alert, Answer as Said, Backend, Event, Id, OpenDialog, Ui,
+    widgets::{Align, Button, Column, Label, MenuButton, MenuEntry, MenuItem, Row, Stack},
 };
 use serde_json::Value;
-
-/// After a send, Stop waits this long, so that a double press can't stop what was just sent.
-const STOP_GUARD: u64 = 600_000_000;
 
 // What the task's menu says. Only this menu's window has these.
 const COMMAND_FIND: u32 = 0x5740_0001;
@@ -33,15 +29,6 @@ struct Allow {
     kind: String,
 }
 
-/// A message on its way. It's kept after a failure, so that sending the same words again is the same message: the
-/// server treats the two as one.
-struct Sending {
-    session: String,
-    text: String,
-    client_id: String,
-    failed: bool,
-}
-
 pub(super) struct TaskPage {
     page: Id<Column>,
     heading: Id<Label>,
@@ -51,30 +38,16 @@ pub(super) struct TaskPage {
     origin: Id<Button>,
     pub(super) view: TranscriptView,
     asks: Id<Column>,
-    input: Id<TextArea>,
-    send: Id<Button>,
-    stop: Id<Button>,
+    composer: Composer,
     /// The permissions on the strip, in order, with the questions each asks.
     ask_ids: Vec<String>,
     ask_forms: Vec<QuestionForm>,
     ask_choices: Vec<(Id<Button>, Allow)>,
     ask_rows: Vec<Id<Column>>,
-    resume_note: Option<Id<Label>>,
-    sending: Vec<Sending>,
-    /// Until when Stop waits, after a send.
-    stop_guard: Option<u64>,
-    /// The Stop that was sent, by its client id, to know when it's done with.
-    stopping: Option<String>,
     /// Asking whether to delete a VM along with its task.
     archiving: Option<OpenDialog>,
     /// It's showing Webb's chat, whose heading is its name.
     webb_chat: bool,
-}
-
-/// Shows one or the other, in the same place.
-fn swap<B: Backend, A: Into<AnyId>, C: Into<AnyId>>(ui: &mut Ui<B>, show: A, hide: C) {
-    ui.set_visible(hide, false);
-    ui.set_visible(show, true);
 }
 
 /// A count as few characters as it can be.
@@ -185,12 +158,7 @@ impl TaskPage {
         ui.set_visible(origin, false);
         let view = TranscriptView::build(ui, task);
         let asks = ui.add(task, Column::new().gap(4));
-        let compose = ui.add(task, Row::new().gap(4).align(Align::Stretch));
-        let input = ui.add(compose, TextArea::lines(2, 6).label(m::message()).submit_on_enter().max_bytes(MAX_INPUT));
-        ui.set_flex(input, 1);
-        let send = ui.add(compose, Button::new(m::send()));
-        let stop = ui.add(compose, Button::new(m::stop()));
-        ui.set_visible(stop, false);
+        let composer = Composer::build(ui, task);
         Self {
             page: task,
             heading,
@@ -199,17 +167,11 @@ impl TaskPage {
             origin,
             view,
             asks,
-            input,
-            send,
-            stop,
+            composer,
             ask_ids: Vec::new(),
             ask_forms: Vec::new(),
             ask_choices: Vec::new(),
             ask_rows: Vec::new(),
-            resume_note: None,
-            sending: Vec::new(),
-            stop_guard: None,
-            stopping: None,
             archiving: None,
             webb_chat: false,
         }
@@ -244,14 +206,11 @@ impl TaskPage {
         if self.ask_forms.iter_mut().any(|form| form.handle(ui, shared, event)) {
             return true;
         }
+        if self.composer.handle(ui, shared, event) {
+            self.show_sent(ui, shared);
+            return true;
+        }
         match event {
-            Event::Activated(id) if id == self.send => self.send_message(ui, shared),
-            Event::Submitted(id) if id == self.input => self.send_message(ui, shared),
-            Event::Activated(id) if id == self.stop => self.interrupt(ui, shared),
-            Event::Changed(id) if id == self.input => {
-                self.keep_draft(ui, shared);
-                self.update_composer(ui, shared);
-            }
             Event::Activated(id) if id == self.origin => {
                 let session = self.view.session();
                 if let Some(id) = session.and_then(|s| s.launched_by.as_ref().or(s.parent_id.as_ref())) {
@@ -278,7 +237,7 @@ impl TaskPage {
                     self.take_restored(ui, shared);
                 }
                 if self.view.take_find_closed() {
-                    ui.focus(self.input);
+                    ui.focus(self.composer.input());
                 }
                 return used;
             }
@@ -327,49 +286,29 @@ impl TaskPage {
         }
     }
 
-    /// Words of a send that was taken back go in the message box, before what's there.
+    /// A send that was taken back goes in the message box, before what's there.
     fn take_restored<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
-        let Some(words) = self.view.take_restored() else { return };
-        let Some(id) = self.open_id().map(str::to_string) else { return };
-        let there = ui.get(self.input).map_or(String::new(), |input| input.text());
-        let text = if there.trim().is_empty() { words } else { format!("{words}\n\n{there}") };
-        ui.update(self.input, |input, cx| input.set_text(cx, &text));
-        shared.store.set_draft(&id, &text);
-        self.update_composer(ui, shared);
+        if let Some(send) = self.view.take_restored() {
+            let files = send.content().iter().filter_map(Attachment::from_part).collect();
+            self.composer.restore(ui, shared, &send.text(), files);
+        }
+    }
+
+    /// What the message box has just sent shows as on its way.
+    fn show_sent<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        while let Some(sent) = self.composer.take_sent() {
+            if self.open_id() == Some(sent.session.as_str()) {
+                self.view.sending(ui, shared, sent.payload, &sent.client_id);
+            }
+        }
     }
 
     /// What's only about the open task.
     pub(super) fn take_news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: News) {
-        match news {
-            News::Sent { client_id, .. } => self.sending.retain(|sending| sending.client_id != client_id),
-            News::SendFailed { session, client_id, why } => {
-                self.view.send_failed(ui, shared, &client_id);
-                // The words go back in their task's box, unless the user has started on something else.
-                if let Some(sending) = self.sending.iter_mut().find(|sending| sending.client_id == client_id) {
-                    sending.failed = true;
-                    let text = sending.text.clone();
-                    if self.view.open_id() == Some(session.as_str()) {
-                        let empty = ui.get(self.input).is_some_and(|i| i.text().is_empty());
-                        if empty {
-                            ui.update(self.input, |input, cx| input.set_text(cx, &text));
-                            shared.store.set_draft(&session, &text);
-                        }
-                    } else if shared.store.draft(&session).is_none() {
-                        shared.store.set_draft(&session, &text);
-                    }
-                }
-                shared.say_plain(ui, &why);
-                self.update_composer(ui, shared);
-            }
-            news => {
-                let command = matches!(news, News::Command(_));
-                self.view.take_news(ui, shared, news);
-                self.take_restored(ui, shared);
-                if command {
-                    self.update_composer(ui, shared);
-                }
-            }
-        }
+        self.composer.news(ui, shared, &news);
+        self.view.take_news(ui, shared, news);
+        self.take_restored(ui, shared);
+        self.show_sent(ui, shared);
     }
 
     /// What everyone hears.
@@ -380,8 +319,13 @@ impl TaskPage {
         {
             return;
         }
+        self.composer.news(ui, shared, news);
+        if let News::SendFailed { client_id, .. } | News::SendRefused { client_id, .. } = news {
+            self.view.send_failed(ui, shared, client_id);
+        }
         self.view.news(ui, shared, news);
         self.take_restored(ui, shared);
+        self.show_sent(ui, shared);
         match news {
             News::Lists { .. } => {
                 self.update_open_task(ui, shared);
@@ -395,15 +339,12 @@ impl TaskPage {
     }
 
     pub(super) fn wake_at(&self) -> Option<u64> {
-        [self.view.wake_at(), self.stop_guard].into_iter().flatten().min()
+        [self.view.wake_at(), self.composer.wake_at()].into_iter().flatten().min()
     }
 
     pub(super) fn tick<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, now: u64) {
         self.view.tick(ui, shared, now);
-        if self.stop_guard.is_some_and(|at| at <= now) {
-            self.stop_guard = None;
-            self.update_composer(ui, shared);
-        }
+        self.composer.tick(ui, shared, now);
     }
 
     pub(super) fn set_showing<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, showing: bool) {
@@ -414,18 +355,11 @@ impl TaskPage {
         self.view.focus_changed(ui, shared);
     }
 
-    fn keep_draft<B: Backend>(&self, ui: &Ui<B>, shared: &mut Shared) {
-        if let Some(id) = self.open_id() {
-            let text = ui.get(self.input).map_or(String::new(), |input| input.text().to_string());
-            shared.store.set_draft(id, &text);
-        }
-    }
-
     /// Closes the open task, which nothing shows any more. Its draft stays with it.
     pub(super) fn leave<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         if self.open_id().is_some() {
             self.view.leave(ui, shared);
-            ui.update(self.input, |input, cx| input.set_text(cx, ""));
+            self.composer.leave(ui);
         }
     }
 
@@ -447,19 +381,15 @@ impl TaskPage {
         }
         self.leave(ui, shared);
         self.view.open(ui, shared, id, item);
-        self.stopping = None;
-        self.stop_guard = None;
-        if let Some(draft) = shared.store.draft(id) {
-            ui.update(self.input, |input, cx| input.set_text(cx, draft));
-        }
+        self.composer.open(ui, shared, id);
         self.update_open_task(ui, shared);
         self.update_asks(ui, shared);
-        ui.focus(self.input);
+        ui.focus(self.composer.input());
     }
 
     /// Gives the keyboard to the message box.
     pub(super) fn take_keyboard<B: Backend>(&self, ui: &mut Ui<B>) {
-        ui.focus(self.input);
+        ui.focus(self.composer.input());
     }
 
     /// The open task's heading and what can be done to it.
@@ -500,47 +430,7 @@ impl TaskPage {
             MenuEntry::Item(MenuItem::new(if archived { m::unarchive() } else { m::archive() }, COMMAND_ARCHIVE)),
         ];
         ui.update(self.menu, |menu, cx| menu.set_entries(cx, entries));
-        let resumes = session.map(|s| composer(s, false)).is_some_and(|r| r.resume);
-        match self.resume_note {
-            Some(note) if !resumes => {
-                ui.remove(note);
-                self.resume_note = None;
-            }
-            None if resumes => self.resume_note = Some(ui.add(self.asks, Label::new(m::will_resume()).color(QUIET))),
-            _ => {}
-        }
-        self.update_composer(ui, shared);
-    }
-
-    /// What the message box offers. Stop takes Send's place while the task is running and the box is empty.
-    fn update_composer<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
-        let session = self.view.session();
-        let rules = session.map(|s| composer(s, false));
-        let can_send = rules.is_some_and(|r| r.can_send);
-        let empty = ui.get(self.input).is_none_or(|input| input.text().trim().is_empty());
-        let running = session.is_some_and(|s| s.state == "running");
-        let on_its_way = self.sending.iter().any(|s| !s.failed && Some(s.session.as_str()) == self.open_id());
-        let commands = self.view.commands();
-        let stop = self.stopping.as_ref().and_then(|id| commands.iter().find(|c| c.client_message_id.as_ref() == Some(id)));
-        if let Some(stop) = stop.filter(|stop| matches!(stop.state.as_str(), "failed" | "expired")) {
-            let said = match &stop.error {
-                Some(why) if !why.is_empty() => m::couldnt_stop_because(why.as_str()),
-                _ => m::couldnt_stop(),
-            };
-            shared.say(ui, said);
-            self.stopping = None;
-        }
-        let stop = self.stopping.as_ref().and_then(|id| commands.iter().find(|c| c.client_message_id.as_ref() == Some(id)));
-        let pending_stop = session.zip(stop).is_some_and(|(session, stop)| pending::stop_pending(session, commands, stop));
-        let can_stop = rules.is_some_and(|r| r.can_interrupt) && !pending_stop && self.stop_guard.is_none();
-        ui.set_enabled(self.send, can_send);
-        ui.set_enabled(self.input, can_send);
-        ui.set_enabled(self.stop, can_stop);
-        if running && empty && !on_its_way {
-            swap(ui, self.stop, self.send);
-        } else {
-            swap(ui, self.send, self.stop);
-        }
+        self.composer.set_session(ui, shared, session);
     }
 
     /// Permissions the open task is waiting on with no questions, above its message box. Those with questions are answered
@@ -579,39 +469,6 @@ impl TaskPage {
                 }
             }
             self.ask_rows.push(row);
-        }
-    }
-
-    fn send_message<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
-        let Some(session) = self.view.session() else { return };
-        if !composer(session, false).can_send {
-            return;
-        }
-        let Some(id) = self.open_id().map(str::to_string) else { return };
-        let Some(text) = ui.get(self.input).map(|i| i.text().to_string()) else { return };
-        if text.trim().is_empty() {
-            return;
-        }
-        let again = self.sending.iter().find(|s| s.failed && s.session == id && s.text == text).map(|s| s.client_id.clone());
-        let client_id = again.unwrap_or_else(|| shared.new_id());
-        // Only this one is to be sent as a retry now: others of this task were given up on.
-        self.sending.retain(|s| !(s.failed && s.session == id));
-        self.sending.push(Sending { session: id.clone(), text: text.clone(), client_id: client_id.clone(), failed: false });
-        ui.update(self.input, |input, cx| input.set_text(cx, ""));
-        shared.store.set_draft(&id, "");
-        shared.say_plain(ui, "");
-        self.view.send(ui, shared, &text, client_id);
-        self.stop_guard = Some(ui.backend().now() + STOP_GUARD);
-        self.update_composer(ui, shared);
-    }
-
-    fn interrupt<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
-        if let Some(session) = self.open_id().map(str::to_string) {
-            let client_id = shared.new_id();
-            self.stopping = Some(client_id.clone());
-            self.stop_guard = Some(ui.backend().now() + STOP_GUARD);
-            shared.ask(Request::Interrupt { session, client_id });
-            self.update_composer(ui, shared);
         }
     }
 }

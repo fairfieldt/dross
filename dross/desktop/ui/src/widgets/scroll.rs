@@ -28,6 +28,8 @@ pub struct Scroll {
     going: Option<u32>,
     /// What shows where a short child leaves room.
     background: Option<u32>,
+    /// The most height it takes, if it's only to scroll when its child needs more.
+    most: Option<u32>,
     reports: bool,
 }
 impl Scroll {
@@ -45,12 +47,18 @@ impl Scroll {
             anchor_into: 0,
             going: None,
             background: None,
+            most: None,
             reports: false,
         }
     }
     /// The color behind a child too short to fill the view.
     pub fn background(mut self, color: u32) -> Self {
         self.background = Some(color);
+        self
+    }
+    /// Takes no more height than this, and only as much as its child needs. Its bar shows only when that's more.
+    pub fn at_most(mut self, height: u32) -> Self {
+        self.most = Some(height);
         self
     }
     /// Stays at the end as content grows, unless the user scrolled away, as a transcript does.
@@ -158,6 +166,9 @@ impl Scroll {
         x >= start && x < start + self.bar_width as i32
     }
 }
+fn proposal_of(width: Option<u32>) -> Proposal {
+    Proposal { width, height: None }
+}
 impl Default for Scroll {
     fn default() -> Self {
         Self::new()
@@ -173,21 +184,26 @@ impl Widget for Scroll {
                 height: 0,
             };
         };
+        if let Some(most) = self.most {
+            let whole = cx.measure_child(child, proposal_of(proposal.width));
+            if whole.height <= most {
+                self.bar_width = 0;
+                return Size {
+                    width: whole.width,
+                    height: proposal.height.map_or(whole.height, |h| whole.height.min(h)),
+                };
+            }
+        }
         let width = proposal.width.map(|w| w.saturating_sub(self.bar_width));
         // Rewrapping moves everything, so this must be noted before the child rewraps.
         if width.is_some_and(|w| w != self.child_width) && self.child_width != 0 {
             self.hold_position(cx);
         }
-        let size = cx.measure_child(
-            child,
-            Proposal {
-                width,
-                height: None,
-            },
-        );
+        let size = cx.measure_child(child, proposal_of(width));
+        let tall = self.most.map_or(size.height, |most| size.height.min(most));
         Size {
             width: size.width + self.bar_width,
-            height: proposal.height.map_or(size.height, |h| size.height.min(h)),
+            height: proposal.height.map_or(tall, |h| tall.min(h)),
         }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
@@ -236,6 +252,9 @@ impl Widget for Scroll {
         let x = self.bar_x(w);
         if let Some(color) = self.background {
             cx.fill(Rect::new(0, 0, w, h), color);
+        }
+        if self.bar_width == 0 {
+            return;
         }
         let (face, shadow) = (cx.theme().face, cx.theme().shadow);
         cx.bevel(Rect::new(x, 0, self.bar_width, h), shadow, true);

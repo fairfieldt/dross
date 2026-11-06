@@ -23,7 +23,7 @@ use oscar_ui::{
 use serde_json::{Value, json};
 
 /// How wide a conversation gets, however wide the window.
-const MAX_LINE: u32 = 780;
+pub(super) const MAX_LINE: u32 = 780;
 /// How many items a conversation keeps while its end is on show. Past this, the oldest go as new ones come, and scrolling
 /// up brings them back. A frame of text costs about the same here as at 400: `examples/cost.rs`, with `live`.
 const MAX_ENTRIES: usize = 2000;
@@ -294,7 +294,7 @@ pub(super) struct TranscriptView {
     /// A picture that's been enlarged.
     enlarged: Option<OpenDialog>,
     /// Words of a send that was taken back, for the message box.
-    restored: Option<String>,
+    restored: Option<Command>,
     find_was_closed: bool,
 }
 
@@ -362,18 +362,13 @@ impl TranscriptView {
         self.thread.as_ref().and_then(|t| t.session.as_ref())
     }
 
-    /// The commands of the open session, newest first.
-    pub(super) fn commands(&self) -> &[Command] {
-        self.thread.as_ref().map_or(&[], |t| &t.commands)
-    }
-
     /// Whether Find has just closed, once, so that the keyboard can go back where it was.
     pub(super) fn take_find_closed(&mut self) -> bool {
         core::mem::take(&mut self.find_was_closed)
     }
 
     /// Words of a send taken back, once, for the message box.
-    pub(super) fn take_restored(&mut self) -> Option<String> {
+    pub(super) fn take_restored(&mut self) -> Option<Command> {
         self.restored.take()
     }
 
@@ -880,24 +875,30 @@ impl TranscriptView {
         }
     }
 
-    /// Sends a message to the open session, which shows as on its way at once, and the view goes back to its end.
+    /// Sends a message of only words to the open session.
     pub(super) fn send<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, words: &str, client_id: String) {
+        let Some(session) = self.open_id().map(str::to_string) else { return };
+        shared.ask(Request::Send { session, text: words.to_string(), client_id: client_id.clone() });
+        self.sending(ui, shared, json!({"content": [{"type": "text", "text": words}], "delivery": "auto"}), &client_id);
+    }
+
+    /// A message to the open session shows as on its way at once, and the view goes back to its end. `payload` is what's sent.
+    pub(super) fn sending<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, payload: Value, client_id: &str) {
         let Some(thread) = &mut self.thread else { return };
         let session = thread.id.clone();
-        thread.commands.retain(|c| !(c.id.starts_with(LOCAL) && c.client_message_id.as_deref() == Some(client_id.as_str())));
+        thread.commands.retain(|c| !(c.id.starts_with(LOCAL) && c.client_message_id.as_deref() == Some(client_id)));
         // Without a clock, nothing already in the transcript can count as its copy.
         let created_at = shared.now().unwrap_or(i64::MAX / 2);
         let local = json!({
             "id": format!("{LOCAL}{client_id}"), "sessionId": session, "kind": "send", "state": "queued", "clientMessageId": client_id,
-            "payload": {"content": [{"type": "text", "text": words}], "delivery": "auto"}, "createdAt": created_at,
+            "payload": payload, "createdAt": created_at,
         });
         thread.commands.extend(Command::parse(&local));
-        shared.ask(Request::Send { session, text: words.to_string(), client_id });
         self.sends_changed(ui, shared);
         ui.update(self.scroll, |scroll, cx| scroll.scroll_to(cx, u32::MAX));
     }
 
-    /// A send didn't get to the server: its row goes, as its words go back to the message box.
+    /// It didn't arrive, or isn't known to have.
     pub(super) fn send_failed<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, client_id: &str) {
         let Some(thread) = &mut self.thread else { return };
         thread.commands.retain(|c| !(c.id.starts_with(LOCAL) && c.client_message_id.as_deref() == Some(client_id)));
@@ -924,7 +925,7 @@ impl TranscriptView {
             c.kind == "send" && c.state == "canceled" && c.client_message_id.as_ref().is_some_and(|id| thread.restoring.contains(id))
         });
         if let Some(send) = restored {
-            self.restored = Some(send.text());
+            self.restored = Some(send.clone());
             if let Some(id) = &send.client_message_id {
                 let id = id.clone();
                 thread.restoring.remove(&id);

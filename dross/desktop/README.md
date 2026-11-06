@@ -194,7 +194,7 @@ ui-native/test-qemu.py --disk-desktop  # a desktop with only the core in its boo
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server that answers as a task writes; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-servers  # a key typed into Settings takes it to a second server, over TLS; also needs openssl
-ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot; also needs debugfs
+ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot and attaching a file from the disk; also needs debugfs
 ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl
 ui-native/test-qemu.py --webb3-net  # its network thread against a server that fails each way it can; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-net-tls  # the same over TLS; also needs openssl
