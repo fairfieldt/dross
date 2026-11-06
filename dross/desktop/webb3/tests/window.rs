@@ -4,6 +4,7 @@ use oscar_ui::{Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui
 use oscar_webb3::{
     App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, News, Request, WIDTH,
     api::{InboxItem, Item, Machine, Page, Permission, Session},
+    route::Route,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -686,4 +687,63 @@ fn a_table_and_emoji_in_a_message_read_as_they_should() {
     ui.input(Input::Key { key: Key::Character('a'), mods: Mods(Mods::CTRL) });
     ui.input(Input::Key { key: Key::Character('c'), mods: Mods(Mods::CTRL) });
     assert!(ui.clipboard().ends_with("Done ✅\n\nName\tResult\none\tok → yes"), "{:?}", ui.clipboard());
+}
+
+#[test]
+fn each_section_keeps_what_was_open_in_it() {
+    let (mut ui, mut app) = opened();
+    let items = vec![json!({"id": "m", "kind": "message", "text": "FYI", "seenAt": 1})];
+    app.news(&mut ui, lists(vec![session("a", 1, "First", "waiting")], items, vec![], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Inbox (1)");
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(None));
+    app.open_inbox_item(&mut ui, "m");
+    pump(&mut ui, &mut app);
+    // Back in Tasks the task is as it was, with nothing asked of the server.
+    click(&mut ui, "Tasks");
+    assert_eq!(pump(&mut ui, &mut app), vec![]);
+    assert_eq!(app.route(), &Route::task("a"));
+    // A section's button does nothing while it's showing.
+    click(&mut ui, "Tasks");
+    assert_eq!(pump(&mut ui, &mut app), vec![]);
+    assert_eq!(app.route(), &Route::task("a"));
+    click(&mut ui, "Inbox (1)");
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("m".into())));
+}
+
+#[test]
+fn back_and_forward_walk_where_the_window_has_been() {
+    let (mut ui, mut app) = opened();
+    let items = vec![json!({"id": "m", "kind": "message", "text": "FYI", "seenAt": 1})];
+    app.news(&mut ui, lists(vec![session("a", 1, "First", "waiting")], items, vec![], vec![]));
+    app.open_task(&mut ui, "a");
+    app.open_inbox_item(&mut ui, "m");
+    let key = |key, mods| Event::UnhandledKey { key, mods: Mods(mods) };
+    app.handle(&mut ui, key(Key::Left, Mods::ALT));
+    assert_eq!(app.route(), &Route::task("a"));
+    app.handle(&mut ui, key(Key::Right, Mods::ALT));
+    assert_eq!(app.route(), &Route::Inbox(Some("m".into())));
+}
+
+#[test]
+fn closing_what_is_open_leaves_the_section_at_its_list() {
+    let (mut ui, mut app) = opened();
+    let items = vec![json!({"id": "m", "kind": "message", "text": "FYI", "seenAt": 1})];
+    app.news(&mut ui, lists(vec![], items, vec![], vec![]));
+    app.open_inbox_item(&mut ui, "m");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Replied);
+    assert_eq!(app.route(), &Route::Inbox(None));
+}
+
+#[test]
+fn a_link_to_a_section_not_built_yet_is_copied() {
+    let (mut ui, mut app) = one_task();
+    app.news(&mut ui, page(vec![agent("i", 1, "[settings](#/settings/webb)")], false));
+    use_control(&mut ui, &mut app, "settings");
+    assert_eq!(ui.clipboard(), "#/settings/webb");
+    assert_eq!(app.route(), &Route::task("a"));
 }

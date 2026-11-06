@@ -119,7 +119,7 @@ fn main(bootstrap: Handle) -> i32 {
         if app.closed {
             return 0;
         }
-        let event = match ui.wait(u64::MAX) {
+        let event = match ui.wait(app.wake_at()) {
             Ok(event) => event,
             Err(e) => {
                 println!("lost the window server: {e:?}");

@@ -32,13 +32,14 @@ fn main() {
                 let waiting = sessions.iter().filter(|s| s.lifecycle == Lifecycle::Waiting).count();
                 println!("lists: {} tasks ({waiting} waiting), {} inbox, {} permissions, {} machines ({} online)",
                     sessions.len(), inbox.len(), permissions.len(), machines.len(), machines.iter().filter(|m| m.online).count());
-                if opened.is_none() && args.get(3).is_none_or(|a| a != "start") {
-                    if let Some(first) = sessions.iter().find(|s| s.lifecycle == Lifecycle::Working).or(sessions.first()) {
-                        println!("opening {}", first.number);
-                        opened = Some(first.id.clone());
-                        net.request(Request::Open(first.id.clone()));
-                        net.request(Request::Watch(Some(first.id.clone())));
-                    }
+                if opened.is_none()
+                    && args.get(3).is_none_or(|a| a != "start")
+                    && let Some(first) = sessions.iter().find(|s| s.lifecycle == Lifecycle::Working).or(sessions.first())
+                {
+                    println!("opening {}", first.number);
+                    opened = Some(first.id.clone());
+                    net.request(Request::Open(first.id.clone()));
+                    net.request(Request::Watch(Some(first.id.clone())));
                 }
                 if args.get(3).is_some_and(|a| a == "start") && !started {
                     started = true;
