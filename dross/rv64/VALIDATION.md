@@ -117,6 +117,27 @@ QEMU configurations passed again, and the physical board passed both UART
 receives and the complete suite. See the
 [PLIC completion specification](https://docs.riscv.org/reference/plic/plic-completion.html).
 
+### Firmware PCI inventory
+
+After the native acceptance run, stock U-Boot's `pci enum` initialized the
+PCIe link and switch. `pci 0` through `pci 7`, then `pci header 7.0.0`, found:
+
+- AMD display function `07:00.0`, vendor/device `1002:68f9`, subsystem
+  `1545:5450`, revision 0. Linux's
+  [Radeon PCI table](https://github.com/torvalds/linux/blob/master/include/drm/drm_pciids.h)
+  identifies this device as Cedar. The retail model is not independently
+  confirmed; Cedar appeared in the HD 5450 and several rebranded products.
+- HDMI audio function `07:00.1`, `1002:aa68`.
+- Display BAR0 at `0x2000000000`, size 256 MiB; register BAR2 at `0x70300000`.
+- ASMedia `1b21:2824` PCIe bridges and `1b21:1142` USB controller.
+
+The raw transcript is `results/rv64/unmatched-20261105/gpu-identify.log`.
+This is firmware enumeration, not Dross PCIe or GPU operation. Cedar is not
+supported by the existing Tahiti/Van Gogh initialization paths in `gpud`.
+Native display bring-up needs FU740 PCIe resources and device mappings plus
+Cedar display initialization; acceleration also needs a DMA/interrupt path
+and Cedar engine support. The present RV64 DMA-domain API returns NotFound.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB
