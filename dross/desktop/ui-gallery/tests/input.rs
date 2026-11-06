@@ -52,7 +52,7 @@ fn text() -> TextSystem {
         [
             "fonts/NotoSans-Regular.ttf",
             "fonts/NotoSansArabic-Regular.ttf",
-            "target/fonts/NotoSansCJKjp-Regular.otf",
+            "fonts/cjk/NotoSansCJKjp-Regular.otf",
         ]
         .into_iter()
         .map(font)
