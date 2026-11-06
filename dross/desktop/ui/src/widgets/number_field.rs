@@ -61,13 +61,13 @@ impl NumberField {
         self.step = step.max(1);
         self
     }
-    pub fn value(mut self, value: i64) -> Self {
+    pub fn with_value(mut self, value: i64) -> Self {
         self.value = Some(value.clamp(self.min, self.max));
         self.last = self.value;
         self
     }
     /// The number, if what's there is one. It's within the range, whatever's been typed so far.
-    pub fn get(&self) -> Option<i64> {
+    pub fn value(&self) -> Option<i64> {
         self.value
     }
     /// What it's showing, in the locale's digits.

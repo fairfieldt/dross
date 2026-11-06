@@ -257,14 +257,6 @@ impl IconView {
         self.mirrors = true;
         self
     }
-    /// Changes the picture. Call through `Ui::update`.
-    pub fn set_icon(&mut self, icon: Icon) {
-        self.icon = icon;
-    }
-    /// Changes the color. Call through `Ui::update`.
-    pub fn set_color(&mut self, color: u32) {
-        self.color = Some(color);
-    }
 }
 impl Widget for IconView {
     fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {

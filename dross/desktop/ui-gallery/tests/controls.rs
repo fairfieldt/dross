@@ -1424,9 +1424,9 @@ fn a_radio_group_reports_its_buttons() {
     let info = group(&mut ui);
     assert_eq!(info.value, "Save");
     assert_eq!(checked(&info), [false, true, false]);
-    assert_eq!(ui.get(id).unwrap().selected(), Some(1));
+    assert_eq!(ui.get(id).unwrap().chosen(), Some(1));
     ui.update(id, |g, _| g.set_chosen(Some(9)));
-    assert_eq!(ui.get(id).unwrap().selected(), None, "there's no such option");
+    assert_eq!(ui.get(id).unwrap().chosen(), None, "there's no such option");
 }
 
 #[test]
@@ -1615,7 +1615,7 @@ fn a_grid_without_flexible_columns_stays_inside_a_narrow_window() {
 fn slider(locale: &str) -> (Ui<Headless>, oscar_ui::Id<Slider>) {
     let mut ui = open(locale);
     let root = ui.root();
-    let id = ui.add(root, Slider::new(m::notes(), 0, 100).step(5).value(50));
+    let id = ui.add(root, Slider::new(m::notes(), 0, 100).step(5).with_value(50));
     ui.frame().unwrap();
     (ui, id)
 }
@@ -1651,7 +1651,7 @@ fn a_slider_moves_from_the_keyboard() {
     key(&mut ui, Key::Left);
     assert_eq!(drain(&mut ui), [], "already at the least");
     key(&mut ui, Key::End);
-    assert_eq!(ui.get(id).unwrap().get(), 100);
+    assert_eq!(ui.get(id).unwrap().value(), 100);
 }
 
 #[test]
@@ -1741,25 +1741,25 @@ fn number_info(ui: &mut Ui<Headless>) -> Info {
 #[test]
 fn a_number_field_stores_a_number() {
     let (mut ui, id, other) = number("en", NumberField::new(m::notes()));
-    assert_eq!(ui.get(id).unwrap().get(), None, "empty");
+    assert_eq!(ui.get(id).unwrap().value(), None, "empty");
     let info = ui.find(Role::NumberField, "Notes").unwrap();
     assert_eq!(info.value, "");
     typed(&mut ui, "1234");
-    assert_eq!(ui.get(id).unwrap().get(), Some(1234));
+    assert_eq!(ui.get(id).unwrap().value(), Some(1234));
     assert_eq!(ui.get(id).unwrap().text(), "1234");
     assert_eq!(number_info(&mut ui).value, "1234");
     assert!(drain(&mut ui).contains(&Event::Changed(id.into())));
     // Letters don't get in at all.
     typed(&mut ui, "x");
-    assert_eq!(ui.get(id).unwrap().get(), Some(1234));
+    assert_eq!(ui.get(id).unwrap().value(), Some(1234));
     assert_eq!(drain(&mut ui), []);
     // A separator in the middle is fine.
     typed(&mut ui, ",5");
-    assert_eq!(ui.get(id).unwrap().get(), Some(12345));
+    assert_eq!(ui.get(id).unwrap().value(), Some(12345));
     drain(&mut ui);
     // Leaving shows it the locale's way.
     ui.focus(other);
-    assert_eq!(ui.get(id).unwrap().get(), Some(12345));
+    assert_eq!(ui.get(id).unwrap().value(), Some(12345));
     assert_eq!(ui.get(id).unwrap().text(), "12,345");
     assert_eq!(drain(&mut ui), [], "the number didn't change");
     ui.frame().unwrap();
@@ -1770,13 +1770,13 @@ fn a_number_field_stores_a_number() {
 fn a_number_field_takes_the_locales_digits() {
     let (mut ui, id, other) = number("ar-EG", NumberField::new(m::notes()));
     typed(&mut ui, "\u{661}\u{662}\u{663}");
-    assert_eq!(ui.get(id).unwrap().get(), Some(123), "Arabic digits");
+    assert_eq!(ui.get(id).unwrap().value(), Some(123), "Arabic digits");
     ui.update(id, |f, cx| f.set_value(cx, 0));
     typed(&mut ui, "45");
-    assert_eq!(ui.get(id).unwrap().get(), Some(45), "Latin digits count too, after what was there");
+    assert_eq!(ui.get(id).unwrap().value(), Some(45), "Latin digits count too, after what was there");
     // It shows its number in this locale's digits, whichever were typed.
     ui.focus(other);
-    assert_eq!(ui.get(id).unwrap().get(), Some(45));
+    assert_eq!(ui.get(id).unwrap().value(), Some(45));
     assert_eq!(ui.get(id).unwrap().text(), "\u{664}\u{665}");
     // A large one, with its sign and separators, reads back as itself, so leaving it changes nothing.
     ui.update(id, |f, cx| f.set_value(cx, -1234567));
@@ -1786,25 +1786,25 @@ fn a_number_field_takes_the_locales_digits() {
     ui.focus(id);
     key(&mut ui, Key::End);
     ui.focus(other);
-    assert_eq!(ui.get(id).unwrap().get(), Some(-1234567));
+    assert_eq!(ui.get(id).unwrap().value(), Some(-1234567));
     assert_eq!(drain(&mut ui), []);
     // Its own separator gets in from the keyboard.
     ui.update(id, |f, cx| f.set_value(cx, 1));
     ui.focus(id);
     typed(&mut ui, "\u{66c}\u{662}");
-    assert_eq!(ui.get(id).unwrap().get(), Some(12));
+    assert_eq!(ui.get(id).unwrap().value(), Some(12));
 }
 
 #[test]
 fn a_number_field_keeps_to_its_range() {
-    let (mut ui, id, other) = number("en", NumberField::new(m::notes()).range(0, 100).value(50).step(10));
+    let (mut ui, id, other) = number("en", NumberField::new(m::notes()).range(0, 100).with_value(50).step(10));
     assert_eq!(number_info(&mut ui).value, "50");
     key(&mut ui, Key::Up);
-    assert_eq!(ui.get(id).unwrap().get(), Some(60));
+    assert_eq!(ui.get(id).unwrap().value(), Some(60));
     assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
     key(&mut ui, Key::Down);
     key(&mut ui, Key::Down);
-    assert_eq!(ui.get(id).unwrap().get(), Some(40));
+    assert_eq!(ui.get(id).unwrap().value(), Some(40));
     drain(&mut ui);
     ui.update(id, |f, cx| f.set_value(cx, 100));
     assert_eq!(drain(&mut ui), [], "the program's own change isn't an event");
@@ -1812,39 +1812,39 @@ fn a_number_field_keeps_to_its_range() {
     assert_eq!(drain(&mut ui), [], "already at the most");
     // Too large a number typed comes back when focus leaves, and the program hears.
     typed(&mut ui, "5");
-    assert_eq!(ui.get(id).unwrap().get(), Some(100));
+    assert_eq!(ui.get(id).unwrap().value(), Some(100));
     drain(&mut ui);
     ui.focus(other);
-    assert_eq!(ui.get(id).unwrap().get(), Some(100));
+    assert_eq!(ui.get(id).unwrap().value(), Some(100));
     assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
 }
 
 #[test]
 fn what_isnt_a_number_goes_back_when_focus_leaves() {
-    let (mut ui, id, other) = number("en", NumberField::new(m::notes()).value(7));
+    let (mut ui, id, other) = number("en", NumberField::new(m::notes()).with_value(7));
     typed(&mut ui, "-");
-    assert_eq!(ui.get(id).unwrap().get(), None, "7- isn't a number");
+    assert_eq!(ui.get(id).unwrap().value(), None, "7- isn't a number");
     assert_eq!(number_info(&mut ui).value, "");
     ui.focus(other);
-    assert_eq!(ui.get(id).unwrap().get(), Some(7));
+    assert_eq!(ui.get(id).unwrap().value(), Some(7));
     assert_eq!(number_info(&mut ui).value, "7");
     // An empty field stays empty.
     ui.update(id, |f, cx| f.set_value(cx, 3));
     ui.focus(id);
     key(&mut ui, Key::Backspace);
-    assert_eq!(ui.get(id).unwrap().get(), None);
+    assert_eq!(ui.get(id).unwrap().value(), None);
     ui.focus(other);
-    assert_eq!(ui.get(id).unwrap().get(), None);
+    assert_eq!(ui.get(id).unwrap().value(), None);
     assert_eq!(number_info(&mut ui).value, "");
 }
 
 #[test]
 fn a_disabled_number_field_takes_nothing() {
-    let (mut ui, id, _) = number("en", NumberField::new(m::notes()).value(7));
+    let (mut ui, id, _) = number("en", NumberField::new(m::notes()).with_value(7));
     ui.set_enabled(id, false);
     ui.frame().unwrap();
     assert!(!number_info(&mut ui).enabled);
     typed(&mut ui, "1");
     key(&mut ui, Key::Up);
-    assert_eq!(ui.get(id).unwrap().get(), Some(7));
+    assert_eq!(ui.get(id).unwrap().value(), Some(7));
 }

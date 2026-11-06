@@ -355,7 +355,7 @@ impl RadioGroup {
             width: 0,
         }
     }
-    pub fn chosen(mut self, chosen: usize) -> Self {
+    pub fn with_chosen(mut self, chosen: usize) -> Self {
         self.set_chosen(Some(chosen));
         self
     }
@@ -363,7 +363,7 @@ impl RadioGroup {
     pub fn set_chosen(&mut self, chosen: Option<usize>) {
         self.chosen = chosen.filter(|c| *c < self.options.len());
     }
-    pub fn selected(&self) -> Option<usize> {
+    pub fn chosen(&self) -> Option<usize> {
         self.chosen
     }
     fn choose(&mut self, cx: &mut Cx, index: usize) {

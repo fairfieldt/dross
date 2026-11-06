@@ -1,5 +1,5 @@
 //! Rows and columns of controls, as a form's labels and fields are.
-use crate::{Container, Cx, Dir, PaintCx, Proposal, Rect, Size, Widget};
+use crate::{Container, Cx, Dir, Proposal, Rect, Size, Widget};
 use alloc::{vec, vec::Vec};
 
 /// Children in rows across a set number of columns, in reading order. A column is as wide as the widest
@@ -10,7 +10,6 @@ pub struct Grid {
     columns: usize,
     gap: Option<u32>,
     padding: u32,
-    background: Option<u32>,
 }
 
 /// Where things go, worked out for a width.
@@ -38,7 +37,6 @@ impl Grid {
             columns: columns.max(1),
             gap: None,
             padding: 0,
-            background: None,
         }
     }
     /// Space between cells, both ways. Defaults to the theme's.
@@ -48,10 +46,6 @@ impl Grid {
     }
     pub fn padding(mut self, padding: u32) -> Self {
         self.padding = padding;
-        self
-    }
-    pub fn background(mut self, color: u32) -> Self {
-        self.background = Some(color);
         self
     }
     fn plan(&self, cx: &mut Cx, width: Option<u32>) -> Plan {
@@ -136,12 +130,6 @@ impl Widget for Grid {
                 start += (column + plan.gap) as i32;
             }
             top += (height + plan.gap) as i32;
-        }
-    }
-    fn paint(&self, cx: &mut PaintCx) {
-        if let Some(color) = self.background {
-            let (w, h) = (cx.width(), cx.height());
-            cx.fill(Rect::new(0, 0, w, h), color);
         }
     }
 }

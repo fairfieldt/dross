@@ -12,8 +12,8 @@ const PAD_X: u32 = 5;
 const PAD_Y: u32 = 2;
 const ARROW: u32 = 16;
 
-/// Choosing a row emits `Event::RowChosen`. With nothing chosen it shows blank, as when a selection
-/// has several fonts in it.
+/// Choosing a row emits `Event::RowChosen`, and so does typing the start of one. With nothing chosen
+/// it shows blank, as when a selection has several fonts in it.
 pub struct Select {
     label: Msg,
     name: String,

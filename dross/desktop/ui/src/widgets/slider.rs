@@ -39,7 +39,7 @@ impl Slider {
         self.step = step.max(1);
         self
     }
-    pub fn value(mut self, value: i64) -> Self {
+    pub fn with_value(mut self, value: i64) -> Self {
         self.set_value(value);
         self
     }
@@ -47,7 +47,7 @@ impl Slider {
     pub fn set_value(&mut self, value: i64) {
         self.value = self.snapped(value);
     }
-    pub fn get(&self) -> i64 {
+    pub fn value(&self) -> i64 {
         self.value
     }
     fn snapped(&self, value: i64) -> i64 {
