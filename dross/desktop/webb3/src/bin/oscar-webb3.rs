@@ -1,6 +1,6 @@
 //! oscar-webb3: a native program on dross. Bootstrap: `window`, `network` and `resolver` (the network service),
-//! `files` (a directory to keep drafts and preferences under, in `.webb3/SERVER`; without it they last as long as the
-//! program), `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
+//! `files` (a directory to keep drafts and preferences under, in `.webb3/SERVER`, and pasted keys in `.webb3/servers.json`;
+//! without it they last as long as the program), `key` (a memory object holding the device key), `ca` (one holding PEM certificates to trust, for TLS), fonts as
 //! `file/NAME`, values `webb3` (the server, HOST:PORT), `webb3-at` (with TLS, where to connect if not HOST; the server must
 //! still prove it is HOST), `epoch` (the time at boot, for checking certificates and saying how old things are), `open` (a
 //! task's number, to open once the list comes), `width`, `height`, `locale`.
@@ -31,8 +31,8 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{Event, Ui, UiOptions};
-use oscar_ui_native::{WindowBackend, preferences};
-use oscar_webb3::{App, Disk, HEIGHT, Net, News, Store, WIDTH, http::Client, m};
+use oscar_ui_native::{WindowBackend, Waker, preferences};
+use oscar_webb3::{App, Disk, HEIGHT, Net, News, ServerList, Store, WIDTH, http::Client, m, route::Route, servers::origin_of};
 
 fn random() -> [u8; 16] {
     let mut bytes = [0; 16];
@@ -156,19 +156,18 @@ impl Disk for DirectoryDisk {
     }
 }
 
+/// Opens a directory in another, making it if need be.
+fn made(directory: &mut Directory, name: &str) -> Result<Directory, FileError> {
+    match directory.create_directory(name, soon()) {
+        Ok(()) | Err(FileError::Exists) => directory.open_directory(name, true, soon()),
+        Err(why) => Err(why),
+    }
+}
+
 /// Somewhere to keep things, in a folder for this server within the directory it was given.
-fn store(b: &Bootstrap, server: &str) -> Option<Store> {
-    // SAFETY: the launcher gave this one handle to this program.
-    let mut files = Directory::new(unsafe { OwnedHandle::from_raw(b.handle("files")?) }).ok()?;
+fn store(files: &mut Option<Directory>, server: &str) -> Option<Store> {
     let name: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect();
-    let opened = (|| {
-        let made = |directory: &mut Directory, name: &str| match directory.create_directory(name, soon()) {
-            Ok(()) | Err(FileError::Exists) => directory.open_directory(name, true, soon()),
-            Err(why) => Err(why),
-        };
-        let mut ours = made(&mut files, ".webb3")?;
-        made(&mut ours, &name)
-    })();
+    let opened = made(files.as_mut()?, ".webb3").and_then(|mut ours| made(&mut ours, &name));
     match opened {
         Ok(directory) => Some(Store::open(Box::new(DirectoryDisk { directory: Some(directory), writes: None }))),
         Err(why) => {
@@ -178,13 +177,98 @@ fn store(b: &Bootstrap, server: &str) -> Option<Store> {
     }
 }
 
+/// The servers there are pasted keys for, which belong to no one server.
+fn server_list(files: &mut Option<Directory>) -> ServerList {
+    let opened = files.as_mut().map(|files| made(files, ".webb3"));
+    match opened {
+        Some(Ok(directory)) => ServerList::open(Box::new(DirectoryDisk { directory: Some(directory), writes: None })),
+        Some(Err(why)) => {
+            println!("webb3: nowhere to keep servers: {why:?}");
+            ServerList::in_memory()
+        }
+        None => ServerList::in_memory(),
+    }
+}
+
+/// Where to connect, and with what.
+struct Connection {
+    /// HOST:PORT.
+    address: String,
+    key: String,
+    /// With TLS, where to connect if not HOST.
+    at: Option<String>,
+    /// Whether it must have TLS: a pasted key is only ever sent that way.
+    tls_only: bool,
+}
+
+/// The server the program was started with.
+fn boot_connection(b: &Bootstrap) -> Option<Connection> {
+    let key = b.handle("key").and_then(read_text)?;
+    let address = b.value("webb3").map(String::from).filter(|address| !address.is_empty())?;
+    Some(Connection { address, key, at: b.value("webb3-at").map(String::from), tls_only: false })
+}
+
 /// TLS if the program was given certificates to trust. Certificates that can't be read mean no connections.
-fn connector(b: &Bootstrap) -> Result<MaybeTls<NativeNetwork>, String> {
-    let inner = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
-    let Some(ca) = b.handle("ca") else { return Ok(MaybeTls::Plain(inner)) };
+fn connector(b: &Bootstrap, network: &NativeNetwork, connection: &Connection) -> Result<MaybeTls<NativeNetwork>, String> {
+    let inner = network.clone();
+    let Some(ca) = b.handle("ca") else {
+        if connection.tls_only {
+            return Err(String::from("no certificates"));
+        }
+        return Ok(MaybeTls::Plain(inner));
+    };
     let roots = read_text(ca).ok_or(String::from("no certificates"))?;
-    let peer = b.value("webb3-at").map(String::from);
-    Ok(MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now)?, peer }))
+    Ok(MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now)?, peer: connection.at.clone() }))
+}
+
+/// A window's worth of client, for one server: what's kept for it, and the thread that talks to it.
+fn begin(
+    b: &Bootstrap,
+    network: &NativeNetwork,
+    ui: &mut Ui<WindowBackend>,
+    app: &mut App,
+    files: &mut Option<Directory>,
+    servers: ServerList,
+    waker: Waker,
+) -> Option<(Net, Receiver<News>)> {
+    let boot = boot_connection(b);
+    let tls = b.handle("ca").is_some();
+    let boot_address = boot.as_ref().map(|boot| origin_of(&boot.address, tls));
+    let connection = match servers.current() {
+        Some(server) => Some(Connection { address: server.host_port.clone(), key: server.key.clone(), at: None, tls_only: true }),
+        None => boot,
+    };
+    match &connection {
+        Some(connection) => app.set_origin(origin_of(&connection.address, tls)),
+        None => app.set_origin(String::new()),
+    }
+    app.set_servers(servers, boot_address.as_deref(), tls);
+    if let Some(connection) = &connection
+        && let Some(store) = store(files, &connection.address)
+    {
+        app.attach_store(ui, store);
+    }
+    let Some(connection) = connection else {
+        app.say(ui, m::no_key());
+        // Somewhere to paste a key.
+        app.go(ui, Route::Settings(Some(String::from("servers"))));
+        return None;
+    };
+    let connector = match connector(b, network, &connection) {
+        Ok(connector) => connector,
+        Err(why) => {
+            println!("webb3: {why}");
+            app.say(ui, m::no_certificates());
+            return None;
+        }
+    };
+    let (news, arrivals) = channel();
+    let client = Client { connector, address: connection.address, key: connection.key };
+    let net = Net::start(client, move |item| {
+        let _ = news.send(item);
+        waker.wake();
+    });
+    Some((net, arrivals))
 }
 
 dross_rt::main!(main);
@@ -225,29 +309,13 @@ fn main(bootstrap: Handle) -> i32 {
         app.set_clock(now_ms);
     }
     let _ = ui.set_resizable(oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT);
-    let key = b.handle("key").and_then(read_text).unwrap_or_default();
-    let address = b.value("webb3").map(String::from).unwrap_or_default();
-    if let Some(store) = store(&b, &address) {
-        app.attach_store(&mut ui, store);
-    }
-    let mut net = None;
-    let connector = connector(&b);
+    // SAFETY: the launcher gave this one handle to this program.
+    let mut files = b.handle("files").and_then(|files| Directory::new(unsafe { OwnedHandle::from_raw(files) }).ok());
+    let servers = server_list(&mut files);
+    // Held here, as the last connector to go would close it, and there may be another server to come.
+    let network = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
+    let mut net = begin(&b, &network, &mut ui, &mut app, &mut files, servers, waker);
     let mut open = b.value_u64("open");
-    if key.is_empty() || address.is_empty() {
-        app.say(&mut ui, m::no_key());
-    } else if let Err(why) = connector {
-        println!("webb3: {why}");
-        app.say(&mut ui, m::no_certificates());
-    } else if let Ok(connector) = connector {
-        let (news, arrivals) = channel();
-        net = Some((
-            Net::start(Client { connector, address, key }, move |item| {
-                let _ = news.send(item);
-                waker.wake();
-            }),
-            arrivals,
-        ));
-    }
     loop {
         if let Some((net, _)) = &mut net {
             for request in app.take_requests() {
@@ -257,6 +325,20 @@ fn main(bootstrap: Handle) -> i32 {
         if app.closed {
             app.finish();
             return 0;
+        }
+        if app.take_switch() {
+            // Closes every connection. What the old window was doing goes with it, and what it kept is on the disk.
+            drop(net.take());
+            open = None;
+            let servers = app.take_servers();
+            app.finish();
+            app.dismantle(&mut ui);
+            app = App::build(&mut ui, random);
+            if now().is_some() {
+                app.set_clock(now_ms);
+            }
+            net = begin(&b, &network, &mut ui, &mut app, &mut files, servers, waker);
+            continue;
         }
         let event = match ui.wait(app.wake_at()) {
             Ok(event) => event,

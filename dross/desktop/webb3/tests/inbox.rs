@@ -141,10 +141,10 @@ fn value_of(ui: &mut Ui<Headless>, name: &str) -> String {
 /// Picks an option of a question by what it says.
 fn choose(ui: &mut Ui<Headless>, name: &str) {
     let controls = ui.describe();
-    if let Some(check) = controls.iter().find(|i| i.role == Role::Checkbox && i.name == name) {
+    if let Some(check) = controls.iter().find(|i| i.role == Role::Checkbox && i.shown && i.name == name) {
         return ui.invoke(check.id, Action::Activate);
     }
-    let group = controls.iter().find(|i| i.role == Role::RadioGroup && i.items.iter().any(|item| item.name == name)).expect(name);
+    let group = controls.iter().find(|i| i.role == Role::RadioGroup && i.shown && i.items.iter().any(|item| item.name == name)).expect(name);
     let at = group.items.iter().position(|item| item.name == name).unwrap();
     ui.invoke(group.id, Action::Choose(at));
 }
@@ -694,10 +694,10 @@ fn closing_history_lets_go_of_a_closed_item_on_show() {
 fn one_choice_is_a_radio_group_and_any_is_checkboxes() {
     let (mut ui, _app) = showing(question());
     let controls = ui.describe();
-    let group = controls.iter().find(|i| i.role == Role::RadioGroup).expect("one choice");
+    let group = controls.iter().find(|i| i.role == Role::RadioGroup && i.shown).expect("one choice");
     assert_eq!(group.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["Red", "Blue"]);
     assert_eq!(group.items[0].value, "The warm one", "its description, under it");
-    let boxes: Vec<&str> = controls.iter().filter(|i| i.role == Role::Checkbox).map(|i| i.name.as_str()).collect();
+    let boxes: Vec<&str> = controls.iter().filter(|i| i.role == Role::Checkbox && i.shown).map(|i| i.name.as_str()).collect();
     assert_eq!(boxes, ["Monday", "Friday"]);
     let monday = controls.iter().find(|i| i.name == "Monday").unwrap();
     assert_eq!(monday.items[0].name, "First");
@@ -746,7 +746,7 @@ fn own_words_take_the_place_of_one_choice_and_a_choice_of_own_words() {
     choose(&mut ui, "Red");
     pump(&mut ui, &mut app);
     type_into(&mut ui, &mut app, "Another answer", "Green");
-    let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup).unwrap();
+    let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup && i.shown).unwrap();
     assert!(group.items.iter().all(|item| !item.state.checked), "typing replaces it");
     choose(&mut ui, "Blue");
     pump(&mut ui, &mut app);
@@ -873,7 +873,7 @@ fn a_picture_enlarges_over_the_window_and_picks_nothing() {
     dialog.invoke(close.id, Action::Activate);
     pump(&mut ui, &mut app);
     assert!(ui.dialog_window().is_none());
-    assert!(ui.describe().iter().filter(|i| i.role == Role::Checkbox).all(|check| !check.state.checked));
+    assert!(ui.describe().iter().filter(|i| i.role == Role::Checkbox && i.shown).all(|check| !check.state.checked));
 }
 
 #[test]
@@ -1379,7 +1379,7 @@ fn an_answer_that_could_not_get_there_keeps_the_page_as_it_was() {
     assert!(pump(&mut ui, &mut app).is_empty(), "there's nothing new to ask");
     assert!(has_label(&mut ui, "No connection"));
     assert!(control(&mut ui, Role::Button, "Skip").enabled);
-    let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup).unwrap();
+    let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup && i.shown).unwrap();
     assert!(group.items[0].state.checked);
 }
 
@@ -1466,7 +1466,7 @@ fn what_is_being_typed_stays_while_the_list_moves_on() {
     type_text(&mut ui, " so");
     pump(&mut ui, &mut app);
     assert_eq!(value_of(&mut ui, "Your answer"), "Because so");
-    let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup).unwrap();
+    let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup && i.shown).unwrap();
     assert!(group.items[0].state.checked);
 }
 
@@ -1482,7 +1482,7 @@ fn an_item_that_changes_keeps_what_has_been_answered_of_it() {
     pump(&mut ui, &mut app);
     assert!(shows(&mut ui, "Why is that?"));
     assert_eq!(value_of(&mut ui, "Your answer"), "Because");
-    let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup).unwrap();
+    let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup && i.shown).unwrap();
     assert!(group.items[1].state.checked);
     type_text(&mut ui, " so");
     pump(&mut ui, &mut app);
@@ -1549,7 +1549,7 @@ fn half_an_answer_comes_back_with_its_item() {
     app.open_inbox_item(&mut ui, "q");
     pump(&mut ui, &mut app);
     assert_eq!(value_of(&mut ui, "Your answer"), "Because");
-    assert!(ui.describe().into_iter().find(|i| i.role == Role::RadioGroup).unwrap().items[1].state.checked);
+    assert!(ui.describe().into_iter().find(|i| i.role == Role::RadioGroup && i.shown).unwrap().items[1].state.checked);
     app.open_inbox_item(&mut ui, "need");
     pump(&mut ui, &mut app);
     assert_eq!(value_of(&mut ui, "Your reply"), "Half");

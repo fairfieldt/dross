@@ -212,7 +212,7 @@ impl Widget for Checkbox {
         let ink = cx.ink();
         self.label.paint(cx, self.rtl, words_x, top, room, ink);
         if let Some(detail) = &self.detail {
-            let quiet = cx.theme().shadow;
+            let quiet = if cx.enabled() { cx.theme().detail_ink } else { cx.theme().disabled_ink };
             let below = top + self.label.height(scale) as i32;
             detail.paint(cx, self.rtl, words_x, below, room, quiet);
         }
@@ -468,7 +468,7 @@ impl Widget for RadioGroup {
             words.paint(cx, self.rtl, words_x, top, room, ink);
             let detail = self.detail(index);
             if let Some(detail) = detail {
-                let quiet = cx.theme().shadow;
+                let quiet = if cx.enabled() { cx.theme().detail_ink } else { cx.theme().disabled_ink };
                 detail.paint(cx, self.rtl, words_x, top + words.height(scale) as i32, room, quiet);
             }
             if cx.focused() && index == current {

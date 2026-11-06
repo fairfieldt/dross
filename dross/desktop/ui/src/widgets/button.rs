@@ -14,9 +14,9 @@ pub struct Button {
     message: Option<Msg>,
     text: Option<String>,
     layout: Option<TextLayout>,
-    pressed: bool,
     /// What shows, cut to fit, if it's too wide as it is.
     cut: Option<TextLayout>,
+    pressed: bool,
     role: DefaultRole,
     link: bool,
 }
@@ -44,7 +44,8 @@ impl Button {
             link: false,
         }
     }
-    /// Looks like a link: underlined text in the link color, with no panel. It works as any button does.
+    /// Looks like a link: underlined text in the link color, with no panel. It works as any button does. With too little
+    /// room it says as much as fits, and the rest in a tooltip.
     pub fn link(mut self) -> Self {
         self.link = true;
         self
@@ -52,6 +53,13 @@ impl Button {
     /// Changes the label. Call through `Ui::update`.
     pub fn set_message(&mut self, message: Msg) {
         self.message = Some(message);
+        self.layout = None;
+        self.cut = None;
+    }
+    /// Changes a label that isn't the program's own words. Call through `Ui::update`.
+    pub fn set_plain(&mut self, label: impl Into<String>) {
+        self.message = None;
+        self.text = Some(String::from(oscar_text::clean::display(&label.into())));
         self.layout = None;
         self.cut = None;
     }
@@ -209,5 +217,8 @@ impl Widget for Button {
     }
     fn default_role(&self) -> DefaultRole {
         self.role
+    }
+    fn tooltip(&self) -> Option<&str> {
+        self.cut.as_ref().and(self.text.as_deref())
     }
 }
