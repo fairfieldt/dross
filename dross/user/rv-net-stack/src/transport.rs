@@ -65,7 +65,9 @@ fn next_dhcp(channel: Handle, info: &mut Info, xid: u32) -> Result<Option<Reply>
 }
 pub fn lease(channel: Handle, info: &mut Info) -> Result<Address, Error> {
     let began = sys::clock();
-    let xid = (began as u32) ^ u32::from_be_bytes(info.mac[..4].try_into().unwrap());
+    let mut transaction=[0;4];
+    sys::random(&mut transaction)?;
+    let xid=u32::from_be_bytes(transaction);
     let mut offer = None;
     for _ in 0..4 {
         let request = dhcp::request(
