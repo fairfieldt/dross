@@ -200,41 +200,43 @@ Everything here is `web:` code in Windows's WebView2.
 
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| Snapshot | One process-wide controller; `GET /api/inbox` and `GET /api/permissions` together on `hello`, `resync`, `inbox`, `permission`, coalesced; last-good kept (W:Core/InboxCount.cs) | **Partial**: reloads all four lists in series for every change (D:net.rs:142, 243-249) | None | P1 | S |
+| Snapshot | One process-wide controller; `GET /api/inbox` and `GET /api/permissions` together on `hello`, `resync`, `inbox`, `permission`, coalesced; last-good kept (W:Core/InboxCount.cs) | **Present**: `inbox` and `permission` fetch only those two, one fetch at a time, and they change together; `hello` and `resync` are the full refresh. What was there stays if that fails, and it says so (D:window/mod.rs `refresh_inbox`) | None | P1 | S |
 | Badge count | Items open and either unseen or `waitsOnUser`, plus items `notified` and unseen, plus pending permissions (W:Rules.cs:5-6, Models.cs:150) | **Present** (D:rules.rs `badge_count`) | None | P0 | S |
-| List | "Needs you N": items then permissions; "Nothing waiting."; "History N" disclosure with "Show more" (W:InboxViews.cs:18-35) | **Partial**: flat, permissions first, no headings or history (D:window.rs:598-609) | List v2 | P0 | S |
-| Row text | Heading (question text, `needs`, else first meaningful line, skips boilerplate like "Summary"), max 160; preview max 280; `From · kind · outcome · age` (W:Core/InboxPresentation.cs:17-42, InboxViews.cs:36-43) | **Partial**: first line, `from` (D:window.rs:604-606) | List v2 multi-line (T1) | P1 | S |
+| List | "Needs you N": items then permissions; "Nothing waiting."; "History N" disclosure with "Show more" (W:InboxViews.cs:18-35) | **Present**, with no heading over nothing (section 9) (D:window/inbox.rs `rows`) | List v2 | P0 | S |
+| Row text | Heading (question text, `needs`, else first meaningful line, skips boilerplate like "Summary"), max 160; preview max 280; `From · kind`; age at the far end (W:Core/InboxPresentation.cs:17-42, InboxViews.cs:36-43) | **Present** (D:rules.rs `inbox_content`, window/inbox.rs). Vectors from W:Webb.Core.Tests/InboxPresentationTests.cs | List v2 multi-line (T1) | P1 | S |
 | Unread dot | `open or notified, seenAt == null` (W:Rules.cs:7) | **Present** (D:rules.rs `shows_unread_dot`) | | P1 | S |
-| Mark seen | Visible rows in the on-screen list (`POST /api/inbox/seen {ids}`), not notifications (W:InboxViews.cs:72-82) | **Partial**: on opening, `{ids}` with no revision, and not notifications (D:window/inbox.rs) | List v2 visible rows (T1) | P1 | S |
-| Entry selection | Explicit entry reselects the newest need if the previous one closed; never on a decision or live event; wide windows auto-select the first (W:Rules.cs:11-19, MainWindow.xaml.cs:684-685) | **Missing** | None | P1 | S |
+| Mark seen | Visible rows in the on-screen list (`POST /api/inbox/seen {ids}`), not notifications (W:InboxViews.cs:72-82) | **Present**: rows `visible_keys` says show, with the Inbox on show in the focused window, once for each revision. As nothing says when a list scrolls, it looks every 250 ms while something unseen is off screen (D:window/inbox.rs `look`) | List v2 visible rows (T1) | P1 | S |
+| Entry selection | Explicit entry reselects the newest need if the previous one closed; never on a decision or live event; wide windows auto-select the first (W:Rules.cs:11-19, MainWindow.xaml.cs:684-685) | **Present** (D:window/inbox.rs `entry`) | None | P1 | S |
 | After an answer | Detail clears; no auto-advance (W:InboxViews.cs:392-406) | **Present** (D:window.rs:530) | | | |
 | Message | Markdown; "Complete" `{action:"dismiss"}` (W:InboxViews.cs:270) | **Present**: Markdown in a `Document`, links work, "Complete" (D:window/inbox.rs) | Use `Document` for the body | P0 | S |
 | Notification | State `notified`: "Mark read" `POST /api/inbox/seen {ids:[id],expectedRevision}`; 409 kept on screen (W:InboxViews.cs:186-207, 224-228) | **Present**: "Mark read" with its revision; a 409 is reported and it stays on screen (D:window/inbox.rs) | None | P1 | S |
-| Need | Suggested replies as buttons; own reply with Send; "Complete" becomes "Send reply" with text; Enter sends; `{action:"reply",text}` (W:InboxViews.cs:304-363, Core/NeedReplyController.cs) | **Partial**: Reply and Complete; `replies` parsed and not offered yet | Hide or relabel | P0 | S |
-| Question | Markdown text, options, Other, Answer, Skip; multi-select (W:InboxViews.cs:425-470) | **Partial**: Markdown text, options, a field per question, Answer, Skip, multi-select (D:window/questions.rs) | Checkbox (T2), per-question field | P0 | M |
-| Secret answer | Masked field (W:InboxViews.cs:448-456) | **Partial**: has a field, which shows what's typed until `TextArea::secret` lands (see the note in D:window/questions.rs) | Secret field (T5) | P0 | S |
-| Question pictures | Overview under text (max 360 high), thumb per option (72), click enlarges and picks nothing; `GET /api/blobs/{sha}`; 24 cached (W:QuestionPictures.cs) | **Missing** | Image control (T8) | P1 | M |
-| Option description | Tooltip on option; web shows it inline (W:InboxViews.cs:442, web:Questions.tsx:93) | **Present**: inline (D:window/questions.rs) | Show inline, no tooltip needed | P1 | S |
-| Approval | "Tool approval", text, tool, machine, per-field before/after disclosures; Allow, Deny (W:InboxViews.cs:274-300, 250-254) | **Partial**: Markdown text, Allow, Deny; `held` parsed and not shown | `Document` rows | P0 | M |
-| Permission | Tool, Markdown summary, questions, buttons from `options` (`{decision: option.kind, answers}`); opens as an inbox item (W:InboxViews.cs:407-424) | **Partial**: on its task's page: tool, summary, questions, buttons from `options` sending `option.kind` with real answers (D:window/task_view.rs) | Same form as questions | P0 | M |
+| Need | Suggested replies as buttons; own reply with Send; "Complete" becomes "Send reply" with text; Enter sends; `{action:"reply",text}` (W:InboxViews.cs:304-363, Core/NeedReplyController.cs) | **Present**. A failed send keeps the words and says why. Half a reply is kept in memory while other items are open (D:window/inbox.rs) | Hide or relabel | P0 | S |
+| Question | Markdown text, options, Other, Answer, Skip; multi-select (W:InboxViews.cs:425-470) | **Present**: one choice is a `RadioGroup`, any number are `Checkbox`es, and a set of questions is one form. Answer says what's missing and goes to it. What's half answered comes back with the item, and survives a live change (D:window/questions.rs) | Checkbox (T2), per-question field | P0 | M |
+| Secret answer | Masked field (W:InboxViews.cs:448-456) | **Present**: `TextArea::secret`, no copy, cleared when sent whatever comes of it, and not kept while another item is open (D:window/questions.rs) | Secret field (T5) | P0 | S |
+| Question pictures | Overview under text (max 360 high), thumb per option (72), click enlarges and picks nothing; `GET /api/blobs/{sha}`; 24 cached (W:QuestionPictures.cs) | **Present**: `Image`, and enlarged in a `Dialog`, up to what's kept of a picture, 640×480. PNG and JPEG only (L9): others show their words. Options with pictures are `Checkbox`es that clear each other, as on Windows. Nothing is cached past the open item (D:window/questions.rs) | Image control (T8) | P1 | M |
+| Option description | Tooltip on option; web shows it inline (W:InboxViews.cs:442, web:Questions.tsx:93) | **Present**: a quieter line under the option (D:window/questions.rs) | Show inline, no tooltip needed | P1 | S |
+| Approval | "Tool approval", text, tool, machine, per-field before/after disclosures; Allow, Deny (W:InboxViews.cs:274-300, 250-254) | **Present**, as plain text, never Markdown (D:window/inbox.rs `approval_blocks`) | `Document` rows | P0 | M |
+| Permission | Tool, Markdown summary, questions, buttons from `options` (`{decision: option.kind, answers}`); opens as an inbox item (W:InboxViews.cs:407-424) | **Present**: its own page in the Inbox, as on Windows, and still on its task's page. Allowing needs its questions answered, and denying doesn't (D:window/inbox.rs, task_view.rs) | Same form as questions | P0 | M |
 | Empty options | "Answer in the Claude app." (web:SessionView.tsx:1397-1404) | **Present**: "Answer in the Claude app.", and no buttons | None | P1 | S |
-| Proposal | Target line, prompt read-only with Edit, button with label; `POST /api/inbox/{id}/run {prompt,clientMessageId}`; states Sending…, "Sent to #N", "<label> again", Check, "Not delivered"; polls `GET /api/commands/{id}` at 1 s (W:InboxViews.cs:241-248, 516-618; Core/ProposalRunner.cs) | **Missing** | `TextArea` read-only (T5) | P1 | M |
-| Call history | Disclosure with state and transcript (W:InboxViews.cs:215-223) | **Missing** | `Document` | P2 | S |
-| Closed item | Outcome and time, questions with answers, note, reply; no actions (W:InboxViews.cs:229-240, Models.cs:154-164) | **Missing** | None | P1 | S |
-| History pages | `GET /api/inbox?state=closed&limit=30&before=<next>`; opaque cursor; starts collapsed (W:InboxViews.cs:57-71, Rules.cs:86-138) | **Missing** | List v2 action row | P1 | S |
-| Link to task | Title is a link; Open task; Ctrl+O (W:InboxViews.cs:150-179) | **Missing**: `from` is plain text | Link-styled button (T12) | P1 | S |
+| Proposal | Target line, prompt read-only with Edit, button with label; `POST /api/inbox/{id}/run {prompt,clientMessageId}`; states Sending…, "Sent to #N", "<label> again", Check, "Not delivered"; polls `GET /api/commands/{id}` at 1 s (W:InboxViews.cs:241-248, 516-618; Core/ProposalRunner.cs) | **Present**: a lost answer is checked with the same id, and a 4xx is final (D:window/proposal.rs) | `TextArea` read-only (T5) | P1 | M |
+| Call history | Disclosure with state and transcript (W:InboxViews.cs:215-223) | **Present** (D:window/inbox.rs) | `Document` | P2 | S |
+| Closed item | Outcome and time, questions with answers, note, reply; no actions (W:InboxViews.cs:229-240, Models.cs:154-164) | **Present**, leaving out what a secret question was answered with (D:rules.rs `outcome`, window/inbox.rs) | None | P1 | S |
+| History pages | `GET /api/inbox?state=closed&limit=30&before=<next>`; opaque cursor; starts collapsed (W:InboxViews.cs:57-71, Rules.cs:86-138) | **Present**. A link or a refused answer to something closed opens it there (D:window/inbox.rs) | List v2 action row | P1 | S |
+| Link to task | Title is a link; Open task; Ctrl+O (W:InboxViews.cs:150-179) | **Present**: `Button::link` with the task's name, and Ctrl+O (D:window/inbox.rs) | Link-styled button (T12) | P1 | S |
 | Urgency | In the model; no Windows view uses it (W:Models.cs:133) | **Missing** (matches) | | P2 | S |
+| Answered already | The server's words in the status strip; a 409 on a read keeps the detail (W:InboxViews.cs:186-207, srv:inbox.rs:1408, 1676) | **Present**: the words stay on the page, and it asks after the item and shows how it ended, or what it says now (D:window/inbox.rs `answer_failed`) | None | P1 | S |
 
 ### 2.7 To-dos
 
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| List | To-dos button in Inbox header; New To-do; one button per open entry `ref · title`; `GET /api/actions?status=open` (W:InboxViews.cs:696-705) | **Missing** | None | P1 | S |
-| Detail | `ref · status · priority`, Markdown details, Next step (W:InboxViews.cs:620-634) | **Missing** | None | P1 | S |
-| Proposal | "Blocked by …"; "Send next step to" linked tasks or New task; "#N is waiting for your answer." with Open it; prompt; Send or Start task; `POST /api/actions/{id}/run {prompt,clientMessageId,task or start}` (W:InboxViews.cs:635-685) | **Missing** | T4, Dialog (T6) | P1 | M |
-| Start chooser | Dialog: Machine, Agent, Folder, Model, Reasoning effort, Permissions, Fast mode, Prompt (W:TaskViews.cs:427-485) | **Missing** | T6 | P1 | M |
-| Complete | `POST /api/actions/{id} {status:"done"}` (W:InboxViews.cs:686-691) | **Missing** | None | P1 | S |
-| New | Dialog Title, Next step; `POST /api/actions {title,nextStep}` (W:InboxViews.cs:706-717) | **Missing** | T6 | P1 | S |
+| List | To-dos button in Inbox header; New To-do; one button per open entry `ref · title`; `GET /api/actions?status=open` (W:InboxViews.cs:696-705) | **Present**: the rows take the list beside the page while To-dos are open, so that keys walk them as any list's (D:window/todos.rs) | None | P1 | S |
+| Detail | `ref · status · priority`, Markdown details, Next step (W:InboxViews.cs:620-634) | **Present** (D:window/todos.rs) | None | P1 | S |
+| Proposal | "Blocked by …"; "Send next step to" linked tasks or New task; "#N is waiting for your answer." with Open it; prompt; Send or Start task; `POST /api/actions/{id}/run {prompt,clientMessageId,task or start}` (W:InboxViews.cs:635-685) | **Present** (D:window/todos.rs, proposal.rs) | T4, Dialog (T6) | P1 | M |
+| Start chooser | Dialog: Machine, Agent, Folder, Model, Reasoning effort, Permissions, Fast mode, Prompt (W:TaskViews.cs:427-485) | **Present**, starting from the `start` the server suggests, which Windows doesn't use (D:window/todos.rs `ChooserFields`) | T6 | P1 | M |
+| Complete | `POST /api/actions/{id} {status:"done"}` (W:InboxViews.cs:686-691) | **Present** (D:window/todos.rs) | None | P1 | S |
+| New | Dialog Title, Next step; `POST /api/actions {title,nextStep}` (W:InboxViews.cs:706-717) | **Present**: the form waits for a title (D:window/todos.rs) | T6 | P1 | S |
+| Edit | Not in Windows; the web edits every field (web:Register.tsx:346-422) | **Present** for Title, Next step and Details: `POST /api/actions/{id}` with what changed (D:window/todos.rs) | T6 | P1 | S |
 | Merge, delete | In the client; no view calls them (W:WebbClient.cs:259-260); web has them (web:Register.tsx) | **N/A** for parity with Windows | | | |
 
 ### 2.8 New task
@@ -306,9 +308,9 @@ accepted (`Mods::shortcut`). Shortcuts below reach the app through `Event::Unhan
 | Ctrl+N | New task | **Missing** | None | P1 | S |
 | Ctrl+Shift+N | New window | **Missing** | Multi-window | P2 | S |
 | Ctrl+, | Settings | **Missing** | None | P1 | S |
-| Ctrl+O | Open task from an inbox item | **Missing** | None | P1 | S |
+| Ctrl+O | Open task from an inbox item | **Present** (D:window/inbox.rs) | None | P1 | S |
 | Ctrl+Q | Quit | **Missing** | None | P2 | S |
-| J, K | Next and previous row, not in text fields | **Missing** | None | P1 | S |
+| J, K | Next and previous row, not in text fields | **Present**, in every list, stopping at the ends. Enter on an Inbox row goes on to what answers it, and letters never answer (D:window/mod.rs `step_row`, window/inbox.rs) | None | P1 | S |
 | Esc | Clear filter; back when stacked; close Find; back in Settings | **Missing** | None | P1 | S |
 | Alt+Left, Alt+Right, mouse buttons | History | **Missing**; `TextArea` uses Alt+Left for word moves | T15 | P1 | S |
 | F5, F6, Shift+F6, Shift+F10 | Refresh, next and previous pane, context menu | **Missing**; keys don't exist yet | T15 | P2 | M |
@@ -1027,16 +1029,16 @@ Windows reaches the server two ways: natively through `W:Core/WebbClient.cs` and
 | `GET /api/commands/{id}` | native | Follow a start or proposal | Yes (D:net.rs:213-216) |
 | `POST /api/commands/{id}/retry-claude-auth` | native | Start auth hold | No |
 | `GET /api/start-requests/{clientMessageId}` | native | Recover a start | No |
-| `GET /api/inbox` | both | Open items; `?session=`; `?state=closed&limit&before` | Open only |
-| `GET /api/inbox/{id}` | both | One item | No |
+| `GET /api/inbox` | both | Open items; `?session=`; `?state=closed&limit&before` | Yes, open and closed |
+| `GET /api/inbox/{id}` | both | One item | Yes |
 | `POST /api/inbox/{id}` | native | answer, skip, approve, deny, dismiss, reply | Yes |
-| `POST /api/inbox/seen` | both | Seen, read | Yes, single id with revision |
-| `POST /api/inbox/{id}/run` | native | Run a proposal | No |
+| `POST /api/inbox/seen` | both | Seen, read | Yes: what shows, and one read with its revision |
+| `POST /api/inbox/{id}/run` | native | Run a proposal | Yes |
 | `GET /api/permissions` | both | Pending | Yes |
-| `POST /api/permissions/{id}` | both | Answer | Yes, without real answers |
-| `GET /api/actions`, `GET /api/actions/{id}` | native | To-dos | No |
-| `POST /api/actions`, `POST /api/actions/{id}` | native | Create, change | No |
-| `POST /api/actions/{id}/run` | native | Run next step | No |
+| `POST /api/permissions/{id}` | both | Answer | Yes |
+| `GET /api/actions`, `GET /api/actions/{id}` | native | To-dos | Yes |
+| `POST /api/actions`, `POST /api/actions/{id}` | native | Create, change | Yes |
+| `POST /api/actions/{id}/run` | native | Run next step | Yes |
 | `POST /api/actions/{id}/merge`, `DELETE /api/actions/{id}` | declared | No view calls them | No |
 | `GET /api/machines` | both | Machines and catalogs | Yes, keeps name, online, harness names |
 | `POST /api/machines/{id}/visibility`, `/color`, `/display-name` | native | Settings | No |
@@ -1364,7 +1366,7 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 
 **Step 5: Webb.** Section, the three not-running states, display filter, unread badge and reading rule, route redirect. Then Notes and Scouts. Agent action cards start here, since Webb's thread is mostly those; the rest can be plain until step 10.
 
-**Step 6: the Inbox, complete.** Questions in full including secret and pictures. Needs with replies. Approval disclosure. Proposals. History. To-dos. T6, T8, T11.
+**Step 6: the Inbox, complete.** Done. Questions in full including secret and pictures. Needs with replies. Approval disclosure. Proposals. History. To-dos. T6, T8, T11.
 
 **Step 7: L2 and the composer.** Files grant, drafts on disk, preferences and `seen` are done. Model, effort, permission and fast pickers in composer and New task. Attachments. Large pastes with the rest of T5. New task in full: durable start, Check start, auth hold, folder browsing.
 
