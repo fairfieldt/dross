@@ -334,6 +334,10 @@ pub enum Answer {
     WebbUnread(Option<WebbUnread>),
     Notes(Vec<Note>),
     Note(Note),
+    /// There's no note at this path, or no longer.
+    NoteGone(String),
+    /// `Api::WriteNote` took, and this is what it made.
+    NoteSaved(Note),
     Files { list: SharedFileList, first: bool },
     File(SharedFile),
     Blob(BlobUpload),
@@ -554,7 +558,10 @@ impl Api {
             Api::Webb => Answer::Webb(WebbStatus::parse(value)),
             Api::WebbUnread | Api::WebbRead { .. } => Answer::WebbUnread(WebbUnread::parse(value)),
             Api::Notes => Answer::Notes(rows(value, "notes").iter().filter_map(Note::parse).collect()),
-            Api::Note(_) | Api::WriteNote { .. } => Answer::Note(Note::parse(value.get("note")?)?),
+            // The server answers null for one that isn't there.
+            Api::Note(path) if value.get("note")?.is_null() => Answer::NoteGone(path.clone()),
+            Api::Note(_) => Answer::Note(Note::parse(value.get("note")?)?),
+            Api::WriteNote { .. } => Answer::NoteSaved(Note::parse(value.get("note")?)?),
             Api::Files { before, .. } => Answer::Files { list: SharedFileList::parse(value), first: before.is_none() },
             Api::File(_) => Answer::File(SharedFile::parse(value)?),
             Api::Upload { .. } => Answer::Blob(BlobUpload::parse(value)?),

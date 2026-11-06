@@ -10,7 +10,9 @@ mod find;
 mod inbox;
 mod list;
 mod new_task;
+mod notes;
 mod questions;
+mod scouts;
 mod settings;
 mod task_view;
 mod tasks;
@@ -108,6 +110,8 @@ struct Shared {
     closing: Option<Route>,
     /// What Webb's thread shows. See `display`.
     webb_display: display::Keeper,
+    /// A section's list has changed, so the list beside the page needs showing again.
+    relist: bool,
 }
 
 impl Shared {
@@ -199,6 +203,12 @@ pub struct App {
     tasks_button: Id<Button>,
     inbox_button: Id<Button>,
     new_button: Id<Button>,
+    webb_button: Id<Button>,
+    notes_button: Id<Button>,
+    scouts_button: Id<Button>,
+    /// How many unread replies Webb's button says.
+    webb_shown: i64,
+    left: Id<Column>,
     list: Id<List>,
     list_scroll: Id<Scroll>,
     pages: Id<Stack>,
@@ -228,6 +238,13 @@ impl App {
         let root = ui.root();
         let body = ui.add(root, Column::new().padding(8).gap(6));
         ui.set_flex(body, 1);
+        let nav = ui.add(body, Row::new().gap(4).wrap());
+        let tasks_button = ui.add(nav, Button::new(m::tasks()));
+        let inbox_button = ui.add(nav, Button::new(m::inbox_count(0)));
+        let new_button = ui.add(nav, Button::new(m::new_task()));
+        let webb_button = ui.add(nav, Button::new(m::webb_count(0)));
+        let notes_button = ui.add(nav, Button::new(m::notes()));
+        let scouts_button = ui.add(nav, Button::new(m::scouts()));
         let main = ui.add(body, Row::new().gap(8).align(Align::Stretch));
         ui.set_flex(main, 1);
 
@@ -235,10 +252,7 @@ impl App {
         ui.set_flex(left, 1);
         // Enough for its buttons, however narrow the window.
         ui.set_min_size(left, LEFT_MIN, 0);
-        let nav = ui.add(left, Row::new().gap(4));
-        let tasks_button = ui.add(nav, Button::new(m::tasks()));
-        let inbox_button = ui.add(nav, Button::new(m::inbox_count(0)));
-        let new_button = ui.add(nav, Button::new(m::new_task()));
+        let above_list = ui.add(left, Column::new().gap(4));
         let frame = ui.add(left, Frame::sunken());
         ui.set_flex(frame, 1);
         let list_scroll = ui.add(frame, Scroll::new());
@@ -251,7 +265,7 @@ impl App {
         let task = TaskPage::build(ui, pages);
         let inbox = Inbox::build(ui, pages);
         let new_task = NewTask::build(ui, pages);
-        let webb = Webb::build(ui, pages);
+        let webb = Webb::build(ui, pages, above_list);
         let files = Files::build(ui, pages);
         let settings = Settings::build(ui, pages);
 
@@ -261,6 +275,11 @@ impl App {
             tasks_button,
             inbox_button,
             new_button,
+            webb_button,
+            notes_button,
+            scouts_button,
+            webb_shown: 0,
+            left,
             list,
             list_scroll,
             pages,
@@ -289,6 +308,7 @@ impl App {
                 going: None,
                 closing: None,
                 webb_display: display::Keeper::default(),
+                relist: false,
             },
             tasks: Tasks::default(),
             task,
@@ -299,6 +319,11 @@ impl App {
             settings,
             closed: false,
         }
+    }
+
+    /// The list beside the page.
+    pub fn list(&self) -> Id<List> {
+        self.list
     }
 
     /// The open task's text.
@@ -369,6 +394,9 @@ impl App {
             Event::Activated(id) if id == self.tasks_button => self.open_section(ui, Section::Tasks),
             Event::Activated(id) if id == self.inbox_button => self.open_section(ui, Section::Inbox),
             Event::Activated(id) if id == self.new_button => self.go(ui, Route::NewTask),
+            Event::Activated(id) if id == self.webb_button => self.open_section(ui, Section::Webb),
+            Event::Activated(id) if id == self.notes_button => self.open_section(ui, Section::Notes),
+            Event::Activated(id) if id == self.scouts_button => self.open_section(ui, Section::Scouts),
             Event::RowChosen(id, row) if id == self.list => {
                 if let Some(route) = self.rows.get(row).and_then(|row| row.route.clone()) {
                     self.go(ui, route);
@@ -408,7 +436,33 @@ impl App {
         if let Some(route) = self.shared.going.take() {
             self.go(ui, route);
         }
+        self.settle_webb(ui);
+        if core::mem::take(&mut self.shared.relist) {
+            self.show_list(ui);
+        }
         self.shared.store.schedule(ui.backend().now());
+    }
+
+    /// Webb's session may have turned out to be the task on show, and its chat may have come to the front or left it.
+    fn settle_webb<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        if let Some(chat) = self.webb.redirect(&self.route) {
+            self.places.remove(&Section::Tasks);
+            self.history.replace(chat.clone());
+            self.show_route(ui, chat);
+        }
+        let chat = self.webb.task_of(&Route::Webb(None)).filter(|_| matches!(self.route, Route::Webb(_)));
+        let reading = chat.filter(|chat| self.shared.focused && self.task.ready_id() == Some(chat)).map(str::to_string);
+        self.webb.reading(ui, &mut self.shared, reading.as_deref());
+        let count = self.webb.unread_count();
+        if count != self.webb_shown {
+            self.webb_shown = count;
+            ui.update(self.webb_button, |button, _| button.set_message(m::webb_count(count)));
+        }
+    }
+
+    /// How many of Webb's replies haven't been read.
+    pub fn webb_unread(&self) -> i64 {
+        self.webb.unread_count()
     }
 
     pub fn news<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
@@ -517,18 +571,34 @@ impl App {
 
     /// Goes to a place, which then belongs to Back and Forward.
     pub fn go<B: Backend>(&mut self, ui: &mut Ui<B>, route: Route) {
+        let route = self.webbs_if_so(route);
         self.history.visit(route.clone());
         self.show_route(ui, route);
     }
 
+    /// The Webb tab if this place is Webb's own session.
+    fn webbs_if_so(&mut self, route: Route) -> Route {
+        match self.webb.redirect(&route) {
+            Some(chat) => {
+                if self.places.get(&Section::Tasks) == Some(&route) {
+                    self.places.remove(&Section::Tasks);
+                }
+                chat
+            }
+            None => route,
+        }
+    }
+
     fn back<B: Backend>(&mut self, ui: &mut Ui<B>) {
         if let Some(route) = self.history.back() {
+            let route = self.webbs_if_so(route);
             self.show_route(ui, route);
         }
     }
 
     fn forward<B: Backend>(&mut self, ui: &mut Ui<B>) {
         if let Some(route) = self.history.forward() {
+            let route = self.webbs_if_so(route);
             self.show_route(ui, route);
         }
     }
@@ -554,6 +624,9 @@ impl App {
         if !matches!(route, Route::NewTask) {
             self.new_task.hide();
         }
+        // Webb's chat takes the whole width, with no list beside it.
+        ui.set_visible(self.left, section != Section::Webb);
+        self.webb.show(ui, &mut self.shared, &route);
         // First, as a control can only take focus once its page is showing.
         let page = self.page_of(&route);
         ui.update(self.pages, |pages, _| pages.show(page));
@@ -569,7 +642,17 @@ impl App {
             }
             Route::Inbox(Some(id)) => self.inbox.show_item(ui, shared, id, self.list.into()),
             Route::NewTask => self.new_task.show(ui, shared),
-            Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => self.webb.show(ui, shared, &route),
+            Route::Webb(item) => {
+                if let Some(chat) = self.webb.task_of(&route).map(str::to_string) {
+                    self.task.open_webb(ui, shared, &chat, item.as_deref());
+                }
+            }
+            Route::Scouts(_) => {
+                if let Some(task) = self.webb.task_of(&route).map(str::to_string) {
+                    self.task.open(ui, shared, &task, None);
+                }
+            }
+            Route::Notes(_) => {}
             Route::Files(_) => self.files.show(ui, shared, &route),
             Route::Settings(_) | Route::Machines | Route::AddMachine(_) | Route::Phone | Route::Connect | Route::WebbDisplay => {
                 self.settings.show(ui, shared, &route);
@@ -593,6 +676,7 @@ impl App {
             Route::Permission(id) if shared.permissions.iter().any(|p| p.id == *id) => PAGE_TASK,
             Route::Inbox(Some(id)) if shared.inbox.iter().any(|i| i.id == *id) => PAGE_INBOX,
             Route::NewTask => PAGE_NEW,
+            Route::Webb(_) | Route::Scouts(_) if self.webb.task_of(route).is_some() => PAGE_TASK,
             Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => PAGE_WEBB,
             Route::Files(_) => PAGE_FILES,
             Route::Settings(_) | Route::Machines | Route::AddMachine(_) | Route::Phone | Route::Connect | Route::WebbDisplay => PAGE_SETTINGS,
@@ -606,7 +690,7 @@ impl App {
         let used = self.places.values().any(|place| match place {
             Route::Task { id, .. } => id == open,
             Route::Permission(id) => self.shared.permissions.iter().any(|p| p.id == *id && p.session == open),
-            _ => false,
+            place => self.webb.task_of(place) == Some(open),
         });
         if !used {
             self.task.leave(ui, &mut self.shared);

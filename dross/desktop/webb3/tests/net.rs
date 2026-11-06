@@ -728,7 +728,7 @@ fn a_request_of_the_api_hears_what_it_asked_for() {
     assert_eq!(notes[0].path, "a.md");
     net.request(Request::Api(Api::WriteNote { path: "a.md".into(), content: "new".into(), version: 1 }));
     let version = until(&news, "the note", |n| match n {
-        News::Answer(Said::Note(note)) => Some(note.version),
+        News::Answer(Said::NoteSaved(note)) => Some(note.version),
         _ => None,
     });
     assert_eq!(version, 2);

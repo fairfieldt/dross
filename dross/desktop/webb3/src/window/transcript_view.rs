@@ -22,6 +22,8 @@ use oscar_ui::{
 };
 use serde_json::{Value, json};
 
+/// How wide a conversation gets, however wide the window.
+const MAX_LINE: u32 = 780;
 /// How many items a conversation keeps. Past this, the oldest go as new ones come, and "Earlier messages" brings them back.
 const MAX_ENTRIES: usize = 2000;
 /// The most memory an open task's pictures may keep. Past this, the rest show by name.
@@ -101,7 +103,7 @@ struct Thread {
     answerable: Option<String>,
     /// What the document has after the items, in order.
     tail: Vec<String>,
-    /// What Webb's thread shows, once that's known.
+    /// What it shows, if it's Webb's own thread. Only that has this.
     display: Option<WebbDisplay>,
     /// The item a link named, until it's found.
     target: Option<String>,
@@ -165,7 +167,7 @@ impl Thread {
         display::hides(self.webb_display(), display::item_category(item))
     }
     fn webb_display(&self) -> Option<&WebbDisplay> {
-        self.display.as_ref().filter(|_| self.session.as_ref().is_some_and(display::is_webb))
+        self.display.as_ref()
     }
     fn at(&self, item: &str) -> Option<usize> {
         self.entries.iter().position(|e| e.item.id == item)
@@ -321,7 +323,7 @@ impl TranscriptView {
         ui.set_flex(frame, 1);
         let scroll = ui.add(frame, Scroll::new().follow_end().report_scrolling());
         let thread = ui.add(scroll, Column::new());
-        let document = ui.add(thread, Document::new());
+        let document = ui.add(thread, Document::new().most_width(MAX_LINE));
         let forms = ui.add(thread, Column::new().padding(6).gap(8));
         ui.set_visible(forms, false);
         Self {
@@ -338,6 +340,11 @@ impl TranscriptView {
             enlarged: None,
             restored: None,
         }
+    }
+
+    /// The session open here, once what it has said has come.
+    pub(super) fn ready_id(&self) -> Option<&str> {
+        self.thread.as_ref().filter(|t| t.loaded).map(|t| t.id.as_str())
     }
 
     /// The session open here, shown or not.
@@ -615,16 +622,21 @@ impl TranscriptView {
                 }
             }
             News::Answer(Answer::Command(command)) => self.command(ui, shared, command.clone()),
-            News::Answer(Answer::WebbDisplay(display)) => self.set_display(ui, shared, display.clone()),
-            News::Answer(Answer::Items { session, page }) if self.open_id() == Some(session.as_str()) => self.find_page(ui, shared, page),
-            News::Settings(key) if key != "webb-read" => {
-                if self.session().is_some_and(display::is_webb) {
-                    shared.ask(Request::Api(Api::WebbDisplay));
-                }
+            News::Answer(Answer::WebbDisplay(_)) if self.thread.as_ref().is_some_and(|t| t.display.is_some()) => {
+                self.set_display(ui, shared, shared.webb_display().clone());
             }
+            News::Answer(Answer::Items { session, page }) if self.open_id() == Some(session.as_str()) => self.find_page(ui, shared, page),
             News::ApiFailed { call, status: _, why } => self.call_failed(ui, shared, call, why),
             _ => {}
         }
+    }
+
+    /// What's open is Webb's own thread, which shows what Settings says. The Webb tab knows that before there's a row to
+    /// say so, and says so first, so that nothing shows that shouldn't.
+    pub(super) fn is_webbs_thread<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        shared.want_webb_display();
+        self.set_display(ui, shared, shared.webb_display().clone());
+        self.session_changed(ui, shared);
     }
 
     /// What Webb's thread shows has changed: everything that it hides goes, and what it shows comes back.
@@ -673,9 +685,8 @@ impl TranscriptView {
         if let Some(session) = shared.session(&thread.id) {
             thread.session = Some(session.clone());
         }
-        // Whether Webb's thread needs to say what it shows.
         if thread.display.is_none() && thread.session.as_ref().is_some_and(display::is_webb) {
-            shared.ask(Request::Api(Api::WebbDisplay));
+            return self.is_webbs_thread(ui, shared);
         }
         if let Some(session) = &thread.session
             && thread.epoch != 0
@@ -957,7 +968,7 @@ impl TranscriptView {
         let intl = ui.intl();
         let context = Context { open: &thread.opened, pictures: &thread.pictures, intl, now, ends_run: false, answerable: false, reveal: false };
         let (tasks, count) = thread.background_tasks();
-        let display = thread.display.as_ref().filter(|_| thread.session.as_ref().is_some_and(display::is_webb));
+        let display = thread.display.as_ref();
         let mut wanted: Vec<(String, Option<Section>)> = Vec::new();
         for stream in thread.streams.open() {
             let hides = match stream.kind.as_str() {

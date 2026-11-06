@@ -94,7 +94,7 @@ pub fn fold_quotes(text: &str) -> String {
 }
 
 /// A plain Unicode fold. `oscar-intl` does this by language, for text that's shown; this only compares.
-fn folded(text: &str) -> String {
+pub(crate) fn folded(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 

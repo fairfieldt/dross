@@ -875,7 +875,7 @@ fn a_parent_moves_up_for_what_is_under_it_and_shows_it() {
 fn a_live_row_during_a_refresh_is_not_undone_by_it() {
     let (mut ui, mut app) = opened();
     app.news(&mut ui, News::Stale);
-    assert_eq!(pump(&mut ui, &mut app), vec![Request::Refresh(Default::default())]);
+    assert!(pump(&mut ui, &mut app).contains(&Request::Refresh(Default::default())));
     app.news(&mut ui, live(session("a", 1, "New", "working")));
     app.news(&mut ui, lists(vec![session("a", 1, "Old", "done"), session("b", 2, "Other", "done")], vec![], vec![], vec![]));
     assert_eq!(list_rows(&mut ui), ["Working", "#1 New", "Done", "#2 Other"]);

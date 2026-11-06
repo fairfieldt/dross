@@ -443,3 +443,33 @@ tokens_cached = {{{$input} in {$output} out ({$percent :number}% cache hit)}}
 context_used = {{{$used}/{$limit}}}
 context_percent = {{{$used}/{$limit} ({$percent :number}%)}}
 archive_vm_warning = {{Archiving this task deletes its VM.}}
+webb_name = {{Webb}}
+webb_count = .input {$count :number}
+  .match $count
+  0 {{Webb}}
+  * {{Webb ({$count})}}
+webb_not_set_up = {{Webb isn't set up on this server.}}
+webb_offline = {{Webb's machine is offline.}}
+webb_ready = {{Webb is ready to start.}}
+webb_start = {{Start Webb}}
+webb_try_again = {{Try again}}
+notes = {{Notes}}
+notes_filter = {{Filter notes}}
+notes_empty = {{No notes yet.}}
+notes_no_match = {{No notes match.}}
+notes_new = {{New note}}
+notes_path = {{Note path}}
+notes_path_example = {{project-notes.md}}
+notes_create = {{Create}}
+notes_edit = {{Edit}}
+notes_save = {{Save}}
+notes_editor = {{Note text}}
+notes_gone = {{No note {$path}.}}
+scouts = {{Scouts}}
+scouts_filter = {{Filter Scouts}}
+scouts_empty = {{No Scouts yet.}}
+scouts_no_match = {{No Scouts match.}}
+scouts_gone = {{No Scout {$name}.}}
+scouts_paused = {{Paused}}
+scouts_every_minutes = {{every {$count :number} min}}
+scouts_every_hours = {{every {$count :number} h}}

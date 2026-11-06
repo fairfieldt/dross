@@ -66,6 +66,8 @@ pub(super) struct TaskPage {
     stopping: Option<String>,
     /// Asking whether to delete a VM along with its task.
     archiving: Option<OpenDialog>,
+    /// It's showing Webb's chat, whose heading is its name.
+    webb_chat: bool,
 }
 
 /// Shows one or the other, in the same place.
@@ -201,12 +203,18 @@ impl TaskPage {
             stop_guard: None,
             stopping: None,
             archiving: None,
+            webb_chat: false,
         }
     }
 
     /// The task open here, shown or not.
     pub(super) fn open_id(&self) -> Option<&str> {
         self.view.open_id()
+    }
+
+    /// The task open here, once what it has said has come.
+    pub(super) fn ready_id(&self) -> Option<&str> {
+        self.view.ready_id()
     }
 
     pub(super) fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
@@ -391,7 +399,18 @@ impl TaskPage {
         }
     }
 
+    /// Opens Webb's chat: its session, whose heading is Webb, showing what Settings says.
+    pub(super) fn open_webb<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str, item: Option<&str>) {
+        // Before what's asked to open it, so that it's answered first.
+        shared.want_webb_display();
+        self.open(ui, shared, id, item);
+        self.webb_chat = true;
+        self.view.is_webbs_thread(ui, shared);
+        self.update_open_task(ui, shared);
+    }
+
     pub(super) fn open<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str, item: Option<&str>) {
+        self.webb_chat = false;
         if self.open_id() == Some(id) {
             self.view.open(ui, shared, id, item);
             return;
@@ -412,7 +431,7 @@ impl TaskPage {
     fn update_open_task<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         self.view.session_changed(ui, shared);
         let session = self.view.session();
-        let label = session.map_or(String::new(), Session::label);
+        let label = if self.webb_chat { ui.intl().format(&m::webb_name()) } else { session.map_or(String::new(), Session::label) };
         let meta = session.map(|session| meta_of(ui, session));
         let origin = session.and_then(|s| match (&s.launched_by, &s.parent_id) {
             (Some(_), _) => Some(s.launched_by_number.filter(|n| *n != 0).map_or_else(m::started_by_task, m::started_by_number)),

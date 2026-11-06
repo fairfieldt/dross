@@ -22,6 +22,7 @@ pub mod streams;
 pub mod tags;
 pub mod text;
 pub mod transcript;
+pub mod webb_rules;
 pub mod window;
 pub mod words;
 
