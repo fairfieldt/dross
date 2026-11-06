@@ -41,21 +41,31 @@ the receiver's actual tailnet address and LAN MAC:
 
 ```sh
 python3 dross/stability/stage-hardware.py \
-  --baseline results/stability/stack-tables-full-20261103 \
+  --baseline results/stability/BASELINE \
   --machine indite \
   --receiver-ip 100.121.199.1 --receiver-mac 24:6e:96:37:bf:40 \
-  --port 6678 --out results/stability/indite-next-acceptance
+  --port 6678 --duration-ms 30000 --out results/stability/indite-next-acceptance
 ```
 
-The helper requires a passing `native-soak-smp4` step whose physical, stack-table
+The helper requires a passing `qemu` or `full` cohort, including normal, audit and
+soak boots at SMP 1 and 4. Its `native-soak-smp4` step's physical, stack-table
 and heap counters all return to baseline. It rejects the older retained-table
 cohort even though that cohort passed its former gate. It checks every artifact hash, verifies
 and extracts its source archive, then rebuilds only the bundled loader. Its finite
 init runs the native recovery checks, POSIX/dynamic-linking fixtures and bounded
 churn workload before reboot. It records
-all selected inputs and the final EFI hash. It does not reserve, install or reboot
+all selected inputs and the final EFI hash. The retained ESP must contain `unixd`;
+the image includes that tested server and requires the POSIX check count recorded
+in the baseline. It does not reserve, install or reboot
 a machine. The requested output directory must be new. Both indite and enlight
 images were packaged through this helper for the recovery acceptance cohort.
+
+To compile an isolated snapshot locally and run its native boots on Voyage with
+KVM, use `python3 dross/stability/run.py --suite qemu --qemu-host voyage.tdf.sh
+--out results/stability/BASELINE`. The runner transfers only its private ESP,
+boot script and watchdog into a new `/tmp/oscar-*-native` directory. It runs QEMU
+with low CPU and I/O priority and copies serial and timeout evidence back before
+archiving each tested ESP. It does not alter another checkout or boot tree.
 
 1. Read `gpuq rules`, inspect `gpuq --on MACHINE status`, request a lease and wait
    for it. Use `ssh MACHINE.tdf.sh 'gpuq run ID -- CMD'` for host mutations.
@@ -94,7 +104,7 @@ no sustained GPU-clock result.
 
 ## Timed single-boot soak
 
-Package from the latest passing full cohort, adding `--duration-ms 28800000`
+Package from the latest passing native cohort, adding `--duration-ms 28800000`
 for eight hours. `hardware.py` supports indite and enlight with their confirmed
 smart-switch pairs. Reserve about 500 minutes through gpuq
 after building the image, then wait for the lease. Run a short timed pilot and

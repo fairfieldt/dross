@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -79,9 +80,9 @@ def terminate_group(process):
     process.wait()
 
 
-def execute(command, cwd, env, log, timeout):
+def execute(command, cwd, env, log, timeout, append=False):
     started = time.monotonic()
-    with log.open('wb') as stream:
+    with log.open('ab' if append else 'wb') as stream:
         try:
             process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stream,
                                        stderr=subprocess.STDOUT, start_new_session=True)
@@ -106,6 +107,38 @@ def execute(command, cwd, env, log, timeout):
             raise
         terminate_group(process)
     return {'status': status, 'exit_code': code, 'seconds': round(time.monotonic() - started, 3)}
+
+
+def remote_native(command, cwd, env, log, timeout, host, remote):
+    """Build the snapshot locally, then boot only its private ESP on a KVM host."""
+    for name in ['qemu.log', 'hang.json']:
+        (cwd/'target'/name).unlink(missing_ok=True)
+    result = execute(command, cwd, {**env, 'BUILD_ONLY': '1'}, log, timeout)
+    if result['status'] != 'pass':
+        return result
+    build_seconds = result['seconds']
+    ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', host]
+    def transfer(arguments):
+        subprocess.run(arguments, check=True, timeout=120, stdout=subprocess.DEVNULL)
+    transfer(['rsync', '-a', '--delete', str(cwd/'target/esp')+'/', f'{host}:{remote}/target/esp/'])
+    transfer(['rsync', '-a', str(cwd/'run-qemu.sh'), f'{host}:{remote}/run-qemu.sh'])
+    transfer(['rsync', '-a', str(cwd/'stability/watch.py'), f'{host}:{remote}/stability/watch.py'])
+    subprocess.run(ssh+[f'rm -f {remote}/target/qemu.log {remote}/target/hang.json {remote}/target/monitor.sock'],
+                   check=True, timeout=15)
+    boot = ['nice', '-n', '19', 'ionice', '-c', '3', 'env', 'PREBUILT=1']
+    boot += [f'{name}={env[name]}' for name in ['SMP', 'MEM', 'TIMEOUT']]
+    boot += ['bash', './run-qemu.sh']
+    remote_command = f'cd {shlex.quote(remote)} && exec '+shlex.join(boot)
+    result = execute(ssh+[remote_command], cwd, env, log, timeout, append=True)
+    result.update(seconds=round(build_seconds+result['seconds'], 3), build_seconds=build_seconds,
+                  qemu_host=host, remote_command=remote_command)
+    # Preserve diagnostic artifacts from a failed boot too. The remote watchdog
+    # bounds QEMU independently if this controller or its SSH connection dies.
+    for name in ['qemu.log', 'hang.json']:
+        exists = subprocess.run(ssh+[f'test -f {remote}/target/{name}'], timeout=15)
+        if exists.returncode == 0:
+            transfer(['rsync', '-a', f'{host}:{remote}/target/{name}', str(cwd/'target'/name)])
+    return result
 
 
 def plan(suite):
@@ -223,7 +256,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--suite', choices=['host', 'qemu', 'full'], default='full')
     parser.add_argument('--out', type=Path, help='New evidence directory (default: results/stability/UTC timestamp)')
+    parser.add_argument('--qemu-host', help='Build locally and boot native ESPs in a private directory on this SSH host')
     args = parser.parse_args()
+    if args.qemu_host and not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*', args.qemu_host):
+        parser.error('--qemu-host must be a hostname')
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     out = (args.out or ROOT / 'results/stability' / stamp).resolve()
     # Source inventory must never recursively ingest a prior validation snapshot.
@@ -247,6 +283,14 @@ def main():
         report['head'] = snapshot(ROOT, work, out)
         report['source_sha256'] = digest(out / 'source.tar.gz')
         (out / 'git-status.txt').write_bytes(subprocess.check_output(['git', 'status', '--short'], cwd=ROOT))
+        remote = '/tmp/'+work.name+'-native'
+        if args.qemu_host:
+            subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', args.qemu_host,
+                            f'test ! -e {remote} && mkdir -p {remote}/target {remote}/stability'],
+                           check=True, timeout=15)
+            report.update(qemu_host=args.qemu_host, remote_work=remote)
+            execute(['ssh', args.qemu_host, 'qemu-system-x86_64 --version'], work/'dross', env,
+                    out/'version-qemu-remote.log', 15)
         versions = [('rustc', ['rustc', '-Vv']), ('cargo', ['cargo', '-V']), ('zig', ['zig', 'version']),
                     ('qemu', ['qemu-system-x86_64', '--version']), ('cc', ['cc', '--version']),
                     ('python', [sys.executable, '--version'])]
@@ -266,7 +310,11 @@ def main():
             report['steps'].append(step)
             write_json(out / 'result.json', report)
             print(f'Running {name}; {directory / "output.log"}', flush=True)
-            step.update(execute(command, work / 'dross', {**env, **overrides}, directory / 'output.log', 1800))
+            if args.qemu_host and name.startswith('native-'):
+                step.update(remote_native(command, work/'dross', {**env, **overrides}, directory/'output.log',
+                                          1800, args.qemu_host, remote))
+            else:
+                step.update(execute(command, work / 'dross', {**env, **overrides}, directory / 'output.log', 1800))
             check_required(name, directory, step)
             step['artifacts'] = evidence(work / 'dross', artifacts, directory / 'artifacts')
             # Optional transcripts depend on which failure path was reached, but

@@ -3,15 +3,16 @@
 dross programs use handles to reach kernel objects and channels to reach system
 services. The shared ABI is in `abi/src/lib.rs`; `user/rt/src/sys.rs` provides
 Rust wrappers. Linux programs can use the same wrappers through the native syscall
-namespace. Linux compatibility supplies its own file descriptors and conventions
-over these mechanisms.
+namespace. The native `unixd` service supplies Linux file descriptors, executable
+loading, process and signal policy over these mechanisms. The kernel forwards
+enrolled processes' Linux calls to the service and validates context changes.
 
 `UNIX_MOUNT` (`sys::unix_mount`) with the path `/` makes a filesystem server the root
-of the Unix tree. The kernel keeps `/dev`, `/proc`, `/sys`, `/tmp` and `/run`. `UNIX_IMAGE`
+of the Unix tree. `unixd` keeps `/dev`, `/proc`, `/sys`, `/tmp` and `/run`. `UNIX_IMAGE`
 (`sys::unix_image`) gives the holder of the system resource the memory of a file in that
 tree, to pass to `spawn_linux`, so that init can start a program from a root on disk.
 
-`MEM_CREATE_PAGED` (`sys::mem_create_paged`) makes memory with no frames, on `unix` kernels, for its creator to fill
+`MEM_CREATE_PAGED` (`sys::mem_create_paged`) makes memory with no frames for its creator to fill
 as it is touched. A fault on it, or a system call needing it, writes `u64 id, u64 cluster` to the given channel and
 waits; the holder of the other end answers with `MEM_SUPPLY`: whole clusters (`PAGER_CLUSTER` bytes, or to the end) of
 page-sized data, or a failure, which ends a faulting program with SIGBUS. A page has one frame from then on. DMA mapping
