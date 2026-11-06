@@ -411,7 +411,9 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
     let master_was_on = config.read32(bdf, COMMAND) & COMMAND_MASTER != 0;
     stop_function(&mut config, bdf);
     let master_off = config.read32(bdf, COMMAND) & COMMAND_MASTER == 0;
-    let exits_good = children.iter().all(|child| child.exit == Some(0) || child.name == "fsd" && MODE == "files-fail");
+    // A filesystem that can't write may not mount, and a stuck controller can't stop cleanly: nvme-check judges those.
+    let may_fail = |child: &Child| child.name == "fsd" && MODE == "files-fail" || child.name == "nvmed" && MODE == "hang";
+    let exits_good = children.iter().all(|child| child.exit == Some(0) || may_fail(child) && child.exit.is_some());
     if timed_out {
         // A driver still running holds its pinned memory, so the account can't empty. The kernel keeps it until reboot.
         println!("rv-nvme: FAIL");
