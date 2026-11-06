@@ -616,6 +616,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ufsd"
+version = "0.1.0"
+dependencies = [
+ "dma-memory",
+ "dross-abi",
+ "dross-rt",
+]
+
+[[package]]
 name = "uguid"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
