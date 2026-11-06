@@ -237,6 +237,22 @@ impl Panel {
         self.edited
     }
 
+    /// Whether the user has changed the prompt, and what it is now, if so.
+    pub(super) fn edited_prompt<B: Backend>(&self, ui: &Ui<B>) -> Option<String> {
+        self.edited.then(|| self.prompt(ui))
+    }
+
+    /// Goes back to the user's own prompt, ready to go on changing it.
+    pub(super) fn restore_edit<B: Backend>(&mut self, ui: &mut Ui<B>, prompt: &str) {
+        self.edited = true;
+        self.editing = true;
+        ui.update(self.editor, |editor, cx| {
+            editor.set_read_only(false);
+            editor.set_text(cx, prompt);
+        });
+        ui.update(self.edit, |edit, _| edit.set_message(m::proposal_done()));
+    }
+
     /// Replaces the prompt, as a program's change: it's still not the user's.
     pub(super) fn set_prompt<B: Backend>(&self, ui: &mut Ui<B>, prompt: &str) {
         ui.update(self.editor, |editor, cx| editor.set_text(cx, prompt));

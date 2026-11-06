@@ -114,6 +114,8 @@ pub(super) struct Inbox {
     /// What's half typed for items that aren't open. Never a secret.
     kept: BTreeMap<String, Kept>,
     replies: BTreeMap<String, String>,
+    /// Prompts of proposals that the user has changed, by item.
+    prompts: BTreeMap<String, String>,
     runners: Runners,
 
     /// What was last open and has been dealt with, which going to the Inbox replaces with the newest need.
@@ -219,6 +221,7 @@ impl Inbox {
             toggled: BTreeSet::new(),
             kept: BTreeMap::new(),
             replies: BTreeMap::new(),
+            prompts: BTreeMap::new(),
             runners: Runners::default(),
             addressed: None,
             at_top: false,
@@ -633,8 +636,12 @@ impl Inbox {
             if typed.is_empty() {
                 self.replies.remove(&id);
             } else {
-                self.replies.insert(id, typed);
+                self.replies.insert(id.clone(), typed);
             }
+            match self.panel.as_ref().and_then(|panel| panel.edited_prompt(ui)) {
+                Some(prompt) => self.prompts.insert(id, prompt),
+                None => self.prompts.remove(&id),
+            };
         }
         self.clear_page(ui);
         self.say(ui, "");
@@ -739,7 +746,9 @@ impl Inbox {
                     self.action(ui, m::deny(), Action::Send(json!({"action": "deny"})));
                 }
                 "question" => {
-                    self.action(ui, m::answer(), Action::Answer);
+                    if !item.questions.is_empty() {
+                        self.action(ui, m::answer(), Action::Answer);
+                    }
                     self.action(ui, m::skip(), Action::Send(json!({"action": "skip"})));
                 }
                 _ if item.takes_reply() => self.fill_need(ui, &item),
@@ -787,7 +796,10 @@ impl Inbox {
                 m::proposal_sends_to(name.as_str())
             }
         };
-        let panel = Panel::add(ui, self.panel_place, &item.id, Some(target), &proposal.prompt, &proposal.label, item.run.clone());
+        let mut panel = Panel::add(ui, self.panel_place, &item.id, Some(target), &proposal.prompt, &proposal.label, item.run.clone());
+        if let Some(prompt) = self.prompts.get(&item.id) {
+            panel.restore_edit(ui, prompt);
+        }
         panel.update(ui, &self.runners);
         ui.set_visible(self.panel_place, true);
         self.panel = Some(panel);
@@ -944,6 +956,7 @@ impl Inbox {
                 // What was typed went with the answer, and isn't kept to come back.
                 self.kept.remove(id);
                 self.replies.remove(id);
+                self.prompts.remove(id);
             }
             News::PermissionAnswered(id) => {
                 self.sending.remove(id);
@@ -1003,7 +1016,11 @@ impl Inbox {
                 match shared.permissions.iter().find(|permission| permission.id == id).cloned() {
                     Some(current) if current != *shown => {
                         let kept = self.form.kept(ui, true);
+                        let typing = self.form.typing_in(ui);
                         self.fill_permission(ui, shared, current, Some(kept));
+                        if let Some(question) = typing {
+                            self.form.type_in(ui, &question);
+                        }
                     }
                     Some(_) => {}
                     None => self.close(ui, shared),
@@ -1031,12 +1048,24 @@ impl Inbox {
             }
             return;
         }
+        // It's all put back, and whoever was typing goes on.
         let kept = self.form.kept(ui, true);
+        let typing = self.form.typing_in(ui);
+        let typing_reply = self.need.as_ref().is_some_and(|need| ui.describe().into_iter().any(|info| info.focused && info.id == need.field));
         let typed = self.need.as_ref().and_then(|need| ui.get(need.field)).map(TextArea::text);
         if let Some(typed) = typed {
             self.replies.insert(current.id.clone(), typed);
         }
+        if let Some(prompt) = self.panel.as_ref().and_then(|panel| panel.edited_prompt(ui)) {
+            self.prompts.insert(current.id.clone(), prompt);
+        }
         self.fill_item(ui, shared, current, Some(kept));
+        if let Some(question) = typing {
+            self.form.type_in(ui, &question);
+        }
+        if let Some(need) = self.need.as_ref().filter(|_| typing_reply) {
+            ui.focus(need.field);
+        }
     }
 
     /// An answer didn't go. What was typed stays, but for a secret. If the server said no, the page shows what's so now.

@@ -96,7 +96,8 @@ impl QuestionForm {
             return Choices::None;
         }
         if !question.multi && !options.iter().any(|option| option.image.is_some()) {
-            let name = crate::rules::clipped(question.text.lines().next().unwrap_or(""), 80);
+            let first_line = markdown::plain_lines(&question.text).into_iter().next().unwrap_or_default();
+            let name = crate::rules::clipped(&first_line, 80);
             let labels: Vec<String> = options.iter().map(|option| option.label.clone()).collect();
             let radio = RadioGroup::new(m::question_choices(name.as_str()), labels.clone()).details(options.iter().map(description));
             return Choices::One { group: ui.add(group, radio), labels };
@@ -160,6 +161,19 @@ impl QuestionForm {
         for shown in self.pictures.iter_mut().filter(|shown| shown.blob == blob) {
             shown.picture = picture.clone();
             ui.update(shown.image, |image, _| image.set_picture(picture.clone()));
+        }
+    }
+
+    /// The question whose field is being typed in, if one is.
+    pub(super) fn typing_in<B: Backend>(&self, ui: &mut Ui<B>) -> Option<String> {
+        let focused = ui.describe().into_iter().find(|info| info.focused)?.id;
+        self.asked.iter().find(|asked| asked.field.is_some_and(|field| focused == field)).map(|asked| asked.id.clone())
+    }
+
+    /// Goes back to typing in this question's field.
+    pub(super) fn type_in<B: Backend>(&self, ui: &mut Ui<B>, question: &str) {
+        if let Some(field) = self.asked.iter().find(|asked| asked.id == question).and_then(|asked| asked.field) {
+            ui.focus(field);
         }
     }
 

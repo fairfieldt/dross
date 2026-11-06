@@ -485,7 +485,7 @@ impl Todos {
             return;
         }
         let same_todo = self.open.as_ref().is_some_and(|open| open.id == item.id);
-        let kept_prompt = self.panel.as_ref().filter(|panel| panel.edited() && same_todo).map(|panel| panel.prompt(ui));
+        let kept_prompt = self.panel.as_ref().filter(|_| same_todo).and_then(|panel| panel.edited_prompt(ui));
         let kept_task = self.open.as_ref().and_then(|open| open.proposal.as_ref()).filter(|_| same_todo).and_then(|proposal| self.chosen_task(ui, &proposal.tasks)).map(|task| task.id.clone());
         self.clear_page(ui);
 
@@ -518,9 +518,9 @@ impl Todos {
                 ui.set_visible(self.choice, true);
                 let prompt = if proposal.tasks.is_empty() { &proposal.start_prompt } else { &proposal.send_prompt };
                 // Where it goes is what the select says.
-                let panel = Panel::add(ui, self.panel_place, &item.id, None, prompt, "", run);
+                let mut panel = Panel::add(ui, self.panel_place, &item.id, None, prompt, "", run);
                 if let Some(kept) = &kept_prompt {
-                    panel.set_prompt(ui, kept);
+                    panel.restore_edit(ui, kept);
                 }
                 self.panel = Some(panel);
             } else {

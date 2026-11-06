@@ -779,6 +779,7 @@ fn a_question_with_no_questions_can_be_skipped_and_shows_its_text() {
     let item = json!({"id": "q", "kind": "question", "state": "open", "text": "Anything?", "seenAt": 1, "questions": []});
     let (mut ui, mut app) = showing(item);
     assert!(shows(&mut ui, "Anything?"));
+    assert!(!has_button(&mut ui, "Answer"));
     click(&mut ui, "Skip");
     assert_eq!(only_reply(pump(&mut ui, &mut app)).1, json!({"action": "skip"}));
 }
@@ -1469,6 +1470,43 @@ fn an_item_that_changes_keeps_what_has_been_answered_of_it() {
     assert_eq!(value_of(&mut ui, "Your answer"), "Because");
     let group = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup).unwrap();
     assert!(group.items[1].state.checked);
+    type_text(&mut ui, " so");
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Your answer"), "Because so", "and whoever was typing goes on");
+}
+
+#[test]
+fn a_need_that_changes_keeps_the_reply_being_written() {
+    let (mut ui, mut app) = showing(need());
+    type_into(&mut ui, &mut app, "Your reply", "Half");
+    app.news(&mut ui, lists(vec![with(need(), json!({"text": "Plug it in now."}))], vec![]));
+    pump(&mut ui, &mut app);
+    assert!(shows(&mut ui, "Plug it in now."));
+    type_text(&mut ui, " done");
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Your reply"), "Half done");
+    assert!(has_button(&mut ui, "Send reply"));
+    assert_eq!(ui.describe().into_iter().filter(|i| i.role == Role::Button && i.name == "Send reply").count(), 1);
+}
+
+#[test]
+fn an_edited_prompt_stays_through_changes_and_comes_back_with_its_item() {
+    let (mut ui, mut app) = inbox_with(vec![proposal(), message()], vec![]);
+    app.open_inbox_item(&mut ui, "pr");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Edit");
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, " Now.");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, lists(vec![with(proposal(), json!({"text": "I can deploy that."})), message()], vec![]));
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Prompt"), "Deploy it to staging. Now.");
+    app.open_inbox_item(&mut ui, "m");
+    pump(&mut ui, &mut app);
+    app.open_inbox_item(&mut ui, "pr");
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Prompt"), "Deploy it to staging. Now.");
+    assert!(has_button(&mut ui, "Done"));
 }
 
 #[test]
@@ -2239,6 +2277,12 @@ fn scenes(locale: &str) {
     choose_row(&mut ui, &app, "t:7");
     pump(&mut ui, &mut app);
     shot(&mut ui, locale, "todo-new-task");
+    let start = ui.intl().format(&oscar_webb3::m::todos_start_task());
+    click(&mut ui, &start);
+    pump(&mut ui, &mut app);
+    let dialog = ui.dialog_window().unwrap();
+    dialog.frame().unwrap();
+    save(dialog, locale, "start-chooser");
 }
 
 #[test]
