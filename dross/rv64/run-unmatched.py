@@ -13,6 +13,7 @@ import re
 import subprocess
 import struct
 import stat
+import time
 
 from private_dtb import install_private_seed
 from fdt_entropy import MAX_DTB
@@ -186,6 +187,7 @@ def network_load(console, server, payload, bundle):
     netboot.install_seed(console, DTB_LOAD)
     print("Fresh per-boot entropy installed in RAM DTB.", flush=True)
     # booti would otherwise leave a second copy of the seed where it relocates the DTB.
+    # It warns about ~0, which is about unaligned DTBs; 0x88000000 is aligned.
     console.command("setenv fdt_high ffffffffffffffff")
 
 
@@ -234,6 +236,7 @@ def main():
                 run_jtag(config, debug, script, timeout, resume_on_failure)
 
             print("Resetting through JTAG; waiting for U-Boot.", flush=True)
+            reset_at = time.monotonic()
             jtag("init; reset run; shutdown")
             console.until(b"Hit any key to stop autoboot", 30)
             console.write(b"\r"); console.until(b"=> ", 5)
@@ -243,6 +246,7 @@ def main():
                 network_load(console, server, payload, bundle)
             if bundle is not None:
                 console.command("setenv initrd_high ffffffffffffffff")  # RAM environment only; never saveenv.
+            print(f"Booting {time.monotonic() - reset_at:.1f} s after reset.", flush=True)
             console.write(boot_command(None if bundle is None else len(bundle)).encode("ascii") + b"\r")
             marker = args.expect.encode() if args.live else b"rv64: shutdown unavailable; halted (success)"
             output = console.until(marker, 120)

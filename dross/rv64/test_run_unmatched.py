@@ -35,6 +35,34 @@ def bundle(names=(b'init',)):
     return data
 
 
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class NetworkBootTests(unittest.TestCase):
+    def test_tftp_request_and_options(self):
+        serve = load('serve', 'uboot/serve.py')
+        request = serve.parse_rrq(b'\0\1name\0octet\0blksize\01468\0windowsize\0100\0tsize\0000\0')
+        self.assertEqual(request[:2], ('name', 'octet'))
+        self.assertEqual(serve.negotiate(request[2], 5000), (1468, 64, {'blksize': '1468', 'windowsize': '64', 'tsize': '5000'}))
+        self.assertIsNone(serve.parse_rrq(b'\0\1name\0'))
+        self.assertEqual(serve.block_count(5000, 1468), 4)
+        self.assertEqual(serve.block_count(2936, 1468), 3)
+
+    def test_card_writes_stay_in_the_reserved_range_and_on_blank_or_earlier_blocks(self):
+        install = load('install', 'uboot/install.py')
+        install.check_range(62000000, 200000)
+        for lba, count in ((61999999, 2), (62199999, 2), (62000000, 0), (0, 34), (62333919, 33)):
+            with self.assertRaises(ValueError):
+                install.check_range(lba, count)
+        self.assertTrue(install.may_overwrite(bytes(4096)))
+        self.assertTrue(install.may_overwrite(image()))
+        self.assertFalse(install.may_overwrite(bytes(100) + b'x'))
+
+
 class BootHandoffTests(unittest.TestCase):
     def test_split_crc_arrow_is_not_a_bootloader_prompt(self):
         output = bytearray(b"crc32 for 84000000 ... 842d334f ==> ")

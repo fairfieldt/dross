@@ -22,8 +22,8 @@ import threading
 import time
 
 TFTP_RRQ, TFTP_DATA, TFTP_ACK, TFTP_ERROR, TFTP_OACK = 1, 3, 4, 5, 6
-TFTP_RETRIES = 8
-TFTP_TIMEOUT = 0.5
+TFTP_RETRIES = 20
+TFTP_TIMEOUT = 0.1
 TFTP_RESEND_GAP = 0.02  # A burst of duplicate ACKs must not resend a window for each.
 
 
