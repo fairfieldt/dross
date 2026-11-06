@@ -4,6 +4,7 @@
 //!
 //! To add a section, fill in its file (`webb.rs`, `files.rs`, `settings.rs`): `build` makes its page, `show` runs when a
 //! route of it opens, `handle` takes its controls' events, `news` hears the server, and `rows` is the list beside the page.
+mod display;
 mod files;
 mod inbox;
 mod list;
@@ -15,7 +16,7 @@ mod tasks;
 mod webb;
 
 use alloc::{collections::BTreeMap, string::{String, ToString}, vec::Vec};
-use crate::api::{InboxItem, Machine, Permission, Session};
+use crate::api::{InboxItem, Machine, Permission, Session, WebbDisplay};
 use crate::http::uuid4;
 use crate::m;
 use crate::net::{News, Request};
@@ -99,6 +100,8 @@ struct Shared {
     going: Option<Route>,
     /// A detail that's finished with, and the place left in its section.
     closing: Option<Route>,
+    /// What Webb's thread shows. See `display`.
+    webb_display: display::Keeper,
 }
 
 impl Shared {
@@ -119,6 +122,14 @@ impl Shared {
     }
     fn now(&self) -> Option<i64> {
         self.clock.map(|clock| clock())
+    }
+    /// Starts keeping `webb_display` up to date. A section that uses it calls this when it opens.
+    fn want_webb_display(&mut self) {
+        self.webb_display.want(&mut self.requests);
+    }
+    /// What Webb's thread shows, as far as is known. See `display`.
+    fn webb_display(&self) -> &WebbDisplay {
+        self.webb_display.value()
     }
     fn session(&self, id: &str) -> Option<&Session> {
         self.sessions.iter().find(|s| s.id == id)
@@ -262,6 +273,7 @@ impl App {
                 refresh_again: false,
                 going: None,
                 closing: None,
+                webb_display: display::Keeper::default(),
             },
             tasks: Tasks::default(),
             task,
@@ -307,6 +319,7 @@ impl App {
             store.begin_seen(now);
         }
         let section = store.pref(SECTION_PREF).and_then(|hash| hash.as_str()).map(|hash| Route::parse(hash).section());
+        self.shared.webb_display.restore(&store);
         self.shared.store = store;
         // Its place isn't kept: what was open may be gone, and restoring has no effects.
         if let Some(section) = section.filter(|section| section_ready(*section)) {
@@ -405,6 +418,7 @@ impl App {
     /// Keeps what the server has said, before the sections hear of it.
     fn absorb<B: Backend>(&mut self, ui: &mut Ui<B>, news: &News) {
         let shared = &mut self.shared;
+        shared.webb_display.hear(news, &mut shared.requests, &mut shared.store);
         match news {
             News::Stale | News::Changed => shared.refresh(),
             News::Lists { sessions, inbox, permissions, machines } => {
