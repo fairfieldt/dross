@@ -416,7 +416,7 @@ fn choosing_a_row_goes_to_its_page() {
 #[test]
 fn the_sidebars_row_opens_the_section() {
     let (mut ui, mut app) = opened();
-    let row = ui.describe().into_iter().find(|info| info.role == Role::List && plain(&info.name) == "Settings").expect("its row in the sidebar");
+    let row = ui.describe().into_iter().find(|info| info.role == Role::Navigation && plain(&info.name) == "Settings").expect("its row in the sidebar");
     ui.invoke(row.id, Action::Choose(0));
     pump(&mut ui, &mut app);
     assert_eq!(selected_page(&mut ui).as_deref(), Some("Machines"));
