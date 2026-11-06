@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Boot the staged AArch64 Unix image (unix/build.py --arch aarch64) on QEMU virt and run its probe."""
+"""Boot the staged AArch64 Unix image (unix/build.py --arch aarch64) on QEMU virt and run its probe, or with --conf,
+the shared init with that init.conf."""
 import argparse
 import os
 from pathlib import Path
@@ -22,10 +23,15 @@ def main():
     parser.add_argument('--log', type=Path, default=ROOT / 'target/aarch64-unix/qemu.log')
     parser.add_argument('--accel', default='hvf' if platform.system() == 'Darwin' else 'kvm')
     parser.add_argument('--module', action='append', default=[], metavar='NAME=PATH')
+    parser.add_argument('--conf', type=Path)
     args = parser.parse_args()
     unix = ROOT / 'unix/target/aarch64'
     staged = unix / 'esp/modules'
     modules = [(path.name, path) for path in sorted(staged.iterdir()) if path.name != 'entropy.seed']
+    if args.conf:
+        kept = {'unixd', 'rootfs.tar'}
+        modules = [module for module in modules if module[0] in kept]
+        modules += [('init', unix / 'kernel/aarch64-unknown-none/release/init'), ('init.conf', args.conf)]
     modules += [item.split('=', 1) for item in args.module]
     args.log.parent.mkdir(parents=True, exist_ok=True)
     bundle = args.log.with_suffix('.modules')
