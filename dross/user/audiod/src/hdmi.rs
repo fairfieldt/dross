@@ -155,6 +155,11 @@ mod tests {
         assert!(!cta(&extension(&[],false)).unwrap().pcm48_stereo16);
     }
     #[test]
+    fn captured_sink_basic_audio_without_sads_supports_stereo_pcm48(){
+        let mut b=[0;128];b[..10].copy_from_slice(&[2,3,10,0x40,0x65,3,0x0c,0,0,0]);b[127]=0x3d;
+        let sink=cta(&b).unwrap();assert!(sink.basic_audio && sink.pcm48_stereo16);assert_eq!(sink.audio_descriptors,0);
+    }
+    #[test]
     fn corrupt_or_truncated_cta_never_yields_sink_capabilities(){
         let mut b=extension(&[0x23,0x09,0x04,0x01],false);b[4]^=1;assert_eq!(cta(&b),Err(EdidError::Checksum));
         assert_eq!(cta(&extension(&[0x24,0x09,0x04,0x01],false)),Err(EdidError::Bounds));
