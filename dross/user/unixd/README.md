@@ -78,6 +78,24 @@ reply channel prevents a late reply from completing another call. Service death 
 malformed replies never cause a syscall to be executed again. Native termination
 remains available if the supervisor fails.
 
+## Cost of a forwarded call
+
+A forwarded call costs a kernel entry, a switch to a worker, the work, and a switch back. Measured on the LCD Steam Deck
+with `results/deck-20261105-power/ub.c`, p50, where each sample also includes the benchmark's own clock reads:
+
+| Call | In-kernel, before this service | First unixd | Now |
+|---|---|---|---|
+| getpid | 0.9 us | 242 us | 21 us |
+| clock_gettime | 1.0 us | 341 us | 23 us |
+| pipe write+read | 2.2 us | 461 us | 38 us |
+| Unix stream round trip | 10.8 us | 601 us | 70 us |
+| mmap+munmap 4 KiB | 10 us | 421 us | 42 us |
+
+`oscar-dpmcheck` frames in 15 s on the same Deck: about 8830, 1018 to 1321, and 4329 to 5427 (`ub-old`, `main-cold`, `dc-p`,
+`ub-fix`). It makes about 40 calls per frame, so the remaining gap is the next thing to measure. Three real S3 cycles passed
+with this path (`dc-u`). A run with the USB disk mounted failed once in three (`usb-s3-b`); its log stops at USB suspend
+and the cause is not established. KVM measurements are in `results/unixd-perf-20261105/`.
+
 ## Validation
 
 From `dross/`:
