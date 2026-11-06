@@ -121,6 +121,13 @@ impl Intl {
         self.tongues.first().map_or("en", |t| &t.tag)
     }
 
+    /// A number as this user's language writes it, for where a message would be too much.
+    pub fn number(&self, value: i64) -> String {
+        let mut out = String::new();
+        write_number(&mut out, value, self.tongues.first().unwrap_or(&self.english));
+        out
+    }
+
     /// The first language with a usable tag, for what depends on the language itself.
     fn locale(&self) -> Option<Locale> {
         self.tongues.iter().find_map(|t| Locale::try_from_str(&t.tag).ok())

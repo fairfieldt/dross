@@ -148,6 +148,7 @@ const CONTROLS: &[Control] = &[
     Control { name: "frame", width: 300, height: 130, build: frame },
     Control { name: "scroll", width: 400, height: 110, build: scroll },
     Control { name: "split", width: 400, height: 170, build: split },
+    Control { name: "ruler", width: 460, height: 60, build: ruler },
     Control { name: "document", width: 420, height: 340, build: document },
     Control { name: "rich-editor", width: 420, height: 300, build: rich_editor },
     Control { name: "file-open", width: 460, height: 260, build: file_open },
@@ -471,6 +472,14 @@ fn split(s: &mut Stage) {
         }
         s.ui.update(split, |v, _| v.show_lower(shown));
     }
+}
+
+fn ruler(s: &mut Stage) {
+    let root = s.ui.root();
+    let plain = s.ui.add(root, Ruler::new(m::ruler(), 48));
+    s.ui.update(plain, |r, _| r.set_page(14, 408, 48, 48));
+    let narrow = s.ui.add(root, Ruler::new(m::ruler(), 48));
+    s.ui.update(narrow, |r, _| r.set_page(14, 408, 96, 24));
 }
 
 /// Styled blocks, some with what only `Document` has, in the program's words and someone else's.

@@ -106,6 +106,12 @@ split-en-XA-1x 400 170 5c2d442aef25b4e4
 split-en-XA-2x 800 340 4c51d7c5c09afbb4
 split-ar-XB-1x 400 170 b178ad6af24112fc
 split-ar-XB-2x 800 340 fa373c62a30db4c5
+ruler-en-1x 460 60 1845fccb4f4dfaf7
+ruler-en-2x 920 120 6d99ebda450f53d6
+ruler-en-XA-1x 460 60 1845fccb4f4dfaf7
+ruler-en-XA-2x 920 120 6d99ebda450f53d6
+ruler-ar-XB-1x 460 60 1845fccb4f4dfaf7
+ruler-ar-XB-2x 920 120 6d99ebda450f53d6
 document-en-1x 420 340 97cd69f33878bbf1
 document-en-2x 840 680 97bdbfce57686e82
 document-en-XA-1x 420 340 9347239a3012d564

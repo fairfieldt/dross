@@ -70,13 +70,9 @@ impl Widget for Ruler {
         }
         let inches = self.page / self.per_inch + 1;
         if self.numbers.len() < inches as usize {
+            let labels: Vec<String> = (0..inches).map(|inch| cx.intl().number(inch as i64)).collect();
             let (text, style) = cx.interface_text(NUMBER_SIZE);
-            self.numbers = (0..inches)
-                .map(|inch| {
-                    let label = alloc::format!("{inch}");
-                    text.layout(&label, &style, None)
-                })
-                .collect();
+            self.numbers = labels.iter().map(|label| text.layout(label, &style, None)).collect();
         }
         Size {
             width: proposal.width.unwrap_or(self.page),

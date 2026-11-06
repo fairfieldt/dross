@@ -163,3 +163,10 @@ fn case_follows_the_language() {
     assert_eq!(Intl::new(&["el"]).uppercase("άμα"), "ΑΜΑ", "Greek drops the accent");
     assert_eq!(Intl::new(&[]).uppercase("file"), "FILE");
 }
+
+#[test]
+fn numbers_on_their_own_follow_the_language() {
+    assert_eq!(Intl::new(&["en"]).number(1234), "1,234");
+    assert_eq!(Intl::new(&["fa"]).number(12), "۱۲");
+    assert_eq!(Intl::new(&[]).number(7), "7");
+}
