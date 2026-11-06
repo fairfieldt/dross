@@ -640,7 +640,9 @@ fn run_common(
                     let is_offer = matches!(
                         packet,
                         Ok(Packet {
-                            message: Message::ClipboardOffer { .. } | Message::Connect { .. },
+                            message: Message::ClipboardOffer { .. }
+                                | Message::Connect { .. }
+                                | Message::ConnectChild { .. },
                             ..
                         })
                     );
@@ -734,6 +736,21 @@ fn run_common(
                                     ) && over
                                     {
                                         server.open_over(id, p.window, new);
+                                    }
+                                    Vec::new()
+                                }
+                                Message::ConnectChild { modal, over } => {
+                                    // A refusal closes the channel, which the program sees as no window.
+                                    let new = next_connection;
+                                    if !server.owns(id, p.window) {
+                                        let _ = sys::close(handles[0]);
+                                    } else if connect(
+                                        &mut connections,
+                                        &mut next_connection,
+                                        notify,
+                                        handles[0],
+                                    ) {
+                                        server.open_child(id, p.window, new, modal, over);
                                     }
                                     Vec::new()
                                 }
