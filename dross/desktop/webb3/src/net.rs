@@ -49,6 +49,9 @@ pub enum Request {
     ForgetImages,
     /// Anything else there is to ask. See `endpoints`.
     Api(Api),
+    /// The user asked to try again: the list's stream connects now, rather than when it next would, and even if the server
+    /// had refused the key.
+    Reconnect,
 }
 
 // News is sent once and then read: boxing a row or an answer would only make it harder to match on.
@@ -186,7 +189,7 @@ const LISTS: [&str; 3] = ["/api/inbox", "/api/permissions", "/api/machines"];
 /// The first step of a request for the work queue.
 fn first_step(request: Request) -> Option<(Job, Step)> {
     Some(match request {
-        Request::Watch(_) | Request::Image(_) | Request::ForgetImages => return None,
+        Request::Watch(_) | Request::Image(_) | Request::ForgetImages | Request::Reconnect => return None,
         Request::Refresh(filter) => (Job::Lists(Vec::new()), get(sessions_path(&filter))),
         Request::Open(session) => {
             let path = items_path(&session, &format!("tail={PAGE}"));
@@ -654,12 +657,24 @@ impl<C: Connector + Clone> Core<C> {
             }
             Request::Image(blob) => self.images.push(blob),
             Request::ForgetImages => self.images.clear(),
+            Request::Reconnect => match &mut self.list {
+                Some(follow) if !follow.lane.busy() => {
+                    follow.at = 0;
+                    follow.retry = RETRY_MIN;
+                }
+                Some(_) => {}
+                None => self.follow_list(),
+            },
             request => self.queue.push_back(request),
         }
     }
 
-    fn run(mut self, inbox: Receiver<Inbox>) {
+    fn follow_list(&mut self) {
         self.list = Some(self.follow(String::from("/api/events?list=1"), list_event));
+    }
+
+    fn run(mut self, inbox: Receiver<Inbox>) {
+        self.follow_list();
         let mut ready = Vec::new();
         loop {
             for message in inbox.try_iter() {

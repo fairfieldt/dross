@@ -214,3 +214,40 @@ fn hiding_a_control_mirrors_the_same_way() {
     let last = ui.find(Role::Button, "Third").unwrap().rect;
     assert_eq!(first.x, last.x + last.w as i32 + 10);
 }
+
+#[test]
+fn focus_can_be_sent_into_a_control_and_finds_the_first_that_can_take_it() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let empty = ui.add(root, Column::new());
+    let column = ui.add(root, Column::new());
+    let hidden = ui.add(column, Button::plain("Hidden"));
+    let disabled = ui.add(column, Button::plain("Disabled"));
+    let usable = ui.add(column, Button::plain("Usable"));
+    ui.add(column, Button::plain("Last"));
+    ui.set_visible(hidden, false);
+    ui.set_enabled(disabled, false);
+    ui.frame().unwrap();
+    assert!(!ui.focus_first_within(empty));
+    assert!(ui.focus_first_within(column));
+    assert!(ui.focus_within(usable));
+    assert!(ui.focus_first_within(usable), "it can be the one itself");
+    ui.set_visible(column, false);
+    assert!(!ui.focus_first_within(column), "nothing with no room can take it");
+}
+
+#[test]
+fn the_window_knows_when_the_user_last_did_anything() {
+    let mut ui = open("en");
+    let root = ui.root();
+    ui.add(root, Button::plain("A button"));
+    assert_eq!(ui.last_input(), 0, "since it opened");
+    ui.backend_mut().clock = 5_000;
+    ui.frame().unwrap();
+    assert_eq!(ui.last_input(), 0, "drawing isn't the user");
+    key(&mut ui, Key::Down);
+    assert_eq!(ui.last_input(), 5_000);
+    ui.backend_mut().clock = 9_000;
+    ui.input(oscar_ui::Input::Pointer { x: 5, y: 5, down: false });
+    assert_eq!(ui.last_input(), 9_000);
+}

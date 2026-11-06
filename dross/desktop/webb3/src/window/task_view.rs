@@ -225,6 +225,19 @@ impl TaskPage {
         ui.focus_within(self.page)
     }
 
+    /// What it's asking in front of the user, as the server knows it.
+    pub(super) fn shown_keys<B: Backend>(&self, ui: &mut Ui<B>) -> Vec<String> {
+        let mut keys: Vec<String> = self.ask_ids.iter().map(|id| format!("perm:{id}")).collect();
+        keys.extend(self.view.cards_in_view(ui));
+        keys
+    }
+
+    /// Where F6 stops in it, in order, each with what the keyboard is in when it's there: what's left of the page goes with
+    /// the conversation.
+    pub(super) fn panes(&self) -> [(AnyId, AnyId); 2] {
+        [(self.page.into(), self.view.document.into()), (self.input.into(), self.input.into())]
+    }
+
     /// The task open here, once what it has said has come.
     pub(super) fn ready_id(&self) -> Option<&str> {
         self.view.ready_id()
@@ -315,7 +328,7 @@ impl TaskPage {
         let Some(session) = self.view.session() else { return };
         let vm = shared.machines.iter().find(|machine| Some(&machine.id) == session.machine_id.as_ref()).and_then(|machine| machine.vm.as_ref());
         if !session.archived && vm.is_some_and(|vm| matches!(vm.state.as_str(), "creating" | "ready")) {
-            self.archiving = Alert::new(m::archive(), m::archive_vm_warning()).destructive(m::archive()).open(ui).ok();
+            self.archiving = Alert::new(m::tasks_archive_vm_title(), m::tasks_archive_vm()).destructive(m::tasks_archive()).open(ui).ok();
         } else {
             self.archive(shared);
         }

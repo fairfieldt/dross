@@ -1,5 +1,5 @@
 //! Routes read and written as the other clients do, from `windows/Webb.Core/WebbRoute.cs`.
-use oscar_webb3::route::{History, Route, Section};
+use oscar_webb3::route::{History, Route, Section, local_route};
 
 #[test]
 fn links_open_what_they_name() {
@@ -130,4 +130,61 @@ fn history_keeps_two_hundred_places() {
         back += 1;
     }
     assert_eq!(back, 199);
+}
+
+#[test]
+fn a_link_on_this_server_is_a_place_here_however_it_is_written() {
+    let origin = "https://webb3.example:8789";
+    let here = Some(Route::task("a"));
+    for link in [
+        "#/s/a",
+        "/#/s/a",
+        "https://webb3.example:8789#/s/a",
+        "https://webb3.example:8789/#/s/a",
+        "https://WEBB3.Example:8789/#/s/a",
+        "HTTPS://webb3.example:8789/index.html#/s/a",
+        "https://webb3.example:8789/?from=mail#/s/a",
+        " https://webb3.example:8789/#/s/a ",
+    ] {
+        assert_eq!(local_route(link, origin), here, "{link}");
+    }
+    assert_eq!(local_route("https://webb3.example:443/#/s/a", "https://webb3.example"), here);
+    assert_eq!(local_route("https://webb3.example/#/s/a", "https://webb3.example"), here);
+    assert_eq!(local_route("http://webb3.example:80/#/s/a", "http://webb3.example"), here);
+}
+
+#[test]
+fn a_link_anywhere_else_is_not() {
+    let origin = "https://webb3.example:8789";
+    for link in [
+        "https://other.example:8789/#/s/a",
+        "https://webb3.example/#/s/a",
+        "https://webb3.example:8790/#/s/a",
+        "http://webb3.example:8789/#/s/a",
+        "https://user@webb3.example:8789/#/s/a",
+        "https://webb3.example:8789.evil.example/#/s/a",
+        "https://webb3.example:8789/other#/s/a",
+        "https://webb3.example:8789/",
+        "https://webb3.example:8789/#anchor",
+        "ftp://webb3.example:8789/#/s/a",
+        "webb3://webb3.example:8789/#/s/a",
+        "mailto:a@b.example",
+        "plain words",
+    ] {
+        assert_eq!(local_route(link, origin), None, "{link}");
+    }
+    assert_eq!(local_route("https://webb3.example/#/s/a", ""), None, "with no server, nothing's on it");
+    assert_eq!(local_route("#/s/a", ""), Some(Route::task("a")), "but a route is a route");
+}
+
+#[test]
+fn back_says_where_it_would_go() {
+    let mut history = History::default();
+    assert_eq!(history.previous(), None);
+    history.visit(Route::Tasks);
+    assert_eq!(history.previous(), None);
+    history.visit(Route::Machines);
+    assert_eq!(history.previous(), Some(&Route::Tasks));
+    history.back();
+    assert_eq!(history.previous(), None);
 }

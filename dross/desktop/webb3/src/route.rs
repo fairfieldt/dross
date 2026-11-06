@@ -222,6 +222,38 @@ impl Section {
     }
 }
 
+/// What a link means here, if it's to a place in this window: `#/…`, as the other clients write them, or the same on
+/// this server, which is `https://HOST:PORT`. Anything else leads elsewhere.
+pub fn local_route(url: &str, origin: &str) -> Option<Route> {
+    let url = url.trim();
+    if url.starts_with("#/") || url.starts_with("/#/") {
+        return Some(Route::parse(url));
+    }
+    let (place, hash) = url.split_once('#')?;
+    if !hash.starts_with('/') {
+        return None;
+    }
+    let (scheme, rest) = place.split_once("://")?;
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(end);
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    let here = origin.split_once("://").and_then(|(scheme, host)| host_port(scheme, host));
+    (here.is_some() && here == host_port(scheme, host) && matches!(path, "" | "/" | "/index.html")).then(|| Route::parse(&format!("#{hash}")))
+}
+
+/// What's compared of a place on the web, the same however it's written. A name and password in front make it another place.
+fn host_port(scheme: &str, host: &str) -> Option<(String, String)> {
+    let usual = match scheme.to_ascii_lowercase().as_str() {
+        "https" => ":443",
+        "http" => ":80",
+        _ => return None,
+    };
+    if host.contains('@') || host.is_empty() {
+        return None;
+    }
+    Some((scheme.to_ascii_lowercase(), host.strip_suffix(usual).unwrap_or(host).to_ascii_lowercase()))
+}
+
 /// How many places back the window remembers.
 const MAX_VISITS: usize = 200;
 
@@ -249,6 +281,10 @@ impl History {
         if let Some(visit) = self.visits.get_mut(self.at) {
             *visit = route;
         }
+    }
+    /// Where Back would go.
+    pub fn previous(&self) -> Option<&Route> {
+        self.visits.get(self.at.checked_sub(1)?)
     }
     pub fn back(&mut self) -> Option<Route> {
         self.at = self.at.checked_sub(1)?;

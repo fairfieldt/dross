@@ -215,6 +215,45 @@ fn a_refused_connection_goes_offline_then_recovers_when_the_server_comes_back() 
 }
 
 #[test]
+fn reconnecting_doesnt_wait_for_the_stream_to_try_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let (tell, news) = channel();
+    let client = Client { connector: HostNetwork, address: address.to_string(), key: "k".into() };
+    let mut net = Net::start(client, move |n| {
+        let _ = tell.send(n);
+    });
+    // Enough failures that the next try is a good while off, a few doublings from a second.
+    for _ in 0..3 {
+        until(&news, "going offline", |n| matches!(n, News::Offline(_)).then_some(()));
+    }
+    let _server = Server::bind(TcpListener::bind(address).unwrap());
+    let asked = Instant::now();
+    net.request(Request::Reconnect);
+    until(&news, "hello", |n| matches!(n, News::Stale).then_some(()));
+    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+}
+
+#[test]
+fn reconnecting_tries_again_with_a_key_that_was_refused() {
+    let server = Server::new();
+    let refused = Arc::new(AtomicUsize::new(1));
+    let first = refused.clone();
+    server.route(LIST_STREAM, move |_, s| {
+        if first.swap(0, Ordering::SeqCst) == 1 {
+            json_answer(s, 401, "");
+        } else {
+            hold_stream("", s);
+        }
+    });
+    let (mut net, news) = server.start();
+    until(&news, "the refusal", |n| matches!(n, News::SignedOut).then_some(()));
+    net.request(Request::Reconnect);
+    until(&news, "hello", |n| matches!(n, News::Stale).then_some(()));
+}
+
+#[test]
 fn the_servers_errors_become_news_and_the_next_request_still_runs() {
     let server = Server::new();
     server.route("GET /api/machines/words", |_, s| json_answer(s, 500, "{\"error\":\"it broke\"}"));

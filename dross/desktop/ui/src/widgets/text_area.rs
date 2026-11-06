@@ -156,7 +156,7 @@ impl TextArea {
         self.label = Some(label);
         self
     }
-    /// Enter emits `Event::Submitted`; Shift-Enter makes a new line.
+    /// Enter emits `Event::Submitted`; Shift-Enter makes a new line, or on one line is left to the program.
     pub fn submit_on_enter(mut self) -> Self {
         self.submit_on_enter = true;
         self
@@ -738,6 +738,10 @@ impl TextArea {
                     return Handled::Yes;
                 }
                 if self.submit_on_enter {
+                    // On one line, that's not a new line, and it's the program's.
+                    if extend {
+                        return Handled::No;
+                    }
                     // Held down, it submits once.
                     if !cx.key_repeat() {
                         let id = cx.id();
