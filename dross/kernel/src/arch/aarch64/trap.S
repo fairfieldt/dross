@@ -92,3 +92,12 @@ trap_return:
     ldp x28, x29, [sp, #224]
     add sp, sp, #288
     eret
+
+// Until cpu::init installs a64_vectors, which need per-CPU data.
+.balign 0x800
+.global a64_early_vectors
+a64_early_vectors:
+.rept 16
+    b a64_early_fault
+    .balign 0x80
+.endr

@@ -1,0 +1,4 @@
+source: sdm845-oneplus-fajita.dtb, with phone/no_map.py's stock regions added to /reserved-memory
+stock regions from: results/oneplus-6t/firmware/abl-findings.md, an offline read of OxygenOS 11.1.2.2
+licence: as sdm845-oneplus-fajita.dtb
+sha256: e85a8371e9646f1542004b3f126027f1a0399f4a09f3207205a309c7e6bd7cec

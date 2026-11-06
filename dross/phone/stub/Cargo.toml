@@ -1,0 +1,20 @@
+[package]
+name = "phone-stub"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "phone-stub"
+path = "src/main.rs"
+test = false
+bench = false
+
+# Not a member of dross's workspace.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1
