@@ -218,6 +218,11 @@ def main():
                             write(b"Z"); sent = 1
                         elif sent == 1 and b"rv-smoke: UART RX received" in line:
                             write(b"Z"); sent = 2
+                        elif b"rv-rtc-set: send host time" in line:
+                            # On the second, so the RTC starts as close to it as it can.
+                            now = time.time()
+                            time.sleep(1 - now % 1)
+                            write(b"T%d\n" % (int(now) + 1))
                     if any(f in output for f in (b"panic:", b"panic on cpu", b"halted (failure)")):
                         raise RuntimeError("native failure; partial UART transcript retained")
                     if marker_received(output, marker): return output

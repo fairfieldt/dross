@@ -177,18 +177,12 @@ fn pcie_bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
     Message::new(text.into_bytes(), handles)
 }
 
-/// Add enabled on-chip devices independently of the optional PCIe host.
 /// Clock values are snapshots, not authority over PRCI or global reset controls.
-pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
-    let mut message = pcie_bootstrap(fdt);
-    let Some(prci) = fdt.find_compatible(&["sifive,fu740-c000-prci"]) else {
-        return message;
-    };
-    let Some(reg) = prci.reg().and_then(|mut r| r.next()) else {
-        return message;
-    };
+fn fu740_clocks(fdt: &fdt::Fdt<'_>) -> Option<bootinfo::fu740::Rates> {
+    let prci = fdt.find_compatible(&["sifive,fu740-c000-prci"])?;
+    let reg = prci.reg().and_then(|mut r| r.next())?;
     if reg.starting_address as u64 != 0x10000000 || reg.size.is_none_or(|s| s < 4096) {
-        return message;
+        return None;
     }
     let hf = prci
         .property("clocks")
@@ -210,7 +204,7 @@ pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
         dross_abi::io::device_fence();
         v
     };
-    let clocks = bootinfo::fu740::rates(
+    Some(bootinfo::fu740::rates(
         hf,
         read(0x1c),
         read(0x20),
@@ -219,7 +213,55 @@ pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
         read(0x54),
         read(0x58),
         read(0x5c),
+    ))
+}
+
+struct I2cMmio;
+const I2C_BASE: u64 = 0x10030000;
+impl fu740_board::i2c::Registers for I2cMmio {
+    fn read(&mut self, offset: usize) -> u8 {
+        dross_abi::io::device_fence();
+        let v = unsafe { (mem::virt(I2C_BASE + offset as u64) as *const u32).read_volatile() };
+        dross_abi::io::device_fence();
+        v as u8
+    }
+    fn write(&mut self, offset: usize, value: u8) {
+        dross_abi::io::device_fence();
+        unsafe { (mem::virt(I2C_BASE + offset as u64) as *mut u32).write_volatile(value as u32) };
+        dross_abi::io::device_fence();
+    }
+    fn deadline(&self, ms: u64) -> u64 { crate::time::now_ns().saturating_add(ms * 1_000_000) }
+    fn expired(&mut self, deadline: u64) -> bool { crate::time::now_ns() >= deadline }
+}
+
+/// The DA9063's clock as Unix time, like x86's `rtc_seconds`; None if there is no
+/// such clock or it has never been set. Runs before anything is granted the bus,
+/// whose controller state it restores. Every wait is bounded by the I2C driver.
+pub fn rtc_seconds(fdt: &fdt::Fdt<'_>) -> Option<u64> {
+    use fu740_board::{i2c::I2c, sensors};
+    let hz = fu740_clocks(fdt)?.peripheral?;
+    let node = fdt.find_node("/soc/i2c@10030000")?;
+    if node.property("status").and_then(|p| p.as_str()).is_some_and(|s| s != "okay" && s != "ok") {
+        return None;
+    }
+    let mut bus = I2c::claim(I2cMmio, hz).ok()?;
+    // RTC_READ is clear only while the counters update, so a second try suffices.
+    let time = (0..3).find_map(|_| sensors::da9063(&mut bus).ok()?.time);
+    bus.stop().ok()?;
+    let time = time.filter(|t| t.year >= 2020)?;
+    crate::println!(
+        "rv64: RTC {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        time.year, time.month, time.day, time.hour, time.minute, time.second
     );
+    Some(sensors::to_epoch(time))
+}
+
+/// Add enabled on-chip devices independently of the optional PCIe host.
+pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
+    let mut message = pcie_bootstrap(fdt);
+    let Some(clocks) = fu740_clocks(fdt) else {
+        return message;
+    };
     let mut text = String::from_utf8(core::mem::take(&mut message.bytes)).unwrap();
     let mut handles = core::mem::take(&mut message.handles);
     text.push_str("soc fu740\n");

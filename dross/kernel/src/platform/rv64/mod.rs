@@ -307,6 +307,9 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
         crate::smp::online(),
         hz
     );
+    if let Some(now) = devices::rtc_seconds(&fdt) {
+        crate::time::set_boot_epoch(now.saturating_sub(crate::time::now_ns() / 1_000_000_000));
+    }
     if boot::start(&fdt) { sched::idle(); }
     let image = Arc::new(Memory::module(INIT.as_ptr() as u64, INIT.len() as u64));
     let (mine, theirs) = ChannelEnd::pair();

@@ -84,7 +84,9 @@ pub fn start(fdt: &fdt::Fdt<'_>) -> bool {
     // The generic initializer keeps an earlier private firmware seed. Without
     // firmware entropy or a fresh module seed it must fail closed.
     crate::random::initialize(seed);
-    let epoch = modules
+    // A clock the board read at boot beats the time the bundle was packed.
+    let rtc = Some(crate::time::boot_epoch()).filter(|&e| e != 0);
+    let epoch = rtc.unwrap_or_else(|| modules
         .iter()
         .find(|m| m.0 == "boot-epoch")
         .map(|(_, off, len)| {
@@ -94,7 +96,7 @@ pub fn start(fdt: &fdt::Fdt<'_>) -> bool {
                 .parse::<u64>()
                 .expect("boot epoch")
         })
-        .unwrap_or(0);
+        .unwrap_or(0));
     crate::time::set_boot_epoch(epoch);
     let mut text = String::new();
     let mut handles = Vec::new();

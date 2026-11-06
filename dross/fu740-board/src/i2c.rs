@@ -74,7 +74,7 @@ impl<R: Registers> I2c<R> {
     pub fn read(&mut self, address: u8, register: u8, data: &mut [u8]) -> Result<()> {
         self.transfer(address, register, data, None)
     }
-    /// Used by the DA9063 wrapper solely for PAGE_CON selection/restoration.
+    /// The DA9063 wrapper's PAGE_CON, RTC counter and RTC enable writes; nothing else.
     pub fn write(&mut self, address: u8, register: u8, data: &[u8]) -> Result<()> {
         self.transfer(address, register, &mut [], Some(data))
     }

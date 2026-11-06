@@ -154,6 +154,7 @@ dependencies = [
  "deck-power",
  "dross-abi",
  "fdt",
+ "fu740-board",
  "linked_list_allocator",
  "noto-sans-mono-bitmap",
  "pmm",
@@ -236,6 +237,10 @@ dependencies = [
  "dross-abi",
  "dross-rt",
 ]
+
+[[package]]
+name = "fu740-board"
+version = "0.1.0"
 
 [[package]]
 name = "gpu-pmcheck"
@@ -425,6 +430,7 @@ version = "0.1.0"
 dependencies = [
  "dross-abi",
  "dross-rt",
+ "fu740-board",
  "rv-storage",
 ]
 

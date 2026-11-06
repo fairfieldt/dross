@@ -32,9 +32,20 @@ temporarily disables repeat-write and automatic page-revert modes, preserving
 other bits, and restores the original byte on both success and failure. An
 unsuccessful restore is an error. RTC decoding checks RTC_EN, RTC_READ, time
 bounds, month length and leap day. A disabled/uninitialized RTC is reported as
-invalid; the driver does not enable or set it. The only PMIC data write is
-PAGE_CON. There are no regulator, voltage, interrupt, alarm, reboot, reset,
+invalid. There are no regulator, voltage, interrupt, alarm, reboot, reset,
 shutdown or power-button commands.
+
+`rv-rtc-set` sets the clock: `rv64/run-unmatched.py` answers its prompt with the host's
+time, on the second. `sensors::set_rtc` writes COUNT_S..COUNT_Y as one burst, keeping
+COUNT_Y's MONITOR bit, and sets CONTROL_E's RTC_EN only if it is clear. `RegisterBus`
+can write only PAGE_CON, those counters and CONTROL_E. The tool reads the time back
+and checks that it ticks across 3 s.
+
+The I2C and PMIC code is the `fu740-board` crate, shared with the kernel, which reads
+the clock once at boot (`rtc_seconds` in `kernel/src/platform/rv64/devices.rs`) as x86
+reads CMOS, before it grants the bus to anyone. A valid time from 2020 on sets the boot
+epoch, which reaches `SYSTEM_INFO`, `$boot-epoch`, unixd and fsd. Otherwise the boot epoch
+comes from the bundle's `boot-epoch` module, as before: the time it was packed.
 
 Standalone launch consumes the kernel's stable binary bootstrap followed by the
 named platform message, then calls System exit after all I2C objects and mappings
@@ -43,13 +54,13 @@ exit instead. This behavior shares `rv-storage::platform`.
 
 ```
 cargo build --release --target riscv64gc-unknown-none-elf -p rv-board
-cargo test -p rv-board --lib --target aarch64-apple-darwin
+cargo test -p fu740-board --target aarch64-apple-darwin
 ```
 
-The eleven host tests cover command sequencing, bounds, prescaler rounding,
+The host tests cover command sequencing, bounds, prescaler rounding,
 NACK/arbitration/timeout paths, restoration, temperature pairs and units,
-DA9063 page restoration on read failure, and RTC validation. Physical device
-identity, temperature, RTC and teardown checks remain board acceptance work.
+DA9063 page restoration on read failure, RTC validation, calendar conversion and
+the exact writes `set_rtc` makes.
 
 References:
 

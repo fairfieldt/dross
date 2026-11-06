@@ -1,12 +1,19 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use dross_rt::{bootstrap::Bootstrap, println, Handle};
+use dross_rt::{bootstrap::Bootstrap, println, sys, Handle};
 use rv_board::{i2c::I2c, native::Mmio, sensors};
 dross_rt::main!(main);
 fn main(handle: Handle) -> i32 {
     let (boot, system) = rv_storage::platform::read(handle).expect("board bootstrap");
     let result = run(&boot);
+    if let Some(system) = system {
+        let mut info = [0u64; 4];
+        // What the kernel took from the RTC at boot; 0 when it could not use it.
+        if sys::raw(dross_abi::sys::SYSTEM_INFO, [system.0 as u64, info.as_mut_ptr() as u64, 0, 0, 0, 0]).is_ok() {
+            println!("rv-board: kernel boot epoch {}", info[3]);
+        }
+    }
     rv_storage::platform::finish(boot, handle, system, result)
 }
 fn run(boot: &Bootstrap) -> i32 {

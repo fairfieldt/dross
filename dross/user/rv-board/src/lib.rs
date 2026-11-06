@@ -1,6 +1,5 @@
-//! Native Unmatched board readings. No regulator, clock, alarm or power changes.
+//! Native Unmatched board readings and the RTC time. No regulator, clock, alarm or power changes.
 #![no_std]
-pub mod i2c;
-pub mod sensors;
+pub use fu740_board::{i2c, sensors};
 #[cfg(not(test))]
 pub mod native;
