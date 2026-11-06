@@ -1989,8 +1989,8 @@ fn a_row_shares_a_baseline_at_every_scale() {
         let button = AnyId::from(ui.add(row, Button::plain("H")));
         let field = ui.add(row, TextArea::field().label(m::name()));
         ui.update(field, |f, cx| f.set_text(cx, "H"));
-        let select = ui.add(row, Select::new(m::size(), vec!["H".into()]));
-        ui.update(select, |s, _| s.set_chosen(Some(0)));
+        let select = ui.add(row, Select::new(m::size(), vec!["مرحبا".into(), "H".into()]));
+        ui.update(select, |s, _| s.set_chosen(Some(1)));
         let check = AnyId::from(ui.add(row, Checkbox::new("H")));
         let radio = AnyId::from(ui.add(row, RadioGroup::new(m::size(), ["H"])));
         ui.frame().unwrap();

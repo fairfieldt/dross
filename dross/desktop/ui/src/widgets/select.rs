@@ -274,7 +274,9 @@ impl Widget for Select {
         (!self.tip_words.is_empty()).then_some(&self.tip_words)
     }
     fn baseline(&self, scale: u32) -> Option<i32> {
-        self.layouts.first().map(|l| l.baseline().div_euclid(scale as i32) + PAD_Y as i32)
+        // What shows, which can be in a script with another baseline from the rest.
+        let shows = self.chosen.and_then(|chosen| self.layouts.get(chosen)).or(self.placeholder_layout.as_ref()).or(self.layouts.first());
+        shows.map(|l| l.baseline().div_euclid(scale as i32) + PAD_Y as i32)
     }
     fn semantics(&self) -> Semantics {
         Semantics {
