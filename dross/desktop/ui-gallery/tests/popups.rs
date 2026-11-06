@@ -4,14 +4,15 @@ use oscar_desktop::{
     popup::{PopupClient, PopupNews},
     protocol::{self, MAX_TITLE, MAX_TITLE_MASK_HEIGHT, Message, Packet},
     server::{POPUP_MARGIN, Server},
-    ui::Theme,
+    theme::Theme,
 };
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Backend, BackendError, BackendEvent, Cursor, Event, Headless, Info, Input, Key, Mods, Rect, Role, Ui, UiOptions,
+    Backend, BackendError, BackendEvent, Cursor, Event, Headless, Info, Input, Key, Mods, Rect, Relation, Role, Ui,
+    UiOptions,
     widgets::{
-        Block, Button, Column, Document, MenuBar, MenuEntry, RichEditor, Ruler, Scroll, Section, Select, Sheet,
+        Block, Button, Column, Document, MenuBar, MenuEntry, MenuItem, RichEditor, Ruler, Scroll, Section, Select, Sheet,
         Split, TextArea, open_context_menu,
     },
 };
@@ -56,9 +57,13 @@ fn drain<B: Backend>(ui: &mut Ui<B>) -> Vec<Event> {
         }
     }
 }
-/// What a menu's open popup reports, in one place for when roles change.
+/// What an open popup reports, in one place.
 fn open_menu<B: Backend>(ui: &mut Ui<B>) -> Option<Info> {
-    ui.describe().into_iter().find(|i| i.role == Role::MenuItem)
+    ui.describe().into_iter().find(|i| i.role == Role::Menu)
+}
+/// The lines of an open popup, by name.
+fn menu_lines<B: Backend>(ui: &mut Ui<B>) -> Vec<String> {
+    open_menu(ui).map_or(Vec::new(), |menu| menu.items.into_iter().map(|item| item.name).collect())
 }
 fn lines(count: u32) -> Vec<MenuEntry> {
     (0..count).map(|i| MenuEntry::Plain(format!("Line {i}"), i)).collect()
@@ -97,7 +102,7 @@ mod both_ways {
             click(&mut ui, 12, 8);
             assert!(drain(&mut ui).is_empty());
             let popup = open_menu(&mut ui).expect("open");
-            assert_eq!(popup.name, "Line 0 Line 1 Line 2");
+            assert_eq!(menu_lines(&mut ui), ["Line 0", "Line 1", "Line 2"]);
             click(&mut ui, popup.rect.x + 8, popup.rect.y + popup.rect.h as i32 - 8);
             assert_eq!(drain(&mut ui), [Event::Command(2)]);
             assert!(open_menu(&mut ui).is_none());
@@ -141,7 +146,7 @@ mod both_ways {
             drain(&mut ui);
             key(&mut ui, Key::Right);
             drain(&mut ui);
-            assert_eq!(open_menu(&mut ui).expect("the next").name, "Line 0 Line 1");
+            assert_eq!(menu_lines(&mut ui), ["Line 0", "Line 1"], "the next");
             key(&mut ui, Key::Enter);
             assert_eq!(drain(&mut ui), [Event::Command(0)]);
         });
@@ -170,7 +175,7 @@ mod both_ways {
             key(&mut ui, Key::Enter);
             drain(&mut ui);
             let popup = open_menu(&mut ui).expect("open");
-            let wide = ui.find(Role::Button, "File name").unwrap().rect.w;
+            let wide = ui.find(Role::Select, "File name").unwrap().rect.w;
             assert!(popup.rect.w >= wide);
             click(&mut ui, popup.rect.x + 8, popup.rect.y + 8);
             assert!(drain(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(id, 0) if *id == select)));
@@ -790,7 +795,6 @@ struct Served {
     title: Option<String>,
     in_flight: bool,
     popups: PopupClient,
-    popup_size: (u32, u32),
     popup_pixels: Vec<u32>,
 }
 impl Served {
@@ -810,7 +814,6 @@ impl Served {
             title: Some(title.into()),
             in_flight: false,
             popups: PopupClient::default(),
-            popup_size: (0, 0),
             popup_pixels: Vec::new(),
         }
     }
@@ -819,6 +822,18 @@ impl Served {
     }
 }
 impl Backend for Served {
+    /// As `Message::ConnectChild` does, on a connection of its own.
+    fn open_child(&self, width: u32, height: u32, title: &str, relation: Relation) -> Result<(Self, u32, u32), BackendError> {
+        let (modal, over) = match relation {
+            Relation::Modal => (true, true),
+            Relation::Child => (false, true),
+            Relation::Beside => (false, false),
+        };
+        let client = self.client + 100;
+        let owned = self.desktop.borrow_mut().server.open_child(self.client, self.id, client, modal, over);
+        assert!(owned);
+        Ok((Served::open(&self.desktop, client, (width, height), title), width, height))
+    }
     fn poll(&mut self) -> Result<Option<BackendEvent>, BackendError> {
         loop {
             let Some(p) = self.desktop.borrow_mut().mail.entry(self.client).or_default().pop_front() else {
@@ -834,10 +849,9 @@ impl Backend for Served {
                     self.send(id, Message::Close);
                     continue;
                 }
-                PopupNews::Placed(rect) => {
-                    self.popup_size = (rect.w, rect.h);
-                    self.popup_pixels = vec![0; (rect.w * rect.h) as usize];
-                    return Ok(Some(BackendEvent::PopupPlaced(rect)));
+                PopupNews::Placed { placed, room } => {
+                    self.popup_pixels = vec![0; (placed.w * placed.h) as usize];
+                    return Ok(Some(BackendEvent::PopupPlaced { placed, room }));
                 }
                 PopupNews::Other => {}
             }
@@ -1127,6 +1141,152 @@ mod on_a_real_window_server {
         user_clicks(&mut ui, x + W as i32 - 12, y + 8);
         let rect = open_menu(&mut ui).expect("open").rect;
         assert_eq!(rect.x + rect.w as i32, W as i32, "{rect:?}");
+    }
+
+    #[test]
+    fn a_modal_dialog_has_its_own_popups_and_its_parent_can_not_get_in_the_way() {
+        let desktop = Desktop::new(1280, 800);
+        // Big enough to show past the dialog and its menu, which opens centered over it.
+        let options = UiOptions { width: 900, height: 600, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+        let mut parent = Ui::open(Served::open(&desktop, 1, (900, 600), "Parent"), options).unwrap();
+        menu_bar(&mut parent, lines(3));
+        drain(&mut parent);
+        let (px, py) = content(&parent);
+        let (outside_x, outside_y) = (px + 890, py + 590);
+        let mut dialog = parent.open_child(W, H, &m::title(), Relation::Modal).unwrap();
+        menu_bar(&mut dialog, lines(20));
+        drain(&mut dialog);
+        drain(&mut parent);
+        let id = dialog.backend().id;
+        assert_eq!(desktop.borrow().server.focused(), Some(id));
+        assert_eq!(desktop.borrow().server.window_title(id), Some("Save File"), "the child's title goes as any does");
+        // The dialog's menu goes past its edge, on its own connection, and is the top of the family.
+        let (x, y) = content(&dialog);
+        assert_eq!(user_clicks(&mut dialog, x + 12, y + 8), []);
+        let popup = desktop.borrow().server.popup().expect("open");
+        assert_eq!(desktop.borrow().server.focused(), Some(id));
+        assert_eq!(desktop.borrow().server.stacking().last(), Some(&popup));
+        let rect = open_menu(&mut dialog).unwrap().rect;
+        assert!(rect.y + rect.h as i32 > H as i32);
+        // A press on the parent, which the dialog keeps out, closes the menu and goes nowhere.
+        desktop.borrow_mut().seat(Input::Pointer { x: outside_x, y: outside_y, down: false });
+        desktop.borrow_mut().seat(Input::Pointer { x: outside_x, y: outside_y, down: true });
+        desktop.borrow_mut().seat(Input::Pointer { x: outside_x, y: outside_y, down: false });
+        assert_eq!(drain(&mut dialog), []);
+        assert_eq!(drain(&mut parent), []);
+        assert_eq!(desktop.borrow().server.popup(), None);
+        assert!(open_menu(&mut dialog).is_none());
+        assert_eq!(desktop.borrow().server.focused(), Some(id));
+        // It opens again, and a line out past the dialog's edge works.
+        assert_eq!(user_clicks(&mut dialog, x + 12, y + 8), []);
+        let rect = open_menu(&mut dialog).unwrap().rect;
+        let line = y + rect.y + rect.h as i32 - 8;
+        assert_eq!(user_clicks(&mut dialog, x + rect.x + 8, line), [Event::Command(19)]);
+        // Under its dialog, the parent's own menu opens only in its window, for nobody to use until the dialog goes.
+        assert_eq!(desktop.borrow().server.popup(), None);
+    }
+
+    #[test]
+    fn a_window_under_a_modal_dialog_gets_no_popup() {
+        let desktop = Desktop::new(1280, 800);
+        let mut parent = window(&desktop, 1, "en", "Parent");
+        let root = parent.root();
+        struct Asks;
+        impl oscar_ui::Widget for Asks {
+            fn measure(&mut self, _: &mut oscar_ui::Cx, _: oscar_ui::Proposal) -> oscar_ui::Size {
+                oscar_ui::Size::default()
+            }
+        }
+        let asks = parent.add(root, Asks);
+        drain(&mut parent);
+        let (x, y) = content(&parent);
+        // Even having just heard from the user.
+        user_clicks(&mut parent, x + 50, y + 50);
+        drain(&mut parent);
+        let mut dialog = parent.open_child(W, H, &m::title(), Relation::Modal).unwrap();
+        drain(&mut dialog);
+        parent.update(asks, |_, cx| open_context_menu(cx, lines(3), 0, 0, false));
+        drain(&mut parent);
+        assert_eq!(desktop.borrow().server.popup(), None, "refused");
+        assert!(open_menu(&mut parent).is_some(), "so in its window");
+        assert_eq!(desktop.borrow().server.focused(), Some(dialog.backend().id));
+    }
+
+    #[test]
+    fn opening_a_dialog_closes_a_popup_on_the_window_it_opens_from() {
+        let desktop = Desktop::new(1280, 800);
+        let mut ui = window(&desktop, 1, "en", "Small");
+        menu_bar(&mut ui, lines(3));
+        drain(&mut ui);
+        let (x, y) = content(&ui);
+        user_clicks(&mut ui, x + 12, y + 8);
+        assert!(desktop.borrow().server.popup().is_some());
+        let mut dialog = ui.open_child(W, H, &m::title(), Relation::Modal).unwrap();
+        assert_eq!(desktop.borrow().server.popup(), None);
+        // It hears of the popup and that it's lost focus, and nothing's chosen.
+        assert_eq!(drain(&mut ui), [Event::WindowFocus(false)]);
+        assert!(open_menu(&mut ui).is_none(), "the window heard");
+        drain(&mut dialog);
+        assert_eq!(desktop.borrow().server.focused(), Some(dialog.backend().id));
+    }
+
+    #[test]
+    fn a_submenu_opens_on_the_screen_past_its_window_and_keeps_its_place() {
+        let desktop = Desktop::new(1280, 800);
+        let mut ui = window(&desktop, 1, "en", "Small");
+        let mut entries = lines(4);
+        entries.push(MenuEntry::Item(MenuItem::new(m::open(), 50).submenu(lines(6))));
+        menu_bar(&mut ui, entries);
+        drain(&mut ui);
+        let (x, y) = content(&ui);
+        assert_eq!(user_clicks(&mut ui, x + 12, y + 8), []);
+        let before = desktop.borrow().server.popup().unwrap();
+        let (mx, my, mw, mh) = desktop.borrow().server.window_rect(before).unwrap();
+        // The last line, past the window's edge, opens its menu beside this one.
+        let line = (mx + 10, my + mh as i32 - 12);
+        desktop.borrow_mut().seat(Input::Pointer { x: line.0, y: line.1, down: false });
+        drain(&mut ui);
+        let shown = user_clicks(&mut ui, line.0, line.1);
+        assert_eq!(shown, []);
+        let after = desktop.borrow().server.popup().unwrap();
+        assert_ne!(after, before, "replaced");
+        let (ax, ay, aw, ah) = desktop.borrow().server.window_rect(after).unwrap();
+        assert_eq!((ax, ay), (mx, my), "the first menu didn't move");
+        assert!(aw > mw && ah >= mh, "room for both: {aw}x{ah} from {mw}x{mh}");
+        let menu = open_menu(&mut ui).unwrap();
+        let names: Vec<&str> = menu.items.iter().map(|item| item.name.as_str()).collect();
+        assert!(names.contains(&"Open") && names.iter().filter(|n| **n == "Line 5").count() == 1, "{names:?}");
+        // Its lines work, in the window's coordinates, from out past the first menu.
+        let item = menu.items.iter().find(|item| item.name == "Line 5").unwrap();
+        let at = (x + item.rect.x + 6, y + item.rect.y + 6);
+        assert_eq!(user_clicks(&mut ui, at.0, at.1), [Event::Command(5)]);
+        assert_eq!(desktop.borrow().server.popup(), None);
+    }
+
+    #[test]
+    fn a_submenu_near_the_edge_of_the_screen_opens_the_other_way() {
+        let desktop = Desktop::new(420, 700);
+        let mut ui = window(&desktop, 1, "en", "Small");
+        let mut entries = lines(2);
+        entries.push(MenuEntry::Item(MenuItem::new(m::long_action(), 50).submenu(lines(3))));
+        menu_bar(&mut ui, entries);
+        drain(&mut ui);
+        let (x, y) = content(&ui);
+        user_clicks(&mut ui, x + 12, y + 8);
+        let first = desktop.borrow().server.popup().unwrap();
+        let (mx, my, _, mh) = desktop.borrow().server.window_rect(first).unwrap();
+        let line = (mx + 10, my + mh as i32 - 12);
+        desktop.borrow_mut().seat(Input::Pointer { x: line.0, y: line.1, down: false });
+        drain(&mut ui);
+        assert_eq!(user_clicks(&mut ui, line.0, line.1), []);
+        let both = desktop.borrow().server.popup().unwrap();
+        let (ax, _, aw, _) = desktop.borrow().server.window_rect(both).unwrap();
+        assert!(ax >= 0 && ax as u32 + aw <= 420, "on the screen: {ax} {aw}");
+        let menu = open_menu(&mut ui).unwrap();
+        let item = menu.items.iter().find(|item| item.name == "Line 2").unwrap();
+        let at = (x + item.rect.x + 6, y + item.rect.y + 6);
+        assert!(at.0 >= 0 && at.0 < 420);
+        assert_eq!(user_clicks(&mut ui, at.0, at.1), [Event::Command(2)], "and it can be chosen");
     }
 
     #[test]

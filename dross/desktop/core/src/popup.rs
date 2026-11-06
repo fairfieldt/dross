@@ -14,8 +14,8 @@ pub enum PopupNews {
     Other,
     /// About a popup that's gone, which needs nothing done.
     Stale,
-    /// The popup asked for, here relative to the window. Its surface comes with this.
-    Placed(Rect),
+    /// The popup asked for, here relative to the window, and where a popup can go. Its surface comes with this.
+    Placed { placed: Rect, room: Rect },
     /// A popup no longer wanted, which should be closed. Its surface comes with this.
     Unwanted(u32),
     Refused,
@@ -76,6 +76,10 @@ impl PopupClient {
                 y,
                 width,
                 height,
+                room_x,
+                room_y,
+                room_width,
+                room_height,
             } => {
                 if self.asked != Some(packet.serial) {
                     return PopupNews::Unwanted(packet.window);
@@ -87,7 +91,10 @@ impl PopupClient {
                     y,
                     in_flight: false,
                 });
-                PopupNews::Placed(Rect::new(x, y, width, height))
+                PopupNews::Placed {
+                    placed: Rect::new(x, y, width, height),
+                    room: Rect::new(room_x, room_y, room_width, room_height),
+                }
             }
             Message::Error(_) if packet.serial & ASK != 0 => {
                 if self.asked == Some(packet.serial) {

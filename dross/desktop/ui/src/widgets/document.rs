@@ -1242,6 +1242,7 @@ impl Widget for Document {
             role: Role::Document,
             name: String::new(),
             value,
+            ..Semantics::default()
         }
     }
 }

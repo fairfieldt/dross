@@ -10,3 +10,5 @@ kind = .match $what
   folder {{Folder}}
   * {{Item}}
 only_english = {{Only English}}
+due = {{Due {$when :date}}}
+sent = {{Sent {$when :datetime}}}

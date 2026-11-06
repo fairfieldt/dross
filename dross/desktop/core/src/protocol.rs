@@ -174,6 +174,10 @@ pub enum Message {
     /// Exactly one channel endpoint accompanies this: a new connection, for another window of the program, which opens
     /// over this window if `over`.
     Connect { over: bool },
+    /// Exactly one channel endpoint accompanies this: a new connection, whose windows are children of this window. They
+    /// stay above it, rise with it and close with it, and while a `modal` one is open this window takes no input. They
+    /// open centered over it if `over`, else wherever there's room. One too large for the screen is made smaller.
+    ConnectChild { modal: bool, over: bool },
     /// The answer: `len` bytes of UTF-8 in the one memory capability with it. Zero, with none, if
     /// there's nothing to paste or the window may not have it.
     ClipboardData {
@@ -193,13 +197,17 @@ pub enum Message {
         width: u32,
         height: u32,
     },
-    /// Where the popup went, relative to its parent's content, and how big it is. The header names the popup. Exactly
-    /// one mapped-memory capability accompanies this, its surface.
+    /// Where the popup went, relative to its parent's content, and how big it is, then where a popup can go, for one
+    /// that grows sideways. The header names the popup. Exactly one mapped-memory capability accompanies this, its surface.
     PopupPlaced {
         x: i32,
         y: i32,
         width: u32,
         height: u32,
+        room_x: i32,
+        room_y: i32,
+        room_width: u32,
+        room_height: u32,
     },
     /// What the pointer looks like over this window's content.
     SetCursor(Cursor),
@@ -338,14 +346,25 @@ impl Packet {
                 y,
                 width,
                 height,
+                room_x,
+                room_y,
+                room_width,
+                room_height,
             } => {
-                if !popup_size_valid(*width, *height) {
+                if !popup_size_valid(*width, *height)
+                    || *room_width > MAX_DIMENSION
+                    || *room_height > MAX_DIMENSION
+                {
                     return Err(Fault::Malformed);
                 }
                 put(&mut p, *x as u32);
                 put(&mut p, *y as u32);
                 put(&mut p, *width);
                 put(&mut p, *height);
+                put(&mut p, *room_x as u32);
+                put(&mut p, *room_y as u32);
+                put(&mut p, *room_width);
+                put(&mut p, *room_height);
                 36
             }
             Message::SetCursor(cursor) => {
@@ -413,6 +432,11 @@ impl Packet {
             Message::Connect { over } => {
                 p.push(u8::from(*over));
                 26
+            }
+            Message::ConnectChild { modal, over } => {
+                p.push(u8::from(*modal));
+                p.push(u8::from(*over));
+                30
             }
             Message::ClipboardData { len } => {
                 put(&mut p, *len);
@@ -562,6 +586,10 @@ impl Packet {
             },
             (23, 0) => Message::ClipboardRequest,
             (26, 1) => Message::Connect { over: boolean(p[0])? },
+            (30, 2) => Message::ConnectChild {
+                modal: boolean(p[0])?,
+                over: boolean(p[1])?,
+            },
             (24, 4) => Message::ClipboardData {
                 len: get(p, 0)?,
             },
@@ -598,9 +626,10 @@ impl Packet {
                     height,
                 }
             }
-            (36, 16) => {
+            (36, 32) => {
                 let (width, height) = (get(p, 8)?, get(p, 12)?);
-                if !popup_size_valid(width, height) {
+                let (room_width, room_height) = (get(p, 24)?, get(p, 28)?);
+                if !popup_size_valid(width, height) || room_width > MAX_DIMENSION || room_height > MAX_DIMENSION {
                     return Err(Fault::Malformed);
                 }
                 Message::PopupPlaced {
@@ -608,6 +637,10 @@ impl Packet {
                     y: get(p, 4)? as i32,
                     width,
                     height,
+                    room_x: get(p, 16)? as i32,
+                    room_y: get(p, 20)? as i32,
+                    room_width,
+                    room_height,
                 }
             }
             (37, 1) => Message::SetCursor(match p[0] {

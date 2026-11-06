@@ -8,6 +8,13 @@ use oscar_desktop_gpu::power_protocol::{
     self as protocol, Failure, Lifecycle, Machine, Operation, Reply, Request, State,
 };
 
+/// Some pixels that depend on what the terminal holds: a row of its cells' colors.
+fn draw(terminal: &Terminal, texture: &mut Canvas) {
+    for (x, cell) in terminal.cells().iter().take(200).enumerate() {
+        texture.fill(Rect::new(x as i32, 0, 1, 120), cell.fg);
+    }
+}
+
 fn request(sequence: u64, operation: Operation) -> Request {
     Request {
         sequence,
@@ -241,7 +248,7 @@ fn same_clients_scene_focus_and_terminal_parser_survive_display_recreation() {
     let notes = create(&mut output.server, 12, "Notes");
     let shell = create(&mut output.server, 44, "Terminal");
     let mut texture = Canvas::new(200, 120).unwrap();
-    terminal.draw(&mut texture, Rect::new(0, 0, 200, 120), true);
+    draw(&terminal, &mut texture);
     output
         .server
         .present_shared(44, shell, 2, |pixels| {
@@ -282,7 +289,7 @@ fn same_clients_scene_focus_and_terminal_parser_survive_display_recreation() {
         0xc65d5d,
         "partial ANSI state was retained"
     );
-    terminal.draw(&mut texture, Rect::new(0, 0, 200, 120), true);
+    draw(&terminal, &mut texture);
     let done = output
         .server
         .present_shared(44, shell, 9, |pixels| {

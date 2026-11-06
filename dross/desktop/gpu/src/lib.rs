@@ -1134,7 +1134,7 @@ impl Drop for Renderer {
 mod tests {
     use super::*;
     use oscar_desktop::{
-        protocol::{Cursor, Input, Key, MAX_TITLE_MASK_HEIGHT, MAX_TITLE_MASK_WIDTH, Message, Mods, Packet},
+        protocol::{Cursor, Input, MAX_TITLE_MASK_HEIGHT, MAX_TITLE_MASK_WIDTH, Message, Packet},
         server::{MAX_WINDOWS, Server},
     };
 
@@ -1212,7 +1212,6 @@ mod tests {
         assert!(server.request(1, Packet::new(2, doom, Message::SetDirection { rtl: true })).is_empty());
         matches_the_cpu(&mut server, "a mirrored bitmap title");
         server.request(1, Packet::new(2, doom, Message::Close));
-        server.input(Input::Key { key: Key::Tab, mods: Mods(0) });
         matches_the_cpu(&mut server, "after another window went");
     }
 
@@ -1235,7 +1234,9 @@ mod tests {
     fn popups_draw_as_on_the_cpu_and_their_words_stay_in_bounds() {
         let mut server = Server::new(1280, 800).unwrap();
         let id = window(&mut server, 1, "Parent");
-        server.input(Input::Key { key: Key::Enter, mods: Mods(0) });
+        let (x, y, ..) = server.window_rect(id).unwrap();
+        server.input(Input::Pointer { x: x + 20, y: y + 50, down: true });
+        server.input(Input::Pointer { x: x + 20, y: y + 50, down: false });
         let message = Message::CreatePopup {
             anchor_x: 10,
             anchor_y: 190,

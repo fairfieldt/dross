@@ -204,6 +204,11 @@ impl Editor {
             .map_or(0, |l| crate::ceil(l.width()))
     }
 
+    /// Whether the text reads right to left, after `refresh`.
+    pub fn is_rtl(&self) -> bool {
+        self.inner.try_layout().is_some_and(|l| l.is_rtl())
+    }
+
     pub fn height(&self) -> u32 {
         self.inner
             .try_layout()

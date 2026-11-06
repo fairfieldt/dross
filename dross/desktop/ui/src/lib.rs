@@ -2,6 +2,8 @@
 //! pulling [`Event`]s with [`Ui::wait`], so its state stays its own and no callbacks run.
 //! `no_std + alloc`: the same code runs natively, in Linux programs and in tests.
 //!
+//! To ask the user something, see [`Alert`] and [`Dialog`].
+//!
 //! All coordinates in the API are logical pixels, physical pixels divided by an integer scale.
 //! Text is never passed as a bare string that came from the program: `Label::new` takes a [`Msg`],
 //! and `Label::plain` is for content that isn't the program's own words.
@@ -10,6 +12,7 @@
 extern crate alloc;
 
 pub mod backend;
+mod dialog;
 mod file_dialog;
 mod paint;
 mod theme;
@@ -20,7 +23,8 @@ pub mod widgets;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
-pub use backend::{Backend, BackendError, BackendEvent, Headless, HeadlessPopup};
+pub use backend::{Backend, BackendError, BackendEvent, Headless, HeadlessPopup, Relation};
+pub use dialog::{Alert, Answer, Dialog, OpenDialog};
 pub use file_dialog::{FileChoice, FileDialog, FileEntry};
 pub use oscar_desktop::canvas::Rect;
 pub use oscar_desktop::protocol::{Cursor, Input, Key, Mods};
@@ -31,6 +35,6 @@ pub use theme::Theme;
 pub use tree::{AnyId, Id};
 pub use ui::{AnyWindow, Event, Info, Ui, UiOptions};
 pub use widget::{
-    Action, Anchor, Container, Cx, DefaultRole, Handled, InputEvent, Proposal, Role, Semantics, Size,
-    Widget,
+    Action, Anchor, Container, Cx, DefaultRole, Handled, InputEvent, Item, Proposal, Role, Semantics, Size,
+    State, Widget,
 };

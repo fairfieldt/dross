@@ -338,13 +338,23 @@ impl TextArea {
             self.scroll_y = caret.y + caret.height as i32 - view as i32;
         }
         self.scroll_y = self.scroll_y.max(0);
-        // Keep the caret in view along a single line, once there's a width to keep it in.
-        if !self.multi_line && self.field_width != 0 {
-            let width = self.field_width;
+        if self.field_width == 0 {
+            return;
+        }
+        let width = self.field_width as i32;
+        let (empty, wide, rtl) = self.editor.as_ref().map_or((true, 0, false), |e| (e.raw_text().is_empty(), e.width() as i32, e.is_rtl()));
+        // Text that fits sits at the side it reads from, and nothing typed yet at the interface's.
+        let reads_rtl = if empty { self.rtl } else { rtl };
+        if self.multi_line && !empty {
+            self.scroll_x = 0;
+        } else if wide < width {
+            self.scroll_x = if reads_rtl { wide + 1 - width } else { 0 };
+        } else {
+            // Keep the caret in view along a single line.
             if caret.x < self.scroll_x {
                 self.scroll_x = caret.x;
-            } else if caret.x + 1 > self.scroll_x + width as i32 {
-                self.scroll_x = caret.x + 1 - width as i32;
+            } else if caret.x + 1 > self.scroll_x + width {
+                self.scroll_x = caret.x + 1 - width;
             }
             self.scroll_x = self.scroll_x.max(0);
         }
@@ -578,7 +588,7 @@ impl Widget for TextArea {
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
         let view = cx.to_physical(size.height.saturating_sub(PAD * 2));
-        self.field_width = cx.to_physical(size.width.saturating_sub(PAD * 2));
+        self.field_width = cx.to_physical(size.width.saturating_sub(PAD * 2 + self.bar_width));
         self.reveal_caret(view);
         if self.fill {
             self.clamp_scroll(view);
@@ -781,6 +791,7 @@ impl Widget for TextArea {
             role: Role::TextField,
             name: self.name.clone(),
             value: self.text(),
+            ..Semantics::default()
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {

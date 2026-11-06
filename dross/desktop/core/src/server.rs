@@ -3,7 +3,7 @@
 use crate::{
     canvas::{Canvas, Clipped, Painter, Rect},
     protocol::{self, Fault, Input, Key, MAX_DIMENSION, Message, Mods, Packet},
-    ui::Theme,
+    theme::{Theme, bevel},
 };
 use alloc::{string::String, vec, vec::Vec};
 
@@ -11,6 +11,9 @@ pub type Client = u32;
 pub const TITLE_H: u32 = 24;
 pub const BORDER: u32 = 3;
 pub const MAX_WINDOWS: usize = 16;
+/// The smallest window there can be.
+pub const MIN_WIDTH: u32 = 120;
+pub const MIN_HEIGHT: u32 = 80;
 /// All windows' pixels together, the same for every renderer, so that a program runs the same on each.
 pub const TOTAL_PIXELS: usize = 8 * 1024 * 1024;
 /// The Steam button's bit in `Input::Gamepad`.
@@ -47,6 +50,14 @@ struct TitleMask {
     height: u32,
     coverage: Vec<u8>,
 }
+/// What a client's windows are to a window of the client that connected them.
+#[derive(Clone, Copy)]
+struct Children {
+    client: Client,
+    parent: u32,
+    modal: bool,
+    over: bool,
+}
 struct Window {
     id: u32,
     owner: Client,
@@ -57,8 +68,8 @@ struct Window {
     rtl: bool,
     /// What the pointer looks like over the content.
     cursor: protocol::Cursor,
-    /// The window this is a popup on. A popup has no decoration and never has focus.
-    popup_of: Option<u32>,
+    /// A popup on its parent, which has no decoration and never has focus.
+    popup: bool,
     x: i32,
     y: i32,
     front: Canvas,
@@ -72,6 +83,10 @@ struct Window {
     wanted: Option<(u32, u32)>,
     /// Where the frame's right edge stays while its left edge is dragged.
     right_edge: Option<i32>,
+    /// The window this stays above and closes with. Set once, to an older window, so there can be no cycle.
+    parent: Option<u32>,
+    /// Its parent takes no input while this is open.
+    modal: bool,
 }
 impl Window {
     /// The pixels this window may hold, counting a surface it's been offered.
@@ -123,7 +138,7 @@ impl Window {
         }
     }
     fn frame(&self) -> Rect {
-        if self.popup_of.is_some() {
+        if self.popup {
             return self.content();
         }
         Rect::new(
@@ -134,7 +149,7 @@ impl Window {
         )
     }
     fn content(&self) -> Rect {
-        let (x, y) = if self.popup_of.is_some() {
+        let (x, y) = if self.popup {
             (self.x, self.y)
         } else {
             (self.x + BORDER as i32, self.y + TITLE_H as i32)
@@ -142,7 +157,7 @@ impl Window {
         Rect::new(x, y, self.front.width(), self.front.height())
     }
     fn close(&self) -> Rect {
-        if self.popup_of.is_some() {
+        if self.popup {
             return Rect::new(self.x, self.y, 0, 0);
         }
         let inset = if self.rtl { 5 } else { self.frame().w as i32 - 21 };
@@ -151,7 +166,7 @@ impl Window {
     /// Everything the window touches on screen, its shadow included.
     fn area(&self) -> Rect {
         let frame = self.frame();
-        if self.popup_of.is_some() {
+        if self.popup {
             return frame;
         }
         Rect::new(frame.x, frame.y, frame.w + SHADOW, frame.h + SHADOW)
@@ -356,20 +371,29 @@ fn union(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, (right - x as i64) as u32, (bottom - y as i64) as u32)
 }
 
-/// Where a popup goes on the screen: against `anchor`, which is relative to `parent` and kept inside it, so that a popup
-/// can only appear beside its own window. Under the anchor if it fits, else above, else on the side with more room. It
+/// Where a popup goes on the screen: against `anchor`, which is relative to `parent` and kept inside `within`, its window
+/// and any popup this one replaces, so that a popup only appears beside what it's part of. Under the anchor if it fits, else above, else on the side with more room. It
 /// starts at the anchor's start edge, or its end edge if that fits and the start doesn't, mirrored for right-to-left. It
 /// never leaves the screen, and if it's too big it's cut down, leaving `POPUP_MARGIN` to press on. What's cut, it scrolls.
-pub fn place_popup(parent: Rect, anchor: Rect, width: u32, height: u32, rtl: bool, screen: (u32, u32)) -> Rect {
+pub fn place_popup(
+    parent: Rect,
+    within: Rect,
+    anchor: Rect,
+    width: u32,
+    height: u32,
+    rtl: bool,
+    screen: (u32, u32),
+) -> Rect {
     let width = width.min(screen.0.saturating_sub(POPUP_MARGIN)).max(1) as i64;
     let height = height.min(screen.1.saturating_sub(POPUP_MARGIN)).max(1) as i64;
     let (screen_w, screen_h) = (screen.0 as i64, screen.1 as i64);
-    let (x, y) = (parent.x as i64, parent.y as i64);
-    let (right, bottom) = (x + parent.w as i64, y + parent.h as i64);
-    let start = (x + anchor.x as i64).clamp(x, right);
-    let end = (x + anchor.x as i64 + anchor.w as i64).clamp(x, right);
-    let top = (y + anchor.y as i64).clamp(y, bottom);
-    let under = (y + anchor.y as i64 + anchor.h as i64).clamp(y, bottom);
+    let (x, y) = (parent.x as i64 + anchor.x as i64, parent.y as i64 + anchor.y as i64);
+    let (left, top_limit) = (within.x as i64, within.y as i64);
+    let (right, bottom) = (left + within.w as i64, top_limit + within.h as i64);
+    let start = x.clamp(left, right);
+    let end = (x + anchor.w as i64).clamp(left, right);
+    let top = y.clamp(top_limit, bottom);
+    let under = (y + anchor.h as i64).clamp(top_limit, bottom);
     let wanted_y = if under + height <= screen_h || (top - height < 0 && screen_h - under >= top) {
         under
     } else {
@@ -404,14 +428,16 @@ pub struct Server {
     centered: Vec<Client>,
     /// Clients whose windows open over this window of the client that connected them.
     over: Vec<(Client, u32)>,
+    /// Clients whose windows are children of a window of the client that connected them.
+    children: Vec<Children>,
+    /// A press refused because of a modal child, or one that only closed a popup, which nothing hears the rest of.
+    refused_press: bool,
     /// What the user last copied.
     clipboard: Vec<u8>,
     /// The focused window has had a key or a press since it last pasted.
     may_paste: bool,
     /// The focused window has had a key or a press since it last opened a popup.
     may_popup: bool,
-    /// A press only closed a popup: nothing more goes to the window until its release.
-    swallowing: bool,
     total_pixels: usize,
     /// What changed since the last render. Painting and scanout touch only this.
     damage: Vec<Rect>,
@@ -442,10 +468,11 @@ impl Server {
             launcher_wanted: false,
             centered: Vec::new(),
             over: Vec::new(),
+            children: Vec::new(),
+            refused_press: false,
             clipboard: Vec::new(),
             may_paste: false,
             may_popup: false,
-            swallowing: false,
             total_pixels: TOTAL_PIXELS,
             damage: Vec::new(),
             first_frame: true,
@@ -471,6 +498,23 @@ impl Server {
         if self.windows.iter().any(|w| w.id == window && w.owner == owner) {
             self.over.push((client, window));
         }
+    }
+    /// Whether this window is `owner`'s.
+    pub fn owns(&self, owner: Client, window: u32) -> bool {
+        self.windows.iter().any(|w| w.id == window && w.owner == owner)
+    }
+    /// `client`'s windows are children of this window, if it's `owner`'s. Having asked this is what lets a window be
+    /// related to another: no message names a window to be related to. Says whether it's so.
+    pub fn open_child(&mut self, owner: Client, window: u32, client: Client, modal: bool, over: bool) -> bool {
+        let owned = self.owns(owner, window);
+        if owned {
+            self.children.push(Children { client, parent: window, modal, over });
+        }
+        owned
+    }
+    /// The windows from bottom to top.
+    pub fn stacking(&self) -> Vec<u32> {
+        self.windows.iter().map(|w| w.id).collect()
     }
     /// Where a window's frame is, and how big.
     pub fn window_rect(&self, id: u32) -> Option<(i32, i32, u32, u32)> {
@@ -519,6 +563,59 @@ impl Server {
             self.add_damage(area);
         }
     }
+    fn parent_of(&self, id: u32) -> Option<u32> {
+        self.windows.iter().find(|w| w.id == id).and_then(|w| w.parent)
+    }
+    /// The window at the bottom of this one's family. A parent is always older, so this ends.
+    fn root_of(&self, mut id: u32) -> u32 {
+        while let Some(parent) = self.parent_of(id) {
+            id = parent;
+        }
+        id
+    }
+    /// Whether this is `above`, or a child of it, or of one of its children, and so on.
+    fn descends_from(&self, mut id: u32, above: u32) -> bool {
+        loop {
+            if id == above {
+                return true;
+            }
+            match self.parent_of(id) {
+                Some(parent) => id = parent,
+                None => return false,
+            }
+        }
+    }
+    /// Where input for this window goes: to it, or if a modal child is in the way, the one on top.
+    fn input_window(&self, mut id: u32) -> u32 {
+        while let Some(child) = self.windows.iter().rfind(|w| w.parent == Some(id) && w.modal) {
+            id = child.id;
+        }
+        id
+    }
+    /// Puts a window's family on top, then in the family this window and what's above it, keeping the
+    /// order they were in. So a child stays above its parent, and a family stays together.
+    fn raise(&mut self, id: u32) {
+        let root = self.root_of(id);
+        let ranks: Vec<(u32, u8)> = self
+            .windows
+            .iter()
+            .map(|w| {
+                let rank = match (self.descends_from(w.id, id), self.root_of(w.id) == root) {
+                    (true, _) => 2,
+                    (_, true) => 1,
+                    _ => 0,
+                };
+                (w.id, rank)
+            })
+            .collect();
+        let rank_of = |id: u32| ranks.iter().find(|(w, _)| *w == id).map_or(0, |(_, rank)| *rank);
+        self.windows.sort_by_key(|w| rank_of(w.id));
+        for (window, rank) in &ranks {
+            if *rank != 0 {
+                self.damage_window(Some(*window));
+            }
+        }
+    }
     pub fn window_count(&self) -> usize {
         self.windows.len()
     }
@@ -532,13 +629,15 @@ impl Server {
         }
     }
     fn popup_index(&self) -> Option<usize> {
-        self.windows.iter().position(|w| w.popup_of.is_some())
+        self.windows.iter().position(|w| w.popup)
     }
-    /// Closes the popup, if any, and tells its owner.
+    /// Closes the popup, if any, and tells its owner. What closed it allows no new one, so that a program can't hold one
+    /// up against the user.
     fn dismiss_popup(&mut self, out: &mut Vec<Delivery>) {
         if let Some(index) = self.popup_index() {
             out.push(Self::delivery(&self.windows[index], 0, Message::Closed));
             self.remove(index, out);
+            self.may_popup = false;
         }
     }
     /// Opens a popup on `parent`. A program can't put one up by itself, or from the background: the window must have
@@ -556,7 +655,7 @@ impl Server {
         let owner = self
             .windows
             .iter()
-            .find(|w| w.id == parent && w.owner == client && w.popup_of.is_none())
+            .find(|w| w.id == parent && w.owner == client && !w.popup)
             .ok_or(Fault::Ownership)?;
         let (content, rtl) = (owner.content(), owner.rtl);
         if self.focus != Some(parent) || !(self.may_popup || self.popup_index().is_some()) {
@@ -565,16 +664,31 @@ impl Server {
         if size.0 == 0 || size.1 == 0 || size.0 > MAX_DIMENSION || size.1 > MAX_DIMENSION {
             return Err(Fault::Geometry);
         }
-        self.dismiss_popup(out);
-        let placed = place_popup(content, anchor, size.0, size.1, rtl, self.dimensions());
-        let allocated: u64 = self.windows.iter().map(Window::charged).sum();
-        if self.windows.len() == MAX_WINDOWS
+        let screen = self.dimensions();
+        let old = self.popup_index().map(|index| &self.windows[index]);
+        let within = old.map_or(content, |old| union(content, old.frame()));
+        let placed = place_popup(content, within, anchor, size.0, size.1, rtl, screen);
+        let others = self.windows.iter().filter(|w| !w.popup);
+        let allocated: u64 = others.clone().map(Window::charged).sum();
+        let front = if others.count() == MAX_WINDOWS
             || allocated + placed.w as u64 * placed.h as u64 > self.total_pixels as u64
             || self.next_id == u32::MAX
         {
-            return Err(Fault::Limit);
-        }
-        let front = Canvas::new(placed.w, placed.h)?;
+            Err(Fault::Limit)
+        } else {
+            // Until its first frame it shows what it replaces, where that overlaps, so that a menu opening another
+            // doesn't blink.
+            Canvas::new(placed.w, placed.h).map(|mut front| {
+                front.fill(front.bounds(), Theme::FACE);
+                if let Some(old) = old {
+                    front.blit(&old.front, old.x - placed.x, old.y - placed.y);
+                }
+                front
+            })
+        };
+        // There's one at most, so the old one goes whatever the answer.
+        self.dismiss_popup(out);
+        let front = front?;
         self.may_popup = false;
         let id = self.next_id;
         self.next_id += 1;
@@ -585,7 +699,9 @@ impl Server {
             title_mask: None,
             rtl,
             cursor: protocol::Cursor::Arrow,
-            popup_of: Some(parent),
+            popup: true,
+            parent: Some(parent),
+            modal: false,
             x: placed.x,
             y: placed.y,
             front,
@@ -606,6 +722,10 @@ impl Server {
                     y: placed.y - content.y,
                     width: placed.w,
                     height: placed.h,
+                    room_x: -content.x,
+                    room_y: -content.y,
+                    room_width: screen.0.saturating_sub(POPUP_MARGIN),
+                    room_height: screen.1.saturating_sub(POPUP_MARGIN),
                 },
             ),
         });
@@ -672,9 +792,22 @@ impl Server {
             {
                 return Err(Fault::Malformed);
             }
+            let child = self.children.iter().find(|c| c.client == client).copied();
+            // Its parent has gone, so it would go too.
+            if child.is_some_and(|c| !self.windows.iter().any(|w| w.id == c.parent)) {
+                return Err(Fault::Ownership);
+            }
+            // A child can't choose how large the screen is: it's made to fit, and scrolls if it has to.
+            let (width, height) = match child {
+                Some(_) => (
+                    width.min(self.screen.width().saturating_sub(BORDER * 2)),
+                    height.min(self.screen.height().saturating_sub(TITLE_H + BORDER)),
+                ),
+                None => (width, height),
+            };
             let n = width as u64 * height as u64;
-            if width < 120
-                || height < 80
+            if width < MIN_WIDTH
+                || height < MIN_HEIGHT
                 || width > MAX_DIMENSION
                 || height > MAX_DIMENSION
                 || width + BORDER * 2 > self.screen.width()
@@ -691,7 +824,11 @@ impl Server {
             {
                 return Err(Fault::Limit);
             }
-            let front = Canvas::new(width, height)?;
+            let mut front = Canvas::new(width, height)?;
+            // A dialog opens over something the user is looking at: no black, before its first frame comes.
+            if child.is_some() {
+                front.pixels_mut().fill(Theme::FACE);
+            }
             let pending = if shared {
                 None
             } else {
@@ -721,7 +858,13 @@ impl Server {
                     (y + (h as i32 - frame_h as i32) / 3).clamp(0, (screen_h - frame_h as i32).max(0)),
                 )
             });
-            let (x, y) = over.or(centered).unwrap_or_else(|| match right {
+            let over_parent = child.filter(|c| c.over).and_then(|c| self.window_rect(c.parent)).map(|(x, y, w, h)| {
+                (
+                    (x + (w as i32 - frame_w as i32) / 2).clamp(0, (screen_w - frame_w as i32).max(0)),
+                    (y + (h as i32 - frame_h as i32) / 2).clamp(0, (screen_h - frame_h as i32).max(0)),
+                )
+            });
+            let (x, y) = over_parent.or(over).or(centered).unwrap_or_else(|| match right {
                 Some(r) if r as u32 + 16 + width + BORDER * 2 <= self.screen.width() => {
                     (r + 16, 42)
                 }
@@ -740,7 +883,7 @@ impl Server {
                 title_mask: None,
                 rtl: false,
                 cursor: protocol::Cursor::Arrow,
-                popup_of: None,
+                popup: false,
                 x,
                 y,
                 front,
@@ -750,6 +893,8 @@ impl Server {
                 offered: None,
                 wanted: None,
                 right_edge: None,
+                parent: child.map(|c| c.parent),
+                modal: child.is_some_and(|c| c.modal),
             });
             out.push(Self::delivery(
                 self.windows.last().unwrap(),
@@ -760,7 +905,7 @@ impl Server {
                     Message::Created { width, height }
                 },
             ));
-            self.damage_window(Some(id));
+            self.raise(id);
             self.set_focus(Some(id), out);
             return Ok(());
         }
@@ -783,7 +928,7 @@ impl Server {
             .ok_or(Fault::Ownership)?;
         let w = &mut self.windows[index];
         // A popup has no title bar or edges.
-        if w.popup_of.is_some()
+        if w.popup
             && matches!(
                 p.message,
                 Message::SetTitle(_)
@@ -857,8 +1002,8 @@ impl Server {
                 if w.pending.is_some() {
                     return Err(Fault::Unknown);
                 }
-                if min_width < 120
-                    || min_height < 80
+                if min_width < MIN_WIDTH
+                    || min_height < MIN_HEIGHT
                     || min_width > w.front.width()
                     || min_height > w.front.height()
                 {
@@ -1024,11 +1169,12 @@ impl Server {
         if self.resize.is_some_and(|r| r.id == w.id) {
             self.resize = None;
         }
-        // A popup doesn't outlast its window.
-        if let Some(index) = self.windows.iter().position(|p| p.popup_of == Some(w.id)) {
-            out.push(Self::delivery(&self.windows[index], 0, Message::Closed));
-            self.remove(index, out);
+        // Its children go with it, each younger than it, so this ends.
+        while let Some(i) = self.windows.iter().position(|c| c.parent == Some(w.id)) {
+            out.push(Self::delivery(&self.windows[i], 0, Message::Closed));
+            self.remove(i, out);
         }
+        // The top window never has a modal child, which would be above it.
         if self.focus == Some(w.id) {
             self.set_focus(self.windows.last().map(|w| w.id), out);
         }
@@ -1046,10 +1192,12 @@ impl Server {
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.capture) {
             return Cursor::named(w.cursor);
         }
+        // A window under a modal child offers nothing.
         let Some(w) = self
             .windows
             .iter()
             .rfind(|w| w.frame().contains(x, y) || w.edges_at(x, y).is_some())
+            .filter(|w| self.input_window(w.id) == w.id)
         else {
             return Cursor::Arrow;
         };
@@ -1071,6 +1219,7 @@ impl Server {
     }
     pub fn disconnect(&mut self, client: Client) -> Vec<Delivery> {
         self.over.retain(|(c, _)| *c != client);
+        self.children.retain(|c| c.client != client);
         let mut out = Vec::new();
         while let Some(i) = self.windows.iter().position(|w| w.owner == client) {
             self.remove(i, &mut out);
@@ -1080,6 +1229,8 @@ impl Server {
     /// Only the trusted seat backend calls this, never an application connection.
     pub fn input(&mut self, input: Input) -> Vec<Delivery> {
         let mut out = Vec::new();
+        // The user is at the focused window, which may now open a popup. Focus moving takes that away.
+        self.may_popup |= matches!(input, Input::Key { .. });
         if let Input::KeyboardState { modifiers, keys } = input {
             self.keyboard = (modifiers, keys);
         }
@@ -1100,11 +1251,14 @@ impl Server {
                 mods,
             } if mods.has(Mods::ALT) => {
                 self.dismiss_popup(&mut out);
-                if self.windows.len() > 1 {
-                    let w = self.windows.remove(0);
-                    let id = w.id;
-                    self.windows.push(w);
-                    self.damage_window(Some(id));
+                // The lowest window that can take input and doesn't have it, with its family.
+                let next = self
+                    .windows
+                    .iter()
+                    .find(|w| Some(w.id) != self.focus && self.input_window(w.id) == w.id)
+                    .map(|w| w.id);
+                if let Some(id) = next {
+                    self.raise(id);
                     self.set_focus(Some(id), &mut out);
                 }
             }
@@ -1118,15 +1272,14 @@ impl Server {
             Input::Key { .. } | Input::KeyboardState { .. } | Input::Gamepad { .. } => {
                 if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
                     out.push(Self::delivery(w, 0, Message::Input(input)));
-                    let typed = matches!(input, Input::Key { .. });
-                    self.may_paste |= typed;
-                    self.may_popup |= typed;
+                    self.may_paste |= matches!(input, Input::Key { .. });
                 }
             }
             // To whatever the pointer is over, focused or not.
             Input::Wheel { delta, .. } => {
                 let (x, y) = self.pointer;
-                if let Some(w) = self.windows.iter().rfind(|w| w.content().contains(x, y)) {
+                let over = self.windows.iter().rfind(|w| w.content().contains(x, y));
+                if let Some(w) = over.filter(|w| self.input_window(w.id) == w.id) {
                     let content = w.content();
                     out.push(Self::delivery(
                         w,
@@ -1144,34 +1297,36 @@ impl Server {
                 let (x, y) = self.pointer;
                 // It closes a popup. On the popup or its window, that's all it does.
                 if let Some(index) = self.popup_index() {
-                    let parent = self.windows[index].popup_of;
+                    let parent = self.windows[index].parent;
                     let on_it = self
                         .windows
                         .iter()
                         .rfind(|w| w.content().contains(x, y))
-                        .is_some_and(|w| w.popup_of.is_some() || Some(w.id) == parent);
+                        .is_some_and(|w| w.popup || Some(w.id) == parent);
                     self.dismiss_popup(&mut out);
                     if on_it {
                         return out;
                     }
                 }
                 if let Some(i) = self.windows.iter().rposition(|w| w.content().contains(x, y)) {
-                    let w = self.windows.remove(i);
-                    let id = w.id;
-                    self.windows.push(w);
-                    self.damage_window(Some(id));
+                    let pressed_on = self.windows[i].id;
+                    let id = self.input_window(pressed_on);
+                    self.raise(id);
                     self.set_focus(Some(id), &mut out);
-                    self.may_popup = true;
-                    let w = self.windows.last().unwrap();
-                    let content = w.content();
-                    out.push(Self::delivery(
-                        w,
-                        0,
-                        Message::Input(Input::SecondaryPress {
-                            x: x - content.x,
-                            y: y - content.y,
-                        }),
-                    ));
+                    if id == pressed_on
+                        && let Some(w) = self.windows.iter().find(|w| w.id == id)
+                    {
+                        self.may_popup = true;
+                        let content = w.content();
+                        out.push(Self::delivery(
+                            w,
+                            0,
+                            Message::Input(Input::SecondaryPress {
+                                x: x - content.x,
+                                y: y - content.y,
+                            }),
+                        ));
+                    }
                 }
             }
             Input::Pointer { x, y, down } => {
@@ -1194,14 +1349,14 @@ impl Server {
                     } else {
                         // A press outside closes the popup, and on its window goes no further, nor does its
                         // release. Anywhere else it also does what it would have.
-                        let parent = popup.popup_of;
+                        let parent = popup.parent;
                         let on_parent = self
                             .windows
                             .iter()
                             .rfind(|w| w.frame().contains(x, y) || w.edges_at(x, y).is_some())
                             .is_some_and(|w| Some(w.id) == parent && w.content().contains(x, y));
                         self.dismiss_popup(&mut out);
-                        self.swallowing = on_parent;
+                        self.refused_press = on_parent;
                         pressed = !on_parent;
                     }
                 }
@@ -1211,30 +1366,35 @@ impl Server {
                         .iter()
                         .rposition(|w| w.frame().contains(x, y) || w.edges_at(x, y).is_some())
                     {
-                        let w = self.windows.remove(i);
-                        let id = w.id;
-                        self.windows.push(w);
-                        self.damage_window(Some(id));
+                        let pressed_on = self.windows[i].id;
+                        let id = self.input_window(pressed_on);
+                        self.raise(id);
                         self.set_focus(Some(id), &mut out);
-                        self.may_paste = true;
-                        let w = self.windows.last_mut().unwrap();
-                        if w.close().contains(x, y) {
-                            out.push(Self::delivery(w, 0, Message::CloseRequested));
-                        } else if let Some(edges) = w.edges_at(x, y) {
-                            let frame = w.frame();
-                            w.right_edge = edges.left.then_some(frame.x + frame.w as i32);
-                            self.resize = Some(Resize {
-                                id,
-                                edges,
-                                pointer: (x, y),
-                                size: (w.front.width(), w.front.height()),
-                            });
-                        } else if y < w.content().y {
-                            w.right_edge = None;
-                            self.drag = Some((id, x - w.x, y - w.y));
+                        if id != pressed_on {
+                            // A modal child comes forward instead, and the window under it hears nothing.
+                            self.refused_press = true;
                         } else {
-                            self.capture = Some(id);
-                            self.may_popup = true;
+                            self.may_paste = true;
+                            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                                if w.close().contains(x, y) {
+                                    out.push(Self::delivery(w, 0, Message::CloseRequested));
+                                } else if let Some(edges) = w.edges_at(x, y) {
+                                    let frame = w.frame();
+                                    w.right_edge = edges.left.then_some(frame.x + frame.w as i32);
+                                    self.resize = Some(Resize {
+                                        id,
+                                        edges,
+                                        pointer: (x, y),
+                                        size: (w.front.width(), w.front.height()),
+                                    });
+                                } else if y < w.content().y {
+                                    w.right_edge = None;
+                                    self.drag = Some((id, x - w.x, y - w.y));
+                                } else {
+                                    self.capture = Some(id);
+                                    self.may_popup = true;
+                                }
+                            }
                         }
                     } else {
                         self.set_focus(None, &mut out);
@@ -1256,15 +1416,17 @@ impl Server {
                 if down && let Some(resize) = self.resize {
                     self.apply_resize(resize, x, y, &mut out);
                 }
+                // A press already under way finishes where it started, even if a modal child has opened since.
                 let target = self.capture.or_else(|| {
                     self.windows
                         .iter()
                         .rfind(|w| w.content().contains(x, y))
                         .map(|w| w.id)
+                        .filter(|id| self.input_window(*id) == *id)
                 });
                 if self.drag.is_none()
                     && self.resize.is_none()
-                    && !self.swallowing
+                    && !self.refused_press
                     && let Some(w) = self.windows.iter().find(|w| Some(w.id) == target)
                 {
                     out.push(Self::delivery(
@@ -1281,7 +1443,7 @@ impl Server {
                     self.drag = None;
                     self.resize = None;
                     self.capture = None;
-                    self.swallowing = false;
+                    self.refused_press = false;
                 }
                 self.down = down;
                 self.update_cursor();
@@ -1338,7 +1500,7 @@ impl Server {
     ) {
         c.desktop(Theme::DESKTOP);
         for w in windows {
-            if w.popup_of.is_some() {
+            if w.popup {
                 c.blit(&w.front, w.x, w.y);
                 continue;
             }
@@ -1351,7 +1513,7 @@ impl Server {
                 ),
                 0x24282a,
             );
-            crate::ui::bevel(c, w.frame(), Theme::FACE, false);
+            bevel(c, w.frame(), Theme::FACE, false);
             let active = Some(w.id) == focus;
             let title = Rect::new(w.x + 3, w.y + 3, w.frame().w - 6, TITLE_H - 5);
             c.fill(title, if active { Theme::TITLE } else { 0x686a6b });
@@ -1363,7 +1525,7 @@ impl Server {
             let tab_w = (text_w + 24).min(title.w / 2);
             let tab_x = if w.rtl { title.x + (title.w - tab_w) as i32 } else { title.x };
             let tab = Rect::new(tab_x, title.y, tab_w, title.h);
-            crate::ui::bevel(
+            bevel(
                 c,
                 tab,
                 if active { Theme::TAB } else { Theme::SHADOW },
@@ -1395,7 +1557,7 @@ impl Server {
                     c.fill(notch, 0x24282a);
                 }
             }
-            crate::ui::bevel(c, w.close(), Theme::FACE, false);
+            bevel(c, w.close(), Theme::FACE, false);
             c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
             c.blit(&w.front, w.content().x, w.content().y);
         }

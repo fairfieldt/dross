@@ -7,8 +7,11 @@ extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
 use oscar_text::Truncate;
 use oscar_ui::{
-    Backend, Event, Id, Key, Mods, Msg, Ui,
-    widgets::{Align, Button, Column, Label, MenuBar, MenuEntry, MenuItem, Row, Stack, TextArea},
+    Alert, Answer, Backend, Event, Id, Key, Mods, Msg, OpenDialog, Ui,
+    widgets::{
+        Button, Column, Label, MenuBar, MenuEntry, MenuItem, Row, Stack, TextArea, primary_shift_shortcut,
+        primary_shortcut,
+    },
 };
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
@@ -64,9 +67,9 @@ enum Prompt {
 
 const STATUS_PAGE: usize = 0;
 const PROMPT_PAGE: usize = 1;
-const CONFIRM_PAGE: usize = 2;
 
 pub struct Notepad {
+    bar: Id<MenuBar>,
     area: Id<TextArea>,
     foot: Id<Stack>,
     status: Id<Label>,
@@ -74,10 +77,9 @@ pub struct Notepad {
     prompt_field: Id<TextArea>,
     prompt_ok: Id<Button>,
     prompt_cancel: Id<Button>,
-    discard: Id<Button>,
-    keep: Id<Button>,
     prompt: Option<Prompt>,
-    after: Option<After>,
+    /// Asking whether to lose unsaved changes, and what's to happen if so.
+    unsaved: Option<(OpenDialog, After)>,
     path: Option<String>,
     /// The text as last opened or saved.
     saved: String,
@@ -86,42 +88,39 @@ pub struct Notepad {
     pub closed: bool,
 }
 
-fn item(label: Msg, shortcut: &'static str, command: u32) -> MenuEntry {
-    MenuEntry::Item(MenuItem {
-        label,
-        shortcut,
-        command,
-    })
+/// An item with the primary modifier and this key as its shortcut.
+fn item(label: Msg, key: &str, command: u32) -> MenuEntry {
+    MenuEntry::Item(MenuItem::new(label, command).shortcut(primary_shortcut(key)))
 }
 
 impl Notepad {
     pub fn build<B: Backend>(ui: &mut Ui<B>) -> Self {
         let root = ui.root();
-        ui.add(
+        let bar = ui.add(
             root,
             MenuBar::new()
                 .menu(
                     m::file(),
                     vec![
-                        item(m::new(), "Cmd+N", NEW),
-                        item(m::open(), "Cmd+O", OPEN),
-                        item(m::save(), "Cmd+S", SAVE),
-                        item(m::save_as(), "Cmd+Shift+S", SAVE_AS),
+                        item(m::new(), "N", NEW),
+                        item(m::open(), "O", OPEN),
+                        item(m::save(), "S", SAVE),
+                        MenuEntry::Item(MenuItem::new(m::save_as(), SAVE_AS).shortcut(primary_shift_shortcut("S"))),
                         MenuEntry::Separator,
-                        item(m::quit(), "", QUIT),
+                        MenuEntry::Item(MenuItem::new(m::quit(), QUIT)),
                     ],
                 )
                 .menu(
                     m::edit(),
                     vec![
-                        item(m::undo(), "Cmd+Z", UNDO),
-                        item(m::redo(), "Cmd+Y", REDO),
+                        MenuEntry::Item(MenuItem::new(m::undo(), UNDO).shortcut(primary_shortcut("Z")).enabled(false)),
+                        item(m::redo(), "Y", REDO),
                         MenuEntry::Separator,
-                        item(m::cut(), "Cmd+X", CUT),
-                        item(m::copy(), "Cmd+C", COPY),
-                        item(m::paste(), "Cmd+V", PASTE),
+                        item(m::cut(), "X", CUT),
+                        item(m::copy(), "C", COPY),
+                        item(m::paste(), "V", PASTE),
                         MenuEntry::Separator,
-                        item(m::select_all(), "Cmd+A", SELECT_ALL),
+                        item(m::select_all(), "A", SELECT_ALL),
                     ],
                 ),
         );
@@ -147,14 +146,9 @@ impl Notepad {
         let prompt_cancel = ui.add(prompt_row, Button::new(m::cancel()).cancel());
         let prompt_ok = ui.add(prompt_row, Button::new(m::ok()));
 
-        let confirm = ui.add(foot, Row::new().padding(4).gap(6).align(Align::Center));
-        let question = ui.add(confirm, Label::new(m::unsaved()));
-        ui.set_flex(question, 1);
-        let keep = ui.add(confirm, Button::new(m::cancel()));
-        let discard = ui.add(confirm, Button::new(m::discard()));
-
         ui.focus(area);
         Self {
+            bar,
             area,
             foot,
             status,
@@ -162,10 +156,8 @@ impl Notepad {
             prompt_field,
             prompt_ok,
             prompt_cancel,
-            discard,
-            keep,
             prompt: None,
-            after: None,
+            unsaved: None,
             path: None,
             saved: String::new(),
             changed: false,
@@ -214,7 +206,6 @@ impl Notepad {
 
     fn back_to_document<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.prompt = None;
-        self.after = None;
         self.page(ui, STATUS_PAGE);
         ui.focus(self.area);
     }
@@ -239,18 +230,19 @@ impl Notepad {
 
     /// Runs `after` now, or asks first if that would lose unsaved changes.
     fn guarded<B: Backend>(&mut self, ui: &mut Ui<B>, after: After) {
-        if self.changed {
-            self.after = Some(after);
-            self.page(ui, CONFIRM_PAGE);
-            ui.frame().ok();
-            ui.focus(self.keep);
-        } else {
+        if !self.changed {
             self.proceed(ui, after);
+        } else if self.unsaved.is_none() {
+            let question = Alert::new(m::unsaved_title(), m::unsaved()).destructive(m::discard());
+            match question.open(ui) {
+                Ok(alert) => self.unsaved = Some((alert, after)),
+                // Nothing's lost without asking.
+                Err(_) => self.show_status(ui, Some(m::no_room())),
+            }
         }
     }
 
     fn proceed<B: Backend>(&mut self, ui: &mut Ui<B>, after: After) {
-        self.after = None;
         match after {
             After::New => {
                 ui.update(self.area, |a, cx| a.set_text(cx, ""));
@@ -324,26 +316,39 @@ impl Notepad {
         }
     }
 
+    /// Makes the menu say what can be done now.
+    fn sync_menu<B: Backend>(&self, ui: &mut Ui<B>) {
+        let can_undo = ui.get(self.area).is_some_and(TextArea::can_undo);
+        let shown = ui.get(self.bar).and_then(|bar| bar.item(UNDO)).is_some_and(|item| item.enabled);
+        if can_undo != shown {
+            ui.update(self.bar, |bar, cx| bar.set_enabled(cx, UNDO, can_undo));
+        }
+    }
+
     /// Responds to one event from `Ui::wait`. Returns whether the title should change.
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> bool {
         let before = (self.changed, self.path.clone());
+        if let Some((alert, after)) = &self.unsaved
+            && let Some(answer) = alert.handle(&event)
+        {
+            let after = *after;
+            self.unsaved = None;
+            if answer == Answer::Confirm {
+                self.proceed(ui, after);
+            }
+            return before != (self.changed, self.path.clone());
+        }
         match event {
             Event::Command(command) => self.command(ui, command),
             Event::Changed(id) if id == self.area => {
                 self.changed = ui.get(self.area).is_some_and(|a| a.text() != self.saved);
-                if self.prompt.is_none() && self.after.is_none() {
+                if self.prompt.is_none() {
                     self.show_status(ui, None);
                 }
             }
             Event::Submitted(id) if id == self.prompt_field => self.submit_prompt(ui),
             Event::Activated(id) if id == self.prompt_ok => self.submit_prompt(ui),
             Event::Activated(id) if id == self.prompt_cancel => self.back_to_document(ui),
-            Event::Activated(id) if id == self.keep => self.back_to_document(ui),
-            Event::Activated(id) if id == self.discard => {
-                if let Some(after) = self.after {
-                    self.proceed(ui, after);
-                }
-            }
             Event::UnhandledKey {
                 key: Key::Character(c),
                 mods,
@@ -356,12 +361,13 @@ impl Notepad {
             },
             Event::UnhandledKey {
                 key: Key::Escape, ..
-            } if self.prompt.is_some() || self.after.is_some() => {
+            } if self.prompt.is_some() => {
                 self.back_to_document(ui);
             }
             Event::CloseRequested => self.guarded(ui, After::Quit),
             _ => {}
         }
+        self.sync_menu(ui);
         before != (self.changed, self.path.clone())
     }
 
@@ -373,6 +379,7 @@ impl Notepad {
         self.changed = false;
         self.show_status(ui, None);
         ui.focus(self.area);
+        self.sync_menu(ui);
     }
 
     /// The driver wrote a file.

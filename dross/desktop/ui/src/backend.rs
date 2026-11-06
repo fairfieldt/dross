@@ -1,7 +1,7 @@
 //! What the toolkit needs from a window system, and a headless one for tests.
-use crate::{Cursor, Input, Rect};
+use crate::{Cursor, Input, Rect, widget::union};
 use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
-use oscar_desktop::server::place_popup;
+use oscar_desktop::server::{BORDER, MIN_HEIGHT, MIN_WIDTH, POPUP_MARGIN, TITLE_H, place_popup};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendError {
@@ -24,12 +24,25 @@ pub enum BackendEvent {
     Resize { width: u32, height: u32 },
     /// The answer to `request_clipboard`, from `take_clipboard`.
     Clipboard,
-    /// The popup asked for is on the screen here, in physical pixels relative to the window.
-    PopupPlaced(Rect),
+    /// The popup asked for is on the screen at `placed`, and a popup can go in `room`, in physical pixels relative to
+    /// the window.
+    PopupPlaced { placed: Rect, room: Rect },
     /// There's no popup for now. It can draw inside the window.
     PopupRefused,
     /// The window server closed the popup, as for a press outside it.
     PopupDismissed,
+}
+
+/// What a new window is to the one that opens it. Whichever it is, it stays above that window, comes
+/// forward with it and closes with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    /// That window takes no input until this closes. Opens centered over it.
+    Modal,
+    /// That window still works. Opens centered over it.
+    Child,
+    /// That window still works, and its content matters: opens beside it if there's room.
+    Beside,
 }
 
 pub trait Backend {
@@ -50,6 +63,11 @@ pub trait Backend {
     fn set_resizable(&mut self, _min_width: u32, _min_height: u32) -> Result<(), BackendError> {
         Ok(())
     }
+    /// Another window of this program, related to this one, whose `wait` this one's covers. Physical pixels. It comes
+    /// with the size it got, which is smaller if the screen is.
+    fn open_child(&self, width: u32, height: u32, title: &str, relation: Relation) -> Result<(Self, u32, u32), BackendError>
+    where
+        Self: Sized;
     /// Whether copied text reaches other programs. Otherwise it stays in this one.
     fn has_clipboard(&self) -> bool {
         false
@@ -150,6 +168,12 @@ pub struct Headless {
     pub rtl: bool,
     /// The title to report it was opened for.
     pub initial_title: Option<String>,
+    /// What it is to the window that opened it, if one did, and the title it asked for.
+    pub related: Option<(Relation, String)>,
+    /// Acts as a window server with no room: no more windows. Its children inherit this.
+    pub refuse_windows: bool,
+    /// Acts as a window server with a screen this size. Its children inherit this.
+    pub screen: Option<(u32, u32)>,
 }
 impl Headless {
     pub fn acknowledge(&mut self) {
@@ -209,6 +233,24 @@ impl Backend for Headless {
         self.resizable = Some((min_width, min_height));
         Ok(())
     }
+    fn open_child(&self, width: u32, height: u32, title: &str, relation: Relation) -> Result<(Self, u32, u32), BackendError> {
+        if self.refuse_windows || width < MIN_WIDTH || height < MIN_HEIGHT {
+            return Err(BackendError::Disconnected);
+        }
+        let (most_w, most_h) = self.screen.map_or((u32::MAX, u32::MAX), |(w, h)| {
+            (w.saturating_sub(BORDER * 2), h.saturating_sub(TITLE_H + BORDER))
+        });
+        let child = Self {
+            clock: self.clock,
+            related: Some((relation, String::from(title))),
+            screen: self.screen,
+            initial_title: Some(String::from(title)),
+            popup_screen: self.popup_screen,
+            refuse_popups: self.refuse_popups,
+            ..Self::default()
+        };
+        Ok((child, width.min(most_w), height.min(most_h)))
+    }
     fn has_clipboard(&self) -> bool {
         self.system_clipboard.is_some()
     }
@@ -228,19 +270,28 @@ impl Backend for Headless {
             return Ok(false);
         };
         self.popups_asked += 1;
-        self.popup = None;
+        let old = self.popup.take();
         if self.refuse_popups {
             self.pending.push_back(BackendEvent::PopupRefused);
             return Ok(true);
         }
-        let placed = place_popup(window, anchor, width, height, self.rtl, screen);
+        let within = old.map_or(window, |old| {
+            union(window, Rect::new(old.rect.x + window.x, old.rect.y + window.y, old.rect.w, old.rect.h))
+        });
+        let placed = place_popup(window, within, anchor, width, height, self.rtl, screen);
         let rect = Rect::new(placed.x - window.x, placed.y - window.y, placed.w, placed.h);
         self.popup = Some(HeadlessPopup {
             rect,
             pixels: vec![0; placed.w as usize * placed.h as usize],
             frames: 0,
         });
-        self.pending.push_back(BackendEvent::PopupPlaced(rect));
+        let room = Rect::new(
+            -window.x,
+            -window.y,
+            screen.0.saturating_sub(POPUP_MARGIN),
+            screen.1.saturating_sub(POPUP_MARGIN),
+        );
+        self.pending.push_back(BackendEvent::PopupPlaced { placed: rect, room });
         Ok(true)
     }
     fn close_popup(&mut self) -> Result<(), BackendError> {

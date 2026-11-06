@@ -3,9 +3,25 @@ use alloc::string::String;
 use oscar_text::{Align as TextAlign, TextLayout, Truncate, clean};
 
 /// Text for display: the program's own words, or content from elsewhere.
+#[derive(Clone)]
 pub enum Text {
     Message(Msg),
     Plain(String),
+}
+impl From<Msg> for Text {
+    fn from(message: Msg) -> Self {
+        Self::Message(message)
+    }
+}
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self::Plain(text)
+    }
+}
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self::Plain(String::from(text))
+    }
 }
 
 /// Text that wraps, or truncates on one line.
@@ -155,6 +171,7 @@ impl Widget for Label {
             role: Role::Label,
             name: self.resolved.clone().unwrap_or_default(),
             value: String::new(),
+            ..Semantics::default()
         }
     }
 }

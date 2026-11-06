@@ -22,7 +22,7 @@ PROGRAMS = {
     'oscar-doom': (None, musl),
     'oscar-quake': (desktop / 'quake/build-musl.sh', desktop / 'target/quake-musl/bin'),
     'oscar-python': (dross / 'user/python/build.py', dross / 'target/micropython/cargo/x86_64-unknown-none/release'),
-    'oscar-terminal': (DESKTOP, native),
+    'oscar-terminal': (('-p', 'oscar-trash', '--features', 'app', '--bins', *NONE), native),
 }
 # The desktop itself: a new one runs after a reboot.
 CORE = {
@@ -31,7 +31,7 @@ CORE = {
     'oscar-windowd-gpu': (desktop / 'gpu/build-musl.sh', desktop / 'target/gpu-musl/bin'),
 }
 FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts').glob('*.otf')),
-         desktop / 'target/fonts/NotoSansCJKjp-Regular.otf']
+         desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem'}
 KEY = Path.home() / '.config/oscar-webb3/key'
 
