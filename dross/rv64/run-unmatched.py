@@ -200,6 +200,8 @@ def main():
     parser.add_argument("--initrd", type=Path, help="seedless native module bundle, at most 1 GiB")
     parser.add_argument("--live", action="store_true", help="stop capture at the required marker and leave the native system running")
     parser.add_argument("--timeout", "--seconds", type=float, default=120, help="seconds from boot to the marker")
+    parser.add_argument("--type", action="append", default=[], metavar="TEXT=>MARKER",
+                        help="after --expect, type this line at the serial console and wait for its marker; then Ctrl-D ends the run")
     parser.add_argument("--jtag-upload", action="store_true", help="load over JTAG instead of the network, at about 40 KiB/s")
     args = parser.parse_args()
     tcl_path(args.image)
@@ -249,9 +251,19 @@ def main():
                 console.command("setenv initrd_high ffffffffffffffff")  # RAM environment only; never saveenv.
             print(f"Booting {time.monotonic() - reset_at:.1f} s after reset.", flush=True)
             console.write(boot_command(None if bundle is None else len(bundle)).encode("ascii") + b"\r")
-            marker = args.expect.encode() if args.live else b"rv64: shutdown unavailable; halted (success)"
+            marker = args.expect.encode() if args.live or args.type else b"rv64: shutdown unavailable; halted (success)"
             output = console.until(marker, args.timeout)
-            if args.expect.encode() not in output: raise RuntimeError("required native success marker missing")
+            if args.type:
+                # A shell throws away what's typed before its first prompt, and the terminal paces like hands do.
+                time.sleep(15)
+                for line in args.type:
+                    text, _, expected = line.partition("=>")
+                    for byte in text.encode() + b"\r":
+                        console.write(bytes([byte])); time.sleep(.02)
+                    console.until(expected.encode(), 60)
+                console.write(b"\x04")
+                output += console.until(b"rv64: shutdown unavailable; halted (success)", 60)
+            if args.expect.encode() not in output and not args.type: raise RuntimeError("required native success marker missing")
             print("PASS: required native marker; system left running." if args.live else
                   "PASS: required native marker and successful halt.", flush=True)
         finally:
