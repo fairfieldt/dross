@@ -344,7 +344,7 @@ impl TextArea {
         let reads_rtl = if empty { self.rtl } else { rtl };
         if self.multi_line && !empty {
             self.scroll_x = 0;
-        } else if wide + 1 <= width {
+        } else if wide < width {
             self.scroll_x = if reads_rtl { wide + 1 - width } else { 0 };
         } else {
             // Keep the caret in view along a single line.
