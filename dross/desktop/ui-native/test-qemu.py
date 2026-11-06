@@ -927,9 +927,8 @@ def webb3_files(tls=False):
     download()
     machine.until('it to be saved', lambda: logged('webb3: saved file 1'))
     # Saving it again asks, and Enter on the question is No, so that it takes Tab to say Yes. Download has the keyboard now.
-    newer = fake_webb3.TEXT + b'And a newer one.\n'
+    newer = fake_webb3.TEXT.replace(b'fine', b'good')
     server.file_behavior['text'] = newer
-    server.files[0]['bytes'] = len(newer)
     machine.press(connection, 'ret')
     time.sleep(2)
     machine.press(connection, 'ret')

@@ -659,6 +659,17 @@ fn progress_shows_along_the_bottom_and_can_be_canceled() {
 }
 
 #[test]
+fn a_file_being_saved_can_be_canceled_from_any_section() {
+    let (mut ui, mut app, id) = downloading();
+    app.go(&mut ui, Route::Tasks);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Downloading { id, done: 500, total: Some(1000) });
+    assert!(labeled(&mut ui, "Saving report.pdf… 50%"), "{}", ui.summary());
+    click(&mut ui, "Cancel");
+    assert_eq!(pump(&mut ui, &mut app), vec![Request::CancelDownload(id)]);
+}
+
+#[test]
 fn a_saved_file_says_so_for_a_while() {
     let (mut ui, mut app, id) = downloading();
     app.news(&mut ui, News::Downloaded(id));

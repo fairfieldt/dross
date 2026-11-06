@@ -1,6 +1,6 @@
 //! The client's network thread, which waits on one queue for everything: requests carried out in order, pictures one
-//! at a time, and two event streams, one for the lists and one for the open task. A picture is decoded on a thread of
-//! its own. News goes back through a callback, which wakes the window.
+//! at a time, files being saved, and two event streams, one for the lists and one for the open task. A picture is decoded
+//! on a thread of its own, and a file is written on another. News goes back through a callback, which wakes the window.
 use alloc::{boxed::Box, collections::VecDeque, string::{String, ToString}, vec::Vec};
 use crate::api::{BlobUpload, Command, Delta, InboxItem, Item, Machine, Page, Permission, Session, folders, rows, texts};
 use crate::endpoints::{Answer, Answers, Api, Step, base64, encoded, get, post, sessions_path};
@@ -63,7 +63,7 @@ pub enum Request {
     FilePicture(String),
     /// The start of a shared file, by its id: all of it, or as much as `limit` if it's more than that.
     FileStart { id: String, limit: Option<usize> },
-    /// Saves a file to the disk, with news of how it goes. It's all it takes: it holds up nothing else.
+    /// Saves a file to the disk, with news of how it goes, holding up nothing else. See `files`.
     Download(Box<Download>),
     /// Stops saving a file, and what it had so far goes. There's no more news of it.
     CancelDownload(u64),
