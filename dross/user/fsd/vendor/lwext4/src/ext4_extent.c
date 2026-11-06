@@ -1823,9 +1823,9 @@ int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 					path[i - 1].index++;
 			}
 
+			/* An index block whose entries changed needs its checksum, as any other path block does. */
 			if (i)
-				ext4_block_set(inode_ref->fs->bdev,
-					       &path[i].block);
+				ext4_ext_drop_refs(inode_ref, path + i, 1);
 
 			i--;
 		}
