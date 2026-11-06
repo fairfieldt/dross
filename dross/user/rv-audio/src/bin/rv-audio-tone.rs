@@ -41,10 +41,16 @@ fn test(framebuffer:Option<rv_gpu::Framebuffer>,resources:rv_gpu::BootResources)
         Ok(())
     })();
     let mut result=match played{Ok(())=>0,Err(e)=>{println!("rv-audio-tone: playback {e:?}");1}};
-    // HDA must quiesce and disable its BME before display restore or GPU drop.
-    match host.stop(){Ok(())=>println!("rv-audio-tone: HDA stopped, all DMA reclaimed PASS"),Err(e)=>{println!("rv-audio-tone: HDA stop {e:?}; backing retained");result=1;}}
-    match display.audio_stop(){Ok(())=>println!("rv-audio-tone: AFMT and DVI mode restored PASS"),Err(e)=>{println!("rv-audio-tone: HDMI restore {e}");result=1;}}
-    drop(display);
+    // On an unproven HDA stop even Framebuffer Drop's automatic rollback must
+    // be suppressed. Retain display ownership and pinned backing for failure halt.
+    match rv_audio::finish_after_hda_stop(display,host.stop(),|display|{
+        println!("rv-audio-tone: HDA stopped, all DMA reclaimed PASS");
+        display.audio_stop()
+    }){
+        Err(e)=>{println!("rv-audio-tone: HDA stop {e:?}; DMA and display retained");return 1;},
+        Ok(Ok(()))=>println!("rv-audio-tone: AFMT and DVI mode restored PASS"),
+        Ok(Err(e))=>{println!("rv-audio-tone: HDMI restore {e}");result=1;},
+    }
     if result==0 {println!("rv-audio-tone: finite PCM, HDA reset and display restoration PASS");}
     result
 }
