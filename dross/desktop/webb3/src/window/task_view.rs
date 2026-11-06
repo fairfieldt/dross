@@ -227,10 +227,10 @@ impl TaskPage {
                         let empty = ui.get(self.input).is_some_and(|i| i.text().is_empty());
                         if empty {
                             ui.update(self.input, |input, cx| input.set_text(cx, &text));
-                            shared.drafts.insert(session, text);
+                            shared.store.set_draft(&session, &text);
                         }
-                    } else {
-                        shared.drafts.entry(session).or_insert(text);
+                    } else if shared.store.draft(&session).is_none() {
+                        shared.store.set_draft(&session, &text);
                     }
                 }
                 shared.say_plain(ui, &why);
@@ -332,14 +332,14 @@ impl TaskPage {
         if self.showing
             && let Some(session) = self.open.as_ref().and_then(|open| open.session.as_ref())
         {
-            shared.seen.insert(session.id.clone(), session.last_activity_at.unwrap_or(0));
+            shared.store.set_seen(&session.id, session.last_activity_at.unwrap_or(0));
         }
     }
 
     fn keep_draft<B: Backend>(&self, ui: &Ui<B>, shared: &mut Shared) {
         if let Some(open) = &self.open {
             let text = ui.get(self.input).map_or(String::new(), |input| input.text().to_string());
-            shared.set_draft(&open.id, text);
+            shared.store.set_draft(&open.id, &text);
         }
     }
 
@@ -422,7 +422,7 @@ impl TaskPage {
             rebuilding: false,
             poll_at: None,
         });
-        if let Some(draft) = shared.drafts.get(id) {
+        if let Some(draft) = shared.store.draft(id) {
             ui.update(self.input, |input, cx| input.set_text(cx, draft));
         }
         shared.ask(Request::Open(id.to_string()));
@@ -450,7 +450,6 @@ impl TaskPage {
         ui.set_enabled(self.send, can_send);
         ui.set_enabled(self.input, can_send);
         ui.set_enabled(self.stop, rules.is_some_and(|r| r.can_interrupt));
-        // Only until something else on the strip goes above it, and only when it's so.
         let resumes = rules.is_some_and(|r| r.resume);
         match self.resume_note {
             Some(note) if !resumes => {
@@ -672,7 +671,7 @@ impl TaskPage {
         self.sending.retain(|s| !(s.failed && s.session == id));
         self.sending.push(Sending { session: id.clone(), text: text.clone(), client_id: client_id.clone(), failed: false });
         ui.update(self.input, |input, cx| input.set_text(cx, ""));
-        shared.set_draft(&id, String::new());
+        shared.store.set_draft(&id, "");
         shared.say_plain(ui, "");
         shared.ask(Request::Send { session: id, text, client_id });
     }

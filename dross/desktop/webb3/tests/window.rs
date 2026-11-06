@@ -2,7 +2,7 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{Action, BackendEvent, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
 use oscar_webb3::{
-    App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, News, Request, WIDTH,
+    App, Disk, HEIGHT, MIN_HEIGHT, MIN_WIDTH, News, Request, Store, WIDTH,
     api::{InboxItem, Item, Machine, Page, Permission, Session},
     endpoints::{Answer, Api},
     route::Route,
@@ -1294,4 +1294,177 @@ fn with_a_clock_a_week_old_task_is_older() {
     let row = with(session("a", 1, "First", "done"), json!({"createdAt": 1, "lastActivityAt": clock_now() - hours(24 * 8)}));
     app.news(&mut ui, lists(vec![row], vec![], vec![], vec![]));
     assert_eq!(list_rows(&mut ui), ["Older tasks", "#1 First"]);
+}
+
+/// A disk that's only memory, which outlasts a window.
+#[derive(Clone, Default)]
+struct Files(std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>>);
+impl Disk for Files {
+    fn read(&mut self, name: &str, limit: usize) -> Option<Vec<u8>> {
+        self.0.borrow().get(name).filter(|bytes| bytes.len() <= limit).cloned()
+    }
+    fn write(&mut self, name: &str, bytes: Vec<u8>) {
+        self.0.borrow_mut().insert(name.to_string(), bytes);
+    }
+}
+fn opened_on(files: &Files) -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = opened();
+    app.set_clock(clock_now);
+    app.attach_store(&mut ui, Store::open(Box::new(files.clone())));
+    (ui, app)
+}
+fn two_tasks() -> News {
+    lists(vec![session("a", 1, "First", "done"), session("b", 2, "Second", "done")], vec![], vec![], vec![])
+}
+
+#[test]
+fn a_draft_comes_back_after_a_restart_and_a_sent_one_does_not() {
+    let files = Files::default();
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, two_tasks());
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, "half a thought");
+    pump(&mut ui, &mut app);
+    assert_ne!(app.wake_at(), u64::MAX, "it means to save");
+    wait(&mut ui, &mut app, 500);
+    assert!(files.0.borrow().contains_key("drafts.json"));
+
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, two_tasks());
+    app.open_task(&mut ui, "b");
+    pump(&mut ui, &mut app);
+    assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "", "it stays with its own task");
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "half a thought");
+    click(&mut ui, "Send");
+    pump(&mut ui, &mut app);
+    wait(&mut ui, &mut app, 500);
+
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, two_tasks());
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "");
+}
+
+#[test]
+fn closing_the_window_saves_what_is_waiting() {
+    let files = Files::default();
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, two_tasks());
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, "words");
+    pump(&mut ui, &mut app);
+    app.finish();
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, two_tasks());
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "words");
+}
+
+#[test]
+fn it_opens_on_the_section_it_was_in_with_nothing_open() {
+    let files = Files::default();
+    let (mut ui, mut app) = opened_on(&files);
+    assert_eq!(app.route(), &Route::Tasks);
+    let items = vec![json!({"id": "m", "kind": "message", "text": "FYI", "seenAt": 1})];
+    app.news(&mut ui, lists(vec![], items, vec![], vec![]));
+    app.open_inbox_item(&mut ui, "m");
+    pump(&mut ui, &mut app);
+    wait(&mut ui, &mut app, 500);
+    let (_ui, app) = opened_on(&files);
+    assert_eq!(app.route(), &Route::Inbox(None));
+}
+
+#[test]
+fn what_it_has_seen_lasts_and_the_install_keeps_its_first_day() {
+    let files = Files::default();
+    let (mut ui, mut app) = opened_on(&files);
+    let row = |activity: i64| with(session("a", 1, "First", "done"), json!({"lastActivityAt": activity}));
+    let at = clock_now() + 1;
+    app.news(&mut ui, lists(vec![row(at)], vec![], vec![], vec![]));
+    assert_eq!(list_rows(&mut ui), ["Done", "• #1 First"]);
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    assert_eq!(list_rows(&mut ui), ["Done", "#1 First"]);
+    app.finish();
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, lists(vec![row(at)], vec![], vec![], vec![]));
+    assert_eq!(list_rows(&mut ui), ["Done", "#1 First"], "seen, and so it stays");
+    app.news(&mut ui, live(row(at + 1)));
+    assert_eq!(list_rows(&mut ui), ["Done", "• #1 First"]);
+}
+
+#[test]
+fn new_tasks_form_comes_back_too_and_goes_once_it_starts() {
+    let files = Files::default();
+    let machines = || vec![json!({"id": "m1", "name": "one", "connected": true, "harnesses": {"claude": "1"}})];
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, lists(vec![], vec![], vec![], machines()));
+    click(&mut ui, "New task");
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, "Do it");
+    pump(&mut ui, &mut app);
+    let folder = ui.find(Role::TextField, "Folder").unwrap();
+    ui.focus(folder.id);
+    type_text(&mut ui, "/src");
+    pump(&mut ui, &mut app);
+    wait(&mut ui, &mut app, 500);
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, lists(vec![], vec![], vec![], machines()));
+    click(&mut ui, "New task");
+    pump(&mut ui, &mut app);
+    assert_eq!(ui.find(Role::TextField, "What should it do?").unwrap().value, "Do it");
+    assert_eq!(ui.find(Role::TextField, "Folder").unwrap().value, "/src");
+    let list = menu_with(&mut ui, "one");
+    ui.invoke(list, Action::Choose(0));
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::Button, "Start").unwrap().enabled, "as ready as it was");
+    app.news(&mut ui, News::Started("new".into()));
+    pump(&mut ui, &mut app);
+    wait(&mut ui, &mut app, 500);
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, lists(vec![], vec![], vec![], machines()));
+    click(&mut ui, "New task");
+    pump(&mut ui, &mut app);
+    assert_eq!(ui.find(Role::TextField, "What should it do?").unwrap().value, "");
+    assert_eq!(ui.find(Role::TextField, "Folder").unwrap().value, "/src", "the folder is for next time");
+}
+
+#[test]
+fn a_corrupt_store_is_no_trouble() {
+    let files = Files::default();
+    for name in ["drafts.json", "seen.json", "prefs.json"] {
+        files.0.borrow_mut().insert(name.to_string(), b"{not json".to_vec());
+    }
+    let (mut ui, mut app) = opened_on(&files);
+    assert_eq!(app.route(), &Route::Tasks);
+    app.news(&mut ui, two_tasks());
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    assert_eq!(ui.find(Role::TextField, "Message").unwrap().value, "");
+}
+
+#[test]
+fn a_permission_opened_from_the_inbox_closes_once_answered() {
+    let (mut ui, mut app) = opened();
+    let permission = json!({"id": "p1", "sessionId": "a", "tool": "Bash", "options": [{"id": "1", "label": "Yes", "kind": "allowOnce"}]});
+    let first = || session("a", 1, "First", "waiting");
+    app.news(&mut ui, lists(vec![first()], vec![], vec![permission.clone()], vec![]));
+    click(&mut ui, "Inbox (1)");
+    pump(&mut ui, &mut app);
+    let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.rect.w != 0).unwrap();
+    ui.invoke(list.id, Action::Choose(0));
+    let requests = pump(&mut ui, &mut app);
+    assert!(requests.contains(&Request::Open("a".into())), "{requests:?}");
+    assert_eq!(app.route(), &Route::Permission("p1".into()));
+    click(&mut ui, "Yes");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, lists(vec![first()], vec![], vec![], vec![]));
+    assert_eq!(app.route(), &Route::Inbox(None));
+    assert!(pump(&mut ui, &mut app).contains(&Request::Watch(None)), "and nothing shows the task now");
 }

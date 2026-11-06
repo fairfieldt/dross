@@ -7,6 +7,10 @@ use oscar_ui::{
     widgets::{Button, Column, Frame, Label, List, Row, Scroll, Stack, TextArea},
 };
 
+/// What the form's fields are kept as, as drafts.
+const PROMPT: &str = "new-task:prompt";
+const FOLDER: &str = "new-task:folder";
+
 pub(super) struct NewTask {
     machine_list: Id<List>,
     harness_list: Id<List>,
@@ -22,6 +26,8 @@ pub(super) struct NewTask {
     harness: Option<String>,
     start_id: Option<(String, String)>,
     showing: bool,
+    /// Whether the drafts from last time are in the fields.
+    restored: bool,
 }
 
 impl NewTask {
@@ -64,11 +70,19 @@ impl NewTask {
             harness: None,
             start_id: None,
             showing: false,
+            restored: false,
         }
     }
 
     pub(super) fn show<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
         self.showing = true;
+        if !core::mem::replace(&mut self.restored, true) {
+            for (field, key) in [(self.prompt, PROMPT), (self.folder, FOLDER)] {
+                if let Some(draft) = shared.store.draft(key) {
+                    ui.update(field, |field, cx| field.set_text(cx, draft));
+                }
+            }
+        }
         self.show_machines(ui, shared);
         ui.focus(self.prompt);
     }
@@ -80,7 +94,12 @@ impl NewTask {
         match event {
             Event::Activated(id) if id == self.start => self.start_task(ui, shared),
             Event::Activated(id) if id == self.cancel => shared.close_detail(Route::Tasks),
-            Event::Changed(id) if id == self.folder || id == self.prompt => self.update_start(ui),
+            Event::Changed(id) if id == self.folder || id == self.prompt => {
+                let (field, key) = if id == self.folder { (self.folder, FOLDER) } else { (self.prompt, PROMPT) };
+                let text = ui.get(field).map_or(String::new(), |field| field.text().to_string());
+                shared.store.set_draft(key, &text);
+                self.update_start(ui);
+            }
             Event::RowChosen(id, row) if id == self.machine_list => self.choose_machine(ui, shared, row),
             Event::RowChosen(id, row) if id == self.harness_list => {
                 self.harness = self.harnesses.get(row).cloned();
@@ -89,6 +108,7 @@ impl NewTask {
             Event::RowChosen(id, row) if id == self.folder_list => {
                 if let Some(path) = self.folders.get(row).cloned() {
                     ui.update(self.folder, |folder, cx| folder.set_text(cx, &path));
+                    shared.store.set_draft(FOLDER, &path);
                     self.update_start(ui);
                 }
             }
@@ -109,6 +129,7 @@ impl NewTask {
             News::Started(session) => {
                 self.start_id = None;
                 ui.update(self.prompt, |prompt, cx| prompt.set_text(cx, ""));
+                shared.store.set_draft(PROMPT, "");
                 shared.go_to(Route::task(session));
                 shared.refresh();
             }

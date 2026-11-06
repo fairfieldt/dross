@@ -49,7 +49,7 @@ catch-up. It isn't yet a place to run your work from. These findings matter most
    list are all one flat list in Windows too (`TaskHierarchy` says so in its summary). A richer `List` row, not a `Tree`,
    unlocks most of the client. `Select` needs its options changeable, and there's no way to hide a control. See section 7.
 8. **Oscar's platform gaps are smaller than they look, with one surprise:** the launcher grants an app `files` or
-   `network`, never both (`oscar/apps.conf`), so webb3 has nowhere to keep drafts, preferences or downloads.
+   `network`, never both (`oscar/apps.conf`), so webb3 has nowhere to keep drafts, preferences or downloads. (Since fixed: L2.)
 
 **Where the Windows docs and code disagree.** The code wins in this report. Don't port from the docs:
 
@@ -182,8 +182,8 @@ Everything here is `web:` code in Windows's WebView2.
 | Queue and steer | No separate control: every native send is `delivery:"auto"`, and the daemon decides. `can.steer` and `can.queue` are in the model, unread by any view (W:Models.cs:79-80). A send during a turn shows as queued, with Send now when `can.sendNow` (web:SessionView.tsx:1243) | **Present** for `delivery:"auto"` (D:net.rs:162). Queued display is under pending sends | | | |
 | Enter and Shift+Enter | Enter sends, not on key repeat; Shift+Enter newline (W:ComposerViews.cs:157-170) | **Partial**: no repeat guard (UI:text_area.rs key) | Repeat flag on `Key` (T15) | P2 | S |
 | Stop | Takes Send's place when running and the box is empty; `{kind:"interrupt",payload:{}}`; disabled 600 ms after a send so a double press can't stop it (W:ComposerViews.cs:126-130, 294, 328-344) | **Partial**: enabled by `can_interrupt` for running or waiting; separate button always shown; no guard | Hide control (T3) | P0 | S |
-| Per-task draft | Text kept per server and task, restored on switch (W:SectionTranscripts.cs:278-290) | **Present** in memory (D:window/task_view.rs) | None in memory; L2 to survive restart | P0 | S |
-| Draft on disk | Atomic checkpoints, tombstones, 400 ms debounce (W:Core/DraftCheckpointStore.cs, ComposerViews.cs:39-67) | **Missing** | Files grant (L2) | P1 | M |
+| Per-task draft | Text kept per server and task, restored on switch (W:SectionTranscripts.cs:278-290) | **Present**, on disk with L2 (D:window/task_view.rs, store.rs) | None in memory; L2 to survive restart | P0 | S |
+| Draft on disk | Atomic checkpoints, tombstones, 400 ms debounce (W:Core/DraftCheckpointStore.cs, ComposerViews.cs:39-67) | **Present**: atomic, 400 ms after a change, removed once empty (D:store.rs). Across windows is the row below | Files grant (L2) | P1 | M |
 | Multi-window draft sharing | Versioned merge, "Changed in another window." (W:Core/SharedDraft.cs, SharedDraftViews.cs) | **Missing** | Only with multiple windows | P2 | M |
 | Unconfirmed send | Failed response keeps the draft locked; "Delivery isn't confirmed."; Check delivery retries the same ID; 4xx unlocks (W:ComposerViews.cs:306-321, 118-140) | **Partial**: text returned to its own task on failure, same id reused if unchanged (D:window/task_view.rs); no lock or Check | `TextArea` read-only (T5) | P1 | M |
 | Model, effort, permissions | Selects, with current value kept when unknown; `{kind:"configure",payload:{model?,effort?,permissionMode?,fastMode?}}` patch of changed fields only (W:ComposerViews.cs:351-399, Core/TaskSettings.cs:21-36) | **Missing** | T4 with disabled options; `Machine.models` not parsed (D:api.rs:363-386) | P1 | M |
@@ -204,7 +204,7 @@ Everything here is `web:` code in Windows's WebView2.
 | Badge count | Items open and either unseen or `waitsOnUser`, plus items `notified` and unseen, plus pending permissions (W:Rules.cs:5-6, Models.cs:150) | **Present** (D:rules.rs `badge_count`) | None | P0 | S |
 | List | "Needs you N": items then permissions; "Nothing waiting."; "History N" disclosure with "Show more" (W:InboxViews.cs:18-35) | **Partial**: flat, permissions first, no headings or history (D:window.rs:598-609) | List v2 | P0 | S |
 | Row text | Heading (question text, `needs`, else first meaningful line, skips boilerplate like "Summary"), max 160; preview max 280; `From · kind · outcome · age` (W:Core/InboxPresentation.cs:17-42, InboxViews.cs:36-43) | **Partial**: first line, `from` (D:window.rs:604-606) | List v2 multi-line (T1) | P1 | S |
-| Unread dot | `open or notified, seenAt == null` (W:Rules.cs:7) | **Partial**: `"• "` on `!seen` (D:window.rs:605) | | P1 | S |
+| Unread dot | `open or notified, seenAt == null` (W:Rules.cs:7) | **Present** (D:rules.rs `shows_unread_dot`) | | P1 | S |
 | Mark seen | Visible rows in the on-screen list (`POST /api/inbox/seen {ids}`), not notifications (W:InboxViews.cs:72-82) | **Partial**: on opening, `{ids}` with no revision, and not notifications (D:window/inbox.rs) | List v2 visible rows (T1) | P1 | S |
 | Entry selection | Explicit entry reselects the newest need if the previous one closed; never on a decision or live event; wide windows auto-select the first (W:Rules.cs:11-19, MainWindow.xaml.cs:684-685) | **Missing** | None | P1 | S |
 | After an answer | Detail clears; no auto-advance (W:InboxViews.cs:392-406) | **Present** (D:window.rs:530) | | | |
@@ -241,7 +241,7 @@ Everything here is `web:` code in Windows's WebView2.
 
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| Page and drafts | Bottom composer page; leaving keeps text, files, options; saved to disk (W:NewTaskViews.cs:37-99) | **Partial**: page exists; values stay in memory while the program runs (D:window.rs:226-247) | Files grant for restart | P1 | S |
+| Page and drafts | Bottom composer page; leaving keeps text, files, options; saved to disk (W:NewTaskViews.cs:37-99) | **Partial**: page exists; prompt and folder come back after a restart (D:window/new_task.rs). Files and options to come | Files grant for restart | P1 | S |
 | Machine | Select; hidden and VM machines excluded; offline disabled "(offline)"; last used; live updates, deferred while a popup is open; rechecked on Start (W:NewTaskViews.cs:530-559, 601-605, 420-428) | **Partial**: list of online machines, all shown including hidden and VM (D:window.rs:1016-1025) | T4 disabled options | P0 | S |
 | Agent | claude, codex, pi filtered by `harnesses`; per-machine memory (W:NewTaskViews.cs:285-288) | **Partial**: list, key order (D:window.rs:1029-1036) | T4 | P1 | S |
 | Folder | There's no project picker. Text with suggestions: recent project roots from `GET /api/machines/{id}/folders` (srv:api.rs:404-413), and `GET /api/machines/{id}/dirs?path=` after a slash; first recent prefilled (W:NewTaskViews.cs:292-326) | **Partial**: recent folders list, field, no prefill or browsing (D:window.rs:1039, 356-361) | Autocomplete (T13) for the full version | P1 | M |
@@ -929,7 +929,7 @@ otherwise                                  → ""
 unread = !s.isWorking && ((s.lastActivityAt ?? 0) > seen.get(s.id, seenSince) || s.reviewed == false)
 ```
 
-`seen` and `seenSince` are local, per server. `seenSince` is first-run time, so an install doesn't start with everything unread. Opening a task sets `seen[id] = lastActivityAt` (W:TaskViews.cs:234). Without L2 these reset on each launch: `seenSince = now` makes activity since launch unread, a usable start.
+`seen` and `seenSince` are local, per server. `seenSince` is first-run time, so an install doesn't start with everything unread. Opening a task sets `seen[id] = lastActivityAt` (W:TaskViews.cs:234). Here, so does anything else that happens while it's on show.
 
 ### 5.9 Filter behavior
 
@@ -1327,7 +1327,7 @@ Required behavior, each tied to a Windows rule:
 | Id | Limit | Effect | Options |
 |---|---|---|---|
 | **L1** | **No browser sign-in** | `/auth/app` needs a browser and `webb3://`. The key is `webb3_session`, delivered at boot as `/root/.oscar/webb3-key` (`oscar/desktop-indite.conf`, `tools/ship.py`). So no sign-in page, no sign-out, one account | Keep the boot key. For several servers: a page to paste a key, stored under L2. A device-code flow would be a server change. Calling `/api/logout` would kill the only key: don't offer Sign out until there's a way back |
-| **L2** | **A program gets `files` or `network`, not both** | `oscar/apps.conf` has one column for it, and webb3 has `network`. No drafts, preferences, seen map, last section, downloads or attachments | The launcher's per-program `services` is already a list (`launcher/src/bin/oscar-launcher.rs:52-53, 92`), so let an entry name both. Everything marked L2 depends on it. Small change with large effect: **do it early** |
+| **L2** | **Done:** a program can have `files` and `network` | `oscar/apps.conf`'s column can say `files,network`, and webb3 does. It keeps drafts, preferences, the last section and the seen map under `.webb3/SERVER` in its `files` directory (D:store.rs, bin/oscar-webb3.rs) | Downloads and attachments can use `files` too. An older launcher leaves out a line it can't read, so `tools/ship.py --apps` sends a new one along |
 | **L3** | **HTTP bodies are buffered** | `Expect::File` collects into a `Vec` with a limit; 16 MiB for images, 32 MiB for JSON (D:http.rs:8, 165-171). Files go up to 2 GiB (docs/files.md:50) | A streaming read to a file, with progress. SHA-256 check needs a hash; see section 9 |
 | **L4** | **No time zone or date formatting** | `oscar-intl` has plurals and numbers, not dates (`msgc/src/lib.rs:14`, `intl/src/lib.rs`). The wall clock is `%epoch` plus uptime, and is only stored with a `ca` grant (D:bin/oscar-webb3.rs:54) | Age labels work from the clock: "5m", "2h", "3d", as `ago` does. Clock times ("3:04 PM", "Waiting until") need a zone: use UTC labeled as such, a boot value, or take `timezone` from `/api/settings/notify` plus tz data. Decide before writing `When` |
 | **L5** | **No notification service** | No toasts | Inbox badge and list carry it. Presence keeps phone alerts working correctly. An in-window strip for `notify` would need a device registration, which needs the server to accept a new platform or `web` |
@@ -1366,7 +1366,7 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 
 **Step 6: the Inbox, complete.** Questions in full including secret and pictures. Needs with replies. Approval disclosure. Proposals. History. To-dos. T6, T8, T11.
 
-**Step 7: L2 and the composer.** Files grant. Drafts on disk, preferences, `seen`. Model, effort, permission and fast pickers in composer and New task. Attachments. Large pastes with the rest of T5. New task in full: durable start, Check start, auth hold, folder browsing.
+**Step 7: L2 and the composer.** Files grant, drafts on disk, preferences and `seen` are done. Model, effort, permission and fast pickers in composer and New task. Attachments. Large pastes with the rest of T5. New task in full: durable start, Check start, auth hold, folder browsing.
 
 **Step 8: finding things.** T9 in full. Search. Find in conversation. Jump to item. Back and forward. Keyboard. T7 row menus and overflow. Scroll restore.
 

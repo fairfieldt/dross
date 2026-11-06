@@ -89,7 +89,7 @@ impl Tasks {
                     let machine = shared.machines.iter().find(|m| Some(&m.id) == session.machine_id.as_ref()).map_or(session.machine.as_str(), |m| m.name.as_str());
                     let status = words::status(entry.status).map(|status| ui.intl().format(&status));
                     let parts: Vec<&str> = [machine, session.project.as_str(), status.as_deref().unwrap_or("")].into_iter().filter(|part| !part.is_empty()).collect();
-                    let dot = if unread(session, shared.seen.get(&session.id).copied(), shared.seen_since) { "• " } else { "" };
+                    let dot = if unread(session, shared.store.seen(&session.id), shared.store.seen_since()) { "• " } else { "" };
                     let title = format!("{dot}{}", session.label());
                     rows.push(Row::item(title, parts.join(" · "), Route::task(&session.id)).at_depth(entry.depth));
                 }

@@ -80,6 +80,16 @@ def put(host, path, content, keep=False, mode=None):
     return True
 
 
+def ship_launcher_for_apps(host):
+    """A launcher leaves out what it can't read in the list of programs, and only one from since `files,network` can read
+    that. Sends the new one along. It runs after a reboot, so until then those programs aren't listed."""
+    lines = (desktop / 'oscar/apps.conf').read_text().splitlines()
+    fields = [line.split() for line in lines if line.strip() and not line.startswith('#')]
+    if not any(',' in words[4] for words in fields):
+        return False
+    return put(host, f'/oscar/bin/{protocol_version()}/oscar-launcher', built('oscar-launcher', *CORE['oscar-launcher']), keep=True)
+
+
 def gpud_client():
     """What connects a program's Vulkan to gpud. One older than gpud fails what it doesn't know as a lost device."""
     out = dross / 'target/linux/client'
@@ -138,8 +148,11 @@ def main():
         ship_system(args.host, args.system)
         return
     if args.apps:
+        reboot = ship_launcher_for_apps(args.host)
         put(args.host, '/oscar/apps.conf', (desktop / 'oscar/apps.conf').read_bytes())
         print('The list of programs is shipped. The launcher shows it when it next opens.')
+        if reboot:
+            print('A new launcher went with it, as the list needs one. Reboot to use it.')
         return
     folder = f'/oscar/bin/{protocol_version()}'
     path, previous = f'{folder}/{args.program}', f'{folder}/{args.program}.prev'

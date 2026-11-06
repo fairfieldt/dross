@@ -22,6 +22,7 @@ use crate::net::{News, Request};
 use crate::route::{History, Route, Section};
 use crate::endpoints::Answer;
 use crate::rules::{TaskFilter, badge_count, merge_fetched};
+use crate::store::Store;
 use files::Files;
 use inbox::Inbox;
 use list::Row as ListEntry;
@@ -58,6 +59,9 @@ const PAGE_WEBB: usize = 4;
 const PAGE_FILES: usize = 5;
 const PAGE_SETTINGS: usize = 6;
 
+/// The preference that says which section the window was last in, by the route of its top.
+const SECTION_PREF: &str = "section";
+
 fn truncated(text: &str) -> String {
     if text.len() <= MAX_BLOCK {
         return text.to_string();
@@ -84,12 +88,8 @@ struct Shared {
     random: fn() -> [u8; 16],
     /// Milliseconds since 1970, if this machine knows. Nothing that matters needs it: without it, nothing counts as old.
     clock: Option<fn() -> i64>,
-    /// When this client began keeping track, so that an install doesn't start with everything unread.
-    seen_since: i64,
-    /// Each task's last activity when it was last on show.
-    seen: BTreeMap<String, i64>,
-    /// What's in each task's message box, as a draft belongs to its task.
-    drafts: BTreeMap<String, String>,
+    /// Drafts, preferences and what's been seen.
+    store: Store,
     /// Whether the window has the focus. Nothing counts as seen without it.
     focused: bool,
     status: Id<Label>,
@@ -146,14 +146,6 @@ impl Shared {
     }
     fn say_plain<B: Backend>(&self, ui: &mut Ui<B>, text: &str) {
         ui.update(self.status, |status, _| status.set_plain(text));
-    }
-    /// What's in a task's message box, which empty means there's no draft.
-    fn set_draft(&mut self, task: &str, text: String) {
-        if text.is_empty() {
-            self.drafts.remove(task);
-        } else {
-            self.drafts.insert(task.to_string(), text);
-        }
     }
     /// Follows a link. There's no browser here, so one leading elsewhere is copied.
     fn follow<B: Backend>(&mut self, ui: &mut Ui<B>, from: Id<Document>, url: &str) {
@@ -263,10 +255,7 @@ impl App {
                 requests: Vec::new(),
                 random,
                 clock: None,
-                // With no clock, only a reply not yet seen is unread.
-                seen_since: i64::MAX,
-                seen: BTreeMap::new(),
-                drafts: BTreeMap::new(),
+                store: Store::in_memory(),
                 focused: true,
                 status,
                 refreshing: false,
@@ -304,10 +293,31 @@ impl App {
         &self.route
     }
 
-    /// Tells it the time, as milliseconds since 1970, on a machine that knows. Tracking what's unread starts now.
+    /// Tells it the time, as milliseconds since 1970, on a machine that knows. If this is the first it has heard, tracking
+    /// what's unread starts now.
     pub fn set_clock(&mut self, clock: fn() -> i64) {
         self.shared.clock = Some(clock);
-        self.shared.seen_since = clock();
+        self.shared.store.begin_seen(clock());
+    }
+
+    /// Gives it somewhere to keep drafts and the like, and goes back to the section it was in. Without this it keeps them
+    /// for as long as it runs.
+    pub fn attach_store<B: Backend>(&mut self, ui: &mut Ui<B>, mut store: Store) {
+        if let Some(now) = self.shared.now() {
+            store.begin_seen(now);
+        }
+        let section = store.pref(SECTION_PREF).and_then(|hash| hash.as_str()).map(|hash| Route::parse(hash).section());
+        self.shared.store = store;
+        // Its place isn't kept: what was open may be gone, and restoring has no effects.
+        if let Some(section) = section.filter(|section| section_ready(*section)) {
+            self.go(ui, section.top());
+        }
+        self.settle(ui);
+    }
+
+    /// The program is ending: saves what's unsaved.
+    pub fn finish(&mut self) {
+        self.shared.store.finish();
     }
 
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
@@ -360,6 +370,7 @@ impl App {
         if let Some(route) = self.shared.going.take() {
             self.go(ui, route);
         }
+        self.shared.store.schedule(ui.backend().now());
     }
 
     pub fn news<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
@@ -406,6 +417,13 @@ impl App {
                 shared.permissions = permissions.clone();
                 shared.machines = machines.clone();
                 shared.say_plain(ui, "");
+                // A permission that's been answered is finished with, as an item is.
+                let place = self.places.get(&Section::Inbox);
+                if let Some(Route::Permission(id)) = place
+                    && !shared.permissions.iter().any(|p| p.id == *id)
+                {
+                    shared.close_detail(Route::Inbox(None));
+                }
             }
             News::Session(session) | News::Answer(Answer::Session(session)) => shared.keep_session(session),
             News::Failed(why) => {
@@ -427,7 +445,7 @@ impl App {
 
     /// When the window next has something to do by itself, on the backend's clock: for `Ui::wait`.
     pub fn wake_at(&self) -> u64 {
-        [self.tasks.wake_at(), self.task.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at()]
+        [self.tasks.wake_at(), self.task.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.shared.store.wake_at()]
             .into_iter()
             .flatten()
             .min()
@@ -442,6 +460,7 @@ impl App {
         self.webb.tick(ui, shared, now);
         self.files.tick(ui, shared, now);
         self.settings.tick(ui, shared, now);
+        shared.store.tick(now);
     }
 
     /// Opens a section at its place. A section already showing stays as it is.
@@ -485,6 +504,7 @@ impl App {
         if leaving != section {
             let offset = ui.get(self.list_scroll).map_or(0, Scroll::offset);
             self.list_offsets.insert(leaving, offset);
+            self.shared.store.set_pref(SECTION_PREF, section.top().to_hash().into());
         }
         self.route = route.clone();
         self.places.insert(section, route.clone());
@@ -519,6 +539,7 @@ impl App {
             let offset = self.list_offsets.get(&section).copied().unwrap_or(0);
             ui.update(self.list_scroll, |scroll, cx| scroll.scroll_to(cx, offset));
         }
+        self.shared.store.schedule(ui.backend().now());
     }
 
     /// The page that shows a place. One that has gone shows nothing.
