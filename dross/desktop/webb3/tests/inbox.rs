@@ -2278,7 +2278,8 @@ fn scenes(locale: &str) {
     pump(&mut ui, &mut app);
     shot(&mut ui, locale, "todo-new-task");
     let start = ui.intl().format(&oscar_webb3::m::todos_start_task());
-    click(&mut ui, &start);
+    let button = ui.describe().into_iter().find(|i| i.role == Role::Button && i.shown && bare(&i.name).contains(&start)).expect("the button");
+    ui.invoke(button.id, Action::Activate);
     pump(&mut ui, &mut app);
     let dialog = ui.dialog_window().unwrap();
     dialog.frame().unwrap();
