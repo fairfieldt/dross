@@ -7,6 +7,10 @@ rustflags = ["-C", "link-arg=-zmax-page-size=4096"]
 [target.aarch64-unknown-none-softfloat]
 rustflags = ["-C", "link-arg=-zmax-page-size=4096"]
 
+[target.x86_64-unknown-uefi]
+# No PDB, which would name rustc's random temporary directory, and no link time: the loader always comes out the same.
+rustflags = ["-C", "link-arg=/debug:none", "-C", "link-arg=/Brepro"]
+
 [env]
 # C in native programs' libraries, such as ring.
 CC_x86_64_unknown_none = { value = "desktop/tools/cc-native", relative = true }

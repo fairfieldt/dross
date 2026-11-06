@@ -298,10 +298,13 @@ def main():
     if not args.offline:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(fetch, DIRS.items()))
-        (SOURCE / "third-party-Cargo.toml").write_bytes(base64.b64decode(download(BASE + "third_party/rust_crates/Cargo.toml?format=TEXT")))
-        upstream_license = base64.b64decode(download(BASE + "LICENSE?format=TEXT"))
-        if upstream_license != (HERE / "FUCHSIA-LICENSE").read_bytes():
-            raise RuntimeError("pinned Fuchsia license differs from the reviewed notice")
+        marker = SOURCE / ".oscar-source-pin"
+        if not marker.exists() or marker.read_text().strip() != PIN:
+            (SOURCE / "third-party-Cargo.toml").write_bytes(base64.b64decode(download(BASE + "third_party/rust_crates/Cargo.toml?format=TEXT")))
+            upstream_license = base64.b64decode(download(BASE + "LICENSE?format=TEXT"))
+            if upstream_license != (HERE / "FUCHSIA-LICENSE").read_bytes():
+                raise RuntimeError("pinned Fuchsia license differs from the reviewed notice")
+            marker.write_text(PIN + "\n")
     for patch in sorted((HERE / "patches").glob("*.patch")):
         # An already applied patch is verified by reverse dry-run.
         applied = subprocess.run(["patch", "--force", "--fuzz=0", "--dry-run", "-R", "-p1", "-i", str(patch)], cwd=SOURCE, capture_output=True)

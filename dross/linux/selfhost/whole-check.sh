@@ -1,0 +1,53 @@
+#!/bin/sh
+# Builds all of dross on dross (tests/whole.sh), takes the result out of the disk and boots it through the normal checks, and
+# compares it file by file with the same source built here. Fails at the first check that fails.
+# Needs linux/selfhost/fetch.py and stage-source.sh, and a machine with KVM. Logs: target/selfhost/. The tree dross built is
+# target/selfhost/guest/dross; the one built here is target/selfhost/host/dross.
+set -eu
+cd "$(dirname "$0")/../.."
+here=$PWD
+d=target/selfhost
+guest=$here/$d/guest/dross
+host=$here/$d/host
+sbin=${E2FSPROGS:-/usr/sbin}
+
+ROOT_MIB=${ROOT_MIB:-16384} TIMEOUT=${TIMEOUT:-28800} MEM=${MEM:-32G} linux/selfhost/run-test.sh whole.sh
+grep -q 'WHOLE: done' "$d/whole.sh.log"
+"$sbin/e2fsck" -fn "$d/root.img"
+
+rm -rf "$d/guest"
+mkdir -p "$guest/target/netboot" "$guest/unix/target"
+take() { # FILE_OR_DIRECTORY IN_THE_TREE, DIRECTORY IN $guest
+    "$sbin/debugfs" -R "rdump /src/dross/$1 $guest/$2" "$d/root.img" 2>&1 | grep -v '^debugfs'
+    [ -e "$guest/$2/$(basename "$1")" ]
+}
+take target/esp target
+take target/netboot/dross.efi target/netboot
+take target/image target
+take target/linux/rootfs.tar target
+take unix/target/esp unix/target
+for key in test-hostkey test-hostkey.pub test-client test-client.pub test-stranger test-stranger.pub; do
+    take "unix/target/$key" unix/target
+done
+chmod 600 "$guest"/unix/target/test-hostkey "$guest"/unix/target/test-client "$guest"/unix/target/test-stranger
+# Only the scripts that boot it come from here.
+cp run-qemu.sh "$guest/"
+cp -R stability "$guest/"
+cp unix/run-qemu.sh unix/test.py "$guest/unix/"
+
+boot() {
+    log=$here/$d/$1.log
+    shift
+    "$@" > "$log" 2>&1 || { tail -20 "$log"; echo "whole check: failed: $*"; exit 1; }
+    tail -1 "$log"
+}
+(cd "$guest" && PREBUILT=1 SMP=4 MEM=4G TIMEOUT=500 boot boot-esp ./run-qemu.sh)
+(cd "$guest" && PREBUILT=1 NETBOOT=1 SMP=4 MEM=4G TIMEOUT=500 boot boot-netboot ./run-qemu.sh)
+(cd "$guest" && PREBUILT=1 SSH_PORT=${SSH_PORT:-2297} boot boot-unix unix/run-qemu.sh)
+
+rm -rf "$host"
+mkdir -p "$host"
+cp -R "$d/source/src/." "$host/"
+linux/selfhost/at-src.sh "$host" linux/selfhost/build-all.sh > "$d/host-build.log" 2>&1
+python3 -I linux/selfhost/compare.py "$guest" "$host/dross" | tee "$d/compare.log"
+echo "whole check: dross built all of dross, booted it, and it matches a build here"

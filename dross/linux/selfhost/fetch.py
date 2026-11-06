@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Fetches a Rust toolchain for musl and Alpine's C compiler and linker, pinned by packages.lock, into tars for linux/mkroot.py:
-target/selfhost/rust.tar and target/selfhost/alpine-cc.tar. Nothing fetched is run on this machine.
+"""Fetches what a guest needs to build dross, pinned by packages.lock, into tars for linux/mkroot.py: target/selfhost/rust.tar
+(Rust for musl, in /usr/local), nightly.tar (netstack3's pinned nightly, in /opt/nightly), zig.tar (in /opt/zig) and
+alpine-cc.tar (Alpine's C compiler, make, Python and the rest). Nothing fetched is run on this machine.
 
   usage: linux/selfhost/fetch.py [--relock]      --relock resolves the packages again and rewrites the lock"""
 import argparse, hashlib, json, re, tarfile, urllib.request
@@ -12,11 +13,19 @@ lock_file = here / 'packages.lock'
 RUST = '1.99.1'
 # Component, the target it was built for, and its directory in the tarball.
 RUST_COMPONENTS = [('rustc', 'x86_64-unknown-linux-musl', 'rustc'), ('cargo', 'x86_64-unknown-linux-musl', 'cargo'),
+                   ('llvm-tools', 'x86_64-unknown-linux-musl', 'llvm-tools-preview'),
                    ('rust-std', 'x86_64-unknown-linux-musl', 'rust-std-x86_64-unknown-linux-musl'),
-                   ('rust-std', 'x86_64-unknown-none', 'rust-std-x86_64-unknown-none')]
+                   ('rust-std', 'x86_64-unknown-none', 'rust-std-x86_64-unknown-none'),
+                   ('rust-std', 'x86_64-unknown-uefi', 'rust-std-x86_64-unknown-uefi')]
+# netstack3/rust-toolchain.toml.
+NIGHTLY_DATE = '2026-11-01'
+NIGHTLY_COMPONENTS = [('rustc', 'x86_64-unknown-linux-musl', 'rustc'), ('cargo', 'x86_64-unknown-linux-musl', 'cargo'),
+                      ('rust-std', 'x86_64-unknown-linux-musl', 'rust-std-x86_64-unknown-linux-musl'),
+                      ('rust-std', 'x86_64-unknown-none', 'rust-std-x86_64-unknown-none')]
+ZIG = 'zig-x86_64-linux-0.14.1'
 RUST_SKIP = ('share/doc', 'share/man', 'share/zsh', 'etc/', 'libexec/cargo-credential')
 MIRROR = 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64'
-WANTED = ['gcc', 'binutils', 'musl-dev']
+WANTED = ['gcc', 'binutils', 'musl-dev', 'linux-headers', 'make', 'patch', 'python3', 'e2fsprogs', 'openssh-keygen']
 # Provided by what the root already has.
 ALREADY = {'musl'}
 
@@ -63,20 +72,30 @@ def resolve():
     return [f"{name}-{packages[name]['V']}.apk" for name in sorted(chosen)]
 
 
-def pack_rust(lock, new_lock):
-    with tarfile.open(out / 'rust.tar', 'w', format=tarfile.PAX_FORMAT) as packed:
-        for name, target, inner in RUST_COMPONENTS:
-            base = f'{name}-{RUST}-{target}'
-            file = fetch(f'https://static.rust-lang.org/dist/{base}.tar.xz', out / f'{base}.tar.xz', lock, new_lock)
-            prefix = f'{base}/{inner}/'
+def pack_tree(tar, prefix, packed, into, skip=()):
+    """Copies the files under prefix in tar to into in packed."""
+    for member in tar:
+        relative = member.name[len(prefix):]
+        if not member.name.startswith(prefix) or '..' in member.name.split('/') or member.isdir() or relative.startswith(skip):
+            continue
+        data = tar.extractfile(member) if member.isfile() else None
+        member.name = into + relative
+        packed.addfile(member, data)
+
+
+def pack_rust(tar_name, url, version, components, into, lock, new_lock):
+    with tarfile.open(out / tar_name, 'w', format=tarfile.PAX_FORMAT) as packed:
+        for name, target, inner in components:
+            base = f'{name}-{version}-{target}'
+            file = fetch(f'{url}/{base}.tar.xz', out / f'{base}.tar.xz', lock, new_lock)
             with tarfile.open(file, 'r:xz') as tar:
-                for member in tar:
-                    relative = member.name[len(prefix):]
-                    if not member.name.startswith(prefix) or '..' in member.name.split('/') or member.isdir() or relative.startswith(RUST_SKIP):
-                        continue
-                    data = tar.extractfile(member) if member.isfile() else None
-                    member.name = 'usr/local/' + relative
-                    packed.addfile(member, data)
+                pack_tree(tar, f'{base}/{inner}/', packed, into, RUST_SKIP)
+
+
+def pack_zig(lock, new_lock):
+    file = fetch(f'https://ziglang.org/download/0.14.1/{ZIG}.tar.xz', out / f'{ZIG}.tar.xz', lock, new_lock)
+    with tarfile.open(out / 'zig.tar', 'w', format=tarfile.PAX_FORMAT) as packed, tarfile.open(file, 'r:xz') as tar:
+        pack_tree(tar, f'{ZIG}/', packed, 'opt/zig/', ('doc/',))
 
 
 def pack_alpine(apks, lock, new_lock):
@@ -102,7 +121,9 @@ def main():
     lock = {} if args.relock or not lock_file.exists() else json.loads(lock_file.read_text())
     apks = [name for name in lock if name.endswith('.apk')] or resolve()
     new_lock = {}
-    pack_rust(lock, new_lock)
+    pack_rust('rust.tar', 'https://static.rust-lang.org/dist', RUST, RUST_COMPONENTS, 'usr/local/', lock, new_lock)
+    pack_rust('nightly.tar', f'https://static.rust-lang.org/dist/{NIGHTLY_DATE}', 'nightly', NIGHTLY_COMPONENTS, 'opt/nightly/', lock, new_lock)
+    pack_zig(lock, new_lock)
     pack_alpine(apks, lock, new_lock)
     if new_lock != lock:
         lock_file.write_text(json.dumps(new_lock, indent=1, sort_keys=True) + '\n')

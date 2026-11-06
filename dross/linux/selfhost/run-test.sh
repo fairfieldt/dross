@@ -12,7 +12,7 @@ rm -rf "$d/extra"
 mkdir -p "$d/extra/test" "$d/extra/work/tmp"
 cp linux/selfhost/tests/* "$d/extra/test/"
 cp -R linux/selfhost/work/. "$d/extra/work/"
-python3 linux/mkroot.py "$d/root.img" "${ROOT_MIB:-8192}" target/linux/rootfs.tar "$d/rust.tar" "$d/alpine-cc.tar" "$d/source" "$d/extra"
+python3 linux/mkroot.py "$d/root.img" "${ROOT_MIB:-8192}" target/linux/rootfs.tar "$d/rust.tar" "$d/nightly.tar" "$d/zig.tar" "$d/alpine-cc.tar" "$d/source" "$d/extra"
 limit=${TIMEOUT:-1800}
 cat > "$d/init.conf" <<CONF
 check-timeout $((limit * 1000 - 20000))

@@ -100,6 +100,7 @@ class Root:
     def add_tar(self, source):
         # Extract one member at a time: nothing is written to the host under a name from the archive.
         with tarfile.open(source) as tar:
+            pending = []
             for member in tar:
                 name = os.path.normpath(member.name).lstrip('/')
                 if name == '.' or name.startswith('..'):
@@ -111,13 +112,18 @@ class Root:
                 elif member.islnk():
                     self.hardlink(name, os.path.normpath(member.linkname).lstrip('/'))
                 elif member.isfile():
-                    temporary = self.scratch / 'member'
+                    temporary = self.scratch / f'member{len(pending)}'
                     with open(temporary, 'wb') as out, tar.extractfile(member) as data:
                         while chunk := data.read(1 << 20):
                             out.write(chunk)
                     self.file(name, temporary, member.mode & 0o7777)
-                    # debugfs reads the file when it runs, so each goes before the next replaces it.
-                    self.run()
+                    pending.append(temporary)
+                    # debugfs reads the files when it runs, and starting it is the slow part.
+                    if len(pending) == 1000:
+                        self.run()
+                        for file in pending:
+                            file.unlink()
+                        pending = []
             self.run()
 
 
