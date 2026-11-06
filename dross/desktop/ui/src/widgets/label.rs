@@ -194,8 +194,8 @@ impl Widget for Label {
             cx.text(layout, 0, 0, color);
         }
     }
-    fn baseline(&self) -> Option<i32> {
-        self.layout.as_ref().map(|l| l.baseline())
+    fn baseline(&self, scale: u32) -> Option<i32> {
+        self.layout.as_ref().map(|l| l.baseline().div_euclid(scale as i32))
     }
     fn tooltip(&self) -> Option<&str> {
         (!self.tip_words.is_empty()).then_some(&self.tip_words)

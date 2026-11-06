@@ -210,6 +210,6 @@ mod tests {
         assert!(!c.replied);
         assert!(c.pty(&alloc::vec![0;MAX_TOTAL]).is_err());
         assert_eq!(INTERACTION_MS + CLEANUP_MS, 40_000);
-        assert!(MAX_RELAY < MAX_TOTAL);
+        const { assert!(MAX_RELAY < MAX_TOTAL) };
     }
 }

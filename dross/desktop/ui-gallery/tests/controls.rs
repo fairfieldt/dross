@@ -2,7 +2,7 @@
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Action, Event, Headless, Info, Input, Key, Mods, Rect, Role, Ui, UiOptions,
+    Action, AnyId, Event, Headless, Info, Input, Key, Mods, Rect, Role, Ui, UiOptions,
     widgets::{
         Button, Checkbox, Column, Grid, Icon, IconView, Image, Label, MenuBar, MenuButton, MenuEntry, MenuItem, NumberField, Picture, Row,
         ProgressBar, RadioGroup, Ruler, Scroll, Select, Slider, Split, Stack, TextArea, ToolButton, primary_shift_shortcut, primary_shortcut,
@@ -1962,4 +1962,73 @@ fn a_disabled_number_field_takes_nothing() {
     typed(&mut ui, "1");
     key(&mut ui, Key::Up);
     assert_eq!(ui.get(id).unwrap().value(), Some(7));
+}
+
+/// The row of the lowest ink between two points across, in physical pixels: a letter with nothing below
+/// its baseline sits on that row.
+fn lowest_ink(ui: &Ui<Headless>, x: std::ops::Range<u32>, y: std::ops::Range<u32>) -> Option<u32> {
+    let canvas = ui.canvas();
+    let dark = |pixel: u32| [pixel >> 16, pixel >> 8, pixel].iter().map(|c| c & 0xff).sum::<u32>() < 0x120;
+    y.rev().find(|row| x.clone().any(|column| dark(canvas.pixels()[(row * canvas.width() + column) as usize])))
+}
+
+#[test]
+fn a_row_shares_a_baseline_at_every_scale() {
+    for scale in [1, 2] {
+        let options = UiOptions {
+            width: 600 * scale,
+            height: 100 * scale,
+            scale,
+            text: text(),
+            intl: Intl::new(&["en"]),
+        };
+        let mut ui = Ui::open(Headless::default(), options).unwrap();
+        let root = ui.root();
+        let row = ui.add(root, Row::new().padding(4));
+        let label = AnyId::from(ui.add(row, Label::plain("H")));
+        let button = AnyId::from(ui.add(row, Button::plain("H")));
+        let field = ui.add(row, TextArea::field().label(m::name()));
+        ui.update(field, |f, cx| f.set_text(cx, "H"));
+        let select = ui.add(row, Select::new(m::size(), vec!["مرحبا".into(), "H".into()]));
+        ui.update(select, |s, _| s.set_chosen(Some(1)));
+        let check = AnyId::from(ui.add(row, Checkbox::new("H")));
+        let radio = AnyId::from(ui.add(row, RadioGroup::new(m::size(), ["H"])));
+        ui.frame().unwrap();
+        // What's on each side of the letter, which isn't the letter.
+        let parts = [
+            (label, 0, 0),
+            (button, 3, 3),
+            (field.into(), 3, 3),
+            (select.into(), 3, 17),
+            (check, 16, 0),
+            (radio, 16, 0),
+        ];
+        let rows: Vec<u32> = parts
+            .into_iter()
+            .map(|(id, before, after)| {
+                let rect = ui.describe().into_iter().find(|i| i.id == id).unwrap().rect;
+                let x = (rect.x as u32 + before) * scale..(rect.x as u32 + rect.w - after) * scale;
+                let y = (rect.y as u32 + 2) * scale..(rect.y as u32 + rect.h - 2) * scale;
+                lowest_ink(&ui, x, y).expect("the letter")
+            })
+            .collect();
+        let spread = rows.iter().max().unwrap() - rows.iter().min().unwrap();
+        assert!(spread < scale, "at scale {scale}, the letters end on rows {rows:?}");
+    }
+}
+
+#[test]
+fn a_number_stands_where_the_window_reads_from() {
+    for (locale, at_the_start) in [("en", true), ("ar", false), ("ar-XB", false)] {
+        let mut ui = open(locale);
+        let root = ui.root();
+        ui.add(root, NumberField::new(m::name()).with_value(12));
+        ui.frame().unwrap();
+        let rect = ui.describe().into_iter().find(|i| i.role == Role::NumberField).unwrap().rect;
+        let middle = rect.x as u32 + rect.w / 2;
+        let rows = rect.y as u32 + 3..rect.y as u32 + rect.h - 3;
+        let left = lowest_ink(&ui, rect.x as u32 + 3..middle, rows.clone()).is_some();
+        let right = lowest_ink(&ui, middle..rect.x as u32 + rect.w - 3, rows).is_some();
+        assert_eq!((left, right), (at_the_start, !at_the_start), "{locale}");
+    }
 }

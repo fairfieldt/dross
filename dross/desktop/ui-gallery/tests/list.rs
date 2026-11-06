@@ -52,6 +52,10 @@ fn chosen(ui: &mut Ui<Headless>, list: Id<List>) -> Vec<String> {
 fn selected(ui: &Ui<Headless>, list: Id<List>) -> Option<String> {
     ui.get(list).unwrap().selected_key().map(String::from)
 }
+/// Across, where this color first shows on the highest row of this rectangle that has it.
+fn color_in(ui: &Ui<Headless>, rect: oscar_ui::Rect, color: u32) -> Option<i32> {
+    (rect.y..rect.y + rect.h as i32).find_map(|y| color_at(ui, y, color))
+}
 /// The first column of pixels in this row and this color, from either side.
 fn color_at(ui: &Ui<Headless>, y: i32, color: u32) -> Option<i32> {
     let width = ui.canvas().width() as usize;
@@ -826,9 +830,8 @@ fn marks_badges_and_trailing_text_sit_at_their_ends_and_mirror() {
         let list = listed(&mut ui, vec![ListRow::item("a", "Title").mark(Mark::Dot(DOT)).badge(12).trailing("5m")]);
         ui.frame().unwrap();
         let rect = item(&mut ui, list, "a").rect;
-        let middle = rect.y + 10;
-        let dot = color_at(&ui, middle, DOT).expect("dot");
-        let badge = color_at(&ui, middle, ui.theme().accent).expect("badge");
+        let dot = color_in(&ui, rect, DOT).expect("dot");
+        let badge = color_in(&ui, rect, ui.theme().accent).expect("badge");
         let half = rect.x + rect.w as i32 / 2;
         if mirrored {
             assert!(dot > half && badge < half, "{dot} {badge}");
@@ -845,8 +848,8 @@ fn depth_indents_from_the_start_edge_and_stops_growing() {
         let mut ui = open(locale);
         let list = listed(&mut ui, vec![ListRow::item("a", "Title").mark(Mark::Dot(DOT)).depth(depth)]);
         ui.frame().unwrap();
-        let y = item(&mut ui, list, "a").rect.y + 10;
-        color_at(&ui, y, DOT).expect("dot")
+        let rect = item(&mut ui, list, "a").rect;
+        color_in(&ui, rect, DOT).expect("dot")
     };
     assert_eq!(dot_at("en", 2) - dot_at("en", 0), 32);
     assert_eq!(dot_at("en", 8), dot_at("en", 200));
@@ -1117,4 +1120,28 @@ fn a_scroll_can_go_somewhere_that_only_new_rows_make_room_for() {
     ui.update(scroll, |scroll, cx| scroll.scroll_to_when_placed(cx, 2000));
     ui.frame().unwrap();
     assert_eq!(ui.get(scroll).unwrap().offset(), 2000);
+}
+
+#[test]
+fn rows_in_the_users_scripts_are_one_height_and_only_a_taller_one_grows() {
+    let rows = || vec![ListRow::item("latin", "report.txt"), ListRow::item("arabic", "مرحبا بالعالم.txt"), ListRow::item("more", "notes.md")];
+    let heights = |ui: &mut Ui<Headless>| -> Vec<u32> {
+        let info = ui.describe().into_iter().find(|i| i.role == Role::List).unwrap();
+        info.items.iter().map(|item| item.rect.h).collect()
+    };
+    let mut ui = open("ar");
+    listed(&mut ui, rows());
+    let arabic = heights(&mut ui);
+    assert!(arabic[0] == arabic[1] && arabic[1] == arabic[2], "{arabic:?}");
+    // Nothing has to settle: the height it guessed for a row is the height it has.
+    let total: u32 = arabic.iter().sum();
+    let list = ui.describe().into_iter().find(|i| i.role == Role::List).unwrap();
+    assert_eq!(list.rect.h, total);
+
+    let mut ui = open("en");
+    listed(&mut ui, rows());
+    let latin = heights(&mut ui);
+    assert_eq!(latin[0], latin[2]);
+    assert!(latin[1] > latin[0], "{latin:?}: text taller than the strut grows the line rather than clipping it");
+    assert_eq!(latin[1], arabic[1]);
 }

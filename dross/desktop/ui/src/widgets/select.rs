@@ -255,7 +255,7 @@ impl Widget for Select {
             // Typing goes to what starts that way. A space belongs to a search already going.
             InputEvent::Text(text) if text != " " || self.type_ahead.searching(cx.shared.now) => {
                 let (options, disabled) = (&self.options, &self.disabled);
-                let found = self.type_ahead.find(cx.shared.now, text, self.chosen, options.len(), |row| {
+                let found = self.type_ahead.find(&cx.shared.intl, cx.shared.now, text, self.chosen, options.len(), |row| {
                     options.get(row).filter(|_| !disabled.contains(&row)).map(String::as_str)
                 });
                 if let Some(row) = found {
@@ -273,8 +273,10 @@ impl Widget for Select {
     fn tooltip(&self) -> Option<&str> {
         (!self.tip_words.is_empty()).then_some(&self.tip_words)
     }
-    fn baseline(&self) -> Option<i32> {
-        self.layouts.first().map(|l| l.baseline() + PAD_Y as i32)
+    fn baseline(&self, scale: u32) -> Option<i32> {
+        // What shows, which can be in a script with another baseline from the rest.
+        let shows = self.chosen.and_then(|chosen| self.layouts.get(chosen)).or(self.placeholder_layout.as_ref()).or(self.layouts.first());
+        shows.map(|l| l.baseline().div_euclid(scale as i32) + PAD_Y as i32)
     }
     fn semantics(&self) -> Semantics {
         Semantics {

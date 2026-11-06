@@ -301,9 +301,11 @@ pub struct List {
     height: u32,
     rtl: bool,
     scale: u32,
-    /// The height of a line of title and of detail, for guessing.
+    /// The least height of a line of title and of detail, which is what's guessed.
     line: u32,
     small_line: u32,
+    /// How far down those lines their baselines run, in physical pixels.
+    baselines: (i32, i32),
     ellipsis: Option<TextLayout>,
     small_ellipsis: Option<TextLayout>,
 }
@@ -329,6 +331,7 @@ impl List {
             scale: 1,
             line: 0,
             small_line: 0,
+            baselines: (0, 0),
             ellipsis: None,
             small_ellipsis: None,
         }
@@ -483,14 +486,18 @@ impl List {
         self.rtl = cx.direction() == Dir::Rtl;
         self.scale = cx.scale();
         let size = cx.theme().text_size;
+        let sample = strut_for(cx.intl().language());
         let (text, style) = cx.content_text(size);
-        let strut = text.layout("Mg", &style, None).height();
+        let strut = text.layout(sample, &style, None);
         self.ellipsis = Some(text.layout("…", &style, None));
+        let (height, baseline) = (strut.height(), strut.baseline());
         let (text, style) = cx.content_text(size.saturating_sub(DETAIL_SMALLER));
-        let small_strut = text.layout("Mg", &style, None).height();
+        let small_strut = text.layout(sample, &style, None);
         self.small_ellipsis = Some(text.layout("…", &style, None));
-        self.line = cx.to_logical(strut);
-        self.small_line = cx.to_logical(small_strut);
+        let (small_height, small_baseline) = (small_strut.height(), small_strut.baseline());
+        self.line = cx.to_logical(height);
+        self.small_line = cx.to_logical(small_height);
+        self.baselines = (baseline, small_baseline);
     }
     /// A row's height before it's shaped, which is right unless it wraps less or more than its limit.
     fn guess(&self, row: &ListRow) -> u32 {
@@ -521,6 +528,7 @@ impl List {
         let width = self.width;
         let scale = self.scale;
         let rtl = self.rtl;
+        let (line_height, small_line, baselines) = (self.line, self.small_line, self.baselines);
         let wide = |layout: &Option<TextLayout>| layout.as_ref().map_or(0, TextLayout::width).div_ceil(scale);
         let (ellipsis, small_ellipsis) = (wide(&self.ellipsis), wide(&self.small_ellipsis));
         let laid = &mut self.rows[at];
@@ -581,15 +589,18 @@ impl List {
         laid.detail_room = detail_room;
         laid.fitted = width;
         let row = &laid.row;
-        let mut text = laid.title.as_ref().map_or(0, |title| match row.title_lines {
-            0 => title.height(),
-            most => title.height_of(most as usize),
+        let mut text = laid.title.as_ref().map_or(line_height, |title| {
+            let lines = match row.title_lines {
+                0 => title.height(),
+                most => title.height_of(most as usize),
+            };
+            (lift(baselines.0, title.baseline(), scale) as u32 + lines.div_ceil(scale)).max(line_height)
         });
         for (line, shown) in detail_shown(row, laid.detail.as_deref().unwrap_or(&[])) {
-            text += line.height_of(shown);
+            text += (lift(baselines.1, line.baseline(), scale) as u32 + line.height_of(shown).div_ceil(scale)).max(small_line);
         }
         let least = if matches!(row.mark, Some(Mark::Icon(..))) { ICON } else { 0 };
-        let height = text.div_ceil(scale).max(least) + PAD_Y * 2;
+        let height = text.max(least) + PAD_Y * 2;
         let changed = height != laid.height;
         laid.height = height;
         changed
@@ -761,7 +772,7 @@ impl List {
             return Handled::No;
         };
         let rows = &self.rows;
-        let found = typed.find(now, text, place, rows.len(), |at| {
+        let found = typed.find(cx.intl(), now, text, place, rows.len(), |at| {
             rows.get(at).filter(|l| l.row.stops()).map(|l| l.row.title.as_str())
         });
         match found {
@@ -788,7 +799,8 @@ impl List {
             cx.fill(Rect::new(0, y, width, laid.height), theme.selection);
         }
         let over = |color: u32| if lit { theme.selection_ink } else { color };
-        let text_y = y + PAD_Y as i32;
+        let top = y + PAD_Y as i32;
+        let text_y = top + lift(self.baselines.0, title.baseline(), scale);
         let line = title.height_of(1).div_ceil(scale) as i32;
         let middle = text_y + line / 2;
         if let RowKind::Disclosure { open, .. } = row.kind {
@@ -842,14 +854,18 @@ impl List {
         } else {
             self.paint_text(cx, title, ellipsis, place, text_y, (shown, shown < title.lines()), over(ink), lit)
         };
+        line_y = line_y.max(top + self.line as i32);
         let place = (row.lead(), laid.detail_room);
         let detail = laid.detail.as_deref().unwrap_or(&[]);
         for (layout, shown) in detail_shown(row, detail) {
+            let top = line_y;
+            let at = top + lift(self.baselines.1, layout.baseline(), scale);
             line_y = if row.detail_lines == 1 {
-                self.paint_one_line(cx, layout, small_ellipsis, place, line_y, over(theme.disabled_ink), lit)
+                self.paint_one_line(cx, layout, small_ellipsis, place, at, over(theme.disabled_ink), lit)
             } else {
-                self.paint_text(cx, layout, small_ellipsis, place, line_y, (shown, shown < layout.lines()), over(theme.disabled_ink), lit)
+                self.paint_text(cx, layout, small_ellipsis, place, at, (shown, shown < layout.lines()), over(theme.disabled_ink), lit)
             };
+            line_y = line_y.max(top + self.small_line as i32);
         }
         if cx.focused() && self.cursor == Some(at) {
             cx.focus_ring(Rect::new(1, y, width.saturating_sub(2), laid.height));
@@ -953,6 +969,26 @@ impl Default for List {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Text that reaches as far as the scripts of this language do, in fonts that are there. Every row holds it, so that a
+/// row in the user's language is as tall as the next, and someone else's taller script grows only its own row.
+fn strut_for(language: &str) -> &'static str {
+    match language.split('-').next().unwrap_or(language) {
+        "ar" | "fa" | "ur" => "Mgمن",
+        "he" | "yi" => "Mgשל",
+        "hi" | "mr" | "ne" => "Mgनक",
+        "th" => "Mgไก",
+        "ja" | "ko" | "zh" => "Mg日",
+        _ => "Mg",
+    }
+}
+
+/// How far text sits below the top of its line, to keep to the line's baseline, in logical pixels. A baseline higher
+/// than the line's has nothing to do. Both are in physical pixels.
+fn lift(line: i32, text: i32, scale: u32) -> i32 {
+    let scale = scale as i32;
+    (line.div_euclid(scale) - text.div_euclid(scale)).max(0)
 }
 
 /// How text of one direction should sit in a list of another: at the start of the list, not its own.

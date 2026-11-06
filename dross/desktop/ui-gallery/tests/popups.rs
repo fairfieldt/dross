@@ -9,10 +9,11 @@ use oscar_desktop::{
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Backend, BackendError, BackendEvent, Cursor, Event, Headless, Info, Input, Key, KeyState, Mods, Rect, Relation, Role,
+    Backend, BackendError, BackendEvent, Cursor, Cx, Event, Handled, Headless, Info, Input, InputEvent, Key, KeyState, Mods, Proposal, Rect,
+    Relation, Role, Size, Widget,
     Ui, UiOptions,
     widgets::{
-        Block, Button, Column, Document, MenuBar, MenuEntry, MenuItem, RichEditor, Ruler, Scroll, Section, Select, Sheet,
+        Block, Button, Column, Document, Frame, MenuBar, MenuEntry, MenuItem, RichEditor, Ruler, Scroll, Section, Select, Sheet,
         Split, TextArea, open_context_menu,
     },
 };
@@ -251,6 +252,30 @@ fn a_popup_on_its_surface_follows_what_it_shows() {
     assert!(ui.is_clean());
     assert_eq!(ui.backend().popup.as_ref().unwrap().frames, held + 1);
     assert_eq!(open_menu(&mut ui).unwrap().value, "Line 1");
+}
+
+#[test]
+fn what_a_menu_and_its_submenu_leave_out_shows_the_window_under_them() {
+    const PAINT: u32 = 0x123456;
+    let mut ui = open(surfaced(), "en");
+    let root = ui.root();
+    let mut entries = lines(3);
+    entries.push(MenuEntry::Item(MenuItem::new(m::open(), 50).submenu(lines(1))));
+    ui.add(root, MenuBar::new().menu(m::file(), entries));
+    let under = ui.add(root, Frame::sunken().color(PAINT));
+    ui.set_flex(under, 1);
+    ui.frame().unwrap();
+    click(&mut ui, 12, 8);
+    drain(&mut ui);
+    // Up to the last line, and into what it opens: beside it, so that above that there's nothing.
+    key(&mut ui, Key::Up);
+    key(&mut ui, Key::Right);
+    drain(&mut ui);
+    let side = open_menu(&mut ui).unwrap().items.last().unwrap().rect;
+    let popup = ui.backend().popup.as_ref().expect("on its own surface");
+    let at = (side.x - popup.rect.x + 8, 12);
+    assert!(at.0 > 0 && side.y - popup.rect.y > at.1, "{side:?} in {:?}", popup.rect);
+    assert_eq!(popup.pixels[(at.1 * popup.rect.w as i32 + at.0) as usize], PAINT);
 }
 
 #[test]
@@ -582,6 +607,52 @@ mod cursors {
     fn moved_to<B: Backend>(ui: &mut Ui<B>, x: i32, y: i32) {
         ui.input(Input::Pointer { x, y, down: false });
         ui.frame().unwrap();
+    }
+
+    /// A popup with a link in it, as a program can make.
+    struct Linked;
+    impl Widget for Linked {
+        fn measure(&mut self, _cx: &mut Cx, _proposal: Proposal) -> Size {
+            Size { width: 80, height: 40 }
+        }
+        fn cursor(&self) -> Cursor {
+            Cursor::Hand
+        }
+    }
+    /// What opens it.
+    struct Opener;
+    impl Widget for Opener {
+        fn measure(&mut self, _cx: &mut Cx, _proposal: Proposal) -> Size {
+            Size { width: 100, height: 24 }
+        }
+        fn focusable(&self) -> bool {
+            true
+        }
+        fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+            if matches!(event, InputEvent::PointerDown { .. }) {
+                cx.open_popup(Linked, Rect::new(0, 0, 100, 24));
+            }
+            Handled::Yes
+        }
+    }
+
+    #[test]
+    fn a_popup_on_its_own_surface_shows_the_cursor_it_names() {
+        let mut ui = open(surfaced(), "en");
+        let root = ui.root();
+        ui.add(root, Opener);
+        ui.frame().unwrap();
+        click(&mut ui, 5, 5);
+        // Its answer comes with the next wait.
+        drain(&mut ui);
+        let rect = ui.backend().popup.as_ref().expect("a popup").rect;
+        assert_eq!(ui.backend().popup.as_ref().unwrap().cursor, Cursor::Arrow);
+        moved_to(&mut ui, rect.x + 5, rect.y + 5);
+        assert_eq!(ui.backend().popup.as_ref().unwrap().cursor, Cursor::Hand);
+        // Off it, there's nothing there but what a press would close.
+        moved_to(&mut ui, rect.x + rect.w as i32 + 50, rect.y + 5);
+        assert_eq!(ui.backend().popup.as_ref().unwrap().cursor, Cursor::Arrow);
+        assert_eq!(ui.backend().cursor, Cursor::Arrow);
     }
 
     #[test]
@@ -1406,4 +1477,25 @@ fn the_release_of_the_click_that_opened_a_menu_chooses_nothing() {
 #[test]
 fn the_toolkit_and_the_window_server_agree_on_the_title_bar_mask_limits() {
     assert_eq!(MAX_TITLE_MASK_HEIGHT, oscar_desktop::server::TITLE_H - 5);
+}
+
+#[test]
+fn access_letters_fold_as_the_users_language_does() {
+    // In Turkish the capital of `ı` is `I`, and of `i` it's `İ`.
+    for (locale, opens, doesnt) in [("en", 'i', 'ı'), ("tr", 'ı', 'i')] {
+        let mut ui = open(Headless::default(), locale);
+        let root = ui.root();
+        let line = MenuEntry::Item(MenuItem::new(m::say("&Isı"), 7));
+        ui.add(root, MenuBar::new().menu(m::say("&Isı"), vec![line]));
+        ui.frame().unwrap();
+        ui.input(Input::press(Key::Character(doesnt), Mods(Mods::ALT)));
+        ui.frame().unwrap();
+        assert!(open_menu(&mut ui).is_none(), "{locale}: {doesnt} opened it");
+        drain(&mut ui);
+        ui.input(Input::press(Key::Character(opens), Mods(Mods::ALT)));
+        ui.frame().unwrap();
+        assert!(open_menu(&mut ui).is_some(), "{locale}: {opens} didn't open it");
+        key(&mut ui, Key::Character(opens));
+        assert_eq!(drain(&mut ui), [Event::Command(7)]);
+    }
 }

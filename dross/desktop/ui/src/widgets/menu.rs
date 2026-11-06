@@ -8,6 +8,7 @@ use crate::{
 };
 use alloc::{string::String, vec::Vec};
 use core::{any::Any, ops::Range};
+use oscar_intl::Intl;
 use oscar_text::{Direction, Style, TextLayout, clean};
 
 const PAD_X: u32 = 10;
@@ -157,10 +158,16 @@ fn close_open(cx: &mut Cx) {
     }
 }
 
+/// An access letter as it's compared, without case, as the user's language has it.
+#[allow(clippy::disallowed_methods)] // An access letter is one scalar, what one key types.
+pub(crate) fn access_letter(intl: &Intl, letter: char) -> char {
+    intl.lowercase(letter.encode_utf8(&mut [0; 4])).chars().next().unwrap_or(letter)
+}
+
 /// Text with its access letter taken out: what to show, the letter, and which bytes it is. An
 /// access letter is one scalar, what one key types.
 #[allow(clippy::disallowed_methods)]
-fn access(text: &str) -> (String, Option<(char, Range<usize>)>) {
+fn access(intl: &Intl, text: &str) -> (String, Option<(char, Range<usize>)>) {
     let mut out = String::with_capacity(text.len());
     let mut letter = None;
     let mut chars = text.chars().peekable();
@@ -173,8 +180,7 @@ fn access(text: &str) -> (String, Option<(char, Range<usize>)>) {
             Some('&') => out.push('&'),
             Some(next) => {
                 if letter.is_none() {
-                    let lower = next.to_lowercase().next().unwrap_or(next);
-                    letter = Some((lower, out.len()..out.len() + next.len_utf8()));
+                    letter = Some((access_letter(intl, next), out.len()..out.len() + next.len_utf8()));
                 }
                 out.push(next);
             }
@@ -296,7 +302,7 @@ impl Widget for MenuBar {
         for title in &mut self.titles {
             if title.layout.is_none() {
                 let formatted = cx.format(&title.message);
-                (title.text, title.letter) = access(&formatted);
+                (title.text, title.letter) = access(cx.intl(), &formatted);
                 let (text, style) = cx.interface_text(size);
                 title.layout = Some(text.layout(&title.text, &style, None));
             }
@@ -590,7 +596,7 @@ impl Pane {
                 }
                 MenuEntry::Item(item) => {
                     match &item.label {
-                        Text::Message(message) => (line.text, line.letter) = access(&cx.format(message)),
+                        Text::Message(message) => (line.text, line.letter) = access(cx.intl(), &cx.format(message)),
                         Text::Plain(text) => line.text = String::from(clean::display(text)),
                     }
                     line.shortcut_text = item.shortcut.as_ref().map_or(String::new(), |s| shortcut_words(cx, s));
@@ -1079,10 +1085,9 @@ impl MenuPopup {
     }
     /// A key's text among the lines of the topmost pane: its access letter, or the start of a line. No if it's
     /// neither, so that a key on a layout that isn't Latin gets looked for as its Latin one too.
-    #[allow(clippy::disallowed_methods)]
     fn typed(&mut self, cx: &mut Cx, c: char) -> Handled {
         let top = self.panes.len() - 1;
-        let letter = c.to_lowercase().next().unwrap_or(c);
+        let letter = access_letter(cx.intl(), c);
         let lines = &self.panes[top].lines;
         let found = lines
             .iter()
@@ -1095,11 +1100,11 @@ impl MenuPopup {
         let text: &str = c.encode_utf8(&mut buffer);
         let pane = &mut self.panes[top];
         let lines = &pane.lines;
-        let found = self.type_ahead.find(cx.shared.now, text, pane.highlighted, lines.len(), |row| {
+        let found = self.type_ahead.find(&cx.shared.intl, cx.shared.now, text, pane.highlighted, lines.len(), |row| {
             lines.get(row).filter(|l| l.usable()).map(|l| l.text.as_str())
         });
         if found.is_none() {
-            self.type_ahead.take_back(text);
+            self.type_ahead.take_back(cx.intl(), text);
             return Handled::No;
         }
         pane.highlighted = found;

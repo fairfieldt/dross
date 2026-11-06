@@ -240,3 +240,15 @@ fn an_option_disabled_under_an_open_popup_chooses_nothing() {
     pick(&mut ui, &popup, 1);
     assert!(rows_chosen(&mut ui, select).is_empty());
 }
+
+#[test]
+fn typing_folds_as_the_users_language_does() {
+    // In Turkish the capital of `ı` is `I`, and of `i` it's `İ`.
+    for (locale, typed, row) in [("en", "i", 0), ("tr", "i", 1), ("tr", "ı", 0)] {
+        let mut ui = open(locale);
+        let select = opened(&mut ui, &["Isı", "İnce"]);
+        ui.focus(select);
+        type_text(&mut ui, typed);
+        assert_eq!(drain(&mut ui), [Event::RowChosen(select.into(), row)], "{typed} in {locale}");
+    }
+}

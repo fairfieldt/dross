@@ -36,6 +36,7 @@ pub use list::{List, ListRow, Mark, RichLine, RowKind};
 pub use menu::{
     MenuBar, MenuButton, MenuEntry, MenuItem, open_context_menu, primary_shift_shortcut, primary_shortcut,
 };
+pub(crate) use menu::access_letter;
 pub use number_field::NumberField;
 pub use picture::{Picture, fit};
 pub use progress::ProgressBar;

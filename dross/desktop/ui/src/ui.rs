@@ -6,7 +6,7 @@ use crate::{
     dialog::Held,
     tree::{self, Tree},
     widget::{Cx, DefaultRole, Shared, merge_damage},
-    widgets::{Column, Scroll},
+    widgets::{Column, Scroll, access_letter},
 };
 use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
 use core::any::Any;
@@ -153,9 +153,10 @@ pub struct Ui<B: Backend> {
     overlay_anchor: Rect,
     /// What the window itself must redraw, sorted from `Shared::damage`.
     window_damage: Vec<Rect>,
-    /// What the pointer should look like, and what the backend last heard.
+    /// What the pointer should look like, and what the backend last heard for the window and for a popup's surface.
     cursor: Cursor,
     sent_cursor: Cursor,
+    popup_cursor: Cursor,
     title: Title,
 }
 
@@ -308,6 +309,7 @@ impl<B: Backend> Ui<B> {
             window_damage: Vec::new(),
             cursor: Cursor::Arrow,
             sent_cursor: Cursor::Arrow,
+            popup_cursor: Cursor::Arrow,
             title: Title::default(),
             last_input: opened_at,
             typed: None,
@@ -1060,8 +1062,17 @@ impl<B: Backend> Ui<B> {
             self.sent_cursor = self.cursor;
             self.backend.set_cursor(self.cursor)?;
         }
+        if matches!(self.popup, Some(PopupSurface::Placed { .. })) && self.cursor != self.popup_cursor {
+            self.popup_cursor = self.cursor;
+            self.backend.set_popup_cursor(self.cursor)?;
+        }
         self.sort_damage();
-        self.present_popup()?;
+        // The window first, as what a popup leaves out of its rectangle shows it.
+        self.present_window()?;
+        self.present_popup()
+    }
+
+    fn present_window(&mut self) -> Result<(), BackendError> {
         if self.window_damage.is_empty() || !self.backend.can_present() {
             return Ok(());
         }
@@ -1116,6 +1127,7 @@ impl<B: Backend> Ui<B> {
         let face = self.shared.theme.face;
         // Painting goes to `self.canvas`, so the popup's takes its place for now.
         core::mem::swap(&mut self.canvas, &mut canvas);
+        let window = &canvas;
         let mut physical = Vec::with_capacity(damage.len());
         for part in &damage {
             let clip = Rect::new(
@@ -1125,8 +1137,10 @@ impl<B: Backend> Ui<B> {
                 part.h * scale,
             );
             physical.push(clip);
-            // There's nothing under it here: a popup that leaves gaps in its rectangle shows this.
+            // What a popup leaves out of its rectangle, as between a menu and its submenu, looks like it isn't there:
+            // the window, as far as the window goes.
             self.canvas.fill(clip, face);
+            copy_from_window(&mut self.canvas, window, origin, clip);
             self.paint_node(overlay, origin, clip, true);
         }
         core::mem::swap(&mut self.canvas, &mut canvas);
@@ -1466,6 +1480,7 @@ impl<B: Backend> Ui<B> {
             canvas,
             damage: vec![rect],
         });
+        self.popup_cursor = Cursor::Arrow;
     }
 
     /// No surface, so it draws in the window after all.
@@ -1740,7 +1755,7 @@ impl<B: Backend> Ui<B> {
 
     /// Offers an access letter to every control the user could use.
     fn offer_access_key(&mut self, c: char) -> Handled {
-        let letter = c.to_lowercase().next().unwrap_or(c);
+        let letter = access_letter(&self.shared.intl, c);
         let reachable = self.all().into_iter().filter(|index| usable(&self.tree, *index));
         for index in reachable.collect::<Vec<u32>>() {
             if access_key(&mut self.tree, &mut self.shared, index, letter) == Handled::Yes {
@@ -1983,6 +1998,18 @@ impl<B: Backend> Ui<B> {
             }
         }
         out
+    }
+}
+
+/// Copies part of a popup's rectangle from the window it's over. `origin` is the window's corner on the popup.
+fn copy_from_window(popup: &mut Canvas, window: &Canvas, origin: (i32, i32), part: Rect) {
+    let on_window = Rect::new(part.x - origin.0, part.y - origin.1, part.w, part.h).intersect(window.bounds());
+    let (popup_width, window_width, wide) = (popup.width() as usize, window.width() as usize, on_window.w as usize);
+    for row in 0..on_window.h as i32 {
+        let y = on_window.y + row;
+        let from = y as usize * window_width + on_window.x as usize;
+        let to = (y + origin.1) as usize * popup_width + (on_window.x + origin.0) as usize;
+        popup.pixels_mut()[to..to + wide].copy_from_slice(&window.pixels()[from..from + wide]);
     }
 }
 

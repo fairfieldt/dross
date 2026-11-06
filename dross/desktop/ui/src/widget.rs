@@ -194,8 +194,9 @@ pub trait Widget: Any {
     fn wants_tab(&self) -> bool {
         false
     }
-    /// The first text baseline from the control's top, for aligning along a row.
-    fn baseline(&self) -> Option<i32> {
+    /// The first text baseline from the control's top, in logical pixels, for aligning along a row. Text measures
+    /// itself in physical pixels, `scale` of them to a logical one: a logical pixel is all a row can move a control.
+    fn baseline(&self, _scale: u32) -> Option<i32> {
         None
     }
     /// A timer set with [`Cx::set_timer`] expired.
@@ -495,7 +496,7 @@ impl Cx<'_> {
         self.tree.nodes[child as usize]
             .widget
             .as_ref()
-            .and_then(|w| w.baseline())
+            .and_then(|w| w.baseline(self.shared.scale))
     }
     /// Moves a child without remeasuring it, as scrolling does.
     pub fn move_child(&mut self, child: u32, x: i32, y: i32) {

@@ -262,8 +262,8 @@ impl Widget for Checkbox {
     fn focusable(&self) -> bool {
         true
     }
-    fn baseline(&self) -> Option<i32> {
-        self.label.layout.as_ref().map(|l| l.baseline() + PAD as i32)
+    fn baseline(&self, scale: u32) -> Option<i32> {
+        self.label.layout.as_ref().map(|l| l.baseline().div_euclid(scale as i32) + PAD as i32)
     }
     fn semantics(&self) -> Semantics {
         let items = match &self.detail {
@@ -528,9 +528,9 @@ impl Widget for RadioGroup {
     fn focusable(&self) -> bool {
         !self.options.is_empty()
     }
-    fn baseline(&self) -> Option<i32> {
+    fn baseline(&self, scale: u32) -> Option<i32> {
         let layout = self.options.first()?.layout.as_ref()?;
-        Some(layout.baseline() + PAD as i32)
+        Some(layout.baseline().div_euclid(scale as i32) + PAD as i32)
     }
     fn semantics(&self) -> Semantics {
         let rows = self.rows(self.scale);

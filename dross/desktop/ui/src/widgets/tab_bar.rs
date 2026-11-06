@@ -1,6 +1,6 @@
 use crate::{
-    Cx, Dir, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
-    Widget,
+    Action, Cx, Dir, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    State, Widget,
 };
 use alloc::{string::String, vec::Vec};
 use oscar_text::{TextLayout, Truncate, clean};
@@ -42,6 +42,11 @@ impl TabBar {
             slots: Vec::new(),
             new_slot: Rect::default(),
         }
+    }
+    /// With no close boxes, for pages that are always there, as a window's settings are.
+    pub fn fixed(mut self) -> Self {
+        self.closable = false;
+        self
     }
     /// Shows a new-tab button, described by `label` for tests and assistive technology.
     pub fn with_new_button(mut self, label: Msg) -> Self {
@@ -274,6 +279,14 @@ impl Widget for TabBar {
         !self.tabs.is_empty()
     }
     fn semantics(&self) -> Semantics {
+        let items = self.tabs.iter().zip(&self.slots).enumerate().map(|(index, (tab, slot))| Item {
+            role: Role::Tab,
+            name: tab.label.clone(),
+            state: State { selected: index == self.active, ..State::default() },
+            enabled: true,
+            rect: *slot,
+            ..Item::default()
+        });
         Semantics {
             role: Role::Tab,
             name: self
@@ -282,7 +295,19 @@ impl Widget for TabBar {
                 .map(|t| t.label.clone())
                 .unwrap_or_default(),
             value: alloc::format!("{}/{}", self.active + 1, self.tabs.len()),
+            items: items.collect(),
             ..Semantics::default()
+        }
+    }
+    fn action(&mut self, cx: &mut Cx, action: &Action) {
+        if let Action::Choose(index) = *action
+            && index < self.tabs.len()
+            && index != self.active
+        {
+            self.active = index;
+            let id = cx.id();
+            cx.emit(Event::TabSelected(id, index));
+            cx.repaint();
         }
     }
 }

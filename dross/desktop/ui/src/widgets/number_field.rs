@@ -43,7 +43,7 @@ impl NumberField {
     /// `label` names it for tests and assistive technology.
     pub fn new(label: Msg) -> Self {
         Self {
-            field: TextArea::field().label(label).content_type(ContentType::Number),
+            field: TextArea::field().label(label).content_type(ContentType::Number).reads_as_window(),
             min: i64::MIN,
             max: i64::MAX,
             step: 1,
@@ -194,8 +194,8 @@ impl Widget for NumberField {
     fn focusable(&self) -> bool {
         true
     }
-    fn baseline(&self) -> Option<i32> {
-        self.field.baseline()
+    fn baseline(&self, scale: u32) -> Option<i32> {
+        self.field.baseline(scale)
     }
     fn timer(&mut self, cx: &mut Cx) {
         self.field.timer(cx);

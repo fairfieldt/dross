@@ -42,7 +42,7 @@ fn draw(window: &mut Window, width: usize, height: usize, color: u32) -> Result<
     );
     let pixels = unsafe { std::slice::from_raw_parts_mut(pixels.cast::<u32>(), width * height) };
     for (i, pixel) in pixels.iter_mut().enumerate() {
-        *pixel = if (i % width / 16 + i / width / 16) % 2 == 0 {
+        *pixel = if (i % width / 16 + i / width / 16).is_multiple_of(2) {
             color
         } else {
             0xd0d9c0

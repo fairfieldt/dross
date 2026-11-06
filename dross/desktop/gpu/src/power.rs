@@ -219,49 +219,50 @@ impl Control {
         server: &mut Server,
         _display: &mut Display,
     ) -> Result<(), Error> {
-        if self.flush() {
-            if let Some(channel) = self.channel {
-                let mut bytes = [0; 64];
-                let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-                match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
-                    Ok((n, count)) => {
-                        for &handle in &handles[..count] {
-                            let _ = sys::close(handle);
-                        }
-                        let request = (count == 0).then(|| Request::decode(&bytes[..n])).flatten();
-                        if let Some(request) = request {
-                            let reply = self.machine.handle(request, &mut Call { output, server });
-                            eprintln!(
-                                "windowd power: seq {} {:?} -> {:?}, status {}, generation {}",
-                                request.sequence,
-                                request.operation,
-                                reply.state,
-                                reply.status,
-                                reply.generation
-                            );
-                            self.pending = Some(reply.encode());
-                            self.flush();
-                        } else {
-                            eprintln!("windowd power: invalid private request; channel detached");
-                            self.detach();
-                        }
+        if self.flush()
+            && let Some(channel) = self.channel
+        {
+            let mut bytes = [0; 64];
+            let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+            match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                Ok((n, count)) => {
+                    for &handle in &handles[..count] {
+                        let _ = sys::close(handle);
                     }
-                    Err(error) if oscar_desktop_native::idle(error) => {}
-                    Err(error) => {
-                        eprintln!("windowd power: private channel detached: {error:?}");
+                    let request = (count == 0).then(|| Request::decode(&bytes[..n])).flatten();
+                    if let Some(request) = request {
+                        let reply = self.machine.handle(request, &mut Call { output, server });
+                        eprintln!(
+                            "windowd power: seq {} {:?} -> {:?}, status {}, generation {}",
+                            request.sequence,
+                            request.operation,
+                            reply.state,
+                            reply.status,
+                            reply.generation
+                        );
+                        self.pending = Some(reply.encode());
+                        self.flush();
+                    } else {
+                        eprintln!("windowd power: invalid private request; channel detached");
                         self.detach();
                     }
                 }
+                Err(error) if oscar_desktop_native::idle(error) => {}
+                Err(error) => {
+                    eprintln!("windowd power: private channel detached: {error:?}");
+                    self.detach();
+                }
             }
         }
-        if self.machine.state() == State::Running && server.is_dirty() {
-            if let Err(error) = output.render(server) {
-                eprintln!(
-                    "windowd power: render failed, resources retained: {}",
-                    error.status
-                );
-                return Err(Error::NoResources);
-            }
+        if self.machine.state() == State::Running
+            && server.is_dirty()
+            && let Err(error) = output.render(server)
+        {
+            eprintln!(
+                "windowd power: render failed, resources retained: {}",
+                error.status
+            );
+            return Err(Error::NoResources);
         }
         Ok(())
     }

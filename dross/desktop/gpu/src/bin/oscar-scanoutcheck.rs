@@ -50,7 +50,7 @@ fn main() -> Result<()> {
                 let pixels = unsafe { std::slice::from_raw_parts_mut(pixels.cast::<u32>(), (width * height) as usize) };
                 for y in 0..height as u32 {
                     for x in 0..width as u32 {
-                        pixels[(y * width as u32 + x) as usize] = if (x / 24 + y / 24 + frame / 12) % 2 == 0 { color } else { 0xe0d090 };
+                        pixels[(y * width as u32 + x) as usize] = if (x / 24 + y / 24 + frame / 12).is_multiple_of(2) { color } else { 0xe0d090 };
                     }
                 }
                 native(window.present_ready())?;

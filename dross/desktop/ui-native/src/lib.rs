@@ -205,6 +205,9 @@ impl Backend for WindowBackend {
     fn set_cursor(&mut self, cursor: Cursor) -> Result<(), BackendError> {
         self.window.set_cursor(cursor).map_err(disconnected)
     }
+    fn set_popup_cursor(&mut self, cursor: Cursor) -> Result<(), BackendError> {
+        self.window.set_popup_cursor(cursor).map_err(disconnected)
+    }
     fn set_title_mask(&mut self, title: &str, width: u32, height: u32, mask: &[u8]) -> Result<(), BackendError> {
         self.window
             .set_title_mask(title, width, height, mask)

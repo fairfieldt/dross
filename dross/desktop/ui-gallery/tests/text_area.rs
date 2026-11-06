@@ -3,7 +3,7 @@ mod harness;
 use harness::{center, click, drain, key, key_with, open, type_text};
 use oscar_ui::{
     Action, BackendEvent, Event, Headless, Id, Key, Mods, Role, Ui,
-    widgets::{Button, Column, TextArea},
+    widgets::{Button, Column, Label, TextArea},
 };
 use oscar_ui_gallery::m;
 
@@ -475,6 +475,42 @@ fn a_set_value_action_works_on_each_variant() {
     ui.invoke(secret.into(), Action::SetValue(String::from("abc")));
     assert_eq!(ui.get(secret).unwrap().text(), "abc");
     assert_eq!(ui.describe().into_iter().find(|i| i.id == secret).unwrap().role, Role::TextField);
+}
+
+/// How tall a line of this text is on its own.
+fn line_of(text: &str) -> u32 {
+    let mut ui = open("en");
+    let root = ui.root();
+    ui.add(root, Label::plain(text));
+    ui.frame().unwrap();
+    ui.describe().into_iter().find(|i| i.role == Role::Label).unwrap().rect.h
+}
+
+#[test]
+fn a_limit_of_lines_is_that_many_lines_of_the_text_it_holds() {
+    let mut ui = open("en");
+    let id = field(&mut ui, TextArea::lines(2, 3));
+    let height = |ui: &mut Ui<Headless>| ui.describe().into_iter().find(|i| i.role == Role::TextField).unwrap().rect;
+    let empty = height(&mut ui).h;
+    // The first letter of a taller script moves nothing.
+    ui.update(id, |f, cx| f.set_text(cx, "م"));
+    ui.frame().unwrap();
+    assert_eq!(height(&mut ui).h, empty);
+
+    let latin = line_of("Mg");
+    ui.update(id, |f, cx| f.set_text(cx, "one\ntwo\nthree\nfour\nfive\nsix"));
+    ui.frame().unwrap();
+    let rect = height(&mut ui);
+    assert!(rect.h >= latin * 3 && rect.h < latin * 4, "{} for lines of {latin}", rect.h);
+    // The caret's line shows whole.
+    let caret = ui.backend().text_states.last().unwrap().caret_rect;
+    assert!(caret.y >= rect.y && caret.y + caret.h as i32 <= rect.y + rect.h as i32, "{caret:?} in {rect:?}");
+
+    // A taller script gets the same number of its own lines.
+    let tall = line_of("مرحبا");
+    ui.update(id, |f, cx| f.set_text(cx, "مرحبا\nمرحبا\nمرحبا\nمرحبا\nمرحبا"));
+    ui.frame().unwrap();
+    assert!(height(&mut ui).h >= tall * 3, "{} for lines of {tall}", height(&mut ui).h);
 }
 
 #[test]

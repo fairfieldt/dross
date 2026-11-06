@@ -60,8 +60,8 @@ session supervisor
 | `fonts/` | Noto fonts for the interface, TeX Gyre and IBM Plex Mono for documents, and their licenses; `fetch.sh` downloads the CJK fonts to `fonts/cjk`, as they are too large to track |
 | `core/src/theme.rs` | The desktop's colors and bevel, for the window server's frames on either renderer and for `ui/`'s theme |
 | `ui/` | The GUI toolkit: retained tree of controls, layout, damage, focus, events, semantics. [TOOLKIT.md](TOOLKIT.md) |
-| `ui-native/` | The toolkit on the window server; `test-qemu.py`, and `oscar-uicheck` |
-| `ui-gallery/` | A form in every language, for tests |
+| `ui-native/` | The toolkit on the window server; `test-qemu.py`, `oscar-uicheck`, `oscar-uidemo`, and `oscar-controls`, a window with every control |
+| `ui-gallery/` | For tests and those programs: a form in every language, and the window with every control, with goldens of each control |
 | `msgc/`, `intl/` | Message catalogs compiled at build time, and the runtime that formats them |
 | `chat-window/` | The chat window |
 | `http/` | HTTP/1.1 over any byte stream, on either network |
@@ -72,6 +72,8 @@ session supervisor
 | `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
 | `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
+| `chat/` | The chat command and window's program, on the chat window and `http/`. See [Oscar chat](#oscar-chat) |
+| `oscar/`, `tools/` | What's on the root disk and how it starts for each machine, and `ship.py` to put it there. See [Shipping a program](#shipping-a-program) |
 | `webb3/` | A webb3 client: a sidebar of sections, search, tasks and their filters, live transcripts, inbox, new tasks, Webb with its Notes and Scouts, shared files, the board; native program with TLS or plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen and key encoding |
@@ -184,11 +186,14 @@ ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --trash  # Trash's commands, controls and history, then exit
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --scrawl  # Scrawl: types, formats, uses the menus and saves
+ui-native/test-qemu.py --controls  # the window with every control, from the keyboard, reading each way
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
+ui-native/test-qemu.py --disk-desktop  # a desktop with only the core in its boot image, the rest from the root disk
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server that answers as a task writes, then search and the window's keys; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
+ui-native/test-qemu.py --webb3-servers  # a key typed into Settings takes it to a second server, over TLS; also needs openssl
 ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot and attaching a file from the disk; also needs debugfs
 ui-native/test-qemu.py --webb3-files  # saves a file larger than memory to a disk and shows text and pictures, and each way a save fails; also needs debugfs
 ui-native/test-qemu.py --webb3-files-tls  # the same over TLS; also needs openssl
@@ -208,7 +213,7 @@ The native builds produce `oscar-windowd` and `oscar-session`, and `trash` and
 an ESP. `trash` and `oscar-terminal` need `file/NotoSans-Regular.ttf` and
 `file/NotoSansMono-Regular.ttf`. See [DESIGN.md](DESIGN.md) for the protocol, resource model, bootstrap
 contracts, integration boundary and current limits, and [TOOLKIT.md](TOOLKIT.md) for
-the planned GUI toolkit.
+the GUI toolkit.
 
 Tests cover malformed/truncated wire data, ownership and input injection,
 presentation atomicity, quotas and stale IDs, dragging/focus/capture, clipping,
