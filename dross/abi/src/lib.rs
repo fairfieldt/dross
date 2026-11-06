@@ -5,6 +5,7 @@
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
 pub mod pm;
+pub mod io;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;

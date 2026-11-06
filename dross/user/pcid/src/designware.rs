@@ -11,14 +11,7 @@ pub enum Error {
     Timeout,
 }
 
-pub fn fence() {
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!("fence iorw, iorw", options(nostack));
-    }
-    #[cfg(not(target_arch = "riscv64"))]
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-}
+pub use dross_abi::io::device_fence as fence;
 
 const ATU: u64 = 0x300200;
 const ENABLE: u32 = 1 << 31;
@@ -73,17 +66,52 @@ impl Host {
         }
     }
     pub fn read32(&mut self, bdf: u16, offset: u16) -> Result<u32, Error> {
-        if offset >= 4096 || offset % 4 != 0 {
+        self.access(bdf, offset, 4, None)
+    }
+    pub fn write32(&mut self, bdf: u16, offset: u16, value: u32) -> Result<(), Error> {
+        self.access(bdf, offset, 4, Some(value)).map(|_| ())
+    }
+    /// Subword stores must not acknowledge adjacent W1C status bits.
+    pub fn write16(&mut self, bdf: u16, offset: u16, value: u16) -> Result<(), Error> {
+        self.access(bdf, offset, 2, Some(value as u32)).map(|_| ())
+    }
+    fn perform(&self, address: u64, width: u16, value: Option<u32>) -> u32 {
+        if let Some(value) = value {
+            fence();
+            unsafe {
+                super::ecam::write(address, width as u8, value);
+            }
+            fence();
+            0
+        } else {
+            self.read(address)
+        }
+    }
+    fn access(
+        &mut self,
+        bdf: u16,
+        offset: u16,
+        width: u16,
+        value: Option<u32>,
+    ) -> Result<u32, Error> {
+        if offset as u32 + width as u32 > 4096 || offset % width != 0 {
             return Err(Error::Invalid);
         }
         let bus = bdf >> 8;
         if bus <= 1 && bdf & 0xf8 != 0 {
-            return Ok(u32::MAX);
+            return if value.is_some() {
+                Err(Error::Invalid)
+            } else {
+                Ok(u32::MAX)
+            };
         }
         if bus == 0 {
             return Ok(if bdf == 0 {
-                self.read(self.dbi + offset as u64)
+                self.perform(self.dbi + offset as u64, width, value)
             } else {
+                if value.is_some() {
+                    return Err(Error::Invalid);
+                }
                 u32::MAX
             });
         }
@@ -112,7 +140,7 @@ impl Host {
             core::hint::spin_loop();
         }
         let result = if enabled {
-            Ok(self.read(self.config + offset as u64))
+            Ok(self.perform(self.config + offset as u64, width, value))
         } else {
             Err(Error::Timeout)
         };
@@ -149,6 +177,23 @@ mod tests {
         let before = dbi.clone();
         let mut host = unsafe { Host::claim(base, aperture, 0xdf0000000) }.unwrap();
         assert_eq!(host.read32(0x700, 0), Ok(0x68f9_1002));
+        assert_eq!(dbi, before);
+        unsafe {
+            ((aperture + 4) as *mut u32).write(0xa55a_0007);
+        }
+        host.write16(0x700, 4, 2).unwrap();
+        assert_eq!(
+            unsafe { ((aperture + 4) as *const u32).read() },
+            0xa55a_0002
+        );
+        host.write32(0x700, 0x30, 0x7032_0001).unwrap();
+        assert_eq!(
+            unsafe { ((aperture + 0x30) as *const u32).read() },
+            0x7032_0001
+        );
+        assert_eq!(host.write16(0x700, 4095, 0), Err(Error::Invalid));
+        assert_eq!(host.write32(0x108, 0, 0), Err(Error::Invalid));
+        assert_eq!(host.write32(1, 0, 0), Err(Error::Invalid));
         assert_eq!(dbi, before);
         assert_eq!(host.read32(0, 0), Ok(0xf15e));
         assert_eq!(host.read32(0x100, 0), Ok(0x68f9_1002));

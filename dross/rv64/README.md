@@ -121,7 +121,9 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
 - Device memory is restricted to the discovered UART's PMA-defined MMIO page
   and the FU740 PCIe DBI/config/memory windows described by firmware. Separate
   range capabilities are delegated in a second bootstrap message. Drivers
-  must use device fences; volatile accesses alone do not order MMIO.
+  must use device fences; volatile accesses alone do not order MMIO. Device
+  mappings cannot be executable. `dross-rt::io` supplies MMIO and coherent DMA
+  ownership fences for RISC-V; this does not add DMA-domain support.
 - IRQ_BIND (64) binds a granted wired source to a notification; IRQ_ACK (65)
   re-enables it after the driver drains the device. The kernel masks a source
   before notifying. ACK re-enables it before completing the PLIC claim, as

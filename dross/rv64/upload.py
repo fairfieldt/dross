@@ -55,7 +55,7 @@ def main():
                     return b""
                 return os.read(fd, length)
 
-            def until(marker, timeout):
+            def until(marker, timeout, failfast=False):
                 end = time.monotonic() + timeout
                 result = b""
                 while time.monotonic() < end:
@@ -64,6 +64,9 @@ def main():
                         log.write(data); log.flush()
                         sys.stdout.write(data.decode(errors="replace")); sys.stdout.flush()
                         result += data
+                        if failfast and any(failure in result for failure in
+                                            (b"panic:", b"panic on cpu", b"halted (failure)")):
+                            raise RuntimeError("native payload failed; partial UART transcript retained")
                         if marker in result:
                             return result
                 raise TimeoutError(f"waiting for {marker!r}")
@@ -125,7 +128,7 @@ def main():
                 raise RuntimeError("RAM payload CRC32 mismatch; not booting")
             print(f"Verified {len(payload)} bytes; SHA256 {hashlib.sha256(payload).hexdigest()}", flush=True)
             write(b"booti 0x84000000 - 0x88000000\r")
-            until(args.expect.encode(), 120)
+            until(args.expect.encode(), 120, failfast=True)
             print("\nRequired native marker received.", flush=True)
         finally:
             os.close(fd)

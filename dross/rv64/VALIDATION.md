@@ -176,6 +176,47 @@ cargo test -p gpud-platform --lib
 
 See [GRAPHICS.md](GRAPHICS.md) for the native probe and remaining display work.
 
+### Native ROM capture, USB registers and JTAG reset
+
+The expanded native graphics payload passed on physical hardware, boot hart 4,
+with four application harts. Image SHA-256:
+`3e14ea3ae0e6ac1c1555419c92369b8c37470e1a0d33e3ca4ec6f55217d2c58a`;
+2,286,272 bytes, U-Boot CRC32 `f5dbbd42`.
+
+- The card's own 65,536-byte ATOM ROM was read, validated and captured with
+  CRC32 `341b3eef`, SHA-256
+  `9db5dd9b701d76ca3e777d7727f97ba7365d77e03f701d985d20fbdbaa80ce35`.
+- BIOS part number `113-R81KD-X10`; default clocks 650,000/500,000 kHz.
+  ASIC_Init is revision 1.1, 76 bytes, with 8 parameter bytes. It was not run.
+- PCI ROM decoding and sampled GPU state matched their pre-read values.
+- xHCI `04:00.0` reported version 0100, 64 slots, four ports and 64-bit DMA
+  addressing support. Command was zero and status one (halted). No DMA or
+  controller start was enabled.
+- The payload and full ROM capture completed with successful system halt.
+
+`run-unmatched.py` was then validated with the complete native smoke suite,
+including executable-MMIO rejection, both UART IRQ deliveries and reclamation.
+That physical run also booted on hart 4. Its image SHA-256 was
+`caf5550d09507551489334c91eb4e16cc08984c448bbc005c02d4dab9091862a`;
+U-Boot CRC32 `8fd21e59`.
+
+JTAG reset returned the board from the halted Dross kernel to stock SPL/U-Boot.
+Both debug network listeners and flash support were omitted from the config.
+The S7 monitor hart was temporarily halted for program-buffer RAM loading,
+then resumed; U-Boot verified the payload with its own CRC32. OpenOCD warned
+that kernel-driver detach failed, but adapter/core access and subsequent UART
+capture worked. Debug system-bus memory access failed; that failed experiment
+is recorded and is not used by the runner. No flash, disk or persistent U-Boot
+environment was written.
+
+Both four-hart RV64 QEMU suites passed again. The USB driver built fully for
+RV64, and assembly inspection confirmed DMA release/acquire and I/O fences.
+The x86 native regression passed with rebuilt userspace and a release kernel:
+116 selftests, zero failures, deliberate IOMMU denial, USB keyboard/mouse and
+`init: all checks passed`. The 50 pcid, 26 usbd and 21 gpud-platform library
+tests and both ROM-extractor tests passed. All raw evidence and the private ROM
+are in `results/rv64/cedar-20261105/`; the ROM is not included in Git.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB

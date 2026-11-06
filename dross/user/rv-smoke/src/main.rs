@@ -180,6 +180,16 @@ fn main(boot: Handle) -> i32 {
     let source = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let sifive = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) != 0;
     let memory = sys::mem_physical(physical, base & !4095, 4096).unwrap();
+    assert_eq!(
+        sys::vm_map(
+            memory,
+            0,
+            4096,
+            0,
+            dross_abi::vm::READ | dross_abi::vm::EXECUTE
+        ),
+        Err(Error::AccessDenied)
+    );
     let mapped = sys::vm_map(memory, 0, 4096, 0, 3).unwrap() + base % 4096;
     let notification = sys::notify_create().unwrap();
     assert!(sys::irq_bind(irq_resource, source + 1, notification, 1, 0).is_err());

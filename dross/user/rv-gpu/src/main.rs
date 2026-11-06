@@ -5,7 +5,7 @@ extern crate alloc;
 use alloc::{format, vec::Vec};
 use dross_abi::vm;
 use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
-use gpud_platform::cedar;
+use gpud_platform::{atom, cedar};
 use pcid::designware::{self, Host};
 dross_rt::main!(main);
 
@@ -34,6 +34,21 @@ impl Mapping {
         designware::fence();
         result
     }
+    fn write(&self, offset: u32, value: u32) {
+        assert!(offset % 4 == 0 && (offset as u64) < self.len);
+        designware::fence();
+        unsafe {
+            ((self.base + offset as u64) as *mut u32).write_volatile(value);
+        }
+        designware::fence();
+    }
+    fn byte(&self, offset: usize) -> u8 {
+        assert!((offset as u64) < self.len);
+        designware::fence();
+        let result = unsafe { ((self.base + offset as u64) as *const u8).read_volatile() };
+        designware::fence();
+        result
+    }
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
@@ -58,6 +73,51 @@ fn bar_address(host: &mut Host, bdf: u16, bar: u16) -> u64 {
         0
     };
     ((hi as u64) << 32) | (lo as u64 & !15)
+}
+struct Rom<'a> {
+    host: &'a mut Host,
+    bdf: u16,
+    mmio: &'a Mapping,
+    rom: &'a Mapping,
+}
+impl cedar::RomAccess for Rom<'_> {
+    fn config_read(&mut self, offset: u16) -> gpud_platform::Result<u32> {
+        self.host
+            .read32(self.bdf, offset)
+            .map_err(|e| gpud_platform::Error::Invalid(format!("PCI read: {e:?}")))
+    }
+    fn config_write(&mut self, offset: u16, value: u32) -> gpud_platform::Result<()> {
+        self.host
+            .write32(self.bdf, offset, value)
+            .map_err(|e| gpud_platform::Error::Invalid(format!("PCI write: {e:?}")))
+    }
+    fn register_read(&mut self, offset: u32) -> u32 {
+        self.mmio.read(offset)
+    }
+    fn register_write(&mut self, offset: u32, value: u32) {
+        self.mmio.write(offset, value);
+    }
+    fn rom_byte(&mut self, offset: usize) -> u8 {
+        self.rom.byte(offset)
+    }
+}
+fn dump_rom(bytes: &[u8]) {
+    let crc = atom::crc32(bytes);
+    println!("rv-gpu: ROM BEGIN {} {crc:08x}", bytes.len());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, chunk) in bytes.chunks(32).enumerate() {
+        let mut hex = [0u8; 64];
+        for (at, &byte) in chunk.iter().enumerate() {
+            hex[at * 2] = HEX[(byte >> 4) as usize];
+            hex[at * 2 + 1] = HEX[(byte & 15) as usize];
+        }
+        println!(
+            "rv-gpu: ROM {:06x} {}",
+            i * 32,
+            core::str::from_utf8(&hex[..chunk.len() * 2]).unwrap()
+        );
+    }
+    println!("rv-gpu: ROM END {crc:08x}");
 }
 fn probe(boot: &Bootstrap) {
     let (dbi_phys, dbi_len) = pair(boot, "dbi");
@@ -108,6 +168,7 @@ fn probe(boot: &Bootstrap) {
     let mut buses = [false; 256];
     buses[0] = true;
     let mut gpu = None;
+    let mut usb = Vec::new();
     for bus in 0..256u16 {
         if !buses[bus as usize] {
             continue;
@@ -145,11 +206,38 @@ fn probe(boot: &Bootstrap) {
                 if id == cedar::ID {
                     gpu = Some(bdf);
                 }
+                if class == 0x0c0330 {
+                    usb.push(bdf);
+                }
                 if function == 0 && header & 128 == 0 {
                     break;
                 }
             }
         }
+    }
+    for bdf in usb {
+        if host.read32(bdf, 4).unwrap() & 2 == 0 {
+            println!("rv-gpu: xHCI {bdf:04x} memory decoding disabled; registers skipped");
+            continue;
+        }
+        let registers = mapping(bar_address(&mut host, bdf, 0), 4096, false);
+        let version = registers.read(0);
+        let caplen = version & 255;
+        assert!(
+            caplen >= 0x20 && caplen <= 0x100 && caplen % 4 == 0,
+            "xHCI capability length"
+        );
+        let hcs = registers.read(4);
+        println!(
+            "rv-gpu: xHCI {bdf:04x} version {:04x}, {} slots, {} ports, 64-bit DMA {}, command {:#010x}, status {:#010x}",
+            version >> 16,
+            hcs & 255,
+            hcs >> 24,
+            registers.read(0x10) & 1,
+            registers.read(caplen),
+            registers.read(caplen + 4)
+        );
+        println!("rv-gpu: xHCI registers inspected; DMA and controller start not enabled");
     }
     let bdf = gpu.expect("Cedar 1002:68f9 not found");
     // Interleaved reads exercise config-aperture retargeting.
@@ -163,7 +251,7 @@ fn probe(boot: &Bootstrap) {
     let mmio_bus = bar_address(&mut host, bdf, 2);
     let vram_bus = bar_address(&mut host, bdf, 0);
     println!("rv-gpu: Cedar register BAR {mmio_bus:#x}, VRAM BAR {vram_bus:#x}");
-    let mmio = mapping(mmio_bus, cedar::REGISTER_BYTES, false);
+    let mmio = mapping(mmio_bus, cedar::REGISTER_BYTES, true);
     let state = cedar::snapshot(|offset| mmio.read(offset));
     assert_ne!(state.vram_mib, u32::MAX, "registers not reachable");
     println!(
@@ -183,6 +271,46 @@ fn probe(boot: &Bootstrap) {
     let vram = mapping(vram_bus, 4096, false);
     println!("rv-gpu: VRAM aperture first dword {:#010x}", vram.read(0));
     println!("rv-gpu: native PCIe and Cedar register probe PASS");
+    let rom_bar = host.read32(bdf, 0x30).unwrap();
+    assert_ne!(rom_bar & !0x7ff, 0, "ROM BAR not assigned by firmware");
+    let rom_map = mapping((rom_bar & !0x7ff) as u64, 128 * 1024, false);
+    let bytes = cedar::read_rom(&mut Rom {
+        host: &mut host,
+        bdf,
+        mmio: &mmio,
+        rom: &rom_map,
+    })
+    .expect("read Cedar ROM");
+    assert_eq!(
+        host.read32(bdf, 0x30).unwrap(),
+        rom_bar,
+        "ROM decoding restoration"
+    );
+    assert_eq!(
+        cedar::snapshot(|offset| mmio.read(offset)),
+        state,
+        "GPU probe state restoration"
+    );
+    dump_rom(&bytes);
+    let image = atom::Image::parse(&bytes, 0x1002, 0x68f9).expect("validate this card's ROM");
+    let info = gpud_platform::vbios::atom_info(image.bytes()).unwrap();
+    println!("rv-gpu: ATOM BIOS {}", info.part_number);
+    let clocks = image.default_clocks().expect("ATOM default clocks");
+    println!(
+        "rv-gpu: ATOM default engine {} kHz, memory {} kHz",
+        clocks.engine_10khz as u64 * 10,
+        clocks.memory_10khz as u64 * 10
+    );
+    let init = image.command(0).unwrap().expect("ASIC_Init table");
+    println!(
+        "rv-gpu: ASIC_Init {}.{}, {} bytes, workspace {} dwords, parameters {} bytes; not executed",
+        init.table.format,
+        init.table.revision,
+        init.table.bytes.len(),
+        init.workspace_dwords,
+        init.parameter_bytes
+    );
+    println!("rv-gpu: native PCIe and Cedar ROM probe PASS");
 }
 fn main(channel: Handle) -> i32 {
     let mut initial = [0u8; 32];

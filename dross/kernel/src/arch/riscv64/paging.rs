@@ -173,7 +173,8 @@ impl AddressSpace {
         // Sv39 has no standard per-page uncached attribute on FU740. Platform
         // MMIO may be mapped only once an explicit PMA-aware mapping exists.
         if m.uncached()
-            && !crate::rv64::device_memory_allowed(m.page_phys((off / 4096) as usize), len)
+            && (flags & vm::EXECUTE != 0
+                || !crate::rv64::device_memory_allowed(m.page_phys((off / 4096) as usize), len))
         {
             return Err(Error::AccessDenied);
         }

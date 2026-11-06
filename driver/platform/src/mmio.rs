@@ -2,6 +2,12 @@
 use crate::prelude::*;
 use core::ptr::NonNull;
 
+#[inline(always)]
+fn device_fence() {
+    #[cfg(target_arch = "riscv64")]
+    unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)); }
+}
+
 /// A mapped device memory region (a BAR), accessed with volatile loads and stores.
 ///
 /// Offsets are byte offsets; an access outside the region or a misaligned one is a driver bug and panics, as slice
@@ -49,15 +55,19 @@ impl Mmio {
     #[inline]
     pub fn read32(&self, offset: usize) -> u32 {
         self.check(offset, 4);
+        device_fence();
         // SAFETY: in bounds and aligned (checked); the mapping is live while self is.
-        unsafe { self.ptr.as_ptr().add(offset).cast::<u32>().read_volatile() }
+        let value = unsafe { self.ptr.as_ptr().add(offset).cast::<u32>().read_volatile() };
+        device_fence(); value
     }
 
     #[inline]
     pub fn write32(&self, offset: usize, value: u32) {
         self.check(offset, 4);
+        device_fence();
         // SAFETY: as in read32.
         unsafe { self.ptr.as_ptr().add(offset).cast::<u32>().write_volatile(value) }
+        device_fence();
     }
 
     /// Copies dwords out of the region (`buf.len()` dwords from `offset`).
