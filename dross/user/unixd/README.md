@@ -96,8 +96,8 @@ with `results/deck-20261105-power/ub.c`, p50, where each sample also includes th
 with this path (`dc-u`). A run with the USB disk mounted failed once in three (`usb-s3-b`); its log stops at USB suspend
 and the cause is not established. KVM measurements are in `results/unixd-perf-20261105/`.
 
-A call that needs fsd also wakes it and waits, which took 89 us against 4 us under KVM before idle CPUs looked for work
-before halting, and 16 us after (`results/selfhost-perf/ub1`, `hello8e`). So what can be answered here is: lseek needs the
+A call that needs fsd also wakes it and waits, which took 89 us against 4 us under KVM (`results/selfhost-perf/ub1`). So
+what can be answered here is: lseek needs the
 file's size only from the end, and small reads share the 32 KiB one of them brought, until the file changes. Past a few
 reads outside that, the file's memory answers them, shared by all programs reading it (`OpenFile::read_along`). This
 relies on all changes passing through this server: a native program with a file capability writing to a file a Linux
