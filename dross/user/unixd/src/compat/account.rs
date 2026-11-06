@@ -22,10 +22,26 @@ impl Account {
         Self::adopt(sys::account_child(parent.handle, limit)?)
     }
     pub fn inherited() -> Result<Arc<Self>, Error> {
-        Self::child(current(), u64::MAX)
+        let parent = current();
+        let limit = parent.stats()?[2];
+        Self::child(parent, limit)
     }
     pub fn stats(&self) -> Result<[u64; 3], Error> {
-        sys::account_info(self.handle)
+        match sys::account_info(self.handle) {
+            Err(Error::AccessDenied)
+                if crate::sched::try_current_process()
+                    .is_some_and(|process| core::ptr::eq(self, process.account.as_ref())) =>
+            {
+                // Initial launches delegate allocation authority only. A stopped
+                // guest can inspect its own default account; CAPTURE supplies the
+                // corresponding authenticated read capability to its supervisor.
+                let (_, _, account) = crate::sched::current_call()
+                    .identities()
+                    .map_err(|_| Error::PeerClosed)?;
+                sys::account_info(account)
+            }
+            result => result,
+        }
     }
     pub fn reserve(self: &Arc<Self>, bytes: u64) -> Result<Charge, Error> {
         let cap = sys::raw(78, [self.handle.0 as u64, bytes, 0, 0, 0, 0])?;
