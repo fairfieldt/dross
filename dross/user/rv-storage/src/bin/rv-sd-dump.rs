@@ -64,14 +64,19 @@ fn run(boot: &Bootstrap) -> i32 {
                 let (start, count) = range(item).ok_or(rv_storage::sd::Error::Bounds)?;
                 let mut block = [0; BLOCK_SIZE];
                 let mut lba = start;
+                let mut nonzero = 0u64;
                 while lba < start + count {
                     let n = (start + count - lba).min(2048);
                     let mut crc = !0;
-                    for l in lba..lba + n { card.read(l, &mut block)?; crc = gpt::extend_crc32(crc, &block); }
+                    for l in lba..lba + n {
+                        card.read(l, &mut block)?;
+                        crc = gpt::extend_crc32(crc, &block);
+                        nonzero += u64::from(block != [0; BLOCK_SIZE]);
+                    }
                     println!("sd C {lba} {n} {:08x}", !crc);
                     lba += n;
                 }
-                println!("sd rate {} blocks in {} ms", count, (sys::clock() - start_ns) / 1_000_000);
+                println!("sd rate {count} blocks, {nonzero} nonzero, in {} ms", (sys::clock() - start_ns) / 1_000_000);
             } else { return Err(rv_storage::sd::Error::Bounds); }
             println!("sd done {item}");
         }
