@@ -158,9 +158,7 @@ and `dc_other_asics.c` stubs the code for other ASICs. A stub reports its name a
 
 `gpud serve --display-core` creates Display Core, runs `dc_hardware_init`, detects the eDP link, reads DPCD and EDID,
 compares them with the panel facts above and validates the boot timing. It then commits a stream and a plane for the GOP
-surface without training the link. `--display-core-test` adds the backlight and panel test below, and holds up serving
-for about 16 s while it runs, so init must wait longer than that before starting a client. `dross/deck/build-desktop.py`
-takes the same options.
+surface without training the link. `dross/deck/build-desktop.py` takes the same option.
 
 Display Core runs on one owner thread, and gpud stops waiting for a call after a set time. A call that does not return may
 still be using the hardware, so Display Core is not called again after that, and gpud keeps serving the GPU. Until the
@@ -183,18 +181,18 @@ duty 100.0%, 9.9% and 29.9% in the registers, and the camera shows clear steps a
 
 `dc_link_get_backlight_level` reads `BL1_PWM_CURRENT_ABM_LEVEL`, not the PWM, and `dcn10_init_hw` never initializes it on
 this ASIC because it looks only at `res_pool->abm` and DCN 3.0.1 has `multiple_abms`. So its value says nothing about the
-panel; the test logs the PWM registers instead. For the same reason `dc_dm.c` sets the level after each commit, as
+panel; `dc_dm.c` logs the PWM registers instead. For the same reason `dc_dm.c` sets the level after each commit, as
 `amdgpu_dm_commit_streams` does. The GOP leaves `BL_PWM0_CNTL` at `0xc0003b5b` with period `0x000c0c41`, a duty of 30.2%,
 and there was no dim step at takeover in `dc-i`.
 
 ### Panel off and on
 
-Linux's suspend removes the stream through `drm_atomic_helper_suspend` before `dc_set_power_state`, so the S0 test does the
+Linux's suspend removes the stream through `drm_atomic_helper_suspend` before `dc_set_power_state`, so `dc_dm.c` does the
 same: a `dc_commit_streams` with no streams, then a new stream and plane. That is the first real link training here, with
 panel power, the HPD wait, and DMUB's transmitter and pixel clock services. It reads DPCD lane status afterwards, because
 Display Core's commit can succeed without a trained link. A failed panel-on is tried once more from panel-off.
 
-This passes on the LCD Deck (`results/deck-20261105-power/dc-i`). Panel off leaves sequencer `0x10001`, state `0x910` and
+This passed in S0 on the LCD Deck, in a test since removed (`results/deck-20261105-power/dc-i`). Panel off leaves sequencer `0x10001`, state `0x910` and
 link active 0, and the camera shows black for about 3 s. Panel on takes 104 ms with 2 lanes RBR, lane status `0x77` and
 alignment `0x1`, and the same picture returns. The backlight still works afterwards, and the desktop then comes up straight
 with correct colours and no IOMMU faults. The takeover commit is seamless (`seamless 1`) and the panel-on commit is not
@@ -215,8 +213,26 @@ ABM configuration again because DMUB restarted, then a new stream and plane on t
 level held before sleep. `dcn.rs` reads the pipe again at the next display acquire. Refusing to start when accelerated
 mode is set applies only to the first start.
 
-For the desktop to return, the window server needs its private `power` channel, which `oscar-session` now forwards. None of
-this has run on hardware yet. `system-pmcheck` does one sleep and exits, so an image gets one S3 per boot.
+For the desktop to return, the window server needs its private `power` channel, which `oscar-session` now forwards.
+
+One real S3 passes on the LCD Deck (`results/deck-20261105-power/dc-l`), after the same sequence without sleep in `dc-k`.
+Both used a debug gpud with the wait below and register dumps. ENTER returned `READY|RESUMED`, panel-on took 104 ms with
+lane status `0x77`, the PWM returned to 29.9%, and the wake took 173 ms. A Vulkan client kept across the sleep read back
+exact pixels, the window server reached generation 2, and there were no IOMMU faults. The camera shows the desktop, black
+for about 24 s, the firmware's picture for about 2 s, then the same desktop. `dc-l` read the SMU mailbox response as `0x1`
+on wake, so the guard that would have set it never acted and is gone. Clocks after a Display Core wake are not measured yet.
+
+GFX first refused to go idle (`dc-j-a2`, `dc-j-a3`): `GRBM_STATUS` stayed `0xa0003028` for all of `block_idle`'s 100 ms after
+the MEC halt, with GUI_ACTIVE and CP_BUSY set. `dc-k` dumped the same stop: the same value appears right after the KIQ ring
+test that follows the unmaps, with fences equal and the graphics and compute HQDs inactive, and it clears within 200 us if the
+MEC is left running. So `amdgpu_gfx_disable_kcq` now polls for up to 50 ms before the halt and logs how long it took.
+`dc-k` spent that time logging, so it bounds the time needed and does not measure it, and why the halted state sticks is
+not known. Linux has neither the wait nor the check. `block_idle` stays, and still refuses if the wait times out.
+
+`system-pmcheck` takes `%cycles=N`, from 1 to 100, for repeated sleeps in one boot, 45 s apart. A failure in any cycle stops
+with its usual line and every capability retained. When it exits, its power channels close, which each participant takes as
+staying as it is (`windowd power: private channel detached: PeerClosed`). No later sleep can happen in that boot, so a real
+trigger needs an owner that holds these channels for the whole session.
 
 `dc_setup_system_context` must not run the rIOMMU prefetch here, so `dc_dm.c` sets `skip_riommu_prefetch_wa`. With the
 prefetch (`dcn21_dchvm_init`), `RIOMMU_CTRL0` goes from 0 to 0x2 and `RIOMMU_STAT0` from 0x1 to 0x3. The first symptom is

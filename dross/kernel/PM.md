@@ -117,7 +117,7 @@ checks. See Native S3 below for ENTER and complete Deck S3.
 
 The LCD Deck enters S3 and wakes natively, on BIOS F7A0133: ENTER returned
 READY|RESUMED with all eight CPUs, followed by PCI Restore, ACPI wake, PCI Thaw and
-GPU, USB and touch resume. Display output does not return; see
+GPU, USB and touch resume. Display output returns only with `gpud serve --display-core`; see
 `driver/docs/vangogh-display-resume.md`. The stage list, matched measurements and
 images are in `results/deck-20261105-power/RESULT.md`.
 
