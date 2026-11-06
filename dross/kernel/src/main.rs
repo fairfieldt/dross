@@ -57,6 +57,8 @@ mod mem;
 mod memory;
 #[path = "mem/physical.rs"]
 mod physical;
+#[cfg(target_arch = "riscv64")]
+mod physical_dma;
 mod object;
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64/paging.rs"]

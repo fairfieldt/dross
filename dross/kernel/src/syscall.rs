@@ -165,6 +165,8 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::ACCOUNT_CREATE | sys::ACCOUNT_CHILD | sys::MEM_CREATE | sys::MEM_CREATE_IN
         | sys::MEM_PHYSICAL | sys::VM_MEMORY | sys::SPAWN | sys::SPAWN_LINUX | sys::SPAWN_LINUX_IN
         | sys::IRQ_BIND | sys::HANDLE_DUP | sys::NOTIFY_CREATE | sys::RESOURCE_SUB | sys::IRQ_MSI | sys::DMA_DOMAIN_CREATE => 1,
+        #[cfg(target_arch = "riscv64")]
+        sys::DMA_BUFFER if a[1]==dma::physical::ALLOCATE => 1,
         _ => 0,
     };
     let mut incoming = IncomingHandles::new(p.clone(), outputs)?;
@@ -635,6 +637,26 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             out[8..].copy_from_slice(&irq.msi_data.to_le_bytes());
             copy_out(&p, a[4], &out)?;
             insert(&mut incoming, Object::Interrupt(Arc::new(irq)))
+        }
+        #[cfg(target_arch = "riscv64")]
+        sys::DMA_BUFFER => {
+            let resource=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::WRITE)?;
+            resource.check(Kind::PhysicalDma,0,1)?;
+            if !crate::rv64::physical_dma_supported() {return Err(Error::NotFound);}
+            match a[1] {
+                dma::physical::ALLOCATE => {
+                    let allocation=crate::physical_dma::allocate(a[2])?;
+                    copy_out(&p,a[3],&allocation.physical().to_le_bytes())?;
+                    let handle=incoming.one(Entry::with_rights(Object::Memory(allocation.memory()),
+                        rights::READ|rights::WRITE|rights::MAP|rights::DUPLICATE|rights::TRANSFER))?;
+                    allocation.commit();Ok(handle)
+                }
+                dma::physical::RECLAIM => {
+                    let memory=get_obj!(p.handles.lock(),a[2] as u32,Memory,rights::WRITE)?;
+                    crate::physical_dma::reclaim(&memory).map(|_|0)
+                }
+                _=>Err(Error::InvalidArgs),
+            }
         }
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;

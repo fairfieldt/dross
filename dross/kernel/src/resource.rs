@@ -13,6 +13,9 @@ pub enum Kind {
     Irq,
     /// The IOMMU: attaching devices to DMA domains.
     Iommu,
+    /// Explicit trust in a coherent bus master without DMA address isolation.
+    /// Allocation backing is retained until authorized, quiescent reclamation.
+    PhysicalDma,
     /// Reset, power off, ending a QEMU run.
     System,
 }

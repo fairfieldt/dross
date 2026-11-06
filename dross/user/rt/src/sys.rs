@@ -373,3 +373,15 @@ pub fn irq_bind(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)
     syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,0]).map(|h|Handle(h as u32))
 }
 pub fn irq_ack(irq:Handle)->Result<()> {syscall(n::IRQ_ACK,[irq.0 as u64,0,0,0,0,0]).map(|_|())}
+
+/// Explicit coherent physical DMA for a trusted bus master without an IOMMU.
+/// The kernel retains backing until dma_buffer_reclaim, even if all handles
+/// close or this process exits. The driver must quiesce before reclamation.
+pub fn dma_buffer_create(resource:Handle,size:u64)->Result<(Handle,u64)> {
+    let mut physical=0u64;
+    let memory=syscall(n::DMA_BUFFER,[resource.0 as u64,dross_abi::dma::physical::ALLOCATE,size,&mut physical as *mut _ as u64,0,0])?;
+    Ok((Handle(memory as u32),physical))
+}
+pub fn dma_buffer_reclaim(resource:Handle,memory:Handle)->Result<()> {
+    syscall(n::DMA_BUFFER,[resource.0 as u64,dross_abi::dma::physical::RECLAIM,memory.0 as u64,0,0,0]).map(|_|())
+}

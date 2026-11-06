@@ -8,6 +8,11 @@ use crate::{
     resource::{Kind, Resource},
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
+static COHERENT_DMA: AtomicBool = AtomicBool::new(false);
+pub fn physical_dma_supported() -> bool {
+    COHERENT_DMA.load(Ordering::Acquire)
+}
 
 static WINDOWS: spin::Mutex<Vec<(u64, u64)>> = spin::Mutex::new(Vec::new());
 
@@ -120,10 +125,22 @@ pub fn bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
             grant(&mut text, &mut handles, &format!("window/{i}"), *cpu, *size)?;
             text.push_str(&format!("bus-window/{i} {bus:#x}\n"));
         }
+        if host.property("dma-coherent").is_some()
+            && host
+                .property("dma-ranges")
+                .is_none_or(|p| p.value.is_empty())
+        {
+            text.push_str("@resource/dma-physical\ndma coherent-physical\n");
+            handles.push(Entry::new(Object::Resource(Arc::new(Resource::root(
+                Kind::PhysicalDma,
+                1,
+            )))));
+        }
         text.push_str(&format!("windows {}\n", parsed.len()));
         Some((text, handles))
     };
     if let Some((t, h)) = prepare() {
+        COHERENT_DMA.store(t.contains("dma coherent-physical\n"), Ordering::Release);
         text = t;
         handles = h;
     } else {

@@ -301,6 +301,21 @@ binaries cross-checked. The complete native smoke suite also passed again on bot
 targets after a separate rebuild; the graphics and desktop retain their own image filenames.
 See [DESKTOP.md](DESKTOP.md) for build/run commands and authority boundaries.
 
+### Trusted physical DMA allocation and lifetime
+
+Native call 104 requires a distinct coherent physical-DMA capability; IOMMU
+operations retain their existing isolation contract. Kernel pins prevent page
+reuse after driver death, bounded by a global quota. Explicit reclaim requires
+a trusted caller to establish controller quiescence. See [DMA.md](DMA.md).
+
+Both four-hart QEMU native and desktop suites passed the pin/rollback/quota
+checks. `native-dma-desktop-2.log` records physical allocation, reduced and
+derived rights denial, non-executable mapping rights, failed-output rollback,
+reclamation and native terminal readiness. `desktop-pre-usb-stop.log` records
+successful child/account cleanup. Exact image identity is archived in
+`trusted-dma-manifest.json`. The x86 kernel cross-check and SMP2 audit boot
+passed. This checkpoint does not establish controller DMA operation.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB

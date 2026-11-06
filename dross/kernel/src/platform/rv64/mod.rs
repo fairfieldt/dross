@@ -1,5 +1,6 @@
 //! Device-tree/SBI platform entry, shared by QEMU and FU740 boards.
 mod devices;
+pub use devices::physical_dma_supported;
 use crate::{
     cpu,
     ipc::{ChannelEnd, Message},
@@ -370,6 +371,7 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
         crate::sched::audit_test();
         crate::park::audit_test();
         crate::object::audit_test();
+        crate::physical_dma::audit_test();
     }
 
     let cpus = fdt.find_node("/cpus").unwrap();

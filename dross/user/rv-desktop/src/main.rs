@@ -43,7 +43,11 @@ impl Display {
             (
                 sys::dup(
                     g.memory(),
-                    rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
+                    rights::READ
+                        | rights::WRITE
+                        | rights::MAP
+                        | rights::TRANSFER
+                        | rights::DUPLICATE,
                 )
                 .unwrap(),
                 g.bytes(),
@@ -109,6 +113,7 @@ fn frame(window: &mut Window, color: u32) {
     }
 }
 fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> i32 {
+    dma_checks(resources);
     let display = Display::new(gpu);
     let headless = display.gpu.is_none();
     let (input, seat) = sys::channel_create().unwrap();
@@ -295,4 +300,99 @@ impl Drop for Uart {
         sys::vm_unmap(self.at & !4095, 4096).unwrap();
         sys::close(self.memory).unwrap();
     }
+}
+
+fn dma_checks(resources: rv_gpu::BootResources) {
+    let readonly_system = sys::dup(
+        resources.system,
+        rights::READ | rights::DUPLICATE | rights::TRANSFER,
+    )
+    .unwrap();
+    let narrow_system = sys::resource_sub(readonly_system, 0, 1).unwrap();
+    assert_eq!(
+        sys::account_create(narrow_system, 4096),
+        Err(Error::AccessDenied)
+    );
+    sys::close(narrow_system).unwrap();
+    sys::close(readonly_system).unwrap();
+    println!("rv-desktop: derived resource rights preservation PASS");
+    assert_eq!(
+        sys::dma_buffer_create(resources.system, 4096),
+        Err(Error::WrongType)
+    );
+    let Some(resource) = resources.dma else {
+        return;
+    };
+    let readonly = sys::dup(
+        resource,
+        rights::READ | rights::DUPLICATE | rights::TRANSFER,
+    )
+    .unwrap();
+    assert_eq!(
+        sys::dma_buffer_create(readonly, 4096),
+        Err(Error::AccessDenied)
+    );
+    let narrow = sys::resource_sub(readonly, 0, 1).unwrap();
+    assert_eq!(
+        sys::dma_buffer_create(narrow, 4096),
+        Err(Error::AccessDenied)
+    );
+    sys::close(narrow).unwrap();
+    sys::close(readonly).unwrap();
+    for size in [0, 1, dross_abi::dma::physical::MAX_ALLOCATION + 4096] {
+        assert_eq!(
+            sys::dma_buffer_create(resource, size),
+            Err(Error::InvalidArgs)
+        );
+    }
+    let ordinary = sys::mem_create(4096, 0).unwrap();
+    assert_eq!(
+        sys::dma_buffer_reclaim(resource, ordinary),
+        Err(Error::NotFound)
+    );
+    sys::close(ordinary).unwrap();
+    for iteration in 0..4 {
+        let before = sys::system_memory_info(resources.system)
+            .unwrap()
+            .physical_free;
+        let (memory, physical) = sys::dma_buffer_create(resource, 16384).unwrap();
+        assert_eq!(physical % 4096, 0);
+        assert!(physical >= 0x80000000 && physical + 16384 <= 1 << 32);
+        assert_eq!(sys::mem_size(memory).unwrap(), 16384);
+        assert_eq!(
+            sys::vm_map(memory, 0, 16384, 0, vm::READ | vm::EXECUTE),
+            Err(Error::AccessDenied)
+        );
+        let at = sys::vm_map(memory, 0, 16384, 0, vm::READ | vm::WRITE).unwrap();
+        let words = unsafe { core::slice::from_raw_parts_mut(at as *mut u32, 4096) };
+        assert!(words.iter().all(|&v| v == 0));
+        for (i, v) in words.iter_mut().enumerate() {
+            *v = 0x10da0000 | i as u32;
+        }
+        assert_eq!(words[4095], 0x10da0fff);
+        sys::vm_unmap(at, 16384).unwrap();
+        sys::dma_buffer_reclaim(resource, memory).unwrap();
+        assert_eq!(
+            sys::dma_buffer_reclaim(resource, memory),
+            Err(Error::NotFound)
+        );
+        sys::close(memory).unwrap();
+        let status: i64;
+        unsafe {
+            core::arch::asm!("ecall",in("a7") dross_abi::sys::DMA_BUFFER|dross_abi::NATIVE,
+            inlateout("a0") resource.0 as u64=>status,inlateout("a1") 0u64=>_,
+            in("a2") 8192u64,in("a3") 0u64,in("a4") 0u64,in("a5") 0u64,options(nostack));
+        }
+        assert_ne!(status, 0, "invalid DMA output pointer");
+        if iteration > 0 {
+            assert_eq!(
+                sys::system_memory_info(resources.system)
+                    .unwrap()
+                    .physical_free,
+                before,
+                "DMA allocation/failed-publication reclaim"
+            );
+        }
+    }
+    println!("rv-desktop: trusted DMA allocation, rollback and reclamation PASS");
 }

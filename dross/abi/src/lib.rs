@@ -115,6 +115,9 @@ pub mod sys {
     pub const IRQ_BIND: u64 = 102;
     /// (interrupt with WRITE): re-enable a masked wired interrupt after servicing it.
     pub const IRQ_ACK: u64 = 103;
+    /// Trusted coherent physical DMA, distinct from an isolated IOMMU domain.
+    /// (resource WRITE, op, size or memory, &physical for ALLOCATE).
+    pub const DMA_BUFFER: u64 = 104;
 
 }
 
@@ -207,6 +210,12 @@ pub const FOREVER: u64 = u64::MAX;
 pub mod dma {
     pub const READ: u64 = 1 << 0;
     pub const WRITE: u64 = 1 << 1;
+    pub mod physical {
+        pub const ALLOCATE: u64 = 0;
+        /// Caller guarantees the controller can no longer access this backing.
+        pub const RECLAIM: u64 = 1;
+        pub const MAX_ALLOCATION: u64 = 16 << 20;
+    }
 }
 
 /// Events one `EVENT_WAIT` takes and registrations it arms.

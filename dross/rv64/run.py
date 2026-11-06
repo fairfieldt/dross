@@ -33,6 +33,7 @@ if a.program == 'rv-desktop':
     required = [b'rv-desktop: shared-window snapshots and framebuffer presentation PASS',
                 b'rv-desktop: native terminal first frame acknowledged PASS',
                 b'rv-desktop: compositor, terminal and surface reclamation PASS']
+required.append(b'physical DMA pin, rollback and quiescent reclamation passed')
 with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT) as child, a.log.open('wb') as log:
     sel = selectors.DefaultSelector()

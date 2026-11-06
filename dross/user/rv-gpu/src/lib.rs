@@ -507,6 +507,7 @@ impl Framebuffer {
 #[derive(Clone, Copy)]
 pub struct BootResources {
     pub system: Handle,
+    pub dma: Option<Handle>,
     pub resource: Handle,
     pub irq_resource: Handle,
     pub base: u64,
@@ -531,6 +532,7 @@ pub fn run(channel: Handle, after: impl FnOnce(Option<Framebuffer>, BootResource
         framebuffer,
         BootResources {
             system: handles[1],
+            dma: boot.handle("resource/dma-physical"),
             resource: handles[2],
             irq_resource: handles[3],
             base: u64::from_le_bytes(initial[..8].try_into().unwrap()),

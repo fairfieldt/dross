@@ -75,10 +75,6 @@ acceptance results, not GPU acceleration or throughput measurements.
 
 ## USB boundary
 
-The stock board DTB marks its PCIe root `dma-coherent`. SiFive's FU740 manual
-v1p2, section 24.1, describes PCIe I/O coherence into the shared L2 cache.
-That does not provide DMA address isolation: FU740 has no IOMMU backend here,
-and `DMA_DOMAIN_CREATE` still returns NotFound. xHCI remains halted, with no
-new host DMA enabled. USB work needs an explicitly trusted physical-DMA path,
-retained buffer lifetimes through controller quiescence, and PCIe interrupt
-routing. None of those properties is supplied by a volatile access or fence.
+The explicit trusted physical-DMA API and its lifetime/reclamation checks are
+described in [DMA.md](DMA.md). The desktop currently uses serial seat input.
+USB controller acceptance and USB keyboard/mouse support are separate work.
