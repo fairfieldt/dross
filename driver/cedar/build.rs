@@ -171,11 +171,15 @@ fn main() {
     println!("cargo:rerun-if-changed={}", upstream.join("evergreen_cs.c").display());
     let formats = fs::read_to_string(upstream.join("r600_cs.c")).unwrap();
     let mut selected = String::from("/* Selected verbatim from Linux v6.12 r600_cs.c. */\n#include \"cs.h\"\n#include \"r600_cs_formats.h\"\n#include \"r600d.h\"\n");
+    for line in formats.lines().filter(|line| line.starts_with("#define ")) {
+        selected.push_str(line);
+        selected.push('\n');
+    }
     selected.push_str(&formats[formats.find("struct gpu_formats {").unwrap()..formats.find("static const struct gpu_formats color_formats_table").unwrap()]);
     selected.push_str(&table(&formats, "color_formats_table"));
     for symbol in [
         "r600_fmt_is_valid_color", "r600_fmt_is_valid_texture", "r600_fmt_get_blocksize", "r600_fmt_get_nblocksx",
-        "r600_fmt_get_nblocksy", "r600_mip_minify", "r600_cs_common_vline_parse", "r600_dma_cs_next_reloc",
+        "r600_fmt_get_nblocksy", "r600_mip_minify", "r600_dma_cs_next_reloc",
     ] {
         selected.push_str(&select(&formats, symbol));
         selected.push('\n');

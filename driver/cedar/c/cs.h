@@ -47,6 +47,8 @@ int evergreen_dma_cs_parse(struct radeon_cs_parser *);
 #define RADEON_TILING_SURFACE 0x10
 #define RADEON_TILING_MICRO_SQUARE 0x20
 #define unlikely(c) (c)
+#define max(a, b) ((a) > (b) ? (a) : (b))
+static inline u32 roundup_pow_of_two(u32 v) { u32 r = 1; while (r < v) r <<= 1; return r; }
 #define round_up(x, y) ((((x) - 1) | ((__typeof__(x))(y) - 1)) + 1)
 #define roundup(x, y) ((((x) + ((y) - 1)) / (y)) * (y))
 #define ALIGN(x, a) (((x) + ((__typeof__(x))(a) - 1)) & ~((__typeof__(x))(a) - 1))

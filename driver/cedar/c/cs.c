@@ -10,3 +10,8 @@ void *cedar_cs_track_alloc(size_t size) {
     return track.storage;
 }
 void cedar_cs_track_free(void *p) { if (p) track.used = false; }
+/* Waiting on a CRTC line is for X's DDX, and needs DRM CRTC objects; Mesa never emits it. */
+int r600_cs_common_vline_parse(struct radeon_cs_parser *p, uint32_t *vline_start_end, uint32_t *vline_status) {
+    (void)p; (void)vline_start_end; (void)vline_status;
+    return -EINVAL;
+}

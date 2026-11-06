@@ -98,7 +98,7 @@ struct radeon_ih {
     bool enabled;
 };
 struct firmware { const u8 *data; };
-struct radeon_ib { int ring; u64 gpu_addr; u32 length_dw; volatile u32 *ptr; bool is_const_ib; };
+struct radeon_ib { int ring; u64 gpu_addr; u32 length_dw; u32 *ptr; bool is_const_ib; };
 struct radeon_fence { u64 seq; int ring; };
 struct pci_dev { u16 device; };
 struct radeon_sync { unsigned unused; };
