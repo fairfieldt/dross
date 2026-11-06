@@ -11,7 +11,6 @@ NONE = ('--target', 'x86_64-unknown-none')
 MUSL = ('--target', 'x86_64-unknown-linux-musl')
 MUSL_ENV = {'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
             'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
-MUSL_LIBC = {'DROSS_MUSL_LIBC': str(Path.home() / 'dev/trashcan/dross/target/rootfs/lib/ld-musl-x86_64.so.1')}
 DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE)
 # Program: what builds it and where it lands. A list is cargo's arguments, a path a program to run, and None is built elsewhere.
 PROGRAMS = {
@@ -51,9 +50,7 @@ def remote(host, command, **kwargs):
 def built(name, build, directory):
     """The program's bytes, stripped, as the launcher reads all of them at each start."""
     if isinstance(build, Path):
-        environment = MUSL_LIBC if build.name == 'build-musl.sh' else {}
-        subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], env={**os.environ, **environment},
-                       check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([sys.executable, build] if build.suffix == '.py' else [build], check=True, stdout=subprocess.DEVNULL)
     elif build:
         subprocess.run(['cargo', 'build', '--manifest-path', str(desktop / 'Cargo.toml'), '--release', *build], cwd=dross,
                        env={**os.environ, **(MUSL_ENV if build[-1].endswith('musl') else {})}, check=True, stderr=subprocess.DEVNULL)

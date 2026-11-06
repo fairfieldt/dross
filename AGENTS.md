@@ -17,6 +17,16 @@ Code comments cite measurements as `results/...`; those archives are kept outsid
 amdgpu resets the GPU when one job runs or waits longer than 2 s (the `lockup_timeout` default on 7.3), so
 keep each queue submission well under that, and never leave GPU work waiting on a host event without a bound.
 
+# Build output
+
+Everything under a `target/` directory may be deleted at any time, so keep there only what a build can regenerate. Keys go in
+`~/.config/dross/`; fixtures, images under test and anything to read later go in `results/`. Don't make a script read another
+checkout's `target/`.
+
+When a branch is merged or dropped, remove its worktree with `git worktree remove`, and delete your scratch trees on other machines
+when you finish with them. `scripts/clean-builds.py` deletes any `target/` in this repo's worktrees that has been idle for 3 days, and
+runs daily on pinkerton. To keep a build longer, copy what matters to `results/`.
+
 # Repository layout and handoff
 
 `dross/` and `driver/` are separate Cargo workspaces. The inference engine lives

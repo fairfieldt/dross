@@ -559,8 +559,8 @@ For the dedicated keys created during this bring-up, from this worktree root:
 ```sh
 ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes \
   -o StrictHostKeyChecking=yes \
-  -o UserKnownHostsFile=dross/target/deck-ssh/known_hosts \
-  -i dross/target/deck-ssh/client -p 2222 root@192.168.0.206
+  -o UserKnownHostsFile=~/.config/dross/deck-ssh/known_hosts \
+  -i ~/.config/dross/deck-ssh/client -p 2222 root@192.168.0.206
 ```
 
 Inside this RAM-root development image, `reboot -f` returns to the ordinary
