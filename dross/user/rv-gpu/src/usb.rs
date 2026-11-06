@@ -66,21 +66,8 @@ pub(super) fn test(boot: &Bootstrap) {
     let dma = boot
         .handle("resource/dma-physical")
         .expect("explicit coherent physical DMA capability");
-    let (dbi_phys, dbi_len) = pair(boot, "dbi");
-    let (config_phys, config_len) = pair(boot, "config");
-    let dbi = Mapping::new(
-        boot.handle("resource/dbi").unwrap(),
-        dbi_phys,
-        dbi_len,
-        true,
-    );
-    let config = Mapping::new(
-        boot.handle("resource/config").unwrap(),
-        config_phys,
-        config_len,
-        true,
-    );
-    let mut host = unsafe { Host::claim(dbi.base, config.base, config_phys) }.unwrap();
+    let broker=PciBroker::claim(boot);
+    let mut host=broker.lock();
     let mut usb = None;
     let mut bridges = Vec::new();
     let mut buses = [false; 256];
@@ -152,10 +139,10 @@ pub(super) fn test(boot: &Bootstrap) {
     let mut binding = None;
     let mut msi_cap = None;
     let saved_msi = [
-        dbi.read(0x820),
-        dbi.read(0x824),
-        dbi.read(0x828),
-        dbi.read(0x82c),
+        broker.read_msi(0x820),
+        broker.read_msi(0x824),
+        broker.read_msi(0x828),
+        broker.read_msi(0x82c),
     ];
     let result = (|| -> Result<(u64, u64, u32), &'static str> {
         if !wait(1000, || m.read(op + 4) & (1 << 11) == 0) {
@@ -224,11 +211,11 @@ pub(super) fn test(boot: &Bootstrap) {
         let (cap, control) = msi_cap.ok_or("MSI capability")?;
         buffers.push(Buffer::new(dma).map_err(|_| "MSI target")?);
         let target = buffers.last().unwrap().physical;
-        dbi.write(0x828, 0);
-        dbi.write(0x82c, u32::MAX);
-        dbi.write(0x830, 1);
-        dbi.write(0x820, target as u32);
-        dbi.write(0x824, (target >> 32) as u32);
+        broker.write_msi(0x828, 0);
+        broker.write_msi(0x82c, u32::MAX);
+        broker.write_msi(0x830, 1);
+        broker.write_msi(0x820, target as u32);
+        broker.write_msi(0x824, (target >> 32) as u32);
         host.write32(bdf, cap + 4, target as u32)
             .map_err(|_| "MSI address")?;
         let data = if control & 0x80 != 0 {
@@ -241,8 +228,8 @@ pub(super) fn test(boot: &Bootstrap) {
         host.write16(bdf, data, 0).map_err(|_| "MSI data")?;
         host.write16(bdf, cap + 2, (control & !0x70) | 1)
             .map_err(|_| "MSI enable")?;
-        dbi.write(0x828, 1);
-        dbi.write(0x82c, !1);
+        broker.write_msi(0x828, 1);
+        broker.write_msi(0x82c, !1);
         println!("rv-usb: MSI vector 0, target {target:#x}, PLIC source {source}");
         m.write(ir, 3);
         m.write(ir + 8, 1);
@@ -304,16 +291,16 @@ pub(super) fn test(boot: &Bootstrap) {
                 sys::notify_wait(notification, end).map_err(|_| "PCI MSI notification timeout")?;
             println!(
                 "rv-usb: MSI notification {bits:#x}, host pending {:#x}",
-                dbi.read(0x830)
+                broker.read_msi(0x830)
             );
-            if bits & 1 == 0 || dbi.read(0x830) & 1 == 0 {
+            if bits & 1 == 0 || broker.read_msi(0x830) & 1 == 0 {
                 return Err("PCI MSI notification bits");
             }
             // Device deassertion precedes PLIC completion and re-enable. The
             // second command must generate a fresh notification after ACK.
             m.write(op + 4, 8);
             m.write(ir, 3);
-            dbi.write(0x830, 1);
+            broker.write_msi(0x830, 1);
             sys::irq_ack(irq).map_err(|_| "MSI IRQ ACK")?;
             println!(
                 "rv-usb: command {} DMA completion and MSI ACK PASS",
@@ -336,9 +323,9 @@ pub(super) fn test(boot: &Bootstrap) {
         host.write16(bridge, 4, command).unwrap();
     }
     m.write(rt + 0x20, 0);
-    dbi.write(0x82c, u32::MAX);
-    dbi.write(0x828, 0);
-    dbi.write(0x830, 1);
+    broker.write_msi(0x82c, u32::MAX);
+    broker.write_msi(0x828, 0);
+    broker.write_msi(0x830, 1);
     if let Some((cap, control)) = msi_cap {
         host.write16(bdf, cap + 2, control & !1).unwrap();
     }
@@ -346,10 +333,10 @@ pub(super) fn test(boot: &Bootstrap) {
         sys::close(irq).unwrap();
         sys::close(notification).unwrap();
     }
-    dbi.write(0x820, saved_msi[0]);
-    dbi.write(0x824, saved_msi[1]);
-    dbi.write(0x828, saved_msi[2]);
-    dbi.write(0x82c, saved_msi[3]);
+    broker.write_msi(0x820, saved_msi[0]);
+    broker.write_msi(0x824, saved_msi[1]);
+    broker.write_msi(0x828, saved_msi[2]);
+    broker.write_msi(0x82c, saved_msi[3]);
     if halted && mastering_off {
         write64(&m, op + 0x18, 0);
         write64(&m, op + 0x30, 0);
