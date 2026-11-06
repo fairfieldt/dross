@@ -3,6 +3,10 @@ use crate::memory::Memory;
 use alloc::collections::BTreeMap;
 
 static PROCESSES: Mutex<BTreeMap<u32, Weak<Process>>> = Mutex::new(BTreeMap::new());
+/// Whether a Unix process's pid means anything: until its parent has waited for it. Its reaper may hold it a little longer.
+pub fn not_reaped(pid: u32) -> bool {
+    PROCESSES.lock().contains_key(&pid)
+}
 pub(super) fn track(p: &Arc<Process>) {
     if state(p).registered.load(Ordering::Acquire) {
         return;
