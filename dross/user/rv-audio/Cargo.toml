@@ -16,3 +16,9 @@ rv-storage = { path = "../rv-storage" }
 rv-gpu = { path = "../rv-gpu" }
 pcid = { path = "../pcid" }
 audiod = { path = "../audiod", features = ["native"] }
+
+[[bin]]
+name = "rv-audio-tone"
+path = "src/bin/rv-audio-tone.rs"
+test = false
+bench = false

@@ -11,9 +11,11 @@ fn delay_us(us:u64){let end=sys::clock().saturating_add(us.saturating_mul(1000))
 fn address(m:&Mmio,offset:usize,value:u64){m.write32(offset,value as u32);m.write32(offset+4,(value>>32)as u32);}
 pub struct Controller {
     mmio:Mmio,dma:DmaSpace,rings:Option<DmaBuffer>,transport:corb::Corb,
-    gcap:u16,codecs:u16,deadline:u64,stopped:bool,pcm:Option<Pcm>,stream_running:bool,
+    gcap:u16,codecs:u16,deadline:u64,stopped:bool,pcm:Option<Pcm>,stream_running:bool,prepared:Option<Prepared>,
 }
 struct Pcm{bdl:DmaBuffer,samples:DmaBuffer}
+#[derive(Clone,Copy)]
+struct Prepared{codec:u8,pin:u8,converter:u8,stream:usize,frames:u32,layout:crate::pcm::Layout}
 #[derive(Debug)]
 pub struct Codec {pub address:u8,pub report:hdmi::Report}
 #[derive(Debug)]
@@ -29,7 +31,7 @@ impl Controller {
     /// explicit coherent DMA authority stay valid until stop completes. No
     /// IOMMU failure is allowed to fall back to this platform mode.
     pub unsafe fn new(mmio:Mmio,dma:DmaSpace)->Self {
-        Self{mmio,dma,rings:None,transport:corb::Corb::default(),gcap:0,codecs:0,deadline:0,stopped:false,pcm:None,stream_running:false}
+        Self{mmio,dma,rings:None,transport:corb::Corb::default(),gcap:0,codecs:0,deadline:0,stopped:false,pcm:None,stream_running:false,prepared:None}
     }
     /// The callback enables only this function's trusted bus mastering after
     /// the command buffers and controller addresses have been initialized.
@@ -96,16 +98,14 @@ impl Controller {
         wait(sys::after_ms(100),||self.mmio.read8(stream)&2==0)?;
         write8(&self.mmio,stream+3,0x1c);self.stream_running=false;Ok(())
     }
-    /// Play one finite private PCM snapshot through a discovered digital route.
+    /// Configure a finite private PCM snapshot with RUN clear.
     /// # Safety
-    /// The platform has configured the matching Radeon AFMT/encoder for HDMI
-    /// audio,48kHz clocks,N/CTS and stereo infoframes and retains that ownership
-    /// through completion/stop. `sink` comes from the attached sink's validated
-    /// EDID. This API cannot configure or infer those display-side conditions.
-    /// The read-only rv-audio probe does not call it.
-    pub unsafe fn play_pcm(&mut self,codec:u8,group:&hdmi::Group,route:&hdmi::Route,sink:&hdmi::Sink,data:&[u8],deadline:u64)->sys::Result<u32>{
+    /// The platform owns and has configured the matching Radeon HDMI AFMT,
+    /// encoder,48kHz N/CTS and stereo infoframes. `sink` is validated EDID from
+    /// that attached output. Retain display ownership until playback/stop ends.
+    pub unsafe fn prepare_pcm(&mut self,codec:u8,group:&hdmi::Group,route:&hdmi::Route,sink:&hdmi::Sink,data:&[u8],deadline:u64)->sys::Result<u32>{
         let now=sys::clock();
-        if self.stopped || self.transport.failed() || self.stream_running{return Err(Error::Busy);}
+        if self.stopped || self.transport.failed() || self.stream_running || self.prepared.is_some(){return Err(Error::Busy);}
         if codec>=15 || self.codecs&(1<<codec)==0 || self.gcap>>12&15==0 || !sink.pcm48_stereo16
             || !group.pcm_routes().contains(route) || data.is_empty() || data.len()%4!=0 || data.len()>crate::pcm::SAMPLE_BYTES{return Err(Error::InvalidArgs);}
         if deadline<=now || deadline>now.saturating_add(2_000_000_000){return Err(Error::TimedOut);}
@@ -140,34 +140,64 @@ impl Controller {
             self.verb(codec,route.converter,0x706,0x10)?;
             let digital=self.verb(codec,route.converter,0xf0d,0)?;
             self.verb(codec,route.converter,0x70d,((digital&0xdf)|1)as u16)?;
+            if self.verb(codec,0,0xf00,0)?>>16==0x1002 {
+                // Cedar's pre-rev3 ATI codec uses paired HDMI slot mapping.
+                // Enable only stream channels0/1, allocation0(stereo), no downmix.
+                for(verb,value)in[(0x771,0),(0x772,0),(0x777,1),(0x778,0),(0x779,0),(0x77a,0)]{self.verb(codec,route.pin,verb,value)?;}
+            }
             self.verb(codec,route.pin,0x707,0x40)?;
             let pcm=self.pcm.as_ref().unwrap();
             write8(&self.mmio,stream,1);wait(sys::after_ms(100).min(deadline),||self.mmio.read8(stream)&1!=0)?;
             write8(&self.mmio,stream,0);wait(sys::after_ms(100).min(deadline),||self.mmio.read8(stream)&1==0)?;
             self.mmio.write32(stream+8,layout.cycle_bytes);write16(&self.mmio,stream+12,2);write16(&self.mmio,stream+18,crate::pcm::FORMAT);
             address(&self.mmio,stream+24,pcm.bdl.iova);write8(&self.mmio,stream+2,0x10);write8(&self.mmio,stream+3,0x1c);
+            self.prepared=Some(Prepared{codec,pin:route.pin,converter:route.converter,stream,frames,layout});
+            Ok(frames)
+        })();
+        if result.is_err(){self.finish_output(stream,codec,route.pin,route.converter)?;}
+        result
+    }
+    /// Start a configured clip; permits a capture synchronisation wait between
+    /// prepare and RUN without including that wait in the playback deadline.
+    /// # Safety
+    /// The display-side conditions of prepare_pcm remain valid and unchanged.
+    pub unsafe fn play_prepared(&mut self,deadline:u64)->sys::Result<u32>{
+        let Some(p)=self.prepared.take() else{return Err(Error::InvalidArgs);};
+        let now=sys::clock();
+        let result=(||{
+            if self.stopped || self.transport.failed() || self.stream_running{return Err(Error::Busy);}
+            if deadline<=now || deadline>now.saturating_add(2_000_000_000){return Err(Error::TimedOut);}
+            self.deadline=deadline;
             let notification:dross_rt::owned::OwnedHandle=unsafe{dross_rt::owned::OwnedHandle::from_raw(sys::notify_create()?)};
-            if sys::clock()>=deadline{return Err(Error::TimedOut);}
-            dross_rt::io::dma_release();self.stream_running=true;write8(&self.mmio,stream,2);
-            loop {
-                let status=self.mmio.read8(stream+3);let position=self.mmio.read32(stream+4);let now=sys::clock();
-                if status&0x18!=0 || position>layout.cycle_bytes{return Err(Error::NoResources);}
+            dross_rt::io::dma_release();self.stream_running=true;write8(&self.mmio,p.stream,2);
+            loop{
+                let status=self.mmio.read8(p.stream+3);let position=self.mmio.read32(p.stream+4);let now=sys::clock();
+                if status&0x18!=0 || position>p.layout.cycle_bytes{return Err(Error::NoResources);}
                 if now>=deadline{return Err(Error::TimedOut);}
-                if position>=layout.drain_end{return Ok(frames);}
-                if status&4!=0{write8(&self.mmio,stream+3,4);}
+                if position>=p.layout.drain_end{return Ok(p.frames);}
+                if status&4!=0{write8(&self.mmio,p.stream+3,4);}
                 match sys::notify_wait(notification.as_handle().as_raw(),now.saturating_add(1_000_000).min(deadline)){
                     Ok(_)|Err(Error::TimedOut)=>{},Err(e)=>return Err(e),
                 }
             }
         })();
+        self.finish_output(p.stream,p.codec,p.pin,p.converter)?;result
+    }
+    /// Convenience finite playback with one caller deadline for setup and RUN.
+    /// # Safety
+    /// Same display/sink ownership requirements as prepare_pcm.
+    pub unsafe fn play_pcm(&mut self,codec:u8,group:&hdmi::Group,route:&hdmi::Route,sink:&hdmi::Sink,data:&[u8],deadline:u64)->sys::Result<u32>{
+        unsafe{self.prepare_pcm(codec,group,route,sink,data,deadline)?;self.play_prepared(deadline)}
+    }
+    fn finish_output(&mut self,stream:usize,codec:u8,pin:u8,converter:u8)->sys::Result<()>{
+        self.prepared=None;
         let stopped=self.stop_output(stream);
-        // Register stop is independent of a possibly poisoned codec transport.
-        // Mute/unbind only when another bounded codec command is safe.
+        // RUN stop remains independent of an uncertain codec response.
         let codec_stopped=if !self.transport.failed(){
             self.deadline=sys::after_ms(100);
-            self.verb(codec,route.pin,0x707,0).and_then(|_|self.verb(codec,route.converter,0x706,0)).map(|_|())
+            self.verb(codec,pin,0x707,0).and_then(|_|self.verb(codec,converter,0x706,0)).map(|_|())
         }else{Err(Error::NoResources)};
-        stopped?;codec_stopped?;result
+        stopped?;codec_stopped
     }
     fn streams(&self)->usize {((self.gcap>>8&15)+(self.gcap>>12&15)+(self.gcap>>3&31))as usize}
     fn stop_engines(&self)->sys::Result<()> {
@@ -191,7 +221,7 @@ impl Controller {
         let disabled=disable();
         reset?;disabled?;
         self.mmio.write32(0x70,0);self.mmio.write32(0x74,0); // position DMA disabled.
-        self.rings.take();self.pcm.take();self.stream_running=false;
+        self.rings.take();self.pcm.take();self.prepared=None;self.stream_running=false;
         unsafe{self.dma.reclaim_physical_quiescent()?;}
         self.stopped=true;Ok(())
     }

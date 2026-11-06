@@ -19,16 +19,19 @@ pub fn layout(samples:u64,frames:u32)->Option<Layout>{
         Descriptor{address:silence+DRAIN_BYTES as u64,bytes:(SILENCE_BYTES-DRAIN_BYTES)as u32,interrupt:false}],
         cycle_bytes:length+SILENCE_BYTES as u32,drain_end:length+DRAIN_BYTES as u32})
 }
-/// A bounded low-amplitude two-channel test signal, matching the native audio
-/// acceptance client. Generating samples never enables or claims an output.
+/// A bounded low-amplitude two-channel test signal, for native capture acceptance. Generating samples never enables or claims an output.
 pub fn tone(frames:u32)->Option<Vec<u8>>{
     if frames==0 || frames>crate::MAX_FRAMES{return None;}
     const SINE:[i16;32]=[0,293,574,833,1061,1247,1386,1471,1500,1471,1386,1247,1061,833,574,293,0,-293,-574,-833,-1061,-1247,-1386,-1471,-1500,-1471,-1386,-1247,-1061,-833,-574,-293];
     let mut data=Vec::new();data.try_reserve_exact(frames as usize*4).ok()?;
     let(mut left,mut right)=(0u32,0u32);
-    for _ in 0..frames{
-        data.extend_from_slice(&SINE[(left>>27)as usize].to_le_bytes());
-        data.extend_from_slice(&SINE[(right>>27)as usize].to_le_bytes());
+    for frame in 0..frames{
+        // At most256/32768(-42dBFS), with10ms fades. One explicit acceptance
+        // boot calls this once for12000frames; no playback loop is installed.
+        let fade=frame.min(frames-1-frame).min(480)as i32;
+        let scale=|sample:i16|((sample as i32*256*fade)/(1500*480))as i16;
+        data.extend_from_slice(&scale(SINE[(left>>27)as usize]).to_le_bytes());
+        data.extend_from_slice(&scale(SINE[(right>>27)as usize]).to_le_bytes());
         left=left.wrapping_add(((440u64<<32)/48_000)as u32);right=right.wrapping_add(((660u64<<32)/48_000)as u32);
     }
     Some(data)
@@ -46,7 +49,8 @@ mod tests{
     }
     #[test]fn tone_is_bounded_stereo16_with_low_amplitude(){
         let b=tone(12000).unwrap();assert_eq!(b.len(),48000);
-        for sample in b.chunks_exact(2){assert!(i16::from_le_bytes(sample.try_into().unwrap()).unsigned_abs()<=1500);}
+        for sample in b.chunks_exact(2){assert!(i16::from_le_bytes(sample.try_into().unwrap()).unsigned_abs()<=256);}
+        assert_eq!(&b[..4],&[0;4]);assert_eq!(&b[b.len()-4..],&[0;4]);
         assert!(tone(48001).is_none());assert!(tone(0).is_none());
     }
 }

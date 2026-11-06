@@ -113,6 +113,15 @@ impl AudioHost{
         Ok(Self{controller:Some(controller),function:owner,_mapping:mapping})
     }
     pub fn probe(&mut self)->sys::Result<Report>{let function=&self.function;self.controller.as_mut().ok_or(Error::NotFound)?.probe(||function.enable())}
+    /// # Safety
+    /// Matching GPU display AFMT is active for the validated sink and remains
+    /// owned until HDA stops. This forwards the audiod native PCM contract.
+    pub unsafe fn prepare_pcm(&mut self,codec:u8,group:&audiod::hdmi::Group,route:&audiod::hdmi::Route,sink:&audiod::hdmi::Sink,data:&[u8],deadline:u64)->sys::Result<u32>{
+        unsafe{self.controller.as_mut().ok_or(Error::NotFound)?.prepare_pcm(codec,group,route,sink,data,deadline)}
+    }
+    /// # Safety
+    /// Display ownership and AFMT state still satisfy prepare_pcm's contract.
+    pub unsafe fn play_prepared(&mut self,deadline:u64)->sys::Result<u32>{unsafe{self.controller.as_mut().ok_or(Error::NotFound)?.play_prepared(deadline)}}
     pub fn stop(mut self)->sys::Result<()>{self.stop_inner()}
     fn stop_inner(&mut self)->sys::Result<()>{
         if let Some(mut controller)=self.controller.take(){let function=&self.function;controller.stop(||function.disable())}else{Ok(())}

@@ -67,3 +67,26 @@ The playback method is explicitly unsafe until a platform backend has configured
 the matching Radeon AFMT/encoder, 48 kHz clocks/N/CTS and stereo audio infoframes,
 and the attached sink's validated EDID supports this format. The current probe
 does not call playback, and no AFMT setup or audible-output claim is present.
+
+The separate `rv-audio-tone` acceptance image uses the GPU owner's retained
+HDMI context. It configures AFMT and the HDA route/BDL with RUN clear, prints
+`rv-audio-tone: capture ready`, then waits two seconds on a native timer so the
+host can start capture. It plays exactly one 12,000-frame/250 ms clip: left
+440 Hz, right 660 Hz, peak at most 256/32768 (about -42 dBFS), with 10 ms fade
+in/out. There are no automatic playback retries or repeats. The stream deadline
+is 1.5 seconds; RUN stops after the clip and silent drain. It then stops/reclaims
+HDA before restoring AFMT/DVI and dropping the GPU owner. No keyboard or mouse
+is required. The ordinary `rv-audio` image remains a read-only codec probe.
+
+Build this image with the reviewed root `rv-gpu` Framebuffer audio APIs and
+`gpud_platform::atom::audio::HdmiAudio` backend:
+
+```
+CC_riscv64gc_unknown_none_elf=/opt/homebrew/opt/llvm/bin/clang \
+AR_riscv64gc_unknown_none_elf=/opt/homebrew/opt/llvm/bin/llvm-ar \
+  cargo build --release --target riscv64gc-unknown-none-elf \
+    -p rv-audio --bin rv-audio-tone
+```
+
+Controller progress and packet readback do not establish audible HDMI output.
+Physical capture/FFT of this exact quiet clip is the remaining acceptance check.
