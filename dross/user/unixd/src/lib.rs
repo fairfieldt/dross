@@ -1,0 +1,66 @@
+#![no_std]
+extern crate alloc;
+pub mod loader;
+mod service;
+pub mod compat;
+pub use compat::{account, control, cpu, events, interrupts, ipc, linux, log, mem, memory, object, paging, park, process, qemu, sched, smp, time, timer};
+pub use dross_rt::println;
+use alloc::vec::Vec;
+use dross_rt::{Error, Handle};
+
+/// UTS namespace owned by this Unix environment, rather than global kernel state.
+pub struct Environment {
+    hostname: Vec<u8>,
+    rootfs: Option<alloc::sync::Arc<memory::Memory>>,
+}
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            hostname: b"dross".to_vec(),
+            rootfs: None,
+        }
+    }
+}
+impl Environment {
+    pub fn rootfs(&mut self, handle: Handle) -> Result<(), Error> {
+        let source = alloc::sync::Arc::new(memory::Memory::adopt(handle)?);
+        let data = match source.readonly_bytes() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let size = usize::try_from(source.size()).map_err(|_| Error::InvalidArgs)?;
+                let mut bytes = Vec::new(); bytes.try_reserve_exact(size).map_err(|_| Error::NoMemory)?; bytes.resize(size, 0); source.read(0, &mut bytes)?;
+                alloc::boxed::Box::leak(bytes.into_boxed_slice())
+            }
+        };
+        linux::unix::vfs::init(); linux::init_rootfs(data);
+        self.rootfs = Some(source); Ok(())
+    }
+
+    pub fn with_hostname(hostname: &[u8]) -> Result<Self, Error> {
+        if hostname.len() > 64 || hostname.contains(&0) {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(Self {
+            hostname: hostname.to_vec(),
+            rootfs: None,
+        })
+    }
+}
+/// Serves one environment. Reply channels are closed after every call, including errors.
+pub fn run(service: Handle, environment: Environment) -> Result<(), Error> {
+    crate::service::run(service, environment)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hostname_bounds_and_uts_layout() {
+        assert_eq!(Environment::with_hostname(&[b'x';65]).err(), Some(Error::InvalidArgs));
+        assert_eq!(Environment::with_hostname(b"bad\0name").err(), Some(Error::InvalidArgs));
+        let result = linux::utsname(b"served");
+        assert_eq!(&result[..6], b"Linux\0");
+        assert_eq!(&result[65..72], b"served\0");
+        assert_eq!(&result[260..267], b"x86_64\0");
+        assert_eq!(result.len(),390);
+    }
+}

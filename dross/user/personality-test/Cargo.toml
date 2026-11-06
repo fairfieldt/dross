@@ -1,0 +1,7 @@
+[package]
+name = "personality-test"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+dross-rt = { path = "../rt" }
+dross-unixd = { path = "../unixd" }

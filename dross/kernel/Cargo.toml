@@ -21,11 +21,11 @@ acpi-runtime = { path = "../acpi-runtime",optional=true }
 deck-power = { path = "../user/deck-power",optional=true }
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_16", "size_32", "unicode-basic-latin"] }
 
-rand_chacha = { version = "=0.3.1", default-features = false, optional = true }
-rand_core = { version = "=0.6.4", default-features = false, optional = true }
+rand_chacha = { version = "=0.3.1", default-features = false }
+rand_core = { version = "=0.6.4", default-features = false }
 
 [features]
-unix = ["dep:rand_chacha", "dep:rand_core"]
+unix = [] # Compatibility spelling: all native mechanisms are unconditional.
 audit-test = []
 pm-no-sleep-write = []
 pm-probe = []

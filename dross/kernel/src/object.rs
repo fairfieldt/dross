@@ -17,6 +17,8 @@ use crate::sched::Thread;
 #[derive(Clone)]
 #[allow(dead_code)]
 pub enum Object {
+    Charge(Arc<spin::Mutex<crate::account::Charge>>),
+    Execution(Arc<crate::control::Execution>),
     Timer(Arc<crate::timer::Timer>),
     EventQueue(Arc<crate::events::EventQueue>),
     Account(Arc<crate::account::Account>),
@@ -73,7 +75,9 @@ impl HandleTable {
     /// Capacity includes a conservative allowance for each logical handle's
     /// identity metadata, and remains charged until the table is released.
     pub fn reserve_handles(&mut self, count: usize) -> Result<(u64, [u32; dross_abi::MSG_HANDLES]), Error> {
-        const LIMIT: usize = 65536;
+        // A native service can aggregate 256 Unix fd tables plus task/pager caps.
+        // Backing-account charges still bound every slot and capacity expansion.
+        const LIMIT: usize = 1 << 20;
         if count > dross_abi::MSG_HANDLES { return Err(Error::InvalidArgs); }
         let mut ids = [0; dross_abi::MSG_HANDLES];
         if count == 0 { return Ok((0, ids)); }

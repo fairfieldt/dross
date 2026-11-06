@@ -21,6 +21,38 @@ RECOVERY_SHORTCUTS = {
 }
 
 
+def baseline_inputs(base):
+    """Verify the complete native cohort and its retained userspace Unix image."""
+    report = json.loads((base/'result.json').read_text())
+    if report.get('status') != 'pass' or report.get('suite') not in {'qemu', 'full'}:
+        raise ValueError('hardware boot requires a passing qemu or full baseline')
+    steps = {step['name']: step for step in report['steps']}
+    required = {f'native-{kind}-smp{cpus}' for kind in ['normal', 'audit-test', 'soak'] for cpus in [1, 4]}
+    required.add('native-soak-log-reader-smp4')
+    if any(steps.get(name, {}).get('status') != 'pass' for name in required):
+        raise ValueError('baseline must pass native normal, audit and soak checks at SMP 1 and 4, including the active log reader')
+    step = steps['native-soak-smp4']
+    error = check_memory(step.get('memory', []))
+    if error:
+        raise ValueError('baseline fails current reclamation gate: '+error)
+    artifact_root = base/'native-soak-smp4/artifacts'
+    artifacts = {item['path']: item for item in step['artifacts']}
+    for relative in ['target/qemu.log', 'target/esp/modules/unixd']:
+        if relative not in artifacts:
+            raise ValueError('baseline is missing '+relative)
+    for relative, item in artifacts.items():
+        path = artifact_root/relative
+        if hashlib.sha256(path.read_bytes()).hexdigest() != item['sha256']:
+            raise ValueError('artifact hash mismatch: '+str(path))
+    if hashlib.sha256((base/'source.tar.gz').read_bytes()).hexdigest() != report['source_sha256']:
+        raise ValueError('source archive hash mismatch')
+    output = (artifact_root/'target/qemu.log').read_text(errors='replace')
+    counts = re.findall(r'posixtest: (\d+) passed, 0 failed', output)
+    if len(counts) != 1 or int(counts[0]) == 0 or 'dyntest: dyntest passed' not in output:
+        raise ValueError('baseline must include complete POSIX and dynamic-linker checks')
+    return report, int(counts[0])
+
+
 def guest_failed(output):
     # Rust's POSIX unwind test deliberately prints "panicked at" and then passes.
     # Native runtime/kernel panics and explicit failed checks are fatal. Missing
@@ -41,10 +73,12 @@ def main():
     duration = info['duration_ms'] / 1000
     if duration <= 0:
         parser.error('stage a timed image with --duration-ms')
-    baseline = json.loads((Path(info['baseline'])/'result.json').read_text())
-    if baseline.get('status') != 'pass' or baseline.get('suite') != 'full':
-        parser.error('timed hardware boot requires a passing full baseline')
+    try:
+        baseline, posix_checks = baseline_inputs(Path(info['baseline']))
+    except (ValueError, OSError, KeyError) as error:
+        parser.error(str(error))
     assert baseline['source_sha256'] == info['source_sha256']
+    assert posix_checks == info['posix_checks']
     image = out/'image/BOOTX64.EFI'
     assert hashlib.sha256(image.read_bytes()).hexdigest() == info['efi_sha256']
     ticket = args.ticket
@@ -103,7 +137,11 @@ def main():
             if index == 0: time.sleep(4)
     def linux_return(old_id, seconds):
         deadline = time.monotonic()+seconds
+        last_beat = time.monotonic()
         while time.monotonic() < deadline:
+            if time.monotonic()-last_beat >= 30:
+                heartbeat(allow_yield=True)
+                last_beat = time.monotonic()
             result = ssh('hostname; cat /proc/sys/kernel/random/boot_id; uptime; sudo efibootmgr; sudo grub-editenv list', capture_output=True, text=True, timeout=10)
             if result.returncode == 0 and old_id not in result.stdout:
                 (out/'linux-return.txt').write_text(result.stdout)
@@ -186,6 +224,7 @@ grub-editenv list
         began = time.monotonic()
         seen = set()
         required = [
+            'ipc: owner-funded waiter allocation failures and wait-history footprints passed',
             'init: selftest exited with Ok(0)',
             'recovery: 32 quota, peer-close, timeout and mapping retries reclaim backing',
             'recovery: 8 failed launches preserve bootstrap and successful children reclaim account',
@@ -198,7 +237,7 @@ grub-editenv list
             'race: controlled close/send schedules preserve attachment ownership',
             'race: controlled event-rearm schedules deliver exactly once',
             'race: controlled exit/wait schedules retain exit status',
-            'posixtest: 28 passed, 0 failed', 'dyntest: dyntest passed']
+            f'posixtest: {posix_checks} passed, 0 failed', 'dyntest: dyntest passed']
         recent = ''
         last_sample = last_beat = began
         last_snapshot = 0
@@ -264,7 +303,9 @@ grub-editenv list
                     # First preserve the exact last operation and counters. No
                     # guest stack capture is available on bare metal yet.
                     shutil.copy2(out/'netlog.txt', out/'failure-netlog.txt')
-                    if not linux_return(old_id, 15):
+                    # A failed guest may already be booting Linux. Give it the
+                    # same return deadline before resorting to physical power.
+                    if not linux_return(old_id, 240):
                         power_cycle()
                         if not linux_return(old_id, 240): raise RuntimeError('power recovery did not restore Linux')
                 cleanup = f'''set -eu

@@ -1,11 +1,11 @@
-# Kernel socket service, version 1
+# Unix socket service, version 1
 
-This is the private interface between the opt-in kernel Unix personality and netd.
+This is the private interface between the native `unixd` service and netd.
 The supervisor registers one end of a native channel with `UNIX_NET_REGISTER`
 using its System resource. Netd receives the other end as `@service`; it receives
 no System or PCI capability. A new registration replaces only a closed service.
 
-To create a socket, the kernel sends eight bytes and transfers one new channel
+To create a socket, unixd sends eight bytes and transfers one new channel
 endpoint: `ONET\x01\0\0\0` for TCP, `ONET\x02\0\0\0` for UDP. That endpoint
 identifies the socket. Requests have no client-selected socket ID and cannot name
 another endpoint's socket.
@@ -33,7 +33,7 @@ little endian, port in network order, four IPv4 bytes, eight reserved bytes.
 | 13, UDP receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, bytes; the rest of a longer datagram is lost |
 
 A UDP socket uses bind, local address and socket error as above. Connect is kept
-in the kernel, which sends to that peer and drops what others send.
+in unixd, which sends to that peer and drops what others send.
 
 Nothing asks for a socket's readiness. The service keeps it on the client's end of
 the channel with `CHANNEL_SIGNAL_PEER`, as `event::SOCKET_READABLE`, `SOCKET_WRITABLE`,
@@ -45,18 +45,18 @@ All request integers are little endian unless stated otherwise. Replies are at
 least eight bytes. Only accept transfers a handle. Receive and send chunks are at
 most 60 KiB; TCP buffers are 32 KiB in each direction. The service limits live
 socket channels to 1024 and listening backlogs to 128. It reserves bound ports
-exclusively; it does not implement SO_REUSEADDR sharing. The kernel checks Unix
+exclusively; it does not implement SO_REUSEADDR sharing. Unixd checks Unix
 credentials before binding privileged ports. Bind accepts loopback, the configured
 local address or INADDR_ANY; port zero allocates a free ephemeral port.
 
-The service returns EAGAIN instead of blocking on network progress. The kernel
+The service returns EAGAIN instead of blocking on network progress. Unixd
 implements blocking calls, nonblocking flags and poll, select and epoll around
-those results and the bits. A kernel RPC has a two-second bound. An incomplete transaction
+those results and the bits. An adapter RPC has a two-second bound. An incomplete transaction
 makes that socket unusable; it never consumes a later response as a new reply.
 Ordinary signals are deferred until the transaction is consumed. Process death
 still cancels the wait.
 
-Closing the last fd drops the kernel endpoint. Netd notices peer closure, releases
+Closing the last fd drops unixd's endpoint. Netd notices peer closure, releases
 the channel and port reservation, and drains an established stream for up to five
 seconds before removing it. Closing a factory prevents further requests through
 that factory. The service exits when all factories and socket endpoints close,

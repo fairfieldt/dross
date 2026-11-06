@@ -49,10 +49,10 @@ path has been tested on hardware.
 | `user/rt/src/pci.rs` | The driver side: pcid's protocol and a small platform interface (`Device`, `Mmio`, `DmaSpace`, `IrqEvent`) |
 | `../driver/platform/src/dross.rs` | The dross backend of `gpud-platform` (feature `dross`, no `std`): the interface gpud, tbd and ethd use on Linux |
 | `user/edutest/` | A driver for QEMU's `edu` test device, written against `gpud-platform` as gpud is: the driver path end to end |
-| `linux/python/` | Alpine's CPython under the `unix` kernel, and CPython's own tests as the measure of Linux compatibility |
+| `linux/python/` | Alpine's CPython under the userspace Unix service, and CPython's own tests as the measure of Linux compatibility |
 | `user/python/` | MicroPython as a native program, on the terminal's stream and a directory capability |
 | `user/usbd/` | xHCI driver for boot HID, mass storage and CDC-ECM Ethernet, including boot-attached hubs |
-| `kernel/src/linux/` | The Linux system call interface for Linux executables |
+| `user/unixd/` | The native Unix service: Linux system calls, ELF loading, descriptors, files, processes and signals |
 | `linux/dyntest/` | A dynamically linked C program that dlopens a library: checks the dynamic linking path |
 | `linux/posixtest/` | A Rust `std` program that checks the Linux interface (its own workspace: it needs unwinding) |
 | `linux/rootfs/` | Files Linux programs see (packed into the `rootfs.tar` module) |
@@ -136,7 +136,9 @@ in a VM it checks that ticks arrive. TCG has no TSC-deadline timer, so QEMU runs
 
 A process started with `SPAWN_LINUX` gets Linux's system call numbers; its native dross calls still work with
 `NATIVE` set in the number (`dross-rt` sets it, so gpud-platform's dross backend works inside a Linux program).
-The interface lives in the kernel for now (`kernel/src/linux/`):
+The kernel forwards Linux calls to the native `unixd` service (`user/unixd/`).
+The service owns the following compatibility behavior and uses generic kernel
+capabilities for memory, threads, execution contexts and process control:
 
 - programs: static, static-PIE, and dynamically linked ones (their PT_INTERP, musl's dynamic linker
   `/lib/ld-musl-x86_64.so.1`, is loaded beside them and started with the auxiliary vector it needs);

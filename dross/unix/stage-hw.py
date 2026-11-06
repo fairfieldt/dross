@@ -8,7 +8,8 @@ in the repository.
 usage: unix/stage-hw.py --host-key OPENSSH_PRIVATE_KEY --authorized-keys FILE [--firmware DIR] [--extra DIR]
 
 --extra adds a directory's files to the root (machine-local configuration such as /etc/oscar-chat.conf).
-Run after ./build-linux.sh and unix/build.sh; then build.sh with KERNEL_FEATURES=unix.
+Run after ./build-linux.sh and unix/build.sh; then ./build.sh. The native unixd
+module supplies Unix behavior; no kernel personality feature is needed.
 """
 import argparse, io, shutil, tarfile
 from pathlib import Path
@@ -24,6 +25,8 @@ ap.add_argument('--extra')
 args = ap.parse_args()
 
 linux = dross / 'target/linux'
+linux.mkdir(parents=True, exist_ok=True)
+shutil.copy2(out / 'kernel/x86_64-unknown-none/release/unixd', linux / 'unixd')
 shutil.copy2(out / 'native/x86_64-unknown-none/release/unix-netd', linux / 'unix-netd')
 shutil.copy2(out / 'native/x86_64-unknown-linux-musl/release/unix-terminal-bridge', linux / 'unix-terminal-bridge')
 busybox = out / 'src/busybox-1.37.0'

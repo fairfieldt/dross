@@ -39,7 +39,7 @@ def main():
         debugfs(f'symlink {link} {target}', image, write=True)
     secret_before = debugfs('cat /secret.txt', image)
     run('cargo', 'build', '-p', 'filetest', '--target', 'x86_64-unknown-none', '--release', cwd=dross)
-    environment = {**os.environ, 'PROFILE': 'release', 'KERNEL_FEATURES': 'unix', 'SMP': os.getenv('SMP', '4'), 'MEM': '4G', 'TIMEOUT': os.getenv('TIMEOUT', '400')}
+    environment = {**os.environ, 'PROFILE': 'release', 'SMP': os.getenv('SMP', '4'), 'MEM': '4G', 'TIMEOUT': os.getenv('TIMEOUT', '400')}
     for phase in ['write', 'verify']:
         conf = out / f'{phase}.conf'
         conf.write_text(CONF.replace('PHASE', phase))

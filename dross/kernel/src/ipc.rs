@@ -7,13 +7,15 @@
 
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
-use spin::Mutex;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use dross_abi::{Error, CHANNEL_DEPTH};
+use dross_abi::{CHANNEL_DEPTH, Error};
+use spin::Mutex;
 
 use crate::object::{Entry, Object};
 use crate::sched::{WaitCell, WaitError};
+#[cfg(feature = "audit-test")]
+use crate::sched;
 
 pub struct Notification {
     _charge: crate::account::Charge,
@@ -24,12 +26,27 @@ pub struct Notification {
 impl Notification {
     pub fn new() -> Result<Notification, Error> {
         let charge = crate::account::current().reserve(4096)?;
-        Ok(Notification { _charge: charge, bits: WaitCell::new(0), signals: crate::events::Signals::new(0) })
+        Ok(Notification {
+            _charge: charge,
+            bits: WaitCell::try_new(0)?,
+            signals: crate::events::Signals::new(0),
+        })
+    }
+
+    pub fn pending_bits(&self) -> u64 {
+        self.bits.with(|bits| *bits)
+    }
+    pub fn pending(&self) -> bool {
+        self.bits.with(|bits| *bits != 0)
     }
 
     pub fn signal(&self, bits: u64) {
         if bits != 0 {
-            self.bits.update(|b| { *b |= bits; self.signals.set(dross_abi::event::PENDING, dross_abi::event::PENDING); });
+            self.bits.update(|b| {
+                *b |= bits;
+                self.signals
+                    .set(dross_abi::event::PENDING, dross_abi::event::PENDING);
+            });
         }
     }
 
@@ -43,7 +60,14 @@ impl Notification {
     }
 
     pub fn wait(&self, deadline_tsc: u64) -> Result<u64, WaitError> {
-        self.bits.wait(deadline_tsc, |b| if *b != 0 { self.signals.set(dross_abi::event::PENDING, 0); Some(core::mem::take(b)) } else { None })
+        self.bits.wait(deadline_tsc, |b| {
+            if *b != 0 {
+                self.signals.set(dross_abi::event::PENDING, 0);
+                Some(core::mem::take(b))
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -53,13 +77,44 @@ pub struct Message {
     _charge: Option<crate::account::Charge>,
 }
 impl Message {
-    pub fn new(bytes: Vec<u8>, handles: Vec<Entry>) -> Self { Self { bytes, handles, _charge: None } }
+    pub fn new(bytes: Vec<u8>, handles: Vec<Entry>) -> Self {
+        Self {
+            bytes,
+            handles,
+            _charge: None,
+        }
+    }
+
+    /// Fund a packet before handing it to a transport running in another task.
+    pub fn funded(
+        bytes: Vec<u8>,
+        handles: Vec<Entry>,
+        account: Arc<crate::account::Account>,
+    ) -> Result<Self, Error> {
+        let mut message = Self::new(bytes, handles);
+        message.fund(account)?;
+        Ok(message)
+    }
+
+    fn fund(&mut self, account: Arc<crate::account::Account>) -> Result<(), Error> {
+        if self._charge.is_some() {
+            return Ok(());
+        }
+        let bytes = self
+            .handles
+            .capacity()
+            .checked_mul(core::mem::size_of::<Entry>() + 128)
+            .and_then(|handles| handles.checked_add(self.bytes.capacity()))
+            .and_then(|bytes| bytes.checked_add(core::mem::size_of::<Message>()))
+            .ok_or(Error::NoMemory)?;
+        self._charge = Some(account.reserve(bytes as u64)?);
+        Ok(())
+    }
 }
 // Queue ownership changes and tracing share this lock. It is never held while
 // sleeping or while dropping queued capabilities, whose destructors can recurse.
 static GRAPH: Mutex<()> = Mutex::new(());
 static PAIRS: Mutex<Vec<Weak<Pair>>> = Mutex::new(Vec::new());
-
 
 struct Side {
     queue: VecDeque<Message>,
@@ -89,30 +144,57 @@ pub enum ReadError {
 
 impl ChannelEnd {
     pub fn try_pair() -> Result<(Arc<ChannelEnd>, Arc<ChannelEnd>), Error> {
-        let charge = crate::account::current().reserve(1024)?;
+        Self::try_pair_in(crate::account::current())
+    }
+    pub fn try_pair_in(
+        account: Arc<crate::account::Account>,
+    ) -> Result<(Arc<ChannelEnd>, Arc<ChannelEnd>), Error> {
+        let charge = account.reserve(1024)?;
+        // Reserve both receive wait lists before publishing either endpoint or
+        // changing the registry. Failure releases the first list and the charge.
+        let side = || WaitCell::try_new(Side { queue: VecDeque::new(), bound: None });
+        let sides = [side()?, side()?];
         let _graph = GRAPH.lock();
         let mut registry = PAIRS.lock();
         registry.retain(|p| p.strong_count() != 0);
         registry.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        let side = || WaitCell::new(Side { queue: VecDeque::new(), bound: None });
-        let pair = Arc::new(Pair { ends: Mutex::new([Weak::new(), Weak::new()]), _charge: charge,
-            sides: [side(), side()], closed: [AtomicBool::new(false), AtomicBool::new(false)],
-            signals: [crate::events::Signals::new(dross_abi::event::WRITABLE), crate::events::Signals::new(dross_abi::event::WRITABLE)] });
-        let a = Arc::new(ChannelEnd { pair: pair.clone(), side: 0 });
-        let b = Arc::new(ChannelEnd { pair: pair.clone(), side: 1 });
+        let pair = Arc::new(Pair {
+            ends: Mutex::new([Weak::new(), Weak::new()]),
+            _charge: charge,
+            sides,
+            closed: [AtomicBool::new(false), AtomicBool::new(false)],
+            signals: [
+                crate::events::Signals::new(dross_abi::event::WRITABLE),
+                crate::events::Signals::new(dross_abi::event::WRITABLE),
+            ],
+        });
+        let a = Arc::new(ChannelEnd {
+            pair: pair.clone(),
+            side: 0,
+        });
+        let b = Arc::new(ChannelEnd {
+            pair: pair.clone(),
+            side: 1,
+        });
         *pair.ends.lock() = [Arc::downgrade(&a), Arc::downgrade(&b)];
         registry.push(Arc::downgrade(&pair));
         Ok((a, b))
     }
-    pub fn pair() -> (Arc<ChannelEnd>, Arc<ChannelEnd>) { Self::try_pair().expect("boot channel allocation") }
+    pub fn pair() -> (Arc<ChannelEnd>, Arc<ChannelEnd>) {
+        Self::try_pair().expect("boot channel allocation")
+    }
 
     /// Sets bits on the other end's signals: what `event::USER` is for.
     pub fn signal_peer(&self, mask: u64, bits: u64) -> Result<(), Error> {
-        if self.pair.closed[self.peer()].load(Ordering::Acquire) { return Err(Error::PeerClosed); }
+        if self.pair.closed[self.peer()].load(Ordering::Acquire) {
+            return Err(Error::PeerClosed);
+        }
         self.pair.signals[self.peer()].set(mask, bits);
         Ok(())
     }
-    pub fn signals(&self) -> Arc<crate::events::Signals> { self.pair.signals[self.side].clone() }
+    pub fn signals(&self) -> Arc<crate::events::Signals> {
+        self.pair.signals[self.side].clone()
+    }
 
     fn peer(&self) -> usize {
         1 - self.side
@@ -124,13 +206,8 @@ impl ChannelEnd {
     }
 
     pub fn write(&self, mut m: Message) -> Result<(), (Error, Message)> {
-        if m._charge.is_none() {
-            let bytes = (core::mem::size_of::<Message>() + m.bytes.capacity()
-                + m.handles.capacity() * (core::mem::size_of::<Entry>() + 128)) as u64;
-            match crate::account::current().reserve(bytes) {
-                Ok(charge) => m._charge = Some(charge),
-                Err(error) => return Err((error, m)),
-            }
+        if let Err(error) = m.fund(crate::account::current()) {
+            return Err((error, m));
         }
         let graph = GRAPH.lock();
         let mut m = Some(m);
@@ -145,8 +222,11 @@ impl ChannelEnd {
             }
             s.queue.try_reserve(1).map_err(|_| Error::NoMemory)?;
             s.queue.push_back(m.take().unwrap());
-            self.pair.signals[self.peer()].set(dross_abi::event::READABLE, dross_abi::event::READABLE);
-            if s.queue.len() == CHANNEL_DEPTH { self.pair.signals[self.side].set(dross_abi::event::WRITABLE, 0); }
+            self.pair.signals[self.peer()]
+                .set(dross_abi::event::READABLE, dross_abi::event::READABLE);
+            if s.queue.len() == CHANNEL_DEPTH {
+                self.pair.signals[self.side].set(dross_abi::event::WRITABLE, 0);
+            }
             Ok(s.bound.clone())
         });
         drop(graph);
@@ -159,18 +239,32 @@ impl ChannelEnd {
     }
 
     /// Takes the next message if it fits in `max_bytes` and `max_handles`.
-    pub fn read(&self, max_bytes: usize, max_handles: usize, deadline_tsc: u64) -> Result<Message, ReadError> {
+    pub fn read(
+        &self,
+        max_bytes: usize,
+        max_handles: usize,
+        deadline_tsc: u64,
+    ) -> Result<Message, ReadError> {
         let closed = &self.pair.closed[self.peer()];
-        let r = self.pair.sides[self.side].wait_serialized(deadline_tsc, true, &GRAPH, |s| match s.queue.front() {
-            Some(m) if m.bytes.len() > max_bytes || m.handles.len() > max_handles => Some(Err(ReadError::TooSmall(m.bytes.len(), m.handles.len()))),
+        let r = self.pair.sides[self.side].wait_serialized(deadline_tsc, true, &GRAPH, |s| match s
+            .queue
+            .front()
+        {
+            Some(m) if m.bytes.len() > max_bytes || m.handles.len() > max_handles => {
+                Some(Err(ReadError::TooSmall(m.bytes.len(), m.handles.len())))
+            }
             Some(_) => {
                 let message = s.queue.pop_front().unwrap();
-                if s.queue.is_empty() { s.queue = VecDeque::new(); self.pair.signals[self.side].set(dross_abi::event::READABLE, 0); }
+                if s.queue.is_empty() {
+                    s.queue = VecDeque::new();
+                    self.pair.signals[self.side].set(dross_abi::event::READABLE, 0);
+                }
                 if !self.pair.closed[self.peer()].load(Ordering::Acquire) {
-                    self.pair.signals[self.peer()].set(dross_abi::event::WRITABLE, dross_abi::event::WRITABLE);
+                    self.pair.signals[self.peer()]
+                        .set(dross_abi::event::WRITABLE, dross_abi::event::WRITABLE);
                 }
                 Some(Ok(message))
-            },
+            }
             None if closed.load(Ordering::Acquire) => Some(Err(ReadError::PeerClosed)),
             None => None,
         });
@@ -178,46 +272,6 @@ impl ChannelEnd {
             Ok(r) => r,
             Err(e) => Err(ReadError::Wait(e)),
         }
-    }
-
-    /// Internal RPC receive: consume the response before exposing ordinary signals.
-    #[cfg(feature = "unix")]
-    pub fn read_transaction(&self, max_bytes: usize, max_handles: usize, deadline: u64) -> Result<Message, ReadError> {
-        self.read_message(max_bytes, max_handles, deadline, true)
-    }
-
-    /// The answer to a request this thread has sent on a channel others share, or that changes what the kernel records
-    /// when it is answered: being killed doesn't end this wait. Leaving would give the next request this answer, and
-    /// leave the kernel not knowing what was done. The peer closing does end it.
-    #[cfg(feature = "unix")]
-    pub fn read_reply(&self, max_bytes: usize, max_handles: usize, deadline: u64) -> Result<Message, ReadError> {
-        self.read_message(max_bytes, max_handles, deadline, false)
-    }
-
-    #[cfg(feature = "unix")]
-    fn read_message(&self, max_bytes: usize, max_handles: usize, deadline: u64, killable: bool) -> Result<Message, ReadError> {
-        let closed = &self.pair.closed[self.peer()];
-        self.pair.sides[self.side].wait_message(deadline, killable, &GRAPH, |s| match s.queue.front() {
-            Some(m) if m.bytes.len() > max_bytes || m.handles.len() > max_handles => Some(Err(ReadError::TooSmall(m.bytes.len(), m.handles.len()))),
-            Some(_) => {
-                let message = s.queue.pop_front().unwrap();
-                if s.queue.is_empty() { s.queue = VecDeque::new(); self.pair.signals[self.side].set(dross_abi::event::READABLE, 0); }
-                if !self.pair.closed[self.peer()].load(Ordering::Acquire) {
-                    self.pair.signals[self.peer()].set(dross_abi::event::WRITABLE, dross_abi::event::WRITABLE);
-                }
-                Some(Ok(message))
-            },
-            None if closed.load(Ordering::Acquire) => Some(Err(ReadError::PeerClosed)),
-            None => None,
-        }).map_err(ReadError::Wait)?
-    }
-
-    #[cfg(feature = "unix")]
-    pub fn readiness(&self) -> u16 {
-        let readable = self.pair.sides[self.side].with(|s| !s.queue.is_empty());
-        let closed = self.pair.closed[self.peer()].load(Ordering::Acquire);
-        let writable = !closed && self.pair.sides[self.peer()].with(|s| s.queue.len() < CHANNEL_DEPTH);
-        (if readable || closed { 1 } else { 0 }) | (if writable { 4 } else { 0 }) | (if closed { 16 } else { 0 })
     }
 
     /// Signals `bits` on `n` whenever a message arrives at this end or the peer closes (now too, if one waits).
@@ -238,7 +292,10 @@ impl Drop for ChannelEnd {
         let graph = GRAPH.lock();
         let left = self.pair.sides[self.side].with(|s| {
             self.pair.closed[self.side].store(true, Ordering::Release);
-            self.pair.signals[self.peer()].set(dross_abi::event::PEER_CLOSED | dross_abi::event::WRITABLE, dross_abi::event::PEER_CLOSED);
+            self.pair.signals[self.peer()].set(
+                dross_abi::event::PEER_CLOSED | dross_abi::event::WRITABLE,
+                dross_abi::event::PEER_CLOSED,
+            );
             core::mem::take(&mut s.queue)
         });
         drop(graph);
@@ -256,99 +313,479 @@ impl Drop for ChannelEnd {
 /// Scratch allocation failure leaves all queues intact.
 static COLLECTION_REQUESTED: AtomicBool = AtomicBool::new(false);
 static COLLECTING: AtomicBool = AtomicBool::new(false);
-pub fn request_collection() { COLLECTION_REQUESTED.store(true, Ordering::Release); }
-pub fn has_deferred() -> bool { COLLECTION_REQUESTED.load(Ordering::Acquire) && !COLLECTING.load(Ordering::Acquire) }
-pub fn reap_deferred() -> usize { if has_deferred() { collect_cycles() } else { 0 } }
+pub fn has_deferred() -> bool {
+    COLLECTION_REQUESTED.load(Ordering::Acquire) && !COLLECTING.load(Ordering::Acquire)
+}
+pub fn reap_deferred() -> usize {
+    if has_deferred() { collect_cycles() } else { 0 }
+}
 pub fn collect_cycles() -> usize {
     COLLECTION_REQUESTED.store(true, Ordering::Release);
-    if COLLECTING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { return 0; }
+    if COLLECTING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return 0;
+    }
     let mut count = 0;
     for _ in 0..2 {
         COLLECTION_REQUESTED.store(false, Ordering::Release);
         count += collect_once();
-        if !COLLECTION_REQUESTED.load(Ordering::Acquire) { break; }
+        if !COLLECTION_REQUESTED.load(Ordering::Acquire) {
+            break;
+        }
     }
     COLLECTING.store(false, Ordering::Release);
     count
 }
 fn collect_once() -> usize {
-    struct Node { pair: Arc<Pair>, ends: [Option<Arc<ChannelEnd>>; 2], incoming: [usize; 2], marked: [bool; 2] }
-    // Snapshot ownership must be dropped after GRAPH, including every error path.
+    struct Node {
+        pair: Arc<Pair>,
+        ends: [Option<Arc<ChannelEnd>>; 2],
+        incoming: [usize; 2],
+        marked: [bool; 2],
+    }
+    struct MemoryNode {
+        memory: Arc<crate::memory::Memory>,
+        incoming: usize,
+        marked: bool,
+    }
+    // Collector scratch is bounded. On overflow, keep all queues intact.
+    const MAX_MEMORIES: usize = 4096;
+    const MAX_MEMORY_EDGES: usize = 65536;
+    fn memory_id(
+        memories: &mut Vec<MemoryNode>,
+        pointers: &mut Vec<(usize, usize)>,
+        memory: &Arc<crate::memory::Memory>,
+    ) -> Result<usize, ()> {
+        let pointer = Arc::as_ptr(memory) as usize;
+        let position = match pointers.binary_search_by_key(&pointer, |&(p, _)| p) {
+            Ok(position) => return Ok(pointers[position].1),
+            Err(position) => position,
+        };
+        if memories.len() == MAX_MEMORIES {
+            return Err(());
+        }
+        memories.try_reserve(1).map_err(|_| ())?;
+        pointers.try_reserve(1).map_err(|_| ())?;
+        let id = memories.len();
+        pointers.insert(position, (pointer, id));
+        memories.push(MemoryNode {
+            memory: memory.clone(),
+            incoming: 0,
+            marked: false,
+        });
+        Ok(id)
+    }
+    // Snapshots outlive GRAPH even on allocation failure: dropping a Memory
+    // can close one of its lease/pager channels and acquire GRAPH again.
     let mut nodes: Vec<Node> = Vec::new();
+    let mut memories: Vec<MemoryNode> = Vec::new();
     let mut drained: Vec<VecDeque<Message>> = Vec::new();
-    let Some(graph) = GRAPH.try_lock() else { COLLECTION_REQUESTED.store(true, Ordering::Release); return 0 };
+    let Some(graph) = GRAPH.try_lock() else {
+        COLLECTION_REQUESTED.store(true, Ordering::Release);
+        return 0;
+    };
     {
         let mut registry = PAIRS.lock();
         registry.retain(|p| p.strong_count() != 0);
-        if nodes.try_reserve_exact(registry.len()).is_err() { return 0; }
+        if nodes.try_reserve_exact(registry.len()).is_err() {
+            return 0;
+        }
         for weak in registry.iter() {
             if let Some(pair) = weak.upgrade() {
-                let ends = { let ends = pair.ends.lock(); [ends[0].upgrade(), ends[1].upgrade()] };
-                nodes.push(Node { pair, ends, incoming: [0; 2], marked: [false; 2] });
+                let ends = {
+                    let ends = pair.ends.lock();
+                    [ends[0].upgrade(), ends[1].upgrade()]
+                };
+                nodes.push(Node {
+                    pair,
+                    ends,
+                    incoming: [0; 2],
+                    marked: [false; 2],
+                });
             }
         }
     }
     let mut pointers = Vec::new();
+    let mut memory_pointers = Vec::new();
     let mut work = Vec::new();
     if pointers.try_reserve_exact(nodes.len() * 2).is_err()
-        || work.try_reserve_exact(nodes.len() * 2).is_err()
-        || drained.try_reserve_exact(nodes.len() * 2).is_err() { return 0; }
+        || drained.try_reserve_exact(nodes.len() * 2).is_err()
+    {
+        return 0;
+    }
     for (index, node) in nodes.iter().enumerate() {
-        for side in 0..2 { if let Some(end) = &node.ends[side] { pointers.push((Arc::as_ptr(end) as usize, index * 2 + side)); } }
+        for side in 0..2 {
+            if let Some(end) = &node.ends[side] {
+                pointers.push((Arc::as_ptr(end) as usize, index * 2 + side));
+            }
+        }
     }
     pointers.sort_unstable_by_key(|&(pointer, _)| pointer);
-    let find = |end: &Arc<ChannelEnd>| pointers.binary_search_by_key(&(Arc::as_ptr(end) as usize), |&(pointer, _)| pointer).ok().map(|i| pointers[i].1);
+    let find = |end: &Arc<ChannelEnd>| {
+        pointers
+            .binary_search_by_key(&(Arc::as_ptr(end) as usize), |&(pointer, _)| pointer)
+            .ok()
+            .map(|i| pointers[i].1)
+    };
+    let failed = core::cell::Cell::new(false);
+    let edges = core::cell::Cell::new(0usize);
+    let edge = || {
+        let count = edges.get() + 1;
+        edges.set(count);
+        if count > MAX_MEMORY_EDGES {
+            failed.set(true);
+            false
+        } else {
+            true
+        }
+    };
     for index in 0..nodes.len() {
         for side in 0..2 {
             let pair = nodes[index].pair.clone();
             pair.sides[side].with(|state| {
-                for message in &state.queue { for entry in &message.handles {
-                    if let Object::Channel(end) = &entry.object { if let Some(id) = find(end) { nodes[id / 2].incoming[id % 2] += 1; } }
-                } }
+                for message in &state.queue {
+                    for entry in &message.handles {
+                        match &entry.object {
+                            Object::Channel(end) => {
+                                if let Some(id) = find(end) {
+                                    nodes[id / 2].incoming[id % 2] += 1;
+                                }
+                            }
+                            Object::Memory(memory) if edge() => {
+                                match memory_id(&mut memories, &mut memory_pointers, memory) {
+                                    Ok(id) => memories[id].incoming += 1,
+                                    Err(()) => failed.set(true),
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             });
+            if failed.get() {
+                return 0;
+            }
         }
+    }
+    // Count each immutable Memory edge once, regardless of duplicate paths.
+    // External mappings/handles remain roots through their extra strong refs.
+    let mut index = 0;
+    while index < memories.len() {
+        let source = memories[index].memory.clone();
+        source.visit_children(
+            |memory| {
+                if edge() {
+                    match memory_id(&mut memories, &mut memory_pointers, memory) {
+                        Ok(id) => memories[id].incoming += 1,
+                        Err(()) => failed.set(true),
+                    }
+                }
+            },
+            |end| {
+                if edge() {
+                    if let Some(id) = find(end) {
+                        nodes[id / 2].incoming[id % 2] += 1;
+                    }
+                }
+            },
+        );
+        drop(source);
+        if failed.get() {
+            return 0;
+        }
+        index += 1;
+    }
+    let find_memory = |memory: &Arc<crate::memory::Memory>| {
+        let position = memory_pointers
+            .binary_search_by_key(&(Arc::as_ptr(memory) as usize), |&(pointer, _)| pointer)
+            .unwrap();
+        memory_pointers[position].1
+    };
+    let channel_count = nodes.len() * 2;
+    if work
+        .try_reserve_exact(channel_count + memories.len())
+        .is_err()
+    {
+        return 0;
     }
     for (index, node) in nodes.iter_mut().enumerate() {
         for side in 0..2 {
-            if node.ends[side].as_ref().is_some_and(|end| Arc::strong_count(end) > node.incoming[side] + 1) {
-                node.marked[side] = true; work.push(index * 2 + side);
+            if node.ends[side]
+                .as_ref()
+                .is_some_and(|end| Arc::strong_count(end) > node.incoming[side] + 1)
+            {
+                node.marked[side] = true;
+                work.push(index * 2 + side);
             }
         }
     }
+    for (index, node) in memories.iter_mut().enumerate() {
+        if Arc::strong_count(&node.memory) > node.incoming + 1 {
+            node.marked = true;
+            work.push(channel_count + index);
+        }
+    }
     while let Some(id) = work.pop() {
-        let pair = nodes[id / 2].pair.clone();
-        pair.sides[id % 2].with(|state| {
-            for message in &state.queue { for entry in &message.handles {
-                if let Object::Channel(end) = &entry.object { if let Some(next) = find(end) {
-                    if !nodes[next / 2].marked[next % 2] { nodes[next / 2].marked[next % 2] = true; work.push(next); }
-                } }
-            } }
-        });
+        if id < channel_count {
+            let pair = nodes[id / 2].pair.clone();
+            pair.sides[id % 2].with(|state| {
+                for message in &state.queue {
+                    for entry in &message.handles {
+                        match &entry.object {
+                            Object::Channel(end) => {
+                                if let Some(next) = find(end) {
+                                    if !nodes[next / 2].marked[next % 2] {
+                                        nodes[next / 2].marked[next % 2] = true;
+                                        work.push(next);
+                                    }
+                                }
+                            }
+                            Object::Memory(memory) => {
+                                let next = find_memory(memory);
+                                if !memories[next].marked {
+                                    memories[next].marked = true;
+                                    work.push(channel_count + next);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        } else {
+            let source = memories[id - channel_count].memory.clone();
+            let pending = core::cell::RefCell::new(&mut work);
+            source.visit_children(
+                |memory| {
+                    let next = find_memory(memory);
+                    if !memories[next].marked {
+                        memories[next].marked = true;
+                        pending.borrow_mut().push(channel_count + next);
+                    }
+                },
+                |end| {
+                    if let Some(next) = find(end) {
+                        if !nodes[next / 2].marked[next % 2] {
+                            nodes[next / 2].marked[next % 2] = true;
+                            pending.borrow_mut().push(next);
+                        }
+                    }
+                },
+            );
+        }
     }
     let mut count = 0;
     for node in &nodes {
-        for side in 0..2 { if !node.marked[side] {
-            let queue = node.pair.sides[side].with(|state| core::mem::take(&mut state.queue));
-            if !queue.is_empty() {
-                count += queue.len(); drained.push(queue);
-                node.pair.signals[side].set(dross_abi::event::READABLE, 0);
-                if !node.pair.closed[side].load(Ordering::Acquire) {
-                    node.pair.signals[1 - side].set(dross_abi::event::WRITABLE, dross_abi::event::WRITABLE);
+        for side in 0..2 {
+            if !node.marked[side] {
+                let queue = node.pair.sides[side].with(|state| core::mem::take(&mut state.queue));
+                if !queue.is_empty() {
+                    count += queue.len();
+                    drained.push(queue);
+                    node.pair.signals[side].set(dross_abi::event::READABLE, 0);
+                    if !node.pair.closed[side].load(Ordering::Acquire) {
+                        node.pair.signals[1 - side]
+                            .set(dross_abi::event::WRITABLE, dross_abi::event::WRITABLE);
+                    }
                 }
             }
-        } }
+        }
     }
     drop(graph);
     drop(drained);
+    drop(memories);
     drop(nodes);
     {
         let mut registry = PAIRS.lock();
         registry.retain(|p| p.strong_count() != 0);
-        if registry.is_empty() { *registry = Vec::new(); }
-        else if registry.capacity() > 64 && registry.capacity() > registry.len() * 4 {
+        if registry.is_empty() {
+            *registry = Vec::new();
+        } else if registry.capacity() > 64 && registry.capacity() > registry.len() * 4 {
             let mut compact = Vec::new();
-            if compact.try_reserve_exact(registry.len()).is_ok() { compact.extend(registry.iter().cloned()); *registry = compact; }
+            if compact.try_reserve_exact(registry.len()).is_ok() {
+                compact.extend(registry.iter().cloned());
+                *registry = compact;
+            }
         }
     }
     count
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_wait_storage() {
+    struct WakeCount(core::sync::atomic::AtomicUsize);
+    impl sched::Waiter for WakeCount {
+        fn notify(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); }
+    }
+    let account = crate::account::current();
+    let used = account.stats()[0];
+    let heap_used = || crate::heap::stats().1;
+    let pair_account = crate::account::Account::new(1024);
+    // Failure of either receive-list reservation cannot publish a partial pair
+    // or retain its charge, first list, or registry capacity.
+    for fail_after in 0..2 {
+        let heap_before = heap_used();
+        let registry_before = { let pairs = PAIRS.lock(); (pairs.len(), pairs.capacity()) };
+        sched::audit_fail_waiter_reservation(fail_after);
+        let result = ChannelEnd::try_pair_in(pair_account.clone());
+        sched::audit_fail_waiter_reservation(-1);
+        assert!(matches!(result, Err(Error::NoMemory)));
+        assert_eq!(pair_account.stats()[0], 0);
+        assert_eq!(heap_used(), heap_before);
+        assert_eq!({ let pairs = PAIRS.lock(); (pairs.len(), pairs.capacity()) }, registry_before);
+    }
+    let heap_before = heap_used();
+    sched::audit_fail_waiter_reservation(0);
+    let result = Notification::new();
+    sched::audit_fail_waiter_reservation(-1);
+    assert!(matches!(result, Err(Error::NoMemory)));
+    assert_eq!(account.stats()[0], used);
+    assert_eq!(heap_used(), heap_before);
+
+    let count = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
+    let waiter: Arc<dyn sched::Waiter> = count.clone();
+    {
+        let heap_before = heap_used();
+        let notification = Notification::new().unwrap();
+        // The 4096-byte owner reservation covers the actual dynamic storage,
+        // plus its outer object and Arc header when placed in a capability.
+        assert!(heap_used() - heap_before + core::mem::size_of::<Notification>() as u64 + 16 <= 4096);
+        let owner_heap = heap_used();
+        for _ in 0..8 {
+            assert_eq!(notification.poll(&waiter), 0);
+            notification.unpoll(&waiter);
+            assert_eq!(heap_used(), owner_heap);
+            assert_eq!(notification.poll(&waiter), 0);
+            notification.signal(1);
+            assert_eq!(notification.wait(0), Ok(1));
+            assert_eq!(heap_used(), owner_heap);
+        }
+    }
+    assert_eq!(account.stats()[0], used);
+    {
+        let heap_before = heap_used();
+        let registry_before = PAIRS.lock().capacity();
+        let (left, right) = ChannelEnd::try_pair_in(pair_account.clone()).unwrap();
+        let registry_bytes = (PAIRS.lock().capacity() - registry_before) * core::mem::size_of::<Weak<Pair>>();
+        // Registry growth is shared metadata; all pair-owned allocations,
+        // including both preallocated receive lists, fit the existing charge.
+        assert!(heap_used() - heap_before - registry_bytes as u64 <= 1024);
+        assert_eq!(pair_account.stats()[0], 1024);
+        let owner_heap = heap_used();
+        for (sender, receiver) in [(&left, &right), (&right, &left)] {
+            for _ in 0..8 {
+                // Reply queued before a read: no waiter registration occurs.
+                sender.write(Message::new(Vec::new(), Vec::new())).unwrap_or_else(|_| panic!("queue ready reply"));
+                drop(receiver.read(0, 0, 0).unwrap_or_else(|_| panic!("read reply")));
+                assert_eq!(heap_used(), owner_heap);
+                // Read registered before a reply: exercise the same receive
+                // WaitCell list and delivery wakeup as a blocked CAPTURE read.
+                assert_eq!(receiver.pair.sides[receiver.side].poll(&waiter, |_| 0), 0);
+                sender.write(Message::new(Vec::new(), Vec::new())).unwrap_or_else(|_| panic!("queue waited reply"));
+                drop(receiver.read(0, 0, 0).unwrap_or_else(|_| panic!("read reply")));
+                assert_eq!(heap_used(), owner_heap);
+                // A timeout/cancellation must retain exactly the same footprint.
+                assert_eq!(receiver.pair.sides[receiver.side].poll(&waiter, |_| 0), 0);
+                receiver.pair.sides[receiver.side].unregister(&waiter);
+                assert_eq!(heap_used(), owner_heap);
+            }
+        }
+    }
+    collect_cycles();
+    assert_eq!(pair_account.stats()[0], 0);
+    assert_eq!(account.stats()[0], used);
+    assert_eq!(count.0.load(Ordering::Relaxed), 24);
+    crate::println!("ipc: owner-funded waiter allocation failures and wait-history footprints passed");
+}
+
+#[cfg(feature = "audit-test")]
+pub fn audit_test() {
+    audit_wait_storage();
+    use crate::memory::Memory;
+    let account = crate::account::current();
+    let baseline = account.stats()[0];
+    let sponsor = crate::account::Account::new(4096);
+    {
+        let funded = Message::funded(alloc::vec![0; 32], Vec::new(), sponsor.clone()).unwrap();
+        assert_eq!(
+            sponsor.stats()[0],
+            (core::mem::size_of::<Message>() + funded.bytes.capacity()) as u64
+        );
+    }
+    assert_eq!(sponsor.stats()[0], 0);
+    let denied = crate::account::Account::new(0);
+    assert!(Message::funded(Vec::new(), Vec::new(), denied.clone()).is_err());
+    assert_eq!(denied.stats()[0], 0);
+    // A queued Memory owns its receiver through a lease. Wrapping the Memory
+    // in both Slice and View must not hide this otherwise orphaned cycle.
+    let (receiver, sender) = ChannelEnd::try_pair().unwrap();
+    let weak_receiver = Arc::downgrade(&receiver);
+    let backing = Arc::new(Memory::module(0, 4096));
+    let leased = Arc::new(Memory::composed(alloc::vec![backing], Some(receiver.clone())).unwrap());
+    let slice = Arc::new(Memory::sliced(leased, 0, 4096).unwrap());
+    let memory = Arc::new(Memory::composed(alloc::vec![slice], None).unwrap());
+    let weak_memory = Arc::downgrade(&memory);
+    sender
+        .write(Message::new(
+            Vec::new(),
+            alloc::vec![Entry::new(Object::Memory(memory))],
+        ))
+        .unwrap_or_else(|_| panic!("queue lease cycle"));
+    drop(receiver);
+    drop(sender);
+    assert!(collect_cycles() >= 1);
+    assert!(weak_receiver.upgrade().is_none());
+    assert!(weak_memory.upgrade().is_none());
+
+    // An externally held Memory is a real root, even when the same object
+    // occurs repeatedly in queues and as a View child.
+    let (receiver, sender) = ChannelEnd::try_pair().unwrap();
+    let weak_receiver = Arc::downgrade(&receiver);
+    let backing = Arc::new(Memory::module(0, 4096));
+    let memory = Arc::new(Memory::composed(alloc::vec![backing], Some(receiver.clone())).unwrap());
+    let view =
+        Arc::new(Memory::composed(alloc::vec![memory.clone(), memory.clone()], None).unwrap());
+    sender
+        .write(Message::new(
+            Vec::new(),
+            alloc::vec![
+                Entry::new(Object::Memory(memory.clone())),
+                Entry::new(Object::Memory(view))
+            ],
+        ))
+        .unwrap_or_else(|_| panic!("queue rooted lease"));
+    drop(receiver);
+    drop(sender);
+    collect_cycles();
+    let root = weak_receiver
+        .upgrade()
+        .expect("external memory roots receiver");
+    assert_eq!(
+        root.pair.sides[root.side].with(|state| state.queue.len()),
+        1
+    );
+    drop(root);
+    drop(memory);
+    assert!(collect_cycles() >= 1);
+    assert!(weak_receiver.upgrade().is_none());
+
+    // Pager ownership is another Memory->Channel edge, with no resident frame
+    // required to construct or reclaim this cycle.
+    let (pager, sender) = ChannelEnd::try_pair().unwrap();
+    let weak_pager = Arc::downgrade(&pager);
+    let paged = Arc::new(Memory::paged(4096, pager.clone(), 7, crate::account::current()).unwrap());
+    sender
+        .write(Message::new(
+            Vec::new(),
+            alloc::vec![Entry::new(Object::Memory(paged))],
+        ))
+        .unwrap_or_else(|_| panic!("queue pager cycle"));
+    drop(pager);
+    drop(sender);
+    assert!(collect_cycles() >= 1);
+    assert!(weak_pager.upgrade().is_none());
+    assert_eq!(account.stats()[0], baseline);
+    crate::println!("ipc: memory lease/view/pager cycles and external roots passed");
 }

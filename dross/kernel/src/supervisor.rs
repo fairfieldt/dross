@@ -1,0 +1,502 @@
+//! Syscall transport. Unix policy belongs to the server; native calls bypass it.
+use crate::{
+    interrupts::Frame,
+    ipc::{ChannelEnd, Message},
+    object::{Entry, Object},
+    sched,
+};
+use alloc::{sync::Arc, vec::Vec};
+use dross_abi::personality as wire;
+
+pub fn syscall(frame: &mut Frame) -> u64 {
+    {
+        frame.error = frame.rax;
+    }
+    let p = sched::current_process();
+    let endpoint = p.supervisor.lock().clone();
+    let Some(endpoint) = endpoint else {
+        return (-38i64) as u64;
+    };
+    let number = frame.rax;
+    match forward(&p, &endpoint, frame, number, None) {
+        Ok(result) => result,
+        // Never execute the syscall a second time after a transport failure.
+        Err(()) => (-5i64) as u64,
+    }
+}
+fn forward(
+    p: &Arc<crate::process::Process>,
+    endpoint: &ChannelEnd,
+    frame: &mut Frame,
+    number: u64,
+    arguments: Option<[u64; 6]>,
+) -> Result<u64, ()> {
+    let budget = p
+        .service_budget
+        .lock()
+        .clone()
+        .unwrap_or_else(crate::account::current);
+    let (mine, theirs) = ChannelEnd::try_pair_in(budget.clone()).map_err(|_| ())?;
+    let req = wire::Request {
+        number,
+        pid: p.pid() as u64,
+        tid: sched::current().tid as u64,
+        args: arguments.unwrap_or([
+            frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+        ]),
+    };
+    endpoint
+        .write(
+            Message::funded(
+                req.encode().to_vec(),
+                alloc::vec![Entry::new(Object::Channel(theirs))],
+                budget.clone(),
+            )
+            .map_err(|_| ())?,
+        )
+        .map_err(|_| ())?;
+    // Bounded even when a live server stops answering. A private reply channel
+    // prevents late replies from being mistaken for a subsequent syscall.
+    let deadline_ns = crate::time::now_ns().saturating_add(5_000_000_000);
+    let deadline = crate::time::tsc_at_ns(deadline_ns);
+    let mut accepted = false;
+    loop {
+        let reply = mine
+            .read(
+                wire::HEADER_BYTES + wire::MAX_COPY,
+                2,
+                if accepted { u64::MAX } else { deadline },
+            )
+            .map_err(|_| ())?;
+        if !accepted && crate::time::now_ns() >= deadline_ns {
+            return Err(());
+        }
+        let [op, value, address, length] = wire::decode_header(&reply.bytes).ok_or(())?;
+        if !reply.handles.is_empty() && !matches!(op, wire::RESUME | wire::REPLACE) {
+            return Err(());
+        }
+        match op {
+            wire::ACCEPT => {
+                if value != 0
+                    || address != 0
+                    || length != 0
+                    || reply.bytes.len() != wire::HEADER_BYTES
+                {
+                    return Err(());
+                }
+                accepted = true;
+            }
+            wire::EXIT => {
+                if address > 1 || length != 0 || reply.bytes.len() != wire::HEADER_BYTES {
+                    return Err(());
+                }
+                if address == 0 && p.live_threads() > 1 {
+                    sched::current().kill();
+                } else {
+                    p.kill(value as i64);
+                }
+                return Ok(0);
+            }
+            wire::CAPTURE => {
+                if value != 0
+                    || address != 0
+                    || length != 0
+                    || reply.bytes.len() != wire::HEADER_BYTES
+                {
+                    return Err(());
+                }
+                let snapshot =
+                    crate::control::Execution::capture_in(budget.clone()).map_err(|_| ())?;
+                let mut bytes = 0u64.to_le_bytes().to_vec();
+                bytes.extend_from_slice(&crate::control::encode(frame));
+                mine.write(
+                    Message::funded(
+                        bytes,
+                        alloc::vec![
+                            Entry::with_rights(
+                                Object::Execution(Arc::new(snapshot)),
+                                dross_abi::rights::READ
+                                    | dross_abi::rights::EXECUTE
+                                    | dross_abi::rights::DUPLICATE
+                                    | dross_abi::rights::TRANSFER
+                            ),
+                            Entry::new(Object::Process(p.clone())),
+                            Entry::new(Object::Thread(sched::current())),
+                            Entry::new(Object::Account(p.account.clone()))
+                        ],
+                        budget.clone(),
+                    )
+                    .map_err(|_| ())?,
+                )
+                .map_err(|_| ())?;
+            }
+            wire::RESUME | wire::REPLACE => {
+                if (value != 0 && !(op == wire::REPLACE && value == 1))
+                    || address != 0
+                    || length != 23 * 8
+                {
+                    return Err(());
+                }
+                let context =
+                    crate::control::decode(&reply.bytes[wire::HEADER_BYTES..]).map_err(|_| ())?;
+                let mut handles = reply.handles.into_iter();
+                let image = if op == wire::REPLACE {
+                    let image = handles.next().ok_or(())?;
+                    let Object::Process(image_process) = image.object else {
+                        return Err(());
+                    };
+                    if image.rights & (dross_abi::rights::MAP | dross_abi::rights::WRITE)
+                        != (dross_abi::rights::MAP | dross_abi::rights::WRITE)
+                        || Arc::ptr_eq(p, &image_process)
+                    {
+                        return Err(());
+                    }
+                    Some(image_process)
+                } else {
+                    None
+                };
+                let snapshot = if let Some(snapshot) = handles.next() {
+                    let Object::Execution(snapshot_image) = snapshot.object else {
+                        return Err(());
+                    };
+                    if snapshot.rights & dross_abi::rights::EXECUTE == 0 {
+                        return Err(());
+                    }
+                    Some(snapshot_image)
+                } else {
+                    None
+                };
+                if handles.next().is_some() {
+                    return Err(());
+                }
+                // Validate every operand before the atomic execution replacement.
+                if let Some(image) = image {
+                    let (first, second) =
+                        if (Arc::as_ptr(p) as usize) < Arc::as_ptr(&image) as usize {
+                            (p, &image)
+                        } else {
+                            (&image, p)
+                        };
+                    let _first = first.construction().map_err(|_| ())?;
+                    let _second = second.construction().map_err(|_| ())?;
+                    if p.live_threads() != 1 || image.live_threads() != 0 {
+                        return Err(());
+                    }
+                    p.aspace.replace_from(&image.aspace);
+                    sched::current()
+                        .clear_tid
+                        .store(0, core::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(snapshot) = snapshot {
+                    snapshot.restore();
+                }
+                crate::control::apply(frame, &context);
+                if op == wire::REPLACE && value == 1 {
+                    let answer =
+                        Message::funded(0u64.to_le_bytes().to_vec(), Vec::new(), budget.clone())
+                            .map_err(|_| ());
+                    if answer
+                        .and_then(|answer| mine.write(answer).map_err(|_| ()))
+                        .is_err()
+                    {
+                        p.kill(-1);
+                    }
+                }
+                return Ok(frame.rax);
+            }
+            wire::COMPLETE => {
+                if reply.bytes.len() != wire::HEADER_BYTES || address != 0 || length != 0 {
+                    return Err(());
+                }
+                return Ok(value);
+            }
+            wire::READ | wire::WRITE => {
+                if value != 0
+                    || length > wire::MAX_COPY as u64
+                    || reply.bytes.len()
+                        != wire::HEADER_BYTES
+                            + if op == wire::WRITE {
+                                length as usize
+                            } else {
+                                0
+                            }
+                {
+                    return Err(());
+                }
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(8 + length as usize)
+                    .map_err(|_| ())?;
+                bytes.resize(8 + if op == wire::READ { length as usize } else { 0 }, 0);
+                let result = p
+                    .aspace
+                    .with_user(address, length, op == wire::WRITE, |ptr| {
+                        // SAFETY: with_user holds the mapping lock and validates this exact range.
+                        unsafe {
+                            if length == 0 {
+                                return;
+                            }
+                            if op == wire::WRITE {
+                                core::ptr::copy_nonoverlapping(
+                                    reply.bytes[wire::HEADER_BYTES..].as_ptr(),
+                                    ptr,
+                                    length as usize,
+                                );
+                            } else {
+                                core::ptr::copy_nonoverlapping(
+                                    ptr,
+                                    bytes[8..].as_mut_ptr(),
+                                    length as usize,
+                                );
+                            }
+                        }
+                    });
+                if result.is_err() {
+                    bytes.truncate(8);
+                    bytes[..8].copy_from_slice(&(-14i64).to_le_bytes());
+                }
+                mine.write(Message::funded(bytes, Vec::new(), budget.clone()).map_err(|_| ())?)
+                    .map_err(|_| ())?;
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
+/// Move executable interpretation to the native personality. Root resources and
+/// ambient kernel pointers never enter this request.
+pub fn spawn_remote(
+    image: Arc<crate::memory::Memory>,
+    argv: &[u8],
+    envp: &[u8],
+    boot: Option<Entry>,
+    account: Option<Arc<crate::account::Account>>,
+    endpoint: Arc<ChannelEnd>,
+) -> Result<Entry, dross_abi::Error> {
+    use dross_abi::{Error, rights};
+    let account = match account {
+        Some(account) => account,
+        None => crate::account::Account::inherited()?,
+    };
+    let (mine, theirs) = ChannelEnd::try_pair()?;
+    let packed = argv
+        .len()
+        .checked_add(envp.len())
+        .ok_or(Error::InvalidArgs)?;
+    let large = packed + wire::REQUEST_BYTES > dross_abi::MSG_BYTES;
+    let request = wire::Request {
+        number: wire::SPAWN,
+        pid: 0,
+        tid: 0,
+        args: [argv.len() as u64, envp.len() as u64, large as u64, 0, 0, 0],
+    };
+    let mut bytes = request.encode().to_vec();
+    let mut handles = alloc::vec![
+        Entry::new(Object::Channel(theirs)),
+        Entry::with_rights(
+            Object::Memory(image),
+            rights::READ | rights::MAP | rights::TRANSFER
+        ),
+        Entry::with_rights(
+            Object::Account(account.clone()),
+            rights::WRITE | rights::TRANSFER
+        ),
+        Entry::with_rights(
+            Object::Channel(endpoint.clone()),
+            rights::READ | rights::WRITE | rights::TRANSFER
+        )
+    ];
+    if large {
+        let arguments = crate::memory::Memory::anonymous_in(
+            (packed as u64).next_multiple_of(4096),
+            false,
+            false,
+            account,
+        )?;
+        arguments.write(0, argv)?;
+        arguments.write(argv.len() as u64, envp)?;
+        handles.push(Entry::with_rights(
+            Object::Memory(Arc::new(arguments)),
+            rights::READ | rights::MAP | rights::TRANSFER,
+        ));
+    } else {
+        bytes.extend_from_slice(argv);
+        bytes.extend_from_slice(envp);
+    }
+    if let Some(boot) = boot {
+        handles.push(boot);
+    }
+    endpoint
+        .write(Message::new(bytes, handles))
+        .map_err(|(e, _)| e)?;
+    let deadline = crate::time::tsc_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
+    let mut reply = mine.read(8, 1, deadline).map_err(|_| Error::PeerClosed)?;
+    let status = i64::from_le_bytes(
+        reply
+            .bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidArgs)?,
+    );
+    if status != 0 {
+        return Err(Error::from_status(status).unwrap_or(Error::InvalidArgs));
+    }
+    match reply.handles.pop() {
+        Some(entry)
+            if matches!(entry.object, Object::Process(_)) && entry.rights & rights::WAIT != 0 =>
+        {
+            Ok(entry)
+        }
+        _ => Err(Error::WrongType),
+    }
+}
+
+/// Generic supervisor upcall; Unix signal selection and frame construction are
+/// performed by the server using the same stopped-context transport.
+pub fn user_return(frame: &mut Frame) {
+    if !sched::current()
+        .upcall
+        .swap(false, core::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let p = sched::current_process();
+    let endpoint = p.supervisor.lock().clone();
+    let Some(endpoint) = endpoint else {
+        return;
+    };
+    match forward(&p, &endpoint, frame, wire::UPCALL, None) {
+        Ok(_) => {}
+        Err(()) => p.kill(-1),
+    }
+}
+
+static SERVICE: spin::Mutex<Option<Arc<ChannelEnd>>> = spin::Mutex::new(None);
+static SYSTEM: spin::Mutex<Option<Arc<crate::resource::Resource>>> = spin::Mutex::new(None);
+static TABLES: spin::Mutex<Vec<(alloc::string::String, Arc<crate::memory::Memory>, u64)>> =
+    spin::Mutex::new(Vec::new());
+pub fn remember_table(signature: &str, bytes: &[u8]) {
+    if let Ok(memory) = crate::memory::Memory::anonymous(
+        (bytes.len() as u64).next_multiple_of(4096).max(4096),
+        false,
+        false,
+    ) {
+        if memory.write(0, bytes).is_ok() {
+            TABLES.lock().push((
+                alloc::format!("/sys/firmware/acpi/tables/{signature}"),
+                Arc::new(memory),
+                bytes.len() as u64,
+            ));
+        }
+    }
+}
+pub fn service() -> Option<Arc<ChannelEnd>> {
+    SERVICE.lock().clone()
+}
+pub fn adapter(
+    endpoint: &ChannelEnd,
+    number: u64,
+    args: [u64; 6],
+    body: &[u8],
+    mut handles: Vec<Entry>,
+) -> Result<Message, dross_abi::Error> {
+    use dross_abi::Error;
+    let (mine, theirs) = ChannelEnd::try_pair()?;
+    let caller = sched::current_process();
+    let (pid, tid) = if number == wire::HANDLE_FD {
+        (caller.pid() as u64, sched::current().tid as u64)
+    } else {
+        (0, 0)
+    };
+    let request = wire::Request {
+        number,
+        pid,
+        tid,
+        args,
+    };
+    let mut bytes = request.encode().to_vec();
+    bytes.extend_from_slice(body);
+    if bytes.len() > dross_abi::MSG_BYTES {
+        return Err(Error::InvalidArgs);
+    }
+    if matches!(
+        number,
+        wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH
+    ) {
+        let system = SYSTEM.lock().clone().ok_or(Error::AccessDenied)?;
+        handles.push(Entry::with_rights(
+            Object::Resource(system),
+            dross_abi::rights::WRITE | dross_abi::rights::TRANSFER,
+        ));
+    }
+    handles.insert(0, Entry::new(Object::Channel(theirs)));
+    endpoint
+        .write(Message::new(bytes, handles))
+        .map_err(|(e, _)| e)?;
+    let deadline = crate::time::tsc_at_ns(crate::time::now_ns().saturating_add(30_000_000_000));
+    mine.read(8, 1, deadline).map_err(|_| Error::PeerClosed)
+}
+pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
+    Ok(i64::from_le_bytes(
+        reply
+            .bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| dross_abi::Error::InvalidArgs)?,
+    ))
+}
+pub fn register(
+    endpoint: Arc<ChannelEnd>,
+    system: Arc<crate::resource::Resource>,
+) -> Result<(), dross_abi::Error> {
+    *SYSTEM.lock() = Some(system);
+    {
+        let mut service = SERVICE.lock();
+        if service.as_ref().is_some_and(|s| !s.peer_closed()) {
+            return Err(dross_abi::Error::Busy);
+        }
+        *service = Some(endpoint.clone());
+    }
+    let tables = TABLES.lock().clone();
+    for (path, memory, length) in tables {
+        let reply = adapter(
+            &endpoint,
+            wire::PUBLISH,
+            [path.len() as u64, length, 0, 0, 0, 0],
+            path.as_bytes(),
+            alloc::vec![Entry::with_rights(
+                Object::Memory(memory),
+                dross_abi::rights::READ
+                    | dross_abi::rights::MAP
+                    | dross_abi::rights::TRANSFER
+                    | dross_abi::rights::DUPLICATE
+            )],
+        )?;
+        let status = adapter_status(&reply)?;
+        if status != 0 {
+            return Err(
+                dross_abi::Error::from_status(status).unwrap_or(dross_abi::Error::InvalidArgs)
+            );
+        }
+    }
+    Ok(())
+}
+/// Architectural exceptions are reported as generic stopped-context events.
+pub fn fault(frame: &mut Frame, address: u64) -> bool {
+    let p = sched::current_process();
+    let endpoint = p.supervisor.lock().clone();
+    let Some(endpoint) = endpoint else {
+        return false;
+    };
+    match forward(
+        &p,
+        &endpoint,
+        frame,
+        wire::FAULT,
+        Some([frame.vector, frame.error, address, 0, 0, 0]),
+    ) {
+        Ok(_) => {}
+        _ => p.kill(-1000 - frame.vector as i64),
+    }
+    true
+}

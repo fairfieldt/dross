@@ -92,10 +92,10 @@ compiled for Linux can use the compatibility environment.
 A library can implement source compatibility for programs rebuilt against it.
 It cannot intercept every syscall issued by an existing Linux executable. Binary
 compatibility therefore needs a kernel entry bridge or an equivalent execution
-mechanism. The intended bridge forwards supported calls to the selected userspace
-subsystem and safely resumes the caller with the result. This forwarding
-mechanism does not exist yet; Linux syscall dispatch currently runs in
-`kernel/src/linux/`.
+mechanism. The implemented bridge in `kernel/src/supervisor.rs` forwards enrolled
+processes' calls to `user/unixd/`, which owns Linux syscall dispatch and Unix policy.
+The kernel validates memory and execution capabilities when resuming the caller
+or atomically replacing its address space. It contains no Linux dispatch fallback.
 
 The subsystem receives authority over its enrolled processes and their delegated
 resources. It does not receive unrestricted access to all processes or to the

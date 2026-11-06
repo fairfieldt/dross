@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -79,9 +80,9 @@ def terminate_group(process):
     process.wait()
 
 
-def execute(command, cwd, env, log, timeout):
+def execute(command, cwd, env, log, timeout, append=False):
     started = time.monotonic()
-    with log.open('wb') as stream:
+    with log.open('ab' if append else 'wb') as stream:
         try:
             process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stream,
                                        stderr=subprocess.STDOUT, start_new_session=True)
@@ -108,10 +109,44 @@ def execute(command, cwd, env, log, timeout):
     return {'status': status, 'exit_code': code, 'seconds': round(time.monotonic() - started, 3)}
 
 
+def remote_native(command, cwd, env, log, timeout, host, remote):
+    """Build the snapshot locally, then boot only its private ESP on a KVM host."""
+    for name in ['qemu.log', 'hang.json']:
+        (cwd/'target'/name).unlink(missing_ok=True)
+    result = execute(command, cwd, {**env, 'BUILD_ONLY': '1'}, log, timeout)
+    if result['status'] != 'pass':
+        return result
+    build_seconds = result['seconds']
+    ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', host]
+    def transfer(arguments):
+        arguments.insert(1, '--rsync-path=nice -n 19 ionice -c 3 rsync')
+        subprocess.run(arguments, check=True, timeout=120, stdout=subprocess.DEVNULL)
+    transfer(['rsync', '-a', '--delete', str(cwd/'target/esp')+'/', f'{host}:{remote}/target/esp/'])
+    transfer(['rsync', '-a', str(cwd/'run-qemu.sh'), f'{host}:{remote}/run-qemu.sh'])
+    transfer(['rsync', '-a', str(cwd/'stability/watch.py'), f'{host}:{remote}/stability/watch.py'])
+    subprocess.run(ssh+[f'rm -f {remote}/target/qemu.log {remote}/target/hang.json {remote}/target/monitor.sock'],
+                   check=True, timeout=15)
+    boot = ['nice', '-n', '19', 'ionice', '-c', '3', 'env', 'PREBUILT=1']
+    boot += [f'{name}={env[name]}' for name in ['SMP', 'MEM', 'TIMEOUT']]
+    boot += ['bash', './run-qemu.sh']
+    remote_command = f'cd {shlex.quote(remote)} && exec '+shlex.join(boot)
+    result = execute(ssh+[remote_command], cwd, env, log, timeout, append=True)
+    result.update(seconds=round(build_seconds+result['seconds'], 3), build_seconds=build_seconds,
+                  qemu_host=host, remote_command=remote_command)
+    # Preserve diagnostic artifacts from a failed boot too. The remote watchdog
+    # bounds QEMU independently if this controller or its SSH connection dies.
+    for name in ['qemu.log', 'hang.json']:
+        exists = subprocess.run(ssh+[f'test -f {remote}/target/{name}'], timeout=15)
+        if exists.returncode == 0:
+            transfer(['rsync', '-a', f'{host}:{remote}/target/{name}', str(cwd/'target'/name)])
+    return result
+
+
 def plan(suite):
     # Commands always run with dross as cwd, selecting its freestanding config.
     steps = [
         ('host-core', ['cargo', 'test', '--locked', '-p', 'acpi-tables', '-p', 'pmm']),
+        ('host-unixd', ['cargo', 'test', '--locked', '-p', 'dross-unixd', '--no-default-features', '--lib']),
         ('host-ethernet', ['cargo', 'test', '--locked', '--manifest-path', 'unix/Cargo.toml', '-p', 'oscar-ethernet']),
         ('host-desktop', ['cargo', 'test', '--locked', '--manifest-path', 'desktop/Cargo.toml', '-p', 'oscar-desktop', '-p', 'oscar-chat']),
     ]
@@ -120,6 +155,9 @@ def plan(suite):
     if suite == 'host':
         return steps
     steps.append(('build-linux', ['./build-linux.sh']))
+    steps.append(('build-log-reader', ['rustc', '--edition=2024', '--target', 'x86_64-unknown-linux-musl',
+                                      '-C', 'opt-level=2', '-C', 'linker=rust-lld', '-C', 'link-self-contained=yes',
+                                      'stability/log-reader.rs', '-o', 'target/linux/log-reader']))
     for features in ['', 'audit-test']:
         for cpus in [1, 4]:
             name = f'native-{features or "normal"}-smp{cpus}'
@@ -129,6 +167,9 @@ def plan(suite):
         steps.append((f'native-soak-smp{cpus}', ['./run-qemu.sh'],
                       {'KERNEL_FEATURES': 'audit-test', 'SMP': str(cpus), 'INIT_CONF': 'stability/soak-init.conf'},
                       ['target/qemu.log', 'target/hang.json', 'target/esp']))
+    steps.append(('native-soak-log-reader-smp4', ['./run-qemu.sh'],
+                  {'KERNEL_FEATURES': 'audit-test', 'SMP': '4', 'INIT_CONF': 'stability/soak-log-init.conf'},
+                  ['target/qemu.log', 'target/hang.json', 'target/esp']))
     if suite == 'full':
         steps.append(('build-unix', [sys.executable, 'unix/build.py']))
         for cpus in [1, 4]:
@@ -184,11 +225,32 @@ def check_memory(samples, epochs=12):
 
 
 def check_required(name, directory, result):
+    active_log = name == 'native-soak-log-reader-smp4'
     if name.startswith('native-soak-'):
-        samples = memory_samples((directory / 'output.log').read_text(errors='replace'))
+        output = (directory / 'output.log').read_text(errors='replace')
+        samples = memory_samples(output)
         write_json(directory / 'memory.json', samples)
         result['memory'] = samples
-        error = check_memory(samples)
+        error = check_memory(samples, epochs=None if active_log else 12)
+        if not error and active_log:
+            match = re.search(r'timed churn passed epochs=(\d+) measured_workers=(\d+) elapsed_ms=(\d+) requested_ms=(\d+)', output)
+            if not match:
+                error = 'Missing timed churn completion with active log reader'
+            else:
+                epochs, workers, elapsed, requested = map(int, match.groups())
+                if epochs != samples[-1]['epoch'] or workers != epochs * 32 or elapsed < 30000 or requested != 30000:
+                    error = 'Invalid timed churn completion with active log reader'
+                else:
+                    heartbeats = list(re.finditer(r'log-reader: active records=(\d+)', output))
+                    first_epoch = output.find('stability: sample epoch=0 ')
+                    final_epoch = output.rfind(f'stability: sample epoch={epochs} ')
+                    ready = output.find('log-reader: ready')
+                    if (not 0 <= ready < first_epoch or len(heartbeats) < 2
+                        or int(heartbeats[-1][1]) <= int(heartbeats[0][1])
+                        or not any(heartbeat.start() < first_epoch for heartbeat in heartbeats)
+                        or not any(heartbeat.start() > final_epoch for heartbeat in heartbeats)
+                        or re.search(r'log-reader:.*panicked', output)):
+                        error = 'Log reader did not remain active throughout timed churn'
         if result['status'] == 'pass' and error:
             result.update(status='fail', error=error)
     if result['status'] != 'pass':
@@ -200,6 +262,7 @@ def check_required(name, directory, result):
                     'selftest: ok   recovery: 8 failed launches preserve bootstrap and successful children reclaim account']
         required.append('selftest: ok   recovery: 4 exhausted IPC admission cycles preserve ownership and recover')
         if 'audit-test' in name or name.startswith('native-soak-'):
+            required.append('ipc: owner-funded waiter allocation failures and wait-history footprints passed')
             required.append('recovery: all 4 page-table allocation failures roll back and retry')
             required.append('memory: stack table reclamation preserves neighbors and retries all 5 allocation failures')
             required.extend([
@@ -211,7 +274,8 @@ def check_required(name, directory, result):
             'race: controlled event-rearm schedules deliver exactly once',
             'race: controlled exit/wait schedules retain exit status'])
         if name.startswith('native-soak-'):
-            required.append('stability: bounded churn passed epochs=12 measured_workers=384 warmup_workers=16')
+            required.append('stability: timed churn passed' if active_log else
+                            'stability: bounded churn passed epochs=12 measured_workers=384 warmup_workers=16')
     if required:
         output = (directory / 'output.log').read_text(errors='replace')
         missing = [text for text in required if text not in output]
@@ -223,7 +287,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--suite', choices=['host', 'qemu', 'full'], default='full')
     parser.add_argument('--out', type=Path, help='New evidence directory (default: results/stability/UTC timestamp)')
+    parser.add_argument('--qemu-host', help='Build locally and boot native ESPs in a private directory on this SSH host')
     args = parser.parse_args()
+    if args.qemu_host and not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*', args.qemu_host):
+        parser.error('--qemu-host must be a hostname')
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     out = (args.out or ROOT / 'results/stability' / stamp).resolve()
     # Source inventory must never recursively ingest a prior validation snapshot.
@@ -247,6 +314,14 @@ def main():
         report['head'] = snapshot(ROOT, work, out)
         report['source_sha256'] = digest(out / 'source.tar.gz')
         (out / 'git-status.txt').write_bytes(subprocess.check_output(['git', 'status', '--short'], cwd=ROOT))
+        remote = '/tmp/'+work.name+'-native'
+        if args.qemu_host:
+            subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', args.qemu_host,
+                            f'test ! -e {remote} && mkdir -p {remote}/target {remote}/stability'],
+                           check=True, timeout=15)
+            report.update(qemu_host=args.qemu_host, remote_work=remote)
+            execute(['ssh', args.qemu_host, 'qemu-system-x86_64 --version'], work/'dross', env,
+                    out/'version-qemu-remote.log', 15)
         versions = [('rustc', ['rustc', '-Vv']), ('cargo', ['cargo', '-V']), ('zig', ['zig', 'version']),
                     ('qemu', ['qemu-system-x86_64', '--version']), ('cc', ['cc', '--version']),
                     ('python', [sys.executable, '--version'])]
@@ -266,7 +341,11 @@ def main():
             report['steps'].append(step)
             write_json(out / 'result.json', report)
             print(f'Running {name}; {directory / "output.log"}', flush=True)
-            step.update(execute(command, work / 'dross', {**env, **overrides}, directory / 'output.log', 1800))
+            if args.qemu_host and name.startswith('native-'):
+                step.update(remote_native(command, work/'dross', {**env, **overrides}, directory/'output.log',
+                                          1800, args.qemu_host, remote))
+            else:
+                step.update(execute(command, work / 'dross', {**env, **overrides}, directory / 'output.log', 1800))
             check_required(name, directory, step)
             step['artifacts'] = evidence(work / 'dross', artifacts, directory / 'artifacts')
             # Optional transcripts depend on which failure path was reached, but

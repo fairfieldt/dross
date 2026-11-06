@@ -11,7 +11,7 @@ use dross_rt::{println, sys, Handle};
 dross_rt::main!(main);
 
 fn main(boot: Handle) -> i32 {
-    let b = Bootstrap::read(boot).expect("bootstrap");
+    let mut b = Bootstrap::read(boot).expect("bootstrap");
     let names: alloc::vec::Vec<_> = b.handles.iter().map(|(n, _)| n.as_str()).collect();
     println!("started with {}", names.join(" "));
     let system = b.handle("resource/system").expect("system resource");
@@ -24,8 +24,17 @@ fn main(boot: Handle) -> i32 {
     let all: alloc::vec::Vec<alloc::vec::Vec<&str>> =
         conf.lines().map(|l| l.split_whitespace().collect::<alloc::vec::Vec<_>>()).filter(|w| w.first().is_some_and(|f| !f.starts_with('#'))).collect();
     let lines: alloc::vec::Vec<&alloc::vec::Vec<&str>> = all.iter().filter(|w| matches!(w[0], "start" | "check" | "native" | "native-check")).collect();
-    // `channel NAME` makes a channel; `@NAME=HANDLE` on a start or check line gives that program the next end of
-    // it as bootstrap handle HANDLE (so a driver and its client can be connected, e.g. ethd and netd).
+    // Install the Unix service before any Linux process starts.
+    if b.handle("module/unixd").is_some() {
+        let image = b.handle("module/unixd").expect("personality: missing unixd");
+        let (client, server) = sys::channel_create().expect("personality channel");
+        let mut seed = Builder::default().handle("service", server).handle("resource/system", sys::dup(system, rights::READ | rights::WRITE | rights::TRANSFER | rights::DUPLICATE).expect("system")).value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+        if let Some(rootfs) = b.handle("module/rootfs.tar") { seed = seed.handle("rootfs", sys::dup(rootfs, rights::READ | rights::MAP | rights::TRANSFER).expect("rootfs")); }
+        bootstrap::spawn(image, "unixd", seed, u64::MAX).expect("start unixd");
+        sys::raw(dross_abi::sys::PERSONALITY_REGISTER, [system.0 as u64,client.0 as u64,0,0,0,0]).expect("register unixd");
+        b.handles.push(("personality".into(), client));
+    }
+    // Named channel ends wire independently started services and clients.
     let mut channels: Channels = alloc::vec::Vec::new();
     for w in all.iter().filter(|w| w[0] == "channel" && (2..=3).contains(&w.len())) {
         let senders = w.get(2).map_or(Some(1), |s| s.parse::<usize>().ok());
@@ -52,7 +61,7 @@ fn main(boot: Handle) -> i32 {
             None => { println!("init.conf: invalid {} resource {}", w[0], w[1]); ok = false; }
         }
     }
-    // `mount NAME PATH`: a channel whose one end serves a filesystem at PATH (Unix kernels); the other
+    // `mount NAME PATH`: a channel whose one end serves a filesystem at PATH (Unix service); the other
     // end goes to the filesystem server as `@NAME=service`.
     for w in all.iter().filter(|w| w[0] == "mount" && w.len() == 3) {
         let (kernel_end, server_end) = sys::channel_create().unwrap();
@@ -69,13 +78,13 @@ fn main(boot: Handle) -> i32 {
         channels.push((w[1], alloc::vec![server_end]));
         roots.push((w[1], kernel_end));
     }
-    // `netservice NAME`: a channel whose one end becomes the kernel's network service (Unix kernels); the other
+    // `netservice NAME`: a channel whose one end becomes the Unix network service (Unix service); the other
     // end goes to the network stack as `@NAME=service`.
     for w in all.iter().filter(|w| w[0] == "netservice" && w.len() == 2) {
         let (kernel_end, stack_end) = sys::channel_create().unwrap();
         match sys::unix_net_register(system, kernel_end) {
             Ok(()) => channels.push((w[1], alloc::vec![stack_end])),
-            Err(e) => println!("init.conf: netservice {}: {e:?} (a kernel without the unix feature?)", w[1]),
+            Err(e) => println!("init.conf: netservice {}: {e:?} (is unixd running?)", w[1]),
         }
     }
 
@@ -505,7 +514,10 @@ fn launch(b: &Bootstrap, args: &Args, pci: Option<Handle>) -> Option<Handle> {
     let img = image(b, argv[0])?;
     let boot = builder(args, pci).send().ok()?;
     let env = ["DROSS_BOOTSTRAP=1", "RUST_BACKTRACE=0", "PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/root", "TERM=xterm"];
-    match sys::spawn_linux(img, &argv, &env, Some(boot)) {
+    let process = if let Some(endpoint) = b.handle("personality") {
+        sys::spawn_linux_served(endpoint, img, &argv, &env, Some(boot), None)
+    } else { sys::spawn_linux(img, &argv, &env, Some(boot)) };
+    match process {
         Ok(p) => Some(p),
         Err(e) => {
             println!("{}: {e:?}", argv.join(" "));

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from run import check_memory
+from hardware import baseline_inputs
 
 
 def sha(path):
@@ -38,22 +38,12 @@ def main():
     report = json.loads((base / 'result.json').read_text())
     if report.get('status') != 'pass':
         parser.error('baseline suite must have completed successfully; partial or failed cohorts cannot be staged')
-    if args.duration_ms and report.get('suite') != 'full':
-        parser.error('timed hardware soak requires a passing full suite')
+    try:
+        report, posix_checks = baseline_inputs(base)
+    except (ValueError, OSError, KeyError) as error:
+        parser.error(str(error))
     name = 'native-soak-smp4'
-    step = next((s for s in report['steps'] if s['name'] == name), None)
-    if not step or step['status'] != 'pass':
-        parser.error('baseline must contain a passing native-soak-smp4 step')
-    memory_error = check_memory(step.get('memory', []))
-    if memory_error:
-        parser.error('baseline fails current reclamation gate: ' + memory_error)
-    for item in step['artifacts']:
-        path = base / name / 'artifacts' / item['path']
-        if sha(path) != item['sha256']:
-            parser.error(f'artifact hash mismatch: {path}')
     archive = base / 'source.tar.gz'
-    if sha(archive) != report['source_sha256']:
-        parser.error('source archive hash mismatch')
     esp = base / name / 'artifacts/target/esp'
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -86,6 +76,7 @@ def main():
                   'receiver_ip': str(args.receiver_ip), 'receiver_mac': args.receiver_mac,
                   'port': args.port, 'efi_sha256': sha(out / 'image/BOOTX64.EFI')}
     provenance['duration_ms'] = args.duration_ms
+    provenance['posix_checks'] = posix_checks
     provenance['stager_sha256'] = hashlib.sha256(stager).hexdigest()
     (out / 'inputs.json').write_text(json.dumps(provenance, indent=2) + '\n')
     print(out / 'image/BOOTX64.EFI')

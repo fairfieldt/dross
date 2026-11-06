@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use dross_abi::{vm, Error, USER_TOP};
+use dross_abi::{Error, USER_TOP, vm};
 use spin::Mutex;
 
 use crate::memory::Memory;
@@ -14,14 +14,19 @@ use crate::object::{Entry, HandleTable};
 use crate::paging::AddressSpace;
 use crate::sched::{self, Thread, WaitCell};
 
+static ALL: Mutex<Vec<Weak<Process>>> = Mutex::new(Vec::new());
+
 const STACK_SIZE: u64 = 1 << 20;
 const STACK_TOP: u64 = 0x0000_7fff_ffff_0000;
 
 pub struct Process {
     pub name: String,
+    pub supervisor: Mutex<Option<Arc<crate::ipc::ChannelEnd>>>,
+    pub service_budget: Mutex<Option<Arc<crate::account::Account>>>,
     pub aspace: AddressSpace,
     pub handles: Mutex<HandleTable>,
     threads: Mutex<Vec<Weak<Thread>>>,
+    construction: WaitCell<bool>,
     /// Read and changed only while `threads` is locked, alongside publication.
     dying: AtomicBool,
     live: AtomicU32,
@@ -32,9 +37,7 @@ pub struct Process {
     pub exit: WaitCell<Option<i64>>,
     pub signals: Arc<crate::events::Signals>,
     code: Mutex<Option<i64>>,
-    /// Linux programs' state (fds, signal dispositions); None for dross programs.
-    pub linux: Option<crate::linux::Linux>,
-    /// The first thread's id (Linux `getpid`).
+    /// Stable identity assigned when the first thread is published.
     pid: AtomicU32,
     /// The I/O ports this process may use (one bit per port, clear = allowed), if any.
     pub ioports: Mutex<Option<Box<[u8; 8192]>>>,
@@ -43,59 +46,44 @@ pub struct Process {
     started_ns: AtomicU64,
 }
 
-/// Every process that has started, for /proc.
-#[cfg(feature = "unix")]
-static ALL: Mutex<Vec<Weak<Process>>> = Mutex::new(Vec::new());
-/// Those still with a thread, or a parent yet to reap them.
-#[cfg(feature = "unix")]
-pub fn all() -> Vec<Arc<Process>> {
-    let mut all = ALL.lock();
-    all.retain(|p| p.strong_count() != 0);
-    all.iter().filter_map(Weak::upgrade).collect()
-}
-
 impl Process {
     pub fn new(name: &str) -> Result<Arc<Process>, Error> {
         Self::new_in(name, crate::account::Account::inherited()?)
     }
 
-    pub fn new_in(name: &str, account: Arc<crate::account::Account>) -> Result<Arc<Process>, Error> {
-        Self::create(name, None, account)
+    pub fn new_in(
+        name: &str,
+        account: Arc<crate::account::Account>,
+    ) -> Result<Arc<Process>, Error> {
+        Self::create(name, account)
     }
 
-    pub fn new_linux(name: &str) -> Result<Arc<Process>, Error> {
-        Self::new_linux_in(name, crate::account::Account::inherited()?)
+    pub fn live_threads(&self) -> u32 {
+        self.live.load(Ordering::Acquire)
     }
-
-    pub fn new_linux_in(name: &str, account: Arc<crate::account::Account>) -> Result<Arc<Process>, Error> {
-        Self::create(name, Some(crate::linux::Linux::new(name)), account)
+    pub fn add_cpu_tsc(&self, tsc: u64) {
+        self.cpu_tsc.fetch_add(tsc, Ordering::Relaxed);
     }
-
-    #[cfg(feature = "unix")]
-    pub fn live_threads(&self) -> u32 { self.live.load(Ordering::Acquire) }
-    pub fn add_cpu_tsc(&self, tsc: u64) { self.cpu_tsc.fetch_add(tsc, Ordering::Relaxed); }
-    pub fn cpu_tsc(&self) -> u64 { self.cpu_tsc.load(Ordering::Relaxed) }
-    pub fn started_ns(&self) -> u64 { self.started_ns.load(Ordering::Relaxed) }
-    /// R, S, T or Z, as in /proc.
-    #[cfg(feature = "unix")]
-    pub fn state_letter(&self) -> char {
-        if self.live_threads() == 0 { return 'Z'; }
-        if self.linux.is_some() && crate::linux::unix::state(self).stopped.with(|s| *s) { return 'T'; }
-        if self.threads.lock().iter().filter_map(Weak::upgrade).any(|t| t.runnable()) { 'R' } else { 'S' }
+    pub fn cpu_tsc(&self) -> u64 {
+        self.cpu_tsc.load(Ordering::Relaxed)
     }
-
+    pub fn started_ns(&self) -> u64 {
+        self.started_ns.load(Ordering::Relaxed)
+    }
     pub fn pid(&self) -> u32 {
         self.pid.load(Ordering::Relaxed)
     }
 
-    fn create(name: &str, linux: Option<crate::linux::Linux>, account: Arc<crate::account::Account>) -> Result<Arc<Process>, Error> {
-        Ok(Arc::new(Process {
-            linux,
+    fn create(name: &str, account: Arc<crate::account::Account>) -> Result<Arc<Process>, Error> {
+        let p = Arc::new(Process {
+            supervisor: Mutex::new(None),
+            service_budget: Mutex::new(None),
             pid: AtomicU32::new(0),
             name: String::from(name),
             aspace: AddressSpace::new_in(account.clone())?,
             handles: Mutex::new(HandleTable::new(account.clone())),
             threads: Mutex::new(Vec::new()),
+            construction: WaitCell::new(false),
             dying: AtomicBool::new(false),
             live: AtomicU32::new(0),
             cpu_tsc: AtomicU64::new(0),
@@ -106,21 +94,46 @@ impl Process {
             signals: crate::events::Signals::new(0),
             code: Mutex::new(None),
             ioports: Mutex::new(None),
-        }))
+        });
+        let mut all = ALL.lock();
+        all.retain(|p| p.strong_count() != 0);
+        all.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        all.push(Arc::downgrade(&p));
+        Ok(p)
     }
 
-    pub fn add_thread(&self, t: &Arc<Thread>) -> Result<(), Error> {
+    pub fn construction(&self) -> Result<Construction<'_>, Error> {
+        self.construction
+            .wait(u64::MAX, |busy| {
+                if *busy {
+                    None
+                } else {
+                    *busy = true;
+                    Some(())
+                }
+            })
+            .map_err(|_| Error::PeerClosed)?;
+        Ok(Construction(&self.construction))
+    }
+    pub fn add_thread_with(
+        &self,
+        t: &Arc<Thread>,
+        prepare: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut v = self.threads.lock();
-        if self.dying.load(Ordering::Relaxed) { return Err(Error::PeerClosed); }
+        if self.dying.load(Ordering::Relaxed) {
+            return Err(Error::PeerClosed);
+        }
         v.retain(|w| w.strong_count() > 0);
         v.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        if self.pid.compare_exchange(0, t.tid, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            self.started_ns.store(crate::time::now_ns(), Ordering::Relaxed);
-            #[cfg(feature = "unix")]
-            if let Some(process) = &t.process {
-                let mut all = ALL.lock();
-                if all.try_reserve(1).is_ok() { all.push(Arc::downgrade(process)); }
-            }
+        prepare()?;
+        if self
+            .pid
+            .compare_exchange(0, t.tid, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.started_ns
+                .store(crate::time::now_ns(), Ordering::Relaxed);
         }
         self.live.fetch_add(1, Ordering::AcqRel);
         self.stopping.fetch_add(1, Ordering::AcqRel);
@@ -132,39 +145,33 @@ impl Process {
         let last = {
             let _threads = self.threads.lock();
             let last = self.live.fetch_sub(1, Ordering::AcqRel) == 1;
-            if last { self.dying.store(true, Ordering::Relaxed); }
+            if last {
+                self.dying.store(true, Ordering::Relaxed);
+            }
             last
         };
         if last {
-            #[cfg(feature = "unix")]
-            crate::linux::unix::locks::process_gone(self.pid());
             let dropped = self.handles.lock().clear();
             drop(dropped);
             crate::ipc::collect_cycles();
-            if let Some(l) = &self.linux {
-                l.files.release_all();
-            }
         }
     }
 
     /// Called only after a dead thread has switched to another stack and address space.
     pub fn thread_stopped(&self) {
-        if self.stopping.fetch_sub(1, Ordering::AcqRel) == 1 && self.live.load(Ordering::Acquire) == 0 {
+        if self.stopping.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.live.load(Ordering::Acquire) == 0
+        {
             self.aspace.clear();
             let threads = core::mem::take(&mut *self.threads.lock());
             drop(threads);
             self.ioports.lock().take();
-            #[cfg(feature = "unix")]
-            if self.linux.is_some() {
-                let state = crate::linux::unix::state(self);
-                state.ctty.lock().take();
-                let children = state.children.with(core::mem::take);
-                drop(children);
-            }
             let code = self.code.lock().unwrap_or(0);
-            self.exit.update(|c| { *c = Some(code); self.signals.set(dross_abi::event::EXITED, dross_abi::event::EXITED); });
-            #[cfg(feature = "unix")]
-            crate::linux::unix::exited(self);
+            self.exit.update(|c| {
+                *c = Some(code);
+                self.signals
+                    .set(dross_abi::event::EXITED, dross_abi::event::EXITED);
+            });
         }
     }
 
@@ -181,38 +188,25 @@ impl Process {
         loop {
             let thread = {
                 let threads = self.threads.lock();
-                let Some(thread) = threads.get(index) else { break };
+                let Some(thread) = threads.get(index) else {
+                    break;
+                };
                 thread.upgrade()
             };
-            if let Some(thread) = thread { thread.kill(); }
+            if let Some(thread) = thread {
+                thread.kill();
+            }
             index += 1;
         }
     }
 
-    /// Wakes every thread, and gets any running on another CPU back into the kernel.
-    #[cfg(feature = "unix")]
-    pub fn wake_threads(&self) {
-        let threads: Vec<_> = self.threads.lock().iter().filter_map(Weak::upgrade).collect();
-        for t in threads {
-            sched::wake(&t);
-            sched::kick(&t);
-        }
-    }
-
-    /// The first thread still here.
-    #[cfg(feature = "unix")]
-    pub fn first_thread(&self) -> Option<Arc<Thread>> {
-        self.threads.lock().iter().find_map(Weak::upgrade).filter(|t| !t.killed())
-    }
-
-    #[cfg(feature = "unix")]
-    pub fn thread_with_tid(&self, tid: u32) -> Option<Arc<Thread>> {
-        self.threads.lock().iter().filter_map(Weak::upgrade).find(|t| t.tid == tid && !t.killed())
-    }
-
-    #[cfg(feature = "unix")]
     pub fn kill_other_threads(&self, me: &Arc<Thread>) {
-        let threads: Vec<_> = self.threads.lock().iter().filter_map(Weak::upgrade).collect();
+        let threads: Vec<_> = self
+            .threads
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
         for t in threads {
             if !Arc::ptr_eq(&t, me) {
                 t.kill();
@@ -241,10 +235,52 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 
 /// Loads the ELF executable in `image` into a new process, gives it `bootstrap` as handle 1 and starts its
 /// first thread on `cpu`.
-pub fn spawn(name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>) -> Result<Arc<Process>, Error> {
+/// Live task metadata only; callers do not gain authority over the selected task.
+pub fn snapshot_after(after: u64) -> Option<dross_abi::task::Snapshot> {
+    let p = {
+        let all = ALL.lock();
+        all.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|p| p.pid() as u64 > after && p.live_threads() != 0)
+            .min_by_key(|p| p.pid())?
+    };
+    let (virtual_bytes, mapped_bytes) = p.aspace.sizes();
+    let runnable = p
+        .threads
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|t| t.runnable());
+    let mut name = [0; 32];
+    let length = p.name.len().min(name.len());
+    name[..length].copy_from_slice(&p.name.as_bytes()[..length]);
+    Some(dross_abi::task::Snapshot {
+        pid: p.pid() as u64,
+        threads: p.live_threads() as u64,
+        cpu_ns: crate::time::tsc_to_ns(p.cpu_tsc()),
+        started_ns: p.started_ns(),
+        virtual_bytes,
+        mapped_bytes,
+        runnable: runnable as u64,
+        name,
+    })
+}
+
+pub fn spawn(
+    name: &str,
+    image: &Memory,
+    cpu: u32,
+    bootstrap: Option<Entry>,
+) -> Result<Arc<Process>, Error> {
     spawn_in(name, image, cpu, bootstrap, None)
 }
-pub fn spawn_in(name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>, account: Option<Arc<crate::account::Account>>) -> Result<Arc<Process>, Error> {
+pub fn spawn_in(
+    name: &str,
+    image: &Memory,
+    cpu: u32,
+    bootstrap: Option<Entry>,
+    account: Option<Arc<crate::account::Account>>,
+) -> Result<Arc<Process>, Error> {
     let (p, entry, arg) = prepare(name, image, bootstrap, account)?;
     // As if called: the return address slot keeps rsp 8 mod 16 at entry.
     sched::spawn_user(p.clone(), cpu, entry, STACK_TOP - 8, arg)?;
@@ -255,24 +291,43 @@ pub fn spawn_in(name: &str, image: &Memory, cpu: u32, bootstrap: Option<Entry>, 
 static FAIL_STEP: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(-1);
 fn prepare_step(step: isize) -> Result<(), Error> {
     #[cfg(feature = "audit-test")]
-    if FAIL_STEP.load(Ordering::Relaxed) == step { return Err(Error::NoMemory); }
+    if FAIL_STEP.load(Ordering::Relaxed) == step {
+        return Err(Error::NoMemory);
+    }
     let _ = step;
     Ok(())
 }
 
 /// Preparation owns all resources locally until the first thread is published.
-fn prepare(name: &str, image: &Memory, bootstrap: Option<Entry>, account: Option<Arc<crate::account::Account>>) -> Result<(Arc<Process>, u64, u64), Error> {
+fn prepare(
+    name: &str,
+    image: &Memory,
+    bootstrap: Option<Entry>,
+    account: Option<Arc<crate::account::Account>>,
+) -> Result<(Arc<Process>, u64, u64), Error> {
     let mut hdr = [0u8; 64];
     image.read(0, &mut hdr).map_err(|_| Error::BadElf)?;
-    if &hdr[..4] != b"\x7fELF" || hdr[4] != 2 || hdr[5] != 1 || u16_at(&hdr, 16) != 2 || u16_at(&hdr, 18) != 0x3e {
+    if &hdr[..4] != b"\x7fELF"
+        || hdr[4] != 2
+        || hdr[5] != 1
+        || u16_at(&hdr, 16) != 2
+        || u16_at(&hdr, 18) != 0x3e
+    {
         return Err(Error::BadElf);
     }
     let entry = u64_at(&hdr, 24);
-    let (phoff, phentsize, phnum) = (u64_at(&hdr, 32), u16_at(&hdr, 54) as u64, u16_at(&hdr, 56) as u64);
+    let (phoff, phentsize, phnum) = (
+        u64_at(&hdr, 32),
+        u16_at(&hdr, 54) as u64,
+        u16_at(&hdr, 56) as u64,
+    );
     if phentsize < 56 || phnum > 64 {
         return Err(Error::BadElf);
     }
-    let p = match account { Some(account) => Process::new_in(name, account)?, None => Process::new(name)? };
+    let p = match account {
+        Some(account) => Process::new_in(name, account)?,
+        None => Process::new(name)?,
+    };
     prepare_step(0)?;
     for i in 0..phnum {
         let mut ph = [0u8; 56];
@@ -281,15 +336,32 @@ fn prepare(name: &str, image: &Memory, bootstrap: Option<Entry>, account: Option
         if u32_at(&ph, 0) != 1 {
             continue;
         }
-        let (flags, offset, vaddr, filesz, memsz) = (u32_at(&ph, 4), u64_at(&ph, 8), u64_at(&ph, 16), u64_at(&ph, 32), u64_at(&ph, 40));
+        let (flags, offset, vaddr, filesz, memsz) = (
+            u32_at(&ph, 4),
+            u64_at(&ph, 8),
+            u64_at(&ph, 16),
+            u64_at(&ph, 32),
+            u64_at(&ph, 40),
+        );
         let start = vaddr & !0xfff;
-        let end = vaddr.checked_add(memsz).and_then(|v| v.checked_add(4095)).ok_or(Error::BadElf)? & !4095;
-        if filesz > memsz || end > USER_TOP || start == 0 || end <= start
-            || offset.checked_add(filesz).is_none_or(|end| end > image.size()) {
+        let end = vaddr
+            .checked_add(memsz)
+            .and_then(|v| v.checked_add(4095))
+            .ok_or(Error::BadElf)?
+            & !4095;
+        if filesz > memsz
+            || end > USER_TOP
+            || start == 0
+            || end <= start
+            || offset
+                .checked_add(filesz)
+                .is_none_or(|end| end > image.size())
+        {
             return Err(Error::BadElf);
         }
         let seg = Memory::anonymous_in(end - start, false, false, p.account.clone())?;
-        seg.copy_from(vaddr - start, image, offset, filesz).map_err(|_| Error::BadElf)?;
+        seg.copy_from(vaddr - start, image, offset, filesz)
+            .map_err(|_| Error::BadElf)?;
         let mut f = vm::READ;
         if flags & 2 != 0 {
             f |= vm::WRITE;
@@ -301,7 +373,13 @@ fn prepare(name: &str, image: &Memory, bootstrap: Option<Entry>, account: Option
         prepare_step(1)?;
     }
     let stack = Memory::anonymous_in(STACK_SIZE, false, false, p.account.clone())?;
-    p.aspace.map(Arc::new(stack), 0, STACK_SIZE, STACK_TOP - STACK_SIZE, vm::READ | vm::WRITE)?;
+    p.aspace.map(
+        Arc::new(stack),
+        0,
+        STACK_SIZE,
+        STACK_TOP - STACK_SIZE,
+        vm::READ | vm::WRITE,
+    )?;
     prepare_step(2)?;
     let arg = match bootstrap {
         Some(e) => p.handles.lock().insert(e)? as u64,
@@ -331,7 +409,10 @@ pub fn audit_prepare() {
     let account = crate::account::Account::new(8 << 20);
     for step in 0..4 {
         FAIL_STEP.store(step, Ordering::Relaxed);
-        assert!(matches!(prepare("partial-launch", &image, None, Some(account.clone())), Err(Error::NoMemory)));
+        assert!(matches!(
+            prepare("partial-launch", &image, None, Some(account.clone())),
+            Err(Error::NoMemory)
+        ));
         FAIL_STEP.store(-1, Ordering::Relaxed);
         assert_eq!(account.stats()[0], 0);
         let (p, entry, arg) = prepare("launch-retry", &image, None, Some(account.clone())).unwrap();
@@ -340,4 +421,11 @@ pub fn audit_prepare() {
         assert_eq!(account.stats()[0], 0);
     }
     crate::println!("recovery: all 4 partial ELF preparation failures reclaim account and retry");
+}
+
+pub struct Construction<'a>(&'a WaitCell<bool>);
+impl Drop for Construction<'_> {
+    fn drop(&mut self) {
+        self.0.update(|busy| *busy = false);
+    }
 }

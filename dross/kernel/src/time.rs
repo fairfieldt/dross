@@ -148,3 +148,50 @@ pub fn init(acpi: &Acpi) {
         m[2] - m[0]
     );
 }
+
+static BOOT_EPOCH_S: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1_767_225_600);
+
+/// The battery clock (UTC), as Unix time; None if it reads as nonsense.
+fn rtc_seconds() -> Option<u64> {
+    let read = |register: u8| -> u8 {
+        let value: u8;
+        // SAFETY: the CMOS index and data ports, which only select and read a clock register. Bit 7 clear keeps NMIs on.
+        unsafe {
+            core::arch::asm!("out 0x70, al", in("al") register, options(nomem, nostack));
+            core::arch::asm!("in al, 0x71", out("al") value, options(nomem, nostack));
+        }
+        value
+    };
+    let fields = || [read(0), read(2), read(4), read(7), read(8), read(9)];
+    // Twice the same, outside an update.
+    let mut values = None;
+    for _ in 0..100_000 {
+        if read(10) & 0x80 != 0 { continue; }
+        let first = fields();
+        if read(10) & 0x80 == 0 && first == fields() { values = Some(first); break; }
+    }
+    let [s, m, h, day, month, year] = values?;
+    let status = read(11);
+    let number = |v: u8| if status & 4 != 0 { v as u64 } else { (v >> 4) as u64 * 10 + (v & 15) as u64 };
+    let (s, m, day, month, year) = (number(s), number(m), number(day), number(month), 2000 + number(year));
+    let pm = status & 2 == 0 && h & 0x80 != 0;
+    let h = (number(h & 0x7f) % if status & 2 == 0 { 12 } else { 24 }) + if pm { 12 } else { 0 };
+    if s > 59 || m > 59 || h > 23 || !(1..=31).contains(&day) || !(1..=12).contains(&month) || year < 2020 { return None; }
+    // Days from civil dates (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + h * 3_600 + m * 60 + s)
+}
+
+/// Sets the wall clock from the battery clock, if it can be read. Returns when the machine booted.
+pub fn boot_epoch() -> u64 { BOOT_EPOCH_S.load(core::sync::atomic::Ordering::Relaxed) }
+
+pub fn set_clock() -> u64 {
+    if let Some(now) = rtc_seconds() {
+        BOOT_EPOCH_S.store(now.saturating_sub(now_ns() / 1_000_000_000), core::sync::atomic::Ordering::Relaxed);
+    }
+    BOOT_EPOCH_S.load(core::sync::atomic::Ordering::Relaxed)
+}

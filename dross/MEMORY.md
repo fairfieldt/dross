@@ -134,7 +134,7 @@ Writable mounts read bounded ranges through their service rather than retaining
 whole-file snapshots for ordinary reads. Mappings and executable loading still
 use explicit snapshots.
 
-The in-kernel RAM filesystem limits logical contents to 8 MiB per file and
+The RAM filesystem in `unixd` limits logical contents to 8 MiB per file and
 24 MiB total. Stream writes grow vector capacity geometrically, bounded by the
 per-file limit, rather than copying the whole file on every small append. The
 logical quota excludes spare vector capacity. Destroying a node releases both

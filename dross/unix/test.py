@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot a separate ESP and exercise real OpenSSH against Dropbear inside dross."""
+"""Exercise OpenSSH against an isolated Unix ESP. PREBUILT=1 uses the staged image."""
 from pathlib import Path
 import os, sys, subprocess, time, tempfile, socket, shutil, pty, fcntl, termios, struct, select, signal, hashlib
 here=Path(__file__).resolve().parent; out=here/'target'; os.chdir(here)
@@ -13,7 +13,10 @@ if shutil.which('tailscale'):
  socket.inet_aton(host_address)
 else:
  host_address='127.0.0.1'
-subprocess.run([sys.executable,'stage.py'],check=True)
+if os.environ.get('PREBUILT') != '1':
+ subprocess.run([sys.executable,'stage.py'],check=True)
+for module in ['init','unixd','rootfs.tar','pcid','unix-netd','unix-nic']:
+ if not (out/'esp/modules'/module).is_file():raise SystemExit(f'Missing staged module: {module}')
 firmware=None
 for root in ['/opt/homebrew/share/qemu','/usr/local/share/qemu','/usr/share/qemu','/usr/share/OVMF']:
  for code,variables in [('edk2-x86_64-code.fd','edk2-i386-vars.fd'),('OVMF_CODE.fd','OVMF_VARS.fd'),('OVMF_CODE_4M.fd','OVMF_VARS_4M.fd')]:
@@ -24,6 +27,8 @@ shutil.copy2(firmware[1],out/'vars.fd')
 args=['qemu-system-x86_64','-machine','q35,i8042=off','-accel',ACCEL,'-cpu','IvyBridge,+x2apic','-smp',os.environ.get('SMP','4'),'-m','2G','-device','intel-iommu,intremap=off',
  '-drive',f'if=pflash,format=raw,readonly=on,file={firmware[0]}','-drive',f'if=pflash,format=raw,file={out}/vars.fd','-drive',f'format=raw,file=fat:rw:{out}/esp',
  '-device','isa-debug-exit,iobase=0xf4,iosize=4','-serial',f'file:{out}/qemu.log','-display','none','-no-reboot','-netdev',f'user,id=net0,hostfwd=tcp:{host_address}:{port}-:22','-device','e1000,netdev=net0']
+if sys.platform.startswith('linux') and shutil.which('nice') and shutil.which('ionice'):
+ args=['nice','-n','19','ionice','-c','3']+args
 known=out/'known_hosts';known.write_text(f'[{host_address}]:{port} '+(out/'test-hostkey.pub').read_text())
 monitor=out/'monitor.sock'
 monitor.unlink(missing_ok=True)

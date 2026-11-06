@@ -8,9 +8,10 @@ import tempfile
 import socket
 import threading
 import json
+import hashlib
 from unittest.mock import patch
 import unittest
-from hardware import guest_failed
+from hardware import baseline_inputs, guest_failed
 
 spec = importlib.util.spec_from_file_location('runner', Path(__file__).with_name('run.py'))
 runner = importlib.util.module_from_spec(spec)
@@ -18,6 +19,56 @@ spec.loader.exec_module(runner)
 
 
 class RunnerTests(unittest.TestCase):
+    def native_baseline(self, root):
+        samples = [dict(epoch=i, physical_free=1 << 30, stack_tables=4096,
+                        heap_committed=4096, heap_used=2048) for i in range(13)]
+        steps = [dict(name=f'native-{kind}-smp{cpus}', status='pass')
+                 for kind in ['normal', 'audit-test', 'soak'] for cpus in [1, 4]]
+        artifacts = []
+        for name, data in [('target/qemu.log', b'posixtest: 29 passed, 0 failed\ndyntest: dyntest passed\n'),
+                           ('target/esp/modules/unixd', b'native Unix server')]:
+            path = root/'native-soak-smp4/artifacts'/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            artifacts.append(dict(path=name, sha256=hashlib.sha256(data).hexdigest()))
+        steps[-1].update(artifacts=artifacts, memory=samples)
+        steps.append(dict(name='native-soak-log-reader-smp4', status='pass'))
+        (root/'source.tar.gz').write_bytes(b'archived source')
+        report = dict(status='pass', suite='qemu', steps=steps,
+                      source_sha256=hashlib.sha256(b'archived source').hexdigest())
+        (root/'result.json').write_text(json.dumps(report))
+        return report
+
+    def test_hardware_accepts_complete_native_qemu_cohort_and_derives_posix_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.native_baseline(root)
+            report, count = baseline_inputs(root)
+            self.assertEqual(report['suite'], 'qemu')
+            self.assertEqual(count, 29)
+
+    def test_hardware_rejects_stale_or_changed_server_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = self.native_baseline(root)
+            server = root/'native-soak-smp4/artifacts/target/esp/modules/unixd'
+            server.write_bytes(b'different server')
+            with self.assertRaisesRegex(ValueError, 'artifact hash mismatch'):
+                baseline_inputs(root)
+            report['steps'][-2]['artifacts'].pop()
+            (root/'result.json').write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, 'missing target/esp/modules/unixd'):
+                baseline_inputs(root)
+
+    def test_hardware_requires_every_native_cpu_and_audit_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = self.native_baseline(root)
+            report['steps'].pop(0)
+            (root/'result.json').write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, 'normal, audit and soak'):
+                baseline_inputs(root)
+
     def test_diagnostic_failure_still_terminates_guest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -90,6 +141,7 @@ class RunnerTests(unittest.TestCase):
             root = Path(tmp)
             (root / 'output.log').write_text(
                 'qemu: boot ok\n'
+                'ipc: owner-funded waiter allocation failures and wait-history footprints passed\n'
                 'selftest: ok   recovery: 32 quota, peer-close, timeout and mapping retries reclaim backing\n'
                 'selftest: ok   recovery: 8 failed launches preserve bootstrap and successful children reclaim account\n'
                 'selftest: ok   recovery: 4 exhausted IPC admission cycles preserve ownership and recover\n'
@@ -147,6 +199,28 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNotNone(runner.check_memory(samples[:1], epochs=None))
         del samples[4]
         self.assertIsNotNone(runner.check_memory(samples, epochs=None))
+
+    def test_active_log_soak_rejects_short_or_missing_timed_completion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            samples = ''.join(f'stability: sample epoch={i} physical_free=1000 heap_committed=4096 heap_used=2048 stack_tables=4096\n' for i in range(3))
+            for completion in ['', 'timed churn passed epochs=2 measured_workers=64 elapsed_ms=100 requested_ms=100\n']:
+                (root/'output.log').write_text(samples+completion)
+                result = dict(status='pass')
+                runner.check_required('native-soak-log-reader-smp4', root, result)
+                self.assertEqual(result['status'], 'fail')
+                self.assertIn('timed churn completion', result['error'])
+
+    def test_active_log_soak_requires_reader_liveness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = ''.join(f'stability: sample epoch={i} physical_free=1000 heap_committed=4096 heap_used=2048 stack_tables=4096\n' for i in range(3))
+            output += 'timed churn passed epochs=2 measured_workers=64 elapsed_ms=30000 requested_ms=30000\n'
+            (root/'output.log').write_text(output)
+            result = dict(status='pass')
+            runner.check_required('native-soak-log-reader-smp4', root, result)
+            self.assertEqual(result['status'], 'fail')
+            self.assertIn('did not remain active', result['error'])
 
     def test_watchdog_captures_monitor_before_termination(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as tmp:

@@ -58,6 +58,7 @@ impl Account {
 }
 pub struct Charge { account: Arc<Account>, bytes: u64 }
 impl Charge {
+    pub fn amount(&self) -> u64 { self.bytes }
     pub fn absorb(&mut self, mut other: Charge) {
         assert!(Arc::ptr_eq(&self.account, &other.account));
         self.bytes = self.bytes.checked_add(other.bytes).expect("charge overflow");

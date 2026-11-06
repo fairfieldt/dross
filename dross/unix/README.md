@@ -46,6 +46,7 @@ SSH starts. Logs are `target/qemu.log`, `target/ssh-pty.log` and
 
 ```text
 Unix test init
+  ├─ unixd (Linux calls, executable loading, descriptors, files and signals)
   ├─ pcid → unix-nic (QEMU e1000, BAR + private VT-d domain)
   │              ↕ OETH frame channel
   ├─ netd (Netstack3 IPv4/IPv6 TCP/UDP, no PCI or system resource)
@@ -53,13 +54,14 @@ Unix test init
   ├─ native-net-test
   │              ↕ socket capability channels
   └─ Linux programs: BusyBox ash, utilities, Dropbear, terminal bridge
-                         ↕ shared kernel PTYs
+                         ↕ PTYs owned by unixd
                     local Oscar terminal / SSH channels
 ```
 
-The kernel extension is behind Cargo feature `unix`. It implements the Linux ABI
-mechanisms required by these programs; it contains no Ethernet driver or TCP
-stack. The default dross build retains its driver-harness personality.
+The native `unixd` service implements the Linux ABI required by these programs.
+The kernel supplies generic process, memory and context mechanisms and forwards
+enrolled processes' Linux calls to that service. Both this test image and the
+default dross image start `unixd`; there is no kernel compatibility fallback.
 
 `unix-init` is a separate test supervisor copied as `init` only into this suite's
 ESP. It uses the normal native process/channel APIs and registers netd with native
@@ -91,12 +93,12 @@ cargo test -p oscar-ethernet
 The complete wire contract is documented in [ethernet/PROTOCOL.md](ethernet/PROTOCOL.md).
 The QEMU driver runs in its own process, owns its PCI function and DMA domain, and
 implements that protocol. The BCM57762/BCM57766 driver can provide the same endpoint
-without changing netd or the kernel's socket ABI. Physical link state and interrupts
+without changing netd or unixd's socket adapter. Physical link state and interrupts
 belong to the driver; channel messages wake netd. The existing hardware `ethd
 netlog` mode is unaffected.
 
 netd bootstrap handles: `@ethernet` (driver endpoint), `@ready` (one-shot ready
-report), and optionally `@service` (kernel's Linux socket factory endpoint).
+report), and optionally `@service` (unixd's Linux socket factory endpoint).
 At least one Linux or native factory must be supplied. Optional values: `ip` (IPv4),
 `prefix` (0..32), `gateway` (IPv4). The default QEMU configuration is 10.0.2.15/24
 through 10.0.2.2. With an explicit `ip`, no gateway is assumed. Loopback covers
@@ -122,8 +124,8 @@ fake Ethernet link and no Linux factory or registration. Native networking does
 not require the compatibility subsystem. The daemon does not discover services
 or devices by name.
 
-Hardware integration must supply the real NIC endpoint and addressing, enable the
-Unix kernel feature deliberately, provision account/key files, and arrange secure
+Hardware integration must supply the real NIC endpoint and addressing, start
+`unixd`, provision account/key files, and arrange secure
 entropy and persistent configuration. It is separate from the QEMU test image.
 
 ## Local graphical terminal
@@ -161,7 +163,7 @@ separate exclusive framebuffer/input handoff before hardware use.
   rename, symlinks, working directories, mode/ownership checks and timestamps.
   Eight MiB per file, 24 MiB total live file contents, 4096 namespace entries.
   File descriptions survive unlink. This is volatile storage, not a disk port.
-* fcntl byte-range locks (`F_GETLK`, `F_SETLK`, `F_SETLKW`, and the `F_OFD_` forms), in the kernel, on any file: a
+* fcntl byte-range locks (`F_GETLK`, `F_SETLK`, `F_SETLKW`, and the `F_OFD_` forms), in unixd, on any file: a
   process's go when it closes any descriptor of the file or ends, an open file description's with its last close. A
   blocking request is refused with EDEADLK if it would close a cycle of processes. `flock` is separate, as on Linux.
 * `/proc`: `meminfo`, `stat`, `uptime`, `cpuinfo`, `mounts`, `loadavg` (always zero: nothing samples it), and per

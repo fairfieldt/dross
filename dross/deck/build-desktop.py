@@ -119,7 +119,7 @@ def main():
             cwd=driver / 'wifi', check=True)
     run(['cargo', 'build', '-p', 'dross', '--features', 'unix', '--release',
          '--target', 'x86_64-unknown-none', '--target-dir', target])
-    run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'deck-watchdog',
+    run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'deck-watchdog', '-p', 'dross-unixd',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'deck-input', '-p', 'deck-power', '-p', 'acpid', '--features', 'native',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
@@ -134,7 +134,7 @@ def stage(args, mesa, target):
     unix = ROOT / 'unix/target'
     gpu = desktop / 'target/gpu-musl/bin'
     busybox = unix / 'src/busybox-1.37.0'
-    files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid']}
+    files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
     files['dross.elf'] = (binaries / 'dross').read_bytes()
     files['gpud'] = (ROOT.parent / 'driver/target/gpud-musl/bin/gpud').read_bytes()
     files['unix-netd'] = (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes()

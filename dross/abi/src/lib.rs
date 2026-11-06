@@ -4,12 +4,68 @@
 //! a status in `rax` (0 or a negative `Error`) and a value in `rdx`. Kernel objects are named by handles: small
 //! integers private to a process, each carrying rights. Handle 0 is never valid.
 #![no_std]
+pub mod personality;
 pub mod pm;
+pub mod task;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// (System READ, after identity, &mut task::Snapshot): next live task identity, or 0.
+    pub const TASK_NEXT: u64 = 101;
+    pub const PROCESS_SUPERVISOR: u64 = 100;
+    pub const CHARGE_RELEASE: u64 = 99;
+    pub const SYSTEM_CPU_TIME: u64 = 98;
+    pub const PROCESS_STOP_OTHERS: u64 = 95;
+    pub const MEM_READ: u64 = 96;
+    pub const MEM_WRITE: u64 = 97;
+    pub const SYSTEM_RESET: u64 = 94;
+    pub const OBJECT_INFO: u64 = 77;
+    pub const ACCOUNT_RESERVE: u64 = 78;
+    pub const CHARGE_SPLIT: u64 = 79;
+    pub const MEM_SLICE: u64 = 80;
+    pub const MEM_COMPOSE: u64 = 81;
+    pub const PROCESS_MAP_EXT: u64 = 82;
+    pub const PROCESS_LOOKUP: u64 = 83;
+    pub const PROCESS_READ: u64 = 84;
+    pub const PROCESS_WRITE: u64 = 85;
+    pub const PROCESS_HANDLE_INSERT: u64 = 86;
+    pub const THREAD_INFO: u64 = 87;
+    pub const PROCESS_PARK: u64 = 88;
+    pub const PROCESS_WAKE: u64 = 89;
+    pub const LOG_READ: u64 = 90;
+    pub const SYSTEM_INFO: u64 = 91;
+    pub const THREAD_SETTINGS: u64 = 92;
+    pub const PERSONALITY_REGISTER: u64 = 93;
+
+    /// (source process READ|WRITE|MAP, destination WRITE|MAP, mode 0 private/1 shared): clone mappings.
+    pub const PROCESS_COPY_SPACE: u64 = 74;
+    /// (process EXECUTE|WRITE, execution snapshot EXECUTE, &task::Context, &StartupActions or 0): start with saved FPU state.
+    pub const PROCESS_START_SNAPSHOT: u64 = 75;
+    /// (thread SIGNAL): request its supervisor's generic user-return upcall.
+    pub const THREAD_INTERRUPT: u64 = 76;
+    /// (process SIGNAL, exit code): terminate an owned process.
+    pub const PROCESS_TERMINATE: u64 = 68;
+    /// (process READ, &mut task::Info): stable identity and execution/memory counters.
+    pub const PROCESS_INFO: u64 = 69;
+    /// Current native thread identity, for runtimes managing their own call contexts.
+    pub const THREAD_SELF: u64 = 70;
+    /// (process MAP|WRITE, operation, address, length, flags): address-space controls.
+    pub const PROCESS_VM: u64 = 71;
+    /// (process EXECUTE|WRITE, &task::Context, cpu or MAX, &StartupActions or 0): start with explicit user registers.
+    pub const PROCESS_START_CONTEXT: u64 = 72;
+    /// (thread SIGNAL): terminate a controlled thread.
+    pub const THREAD_TERMINATE: u64 = 73;
+    /// (account WRITE or 0, personality channel RW or 0, name, length, bootstrap moved or 0): empty process.
+    pub const PROCESS_CREATE: u64 = 65;
+    /// (process MAP|WRITE, memory MAP, &task::Map): map memory into a controlled address space.
+    pub const PROCESS_MAP: u64 = 66;
+    /// (process EXECUTE|WRITE, entry, stack, TLS, cpu or MAX, &StartupActions or 0): start a thread, return its status capability.
+    pub const PROCESS_START: u64 = 67;
+    /// (endpoint READ|WRITE|TRANSFER, &LinuxSpawnArgs, account WRITE|TRANSFER or 0): served launch.
+    /// The image must allow READ|MAP|TRANSFER; returned process rights are those granted by the server.
+    pub const SPAWN_LINUX_SERVED: u64 = 64;
     pub const LOG: u64 = 0;
     pub const PROCESS_EXIT: u64 = 1;
     pub const THREAD_EXIT: u64 = 2;
@@ -176,11 +232,15 @@ pub mod rights {
 
 /// `VM_MAP` and `MEM_CREATE` flags.
 pub mod vm {
+    /// Keep this backing shared when a supervisor clones address spaces.
+    pub const INHERIT_SHARED: u64 = 1 << 16;
     pub const READ: u64 = 1 << 0;
     pub const WRITE: u64 = 1 << 1;
     pub const EXECUTE: u64 = 1 << 2;
     /// `MEM_CREATE`: physically contiguous.
     pub const CONTIGUOUS: u64 = 1 << 8;
+    /// Range-owned resident anonymous backing, permitting partial-unmap reclamation.
+    pub const PAGED: u64 = 1 << 10;
     /// `MEM_CREATE`: below 4 GiB.
     pub const BELOW_4G: u64 = 1 << 9;
 }

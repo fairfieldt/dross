@@ -6,6 +6,7 @@
 #![no_std]
 
 extern crate alloc;
+pub use dross_abi as abi;
 
 pub mod bootstrap;
 pub mod deadline;

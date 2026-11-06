@@ -3,6 +3,7 @@
 from pathlib import Path
 import shutil, tarfile, os, io
 here=Path(__file__).resolve().parent; dross=here.parent; out=here/'target';esp=out/'esp'
+shutil.rmtree(esp, ignore_errors=True)
 (esp/'EFI/BOOT').mkdir(parents=True,exist_ok=True);(esp/'modules').mkdir(exist_ok=True)
 shutil.copy2(out/'kernel/x86_64-unknown-uefi/release/dross-boot.efi',esp/'EFI/BOOT/BOOTX64.EFI')
 shutil.copy2(out/'kernel/x86_64-unknown-none/release/dross',esp/'dross.elf')
@@ -15,6 +16,7 @@ shutil.copy2(out/'native/x86_64-unknown-none/release/native-net-test',esp/'modul
 shutil.copy2(out/'native/x86_64-unknown-none/release/unix-nic',esp/'modules/unix-nic')
 shutil.copy2(out/'kernel/x86_64-unknown-none/release/pcid',esp/'modules/pcid')
 shutil.copy2(out/'kernel/x86_64-unknown-none/release/serviced',esp/'modules/serviced')
+shutil.copy2(out/'kernel/x86_64-unknown-none/release/unixd',esp/'modules/unixd')
 busybox=out/'src/busybox-1.37.0/busybox_unstripped'
 with tarfile.open(esp/'modules/rootfs.tar','w',format=tarfile.USTAR_FORMAT) as tar:
  def data(name,content,mode=0o644):

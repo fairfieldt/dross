@@ -1,0 +1,17 @@
+[package]
+name = "dross-unixd"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+spin = "0.10"
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt", default-features = false }
+[features]
+default = ["runtime"]
+audit-test = []
+runtime = ["dross-rt/runtime"]
+[[bin]]
+name = "unixd"
+path = "src/main.rs"
+required-features = ["runtime"]
+test = false

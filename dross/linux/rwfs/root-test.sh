@@ -24,7 +24,7 @@ root rootfs rootup 30000
 check /bin/busybox 0 sh /test/tools.sh $phase
 reboot
 CONF
-    KERNEL_FEATURES=unix PROFILE=${PROFILE:-release} SMP=${SMP:-4} MEM=${MEM:-2G} TIMEOUT=${TIMEOUT:-180} INIT_CONF="$d/init.conf" ./run-qemu.sh \
+    PROFILE=${PROFILE:-release} SMP=${SMP:-4} MEM=${MEM:-2G} TIMEOUT=${TIMEOUT:-180} INIT_CONF="$d/init.conf" ./run-qemu.sh \
         -drive if=none,id=stick,format=raw,file="$d/root.img" -device usb-storage,bus=xhci.0,drive=stick > "$d/$phase.log" 2>&1 || { grep -E "tools:|root|init:|panic|fault" "$d/$phase.log" | tail -30 | cut -c1-140; exit 1; }
     ! grep "tools: FAIL" "$d/$phase.log"
     grep -c "tools: ok" "$d/$phase.log"

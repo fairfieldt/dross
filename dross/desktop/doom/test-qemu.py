@@ -14,7 +14,7 @@ def run(args,**kwargs):subprocess.run([str(a) for a in args],check=True,**kwargs
 run([here/'build-musl.sh'],env={**os.environ,"DOOM_FEATURES":"acceptance"})
 run(['cargo','build','--manifest-path',workspace/'Cargo.toml','-p','oscar-desktop-native','--features','native','--bins','--release','--target','x86_64-unknown-none'],cwd=dross)
 kernel=out/'kernel'
-run(['cargo','build','-p','dross','--release','--target','x86_64-unknown-none','--target-dir',kernel],cwd=dross)
+run(['cargo','build','-p','dross','-p','dross-unixd','--release','--target','x86_64-unknown-none','--target-dir',kernel],cwd=dross)
 run(['cargo','build','-p','dross-boot','--release','--target','x86_64-unknown-uefi','--target-dir',kernel],cwd=dross)
 esp=out/'esp'
 if esp.exists():shutil.rmtree(esp)
@@ -24,7 +24,7 @@ shutil.copy2(kernel/'x86_64-unknown-none/release/dross',esp/'dross.elf')
 shutil.copy2(kernel/'x86_64-unknown-uefi/release/dross-boot.efi',esp/'EFI/BOOT/BOOTX64.EFI')
 native=workspace/'target/x86_64-unknown-none/release'
 musl=workspace/'target/x86_64-unknown-linux-musl/release'
-for name,source in [('init',native/'oscar-desktop-test-init'),('oscar-windowd',native/'oscar-windowd'),('oscar-doom',musl/'oscar-doom'),('oscar-windowcheck',musl/'oscar-windowcheck')]:shutil.copy2(source,modules/name)
+for name,source in [('init',native/'oscar-desktop-test-init'),('unixd',kernel/'x86_64-unknown-none/release/unixd'),('oscar-windowd',native/'oscar-windowd'),('oscar-doom',musl/'oscar-doom'),('oscar-windowcheck',musl/'oscar-windowcheck')]:shutil.copy2(source,modules/name)
 with tarfile.open(modules/'rootfs.tar','w',format=tarfile.USTAR_FORMAT) as tar:
     for name in ['freedoom1.wad','COPYING.txt','CREDITS.txt','CREDITS-MUSIC.txt']:
         tar.add(workspace/'target/freedoom'/name,arcname=name)

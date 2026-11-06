@@ -4,13 +4,43 @@
 extern crate alloc;
 use dross_rt::{
     Handle,
-    bootstrap::{Bootstrap, Builder},
+    bootstrap::{self, Bootstrap, Builder},
     sys,
 };
 dross_rt::main!(main);
 fn main(h: Handle) -> i32 {
     let b = Bootstrap::read(h).expect("test bootstrap");
     let _ = sys::close(h);
+    let system = b.handle("resource/system").expect("system resource");
+    let (personality, service) = sys::channel_create().expect("Unix service channel");
+    let rights = dross_abi::rights::READ
+        | dross_abi::rights::WRITE
+        | dross_abi::rights::TRANSFER
+        | dross_abi::rights::DUPLICATE;
+    let seed = Builder::default()
+        .handle("service", service)
+        .handle("resource/system", sys::dup(system, rights).unwrap())
+        .handle(
+            "rootfs",
+            sys::dup(
+                b.handle("module/rootfs.tar").unwrap(),
+                dross_abi::rights::READ | dross_abi::rights::MAP | dross_abi::rights::TRANSFER,
+            )
+            .unwrap(),
+        )
+        .value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+    bootstrap::spawn(
+        b.handle("module/unixd").expect("native Unix server"),
+        "unixd",
+        seed,
+        u64::MAX,
+    )
+    .expect("start Unix server");
+    sys::raw(
+        dross_abi::sys::PERSONALITY_REGISTER,
+        [system.0 as u64, personality.0 as u64, 0, 0, 0, 0],
+    )
+    .expect("register Unix server");
     let boot = Builder::default()
         .handle("display", b.handle("display").unwrap())
         .value("stride", b.value("display-stride").unwrap())

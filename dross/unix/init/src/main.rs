@@ -9,6 +9,43 @@ use dross_rt::{
 dross_rt::main!(main);
 fn main(handle: Handle) -> i32 {
     let b = Bootstrap::read(handle).expect("unix bootstrap");
+    // Start the native Unix environment before registering its backing services.
+    let system = b.handle("resource/system").expect("system resource");
+    let (personality, service) = sys::channel_create().expect("Unix service channel");
+    let seed = Builder::default()
+        .handle("service", service)
+        .handle(
+            "resource/system",
+            sys::dup(
+                system,
+                dross_abi::rights::READ
+                    | dross_abi::rights::WRITE
+                    | dross_abi::rights::TRANSFER
+                    | dross_abi::rights::DUPLICATE,
+            )
+            .unwrap(),
+        )
+        .handle(
+            "rootfs",
+            sys::dup(
+                b.handle("module/rootfs.tar").expect("Unix rootfs"),
+                dross_abi::rights::READ | dross_abi::rights::MAP | dross_abi::rights::TRANSFER,
+            )
+            .unwrap(),
+        )
+        .value("boot-epoch", b.value("boot-epoch").unwrap_or("0"));
+    bootstrap::spawn(
+        b.handle("module/unixd").expect("native Unix server"),
+        "unixd",
+        seed,
+        u64::MAX,
+    )
+    .expect("start Unix server");
+    sys::raw(
+        dross_abi::sys::PERSONALITY_REGISTER,
+        [system.0 as u64, personality.0 as u64, 0, 0, 0, 0],
+    )
+    .expect("register Unix server");
     let (pci_server, pci_client) = sys::channel_create().unwrap();
     let physical = b.handle("resource/physical").unwrap();
     let ecam = b.value_u64("ecam").expect("ECAM");
@@ -30,13 +67,7 @@ fn main(handle: Handle) -> i32 {
     let (service, daemon) = sys::channel_create().unwrap();
     let (report, ready) = sys::channel_create().unwrap();
     // The supervisor authorizes registration; netd never receives the system resource.
-    let (status, _value): (i64, u64);
-    // SAFETY: native dross syscall ABI, arguments are capabilities owned by this init.
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") (dross_abi::sys::UNIX_NET_REGISTER | dross_abi::NATIVE) => status,
-        in("rdi") b.handle("resource/system").unwrap().0 as u64, in("rsi") service.0 as u64, lateout("rdx") _value, out("rcx") _, out("r11") _, options(nostack));
-    }
-    assert_eq!(status, 0, "register network service");
+    sys::unix_net_register(system, service).expect("register network service");
     let (driver, ethernet) = sys::channel_create().unwrap();
     let (connect_factory, connect_client) = sys::channel_create().unwrap();
     let (netd_admin, netd_admin_broker) = dross_rt::owned::Channel::pair().unwrap();

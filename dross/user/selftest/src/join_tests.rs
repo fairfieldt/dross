@@ -1,5 +1,12 @@
 use super::*;
 fn used() -> u64 { sys::account_info(Handle(0)).unwrap()[0] }
+fn assert_reclaimed(expected: u64) {
+    // Closing a channel removes our authority immediately. A concurrent cycle
+    // collector may still hold temporary tracing references to its pair.
+    let deadline = sys::after_ms(2000);
+    while used() != expected && sys::clock() < deadline { sys::yield_now(); }
+    assert_eq!(used(), expected);
+}
 pub fn run(t: &mut Tally) {
     let before = used();
     for _ in 0..32 {
@@ -13,7 +20,7 @@ pub fn run(t: &mut Tally) {
         sys::channel_write(control, &[], &[]).unwrap();
         worker.wait_until(sys::after_ms(5000)).unwrap();
         sys::close(control).unwrap();
-        assert_eq!(used(), before);
+        assert_reclaimed(before);
     }
     t.check("native join retries deadline and reaps user stacks", true, "");
 
@@ -26,7 +33,7 @@ pub fn run(t: &mut Tally) {
     sys::channel_write(control, &[], &[]).unwrap();
     sys::thread_wait(observer, sys::after_ms(5000)).unwrap();
     sys::close(control).unwrap();
-    assert_eq!(used(), before);
+    assert_reclaimed(before);
     let no_wait = sys::dup(observer, 0).err(); // WAIT-only cannot duplicate.
     assert_eq!(no_wait, Some(Error::AccessDenied));
     sys::close(observer).unwrap();
@@ -42,6 +49,6 @@ pub fn run(t: &mut Tally) {
     }).unwrap();
     sys::channel_write(control, &worker.as_handle().0.to_le_bytes(), &[]).unwrap();
     worker.join().unwrap(); sys::close(control).unwrap();
-    assert_eq!(used(), before);
+    assert_reclaimed(before);
     t.check("native self-join is rejected", true, "");
 }

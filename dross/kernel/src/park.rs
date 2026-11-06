@@ -71,7 +71,6 @@ fn word_at(p: &Process, addr: u64) -> Result<WordRef, ParkError> {
     let (mem, off) = p.aspace.lookup(addr).ok_or(ParkError::Fault)?;
     let page = off & !4095;
     // Its identity is its frame, which it must have.
-    #[cfg(feature = "unix")]
     if mem.is_paged() { mem.fault_in(page, 4096).map_err(|_| ParkError::Fault)?; }
     let held = mem.slice(page, 4096).map_err(|_| ParkError::NoMemory)?;
     Ok(match held {
@@ -134,7 +133,7 @@ pub fn wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64, interrupted: im
         // finds the waiter queued.
         let mut bytes = [0; 4];
         // SAFETY: with_user checked the range is mapped readable while its lock is held.
-        p.aspace.with_user(addr, 4, false, |src| unsafe { core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), 4) })
+        p.aspace.copy_remote(addr, &mut bytes, false)
             .map_err(|_| ParkError::Fault)?;
         if u32::from_le_bytes(bytes) != val {
             return Err(ParkError::Changed);
