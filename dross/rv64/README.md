@@ -45,8 +45,9 @@ use `--log PATH` to retain each run separately.
 - Userspace UART RX using a narrowly granted physical page and PLIC source:
   authority rejection, notification, ACK, second delivery and teardown.
 
-No Linux personality is implemented for RV64. The x86 personality remains
-unchanged; its userspace-server migration is separate work.
+RV64 Linux source programs now run through the shared userspace Unix server.
+See [UNIX.md](UNIX.md) for build commands, ABI and CPython checks, and the
+physical U74 core acceptance result.
 
 ## Hardware-tested Unmatched handoff
 
@@ -114,10 +115,11 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   Expanding the native user range requires relocating the kernel image.
 - Up to four application harts and RAM below 128 GiB are supported by the
   bootstrap layout. The monitor hart is excluded from scheduling.
-- RV64 uses eager native mappings. Partial unmaps and the Unix VM operations
-  are not implemented. Empty user page tables are reclaimed synchronously
-  after local and SBI remote translation invalidation. Executable mappings
-  also synchronize instruction caches on all application harts.
+- RV64 supports paged and composed RAM, partial unmaps, protection ceilings,
+  address reservations, fork/vfork and atomic image replacement. Automatic
+  mappings reuse freed ranges after the allocation cursor wraps. Empty user
+  page tables are reclaimed after local and SBI remote translation invalidation.
+  Executable mappings synchronize instruction caches on all application harts.
 - Device memory is restricted to the discovered UART's PMA-defined MMIO page
   and the FU740 PCIe DBI/config/memory windows described by firmware. Separate
   range capabilities are delegated in a second bootstrap message. Drivers
