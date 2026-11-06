@@ -2,6 +2,7 @@
 //! Register definitions and sequencing: Linux v6.12 macb.h/macb_main.c,
 //! U-Boot v2025.01 drivers/net/macb.c; see PROVENANCE.md.
 #![no_std]
+pub mod dhcp;
 pub mod diagnostic;
 pub mod native;
 use oscar_ethernet::Link;
