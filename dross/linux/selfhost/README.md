@@ -18,10 +18,10 @@ root on Linux, in a user namespace, as the baseline.
 
 ## Results
 
-All three kernels have SHA-256 `5594ffe6`: Linux in the same root, dross, and dross running the kernel it built, under KVM on `voyage`
-(SMP 8, 32 GiB, a USB disk).
+`kernel-check.sh` requires three kernels to match byte for byte: from Linux in the same root, from dross, and from dross running the kernel it
+built. It passes under KVM on `voyage` (SMP 8, 32 GiB, a USB disk).
 
-On a Mac Pro 6,1 (`indite`), 12 CPUs, 48 GiB, a 5 Gb/s USB SSD, with the same hash:
+On a Mac Pro 6,1 (`indite`), 12 CPUs, 48 GiB, a 5 Gb/s USB SSD, building one fixed copy of the source, hash `5594ffe6` throughout:
 
 | | Before | Now | Linux, same disk |
 |---|---|---|---|
@@ -46,6 +46,9 @@ Removing one change at a time, two boots each, gives these times, for kernel, te
 | unixd small reads | 67 s | 23 s | 57 s |
 
 The first two rows without small-build times come from a single-round test on an earlier tree: 573 s from one boot, 110 s from two.
+
+Building Notepad in the desktop's terminal (`desktop/ui-native/test-qemu.py --selfhost`, under KVM) took 32 and 44 minutes before these changes and
+230 s after, typing included; the first two ran on a loaded machine, and that share wasn't measured. `results/selfhost-gui-20261106/`
 
 Compare with this root, not with a host toolchain: voyage's glibc toolchain takes half as long and gives other crate hashes, since
 Cargo hashes rustc's version, host included.
