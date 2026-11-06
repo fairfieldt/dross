@@ -4,6 +4,7 @@ use cedar_engine::{Engine, Io, Memory};
 use core::ptr::NonNull;
 
 const RING_OFFSET: u64 = 16 << 20;
+const TABLE_OFFSET: u64 = RING_OFFSET + 20480;
 const WB_OFFSET: u64 = RING_OFFSET + 16384;
 const SOURCE_OFFSET: u64 = 20 << 20;
 const DESTINATION_OFFSET: u64 = 21 << 20;
@@ -44,6 +45,7 @@ pub(super) struct Acceleration {
     _ring: Mapping,
     _writeback: Mapping,
     _mmio: Mapping,
+    table: Mapping,
     gpu_base: u64,
 }
 impl Acceleration {
@@ -90,6 +92,7 @@ impl Acceleration {
             _ring: ring,
             _writeback: writeback,
             _mmio: mmio,
+            table: mapping(aperture + TABLE_OFFSET, 32768, true),
             gpu_base,
         };
         let source = mapping(aperture + SOURCE_OFFSET, TEST_BYTES, true);
@@ -111,6 +114,43 @@ impl Acceleration {
         println!("rv-gpu: Cedar 1 MiB GPU copy, polled fence and complete CPU readback PASS");
         acceleration
     }
+    pub(super) fn map_host(&mut self, bus: u64, bytes: u32) -> Result<(), cedar_engine::Error> {
+        unsafe {
+            self.engine.map_coherent_host(
+                NonNull::new(self.table.base as *mut u64).unwrap(),
+                self.gpu_base + TABLE_OFFSET,
+                bus,
+                bytes,
+            )
+        }
+    }
+    pub(super) fn upload(
+        &mut self,
+        page: u32,
+        pages: u32,
+        destination: u64,
+    ) -> Result<(), cedar_engine::Error> {
+        self.engine.copy_pages(
+            cedar_engine::HOST_APERTURE + page as u64 * 4096,
+            self.gpu_base + destination,
+            pages,
+        )
+    }
+    pub(super) fn readback(
+        &mut self,
+        source: u64,
+        page: u32,
+        pages: u32,
+    ) -> Result<(), cedar_engine::Error> {
+        self.engine.copy_pages(
+            self.gpu_base + source,
+            cedar_engine::HOST_APERTURE + page as u64 * 4096,
+            pages,
+        )
+    }
+    pub(super) fn stop(&mut self) -> Result<(), cedar_engine::Error> {
+        self.engine.stop()
+    }
     pub(super) fn copy_pages(
         &mut self,
         source: u64,
@@ -124,5 +164,91 @@ impl Acceleration {
             return Err(cedar_engine::Error(-22));
         };
         self.engine.copy_pages(source, destination, pages)
+    }
+}
+
+/// The display owns configuration only during startup and final teardown.
+/// GPU presentation uses BAR MMIO only. USB startup/stop must be serialized
+/// around this owner by the desktop supervisor (the host has one iATU view).
+pub(super) struct BusAuthority {
+    pub host: Host,
+    pub _dbi: Mapping,
+    pub _config: Mapping,
+    pub bdf: u16,
+    pub bridges: Vec<(u16, u16)>,
+    enabled: bool,
+}
+impl BusAuthority {
+    pub(super) fn new(
+        host: Host,
+        dbi: Mapping,
+        config: Mapping,
+        bdf: u16,
+        bridges: Vec<(u16, u16)>,
+    ) -> Self {
+        Self {
+            host,
+            _dbi: dbi,
+            _config: config,
+            bdf,
+            bridges,
+            enabled: false,
+        }
+    }
+    pub(super) fn enable(&mut self) {
+        assert!(!self.enabled);
+        for &(bridge, old) in &self.bridges {
+            self.host.write16(bridge, 4, old | 6).unwrap();
+        }
+        let old = self.host.read32(self.bdf, 4).unwrap() as u16;
+        self.host.write16(self.bdf, 4, old | 6 | 0x400).unwrap();
+        assert_ne!(self.host.read32(self.bdf, 4).unwrap() & 4, 0);
+        self.enabled = true;
+    }
+    pub(super) fn disable(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let old = self.host.read32(self.bdf, 4).unwrap() as u16;
+        self.host.write16(self.bdf, 4, old & !4).unwrap();
+        assert_eq!(
+            self.host.read32(self.bdf, 4).unwrap() & 4,
+            0,
+            "Cedar PCI BME off"
+        );
+        self.enabled = false;
+        for &(bridge, old) in &self.bridges {
+            self.host.write16(bridge, 4, old).unwrap();
+        }
+        designware::fence();
+    }
+}
+pub(super) struct PinnedMapping {
+    pub memory: Mapping,
+    pub authority: Handle,
+}
+impl PinnedMapping {
+    pub(super) fn allocate(authority: Handle, len: u64) -> Result<(Self, u64), dross_rt::Error> {
+        let (memory, bus) = sys::dma_buffer_create(authority, len)?;
+        let base = match sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE) {
+            Ok(base) => base,
+            Err(error) => {
+                sys::dma_buffer_reclaim(authority, memory).unwrap();
+                sys::close(memory).unwrap();
+                return Err(error);
+            }
+        };
+        Ok((
+            Self {
+                memory: Mapping { memory, base, len },
+                authority,
+            },
+            bus,
+        ))
+    }
+    // Dropping a mapping never frees its kernel DMA pin. Only the verified
+    // quiescent owner may call this after the engine halts and BME is off.
+    pub(super) fn reclaim(&self) {
+        sys::dma_buffer_reclaim(self.authority, self.memory.memory).unwrap();
     }
 }

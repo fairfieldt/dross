@@ -38,8 +38,18 @@ Use LLVM with the RISC-V backend; Apple's system clang lacks that backend.
 On other hosts set the same conventional target CC/AR environment variables
 to appropriate tools. No hardware access is performed by these commands.
 
-Remaining: physical board validation; useful measured compositor integration;
-optional system-memory staging would require separately authorized physical
-DMA and a Radeon GART implementation. Shader/CP firmware, classic Radeon DRM
+Remaining: useful measured compositor integration. The upstream GART enable/TLB/PTE
+helpers now map one explicitly pinned coherent below-4G RAM buffer; native
+acceptance uploads and reads back 1 MiB, then halts the engine, disables BME
+and reclaims the kernel pin. Physical host-DMA validation remains pending. Shader/CP firmware, classic Radeon DRM
 ioctls/winsys, and Mesa r600/OpenGL remain separate work. The amdgpu winsys
 cannot serve this pre-GCN GPU.
+
+Physical local-VRAM acceptance passed on Unmatched/Cedar with source
+`9b60d95`, Image SHA-256
+`e77a21dc1fdf8b915a8e2ca54d3f38602f503b9482608f4f191bd19df3b5ce76`,
+U-Boot CRC32 `ae9a29d4`: upstream ring write test, complete 1 MiB GPU
+copy/fence/readback, successful native halt. Evidence:
+`results/rv64/cedar-20261105/cedar-dma-1.log` and matching Image/OpenOCD
+archive. This was a correctness check; no throughput or sustained-clock
+measurement was taken.

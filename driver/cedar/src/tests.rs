@@ -13,6 +13,7 @@ struct Device {
     stalls: bool,
     delays: u32,
     commits: u32,
+    tlb_ok: bool,
 }
 impl Device {
     fn new() -> Self {
@@ -22,6 +23,7 @@ impl Device {
             stalls: false,
             delays: 0,
             commits: 0,
+            tlb_ok: true,
         }
     }
     fn word(&self, offset: usize) -> u32 {
@@ -38,7 +40,15 @@ impl Device {
         v
     }
     fn address(&self, low: u32, high: u32) -> usize {
-        let address = ((high as u64) << 32) | low as u64;
+        let mut address = ((high as u64) << 32) | low as u64;
+        if (HOST_APERTURE..HOST_APERTURE + 16384).contains(&address) {
+            assert_eq!(self.registers.get(&0x1410).copied().unwrap_or(0) & 1, 1);
+            let offset = (address - HOST_APERTURE) as usize;
+            let table = 65536 + offset / 4096 * 8;
+            let entry = ((self.word(table + 4) as u64) << 32) | self.word(table) as u64;
+            assert_eq!(entry & 0xfff, 0x67);
+            address = BASE + 524288 + (entry & !0xfff) - 0x90000000 + (offset as u64 & 4095);
+        }
         assert!(address >= BASE && address < BASE + self.memory.len() as u64 * 4, "address {address:#x}");
         (address - BASE) as usize
     }
@@ -103,6 +113,9 @@ impl Io for Mock {
     fn write(&mut self, r: u32, v: u32) {
         let mut d = self.0.borrow_mut();
         d.registers.insert(r, v);
+        if r == 0x1470 && v == 1 && d.tlb_ok {
+            d.registers.insert(r, 0x10);
+        }
         if r == 0xd00c && d.registers.get(&0xd000).copied().unwrap_or(0) & 1 != 0 && !d.stalls {
             d.execute(v / 4);
         }
@@ -186,4 +199,39 @@ fn failed_ring_test_is_bounded_and_existing_owner_is_preserved() {
     d.borrow_mut().registers.insert(0xd000, 0x1235);
     assert!(matches!(start(&d), Err(Error(-16))));
     assert_eq!(d.borrow().registers[&0xd000], 0x1235);
+}
+
+#[test]
+fn upstream_gart_maps_only_the_explicit_coherent_buffer() {
+    let d = Rc::new(RefCell::new(Device::new()));
+    let mut e = start(&d).unwrap();
+    let table = unsafe { NonNull::new_unchecked(d.borrow_mut().memory.as_mut_ptr().add(65536 / 4).cast::<u64>()) };
+    unsafe { e.map_coherent_host(table, BASE + 65536, 0x90000000, 16384) }.unwrap();
+    for i in 0..1024 {
+        d.borrow_mut().put(524288 + i * 4, 0xe17ac390 ^ i as u32);
+    }
+    e.copy_pages(HOST_APERTURE, BASE + DST as u64, 1).unwrap();
+    for i in 0..1024 {
+        assert_eq!(d.borrow().word(DST + i * 4), 0xe17ac390 ^ i as u32);
+    }
+    e.copy_pages(BASE + DST as u64, HOST_APERTURE + 4096, 1).unwrap();
+    for i in 0..1024 {
+        assert_eq!(d.borrow().word(524288 + 4096 + i * 4), 0xe17ac390 ^ i as u32);
+    }
+    assert_eq!(e.copy_pages(HOST_APERTURE + 16384, BASE + DST as u64, 1), Err(Error(-22)));
+    assert_eq!(e.copy_pages(BASE + 65536, BASE + DST as u64, 1), Err(Error(-22)));
+    assert_eq!(unsafe { e.map_coherent_host(table, BASE + 65536, 0x90000000, 16384) }, Err(Error(-22)));
+    e.stop().unwrap();
+    assert_eq!(d.borrow().registers[&0x1410], 0);
+}
+#[test]
+fn upstream_gart_timeout_disables_translation_and_ring() {
+    let d = Rc::new(RefCell::new(Device::new()));
+    let mut e = start(&d).unwrap();
+    d.borrow_mut().tlb_ok = false;
+    let table = unsafe { NonNull::new_unchecked(d.borrow_mut().memory.as_mut_ptr().add(65536 / 4).cast::<u64>()) };
+    assert_eq!(unsafe { e.map_coherent_host(table, BASE + 65536, 0x90000000, 16384) }, Err(Error(-110)));
+    assert_eq!(d.borrow().delays, 50);
+    assert_eq!(d.borrow().registers[&0x1410], 0);
+    assert_eq!(d.borrow().registers[&0xd000] & 1, 0);
 }

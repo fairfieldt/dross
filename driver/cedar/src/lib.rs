@@ -1,7 +1,8 @@
 //! Cedar's synchronous local-VRAM DMA engine, hosted from Linux Radeon C.
 //!
 //! The owner must initialize the ASIC/VRAM first and exclusively own the GPU.
-//! This interface never enables PCI bus mastering, IRQs, host DMA or shaders.
+//! This interface never enables PCI bus mastering, IRQs or shaders. Host DMA
+//! requires an explicit coherent pinned-buffer mapping and owner-managed BME.
 #![no_std]
 extern crate alloc;
 use alloc::{boxed::Box, vec};
@@ -37,6 +38,7 @@ unsafe extern "C" {
         vram_end: u64,
         timeout_us: u32,
     ) -> i32;
+    fn cedar_map_host(state: *mut c_void, table: *mut u64, table_gpu: u64, bus: u64, bytes: u32) -> i32;
     fn cedar_copy_pages(state: *mut c_void, src: u64, dst: u64, pages: u32) -> i32;
     fn cedar_stop(state: *mut c_void) -> i32;
 }
@@ -63,6 +65,8 @@ pub struct Memory {
     pub vram_start: u64,
     pub vram_end: u64,
 }
+pub const HOST_APERTURE: u64 = 0x1000_0000;
+
 pub struct Engine<I: Io> {
     state: Box<[u64]>,
     // Box keeps C's callback context stable when Engine is moved.
@@ -106,6 +110,29 @@ impl<I: Io> Engine<I> {
             return Err(Error(result));
         }
         Ok(Self { state, _io: io, running: true })
+    }
+    /// Install upstream Radeon GART mapping for one coherent host buffer.
+    /// The returned GPU aperture begins at `HOST_APERTURE`.
+    ///
+    /// # Safety
+    /// `table` must exclusively map 32 KiB of local VRAM at `table_gpu`,
+    /// disjoint from command memory and display surfaces. The table mapping
+    /// must outlive this engine. `bus` must identify contiguous coherent,
+    /// pinned RAM of `bytes` bytes, which must remain pinned until `stop`
+    /// succeeds and PCI bus mastering is disabled by the owner. Bus mastering
+    /// must be disabled during this call. No IOMMU fallback is performed.
+    pub unsafe fn map_coherent_host(
+        &mut self,
+        table: NonNull<u64>,
+        table_gpu: u64,
+        bus: u64,
+        bytes: u32,
+    ) -> Result<(), Error> {
+        if !self.running {
+            return Err(Error(-5));
+        }
+        let result = unsafe { cedar_map_host(self.state.as_mut_ptr().cast(), table.as_ptr(), table_gpu, bus, bytes) };
+        if result == 0 { Ok(()) } else { Err(Error(result)) }
     }
     /// Copy disjoint, page-aligned VRAM ranges. Each submission is at most
     /// 1 MiB and completes before the next starts. Reserved engine pages and

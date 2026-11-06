@@ -214,6 +214,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
     let mut buses = [false; 256];
     buses[0] = true;
     let mut gpu = None;
+    let mut bridges = Vec::new();
     let mut usb = Vec::new();
     for bus in 0..256u16 {
         if !buses[bus as usize] {
@@ -245,6 +246,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
                     let routing = host.read32(bdf, 0x18).unwrap();
                     let secondary = (routing >> 8 & 255) as usize;
                     let subordinate = (routing >> 16 & 255) as usize;
+                    bridges.push((bdf,secondary,subordinate));
                     if secondary > bus as usize && secondary <= subordinate {
                         buses[secondary] = true;
                     }
@@ -486,10 +488,14 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         gpu_address,
         pitch,
     );
+    let ancestors = bridges.into_iter().filter(|&(_,s,e)|s <= (bdf>>8) as usize && (bdf>>8) as usize <= e)
+        .map(|(bridge,_,_)|(bridge,host.read32(bridge,4).unwrap() as u16)).collect();
     let acceleration = acceleration::Acceleration::start(
         mmio, gpu_address - offset, after.vram_mib as u64 * 1024 * 1024, mapping, vram_bus,
     );
     Framebuffer {
+        bus:acceleration::BusAuthority::new(host,dbi,config,bdf,ancestors),
+        staging:None,
         acceleration,
         surface,
         width: mode.width as u32,
@@ -501,6 +507,8 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
 /// The only display authority passed to the compositor is this mapped surface.
 pub struct Framebuffer {
     acceleration: acceleration::Acceleration,
+    bus:acceleration::BusAuthority,
+    staging:Option<acceleration::PinnedMapping>,
     surface: Mapping,
     pub width: u32,
     pub height: u32,
@@ -511,11 +519,53 @@ impl Framebuffer {
     pub fn copy_pages(&mut self, source_offset: u64, destination_offset: u64, pages: u32) -> Result<(),cedar_engine::Error> {
         self.acceleration.copy_pages(source_offset,destination_offset,pages)
     }
+    /// Map explicit coherent RAM through the upstream Radeon GART, then
+    /// enable bus mastering. Caller serializes this with USB PCI setup/stop.
+    pub fn prepare_staging(&mut self,authority:Handle)->Result<(),cedar_engine::Error> {
+        if self.staging.is_some() {return Ok(());}
+        let (staging,bus)=acceleration::PinnedMapping::allocate(authority,self.bytes()).map_err(|_|cedar_engine::Error(-12))?;
+        if let Err(error)=self.acceleration.map_host(bus,self.bytes() as u32) {
+            // BME has never been enabled for this allocation.
+            staging.reclaim();
+            return Err(error);
+        }
+        self.bus.enable();
+        self.staging=Some(staging);
+        Ok(())
+    }
+    pub fn staging_memory(&self)->Option<Handle> { self.staging.as_ref().map(|s|s.memory.memory) }
+    /// Correctness-only host DMA acceptance: upload and full readback using
+    /// the same pinned RAM/GART mapping the compositor will receive.
+    pub fn test_host_staging(&mut self) {
+        let stage=&self.staging.as_ref().expect("prepare staging").memory;
+        assert!(stage.len>=1<<20);
+        for i in 0..(1<<18) {stage.write(i*4,0x975a_20c3 ^ i.wrapping_mul(0x83c1_9a75));}
+        self.acceleration.upload(0,256,20<<20).expect("Cedar GART upload");
+        for i in 0..(1<<18) {stage.write(i*4,0);}
+        self.acceleration.readback(20<<20,0,256).expect("Cedar GART readback");
+        assert!((0..(1<<18)).all(|i|stage.read(i*4)==0x975a_20c3 ^ i.wrapping_mul(0x83c1_9a75)),"Cedar coherent host DMA full readback");
+        println!("rv-gpu: Cedar upstream GART, coherent RAM upload and 1 MiB complete readback PASS");
+    }
     pub fn memory(&self) -> Handle {
         self.surface.memory
     }
     pub fn bytes(&self) -> u64 {
         self.surface.len
+    }
+}
+impl Drop for Framebuffer {
+    fn drop(&mut self) {
+        let stopped=self.acceleration.stop();
+        self.bus.disable();
+        if let Some(staging)=&self.staging {
+            // A timeout quarantines backing in the kernel pin ledger.
+            if stopped.is_ok() {
+                staging.reclaim();
+                println!("rv-gpu: Cedar engine halted, PCI BME off and coherent DMA reclaimed PASS");
+            } else {
+                println!("rv-gpu: Cedar engine timeout; PCI BME off, DMA backing remains pinned");
+            }
+        }
     }
 }
 #[derive(Clone, Copy)]

@@ -99,7 +99,9 @@ int cedar_start(struct radeon_device *rdev, const struct cedar_io *io,
     return result;
 }
 static bool valid_copy_range(struct radeon_device *rdev, u64 addr, u32 bytes) {
+    if (rdev->gart.ready && addr >= rdev->mc.gtt_start && addr <= rdev->mc.gtt_end && bytes <= rdev->mc.gtt_end+1-addr) return true;
     if (addr < rdev->vram_start || addr > rdev->vram_end || bytes > rdev->vram_end-addr) return false;
+    if (rdev->gart.ptr && addr < rdev->gart.table_addr+32768 && rdev->gart.table_addr < addr+bytes) return false;
     u64 ring = rdev->ring[0].gpu_addr, wb = rdev->wb.gpu_addr;
     return !(addr < ring+16384 && ring < addr+bytes) && !(addr < wb+4096 && wb < addr+bytes);
 }
@@ -120,6 +122,41 @@ int cedar_stop(struct radeon_device *rdev) {
     if (!rdev->asic) return 0;
     int result = wait_idle(rdev, 0, false);
     r600_dma_stop(rdev);
+    /* Caller must also disable PCI bus mastering before reclaiming RAM. */
+    cedar_local_vm(rdev);
+    rdev->gart.ready = false;
     barrier(rdev);
     return result;
+}
+
+int cedar_map_host(struct radeon_device *rdev, volatile u64 *table, u64 table_gpu, u64 bus, u32 bytes) {
+    /* One coherent, contiguous, pinned below-4G buffer. The owner must keep
+     * bus mastering disabled until this function succeeds. */
+    if (!table || ((uintptr_t)table & 7) || ((table_gpu|bus|bytes) & 4095) || !bytes || bytes > 16*1024*1024 ||
+        bus < 4096 || bus >= (1ull<<32) || bytes > (1ull<<32)-bus || rdev->gart.ptr ||
+        !valid_copy_range(rdev,table_gpu,32768) || rdev->poisoned) return -EINVAL;
+    int result = wait_idle(rdev,0,false);
+    if (result) return result;
+    rdev->gart.ptr = (void *)table;
+    rdev->gart.robj = (void *)table;
+    rdev->gart.table_addr = table_gpu;
+    rdev->mc.gtt_start = 0x10000000;
+    rdev->mc.gtt_end = rdev->mc.gtt_start + bytes - 1;
+    rdev->mc.gtt_size = bytes;
+    rdev->dummy_page.addr = rdev->wb.gpu_addr;
+    for (unsigned i=0; i<4096; i++) rs600_gart_set_page(rdev,i,0);
+    for (unsigned i=0; i<bytes/4096; i++)
+        rs600_gart_set_page(rdev,i,rs600_gart_get_page_entry(bus+(u64)i*4096,
+            RADEON_GART_PAGE_VALID|RADEON_GART_PAGE_READ|RADEON_GART_PAGE_WRITE|RADEON_GART_PAGE_SNOOP));
+    flush(rdev);
+    result = cedar_upstream_gart_enable(rdev);
+    u32 response = (RREG32(VM_CONTEXT0_REQUEST_RESPONSE)&RESPONSE_TYPE_MASK)>>RESPONSE_TYPE_SHIFT;
+    if (result || response != 1) {
+        cedar_local_vm(rdev);
+        rdev->gart.ready = false;
+        rdev->poisoned = true;
+        r600_dma_stop(rdev);
+        return result ? result : -ETIMEDOUT;
+    }
+    return 0;
 }

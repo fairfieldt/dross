@@ -19,6 +19,25 @@
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define cpu_to_le32(v) (v)
 #define le32_to_cpu(v) (v)
+#define dev_err(...) ((void)0)
+#define pr_warn(...) ((void)0)
+#define __iomem
+#define writeq(v,p) (*(volatile uint64_t *)(p) = (v))
+/* Linux v6.12 radeon.h:599-603,847-851. */
+#define RADEON_GART_PAGE_VALID (1 << 0)
+#define RADEON_GART_PAGE_READ (1 << 1)
+#define RADEON_GART_PAGE_WRITE (1 << 2)
+#define RADEON_GART_PAGE_SNOOP (1 << 3)
+#define R600_PTE_VALID (1 << 0)
+#define R600_PTE_SYSTEM (1 << 1)
+#define R600_PTE_SNOOPED (1 << 2)
+#define R600_PTE_READABLE (1 << 5)
+#define R600_PTE_WRITEABLE (1 << 6)
+#define RADEON_IS_IGP 1
+#define CHIP_JUNIPER 2
+#define CHIP_CYPRESS 3
+#define CHIP_HEMLOCK 4
+#define CHIP_BARTS 5
 #define DRM_ERROR(...) ((void)0)
 #define DRM_INFO(...) ((void)0)
 typedef uint32_t u32;
@@ -52,7 +71,10 @@ struct radeon_device {
     struct cedar_io io;
     struct radeon_ring ring[1];
     struct { bool enabled; volatile u32 *wb; u64 gpu_addr; } wb;
-    struct { u64 visible_vram_size, real_vram_size; } mc;
+    struct { u64 visible_vram_size, real_vram_size, gtt_start, gtt_end, gtt_size; } mc;
+    struct { void *robj; void *ptr; u64 table_addr; bool ready; } gart;
+    struct { u64 addr; } dummy_page;
+    u32 flags;
     struct { u64 gpu_addr; } fence_drv[1];
     struct radeon_asic *asic;
     u32 usec_timeout, family;
@@ -86,4 +108,10 @@ void r600_dma_stop(struct radeon_device *);
 void evergreen_dma_fence_ring_emit(struct radeon_device *, struct radeon_fence *);
 struct radeon_fence *evergreen_copy_dma(struct radeon_device *, u64, u64, unsigned, struct dma_resv *);
 void cedar_local_vm(struct radeon_device *);
+int cedar_upstream_gart_enable(struct radeon_device *);
+void evergreen_pcie_gart_tlb_flush(struct radeon_device *);
+u64 rs600_gart_get_page_entry(u64, u32);
+void rs600_gart_set_page(struct radeon_device *, unsigned, u64);
+/* Fixed VRAM reservations are already mapped/pinned by the owner. */
+static inline int radeon_gart_table_vram_pin(struct radeon_device *d) { return d->gart.ptr ? 0 : -EINVAL; }
 #endif

@@ -39,7 +39,8 @@ fn main() {
             ][..],
         ),
         ("evergreen_dma", &["evergreen_dma_fence_ring_emit", "evergreen_copy_dma"][..]),
-        ("evergreen", &["evergreen_agp_enable"][..]),
+        ("evergreen", &["evergreen_agp_enable", "evergreen_pcie_gart_tlb_flush", "evergreen_pcie_gart_enable"][..]),
+        ("rs600", &["rs600_gart_get_page_entry", "rs600_gart_set_page"][..]),
     ] {
         let path = upstream.join(format!("{file}.c"));
         let source = fs::read_to_string(&path).unwrap();
@@ -53,7 +54,7 @@ fn main() {
         }
         // The selected cache/TLB setup has no external linkage upstream.
         if file == "evergreen" {
-            selected.push_str("void cedar_local_vm(struct radeon_device *rdev) { evergreen_agp_enable(rdev); }\n");
+            selected.push_str("void cedar_local_vm(struct radeon_device *rdev) { evergreen_agp_enable(rdev); }\nint cedar_upstream_gart_enable(struct radeon_device *rdev) { return evergreen_pcie_gart_enable(rdev); }\n");
         }
         fs::write(out.join(format!("{file}.c")), selected).unwrap();
         println!("cargo:rerun-if-changed={}", path.display());
@@ -79,7 +80,7 @@ fn main() {
         .include(root.join("c"))
         .include(&upstream)
         .file(root.join("c/core.c"));
-    for f in ["r600_dma", "evergreen_dma", "evergreen"] {
+    for f in ["r600_dma", "evergreen_dma", "evergreen", "rs600"] {
         cc.file(out.join(format!("{f}.c")));
     }
     cc.compile("cedar_radeon");

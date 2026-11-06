@@ -22,3 +22,7 @@ code. `r600d.h` and `evergreend.h` are compiled unchanged.
 | `r600d.h` | `b8bb5c2e36bf837f5401d304f85aeb22692e477103279558c6749727710c7420` |
 | `radeon_asic.c` | `33cf933f2c408ebe09dc295efd5bf225f008b0c35272205884b52cc4c36ac456` |
 | `rv770.c` | `55a75f0cd559a34521e9b64c0068212afb7d1dd23eef8eaceec398656c971b48` |
+| `rs600.c` | `ae5ab7009df06fef9a241f1ce18a785f94976dd7394fab5ccb56239afe17d2c8` |
+
+The freestanding adapter copies the GART/PTE flag definitions from the same
+commit’s `radeon.h` (SHA-256 `911edc65873f2be23216ce343208234b7595743f3dd4097f87ccbe054493f983`).
