@@ -119,3 +119,26 @@ and 0x61c/0x624. It is not a clock policy or DPM interface.
 Remaining: CP/shader firmware and execution, classic Radeon DRM/GEM/winsys,
 Mesa r600/OpenGL, hardware cursor, general buffer allocation, and suspend/reset
 recovery. The amdgpu winsys cannot serve this pre-GCN GPU.
+
+The physical commands used for the coherent-DMA check and reverse pair were:
+
+```sh
+python3 dross/rv64/run-unmatched.py dross/target/dross-rv64-rv-gpu.Image \
+    --port /dev/cu.usbserial-201201 \
+    --log results/rv64/cedar-20261105/cedar-gart-2.log \
+    --expect 'Cedar engine halted, PCI BME off and coherent DMA reclaimed PASS'
+python3 results/rv64/cedar-20261105/compare-autostop.py \
+    results/rv64/cedar-20261105/present-repeat-cpu.Image \
+    --port /dev/cu.usbserial-201201 \
+    --log results/rv64/cedar-20261105/present-repeat-cpu-1.log \
+    --expect 'rv-desktop: compositor, terminal and surface reclamation PASS'
+python3 results/rv64/cedar-20261105/compare-autostop.py \
+    results/rv64/cedar-20261105/present-repeat-staged.Image \
+    --port /dev/cu.usbserial-201201 \
+    --log results/rv64/cedar-20261105/present-repeat-staged-1.log \
+    --expect 'Cedar engine halted, PCI BME off and coherent DMA reclaimed PASS'
+```
+
+They require an exclusive Unmatched UART/JTAG window. The runner refuses to
+overwrite evidence; a subsequent run must use a new log name and the intended
+archived Image, rather than a mutable build output.
