@@ -45,13 +45,16 @@ fn now() -> Option<u64> {
     let boot = BOOT_EPOCH.load(Ordering::Relaxed);
     (boot != 0).then(|| boot + sys::clock() / 1_000_000_000)
 }
+/// The same in milliseconds, for the window, once `now` works.
+fn now_ms() -> i64 {
+    (BOOT_EPOCH.load(Ordering::Relaxed) * 1000 + sys::clock() / 1_000_000) as i64
+}
 
 /// TLS if the program was given certificates to trust. Certificates that can't be read mean no connections.
 fn connector(b: &Bootstrap) -> Result<MaybeTls<NativeNetwork>, String> {
     let inner = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
     let Some(ca) = b.handle("ca") else { return Ok(MaybeTls::Plain(inner)) };
     let roots = read_text(ca).ok_or(String::from("no certificates"))?;
-    BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
     let peer = b.value("webb3-at").map(String::from);
     Ok(MaybeTls::Tls(TlsConnector { inner, config: oscar_tls::config(roots.as_bytes(), now)?, peer }))
 }
@@ -89,6 +92,10 @@ fn main(bootstrap: Handle) -> i32 {
         }
     };
     let mut app = App::build(&mut ui, random);
+    BOOT_EPOCH.store(b.value_u64("epoch").unwrap_or(0), Ordering::Relaxed);
+    if now().is_some() {
+        app.set_clock(now_ms);
+    }
     let _ = ui.set_resizable(oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT);
     let key = b.handle("key").and_then(read_text).unwrap_or_default();
     let address = b.value("webb3").map(String::from).unwrap_or_default();

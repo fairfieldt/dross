@@ -8,6 +8,7 @@ mod files;
 mod inbox;
 mod list;
 mod new_task;
+mod questions;
 mod settings;
 mod task_view;
 mod tasks;
@@ -19,7 +20,8 @@ use crate::http::uuid4;
 use crate::m;
 use crate::net::{News, Request};
 use crate::route::{History, Route, Section};
-use crate::rules::TaskFilter;
+use crate::endpoints::Answer;
+use crate::rules::{TaskFilter, badge_count, merge_fetched};
 use files::Files;
 use inbox::Inbox;
 use list::Row as ListEntry;
@@ -69,12 +71,27 @@ fn truncated(text: &str) -> String {
 
 /// What every section uses: what the server has said, and how to ask it for more.
 struct Shared {
+    /// What's been heard of tasks, from lists and the live stream. What this holds isn't what shows: `rules` decides that.
     sessions: Vec<Session>,
+    /// What the live stream said while a refresh was on its way, which is newer than what comes.
+    changed: Vec<Session>,
+    /// What the Tasks list is narrowed to.
+    filter: TaskFilter,
     inbox: Vec<InboxItem>,
     permissions: Vec<Permission>,
     machines: Vec<Machine>,
     requests: Vec<Request>,
     random: fn() -> [u8; 16],
+    /// Milliseconds since 1970, if this machine knows. Nothing that matters needs it: without it, nothing counts as old.
+    clock: Option<fn() -> i64>,
+    /// When this client began keeping track, so that an install doesn't start with everything unread.
+    seen_since: i64,
+    /// Each task's last activity when it was last on show.
+    seen: BTreeMap<String, i64>,
+    /// What's in each task's message box, as a draft belongs to its task.
+    drafts: BTreeMap<String, String>,
+    /// Whether the window has the focus. Nothing counts as seen without it.
+    focused: bool,
     status: Id<Label>,
     refreshing: bool,
     refresh_again: bool,
@@ -96,7 +113,25 @@ impl Shared {
             self.refresh_again = true;
         } else {
             self.refreshing = true;
-            self.requests.push(Request::Refresh(TaskFilter::default()));
+            self.changed.clear();
+            self.requests.push(Request::Refresh(self.filter.clone()));
+        }
+    }
+    fn now(&self) -> Option<i64> {
+        self.clock.map(|clock| clock())
+    }
+    fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+    /// A newer row for a task.
+    fn keep_session(&mut self, session: &Session) {
+        match self.sessions.iter_mut().find(|s| s.id == session.id) {
+            Some(row) => *row = session.clone(),
+            None => self.sessions.push(session.clone()),
+        }
+        if self.refreshing {
+            self.changed.retain(|s| s.id != session.id);
+            self.changed.push(session.clone());
         }
     }
     fn go_to(&mut self, route: Route) {
@@ -111,6 +146,14 @@ impl Shared {
     }
     fn say_plain<B: Backend>(&self, ui: &mut Ui<B>, text: &str) {
         ui.update(self.status, |status, _| status.set_plain(text));
+    }
+    /// What's in a task's message box, which empty means there's no draft.
+    fn set_draft(&mut self, task: &str, text: String) {
+        if text.is_empty() {
+            self.drafts.remove(task);
+        } else {
+            self.drafts.insert(task.to_string(), text);
+        }
     }
     /// Follows a link. There's no browser here, so one leading elsewhere is copied.
     fn follow<B: Backend>(&mut self, ui: &mut Ui<B>, from: Id<Document>, url: &str) {
@@ -212,18 +255,26 @@ impl App {
             list_offsets: BTreeMap::new(),
             shared: Shared {
                 sessions: Vec::new(),
+                changed: Vec::new(),
+                filter: TaskFilter::default(),
                 inbox: Vec::new(),
                 permissions: Vec::new(),
                 machines: Vec::new(),
                 requests: Vec::new(),
                 random,
+                clock: None,
+                // With no clock, only a reply not yet seen is unread.
+                seen_since: i64::MAX,
+                seen: BTreeMap::new(),
+                drafts: BTreeMap::new(),
+                focused: true,
                 status,
                 refreshing: false,
                 refresh_again: false,
                 going: None,
                 closing: None,
             },
-            tasks: Tasks::new(),
+            tasks: Tasks::default(),
             task,
             inbox,
             new_task,
@@ -253,10 +304,20 @@ impl App {
         &self.route
     }
 
+    /// Tells it the time, as milliseconds since 1970, on a machine that knows. Tracking what's unread starts now.
+    pub fn set_clock(&mut self, clock: fn() -> i64) {
+        self.shared.clock = Some(clock);
+        self.shared.seen_since = clock();
+    }
+
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
         match event {
             Event::CloseRequested => self.closed = true,
             Event::Timeout => self.tick(ui),
+            Event::WindowFocus(focused) => {
+                self.shared.focused = focused;
+                self.task.focus_changed(ui, &self.shared);
+            }
             Event::Activated(id) if id == self.tasks_button => self.open_section(ui, Section::Tasks),
             Event::Activated(id) if id == self.inbox_button => self.open_section(ui, Section::Inbox),
             Event::Activated(id) if id == self.new_button => self.go(ui, Route::NewTask),
@@ -302,7 +363,7 @@ impl App {
     }
 
     pub fn news<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
-        let relist = matches!(news, News::Lists { .. } | News::Session(_));
+        let relist = matches!(news, News::Lists { .. } | News::Session(_) | News::Answer(Answer::Session(_) | Answer::Children { .. }));
         self.absorb(ui, &news);
         match news {
             news @ (News::Image { .. }
@@ -311,8 +372,8 @@ impl App {
             | News::TaskReset(_)
             | News::Page { .. }
             | News::CaughtUp { .. }
-            | News::Sent
-            | News::SendFailed(_)) => self.task.take_news(ui, &mut self.shared, news),
+            | News::Sent { .. }
+            | News::SendFailed { .. }) => self.task.take_news(ui, &mut self.shared, news),
             news => {
                 let shared = &mut self.shared;
                 self.task.news(ui, shared, &news);
@@ -337,22 +398,16 @@ impl App {
             News::Stale | News::Changed => shared.refresh(),
             News::Lists { sessions, inbox, permissions, machines } => {
                 shared.refreshing = false;
+                shared.sessions = merge_fetched(sessions.clone(), core::mem::take(&mut shared.changed));
                 if core::mem::take(&mut shared.refresh_again) {
                     shared.refresh();
                 }
-                shared.sessions = sessions.clone();
                 shared.inbox = inbox.clone();
                 shared.permissions = permissions.clone();
                 shared.machines = machines.clone();
                 shared.say_plain(ui, "");
             }
-            News::Session(session) => {
-                match shared.sessions.iter_mut().find(|s| s.id == session.id) {
-                    Some(row) => *row = session.clone(),
-                    None => shared.sessions.push(session.clone()),
-                }
-                shared.sessions.retain(|s| !s.archived);
-            }
+            News::Session(session) | News::Answer(Answer::Session(session)) => shared.keep_session(session),
             News::Failed(why) => {
                 shared.refreshing = false;
                 shared.say_plain(ui, why);
@@ -440,6 +495,7 @@ impl App {
         let page = self.page_of(&route);
         ui.update(self.pages, |pages, _| pages.show(page));
         let shared = &mut self.shared;
+        self.task.set_showing(ui, shared, page == PAGE_TASK);
         match &route {
             Route::Task { id, .. } => self.task.open(ui, shared, id),
             // It opens its task, where it's answered.
@@ -448,7 +504,7 @@ impl App {
                     self.task.open(ui, shared, &session);
                 }
             }
-            Route::Inbox(Some(id)) => self.inbox.open_item(ui, shared, id, self.list.into()),
+            Route::Inbox(Some(id)) => self.inbox.show_item(ui, shared, id, self.list.into()),
             Route::NewTask => self.new_task.show(ui, shared),
             Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => self.webb.show(ui, shared, &route),
             Route::Files(_) => self.files.show(ui, shared, &route),
@@ -495,11 +551,15 @@ impl App {
 
     /// Redraws the list beside the page, and the Inbox count.
     fn show_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
-        let count = self.shared.inbox.len() + self.shared.permissions.len();
+        let count = badge_count(&self.shared.inbox, &self.shared.permissions);
         ui.update(self.inbox_button, |button, _| button.set_message(m::inbox_count(count as i64)));
-        let shared = &self.shared;
+        let shared = &mut self.shared;
+        let selected = match &self.route {
+            Route::Task { id, .. } => Some(id.as_str()),
+            _ => None,
+        };
         self.rows = match self.route.section() {
-            Section::Tasks => self.tasks.rows(ui, shared),
+            Section::Tasks => self.tasks.rows(ui, shared, selected),
             Section::Inbox => self.inbox.rows(ui, shared),
             Section::Webb | Section::Notes | Section::Scouts => self.webb.rows(ui, shared, &self.route),
             Section::Files => self.files.rows(ui, shared, &self.route),

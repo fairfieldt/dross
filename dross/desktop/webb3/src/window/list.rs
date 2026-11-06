@@ -9,13 +9,19 @@ pub(super) struct Row {
     pub(super) detail: String,
     /// What it opens. A heading opens nothing.
     pub(super) route: Option<Route>,
+    /// How many levels it's under another row.
+    pub(super) depth: usize,
 }
 impl Row {
     pub(super) fn heading(title: String) -> Self {
-        Self { title, detail: String::new(), route: None }
+        Self { title, detail: String::new(), route: None, depth: 0 }
     }
     pub(super) fn item(title: String, detail: String, route: Route) -> Self {
-        Self { title, detail, route: Some(route) }
+        Self { title, detail, route: Some(route), depth: 0 }
+    }
+    pub(super) fn at_depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
     }
 }
 
@@ -25,7 +31,7 @@ pub(super) fn show_rows<B: Backend>(ui: &mut Ui<B>, list: Id<List>, rows: &[Row]
     let shown = rows
         .iter()
         .map(|row| match &row.route {
-            Some(_) => ListRow::new(row.title.clone(), row.detail.clone()),
+            Some(_) => ListRow::new(format!("{}{}", "  ".repeat(row.depth), row.title), row.detail.clone()),
             None => ListRow::heading(row.title.clone()),
         })
         .collect();

@@ -76,7 +76,7 @@ fn main() {
                 net.request(Request::Open(session.clone()));
                 net.request(Request::Watch(Some(session)));
             }
-            News::Sent => println!("sent"),
+            News::Sent { .. } => println!("sent"),
             News::Folders(_, folders) => println!("folders: {}", folders.len()),
             other => println!("{other:?}"),
         }

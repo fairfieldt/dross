@@ -281,7 +281,7 @@ fn a_gateway_error_is_asked_again_only_if_that_is_safe() {
     assert_eq!(failure(&news), "503 ");
     assert_eq!(server.count("GET /api/machines/down"), 3);
     net.request(Request::Send { session: "t".into(), text: "hi".into(), client_id: "c".into() });
-    until(&news, "the send failing", |n| matches!(n, News::SendFailed(_)).then_some(()));
+    until(&news, "the send failing", |n| matches!(n, News::SendFailed { .. }).then_some(()));
     assert_eq!(server.count("POST /api/sessions/t/commands"), 1);
 }
 
@@ -486,7 +486,7 @@ fn requests_run_one_at_a_time_in_order_while_streams_and_pictures_go_on() {
     go.send(()).unwrap();
     folders_news(&news, "first");
     for _ in 0..2 {
-        until(&news, "sending", |n| matches!(n, News::Sent).then_some(()));
+        until(&news, "sending", |n| matches!(n, News::Sent { .. }).then_some(()));
     }
     server.wait_for("POST", 3);
     let posts: Vec<Value> = server
@@ -551,7 +551,7 @@ fn a_request_too_big_for_the_sockets_goes_whole_while_the_streams_go_on() {
     thread::sleep(Duration::from_millis(100));
     net.request(Request::Watch(Some("a".into())));
     go.send(()).unwrap();
-    until(&news, "sending", |n| matches!(n, News::Sent).then_some(()));
+    until(&news, "sending", |n| matches!(n, News::Sent { .. }).then_some(()));
     let body: Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
     assert_eq!(body["payload"]["content"][0]["text"].as_str().unwrap().len(), SIZE);
     assert_eq!(body["payload"]["content"][0]["text"], json!(text));

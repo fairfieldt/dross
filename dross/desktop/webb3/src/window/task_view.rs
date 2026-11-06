@@ -2,9 +2,12 @@
 use alloc::{collections::BTreeSet, string::{String, ToString}, vec::Vec};
 use super::{MAX_INPUT, QUIET, Shared, truncated};
 use crate::api::{Item, Page, Permission, Session};
+use crate::endpoints::{Answer, Answers, Api};
 use crate::net::{News, PAGE, Request};
+use crate::rules::composer;
 use crate::transcript::{self, Pictures};
 use crate::m;
+use super::questions::QuestionForm;
 use oscar_text::Truncate;
 use oscar_ui::{
     AnyId, Backend, Event, Id, Key, Ui,
@@ -17,6 +20,14 @@ const MAX_ENTRIES: usize = 400;
 pub const MAX_PICTURES: usize = 64 << 20;
 /// The row that asks for earlier messages. Items' own keys come from the server and have an id in them.
 const OLDER: &str = "older";
+/// The note that history is being rebuilt, at the end of the transcript.
+const REBUILDING: &str = "rebuilding";
+/// How often to ask again while the server rebuilds a task's history.
+const PROJECTION_POLL: u64 = 2_000_000_000;
+/// How long a final reply stays in view before it counts as seen.
+const DWELL: u64 = 800_000_000;
+/// How often to look at whether it's in view, as nothing says when the user scrolls.
+const REVIEW_POLL: u64 = 200_000_000;
 
 struct Entry {
     item: Item,
@@ -39,13 +50,29 @@ struct OpenTask {
     /// A catch-up is on its way, and whether another is wanted after it.
     catching_up: bool,
     again: bool,
+    /// The final reply reported as seen.
     reviewed: Option<String>,
+    /// Its row, kept here as a list might not have it.
+    session: Option<Session>,
+    /// The server is rebuilding its history, and when to ask again.
+    rebuilding: bool,
+    poll_at: Option<u64>,
 }
 
 /// One button on the permission strip.
 struct Allow {
     id: String,
-    decision: &'static str,
+    /// What's sent as the decision.
+    kind: String,
+}
+
+/// A message on its way. It's kept after a failure, so that sending the same words again is the same message: the
+/// server treats the two as one.
+struct Sending {
+    session: String,
+    text: String,
+    client_id: String,
+    failed: bool,
 }
 
 pub(super) struct TaskPage {
@@ -57,11 +84,18 @@ pub(super) struct TaskPage {
     send: Id<Button>,
     stop: Id<Button>,
     open: Option<OpenTask>,
+    /// The permissions on the strip, in order, with the questions each asks.
+    ask_ids: Vec<String>,
+    ask_forms: Vec<QuestionForm>,
     ask_choices: Vec<(Id<Button>, Allow)>,
     ask_rows: Vec<Id<Column>>,
-    /// What's being sent and its id, reused if the same text is sent again after a failure: the
-    /// server treats the two as one message.
-    sending: Option<(String, String)>,
+    resume_note: Option<Id<Label>>,
+    sending: Vec<Sending>,
+    /// Whether its page is the one on show.
+    showing: bool,
+    /// When to look again at whether the final reply is in view, and how long it has been.
+    review_check: Option<u64>,
+    review_since: Option<u64>,
 }
 
 /// Asks for the pictures of an item that haven't been asked for yet, unless they wouldn't fit.
@@ -99,9 +133,15 @@ impl TaskPage {
             send,
             stop,
             open: None,
+            ask_ids: Vec::new(),
+            ask_forms: Vec::new(),
             ask_choices: Vec::new(),
             ask_rows: Vec::new(),
-            sending: None,
+            resume_note: None,
+            sending: Vec::new(),
+            showing: false,
+            review_check: None,
+            review_since: None,
         }
     }
 
@@ -111,14 +151,18 @@ impl TaskPage {
     }
 
     pub(super) fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
+        if self.ask_forms.iter_mut().any(|form| form.handle(ui, shared, event)) {
+            return true;
+        }
         match event {
             Event::Activated(id) if id == self.send => self.send_message(ui, shared),
             Event::Submitted(id) if id == self.input => self.send_message(ui, shared),
             Event::Activated(id) if id == self.stop => self.interrupt(shared),
-            Event::UnhandledKey { key: Key::PageUp, .. } => {
+            Event::Changed(id) if id == self.input => self.keep_draft(ui, shared),
+            Event::UnhandledKey { key: Key::PageUp, .. } if self.showing => {
                 ui.update(self.scroll, |scroll, cx| scroll.page(cx, -1));
             }
-            Event::UnhandledKey { key: Key::PageDown, .. } => {
+            Event::UnhandledKey { key: Key::PageDown, .. } if self.showing => {
                 ui.update(self.scroll, |scroll, cx| scroll.page(cx, 1));
             }
             Event::Activated(id) => return self.activated(ui, shared, id),
@@ -137,7 +181,16 @@ impl TaskPage {
             return true;
         }
         if let Some((_, allow)) = self.ask_choices.iter().find(|(b, _)| id == *b) {
-            shared.ask(Request::Permission { id: allow.id.clone(), decision: allow.decision.to_string(), answers: Default::default(), client_id: shared.new_id() });
+            let (permission, kind) = (allow.id.clone(), allow.kind.clone());
+            let questions = shared.permissions.iter().find(|p| p.id == permission).map_or(Vec::new(), |p| p.questions.clone());
+            let form = self.ask_ids.iter().position(|shown| *shown == permission).and_then(|at| self.ask_forms.get(at));
+            let answers = form.and_then(|form| form.answers(ui, &questions));
+            // Allowing needs its questions answered. Denying doesn't.
+            if answers.is_none() && kind.starts_with("allow") {
+                return true;
+            }
+            let answers = answers.unwrap_or_else(Answers::new);
+            shared.ask(Request::Permission { id: permission, decision: kind, answers, client_id: shared.new_id() });
             return true;
         }
         false
@@ -153,7 +206,7 @@ impl TaskPage {
                         open.cursor = open.cursor.max(item.seq);
                     }
                     self.upsert(ui, shared, item);
-                    self.mark_reviewed(shared);
+                    self.mark_reviewed(ui);
                 }
             }
             News::TaskStale(session) => self.catch_up(shared, &session),
@@ -164,13 +217,20 @@ impl TaskPage {
             }
             News::Page { session, page, older } => self.page(ui, shared, &session, page, older),
             News::CaughtUp { session, page, count } => self.caught_up(ui, shared, &session, page, count),
-            News::Sent => self.sending = None,
-            News::SendFailed(why) => {
-                if let Some((text, _)) = &self.sending {
-                    let text = text.clone();
-                    let empty = ui.get(self.input).is_some_and(|i| i.text().is_empty());
-                    if empty {
-                        ui.update(self.input, |input, cx| input.set_text(cx, &text));
+            News::Sent { client_id, .. } => self.sending.retain(|sending| sending.client_id != client_id),
+            News::SendFailed { session, client_id, why } => {
+                // The words go back in their task's box, unless the user has started on something else.
+                if let Some(sending) = self.sending.iter_mut().find(|sending| sending.client_id == client_id) {
+                    sending.failed = true;
+                    let text = sending.text.clone();
+                    if self.open.as_ref().is_some_and(|o| o.id == session) {
+                        let empty = ui.get(self.input).is_some_and(|i| i.text().is_empty());
+                        if empty {
+                            ui.update(self.input, |input, cx| input.set_text(cx, &text));
+                            shared.drafts.insert(session, text);
+                        }
+                    } else {
+                        shared.drafts.entry(session).or_insert(text);
                     }
                 }
                 shared.say_plain(ui, &why);
@@ -186,15 +246,102 @@ impl TaskPage {
                 self.update_open_task(ui, shared);
                 self.update_asks(ui, shared);
             }
-            News::Session(_) => self.update_open_task(ui, shared),
+            News::Session(_) | News::Answer(Answer::Session(_)) => self.update_open_task(ui, shared),
             _ => {}
         }
     }
 
     pub(super) fn wake_at(&self) -> Option<u64> {
-        None
+        [self.review_check, self.open.as_ref().and_then(|open| open.poll_at)].into_iter().flatten().min()
     }
-    pub(super) fn tick<B: Backend>(&mut self, _ui: &mut Ui<B>, _shared: &mut Shared, _now: u64) {}
+
+    pub(super) fn tick<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, now: u64) {
+        if let Some(open) = &mut self.open
+            && open.poll_at.is_some_and(|at| at <= now)
+        {
+            open.poll_at = None;
+            shared.ask(Request::Open(open.id.clone()));
+        }
+        if self.review_check.is_some_and(|at| at <= now) {
+            self.look_for_review(ui, shared, now);
+        }
+    }
+
+    pub(super) fn set_showing<B: Backend>(&mut self, ui: &Ui<B>, shared: &mut Shared, showing: bool) {
+        self.showing = showing;
+        self.note_seen(shared);
+        self.mark_reviewed(ui);
+    }
+
+    pub(super) fn focus_changed<B: Backend>(&mut self, ui: &Ui<B>, shared: &Shared) {
+        if !shared.focused {
+            self.review_since = None;
+        }
+        self.mark_reviewed(ui);
+    }
+
+    /// The final reply that hasn't been reported as seen, if the task has finished with it: text it shows while still
+    /// working isn't its final reply.
+    fn review_target(&self) -> Option<(String, String)> {
+        let open = self.open.as_ref()?;
+        let session = open.session.as_ref()?;
+        if !open.loaded || session.reviewed || session.is_busy() {
+            return None;
+        }
+        let item = session.final_item.as_ref().filter(|item| open.reviewed.as_ref() != Some(*item))?;
+        open.entries.iter().any(|e| e.shown && e.item.id == *item).then(|| (session.id.clone(), item.clone()))
+    }
+
+    /// Whether there's a reply to watch for. Looks soon if so.
+    fn mark_reviewed<B: Backend>(&mut self, ui: &Ui<B>) {
+        if self.review_target().is_none() {
+            self.review_check = None;
+            self.review_since = None;
+        } else if self.review_check.is_none() {
+            self.review_check = Some(ui.backend().now());
+        }
+    }
+
+    /// A final reply counts as seen only once its task's page has been on show, in the focused window, with the end of
+    /// the transcript in view, for a moment. A row in a list or a task behind another page doesn't count. With nothing to
+    /// say where one section of a document is, this asks for the end of it all, which a reply followed by anything else
+    /// asks too much of.
+    fn look_for_review<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, now: u64) {
+        let Some((session, item)) = self.review_target() else {
+            self.review_check = None;
+            self.review_since = None;
+            return;
+        };
+        let in_view = self.showing && shared.focused && ui.get(self.scroll).is_some_and(Scroll::at_end);
+        if !in_view {
+            self.review_since = None;
+        } else if now.saturating_sub(*self.review_since.get_or_insert(now)) >= DWELL {
+            if let Some(open) = &mut self.open {
+                open.reviewed = Some(item.clone());
+            }
+            self.review_since = None;
+            self.review_check = None;
+            shared.ask(Request::Reviewed { session, item });
+            return;
+        }
+        self.review_check = Some(now + REVIEW_POLL);
+    }
+
+    /// While a task is on show, what it has done is seen.
+    fn note_seen(&self, shared: &mut Shared) {
+        if self.showing
+            && let Some(session) = self.open.as_ref().and_then(|open| open.session.as_ref())
+        {
+            shared.seen.insert(session.id.clone(), session.last_activity_at.unwrap_or(0));
+        }
+    }
+
+    fn keep_draft<B: Backend>(&self, ui: &Ui<B>, shared: &mut Shared) {
+        if let Some(open) = &self.open {
+            let text = ui.get(self.input).map_or(String::new(), |input| input.text().to_string());
+            shared.set_draft(&open.id, text);
+        }
+    }
 
     /// A picture came, or won't. Everything that shows it changes, and what's in view stays.
     fn picture_arrived<B: Backend>(&mut self, ui: &mut Ui<B>, blob: String, picture: Option<Arc<Picture>>) {
@@ -241,10 +388,13 @@ impl TaskPage {
         }
     }
 
-    /// Closes the open task, which nothing shows any more.
+    /// Closes the open task, which nothing shows any more. Its draft stays with it.
     pub(super) fn leave<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         if self.open.take().is_some() {
             ui.update(self.transcript, |document, _| document.clear());
+            ui.update(self.input, |input, cx| input.set_text(cx, ""));
+            self.review_check = None;
+            self.review_since = None;
             shared.ask(Request::ForgetImages);
             shared.ask(Request::Watch(None));
         }
@@ -268,9 +418,19 @@ impl TaskPage {
             catching_up: false,
             again: false,
             reviewed: None,
+            session: shared.session(id).cloned(),
+            rebuilding: false,
+            poll_at: None,
         });
+        if let Some(draft) = shared.drafts.get(id) {
+            ui.update(self.input, |input, cx| input.set_text(cx, draft));
+        }
         shared.ask(Request::Open(id.to_string()));
         shared.ask(Request::Watch(Some(id.to_string())));
+        // A link can lead to a task no list has.
+        if shared.session(id).is_none() {
+            shared.ask(Request::Api(Api::Session(id.to_string())));
+        }
         self.update_open_task(ui, shared);
         self.update_asks(ui, shared);
         ui.focus(self.input);
@@ -278,14 +438,28 @@ impl TaskPage {
 
     /// The open task's heading and what can be done to it.
     fn update_open_task<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
-        let Some(open) = &self.open else { return };
-        let session = shared.sessions.iter().find(|s| s.id == open.id);
+        let Some(open) = &mut self.open else { return };
+        if let Some(session) = shared.session(&open.id) {
+            open.session = Some(session.clone());
+        }
+        let session = open.session.as_ref();
         let label = session.map_or(String::new(), Session::label);
-        let (can_send, can_interrupt) = session.map_or((false, false), |s| (s.control.can.send, s.control.can.interrupt));
+        let rules = session.map(|s| composer(s, false));
+        let can_send = rules.is_some_and(|r| r.can_send);
         ui.update(self.heading, |heading, _| heading.set_plain(label));
         ui.set_enabled(self.send, can_send);
         ui.set_enabled(self.input, can_send);
-        ui.set_enabled(self.stop, can_interrupt);
+        ui.set_enabled(self.stop, rules.is_some_and(|r| r.can_interrupt));
+        // Only until something else on the strip goes above it, and only when it's so.
+        let resumes = rules.is_some_and(|r| r.resume);
+        match self.resume_note {
+            Some(note) if !resumes => {
+                ui.remove(note);
+                self.resume_note = None;
+            }
+            None if resumes => self.resume_note = Some(ui.add(self.asks, Label::new(m::will_resume()).color(QUIET))),
+            _ => {}
+        }
         if let Some(session) = session
             && open.epoch != 0
             && session.epoch != 0
@@ -293,48 +467,46 @@ impl TaskPage {
         {
             let (id, epoch) = (session.id.clone(), session.epoch);
             shared.ask(Request::Open(id));
-            if let Some(open) = &mut self.open {
-                open.epoch = epoch;
-            }
+            open.epoch = epoch;
         }
-        self.mark_reviewed(shared);
+        self.note_seen(shared);
+        self.mark_reviewed(ui);
     }
 
-    /// The task's final answer has now been shown.
-    fn mark_reviewed(&mut self, shared: &mut Shared) {
-        let Some(open) = &mut self.open else { return };
-        let Some(session) = shared.sessions.iter().find(|s| s.id == open.id) else { return };
-        if !open.loaded || session.reviewed {
+    /// Permissions the open task is waiting on, above its message box. Left alone while they're the same, so that what's
+    /// being typed into one stays.
+    fn update_asks<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
+        let pending: Vec<Permission> = match &self.open {
+            Some(open) => shared.permissions.iter().filter(|p| p.session == open.id).cloned().collect(),
+            None => Vec::new(),
+        };
+        if pending.iter().map(|p| &p.id).eq(self.ask_ids.iter()) {
             return;
         }
-        if let Some(item) = &session.final_item
-            && open.reviewed.as_ref() != Some(item)
-            && open.entries.iter().any(|e| e.item.id == *item)
-        {
-            open.reviewed = Some(item.clone());
-            let request = Request::Reviewed { session: session.id.clone(), item: item.clone() };
-            shared.ask(request);
-        }
-    }
-
-    /// Permissions the open task is waiting on, above its message box.
-    fn update_asks<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
         for row in self.ask_rows.drain(..) {
             ui.remove(row);
         }
         self.ask_choices.clear();
-        let Some(open) = &self.open else { return };
-        let pending: Vec<Permission> = shared.permissions.iter().filter(|p| p.session == open.id).cloned().collect();
+        self.ask_forms.clear();
+        self.ask_ids = pending.iter().map(|p| p.id.clone()).collect();
         for permission in pending {
             let row = ui.add(self.asks, Column::new().gap(2));
             ui.add(row, Label::new(m::permission(permission.tool.as_str())));
             if !permission.summary.is_empty() {
                 ui.add(row, Label::plain(truncated(&permission.summary)).color(QUIET));
             }
-            let buttons = ui.add(row, Row::new().gap(4));
-            for (message, decision) in [(m::allow_once(), "allowOnce"), (m::allow_always(), "allowAlways"), (m::deny(), "deny")] {
-                let button = ui.add(buttons, Button::new(message));
-                self.ask_choices.push((button, Allow { id: permission.id.clone(), decision }));
+            let mut form = QuestionForm::default();
+            form.add(ui, row, &permission.questions);
+            self.ask_forms.push(form);
+            // With no options, only the Claude app can answer it, as the server would say.
+            if permission.options.is_empty() {
+                ui.add(row, Label::new(m::answer_in_claude()).color(QUIET));
+            } else {
+                let buttons = ui.add(row, Row::new().gap(4));
+                for option in &permission.options {
+                    let button = ui.add(buttons, Button::plain(option.label.clone()));
+                    self.ask_choices.push((button, Allow { id: permission.id.clone(), kind: option.kind.clone() }));
+                }
             }
             self.ask_rows.push(row);
         }
@@ -358,7 +530,26 @@ impl TaskPage {
         if open.id != session {
             return;
         }
+        if page.projecting && !older {
+            // What's there stays until the server has it all. With nothing there, show what it has so far: no cursor is
+            // kept from it, and the finished page replaces it.
+            open.poll_at = Some(ui.backend().now() + PROJECTION_POLL);
+            let notice = !open.rebuilding || open.entries.is_empty();
+            open.rebuilding = true;
+            if open.entries.is_empty() {
+                open.has_more = page.has_more;
+                self.render_all(ui, shared, page.items);
+            }
+            if notice {
+                let block = Block::plain(ui.intl().format(&m::loading_history()));
+                let section = Section { key: REBUILDING.to_string(), blocks: vec![block] };
+                ui.update(self.transcript, |document, _| document.set_section(section));
+            }
+            return;
+        }
         if !older {
+            open.rebuilding = false;
+            open.poll_at = None;
             open.entries.clear();
         }
         open.epoch = page.epoch;
@@ -387,6 +578,10 @@ impl TaskPage {
             shared.ask(Request::Open(session.to_string()));
             return;
         }
+        if page.projecting {
+            shared.ask(Request::Open(session.to_string()));
+            return;
+        }
         let high = page.items.iter().map(|i| i.seq).max().unwrap_or(open.cursor);
         open.cursor = if count < PAGE { page.head_seq.max(high) } else { high };
         let again = core::mem::take(&mut open.again) || count >= PAGE;
@@ -396,7 +591,7 @@ impl TaskPage {
         if again {
             self.catch_up(shared, session);
         }
-        self.mark_reviewed(shared);
+        self.mark_reviewed(ui);
     }
 
     /// Replaces what's shown with these items, in order. What's in view stays in view.
@@ -463,20 +658,21 @@ impl TaskPage {
 
     fn send_message<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         let Some(open) = &self.open else { return };
-        let id = open.id.clone();
-        if !shared.sessions.iter().any(|s| s.id == id && s.control.can.send) {
+        if !open.session.as_ref().is_some_and(|session| composer(session, false).can_send) {
             return;
         }
+        let id = open.id.clone();
         let Some(text) = ui.get(self.input).map(|i| i.text().to_string()) else { return };
         if text.trim().is_empty() {
             return;
         }
-        let client_id = match &self.sending {
-            Some((sent, client_id)) if *sent == text => client_id.clone(),
-            _ => shared.new_id(),
-        };
-        self.sending = Some((text.clone(), client_id.clone()));
+        let again = self.sending.iter().find(|s| s.failed && s.session == id && s.text == text).map(|s| s.client_id.clone());
+        let client_id = again.unwrap_or_else(|| shared.new_id());
+        // Only this one is to be sent as a retry now: others of this task were given up on.
+        self.sending.retain(|s| !(s.failed && s.session == id));
+        self.sending.push(Sending { session: id.clone(), text: text.clone(), client_id: client_id.clone(), failed: false });
         ui.update(self.input, |input, cx| input.set_text(cx, ""));
+        shared.set_draft(&id, String::new());
         shared.say_plain(ui, "");
         shared.ask(Request::Send { session: id, text, client_id });
     }

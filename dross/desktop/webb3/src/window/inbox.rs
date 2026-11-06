@@ -1,32 +1,43 @@
 //! The Inbox section: its list, and the page of the item open beside it.
-use alloc::{collections::BTreeMap, string::{String, ToString}, vec::Vec};
-use super::{MAX_INPUT, QUIET, Shared, list::Row as ListEntry, truncated};
-use crate::{api::Question, m, net::{News, Request}, route::Route, text};
+use alloc::{string::{String, ToString}, vec::Vec};
+use super::{MAX_INPUT, QUIET, Shared, list::Row as ListEntry, questions::QuestionForm, truncated};
+use crate::{
+    api::InboxItem,
+    endpoints::Api,
+    m, markdown,
+    net::{News, Request},
+    route::Route,
+    rules, text,
+};
 use oscar_text::Truncate;
 use oscar_ui::{
     AnyId, Backend, Event, Id, Ui,
-    widgets::{Button, Column, Frame, Label, Row, Scroll, Stack, TextArea},
+    widgets::{Activated, Button, Column, Document, Frame, Label, Row, Scroll, Section, Stack, TextArea},
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-/// One option of an inbox question.
-struct Choice {
-    question: String,
-    label: String,
-    multiple: bool,
+/// What a button on an item's page does.
+enum Action {
+    /// Sends this.
+    Send(Value),
+    /// Replies with what's in the box.
+    Reply,
+    /// Sends the answers to its questions.
+    Answer,
+    /// Marks a notification read, which is all it asks.
+    Read,
 }
 
 pub(super) struct Inbox {
     from: Id<Label>,
-    text: Id<Label>,
+    words: Id<Document>,
     body: Id<Column>,
-    answer: Id<TextArea>,
+    form: QuestionForm,
+    /// Where a reply box goes: a need has one, and others have nothing here.
+    reply_box: Id<Column>,
+    reply: Option<Id<TextArea>>,
     buttons: Id<Row>,
-    actions: Vec<(Id<Button>, Value)>,
-    complete: Option<Id<Button>>,
-    choices: Vec<(Id<Button>, Choice)>,
-    chosen: BTreeMap<String, (Id<Label>, Vec<String>)>,
-    groups: Vec<Id<Column>>,
+    actions: Vec<(Id<Button>, Action)>,
     open: Option<String>,
 }
 
@@ -42,22 +53,10 @@ impl Inbox {
         ui.set_flex(frame, 1);
         let scroll = ui.add(frame, Scroll::new());
         let body = ui.add(scroll, Column::new().padding(6).gap(8));
-        let text = ui.add(body, Label::plain(""));
-        let answer = ui.add(item, TextArea::lines(2, 4).label(m::answer_label()).max_bytes(MAX_INPUT));
+        let words = ui.add(body, Document::new());
+        let reply_box = ui.add(item, Column::new());
         let buttons = ui.add(item, Row::new().gap(4));
-        Self {
-            from,
-            text,
-            body,
-            answer,
-            buttons,
-            actions: Vec::new(),
-            complete: None,
-            choices: Vec::new(),
-            chosen: BTreeMap::new(),
-            groups: Vec::new(),
-            open: None,
-        }
+        Self { from, words, body, form: QuestionForm::default(), reply_box, reply: None, buttons, actions: Vec::new(), open: None }
     }
 
     pub(super) fn rows<B: Backend>(&self, ui: &Ui<B>, shared: &Shared) -> Vec<ListEntry> {
@@ -67,42 +66,54 @@ impl Inbox {
             rows.push(ListEntry::item(title, permission.summary.clone(), Route::Permission(permission.id.clone())));
         }
         for item in &shared.inbox {
-            let unread = if item.seen() { "" } else { "• " };
+            let unread = if rules::shows_unread_dot(item) { "• " } else { "" };
             rows.push(ListEntry::item(format!("{unread}{}", first_line(&item.text)), item.from_name().unwrap_or_default(), Route::Inbox(Some(item.id.clone()))));
         }
         rows
     }
 
     pub(super) fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
+        if self.form.handle(ui, shared, event) {
+            return true;
+        }
         let Event::Activated(id) = event else { return false };
         self.activated(ui, shared, id)
     }
 
     fn activated<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: AnyId) -> bool {
-        if let Some((_, body)) = self.actions.iter().find(|(b, _)| id == *b) {
-            let mut body = body.clone();
-            if body["action"] == "reply" {
-                let typed = ui.get(self.answer).map_or(String::new(), |a| a.text().trim().to_string());
-                if typed.is_empty() {
-                    return true;
+        if id == self.words {
+            if let Some(Activated::Link(url)) = ui.update(self.words, |document, _| document.take_activated()).flatten() {
+                shared.follow(ui, self.words, &url);
+            }
+            return true;
+        }
+        let Some(at) = self.actions.iter().position(|(button, _)| id == *button) else { return false };
+        match &self.actions[at].1 {
+            Action::Send(body) => {
+                let body = body.clone();
+                self.send(shared, body);
+            }
+            Action::Reply => {
+                // Reply says something, so it waits for words.
+                let typed = self.reply.and_then(|reply| ui.get(reply)).map_or(String::new(), |reply| reply.text().trim().to_string());
+                if !typed.is_empty() {
+                    self.send(shared, json!({"action": "reply", "text": typed}));
                 }
-                body["text"] = Value::String(typed);
             }
-            self.reply(shared, body);
-            return true;
-        }
-        if self.complete.is_some_and(|b| id == b) {
-            self.complete_answers(ui, shared);
-            return true;
-        }
-        let picked = self.choices.iter().find(|(b, _)| id == *b).map(|(_, choice)| (choice.question.clone(), choice.label.clone(), choice.multiple));
-        match picked {
-            Some((question, label, multiple)) => {
-                self.pick(ui, &question, label, multiple);
-                true
+            Action::Answer => self.send_answers(ui, shared),
+            Action::Read => {
+                if let Some(item) = self.open_item(shared) {
+                    let request = Request::Seen { id: item.id.clone(), revision: item.revision };
+                    shared.ask(request);
+                }
             }
-            None => false,
         }
+        true
+    }
+
+    fn open_item<'a>(&self, shared: &'a Shared) -> Option<&'a InboxItem> {
+        let id = self.open.as_ref()?;
+        shared.inbox.iter().find(|item| item.id == *id)
     }
 
     pub(super) fn news<B: Backend>(&mut self, _ui: &mut Ui<B>, shared: &mut Shared, news: &News) {
@@ -112,127 +123,78 @@ impl Inbox {
                 self.open = None;
                 shared.close_detail(Route::Inbox(None));
             }
-            News::Lists { .. } => {
-                if let Some(id) = &self.open
-                    && !shared.inbox.iter().any(|i| i.id == *id)
-                {
-                    self.open = None;
-                    shared.close_detail(Route::Inbox(None));
-                }
+            News::Lists { .. } if self.open.is_some() && self.open_item(shared).is_none() => {
+                self.open = None;
+                shared.close_detail(Route::Inbox(None));
             }
             _ => {}
         }
     }
 
     /// Fills the page with the item, if it's there. `list` takes the focus if the item doesn't want it.
-    pub(super) fn open_item<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str, list: AnyId) {
+    pub(super) fn show_item<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str, list: AnyId) {
         let Some(item) = shared.inbox.iter().find(|i| i.id == id).cloned() else { return };
         self.open = Some(item.id.clone());
         for (button, _) in self.actions.drain(..) {
             ui.remove(button);
         }
-        if let Some(button) = self.complete.take() {
-            ui.remove(button);
+        if let Some(reply) = self.reply.take() {
+            ui.remove(reply);
         }
-        for group in self.groups.drain(..) {
-            ui.remove(group);
-        }
-        self.choices.clear();
-        self.chosen.clear();
+        self.form.clear(ui);
 
         ui.update(self.from, |from, _| from.set_plain(item.from_name().unwrap_or_default()));
-        ui.update(self.text, |body, _| body.set_plain(truncated(&text::strip_ansi(&item.text))));
-        ui.update(self.answer, |answer, cx| answer.set_text(cx, ""));
-        let mut wants_text = false;
-        for question in &item.questions {
-            wants_text |= self.add_question(ui, question);
-        }
-        let buttons = self.buttons;
-        let action = |ui: &mut Ui<B>, this: &mut Self, message, body: Value| {
-            let button = ui.add(buttons, Button::new(message));
-            this.actions.push((button, body));
+        // An open question shows its questions only: the item's text repeats them.
+        let body = if item.kind == "question" && !item.questions.is_empty() {
+            Vec::new()
+        } else {
+            vec![Section { key: String::from("body"), blocks: markdown::blocks(&truncated(&text::strip_ansi(&item.text))) }]
         };
+        ui.update(self.words, |document, _| document.set_sections(body));
+        self.form.add(ui, self.body, &item.questions);
         match item.kind.as_str() {
             "question" => {
                 if !item.questions.is_empty() {
-                    self.complete = Some(ui.add(buttons, Button::new(m::complete())));
+                    self.action(ui, m::answer(), Action::Answer);
                 }
-                action(ui, self, m::skip(), json!({"action": "skip"}));
+                self.action(ui, m::skip(), Action::Send(json!({"action": "skip"})));
             }
             "approval" => {
-                action(ui, self, m::approve(), json!({"action": "approve"}));
-                action(ui, self, m::deny(), json!({"action": "deny"}));
+                self.action(ui, m::allow(), Action::Send(json!({"action": "approve"})));
+                self.action(ui, m::deny(), Action::Send(json!({"action": "deny"})));
             }
+            _ if item.state == "notified" && !item.seen() => self.action(ui, m::mark_read(), Action::Read),
             _ if item.needs.is_some() => {
-                wants_text = true;
-                action(ui, self, m::reply(), json!({"action": "reply"}));
-                action(ui, self, m::complete(), json!({"action": "dismiss"}));
+                let reply = ui.add(self.reply_box, TextArea::lines(2, 4).label(m::answer_label()).max_bytes(MAX_INPUT));
+                self.reply = Some(reply);
+                self.action(ui, m::reply(), Action::Reply);
+                self.action(ui, m::complete(), Action::Send(json!({"action": "dismiss"})));
             }
-            _ => action(ui, self, m::mark_read(), json!({"action": "dismiss"})),
+            _ => self.action(ui, m::complete(), Action::Send(json!({"action": "dismiss"}))),
         }
-        ui.set_enabled(self.answer, wants_text);
-        if wants_text {
-            ui.focus(self.answer);
-        } else {
-            ui.focus(list);
+        match self.reply.or(self.form.first_field(&item.questions)) {
+            Some(field) => ui.focus(field),
+            None => ui.focus(list),
         }
-        if !item.seen() {
-            shared.ask(Request::Seen { id: item.id.clone(), revision: item.revision });
+        // A notification is read when the user says so. Otherwise being on screen is enough.
+        if !item.seen() && item.state == "open" {
+            shared.ask(Request::Api(Api::MarkSeen(vec![item.id.clone()])));
         }
     }
 
-    /// Whether the question can be answered in the text box.
-    fn add_question<B: Backend>(&mut self, ui: &mut Ui<B>, question: &Question) -> bool {
-        let group = ui.add(self.body, Column::new().gap(4));
-        self.groups.push(group);
-        ui.add(group, Label::plain(question.text.clone()));
-        let row = ui.add(group, Column::new().gap(2));
-        for option in &question.options {
-            let button = ui.add(row, Button::plain(option.label.clone()));
-            self.choices.push((button, Choice { question: question.id.clone(), label: option.label.clone(), multiple: question.multi }));
-        }
-        let chosen = ui.add(group, Label::plain("").color(QUIET));
-        self.chosen.insert(question.id.clone(), (chosen, Vec::new()));
-        !question.secret && (question.other || question.options.is_empty())
+    fn action<B: Backend>(&mut self, ui: &mut Ui<B>, message: oscar_ui::Msg, action: Action) {
+        let button = ui.add(self.buttons, Button::new(message));
+        self.actions.push((button, action));
     }
 
-    fn pick<B: Backend>(&mut self, ui: &mut Ui<B>, question: &str, label: String, multiple: bool) {
-        let Some((chosen, picked)) = self.chosen.get_mut(question) else { return };
-        if multiple {
-            match picked.iter().position(|p| *p == label) {
-                Some(at) => {
-                    picked.remove(at);
-                }
-                None => picked.push(label),
-            }
-        } else {
-            *picked = vec![label];
-        }
-        let shown = picked.join(", ");
-        let chosen = *chosen;
-        ui.update(chosen, |chosen, _| chosen.set_plain(shown));
+    /// Sends the answers. Nothing happens until every question has one.
+    fn send_answers<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        let Some(item) = self.open_item(shared) else { return };
+        let Some(answers) = self.form.answers(ui, &item.questions) else { return };
+        self.send(shared, json!({"action": "answer", "answers": answers}));
     }
 
-    /// Sends what's chosen. The text box answers the one question that has nothing chosen.
-    fn complete_answers<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
-        let Some(id) = &self.open else { return };
-        let Some(item) = shared.inbox.iter().find(|i| i.id == *id) else { return };
-        let typed = ui.get(self.answer).map_or(String::new(), |a| a.text().trim().to_string());
-        let mut answers = Map::new();
-        for question in &item.questions {
-            let mut picked = self.chosen.get(&question.id).map_or(Vec::new(), |(_, p)| p.clone());
-            if picked.is_empty() && !typed.is_empty() && !question.secret && (question.other || question.options.is_empty()) {
-                picked.push(typed.clone());
-            }
-            if picked.is_empty() {
-                return;
-            }
-            answers.insert(question.id.clone(), json!(picked));
-        }
-        self.reply(shared, json!({"action": "answer", "answers": answers}));
-    }
-
-    fn reply(&mut self, shared: &mut Shared, body: Value) {
+    fn send(&mut self, shared: &mut Shared, body: Value) {
         let Some(id) = self.open.clone() else { return };
         shared.ask(Request::Reply { id, body });
     }

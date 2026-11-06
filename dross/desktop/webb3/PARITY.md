@@ -2,6 +2,7 @@
 
 Audited 2026-11-06. Windows and server at webb3 `878d6f45` (`/tmp/webb3-audit`). Dross client at `d93394d`
 plus the uncommitted work on branch `toolkit-iteration`. Read the code, not the file names; nothing was built or run.
+`window.rs` has since been split by section into `D:window/`, so older `D:window.rs` line numbers are of the file as audited.
 
 **Citations.** `W:` is a file under `windows/Webb.Windows/` or `windows/Webb.Core/` (`Core/` marks the second where a
 name is in both). `D:` is `dross/desktop/webb3/src/`, `web:` is `web/src/`, `srv:` is `crates/server/src/`, `UI:` is
@@ -70,15 +71,15 @@ and About.
 
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| Sections | Inbox, Webb (Notes, Scouts nested), Tasks, Files, then Settings pinned last (W:MainWindow.xaml:74-92) | **Partial**: Tasks and Inbox buttons plus New task (D:window.rs:189-192). No Webb, Files or Settings | List v2 or nav list (T1) | P0 | M |
-| Sidebar counts | Numeric badge on Inbox (`InboxRules.BadgeCount`) and Webb (`GET /api/webb/unread`); hidden at 0 (W:InboxCountViews.cs:12-14, WebbUnreadViews.cs:14-16) | **Partial**: "Inbox (N)" on a button, N = all items + permissions (D:window.rs:569-570), wrong rule | List v2 badge (T1) | P0 | S |
+| Sections | Inbox, Webb (Notes, Scouts nested), Tasks, Files, then Settings pinned last (W:MainWindow.xaml:74-92) | **Partial**: every section has a route and a place (D:route.rs, window/mod.rs); Tasks and Inbox have buttons, and Webb, Files and Settings have empty pages | List v2 or nav list (T1) | P0 | M |
+| Sidebar counts | Numeric badge on Inbox (`InboxRules.BadgeCount`) and Webb (`GET /api/webb/unread`); hidden at 0 (W:InboxCountViews.cs:12-14, WebbUnreadViews.cs:14-16) | **Partial**: "Inbox (N)" on a button, by `BadgeCount` (D:rules.rs). No Webb count | List v2 badge (T1) | P0 | S |
 | Fold Notes and Scouts | Only the chevron folds; activating Webb opens it; remembered locally; going to a child unfolds (W:SectionTranscripts.cs:357-368, Rules.cs:29-31) | **Missing** | List v2 disclosure with its own hit area (T1) | P1 | S |
 | Collapsible sidebar and rail | Expanded 307, compact rail 58 with badge under the icon, minimal under 641; toggle in title bar; remembered (W:MainWindow.xaml:41-44, Sidebar.cs:61-71) | **Missing** | Icons, `Event::Resized` (exists) | P2 | M |
 | Three panes | Sidebar, list 360 (300-480), detail (W:MainWindow.xaml:102-106). Stacked below 700 with Back; Webb has no list pane (W:MainWindow.xaml.cs:842-872) | **Partial**: fixed list and detail with flex 1:2, min left 200 (D:window.rs:185-199). No stacking | Hide control (T3) | P1 | M |
 | List splitter | Drag or Left/Right 16 px, 300-480, remembered (W:MainWindow.xaml.cs:1117-1121) | **Missing** | Horizontal `Split` (T10); today's is vertical only | P2 | S |
-| Each section keeps its place | Selection, list scroll, detail scroll, filter, draft, per section (W:SectionViews.cs:12-28, 77-145; docs/navigation.md) | **Missing**: switching view keeps only the open page; leaving a task clears it (D:window.rs:640-646) | Scroll offsets (exist) | P1 | M |
-| Back and forward | Per-window route history, 200 entries; Alt+Left/Right, mouse back/forward, stacked Back button (W:Core/NavigationHistory.cs, HistoryNavigation.cs:14-30) | **Missing** | Route model; mouse buttons and Alt+Left (T15); TextArea takes Alt+Left today | P1 | M |
-| Routes and links | `WebbRoute` parses every `#/` route; same-origin URLs become routes; others go to the OS (W:Core/WebbRoute.cs, TaskViews.cs:269-394) | **Partial**: `#/s/<id>` only; anything else is copied (D:window.rs:459-465, transcript.rs:873-893) | None for internal routes | P1 | M |
+| Each section keeps its place | Selection, list scroll, detail scroll, filter, draft, per section (W:SectionViews.cs:12-28, 77-145; docs/navigation.md) | **Partial**: route and list scroll, per section; a task behind another section stays open as it was. Filters and detail scroll to come | Scroll offsets (exist) | P1 | M |
+| Back and forward | Per-window route history, 200 entries; Alt+Left/Right, mouse back/forward, stacked Back button (W:Core/NavigationHistory.cs, HistoryNavigation.cs:14-30) | **Partial**: route history of 200 entries (D:route.rs), Alt+Left and Alt+Right where `TextArea` doesn't take them. No mouse buttons or Back button | Route model; mouse buttons and Alt+Left (T15); TextArea takes Alt+Left today | P1 | M |
+| Routes and links | `WebbRoute` parses every `#/` route; same-origin URLs become routes; others go to the OS (W:Core/WebbRoute.cs, TaskViews.cs:269-394) | **Partial**: every route parses and is written (D:route.rs). A link leads to a section that's built, and anything else is copied. Same-origin URLs aren't recognized | None for internal routes | P1 | M |
 | External links | Launch default browser | **N/A**: no browser engine. Keep copying the link (D:window.rs:463-464) | | | |
 | Copy link | Row menu and overflow; `<origin><route>` (W:MainWindow.xaml.cs:905-911) | **Missing** | Menu button (T7) | P2 | S |
 | Window title | `#N Title – Webb` when open (W:TaskViews.cs:153) | **Missing**: fixed title (D:bin/oscar-webb3.rs:75) | `Ui::set_title` exists | P2 | S |
@@ -94,18 +95,18 @@ Exact rules are in section 5.
 
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| List data | `GET /api/sessions?kind=tasks or agents&archived=&limit=200`; live `session` events merged (W:MainWindow.xaml.cs:590, 392-407) | **Partial**: tasks only (D:net.rs:142); live rows unfiltered (D:window.rs:493-499) | None | P0 | S |
-| Apply `Matches` at render | Rule checked on every render, so live rows stay correct (W:Rules.cs:39-50) | **Missing**: no client filter | None | P0 | S |
+| List data | `GET /api/sessions?kind=tasks or agents&archived=&limit=200`; live `session` events merged (W:MainWindow.xaml.cs:590, 392-407) | **Partial**: tasks only for now; fetches by `TaskFilter` (D:endpoints.rs); live rows go through `Matches`, and merge over a fetch in flight | None | P0 | S |
+| Apply `Matches` at render | Rule checked on every render, so live rows stay correct (W:Rules.cs:39-50) | **Present** (D:rules.rs, window/tasks.rs) | None | P0 | S |
 | Modes | Tasks, Agents, Archived select (W:MainWindow.xaml:124-126) | **Missing** | `Select` with changeable options (T4) | P0 | S |
 | Machine filter | "All machines" plus each machine; filled once (W:MainWindow.xaml.cs:609-616) | **Missing** | T4 | P0 | S |
 | Harness filter | Rule supports it; no Windows control; web has "All harnesses" (web:SessionList.tsx:337-344) | **Missing** | T4 | P2 | S |
 | Text filter | Local filter on title, cwd, project and number; Ctrl+F focuses and selects; Esc clears then returns focus (W:MainWindow.xaml.cs:1073-1095) | **Missing** | `TextArea` placeholder (T5) | P0 | S |
-| Groups | Needs you, Working, Stopped, Done, then disclosures Older tasks and Agent-created tasks (W:TaskViews.cs:48-54) | **Partial**: Waiting on you, Working, Stopped, Done from `lifecycle`; no Older or Agent-created; other wording (D:window.rs:575-587) | List v2 headings with counts (T1) | P0 | M |
-| Hierarchy promotion | Parent shows in Needs you or Working when a descendant does (W:TaskHierarchy.cs:38-47) | **Missing** | None | P0 | M |
-| Subagent tree | "Subagents N" disclosure, nested rows, "Completed N" sub-disclosure, auto-opens for attention or selection, `GET /api/sessions?parent=&limit=200` (W:TaskViews.cs:63-112, TaskHierarchy.cs:52-82) | **Missing** | List v2 depth and disclosure (T1) | P0 | M |
-| Row content | Dot, `#N Title`, age right with full date tooltip, project, machine chip in its color, harness mark, status in state color (W:MainWindow.xaml:149-169, TaskMetadataView.cs:47-98) | **Partial**: `• #N title`, then `machine · project` (D:window.rs:589-594) | List v2 chips, icons, trailing text (T1) | P0 | M |
-| Status words | "Needs approval", "Waiting for you", "Thinking", "Waiting on 2 tasks", "Waiting until 3:00 PM"… (W:Core/TaskPresentation.cs:11-26) | **Missing** | Clock time needs a time zone (L4) | P0 | S |
-| Unread dot | Not working, and either activity newer than `seen[id]` (else install time) or `reviewed == false` (W:TaskViews.cs:60-61) | **Partial**: `reviewed` only (D:window.rs:593) | Local storage for `seen` (L2) | P1 | S |
+| Groups | Needs you, Working, Stopped, Done, then disclosures Older tasks and Agent-created tasks (W:TaskViews.cs:48-54) | **Partial**: all six from the rules, and empty ones hidden (section 9). No disclosures for the last two yet | List v2 headings with counts (T1) | P0 | M |
+| Hierarchy promotion | Parent shows in Needs you or Working when a descendant does (W:TaskHierarchy.cs:38-47) | **Present** (D:rules.rs `Hierarchy`) | None | P0 | M |
+| Subagent tree | "Subagents N" disclosure, nested rows, "Completed N" sub-disclosure, auto-opens for attention or selection, `GET /api/sessions?parent=&limit=200` (W:TaskViews.cs:63-112, TaskHierarchy.cs:52-82) | **Partial**: `Hierarchy::rows` is built and tested; rows open for attention or the selection, loaded with `GET ?parent=`, indented in text. No disclosures yet | List v2 depth and disclosure (T1) | P0 | M |
+| Row content | Dot, `#N Title`, age right with full date tooltip, project, machine chip in its color, harness mark, status in state color (W:MainWindow.xaml:149-169, TaskMetadataView.cs:47-98) | **Partial**: `• #N title`, then `machine · project · status`, with the machine's fresh name (D:window/tasks.rs) | List v2 chips, icons, trailing text (T1) | P0 | M |
+| Status words | "Needs approval", "Waiting for you", "Thinking", "Waiting on 2 tasks", "Waiting until 3:00 PM"… (W:Core/TaskPresentation.cs:11-26) | **Present** (D:rules.rs `task_status`, words.rs). Clock times are labeled UTC, per section 9. Colors in `status_color`, unused until `List` can show them | Clock time needs a time zone (L4) | P0 | S |
+| Unread dot | Not working, and either activity newer than `seen[id]` (else install time) or `reviewed == false` (W:TaskViews.cs:60-61) | **Present** (D:rules.rs `unread`) | Local storage for `seen` (L2) | P1 | S |
 | Archive and unarchive | Row menu; `POST /api/sessions/{id}/archive {archived}`. Done never empties otherwise (W:MainWindow.xaml.cs:952) | **Missing** | Context menu on rows (T7), or a button in the task header at first | P0 | S |
 | Archive warning for VM tasks | Web confirms "Archiving this task deletes its VM." Windows doesn't (web:SessionList.tsx:188) | **Missing** | Dialog (T6) | P1 | S |
 | Row context menu | Open in new window, Open in its own window, Copy link, Show/Hide subagents, Archive; on inbox rows, Complete (W:MainWindow.xaml.cs:929-958) | **Missing** | T7 | P1 | M |
@@ -148,10 +149,10 @@ Everything here is `web:` code in Windows's WebView2.
 | Load earlier | Auto on scroll up, button, retry; keeps viewport (web:SessionView.tsx:515-585, 1150-1154) | **Partial**: "Earlier messages" row, click only (D:window.rs:439-445, 807-814) | Scroll position event | P1 | S |
 | History window | 1000 items; "Load newer", "Latest messages" (web:SessionView.tsx:1175-1178) | **Partial**: last 400; older pushed out (D:window.rs:34, 803-806) | None; measure | P2 | S |
 | Jump to item | `?item=` pages back until found, centers, flashes; "That message isn't in this task." (web:SessionView.tsx:604-624) | **Missing**: `tail` only | Section position API (T9) | P1 | M |
-| Rebuilding history | `projecting` keeps the document, polls 2 s, "Loading history…"; epoch change resets (web:SessionView.tsx:231-244) | **Partial**: epoch handled (D:window.rs:689-698); `projecting` ignored, so a partial tail looks complete (D:api.rs:264-271) | None | P1 | S |
+| Rebuilding history | `projecting` keeps the document, polls 2 s, "Loading history…"; epoch change resets (web:SessionView.tsx:231-244) | **Present**: keeps what's there, polls 2 s, "Loading history…" at the end of the transcript (D:window/task_view.rs) | None | P1 | S |
 | Hidden presentation | `presentationHidden`: "Show earlier history"; `history=true` (web:SessionView.tsx:1148) | **Missing** | None | P2 | S |
 | Scroll follow | Follows the end unless scrolled away; resumes on send; restores position by section button | **Partial**: `follow_end` and `hold_position` (D:window.rs:207, 823); no restore | Item anchors (T9) | P1 | S |
-| Reviewed rule | Final reply counts as seen only when its end is in view for 800 ms with the page in front (web:review.ts) | **Partial**: posted as soon as the item is loaded (D:window.rs:703-716); marks unseen replies read | `first_visible`/section rect (T9), `WindowFocus` exists | P0 | S |
+| Reviewed rule | Final reply counts as seen only when its end is in view for 800 ms with the page in front (web:review.ts) | **Partial**: 800 ms with the window focused, the task on show and the end of the transcript in view. A reply followed by anything else must be scrolled past; T9 finishes it | `first_visible`/section rect (T9), `WindowFocus` exists | P0 | S |
 | Webb display filter | Items hidden by Settings > Webb; linked item still shows (web:SessionView.tsx:970-973, webbDisplay.ts) | **Missing** | See section 3 | P0 | M |
 | Find in conversation | Ctrl+F in the transcript: scans pages of up to 500 messages (user and agent text only), count, Prev/Next, wraps, Enter/Shift+Enter, 500-hit limit with "Earlier results" (web:ConversationFind.tsx) | **Missing** | Find bar from existing controls; highlights via `fills`; T9 | P1 | M |
 | Raw links | "Raw N" under a tool (web:ItemView.tsx:1024-1032) | **Missing** | No browser; show as text in a window | P2 | S |
@@ -177,14 +178,14 @@ Everything here is `web:` code in Windows's WebView2.
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
 | Send | `POST /api/sessions/{id}/commands {kind:"send",payload:{content,delivery:"auto",pastes?},clientMessageId}` (W:ComposerViews.cs:269-277) | **Present** (D:net.rs:161-164) | | | |
-| Resume ended task | Send allowed when ended; "Sending will resume this task." (W:ComposerViews.cs:132-136) | **Missing**: see summary 2 | None | P0 | S |
+| Resume ended task | Send allowed when ended; "Sending will resume this task." (W:ComposerViews.cs:132-136) | **Present** (D:rules.rs `composer`, window/task_view.rs) | None | P0 | S |
 | Queue and steer | No separate control: every native send is `delivery:"auto"`, and the daemon decides. `can.steer` and `can.queue` are in the model, unread by any view (W:Models.cs:79-80). A send during a turn shows as queued, with Send now when `can.sendNow` (web:SessionView.tsx:1243) | **Present** for `delivery:"auto"` (D:net.rs:162). Queued display is under pending sends | | | |
 | Enter and Shift+Enter | Enter sends, not on key repeat; Shift+Enter newline (W:ComposerViews.cs:157-170) | **Partial**: no repeat guard (UI:text_area.rs key) | Repeat flag on `Key` (T15) | P2 | S |
-| Stop | Takes Send's place when running and the box is empty; `{kind:"interrupt",payload:{}}`; disabled 600 ms after a send so a double press can't stop it (W:ComposerViews.cs:126-130, 294, 328-344) | **Partial**: separate button always shown; no guard (D:window.rs:214, 688, 882-887) | Hide control (T3) | P0 | S |
-| Per-task draft | Text kept per server and task, restored on switch (W:SectionTranscripts.cs:278-290) | **Missing**: see summary 4 | None in memory; L2 to survive restart | P0 | S |
+| Stop | Takes Send's place when running and the box is empty; `{kind:"interrupt",payload:{}}`; disabled 600 ms after a send so a double press can't stop it (W:ComposerViews.cs:126-130, 294, 328-344) | **Partial**: enabled by `can_interrupt` for running or waiting; separate button always shown; no guard | Hide control (T3) | P0 | S |
+| Per-task draft | Text kept per server and task, restored on switch (W:SectionTranscripts.cs:278-290) | **Present** in memory (D:window/task_view.rs) | None in memory; L2 to survive restart | P0 | S |
 | Draft on disk | Atomic checkpoints, tombstones, 400 ms debounce (W:Core/DraftCheckpointStore.cs, ComposerViews.cs:39-67) | **Missing** | Files grant (L2) | P1 | M |
 | Multi-window draft sharing | Versioned merge, "Changed in another window." (W:Core/SharedDraft.cs, SharedDraftViews.cs) | **Missing** | Only with multiple windows | P2 | M |
-| Unconfirmed send | Failed response keeps the draft locked; "Delivery isn't confirmed."; Check delivery retries the same ID; 4xx unlocks (W:ComposerViews.cs:306-321, 118-140) | **Partial**: text returned on failure, same id reused if unchanged (D:window.rs:520-529, 872-875); no lock or Check | `TextArea` read-only (T5) | P1 | M |
+| Unconfirmed send | Failed response keeps the draft locked; "Delivery isn't confirmed."; Check delivery retries the same ID; 4xx unlocks (W:ComposerViews.cs:306-321, 118-140) | **Partial**: text returned to its own task on failure, same id reused if unchanged (D:window/task_view.rs); no lock or Check | `TextArea` read-only (T5) | P1 | M |
 | Model, effort, permissions | Selects, with current value kept when unknown; `{kind:"configure",payload:{model?,effort?,permissionMode?,fastMode?}}` patch of changed fields only (W:ComposerViews.cs:351-399, Core/TaskSettings.cs:21-36) | **Missing** | T4 with disabled options; `Machine.models` not parsed (D:api.rs:363-386) | P1 | M |
 | Fast mode | Toggle when model and task allow (W:MainWindow.xaml:234-236) | **Missing** | Toggle `ToolButton` exists | P1 | S |
 | Attach files | Picker; image 5 MB, file 25 MB, message 50 MB; `POST /api/blobs {mediaType,data}`; parts `{type:"image" or "file",blob,mediaType,name}` (W:ComposerViews.cs:472-501, Core/WebbClient.cs:317-323) | **Missing** | Files grant, `FileDialog` (exists) | P1 | M |
@@ -200,23 +201,23 @@ Everything here is `web:` code in Windows's WebView2.
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
 | Snapshot | One process-wide controller; `GET /api/inbox` and `GET /api/permissions` together on `hello`, `resync`, `inbox`, `permission`, coalesced; last-good kept (W:Core/InboxCount.cs) | **Partial**: reloads all four lists in series for every change (D:net.rs:142, 243-249) | None | P1 | S |
-| Badge count | Items open and either unseen or `waitsOnUser`, plus items `notified` and unseen, plus pending permissions (W:Rules.cs:5-6, Models.cs:150) | **Missing**: `inbox.len()+permissions.len()` (D:window.rs:569) | None | P0 | S |
+| Badge count | Items open and either unseen or `waitsOnUser`, plus items `notified` and unseen, plus pending permissions (W:Rules.cs:5-6, Models.cs:150) | **Present** (D:rules.rs `badge_count`) | None | P0 | S |
 | List | "Needs you N": items then permissions; "Nothing waiting."; "History N" disclosure with "Show more" (W:InboxViews.cs:18-35) | **Partial**: flat, permissions first, no headings or history (D:window.rs:598-609) | List v2 | P0 | S |
 | Row text | Heading (question text, `needs`, else first meaningful line, skips boilerplate like "Summary"), max 160; preview max 280; `From · kind · outcome · age` (W:Core/InboxPresentation.cs:17-42, InboxViews.cs:36-43) | **Partial**: first line, `from` (D:window.rs:604-606) | List v2 multi-line (T1) | P1 | S |
 | Unread dot | `open or notified, seenAt == null` (W:Rules.cs:7) | **Partial**: `"• "` on `!seen` (D:window.rs:605) | | P1 | S |
-| Mark seen | Visible rows in the on-screen list (`POST /api/inbox/seen {ids}`), not notifications (W:InboxViews.cs:72-82) | **Partial**: on opening only, with `expectedRevision` (D:window.rs:941-943) | List v2 visible rows (T1) | P1 | S |
+| Mark seen | Visible rows in the on-screen list (`POST /api/inbox/seen {ids}`), not notifications (W:InboxViews.cs:72-82) | **Partial**: on opening, `{ids}` with no revision, and not notifications (D:window/inbox.rs) | List v2 visible rows (T1) | P1 | S |
 | Entry selection | Explicit entry reselects the newest need if the previous one closed; never on a decision or live event; wide windows auto-select the first (W:Rules.cs:11-19, MainWindow.xaml.cs:684-685) | **Missing** | None | P1 | S |
 | After an answer | Detail clears; no auto-advance (W:InboxViews.cs:392-406) | **Present** (D:window.rs:530) | | | |
-| Message | Markdown; "Complete" `{action:"dismiss"}` (W:InboxViews.cs:270) | **Partial**: plain Label, not Markdown, not selectable; button labeled "Mark read" but sends dismiss (D:window.rs:906, 933) | Use `Document` for the body | P0 | S |
-| Notification | State `notified`: "Mark read" `POST /api/inbox/seen {ids:[id],expectedRevision}`; 409 kept on screen (W:InboxViews.cs:186-207, 224-228) | **Missing** | None | P1 | S |
-| Need | Suggested replies as buttons; own reply with Send; "Complete" becomes "Send reply" with text; Enter sends; `{action:"reply",text}` (W:InboxViews.cs:304-363, Core/NeedReplyController.cs) | **Partial**: Reply and Complete; `replies` parsed and ignored (D:api.rs:336-339, window.rs:928-932) | Hide or relabel | P0 | S |
-| Question | Markdown text, options, Other, Answer, Skip; multi-select (W:InboxViews.cs:425-470) | **Partial**: buttons and one shared text box answering one question; plain text (D:window.rs:949-1000) | Checkbox (T2), per-question field | P0 | M |
-| Secret answer | Masked field (W:InboxViews.cs:448-456) | **Missing**: no field, so only Skip (D:window.rs:963; api.rs:281) | Secret field (T5) | P0 | S |
+| Message | Markdown; "Complete" `{action:"dismiss"}` (W:InboxViews.cs:270) | **Present**: Markdown in a `Document`, links work, "Complete" (D:window/inbox.rs) | Use `Document` for the body | P0 | S |
+| Notification | State `notified`: "Mark read" `POST /api/inbox/seen {ids:[id],expectedRevision}`; 409 kept on screen (W:InboxViews.cs:186-207, 224-228) | **Present**: "Mark read" with its revision; a 409 is reported and it stays on screen (D:window/inbox.rs) | None | P1 | S |
+| Need | Suggested replies as buttons; own reply with Send; "Complete" becomes "Send reply" with text; Enter sends; `{action:"reply",text}` (W:InboxViews.cs:304-363, Core/NeedReplyController.cs) | **Partial**: Reply and Complete; `replies` parsed and not offered yet | Hide or relabel | P0 | S |
+| Question | Markdown text, options, Other, Answer, Skip; multi-select (W:InboxViews.cs:425-470) | **Partial**: Markdown text, options, a field per question, Answer, Skip, multi-select (D:window/questions.rs) | Checkbox (T2), per-question field | P0 | M |
+| Secret answer | Masked field (W:InboxViews.cs:448-456) | **Partial**: has a field, which shows what's typed until `TextArea::secret` lands (see the note in D:window/questions.rs) | Secret field (T5) | P0 | S |
 | Question pictures | Overview under text (max 360 high), thumb per option (72), click enlarges and picks nothing; `GET /api/blobs/{sha}`; 24 cached (W:QuestionPictures.cs) | **Missing** | Image control (T8) | P1 | M |
-| Option description | Tooltip on option; web shows it inline (W:InboxViews.cs:442, web:Questions.tsx:93) | **Missing**: label only (D:api.rs:308-311) | Show inline, no tooltip needed | P1 | S |
-| Approval | "Tool approval", text, tool, machine, per-field before/after disclosures; Allow, Deny (W:InboxViews.cs:274-300, 250-254) | **Partial**: text, Approve, Deny; `held` not read (D:window.rs:924-927) | `Document` rows | P0 | M |
-| Permission | Tool, Markdown summary, questions, buttons from `options` (`{decision: option.kind, answers}`); opens as an inbox item (W:InboxViews.cs:407-424) | **Partial**: opens the task; three fixed buttons; `answers:{}` (D:window.rs:626, 733; net.rs:169-172) | Same form as questions | P0 | M |
-| Empty options | "Answer in the Claude app." (web:SessionView.tsx:1397-1404) | **Missing**: buttons that fail with 400 | None | P1 | S |
+| Option description | Tooltip on option; web shows it inline (W:InboxViews.cs:442, web:Questions.tsx:93) | **Present**: inline (D:window/questions.rs) | Show inline, no tooltip needed | P1 | S |
+| Approval | "Tool approval", text, tool, machine, per-field before/after disclosures; Allow, Deny (W:InboxViews.cs:274-300, 250-254) | **Partial**: Markdown text, Allow, Deny; `held` parsed and not shown | `Document` rows | P0 | M |
+| Permission | Tool, Markdown summary, questions, buttons from `options` (`{decision: option.kind, answers}`); opens as an inbox item (W:InboxViews.cs:407-424) | **Partial**: on its task's page: tool, summary, questions, buttons from `options` sending `option.kind` with real answers (D:window/task_view.rs) | Same form as questions | P0 | M |
+| Empty options | "Answer in the Claude app." (web:SessionView.tsx:1397-1404) | **Present**: "Answer in the Claude app.", and no buttons | None | P1 | S |
 | Proposal | Target line, prompt read-only with Edit, button with label; `POST /api/inbox/{id}/run {prompt,clientMessageId}`; states Sending…, "Sent to #N", "<label> again", Check, "Not delivered"; polls `GET /api/commands/{id}` at 1 s (W:InboxViews.cs:241-248, 516-618; Core/ProposalRunner.cs) | **Missing** | `TextArea` read-only (T5) | P1 | M |
 | Call history | Disclosure with state and transcript (W:InboxViews.cs:215-223) | **Missing** | `Document` | P2 | S |
 | Closed item | Outcome and time, questions with answers, note, reply; no actions (W:InboxViews.cs:229-240, Models.cs:154-164) | **Missing** | None | P1 | S |
@@ -277,7 +278,7 @@ Everything here is `web:` code in Windows's WebView2.
 |---|---|---|---|---|---|
 | Sign-in | System browser, PKCE, `webb3://signed-in`, `POST /auth/app/token` (W:Platform/BrowserSignIn.cs) | **N/A**: no browser. Device key from a boot grant (D:bin/oscar-webb3.rs:93) | L1 in section 7 | | |
 | Sign-out | Confirm; `DELETE /api/devices/{id}`; `POST /api/logout`; clear (W:App.xaml.cs:130-151) | **N/A** today: `/api/logout` would revoke the only key and nothing on the machine can make another | Key entry first | P2 | S |
-| Key rejected | Only a 401 signs out (W:WebbClient.cs:115-122) | **Partial**: 401 and 403 report sign-out, and the list stream stops for good (D:http.rs:61-63, net.rs:446-450) | None; a 403 isn't a signed-out key | P1 | S |
+| Key rejected | Only a 401 signs out (W:WebbClient.cs:115-122) | **Present**: a 401 signs out; a 403 says the request was refused, and a stream goes on being retried (D:http.rs, net.rs) | None; a 403 isn't a signed-out key | P1 | S |
 | Credential store | DPAPI per server | **N/A**: DPAPI; key is an init-time memory object | | | |
 | Server profiles | Saved list, Switch, Add, Remove; each with its own token, install id, seen map, section (W:ServerProfiles.cs, Core/ServerProfiles.cs) | **Missing**: one server from a boot value | Files grant, key storage | P2 | M |
 | Device registration | `POST /api/devices` once per launch and on change (W:App.xaml.cs:105-129) | **Missing** | Server rejects any platform but `ios`,`mac`,`windows`,`web` (srv:notify.rs:550) | P2 | S |
@@ -860,7 +861,7 @@ An unseen final reply doesn't hold a task back from Done. Its row gets the dot. 
 - Disclosure state is per window and in memory, not saved (W:MainWindow.xaml.cs:39).
 - **Differences from the web, decide before copying:** the web hides empty groups and labels Done only in Tasks mode; it auto-opens Agent-created while filtering; it shows a dot on a collapsed disclosure that has unread rows; it offers Older as "Show N older" inside Done (web:SessionList.tsx:355-405). Windows's empty "Stopped 0" takes vertical space on a small window.
 
-**Names.** Oscar's "Waiting on you" (`webb3/locale/en.mf2:9`) should become "Needs you", which Windows and the web use.
+**Names.** Oscar's "Waiting on you" is now "Needs you", which Windows and the web use.
 
 ### 5.8 Tree rows under a task (W:TaskHierarchy.cs:52-82)
 
@@ -1006,6 +1007,8 @@ Ported from `W:Webb.Core.Tests/Program.cs:281-338` and `TaskHierarchyChecks.cs`.
 
 Windows reaches the server two ways: natively through `W:Core/WebbClient.cs` and `W:Core/AuthKeys.cs`, and through the embedded web page. Oscar has to do both natively. **Via** says which. Routes confirmed in `srv:main.rs:328-439`.
 
+`D:endpoints.rs` now has a request for every row below marked No, except what's N/A here, sign-out and device registration. The **Dross** column says what the window uses so far.
+
 ### 6.1 Inventory
 
 | Endpoint | Via | Used for | Dross |
@@ -1108,6 +1111,8 @@ By the server's code, `command` isn't sent to a stream that isn't watching that 
 | `settings` | `{key}` | Reload Webb display unless `webb-read` | Ignored |
 | `reset` | `{session}` | Reload | Yes |
 | `resync` | `{}` | Catch up, reload inbox | Yes |
+
+Each `Ignored` here and in the list stream's table that means something to this client is now `News` from `D:net.rs`, for its section to use: `action`, `note`, `post`, `file`, `settings`, and the task stream's `session`, `delta`, `streams`, `streamsEnded` and `command`. The task stream's `permission`, `inbox` and `settings` aren't, as the list stream carries them too.
 
 Delta rules (web:streams.ts): `off` is where `text` starts in UTF-16 units. Repeats change nothing; overlaps add only what's new; text after a gap is dropped; a stream with `off > 0` and no start isn't shown. A stream retires when its persisted item arrives (`item.streamId == stream`, or `item.id == stream`, or for older Claude and pi items, identical text). Ended streams are remembered so late deltas don't resurrect them.
 
@@ -1337,7 +1342,7 @@ Required behavior, each tied to a Windows rule:
 
 Each step is usable alone. Earlier steps carry no toolkit changes, so they can land while the toolkit moves.
 
-**Step 1: correctness in what exists. No toolkit changes. Mostly S.**
+**Step 1: correctness in what exists. No toolkit changes. Mostly S.** Done, apart from what T9 and `TextArea::secret` finish.
 
 - Parse the whole `Session` and `Machine` (5.1, 6.3). This unblocks nearly everything.
 - `canSend = resume || control.can.send`.

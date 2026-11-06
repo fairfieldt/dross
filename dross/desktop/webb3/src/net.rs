@@ -82,8 +82,8 @@ pub enum News {
     Settings(String),
     Page { session: String, page: Page, older: bool },
     CaughtUp { session: String, page: Page, count: usize },
-    Sent,
-    SendFailed(String),
+    Sent { session: String, client_id: String },
+    SendFailed { session: String, client_id: String, why: String },
     Replied,
     Folders(String, Vec<String>),
     /// A picture's pixels, or `None` if they can't be had. Its name shows instead, so that isn't an
@@ -157,7 +157,7 @@ enum Job {
     Lists(Vec<Value>),
     Page { session: String, older: bool },
     CatchUp(String),
-    Send,
+    Send { session: String, client_id: String },
     /// Only a failure is news.
     Quiet,
     Permission,
@@ -191,7 +191,8 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
         }
         Request::Send { session, text, client_id } => {
             let body = json!({"kind": "send", "payload": {"content": [{"type": "text", "text": text}], "delivery": "auto"}, "clientMessageId": client_id});
-            (Job::Send, post(format!("/api/sessions/{}/commands", encoded(&session)), body))
+            let path = format!("/api/sessions/{}/commands", encoded(&session));
+            (Job::Send { session, client_id }, post(path, body))
         }
         Request::Interrupt { session, client_id } => {
             let body = json!({"kind": "interrupt", "payload": {}, "clientMessageId": client_id});
@@ -285,10 +286,14 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
             let count = rows(&value, "items").len();
             tell(News::CaughtUp { session, page: Page::parse(&value), count });
         }
-        Job::Send => match answer {
-            Ok(_) => tell(News::Sent),
-            Err(e) if e.unauthorized() => return Err(e),
-            Err(e) => tell(News::SendFailed(e.to_string())),
+        Job::Send { session, client_id } => match answer {
+            Ok(_) => tell(News::Sent { session, client_id }),
+            Err(e) => {
+                tell(News::SendFailed { session, client_id, why: e.to_string() });
+                if e.unauthorized() {
+                    return Err(e);
+                }
+            }
         },
         Job::Quiet => {
             answer?;

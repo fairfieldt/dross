@@ -27,7 +27,7 @@ fn until<T>(news: &Receiver<News>, what: &str, mut found: impl FnMut(News) -> Op
     loop {
         let left = STEP.checked_sub(start.elapsed()).unwrap_or_else(|| panic!("FAIL: no {what} in {STEP:?}"));
         match news.recv_timeout(left) {
-            Ok(News::Failed(why) | News::StartFailed(why) | News::SendFailed(why)) => panic!("FAIL: {what}: {why}"),
+            Ok(News::Failed(why) | News::StartFailed(why) | News::SendFailed { why, .. }) => panic!("FAIL: {what}: {why}"),
             Ok(item) => {
                 if let Some(value) = found(item) {
                     println!("ok   {what} after {:.1} s", start.elapsed().as_secs_f32());

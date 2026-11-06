@@ -66,6 +66,10 @@ impl Scroll {
     pub fn offset(&self) -> u32 {
         self.offset
     }
+    /// Whether the end of the content is in view.
+    pub fn at_end(&self) -> bool {
+        self.offset >= self.max_offset()
+    }
     /// Scrolls by whole pages. Call through `Ui::update`.
     pub fn page(&mut self, cx: &mut Cx, pages: i32) {
         let step = self.view.saturating_sub(LINE).max(LINE) as i64;
