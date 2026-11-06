@@ -17,8 +17,6 @@
 #include "gpud_core.h"
 #include "gpud_edid.h"
 #include "inc/core_types.h"
-#include "mp/mp_11_5_0_offset.h"
-#include "vangogh_ip_offset.h"
 #include "modules/power/power_helpers.h"
 #include "timing_generator.h"
 #include <pthread.h>
@@ -33,21 +31,17 @@ extern struct cgs_device gpud_dc_cgs;
 /* Everything here is bounded by DC's own loops; these also bound what the rest of gpud waits for. A wake has less, since
  * the caller of GPU resume gives up after 10 s (system-pmcheck). Suspend takes about 50 ms and panel-on about 100 ms. */
 #define DC_START_TIMEOUT_MS 10000
-#define DC_TEST_TIMEOUT_MS 10000
 #define DC_SUSPEND_TIMEOUT_MS 2000
 #define DC_WAKE_TIMEOUT_MS 4000
 #define DC_WAKE_RETRY_TIMEOUT_MS 3000
 #define STACK_BYTES (16 << 20) /* DML keeps big structures on the stack. */
 #define FRAME_WAIT_MS 100
-/* How long the test holds each state, long enough for a 5 fps camera to see it. */
-#define HOLD_MS 2000
-#define HOLD_OFF_MS 3000
 /* DPCD after training: clock recovery, equalization and symbol lock on both lanes, and lane alignment. */
 #define TWO_LANES_TRAINED 0x77
 
 static struct {
 	struct amdgpu_device *adev;
-	bool enabled, test;
+	bool enabled;
 	struct dc *dc;
 	struct dc_link *link;
 	struct dc_sink *sink;
@@ -65,17 +59,13 @@ static struct {
 	bool owner_started, taken;
 	volatile bool wedged;
 	volatile int result;
-	volatile bool done, active, programmed, panel_off;
+	volatile bool done, programmed, panel_off;
 	bool started;
 } dm = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
 
 struct amdgpu_device *gpud_dc_adev(void) { return dm.adev; }
 
-void gpud_dc_set_mode(bool enabled, bool test)
-{
-	dm.enabled = enabled;
-	dm.test = test;
-}
+void gpud_dc_set_mode(bool enabled) { dm.enabled = enabled; }
 
 /* Set from the first plane commit on, even if it or anything later fails: the pitch field may then be Display Core's. */
 bool gpud_dc_programmed(void) { return dm.programmed; }
@@ -502,7 +492,6 @@ static int take_over(void)
 	if (commit()) return -EIO;
 	dm.stage = "verify";
 	if (verify()) return -EIO;
-	dm.active = true;
 	set_backlight();
 	lkpi_log(LKPI_INFO, "DC: takeover done in %llu ms\n",
 		(unsigned long long)((lkpi_ktime_ns() - start) / NSEC_PER_MSEC));
@@ -515,7 +504,6 @@ static int panel_off(void)
 	struct dc_stream_state *none[1];
 	struct dc_commit_streams_params params = { .streams = none, .stream_count = 0 };
 	dm.stage = "panel off";
-	dm.active = false;
 	dm.panel_off = true;
 	enum dc_status status = dc_commit_streams(dm.dc, &params);
 	lkpi_log(LKPI_INFO, "DC: panel off: %s\n", dc_status_to_str(status));
@@ -545,18 +533,17 @@ static int panel_on(void)
 		link_rate_name(cur->link_rate), lanes, TWO_LANES_TRAINED, align);
 	if (lanes != TWO_LANES_TRAINED || !(align & DP_INTERLANE_ALIGN_DONE)) return fail("link is not trained");
 	dm.panel_off = false;
-	dm.active = true;
 	set_backlight();
 	return 0;
 }
 
-/* The one thread that runs Display Core, from the first start on: DML needs its big stack, and a wake must not depend on
- * creating a thread. It only runs while gpud is starting or holds the request gate for a power transition. */
 static int panel_off_and_on(void)
 {
 	return panel_off() ? -EIO : panel_on();
 }
 
+/* The one thread that runs Display Core, from the first start on: DML needs its big stack, and a wake must not depend on
+ * creating a thread. It only runs while gpud is starting or holds the request gate for a power transition. */
 static void *owner(void *unused)
 {
 	for (;;) {
@@ -610,44 +597,6 @@ static int dc_call(int (*call)(void), unsigned timeout_ms)
 	return dm.result;
 }
 
-static int test_backlight(unsigned percent, unsigned *permille)
-{
-	dm.backlight_percent = percent;
-	lkpi_log(LKPI_INFO, "DC test: backlight %u%%\n", percent);
-	int r = dc_call(set_backlight, DC_TEST_TIMEOUT_MS);
-	if (r) return r;
-	lkpi_msleep(HOLD_MS);
-	unsigned duty = log_panel("held");
-	if (permille) *permille = duty;
-	return 0;
-}
-
-/* Backlight, then the panel off and on with retraining, then the backlight again. Runs before gpud serves, so whoever
- * starts it has to wait: about 16 s, or more if a step fails. */
-static void test_panel(void)
-{
-	unsigned high = 0, low = 0, original = dm.backlight_percent;
-	if (test_backlight(100, &high) || test_backlight(10, &low) || test_backlight(original, NULL)) goto failed;
-	lkpi_log(LKPI_INFO, "DC test: backlight duty %u at 100%%, %u at 10%%: %s\n", high, low,
-		high > low ? "control works" : "NO CONTROL");
-	lkpi_log(LKPI_INFO, "DC test: panel off\n");
-	if (dc_call(panel_off, DC_TEST_TIMEOUT_MS)) goto failed;
-	lkpi_msleep(HOLD_OFF_MS);
-	log_panel("off");
-	lkpi_log(LKPI_INFO, "DC test: panel on\n");
-	int r = dc_call(panel_on, DC_TEST_TIMEOUT_MS);
-	if (r && !dm.wedged) {
-		lkpi_log(LKPI_ERR, "DC test: retrying the panel\n");
-		r = dc_call(panel_off_and_on, DC_TEST_TIMEOUT_MS);
-	}
-	if (r) goto failed;
-	if (test_backlight(original, NULL) || test_backlight(10, &low) || test_backlight(original, NULL)) goto failed;
-	lkpi_log(LKPI_INFO, "DC test: passed\n");
-	return;
-failed:
-	lkpi_log(LKPI_ERR, "DC test: FAILED at stage %s; %s\n", dm.stage, fallback());
-}
-
 /* Before DMUB stops, under the request gate, with firmware scanout restored: display_live is false, so the plane is back
  * on the address Display Core knows. dm_suspend removes the stream and goes to D3 in the same order. */
 static int suspend_display(void)
@@ -661,23 +610,6 @@ static int suspend_display(void)
 	return r;
 }
 
-/*
- * DC's SMU mailbox waits for a nonzero response before each message, and gives up after 2 s (dcn301_smu.c). The GOP leaves
- * it nonzero at cold boot, but nothing here shows it survives S3, and gpud does not run ASIC_Init on wake as Linux would
- * if scratch7 asks. Nothing is outstanding on it now. The log line says whether this was needed.
- */
-static void prepare_smu_mailbox(void)
-{
-	u32 reg = MP0_BASE.instance[0].segment[mmMP1_SMN_C2PMSG_91_BASE_IDX] + mmMP1_SMN_C2PMSG_91;
-	u32 response = dm_read_reg(dm.dc->ctx, reg);
-	u32 base = 0, scratch[2] = { 0 };
-	struct dc_bios *bios = dm.dc->ctx->dc_bios;
-	int r = gpud_vangogh_bios_scratch(dm.adev, &base, scratch);
-	lkpi_log(LKPI_INFO, "DC: wake: SMU mailbox response %#x, accelerated mode %d, scratch6 %#x, scratch7 %#x (%d)\n",
-		response, bios->funcs->is_accelerated_mode(bios), scratch[0], scratch[1], r);
-	if (!response) dm_write_reg(dm.dc->ctx, reg, 1);
-}
-
 /* dm_resume's order: DMUB is already running. DC's D0 also restores the system context, with the rIOMMU prefetch still
  * skipped, and panel_cntl's hw_init restores the PWM registers it stored at first start. */
 static int wake_display(void)
@@ -685,7 +617,6 @@ static int wake_display(void)
 	u64 start = lkpi_ktime_ns();
 	enum dc_connection_type connection = dc_connection_none;
 	dm.stage = "wake";
-	prepare_smu_mailbox();
 	dc_dmub_srv_set_power_state(dm.dc->ctx->dmub_srv, DC_ACPI_CM_POWER_STATE_D0);
 	dc_set_power_state(dm.dc, DC_ACPI_CM_POWER_STATE_D0);
 	dc_resume(dm.dc);
@@ -714,7 +645,6 @@ void gpud_dc_start(struct amdgpu_device *adev)
 	lkpi_log(LKPI_INFO, "DC: starting\n");
 	if (dc_call(take_over, DC_START_TIMEOUT_MS)) return;
 	dm.taken = true;
-	if (dm.test) test_panel();
 }
 
 /* The panel going dark or staying dark never fails the GPU transition. */

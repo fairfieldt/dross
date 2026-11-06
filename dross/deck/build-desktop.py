@@ -81,10 +81,7 @@ def main():
     parser.add_argument('--data', action='store_true', help="mount the USB disk's ext4 partition at /data")
     parser.add_argument('--wifi-credentials', type=Path, help='private prepacked US/channel48 DWFI file')
     parser.add_argument('--display-core', action='store_true', help='take over the display with Display Core')
-    parser.add_argument('--display-core-test', action='store_true', help='also test the backlight and panel power')
     args = parser.parse_args()
-    if args.display_core_test and not args.display_core:
-        parser.error('--display-core-test needs --display-core')
     if args.wifi_credentials:
         try:
             validate_wifi_credentials(args.wifi_credentials)
@@ -224,7 +221,6 @@ def stage(args, mesa, target):
         *(['native deck-watchdog @watchdog=resource/physical %seconds=390'] if args.check else []),
         'start gpud @scanout=display serve --discovery /discovery.bin --socket /tmp/gpud.sock'
             + (' --display-core' if args.display_core else '')
-            + (' --display-core-test' if args.display_core_test else '')
             + ' 0000:04:00.0',
         'sleep 1500',
         f'check busybox 0 env {environment} /usr/bin/oscar-vkcheck --bus 4',

@@ -49,7 +49,7 @@ struct GpudDeviceInfo {
 }
 
 unsafe extern "C" {
-    fn gpud_dc_set_mode(enabled: bool, test: bool);
+    fn gpud_dc_set_mode(enabled: bool);
     fn gpud_dc_programmed() -> bool;
     fn gpud_vangogh_memory_test(platform: *const GpudPlatform, info: *const GpudDeviceInfo,
         ips: *const GpudIp, count: usize, geometry: *const u32, irq: *const GpudTestIrq, graphics: c_int) -> c_int;
@@ -172,9 +172,9 @@ impl PreparedVangogh {
 }
 
 /// Asks the next Van Gogh device to try Display Core. Its failure keeps the firmware display.
-pub fn set_display_core(enabled: bool, test: bool) {
+pub fn set_display_core(enabled: bool) {
     // SAFETY: called once, before any device exists.
-    unsafe { gpud_dc_set_mode(enabled, test) };
+    unsafe { gpud_dc_set_mode(enabled) };
 }
 
 pub fn vangogh_memory_test(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, bytes: &[u8], firmware: Option<&str>, gfx: bool) -> Result<()> {

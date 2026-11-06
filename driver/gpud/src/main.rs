@@ -102,9 +102,6 @@ enum Command {
         /// Take over the LCD Deck's firmware display with Linux's Display Core.
         #[arg(long)]
         display_core: bool,
-        /// After the takeover, test the backlight and turn the panel off and on. Holds up serving for about 16 s.
-        #[arg(long, requires = "display_core")]
-        display_core_test: bool,
     },
     /// Initialize a supported AMD GPU and run its ring and IB tests.
     Init {
@@ -175,12 +172,12 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Init { address, firmware_dir, discovery } => run_init(&address, &firmware_dir, discovery.as_deref()),
-        Command::Serve { address, firmware_dir, socket, discovery, display_core, display_core_test } => {
+        Command::Serve { address, firmware_dir, socket, discovery, display_core } => {
             let socket = socket.unwrap_or_else(|| format!("/run/gpud/{address}.sock"));
             #[cfg(target_os = "linux")]
-            hw::set_display_core(display_core, display_core_test);
+            hw::set_display_core(display_core);
             #[cfg(not(target_os = "linux"))]
-            let _ = (display_core, display_core_test);
+            let _ = display_core;
             run_serve(&address, &firmware_dir, &socket, discovery.as_deref())
         }
         Command::DmaSmoke { address } => {
