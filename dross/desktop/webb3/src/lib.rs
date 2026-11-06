@@ -15,6 +15,7 @@ pub mod net;
 mod platform;
 pub mod route;
 pub mod rules;
+pub mod servers;
 pub mod store;
 pub mod tags;
 pub mod text;
@@ -25,5 +26,6 @@ pub mod words;
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
 pub use net::{Net, News, Request};
+pub use servers::ServerList;
 pub use store::{Disk, Store};
 pub use window::{App, HEIGHT, MIN_HEIGHT, MIN_WIDTH, WIDTH};

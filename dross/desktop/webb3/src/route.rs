@@ -181,6 +181,16 @@ impl Route {
     pub fn place(&self) -> Route {
         match self {
             Route::Task { id, .. } => Route::task(id),
+            // Settings' pages have other routes, and a machine asking to be added is on Machines.
+            Route::AddMachine(_) | Route::Settings(None) => Route::Machines,
+            Route::Settings(Some(page)) => match page.as_str() {
+                "phone" => Route::Phone,
+                "webb" => Route::WebbDisplay,
+                "connect" => Route::Connect,
+                "about" => Route::Settings(Some(String::from("device"))),
+                "calls" | "auth-keys" | "device" | "servers" => self.clone(),
+                _ => Route::Machines,
+            },
             route => route.clone(),
         }
     }

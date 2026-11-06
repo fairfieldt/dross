@@ -23,6 +23,7 @@ use crate::net::{News, Request};
 use crate::route::{History, Route, Section};
 use crate::endpoints::Answer;
 use crate::rules::{TaskFilter, badge_count, merge_fetched};
+use crate::servers::ServerList;
 use crate::store::Store;
 use files::Files;
 use inbox::Inbox;
@@ -102,6 +103,16 @@ struct Shared {
     closing: Option<Route>,
     /// What Webb's thread shows. See `display`.
     webb_display: display::Keeper,
+    /// The server's address, `https://HOST:PORT`, as commands and Settings say it. Empty if there's none.
+    origin: String,
+    /// The origin of the server the program was started with, if it was.
+    boot_origin: Option<String>,
+    /// Whether this machine has certificates to check an HTTPS server with.
+    can_use_https: bool,
+    /// The servers there are pasted keys for.
+    servers: ServerList,
+    /// Whether the user chose another server to use, which the program sees to.
+    switching: bool,
 }
 
 impl Shared {
@@ -183,9 +194,11 @@ fn section_ready(section: Section) -> bool {
 }
 
 pub struct App {
+    body: Id<Column>,
     tasks_button: Id<Button>,
     inbox_button: Id<Button>,
     new_button: Id<Button>,
+    settings_button: Id<Button>,
     list: Id<List>,
     list_scroll: Id<Scroll>,
     pages: Id<Stack>,
@@ -222,10 +235,11 @@ impl App {
         ui.set_flex(left, 1);
         // Enough for its buttons, however narrow the window.
         ui.set_min_size(left, LEFT_MIN, 0);
-        let nav = ui.add(left, Row::new().gap(4));
+        let nav = ui.add(left, Row::new().gap(4).wrap());
         let tasks_button = ui.add(nav, Button::new(m::tasks()));
         let inbox_button = ui.add(nav, Button::new(m::inbox_count(0)));
         let new_button = ui.add(nav, Button::new(m::new_task()));
+        let settings_button = ui.add(nav, Button::new(m::settings()));
         let frame = ui.add(left, Frame::sunken());
         ui.set_flex(frame, 1);
         let list_scroll = ui.add(frame, Scroll::new());
@@ -245,9 +259,11 @@ impl App {
         let status = ui.add(body, Label::plain("").truncate(Truncate::End).color(QUIET));
 
         Self {
+            body,
             tasks_button,
             inbox_button,
             new_button,
+            settings_button,
             list,
             list_scroll,
             pages,
@@ -274,6 +290,11 @@ impl App {
                 going: None,
                 closing: None,
                 webb_display: display::Keeper::default(),
+                origin: String::new(),
+                boot_origin: None,
+                can_use_https: false,
+                servers: ServerList::in_memory(),
+                switching: false,
             },
             tasks: Tasks::default(),
             task,
@@ -312,6 +333,35 @@ impl App {
         self.shared.store.begin_seen(clock());
     }
 
+    /// Says which server this is: `https://HOST:PORT`. Settings shows it and builds commands from it.
+    pub fn set_origin(&mut self, origin: &str) {
+        self.shared.origin = origin.to_string();
+    }
+
+    /// Says what Settings > Servers has to work with: the pasted keys, the server the program was started with, if it was,
+    /// and whether this machine can check an HTTPS server.
+    pub fn set_servers(&mut self, servers: ServerList, boot_origin: Option<&str>, can_use_https: bool) {
+        self.shared.servers = servers;
+        self.shared.boot_origin = boot_origin.map(str::to_string);
+        self.shared.can_use_https = can_use_https;
+    }
+
+    /// Whether the user chose to use another server, which is then `ServerList::current`. The program stops the network,
+    /// takes the servers back with `take_servers`, takes this window apart with `dismantle`, and builds it anew: nothing
+    /// carries over but the disk.
+    pub fn take_switch(&mut self) -> bool {
+        core::mem::take(&mut self.shared.switching)
+    }
+
+    pub fn take_servers(&mut self) -> ServerList {
+        core::mem::replace(&mut self.shared.servers, ServerList::in_memory())
+    }
+
+    /// Removes everything this added to the window, so that another can be built there.
+    pub fn dismantle<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        ui.remove(self.body);
+    }
+
     /// Gives it somewhere to keep drafts and the like, and goes back to the section it was in. Without this it keeps them
     /// for as long as it runs.
     pub fn attach_store<B: Backend>(&mut self, ui: &mut Ui<B>, mut store: Store) {
@@ -331,6 +381,7 @@ impl App {
     /// The program is ending: saves what's unsaved.
     pub fn finish(&mut self) {
         self.shared.store.finish();
+        self.shared.servers.finish();
     }
 
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
@@ -344,6 +395,7 @@ impl App {
             Event::Activated(id) if id == self.tasks_button => self.open_section(ui, Section::Tasks),
             Event::Activated(id) if id == self.inbox_button => self.open_section(ui, Section::Inbox),
             Event::Activated(id) if id == self.new_button => self.go(ui, Route::NewTask),
+            Event::Activated(id) if id == self.settings_button => self.open_section(ui, Section::Settings),
             Event::RowChosen(id, row) if id == self.list => {
                 if let Some(route) = self.rows.get(row).and_then(|row| row.route.clone()) {
                     self.go(ui, route);
@@ -524,6 +576,9 @@ impl App {
         self.places.insert(section, route.clone());
         if !matches!(route, Route::NewTask) {
             self.new_task.hide();
+        }
+        if section != Section::Settings {
+            self.settings.hide(ui);
         }
         // First, as a control can only take focus once its page is showing.
         let page = self.page_of(&route);
