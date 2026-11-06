@@ -980,7 +980,8 @@ impl<B: Backend> Ui<B> {
                 .as_ref()
                 .is_some_and(|w| w.wants_tab())
         });
-        if key == Key::Tab && !wants_tab {
+        // Ctrl-Tab is for the program, as a window with parts might move between them with it.
+        if key == Key::Tab && !wants_tab && !mods.has(Mods::CTRL) {
             self.move_focus(mods.has(Mods::SHIFT));
             return;
         }

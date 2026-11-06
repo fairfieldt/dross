@@ -48,7 +48,9 @@ class WifiBuilderTests(unittest.TestCase):
         self.assertEqual(line.count('@seat=input'), 1)
         self.assertNotIn('@+seat', line)
         for source, target in [('oscar-session', 'session'), ('oscar-terminal', 'terminal-image'),
-                               ('oscar-windowd-gpu', 'windowd-gpu'), ('unix-terminal-bridge', 'terminal-bridge')]:
+                               ('oscar-windowd-gpu', 'windowd-gpu'), ('unix-terminal-bridge', 'terminal-bridge'),
+                               ('NotoSans-Regular.ttf', 'file/NotoSans-Regular.ttf'),
+                               ('NotoSansMono-Regular.ttf', 'file/NotoSansMono-Regular.ttf')]:
             self.assertIn(f'@module/{source}={target}', line)
         self.assertNotIn('power', line)
         self.assertTrue(line.endswith('GEOMETRY ENVIRONMENT'))

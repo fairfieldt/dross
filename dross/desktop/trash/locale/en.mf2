@@ -1,0 +1,9 @@
+title = {{Trash}}
+terminal = {{Terminal}}
+prompt = {{>_}}
+files = {{Files}}
+help = {{Help}}
+clear = {{Clear}}
+older = {{Older}}
+newer = {{Newer}}
+quit = {{Quit}}

@@ -330,6 +330,18 @@ fn a_key_nothing_wants_goes_to_the_program() {
 }
 
 #[test]
+fn ctrl_tab_goes_to_the_program_and_leaves_focus_alone() {
+    let (mut ui, form) = opened("en");
+    ui.focus(form.save);
+    drain(&mut ui);
+    let mods = Mods(Mods::CTRL);
+    ui.input(Input::Key { key: Key::Tab, mods });
+    assert_eq!(drain(&mut ui), [Event::UnhandledKey { key: Key::Tab, mods }]);
+    assert_eq!(focused_role(&mut ui).unwrap().0, Role::Button);
+    assert_eq!(focused_role(&mut ui).unwrap().1, "Save");
+}
+
+#[test]
 fn right_to_left_mirrors_order_and_the_scrollbar() {
     let (mut en, form_en) = opened("en");
     let _ = form_en;

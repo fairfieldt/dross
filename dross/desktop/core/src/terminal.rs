@@ -1,9 +1,8 @@
 //! Bounded streaming UTF-8/ANSI terminal model, independent of its byte-stream peer.
 //! Escape strings never allocate. Unsupported sequences are consumed, not printed.
 use crate::{
-    canvas::{CHAR_H, Canvas, Rect, char_w},
     protocol::{Fault, Key, Mods},
-    ui::Theme,
+    theme::Theme,
 };
 use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 
@@ -526,57 +525,6 @@ impl Terminal {
             .iter()
             .map(|c| c.ch)
             .collect()
-    }
-    pub fn draw(&self, c: &mut Canvas, area: Rect, focused: bool) {
-        c.fill(area, Theme::TERMINAL);
-        for row in 0..self.rows {
-            let logical = self.history.len() + row - self.view;
-            let cells = if logical < self.history.len() {
-                &self.history[logical][..]
-            } else {
-                &self.screen.cells[(logical - self.history.len()) * self.cols
-                    ..(logical - self.history.len() + 1) * self.cols]
-            };
-            for (col, cell) in cells.iter().enumerate() {
-                let rect = Rect::new(
-                    area.x + col as i32 * char_w(),
-                    area.y + row as i32 * CHAR_H,
-                    char_w() as u32,
-                    CHAR_H as u32,
-                )
-                .intersect(area);
-                c.fill(rect, cell.bg);
-                let mut bytes = [0; 4];
-                c.text(
-                    rect.x,
-                    rect.y,
-                    cell.ch.encode_utf8(&mut bytes),
-                    cell.fg,
-                    rect,
-                );
-                if cell.bold {
-                    c.text(
-                        rect.x + 1,
-                        rect.y,
-                        cell.ch.encode_utf8(&mut bytes),
-                        cell.fg,
-                        rect,
-                    );
-                }
-            }
-        }
-        if focused && self.cursor && self.view == 0 {
-            c.fill(
-                Rect::new(
-                    area.x + self.screen.x as i32 * char_w(),
-                    area.y + self.screen.y as i32 * CHAR_H + 14,
-                    char_w() as u32,
-                    2,
-                )
-                .intersect(area),
-                Theme::TAB,
-            );
-        }
     }
 }
 

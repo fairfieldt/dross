@@ -35,7 +35,8 @@ and scanout checks and successful halt. The kernel bootstrap ABI is unchanged.
 
 The compositor receives only a framebuffer memory capability, seat input,
 supervisor lifetime and application channels. The terminal receives its window
-channel and a one-use first-frame readiness endpoint. Neither child receives
+channel, a one-use first-frame readiness endpoint and read-only fonts, which the
+image carries. Neither child receives
 PCIe resources, GPU registers, interrupt authority or system control. The
 supervisor retains duplication rights while delegating narrower display rights.
 

@@ -1003,6 +1003,10 @@ version = "0.1.0"
 dependencies = [
  "minifb",
  "oscar-desktop",
+ "oscar-intl",
+ "oscar-text",
+ "oscar-trash",
+ "oscar-ui",
  "portable-pty",
 ]
 
@@ -1165,6 +1169,23 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+]
+
+[[package]]
+name = "oscar-trash"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+ "oscar-desktop-native",
+ "oscar-intl",
+ "oscar-msgc",
+ "oscar-term",
+ "oscar-text",
+ "oscar-text-native",
+ "oscar-ui",
+ "oscar-ui-native",
 ]
 
 [[package]]
