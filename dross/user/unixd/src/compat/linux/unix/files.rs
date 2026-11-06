@@ -318,7 +318,8 @@ fn flock(p: &Arc<Process>, fd: i32, operation: u64) -> R {
 }
 
 /// `msync(2)`: with MS_SYNC, what the range maps is on the disk when this returns. Otherwise the server writes it back
-/// within seconds, and read(2) sees it already.
+/// within seconds, and read(2) sees it already. A mapping's memory, as the kernel hands it back, doesn't say which file
+/// it holds, so this syncs every mount; on one, fsd's sync of a file is already a sync of everything mapped.
 fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R {
     const MS_ASYNC: u64 = 1;
     const MS_INVALIDATE: u64 = 2;
@@ -335,17 +336,14 @@ fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R {
         .ok_or(ENOMEM)?
         & !4095;
     let mut at = addr;
-    let mut last: Option<Arc<crate::memory::Memory>> = None;
+    let mut shared = false;
     while at < end {
-        let (memory, _, _, rest) = p.aspace.lookup_mapping(at).ok_or(ENOMEM)?;
+        let (_, _, mapping, rest) = p.aspace.lookup_mapping(at).ok_or(ENOMEM)?;
         at = at.saturating_add(rest.max(4096));
-        if flags & MS_SYNC == 0 || last.as_ref().is_some_and(|m| Arc::ptr_eq(m, &memory)) {
-            continue;
-        }
-        if let Some(file) = memory.file() {
-            file.sync()?;
-        }
-        last = Some(memory);
+        shared |= mapping & crate::paging::FORK_SHARED != 0;
+    }
+    if shared && flags & MS_SYNC != 0 {
+        vfs::sync_mounts()?;
     }
     Ok(0)
 }
