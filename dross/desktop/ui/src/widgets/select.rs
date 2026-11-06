@@ -1,4 +1,5 @@
 //! A closed list: shows one choice, and a popup offers the rest.
+use super::label::Text;
 use super::menu::MenuPopup;
 use super::type_ahead::TypeAhead;
 use crate::{
@@ -28,6 +29,8 @@ pub struct Select {
     widths: Option<(u32, u32)>,
     /// What shows, cut to fit, if it's too wide as it is.
     cut: Option<TextLayout>,
+    tip: Option<Text>,
+    tip_words: String,
     layouts: Vec<TextLayout>,
     /// Whether it stays out of tab order and leaves the keyboard where it was, as a toolbar's does.
     in_toolbar: bool,
@@ -49,6 +52,8 @@ impl Select {
             placeholder_layout: None,
             widths: None,
             cut: None,
+            tip: None,
+            tip_words: String::new(),
             layouts: Vec::new(),
             in_toolbar: false,
             laid_out: false,
@@ -72,6 +77,16 @@ impl Select {
     pub fn width_between(mut self, least: u32, most: u32) -> Self {
         self.widths = Some((least, most.max(least)));
         self
+    }
+    /// Says more when the pointer rests on it, as a harness's full name does.
+    pub fn tooltip(mut self, tip: impl Into<Text>) -> Self {
+        self.tip = Some(tip.into());
+        self
+    }
+    /// Changes what it says then. Call through `Ui::update`.
+    pub fn set_tooltip(&mut self, tip: impl Into<Text>) {
+        self.tip = Some(tip.into());
+        self.tip_words.clear();
     }
     /// Call through `Ui::update`.
     pub fn set_chosen(&mut self, chosen: Option<usize>) {
@@ -132,6 +147,9 @@ impl Select {
 }
 impl Widget for Select {
     fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {
+        if let (Some(tip), true) = (&self.tip, self.tip_words.is_empty()) {
+            self.tip_words = tip.words(cx);
+        }
         if !self.laid_out {
             self.laid_out = true;
             self.name = cx.format(&self.label);
@@ -242,6 +260,9 @@ impl Widget for Select {
     }
     fn focusable(&self) -> bool {
         !self.in_toolbar
+    }
+    fn tooltip(&self) -> Option<&str> {
+        (!self.tip_words.is_empty()).then_some(&self.tip_words)
     }
     fn semantics(&self) -> Semantics {
         Semantics {

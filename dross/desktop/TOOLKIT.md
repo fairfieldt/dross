@@ -128,8 +128,8 @@ trait Widget: Any {
     fn paint(&self, cx: &mut PaintCx) {}
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled { Handled::No }
     fn semantics(&self) -> Semantics { .. }
-    // And focusable, wants_tab, baseline, timer, action, anchor_at, anchor_y, default_role,
-    // tooltip and access_key, each with a default.
+    // And laid_out, focusable, wants_tab, baseline, timer, action, anchor_at, anchor_y, default_role,
+    // tooltip, tooltip_at and access_key, each with a default.
 }
 ```
 
@@ -208,7 +208,7 @@ and semantics.
 |---|---|
 | `Label` | Wraps or truncates; optional selection |
 | `Image`, `Icon` | Masks in theme colors; `mirrors` flag for directional icons |
-| `Button` | Default and cancel roles; Enter and Escape in dialogs |
+| `Button` | Default and cancel roles; Enter and Escape in dialogs. `Button::link` is underlined text in the accent color, with the same keys |
 | `Checkbox` | Includes the mixed state; a detail line beneath the label |
 | `RadioGroup` | Arrow keys move within the group |
 | `TextField` | Single line; content type; `TextArea::secret` draws a mask per grapheme, never shapes the text, refuses copy and cut and keeps no history |
@@ -225,7 +225,7 @@ and semantics.
 | `Ruler` | Inches over a page, with margin markers to drag |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers |
 | `Row::wrap` | Children flow onto more lines, as tall as that makes it at the width it's given. Mirrors |
-| Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
+| Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one, `Label` and `Select` can, and each `List` row can, through `Widget::tooltip_at` |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 

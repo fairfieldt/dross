@@ -7,6 +7,8 @@ use oscar_text::TextLayout;
 
 const PAD_X: u32 = 10;
 const PAD_Y: u32 = 4;
+/// Room around a link's text, for its focus ring.
+const LINK_PAD: u32 = 2;
 
 pub struct Button {
     message: Option<Msg>,
@@ -14,6 +16,7 @@ pub struct Button {
     layout: Option<TextLayout>,
     pressed: bool,
     role: DefaultRole,
+    link: bool,
 }
 impl Button {
     pub fn new(message: Msg) -> Self {
@@ -23,6 +26,7 @@ impl Button {
             layout: None,
             pressed: false,
             role: DefaultRole::None,
+            link: false,
         }
     }
     /// A label that isn't the program's own words, such as an answer an agent offered.
@@ -33,7 +37,13 @@ impl Button {
             layout: None,
             pressed: false,
             role: DefaultRole::None,
+            link: false,
         }
+    }
+    /// Looks like a link: underlined text in the accent color, with no panel. It works as any button does.
+    pub fn link(mut self) -> Self {
+        self.link = true;
+        self
     }
     /// Changes the label. Call through `Ui::update`.
     pub fn set_message(&mut self, message: Msg) {
@@ -66,18 +76,37 @@ impl Button {
         let id = cx.id();
         cx.emit(Event::Activated(id));
     }
+    fn paint_link(&self, cx: &mut PaintCx) {
+        let (w, h) = (cx.width(), cx.height());
+        let scale = cx.scale() as i32;
+        let color = if cx.enabled() { cx.theme().accent } else { cx.theme().disabled_ink };
+        if let Some(layout) = &self.layout {
+            let (x, y) = (LINK_PAD as i32, LINK_PAD as i32);
+            cx.text(layout, x, y, color);
+            let under = y + layout.baseline() / scale + 2;
+            cx.fill(Rect::new(x, under, layout.width().div_ceil(scale as u32), 1), color);
+        }
+        if cx.focused() {
+            cx.focus_ring(Rect::new(0, 0, w, h));
+        }
+    }
 }
 impl Widget for Button {
     fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {
         self.ensure_layout(cx);
         let layout = self.layout.as_ref().unwrap();
+        let (pad_x, pad_y) = if self.link { (LINK_PAD, LINK_PAD) } else { (PAD_X, PAD_Y) };
         Size {
-            width: cx.to_logical(layout.width()) + PAD_X * 2,
-            height: cx.to_logical(layout.height()) + PAD_Y * 2,
+            width: cx.to_logical(layout.width()) + pad_x * 2,
+            height: cx.to_logical(layout.height()) + pad_y * 2,
         }
     }
     fn paint(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());
+        if self.link {
+            self.paint_link(cx);
+            return;
+        }
         let face = cx.theme().face;
         cx.bevel(Rect::new(0, 0, w, h), face, self.pressed);
         if let Some(layout) = &self.layout {
@@ -139,7 +168,8 @@ impl Widget for Button {
         true
     }
     fn baseline(&self) -> Option<i32> {
-        self.layout.as_ref().map(|l| l.baseline() + PAD_Y as i32)
+        let pad = if self.link { LINK_PAD } else { PAD_Y };
+        self.layout.as_ref().map(|l| l.baseline() + pad as i32)
     }
     fn semantics(&self) -> Semantics {
         Semantics {
