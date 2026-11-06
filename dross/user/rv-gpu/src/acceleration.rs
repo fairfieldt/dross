@@ -50,6 +50,7 @@ pub(super) struct Acceleration {
     gpu_base: u64,
 }
 impl Acceleration {
+    pub(super) fn mmio(&self) -> &Mapping { &self._mmio }
     pub(super) fn start(
         mmio: Mapping,
         gpu_base: u64,

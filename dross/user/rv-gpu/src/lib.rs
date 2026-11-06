@@ -474,17 +474,24 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         "EDID checksum"
     );
     println!("rv-gpu: native HDMI EDID read PASS");
-    if edid[126] > 0 {
+    let cta = if edid[126] > 0 {
         match atom::ddc::read_cta_extension(&i2c, &mut hardware, line) {
             Ok(cta) => {
                 for (i, chunk) in cta.chunks_exact(16).enumerate() {
                     println!("rv-gpu: CTA {:02x} {:02x?}", i * 16, chunk);
                 }
+                Some(cta)
             }
-            Err(error) => println!("rv-gpu: CTA read unavailable: {error:?}"),
+            Err(error) => { println!("rv-gpu: CTA read unavailable: {error:?}"); None }
         }
-    }
+    } else { None };
     let mode = atom::display::Timing::preferred(&edid).expect("EDID preferred timing");
+    let audio = cta.and_then(|cta| match atom::audio::HdmiAudio::new(
+        &rom_bytes, 0x1002, 0x68f9, hdmi, mode, &cta,
+    ) {
+        Ok(audio) => Some(audio),
+        Err(error) => { println!("rv-gpu: HDMI audio unavailable: {error:?}"); None }
+    });
     let pitch = (mode.width as u32 + 63) & !63;
     let bytes = (pitch as u64 * mode.height as u64 * 4 + 4095) & !4095;
     assert!(bytes <= 16 * 1024 * 1024, "bounded scanout allocation");
@@ -511,6 +518,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
     );
     let clocks=acceleration.clock_sampler(rom_bytes);
     Framebuffer {
+        audio,
         clocks,
         bus:acceleration::BusAuthority::new(PciBroker::from_claimed(host,dbi,config),bdf,ancestors),
         staging:None,
@@ -525,6 +533,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
 
 /// The only display authority passed to the compositor is this mapped surface.
 pub struct Framebuffer {
+    audio: Option<atom::audio::HdmiAudio>,
     clocks:ClockSampler,
     acceleration: acceleration::Acceleration,
     bus:acceleration::BusAuthority,
@@ -536,6 +545,26 @@ pub struct Framebuffer {
     pub pitch: u32,
 }
 impl Framebuffer {
+    /// Start only after the HDA owner is ready; serialize all display MMIO.
+    pub fn audio_start(&mut self) -> gpud_platform::Result<[u8; 128]> {
+        let audio = self.audio.as_mut().ok_or_else(|| gpud_platform::Error::Unsupported("HDMI audio sink".into()))?;
+        let mut hardware = AtomCard { mmio: self.acceleration.mmio(), table: 0, offset: 0 };
+        audio.start(&mut hardware)?;
+        Ok(audio.cta())
+    }
+    /// The HDA owner must stop RUN and disable its bus mastering first.
+    pub fn audio_stop(&mut self) -> gpud_platform::Result<()> {
+        if let Some(audio) = self.audio.as_mut() {
+            let mut hardware = AtomCard { mmio: self.acceleration.mmio(), table: 0, offset: 0 };
+            audio.stop(&mut hardware)?;
+        }
+        Ok(())
+    }
+    pub fn audio_status(&self) -> gpud_platform::Result<atom::audio::Status> {
+        let audio = self.audio.as_ref().ok_or_else(|| gpud_platform::Error::Unsupported("HDMI audio sink".into()))?;
+        let mut hardware = AtomCard { mmio: self.acceleration.mmio(), table: 0, offset: 0 };
+        audio.status(&mut hardware)
+    }
     pub fn clock_sampler(&self)->ClockSampler {self.clocks.clone()}
     pub fn pci_broker(&self)->PciBroker {self.bus.broker.clone()}
     /// Synchronous bounded copy between disjoint local VRAM pages.
@@ -590,6 +619,9 @@ impl Framebuffer {
 }
 impl Drop for Framebuffer {
     fn drop(&mut self) {
+        if let Err(error) = self.audio_stop() {
+            println!("rv-gpu: HDMI audio restoration failed: {error:?}");
+        }
         let stopped=self.acceleration.stop();
         self.bus.disable();
         if let Some(staging)=&self.staging {
