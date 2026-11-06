@@ -13,7 +13,7 @@ use oscar_ui::{
     Relation, Role, Size, Widget,
     Ui, UiOptions,
     widgets::{
-        Block, Button, Column, Document, MenuBar, MenuEntry, MenuItem, RichEditor, Ruler, Scroll, Section, Select, Sheet,
+        Block, Button, Column, Document, Frame, MenuBar, MenuEntry, MenuItem, RichEditor, Ruler, Scroll, Section, Select, Sheet,
         Split, TextArea, open_context_menu,
     },
 };
@@ -252,6 +252,30 @@ fn a_popup_on_its_surface_follows_what_it_shows() {
     assert!(ui.is_clean());
     assert_eq!(ui.backend().popup.as_ref().unwrap().frames, held + 1);
     assert_eq!(open_menu(&mut ui).unwrap().value, "Line 1");
+}
+
+#[test]
+fn what_a_menu_and_its_submenu_leave_out_shows_the_window_under_them() {
+    const PAINT: u32 = 0x123456;
+    let mut ui = open(surfaced(), "en");
+    let root = ui.root();
+    let mut entries = lines(3);
+    entries.push(MenuEntry::Item(MenuItem::new(m::open(), 50).submenu(lines(1))));
+    ui.add(root, MenuBar::new().menu(m::file(), entries));
+    let under = ui.add(root, Frame::sunken().color(PAINT));
+    ui.set_flex(under, 1);
+    ui.frame().unwrap();
+    click(&mut ui, 12, 8);
+    drain(&mut ui);
+    // Up to the last line, and into what it opens: beside it, so that above that there's nothing.
+    key(&mut ui, Key::Up);
+    key(&mut ui, Key::Right);
+    drain(&mut ui);
+    let side = open_menu(&mut ui).unwrap().items.last().unwrap().rect;
+    let popup = ui.backend().popup.as_ref().expect("on its own surface");
+    let at = (side.x - popup.rect.x + 8, 12);
+    assert!(at.0 > 0 && side.y - popup.rect.y > at.1, "{side:?} in {:?}", popup.rect);
+    assert_eq!(popup.pixels[(at.1 * popup.rect.w as i32 + at.0) as usize], PAINT);
 }
 
 #[test]

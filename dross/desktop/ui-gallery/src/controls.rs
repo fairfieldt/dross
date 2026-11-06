@@ -438,7 +438,7 @@ impl<B: Backend> Controls<B> {
 
     fn open_files(&mut self, ui: &mut Ui<B>) {
         // No room for a window is something the status line can say.
-        let Ok(mut window) = ui.open_child(460, 280, &m::item_open(), Relation::Modal) else {
+        let Ok(mut window) = ui.open_child(460, 280, &m::open(), Relation::Modal) else {
             self.say(ui, m::status_no_room());
             return;
         };

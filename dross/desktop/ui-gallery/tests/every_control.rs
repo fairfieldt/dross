@@ -276,6 +276,7 @@ fn the_file_window_lists_goes_into_folders_and_chooses() {
     let mut world = World::open("en");
     world.invoke(Role::Button, "Open it", Action::Activate);
     let window = world.controls.file_window().expect("a file window");
+    assert_eq!(window.backend().title, "Open");
     let list = window.describe().into_iter().find(|i| i.role == Role::List).unwrap();
     assert_eq!(list.items[0].name, "Pictures/");
     // Into a folder, and its file by name.

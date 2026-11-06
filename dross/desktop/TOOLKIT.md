@@ -666,6 +666,7 @@ have room for its scrollbar.
 
 A menu opening another reopens as one popup covering them both, through the same path: the placement says where a popup
 can go, so that it opens a submenu on the screen, and the new popup shows the old one's pixels until its first frame.
+What it leaves out of its rectangle shows the window as it is under there, and past the window's edge the face color.
 
 The rules are in `core/src/server.rs`. A popup opens only on a focused window that has had a key or a press on its content
 since it last opened one, and it may only replace itself otherwise, so a program can't put one up by itself or from the
