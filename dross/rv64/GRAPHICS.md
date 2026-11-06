@@ -7,7 +7,8 @@ Cold firmware leaves `CONFIG_MEMSIZE` and `MC_VM_FB_LOCATION` at zero.
 The native ATOM interpreter now initializes this card, reports 2 GiB of VRAM,
 and passes CPU write/readback on a saved-and-restored page. Native scanout now drives the connected Dell 2007FP at its preferred
 1600×1200 timing. The user confirmed the color-bar/gray-ramp image on the
-physical display. OBS still captured black; capture-path validation is pending.
+physical display, then confirmed OBS capture. A saved capture also shows the
+color bars; the current OBS framing crops the lower ramp and right edge.
 
 ## Build and run
 
@@ -142,8 +143,7 @@ the pattern after CPU halt. This is a bring-up payload, not a desktop service.
 
 ## Next steps
 
-1. Confirm the HDMI capture path, then connect scanout to native window surfaces
-   and bring up USB input.
+1. Connect scanout to native window surfaces and bring up USB input.
 2. Add hotplug, additional EDID timings and display lifecycle handling.
 3. Add acceleration separately. Cedar needs its own engine/firmware support;
    the current Tahiti/D700 engine path cannot be selected by changing the ID.

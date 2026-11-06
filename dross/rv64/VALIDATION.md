@@ -258,8 +258,11 @@ boot hart 3 with all four application harts. Image SHA-256:
 `0xf02000000`, pitch 1,600 pixels and pixel PLL dividers 2/84/7. PCI bus
 mastering remains disabled. The user explicitly confirmed the visible pattern:
 "yes, I see the pattern. let me check the hdmi caputre". The board is left
-running that picture. OBS Virtual Camera still returned black, and is not the
-visual acceptance evidence.
+running that picture. OBS initially returned black; the user then confirmed
+"ok I see it in obs now". The agent captured and inspected
+`scanout-confirmed.png`: visible color bars, cropped by the current OBS framing
+(lower gray ramp/right edge outside the captured frame). The source was left
+running and OBS settings were not changed.
 
 The first three scanout logs retain failed DIG0 attempts. The final route
 uses DCE4's physical DIG binding; no wrong-route fallback remains. A separate
