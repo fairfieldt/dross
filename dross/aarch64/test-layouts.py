@@ -253,15 +253,15 @@ def console_options(name):
 
 
 def framebuffer_console(name):
-    """No UART it can use, as on a phone with its case closed: the only output is the framebuffer. Reads it back once done."""
+    """No UART it can use, as on a phone with its case closed: the only output is the framebuffer, found as the phone's tree
+    gives it, through memory-region. Reads it back once done."""
     base, width, height = FRAMEBUFFER
-    node = (f'framebuffer@{base:x} {{\n\t\t\tcompatible = "simple-framebuffer";\n\t\t\treg = <0x00 {base:#x} 0x00 {width * height * 4:#x}>;\n'
+    node = (f'framebuffer@{base:x} {{\n\t\t\tcompatible = "simple-framebuffer";\n\t\t\tmemory-region = <0x7777>;\n'
             f'\t\t\twidth = <{width}>;\n\t\t\theight = <{height}>;\n\t\t\tstride = <{width * 4}>;\n\t\t\tformat = "a8r8g8b8";\n\t\t}};\n')
     source = re.sub(r'stdout-path = "[^"]*";', 'stdout-path = "serial0:115200n8";', tree(name, 4, '4G'))
     source = source.replace('compatible = "arm,pl011", "arm,primecell";', 'compatible = "qcom,geni-debug-uart";')
-    source = source.replace('\tchosen {', '\tchosen {\n\t\t#address-cells = <2>;\n\t\t#size-cells = <2>;\n\t\tranges;', 1)
     source = re.sub(r'(\tchosen \{.*?)(\n\t\};)', lambda m: m.group(1) + '\n\n\t\t' + node.rstrip() + m.group(2), source, count=1, flags=re.S)
-    dtb = compiled(name, with_no_map(source))
+    dtb = compiled(name, with_no_map(source).replace('splash@9d400000 {', 'splash@9d400000 {\n\t\t\tphandle = <0x7777>;', 1))
     arguments = ['-smp', '4', '-m', '4G'] + enter(name, 0x40200000, dtb, 0x48000000, 0x40100000)
     child, socket_path, output = boot(name, arguments, seconds=SECONDS // 5, monitor=True)
     dump = WORK / f'{name}.raw'

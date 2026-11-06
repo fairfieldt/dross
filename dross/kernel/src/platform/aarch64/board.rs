@@ -118,7 +118,11 @@ impl Board {
 /// A linear framebuffer left running by firmware. Its stride here is in bytes, and the kernel's in pixels of four bytes.
 fn framebuffer(fdt: &Fdt<'_>) -> Option<Framebuffer> {
     let node = fdt.find_compatible(&["simple-framebuffer"]).filter(enabled)?;
-    let region = node.reg()?.next()?;
+    // The phone's tree names a reserved region instead of giving a reg.
+    let region = node.reg().and_then(|mut regions| regions.next()).or_else(|| {
+        let phandle = node.property("memory-region")?.as_usize()?;
+        fdt.find_phandle(phandle as u32)?.reg()?.next()
+    })?;
     let number = |name: &str| node.property(name)?.as_usize().map(|value| value as u32);
     let format = match node.property("format")?.as_str()? {
         "a8r8g8b8" | "x8r8g8b8" => PixelFormat::Bgr,
@@ -126,8 +130,9 @@ fn framebuffer(fdt: &Fdt<'_>) -> Option<Framebuffer> {
         _ => return None,
     };
     let (width, height, stride) = (number("width")?, number("height")?, number("stride")?);
-    let size = region.size? as u64;
-    if stride % 4 != 0 || stride / 4 < width || (stride as u64) * (height as u64) > size {
+    // That region can be larger than the frame, and what's past the frame isn't ours to map.
+    let size = (stride as u64) * (height as u64);
+    if stride % 4 != 0 || stride / 4 < width || size > region.size? as u64 {
         return None;
     }
     Some(Framebuffer { base: region.starting_address as u64, size, width, height, stride: stride / 4, format })

@@ -118,16 +118,18 @@ pub fn audit(root: u64, ram: &[(u64, u64)], holes: &[(u64, u64)]) {
         }
         normal
     }
+    let inside = |holes: &[(u64, u64)], at: u64| holes.iter().any(|&(low, high)| at >= low & !(PAGE - 1) && at < high.next_multiple_of(PAGE));
     let mut pages = 0;
-    for &(low, high) in holes {
+    for (index, &(low, high)) in holes.iter().enumerate() {
         let mut at = low & !(PAGE - 1);
         while at < high {
             assert!(!translates(crate::mem::virt(at)), "firmware memory at {at:#x} is in the direct map");
+            // Regions can overlap.
+            pages += !inside(&holes[..index], at) as u64;
             at += PAGE;
-            pages += 1;
         }
     }
-    let kept_out = |at: u64| holes.iter().any(|&(low, high)| at >= low & !(PAGE - 1) && at < high.next_multiple_of(PAGE));
+    let kept_out = |at: u64| inside(holes, at);
     let mut sampled = 0;
     for &(start, end) in ram {
         let mut at = start.next_multiple_of(PAGE);

@@ -30,7 +30,8 @@ files: `phone/fixtures/build.sh /path/to/linux`. It needs `dtc`.
 The ramdisk is optional, and is a bundle from `rv64/pack.py`. A bundle holds an entropy seed, so make a fresh one per boot.
 
 ```sh
-python3 rv64/pack.py target/bundle init=target/aarch64-modules/rv-smoke.elf
+printf 'reboot\n' > target/init.conf
+python3 rv64/pack.py target/bundle init=target/aarch64-unknown-none/release/init init.conf=target/init.conf
 python3 phone/mkboot.py target/boot.img --kernel target/dross-aarch64.Image \
     --dtb phone/fixtures/sdm845-oneplus-fajita-dross.dtb --ramdisk target/bundle
 ```

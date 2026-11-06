@@ -44,12 +44,12 @@ The kernel doesn't assume QEMU `virt`, so that it can boot on the OnePlus 6T. Fi
 | --- | --- |
 | `/memory` nodes and `/reserved-memory` | The direct map. `no-map` regions stay out of it, and a phone can reset if they are read. |
 | `/chosen/stdout-path`, with options or an alias | The UART: PL011, or Qualcomm GENI only with `console=ttyMSM0` in bootargs, since firmware may leave its clock off. |
-| A `simple-framebuffer` node | A second console, and the only one on a phone with its case closed. |
+| A `simple-framebuffer` node, with `reg` or `memory-region` | A second console, and the only one on a phone with its case closed. |
 | `/chosen/rng-seed` | The random generator. Under 32 bytes, the kernel stops: `kaslr-seed` is too short to seed from. |
 | `/psci` `method` | `hvc` or `smc`. With no method, CPUs other than the first stay off and the kernel can't reset. |
 
-Only `linux,dummy-virt` powers off when it finishes. Elsewhere, success resets at once; a failure holds its message on
-screen for 30 s, then resets. A CPU firmware refuses is logged and left out.
+Only `linux,dummy-virt` powers off when it finishes. Elsewhere, the result stays on screen for 30 s, then it resets. A CPU
+firmware refuses is logged and left out.
 
 `aarch64/test-layouts.py`, which needs `aarch64/build.sh virtio`, boots stock QEMU in these shapes, including the phone's memory map, CPU numbering and framebuffer.
 The kernel's `audit-test` feature checks each `no-map` page is untranslated, since QEMU won't fault on reading one. With

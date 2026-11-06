@@ -33,8 +33,8 @@ const IMAGE_VA: u64 = 0xffff_ffff_8020_0000;
 const FRAMEBUFFER_VA: u64 = 0xffff_fff1_0000_0000;
 /// The largest device tree the kernel takes, which is what it maps to read one. QEMU doubles a -dtb's size with free space.
 const TREE_LIMIT: u64 = 4 << 20;
-/// How long a failure stays on the screen before the phone resets.
-const FAILURE_HOLD_S: u64 = 30;
+/// How long a result stays on the screen before the phone resets.
+const RESULT_HOLD_S: u64 = 30;
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
 #[unsafe(no_mangle)]
@@ -357,33 +357,38 @@ pub mod qemu {
     const SYSTEM_OFF: u64 = 0x8400_0008;
     const SYSTEM_RESET: u64 = 0x8400_0009;
     fn say(ok: bool) {
-        crate::log::emergency(format_args!("aarch64: shutdown ({})", if ok { "success" } else { "failure" }));
+        // Emergency output goes around a line in progress on another CPU, which a healthy system can wait for.
+        if ok {
+            crate::println!("aarch64: shutdown (success)");
+        } else {
+            crate::log::emergency(format_args!("aarch64: shutdown (failure)"));
+        }
     }
     pub fn reset(_: &str, ok: bool, _: u64) -> ! {
         say(ok);
+        restart()
+    }
+    pub fn restart() -> ! {
         psci(SYSTEM_RESET, 0, 0, 0);
         cpu::halt_forever()
     }
-    /// QEMU exits zero whichever way a PSCI shutdown went, so the log says which. Off a phone would look dead, so a run
-    /// that ends there resets instead, and a failure stays on the screen long enough to read first.
+    /// QEMU exits zero whichever way a PSCI shutdown went, so the log says which. Off a phone would look dead, so one
+    /// that ends there resets instead, once the result has been on the screen long enough to read.
     pub fn exit(ok: bool) -> ! {
+        say(ok);
         if CAN_POWER_OFF.load(Ordering::Relaxed) {
-            say(ok);
             psci(SYSTEM_OFF, 0, 0, 0);
             cpu::halt_forever()
         }
-        if !ok {
-            say(ok);
-            let hz: u64;
-            unsafe {
-                asm!("mrs {}, cntfrq_el0", out(reg) hz);
-            }
-            let started = cpu::rdtsc();
-            while cpu::rdtsc().wrapping_sub(started) < FAILURE_HOLD_S.saturating_mul(hz) {
-                core::hint::spin_loop();
-            }
+        let hz: u64;
+        unsafe {
+            asm!("mrs {}, cntfrq_el0", out(reg) hz);
         }
-        reset("", ok, 0)
+        let started = cpu::rdtsc();
+        while cpu::rdtsc().wrapping_sub(started) < RESULT_HOLD_S.saturating_mul(hz) {
+            core::hint::spin_loop();
+        }
+        restart()
     }
 }
 #[repr(C, align(4096))]
@@ -403,7 +408,7 @@ fn empty_root() -> u64 {
 extern "C" fn a64_early_fault() -> ! {
     static ENTERED: AtomicBool = AtomicBool::new(false);
     if ENTERED.swap(true, Ordering::Relaxed) {
-        qemu::reset("", false, 0)
+        qemu::restart()
     }
     let (syndrome, address, pc): (u64, u64, u64);
     unsafe {
