@@ -10,6 +10,7 @@ pub const TABLE: u64 = 2;
 const ATTR_DEVICE: u64 = 1 << 2;
 pub const ATTR_NORMAL: u64 = 0;
 pub const ATTR_DEVICE_BLOCK: u64 = ATTR_DEVICE;
+pub const ATTR_NONCACHED: u64 = 2 << 2;
 const AP_USER: u64 = 1 << 6;
 pub const AP_READ_ONLY: u64 = 1 << 7;
 pub const SHAREABLE: u64 = 3 << 8;
@@ -42,6 +43,9 @@ pub fn table(p: u64) -> &'static mut [u64; 512] {
 /// What TTBR0 holds while no process is loaded: a root with nothing in it. The kernel's own root is TTBR1's.
 pub fn kernel_pml4() -> u64 {
     EMPTY_ROOT.load(Ordering::Acquire)
+}
+pub fn kernel_root() -> u64 {
+    KERNEL_ROOT.load(Ordering::Acquire)
 }
 pub fn map_mmio(phys: u64, len: u64) -> u64 {
     assert!(phys.checked_add(len).is_some_and(|end| end <= DEVICE_MAP_BYTES), "MMIO outside the device map");
