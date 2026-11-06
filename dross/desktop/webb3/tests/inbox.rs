@@ -101,15 +101,13 @@ fn showing(item: Value) -> (Ui<Headless>, App) {
     (ui, app)
 }
 fn press(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key { key, mods: Mods::default() });
+    ui.input(Input::press(key, Mods::default()));
 }
 fn press_with(ui: &mut Ui<Headless>, key: Key, mods: u8) {
-    ui.input(Input::Key { key, mods: Mods(mods) });
+    ui.input(Input::press(key, Mods(mods)));
 }
 fn type_text(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        press(ui, Key::Character(c));
-    }
+    ui.type_text(text);
 }
 /// What's shown of a control's text, without what keeps it apart from what's around it.
 fn bare(text: &str) -> String {
@@ -1538,7 +1536,7 @@ fn j_and_k_walk_the_rows_and_stop_at_the_ends() {
     let (mut ui, mut app) = inbox_with(vec![message(), question()], vec![permission()]);
     on_the_list(&mut ui, &mut app);
     let go = |ui: &mut Ui<Headless>, app: &mut App, c: char| {
-        press(ui, Key::Character(c));
+        type_text(ui, &c.to_string());
         pump(ui, app);
         app.route().clone()
     };
@@ -1563,10 +1561,10 @@ fn j_and_k_are_only_letters_in_a_field() {
 fn j_and_k_leave_the_keyboard_on_the_list_and_nothing_is_typed() {
     let (mut ui, mut app) = inbox_with(vec![need(), question()], vec![]);
     on_the_list(&mut ui, &mut app);
-    press(&mut ui, Key::Character('j'));
+    type_text(&mut ui, "j");
     pump(&mut ui, &mut app);
     assert_eq!(focused(&mut ui).map(|f| f.id), Some(app.list().into()));
-    press(&mut ui, Key::Character('j'));
+    type_text(&mut ui, "j");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Inbox(Some("q".into())));
     assert_eq!(focused(&mut ui).map(|f| f.id), Some(app.list().into()));
@@ -1576,7 +1574,7 @@ fn j_and_k_leave_the_keyboard_on_the_list_and_nothing_is_typed() {
 fn enter_goes_on_to_what_answers_it() {
     let (mut ui, mut app) = inbox_with(vec![need()], vec![]);
     on_the_list(&mut ui, &mut app);
-    press(&mut ui, Key::Character('j'));
+    type_text(&mut ui, "j");
     pump(&mut ui, &mut app);
     press(&mut ui, Key::Enter);
     pump(&mut ui, &mut app);
@@ -1587,13 +1585,13 @@ fn enter_goes_on_to_what_answers_it() {
 fn enter_goes_on_to_a_question_and_to_a_button() {
     let (mut ui, mut app) = inbox_with(vec![question(), message()], vec![]);
     on_the_list(&mut ui, &mut app);
-    press(&mut ui, Key::Character('j'));
+    type_text(&mut ui, "j");
     pump(&mut ui, &mut app);
     press(&mut ui, Key::Enter);
     pump(&mut ui, &mut app);
     assert_eq!(focused(&mut ui).unwrap().role, Role::RadioGroup);
     on_the_list(&mut ui, &mut app);
-    press(&mut ui, Key::Character('j'));
+    type_text(&mut ui, "j");
     pump(&mut ui, &mut app);
     press(&mut ui, Key::Enter);
     assert!(pump(&mut ui, &mut app).is_empty(), "it goes there, and that's all");
@@ -1605,9 +1603,7 @@ fn letters_and_digits_never_answer_anything() {
     for item in [approval(), question(), message(), need(), notification()] {
         let (mut ui, mut app) = showing(item);
         on_the_list(&mut ui, &mut app);
-        for c in "adeyns12".chars() {
-            press(&mut ui, Key::Character(c));
-        }
+        type_text(&mut ui, "adeyns12");
         assert!(pump(&mut ui, &mut app).is_empty());
     }
 }
@@ -2085,9 +2081,9 @@ fn j_and_k_walk_the_to_dos_too() {
     let second = with(todo(), json!({"id": "d2", "number": 8, "ref": "A8", "title": "Another"}));
     let (mut ui, mut app) = in_todos(vec![todo(), second]);
     on_the_list(&mut ui, &mut app);
-    press(&mut ui, Key::Character('j'));
+    type_text(&mut ui, "j");
     pump(&mut ui, &mut app);
-    press(&mut ui, Key::Character('j'));
+    type_text(&mut ui, "j");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Todos { id: Some("8".into()), create: false });
 }

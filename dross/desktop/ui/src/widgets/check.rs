@@ -250,7 +250,10 @@ impl Widget for Checkbox {
                 Handled::Yes
             }
             InputEvent::Text(" ") => {
-                self.toggle(cx);
+                // Held down, it toggles once.
+                if !cx.key_repeat() {
+                    self.toggle(cx);
+                }
                 Handled::Yes
             }
             _ => Handled::No,

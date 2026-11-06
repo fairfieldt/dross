@@ -117,9 +117,7 @@ fn shown_pictures(ui: &Ui<Headless>, app: &App) -> Vec<String> {
     ui.get(app.transcript()).unwrap().pictures().into_iter().map(|p| p.0).collect()
 }
 fn type_text(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key { key: Key::Character(c), mods: Mods::default() });
-    }
+    ui.type_text(text);
 }
 fn menu_with(ui: &mut Ui<Headless>, row: &str) -> oscar_ui::AnyId {
     ui.describe().into_iter().find(|i| i.role == Role::List && i.items.iter().any(|item| item.name == row)).expect(row).id
@@ -703,8 +701,8 @@ fn a_table_and_emoji_in_a_message_read_as_they_should() {
     let (name, one) = (document.text_rect("Name").unwrap(), document.text_rect("one").unwrap());
     assert!(one.y - name.y <= 26, "{name:?} {one:?}");
     ui.focus(info.id);
-    ui.input(Input::Key { key: Key::Character('a'), mods: Mods(Mods::CTRL) });
-    ui.input(Input::Key { key: Key::Character('c'), mods: Mods(Mods::CTRL) });
+    ui.input(Input::press(Key::Character('a'), Mods(Mods::CTRL)));
+    ui.input(Input::press(Key::Character('c'), Mods(Mods::CTRL)));
     assert!(ui.clipboard().ends_with("Done ✅\n\nName\tResult\none\tok → yes"), "{:?}", ui.clipboard());
 }
 
@@ -743,6 +741,37 @@ fn back_and_forward_walk_where_the_window_has_been() {
     assert_eq!(app.route(), &Route::task("a"));
     app.handle(&mut ui, key(Key::Right, Mods::ALT));
     assert_eq!(app.route(), &Route::Inbox(Some("m".into())));
+}
+
+#[test]
+fn back_and_forward_get_past_the_box_being_typed_in_by_alt_and_by_the_mouse() {
+    let (mut ui, mut app) = one_task();
+    let items = vec![json!({"id": "m", "kind": "message", "text": "FYI", "seenAt": 1})];
+    app.news(&mut ui, lists(vec![session("a", 1, "First", "waiting")], items, vec![], vec![]));
+    app.open_inbox_item(&mut ui, "m");
+    pump(&mut ui, &mut app);
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    let reply = ui.describe().into_iter().find(|i| i.role == Role::TextField && i.shown).expect("a reply box");
+    ui.focus(reply.id);
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, "draft");
+    pump(&mut ui, &mut app);
+    ui.input(Input::press(Key::Left, Mods(Mods::ALT)));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("m".into())));
+    ui.input(Input::press(Key::Right, Mods(Mods::ALT)));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::task("a"));
+    let reply = ui.describe().into_iter().find(|i| i.role == Role::TextField && i.shown).expect("a reply box");
+    ui.focus(reply.id);
+    pump(&mut ui, &mut app);
+    ui.input(Input::press(Key::Back, Mods::default()));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("m".into())));
+    ui.input(Input::press(Key::Forward, Mods::default()));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::task("a"));
 }
 
 #[test]
@@ -1187,7 +1216,7 @@ fn a_reply_scrolled_out_of_view_is_not_seen_until_it_comes_back() {
     let text = "A long reply.\n\n".repeat(200);
     app.news(&mut ui, page(vec![agent("i1", 1, &text)], false));
     pump(&mut ui, &mut app);
-    ui.input(Input::Key { key: Key::Home, mods: Mods::default() });
+    ui.input(Input::press(Key::Home, Mods::default()));
     app.handle(&mut ui, Event::UnhandledKey { key: Key::PageUp, mods: Mods::default() });
     app.handle(&mut ui, Event::UnhandledKey { key: Key::PageUp, mods: Mods::default() });
     pump(&mut ui, &mut app);

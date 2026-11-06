@@ -16,6 +16,11 @@ impl TypeAhead {
     pub fn searching(&self, now: u64) -> bool {
         !self.typed.is_empty() && now.saturating_sub(self.at) <= PAUSE
     }
+    /// Forgets what was just typed, as it found nothing and the same key will be tried as something else.
+    pub fn take_back(&mut self, text: &str) {
+        let keep = self.typed.len().saturating_sub(fold(text).len());
+        self.typed.truncate(keep);
+    }
     /// Adds what was just typed, and finds the row it means among `count`, where `row` says what a row
     /// reads, or `None` if it can't be chosen. A letter on its own, or the same letter again, goes
     /// to the next row starting with it. More of the row's start stays on that row.

@@ -158,6 +158,8 @@ fn delivery_kind(message: &Message) -> &'static str {
         Message::Input(Input::Gamepad { .. }) => "gamepad",
         Message::Input(Input::KeyboardState { .. }) => "keyboard-state",
         Message::Input(Input::Key { .. }) => "key",
+        Message::Text(_) => "text",
+        Message::Preedit(_) => "preedit",
         Message::Input(Input::Pointer { .. }) => "pointer",
         Message::Input(Input::Wheel { .. }) => "wheel",
         Message::FrameDone => "frame-done",
@@ -508,6 +510,9 @@ fn run_common(
     let (logical_width, logical_height) = logical.unwrap_or((width, height));
     let mut server = Server::new(logical_width, logical_height).expect("display dimensions");
     server.set_total_pixels(total_pixels);
+    if let Some(layouts) = b.value("layout") {
+        server.set_layouts(layouts);
+    }
     let framebuffer = b.handle("display").expect("exclusive display memory");
     let len = sys::mem_size(framebuffer).expect("framebuffer size");
     let offset = b.value_u64("offset").unwrap_or(0);

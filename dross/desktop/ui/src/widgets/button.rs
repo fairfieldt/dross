@@ -176,12 +176,12 @@ impl Widget for Button {
             }
             InputEvent::Key {
                 key: Key::Enter, ..
-            } => {
-                Self::activate(cx);
-                Handled::Yes
             }
-            InputEvent::Text(" ") => {
-                Self::activate(cx);
+            | InputEvent::Text(" ") => {
+                // Held down, it activates once.
+                if !cx.key_repeat() {
+                    Self::activate(cx);
+                }
                 Handled::Yes
             }
             _ => Handled::No,

@@ -384,6 +384,8 @@ impl App {
             }
             Event::UnhandledKey { key: Key::Left, mods } if mods.0 & Mods::ALT != 0 => self.back(ui),
             Event::UnhandledKey { key: Key::Right, mods } if mods.0 & Mods::ALT != 0 => self.forward(ui),
+            Event::UnhandledKey { key: Key::Back, .. } => self.back(ui),
+            Event::UnhandledKey { key: Key::Forward, .. } => self.forward(ui),
             Event::UnhandledKey { key: Key::Character(c @ ('j' | 'J' | 'k' | 'K')), mods } if !mods.shortcut() && !mods.has(Mods::ALT) => {
                 self.step_row(ui, matches!(c, 'j' | 'J'));
             }
