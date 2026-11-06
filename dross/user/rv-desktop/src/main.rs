@@ -226,8 +226,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             )
         });
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
-        // DROSS_RV_USB_SOAK=CYCLES at build time: USB devices come and go under the running desktop.
+        // DROSS_RV_USB_SOAK=CYCLES at build time: USB devices come and go under the running desktop, which then stops.
         let cycles = option_env!("DROSS_RV_USB_SOAK").and_then(|cycles| cycles.parse().ok());
+        let mut soak_finished = false;
         let mut soak = usb.as_mut().zip(cycles).map(|(usb, cycles)| rv_gpu::hotplug::Soak::new(usb, cycles));
         loop {
             if let Some(usb) = &mut usb {
@@ -235,6 +236,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                 if let Some(passed) = soak.as_mut().and_then(|soak| soak.tick(usb)) {
                     println!("rv-desktop: USB soak {} usage {:?}", if passed { "PASS" } else { "FAIL" }, usb.usage());
                     soak = None;
+                    soak_finished = true;
                 }
                 usb.wait(sys::clock());
             }
@@ -243,7 +245,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                 Err(Error::TimedOut | Error::ShouldWait) => 0,
                 Err(e) => panic!("UART wait: {e:?}"),
             };
-            let mut stop = false;
+            let mut stop = soak_finished;
             for _ in 0..64 {
                 let Some(byte) = uart.read() else { break };
                 if byte == 4 {
