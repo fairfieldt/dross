@@ -509,6 +509,7 @@ impl Xhci {
         self.hid_leaves = (0..slots).map(|_| None).collect();
         self.hub_pipes.clear();
         self.control_lost = alloc::vec![false; slots];
+        self.wedged = false;
         self.endpoints.clear();
         self.pending.clear();
         self.network = None;

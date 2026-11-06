@@ -226,9 +226,16 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             )
         });
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
+        // DROSS_RV_USB_SOAK=CYCLES at build time: USB devices come and go under the running desktop.
+        let cycles = option_env!("DROSS_RV_USB_SOAK").and_then(|cycles| cycles.parse().ok());
+        let mut soak = usb.as_mut().zip(cycles).map(|(usb, cycles)| rv_gpu::hotplug::Soak::new(usb, cycles));
         loop {
             if let Some(usb) = &mut usb {
                 usb.poll();
+                if let Some(passed) = soak.as_mut().and_then(|soak| soak.tick(usb)) {
+                    println!("rv-desktop: USB soak {} usage {:?}", if passed { "PASS" } else { "FAIL" }, usb.usage());
+                    soak = None;
+                }
                 usb.wait(sys::clock());
             }
             let bits = match sys::notify_wait(uart.notify, sys::after_ms(10)) {

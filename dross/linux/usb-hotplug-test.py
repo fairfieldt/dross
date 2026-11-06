@@ -93,14 +93,14 @@ def replug(name, add, ready, check):
     mark()
     hmp(f'device_del {name}')
     until(f'{name} removed', r'USB slot \d+: removed')
-    until(f'{name} usage', r'USB usage')
+    until(f'{name} usage', r'USB usage[^\n]*bytes\n')
     gone = usage()
     if gone[3] >= before[3]:
         fail(f'{name}: DMA buffers {before[3]} -> {gone[3]} on removal')
     mark()
     hmp(f'device_add {add}')
     until(f'{name} ready', ready)
-    until(f'{name} usage', r'USB usage')
+    until(f'{name} usage', r'USB usage[^\n]*bytes\n')
     if usage() != before:
         fail(f'{name}: usage {usage()} after replug, was {before}')
     check()
@@ -132,12 +132,13 @@ def disk():
         before = time.time()
         hmp('device_del stick')
         failed = until('an error from fsd', r'hotplug: round \d+ read (?!Ok\(true\))[^\n]*', 90)
-        until('the slot to go', r'USB slot \d+: removed')
+        until('the slot to go', r'USB slot \d+: removed[^\0]*USB usage[^\n]*bytes\n')
         print(f'cycle {cycle}: first error after {time.time() - before:.1f} s: {failed[0]}', flush=True)
         usage_gone = usage()
         mark()
         hmp(f'device_add {STICK}')
         until('the disk', r'disk: \d+ blocks')
+        until('its usage', r'USB usage[^\n]*bytes\n')
         back = until('good reads', r'hotplug: round \d+ read Ok\(true\)[^\n]*', 90)
         print(f'cycle {cycle}: {back[0]}; usage gone {usage_gone}, back {usage()}', flush=True)
         if cycle and usage() != first:
@@ -156,7 +157,7 @@ if args.disk:
     disk()
 # Removal is the first thing that prints an accounting line.
 hmp('device_add usb-mouse,bus=xhci.0,port=3,id=extra')
-until('first usage line', r'USB usage')
+until('first usage line', r'USB usage[^\n]*bytes\n')
 start = usage()
 print('baseline', start)
 
@@ -170,18 +171,17 @@ for cycle in range(args.cycles):
     mark()
     hmp('device_add usb-hub,bus=xhci.0,port=4,id=hub2')
     until('second hub', r'hub route')
-    until('its usage', r'USB usage')
+    until('its usage', r'USB usage[^\n]*bytes\n')
     hubbed = usage()
     mark()
     hmp('device_add usb-kbd,bus=xhci.0,port=4.1,id=hub2kbd,usb_version=1')
     until('keyboard behind it', r'keyboard ready')
-    until('its usage', r'USB usage')
+    until('its usage', r'USB usage[^\n]*bytes\n')
     key()
     mark()
     hmp('device_del hub2')
-    until('tree removal', r'USB usage[^\n]*\n(?:.*\n)*?.*USB usage', 30)
-    if usage() != start:
-        fail(f'usage {usage()} after removing the hub tree, wanted {start}')
+    # The child's line, then the hub's, complete.
+    until('tree removal', r'USB usage[^\n]*\n(?:.*\n)*?.*USB usage[^\n]*bytes\n', 30)
     if usage() != start:
         fail(f'cycle {cycle}: usage {usage()}, wanted {start}')
     print(f'cycle {cycle} ok', usage(), flush=True)

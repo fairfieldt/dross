@@ -73,8 +73,8 @@ is `usb-library-x86-serial.log`. Both four-hart headless RV64 desktop suites pas
 The physical desktop supplies its existing seat endpoint to the same HID
 engine, alongside serial input. Ctrl-D on UART stops USB first, then the
 compositor and terminal, so device DMA cannot outlive desktop teardown.
-Current USB scope is boot-attached hub traversal and supported HID reports;
-hub hotplug, USB power management and native storage/network services are
+Current USB scope is hub traversal, hotplug ([HOTPLUG.md](../user/usbd/HOTPLUG.md))
+and supported HID reports; USB power management and native network services are
 separate work. Capture files and exact images remain in the evidence directory.
 
 ## Confirmed physical input and teardown

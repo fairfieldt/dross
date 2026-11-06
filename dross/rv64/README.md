@@ -109,8 +109,9 @@ routine regressions; its explicitly selected acceptance clip is still only
 250 ms at peak 256/32768. The production desktop is interactive; UART Ctrl-D
 requests USB, compositor and GPU teardown. Use `--live` only when intentionally
 leaving it running, and capture the subsequent cleanup through successful halt.
-Keyboard/mouse reports require devices attached at startup; their absence does
-not fail the GPU or storage checks. Hotplug coverage remains separate work.
+Keyboard/mouse reports don't require devices attached at startup; their absence does
+not fail the GPU or storage checks. `rv-usb-hotplug` drives repeatable removals through
+hub port power ([HOTPLUG.md](../user/usbd/HOTPLUG.md)); marker `reports missed PASS`.
 
 The USB filesystem test requires `DROSS_RV_FIXTURE` naming a 16 MiB ext4 image
 containing `/storage-probe.txt` with exact bytes `Dross native storage\n`.
