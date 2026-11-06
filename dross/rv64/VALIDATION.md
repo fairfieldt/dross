@@ -359,7 +359,7 @@ has no persistent auto-start setting. Its old SBI firmware does not provide
 the shutdown operation used by this payload, so successful completion halts.
 JTAG warm reset is validated; remote cold power-button control is being assembled.
 
-USB hotplug, HDMI audio playback, NVMe, DMA isolation and a cold PCIe host
+USB hotplug, persistent HDMI audio service, NVMe, DMA isolation and a cold PCIe host
 initialization remain outside the validated scope. Firmware's ability to load
 from USB is not a Dross storage-driver result.
 
@@ -423,3 +423,58 @@ EDID pointer, and the same run passed scanout, GPU copy/GART readback and DMA
 reclamation. This establishes advertised basic LPCM capability, not audible
 playback. Image SHA256
 `ab3cb8194efbee71c457235dece8d1b3e0ad0b09419dc3958933cd5ddc070307`.
+
+### Secure native entropy and external TCP, 2026-11-05
+
+Native RANDOM now shares the existing ChaCha20 implementation with Unix.
+The physical runner injects fresh host CSPRNG bytes into `/chosen/rng-seed`
+through a private RAM DTB transfer. The kernel consumes and volatile-wipes the
+property before creating a shared FDT view. No seed is embedded in reusable
+Images, delegated to a process or included in evidence. Missing entropy returns
+ShouldWait. Seeded and property-absent QEMU checks cover that distinction and
+oversized output rejection; seven private-transfer/injector tests cover bounds,
+permissions, suppressed output, cleanup and monitor resume on failure.
+
+`native-net-stack-2.log` established fresh entropy, Netstack3 readiness and ARP,
+but timed out connecting to the Mac's tailnet-bound listener. That Mac has
+`net.inet.ip.check_interface=1`, and the destination address belongs to `utun4`
+while the packets arrive on LAN. The result is consistent with strict ingress
+checking. No host network policy or GEM driver change was needed: the next run
+used the Linux Voyage listener bound to `100.85.35.56:34567`, reached through
+explicit LAN gateway `192.168.0.251`.
+
+`native-net-stack-3.log` passed DHCP, native GEM/OETH/Netstack3, and an isolated
+connect-only Network client sending 65,573 binary bytes, half-closing, and
+checking exact echoed bytes and EOF. `native-net-voyage-echo-1.log` independently
+confirms the payload SHA256
+`3366c837541c7faa055dd88267dc3e8ee79ecfc17d1303b7e133745b4c2bbc28`.
+GEM reported TX114/RX93, zero software drops, controller/DMA reclamation,
+zero remaining child-account charge and successful system halt. Image SHA256
+`1ef58b9364868e602284283bfdde887ee15cccb67d6b77ef657d64c79a601c71`.
+DHCP renewal, physical IPv6 and sustained network throughput are not claimed.
+
+After entropy extraction, x86 SMP4 passed all 120 native checks plus IOMMU/USB
+(`entropy-x86-qemu.log`). The standalone physical-resource derivation fix also
+passed four new read-only/delegation/non-executable-MMIO checks in
+`mmio-rights-x86-1.log`; none of those checks accesses a device register.
+
+### Quiet finite HDMI PCM, 2026-11-05
+
+`native-audio-tone-1.log` passed native HDA preparation, one 12,000-frame
+48 kHz stereo clip, silent drain, HDA reset/BME-off/DMA reclamation, AFMT/DVI
+restoration and successful system halt. The attached capture now advertised
+1920x1080 at 148.5 MHz with a checksum-valid CTA stereo LPCM descriptor. The
+clip is only 250 ms, peak at most 256/32768 (about -42 dBFS), with 10 ms fades;
+there is no automatic playback loop. Image SHA256
+`13401d69de80a9338403b44240a4fb6020cf1c98cb2c030adbd988804bd98aa8`.
+
+`native-audio-tone-1.wav` captures stereo test data from USB3 Digital Audio.
+Intact 512-frame buffers fit the generated left 440/right 660 Hz signal, while
+buffer-boundary discontinuities and missing samples make this an unfaithful
+continuous recording. The evidence establishes data transmission, not audio
+quality or the location of that loss. The capture was analyzed without replay.
+
+Following the happy-path run, source hardening makes display rollback retryable
+and defers it until HDA quiescence is proved. Failed HDA stop retains display
+ownership and backing rather than running rollback/Drop. Host failure-injection
+tests cover those paths; no additional tone was played for those corrections.
