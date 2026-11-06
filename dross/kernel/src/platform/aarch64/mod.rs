@@ -281,7 +281,13 @@ pub mod qemu {
     pub fn reset(_: &str, ok: bool, _: u64) -> ! { exit(ok) }
     /// QEMU exits zero whichever way a PSCI shutdown went, so the log says which.
     pub fn exit(ok: bool) -> ! {
-        crate::log::emergency(format_args!("aarch64: shutdown ({})", if ok { "success" } else { "failure" }));
+        // A failure may have left the console's lock held for good. Otherwise take it: without it, another CPU's
+        // output can land inside this line, which runners look for.
+        if ok {
+            crate::println!("aarch64: shutdown (success)");
+        } else {
+            crate::log::emergency(format_args!("aarch64: shutdown (failure)"));
+        }
         super::psci(0x8400_0008, 0, 0, 0);
         crate::cpu::halt_forever()
     }
