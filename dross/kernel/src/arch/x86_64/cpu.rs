@@ -338,23 +338,4 @@ pub fn init_bsp() {
     let apic_id = cpuid(1, 0).1 >> 24;
     init_cpu(0, apic_id);
     crate::println!("cpu0: gdt, tss, idt loaded; xsave area {} bytes", xsave_size());
-    report_p_state();
-}
-
-/// Nothing here asks for a P-state, so an Intel CPU stays at what the firmware left it: the ratio to 100 MHz to compare
-/// with Linux's timings on the same machine.
-fn report_p_state() {
-    let features = Features::detect();
-    if &features.vendor != b"GenuineIntel" || features.hypervisor || features.family != 6 {
-        return;
-    }
-    let (status, asked, info) = (rdmsr(0x198), rdmsr(0x199), rdmsr(0xce));
-    crate::println!(
-        "cpu0: P-state ratio {}, asked {}, base {}, lowest {}, EIST {}",
-        status >> 8 & 0xff,
-        asked >> 8 & 0xff,
-        info >> 8 & 0xff,
-        info >> 40 & 0xff,
-        rdmsr(0x1a0) >> 16 & 1
-    );
 }
