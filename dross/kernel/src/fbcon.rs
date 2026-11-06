@@ -88,12 +88,17 @@ impl Console {
         }
     }
     pub fn new(fb: &Framebuffer) -> Option<Self> {
+        Self::at(fb, crate::mem::virt(fb.base))
+    }
+    /// With the framebuffer already mapped at `address`.
+    pub fn at(fb: &Framebuffer, address: u64) -> Option<Self> {
         if fb.base == 0 || fb.width == 0 {
             return None;
         }
-        let size = if fb.width >= 2560 { RasterHeight::Size32 } else { RasterHeight::Size16 };
+        // A phone's pixels are small too, however few of them there are across it.
+        let size = if fb.width >= 2560 || fb.height >= 2000 { RasterHeight::Size32 } else { RasterHeight::Size16 };
         let c = Console {
-            base: crate::mem::virt(fb.base) as *mut u32,
+            base: address as *mut u32,
             width: fb.width as usize,
             height: fb.height as usize,
             stride: fb.stride as usize,

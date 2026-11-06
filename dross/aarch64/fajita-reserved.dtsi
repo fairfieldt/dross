@@ -1,0 +1,166 @@
+/* /reserved-memory from Linux 7.0-rc6 sdm845-oneplus-fajita.dts, decompiled without phandles, for test-layouts.py. */
+	reserved-memory {
+		#address-cells = <0x02>;
+		#size-cells = <0x02>;
+		ranges;
+
+		hyp-mem@85700000 {
+			reg = <0x00 0x85700000 0x00 0x600000>;
+			no-map;
+		};
+
+		xbl-mem@85e00000 {
+			reg = <0x00 0x85e00000 0x00 0x100000>;
+			no-map;
+		};
+
+		aop-mem@85fc0000 {
+			reg = <0x00 0x85fc0000 0x00 0x20000>;
+			no-map;
+		};
+
+		aop-cmd-db-mem@85fe0000 {
+			compatible = "qcom,cmd-db";
+			reg = <0x00 0x85fe0000 0x00 0x20000>;
+			no-map;
+		};
+
+		smem@86000000 {
+			compatible = "qcom,smem";
+			reg = <0x00 0x86000000 0x00 0x200000>;
+			no-map;
+			hwlocks = <0x2b 0x03>;
+		};
+
+		tz@86200000 {
+			reg = <0x00 0x86200000 0x00 0x2d00000>;
+			no-map;
+		};
+
+		qseecom@8ab00000 {
+			reg = <0x00 0x8ab00000 0x00 0x1400000>;
+			no-map;
+		};
+
+		camera-mem@8bf00000 {
+			reg = <0x00 0x8bf00000 0x00 0x500000>;
+			no-map;
+		};
+
+		ipa-fw@8c400000 {
+			reg = <0x00 0x8c400000 0x00 0x10000>;
+			no-map;
+		};
+
+		ipa-gsi@8c410000 {
+			reg = <0x00 0x8c410000 0x00 0x5000>;
+			no-map;
+		};
+
+		gpu@8c415000 {
+			reg = <0x00 0x8c415000 0x00 0x2000>;
+			no-map;
+		};
+
+		adsp@8c500000 {
+			reg = <0x00 0x8c500000 0x00 0x1a00000>;
+			no-map;
+		};
+
+		wlan-msa@8df00000 {
+			reg = <0x00 0x8df00000 0x00 0x100000>;
+			no-map;
+		};
+
+		mpss@8e000000 {
+			reg = <0x00 0x8e000000 0x00 0x7800000>;
+			no-map;
+		};
+
+		venus@95800000 {
+			reg = <0x00 0x95800000 0x00 0x500000>;
+			no-map;
+		};
+
+		cdsp@95d00000 {
+			reg = <0x00 0x95d00000 0x00 0x800000>;
+			no-map;
+		};
+
+		mba@96500000 {
+			reg = <0x00 0x96500000 0x00 0x200000>;
+			no-map;
+		};
+
+		slpi@96700000 {
+			reg = <0x00 0x96700000 0x00 0x1400000>;
+			no-map;
+		};
+
+		spss@97b00000 {
+			reg = <0x00 0x97b00000 0x00 0x100000>;
+			no-map;
+		};
+
+		mpss-metadata {
+			alloc-ranges = <0x00 0xa0000000 0x00 0x20000000>;
+			size = <0x00 0x4000>;
+			no-map;
+		};
+
+		fastrpc {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x00 0x00 0x00 0xffffffff>;
+			alignment = <0x00 0x400000>;
+			size = <0x00 0x1000000>;
+			reusable;
+		};
+
+		splash@9d400000 {
+			reg = <0x00 0x9d400000 0x00 0x2400000>;
+			no-map;
+		};
+
+		rmtfs-region@f5b00000 {
+			compatible = "qcom,rmtfs-mem";
+			reg = <0x00 0xf5b00000 0x00 0x202000>;
+			qcom,use-guard-pages;
+			no-map;
+			qcom,client-id = <0x01>;
+			qcom,vmid = <0x0f>;
+		};
+
+		removed-region@88f00000 {
+			no-map;
+			reg = <0x00 0x88f00000 0x00 0x1c00000>;
+		};
+
+		ramoops@ac300000 {
+			compatible = "ramoops";
+			reg = <0x00 0xac300000 0x00 0x400000>;
+			record-size = <0x40000>;
+			console-size = <0x40000>;
+			ftrace-size = <0x40000>;
+			pmsg-size = <0x200000>;
+			ecc-size = <0x10>;
+		};
+
+		/* OnePlus's own tree puts its firmware regions here, away from mainline's. Keep out of both. */
+		stock-firmware@96500000 {
+			reg = <0x00 0x96500000 0x00 0x1800000>;
+			no-map;
+		};
+
+		/* Only in OnePlus's tree, where they aren't no-map: out of the allocator, but safe to read. */
+		bootloader-log@9fff7000 {
+			reg = <0x00 0x9fff7000 0x00 0x100000>;
+		};
+
+		param@ac200000 {
+			reg = <0x00 0xac200000 0x00 0x100000>;
+		};
+
+		mtp@ac700000 {
+			reg = <0x00 0xac700000 0x00 0xb00000>;
+		};
+	};
