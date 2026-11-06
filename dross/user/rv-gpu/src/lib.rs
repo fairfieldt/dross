@@ -10,6 +10,8 @@ mod scanout;
 mod acceleration;
 mod presenter;
 mod pci_broker;
+mod clocks;
+pub use clocks::ClockSampler;
 pub use pci_broker::PciBroker;
 pub use presenter::Presenter;
 mod usb;
@@ -326,7 +328,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
     let rom_bar = host.read32(bdf, 0x30).unwrap();
     assert_ne!(rom_bar & !0x7ff, 0, "ROM BAR not assigned by firmware");
     let rom_map = mapping((rom_bar & !0x7ff) as u64, 128 * 1024, false);
-    let bytes = cedar::read_rom(&mut Rom {
+    let rom_bytes = cedar::read_rom(&mut Rom {
         host: &mut host,
         bdf,
         mmio: &mmio,
@@ -343,8 +345,8 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         state,
         "GPU probe state restoration"
     );
-    dump_rom(&bytes);
-    let image = atom::Image::parse(&bytes, 0x1002, 0x68f9).expect("validate this card's ROM");
+    dump_rom(&rom_bytes);
+    let image = atom::Image::parse(&rom_bytes, 0x1002, 0x68f9).expect("validate this card's ROM");
     let info = gpud_platform::vbios::atom_info(image.bytes()).unwrap();
     println!("rv-gpu: ATOM BIOS {}", info.part_number);
     let clocks = image.default_clocks().expect("ATOM default clocks");
@@ -497,7 +499,9 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
     let acceleration = acceleration::Acceleration::start(
         mmio, gpu_address - offset, after.vram_mib as u64 * 1024 * 1024, mapping, vram_bus,
     );
+    let clocks=acceleration.clock_sampler(rom_bytes);
     Framebuffer {
+        clocks,
         bus:acceleration::BusAuthority::new(PciBroker::from_claimed(host,dbi,config),bdf,ancestors),
         staging:None,
         quarantined:false,
@@ -511,6 +515,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
 
 /// The only display authority passed to the compositor is this mapped surface.
 pub struct Framebuffer {
+    clocks:ClockSampler,
     acceleration: acceleration::Acceleration,
     bus:acceleration::BusAuthority,
     staging:Option<acceleration::PinnedMapping>,
@@ -521,6 +526,7 @@ pub struct Framebuffer {
     pub pitch: u32,
 }
 impl Framebuffer {
+    pub fn clock_sampler(&self)->ClockSampler {self.clocks.clone()}
     pub fn pci_broker(&self)->PciBroker {self.bus.broker.clone()}
     /// Synchronous bounded copy between disjoint local VRAM pages.
     pub fn copy_pages(&mut self, source_offset: u64, destination_offset: u64, pages: u32) -> Result<(),cedar_engine::Error> {

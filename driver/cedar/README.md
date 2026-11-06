@@ -116,3 +116,11 @@ capturing this pair. The production source passes all six engine tests,
 Still outside this port: CP/shader firmware and execution, classic Radeon
 DRM/GEM/winsys and Mesa r600/OpenGL, hardware cursor, and system suspend/reset
 recovery. No amdgpu API or D700/Van Gogh engine code was changed.
+
+`Framebuffer::clock_sampler()` now supplies lifetime-safe read-only live clock
+queries through this card's v1.1 ATOM GetEngineClock/GetMemoryClock tables.
+The platform wrapper allows only PLL-block reads, rejects every register write
+and delay before IO, and retains the interpreter's execution bounds. A host
+trace of the actual ROM accessed 0x600/0x608 and 0x61c/0x624 with zero writes;
+physical values remain unverified until the repeat comparison window. This is
+not a clock policy or DPM interface.

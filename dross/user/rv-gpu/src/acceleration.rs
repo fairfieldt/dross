@@ -1,5 +1,6 @@
 //! Local-VRAM Evergreen DMA. No PCI BME, system DMA, firmware or MSI needed.
 use super::*;
+use alloc::sync::Arc;
 use cedar_engine::{Engine, Io, Memory};
 use core::ptr::NonNull;
 
@@ -44,7 +45,7 @@ pub(super) struct Acceleration {
     engine: Engine<Registers>,
     _ring: Mapping,
     _writeback: Mapping,
-    _mmio: Mapping,
+    _mmio: Arc<Mapping>,
     table: Mapping,
     gpu_base: u64,
 }
@@ -91,7 +92,7 @@ impl Acceleration {
             engine,
             _ring: ring,
             _writeback: writeback,
-            _mmio: mmio,
+            _mmio: Arc::new(mmio),
             table: mapping(aperture + TABLE_OFFSET, 32768, true),
             gpu_base,
         };
@@ -113,6 +114,9 @@ impl Acceleration {
         );
         println!("rv-gpu: Cedar 1 MiB GPU copy, polled fence and complete CPU readback PASS");
         acceleration
+    }
+    pub(super) fn clock_sampler(&self, rom: Vec<u8>) -> ClockSampler {
+        ClockSampler::new(rom, self._mmio.clone())
     }
     pub(super) fn map_host(&mut self, bus: u64, bytes: u32) -> Result<(), cedar_engine::Error> {
         unsafe {
