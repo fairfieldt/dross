@@ -127,6 +127,7 @@ impl UsbHost {
     pub fn wait(&self,deadline:u64){self.native.as_ref().unwrap().wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool){self.native.as_ref().unwrap().seen()}
     pub fn usage(&self)->Usage{self.native.as_ref().unwrap().usage()}
+    pub fn input_reports(&self)->Vec<(u8,u8,u32)>{self.native.as_ref().unwrap().input_reports()}
     pub fn attached(&self)->Vec<Attached>{self.native.as_ref().unwrap().attached()}
     pub fn set_power(&mut self,place:Place,on:bool){self.native.as_mut().unwrap().set_power(place,on);}
     pub fn check_port(&mut self,place:Place){self.native.as_mut().unwrap().check_port(place);}

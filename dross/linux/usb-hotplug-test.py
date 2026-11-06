@@ -127,6 +127,12 @@ def mouse():
     mark()
     hmp('mouse_move 3 2')
     until('a mouse report', r'mouse dx')
+    # And a click, press and release.
+    mark()
+    hmp('mouse_button 1')
+    until('a press', r'buttons 0x1')
+    hmp('mouse_button 0')
+    until('a release', r'buttons 0x0')
 
 
 until('boot', r'hotplug: round \d+ read Ok\(true\)' if args.disk else r'input ready', 180)

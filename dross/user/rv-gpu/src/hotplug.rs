@@ -3,7 +3,7 @@
 use super::*;
 use usbd::driver::{Attached,Place,Usage};
 
-const CYCLES:u32=100;
+const CYCLES:u32=match option_env!("DROSS_RV_USB_CYCLES") {Some(_)=>3,None=>100};
 const GONE_MS:u64=5000;
 const BACK_MS:u64=15000;
 /// The hub's status change endpoint gets this long to report a change before the test looks for itself.
@@ -83,14 +83,28 @@ fn disk_crc(usb:&mut UsbHost)->Option<u32> {
     usb.storage_read(0,&mut block).ok()?;
     Some(atom::crc32(&block))
 }
+/// Runs for `ms` and prints each input endpoint's reports over that time.
+fn report_rates(usb:&mut UsbHost,what:&str,ms:u64) {
+    let before=usb.input_reports();
+    let end=sys::after_ms(ms);
+    while sys::clock()<end {usb.poll();usb.wait(sys::after_ms(10));}
+    for (slot,dci,count) in usb.input_reports() {
+        let earlier=before.iter().find(|b|(b.0,b.1)==(slot,dci)).map_or(0,|b|b.2);
+        println!("rv-hotplug: {what}: slot {slot} endpoint {dci}: {} reports in {ms} ms",count-earlier);
+    }
+}
 pub fn acceptance(usb:&mut UsbHost) {
+    report_rates(usb,"from boot",3000);
     let mut soak=Soak::new(usb,CYCLES);
     if !soak.has_targets() {println!("rv-hotplug: FAIL no port with switchable power");return;}
     let started=soak.baseline;
     println!("rv-hotplug: baseline {started:?}");
     loop {
         usb.poll();
-        if let Some(passed)=soak.tick(usb) {
+        let was=soak.cycle;
+        let result=soak.tick(usb);
+        if soak.cycle!=was {report_rates(usb,"after a cycle",1000);}
+        if let Some(passed)=result {
             if passed {
                 if usb.storage_geometry().is_some() {storage::acceptance(usb);}
                 println!("rv-hotplug: {CYCLES} cycles, usage back to {:?}, {} reports missed PASS",usb.usage(),soak.missed_reports);

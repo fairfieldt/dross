@@ -191,24 +191,14 @@ impl Xhci {
         ]).is_none() {
             return;
         }
-        for port in 1..=ports {
-            self.hub_port_feature(slot, port, 8, true);
-        }
-        self.delay_ms(power_delay);
-        for port in 1..=ports {
-            let Some((status, changes)) = self.hub_port_status(slot, port, &buf) else {
-                continue;
-            };
-            self.hub_clear_changes(slot, port, ss, changes);
-            if status & 1 != 0 {
-                self.hub_attach(slot, path, speed, port, &buf);
-            }
-        }
         let Some((endpoint, mps, interval)) = status_endpoint else {
             println!("hub slot {slot}: no status change endpoint; its ports won't report plugging");
+            self.hub_scan(slot, path, speed, ports, power_delay, &buf);
             return;
         };
-        // A separate command, because the hub's slot context may have gone through Evaluate Context.
+        // Before any child attaches, as in Linux hub_configure: changing a hub's contexts under running
+        // children isn't something to ask of a controller. A separate command, because the slot context may
+        // have gone through Evaluate Context.
         let dci = endpoint * 2 + 1;
         let ring = Ring::new(&mut self.space);
         let c = dci as usize + 1;
@@ -223,10 +213,29 @@ impl Xhci {
             return;
         }
         let Ok(report) = self.space.alloc(4096) else {return;};
-        let mut pipe = Pipe { slot, dci, ports, length: (mps as u32).clamp(1, 8), ring, report, scratch: buf, errors: 0, power_switching };
+        let mut pipe = Pipe { slot, dci, ports, length: (mps as u32).clamp(1, 8), ring, report, scratch: buf.view(), errors: 0, power_switching };
         pipe.queue();
         self.hub_pipes.push(pipe);
         self.doorbell(slot, dci);
+        self.hub_scan(slot, path, speed, ports, power_delay, &buf);
+    }
+
+    /// Powers the ports and attaches what's already there.
+    fn hub_scan(&mut self, slot: u8, path: Path, speed: u32, ports: u8, power_delay: u64, buf: &DmaBuffer) {
+        let ss = speed >= 4;
+        for port in 1..=ports {
+            self.hub_port_feature(slot, port, 8, true);
+        }
+        self.delay_ms(power_delay);
+        for port in 1..=ports {
+            let Some((status, changes)) = self.hub_port_status(slot, port, buf) else {
+                continue;
+            };
+            self.hub_clear_changes(slot, port, ss, changes);
+            if status & 1 != 0 {
+                self.hub_attach(slot, path, speed, port, buf);
+            }
+        }
     }
 
     fn hub_clear_changes(&mut self, slot: u8, port: u8, ss: bool, changes: u16) {

@@ -142,6 +142,9 @@ struct Endpoint {
     len: u32,
     kind: Hid,
     last: [u8; 8],
+    /// Reports delivered, for tests.
+    #[cfg_attr(not(target_arch="riscv64"),allow(dead_code))]
+    reports: u32,
     /// A mouse's report format, if it's using its own rather than the boot format.
     format: Option<MouseFormat>,
     controller: Option<deck_input::Controller>,
@@ -213,6 +216,9 @@ struct Xhci {
     completed_control_stall: Option<(u8,[u8;8])>,
     last_control_length: Option<u32>,
     input_only: bool,
+    /// SET_IDLE's duration for new HID devices, in 4 ms units; zero sends reports only on change. A test
+    /// sets it so that a keyboard reports with no one typing, which proves its transfers really flow.
+    idle_reports: u8,
     /// Native platforms can enable disks independently of networking.
     storage_enabled: bool,
 }
@@ -463,6 +469,7 @@ impl Xhci {
             completed_control_stall: None,
             last_control_length: None,
             input_only: false,
+            idle_reports: 0,
             storage_enabled: true,
             resume_scratch: None,
         };
@@ -904,7 +911,7 @@ impl Xhci {
                 if self.control(slot,setup,None){reset_class.push(setup);}else{reset_reports_ok=false;}
             }
             if hid != Hid::DeckController {
-                let setup=[0x21, 0x0a, 0, 0, iface, 0, 0, 0];
+                let setup=[0x21, 0x0a, 0, self.idle_reports, iface, 0, 0, 0];
                 if self.control(slot,setup,None){reset_class.push(setup);}
             }
             let dci = ep * 2 + 1;
@@ -919,7 +926,7 @@ impl Xhci {
             self.ctx_w(&input, c, 3, (ring.buf.iova >> 32) as u32);
             self.ctx_w(&input, c, 4, (mps as u32) << 16 | mps as u32);
             let buf = self.space.alloc(64).unwrap();
-            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, controller: None, controller_seen: false, last: [0; 8] });
+            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, controller: None, controller_seen: false, last: [0; 8], reports: 0 });
         }
         let storage = bulk.map(|b| {
             let (out, inp) = self.storage_endpoints(&input, b);
@@ -1010,6 +1017,7 @@ impl Xhci {
         let Some(i) = self.endpoints.iter().position(|e| e.slot == slot && e.dci == dci) else { return };
         let e = &mut self.endpoints[i];
         if matches!(code(ev), 1 | 13) {
+            e.reports += 1;
             let got = e.len - (ev[2] & 0xff_ffff);
             let mut r = [0u8; 8];
             let n = (got as usize).min(8);
@@ -1364,6 +1372,7 @@ impl Native {
         let mut x = Xhci::init_host(info,m,||(space,irq),enable);
         x.input_only=true;
         x.storage_enabled=storage;
+        x.idle_reports=option_env!("DROSS_RV_USB_IDLE_REPORTS").and_then(|v|v.parse().ok()).unwrap_or(0);
         x.seat=seat.map(|s|seat::Seat::new(s,width,height));
         let _=x.irq.wait(sys::after_ms(50));
         for port in 1..=(x.m.read32(4)>>24) as usize {
@@ -1383,6 +1392,8 @@ impl Native {
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}
     pub fn usage(&self)->Usage {self.x.usage()}
+    /// Reports delivered by each input endpoint: (slot, endpoint, count).
+    pub fn input_reports(&self)->Vec<(u8,u8,u32)> {self.x.endpoints.iter().map(|e|(e.slot,e.dci,e.reports)).collect()}
     /// Every device on the bus, for tests that make them come and go.
     pub fn attached(&self)->Vec<Attached> {
         self.x.devices.iter().enumerate().filter_map(|(slot,d)|d.map(|d|Attached{slot:slot as u8,
