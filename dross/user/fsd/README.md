@@ -47,7 +47,7 @@ through the adapter. Other library
 metadata and journal allocations use fsd's existing bounded process heap.
 
 File data doesn't go through that cache: lwext4 reads it straight from the device. Below lwext4, every read and write
-of the disk passes through a second cache, of up to 1 GiB in 64 KiB chunks, taken as it is read and never given back
+of the disk passes through a second cache, of 1/32 of the machine's RAM up to 1 GiB, in 64 KiB chunks, taken as it is read and never given back
 (`src/cache.rs`). Writes update it, and nothing else writes to the volume, so it can't go stale. A compile's libraries are
 read from the disk once, and small reads along a file share one command.
 
