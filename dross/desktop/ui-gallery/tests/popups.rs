@@ -9,7 +9,8 @@ use oscar_desktop::{
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Backend, BackendError, BackendEvent, Cursor, Event, Headless, Info, Input, Key, KeyState, Mods, Rect, Relation, Role,
+    Backend, BackendError, BackendEvent, Cursor, Cx, Event, Handled, Headless, Info, Input, InputEvent, Key, KeyState, Mods, Proposal, Rect,
+    Relation, Role, Size, Widget,
     Ui, UiOptions,
     widgets::{
         Block, Button, Column, Document, MenuBar, MenuEntry, MenuItem, RichEditor, Ruler, Scroll, Section, Select, Sheet,
@@ -582,6 +583,52 @@ mod cursors {
     fn moved_to<B: Backend>(ui: &mut Ui<B>, x: i32, y: i32) {
         ui.input(Input::Pointer { x, y, down: false });
         ui.frame().unwrap();
+    }
+
+    /// A popup with a link in it, as a program can make.
+    struct Linked;
+    impl Widget for Linked {
+        fn measure(&mut self, _cx: &mut Cx, _proposal: Proposal) -> Size {
+            Size { width: 80, height: 40 }
+        }
+        fn cursor(&self) -> Cursor {
+            Cursor::Hand
+        }
+    }
+    /// What opens it.
+    struct Opener;
+    impl Widget for Opener {
+        fn measure(&mut self, _cx: &mut Cx, _proposal: Proposal) -> Size {
+            Size { width: 100, height: 24 }
+        }
+        fn focusable(&self) -> bool {
+            true
+        }
+        fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+            if matches!(event, InputEvent::PointerDown { .. }) {
+                cx.open_popup(Linked, Rect::new(0, 0, 100, 24));
+            }
+            Handled::Yes
+        }
+    }
+
+    #[test]
+    fn a_popup_on_its_own_surface_shows_the_cursor_it_names() {
+        let mut ui = open(surfaced(), "en");
+        let root = ui.root();
+        ui.add(root, Opener);
+        ui.frame().unwrap();
+        click(&mut ui, 5, 5);
+        // Its answer comes with the next wait.
+        drain(&mut ui);
+        let rect = ui.backend().popup.as_ref().expect("a popup").rect;
+        assert_eq!(ui.backend().popup.as_ref().unwrap().cursor, Cursor::Arrow);
+        moved_to(&mut ui, rect.x + 5, rect.y + 5);
+        assert_eq!(ui.backend().popup.as_ref().unwrap().cursor, Cursor::Hand);
+        // Off it, there's nothing there but what a press would close.
+        moved_to(&mut ui, rect.x + rect.w as i32 + 50, rect.y + 5);
+        assert_eq!(ui.backend().popup.as_ref().unwrap().cursor, Cursor::Arrow);
+        assert_eq!(ui.backend().cursor, Cursor::Arrow);
     }
 
     #[test]

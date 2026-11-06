@@ -115,6 +115,10 @@ pub trait Backend {
     fn set_cursor(&mut self, _cursor: Cursor) -> Result<(), BackendError> {
         Ok(())
     }
+    /// What the pointer should look like over the popup, which starts with an arrow.
+    fn set_popup_cursor(&mut self, _cursor: Cursor) -> Result<(), BackendError> {
+        Ok(())
+    }
     /// Sets the title with a mask of it, `width * height` bytes of coverage, to show instead of drawing it.
     fn set_title_mask(&mut self, title: &str, _width: u32, _height: u32, _mask: &[u8]) -> Result<(), BackendError> {
         self.set_title(title)
@@ -136,6 +140,7 @@ pub struct HeadlessPopup {
     pub rect: Rect,
     pub pixels: Vec<u32>,
     pub frames: u32,
+    pub cursor: Cursor,
 }
 
 /// A window with no screen: time moves only when told, and frames are acknowledged by
@@ -294,6 +299,7 @@ impl Backend for Headless {
             rect,
             pixels: vec![0; placed.w as usize * placed.h as usize],
             frames: 0,
+            cursor: Cursor::Arrow,
         });
         let room = Rect::new(
             -window.x,
@@ -328,6 +334,12 @@ impl Backend for Headless {
     fn set_cursor(&mut self, cursor: Cursor) -> Result<(), BackendError> {
         self.cursor = cursor;
         self.cursor_sends += 1;
+        Ok(())
+    }
+    fn set_popup_cursor(&mut self, cursor: Cursor) -> Result<(), BackendError> {
+        if let Some(popup) = &mut self.popup {
+            popup.cursor = cursor;
+        }
         Ok(())
     }
     fn set_title(&mut self, title: &str) -> Result<(), BackendError> {

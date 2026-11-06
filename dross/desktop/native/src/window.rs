@@ -257,6 +257,16 @@ impl Window {
             .map_err(|_| Error::InvalidArgs)?;
         sys::channel_write(self.channel, &packet, &[])
     }
+    /// Says what the pointer should look like over the popup, if there is one.
+    pub fn set_popup_cursor(&mut self, cursor: Cursor) -> Result<(), Error> {
+        let Some(id) = self.popups.open() else {
+            return Ok(());
+        };
+        let packet = Packet::new(self.serial, id, Message::SetCursor(cursor))
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
+    }
     /// Mirrors the title tab and the close box, for a right-to-left language.
     pub fn set_direction(&mut self, rtl: bool) -> Result<(), Error> {
         let packet = Packet::new(self.serial, self.id, Message::SetDirection { rtl })

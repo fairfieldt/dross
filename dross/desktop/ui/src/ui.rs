@@ -151,9 +151,10 @@ pub struct Ui<B: Backend> {
     overlay_anchor: Rect,
     /// What the window itself must redraw, sorted from `Shared::damage`.
     window_damage: Vec<Rect>,
-    /// What the pointer should look like, and what the backend last heard.
+    /// What the pointer should look like, and what the backend last heard for the window and for a popup's surface.
     cursor: Cursor,
     sent_cursor: Cursor,
+    popup_cursor: Cursor,
     title: Title,
 }
 
@@ -305,6 +306,7 @@ impl<B: Backend> Ui<B> {
             window_damage: Vec::new(),
             cursor: Cursor::Arrow,
             sent_cursor: Cursor::Arrow,
+            popup_cursor: Cursor::Arrow,
             title: Title::default(),
             typed: None,
             eat_text: false,
@@ -1051,6 +1053,10 @@ impl<B: Backend> Ui<B> {
             self.sent_cursor = self.cursor;
             self.backend.set_cursor(self.cursor)?;
         }
+        if matches!(self.popup, Some(PopupSurface::Placed { .. })) && self.cursor != self.popup_cursor {
+            self.popup_cursor = self.cursor;
+            self.backend.set_popup_cursor(self.cursor)?;
+        }
         self.sort_damage();
         self.present_popup()?;
         if self.window_damage.is_empty() || !self.backend.can_present() {
@@ -1439,6 +1445,7 @@ impl<B: Backend> Ui<B> {
             canvas,
             damage: vec![rect],
         });
+        self.popup_cursor = Cursor::Arrow;
     }
 
     /// No surface, so it draws in the window after all.
