@@ -23,11 +23,11 @@ pub mod widgets;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
-pub use backend::{Backend, BackendError, BackendEvent, Headless, Relation};
+pub use backend::{Backend, BackendError, BackendEvent, Headless, HeadlessPopup, Relation};
 pub use dialog::{Alert, Answer, Dialog, OpenDialog};
 pub use file_dialog::{FileChoice, FileDialog, FileEntry};
 pub use oscar_desktop::canvas::Rect;
-pub use oscar_desktop::protocol::{ContentType, Input, Key, KeyState, Mods, Preedit, PreeditSegment, TextState};
+pub use oscar_desktop::protocol::{ContentType, Cursor, Input, Key, KeyState, Mods, Preedit, PreeditSegment, TextState};
 pub use oscar_intl::{Dir, Intl, Msg};
 pub use oscar_text::TextSystem;
 pub use paint::PaintCx;

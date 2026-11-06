@@ -47,6 +47,18 @@ pub trait Painter {
     fn fill(&mut self, rect: Rect, color: u32);
     fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect);
     fn blit(&mut self, source: &Canvas, x: i32, y: i32);
+    /// Blends `color` through 8-bit coverage, `width * height` bytes, top row first, within `clip`.
+    #[allow(clippy::too_many_arguments)]
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    );
     fn pixel(&mut self, x: i32, y: i32, color: u32) {
         self.fill(Rect::new(x, y, 1, 1), color);
     }
@@ -212,6 +224,18 @@ impl Painter for Clipped<'_> {
     fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
         self.canvas.blit_clipped(source, x, y, self.clip);
     }
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    ) {
+        self.canvas.mask(x, y, width, height, coverage, color, clip.intersect(self.clip));
+    }
     fn pixel(&mut self, x: i32, y: i32, color: u32) {
         if self.clip.contains(x, y) {
             self.canvas.pixel(x, y, color);
@@ -250,5 +274,17 @@ impl Painter for Canvas {
     }
     fn blit(&mut self, source: &Canvas, x: i32, y: i32) {
         self.blit(source, x, y);
+    }
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    ) {
+        self.mask(x, y, width, height, coverage, color, clip);
     }
 }
