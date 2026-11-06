@@ -384,7 +384,10 @@ static int syncobj_wait(struct gdev *g, const uint32_t *handles, uint32_t count,
 			if (st < 0)
 				return st;
 			if (st == 0) {
-				struct gpud_wait_req w = { .fence = fence, .timeout_ns = 0 };
+				/* Only an any-of wait over several has something else to watch for meanwhile. Waiting in gpud
+				 * rendered 14% more frames than polling here: results/stability/indite-shim-ab-20261106/parts. */
+				int64_t left = all || count == 1 ? deadline - now_ns() : 0;
+				struct gpud_wait_req w = { .fence = fence, .timeout_ns = left < 0 ? 0 : left > 2000000 ? 2000000 : left };
 
 				st = rpc(g, GPUD_WAIT, &w, sizeof(w), NULL, 0, NULL, 0, NULL) == 0;
 			}
@@ -413,7 +416,7 @@ static int syncobj_wait(struct gdev *g, const uint32_t *handles, uint32_t count,
 			pthread_mutex_lock(&g->sync_lock);
 			pthread_cond_timedwait(&g->sync_cond, &g->sync_lock, &ts);
 			pthread_mutex_unlock(&g->sync_lock);
-		} else {
+		} else if (!all && count > 1) {
 			usleep(20);
 		}
 	}
