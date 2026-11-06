@@ -478,3 +478,34 @@ Following the happy-path run, source hardening makes display rollback retryable
 and defers it until HDA quiescence is proved. Failed HDA stop retains display
 ownership and backing rather than running rollback/Drop. Host failure-injection
 tests cover those paths; no additional tone was played for those corrections.
+
+### Separate Unix branch on real U74 cores, 2026-11-05
+
+The coordinated finite Unix artifact at source
+`afdfd8f3989f31eea645a52095c2f2118212e361` also passed on this board. This is
+validation of the separate `unix-rv64` integration, not a merge into this
+native platform branch. `native-unix-core-1.log` and `.verify.json` require
+every fixture result independently, init success, exit zero and successful halt:
+
+- `linux-abi: PASSED failures=0`: file/stat layouts, mmap coherence, epoll,
+  descriptor passing, PTY and process architecture checks.
+- `rv-signal: all checks passed`: signal frames, alternate/nested handlers,
+  FP/FCSR/TP, TLS/threads, fork, restart and instruction-cache publication.
+- `vm-reuse: 256 map/unmap cycles passed`.
+- `ram-sparse: all checks passed`, including bounded sparse-write ENOSPC.
+
+The 451,376-byte Image SHA256 is
+`cfb1ae72956626ad84435f088f3d13f3cc4b35284996780f5cb7733586755d00`;
+the 741,376-byte seedless module-bundle SHA256 is
+`e83cbd28af72f86e07124b8e23a63519186f6069096142319ee24bc05f09b7d8`.
+Both exact public payloads and the monitor transcript are preserved beside
+the log. Fresh entropy uses the private DTB handoff and is never archived.
+
+`run-unmatched.py --initrd BUNDLE` now validates a seedless DROSSRV1 bundle,
+preserves it as `.initrd`, loads/verifies it at `0x90000000`, and uses RAM-only
+`initrd_high=ffffffffffffffff` plus the standard raw-initrd `booti` command.
+This run reserved `0x90000000..0x900b5000`; the kernel reported four application
+harts and a 1 MHz timebase. Eight host tests cover bounds, bundle validation,
+evidence collisions and monitor resume/verification failure paths. The normal
+no-initrd command remains unchanged. No flash, media or persistent environment
+write was involved.

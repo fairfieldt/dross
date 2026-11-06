@@ -45,8 +45,10 @@ use `--log PATH` to retain each run separately.
 - Userspace UART RX using a narrowly granted physical page and PLIC source:
   authority rejection, notification, ACK, second delivery and teardown.
 
-No Linux personality is implemented for RV64. The x86 personality remains
-unchanged; its userspace-server migration is separate work.
+RV64 Unix supervisor integration is maintained on the separate `unix-rv64`
+branch. Its source-built RV64 ABI fixtures have also passed on the physical
+Unmatched; see [VALIDATION.md](VALIDATION.md). This native platform branch
+supplies the architecture and device layer.
 
 ## Hardware-tested Unmatched handoff
 
