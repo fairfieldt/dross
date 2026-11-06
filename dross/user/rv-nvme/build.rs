@@ -11,7 +11,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=DROSS_RV_NVME_MODE");
     let mode = env::var("DROSS_RV_NVME_MODE").unwrap_or_else(|_| String::from("read-only"));
-    assert!(["read-only", "files", "files-fail", "block", "hang", "raw", "install"].contains(&mode.as_str()), "unknown mode {mode}");
+    assert!(["read-only", "files", "files-fail", "block", "hang", "raw", "install", "speed", "files-speed"].contains(&mode.as_str()), "unknown mode {mode}");
     println!("cargo:rustc-env=DROSS_RV_NVME_MODE={mode}");
     // Only `install` carries the filesystem it installs: the blocks that aren't zero, each as index then bytes.
     println!("cargo:rerun-if-env-changed=DROSS_RV_NVME_FIXTURE");

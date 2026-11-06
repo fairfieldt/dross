@@ -5,6 +5,7 @@
 //! `files-fail`: through fsd on a disk that fails every write, which must end in errors and a clean stop, not a hang.
 //! `raw`: the block protocol directly on a whole disk with no failures, which it overwrites. Times its transfers.
 //! `install`: writes the filesystem in `fixture` to the start of the disk, erasing what's there, so `files` can follow.
+//! `speed`: sustained rates and a request-size sweep, past the filesystem's blocks. `files-speed`: rates through fsd.
 //! `read-only`: reads, and writes refused before the device sees them. For a disk whose contents matter.
 //! Then it ends the client side and takes nvmed's report of how the controller stopped. `user/nvmed/test-qemu.py` runs these.
 #![no_std]
@@ -37,6 +38,12 @@ const WRITE_FAILS_AT: u64 = 4096;
 const PATTERN_AT: u64 = 16384;
 const TIMED_BYTES: u64 = 64 << 20;
 const FIXTURE_BLOCK: usize = 4096;
+/// Past any installed filesystem, so `speed` leaves that alone.
+const SPEED_AT: u64 = 1 << 21;
+const SUSTAIN_S: u64 = 40;
+const REPORT_S: u64 = 10;
+const SWEEP_S: u64 = 3;
+const FILES_SPEED_BYTES: usize = 32 << 20;
 
 fn soon() -> Deadline {
     Deadline::from_now(Duration::from_secs(300))
@@ -82,6 +89,35 @@ fn verify_phase(root: &mut Directory) -> Result<(), FileError> {
     root.remove(RENAMED, soon())?;
     root.remove(DIRECTORY, soon())?;
     root.sync(soon())
+}
+
+fn rate(bytes: u64, nanoseconds: u64) -> u64 {
+    bytes * 1000 / nanoseconds.max(1)
+}
+
+fn files_speed(boot: &Bootstrap) -> bool {
+    // SAFETY: the bootstrap's handle, used only here.
+    let Ok(mut root) = Directory::new(unsafe { OwnedHandle::from_raw(boot.handle("files").expect("files")) }) else {
+        return false;
+    };
+    let data = pattern(FILES_SPEED_BYTES, 0x33);
+    let result = (|| {
+        let started = sys::clock();
+        let mut file = root.open("speed.bin", WRITE | CREATE | TRUNCATE, soon())?;
+        file.write_all(0, &data, soon())?;
+        file.sync(soon())?;
+        let wrote = sys::clock() - started;
+        // lwext4's cache is smaller than this file, so most of it comes from the drive.
+        let started = sys::clock();
+        let back = root.open("speed.bin", READ, soon())?.read_to_end(FILES_SPEED_BYTES + 1, soon())?;
+        let read = sys::clock() - started;
+        println!("{} MiB file through fsd, synced: write {} MB/s, read {} MB/s", FILES_SPEED_BYTES >> 20, rate(data.len() as u64, wrote), rate(data.len() as u64, read));
+        root.remove("speed.bin", soon())?;
+        root.sync(soon())?;
+        if back == data { Ok(()) } else { Err(FileError::Failed) }
+    })();
+    println!("files-speed: {result:?}");
+    result.is_ok()
 }
 
 fn files(boot: &Bootstrap) -> bool {
@@ -245,6 +281,77 @@ impl Disk {
         println!("{} MiB in 1 MiB requests: write {} MB/s, read {} MB/s", TIMED_BYTES >> 20, rate(writing), rate(reading));
     }
 
+    /// Writes or reads window-sized requests for `SUSTAIN_S`, reporting each `REPORT_S`. How many bytes it covered.
+    fn sustain(&mut self, write: bool, limit: u64) -> u64 {
+        let most = self.window_blocks() as u64;
+        let bytes = self.window.len() as u64;
+        let started = sys::clock();
+        let (mut report_at, mut report_bytes, mut done) = (started, 0, 0);
+        let last = self.blocks - most;
+        loop {
+            let lba = SPEED_AT + done / self.block_bytes;
+            let now = sys::clock();
+            if now - started >= SUSTAIN_S * 1_000_000_000 || done >= limit || lba > last {
+                break;
+            }
+            if write {
+                self.window[..8].copy_from_slice(&done.to_le_bytes());
+            }
+            let got = self.io(if write { 2 } else { 1 }, lba, most as u32);
+            if got != 0 {
+                self.expect("a sustained transfer", got, 0);
+                return done;
+            }
+            if !write && self.window[..8] != done.to_le_bytes() {
+                self.check("a sustained read's data", false, done as i64);
+            }
+            done += bytes;
+            let now = sys::clock();
+            if now - report_at >= REPORT_S * 1_000_000_000 {
+                println!("  {} s: {} MB/s", (now - started) / 1_000_000_000, rate(done - report_bytes, now - report_at));
+                (report_at, report_bytes) = (now, done);
+            }
+        }
+        let flushed = if write { self.ask(&[3]) } else { 0 };
+        self.expect("the sustained run's end", flushed, 0);
+        let elapsed = sys::clock() - started;
+        println!("{} {} MiB in {} ms: {} MB/s{}", if write { "write" } else { "read" }, done >> 20, elapsed / 1_000_000, rate(done, elapsed), if write { ", flush included" } else { "" });
+        done
+    }
+
+    /// Reads and writes of one size, one at a time: time per request against size separates latency from bandwidth.
+    fn sweep(&mut self) {
+        for write in [false, true] {
+            for count in [8u32, 64, 256, 2048] {
+                let started = sys::clock();
+                let bytes = count as u64 * self.block_bytes;
+                let (mut requests, mut lba) = (0u64, SPEED_AT);
+                while sys::clock() - started < SWEEP_S * 1_000_000_000 {
+                    let got = self.io(if write { 2 } else { 1 }, lba, count);
+                    if got != 0 {
+                        self.expect("a sweep transfer", got, 0);
+                        return;
+                    }
+                    requests += 1;
+                    lba += count as u64;
+                    if lba + count as u64 > self.blocks {
+                        lba = SPEED_AT;
+                    }
+                }
+                let elapsed = sys::clock() - started;
+                println!("{} {} KiB requests: {} us each, {} MB/s", if write { "write" } else { "read" }, bytes >> 10, elapsed / requests / 1000, rate(requests * bytes, elapsed));
+            }
+        }
+    }
+
+    fn speed_mode(&mut self) {
+        let pattern = pattern(self.window.len(), 0x55);
+        self.window.copy_from_slice(&pattern);
+        let covered = self.sustain(true, u64::MAX);
+        self.sustain(false, covered);
+        self.sweep();
+    }
+
     fn install_mode(&mut self, boot: &Bootstrap) {
         let logical = boot.value_u64("fixture-bytes").unwrap_or(0);
         let Some(memory) = boot.handle("fixture") else {
@@ -349,6 +456,7 @@ fn blocks(boot: &Bootstrap, mode: &str) -> bool {
         "hang" => disk.hang_mode(),
         "raw" => disk.raw_mode(),
         "install" => disk.install_mode(boot),
+        "speed" => disk.speed_mode(),
         _ => disk.read_only_mode(),
     }
     let channel = disk.channel;
@@ -379,6 +487,7 @@ fn main(handle: Handle) -> i32 {
     let mut passed = match mode {
         "files" => files(&boot),
         "files-fail" => !files(&boot),
+        "files-speed" => files_speed(&boot),
         _ => blocks(&boot, mode),
     };
     // fsd unmounts and exits when this closes; nvmed stops when fsd has gone.

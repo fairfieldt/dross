@@ -20,9 +20,9 @@ import time
 DROSS = Path(__file__).resolve().parents[2]
 QEMU_RV64 = os.environ.get('QEMU_RV64', '/storage/work/dross-aarch64/bin/qemu-system-riscv64')
 SBIN = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
-RV_MODES = ['read-only', 'files', 'files-fail', 'block', 'hang', 'raw', 'install']
+RV_MODES = ['read-only', 'files', 'files-fail', 'block', 'hang', 'raw', 'install', 'speed', 'files-speed']
 X86_MODULES = ['init', 'pcid', 'fsd', 'nvmed', 'nvme-check']
-DISK_MIB = 256
+DISK_MIB = 2048
 FIXTURE_MIB = 64
 LARGE_BYTES = 3 << 20
 REWRITE_AT = 1 << 20
@@ -169,6 +169,8 @@ CASES = [
     Case('install', 'install', disk=fixture, check=fsck, rv64_only=True),
     Case('installed-write', 'files', keep=True, check=after_write, rv64_only=True),
     Case('installed-verify', 'files', keep=True, check=after_verify, rv64_only=True),
+    Case('speed', 'speed', keep=True, check=fsck, rv64_only=True),
+    Case('files-speed', 'files-speed', keep=True, check=fsck, rv64_only=True),
     Case('absent', 'read-only', marker='no-controller', code=1),
 ]
 

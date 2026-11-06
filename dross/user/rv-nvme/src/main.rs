@@ -150,6 +150,9 @@ fn enumerate(config: &mut Config) -> Option<u16> {
                 }
                 if class == CLASS && found.is_none() {
                     found = Some(bdf);
+                    if let Some(port) = pcid::port::read(|at| config.read32(bdf, at)) {
+                        println!("rv-nvme: PCI {:02x}:{:02x}.{function} {port}", bus, device);
+                    }
                 }
                 if function == 0 && !multifunction {
                     break;
@@ -315,7 +318,7 @@ fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHan
     let handles = vec![("pci", pci_theirs), ("block", block_driver), ("report", report), ("resource/dma-physical", authority)];
     children.push(Child { name: "nvmed", process: spawn_image(account, NVMED, "nvmed", handles, values)?, exit: None });
     let mode = [("mode", MODE), ("fixture-bytes", FIXTURE_BYTES)];
-    if MODE == "files" || MODE == "files-fail" {
+    if matches!(MODE, "files" | "files-fail" | "files-speed") {
         let (files, directory) = pair()?;
         let (stop, service) = pair()?;
         let handles = vec![("block", block_client), ("files", directory), ("service", service)];
