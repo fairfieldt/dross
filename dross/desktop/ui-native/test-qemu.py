@@ -552,11 +552,12 @@ def certificates(destination, name):
     return trusted, certificate, key, other
 
 
-def webb3(tls=None):
+def webb3(tls=None, switch=False):
     """Native webb3 under the CPU window server, against a fake server on this machine that it finds by name, through
     the e1000 and Netstack3. It has its network and key by grant. Lists its tasks, opens one with its pictures and
     sends it a message, which the task answers as it writes it, and then asks something. With `tls` 'good' it does so
-    over TLS; with 'other', the server's certificate is from an authority it doesn't trust, so nothing may be sent."""
+    over TLS; with 'other', the server's certificate is from an authority it doesn't trust, so nothing may be sent. With
+    `switch`, a key typed into Settings > Servers takes the window to a second server instead."""
     sys.path.insert(0, str(here))
     import fake_webb3
     destination = desktop / 'target/ui-webb3'
@@ -583,7 +584,7 @@ def webb3(tls=None):
         trusted, certificate, private, other = certificates(destination, fake_webb3.NAME)
         modules.append(('webb3-ca', trusted if tls == 'good' else other))
         # With TLS, the task opens by its number; without, from the keyboard.
-        grant = '@module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch %open=1'
+        grant = '@module/webb3-ca=grant/oscar-webb3/ca %epoch=$boot-epoch' + ('' if switch else ' %open=1')
         served = {'certificate': certificate, 'key': private}
     rootfs = destination / 'empty.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
@@ -618,6 +619,39 @@ def webb3(tls=None):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(str(monitor))
         shot(connection, 'lists')
+        if switch:
+            other = fake_webb3.Server(**served)
+            threading.Thread(target=other.serve_forever, daemon=True).start()
+            typed = {':': 'shift-semicolon', '/': 'slash', '.': 'dot', '-': 'minus'}
+            # Past the sidebar's bar and its sections to Settings, whose one row Up chooses, and which opens on Machines.
+            # Past the list's bar to the list, and up one row to Servers. Then to the address, the key and the button.
+            press(connection, 'tab', 'tab', 'tab', 'up')
+            time.sleep(1)
+            press(connection, 'tab', 'tab', 'up')
+            time.sleep(1)
+            shot(connection, 'servers')
+            press(connection, 'tab')
+            press(connection, *[typed.get(c, c) for c in f'https://{fake_webb3.NAME}:{other.port}'])
+            press(connection, 'tab')
+            press(connection, *[typed.get(c, c) for c in fake_webb3.KEY])
+            press(connection, 'tab')
+            shot(connection, 'typed')
+            press(connection, 'ret')
+            until('the second server', lambda: all(other.seen('GET', path) for path in
+                                                   ['/api/sessions?', '/api/machines', '/api/events?list=1']))
+            time.sleep(3)
+            shot(connection, 'switched')
+            connection.sendall(b'quit\n')
+            machine.qemu.wait(timeout=30)
+            server.done.set()
+            other.done.set()
+            server.shutdown()
+            other.shutdown()
+            panicked = any('webb3' in line and 'panic' in line for line in log.read_text(errors='replace').splitlines())
+            if not all(r[3] for r in other.requests) or panicked:
+                raise SystemExit(f'webb3 failed: an unauthorized request to the second server, or a panic; see {log}')
+            print('webb3: switched to a second server with a typed key')
+            return
         # J goes to the first task in the list, and Enter from there to its message box.
         if not tls:
             press(connection, 'j', 'ret')
@@ -1173,6 +1207,8 @@ def main():
         return webb3('good')
     if '--webb3-untrusted' in sys.argv:
         return webb3('other')
+    if '--webb3-servers' in sys.argv:
+        return webb3('good', switch=True)
     if '--webb3-disk' in sys.argv:
         return webb3_disk()
     if '--webb3-net' in sys.argv:

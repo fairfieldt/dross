@@ -28,6 +28,7 @@ use crate::net::{News, Request};
 use crate::route::{History, Route, Section};
 use crate::endpoints::{Answer, LIST_LIMIT};
 use crate::rules::{TaskFilter, badge_count, merge_fetched};
+use crate::servers::ServerList;
 use crate::store::Store;
 use files::Files;
 use inbox::Inbox;
@@ -131,7 +132,7 @@ struct Shared {
     random: fn() -> [u8; 16],
     /// Milliseconds since 1970, if this machine knows. Nothing that matters needs it: without it, nothing counts as old.
     clock: Option<fn() -> i64>,
-    /// Where this server is, to make a link for elsewhere.
+    /// Where this server is, `https://HOST:PORT`, to make a link for elsewhere, and as Settings says it. Empty if there's none.
     origin: String,
     /// The session whose event stream is open.
     watching: Option<String>,
@@ -148,6 +149,14 @@ struct Shared {
     closing: Option<Route>,
     /// What Webb's thread shows. See `display`.
     webb_display: display::Keeper,
+    /// The origin of the server the program was started with, if it was.
+    boot_origin: Option<String>,
+    /// Whether this machine has certificates to check an HTTPS server with.
+    can_use_https: bool,
+    /// The servers there are pasted keys for.
+    servers: ServerList,
+    /// Whether the user chose another server to use, which the program sees to.
+    switching: bool,
 }
 
 impl Shared {
@@ -282,6 +291,7 @@ fn section_ready(section: Section) -> bool {
 }
 
 pub struct App {
+    body: Id<Column>,
     sidebar: Sidebar,
     /// The sidebar beside everything else, and the list beside what's open in it.
     sidebar_split: Id<Split>,
@@ -362,6 +372,7 @@ impl App {
         let status = ui.add(body, Label::plain("").truncate(Truncate::End).color(QUIET));
 
         let mut app = Self {
+            body,
             sidebar,
             sidebar_split,
             list_split,
@@ -415,6 +426,10 @@ impl App {
                 going: None,
                 closing: None,
                 webb_display: display::Keeper::default(),
+                boot_origin: None,
+                can_use_https: false,
+                servers: ServerList::in_memory(),
+                switching: false,
             },
             tasks,
             task,
@@ -456,7 +471,7 @@ impl App {
         self.sidebar.list()
     }
 
-    /// Says where this server is, for links to copy.
+    /// Says where this server is, `https://HOST:PORT`, for links to copy and for Settings to show and build commands from.
     pub fn set_origin(&mut self, origin: String) {
         self.shared.origin = origin;
     }
@@ -480,6 +495,30 @@ impl App {
     pub fn set_clock(&mut self, clock: fn() -> i64) {
         self.shared.clock = Some(clock);
         self.shared.store.begin_seen(clock());
+    }
+
+    /// Says what Settings > Servers has to work with: the pasted keys, the server the program was started with, if it was,
+    /// and whether this machine can check an HTTPS server.
+    pub fn set_servers(&mut self, servers: ServerList, boot_origin: Option<&str>, can_use_https: bool) {
+        self.shared.servers = servers;
+        self.shared.boot_origin = boot_origin.map(str::to_string);
+        self.shared.can_use_https = can_use_https;
+    }
+
+    /// Whether the user chose to use another server, which is then `ServerList::current`. The program stops the network,
+    /// takes the servers back with `take_servers`, takes this window apart with `dismantle`, and builds it anew: nothing
+    /// carries over but the disk.
+    pub fn take_switch(&mut self) -> bool {
+        core::mem::take(&mut self.shared.switching)
+    }
+
+    pub fn take_servers(&mut self) -> ServerList {
+        core::mem::replace(&mut self.shared.servers, ServerList::in_memory())
+    }
+
+    /// Removes everything this added to the window, so that another can be built there.
+    pub fn dismantle<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        ui.remove(self.body);
     }
 
     /// Gives it somewhere to keep drafts and the like, and goes back to the section it was in. Without this it keeps them
@@ -509,6 +548,7 @@ impl App {
     /// The program is ending: saves what's unsaved.
     pub fn finish(&mut self) {
         self.shared.store.finish();
+        self.shared.servers.finish();
     }
 
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) {
@@ -854,6 +894,9 @@ impl App {
         // Going to something under Webb shows it.
         if matches!(section, Section::Notes | Section::Scouts) && self.sidebar.folded() {
             self.sidebar.set_folded(&mut self.shared.store, false);
+        }
+        if section != Section::Settings {
+            self.settings.hide(ui);
         }
         // First, as a control can only take focus once its page is showing.
         let page = self.page_of(&route);

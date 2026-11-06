@@ -1824,6 +1824,27 @@ impl<B: Backend> Ui<B> {
             (None, true) => order.len() - 1,
         };
         set_focus(&mut self.tree, &mut self.shared, Some(order[next]));
+        self.reveal(order[next]);
+    }
+
+    /// Scrolls what holds a control until it can be seen, as the keyboard shouldn't go somewhere out of sight.
+    fn reveal(&mut self, index: u32) {
+        let node = &self.tree.nodes[index as usize];
+        let (mut y, height, mut at) = (node.rect.y, node.rect.h, node.parent);
+        while let Some(parent) = at {
+            let moved = self.tree.nodes[parent as usize].widget.take().map(|mut widget| {
+                let mut cx = Cx { tree: &mut self.tree, shared: &mut self.shared, node: parent };
+                let moved = (widget.as_mut() as &mut dyn core::any::Any).downcast_mut::<Scroll>().map_or(0, |scroll| scroll.reveal(&mut cx, y, height));
+                self.tree.nodes[parent as usize].widget = Some(widget);
+                moved
+            });
+            let node = &self.tree.nodes[parent as usize];
+            y = y + moved.unwrap_or(0) + node.rect.y;
+            at = node.parent;
+        }
+        if self.shared.needs_layout {
+            self.layout();
+        }
     }
 
     /// Every control in the tree, in tab order.
