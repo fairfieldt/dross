@@ -119,6 +119,7 @@ def remote_native(command, cwd, env, log, timeout, host, remote):
     build_seconds = result['seconds']
     ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', host]
     def transfer(arguments):
+        arguments.insert(1, '--rsync-path=nice -n 19 ionice -c 3 rsync')
         subprocess.run(arguments, check=True, timeout=120, stdout=subprocess.DEVNULL)
     transfer(['rsync', '-a', '--delete', str(cwd/'target/esp')+'/', f'{host}:{remote}/target/esp/'])
     transfer(['rsync', '-a', str(cwd/'run-qemu.sh'), f'{host}:{remote}/run-qemu.sh'])
