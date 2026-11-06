@@ -838,7 +838,7 @@ impl Xhci {
             let (out, inp) = self.storage_endpoints(&input, b);
             add |= 1 << out.1 | 1 << inp.1;
             max_dci = max_dci.max(out.1).max(inp.1);
-            (out, inp)
+            (out, inp, b.1.1 as u32)
         });
         // Temporary cold oracle for the exact leaf that STALLed the mandatory
         // resume GET_STATUS in results/deck-20261104/boot88/camera/frame-0340.jpg.
@@ -867,8 +867,8 @@ impl Xhci {
             self.doorbell(e.slot, e.dci);
             println!("port {port}: {} ready", match e.kind {Hid::Keyboard=>"keyboard",Hid::DeckController=>"controller",_=>"mouse"});
         }
-        if let Some((out, inp)) = storage {
-            self.storage = self.storage_start(slot, speed, out, inp);
+        if let Some((out, inp, max_packet)) = storage {
+            self.storage = self.storage_start(slot, speed, max_packet, out, inp);
         }
     }
 

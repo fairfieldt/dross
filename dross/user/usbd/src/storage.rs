@@ -33,6 +33,8 @@ pub struct Storage {
     no_flush: bool,
     /// The most one command carries.
     max_transfer: usize,
+    /// The bulk endpoints' max packet size.
+    max_packet: u32,
 }
 
 /// A bulk-only mass storage interface's endpoints, from the configuration descriptor: (OUT, IN), each as
@@ -60,10 +62,10 @@ impl Xhci {
     }
 
     /// Brings the disk up: waits until it is ready and reads its capacity.
-    pub(crate) fn storage_start(&mut self, slot: u8, speed: u32, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
+    pub(crate) fn storage_start(&mut self, slot: u8, speed: u32, max_packet: u32, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
         let window = self.space.alloc(WINDOW).ok()?;
         let small = self.space.alloc(4096).ok()?;
-        let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, block_size: 0, blocks: 0, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER } };
+        let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, block_size: 0, blocks: 0, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER }, max_packet };
         // A disk can take a while to spin up or report ready.
         let end = sys::after_ms(5000);
         while self.scsi(&mut s, &[0x00, 0, 0, 0, 0, 0], 0).is_none() {
@@ -112,13 +114,13 @@ impl Xhci {
         cbw[15..15 + cdb.len()].copy_from_slice(cdb);
         s.small.slice()[..31].copy_from_slice(&cbw);
         let small = s.small.iova;
-        self.bulk(s.slot, &mut s.out, s.out_dci, small, 31)?;
+        self.bulk(s.slot, &mut s.out, s.out_dci, small, 31, s.max_packet)?;
         if len > 0 {
             let window = s.window.iova + at as u64;
-            if input { self.bulk(s.slot, &mut s.inp, s.in_dci, window, len)?; }
-            else { self.bulk(s.slot, &mut s.out, s.out_dci, window, len)?; }
+            if input { self.bulk(s.slot, &mut s.inp, s.in_dci, window, len, s.max_packet)?; }
+            else { self.bulk(s.slot, &mut s.out, s.out_dci, window, len, s.max_packet)?; }
         }
-        self.bulk(s.slot, &mut s.inp, s.in_dci, small + 512, 13)?;
+        self.bulk(s.slot, &mut s.inp, s.in_dci, small + 512, 13, s.max_packet)?;
         let csw = &s.small.slice()[512..525];
         let ok = u32::from_le_bytes(csw[0..4].try_into().unwrap()) == CSW_SIGNATURE
             && u32::from_le_bytes(csw[4..8].try_into().unwrap()) == s.tag
@@ -147,7 +149,7 @@ impl Xhci {
     }
 
     /// One transfer on a bulk endpoint, split into TRBs that don't cross 64 KiB; None on an error or timeout.
-    fn bulk(&mut self, slot: u8, ring: &mut Ring, dci: u8, iova: u64, len: usize) -> Option<()> {
+    fn bulk(&mut self, slot: u8, ring: &mut Ring, dci: u8, iova: u64, len: usize, max_packet: u32) -> Option<()> {
         let mut addrs = Vec::new();
         let (mut at, end) = (iova, iova + len as u64);
         while at < end {
@@ -155,7 +157,9 @@ impl Xhci {
             let last = at + n == end;
             // Interrupt on short packet; chain all but the last, which interrupts on completion.
             let flags = TRB_NORMAL << 10 | 1 << 2 | if last { 1 << 5 } else { 1 << 4 };
-            addrs.push(ring.push([at as u32, (at >> 32) as u32, n as u32, flags]));
+            // TD Size: the packets still to come after this TRB, at most 31.
+            let left = ((end - (at + n)).div_ceil(max_packet as u64)).min(31) as u32;
+            addrs.push(ring.push([at as u32, (at >> 32) as u32, n as u32 | left << 17, flags]));
             at += n;
         }
         self.doorbell(slot, dci);
