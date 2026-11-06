@@ -2,7 +2,7 @@
 //! focus. Layout and drawing share rectangles, so hit testing cannot drift from paint.
 use crate::{
     canvas::{CHAR_H, Canvas, Painter, Rect, char_w},
-    protocol::{Input, Key, Mods},
+    protocol::{Input, Key, KeyState, Mods},
 };
 
 pub struct Theme;
@@ -92,14 +92,19 @@ impl Ui {
                 self.down = down;
             }
             Some(Input::Key {
-                key: Key::Tab,
+                state: KeyState::Release,
+                ..
+            }) => {}
+            Some(Input::Key {
+                logical: Key::Tab,
                 mods,
+                ..
             }) => {
                 self.tab = if mods.has(Mods::SHIFT) { -1 } else { 1 };
             }
-            Some(Input::Key { key, .. }) => {
-                self.key = Some(key);
-                self.activate = matches!(key, Key::Enter | Key::Character(' '));
+            Some(Input::Key { logical, .. }) => {
+                self.key = Some(logical);
+                self.activate = matches!(logical, Key::Enter | Key::Character(' '));
             }
             _ => {}
         }

@@ -304,10 +304,7 @@ fn same_clients_scene_focus_and_terminal_parser_survive_display_recreation() {
             .iter()
             .all(|d| !matches!(d.packet.message, Message::Error(_)))
     );
-    let input = output.server.input(Input::Key {
-        key: Key::Character('x'),
-        mods: Mods(0),
-    });
+    let input = output.server.input(Input::press(Key::Character('x'), Mods(0)));
     assert!(
         input
             .iter()

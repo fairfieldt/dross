@@ -45,18 +45,10 @@ fn opened() -> (Ui<Headless>, Launcher) {
     (ui, launcher)
 }
 fn typed(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key {
-            key: Key::Character(c),
-            mods: Mods::default(),
-        });
-    }
+    ui.type_text(text);
 }
 fn press(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key {
-        key,
-        mods: Mods::default(),
-    });
+    ui.input(Input::press(key, Mods::default()));
 }
 /// Runs until idle. Returns the first thing that isn't Stay.
 fn settle(ui: &mut Ui<Headless>, launcher: &mut Launcher) -> Outcome {

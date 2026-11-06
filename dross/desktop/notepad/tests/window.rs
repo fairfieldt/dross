@@ -39,18 +39,10 @@ fn settle(ui: &mut Ui<Headless>, app: &mut Notepad) {
     }
 }
 fn typed(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key {
-            key: Key::Character(c),
-            mods: Mods::default(),
-        });
-    }
+    ui.type_text(text);
 }
 fn ctrl(ui: &mut Ui<Headless>, c: char) {
-    ui.input(Input::Key {
-        key: Key::Character(c),
-        mods: Mods(Mods::CTRL),
-    });
+    ui.input(Input::press(Key::Character(c), Mods(Mods::CTRL)));
 }
 fn document(ui: &mut Ui<Headless>) -> String {
     ui.find(Role::TextField, "Document").unwrap().value
@@ -99,10 +91,7 @@ fn saving_a_new_document_asks_for_a_path() {
         ""
     );
     typed(&mut ui, "note.txt");
-    ui.input(Input::Key {
-        key: Key::Enter,
-        mods: Mods::default(),
-    });
+    ui.input(Input::press(Key::Enter, Mods::default()));
     settle(&mut ui, &mut app);
     assert_eq!(
         app.take_requests(),

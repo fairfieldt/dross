@@ -620,7 +620,8 @@ impl Widget for MenuPopup {
             InputEvent::Key {
                 key: Key::Enter, ..
             } => {
-                if let Some(index) = self.highlighted {
+                // Held down, it chooses once.
+                if let Some(index) = self.highlighted.filter(|_| !cx.key_repeat()) {
                     self.choose(cx, index);
                 }
                 Handled::Yes
@@ -634,10 +635,13 @@ impl Widget for MenuPopup {
                     .lines
                     .iter()
                     .position(|l| l.letter.as_ref().is_some_and(|(c, _)| *c == letter));
-                if let Some(index) = found {
-                    self.choose(cx, index);
+                match found {
+                    Some(index) => {
+                        self.choose(cx, index);
+                        Handled::Yes
+                    }
+                    None => Handled::No,
                 }
-                Handled::Yes
             }
             _ => Handled::No,
         }

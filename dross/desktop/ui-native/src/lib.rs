@@ -4,7 +4,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::{Event as WindowEvent, Window};
-use oscar_ui::{Backend, BackendError, BackendEvent, Rect};
+use oscar_ui::{Backend, BackendError, BackendEvent, Rect, TextState};
 
 const WINDOW_BIT: u64 = 1;
 const WAKE_BIT: u64 = 2;
@@ -98,6 +98,8 @@ impl Backend for WindowBackend {
             match self.window.poll(0) {
                 Ok(None) => continue,
                 Ok(Some(WindowEvent::Input(input))) => return Ok(Some(BackendEvent::Input(input))),
+                Ok(Some(WindowEvent::Text(text))) => return Ok(Some(BackendEvent::Text(text))),
+                Ok(Some(WindowEvent::Preedit(preedit))) => return Ok(Some(BackendEvent::Preedit(preedit))),
                 Ok(Some(WindowEvent::Focus(focused))) => {
                     return Ok(Some(BackendEvent::Focus(focused)));
                 }
@@ -164,6 +166,9 @@ impl Backend for WindowBackend {
         self.window
             .set_resizable(min_width, min_height)
             .map_err(disconnected)
+    }
+    fn set_text_state(&mut self, state: TextState) -> Result<(), BackendError> {
+        self.window.set_text_state(state).map_err(disconnected)
     }
 }
 

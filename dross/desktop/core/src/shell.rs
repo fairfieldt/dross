@@ -110,6 +110,18 @@ impl Shell {
             self.start(terminal);
         }
     }
+    /// What the user typed goes into the line.
+    pub fn text(&mut self, text: &str, terminal: &mut Terminal) {
+        if self.exited {
+            return;
+        }
+        terminal.scroll_view(-10000);
+        if self.line.len() + text.len() <= MAX_TEXT {
+            self.line.insert_str(self.cursor, text);
+            self.cursor += text.len();
+        }
+        self.redraw(terminal);
+    }
     pub fn key(
         &mut self,
         key: Key,
@@ -165,12 +177,6 @@ impl Shell {
                     self.start(terminal);
                 }
                 return;
-            }
-            Key::Character(c) if !c.is_control() && !mods.has(Mods::ALT) => {
-                if self.line.len() + c.len_utf8() <= MAX_TEXT {
-                    self.line.insert(self.cursor, c);
-                    self.cursor += c.len_utf8();
-                }
             }
             Key::Backspace if self.cursor > 0 => {
                 let prev = previous(&self.line, self.cursor);

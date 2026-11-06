@@ -8,7 +8,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use oscar_text::Truncate;
 use oscar_ui::{
-    Backend, Cx, Event, Id, Input, Key, PaintCx, Proposal, Rect, Role, Semantics, Size, Ui, Widget,
+    Backend, Cx, Event, Id, Key, PaintCx, Proposal, Rect, Role, Semantics, Size, Ui, Widget,
     widgets::{Align, Button, Column, Frame, Label, Row, Scroll, TextArea},
 };
 
@@ -134,12 +134,9 @@ impl ChatWindow {
             } => self.page(ui, 1),
             // Typing always goes to the input box, wherever focus was left.
             Event::UnhandledKey {
-                key: key @ Key::Character(_),
-                mods,
-            } => {
-                ui.focus(self.input);
-                ui.input(Input::Key { key, mods });
-            }
+                key: Key::Character(_),
+                ..
+            } => ui.retype_in(self.input),
             Event::CloseRequested => self.closed = true,
             _ => {}
         }

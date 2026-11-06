@@ -1,12 +1,15 @@
 //! The seat: keyboard and mouse reports as the desktop's input packets (`desktop/core/src/protocol.rs`), for the
-//! display server on the `seat` channel. A US layout; a held key repeats after 500 ms, 30 times a second; the
-//! pointer moves over the display and stays on it.
+//! display server on the `seat` channel. Keys go as physical usages, and the display server has the layout; a held
+//! key repeats after 500 ms, 30 times a second; the pointer moves over the display and stays on it.
 
 use dross_rt::{sys, Handle};
-use oscar_desktop::protocol::{Input, Key, Message, Mods, Packet};
+use oscar_desktop::protocol::{Input, Key, KeyState, Message, Mods, Packet};
 
 const REPEAT_DELAY_NS: u64 = 500_000_000;
 const REPEAT_EVERY_NS: u64 = 33_000_000;
+/// A mouse's fourth and fifth buttons, in a report.
+const BACK: u8 = 8;
+const FORWARD: u8 = 16;
 
 pub struct Seat {
     ch: Handle,
@@ -16,8 +19,12 @@ pub struct Seat {
     y: i32,
     down: bool,
     secondary: bool,
-    /// The newest held key, its modifiers and when it repeats next.
-    held: Option<(Key, Mods, u64)>,
+    /// The back and forward buttons.
+    sides: u8,
+    /// The newest held key and when it repeats next.
+    held: Option<(u8, u64)>,
+    /// The modifier keys, as a report has them.
+    modifiers: u8,
     pending_keyboard: Option<Input>,
     pending_gamepad: Option<Input>,
 }
@@ -25,7 +32,7 @@ pub struct Seat {
 impl Seat {
     pub fn new(ch: Handle, width: u32, height: u32) -> Seat {
         let (width, height) = (width.max(1) as i32, height.max(1) as i32);
-        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, secondary: false, held: None, pending_keyboard: None, pending_gamepad: None };
+        let seat = Seat { ch, width, height, x: width / 2, y: height / 2, down: false, secondary: false, sides: 0, held: None, modifiers: 0, pending_keyboard: None, pending_gamepad: None };
         // The pointer starts where this says, so that a wheel before any move finds the right window.
         seat.send(Input::Pointer { x: seat.x, y: seat.y, down: false });
         seat
@@ -38,35 +45,41 @@ impl Seat {
         }
     }
 
-    /// A boot keyboard report: modifiers, then up to six pressed usages. Sends the newly pressed keys.
+    /// A boot keyboard report: modifiers, then up to six pressed usages. Sends the keys that moved.
     pub fn keyboard(&mut self, report: &[u8; 8], last: &[u8; 8]) {
-        let mods = mods(report[0]);
         // Retain the newest complete physical state until the channel accepts it.
         // Coalescing snapshots cannot strand a released game key after backpressure.
         if report[2..].iter().all(|k| *k == 0 || (4..=0xdf).contains(k)) {
             self.pending_keyboard = Some(Input::KeyboardState { modifiers:report[0],keys:report[2..8].try_into().unwrap() });
             self.flush_keyboard();
         }
-        let mut newest = None;
-        for &k in &report[2..8] {
-            if k != 0 && !last[2..8].contains(&k) {
-                if let Some(key) = key(k, report[0] & 0x22 != 0) {
-                    self.send(Input::Key { key, mods });
-                    newest = Some(key);
-                }
+        self.modifiers = report[0];
+        for bit in 0..8 {
+            let mask = 1 << bit;
+            if (report[0] ^ last[0]) & mask != 0 {
+                let state = if report[0] & mask != 0 { KeyState::Press } else { KeyState::Release };
+                self.send_key(0xe0 + bit, state);
             }
         }
-        match newest {
-            Some(key) => self.held = Some((key, mods, sys::clock() + REPEAT_DELAY_NS)),
-            None => {
+        for &k in &last[2..8] {
+            if usable(k) && !report[2..8].contains(&k) {
+                self.send_key(k, KeyState::Release);
                 // Stop repeating once the repeating key is released.
-                if let Some((held, ..)) = self.held {
-                    if !report[2..8].iter().any(|&k| k != 0 && key(k, report[0] & 0x22 != 0) == Some(held)) {
-                        self.held = None;
-                    }
+                if self.held.is_some_and(|(held, _)| held == k) {
+                    self.held = None;
                 }
             }
         }
+        for &k in &report[2..8] {
+            if usable(k) && !last[2..8].contains(&k) {
+                self.send_key(k, KeyState::Press);
+                self.held = Some((k, sys::clock() + REPEAT_DELAY_NS));
+            }
+        }
+    }
+
+    fn send_key(&self, usage: u8, state: KeyState) {
+        self.send(Input::SeatKey { usage, state, modifiers: self.modifiers });
     }
 
     /// A mouse report: buttons, relative x and y, and how far the wheel turned.
@@ -84,6 +97,15 @@ impl Seat {
             self.send(Input::SecondaryPress { x: 0, y: 0 });
         }
         self.secondary = secondary;
+        let sides = buttons & (BACK | FORWARD);
+        for (button, logical) in [(BACK, Key::Back), (FORWARD, Key::Forward)] {
+            let moved = (sides ^ self.sides) & button != 0;
+            if moved {
+                let state = if sides & button != 0 { KeyState::Press } else { KeyState::Release };
+                self.send(Input::Key { usage: 0, logical, state, mods: Mods::default() });
+            }
+        }
+        self.sides = sides;
         if wheel != 0 {
             self.send(Input::Wheel { x: 0, y: 0, delta: wheel });
         }
@@ -98,7 +120,7 @@ impl Seat {
     /// fresh leaf TDs or a successful resume acknowledgement; do not leave a
     /// repeating key active across reset or drop a pointer release under load.
     pub fn release_reset_hid(&mut self,keyboard:bool,mouse:bool,end:u64)->Result<(),dross_rt::Error> {
-        if keyboard {self.held=None;self.pending_keyboard=None;}
+        if keyboard {self.held=None;self.modifiers=0;self.pending_keyboard=None;}
         for input in [keyboard.then_some(Input::KeyboardState{modifiers:0,keys:[0;6]}),
             mouse.then_some(Input::Pointer{x:self.x,y:self.y,down:false})].into_iter().flatten() {
             let bytes=Packet::new(0,0,Message::Input(input)).encode().map_err(|_|dross_rt::Error::InvalidArgs)?;
@@ -129,10 +151,10 @@ impl Seat {
     pub fn repeat(&mut self) -> Option<u64> {
         self.flush_keyboard();
         let now=sys::clock();
-        if let Some((key,mods,at))=self.held {
-            if now>=at { self.send(Input::Key { key,mods }); self.held=Some((key,mods,now+REPEAT_EVERY_NS)); }
+        if let Some((usage,at))=self.held {
+            if now>=at { self.send_key(usage,KeyState::Repeat); self.held=Some((usage,now+REPEAT_EVERY_NS)); }
         }
-        let repeat=self.held.map(|(..,at)|at);
+        let repeat=self.held.map(|(_,at)|at);
         match (repeat,self.pending_keyboard.is_some() || self.pending_gamepad.is_some()) {
             (Some(at),true)=>Some(at.min(now+1_000_000)),
             (None,true)=>Some(now+1_000_000),
@@ -142,53 +164,7 @@ impl Seat {
 
 }
 
-fn mods(m: u8) -> Mods {
-    // Left and right Ctrl, Shift, Alt, GUI.
-    let mut v = 0;
-    if m & 0x11 != 0 {
-        v |= Mods::CTRL;
-    }
-    if m & 0x22 != 0 {
-        v |= Mods::SHIFT;
-    }
-    if m & 0x44 != 0 {
-        v |= Mods::ALT;
-    }
-    if m & 0x88 != 0 {
-        v |= Mods::SUPER;
-    }
-    Mods(v)
-}
-
-/// A HID keyboard usage on a US layout.
-fn key(k: u8, shift: bool) -> Option<Key> {
-    const DIGITS: &[u8; 10] = b"1234567890";
-    const SHIFTED_DIGITS: &[u8; 10] = b"!@#$%^&*()";
-    // Usages 0x2d-0x38: - = [ ] \ (non-US #) ; ' ` , . /
-    const PUNCT: &[u8; 12] = b"-=[]\\\\;'`,./";
-    const SHIFTED_PUNCT: &[u8; 12] = b"_+{}||:\"~<>?";
-    let c = |b: u8| Some(Key::Character(b as char));
-    match k {
-        0x04..=0x1d => {
-            let l = b'a' + k - 0x04;
-            c(if shift { l.to_ascii_uppercase() } else { l })
-        }
-        0x1e..=0x27 => c(if shift { SHIFTED_DIGITS } else { DIGITS }[(k - 0x1e) as usize]),
-        0x28 | 0x58 => Some(Key::Enter),
-        0x29 => Some(Key::Escape),
-        0x2a => Some(Key::Backspace),
-        0x2b => Some(Key::Tab),
-        0x2c => c(b' '),
-        0x2d..=0x38 => c(if shift { SHIFTED_PUNCT } else { PUNCT }[(k - 0x2d) as usize]),
-        0x4a => Some(Key::Home),
-        0x4b => Some(Key::PageUp),
-        0x4c => Some(Key::Delete),
-        0x4d => Some(Key::End),
-        0x4e => Some(Key::PageDown),
-        0x4f => Some(Key::Right),
-        0x50 => Some(Key::Left),
-        0x51 => Some(Key::Down),
-        0x52 => Some(Key::Up),
-        _ => None,
-    }
+/// A key, as opposed to no key or a report that too many are down.
+fn usable(k: u8) -> bool {
+    (4..=0xdf).contains(&k)
 }

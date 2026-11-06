@@ -593,20 +593,20 @@ fn indexed(n: usize) -> u32 {
     }
 }
 
-/// VT-style input encoding, usable with a PTY or a native channel byte stream.
+/// VT-style input encoding, usable with a PTY or a native channel byte stream. Empty if the key means nothing to a
+/// terminal, such as a modifier key, or a letter with Ctrl or Alt that isn't Latin.
 pub fn encode_key(key: Key, mods: Mods) -> Vec<u8> {
     let mut out = Vec::new();
-    if mods.has(Mods::ALT) {
-        out.push(27);
-    }
     match key {
-        Key::Character(c) if mods.has(Mods::CTRL) && c.is_ascii() => {
-            let c = c.to_ascii_uppercase() as u8;
-            if (b'@'..=b'_').contains(&c) {
-                out.push(c & 31);
+        Key::Character(c) if mods.has(Mods::CTRL) => {
+            if c.is_ascii() {
+                let c = c.to_ascii_uppercase() as u8;
+                if (b'@'..=b'_').contains(&c) {
+                    out.push(c & 31);
+                }
             }
         }
-        Key::Character(c) => {
+        Key::Character(c) if !mods.has(Mods::ALT) || c.is_ascii() => {
             let mut bytes = [0; 4];
             out.extend_from_slice(c.encode_utf8(&mut bytes).as_bytes());
         }
@@ -614,6 +614,7 @@ pub fn encode_key(key: Key, mods: Mods) -> Vec<u8> {
             Key::Enter => b"\r",
             Key::Backspace => b"\x7f",
             Key::Delete => b"\x1b[3~",
+            Key::Insert => b"\x1b[2~",
             Key::Left => b"\x1b[D",
             Key::Right => b"\x1b[C",
             Key::Up => b"\x1b[A",
@@ -624,8 +625,23 @@ pub fn encode_key(key: Key, mods: Mods) -> Vec<u8> {
             Key::Escape => b"\x1b",
             Key::PageUp => b"\x1b[5~",
             Key::PageDown => b"\x1b[6~",
+            Key::Function(1) => b"\x1bOP",
+            Key::Function(2) => b"\x1bOQ",
+            Key::Function(3) => b"\x1bOR",
+            Key::Function(4) => b"\x1bOS",
+            Key::Function(5) => b"\x1b[15~",
+            Key::Function(6) => b"\x1b[17~",
+            Key::Function(7) => b"\x1b[18~",
+            Key::Function(8) => b"\x1b[19~",
+            Key::Function(9) => b"\x1b[20~",
+            Key::Function(10) => b"\x1b[21~",
+            Key::Function(11) => b"\x1b[23~",
+            Key::Function(12) => b"\x1b[24~",
             _ => b"",
         }),
+    }
+    if mods.has(Mods::ALT) && !out.is_empty() {
+        out.insert(0, 27);
     }
     out
 }

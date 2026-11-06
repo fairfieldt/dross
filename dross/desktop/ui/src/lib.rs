@@ -23,7 +23,7 @@ include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 pub use backend::{Backend, BackendError, BackendEvent, Headless};
 pub use file_dialog::{FileChoice, FileDialog, FileEntry};
 pub use oscar_desktop::canvas::Rect;
-pub use oscar_desktop::protocol::{Input, Key, Mods};
+pub use oscar_desktop::protocol::{ContentType, Input, Key, KeyState, Mods, Preedit, PreeditSegment, TextState};
 pub use oscar_intl::{Dir, Intl, Msg};
 pub use oscar_text::TextSystem;
 pub use paint::PaintCx;
@@ -32,5 +32,5 @@ pub use tree::{AnyId, Id};
 pub use ui::{AnyWindow, Event, Info, Ui, UiOptions};
 pub use widget::{
     Action, Anchor, Container, Cx, DefaultRole, Handled, InputEvent, Proposal, Role, Semantics, Size,
-    Widget,
+    TextInput, Widget,
 };

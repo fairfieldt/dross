@@ -132,10 +132,7 @@ fn main() -> Result<()> {
         let packet = Packet::new(
             0,
             0,
-            Message::Input(Input::Key {
-                key: Key::Character('x'),
-                mods: Mods(0),
-            }),
+            Message::Input(Input::press(Key::Character('x'), Mods(0))),
         );
         native(sys::channel_write(
             input,

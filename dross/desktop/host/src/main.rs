@@ -1,11 +1,9 @@
 //! Host seat/display adapter. Protocol serialization is used even in this process.
-use minifb::{
-    InputCallback, Key as HostKey, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions,
-};
+use minifb::{Key as HostKey, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use oscar_desktop::{
     app::{HEIGHT, Trash, WIDTH},
     canvas::Canvas,
-    protocol::{Input, Key, Mods, Packet},
+    protocol::{Input, KeyState, Packet},
     server::{Delivery, Server},
     shell::Environment,
 };
@@ -14,7 +12,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver},
 };
 
 struct Files {
@@ -103,15 +101,6 @@ fn ppm(canvas: &Canvas, path: &str) -> std::io::Result<()> {
     }
     file.flush()
 }
-struct TextInput(SyncSender<char>);
-impl InputCallback for TextInput {
-    fn add_char(&mut self, c: u32) {
-        if let Some(c) = char::from_u32(c).filter(|c| !c.is_control()) {
-            let _ = self.0.try_send(c);
-        }
-    }
-}
-
 struct Pty {
     input: Box<dyn Write + Send>,
     output: Receiver<Vec<u8>>,
@@ -218,18 +207,25 @@ fn main() {
     let mut window =
         Window::new("Oscar", 1024, 768, WindowOptions::default()).expect("open display");
     window.set_target_fps(60);
-    let (tx, chars) = mpsc::sync_channel(256);
-    window.set_input_callback(Box::new(TextInput(tx)));
     let mut last_pointer = (-1, -1, false);
     while window.is_open() && !app.closed {
-        let mut mods = Mods::default();
-        for (left, right, flag) in [
-            (HostKey::LeftShift, HostKey::RightShift, Mods::SHIFT),
-            (HostKey::LeftCtrl, HostKey::RightCtrl, Mods::CTRL),
-            (HostKey::LeftAlt, HostKey::RightAlt, Mods::ALT),
-        ] {
-            if window.is_key_down(left) || window.is_key_down(right) {
-                mods.0 |= flag;
+        // A keyboard report's modifier byte.
+        let mut modifiers = 0;
+        for (bit, key) in [
+            HostKey::LeftCtrl,
+            HostKey::LeftShift,
+            HostKey::LeftAlt,
+            HostKey::LeftSuper,
+            HostKey::RightCtrl,
+            HostKey::RightShift,
+            HostKey::RightAlt,
+            HostKey::RightSuper,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if window.is_key_down(key) {
+                modifiers |= 1 << bit;
             }
         }
         let mut inputs = Vec::new();
@@ -244,34 +240,16 @@ fn main() {
                 last_pointer = p;
             }
         }
-        for c in chars.try_iter().take(256) {
-            if !mods.has(Mods::CTRL) {
-                inputs.push(Input::Key {
-                    key: Key::Character(c),
-                    mods,
-                });
-            }
-        }
-        for key in window.get_keys_pressed(KeyRepeat::Yes) {
-            let key = match key {
-                HostKey::Enter => Some(Key::Enter),
-                HostKey::Backspace => Some(Key::Backspace),
-                HostKey::Delete => Some(Key::Delete),
-                HostKey::Left => Some(Key::Left),
-                HostKey::Right => Some(Key::Right),
-                HostKey::Up => Some(Key::Up),
-                HostKey::Down => Some(Key::Down),
-                HostKey::Home => Some(Key::Home),
-                HostKey::End => Some(Key::End),
-                HostKey::Tab => Some(Key::Tab),
-                HostKey::Escape => Some(Key::Escape),
-                HostKey::PageUp => Some(Key::PageUp),
-                HostKey::PageDown => Some(Key::PageDown),
-                k if mods.has(Mods::CTRL) => ctrl_character(k).map(Key::Character),
-                _ => None,
-            };
-            if let Some(key) = key {
-                inputs.push(Input::Key { key, mods });
+        // Like any seat, this says which keys moved, and the window server's layout says what they mean.
+        let pressed = window.get_keys_pressed(KeyRepeat::No);
+        let held = window.get_keys_pressed(KeyRepeat::Yes);
+        let released = window.get_keys_released();
+        let moved = pressed.iter().map(|key| (*key, KeyState::Press))
+            .chain(held.iter().filter(|key| !pressed.contains(key)).map(|key| (*key, KeyState::Repeat)))
+            .chain(released.iter().map(|key| (*key, KeyState::Release)));
+        for (key, state) in moved {
+            if let Some(usage) = usage(key) {
+                inputs.push(Input::SeatKey { usage, state, modifiers });
             }
         }
         for input in inputs {
@@ -303,37 +281,66 @@ fn main() {
     let close = app.close_packet();
     dispatch(&mut server, &mut app, &mut env, close);
 }
-fn ctrl_character(key: HostKey) -> Option<char> {
-    // minifb reports control keys separately from its text callback.
-    Some(match key {
-        HostKey::A => 'a',
-        HostKey::B => 'b',
-        HostKey::C => 'c',
-        HostKey::D => 'd',
-        HostKey::E => 'e',
-        HostKey::F => 'f',
-        HostKey::G => 'g',
-        HostKey::H => 'h',
-        HostKey::I => 'i',
-        HostKey::J => 'j',
-        HostKey::K => 'k',
-        HostKey::L => 'l',
-        HostKey::M => 'm',
-        HostKey::N => 'n',
-        HostKey::O => 'o',
-        HostKey::P => 'p',
-        HostKey::Q => 'q',
-        HostKey::R => 'r',
-        HostKey::S => 's',
-        HostKey::T => 't',
-        HostKey::U => 'u',
-        HostKey::V => 'v',
-        HostKey::W => 'w',
-        HostKey::X => 'x',
-        HostKey::Y => 'y',
-        HostKey::Z => 'z',
-        _ => return None,
-    })
+/// A host key as a USB HID keyboard usage.
+fn usage(key: HostKey) -> Option<u8> {
+    use HostKey::*;
+    const LETTERS: [HostKey; 26] = [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z];
+    const DIGITS: [HostKey; 10] = [Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9, Key0];
+    const PAD: [HostKey; 10] = [NumPad1, NumPad2, NumPad3, NumPad4, NumPad5, NumPad6, NumPad7, NumPad8, NumPad9, NumPad0];
+    const FUNCTION: [HostKey; 12] = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+    let within = |keys: &[HostKey], first: u8| keys.iter().position(|k| *k == key).map(|at| first + at as u8);
+    within(&LETTERS, 0x04)
+        .or_else(|| within(&DIGITS, 0x1e))
+        .or_else(|| within(&PAD, 0x59))
+        .or_else(|| within(&FUNCTION, 0x3a))
+        .or(Some(match key {
+            Enter => 0x28,
+            Escape => 0x29,
+            Backspace => 0x2a,
+            Tab => 0x2b,
+            Space => 0x2c,
+            Minus => 0x2d,
+            Equal => 0x2e,
+            LeftBracket => 0x2f,
+            RightBracket => 0x30,
+            Backslash => 0x31,
+            Semicolon => 0x33,
+            Apostrophe => 0x34,
+            Backquote => 0x35,
+            Comma => 0x36,
+            Period => 0x37,
+            Slash => 0x38,
+            CapsLock => 0x39,
+            ScrollLock => 0x47,
+            Pause => 0x48,
+            Insert => 0x49,
+            Home => 0x4a,
+            PageUp => 0x4b,
+            Delete => 0x4c,
+            End => 0x4d,
+            PageDown => 0x4e,
+            Right => 0x4f,
+            Left => 0x50,
+            Down => 0x51,
+            Up => 0x52,
+            NumLock => 0x53,
+            NumPadSlash => 0x54,
+            NumPadAsterisk => 0x55,
+            NumPadMinus => 0x56,
+            NumPadPlus => 0x57,
+            NumPadEnter => 0x58,
+            NumPadDot => 0x63,
+            Menu => 0x65,
+            LeftCtrl => 0xe0,
+            LeftShift => 0xe1,
+            LeftAlt => 0xe2,
+            LeftSuper => 0xe3,
+            RightCtrl => 0xe4,
+            RightShift => 0xe5,
+            RightAlt => 0xe6,
+            RightSuper => 0xe7,
+            _ => return None,
+        }))
 }
 
 #[cfg(test)]

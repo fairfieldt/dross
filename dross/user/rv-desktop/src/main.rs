@@ -10,7 +10,10 @@ use dross_rt::{
     bootstrap::{self, Builder},
     println, sys,
 };
-use oscar_desktop::protocol::{Input, Key, Message, Mods, Packet};
+use oscar_desktop::{
+    keyboard::ascii_key,
+    protocol::{Input, KeyState, Message, Packet},
+};
 use oscar_desktop_native::window::Window;
 dross_rt::main!(main);
 const WINDOWD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_WINDOWD"));
@@ -213,7 +216,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
     // Native USB and the granted UART both feed the existing seat channel.
-    // Ctrl-D exits the supervisor; other ASCII input uses the existing seat ABI.
+    // Ctrl-D exits the supervisor; other ASCII input presses the key that types it.
     if !headless {
         let mut uart = Uart::new(resources);
         let mut usb = resources.dma.map(|_| {
@@ -243,15 +246,11 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                     stop = true;
                     break;
                 }
-                if let Some(key) = match byte {
-                    b'\r' | b'\n' => Some(Key::Enter),
-                    8 | 127 => Some(Key::Backspace),
-                    b'\t' => Some(Key::Tab),
-                    27 => Some(Key::Escape),
-                    32..=126 => Some(Key::Character(byte as char)),
-                    _ => None,
-                } {
-                    send_input(input, Input::Key { key, mods: Mods(0) });
+                if let Some((usage, shift)) = ascii_key(byte) {
+                    let modifiers = if shift { 0x02 } else { 0 };
+                    for state in [KeyState::Press, KeyState::Release] {
+                        send_input(input, Input::SeatKey { usage, state, modifiers });
+                    }
                 }
             }
             if bits != 0 {

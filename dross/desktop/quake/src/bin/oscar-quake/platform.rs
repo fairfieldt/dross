@@ -59,6 +59,11 @@ impl Platform {
                     self.translator.focus(focused);
                 }
                 Ok(Some(WindowEvent::Input(input))) => self.input(input),
+                Ok(Some(WindowEvent::Text(text))) => {
+                    for character in text.chars() {
+                        self.translator.character(character);
+                    }
+                }
                 Ok(_) => {}
                 Err(Error::ShouldWait | Error::TimedOut) => break,
                 Err(_) => {
@@ -72,12 +77,11 @@ impl Platform {
     fn input(&mut self, input: Input) {
         match input {
             Input::KeyboardState { modifiers, keys } => self.translator.keyboard(modifiers, keys),
-            Input::Key { key: Key::Character(character), mods } if !mods.shortcut() => self.translator.character(character),
             Input::Pointer { x, y, down } => self.translator.pointer(x, y, down),
             Input::SecondaryPress { x, y } => self.translator.secondary_press(x, y),
             Input::Wheel { delta, .. } => self.translator.wheel(delta),
             Input::Gamepad { buttons, axes } => self.translator.gamepad_report(buttons, axes),
-            Input::Key { .. } => {}
+            Input::Key { .. } | Input::SeatKey { .. } => {}
         }
     }
 }

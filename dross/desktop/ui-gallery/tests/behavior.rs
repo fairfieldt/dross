@@ -47,10 +47,10 @@ fn opened(locale: &str) -> (Ui<Headless>, Form) {
     (ui, form)
 }
 fn key(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key {
-        key,
-        mods: Mods::default(),
-    });
+    match key {
+        Key::Character(c) => ui.type_text(c.encode_utf8(&mut [0; 4])),
+        _ => ui.input(Input::press(key, Mods::default())),
+    }
 }
 /// Runs until idle and returns every event that came out.
 fn drain(ui: &mut Ui<Headless>) -> Vec<Event> {
@@ -115,10 +115,7 @@ fn tab_visits_controls_in_order_and_wraps() {
             "File name"
         ]
     );
-    ui.input(Input::Key {
-        key: Key::Tab,
-        mods: Mods(Mods::SHIFT),
-    });
+    ui.input(Input::press(Key::Tab, Mods(Mods::SHIFT)));
     assert_eq!(focused_role(&mut ui).unwrap().1, "Save");
 }
 
@@ -513,10 +510,7 @@ fn enter_submits_when_asked_and_shift_enter_makes_a_line() {
     ui.frame().unwrap();
     ui.focus(area);
     type_text(&mut ui, "a");
-    ui.input(Input::Key {
-        key: Key::Enter,
-        mods: Mods(Mods::SHIFT),
-    });
+    ui.input(Input::press(Key::Enter, Mods(Mods::SHIFT)));
     type_text(&mut ui, "b");
     drain(&mut ui);
     assert_eq!(ui.get(area).unwrap().text(), "a\nb");
@@ -621,13 +615,10 @@ fn an_input_flood_still_paints() {
     drain(&mut ui);
     let frames = ui.backend().frames;
     for _ in 0..500 {
-        let input = Input::Key {
-            key: Key::Character('x'),
-            mods: Mods::default(),
-        };
-        ui.backend_mut()
-            .pending
-            .push_back(BackendEvent::Input(input));
+        let input = Input::press(Key::Character('x'), Mods::default());
+        let pending = &mut ui.backend_mut().pending;
+        pending.push_back(BackendEvent::Input(input));
+        pending.push_back(BackendEvent::Text("x".into()));
     }
     // The application only ever sees Changed; frames must still go out along the way.
     let mut changes = 0;
@@ -648,14 +639,8 @@ fn events_keep_their_order_with_input() {
     let (mut ui, form) = opened("en");
     ui.focus(form.long);
     drain(&mut ui);
-    let enter = Input::Key {
-        key: Key::Enter,
-        mods: Mods::default(),
-    };
-    let tab = Input::Key {
-        key: Key::Tab,
-        mods: Mods::default(),
-    };
+    let enter = Input::press(Key::Enter, Mods::default());
+    let tab = Input::press(Key::Tab, Mods::default());
     ui.backend_mut()
         .pending
         .push_back(BackendEvent::Input(enter));
@@ -845,7 +830,7 @@ mod controls {
         (ui, area)
     }
     fn ctrl(ui: &mut Ui<Headless>, c: char) {
-        ui.input(Input::Key { key: Key::Character(c), mods: Mods(Mods::CTRL) });
+        ui.input(Input::press(Key::Character(c), Mods(Mods::CTRL)));
     }
 
     #[test]
@@ -1026,7 +1011,7 @@ fn a_list_chooses_rows_by_click_and_arrow_but_never_headings() {
     click(&mut ui, rect.y + 34);
     assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(id, 1) if *id == list)));
     // Down skips the next heading and wraps past the first.
-    let press = |ui: &mut Ui<Headless>, key| ui.input(Input::Key { key, mods: Mods::default() });
+    let press = |ui: &mut Ui<Headless>, key| ui.input(Input::press(key, Mods::default()));
     press(&mut ui, Key::Down);
     assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(_, 3))));
     press(&mut ui, Key::Down);
@@ -1166,7 +1151,7 @@ fn copy_and_paste_go_through_the_window_server() {
     let field = ui.add(root, TextArea::field().label(m::name()));
     ui.frame().unwrap();
     ui.focus(field);
-    let super_key = |c| Input::Key { key: Key::Character(c), mods: Mods(Mods::SUPER) };
+    let super_key = |c| Input::press(Key::Character(c), Mods(Mods::SUPER));
     ui.input(super_key('v'));
     // It arrives later, as the answer to the request.
     assert_eq!(ui.get(field).unwrap().text(), "");

@@ -13,7 +13,10 @@ use dross_rt::{
     owned::OwnedHandle,
     println, sys,
 };
-use oscar_desktop::protocol::{Input, Key, MAX_PACKET, Message, Mods, Packet};
+use oscar_desktop::{
+    keyboard::ascii_key,
+    protocol::{Input, KeyState, MAX_PACKET, Message, Packet},
+};
 use oscar_desktop_native::session_check::{self as proof, Check};
 use session_diagnostic::{Diagnostic, Site, Snapshot};
 dross_rt::main!(main);
@@ -64,18 +67,16 @@ fn read(channel: Handle, bytes: &mut [u8]) -> Result<usize, Error> {
 }
 fn keys(queue: &mut Queue, bytes: &[u8]) -> Result<(), Error> {
     for &byte in bytes {
-        let key = if byte == b'\r' {
-            Key::Enter
-        } else if byte.is_ascii() {
-            Key::Character(byte as char)
-        } else {
-            return Err(Error::InvalidArgs);
-        };
-        queue.push(
-            Packet::new(0, 0, Message::Input(Input::Key { key, mods: Mods(0) }))
-                .encode()
-                .map_err(|_| Error::InvalidArgs)?,
-        )?;
+        let (usage, shift) = ascii_key(byte).ok_or(Error::InvalidArgs)?;
+        let modifiers = if shift { 0x02 } else { 0 };
+        for state in [KeyState::Press, KeyState::Release] {
+            let input = Input::SeatKey { usage, state, modifiers };
+            queue.push(
+                Packet::new(0, 0, Message::Input(input))
+                    .encode()
+                    .map_err(|_| Error::InvalidArgs)?,
+            )?;
+        }
     }
     Ok(())
 }

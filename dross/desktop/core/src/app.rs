@@ -2,7 +2,8 @@
 //! Both adapters send these pixels over the protocol; neither borrows server state.
 use crate::{
     canvas::{CHAR_H, Canvas, Rect, char_w},
-    protocol::{Fault, HEADER, Input, Key, MAX_PACKET, MAX_TEXT, Message, Mods, Packet},
+    keyboard::latin_fallback,
+    protocol::{Fault, HEADER, Input, Key, KeyState, MAX_PACKET, MAX_TEXT, Message, Mods, Packet},
     shell::{Environment, Shell},
     terminal::Terminal,
     ui::{Row, Theme, Ui, bevel},
@@ -102,6 +103,7 @@ impl Trash {
                 }
             }
             Message::Input(input) => self.input(input, env),
+            Message::Text(text) => self.text(&text, env),
             Message::FrameDone if p.serial == self.serial => self.in_flight = false,
             Message::CloseRequested => self.closed = true,
             Message::Closed => self.closed = true,
@@ -118,7 +120,20 @@ impl Trash {
                 self.ui.clear_focus();
             }
         }
-        if let Input::Key { key, mods } = input {
+        if let Input::Key {
+            usage,
+            logical,
+            state: KeyState::Press | KeyState::Repeat,
+            mods,
+        } = input
+        {
+            // A shortcut works on a layout whose letters aren't Latin.
+            let key = match logical {
+                Key::Character(_) if mods.has(Mods::CTRL) || mods.has(Mods::ALT) => {
+                    latin_fallback(usage, logical, mods).unwrap_or(logical)
+                }
+                _ => logical,
+            };
             if key == Key::Tab && mods.has(Mods::CTRL) {
                 self.terminal_focus = !self.terminal_focus;
             } else if key == Key::PageUp {
@@ -126,6 +141,8 @@ impl Trash {
             } else if key == Key::PageDown {
                 self.terminal
                     .scroll_view(-(self.terminal.rows() as i32 / 2));
+            } else if matches!(key, Key::Character(_)) && !mods.shortcut() && !mods.has(Mods::ALT) {
+                // What it types comes as text.
             } else if self.terminal_focus {
                 if self.external {
                     let bytes = crate::terminal::encode_key(key, mods);
@@ -147,6 +164,21 @@ impl Trash {
         self.dirty = true;
         if self.shell.exited {
             self.closed = true;
+        }
+    }
+    /// What the user typed.
+    pub fn text(&mut self, text: &str, env: &mut impl Environment) {
+        if self.terminal_focus {
+            if self.external {
+                if self.pending_input.len() + text.len() <= MAX_TEXT {
+                    self.pending_input.extend_from_slice(text.as_bytes());
+                }
+                self.terminal.scroll_view(-10000);
+            } else {
+                self.shell.text(text, &mut self.terminal);
+            }
+            self.paint(None, env);
+            self.dirty = true;
         }
     }
     pub fn command(&mut self, command: &str, env: &mut impl Environment) {

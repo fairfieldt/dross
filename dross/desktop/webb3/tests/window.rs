@@ -109,9 +109,7 @@ fn shown_pictures(ui: &Ui<Headless>, app: &App) -> Vec<String> {
     ui.get(app.transcript()).unwrap().pictures().into_iter().map(|p| p.0).collect()
 }
 fn type_text(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key { key: Key::Character(c), mods: Mods::default() });
-    }
+    ui.type_text(text);
 }
 fn menu_with(ui: &mut Ui<Headless>, row: &str) -> oscar_ui::AnyId {
     ui.describe().into_iter().find(|i| i.role == Role::Menu && i.name.lines().any(|l| l == row)).expect(row).id
@@ -683,7 +681,7 @@ fn a_table_and_emoji_in_a_message_read_as_they_should() {
     let (name, one) = (document.text_rect("Name").unwrap(), document.text_rect("one").unwrap());
     assert!(one.y - name.y <= 26, "{name:?} {one:?}");
     ui.focus(info.id);
-    ui.input(Input::Key { key: Key::Character('a'), mods: Mods(Mods::CTRL) });
-    ui.input(Input::Key { key: Key::Character('c'), mods: Mods(Mods::CTRL) });
+    ui.input(Input::press(Key::Character('a'), Mods(Mods::CTRL)));
+    ui.input(Input::press(Key::Character('c'), Mods(Mods::CTRL)));
     assert!(ui.clipboard().ends_with("Done ✅\n\nName\tResult\none\tok → yes"), "{:?}", ui.clipboard());
 }

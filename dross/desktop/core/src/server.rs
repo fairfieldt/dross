@@ -2,7 +2,12 @@
 //! transport, never accepted from a client packet. Surfaces belong to that ID.
 use crate::{
     canvas::{Canvas, Clipped, Painter, Rect},
-    protocol::{Fault, Input, Key, MAX_DIMENSION, Message, Mods, Packet},
+    composer::{Composed, TestComposer},
+    keyboard::Keyboard,
+    protocol::{
+        ContentType, Fault, Input, Key, KeyState, MAX_DIMENSION, Message, Mods, Packet, Preedit,
+        TextState,
+    },
     ui::Theme,
 };
 use alloc::{string::String, vec, vec::Vec};
@@ -56,6 +61,8 @@ struct Window {
     wanted: Option<(u32, u32)>,
     /// Where the frame's right edge stays while its left edge is dragged.
     right_edge: Option<i32>,
+    /// What its focused control wants from the keyboard.
+    text: TextState,
 }
 impl Window {
     /// The pixels this window may hold, counting a surface it's been offered.
@@ -244,6 +251,11 @@ impl Cursor {
     }
 }
 
+/// Whether a control with this state takes composition. A password or a number is typed as it is.
+fn composes(state: TextState) -> bool {
+    state.enabled && state.content_type == ContentType::Text
+}
+
 /// What this pointer shape touches at this position.
 fn pointer_area((x, y): (i32, i32), cursor: Cursor) -> Rect {
     let (hot_x, hot_y, rows, _) = cursor.shape();
@@ -299,6 +311,10 @@ pub struct Server {
     screen_valid: bool,
     keyboard: (u8, [u8; 6]),
     gamepad: Option<Input>,
+    layout: Keyboard,
+    composer: TestComposer,
+    /// Keys held whose press this server took, so that their releases aren't heard either.
+    taken: Vec<u8>,
 }
 impl Server {
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
@@ -328,7 +344,18 @@ impl Server {
             screen_valid: false,
             keyboard: (0, [0; 6]),
             gamepad: None,
+            layout: Keyboard::default(),
+            composer: TestComposer::default(),
+            taken: Vec::new(),
         })
+    }
+    /// Uses these keyboard layouts, named and separated by commas. Super-Shift-Space goes from one to the next.
+    pub fn set_layouts(&mut self, names: &str) {
+        self.layout.set_layouts(names);
+    }
+    /// What a window's focused control last said it wants from the keyboard.
+    pub fn text_state(&self, id: u32) -> Option<TextState> {
+        self.windows.iter().find(|w| w.id == id).map(|w| w.text)
     }
     /// Allows more window pixels in total, for a server whose memory isn't the runtime's fixed heap.
     pub fn set_total_pixels(&mut self, pixels: usize) {
@@ -404,7 +431,13 @@ impl Server {
             return;
         }
         self.may_paste = false;
+        self.layout.forget_dead();
+        // What's being composed goes to the window it was for, if that's still there.
+        let composed = self.composer.finish();
         if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
+            if let Some(text) = composed {
+                out.push(Self::delivery(w, 0, Message::Text(text)));
+            }
             out.push(Self::delivery(w, 0, Message::Focus(false)));
         }
         self.damage_window(self.focus);
@@ -528,6 +561,7 @@ impl Server {
                 offered: None,
                 wanted: None,
                 right_edge: None,
+                text: TextState::default(),
             });
             out.push(Self::delivery(
                 self.windows.last().unwrap(),
@@ -593,6 +627,15 @@ impl Server {
                 w.min_size = Some((min_width, min_height));
                 let area = w.area();
                 self.add_damage(area);
+            }
+            Message::TextState(state) => {
+                w.text = state;
+                // Anything on its way when the control stopped wanting it is taken back.
+                let composing = self.focus == Some(w.id) && self.composer.is_composing();
+                if composing && !composes(state) {
+                    self.composer.finish();
+                    out.push(Self::delivery(w, 0, Message::Preedit(Preedit::default())));
+                }
             }
             Message::Close => {
                 out.push(Self::delivery(w, p.serial, Message::Closed));
@@ -762,6 +805,99 @@ impl Server {
         }
         out
     }
+    /// Keys the window server keeps for itself: true if this was one.
+    fn window_key(&mut self, key: Key, state: KeyState, mods: Mods, out: &mut Vec<Delivery>) -> bool {
+        match key {
+            Key::Tab if mods.has(Mods::ALT) => {
+                if self.windows.len() > 1 {
+                    let w = self.windows.remove(0);
+                    let id = w.id;
+                    self.windows.push(w);
+                    self.damage_window(Some(id));
+                    self.set_focus(Some(id), out);
+                }
+            }
+            // Super-Shift-Space goes on to the next keyboard layout.
+            Key::Character(' ') if mods.has(Mods::SUPER) && mods.has(Mods::SHIFT) => {
+                if state == KeyState::Press {
+                    if let Some(text) = self.composer.finish()
+                        && let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus)
+                    {
+                        out.push(Self::delivery(w, 0, Message::Text(text)));
+                    }
+                    self.layout.next_layout();
+                }
+            }
+            // Super-Space opens the launcher, when a launcher is listening.
+            Key::Character(' ') if mods.has(Mods::SUPER) && self.launcher => {
+                self.launcher_wanted |= state == KeyState::Press;
+            }
+            _ => return false,
+        }
+        true
+    }
+    /// Whether the test composer takes this key from the focused window's control.
+    fn composing_key(&mut self, usage: u8, key: Key, state: KeyState, mods: Mods, out: &mut Vec<Delivery>) -> bool {
+        let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) else {
+            return false;
+        };
+        if !self.layout.layout().composes || !composes(w.text) {
+            return false;
+        }
+        // A held key the composer took has nothing more to do once the composition is over.
+        if state == KeyState::Repeat && self.taken.contains(&usage) && !self.composer.is_composing() {
+            return true;
+        }
+        match self.composer.key(key, mods) {
+            Composed::Pass => false,
+            Composed::Update(preedit) => {
+                out.push(Self::delivery(w, 0, Message::Preedit(preedit)));
+                true
+            }
+            Composed::Commit(text) => {
+                out.push(Self::delivery(w, 0, Message::Text(text)));
+                true
+            }
+            Composed::CommitAndPass(text) => {
+                out.push(Self::delivery(w, 0, Message::Text(text)));
+                false
+            }
+        }
+    }
+    /// A key, as the layout makes it out: the window server's own, the composer's, or the focused window's.
+    fn key(&mut self, usage: u8, key: Key, state: KeyState, mods: Mods, text: Option<String>, out: &mut Vec<Delivery>) {
+        if state == KeyState::Press {
+            self.taken.retain(|held| *held != usage);
+        }
+        if state == KeyState::Release {
+            if self.taken.contains(&usage) {
+                self.taken.retain(|held| *held != usage);
+                return;
+            }
+        } else if self.window_key(key, state, mods, out) || self.composing_key(usage, key, state, mods, out) {
+            if state == KeyState::Press {
+                self.taken.push(usage);
+            }
+            return;
+        }
+        if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
+            out.push(Self::delivery(
+                w,
+                0,
+                Message::Input(Input::Key {
+                    usage,
+                    logical: key,
+                    state,
+                    mods,
+                }),
+            ));
+            if let Some(text) = text {
+                out.push(Self::delivery(w, 0, Message::Text(text)));
+            }
+            // A release is the same user action as its press.
+            self.may_paste |= state != KeyState::Release;
+        }
+    }
     /// Only the trusted seat backend calls this, never an application connection.
     pub fn input(&mut self, input: Input) -> Vec<Delivery> {
         let mut out = Vec::new();
@@ -780,29 +916,23 @@ impl Server {
             self.gamepad = Some(input);
         }
         match input {
-            Input::Key {
-                key: Key::Tab,
-                mods,
-            } if mods.has(Mods::ALT) => {
-                if self.windows.len() > 1 {
-                    let w = self.windows.remove(0);
-                    let id = w.id;
-                    self.windows.push(w);
-                    self.damage_window(Some(id));
-                    self.set_focus(Some(id), &mut out);
-                }
+            Input::SeatKey {
+                usage,
+                state,
+                modifiers,
+            } => {
+                let typed = self.layout.key(usage, state, modifiers);
+                self.key(usage, typed.key, state, typed.mods, typed.text, &mut out);
             }
-            // Super-Space opens the launcher, when a launcher is listening.
             Input::Key {
-                key: Key::Character(' '),
+                usage,
+                logical,
+                state,
                 mods,
-            } if mods.has(Mods::SUPER) && self.launcher => {
-                self.launcher_wanted = true;
-            }
-            Input::Key { .. } | Input::KeyboardState { .. } | Input::Gamepad { .. } => {
+            } => self.key(usage, logical, state, mods, None, &mut out),
+            Input::KeyboardState { .. } | Input::Gamepad { .. } => {
                 if let Some(w) = self.windows.iter().find(|w| Some(w.id) == self.focus) {
                     out.push(Self::delivery(w, 0, Message::Input(input)));
-                    self.may_paste |= matches!(input, Input::Key { .. });
                 }
             }
             // To whatever the pointer is over, focused or not.

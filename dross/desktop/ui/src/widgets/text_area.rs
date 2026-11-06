@@ -1,6 +1,6 @@
 use crate::{
-    Action, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Proposal, Rect, Role,
-    Semantics, Size, Widget,
+    Action, ContentType, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Preedit,
+    PreeditSegment, Proposal, Rect, Role, Semantics, Size, TextInput, Widget,
 };
 use alloc::{string::String, vec::Vec};
 use oscar_text::{EditOp, Editor};
@@ -27,6 +27,13 @@ enum Run {
     None,
     Typing,
     Deleting,
+}
+
+/// What's being composed: its pieces, and what it replaced, as a composition takes over a selection until it's
+/// committed or cancelled.
+struct Composing {
+    segments: Vec<PreeditSegment>,
+    before: Option<Snapshot>,
 }
 
 /// Editable text. Single-line unless given `lines`.
@@ -61,6 +68,9 @@ pub struct TextArea {
     bar_width: u32,
     /// While dragging the scrollbar: where in the thumb the pointer took hold.
     drag: Option<i32>,
+    content_type: ContentType,
+    composing: Option<Composing>,
+    scale: u32,
 }
 impl TextArea {
     /// One line.
@@ -89,6 +99,9 @@ impl TextArea {
             rtl: false,
             bar_width: 0,
             drag: None,
+            content_type: ContentType::Text,
+            composing: None,
+            scale: 1,
         }
     }
     /// Takes all the height offered and scrolls within it, as a document does.
@@ -118,6 +131,11 @@ impl TextArea {
         self.submit_on_enter = true;
         self
     }
+    /// Says what it's for, as a hint to the input method: a password or a number isn't composed.
+    pub fn content_type(mut self, content_type: ContentType) -> Self {
+        self.content_type = content_type;
+        self
+    }
     pub fn max_bytes(mut self, bytes: usize) -> Self {
         self.max_bytes = bytes;
         self
@@ -131,6 +149,7 @@ impl TextArea {
     }
     /// Replaces the text. Call through `Ui::update`.
     pub fn set_text(&mut self, cx: &mut Cx, text: &str) {
+        self.drop_composing(cx);
         let text = fit(text, self.max_bytes, self.multi_line);
         match &mut self.editor {
             Some(editor) => {
@@ -146,6 +165,11 @@ impl TextArea {
         self.run = Run::None;
     }
 
+    /// What's being composed, not yet part of the text.
+    pub fn composing(&self) -> Option<&str> {
+        let editor = self.editor.as_ref()?;
+        editor.raw_text().get(editor.composition()?)
+    }
     /// Whether anything can be undone.
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
@@ -186,6 +210,7 @@ impl TextArea {
     /// Selects these bytes, so that what's typed next replaces them. Call through `Ui::update`.
     pub fn select(&mut self, cx: &mut Cx, range: core::ops::Range<usize>) {
         self.ensure_editor(cx);
+        self.commit_composing(cx);
         if let Some(editor) = &mut self.editor {
             editor.refresh(&mut cx.shared.text);
             editor.select_bytes(&mut cx.shared.text, range.start, range.end);
@@ -240,6 +265,7 @@ impl TextArea {
     }
 
     fn restore(&mut self, cx: &mut Cx, step: Snapshot) {
+        self.drop_composing(cx);
         self.run = Run::None;
         if let Some(editor) = &mut self.editor {
             editor.set_text(&step.text);
@@ -363,7 +389,73 @@ impl TextArea {
         cx.repaint();
     }
 
+    /// Shows what's being composed, in place of what's selected.
+    fn compose(&mut self, cx: &mut Cx, preedit: &Preedit) {
+        if preedit.utf8.is_empty() {
+            self.cancel_composing(cx);
+            return;
+        }
+        let before = match self.composing.take() {
+            Some(composing) => composing.before,
+            None => self
+                .snapshot()
+                .filter(|snapshot| snapshot.start != snapshot.end),
+        };
+        self.composing = Some(Composing {
+            segments: preedit.segments.clone(),
+            before,
+        });
+        if let Some(editor) = &mut self.editor {
+            let cursor = preedit.cursor.map(|at| (at as usize, at as usize));
+            let op = EditOp::Compose {
+                text: &preedit.utf8,
+                cursor,
+            };
+            editor.apply(cx.text_system(), op);
+        }
+        self.edited(cx, false);
+        cx.relayout();
+    }
+    /// Puts the text back as it was before composing began.
+    fn cancel_composing(&mut self, cx: &mut Cx) {
+        let Some(composing) = self.composing.take() else {
+            return;
+        };
+        if let Some(editor) = &mut self.editor {
+            editor.apply(cx.text_system(), EditOp::CancelCompose);
+            if let Some(before) = composing.before {
+                editor.set_text(&before.text);
+                editor.refresh(&mut cx.shared.text);
+                editor.select_bytes(&mut cx.shared.text, before.start, before.end);
+            }
+        }
+        self.edited(cx, false);
+        cx.relayout();
+    }
+    /// Keeps what's being composed as typed text, when the input method hasn't said so itself.
+    fn commit_composing(&mut self, cx: &mut Cx) {
+        let composed = self.editor.as_ref().and_then(|editor| {
+            let range = editor.composition()?;
+            editor.raw_text().get(range).map(String::from)
+        });
+        if self.composing.is_some() {
+            self.cancel_composing(cx);
+            if let Some(text) = composed {
+                self.insert(cx, &text);
+            }
+            cx.end_composition();
+        }
+    }
+    /// Forgets what's being composed, for a change to the whole text.
+    fn drop_composing(&mut self, cx: &mut Cx) {
+        if self.composing.is_some() {
+            self.cancel_composing(cx);
+            cx.end_composition();
+        }
+    }
+
     fn insert(&mut self, cx: &mut Cx, text: &str) {
+        self.commit_composing(cx);
         let Some(editor) = &mut self.editor else {
             return;
         };
@@ -386,6 +478,7 @@ impl TextArea {
     }
 
     fn apply(&mut self, cx: &mut Cx, op: EditOp, changes_text: bool) {
+        self.commit_composing(cx);
         if changes_text {
             self.remember(Run::Deleting);
         } else {
@@ -418,8 +511,13 @@ impl TextArea {
     }
 
     fn key(&mut self, cx: &mut Cx, key: Key, mods: Mods) -> Handled {
+        // Alt with these is the program's, as Back and Forward are in a browser. Ctrl moves by words.
+        if mods.has(Mods::ALT) && matches!(key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End) {
+            return Handled::No;
+        }
         let extend = mods.has(Mods::SHIFT);
-        let word = mods.has(Mods::CTRL) || mods.has(Mods::ALT);
+        let word = mods.has(Mods::CTRL);
+        let word_delete = word || mods.has(Mods::ALT);
         match key {
             Key::Enter => {
                 if self.multi_line && (!self.submit_on_enter || extend) {
@@ -427,14 +525,17 @@ impl TextArea {
                     return Handled::Yes;
                 }
                 if self.submit_on_enter {
-                    let id = cx.id();
-                    cx.emit(Event::Submitted(id));
+                    // Held down, it submits once.
+                    if !cx.key_repeat() {
+                        let id = cx.id();
+                        cx.emit(Event::Submitted(id));
+                    }
                     return Handled::Yes;
                 }
                 return Handled::No;
             }
             Key::Backspace => {
-                let op = if word {
+                let op = if word_delete {
                     EditOp::BackspaceWord
                 } else {
                     EditOp::Backspace
@@ -442,7 +543,7 @@ impl TextArea {
                 self.apply(cx, op, true);
             }
             Key::Delete => {
-                let op = if word {
+                let op = if word_delete {
                     EditOp::DeleteWord
                 } else {
                     EditOp::Delete
@@ -535,6 +636,7 @@ fn fit(text: &str, room: usize, multi_line: bool) -> alloc::borrow::Cow<'_, str>
 impl Widget for TextArea {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.ensure_editor(cx);
+        self.scale = cx.scale();
         self.rtl = cx.direction() == crate::Dir::Rtl;
         self.bar_width = if self.fill { cx.theme().scrollbar } else { 0 };
         let edge = PAD * 2;
@@ -596,6 +698,24 @@ impl Widget for TextArea {
         );
         let ink = cx.ink();
         cx.editor(editor, x, y, ink);
+        // Each piece of a composition gets a line under it, a gap from the next, and the one worked on a thicker line.
+        if let (Some(composing), Some(range)) = (&self.composing, editor.composition()) {
+            let mut at = range.start;
+            for segment in &composing.segments {
+                let end = at + segment.len as usize;
+                let thick = cx.scale() * if segment.emphasis { 2 } else { 1 };
+                for rect in editor.rects(at..end) {
+                    let line = oscar_text::Bounds {
+                        y: rect.y + rect.height as i32 - thick as i32,
+                        width: rect.width.saturating_sub(cx.scale()),
+                        height: thick,
+                        ..rect
+                    };
+                    cx.fill_physical(x, y, line, ink);
+                }
+                at = end;
+            }
+        }
         if cx.focused() || !editor.selection().is_empty() {
             let selection = if cx.focused() {
                 cx.theme().selection
@@ -674,6 +794,7 @@ impl Widget for TextArea {
                 Handled::Yes
             }
             InputEvent::PointerDown { x, y, clicks } => {
+                self.commit_composing(cx);
                 let (tx, ty) = self.to_text(cx, x, y);
                 let op = match clicks {
                     2 => EditOp::SelectWordAt { x: tx, y: ty },
@@ -708,7 +829,16 @@ impl Widget for TextArea {
                 Handled::Yes
             }
             InputEvent::Text(text) => {
+                self.cancel_composing(cx);
                 self.insert(cx, text);
+                Handled::Yes
+            }
+            InputEvent::Preedit(preedit) => {
+                self.compose(cx, preedit);
+                Handled::Yes
+            }
+            InputEvent::EndComposition => {
+                self.commit_composing(cx);
                 Handled::Yes
             }
             InputEvent::Paste(text) => {
@@ -735,6 +865,7 @@ impl Widget for TextArea {
                 Handled::Yes
             }
             InputEvent::FocusOut => {
+                self.commit_composing(cx);
                 cx.cancel_timer();
                 cx.repaint();
                 Handled::Yes
@@ -744,6 +875,19 @@ impl Widget for TextArea {
     }
     fn focusable(&self) -> bool {
         true
+    }
+    fn text_input(&self) -> Option<TextInput> {
+        let scale = self.scale.max(1) as i32;
+        let caret = self.editor.as_ref().and_then(|e| e.caret()).unwrap_or_default();
+        Some(TextInput {
+            content_type: self.content_type,
+            caret: Rect::new(
+                self.text_left() + (caret.x - self.scroll_x).div_euclid(scale),
+                PAD as i32 + (caret.y + self.text_shift()).div_euclid(scale),
+                caret.width.div_ceil(scale as u32).max(1),
+                caret.height.div_ceil(scale as u32).max(1),
+            ),
+        })
     }
     fn baseline(&self) -> Option<i32> {
         self.editor
