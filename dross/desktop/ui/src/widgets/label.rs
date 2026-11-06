@@ -115,6 +115,10 @@ impl Label {
         self.source = Text::Message(message);
         self.invalidate();
     }
+    /// Changes its color. Call through `Ui::update`.
+    pub fn set_color(&mut self, color: u32) {
+        self.color = Some(color);
+    }
     /// Replaces the content. Call through `Ui::update`.
     pub fn set_plain(&mut self, text: impl Into<String>) {
         self.source = Text::Plain(text.into());
