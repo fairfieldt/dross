@@ -1,6 +1,6 @@
 //! Two controls with a bar between them to drag, one above the other or side by side.
 use crate::{
-    Action, Container, Cx, Dir, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Action, Container, Cursor, Cx, Dir, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
     Widget,
 };
 use alloc::{format, string::String};
@@ -259,6 +259,14 @@ impl Widget for Split {
                 Handled::Yes
             }
             _ => Handled::No,
+        }
+    }
+    /// Only the bar isn't covered by a child.
+    fn cursor(&self) -> Cursor {
+        match (self.shown, self.side_by_side) {
+            (false, _) => Cursor::Arrow,
+            (true, false) => Cursor::ResizeVertical,
+            (true, true) => Cursor::ResizeHorizontal,
         }
     }
     fn focusable(&self) -> bool {

@@ -3,7 +3,7 @@
 //! arrives as edits, and the program answers with new blocks, so it can keep the text in any form.
 use super::picture::{Picture, scale_into};
 use crate::{
-    Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Preedit, Proposal, Rect, Role, Semantics,
+    Cursor, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Preedit, Proposal, Rect, Role, Semantics,
     Size, TextInput, Widget,
 };
 use alloc::{
@@ -213,6 +213,8 @@ pub struct RichEditor {
     breaks: Vec<u32>,
     caret_on: bool,
     selecting: bool,
+    /// The pointer is beside the sheet of paper, with no text there.
+    off_sheet: bool,
     scale: u32,
     highlight: Option<(usize, u32)>,
     /// What's being composed. It's drawn in the text at the start of the selection and isn't part of the blocks.
@@ -241,6 +243,7 @@ impl RichEditor {
             breaks: Vec::new(),
             caret_on: true,
             selecting: false,
+            off_sheet: false,
             scale: 1,
             highlight: None,
             composing: None,
@@ -1100,7 +1103,18 @@ impl Widget for RichEditor {
             }
         }
     }
+    fn cursor(&self) -> Cursor {
+        if self.selecting || !self.off_sheet {
+            Cursor::IBeam
+        } else {
+            Cursor::Arrow
+        }
+    }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+        if let InputEvent::PointerMove { x, .. } = *event {
+            let left = self.sheet_left();
+            self.off_sheet = self.sheet.is_some_and(|sheet| x < left || x >= left + sheet.width as i32);
+        }
         match *event {
             // A press ends what's being composed, which has the program change the text under it.
             InputEvent::PointerDown { .. } if self.composing.is_some() => {

@@ -1,5 +1,5 @@
 //! What a control is, and what it may ask of the toolkit.
-use crate::{AnyId, ContentType, Event, Key, Mods, PaintCx, Preedit, Rect, Theme, tree::Tree, widgets::Scroll};
+use crate::{AnyId, ContentType, Cursor, Event, Key, Mods, PaintCx, Preedit, Rect, Theme, tree::Tree, widgets::Scroll};
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
 use oscar_intl::{Dir, Intl, Msg};
@@ -229,6 +229,11 @@ pub trait Widget: Any {
     fn access_key(&mut self, _cx: &mut Cx, _letter: char) -> Handled {
         Handled::No
     }
+    /// What the pointer should look like over this control. One that depends on where the pointer is
+    /// follows it through `InputEvent::PointerMove`, which comes first.
+    fn cursor(&self) -> Cursor {
+        Cursor::Arrow
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +277,8 @@ pub(crate) struct Shared {
     /// A control finished what was being composed by itself, so the input method should forget it.
     pub composition_ended: bool,
     pub overlay: Option<u32>,
+    /// Where a popup on a surface of its own can go, in window coordinates, once a window server has said.
+    pub popup_room: Option<Rect>,
     pub open_overlay: Option<(alloc::boxed::Box<dyn Widget>, Rect)>,
     pub close_overlay: bool,
 }
@@ -282,19 +289,21 @@ const MAX_DAMAGE: usize = 8;
 impl Shared {
     /// Adds a rectangle, in logical window coordinates, to what must be redrawn.
     pub fn add_damage(&mut self, rect: Rect) {
-        if rect.w == 0 || rect.h == 0 {
-            return;
-        }
-        if self.damage.iter().any(|d| contains(*d, rect)) {
-            return;
-        }
-        self.damage.retain(|d| !contains(rect, *d));
-        self.damage.push(rect);
-        if self.damage.len() > MAX_DAMAGE {
-            let all = self.damage.iter().copied().reduce(union).unwrap();
-            self.damage.clear();
-            self.damage.push(all);
-        }
+        merge_damage(&mut self.damage, rect);
+    }
+}
+
+/// Adds a rectangle to a list of what must be redrawn. An empty one adds nothing.
+pub(crate) fn merge_damage(list: &mut Vec<Rect>, rect: Rect) {
+    if rect.w == 0 || rect.h == 0 || list.iter().any(|d| contains(*d, rect)) {
+        return;
+    }
+    list.retain(|d| !contains(rect, *d));
+    list.push(rect);
+    if list.len() > MAX_DAMAGE {
+        let all = list.iter().copied().reduce(union).unwrap_or(rect);
+        list.clear();
+        list.push(all);
     }
 }
 
@@ -540,8 +549,8 @@ impl Cx<'_> {
             self.shared.capture = None;
         }
     }
-    /// Shows a popup under `anchor`, relative to this control. It closes on a press outside it,
-    /// on Escape, or when it asks to.
+    /// Shows a popup under `anchor`, relative to this control, past the window's edges if the window server
+    /// allows, and inside the window if not. It closes on a press outside it, on Escape, or when it asks to.
     pub fn open_popup(&mut self, widget: impl Widget, anchor: Rect) {
         let (x, y) = self.tree.origin(self.node);
         let anchor = Rect::new(
@@ -555,6 +564,10 @@ impl Cx<'_> {
     /// Like `open_popup`, with `anchor` in window coordinates.
     pub(crate) fn open_popup_at(&mut self, widget: impl Widget, anchor: Rect) {
         self.shared.open_overlay = Some((alloc::boxed::Box::new(widget), anchor));
+    }
+    /// Where a popup with a surface of its own can go, relative to the window, if a window server has said.
+    pub(crate) fn popup_room(&self) -> Option<Rect> {
+        self.shared.popup_room
     }
     pub fn close_popup(&mut self) {
         self.shared.close_overlay = true;
