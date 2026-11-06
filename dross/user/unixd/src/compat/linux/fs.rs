@@ -454,7 +454,7 @@ impl File {
                 let _position = self.position_guard()?;
                 let offset = at.unwrap_or(*self.pos.lock());
                 let out = if let Some(fd) = self.mounted() {
-                    fd.read(offset, buf_len)?
+                    fd.read_along(offset, buf_len, || node.mapped_writable(), |need| node.mapped(&fd, need, false).ok())?
                 } else if let Some(m) = self.remote_content()? {
                     let n = (buf_len.min(1 << 20) as u64).min(node.len().saturating_sub(offset))
                         as usize;
@@ -1219,7 +1219,10 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         8 => {
             let f = files.get(fd)?;
             let _position = f.position_guard()?;
-            f.refresh()?;
+            // Only the end needs the server: a linker seeks before most of its reads.
+            if a[2] == 2 {
+                f.refresh()?;
+            }
             let size = match &f.kind {
                 Kind::Node(node) => node.len() as i64,
                 Kind::Data(d) => d.len() as i64,

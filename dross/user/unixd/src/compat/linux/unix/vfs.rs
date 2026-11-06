@@ -329,6 +329,10 @@ impl Node {
         }
         Ok(m)
     }
+    /// Whether a mapping may write to this file behind reads.
+    pub fn mapped_writable(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.mount.mapped_writable(self.inode()))
+    }
     /// Whatever cache entry keeps this file open, once it has lost a name.
     fn forget_content(&self) {
         if let Some(r) = &self.remote {
