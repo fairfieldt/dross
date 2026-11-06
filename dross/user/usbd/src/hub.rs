@@ -95,7 +95,7 @@ impl RouteHost for ResumeHost<'_> {
     fn delay(&mut self,ms:u64)->bool {
         let end=sys::after_ms(ms);
         if end>self.end{return false;}
-        self.x.hub_delay(ms);
+        self.x.delay_ms(ms);
         sys::clock()<=self.end
     }
 }
@@ -131,12 +131,6 @@ impl Xhci {
         }
         println!("USB resume tree: {} devices answered EP0",nodes.len());
         Ok(())
-    }
-    fn hub_delay(&self, ms: u64) {
-        let end = sys::after_ms(ms);
-        while sys::clock() < end {
-            let _ = self.irq.wait(end);
-        }
     }
     pub(crate) fn hub_port_feature(&mut self, slot: u8, port: u8, feature: u8, set: bool) -> bool {
         self.control(
@@ -200,7 +194,7 @@ impl Xhci {
         for port in 1..=ports {
             self.hub_port_feature(slot, port, 8, true);
         }
-        self.hub_delay(power_delay);
+        self.delay_ms(power_delay);
         for port in 1..=ports {
             let Some((status, changes)) = self.hub_port_status(slot, port, &buf) else {
                 continue;
@@ -259,7 +253,7 @@ impl Xhci {
         let end = sys::after_ms(1000);
         let mut ready = None;
         while sys::clock() < end {
-            self.hub_delay(10);
+            self.delay_ms(10);
             let Some((status, changes)) = self.hub_port_status(slot, port, buf) else {
                 break;
             };
@@ -276,7 +270,7 @@ impl Xhci {
             return;
         };
         self.hub_clear_changes(slot, port, ss, changes);
-        self.hub_delay(10); // Reset recovery before the first control transfer.
+        self.delay_ms(10); // Reset recovery before the first control transfer.
         let child_speed = if ss {
             4
         } else if status & 0x400 != 0 {
@@ -350,12 +344,13 @@ impl Xhci {
         let plan = port_plan(child.is_some(), status & 1 != 0, changes & 1 != 0);
         if plan.remove {self.remove_device(child.unwrap() as u8);}
         if plan.attach {
+            self.attach_started();
             self.settle();
             match self.hub_port_status(slot, port, buf) {
                 Some((status, _)) if status & 1 != 0 => self.hub_attach(slot, device.path, device.speed, port, buf),
                 _ => {}
             }
-            self.report_usage();
+            self.attach_finished();
         }
     }
 }

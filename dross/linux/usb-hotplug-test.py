@@ -8,14 +8,18 @@ Build with INIT_CONF=linux/qemu-usb-hotplug.conf ./build.sh, then:
 With --disk IMAGE (built with INIT_CONF=linux/qemu-usb-hotplug-disk.conf FILETEST=1 and a filetest build) only the
 disk leaves and returns, under fsd and filetest's %phase=hotplug: requests must fail rather than hang, and data must
 read correctly again afterward.
+
+With --gap (the --cycles config) a mouse moves all the time while other devices attach, and the longest gap between its
+reports is measured with the guest's own timestamps: idle, then a disk, a disk that never becomes ready, and a hub.
 """
-import argparse, os, re, socket, subprocess, sys, tempfile, time
+import argparse, atexit, os, re, select, socket, subprocess, sys, tempfile, threading, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument('esp')
 ap.add_argument('log')
 ap.add_argument('--cycles', type=int, default=30)
 ap.add_argument('--disk')
+ap.add_argument('--gap', action='store_true')
 args = ap.parse_args()
 
 FIRMWARE = next(d for d in ('/usr/share/OVMF', '/usr/share/qemu') if os.path.exists(d + '/OVMF_CODE_4M.fd') or os.path.exists(d + '/OVMF_CODE.fd'))
@@ -26,7 +30,13 @@ work = tempfile.mkdtemp(prefix='usb-hotplug-', dir=os.path.dirname(os.path.abspa
 monitor = work + '/monitor.sock'
 subprocess.check_call(['cp', vars_source, work + '/vars.fd'])
 STICK = 'usb-storage,bus=xhci.0,port=1,drive=stick,id=stick'
-devices = (['-blockdev', f'driver=file,node-name=stickfile,filename={args.disk}',
+scratch = args.log + '.stick.img'
+if args.gap:
+    open(scratch, 'wb').truncate(16 << 20)
+devices = (['-device', 'usb-mouse,bus=xhci.0,port=1,id=mouse',
+            '-blockdev', f'driver=file,node-name=stickfile,filename={scratch}',
+            '-blockdev', 'driver=raw,node-name=stick,file=stickfile'] if args.gap else
+           ['-blockdev', f'driver=file,node-name=stickfile,filename={args.disk}',
             '-blockdev', 'driver=raw,node-name=stick,file=stickfile', '-device', STICK] if args.disk else
            ['-device', 'usb-kbd,bus=xhci.0,port=1,id=rootkbd,usb_version=1',
             '-device', 'usb-hub,bus=xhci.0,port=2,id=hub',
@@ -41,6 +51,7 @@ qemu = subprocess.Popen(
      '-drive', f'if=pflash,format=raw,file={work}/vars.fd',
      '-drive', f'format=raw,file=fat:rw:{args.esp}',
      '-serial', f'file:{args.log}', '-display', 'none', '-no-reboot', '-net', 'none'])
+atexit.register(qemu.kill)
 offset = 0
 
 
@@ -155,6 +166,95 @@ def disk():
 
 if args.disk:
     disk()
+
+
+def gaps():
+    """The longest gap between mouse reports while each kind of device attaches."""
+    lock = threading.Lock()
+    running = True
+
+    def send(command):
+        with lock:
+            s.sendall(command.encode() + b'\n')
+
+    def mover():
+        while running:
+            send('mouse_move 1 1')
+            with lock:
+                if select.select([s], [], [], 0)[0]:
+                    s.recv(65536)
+            time.sleep(0.005)
+
+    def measure(name, add, ready, remove, rounds=5, seconds=30):
+        worst, spans = [], []
+        for _ in range(rounds):
+            mark()
+            begin = len(text())
+            for command in add:
+                send(command)
+            until(name, ready, seconds, begin)
+            # Reports held back during the attach land after its last line. Guest timestamps pick the window: from the
+            # last accounting before this attach to just after its own.
+            time.sleep(0.5)
+            window = text()
+            usages = [float(t) for t in re.findall(r'\[\s*([\d.]+)\] usbd: USB usage', window)]
+            first, last = (usages[-2] if len(usages) > 1 else 0), usages[-1]
+            stamps = [t for t in map(float, re.findall(r'\[\s*([\d.]+)\] usbd: mouse dx', window)) if first <= t <= last + 0.3]
+            worst.append(max(b - a for a, b in zip(stamps, stamps[1:])) * 1000)
+            spans.append((last - first) * 1000)
+            begin = len(window)
+            for command in remove:
+                send(command)
+            until(name + ' removal', r'USB slot \d+: removed[^\0]*USB usage[^\n]*bytes\n', seconds, begin)
+            time.sleep(0.3)
+        print(f'{name}: longest gap per round {[round(w, 1) for w in worst]} ms, worst {max(worst):.1f} ms; window {[round(w) for w in spans]} ms', flush=True)
+
+    threading.Thread(target=mover, daemon=True).start()
+    time.sleep(1)
+    begin = len(text())
+    time.sleep(5)
+    stamps = [float(t) for t in re.findall(r'\[\s*([\d.]+)\] usbd: mouse dx', text()[begin:])]
+    print(f'idle: {len(stamps)} reports in 5 s, longest gap {max(b - a for a, b in zip(stamps, stamps[1:])) * 1000:.1f} ms', flush=True)
+    measure('disk', ['device_add usb-storage,bus=xhci.0,port=2,drive=stick,id=stick'], r'USB usage[^\n]*bytes\n', ['device_del stick'])
+    measure('disk never ready', ['device_add usb-bot,bus=xhci.0,port=2,id=bot,attached=false', 'device_add scsi-cd,bus=bot.0,id=cd',
+                                 'qom-set bot attached true'], r'USB usage[^\n]*bytes\n', ['device_del bot'], rounds=3)
+    measure('hub', ['device_add usb-hub,bus=xhci.0,port=2,id=hub2'], r'USB usage[^\n]*bytes\n', ['device_del hub2'])
+    # Removals during an attach wait for it, then tear down: the disk itself, and another device.
+    baseline = usage()
+    never_ready = ['device_add usb-bot,bus=xhci.0,port=2,id=bot,attached=false', 'device_add scsi-cd,bus=bot.0,id=cd', 'qom-set bot attached true']
+    for _ in range(3):
+        begin = len(text())
+        for command in never_ready:
+            send(command)
+        time.sleep(1)
+        send('device_del bot')
+        until('that disk gone', r'USB slot \d+: removed[^\0]*USB usage[^\n]*bytes\n', 30, begin)
+        if usage() != baseline:
+            fail(f'usage {usage()} after a disk left mid-attach, wanted {baseline}')
+        begin = len(text())
+        for command in never_ready:
+            send(command)
+        time.sleep(1)
+        send('device_del mouse')
+        until('the mouse gone', r'USB slot \d+: removed[^\0]*USB usage[^\n]*bytes\n', 30, begin)
+        send('device_del bot')
+        send('device_add usb-mouse,bus=xhci.0,port=1,id=mouse')
+        time.sleep(1)
+        until('all back', r'mouse ready', 30, begin)
+        time.sleep(0.5)
+        if usage() != baseline:
+            fail(f'usage {usage()} after a mouse left during an attach, wanted {baseline}')
+    print('removals during an attach: 3 rounds each, accounting exact', flush=True)
+    running = False
+    if 'panic' in text():
+        fail('panic in the log')
+    print('PASS')
+    qemu.kill()
+    sys.exit(0)
+
+
+if args.gap:
+    gaps()
 # Removal is the first thing that prints an accounting line.
 hmp('device_add usb-mouse,bus=xhci.0,port=3,id=extra')
 until('first usage line', r'USB usage[^\n]*bytes\n')

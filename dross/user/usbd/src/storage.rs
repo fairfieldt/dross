@@ -126,7 +126,7 @@ impl Xhci {
                 return None;
             }
             let _ = self.scsi(&mut s, &[0x03, 0, 0, 0, 18, 0], 18);
-            let _ = self.irq.wait(sys::after_ms(100));
+            self.delay_ms(100);
         }
         self.scsi(&mut s, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8)?;
         let w = s.window.slice();

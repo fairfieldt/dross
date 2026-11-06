@@ -197,6 +197,11 @@ struct Xhci {
     hub_pipes: Vec<hub::Pipe>,
     /// A control transfer on this slot timed out: its ring may be stuck until the slot goes.
     control_lost: Vec<bool>,
+    /// Input completions are served inside every wait, so typing goes on while a device sets up. Off where
+    /// endpoints must stay as they are: controller power transitions and a slot being disabled.
+    input_live: bool,
+    /// While a device attaches: when events were last looked at, and the longest time between looks.
+    attach_gap: Option<(u64, u64)>,
     /// Disable Slot failed, so the controller may still own a slot's memory: keep it all, attach nothing new.
     wedged: bool,
     /// Probe data can still be controller-owned after a bounded failure.
@@ -271,6 +276,11 @@ impl Xhci {
 
     /// The next event, if the controller has posted one.
     fn poll_event(&mut self) -> Option<Trb> {
+        if let Some((last, longest)) = &mut self.attach_gap {
+            let now = sys::clock();
+            *longest = (*longest).max(now - *last);
+            *last = now;
+        }
         let at = self.ev_idx * 16;
         let c = self.events.read32(at + 12);
         if c & 1 != self.ev_cycle {
@@ -299,15 +309,27 @@ impl Xhci {
                 if want(&t) {
                     return Some(t);
                 }
-                self.pending.push_back(t);
+                // Serving input touches only its endpoint and the seat, and never waits. Everything
+                // else, port changes above all, waits for the main loop: no device goes mid-setup.
+                if !self.input_live || !self.is_input(&t) {
+                    self.pending.push_back(t);
+                } else {
+                    self.input_event(&t);
+                }
             }
             if late {
                 return None;
             }
+            if self.input_live && let Some(seat) = &mut self.seat {seat.repeat();}
             // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
             self.m.write32(self.rt + 0x20, 0b11);
-            let _ = self.irq.wait(sys::after_ms(10));
+            let _ = self.irq.wait(sys::after_ms(10).min(end));
         }
+    }
+
+    /// Waits without stopping input.
+    pub(crate) fn delay_ms(&mut self, ms: u64) {
+        let _ = self.try_wait_event(sys::after_ms(ms), |_| false);
     }
 
     /// A device can vanish at any point of its setup, so a command that fails is not fatal.
@@ -431,6 +453,8 @@ impl Xhci {
             devices: (0..=max_slots).map(|_| None).collect(),
             hub_pipes: Vec::new(),
             control_lost: alloc::vec![false; max_slots + 1],
+            input_live: true,
+            attach_gap: None,
             wedged: false,
             hid_leaves: (0..=max_slots).map(|_| None).collect(),
             completed_control_stall: None,
@@ -681,7 +705,7 @@ impl Xhci {
         self.set_portsc(port, sc & PORT_KEEP | PORT_RESET);
         let end = sys::after_ms(500);
         while (self.portsc(port) & PORT_RESET != 0 || self.portsc(port) & PORT_RESET_CHANGE == 0) && sys::clock() < end {
-            sys::yield_now();
+            self.delay_ms(1);
         }
         sc = self.portsc(port);
         self.set_portsc(port, sc & PORT_KEEP | PORT_CHANGES);
@@ -690,8 +714,7 @@ impl Xhci {
             println!("port {port}: not enabled after reset (portsc {sc:#x})");
             return;
         }
-        let end = sys::after_ms(10); // USB reset recovery before control transfers.
-        while sys::clock() < end { let _ = self.irq.wait(end); }
+        self.delay_ms(10); // USB reset recovery before control transfers.
         let speed = sc >> 10 & 0xf;
         self.enumerate_device(Path::root(port as u8).expect("root port"), speed, None);
     }
@@ -963,6 +986,19 @@ impl Xhci {
             self.hub_event(slot, dci, ev);
             return;
         }
+        self.input_event(ev);
+    }
+
+    fn is_input(&self, ev: &Trb) -> bool {
+        let (slot, dci) = ((ev[3] >> 24) as u8, (ev[3] >> 16 & 0x1f) as u8);
+        trb_type(ev) == EV_TRANSFER && self.endpoints.iter().any(|e| e.slot == slot && e.dci == dci)
+    }
+
+    /// A keyboard, mouse or controller report: delivered, and the endpoint's next transfer queued.
+    fn input_event(&mut self, ev: &Trb) {
+        // Stopped with Suspend: the transfer stays queued. See `report`.
+        if matches!(code(ev),26..=28) {return;}
+        let (slot, dci) = ((ev[3] >> 24) as u8, (ev[3] >> 16 & 0x1f) as u8);
         let Some(i) = self.endpoints.iter().position(|e| e.slot == slot && e.dci == dci) else { return };
         let e = &mut self.endpoints[i];
         if matches!(code(ev), 1 | 13) {
@@ -1060,18 +1096,29 @@ impl Xhci {
             let plan = port_plan(root.is_some(), sc & PORT_CONNECTED != 0, sc & PORT_CONNECT_CHANGE != 0);
             if plan.remove {self.remove_device(root.unwrap() as u8);}
             if plan.attach {
+                self.attach_started();
                 self.settle();
                 if self.portsc(port) & PORT_CONNECTED != 0 {self.enumerate(port);}
-                self.report_usage();
+                self.attach_finished();
             }
             if self.portsc(port) & PORT_CHANGES == 0 {break;}
         }
     }
 
     /// Lets contacts settle after a connect (USB 2.0 7.1.7.3: at least 100 ms before reset).
-    fn settle(&self) {
-        let end = sys::after_ms(100);
-        while sys::clock() < end {let _ = self.irq.wait(end);}
+    fn settle(&mut self) {
+        self.delay_ms(100);
+    }
+
+    fn attach_started(&mut self) {
+        self.attach_gap = Some((sys::clock(), 0));
+    }
+
+    fn attach_finished(&mut self) {
+        if let Some((_, longest)) = self.attach_gap.take() {
+            println!("USB attach: events waited at most {} us", longest / 1000);
+        }
+        self.report_usage();
     }
 
     /// Takes a device off the bus records, with everything behind it, children first.
@@ -1086,7 +1133,11 @@ impl Xhci {
 
     /// Disables a slot and frees what it used. Until the controller confirms, its memory stays where it is.
     fn release_slot(&mut self, slot: u8) {
-        match self.try_command([0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24], 1000) {
+        // No doorbells for this slot from here: other devices' reports wait the moment this takes.
+        let live = core::mem::replace(&mut self.input_live, false);
+        let disabled = self.try_command([0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24], 1000);
+        self.input_live = live;
+        match disabled {
             Some(ev) if matches!(code(&ev), 1 | 11) => {}
             other => {
                 println!("USB slot {slot}: disable failed {:?}; keeping its memory, attaching nothing new", other.map(|e| code(&e)));
@@ -1237,7 +1288,9 @@ pub fn run(boot: Handle) -> i32 {
     let mut reported = false;
     loop {
         if let Some(p)=&mut power {
+            x.input_live=false;
             p.poll(&mut x);
+            x.input_live=true;
             if p.paused() {let _=x.irq.wait(sys::after_ms(10));continue;}
         }
         while let Some(t) = x.pending.pop_front().or_else(|| x.poll_event()) {

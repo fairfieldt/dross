@@ -15,6 +15,20 @@ stops the driver: a command or control timeout just ends that device's setup, an
 gets its slot back. One that was addressed keeps its slot until it leaves, even with no driver, since the controller
 could otherwise give another device the same address.
 
+## Input during an attach
+
+Every wait in the driver is `try_wait_event` (`delay_ms` is one with nothing wanted). It serves keyboard, mouse and
+controller completions as they arrive, and repeats held keys: that touches only the endpoint and the seat and never waits,
+so it can run in the middle of any setup. Port changes and hub reports stay queued for the main loop, so a removal during
+an attach waits for that attach to end, fail or time out, and tears down after it. It's off during controller power
+transitions, whose proofs need endpoints to stay as they are, and while a slot is disabled.
+
+`linux/usb-hotplug-test.py --gap` moves a mouse throughout, under KVM, with guest timestamps
+(`results/rv64-usb-hotplug-20261106/gap-*`). Longest gap between reports, before and after, on the same loaded host:
+idle 75 and 77 ms (the noise floor), disk 167 and 93 ms, disk that never becomes ready 5129 and 72 ms, hub 250 and 50 ms.
+A driver wait is at most 10 ms; beyond that the limit there is the host. A new device still waits for the attach ahead
+of it, up to 5 s behind a disk that never becomes ready, and network and block traffic wait too.
+
 ## Disks
 
 The 1 MiB window is shared with the block client, so it outlives the device. While a disk is away requests get -19 at once;
