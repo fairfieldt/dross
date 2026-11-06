@@ -1007,7 +1007,8 @@ impl Inbox {
                 let current = shared.inbox.iter().find(|item| item.id == id).cloned().or_else(|| if was_listed { None } else { self.history_item(&id).cloned() });
                 match current {
                     Some(current) => self.item_changed(ui, shared, current),
-                    None if was_listed && self.asking_after.is_none() => self.close(ui, shared),
+                    // Live news of an answer can beat the answer's own reply, which says how it went.
+                    None if was_listed && self.asking_after.is_none() && !self.sending.contains(&id) => self.close(ui, shared),
                     None => {}
                 }
             }

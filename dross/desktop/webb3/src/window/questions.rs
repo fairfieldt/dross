@@ -244,8 +244,8 @@ impl QuestionForm {
                 Choices::Boxes { boxes, single } => {
                     if let Some(at) = boxes.iter().position(|(check, _)| id == *check) {
                         if *single && ui.get(boxes[at].0).is_some_and(Checkbox::is_checked) {
-                            for (other, _) in boxes.iter().enumerate().filter(|(n, _)| *n != at).map(|(_, (check, _))| (*check, ())) {
-                                ui.update(other, |check, _| check.set_checked(false));
+                            for (other, _) in boxes.iter().filter(|(check, _)| id != *check) {
+                                ui.update(*other, |check, _| check.set_checked(false));
                             }
                             clear_field(ui);
                         }

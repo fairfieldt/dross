@@ -355,7 +355,7 @@ impl Panel {
     }
 }
 
-/// Whether any of these lines of a run's target are worth saying.
+/// These, with what's empty left out, as a line of details says them.
 pub(super) fn joined(parts: &[&str]) -> String {
     let parts: Vec<&str> = parts.iter().copied().filter(|part| !part.is_empty()).collect();
     parts.join(" · ")

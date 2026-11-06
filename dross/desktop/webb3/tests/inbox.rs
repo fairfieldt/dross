@@ -1252,6 +1252,20 @@ fn a_notification_is_read_by_saying_so_with_the_revision_on_show() {
 }
 
 #[test]
+fn a_read_on_its_way_keeps_the_page_until_it_has_gone_through() {
+    let (mut ui, mut app) = showing(notification());
+    click(&mut ui, "Mark read");
+    pump(&mut ui, &mut app);
+    // The live stream can tell of it before its own reply comes, and the reply may yet be a refusal.
+    app.news(&mut ui, lists(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("n".into())));
+    app.news(&mut ui, News::Replied("n".into()));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(None));
+}
+
+#[test]
 fn a_notification_that_changed_says_so_and_shows_what_it_says_now() {
     let (mut ui, mut app) = showing(notification());
     click(&mut ui, "Mark read");
