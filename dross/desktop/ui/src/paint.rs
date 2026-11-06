@@ -17,6 +17,8 @@ pub struct PaintCx<'a> {
     pub(crate) focused: bool,
     pub(crate) window_focused: bool,
     pub(crate) enabled: bool,
+    /// When this control wants its `timer` called, in nanoseconds from now.
+    pub(crate) timer: Option<u64>,
 }
 impl PaintCx<'_> {
     pub fn theme(&self) -> &Theme {
@@ -71,6 +73,12 @@ impl PaintCx<'_> {
         let top = (self.clip.y - self.origin.1).div_euclid(scale);
         let bottom = (self.clip.y + self.clip.h as i32 - self.origin.1 + scale - 1).div_euclid(scale);
         top..bottom
+    }
+    /// Calls the control's `timer` after this many nanoseconds, for something that moves. Asking from
+    /// here means only what's being drawn asks, so what's hidden or scrolled away stops by itself and
+    /// starts again when it's next drawn.
+    pub fn call_timer_after(&mut self, after: u64) {
+        self.timer = Some(after);
     }
     pub fn fill(&mut self, rect: Rect, color: u32) {
         let visible = self.physical(rect).intersect(self.clip);

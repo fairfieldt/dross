@@ -4,11 +4,13 @@ mod check;
 mod document;
 mod flex;
 mod frame;
+mod grid;
 mod image;
 mod label;
 mod list;
 mod menu;
 mod picture;
+mod progress;
 mod rich_editor;
 mod ruler;
 mod scroll;
@@ -21,10 +23,11 @@ mod tool;
 mod type_ahead;
 
 pub use button::Button;
-pub use check::Checkbox;
+pub use check::{Checkbox, RadioGroup};
 pub use document::{Activated, Block, BlockRow, Cell, Document, Section, THUMB_HEIGHT, THUMB_WIDTH};
 pub use flex::{Align, Column, Row};
 pub use frame::Frame;
+pub use grid::Grid;
 pub use image::{IconView, Image};
 pub use label::{Label, Text};
 pub use list::{List, ListRow};
@@ -32,6 +35,7 @@ pub use menu::{
     MenuBar, MenuButton, MenuEntry, MenuItem, open_context_menu, primary_shift_shortcut, primary_shortcut,
 };
 pub use picture::{Picture, fit};
+pub use progress::ProgressBar;
 pub use rich_editor::{Place, RichBlock, RichColors, RichContent, RichEdit, RichEditor, Sheet};
 pub use ruler::Ruler;
 pub use scroll::Scroll;

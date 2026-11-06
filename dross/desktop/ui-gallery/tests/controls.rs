@@ -4,8 +4,8 @@ use oscar_text::TextSystem;
 use oscar_ui::{
     Action, Event, Headless, Info, Input, Key, Mods, Rect, Role, Ui, UiOptions,
     widgets::{
-        Button, Checkbox, Column, Icon, IconView, Image, Label, MenuBar, MenuButton, MenuEntry, MenuItem, Picture, Row,
-        Ruler, Select, Split, Stack, TextArea, ToolButton, primary_shift_shortcut, primary_shortcut,
+        Button, Checkbox, Column, Grid, Icon, IconView, Image, Label, MenuBar, MenuButton, MenuEntry, MenuItem, Picture, Row,
+        ProgressBar, RadioGroup, Ruler, Scroll, Select, Split, Stack, TextArea, ToolButton, primary_shift_shortcut, primary_shortcut,
     },
 };
 use oscar_ui_gallery::{HEIGHT, WIDTH, m};
@@ -1258,4 +1258,356 @@ fn pressing_a_ruler_leaves_the_keyboard_where_it_was() {
     drag(&mut ui, (80, 10), (120, 10));
     assert_eq!(ui.get(id).unwrap().margins().0, 120);
     assert!(ui.find(Role::TextField, "File name").unwrap().focused);
+}
+
+#[test]
+fn a_progress_bar_fills_the_way_the_window_reads() {
+    for (locale, from_right) in [("en", false), ("ar", true)] {
+        let mut ui = open(locale);
+        let root = ui.root();
+        let id = ui.add(root, ProgressBar::new(m::notes()));
+        ui.update(id, |p, _| p.set_progress(1, 4));
+        ui.frame().unwrap();
+        let info = by_role(&mut ui, Role::ProgressBar);
+        assert_eq!(info.value, "1/4");
+        assert_eq!(info.rect.w, WIDTH);
+        let fill = ui.theme().selection;
+        let y = info.rect.y + info.rect.h as i32 / 2;
+        let (filled, empty) = (20, info.rect.w as i32 / 2);
+        let (filled, empty) = if from_right {
+            (info.rect.w as i32 - filled, info.rect.w as i32 - empty)
+        } else {
+            (filled, empty)
+        };
+        assert_eq!(pixel(&ui, filled, y), fill, "{locale}");
+        assert_ne!(pixel(&ui, empty, y), fill, "{locale}");
+        // It says what's known, and no more than all of it.
+        ui.update(id, |p, _| p.set_progress(9, 4));
+        assert_eq!(by_role(&mut ui, Role::ProgressBar).value, "4/4");
+        ui.update(id, |p, _| p.set_progress(0, 0));
+        ui.frame().unwrap();
+        assert_ne!(pixel(&ui, filled, y), fill, "{locale}: nothing of nothing");
+        assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+        assert_eq!(ui.next_timer(), None, "nothing to do until it's told");
+    }
+}
+
+#[test]
+fn an_indeterminate_progress_bar_moves_while_its_drawn() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let id = ui.add(root, ProgressBar::new(m::notes()).indeterminate());
+    drain(&mut ui);
+    assert_eq!(by_role(&mut ui, Role::ProgressBar).value, "");
+    let frames = ui.backend().frames;
+    let first = ui.canvas().pixels().to_vec();
+    let next = ui.next_timer().expect("it wants to move");
+    ui.backend_mut().clock = next;
+    drain(&mut ui);
+    assert!(ui.backend().frames > frames);
+    assert_ne!(first, ui.canvas().pixels(), "it moved");
+    assert!(ui.next_timer().is_some());
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    assert_eq!(ui.backend().last_damage.len(), 1);
+    let bar = by_role(&mut ui, Role::ProgressBar).rect;
+    assert_eq!(ui.backend().last_damage[0], Rect::new(bar.x, bar.y, bar.w, bar.h), "only it");
+
+    // Knowing how far along it is ends the moving.
+    ui.update(id, |p, _| p.set_progress(1, 2));
+    drain(&mut ui);
+    let next = ui.next_timer().unwrap_or(0);
+    ui.backend_mut().clock = next;
+    drain(&mut ui);
+    assert_eq!(ui.next_timer(), None);
+}
+
+/// Runs the timers it has, as time goes by, and says how many there were.
+fn run_out_timers(ui: &mut Ui<Headless>) -> usize {
+    let mut runs = 0;
+    drain(ui);
+    while let Some(next) = ui.next_timer() {
+        ui.backend_mut().clock = next;
+        drain(ui);
+        runs += 1;
+        if runs > 20 {
+            break;
+        }
+    }
+    runs
+}
+
+#[test]
+fn an_indeterminate_progress_bar_stops_while_its_hidden() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let stack = ui.add(root, Stack::new());
+    ui.set_flex(stack, 1);
+    let page = ui.add(stack, Column::new());
+    ui.add(page, ProgressBar::new(m::notes()).indeterminate());
+    ui.add(stack, Column::new());
+    drain(&mut ui);
+    assert!(ui.next_timer().is_some());
+    ui.update(stack, |s, _| s.show(1));
+    drain(&mut ui);
+    assert!(run_out_timers(&mut ui) <= 1, "one that was on its way");
+    assert_eq!(ui.next_timer(), None, "an idle window does no work");
+    let frames = ui.backend().frames;
+    ui.backend_mut().clock += 10_000_000_000;
+    drain(&mut ui);
+    assert_eq!(ui.backend().frames, frames);
+    // Showing it starts it again.
+    ui.update(stack, |s, _| s.show(0));
+    drain(&mut ui);
+    assert!(ui.next_timer().is_some());
+}
+
+#[test]
+fn an_indeterminate_progress_bar_stops_while_its_scrolled_away() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new());
+    ui.set_flex(scroll, 1);
+    let column = ui.add(scroll, Column::new());
+    ui.add(column, ProgressBar::new(m::notes()).indeterminate());
+    let filler = ui.add(column, Column::new());
+    ui.set_min_size(filler, 10, HEIGHT * 3);
+    drain(&mut ui);
+    assert!(ui.next_timer().is_some());
+    ui.update(scroll, |s, cx| s.scroll_to(cx, HEIGHT));
+    drain(&mut ui);
+    assert!(run_out_timers(&mut ui) <= 1);
+    assert_eq!(ui.next_timer(), None);
+    ui.update(scroll, |s, cx| s.scroll_to(cx, 0));
+    drain(&mut ui);
+    assert!(ui.next_timer().is_some(), "back in view");
+}
+
+#[test]
+fn a_disabled_progress_bar_stands_still() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let id = ui.add(root, ProgressBar::new(m::notes()).indeterminate());
+    ui.set_enabled(id, false);
+    drain(&mut ui);
+    assert!(run_out_timers(&mut ui) <= 1);
+    assert_eq!(ui.next_timer(), None);
+}
+
+fn radios(locale: &str) -> (Ui<Headless>, oscar_ui::Id<RadioGroup>) {
+    let mut ui = open(locale);
+    let root = ui.root();
+    let row = ui.add(root, Row::new());
+    let id = ui.add(row, RadioGroup::new(m::notes(), [m::open(), m::save(), m::cancel()]));
+    ui.frame().unwrap();
+    (ui, id)
+}
+fn group(ui: &mut Ui<Headless>) -> Info {
+    by_role(ui, Role::RadioGroup)
+}
+fn checked(info: &Info) -> Vec<bool> {
+    info.items.iter().map(|i| i.state.checked).collect()
+}
+
+#[test]
+fn a_radio_group_reports_its_buttons() {
+    let (mut ui, id) = radios("en");
+    let info = group(&mut ui);
+    assert_eq!(info.name, "Notes");
+    assert_eq!(info.value, "");
+    assert_eq!(info.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Open", "Save", "Cancel"]);
+    assert!(info.items.iter().all(|i| i.role == Role::Radio && i.enabled));
+    assert_eq!(checked(&info), [false, false, false]);
+    assert!(info.items[1].rect.y > info.items[0].rect.y);
+    assert!(info.items[1].rect.h > 0);
+    ui.update(id, |g, _| g.set_chosen(Some(1)));
+    assert_eq!(drain(&mut ui), [], "the program's own change isn't an event");
+    let info = group(&mut ui);
+    assert_eq!(info.value, "Save");
+    assert_eq!(checked(&info), [false, true, false]);
+    assert_eq!(ui.get(id).unwrap().selected(), Some(1));
+    ui.update(id, |g, _| g.set_chosen(Some(9)));
+    assert_eq!(ui.get(id).unwrap().selected(), None, "there's no such option");
+}
+
+#[test]
+fn a_click_chooses_a_radio_button() {
+    let (mut ui, id) = radios("en");
+    let info = group(&mut ui);
+    click_center(&mut ui, info.items[2].rect);
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    assert_eq!(checked(&group(&mut ui)), [false, false, true]);
+    assert!(group(&mut ui).focused, "a click brings focus");
+    // Choosing it again changes nothing.
+    click_center(&mut ui, info.items[2].rect);
+    assert_eq!(drain(&mut ui), []);
+    // Letting go on another one chooses neither.
+    let (x, y) = center(info.items[0].rect);
+    let (_, other) = center(info.items[1].rect);
+    press(&mut ui, x, y);
+    ui.input(Input::Pointer { x, y: other, down: true });
+    release(&mut ui, x, other);
+    assert_eq!(drain(&mut ui), []);
+    assert_eq!(checked(&group(&mut ui)), [false, false, true]);
+    ui.invoke(id.into(), Action::Choose(0));
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    assert_eq!(checked(&group(&mut ui)), [true, false, false]);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn the_arrow_keys_move_within_a_radio_group() {
+    let (mut ui, id) = radios("en");
+    let before = ui.canvas().pixels().to_vec();
+    key(&mut ui, Key::Tab);
+    assert!(group(&mut ui).focused);
+    ui.frame().unwrap();
+    assert_ne!(before, ui.canvas().pixels(), "it shows it has focus");
+    // Space takes the first if there's nothing chosen, and then does nothing.
+    key(&mut ui, Key::Character(' '));
+    assert_eq!(checked(&group(&mut ui)), [true, false, false]);
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    key(&mut ui, Key::Character(' '));
+    assert_eq!(drain(&mut ui), []);
+    key(&mut ui, Key::Down);
+    assert_eq!(checked(&group(&mut ui)), [false, true, false]);
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    key(&mut ui, Key::Right);
+    assert_eq!(checked(&group(&mut ui)), [false, false, true]);
+    key(&mut ui, Key::Down);
+    assert_eq!(checked(&group(&mut ui)), [true, false, false], "it comes around");
+    key(&mut ui, Key::Up);
+    assert_eq!(checked(&group(&mut ui)), [false, false, true]);
+    key(&mut ui, Key::Left);
+    assert_eq!(checked(&group(&mut ui)), [false, true, false]);
+    // Tab leaves the group: it's one stop.
+    key(&mut ui, Key::Tab);
+    assert!(group(&mut ui).focused, "and there's nowhere else to go here");
+    drain(&mut ui);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn a_radio_group_mirrors() {
+    let (mut ui, _) = radios("ar");
+    let info = group(&mut ui);
+    assert_eq!(info.rect.x + info.rect.w as i32, WIDTH as i32, "a row starts on the right");
+    let y = center(info.items[0].rect).1;
+    let paper = ui.theme().paper;
+    assert_eq!(pixel(&ui, WIDTH as i32 - 7, y), paper, "the button's at the right");
+    assert_ne!(pixel(&ui, info.rect.x + 7, y), paper);
+    // Left goes on through the options, since that's the way it reads.
+    key(&mut ui, Key::Tab);
+    key(&mut ui, Key::Left);
+    assert_eq!(checked(&group(&mut ui)), [true, false, false]);
+    key(&mut ui, Key::Left);
+    assert_eq!(checked(&group(&mut ui)), [false, true, false]);
+    key(&mut ui, Key::Right);
+    assert_eq!(checked(&group(&mut ui)), [true, false, false]);
+}
+
+#[test]
+fn a_disabled_radio_group_takes_nothing() {
+    let (mut ui, id) = radios("en");
+    let before = ui.canvas().pixels().to_vec();
+    ui.set_enabled(id, false);
+    ui.frame().unwrap();
+    assert_ne!(before, ui.canvas().pixels(), "it looks disabled");
+    let info = group(&mut ui);
+    assert!(!info.enabled);
+    click_center(&mut ui, info.items[1].rect);
+    key(&mut ui, Key::Tab);
+    assert!(!group(&mut ui).focused);
+    key(&mut ui, Key::Down);
+    ui.invoke(id.into(), Action::Choose(1));
+    assert!(drain(&mut ui).iter().all(|e| !matches!(e, Event::Changed(_))));
+    assert_eq!(checked(&group(&mut ui)), [false, false, false]);
+}
+
+/// A form of two rows: a short label and a long one, each with a field that takes what's left.
+fn form(locale: &str) -> (Ui<Headless>, oscar_ui::Id<Grid>, Vec<oscar_ui::AnyId>) {
+    let mut ui = open(locale);
+    let root = ui.root();
+    let id = ui.add(root, Grid::new(2).gap(6).padding(4));
+    let a = ui.add(id, Label::new(m::save()));
+    let field_a = ui.add(id, TextArea::field().label(m::name()));
+    ui.set_flex(field_a, 1);
+    let b = ui.add(id, Label::new(m::long_action()));
+    let field_b = ui.add(id, TextArea::field().label(m::notes()));
+    ui.set_flex(field_b, 1);
+    ui.frame().unwrap();
+    (ui, id, vec![a.into(), field_a.into(), b.into(), field_b.into()])
+}
+
+#[test]
+fn a_grid_lines_labels_up_with_fields() {
+    let (mut ui, _, ids) = form("en");
+    let rects: Vec<Rect> = ids.iter().map(|id| rect_of(&mut ui, *id)).collect();
+    let (a, field_a, b, field_b) = (rects[0], rects[1], rects[2], rects[3]);
+    assert_eq!((a.x, b.x), (4, 4), "labels at the start");
+    assert!(b.w > a.w, "the column fits the longer label");
+    assert_eq!(field_a.x, field_b.x, "fields line up");
+    assert_eq!(field_a.x, b.x + b.w as i32 + 6, "past the widest label and the gap");
+    assert_eq!(field_a.w, field_b.w);
+    assert_eq!(field_a.x as u32 + field_a.w + 4, WIDTH, "fields take what's left");
+    assert!(field_b.y >= field_a.y + field_a.h as i32 + 6, "rows apart by the gap");
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn a_grids_rows_share_a_baseline() {
+    let (mut ui, _, ids) = form("en");
+    let (label, field) = (rect_of(&mut ui, ids[0]), rect_of(&mut ui, ids[1]));
+    // A field has padding above its text that a label hasn't, so the label sits lower.
+    assert!(label.y > field.y, "{label:?} {field:?}");
+    assert!(label.y < field.y + field.h as i32);
+}
+
+#[test]
+fn a_grid_mirrors() {
+    let (mut ui, _, ids) = form("ar");
+    let rects: Vec<Rect> = ids.iter().map(|id| rect_of(&mut ui, *id)).collect();
+    let (a, field_a, b, field_b) = (rects[0], rects[1], rects[2], rects[3]);
+    let right = |r: Rect| r.x + r.w as i32;
+    assert_eq!((right(a), right(b)), (WIDTH as i32 - 4, WIDTH as i32 - 4), "labels at the start, on the right");
+    assert_eq!(field_a.x, 4);
+    assert_eq!(field_b.x, 4);
+    assert_eq!(right(field_a), b.x - 6);
+    assert_eq!(field_a.w, field_b.w);
+}
+
+#[test]
+fn a_grid_visits_in_row_order_and_handles_a_short_last_row() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let id = ui.add(root, Grid::new(2).gap(4));
+    let first = ui.add(id, Button::new(m::save()));
+    let second = ui.add(id, Button::new(m::cancel()));
+    let third = ui.add(id, Button::new(m::open()));
+    ui.frame().unwrap();
+    let order: Vec<oscar_ui::AnyId> = (0..3)
+        .map(|_| {
+            key(&mut ui, Key::Tab);
+            ui.describe().into_iter().find(|i| i.focused).unwrap().id
+        })
+        .collect();
+    assert_eq!(order, [oscar_ui::AnyId::from(first), second.into(), third.into()]);
+    let (a, c) = (rect_of(&mut ui, first), rect_of(&mut ui, third));
+    assert_eq!(a.x, c.x, "the same column");
+    assert!(c.y > a.y, "the next row");
+    assert_eq!(rect_of(&mut ui, second).y, a.y, "the same row");
+}
+
+#[test]
+fn a_grid_without_flexible_columns_stays_inside_a_narrow_window() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let id = ui.add(root, Grid::new(2).gap(4));
+    let label = ui.add(id, Label::new(m::save()));
+    let long = ui.add(id, Label::new(m::long_action()));
+    ui.backend_mut().pending.push_back(oscar_ui::BackendEvent::Resize { width: 120, height: 200 });
+    drain(&mut ui);
+    let (a, b) = (rect_of(&mut ui, label), rect_of(&mut ui, long));
+    assert!(b.x + b.w as i32 <= 120, "{a:?} {b:?}");
+    assert!(b.h > a.h, "the long one wraps: {a:?} {b:?}");
+    assert_eq!(rect_of(&mut ui, id).w, 120);
 }

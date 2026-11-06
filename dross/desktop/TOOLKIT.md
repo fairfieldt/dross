@@ -214,19 +214,20 @@ and semantics.
 | `NumberField` | Accepts the locale's digits and separators; stores a number, not a string |
 | `Select` | Closed list in a popup; type-ahead, folding case until there's a collator |
 | `Slider` | Value goes with reading direction |
-| `ProgressBar` | Determinate and indeterminate |
+| `ProgressBar` | Determinate and indeterminate, which moves only while it's drawn |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
 | `List` | Virtualized; single and multiple selection; type-ahead |
 | `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons |
 | `Menu`, `MenuBar`, `MenuButton`, context menu | Popups; items can be disabled and checked, and open submenus to the side; a bar changes by command through `Ui::update`; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
 | `Ruler` | Inches over a page, with margin markers to drag or move from the keyboard |
+| `Grid` | A form's rows and columns: columns as wide as what's in them, which line up and mirror, and rows on a baseline |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, and the program can read and set where it is |
 | Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 
-Not built yet: `RadioGroup`, `NumberField`, `Slider`, `ProgressBar`, `Dialog`, `Alert`, a `Grid` container, and a secret `TextField`. `TextArea` covers `TextField`
+Not built yet: `NumberField`, `Slider`, `Dialog`, `Alert`, and a secret `TextField`. `TextArea` covers `TextField`
 and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it. A toolbar stays out of tab order, as what's being edited keeps the keyboard, so
 everything on it must also be in a menu.

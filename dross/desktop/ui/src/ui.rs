@@ -554,6 +554,7 @@ impl<B: Backend> Ui<B> {
             focused: false,
             window_focused: self.shared.window_focused,
             enabled: true,
+            timer: None,
         };
         let (fill, ink) = (cx.theme().tooltip, cx.theme().ink);
         cx.fill(Rect::new(0, 0, w, h), fill);
@@ -722,8 +723,14 @@ impl<B: Backend> Ui<B> {
             focused: self.shared.focus == Some(index),
             window_focused: self.shared.window_focused,
             enabled,
+            timer: None,
         };
         widget.paint(&mut cx);
+        // One already waiting stands, so that a run of repaints can't keep putting it off.
+        if let Some(after) = cx.timer {
+            let now = self.shared.now;
+            self.tree.nodes[index as usize].timer.get_or_insert(now.saturating_add(after));
+        }
         let count = self.tree.nodes[index as usize].children.len();
         for at in 0..count {
             let child = self.tree.nodes[index as usize].children[at];
