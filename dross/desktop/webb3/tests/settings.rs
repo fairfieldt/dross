@@ -43,7 +43,7 @@ fn opened_in(locale: &str, origin: &str) -> (Ui<Headless>, App) {
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut app = App::build(&mut ui, random);
     app.set_clock(clock);
-    app.set_origin(origin);
+    app.set_origin(origin.to_string());
     ui.frame().unwrap();
     (ui, app)
 }
@@ -331,7 +331,7 @@ fn pictures_at_the_smallest_size() {
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut app = App::build(&mut ui, random);
     app.set_clock(clock);
-    app.set_origin(ORIGIN);
+    app.set_origin(ORIGIN.to_string());
     let (ui, app) = (&mut ui, &mut app);
     machines(ui, app, vec![
         machine("m1", "pinkerton.tdf.sh", json!({})),
@@ -1466,7 +1466,7 @@ fn keys_with_clipboard(text: &str) -> (Ui<Headless>, App) {
     let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text: self::text(), intl: Intl::new(&["en"]) };
     let mut ui = Ui::open(backend, options).unwrap();
     let mut app = App::build(&mut ui, random);
-    app.set_origin(ORIGIN);
+    app.set_origin(ORIGIN.to_string());
     go(&mut ui, &mut app, "#/settings/auth-keys");
     hear(&mut ui, &mut app, News::Answer(Answer::AuthKeys(keys(json!({"configured": false, "fallbackAvailable": false})))));
     let field = control(&mut ui, Role::TextField, "Codex");
@@ -1831,7 +1831,7 @@ fn the_window_can_be_built_again_for_another_server() {
     go(&mut ui, &mut app, "#/settings/device");
     app.dismantle(&mut ui);
     let mut app = App::build(&mut ui, random);
-    app.set_origin("https://other.example");
+    app.set_origin("https://other.example".to_string());
     assert!(go(&mut ui, &mut app, "#/settings/device").is_empty());
     assert!(says(&mut ui, "https://other.example"));
     assert!(!says(&mut ui, ORIGIN));

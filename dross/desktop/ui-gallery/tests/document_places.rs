@@ -1,6 +1,6 @@
 //! Places in a document: where its sections are, what's at the top of the view and going back to it.
 mod harness;
-use harness::{center, click, drain, key, open};
+use harness::{center, click, drain, key, key_with, open};
 use oscar_ui::{
     Event, Headless, Id, Input, Key, Role, Ui,
     widgets::{Activated, Block, Document, Picture, Scroll, Section},
@@ -220,4 +220,145 @@ fn a_new_width_rewraps_and_shapes_nothing() {
     ui.backend_mut().pending.push_back(oscar_ui::BackendEvent::Resize { width: 300, height: HEIGHT });
     drain(&mut ui);
     assert_eq!(ui.get(document).unwrap().shaped(), before);
+}
+
+#[test]
+fn a_section_goes_in_before_another_and_keeps_its_place_when_it_changes() {
+    let mut ui = open("en");
+    let (_, document) = opened(&mut ui, many(3));
+    ui.update(document, |d, _| d.insert_section(section("new", 1), "s1"));
+    ui.frame().unwrap();
+    let doc = ui.get(document).unwrap();
+    let (a, new, b) = (doc.section_rect("s0").unwrap(), doc.section_rect("new").unwrap(), doc.section_rect("s1").unwrap());
+    assert!(a.y < new.y && new.y < b.y);
+    // Given its own key it stays where it is.
+    ui.update(document, |d, _| d.insert_section(section("new", 2), ""));
+    ui.frame().unwrap();
+    let doc = ui.get(document).unwrap();
+    assert!(doc.section_rect("new").unwrap().y < doc.section_rect("s1").unwrap().y);
+    // Before nothing is at the end.
+    ui.update(document, |d, _| d.insert_section(section("last", 1), "nothing"));
+    ui.frame().unwrap();
+    let doc = ui.get(document).unwrap();
+    assert!(doc.section_rect("last").unwrap().y > doc.section_rect("s2").unwrap().y);
+}
+
+#[test]
+fn a_section_goes_and_what_is_after_it_closes_up() {
+    let mut ui = open("en");
+    let (_, document) = opened(&mut ui, many(3));
+    let second = ui.get(document).unwrap().section_rect("s1").unwrap();
+    ui.update(document, |d, _| d.remove_section("s0"));
+    ui.frame().unwrap();
+    let doc = ui.get(document).unwrap();
+    assert_eq!(doc.section_rect("s0"), None);
+    assert!(doc.section_rect("s1").unwrap().y < second.y);
+    // A key it doesn't have changes nothing.
+    ui.update(document, |d, _| d.remove_section("nothing"));
+    ui.frame().unwrap();
+    assert!(ui.get(document).unwrap().section_rect("s2").is_some());
+}
+
+#[test]
+fn a_selection_follows_its_text_as_sections_come_and_go_around_it() {
+    let mut ui = open("en");
+    let (_, document) = opened(&mut ui, many(2));
+    let info = ui.describe().into_iter().find(|i| i.role == Role::Document).unwrap();
+    ui.focus(info.id);
+    key_with(&mut ui, Key::Character('a'), oscar_ui::Mods(oscar_ui::Mods::CTRL));
+    drain(&mut ui);
+    let selected = ui.get(document).unwrap().selected_text();
+    assert!(selected.contains("s0 block 0") && selected.contains("s1 block 2"), "{selected}");
+    ui.update(document, |d, _| d.insert_section(section("before", 1), "s0"));
+    ui.frame().unwrap();
+    assert_eq!(ui.get(document).unwrap().selected_text(), selected);
+    ui.update(document, |d, _| d.remove_section("before"));
+    ui.frame().unwrap();
+    assert_eq!(ui.get(document).unwrap().selected_text(), selected);
+    // Taking away what it holds lets it go.
+    ui.update(document, |d, _| d.remove_section("s1"));
+    ui.frame().unwrap();
+    assert_eq!(ui.get(document).unwrap().selected_text(), "");
+}
+
+#[test]
+fn renaming_a_section_keeps_what_is_shaped_and_where_it_is() {
+    let mut ui = open("en");
+    let (_, document) = opened(&mut ui, many(2));
+    let rect = ui.get(document).unwrap().section_rect("s0").unwrap();
+    let shaped = ui.get(document).unwrap().shaped();
+    ui.update(document, |d, _| d.rename_section("s0", "renamed"));
+    ui.update(document, |d, _| d.set_section(Section { key: "renamed".into(), blocks: (0..3).map(|i| Block::plain(format!("s0 block {i}"))).collect() }));
+    ui.frame().unwrap();
+    let doc = ui.get(document).unwrap();
+    assert_eq!(doc.section_rect("renamed"), Some(rect));
+    assert_eq!(doc.section_rect("s0"), None);
+    assert_eq!(doc.shaped(), shaped);
+}
+
+#[test]
+fn a_block_that_did_not_change_keeps_its_shaping_when_one_before_it_did() {
+    let mut ui = open("en");
+    let (_, document) = opened(&mut ui, many(2));
+    let shaped = ui.get(document).unwrap().shaped();
+    let blocks = vec![Block::plain("changed"), Block::plain("s0 block 1"), Block::plain("s0 block 2")];
+    ui.update(document, |d, _| d.set_section(Section { key: "s0".into(), blocks }));
+    ui.frame().unwrap();
+    assert_eq!(ui.get(document).unwrap().shaped(), shaped + 1);
+}
+
+#[test]
+fn a_block_says_more_when_the_pointer_rests_on_it() {
+    let mut ui = open("en");
+    let blocks = vec![Block { tip: Some("In full".into()), ..Block::plain("Short") }, Block::plain("No more to say")];
+    let (_, document) = opened(&mut ui, vec![Section { key: "s".into(), blocks }]);
+    let rest_on = |ui: &mut Ui<Headless>, text: &str| {
+        let rect = ui.get(document).unwrap().text_rect(text).unwrap();
+        let origin = ui.describe().into_iter().find(|i| i.role == Role::Document).unwrap().rect;
+        ui.input(Input::Pointer { x: origin.x + rect.x + 2, y: origin.y + rect.y + 2, down: false });
+        ui.backend_mut().clock += 700_000_000;
+        drain(ui);
+    };
+    rest_on(&mut ui, "Short");
+    assert_eq!(ui.tooltip(), Some("In full"));
+    rest_on(&mut ui, "No more");
+    assert_eq!(ui.tooltip(), None);
+}
+
+#[test]
+fn a_place_under_a_column_holds_as_it_does_directly_under_the_view() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new());
+    ui.set_flex(scroll, 1);
+    let column = ui.add(scroll, oscar_ui::widgets::Column::new());
+    let document = ui.add(column, Document::new());
+    ui.update(document, |d, _| d.set_sections(many(40)));
+    ui.frame().unwrap();
+    let rect = ui.get(document).unwrap().section_rect("s10").unwrap();
+    ui.update(scroll, |s, cx| s.scroll_to(cx, rect.y as u32 + 5));
+    ui.frame().unwrap();
+    // Sections above it grow, and it stays where it was, partway down a line.
+    ui.update(scroll, |s, cx| s.hold_position(cx));
+    ui.update(document, |d, _| d.set_section(section("s1", 30)));
+    ui.frame().unwrap();
+    let place = ui.get(document).unwrap().first_visible().unwrap();
+    assert_eq!((place.key.as_str(), place.offset), ("s10", 5));
+}
+
+#[test]
+fn a_scroll_view_can_say_that_it_moved() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let scroll = ui.add(root, Scroll::new().report_scrolling());
+    ui.set_flex(scroll, 1);
+    let document = ui.add(scroll, Document::new());
+    ui.update(document, |d, _| d.set_sections(many(40)));
+    ui.frame().unwrap();
+    ui.update(scroll, |s, cx| s.scroll_to(cx, 100));
+    assert!(drain(&mut ui).iter().any(|event| matches!(event, Event::Scrolled(id) if *id == scroll)));
+    // Going nowhere isn't moving.
+    ui.update(scroll, |s, cx| s.scroll_to(cx, 100));
+    assert!(!drain(&mut ui).iter().any(|event| matches!(event, Event::Scrolled(_))));
+    assert_eq!(ui.get(scroll).unwrap().view(), HEIGHT);
 }

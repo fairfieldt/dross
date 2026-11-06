@@ -239,8 +239,8 @@ fn begin(
         None => boot,
     };
     match &connection {
-        Some(connection) => app.set_origin(&origin_of(&connection.address, tls)),
-        None => app.set_origin(""),
+        Some(connection) => app.set_origin(origin_of(&connection.address, tls)),
+        None => app.set_origin(String::new()),
     }
     app.set_servers(servers, boot_address.as_deref(), tls);
     if let Some(connection) = &connection

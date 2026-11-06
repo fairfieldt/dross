@@ -219,9 +219,9 @@ and semantics.
 | `Select` | Closed list in a popup; type-ahead, folding case until there's a collator. Options can be replaced while it runs, and the choice stays by its text. Options can be disabled. Placeholder, and a width between limits |
 | `Slider` | A whole number; value goes with reading direction |
 | `ProgressBar` | Determinate and indeterminate, which moves only while it's drawn |
-| `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
+| `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side. `report_scrolling` raises `Event::Scrolled` |
 | `List` | Flat rows with kinds, depth, marks, trailing text, badges, colored detail and tooltips, which a program replaces whenever it likes. Keys say which row is which, so selection, scroll position and shaping follow them. Only rows that show are shaped. Type-ahead. Multiple selection isn't built |
-| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons. Says where a section is and what's at the top of the view, and goes back to either. A change to one section shapes only what changed |
+| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons. Says where a section is and what's at the top of the view, and goes back to either. Sections can go in anywhere, come out and be renamed. A change to one section shapes only what changed. A block can have a tooltip |
 | `Menu`, `MenuBar`, `MenuButton`, context menu | Popups; items can be disabled and checked, and open submenus to the side; a bar changes by command through `Ui::update`; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
 | `Ruler` | Inches over a page, with margin markers to drag or move from the keyboard |

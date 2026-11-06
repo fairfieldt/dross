@@ -1,5 +1,5 @@
 use crate::{
-    Anchor, Container, Cx, Dir, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Anchor, Container, Cx, Dir, Event, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics, Size,
     Widget,
 };
 use alloc::string::String;
@@ -22,8 +22,11 @@ pub struct Scroll {
     /// The child's width when last placed, and the place to hold when that next happens.
     child_width: u32,
     anchor: Option<Anchor>,
+    /// How far below that place the view's top was.
+    anchor_into: u32,
     /// What shows where a short child leaves room.
     background: Option<u32>,
+    reports: bool,
 }
 impl Scroll {
     pub fn new() -> Self {
@@ -37,7 +40,9 @@ impl Scroll {
             rtl: false,
             child_width: 0,
             anchor: None,
+            anchor_into: 0,
             background: None,
+            reports: false,
         }
     }
     /// The color behind a child too short to fill the view.
@@ -58,12 +63,15 @@ impl Scroll {
             && let Some(child) = cx.children().first().copied()
         {
             self.anchor = cx.child_anchor_at(child, self.offset);
+            // A place is the top of a line, and the view may be partway down one.
+            self.anchor_into = self.anchor.as_ref().and_then(|a| cx.child_anchor_y(child, a)).map_or(0, |y| self.offset.saturating_sub(y));
         }
     }
     /// The same, for a child that knows the place itself, because it's the one changing.
     pub(crate) fn hold_at(&mut self, anchor: Anchor) {
         if self.anchor.is_none() && self.offset != 0 {
             self.anchor = Some(anchor);
+            self.anchor_into = 0;
         }
     }
     fn max_offset(&self) -> u32 {
@@ -71,6 +79,15 @@ impl Scroll {
     }
     pub fn offset(&self) -> u32 {
         self.offset
+    }
+    /// How much shows at a time.
+    pub fn view(&self) -> u32 {
+        self.view
+    }
+    /// Raises `Event::Scrolled` when the view moves by the user's hand or the program's, not as content grows.
+    pub fn report_scrolling(mut self) -> Self {
+        self.reports = true;
+        self
     }
     /// Whether the end of the content is in view.
     pub fn at_end(&self) -> bool {
@@ -88,6 +105,10 @@ impl Scroll {
             self.offset = offset;
             cx.relayout();
             cx.repaint();
+            if self.reports {
+                let id = cx.id();
+                cx.emit(Event::Scrolled(id));
+            }
         }
     }
     /// Moves the view to show this much of the child, `y` being from the top of the view, and says how far that moved it
@@ -189,7 +210,7 @@ impl Widget for Scroll {
         // Only placing a child is sure to have rewrapped it, so its places are known only now.
         let anchor = self.anchor.take().filter(|_| !(self.follow_end && at_end));
         if let Some(y) = anchor.and_then(|a| cx.child_anchor_y(child, &a)) {
-            let held = y.min(self.max_offset());
+            let held = (y + self.anchor_into).min(self.max_offset());
             if held != self.offset {
                 self.offset = held;
                 cx.place_child(child, place(held));

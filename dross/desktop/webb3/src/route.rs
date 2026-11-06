@@ -123,13 +123,19 @@ impl Route {
             Some("webb") if at(1) == Some("notes") => Route::Notes((path.len() > 2).then(|| path[2..].join("/"))),
             Some("webb") if at(1) == Some("scouts") => Route::Scouts(owned(2)),
             Some("webb") => Route::Webb(item),
+            Some("inbox") => Route::Inbox(owned(1)),
             Some("board") => Route::Board(owned(1)),
             Some("files") => Route::Files(owned(1)),
             Some("register" | "todos") => Route::Todos {
                 id: at(1).and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0).map(|n| n.to_string()),
                 create: at(1) == Some("new"),
             },
-            _ => Route::Inbox(item),
+            // Other clients say which kind of row they mean.
+            _ => match item.as_deref().map(|item| item.split_once(':')) {
+                Some(Some(("p", id))) => Route::Permission(id.to_string()),
+                Some(Some(("i" | "c", id))) => Route::Inbox(Some(id.to_string())),
+                _ => Route::Inbox(item),
+            },
         }
     }
 

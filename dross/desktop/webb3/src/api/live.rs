@@ -1,7 +1,7 @@
 //! What a task's stream adds to its transcript, the commands it was sent, and searching and the board.
 use alloc::{string::String, vec::Vec};
 use serde_json::Value;
-use super::{millis, number, optional, rows, text};
+use super::{Said, flag, millis, number, optional, rows, text};
 
 /// Streaming text. `off` is where `text` starts, in UTF-16 units as the server counts. Output has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +50,8 @@ pub struct Command {
     pub result: Option<String>,
     pub result_item_id: Option<String>,
     pub sender: Option<String>,
+    /// webb3 wrote its text.
+    pub composed: bool,
     pub created_at: Option<i64>,
 }
 impl Command {
@@ -66,8 +68,21 @@ impl Command {
             result: optional(value, "result"),
             result_item_id: optional(value, "resultItemId"),
             sender: optional(value, "sender"),
+            composed: flag(value, "composed"),
             created_at: millis(value, "createdAt"),
         })
+    }
+    /// What it sends, for a `send`.
+    pub fn content(&self) -> &[Value] {
+        rows(&self.payload, "content")
+    }
+    /// The words it sends, as the message will have them.
+    pub fn text(&self) -> String {
+        Said::of(self.content()).text
+    }
+    /// Whether webb3 wrote its text, so that webb3's tags in it mean what they say.
+    pub fn from_webb3(&self) -> bool {
+        self.composed || self.sender.as_deref().is_some_and(|s| !s.is_empty() && s != "vm")
     }
     /// What a held start is waiting for.
     pub fn claude_auth(&self) -> Option<ClaudeAuth> {
@@ -78,6 +93,29 @@ impl Command {
         let auth = result.get("claudeAuth").filter(|a| a.is_object())?;
         let reason = auth.get("reason")?.as_str().filter(|r| matches!(*r, "signIn" | "savedLogin" | "unavailable"))?;
         Some(ClaudeAuth { reason: reason.into(), account: optional(auth, "account") })
+    }
+}
+
+/// A background task of a session, as its row reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundTask {
+    pub id: String,
+    pub title: String,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub output: String,
+    pub output_truncated: bool,
+}
+impl BackgroundTask {
+    pub fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: value.get("id")?.as_str()?.into(),
+            title: text(value, "title"),
+            command: optional(value, "command"),
+            cwd: optional(value, "cwd"),
+            output: text(value, "output"),
+            output_truncated: flag(value, "outputTruncated"),
+        })
     }
 }
 

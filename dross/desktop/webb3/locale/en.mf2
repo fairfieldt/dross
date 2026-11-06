@@ -329,3 +329,316 @@ settings_servers_only_address = {{Use only the server address: {$address}}}
 settings_servers_no_key = {{Paste a key for this server.}}
 settings_servers_bad_key = {{Paste the whole key, with no spaces.}}
 settings_servers_no_certificates = {{This machine has no certificates for HTTPS servers.}}
+webb = {{Webb}}
+todo_named = {{To-do {$todo}: {$title}}}
+you_denied = {{You denied: {$what}}}
+you_allowed = {{You allowed: {$what}}}
+inbox_answer = {{Inbox answer}}
+inbox_or_todo = {{Inbox or To-do item}}
+action_time = {{Action time: {$at}}}
+action_via = {{Via {$via}}}
+todo_ref = {{To-do {$todo}}}
+you_marked = {{You marked}}
+you_dropped = {{You dropped}}
+marked_done = {{ done: {$title}}}
+you_replied_to = {{You replied to}}
+you_marked_done = {{You marked done:}}
+request = {{Request}}
+action_answered = {{Answered}}
+action_completed = {{Completed}}
+action_reopened = {{Reopened}}
+action_skipped = {{Skipped}}
+action_dropped = {{Dropped}}
+action_approved = {{Approved}}
+action_denied = {{Denied}}
+action_updated = {{Updated}}
+question = {{Question}}
+questions = {{Questions}}
+answer_copied = {{{$question}
+
+Answer: {$answer}}}
+compacted = {{Context compacted}}
+output = {{Output}}
+step_commit = {{Commit}}
+step_commit_message = {{Commit the changes.}}
+step_create_pr = {{Create PR}}
+step_create_pr_message = {{Push the branch and open a pull request.}}
+step_merge = {{Merge}}
+step_merge_message = {{Merge the pull request.}}
+step_fix_ci = {{Fix CI}}
+step_fix_ci_message = {{Fix the failing CI checks.}}
+step_comments = {{Address comments}}
+step_comments_message = {{Address the review comments.}}
+step_conflicts = {{Resolve conflicts}}
+step_conflicts_message = {{Resolve the merge conflicts.}}
+step_verify = {{Verify}}
+step_verify_message = {{Check that the change works.}}
+not_delivered = {{Not delivered}}
+not_delivered_because = {{Not delivered: {$why}}}
+unsending = {{Unsending…}}
+couldnt_unsend = {{Couldn't unsend}}
+couldnt_unsend_because = {{Couldn't unsend: {$why}}}
+plain_words = {{{$words}}}
+send_now_failed = {{Send now failed}}
+send_now_failed_because = {{Send now failed: {$why}}}
+queued_compaction = {{Queued until compaction finishes}}
+waiting_for_codex = {{Waiting for Codex to read this message}}
+queued_step = {{Queued until the current step finishes}}
+sending = {{Sending…}}
+cancel_delivery = {{Cancel delivery}}
+send_now = {{Send now}}
+unsend = {{Unsend}}
+dismiss = {{Dismiss}}
+background_running = .input {$count :number}
+  .match $count
+  one {{{$count} background task running}}
+  * {{{$count} background tasks running}}
+background_unknown = {{Task details are unavailable.}}
+recent_output = {{Showing recent output}}
+no_output = {{No output yet.}}
+stopped_title = {{Stopped}}
+prompt_label = {{Prompt}}
+tool_inbox_items = {{Inbox items}}
+tool_read_inbox_item = {{Read Inbox item}}
+tool_respond_inbox = {{Respond to Inbox item}}
+tool_run_proposal = {{Request Inbox proposal}}
+tool_retry_start = {{Retry saved request}}
+tool_your_tasks = {{Your tasks}}
+tool_all_tasks = {{All tasks}}
+tool_finished_tasks = {{Finished tasks}}
+tool_tasks_need_you = {{Tasks that need you}}
+tool_active_tasks = {{Active tasks}}
+tool_on = {{ on {$place}}}
+tool_in = {{ in {$place}}}
+tool_matching = {{ matching “{$query}”}}
+tool_waiting_on = {{ waiting on {$who}}}
+tool_rename = {{Name {$task}: {$title}}}
+tool_clear_name = {{Clear name for {$task}}}
+tool_read = {{Read {$what}}}
+tool_acknowledged = {{Acknowledged reading a handoff}}
+tool_crash_check = {{Acknowledged crash check}}
+tool_classified = {{Classified a final message}}
+tool_recover_delivery = {{Recover held delivery}}
+tool_machines = {{Machines}}
+tool_projects = {{Projects}}
+tool_projects_on = {{Projects on {$machine}}}
+tool_quoted = {{“{$words}”}}
+tool_searched = {{Searched {$task}}}
+tool_searched_for = {{Searched {$task} for {$what}}}
+tool_read_items = {{Read items in {$task}}}
+tool_searched_tasks = {{Searched tasks for “{$query}”}}
+tool_transcript = {{Transcript of {$task}}}
+tool_shared = {{Shared {$name}}}
+tool_shared_file = {{Shared a file}}
+tool_files = {{Files}}
+tool_files_matching = {{Files matching “{$query}”}}
+tool_file = {{File {$name}}}
+tool_saved = {{Saved {$name}}}
+tool_saved_file = {{Saved a file}}
+tool_board = {{Board}}
+tool_board_thread = {{Board thread}}
+tool_board_matching = {{Board posts matching “{$query}”}}
+tool_notes = {{Notes}}
+tool_notes_in = {{Notes in {$prefix}}}
+tool_read_note = {{Read note {$path}}}
+tool_wrote_note = {{Wrote note {$path}}}
+tool_searched_notes = {{Searched notes for “{$query}”}}
+tool_deleted_note = {{Deleted note {$path}}}
+tool_wake = {{Wake-up}}
+tool_wake_at = {{Wake-up at {$time}}}
+tool_wake_in = {{Wake-up in {$time}}}
+tool_cancel_wake = {{Canceled wake-up}}
+tool_wakes = {{Wake-ups}}
+tool_open_todos = {{Open To-dos}}
+tool_all_todos = {{All To-dos}}
+tool_todos_status = {{To-dos: {$status}}}
+tool_todo = {{To-do {$todo}}}
+tool_reviewed_todos = {{Reviewed To-dos}}
+tool_reviewed_todos_in = {{Reviewed To-dos in {$project}}}
+tool_added_todo = {{Added To-do {$todo}}}
+tool_updated_todo = {{Updated To-do {$todo}}}
+tool_closed_todo = {{Closed To-do {$todo}}}
+tool_merged_todo = {{Merged To-do {$from} into {$into}}}
+tool_scout_health = {{Scout health summary}}
+tool_publish_scout_health = {{Recorded Scout check metadata}}
+tool_scouts = {{Scouts}}
+tool_paused_scout = {{Paused Scout {$scout}}}
+tool_resumed_scout = {{Resumed Scout {$scout}}}
+tool_created_scout = {{Created Scout {$scout}}}
+tool_changed_scout = {{Changed Scout {$scout}}}
+tool_removed_scout = {{Removed Scout {$scout}}}
+tool_needs_attention = {{Needs attention}}
+tool_needs_attention_lower = {{needs attention}}
+tool_response_recorded = {{Response recorded}}
+tool_proposal_requested = {{Proposal requested}}
+tool_need_response = {{{$count :number} need a response}}
+tool_none = {{none}}
+tool_none_title = {{None.}}
+tool_nothing_new = {{nothing new}}
+tool_nothing_found = {{nothing found}}
+tool_nothing_found_title = {{Nothing found.}}
+tool_none_waiting = {{none waiting}}
+tool_nothing_to_reconcile = {{nothing to reconcile}}
+tool_version = {{version {$version :number}}}
+tool_new = {{new}}
+tool_versions_erased = {{earlier versions erased}}
+tool_every = {{every {$minutes :number} min}}
+tool_count_active_tasks = .input {$count :number}
+  .match $count
+  one {{{$count} active task}}
+  * {{{$count} active tasks}}
+tool_count_tasks = .input {$count :number}
+  .match $count
+  one {{{$count} task}}
+  * {{{$count} tasks}}
+tool_count_tasks_more = .input {$count :number}
+  .match $count
+  one {{{$count} task and more}}
+  * {{{$count} tasks and more}}
+tool_count_turns = .input {$count :number}
+  .match $count
+  one {{{$count} turn}}
+  * {{{$count} turns}}
+tool_count_projects = .input {$count :number}
+  .match $count
+  one {{{$count} project}}
+  * {{{$count} projects}}
+tool_count_matches = .input {$count :number}
+  .match $count
+  one {{{$count} match}}
+  * {{{$count} matches}}
+tool_count_files = .input {$count :number}
+  .match $count
+  one {{{$count} file}}
+  * {{{$count} files}}
+tool_count_posts = .input {$count :number}
+  .match $count
+  one {{{$count} post}}
+  * {{{$count} posts}}
+tool_count_notes = .input {$count :number}
+  .match $count
+  one {{{$count} note}}
+  * {{{$count} notes}}
+tool_count_wakes = .input {$count :number}
+  .match $count
+  one {{{$count} wake-up}}
+  * {{{$count} wake-ups}}
+tool_count_todos = .input {$count :number}
+  .match $count
+  one {{{$count} To-do}}
+  * {{{$count} To-dos}}
+tool_count_check = .input {$count :number}
+  .match $count
+  one {{{$count} To-do to check}}
+  * {{{$count} To-dos to check}}
+tool_count_duplicates = .input {$count :number}
+  .match $count
+  one {{{$count} possible duplicate}}
+  * {{{$count} possible duplicates}}
+tool_count_scouts = .input {$count :number}
+  .match $count
+  one {{{$count} Scout}}
+  * {{{$count} Scouts}}
+tool_status_working = {{working}}
+tool_status_idle = {{idle}}
+tool_status_error = {{hit an error}}
+tool_status_offline = {{offline}}
+tool_status_responding = {{responding}}
+tool_status_waiting_on_tasks = {{waiting on tasks}}
+tool_status_available = {{available}}
+tool_status_reply_pending = {{reply pending}}
+tool_status_unknown = {{activity unknown}}
+tool_end_stopped = {{was stopped}}
+tool_end_ended = {{ended}}
+tool_end_offline = {{is offline}}
+tool_waiting_approval = {{Waiting for your approval}}
+tool_task_not_started = {{Task not started}}
+tool_task_start_failed = {{Task start failed}}
+tool_starting_task = {{Starting task}}
+tool_started_task = {{Started task}}
+tool_auth_saved = {{Choose the saved Claude login}}
+tool_auth_sign_in = {{Sign in to Claude Code}}
+tool_auth_retry = {{Retry the sign-in check}}
+tool_open_inbox = {{Open Inbox}}
+tool_message_to = {{Message to}}
+tool_not_confirmed = {{Not confirmed yet}}
+tool_waiting_its_tasks = {{Waiting for its tasks}}
+tool_waiting_for = .input {$count :number}
+  .match $count
+  one {{Waiting for {$count} task}}
+  * {{Waiting for {$count} tasks}}
+tool_waited_its_tasks = {{Waited for its tasks}}
+tool_waited_count = .input {$count :number}
+  .match $count
+  one {{Waited for {$count} task}}
+  * {{Waited for {$count} tasks}}
+tool_waited = {{Waited for}}
+tool_nothing_yet = {{Nothing yet after {$seconds :number} s}}
+tool_not_working = {{Not working}}
+tool_asked_stop = {{Asked to stop}}
+tool_stopping = {{Stopping}}
+tool_post_board = {{Post on the board}}
+tool_post_to = {{Post to {$to}}}
+tool_report_to_webb = {{Report to Webb}}
+tool_webb_not_running = {{Webb wasn't running, so it went to your inbox}}
+tool_said_on_call = {{Said on the call}}
+tool_message_to_you = {{Message to you}}
+tool_call_to_you = {{Call to you}}
+tool_called_you = {{Called you}}
+tool_sent_to_inbox = {{Sent to your inbox instead}}
+tool_answered = {{Answered}}
+tool_completed = {{Completed}}
+tool_withdrawn = {{Withdrawn by the task}}
+tool_done_needs = {{Done: {$needs}}}
+tool_answered_in_task = {{Answered in the task}}
+tool_not_sent = {{Not sent}}
+tool_delivery_unconfirmed = {{Delivery unconfirmed}}
+tool_question_for_you = {{Question for you}}
+tool_input = {{Input}}
+tool_open_inbox_item = {{Open Inbox item}}
+tool_needs_your_response = {{Needs your response}}
+tool_notice = {{Notice}}
+tool_can_write_answer = {{You can write an answer.}}
+tool_the_board = {{the board}}
+tool_in_homelab = {{in homelab}}
+tool_last_report = {{last report {$age}}}
+tool_no_reports = {{no reports yet}}
+tool_online = {{online}}
+tool_turn = {{Turn {$number :number}}}
+tool_commentary = {{Commentary}}
+tool_failed_no_answer = {{Failed · No answer}}
+tool_interrupted_no_answer = {{Interrupted · No answer}}
+tool_no_answer = {{No answer}}
+tool_approval = {{Tool approval}}
+field_changed = {{{$field} — changed}}
+field_unchanged = {{{$field} — unchanged}}
+before = {{Before}}
+after = {{After}}
+needs_an_answer = {{Needs an answer}}
+message_not_here = {{That message isn't in this task.}}
+activity_now = {{{$what}…}}
+find = {{Find in conversation}}
+find_next = {{Next}}
+find_previous = {{Previous}}
+find_close = {{Close}}
+find_count = {{{$at :number} of {$count :number}}}
+find_none = {{No matches}}
+find_more = {{{$at :number} of {$count :number}+}}
+close = {{Close}}
+picture = {{Picture}}
+couldnt_stop = {{Couldn't stop}}
+couldnt_stop_because = {{Couldn't stop: {$why}}}
+task_menu = {{Task menu}}
+copy_link = {{Copy link}}
+copy_conversation = {{Copy conversation}}
+conversation_copied = {{Conversation copied.}}
+archive = {{Archive}}
+unarchive = {{Unarchive}}
+parent_session = {{Parent session}}
+started_by_number = {{Started by #{$number :number}}}
+started_by_task = {{Started by another task}}
+tokens_used = {{{$input} in {$output} out}}
+tokens_cached = {{{$input} in {$output} out ({$percent :number}% cache hit)}}
+context_used = {{{$used}/{$limit}}}
+context_percent = {{{$used}/{$limit} ({$percent :number}%)}}
+archive_vm_warning = {{Archiving this task deletes its VM.}}

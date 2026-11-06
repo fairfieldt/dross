@@ -555,9 +555,9 @@ def certificates(destination, name):
 def webb3(tls=None, switch=False):
     """Native webb3 under the CPU window server, against a fake server on this machine that it finds by name, through
     the e1000 and Netstack3. It has its network and key by grant. Lists its tasks, opens one with its pictures and
-    sends it a message. With `tls` 'good' it does so over TLS; with 'other', the server's certificate is from an
-    authority it doesn't trust, so nothing may be sent. With `switch`, a key typed into Settings > Servers takes the
-    window to a second server instead."""
+    sends it a message, which the task answers as it writes it, and then asks something. With `tls` 'good' it does so
+    over TLS; with 'other', the server's certificate is from an authority it doesn't trust, so nothing may be sent. With
+    `switch`, a key typed into Settings > Servers takes the window to a second server instead."""
     sys.path.insert(0, str(here))
     import fake_webb3
     destination = desktop / 'target/ui-webb3'
@@ -664,8 +664,22 @@ def webb3(tls=None, switch=False):
         press(connection, *'hi')
         press(connection, 'ret')
         until('the message', lambda: server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands'))
-        time.sleep(1)
         shot(connection, 'sent')
+        # What it writes shows as it's written: the screen changes between pictures, with the reply not yet in.
+        until('the reply to begin', server.writing.is_set)
+        time.sleep(2)
+        shot(connection, 'writing')
+        time.sleep(1)
+        shot(connection, 'writing-more')
+        until('the reply', server.written.is_set)
+        # The reply counts as seen only when it's on screen, and it's the client that says so.
+        until('the reply to be seen', lambda: server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/reviewed'))
+        shot(connection, 'answered')
+        # A question shows in the conversation, once the list has heard of it.
+        server.ask()
+        until('the question', lambda: len(server.seen('GET', '/api/inbox')) > 1)
+        time.sleep(2)
+        shot(connection, 'asked')
         connection.sendall(b'quit\n')
     machine.qemu.wait(timeout=30)
     server.done.set()
@@ -675,6 +689,10 @@ def webb3(tls=None, switch=False):
     panicked = any('webb3' in line and 'panic' in line for line in log.read_text(errors='replace').splitlines())
     if sent['payload']['content'][0]['text'] != 'hi' or not all(r[3] for r in server.requests) or panicked:
         raise SystemExit(f'webb3 failed: sent {sent}, or an unauthorized request, or a panic; see {log}')
+    reviewed = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/reviewed')[0][2])
+    pictures = [(destination / f'{name}.ppm').read_bytes() for name in ['sent', 'writing', 'writing-more', 'answered', 'asked']]
+    if reviewed['itemId'] != server.session['finalItemId'] or len(set(pictures)) != len(pictures):
+        raise SystemExit(f'webb3 failed: reviewed {reviewed}, or the screen stayed the same between pictures; see {destination}')
     print('webb3: ok')
 
 
