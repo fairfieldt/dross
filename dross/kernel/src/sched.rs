@@ -67,7 +67,7 @@ pub struct Thread {
     pub cpu_tsc: AtomicU64,
     /// User TLS base; RV64 live TP is observed at each user trap.
     pub fs_base: AtomicU64,
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(not(target_arch = "x86_64"))]
     pending_tls: Mutex<Option<u64>>,
     /// Optional user word zeroed and woken when the thread exits.
     pub clear_tid: AtomicU64,
@@ -283,7 +283,7 @@ pub fn init_cpu() {
         kernel_charge: Mutex::new(None),
         cpu_tsc: AtomicU64::new(0),
         fs_base: AtomicU64::new(0),
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
         clear_tid: AtomicU64::new(0),
         process: None,
@@ -444,7 +444,7 @@ fn spawn_with_stack(
         kernel_charge: Mutex::new(Some(kernel_charge)),
         cpu_tsc: AtomicU64::new(0),
         fs_base: AtomicU64::new(fs_base),
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(not(target_arch = "x86_64"))]
         pending_tls: Mutex::new(None),
         clear_tid: AtomicU64::new(actions.exit_word),
         process: Some(process.clone()),
@@ -504,7 +504,7 @@ pub fn set_fs_base(v: u64) {
 
 /// Request a TLS update even if the target is currently running in user mode.
 pub fn set_thread_tls(thread: &Arc<Thread>, value: u64) {
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         // Serialize the requested value with trap observations: user TP can
         // change without a syscall and must not overwrite a pending update.
@@ -522,7 +522,7 @@ pub fn set_thread_tls(thread: &Arc<Thread>, value: u64) {
     kick(thread);
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn observe_user_tls(observed: u64) {
     let thread = current();
     let pending = thread.pending_tls.lock();
@@ -531,7 +531,7 @@ pub fn observe_user_tls(observed: u64) {
     }
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn return_user_tls(observed: u64) -> u64 {
     let thread = current();
     let mut pending = thread.pending_tls.lock();

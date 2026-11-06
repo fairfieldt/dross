@@ -420,7 +420,7 @@ pub fn load(
     };
 
     // The stack, built in a kernel buffer and copied into its top page(s).
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         let restorer = Arc::new(Memory::anonymous_in(4096, false, false, p.account)?);
         restorer.write(0, &crate::cpu::SIGRETURN_CODE)?;

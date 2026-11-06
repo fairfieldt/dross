@@ -268,7 +268,16 @@ fn riscv_cpuinfo_text(cpus: u32) -> String {
     }
     out
 }
-#[cfg(not(target_arch = "riscv64"))]
+/// Reports what `hwcap` promises, without identifiers Unixd can't read from user mode.
+#[cfg(target_arch = "aarch64")]
+fn cpuinfo_text() -> String {
+    let mut out = String::new();
+    for processor in 0..crate::smp::online() {
+        out.push_str(&alloc::format!("processor\t: {processor}\nFeatures\t: fp asimd\n\n"));
+    }
+    out
+}
+#[cfg(target_arch = "x86_64")]
 fn cpuinfo_text() -> String {
     let mut brand = [0u8; 48];
     for (i, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {

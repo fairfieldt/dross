@@ -1,16 +1,16 @@
-//! Linux LP64 wire layouts. RV64 uses asm-generic stat and naturally aligned
+//! Linux LP64 wire layouts. RV64 and AArch64 use asm-generic stat and naturally aligned
 //! epoll_event; x86-64 retains its historical stat and packed epoll_event.
 //! Sources: Linux UAPI asm-generic/{stat,statfs,fcntl,termbits}.h and
-//! linux/eventpoll.h; musl arch/{generic,x86_64,riscv64}/bits and sys/socket.h.
+//! linux/eventpoll.h; musl arch/{generic,x86_64,riscv64,aarch64}/bits and sys/socket.h.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Abi {
     X86_64,
     Riscv64,
 }
-#[cfg(target_arch = "riscv64")]
+#[cfg(not(target_arch = "x86_64"))]
 pub const TARGET: Abi = Abi::Riscv64;
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(target_arch = "x86_64")]
 pub const TARGET: Abi = Abi::X86_64;
 
 pub const STAT_MAX_BYTES: usize = 144;

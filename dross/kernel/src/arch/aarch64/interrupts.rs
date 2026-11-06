@@ -1,0 +1,101 @@
+use core::arch::{asm, global_asm};
+use dross_abi::vm;
+pub const RESCHED: u8 = 1;
+pub const SHOOTDOWN: u8 = 2;
+const SYNC: u64 = 0;
+const IRQ: u64 = 1;
+const EC_SVC: u64 = 0x15;
+const EC_INSTRUCTION_ABORT: u64 = 0x20;
+const EC_DATA_ABORT: u64 = 0x24;
+/// The first REGISTER_WORDS are serialized for process controllers; `cause` (ESR_EL1) is private.
+#[repr(C)]
+pub struct Frame {
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u64,
+    pub tls: u64,
+    pub cause: u64,
+}
+const _: () = assert!(size_of::<Frame>() == 288);
+global_asm!(include_str!("trap.S"));
+/// Which access a translation, access flag or permission abort needs, if it is one of those.
+fn abort_access(esr: u64) -> Option<u64> {
+    if !matches!(esr & 0x3f, 0x04..=0x0f) {
+        return None;
+    }
+    if esr >> 26 == EC_INSTRUCTION_ABORT {
+        return Some(vm::EXECUTE);
+    }
+    // Cache maintenance reports as a write but needs only read access (CM, WnR).
+    Some(if esr & (1 << 6) != 0 && esr & (1 << 8) == 0 { vm::WRITE } else { vm::READ })
+}
+#[unsafe(no_mangle)]
+extern "C" fn a64_trap(f: &mut Frame, kind: u64) {
+    let user = f.pstate & 0xf == 0;
+    if user { crate::sched::observe_user_tls(f.tls); }
+    let class = f.cause >> 26;
+    match kind {
+        IRQ => crate::irq::dispatch(),
+        SYNC if user && class == EC_SVC => {
+            let nr = f.x[8];
+            crate::cpu::this().sched.last_syscall.store(nr, core::sync::atomic::Ordering::Relaxed);
+            let supervised = crate::sched::current_process().supervisor.lock().is_some();
+            if supervised && nr & dross_abi::NATIVE == 0 {
+                f.x[0] = crate::supervisor::syscall(f);
+            } else {
+                match crate::syscall::dispatch(nr & !dross_abi::NATIVE,
+                    [f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]]) {
+                    Ok(v) => { f.x[0] = 0; f.x[1] = v; }
+                    Err(e) => { f.x[0] = e as i64 as u64; f.x[1] = 0; }
+                }
+            }
+        }
+        SYNC if user => {
+            let value: u64;
+            unsafe {
+                asm!("mrs {}, far_el1", out(reg) value);
+            }
+            if matches!(class, EC_INSTRUCTION_ABORT | EC_DATA_ABORT)
+                && abort_access(f.cause).is_some_and(|access| crate::paging::fault(value, access))
+            {
+                return_to_user(f);
+                return;
+            }
+            #[cfg(feature = "audit-test")]
+            crate::println!("aarch64: user fault esr {:#x} pc {:#x} address {:#x}", f.cause, f.pc, value);
+            if crate::supervisor::fault(f, value) {
+                return_to_user(f);
+                return;
+            }
+            crate::println!(
+                "fault: {} esr {:#x} pc {:#x} address {:#x}",
+                crate::sched::current_process().name,
+                f.cause,
+                f.pc,
+                value
+            );
+            crate::sched::current_process().kill(-1);
+        }
+        _ => {
+            let value: u64;
+            unsafe {
+                asm!("mrs {}, far_el1", out(reg) value);
+            }
+            panic!(
+                "kernel exception kind {} esr {:#x} pc {:#x} far {:#x}",
+                kind, f.cause, f.pc, value
+            );
+        }
+    }
+    if user {
+        return_to_user(f);
+    } else {
+        crate::sched::preempt_point();
+    }
+}
+fn return_to_user(f: &mut Frame) {
+    crate::supervisor::user_return(f);
+    crate::syscall::complete();
+    f.tls = crate::sched::return_user_tls(f.tls);
+}

@@ -334,7 +334,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::IRQ_MSI
         | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE => 1,
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(not(target_arch = "x86_64"))]
         sys::DMA_BUFFER if a[1] == dma::physical::ALLOCATE => 1,
         _ => 0,
     };
@@ -462,7 +462,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
     }
 
     match n {
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(not(target_arch = "x86_64"))]
         sys::IRQ_BIND => {
             let t=p.handles.lock();
             let resource=get_obj!(t,a[0] as u32,Resource,rights::WRITE)?;
@@ -472,7 +472,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let irq=Interrupt::bind(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?,notification,a[3])?;
             insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(not(target_arch = "x86_64"))]
         sys::IRQ_ACK => {
             let irq=get_obj!(p.handles.lock(),a[0] as u32,Interrupt,rights::WRITE)?;
             irq.ack();Ok(0)
@@ -1462,11 +1462,11 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             copy_out(&p, a[4], &out)?;
             insert(&mut incoming, Object::Interrupt(Arc::new(irq)))
         }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(not(target_arch = "x86_64"))]
         sys::DMA_BUFFER => {
             let resource=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::WRITE)?;
             resource.check(Kind::PhysicalDma,0,1)?;
-            if !crate::rv64::physical_dma_supported() {return Err(Error::NotFound);}
+            if !crate::board::physical_dma_supported() {return Err(Error::NotFound);}
             match a[1] {
                 dma::physical::ALLOCATE => {
                     let allocation=crate::physical_dma::allocate(a[2])?;

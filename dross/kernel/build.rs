@@ -8,6 +8,12 @@ fn main() {
         println!("cargo:rerun-if-env-changed=DROSS_RV_INIT");
         return;
     }
+    if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
+        println!("cargo:rustc-link-arg-bins=-T{dir}/aarch64.ld");
+        println!("cargo:rerun-if-changed=aarch64.ld");
+        println!("cargo:rerun-if-env-changed=DROSS_A64_INIT");
+        return;
+    }
     println!("cargo:rustc-link-arg-bins=-T{dir}/link.ld");
     println!("cargo:rerun-if-changed=link.ld");
 

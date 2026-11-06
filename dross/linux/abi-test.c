@@ -26,10 +26,10 @@
 #include <unistd.h>
 #define AT(t,m,n) _Static_assert(offsetof(t,m)==(n),#t "." #m)
 _Static_assert(sizeof(long)==8,"LP64");
-#if defined(__riscv) && __riscv_xlen == 64
-_Static_assert(sizeof(struct stat)==128 && sizeof(((struct stat*)0)->st_nlink)==4 && sizeof(((struct stat*)0)->st_blksize)==4,"RV64 stat");
+#if (defined(__riscv) && __riscv_xlen == 64) || defined(__aarch64__)
+_Static_assert(sizeof(struct stat)==128 && sizeof(((struct stat*)0)->st_nlink)==4 && sizeof(((struct stat*)0)->st_blksize)==4,"generic stat");
 AT(struct stat,st_mode,16);AT(struct stat,st_nlink,20);AT(struct stat,st_uid,24);AT(struct stat,st_gid,28);AT(struct stat,st_rdev,32);
-_Static_assert(sizeof(struct epoll_event)==16,"RV64 epoll");AT(struct epoll_event,data,8);
+_Static_assert(sizeof(struct epoll_event)==16,"generic epoll");AT(struct epoll_event,data,8);
 #elif defined(__x86_64__)
 _Static_assert(sizeof(struct stat)==144 && sizeof(((struct stat*)0)->st_nlink)==8 && sizeof(((struct stat*)0)->st_blksize)==8,"x86 stat");
 AT(struct stat,st_mode,24);AT(struct stat,st_nlink,16);AT(struct stat,st_uid,28);AT(struct stat,st_gid,32);AT(struct stat,st_rdev,40);
@@ -49,7 +49,11 @@ _Static_assert(sizeof(struct sockaddr_in)==16 && sizeof(struct sockaddr_in6)==28
 AT(struct sockaddr_in,sin_addr,4);AT(struct sockaddr_in6,sin6_addr,8);AT(struct sockaddr_in6,sin6_scope_id,24);AT(struct sockaddr_un,sun_path,2);
 _Static_assert(sizeof(struct flock)==32,"flock");AT(struct flock,l_start,8);AT(struct flock,l_len,16);AT(struct flock,l_pid,24);
 _Static_assert(F_GETLK==5 && F_SETLK==6 && F_SETLKW==7 && F_OFD_GETLK==36,"fcntl");
-_Static_assert(O_CLOEXEC==0x80000 && O_NONBLOCK==0x800 && O_NOFOLLOW==0x20000,"open flags");
+#ifdef __aarch64__
+_Static_assert(O_CLOEXEC==0x80000 && O_NONBLOCK==0x800 && O_NOFOLLOW==0x8000 && O_DIRECTORY==0x4000,"open flags");
+#else
+_Static_assert(O_CLOEXEC==0x80000 && O_NONBLOCK==0x800 && O_NOFOLLOW==0x20000 && O_DIRECTORY==0x10000,"open flags");
+#endif
 _Static_assert(MAP_SHARED==1 && MAP_PRIVATE==2 && MAP_FIXED==0x10 && MAP_ANONYMOUS==0x20,"mmap flags");
 _Static_assert(TCGETS==0x5401 && TCSETS==0x5402 && FIONREAD==0x541b,"termios ioctls");
 _Static_assert(TIOCGPTN==0x80045430 && TIOCSPTLCK==0x40045431 && sizeof(struct winsize)==8,"PTY ioctls");AT(struct termios,c_cc,17);
@@ -110,6 +114,13 @@ static void terminal(void){
 int main(void){setbuf(stdout,0);int fd=files();epoll_checks();if(fd>=0)rights(fd);terminal();unlink("/tmp/linux-abi-file");struct utsname uts;int ok=uname(&uts)==0;
 #ifdef __riscv
  CHECK("uname machine",ok && !strcmp(uts.machine,"riscv64"));char cpu[1024]={0};int f=open("/proc/cpuinfo",O_RDONLY);ssize_t n=f>=0?read(f,cpu,sizeof cpu-1):-1;CHECK("proc ISA",n>0 && strstr(cpu,"rv64") && strstr(cpu,"isa"));if(f>=0)close(f);
+#elif defined(__aarch64__)
+ CHECK("uname machine",ok && !strcmp(uts.machine,"aarch64"));char cpu[1024]={0};int f=open("/proc/cpuinfo",O_RDONLY);ssize_t n=f>=0?read(f,cpu,sizeof cpu-1):-1;CHECK("proc features",n>0 && strstr(cpu,"asimd"));if(f>=0)close(f);
+ char target[]="/tmp/linux-abi-flags";int made=open(target,O_CREAT|O_TRUNC|O_RDWR,0600);if(made>=0)close(made);
+ errno=0;CHECK("O_DIRECTORY refuses a file",open(target,O_RDONLY|O_DIRECTORY)==-1 && errno==ENOTDIR);
+ CHECK("symlink",symlink(target,"/tmp/linux-abi-link")==0);errno=0;CHECK("O_NOFOLLOW refuses a symlink",open("/tmp/linux-abi-link",O_RDONLY|O_NOFOLLOW)==-1 && errno==ELOOP);
+ int getfl=open(target,O_RDONLY|O_NOFOLLOW);CHECK("F_GETFL reports this ABI's flags",getfl>=0 && (fcntl(getfl,F_GETFL)&O_NOFOLLOW));if(getfl>=0)close(getfl);
+ CHECK("renameat",renameat(AT_FDCWD,target,AT_FDCWD,"/tmp/linux-abi-renamed")==0 && access("/tmp/linux-abi-renamed",F_OK)==0);unlink("/tmp/linux-abi-link");unlink("/tmp/linux-abi-renamed");
 #else
  CHECK("uname machine",ok && !strcmp(uts.machine,"x86_64"));
 #endif

@@ -1,5 +1,5 @@
 //! Linux syscall-number adapters. Shared policy uses the existing canonical operation IDs.
-//! Numbers: musl v1.2.5 arch/{riscv64,x86_64}/bits/syscall.h.in and Linux asm-generic/unistd.h.
+//! Numbers: musl v1.2.5 arch/{riscv64,aarch64,x86_64}/bits/syscall.h.in and Linux asm-generic/unistd.h.
 //! https://git.musl-libc.org/cgit/musl/tree/arch/riscv64/bits/syscall.h.in?h=v1.2.5
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,7 +312,7 @@ pub enum Operation {
     RiscvFlushIcache = 65536,
 }
 pub fn decode(number: u64, arguments: [u64; 6]) -> Option<(u64, [u64; 6])> {
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(target_arch = "x86_64")]
     {
         Some((number, arguments))
     }
@@ -320,6 +320,36 @@ pub fn decode(number: u64, arguments: [u64; 6]) -> Option<(u64, [u64; 6])> {
     {
         riscv64(number, arguments)
     }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
+    {
+        aarch64(number, arguments)
+    }
+}
+/// AArch64 shares the generic table with RV64, but keeps renameat, and its open flags differ.
+#[cfg(any(target_arch = "aarch64", test))]
+pub fn aarch64(number: u64, mut arguments: [u64; 6]) -> Option<(u64, [u64; 6])> {
+    match number {
+        38 => {
+            arguments[4] = 0;
+            Some((Operation::Renameat2 as u64, arguments))
+        }
+        259 => None,
+        56 => {
+            arguments[2] = open_flags(arguments[2]);
+            riscv64(number, arguments)
+        }
+        _ => riscv64(number, arguments),
+    }
+}
+/// O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE have other values on AArch64 than the generic ones this service
+/// keeps, in the same four bits, so swapping them converts in both directions.
+#[cfg(any(target_arch = "aarch64", test))]
+pub fn open_flags(flags: u64) -> u64 {
+    const DIRECT_LARGE: u64 = 0o140000;
+    const DIRECTORY_NOFOLLOW: u64 = 0o600000;
+    flags & !(DIRECT_LARGE | DIRECTORY_NOFOLLOW)
+        | (flags & DIRECT_LARGE) << 2
+        | (flags & DIRECTORY_NOFOLLOW) >> 2
 }
 /// Convert only known RV numbers: an unknown number must never select an unrelated x86 operation.
 pub fn riscv64(number: u64, mut arguments: [u64; 6]) -> Option<(u64, [u64; 6])> {
@@ -663,6 +693,15 @@ mod tests {
             assert_eq!(riscv64(rv, [0; 6]).unwrap().0, operation);
         }
         assert!(riscv64(usize::MAX as u64, [0; 6]).is_none());
+    }
+    #[test]
+    fn aarch64_keeps_renameat_and_converts_open_flags() {
+        assert_eq!(aarch64(38, [1, 2, 3, 4, 5, 6]), Some((316, [1, 2, 3, 4, 0, 6])));
+        assert_eq!(aarch64(259, [0; 6]), None);
+        // AArch64 O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC, then its O_DIRECT|O_LARGEFILE.
+        assert_eq!(open_flags(0o2140000), 0o2600000);
+        assert_eq!(open_flags(0o600000), 0o140000);
+        assert_eq!(aarch64(56, [1, 2, 0o40000, 0, 0, 0]).unwrap().1[2], 0o200000);
     }
     #[test]
     fn rv_clone_uses_tls_before_child_tid() {

@@ -115,5 +115,5 @@ pub fn audit_test() {
     drop(held);
     assert_eq!(BYTES.load(Ordering::Acquire), 0);
     assert_eq!(account.stats()[0], baseline, "DMA pin quota rollback");
-    crate::println!("rv64: physical DMA pin, rollback and quiescent reclamation passed");
+    crate::println!("dma: physical DMA pin, rollback and quiescent reclamation passed");
 }

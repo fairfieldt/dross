@@ -43,6 +43,44 @@ rv_fp_probe:
     ret
 "#
 );
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+.global rv_fp_probe
+rv_fp_probe:
+    mov x9, x0
+    fmov d0, x0
+    fmov d31, x0
+    mrs x10, fpcr
+    mov x11, #0x400000
+    msr fpcr, x11
+    mrs x12, tpidr_el0
+    movz x13, #0xbeef
+    movk x13, #0xdead, lsl #16
+    msr tpidr_el0, x13
+    mov x14, #100
+1:
+    movz x8, #0x4000, lsl #16
+    orr x8, x8, #4
+    svc #0
+    subs x14, x14, #1
+    b.ne 1b
+    fmov x0, d0
+    eor x0, x0, x9
+    fmov x1, d31
+    eor x1, x1, x9
+    orr x0, x0, x1
+    mrs x1, fpcr
+    eor x1, x1, #0x400000
+    orr x0, x0, x1
+    mrs x1, tpidr_el0
+    eor x1, x1, x13
+    orr x0, x0, x1
+    msr tpidr_el0, x12
+    msr fpcr, x10
+    ret
+"#
+);
 unsafe extern "C" {
     fn rv_fp_probe(seed: u64) -> u64;
 }
@@ -51,6 +89,42 @@ fn context_probe(seed: u64) {
 }
 
 static DONE: AtomicU32 = AtomicU32::new(0);
+// A PL011: receive interrupt mask, then data. Reading the data clears its interrupt.
+#[cfg(target_arch = "aarch64")]
+fn uart_receive_interrupt(mapped: u64, _sifive: bool, on: bool) {
+    dross_abi::io::write32(mapped + 0x38, if on { 1 << 4 } else { 0 });
+    dross_abi::io::device_fence();
+}
+#[cfg(target_arch = "aarch64")]
+fn uart_read(mapped: u64, _sifive: bool) -> u8 {
+    dross_abi::io::read32(mapped) as u8
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn uart_receive_interrupt(mapped: u64, sifive: bool, on: bool) {
+    unsafe {
+        if sifive {
+            if on {
+                ((mapped + 12) as *mut u32).write_volatile(1);
+            }
+            ((mapped + 16) as *mut u32).write_volatile(if on { 2 } else { 0 });
+        } else {
+            ((mapped + 1) as *mut u8).write_volatile(on as u8);
+        }
+    }
+    dross_abi::io::device_fence();
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn uart_read(mapped: u64, sifive: bool) -> u8 {
+    unsafe {
+        if sifive {
+            ((mapped + 4) as *const u32).read_volatile() as u8
+        } else {
+            let value = (mapped as *const u8).read_volatile();
+            ((mapped + 2) as *const u8).read_volatile();
+            value
+        }
+    }
+}
 fn main(boot: Handle) -> i32 {
     let mut bytes = [0u8; 32];
     let mut handles = [Handle(0); 8];
@@ -214,47 +288,20 @@ fn main(boot: Handle) -> i32 {
     let notification = sys::notify_create().unwrap();
     assert!(sys::irq_bind(irq_resource, source + 1, notification, 1, 0).is_err());
     let irq = sys::irq_bind(irq_resource, source, notification, 1, 0).unwrap();
-    unsafe {
-        if sifive {
-            ((mapped + 12) as *mut u32).write_volatile(1);
-            ((mapped + 16) as *mut u32).write_volatile(2);
-        } else {
-            ((mapped + 1) as *mut u8).write_volatile(1);
-        }
-        core::arch::asm!("fence iorw, iorw");
-    }
+    uart_receive_interrupt(mapped, sifive, true);
     sys::log("rv-smoke: UART RX ready");
     for _ in 0..2 {
         assert_eq!(
             sys::notify_wait(notification, sys::after_ms(10000)).unwrap(),
             1
         );
-        let value = unsafe {
-            if sifive {
-                ((mapped + 4) as *const u32).read_volatile() as u8
-            } else {
-                (mapped as *const u8).read_volatile()
-            }
-        };
-        assert_eq!(value, b'Z');
+        assert_eq!(uart_read(mapped, sifive), b'Z');
         // Disable RX IRQ while draining, then re-enable source and controller.
-        unsafe {
-            if !sifive {
-                ((mapped + 2) as *const u8).read_volatile();
-            }
-            core::arch::asm!("fence iorw, iorw");
-        }
+        dross_abi::io::device_fence();
         sys::irq_ack(irq).unwrap();
         sys::log("rv-smoke: UART RX received");
     }
-    unsafe {
-        if sifive {
-            ((mapped + 16) as *mut u32).write_volatile(0);
-        } else {
-            ((mapped + 1) as *mut u8).write_volatile(0);
-        }
-        core::arch::asm!("fence iorw, iorw");
-    }
+    uart_receive_interrupt(mapped, sifive, false);
     sys::close(irq).unwrap();
     sys::close(notification).unwrap();
     sys::vm_unmap(mapped & !4095, 4096).unwrap();

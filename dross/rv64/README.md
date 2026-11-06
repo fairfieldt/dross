@@ -191,13 +191,15 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   `BootInfo` binary layout is retained and exposes that view; RV64 builds it
   from the FDT without fabricating x86 register/firmware fields.
 - `kernel/src/mem/physical.rs` owns the shared frame allocator and physical
-  ownership checks. Page tables, guarded stacks and mapping maintenance have
-  separate implementations under `arch/x86_64` and `arch/riscv64`.
+  ownership checks. x86 has its own page tables and guarded stacks. RV64 and
+  AArch64 share `mem/address_space.rs` and `mem/guarded.rs`, with the table format
+  and TLB maintenance in `arch/riscv64/paging.rs` and `arch/aarch64/paging.rs`.
 - `arch/*/context.rs` owns register layout, initial stack alignment, context
   switching, extended state, interrupt masking and address-space installation.
 - `platform/mod.rs` supplies counter ticks, timer programming and rescheduling
   to the shared scheduler. Existing APIC/HPET/ACPI support is under
-  `platform/x86`; SBI, FDT, PLIC and UART support is under `platform/rv64`.
+  `platform/x86`; SBI, FDT, PLIC and UART support is under `platform/rv64`, and
+  what device-tree boards share is under `platform/fdt`.
 - `dross-abi::layout` defines architecture-dependent placement. RV64 currently
   uses a 2 GiB native user range, a supervisor-only identity image above it,
   a high Sv39 physical alias and shared guarded kernel mappings. Kernel text

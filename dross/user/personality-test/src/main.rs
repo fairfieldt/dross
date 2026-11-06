@@ -12,7 +12,7 @@ fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     process_controls();
     barrier_message_passing();
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(not(target_arch = "x86_64"))]
     icache_multihart(b.handle("system").unwrap());
     task_snapshots(b.handle("system").unwrap());
     let image = b.handle("fixture").unwrap();
@@ -221,6 +221,16 @@ fn next_test(image: Handle) {
             assert!(context[32] < dross_rt::abi::USER_TOP);
             assert_eq!(context[33] & (1 << 8), 0);
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(wire::CALL_BYTES, wire::REQUEST_BYTES + 36 * 8);
+            assert_eq!(context[0], request.args[0]);
+            assert_eq!(context[8], request.number);
+            assert_eq!(context[34], 0xfedcba9876543210);
+            assert_eq!(context[dross_rt::abi::task::REGISTER_WORDS], context[34]);
+            assert!(context[32] < dross_rt::abi::USER_TOP);
+            assert_eq!(context[33] & 0xf, 0);
+        }
         let reply = handles[0];
         let read_only = sys::dup(reply, rights::READ).unwrap();
         assert_eq!(copy(number::PERSONALITY_READ, read_only, request.args[0], &mut value), Err(Error::AccessDenied));
@@ -319,7 +329,7 @@ fn load_fixture(endpoint: Handle, image: Handle, mode: &str) -> Handle {
         None,
     )
     .unwrap();
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(not(target_arch = "x86_64"))]
     assert_eq!(
         sys::process_vm(
             p.handle(),
@@ -344,6 +354,11 @@ fn set_context(context: &mut dross_rt::abi::task::Context, pc: u64, sp: u64) {
         context.registers[32] = pc;
         context.registers[2] = sp;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        context.registers[32] = pc;
+        context.registers[31] = sp;
+    }
 }
 fn context_stack(context: &dross_rt::abi::task::Context) -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -353,6 +368,10 @@ fn context_stack(context: &dross_rt::abi::task::Context) -> u64 {
     #[cfg(target_arch = "riscv64")]
     {
         context.registers[2]
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        context.registers[31]
     }
 }
 fn native_exit_code(status: u32) -> alloc::vec::Vec<u8> {
@@ -375,6 +394,14 @@ fn native_exit_code(status: u32) -> alloc::vec::Vec<u8> {
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect()
+    }
+    // movz x8,#0x4000,lsl #16; orr x8,x8,#1; movz x0,#status; svc #0; brk #0
+    #[cfg(target_arch = "aarch64")]
+    {
+        [0xd2a80008u32, 0xb2400108, 0xd2800000 | status << 5, 0xd4000001, 0xd4200000]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
     }
 }
 fn process_controls() {
@@ -439,7 +466,7 @@ fn process_controls() {
         );
         context.tls = 0;
     }
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         context.registers[33] = u64::MAX;
         context.tls = u64::MAX;
@@ -782,7 +809,7 @@ fn task_snapshots(system: Handle) {
 }
 
 fn snapshot_read_checks(snapshot: Handle) {
-    let mut bytes = [0; 264];
+    let mut bytes = [0; 528];
     let denied = sys::dup(snapshot, rights::EXECUTE).unwrap();
     assert_eq!(
         sys::execution_read(denied, 0, &mut bytes),
@@ -812,7 +839,7 @@ fn snapshot_read_checks(snapshot: Handle) {
     }
     #[cfg(target_arch = "riscv64")]
     {
-        sys::execution_read(snapshot, 0, &mut bytes).unwrap();
+        sys::execution_read(snapshot, 0, &mut bytes[..264]).unwrap();
         assert_eq!(
             u64::from_le_bytes(bytes[248..256].try_into().unwrap()),
             0x123456789abcdef0
@@ -820,6 +847,19 @@ fn snapshot_read_checks(snapshot: Handle) {
         assert_eq!(
             u64::from_le_bytes(bytes[256..264].try_into().unwrap()),
             0x60
+        );
+    }
+    // The vector registers, then FPCR.
+    #[cfg(target_arch = "aarch64")]
+    {
+        sys::execution_read(snapshot, 0, &mut bytes).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[496..504].try_into().unwrap()),
+            0x123456789abcdef0
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[512..520].try_into().unwrap()),
+            0x400000
         );
     }
     println!(
@@ -861,7 +901,46 @@ personality_icache_monitor_end:
     WAIT_NR = const dross_rt::abi::NATIVE | dross_rt::abi::sys::NOTIFY_WAIT,
 );
 
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+.pushsection .rodata
+.balign 4
+.global personality_icache_monitor
+personality_icache_monitor:
+    mov x19, x0
+1:  ldr w9, [x19]
+    cbnz w9, 2f
+    ldr x0, [x19, #24]
+    cbz x0, 1b
+    mov x1, #-1
+    movz x8, #{WAIT_LOW}
+    movk x8, #{WAIT_HIGH}, lsl #16
+    svc #0
+    b 1b
+2:
+    movz x9, #0x40, lsl #16
+    blr x9
+    str x0, [x19, #8]
+    mrs x9, tpidr_el0
+    str x9, [x19, #16]
+    dmb ish
+    str wzr, [x19]
+    b 1b
+.global personality_icache_monitor_end
+personality_icache_monitor_end:
+.popsection
+"#,
+    WAIT_LOW = const (dross_rt::abi::NATIVE | dross_rt::abi::sys::NOTIFY_WAIT) & 0xffff,
+    WAIT_HIGH = const (dross_rt::abi::NATIVE | dross_rt::abi::sys::NOTIFY_WAIT) >> 16,
+);
+/// A function's instructions returning 7, then the one that returns 42 instead; and which register starts a thread's argument.
 #[cfg(target_arch = "riscv64")]
+const MONITOR_CODE: ([u32; 2], u32, usize) = ([0x00700513, 0x00008067], 0x02a00513, 10);
+#[cfg(target_arch = "aarch64")]
+const MONITOR_CODE: ([u32; 2], u32, usize) = ([0x528000e0, 0xd65f03c0], 0x52800540, 0);
+
+#[cfg(not(target_arch = "x86_64"))]
 fn icache_multihart(system: Handle) {
     use dross_rt::abi::{task, vm};
     use dross_unixd::loader::Owned;
@@ -878,8 +957,8 @@ fn icache_multihart(system: Handle) {
     let monitor_at = sys::vm_map(monitor.handle(), 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
     let state_at = sys::vm_map(state.handle(), 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
     unsafe {
-        (code_at as *mut u32).write_volatile(0x00700513); // addi a0,zero,7
-        ((code_at + 4) as *mut u32).write_volatile(0x00008067); // ret
+        (code_at as *mut u32).write_volatile(MONITOR_CODE.0[0]);
+        ((code_at + 4) as *mut u32).write_volatile(MONITOR_CODE.0[1]);
         let start = &raw const personality_icache_monitor as *const u8;
         let end = &raw const personality_icache_monitor_end as *const u8;
         let length = (end as usize).checked_sub(start as usize).unwrap();
@@ -909,7 +988,7 @@ fn icache_multihart(system: Handle) {
     for cpu in 0..count {
         let mut context = task::Context::default();
         set_context(&mut context, 0x500000, 0x701000 + u64::from(cpu) * 4096);
-        context.registers[10] = 0x600000 + u64::from(cpu) * 32;
+        context.registers[MONITOR_CODE.2] = 0x600000 + u64::from(cpu) * 32;
         threads.push(Owned::new(
             sys::process_start_context(process.handle(), &context, u64::from(cpu)).unwrap(),
         ));
@@ -922,7 +1001,7 @@ fn icache_multihart(system: Handle) {
         assert_eq!(unsafe { ((base + 16) as *const u64).read_volatile() }, 0);
     }
     unsafe {
-        (code_at as *mut u32).write_volatile(0x02a00513);
+        (code_at as *mut u32).write_volatile(MONITOR_CODE.1);
     }
     sys::process_icache(process.handle(), 0, 0).unwrap();
     for (cpu, thread) in threads.iter().enumerate() {
@@ -1075,7 +1154,7 @@ fn barrier_message_passing() {
     );
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(not(target_arch = "x86_64"))]
 fn monitor_sample(base: u64, wake: Option<Handle>) {
     unsafe {
         ((base + 8) as *mut u64).write_volatile(0);
@@ -1091,7 +1170,7 @@ fn monitor_sample(base: u64, wake: Option<Handle>) {
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
-#[cfg(target_arch = "riscv64")]
+#[cfg(not(target_arch = "x86_64"))]
 fn native_process_blocked(system: Handle, pid: u64) -> bool {
     let mut after = 0;
     let mut task = dross_rt::abi::task::Snapshot::default();

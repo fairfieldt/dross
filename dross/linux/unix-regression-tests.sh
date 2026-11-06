@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p target/linux-abi
-for arch in x86_64 riscv64; do
+for arch in x86_64 riscv64 aarch64; do
     for test in ram-sparse vm-reuse socket-fill; do
         zig cc -target "$arch-linux-musl" -static -O2 -Wall -Wextra -Werror \
             "linux/$test-test.c" -o "target/linux-abi/$test-$arch"

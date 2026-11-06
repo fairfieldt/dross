@@ -34,5 +34,5 @@ pm-platform-test = ["audit-test","dep:acpi-runtime","dep:deck-power"]
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 
-[target.'cfg(target_arch = "riscv64")'.dependencies]
+[target.'cfg(not(target_arch = "x86_64"))'.dependencies]
 fdt = "0.1.5"

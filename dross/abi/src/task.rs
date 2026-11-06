@@ -22,9 +22,9 @@ pub struct Info {
     pub mapped_bytes: u64,
 }
 /// Register words in the target architecture's native interrupt frame.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
 pub const REGISTER_WORDS: usize = 35;
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
 pub const REGISTER_WORDS: usize = 22;
 pub const CONTEXT_WORDS: usize = REGISTER_WORDS + 1;
 pub const CONTEXT_BYTES: usize = CONTEXT_WORDS * 8;

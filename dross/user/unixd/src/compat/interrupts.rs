@@ -1,7 +1,7 @@
 //! Architecture register images, with semantic accessors for shared Unix policy.
 use dross_abi::task::REGISTER_WORDS;
 
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Default, Debug)]
 #[repr(C)]
 pub struct Frame {
@@ -37,6 +37,16 @@ pub struct Frame {
     pub status: u64,
     pub cause: u64,
 }
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy, Default, Debug)]
+#[repr(C)]
+pub struct Frame {
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u64,
+    pub tls: u64,
+}
 const _: () = assert!(core::mem::size_of::<Frame>() == REGISTER_WORDS * 8);
 
 impl Frame {
@@ -69,7 +79,7 @@ impl Frame {
         frame.set_pc(entry);
         frame.set_sp(stack);
         frame.set_tls(tls);
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             frame.rflags = 0x202;
         }
@@ -80,7 +90,7 @@ impl Frame {
         frame
     }
     pub fn pc(&self) -> u64 {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rip
         }
@@ -88,9 +98,13 @@ impl Frame {
         {
             self.pc
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.pc
+        }
     }
     pub fn set_pc(&mut self, value: u64) {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rip = value;
         }
@@ -98,9 +112,13 @@ impl Frame {
         {
             self.pc = value;
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.pc = value;
+        }
     }
     pub fn sp(&self) -> u64 {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rsp
         }
@@ -108,9 +126,13 @@ impl Frame {
         {
             self.x[2]
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.sp
+        }
     }
     pub fn set_sp(&mut self, value: u64) {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rsp = value;
         }
@@ -118,9 +140,13 @@ impl Frame {
         {
             self.x[2] = value;
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.sp = value;
+        }
     }
     pub fn set_tls(&mut self, value: u64) {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             let _ = value;
         }
@@ -128,9 +154,13 @@ impl Frame {
         {
             self.x[4] = value;
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.tls = value;
+        }
     }
     pub fn return_value(&self) -> u64 {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rax
         }
@@ -138,9 +168,13 @@ impl Frame {
         {
             self.x[10]
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.x[0]
+        }
     }
     pub fn set_return_value(&mut self, value: u64) {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rax = value;
         }
@@ -148,9 +182,13 @@ impl Frame {
         {
             self.x[10] = value;
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.x[0] = value;
+        }
     }
     pub fn syscall_number(&self) -> u64 {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rax
         }
@@ -158,9 +196,13 @@ impl Frame {
         {
             self.x[17]
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.x[8]
+        }
     }
     pub fn set_syscall_number(&mut self, value: u64) {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rax = value;
         }
@@ -168,9 +210,13 @@ impl Frame {
         {
             self.x[17] = value;
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.x[8] = value;
+        }
     }
     pub fn syscall_args(&self) -> [u64; 6] {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
         }
@@ -178,15 +224,23 @@ impl Frame {
         {
             self.x[10..16].try_into().unwrap()
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.x[..6].try_into().unwrap()
+        }
     }
     pub fn set_syscall_args(&mut self, a: [u64; 6]) {
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = a;
         }
         #[cfg(target_arch = "riscv64")]
         {
             self.x[10..16].copy_from_slice(&a);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.x[..6].copy_from_slice(&a);
         }
     }
     /// The captured native PC already points past the syscall instruction.
@@ -202,11 +256,15 @@ impl Frame {
     pub fn restart(&mut self, number: u64, arguments: [u64; 6]) {
         self.set_syscall_number(number);
         self.set_syscall_args(arguments);
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rip = self.rip.saturating_sub(2);
         }
         #[cfg(target_arch = "riscv64")]
+        {
+            self.pc = self.pc.saturating_sub(4);
+        }
+        #[cfg(target_arch = "aarch64")]
         {
             self.pc = self.pc.saturating_sub(4);
         }
@@ -222,7 +280,7 @@ impl Frame {
     ) {
         self.set_pc(handler);
         self.set_sp(stack);
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.rdi = sig as u64;
             self.rsi = info;
@@ -235,6 +293,13 @@ impl Frame {
             self.x[10] = sig as u64;
             self.x[11] = info;
             self.x[12] = context;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.x[30] = restorer;
+            self.x[0] = sig as u64;
+            self.x[1] = info;
+            self.x[2] = context;
         }
     }
 }
@@ -259,7 +324,7 @@ mod tests {
         assert_eq!(frame.syscall_args(), args);
         assert_eq!(
             frame.pc(),
-            0x1234 - if cfg!(target_arch = "riscv64") { 4 } else { 2 }
+            0x1234 - if cfg!(target_arch = "x86_64") { 2 } else { 4 }
         );
     }
 }

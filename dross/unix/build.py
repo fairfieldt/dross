@@ -60,7 +60,11 @@ env=os.environ.copy();env['CARGO_TARGET_DIR']=str(out/'kernel')
 if arch.name == 'riscv64':
  run(['cargo','build','--locked','-p','init','--target',arch.native,'--release'],dross,env)
  env['DROSS_RV_INIT']=str(out/'kernel'/arch.native/'release/init')
-run(['cargo','build','--locked','-p','dross','-p','pcid','-p','dross-serviced','-p','dross-unixd','--target',arch.native,'--release'],dross,env)
+if arch.name == 'aarch64':
+ run(['cargo','build','--locked','-p','init','--target',arch.native,'--release'],dross,env)
+ env['DROSS_A64_INIT']=str(out/'kernel'/arch.native/'release/init')
+ run(['cargo','build','--locked','-p','dross','--target',arch.kernel,'--release'],dross,env)
+run(['cargo','build','--locked']+([] if arch.name == 'aarch64' else ['-p','dross'])+['-p','pcid','-p','dross-serviced','-p','dross-unixd','--target',arch.native,'--release'],dross,env)
 if arch.name == 'x86_64':
  run(['cargo','build','--locked','-p','dross-boot','--target','x86_64-unknown-uefi','--release'],dross,env)
 env['CARGO_TARGET_DIR']=str(out/'native')
@@ -68,7 +72,7 @@ run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-i
 run(['python3',dross/'netstack3/build-netd.py','--arch',arch.name])
 key=arch.linux.upper().replace('-','_')
 env[f'CARGO_TARGET_{key}_LINKER']='rust-lld';env[f'CARGO_TARGET_{key}_RUSTFLAGS']='-C link-self-contained=yes'
-if arch.name == 'riscv64': env[f'CARGO_TARGET_{key}_RUSTFLAGS']+=' -C target-feature=+crt-static'
+if arch.name != 'x86_64': env[f'CARGO_TARGET_{key}_RUSTFLAGS']+=' -C target-feature=+crt-static'
 run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-terminal-bridge','-p','oscar-native-run','--target',arch.linux,'--release'],dross,env)
 for name in ['test-hostkey','test-client','test-stranger']:
  if not (out/name).exists():run(['ssh-keygen','-q','-t','ed25519','-N','','-C','oscar-test','-f',out/name])

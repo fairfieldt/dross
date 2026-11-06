@@ -9,3 +9,6 @@ rustflags = ["-Znext-solver=no", "--cfg", 'sha2_backend="soft"']
 
 [target.riscv64gc-unknown-none-elf]
 rustflags = ["-Znext-solver=no", "--cfg", 'sha2_backend="soft"']
+
+[target.aarch64-unknown-none]
+rustflags = ["-Znext-solver=no", "--cfg", 'sha2_backend="soft"', "-C", "link-arg=-zmax-page-size=4096"]

@@ -375,6 +375,8 @@ pub fn user_return(frame: &mut Frame) {
     };
     match forward(&p, &endpoint, frame, wire::UPCALL, None) {
         Ok(_) => {}
+        // An exiting thread can't wait for its upcall, and has nothing left to deliver it to. Its process goes on.
+        Err(()) if sched::current().killed() => {}
         Err(()) => p.kill(-1),
     }
 }
@@ -517,6 +519,10 @@ fn syscall_number(frame: &Frame) -> u64 {
 fn syscall_number(frame: &Frame) -> u64 {
     frame.x[17]
 }
+#[cfg(target_arch = "aarch64")]
+fn syscall_number(frame: &Frame) -> u64 {
+    frame.x[8]
+}
 #[cfg(target_arch = "x86_64")]
 fn return_value(frame: &Frame) -> u64 {
     frame.rax
@@ -524,6 +530,10 @@ fn return_value(frame: &Frame) -> u64 {
 #[cfg(target_arch = "riscv64")]
 fn return_value(frame: &Frame) -> u64 {
     frame.x[10]
+}
+#[cfg(target_arch = "aarch64")]
+fn return_value(frame: &Frame) -> u64 {
+    frame.x[0]
 }
 #[cfg(target_arch = "x86_64")]
 fn syscall_args(f: &Frame) -> [u64; 6] {
@@ -533,11 +543,15 @@ fn syscall_args(f: &Frame) -> [u64; 6] {
 fn syscall_args(f: &Frame) -> [u64; 6] {
     f.x[10..16].try_into().unwrap()
 }
+#[cfg(target_arch = "aarch64")]
+fn syscall_args(f: &Frame) -> [u64; 6] {
+    f.x[..6].try_into().unwrap()
+}
 #[cfg(target_arch = "x86_64")]
 fn fault_number(f: &Frame) -> u64 {
     f.vector
 }
-#[cfg(target_arch = "riscv64")]
+#[cfg(not(target_arch = "x86_64"))]
 fn fault_number(f: &Frame) -> u64 {
     f.cause
 }
@@ -545,7 +559,7 @@ fn fault_number(f: &Frame) -> u64 {
 fn fault_error(f: &Frame) -> u64 {
     f.error
 }
-#[cfg(target_arch = "riscv64")]
+#[cfg(not(target_arch = "x86_64"))]
 fn fault_error(_: &Frame) -> u64 {
     0
 }

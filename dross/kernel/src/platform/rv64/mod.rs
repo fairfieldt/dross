@@ -1,7 +1,16 @@
 //! Device-tree/SBI platform entry, shared by QEMU and FU740 boards.
 mod devices;
+#[path = "../fdt/boot.rs"]
 mod boot;
+#[path = "../fdt/memory.rs"]
+mod memory;
+#[path = "../fdt/log.rs"]
+pub mod log;
+#[path = "../fdt/pm.rs"]
+pub mod pm;
 pub use devices::physical_dma_supported;
+/// Module-bundle boots run without board resources here; the embedded programs get them in a message of their own.
+pub fn boot_resources(_: &fdt::Fdt<'_>, _: &mut alloc::string::String, _: &mut Vec<Entry>) {}
 use crate::{
     cpu,
     ipc::{ChannelEnd, Message},
@@ -13,7 +22,6 @@ use crate::{
     sched,
 };
 use alloc::{sync::Arc, vec::Vec};
-use bootinfo::{MemoryMap, Region, RegionKind};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 pub fn sbi(ext: u64, fid: u64, a: [u64; 6]) -> (i64, u64) {
@@ -109,7 +117,7 @@ BOOT_STACK:
     .space 65536
 "#
 );
-fn uart_put(b: u8) {
+pub fn uart_put(b: u8) {
     let base = UART.load(Ordering::Relaxed);
     if base == 0 {
         return;
@@ -139,44 +147,9 @@ fn uart_put(b: u8) {
     }
 }
 
-pub mod log {
-    pub use crate::log_ring::read_record;
-    use core::fmt::{self, Write};
-    static LOCK: spin::Mutex<()> = spin::Mutex::new(());
-    struct Serial;
-    impl Write for Serial {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            for b in s.bytes() {
-                if b == b'\n' {
-                    super::uart_put(b'\r');
-                }
-                super::uart_put(b);
-            }
-            Ok(())
-        }
-    }
-    pub fn print(a: fmt::Arguments) {
-        let _lock = LOCK.lock();
-        let _ = writeln!(Serial, "{}", a);
-        if let Some(mut ring) = crate::log_ring::RING.try_lock() { ring.record(crate::time::now_ns()/1000,a); }
-    }
-    pub fn emergency(a: fmt::Arguments) {
-        let _ = writeln!(Serial, "{}", a);
-    }
-    pub fn resume_framebuffer() {}
-}
 #[macro_export]
 #[cfg(target_arch = "riscv64")]
 macro_rules! println {($($a:tt)*)=>{$crate::log::print(format_args!($($a)*))};}
-pub mod pm {
-    pub fn idle_safe_point() {}
-    pub fn configuration_mmio_owned(_: u64, _: u64) -> bool {
-        false
-    }
-    pub fn system_suspend(_: dross_abi::pm::Request) -> Result<u64, dross_abi::Error> {
-        Err(dross_abi::Error::NotFound)
-    }
-}
 pub mod qemu {
     pub fn reset(_: &str, ok: bool, _: u64) -> ! { exit(ok) }
     pub fn exit(ok: bool) -> ! {
@@ -270,102 +243,12 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     }
     ROOT_PA.store(root, Ordering::Release);
     crate::println!("rv64: {} boot hart {}", fdt.root().model(), hart);
-    let empty = Region {
-        start: 0,
-        pages: 0,
-        kind: RegionKind::Reserved,
-        efi_type: 0,
-    };
-    let mut regions = [empty; 512];
-    let mut region_count = 0;
-    let mut phys_limit = 0;
-    // Exclude all reserved ranges from the allocator, including overlaps.
-    let mut kept = [(0u64, 0u64); 128];
-    let mut nk = 0;
-    let mut reserve = |start: u64, size: u64| {
-        assert!(nk < kept.len());
-        kept[nk] = (
-            start & !4095,
-            start.checked_add(size).unwrap().next_multiple_of(4096),
-        );
-        nk += 1;
-    };
-    reserve(
-        0x8000_0000,
-        core::ptr::addr_of!(__kernel_end) as u64 - 0x8000_0000,
+    memory::init(
+        &fdt,
+        dtb as u64,
+        (0x8000_0000, core::ptr::addr_of!(__kernel_end) as u64),
+        128 << 30,
     );
-    reserve(dtb as u64, fdt.total_size() as u64);
-    for r in fdt.memory_reservations() {
-        reserve(r.address() as u64, r.size() as u64);
-    }
-    if let Some(r) = fdt.find_node("/reserved-memory") {
-        for n in r.children() {
-            if let Some(reg) = n.reg() {
-                for r in reg {
-                    reserve(r.starting_address as u64, r.size.unwrap_or(0) as u64);
-                }
-            }
-        }
-    }
-    if let (Some(s), Some(e)) = (
-        fdt.find_node("/chosen")
-            .unwrap()
-            .property("linux,initrd-start")
-            .and_then(|p| p.as_usize()),
-        fdt.find_node("/chosen")
-            .unwrap()
-            .property("linux,initrd-end")
-            .and_then(|p| p.as_usize()),
-    ) {
-        reserve(s as u64, (e - s) as u64);
-    }
-    kept[..nk].sort_unstable();
-    for r in fdt.memory().regions() {
-        let start = r.starting_address as u64;
-        let end = start + r.size.unwrap() as u64;
-        assert!(end <= 128 << 30, "RAM exceeds bootstrap direct map");
-        phys_limit = phys_limit.max(end);
-        let mut cursor = start;
-        for &(lo, hi) in &kept[..nk] {
-            if hi <= cursor || lo >= end {
-                continue;
-            }
-            if lo > cursor {
-                add_region(
-                    &mut regions,
-                    &mut region_count,
-                    cursor,
-                    lo.min(end),
-                    RegionKind::Usable,
-                );
-            }
-            let reserved_end = hi.min(end);
-            add_region(
-                &mut regions,
-                &mut region_count,
-                cursor.max(lo),
-                reserved_end,
-                RegionKind::Kernel,
-            );
-            cursor = cursor.max(hi).min(end);
-        }
-        if cursor < end {
-            add_region(
-                &mut regions,
-                &mut region_count,
-                cursor,
-                end,
-                RegionKind::Usable,
-            );
-        }
-    }
-    let info = MemoryMap {
-        entries: &regions[..region_count],
-        phys_limit,
-    };
-    mem::init(&info);
-    crate::heap::init();
-    mem::record_ram(&info);
     paging::init(root);
     crate::time::init(hz);
     cpu::init(0, hart as u32);
@@ -461,19 +344,6 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     .unwrap();
     core::mem::forget(mine);
     sched::idle()
-}
-fn add_region(regions: &mut [Region], count: &mut usize, start: u64, end: u64, kind: RegionKind) {
-    if start == end {
-        return;
-    }
-    assert!(*count < regions.len());
-    regions[*count] = Region {
-        start,
-        pages: (end - start) / 4096,
-        kind,
-        efi_type: if kind == RegionKind::Usable { 7 } else { 0 },
-    };
-    *count += 1;
 }
 #[unsafe(no_mangle)]
 extern "C" fn rv_ap(hart: u64, _: u64) -> ! {
