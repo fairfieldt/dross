@@ -71,7 +71,7 @@ impl Flex {
 
     /// Main-axis sizes after sharing the spare room among flexible children.
     fn sizes(&self, cx: &mut Cx, main: Option<u32>, cross: Option<u32>) -> (Vec<Size>, u32) {
-        let children: Vec<u32> = cx.children().to_vec();
+        let children = cx.shown_children();
         let padding = self.padding * 2;
         let cross = cross.map(|c| c.saturating_sub(padding));
         let gaps = self
@@ -128,7 +128,7 @@ impl Flex {
             .max()
             .unwrap_or(0);
         let cross_size = self.aligned_cross(cx, &sizes).max(widest) + self.padding * 2;
-        let flexible = cx.children().iter().any(|c| cx.child_flex(*c) > 0);
+        let flexible = cx.shown_children().iter().any(|c| cx.child_flex(*c) > 0);
         let main_size = match main {
             Some(main) if flexible => main,
             _ => total,
@@ -152,7 +152,7 @@ impl Flex {
             return 0;
         }
         let (mut above, mut below) = (0, 0);
-        for (child, size) in cx.children().iter().zip(sizes) {
+        for (child, size) in cx.shown_children().iter().zip(sizes) {
             if let Some(baseline) = cx.child_baseline(*child) {
                 above = above.max(baseline);
                 below = below.max(cross_of(*size, self.axis) as i32 - baseline);
@@ -162,7 +162,7 @@ impl Flex {
     }
 
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
-        let children: Vec<u32> = cx.children().to_vec();
+        let children = cx.shown_children();
         let main = main_of(size, self.axis);
         let cross = cross_of(size, self.axis);
         let (sizes, total) = self.sizes(cx, Some(main), Some(cross));

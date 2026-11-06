@@ -81,6 +81,8 @@ pub(crate) struct Node {
     pub measures: [Option<(Proposal, Size)>; 2],
     pub needs_arrange: bool,
     pub enabled: bool,
+    /// False if the program hid it: no room, no input, and its state kept.
+    pub visible: bool,
     pub timer: Option<u64>,
     pub live: bool,
 }
@@ -105,6 +107,7 @@ impl Tree {
                     measures: [None, None],
                     needs_arrange: true,
                     enabled: true,
+                    visible: true,
                     timer: None,
                     live: false,
                 });
@@ -121,6 +124,7 @@ impl Tree {
         node.measures = [None, None];
         node.needs_arrange = true;
         node.enabled = true;
+        node.visible = true;
         node.timer = None;
         node.live = true;
         let generation = node.generation;

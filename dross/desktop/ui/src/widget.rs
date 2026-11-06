@@ -324,6 +324,12 @@ impl Cx<'_> {
     pub fn children(&self) -> &[u32] {
         &self.tree.nodes[self.node as usize].children
     }
+    /// The children that take room, leaving out those hidden with `Ui::set_visible`. A container
+    /// that puts space between its children counts these.
+    pub fn shown_children(&self) -> Vec<u32> {
+        let children = self.children().iter().copied();
+        children.filter(|child| self.tree.nodes[*child as usize].visible).collect()
+    }
     pub fn measure_child(&mut self, child: u32, proposal: Proposal) -> Size {
         crate::ui::measure_node(self.tree, self.shared, child, proposal)
     }

@@ -134,7 +134,9 @@ trait Widget: Any {
 ```
 
 A control that's hidden, or inside something hidden, takes no input: no focus, no default action
-and no access letter. A stack's other pages are hidden by having no room. The same goes for a
+and no access letter. A stack's other pages are hidden by having no room. `Ui::set_visible` hides
+any control: it isn't measured, what's beside it closes up with its gap, and it keeps its state,
+such as its text and where it's scrolled to. The same goes for a
 disabled control and everything inside it, which also draws disabled. When what has focus becomes
 either, focus goes to the first control that can take it in what's nearest around it.
 

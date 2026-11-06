@@ -84,7 +84,8 @@ pub struct Info {
     /// Whether it and everything around it are enabled.
     pub enabled: bool,
     pub focused: bool,
-    /// Whether it and everything around it have room. A stack's other pages don't.
+    /// Whether it and everything around it have room. A stack's other pages don't, nor does what
+    /// `Ui::set_visible` hid.
     pub shown: bool,
     /// In window coordinates.
     pub rect: Rect,
@@ -323,6 +324,31 @@ impl<B: Backend> Ui<B> {
         self.shared.add_damage(Rect::new(x, y, rect.w, rect.h));
     }
 
+    /// Hides a control or shows it again. Hidden, it and what's inside it take no room and no input,
+    /// and what's beside it closes up. It keeps its state, such as its text and where it's scrolled to.
+    pub fn set_visible(&mut self, id: impl Into<AnyId>, visible: bool) {
+        let id = id.into();
+        if !self.tree.valid(id) || id.index == self.root || self.tree.nodes[id.index as usize].visible == visible {
+            return;
+        }
+        damage_node(&self.tree, &mut self.shared, id.index);
+        let node = &mut self.tree.nodes[id.index as usize];
+        node.visible = visible;
+        (node.rect.w, node.rect.h) = (0, 0);
+        self.tree.invalidate(id.index);
+        self.shared.needs_layout = true;
+        if !visible {
+            if self.shared.capture.is_some_and(|c| !usable(&self.tree, c)) {
+                self.shared.capture = None;
+            }
+            if self.hover.is_some_and(|h| self.tree.valid(h) && !shown_all_around(&self.tree, h.index)) {
+                self.hover = None;
+                self.quiet_tip();
+            }
+            self.settle_focus();
+        }
+    }
+
     /// Moves focus here, if the control can take it now. Changes already made count, such as a
     /// stack showing the page it's on.
     pub fn focus(&mut self, id: impl Into<AnyId>) {
@@ -386,6 +412,7 @@ impl<B: Backend> Ui<B> {
         let text = self.backend.take_clipboard();
         if let Some(id) = self.shared.paste_for.take()
             && self.tree.valid(id)
+            && usable(&self.tree, id.index)
             && !text.is_empty()
         {
             dispatch(&mut self.tree, &mut self.shared, id.index, &InputEvent::Paste(&text));
@@ -1149,9 +1176,10 @@ impl<B: Backend> Ui<B> {
     }
 }
 
-/// Whether a node has room. The root and a popup stand alone, and have what they're given.
+/// Whether a node has room, and wasn't hidden. The root and a popup stand alone, and have what
+/// they're given.
 fn has_room(node: &tree::Node) -> bool {
-    node.parent.is_none() || (node.rect.w != 0 && node.rect.h != 0)
+    node.visible && (node.parent.is_none() || (node.rect.w != 0 && node.rect.h != 0))
 }
 
 fn enabled_all_around(tree: &Tree, mut index: u32) -> bool {
@@ -1386,6 +1414,9 @@ pub(crate) fn measure_node(
     proposal: Proposal,
 ) -> Size {
     let node = &tree.nodes[index as usize];
+    if !node.visible {
+        return Size::default();
+    }
     for entry in node.measures.iter().flatten() {
         if entry.0 == proposal {
             return entry.1;
@@ -1414,6 +1445,9 @@ pub(crate) fn measure_node(
 
 pub(crate) fn arrange_node(tree: &mut Tree, shared: &mut Shared, index: u32, rect: Rect) {
     let node = &tree.nodes[index as usize];
+    if !node.visible {
+        return;
+    }
     let old = node.rect;
     let resized = old.w != rect.w || old.h != rect.h;
     let moved = old.x != rect.x || old.y != rect.y;
