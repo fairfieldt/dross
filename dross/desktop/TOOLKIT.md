@@ -211,8 +211,8 @@ and semantics.
 | `Button` | Default and cancel roles; Enter and Escape in dialogs |
 | `Checkbox` | Includes the mixed state; a detail line beneath the label |
 | `RadioGroup` | Arrow keys move within the group |
-| `TextField` | Single line; content type; secret variant |
-| `TextArea` | Multi-line; per-paragraph layout |
+| `TextField` | Single line; content type; `TextArea::secret` draws a mask per grapheme, never shapes the text, refuses copy and cut and keeps no history |
+| `TextArea` | Multi-line; per-paragraph layout. Placeholder; read-only; `paste_to_program` raises `Event::Pasted` instead of inserting; `selection` and `replace`, one step to undo, in bytes |
 | `NumberField` | Accepts the locale's digits and separators; stores a number, not a string |
 | `Select` | Closed list in a popup; type-ahead, folding case until there's a collator. Options can be replaced while it runs, and the choice stays by its text. Options can be disabled. Placeholder, and a width between limits |
 | `Slider` | Value goes with reading direction |
@@ -229,7 +229,7 @@ and semantics.
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 
 Not built yet: `RadioGroup`, `NumberField`, `Slider`, `ProgressBar`, `Image` and `Icon` as
-controls, `Dialog`, `Alert`, a `Grid` container, and a secret `TextField`. `TextArea` covers `TextField`
+controls, `Dialog`, `Alert` and a `Grid` container. `TextArea` covers `TextField`
 and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it. A toolbar stays out of tab order, as what's being edited keeps the keyboard, so
 everything on it must also be in a menu.

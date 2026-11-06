@@ -21,6 +21,11 @@ pub enum Event {
     Changed(AnyId),
     /// Enter in a text control that asks for it.
     Submitted(AnyId),
+    /// A paste in a text control that gives them to the program: `TextArea::take_pasted`.
+    Pasted(AnyId),
+    /// A control asked about with `Ui::report_focus` took keyboard focus, or lost it to another in
+    /// this window. A window losing focus is `WindowFocus`.
+    FocusChanged(AnyId, bool),
     /// A tab bar's tab was chosen.
     TabSelected(AnyId, usize),
     /// A tab bar's close box was used.
@@ -363,6 +368,14 @@ impl<B: Backend> Ui<B> {
                 self.quiet_tip();
             }
             self.settle_focus();
+        }
+    }
+
+    /// Raises `Event::FocusChanged` when this control takes keyboard focus or loses it.
+    pub fn report_focus(&mut self, id: impl Into<AnyId>) {
+        let id = id.into();
+        if self.tree.valid(id) {
+            self.tree.nodes[id.index as usize].reports_focus = true;
         }
     }
 
@@ -1457,10 +1470,19 @@ pub(crate) fn set_focus(tree: &mut Tree, shared: &mut Shared, focus: Option<u32>
     if let Some(previous) = previous {
         dispatch(tree, shared, previous, &InputEvent::FocusOut);
         damage_node(tree, shared, previous);
+        report_focus(tree, shared, previous, false);
     }
     if let Some(focus) = focus {
         dispatch(tree, shared, focus, &InputEvent::FocusIn);
         damage_node(tree, shared, focus);
+        report_focus(tree, shared, focus, true);
+    }
+}
+
+fn report_focus(tree: &Tree, shared: &mut Shared, index: u32, gained: bool) {
+    let node = &tree.nodes[index as usize];
+    if node.live && node.reports_focus {
+        shared.events.push_back(Event::FocusChanged(tree.any_id(index), gained));
     }
 }
 
