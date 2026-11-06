@@ -54,7 +54,8 @@ pub fn init(index: u32, hart: u32) {
             user_rsp: 0,
             index,
             apic_id: hart,
-            sched: crate::sched::Cpu::new(),
+            // Avoid a large runtime constructor frame on the bootstrap/AP stacks.
+            sched: const { crate::sched::Cpu::new() },
         });
         asm!("mv tp, {}", in(reg) p);
     }
