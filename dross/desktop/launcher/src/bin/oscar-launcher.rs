@@ -49,8 +49,8 @@ struct Entry {
     /// What it reaches through the broker: bootstrap name, service, protocol.
     services: &'static [(&'static str, &'static str, u32)],
 }
-const NETWORK: &[(&str, &str, u32)] = &[("network", "net/connect", PROTOCOL_NETWORK)];
-const FILES: &[(&str, &str, u32)] = &[("files", "files", PROTOCOL_FILES)];
+const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
+const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,7 +73,7 @@ const ENTRIES: &[Entry] = &[
         name: m::notepad,
         size: (560, 420),
         environment: Environment::Native,
-        services: FILES,
+        services: &[FILES],
     },
     Entry {
         command: "scrawl",
@@ -81,7 +81,7 @@ const ENTRIES: &[Entry] = &[
         name: m::scrawl,
         size: (800, 600),
         environment: Environment::Native,
-        services: FILES,
+        services: &[FILES],
     },
     Entry {
         command: "oscar chat",
@@ -89,7 +89,7 @@ const ENTRIES: &[Entry] = &[
         name: m::chat,
         size: (520, 400),
         environment: Environment::Native,
-        services: NETWORK,
+        services: &[NETWORK],
     },
     Entry {
         command: "doom",
@@ -113,7 +113,7 @@ const ENTRIES: &[Entry] = &[
         name: m::webb3,
         size: (800, 640),
         environment: Environment::Native,
-        services: NETWORK,
+        services: &[FILES, NETWORK],
     },
     Entry {
         command: "python",
@@ -121,7 +121,7 @@ const ENTRIES: &[Entry] = &[
         name: m::python,
         size: (640, 400),
         environment: Environment::Native,
-        services: FILES,
+        services: &[FILES],
     },
 ];
 /// A program that can be started, from either list.
@@ -132,7 +132,7 @@ struct App {
     name: String,
     size: (u32, u32),
     environment: Environment,
-    services: &'static [(&'static str, &'static str, u32)],
+    services: Vec<(&'static str, &'static str, u32)>,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -142,7 +142,7 @@ impl App {
             name: intl.format(&(entry.name)()),
             size: entry.size,
             environment: entry.environment,
-            services: entry.services,
+            services: entry.services.to_vec(),
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
@@ -152,11 +152,14 @@ impl App {
             name: line.name,
             size: line.size,
             environment: if line.native { Environment::Native } else { Environment::Linux },
-            services: match line.reach {
-                Reach::Nothing => &[],
-                Reach::Files => FILES,
-                Reach::Network => NETWORK,
-            },
+            services: line
+                .reach
+                .iter()
+                .map(|reach| match reach {
+                    Reach::Files => FILES,
+                    Reach::Network => NETWORK,
+                })
+                .collect(),
         }
     }
 }
@@ -187,7 +190,7 @@ impl Desktop<'_> {
     /// A new connection for this start of the program, for each service its entry names.
     fn connect(&mut self, entry: &App, mut boot: Builder) -> Result<Builder, Error> {
         let Some(broker) = &mut self.services else { return Ok(boot) };
-        for (name, service, protocol) in entry.services {
+        for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
             let connection = broker.connect(service, *protocol, ENDPOINT_RIGHTS, until).map_err(|error| {
                 println!("launcher: {service}: {error:?}");

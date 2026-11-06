@@ -868,26 +868,3 @@ pub fn section(item: &Item, open: &BTreeSet<String>, pictures: &Pictures, intl: 
     }
     (!built.blocks.is_empty()).then(|| Section { key: item.id.clone(), blocks: built.blocks })
 }
-
-/// The task a route opens, from a link such as `#/s/12%3Aab`.
-pub fn task_of_route(route: &str) -> Option<String> {
-    let rest = route.strip_prefix("#/s/")?;
-    let id = rest.split(['?', '/']).next().filter(|id| !id.is_empty())?;
-    let bytes = id.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let hex = (bytes[at] == b'%').then(|| id.get(at + 1..at + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
-        match hex {
-            Some(byte) => {
-                out.push(byte);
-                at += 3;
-            }
-            None => {
-                out.push(bytes[at]);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8(out).ok()
-}
