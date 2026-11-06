@@ -58,6 +58,96 @@ Current development boots use JTAG RAM uploads and the stock microSD firmware
 and DTB. Earlier USB boot files are no longer a supported boot source: the
 disposable USB stick now holds native storage acceptance data.
 
+### Repeat the physical checks
+
+Run on the Mac connected to the board's FTDI USB interfaces. In the current
+tool environment `hostname` is `pinkerton.local`; the Tailscale CLI reports
+`ms.tdf.sh`. The Unmatched itself has no persistent SSH test service. UART is
+`/dev/cu.usbserial-201201` (channel B, 115200 8N1); OpenOCD uses channel A
+through `rv64/unmatched.cfg`. Coordinate exclusive ownership before opening
+either interface. Do not run a second serial terminal alongside the runner.
+
+The board must already have power. JTAG warm reset is tested. The current
+shortcuts are `computer3poweron` and `computer3poweroff`, but this A00 board
+requires a physical power-button press after AC restoration. Leave the
+in-progress Uno/relay controller alone. There is no GPU lease for these board
+or CPU-only QEMU tests; Voyage CUDA/model jobs have their separate gpuq rules.
+
+From `dross/`, use a new result directory for every invocation:
+
+```sh
+board_log_dir="$PWD/../results/rv64/hardware-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$board_log_dir"
+./rv64/build.sh rv-smoke
+python3 rv64/run-unmatched.py target/dross-rv64.Image \
+  --port /dev/cu.usbserial-201201 --log "$board_log_dir/smoke.log" \
+  --expect 'rv-smoke: PASS'
+```
+
+The runner resets through JTAG, interrupts U-Boot, loads the Image into RAM
+at `0x84000000`, reads the stock DTB from microSD `mmc 0:3`, installs fresh
+private entropy, verifies the Image CRC, and boots at `0x80200000`. It injects
+the two UART `Z` bytes automatically. It preserves `.Image`/`.openocd.log`
+evidence and refuses overwrite. The seeded DTB and entropy are not archived.
+No flash, `saveenv`, SD writes or GPIO operation is involved.
+
+Use the same runner with these additional images and required markers:
+
+| Build selector | Image under `target/` | Required marker |
+| --- | --- | --- |
+| `rv-gpu` | `dross-rv64-rv-gpu.Image` | `rv-gpu: Cedar engine halted, PCI BME off and coherent DMA reclaimed PASS` |
+| `rv-usb-fs` | `dross-rv64-rv-usb-fs.Image` | `rv-usb-fs: marker read, children exited, all DMA reclaimed PASS` |
+| `rv-net-stack` | `dross-rv64-rv-net-stack.Image` | `rv-net-stack: physical GEM, OETH, Netstack3, external TCP client and account/DMA reclamation PASS` |
+| `rv-storage` | `dross-rv64-rv-storage.Image` | `rv-storage: SPI stopped PASS` |
+| `rv-board` | `dross-rv64-rv-board.Image` | `rv-board: I2C stopped and restored PASS` |
+
+`rv-gpu` is silent: it does not start HDMI audio. Avoid `rv-audio-tone` during
+routine regressions; its explicitly selected acceptance clip is still only
+250 ms at peak 256/32768. The production desktop is interactive; UART Ctrl-D
+requests USB, compositor and GPU teardown. Use `--live` only when intentionally
+leaving it running, and capture the subsequent cleanup through successful halt.
+Keyboard/mouse reports require devices attached at startup; their absence does
+not fail the GPU or storage checks. Hotplug coverage remains separate work.
+
+The USB filesystem test requires `DROSS_RV_FIXTURE` naming a 16 MiB ext4 image
+containing `/storage-probe.txt` with exact bytes `Dross native storage\n`.
+It writes only disposable USB LBAs 2048..34815. See
+[`rv-usb-fs`](../user/rv-usb-fs/README.md) for fixture rules. MicroSD reads
+preserve the board firmware and DTB.
+
+For Ethernet, rebuild Netstack3 with
+`python3 netstack3/build-netd.py --arch riscv64`, set `DROSS_RV_NETD` to the
+resulting native ELF, and supply `DROSS_RV_NET_CONFIG` with peer address/port
+and optional explicit gateway. Start the bounded peer before booting:
+
+```sh
+ssh -T voyage.tdf.sh python3 -u - --bind 100.85.35.56 --port 34567 \
+  < user/rv-net-stack/echo.py
+```
+
+Use a second terminal for the board runner. Verify host addresses first; the
+tested configuration is peer `100.85.35.56:34567` through Voyage's LAN address
+`192.168.0.251`, with the board obtaining DHCP. The peer binds to the host's
+tailnet address. This Linux route works without changing host policy; the Mac's
+strict interface checking rejected equivalent LAN ingress to its tailnet IP.
+See [`rv-net-stack`](../user/rv-net-stack/README.md) for configuration syntax.
+
+The finite Unix/controller path also accepts a **seedless** DROSSRV1 bundle:
+`run-unmatched.py IMAGE --initrd BUNDLE ...`. It loads the bundle at
+`0x90000000`, verifies it, and passes raw initrd size to U-Boot using RAM-only
+`initrd_high`. Rebuild kernel and modules from the source being tested; use
+`rv64/pack.py --external-entropy` for a reusable bundle. Never reuse an archived
+entropy module. [`UNIX.md`](UNIX.md) and
+`user/personality-test/qemu-rv64.py` describe the source builds and fixtures.
+
+A pass requires the requested marker **and**
+`rv64: shutdown unavailable; halted (success)`. For Unix bundles require every
+fixture marker, init success and exit zero, not just one summary line. Timeout,
+panic, failed halt or missing cleanup is a failure. On an unsuccessful stop,
+do not reclaim DMA or assume backing is reusable. Retain partial evidence and
+coordinate reset before another owner takes the board. After a successful
+finite run, leave the board powered and halted with the FTDI interfaces closed.
+
 Keep the board's SPL/OpenSBI/U-Boot firmware. Do not flash firmware for this
 port. It requires SBI TIME, IPI, RFENCE and HSM, an S-mode entry with paging
 and interrupts off, `a0 = boot hart ID`, and `a1 = physical FDT address`.
