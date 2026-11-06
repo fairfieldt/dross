@@ -9,7 +9,7 @@ use dross_abi::rights;
 use dross_rt::{
     Error, Handle,
     bootstrap::Bootstrap,
-    pci::{Device, DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci},
+    pci::{Device, DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci, bdf_string},
     println, sys,
 };
 use nvmed::{
@@ -165,9 +165,8 @@ fn run(boot: &Bootstrap) -> (i32, String) {
     if started.is_ok() {
         let id = controller.identity;
         println!(
-            "nvmed: {:04x}:{:04x} {} {} firmware {}, NVMe {}.{}, namespace {}: {} blocks of {} bytes, at most {} a command, {}{}, {}",
-            bdf >> 8,
-            bdf & 0xff,
+            "{} {} {} firmware {}, NVMe {}.{}, namespace {}: {} blocks of {} bytes, at most {} a command, {}{}, {}",
+            bdf_string(bdf),
             text(&id.model),
             text(&id.serial),
             text(&id.firmware),
@@ -207,7 +206,7 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
             Ok((length, _)) => length,
             Err(Error::TimedOut | Error::ShouldWait) => {
                 if !failed && let Err(error) = controller.check() {
-                    println!("nvmed: controller failed: {error:?}");
+                    println!("controller failed: {error:?}");
                     failed = true;
                 }
                 let _ = sys::notify_wait(wake, sys::after_ms(IDLE_MS));
@@ -235,7 +234,7 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
             Reply::Status(status) => sys::channel_write(block, &status.to_le_bytes(), &[]),
         };
         if let Some(error) = service.last_error.take() {
-            println!("nvmed: request {} failed: {error:?}", request[0]);
+            println!("request {} failed: {error:?}", request[0]);
             failed = true;
         }
         if sent.is_err() {
@@ -247,7 +246,7 @@ fn serve(controller: &mut Controller<Function>, block: Handle, wake: Handle, win
 fn main(handle: Handle) -> i32 {
     let boot = Bootstrap::read(handle).expect("nvmed bootstrap");
     let (code, line) = run(&boot);
-    println!("nvmed: {line}");
+    println!("{line}");
     if let Some(report) = boot.handle("report") {
         let _ = sys::channel_write(report, line.as_bytes(), &[]);
     }

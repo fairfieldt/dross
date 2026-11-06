@@ -20,9 +20,10 @@ import time
 DROSS = Path(__file__).resolve().parents[2]
 QEMU_RV64 = os.environ.get('QEMU_RV64', '/storage/work/dross-aarch64/bin/qemu-system-riscv64')
 SBIN = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
-RV_MODES = ['read-only', 'files', 'files-fail', 'block', 'hang']
+RV_MODES = ['read-only', 'files', 'files-fail', 'block', 'hang', 'raw', 'install']
 X86_MODULES = ['init', 'pcid', 'fsd', 'nvmed', 'nvme-check']
 DISK_MIB = 256
+FIXTURE_MIB = 64
 LARGE_BYTES = 3 << 20
 REWRITE_AT = 1 << 20
 REWRITE = b'rewritten in place'
@@ -72,8 +73,11 @@ def build(out):
     shutil.copy(DROSS / 'target/x86_64-unknown-none/release/dross', esp / 'dross.elf')
     for module in X86_MODULES:
         shutil.copy(DROSS / 'target/x86_64-unknown-none/release' / module, esp / 'modules' / module)
+    filesystem = out / 'fixture.ext4'
+    filesystem.unlink(missing_ok=True)
+    run(SBIN / 'mke2fs', '-q', '-t', 'ext4', '-b', '4096', '-E', 'lazy_itable_init=0,lazy_journal_init=0', '-F', filesystem, f'{FIXTURE_MIB}M')
     for mode in RV_MODES:
-        run(DROSS / 'rv64/build.sh', 'rv-nvme', cwd=DROSS, env={**os.environ, 'DROSS_RV_NVME_MODE': mode})
+        run(DROSS / 'rv64/build.sh', 'rv-nvme', cwd=DROSS, env={**os.environ, 'DROSS_RV_NVME_MODE': mode, 'DROSS_RV_NVME_FIXTURE': str(filesystem)})
         shutil.copy(DROSS / f'target/dross-rv64-rv-nvme-{mode}.Image', out / f'rv-nvme-{mode}.Image')
 
 
@@ -133,13 +137,23 @@ def after_block(image):
             return 'the whole-window write differs on the disk'
 
 
+def after_raw(image):
+    with image.open('rb') as disk:
+        disk.seek(((DISK_MIB << 20) // 512 - 8) * 512)
+        if disk.read(4096) != pattern(4096, 0x77):
+            return 'the write at the end of the disk differs'
+        disk.seek((PATTERN_AT + 65536 + 2048) * 512)
+        if disk.read(WINDOW) != pattern(WINDOW, 1):
+            return 'a timed write differs on the disk'
+
+
 def digest(path):
     return hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()
 
 
 class Case:
-    def __init__(self, name, mode, disk=None, keep=False, inject=None, throttle=False, marker=None, code=0, check=None):
-        self.name, self.mode, self.disk, self.keep = name, mode, disk, keep
+    def __init__(self, name, mode, disk=None, keep=False, inject=None, throttle=False, marker=None, code=0, check=None, rv64_only=False):
+        self.name, self.mode, self.disk, self.keep, self.rv64_only = name, mode, disk, keep, rv64_only
         self.inject, self.throttle, self.marker, self.code, self.check = inject, throttle, marker, code, check
 
 
@@ -150,6 +164,11 @@ CASES = [
     Case('hang', 'hang', disk=zeros, throttle=True),
     Case('files-fail', 'files-fail', disk=ext4, inject=ALL_WRITES_FAIL),
     Case('read-only', 'read-only', disk=fixture),
+    Case('raw', 'raw', disk=zeros, check=after_raw),
+    # What the board does: nothing formats a drive there, so a filesystem goes on from outside.
+    Case('install', 'install', disk=fixture, check=fsck, rv64_only=True),
+    Case('installed-write', 'files', keep=True, check=after_write, rv64_only=True),
+    Case('installed-verify', 'files', keep=True, check=after_verify, rv64_only=True),
     Case('absent', 'read-only', marker='no-controller', code=1),
 ]
 
@@ -200,7 +219,7 @@ def finished(arch, case, text):
     if 'panic on cpu' in text or 'panicked at' in text:
         return True, 'panic'
     if arch == 'rv64':
-        lines = [line.strip() for line in text.splitlines() if line.startswith('rv-nvme: ')]
+        lines = [line.strip() for line in text.splitlines() if line.startswith('rv-init: rv-nvme: ')]
         if any(line.endswith(' FAIL') for line in lines):
             return True, 'FAIL in the log'
         return any(line.endswith(' PASS') for line in lines), None
@@ -283,7 +302,7 @@ def main():
     passed = True
     for arch in arguments.arch or ['x86', 'rv64']:
         for case in CASES:
-            if arguments.case and case.name not in arguments.case:
+            if arguments.case and case.name not in arguments.case or case.rv64_only and arch != 'rv64':
                 continue
             passed &= boot(arch, case, built, work, logs)
     shutil.rmtree(work)

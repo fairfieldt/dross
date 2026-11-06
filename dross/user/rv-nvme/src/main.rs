@@ -22,8 +22,12 @@ dross_rt::main!(main);
 const NVMED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_NVMED"));
 const CHECK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_NVME_CHECK"));
 const FSD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_FSD"));
+const FIXTURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fixture.bin"));
+const FIXTURE_BYTES: &str = env!("DROSS_RV_NVME_FIXTURE_BYTES");
 /// What the check does, fixed when this is built. Only `read-only` may run on a disk whose contents matter.
 const MODE: &str = env!("DROSS_RV_NVME_MODE");
+/// The one real drive whose owner has said it may be erased: the Intel 600p in the Unmatched's M.2 slot.
+const ERASABLE: u32 = 0xf1a5_8086;
 const ACCOUNT_BYTES: u64 = 256 << 20;
 const RUN_MS: u64 = 900_000;
 const RECLAIM_MS: u64 = 5_000;
@@ -135,11 +139,11 @@ fn enumerate(config: &mut Config) -> Option<u16> {
                 let multifunction = config.read32(bdf, 12) >> 16 & 0x80 != 0;
                 println!("rv-nvme: PCI {:02x}:{:02x}.{function} {:04x}:{:04x} class {class:06x}", bus, device, id & 0xffff, id >> 16);
                 if class >> 8 == 0x0604 {
-                    if let Some(port) = pcid::port::read(|at| config.read32(bdf, at)) {
-                        println!("rv-nvme: PCI {:02x}:{:02x}.{function} {port}", bus, device);
-                    }
                     let routing = config.read32(bdf, 0x18);
                     let (secondary, subordinate) = ((routing >> 8 & 0xff) as usize, (routing >> 16 & 0xff) as usize);
+                    if let Some(port) = pcid::port::read(|at| config.read32(bdf, at)) {
+                        println!("rv-nvme: PCI {:02x}:{:02x}.{function} {port}, to bus {secondary:02x}", bus, device);
+                    }
                     if secondary > bus as usize && secondary <= subordinate {
                         buses[secondary] = true;
                     }
@@ -275,6 +279,17 @@ impl Broker<'_> {
     }
 }
 
+fn fixture_memory() -> Result<OwnedHandle, Error> {
+    let bytes = (FIXTURE.len() as u64).next_multiple_of(4096);
+    // SAFETY: a new handle with one owner.
+    let memory = unsafe { OwnedHandle::from_raw(sys::mem_create(bytes, 0)?) };
+    let at = sys::vm_map(raw(&memory), 0, bytes, 0, vm::READ | vm::WRITE)?;
+    // SAFETY: a fresh mapping of at least this many bytes.
+    unsafe { core::ptr::copy_nonoverlapping(FIXTURE.as_ptr(), at as *mut u8, FIXTURE.len()) };
+    sys::vm_unmap(at, bytes)?;
+    Ok(memory)
+}
+
 struct Child {
     name: &'static str,
     process: OwnedHandle,
@@ -299,7 +314,7 @@ fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHan
     let mut children = Vec::new();
     let handles = vec![("pci", pci_theirs), ("block", block_driver), ("report", report), ("resource/dma-physical", authority)];
     children.push(Child { name: "nvmed", process: spawn_image(account, NVMED, "nvmed", handles, values)?, exit: None });
-    let mode = [("mode", MODE)];
+    let mode = [("mode", MODE), ("fixture-bytes", FIXTURE_BYTES)];
     if MODE == "files" || MODE == "files-fail" {
         let (files, directory) = pair()?;
         let (stop, service) = pair()?;
@@ -308,7 +323,10 @@ fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHan
         let handles = vec![("files", files), ("stop", stop), ("done", done)];
         children.push(Child { name: "nvme-check", process: spawn_image(account, CHECK, "nvme-check", handles, &mode)?, exit: None });
     } else {
-        let handles = vec![("block", block_client), ("done", done)];
+        let mut handles = vec![("block", block_client), ("done", done)];
+        if MODE == "install" {
+            handles.push(("fixture", fixture_memory()?));
+        }
         children.push(Child { name: "nvme-check", process: spawn_image(account, CHECK, "nvme-check", handles, &mode)?, exit: None });
     }
     Ok((pci_ours, children))
@@ -328,9 +346,17 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
         return 0;
     };
     let writable = MODE != "read-only";
-    if writable && platform == "fu740-pcie" {
-        println!("rv-nvme: mode {MODE} would write to a real drive; refused FAIL");
-        return 1;
+    let id = config.read32(bdf, 0);
+    if platform == "fu740-pcie" {
+        // What fails on request only fails in QEMU, and nothing else on a real bus may be written.
+        if matches!(MODE, "block" | "hang" | "files-fail") {
+            println!("rv-nvme: mode {MODE} needs QEMU's failure injection; refused FAIL");
+            return 1;
+        }
+        if writable && id != ERASABLE {
+            println!("rv-nvme: mode {MODE} would write to {:08x}, which nobody has said may be erased; refused FAIL", id);
+            return 1;
+        }
     }
     let Some(system) = system else {
         println!("rv-nvme: no system resource FAIL");
@@ -345,7 +371,6 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
         }
     };
     println!("rv-nvme: NVMe endpoint {:02x}:{:02x}.{} registers {:#x}, {} KiB", bdf >> 8, bdf >> 3 & 31, bdf & 7, bar.phys, bar.size >> 10);
-    let id = config.read32(bdf, 0);
     let mut info = Info { bdf, vendor: id as u16, device: (id >> 16) as u16, class: CLASS, bars: Default::default() };
     info.bars[0] = bar;
     let mut broker = Broker { config: &mut config, bdf, info, resource };
