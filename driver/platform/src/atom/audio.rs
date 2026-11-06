@@ -134,7 +134,7 @@ impl Afmt{
     }
     fn quiesce(&self,hw:&mut impl Hardware)->Result<()>{
         let mut error=None;
-        if let Err(e)=update(hw,PACKET+self.offset,1,0){error=Some(e);}
+        if let Err(e)=update(hw,PACKET+self.offset,1|1<<27|1<<28,0){error=Some(e);}
         if let Err(e)=write(hw,INFO+self.offset,0){if error.is_none(){error=Some(e);}}
         match error{Some(e)=>Err(e),None=>Ok(())}
     }
@@ -159,11 +159,16 @@ impl HdmiAudio{
     pub fn dig(&self)->u8{self.mode.dig}
     pub fn clock_khz(&self)->u32{self.mode.clock_khz}
     pub fn active(&self)->bool{self.afmt.is_some() || self.mode_active}
+    /// A failure retains rollback state. Stop HDA and prove its BME off before
+    /// calling stop; retrying start is rejected until cleanup succeeds.
     pub fn start(&mut self,hw:&mut impl Hardware)->Result<()>{
         if self.active(){return Err(invalid("HDMI audio already active"));}
         self.afmt=Some(Afmt::capture(hw,&self.mode)?);self.mode_active=true;
-        let result=(||{let image=Image::parse(&self.rom,self.vendor,self.device)?;self.mode.set(&image,hw,true)?;self.afmt.as_ref().unwrap().program(hw,&self.mode,&self.cta)})();
-        if let Err(e)=result{self.stop(hw)?;return Err(e);}Ok(())
+        let result=(||{self.afmt.as_ref().unwrap().quiesce(hw)?;let image=Image::parse(&self.rom,self.vendor,self.device)?;self.mode.set(&image,hw,true)?;self.afmt.as_ref().unwrap().program(hw,&self.mode,&self.cta)})();
+        // HDA may still own live CORB/RIRB DMA here. Gate GPU packets only;
+        // the caller must stop HDA and prove BME off before restoring mode.
+        // Keep the complete snapshot even when this gating attempt fails.
+        if let Err(e)=result{self.afmt.as_ref().unwrap().quiesce(hw)?;return Err(e);}Ok(())
     }
     /// Call after HDA RUN is stopped and its device BME is disabled. Every
     /// snapshot restore is attempted even when one register operation fails.
@@ -286,6 +291,18 @@ mod tests{
         let connector=Connector{object:0x310c,device:8,encoder:0x2220,i2c:None,hpd:None};
         let timing=Timing{clock_10khz:16200,width:1600,height:1200,hblank:560,vblank:50,hfront:64,hsync:192,vfront:1,vsync:3,negative_hsync:false,negative_vsync:false};
         assert!(matches!(HdmiAudio::new(&[],0x1002,0x679a,&connector,timing,&cta()),Err(Error::Invalid(reason)) if reason=="Cedar HDMI identity"));
+    }
+
+    #[test]fn failed_start_gates_packets_without_restoring_dvi_before_hda_stop(){
+        let mut hw=mock();let mut audio=HdmiAudio{rom:rollback_rom(),vendor:0x1002,device:0x68f9,mode:mode(),cta:cta(),afmt:None,mode_active:false};
+        hw.fail=Some(0x5b4);assert!(audio.start(&mut hw).is_err());
+        assert!(audio.mode_active&&audio.afmt.is_some());
+        assert_eq!(hw.writes.iter().filter(|&&(r,_)|r==0x8800).count(),1,"setup failure must not run DVI rollback while HDA may be active");
+        assert_eq!(hw.regs[&(PACKET+0xa400)]&(1|1<<27|1<<28),0);
+        assert_eq!(hw.regs[&(INFO+0xa400)],0);
+        // The owner has now stopped HDA RUN and disabled HDA device BME.
+        let saved=audio.afmt.as_ref().unwrap().saved.clone();audio.stop(&mut hw).unwrap();
+        assert!(!audio.active());for(r,v)in saved{assert_eq!(hw.regs[&r],v,"register {r:x}");}
     }
 
 }
