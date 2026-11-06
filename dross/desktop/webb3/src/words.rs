@@ -2,8 +2,9 @@
 use alloc::format;
 use crate::m;
 use crate::api::ProposalRun;
+use crate::files::{Size, size_of};
 use crate::rules::{Age, Group, InboxKind, Outcome, TaskStatus, Told, UtcTime, utc_time};
-use oscar_intl::Msg;
+use oscar_intl::{Intl, Msg};
 
 pub fn group(group: Group) -> Msg {
     match group {
@@ -55,6 +56,34 @@ pub fn harness(harness: &str) -> Option<Msg> {
         "codex" => Some(m::tasks_harness_codex()),
         "pi" => Some(m::tasks_harness_pi()),
         _ => None,
+    }
+}
+
+/// How large a file is.
+pub fn file_size(intl: &Intl, bytes: u64) -> Msg {
+    let amount = |whole: u64, tenth: Option<u8>| match tenth {
+        Some(tenth) => format!("{}.{tenth}", intl.number(whole as i64)),
+        None => intl.number(whole as i64),
+    };
+    match size_of(bytes) {
+        Size::Bytes(count) => m::files_size_bytes(count as i64),
+        Size::Kb(whole, tenth) => m::files_size_kb(amount(whole, tenth).as_str()),
+        Size::Mb(whole, tenth) => m::files_size_mb(amount(whole, tenth).as_str()),
+        Size::Gb(whole, tenth) => m::files_size_gb(amount(whole, tenth).as_str()),
+        Size::Tb(whole, tenth) => m::files_size_tb(amount(whole, tenth).as_str()),
+    }
+}
+
+/// What a file is, when its name doesn't say. `kind` is the server's word.
+pub fn file_kind(kind: &str) -> Msg {
+    match kind {
+        "image" => m::files_type_image(),
+        "video" => m::files_type_video(),
+        "audio" => m::files_type_audio(),
+        "document" => m::files_type_document(),
+        "text" => m::files_type_text(),
+        "archive" => m::files_type_archive(),
+        _ => m::files_type_file(),
     }
 }
 

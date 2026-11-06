@@ -16,6 +16,7 @@ mod new_task;
 mod proposal;
 mod notes;
 mod questions;
+mod saves;
 mod scouts;
 mod settings;
 mod sidebar;
@@ -163,6 +164,8 @@ struct Shared {
     closing: Option<Route>,
     /// The draft that wants a file chosen, and the files chosen and being looked at, by draft and path.
     file_for: Option<String>,
+    /// A file to save, once the program has opened the window that chooses where.
+    save_wanted: Option<saves::SaveWanted>,
     attaching: Vec<(String, String)>,
     /// What Webb's thread shows. See `display`.
     webb_display: display::Keeper,
@@ -300,6 +303,10 @@ impl Shared {
     fn close_detail(&mut self, route: Route) {
         self.closing = Some(route);
     }
+    /// Asks for a file to be saved, wherever the user chooses.
+    fn save(&mut self, wanted: saves::SaveWanted) {
+        self.save_wanted = Some(wanted);
+    }
     fn say<B: Backend>(&self, ui: &mut Ui<B>, message: oscar_ui::Msg) {
         ui.update(self.status, |status, _| status.set_message(message));
     }
@@ -392,6 +399,7 @@ impl App {
         let tasks = Tasks::build(ui, list_pane);
         let inbox_tools = ui.add(list_pane, Row::new().gap(4));
         let above_list = ui.add(list_pane, Column::new().gap(4));
+        let files_tools = ui.add(list_pane, Row::new().gap(4).align(Align::Center));
         let frame = ui.add(list_pane, Frame::sunken());
         ui.set_flex(frame, 1);
         let list_scroll = ui.add(frame, Scroll::new());
@@ -415,7 +423,7 @@ impl App {
         let inbox = Inbox::build(ui, pages, list, inbox_tools);
         let new_task = NewTask::build(ui, pages);
         let webb = Webb::build(ui, pages, above_list);
-        let files = Files::build(ui, pages);
+        let files = Files::build(ui, pages, files_tools, body);
         let settings = Settings::build(ui, pages);
         let todos = Todos::build(ui, pages, inbox_tools);
 
@@ -480,6 +488,7 @@ impl App {
                 going: None,
                 closing: None,
                 file_for: None,
+                save_wanted: None,
                 attaching: Vec::new(),
                 webb_display: display::Keeper::default(),
                 boot_origin: None,
@@ -605,24 +614,32 @@ impl App {
 
     /// Whether a page has asked for a file to be chosen, so that the program should call `open_file_window`.
     pub fn file_window_wanted(&self) -> bool {
-        self.shared.file_for.is_some()
+        self.shared.file_for.is_some() || self.shared.save_wanted.is_some()
     }
 
-    /// A window that chooses a file to attach. The program holds it, keeps it up to date with `sync_file_window` before
-    /// waiting, waits on it along with this one using `AnyWindow`, and gives its events to `file_window_event`.
+    /// A window that chooses a file to attach, or where to save one. The program holds it, keeps it up to date with
+    /// `sync_file_window` before waiting, waits on it along with this one using `AnyWindow`, and gives its events to
+    /// `file_window_event`.
     pub fn open_file_window<B: Backend>(&mut self, ui: &mut Ui<B>) -> Option<Ui<B>> {
-        let window = self.files_window.open(ui, &mut self.shared);
+        let window = if self.shared.save_wanted.is_some() { self.files.open_save_window(ui, &mut self.shared) } else { self.files_window.open(ui, &mut self.shared) };
         self.settle(ui);
         window
     }
 
     pub fn sync_file_window<B: Backend>(&mut self, window: &mut Ui<B>) {
         self.files_window.sync(window);
+        self.files.sync_save_window(window);
     }
 
     /// `false` once the file window should close.
-    pub fn file_window_event<B: Backend>(&mut self, window: &mut Ui<B>, event: Event) -> bool {
-        self.files_window.handle(window, &mut self.shared, &event)
+    pub fn file_window_event<B: Backend>(&mut self, ui: &mut Ui<B>, window: &mut Ui<B>, event: Event) -> bool {
+        let open = if self.files.save_window_open() {
+            self.files.save_window_event(ui, window, &mut self.shared, &event)
+        } else {
+            self.files_window.handle(window, &mut self.shared, &event)
+        };
+        self.settle(ui);
+        open
     }
 
     /// The program is ending: saves what's unsaved.
@@ -830,6 +847,7 @@ impl App {
         self.absorb(ui, &news);
         if let News::Image { blob, picture } = &news {
             self.inbox.picture_arrived(ui, blob, picture);
+            self.files.picture_arrived(ui, blob, picture);
         }
         match news {
             news @ (News::Image { .. }
@@ -915,7 +933,10 @@ impl App {
                 shared.say(ui, m::refused());
             }
             News::SignedOut => shared.say(ui, m::signed_out()),
-            News::FilesListed { folder, entries } => self.files_window.listed(folder.clone(), entries.clone()),
+            News::FilesListed { folder, entries } => {
+                self.files_window.listed(folder.clone(), entries.clone());
+                self.files.listed(folder, entries);
+            }
             News::Attached(crate::Attached { owner, path, .. }) | News::AttachFailed { owner, path, .. } => {
                 shared.attaching.retain(|(for_draft, file)| !(for_draft == owner && file == path));
             }
@@ -1025,6 +1046,7 @@ impl App {
         if section != Section::Settings {
             self.settings.hide(ui);
         }
+        self.files.set_showing(ui, &mut self.shared, section == Section::Files);
         // First, as a control can only take focus once its page is showing.
         let page = self.page_of(&route);
         ui.update(self.pages, |pages, _| pages.show(page));
@@ -1104,7 +1126,7 @@ impl App {
             Route::NewTask => PAGE_NEW,
             Route::Webb(_) | Route::Scouts(_) if self.webb.task_of(route).is_some() => PAGE_TASK,
             Route::Webb(_) | Route::Notes(_) | Route::Scouts(_) => PAGE_WEBB,
-            Route::Files(_) => PAGE_FILES,
+            Route::Files(Some(_)) => PAGE_FILES,
             Route::Settings(_) | Route::Machines | Route::AddMachine(_) | Route::Phone | Route::Connect | Route::WebbDisplay => PAGE_SETTINGS,
             _ => PAGE_BLANK,
         }
@@ -1140,7 +1162,7 @@ impl App {
             Section::Inbox if matches!(self.route, Route::Todos { .. }) => self.todos.rows(ui),
             Section::Inbox => self.inbox.rows(ui, shared),
             Section::Webb | Section::Notes | Section::Scouts => self.webb.rows(ui, shared, &self.route),
-            Section::Files => self.files.rows(ui, shared, &self.route),
+            Section::Files => self.files.rows(ui, shared),
             Section::Settings => self.settings.rows(ui, shared, &self.route),
             Section::Board => Vec::new(),
         };
@@ -1156,6 +1178,7 @@ impl App {
             Route::Task { id, .. } => self.shared.session(id).map(Session::label),
             Route::Webb(_) => Some(ui.intl().format(&m::sidebar_webb())),
             Route::Notes(Some(path)) => Some(path.clone()),
+            Route::Files(Some(_)) => self.files.title_words(),
             Route::Scouts(Some(_)) => self.webb.task_of(&self.route).and_then(|id| self.task.open_id().filter(|open| *open == id)).and_then(|id| self.shared.session(id)).map(Session::label),
             _ => None,
         };

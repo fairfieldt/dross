@@ -3,8 +3,9 @@
 //! wrote that this client doesn't know shows as an event with its text behind a chevron, so a newer
 //! server never shows markup here. `agent` has the web client's cards for webb3's own tools. What
 //! isn't an item shows here too: text being written, sends on their way, and what's going on now.
-use alloc::{string::{String, ToString}, vec::Vec};
-use crate::api::{BackgroundTask, Command, Item, ItemBody, Part, ToolCall, UserMessage, parts_of};
+use alloc::{boxed::Box, string::{String, ToString}, vec::Vec};
+use crate::api::{BackgroundTask, Command, Item, ItemBody, Part, SharedFile, ToolCall, UserMessage, parts_of};
+use crate::files::suggested_name;
 use crate::markdown::{self, CODE_BACKGROUND};
 use crate::pending::{SendRow, SendStatus};
 use crate::rules::{self, UtcTime};
@@ -25,6 +26,49 @@ pub use agent::{agent_title, is_agent_action};
 
 /// The pictures asked for, by blob: `None` while one is on its way, or if it can't be shown.
 pub type Pictures = BTreeMap<String, Option<Arc<Picture>>>;
+
+/// What the server said of a shared file a message links to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileCard {
+    Known(Box<SharedFile>),
+    Gone,
+    Failed,
+}
+/// What's come of those asked for, by the file's id.
+pub type FileCards = BTreeMap<String, FileCard>;
+/// How many of a message's links to shared files have cards.
+const MAX_CARDS: usize = 8;
+
+/// Where `#/files/ID` leads, for a link's address.
+fn shared_file_of(url: &str) -> Option<String> {
+    match crate::route::Route::parse(url) {
+        crate::route::Route::Files(Some(id)) if url.starts_with("#/files/") => Some(id),
+        _ => None,
+    }
+}
+
+/// The shared files a message links to, to ask about for their cards.
+pub fn file_links(item: &Item) -> Vec<String> {
+    let parts: &[Part] = match &item.body {
+        ItemBody::User(message) => &message.parts,
+        ItemBody::Agent { parts } => parts,
+        _ => return Vec::new(),
+    };
+    let mut ids = Vec::new();
+    for part in parts {
+        let Part::Text(text) = part else { continue };
+        for (at, _) in text.match_indices("#/files/") {
+            let rest = &text[at..];
+            let end = rest.find([')', '>', ']', '"', ' ', '\n', '?']).unwrap_or(rest.len());
+            if let Some(id) = shared_file_of(&rest[..end]).filter(|id| !ids.contains(id))
+                && ids.len() < MAX_CARDS
+            {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
 
 const YOU: u32 = 0xb0281e;
 const AGENT: u32 = 0x1f5f9e;
@@ -327,6 +371,7 @@ pub struct Context<'a> {
     /// The rows opened.
     pub open: &'a BTreeSet<String>,
     pub pictures: &'a Pictures,
+    pub file_cards: &'a FileCards,
     pub intl: &'a Intl,
     /// Milliseconds since 1970, if this machine knows. Without it, nothing says how old it is.
     pub now: Option<i64>,
@@ -364,6 +409,10 @@ pub enum Action {
     Dismiss(String),
     /// Sends this as the user's message.
     Say(String),
+    /// Saves a shared file, by its id.
+    SaveFile(String),
+    /// Saves an attachment, by its blob, as this name.
+    SaveAttachment { blob: String, name: String },
 }
 impl Action {
     fn url(&self) -> String {
@@ -372,6 +421,8 @@ impl Action {
             Action::Unsend(id) => format!("{ACTION}unsend:{id}"),
             Action::Dismiss(id) => format!("{ACTION}dismiss:{id}"),
             Action::Say(text) => format!("{ACTION}say:{text}"),
+            Action::SaveFile(id) => format!("{ACTION}file:{id}"),
+            Action::SaveAttachment { blob, name } => format!("{ACTION}attachment:{blob}:{name}"),
         }
     }
     pub fn parse(url: &str) -> Option<Self> {
@@ -382,6 +433,11 @@ impl Action {
             "unsend" => Action::Unsend(rest),
             "dismiss" => Action::Dismiss(rest),
             "say" => Action::Say(rest),
+            "file" => Action::SaveFile(rest),
+            "attachment" => {
+                let (blob, name) = rest.split_once(':')?;
+                Action::SaveAttachment { blob: blob.to_string(), name: name.to_string() }
+            }
             _ => return None,
         })
     }
@@ -479,9 +535,72 @@ impl Builder<'_> {
     }
     fn markdown(&mut self, text: &str) {
         let end = text.floor_char_boundary(MAX_MESSAGE);
-        for block in markdown::blocks(&text[..end]) {
-            self.add(limited(block));
+        self.add_read(markdown::blocks(&text[..end]));
+    }
+    /// Adds what Markdown became, with a card under a link to a shared file. A link that's all there is becomes its card.
+    fn add_read(&mut self, blocks: Vec<Block>) {
+        let mut cards = 0;
+        for block in blocks {
+            let links: Vec<(String, String)> = block
+                .links
+                .iter()
+                .filter_map(|(range, url)| Some((shared_file_of(url)?, block.text.get(range.clone()).unwrap_or("").to_string())))
+                .take(MAX_CARDS - cards)
+                .collect();
+            let alone = links.len() == 1 && block.links.first().is_some_and(|(range, _)| range.start == 0 && range.end == block.text.len());
+            if !alone {
+                self.add(limited(block));
+            }
+            cards += links.len();
+            for (id, label) in links {
+                self.file_card(&id, &label);
+            }
         }
+    }
+    /// A shared file: its name, leading to its page, how large it is and who shared it, and a way to save it.
+    fn file_card(&mut self, id: &str, label: &str) {
+        let card = self.context.file_cards.get(id).cloned();
+        let name = match &card {
+            Some(FileCard::Known(file)) => file.name.clone(),
+            _ if !label.is_empty() => label.to_string(),
+            _ => self.word(&m::files_type_file()),
+        };
+        let name = clean::identifier(&name).into_owned();
+        let end = name.len();
+        self.add(Block {
+            spans: vec![Span { range: 0..end, bold: true, underline: true, color: Some(LINK), ..Span::default() }],
+            links: vec![(0..end, format!("#/files/{}", crate::route::encoded(id)))],
+            ..Block::plain(name)
+        });
+        match card {
+            Some(FileCard::Known(file)) => {
+                let size = self.word(&words::file_size(self.intl, u64::try_from(file.bytes).unwrap_or(0)));
+                let details = format!("{size} · {}", clean::identifier(&file.uploader));
+                self.saving_line(&details, Action::SaveFile(id.to_string()));
+            }
+            Some(FileCard::Gone) => {
+                let words = self.word(&m::files_gone());
+                self.quiet(&words);
+            }
+            Some(FileCard::Failed) => {
+                let words = self.word(&m::files_load_failed());
+                self.quiet(&words);
+            }
+            None => {}
+        }
+    }
+    /// Words, and a link after them that saves what they're about.
+    fn saving_line(&mut self, words: &str, action: Action) {
+        let download = self.word(&m::files_download());
+        let text = format!("{} · {download}", clean::block(words));
+        let start = text.len() - download.len();
+        let end = text.len();
+        self.add(Block {
+            color: Some(QUIET),
+            spans: vec![Span { range: start..end, underline: true, color: Some(LINK), ..Span::default() }],
+            links: vec![(start..end, action.url())],
+            ..Block::plain(text)
+        });
     }
     fn quiet(&mut self, text: &str) {
         self.add(Block { color: Some(QUIET), ..plain(text) });
@@ -542,7 +661,13 @@ impl Builder<'_> {
             Part::File { name, .. } if !name.is_empty() => name.clone(),
             Part::File { .. } => self.word(&m::image()),
         };
-        self.add(self.picture_block(part.picture(), &name));
+        let Part::File { content: Some(blob), .. } = part else {
+            return self.add(self.picture_block(part.picture(), &name));
+        };
+        if part.picture().is_some() {
+            self.add(self.picture_block(part.picture(), &name));
+        }
+        self.saving_line(&name, Action::SaveAttachment { blob: blob.clone(), name: suggested_name(&name) });
     }
 
     fn tag(&mut self, tag: &Tag, list: &[Piece]) {
@@ -1037,9 +1162,7 @@ impl Builder<'_> {
             };
             let end = text.floor_char_boundary(MAX_MESSAGE);
             let blocks = markdown::blocks_with(&text[..end], Some(&files));
-            for block in blocks {
-                self.add(limited(block));
-            }
+            self.add_read(blocks);
             if let Some(heartbeat) = heartbeat {
                 self.heartbeat(heartbeat);
             }
@@ -1394,7 +1517,7 @@ impl Builder<'_> {
         // Still sending: the files it named.
         if call.output.is_empty() {
             for name in crate::api::rows(&call.given, "files").iter().filter_map(Value::as_str) {
-                self.attachment(&Part::File { name: name.to_string(), path: name.to_string(), blob: None });
+                self.attachment(&Part::File { name: name.to_string(), path: name.to_string(), blob: None, content: None });
             }
         }
         for part in call.output.iter().filter(|p| matches!(p, Part::File { path, .. } if !path.is_empty())) {
@@ -1702,7 +1825,8 @@ impl Builder<'_> {
 pub fn approval_blocks(item: &crate::api::InboxItem, intl: &Intl) -> Vec<Block> {
     let open = BTreeSet::new();
     let pictures = Pictures::new();
-    let context = Context { open: &open, pictures: &pictures, intl, now: None, ends_run: false, answerable: false, reveal: false };
+    let file_cards = FileCards::new();
+    let context = Context { open: &open, pictures: &pictures, file_cards: &file_cards, intl, now: None, ends_run: false, answerable: false, reveal: false };
     let mut built = Builder { id: &item.id, context, intl, rows: 0, blocks: Vec::new(), depth: 0, at: None };
     let title = built.word(&m::tool_approval());
     built.heading(&title, None, None);

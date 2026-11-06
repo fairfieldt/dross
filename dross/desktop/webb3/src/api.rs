@@ -237,7 +237,8 @@ pub fn rows<'a>(value: &'a Value, key: &str) -> &'a [Value] {
 pub enum Part {
     Text(String),
     Image { blob: Option<String> },
-    File { name: String, path: String, blob: Option<String> },
+    /// `content` is the server's id for its bytes whatever they are, to save it by.
+    File { name: String, path: String, blob: Option<String>, content: Option<String> },
 }
 impl Part {
     /// The picture to fetch for this part, if there is one.
@@ -253,9 +254,12 @@ impl Part {
 /// as the server's do.
 fn picture_blob(part: &Value) -> Option<String> {
     let media = part.get("mediaType").and_then(Value::as_str)?;
+    well_formed_blob(part).filter(|_| crate::image::readable(media))
+}
+
+fn well_formed_blob(part: &Value) -> Option<String> {
     let blob = part.get("blob").and_then(Value::as_str)?;
-    let well_formed = blob.len() == 64 && blob.bytes().all(|b| b.is_ascii_hexdigit());
-    (well_formed && crate::image::readable(media)).then(|| blob.to_string())
+    (blob.len() == 64 && blob.bytes().all(|b| b.is_ascii_hexdigit())).then(|| blob.to_string())
 }
 
 fn parts(list: Option<&Value>) -> Vec<Part> {
@@ -271,6 +275,7 @@ fn parts(list: Option<&Value>) -> Vec<Part> {
                     name: name.unwrap_or("").to_string(),
                     path: text(part, "path"),
                     blob: picture_blob(part),
+                    content: well_formed_blob(part),
                 })
             }
             _ => None,
@@ -329,7 +334,7 @@ pub fn parts_of(content: &[Value]) -> Vec<Part> {
             Some("image") => Some(Part::Image { blob: picture_blob(part) }),
             Some("file") => {
                 let name = ["name", "path", "uri"].iter().find_map(|k| part.get(*k).and_then(Value::as_str));
-                Some(Part::File { name: name.unwrap_or("").to_string(), path: text(part, "path"), blob: picture_blob(part) })
+                Some(Part::File { name: name.unwrap_or("").to_string(), path: text(part, "path"), blob: picture_blob(part), content: well_formed_blob(part) })
             }
             _ => None,
         })

@@ -20,7 +20,7 @@ use dross_rt::{
     deadline::{Deadline, Duration},
     owned::OwnedHandle,
     println,
-    protocol::filesystem::{Directory, FileError, open_flags},
+    protocol::filesystem::{Directory, File, FileError, open_flags},
     sync::{Receiver, Sender, channel},
     sys,
     thread::{Options, spawn_with},
@@ -32,7 +32,7 @@ use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{AnyWindow, Event, FileEntry, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, Waker, preferences};
-use oscar_webb3::{App, Disk, FileProblem, Files, HEIGHT, Net, News, ServerList, Store, WIDTH, http::Client, m, route::Route, servers::origin_of};
+use oscar_webb3::{App, Disk, FileProblem, Files, HEIGHT, Net, News, ServerList, Store, WIDTH, files::{DiskError, SaveDisk, SaveFile, Stamp}, http::Client, m, route::Route, servers::origin_of};
 
 fn random() -> [u8; 16] {
     let mut bytes = [0; 16];
@@ -203,6 +203,56 @@ impl Files for DirectoryFiles {
     }
 }
 
+/// The directory it was given, for saving files in. Only the thread that writes files uses this.
+struct DirectorySaves(Directory);
+struct DirectorySave(File);
+
+/// How long the disk has to do one thing, with a good deal to write already waiting for it.
+fn patiently() -> Deadline {
+    Deadline::from_now(Duration::from_secs(120))
+}
+
+fn disk_error(error: FileError) -> DiskError {
+    match error {
+        FileError::NoSpace => DiskError::NoSpace,
+        FileError::IsDirectory | FileError::NotDirectory | FileError::Invalid | FileError::Limit | FileError::NotFound => DiskError::BadName,
+        _ => DiskError::Failed,
+    }
+}
+
+impl SaveDisk for DirectorySaves {
+    fn stamp(&mut self, path: &str) -> Result<Option<Stamp>, DiskError> {
+        match self.0.info(path, patiently()) {
+            Ok(info) if info.is_directory() => Err(DiskError::BadName),
+            Ok(info) => Ok(Some(Stamp { inode: info.inode, size: info.size, modified: info.modified })),
+            Err(FileError::NotFound) => Ok(None),
+            Err(error) => Err(disk_error(error)),
+        }
+    }
+    fn create(&mut self, path: &str) -> Result<Box<dyn SaveFile>, DiskError> {
+        let flags = open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE;
+        let file = self.0.open(path, flags, patiently()).map_err(disk_error)?;
+        Ok(Box::new(DirectorySave(file)))
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), DiskError> {
+        self.0.rename(from, to, patiently()).map_err(disk_error)
+    }
+    fn remove(&mut self, path: &str) {
+        let _ = self.0.remove(path, patiently());
+    }
+    fn sync(&mut self) -> Result<(), DiskError> {
+        self.0.sync(patiently()).map_err(disk_error)
+    }
+}
+impl SaveFile for DirectorySave {
+    fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), DiskError> {
+        self.0.write_all(at, bytes, patiently()).map_err(disk_error)
+    }
+    fn sync(&mut self) -> Result<(), DiskError> {
+        self.0.sync(patiently()).map_err(disk_error)
+    }
+}
+
 /// Somewhere to keep things, in a folder for this server within the directory it was given.
 fn store(files: &mut Option<Directory>, server: &str) -> Option<Store> {
     let name: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect();
@@ -311,6 +361,9 @@ fn begin(
     if let Some(own) = files.as_mut().and_then(|files| files.open_directory("", false, soon()).ok()) {
         net.set_files(Box::new(DirectoryFiles(own)));
     }
+    if let Some(own) = files.as_mut().and_then(|files| files.open_directory("", true, soon()).ok()) {
+        net.set_save_disk(Box::new(DirectorySaves(own)));
+    }
     Some((net, arrivals))
 }
 
@@ -407,7 +460,7 @@ fn main(bootstrap: Handle) -> i32 {
         };
         drop(windows);
         if let (1, Some(window)) = (from, &mut file_window) {
-            if !app.file_window_event(window, event) {
+            if !app.file_window_event(&mut ui, window, event) {
                 file_window = None;
             }
             continue;
@@ -426,6 +479,8 @@ fn main(bootstrap: Handle) -> i32 {
                             News::Image { picture, .. } => println!("webb3: a picture, shown: {}", picture.is_some()),
                             News::Offline(why) | News::Failed(why) | News::Refused(why) => println!("webb3: {why}"),
                             News::SignedOut => println!("webb3: the server refused the key"),
+                            News::Downloaded(id) => println!("webb3: saved file {id}"),
+                            News::DownloadFailed { id, problem } => println!("webb3: didn't save file {id}: {problem:?}"),
                             _ => {}
                         }
                         let task = match (&item, open) {

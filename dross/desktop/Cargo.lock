@@ -1245,6 +1245,7 @@ dependencies = [
  "oscar-ui-native",
  "png",
  "pulldown-cmark",
+ "ring",
  "serde_json",
 ]
 

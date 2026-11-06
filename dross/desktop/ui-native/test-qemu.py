@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import base64, io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
+import base64, hashlib, io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
 ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 
@@ -822,6 +822,185 @@ def webb3_disk():
     print('webb3-disk: ok')
 
 
+def webb3_files():
+    """Saving shared files to a real disk, through everything real: a file larger than the guest's memory goes to the disk
+    whole, with its hash right, while the rest of the client answers. Then a disk that fills up, a connection that's cut, a
+    refusal, a hash that's wrong and a cancel each say so and leave nothing behind. Also shows a text file and a picture."""
+    sys.path.insert(0, str(here))
+    import fake_webb3
+    destination = desktop / 'target/ui-webb3-files'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app',
+        '--bin', 'oscar-webb3', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-launcher', 'oscar-webb3']]
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    device_key = destination / 'webb3-key'
+    device_key.write_text(fake_webb3.KEY)
+    modules.append(('webb3-key', device_key))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    # Past the guest's 2 GiB, so that a file held in memory couldn't work.
+    large = int(os.getenv('WEBB3_FILE_MIB', '2200')) << 20
+    disk_mib = (large >> 20) + 300
+    disk = destination / 'disk.img'
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
+    with tempfile.TemporaryDirectory() as tree:
+        (Path(tree) / 'home').mkdir()
+        (Path(tree) / 'oscar/bin' / version).mkdir(parents=True)
+        (Path(tree) / 'oscar/apps.conf').write_text('webb3 oscar-webb3 native 800x640 files,network webb3\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, disk_mib, tree, stdout=subprocess.DEVNULL)
+    server = fake_webb3.Server()
+    # The list is newest first, and J goes down it.
+    wrong = fake_webb3.PATTERN[:4096]
+    server.files = [
+        fake_webb3.shared('text', 'fuses.txt', len(fake_webb3.TEXT), kind='text', media='text/plain', note='The readings'),
+        fake_webb3.shared('notes', 'fuses.md', len(fake_webb3.MARKDOWN), kind='text', media='text/markdown'),
+        fake_webb3.shared('picture', 'panel.png', len(fake_webb3.PICTURE), kind='image', media='image/png'),
+        fake_webb3.shared('large', 'large.bin', large, fake_webb3.pattern_hash(large)),
+        fake_webb3.shared('huge', 'huge.bin', 512 << 20),
+        fake_webb3.shared('full', 'full.bin', (disk_mib + 100) << 20),
+        fake_webb3.shared('cut', 'cut.bin', 64 << 20),
+        fake_webb3.shared('refused', 'refused.bin', 4096),
+        fake_webb3.shared('wrong', 'wrong.bin', len(wrong), 'ab' * 32),
+    ]
+    server.file_behavior = {'text': fake_webb3.TEXT, 'notes': fake_webb3.MARKDOWN, 'picture': fake_webb3.PICTURE, 'cut': 'cut', 'refused': 'refuse', 'wrong': wrong, 'huge': 'slow'}
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-webb3-disk-init.conf').read_text().replace('PORT', str(server.port)))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    devices = ['-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
+               '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick']
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
+    on_disk = lambda *command: subprocess.run([sbin / 'debugfs', '-R', ' '.join(command), disk], capture_output=True, text=True).stdout
+    machine = NetworkedMachine(destination, devices)
+    machine.end = time.monotonic() + int(os.getenv('TIMEOUT', '900'))
+    logged = lambda words: words in machine.log.read_text(errors='replace')
+    machine.until('the lists', lambda: logged('webb3: 1 tasks'))
+    machine.until('the keyboard', lambda: logged('input ready'))
+    time.sleep(3)
+    connection = socket.socket(socket.AF_UNIX)
+    connection.connect(str(machine.monitor))
+
+    def next_file(wanted):
+        # J goes down the list, and opens each file.
+        machine.press(connection, 'j')
+        machine.until(f'{wanted}\'s details', lambda: server.seen('GET', f'/api/files/{wanted}'))
+        time.sleep(1)
+
+    def download():
+        # Past the list's bar to Download, and Enter takes the name it suggests.
+        machine.press(connection, 'tab', 'tab', 'ret')
+        time.sleep(2)
+        machine.press(connection, 'ret')
+
+    # To the sidebar, and down from Tasks to Files.
+    machine.press(connection, 'tab', 'down')
+    machine.until('the files', lambda: server.seen('GET', '/api/files'))
+    time.sleep(1)
+    machine.shot(connection, 'list')
+    next_file('text')
+    machine.until('its text', lambda: server.seen('GET', '/api/files/text/content'))
+    time.sleep(1)
+    machine.shot(connection, 'text')
+    next_file('notes')
+    machine.until('its text', lambda: server.seen('GET', '/api/files/notes/content'))
+    time.sleep(1)
+    machine.shot(connection, 'markdown')
+    next_file('picture')
+    machine.until('the picture', lambda: server.seen('GET', '/api/files/picture/content'))
+    time.sleep(1)
+    machine.shot(connection, 'picture')
+
+    next_file('large')
+    machine.shot(connection, 'large')
+    download()
+    machine.until('the download', lambda: server.seen('GET', '/api/files/large/content'))
+    started = time.monotonic()
+    machine.until('it to get going', lambda: server.sent.get('large', 0) > large // 8)
+    machine.shot(connection, 'saving')
+    # The rest of the client goes on: an event brings a request, while the file is coming as fast as it can.
+    answers = []
+    for _ in range(5):
+        asked = time.monotonic()
+        with server.lock:
+            count = sum(1 for request in server.requests if request[1] == '/api/files')
+        server.say('file', {}, lists=True)
+        machine.until('the list to be asked for', lambda: sum(1 for request in server.requests if request[1] == '/api/files') > count)
+        answers.append(time.monotonic() - asked)
+        time.sleep(1)
+    print(f'webb3-files: during the download an event brought a request in {[round(a, 3) for a in answers]} s')
+    during = server.sent.get('large', 0)
+    machine.until('it to be saved', lambda: logged('webb3: saved file 1'))
+    elapsed = time.monotonic() - started
+    print(f'webb3-files: {large >> 20} MiB saved in {elapsed:.1f} s, {(large >> 20) / elapsed:.1f} MiB/s')
+    if during >= large:
+        print('webb3-files: note: the file had all been sent before the last event')
+    machine.shot(connection, 'saved')
+    if max(answers) > 2:
+        raise SystemExit(f'webb3-files failed: the client took {answers} s to answer during a download; see {machine.log}')
+
+    # Once the line for that has gone by itself.
+    time.sleep(7)
+    next_file('huge')
+    download()
+    machine.until('it to get going', lambda: server.sent.get('huge', 0) > 8 << 20)
+    machine.shot(connection, 'canceling')
+    # Past Copy link and the task's link to the line's Cancel.
+    machine.press(connection, 'tab', 'tab', 'tab', 'ret')
+    machine.until('it to stop', lambda: 'huge' in server.closed_early)
+    time.sleep(2)
+    machine.shot(connection, 'canceled')
+
+    expected = [('full', 3, 'NoSpace'), ('cut', 4, 'Network'), ('refused', 5, 'Refused'), ('wrong', 6, 'Mismatch')]
+    for wanted, id, problem in expected:
+        next_file(wanted)
+        download()
+        machine.until(f'{wanted} to fail', lambda: logged(f"webb3: didn't save file {id}: {problem}"))
+        time.sleep(1)
+        machine.shot(connection, wanted)
+    time.sleep(6)
+    connection.sendall(b'quit\n')
+    connection.close()
+    machine.qemu.wait(timeout=30)
+    server.done.set()
+    server.shutdown()
+    subprocess.run([sbin / 'e2fsck', '-fy', disk], capture_output=True)
+    text = machine.log.read_text(errors='replace')
+    if any('webb3' in line and 'panic' in line for line in text.splitlines()):
+        raise SystemExit(f'webb3-files failed: a panic; see {machine.log}')
+    if 'large.bin' not in on_disk('ls -l', '/home'):
+        raise SystemExit(f'webb3-files failed: large.bin isn\'t there: {on_disk("ls -l", "/home")}')
+    saved = destination / 'large.saved'
+    on_disk('dump', '/home/large.bin', saved)
+    digest = hashlib.sha256()
+    with saved.open('rb') as stream:
+        while piece := stream.read(1 << 20):
+            digest.update(piece)
+    saved_size = saved.stat().st_size
+    saved.unlink()
+    if saved_size != large or digest.hexdigest() != server.files[3]['sha256']:
+        raise SystemExit(f'webb3-files failed: {saved_size} bytes on the disk with hash {digest.hexdigest()}; see {machine.log}')
+    # A name with no inode is what a rename left behind in the directory: nothing's there.
+    listing = on_disk('ls -l', '/home').splitlines()
+    left = [line for line in listing if line.split() and line.split()[0] != '0' and any(name in line for name in ['.partial', 'huge', 'full', 'cut', 'refused', 'wrong'])]
+    if left:
+        raise SystemExit(f'webb3-files failed: left {left} on the disk; see {machine.log}')
+    print('webb3-files: ok')
+
+
 def webb3_net(tls=False):
     """webb3's network thread against a server that fails each way it can: `oscar-webb3-netcheck`, with no window. What
     the program can't see, this checks at the server's end."""
@@ -1226,6 +1405,8 @@ def main():
         return apps()
     if '--scrawl' in sys.argv:
         return scrawl()
+    if '--webb3-files' in sys.argv:
+        return webb3_files()
     if '--webb3' in sys.argv:
         return webb3()
     if '--webb3-tls' in sys.argv:

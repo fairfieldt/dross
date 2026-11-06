@@ -245,6 +245,11 @@ impl<T: Transport> Response<T> {
         &self.status_line
     }
 
+    /// How long the body is, if its head says, once `advance` has read that.
+    pub fn content_length(&self) -> Option<usize> {
+        if self.chunked { None } else { self.length }
+    }
+
     /// Reads more from the connection. False at its end.
     fn fill_raw(&mut self) -> Result<bool, Error> {
         if self.raw_at == self.raw.len() {

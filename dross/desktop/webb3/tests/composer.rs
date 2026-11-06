@@ -911,7 +911,7 @@ fn a_file_is_chosen_and_looked_at_and_shows_with_its_size() {
     loop {
         match window.wait(now).unwrap() {
             Event::Timeout => break,
-            event => open = app.file_window_event(&mut window, event),
+            event => open = app.file_window_event(&mut ui, &mut window, event),
         }
     }
     assert!(!open);

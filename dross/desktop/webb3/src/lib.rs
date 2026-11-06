@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod api;
 pub mod display;
 pub mod endpoints;
+pub mod files;
 pub mod http;
 pub mod image;
 pub mod markdown;

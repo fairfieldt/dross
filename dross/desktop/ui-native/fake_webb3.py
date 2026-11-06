@@ -68,6 +68,28 @@ ITEMS = [
 # What the task says back, in pieces, a little at a time.
 REPLY = ('The fuses are **fine**, and here is why.\n\nEach one was checked in turn, and none of them has blown. '
          'The readings are all where they should be, so nothing needs to change.')
+# Shared files, for test-qemu.py --webb3-files. Each of these answers its content its own way.
+MIB = 1 << 20
+PATTERN = bytes(range(256)) * (1 << 12)
+
+
+def pattern_hash(size):
+    """The hash of `size` bytes of the pattern, which is what a large file is."""
+    digest = hashlib.sha256()
+    for _ in range(size // len(PATTERN)):
+        digest.update(PATTERN)
+    digest.update(PATTERN[:size % len(PATTERN)])
+    return digest.hexdigest()
+
+
+def shared(id, name, bytes, sha256='', kind='other', media='application/octet-stream', note=None):
+    return {'id': id, 'name': name, 'mediaType': media, 'kind': kind, 'bytes': bytes, 'sha256': sha256, 'uploader': 'Claude', 'machine': 'trashcan',
+            'sessionId': TASK, 'taskNumber': 1, 'note': note, 'createdAt': int(time.time() * 1000)}
+
+
+TEXT = b'The fuses, one by one.\n\nNumber 1 is fine.\nNumber 2 is fine.\n'
+MARKDOWN = b'# The fuses\n\nAll **fine**.\n\n- One\n- Two\n'
+
 QUESTION = {'id': 'q1', 'revision': 1, 'sessionId': TASK, 'kind': 'question', 'state': 'open', 'text': 'Replace the old ones?', 'createdAt': 1,
             'questions': [{'id': 'replace', 'question': 'Replace the old ones?', 'options': [{'label': 'Yes'}, {'label': 'Not yet'}]}]}
 
@@ -106,6 +128,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(PICTURE, 'image/png')
         if path == f'/api/blobs/{JPEG_BLOB}':
             return self.respond(JPEG, 'image/jpeg')
+        if path == '/api/files':
+            return self.respond(json.dumps({'files': self.server.files, 'more': False}).encode())
+        if path.startswith('/api/files/'):
+            return self.shared_file(path.split('/')[3], path.endswith('/content'))
         document = {
             '/api/sessions': {'sessions': [self.server.session]},
             '/api/inbox': {'items': self.server.inbox},
@@ -117,6 +143,38 @@ class Handler(BaseHTTPRequestHandler):
         if document is None:
             return self.respond(b'{"error":"not here"}', status=404)
         self.respond(json.dumps(document).encode())
+
+    def shared_file(self, id, content):
+        file = next((f for f in self.server.files if f['id'] == id), None)
+        if file is None:
+            return self.respond(b'{"error":"file"}', status=404)
+        if not content:
+            return self.respond(json.dumps(file).encode())
+        behavior = self.server.file_behavior.get(id)
+        if behavior == 'refuse':
+            return self.respond(b'{"error":"no"}', status=403)
+        if isinstance(behavior, bytes):
+            return self.respond(behavior)
+        self.send_response(200)
+        self.send_header('Content-Length', str(file['bytes']))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+        left = file['bytes']
+        try:
+            while left > 0:
+                piece = PATTERN[:min(left, len(PATTERN))]
+                self.wfile.write(piece)
+                left -= len(piece)
+                self.server.sent[id] = file['bytes'] - left
+                if behavior == 'cut' and left < file['bytes'] // 2:
+                    # Gone without a word, partway.
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                    return
+                if behavior == 'slow':
+                    time.sleep(0.05)
+        except OSError:
+            self.server.closed_early.add(id)
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
@@ -269,6 +327,11 @@ class Server(ThreadingHTTPServer):
         self.items = list(ITEMS)
         self.inbox = []
         self.listeners = []
+        self.files = []
+        # How a file's content is answered: 'refuse', 'cut' partway, 'slow', or these bytes rather than the pattern.
+        self.file_behavior = {}
+        self.sent = {}
+        self.closed_early = set()
         # What it has got as far as, for the test to take its pictures by.
         self.writing = threading.Event()
         self.written = threading.Event()

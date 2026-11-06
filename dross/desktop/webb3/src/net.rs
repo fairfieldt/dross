@@ -4,9 +4,10 @@
 use alloc::{boxed::Box, collections::VecDeque, string::{String, ToString}, vec::Vec};
 use crate::api::{BlobUpload, Command, Delta, InboxItem, Item, Machine, Page, Permission, Session, folders, rows, texts};
 use crate::endpoints::{Answer, Answers, Api, Step, base64, encoded, get, post, sessions_path};
-use crate::http::{Client, Error, Exchange, Expect, Patience, Reply};
+use crate::files::{Download, SaveDisk, SaveProblem, Write, Wrote, content_path, write_files};
+use crate::http::{Client, Error, Exchange, Expect, Patience, Reply, TURN};
 use crate::rules::TaskFilter;
-use crate::platform::{ANYTHING, Reactor, Receiver, Ringer, Sender, Watch, channel, now, spawn};
+use crate::platform::{ANYTHING, Reactor, Receiver, Ringer, Sender, Watch, channel, now, spawn, wait_for};
 use crate::image;
 use oscar_ui::{FileEntry, widgets::Picture};
 use serde_json::{Value, json};
@@ -58,6 +59,14 @@ pub enum Request {
     Upload { owner: String, path: String, media_type: String },
     /// A picture, by its blob's id. The latest asked for comes first, as a task opens at its end.
     Image(String),
+    /// A shared file that's a picture, by its id, which comes as `News::Image` by its `file_picture_key`.
+    FilePicture(String),
+    /// The start of a shared file, by its id: all of it, or as much as `limit` if it's more than that.
+    FileStart { id: String, limit: Option<usize> },
+    /// Saves a file to the disk, with news of how it goes. It's all it takes: it holds up nothing else.
+    Download(Box<Download>),
+    /// Stops saving a file, and what it had so far goes. There's no more news of it.
+    CancelDownload(u64),
     /// Don't start on the pictures still waiting: their task has closed.
     ForgetImages,
     /// Anything else there is to ask. See `endpoints`.
@@ -126,6 +135,14 @@ pub enum News {
     Uploading { owner: String, path: String, sent: u64, total: u64 },
     Uploaded { owner: String, path: String, blob: String },
     UploadFailed { owner: String, path: String, why: String },
+    /// What a `Request::FileStart` found, or `None` if it can't be had.
+    FileStart { id: String, bytes: Option<Vec<u8>> },
+    /// A file being saved has reached this far, of `total` if that's known.
+    Downloading { id: u64, done: u64, total: Option<u64> },
+    /// It's where it was to go.
+    Downloaded(u64),
+    /// It isn't, and nothing is left of it.
+    DownloadFailed { id: u64, problem: SaveProblem },
     /// What an `Api` request came to.
     Answer(Answer),
     /// It didn't work. `status` is the server's, if it got that far, and `why` its words or what went wrong instead.
@@ -278,6 +295,10 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
     Some(match request {
         Request::Watch(_)
         | Request::Image(_)
+        | Request::FilePicture(_)
+        | Request::FileStart { .. }
+        | Request::Download(_)
+        | Request::CancelDownload(_)
         | Request::ForgetImages
         | Request::ListFiles(_)
         | Request::Attach { .. }
@@ -448,6 +469,18 @@ pub fn image_path(blob: &str) -> String {
     format!("/api/blobs/{}", encoded(blob))
 }
 
+/// What `News::Image` calls a shared file that's a picture. A blob is 64 digits, so this is never one.
+pub fn file_picture_key(id: &str) -> String {
+    format!("file:{id}")
+}
+
+/// What's next on the connection for pictures.
+enum Fetch {
+    Blob(String),
+    FilePicture(String),
+    FileStart { id: String, limit: Option<usize> },
+}
+
 /// A connection the network thread is seeing to.
 struct Lane<T> {
     exchange: Option<Exchange<T>>,
@@ -455,10 +488,12 @@ struct Lane<T> {
     /// What its events are reported as. New for each connection, so that one left over from the last means nothing.
     key: u64,
     ready: bool,
+    /// Nothing is to be read for now, however much is there.
+    paused: bool,
 }
 impl<T: Transport> Lane<T> {
     fn new() -> Self {
-        Self { exchange: None, watch: None, key: 0, ready: false }
+        Self { exchange: None, watch: None, key: 0, ready: false, paused: false }
     }
     fn busy(&self) -> bool {
         self.exchange.is_some()
@@ -476,6 +511,21 @@ impl<T: Transport> Lane<T> {
         reactor.forget(&mut self.watch);
         self.exchange = None;
         self.ready = false;
+        self.paused = false;
+    }
+    /// Leaves what's coming with the sender, until `resume`.
+    fn pause(&mut self, reactor: &mut Reactor) {
+        reactor.forget(&mut self.watch);
+        self.ready = false;
+        self.paused = true;
+    }
+    fn resume(&mut self) {
+        if core::mem::take(&mut self.paused) {
+            self.ready = true;
+            if let Some(exchange) = &mut self.exchange {
+                exchange.resume();
+            }
+        }
     }
     /// If it can go on: as far as it can. How it ended, if it did.
     fn poll(&mut self, reactor: &mut Reactor, event: &mut dyn FnMut(&str, &str)) -> Option<Result<Reply, Error>> {
@@ -505,13 +555,14 @@ impl<T: Transport> Lane<T> {
     fn wake_at(&self) -> u64 {
         match &self.exchange {
             _ if self.ready => 0,
+            _ if self.paused => u64::MAX,
             Some(exchange) => exchange.due(),
             None => u64::MAX,
         }
     }
     /// It's been told something, or its time has come.
     fn notice(&mut self, keys: &[u64], now: u64) {
-        if self.busy() && (self.wake_at() <= now || keys.iter().any(|&key| key == self.key || key == ANYTHING)) {
+        if self.busy() && !self.paused && (self.wake_at() <= now || keys.iter().any(|&key| key == self.key || key == ANYTHING)) {
             self.ready = true;
         }
     }
@@ -533,6 +584,114 @@ fn later(interval: Duration) -> u64 {
     now().saturating_add(u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// How much of a file goes to be written at a time: as much as one write to a file service carries.
+const PIECE: usize = 60 << 10;
+/// How many pieces may wait to be written. Past this the file stays with the server until the disk catches up, which is what
+/// keeps a download's memory to a few of them, however large the file and however slow the disk.
+const MOST_PIECES: usize = 4;
+/// Reading starts again at this many, so that it's not for one piece at a time.
+const RESUME_AT: usize = 2;
+/// How many files are saved at once. Others wait their turn.
+const MOST_SAVING: usize = 3;
+/// A file too small to say how far along it is by hundredths says so this often.
+const SAVE_TOLD: u64 = 256 << 10;
+/// How long a program that's ending waits for what it was saving to be cleared away, in nanoseconds.
+const CLEARING: u64 = 2_000_000_000;
+
+/// A file on its way to the disk.
+struct Saving<T> {
+    id: u64,
+    lane: Lane<T>,
+    /// The piece being read, of which `filled` bytes are.
+    piece: Vec<u8>,
+    filled: usize,
+    /// Pieces gone to be written that haven't been.
+    waiting: usize,
+    /// How long it should be, if that's known ahead of the response.
+    bytes: Option<u64>,
+    /// How long it's to be, once the response says, if that wasn't.
+    total: Option<u64>,
+    read: u64,
+    written: u64,
+    told: u64,
+}
+
+impl<T: Transport> Saving<T> {
+    /// Sends what's been read to be written.
+    fn send_piece(&mut self, writer: &Sender<Write>) {
+        if self.filled > 0 {
+            let mut piece = core::mem::take(&mut self.piece);
+            piece.truncate(core::mem::take(&mut self.filled));
+            self.waiting += 1;
+            let _ = writer.send(Write::Piece(self.id, piece));
+        }
+    }
+
+    /// Reads as far as it can, until there's too much waiting to be written, or it has had its turn. How the body ended, if
+    /// it did.
+    fn pump(&mut self, reactor: &mut Reactor, writer: &Sender<Write>) -> Option<Result<(), Error>> {
+        if !core::mem::take(&mut self.lane.ready) {
+            return None;
+        }
+        let started = self.lane.moved();
+        loop {
+            if self.waiting >= MOST_PIECES {
+                self.lane.pause(reactor);
+                return None;
+            }
+            if self.piece.is_empty() {
+                self.piece.resize(PIECE, 0);
+            }
+            let exchange = self.lane.exchange.as_mut()?;
+            match exchange.read_body(&mut self.piece[self.filled..]) {
+                Ok(0) => {
+                    self.send_piece(writer);
+                    self.lane.stop(reactor);
+                    return Some(Ok(()));
+                }
+                Ok(count) => {
+                    self.total = self.total.or_else(|| exchange.body_length());
+                    self.filled += count;
+                    self.read += count as u64;
+                    if self.bytes.is_some_and(|bytes| self.read > bytes) {
+                        self.lane.stop(reactor);
+                        return Some(Err(Error::Protocol("longer than the file")));
+                    }
+                    if self.filled == PIECE {
+                        self.send_piece(writer);
+                    }
+                    if self.lane.moved() - started >= TURN {
+                        self.lane.ready = true;
+                        return None;
+                    }
+                }
+                Err(e) if e.waiting() => {
+                    self.send_piece(writer);
+                    let exchange = self.lane.exchange.as_ref()?;
+                    let why = reactor.follow(&mut self.lane.watch, exchange.stream(), self.lane.key).err()?;
+                    self.lane.stop(reactor);
+                    return Some(Err(oscar_http::Error::Io(why).into()));
+                }
+                Err(e) => {
+                    self.lane.stop(reactor);
+                    return Some(Err(e));
+                }
+            }
+        }
+    }
+
+}
+
+/// What went wrong with a download on the server's side, or on the way from it.
+fn download_problem(error: &Error) -> SaveProblem {
+    match error {
+        Error::Status(404 | 410, _) => SaveProblem::Gone,
+        Error::Status(400..=499, _) => SaveProblem::Refused,
+        Error::Protocol("longer than the file") => SaveProblem::Mismatch,
+        _ => SaveProblem::Network,
+    }
+}
+
 /// One item of work for the network thread.
 enum Inbox {
     Request(Request),
@@ -540,6 +699,9 @@ enum Inbox {
     Decoded,
     /// Where files can be read from.
     Files(Box<dyn Files>),
+    /// The thread that writes files.
+    Writer(Sender<Write>),
+    Wrote(Wrote),
     Stop,
 }
 
@@ -576,9 +738,9 @@ struct Core<C: Connector> {
 
     /// One picture at a time, so a slow one holds up nothing and only one is ever being decoded. The newest asked for
     /// goes first, as a task opens at its end.
-    images: Vec<String>,
+    images: Vec<Fetch>,
     image: Lane<C::Stream>,
-    fetching: Option<String>,
+    fetching: Option<Fetch>,
     decoding: bool,
     decoder: Sender<(Decode, Vec<u8>)>,
 
@@ -587,6 +749,11 @@ struct Core<C: Connector> {
     uploads: VecDeque<(String, String, String)>,
     upload: Lane<C::Stream>,
     uploading: Option<Upload>,
+
+    /// Each on a connection of its own. One that's been read is here until it's on the disk.
+    saving: Vec<Saving<C::Stream>>,
+    saves: VecDeque<Box<Download>>,
+    writer: Option<Sender<Write>>,
 
     list: Option<Follow<C::Stream>>,
     task: Option<Follow<C::Stream>>,
@@ -642,7 +809,19 @@ impl<C: Connector + Clone> Core<C> {
         loop {
             if self.image.busy() {
                 let Some(ended) = self.image.poll(&mut self.reactor, &mut |_, _| {}) else { return };
-                let blob = self.fetching.take().unwrap_or_default();
+                let blob = match self.fetching.take() {
+                    Some(Fetch::FileStart { id, .. }) => {
+                        let bytes = match ended {
+                            Ok(Reply::File(bytes)) => Some(bytes),
+                            _ => None,
+                        };
+                        (self.tell)(News::FileStart { id, bytes });
+                        continue;
+                    }
+                    Some(Fetch::Blob(blob)) => blob,
+                    Some(Fetch::FilePicture(id)) => file_picture_key(&id),
+                    None => String::new(),
+                };
                 match ended {
                     Ok(Reply::File(bytes)) => {
                         self.decoding = self.decoder.send((Decode::Blob(blob.clone()), bytes)).is_ok();
@@ -657,13 +836,109 @@ impl<C: Connector + Clone> Core<C> {
             if self.decoding {
                 return;
             }
-            let Some(blob) = self.images.pop() else { return };
-            match self.client.begin("GET", &image_path(&blob), None, Expect::File(image::MAX_FILE), &self.patience) {
-                Ok(exchange) => {
-                    self.fetching = Some(blob);
+            let Some(fetch) = self.images.pop() else { return };
+            let begun = match &fetch {
+                Fetch::Blob(blob) => self.client.begin("GET", &image_path(blob), None, Expect::File(image::MAX_FILE), &self.patience),
+                Fetch::FilePicture(id) => self.client.begin("GET", &content_path(id), None, Expect::File(image::MAX_FILE), &self.patience),
+                Fetch::FileStart { id, limit } => {
+                    let range = limit.map(|limit| format!("bytes=0-{}", limit.saturating_sub(1)));
+                    let extra: Vec<(&str, &str)> = range.iter().map(|range| ("Range", range.as_str())).collect();
+                    let most = limit.unwrap_or(crate::files::MAX_TEXT);
+                    self.client.begin_with("GET", &content_path(id), None, &extra, Expect::File(most), &self.patience)
+                }
+            };
+            match (begun, fetch) {
+                (Ok(exchange), fetch) => {
+                    self.fetching = Some(fetch);
                     self.image.start(exchange, &mut self.keys);
                 }
-                Err(_) => (self.tell)(News::Image { blob, picture: None }),
+                (Err(_), Fetch::Blob(blob)) => (self.tell)(News::Image { blob, picture: None }),
+                (Err(_), Fetch::FilePicture(id)) => (self.tell)(News::Image { blob: file_picture_key(&id), picture: None }),
+                (Err(_), Fetch::FileStart { id, .. }) => (self.tell)(News::FileStart { id, bytes: None }),
+            }
+        }
+    }
+
+    /// Starts on a file to save, if there's somewhere to save it.
+    fn start_save(&mut self, download: Box<Download>) {
+        let (id, bytes) = (download.id, download.bytes);
+        let Some(writer) = &self.writer else {
+            return (self.tell)(News::DownloadFailed { id, problem: SaveProblem::NoFolder });
+        };
+        match self.client.begin("GET", &download.source, None, Expect::Body, &self.patience) {
+            Ok(exchange) => {
+                let _ = writer.send(Write::Begin(download));
+                let mut lane = Lane::new();
+                lane.start(exchange, &mut self.keys);
+                self.saving.push(Saving { id, lane, piece: Vec::new(), filled: 0, waiting: 0, bytes, total: bytes, read: 0, written: 0, told: 0 });
+            }
+            Err(e) => (self.tell)(News::DownloadFailed { id, problem: download_problem(&e) }),
+        }
+    }
+
+    fn pump_saves(&mut self) {
+        while self.saving.len() < MOST_SAVING {
+            let Some(download) = self.saves.pop_front() else { break };
+            self.start_save(download);
+        }
+        let Some(writer) = self.writer.clone() else { return };
+        let mut at = 0;
+        while at < self.saving.len() {
+            let saving = &mut self.saving[at];
+            match saving.pump(&mut self.reactor, &writer) {
+                None => at += 1,
+                Some(Ok(())) => {
+                    let _ = writer.send(Write::Finish(saving.id));
+                    at += 1;
+                }
+                // The news of it comes once it's cleared away.
+                Some(Err(e)) => {
+                    let _ = writer.send(Write::Fail(saving.id, download_problem(&e)));
+                    at += 1;
+                    if e.unauthorized() {
+                        (self.tell)(News::SignedOut);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the thread that writes files has done.
+    fn wrote(&mut self, wrote: Wrote) {
+        match wrote {
+            Wrote::Piece { id, count } => {
+                let Some(saving) = self.saving.iter_mut().find(|saving| saving.id == id) else { return };
+                saving.waiting -= 1;
+                saving.written += count;
+                if saving.waiting <= RESUME_AT {
+                    saving.lane.resume();
+                }
+                let total = saving.total;
+                // About a hundred times, however large the file.
+                if saving.written - saving.told >= total.map_or(SAVE_TOLD, |total| (total / 100).max(SAVE_TOLD)) {
+                    saving.told = saving.written;
+                    (self.tell)(News::Downloading { id, done: saving.written, total });
+                }
+            }
+            Wrote::Ended { id, result } => {
+                let Some(at) = self.saving.iter().position(|saving| saving.id == id) else { return };
+                let mut saving = self.saving.remove(at);
+                saving.lane.stop(&mut self.reactor);
+                (self.tell)(match result {
+                    Ok(()) => News::Downloaded(id),
+                    Err(problem) => News::DownloadFailed { id, problem },
+                });
+            }
+        }
+    }
+
+    fn cancel_save(&mut self, id: u64) {
+        self.saves.retain(|download| download.id != id);
+        if let Some(at) = self.saving.iter().position(|saving| saving.id == id) {
+            let mut saving = self.saving.remove(at);
+            saving.lane.stop(&mut self.reactor);
+            if let Some(writer) = &self.writer {
+                let _ = writer.send(Write::Abort(id));
             }
         }
     }
@@ -822,8 +1097,12 @@ impl<C: Connector + Clone> Core<C> {
                     self.follow(path, move |name, data| task_event(&session, name, data))
                 });
             }
-            Request::Image(blob) => self.images.push(blob),
-            Request::ForgetImages => self.images.clear(),
+            Request::Image(blob) => self.images.push(Fetch::Blob(blob)),
+            Request::FilePicture(id) => self.images.push(Fetch::FilePicture(id)),
+            Request::FileStart { id, limit } => self.images.push(Fetch::FileStart { id, limit }),
+            Request::ForgetImages => self.images.retain(|fetch| !matches!(fetch, Fetch::Blob(_))),
+            Request::Download(download) => self.saves.push_back(download),
+            Request::CancelDownload(id) => self.cancel_save(id),
             Request::ListFiles(folder) => {
                 let entries = self.files.as_mut().and_then(|files| files.list(&folder)).unwrap_or_default();
                 (self.tell)(News::FilesListed { folder, entries });
@@ -850,6 +1129,8 @@ impl<C: Connector + Clone> Core<C> {
                     Inbox::Request(request) => self.take(request),
                     Inbox::Decoded => self.decoding = false,
                     Inbox::Files(files) => self.files = Some(files),
+                    Inbox::Writer(writer) => self.writer = Some(writer),
+                    Inbox::Wrote(wrote) => self.wrote(wrote),
                     Inbox::Stop => return,
                 }
             }
@@ -858,6 +1139,7 @@ impl<C: Connector + Clone> Core<C> {
             }
             self.pump_images();
             self.pump_uploads();
+            self.pump_saves();
             self.pump_work();
             let streams = [&self.list, &self.task];
             let until = streams
@@ -865,6 +1147,7 @@ impl<C: Connector + Clone> Core<C> {
                 .filter_map(|slot| slot.as_ref())
                 .map(|follow| if follow.lane.busy() { follow.lane.wake_at() } else { follow.at })
                 .chain([self.image.wake_at(), self.upload.wake_at(), self.work.wake_at(), self.step_at.unwrap_or(u64::MAX)])
+                .chain(self.saving.iter().map(|saving| saving.lane.wake_at()))
                 .min()
                 .unwrap_or(u64::MAX);
             ready.clear();
@@ -876,6 +1159,9 @@ impl<C: Connector + Clone> Core<C> {
             self.work.notice(&ready, at);
             self.image.notice(&ready, at);
             self.upload.notice(&ready, at);
+            for saving in &mut self.saving {
+                saving.lane.notice(&ready, at);
+            }
             for follow in [&mut self.list, &mut self.task].into_iter().flatten() {
                 follow.lane.notice(&ready, at);
             }
@@ -887,6 +1173,8 @@ impl<C: Connector + Clone> Core<C> {
 pub struct Net {
     inbox: Sender<Inbox>,
     ringer: Ringer,
+    /// Says the thread that writes files has finished, once it was started.
+    written: Option<Receiver<()>>,
 }
 impl Net {
     pub fn start<C: Connector + Clone + Send + 'static>(client: Client<C>, tell: impl Fn(News) + Send + Sync + 'static) -> Self {
@@ -933,12 +1221,31 @@ impl Net {
                 uploads: VecDeque::new(),
                 upload: Lane::new(),
                 uploading: None,
+                saving: Vec::new(),
+                saves: VecDeque::new(),
+                writer: None,
                 list: None,
                 task: None,
             }
             .run(messages)
         });
-        Self { inbox, ringer }
+        Self { inbox, ringer, written: None }
+    }
+    /// Gives it the directory to save files in.
+    pub fn set_save_disk(&mut self, disk: Box<dyn SaveDisk>) {
+        let (writer, wanted) = channel();
+        let (finished, written) = channel();
+        let (inbox, ringer) = (self.inbox.clone(), self.ringer.clone());
+        spawn(move || {
+            write_files(disk, wanted, |wrote| {
+                let _ = inbox.send(Inbox::Wrote(wrote));
+                ringer.ring();
+            });
+            let _ = finished.send(());
+        });
+        let _ = self.inbox.send(Inbox::Writer(writer));
+        self.ringer.ring();
+        self.written = Some(written);
     }
     /// Gives it the directory to read files from, for attachments.
     pub fn set_files(&mut self, files: Box<dyn Files>) {
@@ -951,8 +1258,12 @@ impl Net {
     }
 }
 impl Drop for Net {
+    /// A file part saved goes with it, which takes a moment.
     fn drop(&mut self) {
         let _ = self.inbox.send(Inbox::Stop);
         self.ringer.ring();
+        if let Some(written) = &self.written {
+            wait_for(written, CLEARING);
+        }
     }
 }

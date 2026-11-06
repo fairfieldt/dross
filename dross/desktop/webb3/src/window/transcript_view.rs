@@ -5,8 +5,8 @@
 //! The text is one `Document`, with one section for each item and, after those, one for each stream, each send, and what's
 //! going on now. Only what changed is replaced, so what's shaped stays, and text as it's written is drawn at most once a
 //! frame. Questions and approvals are real controls, in a column under the document in the same scrolling view.
-use alloc::{collections::{BTreeMap, BTreeSet}, string::{String, ToString}, sync::Arc, vec::Vec};
-use super::{QUIET, Shared, find::{FindBar, FindEvent}, questions::QuestionForm, truncated};
+use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, string::{String, ToString}, sync::Arc, vec::Vec};
+use super::{QUIET, Shared, find::{FindBar, FindEvent}, questions::QuestionForm, saves::SaveWanted, truncated};
 use crate::api::{BackgroundTask, Command, InboxItem, Item, ItemBody, Page, Permission, Session, WebbDisplay};
 use crate::display;
 use crate::endpoints::{Answer, Api, ItemsQuery};
@@ -14,7 +14,7 @@ use crate::net::{News, PAGE, Request};
 use crate::pending;
 use crate::rules::{self, Age, composer};
 use crate::streams::{Streams, replaces};
-use crate::transcript::{self, ACTIVITY, Action, BACKGROUND, Context, Pictures};
+use crate::transcript::{self, ACTIVITY, Action, BACKGROUND, Context, FileCard, FileCards, Pictures};
 use crate::{m, text, words};
 use oscar_ui::{
     AnyId, Backend, Dialog, Event, Id, Key, OpenDialog, Ui,
@@ -77,6 +77,9 @@ struct Thread {
     /// The rows opened in it.
     opened: BTreeSet<String>,
     pictures: Pictures,
+    /// The shared files messages link to: which have been asked about, and what's come.
+    file_cards: FileCards,
+    cards_asked: BTreeSet<String>,
     /// What the pictures keep, in bytes.
     picture_bytes: usize,
     loaded: bool,
@@ -131,6 +134,8 @@ impl Thread {
             entries: Vec::new(),
             opened: BTreeSet::new(),
             pictures: Pictures::new(),
+            file_cards: FileCards::new(),
+            cards_asked: BTreeSet::new(),
             picture_bytes: 0,
             loaded: false,
             catching_up: false,
@@ -176,7 +181,7 @@ impl Thread {
         self.entries.iter().position(|e| e.item.id == item)
     }
     fn context<'a>(&'a self, ui_intl: &'a oscar_intl::Intl, now: Option<i64>) -> Context<'a> {
-        Context { open: &self.opened, pictures: &self.pictures, intl: ui_intl, now, ends_run: false, answerable: false, reveal: false }
+        Context { open: &self.opened, pictures: &self.pictures, file_cards: &self.file_cards, intl: ui_intl, now, ends_run: false, answerable: false, reveal: false }
     }
     /// An entry's section, by what it is now.
     fn section_of(&self, at: usize, intl: &oscar_intl::Intl, now: Option<i64>, query: Option<&str>) -> Option<Section> {
@@ -306,6 +311,11 @@ fn ask_for_pictures(thread: &mut Thread, shared: &mut Shared, item: &Item) {
             if thread.picture_bytes < MAX_PICTURES {
                 shared.ask(Request::Image(blob.to_string()));
             }
+        }
+    }
+    for id in transcript::file_links(item) {
+        if thread.cards_asked.insert(id.clone()) {
+            shared.ask(Request::Api(Api::File(id)));
         }
     }
 }
@@ -616,6 +626,10 @@ impl TranscriptView {
                 self.session_changed(ui, shared);
                 self.sync_cards(ui, shared);
             }
+            News::Answer(Answer::File(file)) => self.file_card_arrived(ui, shared, &file.id, FileCard::Known(Box::new(file.clone()))),
+            News::ApiFailed { call: Api::File(id), status, .. } => {
+                self.file_card_arrived(ui, shared, id, if *status == Some(404) { FileCard::Gone } else { FileCard::Failed });
+            }
             // The Inbox has come on its own.
             News::Answer(Answer::Permissions(_)) => self.sync_cards(ui, shared),
             News::Session(_) | News::Answer(Answer::Session(_)) => self.session_changed(ui, shared),
@@ -816,6 +830,21 @@ impl TranscriptView {
         }
     }
 
+    /// What a message links to has come. Everything that shows it changes, and what's in view stays.
+    fn file_card_arrived<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared, id: &str, card: FileCard) {
+        let Some(thread) = self.thread.as_mut().filter(|thread| thread.cards_asked.contains(id)) else { return };
+        thread.file_cards.insert(id.to_string(), card);
+        let now = shared.now();
+        let query = self.find.query();
+        let changed: Vec<Section> = (0..thread.entries.len())
+            .filter(|at| thread.entries[*at].shown && transcript::file_links(&thread.entries[*at].item).iter().any(|link| link == id))
+            .filter_map(|at| thread.section_of(at, ui.intl(), now, query))
+            .collect();
+        for section in changed {
+            self.replace_section(ui, section);
+        }
+    }
+
     /// Replaces a section. What's in view stays.
     fn replace_section<B: Backend>(&self, ui: &mut Ui<B>, section: Section) {
         ui.update(self.scroll, |scroll, cx| scroll.hold_position(cx));
@@ -872,6 +901,12 @@ impl TranscriptView {
                 let client_id = shared.new_id();
                 self.send(ui, shared, &words, client_id);
             }
+            Action::SaveFile(id) => {
+                if let Some(FileCard::Known(file)) = thread.file_cards.get(&id) {
+                    shared.save(SaveWanted::file(file));
+                }
+            }
+            Action::SaveAttachment { blob, name } => shared.save(SaveWanted::attachment(&blob, &name)),
         }
     }
 
@@ -986,7 +1021,7 @@ impl TranscriptView {
         let Some(thread) = &mut self.thread else { return };
         let now = shared.now();
         let intl = ui.intl();
-        let context = Context { open: &thread.opened, pictures: &thread.pictures, intl, now, ends_run: false, answerable: false, reveal: false };
+        let context = Context { open: &thread.opened, pictures: &thread.pictures, file_cards: &thread.file_cards, intl, now, ends_run: false, answerable: false, reveal: false };
         let (tasks, count) = thread.background_tasks();
         let display = thread.display.as_ref();
         let mut wanted: Vec<(String, Option<Section>)> = Vec::new();

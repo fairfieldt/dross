@@ -1,4 +1,5 @@
-//! The server's requests on `oscar-http`: JSON, files and server-sent events, with its key on each. Bodies are bounded.
+//! The server's requests on `oscar-http`: JSON, files and server-sent events, with its key on each. Bodies are bounded, or
+//! read a piece at a time.
 //! An `Exchange` is one of them, taken as far as it can go each time, never waiting.
 use alloc::{string::{String, ToString}, vec::Vec};
 use core::{fmt, time::Duration};
@@ -10,7 +11,7 @@ pub const MAX_BODY: usize = 32 << 20;
 pub const MAX_EVENT: usize = 1 << 20;
 const READ_SIZE: usize = 16 << 10;
 /// How much one exchange handles before the others get a turn.
-const TURN: u64 = 256 << 10;
+pub(crate) const TURN: u64 = 256 << 10;
 
 /// How long things may take.
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +77,8 @@ pub enum Expect {
     File(usize),
     /// An event stream, until it ends.
     Events,
+    /// A file too large to hold, which `Exchange::read_body` gives a piece at a time.
+    Body,
 }
 
 #[derive(Debug)]
@@ -127,6 +130,33 @@ impl<T: Transport> Exchange<T> {
     pub fn advance(&mut self, event: &mut dyn FnMut(&str, &str)) -> Result<Reply, Error> {
         let before = self.response.moved();
         let result = self.step(before, event);
+        self.waited(before, result)
+    }
+    /// The next of a body being read a piece at a time, up to the length of `piece`. Zero at its end: one that's cut off is
+    /// an error. It stops as `advance` does when it can't go on, for the same reasons.
+    pub fn read_body(&mut self, piece: &mut [u8]) -> Result<usize, Error> {
+        let before = self.response.moved();
+        let result = self.body_piece(piece);
+        self.waited(before, result)
+    }
+    fn body_piece(&mut self, piece: &mut [u8]) -> Result<usize, Error> {
+        self.response.advance()?;
+        let status = self.response.status();
+        if !(200..300).contains(&status) {
+            return Err(Error::Status(status, String::new()));
+        }
+        Ok(self.response.read(piece)?)
+    }
+    /// How long the body will be, if its head has come and says.
+    pub fn body_length(&self) -> Option<u64> {
+        self.response.content_length().map(|length| length as u64)
+    }
+    /// Whoever's reading this had to stop for a while, which is no fault of the server's.
+    pub fn resume(&mut self) {
+        self.due = after(self.patience);
+    }
+    /// Notes whether anything moved, and gives up if nothing has for too long.
+    fn waited<R>(&mut self, before: u64, result: Result<R, Error>) -> Result<R, Error> {
         let moved = self.response.moved() != before;
         if moved {
             self.due = after(self.patience);
@@ -166,6 +196,8 @@ impl<T: Transport> Exchange<T> {
                     self.turn_over(started)?;
                 }
             }
+            // Read with `read_body`, which this isn't.
+            Expect::Body => Ok(Reply::Ended),
             Expect::File(limit) => {
                 if !(200..300).contains(&status) {
                     return Err(Error::Status(status, String::new()));
@@ -254,7 +286,7 @@ impl<C: Connector + Clone> Client<C> {
         let cookie = format!("webb3_session={}", self.key);
         let accept = match expect {
             Expect::Json => "application/json",
-            Expect::File(_) => "*/*",
+            Expect::File(_) | Expect::Body => "*/*",
             Expect::Events => "text/event-stream",
         };
         let mut headers = vec![("Cookie", cookie.as_str()), ("Accept", accept)];
