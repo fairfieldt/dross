@@ -17,6 +17,9 @@ use oscar_desktop::{
     shell::Environment,
 };
 
+/// Window packets one client loop reads: more than the window server queues for a client (MAX_PENDING).
+const WINDOW_BATCH: usize = 64;
+
 pub fn send(ch: Handle, packet: &Packet) -> Result<(), Error> {
     let bytes = packet.encode().map_err(|_| Error::InvalidArgs)?;
     sys::channel_write(ch, &bytes, &[])
@@ -132,12 +135,27 @@ pub fn client_main(bootstrap: Handle, external: bool) -> i32 {
     let shared = unsafe { core::slice::from_raw_parts_mut(shared.cast::<u32>(), shared_bytes as usize / 4) };
     let mut bytes = vec![0; MAX_PACKET];
     let mut pending = Vec::new();
+    let mut pointer_down = false;
     loop {
+        // Each input repaints the window, and on a slow machine a mouse moves faster than that: only its latest
+        // position in a batch matters, while presses keep their order. Keys and clicks then don't wait behind
+        // paints of positions already past, and the window server's queue for this client drains.
+        let mut motion = None;
         // Bounded work per source, so an output flood cannot starve keyboard or paint.
-        for _ in 0..8 {
+        for _ in 0..WINDOW_BATCH {
             match read(window, &mut bytes, 0) {
                 Ok(n) => {
                     let packet = Packet::decode(&bytes[..n]).expect("window packet");
+                    if let oscar_desktop::protocol::Message::Input(oscar_desktop::protocol::Input::Pointer { down, .. }) = packet.message {
+                        if down == pointer_down {
+                            motion = Some(packet);
+                            continue;
+                        }
+                        pointer_down = down;
+                    }
+                    if let Some(motion) = motion.take() {
+                        app.receive(motion, &mut env).expect("window response");
+                    }
                     let frame_done = matches!(packet.message, oscar_desktop::protocol::Message::FrameDone);
                     app.receive(packet, &mut env).expect("window response");
                     if frame_done {
@@ -152,6 +170,9 @@ pub fn client_main(bootstrap: Handle, external: bool) -> i32 {
                 Err(Error::PeerClosed) => return 0,
                 Err(_) => return 1,
             }
+        }
+        if let Some(motion) = motion {
+            app.receive(motion, &mut env).expect("window response");
         }
         if let Some(ch) = stream {
             for _ in 0..8 {
