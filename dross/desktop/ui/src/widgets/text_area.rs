@@ -768,6 +768,7 @@ impl Widget for TextArea {
             role: Role::TextField,
             name: self.name.clone(),
             value: self.text(),
+            ..Semantics::default()
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {

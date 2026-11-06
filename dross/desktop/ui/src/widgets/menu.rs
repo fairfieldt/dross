@@ -216,6 +216,7 @@ impl Widget for MenuBar {
             role: Role::Menu,
             name: String::from(name.trim_end()),
             value: String::new(),
+            ..Semantics::default()
         }
     }
 }
@@ -656,6 +657,7 @@ impl Widget for MenuPopup {
             role: Role::MenuItem,
             name: String::from(name.trim_end()),
             value,
+            ..Semantics::default()
         }
     }
 }

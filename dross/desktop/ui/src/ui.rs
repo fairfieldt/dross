@@ -1,7 +1,7 @@
 //! The window: the tree, the frame cycle and input routing.
 use crate::{
     Action, AnyId, Backend, BackendError, BackendEvent, Container, Handled, Id, Input, InputEvent,
-    Key, Mods, PaintCx, Proposal, Rect, Role, Size, Theme, Widget,
+    Item, Key, Mods, PaintCx, Proposal, Rect, Role, Size, State, Theme, Widget,
     tree::{self, Tree},
     widget::{Cx, DefaultRole, Shared},
     widgets::Column,
@@ -77,6 +77,10 @@ pub struct Info {
     pub role: Role,
     pub name: String,
     pub value: String,
+    pub state: State,
+    /// Its parts, in order: a radio group's buttons, a menu's lines. Their rectangles are in
+    /// window coordinates.
+    pub items: Vec<Item>,
     /// Whether it and everything around it are enabled.
     pub enabled: bool,
     pub focused: bool,
@@ -1061,11 +1065,18 @@ impl<B: Backend> Ui<B> {
         let node = &self.tree.nodes[index as usize];
         let semantics = node.widget.as_ref()?.semantics();
         let (x, y) = self.tree.origin(index);
+        let mut items = semantics.items;
+        for item in &mut items {
+            item.rect.x += x;
+            item.rect.y += y;
+        }
         Some(Info {
             id: self.tree.any_id(index),
             role: semantics.role,
             name: semantics.name,
             value: semantics.value,
+            state: semantics.state,
+            items,
             enabled: enabled_all_around(&self.tree, index),
             focused: self.shared.focus == Some(index),
             shown: shown_all_around(&self.tree, index),

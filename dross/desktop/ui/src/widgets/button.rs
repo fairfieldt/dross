@@ -146,6 +146,7 @@ impl Widget for Button {
             role: Role::Button,
             name: self.text.clone().unwrap_or_default(),
             value: String::new(),
+            ..Semantics::default()
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {

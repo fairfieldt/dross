@@ -129,6 +129,7 @@ impl Widget for ToolButton {
             role: Role::Button,
             name: self.name.clone(),
             value: String::from(if self.on { "on" } else { "" }),
+            ..Semantics::default()
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {

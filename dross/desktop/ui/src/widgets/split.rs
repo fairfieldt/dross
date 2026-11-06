@@ -109,6 +109,7 @@ impl Widget for Split {
             role: Role::Group,
             name: String::new(),
             value: String::from(if self.shown { "both" } else { "upper" }),
+            ..Semantics::default()
         }
     }
 }

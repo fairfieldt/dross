@@ -141,13 +141,14 @@ impl Widget for Select {
     }
     fn semantics(&self) -> Semantics {
         Semantics {
-            role: Role::Button,
+            role: Role::Select,
             name: self.name.clone(),
             value: self
                 .chosen
                 .and_then(|c| self.options.get(c))
                 .cloned()
                 .unwrap_or_default(),
+            ..Semantics::default()
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {
