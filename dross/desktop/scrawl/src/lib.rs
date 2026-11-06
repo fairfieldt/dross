@@ -308,6 +308,8 @@ fn tool<B: Backend>(ui: &mut Ui<B>, row: Id<Row>, icon: Icon, label: Msg, comman
     };
     let button = ToolButton::new(icon, label);
     let button = if key.is_empty() { button } else { button.shortcut(primary_shortcut(key)) };
+    // Undo and Redo point the way time runs across the window.
+    let button = if matches!(command, UNDO | REDO) { button.mirrors() } else { button };
     let id = ui.add(row, button);
     tools.push(Tool { id, command });
 }

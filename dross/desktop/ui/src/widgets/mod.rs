@@ -4,6 +4,7 @@ mod check;
 mod document;
 mod flex;
 mod frame;
+mod image;
 mod label;
 mod list;
 mod menu;
@@ -24,6 +25,7 @@ pub use check::Checkbox;
 pub use document::{Activated, Block, BlockRow, Cell, Document, Section, THUMB_HEIGHT, THUMB_WIDTH};
 pub use flex::{Align, Column, Row};
 pub use frame::Frame;
+pub use image::{IconView, Image};
 pub use label::{Label, Text};
 pub use list::{List, ListRow};
 pub use menu::{

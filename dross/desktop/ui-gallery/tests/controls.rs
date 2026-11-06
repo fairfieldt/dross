@@ -4,12 +4,16 @@ use oscar_text::TextSystem;
 use oscar_ui::{
     Action, Event, Headless, Info, Input, Key, Mods, Rect, Role, Ui, UiOptions,
     widgets::{
-        Button, Checkbox, Column, MenuBar, MenuButton, MenuEntry, MenuItem, Row, Select, Stack, primary_shift_shortcut,
-        primary_shortcut,
+        Button, Checkbox, Column, Icon, IconView, Image, MenuBar, MenuButton, MenuEntry, MenuItem, Picture, Row, Select,
+        Stack, ToolButton, primary_shift_shortcut, primary_shortcut,
     },
 };
 use oscar_ui_gallery::{HEIGHT, WIDTH, m};
-use std::{fs, path::Path, sync::OnceLock};
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 fn font(name: &str) -> &'static [u8] {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -806,4 +810,174 @@ fn typing_in_an_open_popup_moves_the_highlight() {
     assert_eq!(choosing(&mut ui), [], "nothing's chosen until Enter");
     key(&mut ui, Key::Enter);
     assert_eq!(choosing(&mut ui), [2]);
+}
+
+const RED: u32 = 0xff0000;
+fn solid(width: u32, height: u32) -> Arc<Picture> {
+    Arc::new(Picture::new(width, height, vec![RED; (width * height) as usize]).unwrap())
+}
+
+#[test]
+fn an_image_scales_down_to_fit_keeping_its_shape() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, Row::new());
+    ui.add(row, Image::new(m::notes()).picture(solid(200, 100)).max_size(100, 100));
+    ui.add(row, Image::new(m::name()).picture(solid(10, 20)).max_size(100, 100));
+    ui.add(row, Image::new(m::save()).picture(solid(30, 30)));
+    ui.frame().unwrap();
+    let info = ui.find(Role::Image, "Notes").unwrap();
+    assert_eq!((info.rect.w, info.rect.h), (100, 50), "shape kept");
+    assert_eq!(pixel(&ui, info.rect.x + 50, info.rect.y + 25), RED);
+    let info = ui.find(Role::Image, "File name").unwrap();
+    assert_eq!((info.rect.w, info.rect.h), (10, 20), "never enlarged");
+    assert_eq!(ui.find(Role::Image, "Save").unwrap().rect.w, 30);
+    // It isn't a control, so the keyboard passes over it and a click does nothing.
+    key(&mut ui, Key::Tab);
+    assert!(ui.describe().iter().all(|i| !i.focused));
+    let rect = ui.find(Role::Image, "Notes").unwrap().rect;
+    click_center(&mut ui, rect);
+    assert_eq!(drain(&mut ui), []);
+}
+
+#[test]
+fn an_image_in_a_narrow_place_gets_narrower() {
+    let mut ui = open("en");
+    let root = ui.root();
+    ui.add(root, Image::new(m::notes()).picture(solid(2000, 1000)));
+    ui.frame().unwrap();
+    let rect = ui.find(Role::Image, "Notes").unwrap().rect;
+    assert_eq!(rect.w, WIDTH);
+    assert_eq!(pixel(&ui, rect.x + 10, rect.y + (WIDTH as i32 / 2) - 2), RED);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn a_fixed_size_image_keeps_its_room_with_the_picture_in_the_middle() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, Row::new());
+    let id = ui.add(row, Image::new(m::notes()).picture(solid(20, 20)).fixed_size(60, 40));
+    ui.frame().unwrap();
+    let rect = ui.find(Role::Image, "Notes").unwrap().rect;
+    assert_eq!((rect.w, rect.h), (60, 40));
+    assert_eq!(pixel(&ui, rect.x + 30, rect.y + 20), RED);
+    assert_ne!(pixel(&ui, rect.x + 5, rect.y + 5), RED);
+    ui.update(id, |i, _| i.set_picture(None));
+    ui.frame().unwrap();
+    assert_eq!(ui.find(Role::Image, "Notes").unwrap().rect.w, 60);
+    assert_ne!(pixel(&ui, rect.x + 30, rect.y + 20), RED, "the picture went");
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn an_image_with_no_picture_shows_its_words() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, Row::new());
+    let id = ui.add(row, Image::new("photo.gif"));
+    ui.frame().unwrap();
+    let info = ui.find(Role::Image, "photo.gif").unwrap();
+    assert!(info.rect.w > 20 && info.rect.h > 8, "{:?}", info.rect);
+    assert!(inked(&ui, info.rect, ui.theme().face));
+    // A picture arrives.
+    ui.update(id, |i, _| i.set_picture(Some(solid(20, 20))));
+    ui.frame().unwrap();
+    let info = ui.find(Role::Image, "photo.gif").unwrap();
+    assert_eq!((info.rect.w, info.rect.h), (20, 20));
+    assert_eq!(pixel(&ui, info.rect.x, info.rect.y), RED);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn a_clickable_image_is_a_control() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, Row::new());
+    let id = ui.add(row, Image::new(m::notes()).picture(solid(40, 40)).clickable());
+    ui.frame().unwrap();
+    let rect = ui.find(Role::Image, "Notes").unwrap().rect;
+    click_center(&mut ui, rect);
+    assert_eq!(drain(&mut ui), [Event::Activated(id.into())]);
+    assert!(ui.find(Role::Image, "Notes").unwrap().focused, "a click focuses it");
+    let before = ui.canvas().pixels().to_vec();
+    key(&mut ui, Key::Enter);
+    key(&mut ui, Key::Character(' '));
+    assert_eq!(drain(&mut ui), [Event::Activated(id.into()), Event::Activated(id.into())]);
+    assert_eq!(before, ui.canvas().pixels());
+    ui.invoke(id.into(), Action::Activate);
+    assert_eq!(drain(&mut ui), [Event::Activated(id.into())]);
+    // Off it, nothing happens.
+    let (x, y) = center(rect);
+    press(&mut ui, x, y);
+    ui.input(Input::Pointer { x: x + 200, y, down: true });
+    release(&mut ui, x + 200, y);
+    assert_eq!(drain(&mut ui), []);
+
+    ui.set_enabled(id, false);
+    ui.frame().unwrap();
+    assert_ne!(before, ui.canvas().pixels(), "it looks disabled");
+    assert!(!ui.find(Role::Image, "Notes").unwrap().focused);
+    click_center(&mut ui, rect);
+    assert_eq!(drain(&mut ui), []);
+}
+
+#[test]
+fn an_image_scales_with_the_window() {
+    let options = UiOptions { width: WIDTH * 2, height: HEIGHT * 2, scale: 2, text: text(), intl: Intl::new(&["en"]) };
+    let mut ui = Ui::open(Headless::default(), options).unwrap();
+    let root = ui.root();
+    let row = ui.add(root, Row::new());
+    ui.add(row, Image::new(m::notes()).picture(solid(40, 40)));
+    ui.frame().unwrap();
+    let rect = ui.find(Role::Image, "Notes").unwrap().rect;
+    assert_eq!(rect.w, 40, "logical");
+    assert_eq!(pixel(&ui, 79, 79), RED);
+    assert_ne!(pixel(&ui, 81, 81), RED);
+}
+
+/// One pixel at the top left: which way round it's drawn shows at a glance.
+const CORNER: Icon = Icon([0x8000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+#[test]
+fn an_icon_draws_in_its_color_and_mirrors_only_if_flagged() {
+    const GREEN: u32 = 0x00ff00;
+    for (locale, flipped) in [("en", false), ("ar", true)] {
+        let mut ui = open(locale);
+        let root = ui.root();
+        let row = ui.add(root, Row::new());
+        let id = ui.add(row, IconView::new(CORNER).color(GREEN).label(m::notes()).mirrors());
+        let fixed = ui.add(row, IconView::new(CORNER).color(GREEN));
+        ui.frame().unwrap();
+        let info = ui.describe().into_iter().find(|i| i.id == id).unwrap();
+        assert_eq!((info.rect.w, info.rect.h), (16, 16));
+        assert_eq!(info.role, Role::Image);
+        let (left, right) = (info.rect.x, info.rect.x + 15);
+        let (lit, dark) = if flipped { (right, left) } else { (left, right) };
+        assert_eq!(pixel(&ui, lit, info.rect.y), GREEN, "{locale}");
+        assert_ne!(pixel(&ui, dark, info.rect.y), GREEN, "{locale}");
+        // One that isn't directional stays as it is.
+        let info = ui.describe().into_iter().find(|i| i.id == fixed).unwrap();
+        assert_eq!(pixel(&ui, info.rect.x, info.rect.y), GREEN, "{locale}");
+
+        ui.set_enabled(id, false);
+        ui.frame().unwrap();
+        let info = ui.describe().into_iter().find(|i| i.id == id).unwrap();
+        assert_eq!(pixel(&ui, lit, info.rect.y), ui.theme().disabled_ink, "disabled");
+    }
+}
+
+#[test]
+fn a_tool_buttons_picture_mirrors_only_if_flagged() {
+    let mut ui = open("ar");
+    let root = ui.root();
+    let row = ui.add(root, Row::new());
+    let id = ui.add(row, ToolButton::new(CORNER, m::notes()).mirrors());
+    let fixed = ui.add(row, ToolButton::new(CORNER, m::name()));
+    ui.frame().unwrap();
+    let ink = ui.theme().ink;
+    let info = ui.describe().into_iter().find(|i| i.id == id).unwrap();
+    assert_eq!(pixel(&ui, info.rect.x + 18, info.rect.y + 3), ink);
+    let info = ui.describe().into_iter().find(|i| i.id == fixed).unwrap();
+    assert_eq!(pixel(&ui, info.rect.x + 3, info.rect.y + 3), ink);
 }

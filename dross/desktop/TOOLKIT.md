@@ -205,7 +205,7 @@ and semantics.
 | Control | Notes |
 |---|---|
 | `Label` | Wraps or truncates; optional selection |
-| `Image`, `Icon` | Masks in theme colors; `mirrors` flag for directional icons |
+| `Image`, `IconView` | A `Picture` scaled to fit, never enlarged, optionally clickable; an `Icon` mask in a theme color, with a `mirrors` flag for directional ones |
 | `Button` | Default and cancel roles; Enter and Escape in dialogs |
 | `Checkbox` | Includes the mixed state; a detail line beneath the label |
 | `RadioGroup` | Arrow keys move within the group |
@@ -226,8 +226,7 @@ and semantics.
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 
-Not built yet: `RadioGroup`, `NumberField`, `Slider`, `ProgressBar`, `Image` and `Icon` as
-controls, `Dialog`, `Alert`, a `Grid` container, and a secret `TextField`. `TextArea` covers `TextField`
+Not built yet: `RadioGroup`, `NumberField`, `Slider`, `ProgressBar`, `Dialog`, `Alert`, a `Grid` container, and a secret `TextField`. `TextArea` covers `TextField`
 and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it. A toolbar stays out of tab order, as what's being edited keeps the keyboard, so
 everything on it must also be in a menu.
