@@ -137,7 +137,11 @@ def main():
             if index == 0: time.sleep(4)
     def linux_return(old_id, seconds):
         deadline = time.monotonic()+seconds
+        last_beat = time.monotonic()
         while time.monotonic() < deadline:
+            if time.monotonic()-last_beat >= 30:
+                heartbeat(allow_yield=True)
+                last_beat = time.monotonic()
             result = ssh('hostname; cat /proc/sys/kernel/random/boot_id; uptime; sudo efibootmgr; sudo grub-editenv list', capture_output=True, text=True, timeout=10)
             if result.returncode == 0 and old_id not in result.stdout:
                 (out/'linux-return.txt').write_text(result.stdout)
@@ -299,7 +303,9 @@ grub-editenv list
                     # First preserve the exact last operation and counters. No
                     # guest stack capture is available on bare metal yet.
                     shutil.copy2(out/'netlog.txt', out/'failure-netlog.txt')
-                    if not linux_return(old_id, 15):
+                    # A failed guest may already be booting Linux. Give it the
+                    # same return deadline before resorting to physical power.
+                    if not linux_return(old_id, 240):
                         power_cycle()
                         if not linux_return(old_id, 240): raise RuntimeError('power recovery did not restore Linux')
                 cleanup = f'''set -eu
