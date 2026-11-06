@@ -277,6 +277,30 @@ passed, including UART IRQ acknowledgement and reclamation. This is a constant
 renumbering, not a Linux-personality change; the visible hardware image above
 predates it.
 
+### Native compositor, terminal, serial input and reclamation
+
+The `rv-desktop` payload passed on boot hart 4 with four application harts,
+using the same Cedar scanout and the existing native compositor/client. It
+verified two shared-window frames at the framebuffer, received the terminal's
+first-frame acknowledgement, and displayed `echo hello` / `hello` after paced
+UART input. Ctrl-D closed the compositor lifetime channel, joined both child
+processes, and verified zero remaining child-account charge before successful
+halt. The UART IRQ binding and mapping were closed during that teardown.
+
+Image SHA-256:
+`ea16f0fa5b7a91be04d2035531e99291eff04e1614b0e66ad30319afdb654cf1`,
+3,863,232 bytes, U-Boot CRC32 `818d5623`. Raw evidence is `native-desktop-2.log`,
+`desktop-terminal.png`, `native-desktop-cleanup.log`, and
+`native-desktop-manifest.json` outside Git. `native-desktop-1.log` and its
+residual capture retain the failed insufficient-duplication-rights attempt.
+The standalone GPU acceptance image also cross-builds after the library split.
+
+The headless desktop acceptance suite passed on both four-hart QEMU targets.
+All 13 desktop-native library tests passed, and all existing x86 native desktop
+binaries cross-checked. The complete native smoke suite also passed again on both four-hart QEMU
+targets after a separate rebuild; the graphics and desktop retain their own image filenames.
+See [DESKTOP.md](DESKTOP.md) for build/run commands and authority boundaries.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB

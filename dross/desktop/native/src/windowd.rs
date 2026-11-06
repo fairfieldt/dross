@@ -302,6 +302,7 @@ impl Display {
     pub fn present_damage(&mut self, canvas: &Canvas, damage: &[Rect]) {
         let width = canvas.width() as usize;
         let pixels = canvas.pixels();
+        dross_rt::io::device_fence();
         for rect in damage {
             let rect = rect.intersect(canvas.bounds());
             for y in rect.y as usize..rect.y as usize + rect.h as usize {
@@ -322,10 +323,12 @@ impl Display {
                 }
             }
         }
+        dross_rt::io::device_fence();
     }
     pub fn present_pixels(&mut self, pixels: &[u32], width: u32) {
         assert_eq!(width, self.width);
         assert_eq!(pixels.len(), self.width as usize * self.height as usize);
+        dross_rt::io::device_fence();
         for (y, line) in pixels.chunks(width as usize).enumerate() {
             for (x, &pixel) in line.iter().enumerate() {
                 let pixel = if self.rgb {
@@ -340,6 +343,7 @@ impl Display {
                 }
             }
         }
+        dross_rt::io::device_fence();
     }
 }
 pub fn run(

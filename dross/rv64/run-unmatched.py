@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--port", required=True, help="UART channel B, e.g. /dev/cu.usbserial-201201")
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--expect", required=True)
+    parser.add_argument("--live", action="store_true", help="stop capture at the required marker and leave the native system running")
     args = parser.parse_args()
     payload = args.image.read_bytes()
     if not 64 <= len(payload) <= 32 * 1024 * 1024 or payload[48:56] != b"RISCV\0\0\0":
@@ -118,9 +119,11 @@ def main():
                 raise RuntimeError("RAM payload CRC32 mismatch; not booting")
             print(f"RAM image verified; SHA256 {hashlib.sha256(payload).hexdigest()}", flush=True)
             write(b"booti 0x84000000 - 0x88000000\r")
-            output = until(b"rv64: shutdown unavailable; halted (success)", 120)
+            marker = args.expect.encode() if args.live else b"rv64: shutdown unavailable; halted (success)"
+            output = until(marker, 120)
             if args.expect.encode() not in output: raise RuntimeError("required native success marker missing")
-            print("PASS: required native marker and successful halt.", flush=True)
+            print("PASS: required native marker; system left running." if args.live else
+                  "PASS: required native marker and successful halt.", flush=True)
         finally:
             os.close(fd)
 

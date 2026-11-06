@@ -9,6 +9,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser()
+p.add_argument('--program', choices=['rv-smoke', 'rv-desktop'], default='rv-smoke')
 p.add_argument('--machine', choices=['virt', 'sifive_u'], default='sifive_u')
 p.add_argument('--cpus', type=int, choices=range(1, 5), default=4, help='application harts')
 p.add_argument('--timeout', type=float, default=45)
@@ -16,10 +17,10 @@ p.add_argument('--log', type=Path, default=ROOT / 'target/rv64-qemu.log')
 p.add_argument('--no-build', action='store_true')
 a = p.parse_args()
 if not a.no_build:
-    subprocess.run([str(ROOT / 'rv64/build.sh')], cwd=ROOT, check=True)
+    subprocess.run([str(ROOT / 'rv64/build.sh'), a.program], cwd=ROOT, check=True)
 cmd = ['qemu-system-riscv64', '-machine', a.machine, '-cpu', 'sifive-u54',
        '-smp', str(a.cpus + (a.machine == 'sifive_u')), '-m', '256M',
-       '-kernel', str(ROOT / 'target/dross-rv64.Image'),
+       '-kernel', str(ROOT / ('target/dross-rv64-rv-desktop.Image' if a.program == 'rv-desktop' else 'target/dross-rv64.Image')),
        '-nographic', '-monitor', 'none', '-no-reboot', '-nic', 'none']
 a.log.parent.mkdir(parents=True, exist_ok=True)
 required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
@@ -28,6 +29,10 @@ required = [b'growth beyond 64 MiB and empty-segment reclaim passed',
             b'all 4 partial thread failures reclaim account and scheduler count', b'FP, FCSR and untrusted TP preservation passed', b'native process and bootstrap passed', b'timer deadlines and event queue passed',
             b'threads and cross-core wakeups passed', b'process IPC, handle transfer and account reclamation passed',
             b'user fault containment and reclamation passed', b'wired IRQ authority, ACK and UART RX passed', b'rv-smoke: PASS']
+if a.program == 'rv-desktop':
+    required = [b'rv-desktop: shared-window snapshots and framebuffer presentation PASS',
+                b'rv-desktop: native terminal first frame acknowledged PASS',
+                b'rv-desktop: compositor, terminal and surface reclamation PASS']
 with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT) as child, a.log.open('wb') as log:
     sel = selectors.DefaultSelector()

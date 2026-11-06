@@ -139,11 +139,13 @@ transmitter, viewport, identity LUT, surface, memory requests and unblank.
 It confirms CRTC enable and a moving hardware counter before successful halt.
 Video uses DVI-compatible TMDS through HDMI; HDMI infoframes/audio, GPU
 acceleration and host DMA are not enabled. The monitor continues displaying
-the pattern after CPU halt. This is a bring-up payload, not a desktop service.
+the pattern after CPU halt. The `rv-gpu` image remains the bring-up acceptance payload. The separate
+[`rv-desktop` image](DESKTOP.md) now runs the existing compositor and native
+terminal using this surface, with shared-window checks and serial seat input.
 
 ## Next steps
 
-1. Connect scanout to native window surfaces and bring up USB input.
+1. Bring up USB input; native window surfaces and serial seat input are validated.
 2. Add hotplug, additional EDID timings and display lifecycle handling.
 3. Add acceleration separately. Cedar needs its own engine/firmware support;
    the current Tahiti/D700 engine path cannot be selected by changing the ID.

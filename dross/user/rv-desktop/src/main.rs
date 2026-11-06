@@ -1,0 +1,298 @@
+//! Native RV64 desktop supervisor. The compositor receives a framebuffer and
+//! channels; clients receive window channels, with no PCI or interrupt authority.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{format, vec, vec::Vec};
+use dross_abi::{rights, vm};
+use dross_rt::{
+    Error, Handle,
+    bootstrap::{self, Builder},
+    println, sys,
+};
+use oscar_desktop::protocol::{Input, Key, Message, Mods, Packet};
+use oscar_desktop_native::window::Window;
+dross_rt::main!(main);
+const WINDOWD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_WINDOWD"));
+const TRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_TRASH"));
+fn main(boot: Handle) -> i32 {
+    rv_gpu::run(boot, desktop)
+}
+fn image(bytes: &[u8]) -> Handle {
+    let len = (bytes.len() as u64 + 4095) & !4095;
+    let memory = sys::mem_create(len, 0).expect("module allocation");
+    let at = sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE).expect("module mapping");
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+    }
+    sys::vm_unmap(at, len).unwrap();
+    memory
+}
+struct Display {
+    gpu: Option<rv_gpu::Framebuffer>,
+    memory: Handle,
+    at: u64,
+    len: u64,
+    width: u32,
+    height: u32,
+    pitch: u32,
+}
+impl Display {
+    fn new(gpu: Option<rv_gpu::Framebuffer>) -> Self {
+        let (memory, len, width, height, pitch) = if let Some(g) = &gpu {
+            (
+                sys::dup(
+                    g.memory(),
+                    rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
+                )
+                .unwrap(),
+                g.bytes(),
+                g.width,
+                g.height,
+                g.pitch,
+            )
+        } else {
+            let len = 800 * 600 * 4;
+            let len = (len + 4095) & !4095;
+            (sys::mem_create(len, 0).unwrap(), len, 800, 600, 800)
+        };
+        let at = sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE).unwrap();
+        Self {
+            gpu,
+            memory,
+            at,
+            len,
+            width,
+            height,
+            pitch,
+        }
+    }
+    fn contains(&self, color: u32) -> bool {
+        dross_rt::io::device_fence();
+        let found = (0..self.height).step_by(16).any(|y| {
+            (0..self.width).step_by(16).any(|x| unsafe {
+                ((self.at + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32)
+                    .read_volatile()
+                    == color
+            })
+        });
+        dross_rt::io::device_fence();
+        found
+    }
+    fn wait_color(&self, color: u32) {
+        let end = sys::after_ms(5000);
+        while !self.contains(color) {
+            assert!(
+                sys::clock() < end,
+                "compositor did not publish the shared surface"
+            );
+            dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(10_000_000));
+        }
+    }
+}
+impl Drop for Display {
+    fn drop(&mut self) {
+        sys::vm_unmap(self.at, self.len).unwrap();
+        sys::close(self.memory).unwrap();
+    }
+}
+fn send_input(channel: Handle, input: Input) {
+    let bytes = Packet::new(0, 0, Message::Input(input)).encode().unwrap();
+    sys::channel_write(channel, &bytes, &[]).expect("trusted seat input");
+}
+fn frame(window: &mut Window, color: u32) {
+    let (w, h) = window.dimensions();
+    window.present(&vec![color; (w * h) as usize]).unwrap();
+    let end = sys::after_ms(5000);
+    while !window.can_present() {
+        window.poll(end).expect("shared frame acknowledgement");
+    }
+}
+fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> i32 {
+    let display = Display::new(gpu);
+    let headless = display.gpu.is_none();
+    let (input, seat) = sys::channel_create().unwrap();
+    let (control, lifetime) = sys::channel_create().unwrap();
+    let (probe, probe_server) = sys::channel_create().unwrap();
+    let (app, app_server) = sys::channel_create().unwrap();
+    let account = sys::account_create(resources.system, 128 << 20).expect("desktop budget");
+    let module = image(WINDOWD);
+    let server = bootstrap::spawn_in(
+        account,
+        module,
+        "oscar-windowd",
+        Builder::default()
+            .handle(
+                "display",
+                sys::dup(
+                    display.memory,
+                    rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER,
+                )
+                .unwrap(),
+            )
+            .handle("input", seat)
+            .handle("control", lifetime)
+            .handle("client/probe", probe_server)
+            .handle("client/trash", app_server)
+            .value("width", &format!("{}", display.width))
+            .value("height", &format!("{}", display.height))
+            .value("stride", &format!("{}", display.pitch))
+            .value("format", "bgr"),
+        u64::MAX,
+    )
+    .expect("spawn compositor");
+    sys::close(module).unwrap();
+    {
+        let mut window = Window::open(probe, 320, 200, "Window").expect("shared window creation");
+        for color in [0x1472a6, 0xf28419] {
+            frame(&mut window, color);
+            display.wait_color(color);
+        }
+    }
+    println!("rv-desktop: shared-window snapshots and framebuffer presentation PASS");
+    let (ready, ready_child) = sys::channel_create().unwrap();
+    let module = image(TRASH);
+    let client = bootstrap::spawn_in(
+        account,
+        module,
+        "trash",
+        Builder::default()
+            .handle("window", app)
+            .handle("ready", ready_child)
+            .value("width", if headless { "640" } else { "1000" })
+            .value("height", if headless { "440" } else { "700" }),
+        u64::MAX,
+    )
+    .expect("spawn native terminal");
+    sys::close(module).unwrap();
+    let mut response = [0; 16];
+    assert_eq!(
+        sys::channel_read(ready, &mut response, &mut [], sys::after_ms(10000)).unwrap(),
+        (5, 0)
+    );
+    assert_eq!(&response[..5], b"ready");
+    sys::close(ready).unwrap();
+    println!("rv-desktop: native terminal first frame acknowledged PASS");
+    // The live board is driven by the granted UART until a USB seat is ready.
+    // Ctrl-D exits the supervisor; other ASCII input uses the existing seat ABI.
+    if !headless {
+        let mut uart = Uart::new(resources);
+        println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
+        loop {
+            let bits = match sys::notify_wait(uart.notify, sys::after_ms(100)) {
+                Ok(bits) => bits,
+                Err(Error::TimedOut | Error::ShouldWait) => 0,
+                Err(e) => panic!("UART wait: {e:?}"),
+            };
+            let mut stop = false;
+            for _ in 0..64 {
+                let Some(byte) = uart.read() else { break };
+                if byte == 4 {
+                    stop = true;
+                    break;
+                }
+                if let Some(key) = match byte {
+                    b'\r' | b'\n' => Some(Key::Enter),
+                    8 | 127 => Some(Key::Backspace),
+                    b'\t' => Some(Key::Tab),
+                    27 => Some(Key::Escape),
+                    32..=126 => Some(Key::Character(byte as char)),
+                    _ => None,
+                } {
+                    send_input(input, Input::Key { key, mods: Mods(0) });
+                }
+            }
+            if bits != 0 {
+                sys::irq_ack(uart.irq).unwrap();
+            }
+            if stop {
+                break;
+            }
+            match sys::process_wait(client, 0) {
+                Err(Error::TimedOut | Error::ShouldWait) => (),
+                Ok(0) => break,
+                other => panic!("terminal exited: {other:?}"),
+            }
+        }
+    }
+    sys::close(control).unwrap();
+    assert_eq!(sys::process_wait(server, sys::after_ms(5000)).unwrap(), 0);
+    assert_eq!(sys::process_wait(client, sys::after_ms(5000)).unwrap(), 0);
+    sys::close(server).unwrap();
+    sys::close(client).unwrap();
+    sys::close(input).unwrap();
+    assert_eq!(
+        sys::account_info(account).unwrap()[0],
+        0,
+        "desktop process/surface reclamation"
+    );
+    sys::close(account).unwrap();
+    println!("rv-desktop: compositor, terminal and surface reclamation PASS");
+    0
+}
+struct Uart {
+    memory: Handle,
+    at: u64,
+    sifive: bool,
+    irq: Handle,
+    notify: Handle,
+}
+impl Uart {
+    fn new(r: rv_gpu::BootResources) -> Self {
+        let memory = sys::mem_physical(r.resource, r.base & !4095, 4096).unwrap();
+        let at = sys::vm_map(memory, 0, 4096, 0, vm::READ | vm::WRITE).unwrap() + r.base % 4096;
+        let notify = sys::notify_create().unwrap();
+        let irq = sys::irq_bind(r.irq_resource, r.source, notify, 1, 0).unwrap();
+        unsafe {
+            if r.sifive {
+                ((at + 12) as *mut u32).write_volatile(1);
+                ((at + 16) as *mut u32).write_volatile(2);
+            } else {
+                ((at + 1) as *mut u8).write_volatile(1);
+            }
+        }
+        dross_rt::io::device_fence();
+        Self {
+            memory,
+            at,
+            sifive: r.sifive,
+            irq,
+            notify,
+        }
+    }
+    fn read(&mut self) -> Option<u8> {
+        dross_rt::io::device_fence();
+        let value = unsafe {
+            if self.sifive {
+                let value = ((self.at + 4) as *const u32).read_volatile();
+                if value >> 31 != 0 {
+                    None
+                } else {
+                    Some(value as u8)
+                }
+            } else if ((self.at + 5) as *const u8).read_volatile() & 1 != 0 {
+                Some((self.at as *const u8).read_volatile())
+            } else {
+                None
+            }
+        };
+        dross_rt::io::device_fence();
+        value
+    }
+}
+impl Drop for Uart {
+    fn drop(&mut self) {
+        unsafe {
+            if self.sifive {
+                ((self.at + 16) as *mut u32).write_volatile(0);
+            } else {
+                ((self.at + 1) as *mut u8).write_volatile(0);
+            }
+        }
+        dross_rt::io::device_fence();
+        sys::close(self.irq).unwrap();
+        sys::close(self.notify).unwrap();
+        sys::vm_unmap(self.at & !4095, 4096).unwrap();
+        sys::close(self.memory).unwrap();
+    }
+}

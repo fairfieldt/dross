@@ -5,7 +5,15 @@ program=${1:-rv-smoke}
 case "$program" in
     rv-smoke) image=target/dross-rv64.Image ;;
     rv-gpu) image=target/dross-rv64-rv-gpu.Image ;;
-    *) echo 'usage: build.sh [rv-smoke|rv-gpu]' >&2; exit 2 ;;
+    rv-desktop)
+        image=target/dross-rv64-rv-desktop.Image
+        cargo build --manifest-path desktop/Cargo.toml --release \
+            --target riscv64gc-unknown-none-elf --config profile.release.debug=0 \
+            -p oscar-desktop-native --features native --bin oscar-windowd --bin trash
+        export DROSS_RV_WINDOWD="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/oscar-windowd"
+        export DROSS_RV_TRASH="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/trash"
+        ;;
+    *) echo 'usage: build.sh [rv-smoke|rv-gpu|rv-desktop]' >&2; exit 2 ;;
 esac
 cargo build --release --target riscv64gc-unknown-none-elf -p "$program"
 DROSS_RV_INIT="$PWD/target/riscv64gc-unknown-none-elf/release/$program" \
