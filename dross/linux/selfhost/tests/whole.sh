@@ -39,7 +39,7 @@ mkroot() {
     rm -f /work/tmp/root.img
     # mkroot.py wants them in one directory, and Alpine keeps them in two.
     mkdir -p /work/e2fsprogs
-    ln -sf /usr/sbin/debugfs /sbin/mkfs.ext4 /work/e2fsprogs/
+    ln -sf /usr/sbin/debugfs /sbin/mkfs.ext4 /sbin/e2fsck /work/e2fsprogs/
     E2FSPROGS=/work/e2fsprogs python3 linux/mkroot.py /work/tmp/root.img 256 target/linux/rootfs.tar && e2fsck -fn /work/tmp/root.img
 }
 for s in ${*:-tools linux unix stage esp image mkroot}; do
