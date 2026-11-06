@@ -148,6 +148,17 @@ impl Acceleration {
             pages,
         )
     }
+    pub(super) fn status(&self) {
+        println!(
+            "rv-gpu: Cedar DMA cntl {:#x}, status {:#x}, rptr {:#x}, wptr {:#x}, VM0 {:#x}, TLB {:#x}",
+            self._mmio.read(0xd000),
+            self._mmio.read(0xd034),
+            self._mmio.read(0xd008),
+            self._mmio.read(0xd00c),
+            self._mmio.read(0x1410),
+            self._mmio.read(0x1470)
+        );
+    }
     pub(super) fn stop(&mut self) -> Result<(), cedar_engine::Error> {
         self.engine.stop()
     }
@@ -175,6 +186,7 @@ pub(super) struct BusAuthority {
     pub bdf: u16,
     pub bridges: Vec<(u16, u16)>,
     enabled: bool,
+    bridges_enabled: bool,
 }
 impl BusAuthority {
     pub(super) fn new(broker: PciBroker, bdf: u16, bridges: Vec<(u16, u16)>) -> Self {
@@ -183,6 +195,7 @@ impl BusAuthority {
             bdf,
             bridges,
             enabled: false,
+            bridges_enabled: false,
         }
     }
     pub(super) fn enable(&mut self) {
@@ -195,8 +208,9 @@ impl BusAuthority {
         host.write16(self.bdf, 4, old | 6 | 0x400).unwrap();
         assert_ne!(host.read32(self.bdf, 4).unwrap() & 4, 0);
         self.enabled = true;
+        self.bridges_enabled = true;
     }
-    pub(super) fn disable(&mut self) {
+    pub(super) fn disable_device(&mut self) {
         if !self.enabled {
             return;
         }
@@ -209,9 +223,18 @@ impl BusAuthority {
             "Cedar PCI BME off"
         );
         self.enabled = false;
+        designware::fence();
+    }
+    pub(super) fn disable(&mut self) {
+        self.disable_device();
+        if !self.bridges_enabled {
+            return;
+        }
+        let mut host = self.broker.lock();
         for &(bridge, old) in &self.bridges {
             host.write16(bridge, 4, old).unwrap();
         }
+        self.bridges_enabled = false;
         designware::fence();
     }
 }

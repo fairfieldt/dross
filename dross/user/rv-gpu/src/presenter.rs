@@ -80,6 +80,7 @@ impl Framebuffer {
                                         (32 << 20) + page as u64 * 4096,
                                     ) {
                                         status = error.0;
+                                        self.dma_failed();
                                         break;
                                     }
                                     copied += pages as u64 * 4096;

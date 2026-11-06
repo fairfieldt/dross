@@ -500,6 +500,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
     Framebuffer {
         bus:acceleration::BusAuthority::new(PciBroker::from_claimed(host,dbi,config),bdf,ancestors),
         staging:None,
+        quarantined:false,
         acceleration,
         surface,
         width: mode.width as u32,
@@ -513,6 +514,7 @@ pub struct Framebuffer {
     acceleration: acceleration::Acceleration,
     bus:acceleration::BusAuthority,
     staging:Option<acceleration::PinnedMapping>,
+    quarantined:bool,
     surface: Mapping,
     pub width: u32,
     pub height: u32,
@@ -542,14 +544,26 @@ impl Framebuffer {
     /// Correctness-only host DMA acceptance: upload and full readback using
     /// the same pinned RAM/GART mapping the compositor will receive.
     pub fn test_host_staging(&mut self) {
-        let stage=&self.staging.as_ref().expect("prepare staging").memory;
-        assert!(stage.len>=1<<20);
-        for i in 0..(1<<18) {stage.write(i*4,0x975a_20c3 ^ i.wrapping_mul(0x83c1_9a75));}
-        self.acceleration.upload(0,256,20<<20).expect("Cedar GART upload");
-        for i in 0..(1<<18) {stage.write(i*4,0);}
-        self.acceleration.readback(20<<20,0,256).expect("Cedar GART readback");
-        assert!((0..(1<<18)).all(|i|stage.read(i*4)==0x975a_20c3 ^ i.wrapping_mul(0x83c1_9a75)),"Cedar coherent host DMA full readback");
+        assert!(self.staging.as_ref().expect("prepare staging").memory.len>=1<<20);
+        for i in 0..(1<<18) {self.staging.as_ref().unwrap().memory.write(i*4,0x975a_20c3 ^ i.wrapping_mul(0x83c1_9a75));}
+        if let Err(error)=self.acceleration.upload(0,256,20<<20) {
+            self.dma_failed();panic!("Cedar GART upload {error:?}");
+        }
+        for i in 0..(1<<18) {self.staging.as_ref().unwrap().memory.write(i*4,0);}
+        if let Err(error)=self.acceleration.readback(20<<20,0,256) {
+            self.dma_failed();panic!("Cedar GART readback {error:?}");
+        }
+        let passed=(0..(1<<18)).all(|i|self.staging.as_ref().unwrap().memory.read(i*4)==0x975a_20c3 ^ i.wrapping_mul(0x83c1_9a75));
+        if !passed {self.dma_failed();panic!("Cedar coherent host DMA full readback");}
         println!("rv-gpu: Cedar upstream GART, coherent RAM upload and 1 MiB complete readback PASS");
+    }
+    fn dma_failed(&mut self) {
+        self.quarantined=true;
+        self.acceleration.status();
+        let _=self.acceleration.stop();
+        // Do not alter shared bridge commands while USB may be active.
+        self.bus.disable_device();
+        println!("rv-gpu: Cedar failed DMA stopped; PCI BME off and backing quarantined");
     }
     pub fn memory(&self) -> Handle {
         self.surface.memory
@@ -564,7 +578,7 @@ impl Drop for Framebuffer {
         self.bus.disable();
         if let Some(staging)=&self.staging {
             // A timeout quarantines backing in the kernel pin ledger.
-            if stopped.is_ok() {
+            if stopped.is_ok() && !self.quarantined {
                 staging.reclaim();
                 println!("rv-gpu: Cedar engine halted, PCI BME off and coherent DMA reclaimed PASS");
             } else {
