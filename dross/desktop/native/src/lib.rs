@@ -3,6 +3,7 @@
 #![no_std]
 extern crate alloc;
 pub mod scanout;
+pub mod present;
 pub mod session_check;
 pub mod session_finish;
 pub mod window;
@@ -88,6 +89,9 @@ pub fn client_main(bootstrap: Handle, external: bool) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("desktop bootstrap");
     let _ = sys::close(bootstrap);
     let window = b.handle("window").expect("window channel");
+    // Optional supervisor handshake after the first accepted frame. No device
+    // authority is carried by this private, one-use readiness endpoint.
+    let mut ready = b.handle("ready");
     let stream = if external {
         Some(b.handle("terminal").expect("terminal byte stream"))
     } else {
@@ -128,7 +132,15 @@ pub fn client_main(bootstrap: Handle, external: bool) -> i32 {
             match read(window, &mut bytes, 0) {
                 Ok(n) => {
                     let packet = Packet::decode(&bytes[..n]).expect("window packet");
+                    let frame_done = matches!(packet.message, oscar_desktop::protocol::Message::FrameDone);
                     app.receive(packet, &mut env).expect("window response");
+                    if frame_done {
+                        if let Some(channel) = ready.take() {
+                            let result = sys::channel_write(channel, b"ready", &[]);
+                            let _ = sys::close(channel);
+                            if result.is_err() { return 1; }
+                        }
+                    }
                 }
                 Err(e) if idle(e) => break,
                 Err(Error::PeerClosed) => return 0,

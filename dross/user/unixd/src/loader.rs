@@ -132,15 +132,35 @@ impl AddressSpace {
         address: u64,
         flags: u64,
     ) -> Result<u64, Error> {
-        sys::process_map(
-            self.process,
-            memory.handle.handle(),
-            dross_abi::task::Map {
-                offset,
-                length,
-                address,
-                flags,
-            },
+        self.map_restricted(
+            memory,
+            offset,
+            length,
+            address,
+            flags,
+            vm::READ | vm::WRITE | vm::EXECUTE,
+        )
+    }
+    fn map_restricted(
+        &self,
+        memory: Arc<Memory>,
+        offset: u64,
+        length: u64,
+        address: u64,
+        flags: u64,
+        max_flags: u64,
+    ) -> Result<u64, Error> {
+        let mapping = [offset, length, address, flags, max_flags, 0];
+        sys::raw(
+            dross_abi::sys::PROCESS_MAP_EXT,
+            [
+                self.process.0 as u64,
+                memory.handle.handle().0 as u64,
+                mapping.as_ptr() as u64,
+                0,
+                0,
+                0,
+            ],
         )
     }
 }
@@ -184,24 +204,12 @@ impl Process {
         Ok(process)
     }
 }
-fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
-        (r.eax, r.ebx, r.ecx, r.edx)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (leaf, subleaf);
-        (0, 0, 0, 0)
-    }
-}
 const STACK_SIZE: u64 = 8 << 20;
-const STACK_TOP: u64 = 0x0000_7fff_ffff_0000;
+const STACK_TOP: u64 = crate::cpu::STACK_TOP;
 /// Where position-independent executables go.
-const PIE_BASE: u64 = 0x0000_5555_0000_0000;
+const PIE_BASE: u64 = crate::cpu::PIE_BASE;
 /// Where the interpreter (musl's dynamic linker) goes.
-const INTERP_BASE: u64 = 0x0000_7f00_0000_0000;
+const INTERP_BASE: u64 = crate::cpu::INTERP_BASE;
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
@@ -232,7 +240,8 @@ fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error>
         || hdr[4] != 2
         || hdr[5] != 1
         || !(kind == 2 || kind == 3)
-        || u16_at(&hdr, 18) != 0x3e
+        || u16_at(&hdr, 18) != crate::cpu::ELF_MACHINE
+        || !crate::cpu::elf_flags_supported(u32_at(&hdr, 48))
     {
         return Err(Error::BadElf);
     }
@@ -411,6 +420,20 @@ pub fn load(
     };
 
     // The stack, built in a kernel buffer and copied into its top page(s).
+    #[cfg(target_arch = "riscv64")]
+    {
+        let restorer = Arc::new(Memory::anonymous_in(4096, false, false, p.account)?);
+        restorer.write(0, &crate::cpu::SIGRETURN_CODE)?;
+        p.aspace.map_restricted(
+            restorer,
+            0,
+            4096,
+            crate::cpu::SIGRETURN_ADDRESS,
+            vm::READ | vm::EXECUTE | crate::paging::FORK_SHARED,
+            vm::READ | vm::EXECUTE,
+        )?;
+    }
+
     let stack = Arc::new(Memory::anonymous_in(
         STACK_SIZE,
         false,
@@ -437,10 +460,10 @@ pub fn load(
     let mut random = [0u8; 16];
     sys::random(&mut random)?;
     strings.extend_from_slice(&random);
-    let platform_off = place(&mut strings, b"x86_64");
+    let platform_off = place(&mut strings, crate::cpu::PLATFORM);
     let execfn_off = place(&mut strings, execfn);
     let strings_at = (STACK_TOP - strings.len() as u64 - 64) & !15;
-    let (_, _, _, edx) = cpuid(1, 0);
+    let hwcap = crate::cpu::hwcap();
     let aux: [(u64, u64); 15] = [
         (3, prog.phdr),
         (4, prog.phent),
@@ -452,7 +475,7 @@ pub fn load(
         (12, ids[1]),
         (13, ids[2]),
         (14, ids[3]),
-        (16, edx as u64),
+        (16, hwcap),
         (23, 0),
         (25, strings_at + rand_off),
         (15, strings_at + platform_off),

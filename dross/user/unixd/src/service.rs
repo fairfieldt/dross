@@ -1,29 +1,53 @@
 //! Concurrent native dispatch for one Unix environment. Kernel requests provide
 //! identities and capabilities; this process owns all Unix interpretation.
+use crate::compat::lock::Mutex;
+use crate::{
+    Environment,
+    account::Account,
+    interrupts::Frame,
+    linux,
+    loader::Owned,
+    object::{Entry, Object},
+    process::Process,
+    sched::{self, Thread},
+};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use dross_abi::{personality as wire, rights, Error};
-use dross_rt::{sys, Handle};
-use crate::compat::lock::Mutex;
-use crate::{account::Account, interrupts::Frame, linux, loader::Owned, object::{Entry, Object}, process::Process, sched::{self, Thread}, Environment};
+use dross_abi::{Error, personality as wire, rights};
+use dross_rt::{Handle, sys};
 
 static ADOPTION: Mutex<()> = Mutex::new(());
 /// The most any request carries: SPAWN's.
 const MAX_HANDLES: usize = 6;
 
-struct Envelope<'a> { bytes: &'a [u8], handles: Vec<Owned>, request: wire::Request }
+struct Envelope<'a> {
+    bytes: &'a [u8],
+    handles: Vec<Owned>,
+    request: wire::Request,
+}
 #[repr(align(64))]
 struct Idle(AtomicUsize);
 /// Workers wait on the service channel themselves, since a call runs fastest on the caller's CPU, which the caller
 /// leaves to its worker when it blocks. Each CPU keeps one waiting, however many are in blocking calls.
-struct Pool { service: Owned, idle: Vec<Idle>, stopped: Owned, _environment: Arc<Environment> }
+struct Pool {
+    service: Owned,
+    idle: Vec<Idle>,
+    stopped: Owned,
+    _environment: Arc<Environment>,
+}
 impl Pool {
     fn spawn(self: &Arc<Self>, cpu: usize) -> Result<(), Error> {
         let pool = self.clone();
         self.idle[cpu].0.fetch_add(1, Ordering::AcqRel);
         match dross_rt::thread::spawn(cpu as u64, move || pool.worker(cpu)) {
-            Ok(worker) => { let _ = sys::close(worker); Ok(()) }
-            Err(error) => { self.idle[cpu].0.fetch_sub(1, Ordering::AcqRel); Err(error) }
+            Ok(worker) => {
+                let _ = sys::close(worker);
+                Ok(())
+            }
+            Err(error) => {
+                self.idle[cpu].0.fetch_sub(1, Ordering::AcqRel);
+                Err(error)
+            }
         }
     }
     fn worker(self: Arc<Self>, cpu: usize) {
@@ -32,123 +56,251 @@ impl Pool {
         let mut handles = [Handle(0); MAX_HANDLES];
         let mut finish = None;
         loop {
-            let next = sys::personality_next(self.service.handle(), finish.take(), &mut bytes, &mut handles);
+            let next = sys::personality_next(
+                self.service.handle(),
+                finish.take(),
+                &mut bytes,
+                &mut handles,
+            );
             let (n, nh, forwarded) = match next {
                 Ok(next) => next,
-                Err(Error::PeerClosed) => { let _ = sys::notify_signal(self.stopped.handle(), 1); return; }
+                Err(Error::PeerClosed) => {
+                    let _ = sys::notify_signal(self.stopped.handle(), 1);
+                    return;
+                }
                 // Out of something for now. The call above has been finished, and the next request can wait.
-                Err(_) => { sys::yield_now(); continue; }
+                Err(_) => {
+                    sys::yield_now();
+                    continue;
+                }
             };
             // Without this another worker may never come to take the request that ends this one's wait. A call that
             // can't get one still runs, and those behind it time out as they would for a stopped service.
-            if self.idle[cpu].0.fetch_sub(1, Ordering::AcqRel) == 1 { let _ = self.spawn(cpu); }
+            if self.idle[cpu].0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _ = self.spawn(cpu);
+            }
             finish = self.dispatch(&bytes[..n], &handles[..nh], forwarded);
             self.idle[cpu].0.fetch_add(1, Ordering::AcqRel);
         }
     }
     fn dispatch(&self, bytes: &[u8], handles: &[Handle], forwarded: bool) -> Option<(Handle, u64)> {
-        let Some(request) = bytes.get(..wire::REQUEST_BYTES).and_then(wire::Request::decode) else {
-            for handle in handles { let _ = sys::close(*handle); }
+        let Some(request) = bytes
+            .get(..wire::REQUEST_BYTES)
+            .and_then(wire::Request::decode)
+        else {
+            for handle in handles {
+                let _ = sys::close(*handle);
+            }
             return None;
         };
         let mut owned = handles.iter().copied().map(Owned::new);
         let result = if forwarded {
-            let Some(reply) = owned.next() else { return None };
+            let Some(reply) = owned.next() else {
+                return None;
+            };
             self.syscall(reply, bytes, request, true)
         } else {
-            let mut envelope = Envelope { bytes, handles: owned.collect(), request };
-            if request.number < wire::PUBLISH || matches!(request.number, wire::UPCALL | wire::FAULT) {
-                if let Some(reply) = envelope.handles.first() { let _ = sys::channel_write(reply.handle(), &wire::header(wire::ACCEPT, 0, 0, 0), &[]); }
+            let mut envelope = Envelope {
+                bytes,
+                handles: owned.collect(),
+                request,
+            };
+            if request.number < wire::PUBLISH
+                || matches!(request.number, wire::UPCALL | wire::FAULT)
+            {
+                if let Some(reply) = envelope.handles.first() {
+                    let _ = sys::channel_write(
+                        reply.handle(),
+                        &wire::header(wire::ACCEPT, 0, 0, 0),
+                        &[],
+                    );
+                }
             }
             match request.number {
                 wire::SPAWN => self.spawn_process(&mut envelope).map(|_| None),
-                wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH => self.control(&mut envelope).map(|_| None),
+                wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH => {
+                    self.control(&mut envelope).map(|_| None)
+                }
                 wire::HANDLE_FD => self.import(&mut envelope).map(|_| None),
-                _ if envelope.handles.len() == 1 && envelope.bytes.len() == wire::REQUEST_BYTES => self.syscall(envelope.handles.remove(0), bytes, request, false),
+                _ if envelope.handles.len() == 1 && envelope.bytes.len() == wire::REQUEST_BYTES => {
+                    self.syscall(envelope.handles.remove(0), bytes, request, false)
+                }
                 _ => Err(Error::InvalidArgs),
             }
         };
         match result {
             Ok(finish) => finish,
-            Err(error) => { dross_rt::sys::log(&alloc::format!("unixd: request {} failed {:?}", request.number, error)); None }
+            Err(error) => {
+                dross_rt::sys::log(&alloc::format!(
+                    "unixd: request {} failed {:?}",
+                    request.number,
+                    error
+                ));
+                None
+            }
         }
     }
     fn spawn_process(&self, envelope: &mut Envelope) -> Result<(), Error> {
-        if !(4..=6).contains(&envelope.handles.len()) { return Err(Error::InvalidArgs); }
+        if !(4..=6).contains(&envelope.handles.len()) {
+            return Err(Error::InvalidArgs);
+        }
         let reply = envelope.handles.remove(0);
         let result = (|| {
             let request = envelope.request;
-            let count = request.args[0].checked_add(request.args[1]).ok_or(Error::InvalidArgs)?;
-            if request.args[0] > 64 << 10 || request.args[1] > 64 << 10 { return Err(Error::InvalidArgs); }
+            let count = request.args[0]
+                .checked_add(request.args[1])
+                .ok_or(Error::InvalidArgs)?;
+            if request.args[0] > 64 << 10 || request.args[1] > 64 << 10 {
+                return Err(Error::InvalidArgs);
+            }
             let image = Object::adopt(envelope.handles.remove(0).take())?;
-            let Object::Memory(image) = image else { return Err(Error::WrongType); };
+            let Object::Memory(image) = image else {
+                return Err(Error::WrongType);
+            };
             let account = Account::adopt(envelope.handles.remove(0).take())?;
             let endpoint = Object::adopt(envelope.handles.remove(0).take())?;
-            let Object::Channel(endpoint) = endpoint else { return Err(Error::WrongType); };
+            let Object::Channel(endpoint) = endpoint else {
+                return Err(Error::WrongType);
+            };
             Process::set_endpoint(endpoint.clone());
             let packed;
             let arguments = match request.args[2] {
                 0 => {
-                    if count != (envelope.bytes.len() - wire::REQUEST_BYTES) as u64 { return Err(Error::InvalidArgs); }
+                    if count != (envelope.bytes.len() - wire::REQUEST_BYTES) as u64 {
+                        return Err(Error::InvalidArgs);
+                    }
                     &envelope.bytes[wire::REQUEST_BYTES..]
                 }
                 1 => {
-                    if envelope.bytes.len() != wire::REQUEST_BYTES || envelope.handles.is_empty() { return Err(Error::InvalidArgs); }
+                    if envelope.bytes.len() != wire::REQUEST_BYTES || envelope.handles.is_empty() {
+                        return Err(Error::InvalidArgs);
+                    }
                     let object = Object::adopt(envelope.handles.remove(0).take())?;
-                    let Object::Memory(memory) = object else { return Err(Error::WrongType); };
-                    if count > memory.size() { return Err(Error::InvalidArgs); }
-                    let mut bytes = Vec::new(); bytes.try_reserve_exact(count as usize).map_err(|_|Error::NoMemory)?; bytes.resize(count as usize, 0); memory.read(0, &mut bytes)?;
-                    packed = bytes; &packed[..]
+                    let Object::Memory(memory) = object else {
+                        return Err(Error::WrongType);
+                    };
+                    if count > memory.size() {
+                        return Err(Error::InvalidArgs);
+                    }
+                    let mut bytes = Vec::new();
+                    bytes
+                        .try_reserve_exact(count as usize)
+                        .map_err(|_| Error::NoMemory)?;
+                    bytes.resize(count as usize, 0);
+                    memory.read(0, &mut bytes)?;
+                    packed = bytes;
+                    &packed[..]
                 }
                 _ => return Err(Error::InvalidArgs),
             };
-            if envelope.handles.len() > 1 { return Err(Error::InvalidArgs); }
-            let bootstrap = envelope.handles.pop().map(|owned| Object::adopt(owned.take()).map(Entry::new)).transpose()?;
-            let argv = &arguments[..request.args[0] as usize]; let envp = &arguments[request.args[0] as usize..];
-            let process = linux::exec::spawn_served(&image, argv, envp, bootstrap, Some(account), Some(endpoint))?;
+            if envelope.handles.len() > 1 {
+                return Err(Error::InvalidArgs);
+            }
+            let bootstrap = envelope
+                .handles
+                .pop()
+                .map(|owned| Object::adopt(owned.take()).map(Entry::new))
+                .transpose()?;
+            let argv = &arguments[..request.args[0] as usize];
+            let envp = &arguments[request.args[0] as usize..];
+            let process = linux::exec::spawn_served(
+                &image,
+                argv,
+                envp,
+                bootstrap,
+                Some(account),
+                Some(endpoint),
+            )?;
             let handle = Owned::new(sys::dup(process.handle(), rights::ALL)?);
-            if let Err(error) = sys::channel_write(reply.handle(), &0i64.to_le_bytes(), &[handle.handle()]) { process.kill(-1); return Err(error); }
-            let _ = handle.take(); Ok(())
+            if let Err(error) =
+                sys::channel_write(reply.handle(), &0i64.to_le_bytes(), &[handle.handle()])
+            {
+                process.kill(-1);
+                return Err(error);
+            }
+            let _ = handle.take();
+            Ok(())
         })();
-        if let Err(error) = result { let _ = sys::channel_write(reply.handle(), &(error as i64).to_le_bytes(), &[]); }
+        if let Err(error) = result {
+            let _ = sys::channel_write(reply.handle(), &(error as i64).to_le_bytes(), &[]);
+        }
         result
     }
     fn control(&self, envelope: &mut Envelope) -> Result<(), Error> {
-        if envelope.handles.is_empty() { return Err(Error::InvalidArgs); }
+        if envelope.handles.is_empty() {
+            return Err(Error::InvalidArgs);
+        }
         let reply = envelope.handles.remove(0);
         let result = (|| -> Result<Option<Handle>, Error> {
             let request = envelope.request;
             let proof = envelope.handles.pop().ok_or(Error::AccessDenied)?;
             let info = crate::object::Cap::query(proof.handle())?;
-            if info.kind != 8 || info.flags != 1 || info.rights & rights::WRITE == 0 || info.aux1 != 0 || info.size < 1 { return Err(Error::AccessDenied); }
+            if info.kind != 8
+                || info.flags != 1
+                || info.rights & rights::WRITE == 0
+                || info.aux1 != 0
+                || info.size < 1
+            {
+                return Err(Error::AccessDenied);
+            }
             let body = &envelope.bytes[wire::REQUEST_BYTES..];
-            if request.number != wire::NET_REGISTER && request.args[0] != body.len() as u64 { return Err(Error::InvalidArgs); }
+            if request.number != wire::NET_REGISTER && request.args[0] != body.len() as u64 {
+                return Err(Error::InvalidArgs);
+            }
             let path = core::str::from_utf8(body).map_err(|_| Error::InvalidArgs)?;
             match request.number {
                 wire::NET_REGISTER | wire::MOUNT => {
-                    if envelope.handles.len() != 1 { return Err(Error::InvalidArgs); }
+                    if envelope.handles.len() != 1 {
+                        return Err(Error::InvalidArgs);
+                    }
                     let object = Object::adopt(envelope.handles.remove(0).take())?;
-                    let Object::Channel(channel) = object else { return Err(Error::WrongType); };
-                    if request.number == wire::NET_REGISTER { linux::unix::net::register(channel)?; }
-                    else { linux::unix::vfs::mount(path, linux::unix::mount::Mount::new(channel)).map_err(|_| Error::InvalidArgs)?; }
+                    let Object::Channel(channel) = object else {
+                        return Err(Error::WrongType);
+                    };
+                    if request.number == wire::NET_REGISTER {
+                        linux::unix::net::register(channel)?;
+                    } else {
+                        linux::unix::vfs::mount(path, linux::unix::mount::Mount::new(channel))
+                            .map_err(|_| Error::InvalidArgs)?;
+                    }
                     Ok(None)
                 }
                 wire::IMAGE => {
-                    if !envelope.handles.is_empty() { return Err(Error::InvalidArgs); }
+                    if !envelope.handles.is_empty() {
+                        return Err(Error::InvalidArgs);
+                    }
                     let memory = linux::unix::vfs::program(path).map_err(|_| Error::NotFound)?;
-                    Ok(Some(memory.cap().take(rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE)?))
+                    Ok(Some(memory.cap().take(
+                        rights::READ | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
+                    )?))
                 }
                 wire::PUBLISH => {
-                    if envelope.handles.len() != 1 { return Err(Error::InvalidArgs); }
+                    if envelope.handles.len() != 1 {
+                        return Err(Error::InvalidArgs);
+                    }
                     let object = Object::adopt(envelope.handles.remove(0).take())?;
-                    let Object::Memory(memory) = object else { return Err(Error::WrongType); };
-                    let size = if request.args[1] == 0 { memory.size() } else { request.args[1] };
-                    if size > memory.size() { return Err(Error::InvalidArgs); }
+                    let Object::Memory(memory) = object else {
+                        return Err(Error::WrongType);
+                    };
+                    let size = if request.args[1] == 0 {
+                        memory.size()
+                    } else {
+                        request.args[1]
+                    };
+                    if size > memory.size() {
+                        return Err(Error::InvalidArgs);
+                    }
                     let size = usize::try_from(size).map_err(|_| Error::InvalidArgs)?;
-                    let mut data = Vec::new(); data.try_reserve_exact(size).map_err(|_| Error::NoMemory)?; data.resize(size, 0); memory.read(0, &mut data)?;
+                    let mut data = Vec::new();
+                    data.try_reserve_exact(size).map_err(|_| Error::NoMemory)?;
+                    data.resize(size, 0);
+                    memory.read(0, &mut data)?;
                     let data = Box::leak(data.into_boxed_slice());
-                    if let Some(signature) = path.strip_prefix("/sys/firmware/acpi/tables/") { linux::publish_table(signature, data); }
-                    else { linux::unix::vfs::import(path, 0o100444, data); }
+                    if let Some(signature) = path.strip_prefix("/sys/firmware/acpi/tables/") {
+                        linux::publish_table(signature, data);
+                    } else {
+                        linux::unix::vfs::import(path, 0o100444, data);
+                    }
                     Ok(None)
                 }
                 _ => Err(Error::InvalidArgs),
@@ -157,48 +309,108 @@ impl Pool {
         match result {
             Ok(Some(handle)) => {
                 let owned = Owned::new(handle);
-                sys::channel_write(reply.handle(), &0i64.to_le_bytes(), &[owned.handle()])?; let _ = owned.take(); Ok(())
+                sys::channel_write(reply.handle(), &0i64.to_le_bytes(), &[owned.handle()])?;
+                let _ = owned.take();
+                Ok(())
             }
             Ok(None) => sys::channel_write(reply.handle(), &0i64.to_le_bytes(), &[]),
-            Err(error) => { let _ = sys::channel_write(reply.handle(), &(error as i64).to_le_bytes(), &[]); Err(error) }
+            Err(error) => {
+                let _ = sys::channel_write(reply.handle(), &(error as i64).to_le_bytes(), &[]);
+                Err(error)
+            }
         }
     }
     fn import(&self, envelope: &mut Envelope) -> Result<(), Error> {
-        if envelope.handles.len() != 5 { return Err(Error::InvalidArgs); }
+        if envelope.handles.len() != 5 {
+            return Err(Error::InvalidArgs);
+        }
         let reply = envelope.handles.remove(0);
         let object = Object::adopt(envelope.handles.remove(0).take())?;
-        let process = self.adopt_identities(envelope.request, envelope.handles.remove(0), envelope.handles.remove(0), envelope.handles.remove(0))?;
-        let thread = process.thread_with_tid(envelope.request.tid as u32).ok_or(Error::NotFound)?;
+        let process = self.adopt_identities(
+            envelope.request,
+            envelope.handles.remove(0),
+            envelope.handles.remove(0),
+            envelope.handles.remove(0),
+        )?;
+        let thread = process
+            .thread_with_tid(envelope.request.tid as u32)
+            .ok_or(Error::NotFound)?;
         thread.await_ready();
-        let call = Arc::new(linux::call::Call::new(sys::dup(reply.handle(), rights::ALL)?, envelope.request));
+        let call = Arc::new(linux::call::Call::new(
+            sys::dup(reply.handle(), rights::ALL)?,
+            envelope.request,
+        ));
         let _context = sched::enter_context(thread, call);
         let held = envelope.request.args[0] as u32;
         let result = match object {
-            Object::Memory(memory) if held & rights::MAP != 0 => linux::memory_fd(&process, memory, held),
-            Object::Notification(notification) if held & rights::WAIT != 0 => linux::notification_fd(&process, notification),
-            Object::Channel(channel) if held & (rights::READ | rights::WRITE) == rights::READ | rights::WRITE => linux::unix::channel::fd(&process, channel),
+            Object::Memory(memory) if held & rights::MAP != 0 => {
+                linux::memory_fd(&process, memory, held)
+            }
+            Object::Notification(notification) if held & rights::WAIT != 0 => {
+                linux::notification_fd(&process, notification)
+            }
+            Object::Channel(channel)
+                if held & (rights::READ | rights::WRITE) == rights::READ | rights::WRITE =>
+            {
+                linux::unix::channel::fd(&process, channel)
+            }
             _ => Err(linux::EINVAL),
         };
-        let value = match result { Ok(value) => value as i64, Err(errno) => -errno };
+        let value = match result {
+            Ok(value) => value as i64,
+            Err(errno) => -errno,
+        };
         sys::channel_write(reply.handle(), &value.to_le_bytes(), &[])
     }
-    fn adopt_identities(&self, request: wire::Request, process_cap: Owned, thread_cap: Owned, account_cap: Owned) -> Result<Arc<Process>, Error> {
+    fn adopt_identities(
+        &self,
+        request: wire::Request,
+        process_cap: Owned,
+        thread_cap: Owned,
+        account_cap: Owned,
+    ) -> Result<Arc<Process>, Error> {
         let process_info = sys::process_info(process_cap.handle())?;
         let mut thread_info = [0u64; 6];
-        sys::raw(87, [thread_cap.handle().0 as u64, thread_info.as_mut_ptr() as u64, 0, 0, 0, 0])?;
-        if process_info.pid != request.pid || thread_info[0] != request.tid || thread_info[5] != request.pid { return Err(Error::AccessDenied); }
-        if crate::object::Cap::query(process_cap.handle())?.rights != rights::ALL || crate::object::Cap::query(thread_cap.handle())?.rights != rights::ALL { return Err(Error::AccessDenied); }
+        sys::raw(
+            87,
+            [
+                thread_cap.handle().0 as u64,
+                thread_info.as_mut_ptr() as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+        )?;
+        if process_info.pid != request.pid
+            || thread_info[0] != request.tid
+            || thread_info[5] != request.pid
+        {
+            return Err(Error::AccessDenied);
+        }
+        if crate::object::Cap::query(process_cap.handle())?.rights != rights::ALL
+            || crate::object::Cap::query(thread_cap.handle())?.rights != rights::ALL
+        {
+            return Err(Error::AccessDenied);
+        }
         let _adoption = ADOPTION.lock();
-        let process = if let Some(process) = crate::process::find(request.pid as u32) { process }
-        else {
+        let process = if let Some(process) = crate::process::find(request.pid as u32) {
+            process
+        } else {
             let account = Account::adopt(account_cap.take())?;
             let endpoint = match crate::process::default_endpoint() {
                 Some(endpoint) => endpoint,
                 None => {
-                    let raw = sys::raw(dross_abi::sys::PROCESS_SUPERVISOR, [process_cap.handle().0 as u64,0,0,0,0,0])?;
+                    let raw = sys::raw(
+                        dross_abi::sys::PROCESS_SUPERVISOR,
+                        [process_cap.handle().0 as u64, 0, 0, 0, 0, 0],
+                    )?;
                     let object = Object::adopt(Handle(raw as u32))?;
-                    let Object::Channel(endpoint) = object else { return Err(Error::WrongType); };
-                    Process::set_endpoint(endpoint.clone()); endpoint
+                    let Object::Channel(endpoint) = object else {
+                        return Err(Error::WrongType);
+                    };
+                    Process::set_endpoint(endpoint.clone());
+                    endpoint
                 }
             };
             Process::adopt(process_cap.take(), account, endpoint, "linux")?
@@ -206,68 +418,124 @@ impl Pool {
         if process.thread_with_tid(request.tid as u32).is_none() {
             let thread = Thread::adopt(thread_cap.take(), process.clone())?;
             process.threads.lock().push(thread.clone());
-            sched::publish(&thread); process.watch();
+            sched::publish(&thread);
+            process.watch();
         }
         Ok(process)
     }
     /// A forwarded call from a thread already known here needs nothing from the stopped caller until it reads or
     /// writes memory or takes a signal, and leaves the caller's context alone unless it says otherwise.
-    fn syscall(&self, reply: Owned, bytes: &[u8], request: wire::Request, forwarded: bool) -> Result<Option<(Handle, u64)>, Error> {
+    fn syscall(
+        &self,
+        reply: Owned,
+        bytes: &[u8],
+        request: wire::Request,
+        forwarded: bool,
+    ) -> Result<Option<(Handle, u64)>, Error> {
         let call = Arc::new(linux::call::Call::new(reply.take(), request));
-        let known = if forwarded { sched::known(request.tid as u32).filter(|thread| thread.process.as_ref().is_some_and(|p| p.pid() as u64 == request.pid)) } else { None };
+        let known = if forwarded {
+            sched::known(request.tid as u32).filter(|thread| {
+                thread
+                    .process
+                    .as_ref()
+                    .is_some_and(|p| p.pid() as u64 == request.pid)
+            })
+        } else {
+            None
+        };
         let thread = match known {
             Some(thread) => thread,
             None => {
-                let (process_cap, thread_cap, account_cap) = call.identities().map_err(|_| Error::PeerClosed)?;
-                let process = self.adopt_identities(request, Owned::new(sys::dup(process_cap, rights::ALL)?), Owned::new(sys::dup(thread_cap, rights::ALL)?), Owned::new(sys::dup(account_cap, rights::ALL)?))?;
-                let thread = process.thread_with_tid(request.tid as u32).ok_or(Error::NotFound)?;
+                let (process_cap, thread_cap, account_cap) =
+                    call.identities().map_err(|_| Error::PeerClosed)?;
+                let process = self.adopt_identities(
+                    request,
+                    Owned::new(sys::dup(process_cap, rights::ALL)?),
+                    Owned::new(sys::dup(thread_cap, rights::ALL)?),
+                    Owned::new(sys::dup(account_cap, rights::ALL)?),
+                )?;
+                let thread = process
+                    .thread_with_tid(request.tid as u32)
+                    .ok_or(Error::NotFound)?;
                 thread.await_ready();
                 thread
             }
         };
         let process = thread.process.clone().ok_or(Error::NotFound)?;
         let _context = sched::enter_context(thread.clone(), call.clone());
-        let context = if forwarded { wire::decode_context(bytes) } else { None };
+        let context = if forwarded {
+            wire::decode_context(bytes)
+        } else {
+            None
+        };
         let mut frame = match &context {
-            Some(words) => Frame::from_words(words),
+            Some(words) => {
+                Frame::from_words(words[..dross_abi::task::REGISTER_WORDS].try_into().unwrap())
+            }
             None => call.frame().map_err(|_| Error::PeerClosed)?,
         };
+        // RISC-V user code may change TP without making a native TLS call.
+        // Refresh it even when the authenticated identity is already known.
+        let entered_tls = match &context {
+            Some(words) => words[dross_abi::task::REGISTER_WORDS],
+            None => call.tls().map_err(|_| Error::PeerClosed)?,
+        };
+        thread.fs_base.store(entered_tls, Ordering::Release);
         let entered = frame;
         if request.number == wire::FAULT {
-            let signal = match request.args[0] {
-                0 | 16 | 19 => 8, 6 => 4,
-                14 if process.aspace.lookup(request.args[2]).is_some_and(|(memory, _)| memory.is_paged()) => 7,
-                _ => 11,
-            };
+            let signal = fault_signal(
+                request.args[0],
+                process
+                    .aspace
+                    .lookup(request.args[2])
+                    .is_some_and(|(memory, _)| memory.is_paged()),
+            );
             linux::unix::signals::send_thread(&process, &thread, signal);
         } else if request.number != wire::UPCALL {
-            frame.rax = request.number;
-            frame.rdi = request.args[0]; frame.rsi = request.args[1]; frame.rdx = request.args[2]; frame.r10 = request.args[3]; frame.r8 = request.args[4]; frame.r9 = request.args[5];
-            frame.rax = linux::syscall(&mut frame);
+            frame.set_syscall_number(request.number);
+            frame.set_syscall_args(request.args);
+            let value = linux::syscall(&mut frame);
+            frame.set_return_value(value);
         }
         let replacing = call.replacing();
-        if !call.completed() && !thread.killed() && !replacing { linux::unix::user_return(&mut frame); }
+        if !call.completed() && !thread.killed() && !replacing {
+            linux::unix::user_return(&mut frame);
+        }
         if !call.completed() && !thread.killed() {
             let tls = thread.fs_base.load(Ordering::Acquire);
-            if context.as_ref().is_some_and(|words| !replacing && words[22] == tls) {
+            if context
+                .as_ref()
+                .is_some_and(|words| !replacing && words[dross_abi::task::REGISTER_WORDS] == tls)
+            {
                 // Only the result changed: the caller goes on with its own registers and FPU state.
                 let mut expected = entered;
-                expected.rax = frame.rax;
-                if expected.words() == frame.words() { return Ok(Some((call.release(), frame.rax))); }
+                expected.set_return_value(frame.return_value());
+                if expected.words() == frame.words() {
+                    return Ok(Some((call.release(), frame.return_value())));
+                }
             }
             if replacing {
                 // Pending signals must observe the committed image, and a vfork
                 // parent may resume as soon as replacement is acknowledged.
-                if let Err(error) = sys::thread_interrupt(thread.handle()) { process.kill(-1); return Err(error); }
-                linux::unix::state(&process).vfork_ending.store(true, Ordering::Release);
+                if let Err(error) = sys::thread_interrupt(thread.handle()) {
+                    process.kill(-1);
+                    return Err(error);
+                }
+                linux::unix::state(&process)
+                    .vfork_ending
+                    .store(true, Ordering::Release);
             }
             if call.finalize(&frame, tls).is_err() {
-                if replacing { process.kill(-1); }
+                if replacing {
+                    process.kill(-1);
+                }
                 return Err(Error::PeerClosed);
             }
         }
         if call.replaced() {
-            if let Some(gate) = linux::unix::state(&process).vfork.lock().take() { gate.update(|ready| *ready = true); }
+            if let Some(gate) = linux::unix::state(&process).vfork.lock().take() {
+                gate.update(|ready| *ready = true);
+            }
         }
         Ok(None)
     }
@@ -276,9 +544,40 @@ impl Pool {
 pub fn run(service: Handle, environment: Environment) -> Result<(), Error> {
     let service = Owned::new(service);
     linux::set_hostname(&environment.hostname);
-    let idle = (0..sys::cpu_count()).map(|_| Idle(AtomicUsize::new(0))).collect();
-    let pool = Arc::new(Pool { service, idle, stopped: Owned::new(sys::notify_create()?), _environment: Arc::new(environment) });
-    for cpu in 0..pool.idle.len() { pool.spawn(cpu)?; }
+    let idle = (0..sys::cpu_count())
+        .map(|_| Idle(AtomicUsize::new(0)))
+        .collect();
+    let pool = Arc::new(Pool {
+        service,
+        idle,
+        stopped: Owned::new(sys::notify_create()?),
+        _environment: Arc::new(environment),
+    });
+    for cpu in 0..pool.idle.len() {
+        pool.spawn(cpu)?;
+    }
     sys::notify_wait(pool.stopped.handle(), u64::MAX)?;
     Err(Error::PeerClosed)
+}
+
+fn fault_signal(cause: u64, paged: bool) -> u32 {
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        match cause {
+            0 | 16 | 19 => 8,
+            6 => 4,
+            14 if paged => 7,
+            _ => 11,
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        match cause {
+            2 => 4,
+            3 => 5,
+            0 | 4 | 6 => 7,
+            12 | 13 | 15 if paged => 7,
+            _ => 11,
+        }
+    }
 }

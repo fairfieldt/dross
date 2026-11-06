@@ -3,7 +3,7 @@
 pub const VERSION: u64 = 1;
 pub const REQUEST_BYTES: usize = 80;
 /// The stopped caller's registers and TLS base, which follow a forwarded call's request.
-pub const CONTEXT_BYTES: usize = 23 * 8;
+pub const CONTEXT_BYTES: usize = crate::task::CONTEXT_BYTES;
 pub const CALL_BYTES: usize = REQUEST_BYTES + CONTEXT_BYTES;
 pub const HEADER_BYTES: usize = 32;
 pub const MAX_COPY: usize = 60 * 1024;
@@ -50,11 +50,11 @@ impl Request {
     }
 }
 /// The context words of a forwarded call, after its request.
-pub fn decode_context(bytes: &[u8]) -> Option<[u64; 23]> {
+pub fn decode_context(bytes: &[u8]) -> Option<[u64; crate::task::CONTEXT_WORDS]> {
     if bytes.len() != CALL_BYTES {
         return None;
     }
-    let mut words = [0; 23];
+    let mut words = [0; crate::task::CONTEXT_WORDS];
     for (word, slot) in words.iter_mut().zip(bytes[REQUEST_BYTES..].chunks_exact(8)) {
         *word = u64::from_le_bytes(slot.try_into().ok()?);
     }
@@ -111,7 +111,7 @@ mod tests {
             slot.copy_from_slice(&(index as u64).to_le_bytes());
         }
         let words = decode_context(&call).unwrap();
-        assert_eq!((words[0], words[22]), (0, 22));
+        assert_eq!((words[0], words[crate::task::REGISTER_WORDS]), (0, crate::task::REGISTER_WORDS as u64));
         assert_eq!(decode_context(&call[..CALL_BYTES - 1]), None);
         assert_eq!(decode_context(&[0; REQUEST_BYTES]), None);
     }

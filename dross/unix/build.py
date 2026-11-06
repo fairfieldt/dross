@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """Build pinned upstream tools and an isolated native Unix-server image."""
 from pathlib import Path
-import subprocess, os, hashlib, urllib.request, tarfile, shutil, re, json
-here=Path(__file__).resolve().parent;dross=here.parent;out=here/'target';cache=here/'vendor-cache';sources=out/'src'
-out.mkdir(exist_ok=True);cache.mkdir(exist_ok=True);sources.mkdir(exist_ok=True)
+import subprocess, os, hashlib, urllib.request, tarfile, shutil, re, json, argparse
+from architecture import ARCHITECTURES
+here=Path(__file__).resolve().parent;dross=here.parent
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--arch', choices=ARCHITECTURES, default='x86_64')
+args=parser.parse_args();arch=ARCHITECTURES[args.arch]
+out=arch.output(here);cache=here/'vendor-cache';sources=out/'src'
+os.environ['DROSS_LINUX_ARCH']=arch.name
+out.mkdir(parents=True,exist_ok=True);cache.mkdir(exist_ok=True);sources.mkdir(exist_ok=True)
 for tool in ['cargo','zig','make','cc','ssh-keygen']:
  if not shutil.which(tool):raise SystemExit(f'Required tool not found: {tool}')
 packages=[('busybox','1.37.0','https://busybox.net/downloads/busybox-1.37.0.tar.bz2','3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4'),
@@ -15,13 +21,18 @@ def run(args,cwd=here,env=None,log=None,input=None):
  else:subprocess.run(list(map(str,args)),cwd=cwd,env=env,check=True)
 # Alpine's minirootfs: musl's dynamic linker and Alpine's dynamically linked BusyBox, which stage.py copies out as
 # guest data (never run on the host).
-alpine=('alpine-minirootfs','3.24.3','https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.3-x86_64.tar.gz','f8e1cafba9b1b283b5d30d06f9885c8d2bc161ffe9083ade8e2e157813a53407')
+alpine=('alpine-minirootfs','3.24.3',f'https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/{arch.name}/alpine-minirootfs-3.24.3-{arch.name}.tar.gz',arch.alpine_sha256)
 def fetch(url,sha):
  archive=cache/url.rsplit('/',1)[1]
  if not archive.exists():
   temporary=archive.with_suffix('.download');urllib.request.urlretrieve(url,temporary);temporary.replace(archive)
  if hashlib.sha256(archive.read_bytes()).hexdigest()!=sha:raise SystemExit(f'Checksum mismatch: {archive}')
 fetch(*alpine[2:])
+for source,name in [('probe/main.c','unix-probe'),('probe/sigwait.c','sigwait-check'),('../linux/abi-test.c','linux-abi')]:
+ run([here/'cc','-O2','-static',here/source,'-o',out/name])
+run(['zig','cc','-target',f'{arch.name}-linux-musl','-O2','-shared','-fPIC',dross/'linux/dyntest/lib.c','-o',out/'libdrosstest.so'])
+run(['zig','build-exe','-target',f'{arch.name}-linux-musl','-dynamic','-lc','-O','ReleaseSmall',dross/'linux/dyntest/main.c',f'-femit-bin={out}/dyntest'])
+
 for name,version,url,sha in packages:
  archive=cache/f'{name}-{version}.tar.bz2';fetch(url,sha)
  source=sources/f'{name}-{version}'
@@ -39,27 +50,29 @@ for key in ['CONFIG_SH_IS_NONE','CONFIG_BASH_IS_ASH','CONFIG_BASH_IS_HUSH']:
  config=re.sub(r'^'+key+r'=y$','# '+key+' is not set',config,flags=re.M)
 (source/'.config').write_text(config)
 run(['make','oldconfig','HOSTCC=cc'],source,log='busybox-config.log',input='\n'*10000)
-run(['make',f'-j{min(os.cpu_count() or 2,8)}','HOSTCC=cc',f'CC={here}/cc','ARCH=x86_64','AR=zig ar','SKIP_STRIP=y'],source,log='busybox-build.log')
-run(['make','busybox.links','HOSTCC=cc',f'CC={here}/cc','ARCH=x86_64'],source,log='busybox-links.log')
+run(['make',f'-j{min(os.cpu_count() or 2,8)}','HOSTCC=cc',f'CC={here}/cc',f'ARCH={arch.name}','AR=zig ar','SKIP_STRIP=y'],source,log='busybox-build.log')
+run(['make','busybox.links','HOSTCC=cc',f'CC={here}/cc',f'ARCH={arch.name}'],source,log='busybox-links.log')
 source=sources/'dropbear-2026.94';shutil.copy2(here/'dropbear-localoptions.h',source/'localoptions.h')
 env=os.environ.copy();env.update(CC=str(here/'cc'),AR='zig ar',RANLIB='zig ar s')
-run(['./configure','--host=x86_64-linux-musl','--disable-zlib','--disable-syslog','--disable-lastlog','--disable-utmp','--disable-utmpx','--disable-wtmp','--disable-wtmpx','--enable-static'],source,env,log='dropbear-config.log')
+run(['./configure',f'--host={arch.name}-linux-musl','--disable-zlib','--disable-syslog','--disable-lastlog','--disable-utmp','--disable-utmpx','--disable-wtmp','--disable-wtmpx','--enable-static'],source,env,log='dropbear-config.log')
 run(['make',f'-j{min(os.cpu_count() or 2,8)}','PROGRAMS=dropbear dropbearkey dropbearconvert dbclient','AR=zig ar','RANLIB=zig ar s'],source,env,log='dropbear-build.log')
 env=os.environ.copy();env['CARGO_TARGET_DIR']=str(out/'kernel')
-run(['cargo','build','--locked','-p','dross','-p','pcid','-p','dross-serviced','-p','dross-unixd','--target','x86_64-unknown-none','--release'],dross,env)
-run(['cargo','build','--locked','-p','dross-boot','--target','x86_64-unknown-uefi','--release'],dross,env)
+if arch.name == 'riscv64':
+ run(['cargo','build','--locked','-p','init','--target',arch.native,'--release'],dross,env)
+ env['DROSS_RV_INIT']=str(out/'kernel'/arch.native/'release/init')
+run(['cargo','build','--locked','-p','dross','-p','pcid','-p','dross-serviced','-p','dross-unixd','--target',arch.native,'--release'],dross,env)
+if arch.name == 'x86_64':
+ run(['cargo','build','--locked','-p','dross-boot','--target','x86_64-unknown-uefi','--release'],dross,env)
 env['CARGO_TARGET_DIR']=str(out/'native')
-run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-init','-p','unix-nic','--target','x86_64-unknown-none','--release'],dross,env)
-run(['python3',dross/'netstack3/build-netd.py'])
-env['CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER']='rust-lld';env['CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS']='-C link-self-contained=yes'
-run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-terminal-bridge','-p','oscar-native-run','--target','x86_64-unknown-linux-musl','--release'],dross,env)
-run([here/'cc','-O2','-static',here/'probe/main.c','-o',out/'unix-probe'])
-run([here/'cc','-O2','-static',here/'probe/sigwait.c','-o',out/'sigwait-check'])
+run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-init','-p','unix-nic','--target',arch.native,'--release'],dross,env)
+run(['python3',dross/'netstack3/build-netd.py','--arch',arch.name])
+key=arch.linux.upper().replace('-','_')
+env[f'CARGO_TARGET_{key}_LINKER']='rust-lld';env[f'CARGO_TARGET_{key}_RUSTFLAGS']='-C link-self-contained=yes'
+if arch.name == 'riscv64': env[f'CARGO_TARGET_{key}_RUSTFLAGS']+=' -C target-feature=+crt-static'
+run(['cargo','build','--locked','--manifest-path',here/'Cargo.toml','-p','unix-terminal-bridge','-p','oscar-native-run','--target',arch.linux,'--release'],dross,env)
 for name in ['test-hostkey','test-client','test-stranger']:
  if not (out/name).exists():run(['ssh-keygen','-q','-t','ed25519','-N','','-C','oscar-test','-f',out/name])
 (out/'musl-COPYRIGHT').write_bytes((Path(json.loads(subprocess.check_output(['zig','env']))['lib_dir'])/'libc/musl/COPYRIGHT').read_bytes())
-run(['zig','cc','-target','x86_64-linux-musl','-O2','-shared','-fPIC',dross/'linux/dyntest/lib.c','-o',out/'libdrosstest.so'])
-run(['zig','build-exe','-target','x86_64-linux-musl','-dynamic','-lc','-O','ReleaseSmall',dross/'linux/dyntest/main.c',f'-femit-bin={out}/dyntest'])
-manifest={'packages':[{'name':name,'version':version,'url':url,'sha256':sha}for name,version,url,sha in packages+[alpine]]}
+manifest={'architecture':arch.name,'native_target':arch.native,'linux_target':arch.linux,'packages':[{'name':name,'version':version,'url':url,'sha256':sha}for name,version,url,sha in packages+[alpine]]}
 (out/'build-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
-run(['python3',here/'stage.py'])
+run(['python3',here/'stage.py','--arch',arch.name])

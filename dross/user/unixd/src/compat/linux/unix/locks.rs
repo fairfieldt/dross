@@ -156,7 +156,7 @@ pub fn fcntl(p: &Arc<Process>, file: &Arc<File>, command: u64, arg: u64) -> R {
     let ofd = command >= 36;
     let get = matches!(command, 5 | 36);
     let wait = matches!(command, 7 | 38);
-    let raw = read_user(p, arg, 32)?;
+    let raw = read_user(p, arg, super::super::abi::FLOCK_BYTES as u64)?;
     let kind = i16::from_le_bytes(raw[0..2].try_into().unwrap());
     let whence = i16::from_le_bytes(raw[2..4].try_into().unwrap());
     let offset = i64::from_le_bytes(raw[8..16].try_into().unwrap());

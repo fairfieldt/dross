@@ -20,9 +20,14 @@ fn run(path: &Path) -> Result<i64, String> {
         .map_err(|e| format!("read ELF header: {e}"))?;
     if header[..6] != *b"\x7fELF\x02\x01"
         || u16::from_le_bytes(header[16..18].try_into().unwrap()) != 2
-        || u16::from_le_bytes(header[18..20].try_into().unwrap()) != 62
+        || u16::from_le_bytes(header[18..20].try_into().unwrap())
+            != if cfg!(target_arch = "riscv64") {
+                243
+            } else {
+                62
+            }
     {
-        return Err("image must be a static x86-64 ET_EXEC ELF with a native entry point".into());
+        return Err("image must be a static native executable for this architecture".into());
     }
     let size = bytes.checked_add(4095).ok_or("image is too large")? & !4095;
     let length = usize::try_from(bytes).map_err(|_| "image is too large")?;

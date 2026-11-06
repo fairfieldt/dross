@@ -13,11 +13,11 @@ use crate::process::Process;
 use crate::sched;
 
 const STACK_SIZE: u64 = 8 << 20;
-const STACK_TOP: u64 = 0x0000_7fff_ffff_0000;
+const STACK_TOP: u64 = crate::cpu::STACK_TOP;
 /// Where position-independent executables go.
-const PIE_BASE: u64 = 0x0000_5555_0000_0000;
+const PIE_BASE: u64 = crate::cpu::PIE_BASE;
 /// Where the interpreter (musl's dynamic linker) goes.
-const INTERP_BASE: u64 = 0x0000_7f00_0000_0000;
+const INTERP_BASE: u64 = crate::cpu::INTERP_BASE;
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
@@ -37,7 +37,9 @@ pub fn spawn_served(
     account: Option<Arc<crate::account::Account>>,
     endpoint: Option<Arc<crate::ipc::ChannelEnd>>,
 ) -> Result<Arc<Process>, Error> {
-    if let Some(endpoint) = &endpoint { Process::set_endpoint(endpoint.clone()); }
+    if let Some(endpoint) = &endpoint {
+        Process::set_endpoint(endpoint.clone());
+    }
     let execfn = argv.split(|&b| b == 0).next().unwrap_or_default();
     let (p, entry, sp) = load(image, execfn, argv, envp, [0; 4], account)?;
     if let Some(e) = bootstrap {
@@ -68,7 +70,8 @@ fn map_image(p: &Process, image: &Memory, pie_base: u64) -> Result<Image, Error>
         || hdr[4] != 2
         || hdr[5] != 1
         || !(kind == 2 || kind == 3)
-        || u16_at(&hdr, 18) != 0x3e
+        || u16_at(&hdr, 18) != crate::cpu::ELF_MACHINE
+        || !crate::cpu::elf_flags_supported(u32_at(&hdr, 48))
     {
         return Err(Error::BadElf);
     }
@@ -225,6 +228,20 @@ pub(super) fn load(
         None => (prog.entry, 0),
     };
 
+    #[cfg(target_arch = "riscv64")]
+    {
+        let restorer = Arc::new(Memory::anonymous_in(4096, false, false, p.account.clone())?);
+        restorer.write(0, &crate::cpu::SIGRETURN_CODE)?;
+        p.aspace.map_restricted(
+            restorer,
+            0,
+            4096,
+            crate::cpu::SIGRETURN_ADDRESS,
+            vm::READ | vm::EXECUTE | crate::paging::FORK_SHARED,
+            vm::READ | vm::EXECUTE,
+        )?;
+    }
+
     // The stack, built in a supervisor buffer and copied into its top page(s).
     let stack = Arc::new(Memory::anonymous_in(
         STACK_SIZE,
@@ -252,10 +269,10 @@ pub(super) fn load(
     let mut random = [0u8; 16];
     super::random_bytes(&mut random);
     strings.extend_from_slice(&random);
-    let platform_off = place(&mut strings, b"x86_64");
+    let platform_off = place(&mut strings, crate::cpu::PLATFORM);
     let execfn_off = place(&mut strings, execfn);
     let strings_at = (STACK_TOP - strings.len() as u64 - 64) & !15;
-    let (_, _, _, edx) = crate::cpu::cpuid(1, 0);
+    let hwcap = crate::cpu::hwcap();
     let aux: [(u64, u64); 15] = [
         (3, prog.phdr),
         (4, prog.phent),
@@ -267,7 +284,7 @@ pub(super) fn load(
         (12, ids[1]),
         (13, ids[2]),
         (14, ids[3]),
-        (16, edx as u64),
+        (16, hwcap),
         (23, 0),
         (25, strings_at + rand_off),
         (15, strings_at + platform_off),

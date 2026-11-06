@@ -1,13 +1,13 @@
 //! Complete reset-resume of a retained, wholly owned USB2 boot-HID leaf.
 //! Linux hub.c usb_reset_and_verify_device and usbhid hid_post_reset are
 //! references; this does not reset hubs, storage, network or mixed functions.
-use crate::{
+use super::{
     DmaBuffer, Hid, TRB_ADDRESS_DEVICE, TRB_CONFIGURE_EP, TRB_RESET_DEVICE, Xhci, code, println,
     queue, sys,
 };
 use alloc::vec::Vec;
 use dross_rt::Error;
-use usbd::hid_pm::{self, Config, Stage};
+use crate::hid_pm::{self, Config, Stage};
 
 struct Endpoint {
     index: usize,
@@ -28,7 +28,7 @@ struct Reset<'a> {
     x: &'a mut Xhci,
     leaf: &'a mut Leaf,
     slot: u8,
-    device: crate::hub::Device,
+    device: super::hub::Device,
     buffer: &'a DmaBuffer,
     end: u64,
     error: Option<Error>,
@@ -190,12 +190,12 @@ impl Reset<'_> {
         let slot = self.slot;
         self.x
             .pending
-            .retain(|e| !(crate::trb_type(e) == crate::EV_TRANSFER && (e[3] >> 24) as u8 == slot));
+            .retain(|e| !(super::trb_type(e) == super::EV_TRANSFER && (e[3] >> 24) as u8 == slot));
         while let Some(e) = self.x.poll_event() {
             if sys::clock() >= self.end {
                 return Err(Error::TimedOut);
             }
-            if !(crate::trb_type(&e) == crate::EV_TRANSFER && (e[3] >> 24) as u8 == slot) {
+            if !(super::trb_type(&e) == super::EV_TRANSFER && (e[3] >> 24) as u8 == slot) {
                 self.x.pending.push_back(e);
             }
         }

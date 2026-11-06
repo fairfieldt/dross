@@ -1,9 +1,9 @@
 //! USB hub setup and initial port traversal. Register/descriptor facts checked against
 //! Linux 5619b098e2fb drivers/usb/core/hub.c, host/xhci.c and usb/ch11.h.
-use crate::{DmaBuffer, Path, TRB_CONFIGURE_EP, TRB_EVALUATE, Xhci, println, sys};
+use super::{DmaBuffer, Path, TRB_CONFIGURE_EP, TRB_EVALUATE, Xhci, println, sys};
 use alloc::vec::Vec;
 use dross_rt::Error;
-use usbd::ecm_pm::{self, ParentPort, PortStatus, ResumeNode, RouteHost};
+use crate::ecm_pm::{self, ParentPort, PortStatus, ResumeNode, RouteHost};
 
 #[derive(Clone,Copy)]
 pub(crate) struct Device {

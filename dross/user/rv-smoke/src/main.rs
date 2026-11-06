@@ -1,0 +1,265 @@
+#![no_std]
+#![no_main]
+extern crate alloc;
+use core::sync::atomic::{AtomicU32, Ordering};
+use dross_rt::{Error, Handle, sys, thread};
+dross_rt::main!(main);
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    r#"
+.global rv_fp_probe
+rv_fp_probe:
+    addi sp, sp, -16
+    sd s0, 0(sp)
+    mv s0, a0
+    fmv.d.x ft0, a0
+    fmv.d.x ft11, a0
+    frcsr t2
+    li t0, 0x60
+    fscsr t0
+    mv t3, tp
+    li tp, 0xdeadbeef
+    li t1, 100
+1:
+    li a7, 0x40000004
+    ecall
+    addi t1, t1, -1
+    bnez t1, 1b
+    fmv.x.d a0, ft0
+    xor a0, a0, s0
+    fmv.x.d a1, ft11
+    xor a1, a1, s0
+    or a0, a0, a1
+    frcsr t0
+    xori t0, t0, 0x60
+    or a0, a0, t0
+    li t0, 0xdeadbeef
+    xor t0, t0, tp
+    or a0, a0, t0
+    mv tp, t3
+    fscsr t2
+    ld s0, 0(sp)
+    addi sp, sp, 16
+    ret
+"#
+);
+unsafe extern "C" {
+    fn rv_fp_probe(seed: u64) -> u64;
+}
+fn context_probe(seed: u64) {
+    assert_eq!(unsafe { rv_fp_probe(seed) }, 0);
+}
+
+static DONE: AtomicU32 = AtomicU32::new(0);
+fn main(boot: Handle) -> i32 {
+    let mut bytes = [0u8; 32];
+    let mut handles = [Handle(0); 8];
+    let (n, nh) = sys::channel_read(boot, &mut bytes, &mut handles, sys::after_ms(3000)).unwrap();
+    if n == 1 {
+        if bytes[0] == b'F' {
+            // User load fault must terminate this child, not the kernel.
+            unsafe {
+                core::ptr::read_volatile(0x3000 as *const u64);
+            }
+            panic!("fault did not terminate child");
+        }
+        let memory = handles[0];
+        assert_eq!(nh, 1);
+        let at = sys::vm_map(
+            memory,
+            0,
+            4096,
+            0,
+            dross_abi::vm::READ | dross_abi::vm::WRITE,
+        )
+        .unwrap();
+        unsafe {
+            assert_eq!((at as *const u64).read_volatile(), 0x12345678);
+            (at as *mut u64).write_volatile(0xabcdef);
+        }
+        sys::vm_unmap(at, 4096).unwrap();
+        sys::close(memory).unwrap();
+        sys::channel_write(boot, b"reply", &[]).unwrap();
+        return 42;
+    }
+    assert_eq!(nh, 4);
+    let physical = handles[2];
+    let irq_resource = handles[3];
+    let image = handles[0];
+    let system = handles[1];
+    // RANDOM is a native boundary too. Missing boot entropy must not be
+    // replaced by a clock, while a seeded stream must advance between calls.
+    let mut first=[0xa5;32];
+    match sys::random(&mut first) {
+        Err(Error::ShouldWait)=>{
+            assert_eq!(first,[0xa5;32]);
+            sys::log("rv-smoke: unseeded RANDOM returns ShouldWait passed");
+        },
+        Ok(())=>{
+            let mut second=[0xa5;32];sys::random(&mut second).unwrap();
+            assert_ne!(first,[0;32]);assert_ne!(second,[0;32]);
+            assert_ne!(first,[0xa5;32]);assert_ne!(second,[0xa5;32]);assert_ne!(first,second);
+            sys::log("rv-smoke: seeded RANDOM distinct nontrivial buffers passed");
+        },
+        Err(error)=>panic!("native RANDOM: {error:?}"),
+    }
+    let mut oversized=[0xa5;dross_abi::MSG_BYTES+1];
+    assert_eq!(sys::random(&mut oversized),Err(Error::InvalidArgs));
+    assert!(oversized.iter().all(|&b|b==0xa5));
+    sys::log("rv-smoke: native RANDOM boundary and oversized output passed");
+    sys::log("rv-smoke: native process and bootstrap passed");
+    // A timeout exercises hardware timer interrupts and blocking wakeup.
+    let notification = sys::notify_create().unwrap();
+    let before = sys::clock();
+    assert_eq!(
+        sys::notify_wait(notification, sys::after_ms(20)),
+        Err(Error::TimedOut)
+    );
+    assert!(sys::clock() >= before + 20_000_000);
+    sys::close(notification).unwrap();
+    let timer = sys::timer_create().unwrap();
+    let queue = sys::event_queue_create(8).unwrap();
+    sys::object_subscribe(queue, timer, dross_abi::event::EXPIRED, 99).unwrap();
+    sys::timer_arm(timer, sys::after_ms(10)).unwrap();
+    let event = sys::event_queue_wait(queue, sys::after_ms(1000)).unwrap();
+    assert_eq!(event.key, 99);
+    sys::close(timer).unwrap();
+    sys::close(queue).unwrap();
+    sys::log("rv-smoke: timer deadlines and event queue passed");
+    for cpu in 0..sys::cpu_count() {
+        let t = thread::spawn(cpu as u64, move || {
+            context_probe(0x12340000 + cpu as u64);
+            DONE.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        sys::thread_wait(t, sys::after_ms(3000)).unwrap();
+        sys::close(t).unwrap();
+    }
+    assert_eq!(DONE.load(Ordering::SeqCst), sys::cpu_count());
+    let a = thread::spawn(0, || context_probe(0xaaaaaaaa)).unwrap();
+    let b = thread::spawn(0, || context_probe(0x55555555)).unwrap();
+    sys::thread_wait(a, sys::after_ms(3000)).unwrap();
+    sys::thread_wait(b, sys::after_ms(3000)).unwrap();
+    sys::close(a).unwrap();
+    sys::close(b).unwrap();
+    sys::log("rv-smoke: FP, FCSR and untrusted TP preservation passed");
+    sys::log("rv-smoke: threads and cross-core wakeups passed");
+    let account = sys::account_create(system, 32 << 20).unwrap();
+    let limited = sys::account_create(system, 1024).unwrap();
+    assert_eq!(
+        sys::spawn_in(limited, image, "over-budget", None, 0),
+        Err(Error::NoMemory)
+    );
+    assert_eq!(sys::account_info(limited).unwrap()[0], 0);
+    sys::close(limited).unwrap();
+    let mut free = 0;
+    for iteration in 0..16 {
+        let memory = sys::mem_create(4096, 0).unwrap();
+        let at = sys::vm_map(memory, 0, 4096, 0, 3).unwrap();
+        unsafe {
+            (at as *mut u64).write_volatile(0x12345678);
+        }
+        let (mine, theirs) = sys::channel_create().unwrap();
+        // Sending moves the duplicate; original keeps the shared backing alive.
+        let duplicate = sys::dup(memory, dross_abi::rights::ALL).unwrap();
+        sys::channel_write(mine, b"C", &[duplicate]).unwrap();
+        let p = sys::spawn_in(account, image, "ipc-child", Some(theirs), u64::MAX).unwrap();
+        let mut reply = [0; 8];
+        assert_eq!(
+            sys::channel_read(mine, &mut reply, &mut [], sys::after_ms(3000))
+                .unwrap()
+                .0,
+            5
+        );
+        assert_eq!(&reply[..5], b"reply");
+        assert_eq!(sys::process_wait(p, sys::after_ms(3000)).unwrap(), 42);
+        assert_eq!(unsafe { (at as *const u64).read_volatile() }, 0xabcdef);
+        sys::close(p).unwrap();
+        sys::close(mine).unwrap();
+        sys::vm_unmap(at, 4096).unwrap();
+        sys::close(memory).unwrap();
+        assert_eq!(sys::account_info(account).unwrap()[0], 0);
+        let physical = sys::system_memory_info(system).unwrap().physical_free;
+        if iteration == 0 {
+            free = physical;
+        } else {
+            assert_eq!(physical, free);
+        }
+    }
+    sys::log("rv-smoke: process IPC, handle transfer and account reclamation passed");
+    let (mine, theirs) = sys::channel_create().unwrap();
+    sys::channel_write(mine, b"F", &[]).unwrap();
+    let p = sys::spawn_in(account, image, "fault-child", Some(theirs), u64::MAX).unwrap();
+    assert_eq!(sys::process_wait(p, sys::after_ms(3000)).unwrap(), -1);
+    sys::close(p).unwrap();
+    sys::close(mine).unwrap();
+    assert_eq!(sys::account_info(account).unwrap()[0], 0);
+    sys::close(account).unwrap();
+    sys::log("rv-smoke: user fault containment and reclamation passed");
+    let base = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let source = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let sifive = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) != 0;
+    let memory = sys::mem_physical(physical, base & !4095, 4096).unwrap();
+    assert_eq!(
+        sys::vm_map(
+            memory,
+            0,
+            4096,
+            0,
+            dross_abi::vm::READ | dross_abi::vm::EXECUTE
+        ),
+        Err(Error::AccessDenied)
+    );
+    let mapped = sys::vm_map(memory, 0, 4096, 0, 3).unwrap() + base % 4096;
+    let notification = sys::notify_create().unwrap();
+    assert!(sys::irq_bind(irq_resource, source + 1, notification, 1, 0).is_err());
+    let irq = sys::irq_bind(irq_resource, source, notification, 1, 0).unwrap();
+    unsafe {
+        if sifive {
+            ((mapped + 12) as *mut u32).write_volatile(1);
+            ((mapped + 16) as *mut u32).write_volatile(2);
+        } else {
+            ((mapped + 1) as *mut u8).write_volatile(1);
+        }
+        core::arch::asm!("fence iorw, iorw");
+    }
+    sys::log("rv-smoke: UART RX ready");
+    for _ in 0..2 {
+        assert_eq!(
+            sys::notify_wait(notification, sys::after_ms(10000)).unwrap(),
+            1
+        );
+        let value = unsafe {
+            if sifive {
+                ((mapped + 4) as *const u32).read_volatile() as u8
+            } else {
+                (mapped as *const u8).read_volatile()
+            }
+        };
+        assert_eq!(value, b'Z');
+        // Disable RX IRQ while draining, then re-enable source and controller.
+        unsafe {
+            if !sifive {
+                ((mapped + 2) as *const u8).read_volatile();
+            }
+            core::arch::asm!("fence iorw, iorw");
+        }
+        sys::irq_ack(irq).unwrap();
+        sys::log("rv-smoke: UART RX received");
+    }
+    unsafe {
+        if sifive {
+            ((mapped + 16) as *mut u32).write_volatile(0);
+        } else {
+            ((mapped + 1) as *mut u8).write_volatile(0);
+        }
+        core::arch::asm!("fence iorw, iorw");
+    }
+    sys::close(irq).unwrap();
+    sys::close(notification).unwrap();
+    sys::vm_unmap(mapped & !4095, 4096).unwrap();
+    sys::close(memory).unwrap();
+    sys::log("rv-smoke: wired IRQ authority, ACK and UART RX passed");
+    sys::log("rv-smoke: PASS");
+    sys::system_exit(system, 0)
+}

@@ -248,8 +248,9 @@ impl Drop for Sleeping {
 /// Published threads by native identity, which the kernel never reuses.
 static KNOWN: Mutex<BTreeMap<u32, alloc::sync::Weak<Thread>>> = Mutex::new(BTreeMap::new());
 pub fn publish(thread: &Arc<Thread>) {
-    KNOWN.lock().insert(thread.tid, Arc::downgrade(thread));
     thread.ready.update(|v| *v = true);
+    // A known thread skips the adoption wait; publish it only once ready.
+    KNOWN.lock().insert(thread.tid, Arc::downgrade(thread));
 }
 pub fn known(tid: u32) -> Option<Arc<Thread>> {
     KNOWN.lock().get(&tid).and_then(alloc::sync::Weak::upgrade)
@@ -264,16 +265,15 @@ pub fn spawn_user(
     stack: u64,
     arg: u64,
 ) -> Result<Arc<Thread>, Error> {
-    let mut regs = [0; 22];
-    regs[17] = entry;
-    regs[20] = stack;
-    regs[9] = arg;
+    let mut frame = crate::interrupts::Frame::for_exec(entry, stack, 0);
+    frame.set_syscall_args([arg, 0, 0, 0, 0, 0]);
+    let regs = frame.words();
     spawn_with(process, cpu, regs, 0)
 }
 pub fn spawn_with(
     process: Arc<Process>,
     _cpu: u32,
-    regs: [u64; 22],
+    regs: [u64; task::REGISTER_WORDS],
     tls: u64,
 ) -> Result<Arc<Thread>, Error> {
     spawn_with_actions(process, _cpu, regs, tls, 0, 0, 0, 0)
@@ -281,7 +281,7 @@ pub fn spawn_with(
 pub fn spawn_with_actions(
     process: Arc<Process>,
     _cpu: u32,
-    regs: [u64; 22],
+    regs: [u64; task::REGISTER_WORDS],
     tls: u64,
     exit_word: u64,
     parent_tid_word: u64,
@@ -333,7 +333,7 @@ pub fn spawn_with_actions(
 }
 pub fn copy_fpu_to(_: &Thread) {} // spawn_with installed the sealed snapshot before publication.
 pub fn set_fs_base(value: u64) -> Result<(), Error> {
-    if value >= dross_abi::USER_TOP {
+    if cfg!(target_arch = "x86_64") && value >= dross_abi::USER_TOP {
         return Err(Error::InvalidArgs);
     }
     current().fs_base.store(value, Ordering::Release);

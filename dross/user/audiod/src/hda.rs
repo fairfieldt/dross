@@ -5,11 +5,11 @@ use core::sync::atomic::{Ordering, compiler_fence};
 use dross_rt::pci::{Device, DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci};
 use dross_rt::{Error, println, sys};
 
-const PCM_BYTES: usize = (crate::MAX_FRAMES * crate::FRAME_BYTES) as usize;
+const PCM_BYTES: usize = crate::pcm::SAMPLE_BYTES;
 // One second of silence after the submitted samples gives the service time to stop after BCIS.
 // No client memory is ever mapped into this DMA domain.
-const SILENCE_BYTES: usize = PCM_BYTES;
-const FORMAT: u16 = 0x11; // 48 kHz, 16 bits, 2 channels.
+const SILENCE_BYTES: usize = crate::pcm::SILENCE_BYTES;
+const FORMAT: u16 = crate::pcm::FORMAT; // 48 kHz, 16 bits, 2 channels.
 
 pub struct Hda {
     dev: Device,
@@ -19,8 +19,7 @@ pub struct Hda {
     bdl: DmaBuffer,
     samples: DmaBuffer,
     irq: IrqEvent,
-    corb_wp: u16,
-    rirb_rp: u16,
+    transport: crate::corb::Corb,
     stream: usize,
     stream_index: usize,
     codec: u8,
@@ -52,21 +51,10 @@ impl Widget {
 }
 
 // Mmio supplies a bounds-checked mapped BAR; HDA registers also need 16-bit and byte writes.
-fn r16(m: &Mmio, off: usize) -> u16 {
-    assert!(off + 2 <= m.len());
-    unsafe { m.as_ptr().add(off).cast::<u16>().read_volatile() }
-}
-fn w16(m: &Mmio, off: usize, value: u16) {
-    assert!(off + 2 <= m.len());
-    unsafe { m.as_ptr().add(off).cast::<u16>().write_volatile(value) }
-}
+use crate::corb::runtime::{read16 as r16, write16 as w16, write8 as w8};
 fn address(m: &Mmio, off: usize, value: u64) {
     m.write32(off, value as u32);
     m.write32(off + 4, (value >> 32) as u32);
-}
-fn w8(m: &Mmio, off: usize, value: u8) {
-    assert!(off < m.len());
-    unsafe { m.as_ptr().add(off).write_volatile(value) }
 }
 fn wait(mut condition: impl FnMut() -> bool, deadline: u64) -> sys::Result<()> {
     while !condition() {
@@ -178,8 +166,7 @@ impl Hda {
             bdl,
             samples,
             irq,
-            corb_wp: 0,
-            rirb_rp: 0,
+            transport: crate::corb::Corb::default(),
             stream,
             stream_index: inputs,
             codec: codecs.trailing_zeros() as u8,
@@ -206,45 +193,19 @@ impl Hda {
         if sys::clock() >= self.operation_deadline {
             return Err(Error::TimedOut);
         }
-        let command =
-            (self.codec as u32) << 28 | (nid as u32) << 20 | (verb as u32) << 8 | payload as u32;
-        let next = (self.corb_wp + 1) & 255;
-        self.rings.write32(next as usize * 4, command);
-        compiler_fence(Ordering::Release);
-        w16(&self.mmio, 0x48, next);
-        self.corb_wp = next;
         let deadline = sys::after_ms(100).min(self.operation_deadline);
-        loop {
-            if self.mmio.read8(0x5d) & 4 != 0 {
-                self.failed = true;
-                return Err(Error::NoResources);
+        let result = self.transport.execute(&mut crate::corb::runtime::RingIo { mmio: &self.mmio, rings: &self.rings },
+            self.codec,nid,verb,payload,deadline);
+        match result {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                self.failed = self.transport.failed();
+                if e == crate::corb::Error::Timeout { println!("verb timeout nid={nid:#x} verb={verb:#x} positions={:?}",self.transport.positions()); }
+                Err(match e {crate::corb::Error::Invalid=>Error::InvalidArgs,crate::corb::Error::Timeout=>Error::TimedOut,_=>Error::NoResources})
             }
-            let wp = r16(&self.mmio, 0x58) & 255;
-            while self.rirb_rp != wp {
-                self.rirb_rp = (self.rirb_rp + 1) & 255;
-                compiler_fence(Ordering::Acquire);
-                let at = 2048 + self.rirb_rp as usize * 8;
-                let value = self.rings.read32(at);
-                let ext = self.rings.read32(at + 4);
-                if ext & 0x10 == 0 && ext & 15 == self.codec as u32 {
-                    w8(&self.mmio, 0x5d, 1);
-                    return Ok(value);
-                }
-            }
-            if sys::clock() >= deadline {
-                self.failed = true;
-                println!(
-                    "verb timeout cmd={command:#x} corbrp={:#x} corbwp={:#x} rirbwp={:#x} corbsts={:#x}",
-                    r16(&self.mmio, 0x4a),
-                    r16(&self.mmio, 0x48),
-                    r16(&self.mmio, 0x58),
-                    self.mmio.read8(0x4d)
-                );
-                return Err(Error::TimedOut);
-            }
-            sys::yield_now();
         }
     }
+
     fn parameter(&mut self, nid: u8, p: u16) -> sys::Result<u32> {
         self.verb(nid, 0xf00, p)
     }
@@ -540,21 +501,15 @@ impl Hda {
         self.operation_deadline = deadline;
         self.stop_stream()?;
         self.select_outputs()?;
-        self.bdl.write32(0, self.samples.iova as u32);
-        self.bdl.write32(4, (self.samples.iova >> 32) as u32);
-        self.bdl.write32(8, length as u32);
-        self.bdl.write32(12, 1);
-        let silence = self.samples.iova + PCM_BYTES as u64;
-        self.bdl.write32(16, silence as u32);
-        self.bdl.write32(20, (silence >> 32) as u32);
-        let drain = 19_200usize; // 100 ms silence drains the converter and host backend before stopping.
-        self.bdl.write32(24, drain as u32);
-        self.bdl.write32(28, 1);
-        let guard = silence + drain as u64;
-        self.bdl.write32(32, guard as u32);
-        self.bdl.write32(36, (guard >> 32) as u32);
-        self.bdl.write32(40, (SILENCE_BYTES - drain) as u32);
-        self.bdl.write32(44, 0);
+        let layout=crate::pcm::layout(self.samples.iova,frames).ok_or(Error::InvalidArgs)?;
+        for (i,descriptor) in layout.descriptors.iter().enumerate() {
+            let at=i*16;
+            self.bdl.write32(at,descriptor.address as u32);
+            self.bdl.write32(at+4,(descriptor.address>>32)as u32);
+            self.bdl.write32(at+8,descriptor.bytes);
+            self.bdl.write32(at+12,descriptor.interrupt as u32);
+        }
+        let drain=crate::pcm::DRAIN_BYTES;
         let s = self.stream;
         w8(&self.mmio, s, 1);
         wait(|| self.mmio.read8(s) & 1 != 0, sys::after_ms(100))?;

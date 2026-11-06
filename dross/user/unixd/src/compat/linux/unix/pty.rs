@@ -13,8 +13,8 @@ struct Buffers {
     master: bool,
     slaves: usize,
     locked: bool,
-    attrs: [u8; 36],
-    size: [u8; 8],
+    attrs: [u8; super::super::abi::KERNEL_TERMIOS_BYTES],
+    size: [u8; super::super::abi::WINSIZE_BYTES],
     fg: u32,
     session: u32,
 }
@@ -32,7 +32,7 @@ fn flag(s: &Buffers, at: usize) -> u32 {
 }
 impl Pty {
     fn new(id: u32, uid: u32) -> Result<Self, Errno> {
-        let mut attrs = [0; 36];
+        let mut attrs = [0; super::super::abi::KERNEL_TERMIOS_BYTES];
         attrs[..4].copy_from_slice(&0x100u32.to_le_bytes());
         attrs[4..8].copy_from_slice(&5u32.to_le_bytes());
         attrs[8..12].copy_from_slice(&0xbfu32.to_le_bytes());
@@ -281,7 +281,7 @@ impl End {
         match request {
             0x5401 => write_user(p, arg, &self.pty.buffers.with(|s| s.attrs)).map(|_| 0),
             0x5402..=0x5404 => {
-                let attrs = read_user(p, arg, 36)?;
+                let attrs = read_user(p, arg, super::super::abi::KERNEL_TERMIOS_BYTES as u64)?;
                 self.pty.buffers.update(|s| {
                     s.attrs.copy_from_slice(&attrs);
                     if request == 0x5404 {
@@ -302,7 +302,7 @@ impl End {
             }
             0x5413 => write_user(p, arg, &self.pty.buffers.with(|s| s.size)).map(|_| 0),
             0x5414 => {
-                let size = read_user(p, arg, 8)?;
+                let size = read_user(p, arg, super::super::abi::WINSIZE_BYTES as u64)?;
                 let fg = self.pty.buffers.update(|s| {
                     s.size.copy_from_slice(&size);
                     s.fg

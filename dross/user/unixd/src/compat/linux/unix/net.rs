@@ -384,11 +384,11 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             Ok(data.len() as u64)
         }
         46 => {
-            let hdr = read_user(p, a[1], 56)?;
-            let u = |at| u64::from_le_bytes(hdr[at..at + 8].try_into().unwrap());
-            let data = gather_at_most(p, &read_iov(p, u(16), u(24))?, 60 * 1024)?;
-            if socket.datagram && u(0) != 0 {
-                let destination = address(p, u(0), u(8) & 0xffff_ffff)?;
+            let bytes = read_user(p, a[1], super::super::abi::MSGHDR_BYTES as u64)?;
+            let header = super::super::abi::MessageHeader::decode(&bytes).ok_or(EINVAL)?;
+            let data = gather_at_most(p, &read_iov(p, header.iov, header.iov_len)?, 60 * 1024)?;
+            if socket.datagram && header.name != 0 {
+                let destination = address(p, header.name, header.name_len as u64)?;
                 return socket
                     .send_to(&destination, &data, nb || a[2] & 0x40 != 0)
                     .map(|n| n as u64);
@@ -398,9 +398,9 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 .map(|n| n as u64)
         }
         47 => {
-            let hdr = read_user(p, a[1], 56)?;
-            let u = |at| u64::from_le_bytes(hdr[at..at + 8].try_into().unwrap());
-            let iov = read_iov(p, u(16), u(24))?;
+            let bytes = read_user(p, a[1], super::super::abi::MSGHDR_BYTES as u64)?;
+            let header = super::super::abi::MessageHeader::decode(&bytes).ok_or(EINVAL)?;
+            let iov = read_iov(p, header.iov, header.iov_len)?;
             let capacity = iov
                 .iter()
                 .try_fold(0u64, |sum, &(_, len)| sum.checked_add(len))
@@ -415,7 +415,7 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     nb || a[2] & 0x40 != 0,
                     a[2] & 2 != 0,
                 )?;
-                address_out(p, u(0), a[1] + 8, &from)?;
+                address_out(p, header.name, a[1] + 8, &from)?;
                 write_user(p, a[1] + 40, &0u64.to_le_bytes())?;
                 write_user(p, a[1] + 48, &0u32.to_le_bytes())?;
                 return scatter(p, &iov, &data).map(|n| n as u64);

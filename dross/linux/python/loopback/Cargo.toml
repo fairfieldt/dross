@@ -1,0 +1,10 @@
+[package]
+name = "python-link"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[dependencies]
+dross-rt = { path = "../../../user/rt", features = ["runtime"] }
+dross-ethernet = { package = "oscar-ethernet", path = "../../../unix/ethernet" }
+[profile.release]
+panic = "abort"

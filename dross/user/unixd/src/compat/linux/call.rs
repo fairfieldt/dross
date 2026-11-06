@@ -1,11 +1,11 @@
 //! A private stopped-caller capability. Every memory/context operation is scoped
 //! to this channel; the server never dereferences a guest virtual address.
+use crate::compat::lock::Mutex;
 use crate::{control::Execution, interrupts::Frame, process::Process};
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use dross_abi::{Error, personality as wire, rights};
 use dross_rt::{Handle, sys};
-use crate::compat::lock::Mutex;
 
 struct Owned(Handle);
 impl Drop for Owned {
@@ -56,8 +56,12 @@ impl Call {
     pub fn completed(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
-    pub fn replacing(&self) -> bool { self.state.lock().replacement.is_some() }
-    pub fn replaced(&self) -> bool { self.replacement_committed.load(Ordering::Acquire) }
+    pub fn replacing(&self) -> bool {
+        self.state.lock().replacement.is_some()
+    }
+    pub fn replaced(&self) -> bool {
+        self.replacement_committed.load(Ordering::Acquire)
+    }
     fn check_live(&self) -> Result<(), i64> {
         if self.completed() { Err(-5) } else { Ok(()) }
     }
@@ -73,14 +77,35 @@ impl Call {
         if let Some(process) = &state.replacement {
             output.resize(length as usize, 0);
             for (index, chunk) in output.chunks_mut(wire::MAX_COPY).enumerate() {
-                sys::raw(dross_abi::sys::PROCESS_READ, [process.0.0 as u64, address+(index*wire::MAX_COPY) as u64, chunk.as_mut_ptr() as u64, chunk.len() as u64,0,0]).map_err(|_|-14)?;
+                sys::raw(
+                    dross_abi::sys::PROCESS_READ,
+                    [
+                        process.0.0 as u64,
+                        address + (index * wire::MAX_COPY) as u64,
+                        chunk.as_mut_ptr() as u64,
+                        chunk.len() as u64,
+                        0,
+                        0,
+                    ],
+                )
+                .map_err(|_| -14)?;
             }
             return Ok(output);
         }
         output.resize(length as usize, 0);
         for (index, chunk) in output.chunks_mut(wire::MAX_COPY).enumerate() {
             let at = address + (index * wire::MAX_COPY) as u64;
-            match sys::raw(dross_abi::sys::PERSONALITY_READ, [self.reply().0 as u64, at, chunk.as_mut_ptr() as u64, chunk.len() as u64, 0, 0]) {
+            match sys::raw(
+                dross_abi::sys::PERSONALITY_READ,
+                [
+                    self.reply().0 as u64,
+                    at,
+                    chunk.as_mut_ptr() as u64,
+                    chunk.len() as u64,
+                    0,
+                    0,
+                ],
+            ) {
                 Ok(_) => {}
                 Err(Error::WrongType) => self.read_through_caller(at, chunk)?,
                 Err(error) => return Err(copy_status(error)),
@@ -121,13 +146,34 @@ impl Call {
         self.check_live()?;
         if let Some(process) = &state.replacement {
             for (index, chunk) in bytes.chunks(wire::MAX_COPY).enumerate() {
-                sys::raw(dross_abi::sys::PROCESS_WRITE, [process.0.0 as u64,address+(index*wire::MAX_COPY) as u64,chunk.as_ptr() as u64,chunk.len() as u64,0,0]).map_err(|_|-14)?;
+                sys::raw(
+                    dross_abi::sys::PROCESS_WRITE,
+                    [
+                        process.0.0 as u64,
+                        address + (index * wire::MAX_COPY) as u64,
+                        chunk.as_ptr() as u64,
+                        chunk.len() as u64,
+                        0,
+                        0,
+                    ],
+                )
+                .map_err(|_| -14)?;
             }
             return Ok(());
         }
         for (index, chunk) in bytes.chunks(wire::MAX_COPY).enumerate() {
             let at = address + (index * wire::MAX_COPY) as u64;
-            match sys::raw(dross_abi::sys::PERSONALITY_WRITE, [self.reply().0 as u64, at, chunk.as_ptr() as u64, chunk.len() as u64, 0, 0]) {
+            match sys::raw(
+                dross_abi::sys::PERSONALITY_WRITE,
+                [
+                    self.reply().0 as u64,
+                    at,
+                    chunk.as_ptr() as u64,
+                    chunk.len() as u64,
+                    0,
+                    0,
+                ],
+            ) {
                 Ok(_) => {}
                 Err(Error::WrongType) => self.write_through_caller(at, chunk)?,
                 Err(error) => return Err(copy_status(error)),
@@ -157,7 +203,7 @@ impl Call {
         if state.captured.is_none() {
             sys::channel_write(self.reply(), &wire::header(wire::CAPTURE, 0, 0, 0), &[])
                 .map_err(|_| -5)?;
-            let mut bytes = [0; 8 + 23 * 8];
+            let mut bytes = [0; 8 + dross_abi::task::CONTEXT_BYTES];
             let mut handles = [Handle(0); 4];
             let (n, nh) = sys::channel_read(self.reply(), &mut bytes, &mut handles, u64::MAX)
                 .map_err(|_| -5)?;
@@ -168,25 +214,18 @@ impl Call {
             {
                 return Err(-5);
             }
-            let mut words = [0; 23];
+            let mut words = [0; dross_abi::task::CONTEXT_WORDS];
             for (word, bytes) in words.iter_mut().zip(bytes[8..].chunks_exact(8)) {
                 *word = u64::from_le_bytes(bytes.try_into().unwrap());
             }
-            let mut frame = Frame::default();
-            // SAFETY: local initialized repr(C) Frame is exactly 22 u64 words.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    words.as_ptr(),
-                    &mut frame as *mut Frame as *mut u64,
-                    22,
-                );
-            }
+            let frame =
+                Frame::from_words(words[..dross_abi::task::REGISTER_WORDS].try_into().unwrap());
             let execution = owned.remove(0);
             let raw = execution.0;
             core::mem::forget(execution);
             state.captured = Some(Captured {
                 frame,
-                tls: words[22],
+                tls: words[dross_abi::task::REGISTER_WORDS],
                 execution: Arc::new(Execution::adopt(raw)),
                 process: owned.remove(0),
                 thread: owned.remove(0),
@@ -245,9 +284,14 @@ impl Call {
     ) -> Result<(), i64> {
         let _guard = self.state.lock();
         self.check_live()?;
-        let mut message = wire::header(operation, u64::from(operation == wire::REPLACE), 0, 23 * 8).to_vec();
-        // SAFETY: initialized local repr(C) Frame, exactly 22 u64 words.
-        let words = unsafe { core::slice::from_raw_parts(frame as *const Frame as *const u64, 22) };
+        let mut message = wire::header(
+            operation,
+            u64::from(operation == wire::REPLACE),
+            0,
+            dross_abi::task::CONTEXT_BYTES as u64,
+        )
+        .to_vec();
+        let words = frame.words();
         for word in words {
             message.extend_from_slice(&word.to_le_bytes());
         }
@@ -280,9 +324,12 @@ impl Call {
             return Err(-5);
         }
         if operation == wire::REPLACE {
-            let mut status = [0;8];
-            let (count, handles) = sys::channel_read(self.reply(), &mut status, &mut [], u64::MAX).map_err(|_|-5)?;
-            if count != 8 || handles != 0 || i64::from_le_bytes(status) != 0 { return Err(-5); }
+            let mut status = [0; 8];
+            let (count, handles) =
+                sys::channel_read(self.reply(), &mut status, &mut [], u64::MAX).map_err(|_| -5)?;
+            if count != 8 || handles != 0 || i64::from_le_bytes(status) != 0 {
+                return Err(-5);
+            }
             self.replacement_committed.store(true, Ordering::Release);
         }
         self.finished.store(true, Ordering::Release);

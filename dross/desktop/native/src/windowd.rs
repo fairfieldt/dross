@@ -222,7 +222,14 @@ fn read_text(memory: Handle, len: u32) -> Option<Vec<u8>> {
     if len == 0 {
         return Some(text);
     }
-    let at = sys::vm_map(memory, 0, len.next_multiple_of(4096), 0, dross_abi::vm::READ).ok()?;
+    let at = sys::vm_map(
+        memory,
+        0,
+        len.next_multiple_of(4096),
+        0,
+        dross_abi::vm::READ,
+    )
+    .ok()?;
     for i in 0..len {
         // SAFETY: inside the mapping just made; volatile because the client can write it at any moment.
         text.push(unsafe { ((at + i) as *const u8).read_volatile() });
@@ -237,7 +244,13 @@ fn memory_with(text: &[u8]) -> Option<Handle> {
     }
     let size = (text.len() as u64).next_multiple_of(4096);
     let memory = sys::mem_create(size, 0).ok()?;
-    let Ok(at) = sys::vm_map(memory, 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE) else {
+    let Ok(at) = sys::vm_map(
+        memory,
+        0,
+        size,
+        0,
+        dross_abi::vm::READ | dross_abi::vm::WRITE,
+    ) else {
         let _ = sys::close(memory);
         return None;
     };
@@ -256,7 +269,12 @@ const LAUNCHER_BIT: u64 = 62;
 const MAX_CONNECTIONS: usize = 32;
 
 /// Adds a client on this channel, unless there are too many, and then closes it.
-fn connect(connections: &mut Vec<Connection>, next: &mut Client, notify: Handle, channel: Handle) -> bool {
+fn connect(
+    connections: &mut Vec<Connection>,
+    next: &mut Client,
+    notify: Handle,
+    channel: Handle,
+) -> bool {
     let id = *next;
     *next += 1;
     let live = connections.iter().filter(|c| !c.dead).count();
@@ -308,6 +326,9 @@ impl SeatInput {
 }
 
 pub struct Display {
+    present: Option<Handle>,
+    offset: u64,
+    bytes: u64,
     at: *mut u32,
     stride: usize,
     rgb: bool,
@@ -322,6 +343,7 @@ impl Display {
     pub fn present_damage(&mut self, canvas: &Canvas, damage: &[Rect]) {
         let width = canvas.width() as usize;
         let pixels = canvas.pixels();
+        dross_rt::io::device_fence();
         for rect in damage {
             let rect = rect.intersect(canvas.bounds());
             for y in rect.y as usize..rect.y as usize + rect.h as usize {
@@ -342,10 +364,49 @@ impl Display {
                 }
             }
         }
+        dross_rt::io::device_fence();
+        if self.present.is_some() {
+            let ranges = crate::present::damage_ranges(
+                damage,
+                canvas.width(),
+                canvas.height(),
+                self.stride as u64,
+                self.offset,
+                self.bytes,
+            )
+            .expect("staging damage bounds");
+            self.submit(ranges);
+        }
+    }
+    fn submit(&self, ranges: Vec<crate::present::Range>) {
+        let Some(channel) = self.present else {
+            return;
+        };
+        if ranges.is_empty() {
+            return;
+        }
+        let mut request = [0; crate::present::MAX_REQUEST];
+        let n = crate::present::encode(&crate::present::Request::Present(ranges), &mut request)
+            .unwrap();
+        sys::channel_write(channel, &request[..n], &[]).expect("present request");
+        let mut response = [0; 8];
+        let (n, handles) = sys::channel_read(channel, &mut response, &mut [], sys::after_ms(2000))
+            .expect("bounded present completion");
+        assert_eq!((n, handles), (8, 0));
+        assert_eq!(
+            u32::from_le_bytes(response[..4].try_into().unwrap()),
+            crate::present::MAGIC
+        );
+        assert_eq!(
+            i32::from_le_bytes(response[4..].try_into().unwrap()),
+            0,
+            "GPU present completion"
+        );
     }
     pub fn present_pixels(&mut self, pixels: &[u32], width: u32) {
         assert_eq!(width, self.width);
         assert_eq!(pixels.len(), self.width as usize * self.height as usize);
+        dross_rt::io::device_fence();
         for (y, line) in pixels.chunks(width as usize).enumerate() {
             for (x, &pixel) in line.iter().enumerate() {
                 let pixel = if self.rgb {
@@ -359,6 +420,19 @@ impl Display {
                     self.at.add(y * self.stride + x).write_volatile(pixel);
                 }
             }
+        }
+        dross_rt::io::device_fence();
+        if self.present.is_some() {
+            let ranges = crate::present::damage_ranges(
+                &[Rect::new(0, 0, self.width, self.height)],
+                self.width,
+                self.height,
+                self.stride as u64,
+                self.offset,
+                self.bytes,
+            )
+            .expect("staging frame bounds");
+            self.submit(ranges);
         }
     }
 }
@@ -375,7 +449,11 @@ pub fn run_with(
     mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
 ) -> i32 {
     run_common(b, total_pixels, None, move |server, display| {
-        if server.is_dirty() { render(server, display) } else { Ok(()) }
+        if server.is_dirty() {
+            render(server, display)
+        } else {
+            Ok(())
+        }
     })
 }
 /// A compositor may use logical window coordinates independent of a rotated
@@ -387,7 +465,11 @@ pub fn run_with_dimensions(
     mut render: impl FnMut(&mut Server, &mut Display) -> Result<(), Error>,
 ) -> i32 {
     run_common(b, total_pixels, Some(logical), move |server, display| {
-        if server.is_dirty() { render(server, display) } else { Ok(()) }
+        if server.is_dirty() {
+            render(server, display)
+        } else {
+            Ok(())
+        }
     })
 }
 /// Private compositor lifecycle adapter. The step runs once per event-loop
@@ -448,6 +530,9 @@ fn run_common(
     )
     .expect("map framebuffer");
     let mut display = Display {
+        present: b.handle("present"),
+        offset,
+        bytes: len,
         at: (at + offset) as *mut u32,
         stride: stride as usize,
         rgb,
@@ -547,7 +632,8 @@ fn run_common(
             }
             for _ in 0..8 {
                 let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-                let received = sys::channel_read(connections[i].channel, &mut bytes, &mut handles, 0);
+                let received =
+                    sys::channel_read(connections[i].channel, &mut bytes, &mut handles, 0);
                 // Only an offer brings a capability, the memory holding its text, and a new connection its channel.
                 let offer = received.as_ref().ok().and_then(|(n, count)| {
                     let packet = Packet::decode(&bytes[..*n]);
@@ -591,9 +677,12 @@ fn run_common(
                                         .min_by_key(|s| s.generation)
                                         .ok_or(Fault::Ownership)
                                         .and_then(|surface| {
-                                            server.present_shared(id, p.window, p.serial, |pixels| {
-                                                surface.read(pixels)
-                                            })
+                                            server.present_shared(
+                                                id,
+                                                p.window,
+                                                p.serial,
+                                                |pixels| surface.read(pixels),
+                                            )
                                         });
                                     match result {
                                         Ok(d) => vec![d],
@@ -603,7 +692,9 @@ fn run_common(
                                 Message::PresentConfigured { generation } => {
                                     let result = surfaces
                                         .iter()
-                                        .find(|s| s.window == p.window && s.generation == generation)
+                                        .find(|s| {
+                                            s.window == p.window && s.generation == generation
+                                        })
                                         .ok_or(Fault::Ownership)
                                         .and_then(|surface| {
                                             server.present_configured(
@@ -635,7 +726,13 @@ fn run_common(
                                 Message::Connect { over } => {
                                     // A refusal closes the channel, which the program sees as no window.
                                     let new = next_connection;
-                                    if connect(&mut connections, &mut next_connection, notify, handles[0]) && over {
+                                    if connect(
+                                        &mut connections,
+                                        &mut next_connection,
+                                        notify,
+                                        handles[0],
+                                    ) && over
+                                    {
                                         server.open_over(id, p.window, new);
                                     }
                                     Vec::new()

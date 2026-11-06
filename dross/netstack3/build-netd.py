@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the userspace network service with its pinned Netstack3 toolchain."""
 import os
+import argparse
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,18 +11,25 @@ HERE = Path(__file__).resolve().parent
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--arch', choices=['x86_64', 'riscv64'], default='x86_64')
+    args = parser.parse_args()
+    target = 'riscv64gc-unknown-none-elf' if args.arch == 'riscv64' else 'x86_64-unknown-none'
     if os.environ.get('RUSTFLAGS') or os.environ.get('CARGO_ENCODED_RUSTFLAGS'):
         raise SystemExit('Unset RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS to use the target config')
     subprocess.run([sys.executable, HERE / 'prepare.py'], cwd=HERE, check=True)
-    build = HERE / 'target/service-build'
+    build = HERE / 'target/service-build' if args.arch == 'x86_64' else HERE / 'target/service-build' / args.arch
     environment = dict(os.environ, CARGO_TARGET_DIR=str(build))
     subprocess.run(['cargo', 'build', '--locked', '-p', 'oscar-netd',
-                    '--target', 'x86_64-unknown-none', '--release'],
+                    '--target', target, '--release'],
                    cwd=HERE, env=environment, check=True)
-    destination = HERE.parent / 'unix/target/native/x86_64-unknown-none/release'
+    out = HERE.parent / 'unix/target'
+    if args.arch != 'x86_64':
+        out = out / args.arch
+    destination = out / 'native' / target / 'release'
     destination.mkdir(parents=True, exist_ok=True)
     for name in ['unix-netd', 'native-net-test']:
-        shutil.copy2(build / 'x86_64-unknown-none/release' / name, destination / name)
+        shutil.copy2(build / target / 'release' / name, destination / name)
 
 
 if __name__ == '__main__':

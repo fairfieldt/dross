@@ -10,7 +10,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::arch::global_asm;
+use crate::arch;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use dross_abi::Error;
@@ -18,7 +18,7 @@ use spin::{Mutex, MutexGuard};
 
 use crate::cpu::{self, PerCpu};
 use crate::process::Process;
-use crate::{apic, interrupts, mem, time};
+use crate::{platform, mem, time};
 
 /// Debug builds take a lot of stack in the system call paths: 64 KiB of it left a few hundred bytes to spare when
 /// mapping memory. Optimized builds use far less.
@@ -63,10 +63,12 @@ pub struct Thread {
     pub exited: WaitCell<bool>,
     user_stack: Mutex<Option<UserStack>>,
     kernel_charge: Mutex<Option<crate::account::Charge>>,
-    /// How long this thread has run, as of its last switch (TSC).
+    /// How long this thread has run, as of its last switch (platform ticks).
     pub cpu_tsc: AtomicU64,
-    /// The user FS base (thread-local storage), loaded at every switch.
+    /// User TLS base; RV64 live TP is observed at each user trap.
     pub fs_base: AtomicU64,
+    #[cfg(target_arch = "riscv64")]
+    pending_tls: Mutex<Option<u64>>,
     /// Optional user word zeroed and woken when the thread exits.
     pub clear_tid: AtomicU64,
     /// None for the idle threads.
@@ -113,6 +115,7 @@ impl Thread {
     pub fn kill(self: &Arc<Self>) {
         self.killed.store(true, Ordering::Release);
         wake(self);
+        kick(self);
     }
 
     /// Called only after this thread has stopped executing on its stack. Handles
@@ -147,7 +150,7 @@ struct RunQueue {
     current: Option<Arc<Thread>>,
     idle: Option<Arc<Thread>>,
     queue: VecDeque<Arc<Thread>>,
-    /// Sleeping threads with a deadline (TSC), unordered: few at a time.
+    /// Sleeping threads with a deadline (platform ticks), unordered: few at a time.
     timers: Vec<(u64, Arc<Thread>)>,
     object_timers: [Option<ObjectTimer>; dross_abi::TIMER_LIMIT],
     /// A thread that exited on this CPU, freed once the CPU is off its stack.
@@ -160,11 +163,11 @@ struct RunQueue {
 pub struct Cpu {
     rq: Mutex<RunQueue>,
     need_resched: AtomicBool,
-    /// When the timer last asked for a reschedule (TSC; 0 once served), to report long non-preemptible stretches.
+    /// When the timer last asked for a reschedule (platform ticks; 0 once served), to report long non-preemptible stretches.
     resched_at: AtomicU64,
     /// The last system call entered on this CPU (for that report).
     pub last_syscall: AtomicU64,
-    /// Time threads have run here, and when that was last counted (TSC).
+    /// Time threads have run here, and when that was last counted (platform ticks).
     busy: AtomicU64,
     counted: AtomicU64,
     /// Set by another CPU asking this one to flush its TLB.
@@ -242,7 +245,7 @@ pub fn audit_test() {
         let process = Process::new_in("partial-thread", account.clone()).unwrap();
         FAIL_SPAWN.store(step, Ordering::Relaxed);
         assert!(matches!(
-            spawn_owned(process.clone(), 0, 0, 0, 4096),
+            spawn_owned(process.clone(), 0, 0x400000, 0, 4096),
             Err(Error::NoMemory)
         ));
         FAIL_SPAWN.store(-1, Ordering::Relaxed);
@@ -251,7 +254,7 @@ pub fn audit_test() {
         // Actual successful publication/join is checked by the native selftest.
         process.kill(0);
         assert!(matches!(
-            spawn_owned(process.clone(), 0, 0, 0, 4096),
+            spawn_owned(process.clone(), 0, 0x400000, 0, 4096),
             Err(Error::PeerClosed)
         ));
         drop(process);
@@ -262,7 +265,7 @@ pub fn audit_test() {
     let process = Process::new("stopped-thread-publication").unwrap();
     process.kill(0);
     assert!(matches!(
-        spawn_user(process, 0, 0, 0, 0),
+        spawn_user(process, 0, 0x400000, 0, 0),
         Err(Error::PeerClosed)
     ));
     crate::println!("sched: stopped process rejects thread publication");
@@ -280,6 +283,8 @@ pub fn init_cpu() {
         kernel_charge: Mutex::new(None),
         cpu_tsc: AtomicU64::new(0),
         fs_base: AtomicU64::new(0),
+        #[cfg(target_arch = "riscv64")]
+        pending_tls: Mutex::new(None),
         clear_tid: AtomicU64::new(0),
         process: None,
         cpu: pc.index,
@@ -294,44 +299,7 @@ pub fn init_cpu() {
     let mut rq = pc.sched.rq.lock();
     rq.current = Some(idle.clone());
     rq.idle = Some(idle);
-    rq.cr3 = x86_64::registers::control::Cr3::read()
-        .0
-        .start_address()
-        .as_u64();
-}
-
-global_asm!(
-    r#"
-.global switch_stack
-// switch_stack(save: *mut u64 (rdi), next: u64 (rsi))
-switch_stack:
-    push rbp
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    mov [rdi], rsp
-    mov rsp, rsi
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    pop rbp
-    ret
-
-// A new thread's first switch returns here, with rsp at its user frame.
-.global thread_start
-thread_start:
-    call after_switch
-    jmp isr_return
-"#
-);
-
-unsafe extern "C" {
-    fn switch_stack(save: *mut u64, next: u64);
-    fn thread_start();
+    rq.cr3 = arch::page_root();
 }
 
 /// Creates a user thread of `process` on `cpu`, starting at `rip` with `rsp` and `arg` in rdi, and makes it
@@ -343,10 +311,7 @@ pub fn spawn_user(
     rsp: u64,
     arg: u64,
 ) -> Result<Arc<Thread>, Error> {
-    let mut regs = [0u64; 22];
-    regs[9] = arg;
-    regs[17] = rip;
-    regs[20] = rsp;
+    let regs = arch::user_registers(rip, rsp, arg);
     spawn_with(process, cpu_index, regs, 0)
 }
 
@@ -381,10 +346,7 @@ pub fn spawn_owned(
         base,
         len: size,
     };
-    let mut regs = [0u64; 22];
-    regs[9] = arg;
-    regs[17] = entry;
-    regs[20] = base + size - 8;
+    let regs = arch::user_registers(entry, arch::entry_stack(base + size), arg);
     spawn_with_stack(process, cpu_index, regs, 0, Some(stack), None, None)
 }
 
@@ -393,7 +355,7 @@ pub fn spawn_owned(
 pub fn spawn_with(
     process: Arc<Process>,
     cpu_index: u32,
-    regs: [u64; 22],
+    regs: arch::UserRegisters,
     fs_base: u64,
 ) -> Result<Arc<Thread>, Error> {
     spawn_with_stack(process, cpu_index, regs, fs_base, None, None, None)
@@ -401,7 +363,7 @@ pub fn spawn_with(
 pub fn spawn_with_actions(
     process: Arc<Process>,
     cpu_index: u32,
-    regs: [u64; 22],
+    regs: arch::UserRegisters,
     fs_base: u64,
     actions: Option<dross_abi::task::StartupActions>,
 ) -> Result<Arc<Thread>, Error> {
@@ -410,7 +372,7 @@ pub fn spawn_with_actions(
 pub fn spawn_snapshot(
     process: Arc<Process>,
     cpu_index: u32,
-    regs: [u64; 22],
+    regs: arch::UserRegisters,
     fs_base: u64,
     actions: Option<dross_abi::task::StartupActions>,
     snapshot: &crate::control::Execution,
@@ -428,12 +390,14 @@ pub fn spawn_snapshot(
 fn spawn_with_stack(
     process: Arc<Process>,
     cpu_index: u32,
-    mut regs: [u64; 22],
+    mut regs: arch::UserRegisters,
     fs_base: u64,
     user_stack: Option<UserStack>,
     actions: Option<dross_abi::task::StartupActions>,
     snapshot: Option<&crate::control::Execution>,
 ) -> Result<Arc<Thread>, Error> {
+    arch::validate_registers(&regs, fs_base)?;
+    arch::sanitize_registers(&mut regs, fs_base);
     let _construction = process.construction()?;
     let actions = actions.unwrap_or_default();
     if actions.flags & !3 != 0 || actions.exit_word >= dross_abi::USER_TOP {
@@ -464,26 +428,12 @@ fn spawn_with_stack(
             return Err(e);
         }
     };
-    // The state a new thread starts with: x87 and SSE in their initial state (XSTATE_BV 0), except that XRSTOR
-    // always loads MXCSR from memory, so it must hold the default (all exceptions masked), not zero.
-    // SAFETY: the fresh XSAVE page.
-    unsafe {
-        (xsave as *mut u16).write(0x037f);
-        ((xsave + 24) as *mut u32).write(0x1f80);
-    }
+    // SAFETY: fresh zeroed pages owned by the unpublished thread.
+    unsafe { arch::init_extended(xsave); }
     let top = kstack + (KSTACK_PAGES * 4096) as u64;
-    regs[15] = 0x100; // vector: not an exception
-    regs[16] = 0;
-    regs[18] = cpu::USER_CODE as u64;
-    regs[19] = 0x202; // IF
-    regs[21] = cpu::USER_DATA as u64;
-    // The user frame, then switch_stack's six registers and its return address.
-    let frame = top - (regs.len() * 8) as u64;
-    // SAFETY: inside the fresh stack.
-    unsafe {
-        core::ptr::copy_nonoverlapping(regs.as_ptr(), frame as *mut u64, regs.len());
-        let sw = (frame - 7 * 8) as *mut u64;
-        sw.add(6).write(thread_start as *const () as u64);
+    let initial_sp = unsafe { arch::prepare_stack(top, regs) };
+    if let Some(snapshot) = snapshot {
+        unsafe { arch::install_initial_extended(top, snapshot.bytes()); }
     }
     let t = Arc::new(Thread {
         upcall: AtomicBool::new(false),
@@ -494,11 +444,13 @@ fn spawn_with_stack(
         kernel_charge: Mutex::new(Some(kernel_charge)),
         cpu_tsc: AtomicU64::new(0),
         fs_base: AtomicU64::new(fs_base),
+        #[cfg(target_arch = "riscv64")]
+        pending_tls: Mutex::new(None),
         clear_tid: AtomicU64::new(actions.exit_word),
         process: Some(process.clone()),
         cpu: cpu_index,
         kstack: AtomicU64::new(kstack),
-        ksp: UnsafeCell::new(frame - 7 * 8),
+        ksp: UnsafeCell::new(initial_sp),
         state: AtomicU8::new(State::Blocked as u8),
         killed: AtomicBool::new(false),
         xsave: AtomicU64::new(xsave),
@@ -543,11 +495,49 @@ fn spawn_with_stack(
 
 static NEXT_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(100);
 
-/// Sets the current thread's FS base (Linux `arch_prctl(ARCH_SET_FS)`).
+/// Records current user TLS alongside an architecture-specific context update.
 pub fn set_fs_base(v: u64) {
     current().fs_base.store(v, Ordering::Relaxed);
     // SAFETY: IA32_FS_BASE; user code reads it through FS.
-    unsafe { cpu::wrmsr(0xc000_0100, v) };
+    arch::set_tls(v);
+}
+
+/// Request a TLS update even if the target is currently running in user mode.
+pub fn set_thread_tls(thread: &Arc<Thread>, value: u64) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Serialize the requested value with trap observations: user TP can
+        // change without a syscall and must not overwrite a pending update.
+        let mut pending = thread.pending_tls.lock();
+        *pending = Some(value);
+        thread.fs_base.store(value, Ordering::Release);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        thread.fs_base.store(value, Ordering::Release);
+        if Arc::ptr_eq(thread, &current()) {
+            arch::set_tls(value);
+        }
+    }
+    kick(thread);
+}
+
+#[cfg(target_arch = "riscv64")]
+pub fn observe_user_tls(observed: u64) {
+    let thread = current();
+    let pending = thread.pending_tls.lock();
+    if pending.is_none() {
+        thread.fs_base.store(observed, Ordering::Release);
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+pub fn return_user_tls(observed: u64) -> u64 {
+    let thread = current();
+    let mut pending = thread.pending_tls.lock();
+    let value = pending.take().unwrap_or(observed);
+    thread.fs_base.store(value, Ordering::Release);
+    value
 }
 
 /// User threads living on each CPU.
@@ -581,17 +571,18 @@ pub fn wake(t: &Arc<Thread>) {
             if t.cpu == cpu::this().index {
                 pc.sched.need_resched.store(true, Ordering::Release);
             } else {
-                apic::send_ipi(pc.apic_id, interrupts::RESCHED as u64);
+                platform::reschedule(pc.index);
             }
         }
         _ => {}
     }
 }
 
-/// Gets a thread running on another CPU back into the kernel, where it looks for signals. One on this CPU is here already.
+/// Interrupt a remote running thread so it observes termination or pending signals.
+/// A thread on this CPU has already entered the kernel.
 pub fn kick(t: &Arc<Thread>) {
     if t.cpu != cpu::this().index && t.state() == State::Running {
-        apic::send_ipi(cpu_of(t).apic_id, interrupts::RESCHED as u64);
+        platform::reschedule(t.cpu);
     }
 }
 
@@ -662,9 +653,9 @@ pub fn request_resched() {
 /// The timer fired: wake expired sleepers; the time slice may be over.
 pub fn timer_interrupt() {
     let pc = cpu::this();
-    let now = cpu::rdtsc();
+    let now = platform::ticks();
     // Bound each interrupt and allocate no temporary expiry list. Remaining due
-    // work keeps the APIC deadline armed for the next interrupt.
+    // work keeps the timer deadline armed for the next interrupt.
     for _ in 0..32 {
         let due = {
             let mut rq = pc.sched.rq.lock();
@@ -704,7 +695,7 @@ pub fn timer_interrupt() {
 }
 
 /// Picks the next thread on this CPU and switches to it.
-/// How long threads have run on a CPU (TSC).
+/// How long threads have run on a CPU (platform ticks).
 pub fn busy_tsc(index: usize) -> u64 {
     cpu::get(index).map_or(0, |pc| pc.sched.busy.load(Ordering::Relaxed))
 }
@@ -715,7 +706,7 @@ pub fn schedule() {
     let mut rq = pc.sched.rq.lock();
     let cur = rq.current.clone().expect("no current thread");
     let is_idle = cur.process.is_none();
-    let now = cpu::rdtsc();
+    let now = platform::ticks();
     let ran = now.saturating_sub(pc.sched.counted.swap(now, Ordering::Relaxed));
     cur.cpu_tsc.fetch_add(ran, Ordering::Relaxed);
     if let Some(p) = &cur.process {
@@ -770,32 +761,22 @@ pub fn schedule() {
             p.aspace.loaded_on(pc.index);
         }
         // SAFETY: a PML4 with the kernel half shared.
-        unsafe { core::arch::asm!("mov cr3, {}", in(reg) cr3) };
-        // That flushed what this CPU cached of the space it left, which shootdowns can now pass by.
+        unsafe { arch::load_page_root(cr3) };
+        // load_page_root also invalidates this CPU's translations of the old space.
         if let Some(p) = &cur.process {
             p.aspace.unloaded_on(pc.index);
         }
     }
     if let Some(p) = &next.process {
         // SAFETY: IA32_FS_BASE, the next thread's TLS pointer.
-        unsafe { cpu::wrmsr(0xc000_0100, next.fs_base.load(Ordering::Relaxed)) };
+        arch::set_tls(next.fs_base.load(Ordering::Relaxed));
         let me = cpu::this();
         me.set_kernel_stack(next.kstack_top());
         let ports = p.ioports.lock();
         me.load_iomap(Arc::as_ptr(p) as u64, ports.as_deref());
     }
-    let mask = cpu::xsave_mask();
-    // SAFETY: the XSAVE areas are 64-byte aligned pages of their threads.
-    unsafe {
-        let cur_xsave = cur.xsave.load(Ordering::Relaxed);
-        let next_xsave = next.xsave.load(Ordering::Relaxed);
-        if cur_xsave != 0 && cur.state() != State::Dead {
-            core::arch::asm!("xsave64 [{}]", in(reg) cur_xsave, in("eax") mask as u32, in("edx") (mask >> 32) as u32);
-        }
-        if next_xsave != 0 {
-            core::arch::asm!("xrstor64 [{}]", in(reg) next_xsave, in("eax") mask as u32, in("edx") (mask >> 32) as u32);
-        }
-    }
+    // SAFETY: each area is an aligned page owned by its thread.
+    unsafe { arch::switch_extended(if cur.state() == State::Dead { 0 } else { cur.xsave.load(Ordering::Relaxed) }, next.xsave.load(Ordering::Relaxed)); }
     let save = cur.ksp.get();
     // SAFETY: next's ksp was saved when it left its CPU (this one) or prepared by spawn_user.
     let next_sp = unsafe { *next.ksp.get() };
@@ -806,7 +787,7 @@ pub fn schedule() {
     // nothing on this CPU can take it in between; other CPUs only queue threads here.
     unsafe { pc.sched.rq.force_unlock() };
     // SAFETY: switches stacks; `save` stays valid (the thread is referenced from the run queue or reap slot).
-    unsafe { switch_stack(save, next_sp) };
+    unsafe { arch::switch_stack(save, next_sp) };
     after_switch();
 }
 
@@ -844,7 +825,7 @@ fn arm_timer(rq: &mut RunQueue) {
         at = at.min(rq.slice_end);
     }
     if at != u64::MAX {
-        apic::timer_arm_by(at);
+        platform::arm_timer_by(at);
     }
 }
 
@@ -877,7 +858,7 @@ pub fn set_timer(timer: &crate::timer::Timer, generation: u64, deadline: u64) {
         }
     }
     if pc.index != cpu::index() {
-        apic::send_ipi(pc.apic_id, interrupts::RESCHED as u64);
+        platform::reschedule(pc.index);
     }
 }
 pub fn unregister_timer(timer: &crate::timer::Timer) {
@@ -899,7 +880,7 @@ pub fn unregister_timer(timer: &crate::timer::Timer) {
         }
     }
     if pc.index != cpu::index() {
-        apic::send_ipi(pc.apic_id, interrupts::RESCHED as u64);
+        platform::reschedule(pc.index);
     }
 }
 
@@ -909,7 +890,7 @@ pub fn unregister_timer(timer: &crate::timer::Timer) {
 pub fn preemption_window() {
     // SAFETY: an interrupt taken here is handled as in the idle loop, on this thread's kernel stack. STI takes effect
     // after the next instruction.
-    unsafe { core::arch::asm!("sti", "nop", "cli") };
+    arch::preemption_window();
 }
 
 /// The idle loop of a CPU: halt until an interrupt leaves something to run.
@@ -932,8 +913,7 @@ pub fn idle() -> ! {
         {
             continue;
         }
-        x86_64::instructions::interrupts::enable_and_hlt();
-        x86_64::instructions::interrupts::disable();
+        arch::idle_wait();
     }
 }
 
@@ -1111,7 +1091,7 @@ impl<T> WaitCell<T> {
             if killable && me.killed() {
                 return Err(WaitError::Killed);
             }
-            if cpu::rdtsc() >= deadline_tsc {
+            if platform::ticks() >= deadline_tsc {
                 return Err(WaitError::TimedOut);
             }
             g.1.push(me.clone());

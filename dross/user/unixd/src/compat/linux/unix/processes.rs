@@ -72,17 +72,9 @@ fn fork(p: &Arc<Process>, f: &Frame, stack: u64, shared: bool) -> R {
     };
     *state(&child).vfork.lock() = gate.clone();
     inherit(p, &child);
-    let mut regs = [0u64; 22];
-    // SAFETY: Frame is repr(C), exactly 22 u64s. The child resumes after syscall.
-    unsafe {
-        core::ptr::copy_nonoverlapping(f as *const Frame as *const u64, regs.as_mut_ptr(), 22);
-    }
-    if stack != 0 {
-        regs[20] = stack;
-    }
-    regs[14] = 0;
-    regs[17] = f.rcx;
-    regs[19] = f.r11;
+    let regs = f
+        .child(stack, sched::current().fs_base.load(Ordering::Relaxed))
+        .words();
     // Parent and child have independent address spaces, fd tables and TLS storage.
     // Schedule on this CPU so registry/parent linkage is installed before user code.
     let thread = sched::spawn_with(
@@ -231,17 +223,7 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
     *state(p).exe.lock() = vfs::lookup(&path, true).map_or(path, |(resolved, _)| resolved);
     sched::set_fs_base(0).map_err(|_| EFAULT)?;
     sched::current().clear_tid.store(0, Ordering::Relaxed);
-    // SAFETY: overwrite the user frame with initialized registers, preserving selectors.
-    let cs = frame.cs;
-    let ss = frame.ss;
-    unsafe {
-        core::ptr::write_bytes(frame as *mut Frame, 0, 1);
-    }
-    frame.cs = cs;
-    frame.ss = ss;
-    frame.rflags = 0x202;
-    frame.rip = entry;
-    frame.rsp = sp;
+    *frame = Frame::for_exec(entry, sp, 0);
     Ok(0)
 }
 /// waitid: the same search as wait, with its answer as a siginfo.

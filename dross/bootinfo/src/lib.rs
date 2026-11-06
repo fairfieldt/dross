@@ -7,11 +7,13 @@
 //! physical unless the field says otherwise.
 #![no_std]
 
+pub mod fu740;
+pub mod fdt_seed;
 mod region_map;
 pub use region_map::{RegionMap, RegionMapError};
 
 /// Where the direct map of physical memory starts (PML4 slot 256).
-pub const DIRECT_MAP: u64 = 0xffff_8000_0000_0000;
+pub const DIRECT_MAP: u64 = dross_abi::layout::DIRECT_MAP;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"DROSSBI2");
 
@@ -159,4 +161,16 @@ pub const fn classify(efi_type: u32) -> RegionKind {
         EFI_KERNEL_TYPE => RegionKind::Kernel,
         _ => RegionKind::Reserved,
     }
+}
+
+/// Architecture-neutral physical-memory handoff, independent of EFI registers,
+/// page-table roots, CPU startup and firmware description format.
+#[derive(Clone, Copy)]
+pub struct MemoryMap<'a> {
+    pub entries: &'a [Region],
+    pub phys_limit: u64,
+}
+impl MemoryMap<'_> { pub fn regions(&self)->&[Region] {self.entries} }
+impl BootInfo {
+    pub fn memory_map(&self)->MemoryMap<'_> {MemoryMap {entries:self.regions(),phys_limit:self.phys_limit}}
 }

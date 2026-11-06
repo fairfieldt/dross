@@ -6,50 +6,122 @@
 extern crate alloc;
 
 mod account;
+mod barrier;
+#[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/apic.rs"]
 mod apic;
+#[cfg(target_arch = "riscv64")]
+#[path = "platform/rv64/apic.rs"]
+mod apic;
+#[cfg(target_arch = "x86_64")]
+#[path = "arch/x86_64/cpu.rs"]
+mod cpu;
+#[cfg(target_arch = "riscv64")]
+#[path = "arch/riscv64/cpu.rs"]
 mod cpu;
 mod control;
 mod events;
 mod fbcon;
+#[cfg(target_arch = "x86_64")]
 mod firmware;
+#[cfg(target_arch = "x86_64")]
 mod firmware_regions;
 mod heap;
+#[cfg(target_arch = "x86_64")]
+#[path = "arch/x86_64/interrupts.rs"]
 mod interrupts;
+#[cfg(target_arch = "riscv64")]
+#[path = "arch/riscv64/interrupts.rs"]
+mod interrupts;
+#[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/iommu.rs"]
+mod iommu;
+#[cfg(target_arch = "riscv64")]
+#[path = "platform/rv64/iommu.rs"]
 mod iommu;
 mod ipc;
+#[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/irq.rs"]
+mod irq;
+#[cfg(target_arch = "riscv64")]
+#[path = "platform/rv64/irq.rs"]
 mod irq;
 mod supervisor;
-mod random;
+#[cfg(target_arch = "x86_64")]
 mod log;
+mod log_ring;
+#[cfg(target_arch = "x86_64")]
+#[path = "arch/x86_64/mem.rs"]
+mod mem;
+#[cfg(target_arch = "riscv64")]
+#[path = "arch/riscv64/mem.rs"]
 mod mem;
 mod memory;
+mod random;
+#[path = "mem/physical.rs"]
+mod physical;
+#[cfg(target_arch = "riscv64")]
+mod physical_dma;
 mod object;
+#[cfg(target_arch = "x86_64")]
+#[path = "arch/x86_64/paging.rs"]
+mod paging;
+#[cfg(target_arch = "riscv64")]
+#[path = "arch/riscv64/paging.rs"]
 mod paging;
 mod park;
+#[cfg(target_arch = "x86_64")]
 mod pm;
 #[cfg(any(feature = "pm-s3-test", feature = "pm-platform-test"))]
 mod pm_qemu;
 mod process;
+#[cfg(target_arch = "x86_64")]
 mod qemu;
 mod resource;
 mod sched;
+#[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/smp.rs"]
+mod smp;
+#[cfg(target_arch = "riscv64")]
+#[path = "platform/rv64/smp.rs"]
 mod smp;
 mod syscall;
+#[cfg(target_arch = "x86_64")]
+#[path = "platform/x86/time.rs"]
+mod time;
+#[cfg(target_arch = "riscv64")]
+#[path = "platform/rv64/time.rs"]
 mod time;
 mod timer;
+mod arch;
+mod platform;
+#[cfg(target_arch = "riscv64")]
+#[path = "platform/rv64/mod.rs"]
+mod rv64;
+#[cfg(target_arch = "riscv64")]
+use rv64::{log, pm, qemu};
 
+#[cfg(target_arch = "x86_64")]
 use alloc::sync::Arc;
+#[cfg(target_arch = "x86_64")]
 use alloc::vec::Vec;
+#[cfg(target_arch = "x86_64")]
 use bootinfo::BootInfo;
 
+#[cfg(target_arch = "x86_64")]
 use crate::ipc::{ChannelEnd, Message};
+#[cfg(target_arch = "x86_64")]
 use crate::memory::Memory;
+#[cfg(target_arch = "x86_64")]
 use crate::object::{Entry, Object};
+#[cfg(target_arch = "x86_64")]
 use crate::resource::{Kind, Resource};
+
 
 /// The loader calls this on its own stack, with interrupts off, on the loader's page tables.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.entry")]
+#[cfg(target_arch = "x86_64")]
 pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     assert_eq!(info.magic, bootinfo::MAGIC, "bad BootInfo");
     if info.modules().iter().any(|m| m.name() == "boot.trace") {
@@ -61,11 +133,11 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     println!("cpu: {} (family {:#x} model {:#x}), {}", features.brand(), features.family, features.model, features);
     features.require();
 
-    mem::init(info);
+    mem::init(&info.memory_map());
     heap::init();
-    mem::record_ram(info);
+    mem::record_ram(&info.memory_map());
     cpu::init_bsp();
-    mem::reclaim_boot_services(info);
+    mem::reclaim_boot_services(&info.memory_map());
     let acpi = firmware::Acpi::find(info);
     time::init(&acpi);
     apic::init(&acpi);
@@ -110,6 +182,7 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
 
 /// Starts the `init` module with a bootstrap message: one line per handle (`@kind/name`) in handle order,
 /// then `key value` lines.
+#[cfg(target_arch = "x86_64")]
 fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     let Some(m) = info.modules().iter().find(|m| m.name() == "init") else {
         println!("no init module: nothing to run");
@@ -191,7 +264,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
 
 #[panic_handler]
 fn panic(p: &core::panic::PanicInfo) -> ! {
-    x86_64::instructions::interrupts::disable();
+    arch::disable_interrupts();
     log::emergency(format_args!("panic on cpu {}: {}", cpu::index(), p));
     qemu::exit(false);
 }

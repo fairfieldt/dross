@@ -121,7 +121,7 @@ pub struct AddressSpace {
     cpus: AtomicU64,
 }
 
-const AUTO_BASE: u64 = 0x0000_1000_0000_0000;
+const AUTO_BASE: u64 = dross_abi::layout::AUTO_BASE;
 
 /// Fault injection runs before user processes exist and is absent from normal kernels.
 #[cfg(feature = "audit-test")]
@@ -382,6 +382,8 @@ pub fn audit_test() {
         ));
     }
     crate::println!("paging: delegated mapping permission checks passed");
+    audit_reservation_account();
+    audit_address_reuse();
     crate::println!("paging: allocation failure rollback tests passed");
 }
 
@@ -826,31 +828,32 @@ impl AddressSpace {
     }
 
     /// Picks a free range of `len` bytes (with a guard page after it), past mappings placed by address.
-    fn place(inner: &mut Inner, len: u64) -> Result<u64, Error> {
-        let mut a = inner.next;
-        while let Some((&s, m)) = inner
-            .mappings
-            .range(
-                ..a.checked_add(len)
-                    .and_then(|v| v.checked_add(PAGE))
-                    .ok_or(Error::OutOfRange)?,
-            )
-            .next_back()
-        {
-            if s + m.len <= a {
-                break;
+    fn place(inner: &Inner, len: u64) -> Result<u64, Error> {
+        // Search one bounded window at a time. A cursor near the address-space
+        // ceiling must wrap and reuse unmapped holes, rather than exhaust VA.
+        fn gap(inner: &Inner, mut at: u64, limit: u64, len: u64) -> Option<u64> {
+            loop {
+                if at < PAGE || at.checked_add(len)? > limit {
+                    return None;
+                }
+                let end_with_guard = at.checked_add(len)?.saturating_add(PAGE).min(USER_TOP);
+                let Some((&start, mapping)) = inner.mappings.range(..end_with_guard).next_back()
+                else {
+                    return Some(at);
+                };
+                if start + mapping.len <= at {
+                    return Some(at);
+                }
+                at = start.checked_add(mapping.len)?.checked_add(PAGE)?;
             }
-            a = s
-                .checked_add(m.len)
-                .and_then(|v| v.checked_add(PAGE))
-                .ok_or(Error::OutOfRange)?;
         }
-        Self::check_range(a, len)?;
-        inner.next = a
-            .checked_add(len)
-            .and_then(|v| v.checked_add(PAGE))
+        let cursor = inner.next.clamp(PAGE, USER_TOP);
+        let address = gap(inner, cursor, USER_TOP, len)
+            .or_else(|| gap(inner, AUTO_BASE, cursor, len))
+            .or_else(|| gap(inner, PAGE, AUTO_BASE.min(cursor), len))
             .ok_or(Error::OutOfRange)?;
-        Ok(a)
+        Self::check_range(address, len)?;
+        Ok(address)
     }
 
     /// Maps owned backing with its full permission ceiling.
@@ -956,7 +959,8 @@ impl AddressSpace {
         replace: bool,
     ) -> Result<u64, Error> {
         let mut inner = self.inner.lock();
-        let addr = if addr == 0 {
+        let automatic = addr == 0;
+        let addr = if automatic {
             Self::place(&mut inner, len)?
         } else {
             addr
@@ -982,6 +986,9 @@ impl AddressSpace {
             }
             let result = self.install(addr, &mapping);
             if result.is_ok() {
+                if automatic {
+                    inner.next = end.saturating_add(PAGE).min(USER_TOP);
+                }
                 inner.mappings.insert(addr, mapping);
             }
             drop(inner);
@@ -1062,6 +1069,9 @@ impl AddressSpace {
             inner.mappings.insert(start, survivor);
         }
         inner.mappings.insert(addr, mapping);
+        if automatic {
+            inner.next = end.saturating_add(PAGE).min(USER_TOP);
+        }
         drop(inner);
         // Old backing survives until every CPU has invalidated old translations.
         self.finish(addr, len, Vec::new());
@@ -1211,7 +1221,10 @@ impl AddressSpace {
         for &k in &keys {
             let mut m = inner.mappings.get(&k).unwrap().clone();
             if m.mem.is_none() && flags != 0 {
-                m.mem = Some(Arc::new(Memory::anonymous_paged(m.len)?));
+                m.mem = Some(Arc::new(Memory::anonymous_paged_in(
+                    m.len,
+                    self.account.clone(),
+                )?));
                 m.offset = 0;
             }
             m.flags = flags | (m.flags & FORK_SHARED);
@@ -1508,6 +1521,29 @@ impl AddressSpace {
     }
 
     /// Bytes of address space in use, and of those with memory behind them.
+    /// Validate the delegated executable range before synchronizing instruction visibility.
+    pub fn sync_icache(&self, start: u64, end: u64) -> Result<(), Error> {
+        if start > end || end > USER_TOP {
+            return Err(Error::OutOfRange);
+        }
+        let inner = self.inner.lock();
+        let mut at = start;
+        while at < end {
+            let (&base, mapping) = inner
+                .mappings
+                .range(..=at)
+                .next_back()
+                .ok_or(Error::NotFound)?;
+            if at >= base + mapping.len || mapping.mem.is_none() || mapping.flags & vm::EXECUTE == 0
+            {
+                return Err(Error::AccessDenied);
+            }
+            at = end.min(base + mapping.len);
+        }
+        drop(inner);
+        sync_icache();
+        Ok(())
+    }
     pub fn sizes(&self) -> (u64, u64) {
         let inner = self.inner.lock();
         inner.mappings.values().fold((0, 0), |(all, backed), m| {
@@ -1627,4 +1663,65 @@ impl RemoteBuffer {
             }
         }
     }
+}
+
+/// x86 instruction and data caches are coherent; order preceding stores before return.
+pub fn sync_icache() {
+    core::sync::atomic::fence(Ordering::SeqCst);
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_reservation_account() {
+    let account = crate::account::Account::new(PAGE);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        space.reserve(PAGE, 0x100000, false).unwrap();
+        assert!(matches!(
+            space.protect(0x100000, PAGE, vm::READ | vm::WRITE),
+            Err(Error::NoMemory)
+        ));
+        assert_eq!(space.sizes(), (PAGE, 0));
+        assert!(space.lookup(0x100000).is_none());
+        assert_eq!(account.stats()[0], PAGE);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("paging: reserved backing obeys controlled task account quota");
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_address_reuse() {
+    let account = crate::account::Account::new(1 << 20);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let memory =
+            Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        let first = space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ).unwrap();
+        space.unmap(first, 2 * PAGE).unwrap();
+        space.inner.lock().next = USER_TOP - PAGE;
+        let reused = space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ).unwrap();
+        assert_eq!(reused, first);
+        space.unmap(reused, 2 * PAGE).unwrap();
+        space.inner.lock().next = AUTO_BASE;
+        mem::fail_after(0);
+        let failed = space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ);
+        mem::fail_after(-1);
+        assert!(matches!(failed, Err(Error::NoMemory)));
+        assert_eq!(space.inner.lock().next, AUTO_BASE);
+        assert_eq!(
+            space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ).unwrap(),
+            AUTO_BASE
+        );
+        space.unmap(AUTO_BASE, 2 * PAGE).unwrap();
+        space.reserve(USER_TOP - PAGE, PAGE, false).unwrap();
+        let before = space.inner.lock().next;
+        assert!(matches!(
+            space.map(memory, 0, PAGE, 0, vm::READ),
+            Err(Error::OutOfRange)
+        ));
+        assert_eq!(space.inner.lock().next, before);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!(
+        "paging: automatic mappings reuse holes after wrap, preserve failed cursors and reject full spaces"
+    );
 }

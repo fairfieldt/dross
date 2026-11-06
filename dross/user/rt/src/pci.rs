@@ -274,7 +274,7 @@ impl Device {
     /// The device's DMA domain (devices can only reach what is mapped there).
     pub fn dma_space(&self) -> sys::Result<DmaSpace> {
         let (_, hs) = self.pci.call(Request { op: op::DOMAIN, bdf: self.info.bdf as u32, ..Default::default() }, &[])?;
-        Ok(DmaSpace { domain: *hs.first().ok_or(Error::InvalidArgs)?, next: DmaSpace::FIRST })
+        Ok(DmaSpace { domain: *hs.first().ok_or(Error::InvalidArgs)?, next: DmaSpace::FIRST, #[cfg(target_arch="riscv64")] physical: None })
     }
 
     /// Programs the device's MSI (or MSI-X vector 0) to signal `bits` on `notification` (which stays the
@@ -287,7 +287,7 @@ impl Device {
     pub fn enable_vector(&self, notification: Handle, bits: u64, index: u32) -> sys::Result<IrqEvent> {
         let n = sys::dup(notification, dross_abi::rights::ALL)?;
         let (_, hs) = self.pci.call(Request { op: op::MSI, bdf: self.info.bdf as u32, a: bits, b: u64::MAX, c: index as u64 }, &[n])?;
-        Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)? })
+        Ok(IrqEvent { notification, bits, irq: *hs.first().ok_or(Error::InvalidArgs)?, #[cfg(target_arch="riscv64")] wired: false, #[cfg(target_arch="riscv64")] msi_status: None })
     }
 
     /// Turns MSI and MSI-X off; the vectors are freed.
@@ -304,29 +304,47 @@ pub struct Mmio {
 }
 
 impl Mmio {
+    /// # Safety
+    /// The caller owns a live writable device mapping for the entire range and
+    /// retains its memory handle until this view is no longer used.
+    pub unsafe fn from_mapping(mem: Handle, base: u64, len: usize) -> Self {
+        Self { mem, base, len }
+    }
+
     fn at(&self, offset: usize, size: usize) -> u64 {
-        assert!(offset + size <= self.len, "mmio access at {offset:#x} past {:#x}", self.len);
+        assert!(offset.is_multiple_of(size) && offset.checked_add(size).is_some_and(|end| end <= self.len),
+            "mmio access at {offset:#x} past {:#x} or misaligned", self.len);
         self.base + offset as u64
     }
     pub fn read32(&self, offset: usize) -> u32 {
+        crate::io::device_fence();
         // SAFETY: inside the mapped BAR.
-        unsafe { (self.at(offset, 4) as *const u32).read_volatile() }
+        let value = unsafe { (self.at(offset, 4) as *const u32).read_volatile() };
+        crate::io::device_fence(); value
     }
     pub fn write32(&self, offset: usize, v: u32) {
+        crate::io::device_fence();
         // SAFETY: as above.
         unsafe { (self.at(offset, 4) as *mut u32).write_volatile(v) }
+        crate::io::device_fence();
     }
     pub fn read64(&self, offset: usize) -> u64 {
+        crate::io::device_fence();
         // SAFETY: as above.
-        unsafe { (self.at(offset, 8) as *const u64).read_volatile() }
+        let value = unsafe { (self.at(offset, 8) as *const u64).read_volatile() };
+        crate::io::device_fence(); value
     }
     pub fn write64(&self, offset: usize, v: u64) {
+        crate::io::device_fence();
         // SAFETY: as above.
         unsafe { (self.at(offset, 8) as *mut u64).write_volatile(v) }
+        crate::io::device_fence();
     }
     pub fn read8(&self, offset: usize) -> u8 {
+        crate::io::device_fence();
         // SAFETY: as above.
-        unsafe { (self.at(offset, 1) as *const u8).read_volatile() }
+        let value = unsafe { (self.at(offset, 1) as *const u8).read_volatile() };
+        crate::io::device_fence(); value
     }
     pub fn len(&self) -> usize {
         self.len
@@ -340,11 +358,37 @@ impl Mmio {
 pub struct DmaSpace {
     domain: Handle,
     next: u64,
+    #[cfg(target_arch="riscv64")]
+    physical: Option<(Handle, Vec<(Handle, u64, u64)>)>,
 }
 
 impl DmaSpace {
+    /// Explicit coherent physical DMA, with no device address isolation.
+    /// # Safety
+    /// Caller controls the bus master exclusively and retains this space until
+    /// halt/BME-off is established. No IOMMU operation falls back to this mode.
+    #[cfg(target_arch="riscv64")]
+    pub unsafe fn trusted_physical(authority: Handle) -> Self {
+        Self { domain: Handle(0), next: Self::FIRST, physical: Some((authority,Vec::new())) }
+    }
+    /// # Safety
+    /// The controller is halted with bus mastering disabled, and all returned
+    /// DmaBuffer views must never be used again. Kernel pins survive a crash or
+    /// lost owner without this call; reclaim only after proven quiescence.
+    #[cfg(target_arch="riscv64")]
+    pub unsafe fn reclaim_physical_quiescent(&mut self) -> sys::Result<()> {
+        let (authority, retained) = self.physical.as_mut().ok_or(Error::WrongType)?;
+        for &(memory,ptr,len) in retained.iter() {
+            sys::dma_buffer_reclaim(*authority,memory)?;
+            sys::vm_unmap(ptr,len)?;sys::close(memory)?;
+        }
+        retained.clear();Ok(())
+    }
+
     /// The domain, for callers that place mappings themselves.
     pub fn domain(&self) -> Handle {
+        #[cfg(target_arch="riscv64")]
+        assert!(self.physical.is_none(), "physical DMA has no IOMMU domain");
         self.domain
     }
 
@@ -359,6 +403,18 @@ impl DmaSpace {
 
     /// As `alloc`, with the device's access (`dross_abi::dma` flags).
     pub fn alloc_with(&mut self, size: usize, access: u64) -> sys::Result<DmaBuffer> {
+        #[cfg(target_arch="riscv64")]
+        if let Some((authority,retained)) = self.physical.as_mut() {
+            if access != dma::READ | dma::WRITE { return Err(Error::InvalidArgs); }
+            let size = (size as u64).checked_add(4095).ok_or(Error::InvalidArgs)? & !4095;
+            retained.try_reserve(1).map_err(|_|Error::NoMemory)?;
+            let (mem,iova) = sys::dma_buffer_create(*authority,size)?;
+            let ptr = match sys::vm_map(mem,0,size,0,vm::READ|vm::WRITE) {
+                Ok(ptr)=>ptr,Err(e)=>{let _=sys::dma_buffer_reclaim(*authority,mem);let _=sys::close(mem);return Err(e);}
+            };
+            retained.push((mem,ptr,size));
+            return Ok(DmaBuffer{mem,domain:Handle(0),ptr,iova,len:size as usize});
+        }
         let size = (size as u64).next_multiple_of(4096);
         let mem = sys::mem_create(size, 0)?;
         let ptr = sys::vm_map(mem, 0, size, 0, vm::READ | vm::WRITE)?;
@@ -372,6 +428,7 @@ impl DmaSpace {
 
 pub struct DmaBuffer {
     pub mem: Handle,
+    /// Zero in explicit physical mode; this is then not an IOMMU handle.
     pub domain: Handle,
     pub ptr: u64,
     pub iova: u64,
@@ -403,11 +460,40 @@ pub struct IrqEvent {
     pub notification: Handle,
     pub bits: u64,
     pub irq: Handle,
+    #[cfg(target_arch="riscv64")]
+    wired: bool,
+    #[cfg(target_arch="riscv64")]
+    msi_status: Option<u64>,
 }
 
 impl IrqEvent {
+    /// # Safety
+    /// status is the live, exclusively owned DesignWare MSI status mapping.
+    /// Vector zero is cleared after the driver drains the device and before
+    /// the masked PLIC claim is acknowledged.
+    #[cfg(target_arch="riscv64")]
+    pub unsafe fn designware_msi(resource:Handle,source:u32,notification:Handle,status:u64)->sys::Result<Self> {
+        let mut irq=Self::wired(resource,source,notification,1,0)?;
+        irq.msi_status=Some(status);Ok(irq)
+    }
+
+    #[cfg(target_arch="riscv64")]
+    pub fn wired(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)->sys::Result<Self> {
+        Ok(Self {irq:sys::irq_bind(resource,source,notification,bits,cpu)?,notification,bits,wired:true,msi_status:None})
+    }
+
     /// Waits for this interrupt (other bits that arrive meanwhile are returned too).
     pub fn wait(&self, deadline: u64) -> sys::Result<u64> {
+        // The driver drains events and clears device pending state before
+        // waiting. Complete the masked PLIC claim only after that deassertion.
+        #[cfg(target_arch="riscv64")]
+        if self.wired {
+            if let Some(status)=self.msi_status {
+                crate::io::device_fence();unsafe{(status as *mut u32).write_volatile(1);}
+                crate::io::device_fence();
+            }
+            sys::irq_ack(self.irq)?;
+        }
         sys::notify_wait(self.notification, deadline)
     }
 }

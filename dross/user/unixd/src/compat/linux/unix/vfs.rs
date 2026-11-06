@@ -768,18 +768,12 @@ pub fn statfs(node: &Node) -> Result<[u8; 120], Errno> {
         }
     };
     let [blocks, free, files, free_files, block_size] = stats;
-    let mut out = [0u8; 120];
-    let device = node.device();
-    // type, bsize, blocks, bfree, bavail, files, ffree, fsid, namelen, frsize
-    for (i, value) in [
-        kind, block_size, blocks, free, free, files, free_files, device, 255, block_size,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        out[i * 8..i * 8 + 8].copy_from_slice(&value.to_le_bytes());
-    }
-    Ok(out)
+    Ok(super::super::abi::statfs(
+        kind,
+        block_size,
+        [blocks, free, files, free_files],
+        node.device(),
+    ))
 }
 /// Puts the filesystem `mount` serves at `path` (an empty directory, made if missing).
 pub fn mount(path: &str, mount: Arc<super::mount::Mount>) -> Result<(), Errno> {

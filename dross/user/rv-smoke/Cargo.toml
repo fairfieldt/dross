@@ -1,0 +1,13 @@
+[package]
+name = "rv-smoke"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[[bin]]
+name = "rv-smoke"
+test = false
+bench = false
+
+[dependencies]
+dross-rt = { path = "../rt", features = ["runtime"] }
+dross-abi = { path = "../../abi" }

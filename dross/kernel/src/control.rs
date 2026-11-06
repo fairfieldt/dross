@@ -1,7 +1,10 @@
 //! Generic saved user execution. FPU images never become writable user memory.
-use crate::{cpu, interrupts::Frame, sched};
+use crate::{arch, interrupts::Frame};
 use alloc::boxed::Box;
-use dross_abi::{Error, USER_TOP, task::Context};
+use dross_abi::{
+    Error,
+    task::{CONTEXT_BYTES, CONTEXT_WORDS, Context, REGISTER_WORDS},
+};
 #[repr(align(64))]
 struct Fpu([u8; 4096]);
 pub struct Execution {
@@ -12,11 +15,9 @@ impl Execution {
     pub fn capture_in(account: alloc::sync::Arc<crate::account::Account>) -> Result<Self, Error> {
         let charge = account.reserve(8192)?;
         let mut fpu = Box::new(Fpu([0; 4096]));
-        let mask = cpu::xsave_mask();
-        // SAFETY: enabled components fit the kernel's normal XSAVE page. This
-        // image stays private to the kernel and was produced by this CPU.
+        // SAFETY: the immutable snapshot buffer is aligned and large enough for native extended state.
         unsafe {
-            core::arch::asm!("xsave64 [{}]", in(reg) fpu.0.as_mut_ptr(), in("eax") mask as u32, in("edx") (mask >> 32) as u32);
+            arch::capture_extended(fpu.0.as_mut_ptr() as u64);
         }
         Ok(Self {
             fpu,
@@ -24,10 +25,50 @@ impl Execution {
         })
     }
     pub fn restore(&self) {
-        let mask = cpu::xsave_mask();
-        // SAFETY: only kernel-captured, immutable snapshots reach this path.
         unsafe {
-            core::arch::asm!("xrstor64 [{}]", in(reg) self.fpu.0.as_ptr(), in("eax") mask as u32, in("edx") (mask >> 32) as u32);
+            arch::restore_extended(self.fpu.0.as_ptr() as u64);
+        }
+    }
+    pub fn capture_frame_in(
+        account: alloc::sync::Arc<crate::account::Account>,
+        frame: &Frame,
+    ) -> Result<Self, Error> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = frame;
+            Self::capture_in(account)
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let charge = account.reserve(8192)?;
+            let mut fpu = Box::new(Fpu([0; 4096]));
+            // The RV trap entry stores native FP/FCSR in the explicit private frame image.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    frame.fp.as_ptr() as *const u8,
+                    fpu.0.as_mut_ptr(),
+                    264,
+                );
+            }
+            Ok(Self {
+                fpu,
+                _charge: charge,
+            })
+        }
+    }
+    pub fn restore_frame(&self, frame: &mut Frame) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = frame;
+            self.restore();
+        }
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.fpu.0.as_ptr(),
+                frame.fp.as_mut_ptr() as *mut u8,
+                264,
+            );
         }
     }
     pub fn bytes(&self) -> &[u8; 4096] {
@@ -35,50 +76,47 @@ impl Execution {
     }
 }
 pub fn decode(bytes: &[u8]) -> Result<Context, Error> {
-    if bytes.len() != 23 * 8 {
+    if bytes.len() != CONTEXT_BYTES {
         return Err(Error::InvalidArgs);
     }
-    let mut words = [0; 23];
+    let mut words = [0; CONTEXT_WORDS];
     for (word, raw) in words.iter_mut().zip(bytes.chunks_exact(8)) {
         *word = u64::from_le_bytes(raw.try_into().unwrap());
     }
     let context = Context {
-        registers: words[..22].try_into().unwrap(),
-        tls: words[22],
+        registers: words[..REGISTER_WORDS].try_into().unwrap(),
+        tls: words[REGISTER_WORDS],
     };
     validate(&context)?;
     Ok(context)
 }
 pub fn validate(context: &Context) -> Result<(), Error> {
-    if context.registers[17] < 4096
-        || context.registers[17] >= USER_TOP
-        || context.registers[20] >= USER_TOP
-        || context.tls >= USER_TOP
-    {
-        return Err(Error::InvalidArgs);
-    }
-    Ok(())
+    arch::validate_registers(&context.registers, context.tls)
 }
-pub fn encode(frame: &Frame, tls: u64, bytes: &mut alloc::vec::Vec<u8>) {
-    // SAFETY: Frame is repr(C) and consists of exactly 22 initialized u64s.
-    let words = unsafe { core::slice::from_raw_parts(frame as *const Frame as *const u64, 22) };
+pub fn encode(frame: &Frame, bytes: &mut alloc::vec::Vec<u8>) {
+    // SAFETY: the native frame begins with REGISTER_WORDS initialized integer words.
+    // RV private trap padding and FP state follow that prefix and are never serialized.
+    let words = unsafe {
+        core::slice::from_raw_parts(frame as *const Frame as *const u64, REGISTER_WORDS)
+    };
     for word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
+    #[cfg(target_arch = "riscv64")]
+    let tls = frame.x[4];
+    #[cfg(target_arch = "x86_64")]
+    let tls = crate::sched::current().fs_base.load(core::sync::atomic::Ordering::Relaxed);
     bytes.extend_from_slice(&tls.to_le_bytes());
 }
 pub fn apply(frame: &mut Frame, context: &Context) {
-    // SAFETY: the caller validated addresses, and selectors/privileged flags
-    // are overwritten below before any user execution can resume.
+    let mut registers = context.registers;
+    arch::sanitize_registers(&mut registers, context.tls);
     unsafe {
         core::ptr::copy_nonoverlapping(
-            context.registers.as_ptr(),
+            registers.as_ptr(),
             frame as *mut Frame as *mut u64,
-            22,
+            REGISTER_WORDS,
         );
     }
-    frame.cs = cpu::USER_CODE as u64;
-    frame.ss = cpu::USER_DATA as u64;
-    frame.rflags = (frame.rflags & 0xcd5) | 0x202;
-    sched::set_fs_base(context.tls);
+    crate::sched::set_fs_base(context.tls);
 }

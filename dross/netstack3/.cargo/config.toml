@@ -6,3 +6,6 @@ rustflags = ["-Znext-solver=no"]
 # Parent config supplies static relocation/code-model. Scalar SHA avoids SIMD
 # codegen on the soft-float freestanding target; sha2 supports this backend cfg.
 rustflags = ["-Znext-solver=no", "--cfg", 'sha2_backend="soft"']
+
+[target.riscv64gc-unknown-none-elf]
+rustflags = ["-Znext-solver=no", "--cfg", 'sha2_backend="soft"']
