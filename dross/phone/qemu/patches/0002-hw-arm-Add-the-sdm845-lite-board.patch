@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tom Fairfield <tom@fairfieldt.com>
+Date: Fri, 6 Nov 2026 10:00:35 -0800
+Subject: [PATCH 2/2] hw/arm: Add the sdm845-lite board
+
+Snapdragon 845's memory map for bring-up under HVF: RAM at 0x80000000, eight
+CPUs at Aff1 with Kryo MIDRs, PSCI over SMC, software GICv3 at the SoC's
+addresses, the arch timer on the fajita tree's PPIs and a logging catch-all.
+---
+ configs/devices/aarch64-softmmu/default.mak |   1 +
+ hw/arm/Kconfig                              |   9 ++
+ hw/arm/meson.build                          |   1 +
+ hw/arm/sdm845-lite.c                        | 171 ++++++++++++++++++++
+ 4 files changed, 182 insertions(+)
+ create mode 100644 hw/arm/sdm845-lite.c
+
+diff --git a/configs/devices/aarch64-softmmu/default.mak b/configs/devices/aarch64-softmmu/default.mak
+index ad8028c..0314f00 100644
+--- a/configs/devices/aarch64-softmmu/default.mak
++++ b/configs/devices/aarch64-softmmu/default.mak
+@@ -10,3 +10,4 @@ include ../arm-softmmu/default.mak
+ # CONFIG_SBSA_REF=n
+ # CONFIG_NPCM8XX=n
+ CONFIG_VMAPPLE=n
++CONFIG_SDM845_LITE=y
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 82e0bc2..7986966 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -646,6 +646,15 @@ config FSL_IMX8MM_EVK
+     depends on TCG
+     select FSL_IMX8MM
+ 
++config SDM845_LITE
++    bool
++    default y
++    depends on AARCH64
++    select ARM_GIC
++    select ARM_GICV3
++    select GENERIC_LOADER
++    select UNIMP
++
+ config TEGRA241_CMDQV
+     bool
+     depends on ARM_SMMUV3_ACCEL
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 4233a80..ed079ed 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -86,6 +86,7 @@ arm_common_ss.add(when: 'CONFIG_FSL_IMX8MP', if_true: files('fsl-imx8mp.c'))
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX8MP_EVK', if_true: files('imx8mp-evk.c'))
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX8MM', if_true: files('fsl-imx8mm.c'))
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX8MM_EVK', if_true: files('imx8mm-evk.c'))
++arm_common_ss.add(when: 'CONFIG_SDM845_LITE', if_true: files('sdm845-lite.c'))
+ arm_common_ss.add(when: 'CONFIG_ARM_SMMUV3', if_true: files('smmuv3.c'))
+ arm_common_ss.add(when: 'CONFIG_ARM_SMMUV3_ACCEL', if_true: files('smmuv3-accel.c'))
+ stub_ss.add(files('smmuv3-accel-stubs.c'))
+diff --git a/hw/arm/sdm845-lite.c b/hw/arm/sdm845-lite.c
+new file mode 100644
+index 0000000..849ebff
+--- /dev/null
++++ b/hw/arm/sdm845-lite.c
+@@ -0,0 +1,171 @@
++/*
++ * sdm845-lite: a small board with the Snapdragon 845's memory map, for
++ * bringing up kernels and drivers before they meet a OnePlus 6T (fajita).
++ *
++ * Only the layout comes from the SoC. A pass here shows that software agrees
++ * with this model's reading of the hardware, not that the silicon agrees.
++ *
++ * Addresses are from Linux's sdm845.dtsi and sdm845-oneplus-fajita.dts.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "qobject/qlist.h"
++#include "hw/arm/machines-qom.h"
++#include "hw/core/boards.h"
++#include "hw/core/sysbus.h"
++#include "hw/intc/arm_gicv3_common.h"
++#include "hw/misc/unimp.h"
++#include "system/address-spaces.h"
++#include "system/hvf.h"
++#include "system/reset.h"
++#include "target/arm/cpu.h"
++#include "target/arm/cpu-qom.h"
++
++#define SDM845_NUM_CPUS     8
++#define SDM845_NUM_SPIS     960
++#define SDM845_RAM_BASE     0x80000000ULL
++#define SDM845_GICD_BASE    0x17a00000ULL
++#define SDM845_GICR_BASE    0x17a60000ULL
++#define SDM845_ADDR_SPACE   (1ULL << 36)
++
++/*
++ * cpu0-3 are Silver, cpu4-7 Gold, as the fajita tree's capacity values and
++ * Linux's part numbers (0x803, 0x802) say. The variant and revision digits come
++ * from a Galaxy S9 boot log, not from a 6T: replace them when a 6T has been read.
++ */
++#define SDM845_MIDR_SILVER  0x517f803cULL
++#define SDM845_MIDR_GOLD    0x516f802dULL
++
++/* The fajita tree's PPIs for arm,armv8-timer and arm,armv8-pmuv3, as INTIDs. */
++#define SDM845_INTID_HYP    16
++#define SDM845_INTID_SEC    17
++#define SDM845_INTID_PHYS   18
++#define SDM845_INTID_VIRT   19
++#define SDM845_INTID_PMU    21
++#define SDM845_INTID_MAINT  25
++
++static void sdm845_cpu_reset(void *opaque)
++{
++    cpu_reset(CPU(opaque));
++}
++
++static void sdm845_create_cpu(MachineState *ms, int n)
++{
++    Object *cpu = object_new(ms->cpu_type);
++
++    object_property_set_int(cpu, "mp-affinity", n << 8, &error_abort);
++    object_property_set_int(cpu, "midr", n < 4 ? SDM845_MIDR_SILVER
++                                               : SDM845_MIDR_GOLD, &error_abort);
++    object_property_set_int(cpu, "psci-conduit", QEMU_PSCI_CONDUIT_SMC,
++                            &error_abort);
++    object_property_set_bool(cpu, "start-powered-off", n > 0, &error_abort);
++    /* Entry is at EL1, with no EL2 or EL3 below it: QHEE and TZ are not modeled. */
++    if (object_property_find(cpu, "has_el3")) {
++        object_property_set_bool(cpu, "has_el3", false, &error_abort);
++    }
++    if (object_property_find(cpu, "has_el2")) {
++        object_property_set_bool(cpu, "has_el2", false, &error_abort);
++    }
++    object_property_set_link(cpu, "memory", OBJECT(get_system_memory()),
++                             &error_abort);
++    qdev_realize(DEVICE(cpu), NULL, &error_fatal);
++    qemu_register_reset(sdm845_cpu_reset, cpu);
++}
++
++static DeviceState *sdm845_create_gic(void)
++{
++    DeviceState *gic = qdev_new(gicv3_class_name());
++    SysBusDevice *sbd = SYS_BUS_DEVICE(gic);
++    QList *redist_region_count = qlist_new();
++    static const struct {
++        int output;
++        int intid;
++    } timers[] = {
++        { GTIMER_PHYS, SDM845_INTID_PHYS },
++        { GTIMER_VIRT, SDM845_INTID_VIRT },
++        { GTIMER_HYP, SDM845_INTID_HYP },
++        { GTIMER_SEC, SDM845_INTID_SEC },
++    };
++    int n;
++
++    qdev_prop_set_uint32(gic, "num-cpu", SDM845_NUM_CPUS);
++    qdev_prop_set_uint32(gic, "num-irq", SDM845_NUM_SPIS + GIC_INTERNAL);
++    qlist_append_int(redist_region_count, SDM845_NUM_CPUS);
++    qdev_prop_set_array(gic, "redist-region-count", redist_region_count);
++    object_property_set_link(OBJECT(gic), "sysmem",
++                             OBJECT(get_system_memory()), &error_fatal);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, SDM845_GICD_BASE);
++    sysbus_mmio_map(sbd, 1, SDM845_GICR_BASE);
++
++    for (n = 0; n < SDM845_NUM_CPUS; n++) {
++        DeviceState *cpu = DEVICE(qemu_get_cpu(n));
++        int ppi = SDM845_NUM_SPIS + n * GIC_INTERNAL;
++
++        for (int t = 0; t < ARRAY_SIZE(timers); t++) {
++            qdev_connect_gpio_out(cpu, timers[t].output,
++                                  qdev_get_gpio_in(gic, ppi + timers[t].intid));
++        }
++        qdev_connect_gpio_out_named(cpu, "gicv3-maintenance-interrupt", 0,
++                                    qdev_get_gpio_in(gic,
++                                                     ppi + SDM845_INTID_MAINT));
++        qdev_connect_gpio_out_named(cpu, "pmu-interrupt", 0,
++                                    qdev_get_gpio_in(gic,
++                                                     ppi + SDM845_INTID_PMU));
++        sysbus_connect_irq(sbd, n, qdev_get_gpio_in(cpu, ARM_CPU_IRQ));
++        sysbus_connect_irq(sbd, n + SDM845_NUM_CPUS,
++                           qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
++        sysbus_connect_irq(sbd, n + 2 * SDM845_NUM_CPUS,
++                           qdev_get_gpio_in(cpu, ARM_CPU_VIRQ));
++        sysbus_connect_irq(sbd, n + 3 * SDM845_NUM_CPUS,
++                           qdev_get_gpio_in(cpu, ARM_CPU_VFIQ));
++    }
++    return gic;
++}
++
++static void sdm845_lite_init(MachineState *ms)
++{
++    if (hvf_enabled() && hvf_irqchip_in_kernel()) {
++        error_report("sdm845-lite needs the software GIC: "
++                     "use kernel-irqchip=off");
++        exit(1);
++    }
++
++    memory_region_add_subregion(get_system_memory(), SDM845_RAM_BASE, ms->ram);
++    for (int n = 0; n < SDM845_NUM_CPUS; n++) {
++        sdm845_create_cpu(ms, n);
++    }
++    sdm845_create_gic();
++
++    /* Everything not modeled reads as zero, ignores writes and logs with -d unimp. */
++    create_unimplemented_device("sdm845-soc", 0, SDM845_ADDR_SPACE);
++}
++
++static void sdm845_lite_machine_init(MachineClass *mc)
++{
++    static const char * const valid_cpu_types[] = {
++        ARM_CPU_TYPE_NAME("host"),
++        ARM_CPU_TYPE_NAME("max"),
++        NULL
++    };
++
++    mc->desc = "Snapdragon 845 memory map, for OnePlus 6T bring-up";
++    mc->init = sdm845_lite_init;
++    mc->min_cpus = SDM845_NUM_CPUS;
++    mc->max_cpus = SDM845_NUM_CPUS;
++    mc->default_cpus = SDM845_NUM_CPUS;
++    mc->default_cpu_type = ARM_CPU_TYPE_NAME("host");
++    mc->valid_cpu_types = valid_cpu_types;
++    mc->default_ram_size = 8 * GiB;
++    mc->default_ram_id = "sdm845.ram";
++    mc->no_cdrom = 1;
++    mc->no_floppy = 1;
++    mc->no_parallel = 1;
++}
++
++DEFINE_MACHINE_AARCH64("sdm845-lite", sdm845_lite_machine_init)

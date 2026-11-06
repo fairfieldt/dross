@@ -1,0 +1,107 @@
+"""Runs one sdm845-lite guest under HVF and returns what it logged."""
+import json
+import os
+import pathlib
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+TARGET = HERE.parent.parent.parent / "target"
+QEMU = TARGET / "qemu" / "build" / "qemu-system-aarch64"
+PROBES = TARGET / "qemu-probes"
+LOG_ADDR = 0x80001000
+LOG_MAX = 0x10000
+
+
+class Qmp:
+    def __init__(self, path, proc, deadline):
+        while True:
+            try:
+                self.sock = socket.socket(socket.AF_UNIX)
+                self.sock.connect(path)
+                break
+            except OSError:
+                if proc.poll() is not None or time.time() > deadline:
+                    raise
+                time.sleep(0.02)
+        self.file = self.sock.makefile("rw")
+        json.loads(self.file.readline())
+        self.cmd("qmp_capabilities")
+
+    def cmd(self, name, **args):
+        self.file.write(json.dumps({"execute": name, "arguments": args}) + "\n")
+        self.file.flush()
+        while True:
+            reply = json.loads(self.file.readline())
+            if "return" in reply:
+                return reply["return"]
+            if "error" in reply:
+                raise RuntimeError(f"{name}: {reply['error']}")
+
+
+class Guest:
+    """A QEMU bounded by `timeout`, so nothing outlives a dead harness."""
+
+    def __init__(self, args, limit=60, trace=None):
+        self.dir = tempfile.TemporaryDirectory(prefix="sdm845-")
+        self.path = pathlib.Path(self.dir.name)
+        self.limit = limit
+        self.deadline = time.time() + limit
+        self.serial = self.path / "serial.txt"
+        cmd = ["timeout", str(limit + 5), str(QEMU), "-M", "sdm845-lite", "-accel", "hvf",
+               "-nodefaults", "-no-shutdown", "-display", "none",
+               "-qmp", f"unix:{self.path}/qmp,server=on,wait=off",
+               "-chardev", f"file,id=con,path={self.serial}", "-serial", "chardev:con"] + args
+        self.stderr = self.path / "stderr.txt"
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=open(self.stderr, "w"))
+        self.qmp = None
+        try:
+            self.qmp = Qmp(str(self.path / "qmp"), self.proc, self.deadline)
+        except OSError:
+            pass
+
+    def wait_off(self):
+        """Waits for PSCI SYSTEM_OFF, QEMU's exit, or the deadline. Returns which."""
+        while time.time() < self.deadline:
+            if self.proc.poll() is not None:
+                return "exited"
+            try:
+                if self.qmp.cmd("query-status")["status"] == "shutdown":
+                    return "off"
+            except (OSError, ValueError, AttributeError):
+                self.proc.wait(timeout=5)
+                return "exited"
+            time.sleep(0.02)
+        return "timeout"
+
+    def ram_log(self):
+        out = self.path / "log.bin"
+        self.qmp.cmd("pmemsave", val=LOG_ADDR, size=LOG_MAX + 8, filename=str(out))
+        data = out.read_bytes()
+        magic, length = struct.unpack("<II", data[:8])
+        if magic != 0x31474f4c:
+            return ""
+        return data[8:8 + length].decode("latin-1")
+
+    def serial_text(self):
+        return self.serial.read_text(errors="replace") if self.serial.exists() else ""
+
+    def stderr_text(self):
+        return self.stderr.read_text(errors="replace")
+
+    def close(self):
+        if self.proc.poll() is None:
+            try:
+                self.qmp.cmd("quit")
+            except (OSError, ValueError, AttributeError):
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.dir.cleanup()
