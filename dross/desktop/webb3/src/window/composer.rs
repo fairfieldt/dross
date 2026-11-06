@@ -596,7 +596,8 @@ impl Editor {
                 let window = form.window();
                 let text = window.add(body, TextArea::lines(10, 20).label(label).read_only().max_bytes(pastes::MAX_RAW * 3));
                 window.update(text, |text, cx| text.set_text(cx, &raw));
-                let copy = window.add(body, Button::new(m::composer_copy_original()));
+                let row = window.add(body, Row::new());
+                let copy = window.add(row, Button::new(m::composer_copy_original()));
                 (Some(text), Some(copy))
             },
             Some(paste.raw.clone()),
@@ -682,7 +683,7 @@ impl Editor {
         true
     }
 
-    /// A file was chosen in the file window for this draft.
+    /// News of this draft's files.
     pub(super) fn hear<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: &News) -> Heard {
         let Some(key) = self.key.clone() else { return Heard::Nothing };
         match news {

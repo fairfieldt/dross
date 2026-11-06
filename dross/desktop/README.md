@@ -189,7 +189,7 @@ ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the 
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
-ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot; also needs debugfs
+ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot and attaching a file from the disk; also needs debugfs
 ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl
 ui-native/test-qemu.py --webb3-net  # its network thread against a server that fails each way it can; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-net-tls  # the same over TLS; also needs openssl
