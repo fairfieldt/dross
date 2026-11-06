@@ -1,49 +1,71 @@
-# Userspace Unix personality
+# Native Unix personality
 
-This is the first executable slice of the Unix-personality extraction. `unixd`
-handles `uname`, `getpid`, and `gettid`; all other calls explicitly delegate to
-existing kernel handlers. Descriptor tables, VFS policy, credentials, process
-relationships, ELF loading, fork/exec machinery, and signals remain in the kernel.
-Kernel termination remains available even if the service fails.
+`unixd` hosts the Linux syscall interface and Unix process model in a native
+Dross process. The kernel forwards ordinary calls from supervised tasks; it does
+not decode Linux syscall numbers or maintain Unix descriptors, credentials,
+paths, process groups, PTYs, sockets, or signals. There is no legacy-handler
+fallback for supervised tasks.
 
-Add `personality unixd` to init.conf to serve configured Linux programs through
-one native server. Native programs keep their existing syscall interface.
-Supervisors can instead use `sys::spawn_linux_served` to choose an endpoint and
-an optional backing account. The endpoint is installed before the child runs,
-is not placed in its native handle table, and survives fork and exec. `unixd`
-accepts a bootstrap `hostname` value, defaulting to `dross`, so supervisors can
-supply an independent UTS name for an environment. PID/TID values are still
-kernel identities, not an independent Unix PID namespace.
+The source under `compat/linux/` contains the syscall decoder, ELF loader,
+descriptor tables, VFS and filesystem/network adapters, socket ownership and
+cycle collection, polling/epoll, locks, process relationships, and signal policy.
+The surrounding `compat/` modules implement their mechanisms with native
+capabilities. They do not call a Linux libc or another Unix personality.
 
-## Boundary
+## Boot and services
 
-`abi/src/personality.rs` defines the private wire format. Each request carries
-version, syscall number, kernel-authenticated PID/TID, six register arguments,
-and a fresh reply channel. No client-provided handle is forwarded. The server
-can issue bounded READ/WRITE commands over that channel; the caller's kernel
-thread performs the copy with its own address space loaded and the normal
-mapping validation. Thus the server needs neither raw process pointers nor a
-persistent process-memory capability. Copy results contain an i64 status and,
-for a successful READ, the requested bytes. Invalid user memory returns -EFAULT.
-A COMPLETE response supplies the raw Linux return value. Closing the per-call
-channel revokes further access when the call ends.
+The normal init image starts the `unixd` module and registers its endpoint with
+a System capability. Ordinary `SPAWN_LINUX` requests then go to that server.
+`SPAWN_LINUX_SERVED` selects an explicit endpoint for an independent environment.
+The explicit interface requires transferable image, endpoint, and optional
+backing-account capabilities; returned process rights are preserved.
 
-LEGACY is allowed only before any copy command. It resumes the existing handler
-on the original caller and frame; it is not a recursive RPC. Transport failures,
-malformed messages, attached response handles, oversized copies, and forbidden
-fallback return -EIO without running the syscall again. The transport has a
-five-second whole-call deadline. Full request queues also fail with -EIO. This
-transport is suitable for the currently migrated bounded calls; longer-running
-calls need explicit cancellation/commit semantics before they migrate. A late
-reply cannot complete a subsequent call. Server waits for individual copy
-responses are bounded too.
+The daemon accepts the bootstrap handles `service`, `rootfs`, and
+`resource/system`, and values `hostname` and `boot-epoch`. The root archive is
+mapped read-only and indexed in userspace; immutable archive file contents are
+borrowed rather than copied into the writable filesystem quota. Firmware tables
+are published with their exact byte lengths. Mounted filesystem and network
+services continue to use fsd/netd's existing channel protocols.
 
-The single server serializes its short metadata operations. It never executes
-a blocking legacy call itself, so one application's legacy socket read does not
-block other callers. A production server for filesystem or process operations
-will need concurrent dispatch and lifecycle notifications. Ordinary signal
-delivery still happens through the kernel's return path; this change does not
-provide userspace asynchronous thread interruption or register control.
+Privileged mount, network-registration, image-lookup, and publication requests
+carry a real System WRITE proof capability. A reserved request number alone
+never grants administrative authority. Caller process/thread identities are
+checked against native capability metadata before selecting existing Unix state.
+
+## Execution boundary
+
+`abi/src/personality.rs` defines the transport. Every stopped caller receives a
+fresh reply channel. READ/WRITE commands copy bounded chunks through the native
+kernel, so the daemon never dereferences a guest virtual address. CAPTURE returns
+the current user register context, an immutable kernel-owned FPU snapshot, and
+native process/thread/account capabilities. RESUME installs a validated user
+context; REPLACE atomically installs a prepared address space and context. User
+selectors and privileged flags remain under kernel control.
+
+Initial ELF interpretation, dynamic-interpreter lookup, shebang processing,
+argument/environment packing, and auxiliary-vector construction run in the
+server. Native process creation, address-space mapping/copying, thread startup,
+status, and termination provide the execution mechanisms. Fork inherits Unix
+state in userspace; exec closes descriptors, resets signal state, and commits
+the prepared image only after validation.
+
+Signal masks, dispositions, alternate stacks, pending sets, restart decisions,
+alarm policy, and saved return contexts live in the daemon. Generic thread
+interrupts request a supervisor upcall even for a task running without syscalls.
+FPU restoration uses sealed snapshots; writable guest signal frames cannot
+supply privileged execution state.
+
+A dynamic native worker queue allows one blocked Unix call to coexist with
+other callers. Native status watchers retain live proxy state and release it
+when tasks exit, while Unix parents retain only the zombies they can reap.
+Object/account charges for retained Unix resources remain tied to the guest's
+backing budget; transient supervisor transport belongs to the service budget.
+
+A call starts with a bounded acceptance deadline. ACCEPT permits a genuinely
+blocking transaction to wait while the service remains alive. A private reply
+channel prevents a late reply from completing another call. Service death and
+malformed replies never cause a syscall to be executed again. Native termination
+remains available if the supervisor fails.
 
 ## Validation
 
@@ -51,36 +73,20 @@ From `dross/`:
 
 ```
 cargo test -p dross-abi -p dross-unixd --no-default-features
-cargo check -p dross --target x86_64-unknown-none
-python3 user/personality-test/qemu.py --host voyage.tdf.sh --smp 1
-python3 user/personality-test/qemu.py --host voyage.tdf.sh --smp 8 --legacy-init
+python3 user/personality-test/qemu.py --host voyage.tdf.sh --smp 4
 ```
 
-Both commands passed on Voyage. Earlier served runs also passed with 4 and 8
-vCPUs. `--legacy-init` leaves the configured fixture and posixtest on the original
-kernel path while the native supervisor still tests the explicit server API.
+The personality harness builds an isolated ESP locally and stages only
+`~/claude-work/userspace-unix-qemu` on its test host. It uses CPU-only KVM/OVMF,
+runs QEMU at low CPU/I/O priority, and saves its output under
+`target/personality/`. Do not run two copies against the same staging directory.
 
-The QEMU harness builds an isolated ESP locally and stages only its own directory
-at `~/claude-work/userspace-unix-qemu` on the host. It uses KVM and OVMF, requires
-no GPU, and saves the log under `target/personality/qemu.log`. Do not run two
-instances of this harness on the same host simultaneously.
+It covers concurrent callers, fork/exec inheritance, malformed ELF rollback,
+static and dynamic loading, TLS and dlopen, mapping/descriptor rights, failed
+copies, service failure, expired reply channels, saved registers/FPU state,
+CPU upcalls, and atomic execution replacement. It also runs the existing
+29-check Rust/musl compatibility program through the userspace server.
 
-Tests cover simultaneous processes, a distinct server-owned hostname, bad and
-read-only output mappings, native syscall bypass, fork/exec inheritance,
-missing endpoint rights, service death, malformed replies, excessive copy size,
-response handles, forbidden delegation after a copy, a stalled service, memory
-READ/WRITE, and completion after the call channel has expired. The existing
-29-check `posixtest` also runs through this boundary, including multithreading,
-futex synchronization, descriptor passing, socket timeouts, and randomness.
-
-## Remaining extraction
-
-The next migration needs one coherent owner for descriptor tables, shared open
-file descriptions, paths, credentials, and readiness. Moving just pathname
-resolution would leave permission and inheritance decisions split across the
-boundary. The existing fsd/netd protocols can remain the backing interfaces.
-
-Fork/exec and signals additionally require capability-controlled creation of
-suspended processes/threads, address-space clone/map/replace operations, stopped
-register/FPU access, process lifecycle events, and atomic execution replacement.
-The present transport deliberately does not pretend those interfaces exist.
+The separate `unix/` regression harness exercises the BusyBox/Dropbear Unix and
+SSH workflows. Hardware boots use the existing staging/recovery scripts and
+require a gpuq lease on the selected Mac.
