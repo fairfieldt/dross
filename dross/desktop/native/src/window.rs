@@ -102,19 +102,26 @@ impl Window {
         let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
         // A GPU window server loads its graphics stack before it answers.
         let (n, nh) = sys::channel_read(channel, &mut bytes, &mut handles, sys::after_ms(OPEN_TIMEOUT_MS))?;
-        let decoded = Packet::decode(&bytes[..n]);
-        let valid = matches!(&decoded,Ok(Packet {serial:1,window,message:Message::CreatedShared{width:w,height:h}}) if *window!=0 && *w==width && *h==height);
-        if !valid || nh != 1 {
+        // The server may make a child window smaller, to fit the screen.
+        let granted = match Packet::decode(&bytes[..n]) {
+            Ok(Packet { serial: 1, window, message: Message::CreatedShared { width: w, height: h } })
+                if window != 0 && w != 0 && h != 0 && w <= width && h <= height && nh == 1 =>
+            {
+                Some((window, w, h))
+            }
+            _ => None,
+        };
+        let Some((id, width, height)) = granted else {
             for &h in &handles[..nh] {
                 let _ = sys::close(h);
             }
             return Err(Error::InvalidArgs);
-        }
+        };
         let memory = handles[0];
         let (at, size) = map_surface(memory, width, height)?;
         Ok(Self {
             channel,
-            id: decoded.unwrap().window,
+            id,
             width,
             height,
             memory,
@@ -237,7 +244,14 @@ impl Window {
     }
     /// A new connection to the window server, on which to open another window of this program, over this one if `over`.
     pub fn connection(&self, over: bool) -> Result<Handle, Error> {
-        let packet = Packet::new(self.serial, self.id, Message::Connect { over })
+        self.connect_with(Message::Connect { over })
+    }
+    /// A new connection to the window server, on which to open a child of this window, modal or not, over this one if `over`.
+    pub fn child_connection(&self, modal: bool, over: bool) -> Result<Handle, Error> {
+        self.connect_with(Message::ConnectChild { modal, over })
+    }
+    fn connect_with(&self, message: Message) -> Result<Handle, Error> {
+        let packet = Packet::new(self.serial, self.id, message)
             .encode()
             .map_err(|_| Error::InvalidArgs)?;
         let (ours, theirs) = sys::channel_create()?;

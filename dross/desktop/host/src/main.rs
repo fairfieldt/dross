@@ -1,19 +1,29 @@
-//! Host seat/display adapter. Protocol serialization is used even in this process.
+//! Host seat/display adapter. Protocol serialization is used even in this process, through
+//! `oscar_trash::local`.
 use minifb::{Key as HostKey, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use oscar_desktop::{
-    app::{HEIGHT, Trash, WIDTH},
     canvas::Canvas,
-    protocol::{Input, KeyState, Packet},
-    server::{Delivery, Server},
+    protocol::{Input, KeyState},
+    server::Server,
     shell::Environment,
 };
+use oscar_intl::Intl;
+use oscar_text::TextSystem;
+use oscar_trash::{HEIGHT, Trash, WIDTH, local::LocalWindow};
+use oscar_ui::{Event, Ui, UiOptions};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     fs,
     io::{Read, Write},
     path::PathBuf,
     sync::mpsc::{self, Receiver},
+    time::Instant,
 };
+
+const FONTS: [&[u8]; 2] = [
+    include_bytes!("../../fonts/NotoSans-Regular.ttf"),
+    include_bytes!("../../fonts/NotoSansMono-Regular.ttf"),
+];
 
 struct Files {
     cwd: PathBuf,
@@ -70,28 +80,15 @@ impl Environment for Files {
     }
 }
 
-fn dispatch(server: &mut Server, app: &mut Trash, env: &mut Files, packet: Packet) {
-    let bytes = packet.encode().expect("encode client packet");
-    let out = server.request(1, Packet::decode(&bytes).expect("decode client packet"));
-    deliver(app, env, out);
-}
-fn deliver(app: &mut Trash, env: &mut Files, out: Vec<Delivery>) {
-    for delivery in out {
-        assert_eq!(delivery.client, 1);
-        let bytes = delivery.packet.encode().expect("encode server packet");
-        app.receive(Packet::decode(&bytes).expect("decode server packet"), env)
-            .expect("server response");
+/// Answers everything that's waiting, and paints.
+fn settle(ui: &mut Ui<LocalWindow>, app: &mut Trash, env: &mut Files) {
+    loop {
+        let now = ui.backend().clock;
+        match ui.wait(now).expect("window") {
+            Event::Timeout => return,
+            event => app.handle(ui, event, env),
+        }
     }
-}
-fn frame(server: &mut Server, app: &mut Trash, env: &mut Files) {
-    let mut replies = Vec::new();
-    app.frame(env, |packet| {
-        let wire = packet.encode()?;
-        replies.extend(server.request(1, Packet::decode(&wire)?));
-        Ok(())
-    })
-    .expect("upload frame");
-    deliver(app, env, replies);
 }
 fn ppm(canvas: &Canvas, path: &str) -> std::io::Result<()> {
     let mut file = std::io::BufWriter::new(fs::File::create(path)?);
@@ -156,6 +153,32 @@ impl Drop for Pty {
     }
 }
 
+/// Trash's window on a window server of its own, as a terminal if `external`.
+fn open(external: bool) -> (Ui<LocalWindow>, Trash) {
+    let mut text = TextSystem::new(4 << 20);
+    for font in FONTS {
+        text.register(font);
+    }
+    let intl = Intl::new(&["en"]);
+    let title = intl.format(&Trash::title(external));
+    let server = Server::new(1024, 768).unwrap();
+    let backend = LocalWindow::open(server, WIDTH, HEIGHT, &title).expect("open window");
+    let options = UiOptions {
+        width: WIDTH,
+        height: HEIGHT,
+        scale: 1,
+        text,
+        intl,
+    };
+    let mut ui = Ui::open(backend, options).expect("open window");
+    let app = if external {
+        Trash::terminal(&mut ui)
+    } else {
+        Trash::shell(&mut ui)
+    };
+    (ui, app)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|s| s == "--help") {
@@ -170,13 +193,10 @@ fn main() {
         eprintln!("missing output path or program; use --help");
         std::process::exit(2);
     }
-    let mut server = Server::new(1024, 768).unwrap();
-    let mut app = Trash::new(WIDTH, HEIGHT).unwrap();
+    let (mut ui, mut app) = open(external);
     let mut env = Files {
         cwd: std::env::current_dir().unwrap(),
     };
-    let create = app.create();
-    dispatch(&mut server, &mut app, &mut env, create);
     if headless {
         let defaults = ["help".to_string(), "echo 'Oscar'".to_string()];
         let commands = if args.len() > 2 {
@@ -185,22 +205,19 @@ fn main() {
             &defaults
         };
         for command in commands {
-            app.command(command, &mut env);
+            app.command(&mut ui, command, &mut env);
         }
-        frame(&mut server, &mut app, &mut env);
-        ppm(server.render(), &args[1]).expect("write snapshot");
-        for row in 0..app.terminal.rows() {
-            println!("{}", app.terminal.line(row).trim_end());
+        settle(&mut ui, &mut app, &mut env);
+        ppm(ui.backend_mut().server.render(), &args[1]).expect("write snapshot");
+        let (_, rows) = app.grid(&ui).expect("grid");
+        for row in 0..rows {
+            println!("{}", app.line(&ui, row).trim_end());
         }
         return;
     }
     let mut pty = if external {
-        app.use_byte_stream();
-        Some(Pty::spawn(
-            &args[1..],
-            app.terminal.cols(),
-            app.terminal.rows(),
-        ))
+        let (cols, rows) = app.grid(&ui).expect("grid");
+        Some(Pty::spawn(&args[1..], cols, rows))
     } else {
         None
     };
@@ -208,7 +225,9 @@ fn main() {
         Window::new("Oscar", 1024, 768, WindowOptions::default()).expect("open display");
     window.set_target_fps(60);
     let mut last_pointer = (-1, -1, false);
+    let started = Instant::now();
     while window.is_open() && !app.closed {
+        ui.backend_mut().clock = started.elapsed().as_nanos() as u64;
         // A keyboard report's modifier byte.
         let mut modifiers = 0;
         for (bit, key) in [
@@ -253,12 +272,12 @@ fn main() {
             }
         }
         for input in inputs {
-            let out = server.input(input);
-            deliver(&mut app, &mut env, out);
+            ui.backend_mut().input(input).expect("window");
         }
+        settle(&mut ui, &mut app, &mut env);
         if let Some(pty) = pty.as_mut() {
             for bytes in pty.output.try_iter().take(16) {
-                app.feed(&bytes);
+                app.feed(&mut ui, &bytes);
             }
             let input = app.take_input();
             if !input.is_empty() && pty.input.write_all(&input).is_err() {
@@ -273,13 +292,12 @@ fn main() {
                 app.closed = true;
             }
         }
-        frame(&mut server, &mut app, &mut env);
+        settle(&mut ui, &mut app, &mut env);
         window
-            .update_with_buffer(server.render().pixels(), 1024, 768)
+            .update_with_buffer(ui.backend_mut().server.render().pixels(), 1024, 768)
             .expect("present display");
     }
-    let close = app.close_packet();
-    dispatch(&mut server, &mut app, &mut env, close);
+    ui.backend_mut().close().expect("close window");
 }
 /// A host key as a USB HID keyboard usage.
 fn usage(key: HostKey) -> Option<u8> {
@@ -369,5 +387,56 @@ mod tests {
         let mut terminal = oscar_desktop::terminal::Terminal::new(80, 24).unwrap();
         terminal.feed(&bytes);
         assert!((0..24).any(|row| terminal.line(row).contains("reply:oscar")));
+    }
+    #[test]
+    fn the_terminal_window_runs_a_real_shell_on_a_pty() {
+        let (mut ui, mut app) = open(true);
+        let mut env = Files {
+            cwd: std::env::current_dir().unwrap(),
+        };
+        let (cols, rows) = app.grid(&ui).unwrap();
+        let argv = ["/bin/sh".into()];
+        let mut pty = Pty::spawn(&argv, cols, rows);
+        // As a seat presses them, on the US layout.
+        for byte in "echo $((6 * 7))x\n".bytes() {
+            let (usage, shift) = oscar_desktop::keyboard::ascii_key(byte).unwrap();
+            let modifiers = if shift { 0x02 } else { 0 };
+            for state in [KeyState::Press, KeyState::Release] {
+                ui.backend_mut().input(Input::SeatKey { usage, state, modifiers }).unwrap();
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            settle(&mut ui, &mut app, &mut env);
+            let input = app.take_input();
+            if !input.is_empty() {
+                pty.input.write_all(&input).unwrap();
+            }
+            for bytes in pty.output.try_iter() {
+                app.feed(&mut ui, &bytes);
+            }
+            if (0..rows).any(|row| app.line(&ui, row).trim_end() == "42x") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no answer from the shell");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        settle(&mut ui, &mut app, &mut env);
+        assert!(ui.backend_mut().server.render().pixels().contains(&0xf3c54d));
+    }
+    #[test]
+    fn headless_commands_reach_the_screen_through_the_window_server() {
+        let (mut ui, mut app) = open(false);
+        let mut env = Files {
+            cwd: std::env::current_dir().unwrap(),
+        };
+        app.command(&mut ui, "echo 'Oscar'", &mut env);
+        settle(&mut ui, &mut app, &mut env);
+        assert_eq!(app.line(&ui, 1).trim_end(), "Oscar");
+        // The toolkit's terminal background is on the screen, inside a window with focus.
+        let pixels = ui.backend_mut().server.render().pixels();
+        assert!(pixels.contains(&oscar_desktop::theme::Theme::TERMINAL));
+        ui.backend_mut().close().unwrap();
+        assert_eq!(ui.backend().server.window_count(), 0);
     }
 }

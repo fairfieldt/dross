@@ -213,6 +213,7 @@ impl Widget for Results {
                 .chosen()
                 .map(|i| alloc::format!("{i}"))
                 .unwrap_or_default(),
+            ..Semantics::default()
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {

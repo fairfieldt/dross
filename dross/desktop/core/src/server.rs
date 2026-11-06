@@ -8,7 +8,7 @@ use crate::{
         ContentType, Fault, Input, Key, KeyState, MAX_DIMENSION, Message, Mods, Packet, Preedit,
         TextState,
     },
-    ui::Theme,
+    theme::{Theme, bevel},
 };
 use alloc::{string::String, vec, vec::Vec};
 
@@ -16,6 +16,9 @@ pub type Client = u32;
 pub const TITLE_H: u32 = 24;
 pub const BORDER: u32 = 3;
 pub const MAX_WINDOWS: usize = 16;
+/// The smallest window there can be.
+pub const MIN_WIDTH: u32 = 120;
+pub const MIN_HEIGHT: u32 = 80;
 /// All windows' pixels together, the same for every renderer, so that a program runs the same on each.
 pub const TOTAL_PIXELS: usize = 8 * 1024 * 1024;
 /// The Steam button's bit in `Input::Gamepad`.
@@ -44,6 +47,14 @@ pub struct Delivery {
     pub client: Client,
     pub packet: Packet,
 }
+/// What a client's windows are to a window of the client that connected them.
+#[derive(Clone, Copy)]
+struct Children {
+    client: Client,
+    parent: u32,
+    modal: bool,
+    over: bool,
+}
 struct Window {
     id: u32,
     owner: Client,
@@ -63,6 +74,10 @@ struct Window {
     right_edge: Option<i32>,
     /// What its focused control wants from the keyboard.
     text: TextState,
+    /// The window this stays above and closes with. Set once, to an older window, so there can be no cycle.
+    parent: Option<u32>,
+    /// Its parent takes no input while this is open.
+    modal: bool,
 }
 impl Window {
     /// The pixels this window may hold, counting a surface it's been offered.
@@ -298,6 +313,10 @@ pub struct Server {
     centered: Vec<Client>,
     /// Clients whose windows open over this window of the client that connected them.
     over: Vec<(Client, u32)>,
+    /// Clients whose windows are children of a window of the client that connected them.
+    children: Vec<Children>,
+    /// A press refused because of a modal child, which nothing hears the rest of.
+    refused_press: bool,
     /// What the user last copied.
     clipboard: Vec<u8>,
     /// The focused window has had a key or a press since it last pasted.
@@ -336,6 +355,8 @@ impl Server {
             launcher_wanted: false,
             centered: Vec::new(),
             over: Vec::new(),
+            children: Vec::new(),
+            refused_press: false,
             clipboard: Vec::new(),
             may_paste: false,
             total_pixels: TOTAL_PIXELS,
@@ -375,6 +396,23 @@ impl Server {
             self.over.push((client, window));
         }
     }
+    /// Whether this window is `owner`'s.
+    pub fn owns(&self, owner: Client, window: u32) -> bool {
+        self.windows.iter().any(|w| w.id == window && w.owner == owner)
+    }
+    /// `client`'s windows are children of this window, if it's `owner`'s. Having asked this is what lets a window be
+    /// related to another: no message names a window to be related to. Says whether it's so.
+    pub fn open_child(&mut self, owner: Client, window: u32, client: Client, modal: bool, over: bool) -> bool {
+        let owned = self.owns(owner, window);
+        if owned {
+            self.children.push(Children { client, parent: window, modal, over });
+        }
+        owned
+    }
+    /// The windows from bottom to top.
+    pub fn stacking(&self) -> Vec<u32> {
+        self.windows.iter().map(|w| w.id).collect()
+    }
     /// Where a window's frame is, and how big.
     pub fn window_rect(&self, id: u32) -> Option<(i32, i32, u32, u32)> {
         let w = self.windows.iter().find(|w| w.id == id)?;
@@ -412,6 +450,59 @@ impl Server {
             .map(Window::area)
         {
             self.add_damage(area);
+        }
+    }
+    fn parent_of(&self, id: u32) -> Option<u32> {
+        self.windows.iter().find(|w| w.id == id).and_then(|w| w.parent)
+    }
+    /// The window at the bottom of this one's family. A parent is always older, so this ends.
+    fn root_of(&self, mut id: u32) -> u32 {
+        while let Some(parent) = self.parent_of(id) {
+            id = parent;
+        }
+        id
+    }
+    /// Whether this is `above`, or a child of it, or of one of its children, and so on.
+    fn descends_from(&self, mut id: u32, above: u32) -> bool {
+        loop {
+            if id == above {
+                return true;
+            }
+            match self.parent_of(id) {
+                Some(parent) => id = parent,
+                None => return false,
+            }
+        }
+    }
+    /// Where input for this window goes: to it, or if a modal child is in the way, the one on top.
+    fn input_window(&self, mut id: u32) -> u32 {
+        while let Some(child) = self.windows.iter().rfind(|w| w.parent == Some(id) && w.modal) {
+            id = child.id;
+        }
+        id
+    }
+    /// Puts a window's family on top, then in the family this window and what's above it, keeping the
+    /// order they were in. So a child stays above its parent, and a family stays together.
+    fn raise(&mut self, id: u32) {
+        let root = self.root_of(id);
+        let ranks: Vec<(u32, u8)> = self
+            .windows
+            .iter()
+            .map(|w| {
+                let rank = match (self.descends_from(w.id, id), self.root_of(w.id) == root) {
+                    (true, _) => 2,
+                    (_, true) => 1,
+                    _ => 0,
+                };
+                (w.id, rank)
+            })
+            .collect();
+        let rank_of = |id: u32| ranks.iter().find(|(w, _)| *w == id).map_or(0, |(_, rank)| *rank);
+        self.windows.sort_by_key(|w| rank_of(w.id));
+        for (window, rank) in &ranks {
+            if *rank != 0 {
+                self.damage_window(Some(*window));
+            }
         }
     }
     pub fn window_count(&self) -> usize {
@@ -489,10 +580,23 @@ impl Server {
             {
                 return Err(Fault::Malformed);
             }
+            let child = self.children.iter().find(|c| c.client == client).copied();
+            // Its parent has gone, so it would go too.
+            if child.is_some_and(|c| !self.windows.iter().any(|w| w.id == c.parent)) {
+                return Err(Fault::Ownership);
+            }
+            // A child can't choose how large the screen is: it's made to fit, and scrolls if it has to.
+            let (width, height) = match child {
+                Some(_) => (
+                    width.min(self.screen.width().saturating_sub(BORDER * 2)),
+                    height.min(self.screen.height().saturating_sub(TITLE_H + BORDER)),
+                ),
+                None => (width, height),
+            };
             let n = width as u64 * height as u64;
             let allocated: u64 = self.windows.iter().map(Window::charged).sum();
-            if width < 120
-                || height < 80
+            if width < MIN_WIDTH
+                || height < MIN_HEIGHT
                 || width > MAX_DIMENSION
                 || height > MAX_DIMENSION
                 || width + BORDER * 2 > self.screen.width()
@@ -506,7 +610,11 @@ impl Server {
             {
                 return Err(Fault::Limit);
             }
-            let front = Canvas::new(width, height)?;
+            let mut front = Canvas::new(width, height)?;
+            // A dialog opens over something the user is looking at: no black, before its first frame comes.
+            if child.is_some() {
+                front.pixels_mut().fill(Theme::FACE);
+            }
             let pending = if shared {
                 None
             } else {
@@ -536,7 +644,13 @@ impl Server {
                     (y + (h as i32 - frame_h as i32) / 3).clamp(0, (screen_h - frame_h as i32).max(0)),
                 )
             });
-            let (x, y) = over.or(centered).unwrap_or_else(|| match right {
+            let over_parent = child.filter(|c| c.over).and_then(|c| self.window_rect(c.parent)).map(|(x, y, w, h)| {
+                (
+                    (x + (w as i32 - frame_w as i32) / 2).clamp(0, (screen_w - frame_w as i32).max(0)),
+                    (y + (h as i32 - frame_h as i32) / 2).clamp(0, (screen_h - frame_h as i32).max(0)),
+                )
+            });
+            let (x, y) = over_parent.or(over).or(centered).unwrap_or_else(|| match right {
                 Some(r) if r as u32 + 16 + width + BORDER * 2 <= self.screen.width() => {
                     (r + 16, 42)
                 }
@@ -562,6 +676,8 @@ impl Server {
                 wanted: None,
                 right_edge: None,
                 text: TextState::default(),
+                parent: child.map(|c| c.parent),
+                modal: child.is_some_and(|c| c.modal),
             });
             out.push(Self::delivery(
                 self.windows.last().unwrap(),
@@ -572,7 +688,7 @@ impl Server {
                     Message::Created { width, height }
                 },
             ));
-            self.damage_window(Some(id));
+            self.raise(id);
             self.set_focus(Some(id), out);
             return Ok(());
         }
@@ -617,8 +733,8 @@ impl Server {
                 if w.pending.is_some() {
                     return Err(Fault::Unknown);
                 }
-                if min_width < 120
-                    || min_height < 80
+                if min_width < MIN_WIDTH
+                    || min_height < MIN_HEIGHT
                     || min_width > w.front.width()
                     || min_height > w.front.height()
                 {
@@ -793,12 +909,19 @@ impl Server {
         if self.resize.is_some_and(|r| r.id == w.id) {
             self.resize = None;
         }
+        // Its children go with it, each younger than it, so this ends.
+        while let Some(i) = self.windows.iter().position(|c| c.parent == Some(w.id)) {
+            out.push(Self::delivery(&self.windows[i], 0, Message::Closed));
+            self.remove(i, out);
+        }
+        // The top window never has a modal child, which would be above it.
         if self.focus == Some(w.id) {
             self.set_focus(self.windows.last().map(|w| w.id), out);
         }
     }
     pub fn disconnect(&mut self, client: Client) -> Vec<Delivery> {
         self.over.retain(|(c, _)| *c != client);
+        self.children.retain(|c| c.client != client);
         let mut out = Vec::new();
         while let Some(i) = self.windows.iter().position(|w| w.owner == client) {
             self.remove(i, &mut out);
@@ -809,11 +932,14 @@ impl Server {
     fn window_key(&mut self, key: Key, state: KeyState, mods: Mods, out: &mut Vec<Delivery>) -> bool {
         match key {
             Key::Tab if mods.has(Mods::ALT) => {
-                if self.windows.len() > 1 {
-                    let w = self.windows.remove(0);
-                    let id = w.id;
-                    self.windows.push(w);
-                    self.damage_window(Some(id));
+                // The lowest window that can take input and doesn't have it, with its family.
+                let next = self
+                    .windows
+                    .iter()
+                    .find(|w| Some(w.id) != self.focus && self.input_window(w.id) == w.id)
+                    .map(|w| w.id);
+                if let Some(id) = next {
+                    self.raise(id);
                     self.set_focus(Some(id), out);
                 }
             }
@@ -938,7 +1064,8 @@ impl Server {
             // To whatever the pointer is over, focused or not.
             Input::Wheel { delta, .. } => {
                 let (x, y) = self.pointer;
-                if let Some(w) = self.windows.iter().rfind(|w| w.content().contains(x, y)) {
+                let over = self.windows.iter().rfind(|w| w.content().contains(x, y));
+                if let Some(w) = over.filter(|w| self.input_window(w.id) == w.id) {
                     let content = w.content();
                     out.push(Self::delivery(
                         w,
@@ -955,21 +1082,23 @@ impl Server {
             Input::SecondaryPress { .. } => {
                 let (x, y) = self.pointer;
                 if let Some(i) = self.windows.iter().rposition(|w| w.content().contains(x, y)) {
-                    let w = self.windows.remove(i);
-                    let id = w.id;
-                    self.windows.push(w);
-                    self.damage_window(Some(id));
+                    let pressed_on = self.windows[i].id;
+                    let id = self.input_window(pressed_on);
+                    self.raise(id);
                     self.set_focus(Some(id), &mut out);
-                    let w = self.windows.last().unwrap();
-                    let content = w.content();
-                    out.push(Self::delivery(
-                        w,
-                        0,
-                        Message::Input(Input::SecondaryPress {
-                            x: x - content.x,
-                            y: y - content.y,
-                        }),
-                    ));
+                    if id == pressed_on
+                        && let Some(w) = self.windows.iter().find(|w| w.id == id)
+                    {
+                        let content = w.content();
+                        out.push(Self::delivery(
+                            w,
+                            0,
+                            Message::Input(Input::SecondaryPress {
+                                x: x - content.x,
+                                y: y - content.y,
+                            }),
+                        ));
+                    }
                 }
             }
             Input::Pointer { x, y, down } => {
@@ -987,29 +1116,34 @@ impl Server {
                         .iter()
                         .rposition(|w| w.frame().contains(x, y) || w.edges_at(x, y).is_some())
                     {
-                        let w = self.windows.remove(i);
-                        let id = w.id;
-                        self.windows.push(w);
-                        self.damage_window(Some(id));
+                        let pressed_on = self.windows[i].id;
+                        let id = self.input_window(pressed_on);
+                        self.raise(id);
                         self.set_focus(Some(id), &mut out);
-                        self.may_paste = true;
-                        let w = self.windows.last_mut().unwrap();
-                        if w.close().contains(x, y) {
-                            out.push(Self::delivery(w, 0, Message::CloseRequested));
-                        } else if let Some(edges) = w.edges_at(x, y) {
-                            let frame = w.frame();
-                            w.right_edge = edges.left.then_some(frame.x + frame.w as i32);
-                            self.resize = Some(Resize {
-                                id,
-                                edges,
-                                pointer: (x, y),
-                                size: (w.front.width(), w.front.height()),
-                            });
-                        } else if y < w.content().y {
-                            w.right_edge = None;
-                            self.drag = Some((id, x - w.x, y - w.y));
+                        if id != pressed_on {
+                            // A modal child comes forward instead, and the window under it hears nothing.
+                            self.refused_press = true;
                         } else {
-                            self.capture = Some(id);
+                            self.may_paste = true;
+                            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                                if w.close().contains(x, y) {
+                                    out.push(Self::delivery(w, 0, Message::CloseRequested));
+                                } else if let Some(edges) = w.edges_at(x, y) {
+                                    let frame = w.frame();
+                                    w.right_edge = edges.left.then_some(frame.x + frame.w as i32);
+                                    self.resize = Some(Resize {
+                                        id,
+                                        edges,
+                                        pointer: (x, y),
+                                        size: (w.front.width(), w.front.height()),
+                                    });
+                                } else if y < w.content().y {
+                                    w.right_edge = None;
+                                    self.drag = Some((id, x - w.x, y - w.y));
+                                } else {
+                                    self.capture = Some(id);
+                                }
+                            }
                         }
                     } else {
                         self.set_focus(None, &mut out);
@@ -1031,14 +1165,17 @@ impl Server {
                 if down && let Some(resize) = self.resize {
                     self.apply_resize(resize, x, y, &mut out);
                 }
+                // A press already under way finishes where it started, even if a modal child has opened since.
                 let target = self.capture.or_else(|| {
                     self.windows
                         .iter()
                         .rfind(|w| w.content().contains(x, y))
                         .map(|w| w.id)
+                        .filter(|id| self.input_window(*id) == *id)
                 });
                 if self.drag.is_none()
                     && self.resize.is_none()
+                    && !self.refused_press
                     && let Some(w) = self.windows.iter().find(|w| Some(w.id) == target)
                 {
                     out.push(Self::delivery(
@@ -1055,6 +1192,7 @@ impl Server {
                     self.drag = None;
                     self.resize = None;
                     self.capture = None;
+                    self.refused_press = false;
                 }
                 self.down = down;
                 let cursor = match self.resize {
@@ -1064,6 +1202,7 @@ impl Server {
                         .windows
                         .iter()
                         .rfind(|w| w.frame().contains(x, y) || w.edges_at(x, y).is_some())
+                        .filter(|w| self.input_window(w.id) == w.id)
                         .and_then(|w| w.edges_at(x, y))
                         .map_or(Cursor::Arrow, Cursor::of),
                 };
@@ -1134,7 +1273,7 @@ impl Server {
                 ),
                 0x24282a,
             );
-            crate::ui::bevel(c, w.frame(), Theme::FACE, false);
+            bevel(c, w.frame(), Theme::FACE, false);
             let active = Some(w.id) == focus;
             let title = Rect::new(w.x + 3, w.y + 3, w.frame().w - 6, TITLE_H - 5);
             c.fill(title, if active { Theme::TITLE } else { 0x686a6b });
@@ -1146,7 +1285,7 @@ impl Server {
                     .min(title.w / 2),
                 title.h,
             );
-            crate::ui::bevel(
+            bevel(
                 c,
                 tab,
                 if active { Theme::TAB } else { Theme::SHADOW },
@@ -1172,7 +1311,7 @@ impl Server {
                     c.fill(notch, 0x24282a);
                 }
             }
-            crate::ui::bevel(c, w.close(), Theme::FACE, false);
+            bevel(c, w.close(), Theme::FACE, false);
             c.text(w.close().x + 4, w.close().y - 1, "x", Theme::INK, w.close());
             c.blit(&w.front, w.content().x, w.content().y);
         }

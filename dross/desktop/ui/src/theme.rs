@@ -1,5 +1,5 @@
 //! What things look like, by purpose. One theme for now.
-use oscar_desktop::ui::Theme as Desktop;
+use oscar_desktop::theme::Theme as Desktop;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {

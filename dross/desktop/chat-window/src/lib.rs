@@ -5,11 +5,11 @@
 
 extern crate alloc;
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use oscar_text::Truncate;
 use oscar_ui::{
-    Backend, Cx, Event, Id, Key, PaintCx, Proposal, Rect, Role, Semantics, Size, Ui, Widget,
-    widgets::{Align, Button, Column, Frame, Label, Row, Scroll, TextArea},
+    Backend, Event, Id, Key, Rect, Ui,
+    widgets::{Align, Button, Column, Frame, Image, Label, Picture, Row, Scroll, TextArea},
 };
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
@@ -88,7 +88,12 @@ impl ChatWindow {
         );
         ui.set_flex(input, 1);
         let icon = ui.add(compose, Frame::sunken().color(ui.theme().panel).padding(4));
-        ui.add(icon, BuddyIcon);
+        let (ground, ink) = (ui.theme().panel, ui.theme().ink);
+        let mut oscar = Image::new(m::oscar());
+        if let Some(picture) = buddy_icon(ground, ink) {
+            oscar = oscar.picture(Arc::new(picture));
+        }
+        ui.add(icon, oscar);
 
         let foot = ui.add(body, Row::new());
         let status = ui.add(foot, Label::plain("").truncate(Truncate::End));
@@ -258,47 +263,37 @@ impl ChatWindow {
 }
 
 /// Oscar's buddy icon, 48 pixels square: his can, the lid up, his eyes in the gap.
-struct BuddyIcon;
-impl Widget for BuddyIcon {
-    fn measure(&mut self, _cx: &mut Cx, _proposal: Proposal) -> Size {
-        Size {
-            width: 48,
-            height: 48,
+fn buddy_icon(ground: u32, ink: u32) -> Option<Picture> {
+    const SIDE: usize = 48;
+    const METAL: u32 = 0x8c949a;
+    const DARK: u32 = 0x3c4246;
+    const FUR: u32 = 0x5f9a32;
+    let mut pixels = vec![ground; SIDE * SIDE];
+    let mut fill = |rect: Rect, color: u32| {
+        for y in rect.y..rect.y + rect.h as i32 {
+            let row = y as usize * SIDE;
+            pixels[row + rect.x as usize..row + rect.x as usize + rect.w as usize].fill(color);
         }
+    };
+    // Lid and handle, raised.
+    fill(Rect::new(2, 6, 44, 5), METAL);
+    fill(Rect::new(2, 10, 44, 1), DARK);
+    fill(Rect::new(18, 2, 12, 4), DARK);
+    // Oscar between lid and can.
+    fill(Rect::new(6, 11, 36, 9), FUR);
+    for x in [14, 26] {
+        fill(Rect::new(x, 12, 8, 7), 0xffffff);
+        fill(Rect::new(x + 3, 15, 3, 3), ink);
     }
-    fn paint(&self, cx: &mut PaintCx) {
-        const METAL: u32 = 0x8c949a;
-        const DARK: u32 = 0x3c4246;
-        const FUR: u32 = 0x5f9a32;
-        let ink = cx.theme().ink;
-        // Centered in whatever height the row gave it.
-        let y = (cx.height() as i32 - 48) / 2;
-        // Lid and handle, raised.
-        cx.fill(Rect::new(2, y + 6, 44, 5), METAL);
-        cx.fill(Rect::new(2, y + 10, 44, 1), DARK);
-        cx.fill(Rect::new(18, y + 2, 12, 4), DARK);
-        // Oscar between lid and can.
-        cx.fill(Rect::new(6, y + 11, 36, 9), FUR);
-        for x in [14, 26] {
-            cx.fill(Rect::new(x, y + 12, 8, 7), 0xffffff);
-            cx.fill(Rect::new(x + 3, y + 15, 3, 3), ink);
-        }
-        cx.fill(Rect::new(12, y + 11, 24, 1), DARK);
-        // The can: rim, ribs, base.
-        cx.fill(Rect::new(4, y + 20, 40, 26), METAL);
-        cx.fill(Rect::new(3, y + 20, 42, 2), DARK);
-        for x in (9..42).step_by(7) {
-            cx.fill(Rect::new(x, y + 24, 2, 19), DARK);
-        }
-        cx.fill(Rect::new(5, y + 45, 38, 2), DARK);
+    fill(Rect::new(12, 11, 24, 1), DARK);
+    // The can: rim, ribs, base.
+    fill(Rect::new(4, 20, 40, 26), METAL);
+    fill(Rect::new(3, 20, 42, 2), DARK);
+    for x in (9..42).step_by(7) {
+        fill(Rect::new(x, 24, 2, 19), DARK);
     }
-    fn semantics(&self) -> Semantics {
-        Semantics {
-            role: Role::Image,
-            name: String::new(),
-            value: String::new(),
-        }
-    }
+    fill(Rect::new(5, 45, 38, 2), DARK);
+    Picture::new(SIDE as u32, SIDE as u32, pixels)
 }
 
 /// A conversation in several scripts, for tests and the native check.

@@ -38,6 +38,15 @@ fn settle(ui: &mut Ui<Headless>, app: &mut Notepad) {
         }
     }
 }
+/// Clicks a button of the alert that's open.
+fn answer(ui: &mut Ui<Headless>, app: &mut Notepad, name: &str) {
+    let alert = ui.dialog_window().expect("an alert");
+    let rect = alert.find(Role::Button, name).unwrap().rect;
+    let (x, y) = (rect.x + 4, rect.y + 4);
+    alert.input(Input::Pointer { x, y, down: true });
+    alert.input(Input::Pointer { x, y, down: false });
+    settle(ui, app);
+}
 fn typed(ui: &mut Ui<Headless>, text: &str) {
     ui.type_text(text);
 }
@@ -165,27 +174,64 @@ fn unsaved_changes_are_guarded() {
     ctrl(&mut ui, 'n');
     settle(&mut ui, &mut app);
     assert_eq!(document(&mut ui), "precious", "not yet");
-    assert!(visible(&mut ui, Role::Label, "Discard unsaved changes?"));
-    // Cancel keeps it and returns to the document.
-    let cancel = ui
-        .describe()
-        .into_iter()
-        .rfind(|i| i.role == Role::Button && i.name == "Cancel" && i.rect.w != 0)
-        .unwrap();
-    ui.invoke(cancel.id, oscar_ui::Action::Activate);
+    let alert = ui.dialog_window().expect("an alert");
+    assert!(alert.find(Role::Label, "Discard unsaved changes?").is_some());
+    assert_eq!(alert.backend().related.as_ref().unwrap().0, oscar_ui::Relation::Modal);
+    // Asking again, as a quick second press does, doesn't ask twice.
+    ctrl(&mut ui, 'n');
     settle(&mut ui, &mut app);
+    // Cancel keeps it and returns to the document.
+    answer(&mut ui, &mut app, "Cancel");
+    assert!(ui.dialog_window().is_none());
     assert_eq!(document(&mut ui), "precious");
     typed(&mut ui, "!");
+    settle(&mut ui, &mut app);
+    assert_eq!(document(&mut ui), "precious!");
+    // Enter means Cancel, so that a stray press loses nothing.
+    ctrl(&mut ui, 'n');
+    settle(&mut ui, &mut app);
+    ui.dialog_window().unwrap().input(Input::press(Key::Enter, Mods::default()));
+    settle(&mut ui, &mut app);
+    assert!(ui.dialog_window().is_none());
+    assert_eq!(document(&mut ui), "precious!");
+    // Escape too.
+    ctrl(&mut ui, 'n');
+    settle(&mut ui, &mut app);
+    ui.dialog_window().unwrap().input(Input::press(Key::Escape, Mods::default()));
     settle(&mut ui, &mut app);
     assert_eq!(document(&mut ui), "precious!");
     // Discard goes ahead.
     ctrl(&mut ui, 'n');
     settle(&mut ui, &mut app);
-    let discard = ui.find(Role::Button, "Discard").unwrap().id;
-    ui.invoke(discard, oscar_ui::Action::Activate);
-    settle(&mut ui, &mut app);
+    answer(&mut ui, &mut app, "Discard");
     assert_eq!(document(&mut ui), "");
     assert!(!app.is_changed());
+}
+
+#[test]
+fn opening_over_unsaved_changes_asks_first_then_asks_for_the_path() {
+    let (mut ui, mut app) = opened();
+    typed(&mut ui, "precious");
+    ctrl(&mut ui, 'o');
+    settle(&mut ui, &mut app);
+    assert!(!visible(&mut ui, Role::TextField, "File path"));
+    answer(&mut ui, &mut app, "Discard");
+    assert!(visible(&mut ui, Role::TextField, "File path"));
+}
+
+#[test]
+fn with_no_room_to_ask_nothing_is_lost() {
+    let (mut ui, mut app) = opened();
+    typed(&mut ui, "precious");
+    settle(&mut ui, &mut app);
+    ui.backend_mut().refuse_windows = true;
+    ctrl(&mut ui, 'n');
+    settle(&mut ui, &mut app);
+    assert_eq!(document(&mut ui), "precious");
+    assert!(ui.find(Role::Label, "No room for another window.").is_some());
+    ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    settle(&mut ui, &mut app);
+    assert!(!app.closed);
 }
 
 #[test]
@@ -198,9 +244,16 @@ fn closing_with_unsaved_changes_asks_and_without_them_closes() {
         .push_back(BackendEvent::CloseRequested);
     settle(&mut ui, &mut app);
     assert!(!app.closed);
-    let discard = ui.find(Role::Button, "Discard").unwrap().id;
-    ui.invoke(discard, oscar_ui::Action::Activate);
+    // The alert's own close box keeps it open.
+    ui.dialog_window().unwrap().backend_mut().pending.push_back(BackendEvent::CloseRequested);
     settle(&mut ui, &mut app);
+    assert!(!app.closed);
+    assert!(ui.dialog_window().is_none());
+    ui.backend_mut()
+        .pending
+        .push_back(BackendEvent::CloseRequested);
+    settle(&mut ui, &mut app);
+    answer(&mut ui, &mut app, "Discard");
     assert!(app.closed);
     let (mut ui, mut app) = opened();
     ui.backend_mut()
@@ -216,7 +269,7 @@ fn menu_items_work_like_their_shortcuts() {
     let rect = ui
         .describe()
         .into_iter()
-        .find(|i| i.role == Role::Menu)
+        .find(|i| i.role == Role::MenuBar)
         .unwrap()
         .rect;
     let y = rect.y + 8;
@@ -233,9 +286,9 @@ fn menu_items_work_like_their_shortcuts() {
     let popup = ui
         .describe()
         .into_iter()
-        .find(|i| i.role == Role::MenuItem)
+        .find(|i| i.role == Role::Menu)
         .expect("Edit menu");
-    assert!(popup.name.contains("Select All"), "{}", popup.name);
+    assert!(popup.items.iter().any(|i| i.name == "Select All"), "{:?}", popup.items);
     click(
         &mut ui,
         popup.rect.x + 8,
@@ -253,4 +306,37 @@ fn menu_items_work_like_their_shortcuts() {
 fn messages_exist() {
     let intl = Intl::new(&["en"]);
     assert_eq!(intl.format(&m::title()), "Untitled - Notepad");
+}
+
+/// The Edit menu's Undo line, read by opening the menu.
+fn undo_line(ui: &mut Ui<Headless>) -> oscar_ui::Item {
+    let bar = ui.describe().into_iter().find(|i| i.role == Role::MenuBar).unwrap();
+    let edit = bar.items.iter().find(|i| i.name == "Edit").unwrap().rect;
+    let (x, y) = (edit.x + 8, edit.y + 8);
+    ui.input(Input::Pointer { x, y, down: true });
+    ui.input(Input::Pointer { x, y, down: false });
+    ui.frame().unwrap();
+    let menu = ui.describe().into_iter().find(|i| i.role == Role::Menu).expect("Edit menu");
+    ui.input(Input::press(Key::Escape, Mods::default()));
+    menu.items.iter().find(|i| i.name == "Undo").cloned().unwrap()
+}
+
+#[test]
+fn undo_is_offered_only_when_theres_something_to_undo() {
+    let (mut ui, mut app) = opened();
+    assert!(!undo_line(&mut ui).enabled);
+    typed(&mut ui, "words");
+    settle(&mut ui, &mut app);
+    assert!(undo_line(&mut ui).enabled);
+    ctrl(&mut ui, 'z');
+    settle(&mut ui, &mut app);
+    assert_eq!(document(&mut ui), "");
+    assert!(!undo_line(&mut ui).enabled);
+    typed(&mut ui, "more");
+    settle(&mut ui, &mut app);
+    assert!(undo_line(&mut ui).enabled);
+    // A file just opened has no history.
+    app.opened(&mut ui, "a.txt", "text");
+    settle(&mut ui, &mut app);
+    assert!(!undo_line(&mut ui).enabled);
 }

@@ -176,6 +176,18 @@ pub const SCENES: &[Scene] = &[
         run: scrolled,
     },
     Scene {
+        name: "en-XA",
+        locale: "en-XA",
+        scale: 1,
+        run: filled,
+    },
+    Scene {
+        name: "ar-XB",
+        locale: "ar-XB",
+        scale: 1,
+        run: filled,
+    },
+    Scene {
         name: "ja",
         locale: "ja",
         scale: 1,

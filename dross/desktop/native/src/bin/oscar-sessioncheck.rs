@@ -192,8 +192,8 @@ fn start(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
     let bridge_child = unsafe { OwnedHandle::from_raw(bridge_child) };
     let builder = Builder::default()
         .handle("terminal", bridge_child.as_handle().as_raw())
-        .value("columns", "100")
-        .value("rows", "27");
+        .value("columns", "87")
+        .value("rows", "24");
     owner.diagnostic.at(Site::BridgeImage, 0);
     let image = required(b, "terminal-bridge")?;
     owner.diagnostic.trace.bridge.image = image.0;
@@ -233,6 +233,12 @@ fn start(b: &Bootstrap, owner: &mut Owner) -> Result<(), Error> {
         .value("app", "terminal")
         .value("client-width", "800")
         .value("client-height", "500");
+    // The terminal's fonts, as the session passes them on.
+    for (name, handle) in &b.handles {
+        if name.starts_with("file/") {
+            builder = builder.handle(name, *handle);
+        }
+    }
     for key in [
         "width",
         "height",

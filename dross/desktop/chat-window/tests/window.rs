@@ -21,7 +21,7 @@ fn text() -> TextSystem {
         "fonts/NotoSansHebrew-Regular.ttf",
         "fonts/NotoSansDevanagari-Regular.ttf",
         "fonts/NotoSansThai-Regular.ttf",
-        "target/fonts/NotoSansCJKjp-Regular.otf",
+        "fonts/cjk/NotoSansCJKjp-Regular.otf",
     ] {
         let file = desktop().join(font);
         let bytes = fs::read(&file)

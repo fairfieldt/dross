@@ -19,18 +19,6 @@ test = false
 bench = false
 
 [[bin]]
-name = "trash"
-required-features = ["native"]
-test = false
-bench = false
-
-[[bin]]
-name = "oscar-terminal"
-required-features = ["native"]
-test = false
-bench = false
-
-[[bin]]
 name = "oscar-session"
 required-features = ["native"]
 test = false

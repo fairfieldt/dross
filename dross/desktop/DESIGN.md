@@ -104,13 +104,12 @@ composition: op 42 `Preedit` to the client, op 43 `TextState` from it. Pointer c
 coordinates are content-relative. During pointer capture they may be outside the
 content rectangle, allowing widgets to cancel release-outside actions.
 
-Window focus and widget focus are distinct. The server raises/focuses a window on
+Window focus and control focus are distinct. The server raises/focuses a window on
 pointer press, owns title dragging and close-box actions, and consumes Alt-Tab.
-The toolkit uses caller-stable IDs, explicit begin/end event transactions,
-pointer capture, release activation and tab traversal. All widget and terminal
-drawing is clipped through the canvas. Trash switches between terminal input and
-widget navigation using Ctrl-Tab. The current desktop client contains a dock,
-front panel and terminal rather than a separate privileged desktop process.
+Inside a window, pointer capture, release activation and tab traversal belong to the
+toolkit, in the client ([TOOLKIT.md](TOOLKIT.md)). Trash moves between the terminal
+and its controls using Ctrl-Tab. The desktop client contains a dock, front panel and
+terminal rather than a separate privileged desktop process.
 
 ## Native startup contract
 
@@ -125,7 +124,7 @@ It receives a normal `dross-rt` bootstrap message:
 | `@display` | Exclusive writable/mappable framebuffer memory object; no root resource |
 | `@input` | Trusted seat channel carrying protocol Input packets |
 | `@terminal` | Required only in terminal mode: duplex channel of raw terminal bytes |
-| `@file/NAME` | Optional read-only file objects exposed to Trash |
+| `@file/NAME` | Read-only file objects: the fonts that `trash` and `oscar-terminal` need, and others, exposed to Trash |
 | `width`, `height`, `stride` | Display pixels and stride in pixels |
 | `format` | `bgr` (XRGB8888 words) or `rgb` (red/blue swapped at scanout) |
 | `offset` | Optional byte offset of the framebuffer in the object; 4-byte aligned |
@@ -143,12 +142,13 @@ observe peer closure and exit. There is no automatic restart policy yet.
 For a custom supervisor, windowd accepts `@display`, `@input`, `@control` and up to
 16 distinct `@client/NAME` endpoints plus the display values above. Its `control`
 channel is a lifetime capability: closing its peer ends the server; sending data
-is an error. Trash accepts `@window`, optional `@file/NAME`, and optional
+is an error. Trash accepts `@window`, fonts as `@file/NAME`, other `@file/NAME`, and optional
 `width`/`height`. `oscar-terminal` additionally requires `@terminal`. Terminal data
 is raw bytes in channel messages up to 60 KiB, without handles. Input is VT-style
 encoded bytes in the reverse direction. The stream peer is responsible for process
-launch, echo, line discipline and matching the terminal dimensions. v1 dimensions
-are fixed for the connection's lifetime, so no resize stream message is needed.
+launch, echo, line discipline and matching the terminal dimensions: 82×24 for the default
+window, 87×24 at 800×500. v1 dimensions are fixed for the connection's lifetime, so no
+resize stream message is needed.
 
 ## Hardware integration boundary
 
@@ -168,24 +168,23 @@ page-flip channel. Connector/mode selection is outside its current scope.
 ## Current scope and limits
 
 Implemented: opaque fixed-size movable windows, focus/stacking, capture, close and
-disconnect; software decoration/composition; themed buttons, scrollbar and row
-layout; terminal widget; Trash's real command interpreter; host PTY adapter; native
-channel byte-stream adapter; isolated session launcher.
+disconnect; software decoration/composition; Trash's window on the toolkit, with its
+real command interpreter; host PTY adapter; native channel byte-stream adapter;
+isolated session launcher.
 
 The terminal handles incremental UTF-8, delayed wrap, CR/LF/backspace/tab, cursor
 motion/save/restore, erase, scroll regions, alternate screen, cursor visibility,
 16/256/true-color SGR, inverse/bold, and bounded scrollback. OSC/DCS/PM/APC strings
 are safely consumed and ignored. It is an ANSI subset, not a full xterm: no wide or
 combining glyph layout, selection/clipboard, IME, mouse reporting, terminal replies,
-or complete terminfo conformance. The bundled raster font is Basic Latin; other
-scalars are retained in cells and drawn as fallback glyphs. `TERM=xterm-256color`
+or complete terminfo conformance. Each cell draws its one scalar through the toolkit, in
+Noto Sans Mono and what falls back from it. `TERM=xterm-256color`
 in the host is a pragmatic color hint; full-screen applications may use unsupported
 editing sequences. No full-screen application compatibility is claimed.
 
 There is no dynamic connection broker, resizing, multi-display, transparency,
 accessibility tree, storage service, native POSIX PTY, fork/exec integration, or
-graphical file manager. The toolkit is a small initial widget set with explicit
-state; adding menus/text fields can follow the same stable-ID/event contract.
+graphical file manager.
 Native Trash does not make Linux's logged stdout into terminal output: that needs
 an actual process/PTY service rather than intercepting the kernel log.
 

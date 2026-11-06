@@ -21,17 +21,19 @@ cargo run -p oscar-desktop-host -- --headless target/desktop.ppm help "echo 'Osc
 
 Drag the title bar to move a window. Click its close box to close it. Click the
 terminal to type. Ctrl-Tab moves between the terminal and the controls; Tab and
-Shift-Tab move between controls, and Enter activates a button. Alt-Tab cycles
-windows when more than one connection is provisioned. Page Up/Down, the Older/Newer
-buttons, and the scrollbar move through terminal history. `%layout=` on `oscar-session` names
-the keyboard layouts (`us`, `us-intl`, `ar`), separated by commas, and Super-Shift-Space goes to the next.
+Shift-Tab move between controls and on to the terminal, and Enter or Space activates a
+button. Alt-Tab cycles windows when more than one connection is provisioned. Page
+Up/Down, the Older/Newer buttons, the wheel and the scrollbar move through terminal
+history. `%layout=` on `oscar-session` names the keyboard layouts (`us`, `us-intl`, `ar`), separated by
+commas, and Super-Shift-Space goes to the next.
 
 Trash supports `help`, `echo`, `clear`, `history`, `pwd`, `cd`, `ls`, `cat`, and
 `exit`, single and double quotes, backslash escaping, cursor editing, and 64 commands
 of history. Ctrl-C cancels input; Ctrl-L clears the screen; Ctrl-A/E move to the
 start/end; Ctrl-U erases the prefix; Ctrl-D exits an empty prompt. The host backend
 reads the actual filesystem with the launching user's privileges. The native
-backend exposes only the read-only `file/*` capabilities in its bootstrap message.
+backend exposes only the read-only `file/*` capabilities in its bootstrap message,
+other than its fonts.
 There are no invented filesystem entries. Pipes, redirection, expansion, and
 external commands are not part of Trash's initial command language. Use `--exec`
 for an existing shell and its normal process semantics.
@@ -52,11 +54,11 @@ session supervisor
 | --- | --- |
 | `core/src/protocol.rs` | Versioned packets, exact length checking, bounded uploads and typed input |
 | `core/src/canvas.rs` | Clipped XRGB8888 surfaces, text rasterization, blitting |
-| `core/src/server.rs` | Window ownership, quotas, staging/presentation, focus, stacking, decoration, drag, input capture and composition |
+| `core/src/server.rs` | Window ownership, quotas, staging/presentation, focus, stacking, related and modal windows, decoration, drag, input capture and composition |
 | `text/` | Unicode text: fonts from memory, shaping, bidi, line breaking, truncation, glyph masks and cache |
 | `text-native/` | Fonts as memory objects on dross; a check that renders the text corpus there |
-| `fonts/` | Noto fonts for the interface, TeX Gyre and IBM Plex Mono for documents, and their licenses; `fetch.sh` downloads the CJK fonts, which are too large to track |
-| `core/src/ui.rs` | The immediate-mode toolkit Trash and the terminal still use; `ui/` replaces it |
+| `fonts/` | Noto fonts for the interface, TeX Gyre and IBM Plex Mono for documents, and their licenses; `fetch.sh` downloads the CJK fonts to `fonts/cjk`, as they are too large to track |
+| `core/src/theme.rs` | The desktop's colors and bevel, for the window server's frames on either renderer and for `ui/`'s theme |
 | `ui/` | The GUI toolkit: retained tree of controls, layout, damage, focus, events, semantics. [TOOLKIT.md](TOOLKIT.md) |
 | `ui-native/` | The toolkit on the window server; `test-qemu.py`, and `oscar-uicheck` |
 | `ui-gallery/` | A form in every language, for tests |
@@ -64,16 +66,16 @@ session supervisor
 | `chat-window/` | The chat window |
 | `http/` | HTTP/1.1 over any byte stream, on either network |
 | `tls/` | TLS 1.3 between that and TCP: `rustls` and `ring` |
-| `term/` | A terminal with tabs |
+| `term/` | A terminal with tabs, and the terminal control the next row uses |
+| `trash/` | Trash's window: dock, front panel, scrollbar and terminal, with the shell (`trash`) or a byte stream (`oscar-terminal`); a window on a window server in the same process, for the host and tests |
 | `notepad/` | A basic text editor; native, in the directory it is given as `files` |
 | `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
 | `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
 | `webb3/` | A webb3 client: tasks, inbox, new tasks; native program with plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
-| `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen, drawing and key encoding |
+| `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |
-| `core/src/app.rs` | Trash/Terminal client, dock and front panel, upload/acknowledgement lifecycle |
 | `host/` | Host display/input, real PTYs, filesystem, headless PPM output |
 | `native/` | Dross channel/display adapters and opt-in process launcher |
 
@@ -163,7 +165,7 @@ script to run, whose exit code is the program's:
 channel term
 channel files
 native fsd @disk=block @files=files %writable=1 %files-root=/home
-native oscar-session ... @module/oscar-terminal=module/oscar-terminal @term=terminal %app=terminal
+native oscar-session ... @module/oscar-terminal=module/oscar-terminal @module/NotoSans-Regular.ttf=file/NotoSans-Regular.ttf @module/NotoSansMono-Regular.ttf=file/NotoSansMono-Regular.ttf @term=terminal %app=terminal
 native oscar-python @term=console @files=files
 ```
 
@@ -178,6 +180,7 @@ text-native/test-qemu.py
 ui-native/test-qemu.py
 ui-native/test-qemu.py --keyboard  # types through the USB seat on each layout, with the test composer
 ui-native/test-qemu.py --chat
+ui-native/test-qemu.py --trash  # Trash's commands, controls and history, then exit
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --scrawl  # Scrawl: types, formats, uses the menus and saves
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
@@ -193,11 +196,13 @@ ui-native/test-qemu.py --play   # the demo in a window, to use by hand
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build -p oscar-desktop-native --features native --bins --target x86_64-unknown-none
 cargo clippy -p oscar-desktop-native --features native --bins --target x86_64-unknown-none -- -D warnings
+cargo build -p oscar-trash --features app --bins --target x86_64-unknown-none
 ```
 
-The native build produces `oscar-windowd`, `trash`, `oscar-terminal` and
-`oscar-session` in this workspace's target directory. It does not copy them into
-an ESP. See [DESIGN.md](DESIGN.md) for the protocol, resource model, bootstrap
+The native builds produce `oscar-windowd` and `oscar-session`, and `trash` and
+`oscar-terminal`, in this workspace's target directory. They don't copy them into
+an ESP. `trash` and `oscar-terminal` need `file/NotoSans-Regular.ttf` and
+`file/NotoSansMono-Regular.ttf`. See [DESIGN.md](DESIGN.md) for the protocol, resource model, bootstrap
 contracts, integration boundary and current limits, and [TOOLKIT.md](TOOLKIT.md) for
 the planned GUI toolkit.
 

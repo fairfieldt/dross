@@ -75,12 +75,14 @@ pub enum InputEvent<'a> {
 }
 
 /// A control's role for tests and, later, for assistive technology.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Role {
+    #[default]
     Group,
     Label,
     Button,
     Tab,
+    MenuBar,
     Menu,
     MenuItem,
     Terminal,
@@ -88,14 +90,49 @@ pub enum Role {
     ScrollArea,
     Image,
     Document,
+    Select,
+    List,
+    Checkbox,
+    Radio,
+    RadioGroup,
+    Slider,
+    ProgressBar,
+    Splitter,
+    NumberField,
+}
+
+/// What's true of a control or a part of it just now. Whether a control is enabled comes from the
+/// tree, as `Info::enabled`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub checked: bool,
+    /// Neither checked nor unchecked, as when some of what it stands for is and some isn't.
+    pub mixed: bool,
+    pub selected: bool,
+    pub expanded: bool,
+}
+
+/// A part of a control that isn't a control itself, such as a radio button or a menu's line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Item {
+    pub role: Role,
+    pub name: String,
+    pub value: String,
+    pub state: State,
+    pub enabled: bool,
+    /// Relative to the control in `Semantics`, and in window coordinates in `Info`.
+    pub rect: Rect,
 }
 
 /// What a control reports about itself.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Semantics {
     pub role: Role,
     pub name: String,
     pub value: String,
+    pub state: State,
+    /// Its parts, in order, for those who'd otherwise have to look at pixels.
+    pub items: Vec<Item>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,7 +170,12 @@ pub trait Widget: Any {
     fn text_input(&self) -> Option<TextInput> {
         None
     }
-    /// Whether Tab goes to this control rather than moving focus, as in a terminal.
+    /// Whether focus comes here only by Tab, so that a press leaves it where it was, as on the bar of a
+    /// split: dragging that shouldn't take the keyboard from what's being typed in.
+    fn tab_only(&self) -> bool {
+        false
+    }
+    /// Whether Tab goes to this control rather than moving focus, as in a terminal. Ctrl-Tab still does.
     fn wants_tab(&self) -> bool {
         false
     }
@@ -144,11 +186,7 @@ pub trait Widget: Any {
     /// A timer set with [`Cx::set_timer`] expired.
     fn timer(&mut self, _cx: &mut Cx) {}
     fn semantics(&self) -> Semantics {
-        Semantics {
-            role: Role::Group,
-            name: String::new(),
-            value: String::new(),
-        }
+        Semantics::default()
     }
     fn action(&mut self, _cx: &mut Cx, _action: &Action) {}
     /// The place at this height, for content a `Scroll` should hold still when it changes.
@@ -180,6 +218,8 @@ pub enum DefaultRole {
     Default,
     /// Escape activates it.
     Cancel,
+    /// Enter and Escape both do, for a button that's the only choice or the safe one.
+    Both,
 }
 
 /// A control that can hold others, so `Ui::add` can check its parent at compile time.

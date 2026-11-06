@@ -1,16 +1,19 @@
 //! The window: the tree, the frame cycle and input routing.
 use crate::{
-    Action, AnyId, Backend, BackendError, BackendEvent, Container, Handled, Id, Input, InputEvent,
-    Key, KeyState, Mods, PaintCx, Preedit, Proposal, Rect, Role, Size, TextState, Theme, Widget,
+    Action, AnyId, Backend, BackendError, BackendEvent, Container, Handled, Headless, Id, Input,
+    InputEvent, Item, Key, KeyState, Mods, PaintCx, Preedit, Proposal, Rect, Relation, Role, Size, State,
+    TextState, Theme, Widget,
+    dialog::Held,
     tree::{self, Tree},
     widget::{Cx, DefaultRole, Shared},
-    widgets::Column,
+    widgets::{Column, Scroll},
 };
 use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
 use core::any::Any;
+use oscar_desktop::protocol::MAX_TITLE;
 use oscar_desktop::{canvas::Canvas, keyboard::latin_fallback};
-use oscar_intl::Intl;
-use oscar_text::{TextLayout, TextSystem};
+use oscar_intl::{Intl, Msg};
+use oscar_text::{TextLayout, TextSystem, clean};
 
 /// What the application hears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,10 @@ pub struct Info {
     pub role: Role,
     pub name: String,
     pub value: String,
+    pub state: State,
+    /// Its parts, in order: a radio group's buttons, a menu's lines. Their rectangles are in
+    /// window coordinates.
+    pub items: Vec<Item>,
     /// Whether it and everything around it are enabled.
     pub enabled: bool,
     pub focused: bool,
@@ -115,6 +122,9 @@ pub struct Ui<B: Backend> {
     unhandled: Option<(Key, Mods, String)>,
     /// What the backend last heard.
     text_state: TextState,
+    /// Dialogs open over this window, which its `wait` serves.
+    pub(crate) dialogs: Vec<Held<B>>,
+    pub(crate) next_dialog: u32,
 }
 
 /// A tooltip showing. It's only drawn: it takes no input, and anything the user does removes it.
@@ -134,6 +144,27 @@ const TIP_DELAY: u64 = 600_000_000;
 const TIP_HOLD: u64 = 6_000_000_000;
 const TIP_PAD_X: u32 = 5;
 const TIP_PAD_Y: u32 = 2;
+/// The glyph cache of a window a program opens from another.
+const CHILD_GLYPHS: usize = 1 << 20;
+
+impl Ui<Headless> {
+    /// What's been built here, in a window of the program's own, whose size the window server has said.
+    pub(crate) fn fitted<B: Backend>(self, backend: B, width: u32, height: u32) -> Result<Ui<B>, BackendError> {
+        let (text, intl) = (TextSystem::new(0), Intl::new(&[]));
+        let scale = self.shared.scale;
+        let mut window = Ui::open(backend, UiOptions { width, height, scale, text, intl })?;
+        let now = window.shared.now;
+        let clipboard = window.shared.system_clipboard;
+        (window.tree, window.shared, window.root) = (self.tree, self.shared, self.root);
+        window.shared.now = now;
+        window.shared.system_clipboard = clipboard;
+        window.shared.needs_layout = true;
+        window.shared.damage.clear();
+        let (width, height) = (window.width, window.height);
+        window.shared.add_damage(Rect::new(0, 0, width, height));
+        Ok(window)
+    }
+}
 
 impl<B: Backend> Ui<B> {
     pub fn open(backend: B, options: UiOptions) -> Result<Self, BackendError> {
@@ -141,7 +172,7 @@ impl<B: Backend> Ui<B> {
         let canvas =
             Canvas::new(options.width, options.height).map_err(|_| BackendError::Protocol)?;
         let language = String::from(options.intl.language());
-        let mut tree = Tree::default();
+        let mut tree = Tree::for_a_window();
         let theme = Theme::default();
         // The root's background is what damaged areas are repainted over.
         let (root, _) = tree.insert(Box::new(Column::new().background(theme.face)), None);
@@ -189,11 +220,82 @@ impl<B: Backend> Ui<B> {
             eat_text: false,
             unhandled: None,
             text_state: TextState::default(),
+            dialogs: Vec::new(),
+            next_dialog: 0,
         };
         ui.shared.system_clipboard = ui.backend.has_clipboard();
         ui.shared.now = ui.backend.now();
         ui.shared.add_damage(Rect::new(0, 0, width, height));
         Ok(ui)
+    }
+
+    /// Opens a window related to this one, with the same fonts and languages, to fill and to wait on with
+    /// [`AnyWindow`]. A logical size; it's smaller if the screen is. For a window that's only a question or a form,
+    /// [`Dialog`](crate::Dialog) and [`Alert`](crate::Alert) are less to do.
+    pub fn open_child(&mut self, width: u32, height: u32, title: &Msg, relation: Relation) -> Result<Ui<B>, BackendError> {
+        let scale = self.shared.scale;
+        let title = self.title_of(title);
+        let (backend, width, height) = self.backend.open_child(width * scale, height * scale, &title, relation)?;
+        let text = self.shared.text.another(CHILD_GLYPHS);
+        let intl = self.shared.intl.another();
+        Ui::open(backend, UiOptions { width, height, scale, text, intl })
+    }
+
+    /// A window's title in the user's language, as much as the window server takes. It has no use for isolating marks.
+    pub(crate) fn title_of(&self, title: &Msg) -> String {
+        let title = self.shared.intl.format(title);
+        let mut title = String::from(clean::identifier(&title));
+        title.truncate(clean::snap_to_grapheme(&title, MAX_TITLE));
+        title
+    }
+
+    /// A window's content with nowhere to show yet, on the fonts and languages of this window. It takes a window
+    /// server's window with [`Ui::fitted`].
+    pub(crate) fn draft(&self, width: u32, height: u32) -> Result<Ui<Headless>, BackendError> {
+        let text = self.shared.text.another(CHILD_GLYPHS);
+        let intl = self.shared.intl.another();
+        let scale = self.shared.scale;
+        Ui::open(Headless::default(), UiOptions { width: width * scale, height: height * scale, scale, text, intl })
+    }
+
+    /// The width this window's content wants, with its text all on one line.
+    pub(crate) fn natural_width(&mut self) -> u32 {
+        let unwrapped = Proposal { width: None, height: None };
+        measure_node(&mut self.tree, &mut self.shared, self.root, unwrapped).width
+    }
+
+    /// How tall this window's content is at this width.
+    pub(crate) fn height_at(&mut self, width: u32) -> u32 {
+        let wrapped = Proposal { width: Some(width), height: None };
+        measure_node(&mut self.tree, &mut self.shared, self.root, wrapped).height
+    }
+
+    pub(crate) fn scale(&self) -> u32 {
+        self.shared.scale
+    }
+
+    /// Whether a control has the focus, even if the window doesn't.
+    pub(crate) fn has_focus(&self) -> bool {
+        self.shared.focus.is_some()
+    }
+
+    /// Puts a control in a new scroll, in its place, sharing room as it did.
+    pub(crate) fn scroll_around(&mut self, id: AnyId) {
+        let Some(parent) = self.tree.nodes[id.index as usize].parent else {
+            return;
+        };
+        let params = core::mem::take(&mut self.tree.nodes[id.index as usize].params);
+        let (scroll, _) = self.tree.insert(Box::new(Scroll::new()), Some(parent));
+        let around = &mut self.tree.nodes[parent as usize].children;
+        around.pop();
+        if let Some(place) = around.iter_mut().find(|child| **child == id.index) {
+            *place = scroll;
+        }
+        self.tree.nodes[scroll as usize].params = params;
+        self.tree.nodes[scroll as usize].children.push(id.index);
+        self.tree.nodes[id.index as usize].parent = Some(scroll);
+        self.tree.invalidate(id.index);
+        self.shared.needs_layout = true;
     }
 
     /// The top-level column.
@@ -262,23 +364,32 @@ impl<B: Backend> Ui<B> {
         }
     }
 
-    /// Reads a control. `None` for a stale handle.
+    /// Whether this control is in a dialog open over this window, and so which.
+    fn dialog_with(&mut self, id: AnyId) -> Option<&mut Ui<B>> {
+        self.dialogs.iter_mut().map(|held| &mut held.window).find(|window| window.has(id))
+    }
+    fn has(&self, id: AnyId) -> bool {
+        self.tree.valid(id) || self.dialogs.iter().any(|held| held.window.has(id))
+    }
+
+    /// Reads a control, here or in a dialog open over this window. `None` for a stale handle.
     pub fn get<W: Widget>(&self, id: Id<W>) -> Option<&W> {
-        let node = self.tree.nodes.get(id.index as usize)?;
         if !self.tree.valid(id.into()) {
-            return None;
+            return self.dialogs.iter().find_map(|held| held.window.get(id));
         }
+        let node = self.tree.nodes.get(id.index as usize)?;
         (node.widget.as_deref()? as &dyn Any).downcast_ref()
     }
 
-    /// Changes a control, with access to the toolkit, and redraws and re-measures it.
+    /// Changes a control, here or in a dialog open over this window, with access to the toolkit, and redraws and
+    /// re-measures it.
     pub fn update<W: Widget, R>(
         &mut self,
         id: Id<W>,
         change: impl FnOnce(&mut W, &mut Cx) -> R,
     ) -> Option<R> {
         if !self.tree.valid(id.into()) {
-            return None;
+            return self.dialog_with(id.into())?.update(id, change);
         }
         let mut widget = self.tree.nodes[id.index as usize].widget.take()?;
         let result = {
@@ -320,9 +431,16 @@ impl<B: Backend> Ui<B> {
         }
     }
 
+    /// Allows or stops a control, here or in a dialog open over this window.
     pub fn set_enabled(&mut self, id: impl Into<AnyId>, enabled: bool) {
         let id = id.into();
-        if !self.tree.valid(id) || self.tree.nodes[id.index as usize].enabled == enabled {
+        if !self.tree.valid(id) {
+            if let Some(window) = self.dialog_with(id) {
+                window.set_enabled(id, enabled);
+            }
+            return;
+        }
+        if self.tree.nodes[id.index as usize].enabled == enabled {
             return;
         }
         self.tree.nodes[id.index as usize].enabled = enabled;
@@ -335,10 +453,16 @@ impl<B: Backend> Ui<B> {
         self.shared.add_damage(Rect::new(x, y, rect.w, rect.h));
     }
 
-    /// Moves focus here, if the control can take it now. Changes already made count, such as a
-    /// stack showing the page it's on.
+    /// Moves focus here, if the control can take it now, here or in a dialog open over this window. Changes
+    /// already made count, such as a stack showing the page it's on.
     pub fn focus(&mut self, id: impl Into<AnyId>) {
         let id = id.into();
+        if !self.tree.valid(id) {
+            if let Some(window) = self.dialog_with(id) {
+                window.focus(id);
+            }
+            return;
+        }
         if self.shared.needs_layout {
             self.layout();
         }
@@ -347,8 +471,9 @@ impl<B: Backend> Ui<B> {
         }
     }
 
-    /// The next event, doing layout, painting and input routing meanwhile. Sleeps only when
-    /// nothing is pending, until `deadline` in the backend's clock.
+    /// The next event, doing layout, painting and input routing meanwhile, here and in the dialogs open over
+    /// this window, whose controls' events come from here too. Sleeps only when nothing is pending, until
+    /// `deadline` in the backend's clock.
     pub fn wait(&mut self, deadline: u64) -> Result<Event, BackendError> {
         loop {
             if let Some(event) = self.shared.events.pop_front() {
@@ -357,6 +482,7 @@ impl<B: Backend> Ui<B> {
             self.shared.now = self.backend.now();
             self.send_clipboard()?;
             self.pump()?;
+            self.serve_dialogs();
             // Each input can produce an event, so a flood mustn't keep painting away.
             if self.since_frame >= BATCH {
                 self.frame()?;
@@ -378,6 +504,43 @@ impl<B: Backend> Ui<B> {
             }
             let next = self.next_timer().map_or(deadline, |t| t.min(deadline));
             self.backend.wait(next)?;
+        }
+    }
+
+    /// Runs the dialogs open over this window, without waiting, and passes on what the program must hear from each,
+    /// one thing at a time. Only what names a control means anything out of its window. The close box means cancel.
+    fn serve_dialogs(&mut self) {
+        let mut at = 0;
+        while at < self.dialogs.len() && self.shared.events.is_empty() {
+            let held = &mut self.dialogs[at];
+            let now = held.window.backend.now();
+            let heard = held.window.wait(now);
+            let event = match heard {
+                Ok(Event::CloseRequested) | Err(_) => Some(Event::Activated(held.cancel)),
+                Ok(
+                    event @ (Event::Activated(_)
+                    | Event::Changed(_)
+                    | Event::Submitted(_)
+                    | Event::TabSelected(..)
+                    | Event::TabClosed(..)
+                    | Event::TabAdded(_)
+                    | Event::RowChosen(..)
+                    | Event::RowActivated(..)
+                    | Event::Selected(_)
+                    | Event::ContextMenu { .. }),
+                ) => Some(event),
+                Ok(Event::Timeout) => {
+                    at += 1;
+                    None
+                }
+                Ok(_) => None,
+            };
+            // A window that's gone can't be asked again, and an alert goes when it's answered.
+            let answered = matches!(event, Some(Event::Activated(id)) if held.buttons.contains(&id));
+            if heard.is_err() || (answered && held.closes_itself) {
+                self.dialogs.remove(at);
+            }
+            self.shared.events.extend(event);
         }
     }
 
@@ -460,7 +623,13 @@ impl<B: Backend> Ui<B> {
             .filter_map(|n| n.timer)
             .chain(self.tip_at)
             .chain(self.tip.as_ref().map(|t| t.until))
+            .chain(self.dialogs.iter().filter_map(|held| held.window.next_timer()))
             .min()
+    }
+
+    /// The window of the dialog or alert opened last over this one that's still open, for tests.
+    pub fn dialog_window(&mut self) -> Option<&mut Ui<B>> {
+        self.dialogs.last_mut().map(|held| &mut held.window)
     }
 
     /// The tooltip showing now, for tests.
@@ -521,15 +690,17 @@ impl<B: Backend> Ui<B> {
             None => return,
         };
         let scale = self.shared.scale;
+        let rtl = self.shared.intl.direction() == oscar_intl::Dir::Rtl;
         let style = oscar_text::Style {
             size: self.shared.theme.text_size.saturating_mul(scale),
             locale: Some(&self.shared.language),
+            direction: if rtl { oscar_text::Direction::Rtl } else { oscar_text::Direction::Ltr },
             ..oscar_text::Style::default()
         };
         let layout = self.shared.text.layout(&text, &style, None);
         let width = layout.width().div_ceil(scale) + TIP_PAD_X * 2;
         let height = layout.height().div_ceil(scale) + TIP_PAD_Y * 2;
-        // Below the control, kept on screen.
+        // Below the control and from its starting side, kept on screen.
         let (x, y) = self.tree.origin(id.index);
         let control = self.tree.nodes[id.index as usize].rect;
         let below = y + control.h as i32 + 2;
@@ -538,7 +709,8 @@ impl<B: Backend> Ui<B> {
         } else {
             (y - height as i32 - 2).max(0)
         };
-        let tip_x = x.clamp(0, (self.width as i32 - width as i32).max(0));
+        let wanted = if rtl { x + control.w as i32 - width as i32 } else { x };
+        let tip_x = wanted.clamp(0, (self.width as i32 - width as i32).max(0));
         let rect = Rect::new(tip_x, tip_y, width, height);
         self.shared.add_damage(rect);
         self.tip = Some(Tip {
@@ -574,6 +746,7 @@ impl<B: Backend> Ui<B> {
             focused: false,
             window_focused: self.shared.window_focused,
             enabled: true,
+            timer: None,
         };
         let (fill, ink) = (cx.theme().tooltip, cx.theme().ink);
         cx.fill(Rect::new(0, 0, w, h), fill);
@@ -778,8 +951,14 @@ impl<B: Backend> Ui<B> {
             focused: self.shared.focus == Some(index),
             window_focused: self.shared.window_focused,
             enabled,
+            timer: None,
         };
         widget.paint(&mut cx);
+        // One already waiting stands, so that a run of repaints can't keep putting it off.
+        if let Some(after) = cx.timer {
+            let now = self.shared.now;
+            self.tree.nodes[index as usize].timer.get_or_insert(now.saturating_add(after));
+        }
         let count = self.tree.nodes[index as usize].children.len();
         for at in 0..count {
             let child = self.tree.nodes[index as usize].children[at];
@@ -1154,7 +1333,9 @@ impl<B: Backend> Ui<B> {
                 .as_ref()
                 .is_some_and(|w| w.wants_tab())
         });
-        if key == Key::Tab && !wants_tab {
+        // Ctrl-Tab gets the keyboard out of what keeps Tab for itself. Elsewhere it's the program's, as
+        // a window with parts might move between them with it.
+        if key == Key::Tab && wants_tab == mods.has(Mods::CTRL) {
             self.move_focus(mods.has(Mods::SHIFT));
             return;
         }
@@ -1229,11 +1410,18 @@ impl<B: Backend> Ui<B> {
         let node = &self.tree.nodes[index as usize];
         let semantics = node.widget.as_ref()?.semantics();
         let (x, y) = self.tree.origin(index);
+        let mut items = semantics.items;
+        for item in &mut items {
+            item.rect.x += x;
+            item.rect.y += y;
+        }
         Some(Info {
             id: self.tree.any_id(index),
             role: semantics.role,
             name: semantics.name,
             value: semantics.value,
+            state: semantics.state,
+            items,
             enabled: enabled_all_around(&self.tree, index),
             focused: self.shared.focus == Some(index),
             shown: shown_all_around(&self.tree, index),
@@ -1268,6 +1456,7 @@ impl<B: Backend> Ui<B> {
         }
         if self.tree.valid(id) && usable(&self.tree, id.index) {
             self.invoke_index(id.index, &action);
+            self.settle_overlay();
         }
     }
 
@@ -1299,6 +1488,14 @@ impl<B: Backend> Ui<B> {
                     info.role,
                     info.name,
                     info.value
+                ));
+            }
+            for item in &info.items {
+                out.push_str(&alloc::format!(
+                    "{:?} {:?} {:?}\n",
+                    item.role,
+                    item.name,
+                    item.value
                 ));
             }
         }
@@ -1342,8 +1539,9 @@ fn usable(tree: &Tree, index: u32) -> bool {
     enabled_all_around(tree, index) && shown_all_around(tree, index)
 }
 
-/// One thread's wait over several windows that wake the same notification, as those from
-/// `WindowBackend::open_another` do. Windows take turns, so that one busy window can't starve another.
+/// One thread's wait over several windows that wake the same notification, as those from [`Ui::open_child`] and
+/// `WindowBackend::open_another` do. Windows take turns, so that one busy window can't starve another. The program's
+/// main window goes first: what wakes it from outside, such as a waker or a watched channel, is reported there.
 #[derive(Default)]
 pub struct AnyWindow {
     next: usize,
@@ -1395,6 +1593,10 @@ fn focusable(tree: &Tree, index: u32) -> bool {
             .is_some_and(|w| w.focusable())
 }
 
+fn tab_only(tree: &Tree, index: u32) -> bool {
+    tree.nodes[index as usize].widget.as_ref().is_some_and(|w| w.tab_only())
+}
+
 /// The first control that can take focus in what's nearest around this one.
 fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
     let mut at = tree.nodes[index as usize].parent;
@@ -1403,7 +1605,7 @@ fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
         if usable(tree, index) {
             collect_focusable(tree, index, &mut order);
         }
-        if let Some(first) = order.first() {
+        if let Some(first) = order.iter().find(|o| !tab_only(tree, **o)) {
             return Some(*first);
         }
         at = tree.nodes[index as usize].parent;
@@ -1413,7 +1615,7 @@ fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
 
 fn focus_ancestor(tree: &Tree, mut index: u32) -> Option<u32> {
     loop {
-        if focusable(tree, index) {
+        if focusable(tree, index) && !tab_only(tree, index) {
             return Some(index);
         }
         index = tree.nodes[index as usize].parent?;
@@ -1443,7 +1645,7 @@ fn find_default(tree: &Tree, index: u32, role: DefaultRole) -> Option<u32> {
     if node
         .widget
         .as_ref()
-        .is_some_and(|w| w.default_role() == role)
+        .is_some_and(|w| w.default_role() == role || w.default_role() == DefaultRole::Both)
     {
         return Some(index);
     }

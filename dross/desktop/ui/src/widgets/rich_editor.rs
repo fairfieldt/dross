@@ -182,6 +182,9 @@ impl Slot {
             _ => None,
         }
     }
+    fn is_rtl(&self) -> bool {
+        self.layout.as_ref().is_some_and(RichLayout::is_rtl)
+    }
 }
 
 /// Editable styled text in blocks. Put it in a `Scroll`. Emits `Event::Changed` when the user edits,
@@ -451,8 +454,9 @@ impl RichEditor {
             cx.end_composition();
         }
     }
+    /// Where a block's text starts. Its indent is on the side it reads from.
     fn text_x(&self, slot: &Slot) -> i32 {
-        (self.left + slot.block.indent) as i32
+        (self.left + if slot.is_rtl() { 0 } else { slot.block.indent }) as i32
     }
     /// Where the caret is drawn, in logical pixels in the control.
     fn caret_rect(&self) -> Option<Rect> {
@@ -983,11 +987,15 @@ impl Widget for RichEditor {
                 let width = self.text_width.saturating_sub(slot.block.indent);
                 cx.fill(Rect::new(x - 2, y, width + 4, slot.height), color);
             }
+            // Where the text's far edge is, for what goes outside it in a block that reads right to left.
+            let far = x + self.text_width.saturating_sub(slot.block.indent) as i32;
             if slot.block.bar {
-                cx.fill(Rect::new(x - 10, y, 2, slot.height), theme.shadow);
+                let bar_x = if slot.is_rtl() { far + 8 } else { x - 10 };
+                cx.fill(Rect::new(bar_x, y, 2, slot.height), theme.shadow);
             }
             if slot.block.rule_above {
-                cx.fill(Rect::new(x, y - 4, 96, 1), colors.ink);
+                let rule_x = if slot.is_rtl() { far - 96 } else { x };
+                cx.fill(Rect::new(rule_x, y - 4, 96, 1), colors.ink);
             }
             let selected = (index >= shown_from.block && index <= shown_to.block && shown_from != shown_to).then(|| {
                 let start = if index == from.block { from.byte } else { 0 };
@@ -1011,7 +1019,8 @@ impl Widget for RichEditor {
                     }
                     if let Some(marker) = &slot.marker {
                         let width = marker.width().div_ceil(scale) as i32;
-                        cx.text(marker, x - width - 6, y, colors.ink);
+                        let marker_x = if slot.is_rtl() { far + 6 } else { x - width - 6 };
+                        cx.text(marker, marker_x, y, colors.ink);
                     }
                     cx.rich_text(layout, x, y, colors.ink, None, None);
                     for rect in &rects {
@@ -1220,6 +1229,7 @@ impl Widget for RichEditor {
             role: Role::TextField,
             name: self.name.clone(),
             value,
+            ..Semantics::default()
         }
     }
 }
