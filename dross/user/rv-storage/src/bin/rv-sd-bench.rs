@@ -53,23 +53,25 @@ fn bench<B: Bus>(card: &mut Card<B>, start: u64, count: u64) -> bool {
     let round = sys::clock();
     let mut block = [0; BLOCK_SIZE];
     let mut other = [0; BLOCK_SIZE];
+    // Single-block writes are slow: the first MiB shows their rate, and the 64 KiB pass covers the range.
+    let single = count.min(2048);
     let t = sys::clock();
     let mut slowest = 0;
-    for lba in start..start + count {
+    for lba in start..start + single {
         pattern(lba, round, &mut block);
         let one = sys::clock();
         if let Err(e) = card.write(lba, &block) { println!("sd-bench: write {lba} {e:?}"); return false; }
         slowest = slowest.max(sys::clock() - one);
     }
-    rate("write", count, t);
+    rate("write", single, t);
     println!("sd-bench: slowest write {} us", slowest / 1000);
     if let Err(e) = card.flush() { println!("sd-bench: flush {e:?}"); return false; }
     let t = sys::clock();
-    for lba in start..start + count {
+    for lba in start..start + single {
         if let Err(e) = card.read(lba, &mut other) { println!("sd-bench: read {lba} {e:?}"); return false; }
     }
-    rate("read", count, t);
-    for lba in start..start + count {
+    rate("read", single, t);
+    for lba in start..start + single {
         pattern(lba, round, &mut block);
         if let Err(e) = card.read(lba, &mut other) { println!("sd-bench: verify read {lba} {e:?}"); return false; }
         if block != other { println!("sd-bench: mismatch at {lba}"); return false; }
