@@ -1198,7 +1198,7 @@ fn a_folder_lists_what_is_in_it_after_a_slash() {
     type_text(&mut ui, "e");
     assert_eq!(pump(&mut ui, &mut app), vec![], "it knows that folder");
     assert_eq!(suggestion_rows(&mut ui), ["~/dev"]);
-    let list = ui.describe().into_iter().find(|info| info.name == "" && info.role == Role::List && info.items.iter().any(|item| item.name == "~/dev")).unwrap();
+    let list = ui.describe().into_iter().find(|info| info.role == Role::List && info.items.iter().any(|item| item.name == "~/dev")).unwrap();
     ui.invoke(list.id, Action::Choose(0));
     pump(&mut ui, &mut app);
     assert_eq!(field(&mut ui, "Folder"), "~/dev");

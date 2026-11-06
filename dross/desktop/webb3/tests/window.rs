@@ -121,9 +121,6 @@ fn type_text(ui: &mut Ui<Headless>, text: &str) {
         ui.input(Input::Key { key: Key::Character(c), mods: Mods::default() });
     }
 }
-fn menu_with(ui: &mut Ui<Headless>, row: &str) -> oscar_ui::AnyId {
-    ui.describe().into_iter().find(|i| i.role == Role::List && i.items.iter().any(|item| item.name == row)).expect(row).id
-}
 fn click(ui: &mut Ui<Headless>, name: &str) {
     let button = ui.find(Role::Button, name).unwrap_or_else(|| panic!("no button {name}"));
     ui.invoke(button.id, Action::Activate);
