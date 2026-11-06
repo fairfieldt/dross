@@ -168,7 +168,11 @@ impl Backend for WindowBackend {
             .map_err(disconnected)
     }
     fn set_text_state(&mut self, state: TextState) -> Result<(), BackendError> {
-        self.window.set_text_state(state).map_err(disconnected)
+        // A window server this far behind misses a caret move rather than ending the program.
+        match self.window.set_text_state(state) {
+            Err(Error::ShouldWait) => Ok(()),
+            result => result.map_err(disconnected),
+        }
     }
 }
 

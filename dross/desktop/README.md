@@ -23,7 +23,8 @@ Drag the title bar to move a window. Click its close box to close it. Click the
 terminal to type. Ctrl-Tab moves between the terminal and the controls; Tab and
 Shift-Tab move between controls, and Enter activates a button. Alt-Tab cycles
 windows when more than one connection is provisioned. Page Up/Down, the Older/Newer
-buttons, and the scrollbar move through terminal history.
+buttons, and the scrollbar move through terminal history. `%layout=` on `oscar-session` names
+the keyboard layouts (`us`, `us-intl`, `ar`), separated by commas, and Super-Shift-Space goes to the next.
 
 Trash supports `help`, `echo`, `clear`, `history`, `pwd`, `cd`, `ls`, `cat`, and
 `exit`, single and double quotes, backslash escaping, cursor editing, and 64 commands

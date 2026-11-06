@@ -550,7 +550,7 @@ mod composing {
         world.settle();
         world.tap(O, 0);
         assert_eq!(composing_in(&world, field).as_deref(), Some("お"));
-        assert_eq!(text_of(&world, field), "ac", "the selection's out while composing");
+        assert_eq!(text_of(&world, field), "abc", "nothing's changed until it's committed");
         world.tap(ESCAPE, 0);
         assert_eq!(text_of(&world, field), "abc");
         world.settle();

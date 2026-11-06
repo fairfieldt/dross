@@ -1640,7 +1640,7 @@ fn keys_text_and_composition_roundtrip() {
         }
         let mut trailing = bytes.clone();
         trailing.push(0);
-        assert!(Packet::decode(&trailing).is_err() || matches!(Packet::decode(&trailing), Ok(Packet { message: Message::Text(_) | Message::Preedit(_), .. })));
+        assert!(Packet::decode(&trailing).is_err());
     }
 }
 

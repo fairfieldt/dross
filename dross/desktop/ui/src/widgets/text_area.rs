@@ -142,6 +142,9 @@ impl TextArea {
     }
     /// The committed text.
     pub fn text(&self) -> String {
+        if let Some(Composing { before: Some(before), .. }) = &self.composing {
+            return before.text.clone();
+        }
         match &self.editor {
             Some(editor) => editor.text(),
             None => self.initial.clone(),
