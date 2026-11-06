@@ -165,8 +165,25 @@ Any failure logs its stage and keeps the firmware surface path. Display Core run
 waiting for it after 10 s. It is never torn down, so a failed attempt leaves it allocated and idle. Once Display Core has
 programmed the plane, `dcn.rs` also accepts its pitch field: it writes pitch minus one (831), where firmware leaves 832.
 
-Limits: this code compiles and links, but has not run on hardware. Display Core has no suspend or resume path yet, so it
-stays idle after a power transition and the panel is still dark after real S3. A takeover sets the ATOM accelerated-mode
+The probe passes on the LCD Deck in about 75 ms: 2 lanes RBR, EDID match, boot timing validation pass and stream
+validation OK. Takeover has not run on hardware yet.
+
+`dc_setup_system_context` must not run the rIOMMU prefetch here, so `dc_dm.c` sets `skip_riommu_prefetch_wa`. With the
+prefetch (`dcn21_dchvm_init`), `RIOMMU_CTRL0` goes from 0 to 0x2 and `RIOMMU_STAT0` from 0x1 to 0x3. The first symptom is
+12 IOMMU page faults from `04:00.0` at 1 GiB-aligned IOVAs in the GPU's domain, which differ from boot to boot. The next
+IOMMU command then fails: AMD event 6 (`COMMAND_HARDWARE_ERROR`), flags 0x500, which decodes as a target abort on the
+command buffer read. The kernel panics, on the first command after the prefetch
+(`results/deck-20261105-power/dc-c`). Without the prefetch there are no faults, the machine stayed up over 5 minutes, and
+`oscar-dpmcheck` rendered 8687 exact frames with a longest frame of 13943 us (`results/deck-20261105-power/dc-d`).
+
+This avoids the fault and does not explain it. Linux 7.3-rc7 never sets this flag, so upstream runs the same init, and
+stock SteamOS 3.9.5 with AMD-Vi on showed no AMD-Vi errors in about a minute. Its kernel has not been read, so whether
+it runs this init there is not established. The IVHD flags (0xb0) rule out `HT_TUN`, `PASSPW`, `RESPASSPW` and `ISOC` as
+the difference: all four are off under both. Linux's translated domain, ATS and its invalidation timeout are untested.
+The cost is no scanout from IOMMU-mapped GTT, because DML then sees `hostvm` off. gpud's scanout surfaces are in VRAM.
+
+Limits: Display Core has no suspend or resume path yet, so it stays idle after a power transition and the panel is still
+dark after real S3. A takeover sets the ATOM accelerated-mode
 bit, which `dcn10_init_hw` reads as a reason to tear the mode down, so a later gpud in the same boot refuses to start
 Display Core. External DisplayPort is not handled.
 

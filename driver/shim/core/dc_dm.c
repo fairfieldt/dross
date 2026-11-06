@@ -15,7 +15,6 @@
 #include "gpud_core.h"
 #include "gpud_edid.h"
 #include "inc/core_types.h"
-#include "inc/link_service.h"
 #include "modules/power/power_helpers.h"
 #include "timing_generator.h"
 #include <pthread.h>
@@ -164,6 +163,14 @@ static int create(void)
 	init.flags.seamless_boot_edp_requested = true;
 	init.flags.allow_seamless_boot_optimization = true;
 	init.flags.enable_mipi_converter_optimization = true;
+	/*
+	 * This avoids a fault without explaining it. dcn21_dchvm_init's rIOMMU prefetch makes 04:00.0 fault at 12 1 GiB-aligned
+	 * IOVAs, and the IOMMU's next command fetch then fails with a target abort, which panics the kernel:
+	 * results/deck-20261105-power/dc-c. Skipping it leaves the same load clean: results/deck-20261105-power/dc-d. Linux
+	 * 7.3-rc7 never sets this flag, and stock SteamOS shows no AMD-Vi errors on this hardware, for a reason not yet known.
+	 * It costs scanout from IOMMU-mapped GTT (DML sees hostvm off); gpud's surfaces are in VRAM.
+	 */
+	init.flags.skip_riommu_prefetch_wa = true;
 	init.flags.disable_ips = DMUB_IPS_DISABLE_ALL;
 	init.dcn_reg_offsets = adev->reg_offset[DCE_HWIP][0];
 	init.nbio_reg_offsets = adev->reg_offset[NBIO_HWIP][0];
@@ -293,27 +300,6 @@ static void log_boot_timing(const struct dc_crtc_timing *want)
 	}
 }
 
-/* The checks in dc_validate_boot_timing that are not about the timing itself. */
-static void log_boot_refusal(struct dc_crtc_timing *want)
-{
-	struct dc *dc = dm.dc;
-	struct dc_link *link = dm.link;
-	struct link_encoder *enc = link->link_enc;
-	enum dc_pixel_encoding encoding = PIXEL_ENCODING_UNDEFINED;
-	enum dc_color_depth depth = COLOR_DEPTH_UNDEFINED;
-	int dig = enc->funcs->is_dig_enabled(enc) ? (int)enc->funcs->get_dig_frontend(enc) : -1;
-	for (unsigned i = 0; i < dc->res_pool->stream_enc_count; i++) {
-		struct stream_encoder *se = dc->res_pool->stream_enc[i];
-		if ((int)se->id == dig && se->funcs->dp_get_pixel_format)
-			se->funcs->dp_get_pixel_format(se, &encoding, &depth);
-	}
-	lkpi_log(LKPI_ERR, "DC: boot timing: DIG front end %d, encoding %d (want %d), depth %d (want %d), VSC colorimetry "
-		"%d, 128b/132b %d, link rate optimization wanted %d\n", dig, encoding, want->pixel_encoding, depth,
-		want->display_color_depth, link->dpcd_caps.dprx_feature.bits.VSC_SDP_COLORIMETRY_SUPPORTED,
-		link->dpcd_caps.channel_coding_cap.bits.DP_128b_132b_SUPPORTED,
-		dc->link_srv->edp_is_ilr_optimization_required(link, want));
-}
-
 static int build_stream(void)
 {
 	struct dc_stream_state *stream = dc_create_stream_for_sink(dm.sink);
@@ -328,10 +314,7 @@ static int build_stream(void)
 	log_boot_timing(&stream->timing);
 	bool boot = dc_validate_boot_timing(dm.dc, dm.sink, &stream->timing);
 	lkpi_log(LKPI_INFO, "DC: boot timing validation: %s\n", boot ? "pass" : "FAIL");
-	if (!boot) {
-		log_boot_refusal(&stream->timing);
-		return fail("boot timing");
-	}
+	if (!boot) return fail("boot timing");
 	enum dc_status status = dc_validate_stream(dm.dc, stream);
 	lkpi_log(LKPI_INFO, "DC: stream validation: %s\n", dc_status_to_str(status));
 	if (status != DC_OK) return fail("stream validation");
