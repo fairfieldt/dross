@@ -99,8 +99,8 @@ pub struct Ui<B: Backend> {
     pointer_down: bool,
     /// The release of a press that only closed a popup goes nowhere either.
     overlay_press: bool,
-    /// A popup opened by a press and so may be under the pointer, which hasn't moved: letting go there chooses nothing.
-    opened_under: bool,
+    /// Where a press opened a popup, which may have put a line there. Letting go about there chooses nothing.
+    opened_under: Option<(i32, i32)>,
     last_click: Option<(i32, i32, u64, u8)>,
     /// Inputs applied since the last frame.
     since_frame: usize,
@@ -150,6 +150,8 @@ struct Tip {
 // Bounded work per wake, so a flood of input can't starve painting.
 const BATCH: usize = 32;
 const DOUBLE_CLICK: u64 = 400_000_000;
+/// How far the pointer can go and still be the same click.
+const CLICK_SLOP: i32 = 4;
 /// How long the pointer rests before a tooltip shows, and how long it stays. Nothing says when the
 /// pointer has left the window, so it can't stay for good.
 const TIP_DELAY: u64 = 600_000_000;
@@ -202,7 +204,7 @@ impl<B: Backend> Ui<B> {
             pointer: (-1, -1),
             pointer_down: false,
             overlay_press: false,
-            opened_under: false,
+            opened_under: None,
             last_click: None,
             since_frame: 0,
             width,
@@ -924,7 +926,7 @@ impl<B: Backend> Ui<B> {
             let (index, _) = self.tree.insert(widget, None);
             self.shared.overlay = Some(index);
             self.overlay_anchor = anchor;
-            self.opened_under = self.pointer_down;
+            self.opened_under = self.pointer_down.then_some(self.pointer);
             if !self.ask_for_popup(index, anchor) {
                 if self.popup.take().is_some() {
                     let _ = self.backend.close_popup();
@@ -1115,14 +1117,20 @@ impl<B: Backend> Ui<B> {
         let was_down = core::mem::replace(&mut self.pointer_down, down);
         let moved = self.pointer != (x, y);
         self.pointer = (x, y);
-        let opened_under = core::mem::take(&mut self.opened_under) && !moved;
         if down {
             self.quiet_tip();
         } else if moved {
             self.track_hover(x, y);
         }
-        if opened_under && !down {
-            return;
+        if let Some((press_x, press_y)) = self.opened_under {
+            // A click isn't always still. Further than a click goes, the user is going somewhere.
+            let near = (x - press_x).abs() <= CLICK_SLOP && (y - press_y).abs() <= CLICK_SLOP;
+            if !near || !down {
+                self.opened_under = None;
+            }
+            if near && !down && self.shared.overlay.is_some() {
+                return;
+            }
         }
         if self.pointer_overlay(x, y, moved, down, was_down) {
             return;
@@ -1143,8 +1151,8 @@ impl<B: Backend> Ui<B> {
             let now = self.backend.now();
             let clicks = match self.last_click {
                 Some((cx, cy, at, count))
-                    if (cx - x).abs() <= 4
-                        && (cy - y).abs() <= 4
+                    if (cx - x).abs() <= CLICK_SLOP
+                        && (cy - y).abs() <= CLICK_SLOP
                         && now.saturating_sub(at) <= DOUBLE_CLICK =>
                 {
                     count % 3 + 1

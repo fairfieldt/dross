@@ -45,7 +45,7 @@ which exceeds its event queue. Seat and each client get bounded batches per loop
 | Resource | Limit |
 | --- | --- |
 | Packet | 60 KiB, including a 20-byte header (below the dross channel's 64 KiB) |
-| Title | 80 UTF-8 bytes, no control characters |
+| Title | 256 UTF-8 bytes, no control characters; a mask of it, 2048×19 pixels |
 | Windows/connections | 16 each |
 | Window dimensions | Up to 2048 per axis; must fit the current display including decoration |
 | Window pixels | 512 Ki pixels per window and in total across all windows |
@@ -62,7 +62,7 @@ frame-rate target or hardware upper bound is claimed. CPU software composition i
 the baseline until the display/driver path exists and an end-to-end measurement
 justifies another renderer or buffer transport.
 
-## Protocol v1
+## Protocol v2
 
 All integers are little endian. A message is exactly one channel datagram. The legacy opcodes below carry no handles; the optional shared-surface extension
 is described later. Unexpected transferred handles are closed by the native
@@ -72,7 +72,7 @@ unknown enums/flags, trailing bytes and inconsistent lengths are rejected.
 | Header offset | Size | Field |
 | --- | --- | --- |
 | 0 | 4 | ASCII `OSCR` |
-| 4 | 2 | Version = 1 |
+| 4 | 2 | Version = 2 |
 | 6 | 2 | Opcode |
 | 8 | 4 | Request serial (events use 0) |
 | 12 | 4 | Window ID (`Create` uses 0) |
@@ -92,6 +92,11 @@ unknown enums/flags, trailing bytes and inconsistent lengths are rejected.
 | 10 Pointer | Server → client, seat → server | x:i32, y:i32, left-button boolean:u8 |
 | 11 Key | Server → client, seat → server | key:u32, modifiers:u8 |
 | 12 Error | Server → client | fault:u32 (see protocol enum) |
+| 35 CreatePopup | Client → server | anchor x:i32, y:i32, width:u32, height:u32, then width:u32, height:u32 |
+| 36 PopupPlaced | Server → client | x:i32, y:i32, width:u32, height:u32 relative to the parent's content; ID in header; one memory handle, the surface |
+| 37 SetCursor | Client → server | shape:u8 |
+| 38 SetTitleMask | Client → server | width:u32, height:u32, title length:u32, UTF-8 title, `width * height` bytes of coverage |
+| 39 SetDirection | Client → server | right-to-left boolean:u8 |
 
 Key codes below U+110000 are printable Unicode scalars. U+110000 through U+11000C
 name Enter, Backspace, Delete, Left, Right, Up, Down, Home, End, Tab, Escape, Page Up
@@ -101,7 +106,8 @@ layout/repeat. Pointer coordinates from a seat are display-relative; delivered
 coordinates are content-relative. During pointer capture they may be outside the
 content rectangle, allowing widgets to cancel release-outside actions.
 
-Window focus and widget focus are distinct. The server raises/focuses a window on
+`Closed` on a popup also says the server closed it, as for a press outside it: [TOOLKIT.md](TOOLKIT.md) has the
+rules. Window focus and widget focus are distinct. The server raises/focuses a window on
 pointer press, owns title dragging and close-box actions, and consumes Alt-Tab.
 The toolkit uses caller-stable IDs, explicit begin/end event transactions,
 pointer capture, release activation and tab traversal. All widget and terminal
@@ -189,7 +195,7 @@ an actual process/PTY service rather than intercepting the kernel log.
 
 ## Provisional shared-surface and rendering extension
 
-The optional OSCR v1 extension adds opcodes 13 `CreateShared` (same fields as
+The optional OSCR extension adds opcodes 13 `CreateShared` (same fields as
 Create), 14 `CreatedShared` (same geometry as Created, accompanied by exactly one
 server-created memory handle), 15 `PresentShared` (empty), and 16 trusted
 `KeyboardState` (modifier byte followed by six USB HID keyboard usage bytes).

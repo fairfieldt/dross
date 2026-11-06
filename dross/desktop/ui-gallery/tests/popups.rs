@@ -1166,7 +1166,9 @@ fn letting_go_where_a_menu_opened_under_the_pointer_chooses_nothing() {
     let (px, py, pw, ph) = desktop.borrow().server.window_rect(popup).unwrap();
     assert_eq!(ph, 300 - POPUP_MARGIN, "cut down");
     assert!(Rect::new(px, py, pw, ph).contains(x, y), "over the pointer");
-    desktop.borrow_mut().seat(Input::Pointer { x, y, down: false });
+    // A hand isn't perfectly still, either.
+    desktop.borrow_mut().seat(Input::Pointer { x: x + 2, y: y + 1, down: true });
+    desktop.borrow_mut().seat(Input::Pointer { x: x + 2, y: y + 1, down: false });
     assert_eq!(drain(&mut ui), [], "nothing chosen");
     assert!(desktop.borrow().server.popup().is_some());
     // The next press and release are the user's choice.
@@ -1174,6 +1176,51 @@ fn letting_go_where_a_menu_opened_under_the_pointer_chooses_nothing() {
     desktop.borrow_mut().seat(Input::Pointer { x, y, down: false });
     assert!(matches!(drain(&mut ui)[..], [Event::Command(_)]));
     assert_eq!(desktop.borrow().server.popup(), None);
+}
+
+/// A menu at the foot of a small window, so tall that it flips up and covers its own title.
+fn over_its_title(backend: Headless) -> (Ui<Headless>, i32, i32) {
+    let mut ui = open(backend, "en");
+    let root = ui.root();
+    let spacer = ui.add(root, Column::new());
+    ui.set_flex(spacer, 1);
+    ui.add(root, MenuBar::new().menu(m::file(), lines(30)));
+    ui.frame().unwrap();
+    let y = H as i32 - 8;
+    ui.input(Input::Pointer { x: 12, y, down: false });
+    ui.input(Input::Pointer { x: 12, y, down: true });
+    drain(&mut ui);
+    let rect = open_menu(&mut ui).expect("open").rect;
+    assert!(rect.contains(12, y), "over the pointer: {rect:?}");
+    (ui, 12, y)
+}
+
+#[test]
+fn the_release_of_the_click_that_opened_a_menu_chooses_nothing() {
+    let backends: [fn() -> Headless; 2] = [Headless::default, || Headless::with_popups((640, 240), ON_SCREEN)];
+    for backend in backends {
+        let (mut ui, x, y) = over_its_title(backend());
+        ui.input(Input::Pointer { x, y, down: false });
+        assert_eq!(drain(&mut ui), [], "still");
+        assert!(open_menu(&mut ui).is_some());
+        // The next click is the user's choice.
+        click(&mut ui, x, y);
+        assert!(matches!(drain(&mut ui)[..], [Event::Command(_)]));
+
+        // A little movement is still the same click.
+        let (mut ui, x, y) = over_its_title(backend());
+        ui.input(Input::Pointer { x: x + 3, y: y - 2, down: true });
+        ui.input(Input::Pointer { x: x + 3, y: y - 2, down: false });
+        assert_eq!(drain(&mut ui), [], "nearly still");
+        assert!(open_menu(&mut ui).is_some());
+
+        // Dragging away and back is a choice.
+        let (mut ui, x, y) = over_its_title(backend());
+        ui.input(Input::Pointer { x, y: y - 40, down: true });
+        ui.input(Input::Pointer { x, y, down: true });
+        ui.input(Input::Pointer { x, y, down: false });
+        assert!(matches!(drain(&mut ui)[..], [Event::Command(_)]), "dragged");
+    }
 }
 
 #[test]

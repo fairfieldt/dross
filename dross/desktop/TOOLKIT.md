@@ -27,10 +27,10 @@ Japanese or Chinese input method. The design leaves room for each of these.
 | Text widths | Measured layout | |
 | Controls | See [Controls](#controls) | The rest of the baseline |
 | Keyboard | One US table in usbd; one `char` per key; no key releases in `Key` | Layouts, dead keys, composition, multi-scalar text |
-| Pointer | Both buttons and the wheel; touch arrives as the pointer | More cursor shapes, enter and leave, gestures |
-| Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`; popups drawn inside their window | Popups past the window, related and modal windows, programs asking for a size |
+| Pointer | Both buttons and the wheel; touch arrives as the pointer; controls name the cursor | Enter and leave, gestures |
+| Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`; popups past the window, or drawn inside it where they can't be | Related and modal windows, programs asking for a size |
 | Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
-| Locale | Preferences, catalogs, plurals and numbers; most controls mirror | Dates, collation, case mapping, pseudo-locales, the window server's direction flag |
+| Locale | Preferences, catalogs, plurals and numbers; most controls and the window's title bar mirror | Dates, collation, case mapping, pseudo-locales |
 
 ## Architecture
 
@@ -129,7 +129,7 @@ trait Widget: Any {
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled { Handled::No }
     fn semantics(&self) -> Semantics { .. }
     // And focusable, wants_tab, baseline, timer, action, anchor_at, anchor_y, default_role,
-    // tooltip and access_key, each with a default.
+    // tooltip, access_key and cursor, each with a default.
 }
 ```
 
@@ -482,7 +482,8 @@ data to move into a shared `Memory` object if per-program size becomes a problem
   and `Scroll` mirror.
 - Icons mirror only if flagged: arrows yes, a checkmark or a clock no.
 - `Slider` and `ProgressBar` follow reading direction.
-- Windowd needs a per-window flag to mirror the title tab and close box.
+- A per-window flag, set from `Intl::direction`, mirrors the title tab and close box, and a popup hangs from
+  its anchor's far edge.
 - Custom widgets get `cx.direction()` and logical rectangles.
 
 ### Keyboard and input methods
@@ -517,15 +518,15 @@ independent of the transition.
 |---|---|---|
 | Resize | `Split`, any real app | Done. `SetResizable` allows it. The user drags an edge; the server sends `Configure(generation, size)` with a new surface, and the window takes the size with `PresentConfigured(generation)`, the client's first frame of it. The server makes one offer at a time, so a slow client sees fewer sizes, never a partial frame |
 | More windows | Spelling and the like | Done. `Message::Connect`, with a channel, makes a new connection for another window of the program, which can open centered over the one asking: `WindowBackend::open_another`. Windows aren't related to one another yet, so one doesn't stay over another once the other is clicked |
-| Popups | `Menu`, `Select` | New window kind: no decoration, no size minimum, positioned against an anchor rectangle in the parent. Server flips and clamps it to the screen and replies with the placement. Dismissed on an outside press |
+| Popups | `Menu`, `Select` | Done. See below |
 | Keys | All text input, shortcuts | `Key { usage, logical, state: press/repeat/release, mods }`. Adds Super, Caps Lock, function keys and keypad |
 | Text | All text input | `Text { utf8 }` commits. One key can produce several scalars, or none |
 | Composition | `TextField`, `TextArea` | `Preedit { utf8, cursor, segments }`. Client sends `TextState { enabled, content_type, caret_rect }`. Password and number types are hints to the input method |
 | Pointer | `List`, `Scroll`, context menus | The other button done: usbd sends `SecondaryPress` on its press, and it goes to the window under the pointer, raising it, then to the control there and what's around it. Wheel done: usbd reads a mouse's report descriptor (`core/src/hid.rs`) and uses its report format, or the boot format if it can't describe it. The wheel goes to the window under the pointer, then to the control there and what's around it. Enter and leave to come |
-| Cursor | `TextField`, `Split` | Client sets a named shape: arrow, I-beam, resize |
+| Cursor | `TextField`, `Split` | Done. `SetCursor` names a shape, arrow, I-beam, hand or a resize, and the server draws it over that window's content. `Widget::cursor` says which, and `Ui` follows the pointer and sends changes |
 | Titles | All windows | See below |
 | Clipboard | Text controls | See below |
-| Scale, direction | Layout, mirroring | `Configure` carries `scale`; `Create` carries a direction flag |
+| Scale, direction | Layout, mirroring | Direction done: `SetDirection`, which `Ui::open` sends in a right-to-left language. `Configure` is to carry `scale` |
 | Budgets | Large windows | The only limit on a window's pixels is its server's total: 8 Mi on the GPU server, which uploads every window with each frame, and 512 Ki on the CPU server, whose canvases share the native 16 MiB heap. Surfaces are `Memory` outside that heap; charging them to the client's account can follow |
 | Connections | Launching apps | A launcher holding the program images hands windowd new connections over a private channel (`launcher/`). A session capability through the service directory can follow |
 
@@ -536,12 +537,37 @@ Latin layer of the same physical key, so Super-C still works on a Russian layout
 
 **Titles.** Windowd draws decorations, but it shouldn't contain the text stack: it has no
 automatic restart, so a shaper panic there would end the session, and it would add
-several MiB to the most privileged GUI process. Instead the client renders its title
-with the toolkit and sends an A8 mask, along with the UTF-8 string, which the server
+several MiB to the most privileged GUI process. Instead `Ui::set_title` renders the title
+and sends an A8 mask of at most 2048x19, along with the UTF-8 string, which the server
 uses for window lists and tests. The server only blits the mask. A client that sends no
-mask, like Doom, gets the bitmap font with `.notdef` boxes for what it doesn't cover.
-The mask could say anything, but so can a title today. The title limit rises from 80
-to 256 bytes, since 80 bytes is only about 26 CJK characters.
+mask, like Doom, gets the bitmap font with `?` for what it doesn't cover.
+The mask could say anything, but so can a title. The title limit is 256
+bytes, since 80 bytes is only about 26 CJK characters. Only the toolkit can draw a title, so
+`WindowBackend` opens its window with none and `Ui::open` sends it, and the window never shows a wrong one.
+Any text will do: isolation marks stay out of the string, and what's too long is cut between graphemes.
+
+**Popups.** A popup is a window of its own for the server, on its parent's connection. That keeps its input in
+order with the window's, ends it with the program, and costs no connection. For the program it's one more control in
+the same tree, in one of two places:
+
+- With a surface of its own, it's painted there, against the face color. Its rectangle is where the server put it
+  relative to the window, which may be outside it, so its damage and input are in window coordinates like any
+  control's: `popup::PopupClient` adds the placement to what the server sends.
+- With none, it's painted into the window, as it is for a backend with no popups (`Headless`, by default), and for
+  one the server refused: the answer comes back as `PopupRefused`, and nothing else changes for controls.
+
+The client asks with the size it wants, and the server answers with the placement, so a menu opens after one round
+trip, during which the keyboard already works it. The server flips and clamps it to the screen, and cuts it down if it
+must, leaving 16 pixels across and down. A menu scrolls what's cut, and asks once more, without new input, to
+have room for its scrollbar.
+
+The rules are in `core/src/server.rs`. A popup opens only on a focused window that has had a key or a press on its content
+since it last opened one, and it may only replace itself otherwise, so a program can't put one up by itself or from the
+background. Its anchor is kept inside the parent, so it can't appear anywhere else. There's at most one on the screen. It
+never has focus, so the keyboard stays with its parent, it takes nothing from another program, and it hears the
+pointer only over it or while it holds a press. A press outside closes it and on its parent goes no further; anywhere else it
+also does what it would have. It closes when focus moves, and with its parent or program. It's charged as a
+window is, and over budget it's refused. A press that closed it allows no new one, so the user always wins.
 
 **Clipboard.** Windowd holds what was last copied. Copy sends the text as `Memory`, which
 windowd copies, so the sender can't change it later. A paste answers only the focused
@@ -581,8 +607,8 @@ Each phase ends in something usable and removes what it replaces.
 | 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; skrifa with zeno chosen over swash | Done 2026-11-03. Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above measured on dross |
 | 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; message catalogs; `Label`, `Button`, `Row`, `Column`, `Frame`, `Scroll`, `TextArea` on the existing key events | Done 2026-11-03. `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; goldens match on host, QEMU and Mac Pro; `chars().count()` gone from it |
 | 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Part done: pointer, wheel, clipboard and undo. Done when editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
-| 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Part done: resize, connections, budgets, and `Menu`, `Select` and `Split` with popups inside the window. Done when popups, cursors and title masks work on hardware |
-| 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, and most mirroring. Done when all controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
+| 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Built, and tested in QEMU on the CPU server. Done when popups, cursors and title masks work on hardware |
+| 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, most mirroring and the direction flag. Done when all controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
 | 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | One demo application using every control, driven by tests on hardware |
 
 From phase 2 on, toolkit and ported applications take strings only through the catalog
