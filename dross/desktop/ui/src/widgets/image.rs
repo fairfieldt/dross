@@ -198,7 +198,10 @@ impl Widget for Image {
                 Handled::Yes
             }
             InputEvent::Key { key: Key::Enter, .. } | InputEvent::Text(" ") => {
-                self.activate(cx);
+                // Held down, it activates once.
+                if !cx.key_repeat() {
+                    self.activate(cx);
+                }
                 Handled::Yes
             }
             _ => Handled::No,

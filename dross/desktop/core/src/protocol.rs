@@ -1,4 +1,5 @@
 //! Versioned little-endian messages; never cast untrusted bytes to Rust structs.
+use crate::canvas::Rect;
 use alloc::{string::String, vec::Vec};
 
 /// Change this with any change to the messages. Programs and the window server must have the same one, and shipped
@@ -11,6 +12,8 @@ pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_TEXT: usize = 4096;
 /// The most text a program can copy.
 pub const MAX_CLIPBOARD: usize = 1024 * 1024;
+/// The most pieces a composition can have.
+pub const MAX_PREEDIT_SEGMENTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -23,8 +26,10 @@ pub enum Fault {
     Unknown = 6,
 }
 
+/// What a key means on the user's layout. `Input::Key`'s `usage` says which key it physically is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
+    /// What this key is at this modifier level. What it types comes separately, as `Message::Text`.
     Character(char),
     Enter,
     Backspace,
@@ -39,6 +44,36 @@ pub enum Key {
     Escape,
     PageUp,
     PageDown,
+    Insert,
+    /// F1 to F24.
+    Function(u8),
+    PrintScreen,
+    ScrollLock,
+    Pause,
+    /// The context menu key.
+    Menu,
+    /// The mouse's back button, with no physical key behind it.
+    Back,
+    /// The mouse's forward button.
+    Forward,
+    CapsLock,
+    NumLock,
+    Shift,
+    Control,
+    Alt,
+    Super,
+    /// Types nothing now, and changes what the next key types.
+    Dead,
+    /// The layout has nothing for this key at this level.
+    Unidentified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyState {
+    Press,
+    /// Still held, as the seat's timer says.
+    Repeat,
+    Release,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +84,8 @@ impl Mods {
     pub const ALT: u8 = 4;
     /// The Command or Windows key.
     pub const SUPER: u8 = 8;
+    /// Caps Lock is on.
+    pub const CAPS: u8 = 16;
     pub fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
     }
@@ -66,9 +103,21 @@ pub enum Input {
         y: i32,
         down: bool,
     },
+    /// A key moved. `usage` is its USB HID keyboard usage, the same whatever the layout, or 0 if there's no physical
+    /// key behind it. A window can hear a release with no press before it, if focus came to it in between, so a release
+    /// is matched by `usage`, since `logical` follows the modifiers at the time.
     Key {
-        key: Key,
+        usage: u8,
+        logical: Key,
+        state: KeyState,
         mods: Mods,
+    },
+    /// From a seat only: a key moved, as a USB HID keyboard usage, with the modifier keys as a report's first byte has
+    /// them. The window server's layout turns this into `Key` and `Message::Text`.
+    SeatKey {
+        usage: u8,
+        state: KeyState,
+        modifiers: u8,
     },
     /// The wheel turned, `delta` notches away from the user if positive. From the seat, `x` and `y`
     /// are zero; a window hears where the pointer is on it.
@@ -93,6 +142,86 @@ pub enum Input {
     /// stick range -32767..32767 (down positive), triggers 0..32767.
     Gamepad { buttons: u32, axes: [i16; 6] },
 }
+impl Input {
+    /// A press of this key with no physical key behind it, for tests and for programs passing a key on.
+    pub fn press(logical: Key, mods: Mods) -> Self {
+        Self::Key {
+            usage: 0,
+            logical,
+            state: KeyState::Press,
+            mods,
+        }
+    }
+}
+
+/// What a text control holds, as a hint to the input method.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContentType {
+    #[default]
+    Text,
+    /// A password: not composed, and nothing about it is kept.
+    Password,
+    /// Digits and the like: not composed.
+    Number,
+}
+
+/// What the focused control of a window wants from the keyboard. Turning it off ends any composition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextState {
+    /// A control that takes typed text has focus.
+    pub enabled: bool,
+    pub content_type: ContentType,
+    /// Where the caret is on the window, in pixels, for an input method to place itself by. It can be off the window.
+    pub caret_rect: Rect,
+}
+
+/// A piece of a composition, drawn apart from the pieces beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreeditSegment {
+    /// In bytes.
+    pub len: u32,
+    /// The piece being worked on, which stands out.
+    pub emphasis: bool,
+}
+
+/// Text the user is still composing, shown at the caret and not yet part of what's edited.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preedit {
+    /// Empty when the composition was cancelled.
+    pub utf8: String,
+    /// A byte offset in `utf8`. `None` hides the caret.
+    pub cursor: Option<u32>,
+    /// All of `utf8`, in order.
+    pub segments: Vec<PreeditSegment>,
+}
+impl Preedit {
+    fn valid(&self) -> bool {
+        if !valid_text(&self.utf8) {
+            return false;
+        }
+        if self.utf8.is_empty() {
+            return self.cursor.is_none() && self.segments.is_empty();
+        }
+        if self.segments.is_empty() || self.segments.len() > MAX_PREEDIT_SEGMENTS {
+            return false;
+        }
+        let mut at = 0usize;
+        for segment in &self.segments {
+            at = at.saturating_add(segment.len as usize);
+            if segment.len == 0 || !self.utf8.is_char_boundary(at) {
+                return false;
+            }
+        }
+        at == self.utf8.len() && self.cursor.is_none_or(|cursor| self.utf8.is_char_boundary(cursor as usize))
+    }
+}
+
+/// Text from the keyboard has no line breaks or other controls in it: Enter and Tab are keys.
+fn valid_text(text: &str) -> bool {
+    text.len() <= MAX_TEXT && !text.chars().any(char::is_control)
+}
+
+const NO_CURSOR: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -166,6 +295,12 @@ pub enum Message {
     },
     Focus(bool),
     Input(Input),
+    /// The user typed this, in the focused control, replacing any composition. One key can make several scalars.
+    Text(String),
+    /// The composition is now this.
+    Preedit(Preedit),
+    /// From the client: what the focused control wants from the keyboard.
+    TextState(TextState),
     Error(Fault),
 }
 
@@ -328,10 +463,66 @@ impl Packet {
                 p.push(u8::from(*down));
                 10
             }
-            Message::Input(Input::Key { key, mods }) => {
-                put(&mut p, key_code(*key));
+            Message::Input(Input::Key {
+                usage,
+                logical,
+                state,
+                mods,
+            }) => {
+                if !valid_usage(*usage) || mods.0 & !MODS != 0 {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, key_code(*logical));
+                p.push(*usage);
+                p.push(*state as u8);
                 p.push(mods.0);
                 11
+            }
+            Message::Input(Input::SeatKey {
+                usage,
+                state,
+                modifiers,
+            }) => {
+                if !valid_usage(*usage) || *usage == 0 {
+                    return Err(Fault::Malformed);
+                }
+                p.push(*usage);
+                p.push(*state as u8);
+                p.push(*modifiers);
+                40
+            }
+            Message::Text(text) => {
+                if text.is_empty() || !valid_text(text) {
+                    return Err(Fault::Malformed);
+                }
+                p.extend_from_slice(text.as_bytes());
+                41
+            }
+            Message::Preedit(preedit) => {
+                if !preedit.valid() {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, preedit.cursor.unwrap_or(NO_CURSOR));
+                p.push(preedit.segments.len() as u8);
+                for segment in &preedit.segments {
+                    put(&mut p, segment.len);
+                    p.push(u8::from(segment.emphasis));
+                }
+                p.extend_from_slice(preedit.utf8.as_bytes());
+                42
+            }
+            Message::TextState(state) => {
+                let rect = state.caret_rect;
+                if rect.w > MAX_DIMENSION || rect.h > MAX_DIMENSION {
+                    return Err(Fault::Malformed);
+                }
+                p.push(u8::from(state.enabled));
+                p.push(state.content_type as u8);
+                put(&mut p, rect.x as u32);
+                put(&mut p, rect.y as u32);
+                put(&mut p, rect.w);
+                put(&mut p, rect.h);
+                43
             }
             Message::Input(Input::KeyboardState { modifiers, keys }) => {
                 if keys.iter().any(|k| *k != 0 && !(4..=0xdf).contains(k)) {
@@ -476,10 +667,46 @@ impl Packet {
                 y: get(p, 4)? as i32,
                 down: boolean(p[8])?,
             }),
-            (11, 5) if p[4] & !15 == 0 => Message::Input(Input::Key {
-                key: decode_key(get(p, 0)?)?,
-                mods: Mods(p[4]),
+            (11, 7) if valid_usage(p[4]) && p[6] & !MODS == 0 => Message::Input(Input::Key {
+                logical: decode_key(get(p, 0)?)?,
+                usage: p[4],
+                state: decode_state(p[5])?,
+                mods: Mods(p[6]),
             }),
+            (40, 3) if valid_usage(p[0]) && p[0] != 0 => Message::Input(Input::SeatKey {
+                usage: p[0],
+                state: decode_state(p[1])?,
+                modifiers: p[2],
+            }),
+            (41, n) if n > 0 => {
+                let text = core::str::from_utf8(p).map_err(|_| Fault::Malformed)?;
+                if !valid_text(text) {
+                    return Err(Fault::Malformed);
+                }
+                Message::Text(String::from(text))
+            }
+            (42, n) if n >= 5 => Message::Preedit(decode_preedit(p)?),
+            (43, 18) => {
+                let caret_rect = Rect::new(
+                    get(p, 2)? as i32,
+                    get(p, 6)? as i32,
+                    get(p, 10)?,
+                    get(p, 14)?,
+                );
+                if caret_rect.w > MAX_DIMENSION || caret_rect.h > MAX_DIMENSION {
+                    return Err(Fault::Malformed);
+                }
+                Message::TextState(TextState {
+                    enabled: boolean(p[0])?,
+                    content_type: match p[1] {
+                        0 => ContentType::Text,
+                        1 => ContentType::Password,
+                        2 => ContentType::Number,
+                        _ => return Err(Fault::Malformed),
+                    },
+                    caret_rect,
+                })
+            }
             (12, 4) => Message::Error(match get(p, 0)? {
                 1 => Fault::Malformed,
                 2 => Fault::Version,
@@ -499,6 +726,51 @@ impl Packet {
     }
 }
 
+/// Every modifier `Mods` knows.
+const MODS: u8 = Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::SUPER | Mods::CAPS;
+
+/// No physical key, or a keyboard's or its modifiers' usage.
+fn valid_usage(usage: u8) -> bool {
+    usage == 0 || (4..=0xe7).contains(&usage)
+}
+
+fn decode_state(n: u8) -> Result<KeyState, Fault> {
+    match n {
+        0 => Ok(KeyState::Press),
+        1 => Ok(KeyState::Repeat),
+        2 => Ok(KeyState::Release),
+        _ => Err(Fault::Malformed),
+    }
+}
+
+fn decode_preedit(p: &[u8]) -> Result<Preedit, Fault> {
+    let cursor = get(p, 0)?;
+    let count = p[4] as usize;
+    let text_at = 5 + count * 5;
+    let (Some(segments), Some(utf8)) = (p.get(5..text_at), p.get(text_at..)) else {
+        return Err(Fault::Malformed);
+    };
+    let mut pieces = Vec::with_capacity(count);
+    for segment in segments.as_chunks::<5>().0 {
+        pieces.push(PreeditSegment {
+            len: get(segment, 0)?,
+            emphasis: boolean(segment[4])?,
+        });
+    }
+    let preedit = Preedit {
+        utf8: String::from(core::str::from_utf8(utf8).map_err(|_| Fault::Malformed)?),
+        cursor: (cursor != NO_CURSOR).then_some(cursor),
+        segments: pieces,
+    };
+    if preedit.valid() {
+        Ok(preedit)
+    } else {
+        Err(Fault::Malformed)
+    }
+}
+
+const FUNCTION_KEYS: u32 = 0x110100;
+
 fn key_code(key: Key) -> u32 {
     match key {
         Key::Character(c) => c as u32,
@@ -515,6 +787,22 @@ fn key_code(key: Key) -> u32 {
         Key::Escape => 0x11000a,
         Key::PageUp => 0x11000b,
         Key::PageDown => 0x11000c,
+        Key::Insert => 0x11000d,
+        Key::PrintScreen => 0x11000e,
+        Key::ScrollLock => 0x11000f,
+        Key::Pause => 0x110010,
+        Key::Menu => 0x110011,
+        Key::CapsLock => 0x110012,
+        Key::NumLock => 0x110013,
+        Key::Shift => 0x110014,
+        Key::Control => 0x110015,
+        Key::Alt => 0x110016,
+        Key::Super => 0x110017,
+        Key::Dead => 0x110018,
+        Key::Unidentified => 0x110019,
+        Key::Back => 0x11001a,
+        Key::Forward => 0x11001b,
+        Key::Function(n) => FUNCTION_KEYS + n as u32,
     }
 }
 fn decode_key(n: u32) -> Result<Key, Fault> {
@@ -532,6 +820,22 @@ fn decode_key(n: u32) -> Result<Key, Fault> {
         0x11000a => Key::Escape,
         0x11000b => Key::PageUp,
         0x11000c => Key::PageDown,
+        0x11000d => Key::Insert,
+        0x11000e => Key::PrintScreen,
+        0x11000f => Key::ScrollLock,
+        0x110010 => Key::Pause,
+        0x110011 => Key::Menu,
+        0x110012 => Key::CapsLock,
+        0x110013 => Key::NumLock,
+        0x110014 => Key::Shift,
+        0x110015 => Key::Control,
+        0x110016 => Key::Alt,
+        0x110017 => Key::Super,
+        0x110018 => Key::Dead,
+        0x110019 => Key::Unidentified,
+        0x11001a => Key::Back,
+        0x11001b => Key::Forward,
+        n if (FUNCTION_KEYS + 1..=FUNCTION_KEYS + 24).contains(&n) => Key::Function((n - FUNCTION_KEYS) as u8),
         _ => Key::Character(
             char::from_u32(n)
                 .filter(|c| !c.is_control())

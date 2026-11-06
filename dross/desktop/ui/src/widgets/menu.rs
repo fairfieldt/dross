@@ -1068,9 +1068,10 @@ impl MenuPopup {
             None => cx.repaint(),
         }
     }
-    /// A key's text among the lines of the topmost pane: its access letter, or the start of a line.
+    /// A key's text among the lines of the topmost pane: its access letter, or the start of a line. No if it's
+    /// neither, so that a key on a layout that isn't Latin gets looked for as its Latin one too.
     #[allow(clippy::disallowed_methods)]
-    fn typed(&mut self, cx: &mut Cx, c: char) {
+    fn typed(&mut self, cx: &mut Cx, c: char) -> Handled {
         let top = self.panes.len() - 1;
         let letter = c.to_lowercase().next().unwrap_or(c);
         let lines = &self.panes[top].lines;
@@ -1079,7 +1080,7 @@ impl MenuPopup {
             .position(|l| l.usable() && l.letter.as_ref().is_some_and(|(c, _)| *c == letter));
         if let Some(index) = found {
             self.choose_or_enter(cx, top, index);
-            return;
+            return Handled::Yes;
         }
         let mut buffer = [0u8; 4];
         let text: &str = c.encode_utf8(&mut buffer);
@@ -1088,11 +1089,14 @@ impl MenuPopup {
         let found = self.type_ahead.find(cx.shared.now, text, pane.highlighted, lines.len(), |row| {
             lines.get(row).filter(|l| l.usable()).map(|l| l.text.as_str())
         });
-        if found.is_some() {
-            pane.highlighted = found;
-            pane.reveal();
-            cx.repaint();
+        if found.is_none() {
+            self.type_ahead.take_back(text);
+            return Handled::No;
         }
+        pane.highlighted = found;
+        pane.reveal();
+        cx.repaint();
+        Handled::Yes
     }
     /// What the keyboard does with a line: it goes into the line's menu, first line highlighted.
     fn choose_or_enter(&mut self, cx: &mut Cx, pane: usize, index: usize) {
@@ -1229,7 +1233,8 @@ impl Widget for MenuPopup {
             InputEvent::Key {
                 key: Key::Enter, ..
             } => {
-                if let Some(index) = self.panes[top].highlighted {
+                // Held down, it chooses once.
+                if let Some(index) = self.panes[top].highlighted.filter(|_| !cx.key_repeat()) {
                     self.choose_or_enter(cx, top, index);
                 }
                 Handled::Yes
@@ -1238,8 +1243,7 @@ impl Widget for MenuPopup {
                 key: Key::Character(c),
                 ..
             } => {
-                self.typed(cx, c);
-                Handled::Yes
+                self.typed(cx, c)
             }
             _ => Handled::No,
         }

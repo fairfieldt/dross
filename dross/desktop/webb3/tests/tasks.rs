@@ -58,12 +58,10 @@ fn wait(ui: &mut Ui<Headless>, app: &mut App, millis: u64) -> Vec<Request> {
 }
 /// The only places these tests send keys from.
 fn press(ui: &mut Ui<Headless>, key: Key, mods: u8) {
-    ui.input(Input::Key { key, mods: Mods(mods) });
+    ui.input(Input::press(key, Mods(mods)));
 }
 fn typed(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        press(ui, Key::Character(c), 0);
-    }
+    ui.type_text(text);
 }
 
 fn task(id: &str, number: i64, title: &str, state: &str, extra: Value) -> Value {
@@ -949,6 +947,24 @@ fn a_rows_menu_copies_its_link() {
 }
 
 #[test]
+fn the_menu_key_opens_the_selected_rows_menu() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists(vec![idle("a", 1, "First")], vec![]));
+    press(&mut ui, Key::Menu, 0);
+    assert!(pump(&mut ui, &mut app).is_empty());
+    assert!(!ui.describe().iter().any(|info| info.role == Role::Menu), "with no row selected, there's nothing to ask about");
+    choose(&mut ui, &mut app, "#1 First");
+    press(&mut ui, Key::Menu, 0);
+    pump(&mut ui, &mut app);
+    let menu = ui.describe().into_iter().find(|info| info.role == Role::Menu).expect("a menu");
+    assert_eq!(menu.items[0].name, "Copy link");
+    press(&mut ui, Key::Escape, 0);
+    press(&mut ui, Key::Function(10), Mods::SHIFT);
+    pump(&mut ui, &mut app);
+    assert!(ui.describe().iter().any(|info| info.role == Role::Menu), "as Shift+F10 does");
+}
+
+#[test]
 fn a_rows_menu_shows_and_hides_what_is_under_it() {
     let (mut ui, mut app) = opened();
     app.news(&mut ui, lists(vec![task("p", 1, "Parent", "idle", json!({"children": 2}))], vec![]));
@@ -1138,25 +1154,38 @@ fn each_section_keeps_its_place_in_its_list() {
 fn j_and_k_go_through_the_rows_and_stop_at_the_ends() {
     let (mut ui, mut app) = opened();
     app.news(&mut ui, lists(vec![task("a", 3, "Asks", "awaitingInput", json!({})), idle("b", 2, "Second"), idle("c", 1, "Third")], vec![]));
-    press(&mut ui, Key::Character('j'), 0);
+    typed(&mut ui, "j");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::task("a"), "starting at the first row, and past the heading");
     assert!(the_list(&mut ui, &app).focused, "so that the next one isn't typed");
-    press(&mut ui, Key::Character('j'), 0);
+    typed(&mut ui, "j");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::task("b"), "past the next heading");
-    press(&mut ui, Key::Character('j'), 0);
+    typed(&mut ui, "j");
     pump(&mut ui, &mut app);
-    press(&mut ui, Key::Character('j'), 0);
+    typed(&mut ui, "j");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::task("c"), "stopping at the end");
-    press(&mut ui, Key::Character('k'), 0);
+    typed(&mut ui, "k");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::task("b"));
-    press(&mut ui, Key::Character('k'), 0);
-    press(&mut ui, Key::Character('k'), 0);
+    typed(&mut ui, "k");
+    typed(&mut ui, "k");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::task("a"), "and at the start");
+}
+
+#[test]
+fn the_mouses_back_and_forward_buttons_go_back_and_forward() {
+    let (mut ui, mut app) = opened();
+    go(&mut ui, &mut app, "Inbox");
+    go(&mut ui, &mut app, "Files");
+    press(&mut ui, Key::Back, 0);
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(None));
+    press(&mut ui, Key::Forward, 0);
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Files(None));
 }
 
 #[test]

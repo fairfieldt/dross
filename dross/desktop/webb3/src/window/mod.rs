@@ -531,7 +531,9 @@ impl App {
             }
             Event::UnhandledKey { key: Key::Left, mods } if mods.0 & Mods::ALT != 0 => self.back(ui),
             Event::UnhandledKey { key: Key::Right, mods } if mods.0 & Mods::ALT != 0 => self.forward(ui),
-            Event::UnhandledKey { key: Key::Character(letter @ ('j' | 'k')), mods } if mods.0 == 0 => self.step(ui, letter == 'j'),
+            Event::UnhandledKey { key: Key::Back, .. } => self.back(ui),
+            Event::UnhandledKey { key: Key::Forward, .. } => self.forward(ui),
+            Event::UnhandledKey { key: Key::Character(letter @ ('j' | 'k')), mods } if mods.0 & !Mods::CAPS == 0 => self.step(ui, letter == 'j'),
             event => self.route_event(ui, event),
         }
         self.settle(ui);

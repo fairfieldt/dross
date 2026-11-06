@@ -1,4 +1,4 @@
-use oscar_desktop::protocol::{Input, Key, Mods};
+use oscar_desktop::protocol::{Input, Key, KeyState, Mods};
 use oscar_intl::Intl;
 use oscar_term::{Request, Tabs};
 use oscar_text::TextSystem;
@@ -48,10 +48,10 @@ fn screen(ui: &mut Ui<Headless>) -> String {
         .unwrap_or_default()
 }
 fn press(ui: &mut Ui<Headless>, key: Key, mods: u8) {
-    ui.input(Input::Key {
-        key,
-        mods: Mods(mods),
-    });
+    match key {
+        Key::Character(c) if mods == 0 => ui.type_text(c.encode_utf8(&mut [0; 4])),
+        _ => ui.input(Input::press(key, Mods(mods))),
+    }
 }
 
 #[test]
@@ -286,10 +286,7 @@ fn a_resize_tells_the_showing_shell_and_a_hidden_tab_waits_until_it_shows() {
     assert_eq!(tabs.grid_of(&ui, 1), Some(second));
 
     // ...until it's chosen.
-    ui.input(Input::Key {
-        key: Key::PageUp,
-        mods: Mods(Mods::CTRL),
-    });
+    ui.input(Input::press(Key::PageUp, Mods(Mods::CTRL)));
     settle(&mut ui, &mut tabs);
     assert!(
         tabs.take_requests()
@@ -342,4 +339,69 @@ fn paste_and_the_wheel_reach_the_terminal() {
     assert_eq!(ui.canvas().pixels(), bottom.as_slice(), "back at the end");
     settle(&mut ui, &mut tabs);
     assert!(tabs.take_requests().is_empty());
+}
+
+#[test]
+fn ctrl_alt_and_super_work_on_a_layout_that_isnt_latin() {
+    let (mut ui, mut tabs) = opened();
+    let sent = |ui: &mut Ui<Headless>, tabs: &mut Tabs| -> Vec<u8> {
+        settle(ui, tabs);
+        tabs.take_requests()
+            .into_iter()
+            .flat_map(|r| if let Request::Write(1, bytes) = r { bytes } else { vec![] })
+            .collect()
+    };
+    let arabic = |usage, letter, mods| Input::Key {
+        usage,
+        logical: Key::Character(letter),
+        state: KeyState::Press,
+        mods: Mods(mods),
+    };
+    sent(&mut ui, &mut tabs);
+    // Ctrl-C is on the key with waw hamza, Alt-F on the key with beh.
+    ui.input(arabic(0x06, 'ؤ', Mods::CTRL));
+    assert_eq!(sent(&mut ui, &mut tabs), [3]);
+    ui.input(arabic(0x09, 'ب', Mods::ALT));
+    assert_eq!(sent(&mut ui, &mut tabs), b"\x1bf");
+    // Super-T makes a tab.
+    ui.input(arabic(0x17, 'ف', Mods::SUPER));
+    settle(&mut ui, &mut tabs);
+    assert_eq!(tabs.tab_count(), 2);
+}
+
+#[test]
+fn text_is_sent_as_it_comes_and_keys_with_no_meaning_go_on_to_the_program() {
+    let (mut ui, mut tabs) = opened();
+    settle(&mut ui, &mut tabs);
+    tabs.take_requests();
+    // Lam and alef from one key, and a dead key's result. The key says nothing more.
+    ui.input(Input::Key {
+        usage: 0x05,
+        logical: Key::Character('ل'),
+        state: KeyState::Press,
+        mods: Mods(0),
+    });
+    ui.text("لا");
+    ui.input(Input::Key {
+        usage: 0x05,
+        logical: Key::Character('ل'),
+        state: KeyState::Release,
+        mods: Mods(0),
+    });
+    let sent = |ui: &mut Ui<Headless>, tabs: &mut Tabs| -> Vec<u8> {
+        settle(ui, tabs);
+        tabs.take_requests()
+            .into_iter()
+            .flat_map(|r| if let Request::Write(1, bytes) = r { bytes } else { vec![] })
+            .collect()
+    };
+    assert_eq!(sent(&mut ui, &mut tabs), "لا".as_bytes());
+    // A function key means something to programs in it.
+    press(&mut ui, Key::Function(5), 0);
+    assert_eq!(sent(&mut ui, &mut tabs), b"\x1b[15~");
+    // Modifier keys and the menu key don't, nor a dead key, and Alt held adds nothing.
+    for key in [Key::Shift, Key::Control, Key::Alt, Key::Super, Key::CapsLock, Key::Menu, Key::Dead] {
+        press(&mut ui, key, Mods::ALT);
+        assert_eq!(sent(&mut ui, &mut tabs), b"", "{key:?}");
+    }
 }
