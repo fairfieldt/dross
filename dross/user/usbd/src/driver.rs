@@ -1127,7 +1127,7 @@ impl Native {
     }
     /// Starts the same HID engine and optionally enumerates bulk-only disks.
     /// Networking remains disabled. Safety requirements are those of start().
-    pub unsafe fn start_with_storage(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
+    unsafe fn start_with_storage(info:dross_rt::pci::Info,m:Mmio,space:DmaSpace,irq:IrqEvent,
         enable:impl FnOnce(),seat:Option<Handle>,width:u32,height:u32,storage:bool) -> Self {
         let mut x = Xhci::init_host(info,m,||(space,irq),enable);
         x.input_only=true;

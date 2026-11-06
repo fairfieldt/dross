@@ -69,6 +69,7 @@ impl Xhci {
         // A disk can take a while to spin up or report ready.
         let end = sys::after_ms(5000);
         while self.scsi(&mut s, &[0x00, 0, 0, 0, 0, 0], 0).is_none() {
+            if s.poisoned { return None; }
             if sys::clock() > end {
                 println!("disk: not ready");
                 return None;
@@ -124,10 +125,15 @@ impl Xhci {
         }
         if self.bulk(s.slot, &mut s.inp, s.in_dci, small + 512, 13).is_none() {s.poisoned=true;return None;}
         let csw = &s.small.slice()[512..525];
-        let ok = u32::from_le_bytes(csw[0..4].try_into().unwrap()) == CSW_SIGNATURE
+        let residue = u32::from_le_bytes(csw[8..12].try_into().unwrap());
+        let framed = u32::from_le_bytes(csw[0..4].try_into().unwrap()) == CSW_SIGNATURE
             && u32::from_le_bytes(csw[4..8].try_into().unwrap()) == s.tag
-            && u32::from_le_bytes(csw[8..12].try_into().unwrap()) == 0
-            && csw[12] == 0;
+            && residue as usize <= len && csw[12] <= 1;
+        // A command failure (status 1) permits REQUEST SENSE. Bad framing or a
+        // phase error requires BOT reset recovery, which this driver cannot yet
+        // prove; leave every backing allocation pinned until controller stop.
+        if !framed { s.poisoned = true; }
+        let ok = framed && residue == 0 && csw[12] == 0;
         if !ok {
             println!("disk: command {:02x} of {len} bytes failed: status {}", cdb[0], csw[12]);
         }
