@@ -20,7 +20,7 @@ pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 480;
 /// The smallest size the user can make the window.
 pub const MIN_WIDTH: u32 = 300;
-pub const MIN_HEIGHT: u32 = 200;
+pub const MIN_HEIGHT: u32 = 120;
 /// Largest file it opens, in bytes. Every keystroke lays out the whole document.
 pub const MAX_FILE: usize = 256 * 1024;
 

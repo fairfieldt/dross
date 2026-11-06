@@ -268,8 +268,6 @@ fn main(bootstrap: Handle) -> i32 {
         if retitle || served {
             retitle = false;
             let title = ui.intl().format(&app.title());
-            // A title too long for the protocol keeps the previous one.
-            let title: String = title.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect();
             let _ = ui.set_title(&title);
         }
         if app.closed {

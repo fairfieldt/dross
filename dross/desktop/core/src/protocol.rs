@@ -7,7 +7,11 @@ use alloc::{string::String, vec::Vec};
 pub const VERSION: u16 = 2;
 pub const MAX_PACKET: usize = 60 * 1024;
 pub const HEADER: usize = 20;
-pub const MAX_TITLE: usize = 80;
+/// 80 bytes would be only about 26 CJK characters.
+pub const MAX_TITLE: usize = 256;
+/// The biggest title mask: it's blitted into a tab of at most half the screen, in a title bar this tall.
+pub const MAX_TITLE_MASK_WIDTH: u32 = 2048;
+pub const MAX_TITLE_MASK_HEIGHT: u32 = 19;
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_TEXT: usize = 4096;
 /// The most text a program can copy.
@@ -24,6 +28,21 @@ pub enum Fault {
     Limit = 4,
     Geometry = 5,
     Unknown = 6,
+}
+
+/// What a client can ask the pointer to look like over its window. The server draws it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cursor {
+    #[default]
+    Arrow,
+    /// Over text.
+    IBeam,
+    /// Over a link.
+    Hand,
+    /// Over something that drags left and right.
+    ResizeHorizontal,
+    /// Over something that drags up and down.
+    ResizeVertical,
 }
 
 /// What a key means on the user's layout. `Input::Key`'s `usage` says which key it physically is.
@@ -302,6 +321,43 @@ pub enum Message {
     /// From the client: what the focused control wants from the keyboard.
     TextState(TextState),
     Error(Fault),
+    /// A popup of this size over the window named in the header, against this rectangle of its content, for a window
+    /// with focus that's had input from the user since it last asked. The answer is `PopupPlaced` or `Error`, with this
+    /// serial. The popup never has focus, and `Closed` on it says it's gone.
+    CreatePopup {
+        anchor_x: i32,
+        anchor_y: i32,
+        anchor_width: u32,
+        anchor_height: u32,
+        width: u32,
+        height: u32,
+    },
+    /// Where the popup went, relative to its parent's content, and how big it is, then where a popup can go, for one
+    /// that grows sideways. The header names the popup. Exactly one mapped-memory capability accompanies this, its surface.
+    PopupPlaced {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        room_x: i32,
+        room_y: i32,
+        room_width: u32,
+        room_height: u32,
+    },
+    /// What the pointer looks like over this window's content.
+    SetCursor(Cursor),
+    /// Replaces the title with this text and a mask of it, `width * height` bytes of coverage from the top row down,
+    /// which the title bar blits instead of drawing the text.
+    SetTitleMask {
+        title: String,
+        width: u32,
+        height: u32,
+        mask: Vec<u8>,
+    },
+    /// Mirrors the title tab and the close box, for a right-to-left language.
+    SetDirection {
+        rtl: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,6 +387,27 @@ fn boolean(n: u8) -> Result<bool, Fault> {
     }
 }
 
+fn cursor_code(cursor: Cursor) -> u8 {
+    match cursor {
+        Cursor::Arrow => 0,
+        Cursor::IBeam => 1,
+        Cursor::Hand => 2,
+        Cursor::ResizeHorizontal => 3,
+        Cursor::ResizeVertical => 4,
+    }
+}
+fn title_valid(title: &str) -> bool {
+    title.len() <= MAX_TITLE && !title.chars().any(char::is_control)
+}
+fn popup_size_valid(width: u32, height: u32) -> bool {
+    (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height)
+}
+pub(crate) fn title_mask_valid(width: u32, height: u32, len: usize) -> bool {
+    (1..=MAX_TITLE_MASK_WIDTH).contains(&width)
+        && (1..=MAX_TITLE_MASK_HEIGHT).contains(&height)
+        && len == width as usize * height as usize
+}
+
 impl Packet {
     pub fn new(serial: u32, window: u32, message: Message) -> Self {
         Self {
@@ -352,7 +429,7 @@ impl Packet {
                 height,
                 title,
             } => {
-                if title.len() > MAX_TITLE || title.chars().any(char::is_control) {
+                if !title_valid(title) {
                     return Err(Fault::Malformed);
                 }
                 put(&mut p, *width);
@@ -371,11 +448,83 @@ impl Packet {
             }
             Message::PresentShared => 15,
             Message::SetTitle(title) => {
-                if title.len() > MAX_TITLE || title.chars().any(char::is_control) {
+                if !title_valid(title) {
                     return Err(Fault::Malformed);
                 }
                 p.extend_from_slice(title.as_bytes());
                 17
+            }
+            Message::CreatePopup {
+                anchor_x,
+                anchor_y,
+                anchor_width,
+                anchor_height,
+                width,
+                height,
+            } => {
+                if !popup_size_valid(*width, *height)
+                    || *anchor_width > MAX_DIMENSION
+                    || *anchor_height > MAX_DIMENSION
+                {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *anchor_x as u32);
+                put(&mut p, *anchor_y as u32);
+                put(&mut p, *anchor_width);
+                put(&mut p, *anchor_height);
+                put(&mut p, *width);
+                put(&mut p, *height);
+                35
+            }
+            Message::PopupPlaced {
+                x,
+                y,
+                width,
+                height,
+                room_x,
+                room_y,
+                room_width,
+                room_height,
+            } => {
+                if !popup_size_valid(*width, *height)
+                    || *room_width > MAX_DIMENSION
+                    || *room_height > MAX_DIMENSION
+                {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *x as u32);
+                put(&mut p, *y as u32);
+                put(&mut p, *width);
+                put(&mut p, *height);
+                put(&mut p, *room_x as u32);
+                put(&mut p, *room_y as u32);
+                put(&mut p, *room_width);
+                put(&mut p, *room_height);
+                36
+            }
+            Message::SetCursor(cursor) => {
+                p.push(cursor_code(*cursor));
+                37
+            }
+            Message::SetTitleMask {
+                title,
+                width,
+                height,
+                mask,
+            } => {
+                if !title_valid(title) || !title_mask_valid(*width, *height, mask.len()) {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *width);
+                put(&mut p, *height);
+                put(&mut p, title.len() as u32);
+                p.extend_from_slice(title.as_bytes());
+                p.extend_from_slice(mask);
+                38
+            }
+            Message::SetDirection { rtl } => {
+                p.push(u8::from(*rtl));
+                39
             }
             Message::SetResizable {
                 min_width,
@@ -566,7 +715,7 @@ impl Packet {
         let message = match (op, p.len()) {
             (1 | 13, n) if (8..=8 + MAX_TITLE).contains(&n) => {
                 let title = core::str::from_utf8(&p[8..]).map_err(|_| Fault::Malformed)?;
-                if title.chars().any(char::is_control) {
+                if !title_valid(title) {
                     return Err(Fault::Malformed);
                 }
                 if op == 13 {
@@ -645,11 +794,73 @@ impl Packet {
             }
             (17, n) if n <= MAX_TITLE => {
                 let title = core::str::from_utf8(p).map_err(|_| Fault::Malformed)?;
-                if title.chars().any(char::is_control) {
+                if !title_valid(title) {
                     return Err(Fault::Malformed);
                 }
                 Message::SetTitle(String::from(title))
             }
+            (35, 24) => {
+                let (anchor_width, anchor_height) = (get(p, 8)?, get(p, 12)?);
+                let (width, height) = (get(p, 16)?, get(p, 20)?);
+                if !popup_size_valid(width, height)
+                    || anchor_width > MAX_DIMENSION
+                    || anchor_height > MAX_DIMENSION
+                {
+                    return Err(Fault::Malformed);
+                }
+                Message::CreatePopup {
+                    anchor_x: get(p, 0)? as i32,
+                    anchor_y: get(p, 4)? as i32,
+                    anchor_width,
+                    anchor_height,
+                    width,
+                    height,
+                }
+            }
+            (36, 32) => {
+                let (width, height) = (get(p, 8)?, get(p, 12)?);
+                let (room_width, room_height) = (get(p, 24)?, get(p, 28)?);
+                if !popup_size_valid(width, height) || room_width > MAX_DIMENSION || room_height > MAX_DIMENSION {
+                    return Err(Fault::Malformed);
+                }
+                Message::PopupPlaced {
+                    x: get(p, 0)? as i32,
+                    y: get(p, 4)? as i32,
+                    width,
+                    height,
+                    room_x: get(p, 16)? as i32,
+                    room_y: get(p, 20)? as i32,
+                    room_width,
+                    room_height,
+                }
+            }
+            (37, 1) => Message::SetCursor(match p[0] {
+                0 => Cursor::Arrow,
+                1 => Cursor::IBeam,
+                2 => Cursor::Hand,
+                3 => Cursor::ResizeHorizontal,
+                4 => Cursor::ResizeVertical,
+                _ => return Err(Fault::Malformed),
+            }),
+            (38, n) if n >= 12 => {
+                let (width, height) = (get(p, 0)?, get(p, 4)?);
+                let title_len = get(p, 8)? as usize;
+                if title_len > MAX_TITLE || title_len > n - 12 {
+                    return Err(Fault::Malformed);
+                }
+                let (title, mask) = p[12..].split_at(title_len);
+                let title = core::str::from_utf8(title).map_err(|_| Fault::Malformed)?;
+                if !title_valid(title) || !title_mask_valid(width, height, mask.len()) {
+                    return Err(Fault::Malformed);
+                }
+                Message::SetTitleMask {
+                    title: String::from(title),
+                    width,
+                    height,
+                    mask: Vec::from(mask),
+                }
+            }
+            (39, 1) => Message::SetDirection { rtl: boolean(p[0])? },
             (16, 7) if p[1..].iter().all(|k| *k == 0 || (4..=0xdf).contains(k)) => {
                 Message::Input(Input::KeyboardState {
                     modifiers: p[0],

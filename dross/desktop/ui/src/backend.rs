@@ -1,7 +1,7 @@
 //! What the toolkit needs from a window system, and a headless one for tests.
-use crate::{Input, Preedit, Rect, TextState};
+use crate::{Cursor, Input, Preedit, Rect, TextState, widget::union};
 use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
-use oscar_desktop::server::{BORDER, MIN_HEIGHT, MIN_WIDTH, TITLE_H};
+use oscar_desktop::server::{BORDER, MIN_HEIGHT, MIN_WIDTH, POPUP_MARGIN, TITLE_H, place_popup};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendError {
@@ -28,6 +28,13 @@ pub enum BackendEvent {
     Resize { width: u32, height: u32 },
     /// The answer to `request_clipboard`, from `take_clipboard`.
     Clipboard,
+    /// The popup asked for is on the screen at `placed`, and a popup can go in `room`, in physical pixels relative to
+    /// the window.
+    PopupPlaced { placed: Rect, room: Rect },
+    /// There's no popup for now. It can draw inside the window.
+    PopupRefused,
+    /// The window server closed the popup, as for a press outside it.
+    PopupDismissed,
 }
 
 /// What a new window is to the one that opens it. Whichever it is, it stays above that window, comes
@@ -85,6 +92,50 @@ pub trait Backend {
     fn set_text_state(&mut self, _state: TextState) -> Result<(), BackendError> {
         Ok(())
     }
+    /// Asks for a popup of this size against `anchor`, a rectangle of the window, all in physical pixels. It replaces any
+    /// popup there is, which needs no new input from the user. True if `BackendEvent::PopupPlaced` or `PopupRefused` will
+    /// answer. False if there are no popups here, and a popup draws inside the window. Input for it arrives in the
+    /// window's coordinates, as if it were part of the window.
+    fn open_popup(&mut self, _anchor: Rect, _width: u32, _height: u32) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+    /// Closes the popup, or stops waiting for one.
+    fn close_popup(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// Whether the popup's previous frame has been taken.
+    fn popup_can_present(&self) -> bool {
+        true
+    }
+    /// Like `present`, for the popup.
+    fn present_popup(&mut self, _pixels: &[u32], _width: u32, _damage: &[Rect]) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// What the pointer should look like over the window.
+    fn set_cursor(&mut self, _cursor: Cursor) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// Sets the title with a mask of it, `width * height` bytes of coverage, to show instead of drawing it.
+    fn set_title_mask(&mut self, title: &str, _width: u32, _height: u32, _mask: &[u8]) -> Result<(), BackendError> {
+        self.set_title(title)
+    }
+    /// Mirrors the window's title tab and close box.
+    fn set_direction(&mut self, _rtl: bool) -> Result<(), BackendError> {
+        Ok(())
+    }
+    /// The title this window was opened for, which the toolkit has yet to send, as only it can draw it.
+    fn take_initial_title(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// A popup of a [`Headless`] window.
+#[derive(Default)]
+pub struct HeadlessPopup {
+    /// In physical pixels, relative to the window.
+    pub rect: Rect,
+    pub pixels: Vec<u32>,
+    pub frames: u32,
 }
 
 /// A window with no screen: time moves only when told, and frames are acknowledged by
@@ -103,10 +154,28 @@ pub struct Headless {
     pub idle: bool,
     /// What `set_resizable` was last told.
     pub resizable: Option<(u32, u32)>,
-    /// What `set_title` was last told.
-    pub title: String,
     /// Acts as a window server's clipboard, holding this.
     pub system_clipboard: Option<String>,
+    /// Acts as a window server's popups: the screen's size, and where the window's content is on it. With none, popups
+    /// draw inside the window.
+    pub popup_screen: Option<((u32, u32), Rect)>,
+    /// Refuses popups, as a window server over budget does.
+    pub refuse_popups: bool,
+    /// Holds the popup's frames unacknowledged, as a slow server does.
+    pub hold_popup_frames: bool,
+    pub popup: Option<HeadlessPopup>,
+    /// How many popups were asked for.
+    pub popups_asked: u32,
+    /// What `set_cursor` was last told, and how many times it's been told anything.
+    pub cursor: Cursor,
+    pub cursor_sends: u32,
+    /// What `set_title` or `set_title_mask` was last told.
+    pub title: String,
+    pub title_mask: Option<(u32, u32, Vec<u8>)>,
+    pub title_sends: u32,
+    pub rtl: bool,
+    /// The title to report it was opened for.
+    pub initial_title: Option<String>,
     /// Everything `set_text_state` was told, in order.
     pub text_states: Vec<TextState>,
     /// What it is to the window that opened it, if one did, and the title it asked for.
@@ -119,6 +188,19 @@ pub struct Headless {
 impl Headless {
     pub fn acknowledge(&mut self) {
         self.in_flight = false;
+    }
+    /// Gives popups surfaces of their own, on a screen of this size with the window's content here.
+    pub fn with_popups(screen: (u32, u32), window: Rect) -> Self {
+        Self {
+            popup_screen: Some((screen, window)),
+            ..Self::default()
+        }
+    }
+    /// Closes the popup, as a window server does for a press outside it.
+    pub fn dismiss_popup(&mut self) {
+        if self.popup.take().is_some() {
+            self.pending.push_back(BackendEvent::PopupDismissed);
+        }
     }
 }
 impl Backend for Headless {
@@ -157,10 +239,6 @@ impl Backend for Headless {
     fn now(&self) -> u64 {
         self.clock
     }
-    fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
-        self.title = String::from(title);
-        Ok(())
-    }
     fn set_resizable(&mut self, min_width: u32, min_height: u32) -> Result<(), BackendError> {
         self.resizable = Some((min_width, min_height));
         Ok(())
@@ -176,6 +254,9 @@ impl Backend for Headless {
             clock: self.clock,
             related: Some((relation, String::from(title))),
             screen: self.screen,
+            initial_title: Some(String::from(title)),
+            popup_screen: self.popup_screen,
+            refuse_popups: self.refuse_popups,
             ..Self::default()
         };
         Ok((child, width.min(most_w), height.min(most_h)))
@@ -193,6 +274,80 @@ impl Backend for Headless {
     }
     fn take_clipboard(&mut self) -> String {
         self.system_clipboard.clone().unwrap_or_default()
+    }
+    fn open_popup(&mut self, anchor: Rect, width: u32, height: u32) -> Result<bool, BackendError> {
+        let Some((screen, window)) = self.popup_screen else {
+            return Ok(false);
+        };
+        self.popups_asked += 1;
+        let old = self.popup.take();
+        if self.refuse_popups {
+            self.pending.push_back(BackendEvent::PopupRefused);
+            return Ok(true);
+        }
+        let within = old.map_or(window, |old| {
+            union(window, Rect::new(old.rect.x + window.x, old.rect.y + window.y, old.rect.w, old.rect.h))
+        });
+        let placed = place_popup(window, within, anchor, width, height, self.rtl, screen);
+        let rect = Rect::new(placed.x - window.x, placed.y - window.y, placed.w, placed.h);
+        self.popup = Some(HeadlessPopup {
+            rect,
+            pixels: vec![0; placed.w as usize * placed.h as usize],
+            frames: 0,
+        });
+        let room = Rect::new(
+            -window.x,
+            -window.y,
+            screen.0.saturating_sub(POPUP_MARGIN),
+            screen.1.saturating_sub(POPUP_MARGIN),
+        );
+        self.pending.push_back(BackendEvent::PopupPlaced { placed: rect, room });
+        Ok(true)
+    }
+    fn close_popup(&mut self) -> Result<(), BackendError> {
+        self.popup = None;
+        Ok(())
+    }
+    fn popup_can_present(&self) -> bool {
+        !self.hold_popup_frames
+    }
+    fn present_popup(&mut self, pixels: &[u32], width: u32, damage: &[Rect]) -> Result<(), BackendError> {
+        let Some(popup) = &mut self.popup else {
+            return Ok(());
+        };
+        for rect in damage {
+            for y in rect.y..rect.y + rect.h as i32 {
+                let start = y as usize * width as usize + rect.x as usize;
+                popup.pixels[start..start + rect.w as usize]
+                    .copy_from_slice(&pixels[start..start + rect.w as usize]);
+            }
+        }
+        popup.frames += 1;
+        Ok(())
+    }
+    fn set_cursor(&mut self, cursor: Cursor) -> Result<(), BackendError> {
+        self.cursor = cursor;
+        self.cursor_sends += 1;
+        Ok(())
+    }
+    fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
+        self.title = String::from(title);
+        self.title_mask = None;
+        self.title_sends += 1;
+        Ok(())
+    }
+    fn set_title_mask(&mut self, title: &str, width: u32, height: u32, mask: &[u8]) -> Result<(), BackendError> {
+        self.title = String::from(title);
+        self.title_mask = Some((width, height, mask.to_vec()));
+        self.title_sends += 1;
+        Ok(())
+    }
+    fn set_direction(&mut self, rtl: bool) -> Result<(), BackendError> {
+        self.rtl = rtl;
+        Ok(())
+    }
+    fn take_initial_title(&mut self) -> Option<String> {
+        self.initial_title.take()
     }
     fn set_text_state(&mut self, state: TextState) -> Result<(), BackendError> {
         self.text_states.push(state);

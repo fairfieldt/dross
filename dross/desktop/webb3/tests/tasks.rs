@@ -532,7 +532,7 @@ fn the_open_task_is_in_the_windows_title() {
     app.news(&mut ui, lists(vec![idle("a", 1, "First")], vec![]));
     app.open_task(&mut ui, "a");
     pump(&mut ui, &mut app);
-    assert_eq!(ui.backend().title, "#1 First - webb3", "with none of the marks that a title would show");
+    assert_eq!(ui.backend().title, "#1 First – webb3");
     go(&mut ui, &mut app, "Files");
     assert_eq!(ui.backend().title, "webb3");
 }

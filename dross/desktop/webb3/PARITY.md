@@ -82,7 +82,7 @@ and About.
 | Routes and links | `WebbRoute` parses every `#/` route; same-origin URLs become routes; others go to the OS (W:Core/WebbRoute.cs, TaskViews.cs:269-394) | **Partial**: every route parses and is written (D:route.rs). A link leads to a section that's built, and anything else is copied. Same-origin URLs aren't recognized | None for internal routes | P1 | M |
 | External links | Launch default browser | **N/A**: no browser engine. Keep copying the link (D:window.rs:463-464) | | | |
 | Copy link | Row menu and overflow; `<origin><route>` (W:MainWindow.xaml.cs:905-911) | **Partial**: on a task row's menu, `<origin><route>`. The overflow is section 2.4's | Menu button (T7) | P2 | S |
-| Window title | `#N Title – Webb` when open (W:TaskViews.cs:153) | **Present**: `#N Title - webb3` while a task is open. The window server draws titles in ASCII, so other characters show as `?` | `Ui::set_title` exists | P2 | S |
+| Window title | `#N Title – Webb` when open (W:TaskViews.cs:153) | **Present**: `#N Title – webb3` while a task is open | `Ui::set_title` exists | P2 | S |
 | Window size and place | Saved per window key, clamped to display (W:MainWindow.xaml.cs:105-122) | **Missing** | Local storage; windowd position API unconfirmed | P2 | S |
 | Error strip | Dismissible strip "Couldn't reach Webb" with Retry; "Showing saved content." when stale (W:MainWindow.xaml:38-40, SectionViews.cs:227-232) | **Partial**: a status line, no Retry (D:window.rs:249, 546-553) | None | P1 | S |
 | Multiple full windows | Ctrl+Shift+N; each has its own selection (W:App.xaml.cs:303-309) | **Missing** | `open_another`, `AnyWindow` (exists in working tree) | P2 | L |

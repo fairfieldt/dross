@@ -919,8 +919,6 @@ impl App {
             Some(task) => ui.intl().format(&m::window_title_task(task.as_str())),
             None => ui.intl().format(&m::title()),
         };
-        // A window's title is drawn in order, and the marks that keep a value in order would show.
-        let title = title.replace(['\u{2068}', '\u{2069}'], "");
         if title != self.title {
             let _ = ui.set_title(&title);
             self.title = title;
