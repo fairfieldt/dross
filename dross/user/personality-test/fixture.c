@@ -50,6 +50,9 @@ void entry(U *stack) {
     CHECK(call(63, map + 4096 - 64, 0, 0, 0, 0, 0) == -14);
     CHECK(call(11, map, 4096, 0, 0, 0, 0) == 0);
     if (stack[0] > 1 && (argv[1][0] == 'e' || argv[1][4] == '-')) quit(0);
+    // Failed clone startup must cancel preallocated observers without a child.
+    for (int i = 0; i < 4; ++i)
+        CHECK(call(56, 0x110100, 0x100000, 0, 0, 0, 0) == -14);
     long child = call(57, 0, 0, 0, 0, 0, 0);
     CHECK(child >= 0);
     if (child == 0) {
