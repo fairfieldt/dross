@@ -25,6 +25,8 @@ pub struct Trash {
     serial: u32,
     external: bool,
     pending_input: Vec<u8>,
+    pointer_down: bool,
+    pointer_in_terminal: bool,
 }
 impl Trash {
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
@@ -52,6 +54,8 @@ impl Trash {
             serial: 1,
             external: false,
             pending_input: Vec::new(),
+            pointer_down: false,
+            pointer_in_terminal: false,
         })
     }
     pub fn create(&self) -> Packet {
@@ -119,6 +123,17 @@ impl Trash {
         Ok(())
     }
     pub fn input(&mut self, input: Input, env: &mut impl Environment) {
+        if let Input::Pointer { x, y, down } = input {
+            let inside = Self::terminal_area(self.surface.width(), self.surface.height()).contains(x, y);
+            // Nothing in the terminal shows where the mouse is, so a move inside it
+            // changes no pixels. Widgets outside it do react, so those moves paint.
+            let still = !down && !self.pointer_down && inside && self.pointer_in_terminal;
+            self.pointer_down = down;
+            self.pointer_in_terminal = inside;
+            if still {
+                return;
+            }
+        }
         if let Input::Pointer { x, y, down: true } = input {
             self.terminal_focus =
                 Self::terminal_area(self.surface.width(), self.surface.height()).contains(x, y);
