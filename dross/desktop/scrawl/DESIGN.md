@@ -85,8 +85,7 @@ comes out at fourteen pixels.
 - **Choosing files:** Open, Save As and Insert Picture show the document's folder in a window: folders first, hidden files left
   out, and for pictures only PNG and JPEG. A double-click goes into a folder or takes a file, and a name can be typed. Save As
   starts with the name selected without its extension, keeps the name when moving between folders, and asks before replacing a
-  file shown in the list. Open asks about unsaved changes once a file's chosen, since the page can still be edited while the
-  window is open.
+  file shown in the list. Open asks about unsaved changes once a file's chosen.
 - **Word count:** visible text by the segmenter's word boundaries, never markup. Tools > Word Count opens a window of its
   own with the document's pages, paragraphs, words and characters, and the words selected, which follow the document.
 - **Spelling:** `data/en-words.txt`, passed as a read-only `file/en-words.txt`, searched where it lies, plus the user's own
@@ -99,10 +98,10 @@ comes out at fourteen pixels.
   removes it. If it exists at open and differs, the program asks whether to restore it, as an edit that can be undone.
 - **Save:** temp file, sync, rename, sync, as Notepad does. The last-saved text goes to `.NAME.bak` the same way first.
 
-A program's windows each take a connection to the window server, which it asks for with `WindowBackend::open_another`. The
-file windows and word count open on top of the page; spelling opens beside it if there's room. The
-driver opens the tool's `Ui` and passes it to the app alongside the page's. Only one tool window is open at a time, and each
-new one has its own text system over the same mapped fonts.
+The tool windows are children of the page, from `Ui::open_child`. File windows are modal to it. Word count and spelling stay
+above it and leave it working: word count opens over the page, and spelling beside it if there's room, as it's about the words
+there. The app opens each for the driver, which holds it and waits on it with the page's. Only one tool window is open at a time.
+Questions, such as unsaved changes and restoring an autosave, are `Alert`s.
 
 ## What it added to the toolkit
 

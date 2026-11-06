@@ -357,10 +357,13 @@ fn a_dialog_holds_controls_and_the_program_reads_them_on_the_button_event() {
     let heard = drain(&mut ui);
     assert!(heard.iter().filter(|e| matches!(e, Event::Changed(id) if *id == field)).count() >= 6);
     assert_eq!(answer(&dialog, &heard), None);
-    ui.set_enabled(dialog.confirm_button(), false);
-    key(asked(&mut ui), Key::Enter);
-    assert_eq!(answer(&dialog, &drain(&mut ui)), None, "it's stopped");
-    ui.set_enabled(dialog.confirm_button(), true);
+    // Its controls answer from the window it's over.
+    ui.set_enabled(select, false);
+    key(asked(&mut ui), Key::Tab);
+    assert_eq!(focused(asked(&mut ui)), "Cancel");
+    ui.set_enabled(select, true);
+    ui.focus(field);
+    assert_eq!(focused(asked(&mut ui)), "Purpose");
     // A select's choice, through a popup, by keyboard and in its own window.
     key(asked(&mut ui), Key::Tab);
     assert_eq!(focused(asked(&mut ui)), "Machine");

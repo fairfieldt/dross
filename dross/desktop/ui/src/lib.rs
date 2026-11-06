@@ -2,6 +2,8 @@
 //! pulling [`Event`]s with [`Ui::wait`], so its state stays its own and no callbacks run.
 //! `no_std + alloc`: the same code runs natively, in Linux programs and in tests.
 //!
+//! To ask the user something, see [`Alert`] and [`Dialog`].
+//!
 //! All coordinates in the API are logical pixels, physical pixels divided by an integer scale.
 //! Text is never passed as a bare string that came from the program: `Label::new` takes a [`Msg`],
 //! and `Label::plain` is for content that isn't the program's own words.

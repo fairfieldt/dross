@@ -86,15 +86,13 @@ pub enum Answer {
 struct Buttons {
     /// The button that goes ahead, and whether Enter uses it.
     confirm: Option<(Msg, bool)>,
-    /// What the cancel button says, if not Cancel.
-    cancel: Option<Msg>,
     others: Vec<Msg>,
     /// What the only button says, if there's no choice to make and it doesn't say OK.
     dismiss: Option<Msg>,
 }
 impl Buttons {
     fn new() -> Self {
-        Self { confirm: None, cancel: None, others: Vec::new(), dismiss: None }
+        Self { confirm: None, others: Vec::new(), dismiss: None }
     }
 
     /// Adds them to a row in reading order, the one that goes ahead last. Returns it and the cancel button, which are
@@ -106,8 +104,7 @@ impl Buttons {
             let only = window.add(row, Button::new(label).default().cancel());
             return (only, only, others, only);
         };
-        let cancel_label = self.cancel.unwrap_or_else(m::cancel);
-        let cancel = if enter { Button::new(cancel_label).cancel() } else { Button::new(cancel_label).default().cancel() };
+        let cancel = if enter { Button::new(m::cancel()).cancel() } else { Button::new(m::cancel()).default().cancel() };
         let cancel = window.add(row, cancel);
         let confirm = if enter { Button::new(label).default() } else { Button::new(label) };
         let confirm = window.add(row, confirm);
@@ -125,11 +122,6 @@ macro_rules! button_choices {
         /// A button that goes ahead with something that can't be undone. There's a Cancel button with it, which Enter uses.
         pub fn destructive(mut self, label: Msg) -> Self {
             self.buttons.confirm = Some((label, false));
-            self
-        }
-        /// Says this on the cancel button.
-        pub fn cancel(mut self, label: Msg) -> Self {
-            self.buttons.cancel = Some(label);
             self
         }
         /// Another button, before the rest.
@@ -277,11 +269,6 @@ impl OpenDialog {
         } else {
             self.others.iter().position(|other| id == *other).map(Answer::Other)
         }
-    }
-
-    /// The button that goes ahead, to allow or stop through `Ui::set_enabled` as the form is filled in.
-    pub fn confirm_button(&self) -> Id<Button> {
-        self.confirm
     }
 
     /// Closes it. The window under it gets its input back. Closing what's closed does nothing.

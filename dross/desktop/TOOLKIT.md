@@ -28,7 +28,7 @@ Japanese or Chinese input method. The design leaves room for each of these.
 | Controls | See [Controls](#controls) | The rest of the baseline |
 | Keyboard | One US table in usbd; one `char` per key; no key releases in `Key` | Layouts, dead keys, composition, multi-scalar text |
 | Pointer | Both buttons and the wheel; touch arrives as the pointer | More cursor shapes, enter and leave, gestures |
-| Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`; popups drawn inside their window | Popups past the window, related and modal windows, programs asking for a size |
+| Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`, and related and modal ones through `Ui::open_child`; popups drawn inside their window | Popups past the window, programs asking for a size |
 | Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
 | Locale | Preferences, catalogs, plurals and numbers; most controls mirror | Dates, collation, case mapping, pseudo-locales, the window server's direction flag |
 
@@ -117,7 +117,8 @@ Rules:
   `Event::Woken` wakes the loop. `oscar-chat-gui` already works this way through
   `notify_signal`.
 - `WindowBackend::watch(channel)` adds an application channel to the wait, reported as `Event::Ready`.
-- `AnyWindow` waits on several windows of one program, taking turns.
+- `AnyWindow` waits on several windows of one program, taking turns. `Ui::open_child` opens one related to this window, on
+  the same fonts and languages. A dialog or alert needs neither: see [Dialogs](#dialogs).
 - Widgets are `Box<dyn Widget>` inside the process. Applications can add their own,
   which is how the terminal and chat transcript stay custom.
 
@@ -223,12 +224,55 @@ and semantics.
 | `Tabs`, `Group`, `Split`, `Separator` | Containers |
 | Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
-| `Dialog`, `Alert` | Modal to their parent window; standard button order |
+| `Dialog`, `Alert` | Modal to their parent window; standard button order. See [Dialogs](#dialogs) |
 
 Not built yet: `Checkbox`, `RadioGroup`, `NumberField`, `Slider`, `ProgressBar`, `Image` and `Icon` as
-controls, `Dialog`, `Alert`, a `Grid` container, and a secret `TextField`. `TextArea` covers `TextField`
+controls, a `Grid` container, and a secret `TextField`. `TextArea` covers `TextField`
 and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it.
+
+### Dialogs
+
+Nothing waits for the user and nothing calls back. A dialog's window belongs to the window it's over, whose `Ui::wait` runs it
+while the program's loop goes on serving whatever else it does. The program takes each event to `OpenDialog::handle`, which
+says which button was used, if one was.
+
+```rust
+self.replacing = Alert::new(m::replace_title(), m::replace_prompt(name))
+    .destructive(m::replace())
+    .open(ui)
+    .ok();
+
+// With each event from `ui.wait`.
+if let Some(alert) = &self.replacing
+    && let Some(answer) = alert.handle(&event)
+{
+    self.replacing = None;
+    if answer == Answer::Confirm {
+        self.write(ui);
+    }
+}
+```
+
+An `Alert` says a message and an optional detail, in a window sized to them that wraps long text, and closes when answered. A
+`Dialog` is a form: the program fills `form.window()` at `form.body()` with any controls, then opens it, sized to what's in it up
+to `max_size`. It stays until `OpenDialog::close`, so that the program can read what's in it and refuse it. Its controls' events
+come from the window it's over, like that window's own, and `get`, `update`, `set_enabled` and `focus` reach its controls from
+there, since a handle from one window never means anything in another.
+
+`Answer` is `Confirm`, `Cancel` or `Other(n)`. Buttons follow reading direction, ending with the one that goes ahead:
+
+| Asked for | Buttons | Enter | Escape, close box |
+|---|---|---|---|
+| Nothing, or `dismiss(label)` | OK, or the label | `Confirm` | `Confirm` |
+| `confirm(label)` | Cancel, label | `Confirm` | `Cancel` |
+| `destructive(label)`, for what can't be undone | Cancel, label | `Cancel` | `Cancel` |
+| `other(label)`, as well | label before the rest | | |
+
+A control that has focus takes Enter first, so Tab to a button and Enter uses that button. Focus stays inside, and goes back to
+the control it was on in the window underneath. What doesn't fit the limit or the screen scrolls, with the buttons still showing.
+`open` fails if the window server has no room, and then nothing has been asked: don't take that for a yes. It takes a round trip
+to the window server, as any window does, and no waiting on the user.
 
 **Next, after the baseline is proven.** `Table` (sortable, resizable columns), `Tree`,
 date and time fields, and an editable `Select`.
@@ -516,7 +560,8 @@ independent of the transition.
 | Change | Needed by | Detail |
 |---|---|---|
 | Resize | `Split`, any real app | Done. `SetResizable` allows it. The user drags an edge; the server sends `Configure(generation, size)` with a new surface, and the window takes the size with `PresentConfigured(generation)`, the client's first frame of it. The server makes one offer at a time, so a slow client sees fewer sizes, never a partial frame |
-| More windows | Spelling and the like | Done. `Message::Connect`, with a channel, makes a new connection for another window of the program, which can open centered over the one asking: `WindowBackend::open_another`. Windows aren't related to one another yet, so one doesn't stay over another once the other is clicked |
+| More windows | Spelling and the like | Done. `Message::Connect`, with a channel, makes a new connection for another window of the program, which can open centered over the one asking: `WindowBackend::open_another` |
+| Related windows | `Dialog`, `Alert`, `FileDialog`, tools | Done. `Message::ConnectChild { modal, over }`, with a channel, makes a new connection whose windows are children of the window it names. The server checks that the sender owns that window, and no other message makes a relation, so a client can't relate another's windows, and a child is always newer than its parent, so there's no cycle. A child stays above its parent, the family comes forward together, and a child closes with its parent, or the parent's client. With a modal child the parent hears no input: a press on it brings the child forward. A press under way when one opens still finishes. Children open centered over the parent unless `over` is false, on the screen, and one too large for the screen is made smaller. `Relation` in the toolkit |
 | Popups | `Menu`, `Select` | New window kind: no decoration, no size minimum, positioned against an anchor rectangle in the parent. Server flips and clamps it to the screen and replies with the placement. Dismissed on an outside press |
 | Keys | All text input, shortcuts | `Key { usage, logical, state: press/repeat/release, mods }`. Adds Super, Caps Lock, function keys and keypad |
 | Text | All text input | `Text { utf8 }` commits. One key can produce several scalars, or none |
@@ -581,7 +626,7 @@ Each phase ends in something usable and removes what it replaces.
 | 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; skrifa with zeno chosen over swash | Done 2026-11-03. Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above measured on dross |
 | 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; message catalogs; `Label`, `Button`, `Row`, `Column`, `Frame`, `Scroll`, `TextArea` on the existing key events | Done 2026-11-03. `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; goldens match on host, QEMU and Mac Pro; `chars().count()` gone from it |
 | 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Part done: pointer, wheel, clipboard and undo. Done when editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
-| 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Part done: resize, connections, budgets, and `Menu`, `Select` and `Split` with popups inside the window. Done when popups, cursors and title masks work on hardware |
+| 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Part done: resize, connections, budgets, related and modal windows, and `Menu`, `Select` and `Split` with popups inside the window. Done when popups, cursors and title masks work on hardware |
 | 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, and most mirroring. Done when all controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
 | 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | One demo application using every control, driven by tests on hardware |
 

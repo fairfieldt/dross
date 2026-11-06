@@ -183,6 +183,8 @@ def apps():
     keys += ['ctrl-shift-t', 'pause', 'pause'] + list('uname') + ['spc', 'minus', 'a', 'ret']
     keys += ['meta_l-spc', 'pause', 'n', 'o', 'pause', 'ret', 'pause', 'pause', 'pause', 'pause']
     keys += list('notes') + ['ret'] + list('saved') + ['meta_l-s', 'pause'] + list('a') + ['ret', 'pause', 'pause', 'shot-saved']
+    # Losing changes needs an answer, in an alert over the window: Enter there keeps them, and typing goes on where it was.
+    keys += list('kept') + ['meta_l-n', 'pause', 'pause', 'shot-unsaved', 'ret', 'pause', 'pause'] + list('x') + ['meta_l-s', 'pause', 'pause', 'shot-kept']
     # Text copied in Notepad goes to the terminal's shell through the window server. The wheel over
     # the terminal then shows its history and comes back.
     keys += list('echo') + ['spc', 'p', 'a', 's', 't', 'e', 'd', 'meta_l-a', 'meta_l-c', 'pause']
@@ -208,7 +210,7 @@ def apps():
     listing = subprocess.run([debugfs, '-R', 'ls -l /home', str(disk)], capture_output=True, text=True).stdout
     print('saved', repr(saved))
     print(listing)
-    for name in ['windows', 'saved', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
+    for name in ['windows', 'saved', 'unsaved', 'kept', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -216,7 +218,7 @@ def apps():
         if 'launcher:' in line or 'oscar-term:' in line or 'oscar-notepad:' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
-    if b'saved' not in saved:
+    if b'saved' not in saved or b'keptx' not in saved:
         raise SystemExit(f'Notepad saved {saved!r}; see {log}')
 
 
@@ -237,7 +239,7 @@ def boot_and_type(destination, disk, keys, ready='input ready'):
     threading.Thread(target=driver, args=(log, monitor, ready, keys), daemon=True).start()
     with log.open('w') as stream:
         status = subprocess.run(
-            ['timeout', os.getenv('TIMEOUT', '180'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
+            ['timeout', os.getenv('TIMEOUT', '260'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
              '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
@@ -364,11 +366,23 @@ def scrawl():
     keys += ['meta_l-s', 'pause', 'pause', 'shot-save-as'] + list('letter') + ['ret', 'pause', 'pause', 'shot-saved']
     # The saved file is in the list, on top of the page, and opens by name.
     keys += ['meta_l-o', 'pause', 'pause', 'shot-open'] + list('letter') + ['dot', 'm', 'd', 'ret', 'pause', 'pause', 'shot-reopened']
+    # Saving over another file asks, in an alert over the file window. Enter there cancels, and going to Replace replaces.
+    keys += typed('zz') + ['meta_l-shift-s', 'pause', 'pause'] + list('other') + ['ret', 'pause', 'pause', 'shot-saved-other']
+    keys += typed('y') + ['meta_l-shift-s', 'pause', 'pause'] + list('letter') + ['ret', 'pause', 'pause', 'shot-replace']
+    keys += ['ret', 'pause', 'pause', 'shot-not-replaced', 'ret', 'pause', 'pause', 'tab', 'ret', 'pause', 'pause', 'shot-replaced']
+    # While an alert asks about unsaved changes, a press on the page only brings it forward and typing goes to it. After it, the caret's where it was.
+    keys += typed('q') + ['meta_l-n', 'pause', 'pause', 'shot-unsaved', 'button1', 'button0', 'pause', 'shot-press-refused', 'w', 'pause', 'esc', 'pause', 'pause', 'shot-kept']
+    keys += typed('e') + ['meta_l-s', 'pause', 'pause']
+    # Word count stays above the page when the page is pressed, and the page takes typing.
+    keys += ['alt-t', 'pause', 'w', 'pause', 'pause', 'button1', 'button0', 'pause', 'shot-count-above'] + typed('r') + ['pause', 'shot-count-follows', 'alt-tab', 'pause', 'esc', 'pause']
+    keys += ['meta_l-s', 'pause', 'pause', 'shot-end']
     log, status = boot_and_type(destination, disk, keys)
     debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
     saved = subprocess.run([debugfs, '-R', 'cat /home/letter.md', str(disk)], capture_output=True).stdout
+    other = subprocess.run([debugfs, '-R', 'cat /home/other.md', str(disk)], capture_output=True).stdout
     print('saved', repr(saved))
-    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'save-as', 'saved', 'open', 'reopened', 'typed']:
+    print('other', repr(other))
+    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'save-as', 'saved', 'open', 'reopened', 'saved-other', 'replace', 'not-replaced', 'replaced', 'unsaved', 'press-refused', 'kept', 'count-above', 'count-follows', 'end', 'typed']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -378,6 +392,10 @@ def scrawl():
     print('status', status)
     if b'receive' not in saved or b'*' not in saved or b'the' not in saved:
         raise SystemExit(f'Scrawl saved {saved!r}; see {log}')
+    # Typing went on where it was through each question: the press and the letter at the alert went nowhere. The press with
+    # only word count open reached the page, whose last line it put the caret on.
+    if b'zzyqe' not in saved or b'ther' not in saved or b'zz' not in other or b'zzy' in other:
+        raise SystemExit(f'Scrawl saved {saved!r} and {other!r}; see {log}')
 
 
 class NetworkedMachine:
