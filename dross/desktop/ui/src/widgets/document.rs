@@ -1274,6 +1274,8 @@ impl Widget for Document {
             InputEvent::Key { key, mods } => match key {
                 Key::Down => self.step_active(cx, true),
                 Key::Up => self.step_active(cx, false),
+                // Held down, it activates once.
+                Key::Enter if cx.key_repeat() => Handled::Yes,
                 Key::Enter => {
                     let list = self.control_list();
                     match self.active.and_then(|at| list.get(at)) {

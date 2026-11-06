@@ -12,6 +12,32 @@ pub fn code(event: u16) -> Option<Code> {
     use Code::{Modifier, Usage};
     Some(match event {
         1 => Usage(0x29),                          // Esc
+        58 => Usage(0x39),                         // Caps Lock
+        59..=68 => Usage(0x3a + (event - 59) as u8), // F1..F10
+        69 => Usage(0x53),                         // Num Lock
+        70 => Usage(0x47),                         // Scroll Lock
+        71 => Usage(0x5f),                         // Keypad 7
+        72 => Usage(0x60),
+        73 => Usage(0x61),
+        74 => Usage(0x56),                         // Keypad -
+        75 => Usage(0x5c),                         // Keypad 4
+        76 => Usage(0x5d),
+        77 => Usage(0x5e),
+        78 => Usage(0x57),                         // Keypad +
+        79 => Usage(0x59),                         // Keypad 1
+        80 => Usage(0x5a),
+        81 => Usage(0x5b),
+        82 => Usage(0x62),                         // Keypad 0
+        83 => Usage(0x63),                         // Keypad .
+        86 => Usage(0x64),                         // The extra key beside left Shift
+        87 => Usage(0x44),                         // F11
+        88 => Usage(0x45),                         // F12
+        98 => Usage(0x54),                         // Keypad /
+        55 => Usage(0x55),                         // Keypad *
+        99 => Usage(0x46),                         // Print Screen
+        110 => Usage(0x49),                        // Insert
+        119 => Usage(0x48),                        // Pause
+        127 => Usage(0x65),                        // Menu
         2..=10 => Usage(0x1e + (event - 2) as u8), // 1..9
         11 => Usage(0x27),                         // 0
         12 => Usage(0x2d),                         // -
@@ -83,6 +109,8 @@ pub fn button(event: u16) -> Option<u8> {
         0x110 => Some(1),
         0x111 => Some(2),
         0x112 => Some(4),
+        0x113 => Some(8),
+        0x114 => Some(16),
         _ => None,
     }
 }
@@ -121,6 +149,22 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keys_beyond_typing_map_to_hid() {
+        assert_eq!(code(59), Some(Code::Usage(0x3a)), "F1");
+        assert_eq!(code(68), Some(Code::Usage(0x43)), "F10");
+        assert_eq!(code(87), Some(Code::Usage(0x44)), "F11");
+        assert_eq!(code(88), Some(Code::Usage(0x45)), "F12");
+        assert_eq!(code(58), Some(Code::Usage(0x39)), "Caps Lock");
+        assert_eq!(code(69), Some(Code::Usage(0x53)), "Num Lock");
+        assert_eq!(code(79), Some(Code::Usage(0x59)), "Keypad 1");
+        assert_eq!(code(82), Some(Code::Usage(0x62)), "Keypad 0");
+        assert_eq!(code(110), Some(Code::Usage(0x49)), "Insert");
+        assert_eq!(code(127), Some(Code::Usage(0x65)), "Menu");
+        assert_eq!(button(0x113), Some(8), "back");
+        assert_eq!(button(0x114), Some(16), "forward");
+    }
 
     #[test]
     fn letters_digits_and_modifiers_map_to_hid() {

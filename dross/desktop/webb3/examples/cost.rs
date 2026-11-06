@@ -258,7 +258,7 @@ fn main() {
     for n in 0..40 {
         ui.update(document, |_, _| ());
         let start = Instant::now();
-        ui.input(oscar_ui::Input::Key { key: if n % 2 == 0 { oscar_ui::Key::PageUp } else { oscar_ui::Key::PageDown }, mods: Default::default() });
+        ui.input(oscar_ui::Input::press(if n % 2 == 0 { oscar_ui::Key::PageUp } else { oscar_ui::Key::PageDown }, Default::default()));
         ui.frame().unwrap();
         samples.push(ms(start));
     }

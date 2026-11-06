@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Action, Event, Headless, Input, Key, Mods, Role, Ui, UiOptions};
+use oscar_ui::{Action, Event, Headless, Role, Ui, UiOptions};
 use oscar_webb3::{
     App, HEIGHT, News, Request, WIDTH,
     api::{InboxItem, Item, Machine, Page, Permission, Session},
@@ -143,9 +143,7 @@ pub fn controls(ui: &mut Ui<Headless>, app: &App) -> Vec<String> {
     ui.get(app.transcript()).unwrap().controls().iter().map(|c| c.replace(['\u{2068}', '\u{2069}'], "")).collect()
 }
 pub fn type_text(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key { key: Key::Character(c), mods: Mods::default() });
-    }
+    ui.type_text(text);
 }
 pub fn click(ui: &mut Ui<Headless>, name: &str) {
     let button = ui.find(Role::Button, name).unwrap_or_else(|| panic!("no button {name}"));

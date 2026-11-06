@@ -145,6 +145,9 @@ impl Widget for Screen {
                 changed(cx);
                 Handled::Yes
             }
+            // A key that means nothing to a terminal, such as a modifier on its own, goes on to the program, and
+            // a letter that isn't Latin comes back as its Latin one.
+            InputEvent::Key { key, mods } if encode_key(key, mods).is_empty() => Handled::No,
             InputEvent::Key { key, mods } => {
                 self.keys.push((key, mods));
                 changed(cx);

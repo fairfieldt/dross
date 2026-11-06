@@ -5,7 +5,7 @@
 //! Only rows that show are shaped, when they first do, so a long list costs little more than a short
 //! one. Until then a row's height is a guess, which is right for most rows, and the scrollbar settles
 //! as more of them are seen. The guess is what lets a row be replaced, or the width change, for nothing.
-use super::{Icon, document::chevron, type_ahead::TypeAhead};
+use super::{Icon, document::chevron, tool::draw_icon, type_ahead::TypeAhead};
 use crate::{
     Action, Anchor, Cx, Dir, Event, Handled, InputEvent, Item, Key, Mods, Msg, PaintCx, Proposal, Rect,
     Role, Semantics, Size, State, Widget, m,
@@ -775,7 +775,7 @@ impl List {
             }
             Some(Mark::Icon(icon, color)) => {
                 let x = self.mirror(row.indent() + chevron_room, ICON);
-                paint_icon(cx, icon, x, (middle - ICON as i32 / 2).max(y + PAD_Y as i32), over(color));
+                draw_icon(cx, &icon, x, (middle - ICON as i32 / 2).max(y + PAD_Y as i32), over(color), false);
             }
             None => {}
         }
@@ -971,22 +971,6 @@ fn follow_events(cx: &mut Cx, moved: &[Option<usize>]) {
 fn dot(cx: &mut PaintCx, x: i32, y: i32, color: u32) {
     for (row, inset) in [2, 1, 0, 0, 0, 0, 1, 2].into_iter().enumerate() {
         cx.fill(Rect::new(x + inset, y + row as i32, DOT - inset as u32 * 2, 1), color);
-    }
-}
-
-fn paint_icon(cx: &mut PaintCx, icon: Icon, left: i32, top: i32, color: u32) {
-    for (y, row) in icon.0.iter().enumerate() {
-        let mut bits = *row;
-        let mut x = 0;
-        while bits != 0 {
-            let skip = bits.leading_zeros() as i32;
-            bits <<= skip;
-            x += skip;
-            let run = bits.leading_ones();
-            cx.fill(Rect::new(left + x, top + y as i32, run, 1), color);
-            bits = bits.checked_shl(run).unwrap_or(0);
-            x += run as i32;
-        }
     }
 }
 

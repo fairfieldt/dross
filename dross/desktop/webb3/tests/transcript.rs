@@ -729,7 +729,7 @@ fn a_picture_with_its_bytes_opens_larger() {
     pump(&mut ui, &mut app);
     use_control(&mut ui, &mut app, "Image");
     assert!(ui.dialog_window().is_some(), "the picture opens over the window");
-    ui.dialog_window().unwrap().input(oscar_ui::Input::Key { key: Key::Escape, mods: Mods::default() });
+    ui.dialog_window().unwrap().input(oscar_ui::Input::press(Key::Escape, Mods::default()));
     pump(&mut ui, &mut app);
     assert!(ui.dialog_window().is_none());
 }
@@ -922,7 +922,7 @@ fn find_goes_through_the_messages_and_marks_what_it_finds() {
     let (mut ui, mut app) = idle(vec![user("u", 1, "Where are the fuses?"), tool("t", 2, "completed"), agent("i", 3, "The **fuses** are fine."), agent("j", 4, "Nothing here.")]);
     // From the message box, as it is when a task opens.
     assert!(ui.find(Role::TextField, "Message").unwrap().focused);
-    ui.input(oscar_ui::Input::Key { key: Key::Character('f'), mods: Mods(Mods::SUPER) });
+    ui.input(oscar_ui::Input::press(Key::Character('f'), Mods(Mods::SUPER)));
     pump(&mut ui, &mut app);
     let field = ui.find(Role::TextField, "Find in conversation").unwrap();
     assert!(field.focused);
@@ -948,12 +948,12 @@ fn find_goes_through_the_messages_and_marks_what_it_finds() {
 #[test]
 fn escape_closes_find_and_what_it_opened_closes_again() {
     let (mut ui, mut app) = idle(vec![agent("i", 1, "The fuses are fine.")]);
-    ui.input(oscar_ui::Input::Key { key: Key::Character('f'), mods: Mods(Mods::CTRL) });
+    ui.input(oscar_ui::Input::press(Key::Character('f'), Mods(Mods::CTRL)));
     pump(&mut ui, &mut app);
     type_text(&mut ui, "fuses");
     pump(&mut ui, &mut app);
     wait(&mut ui, &mut app, 200);
-    ui.input(oscar_ui::Input::Key { key: Key::Escape, mods: Mods::default() });
+    ui.input(oscar_ui::Input::press(Key::Escape, Mods::default()));
     pump(&mut ui, &mut app);
     assert!(ui.find(Role::TextField, "Find in conversation").is_none());
     assert!(ui.find(Role::TextField, "Message").unwrap().focused);
@@ -965,7 +965,7 @@ fn a_find_hit_shows_what_is_folded_around_it() {
     let peer = item(json!({"id": "m", "ord": 1, "seq": 1, "kind": "userMessage", "origin": "peer", "sender": "claude:t9", "status": "completed", "content": [{"type": "text", "text": text}]}));
     let (mut ui, mut app) = idle(vec![peer]);
     assert!(!says(&mut ui, "hidden words"));
-    ui.input(oscar_ui::Input::Key { key: Key::Character('f'), mods: Mods(Mods::SUPER) });
+    ui.input(oscar_ui::Input::press(Key::Character('f'), Mods(Mods::SUPER)));
     pump(&mut ui, &mut app);
     type_text(&mut ui, "hidden");
     pump(&mut ui, &mut app);

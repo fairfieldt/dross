@@ -1,7 +1,7 @@
 use oscar_desktop::{
     canvas::{Canvas, Rect},
     protocol::*,
-    server::{Delivery, Server},
+    server::{Client, Delivery, Server},
     shell::{self, Environment, Shell},
     terminal::{self, Terminal},
     theme::Theme,
@@ -81,10 +81,7 @@ fn wire_round_trips_and_rejects_all_truncations() {
             y: 100,
             down: true,
         }),
-        Message::Input(Input::Key {
-            key: Key::Character('é'),
-            mods: Mods(3),
-        }),
+        Message::Input(Input::press(Key::Character('é'), Mods(3))),
     ];
     for message in messages {
         let packet = Packet::new(7, 13, message);
@@ -101,23 +98,31 @@ fn wire_round_trips_and_rejects_all_truncations() {
 #[test]
 fn wire_rejects_versions_scalars_flags_and_oversize() {
     let mut bytes = Packet::new(1, 1, Message::Present).encode().unwrap();
-    bytes[4] = 99;
+    bytes[4] = VERSION as u8 + 1;
     assert_eq!(Packet::decode(&bytes), Err(Fault::Version));
     let mut bytes = Packet::new(
         1,
         1,
-        Message::Input(Input::Key {
-            key: Key::Character('a'),
-            mods: Mods(0),
-        }),
+        Message::Input(Input::press(Key::Character('a'), Mods(0))),
     )
     .encode()
     .unwrap();
     bytes[HEADER..HEADER + 4].copy_from_slice(&0xd800u32.to_le_bytes());
     assert!(Packet::decode(&bytes).is_err());
     bytes[HEADER..HEADER + 4].copy_from_slice(&65u32.to_le_bytes());
-    bytes[HEADER + 4] = 128;
-    assert!(Packet::decode(&bytes).is_err());
+    assert!(Packet::decode(&bytes).is_ok());
+    // An unknown modifier, a usage that isn't a key's, a state that doesn't exist.
+    for (at, value) in [(HEADER + 6, 128), (HEADER + 4, 2), (HEADER + 4, 0xe8), (HEADER + 5, 3)] {
+        let before = bytes[at];
+        bytes[at] = value;
+        assert!(Packet::decode(&bytes).is_err(), "byte {at} = {value}");
+        bytes[at] = before;
+    }
+    // A function key past F24, or none at all.
+    for code in [0x110100u32, 0x110119, 0x11fffe, 0x110000 + 0x1c] {
+        bytes[HEADER..HEADER + 4].copy_from_slice(&code.to_le_bytes());
+        assert!(Packet::decode(&bytes).is_err(), "{code:#x}");
+    }
     assert!(
         Packet::new(
             1,
@@ -173,10 +178,7 @@ fn clients_cannot_mutate_another_window_or_inject_input() {
             &mut s,
             1,
             id,
-            Message::Input(Input::Key {
-                key: Key::Enter,
-                mods: Mods(0)
-            })
+            Message::Input(Input::press(Key::Enter, Mods(0)))
         )[0]
         .packet
         .message,
@@ -380,7 +382,7 @@ fn a_child_stays_above_its_parent_and_rises_with_it() {
     press_content(&mut s, tool);
     assert_eq!(s.stacking(), [other, page, second, tool]);
     // Each Alt-Tab takes the next window that can have the keyboard, with its family.
-    let alt_tab = Input::Key { key: Key::Tab, mods: Mods(Mods::ALT) };
+    let alt_tab = Input::press(Key::Tab, Mods(Mods::ALT));
     s.input(alt_tab);
     assert_eq!(s.focused(), Some(other));
     assert_eq!(s.stacking(), [page, second, tool, other]);
@@ -477,9 +479,9 @@ fn a_modal_child_takes_all_its_parents_input() {
     s.input(Input::Pointer { x: dx, y: dy, down: false });
 
     // The keyboard goes to the dialog, and the keyboard can't go round it.
-    let key = Input::Key { key: Key::Character('a'), mods: Mods(0) };
+    let key = Input::press(Key::Character('a'), Mods(0));
     assert_eq!(hears(&s.input(key), dialog).len(), 1);
-    let alt_tab = Input::Key { key: Key::Tab, mods: Mods(Mods::ALT) };
+    let alt_tab = Input::press(Key::Tab, Mods(Mods::ALT));
     s.input(alt_tab);
     assert_eq!(s.focused(), Some(other));
     s.input(alt_tab);
@@ -655,7 +657,7 @@ fn related_windows_hold_up_under_anything() {
                 }
             }
             6 => {
-                s.input(Input::Key { key: Key::Tab, mods: Mods(Mods::ALT) });
+                s.input(Input::press(Key::Tab, Mods(Mods::ALT)));
             }
             7 => {
                 s.input(Input::Wheel { x: 0, y: 0, delta: 1 });
@@ -664,7 +666,7 @@ fn related_windows_hold_up_under_anything() {
                 s.input(Input::SecondaryPress { x: 0, y: 0 });
             }
             9 => {
-                s.input(Input::Key { key: Key::Character('a'), mods: Mods(0) });
+                s.input(Input::press(Key::Character('a'), Mods(0)));
             }
             _ => {
                 let (x, y, down) = (next(800) as i32, next(600) as i32, next(2) == 0);
@@ -745,10 +747,7 @@ fn focus_cycle_drag_close_and_pointer_capture() {
     let a = create(&mut s, 1, 200, 100);
     let b = create(&mut s, 2, 200, 100);
     assert_eq!(s.focused(), Some(b));
-    let out = s.input(Input::Key {
-        key: Key::Tab,
-        mods: Mods(Mods::ALT),
-    });
+    let out = s.input(Input::press(Key::Tab, Mods(Mods::ALT)));
     assert_eq!(s.focused(), Some(a));
     assert!(
         out.iter()
@@ -881,10 +880,19 @@ fn terminal_key_encoding() {
         b"\x03"
     );
     assert_eq!(terminal::encode_key(Key::Up, Mods(0)), b"\x1b[A");
-    assert_eq!(
-        terminal::encode_key(Key::Character('é'), Mods(Mods::ALT)),
-        b"\x1b\xc3\xa9"
-    );
+    assert_eq!(terminal::encode_key(Key::Character('f'), Mods(Mods::ALT)), b"\x1bf");
+    assert_eq!(terminal::encode_key(Key::Left, Mods(Mods::ALT)), b"\x1b\x1b[D");
+    assert_eq!(terminal::encode_key(Key::Function(1), Mods(0)), b"\x1bOP");
+    assert_eq!(terminal::encode_key(Key::Function(5), Mods(0)), b"\x1b[15~");
+    assert_eq!(terminal::encode_key(Key::Function(12), Mods(0)), b"\x1b[24~");
+    assert_eq!(terminal::encode_key(Key::Insert, Mods(0)), b"\x1b[2~");
+    // These mean nothing to a terminal, so the program can have them, and Alt adds no escape.
+    for key in [Key::Shift, Key::Alt, Key::Super, Key::CapsLock, Key::Menu, Key::Dead, Key::Function(13)] {
+        assert_eq!(terminal::encode_key(key, Mods(Mods::ALT)), b"");
+    }
+    // With Ctrl or Alt only a Latin letter means anything, and the toolkit tries that next.
+    assert_eq!(terminal::encode_key(Key::Character('ؤ'), Mods(Mods::CTRL)), b"");
+    assert_eq!(terminal::encode_key(Key::Character('é'), Mods(Mods::ALT)), b"");
 }
 #[test]
 fn shell_quotes_errors_and_empty_arguments() {
@@ -935,7 +943,7 @@ fn complete_session_uses_wire_upload_ack_and_disconnect() {
     }
     assert_ne!(window, 0);
     // What's typed arrives at the window with focus, as sent.
-    let key = Input::Key { key: Key::Character('a'), mods: Mods(0) };
+    let key = Input::press(Key::Character('a'), Mods(0));
     let out = server.input(key);
     assert!(out.iter().any(|d| d.client == 1 && d.packet.window == window && d.packet.message == Message::Input(key)));
     // A whole frame in packets that fit a channel's limit shows only once it's presented.
@@ -1168,10 +1176,7 @@ fn incremental_painting_matches_a_full_repaint() {
         check_matches(&mut s, "release");
     }
     // Focus cycling raises windows and changes title colors.
-    s.input(Input::Key {
-        key: Key::Tab,
-        mods: Mods(Mods::ALT),
-    });
+    s.input(Input::press(Key::Tab, Mods(Mods::ALT)));
     check_matches(&mut s, "alt-tab");
     reply(&mut s, 2, b, Message::Close);
     check_matches(&mut s, "close");
@@ -1221,10 +1226,7 @@ fn random_operations_never_leave_stale_pixels() {
                 reply(&mut s, client, id, Message::Present);
             }
             3 => s
-                .input(Input::Key {
-                    key: Key::Tab,
-                    mods: Mods(Mods::ALT),
-                })
+                .input(Input::press(Key::Tab, Mods(Mods::ALT)))
                 .clear(),
             4 | 5 => {
                 down = !down;
@@ -1366,20 +1368,14 @@ fn the_pointer_is_an_arrow_with_its_tip_at_the_position() {
 fn super_space_goes_to_a_listening_launcher_and_otherwise_to_the_window() {
     let mut s = Server::new(800, 600).unwrap();
     create(&mut s, 1, 200, 100);
-    let hot_key = Input::Key {
-        key: Key::Character(' '),
-        mods: Mods(Mods::SUPER),
-    };
+    let hot_key = Input::press(Key::Character(' '), Mods(Mods::SUPER));
     assert_eq!(s.input(hot_key).len(), 1, "no launcher: the window gets it");
     assert!(!s.take_launcher_request());
     s.set_launcher();
     assert!(s.input(hot_key).is_empty(), "taken");
     assert!(s.take_launcher_request());
     assert!(!s.take_launcher_request(), "once");
-    let space = Input::Key {
-        key: Key::Character(' '),
-        mods: Mods::default(),
-    };
+    let space = Input::press(Key::Character(' '), Mods::default());
     assert_eq!(s.input(space).len(), 1, "a plain space still types");
 }
 
@@ -1408,15 +1404,12 @@ fn the_super_modifier_survives_the_wire() {
     let packet = Packet::new(
         0,
         3,
-        Message::Input(Input::Key {
-            key: Key::Character('c'),
-            mods: Mods(Mods::SUPER | Mods::SHIFT),
-        }),
+        Message::Input(Input::press(Key::Character('c'), Mods(Mods::SUPER | Mods::SHIFT))),
     );
     assert_eq!(Packet::decode(&packet.encode().unwrap()).unwrap(), packet);
     let mut bad = packet.encode().unwrap();
     let at = bad.len() - 1;
-    bad[at] = 16;
+    bad[at] = 32;
     assert!(
         Packet::decode(&bad).is_err(),
         "unknown modifiers are still refused"
@@ -1885,7 +1878,7 @@ fn only_the_focused_window_after_input_can_paste() {
     s.set_clipboard(8, front, b"secret".to_vec()).unwrap();
     // Being focused isn't enough: no input has arrived since it opened.
     assert_eq!(s.paste(8, front), b"");
-    let key = Input::Key { key: Key::Character('v'), mods: Mods(Mods::SUPER) };
+    let key = Input::press(Key::Character('v'), Mods(Mods::SUPER));
     s.input(key);
     // A background program gets nothing, and doesn't use up the user's paste.
     assert_eq!(s.paste(7, back), b"");
@@ -1901,7 +1894,7 @@ fn only_the_focused_window_after_input_can_paste() {
     assert_eq!(s.paste(7, back), b"secret");
     // Focus moving away ends what the input allowed.
     s.input(key);
-    s.input(Input::Key { key: Key::Tab, mods: Mods(Mods::ALT) });
+    s.input(Input::press(Key::Tab, Mods(Mods::ALT)));
     assert_eq!(s.paste(8, front), b"");
 }
 
@@ -1932,4 +1925,456 @@ fn gamepad_snapshots_roundtrip_follow_focus_and_reject_injection() {
     assert!(rejected.iter().all(|d|!matches!(d.packet.message,Message::Input(_))));
     let released=Input::Gamepad{buttons:0,axes:[0;6]};
     assert_eq!(server.input(released).last().unwrap().packet.message,Message::Input(released));
+}
+
+/// A packet with this opcode and payload.
+fn forged(op: u16, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"OSCR");
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&op.to_le_bytes());
+    bytes.extend_from_slice(&[0; 8]);
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+fn preedit(text: &str, cursor: Option<u32>, segments: &[(u32, bool)]) -> Message {
+    Message::Preedit(Preedit {
+        utf8: text.into(),
+        cursor,
+        segments: segments.iter().map(|&(len, emphasis)| PreeditSegment { len, emphasis }).collect(),
+    })
+}
+
+#[test]
+fn keys_text_and_composition_roundtrip() {
+    let messages = [
+        Message::Input(Input::Key {
+            usage: 0x06,
+            logical: Key::Character('ؤ'),
+            state: KeyState::Repeat,
+            mods: Mods(Mods::SUPER | Mods::CAPS),
+        }),
+        Message::Input(Input::Key {
+            usage: 0x45,
+            logical: Key::Function(12),
+            state: KeyState::Release,
+            mods: Mods(0),
+        }),
+        Message::Input(Input::press(Key::Dead, Mods(0))),
+        Message::Input(Input::press(Key::Super, Mods(Mods::SUPER))),
+        Message::Input(Input::SeatKey { usage: 0xe6, state: KeyState::Press, modifiers: 0x40 }),
+        Message::Text("لا".into()),
+        preedit("", None, &[]),
+        preedit("かn", Some(3), &[(3, false), (1, true)]),
+        preedit("か", None, &[(3, false)]),
+        Message::TextState(TextState {
+            enabled: true,
+            content_type: ContentType::Password,
+            caret_rect: Rect::new(-4, 300, 1, 18),
+        }),
+    ];
+    for message in messages {
+        let packet = Packet::new(7, 13, message);
+        let bytes = packet.encode().unwrap();
+        assert_eq!(Packet::decode(&bytes), Ok(packet));
+        for len in 0..bytes.len() {
+            assert!(Packet::decode(&bytes[..len]).is_err());
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(Packet::decode(&trailing).is_err());
+    }
+}
+
+#[test]
+fn malformed_seat_keys_are_refused() {
+    assert!(Packet::decode(&forged(40, &[0x04, 0, 0])).is_ok());
+    for payload in [
+        &[0x04, 3, 0][..],
+        &[0, 0, 0],
+        &[2, 0, 0],
+        &[0xe8, 0, 0],
+        &[0x04, 0],
+        &[0x04, 0, 0, 0],
+    ] {
+        assert!(Packet::decode(&forged(40, payload)).is_err(), "{payload:?}");
+    }
+    let no_usage = Input::SeatKey { usage: 0, state: KeyState::Press, modifiers: 0 };
+    assert!(Packet::new(0, 0, Message::Input(no_usage)).encode().is_err());
+}
+
+#[test]
+fn malformed_text_is_refused() {
+    assert!(Packet::decode(&forged(41, "é".as_bytes())).is_ok());
+    assert!(Packet::decode(&forged(41, &[])).is_err(), "says nothing");
+    assert!(Packet::decode(&forged(41, &[0xff])).is_err(), "not UTF-8");
+    assert!(Packet::decode(&forged(41, b"a\nb")).is_err(), "Enter is a key");
+    assert!(Packet::decode(&forged(41, &vec![b'x'; MAX_TEXT + 1])).is_err());
+    for text in ["", "a\tb", "\u{7f}"] {
+        assert!(Packet::new(1, 1, Message::Text(text.into())).encode().is_err());
+    }
+}
+
+#[test]
+fn malformed_composition_is_refused() {
+    let valid = Packet::new(0, 0, preedit("かn", Some(4), &[(3, false), (1, true)]));
+    let bytes = valid.encode().unwrap();
+    assert_eq!(Packet::decode(&bytes), Ok(valid));
+    for bad in [
+        preedit("かn", Some(1), &[(3, false), (1, true)]), // A cursor inside a scalar.
+        preedit("かn", Some(5), &[(3, false), (1, true)]), // Past the end.
+        preedit("かn", Some(0), &[(3, false)]),            // Pieces too short,
+        preedit("かn", Some(0), &[(3, false), (2, true)]), // too long,
+        preedit("かn", Some(0), &[(2, false), (2, true)]), // or inside a scalar.
+        preedit("かn", Some(0), &[(0, false), (3, false), (1, true)]), // An empty piece.
+        preedit("かn", Some(0), &[]),                      // None at all.
+        preedit("", Some(0), &[]),                         // Nothing to have a cursor in.
+        preedit("", None, &[(0, false)]),
+        preedit("a\nb", None, &[(3, false)]),              // A line break.
+        preedit("x", None, &[(1, false), (u32::MAX, false)]), // A sum that overflows.
+    ] {
+        assert!(Packet::new(0, 0, bad).encode().is_err());
+    }
+    let too_many = vec![(1, false); MAX_PREEDIT_SEGMENTS + 1];
+    let text = "x".repeat(too_many.len());
+    assert!(Packet::new(0, 0, preedit(&text, None, &too_many)).encode().is_err());
+
+    // The same, past the encoder that would refuse them.
+    let segment = |len: u32, emphasis: u8| {
+        let mut bytes = len.to_le_bytes().to_vec();
+        bytes.push(emphasis);
+        bytes
+    };
+    let payload = |cursor: u32, count: u8, segments: &[Vec<u8>], text: &[u8]| {
+        let mut bytes = cursor.to_le_bytes().to_vec();
+        bytes.push(count);
+        for segment in segments {
+            bytes.extend_from_slice(segment);
+        }
+        bytes.extend_from_slice(text);
+        bytes
+    };
+    let good = payload(u32::MAX, 1, &[segment(1, 0)], b"x");
+    assert!(Packet::decode(&forged(42, &good)).is_ok());
+    assert!(Packet::decode(&forged(42, &good[..4])).is_err(), "no count");
+    let bad = [
+        payload(u32::MAX, 2, &[segment(1, 0)], b"x"),        // More pieces than there's room for.
+        payload(u32::MAX, 255, &[segment(1, 0)], b"x"),
+        payload(u32::MAX, 1, &[segment(1, 2)], b"x"),        // Emphasis that isn't a boolean.
+        payload(u32::MAX, 1, &[segment(1, 0)], &[0xff]),     // Not UTF-8.
+        payload(0, 1, &[segment(u32::MAX, 0)], b"x"),        // A piece far too long.
+        payload(7, 1, &[segment(1, 0)], b"x"),               // A cursor past the end.
+    ];
+    for payload in bad {
+        assert!(Packet::decode(&forged(42, &payload)).is_err(), "{payload:?}");
+    }
+}
+
+#[test]
+fn malformed_text_state_is_refused() {
+    let good = Message::TextState(TextState {
+        enabled: true,
+        content_type: ContentType::Number,
+        caret_rect: Rect::new(1, 2, 3, 4),
+    });
+    let bytes = Packet::new(1, 1, good).encode().unwrap();
+    assert!(Packet::decode(&bytes).is_ok());
+    for (at, value) in [(HEADER, 2), (HEADER + 1, 3), (HEADER + 13, 0xff), (HEADER + 17, 0xff)] {
+        let mut bad = bytes.clone();
+        bad[at] = value;
+        assert!(Packet::decode(&bad).is_err(), "byte {at}");
+    }
+    let huge = TextState { caret_rect: Rect::new(0, 0, MAX_DIMENSION + 1, 1), ..TextState::default() };
+    assert!(Packet::new(1, 1, Message::TextState(huge)).encode().is_err());
+}
+
+/// A key's press and release through the window server's layout, with what the window hears.
+fn typed_on(s: &mut Server, usage: u8, modifiers: u8) -> Vec<Message> {
+    let mut heard = Vec::new();
+    for state in [KeyState::Press, KeyState::Release] {
+        heard.extend(s.input(Input::SeatKey { usage, state, modifiers }).into_iter().map(|d| d.packet.message));
+    }
+    heard
+}
+fn text_of(heard: &[Message]) -> String {
+    heard.iter().filter_map(|m| if let Message::Text(text) = m { Some(text.as_str()) } else { None }).collect()
+}
+
+#[test]
+fn a_seat_key_becomes_key_and_text_for_the_focused_window() {
+    let mut s = Server::new(800, 600).unwrap();
+    create(&mut s, 1, 200, 100);
+    let heard = typed_on(&mut s, 0x04, 0x02);
+    assert_eq!(heard, [
+        Message::Input(Input::Key {
+            usage: 0x04,
+            logical: Key::Character('A'),
+            state: KeyState::Press,
+            mods: Mods(Mods::SHIFT),
+        }),
+        Message::Text("A".into()),
+        Message::Input(Input::Key {
+            usage: 0x04,
+            logical: Key::Character('A'),
+            state: KeyState::Release,
+            mods: Mods(Mods::SHIFT),
+        }),
+    ]);
+    let repeat = s.input(Input::SeatKey { usage: 0x04, state: KeyState::Repeat, modifiers: 0 });
+    assert!(matches!(repeat[0].packet.message, Message::Input(Input::Key { state: KeyState::Repeat, .. })));
+    assert_eq!(repeat[1].packet.message, Message::Text("a".into()));
+    // With a shortcut modifier there's a key and nothing typed.
+    let heard = typed_on(&mut s, 0x06, 0x08);
+    assert!(text_of(&heard).is_empty());
+    assert!(matches!(heard[0], Message::Input(Input::Key { logical: Key::Character('c'), .. })));
+    // Enter is a key.
+    assert!(text_of(&typed_on(&mut s, 0x28, 0)).is_empty());
+}
+
+#[test]
+fn only_a_press_or_a_repeat_lets_the_window_paste() {
+    let mut s = Server::new(800, 600).unwrap();
+    let id = create(&mut s, 1, 200, 100);
+    s.set_clipboard(1, id, b"copied".to_vec()).unwrap();
+    s.input(Input::SeatKey { usage: 0x19, state: KeyState::Press, modifiers: 0x08 });
+    assert_eq!(s.paste(1, id), b"copied");
+    s.input(Input::SeatKey { usage: 0x19, state: KeyState::Release, modifiers: 0x08 });
+    assert_eq!(s.paste(1, id), b"", "a release isn't another request");
+}
+
+#[test]
+fn window_keys_keep_their_releases_from_windows() {
+    let mut s = Server::new(800, 600).unwrap();
+    let a = create(&mut s, 1, 200, 100);
+    let b = create(&mut s, 2, 200, 100);
+    assert_eq!(s.focused(), Some(b));
+    let out = s.input(Input::SeatKey { usage: 0x2b, state: KeyState::Press, modifiers: 0x04 });
+    assert_eq!(s.focused(), Some(a), "Alt-Tab, from the keys of a keyboard");
+    assert!(out.iter().all(|d| !matches!(d.packet.message, Message::Input(_))));
+    let out = s.input(Input::SeatKey { usage: 0x2b, state: KeyState::Release, modifiers: 0x04 });
+    assert!(out.is_empty(), "the release of a key the server took goes nowhere");
+    // Super-Space opens the launcher once for a press, however long it's held.
+    s.set_launcher();
+    let hot = |state| Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 };
+    assert!(s.input(hot(KeyState::Press)).is_empty());
+    assert!(s.take_launcher_request());
+    assert!(s.input(hot(KeyState::Repeat)).is_empty());
+    assert!(!s.take_launcher_request());
+    assert!(s.input(hot(KeyState::Release)).is_empty());
+    assert!(!text_of(&typed_on(&mut s, 0x2c, 0)).is_empty(), "a plain space still types");
+}
+
+#[test]
+fn games_still_hear_the_keyboard_state_on_any_layout() {
+    let mut s = Server::new(800, 600).unwrap();
+    s.set_layouts("ar");
+    create(&mut s, 1, 200, 100);
+    let state = Input::KeyboardState { modifiers: 0x02, keys: [0x1a, 0, 0, 0, 0, 0] };
+    let out = s.input(state);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].packet.message, Message::Input(state));
+}
+
+/// A window as a server's client, sending what it wants from the keyboard.
+fn text_field(s: &mut Server, client: Client, window: u32, content_type: ContentType) -> Vec<Delivery> {
+    let state = TextState { enabled: true, content_type, caret_rect: Rect::new(10, 20, 1, 18) };
+    s.request(client, Packet::new(0, window, Message::TextState(state)))
+}
+
+#[test]
+fn the_test_composer_works_only_for_a_window_that_takes_composition() {
+    let mut s = Server::new(800, 600).unwrap();
+    s.set_layouts("test-composer");
+    let id = create(&mut s, 1, 200, 100);
+    // No text control: just typing.
+    assert_eq!(text_of(&typed_on(&mut s, 0x04, 0)), "a");
+    assert!(text_field(&mut s, 1, id, ContentType::Text).is_empty());
+    assert_eq!(s.text_state(id).unwrap().caret_rect, Rect::new(10, 20, 1, 18));
+    // Keys it takes aren't heard at all, release included, and what's composed comes as it changes.
+    let press = |s: &mut Server, usage| -> Vec<Message> {
+        s.input(Input::SeatKey { usage, state: KeyState::Press, modifiers: 0 }).into_iter().map(|d| d.packet.message).collect()
+    };
+    let release = |s: &mut Server, usage| s.input(Input::SeatKey { usage, state: KeyState::Release, modifiers: 0 });
+    assert_eq!(press(&mut s, 0x11), [preedit("n", Some(1), &[(1, true)])]);
+    assert!(release(&mut s, 0x11).is_empty());
+    assert_eq!(press(&mut s, 0x0c), [preedit("に", Some(3), &[(3, false)])]);
+    release(&mut s, 0x0c);
+    assert_eq!(press(&mut s, 0x11), [preedit("にn", Some(4), &[(3, false), (1, true)])]);
+    release(&mut s, 0x11);
+    // The cursor moves within it, and typing goes where it is.
+    assert_eq!(press(&mut s, 0x50), [preedit("にn", Some(3), &[(3, false), (1, true)])]);
+    release(&mut s, 0x50);
+    assert_eq!(press(&mut s, 0x4f), [preedit("にn", Some(4), &[(3, false), (1, true)])]);
+    release(&mut s, 0x4f);
+    assert_eq!(press(&mut s, 0x2a), [preedit("に", Some(3), &[(3, false)])]);
+    release(&mut s, 0x2a);
+    assert_eq!(press(&mut s, 0x11), [preedit("にn", Some(4), &[(3, false), (1, true)])]);
+    release(&mut s, 0x11);
+    // Space commits and goes no further. A waiting n becomes ん.
+    assert_eq!(press(&mut s, 0x2c), [Message::Text("にん".into())]);
+    assert!(release(&mut s, 0x2c).is_empty());
+    // Now it's a plain space.
+    assert_eq!(text_of(&typed_on(&mut s, 0x2c, 0)), " ");
+    // Escape cancels and goes no further.
+    press(&mut s, 0x04);
+    release(&mut s, 0x04);
+    assert_eq!(press(&mut s, 0x29), [Message::Preedit(Preedit::default())]);
+    release(&mut s, 0x29);
+    // Backspace to nothing cancels too. Held down, it doesn't go on to what's committed.
+    press(&mut s, 0x04);
+    release(&mut s, 0x04);
+    assert_eq!(press(&mut s, 0x2a), [Message::Preedit(Preedit::default())]);
+    assert!(s.input(Input::SeatKey { usage: 0x2a, state: KeyState::Repeat, modifiers: 0 }).is_empty());
+    release(&mut s, 0x2a);
+    // Anything else commits, then is heard.
+    press(&mut s, 0x04);
+    release(&mut s, 0x04);
+    let heard = press(&mut s, 0x37);
+    assert_eq!(heard[0], Message::Text("あ".into()));
+    assert!(matches!(heard[1], Message::Input(Input::Key { logical: Key::Character('.'), .. })));
+    assert_eq!(heard[2], Message::Text(".".into()));
+    release(&mut s, 0x37);
+    // A shortcut does too, and types nothing.
+    press(&mut s, 0x04);
+    release(&mut s, 0x04);
+    let heard: Vec<Message> = s.input(Input::SeatKey { usage: 0x06, state: KeyState::Press, modifiers: 0x08 }).into_iter().map(|d| d.packet.message).collect();
+    assert_eq!(heard[0], Message::Text("あ".into()));
+    assert!(matches!(heard[1], Message::Input(Input::Key { logical: Key::Character('c'), .. })));
+    assert_eq!(heard.len(), 2);
+}
+
+#[test]
+fn a_password_or_a_number_isnt_composed() {
+    for content_type in [ContentType::Password, ContentType::Number] {
+        let mut s = Server::new(800, 600).unwrap();
+        s.set_layouts("test-composer");
+        let id = create(&mut s, 1, 200, 100);
+        text_field(&mut s, 1, id, content_type);
+        assert_eq!(text_of(&typed_on(&mut s, 0x04, 0)), "a");
+    }
+}
+
+#[test]
+fn a_control_that_stops_taking_text_ends_the_composition() {
+    let mut s = Server::new(800, 600).unwrap();
+    s.set_layouts("test-composer");
+    let id = create(&mut s, 1, 200, 100);
+    text_field(&mut s, 1, id, ContentType::Text);
+    typed_on(&mut s, 0x04, 0);
+    let off = s.request(1, Packet::new(0, id, Message::TextState(TextState::default())));
+    assert_eq!(off.len(), 1);
+    assert_eq!(off[0].packet.message, Message::Preedit(Preedit::default()));
+    assert_eq!(text_of(&typed_on(&mut s, 0x04, 0)), "a", "just typing now");
+    // Off when nothing's being composed says nothing.
+    let off = s.request(1, Packet::new(0, id, Message::TextState(TextState::default())));
+    assert!(off.is_empty());
+}
+
+#[test]
+fn losing_focus_commits_to_the_window_that_was_composing() {
+    let mut s = Server::new(800, 600).unwrap();
+    s.set_layouts("test-composer");
+    let a = create(&mut s, 1, 200, 100);
+    text_field(&mut s, 1, a, ContentType::Text);
+    typed_on(&mut s, 0x04, 0);
+    let create = Message::Create { width: 200, height: 100, title: "Next".into() };
+    let out = s.request(2, Packet::new(1, 0, create));
+    let b = out[0].packet.window;
+    assert_ne!(a, b);
+    let to_a: Vec<&Message> = out.iter().filter(|d| d.packet.window == a).map(|d| &d.packet.message).collect();
+    assert_eq!(to_a, [&Message::Text("あ".into()), &Message::Focus(false)]);
+    // A window closing with a composition doesn't hear about it, and the next starts clean.
+    text_field(&mut s, 2, b, ContentType::Text);
+    typed_on(&mut s, 0x04, 0);
+    s.disconnect(2);
+    assert_eq!(s.focused(), Some(a));
+    let out: Vec<Message> = s.input(Input::SeatKey { usage: 0x0c, state: KeyState::Press, modifiers: 0 }).into_iter().map(|d| d.packet.message).collect();
+    assert_eq!(out, [preedit("い", Some(3), &[(3, false)])]);
+}
+
+#[test]
+fn a_shortcut_moves_between_the_sessions_layouts() {
+    let mut s = Server::new(800, 600).unwrap();
+    s.set_layouts("us,ar");
+    create(&mut s, 1, 200, 100);
+    assert_eq!(text_of(&typed_on(&mut s, 0x16, 0)), "s");
+    assert!(typed_on(&mut s, 0x2c, 0x0a).is_empty(), "Super-Shift-Space is the server's");
+    assert_eq!(text_of(&typed_on(&mut s, 0x16, 0)), "س");
+    typed_on(&mut s, 0x2c, 0x0a);
+    assert_eq!(text_of(&typed_on(&mut s, 0x16, 0)), "s");
+}
+
+#[test]
+fn a_long_composition_stays_something_the_wire_can_carry() {
+    let mut s = Server::new(800, 600).unwrap();
+    s.set_layouts("test-composer");
+    let id = create(&mut s, 1, 200, 100);
+    text_field(&mut s, 1, id, ContentType::Text);
+    // Letters that stay letters and letters that become kana: each makes another segment.
+    for at in 0..200 {
+        let usage = if at % 2 == 0 { 0x1b } else { 0x04 };
+        for delivery in s.input(Input::SeatKey { usage, state: KeyState::Press, modifiers: 0 }) {
+            delivery.packet.encode().unwrap();
+        }
+    }
+    let out = s.input(Input::SeatKey { usage: 0x2c, state: KeyState::Press, modifiers: 0 });
+    out[0].packet.encode().unwrap();
+    assert!(matches!(&out[0].packet.message, Message::Text(text) if !text.is_empty()));
+}
+
+#[test]
+fn a_client_cant_send_keys_or_text_or_speak_for_another_window() {
+    let mut s = Server::new(800, 600).unwrap();
+    let id = create(&mut s, 1, 200, 100);
+    let refused = |s: &mut Server, client, message| {
+        let out = s.request(client, Packet::new(0, id, message));
+        assert!(matches!(out[0].packet.message, Message::Error(_)), "{:?}", out[0].packet.message);
+        assert_eq!(out[0].client, client);
+    };
+    refused(&mut s, 1, Message::Text("x".into()));
+    refused(&mut s, 1, Message::Preedit(Preedit::default()));
+    refused(&mut s, 1, Message::Input(Input::SeatKey { usage: 4, state: KeyState::Press, modifiers: 0 }));
+    refused(&mut s, 1, Message::Input(Input::press(Key::Enter, Mods(0))));
+    refused(&mut s, 2, Message::TextState(TextState::default()));
+    assert_eq!(s.text_state(id), Some(TextState::default()));
+}
+
+#[test]
+fn a_seat_key_reaches_a_modal_child_and_alt_tab_doesnt_land_under_one() {
+    let mut s = Server::new(1024, 768).unwrap();
+    let other = create(&mut s, 1, 200, 100);
+    let page = create(&mut s, 2, 300, 200);
+    let dialog = child(&mut s, 2, page, 3, true, 120, 80);
+    assert_eq!(s.focused(), Some(dialog));
+    // Keys and what they type go to the child, on any layout.
+    let out = s.input(Input::SeatKey { usage: 0x04, state: KeyState::Press, modifiers: 0 });
+    assert!(!out.is_empty() && out.iter().all(|d| d.packet.window == dialog), "the parent hears nothing");
+    assert_eq!(out[1].packet.message, Message::Text("a".into()));
+    s.input(Input::SeatKey { usage: 0x04, state: KeyState::Release, modifiers: 0 });
+    // Alt-Tab goes to the other program's window, and back to the child, never to what's under it.
+    let tab = |s: &mut Server| {
+        s.input(Input::SeatKey { usage: 0x2b, state: KeyState::Press, modifiers: 0x04 });
+        s.input(Input::SeatKey { usage: 0x2b, state: KeyState::Release, modifiers: 0x04 });
+        s.focused().unwrap()
+    };
+    assert_eq!(tab(&mut s), other);
+    assert_eq!(tab(&mut s), dialog);
+    assert_eq!(tab(&mut s), other);
+    assert_eq!(tab(&mut s), dialog);
+}
+
+#[test]
+fn a_modal_child_opening_commits_what_its_parent_was_composing() {
+    let mut s = Server::new(1024, 768).unwrap();
+    s.set_layouts("test-composer");
+    let page = create(&mut s, 1, 300, 200);
+    text_field(&mut s, 1, page, ContentType::Text);
+    typed_on(&mut s, 0x04, 0);
+    assert!(s.open_child(1, page, 2, true, true));
+    let create_child = Message::Create { width: 120, height: 80, title: "Dialog".into() };
+    let out = s.request(2, Packet::new(1, 0, create_child));
+    let to_page: Vec<&Message> = out.iter().filter(|d| d.packet.window == page).map(|d| &d.packet.message).collect();
+    assert_eq!(to_page, [&Message::Text("あ".into()), &Message::Focus(false)]);
 }
