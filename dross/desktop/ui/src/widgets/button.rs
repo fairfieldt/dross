@@ -14,7 +14,7 @@ pub struct Button {
     message: Option<Msg>,
     text: Option<String>,
     layout: Option<TextLayout>,
-    /// What a link says, cut to fit, if it has too little room for all of it.
+    /// What shows, cut to fit, if it's too wide as it is.
     cut: Option<TextLayout>,
     pressed: bool,
     role: DefaultRole,
@@ -54,12 +54,14 @@ impl Button {
     pub fn set_message(&mut self, message: Msg) {
         self.message = Some(message);
         self.layout = None;
+        self.cut = None;
     }
     /// Changes a label that isn't the program's own words. Call through `Ui::update`.
     pub fn set_plain(&mut self, label: impl Into<String>) {
         self.message = None;
         self.text = Some(String::from(oscar_text::clean::display(&label.into())));
         self.layout = None;
+        self.cut = None;
     }
     /// Enter activates it when no control takes the key.
     pub fn default(mut self) -> Self {
@@ -109,22 +111,24 @@ impl Button {
     }
 }
 impl Widget for Button {
-    fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {
+    fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         self.ensure_layout(cx);
         let layout = self.layout.as_ref().unwrap();
         let (pad_x, pad_y) = if self.link { (LINK_PAD, LINK_PAD) } else { (PAD_X, PAD_Y) };
+        let width = cx.to_logical(layout.width()) + pad_x * 2;
         Size {
-            width: cx.to_logical(layout.width()) + pad_x * 2,
+            width: proposal.width.map_or(width, |room| width.min(room)),
             height: cx.to_logical(layout.height()) + pad_y * 2,
         }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
+        let pad_x = if self.link { LINK_PAD } else { PAD_X };
+        let room = cx.to_physical(size.width.saturating_sub(pad_x * 2));
         self.cut = None;
-        let room = cx.to_physical(size.width.saturating_sub(LINK_PAD * 2));
-        if self.link && self.layout.as_ref().is_some_and(|layout| layout.width() > room) {
+        if self.layout.as_ref().is_some_and(|layout| layout.width() > room) {
             let words = self.text.clone().unwrap_or_default();
-            let size = cx.theme().text_size;
-            let (system, style) = cx.interface_text(size);
+            let text_size = cx.theme().text_size;
+            let (system, style) = cx.interface_text(text_size);
             self.cut = Some(system.layout_truncated(&words, &style, room, Truncate::End).0);
         }
     }
@@ -136,7 +140,7 @@ impl Widget for Button {
         }
         let face = cx.theme().face;
         cx.bevel(Rect::new(0, 0, w, h), face, self.pressed);
-        if let Some(layout) = &self.layout {
+        if let Some(layout) = self.cut.as_ref().or(self.layout.as_ref()) {
             let scale = cx.scale() as i32;
             let shift = i32::from(self.pressed);
             let ink = cx.ink();

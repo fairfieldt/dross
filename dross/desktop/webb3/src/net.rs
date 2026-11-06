@@ -72,6 +72,8 @@ pub enum News {
     Stale,
     /// Something in a list changed.
     Changed,
+    /// Something in the Inbox changed, or a permission did.
+    InboxChanged,
     Lists { sessions: Vec<Session>, inbox: Vec<InboxItem>, permissions: Vec<Permission>, machines: Vec<Machine> },
     Session(Session),
     Item(String, Item),
@@ -102,7 +104,13 @@ pub enum News {
     SendFailed { session: String, client_id: String, why: String },
     /// The server said no, so it hasn't arrived.
     SendRefused { session: String, client_id: String, why: String },
-    Replied,
+    /// An item's answer or read has gone through.
+    Replied(String),
+    /// A permission's answer has gone through. It stays pending until its task hears.
+    PermissionAnswered(String),
+    /// An item or a permission wasn't answered, or read. `status` is the server's, if it got that far, and `why` its words
+    /// or what went wrong instead: something already answered says so here.
+    AnswerFailed { id: String, status: Option<u16>, why: String },
     Folders(String, Vec<String>),
     /// A picture's pixels, or `None` if they can't be had. Its name shows instead, so that isn't an
     /// error to report, whatever the reason: not even a refusal means the key is bad, since only
@@ -208,7 +216,8 @@ fn list_event(name: &str, data: &str) -> Option<News> {
     match name {
         "hello" | "resync" => Some(News::Stale),
         "session" => serde_json::from_str(data).ok().as_ref().and_then(Session::parse).map(News::Session),
-        "inbox" | "permission" | "machine" => Some(News::Changed),
+        "inbox" | "permission" => Some(News::InboxChanged),
+        "machine" => Some(News::Changed),
         "action" => field(data, "id").map(News::Todo),
         "note" => field(data, "path").map(News::Note),
         "post" => field(data, "id").map(News::Post),
@@ -253,12 +262,10 @@ enum Job {
     Page { session: String, older: bool },
     CatchUp(String),
     Send { session: String, client_id: String },
-    /// Only a failure is news.
-    Quiet,
     /// The command it made is news, as the event may be behind.
     Command,
-    Permission,
-    Reply,
+    Permission(String),
+    Reply(String),
     Reviewed,
     Folders(String),
     Api(Api),
@@ -309,11 +316,16 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
         }
         Request::Permission { id, decision, answers, client_id } => {
             let body = json!({"decision": decision, "answers": answers, "clientMessageId": client_id});
-            (Job::Permission, post(format!("/api/permissions/{}", encoded(&id)), body))
+            let path = format!("/api/permissions/{}", encoded(&id));
+            (Job::Permission(id), post(path, body))
         }
-        Request::Reply { id, body } => (Job::Reply, post(format!("/api/inbox/{}", encoded(&id)), body)),
+        Request::Reply { id, body } => {
+            let path = format!("/api/inbox/{}", encoded(&id));
+            (Job::Reply(id), post(path, body))
+        }
         Request::Seen { id, revision } => {
-            (Job::Quiet, post(String::from("/api/inbox/seen"), json!({"ids": [id], "expectedRevision": revision})))
+            let body = json!({"ids": [id], "expectedRevision": revision});
+            (Job::Reply(id), post(String::from("/api/inbox/seen"), body))
         }
         // A task that started working again has nothing to review.
         Request::Reviewed { session, item } => {
@@ -337,6 +349,16 @@ fn lists_news(all: &[Value]) -> News {
         permissions: rows(&all[2], "permissions").iter().filter_map(Permission::parse).collect(),
         machines: rows(&all[3], "machines").iter().filter_map(Machine::parse).collect(),
     }
+}
+
+/// Says an answer didn't go through. Only a key the server refuses is more than that.
+fn answer_failed(id: String, error: Error, tell: &(dyn Fn(News) + Send + Sync)) -> Result<Option<(Job, Step)>, Error> {
+    let (status, why) = match &error {
+        Error::Status(code, words) => (Some(*code), words.clone()),
+        other => (None, other.to_string()),
+    };
+    tell(News::AnswerFailed { id, status, why });
+    if error.unauthorized() { Err(error) } else { Ok(None) }
 }
 
 /// Takes the answer to a job's step. An error here is for the caller to report.
@@ -375,23 +397,25 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
                 }
             }
         },
-        Job::Quiet => {
-            answer?;
-        }
         Job::Command => {
             if let Some(command) = Command::parse(&answer?) {
                 tell(News::Command(command));
             }
         }
-        Job::Permission => {
-            answer?;
-            tell(News::Changed);
-        }
-        Job::Reply => {
-            answer?;
-            tell(News::Replied);
-            tell(News::Changed);
-        }
+        Job::Permission(id) => match answer {
+            Ok(_) => {
+                tell(News::PermissionAnswered(id));
+                tell(News::InboxChanged);
+            }
+            Err(e) => return answer_failed(id, e, tell),
+        },
+        Job::Reply(id) => match answer {
+            Ok(_) => {
+                tell(News::Replied(id));
+                tell(News::InboxChanged);
+            }
+            Err(e) => return answer_failed(id, e, tell),
+        },
         Job::Reviewed => match answer {
             Err(Error::Status(409, _)) => {}
             other => {

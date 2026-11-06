@@ -4,15 +4,15 @@
 //! Routes are `crates/server/src/main.rs`'s; see PARITY.md section 6.
 use alloc::{boxed::Box, collections::BTreeMap, string::{String, ToString}, vec::Vec};
 use crate::api::{
-    AuthKeys, BlobUpload, BoardPost, CallSettings, Command, DeviceList, InboxItem, InboxPage, MachineRequest, McpInfo, Note, Page, PresenceTiming,
-    ProposalRun, SearchHit, Session, SharedFile, SharedFileList, TaskDirs, TodoItem, TodoList, WebbDisplay, WebbStatus, WebbUnread, NotifySettings,
+    AuthKeys, BlobUpload, BoardPost, CallSettings, Command, DeviceList, InboxItem, InboxPage, MachineRequest, McpInfo, Note, Page, Permission,
+    PresenceTiming, ProposalRun, SearchHit, Session, SharedFile, SharedFileList, TaskDirs, TodoItem, TodoList, WebbDisplay, WebbStatus, WebbUnread, NotifySettings,
     ProposalStart, commands, posts, rows,
 };
 use crate::rules::{Mode, TaskFilter};
 use serde_json::{Map, Value, json};
 
-/// How many tasks a list asks for.
-const LIST_LIMIT: usize = 200;
+/// How many tasks a list asks for. Fewer than this means there are no more.
+pub const LIST_LIMIT: usize = 200;
 
 /// A character for a query string or a path. Ids are `harness:id`, and a path may hold anything.
 pub(crate) fn encoded(text: &str) -> String {
@@ -96,6 +96,11 @@ pub fn sessions_path(filter: &TaskFilter) -> String {
         ("harness", Some(&filter.harness)),
         ("q", Some(filter.query.trim())),
     ])
+}
+
+/// What comes after what a list has, the oldest of which came in this order.
+fn sessions_before_path(filter: &TaskFilter, before: i64) -> String {
+    format!("{}&before={before}", sessions_path(filter))
 }
 
 /// What a message or a new task is made of.
@@ -229,6 +234,8 @@ pub enum Api {
 
     // Tasks.
     Sessions(TaskFilter),
+    /// More of a list: what comes after the task with this order.
+    SessionsBefore { filter: TaskFilter, before: i64 },
     /// The tasks under one: `GET /api/sessions?parent=`.
     Children(String),
     Session(String),
@@ -249,6 +256,9 @@ pub enum Api {
     Search(String),
 
     // The Inbox.
+    /// What's open, which with `Permissions` is all the Inbox needs when something in it changes.
+    Inbox,
+    Permissions,
     InboxOf(String),
     InboxItem(String),
     /// A page of closed items, from the cursor of the one before.
@@ -325,12 +335,15 @@ pub enum Api {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     Sessions(Vec<Session>),
+    MoreSessions(Vec<Session>),
     Children { parent: String, sessions: Vec<Session> },
     Session(Session),
     Commands { session: String, commands: Vec<Command> },
     Command(Command),
     Items { session: String, page: Page },
     Search { query: String, hits: Vec<SearchHit> },
+    Inbox(Vec<InboxItem>),
+    Permissions(Vec<Permission>),
     InboxOf { session: String, items: Vec<InboxItem> },
     InboxItem(InboxItem),
     /// `first` if it's the newest page, so it replaces what's held, rather than going after it.
@@ -347,6 +360,10 @@ pub enum Answer {
     WebbUnread(Option<WebbUnread>),
     Notes(Vec<Note>),
     Note(Note),
+    /// There's no note at this path, or no longer.
+    NoteGone(String),
+    /// `Api::WriteNote` took, and this is what it made.
+    NoteSaved(Note),
     Files { list: SharedFileList, first: bool },
     File(SharedFile),
     Blob(BlobUpload),
@@ -381,6 +398,7 @@ impl Api {
         match self {
             Api::Auth => get("/api/auth".to_string()),
             Api::Sessions(filter) => get(sessions_path(filter)),
+            Api::SessionsBefore { filter, before } => get(sessions_before_path(filter, *before)),
             Api::Children(parent) => get(format!("/api/sessions?parent={}&limit={LIST_LIMIT}", encoded(parent))),
             Api::Session(id) => get(session_path(id, "")),
             Api::Archive { session, archived } => post(session_path(session, "/archive"), json!({"archived": archived})),
@@ -418,6 +436,8 @@ impl Api {
                 get(session_path(session, &format!("/items?{}", parts.join("&"))))
             }
             Api::Search(q) => get(query("/api/search", &[("q", Some(q))])),
+            Api::Inbox => get(String::from("/api/inbox")),
+            Api::Permissions => get(String::from("/api/permissions")),
             Api::InboxOf(session) => get(query("/api/inbox", &[("session", Some(session))])),
             Api::AnswerInbox { id, body } => post(format!("/api/inbox/{}", encoded(id)), body.clone()),
             Api::InboxItem(id) => get(format!("/api/inbox/{}", encoded(id))),
@@ -525,6 +545,7 @@ impl Api {
     pub fn answer(&self, value: &Value) -> Option<Answer> {
         Some(match self {
             Api::Sessions(_) => Answer::Sessions(sessions_of(value)),
+            Api::SessionsBefore { .. } => Answer::MoreSessions(sessions_of(value)),
             Api::Children(parent) => Answer::Children { parent: parent.clone(), sessions: sessions_of(value) },
             Api::Session(_) | Api::Archive { .. } => Answer::Session(Session::parse(value)?),
             Api::Commands(session) => Answer::Commands { session: session.clone(), commands: commands(value) },
@@ -541,6 +562,8 @@ impl Api {
                 query: query.clone(),
                 hits: rows(value, "hits").iter().filter_map(SearchHit::parse).collect(),
             },
+            Api::Inbox => Answer::Inbox(rows(value, "items").iter().filter_map(InboxItem::parse).collect()),
+            Api::Permissions => Answer::Permissions(rows(value, "permissions").iter().filter_map(Permission::parse).collect()),
             Api::InboxOf(session) => Answer::InboxOf {
                 session: session.clone(),
                 items: rows(value, "items").iter().filter_map(InboxItem::parse).collect(),
@@ -559,7 +582,10 @@ impl Api {
             Api::Webb => Answer::Webb(WebbStatus::parse(value)),
             Api::WebbUnread | Api::WebbRead { .. } => Answer::WebbUnread(WebbUnread::parse(value)),
             Api::Notes => Answer::Notes(rows(value, "notes").iter().filter_map(Note::parse).collect()),
-            Api::Note(_) | Api::WriteNote { .. } => Answer::Note(Note::parse(value.get("note")?)?),
+            // The server answers null for one that isn't there.
+            Api::Note(path) if value.get("note")?.is_null() => Answer::NoteGone(path.clone()),
+            Api::Note(_) => Answer::Note(Note::parse(value.get("note")?)?),
+            Api::WriteNote { .. } => Answer::NoteSaved(Note::parse(value.get("note")?)?),
             Api::Files { before, .. } => Answer::Files { list: SharedFileList::parse(value), first: before.is_none() },
             Api::File(_) => Answer::File(SharedFile::parse(value)?),
             Api::Upload { .. } => Answer::Blob(BlobUpload::parse(value)?),

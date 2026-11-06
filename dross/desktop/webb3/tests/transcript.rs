@@ -613,7 +613,8 @@ fn an_inbox_question_is_answered_in_the_conversation() {
     pump(&mut ui, &mut app);
     click(&mut ui, "Answer");
     assert!(!asks(&pump(&mut ui, &mut app), |call| matches!(call, Api::AnswerInbox { .. })), "not without an answer");
-    click(&mut ui, "That");
+    let choices = ui.describe().into_iter().find(|i| i.role == Role::RadioGroup && i.shown).unwrap();
+    ui.invoke(choices.id, oscar_ui::Action::Choose(1));
     pump(&mut ui, &mut app);
     click(&mut ui, "Answer");
     let requests = pump(&mut ui, &mut app);

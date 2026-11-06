@@ -812,7 +812,7 @@ fn a_request_of_the_api_hears_what_it_asked_for() {
     assert_eq!(notes[0].path, "a.md");
     net.request(Request::Api(Api::WriteNote { path: "a.md".into(), content: "new".into(), version: 1 }));
     let version = until(&news, "the note", |n| match n {
-        News::Answer(Said::Note(note)) => Some(note.version),
+        News::Answer(Said::NoteSaved(note)) => Some(note.version),
         _ => None,
     });
     assert_eq!(version, 2);
@@ -960,6 +960,58 @@ fn the_task_stream_says_what_a_task_is_doing() {
     assert!(matches!(&heard[2], News::Streams { session, streams } if session == "a" && streams.len() == 1));
     assert!(matches!(&heard[3], News::StreamsEnded { session, streams } if session == "a" && streams == &["x".to_string()]));
     assert!(matches!(&heard[4], News::Command(c) if c.id == "c" && c.state == "queued"));
+}
+
+#[test]
+fn an_answer_the_server_refuses_says_why_and_what_it_was_for() {
+    let server = Server::new();
+    server.route("POST /api/inbox/q", |_, socket| json_answer(socket, 400, r#"{"error":"That was already answered."}"#));
+    server.route("POST /api/inbox/seen", |_, socket| json_answer(socket, 409, r#"{"error":"This item changed. Read it again."}"#));
+    server.route("POST /api/permissions/p", |_, socket| json_answer(socket, 400, r#"{"error":"already allowed"}"#));
+    let (mut net, news) = server.start();
+    let refused = |news: &Receiver<News>| until(news, "a refusal", |n| match n {
+        News::AnswerFailed { id, status, why } => Some((id.clone(), *status, why.clone())),
+        _ => None,
+    });
+    net.request(Request::Reply { id: "q".into(), body: json!({"action": "skip"}) });
+    assert_eq!(refused(&news), ("q".to_string(), Some(400), "That was already answered.".to_string()));
+    net.request(Request::Seen { id: "n".into(), revision: 3 });
+    assert_eq!(refused(&news), ("n".to_string(), Some(409), "This item changed. Read it again.".to_string()));
+    net.request(Request::Permission { id: "p".into(), decision: "deny".into(), answers: Default::default(), client_id: "c".into() });
+    assert_eq!(refused(&news), ("p".to_string(), Some(400), "already allowed".to_string()));
+}
+
+#[test]
+fn an_answer_that_goes_through_is_news_and_the_inbox_is_looked_at_again() {
+    let server = Server::new();
+    let (mut net, news) = server.start();
+    net.request(Request::Reply { id: "q".into(), body: json!({"action": "skip"}) });
+    until(&news, "the reply", |n| matches!(n, News::Replied(id) if id == "q").then_some(()));
+    until(&news, "the inbox changing", |n| matches!(n, News::InboxChanged).then_some(()));
+    net.request(Request::Permission { id: "p".into(), decision: "deny".into(), answers: Default::default(), client_id: "c".into() });
+    until(&news, "the permission", |n| matches!(n, News::PermissionAnswered(id) if id == "p").then_some(()));
+    until(&news, "the inbox changing", |n| matches!(n, News::InboxChanged).then_some(()));
+}
+
+#[test]
+fn the_inbox_alone_can_be_asked_for() {
+    let server = Server::new();
+    server.route("GET /api/inbox", |_, socket| json_answer(socket, 200, r#"{"items":[{"id":"q","kind":"question","text":"?"}]}"#));
+    server.route("GET /api/permissions", |_, socket| json_answer(socket, 200, r#"{"permissions":[{"id":"p","sessionId":"s","tool":"Bash"}]}"#));
+    let (mut net, news) = server.start();
+    net.request(Request::Api(Api::Inbox));
+    net.request(Request::Api(Api::Permissions));
+    let items = until(&news, "the items", |n| match n {
+        News::Answer(Said::Inbox(items)) => Some(items.clone()),
+        _ => None,
+    });
+    assert_eq!(items[0].id, "q");
+    let permissions = until(&news, "the permissions", |n| match n {
+        News::Answer(Said::Permissions(list)) => Some(list.clone()),
+        _ => None,
+    });
+    assert_eq!(permissions[0].id, "p");
+    assert_eq!(server.count("GET /api/sessions"), 0, "nothing else");
 }
 
 #[test]

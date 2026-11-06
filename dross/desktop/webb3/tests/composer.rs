@@ -4,7 +4,7 @@ use oscar_text::TextSystem;
 use oscar_ui::{Action, Event, FileEntry, Headless, Input, Key, KeyState, Mods, Role, Ui, UiOptions};
 use oscar_webb3::{
     App, Attached, Disk, FileProblem, HEIGHT, News, Request, Store, WIDTH, m,
-    api::{AgentModels, Command, InboxItem, Machine, Permission, Session},
+    api::{AgentModels, Command, InboxItem, Machine, Permission, Session, WebbStatus},
     endpoints::{Answer, Api, OutPart, Paste},
     pastes::{self, Size},
     route::Route,
@@ -103,18 +103,22 @@ fn paste(ui: &mut Ui<Headless>, app: &mut App, name: &str, words: &str) -> Vec<R
     ui.input(Input::press(Key::Character('v'), Mods(Mods::CTRL)));
     pump(ui, app)
 }
+/// The select of this name in the page: the list beside it may have one too, for filtering by the same thing.
+fn select_named(ui: &mut Ui<Headless>, select: &str) -> Option<oscar_ui::Info> {
+    ui.describe().into_iter().rev().find(|info| info.shown && info.role == Role::Select && info.name == select)
+}
 /// Chooses a select's option by what it says.
 fn choose(ui: &mut Ui<Headless>, select: &str, option: &str) {
-    let info = ui.find(Role::Select, select).unwrap_or_else(|| panic!("no select {select}"));
+    let info = select_named(ui, select).unwrap_or_else(|| panic!("no select {select}"));
     let at = info.items.iter().position(|item| item.name.replace(['\u{2068}', '\u{2069}'], "") == option).unwrap_or_else(|| panic!("no {option} in {:?}", info.items));
     ui.invoke(info.id, Action::Choose(at));
 }
 fn options(ui: &mut Ui<Headless>, select: &str) -> Vec<(String, bool)> {
-    let info = ui.find(Role::Select, select).unwrap_or_else(|| panic!("no select {select}"));
+    let info = select_named(ui, select).unwrap_or_else(|| panic!("no select {select}"));
     info.items.iter().map(|item| (item.name.replace(['\u{2068}', '\u{2069}'], ""), item.enabled)).collect()
 }
 fn chosen(ui: &mut Ui<Headless>, select: &str) -> String {
-    ui.find(Role::Select, select).unwrap_or_else(|| panic!("no select {select}")).value.replace(['\u{2068}', '\u{2069}'], "")
+    select_named(ui, select).unwrap_or_else(|| panic!("no select {select}")).value.replace(['\u{2068}', '\u{2069}'], "")
 }
 
 fn claude_models() -> Value {
@@ -591,7 +595,7 @@ fn while_a_message_goes_nothing_changes_and_enter_does_not_send_it_twice() {
     press(&mut ui, Key::Enter);
     let requests = pump(&mut ui, &mut app);
     assert_eq!(requests.len(), 1);
-    assert!(has_label(&mut ui, "Sending…"));
+    assert!(transcript(&mut ui).contains("Sending…"));
     type_text(&mut ui, " more");
     press(&mut ui, Key::Enter);
     assert_eq!(pump(&mut ui, &mut app), vec![], "it's on its way");
@@ -662,6 +666,22 @@ fn an_unconfirmed_send_stays_locked_through_a_restart_and_goes_again_by_its_id()
     pump(&mut ui, &mut app);
     assert_eq!(field(&mut ui, "Message"), "");
     assert!(!shown(&mut ui, Role::Button, "Check delivery"));
+}
+
+#[test]
+fn letters_typed_into_a_locked_box_do_not_move_through_the_list() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists(vec![session("a", "idle"), session("b", "idle")], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, "words");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Send");
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, "jk");
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::task("a"));
+    assert_eq!(field(&mut ui, "Message"), "words");
 }
 
 #[test]
@@ -1091,11 +1111,11 @@ fn choosing_a_setting_configures_the_task_with_only_that_change() {
     assert_eq!((session.as_str(), asked.effort.as_deref(), asked.model.as_ref()), ("a", Some("low"), None));
     // It shows while it goes, and nothing else can change until that's done.
     assert_eq!(chosen(&mut ui, "Effort"), "low");
-    assert!(!ui.find(Role::Select, "Model").unwrap().enabled);
+    assert!(!select_named(&mut ui, "Model").unwrap().enabled);
     let accepted = command(json!({"id": "c", "sessionId": "a", "kind": "configure", "state": "queued", "createdAt": 200, "clientMessageId": client_id, "payload": {"effort": "low"}}));
     app.news(&mut ui, News::Answer(Answer::Command(accepted)));
     ui.frame().unwrap();
-    assert!(ui.find(Role::Select, "Model").unwrap().enabled);
+    assert!(select_named(&mut ui, "Model").unwrap().enabled);
     assert_eq!(chosen(&mut ui, "Effort"), "low", "what the command asks, until the transcript says");
     // A model without fast mode turns it off.
     choose(&mut ui, "Model", "Sonnet");
@@ -1130,13 +1150,13 @@ fn a_task_that_cant_be_configured_has_no_pickers() {
     app.news(&mut ui, lists(vec![row], vec![machine("m1", "one")]));
     app.open_task(&mut ui, "a");
     pump(&mut ui, &mut app);
-    assert!(ui.find(Role::Select, "Model").is_none());
+    assert!(select_named(&mut ui, "Model").is_none());
     // And a machine that hasn't said what it offers.
     let (mut ui, mut app) = opened();
     app.news(&mut ui, lists(vec![session("a", "idle")], vec![]));
     app.open_task(&mut ui, "a");
     pump(&mut ui, &mut app);
-    assert!(ui.find(Role::Select, "Model").is_none());
+    assert!(select_named(&mut ui, "Model").is_none());
 }
 
 #[test]
@@ -1154,7 +1174,106 @@ fn a_task_sent_as_a_peer_or_by_queue_says_how_it_arrives() {
     assert!(has_label(&mut ui, "Delivered when this thread is open in Codex."));
 }
 
+// Where it sits.
+
+#[test]
+fn it_keeps_to_the_length_of_the_lines_above_it_in_a_wide_window() {
+    let (mut ui, mut app) = opened_in("en", 1600, 800);
+    app.news(&mut ui, lists(vec![session("a", "idle")], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    let box_at = ui.find(Role::TextField, "Message").unwrap().rect;
+    assert_eq!(box_at.w, 780);
+    let page = ui.describe().into_iter().find(|info| info.role == Role::Document).unwrap().rect;
+    let middle = page.x + page.w as i32 / 2;
+    assert!((box_at.x + box_at.w as i32 / 2 - middle).abs() < 20, "{box_at:?} under {page:?}");
+    // In a narrow one it takes what there is.
+    let (mut ui, mut app) = opened_in("en", 700, 500);
+    app.news(&mut ui, lists(vec![session("a", "idle")], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::TextField, "Message").unwrap().rect.w < 780);
+}
+
+/// Webb's chat, on show, with a session it can be sent to.
+fn webb_chat() -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = opened();
+    let mut row = session("webb:1", "idle");
+    row["ext"] = json!({"agent": {"name": "webb"}});
+    app.news(&mut ui, lists(vec![row], vec![machine("m1", "one")]));
+    app.news(&mut ui, News::Answer(Answer::Webb(WebbStatus::parse(&json!({"configured": true, "online": true, "session": "webb:1"})))));
+    app.go(&mut ui, Route::Webb(None));
+    pump(&mut ui, &mut app);
+    (ui, app)
+}
+
+#[test]
+fn webbs_chat_has_the_message_box_and_what_it_sends_shows_as_on_its_way() {
+    let (mut ui, mut app) = webb_chat();
+    assert_eq!(app.route(), &Route::Webb(None));
+    type_text(&mut ui, "hello Webb");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Send");
+    let requests = pump(&mut ui, &mut app);
+    let [Request::Send { session, text, client_id }] = requests.as_slice() else { panic!("{requests:?}") };
+    assert_eq!((session.as_str(), text.as_str()), ("webb:1", "hello Webb"));
+    assert!(transcript(&mut ui).contains("hello Webb"), "on its way");
+    app.news(&mut ui, News::Sent { session: "webb:1".into(), client_id: client_id.clone() });
+    ui.frame().unwrap();
+    assert_eq!(field(&mut ui, "Message"), "");
+    // It keeps its draft like any task.
+    type_text(&mut ui, "half a thought");
+    pump(&mut ui, &mut app);
+    app.go(&mut ui, Route::Tasks);
+    pump(&mut ui, &mut app);
+    app.go(&mut ui, Route::Webb(None));
+    pump(&mut ui, &mut app);
+    assert_eq!(field(&mut ui, "Message"), "half a thought");
+}
+
+#[test]
+fn webbs_chat_has_no_message_box_until_there_is_a_session() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Webb(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Answer(Answer::Webb(WebbStatus::parse(&json!({"configured": true, "online": true})))));
+    pump(&mut ui, &mut app);
+    assert!(shown(&mut ui, Role::Button, "Start Webb"), "{}", ui.summary());
+    assert!(!shown(&mut ui, Role::TextField, "Message"));
+}
+
+#[test]
+fn news_of_a_send_reaches_it_wherever_the_window_is() {
+    let (mut ui, mut app) = a_task();
+    type_text(&mut ui, "words");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Send");
+    let requests = pump(&mut ui, &mut app);
+    let [Request::Send { client_id, .. }] = requests.as_slice() else { panic!("{requests:?}") };
+    let client_id = client_id.clone();
+    app.go(&mut ui, Route::Inbox(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::SendRefused { session: "a".into(), client_id, why: "not now".into() });
+    pump(&mut ui, &mut app);
+    app.go(&mut ui, Route::task("a"));
+    pump(&mut ui, &mut app);
+    assert!(enabled(&mut ui, "Send"), "it's no longer on its way");
+    assert_eq!(field(&mut ui, "Message"), "words");
+}
+
 // New task.
+
+#[test]
+fn the_new_task_button_goes_there_and_cancel_goes_back_by_the_section_it_is_in() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists(vec![session("a", "idle")], vec![machine("m1", "one")]));
+    click(&mut ui, "New task");
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::NewTask);
+    click(&mut ui, "Cancel");
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Tasks);
+}
 
 #[test]
 fn offline_hidden_and_vm_machines_are_handled_and_the_vm_host_is_offered() {
@@ -1171,7 +1290,7 @@ fn offline_hidden_and_vm_machines_are_handled_and_the_vm_host_is_offered() {
     pump(&mut ui, &mut app);
     assert_eq!(options(&mut ui, "Machine").last(), Some(&("exe.dev (new VM)".to_string(), true)));
     // An offline one can't be used.
-    let row = ui.find(Role::Select, "Machine").unwrap();
+    let row = select_named(&mut ui, "Machine").unwrap();
     ui.invoke(row.id, Action::Choose(0));
     pump(&mut ui, &mut app);
     assert_eq!(chosen(&mut ui, "Machine"), "one");
@@ -1217,8 +1336,8 @@ fn the_agents_are_those_the_machine_has_and_each_remembers_its_settings() {
     choose(&mut ui, "Agent", "Codex");
     pump(&mut ui, &mut app);
     assert_eq!(chosen(&mut ui, "Model"), "GPT");
-    assert!(ui.find(Role::Select, "Effort").is_none());
-    assert!(ui.find(Role::Select, "Permissions").is_none());
+    assert!(select_named(&mut ui, "Effort").is_none());
+    assert!(select_named(&mut ui, "Permissions").is_none());
     choose(&mut ui, "Agent", "Claude");
     pump(&mut ui, &mut app);
     assert_eq!(chosen(&mut ui, "Model"), "Sonnet", "as it was left");
@@ -1246,7 +1365,7 @@ fn start_sends_what_is_chosen() {
     assert_eq!(new.vm, None);
     assert!(!new.client_id.is_empty());
     assert!(has_label(&mut ui, "Starting task…"));
-    assert!(!ui.find(Role::Select, "Machine").unwrap().enabled, "nothing changes while it goes");
+    assert!(!select_named(&mut ui, "Machine").unwrap().enabled, "nothing changes while it goes");
 }
 
 #[test]
@@ -1304,6 +1423,26 @@ fn folders_are_suggested_while_editing_and_put_away_after() {
     assert_eq!(suggestion_rows(&mut ui), Vec::<String>::new());
     app.news(&mut ui, News::Answer(Answer::Dirs { machine: "m1".into(), dirs: oscar_webb3::api::TaskDirs { path: "/".into(), dirs: vec!["workshop".into()] } }));
     assert_eq!(suggestion_rows(&mut ui), Vec::<String>::new());
+}
+
+#[test]
+fn escape_puts_suggestions_away_in_a_narrow_window_before_it_goes_back_to_the_list() {
+    let (mut ui, mut app) = opened_in("en", oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT);
+    app.news(&mut ui, lists(vec![], vec![machine("m1", "one")]));
+    app.go(&mut ui, Route::NewTask);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Folders("m1".into(), vec!["/src/one".into()]));
+    let folder = ui.find(Role::TextField, "Folder").unwrap();
+    ui.focus(folder.id);
+    pump(&mut ui, &mut app);
+    assert_eq!(suggestion_rows(&mut ui), ["/src/one"]);
+    press(&mut ui, Key::Escape);
+    pump(&mut ui, &mut app);
+    assert_eq!(suggestion_rows(&mut ui), Vec::<String>::new());
+    assert!(ui.find(Role::TextField, "Folder").is_some(), "still on the page");
+    press(&mut ui, Key::Escape);
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::TextField, "Folder").is_none(), "and now back");
 }
 
 #[test]
@@ -1741,8 +1880,9 @@ fn say(ui: &Ui<Headless>, message: Msg) -> String {
 #[test]
 #[ignore = "it writes pictures for a person to look at"]
 fn pictures_of_the_message_box_and_new_task() {
-    for (locale, size) in [("en", (WIDTH, HEIGHT)), ("en-XA", (WIDTH, HEIGHT)), ("ar-XB", (WIDTH, HEIGHT)), ("en", (oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT))] {
-        let tag = if size.0 == WIDTH { locale.to_string() } else { format!("{locale}-small") };
+    let wide = (1400, 800);
+    for (locale, size) in [("en", (WIDTH, HEIGHT)), ("en-XA", (WIDTH, HEIGHT)), ("ar-XB", (WIDTH, HEIGHT)), ("en", (oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT)), ("en", wide)] {
+        let tag = if size.0 == WIDTH { locale.to_string() } else if size == wide { format!("{locale}-wide") } else { format!("{locale}-small") };
         // A task with everything showing.
         let (mut ui, mut app) = opened_in(locale, size.0, size.1);
         let mut row = session("a", "idle");
@@ -1787,6 +1927,22 @@ fn pictures_of_the_message_box_and_new_task() {
         app.news(&mut ui, News::SendFailed { session: "b".into(), client_id, why: "503".into() });
         write_png(&mut ui, &format!("{tag}-task-unconfirmed"));
 
+        // Webb's chat.
+        let (mut ui, mut app) = opened_in(locale, size.0, size.1);
+        let mut row = session("webb:1", "idle");
+        row["ext"] = json!({"agent": {"name": "webb"}});
+        app.news(&mut ui, lists(vec![row, session("a", "running")], vec![machine("m1", "one")]));
+        app.news(&mut ui, News::Answer(Answer::Webb(WebbStatus::parse(&json!({"configured": true, "online": true, "session": "webb:1"})))));
+        app.go(&mut ui, Route::Webb(None));
+        pump(&mut ui, &mut app);
+        write_png(&mut ui, &format!("{tag}-webb-chat"));
+        type_text(&mut ui, "Morning. What's on today?");
+        pump(&mut ui, &mut app);
+        let send = say(&ui, m::send());
+        click(&mut ui, &send);
+        pump(&mut ui, &mut app);
+        write_png(&mut ui, &format!("{tag}-webb-sending"));
+
         // New task.
         let mut offline = machine("m2", "offline-box");
         offline["connected"] = json!(false);
@@ -1824,7 +1980,7 @@ fn pictures_of_the_message_box_and_new_task() {
         pump(&mut ui, &mut app);
         app.news(&mut ui, News::Answer(Answer::VmHosts(vec!["exe.dev".into()])));
         let machines = say(&ui, m::machine());
-        let select = ui.find(Role::Select, &machines).unwrap();
+        let select = select_named(&mut ui, &machines).unwrap();
         ui.invoke(select.id, Action::Choose(select.items.len() - 1));
         pump(&mut ui, &mut app);
         write_png(&mut ui, &format!("{tag}-new-task-vm"));

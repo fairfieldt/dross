@@ -7,7 +7,7 @@
 //! `news`, `take_sent` says what has just gone, to show as on its way, and `restore` puts back a send that was taken back.
 //! Everything else is its own, including its draft in the store. It hears a task's commands from whatever asked for them.
 use alloc::{collections::{BTreeMap, VecDeque}, string::{String, ToString}, sync::Arc, vec::Vec};
-use super::{MAX_INPUT, QUIET, Shared};
+use super::{MAX_INPUT, QUIET, Shared, transcript_view::MAX_LINE};
 use crate::api::{AgentModels, Command, Session};
 use crate::endpoints::{Answer, Api, Message, OutPart, TaskOptions};
 use crate::net::{Attached, FileProblem, News, Request, is_inline_image};
@@ -848,7 +848,8 @@ fn offered<'a>(shared: &'a Shared, session: &Session) -> Option<&'a AgentModels>
 
 impl Composer {
     pub(super) fn build<B: Backend>(ui: &mut Ui<B>, parent: Id<Column>) -> Self {
-        let pane = ui.add(parent, Column::new().gap(4));
+        // As wide as the lines of what it's under.
+        let pane = ui.add(parent, Column::new().gap(4).most_width(MAX_LINE));
         let editing = ui.add(pane, Column::new().gap(4));
         let settings = ui.add(pane, Row::new().gap(4).wrap());
         ui.set_visible(settings, false);
@@ -1006,7 +1007,8 @@ impl Composer {
         } else if uploading.is_some() {
             Some(m::composer_uploading())
         } else if on_its_way {
-            Some(m::composer_sending())
+            // The transcript says so.
+            None
         } else if let Some(problem) = self.problem.clone().or(stop_failed).or(configure_failed) {
             Some(problem)
         } else if rules.resume {

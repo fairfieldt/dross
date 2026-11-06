@@ -19,7 +19,7 @@ pub enum Section {
 pub enum Route {
     /// The list, and the item open beside it.
     Inbox(Option<String>),
-    /// A permission open in the Inbox. Only the window makes these: no link names one.
+    /// A permission open in the Inbox.
     Permission(String),
     /// `create` is New To-do.
     Todos { id: Option<String>, create: bool },
@@ -139,13 +139,13 @@ impl Route {
         }
     }
 
-    /// The link to this place. A permission has none, so it's the Inbox's.
+    /// The link to this place.
     pub fn to_hash(&self) -> String {
         let item_of = |item: &Option<String>| item.as_ref().map_or(String::new(), |i| format!("?item={}", encoded(i)));
         let id_of = |id: &Option<String>| id.as_ref().map_or(String::new(), |i| format!("/{}", encoded(i)));
         match self {
             Route::Inbox(item) => format!("#/{}", item_of(item)),
-            Route::Permission(_) => String::from("#/"),
+            Route::Permission(id) => format!("#/?item={}", encoded(&format!("p:{id}"))),
             Route::Todos { create: true, .. } => String::from("#/todos/new"),
             Route::Todos { id, .. } => format!("#/todos{}", id_of(id)),
             Route::Tasks => String::from("#/tasks"),
@@ -243,6 +243,12 @@ impl History {
             self.visits.remove(0);
         }
         self.at = self.visits.len() - 1;
+    }
+    /// The place on show turned out to be another's, which takes its place.
+    pub fn replace(&mut self, route: Route) {
+        if let Some(visit) = self.visits.get_mut(self.at) {
+            *visit = route;
+        }
     }
     pub fn back(&mut self) -> Option<Route> {
         self.at = self.at.checked_sub(1)?;

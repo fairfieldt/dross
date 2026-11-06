@@ -290,8 +290,8 @@ impl Widget for Select {
                 .iter()
                 .enumerate()
                 .map(|(at, option)| Item {
-                    role: Role::MenuItem,
-                    name: option.clone(),
+                    role: Role::ListItem,
+                    name: String::from(clean::display(option)),
                     state: State { selected: self.chosen == Some(at), ..State::default() },
                     enabled: self.option_enabled(at),
                     ..Item::default()

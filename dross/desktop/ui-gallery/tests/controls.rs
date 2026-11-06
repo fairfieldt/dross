@@ -1080,6 +1080,50 @@ fn dragging_a_splits_bar_moves_it_within_its_limits_and_says_so() {
 }
 
 #[test]
+fn either_child_of_a_split_can_be_hidden_and_the_other_has_all_the_room() {
+    let (mut ui, id, first, second) = sidebar("en", Split::side_by_side(150));
+    ui.set_visible(first, false);
+    let b = rect_of(&mut ui, second);
+    assert_eq!((b.x, b.w, b.h), (0, WIDTH, HEIGHT));
+    assert!(ui.find(Role::Splitter, "Notes").is_some());
+    ui.focus(id);
+    assert!(!ui.find(Role::Splitter, "Notes").unwrap().focused, "there's no bar to move");
+    ui.set_visible(first, true);
+    ui.set_visible(second, false);
+    let a = rect_of(&mut ui, first);
+    assert_eq!((a.x, a.w, a.h), (0, WIDTH, HEIGHT));
+    ui.set_visible(second, true);
+    assert_eq!(rect_of(&mut ui, first).w, 150, "and it's back where it was");
+    assert_eq!(rect_of(&mut ui, second).x, 156);
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn a_hidden_child_of_a_stacked_split_leaves_the_other_all_the_room() {
+    let (mut ui, _, first, second) = sidebar("en", Split::new(100));
+    ui.set_visible(first, false);
+    let b = rect_of(&mut ui, second);
+    assert_eq!((b.y, b.h), (0, HEIGHT));
+}
+
+#[test]
+fn a_splits_bar_takes_only_its_own_keys() {
+    let (mut ui, id, first, _) = sidebar("en", Split::side_by_side(150));
+    ui.focus(first);
+    ui.frame().unwrap();
+    key(&mut ui, Key::Left);
+    key(&mut ui, Key::Right);
+    key(&mut ui, Key::Right);
+    assert_eq!(ui.get(id).unwrap().position(), 150, "keys on their way up from a child aren't for it");
+    ui.focus(id);
+    ui.input(Input::press(Key::Right, Mods(Mods::ALT)));
+    assert_eq!(ui.get(id).unwrap().position(), 150, "nor those with a modifier, which mean something else");
+    key(&mut ui, Key::Right);
+    assert_eq!(ui.get(id).unwrap().position(), 166);
+}
+
+#[test]
 fn a_split_keeps_room_for_its_other_side_when_the_window_narrows() {
     let (mut ui, id, _, second) = sidebar("en", Split::side_by_side(300));
     ui.backend_mut().pending.push_back(oscar_ui::BackendEvent::Resize { width: 200, height: 200 });
@@ -1449,6 +1493,55 @@ fn a_radio_group_reports_its_buttons() {
     assert_eq!(ui.get(id).unwrap().chosen(), Some(1));
     ui.update(id, |g, _| g.set_chosen(Some(9)));
     assert_eq!(ui.get(id).unwrap().chosen(), None, "there's no such option");
+}
+
+#[test]
+fn a_button_with_too_little_room_is_cut_at_its_end_and_keeps_its_name() {
+    let long = "A label far too long for the room it is going to be offered in this window. ".repeat(4);
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, Row::new().wrap());
+    let button = ui.add(row, Button::plain(long.clone()));
+    let link = ui.add(row, Button::plain(long.clone()).link());
+    let short = ui.add(row, Button::plain("A label far too"));
+    ui.frame().unwrap();
+    let width = ui.canvas().width();
+    let info = |ui: &mut Ui<Headless>, id: oscar_ui::AnyId| ui.describe().into_iter().find(|i| i.id == id).unwrap();
+    for id in [button.into(), link.into()] {
+        let shown = info(&mut ui, id);
+        assert_eq!(shown.name, long, "what it does is still all there");
+        assert!(shown.rect.w <= width, "{} in {width}", shown.rect.w);
+    }
+    // What it starts with shows, and not a piece from the middle.
+    let start = |ui: &Ui<Headless>, rect: oscar_ui::Rect| -> Vec<u32> {
+        let pixels = ui.canvas().pixels();
+        (rect.y + 4..rect.y + rect.h as i32 - 4).flat_map(|y| (rect.x + 10..rect.x + 60).map(move |x| pixels[(y as u32 * width + x as u32) as usize])).collect()
+    };
+    let (cut, whole) = (info(&mut ui, button.into()).rect, info(&mut ui, short.into()).rect);
+    assert_eq!(start(&ui, cut), start(&ui, whole));
+}
+
+#[test]
+fn a_radio_buttons_detail_is_quieter_and_part_of_it() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let row = ui.add(root, Row::new());
+    let details = [Some("Saves it first"), None, Some("Leaves it as it was")];
+    let plain = ui.add(row, RadioGroup::new(m::notes(), [m::open(), m::save(), m::cancel()]));
+    let id = ui.add(row, RadioGroup::new(m::notes(), [m::open(), m::save(), m::cancel()]).details(details));
+    ui.frame().unwrap();
+    let info = ui.describe().into_iter().find(|i| i.id == id).unwrap();
+    assert_eq!(info.items.iter().map(|i| i.value.as_str()).collect::<Vec<_>>(), ["Saves it first", "", "Leaves it as it was"]);
+    let simple = ui.describe().into_iter().find(|i| i.id == plain).unwrap();
+    assert!(info.items[0].rect.h > simple.items[0].rect.h, "two lines are taller than one");
+    assert_eq!(info.items[1].rect.h, simple.items[1].rect.h, "an option with none is as it was");
+    // A click on its detail chooses it. Its lower half is the detail.
+    let rect = info.items[0].rect;
+    let (x, y) = (rect.x + 30, rect.y + rect.h as i32 - 4);
+    ui.input(oscar_ui::Input::Pointer { x, y, down: true });
+    ui.input(oscar_ui::Input::Pointer { x, y, down: false });
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    assert_eq!(ui.get(id).unwrap().chosen(), Some(0));
 }
 
 #[test]

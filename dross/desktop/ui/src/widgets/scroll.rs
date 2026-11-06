@@ -24,6 +24,8 @@ pub struct Scroll {
     anchor: Option<Anchor>,
     /// How far below that place the view's top was.
     anchor_into: u32,
+    /// Where to go when the child is next placed, whatever else it holds.
+    going: Option<u32>,
     /// What shows where a short child leaves room.
     background: Option<u32>,
     /// The most height it takes, if it's only to scroll when its child needs more.
@@ -43,6 +45,7 @@ impl Scroll {
             child_width: 0,
             anchor: None,
             anchor_into: 0,
+            going: None,
             background: None,
             most: None,
             reports: false,
@@ -119,6 +122,13 @@ impl Scroll {
             }
         }
     }
+    /// Moves the view once the child, which has just changed, has its new height. Call through `Ui::update`.
+    pub fn scroll_to_when_placed(&mut self, cx: &mut Cx, offset: u32) {
+        self.going = Some(offset);
+        cx.relayout();
+        cx.repaint();
+    }
+
     /// Moves the view to show this much of the child, `y` being from the top of the view, and says how far that moved it
     /// down the view. What's taller than the view is left as it is, as it knows what of itself matters.
     pub(crate) fn reveal(&mut self, cx: &mut Cx, y: i32, height: u32) -> i32 {
@@ -218,6 +228,10 @@ impl Widget for Scroll {
         self.child_width = width;
         if self.follow_end && at_end {
             self.offset = self.max_offset();
+        }
+        if let Some(offset) = self.going.take() {
+            self.offset = offset;
+            self.anchor = None;
         }
         self.offset = self.offset.min(self.max_offset());
         let x = if self.rtl { self.bar_width as i32 } else { 0 };

@@ -92,6 +92,8 @@ pub enum Role {
     Document,
     Select,
     List,
+    /// A list of a window's parts, to go between them.
+    Navigation,
     /// A list's row that can be selected.
     ListItem,
     /// A list's row that names those below it.

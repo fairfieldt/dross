@@ -252,7 +252,9 @@ fn replies_are_read_into_what_was_asked_for() {
     let commands = Api::Commands("s".into()).answer(&json!({"commands": [{"id": "c"}]}));
     assert!(matches!(commands, Some(Answer::Commands { session, commands }) if session == "s" && commands.len() == 1));
     assert!(matches!(Api::Note("a".into()).answer(&json!({"note": {"path": "a", "content": "x"}})), Some(Answer::Note(n)) if n.content.as_deref() == Some("x")));
-    assert_eq!(Api::Note("a".into()).answer(&json!({"note": null})), None);
+    assert_eq!(Api::Note("a".into()).answer(&json!({"note": null})), Some(Answer::NoteGone("a".into())));
+    assert_eq!(Api::Note("a".into()).answer(&json!({"note": {"no path": 1}})), None);
+    assert_eq!(Api::Note("a".into()).answer(&json!({})), None);
     assert!(matches!(Api::Notes.answer(&json!({"notes": [{"path": "a"}]})), Some(Answer::Notes(n)) if n.len() == 1));
     assert!(matches!(Api::WebbUnread.answer(&Value::Null), Some(Answer::WebbUnread(None))));
     assert!(matches!(Api::RunProposal { item: "i".into(), prompt: "p".into(), client_id: "k".into() }.answer(&json!({"run": null})), Some(Answer::Run { id, run: None }) if id == "i"));

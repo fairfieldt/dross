@@ -94,7 +94,7 @@ pub fn fold_quotes(text: &str) -> String {
 }
 
 /// A plain Unicode fold. `oscar-intl` does this by language, for text that's shown; this only compares.
-fn folded(text: &str) -> String {
+pub(crate) fn folded(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
@@ -345,6 +345,59 @@ pub fn machine_color(color: Option<&str>) -> u32 {
             .and_then(|digits| u32::from_str_radix(digits, 16).ok())
             .unwrap_or(SLATE),
         None => SLATE,
+    }
+}
+
+/// How bright a color looks, for working out contrast: the usual formula, with a cubic that's within a fraction of a
+/// percent of its power, which needs no standard library.
+fn luminance(color: u32) -> f32 {
+    let channel = |shift: u32| {
+        let c = ((color >> shift) & 0xff) as f32 / 255.0;
+        c * (c * (c * 0.305_306 + 0.682_171) + 0.012_523)
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// A color from the server, darkened or lightened until it can be read on this surface.
+pub fn readable_on(color: u32, surface: u32) -> u32 {
+    let contrast = |color: u32| {
+        let (a, b) = (luminance(color), luminance(surface));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    let target: u32 = if luminance(surface) > 0.18 { 0 } else { 0xffffff };
+    let mut color = color & 0xffffff;
+    // An eighth of the way at a time, which keeps as much of the color as can be kept, and reaches the target in the end.
+    for _ in 0..64 {
+        if contrast(color) >= 4.5 {
+            break;
+        }
+        let toward = |shift: u32| (((color >> shift) & 0xff) * 7 + ((target >> shift) & 0xff)) / 8;
+        color = toward(16) << 16 | toward(8) << 8 | toward(0);
+    }
+    color
+}
+
+/// What a row of the task list has before its title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowMark {
+    /// A dot in this color, as what's happening to the task matters most.
+    Status(u32),
+    /// There's something new to see.
+    Unread,
+    None,
+}
+
+/// A task that wants the user, has failed or is working says so; otherwise a dot means what's new.
+pub fn row_mark(session: &Session, status: TaskStatus, unread: bool) -> RowMark {
+    let color = status_color(session, status);
+    if color != SLATE {
+        RowMark::Status(color)
+    } else if unread {
+        RowMark::Unread
+    } else if status != TaskStatus::None {
+        RowMark::Status(SLATE)
+    } else {
+        RowMark::None
     }
 }
 
@@ -666,6 +719,174 @@ pub fn entry_selection(chosen: Option<&str>, items: &[InboxItem], permissions: &
         _ => {}
     }
     needs.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))).map(|(key, _)| key)
+}
+
+/// What a row of the Inbox says of something: `heading` is `None` if it says nothing itself, and `words::item_kind` names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxContent {
+    pub heading: Option<String>,
+    pub preview: String,
+}
+
+/// Openings that say nothing about what's in a message.
+const BOILERPLATE: [&str; 16] = [
+    "summary", "update", "status update", "progress update", "report", "message", "context", "details", "question", "questions", "approval",
+    "action required", "result", "completed", "done", "needs you",
+];
+const HEADING_LIMIT: usize = 160;
+const PREVIEW_LIMIT: usize = 280;
+/// Rows need a bounded preview, not a second reading of the whole document.
+const READ_LIMIT: usize = 16 << 10;
+
+fn trimmed_end(line: &str) -> &str {
+    line.trim_end_matches([':', '.', ' '])
+}
+
+fn meaningful(line: &str) -> bool {
+    let starts = |prefix: &str| line.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix));
+    let bare_address = (starts("http://") || starts("https://") || starts("mailto:") || starts("www.")) && !line.chars().any(char::is_whitespace);
+    !line.is_empty()
+        && !BOILERPLATE.iter().any(|word| word.eq_ignore_ascii_case(trimmed_end(line)))
+        && !bare_address
+        && !line.chars().all(|c| matches!(c, '-' | '=' | '|') || c.is_whitespace())
+}
+
+fn plain_lines(source: &str) -> Vec<String> {
+    let mut end = source.len().min(READ_LIMIT);
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    crate::markdown::plain_lines(&source[..end])
+}
+
+/// The start of a text, of at most this many graphemes, with an ellipsis if there was more.
+pub fn clipped(text: &str, most: usize) -> String {
+    let mut end = 0;
+    for count in 0.. {
+        if end >= text.len() {
+            return text.to_string();
+        }
+        if count == most {
+            break;
+        }
+        end = oscar_text::clean::next_grapheme(text, end);
+    }
+    format!("{}…", text[..end].trim_end())
+}
+
+fn first_meaningful(source: &str) -> Option<String> {
+    plain_lines(source).into_iter().find(|line| meaningful(line))
+}
+
+/// `preferred` says what it's about if it can, and then the text does, and then `fallback`.
+fn content(text: &str, preferred: Option<&str>, fallback: Option<String>) -> InboxContent {
+    let lines = plain_lines(text);
+    let heading = preferred.and_then(first_meaningful).or_else(|| lines.iter().find(|line| meaningful(line)).cloned()).or(fallback);
+    let same = |line: &str| heading.as_deref().is_some_and(|heading| folded(trimmed_end(line)) == folded(trimmed_end(heading)));
+    let start = lines.iter().position(|line| meaningful(line) && !same(line)).unwrap_or(lines.len());
+    InboxContent { heading: heading.as_deref().map(|heading| clipped(heading, HEADING_LIMIT)), preview: clipped(&lines[start..].join(" "), PREVIEW_LIMIT) }
+}
+
+fn first_question(questions: &[crate::api::Question]) -> Option<&str> {
+    questions.iter().map(|question| question.text.as_str()).find(|text| !text.trim().is_empty())
+}
+
+pub fn inbox_content(item: &InboxItem) -> InboxContent {
+    let preferred = first_question(&item.questions).or(item.needs.as_deref());
+    let tool = item.held.as_ref().and_then(|held| held.tool.as_deref()).filter(|tool| !tool.trim().is_empty());
+    let fallback = match (tool, &item.proposal) {
+        (Some(tool), _) => Some(plain_lines(tool).join(" ")),
+        (None, Some(proposal)) if !proposal.prompt.trim().is_empty() => proposal.title.as_deref().and_then(first_meaningful),
+        _ => None,
+    };
+    content(&item.text, preferred, fallback)
+}
+
+/// The same for a permission, whose fallback is its tool, if it has one.
+pub fn permission_content(permission: &Permission) -> InboxContent {
+    let tool = (!permission.tool.trim().is_empty()).then(|| plain_lines(&permission.tool).join(" "));
+    content(&permission.summary, first_question(&permission.questions), tool)
+}
+
+/// What an item is, as its row says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxKind {
+    Notification,
+    Question,
+    Approval,
+    Need,
+    Message,
+}
+
+pub fn inbox_kind(item: &InboxItem) -> InboxKind {
+    if !item.notification.is_null() {
+        InboxKind::Notification
+    } else if item.kind == "question" {
+        InboxKind::Question
+    } else if item.kind == "approval" {
+        InboxKind::Approval
+    } else if item.needs.as_deref().is_some_and(|needs| !needs.is_empty()) {
+        InboxKind::Need
+    } else {
+        InboxKind::Message
+    }
+}
+
+/// How telling the task about something completed went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    Telling,
+    Queued,
+    Blocked,
+    Delivered,
+    Failed,
+}
+
+/// How an item ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    AnsweredInTask,
+    Unread,
+    Read,
+    CallDelivered,
+    Withdrawn,
+    CompletedByTask,
+    Completed(Option<Told>),
+    Replied(Option<Told>),
+    Answered,
+    Skipped,
+    Allowed,
+    Denied,
+    Open,
+}
+
+pub fn outcome(item: &InboxItem) -> Outcome {
+    let told = || match item.handoff.as_ref().and_then(|handoff| handoff.state.as_deref()) {
+        Some("pending" | "sent") => Some(Told::Telling),
+        Some("accepted") => Some(Told::Queued),
+        Some("blocked") => Some(Told::Blocked),
+        Some("delivered") => Some(Told::Delivered),
+        Some("failed" | "undeliverable") => Some(Told::Failed),
+        _ => None,
+    };
+    let via = item.answered_via.as_deref();
+    if via == Some("thread") {
+        return Outcome::AnsweredInTask;
+    }
+    match item.state.as_str() {
+        "notified" if item.seen_at.is_none() => Outcome::Unread,
+        "notified" => Outcome::Read,
+        "settled" if via == Some("system") => Outcome::CallDelivered,
+        "dismissed" if via == Some("withdrawn") => Outcome::Withdrawn,
+        "dismissed" if via == Some("agent") => Outcome::CompletedByTask,
+        "dismissed" => Outcome::Completed(told()),
+        "answered" if item.kind == "message" => Outcome::Replied(told()),
+        "answered" => Outcome::Answered,
+        "skipped" => Outcome::Skipped,
+        "approved" => Outcome::Allowed,
+        "denied" => Outcome::Denied,
+        _ => Outcome::Open,
+    }
 }
 
 /// How long ago something was. `words::age` says it.

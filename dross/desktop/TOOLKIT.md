@@ -159,7 +159,8 @@ either, focus goes to the first control that can take it in what's nearest aroun
   a future high-density mode needs no API change. Vector text scales directly, and
   bitmaps supply 1x and 2x masks.
 - A parent proposes a size, the child returns one, and the parent places it. The
-  containers are `Row`, `Column`, `Grid`, `Scroll`, `Split`, `Tabs` and `Group`.
+  containers are `Row`, `Column` (`most_width` keeps its children to a line length, in the middle), `Grid`, `Scroll`, `Split`,
+  `Tabs` and `Group`.
 - Directions are `Start` and `End`, not left and right. The tree mirrors as a whole
   for right-to-left locales.
 - Rows align on text baselines. Different scripts have very different metrics, so
@@ -210,9 +211,9 @@ and semantics.
 |---|---|
 | `Label` | Wraps or truncates; optional selection |
 | `Image`, `IconView` | A `Picture` scaled to fit, never enlarged, optionally clickable; an `Icon` mask in a theme color, with a `mirrors` flag for directional ones |
-| `Button` | Default and cancel roles; Enter and Escape in dialogs. `Button::link` is underlined text in the link color, with the same keys, which says what fits and the rest in a tooltip |
+| `Button` | Default and cancel roles; Enter and Escape in dialogs. `Button::link` is underlined text in the link color, with the same keys. Offered less room than its label takes, it's cut at the end, and a link says the rest in a tooltip |
 | `Checkbox` | Includes the mixed state; a detail line beneath the label |
-| `RadioGroup` | Arrow keys move within the group |
+| `RadioGroup` | Arrow keys move within the group; each option can have a quieter line beneath it |
 | `TextField` | Single line; content type; `TextArea::secret` draws a mask per grapheme, never shapes the text, refuses copy and cut and keeps no history |
 | `TextArea` | Multi-line; per-paragraph layout. Placeholder; read-only; `paste_to_program` raises `Event::Pasted` instead of inserting; `selection` and `replace`, one step to undo, in bytes |
 | `NumberField` | Accepts the locale's digits and separators; stores a whole number, not a string |
@@ -221,12 +222,12 @@ and semantics.
 | `ProgressBar` | Determinate and indeterminate, which moves only while it's drawn |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side. `at_most` takes only the height its child needs up to a limit, with a bar only past that. `report_scrolling` raises `Event::Scrolled` |
 | `List` | Flat rows with kinds, depth, marks, trailing text, badges, colored detail and tooltips, which a program replaces whenever it likes. Keys say which row is which, so selection, scroll position and shaping follow them. Only rows that show are shaped. Type-ahead. Multiple selection isn't built |
-| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons. Says where a section is and what's at the top of the view, and goes back to either. Sections can go in anywhere, come out and be renamed. A change to one section shapes only what changed. A block can have a tooltip |
+| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons. Says where a section is and what's at the top of the view, and goes back to either. Sections can go in anywhere, come out and be renamed. A change to one section shapes only what changed. A block can have a tooltip. `most_width` keeps long lines to the middle of a wide view |
 | `Menu`, `MenuBar`, `MenuButton`, context menu | Popups; items can be disabled and checked, and open submenus to the side; a bar changes by command through `Ui::update`; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
 | `Ruler` | Inches over a page, with margin markers to drag or move from the keyboard |
 | `Grid` | A form's rows and columns: columns as wide as what's in them, which line up and mirror, and rows on a baseline. A row hidden with `set_visible` takes no room |
-| `Tabs`, `Group`, `Split`, `Separator` | Containers. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, and the program can read and set where it is |
+| `Tabs`, `Group`, `Split`, `Separator` | Containers. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, the program can read and set where it is, and with either child hidden the other has all the room |
 | `Row::wrap` | Children flow onto more lines, as tall as that makes it at the width it's given. Mirrors |
 | Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one, `Label` and `Select` can, and each `List` row can, through `Widget::tooltip_at` |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |

@@ -1033,3 +1033,88 @@ fn scrolling_up_into_rows_taller_than_guessed_keeps_what_shows_in_place() {
     ui.frame().unwrap();
     assert_eq!(item(&mut ui, list, "k200").rect.y, place + 10);
 }
+
+#[test]
+fn a_row_with_no_dot_can_line_up_with_those_that_have_one() {
+    let mut ui = open("en");
+    const DOT: u32 = 0x2255aa;
+    let list = listed(&mut ui, vec![
+        ListRow::item("dot", "Title").mark(Mark::Dot(DOT)),
+        ListRow::item("room", "Title").mark(Mark::NoDot),
+        ListRow::item("none", "Title"),
+    ]);
+    let ink = ui.theme().ink;
+    let rect = |ui: &mut Ui<Headless>, key: &str| item(ui, list, key).rect;
+    let first_ink = |ui: &mut Ui<Headless>, key: &str| {
+        let rect = rect(ui, key);
+        (0..rect.h as i32).filter_map(|down| color_at(ui, rect.y + down, ink)).min()
+    };
+    assert_eq!(first_ink(&mut ui, "dot"), first_ink(&mut ui, "room"), "the same start");
+    assert!(first_ink(&mut ui, "none") < first_ink(&mut ui, "room"), "and it's more than none");
+    let room = rect(&mut ui, "room");
+    assert!((0..room.h as i32).all(|down| color_at(&ui, room.y + down, DOT).is_none()), "with nothing in it");
+}
+
+/// Where a row's text starts, as what's drawn says: the first ink past its marks.
+fn text_start(ui: &mut Ui<Headless>, list: Id<List>, key: &str) -> i32 {
+    ui.frame().unwrap();
+    let row = item(ui, list, key).rect;
+    let width = ui.canvas().width() as i32;
+    let pixels = ui.canvas().pixels();
+    let y_range = row.y..row.y + row.h as i32;
+    let paper = pixels[(row.y * width + row.x + row.w as i32 - 1) as usize];
+    let inked = |x: i32| y_range.clone().any(|y| pixels[(y * width + x) as usize] != paper);
+    (row.x..row.x + row.w as i32).find(|x| inked(*x)).unwrap()
+}
+
+#[test]
+fn rows_can_keep_room_for_what_they_do_not_have_so_their_titles_line_up() {
+    let mut ui = open("en");
+    let dot = Mark::Dot(0xff0000);
+    let rows = vec![
+        ListRow::disclosure("a", "M", false).chevron_only().mark(dot),
+        ListRow::item("b", "M").chevron_room().mark(Mark::NoDot),
+        ListRow::item("c", "M").chevron_room().mark(dot),
+        ListRow::item("d", "M"),
+    ];
+    let (_, list) = in_scroll(&mut ui);
+    show(&mut ui, list, rows);
+    let no_dot = text_start(&mut ui, list, "b");
+    // What's before the title of the others is the chevron or the dot.
+    assert!(text_start(&mut ui, list, "a") < no_dot);
+    assert!(text_start(&mut ui, list, "c") < no_dot);
+    assert_eq!(no_dot, text_start(&mut ui, list, "d") + 14 + 8 + 4, "after the chevron's room and the dot's");
+}
+
+#[test]
+fn a_list_for_getting_around_says_so() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let list = ui.add(root, List::new().label(m::name()).navigation());
+    assert!(ui.describe().iter().any(|i| i.id == list && i.role == Role::Navigation));
+}
+
+#[test]
+fn a_list_says_whether_the_keyboard_chose_its_row() {
+    let mut ui = open("en");
+    let list = listed(&mut ui, numbered(3));
+    key(&mut ui, Key::Down);
+    assert!(ui.get(list).unwrap().chosen_by_key());
+    click_row(&mut ui, list, "k2");
+    assert!(!ui.get(list).unwrap().chosen_by_key());
+    key(&mut ui, Key::Up);
+    assert!(ui.get(list).unwrap().chosen_by_key());
+    ui.invoke(list.into(), Action::Choose(2));
+    assert!(!ui.get(list).unwrap().chosen_by_key(), "Choose stands for a click");
+}
+
+#[test]
+fn a_scroll_can_go_somewhere_that_only_new_rows_make_room_for() {
+    let mut ui = open("en");
+    let (scroll, list) = in_scroll(&mut ui);
+    show(&mut ui, list, numbered(3));
+    ui.update(list, |list, cx| list.set_rows(cx, numbered(500)));
+    ui.update(scroll, |scroll, cx| scroll.scroll_to_when_placed(cx, 2000));
+    ui.frame().unwrap();
+    assert_eq!(ui.get(scroll).unwrap().offset(), 2000);
+}

@@ -434,12 +434,13 @@ fn main(bootstrap: Handle) -> i32 {
                             }
                             _ => None,
                         };
-                        app.news(&mut ui, item);
+                        app.hear(&mut ui, item);
                         if let Some(task) = task {
                             open = None;
                             app.open_task(&mut ui, &task);
                         }
                     }
+                    app.heard(&mut ui);
                 }
             }
             event => app.handle(&mut ui, event),

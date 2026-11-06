@@ -15,6 +15,14 @@ impl Frame {
             padding: 2,
         }
     }
+    /// Standing up from what's around it, on the window's face, as a group of controls is.
+    pub fn raised() -> Self {
+        Self {
+            color: None,
+            sunken: false,
+            padding: 2,
+        }
+    }
     pub fn color(mut self, color: u32) -> Self {
         self.color = Some(color);
         self
@@ -57,7 +65,7 @@ impl Widget for Frame {
     }
     fn paint(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());
-        let color = self.color.unwrap_or(cx.theme().paper);
+        let color = self.color.unwrap_or(if self.sunken { cx.theme().paper } else { cx.theme().face });
         cx.bevel(Rect::new(0, 0, w, h), color, self.sunken);
     }
 }
