@@ -1307,6 +1307,11 @@ fn main(boot: Handle) -> i32 {
         let _ = sys::channel_write(ready, b"ready", &[]);
     }
     let mut unmounting = false;
+    let Ok(native_changes) = sys::mem_create(4096, 0) else { return 1 };
+    match sys::vm_map(native_changes, 0, 4096, 0, vm::READ | vm::WRITE) {
+        Ok(at) => native::NATIVE_CHANGES.store(at as *mut _, Ordering::Relaxed),
+        Err(_) => return 1,
+    }
     // Faults on files' memory arrive here, and clusters are read through this.
     let Ok((pager_kernel, pager_requests)) = sys::channel_create() else { return 1 };
     if sys::channel_bind(pager_requests, ready, 1).is_err() {
@@ -1504,7 +1509,14 @@ fn main(boot: Handle) -> i32 {
                     unmounting = true;
                     break;
                 }
-                let result = if op == Some(14) && nh == 1 {
+                let result = if op == Some(20) {
+                    for h in hs.into_iter().take(nh) {
+                        let _ = sys::close(h);
+                    }
+                    sys::dup(native_changes, dross_abi::rights::READ | dross_abi::rights::MAP | dross_abi::rights::TRANSFER)
+                        .map(|page| (0i64.to_le_bytes().to_vec(), Some(page)))
+                        .map_err(|_| -12)
+                } else if op == Some(14) && nh == 1 {
                     let ch = hs[0];
                     let opened = (|| {
                         if clients.len() >= 8000 {

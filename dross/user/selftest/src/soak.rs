@@ -89,6 +89,9 @@ fn sample(system: Handle, timer: Handle) -> SystemMemoryInfo {
     let mut stable = 0;
     while sys::clock() < deadline {
         assert_eq!(sys::notify_wait(timer, sys::after_ms(10)), Err(Error::TimedOut));
+        // A channel gone since the last collection still has its registry entry, and with it the 256 bytes of its Pair
+        // an Arc keeps for a Weak: whether there is one depends on the timing of the last collection.
+        sys::channel_collect(system).unwrap();
         let now = sys::system_memory_info(system).unwrap();
         if now == previous && !now.reclaim_pending { stable += 1; } else { stable = 0; }
         if stable == 3 { return now; }

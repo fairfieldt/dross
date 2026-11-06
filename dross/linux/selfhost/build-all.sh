@@ -4,6 +4,8 @@
 #   build-all.sh [STEP...]      only those steps: linux unix stage esp image
 set -eu
 cd "$(dirname "$0")/../.."
+# Files' modes go into the root's tar.
+umask 022
 # BusyBox otherwise stamps its banner with the time it was built.
 export SOURCE_DATE_EPOCH=0 ZIG_GLOBAL_CACHE_DIR=/src/zig-cache
 linux() { ./build-linux.sh; }

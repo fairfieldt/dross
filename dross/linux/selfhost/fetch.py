@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Fetches what a guest needs to build dross, pinned by packages.lock, into tars for linux/mkroot.py: target/selfhost/rust.tar
-(Rust for musl, in /usr/local), nightly.tar (netstack3's pinned nightly, in /opt/nightly), zig.tar (in /opt/zig) and
-alpine-cc.tar (Alpine's C compiler, make, Python and the rest). Nothing fetched is run on this machine.
+"""Fetches what a guest needs to build dross, all pinned by packages.lock, for linux/mkroot.py: target/selfhost/rust.tar (Rust for
+musl, in /usr/local), nightly.tar (netstack3's pinned nightly, in /opt/nightly), zig.tar (in /opt/zig), alpine-cc.tar (Alpine's C
+compiler, make, Python, git and the rest) and cli/ (crates.io programs with what they depend on). This script runs nothing it
+fetches: cargo only copies the crates' sources, and runs from elsewhere so that it reads none of their configuration.
 
   usage: linux/selfhost/fetch.py [--relock]      --relock resolves the packages again and rewrites the lock"""
-import argparse, hashlib, json, re, tarfile, urllib.request
+import argparse, hashlib, json, re, shutil, subprocess, tarfile, urllib.request
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -25,7 +26,9 @@ NIGHTLY_COMPONENTS = [('rustc', 'x86_64-unknown-linux-musl', 'rustc'), ('cargo',
 ZIG = 'zig-x86_64-linux-0.14.1'
 RUST_SKIP = ('share/doc', 'share/man', 'share/zsh', 'etc/', 'libexec/cargo-credential')
 MIRROR = 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64'
-WANTED = ['gcc', 'binutils', 'musl-dev', 'linux-headers', 'make', 'patch', 'python3', 'e2fsprogs', 'e2fsprogs-extra', 'openssh-keygen', 'bzip2']
+WANTED = ['gcc', 'binutils', 'musl-dev', 'linux-headers', 'make', 'patch', 'python3', 'e2fsprogs', 'e2fsprogs-extra', 'openssh-keygen', 'bzip2', 'git']
+# Built in the guest by tests/cli.sh, under /cli. Each crate's own Cargo.lock pins what it depends on.
+CRATES = [('ripgrep', '15.2.0'), ('fd-find', '10.5.1'), ('hyperfine', '2.0.0')]
 # Provided by what the root already has.
 ALREADY = {'musl'}
 
@@ -113,6 +116,30 @@ def pack_alpine(apks, lock, new_lock):
                     packed.addfile(member, data)
 
 
+def pack_crates(lock, new_lock):
+    tree = out / 'cli/cli'
+    tree.mkdir(parents=True, exist_ok=True)
+    crates = out / 'crates'
+    crates.mkdir(exist_ok=True)
+    for name, version in CRATES:
+        base = f'{name}-{version}'
+        file = fetch(f'https://static.crates.io/crates/{name}/{base}.crate', crates / f'{base}.crate', lock, new_lock)
+        to = tree / base
+        if (to / 'vendor').exists():
+            continue
+        shutil.rmtree(to, ignore_errors=True)
+        with tarfile.open(file, 'r:gz') as tar:
+            tar.extractall(tree, filter='data')
+        # target/ is under this repository's workspace, and cargo would take the crate for a member of it.
+        with open(to / 'Cargo.toml', 'a') as file:
+            file.write('\n[workspace]\n')
+        config = subprocess.run(['cargo', 'vendor', '--locked', '--versioned-dirs', '--manifest-path', to / 'Cargo.toml', to / 'vendor'],
+                                cwd=out, capture_output=True, text=True, check=True).stdout
+        (to / '.cargo').mkdir(exist_ok=True)
+        with open(to / '.cargo/config.toml', 'a') as file:
+            file.write('\n' + config.replace(str(to / 'vendor'), 'vendor'))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--relock', action='store_true')
@@ -125,6 +152,7 @@ def main():
     pack_rust('nightly.tar', f'https://static.rust-lang.org/dist/{NIGHTLY_DATE}', 'nightly', NIGHTLY_COMPONENTS, 'opt/nightly/', lock, new_lock)
     pack_zig(lock, new_lock)
     pack_alpine(apks, lock, new_lock)
+    pack_crates(lock, new_lock)
     if new_lock != lock:
         lock_file.write_text(json.dumps(new_lock, indent=1, sort_keys=True) + '\n')
     print(f'{out}: {len(new_lock)} packages')

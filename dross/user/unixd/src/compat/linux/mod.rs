@@ -388,7 +388,13 @@ fn mmap(p: &Process, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u
             }
             // Nothing writes a copy back: a shared mapping of a regular file is only a copy if read-only.
             None if flags & MAP_SHARED != 0 && prot & 2 != 0 => return Err(EACCES),
-            _ => map_memory(Arc::new(file.copy(off, len)?), 0, all_permissions),
+            _ => {
+                let mapped = map_memory(Arc::new(file.copy(off, len)?), 0, all_permissions);
+                if let Ok(at) = mapped {
+                    unix::state(p).file_copies.lock().insert(at, len);
+                }
+                mapped
+            }
         }
     };
     r.map_err(|e| match e {
@@ -397,6 +403,40 @@ fn mmap(p: &Process, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u
         dross_abi::Error::AccessDenied => EACCES,
         _ => ENOMEM,
     })
+}
+
+/// Only MADV_DONTNEED does anything, and only to anonymous private memory, which reads as zeroes after it: jemalloc tries that
+/// when a program starts, and complains on stderr if it doesn't. Other memory stays as it is. A private copy of a file should go
+/// back to the file's contents and doesn't; no program has needed that.
+fn madvise(p: &Process, addr: u64, len: u64, advice: u64) -> R {
+    const MADV_DONTNEED: u64 = 4;
+    if addr % 4096 != 0 {
+        return Err(EINVAL);
+    }
+    if advice != MADV_DONTNEED {
+        return Ok(0);
+    }
+    let len = len.checked_add(4095).ok_or(EINVAL)? & !4095;
+    let end = addr.checked_add(len).ok_or(EINVAL)?;
+    let mut at = addr;
+    while at < end {
+        let Some((_, _, flags, following)) = p.aspace.lookup_mapping(at) else {
+            break;
+        };
+        let n = following.min(end - at);
+        if n == 0 {
+            break;
+        }
+        let copy = unix::state(p).file_copies.lock().iter().any(|(&start, &length)| start < at + n && at < start + length);
+        if !copy && flags & crate::paging::FORK_SHARED == 0 {
+            let fresh = Arc::new(crate::memory::Memory::anonymous_paged_preemptible(n).map_err(|_| ENOMEM)?);
+            p.aspace
+                .map_replace_restricted(fresh, 0, n, at, flags, vm::READ | vm::WRITE | vm::EXECUTE)
+                .map_err(|_| ENOMEM)?;
+        }
+        at += n;
+    }
+    Ok(0)
 }
 
 fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> R {
@@ -524,6 +564,10 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         }
         11 => {
             let len = a[1].checked_add(4095).ok_or(EINVAL)? & !4095;
+            unix::state(p)
+                .file_copies
+                .lock()
+                .retain(|&start, length| start + *length <= a[0] || a[0].saturating_add(len) <= start);
             p.aspace
                 .unmap_range(a[0], len)
                 .map(|_| 0)
@@ -571,10 +615,13 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             p.aspace.unmap_range(a[0], old).map_err(|_| EINVAL)?;
             Ok(at)
         }
-        26 | 28 | 149 | 150 | 151 | 152 => Ok(0),
+        28 => madvise(p, a[0], a[1], a[2]),
+        26 | 149 | 150 | 151 | 152 => Ok(0),
         // Threads and processes.
         56 => clone(p, f, a[0], a[1], a[2], a[3], a[4]),
         57 | 58 | 59 | 61 | 435 => Err(ENOSYS),
+        // perf_event_open: there are no counters to read, as on a Linux built without them.
+        298 => Err(ENOSYS),
         60 => exit_thread(),
         231 => {
             sched::current_call()
@@ -762,15 +809,14 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             Ok(0)
         }
         160 => Ok(0),
-        // getrusage: time on a CPU, not divided between user and kernel. Of the process, or nothing of its children.
+        // getrusage: of the process, or of the children it waited for.
         98 => {
-            let mut usage = [0u8; 144];
-            if a[0] == 0 {
-                let ns = time::tsc_to_ns(p.cpu_tsc());
-                usage[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-                usage[8..16].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
-            }
-            write_user(p, a[1], &usage).map(|_| 0)
+            let cpu = match a[0] as i32 {
+                0 => p.cpu_tsc(),
+                -1 => unix::state(p).children_cpu.load(core::sync::atomic::Ordering::Relaxed),
+                _ => 0,
+            };
+            write_user(p, a[1], &rusage(cpu)).map(|_| 0)
         }
         // sysinfo.
         99 => {
@@ -786,6 +832,8 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         100 => {
             let mut ticks = [0u8; 32];
             ticks[..8].copy_from_slice(&(time::tsc_to_ns(p.cpu_tsc()) / 10_000_000).to_le_bytes());
+            let children = unix::state(p).children_cpu.load(core::sync::atomic::Ordering::Relaxed);
+            ticks[16..24].copy_from_slice(&(time::tsc_to_ns(children) / 10_000_000).to_le_bytes());
             if a[0] != 0 {
                 write_user(p, a[0], &ticks)?;
             }
@@ -806,6 +854,15 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             Err(ENOSYS)
         }
     }
+}
+
+/// A `struct rusage` holding time on a CPU, which isn't divided between user and kernel, so it all counts as user time.
+fn rusage(cpu_tsc: u64) -> [u8; 144] {
+    let ns = time::tsc_to_ns(cpu_tsc);
+    let mut usage = [0u8; 144];
+    usage[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+    usage[8..16].copy_from_slice(&(ns % 1_000_000_000 / 1000).to_le_bytes());
+    usage
 }
 
 #[cfg(target_arch = "riscv64")]

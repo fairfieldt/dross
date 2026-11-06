@@ -3,6 +3,10 @@ use crate::memory::Memory;
 use alloc::collections::BTreeMap;
 
 static PROCESSES: Mutex<BTreeMap<u32, Weak<Process>>> = Mutex::new(BTreeMap::new());
+/// Whether a Unix process's pid means anything: until its parent has waited for it. Its reaper may hold it a little longer.
+pub fn not_reaped(pid: u32) -> bool {
+    PROCESSES.lock().contains_key(&pid)
+}
 pub(super) fn track(p: &Arc<Process>) {
     if state(p).registered.load(Ordering::Acquire) {
         return;
@@ -47,6 +51,7 @@ fn inherit(parent: &Arc<Process>, child: &Arc<Process>) {
     *dst.ctty.lock() = src.ctty.lock().clone();
     *dst.cmdline.lock() = src.cmdline.lock().clone();
     *dst.exe.lock() = src.exe.lock().clone();
+    *dst.file_copies.lock() = src.file_copies.lock().clone();
 }
 fn fork(p: &Arc<Process>, f: &Frame, stack: u64, shared: bool) -> R {
     // Only the calling thread goes on in the child, as on Linux. Memory other threads are changing meanwhile is as
@@ -220,6 +225,7 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
     sched::current().linux_signals.lock().exec();
     *sched::current().linux_name.lock() = [0; 16];
     *state(p).cmdline.lock() = argv;
+    state(p).file_copies.lock().clear();
     *state(p).exe.lock() = vfs::lookup(&path, true).map_or(path, |(resolved, _)| resolved);
     sched::set_fs_base(0).map_err(|_| EFAULT)?;
     sched::current().clear_tid.store(0, Ordering::Relaxed);
@@ -247,7 +253,7 @@ fn waitid(p: &Arc<Process>, a: [u64; 6]) -> R {
     if options & WEXITED == 0 {
         return Err(EINVAL);
     }
-    let Some((pid, status)) = wait_for(p, wanted, options & (1 | 2 | 8), options & WNOWAIT != 0)?
+    let Some((pid, status, cpu)) = wait_for(p, wanted, options & (1 | 2 | 8), options & WNOWAIT != 0)?
     else {
         if a[2] != 0 {
             write_user(p, a[2], &[0; 128])?;
@@ -272,7 +278,7 @@ fn waitid(p: &Arc<Process>, a: [u64; 6]) -> R {
         write_user(p, a[2], &info)?;
     }
     if a[4] != 0 {
-        write_user(p, a[4], &[0; 144])?;
+        write_user(p, a[4], &super::super::rusage(cpu))?;
     }
     Ok(0)
 }
@@ -280,25 +286,25 @@ fn wait(p: &Arc<Process>, a: [u64; 6]) -> R {
     if a[2] & !0xb != 0 {
         return Err(EINVAL);
     }
-    let Some((pid, status)) = wait_for(p, a[0] as i32, a[2], false)? else {
+    let Some((pid, status, cpu)) = wait_for(p, a[0] as i32, a[2], false)? else {
         return Ok(0);
     };
     if a[1] != 0 {
         write_u32(p, a[1], status)?;
     }
     if a[3] != 0 {
-        write_user(p, a[3], &[0; 144])?;
+        write_user(p, a[3], &super::super::rusage(cpu))?;
     }
     Ok(pid as u64)
 }
-/// A child that matches and has something to report: its pid and wait status. `None` with WNOHANG if none yet.
-/// `peek` leaves it to be asked about again.
+/// A child that matches and has something to report: its pid, wait status and, if it has ended, the CPU time of it and of the
+/// children it waited for. `None` with WNOHANG if none yet. `peek` leaves it to be asked about again.
 fn wait_for(
     p: &Arc<Process>,
     wanted: i32,
     options: u64,
     peek: bool,
-) -> Result<Option<(u32, u32)>, Errno> {
+) -> Result<Option<(u32, u32, u64)>, Errno> {
     loop {
         let result = state(p).children.with(|children| {
             let mut any = false;
@@ -325,10 +331,11 @@ fn wait_for(
         })?;
         if let Some((pid, code, exited)) = result {
             // Validate output before consuming the zombie.
-            let signal = state(p).children.with(|v| {
-                v.iter()
-                    .find(|c| c.pid() == pid)
-                    .map_or(0, |c| state(c).term_signal.load(Ordering::Relaxed))
+            let (signal, cpu) = state(p).children.with(|v| {
+                v.iter().find(|c| c.pid() == pid).map_or((0, 0), |c| {
+                    let cpu = if exited { c.cpu_tsc() + state(c).children_cpu.load(Ordering::Relaxed) } else { 0 };
+                    (state(c).term_signal.load(Ordering::Relaxed), cpu)
+                })
             });
             let status = if !exited {
                 code as u32
@@ -338,9 +345,10 @@ fn wait_for(
                 (code as u32 & 255) << 8
             };
             if peek {
-                return Ok(Some((pid, status)));
+                return Ok(Some((pid, status, cpu)));
             }
             if exited {
+                state(p).children_cpu.fetch_add(cpu, Ordering::Relaxed);
                 state(p)
                     .children
                     .update(|v| v.retain(|child| child.pid() != pid));
@@ -352,7 +360,7 @@ fn wait_for(
                     }
                 });
             }
-            return Ok(Some((pid, status)));
+            return Ok(Some((pid, status, cpu)));
         }
         if options & 1 != 0 {
             return Ok(None);

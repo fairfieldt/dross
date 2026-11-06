@@ -47,7 +47,7 @@ through the adapter. Other library
 metadata and journal allocations use fsd's existing bounded process heap.
 
 File data doesn't go through that cache: lwext4 reads it straight from the device. Below lwext4, every read and write
-of the disk passes through a second cache, of up to 1 GiB in 64 KiB chunks, taken as it is read and never given back
+of the disk passes through a second cache, of 1/32 of the machine's RAM up to 1 GiB, in 64 KiB chunks, taken as it is read and never given back
 (`src/cache.rs`). Writes update it, and nothing else writes to the volume, so it can't go stale. A compile's libraries are
 read from the disk once, and small reads along a file share one command.
 
@@ -285,6 +285,10 @@ one message for each part of its memory, `i64 status,
 u32 parts`, with a handle, in file order. That channel then acts as an open-inode
 endpoint, and its closing means nothing uses the memory.
 The peer closing releases the inode without a blocking kernel destructor.
+
+The mount's channel also answers op 20 with a read-only page: a little-endian `u64` at its start that goes up before the
+reply to any change a native program makes through a file or directory capability. Whoever keeps what it read or looked up
+from this channel reads the count at each use. Read-only mounts never change it.
 
 ## Validation
 

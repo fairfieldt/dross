@@ -1,0 +1,5 @@
+source: arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita.dts
+linux commit: 5619b098e2fb
+licence: GPL-2.0, per the SPDX line in the source. This file is not under the repository's MIT licence.
+built by: phone/fixtures/build.sh, with Version: DTC 1.8.1 and Apple clang version 21.0.0 (clang-2100.3.34.2)
+sha256: dd0abaab998b66e845c0914d6cde2fadfccba27a5316f4b64efa879204a36ff5

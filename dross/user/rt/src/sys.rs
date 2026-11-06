@@ -67,6 +67,11 @@ pub fn cpu_count() -> u32 {
     syscall(n::CPU_COUNT, [0; 6]).unwrap_or(1) as u32
 }
 
+/// All the RAM there is, in bytes.
+pub fn memory_total() -> u64 {
+    syscall(n::MEMORY_TOTAL, [0; 6]).unwrap_or(0)
+}
+
 /// Supervisor collection of unreachable native queued-capability cycles.
 pub fn channel_collect(system: Handle) -> Result<u64> { syscall(n::CHANNEL_COLLECT, [system.0 as u64, 0, 0, 0, 0, 0]) }
 

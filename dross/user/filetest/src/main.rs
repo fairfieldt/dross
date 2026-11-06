@@ -196,6 +196,46 @@ fn verify(t: &mut Checks, docs: &mut Directory) {
     t.check("the removed file stayed removed", docs.info("gone.txt", soon()) == Err(FileError::NotFound), "");
 }
 
+/// Waits for a Linux program's file: linux/rwfs/native-writes-test.py.
+fn wait_for(docs: &mut Directory, name: &str) -> bool {
+    let timer = sys::notify_create().expect("timer");
+    for _ in 0..3000 {
+        if docs.info(name, soon()).is_ok() {
+            return true;
+        }
+        let _ = sys::notify_wait(timer, sys::after_ms(10));
+    }
+    false
+}
+
+/// The native half of linux/rwfs/nativewrites.c: writes to files it has open and changes names, on its signals.
+fn writer(t: &mut Checks, docs: &mut Directory) {
+    t.check("the other program is ready", wait_for(docs, "go"), ());
+    for name in ["along", "about"] {
+        let mut file = docs.open(name, READ | WRITE, soon()).expect("open");
+        t.check("overwrites", file.write_all(100, b"bbbbbbbb", soon()).is_ok(), ());
+        t.check("appends", file.write_all(64 * 4096, b"bbbbb", soon()).is_ok(), ());
+    }
+    let wrote = write_all(docs, "new", b"new");
+    t.check("makes a file", wrote.is_ok(), wrote);
+    let wrote = write_all(docs, "removed-by-writer", b"x");
+    t.check("makes another", wrote.is_ok(), wrote);
+    let removed = docs.remove("removed-by-writer", soon());
+    t.check("removes it", removed.is_ok(), removed);
+    let removed = docs.remove("old-name", soon());
+    t.check("removes what it didn't make", removed.is_ok(), removed);
+    let moved = docs.rename("to-move", "moved", soon());
+    t.check("moves another", moved.is_ok(), moved);
+    let wrote = write_all(docs, "done", b"");
+    t.check("says so", wrote.is_ok(), wrote);
+    t.check("the other program looked", wait_for(docs, "go2"), ());
+    let mut file = docs.open("along", READ | WRITE, soon()).expect("open");
+    let cut = file.truncate(4096, soon());
+    t.check("shrinks", cut.is_ok(), cut);
+    let wrote = write_all(docs, "done2", b"");
+    t.check("says so again", wrote.is_ok(), wrote);
+}
+
 dross_rt::main!(main);
 fn main(bootstrap: Handle) -> i32 {
     let b = Bootstrap::read(bootstrap).expect("bootstrap");
@@ -204,6 +244,11 @@ fn main(bootstrap: Handle) -> i32 {
     // SAFETY: the bootstrap gave this one handle to this program.
     let mut docs = Directory::new(unsafe { OwnedHandle::from_raw(files) }).expect("directory");
     let mut t = Checks { failed: 0 };
+    if b.value("phase") == Some("writer") {
+        writer(&mut t, &mut docs);
+        println!("filetest: {} failed", t.failed);
+        return i32::from(t.failed != 0);
+    }
     confinement(&mut t, &mut docs);
     narrowing(&mut t, &mut docs);
     match b.value("phase") {

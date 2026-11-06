@@ -1,0 +1,522 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tom Fairfield <tom@fairfieldt.com>
+Date: Fri, 6 Nov 2026 10:54:23 -0800
+Subject: [PATCH 3/5] hw/char: Add a Qualcomm GENI UART
+
+FIFO mode as Linux's qcom_geni_serial.c uses it: M and S commands, TX and RX
+FIFOs, latched watermark and last-word status, cancel and abort, and the
+protocol field at GENI_FW_REVISION_RO, which is where Linux reads it. Written
+from that driver alone, with no documentation or hardware to check against.
+---
+ hw/char/Kconfig                  |   3 +
+ hw/char/meson.build              |   1 +
+ hw/char/qcom_geni_uart.c         | 429 +++++++++++++++++++++++++++++++
+ include/hw/char/qcom_geni_uart.h |  37 +++
+ 4 files changed, 470 insertions(+)
+ create mode 100644 hw/char/qcom_geni_uart.c
+ create mode 100644 include/hw/char/qcom_geni_uart.h
+
+diff --git a/hw/char/Kconfig b/hw/char/Kconfig
+index 020c0a8..8fb5ee2 100644
+--- a/hw/char/Kconfig
++++ b/hw/char/Kconfig
+@@ -82,6 +82,9 @@ config MCHP_PFSOC_MMUART
+     bool
+     select SERIAL
+ 
++config QCOM_GENI_UART
++    bool
++
+ config SIFIVE_UART
+     bool
+ 
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+index fc3d7ee..9a96b9f 100644
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -31,6 +31,7 @@ system_ss.add(when: 'CONFIG_MAX78000_UART', if_true: files('max78000_uart.c'))
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_uart.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_aux.c'))
+ system_ss.add(when: 'CONFIG_RENESAS_SCI', if_true: files('renesas_sci.c'))
++system_ss.add(when: 'CONFIG_QCOM_GENI_UART', if_true: files('qcom_geni_uart.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_UART', if_true: files('sifive_uart.c'))
+ system_ss.add(when: 'CONFIG_SH_SCI', if_true: files('sh_serial.c'))
+ system_ss.add(when: 'CONFIG_STM32F2XX_USART', if_true: files('stm32f2xx_usart.c'))
+diff --git a/hw/char/qcom_geni_uart.c b/hw/char/qcom_geni_uart.c
+new file mode 100644
+index 0000000..6900bb8
+--- /dev/null
++++ b/hw/char/qcom_geni_uart.c
+@@ -0,0 +1,429 @@
++/*
++ * Qualcomm GENI serial engine, UART protocol, FIFO mode.
++ *
++ * Written from Linux's qcom_geni_serial.c and qcom-geni-se.c, with no
++ * documentation or hardware to check against: this is that driver's reading of
++ * the block, not the block. There is no DMA or GPI mode and no line timing:
++ * transmit finishes at once, and every batch received is treated as stale.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "chardev/char-fe.h"
++#include "hw/char/qcom_geni_uart.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/core/sysbus.h"
++
++#define GENI_FW_REVISION_RO     0x68
++#define GENI_FW_S_REVISION_RO   0x6c
++#define SE_GENI_STATUS          0x40
++#define SE_UART_TX_TRANS_LEN    0x270
++#define SE_GENI_M_CMD0          0x600
++#define SE_GENI_M_CMD_CTRL      0x604
++#define SE_GENI_M_IRQ_STATUS    0x610
++#define SE_GENI_M_IRQ_EN        0x614
++#define SE_GENI_M_IRQ_CLEAR     0x618
++#define SE_GENI_M_IRQ_EN_SET    0x61c
++#define SE_GENI_M_IRQ_EN_CLEAR  0x620
++#define SE_GENI_S_CMD0          0x630
++#define SE_GENI_S_CMD_CTRL      0x634
++#define SE_GENI_S_IRQ_STATUS    0x640
++#define SE_GENI_S_IRQ_EN        0x644
++#define SE_GENI_S_IRQ_CLEAR     0x648
++#define SE_GENI_S_IRQ_EN_SET    0x64c
++#define SE_GENI_S_IRQ_EN_CLEAR  0x650
++#define SE_GENI_TX_FIFO         0x700
++#define SE_GENI_RX_FIFO         0x780
++#define SE_GENI_TX_FIFO_STATUS  0x800
++#define SE_GENI_RX_FIFO_STATUS  0x804
++#define SE_GENI_TX_WATERMARK    0x80c
++#define SE_GENI_RX_WATERMARK    0x810
++#define SE_GENI_IOS             0x908
++#define SE_GENI_M_GP_LENGTH     0x910
++#define SE_IRQ_EN               0xe1c
++#define SE_HW_PARAM_0           0xe24
++#define SE_HW_PARAM_1           0xe28
++#define SE_GENI_FW_REVISION     0x1000
++#define SE_GENI_S_FW_REVISION   0x1004
++
++#define M_GENI_CMD_ACTIVE       BIT(0)
++#define S_GENI_CMD_ACTIVE       BIT(12)
++
++/* Both sequencers: command opcodes and control bits. */
++#define OPCODE_SHIFT            27
++#define UART_START_TX           1
++#define UART_START_READ         1
++#define CMD_CANCEL              BIT(2)
++#define CMD_ABORT               BIT(1)
++
++/* Both sequencers: these bits are in the same place in M_IRQ and S_IRQ. */
++#define IRQ_CMD_DONE            BIT(0)
++#define IRQ_ILLEGAL_CMD         BIT(2)
++#define IRQ_CMD_CANCEL          BIT(4)
++#define IRQ_CMD_ABORT           BIT(5)
++#define S_RX_FIFO_RD_ERR        BIT(24)
++#define S_RX_FIFO_WATERMARK     BIT(26)
++#define S_RX_FIFO_LAST          BIT(27)
++#define M_TX_FIFO_WR_ERR        BIT(29)
++#define M_TX_FIFO_WATERMARK     BIT(30)
++
++#define RX_LAST                 BIT(31)
++#define RX_LAST_BYTE_VALID_SHIFT 28
++#define WATERMARK_MASK          0x3f
++
++#define SE_IRQ_EN_M             BIT(2)
++#define SE_IRQ_EN_S             BIT(3)
++
++/* Protocol 2 is UART. The low byte, the firmware's version, is invented. */
++#define FW_REVISION_UART        0x0200
++/* 16 words of 32 bits, which is the default Linux assumes before reading. */
++#define HW_PARAM_FIFO           ((32 << 24) | (QCOM_GENI_FIFO_WORDS << 16))
++
++static uint32_t *geni_reg(QcomGeniUartState *s, hwaddr addr)
++{
++    return &s->regs[addr / 4];
++}
++
++static uint32_t geni_get(QcomGeniUartState *s, hwaddr addr)
++{
++    return *geni_reg(s, addr);
++}
++
++/*
++ * Watermark and last-word status are levels that latch: clearing one that
++ * still holds sets it again, as the comment in qcom_geni_serial_handle_tx_fifo()
++ * describes for transmit.
++ */
++static void geni_update(QcomGeniUartState *s)
++{
++    uint32_t tx_wm = geni_get(s, SE_GENI_TX_WATERMARK) & WATERMARK_MASK;
++    uint32_t rx_wm = geni_get(s, SE_GENI_RX_WATERMARK) & WATERMARK_MASK;
++    uint32_t se_irq = geni_get(s, SE_IRQ_EN);
++    bool level;
++
++    if (tx_wm && s->tx_count <= tx_wm) {
++        *geni_reg(s, SE_GENI_M_IRQ_STATUS) |= M_TX_FIFO_WATERMARK;
++    }
++    if (rx_wm && s->rx_count >= rx_wm) {
++        *geni_reg(s, SE_GENI_S_IRQ_STATUS) |= S_RX_FIFO_WATERMARK;
++    }
++    if (s->rx_last) {
++        *geni_reg(s, SE_GENI_S_IRQ_STATUS) |= S_RX_FIFO_LAST;
++    }
++
++    level = ((se_irq & SE_IRQ_EN_M) && (geni_get(s, SE_GENI_M_IRQ_STATUS) &
++                                        geni_get(s, SE_GENI_M_IRQ_EN))) ||
++            ((se_irq & SE_IRQ_EN_S) && (geni_get(s, SE_GENI_S_IRQ_STATUS) &
++                                        geni_get(s, SE_GENI_S_IRQ_EN)));
++    qemu_set_irq(s->irq, level);
++}
++
++static void geni_m_finish(QcomGeniUartState *s, uint32_t status)
++{
++    *geni_reg(s, SE_GENI_STATUS) &= ~M_GENI_CMD_ACTIVE;
++    *geni_reg(s, SE_GENI_M_IRQ_STATUS) |= status;
++}
++
++static void geni_s_finish(QcomGeniUartState *s, uint32_t status)
++{
++    *geni_reg(s, SE_GENI_STATUS) &= ~S_GENI_CMD_ACTIVE;
++    *geni_reg(s, SE_GENI_S_IRQ_STATUS) |= status;
++}
++
++/* Words leave only under a command. Bytes past its length are dropped. */
++static void geni_tx_pump(QcomGeniUartState *s)
++{
++    while (s->tx_count && (geni_get(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE)) {
++        uint8_t bytes[4];
++        unsigned int n = MIN(s->tx_remaining, sizeof(bytes));
++
++        stl_le_p(bytes, s->tx_fifo[s->tx_head]);
++        s->tx_head = (s->tx_head + 1) % QCOM_GENI_FIFO_WORDS;
++        s->tx_count--;
++        qemu_chr_fe_write_all(&s->chr, bytes, n);
++        *geni_reg(s, SE_GENI_M_GP_LENGTH) += n;
++        s->tx_remaining -= n;
++        if (!s->tx_remaining) {
++            geni_m_finish(s, IRQ_CMD_DONE);
++        }
++    }
++}
++
++static void geni_m_cmd(QcomGeniUartState *s, uint32_t cmd)
++{
++    if (cmd >> OPCODE_SHIFT != UART_START_TX) {
++        *geni_reg(s, SE_GENI_M_IRQ_STATUS) |= IRQ_ILLEGAL_CMD;
++        return;
++    }
++    s->tx_remaining = geni_get(s, SE_UART_TX_TRANS_LEN);
++    *geni_reg(s, SE_GENI_M_GP_LENGTH) = 0;
++    if (!s->tx_remaining) {
++        geni_m_finish(s, IRQ_CMD_DONE);
++        return;
++    }
++    *geni_reg(s, SE_GENI_STATUS) |= M_GENI_CMD_ACTIVE;
++    geni_tx_pump(s);
++}
++
++static void geni_s_cmd(QcomGeniUartState *s, uint32_t cmd)
++{
++    if (cmd >> OPCODE_SHIFT != UART_START_READ) {
++        *geni_reg(s, SE_GENI_S_IRQ_STATUS) |= IRQ_ILLEGAL_CMD;
++        return;
++    }
++    *geni_reg(s, SE_GENI_STATUS) |= S_GENI_CMD_ACTIVE;
++    qemu_chr_fe_accept_input(&s->chr);
++}
++
++static uint32_t geni_rx_pop(QcomGeniUartState *s)
++{
++    uint32_t word;
++
++    if (!s->rx_count) {
++        *geni_reg(s, SE_GENI_S_IRQ_STATUS) |= S_RX_FIFO_RD_ERR;
++        return 0;
++    }
++    word = s->rx_fifo[s->rx_head];
++    s->rx_head = (s->rx_head + 1) % QCOM_GENI_FIFO_WORDS;
++    if (!--s->rx_count) {
++        s->rx_last = false;
++        qemu_chr_fe_accept_input(&s->chr);
++    }
++    return word;
++}
++
++static uint64_t geni_read(void *opaque, hwaddr addr, unsigned size)
++{
++    QcomGeniUartState *s = opaque;
++    uint32_t value;
++
++    switch (addr) {
++    case SE_GENI_M_CMD_CTRL:
++    case SE_GENI_S_CMD_CTRL:
++    case SE_GENI_M_IRQ_CLEAR:
++    case SE_GENI_S_IRQ_CLEAR:
++    case SE_GENI_M_IRQ_EN_SET:
++    case SE_GENI_S_IRQ_EN_SET:
++    case SE_GENI_M_IRQ_EN_CLEAR:
++    case SE_GENI_S_IRQ_EN_CLEAR:
++        return 0;
++    case SE_GENI_TX_FIFO ... SE_GENI_RX_FIFO - 4:
++        qemu_log_mask(LOG_GUEST_ERROR, "qcom-geni-uart: read of the TX FIFO\n");
++        return 0;
++    case SE_GENI_RX_FIFO ... SE_GENI_TX_FIFO_STATUS - 4:
++        value = geni_rx_pop(s);
++        geni_update(s);
++        return value;
++    case SE_GENI_TX_FIFO_STATUS:
++        return s->tx_count;
++    case SE_GENI_RX_FIFO_STATUS:
++        return s->rx_count | (s->rx_last ? RX_LAST |
++            (s->rx_last_bytes << RX_LAST_BYTE_VALID_SHIFT) : 0);
++    default:
++        return geni_get(s, addr);
++    }
++}
++
++static void geni_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    QcomGeniUartState *s = opaque;
++
++    switch (addr) {
++    case GENI_FW_REVISION_RO:
++    case GENI_FW_S_REVISION_RO:
++    case SE_GENI_STATUS:
++    case SE_GENI_M_IRQ_STATUS:
++    case SE_GENI_S_IRQ_STATUS:
++    case SE_GENI_TX_FIFO_STATUS:
++    case SE_GENI_RX_FIFO_STATUS:
++    case SE_GENI_RX_FIFO ... SE_GENI_TX_FIFO_STATUS - 4:
++    case SE_GENI_IOS:
++    case SE_GENI_M_GP_LENGTH:
++    case SE_HW_PARAM_0:
++    case SE_HW_PARAM_1:
++        qemu_log_mask(LOG_GUEST_ERROR, "qcom-geni-uart: write to read-only 0x%"
++                      HWADDR_PRIx "\n", addr);
++        return;
++    case SE_GENI_M_CMD0:
++        *geni_reg(s, addr) = value;
++        geni_m_cmd(s, value);
++        break;
++    case SE_GENI_S_CMD0:
++        *geni_reg(s, addr) = value;
++        geni_s_cmd(s, value);
++        break;
++    case SE_GENI_M_CMD_CTRL:
++        if (geni_get(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE) {
++            if (value & CMD_ABORT) {
++                geni_m_finish(s, IRQ_CMD_ABORT | IRQ_CMD_DONE);
++            } else if (value & CMD_CANCEL) {
++                geni_m_finish(s, IRQ_CMD_CANCEL | IRQ_CMD_DONE);
++            }
++        } else if (value & CMD_ABORT) {
++            *geni_reg(s, SE_GENI_M_IRQ_STATUS) |= IRQ_CMD_ABORT;
++        } else if (value & CMD_CANCEL) {
++            *geni_reg(s, SE_GENI_M_IRQ_STATUS) |= IRQ_CMD_CANCEL;
++        }
++        break;
++    case SE_GENI_S_CMD_CTRL:
++        if (geni_get(s, SE_GENI_STATUS) & S_GENI_CMD_ACTIVE) {
++            if (value & CMD_ABORT) {
++                geni_s_finish(s, IRQ_CMD_ABORT | IRQ_CMD_DONE);
++            } else if (value & CMD_CANCEL) {
++                geni_s_finish(s, IRQ_CMD_CANCEL | IRQ_CMD_DONE);
++            }
++        } else if (value & CMD_ABORT) {
++            *geni_reg(s, SE_GENI_S_IRQ_STATUS) |= IRQ_CMD_ABORT;
++        } else if (value & CMD_CANCEL) {
++            *geni_reg(s, SE_GENI_S_IRQ_STATUS) |= IRQ_CMD_CANCEL;
++        }
++        break;
++    case SE_GENI_M_IRQ_CLEAR:
++        *geni_reg(s, SE_GENI_M_IRQ_STATUS) &= ~value;
++        break;
++    case SE_GENI_S_IRQ_CLEAR:
++        *geni_reg(s, SE_GENI_S_IRQ_STATUS) &= ~value;
++        break;
++    case SE_GENI_M_IRQ_EN_SET:
++        *geni_reg(s, SE_GENI_M_IRQ_EN) |= value;
++        break;
++    case SE_GENI_M_IRQ_EN_CLEAR:
++        *geni_reg(s, SE_GENI_M_IRQ_EN) &= ~value;
++        break;
++    case SE_GENI_S_IRQ_EN_SET:
++        *geni_reg(s, SE_GENI_S_IRQ_EN) |= value;
++        break;
++    case SE_GENI_S_IRQ_EN_CLEAR:
++        *geni_reg(s, SE_GENI_S_IRQ_EN) &= ~value;
++        break;
++    case SE_GENI_TX_FIFO ... SE_GENI_RX_FIFO - 4:
++        if (s->tx_count == QCOM_GENI_FIFO_WORDS) {
++            *geni_reg(s, SE_GENI_M_IRQ_STATUS) |= M_TX_FIFO_WR_ERR;
++            break;
++        }
++        s->tx_fifo[(s->tx_head + s->tx_count) % QCOM_GENI_FIFO_WORDS] = value;
++        s->tx_count++;
++        geni_tx_pump(s);
++        break;
++    default:
++        *geni_reg(s, addr) = value;
++        break;
++    }
++    geni_update(s);
++}
++
++static const MemoryRegionOps geni_ops = {
++    .read = geni_read,
++    .write = geni_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++/* Input waits while a short last word is unread: its status describes one. */
++static int geni_can_receive(void *opaque)
++{
++    QcomGeniUartState *s = opaque;
++
++    if (!(geni_get(s, SE_GENI_STATUS) & S_GENI_CMD_ACTIVE) || s->rx_last) {
++        return 0;
++    }
++    return (QCOM_GENI_FIFO_WORDS - s->rx_count) * 4;
++}
++
++static void geni_receive(void *opaque, const uint8_t *buf, int size)
++{
++    QcomGeniUartState *s = opaque;
++
++    for (int i = 0; i < size; i += 4) {
++        uint8_t bytes[4] = { 0 };
++
++        memcpy(bytes, buf + i, MIN(size - i, sizeof(bytes)));
++        s->rx_fifo[(s->rx_head + s->rx_count) % QCOM_GENI_FIFO_WORDS] =
++            ldl_le_p(bytes);
++        s->rx_count++;
++    }
++    s->rx_last = true;
++    s->rx_last_bytes = size % 4;
++    geni_update(s);
++}
++
++static void geni_reset_hold(Object *obj, ResetType type)
++{
++    QcomGeniUartState *s = QCOM_GENI_UART(obj);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->tx_head = s->tx_count = s->rx_head = s->rx_count = 0;
++    s->tx_remaining = 0;
++    s->rx_last = false;
++    s->rx_last_bytes = 0;
++    *geni_reg(s, GENI_FW_REVISION_RO) = FW_REVISION_UART;
++    *geni_reg(s, GENI_FW_S_REVISION_RO) = FW_REVISION_UART;
++    *geni_reg(s, SE_GENI_FW_REVISION) = FW_REVISION_UART;
++    *geni_reg(s, SE_GENI_S_FW_REVISION) = FW_REVISION_UART;
++    *geni_reg(s, SE_HW_PARAM_0) = HW_PARAM_FIFO;
++    *geni_reg(s, SE_HW_PARAM_1) = HW_PARAM_FIFO;
++    /* RX and CTS idle high. */
++    *geni_reg(s, SE_GENI_IOS) = 3;
++}
++
++static void geni_reset_exit(Object *obj, ResetType type)
++{
++    geni_update(QCOM_GENI_UART(obj));
++}
++
++static void geni_realize(DeviceState *dev, Error **errp)
++{
++    QcomGeniUartState *s = QCOM_GENI_UART(dev);
++
++    qemu_chr_fe_set_handlers(&s->chr, geni_can_receive, geni_receive, NULL,
++                             NULL, s, NULL, true);
++}
++
++static void geni_init(Object *obj)
++{
++    QcomGeniUartState *s = QCOM_GENI_UART(obj);
++
++    memory_region_init_io(&s->iomem, obj, &geni_ops, s, TYPE_QCOM_GENI_UART,
++                          QCOM_GENI_SE_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++}
++
++static const Property geni_properties[] = {
++    DEFINE_PROP_CHR("chardev", QcomGeniUartState, chr),
++};
++
++static void geni_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = geni_realize;
++    device_class_set_props(dc, geni_properties);
++    rc->phases.hold = geni_reset_hold;
++    rc->phases.exit = geni_reset_exit;
++}
++
++static const TypeInfo geni_info = {
++    .name = TYPE_QCOM_GENI_UART,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomGeniUartState),
++    .instance_init = geni_init,
++    .class_init = geni_class_init,
++};
++
++static void geni_register_types(void)
++{
++    type_register_static(&geni_info);
++}
++
++type_init(geni_register_types)
+diff --git a/include/hw/char/qcom_geni_uart.h b/include/hw/char/qcom_geni_uart.h
+new file mode 100644
+index 0000000..407e26d
+--- /dev/null
++++ b/include/hw/char/qcom_geni_uart.h
+@@ -0,0 +1,37 @@
++/*
++ * Qualcomm GENI serial engine, UART protocol, FIFO mode.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_CHAR_QCOM_GENI_UART_H
++#define HW_CHAR_QCOM_GENI_UART_H
++
++#include "chardev/char-fe.h"
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_GENI_UART "qcom-geni-uart"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomGeniUartState, QCOM_GENI_UART)
++
++#define QCOM_GENI_SE_SIZE 0x4000
++#define QCOM_GENI_FIFO_WORDS 16
++
++struct QcomGeniUartState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    CharFrontend chr;
++    qemu_irq irq;
++
++    uint32_t regs[QCOM_GENI_SE_SIZE / 4];
++    uint32_t tx_fifo[QCOM_GENI_FIFO_WORDS];
++    uint32_t rx_fifo[QCOM_GENI_FIFO_WORDS];
++    unsigned int tx_head, tx_count;
++    unsigned int rx_head, rx_count;
++    uint32_t tx_remaining;
++    bool rx_last;
++    unsigned int rx_last_bytes;
++};
++
++#endif

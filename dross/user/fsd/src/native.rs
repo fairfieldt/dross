@@ -98,6 +98,17 @@ impl Directory {
     }
 }
 
+/// Goes up, before the reply, after anything a native program may have changed. unixd keeps what it has read and looked up
+/// for as long as nothing has changed, and knows of what Linux programs do itself; this is how it learns of the rest,
+/// without asking. A page of memory, op 20 on the filesystem channel.
+pub static NATIVE_CHANGES: core::sync::atomic::AtomicPtr<core::sync::atomic::AtomicU64> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+fn changed() {
+    let page = NATIVE_CHANGES.load(core::sync::atomic::Ordering::Relaxed);
+    if !page.is_null() {
+        // SAFETY: a mapping that stays for the life of the program, of a page for this.
+        unsafe { (*page).fetch_add(1, core::sync::atomic::Ordering::Release) };
+    }
+}
 /// Runs one of the mount's operations, whose reply starts with 8 bytes of status. The rest is the result.
 fn mount_op(request: &[u8], readonly: bool, mapped: &mut [Mapped]) -> Result<Vec<u8>, i32> {
     // As for the kernel's requests: only writes to open files may share a transaction.
@@ -403,6 +414,9 @@ impl Objects {
                     let parsed = parse(&buffer[..length], attached, schema::PROTOCOL_FILES);
                     let answered = parsed.is_some_and(|(ordinal, id, request)| {
                         let result = self.directory_request(i, ordinal, request, readonly, mapped);
+                        if !matches!(ordinal, directory_ops::LIST | directory_ops::INFO | directory_ops::SYNC) {
+                            changed();
+                        }
                         reply(channel, schema::PROTOCOL_FILES, ordinal, id, result)
                     });
                     if !answered {
@@ -435,6 +449,9 @@ impl Objects {
                     let parsed = parse(&buffer[..length], attached, schema::PROTOCOL_FILE);
                     let answered = parsed.is_some_and(|(ordinal, id, request)| {
                         let result = file_request(ordinal, request, fd, writable, mapped).map(|payload| (payload, None));
+                        if matches!(ordinal, file_ops::WRITE | file_ops::TRUNCATE) {
+                            changed();
+                        }
                         reply(channel, schema::PROTOCOL_FILE, ordinal, id, result)
                     });
                     if !answered {

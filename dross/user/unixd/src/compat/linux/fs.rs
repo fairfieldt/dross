@@ -179,6 +179,8 @@ pub struct File {
     pub(super) pos: Mutex<u64>,
     /// An open directory's scan: each name, and its node if that isn't in the tree.
     pub(super) listing: Mutex<Vec<(String, Option<Arc<super::unix::vfs::Node>>)>>,
+    /// An open FIFO's place on its pipe.
+    pub(super) fifo: Mutex<Option<super::unix::fifo::Hold>>,
     pub flags: AtomicU32,
     /// Rights retained by an fd created from a native memory capability.
     memory_rights: Option<u32>,
@@ -218,6 +220,7 @@ impl File {
             kind,
             pos: Mutex::new(0),
             listing: Mutex::new(Vec::new()),
+            fifo: Mutex::new(None),
             flags: AtomicU32::new(flags),
             memory_rights,
             size: AtomicU64::new(size),
@@ -397,7 +400,11 @@ impl File {
             Kind::Dir(path) => super::unix::vfs::lookup(&alloc::format!("/{path}"), true)
                 .map(|(_, n)| n.attr.lock().mode)
                 .unwrap_or(S_IFDIR | 0o755),
-            Kind::Stream(e) if e.is_pipe() => S_IFIFO | 0o600,
+            Kind::Stream(e) if e.is_pipe() => self
+                .fifo
+                .lock()
+                .as_ref()
+                .map_or(S_IFIFO | 0o600, |hold| hold.node.attr.lock().mode),
             Kind::Stream(_) | Kind::Socket(_) | Kind::Listener(_) => S_IFSOCK | 0o777,
             _ => S_IFCHR | 0o666,
         }
@@ -881,12 +888,12 @@ pub(super) fn stat(p: &Process, f: &File, ptr: u64) -> R {
     } else {
         f as *const File as u64
     };
-    // A directory's own numbers: a program compares them with what stat says of its path, as Python's rmtree does.
+    // A directory's or FIFO's own numbers: a program compares them with what stat says of its path, as Python's rmtree does.
     let directory = match &f.kind {
         Kind::Dir(path) => super::unix::vfs::lookup(&alloc::format!("/{path}"), true)
             .ok()
             .map(|(_, node)| node),
-        _ => None,
+        _ => f.fifo.lock().as_ref().map(|hold| hold.node.clone()),
     };
     let ino = match (&f.kind, &directory) {
         (_, Some(node)) => node.inode(),
