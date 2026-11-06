@@ -63,10 +63,37 @@ void check(const char *what, u64 got, u64 want);
 void note(const char *what, u64 v);
 void finish(const char *name);
 void log_init(void);
+/* Stops or restarts copying the log to GENI, for tests that use the engine. */
+void console_enable(int on);
 s64 smc(u64 fn, u64 a1, u64 a2, u64 a3);
 void cpu_relax(void);
 void irqs_on(void);
 void irqs_off(void);
+
+#define GENI_BASE 0xa84000UL
+#define SE_FW_REV_RO 0x68
+#define SE_STATUS 0x40
+#define SE_TX_TRANS_LEN 0x270
+#define SE_M_CMD0 0x600
+#define SE_M_CMD_CTRL 0x604
+#define SE_M_IRQ_STATUS 0x610
+#define SE_M_IRQ_EN 0x614
+#define SE_M_IRQ_CLEAR 0x618
+#define SE_S_CMD0 0x630
+#define SE_S_CMD_CTRL 0x634
+#define SE_S_IRQ_STATUS 0x640
+#define SE_S_IRQ_EN 0x644
+#define SE_S_IRQ_CLEAR 0x648
+#define SE_TX_FIFO 0x700
+#define SE_RX_FIFO 0x780
+#define SE_TX_FIFO_STATUS 0x800
+#define SE_RX_FIFO_STATUS 0x804
+#define SE_TX_WATERMARK 0x80c
+#define SE_RX_WATERMARK 0x810
+#define SE_GP_LENGTH 0x910
+#define SE_IRQ_EN 0xe1c
+#define SE_HW_PARAM_0 0xe24
+#define SE_HW_PARAM_1 0xe28
 
 /* GICv3 at the fajita tree's addresses. */
 void gicd_init(void);

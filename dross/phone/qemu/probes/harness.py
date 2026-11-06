@@ -55,7 +55,7 @@ def minimal_dtb():
 class Guest:
     """A QEMU bounded by `timeout`, so nothing outlives a dead harness."""
 
-    def __init__(self, probe, args=(), limit=60, initrd=None, load=None):
+    def __init__(self, probe, args=(), limit=60, initrd=None, load=None, socket_console=False):
         self.dir = tempfile.TemporaryDirectory(prefix="sdm845-")
         self.path = pathlib.Path(self.dir.name)
         (self.path / "dtb").write_bytes(minimal_dtb())
@@ -69,19 +69,42 @@ class Guest:
         self.limit = limit
         self.deadline = time.time() + limit
         self.serial = self.path / "serial.txt"
+        self.console = None
+        if socket_console:
+            # QEMU connects as it starts, so the guest can't print before anyone listens.
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(str(self.path / "con"))
+            listener.listen(1)
+            chardev = f"socket,id=con,path={self.path}/con"
+        else:
+            chardev = f"file,id=con,path={self.serial}"
         cmd = ["timeout", str(limit + 5), str(QEMU), "-accel", "hvf",
                "-M", f"sdm845-lite,load={self.path}/load.json",
                "-nodefaults", "-no-shutdown", "-display", "none",
                "-qmp", f"unix:{self.path}/qmp,server=on,wait=off",
-               "-chardev", f"file,id=con,path={self.serial}", "-serial", "chardev:con"] + list(args)
+               "-chardev", chardev, "-serial", "chardev:con"] + list(args)
         self.stderr = self.path / "stderr.txt"
         self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=open(self.stderr, "w"))
+        if socket_console:
+            listener.settimeout(limit)
+            self.console, _ = listener.accept()
+            listener.close()
+            self.console.settimeout(limit)
         self.qmp = None
         try:
             self.qmp = Qmp(str(self.path / "qmp"), self.proc, self.deadline)
         except OSError:
             pass
+
+    def expect(self, marker, seen=b""):
+        """Reads the socket console until marker. Returns what arrived after it."""
+        while marker not in seen:
+            data = self.console.recv(65536)
+            if not data:
+                raise OSError(f"console closed waiting for {marker!r}: {seen!r}")
+            seen += data
+        return seen.split(marker, 1)[1]
 
     def wait_off(self):
         """Waits for PSCI SYSTEM_OFF, QEMU's exit, or the deadline. Returns which."""

@@ -7,16 +7,38 @@
 
 static u64 log_pos;
 static int failures;
+static int console_on;
+
+void console_enable(int on)
+{
+    console_on = on;
+}
 
 void log_init(void)
 {
     WR32(LOG_ADDR + 4, 0);
     WR32(LOG_ADDR, LOG_MAGIC);
     log_pos = 0;
+    console_on = ((RD32(GENI_BASE + SE_FW_REV_RO) >> 8) & 0xff) == 2;
+}
+
+static void console_putc(char c)
+{
+    WR32(GENI_BASE + SE_M_IRQ_CLEAR, 1);
+    WR32(GENI_BASE + SE_TX_TRANS_LEN, 1);
+    WR32(GENI_BASE + SE_M_CMD0, 1U << 27);
+    WR32(GENI_BASE + SE_TX_FIFO, (u8)c);
+    while (!(RD32(GENI_BASE + SE_M_IRQ_STATUS) & 1)) {
+        cpu_relax();
+    }
+    WR32(GENI_BASE + SE_M_IRQ_CLEAR, 1);
 }
 
 static void putc_(char c)
 {
+    if (console_on) {
+        console_putc(c);
+    }
     if (log_pos < LOG_MAX) {
         WR8(LOG_ADDR + 8 + log_pos, c);
         log_pos++;

@@ -10,6 +10,7 @@ import argparse
 import concurrent.futures
 import json
 import pathlib
+import random
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,11 @@ def run_probe(name, **guest_args):
     try:
         end = guest.wait_off()
         log = guest.ram_log() if end == "off" else ""
+        serial = guest.serial_text()
         ok = end == "off" and f"PROBE PASS {name}" in log and "FAIL" not in log
+        # The RAM log restarts on a reset. The console keeps every boot.
+        if not serial.endswith(log):
+            return False, f"console and RAM log differ.\nconsole:\n{serial}\nlog:\n{log}"
         return ok, f"end: {end}\n{log}\nstderr: {guest.stderr_text()}"
     finally:
         guest.close()
@@ -62,7 +67,38 @@ def run_abl(index):
     return run_probe("abl", initrd=b"INITRD-MAGIC-OK!" + bytes(4096))
 
 
-PROBE_RUNNERS = {"smp": run_smp, "abl": run_abl}
+def run_geni(index):
+    """Plays the far end of the UART: the probe says READY-x, this answers."""
+    guest = Guest("geni", limit=30, socket_console=True)
+    rng = random.Random(index)
+    block = rng.randbytes(2000)
+    try:
+        seen = guest.expect(b"READY-HOLD\n")
+        guest.console.sendall(b"held")
+        seen = guest.expect(b"READY-POLL\n", seen)
+        guest.console.sendall(b"abcdefghij")
+        seen = guest.expect(b"READY-IRQ\n", seen)
+        for start in range(0, len(block), 300):
+            guest.console.sendall(block[start:start + 300])
+        seen = guest.expect(b"ECHO-START\n", seen)
+        while len(seen) < len(block):
+            data = guest.console.recv(65536)
+            if not data:
+                break
+            seen += data
+        echo, seen = seen[:len(block)], seen[len(block):]
+        end = guest.wait_off()
+        log = guest.ram_log() if end == "off" else ""
+        ok = (end == "off" and "PROBE PASS geni" in log and "FAIL" not in log and echo == block)
+        return ok, (f"end: {end}, echo matches: {echo == block} ({len(echo)} of {len(block)})\n"
+                    f"{log}\nstderr: {guest.stderr_text()}")
+    except OSError as err:
+        return False, f"{err}\n{guest.stderr_text()}"
+    finally:
+        guest.close()
+
+
+PROBE_RUNNERS = {"smp": run_smp, "abl": run_abl, "geni": run_geni}
 
 
 def main():
