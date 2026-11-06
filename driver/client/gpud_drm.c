@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -849,9 +850,165 @@ static int fence_to_handle(struct gdev *g, union drm_amdgpu_fence_to_handle *a)
 	return 0;
 }
 
+/*
+ * Sync files. A submit with no command buffers (vkDeviceWaitIdle and vkQueueWaitIdle make one, and so does an empty
+ * vkQueueSubmit) has RADV copy a syncobj's state by exporting it to a sync file and importing that, as it doesn't use
+ * timelines here, and reports any failure as a lost device. There are no kernel fences to put in one, so a sync file is a
+ * memfd holding what the syncobj held. Only this library's users can make sense of it: it can't be polled or passed on.
+ */
+#define SYNC_FILE_MAGIC 0x67737966
+struct sync_file {
+	uint32_t magic;
+	uint32_t signaled;
+	uint64_t fence;
+	uint64_t device;
+};
+
+/* linux/sync_file.h's SYNC_IOC_MERGE. */
+struct sync_merge_data {
+	char name[32];
+	int32_t fd2;
+	int32_t fence;
+	uint32_t flags;
+	uint32_t pad;
+};
+#define SYNC_IOC_MERGE_NR 3
+#define SYNC_IOC_MAGIC '>'
+
+static int sync_file_new(const struct sync_file *file)
+{
+	int fd = memfd_create("gpud-sync-file", MFD_CLOEXEC);
+
+	if (fd < 0)
+		return -errno;
+	if (pwrite(fd, file, sizeof(*file), 0) != sizeof(*file)) {
+		int error = errno;
+
+		close(fd);
+		return -error;
+	}
+	return fd;
+}
+
+static int sync_file_read(int fd, struct sync_file *file)
+{
+	if (pread(fd, file, sizeof(*file), 0) != sizeof(*file) || file->magic != SYNC_FILE_MAGIC)
+		return -EINVAL;
+	return 0;
+}
+
+static int syncobj_export(struct gdev *g, uint32_t handle, int *fd)
+{
+	struct sync_file file = { .magic = SYNC_FILE_MAGIC, .device = (uint64_t)(g - devs) };
+
+	pthread_mutex_lock(&g->sync_lock);
+	struct syncobj *s = syncobj_get(g, handle);
+	int r = s ? 0 : -ENOENT;
+
+	if (s && s->signaled) {
+		file.signaled = 1;
+	} else if (s && s->has_fence) {
+		file.fence = s->fence;
+	} else if (s) {
+		/* As the kernel: nothing has been submitted that would signal it. */
+		r = -EINVAL;
+	}
+	pthread_mutex_unlock(&g->sync_lock);
+	if (r)
+		return r;
+	r = sync_file_new(&file);
+	if (r < 0)
+		return r;
+	*fd = r;
+	return 0;
+}
+
+static int syncobj_import(struct gdev *g, uint32_t handle, int fd)
+{
+	struct sync_file file;
+	int r = sync_file_read(fd, &file);
+
+	if (r)
+		return r;
+	if (file.device != (uint64_t)(g - devs))
+		return -EINVAL;
+	pthread_mutex_lock(&g->sync_lock);
+	struct syncobj *s = syncobj_get(g, handle);
+
+	if (s) {
+		s->signaled = file.signaled;
+		s->has_fence = !file.signaled;
+		s->fence = file.fence;
+	}
+	pthread_cond_broadcast(&g->sync_cond);
+	pthread_mutex_unlock(&g->sync_lock);
+	return s ? 0 : -ENOENT;
+}
+
+/* The sync file that's done when both are: one fence stands for both, as they're on one ring or the older has finished. */
+static int sync_file_merge(const struct sync_file *a, const struct sync_file *b, struct sync_file *out)
+{
+	if (a->device != b->device)
+		return -EINVAL;
+	*out = *a;
+	if (a->signaled) {
+		*out = *b;
+	} else if (!b->signaled) {
+		if (GPUD_FENCE_RING(a->fence) == GPUD_FENCE_RING(b->fence)) {
+			if (GPUD_FENCE_SEQ(b->fence) > GPUD_FENCE_SEQ(a->fence))
+				out->fence = b->fence;
+		} else {
+			/* Bounded: it's on the GPU already, and the job limit is well under this. */
+			int r = fence_wait(&devs[a->device], a->fence, now_ns() + 2000000000);
+
+			if (r)
+				return r;
+			*out = *b;
+		}
+	}
+	return 0;
+}
+
+/* Whether this is SYNC_IOC_MERGE on one of this library's sync files, which it then answers: 0, or -errno. */
+static bool sync_file_ioctl(int fd, unsigned long request, void *arg, int *result)
+{
+	struct sync_file a, b, merged;
+	struct sync_merge_data *data = arg;
+
+	if (_IOC_TYPE(request) != SYNC_IOC_MAGIC || _IOC_NR(request) != SYNC_IOC_MERGE_NR || sync_file_read(fd, &a))
+		return false;
+	*result = sync_file_read(data->fd2, &b);
+	if (!*result)
+		*result = sync_file_merge(&a, &b, &merged);
+	if (!*result) {
+		int made = sync_file_new(&merged);
+
+		if (made < 0) {
+			*result = made;
+		} else {
+			data->fence = made;
+		}
+	}
+	return true;
+}
+
 static int syncobj_ioctl(struct gdev *g, unsigned long req, void *arg)
 {
 	switch (_IOC_NR(req)) {
+	case 0xc1: /* SYNCOBJ_HANDLE_TO_FD */ {
+		struct drm_syncobj_handle *h = arg;
+
+		if (h->flags != DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE)
+			break;
+		return syncobj_export(g, h->handle, &h->fd);
+	}
+	case 0xc2: /* SYNCOBJ_FD_TO_HANDLE */ {
+		struct drm_syncobj_handle *h = arg;
+
+		if (h->flags != DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE)
+			break;
+		return syncobj_import(g, h->handle, h->fd);
+	}
 	case 0xbf: /* SYNCOBJ_CREATE */ {
 		struct drm_syncobj_create *c = arg;
 
@@ -910,9 +1067,11 @@ static int syncobj_ioctl(struct gdev *g, unsigned long req, void *arg)
 		return src && dst ? 0 : -ENOENT;
 	}
 	default:
-		/* sync files and opaque fds need kernel objects; timelines are emulated by Mesa */
-		return -EOPNOTSUPP;
+		break;
 	}
+	/* Opaque fds need kernel objects; timelines are emulated by Mesa. Mesa can report this as a lost device, and nothing else. */
+	fprintf(stderr, "gpud_drm: syncobj ioctl nr %#x not supported\n", (unsigned)_IOC_NR(req));
+	return -EOPNOTSUPP;
 }
 
 /* Dispatches on the ioctl number, as the DRM core does: the encoded size and direction vary with the uapi
@@ -968,7 +1127,7 @@ static int gpud_ioctl(struct gdev *g, unsigned long req, void *arg)
 	}
 	if (nr >= 0xbf && nr <= 0xcf)
 		return syncobj_ioctl(g, DRM_IOWR(nr, char), arg);
-	LOG("ioctl %#lx (nr %#x) not supported\n", req, nr);
+	fprintf(stderr, "gpud_drm: ioctl %#lx (nr %#x) not supported\n", req, nr);
 	return -EINVAL;
 }
 
@@ -984,10 +1143,20 @@ int ioctl(int fd, ioctl_req req, ...)
 		real_ioctl = dlsym(RTLD_NEXT, "ioctl");
 	struct gdev *g = dev_of(fd);
 
-	if (!g)
-		return real_ioctl(fd, req, arg);
 	/* The request's 32 bits, without musl's int sign-extending into the DRM_IOCTL_* constants. */
 	unsigned long request = (unsigned int)req;
+
+	if (!g) {
+		int r;
+
+		if (!sync_file_ioctl(fd, request, arg, &r))
+			return real_ioctl(fd, req, arg);
+		if (r < 0) {
+			errno = -r;
+			return -1;
+		}
+		return 0;
+	}
 	/* Work on a zero-padded copy of the caller's struct, copied back up to the caller's size, as drm_ioctl does. */
 	uint64_t kbuf[64] = { 0 };
 	size_t usize = _IOC_SIZE(request);

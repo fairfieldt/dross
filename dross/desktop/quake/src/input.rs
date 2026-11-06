@@ -162,7 +162,16 @@ impl Translator {
         if let Some((from_x, from_y)) = self.pointer
             && (from_x, from_y) != (x, y)
         {
-            self.events.push_back(Event::Motion { x, y, dx: x - from_x, dy: y - from_y });
+            let (dx, dy) = (x - from_x, y - from_y);
+            // Motion the engine hasn't asked for yet adds up: it may be busy for seconds.
+            match self.events.back_mut() {
+                Some(Event::Motion { x: at_x, y: at_y, dx: total_x, dy: total_y }) => {
+                    (*at_x, *at_y) = (x, y);
+                    *total_x += dx;
+                    *total_y += dy;
+                }
+                _ => self.events.push_back(Event::Motion { x, y, dx, dy }),
+            }
         }
         self.pointer = Some((x, y));
         if down != self.down {
@@ -258,6 +267,27 @@ mod tests {
         assert_eq!(drain(&mut t), [Event::Motion { x: 103, y: 98, dx: 3, dy: -2 }]);
         t.pointer(103, 98, false);
         assert_eq!(drain(&mut t), []);
+    }
+
+    #[test]
+    fn motion_not_yet_taken_adds_up() {
+        let mut t = Translator::default();
+        t.pointer(0, 0, false);
+        for x in 1..=1000 {
+            t.pointer(x, x / 2, false);
+        }
+        assert_eq!(drain(&mut t), [Event::Motion { x: 1000, y: 500, dx: 1000, dy: 500 }]);
+        t.pointer(1001, 500, false);
+        t.wheel(1);
+        t.pointer(1002, 500, false);
+        assert_eq!(
+            drain(&mut t),
+            [
+                Event::Motion { x: 1001, y: 500, dx: 1, dy: 0 },
+                Event::Wheel(1),
+                Event::Motion { x: 1002, y: 500, dx: 1, dy: 0 }
+            ]
+        );
     }
 
     #[test]

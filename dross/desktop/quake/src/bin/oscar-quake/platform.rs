@@ -29,8 +29,19 @@ struct Platform {
 /// Any engine thread may be here. Nothing in the engine is called while this is held.
 static PLATFORM: Mutex<Option<Platform>> = Mutex::new(None);
 
+/// How often the window server is heard from, whatever the engine is doing.
+const PUMP_EVERY: Duration = Duration::from_millis(4);
+
 pub fn install(window: Window) {
     *PLATFORM.lock().unwrap() = Some(Platform { window, translator: Translator::default(), focused: true });
+    // The engine only asks for events between frames, and starting up or loading a map takes seconds. The window
+    // server disconnects a client that doesn't read, and a gamepad's sticks report all the time.
+    std::thread::spawn(|| {
+        loop {
+            with(Platform::pump);
+            std::thread::sleep(PUMP_EVERY);
+        }
+    });
 }
 
 fn with<T>(f: impl FnOnce(&mut Platform) -> T) -> T {

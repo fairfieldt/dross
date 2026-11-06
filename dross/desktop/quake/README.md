@@ -20,9 +20,9 @@ where to put it. The engine writes its configuration and saves beside the data, 
 
 Quake's DOS releases keep these files in `resource.1`, an LHA archive that `bsdtar` reads, in capitals.
 
-The Deck has no storage driver yet, so its root is in RAM and data must be sent again after a reboot:
-
-    ssh -p 2222 root@ADDRESS 'mkdir -p /root/quake/id1 && cat > /root/quake/id1/pak0.pak' < pak0.pak
+On the Deck there is no route for data yet. Its root is in RAM, where the Unix file system holds files of at most 8 MiB and
+24 MiB in all, so `pak0.pak` (18.7 MB) can't be copied in over SSH. It has no storage driver for its own disks either. For
+hardware tests, a private image can carry the data in its boot archive; keep that image out of git.
 
 ## Run
 
@@ -71,5 +71,8 @@ walking with a held key, turning with the mouse, both mouse buttons and the whee
 On 2026-11-05 all of these passed on voyage under KVM (8 vCPUs, QEMU 10.0) with the made-up pak and with the shareware 1.06
 `pak0.pak`. These are correctness checks on the CPU, and say nothing of the frame rate.
 
-RADV, gpud and the GPU window server have not run this yet. Its semaphores are the first through gpud's DRM adapter from a
-real client, and on the Deck, the launcher and the Steam button have not run on hardware.
+`oscar-vkcheck` now checks what this needs of gpud's DRM adapter on every boot of the Deck's image: empty submits, waiting for
+idle and semaphores. `driver/client/test_sync_file.c` tests the adapter's sync files on a host.
+
+The Deck has launched this on RADV, and it stopped at its first wait for idle; the fix for that hasn't run on hardware yet.
+Nothing past that point has run on a GPU.

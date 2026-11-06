@@ -816,6 +816,57 @@ impl Renderer {
     }
     /// Complete this renderer's only possible submission before releasing any
     /// imported output or Vulkan objects. A timeout retains all backing.
+    /// Checks what the window server doesn't use and other programs do: submits with no command buffers, which is what
+    /// waiting for the device to be idle makes, and semaphores. RADV turns a failure of these into a lost device.
+    pub fn check_queue_sync(&mut self) -> Result<()> {
+        self.drain()?;
+        let d = &self.device;
+        // SAFETY: objects of this device, with nothing else using its queue or `cb`, which `drain` has seen finish.
+        unsafe {
+            let wait = |fence: vk::Fence, what: &str| -> Result<()> {
+                d.wait_for_fences(&[fence], true, WAIT_NS).with_context(|| format!("{what}: fence"))?;
+                d.reset_fences(&[fence]).with_context(|| format!("{what}: reset"))
+            };
+            let semaphore = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+            let semaphores = [semaphore];
+            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+            d.begin_command_buffer(self.cb, &begin)?;
+            d.cmd_pipeline_barrier(
+                self.cb,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()],
+                &[],
+                &[],
+            );
+            d.end_command_buffer(self.cb)?;
+            let buffers = [self.cb];
+            let result = (|| -> Result<()> {
+                d.queue_submit(self.queue, &[], self.fence).context("empty submit")?;
+                wait(self.fence, "empty submit")?;
+                d.device_wait_idle().context("waiting for the device to be idle")?;
+                let signal = vk::SubmitInfo::default().command_buffers(&buffers).signal_semaphores(&semaphores);
+                let on_semaphore = vk::SubmitInfo::default().wait_semaphores(&semaphores).wait_dst_stage_mask(&stages);
+                d.queue_submit(self.queue, &[signal], vk::Fence::null()).context("signal")?;
+                d.queue_submit(self.queue, &[on_semaphore], self.fence).context("empty submit waiting")?;
+                wait(self.fence, "empty submit waiting")?;
+                let on_semaphore = on_semaphore.command_buffers(&buffers);
+                d.queue_submit(self.queue, &[signal], vk::Fence::null()).context("signal")?;
+                d.queue_submit(self.queue, &[on_semaphore], self.fence).context("submit waiting")?;
+                wait(self.fence, "submit waiting")?;
+                d.device_wait_idle().context("waiting for the device to be idle")?;
+                Ok(())
+            })();
+            if result.is_err() {
+                self.poisoned = true;
+            } else {
+                d.destroy_semaphore(semaphore, None);
+            }
+            result
+        }
+    }
     pub fn drain(&mut self) -> Result<()> {
         ensure!(!self.poisoned, "renderer completion is uncertain");
         if self.in_flight {

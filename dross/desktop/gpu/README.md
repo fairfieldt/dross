@@ -10,7 +10,8 @@ opaque window pixels, alpha-blended glyphs, clipped fills and a stippled desktop
 CPU and GPU rendering share window policy through `canvas::Painter`.
 
 Build with `./build-musl.sh`. This uses dynamic musl because Mesa libraries are
-loaded with `dlopen`. `oscar-vkcheck` tests offscreen graphics pixels; `oscar-vkdraw`
+loaded with `dlopen`. `oscar-vkcheck` tests offscreen graphics pixels, and first
+empty submits, waiting for idle and semaphores, which windowd never uses and other programs do; `oscar-vkdraw`
 is a small GPU-drawn application using the native shared-window API. It imports
 that window’s native Memory as the Vulkan transfer destination; it does not copy
 the frame through a CPU pixel buffer. `oscar-vkshare` checks 32 exact frames in an

@@ -31,6 +31,8 @@ fn main() -> Result<()> {
     let (width, height) = (640, 480);
     let mut gpu = Renderer::new(width, height, bus, library)?;
     println!("graphics device: {}", gpu.device_name);
+    gpu.check_queue_sync()?;
+    println!("ok: empty submits, waiting for idle and semaphores");
     let mut frame = Frame::new(width, height)?;
     let mut expected = Canvas::new(width, height).unwrap();
     // Exact solid/texture pixels exercise rasterization, fragment storage reads,
