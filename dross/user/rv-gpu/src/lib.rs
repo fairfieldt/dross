@@ -194,6 +194,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         (link >> 16) & 15,
         (link >> 20) & 63
     );
+    pci_broker::assign_windows(boot, &mut host);
     let count = boot.value_u64("windows").unwrap() as usize;
     let mut windows = Vec::new();
     for i in 0..count {
@@ -519,8 +520,10 @@ fn read_edid(
     // One-byte write sets the display's EDID address pointer to zero.
     args[0] = 50;
     args[1] = 1 | (0xa0 << 16) | ((line as u32) << 24);
-    i2c.execute(hardware, &mut args)
-        .expect("DDC offset command");
+    if let Err(error) = i2c.execute(hardware, &mut args) {
+        println!("rv-gpu: HDMI DDC offset failed: {error}");
+        return None;
+    }
     println!("rv-gpu: HDMI DDC offset status {}", (args[0] >> 8) & 255);
     if (args[0] >> 8) & 255 != 1 {
         return None;
@@ -529,8 +532,10 @@ fn read_edid(
     args[0] = 50;
     args[1] = (128 << 8) | (0xa0 << 16) | ((line as u32) << 24);
     let mut edid = [0; 128];
-    i2c.execute_scratch(hardware, &mut args, &mut edid)
-        .expect("DDC read command");
+    if let Err(error) = i2c.execute_scratch(hardware, &mut args, &mut edid) {
+        println!("rv-gpu: HDMI DDC read failed: {error}");
+        return None;
+    }
     println!("rv-gpu: HDMI DDC read status {}", (args[0] >> 8) & 255);
     if (args[0] >> 8) & 255 != 1 {
         return None;
