@@ -15,18 +15,34 @@ root on Linux, in a user namespace, as the baseline.
 
 ## Results
 
-`kernel-check.sh` on `voyage` under KVM, SMP 8, 32 GiB, a USB disk: all three kernels have SHA-256 `5594ffe6`.
+All three kernels have SHA-256 `5594ffe6`: Linux in the same root, dross, and dross running the kernel it built, under KVM on `voyage`
+(SMP 8, 32 GiB, a USB disk).
 
-| Built by | Time |
-|---|---|
-| Linux, same root, 8 CPUs | 12.75 s |
-| dross | 330 s |
-| dross, running the kernel it built | 307 s |
+On a Mac Pro 6,1 (`indite`), 12 CPUs, 48 GiB, a 5 Gb/s USB SSD, with the same hash:
 
-On a Mac Pro 6,1 (`indite`), 12 CPUs, 48 GiB, a 5 Gb/s USB SSD, the kernel from dross has the same hash, in 710 s from one run. Linux
-takes 47, 44 and 46 s on the same disk's files, with its caches dropped first. `results/stability/indite-selfhost-20261106/`
+| | Before | Now | Linux, same disk |
+|---|---|---|---|
+| Kernel | 710 s | 69 s | 44-47 s |
+| Hello | 39 s | 1.6 s | 2 s |
+| Cargo, no dependencies | 37 s | 1.7 s | about 0 s |
+| Proc macro | 93 s | 4.8 s | 1 s |
 
-Compare with this root, not with a host toolchain: voyage's glibc toolchain takes 6.5 s and gives other crate hashes, since
+`Now` is from two boots, with ten rounds of each small build. `Before` and `Linux` time one round, to the second.
+`results/stability/indite-selfhost-20261106/`
+
+Removing one change at a time, two boots each, gives these times, for kernel, ten hellos and ten proc macro builds:
+
+| Without | Kernel | Hello | Proc macro |
+|---|---|---|---|
+| Nothing removed | 69 s | 16 s | 48 s |
+| Kernel heap size classes | 573 s | | |
+| fsd read cache | 110 s | | |
+| Program heap size classes | 68 s | 17 s | 52 s |
+| fsd signalled clients | 68-71 s | 18 s | 56 s |
+| CRC32C instruction | 72 s | 20 s | 58 s |
+| unixd small reads | 67 s | 23 s | 57 s |
+
+The first two rows without small-build times come from a single-round test on an earlier tree: 573 s from one boot, 110 s from two.
+
+Compare with this root, not with a host toolchain: voyage's glibc toolchain takes half as long and gives other crate hashes, since
 Cargo hashes rustc's version, host included.
-
-A test that ends the machine without `sync` can lose its last writes: the build's final link was missing from the disk until `ladder.sh` synced.
