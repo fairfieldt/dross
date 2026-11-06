@@ -16,7 +16,7 @@ during this audit.
 
 ## 1. Summary
 
-Of the 206 features in sections 2 and 3: **14 Present, 41 Partial, 130 Missing, 21 N/A**, with 37 rated P0. All of Settings (section 4) is Missing on top of that.
+Of the 206 features in sections 2 and 3: **14 Present, 41 Partial, 130 Missing, 21 N/A**, with 37 rated P0. Settings (section 4) is on top of that, and is done: its table says what differs.
 
 The PoC is a good read-and-reply client for one task at a time: real Markdown, tags, tool rows, pictures, reconnect and
 catch-up. It isn't yet a place to run your work from. These findings matter most:
@@ -42,7 +42,7 @@ catch-up. It isn't yet a place to run your work from. These findings matter most
 6. **What you asked about, specifically.**
    - The **Webb tab** is a section holding the resident agent's own transcript with a message box, a Start state, and an
      unread count from the server, plus **Notes** and **Scouts** nested under it. See section 3.
-   - **Settings** has nine pages and two commands. Nothing exists on Oscar. See section 4.
+   - **Settings** has nine pages and two commands. Oscar has eight pages and no commands. See section 4.
    - **Filtering and grouping** is six groups, eight match clauses, and a hierarchy pass that promotes parents. Exact
      rules and test vectors are in section 5.
 7. **The toolkit gap is mostly `List`, not new widgets.** The sidebar, task list, inbox, files, notes, scouts and settings
@@ -277,14 +277,14 @@ Everything here is `web:` code in Windows's WebView2.
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
 | Sign-in | System browser, PKCE, `webb3://signed-in`, `POST /auth/app/token` (W:Platform/BrowserSignIn.cs) | **N/A**: no browser. Device key from a boot grant (D:bin/oscar-webb3.rs:93) | L1 in section 7 | | |
-| Sign-out | Confirm; `DELETE /api/devices/{id}`; `POST /api/logout`; clear (W:App.xaml.cs:130-151) | **N/A** today: `/api/logout` would revoke the only key and nothing on the machine can make another | Key entry first | P2 | S |
+| Sign-out | Confirm; `DELETE /api/devices/{id}`; `POST /api/logout`; clear (W:App.xaml.cs:130-151) | **N/A**: `/api/logout` would revoke the boot key and nothing on the machine can make another. A pasted key can be forgotten, on Servers, and stays good on the server | | | |
 | Key rejected | Only a 401 signs out (W:WebbClient.cs:115-122) | **Present**: a 401 signs out; a 403 says the request was refused, and a stream goes on being retried (D:http.rs, net.rs) | None; a 403 isn't a signed-out key | P1 | S |
-| Credential store | DPAPI per server | **N/A**: DPAPI; key is an init-time memory object | | | |
-| Server profiles | Saved list, Switch, Add, Remove; each with its own token, install id, seen map, section (W:ServerProfiles.cs, Core/ServerProfiles.cs) | **Missing**: one server from a boot value | Files grant, key storage | P2 | M |
+| Credential store | DPAPI per server | **N/A**: DPAPI. The boot key is an init-time memory object, and a pasted key is a plain file under the program's `files` grant, as the boot key is on the disk | | | |
+| Server profiles | Saved list, Switch, Add, Remove; each with its own token, install id, seen map, section (W:ServerProfiles.cs, Core/ServerProfiles.cs) | **Present**: the boot server, and others by a pasted key in `.webb3/servers.json`; drafts and so on are per server (D:servers.rs, window/settings/servers.rs). No install id, as there's no device registration | | P2 | M |
 | Device registration | `POST /api/devices` once per launch and on change (W:App.xaml.cs:105-129) | **Missing** | Server rejects any platform but `ios`,`mac`,`windows`,`web` (srv:notify.rs:550) | P2 | S |
 | Presence | `PUT /api/presence {deviceId,conn,state,items,idle,locked}`, 1 s debounce, heartbeat from the reply, `closing` on exit; only rows actually on screen (W:Presence.cs, Core/Notifications.cs:55-62) | **Missing** | `deviceId` may be omitted, as a browser tab does (srv:alerts.rs:804-807); visible rows (T1) | P1 | M |
 | Native notifications | `/api/events?list=1&device=&conn=` carries `notify`, `withdraw`, `notifications`; toasts tagged by key; `POST /api/notifications/displayed` (W:Webb.Windows/Notifications.cs, Core/Notifications.cs) | **N/A**: no notification service on Oscar. The Inbox count and list cover it. An in-window strip is possible; not needed for parity | | P2 | M |
-| Quiet hours | Server setting; see Devices in section 4 | **Missing** | Section 4 | P2 | S |
+| Quiet hours | Server setting; see Devices in section 4 | **Present**: section 4.3 | | P2 | S |
 | Tray, taskbar badge | Win32 tray with count; close to tray (W:NativeTray.cs, Notifications.cs:107-115) | **N/A**: no tray or dock badge in windowd | | | |
 | Single instance, protocol activation | (W:App.xaml.cs:254-263) | **N/A**: the launcher starts programs; `open=<number>` covers one deep link (D:bin/oscar-webb3.rs:97, 145-155) | | | |
 | Calls | Call Webb, call bar, mute, mini window, WebRTC in a hidden WebView2 (W:Platform/NativeCallService.cs, SettingsViews.cs:246-276) | **N/A**: no WebRTC or browser; apps have no audio path | | | |
@@ -493,25 +493,26 @@ Windows has one settings section: a list of nine pages and two commands on the l
 page, per-page scroll and unsaved edits while you move around, and clears everything on an account change
 (docs/windows-settings-parity.md:59-68). Esc and Back walk an internal history (W:SettingsViews.cs:139-148).
 
-Every page is **Missing** on Oscar. Oscar has no settings section, and only the device key and server come from boot values.
+On Oscar the list is beside the page, in Windows's order, without About (it's in This device) or the two commands. `#/settings` opens Machines at
+any width. Each page has its own place to scroll and keeps what's typed while you move around, but for Auth keys and a key on Servers (D:window/settings/).
 
 **Priorities at a glance.** By your definition, none of it is P0: daily task work doesn't depend on it, because these are
 server settings other clients can change. The exception is reading the Webb display setting, which section 3 counts
 as P0. The page shell, Machines and Webb are the P1s.
 
-| Page | Route | Pri | Size | Key toolkit needs |
-|---|---|---|---|---|
-| Shell: list, detail, back | `#/settings` | P1 | S | T1 |
-| Servers | `#/settings/servers` | P2 | M | T5, L1, L2 |
-| Machines | `#/machines`, `#/add/<code>` | P1 | L | T2, T6, T11, T18 |
-| Devices | `#/phone` | P2 | M | T4, T17 |
-| Webb | `#/settings/webb` | P1 | S | T2 |
-| Calls | `#/settings/calls` | P2 | S | T2, T4 |
-| Connect | `#/connect` | P2 | M | T2 |
-| Auth keys | `#/settings/auth-keys` | P2 | M | T5 secret |
-| This device | `#/settings/device` | P2 | S | T2 |
-| About and updates | `#/settings/about` | P2 | S | None |
-| Sign out, Exit | list rows | P2 | S | T6 |
+| Page | Route | Dross | Pri | Size | Key toolkit needs |
+|---|---|---|---|---|---|
+| Shell: list, detail, back | `#/settings` | **Present**. Esc only leaves `#/add/<code>`; Alt+Left and Alt+Right are the window's history | P1 | S | T1 |
+| Servers | `#/settings/servers` | **Present**, with a pasted key instead of a sign-in | P2 | M | T5, L1, L2 |
+| Machines | `#/machines`, `#/add/<code>` | **Present**. Remove: the server has no route for it, nor does any client offer it | P1 | L | T2, T6, T11, T18 |
+| Devices | `#/phone` | **Present**. Never sends a time zone | P2 | M | T4, T17 |
+| Webb | `#/settings/webb` | **Present**. The Webb section reads it through `Shared::webb_display` | P1 | S | T2 |
+| Calls | `#/settings/calls` | **Present**: preferences for the phone | P2 | S | T2, T4 |
+| Connect | `#/connect` | **Present** | P2 | M | T2 |
+| Auth keys | `#/settings/auth-keys` | **Present** | P2 | M | T5 secret |
+| This device | `#/settings/device` | **Present**, small: see 4.8 | P2 | S | T2 |
+| About and updates | `#/settings/about` | **Present**: opens This device, with the version | P2 | S | None |
+| Sign out, Exit | list rows | **N/A**: see 4.10 | P2 | S | T6 |
 
 ### 4.1 Servers (W:SettingsServers.cs, ServerProfiles.cs)
 
@@ -525,9 +526,9 @@ Local only. For each saved server, a card titled with the origin:
 Validation is HTTPS origin only: "Enter an HTTPS server address." or "Use only the server address: https://…" (W:Platform/ServerOrigin.cs:26-42).
 Switching stops services, clears section views and restarts on the new client. Drafts stay on disk, keyed by origin.
 
-**On Oscar:** the key and server are boot values (D:bin/oscar-webb3.rs:93-94). This page needs somewhere to keep keys and a way
-to enter them (L1, L2). Note the existing `webb3-at` value, the connect address that differs from the server name, has no
-Windows equivalent and would be per profile. Allowing HTTP is a current Oscar feature (no `ca` grant) that Windows forbids.
+**On Oscar:** the boot server is always listed and can't be removed. Others have an address and a pasted key, kept in `.webb3/servers.json` (D:servers.rs). Adding one
+goes there, and the program builds the window anew for it (D:bin/oscar-webb3.rs). A pasted key is HTTPS only, and needs the `ca` grant; only the boot server can be HTTP or use `webb3-at`. Remove forgets the key
+without `POST /api/logout`, since the same key may be in use elsewhere. A key pasted for the boot server goes in front of the boot key until it's removed.
 
 ### 4.2 Machines (W:SettingsPages.cs:37-229)
 
@@ -556,7 +557,8 @@ Machine, Status, Harnesses / capabilities, Actions.
 (with "Connect the machine again for a new one."). A 404 says "No machine is asking to be added with this link." A link back to Machines.
 
 **On Oscar:** the Windows download link and `curl` commands are copyable text; nothing here needs a browser. A color
-picker isn't justified: preset swatches and a hex field cover the same choices (T18).
+picker isn't justified: preset swatches and a hex field cover the same choices (T18). The list comes before the instructions, so that a machine asking to be added is seen first, and
+below 420 pixels a row's cells stack. The server has no route to remove a machine, so Hide by default is as far as it goes.
 
 ### 4.3 Devices, route `#/phone` (W:SettingsPages.cs:231-309)
 
@@ -579,7 +581,8 @@ picker isn't justified: preset swatches and a hex field cover the same choices (
 `delaySeconds` isn't editable, only preserved. Refresh button.
 
 **On Oscar:** this page manages other devices, so it works without Oscar being a notification target. The zone is the catch: Oscar
-has no time zone source (L4), so saving must not overwrite `timezone` unless the user chooses one. Show the server's value and leave it.
+has no time zone source (L4), so saving must not overwrite `timezone` unless the user chooses one. It shows the server's value and leaves it. From and to are selects of each half hour, plus Off and any other time the server has.
+The server needs both or neither, and says so.
 
 ### 4.4 Webb (W:SettingsPages.cs:12-35, Core/Settings.cs:29-81)
 
@@ -618,7 +621,7 @@ Rules, easy to get wrong (docs/windows-settings-parity.md:44-49):
   - Fast mode toggle, "Priority processing, at twice the token price."
 - "Changes apply from the next call." `lastError.message`. Refresh.
 
-**On Oscar:** calls can't be made here, but this setting decides how calls behave on the user's phone. Keep as P2; the page works without audio.
+**On Oscar:** calls can't be made here, but this setting decides how calls behave on the user's phone. The page says so, and works without audio.
 
 ### 4.6 Connect (W:SettingsPages.cs:311-375)
 
@@ -660,7 +663,8 @@ Rules:
 - `storageAvailable == false`: "Saving auth keys isn't available on this server." Fields disabled.
 - **The page is discarded when you leave it**, and fields are cleared (W:SettingsViews.cs:149-154, SettingsAuthKeys.cs:10-16, 110-116). No draft of a credential survives navigation.
 
-**On Oscar:** the masked field must refuse copy and keep no undo history. The JSON paste needs the paste hook (T5).
+**On Oscar:** the masked field refuses copy and keeps no undo history, and the JSON paste uses `paste_to_program` (T5). A plain HTTP server is refused before anything is sent, with its own message. 401 says the device key wasn't accepted, as there's no signing in again here.
+Windows shows local time for an expiry; Oscar shows UTC, labeled.
 
 ### 4.8 This device (W:SettingsDevice.cs:10-67)
 
@@ -675,7 +679,8 @@ Rules:
 | Calls | Availability line | **N/A**: no calls here |
 | Keyboard | Help text, stale (summary) | Write a correct one for Oscar's keys, or omit |
 
-Most of this page has no meaning on Oscar. A short Oscar version would carry the server name and perhaps the keyboard list. It may not be worth a page.
+Most of this page has no meaning on Oscar. **Decision: it's a page**, with the server, the version and the keys that work, because those have nowhere else to go, and it takes About with it. It has nothing to change.
+Language isn't on it: it's fixed at the start of the program, by the machine, and only English is translated, so a line would only say what the page's own words show. The keyboard layout is the session's, which a program can't read. The link to Devices is left out, as Devices is in the same list.
 
 ### 4.9 About and updates (W:SettingsDevice.cs:69-121)
 
@@ -684,13 +689,15 @@ and Exit: `tools/ship.py` updates Oscar. Oscar's client has no version constant 
 
 ### 4.10 Rows outside the pages
 
-- **Sign out** (W:SettingsViews.cs:233-244): refused during a call; confirm "Sign out of webb3 on this device?" "Your drafts will stay on this device. You can sign in again in your browser."; saves drafts first.
-- **Exit Webb**: quits.
+- **Sign out** (W:SettingsViews.cs:233-244): refused during a call; confirm "Sign out of webb3 on this device?" "Your drafts will stay on this device. You can sign in again in your browser."; saves drafts first. **N/A** on Oscar (L1).
+- **Exit Webb**: quits. **N/A** on Oscar: Windows needs it for the tray, and here the window's close box quits.
 
 ### 4.11 Live refresh for settings
 
 `settings`, `opened`, `resync` reload Webb, Calls and Devices. `machine`, `opened`, `resync` reload Machines (W:SettingsViews.cs:171-181).
 Settings invalidations never rebuild an editor, so a half-typed field survives.
+
+**On Oscar:** a page reloads when it's opened, and while it's showing. `webb-read` reloads nothing here. A reload doesn't hold the controls, as only a write does, so it can't take the keyboard from a field.
 
 ## 5. Task filtering and grouping
 
@@ -1329,7 +1336,7 @@ Required behavior, each tied to a Windows rule:
 
 | Id | Limit | Effect | Options |
 |---|---|---|---|
-| **L1** | **No browser sign-in** | `/auth/app` needs a browser and `webb3://`. The key is `webb3_session`, delivered at boot as `/root/.oscar/webb3-key` (`oscar/desktop-indite.conf`, `tools/ship.py`). So no sign-in page, no sign-out, one account | Keep the boot key. For several servers: a page to paste a key, stored under L2. A device-code flow would be a server change. Calling `/api/logout` would kill the only key: don't offer Sign out until there's a way back |
+| **L1** | **No browser sign-in** | `/auth/app` needs a browser and `webb3://`. The key is `webb3_session`, delivered at boot as `/root/.oscar/webb3-key` (`oscar/desktop-indite.conf`, `tools/ship.py`). So no sign-in page and no sign-out | The boot key stays. **Done:** Settings > Servers takes a pasted key, stored under L2. A device-code flow would be a server change. Calling `/api/logout` would kill the only key, so Sign out isn't offered |
 | **L2** | **Done:** a program can have `files` and `network` | `oscar/apps.conf`'s column can say `files,network`, and webb3 does. It keeps drafts, preferences, the last section and the seen map under `.webb3/SERVER` in its `files` directory (D:store.rs, bin/oscar-webb3.rs) | Downloads and attachments can use `files` too. An older launcher leaves out a line it can't read, so `tools/ship.py --apps` sends a new one along |
 | **L3** | **HTTP bodies are buffered** | `Expect::File` collects into a `Vec` with a limit; 16 MiB for images, 32 MiB for JSON (D:http.rs:8, 165-171). Files go up to 2 GiB (docs/files.md:50) | A streaming read to a file, with progress. SHA-256 check needs a hash; see section 9 |
 | **L4** | **No time zone or date formatting** | `oscar-intl` has plurals and numbers, not dates (`msgc/src/lib.rs:14`, `intl/src/lib.rs`). The wall clock is `%epoch` plus uptime, and is only stored with a `ca` grant (D:bin/oscar-webb3.rs:54) | Age labels work from the clock: "5m", "2h", "3d", as `ago` does. Clock times ("3:04 PM", "Waiting until") need a zone: use UTC labeled as such, a boot value, or take `timezone` from `/api/settings/notify` plus tz data. Decide before writing `When` |
@@ -1386,7 +1393,7 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 1. **Filter on the server or locally?** Windows filters text and machine locally, which misses hidden machines and anything past 200 rows. The web sends them to the server. Recommended: as the web (5.3).
 2. **Show empty group headers?** Windows always shows Needs you, Working, Stopped and Done, even at 0. The web hides empties. On an 800×640 window, hiding them reads better. Section 5.7 lists the other differences.
 3. **Which time for `When`?** See L4.
-4. **Is Settings > This device worth a page on Oscar?** See 4.8.
+4. **Is Settings > This device worth a page on Oscar?** Yes, small. See 4.8.
 5. **Windows's copy.** Several strings fail your UI copy rules or mention Windows. This report quotes them as the source's words, not as text to ship.
 
 **Not confirmed.**
