@@ -69,7 +69,7 @@ def main():
     saved = args.evidence / "blocks-before.bin"
 
     def jtag(script):
-        subprocess.run(["openocd", "-f", str(config), "-c", script], check=True, timeout=600,
+        subprocess.run(["openocd", "-f", str(config), "-c", script], check=True, timeout=120,
                        stdout=debug, stderr=subprocess.STDOUT)
 
     def monitor(action):

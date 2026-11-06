@@ -29,8 +29,8 @@ CARD_LBA = 62000000
 CARD_END = 62200000
 BLOCK = 512
 # Written by rv64/uboot/install.py; update when installing a new build.
-UBOOT_SIZE = 0
-UBOOT_CRC32 = 0
+UBOOT_SIZE = 487517
+UBOOT_CRC32 = 0x64f9fd8b
 
 UBOOT_LOAD = 0x84000000
 # Stock U-Boot's control FDT, moved out of the way of the new U-Boot's relocation.
@@ -38,8 +38,9 @@ FIRMWARE_FDT = 0x8a000000
 FIRMWARE_FDT_SIZE = 0x20000
 BANNER = b"U-Boot 2026.10-dross-netboot"
 
-# results/rv64-netboot-20261106/ has the window comparison.
-TFTP_WINDOW = 32
+# 256 MiB took 2.76 s at window 64, 2.99 s at 32, and 4.91 s by HTTP with U-Boot's
+# wget (results/rv64-netboot-20261106/probe2.log). 64 is serve.py's limit.
+TFTP_WINDOW = 64
 FDT_ROOM = 4096
 SEED_SIZE = 32
 
@@ -273,5 +274,8 @@ def install_seed(console, dtb):
         seed[:] = bytes(len(seed))
         if reply is not None:
             reply[:] = bytes(len(reply))
-    # The last command stays in U-Boot's line buffer: overwrite it.
+    # The fdt command's static buffer and U-Boot's line buffer keep the last value:
+    # overwrite both. results/rv64-netboot-20261106/ has the memory search showing this.
+    console.command(seed_command(bytes(SEED_SIZE)).replace("rng-seed", "scrub"))
+    console.command("fdt rm /chosen scrub")
     console.command("echo " + "0" * len(seed_command(seed)))
