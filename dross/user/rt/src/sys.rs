@@ -106,7 +106,7 @@ pub fn account_create(system: Handle, limit: u64) -> Result<Handle> {
     syscall(n::ACCOUNT_CREATE, [system.0 as u64, limit, 0, 0, 0, 0]).map(|h| Handle(h as u32))
 }
 
-/// Charged backing bytes, peak bytes, limit. Handle 0 queries this process's default account.
+/// Derive a backing budget. Parent 0 means this process's own default account.
 pub fn account_child(parent: Handle, limit: u64) -> Result<Handle> {
     syscall(n::ACCOUNT_CHILD, [parent.0 as u64, limit, 0, 0, 0, 0]).map(|h| Handle(h as u32))
 }
@@ -367,3 +367,33 @@ pub fn spawn_linux_served(endpoint: Handle, image: Handle, argv: &[&str], envp: 
         envp: envp.as_ptr() as u64, envp_bytes: envp.len() as u64, bootstrap: bootstrap.map_or(0, |h| h.0 as u64) };
     syscall(n::SPAWN_LINUX_SERVED, [endpoint.0 as u64, &args as *const _ as u64, account.map_or(0, |h| h.0 as u64), 0, 0, 0]).map(|h| Handle(h as u32))
 }
+
+/// Construct an address space; executable loading belongs to its supervisor.
+pub fn process_create(account: Option<Handle>, endpoint: Option<Handle>, name: &str, bootstrap: Option<Handle>) -> Result<Handle> {
+    syscall(n::PROCESS_CREATE, [account.map_or(0,|h|h.0 as u64), endpoint.map_or(0,|h|h.0 as u64), name.as_ptr() as u64, name.len() as u64, bootstrap.map_or(0,|h|h.0 as u64), 0]).map(|h|Handle(h as u32))
+}
+pub fn process_map(process: Handle, memory: Handle, mapping: dross_abi::task::Map) -> Result<u64> {
+    syscall(n::PROCESS_MAP, [process.0 as u64, memory.0 as u64, &mapping as *const _ as u64, 0, 0, 0])
+}
+pub fn process_start(process: Handle, entry: u64, stack: u64, tls: u64, cpu: u64) -> Result<Handle> {
+    syscall(n::PROCESS_START, [process.0 as u64, entry, stack, tls, cpu, 0]).map(|h|Handle(h as u32))
+}
+
+pub fn thread_self() -> u64 { syscall(n::THREAD_SELF, [0; 6]).expect("native thread identity") }
+pub fn process_terminate(process: Handle, code: i64) -> Result<()> { syscall(n::PROCESS_TERMINATE, [process.0 as u64, code as u64, 0, 0, 0, 0]).map(|_|()) }
+pub fn thread_terminate(thread: Handle) -> Result<()> { syscall(n::THREAD_TERMINATE, [thread.0 as u64, 0, 0, 0, 0, 0]).map(|_|()) }
+pub fn process_info(process: Handle) -> Result<dross_abi::task::Info> {
+    let mut info = dross_abi::task::Info::default(); syscall(n::PROCESS_INFO, [process.0 as u64, &mut info as *mut _ as u64, 0, 0, 0, 0])?; Ok(info)
+}
+pub fn process_vm(process: Handle, operation: u64, address: u64, length: u64, flags: u64) -> Result<u64> { syscall(n::PROCESS_VM, [process.0 as u64, operation, address, length, flags, 0]) }
+pub fn process_start_context(process: Handle, context: &dross_abi::task::Context, cpu: u64) -> Result<Handle> {
+    syscall(n::PROCESS_START_CONTEXT, [process.0 as u64, context as *const _ as u64, cpu, 0, 0, 0]).map(|h|Handle(h as u32))
+}
+
+pub fn process_copy_space(source: Handle, target: Handle, shared: bool) -> Result<()> { syscall(n::PROCESS_COPY_SPACE, [source.0 as u64, target.0 as u64, shared as u64, 0, 0, 0]).map(|_|()) }
+pub fn process_start_snapshot(process: Handle, snapshot: Handle, context: &dross_abi::task::Context) -> Result<Handle> { syscall(n::PROCESS_START_SNAPSHOT, [process.0 as u64, snapshot.0 as u64, context as *const _ as u64, 0, 0, 0]).map(|h|Handle(h as u32)) }
+pub fn thread_interrupt(thread: Handle) -> Result<()> { syscall(n::THREAD_INTERRUPT, [thread.0 as u64, 0, 0, 0, 0, 0]).map(|_|()) }
+
+/// Low-level native escape for system services implementing typed capability protocols.
+#[doc(hidden)]
+pub fn raw(number: u64, arguments: [u64; 6]) -> Result<u64> { syscall(number, arguments) }

@@ -5,10 +5,25 @@ static long call(U n, U a, U b, U c, U d, U e, U f) {
     __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
     return ret;
 }
-static void quit(int code) { call(231, code, 0, 0, 0, 0, 0); for (;;) {} }
+static void quit(int code) { call(231, code, 0, 0, 0, 0, 0); call(0x40000001, code, 0, 0, 0, 0, 0); for (;;) {} }
 #define CHECK(x) do { if (!(x)) quit(__LINE__); } while (0)
+static void after_interrupt(void) {
+    U value; __asm__ volatile("movq %%xmm15, %0" : "=r"(value));
+    CHECK(value == 0x123456789abcdef0UL); call(0x40000001, 0, 0, 0, 0, 0, 0); for (;;) {}
+}
 void entry(U *stack) {
     char **argv = (char **)(stack + 1);
+    if (stack[0] > 1 && (argv[1][0] == 'r' || argv[1][0] == 'b')) {
+        long result = call(1002, argv[1][0] == 'b', 0, 0, 0, 0, 0);
+        CHECK(argv[1][0] == 'b' && result == -5); quit(0);
+    }
+    if (stack[0] > 1 && argv[1][0] == 'j') {
+        U value = 0x123456789abcdef0UL;
+        __asm__ volatile("movq %0, %%xmm15" : : "r"(value) : "xmm15");
+        CHECK(call(1001, (U)after_interrupt, 0, 0, 0, 0, 0) == 0);
+        __asm__ volatile("1: pause; jmp 1b" ::: "memory");
+        quit(100);
+    }
     if (stack[0] > 1 && argv[1][0] == 'c') {
         U data = 0x12345678; CHECK(call(1000, (U)&data, 0, 0, 0, 0, 0) == 0); CHECK(data == 0xabcdef); quit(0);
     }

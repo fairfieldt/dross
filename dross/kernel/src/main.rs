@@ -8,6 +8,7 @@ extern crate alloc;
 mod account;
 mod apic;
 mod cpu;
+mod control;
 mod events;
 mod fbcon;
 mod firmware;
@@ -17,7 +18,8 @@ mod interrupts;
 mod iommu;
 mod ipc;
 mod irq;
-mod linux;
+mod supervisor;
+mod random;
 mod log;
 mod mem;
 mod memory;
@@ -80,11 +82,7 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
     #[cfg(feature = "audit-test")]
     paging::audit_test();
     #[cfg(feature = "audit-test")]
-    { heap::audit_test(); mem::audit_test(); account::audit_test(); process::audit_prepare(); sched::audit_test(); park::audit_test(); linux::audit_socket_cycles(); events::audit_lifetimes(); }
-    #[cfg(all(feature = "audit-test", feature = "unix"))]
-    linux::unix::vfs::audit_content_cache();
-    #[cfg(all(feature = "audit-test", feature = "unix"))]
-    linux::unix::vfs::audit_boot_files();
+    { heap::audit_test(); mem::audit_test(); account::audit_test(); process::audit_prepare(); memory::audit_test(); ipc::audit_test(); sched::audit_test(); park::audit_test(); events::audit_lifetimes(); }
     #[cfg(feature = "audit-test")]
     object::audit_test();
     iommu::init(&acpi);
@@ -103,16 +101,8 @@ pub extern "sysv64" fn kernel_entry(info: &'static BootInfo) -> ! {
         time::tsc_hz() / 1_000 % 1_000,
         time::ms_since(info.tsc_at_entry)
     );
-    // Linux programs' files: the rootfs module and the firmware tables.
-    // The kernel's own directories exist with or without an archive: a root on disk needs none.
-    #[cfg(feature = "unix")]
-    linux::unix::vfs::init();
-    if let Some(m) = info.modules().iter().find(|m| m.name() == "rootfs.tar") {
-        // SAFETY: the loader's module pages, which are never freed.
-        linux::init_rootfs(unsafe { core::slice::from_raw_parts(mem::virt(m.phys) as *const u8, m.size as usize) });
-    }
     for t in [&Some(acpi.madt), &acpi.hpet, &acpi.mcfg, &acpi.dmar, &acpi.ivrs, &acpi.fadt, &acpi.dsdt, &acpi.vfct].into_iter().flatten() {
-        linux::publish_table(core::str::from_utf8(&t.header.signature).unwrap_or("?"), t.bytes);
+        supervisor::remember_table(core::str::from_utf8(&t.header.signature).unwrap_or("?"), t.bytes);
     }
     start_init(info, &acpi);
     sched::idle()
@@ -125,8 +115,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         println!("no init module: nothing to run");
         qemu::exit(false);
     };
-    #[cfg(feature = "unix")]
-    linux::unix::entropy::initialize(info.modules().iter().find(|m| m.name() == "entropy.seed").map(|m| Memory::module(m.phys, m.size)));
+    random::initialize(info.modules().iter().find(|m| m.name() == "entropy.seed").map(|m| Memory::module(m.phys, m.size)));
     let image = Memory::module(m.phys, m.size);
     let (mine, theirs) = ChannelEnd::pair();
     let mut text = alloc::string::String::new();
@@ -145,7 +134,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         text.push('\n');
         handles.push(Entry::new(o));
     };
-    for m in info.modules().iter().filter(|m| m.name() != "init" && m.name() != "rootfs.tar") {
+    for m in info.modules().iter().filter(|m| m.name() != "init") {
         add(&alloc::format!("module/{}", m.name()), Object::Memory(Arc::new(Memory::module(m.phys, m.size))), &mut text);
     }
     for (name, kind, size) in [
@@ -159,7 +148,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
     }
     // Give the platform service actual firmware tables, with page-rounded
     // mappings and exact subrange metadata. Avoid exposing unrelated RAM.
-    let module_handles=info.modules().iter().filter(|m|m.name()!="init" && m.name()!="rootfs.tar").count();
+    let module_handles=info.modules().iter().filter(|m|m.name()!="init").count();
     let f=info.framebuffer;
     let display_handle=usize::from(f.base!=0 && f.width!=0 && f.base%4096==0);
     let table_budget=dross_abi::MSG_HANDLES.saturating_sub(module_handles+5+display_handle);
@@ -182,7 +171,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         add("display", Object::Memory(Arc::new(Memory::display(fb.base, fb.size.next_multiple_of(4096)))), &mut text);
         text.push_str(&alloc::format!("display-width {}\ndisplay-height {}\ndisplay-stride {}\ndisplay-format {format}\n", fb.width, fb.height, fb.stride));
     }
-    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\nboot-epoch {}\npm-wake-vector {:#x}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8, linux::set_clock(),pm::wake_vector_address().unwrap_or(0)));
+    text.push_str(&alloc::format!("rsdp {:#x}\ncpus {}\nhypervisor {}\nboot-epoch {}\npm-wake-vector {:#x}\n", info.rsdp, smp::online(), cpu::Features::detect().hypervisor as u8, time::set_clock(),pm::wake_vector_address().unwrap_or(0)));
     if let Some(r) = acpi.mcfg.as_ref().and_then(|t| ::acpi::mcfg::ranges(t).ok()).and_then(|mut r| r.next()) {
         text.push_str(&alloc::format!("ecam {:#x}\necam-buses {} {}\n", r.base, r.start_bus, r.end_bus));
     }

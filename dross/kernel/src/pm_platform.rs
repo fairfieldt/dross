@@ -858,7 +858,7 @@ fn system_suspend_with(
         // acpid owns this RTC exclusively and is paused across the syscall.
         // Keep monotonic time excluding S3, but resync wall time from battery
         // time before other CPUs can observe a stale Unix epoch.
-        crate::linux::set_clock();
+        crate::time::set_clock();
     }
     if resumed {
         if let Err(error) = unsafe { pm::resume_aps(time::now_ns() + 5_000_000_000) } {

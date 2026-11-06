@@ -10,7 +10,7 @@ PROFILE=${PROFILE:-debug}
 flag=""
 [ "$PROFILE" = release ] && flag=--release
 cargo build -p dross-boot --target x86_64-unknown-uefi $flag
-# KERNEL_FEATURES=unix builds the kernel with the Unix subsystem (unix/README.md).
+# Unix policy runs in the unixd module; KERNEL_FEATURES selects optional kernel diagnostics.
 cargo build -p dross --target x86_64-unknown-none $flag ${KERNEL_FEATURES:+--features dross/$KERNEL_FEATURES}
 cargo build -p init -p selftest -p pcid -p edutest -p usbd -p fsd -p dross-serviced -p dross-unixd --target x86_64-unknown-none $flag
 # This native C fixture checks the public protocol without a Rust runtime.

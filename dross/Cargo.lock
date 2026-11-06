@@ -175,7 +175,9 @@ dependencies = [
 name = "dross-unixd"
 version = "0.1.0"
 dependencies = [
+ "dross-abi",
  "dross-rt",
+ "spin",
 ]
 
 [[package]]
@@ -280,6 +282,7 @@ name = "personality-test"
 version = "0.1.0"
 dependencies = [
  "dross-rt",
+ "dross-unixd",
 ]
 
 [[package]]

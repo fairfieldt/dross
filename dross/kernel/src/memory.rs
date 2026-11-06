@@ -1,34 +1,37 @@
 //! Memory objects: frames a process can map and hand to devices. Anonymous memory is pinned and zeroed when
 //! created (no paging, no lazy allocation); device memory is a physical range outside RAM, mapped uncached.
 
-use alloc::vec::Vec;
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering};
 use crate::account::{Account, Charge};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use dross_abi::Error;
 
 use crate::mem;
 
 const PAGE: u64 = 4096;
+const MAX_VIEW_DEPTH: u8 = 16;
+const VIEW_METADATA: u64 = 256;
 /// Long allocations take interrupts every 2 MiB, about 200 us of zeroing.
 const WINDOW_PAGES: usize = 512;
 
 enum Kind {
     /// Owned frames, one per page.
     Pages(Vec<u64>),
+    Slice(Arc<Memory>, u64),
     /// Linux anonymous ranges: independent page ownership permits partial unmap.
     SharedPages(Vec<PageRef>),
     /// Owned contiguous frames.
     Contiguous(u64),
-    /// Frames the kernel doesn't own (boot modules): never freed.
+    /// Immutable boot module frames, pinned for the machine lifetime.
+    Module(u64),
+    /// Firmware frames that the kernel does not own.
     Borrowed(u64),
     /// A device's registers or other non-RAM range.
     Device(u64),
     /// A file on a writable mount: the server's memory objects, end to end. The file keeps them alive.
-    #[cfg(feature = "unix")]
     View(Vec<Arc<Memory>>),
     /// Frames that come from a pager as they are touched, and stay until the memory goes.
-    #[cfg(feature = "unix")]
     Paged(Paged),
     /// The firmware's framebuffer: mapped with the caching the firmware's MTRRs give it (write-combining on the
     /// Mac Pro), and while mapped anywhere the kernel log stays off it (`fbcon::Claim`).
@@ -36,7 +39,6 @@ enum Kind {
 }
 
 /// Memory filled on demand. A frame is published once, with its contents, so a nonzero entry never changes.
-#[cfg(feature = "unix")]
 struct Paged {
     frames: Vec<core::sync::atomic::AtomicU64>,
     /// A bit per cluster: asked of the pager and not yet answered; and answered with a failure.
@@ -48,61 +50,71 @@ struct Paged {
     answered: crate::sched::WaitCell<()>,
 }
 /// Frames not yet part of any memory: an entry is zeroed when it is used.
-#[cfg(feature = "unix")]
 pub struct SupplyFrames(Vec<core::sync::atomic::AtomicU64>);
-#[cfg(feature = "unix")]
 impl Drop for SupplyFrames {
     fn drop(&mut self) {
         for frame in &self.0 {
             let phys = frame.load(Ordering::Relaxed);
-            if phys != 0 { mem::free_phys(phys, 1); }
+            if phys != 0 {
+                mem::free_phys(phys, 1);
+            }
         }
     }
 }
-#[cfg(feature = "unix")]
 const CLUSTER_PAGES: usize = (dross_abi::PAGER_CLUSTER / PAGE) as usize;
-#[cfg(feature = "unix")]
 impl Paged {
     fn load(&self, page: usize) -> Result<(), Error> {
         let cluster = page / CLUSTER_PAGES;
         let (word, bit) = (cluster / 64, 1u64 << (cluster % 64));
         loop {
-            if self.frames[page].load(Ordering::Acquire) != 0 { return Ok(()); }
+            if self.frames[page].load(Ordering::Acquire) != 0 {
+                return Ok(());
+            }
             if self.requested[word].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
                 self.failed[word].fetch_and(!bit, Ordering::AcqRel);
                 let mut request = Vec::new();
                 request.try_reserve_exact(16).map_err(|_| Error::NoMemory)?;
                 request.extend_from_slice(&self.id.to_le_bytes());
                 request.extend_from_slice(&(cluster as u64).to_le_bytes());
-                if let Err((e, _)) = self.pager.write(crate::ipc::Message::new(request, Vec::new())) {
+                if let Err((e, _)) = self
+                    .pager
+                    .write(crate::ipc::Message::new(request, Vec::new()))
+                {
                     self.requested[word].fetch_and(!bit, Ordering::AcqRel);
-                    if e != Error::ShouldWait { return Err(e); }
+                    if e != Error::ShouldWait {
+                        return Err(e);
+                    }
                     // The pager has plenty to do: ask again in a moment.
                     crate::sched::sleep_ns(1_000_000).map_err(|_| Error::PeerClosed)?;
                     continue;
                 }
             }
-            let deadline = crate::time::tsc_at_ns(crate::time::now_ns().saturating_add(1_000_000_000));
+            let deadline =
+                crate::time::tsc_at_ns(crate::time::now_ns().saturating_add(1_000_000_000));
             let waited = self.answered.wait_uninterruptible(deadline, |_| {
-                (self.frames[page].load(Ordering::Acquire) != 0 || self.failed[word].load(Ordering::Acquire) & bit != 0).then_some(())
+                (self.frames[page].load(Ordering::Acquire) != 0
+                    || self.failed[word].load(Ordering::Acquire) & bit != 0)
+                    .then_some(())
             });
             match waited {
                 Ok(()) if self.frames[page].load(Ordering::Acquire) != 0 => return Ok(()),
                 Ok(()) => return Err(Error::PeerClosed),
                 // A pager that has gone never answers.
-                Err(crate::sched::WaitError::TimedOut) => { if self.pager.peer_closed() { return Err(Error::PeerClosed); } }
+                Err(crate::sched::WaitError::TimedOut) => {
+                    if self.pager.peer_closed() {
+                        return Err(Error::PeerClosed);
+                    }
+                }
                 Err(_) => return Err(Error::PeerClosed),
             }
         }
     }
 }
-
-#[cfg(feature = "unix")]
 pub struct PageCopies(alloc::collections::BTreeMap<u64, PageRef>);
-
-#[cfg(feature = "unix")]
 impl PageCopies {
-    pub fn new() -> Self { Self(alloc::collections::BTreeMap::new()) }
+    pub fn new() -> Self {
+        Self(alloc::collections::BTreeMap::new())
+    }
 }
 
 /// Frames allocated together, each freed when its last reference goes. A kernel heap object per page would make a
@@ -126,25 +138,45 @@ struct PageRef {
 
 impl FrameSet {
     /// Takes ownership of `frames` and `charge`; the caller makes a reference to each frame with `page`.
-    fn new(frames: impl ExactSizeIterator<Item = u64>, charge: Charge) -> Result<Arc<FrameSet>, Charge> {
+    fn new(
+        frames: impl ExactSizeIterator<Item = u64>,
+        charge: Charge,
+    ) -> Result<Arc<FrameSet>, Charge> {
         let mut v = Vec::new();
-        if v.try_reserve_exact(frames.len()).is_err() { return Err(charge); }
-        v.extend(frames.map(|phys| Frame { phys, references: AtomicU32::new(0) }));
-        Ok(Arc::new(FrameSet { frames: v, charge: spin::Mutex::new(charge) }))
+        if v.try_reserve_exact(frames.len()).is_err() {
+            return Err(charge);
+        }
+        v.extend(frames.map(|phys| Frame {
+            phys,
+            references: AtomicU32::new(0),
+        }));
+        Ok(Arc::new(FrameSet {
+            frames: v,
+            charge: spin::Mutex::new(charge),
+        }))
     }
 
     fn page(self: &Arc<Self>, index: usize) -> PageRef {
-        self.frames[index].references.fetch_add(1, Ordering::Relaxed);
-        PageRef { set: self.clone(), index: index as u32 }
+        self.frames[index]
+            .references
+            .fetch_add(1, Ordering::Relaxed);
+        PageRef {
+            set: self.clone(),
+            index: index as u32,
+        }
     }
 }
 
 impl PageRef {
-    fn phys(&self) -> u64 { self.set.frames[self.index as usize].phys }
+    fn phys(&self) -> u64 {
+        self.set.frames[self.index as usize].phys
+    }
 }
 
 impl Clone for PageRef {
-    fn clone(&self) -> PageRef { self.set.page(self.index as usize) }
+    fn clone(&self) -> PageRef {
+        self.set.page(self.index as usize)
+    }
 }
 
 impl Drop for PageRef {
@@ -158,32 +190,40 @@ impl Drop for PageRef {
 }
 
 pub struct Memory {
+    paged: bool,
+    depth: u8,
+    _metadata: Option<Charge>,
+    _lease: Option<Arc<crate::ipc::ChannelEnd>>,
     size: u64,
     kind: Kind,
     writable: bool,
     _charge: Option<Charge>,
-    /// What tells a filesystem server, by closing, that nothing maps this file any more.
-    #[cfg(feature = "unix")]
-    file: Option<Arc<crate::linux::unix::mount::OpenFile>>,
 }
 
 /// Reclaim only cache-owned references, outside the frame allocator lock.
 fn allocate(pages: usize, align: u64, ceiling: u64) -> Option<u64> {
-    if let Some(p) = mem::alloc_phys(pages, align, ceiling) { return Some(p); }
-    if reclaim_memory() { return mem::alloc_phys(pages, align, ceiling); }
+    if let Some(p) = mem::alloc_phys(pages, align, ceiling) {
+        return Some(p);
+    }
+    if reclaim_memory() {
+        return mem::alloc_phys(pages, align, ceiling);
+    }
     None
 }
 
 fn reclaim_memory() -> bool {
-    let mut reclaimed = crate::ipc::collect_cycles() != 0;
-    reclaimed |= crate::linux::reclaim_socket_cycles() != 0;
-    #[cfg(feature = "unix")]
-    { reclaimed |= crate::linux::unix::vfs::reclaim_content_cache() != 0; }
+    let reclaimed = crate::ipc::collect_cycles() != 0;
     reclaimed
 }
 fn ensure_free(bytes: u64) -> Result<(), Error> {
-    if bytes > mem::free_bytes() { reclaim_memory(); }
-    if bytes > mem::free_bytes() { Err(Error::NoMemory) } else { Ok(()) }
+    if bytes > mem::free_bytes() {
+        reclaim_memory();
+    }
+    if bytes > mem::free_bytes() {
+        Err(Error::NoMemory)
+    } else {
+        Ok(())
+    }
 }
 
 impl Memory {
@@ -191,17 +231,33 @@ impl Memory {
         Self::anonymous_in(size, contiguous, below_4g, crate::account::current())
     }
 
-    pub fn anonymous_in(size: u64, contiguous: bool, below_4g: bool, account: Arc<Account>) -> Result<Memory, Error> {
+    pub fn anonymous_in(
+        size: u64,
+        contiguous: bool,
+        below_4g: bool,
+        account: Arc<Account>,
+    ) -> Result<Memory, Error> {
         Self::allocate_in(size, contiguous, below_4g, account, false)
     }
 
     /// `anonymous_in` for a caller that holds no spin lock: gigabytes take a second to zero, and this CPU keeps taking
     /// interrupts and running other threads meanwhile.
-    pub fn anonymous_preemptible(size: u64, contiguous: bool, below_4g: bool, account: Arc<Account>) -> Result<Memory, Error> {
+    pub fn anonymous_preemptible(
+        size: u64,
+        contiguous: bool,
+        below_4g: bool,
+        account: Arc<Account>,
+    ) -> Result<Memory, Error> {
         Self::allocate_in(size, contiguous, below_4g, account, true)
     }
 
-    fn allocate_in(size: u64, contiguous: bool, below_4g: bool, account: Arc<Account>, preemptible: bool) -> Result<Memory, Error> {
+    fn allocate_in(
+        size: u64,
+        contiguous: bool,
+        below_4g: bool,
+        account: Arc<Account>,
+        preemptible: bool,
+    ) -> Result<Memory, Error> {
         if size == 0 || size % PAGE != 0 || size > 1 << 40 {
             return Err(Error::InvalidArgs);
         }
@@ -217,7 +273,9 @@ impl Memory {
                 let n = (pages - done).min(WINDOW_PAGES);
                 mem::zero_phys(p + done as u64 * PAGE, n);
                 done += n;
-                if preemptible { crate::sched::preemption_window(); }
+                if preemptible {
+                    crate::sched::preemption_window();
+                }
             }
             Kind::Contiguous(p)
         } else {
@@ -225,7 +283,9 @@ impl Memory {
             v.try_reserve_exact(pages).map_err(|_| Error::NoMemory)?;
             ensure_free(size)?;
             for i in 0..pages {
-                if preemptible && i % WINDOW_PAGES == 0 { crate::sched::preemption_window(); }
+                if preemptible && i % WINDOW_PAGES == 0 {
+                    crate::sched::preemption_window();
+                }
                 match allocate(1, PAGE, ceiling) {
                     Some(p) => {
                         mem::zero_phys(p, 1);
@@ -241,7 +301,16 @@ impl Memory {
             }
             Kind::Pages(v)
         };
-        Ok(Memory { size, kind, writable: true, _charge: Some(charge), #[cfg(feature = "unix")] file: None })
+        Ok(Memory {
+            paged: false,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size,
+            kind,
+            writable: true,
+            _charge: Some(charge),
+        })
     }
 
     /// Anonymous Linux memory can release pages independently when a mapping splits.
@@ -254,21 +323,23 @@ impl Memory {
         Self::paged_in(size, account, false)
     }
 
-    /// `anonymous_paged` for a caller that holds no spin lock (see `anonymous_preemptible`).
-    pub fn anonymous_paged_preemptible(size: u64) -> Result<Memory, Error> {
-        Self::paged_in(size, crate::account::current(), true)
-    }
-
     fn paged_in(size: u64, account: Arc<Account>, preemptible: bool) -> Result<Memory, Error> {
         let mut memory = Self::allocate_in(size, false, false, account, preemptible)?;
         let count = (size / PAGE) as usize;
         let mut pages = Vec::new();
-        pages.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
-        let Kind::Pages(frames) = &memory.kind else { unreachable!() };
+        pages
+            .try_reserve_exact(count)
+            .map_err(|_| Error::NoMemory)?;
+        let Kind::Pages(frames) = &memory.kind else {
+            unreachable!()
+        };
         // On failure `memory` still owns its frames and charge.
         let set = match FrameSet::new(frames.iter().copied(), memory._charge.take().unwrap()) {
             Ok(set) => set,
-            Err(charge) => { memory._charge = Some(charge); return Err(Error::NoMemory); }
+            Err(charge) => {
+                memory._charge = Some(charge);
+                return Err(Error::NoMemory);
+            }
         };
         memory.kind = Kind::Pages(Vec::new());
         pages.extend((0..count).map(|i| set.page(i)));
@@ -277,16 +348,27 @@ impl Memory {
     }
 
     /// Eager fork copies each physical page once, preserving aliases across views.
-    #[cfg(feature = "unix")]
-    pub fn copy_for_fork(&self, account: Arc<Account>, copies: &mut PageCopies) -> Result<Memory, Error> {
-        if !self.is_ram() { return Err(Error::AccessDenied); }
+    pub fn copy_for_fork(
+        &self,
+        account: Arc<Account>,
+        copies: &mut PageCopies,
+    ) -> Result<Memory, Error> {
+        if !self.is_ram() {
+            return Err(Error::AccessDenied);
+        }
         let count = (self.size / PAGE) as usize;
         let mut pages = Vec::new();
-        pages.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
+        pages
+            .try_reserve_exact(count)
+            .map_err(|_| Error::NoMemory)?;
         // The pages not copied yet, once each: frees what it holds if a later step fails.
         struct Fresh(Vec<(u64, u64)>);
         impl Drop for Fresh {
-            fn drop(&mut self) { for &(_, phys) in &self.0 { mem::free_phys(phys, 1); } }
+            fn drop(&mut self) {
+                for &(_, phys) in &self.0 {
+                    mem::free_phys(phys, 1);
+                }
+            }
         }
         let mut fresh = Fresh(Vec::new());
         let mut seen = alloc::collections::BTreeSet::new();
@@ -296,12 +378,19 @@ impl Memory {
                 fresh.0.try_reserve(1).map_err(|_| Error::NoMemory)?;
                 let phys = allocate(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?;
                 // SAFETY: both frames are resident RAM, the destination is fresh.
-                unsafe { core::ptr::copy_nonoverlapping(mem::virt(source) as *const u8, mem::virt(phys) as *mut u8, PAGE as usize) };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        mem::virt(source) as *const u8,
+                        mem::virt(phys) as *mut u8,
+                        PAGE as usize,
+                    )
+                };
                 fresh.0.push((source, phys));
             }
         }
         let charge = account.reserve(fresh.0.len() as u64 * PAGE)?;
-        let set = FrameSet::new(fresh.0.iter().map(|&(_, phys)| phys), charge).map_err(|_| Error::NoMemory)?;
+        let set = FrameSet::new(fresh.0.iter().map(|&(_, phys)| phys), charge)
+            .map_err(|_| Error::NoMemory)?;
         let made: Vec<(u64, u64)> = core::mem::take(&mut fresh.0);
         for (i, &(source, _)) in made.iter().enumerate() {
             copies.0.insert(source, set.page(i));
@@ -309,28 +398,60 @@ impl Memory {
         for index in 0..count {
             pages.push(copies.0[&self.page_phys(index)].clone());
         }
-        Ok(Memory { size: self.size, kind: Kind::SharedPages(pages), writable: self.writable, _charge: None, #[cfg(feature = "unix")] file: None })
+        Ok(Memory {
+            paged: false,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size: self.size,
+            kind: Kind::SharedPages(pages),
+            writable: self.writable,
+            _charge: None,
+        })
     }
 
     /// Returns an independent view for range-owned backing; explicit native objects
     /// retain their original whole-object ownership contract.
     pub fn slice(&self, offset: u64, len: u64) -> Result<Option<Memory>, Error> {
-        if offset % PAGE != 0 || len % PAGE != 0 || offset.checked_add(len).is_none_or(|end| end > self.size) {
+        if offset % PAGE != 0
+            || len % PAGE != 0
+            || offset.checked_add(len).is_none_or(|end| end > self.size)
+        {
             return Err(Error::OutOfRange);
         }
-        let Kind::SharedPages(pages) = &self.kind else { return Ok(None) };
+        let Kind::SharedPages(pages) = &self.kind else {
+            return Ok(None);
+        };
         let start = (offset / PAGE) as usize;
         let end = ((offset + len) / PAGE) as usize;
+        let metadata = crate::account::current()
+            .reserve(VIEW_METADATA + ((end - start) * core::mem::size_of::<PageRef>()) as u64)?;
         let mut view = Vec::new();
-        view.try_reserve_exact(end - start).map_err(|_| Error::NoMemory)?;
+        view.try_reserve_exact(end - start)
+            .map_err(|_| Error::NoMemory)?;
         view.extend(pages[start..end].iter().cloned());
-        Ok(Some(Memory { size: len, kind: Kind::SharedPages(view), writable: self.writable, _charge: None, #[cfg(feature = "unix")] file: None }))
+        Ok(Some(Memory {
+            paged: false,
+            depth: 0,
+            _metadata: Some(metadata),
+            _lease: None,
+            size: len,
+            kind: Kind::SharedPages(view),
+            writable: self.writable,
+            _charge: None,
+        }))
     }
 
     /// Memory with no frames yet, for `pager` to fill as it is touched. Charged in full; frames come as they are needed.
-    #[cfg(feature = "unix")]
-    pub fn paged(size: u64, pager: Arc<crate::ipc::ChannelEnd>, id: u64, account: Arc<Account>) -> Result<Memory, Error> {
-        if size == 0 || size % PAGE != 0 || size > 1 << 40 { return Err(Error::InvalidArgs); }
+    pub fn paged(
+        size: u64,
+        pager: Arc<crate::ipc::ChannelEnd>,
+        id: u64,
+        account: Arc<Account>,
+    ) -> Result<Memory, Error> {
+        if size == 0 || size % PAGE != 0 || size > 1 << 40 {
+            return Err(Error::InvalidArgs);
+        }
         let charge = account.reserve(size)?;
         let pages = (size / PAGE) as usize;
         let words = pages.div_ceil(CLUSTER_PAGES).div_ceil(64);
@@ -340,24 +461,40 @@ impl Memory {
             v.resize_with(count, || core::sync::atomic::AtomicU64::new(0));
             Ok(v)
         };
-        let paged = Paged { frames: zeros(pages)?, requested: zeros(words)?, failed: zeros(words)?, pager, id, answered: crate::sched::WaitCell::new(()) };
-        Ok(Memory { size, kind: Kind::Paged(paged), writable: true, _charge: Some(charge), #[cfg(feature = "unix")] file: None })
+        let paged = Paged {
+            frames: zeros(pages)?,
+            requested: zeros(words)?,
+            failed: zeros(words)?,
+            pager,
+            id,
+            answered: crate::sched::WaitCell::new(()),
+        };
+        Ok(Memory {
+            paged: true,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size,
+            kind: Kind::Paged(paged),
+            writable: true,
+            _charge: Some(charge),
+        })
     }
 
     /// Whether any of it may still have no frame.
-    #[cfg(feature = "unix")]
     pub fn is_paged(&self) -> bool {
-        match &self.kind {
-            Kind::Paged(_) => true,
-            Kind::View(parts) => parts.iter().any(|p| p.is_paged()),
-            _ => false,
-        }
+        self.paged
     }
 
     /// Makes sure [offset, offset+len) has frames, waiting for the pager if not. Holds no lock, so may take a while.
-    #[cfg(feature = "unix")]
     pub fn fault_in(&self, offset: u64, len: u64) -> Result<(), Error> {
-        let end = offset.checked_add(len).filter(|e| *e <= self.size).ok_or(Error::OutOfRange)?;
+        if let Kind::Slice(source, base) = &self.kind {
+            return source.fault_in(base.checked_add(offset).ok_or(Error::OutOfRange)?, len);
+        }
+        let end = offset
+            .checked_add(len)
+            .filter(|e| *e <= self.size)
+            .ok_or(Error::OutOfRange)?;
         match &self.kind {
             Kind::Paged(paged) => {
                 let mut page = (offset / PAGE) as usize;
@@ -384,28 +521,52 @@ impl Memory {
     }
 
     /// Frames for a supply of `len` bytes: given back if not used.
-    #[cfg(feature = "unix")]
     pub fn supply_frames(len: u64) -> Result<SupplyFrames, Error> {
-        if len == 0 || len % PAGE != 0 || len > dross_abi::PAGER_CLUSTER { return Err(Error::InvalidArgs); }
+        if len == 0 || len % PAGE != 0 || len > dross_abi::PAGER_CLUSTER {
+            return Err(Error::InvalidArgs);
+        }
         let mut frames = SupplyFrames(Vec::new());
-        frames.0.try_reserve_exact((len / PAGE) as usize).map_err(|_| Error::NoMemory)?;
+        frames
+            .0
+            .try_reserve_exact((len / PAGE) as usize)
+            .map_err(|_| Error::NoMemory)?;
         for _ in 0..len / PAGE {
-            frames.0.push(core::sync::atomic::AtomicU64::new(allocate(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?));
+            frames.0.push(core::sync::atomic::AtomicU64::new(
+                allocate(1, PAGE, u64::MAX).ok_or(Error::NoMemory)?,
+            ));
         }
         Ok(frames)
     }
 
     /// Publishes `len` bytes at `source` as the pages at `offset`, which have none yet.
-    #[cfg(feature = "unix")]
-    pub fn supply(&self, offset: u64, source: *const u8, len: u64, frames: &SupplyFrames) -> Result<(), Error> {
-        let Kind::Paged(paged) = &self.kind else { return Err(Error::WrongType) };
-        if offset % PAGE != 0 || offset.checked_add(len).is_none_or(|e| e > self.size) { return Err(Error::OutOfRange); }
+    pub fn supply(
+        &self,
+        offset: u64,
+        source: *const u8,
+        len: u64,
+        frames: &SupplyFrames,
+    ) -> Result<(), Error> {
+        let Kind::Paged(paged) = &self.kind else {
+            return Err(Error::WrongType);
+        };
+        if offset % PAGE != 0 || offset.checked_add(len).is_none_or(|e| e > self.size) {
+            return Err(Error::OutOfRange);
+        }
         for (i, frame) in frames.0.iter().enumerate() {
             let phys = frame.load(Ordering::Relaxed);
             // SAFETY: a fresh frame in the direct map, and the caller checked `source` for `len` bytes.
-            unsafe { core::ptr::copy_nonoverlapping(source.add(i * PAGE as usize), mem::virt(phys) as *mut u8, PAGE as usize) };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    source.add(i * PAGE as usize),
+                    mem::virt(phys) as *mut u8,
+                    PAGE as usize,
+                )
+            };
             let page = (offset / PAGE) as usize + i;
-            if paged.frames[page].compare_exchange(0, phys, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if paged.frames[page]
+                .compare_exchange(0, phys, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
                 frame.store(0, Ordering::Relaxed);
             }
         }
@@ -416,10 +577,13 @@ impl Memory {
     }
 
     /// The pager can't supply the cluster at `offset`: those waiting for it fail. The next fault asks again.
-    #[cfg(feature = "unix")]
     pub fn supply_failed(&self, offset: u64) -> Result<(), Error> {
-        let Kind::Paged(paged) = &self.kind else { return Err(Error::WrongType) };
-        if offset >= self.size { return Err(Error::OutOfRange); }
+        let Kind::Paged(paged) = &self.kind else {
+            return Err(Error::WrongType);
+        };
+        if offset >= self.size {
+            return Err(Error::OutOfRange);
+        }
         let cluster = (offset / PAGE) as usize / CLUSTER_PAGES;
         let (word, bit) = (cluster / 64, 1u64 << (cluster % 64));
         paged.failed[word].fetch_or(bit, Ordering::AcqRel);
@@ -430,41 +594,70 @@ impl Memory {
 
     /// A boot module: read-only, its frames stay where the loader put them.
     pub fn module(phys: u64, size: u64) -> Memory {
-        Memory { size: size.next_multiple_of(PAGE), kind: Kind::Borrowed(phys), writable: false, _charge: None, #[cfg(feature = "unix")] file: None }
+        Memory {
+            paged: false,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size: size.next_multiple_of(PAGE),
+            kind: Kind::Module(phys),
+            writable: false,
+            _charge: None,
+        }
     }
 
     /// Original ACPI RAM/NVS, pinned by the firmware memory map. Keep its WB
     /// attribute consistent with the direct map; only the shared FACS is writable.
     pub fn firmware(phys: u64, size: u64, writable: bool) -> Memory {
         assert!(phys.is_multiple_of(PAGE) && size.is_multiple_of(PAGE));
-        Memory { size, kind: Kind::Borrowed(phys), writable, _charge: None, #[cfg(feature = "unix")] file: None }
+        Memory {
+            paged: false,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size,
+            kind: Kind::Borrowed(phys),
+            writable,
+            _charge: None,
+        }
     }
 
     pub fn device(phys: u64, size: u64) -> Memory {
-        Memory { size, kind: Kind::Device(phys), writable: true, _charge: None, #[cfg(feature = "unix")] file: None }
+        Memory {
+            paged: false,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size,
+            kind: Kind::Device(phys),
+            writable: true,
+            _charge: None,
+        }
     }
 
     pub fn display(phys: u64, size: u64) -> Memory {
-        Memory { size, kind: Kind::Display(phys), writable: true, _charge: None, #[cfg(feature = "unix")] file: None }
+        Memory {
+            paged: false,
+            depth: 0,
+            _metadata: None,
+            _lease: None,
+            size,
+            kind: Kind::Display(phys),
+            writable: true,
+            _charge: None,
+        }
     }
 
-    /// A file's memory on a writable mount, one object per file, however often it is mapped.
-    #[cfg(feature = "unix")]
-    pub fn file_view(parts: Vec<Arc<Memory>>, file: Arc<crate::linux::unix::mount::OpenFile>) -> Memory {
-        Memory { size: parts.iter().map(|p| p.size).sum(), kind: Kind::View(parts), writable: true, _charge: None, file: Some(file) }
-    }
-
-    /// The file behind a file's memory.
-    #[cfg(feature = "unix")]
-    pub fn file(&self) -> Option<&Arc<crate::linux::unix::mount::OpenFile>> {
-        self.file.as_ref()
-    }
-
-    /// The same memory, no longer writable (a filesystem's file contents).
-    #[cfg(feature = "unix")]
-    pub fn read_only(mut self) -> Memory {
-        self.writable = false;
-        self
+    /// A module view has no writable alias, including in firmware or a pager.
+    pub fn is_immutable(&self) -> bool {
+        match &self.kind {
+            Kind::Module(_) => true,
+            Kind::Slice(source, _) => source.is_immutable(),
+            // Composition DAGs can repeat children exponentially; a conservative
+            // false avoids unbounded inspection work for caller-built graphs.
+            Kind::View(_) => false,
+            _ => false,
+        }
     }
 
     pub fn is_display(&self) -> bool {
@@ -473,7 +666,13 @@ impl Memory {
 
     /// RAM the kernel can copy (not device registers or the framebuffer).
     pub fn is_ram(&self) -> bool {
-        !matches!(self.kind, Kind::Device(_) | Kind::Display(_))
+        match &self.kind {
+            Kind::Slice(source, _) => source.is_ram(),
+            // composed() accepts RAM children only. Avoid revisiting a shared
+            // DAG exponentially when a view repeats the same backing.
+            Kind::View(_) => true,
+            _ => !matches!(self.kind, Kind::Device(_) | Kind::Display(_)),
+        }
     }
 
     pub fn size(&self) -> u64 {
@@ -490,17 +689,22 @@ impl Memory {
 
     pub fn page_phys(&self, i: usize) -> u64 {
         match &self.kind {
+            Kind::Slice(source, offset) => source.page_phys(i + (*offset / PAGE) as usize),
             Kind::Pages(v) => v[i],
             Kind::SharedPages(v) => v[i].phys(),
-            Kind::Contiguous(p) | Kind::Borrowed(p) | Kind::Device(p) | Kind::Display(p) => p + i as u64 * PAGE,
-            #[cfg(feature = "unix")]
+            Kind::Contiguous(p)
+            | Kind::Module(p)
+            | Kind::Borrowed(p)
+            | Kind::Device(p)
+            | Kind::Display(p) => p + i as u64 * PAGE,
             Kind::Paged(paged) => paged.frames[i].load(Ordering::Acquire),
-            #[cfg(feature = "unix")]
             Kind::View(parts) => {
                 let mut i = i;
                 for part in parts {
                     let pages = (part.size / PAGE) as usize;
-                    if i < pages { return part.page_phys(i); }
+                    if i < pages {
+                        return part.page_phys(i);
+                    }
                     i -= pages;
                 }
                 panic!("page beyond a file's memory");
@@ -513,10 +717,12 @@ impl Memory {
         if !self.is_ram() {
             return Err(Error::WrongType);
         }
-        if offset.checked_add(buf.len() as u64).is_none_or(|e| e > self.size) {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|e| e > self.size)
+        {
             return Err(Error::OutOfRange);
         }
-        #[cfg(feature = "unix")]
         self.fault_in(offset, buf.len() as u64)?;
         let mut done = 0;
         while done < buf.len() {
@@ -533,13 +739,18 @@ impl Memory {
 
     /// Copies `len` bytes from `src` at `src_off` to `off`, page by page (no buffer the size of the copy).
     pub fn copy_from(&self, off: u64, src: &Memory, src_off: u64, len: u64) -> Result<(), Error> {
-        if !matches!(self.kind, Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(_)) || !src.is_ram() {
+        if !matches!(
+            self.kind,
+            Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(_)
+        ) || !src.is_ram()
+        {
             return Err(Error::WrongType);
         }
-        if off.checked_add(len).is_none_or(|e| e > self.size) || src_off.checked_add(len).is_none_or(|e| e > src.size) {
+        if off.checked_add(len).is_none_or(|e| e > self.size)
+            || src_off.checked_add(len).is_none_or(|e| e > src.size)
+        {
             return Err(Error::OutOfRange);
         }
-        #[cfg(feature = "unix")]
         src.fault_in(src_off, len)?;
         let mut done = 0;
         while done < len {
@@ -555,10 +766,16 @@ impl Memory {
     }
 
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
-        if !matches!(self.kind, Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(_)) {
+        if !matches!(
+            self.kind,
+            Kind::Pages(_) | Kind::SharedPages(_) | Kind::Contiguous(_)
+        ) {
             return Err(Error::WrongType);
         }
-        if offset.checked_add(data.len() as u64).is_none_or(|e| e > self.size) {
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|e| e > self.size)
+        {
             return Err(Error::OutOfRange);
         }
         let mut done = 0;
@@ -577,18 +794,209 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         match &self.kind {
+            Kind::Slice(_, _) => {}
             Kind::Pages(v) => v.iter().for_each(|&p| mem::free_phys(p, 1)),
             Kind::Contiguous(p) => mem::free_phys(*p, (self.size / PAGE) as usize),
-            Kind::SharedPages(_) | Kind::Borrowed(_) | Kind::Device(_) | Kind::Display(_) => {}
-            #[cfg(feature = "unix")]
+            Kind::SharedPages(_)
+            | Kind::Module(_)
+            | Kind::Borrowed(_)
+            | Kind::Device(_)
+            | Kind::Display(_) => {}
             Kind::View(_) => {}
-            #[cfg(feature = "unix")]
             Kind::Paged(paged) => {
                 for frame in &paged.frames {
                     let phys = frame.load(Ordering::Relaxed);
-                    if phys != 0 { mem::free_phys(phys, 1); }
+                    if phys != 0 {
+                        mem::free_phys(phys, 1);
+                    }
                 }
             }
         }
     }
+}
+
+impl Memory {
+    pub fn sliced(mut source: Arc<Memory>, mut offset: u64, size: u64) -> Result<Memory, Error> {
+        if offset % PAGE != 0
+            || size == 0
+            || size % PAGE != 0
+            || offset
+                .checked_add(size)
+                .is_none_or(|end| end > source.size())
+        {
+            return Err(Error::OutOfRange);
+        }
+        if !source.is_ram() {
+            return Err(Error::WrongType);
+        }
+        // Consecutive slices need no ownership layer of their own.
+        while let Kind::Slice(parent, base) = &source.kind {
+            let parent = parent.clone();
+            offset = offset.checked_add(*base).ok_or(Error::OutOfRange)?;
+            source = parent;
+        }
+        if let Some(view) = source.slice(offset, size)? {
+            return Ok(view);
+        }
+        let paged = source.is_paged();
+        let depth = source
+            .depth
+            .checked_add(1)
+            .filter(|&depth| depth <= MAX_VIEW_DEPTH)
+            .ok_or(Error::NoResources)?;
+        let metadata = crate::account::current().reserve(VIEW_METADATA)?;
+        Ok(Memory {
+            paged,
+            depth,
+            _metadata: Some(metadata),
+            writable: source.writable(),
+            size,
+            kind: Kind::Slice(source, offset),
+            _charge: None,
+            _lease: None,
+        })
+    }
+    pub fn composed(
+        parts: Vec<Arc<Memory>>,
+        lease: Option<Arc<crate::ipc::ChannelEnd>>,
+    ) -> Result<Memory, Error> {
+        let size = parts
+            .iter()
+            .try_fold(0u64, |total, part| total.checked_add(part.size()))
+            .ok_or(Error::OutOfRange)?;
+        if size == 0 || size > (1u64 << 40) || parts.iter().any(|p| p.size() % PAGE != 0) {
+            return Err(Error::OutOfRange);
+        }
+        if parts.iter().any(|p| !p.is_ram()) {
+            return Err(Error::WrongType);
+        }
+        let paged = parts.iter().any(|p| p.is_paged());
+        let depth = parts
+            .iter()
+            .map(|p| p.depth)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .filter(|&depth| depth <= MAX_VIEW_DEPTH)
+            .ok_or(Error::NoResources)?;
+        let metadata = crate::account::current().reserve(
+            VIEW_METADATA + (parts.capacity() * core::mem::size_of::<Arc<Memory>>()) as u64,
+        )?;
+        let writable = parts.iter().all(|p| p.writable());
+        Ok(Memory {
+            paged,
+            depth,
+            _metadata: Some(metadata),
+            size,
+            kind: Kind::View(parts),
+            writable,
+            _charge: None,
+            _lease: lease,
+        })
+    }
+}
+
+impl Memory {
+    pub fn write_ram(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        if !self.writable() || !self.is_ram() {
+            return Err(Error::AccessDenied);
+        }
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > self.size())
+        {
+            return Err(Error::OutOfRange);
+        }
+        self.fault_in(offset, data.len() as u64)?;
+        let mut done = 0;
+        while done < data.len() {
+            let at = offset + done as u64;
+            let count = (PAGE - at % PAGE).min((data.len() - done) as u64) as usize;
+            let phys = self.page_phys((at / PAGE) as usize);
+            if phys == 0 {
+                return Err(Error::InvalidArgs);
+            }
+            // SAFETY: the object owns resident RAM at this checked offset.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data[done..].as_ptr(),
+                    mem::virt(phys + at % PAGE) as *mut u8,
+                    count,
+                );
+            }
+            done += count;
+        }
+        Ok(())
+    }
+}
+
+impl Memory {
+    pub(crate) fn visit_children(
+        &self,
+        mut memory: impl FnMut(&Arc<Memory>),
+        mut channel: impl FnMut(&Arc<crate::ipc::ChannelEnd>),
+    ) {
+        if let Some(lease) = &self._lease {
+            channel(lease);
+        }
+        match &self.kind {
+            Kind::Slice(source, _) => memory(source),
+            Kind::View(parts) => {
+                for part in parts {
+                    memory(part);
+                }
+            }
+            Kind::Paged(paged) => channel(&paged.pager),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "audit-test")]
+pub fn audit_test() {
+    let account = crate::account::current();
+    let baseline = account.stats()[0];
+    {
+        let source = Arc::new(Memory::module(0, 2 * PAGE));
+        let mut view = Arc::new(Memory::sliced(source.clone(), PAGE, PAGE).unwrap());
+        assert!(account.stats()[0] >= baseline + VIEW_METADATA);
+        for _ in 0..64 {
+            view = Arc::new(Memory::sliced(view, 0, PAGE).unwrap());
+            assert_eq!(view.depth, 1);
+            assert_eq!(view.page_phys(0), PAGE);
+        }
+        for _ in 1..MAX_VIEW_DEPTH {
+            view = Arc::new(Memory::composed(alloc::vec![view], None).unwrap());
+        }
+        assert!(matches!(
+            Memory::composed(alloc::vec![view.clone()], None),
+            Err(Error::NoResources)
+        ));
+        let device = Arc::new(Memory::device(0, PAGE));
+        assert!(matches!(
+            Memory::sliced(device.clone(), 0, PAGE),
+            Err(Error::WrongType)
+        ));
+        assert!(matches!(
+            Memory::composed(alloc::vec![device], None),
+            Err(Error::WrongType)
+        ));
+        let display = Arc::new(Memory::display(0, PAGE));
+        assert!(matches!(
+            Memory::composed(alloc::vec![display], None),
+            Err(Error::WrongType)
+        ));
+    }
+    assert_eq!(account.stats()[0], baseline);
+    {
+        let source = Arc::new(Memory::anonymous(3 * PAGE, false, false).unwrap());
+        source.write(PAGE, &[0x5a]).unwrap();
+        let view = Memory::sliced(source, PAGE, PAGE).unwrap();
+        let mut byte = [0];
+        view.read(0, &mut byte).unwrap();
+        assert_eq!(byte, [0x5a]);
+        assert!(matches!(view.read(PAGE, &mut byte), Err(Error::OutOfRange)));
+    }
+    assert_eq!(account.stats()[0], baseline);
+    crate::println!("memory: charged bounded views and RAM range confinement passed");
 }

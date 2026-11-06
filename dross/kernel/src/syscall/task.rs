@@ -1,0 +1,527 @@
+//! Capability operations used by native supervisors. No Unix syscall numbers,
+//! descriptors, credentials or executable interpretation enter this module.
+use super::*;
+fn words(p: &Process, ptr: u64, count: usize) -> Result<Vec<u64>, Error> {
+    Ok(copy_in(p, ptr, (count * 8) as u64)?
+        .chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .collect())
+}
+fn output(p: &Process, ptr: u64, words: &[u64]) -> R {
+    copy_out(
+        p,
+        ptr,
+        &words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )?;
+    Ok(0)
+}
+pub(super) fn dispatch(
+    p: &Arc<Process>,
+    incoming: &mut IncomingHandles,
+    n: u64,
+    a: [u64; 6],
+) -> Option<R> {
+    if !(77..=92).contains(&n) && !(95..=100).contains(&n) {
+        return None;
+    }
+    Some(run(p, incoming, n, a))
+}
+fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) -> R {
+    match n {
+        sys::PROCESS_SUPERVISOR => {
+            let target = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Process,
+                rights::READ | rights::WRITE | rights::EXECUTE | rights::MAP | rights::SIGNAL
+            )?;
+            let endpoint = target.supervisor.lock().clone().ok_or(Error::NotFound)?;
+            insert(incoming, Object::Channel(endpoint))
+        }
+        sys::CHARGE_RELEASE => {
+            let charge = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Charge,
+                rights::WRITE
+            )?;
+            let mut charge = charge.lock();
+            if a[1] > charge.amount() {
+                return Err(Error::OutOfRange);
+            }
+            let part = charge.split(a[1]);
+            drop(charge);
+            drop(part);
+            Ok(0)
+        }
+        sys::SYSTEM_CPU_TIME => {
+            let system = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Resource,
+                rights::READ
+            )?;
+            system.check(Kind::System, 0, 1)?;
+            let cpu = usize::try_from(a[1]).map_err(|_| Error::InvalidArgs)?;
+            if cpu >= crate::smp::online() as usize {
+                return Err(Error::OutOfRange);
+            }
+            Ok(time::tsc_to_ns(sched::busy_tsc(cpu)))
+        }
+        sys::PROCESS_STOP_OTHERS => {
+            let t = p.handles.lock();
+            let target = get_obj!(
+                t,
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Process,
+                rights::SIGNAL
+            )?;
+            let except = get_obj!(
+                t,
+                u32::try_from(a[1]).map_err(|_| Error::BadHandle)?,
+                Thread,
+                rights::READ
+            )?;
+            drop(t);
+            if except
+                .process
+                .as_ref()
+                .is_none_or(|owner| !Arc::ptr_eq(owner, &target))
+            {
+                return Err(Error::InvalidArgs);
+            }
+            target.kill_other_threads(&except);
+            Ok(0)
+        }
+        sys::MEM_READ | sys::MEM_WRITE => {
+            if a[3] > dross_abi::personality::MAX_COPY as u64 {
+                return Err(Error::InvalidArgs);
+            }
+            let write = n == sys::MEM_WRITE;
+            let memory = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Memory,
+                if write { rights::WRITE } else { rights::READ }
+            )?;
+            let mut bytes = if write {
+                copy_in(p, a[2], a[3])?
+            } else {
+                alloc::vec![0;a[3]as usize]
+            };
+            if write {
+                memory.write_ram(a[1], &bytes)?;
+            } else {
+                memory.read(a[1], &mut bytes)?;
+                copy_out(p, a[2], &bytes)?;
+            }
+            Ok(a[3])
+        }
+        sys::OBJECT_INFO => {
+            let t = p.handles.lock();
+            let e = t.get(u32::try_from(a[0]).map_err(|_| Error::BadHandle)?)?;
+            let (kind, size, flags) = match &e.object {
+                Object::Memory(m) => (
+                    1,
+                    m.size(),
+                    u64::from(m.writable() && e.rights & rights::WRITE != 0)
+                        | (u64::from(m.is_ram()) << 2)
+                        | (u64::from(m.is_paged()) << 1)
+                        | (u64::from(m.is_immutable()) << 3),
+                ),
+                Object::Channel(_) => (2, 0, 0),
+                Object::Notification(_) => (3, 0, 0),
+                Object::Process(_) => (4, 0, 0),
+                Object::Thread(_) => (5, 0, 0),
+                Object::Execution(_) => (6, 4096, 0),
+                Object::Charge(c) => (7, c.lock().amount(), 0),
+                Object::Resource(r) => (
+                    8,
+                    r.size,
+                    match r.kind {
+                        Kind::System => 1,
+                        Kind::Physical => 2,
+                        Kind::IoPort => 3,
+                        Kind::Irq => 4,
+                        Kind::Iommu => 5,
+                    },
+                ),
+                _ => (0, 0, 0),
+            };
+            let (aux, aux1) = match &e.object {
+                Object::Channel(c) => (c.signals().bits(), 0),
+                Object::Notification(n) => (
+                    n.signals.bits(),
+                    if e.rights & rights::WAIT != 0 {
+                        n.pending_bits()
+                    } else {
+                        0
+                    },
+                ),
+                Object::Resource(r) => (0, r.base),
+                _ => (0, 0),
+            };
+            let r = e.rights;
+            drop(t);
+            output(p, a[1], &[kind, r as u64, size, flags, aux, aux1])
+        }
+        sys::ACCOUNT_RESERVE => {
+            let account = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Account,
+                rights::WRITE
+            )?;
+            let charge = account.reserve(a[1])?;
+            insert(incoming, Object::Charge(Arc::new(spin::Mutex::new(charge))))
+        }
+        sys::CHARGE_SPLIT => {
+            let charge = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Charge,
+                rights::WRITE
+            )?;
+            let mut charge = charge.lock();
+            if a[1] > charge.amount() {
+                return Err(Error::OutOfRange);
+            }
+            let part = charge.split(a[1]);
+            drop(charge);
+            insert(incoming, Object::Charge(Arc::new(spin::Mutex::new(part))))
+        }
+        sys::MEM_SLICE => {
+            let t = p.handles.lock();
+            let e = t.get(u32::try_from(a[0]).map_err(|_| Error::BadHandle)?)?;
+            if e.rights & rights::MAP == 0 {
+                return Err(Error::AccessDenied);
+            }
+            let Object::Memory(memory) = &e.object else {
+                return Err(Error::WrongType);
+            };
+            let (memory, r) = (memory.clone(), e.rights);
+            drop(t);
+            incoming.one(Entry::with_rights(
+                Object::Memory(Arc::new(Memory::sliced(memory, a[1], a[2])?)),
+                r,
+            ))
+        }
+        sys::MEM_COMPOSE => {
+            let count = usize::try_from(a[1]).map_err(|_| Error::InvalidArgs)?;
+            if count == 0 || count > 1024 {
+                return Err(Error::InvalidArgs);
+            }
+            let ids = words(p, a[0], count)?;
+            let t = p.handles.lock();
+            let mut parts = Vec::new();
+            parts
+                .try_reserve_exact(count)
+                .map_err(|_| Error::NoMemory)?;
+            let mut allowed = rights::ALL;
+            for id in ids {
+                let e = t.get(u32::try_from(id).map_err(|_| Error::BadHandle)?)?;
+                if e.rights & rights::MAP == 0 {
+                    return Err(Error::AccessDenied);
+                }
+                let Object::Memory(m) = &e.object else {
+                    return Err(Error::WrongType);
+                };
+                parts.push(m.clone());
+                allowed &= e.rights;
+            }
+            let lease = if a[2] == 0 {
+                None
+            } else {
+                Some(get_obj!(
+                    t,
+                    u32::try_from(a[2]).map_err(|_| Error::BadHandle)?,
+                    Channel,
+                    0
+                )?)
+            };
+            drop(t);
+            incoming.one(Entry::with_rights(
+                Object::Memory(Arc::new(Memory::composed(parts, lease)?)),
+                allowed,
+            ))
+        }
+        sys::PROCESS_MAP_EXT => {
+            let w = words(p, a[2], 6)?;
+            let t = p.handles.lock();
+            let target = get_obj!(
+                t,
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Process,
+                rights::WRITE | rights::MAP
+            )?;
+            let e = t.get(u32::try_from(a[1]).map_err(|_| Error::BadHandle)?)?;
+            let Object::Memory(m) = &e.object else {
+                return Err(Error::WrongType);
+            };
+            let limit = (if e.rights & rights::READ != 0 {
+                vm::READ
+            } else {
+                0
+            }) | (if e.rights & rights::WRITE != 0 && m.writable() {
+                vm::WRITE
+            } else {
+                0
+            }) | (if e.rights & rights::EXECUTE != 0 {
+                vm::EXECUTE
+            } else {
+                0
+            });
+            if e.rights & rights::MAP == 0 || w[4] & !limit != 0 || w[5] > 1 {
+                return Err(Error::AccessDenied);
+            }
+            let m = m.clone();
+            drop(t);
+            if w[3] & !(vm::READ | vm::WRITE | vm::EXECUTE | vm::INHERIT_SHARED) != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            let _construction = target.construction()?;
+            let flags = (w[3] & !vm::INHERIT_SHARED)
+                | if w[3] & vm::INHERIT_SHARED != 0 {
+                    crate::paging::FORK_SHARED
+                } else {
+                    0
+                };
+            if w[5] != 0 {
+                target
+                    .aspace
+                    .map_replace_restricted(m, w[0], w[1], w[2], flags, w[4])
+            } else {
+                target
+                    .aspace
+                    .map_restricted(m, w[0], w[1], w[2], flags, w[4])
+            }
+        }
+        sys::PROCESS_LOOKUP => {
+            let t = p.handles.lock();
+            let entry = t.get(u32::try_from(a[0]).map_err(|_| Error::BadHandle)?)?;
+            if entry.rights & (rights::READ | rights::MAP) != (rights::READ | rights::MAP) {
+                return Err(Error::AccessDenied);
+            }
+            let Object::Process(target) = &entry.object else {
+                return Err(Error::WrongType);
+            };
+            let (target, authority) = (target.clone(), entry.rights);
+            drop(t);
+            let (memory, offset, internal, rest) =
+                target.aspace.lookup_mapping(a[1]).ok_or(Error::NotFound)?;
+            let flags = (internal & !crate::paging::FORK_SHARED)
+                | if internal & crate::paging::FORK_SHARED != 0 {
+                    vm::INHERIT_SHARED
+                } else {
+                    0
+                };
+            // A process capability delegates its mapped range, not unrelated
+            // bytes which happen to share the same backing object.
+            let within_page = offset % 4096;
+            let view_size = rest.checked_add(within_page).ok_or(Error::OutOfRange)?;
+            let memory = Arc::new(Memory::sliced(memory, offset - within_page, view_size)?);
+            output(p, a[2], &[within_page, flags, rest])?;
+            let r = rights::MAP
+                | rights::TRANSFER
+                | rights::DUPLICATE
+                | if flags & vm::READ != 0 {
+                    rights::READ
+                } else {
+                    0
+                }
+                | if flags & vm::WRITE != 0 && memory.writable() && authority & rights::WRITE != 0 {
+                    rights::WRITE
+                } else {
+                    0
+                }
+                | if flags & vm::EXECUTE != 0 && authority & rights::EXECUTE != 0 {
+                    rights::EXECUTE
+                } else {
+                    0
+                };
+            incoming.one(Entry::with_rights(Object::Memory(memory), r))
+        }
+
+        sys::PROCESS_READ | sys::PROCESS_WRITE => {
+            if a[3] > dross_abi::personality::MAX_COPY as u64 {
+                return Err(Error::InvalidArgs);
+            }
+            let write = n == sys::PROCESS_WRITE;
+            let target = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Process,
+                if write { rights::WRITE } else { rights::READ }
+            )?;
+            let mut bytes = if write {
+                copy_in(p, a[2], a[3])?
+            } else {
+                alloc::vec![0;a[3]as usize]
+            };
+            target.aspace.copy_remote(a[1], &mut bytes, write)?;
+            if !write {
+                copy_out(p, a[2], &bytes)?;
+            }
+            Ok(a[3])
+        }
+        sys::PROCESS_HANDLE_INSERT => {
+            let target = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Process,
+                rights::WRITE
+            )?;
+            if Arc::ptr_eq(&target, p) {
+                return Err(Error::InvalidArgs);
+            }
+            let source_id = u32::try_from(a[1]).map_err(|_| Error::BadHandle)?;
+            let transfer = |source: &mut crate::object::HandleTable,
+                            destination: &mut crate::object::HandleTable|
+             -> R {
+                let entry = source.get(source_id)?.clone();
+                if entry.rights & rights::TRANSFER == 0 {
+                    return Err(Error::AccessDenied);
+                }
+                let id = destination.insert(entry)?;
+                // Both tables stay locked through publication, so failure leaves
+                // the source intact and success moves exactly this capability.
+                source.remove(source_id)?;
+                Ok(id as u64)
+            };
+            if Arc::as_ptr(p) < Arc::as_ptr(&target) {
+                let mut source = p.handles.lock();
+                let mut destination = target.handles.lock();
+                transfer(&mut source, &mut destination)
+            } else {
+                let mut destination = target.handles.lock();
+                let mut source = p.handles.lock();
+                transfer(&mut source, &mut destination)
+            }
+        }
+        sys::THREAD_INFO => {
+            let thread = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Thread,
+                rights::READ
+            )?;
+            output(
+                p,
+                a[1],
+                &[
+                    thread.tid as u64,
+                    thread.cpu as u64,
+                    time::tsc_to_ns(thread.cpu_tsc.load(core::sync::atomic::Ordering::Relaxed)),
+                    thread.fs_base.load(core::sync::atomic::Ordering::Relaxed),
+                    thread.clear_tid.load(core::sync::atomic::Ordering::Relaxed),
+                    thread.process.as_ref().map_or(0, |p| p.pid() as u64),
+                ],
+            )
+        }
+        sys::PROCESS_PARK | sys::PROCESS_WAKE => {
+            let target = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Process,
+                rights::READ | rights::MAP
+            )?;
+            let r = if n == sys::PROCESS_WAKE {
+                crate::park::wake(&target, a[1], a[2])
+            } else {
+                let cancel = if a[5] == 0 {
+                    None
+                } else {
+                    Some(get_obj!(
+                        p.handles.lock(),
+                        u32::try_from(a[5]).map_err(|_| Error::BadHandle)?,
+                        Notification,
+                        rights::WAIT
+                    )?)
+                };
+                let me: Arc<dyn sched::Waiter> = sched::current();
+                if let Some(cancel) = &cancel {
+                    cancel.poll(&me);
+                }
+                let result = crate::park::wait(
+                    &target,
+                    a[1],
+                    a[2] as u32,
+                    sched::deadline_from_ns(a[3]),
+                    || a[4] != 0 && cancel.as_ref().is_some_and(|n| n.pending()),
+                )
+                .map(|_| 0);
+                if let Some(cancel) = cancel {
+                    cancel.unpoll(&me);
+                }
+                result
+            };
+            r.map_err(|e| match e {
+                crate::park::ParkError::Changed => Error::Busy,
+                crate::park::ParkError::TimedOut => Error::TimedOut,
+                crate::park::ParkError::Interrupted => Error::ShouldWait,
+                crate::park::ParkError::Killed => Error::PeerClosed,
+                crate::park::ParkError::Fault => Error::OutOfRange,
+                crate::park::ParkError::NoMemory => Error::NoMemory,
+            })
+        }
+        sys::LOG_READ | sys::SYSTEM_INFO => {
+            let system = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Resource,
+                rights::READ
+            )?;
+            system.check(Kind::System, 0, 1)?;
+            if n == sys::SYSTEM_INFO {
+                return output(
+                    p,
+                    a[1],
+                    &[
+                        mem::total_bytes(),
+                        mem::free_bytes(),
+                        crate::smp::online() as u64,
+                        crate::time::boot_epoch(),
+                    ],
+                );
+            }
+            let mut cursor = words(p, a[1], 1)?[0];
+            let bytes = crate::log::read_record(&mut cursor).ok_or(Error::ShouldWait)?;
+            if bytes.len() as u64 > a[3] {
+                return Err(Error::OutOfRange);
+            }
+            copy_out(p, a[2], &bytes)?;
+            output(p, a[1], &[cursor])?;
+            Ok(bytes.len() as u64)
+        }
+        sys::THREAD_SETTINGS => {
+            let thread = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Thread,
+                rights::WRITE
+            )?;
+            if a[2] >= dross_abi::USER_TOP {
+                return Err(Error::OutOfRange);
+            }
+            match a[1] {
+                0 => {
+                    thread
+                        .fs_base
+                        .store(a[2], core::sync::atomic::Ordering::Relaxed);
+                    if Arc::ptr_eq(&thread, &sched::current()) {
+                        sched::set_fs_base(a[2]);
+                    }
+                }
+                1 => thread
+                    .clear_tid
+                    .store(a[2], core::sync::atomic::Ordering::Relaxed),
+                _ => return Err(Error::InvalidArgs),
+            }
+            Ok(0)
+        }
+        _ => Err(Error::BadSyscall),
+    }
+}

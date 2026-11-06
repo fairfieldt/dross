@@ -11,7 +11,7 @@ pub fn initialize(seed: Option<crate::memory::Memory>) {
     let hardware = crate::cpu::cpuid(1, 0).2 & (1 << 30) != 0;
     assert!(
         hardware || bytes.iter().any(|&b| b != 0),
-        "Unix needs fresh secure entropy"
+        "secure entropy seed unavailable"
     );
     if hardware {
         for chunk in bytes.chunks_mut(8) {
@@ -53,7 +53,7 @@ extern "C" fn fill_on_stack(request: *mut Fill) {
     let request = unsafe { &mut *request };
     request.rng.fill_bytes(request.bytes);
 }
-pub fn fill(bytes: &mut [u8]) -> Result<(), super::Errno> {
+pub fn fill(bytes: &mut [u8]) -> Result<(), dross_abi::Error> {
     match RNG.lock().as_mut() {
         Some(rng) => {
             let mut request = Fill { rng, bytes };
@@ -74,6 +74,6 @@ pub fn fill(bytes: &mut [u8]) -> Result<(), super::Errno> {
             }
             Ok(())
         }
-        None => Err(super::EAGAIN),
+        None => Err(dross_abi::Error::ShouldWait),
     }
 }

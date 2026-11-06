@@ -91,3 +91,33 @@ mod tests {
         );
     }
 }
+
+/// Supervisor launch request. Args[0..2] are packed argv/envp lengths.
+pub const SPAWN: u64 = u64::MAX;
+
+/// Capture the stopped caller's execution context and an opaque FPU snapshot.
+pub const CAPTURE: u64 = 4;
+/// Resume with task::Context payload and optional FPU snapshot handle. Terminal operation.
+pub const RESUME: u64 = 5;
+/// Replace the stopped caller's address space from a prepared process, then resume.
+/// Handles: prepared process, optional FPU snapshot. Payload: task::Context.
+/// Header value 1 requests an 8-byte zero acknowledgment after the image commit.
+pub const REPLACE: u64 = 6;
+/// Generic user-return event after THREAD_INTERRUPT. Same per-call transport as syscalls.
+pub const UPCALL: u64 = u64::MAX - 1;
+
+pub const ACCEPT: u64 = 7;
+
+pub const EXIT: u64 = 8;
+
+pub const FAULT: u64 = u64::MAX - 2;
+
+pub const NET_REGISTER: u64 = u64::MAX - 3;
+
+pub const MOUNT: u64 = u64::MAX - 4;
+
+pub const IMAGE: u64 = u64::MAX - 5;
+
+pub const HANDLE_FD: u64 = u64::MAX - 6;
+
+pub const PUBLISH: u64 = u64::MAX - 7;

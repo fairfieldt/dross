@@ -12,9 +12,9 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use spin::{Mutex, MutexGuard};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use dross_abi::Error;
+use spin::{Mutex, MutexGuard};
 
 use crate::cpu::{self, PerCpu};
 use crate::process::Process;
@@ -47,17 +47,17 @@ struct UserStack {
 impl Drop for UserStack {
     fn drop(&mut self) {
         if let Some(process) = self.process.upgrade() {
-            process.aspace.release_stack(self.base, self.len, &self.memory);
+            process
+                .aspace
+                .release_stack(self.base, self.len, &self.memory);
         }
     }
 }
 
-impl Thread {
-    /// On a CPU or waiting for one.
-    pub fn runnable(&self) -> bool { matches!(self.state(), State::Running | State::Runnable | State::Woken) }
-}
+impl Thread {}
 
 pub struct Thread {
+    pub upcall: AtomicBool,
     /// A number for Linux programs (`gettid`).
     pub tid: u32,
     pub signals: Arc<crate::events::Signals>,
@@ -70,12 +70,6 @@ pub struct Thread {
     pub fs_base: AtomicU64,
     /// Linux `CLONE_CHILD_CLEARTID`: zeroed and woken (futex) when the thread exits.
     pub clear_tid: AtomicU64,
-    /// Linux signal state: its mask, pending set and alternate stack.
-    #[cfg(feature = "unix")]
-    pub linux_signals: Mutex<crate::linux::unix::ThreadSignals>,
-    /// The name set with `prctl`, NUL-terminated. Empty means the program's.
-    #[cfg(feature = "unix")]
-    pub linux_name: Mutex<[u8; 16]>,
     /// None for the idle threads.
     pub process: Option<Arc<Process>>,
     pub cpu: u32,
@@ -120,13 +114,15 @@ impl Thread {
     /// may retain the thread's identity without retaining its execution storage.
     fn release_execution_resources(&self) {
         let stack = self.kstack.swap(0, Ordering::Relaxed);
-        if stack != 0 { mem::free_stack(stack, KSTACK_PAGES); }
+        if stack != 0 {
+            mem::free_stack(stack, KSTACK_PAGES);
+        }
         let xsave = self.xsave.swap(0, Ordering::Relaxed);
-        if xsave != 0 { mem::free_virt(xsave, 1); }
+        if xsave != 0 {
+            mem::free_virt(xsave, 1);
+        }
         let stack = self.user_stack.lock().take();
         drop(stack);
-        #[cfg(feature = "unix")]
-        self.linux_signals.lock().exec();
         self.kernel_charge.lock().take();
     }
 }
@@ -199,7 +195,13 @@ fn cpu_of(t: &Thread) -> &'static PerCpu {
 
 /// The thread running on this CPU.
 pub fn current() -> Arc<Thread> {
-    cpu::this().sched.rq.lock().current.clone().expect("no current thread")
+    cpu::this()
+        .sched
+        .rq
+        .lock()
+        .current
+        .clone()
+        .expect("no current thread")
 }
 
 pub fn current_process() -> Arc<Process> {
@@ -207,14 +209,22 @@ pub fn current_process() -> Arc<Process> {
 }
 
 pub fn try_current_process() -> Option<Arc<Process>> {
-    cpu::this().sched.rq.lock().current.as_ref().and_then(|t| t.process.clone())
+    cpu::this()
+        .sched
+        .rq
+        .lock()
+        .current
+        .as_ref()
+        .and_then(|t| t.process.clone())
 }
 
 #[cfg(feature = "audit-test")]
 static FAIL_SPAWN: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(-1);
 fn spawn_step(step: isize) -> Result<(), Error> {
     #[cfg(feature = "audit-test")]
-    if FAIL_SPAWN.load(Ordering::Relaxed) == step { return Err(Error::NoMemory); }
+    if FAIL_SPAWN.load(Ordering::Relaxed) == step {
+        return Err(Error::NoMemory);
+    }
     let _ = step;
     Ok(())
 }
@@ -226,13 +236,19 @@ pub fn audit_test() {
     for step in 0..4 {
         let process = Process::new_in("partial-thread", account.clone()).unwrap();
         FAIL_SPAWN.store(step, Ordering::Relaxed);
-        assert!(matches!(spawn_owned(process.clone(), 0, 0, 0, 4096), Err(Error::NoMemory)));
+        assert!(matches!(
+            spawn_owned(process.clone(), 0, 0, 0, 4096),
+            Err(Error::NoMemory)
+        ));
         FAIL_SPAWN.store(-1, Ordering::Relaxed);
         assert_eq!(THREADS[0].load(Ordering::Relaxed), count);
         // Complete every preparation stage on retry, then reject publication.
         // Actual successful publication/join is checked by the native selftest.
         process.kill(0);
-        assert!(matches!(spawn_owned(process.clone(), 0, 0, 0, 4096), Err(Error::PeerClosed)));
+        assert!(matches!(
+            spawn_owned(process.clone(), 0, 0, 0, 4096),
+            Err(Error::PeerClosed)
+        ));
         drop(process);
         assert_eq!(THREADS[0].load(Ordering::Relaxed), count);
         assert_eq!(account.stats()[0], 0);
@@ -240,7 +256,10 @@ pub fn audit_test() {
     crate::println!("recovery: all 4 partial thread failures reclaim account and scheduler count");
     let process = Process::new("stopped-thread-publication").unwrap();
     process.kill(0);
-    assert!(matches!(spawn_user(process, 0, 0, 0, 0), Err(Error::PeerClosed)));
+    assert!(matches!(
+        spawn_user(process, 0, 0, 0, 0),
+        Err(Error::PeerClosed)
+    ));
     crate::println!("sched: stopped process rejects thread publication");
 }
 
@@ -248,6 +267,7 @@ pub fn audit_test() {
 pub fn init_cpu() {
     let pc = cpu::this();
     let idle = Arc::new(Thread {
+        upcall: AtomicBool::new(false),
         tid: 0,
         signals: crate::events::Signals::new(0),
         exited: WaitCell::new(false),
@@ -256,10 +276,6 @@ pub fn init_cpu() {
         cpu_tsc: AtomicU64::new(0),
         fs_base: AtomicU64::new(0),
         clear_tid: AtomicU64::new(0),
-        #[cfg(feature = "unix")]
-        linux_signals: Mutex::new(crate::linux::unix::ThreadSignals::new(0)),
-        #[cfg(feature = "unix")]
-        linux_name: Mutex::new([0; 16]),
         process: None,
         cpu: pc.index,
         kstack: AtomicU64::new(0),
@@ -273,7 +289,10 @@ pub fn init_cpu() {
     let mut rq = pc.sched.rq.lock();
     rq.current = Some(idle.clone());
     rq.idle = Some(idle);
-    rq.cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    rq.cr3 = x86_64::registers::control::Cr3::read()
+        .0
+        .start_address()
+        .as_u64();
 }
 
 global_asm!(
@@ -312,7 +331,13 @@ unsafe extern "C" {
 
 /// Creates a user thread of `process` on `cpu`, starting at `rip` with `rsp` and `arg` in rdi, and makes it
 /// runnable.
-pub fn spawn_user(process: Arc<Process>, cpu_index: u32, rip: u64, rsp: u64, arg: u64) -> Result<Arc<Thread>, Error> {
+pub fn spawn_user(
+    process: Arc<Process>,
+    cpu_index: u32,
+    rip: u64,
+    rsp: u64,
+    arg: u64,
+) -> Result<Arc<Thread>, Error> {
     let mut regs = [0u64; 22];
     regs[9] = arg;
     regs[17] = rip;
@@ -321,28 +346,118 @@ pub fn spawn_user(process: Arc<Process>, cpu_index: u32, rip: u64, rsp: u64, arg
 }
 
 /// A stack with a thread lifetime. Existing caller-owned THREAD_CREATE is unchanged.
-pub fn spawn_owned(process: Arc<Process>, cpu_index: u32, entry: u64, arg: u64, size: u64) -> Result<Arc<Thread>, Error> {
-    if cpu::get(cpu_index as usize).is_none() || size < 4096 || size > 16 << 20 || size % 4096 != 0 { return Err(Error::InvalidArgs); }
-    let memory = Arc::new(crate::memory::Memory::anonymous_in(size, false, false, process.account.clone())?);
-    let base = process.aspace.map(memory.clone(), 0, size, 0, dross_abi::vm::READ | dross_abi::vm::WRITE)?;
-    let stack = UserStack { process: Arc::downgrade(&process), memory, base, len: size };
-    let mut regs = [0u64; 22]; regs[9] = arg; regs[17] = entry; regs[20] = base + size - 8;
-    spawn_with_stack(process, cpu_index, regs, 0, Some(stack))
+pub fn spawn_owned(
+    process: Arc<Process>,
+    cpu_index: u32,
+    entry: u64,
+    arg: u64,
+    size: u64,
+) -> Result<Arc<Thread>, Error> {
+    if cpu::get(cpu_index as usize).is_none() || size < 4096 || size > 16 << 20 || size % 4096 != 0
+    {
+        return Err(Error::InvalidArgs);
+    }
+    let memory = Arc::new(crate::memory::Memory::anonymous_in(
+        size,
+        false,
+        false,
+        process.account.clone(),
+    )?);
+    let base = process.aspace.map(
+        memory.clone(),
+        0,
+        size,
+        0,
+        dross_abi::vm::READ | dross_abi::vm::WRITE,
+    )?;
+    let stack = UserStack {
+        process: Arc::downgrade(&process),
+        memory,
+        base,
+        len: size,
+    };
+    let mut regs = [0u64; 22];
+    regs[9] = arg;
+    regs[17] = entry;
+    regs[20] = base + size - 8;
+    spawn_with_stack(process, cpu_index, regs, 0, Some(stack), None, None)
 }
 
 /// Creates a user thread that starts with the registers `regs` (`interrupts::Frame` layout; segment selectors
 /// and flags are set here) and FS base `fs_base`.
-pub fn spawn_with(process: Arc<Process>, cpu_index: u32, regs: [u64; 22], fs_base: u64) -> Result<Arc<Thread>, Error> {
-    spawn_with_stack(process, cpu_index, regs, fs_base, None)
+pub fn spawn_with(
+    process: Arc<Process>,
+    cpu_index: u32,
+    regs: [u64; 22],
+    fs_base: u64,
+) -> Result<Arc<Thread>, Error> {
+    spawn_with_stack(process, cpu_index, regs, fs_base, None, None, None)
 }
-fn spawn_with_stack(process: Arc<Process>, cpu_index: u32, mut regs: [u64; 22], fs_base: u64, user_stack: Option<UserStack>) -> Result<Arc<Thread>, Error> {
-    if cpu::get(cpu_index as usize).is_none() { return Err(Error::InvalidArgs); }
-    let kernel_charge = process.account.reserve(((KSTACK_PAGES + 1) * 4096) as u64)?;
+pub fn spawn_with_actions(
+    process: Arc<Process>,
+    cpu_index: u32,
+    regs: [u64; 22],
+    fs_base: u64,
+    actions: Option<dross_abi::task::StartupActions>,
+) -> Result<Arc<Thread>, Error> {
+    spawn_with_stack(process, cpu_index, regs, fs_base, None, actions, None)
+}
+pub fn spawn_snapshot(
+    process: Arc<Process>,
+    cpu_index: u32,
+    regs: [u64; 22],
+    fs_base: u64,
+    actions: Option<dross_abi::task::StartupActions>,
+    snapshot: &crate::control::Execution,
+) -> Result<Arc<Thread>, Error> {
+    spawn_with_stack(
+        process,
+        cpu_index,
+        regs,
+        fs_base,
+        None,
+        actions,
+        Some(snapshot),
+    )
+}
+fn spawn_with_stack(
+    process: Arc<Process>,
+    cpu_index: u32,
+    mut regs: [u64; 22],
+    fs_base: u64,
+    user_stack: Option<UserStack>,
+    actions: Option<dross_abi::task::StartupActions>,
+    snapshot: Option<&crate::control::Execution>,
+) -> Result<Arc<Thread>, Error> {
+    let _construction = process.construction()?;
+    let actions = actions.unwrap_or_default();
+    if actions.flags & !3 != 0 || actions.exit_word >= dross_abi::USER_TOP {
+        return Err(Error::OutOfRange);
+    }
+    let parent = if actions.flags & 1 != 0 {
+        Some(process.aspace.prepare_remote(actions.parent_tid, 4, true)?)
+    } else {
+        None
+    };
+    let child = if actions.flags & 2 != 0 {
+        Some(process.aspace.prepare_remote(actions.child_tid, 4, true)?)
+    } else {
+        None
+    };
+    if cpu::get(cpu_index as usize).is_none() {
+        return Err(Error::InvalidArgs);
+    }
+    let kernel_charge = process
+        .account
+        .reserve(((KSTACK_PAGES + 1) * 4096) as u64)?;
     spawn_step(0)?;
     let kstack = mem::try_alloc_stack(KSTACK_PAGES)?;
     let xsave = match spawn_step(1).and_then(|_| mem::try_alloc_zeroed(1, 4096)) {
         Ok(xsave) => xsave,
-        Err(e) => { mem::free_stack(kstack, KSTACK_PAGES); return Err(e); }
+        Err(e) => {
+            mem::free_stack(kstack, KSTACK_PAGES);
+            return Err(e);
+        }
     };
     // The state a new thread starts with: x87 and SSE in their initial state (XSTATE_BV 0), except that XRSTOR
     // always loads MXCSR from memory, so it must hold the default (all exceptions masked), not zero.
@@ -366,6 +481,7 @@ fn spawn_with_stack(process: Arc<Process>, cpu_index: u32, mut regs: [u64; 22], 
         sw.add(6).write(thread_start as *const () as u64);
     }
     let t = Arc::new(Thread {
+        upcall: AtomicBool::new(false),
         tid: NEXT_TID.fetch_add(1, Ordering::Relaxed),
         signals: crate::events::Signals::new(0),
         exited: WaitCell::new(false),
@@ -373,11 +489,7 @@ fn spawn_with_stack(process: Arc<Process>, cpu_index: u32, mut regs: [u64; 22], 
         kernel_charge: Mutex::new(Some(kernel_charge)),
         cpu_tsc: AtomicU64::new(0),
         fs_base: AtomicU64::new(fs_base),
-        clear_tid: AtomicU64::new(0),
-        #[cfg(feature = "unix")]
-        linux_signals: Mutex::new(crate::linux::unix::ThreadSignals::new(if try_current_process().is_some() { current().linux_signals.lock().mask } else { 0 })),
-        #[cfg(feature = "unix")]
-        linux_name: Mutex::new(if try_current_process().is_some() { *current().linux_name.lock() } else { [0; 16] }),
+        clear_tid: AtomicU64::new(actions.exit_word),
         process: Some(process.clone()),
         cpu: cpu_index,
         kstack: AtomicU64::new(kstack),
@@ -386,6 +498,9 @@ fn spawn_with_stack(process: Arc<Process>, cpu_index: u32, mut regs: [u64; 22], 
         killed: AtomicBool::new(false),
         xsave: AtomicU64::new(xsave),
     });
+    if let Some(snapshot) = snapshot {
+        install_fpu(&t, snapshot);
+    }
     spawn_step(2)?;
     // Once published, kill() may wake it on another CPU before our wake below.
     // Its exit must already have a matching scheduler count to remove.
@@ -396,28 +511,29 @@ fn spawn_with_stack(process: Arc<Process>, cpu_index: u32, mut regs: [u64; 22], 
         let mut rq = cpu::get(cpu_index as usize).unwrap().sched.rq.lock();
         let queue_extra = (count + 1).saturating_sub(rq.queue.len());
         let timer_extra = (count + 1).saturating_sub(rq.timers.len());
-        rq.queue.try_reserve(queue_extra).and_then(|_| rq.timers.try_reserve(timer_extra))
+        rq.queue
+            .try_reserve(queue_extra)
+            .and_then(|_| rq.timers.try_reserve(timer_extra))
     };
     if reserved.is_err() || spawn_step(3).is_err() {
         THREADS[cpu_index as usize].fetch_sub(1, Ordering::Relaxed);
         return Err(Error::NoMemory);
     }
-    if let Err(e) = process.add_thread(&t) {
+    if let Err(e) = process.add_thread_with(&t, || {
+        let bytes = t.tid.to_le_bytes();
+        if let Some(parent) = &parent {
+            parent.write(&bytes);
+        }
+        if let Some(child) = &child {
+            child.write(&bytes);
+        }
+        Ok(())
+    }) {
         THREADS[cpu_index as usize].fetch_sub(1, Ordering::Relaxed);
         return Err(e);
     }
     wake(&t);
     Ok(t)
-}
-
-/// Called before a same-CPU fork child can run: inherit the live XSAVE state.
-#[cfg(feature = "unix")]
-pub fn copy_fpu_to(child: &Thread) {
-    assert_eq!(child.cpu, cpu::index());
-    let mask = cpu::xsave_mask();
-    // SAFETY: the child is queued on this CPU and cannot run while the kernel has
-    // interrupts disabled. Its XSAVE page is aligned and not used concurrently.
-    unsafe { core::arch::asm!("xsave64 [{}]", in(reg) child.xsave.load(Ordering::Relaxed), in("eax") mask as u32, in("edx") (mask >> 32) as u32); }
 }
 
 static NEXT_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(100);
@@ -430,13 +546,17 @@ pub fn set_fs_base(v: u64) {
 }
 
 /// User threads living on each CPU.
-static THREADS: [core::sync::atomic::AtomicU32; cpu::MAX_CPUS] = [const { core::sync::atomic::AtomicU32::new(0) }; cpu::MAX_CPUS];
+static THREADS: [core::sync::atomic::AtomicU32; cpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; cpu::MAX_CPUS];
 
 /// The CPU for a thread whose creator doesn't choose: the one with the fewest threads, the highest-numbered on a
 /// tie (CPU 0 takes the boot work and most interrupts). Threads never move, so this decides for their lifetime.
 pub fn pick_cpu() -> u32 {
     let n = crate::smp::online() as usize;
-    (0..n).rev().min_by_key(|&c| THREADS[c].load(Ordering::Relaxed)).unwrap_or(0) as u32
+    (0..n)
+        .rev()
+        .min_by_key(|&c| THREADS[c].load(Ordering::Relaxed))
+        .unwrap_or(0) as u32
 }
 
 /// Makes `t` runnable (or keeps it running if it hasn't left its CPU yet).
@@ -447,7 +567,7 @@ pub fn wake(t: &Arc<Thread>) {
         State::Blocking => {
             t.set(State::Woken);
             rq.timers.retain(|(_, w)| !Arc::ptr_eq(w, t));
-        },
+        }
         State::Blocked => {
             t.set(State::Runnable);
             rq.timers.retain(|(_, w)| !Arc::ptr_eq(w, t));
@@ -464,7 +584,6 @@ pub fn wake(t: &Arc<Thread>) {
 }
 
 /// Gets a thread running on another CPU back into the kernel, where it looks for signals. One on this CPU is here already.
-#[cfg(feature = "unix")]
 pub fn kick(t: &Arc<Thread>) {
     if t.cpu != cpu::this().index && t.state() == State::Running {
         apic::send_ipi(cpu_of(t).apic_id, interrupts::RESCHED as u64);
@@ -494,6 +613,11 @@ pub fn cancel_block(me: &Arc<Thread>) {
 pub fn exit_current() -> ! {
     let me = current();
     if let Some(p) = &me.process {
+        let word = me.clear_tid.swap(0, Ordering::AcqRel);
+        if word != 0 {
+            let _ = p.aspace.copy_remote(word, &mut 0u32.to_le_bytes(), true);
+            let _ = crate::park::wake(p, word, u64::MAX);
+        }
         p.thread_exited(&me);
         THREADS[me.cpu as usize].fetch_sub(1, Ordering::Relaxed);
     }
@@ -511,15 +635,23 @@ pub fn preempt_point() {
         if asked != 0 && time::ms_since(asked) > 5.0 {
             let me = current();
             let name = me.process.as_ref().map_or("idle", |p| p.name.as_str());
-            crate::println!("sched: cpu{} rescheduled {:.1} ms after its timer ({}, last system call {})",
-                pc.index, time::ms_since(asked), name, pc.sched.last_syscall.load(Ordering::Relaxed));
+            crate::println!(
+                "sched: cpu{} rescheduled {:.1} ms after its timer ({}, last system call {})",
+                pc.index,
+                time::ms_since(asked),
+                name,
+                pc.sched.last_syscall.load(Ordering::Relaxed)
+            );
         }
         schedule();
     }
 }
 
 pub fn request_resched() {
-    cpu::this().sched.need_resched.store(true, Ordering::Release);
+    cpu::this()
+        .sched
+        .need_resched
+        .store(true, Ordering::Release);
 }
 
 /// The timer fired: wake expired sleepers; the time slice may be over.
@@ -531,21 +663,38 @@ pub fn timer_interrupt() {
     for _ in 0..32 {
         let due = {
             let mut rq = pc.sched.rq.lock();
-            let Some(entry) = rq.object_timers.iter_mut().flatten().find(|e| e.deadline != u64::MAX && e.deadline <= now) else { break };
+            let Some(entry) = rq
+                .object_timers
+                .iter_mut()
+                .flatten()
+                .find(|e| e.deadline != u64::MAX && e.deadline <= now)
+            else {
+                break;
+            };
             let deadline = core::mem::replace(&mut entry.deadline, u64::MAX);
-            entry.owner.upgrade().map(|timer| (timer, entry.generation, deadline))
+            entry
+                .owner
+                .upgrade()
+                .map(|timer| (timer, entry.generation, deadline))
         };
-        if let Some((timer, generation, deadline)) = due { timer.expire(generation, deadline, now); }
+        if let Some((timer, generation, deadline)) = due {
+            timer.expire(generation, deadline, now);
+        }
     }
     for _ in 0..64 {
         let due = {
             let mut rq = pc.sched.rq.lock();
-            let Some(index) = rq.timers.iter().position(|(deadline, _)| *deadline <= now) else { break };
+            let Some(index) = rq.timers.iter().position(|(deadline, _)| *deadline <= now) else {
+                break;
+            };
             rq.timers.swap_remove(index).1
         };
         wake(&due);
     }
-    let _ = pc.sched.resched_at.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    let _ = pc
+        .sched
+        .resched_at
+        .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
     pc.sched.need_resched.store(true, Ordering::Release);
 }
 
@@ -553,11 +702,6 @@ pub fn timer_interrupt() {
 /// How long threads have run on a CPU (TSC).
 pub fn busy_tsc(index: usize) -> u64 {
     cpu::get(index).map_or(0, |pc| pc.sched.busy.load(Ordering::Relaxed))
-}
-
-/// How long the calling thread has run since the scheduler last counted it (TSC).
-pub fn uncounted_tsc() -> u64 {
-    cpu::rdtsc().saturating_sub(cpu::this().sched.counted.load(Ordering::Relaxed))
 }
 
 pub fn schedule() {
@@ -588,7 +732,10 @@ pub fn schedule() {
         State::Dead => {}
         s => panic!("current thread in state {s:?}"),
     }
-    let next = rq.queue.pop_front().unwrap_or_else(|| rq.idle.clone().unwrap());
+    let next = rq
+        .queue
+        .pop_front()
+        .unwrap_or_else(|| rq.idle.clone().unwrap());
     next.set(State::Running);
     if Arc::ptr_eq(&next, &cur) {
         arm_timer(&mut rq);
@@ -654,19 +801,30 @@ extern "C" fn after_switch() {
     let r = cpu::this().sched.rq.lock().reap.take();
     if let Some(t) = &r {
         t.release_execution_resources();
-        t.exited.update(|exited| { *exited = true; t.signals.set(dross_abi::event::EXITED, dross_abi::event::EXITED); });
-        if let Some(p) = &t.process { p.thread_stopped(); }
+        t.exited.update(|exited| {
+            *exited = true;
+            t.signals
+                .set(dross_abi::event::EXITED, dross_abi::event::EXITED);
+        });
+        if let Some(p) = &t.process {
+            p.thread_stopped();
+        }
     }
     drop(r);
     crate::ipc::reap_deferred();
-    crate::linux::reap_socket_cycles();
     crate::mem::reap_stack_tables();
     crate::heap::reap_deferred();
 }
 
 /// Programs this CPU's timer for the earliest of: the slice end (only when others wait), sleep deadlines.
 fn arm_timer(rq: &mut RunQueue) {
-    let mut at = rq.timers.iter().map(|(d, _)| *d).chain(rq.object_timers.iter().flatten().map(|e| e.deadline)).min().unwrap_or(u64::MAX);
+    let mut at = rq
+        .timers
+        .iter()
+        .map(|(d, _)| *d)
+        .chain(rq.object_timers.iter().flatten().map(|e| e.deadline))
+        .min()
+        .unwrap_or(u64::MAX);
     if !rq.queue.is_empty() {
         at = at.min(rq.slice_end);
     }
@@ -680,8 +838,16 @@ fn arm_timer(rq: &mut RunQueue) {
 /// Timer slots are reserved once. Arm/reset/expiry never allocate entries.
 pub fn register_timer(timer: &Arc<crate::timer::Timer>) -> Result<usize, Error> {
     let mut rq = cpu::this().sched.rq.lock();
-    let slot = rq.object_timers.iter_mut().position(|entry| entry.as_ref().is_none_or(|e| e.owner.strong_count() == 0)).ok_or(Error::NoResources)?;
-    rq.object_timers[slot] = Some(ObjectTimer { owner: Arc::downgrade(timer), deadline: u64::MAX, generation: 0 });
+    let slot = rq
+        .object_timers
+        .iter_mut()
+        .position(|entry| entry.as_ref().is_none_or(|e| e.owner.strong_count() == 0))
+        .ok_or(Error::NoResources)?;
+    rq.object_timers[slot] = Some(ObjectTimer {
+        owner: Arc::downgrade(timer),
+        deadline: u64::MAX,
+        generation: 0,
+    });
     Ok(slot)
 }
 pub fn set_timer(timer: &crate::timer::Timer, generation: u64, deadline: u64) {
@@ -693,22 +859,35 @@ pub fn set_timer(timer: &crate::timer::Timer, generation: u64, deadline: u64) {
         assert_eq!(entry.owner.as_ptr(), timer as *const _);
         entry.generation = generation;
         entry.deadline = deadline;
-        if pc.index == cpu::index() { arm_timer(&mut rq); }
+        if pc.index == cpu::index() {
+            arm_timer(&mut rq);
+        }
     }
-    if pc.index != cpu::index() { apic::send_ipi(pc.apic_id, interrupts::RESCHED as u64); }
+    if pc.index != cpu::index() {
+        apic::send_ipi(pc.apic_id, interrupts::RESCHED as u64);
+    }
 }
 pub fn unregister_timer(timer: &crate::timer::Timer) {
     let slot = timer.slot.load(Ordering::Relaxed);
-    if slot == usize::MAX { return; }
+    if slot == usize::MAX {
+        return;
+    }
     let pc = cpu::get(timer.cpu as usize).unwrap();
     {
         let mut rq = pc.sched.rq.lock();
-        if rq.object_timers[slot].as_ref().is_some_and(|e| core::ptr::eq(e.owner.as_ptr(), timer)) {
+        if rq.object_timers[slot]
+            .as_ref()
+            .is_some_and(|e| core::ptr::eq(e.owner.as_ptr(), timer))
+        {
             rq.object_timers[slot] = None;
         }
-        if pc.index == cpu::index() { arm_timer(&mut rq); }
+        if pc.index == cpu::index() {
+            arm_timer(&mut rq);
+        }
     }
-    if pc.index != cpu::index() { apic::send_ipi(pc.apic_id, interrupts::RESCHED as u64); }
+    if pc.index != cpu::index() {
+        apic::send_ipi(pc.apic_id, interrupts::RESCHED as u64);
+    }
 }
 
 /// Lets this CPU take pending interrupts (timers, wakeups, TLB shootdowns) and run other threads in the middle of
@@ -731,10 +910,15 @@ pub fn idle() -> ! {
         // Post-switch reclamation can publish process exit and wake a waiter on
         // this CPU after schedule selected idle. Run it before halting.
         crate::ipc::reap_deferred();
-        crate::linux::reap_socket_cycles();
         crate::mem::reap_stack_tables();
         crate::heap::reap_deferred();
-        if crate::ipc::has_deferred() || crate::linux::socket_cycles_deferred() || crate::heap::has_retired() || crate::mem::stack_reclaim_pending() || !cpu::this().sched.rq.lock().queue.is_empty() { continue; }
+        if crate::ipc::has_deferred()
+            || crate::heap::has_retired()
+            || crate::mem::stack_reclaim_pending()
+            || !cpu::this().sched.rq.lock().queue.is_empty()
+        {
+            continue;
+        }
         x86_64::instructions::interrupts::enable_and_hlt();
         x86_64::instructions::interrupts::disable();
     }
@@ -769,7 +953,9 @@ pub struct WaitCell<T> {
 
 impl<T> WaitCell<T> {
     pub const fn new(v: T) -> Self {
-        WaitCell { inner: Mutex::new((v, Vec::new())) }
+        WaitCell {
+            inner: Mutex::new((v, Vec::new())),
+        }
     }
 
     /// Reads or changes the state without waking anyone.
@@ -799,39 +985,62 @@ impl<T> WaitCell<T> {
     }
 
     pub fn unregister(&self, me: &Arc<dyn Waiter>) {
-        self.inner.lock().1.retain(|t| !core::ptr::addr_eq(Arc::as_ptr(t), Arc::as_ptr(me)));
+        self.inner
+            .lock()
+            .1
+            .retain(|t| !core::ptr::addr_eq(Arc::as_ptr(t), Arc::as_ptr(me)));
     }
 
     /// Blocks until `f` returns `Some`, the deadline (TSC) passes or the thread is killed.
-    pub fn wait<R>(&self, deadline_tsc: u64, f: impl FnMut(&mut T) -> Option<R>) -> Result<R, WaitError> {
+    pub fn wait<R>(
+        &self,
+        deadline_tsc: u64,
+        f: impl FnMut(&mut T) -> Option<R>,
+    ) -> Result<R, WaitError> {
         self.wait_inner(deadline_tsc, f, true, None)
     }
 
     /// Kernel transactions defer ordinary signals until their reply is consumed.
     /// Process death and the deadline still interrupt the wait.
-    #[cfg(feature = "unix")]
-    pub fn wait_uninterruptible<R>(&self, deadline_tsc: u64, f: impl FnMut(&mut T) -> Option<R>) -> Result<R, WaitError> {
+    pub fn wait_uninterruptible<R>(
+        &self,
+        deadline_tsc: u64,
+        f: impl FnMut(&mut T) -> Option<R>,
+    ) -> Result<R, WaitError> {
         self.wait_inner(deadline_tsc, f, false, None)
     }
 
     /// Serialize a state transaction with an external ownership graph, but
     /// release that lock before sleeping. State check and waiter registration
     /// remain atomic with writers.
-    pub fn wait_serialized<R>(&self, deadline_tsc: u64, interruptible: bool, serial: &Mutex<()>, f: impl FnMut(&mut T) -> Option<R>) -> Result<R, WaitError> {
+    pub fn wait_serialized<R>(
+        &self,
+        deadline_tsc: u64,
+        interruptible: bool,
+        serial: &Mutex<()>,
+        f: impl FnMut(&mut T) -> Option<R>,
+    ) -> Result<R, WaitError> {
         self.wait_inner(deadline_tsc, f, interruptible, Some(serial))
     }
 
-    /// As `wait_serialized`, uninterruptible, and if not `killable` going on after a kill.
-    #[cfg(feature = "unix")]
-    pub fn wait_message<R>(&self, deadline_tsc: u64, killable: bool, serial: &Mutex<()>, f: impl FnMut(&mut T) -> Option<R>) -> Result<R, WaitError> {
-        self.wait_inner_killable(deadline_tsc, f, false, Some(serial), killable)
-    }
-
-    fn wait_inner<R>(&self, deadline_tsc: u64, f: impl FnMut(&mut T) -> Option<R>, interruptible: bool, serial: Option<&Mutex<()>>) -> Result<R, WaitError> {
+    fn wait_inner<R>(
+        &self,
+        deadline_tsc: u64,
+        f: impl FnMut(&mut T) -> Option<R>,
+        interruptible: bool,
+        serial: Option<&Mutex<()>>,
+    ) -> Result<R, WaitError> {
         self.wait_inner_killable(deadline_tsc, f, interruptible, serial, true)
     }
 
-    fn wait_inner_killable<R>(&self, deadline_tsc: u64, mut f: impl FnMut(&mut T) -> Option<R>, _interruptible: bool, serial: Option<&Mutex<()>>, killable: bool) -> Result<R, WaitError> {
+    fn wait_inner_killable<R>(
+        &self,
+        deadline_tsc: u64,
+        mut f: impl FnMut(&mut T) -> Option<R>,
+        _interruptible: bool,
+        serial: Option<&Mutex<()>>,
+        killable: bool,
+    ) -> Result<R, WaitError> {
         let me = current();
         loop {
             let serial = serial.map(Mutex::lock);
@@ -839,8 +1048,6 @@ impl<T> WaitCell<T> {
             if let Some(r) = f(&mut g.0) {
                 return Ok(r);
             }
-            #[cfg(feature = "unix")]
-            if _interruptible && me.process.as_ref().is_some_and(|p| p.linux.is_some() && crate::linux::unix::interrupted(p)) { return Err(WaitError::Killed); }
             if killable && me.killed() {
                 return Err(WaitError::Killed);
             }
@@ -852,7 +1059,10 @@ impl<T> WaitCell<T> {
             drop(g);
             drop(serial);
             schedule();
-            self.inner.lock().1.retain(|t| !core::ptr::addr_eq(Arc::as_ptr(t), Arc::as_ptr(&me)));
+            self.inner
+                .lock()
+                .1
+                .retain(|t| !core::ptr::addr_eq(Arc::as_ptr(t), Arc::as_ptr(&me)));
         }
     }
 }
@@ -870,5 +1080,21 @@ pub fn sleep_ns(ns: u64) -> Result<(), WaitError> {
 
 /// A TSC deadline from a deadline in ns of `time::now_ns` (`u64::MAX` stays forever).
 pub fn deadline_from_ns(ns: u64) -> u64 {
-    if ns == u64::MAX { u64::MAX } else { time::tsc_at_ns(ns) }
+    if ns == u64::MAX {
+        u64::MAX
+    } else {
+        time::tsc_at_ns(ns)
+    }
+}
+
+/// Install immutable saved FPU state before publishing a new child.
+pub fn install_fpu(child: &Thread, image: &crate::control::Execution) {
+    // SAFETY: the child has not been published and its XSAVE page is private.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            image.bytes().as_ptr(),
+            child.xsave.load(Ordering::Relaxed) as *mut u8,
+            4096,
+        );
+    }
 }
