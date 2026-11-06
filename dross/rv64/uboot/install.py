@@ -15,8 +15,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import netboot  # noqa: E402
 
-GPT_BLOCKS = 34
-BACKUP_GPT = 62333919
+# LBA and block count of each GPT copy; the card ends at block 62333951.
+GPT_COPIES = ((0, 34), (62333919, 33))
 SCRATCH = 0x90000000
 
 
@@ -48,9 +48,9 @@ def read_blocks(console, address, lba, count):
 
 def gpt_crcs(console):
     crcs = []
-    for lba in (0, BACKUP_GPT):
-        read_blocks(console, SCRATCH, lba, GPT_BLOCKS)
-        crcs.append(board_crc(console, SCRATCH, GPT_BLOCKS * netboot.BLOCK))
+    for lba, count in GPT_COPIES:
+        read_blocks(console, SCRATCH, lba, count)
+        crcs.append(board_crc(console, SCRATCH, count * netboot.BLOCK))
     return crcs
 
 
