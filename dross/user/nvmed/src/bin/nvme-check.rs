@@ -1,0 +1,294 @@
+//! Checks nvmed from outside, as a client. `%mode` picks what:
+//! `files`: through fsd. The first boot on a disk writes and syncs, the next checks that it lasted and removes it.
+//! `block`: the block protocol directly, on a disk where LBA 2048 fails one read and LBA 4096 one write.
+//! `hang`: the first write never finishes, on a disk throttled so that it can't.
+//! `files-fail`: through fsd on a disk that fails every write, which must end in errors and a clean stop, not a hang.
+//! `read-only`: reads, and writes refused before the device sees them. For a disk whose contents matter.
+//! Then it ends the client side and takes nvmed's report of how the controller stopped. `user/nvmed/test-qemu.py` runs these.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::{format, string::String, vec::Vec};
+use dross_abi::vm;
+use dross_rt::{
+    Handle,
+    bootstrap::Bootstrap,
+    deadline::{Deadline, Duration},
+    owned::OwnedHandle,
+    println,
+    protocol::filesystem::{Directory, FileError, open_flags::{CREATE, READ, TRUNCATE, WRITE}},
+    sys,
+};
+use nvmed::service::{EINVAL, EIO, EROFS};
+dross_rt::main!(main);
+
+const DIRECTORY: &str = "nvme-check";
+const LARGE: &str = "nvme-check/large.bin";
+const SMALL: &str = "nvme-check/small.txt";
+const RENAMED: &str = "nvme-check/renamed.txt";
+const SMALL_TEXT: &[u8] = b"Dross NVMe\n";
+const LARGE_BYTES: usize = 3 << 20;
+const REWRITE_AT: usize = 1 << 20;
+const REWRITE: &[u8] = b"rewritten in place";
+const READ_FAILS_AT: u64 = 2048;
+const WRITE_FAILS_AT: u64 = 4096;
+const PATTERN_AT: u64 = 16384;
+
+fn soon() -> Deadline {
+    Deadline::from_now(Duration::from_secs(300))
+}
+
+fn pattern(length: usize, seed: u8) -> Vec<u8> {
+    (0..length).map(|at| (at ^ (at >> 8) ^ (at >> 16)) as u8 ^ seed).collect()
+}
+
+fn large_file() -> Vec<u8> {
+    let mut large = pattern(LARGE_BYTES, 0);
+    large[REWRITE_AT..REWRITE_AT + REWRITE.len()].copy_from_slice(REWRITE);
+    large
+}
+
+fn write_phase(root: &mut Directory) -> Result<(), FileError> {
+    root.create_directory(DIRECTORY, soon())?;
+    let mut file = root.open(LARGE, WRITE | CREATE | TRUNCATE, soon())?;
+    file.write_all(0, &pattern(LARGE_BYTES, 0), soon())?;
+    file.sync(soon())?;
+    file.write_all(REWRITE_AT as u64, REWRITE, soon())?;
+    file.sync(soon())?;
+    let mut small = root.open(SMALL, WRITE | CREATE | TRUNCATE, soon())?;
+    small.write_all(0, SMALL_TEXT, soon())?;
+    small.sync(soon())?;
+    root.rename(SMALL, RENAMED, soon())?;
+    root.sync(soon())?;
+    if root.open(LARGE, READ, soon())?.read_to_end(4 << 20, soon())? != large_file() {
+        println!("nvme-check: the large file reads back wrong");
+        return Err(FileError::Failed);
+    }
+    Ok(())
+}
+
+fn verify_phase(root: &mut Directory) -> Result<(), FileError> {
+    let large = root.open(LARGE, READ, soon())?.read_to_end(4 << 20, soon())?;
+    let small = root.open(RENAMED, READ, soon())?.read_to_end(4096, soon())?;
+    if large != large_file() || small != SMALL_TEXT {
+        println!("nvme-check: what was written didn't last: {} bytes, {:?}", large.len(), small.len());
+        return Err(FileError::Failed);
+    }
+    root.remove(LARGE, soon())?;
+    root.remove(RENAMED, soon())?;
+    root.remove(DIRECTORY, soon())?;
+    root.sync(soon())
+}
+
+fn files(boot: &Bootstrap) -> bool {
+    // SAFETY: the bootstrap's handle, used only here.
+    let Ok(mut root) = Directory::new(unsafe { OwnedHandle::from_raw(boot.handle("files").expect("files")) }) else {
+        return false;
+    };
+    let (phase, result) = match root.info(DIRECTORY, soon()) {
+        Err(FileError::NotFound) => ("write", write_phase(&mut root)),
+        Ok(_) => ("verify", verify_phase(&mut root)),
+        Err(error) => ("info", Err(error)),
+    };
+    println!("nvme-check: files {phase}: {result:?}");
+    result.is_ok()
+}
+
+struct Disk {
+    channel: Handle,
+    window: &'static mut [u8],
+    block_bytes: u64,
+    blocks: u64,
+    failed: u32,
+}
+
+impl Disk {
+    fn open(channel: Handle) -> Option<Disk> {
+        let mut reply = [0u8; 20];
+        let mut handles = [Handle(0); 1];
+        sys::channel_write(channel, &[0], &[]).ok()?;
+        let (length, attached) = sys::channel_read(channel, &mut reply, &mut handles, sys::after_ms(120_000)).ok()?;
+        if length != 20 || attached != 1 || reply[..8] != [0; 8] {
+            return None;
+        }
+        let size = sys::mem_size(handles[0]).ok()?;
+        let at = sys::vm_map(handles[0], 0, size, 0, vm::READ | vm::WRITE).ok()?;
+        Some(Disk {
+            channel,
+            // SAFETY: a mapping of the window that stays for the life of the program.
+            window: unsafe { core::slice::from_raw_parts_mut(at as *mut u8, size as usize) },
+            block_bytes: u32::from_le_bytes(reply[8..12].try_into().unwrap()) as u64,
+            blocks: u64::from_le_bytes(reply[12..20].try_into().unwrap()),
+            failed: 0,
+        })
+    }
+
+    fn ask(&self, request: &[u8]) -> i64 {
+        if sys::channel_write(self.channel, request, &[]).is_err() {
+            return i64::MIN;
+        }
+        let mut reply = [0u8; 8];
+        match sys::channel_read(self.channel, &mut reply, &mut [], sys::after_ms(120_000)) {
+            Ok((8, _)) => i64::from_le_bytes(reply),
+            _ => i64::MIN,
+        }
+    }
+
+    fn io(&self, operation: u8, lba: u64, count: u32) -> i64 {
+        let mut request = [0u8; 13];
+        request[0] = operation;
+        request[1..9].copy_from_slice(&lba.to_le_bytes());
+        request[9..13].copy_from_slice(&count.to_le_bytes());
+        self.ask(&request)
+    }
+
+    fn check(&mut self, what: &str, ok: bool, detail: i64) {
+        if ok {
+            println!("nvme-check: ok   {what}");
+        } else {
+            self.failed += 1;
+            println!("nvme-check: FAIL {what}: {detail}");
+        }
+    }
+
+    fn expect(&mut self, what: &str, got: i64, wanted: i64) {
+        self.check(what, got == wanted, got);
+    }
+
+    fn window_blocks(&self) -> u32 {
+        (self.window.len() as u64 / self.block_bytes) as u32
+    }
+
+    fn refusals(&mut self) {
+        let most = self.window_blocks();
+        let got = self.io(1, 0, 0);
+        self.expect("no blocks is refused", got, EINVAL);
+        let got = self.io(1, self.blocks, 1);
+        self.expect("past the end is refused", got, EINVAL);
+        let got = self.io(1, self.blocks - 1, 2);
+        self.expect("across the end is refused", got, EINVAL);
+        let got = self.io(1, u64::MAX, 2);
+        self.expect("a wrapping address is refused", got, EINVAL);
+        let got = self.io(1, 0, most + 1);
+        self.expect("more than the window is refused", got, EINVAL);
+        let got = self.ask(&[9]);
+        self.expect("an unknown request is refused", got, EINVAL);
+    }
+
+    fn round_trip(&mut self, lba: u64, count: u32, seed: u8) {
+        let bytes = count as usize * self.block_bytes as usize;
+        let data = pattern(bytes, seed);
+        self.window[..bytes].copy_from_slice(&data);
+        let wrote = self.io(2, lba, count);
+        self.expect(&format!("write {count} blocks at {lba}"), wrote, 0);
+        let flushed = self.ask(&[3]);
+        self.expect("flush", flushed, 0);
+        self.window[..bytes].fill(0);
+        let read = self.io(1, lba, count);
+        let same = read == 0 && self.window[..bytes] == data[..];
+        self.check(&format!("read {count} blocks at {lba} back"), same, read);
+    }
+
+    fn block_mode(&mut self) {
+        self.refusals();
+        let block = self.block_bytes as u32;
+        // A block, a page, two pages (PRP2 is the page), three (a list), and the whole window (more than QEMU's MDTS).
+        let shapes = [1, 4096 / block, 2 * 4096 / block, 3 * 4096 / block, self.window_blocks()];
+        for (index, count) in shapes.into_iter().enumerate() {
+            self.round_trip(PATTERN_AT + 8192 * index as u64, count, index as u8 + 1);
+        }
+        let got = self.io(1, READ_FAILS_AT, 1);
+        self.expect("an injected read failure is an error", got, EIO);
+        let got = self.io(1, READ_FAILS_AT, 1);
+        self.expect("and only that read failed", got, 0);
+        let got = self.io(2, WRITE_FAILS_AT, 1);
+        self.expect("an injected write failure is an error", got, EIO);
+        let got = self.io(2, WRITE_FAILS_AT, 1);
+        self.expect("and only that write failed", got, 0);
+        self.round_trip(PATTERN_AT, 8, 0x5a);
+    }
+
+    fn hang_mode(&mut self) {
+        let got = self.io(1, 0, 8);
+        self.expect("a read before the hang", got, 0);
+        let started = sys::clock();
+        let got = self.io(2, PATTERN_AT, self.window_blocks());
+        let seconds = (sys::clock() - started) / 1_000_000_000;
+        println!("nvme-check: the stuck write took {seconds} s");
+        self.expect("a write that never finishes is an error", got, EIO);
+        self.check("after the command's deadline", seconds >= 25, seconds as i64);
+        let got = self.io(1, 0, 8);
+        self.expect("the controller stays failed", got, EIO);
+        let got = self.ask(&[3]);
+        self.expect("even for a flush", got, EIO);
+    }
+
+    fn read_only_mode(&mut self) {
+        self.refusals();
+        let got = self.io(1, 0, 1);
+        self.expect("read block 0", got, 0);
+        let first = self.window[..self.block_bytes as usize].to_vec();
+        let sum = first.iter().fold(0u32, |sum, &byte| sum.rotate_left(5) ^ byte as u32);
+        println!("nvme-check: block 0 signature {:02x}{:02x}, sum {sum:08x}", first[510], first[511]);
+        let most = self.window_blocks();
+        let got = self.io(1, 0, most);
+        let same = self.window[..first.len()] == first[..];
+        self.check("read a whole window from block 0", got == 0 && same, got);
+        let got = self.io(1, self.blocks - 1, 1);
+        self.expect("read the last block", got, 0);
+        let got = self.io(2, 0, 1);
+        self.expect("a write is refused", got, EROFS);
+        let got = self.ask(&[3]);
+        self.expect("a flush has nothing to do", got, 0);
+    }
+}
+
+fn blocks(boot: &Bootstrap, mode: &str) -> bool {
+    let Some(mut disk) = boot.handle("block").and_then(Disk::open) else {
+        println!("nvme-check: no disk");
+        return false;
+    };
+    println!("nvme-check: {} blocks of {} bytes", disk.blocks, disk.block_bytes);
+    match mode {
+        "block" => disk.block_mode(),
+        "hang" => disk.hang_mode(),
+        _ => disk.read_only_mode(),
+    }
+    let channel = disk.channel;
+    let passed = disk.failed == 0;
+    let _ = sys::close(channel);
+    passed
+}
+
+fn stopped_well(boot: &Bootstrap, mode: &str) -> bool {
+    let Some(done) = boot.handle("done") else {
+        return true;
+    };
+    let mut line = [0u8; 128];
+    let got = sys::channel_read(done, &mut line, &mut [], sys::after_ms(120_000));
+    let Ok((length, _)) = got else {
+        println!("nvme-check: no report from nvmed: {got:?}");
+        return false;
+    };
+    let line: String = String::from_utf8_lossy(&line[..length]).into_owned();
+    let wanted = if mode == "hang" { "stopped clean=0 quiescent=1 reclaimed=1" } else { "stopped clean=1 quiescent=1 reclaimed=1" };
+    println!("nvme-check: nvmed {line}");
+    line == wanted
+}
+
+fn main(handle: Handle) -> i32 {
+    let boot = Bootstrap::read(handle).expect("nvme-check bootstrap");
+    let mode = boot.value("mode").unwrap_or("read-only");
+    let mut passed = match mode {
+        "files" => files(&boot),
+        "files-fail" => !files(&boot),
+        _ => blocks(&boot, mode),
+    };
+    // fsd unmounts and exits when this closes; nvmed stops when fsd has gone.
+    if let Some(stop) = boot.handle("stop") {
+        let _ = sys::close(stop);
+    }
+    passed &= stopped_well(&boot, mode);
+    println!("nvme-check: {mode} {}", if passed { "PASS" } else { "FAIL" });
+    if passed { 0 } else { 1 }
+}

@@ -4,4 +4,5 @@ pub mod acp_parent;
 pub mod ecam;
 pub mod designware;
 pub mod enumeration;
+pub mod port;
 pub mod power;
