@@ -205,23 +205,37 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
     let Kind::Dir(path) = &file.kind else {
         return Err(ENOTDIR);
     };
-    let mut entries = alloc::vec![
-        (
-            String::from("."),
-            vfs::lookup_as(p, &alloc::format!("/{path}"), true)?.1
-        ),
-        (String::from(".."), vfs::lookup_as(p, "/", true)?.1)
-    ];
-    match super::procfs::entries(&alloc::format!("/{path}")) {
-        Some(found) => entries.extend(found),
-        None => {
-            vfs::ensure_listed(p, &alloc::format!("/{path}"))?;
-            entries.extend(vfs::entries(&alloc::format!("/{path}")));
-        }
-    }
     let mut offset = file.pos.lock();
+    // A position counts entries of what this scan began with, as removing what it has passed mustn't move what it hasn't
+    // reached. A rewind begins another. What goes meanwhile isn't returned, and what comes meanwhile needn't be.
+    let mut entries = file.listing.lock();
+    if *offset == 0 || entries.is_empty() {
+        let mut listing: Vec<(String, Option<Arc<vfs::Node>>)> = alloc::vec![
+            (
+                String::from("."),
+                Some(vfs::lookup_as(p, &alloc::format!("/{path}"), true)?.1)
+            ),
+            (String::from(".."), Some(vfs::lookup_as(p, "/", true)?.1))
+        ];
+        match super::procfs::entries(&alloc::format!("/{path}")) {
+            Some(found) => listing.extend(found.into_iter().map(|(name, node)| (name, Some(node)))),
+            None => {
+                vfs::ensure_listed(p, &alloc::format!("/{path}"))?;
+                listing.extend(
+                    vfs::entries(&alloc::format!("/{path}"))
+                        .into_iter()
+                        .map(|(name, _)| (name, None)),
+                );
+            }
+        }
+        *entries = listing;
+    }
     let mut bytes = Vec::new();
-    while let Some((name, node)) = entries.get(*offset as usize) {
+    while let Some((name, fixed)) = entries.get(*offset as usize) {
+        let Some(node) = fixed.clone().or_else(|| vfs::entry(path, name)) else {
+            *offset += 1;
+            continue;
+        };
         let len = super::super::abi::dirent64_size(name.len());
         if bytes.len() + len > size as usize {
             break;
