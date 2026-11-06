@@ -20,10 +20,24 @@ impl DevicePage {
         ui.add(about, Label::plain(env!("CARGO_PKG_VERSION")).color(QUIET));
 
         let keyboard = group(ui, page.body, Some(m::settings_device_keyboard()));
+        ui.add(keyboard, Label::new(m::settings_device_ctrl()).color(QUIET));
         let keys = ui.add(keyboard, Grid::new(2).gap(6));
+        // All that `window/keys.rs` and the sections answer, and what a message box adds.
         let list = [
+            (m::settings_key_sections(), m::settings_device_sections()),
+            (m::settings_key_search(), m::settings_device_search()),
+            (m::settings_key_find(), m::settings_device_find()),
+            (m::settings_key_new(), m::settings_device_new()),
+            (m::settings_key_settings(), m::settings_device_settings()),
+            (m::settings_key_open(), m::settings_device_open()),
+            (m::settings_key_quit(), m::settings_device_quit()),
+            (m::settings_key_rows(), m::settings_device_rows()),
+            (m::settings_key_menu(), m::settings_device_menu()),
+            (m::settings_key_escape(), m::settings_device_escape()),
             (m::settings_key_back(), m::settings_device_back()),
             (m::settings_key_forward(), m::settings_device_forward()),
+            (m::settings_key_refresh(), m::settings_device_refresh()),
+            (m::settings_key_panes(), m::settings_device_panes()),
             (m::settings_key_send(), m::settings_device_send()),
             (m::settings_key_new_line(), m::settings_device_new_line()),
             (m::settings_key_scroll(), m::settings_device_scroll()),

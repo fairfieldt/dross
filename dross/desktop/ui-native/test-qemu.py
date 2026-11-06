@@ -623,9 +623,9 @@ def webb3(tls=None, switch=False):
             other = fake_webb3.Server(**served)
             threading.Thread(target=other.serve_forever, daemon=True).start()
             typed = {':': 'shift-semicolon', '/': 'slash', '.': 'dot', '-': 'minus'}
-            # Past the sidebar's bar and its sections to Settings, whose one row Up chooses, and which opens on Machines.
-            # Past the list's bar to the list, and up one row to Servers. Then to the address, the key and the button.
-            press(connection, 'tab', 'tab', 'tab', 'up')
+            # Past the sidebar's bar, the search field and its sections to Settings, whose one row Up chooses, and which opens on
+            # Machines. Past the list's bar to the list, and up one row to Servers. Then to the address, the key and the button.
+            press(connection, 'tab', 'tab', 'tab', 'tab', 'up')
             time.sleep(1)
             press(connection, 'tab', 'tab', 'up')
             time.sleep(1)
@@ -680,10 +680,39 @@ def webb3(tls=None, switch=False):
         until('the question', lambda: len(server.seen('GET', '/api/inbox')) > 1)
         time.sleep(2)
         shot(connection, 'asked')
+        # The window's keys, from the message box. Search finds a message, and the keyboard goes on to what it found.
+        press(connection, 'ctrl-k', *'fuses')
+        until('the search', lambda: server.seen('GET', '/api/search?q=fuses'))
+        time.sleep(1)
+        shot(connection, 'found')
+        press(connection, 'ret', 'down')
+        until('a result opened', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items?tail=60&item=i1'))
+        time.sleep(1)
+        shot(connection, 'found-open')
+        press(connection, 'alt-left')
+        time.sleep(1)
+        shot(connection, 'back')
+        # F5 asks for the lists again.
+        lists = len(server.seen('GET', '/api/sessions?'))
+        press(connection, 'f5')
+        until('a refresh', lambda: len(server.seen('GET', '/api/sessions?')) > lists)
+        # In the Inbox the question is on screen, and the server hears that, a second later. The Menu key finds its row's menu.
+        press(connection, 'ctrl-1')
+        until('the question to be reported', lambda: any('inbox:q1' in json.loads(r[2])['items'] for r in server.seen('PUT', '/api/presence')))
+        press(connection, 'ret', 'compose')
+        time.sleep(1)
+        shot(connection, 'row-menu')
+        press(connection, 'esc')
+        # And closing says so.
+        press(connection, 'ctrl-q')
+        until('the window to say it has closed', lambda: any(json.loads(r[2])['state'] == 'closing' for r in server.seen('PUT', '/api/presence')))
         connection.sendall(b'quit\n')
     machine.qemu.wait(timeout=30)
     server.done.set()
     server.shutdown()
+    reports = [json.loads(r[2]) for r in server.seen('PUT', '/api/presence')]
+    if len({report['conn'] for report in reports}) != 1 or reports[0]['state'] != 'foreground':
+        raise SystemExit(f'webb3 failed: reported {reports}; see {log}')
     sent = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')[0][2])
     # The selftest's budget check ends a child with a panic on purpose.
     panicked = any('webb3' in line and 'panic' in line for line in log.read_text(errors='replace').splitlines())
@@ -910,13 +939,12 @@ def webb3_files(tls=False):
         time.sleep(1)
 
     def download():
-        # From the list to Download, and Enter takes the name it suggests.
-        machine.press(connection, 'tab', 'ret')
+        # Download is second on the row's menu, and Enter takes the name it suggests.
+        machine.press(connection, 'shift-f10', 'down', 'ret')
         time.sleep(2)
         machine.press(connection, 'ret')
 
-    # Past the sidebar's bar to its sections, and down from Tasks to Files.
-    machine.press(connection, 'tab', 'tab', 'down')
+    machine.press(connection, 'ctrl-4')
     machine.until('the files', lambda: server.seen('GET', '/api/files'))
     time.sleep(1)
     machine.shot(connection, 'list')
@@ -926,12 +954,10 @@ def webb3_files(tls=False):
     machine.shot(connection, 'text')
     download()
     machine.until('it to be saved', lambda: logged('webb3: saved file 1'))
-    # Saving it again asks, and Enter on the question is No, so that it takes Tab to say Yes. Download has the keyboard now.
+    # Saving it again asks, and Enter on the question is No, so that it takes Tab to say Yes.
     newer = fake_webb3.TEXT.replace(b'fine', b'good')
     server.file_behavior['text'] = newer
-    machine.press(connection, 'ret')
-    time.sleep(2)
-    machine.press(connection, 'ret')
+    download()
     time.sleep(2)
     machine.shot(connection, 'replacing')
     machine.press(connection, 'tab', 'ret')
@@ -982,8 +1008,8 @@ def webb3_files(tls=False):
     download()
     machine.until('it to get going', lambda: server.sent.get('huge', 0) > 8 << 20)
     machine.shot(connection, 'canceling')
-    # Past Copy link and the task's link to the line's Cancel.
-    machine.press(connection, 'tab', 'tab', 'tab', 'ret')
+    # From the list past Previous, Next, Copy link, Download and the task's link to the line's Cancel.
+    machine.press(connection, 'tab', 'tab', 'tab', 'tab', 'tab', 'tab', 'ret')
     machine.until('it to stop', lambda: 'huge' in server.closed_early)
     time.sleep(2)
     machine.shot(connection, 'canceled')

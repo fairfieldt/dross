@@ -12,8 +12,8 @@ use crate::{
     words,
 };
 use oscar_ui::{
-    Alert, Answer as Answered, Backend, Dir, Event, Id, Key, Mods, Msg, OpenDialog, Ui,
-    widgets::{Align, Button, Column, List, ListRow, Mark, MenuEntry, MenuItem, RichLine, Row as Line, RowKind, Scroll, Select, TextArea, open_context_menu},
+    Alert, Answer as Answered, Backend, Dir, Event, Id, Key, Msg, OpenDialog, Ui,
+    widgets::{Align, Button, Column, ListRow, Mark, MenuEntry, MenuItem, RichLine, Row as Line, RowKind, Scroll, Select, TextArea, open_context_menu},
 };
 
 /// How long after a key to ask the server for what's been typed, in nanoseconds.
@@ -38,8 +38,6 @@ const UNARCHIVE: u32 = 0x5445;
 
 const MODES: [Mode; 3] = [Mode::Tasks, Mode::Agents, Mode::Archived];
 const HARNESSES: [&str; 3] = ["claude", "codex", "pi"];
-/// How far in from a row's edge its menu opens when the keyboard asks for it.
-const MENU_INSET: i32 = 32;
 
 /// What a row of the list is, by the same index as the list's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,9 +203,6 @@ impl Tasks {
             }
             Event::RowToggled(id, row) if id == shared.list && self.showing => self.toggle(ui, shared, row),
             Event::RowActivated(id, row) if id == shared.list && self.showing => self.use_row(shared, row),
-            Event::ContextMenu { id, row: Some(row), x, y } if id == shared.list && self.showing => self.open_menu(ui, shared, row, x, y, false),
-            Event::UnhandledKey { key: Key::Menu, .. } if self.showing => self.open_selected_menu(ui, shared),
-            Event::UnhandledKey { key: Key::Function(10), mods } if self.showing && mods.has(Mods::SHIFT) => self.open_selected_menu(ui, shared),
             Event::Command(command) => return self.command(ui, shared, command),
             Event::UnhandledKey { key: Key::Character('f' | 'F'), mods } if mods.shortcut() && self.showing => self.find(shared),
             Event::UnhandledKey { key: Key::Escape, .. } if self.filter_focused => self.escape(ui, shared),
@@ -335,15 +330,7 @@ impl Tasks {
         }
     }
 
-    /// The keyboard's way to a row's menu: the row selected, just below where its text starts.
-    fn open_selected_menu<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
-        let Some(row) = ui.get(shared.list).and_then(List::selected) else { return };
-        let Some(info) = ui.describe().into_iter().find(|info| info.id == shared.list) else { return };
-        let Some(place) = info.items.get(row).map(|item| item.rect) else { return };
-        self.open_menu(ui, shared, row, place.x - info.rect.x + MENU_INSET, place.y - info.rect.y + place.h as i32, true);
-    }
-
-    fn open_menu<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared, row: usize, x: i32, y: i32, by_keyboard: bool) {
+    pub(super) fn open_menu<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared, row: usize, x: i32, y: i32, by_keyboard: bool) {
         let Entry::Task(id) = self.entry(row) else { return };
         let Some(session) = self.task(shared, &id) else { return };
         let mut entries = vec![MenuEntry::Item(MenuItem::new(m::tasks_copy_link(), COPY_LINK))];

@@ -6,7 +6,7 @@ use core::ops::Range;
 use crate::{api::Item, m, transcript};
 use super::QUIET;
 use oscar_ui::{
-    Backend, Event, Id, Key, Ui,
+    Backend, Event, Id, Key, Mods, Ui,
     widgets::{Align, Button, Column, Label, Row, Section, TextArea},
 };
 
@@ -135,6 +135,7 @@ impl FindBar {
                 FindEvent::Used
             }
             Event::Submitted(id) if id == self.field => FindEvent::Step(1),
+            Event::UnhandledKey { key: Key::Enter, mods } if mods.has(Mods::SHIFT) && ui.focus_within(self.field) => FindEvent::Step(-1),
             Event::Activated(id) if id == self.next => FindEvent::Step(1),
             Event::Activated(id) if id == self.previous => FindEvent::Step(-1),
             Event::Activated(id) if id == self.close => {

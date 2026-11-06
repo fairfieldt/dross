@@ -139,6 +139,8 @@ class Handler(BaseHTTPRequestHandler):
             '/api/machines': {'machines': []},
             f'/api/sessions/{TASK}/items': {'epoch': 1, 'headSeq': len(self.server.items), 'hasMore': False, 'items': self.server.items},
             f'/api/sessions/{TASK}/commands': {'commands': []},
+            '/api/search': {'hits': [{'sessionId': TASK, 'itemId': 'i1', 'snippet': 'How are the \u0001fuses\u0002?', 'title': 'The fuses',
+                                      'harness': 'claude', 'lastActivityAt': 1, 'kind': 'userMessage', 'ord': 1}]},
         }.get(path)
         if document is None:
             return self.respond(b'{"error":"not here"}', status=404)
@@ -175,6 +177,11 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(0.05)
         except OSError:
             self.server.closed_early.add(id)
+
+    def do_PUT(self):
+        body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.server.record('PUT', self.path, body.decode(errors='replace'), self.authorized())
+        self.respond(b'{"heartbeat": 30, "ttl": 75}')
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))

@@ -476,3 +476,15 @@ fn a_set_value_action_works_on_each_variant() {
     assert_eq!(ui.get(secret).unwrap().text(), "abc");
     assert_eq!(ui.describe().into_iter().find(|i| i.id == secret).unwrap().role, Role::TextField);
 }
+
+#[test]
+fn shift_enter_on_one_line_is_left_to_the_program() {
+    let mut ui = open("en");
+    let id = field(&mut ui, TextArea::field().submit_on_enter());
+    ui.focus(id);
+    ui.input(oscar_ui::Input::press(Key::Enter, oscar_ui::Mods(oscar_ui::Mods::SHIFT)));
+    let heard = drain(&mut ui);
+    assert!(heard.contains(&Event::UnhandledKey { key: Key::Enter, mods: oscar_ui::Mods(oscar_ui::Mods::SHIFT) }), "{heard:?}");
+    assert!(!heard.iter().any(|event| matches!(event, Event::Submitted(_))), "{heard:?}");
+    assert_eq!(ui.get(id).unwrap().text(), "");
+}

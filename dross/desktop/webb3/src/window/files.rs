@@ -14,8 +14,8 @@ use crate::{
 };
 use oscar_text::{Truncate, clean};
 use oscar_ui::{
-    Backend, Event, FileEntry, Id, Key, Mods, Msg, Ui,
-    widgets::{Activated, Align, Block, Button, Column, Document, Frame, Grid, Image, Label, List, ListRow, MenuEntry, MenuItem, Picture, Row as Line, Scroll, Section, Select, Stack, TextArea, open_context_menu},
+    Backend, Event, FileEntry, Id, Key, Msg, Ui,
+    widgets::{Activated, Align, Block, Button, Column, Document, Frame, Grid, Image, Label, ListRow, Picture, Row as Line, Scroll, Section, Select, Stack, TextArea},
 };
 
 /// A type to narrow the list to: the server's word, and ours.
@@ -36,8 +36,6 @@ const SEARCH_AFTER: u64 = 200_000_000;
 const AGES_EVERY: u64 = 30_000_000_000;
 const MORE: &str = "load more";
 const TRY_AGAIN: &str = "try again";
-const COPY_LINK: u32 = 0x4641;
-const DOWNLOAD: u32 = 0x4642;
 const KIND_WIDTH: (u32, u32) = (90, 140);
 /// How much of a note shows: what's left of the page is for the file.
 const MAX_NOTE: usize = 600;
@@ -67,7 +65,6 @@ pub(super) struct Files {
     kind: Id<Select>,
     title: Id<Label>,
     download: Id<Button>,
-    copy_link: Id<Button>,
     details: Id<Grid>,
     size: Id<Label>,
     file_type: Id<Label>,
@@ -100,8 +97,6 @@ pub(super) struct Files {
     open: Option<String>,
     file: Option<SharedFile>,
     shown: Shown,
-    /// Which file's row the menu is for.
-    menu_file: Option<SharedFile>,
     saves: Saves,
 }
 
@@ -129,7 +124,6 @@ impl Files {
         let title = ui.add(top, Label::plain("").truncate(Truncate::End));
         ui.set_flex(title, 1);
         let download = ui.add(top, Button::new(m::files_download()));
-        let copy_link = ui.add(top, Button::new(m::copy_link()));
         let details = ui.add(page, Grid::new(2).gap(4));
         let size = row_of(ui, details, m::files_size()).1;
         let file_type = row_of(ui, details, m::files_type()).1;
@@ -160,7 +154,6 @@ impl Files {
             kind,
             title,
             download,
-            copy_link,
             details,
             size,
             file_type,
@@ -189,7 +182,6 @@ impl Files {
             open: None,
             file: None,
             shown: Shown::Nothing,
-            menu_file: None,
             saves: Saves::build(ui, under),
         }
     }
@@ -263,7 +255,6 @@ impl Files {
         let known = self.file.clone();
         ui.set_visible(self.details, known.is_some());
         ui.set_visible(self.download, known.is_some());
-        ui.set_visible(self.copy_link, self.open.is_some());
         ui.set_visible(self.retry, false);
         let Some(file) = known else {
             ui.update(self.title, |title, _| title.set_plain(""));
@@ -476,27 +467,9 @@ impl Files {
                 Some(TRY_AGAIN) => self.load(ui, shared),
                 _ => return false,
             },
-            Event::ContextMenu { id, row: Some(row), x, y } if id == shared.list && self.showing => self.open_menu(ui, shared, row, x, y, false),
-            Event::UnhandledKey { key: Key::Menu, .. } if self.showing => self.open_selected_menu(ui, shared),
-            Event::UnhandledKey { key: Key::Function(10), mods } if self.showing && mods.has(Mods::SHIFT) => self.open_selected_menu(ui, shared),
-            Event::Command(COPY_LINK) => {
-                if let Some(file) = self.menu_file.take() {
-                    self.copy_link(ui, shared, &file.id);
-                }
-            }
-            Event::Command(DOWNLOAD) => {
-                if let Some(file) = self.menu_file.take() {
-                    shared.save(SaveWanted::file(&file));
-                }
-            }
             Event::Activated(id) if id == self.download => {
                 if let Some(file) = &self.file {
                     shared.save(SaveWanted::file(file));
-                }
-            }
-            Event::Activated(id) if id == self.copy_link => {
-                if let Some(open) = self.open.clone() {
-                    self.copy_link(ui, shared, &open);
                 }
             }
             Event::Activated(id) if id == self.by_task => {
@@ -523,27 +496,11 @@ impl Files {
         true
     }
 
-    fn copy_link<B: Backend>(&self, ui: &mut Ui<B>, shared: &Shared, id: &str) {
-        let link = format!("{}{}", shared.origin, Route::Files(Some(id.to_string())).to_hash());
-        ui.update(self.title, |_, cx| cx.set_clipboard(&link));
-        shared.say(ui, m::link_copied());
-    }
-
-    /// The keyboard's way to a row's menu: the row selected, just below where its text starts.
-    fn open_selected_menu<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
-        let Some(row) = ui.get(shared.list).and_then(List::selected) else { return };
-        let Some(info) = ui.describe().into_iter().find(|info| info.id == shared.list) else { return };
-        let Some(place) = info.items.get(row).map(|item| item.rect) else { return };
-        self.open_menu(ui, shared, row, place.x - info.rect.x + 12, place.y - info.rect.y + place.h as i32, true);
-    }
-
-    fn open_menu<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared, row: usize, x: i32, y: i32, by_keyboard: bool) {
-        let key = ui.get(shared.list).and_then(|list| list.key_of(row)).map(String::from);
-        let file = key.and_then(|key| self.list.iter().find(|file| Route::Files(Some(file.id.clone())).to_hash() == key).cloned());
-        let Some(file) = file else { return };
-        self.menu_file = Some(file);
-        let entries = vec![MenuEntry::Item(MenuItem::new(m::files_download(), DOWNLOAD)), MenuEntry::Item(MenuItem::new(m::copy_link(), COPY_LINK))];
-        ui.update(shared.list, |_, cx| open_context_menu(cx, entries, x, y, by_keyboard));
+    /// Saves a file that's in the list, as its row's menu asks.
+    pub(super) fn save_listed(&self, shared: &mut Shared, id: &str) {
+        if let Some(file) = self.list.iter().find(|file| file.id == id) {
+            shared.save(SaveWanted::file(file));
+        }
     }
 
     /// What the list beside the page shows for this route.

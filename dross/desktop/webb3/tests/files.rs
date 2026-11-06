@@ -478,23 +478,39 @@ fn a_file_that_cant_be_loaded_offers_to_try_again() {
 fn copy_link_copies_where_the_file_is() {
     let (mut ui, mut app, _) = page_of(row("f 1", "report.pdf", json!({})));
     app.set_origin("https://webb.example".into());
+    // What's over any page in a list has it.
     click(&mut ui, "Copy link");
     pump(&mut ui, &mut app);
     assert_eq!(ui.clipboard(), "https://webb.example#/files/f%201");
     assert!(labeled(&mut ui, "Link copied."));
 }
 
+/// What the menu on a row says.
+fn menu_on(ui: &mut Ui<Headless>, app: &mut App, title: &str) -> Vec<String> {
+    let at = row_at(ui, app, title);
+    let list = ui.describe().into_iter().find(|info| info.id == app.list()).unwrap();
+    ui.invoke(list.id, Action::Choose(at));
+    pump(ui, app);
+    press(ui, Key::Menu);
+    pump(ui, app);
+    ui.describe().into_iter().find(|info| info.role == Role::Menu).map_or(Vec::new(), |menu| menu.items.into_iter().map(|item| item.name).collect())
+}
+fn menu_choose(ui: &mut Ui<Headless>, app: &mut App, line: &str) {
+    let menu = ui.describe().into_iter().find(|info| info.role == Role::Menu).expect("a menu");
+    let at = menu.items.iter().position(|item| item.name == line).unwrap_or_else(|| panic!("no {line}"));
+    ui.invoke(menu.id, Action::Choose(at));
+    pump(ui, app);
+}
+
 #[test]
 fn a_rows_menu_copies_its_link_and_saves_it() {
     let (mut ui, mut app) = section(vec![row("f1", "report.pdf", json!({}))], false);
     app.set_origin("https://webb.example".into());
-    let at = row_at(&mut ui, &app, "report.pdf");
-    app.handle(&mut ui, Event::ContextMenu { id: app.list().into(), row: Some(at), x: 5, y: 5 });
-    app.handle(&mut ui, Event::Command(0x4641));
-    pump(&mut ui, &mut app);
+    assert_eq!(menu_on(&mut ui, &mut app, "report.pdf"), ["Copy link", "Download"]);
+    menu_choose(&mut ui, &mut app, "Copy link");
     assert_eq!(ui.clipboard(), "https://webb.example#/files/f1");
-    app.handle(&mut ui, Event::ContextMenu { id: app.list().into(), row: Some(at), x: 5, y: 5 });
-    app.handle(&mut ui, Event::Command(0x4642));
+    menu_on(&mut ui, &mut app, "report.pdf");
+    menu_choose(&mut ui, &mut app, "Download");
     assert!(app.file_window_wanted());
 }
 
