@@ -62,20 +62,29 @@ fn report(name: &str, samples: Vec<f64>) {
     println!("{name:<56}{:>10.3}", median(samples));
 }
 
-/// The cost of one kind of list: `rows` from the server, and `tree` under the first task, opened.
-fn case(name: &str, rows: &[Value], tree: &[Value]) {
+/// Uses a row's chevron, by its key.
+fn toggle(ui: &mut Ui<Headless>, app: &mut App, wanted: impl Fn(&str) -> bool) {
+    let id = app.list();
+    let list = ui.get(id).unwrap();
+    let at = (0..list.len()).find(|at| list.row(*at).is_some_and(|row| wanted(&row.key))).unwrap();
+    ui.invoke(id.into(), oscar_ui::Action::ToggleRow(at));
+    let event = ui.wait(0).unwrap();
+    app.handle(ui, event);
+}
+
+/// The cost of one kind of list: `rows` from the server, and `tree` under the first task, opened, and with what's done
+/// under it open too if `all`.
+fn case(name: &str, rows: &[Value], tree: &[Value], all: bool) {
     println!("{name}");
     let (mut ui, mut app) = opened();
     let start = Instant::now();
     app.news(&mut ui, lists(parsed(rows)));
     if !tree.is_empty() {
         app.news(&mut ui, News::Answer(Answer::Children { parent: "t1".into(), sessions: parsed(tree) }));
-        let open = app.list();
-        let toggled = ui.get(open).unwrap();
-        let at = (0..toggled.len()).find(|at| toggled.row(*at).is_some_and(|row| row.key == "s:t1")).unwrap();
-        ui.invoke(open.into(), oscar_ui::Action::ToggleRow(at));
-        let event = ui.wait(0).unwrap();
-        app.handle(&mut ui, event);
+        toggle(&mut ui, &mut app, |key| key == "s:t1");
+        if all {
+            toggle(&mut ui, &mut app, |key| key.starts_with("past:"));
+        }
     }
     ui.frame().unwrap();
     println!("{:<56}{:>10.3}", "  the first list, shaped and drawn", ms(start));
@@ -121,23 +130,27 @@ fn case(name: &str, rows: &[Value], tree: &[Value]) {
     // 200 live rows a second for a second, each in a wake of its own, as a busy server sends them: every one shown, and
     // as the window's loop does it, no more than ten times a second.
     let row = |n: usize| News::Session(Session::parse(&task(&format!("t{}", n % 50 + 2), (n % 50) as i64 + 2, "running", json!({"activity": activities[n % 2]}))).unwrap());
-    let start = Instant::now();
-    for n in 0..200 {
-        app.news(&mut ui, row(n));
-        ui.frame().unwrap();
-    }
-    println!("{:<56}{:>10.3}", "  a second of 200 live rows a second, each shown", ms(start));
-    let start = Instant::now();
-    for n in 0..200 {
-        ui.backend_mut().clock += 5_000_000;
-        if app.wake_at() <= ui.backend().clock {
-            app.handle(&mut ui, oscar_ui::Event::Timeout);
+    report("  a second of 200 live rows a second, each shown", (0..5).map(|_| {
+        let start = Instant::now();
+        for n in 0..200 {
+            app.news(&mut ui, row(n));
+            ui.frame().unwrap();
         }
-        app.hear(&mut ui, row(n + 1));
-        app.heard(&mut ui);
-        ui.frame().unwrap();
-    }
-    println!("{:<56}{:>10.3}", "  a second of 200 live rows a second, ten times a second", ms(start));
+        ms(start)
+    }).collect());
+    report("  a second of 200 live rows a second, ten times a second", (0..5).map(|_| {
+        let start = Instant::now();
+        for n in 0..200 {
+            ui.backend_mut().clock += 5_000_000;
+            if app.wake_at() <= ui.backend().clock {
+                app.handle(&mut ui, oscar_ui::Event::Timeout);
+            }
+            app.hear(&mut ui, row(n + 1));
+            app.heard(&mut ui);
+            ui.frame().unwrap();
+        }
+        ms(start)
+    }).collect());
 }
 
 fn main() {
@@ -146,12 +159,13 @@ fn main() {
         task(&format!("t{n}"), n, state, json!({}))
     }).collect();
     println!("{:<56}{:>10}", "case", "ms");
-    case("200 tasks", &rows, &[]);
+    case("200 tasks", &rows, &[], false);
     let tree: Vec<Value> = (0..600).map(|n| {
         let state = if n % 3 == 0 { "running" } else { "idle" };
         task(&format!("c{n}"), 1000 + n, state, json!({"parentId": "t1", "createdAt": n}))
     }).collect();
     let mut with_children = rows.clone();
     with_children[0]["children"] = json!(600);
-    case("200 tasks, and 600 under the first, a third running", &with_children, &tree);
+    case("200 tasks, and 600 under the first, a third running", &with_children, &tree, false);
+    case("the same, with the 400 that are done showing", &with_children, &tree, true);
 }

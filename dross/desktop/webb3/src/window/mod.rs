@@ -4,6 +4,8 @@
 //!
 //! To add a section, fill in its file (`webb.rs`, `files.rs`, `settings.rs`): `build` makes its page, `show` runs when a
 //! route of it opens, `handle` takes its controls' events, `news` hears the server, and `rows` is the list beside the page.
+//! `Shared::list` is that list, whose rows' other events reach `handle` too, and a section can put controls above it in the
+//! list pane, as `Tasks::build` does.
 mod display;
 mod files;
 mod find;
@@ -36,7 +38,7 @@ use new_task::NewTask;
 use oscar_text::Truncate;
 use oscar_ui::{
     Backend, Event, Id, Key, Mods, Ui,
-    widgets::{Button, Column, Document, Frame, Label, List, Row, Scroll, Select, Split, Stack},
+    widgets::{Align, Button, Column, Document, Frame, Label, List, Row, Scroll, Select, Split, Stack},
 };
 use settings::Settings;
 use sidebar::Sidebar;
@@ -58,6 +60,7 @@ const SIDEBAR_MOST: u32 = 260;
 const LIST_WIDTH: u32 = 340;
 const LIST_LEAST: u32 = 240;
 const LIST_MOST: u32 = 480;
+const PANE_MARGIN: u32 = 4;
 /// Below this width the list has no more than this.
 const COMPACT_BELOW: u32 = 900;
 const LIST_COMPACT: u32 = 280;
@@ -188,7 +191,10 @@ impl Shared {
     fn take_list(&mut self, fetched: Vec<Session>, open: Option<&str>) {
         self.refreshing = false;
         self.listed = Some(self.asked.take().unwrap_or_else(|| self.filter.clone()));
-        self.older_than = if fetched.len() < LIST_LIMIT { None } else { fetched.iter().map(Session::order).min() };
+        // Once "Show more" has been used, what it reached stands.
+        if self.paged.is_empty() {
+            self.older_than = if fetched.len() < LIST_LIMIT { None } else { fetched.iter().map(Session::order).min() };
+        }
         let mut merged = merge_fetched(fetched, core::mem::take(&mut self.changed));
         let known: BTreeSet<&str> = merged.iter().map(|session| session.id.as_str()).collect();
         let kept: Vec<Session> = self
@@ -297,7 +303,7 @@ pub struct App {
     sidebar_split: Id<Split>,
     list_split: Id<Split>,
     list_pane: Id<Column>,
-    detail: Id<Column>,
+    detail_pane: Id<Row>,
     /// Back to the list, when the two take turns.
     back_row: Id<Row>,
     back: Id<Button>,
@@ -311,6 +317,7 @@ pub struct App {
     sidebar_width: u32,
     list_width: u32,
     list_showing: bool,
+    back_showing: bool,
     title: String,
     /// When the list can next show what the live stream has said.
     live_at: u64,
@@ -354,7 +361,12 @@ impl App {
         // J and K belong to the window, not to finding a row by its first letter.
         let list = ui.add(list_scroll, List::new().label(m::window_list()).without_type_ahead());
 
-        let detail = ui.add(list_split, Column::new().gap(6));
+        // Words on the page keep off the bar.
+        let detail_pane = ui.add(list_split, Row::new().align(Align::Stretch));
+        let margin = ui.add(detail_pane, Column::new());
+        ui.set_min_size(margin, PANE_MARGIN, 0);
+        let detail = ui.add(detail_pane, Column::new().gap(6));
+        ui.set_flex(detail, 1);
         let back_row = ui.add(detail, Row::new());
         let back = ui.add(back_row, Button::new(m::window_back()));
         ui.set_visible(back_row, false);
@@ -377,7 +389,7 @@ impl App {
             sidebar_split,
             list_split,
             list_pane,
-            detail,
+            detail_pane,
             back_row,
             back,
             list,
@@ -388,6 +400,7 @@ impl App {
             sidebar_width: SIDEBAR_WIDTH,
             list_width: LIST_WIDTH,
             list_showing: true,
+            back_showing: false,
             title: String::new(),
             live_at: 0,
             route: Route::Tasks,
@@ -564,10 +577,8 @@ impl App {
                 self.place_list(ui);
                 self.lay_out(ui);
             }
-            Event::Activated(id) if id == self.back => {
-                self.go(ui, self.route.section().top());
-                ui.focus(self.list);
-            }
+            Event::Activated(id) if id == self.back => self.back_to_list(ui),
+            Event::UnhandledKey { key: Key::Escape, .. } if self.back_showing => self.back_to_list(ui),
             Event::RowChosen(id, row) if self.sidebar.owns(id) => {
                 let by_key = self.sidebar.chosen_by_key(ui, id);
                 if let Some(section) = self.sidebar.section_at(id, row) {
@@ -609,9 +620,28 @@ impl App {
             Event::UnhandledKey { key: Key::Back, .. } => self.back(ui),
             Event::UnhandledKey { key: Key::Forward, .. } => self.forward(ui),
             Event::UnhandledKey { key: Key::Character(letter @ ('j' | 'k')), mods } if mods.0 & !Mods::CAPS == 0 => self.step(ui, letter == 'j'),
+            // With the keyboard in a conversation, Ctrl+F finds in it. Anywhere else in Tasks it's the filter.
+            Event::UnhandledKey { key: Key::Character('f' | 'F'), mods }
+                if mods.shortcut() && self.route.section() == Section::Tasks && !self.keyboard_in_page(ui) =>
+            {
+                self.tasks.find(&mut self.shared);
+            }
             event => self.route_event(ui, event),
         }
         self.settle(ui);
+    }
+
+    /// Whether the keyboard is in what's open beside the list.
+    fn keyboard_in_page<B: Backend>(&self, ui: &mut Ui<B>) -> bool {
+        let shown = ui.describe();
+        let page = shown.iter().find(|info| info.id == self.detail_pane).map(|info| info.rect);
+        let focused = shown.iter().find(|info| info.focused).map(|info| info.rect);
+        matches!((page, focused), (Some(page), Some(at)) if page.contains(at.x, at.y))
+    }
+
+    fn back_to_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        self.go(ui, self.route.section().top());
+        ui.focus(self.list);
     }
 
     /// Goes to the next row that opens something, or the one before. At either end it stays.
@@ -958,8 +988,9 @@ impl App {
         self.list_showing = list_shown;
         self.tasks.set_showing(ui, section == Section::Tasks);
         ui.set_visible(self.list_pane, list_shown);
-        ui.set_visible(self.detail, detail_shown);
-        ui.set_visible(self.back_row, stacked && open && !over && !single);
+        ui.set_visible(self.detail_pane, detail_shown);
+        self.back_showing = stacked && open && !over && !single;
+        ui.set_visible(self.back_row, self.back_showing);
     }
 
     /// A window with little room gives the list less, whatever the user gave it in a larger one.

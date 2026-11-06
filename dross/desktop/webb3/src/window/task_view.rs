@@ -368,6 +368,12 @@ impl TaskPage {
 
     /// What everyone hears.
     pub(super) fn news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: &News) {
+        // The server tells of every task all the time, and most of them aren't this one.
+        if let News::Session(session) | News::Answer(Answer::Session(session)) = news
+            && Some(session.id.as_str()) != self.open_id()
+        {
+            return;
+        }
         self.view.news(ui, shared, news);
         self.take_restored(ui, shared);
         match news {

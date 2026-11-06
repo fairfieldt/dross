@@ -745,8 +745,9 @@ def webb3_disk():
 
     def boot_to_task(name):
         machine = NetworkedMachine(destination, devices)
+        # The program's own word for it, as the server has seen the lists of any boot before this one.
         machine.until('the lists', lambda: all(server.seen('GET', path) for path in ['/api/sessions?', '/api/machines', '/api/events?list=1']) and
-                      'launcher: started oscar-webb3' in machine.log.read_text(errors='replace'))
+                      'webb3: 1 tasks' in machine.log.read_text(errors='replace'))
         machine.until('the keyboard', lambda: 'input ready' in machine.log.read_text(errors='replace'))
         time.sleep(3)
         connection = socket.socket(socket.AF_UNIX)

@@ -112,9 +112,9 @@ Exact rules are in section 5.
 | Row context menu | Open in new window, Open in its own window, Copy link, Show/Hide subagents, Archive; on inbox rows, Complete (W:MainWindow.xaml.cs:929-958) | **Partial**: Copy link, Show/Hide subagents, Archive; the Menu key and Shift+F10 too. No new windows yet, nor Complete on inbox rows | T7 | P1 | M |
 | Previous and next | J, K, and command bar; skip headings; stop at the ends (W:MainWindow.xaml.cs:884-903) | **Present**: J, K, skip headings, stop at the ends, keep the keyboard. Up and Down the same. Enter goes on to the message box | List v2 scroll-into-view | P1 | S |
 | New task button | `+` in the list header; Ctrl+N (W:MainWindow.xaml:113-115) | **Present**: beside the filter (D:window/tasks.rs) | | | |
-| Mode cache and scroll | All three modes preloaded and restored instantly (W:TaskListCache.cs) | **Missing** | None; measure first | P2 | S |
+| Mode cache and scroll | All three modes preloaded and restored instantly (W:TaskListCache.cs) | **Partial**: each mode keeps its scroll and fetches when chosen. No cache: a fetch is a request away, and its rows take about a millisecond here. Measure a real server first | None; measure first | P2 | S |
 | Keep scroll on update | Reading position held across row changes until input (W:ListScroll.cs) | **Present**: what's at the top stays there by key (UI:list.rs `hold_top`) | List v2 key anchor (T1) | P1 | S |
-| Batch updates | Live rows render at most every 100 ms (W:MainWindow.xaml.cs:158-167, 405-406) | **Present**: what arrives together shows once, at most ten times a second, and a list that would look the same isn't touched. 200 live rows a second cost 200-550 ms a second shown one by one and 5-10 ms like this, on the host (D:examples/list_cost.rs). Not measured on the target | Key-based `set_rows` (T1); measure | P1 | S |
+| Batch updates | Live rows render at most every 100 ms (W:MainWindow.xaml.cs:158-167, 405-406) | **Present**: what arrives together shows once, at most ten times a second, and a list that would look the same isn't touched. On a busy host (load 80 to 180), 200 live rows a second took 0.2 to 8.9 s of each second shown one by one, and 5 to 410 ms like this (D:examples/list_cost.rs). Not measured on the target | Key-based `set_rows` (T1); measure | P1 | S |
 
 ### 2.3 Task view: transcript
 
@@ -302,15 +302,15 @@ accepted (`Mods::shortcut`). Shortcuts below reach the app through `Event::Unhan
 |---|---|---|---|---|---|
 | Ctrl+1..5 | Inbox, Webb, Tasks, Files, Notes (W:Rules.cs:28) | **Missing** | None | P1 | S |
 | Ctrl+K, Ctrl+E | Focus search | **Missing** | None | P1 | S |
-| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Missing** | None | P1 | S |
+| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Partial**: in Tasks, the filter, unless the keyboard is in the conversation, where it's Find. Files' is its section's | None | P1 | S |
 | Ctrl+N | New task | **Missing** | None | P1 | S |
 | Ctrl+Shift+N | New window | **Missing** | Multi-window | P2 | S |
 | Ctrl+, | Settings | **Missing** | None | P1 | S |
 | Ctrl+O | Open task from an inbox item | **Missing** | None | P1 | S |
 | Ctrl+Q | Quit | **Missing** | None | P2 | S |
-| J, K | Next and previous row, not in text fields | **Missing** | None | P1 | S |
-| Esc | Clear filter; back when stacked; close Find; back in Settings | **Missing** | None | P1 | S |
-| Alt+Left, Alt+Right, mouse buttons | History | **Missing**; `TextArea` uses Alt+Left for word moves | T15 | P1 | S |
+| J, K | Next and previous row, not in text fields | **Present**, as 2.2 says | None | P1 | S |
+| Esc | Clear filter; back when stacked; close Find; back in Settings | **Partial**: clears the filter, then leaves it; goes back when stacked. Find's and Settings' are their sections' | None | P1 | S |
+| Alt+Left, Alt+Right, mouse buttons | History | **Present** | T15 | P1 | S |
 | F5, F6, Shift+F6, Shift+F10 | Refresh, next and previous pane, context menu | **Missing**; keys don't exist yet | T15 | P2 | M |
 | Ctrl+Shift+C, M, E | Call controls | **N/A**: no calls | | | |
 | Page Up, Page Down | Scroll | **Present** (D:window.rs:362-367) | | | |
@@ -867,6 +867,7 @@ An unseen final reply doesn't hold a task back from Done. Its row gets the dot. 
 - A collapsed group still lists the selected task, and any row whose subtree contains the selected task.
 - Disclosure state is per window and in memory, not saved (W:MainWindow.xaml.cs:39).
 - **Differences from the web, decide before copying:** the web hides empty groups and labels Done only in Tasks mode; it auto-opens Agent-created while filtering; it shows a dot on a collapsed disclosure that has unread rows; it offers Older as "Show N older" inside Done (web:SessionList.tsx:355-405). Windows's empty "Stopped 0" takes vertical space on a small window.
+- **Oscar** hides empty groups (section 9), opens Agent-created while filtering and has the dot, as the web does, with Windows's other choices.
 
 **Names.** Oscar's "Waiting on you" is now "Needs you", which Windows and the web use.
 
@@ -1403,7 +1404,7 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 - A SHA-256 usable from webb3 for checking downloads: not looked for beyond `oscar-tls` being TLS 1.3.
 - How `~/.config/oscar-webb3/key` is minted: `tools/ship.py` only copies it.
 - Whether `Event::UnhandledKey` reaches the app for every shortcut with a `TextArea` focused. It should from reading `TextArea::key`, which returns `Handled::No` for unknown shortcut letters, but this wasn't run.
-- List performance on the target. On the host, `examples/list_cost.rs` has a refresh of 200 tasks at 0.4 ms, and with 600 under one of them 1.1 ms, with only what shows shaped.
+- List performance on the target. On a busy host, `examples/list_cost.rs` has a refresh of 200 tasks at 0.4 to 0.9 ms, with 600 under one of them 1.1 to 2.3 ms, and with all 600 showing 3.3 to 15 ms, with only what shows shaped.
 - `docs/ui-coverage/` holds per-change records, such as `1415-windows-sidebar.toml` and `1371-windows-tasks-find.toml`, not a list of surfaces. It was used to check behavior against the docs, and doesn't add features beyond those above. Not all 255 records were read.
 - iOS, macOS and Android clients weren't audited. Web pages Windows doesn't use, such as Home, the full Register, and Apps, aren't parity targets here.
 - The toolkit was changing during the audit. `UI:` citations name symbols; recheck T3, T4 and menu scrolling against the branch before building them.
