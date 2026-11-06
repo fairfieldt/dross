@@ -110,6 +110,10 @@ impl<T: Transport> Exchange<T> {
     pub fn due(&self) -> u64 {
         self.due
     }
+    /// How many bytes have gone both ways so far.
+    pub fn moved(&self) -> u64 {
+        self.response.moved()
+    }
     /// The connection, to wait for.
     pub fn stream(&self) -> &T {
         self.response.stream()
@@ -242,6 +246,11 @@ impl<C: Connector + Clone> Client<C> {
     /// The same, with these headers as well.
     pub fn begin_with(&self, method: &str, path: &str, body: Option<&serde_json::Value>, extra: &[(&str, &str)], expect: Expect, patience: &Patience) -> Result<Exchange<C::Stream>, Error> {
         let text = body.map(serde_json::Value::to_string);
+        self.begin_text(method, path, text.as_deref(), extra, expect, patience)
+    }
+
+    /// The same, with its JSON already written, as an upload's is rather than being held twice.
+    pub fn begin_text(&self, method: &str, path: &str, text: Option<&str>, extra: &[(&str, &str)], expect: Expect, patience: &Patience) -> Result<Exchange<C::Stream>, Error> {
         let cookie = format!("webb3_session={}", self.key);
         let accept = match expect {
             Expect::Json => "application/json",
@@ -254,7 +263,7 @@ impl<C: Connector + Clone> Client<C> {
             headers.push(("Content-Type", "application/json"));
         }
         headers.extend_from_slice(extra);
-        let request = Request { method, path, headers: &headers, body: (method != "GET").then(|| text.as_deref().unwrap_or("").as_bytes()) };
+        let request = Request { method, path, headers: &headers, body: (method != "GET").then(|| text.unwrap_or("").as_bytes()) };
         let response = oscar_http::begin(&mut self.connector.clone(), &self.address, &request, patience.connect)?;
         Ok(Exchange {
             response,

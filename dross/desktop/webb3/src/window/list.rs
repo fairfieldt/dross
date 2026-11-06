@@ -67,16 +67,3 @@ pub(super) fn replace<B: Backend>(ui: &mut Ui<B>, list: Id<List>, rows: Vec<List
         }
     });
 }
-
-/// Shows a list of plain names, as New task's are.
-pub(super) fn show_names<B: Backend>(ui: &mut Ui<B>, list: Id<List>, names: &[String], selected: Option<usize>) {
-    let shown: Vec<ListRow> = names.iter().map(|name| ListRow::item(name.clone(), name.clone())).collect();
-    let selected = selected.and_then(|at| names.get(at));
-    ui.update(list, |list, cx| {
-        list.set_rows(cx, shown);
-        match selected {
-            Some(name) => list.select_key(name),
-            None => list.clear_selection(),
-        }
-    });
-}

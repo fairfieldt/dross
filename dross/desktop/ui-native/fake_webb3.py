@@ -122,6 +122,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.record('POST', self.path, body.decode(errors='replace'), self.authorized())
         answer = {}
+        if self.path == '/api/blobs':
+            answer = {'blob': 'feed'}
         if self.path == f'/api/sessions/{TASK}/commands':
             sent = json.loads(body)
             answer = {'id': f"c-{sent['clientMessageId']}", 'sessionId': TASK, 'kind': sent['kind'], 'state': 'accepted',

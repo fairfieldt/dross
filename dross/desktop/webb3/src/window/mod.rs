@@ -8,6 +8,7 @@
 //! list pane, as `Tasks::build` does.
 mod board;
 mod commands;
+mod composer;
 mod display;
 mod files;
 mod find;
@@ -43,6 +44,7 @@ use crate::servers::ServerList;
 use crate::store::Store;
 use board::Board;
 use commands::DetailCommands;
+use composer::FilePicker;
 use files::Files;
 use inbox::Inbox;
 use new_task::NewTask;
@@ -173,6 +175,9 @@ struct Shared {
     going: Option<Route>,
     /// A detail that's finished with, and the place left in its section.
     closing: Option<Route>,
+    /// The draft that wants a file chosen, and the files chosen and being looked at, by draft and path.
+    file_for: Option<String>,
+    attaching: Vec<(String, String)>,
     /// What Webb's thread shows. See `display`.
     webb_display: display::Keeper,
     /// The origin of the server the program was started with, if it was.
@@ -385,6 +390,7 @@ pub struct App {
     webb: Webb,
     files: Files,
     settings: Settings,
+    files_window: FilePicker,
     todos: Todos,
     board: Board,
     pub closed: bool,
@@ -500,6 +506,8 @@ impl App {
                 new_inbox: None,
                 going: None,
                 closing: None,
+                file_for: None,
+                attaching: Vec::new(),
                 webb_display: display::Keeper::default(),
                 boot_origin: None,
                 can_use_https: false,
@@ -517,6 +525,7 @@ impl App {
             webb,
             files,
             settings,
+            files_window: FilePicker::default(),
             todos,
             board,
             closed: false,
@@ -624,6 +633,28 @@ impl App {
             self.go(ui, section.top());
         }
         self.settle(ui);
+    }
+
+    /// Whether a page has asked for a file to be chosen, so that the program should call `open_file_window`.
+    pub fn file_window_wanted(&self) -> bool {
+        self.shared.file_for.is_some()
+    }
+
+    /// A window that chooses a file to attach. The program holds it, keeps it up to date with `sync_file_window` before
+    /// waiting, waits on it along with this one using `AnyWindow`, and gives its events to `file_window_event`.
+    pub fn open_file_window<B: Backend>(&mut self, ui: &mut Ui<B>) -> Option<Ui<B>> {
+        let window = self.files_window.open(ui, &mut self.shared);
+        self.settle(ui);
+        window
+    }
+
+    pub fn sync_file_window<B: Backend>(&mut self, window: &mut Ui<B>) {
+        self.files_window.sync(window);
+    }
+
+    /// `false` once the file window should close.
+    pub fn file_window_event<B: Backend>(&mut self, window: &mut Ui<B>, event: Event) -> bool {
+        self.files_window.handle(window, &mut self.shared, &event)
     }
 
     /// The program is ending: saves what's unsaved.
@@ -881,9 +912,7 @@ impl App {
             | News::Delta(_)
             | News::Streams { .. }
             | News::StreamsEnded { .. }
-            | News::Command(_)
-            | News::Sent { .. }
-            | News::SendFailed { .. }) => self.task.take_news(ui, &mut self.shared, news),
+            | News::Command(_)) => self.task.take_news(ui, &mut self.shared, news),
             news => {
                 let shared = &mut self.shared;
                 self.task.news(ui, shared, &news);
@@ -961,6 +990,10 @@ impl App {
                 self.strip.show(ui, m::refused(), why, shared.listed.is_some());
             }
             News::SignedOut => self.strip.show(ui, m::signed_out(), "", shared.listed.is_some()),
+            News::FilesListed { folder, entries } => self.files_window.listed(folder.clone(), entries.clone()),
+            News::Attached(crate::Attached { owner, path, .. }) | News::AttachFailed { owner, path, .. } => {
+                shared.attaching.retain(|(for_draft, file)| !(for_draft == owner && file == path));
+            }
             _ => {}
         }
     }
@@ -968,7 +1001,7 @@ impl App {
     /// When the window next has something to do by itself, on the backend's clock: for `Ui::wait`.
     pub fn wake_at(&self) -> u64 {
         let live = self.shared.live_stale.then_some(self.live_at);
-        [live, self.tasks.wake_at(), self.task.wake_at(), self.inbox.wake_at(), self.todos.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.search.wake_at(), self.presence.wake_at(), self.shared.store.wake_at()]
+        [live, self.tasks.wake_at(), self.task.wake_at(), self.new_task.wake_at(), self.inbox.wake_at(), self.todos.wake_at(), self.webb.wake_at(), self.files.wake_at(), self.settings.wake_at(), self.search.wake_at(), self.presence.wake_at(), self.shared.store.wake_at()]
             .into_iter()
             .flatten()
             .min()
@@ -981,6 +1014,7 @@ impl App {
         let shared = &mut self.shared;
         self.tasks.tick(ui, shared, now);
         self.task.tick(ui, shared, now);
+        self.new_task.tick(shared, now);
         self.inbox.tick(ui, shared, now);
         self.todos.tick(shared, now);
         self.webb.tick(ui, shared, now);
@@ -1101,7 +1135,7 @@ impl App {
         self.inbox.set_place(ui, section == Section::Inbox, matches!(route, Route::Todos { .. }));
         self.todos.set_showing(ui, matches!(route, Route::Todos { .. }));
         if !matches!(route, Route::NewTask) {
-            self.new_task.hide();
+            self.new_task.hide(ui);
         }
         self.webb.show(ui, &mut self.shared, &route);
         self.board.show(ui, &mut self.shared, &route);

@@ -32,6 +32,8 @@ struct Flex {
     rule_bottom: bool,
     /// Children go onto more lines when they don't fit on one.
     wrap: bool,
+    /// The most room its children have across it, in the middle of what it's given.
+    most_across: Option<u32>,
 }
 
 /// One line of a row that wraps: which children, and how much room they take.
@@ -226,7 +228,7 @@ impl Flex {
         } else {
             (proposal.height, proposal.width)
         };
-        let (sizes, total) = self.sizes(cx, main, cross);
+        let (sizes, total) = self.sizes(cx, main, cross.map(|cross| self.limited(cross)));
         let widest = sizes
             .iter()
             .map(|s| cross_of(*s, self.axis))
@@ -266,6 +268,11 @@ impl Flex {
         (above + below).max(0) as u32
     }
 
+    /// As much of this room across it as its children may have.
+    fn limited(&self, cross: u32) -> u32 {
+        self.most_across.map_or(cross, |most| cross.min(most + self.padding * 2))
+    }
+
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
         if self.wrap {
             self.arrange_flow(cx, size);
@@ -274,8 +281,9 @@ impl Flex {
         let children = cx.shown_children();
         let main = main_of(size, self.axis);
         let cross = cross_of(size, self.axis);
-        let (sizes, total) = self.sizes(cx, Some(main), Some(cross));
-        let inner_cross = cross.saturating_sub(self.padding * 2);
+        let room = self.limited(cross);
+        let (sizes, total) = self.sizes(cx, Some(main), Some(room));
+        let inner_cross = room.saturating_sub(self.padding * 2);
         let gap = self.gap(cx);
         let rtl = cx.direction() == Dir::Rtl;
 
@@ -308,7 +316,7 @@ impl Flex {
                     ),
                 },
             };
-            let across = self.padding as i32 + offset;
+            let across = ((cross - room) / 2 + self.padding) as i32 + offset;
             let rect = if self.axis == Axis::Horizontal {
                 let x = if rtl {
                     main as i32 - position - child_main as i32
@@ -362,6 +370,7 @@ macro_rules! flex_widget {
                     rule_top: false,
                     rule_bottom: false,
                     wrap: false,
+                    most_across: None,
                 })
             }
             /// A line along the top edge, as above a status bar.
@@ -422,6 +431,13 @@ impl Row {
     /// that takes all it's offered, as a field does, has a line to itself.
     pub fn wrap(mut self) -> Self {
         self.0.wrap = true;
+        self
+    }
+}
+impl Column {
+    /// Its children have no more width than this, in the middle of what it's given, as lines kept to a length are.
+    pub fn most_width(mut self, width: u32) -> Self {
+        self.0.most_across = Some(width);
         self
     }
 }

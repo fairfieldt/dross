@@ -159,7 +159,8 @@ either, focus goes to the first control that can take it in what's nearest aroun
   a future high-density mode needs no API change. Vector text scales directly, and
   bitmaps supply 1x and 2x masks.
 - A parent proposes a size, the child returns one, and the parent places it. The
-  containers are `Row`, `Column`, `Grid`, `Scroll`, `Split`, `Tabs` and `Group`.
+  containers are `Row`, `Column` (`most_width` keeps its children to a line length, in the middle), `Grid`, `Scroll`, `Split`,
+  `Tabs` and `Group`.
 - Directions are `Start` and `End`, not left and right. The tree mirrors as a whole
   for right-to-left locales.
 - Rows align on text baselines. Different scripts have very different metrics, so
@@ -219,13 +220,13 @@ and semantics.
 | `Select` | Closed list in a popup; type-ahead, folding case until there's a collator. Options can be replaced while it runs, and the choice stays by its text. Options can be disabled. Placeholder, and a width between limits |
 | `Slider` | A whole number; value goes with reading direction |
 | `ProgressBar` | Determinate and indeterminate, which moves only while it's drawn |
-| `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side. `report_scrolling` raises `Event::Scrolled` |
+| `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side. `at_most` takes only the height its child needs up to a limit, with a bar only past that. `report_scrolling` raises `Event::Scrolled` |
 | `List` | Flat rows with kinds, depth, marks, trailing text, badges, colored detail and tooltips, which a program replaces whenever it likes. Keys say which row is which, so selection, scroll position and shaping follow them. Only rows that show are shaped. Type-ahead. Multiple selection isn't built |
 | `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons. Says where a section is and what's at the top of the view, and goes back to either. Sections can go in anywhere, come out and be renamed. A change to one section shapes only what changed. A block can have a tooltip. `most_width` keeps long lines to the middle of a wide view |
 | `Menu`, `MenuBar`, `MenuButton`, context menu | Popups; items can be disabled and checked, and open submenus to the side; a bar changes by command through `Ui::update`; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
 | `Ruler` | Inches over a page, with margin markers to drag or move from the keyboard |
-| `Grid` | A form's rows and columns: columns as wide as what's in them, which line up and mirror, and rows on a baseline |
+| `Grid` | A form's rows and columns: columns as wide as what's in them, which line up and mirror, and rows on a baseline. A row hidden with `set_visible` takes no room |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, the program can read and set where it is, and with either child hidden the other has all the room |
 | `Row::wrap` | Children flow onto more lines, as tall as that makes it at the width it's given. Mirrors |
 | Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one, `Label` and `Select` can, and each `List` row can, through `Widget::tooltip_at` |
