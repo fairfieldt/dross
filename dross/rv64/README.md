@@ -103,7 +103,7 @@ Use the same runner with these additional images and required markers:
 
 `rv-gpu` is silent: it does not start HDMI audio. Avoid `rv-audio-tone` during
 routine regressions; its explicitly selected acceptance clip is still only
-250 ms at peak 256/32768. The production desktop is interactive; UART Ctrl-D
+500 ms at peak 128/32768. The production desktop is interactive; UART Ctrl-D
 requests USB, compositor and GPU teardown. Use `--live` only when intentionally
 leaving it running, and capture the subsequent cleanup through successful halt.
 Keyboard/mouse reports require devices attached at startup; their absence does

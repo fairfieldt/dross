@@ -33,6 +33,8 @@ struct Display {
     presenter: Option<rv_gpu::Presenter>,
     pci: Option<rv_gpu::PciBroker>,
     physical: bool,
+    audio: Option<rv_audio::service::Service>,
+    audio_unproven: bool,
     memory: Handle,
     at: u64,
     len: u64,
@@ -41,7 +43,8 @@ struct Display {
     pitch: u32,
 }
 impl Display {
-    fn new(mut gpu: Option<rv_gpu::Framebuffer>, authority: Option<Handle>) -> Self {
+    fn new(mut gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> Self {
+        let authority = resources.dma;
         let physical = gpu.is_some();
         let pci = gpu.as_ref().map(|gpu| gpu.pci_broker());
         // Coherent staging avoids per-pixel PCI writes. End-to-end evidence:
@@ -52,6 +55,20 @@ impl Display {
                 println!(
                     "rv-desktop: coherent GPU staging unavailable {error:?}; using CPU scanout"
                 );
+            }
+        }
+        let (mut audio, mut audio_unproven) = (None, false);
+        if let (Some(gpu), Some(_)) = (&mut gpu, authority) {
+            use rv_audio::service::{Service, StartError};
+            match Service::start(resources.platform, gpu) {
+                Ok(service) => audio = Some(service),
+                Err(StartError::Unavailable(error)) => {
+                    println!("rv-desktop: HDMI audio unavailable {error:?}")
+                }
+                Err(StartError::Unproven(error)) => {
+                    println!("rv-desktop: HDA stop {error:?}; display retained");
+                    audio_unproven = true;
+                }
             }
         }
         let (memory, len, width, height, pitch) = if let Some(g) = &gpu {
@@ -96,6 +113,8 @@ impl Display {
             presenter,
             pci,
             physical,
+            audio,
+            audio_unproven,
             memory,
             at,
             len,
@@ -150,7 +169,7 @@ fn frame(window: &mut Window, color: u32) {
 }
 fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> i32 {
     dma_checks(resources);
-    let display = Display::new(gpu, resources.dma);
+    let mut display = Display::new(gpu, resources);
     let headless = !display.physical;
     let (input, seat) = sys::channel_create().unwrap();
     let (control, lifetime) = sys::channel_create().unwrap();
@@ -226,7 +245,20 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             )
         });
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
+        let sound = display.audio.as_ref().and_then(|audio| audio.connect().ok());
+        let mut sounding = false;
         loop {
+            if let Some(sound) = sound {
+                let mut bytes = [0; audiod::MESSAGE_BYTES];
+                if let Ok((audiod::MESSAGE_BYTES, 0)) = sys::channel_read(sound, &mut bytes, &mut [], 0) {
+                    sounding = false;
+                    println!(
+                        "rv-desktop: audio clip status {}, frames {}",
+                        i32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(bytes[16..20].try_into().unwrap())
+                    );
+                }
+            }
             if let Some(usb) = &mut usb {
                 usb.poll();
                 usb.wait(sys::clock());
@@ -242,6 +274,11 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                 if byte == 4 {
                     stop = true;
                     break;
+                }
+                // Ctrl-G plays one quiet check clip through the audio service.
+                if let (7, Some(sound), false) = (byte, sound, sounding) {
+                    let clip = audiod::pcm::audit(24000).expect("audio check clip");
+                    sounding = rv_audio::service::send_clip(sound, 1, &clip).is_ok();
                 }
                 if let Some(key) = match byte {
                     b'\r' | b'\n' => Some(Key::Enter),
@@ -270,6 +307,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             println!("rv-desktop: USB input observations {:?}", usb.seen());
             usb.stop();
         }
+        if let Some(sound) = sound {
+            sys::close(sound).unwrap();
+        }
     }
     sys::close(control).unwrap();
     assert_eq!(sys::process_wait(server, sys::after_ms(5000)).unwrap(), 0);
@@ -284,6 +324,17 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     );
     sys::close(account).unwrap();
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
+    // Audio stops before the GPU owner restores AFMT and the shared bridges. An
+    // unproven HDA stop keeps all of it, including Drop's rollback, for a failed halt.
+    if let Some(audio) = display.audio.take() {
+        if audio.stop().is_err() {
+            display.audio_unproven = true;
+        }
+    }
+    if display.audio_unproven {
+        core::mem::forget(display);
+        return 1;
+    }
     0
 }
 struct Uart {

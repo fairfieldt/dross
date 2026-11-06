@@ -172,7 +172,7 @@ two drivers claiming the same PLIC source independently.
 | GEM Ethernet and PHY | Native 1 Gb/s full duplex, DHCP and external binary TCP echo through Netstack3 validated; clean DMA/account teardown | DHCP renewal, physical IPv6 and sustained throughput |
 | microSD over SiFive SPI | Native capacity and block-zero read; SPI state restoration validated | Filesystem/write integration; preserve boot firmware during development |
 | NVMe / M.2 Wi-Fi | No endpoint found in this inventory | Optional if hardware is installed; platform and device drivers |
-| Cedar HDMI audio | Native HDA, HDMI mode/AFMT, finite quiet PCM and teardown validated; digital capture contains stereo test data | Capture timing/quality audit and persistent audio-service integration |
+| Cedar HDMI audio | Native HDA, HDMI mode/AFMT, finite quiet PCM and teardown validated; digital capture contains stereo test data. The desktop's audio service (see [DESKTOP.md](DESKTOP.md)) has run only in QEMU, where it does not start | Service run on the board; source-side timing and a frame-exact capture |
 | I²C, TMP451, DA9063 PMIC/RTC | Native identity, temperature and RTC reads with state restoration validated | RTC time setting and power/reset transitions |
 | GPIO, PWM | Firmware nodes present | No native consumer tested |
 

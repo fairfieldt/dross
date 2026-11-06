@@ -11,5 +11,7 @@ bench = false
 dross-rt = { path = "../rt", features = ["runtime"] }
 dross-abi = { path = "../../abi" }
 rv-gpu = { path = "../rv-gpu" }
+rv-audio = { path = "../rv-audio" }
+audiod = { path = "../audiod" }
 oscar-desktop = { path = "../../desktop/core" }
 oscar-desktop-native = { path = "../../desktop/native" }
