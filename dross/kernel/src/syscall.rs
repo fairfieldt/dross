@@ -594,9 +594,15 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             n.wait(sched::deadline_from_ns(a[1])).map_err(wait_err)
         }
         sys::RESOURCE_SUB => {
-            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, rights::DUPLICATE)?;
+            let (r, held_rights) = {
+                let table=p.handles.lock();
+                let entry=table.get(a[0] as u32)?;
+                if entry.rights & rights::DUPLICATE==0 {return Err(Error::AccessDenied);}
+                let Object::Resource(resource)=&entry.object else {return Err(Error::WrongType)};
+                (resource.clone(),entry.rights)
+            };
             let s = r.sub(a[1], a[2])?;
-            insert(&mut incoming, Object::Resource(Arc::new(s)))
+            incoming.one(Entry::with_rights(Object::Resource(Arc::new(s)),held_rights))
         }
         #[cfg(target_arch = "x86_64")]
         sys::IOPORT_ENABLE => {
