@@ -45,5 +45,6 @@ fn test(framebuffer:Option<rv_gpu::Framebuffer>,resources:rv_gpu::BootResources)
     match host.stop(){Ok(())=>println!("rv-audio-tone: HDA stopped, all DMA reclaimed PASS"),Err(e)=>{println!("rv-audio-tone: HDA stop {e:?}; backing retained");result=1;}}
     match display.audio_stop(){Ok(())=>println!("rv-audio-tone: AFMT and DVI mode restored PASS"),Err(e)=>{println!("rv-audio-tone: HDMI restore {e}");result=1;}}
     drop(display);
+    if result==0 {println!("rv-audio-tone: finite PCM, HDA reset and display restoration PASS");}
     result
 }
