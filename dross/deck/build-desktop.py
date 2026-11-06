@@ -42,8 +42,12 @@ def validate_wifi_credentials(path):
 
 def network_driver_lines(args):
     wifi = getattr(args, 'wifi_credentials', None) is not None
-    lines = ['native usbd ' + ('' if wifi else '@ethernet=ethernet ')
-             + '@seat=seat %width=1280 %height=800']
+    data = getattr(args, 'data', False)
+    lines = ['channel disk', 'mount data /data'] if data else []
+    lines += ['native usbd ' + ('@disk=block ' if data else '') + ('' if wifi else '@ethernet=ethernet ')
+              + '@seat=seat %width=1280 %height=800']
+    if data:
+        lines.append('native fsd @disk=block @data=service %writable=1')
     if wifi:
         lines.append('native deck-wifi @ethernet=ethernet '
                      '@module/rtw8822c_fw.bin=file/rtw8822c_fw.bin '
@@ -74,6 +78,7 @@ def main():
     parser.add_argument('--address', type=ipaddress.IPv4Interface, required=True, help='reserved NIC IPv4/prefix')
     parser.add_argument('--gateway', type=ipaddress.IPv4Address, required=True)
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
+    parser.add_argument('--data', action='store_true', help="mount the USB disk's ext4 partition at /data")
     parser.add_argument('--wifi-credentials', type=Path, help='private prepacked US/channel48 DWFI file')
     args = parser.parse_args()
     if args.wifi_credentials:
@@ -119,7 +124,7 @@ def main():
             cwd=driver / 'wifi', check=True)
     run(['cargo', 'build', '-p', 'dross', '--features', 'unix', '--release',
          '--target', 'x86_64-unknown-none', '--target-dir', target])
-    run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'deck-watchdog', '-p', 'dross-unixd',
+    run(['cargo', 'build', '-p', 'init', '-p', 'pcid', '-p', 'usbd', '-p', 'deck-watchdog', '-p', 'dross-unixd', '-p', 'fsd',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '-p', 'deck-input', '-p', 'deck-power', '-p', 'acpid', '--features', 'native',
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
@@ -135,6 +140,8 @@ def stage(args, mesa, target):
     gpu = desktop / 'target/gpu-musl/bin'
     busybox = unix / 'src/busybox-1.37.0'
     files = {name: (binaries / name).read_bytes() for name in ['init', 'pcid', 'usbd', 'deck-watchdog', 'deck-input', 'deck-power', 'acpid', 'unixd']}
+    if args.data:
+        files['fsd'] = (binaries / 'fsd').read_bytes()
     files['dross.elf'] = (binaries / 'dross').read_bytes()
     files['gpud'] = (ROOT.parent / 'driver/target/gpud-musl/bin/gpud').read_bytes()
     files['unix-netd'] = (unix / 'native/x86_64-unknown-none/release/unix-netd').read_bytes()

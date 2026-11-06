@@ -177,6 +177,8 @@ struct Xhci {
     seat: Option<seat::Seat>,
     /// A mass storage device, served on the `block` channel.
     storage: Option<storage::Storage>,
+    /// The window and size of the disk a reset took away: its client keeps both.
+    storage_kept: Option<(DmaBuffer, u32, u64)>,
     ethernet: Option<Handle>,
     network: Option<ethernet::Network>,
     /// Keep exact hub/port ancestry, which a route-string nibble can lose for
@@ -391,6 +393,7 @@ impl Xhci {
             seen: (false, false, false, false),
             seat: None,
             storage: None,
+            storage_kept: None,
             ethernet: None,
             network: None,
             devices: (0..=max_slots).map(|_| None).collect(),
@@ -471,7 +474,9 @@ impl Xhci {
         self.endpoints.clear();
         self.pending.clear();
         self.network = None;
-        self.storage = None;
+        if let Some(s) = self.storage.take() {
+            self.storage_kept = Some(s.keep());
+        }
         self.completed_control_stall = None;
         self.last_control_length = None;
         self.resume_scratch = None;

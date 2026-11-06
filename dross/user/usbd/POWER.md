@@ -154,3 +154,16 @@ the retained path above.
 
 The dock adapter returned with an exact 1 MiB round trip after wake in
 `results/deck-20261105-power/main-b/`. Physical input after wake has no operator check yet.
+
+## Storage after a reset
+
+A failed restore resets the controller and enumerates again (`Xhci::reinitialize`). The disk's client,
+`fsd`, keeps running, with the window it mapped and the size it read. The new attachment therefore reuses
+that window and refuses a disk of another size: `disk: not the disk that was here before the reset`, and
+requests get no device (-19) until the disk returns. Requests wait in the channel during the transition,
+so `fsd` sees only a slow request. Size is the only identity it checks, so two sticks of exactly the same
+size can't be told apart.
+
+`results/deck-20261105-power/usb-s3-a` is real S3 on the Deck with the Cruzer mounted read-write: 3 MB written
+and synced before sleep read back with the same SHA-256 after wake, a second 3 MB was written after wake, and on
+SteamOS both files matched and `e2fsck -fn` reported no errors.

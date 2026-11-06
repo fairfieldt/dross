@@ -525,6 +525,9 @@ does not write USB, change boot entries or boot a machine.
 
 The normal image runs exact offscreen and native-Memory checks, starts the
 watchdog feeder, and opens a real BusyBox shell in the landscape GPU desktop.
+`--data` also serves the first USB disk's first Linux GPT partition, as read-write ext4, at `/data`. Format it
+with `mkfs.ext4 -b 4096`. To keep private data such as game files off the boot image, put them there.
+
 `--check` instead runs the bounded two-window presentation/restore fixture and
 reboots. The shell's PTY is 100×27 cells, matching its 800×500 native frontend.
 SSH listens on the supplied IPv4 address, port 2222. `logdump` drains the kernel

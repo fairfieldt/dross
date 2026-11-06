@@ -41,6 +41,13 @@ pub struct Storage {
 /// (endpoint number, max packet size, max burst).
 pub type Bulk = ((u8, u16, u8), (u8, u16, u8));
 
+impl Storage {
+    /// What a controller reset must keep: the window and the size its client knows.
+    pub(crate) fn keep(self) -> (DmaBuffer, u32, u64) {
+        (self.window, self.block_size, self.blocks)
+    }
+}
+
 impl Xhci {
     /// Bulk endpoint contexts for the input context of a Configure Endpoint command; the rings to keep.
     pub(crate) fn storage_endpoints(&mut self, input: &DmaBuffer, bulk: Bulk) -> ((Ring, u8), (Ring, u8)) {
@@ -63,7 +70,12 @@ impl Xhci {
 
     /// Brings the disk up: waits until it is ready and reads its capacity.
     pub(crate) fn storage_start(&mut self, slot: u8, speed: u32, max_packet: u32, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
-        let window = self.space.alloc(WINDOW).ok()?;
+        // After a controller reset the client still maps the old window, so reads and writes must use it.
+        // results/deck-20261105-power/usb-s3-a: written, read and fsck'd across real S3 on the Deck.
+        let window = match &self.storage_kept {
+            Some((w, ..)) => DmaBuffer { mem: w.mem, domain: w.domain, ptr: w.ptr, iova: w.iova, len: w.len },
+            None => self.space.alloc(WINDOW).ok()?,
+        };
         let small = self.space.alloc(4096).ok()?;
         let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, block_size: 0, blocks: 0, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER }, max_packet };
         // A disk can take a while to spin up or report ready.
@@ -94,6 +106,12 @@ impl Xhci {
             return None;
         }
         println!("disk: {} blocks of {} bytes ({} MiB)", s.blocks, s.block_size, s.blocks * s.block_size as u64 >> 20);
+        // A different disk must not receive writes meant for the one its client mounted.
+        if let Some((_, block_size, blocks)) = &self.storage_kept && (*block_size, *blocks) != (s.block_size, s.blocks) {
+            println!("disk: not the disk that was here before the reset");
+            return None;
+        }
+        self.storage_kept = None;
         Some(s)
     }
 
@@ -157,7 +175,9 @@ impl Xhci {
             let last = at + n == end;
             // Interrupt on short packet; chain all but the last, which interrupts on completion.
             let flags = TRB_NORMAL << 10 | 1 << 2 | if last { 1 << 5 } else { 1 << 4 };
-            // TD Size: the packets still to come after this TRB, at most 31.
+            // TD Size: the packets still to come after this TRB, at most 31. Without it, a Cruzer on the Deck
+            // answered the first read with a babble on the status and stopped enumerating until replugged
+            // (results/deck-20261105-power/quake-d); with it, reads and writes pass (quake-e, usb-s3-a).
             let left = ((end - (at + n)).div_ceil(max_packet as u64)).min(31) as u32;
             addrs.push(ring.push([at as u32, (at >> 32) as u32, n as u32 | left << 17, flags]));
             at += n;
