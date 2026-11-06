@@ -43,6 +43,7 @@ pub struct List {
     width: u32,
     height: u32,
     line: u32,
+    rtl: bool,
 }
 impl List {
     pub fn new() -> Self {
@@ -54,6 +55,7 @@ impl List {
             width: 0,
             height: 0,
             line: 18,
+            rtl: false,
         }
     }
     /// Replaces the rows, keeping what's already shaped for rows that didn't change. Call through
@@ -133,13 +135,15 @@ impl List {
         self.height = y;
     }
 }
-/// Draws one line of a row, cut with an ellipsis at the end its reading starts from if it's too long.
-fn draw_line(cx: &mut PaintCx, line: &TextLayout, ellipsis: &TextLayout, y: i32, room: u32, color: u32) {
+/// Draws one line of a row: at the side the interface reads from, whichever way the line itself reads,
+/// and cut with an ellipsis at the end its reading starts from if it's too long.
+fn draw_line(cx: &mut PaintCx, line: &TextLayout, ellipsis: &TextLayout, y: i32, room: u32, color: u32, rtl: bool) {
     let scale = cx.scale();
     let left = PAD_X as i32;
     let width = line.width().div_ceil(scale);
     if width <= room {
-        cx.text(line, left, y, color);
+        let x = if rtl { left + (room - width) as i32 } else { left };
+        cx.text(line, x, y, color);
         return;
     }
     let cut = room.saturating_sub(ellipsis.width().div_ceil(scale));
@@ -162,6 +166,7 @@ impl Default for List {
 impl Widget for List {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let width = proposal.width.unwrap_or(self.width.max(160));
+        self.rtl = cx.direction() == crate::Dir::Rtl;
         self.lay_out(cx, width);
         Size { width, height: self.height.max(self.line) }
     }
@@ -198,12 +203,12 @@ impl Widget for List {
                     (false, true) => shadow,
                     _ => ink,
                 };
-                draw_line(cx, title, ellipsis, line, room, color);
+                draw_line(cx, title, ellipsis, line, room, color, self.rtl);
                 line += title.height().div_ceil(scale) as i32;
             }
             if let Some(detail) = &laid.detail {
                 let color = if lit { selected_ink } else { quiet };
-                draw_line(cx, detail, small_ellipsis, line, room, color);
+                draw_line(cx, detail, small_ellipsis, line, room, color, self.rtl);
             }
         }
         if cx.focused() {

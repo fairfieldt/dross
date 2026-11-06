@@ -6,9 +6,18 @@
 extern crate alloc;
 
 use alloc::{string::String, vec::Vec};
+use core::{cell::OnceCell, cmp::Ordering};
 use fixed_decimal::Decimal;
+use icu_casemap::CaseMapperBorrowed;
+use icu_calendar::cal::Gregorian;
+use icu_collator::{CollatorBorrowed, options::CollatorOptions};
+use icu_datetime::{
+    FixedCalendarDateTimeFormatter,
+    fieldsets::YMD,
+    input::{Date, DateTime, Time},
+};
 use icu_decimal::DecimalFormatter;
-use icu_locale_core::Locale;
+use icu_locale_core::{LanguageIdentifier, Locale};
 use icu_plurals::{PluralCategory, PluralRules};
 use writeable::Writeable;
 
@@ -19,10 +28,74 @@ pub struct Bundle {
     pub translations: &'static [(&'static str, &'static [u8])],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Arg {
     Text(String),
     Number(i64),
+    /// A moment and what writes it. Reaching the formats only through this pointer means that a
+    /// program with no message that shows a moment doesn't carry their data, about 0.3 MiB.
+    Moment(Moment, fn(&Moment, &Locale, &mut String)),
+}
+impl Arg {
+    /// For `{$x :date}`.
+    pub fn date(moment: Moment) -> Self {
+        Self::Moment(moment, write_date)
+    }
+    /// For `{$x :datetime}`.
+    pub fn datetime(moment: Moment) -> Self {
+        Self::Moment(moment, write_datetime)
+    }
+}
+
+/// A date and time on the user's clock, for `{$x :date}` and `{$x :datetime}` in a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moment {
+    year: i64,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+}
+impl Moment {
+    /// From seconds since 1970 in UTC, for a user this many minutes ahead of UTC.
+    pub fn from_unix(seconds: i64, zone_minutes: i32) -> Self {
+        let local = seconds.saturating_add(zone_minutes as i64 * 60);
+        let (days, second) = (local.div_euclid(86400), local.rem_euclid(86400));
+        // Days to a date on the proleptic Gregorian calendar, by 400-year eras counted from March.
+        let shifted = days + 719468;
+        let (era, of_era) = (shifted.div_euclid(146097), shifted.rem_euclid(146097));
+        let year_of_era = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365;
+        let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let month_index = (5 * day_of_year + 2) / 153;
+        let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+        Self {
+            year: year_of_era + era * 400 + i64::from(month <= 2),
+            month: month as u8,
+            day: (day_of_year - (153 * month_index + 2) / 5 + 1) as u8,
+            hour: (second / 3600) as u8,
+            minute: (second / 60 % 60) as u8,
+        }
+    }
+    fn date(&self) -> Option<Date<Gregorian>> {
+        Date::try_new_gregorian(i32::try_from(self.year).ok()?, self.month, self.day).ok()
+    }
+}
+
+/// On the Gregorian calendar in any language, since other calendars' data nearly triples the size.
+fn write_date(moment: &Moment, locale: &Locale, out: &mut String) {
+    let formatter = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(locale.into(), YMD::medium());
+    if let (Ok(formatter), Some(date)) = (formatter, moment.date()) {
+        let _ = formatter.format(&date).write_to(out);
+    }
+}
+
+fn write_datetime(moment: &Moment, locale: &Locale, out: &mut String) {
+    let fields = YMD::medium().with_time_hm();
+    let formatter = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(locale.into(), fields);
+    let time = Time::try_new(moment.hour, moment.minute, 0, 0).ok();
+    if let (Ok(formatter), Some(date), Some(time)) = (formatter, moment.date(), time) {
+        let _ = formatter.format(&DateTime { date, time }).write_to(out);
+    }
 }
 
 /// A message and its values, not yet in any language.
@@ -71,6 +144,8 @@ pub struct Intl {
     tongues: Vec<Tongue>,
     english: Tongue,
     direction: Dir,
+    /// Made when first asked for, so that a program that never sorts doesn't carry its data.
+    collator: OnceCell<Option<CollatorBorrowed<'static>>>,
 }
 
 /// Each tag, then what remains as subtags are removed: `ar-EG` then `ar`.
@@ -103,6 +178,7 @@ impl Intl {
             tongues,
             english: Tongue::new("en"),
             direction: direction_of(first),
+            collator: OnceCell::new(),
         }
     }
 
@@ -113,6 +189,44 @@ impl Intl {
     /// The most wanted language, for shaping and line breaking of interface text.
     pub fn language(&self) -> &str {
         self.tongues.first().map_or("en", |t| &t.tag)
+    }
+
+    /// A number as this user's language writes it, for where a message would be too much.
+    pub fn number(&self, value: i64) -> String {
+        let mut out = String::new();
+        write_number(&mut out, value, self.tongues.first().unwrap_or(&self.english));
+        out
+    }
+
+    /// The first language with a usable tag, for what depends on the language itself.
+    fn locale(&self) -> Option<Locale> {
+        self.tongues.iter().find_map(|t| Locale::try_from_str(&t.tag).ok())
+    }
+
+    /// How two strings sort for this user, never by bytes. A program that doesn't call this doesn't
+    /// pay for the collator's data, about 1.2 MiB. Strings that differ can compare equal, so a list
+    /// that must keep one order breaks the tie itself.
+    pub fn compare(&self, a: &str, b: &str) -> Ordering {
+        let collator = self.collator.get_or_init(|| {
+            let wanted = self.locale().as_ref().map_or(Default::default(), Into::into);
+            CollatorBorrowed::try_new(wanted, CollatorOptions::default()).ok()
+        });
+        // Compiled data has an answer for every locale, if only the root's.
+        collator.as_ref().map_or_else(|| a.cmp(b), |c| c.compare(a, b))
+    }
+
+    fn language_id(&self) -> LanguageIdentifier {
+        self.locale().map_or(LanguageIdentifier::UNKNOWN, |l| l.id)
+    }
+
+    /// In capitals, as this user's language writes them: Turkish `i` becomes `İ`.
+    pub fn uppercase(&self, text: &str) -> String {
+        CaseMapperBorrowed::new().uppercase_to_string(text, &self.language_id()).into_owned()
+    }
+
+    /// Without capitals, as this user's language writes it: Turkish `I` becomes `ı`.
+    pub fn lowercase(&self, text: &str) -> String {
+        CaseMapperBorrowed::new().lowercase_to_string(text, &self.language_id()).into_owned()
     }
 
     /// The message in the first preferred language that has it, else English. A damaged catalog
@@ -336,6 +450,11 @@ fn pattern(reader: &mut Reader, parts: u16, message: &Msg, tongue: &Tongue) -> O
             match arg {
                 Arg::Text(text) => out.push_str(text),
                 Arg::Number(number) => write_number(&mut out, *number, tongue),
+                Arg::Moment(moment, write) => {
+                    if let Ok(locale) = Locale::try_from_str(&tongue.tag) {
+                        write(moment, &locale, &mut out);
+                    }
+                }
             }
             out.push(PDI);
         } else {

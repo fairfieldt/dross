@@ -30,7 +30,7 @@ Japanese or Chinese input method. The design leaves room for each of these.
 | Pointer | Both buttons and the wheel; touch arrives as the pointer | More cursor shapes, enter and leave, gestures |
 | Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`; popups drawn inside their window | Popups past the window, related and modal windows, programs asking for a size |
 | Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
-| Locale | Preferences, catalogs, plurals and numbers; most controls mirror | Dates, collation, case mapping, pseudo-locales, the window server's direction flag |
+| Locale | Preferences, catalogs, plurals, numbers, dates, sorting, case mapping and pseudo-locales; most controls mirror | The window server's direction flag |
 
 ## Architecture
 
@@ -441,7 +441,7 @@ delete_files = .input {$count :number}
 ui.add(row, Label::new(m::delete_files(count)));
 ```
 
-- The syntax is a subset of Unicode MessageFormat 2: variables, `:number`, `:date`,
+- The syntax is a subset of Unicode MessageFormat 2: variables, `:number`, `:date`, `:datetime`
   and `.match` over plural and select values. Translators and tools then use a
   standard format.
 - `msgc`, a host build tool, checks catalogs and compiles each one into a flat binary
@@ -469,10 +469,19 @@ mapping. Sizes with all locales' compiled data on the native target:
 |---|---|
 | Plurals, numbers and case mapping, each | about 0.05 MiB |
 | Collator | 1.15 MiB |
-| Dates, one format set | 0.82 MiB |
-| Plurals, numbers, case mapping, collator, one date set | 1.97 MiB |
+| Dates and times, medium length, Gregorian calendar | 0.33 MiB |
+| Plurals, numbers, case mapping, collator, those dates | 1.48 MiB |
 
-Each program pays only for what it calls. With text, a full-featured program is about
+A message shows a moment with `{$x :date}` or `{$x :datetime}`, given an `oscar_intl::Moment` made from
+Unix time and the user's offset from UTC, which nothing on dross knows yet. Only the Gregorian calendar is
+built in: all of them cost 0.88 MiB. How long ago something happened needs no data, being a plural message:
+`{$minutes} minutes ago`.
+
+Each program pays only for what it calls. `Intl::compare` took Scrawl, the one program that sorts,
+through `FileDialog`, up by 1.15 MiB to 7.3 MiB. Other toolkit programs hold none of the collator's
+code or data, but grew 10 to 13 KiB of 5.2 to 7.3 MiB because Cargo unifies features: `icu_collator`
+turns on smallvec's `union`, which alone accounts for the growth. Programs without the toolkit didn't
+change. With text, a full-featured program is about
 7 MiB before the toolkit's own code. The `complex-scripts` dictionaries, at 2.9 MiB of that, are the obvious
 data to move into a shared `Memory` object if per-program size becomes a problem.
 
@@ -480,7 +489,8 @@ data to move into a shared `Memory` object if per-program size becomes a problem
 
 - The window's layout direction comes from the locale, and `Row`, `Grid`, `Tabs`, `Menu`
   and `Scroll` mirror.
-- Icons mirror only if flagged: arrows yes, a checkmark or a clock no.
+- Icons mirror only if flagged: arrows yes, a checkmark or a clock no. `ToolButton::mirrors` does it.
+- `Ruler` doesn't mirror, because a sheet of paper's margins are physical.
 - `Slider` and `ProgressBar` follow reading direction.
 - Windowd needs a per-window flag to mirror the title tab and close box.
 - Custom widgets get `cx.direction()` and logical rectangles.
@@ -502,8 +512,14 @@ that doesn't exist yet.
 - `ar-XB` wraps strings in right-to-left marks with mirrored text, showing layout that
   doesn't mirror.
 
-Every control's golden images are captured in `en`, `en-XA`, `ar-XB` and real samples,
-so this stays tested while few real translations exist.
+A value keeps its own direction and plural and select structure stays, and so does `&`: an access
+letter isn't accented, so a key still types it. They ship in every build, so that any program can be
+run in one on dross: measured on the native target, they cost Scrawl and webb3, with the largest
+catalogs, 9 and 8 KiB of 6.2 and 7.3 MiB, and the other toolkit programs 1 to 3 KiB. `Intl::new(&["en-XA"])`
+selects one.
+
+Every control's golden images are captured in `en`, `en-XA` and `ar-XB`, and the form window's in
+real Arabic and Japanese, so this stays tested while few real translations exist.
 
 ## Window protocol changes
 
@@ -563,7 +579,7 @@ Ctrl-Z, because this is what PC keyboards teach, except where the widget is a te
 | Layer | Method |
 |---|---|
 | Logic | Headless backend with a fixed clock and fonts, driving controls through semantics |
-| Rendering | Golden images on the host, per control, state, scale and locale, compared by hash and with a diff on failure |
+| Rendering | Golden images on the host, per control, with its states side by side, at each scale and in each locale, compared by hash. `ui-gallery/tests/golden.rs` says how to add a control, and `UPDATE_GOLDENS=1 cargo test -p oscar-ui-gallery --test golden` accepts a change. Every run leaves its pictures in `target/ui-actual` to compare |
 | Text corpus | Scripts above plus Unicode's own samples: bidi, combining, ZWJ, stacked marks, long runs |
 | Robustness | Fuzz the editor and layout with random scalars and edits: no panic, offsets valid, cost bounded. Add to `stability/run.py` next to the planned terminal fuzzing |
 | Protocol | Malformed v2 packets, Rust-to-C and C-to-Rust exchanges, per `API-DESIGN.md` |
@@ -582,7 +598,7 @@ Each phase ends in something usable and removes what it replaces.
 | 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; message catalogs; `Label`, `Button`, `Row`, `Column`, `Frame`, `Scroll`, `TextArea` on the existing key events | Done 2026-11-03. `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; goldens match on host, QEMU and Mac Pro; `chars().count()` gone from it |
 | 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Part done: pointer, wheel, clipboard and undo. Done when editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
 | 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Part done: resize, connections, budgets, and `Menu`, `Select` and `Split` with popups inside the window. Done when popups, cursors and title masks work on hardware |
-| 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, and most mirroring. Done when all controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
+| 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, dates, sorting, case mapping, pseudo-locales, goldens of the controls that exist in `en-XA` and `ar-XB`, and their mirroring. Done when windowd has the direction flag; Arabic and Japanese catalogs; chat window localized in both |
 | 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | One demo application using every control, driven by tests on hardware |
 
 From phase 2 on, toolkit and ported applications take strings only through the catalog

@@ -54,7 +54,7 @@ def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
         modules.append(('oscar-doom', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-doom'))
     if chat_gui:
         modules.append(('oscar-chat-gui', native / 'oscar-chat-gui'))
-    modules.append(('NotoSansCJKjp-Regular.otf', desktop / 'target/fonts/NotoSansCJKjp-Regular.otf'))
+    modules.append(('NotoSansCJKjp-Regular.otf', desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf'))
     modules += [(name, desktop / 'fonts' / name) for name in FONTS]
     modules += list(extra)
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', init_conf, '--rootfs', rootfs,

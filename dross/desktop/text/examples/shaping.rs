@@ -1,6 +1,6 @@
 //! What shaping costs on this machine, with the strings `oscar-textcheck` times on dross:
 //! `cargo run --release -p oscar-text --example shaping`. Median microseconds; `cold` is a fresh
-//! text system's first layout. CJK comes from `target/fonts` if `fonts/fetch.sh` has run.
+//! text system's first layout. CJK comes from `fonts/cjk` if `fonts/fetch.sh` has run.
 use oscar_text::{Span, Style, TextSystem};
 use std::{fs, hint::black_box, path::Path, time::Instant};
 
@@ -17,8 +17,8 @@ const FONTS: &[&str] = &[
     "fonts/NotoSansHebrew-Regular.ttf",
     "fonts/NotoSansDevanagari-Regular.ttf",
     "fonts/NotoSansThai-Regular.ttf",
-    "target/fonts/NotoSansCJKjp-Regular.otf",
-    "target/fonts/NotoSansCJKsc-Regular.otf",
+    "fonts/cjk/NotoSansCJKjp-Regular.otf",
+    "fonts/cjk/NotoSansCJKsc-Regular.otf",
 ];
 
 fn median(mut samples: Vec<u128>) -> f64 {

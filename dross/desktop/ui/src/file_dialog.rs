@@ -77,7 +77,7 @@ impl FileDialog {
         window.set_flex(row, 1);
         let left = window.add(row, Column::new().gap(4));
         window.set_flex(left, 1);
-        let place = window.add(left, Label::plain("/"));
+        let place = window.add(left, Label::new(m::folder_path("/")));
         window.add(left, Label::new(m::file_name()));
         let field = window.add(left, TextArea::field().label(m::file_name()));
         let frame = window.add(left, Frame::sunken().padding(1));
@@ -114,9 +114,14 @@ impl FileDialog {
             only.is_empty() || only.contains(&extension.as_str())
         };
         entries.retain(|entry| !entry.name.starts_with('.') && (entry.is_directory || wanted(&entry.name)));
-        // Until oscar-intl has a collator.
-        #[allow(clippy::disallowed_methods)]
-        entries.sort_by_key(|entry| (!entry.is_directory, entry.name.to_lowercase()));
+        // Names the language can't tell apart still keep one order.
+        let intl = window.intl();
+        entries.sort_by(|a, b| {
+            (!a.is_directory)
+                .cmp(&!b.is_directory)
+                .then_with(|| intl.compare(&a.name, &b.name))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         if !folder.is_empty() {
             entries.insert(0, FileEntry { name: String::from(".."), is_directory: true });
         }
@@ -232,7 +237,7 @@ impl FileDialog {
         self.asked = None;
         let place = format!("/{}", clean::identifier(&self.folder));
         let action = self.action.clone();
-        window.update(self.place, |label, _| label.set_plain(place));
+        window.update(self.place, |label, _| label.set_message(m::folder_path(place)));
         window.update(self.confirm, |button, _| button.set_message(action));
     }
 

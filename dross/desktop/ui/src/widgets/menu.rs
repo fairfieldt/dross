@@ -522,15 +522,23 @@ impl Widget for MenuPopup {
             }
             let color = if lit { selected_ink } else { ink };
             let text_y = y + PAD_Y as i32;
-            let text_x = start + PAD_X as i32;
             if let Some(layout) = &line.layout {
+                let text_x = if self.rtl {
+                    start + room as i32 - PAD_X as i32 - layout.width().div_ceil(scale as u32) as i32
+                } else {
+                    start + PAD_X as i32
+                };
                 cx.text_clipped(layout, text_x, text_y, color, inside);
                 if let Some((_, range)) = &line.letter {
                     underline(cx, layout, range, text_x, text_y, color);
                 }
             }
             if let Some(layout) = &line.shortcut {
-                let x = start + room as i32 - PAD_X as i32 - layout.width() as i32 / scale;
+                let x = if self.rtl {
+                    start + PAD_X as i32
+                } else {
+                    start + room as i32 - PAD_X as i32 - layout.width() as i32 / scale
+                };
                 cx.text_clipped(layout, x, text_y, color, inside);
             }
         }
