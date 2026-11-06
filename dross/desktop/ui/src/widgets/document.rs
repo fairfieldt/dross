@@ -549,18 +549,13 @@ impl Document {
         let size = cx.theme().text_size;
         let scale = cx.scale();
         self.scale = scale;
-        let language = String::from(cx.intl().language());
         if self.copy_label.is_none() {
-            let small = Style {
-                size: size.saturating_sub(1).saturating_mul(scale),
-                ..cx.interface_style(size)
-            };
-            let small = Style { locale: Some(&language), ..small };
             let (copy, copied) = (cx.format(&crate::m::copy()), cx.format(&crate::m::copied()));
-            let text = cx.shared_text();
+            let (text, small) = cx.interface_text(size.saturating_sub(1));
             self.copy_label = Some(text.layout(&copy, &small, None));
             self.copied_label = Some(text.layout(&copied, &small, None));
-            self.ellipsis = Some(text.layout("…", &Style { size: size * scale, locale: Some(&language), ..Style::default() }, None));
+            let (text, style) = cx.content_text(size);
+            self.ellipsis = Some(text.layout("…", &style, None));
             self.copy_name = copy;
         }
         let (copy_w, copy_h) = self.copy_size();
@@ -605,7 +600,7 @@ impl Document {
                     room = w.saturating_sub(CELL_PAD_X * 2 + 1).max(8);
                 }
                 let physical = room.saturating_mul(scale);
-                let style = Self::style(block, scale, size, &language);
+                let style = Self::style(block, scale, size, &cx.shared.language);
                 let text = &mut cx.shared.text;
                 match &mut laid.layout {
                     Some(layout) if rewrap || laid.room != room => layout.rewrap(Some(physical)),

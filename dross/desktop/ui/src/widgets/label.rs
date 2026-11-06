@@ -105,31 +105,24 @@ impl Label {
         if self.layout.is_some() && self.laid_out_width == physical {
             return;
         }
-        let language = String::from(cx.intl().language());
-        let base = match self.source {
-            Text::Message(_) => cx.interface_style(size),
-            Text::Plain(_) => cx.content_style(size),
+        let (text, base) = match self.source {
+            Text::Message(_) => cx.interface_text(size),
+            Text::Plain(_) => cx.content_text(size),
         };
         let style = oscar_text::Style {
-            size: base.size,
             family: self.family,
-            direction: base.direction,
-            locale: Some(&language),
             align: self.align,
+            ..base
         };
         let (resolved, truncate) = (self.resolved.as_deref().unwrap_or(""), self.truncate);
         match (truncate, physical) {
             (Some(mode), Some(limit)) => {
-                self.layout = Some(
-                    cx.text_system()
-                        .layout_truncated(resolved, &style, limit, mode)
-                        .0,
-                );
+                self.layout = Some(text.layout_truncated(resolved, &style, limit, mode).0);
             }
             _ => match &mut self.layout {
                 // Rewrapping keeps the shaping, which is the expensive part.
                 Some(layout) if truncate.is_none() => layout.rewrap(physical),
-                _ => self.layout = Some(cx.text_system().layout(resolved, &style, physical)),
+                _ => self.layout = Some(text.layout(resolved, &style, physical)),
             },
         }
         self.laid_out_width = physical;

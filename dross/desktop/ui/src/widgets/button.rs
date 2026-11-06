@@ -57,12 +57,8 @@ impl Button {
                 None => self.text.clone().unwrap_or_default(),
             };
             let size = cx.theme().text_size;
-            let language = alloc::string::ToString::to_string(cx.intl().language());
-            let style = oscar_text::Style {
-                locale: Some(&language),
-                ..cx.interface_style(size)
-            };
-            self.layout = Some(cx.text_system().layout(&text, &style, None));
+            let (system, style) = cx.interface_text(size);
+            self.layout = Some(system.layout(&text, &style, None));
             self.text = Some(text);
         }
     }

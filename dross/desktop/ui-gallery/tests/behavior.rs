@@ -1279,3 +1279,274 @@ fn a_selection_made_before_a_field_has_its_size_stays_in_view() {
     };
     assert!(field(true) == field(false));
 }
+
+mod reachable {
+    use super::*;
+    use oscar_ui::{
+        AnyWindow,
+        widgets::{Select, Stack},
+    };
+
+    fn stack_with_hidden_buttons(ui: &mut Ui<Headless>) -> (oscar_ui::Id<Button>, oscar_ui::Id<Button>) {
+        let root = ui.root();
+        let stack = ui.add(root, Stack::new());
+        ui.set_flex(stack, 1);
+        ui.add(stack, Label::new(m::name()));
+        let page = ui.add(stack, Column::new());
+        let ok = ui.add(page, Button::new(m::save()).default());
+        let no = ui.add(page, Button::new(m::cancel()).cancel());
+        ui.frame().unwrap();
+        (ok, no)
+    }
+
+    #[test]
+    fn enter_and_escape_skip_a_hidden_page() {
+        let mut ui = open("en");
+        let (ok, no) = stack_with_hidden_buttons(&mut ui);
+        key(&mut ui, Key::Enter);
+        key(&mut ui, Key::Escape);
+        let events = drain(&mut ui);
+        assert!(!events.iter().any(|e| matches!(e, Event::Activated(id) if *id == ok || *id == no)));
+        assert!(events.iter().any(|e| matches!(e, Event::UnhandledKey { key: Key::Enter, .. })));
+        assert!(events.iter().any(|e| matches!(e, Event::UnhandledKey { key: Key::Escape, .. })));
+    }
+
+    #[test]
+    fn showing_a_page_lets_its_buttons_answer() {
+        let mut ui = open("en");
+        let root = ui.root();
+        let stack = ui.add(root, Stack::new());
+        ui.set_flex(stack, 1);
+        ui.add(stack, Label::new(m::name()));
+        let page = ui.add(stack, Column::new());
+        let ok = ui.add(page, Button::new(m::save()).default());
+        ui.update(stack, |s, _| s.show(1));
+        ui.frame().unwrap();
+        key(&mut ui, Key::Enter);
+        let events = drain(&mut ui);
+        assert!(events.iter().any(|e| matches!(e, Event::Activated(id) if *id == ok)));
+    }
+
+    #[test]
+    fn hiding_a_page_moves_focus_off_it() {
+        let mut ui = open("en");
+        let root = ui.root();
+        let stack = ui.add(root, Stack::new());
+        ui.set_flex(stack, 1);
+        let first = ui.add(stack, TextArea::field().label(m::name()));
+        let second = ui.add(stack, TextArea::field().label(m::notes()));
+        ui.frame().unwrap();
+        ui.focus(first);
+        ui.update(stack, |s, _| s.show(1));
+        ui.frame().unwrap();
+        drain(&mut ui);
+        key(&mut ui, Key::Character('x'));
+        drain(&mut ui);
+        assert_eq!(ui.get(first).unwrap().text(), "");
+        assert_eq!(ui.get(second).unwrap().text(), "x");
+    }
+
+    #[test]
+    fn a_hidden_control_cant_take_focus_or_actions() {
+        let mut ui = open("en");
+        let root = ui.root();
+        let stack = ui.add(root, Stack::new());
+        ui.set_flex(stack, 1);
+        ui.add(stack, Label::new(m::name()));
+        let field = ui.add(stack, TextArea::field().label(m::notes()));
+        let button_page = ui.add(stack, Column::new());
+        let button = ui.add(button_page, Button::new(m::save()));
+        ui.frame().unwrap();
+        ui.focus(field);
+        assert!(ui.describe().iter().all(|i| !i.focused));
+        ui.invoke(button.into(), Action::Activate);
+        assert!(drain(&mut ui).is_empty());
+        assert!(ui.find(Role::Button, "Save").is_none());
+        let hidden = ui.describe().into_iter().find(|i| i.role == Role::Button).unwrap();
+        assert!(!hidden.shown);
+    }
+
+    #[test]
+    fn disabling_a_container_reaches_everything_inside() {
+        let mut ui = open("en");
+        let root = ui.root();
+        let page = ui.add(root, Column::new());
+        let ok = ui.add(page, Button::new(m::save()).default());
+        let field = ui.add(page, TextArea::field().label(m::name()));
+        let other = ui.add(root, TextArea::field().label(m::notes()));
+        ui.frame().unwrap();
+        ui.focus(field);
+        ui.set_enabled(page, false);
+        ui.frame().unwrap();
+        let button = ui.describe().into_iter().find(|i| i.role == Role::Button).unwrap();
+        assert!(!button.enabled);
+        // Focus went on to what's still usable, and Enter finds nothing inside.
+        assert_eq!(focused_role(&mut ui).map(|f| f.1), Some(String::from("Notes")));
+        key(&mut ui, Key::Character('x'));
+        drain(&mut ui);
+        assert_eq!(ui.get(field).unwrap().text(), "");
+        assert_eq!(ui.get(other).unwrap().text(), "x");
+        ui.focus(field);
+        assert_eq!(focused_role(&mut ui).map(|f| f.1), Some(String::from("Notes")));
+        ui.invoke(ok.into(), Action::Activate);
+        ui.focus(other);
+        ui.set_enabled(other, false);
+        key(&mut ui, Key::Enter);
+        assert!(!drain(&mut ui).iter().any(|e| matches!(e, Event::Activated(id) if *id == ok)));
+        // Enabling it again restores all of it.
+        ui.set_enabled(page, true);
+        ui.frame().unwrap();
+        key(&mut ui, Key::Enter);
+        assert!(drain(&mut ui).iter().any(|e| matches!(e, Event::Activated(id) if *id == ok)));
+    }
+
+    #[test]
+    fn a_disabled_container_draws_its_children_disabled() {
+        let build = |enabled: bool| {
+            let mut ui = open("en");
+            let root = ui.root();
+            let page = ui.add(root, Column::new());
+            let button = ui.add(page, Button::new(m::save()));
+            if !enabled {
+                ui.set_enabled(page, false);
+            }
+            ui.set_enabled(button, true);
+            ui.frame().unwrap();
+            ui.backend().pixels.clone()
+        };
+        let direct = {
+            let mut ui = open("en");
+            let root = ui.root();
+            let page = ui.add(root, Column::new());
+            let button = ui.add(page, Button::new(m::save()));
+            ui.set_enabled(button, false);
+            ui.frame().unwrap();
+            ui.backend().pixels.clone()
+        };
+        assert_ne!(build(true), build(false));
+        assert_eq!(build(false), direct);
+    }
+
+    fn tall_select(ui: &mut Ui<Headless>) -> oscar_ui::Id<Select> {
+        let root = ui.root();
+        let options: Vec<String> = (0..100).map(|i| format!("Option {i}")).collect();
+        let select = ui.add(root, Select::new(m::name(), options));
+        ui.frame().unwrap();
+        ui.focus(select);
+        key(ui, Key::Enter);
+        ui.frame().unwrap();
+        select
+    }
+    fn popup(ui: &mut Ui<Headless>) -> oscar_ui::Info {
+        ui.describe().into_iter().find(|i| i.role == Role::MenuItem).unwrap()
+    }
+
+    #[test]
+    fn a_tall_popup_stays_in_its_window_and_the_keyboard_reaches_every_line() {
+        let mut ui = open("en");
+        let select = tall_select(&mut ui);
+        let rect = popup(&mut ui).rect;
+        assert!(rect.y >= 0 && rect.y + rect.h as i32 <= HEIGHT as i32, "{rect:?}");
+        for _ in 0..99 {
+            key(&mut ui, Key::Down);
+        }
+        ui.frame().unwrap();
+        assert_eq!(popup(&mut ui).value, "Option 98");
+        key(&mut ui, Key::Down);
+        key(&mut ui, Key::Enter);
+        ui.frame().unwrap();
+        let events = drain(&mut ui);
+        assert!(events.iter().any(|e| matches!(e, Event::RowChosen(id, 99) if *id == select)), "{events:?}");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_tall_popup_and_a_click_picks_what_shows() {
+        let mut ui = open("en");
+        let select = tall_select(&mut ui);
+        let rect = popup(&mut ui).rect;
+        let (x, y) = (rect.x + 20, rect.y + 40);
+        let pick = |ui: &mut Ui<Headless>| {
+            ui.input(Input::Pointer { x, y, down: false });
+            ui.input(Input::Pointer { x, y, down: true });
+            ui.input(Input::Pointer { x, y, down: false });
+            ui.frame().unwrap();
+            drain(ui)
+        };
+        ui.input(Input::Wheel { x, y, delta: -4 });
+        let events = pick(&mut ui);
+        let row = events
+            .iter()
+            .find_map(|e| match e {
+                Event::RowChosen(id, row) if *id == select => Some(*row),
+                _ => None,
+            })
+            .unwrap();
+        assert!(row > 5, "scrolled to row {row}");
+    }
+
+    #[test]
+    fn dragging_a_tall_popups_scrollbar_chooses_nothing() {
+        let mut ui = open("en");
+        let select = tall_select(&mut ui);
+        let rect = popup(&mut ui).rect;
+        let x = rect.x + rect.w as i32 - 4;
+        ui.input(Input::Pointer { x, y: rect.y + 4, down: true });
+        ui.input(Input::Pointer { x, y: rect.y + rect.h as i32 / 2, down: true });
+        ui.input(Input::Pointer { x, y: rect.y + rect.h as i32 / 2, down: false });
+        ui.frame().unwrap();
+        let events = drain(&mut ui);
+        assert!(!events.iter().any(|e| matches!(e, Event::RowChosen(id, _) if *id == select)), "{events:?}");
+        // The popup is still open, and scrolled: a click now picks a line well down.
+        let (px, py) = (rect.x + 20, rect.y + 40);
+        ui.input(Input::Pointer { x: px, y: py, down: false });
+        ui.input(Input::Pointer { x: px, y: py, down: true });
+        ui.input(Input::Pointer { x: px, y: py, down: false });
+        ui.frame().unwrap();
+        let row = drain(&mut ui)
+            .iter()
+            .find_map(|e| match e {
+                Event::RowChosen(id, row) if *id == select => Some(*row),
+                _ => None,
+            })
+            .unwrap();
+        assert!(row > 20, "dragged to row {row}");
+    }
+
+    #[test]
+    fn any_window_takes_turns_and_sleeps_only_when_all_are_idle() {
+        let mut first = open("en");
+        let mut second = open("en");
+        for ui in [&mut first, &mut second] {
+            ui.frame().unwrap();
+        }
+        let root = first.root();
+        let one = first.add(root, Button::new(m::save()));
+        let root = second.root();
+        let two = second.add(root, Button::new(m::save()));
+        for ui in [&mut first, &mut second] {
+            ui.frame().unwrap();
+        }
+        for _ in 0..2 {
+            first.invoke(one.into(), Action::Activate);
+            second.invoke(two.into(), Action::Activate);
+        }
+        let mut waiter = AnyWindow::new();
+        let mut order = Vec::new();
+        loop {
+            let deadline = first.backend().clock;
+            let mut windows = [&mut first, &mut second];
+            match waiter.wait(&mut windows, deadline).unwrap() {
+                (_, Event::Timeout) => break,
+                (at, _) => order.push(at),
+            }
+        }
+        assert_eq!(order, [0, 1, 0, 1]);
+        // Nothing left: with a later deadline it sleeps, and the headless clock moves to it.
+        let deadline = first.backend().clock + 1000;
+        let mut windows = [&mut first, &mut second];
+        let answer = waiter.wait(&mut windows, deadline).unwrap();
+        assert_eq!(answer, (0, Event::Timeout));
+        assert!(first.backend().idle);
+        assert!(first.backend().clock >= deadline);
+    }
+}

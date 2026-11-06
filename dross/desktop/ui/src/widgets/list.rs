@@ -110,31 +110,24 @@ impl List {
     }
     fn lay_out(&mut self, cx: &mut Cx, width: u32) {
         let size = cx.theme().text_size;
-        let language = String::from(cx.intl().language());
-        let base = cx.content_style(size);
-        let style = oscar_text::Style {
-            size: base.size,
-            family: base.family,
-            direction: base.direction,
-            align: base.align,
-            locale: Some(&language),
-        };
-        let small = oscar_text::Style { size: base.size.saturating_sub(cx.to_physical(2)).max(1), ..style };
-        let text = &mut cx.shared.text;
+        let two = cx.to_physical(2);
+        let scale = cx.scale();
+        let (text, style) = cx.content_text(size);
+        let small = oscar_text::Style { size: style.size.saturating_sub(two).max(1), ..style };
         self.ellipsis.get_or_insert_with(|| text.layout("…", &style, None));
         self.small_ellipsis.get_or_insert_with(|| text.layout("…", &small, None));
         self.width = width;
         let mut y = 0;
         for laid in &mut self.rows {
             if laid.title.is_none() {
-                laid.title = Some(cx.shared.text.layout(&clean::display(&laid.row.title), &style, None));
+                laid.title = Some(text.layout(&clean::display(&laid.row.title), &style, None));
                 laid.detail = (!laid.row.detail.is_empty())
-                    .then(|| cx.shared.text.layout(&clean::display(&laid.row.detail), &small, None));
+                    .then(|| text.layout(&clean::display(&laid.row.detail), &small, None));
             }
             let title = laid.title.as_ref().map_or(0, |l| l.height());
             let detail = laid.detail.as_ref().map_or(0, |l| l.height());
             laid.y = y;
-            laid.height = cx.to_logical(title + detail) + PAD_Y * 2;
+            laid.height = (title + detail).div_ceil(scale) + PAD_Y * 2;
             y += laid.height;
         }
         self.height = y;

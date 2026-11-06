@@ -77,8 +77,11 @@ pub struct Info {
     pub role: Role,
     pub name: String,
     pub value: String,
+    /// Whether it and everything around it are enabled.
     pub enabled: bool,
     pub focused: bool,
+    /// Whether it and everything around it have room. A stack's other pages don't.
+    pub shown: bool,
     /// In window coordinates.
     pub rect: Rect,
 }
@@ -307,16 +310,22 @@ impl<B: Backend> Ui<B> {
             return;
         }
         self.tree.nodes[id.index as usize].enabled = enabled;
-        if !enabled && self.shared.focus == Some(id.index) {
-            set_focus(&mut self.tree, &mut self.shared, None);
+        if !enabled && self.shared.capture.is_some_and(|c| !usable(&self.tree, c)) {
+            self.shared.capture = None;
         }
+        self.settle_focus();
         let (x, y) = self.tree.origin(id.index);
         let rect = self.tree.nodes[id.index as usize].rect;
         self.shared.add_damage(Rect::new(x, y, rect.w, rect.h));
     }
 
+    /// Moves focus here, if the control can take it now. Changes already made count, such as a
+    /// stack showing the page it's on.
     pub fn focus(&mut self, id: impl Into<AnyId>) {
         let id = id.into();
+        if self.shared.needs_layout {
+            self.layout();
+        }
         if self.tree.valid(id) && focusable(&self.tree, id.index) {
             set_focus(&mut self.tree, &mut self.shared, Some(id.index));
         }
@@ -577,13 +586,11 @@ impl<B: Backend> Ui<B> {
         self.backend.set_title(title)
     }
 
-    /// What a copy or cut last put here. Within this program, until the window server has a clipboard.
+    /// What a copy or cut in this window last put here.
     pub fn clipboard(&self) -> &str {
         &self.shared.clipboard
     }
 
-    /// Lays out and paints what changed, if the previous frame was taken. Changes wait and
-    /// coalesce until it has been.
     /// Starts over at a new size: everything is laid out and painted again.
     fn resize(&mut self, width: u32, height: u32) -> Result<(), BackendError> {
         self.canvas = Canvas::new(width, height).map_err(|_| BackendError::Protocol)?;
@@ -610,6 +617,8 @@ impl<B: Backend> Ui<B> {
             .set_resizable(min_width * scale, min_height * scale)
     }
 
+    /// Lays out and paints what changed, if the previous frame was taken. Changes wait and
+    /// coalesce until it has been.
     pub fn frame(&mut self) -> Result<(), BackendError> {
         self.since_frame = 0;
         if self.shared.needs_layout {
@@ -638,9 +647,9 @@ impl<B: Backend> Ui<B> {
                 rect.h * scale,
             );
             physical.push(clip);
-            self.paint_node(self.root, (0, 0), clip);
+            self.paint_node(self.root, (0, 0), clip, true);
             if let Some(overlay) = self.shared.overlay {
-                self.paint_node(overlay, (0, 0), clip);
+                self.paint_node(overlay, (0, 0), clip, true);
             }
             self.paint_tip(clip);
         }
@@ -661,10 +670,23 @@ impl<B: Backend> Ui<B> {
             self.root,
             Rect::new(0, 0, self.width, self.height),
         );
+        self.settle_focus();
     }
 
-    /// Paints a control and its children, in physical pixels, parents first.
-    fn paint_node(&mut self, index: u32, parent_origin: (i32, i32), clip: Rect) {
+    /// When what has focus is hidden or disabled, focus goes to the first control that can take
+    /// it in what's around, so that the keyboard never works something the user can't see.
+    fn settle_focus(&mut self) {
+        if let Some(focus) = self.shared.focus
+            && !focusable(&self.tree, focus)
+        {
+            let heir = heir_of(&self.tree, focus);
+            set_focus(&mut self.tree, &mut self.shared, heir);
+        }
+    }
+
+    /// Paints a control and its children, in physical pixels, parents first. A control is enabled
+    /// only if everything around it is.
+    fn paint_node(&mut self, index: u32, parent_origin: (i32, i32), clip: Rect, around_enabled: bool) {
         let node = &self.tree.nodes[index as usize];
         let scale = self.shared.scale;
         let origin = (
@@ -683,6 +705,7 @@ impl<B: Backend> Ui<B> {
         let Some(widget) = node.widget.as_deref() else {
             return;
         };
+        let enabled = around_enabled && node.enabled;
         let mut cx = PaintCx {
             canvas: &mut self.canvas,
             text: &mut self.shared.text,
@@ -694,13 +717,13 @@ impl<B: Backend> Ui<B> {
             height: node.rect.h,
             focused: self.shared.focus == Some(index),
             window_focused: self.shared.window_focused,
-            enabled: node.enabled,
+            enabled,
         };
         widget.paint(&mut cx);
         let count = self.tree.nodes[index as usize].children.len();
         for at in 0..count {
             let child = self.tree.nodes[index as usize].children[at];
-            self.paint_node(child, origin, clip);
+            self.paint_node(child, origin, clip, enabled);
         }
     }
 
@@ -779,15 +802,21 @@ impl<B: Backend> Ui<B> {
             self.overlay_press = true;
             return true;
         }
-        let event = if !down && was_down {
+        let event = if down && !was_down {
+            Some(InputEvent::PointerDown { x: lx, y: ly, clicks: 1 })
+        } else if !down && was_down {
             Some(InputEvent::PointerUp { x: lx, y: ly })
         } else if moved {
             Some(InputEvent::PointerMove { x: lx, y: ly })
         } else {
             None
         };
-        if let Some(event) = event.filter(|_| inside) {
+        let held = self.shared.capture == Some(overlay);
+        if let Some(event) = event.filter(|_| inside || held) {
             dispatch(&mut self.tree, &mut self.shared, overlay, &event);
+        }
+        if !down && was_down && held {
+            self.shared.capture = None;
         }
         self.settle_overlay();
         true
@@ -870,11 +899,16 @@ impl<B: Backend> Ui<B> {
     /// Offers the wheel to what the pointer is over, then what's around it.
     fn wheel(&mut self, x: i32, y: i32, delta: i32) {
         self.quiet_tip();
-        if self.shared.overlay.is_some() {
+        let scale = self.shared.scale as i32;
+        let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
+        // An open popup takes the wheel, or lets it go nowhere if the pointer's outside it.
+        if let Some(overlay) = self.shared.overlay {
+            if self.tree.nodes[overlay as usize].rect.contains(x, y) {
+                dispatch(&mut self.tree, &mut self.shared, overlay, &InputEvent::Wheel { delta });
+            }
             return;
         }
-        let scale = self.shared.scale as i32;
-        let mut at = hit(&self.tree, self.root, x.div_euclid(scale), y.div_euclid(scale));
+        let mut at = hit(&self.tree, self.root, x, y);
         while let Some(index) = at {
             let event = InputEvent::Wheel { delta };
             if dispatch(&mut self.tree, &mut self.shared, index, &event) == Handled::Yes {
@@ -929,7 +963,8 @@ impl<B: Backend> Ui<B> {
         }
         if let (Key::Character(c), true) = (key, mods.has(Mods::ALT)) {
             let letter = c.to_lowercase().next().unwrap_or(c);
-            for index in self.all() {
+            let reachable = self.all().into_iter().filter(|index| usable(&self.tree, *index));
+            for index in reachable.collect::<Vec<u32>>() {
                 if access_key(&mut self.tree, &mut self.shared, index, letter) == Handled::Yes {
                     self.settle_overlay();
                     return;
@@ -1031,8 +1066,9 @@ impl<B: Backend> Ui<B> {
             role: semantics.role,
             name: semantics.name,
             value: semantics.value,
-            enabled: node.enabled,
+            enabled: enabled_all_around(&self.tree, index),
             focused: self.shared.focus == Some(index),
+            shown: shown_all_around(&self.tree, index),
             rect: Rect::new(x, y, node.rect.w, node.rect.h),
         })
     }
@@ -1048,21 +1084,21 @@ impl<B: Backend> Ui<B> {
             .collect()
     }
 
-    /// The first control with this role and name, ignoring the marks that isolate values.
+    /// The first control showing with this role and name, ignoring the marks that isolate values.
     pub fn find(&mut self, role: Role, name: &str) -> Option<Info> {
         self.describe().into_iter().find(|info| {
-            info.role == role
-                && info
-                    .name
-                    .chars()
-                    .filter(|c| !matches!(c, '\u{2068}' | '\u{2069}'))
-                    .eq(name.chars())
+            info.shown
+                && info.role == role
+                && info.name.replace(['\u{2068}', '\u{2069}'], "") == name
         })
     }
 
-    /// Performs an action as assistive technology or a test would.
+    /// Performs an action as assistive technology or a test would, on a control the user could use.
     pub fn invoke(&mut self, id: AnyId, action: Action) {
-        if self.tree.valid(id) && self.tree.nodes[id.index as usize].enabled {
+        if self.shared.needs_layout {
+            self.layout();
+        }
+        if self.tree.valid(id) && usable(&self.tree, id.index) {
             self.invoke_index(id.index, &action);
         }
     }
@@ -1102,9 +1138,109 @@ impl<B: Backend> Ui<B> {
     }
 }
 
+/// Whether a node has room. The root and a popup stand alone, and have what they're given.
+fn has_room(node: &tree::Node) -> bool {
+    node.parent.is_none() || (node.rect.w != 0 && node.rect.h != 0)
+}
+
+fn enabled_all_around(tree: &Tree, mut index: u32) -> bool {
+    loop {
+        let node = &tree.nodes[index as usize];
+        if !node.enabled {
+            return false;
+        }
+        match node.parent {
+            Some(parent) => index = parent,
+            None => return true,
+        }
+    }
+}
+
+fn shown_all_around(tree: &Tree, mut index: u32) -> bool {
+    loop {
+        let node = &tree.nodes[index as usize];
+        if !has_room(node) {
+            return false;
+        }
+        match node.parent {
+            Some(parent) => index = parent,
+            None => return true,
+        }
+    }
+}
+
+/// Whether the user could use this control: it's showing and enabled, as is all around it.
+fn usable(tree: &Tree, index: u32) -> bool {
+    enabled_all_around(tree, index) && shown_all_around(tree, index)
+}
+
+/// One thread's wait over several windows that wake the same notification, as those from
+/// `WindowBackend::open_another` do. Windows take turns, so that one busy window can't starve another.
+#[derive(Default)]
+pub struct AnyWindow {
+    next: usize,
+}
+impl AnyWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The next event from any of these windows, and which it came from, doing their layout,
+    /// painting and input routing meanwhile. Sleeps only when none has anything, until `deadline`,
+    /// which is reported as `Event::Timeout` from the first. An error says which window it was.
+    pub fn wait<B: Backend>(
+        &mut self,
+        windows: &mut [&mut Ui<B>],
+        deadline: u64,
+    ) -> Result<(usize, Event), (usize, BackendError)> {
+        let count = windows.len();
+        if count == 0 {
+            return Ok((0, Event::Timeout));
+        }
+        loop {
+            for step in 0..count {
+                let at = (self.next + step) % count;
+                let now = windows[at].backend.now();
+                match windows[at].wait(now) {
+                    Ok(Event::Timeout) => {}
+                    Ok(event) => {
+                        self.next = (at + 1) % count;
+                        return Ok((at, event));
+                    }
+                    Err(error) => return Err((at, error)),
+                }
+            }
+            if windows[0].backend.now() >= deadline {
+                return Ok((0, Event::Timeout));
+            }
+            let next = windows.iter().filter_map(|w| w.next_timer()).fold(deadline, u64::min);
+            windows[0].backend.wait(next).map_err(|error| (0, error))?;
+        }
+    }
+}
+
 fn focusable(tree: &Tree, index: u32) -> bool {
-    let node = &tree.nodes[index as usize];
-    node.enabled && node.widget.as_ref().is_some_and(|w| w.focusable())
+    usable(tree, index)
+        && tree.nodes[index as usize]
+            .widget
+            .as_ref()
+            .is_some_and(|w| w.focusable())
+}
+
+/// The first control that can take focus in what's nearest around this one.
+fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
+    let mut at = tree.nodes[index as usize].parent;
+    while let Some(index) = at {
+        let mut order = Vec::new();
+        if usable(tree, index) {
+            collect_focusable(tree, index, &mut order);
+        }
+        if let Some(first) = order.first() {
+            return Some(*first);
+        }
+        at = tree.nodes[index as usize].parent;
+    }
+    None
 }
 
 fn focus_ancestor(tree: &Tree, mut index: u32) -> Option<u32> {
@@ -1119,8 +1255,7 @@ fn focus_ancestor(tree: &Tree, mut index: u32) -> Option<u32> {
 fn collect_focusable(tree: &Tree, index: u32, out: &mut Vec<u32>) {
     let node = &tree.nodes[index as usize];
     // A control with no room, such as a stack's hidden page, can't take focus.
-    let hidden = node.parent.is_some() && (node.rect.w == 0 || node.rect.h == 0);
-    if !node.enabled || hidden {
+    if !node.enabled || !has_room(node) {
         return;
     }
     if focusable(tree, index) {
@@ -1133,11 +1268,14 @@ fn collect_focusable(tree: &Tree, index: u32, out: &mut Vec<u32>) {
 
 fn find_default(tree: &Tree, index: u32, role: DefaultRole) -> Option<u32> {
     let node = &tree.nodes[index as usize];
-    if node.enabled
-        && node
-            .widget
-            .as_ref()
-            .is_some_and(|w| w.default_role() == role)
+    // Nothing disabled or hidden answers, nor anything inside it.
+    if !node.enabled || !has_room(node) {
+        return None;
+    }
+    if node
+        .widget
+        .as_ref()
+        .is_some_and(|w| w.default_role() == role)
     {
         return Some(index);
     }

@@ -129,7 +129,7 @@ impl TerminalView {
         for cell in model.visible() {
             if cell.ch != ' ' && !self.glyphs.contains_key(&cell.ch) {
                 let text: &str = cell.ch.encode_utf8(&mut buffer);
-                let layout = cx.layout_text(text, &style, None);
+                let layout = cx.text_system().layout(text, &style, None);
                 self.glyphs.insert(cell.ch, layout);
             }
         }
@@ -143,7 +143,7 @@ impl Default for TerminalView {
 impl Widget for TerminalView {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         let style = self.style(cx);
-        let probe = cx.layout_text("M", &style, None);
+        let probe = cx.text_system().layout("M", &style, None);
         self.cell = (probe.width().max(1), probe.height().max(1));
         Size {
             width: proposal

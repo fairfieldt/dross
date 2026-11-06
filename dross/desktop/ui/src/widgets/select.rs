@@ -75,22 +75,15 @@ impl Widget for Select {
         if !self.laid_out {
             self.laid_out = true;
             self.name = cx.format(&self.label);
-            let language = String::from(cx.intl().language());
-            let base = cx.interface_style(cx.theme().text_size);
-            let style = oscar_text::Style {
-                size: base.size,
-                family: oscar_text::Family::Sans,
-                direction: base.direction,
-                align: base.align,
-                locale: Some(&language),
-            };
-            let strut = cx.shared.text.layout("Mg", &style, None);
+            let size = cx.theme().text_size;
+            let (text, style) = cx.interface_text(size);
+            let strut = text.layout("Mg", &style, None);
             let (mut wide, mut tall) = (0, strut.height());
             self.layouts = self
                 .options
                 .iter()
                 .map(|option| {
-                    let layout = cx.shared.text.layout(option, &style, None);
+                    let layout = text.layout(option, &style, None);
                     wide = wide.max(layout.width());
                     tall = tall.max(layout.height());
                     layout

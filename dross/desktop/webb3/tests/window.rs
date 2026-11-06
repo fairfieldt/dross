@@ -441,8 +441,7 @@ fn a_question_needs_every_answer_before_it_is_sent() {
     // Once replied, the page closes.
     app.news(&mut ui, News::Replied);
     ui.frame().unwrap();
-    click(&mut ui, "Complete");
-    assert!(pump(&mut ui, &mut app).is_empty());
+    assert!(ui.find(Role::Button, "Complete").is_none());
 }
 
 #[test]

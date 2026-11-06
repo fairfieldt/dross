@@ -18,7 +18,7 @@ use oscar_intl::Intl;
 use oscar_scrawl::{Failure, HEIGHT, MAX_FILE, MIN_HEIGHT, MIN_WIDTH, Request, Scrawl, ToolKind, WIDTH, WORDS_FILE, autosave_path, m, spell::Dictionary};
 use oscar_text::TextSystem;
 use oscar_text_native::map_font;
-use oscar_ui::{Backend, Event, FileEntry, Ui, UiOptions};
+use oscar_ui::{AnyWindow, Event, FileEntry, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
 
 const WORDS: &str = "file/en-words.txt";
@@ -272,24 +272,31 @@ fn main(bootstrap: Handle) -> i32 {
             app.started(&mut ui, autosave);
         }
     }
-    let mut tool = None;
+    let mut tool: Option<Ui<WindowBackend>> = None;
     let mut retitle = true;
+    let mut waiter = AnyWindow::new();
+    // Requests served may have changed something to answer at once.
+    let mut deadline = sys::clock();
     loop {
-        // Each window answers what's there, and then both sleep on the one notification.
-        let event = match ui.wait(sys::clock()) {
-            Ok(event) => event,
-            Err(e) => {
+        if let Some(window) = &mut tool {
+            app.sync_tool(&ui, window);
+        }
+        let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
+        open.push(&mut ui);
+        open.extend(tool.as_mut());
+        let (from, event) = match waiter.wait(&mut open, deadline) {
+            Ok(answer) => answer,
+            // A tool window that's gone is one the user closed.
+            Err((1, _)) => (1, Event::CloseRequested),
+            Err((_, e)) => {
                 println!("lost the window server: {e:?}");
                 return 1;
             }
         };
-        let mut idle = event == Event::Timeout;
-        retitle |= app.handle(&mut ui, event);
-        if let Some(window) = &mut tool {
-            app.sync_tool(&ui, window);
-            let event = window.wait(sys::clock()).unwrap_or(Event::CloseRequested);
-            idle &= event == Event::Timeout;
-            app.handle_tool(&mut ui, window, event);
+        drop(open);
+        match (from, &mut tool) {
+            (1, Some(window)) => app.handle_tool(&mut ui, window, event),
+            _ => retitle |= app.handle(&mut ui, event),
         }
         if !app.tool_open() {
             tool = None;
@@ -305,12 +312,6 @@ fn main(bootstrap: Handle) -> i32 {
         if app.closed {
             return 0;
         }
-        if idle && !served {
-            let next = tool.as_ref().and_then(Ui::next_timer).into_iter().chain(ui.next_timer()).fold(app.deadline(), u64::min);
-            if ui.backend_mut().wait(next).is_err() {
-                println!("lost the window server");
-                return 1;
-            }
-        }
+        deadline = if served { sys::clock() } else { app.deadline() };
     }
 }

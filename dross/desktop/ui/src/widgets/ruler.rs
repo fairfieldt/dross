@@ -70,19 +70,11 @@ impl Widget for Ruler {
         }
         let inches = self.page / self.per_inch + 1;
         if self.numbers.len() < inches as usize {
-            let style = cx.interface_style(NUMBER_SIZE);
-            let language = String::from(cx.intl().language());
-            let style = oscar_text::Style {
-                locale: Some(&language),
-                size: style.size,
-                family: style.family,
-                direction: style.direction,
-                align: style.align,
-            };
+            let (text, style) = cx.interface_text(NUMBER_SIZE);
             self.numbers = (0..inches)
                 .map(|inch| {
                     let label = alloc::format!("{inch}");
-                    cx.shared.text.layout(&label, &style, None)
+                    text.layout(&label, &style, None)
                 })
                 .collect();
         }

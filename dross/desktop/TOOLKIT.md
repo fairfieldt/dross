@@ -1,9 +1,8 @@
 # Oscar GUI toolkit design
 
-Status: design agreed 2026-11-03. Phases 1 and 2 are done (`text/`, `intl/`, `msgc/`, `ui/`); the rest is not implemented. It replaces the
-small immediate-mode toolkit in `core/src/ui.rs` and extends the provisional window
-protocol in [DESIGN.md](DESIGN.md). The visual recipe in [README.md](README.md) is
-unchanged.
+Status: design agreed 2026-11-03. Phases 1 and 2 are done, and phases 3 to 5 in part: the [plan](#plan) says
+which parts. It replaces the small immediate-mode toolkit in `core/src/ui.rs` and extends the provisional
+window protocol in [DESIGN.md](DESIGN.md). The visual recipe in [README.md](README.md) is unchanged.
 
 ## Goals
 
@@ -24,14 +23,14 @@ Japanese or Chinese input method. The design leaves room for each of these.
 
 | Area | Today | Needed |
 |---|---|---|
-| Fonts | One 16 px Basic Latin bitmap, fixed width, `?` for anything else | Proportional fonts, shaping, fallback, sizes |
-| Text widths | `chars().count() * char_w()` | Measured layout |
-| Controls | Button, scrollbar, row | The set below |
+| Fonts | Proportional, shaped, with fallback across scripts, through `oscar-text` | More regional CJK faces |
+| Text widths | Measured layout | |
+| Controls | See [Controls](#controls) | The rest of the baseline |
 | Keyboard | One US table in usbd; one `char` per key; no key releases in `Key` | Layouts, dead keys, composition, multi-scalar text |
-| Pointer | Left button, the wheel where a mouse's report format has one | More buttons, more cursor shapes |
-| Windows | Resizable by the user if the program says so; 8 Mi pixels in total on the GPU server, 512 Ki on the CPU one; no popups | Popups, programs asking for a size |
+| Pointer | Both buttons and the wheel; touch arrives as the pointer | More cursor shapes, enter and leave, gestures |
+| Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`; popups drawn inside their window | Popups past the window, related and modal windows, programs asking for a size |
 | Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
-| Locale | None | Locale preferences, catalogs, formatting |
+| Locale | Preferences, catalogs, plurals and numbers; most controls mirror | Dates, collation, case mapping, pseudo-locales, the window server's direction flag |
 
 ## Architecture
 
@@ -54,19 +53,28 @@ The toolkit keeps a retained tree of controls, and the application pulls events 
 it in a loop. It does not use callbacks.
 
 ```rust
-let mut ui = Ui::open(backend, WindowOptions::new(m::save_title()))?;
+let options = UiOptions { width, height, scale: 1, text, intl };
+let mut ui = Ui::open(backend, options)?;
 
-let form = ui.add(ui.root(), Grid::new(2));
+let root = ui.root();
+let form = ui.add(root, Row::new());
 ui.add(form, Label::new(m::file_name()));
-let name = ui.add(form, TextField::new());
+let name = ui.add(form, TextArea::field().label(m::file_name()));
+ui.set_flex(name, 1);
 
-let row = ui.add(ui.root(), Row::new().align(Align::End));
+let row = ui.add(root, Row::new().at_end());
 let cancel = ui.add(row, Button::new(m::cancel()).cancel());
 let save = ui.add(row, Button::new(m::save()).default());
+ui.focus(name);
 
 loop {
-    match ui.wait(Deadline::INFINITE)? {
-        Event::Activated(id) if id == save => { store(ui.text(name)); break; }
+    match ui.wait(u64::MAX)? {
+        Event::Activated(id) if id == save => {
+            if let Some(field) = ui.get(name) {
+                store(field.text());
+            }
+            break;
+        }
         Event::Activated(id) if id == cancel => break,
         Event::CloseRequested => break,
         Event::Ready(source) => service_network(source),
@@ -108,20 +116,27 @@ Rules:
 - All UI work happens on one thread. Other threads get a `Waker`, and
   `Event::Woken` wakes the loop. `oscar-chat-gui` already works this way through
   `notify_signal`.
-- `ui.watch(&channel)` adds an application channel to the wait, reported as
-  `Event::Ready`.
+- `WindowBackend::watch(channel)` adds an application channel to the wait, reported as `Event::Ready`.
+- `AnyWindow` waits on several windows of one program, taking turns.
 - Widgets are `Box<dyn Widget>` inside the process. Applications can add their own,
   which is how the terminal and chat transcript stay custom.
 
 ```rust
-trait Widget {
-    fn measure(&mut self, cx: &mut MeasureCx, proposal: Proposal) -> Size;
-    fn arrange(&mut self, cx: &mut ArrangeCx, bounds: Rect);
-    fn paint(&self, cx: &mut PaintCx);
-    fn event(&mut self, cx: &mut EventCx, event: &InputEvent) -> Handled;
-    fn semantics(&self, cx: &mut SemanticsCx);
+trait Widget: Any {
+    fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size;
+    fn arrange(&mut self, cx: &mut Cx, size: Size) {}
+    fn paint(&self, cx: &mut PaintCx) {}
+    fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled { Handled::No }
+    fn semantics(&self) -> Semantics { .. }
+    // And focusable, wants_tab, baseline, timer, action, anchor_at, anchor_y, default_role,
+    // tooltip and access_key, each with a default.
 }
 ```
+
+A control that's hidden, or inside something hidden, takes no input: no focus, no default action
+and no access letter. A stack's other pages are hidden by having no room. The same goes for a
+disabled control and everything inside it, which also draws disabled. When what has focus becomes
+either, focus goes to the first control that can take it in what's nearest around it.
 
 ### Frame cycle
 
@@ -210,7 +225,9 @@ and semantics.
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 
-`Select` and `Split` exist. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
+Not built yet: `Checkbox`, `RadioGroup`, `NumberField`, `Slider`, `ProgressBar`, `Image` and `Icon` as
+controls, `Dialog`, `Alert`, a `Grid` container, and a secret `TextField`. `TextArea` covers `TextField`
+and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it.
 
 **Next, after the baseline is proven.** `Table` (sortable, resizable columns), `Tree`,
@@ -281,14 +298,15 @@ Consequences:
   spec and nightly `build-std`.
 - **Cache layouts and lay out by paragraph.** Rewrapping costs about a twentieth of a
   full layout, and a keystroke in a long document should reshape only its paragraph.
-- **One 16 MiB heap arena is sufficient** for typical windows. Rust allocation failure aborts
-  the process, so `TextArea` has a size limit that the application can adjust.
+- **A program's heap grows by 16 MiB arenas**, up to its memory account, and these numbers fit in
+  one. Rust allocation failure aborts the process, so `TextArea` has a size limit that the
+  application can adjust.
 
 ### Rules
 
-These apply to `oscar-ui` and to anything built on it. Clippy `disallowed-methods`
-enforces the mechanical ones in toolkit crates (`str::chars`, `str::to_uppercase`,
-`str::to_lowercase`).
+These apply to `oscar-ui` and to anything built on it. Clippy `disallowed-methods`, in
+`ui/clippy.toml`, enforces the mechanical ones in `oscar-ui` (`str::chars`, `str::to_uppercase`,
+`str::to_lowercase`). An exception says why it's right.
 
 **Encoding and offsets**
 
@@ -562,9 +580,9 @@ Each phase ends in something usable and removes what it replaces.
 |---|---|---|
 | 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; skrifa with zeno chosen over swash | Done 2026-11-03. Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above measured on dross |
 | 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; message catalogs; `Label`, `Button`, `Row`, `Column`, `Frame`, `Scroll`, `TextArea` on the existing key events | Done 2026-11-03. `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; goldens match on host, QEMU and Mac Pro; `chars().count()` gone from it |
-| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
-| 4. Windows | Resize, popups, cursors, budgets, title masks, connections | `Menu`, `Select`, `Split` and a resizable window work on hardware |
-| 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | All controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
+| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Part done: pointer, wheel, clipboard and undo. Done when editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
+| 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Part done: resize, connections, budgets, and `Menu`, `Select` and `Split` with popups inside the window. Done when popups, cursors and title masks work on hardware |
+| 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, and most mirroring. Done when all controls' goldens pass in `en-XA` and `ar-XB`; Arabic and Japanese catalogs; chat window localized in both |
 | 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | One demo application using every control, driven by tests on hardware |
 
 From phase 2 on, toolkit and ported applications take strings only through the catalog

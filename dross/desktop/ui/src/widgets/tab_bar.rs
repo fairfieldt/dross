@@ -104,22 +104,11 @@ impl TabBar {
         let count = self.tabs.len().max(1) as u32;
         let share = (width.saturating_sub(reserve) / count).clamp(MIN_TAB, MAX_TAB);
         let label_room = share.saturating_sub(PAD * 2 + if self.closable { CLOSE + 2 } else { 0 });
-        let language = String::from(cx.intl().language());
-        let base = cx.content_style(size);
-        let style = oscar_text::Style {
-            size: base.size,
-            family: base.family,
-            direction: base.direction,
-            align: base.align,
-            locale: Some(&language),
-        };
         let limit = cx.to_physical(label_room);
+        let (text, style) = cx.content_text(size);
         for tab in &mut self.tabs {
             if tab.layout.is_none() || tab.width != share {
-                let (layout, _) =
-                    cx.shared
-                        .text
-                        .layout_truncated(&tab.label, &style, limit, Truncate::End);
+                let (layout, _) = text.layout_truncated(&tab.label, &style, limit, Truncate::End);
                 tab.layout = Some(layout);
                 tab.width = share;
             }

@@ -129,19 +129,11 @@ impl Results {
     }
     fn show(&mut self, cx: &mut Cx, names: &[String], matching: &[usize]) {
         let size = cx.theme().text_size;
-        let language = String::from(cx.intl().language());
-        let base = cx.interface_style(size);
-        let style = oscar_text::Style {
-            size: base.size,
-            family: base.family,
-            direction: base.direction,
-            align: base.align,
-            locale: Some(&language),
-        };
         self.rows.clear();
         self.names = names.into();
         for &index in matching {
-            let layout = cx.shared_text().layout(&names[index], &style, None);
+            let (text, style) = cx.interface_text(size);
+            let layout = text.layout(&names[index], &style, None);
             self.row_height = cx.to_logical(layout.height()) + ROW_PAD * 2;
             self.rows.push(Row { index, layout });
         }

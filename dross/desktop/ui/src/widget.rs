@@ -3,7 +3,7 @@ use crate::{AnyId, Event, Key, Mods, PaintCx, Rect, Theme, tree::Tree, widgets::
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
 use oscar_intl::{Dir, Intl, Msg};
-use oscar_text::{Direction, Style, TextLayout, TextSystem};
+use oscar_text::{Direction, Style, TextSystem};
 
 /// The most room a parent offers, in logical pixels. `None` is unconstrained.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -251,40 +251,34 @@ impl Cx<'_> {
     pub fn text_system(&mut self) -> &mut TextSystem {
         &mut self.shared.text
     }
-    /// The text system, when a style borrowed from this context is in hand.
-    pub fn shared_text(&mut self) -> &mut TextSystem {
-        &mut self.shared.text
-    }
     pub fn intl(&self) -> &Intl {
         &self.shared.intl
     }
     pub fn format(&self, message: &Msg) -> String {
         self.shared.intl.format(message)
     }
-    /// The style of the program's own words at this size: its language and reading direction.
-    pub fn interface_style(&self, size: u32) -> Style<'_> {
-        Style {
-            size: size.saturating_mul(self.shared.scale),
-            locale: Some(&self.shared.language),
-            direction: match self.direction() {
-                Dir::Ltr => Direction::Ltr,
-                Dir::Rtl => Direction::Rtl,
-            },
-            ..Style::default()
-        }
+    /// The text system and the style of the program's own words at this logical size: its language
+    /// and reading direction. Change the style with `Style { family, ..style }`.
+    pub fn interface_text(&mut self, size: u32) -> (&mut TextSystem, Style<'_>) {
+        let direction = match self.direction() {
+            Dir::Ltr => Direction::Ltr,
+            Dir::Rtl => Direction::Rtl,
+        };
+        self.text_styled(size, direction)
     }
-    /// The style of content that isn't the program's: direction from the content itself.
-    pub fn content_style(&self, size: u32) -> Style<'_> {
-        Style {
-            size: size.saturating_mul(self.shared.scale),
-            locale: Some(&self.shared.language),
-            direction: Direction::Auto,
-            ..Style::default()
-        }
+    /// The same for content that isn't the program's: its direction comes from the content itself.
+    pub fn content_text(&mut self, size: u32) -> (&mut TextSystem, Style<'_>) {
+        self.text_styled(size, Direction::Auto)
     }
-    /// Lays out text with the shared text system.
-    pub fn layout_text(&mut self, text: &str, style: &Style, width: Option<u32>) -> TextLayout {
-        self.shared.text.layout(text, style, width)
+    fn text_styled(&mut self, size: u32, direction: Direction) -> (&mut TextSystem, Style<'_>) {
+        let shared = &mut *self.shared;
+        let style = Style {
+            size: size.saturating_mul(shared.scale),
+            locale: Some(&shared.language),
+            direction,
+            ..Style::default()
+        };
+        (&mut shared.text, style)
     }
     /// Physical pixels to logical, rounding up so that contents always fit.
     pub fn to_logical(&self, physical: u32) -> u32 {

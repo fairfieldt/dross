@@ -9,6 +9,11 @@ use oscar_text::{Style, TextLayout};
 const PAD_X: u32 = 10;
 const PAD_Y: u32 = 3;
 const SHORTCUT_GAP: u32 = 24;
+/// The scrollbar of a menu too tall for its window.
+const BAR: u32 = 12;
+const MIN_THUMB: u32 = 16;
+/// How far a notch of the wheel moves a menu.
+const WHEEL: u32 = 54;
 
 /// One line in a menu.
 #[derive(Clone)]
@@ -29,7 +34,9 @@ pub struct MenuItem {
     pub command: u32,
 }
 
-/// Text with its access letter taken out: what to show, the letter, and which bytes it is.
+/// Text with its access letter taken out: what to show, the letter, and which bytes it is. An
+/// access letter is one scalar, what one key types.
+#[allow(clippy::disallowed_methods)]
 fn access(text: &str) -> (String, Option<(char, Range<usize>)>) {
     let mut out = String::with_capacity(text.len());
     let mut letter = None;
@@ -52,17 +59,6 @@ fn access(text: &str) -> (String, Option<(char, Range<usize>)>) {
         }
     }
     (out, letter)
-}
-
-fn interface_style<'a>(cx: &Cx, language: &'a str) -> Style<'a> {
-    let base = cx.interface_style(cx.theme().text_size);
-    Style {
-        size: base.size,
-        family: oscar_text::Family::Sans,
-        direction: base.direction,
-        align: base.align,
-        locale: Some(language),
-    }
 }
 
 /// The line under an access letter, with the text's corner at a logical position.
@@ -137,14 +133,14 @@ impl Default for MenuBar {
 }
 impl Widget for MenuBar {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
-        let language = String::from(cx.intl().language());
-        let style = interface_style(cx, &language);
+        let size = cx.theme().text_size;
         let mut height = 0;
         for title in &mut self.titles {
             if title.layout.is_none() {
-                let formatted = cx.shared.intl.format(&title.message);
+                let formatted = cx.format(&title.message);
                 (title.text, title.letter) = access(&formatted);
-                title.layout = Some(cx.shared.text.layout(&title.text, &style, None));
+                let (text, style) = cx.interface_text(size);
+                title.layout = Some(text.layout(&title.text, &style, None));
             }
             height = height.max(title.layout.as_ref().map_or(0, |l| l.height()));
         }
@@ -260,6 +256,13 @@ pub(super) struct MenuPopup {
     /// arrow keys.
     menus: Vec<(Rect, Vec<MenuEntry>)>,
     at: usize,
+    /// Every line's height together, and how much of them shows. A menu taller than its window scrolls.
+    content: u32,
+    view: u32,
+    offset: u32,
+    /// While dragging the scrollbar: where in the thumb the pointer took hold.
+    drag: Option<i32>,
+    rtl: bool,
 }
 impl MenuPopup {
     fn new(entries: Vec<MenuEntry>, report: Report, by_keyboard: bool) -> Self {
@@ -288,6 +291,11 @@ impl MenuPopup {
             report,
             menus: Vec::new(),
             at: 0,
+            content: 0,
+            view: 0,
+            offset: 0,
+            drag: None,
+            rtl: false,
         }
     }
     fn menu_bar(menus: Vec<(Rect, Vec<MenuEntry>)>, at: usize, by_keyboard: bool) -> Self {
@@ -310,7 +318,47 @@ impl MenuPopup {
         popup.least_width = least_width;
         popup
     }
+    fn scrolls(&self) -> bool {
+        self.content > self.view
+    }
+    fn max_offset(&self) -> u32 {
+        self.content.saturating_sub(self.view)
+    }
+    /// Keeps the highlighted line in view.
+    fn reveal(&mut self) {
+        let Some(line) = self.highlighted.and_then(|at| self.lines.get(at)) else {
+            return;
+        };
+        let (top, bottom) = (line.y.max(0) as u32, line.y.max(0) as u32 + line.height);
+        if top < self.offset + 2 {
+            self.offset = top.saturating_sub(2);
+        } else if bottom + 2 > self.offset + self.view {
+            self.offset = (bottom + 2).saturating_sub(self.view);
+        }
+        self.offset = self.offset.min(self.max_offset());
+    }
+    /// The scrollbar's thumb: its top and height.
+    fn thumb(&self) -> (i32, u32) {
+        let height = ((self.view as u64 * self.view as u64 / self.content.max(1) as u64) as u32)
+            .max(MIN_THUMB)
+            .min(self.view);
+        let travel = (self.view - height) as u64;
+        let y = self.offset as u64 * travel / self.max_offset().max(1) as u64;
+        (y as i32, height)
+    }
+    fn bar_x(&self) -> i32 {
+        if self.rtl {
+            0
+        } else {
+            self.width as i32 - BAR as i32
+        }
+    }
+    fn on_bar(&self, x: i32) -> bool {
+        self.scrolls() && x >= self.bar_x() && x < self.bar_x() + BAR as i32
+    }
+    /// A pointer's height in the popup as a height among the lines.
     fn line_at(&self, y: i32) -> Option<usize> {
+        let y = y + self.offset as i32;
         self.lines.iter().position(|l| {
             y >= l.y && y < l.y + l.height as i32 && !matches!(l.entry, MenuEntry::Separator)
         })
@@ -350,6 +398,16 @@ impl MenuPopup {
         cx.close_popup();
     }
     /// Opens the menu beside this one on the menu bar.
+    fn drag_to(&mut self, cx: &mut Cx, y: i32) {
+        let (_, height) = self.thumb();
+        let travel = self.view.saturating_sub(height).max(1) as i64;
+        let top = (y - self.drag.unwrap_or(0)) as i64;
+        let moved = (top * self.max_offset() as i64 / travel).clamp(0, self.max_offset() as i64) as u32;
+        if moved != self.offset {
+            self.offset = moved;
+            cx.repaint();
+        }
+    }
     fn beside(&self, cx: &mut Cx, forward: bool) {
         let count = self.menus.len();
         if count < 2 {
@@ -365,11 +423,12 @@ impl MenuPopup {
     }
 }
 impl Widget for MenuPopup {
-    fn measure(&mut self, cx: &mut Cx, _proposal: Proposal) -> Size {
+    fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
         if !self.ready {
             self.ready = true;
-            let language = String::from(cx.intl().language());
-            let style = interface_style(cx, &language);
+            self.rtl = cx.direction() == crate::Dir::Rtl;
+            let size = cx.theme().text_size;
+            let scale = cx.scale();
             let (mut labels, mut keys, mut y) = (0u32, 0u32, 2i32);
             for line in &mut self.lines {
                 line.y = y;
@@ -378,7 +437,7 @@ impl Widget for MenuPopup {
                         line.height = 5;
                         None
                     }
-                    MenuEntry::Item(item) => Some(cx.shared.intl.format(&item.label)),
+                    MenuEntry::Item(item) => Some(cx.format(&item.label)),
                     MenuEntry::Plain(text, _) => {
                         line.text = text.clone();
                         Some(String::new())
@@ -388,9 +447,10 @@ impl Widget for MenuPopup {
                     if !matches!(line.entry, MenuEntry::Plain(..)) {
                         (line.text, line.letter) = access(&label);
                     }
-                    let layout = cx.shared.text.layout(&line.text, &style, None);
+                    let (text, style) = cx.interface_text(size);
+                    let layout = text.layout(&line.text, &style, None);
                     labels = labels.max(layout.width());
-                    line.height = layout.height().div_ceil(cx.shared.scale) + PAD_Y * 2;
+                    line.height = layout.height().div_ceil(scale) + PAD_Y * 2;
                     line.layout = Some(layout);
                     if let MenuEntry::Item(item) = &line.entry
                         && !item.shortcut.is_empty()
@@ -399,28 +459,32 @@ impl Widget for MenuPopup {
                             direction: oscar_text::Direction::Ltr,
                             ..style
                         };
-                        let layout = cx.shared.text.layout(item.shortcut, &keyed, None);
+                        let layout = text.layout(item.shortcut, &keyed, None);
                         keys = keys.max(layout.width());
                         line.shortcut = Some(layout);
                     }
                 }
                 y += line.height as i32;
             }
-            let scale = cx.shared.scale;
             let extra = if keys == 0 {
                 0
             } else {
                 SHORTCUT_GAP + keys.div_ceil(scale)
             };
             self.width = (labels.div_ceil(scale) + extra + PAD_X * 2).max(self.least_width);
+            self.content = self
+                .lines
+                .last()
+                .map_or(4, |l| (l.y + l.height as i32 + 2) as u32);
+            self.view = proposal.height.map_or(self.content, |h| h.min(self.content));
+            if self.scrolls() {
+                self.width += BAR;
+            }
+            self.reveal();
         }
-        let height = self
-            .lines
-            .last()
-            .map_or(4, |l| (l.y + l.height as i32 + 2) as u32);
         Size {
             width: self.width,
-            height,
+            height: self.view,
         }
     }
     fn paint(&self, cx: &mut PaintCx) {
@@ -432,56 +496,116 @@ impl Widget for MenuPopup {
             cx.theme().selection,
             cx.theme().selection_ink,
         );
-        cx.bevel(Rect::new(0, 0, w, h), face, false);
+        cx.fill(Rect::new(0, 0, w, h), face);
         let scale = cx.scale() as i32;
+        let scrolls = self.scrolls();
+        // The lines keep clear of the scrollbar and the popup's edge.
+        let room = w.saturating_sub(if scrolls { BAR } else { 0 });
+        let start = if scrolls && self.rtl { BAR as i32 } else { 0 };
+        let inside = Rect::new(start, 1, room, h.saturating_sub(2));
+        let offset = self.offset as i32;
         for (index, line) in self.lines.iter().enumerate() {
+            let y = line.y - offset;
+            if !cx.visible(Rect::new(0, y, w, line.height)) {
+                continue;
+            }
             if matches!(line.entry, MenuEntry::Separator) {
-                cx.fill(Rect::new(4, line.y + 2, w.saturating_sub(8), 1), shadow);
+                cx.fill(Rect::new(start + 4, y + 2, room.saturating_sub(8), 1), shadow);
                 continue;
             }
             let lit = self.highlighted == Some(index);
             if lit {
                 cx.fill(
-                    Rect::new(2, line.y, w.saturating_sub(4), line.height),
+                    Rect::new(start + 2, y, room.saturating_sub(4), line.height).intersect(inside),
                     selection,
                 );
             }
             let color = if lit { selected_ink } else { ink };
+            let text_y = y + PAD_Y as i32;
+            let text_x = start + PAD_X as i32;
             if let Some(layout) = &line.layout {
-                cx.text(layout, PAD_X as i32, line.y + PAD_Y as i32, color);
+                cx.text_clipped(layout, text_x, text_y, color, inside);
                 if let Some((_, range)) = &line.letter {
-                    underline(cx, layout, range, PAD_X as i32, line.y + PAD_Y as i32, color);
+                    underline(cx, layout, range, text_x, text_y, color);
                 }
             }
             if let Some(layout) = &line.shortcut {
-                let x = w as i32 - PAD_X as i32 - layout.width() as i32 / scale;
-                cx.text(layout, x, line.y + PAD_Y as i32, color);
+                let x = start + room as i32 - PAD_X as i32 - layout.width() as i32 / scale;
+                cx.text_clipped(layout, x, text_y, color, inside);
             }
         }
+        if scrolls {
+            let bar = self.bar_x();
+            let (thumb_y, thumb_h) = self.thumb();
+            let track = cx.theme().panel;
+            cx.fill(Rect::new(bar, 0, BAR, h), track);
+            cx.bevel(Rect::new(bar, thumb_y, BAR, thumb_h), face, false);
+        }
+        // The edge goes last, over anything that scrolled under it.
+        let light = cx.theme().light;
+        cx.fill(Rect::new(0, 0, w, 1), light);
+        cx.fill(Rect::new(0, 0, 1, h), light);
+        cx.fill(Rect::new(0, h as i32 - 1, w, 1), shadow);
+        cx.fill(Rect::new(w as i32 - 1, 0, 1, h), shadow);
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         match *event {
-            InputEvent::PointerMove { y, .. } => {
-                let line = self.line_at(y);
+            InputEvent::PointerDown { x, y, .. } if self.on_bar(x) => {
+                let (top, height) = self.thumb();
+                let within = y - top;
+                // A press off the thumb takes it by the middle, there.
+                self.drag = Some(if within >= 0 && within < height as i32 {
+                    within
+                } else {
+                    height as i32 / 2
+                });
+                cx.capture_pointer();
+                self.drag_to(cx, y);
+                Handled::Yes
+            }
+            InputEvent::PointerMove { y, .. } if self.drag.is_some() => {
+                self.drag_to(cx, y);
+                Handled::Yes
+            }
+            InputEvent::PointerUp { .. } if self.drag.is_some() => {
+                self.drag = None;
+                cx.release_pointer();
+                Handled::Yes
+            }
+            InputEvent::PointerMove { x, y } => {
+                let line = if self.on_bar(x) { None } else { self.line_at(y) };
                 if line != self.highlighted {
                     self.highlighted = line;
                     cx.repaint();
                 }
                 Handled::Yes
             }
-            InputEvent::PointerUp { y, .. } => {
-                if let Some(index) = self.line_at(y) {
+            InputEvent::PointerUp { x, y } => {
+                if !self.on_bar(x)
+                    && let Some(index) = self.line_at(y)
+                {
                     self.choose(cx, index);
+                }
+                Handled::Yes
+            }
+            InputEvent::Wheel { delta } => {
+                let moved = (self.offset as i64 - delta as i64 * WHEEL as i64)
+                    .clamp(0, self.max_offset() as i64) as u32;
+                if moved != self.offset {
+                    self.offset = moved;
+                    cx.repaint();
                 }
                 Handled::Yes
             }
             InputEvent::Key { key: Key::Down, .. } => {
                 self.step(true);
+                self.reveal();
                 cx.repaint();
                 Handled::Yes
             }
             InputEvent::Key { key: Key::Up, .. } => {
                 self.step(false);
+                self.reveal();
                 cx.repaint();
                 Handled::Yes
             }

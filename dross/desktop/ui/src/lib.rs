@@ -29,7 +29,7 @@ pub use oscar_text::TextSystem;
 pub use paint::PaintCx;
 pub use theme::Theme;
 pub use tree::{AnyId, Id};
-pub use ui::{Event, Info, Ui, UiOptions};
+pub use ui::{AnyWindow, Event, Info, Ui, UiOptions};
 pub use widget::{
     Action, Anchor, Container, Cx, DefaultRole, Handled, InputEvent, Proposal, Role, Semantics, Size,
     Widget,

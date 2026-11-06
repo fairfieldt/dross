@@ -6,6 +6,7 @@ use crate::{
 };
 use alloc::{format, string::String, vec::Vec};
 use core::ops::Range;
+use oscar_text::clean;
 
 /// What a directory holds. Names starting with a dot aren't shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,10 +110,12 @@ impl FileDialog {
     pub fn show<B: Backend>(&mut self, window: &mut Ui<B>, folder: &str, mut entries: Vec<FileEntry>) {
         let only = self.only;
         let wanted = |name: &str| {
-            let extension = name.rsplit_once('.').map_or(String::new(), |(_, extension)| extension.to_lowercase());
+            let extension = name.rsplit_once('.').map_or(String::new(), |(_, extension)| extension.to_ascii_lowercase());
             only.is_empty() || only.contains(&extension.as_str())
         };
         entries.retain(|entry| !entry.name.starts_with('.') && (entry.is_directory || wanted(&entry.name)));
+        // Until oscar-intl has a collator.
+        #[allow(clippy::disallowed_methods)]
         entries.sort_by_key(|entry| (!entry.is_directory, entry.name.to_lowercase()));
         if !folder.is_empty() {
             entries.insert(0, FileEntry { name: String::from(".."), is_directory: true });
@@ -120,8 +123,8 @@ impl FileDialog {
         let rows = entries
             .iter()
             .map(|entry| match entry.is_directory {
-                true => ListRow::new(format!("{}/", entry.name), ""),
-                false => ListRow::new(entry.name.clone(), ""),
+                true => ListRow::new(format!("{}/", clean::identifier(&entry.name)), ""),
+                false => ListRow::new(clean::identifier(&entry.name).into_owned(), ""),
             })
             .collect();
         window.update(self.list, |list, _| {
@@ -216,7 +219,8 @@ impl FileDialog {
             && self.own.as_deref() != Some(path.as_str())
             && self.asked.as_deref() != Some(path.as_str());
         if replaces {
-            window.update(self.place, |place, _| place.set_message(m::replace_prompt(name)));
+            let shown = clean::identifier(name);
+            window.update(self.place, |place, _| place.set_message(m::replace_prompt(shown.as_ref())));
             window.update(self.confirm, |button, _| button.set_message(m::replace_file()));
             self.asked = Some(path);
             return None;
@@ -226,7 +230,7 @@ impl FileDialog {
 
     fn stop_asking<B: Backend>(&mut self, window: &mut Ui<B>) {
         self.asked = None;
-        let place = format!("/{}", self.folder);
+        let place = format!("/{}", clean::identifier(&self.folder));
         let action = self.action.clone();
         window.update(self.place, |label, _| label.set_plain(place));
         window.update(self.confirm, |button, _| button.set_message(action));

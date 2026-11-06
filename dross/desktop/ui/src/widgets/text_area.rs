@@ -3,7 +3,7 @@ use crate::{
     Semantics, Size, Widget,
 };
 use alloc::{string::String, vec::Vec};
-use oscar_text::{Direction, EditOp, Editor};
+use oscar_text::{EditOp, Editor};
 
 const PAD: u32 = 4;
 const BLINK: u64 = 530_000_000;
@@ -303,17 +303,12 @@ impl TextArea {
             self.name = cx.format(label);
         }
         let size = cx.theme().text_size;
-        let language = alloc::string::ToString::to_string(cx.intl().language());
         // What's typed keeps its own direction, whatever the interface's.
-        let style = oscar_text::Style {
-            locale: Some(&language),
-            direction: Direction::Auto,
-            ..cx.content_style(size)
-        };
-        let mut editor = cx.text_system().editor(&style);
+        let (text, style) = cx.content_text(size);
+        let mut editor = text.editor(&style);
         editor.set_text(&self.initial);
-        editor.apply(cx.text_system(), EditOp::TextEnd { extend: false });
-        let strut = cx.layout_text(STRUT, &style, None);
+        editor.apply(text, EditOp::TextEnd { extend: false });
+        let strut = text.layout(STRUT, &style, None);
         self.line_height = strut.height().max(1);
         self.strut_baseline = strut.baseline();
         self.initial = String::new();
@@ -381,7 +376,7 @@ impl TextArea {
         }
         // A word typed undoes as one step; spaces and new lines end the word.
         self.remember(Run::Typing);
-        if text.chars().any(char::is_whitespace) {
+        if text.contains(char::is_whitespace) {
             self.run = Run::None;
         }
         if let Some(editor) = &mut self.editor {
@@ -528,12 +523,8 @@ fn fit(text: &str, room: usize, multi_line: bool) -> alloc::borrow::Cow<'_, str>
         &text[..cut]
     };
     let breaks = |c: char| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
-    if !multi_line && text.chars().any(breaks) {
-        return alloc::borrow::Cow::Owned(
-            text.chars()
-                .map(|c| if breaks(c) { ' ' } else { c })
-                .collect(),
-        );
+    if !multi_line && text.contains(breaks) {
+        return alloc::borrow::Cow::Owned(text.replace(breaks, " "));
     }
     if multi_line && text.contains('\r') {
         return alloc::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"));
