@@ -93,7 +93,7 @@ impl Native {
             return Err(Error::AccessDenied);
         }
         let resource = boot
-            .handle("resource/dma-physical")
+            .handle("resource/gem-dma")
             .ok_or(Error::NotFound)?;
         let (memory, physical) = sys::dma_buffer_create(resource, DMA_BYTES as u64)?;
         match sys::vm_map(memory, 0, DMA_BYTES as u64, 0, vm::READ | vm::WRITE) {

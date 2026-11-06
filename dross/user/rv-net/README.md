@@ -17,7 +17,7 @@ Required bootstrap grants and values:
 | `gem-mgmt 0x100a0000 0x1000` | Management physical register span |
 | `gem-pclk-hz` | Validated live GEMGXL PLL output rate, decimal or hexadecimal |
 | `mac` | Optional firmware MAC fallback, six colon-separated bytes |
-| `@resource/dma-physical` | Explicit trusted physical DMA authority |
+| `@resource/gem-dma` | Explicit trusted physical DMA authority |
 | `gem-dma-coherent 1` | Separate platform proof that GEM DMA is coherent |
 | `@ethernet` | Optional OETH v1 service channel |
 | `run-ms` | Optional bounded session duration; defaults to 10 s without channel |
