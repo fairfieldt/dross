@@ -135,7 +135,7 @@ def run(kind):
     (esp / 'modules').mkdir()
     shutil.copy(target / 'esp/EFI/BOOT/BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
     shutil.copy(target / 'esp/dross.elf', esp / 'dross.elf')
-    for m in ['init', 'pcid', 'usbd', 'fsd', 'pagefault', 'init.conf']:
+    for m in ['init', 'pcid', 'serviced', 'unixd', 'usbd', 'fsd', 'pagefault', 'init.conf']:
         shutil.copy(target / 'esp/modules' / m, esp / 'modules' / m)
     class Failing(nbddisk.Disk):
         def transmit(self, c):

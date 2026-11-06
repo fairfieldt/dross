@@ -62,7 +62,7 @@ esp = work / 'esp'
 (esp / 'modules').mkdir()
 shutil.copy(target / 'esp/EFI/BOOT/BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
 shutil.copy(target / 'esp/dross.elf', esp / 'dross.elf')
-for m in ['init', 'pcid', 'usbd', 'fsd', 'committimer', 'init.conf']:
+for m in ['init', 'pcid', 'serviced', 'unixd', 'usbd', 'fsd', 'committimer', 'init.conf']:
     shutil.copy(target / 'esp/modules' / m, esp / 'modules' / m)
 failures = []
 def want(what, ok):

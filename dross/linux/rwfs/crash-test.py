@@ -479,7 +479,7 @@ check crash-workload 0 /disk/w {'mmap' if mmap else ''} {f'ops={ops}' if ops els
     source = target / 'esp'
     shutil.copy(source / 'EFI/BOOT/BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
     shutil.copy(source / 'dross.elf', esp / 'dross.elf')
-    for m in ['init', 'pcid', 'usbd', 'fsd', 'crash-workload', 'init.conf']:
+    for m in ['init', 'pcid', 'serviced', 'unixd', 'usbd', 'fsd', 'crash-workload', 'init.conf']:
         shutil.copy(source / 'modules' / m, esp / 'modules' / m)
     return esp
 
