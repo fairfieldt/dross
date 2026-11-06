@@ -54,7 +54,7 @@ JPEG = base64.b64decode(
     'q5J4s+iwuOOcjsfar8dj7V0cdj7VfjsfauSeLPosLjvM/9k=')
 JPEG_BLOB = hashlib.sha256(JPEG).hexdigest()
 SESSION = {'id': TASK, 'number': 1, 'title': 'Check the fuses', 'lifecycle': 'waiting', 'machineName': 'trashcan',
-           'project': 'dross', 'createdAt': 1, 'headSeq': 2, 'epoch': 1, 'reviewed': True,
+           'project': 'dross', 'createdAt': int(time.time() * 1000), 'headSeq': 2, 'epoch': 1, 'reviewed': True,
            'control': {'can': {'send': True, 'interrupt': True}}}
 ITEMS = [
     {'id': 'i1', 'ord': 1, 'seq': 1, 'kind': 'userMessage', 'content': [{'type': 'text', 'text': 'How are the fuses?'}]},
