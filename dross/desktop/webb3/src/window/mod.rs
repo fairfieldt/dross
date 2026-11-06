@@ -4,6 +4,8 @@
 //!
 //! To add a section, fill in its file (`webb.rs`, `files.rs`, `settings.rs`): `build` makes its page, `show` runs when a
 //! route of it opens, `handle` takes its controls' events, `news` hears the server, and `rows` is the list beside the page.
+//! `Shared::list` is that list, whose rows' other events reach `handle` too, and a section can put controls above it in the
+//! list pane, as `Tasks::build` does.
 mod files;
 mod inbox;
 mod list;
@@ -163,7 +165,10 @@ impl Shared {
     fn take_list(&mut self, fetched: Vec<Session>, open: Option<&str>) {
         self.refreshing = false;
         self.listed = Some(self.asked.take().unwrap_or_else(|| self.filter.clone()));
-        self.older_than = if fetched.len() < LIST_LIMIT { None } else { fetched.iter().map(Session::order).min() };
+        // Once "Show more" has been used, what it reached stands.
+        if self.paged.is_empty() {
+            self.older_than = if fetched.len() < LIST_LIMIT { None } else { fetched.iter().map(Session::order).min() };
+        }
         let mut merged = merge_fetched(fetched, core::mem::take(&mut self.changed));
         let known: BTreeSet<&str> = merged.iter().map(|session| session.id.as_str()).collect();
         let kept: Vec<Session> = self

@@ -406,8 +406,9 @@ impl Tasks {
         let mut seen = BTreeSet::new();
         while seen.insert(at.clone()) {
             let Some(session) = self.task(shared, &at) else {
+                self.revealing = Some(id.to_string());
+                // The task's own page asks about the task.
                 if at != id {
-                    self.revealing = Some(id.to_string());
                     shared.ask(Request::Api(Api::Session(at)));
                 }
                 return;

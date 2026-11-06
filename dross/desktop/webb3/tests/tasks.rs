@@ -863,6 +863,18 @@ fn an_ancestor_nobody_has_heard_of_is_asked_for() {
     assert_eq!(names(&mut ui, &app), ["Done", "#2 Middle", "#3 Deep"]);
 }
 
+#[test]
+fn a_task_only_a_link_knows_opens_what_it_is_under_once_it_is_known() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists(vec![idle("a", 1, "Parent")], vec![]));
+    app.go(&mut ui, Route::task("b"));
+    let requests = pump(&mut ui, &mut app);
+    assert!(requests.contains(&Request::Api(Api::Session("b".into()))), "{requests:?}");
+    app.news(&mut ui, News::Answer(Answer::Session(parsed(&task("b", 2, "Child", "idle", json!({"parentId": "a"}))))));
+    assert!(pump(&mut ui, &mut app).contains(&Request::Api(Api::Children("a".into()))));
+    assert_eq!(names(&mut ui, &app), ["Done", "#1 Parent", "#2 Child"]);
+}
+
 fn detail_of(ui: &Ui<Headless>, app: &App, title: &str) -> String {
     plain(&row(ui, app, title).detail[0].text)
 }
@@ -1065,9 +1077,21 @@ fn a_full_page_offers_more_and_more_comes_after_the_oldest() {
     let shown = names(&mut ui, &app);
     assert_eq!(shown.last().unwrap(), &format!("#{} Task {}", oldest - 10, oldest - 10), "and no more to show");
     assert_eq!(shown.len(), 1 + LIST_LIMIT + 10);
-    // A refresh keeps it.
+    // A refresh keeps it, and knows there's no more.
     app.news(&mut ui, lists(many(LIST_LIMIT, 1000), vec![]));
-    assert_eq!(names(&mut ui, &app).len(), 1 + LIST_LIMIT + 10 + 1);
+    assert_eq!(names(&mut ui, &app).len(), 1 + LIST_LIMIT + 10);
+}
+
+#[test]
+fn more_goes_on_from_where_it_got_to_after_a_refresh() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists(many(LIST_LIMIT, 1000), vec![]));
+    activate(&mut ui, &mut app, "Show more");
+    let page: Vec<Session> = many(LIST_LIMIT, 800).iter().map(parsed).collect();
+    app.news(&mut ui, News::Answer(Answer::MoreSessions(page)));
+    app.news(&mut ui, lists(many(LIST_LIMIT, 1000), vec![]));
+    let asked = activate(&mut ui, &mut app, "Show more");
+    assert_eq!(asked, vec![Request::Api(Api::SessionsBefore { filter: TaskFilter::default(), before: 601 })]);
 }
 
 #[test]
