@@ -155,6 +155,9 @@ def plan(suite):
     if suite == 'host':
         return steps
     steps.append(('build-linux', ['./build-linux.sh']))
+    steps.append(('build-log-reader', ['rustc', '--edition=2024', '--target', 'x86_64-unknown-linux-musl',
+                                      '-C', 'opt-level=2', '-C', 'linker=rust-lld', '-C', 'link-self-contained=yes',
+                                      'stability/log-reader.rs', '-o', 'target/linux/log-reader']))
     for features in ['', 'audit-test']:
         for cpus in [1, 4]:
             name = f'native-{features or "normal"}-smp{cpus}'
@@ -164,6 +167,9 @@ def plan(suite):
         steps.append((f'native-soak-smp{cpus}', ['./run-qemu.sh'],
                       {'KERNEL_FEATURES': 'audit-test', 'SMP': str(cpus), 'INIT_CONF': 'stability/soak-init.conf'},
                       ['target/qemu.log', 'target/hang.json', 'target/esp']))
+    steps.append(('native-soak-log-reader-smp4', ['./run-qemu.sh'],
+                  {'KERNEL_FEATURES': 'audit-test', 'SMP': '4', 'INIT_CONF': 'stability/soak-log-init.conf'},
+                  ['target/qemu.log', 'target/hang.json', 'target/esp']))
     if suite == 'full':
         steps.append(('build-unix', [sys.executable, 'unix/build.py']))
         for cpus in [1, 4]:
@@ -219,11 +225,32 @@ def check_memory(samples, epochs=12):
 
 
 def check_required(name, directory, result):
+    active_log = name == 'native-soak-log-reader-smp4'
     if name.startswith('native-soak-'):
-        samples = memory_samples((directory / 'output.log').read_text(errors='replace'))
+        output = (directory / 'output.log').read_text(errors='replace')
+        samples = memory_samples(output)
         write_json(directory / 'memory.json', samples)
         result['memory'] = samples
-        error = check_memory(samples)
+        error = check_memory(samples, epochs=None if active_log else 12)
+        if not error and active_log:
+            match = re.search(r'timed churn passed epochs=(\d+) measured_workers=(\d+) elapsed_ms=(\d+) requested_ms=(\d+)', output)
+            if not match:
+                error = 'Missing timed churn completion with active log reader'
+            else:
+                epochs, workers, elapsed, requested = map(int, match.groups())
+                if epochs != samples[-1]['epoch'] or workers != epochs * 32 or elapsed < 30000 or requested != 30000:
+                    error = 'Invalid timed churn completion with active log reader'
+                else:
+                    heartbeats = list(re.finditer(r'log-reader: active records=(\d+)', output))
+                    first_epoch = output.find('stability: sample epoch=0 ')
+                    final_epoch = output.rfind(f'stability: sample epoch={epochs} ')
+                    ready = output.find('log-reader: ready')
+                    if (not 0 <= ready < first_epoch or len(heartbeats) < 2
+                        or int(heartbeats[-1][1]) <= int(heartbeats[0][1])
+                        or not any(heartbeat.start() < first_epoch for heartbeat in heartbeats)
+                        or not any(heartbeat.start() > final_epoch for heartbeat in heartbeats)
+                        or re.search(r'log-reader:.*panicked', output)):
+                        error = 'Log reader did not remain active throughout timed churn'
         if result['status'] == 'pass' and error:
             result.update(status='fail', error=error)
     if result['status'] != 'pass':
@@ -235,6 +262,7 @@ def check_required(name, directory, result):
                     'selftest: ok   recovery: 8 failed launches preserve bootstrap and successful children reclaim account']
         required.append('selftest: ok   recovery: 4 exhausted IPC admission cycles preserve ownership and recover')
         if 'audit-test' in name or name.startswith('native-soak-'):
+            required.append('ipc: owner-funded waiter allocation failures and wait-history footprints passed')
             required.append('recovery: all 4 page-table allocation failures roll back and retry')
             required.append('memory: stack table reclamation preserves neighbors and retries all 5 allocation failures')
             required.extend([
@@ -246,7 +274,8 @@ def check_required(name, directory, result):
             'race: controlled event-rearm schedules deliver exactly once',
             'race: controlled exit/wait schedules retain exit status'])
         if name.startswith('native-soak-'):
-            required.append('stability: bounded churn passed epochs=12 measured_workers=384 warmup_workers=16')
+            required.append('stability: timed churn passed' if active_log else
+                            'stability: bounded churn passed epochs=12 measured_workers=384 warmup_workers=16')
     if required:
         output = (directory / 'output.log').read_text(errors='replace')
         missing = [text for text in required if text not in output]

@@ -28,8 +28,9 @@ def baseline_inputs(base):
         raise ValueError('hardware boot requires a passing qemu or full baseline')
     steps = {step['name']: step for step in report['steps']}
     required = {f'native-{kind}-smp{cpus}' for kind in ['normal', 'audit-test', 'soak'] for cpus in [1, 4]}
+    required.add('native-soak-log-reader-smp4')
     if any(steps.get(name, {}).get('status') != 'pass' for name in required):
-        raise ValueError('baseline must pass native normal, audit and soak checks at SMP 1 and 4')
+        raise ValueError('baseline must pass native normal, audit and soak checks at SMP 1 and 4, including the active log reader')
     step = steps['native-soak-smp4']
     error = check_memory(step.get('memory', []))
     if error:
@@ -219,6 +220,7 @@ grub-editenv list
         began = time.monotonic()
         seen = set()
         required = [
+            'ipc: owner-funded waiter allocation failures and wait-history footprints passed',
             'init: selftest exited with Ok(0)',
             'recovery: 32 quota, peer-close, timeout and mapping retries reclaim backing',
             'recovery: 8 failed launches preserve bootstrap and successful children reclaim account',

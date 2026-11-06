@@ -60,6 +60,11 @@ in the baseline. It does not reserve, install or reboot
 a machine. The requested output directory must be new. Both indite and enlight
 images were packaged through this helper for the recovery acceptance cohort.
 
+The baseline also requires `native-soak-log-reader-smp4`: a 30-second strict
+churn run with an active served `/dev/kmsg` reader and timed futex waits. Its
+reader follows ethd's batching loop without requiring a NIC. Readiness and
+periodic progress records verify that it remains active through the run.
+
 To compile an isolated snapshot locally and run its native boots on Voyage with
 KVM, use `python3 dross/stability/run.py --suite qemu --qemu-host voyage.tdf.sh
 --out results/stability/BASELINE`. The runner transfers only its private ESP,

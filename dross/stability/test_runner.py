@@ -32,6 +32,7 @@ class RunnerTests(unittest.TestCase):
             path.write_bytes(data)
             artifacts.append(dict(path=name, sha256=hashlib.sha256(data).hexdigest()))
         steps[-1].update(artifacts=artifacts, memory=samples)
+        steps.append(dict(name='native-soak-log-reader-smp4', status='pass'))
         (root/'source.tar.gz').write_bytes(b'archived source')
         report = dict(status='pass', suite='qemu', steps=steps,
                       source_sha256=hashlib.sha256(b'archived source').hexdigest())
@@ -54,7 +55,7 @@ class RunnerTests(unittest.TestCase):
             server.write_bytes(b'different server')
             with self.assertRaisesRegex(ValueError, 'artifact hash mismatch'):
                 baseline_inputs(root)
-            report['steps'][-1]['artifacts'].pop()
+            report['steps'][-2]['artifacts'].pop()
             (root/'result.json').write_text(json.dumps(report))
             with self.assertRaisesRegex(ValueError, 'missing target/esp/modules/unixd'):
                 baseline_inputs(root)
@@ -140,6 +141,7 @@ class RunnerTests(unittest.TestCase):
             root = Path(tmp)
             (root / 'output.log').write_text(
                 'qemu: boot ok\n'
+                'ipc: owner-funded waiter allocation failures and wait-history footprints passed\n'
                 'selftest: ok   recovery: 32 quota, peer-close, timeout and mapping retries reclaim backing\n'
                 'selftest: ok   recovery: 8 failed launches preserve bootstrap and successful children reclaim account\n'
                 'selftest: ok   recovery: 4 exhausted IPC admission cycles preserve ownership and recover\n'
@@ -197,6 +199,28 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNotNone(runner.check_memory(samples[:1], epochs=None))
         del samples[4]
         self.assertIsNotNone(runner.check_memory(samples, epochs=None))
+
+    def test_active_log_soak_rejects_short_or_missing_timed_completion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            samples = ''.join(f'stability: sample epoch={i} physical_free=1000 heap_committed=4096 heap_used=2048 stack_tables=4096\n' for i in range(3))
+            for completion in ['', 'timed churn passed epochs=2 measured_workers=64 elapsed_ms=100 requested_ms=100\n']:
+                (root/'output.log').write_text(samples+completion)
+                result = dict(status='pass')
+                runner.check_required('native-soak-log-reader-smp4', root, result)
+                self.assertEqual(result['status'], 'fail')
+                self.assertIn('timed churn completion', result['error'])
+
+    def test_active_log_soak_requires_reader_liveness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = ''.join(f'stability: sample epoch={i} physical_free=1000 heap_committed=4096 heap_used=2048 stack_tables=4096\n' for i in range(3))
+            output += 'timed churn passed epochs=2 measured_workers=64 elapsed_ms=30000 requested_ms=30000\n'
+            (root/'output.log').write_text(output)
+            result = dict(status='pass')
+            runner.check_required('native-soak-log-reader-smp4', root, result)
+            self.assertEqual(result['status'], 'fail')
+            self.assertIn('did not remain active', result['error'])
 
     def test_watchdog_captures_monitor_before_termination(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
