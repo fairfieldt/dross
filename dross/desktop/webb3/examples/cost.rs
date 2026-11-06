@@ -1,10 +1,11 @@
 //! What a transcript costs on this machine, with a synthetic one shaped like real ones (about three
-//! tool rows to a message, with short messages): `cargo run --release -p oscar-webb3 --example cost`.
+//! tool rows to a message, with short messages): `cargo run --release -p oscar-webb3 --example cost`, and with `live`, a
+//! conversation of 2,000 items while its task writes.
 //! Fonts are the regular, bold, italic and fixed-width faces the client loads.
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
-use oscar_ui::{Headless, Ui, UiOptions, widgets::{Document, Picture}};
-use oscar_webb3::{App, HEIGHT, News, WIDTH, api::{Item, Page, Session}};
+use oscar_ui::{Event, Headless, Ui, UiOptions, widgets::{Document, Picture}};
+use oscar_webb3::{App, HEIGHT, News, WIDTH, api::{Delta, Item, Page, Session}};
 use serde_json::{Value, json};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -101,6 +102,113 @@ fn tables(ui: &mut Ui<Headless>, app: &mut App) {
     println!("{:<44}{:>10.2}", "a table of 100 rows, parsed, shaped, drawn", ms(start));
 }
 
+/// A conversation with a thousand or two things in it: what opening costs, and each frame while the task writes.
+fn long_conversations(ui: &mut Ui<Headless>, app: &mut App) {
+    const WORDS: &str = " and then some more words in a reply";
+    println!("{:<44}{:>10}{:>10}", "live conversation", "ms", "live MiB");
+    for count in [400i64, 2000] {
+        let task = format!("long{count}");
+        let row = json!({"id": task, "number": count, "title": "Long", "state": "running", "activity": "thinking", "epoch": 1, "headSeq": count,
+                         "control": {"can": {"send": true}}, "live": true, "harness": "claude"});
+        app.news(ui, News::Session(Session::parse(&row).unwrap()));
+        app.open_task(ui, &task);
+        let items: Vec<Item> = (0..count).map(|n| Item::parse(&item(count, n)).unwrap()).collect();
+        let before = LIVE.load(Relaxed);
+        let start = Instant::now();
+        app.news(ui, News::Page { session: task.clone(), page: Page { epoch: 1, head_seq: count, has_more: false, items, ..Page::default() }, older: false });
+        ui.frame().unwrap();
+        let after = LIVE.load(Relaxed).max(before);
+        println!("{:<44}{:>10.2}{:>10.2}", format!("open {count} items, first frame"), ms(start), (after - before) as f64 / (1 << 20) as f64);
+        // The first paragraph of a reply growing, a frame at a time, as a task writes.
+        let delta = |at: i64, words: &str| News::Delta(Delta::parse(&json!({"session": task, "stream": "s", "kind": "text", "text": words, "off": at})).unwrap());
+        let (mut samples, mut at) = (Vec::new(), 0);
+        for n in 0..200 {
+            app.news(ui, delta(at, WORDS));
+            at += WORDS.len() as i64;
+            if n % 2 == 0 {
+                continue;
+            }
+            ui.backend_mut().clock += 40_000_000;
+            let start = Instant::now();
+            app.handle(ui, Event::Timeout);
+            ui.frame().unwrap();
+            samples.push(ms(start));
+        }
+        println!("{:<44}{:>10.2}", format!("{count} items, a frame of a growing paragraph"), median(samples));
+        // Further on in a long reply, whose earlier blocks have settled.
+        let (mut samples, mut text) = (Vec::new(), String::new());
+        for n in 0..200 {
+            text.clear();
+            text.push_str("\n\nAnother paragraph, number ");
+            text.push_str(&n.to_string());
+            text.push_str(" of a long reply, with `code` and **bold** in it.");
+            app.news(ui, delta(at, &text));
+            at += text.len() as i64;
+            ui.backend_mut().clock += 40_000_000;
+            let start = Instant::now();
+            app.handle(ui, Event::Timeout);
+            ui.frame().unwrap();
+            samples.push(ms(start));
+        }
+        println!("{:<44}{:>10.2}", format!("{count} items, a frame {:.1} KiB into a reply", at as f64 / 1024.0), median(samples));
+        // The reply lands, and takes its stream's place.
+        let reply = Item::parse(&json!({"id": "reply", "ord": count + 1, "seq": count + 1, "kind": "agentMessage", "status": "completed", "streamId": "s",
+                                        "content": [{"type": "text", "text": "A short reply that took the stream's place."}]})).unwrap();
+        let start = Instant::now();
+        app.news(ui, News::Item(task.clone(), reply));
+        ui.frame().unwrap();
+        println!("{:<44}{:>10.2}", format!("{count} items, the reply lands"), ms(start));
+        // More come, as a task runs tools.
+        let mut samples = Vec::new();
+        for n in 0..50 {
+            let tool = Item::parse(&item(count + 1, 4 * n)).map(|mut tool| {
+                tool.ord = count + 2 + n;
+                tool.seq = tool.ord;
+                tool
+            }).unwrap();
+            let start = Instant::now();
+            app.news(ui, News::Item(task.clone(), tool));
+            ui.frame().unwrap();
+            samples.push(ms(start));
+        }
+        println!("{:<44}{:>10.2}", format!("{count} items, one more comes"), median(samples));
+        // A session's row changes, which is often, and says what it's doing.
+        let mut samples = Vec::new();
+        for n in 0..50 {
+            let mut changed = row.clone();
+            changed["activity"] = json!(if n % 2 == 0 { "responding" } else { "thinking" });
+            let session = Session::parse(&changed).unwrap();
+            let start = Instant::now();
+            app.news(ui, News::Session(session));
+            ui.frame().unwrap();
+            samples.push(ms(start));
+        }
+        println!("{:<44}{:>10.2}", format!("{count} items, what it's doing changes"), median(samples));
+        // The whole page again, as a reconnect that finds its history replaced does.
+        let items: Vec<Item> = (0..count).map(|n| Item::parse(&item(count, n)).unwrap()).collect();
+        let start = Instant::now();
+        app.news(ui, News::Page { session: task.clone(), page: Page { epoch: 1, head_seq: count, has_more: false, items, ..Page::default() }, older: false });
+        ui.frame().unwrap();
+        println!("{:<44}{:>10.2}", format!("{count} items, the same page read again"), ms(start));
+        // Times moving on, for every message at once, which is more than ever happens at once.
+        let now = 2_000_000_000_000;
+        let items: Vec<Item> = (0..count).map(|n| {
+            let mut item = Item::parse(&item(count, n)).unwrap();
+            item.created_at = Some(now - 300_000);
+            item
+        }).collect();
+        app.set_clock(|| 2_000_000_000_000);
+        app.news(ui, News::Page { session: task.clone(), page: Page { epoch: 1, head_seq: count, has_more: false, items, ..Page::default() }, older: false });
+        ui.frame().unwrap();
+        app.set_clock(|| 2_000_000_060_000);
+        ui.backend_mut().clock += 60_000_000_000;
+        let start = Instant::now();
+        app.handle(ui, Event::Timeout);
+        ui.frame().unwrap();
+        println!("{:<44}{:>10.2}", format!("{count} items, every time on them changes"), ms(start));
+    }
+}
+
 fn main() {
     let desktop = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut text = TextSystem::new(4 << 20);
@@ -114,6 +222,9 @@ fn main() {
     let session = Session::parse(&json!({"id": "a", "number": 1, "title": "Cost", "lifecycle": "working", "epoch": 1})).unwrap();
     app.news(&mut ui, News::Session(session));
     ui.frame().unwrap();
+    if std::env::args().nth(1).as_deref() == Some("live") {
+        return long_conversations(&mut ui, &mut app);
+    }
     pictures();
     tables(&mut ui, &mut app);
     println!("{:<44}{:>10}{:>10}", "case", "ms", "live MiB");

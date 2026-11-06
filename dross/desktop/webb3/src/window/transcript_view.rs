@@ -22,8 +22,11 @@ use oscar_ui::{
 };
 use serde_json::{Value, json};
 
-/// How many items a conversation keeps. Past this, the oldest go as new ones come, and "Earlier messages" brings them back.
+/// How many items a conversation keeps while its end is on show. Past this, the oldest go as new ones come, and scrolling
+/// up brings them back. A frame of text costs about the same here as at 400: `examples/cost.rs`, with `live`.
 const MAX_ENTRIES: usize = 2000;
+/// How far back scrolling up goes, as a limit on what one conversation can keep, which is the most the server gives at once.
+const MOST_ENTRIES: usize = 5000;
 /// The most memory an open task's pictures may keep. Past this, the rest show by name.
 pub const MAX_PICTURES: usize = 64 << 20;
 /// The row that asks for earlier messages. Items' own keys come from the server and have an id in them.
@@ -758,7 +761,7 @@ impl TranscriptView {
 
     /// Asks for earlier messages, once for each place they'd start from. Scrolling up does this, as does the row that says so.
     fn ask_older(&mut self, shared: &mut Shared) {
-        let Some(thread) = self.thread.as_mut().filter(|t| t.has_more) else { return };
+        let Some(thread) = self.thread.as_mut().filter(|t| t.has_more && t.entries.len() < MOST_ENTRIES) else { return };
         let Some(first) = thread.entries.first().map(|e| e.item.ord) else { return };
         if thread.older_asked != Some(first) {
             thread.older_asked = Some(first);
@@ -1349,9 +1352,8 @@ impl TranscriptView {
     /// Replaces what's shown with these items, in order. What's in view stays in view.
     pub(super) fn render_all<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, mut items: Vec<Item>) {
         let Some(thread) = &mut self.thread else { return };
-        let keeps_all = thread.target.as_ref().is_some_and(|target| items.iter().any(|i| i.id == *target));
-        if items.len() > MAX_ENTRIES && !keeps_all {
-            items.drain(..items.len() - MAX_ENTRIES);
+        if items.len() > MOST_ENTRIES {
+            items.drain(..items.len() - MOST_ENTRIES);
             thread.has_more = true;
         }
         let now = shared.now();
@@ -1383,14 +1385,9 @@ impl TranscriptView {
             sections.extend(section);
         }
         // Everything after the items goes back on after them.
-        let tail = core::mem::take(&mut thread.tail);
+        thread.tail.clear();
         ui.update(self.scroll, |scroll, cx| scroll.hold_position(cx));
-        ui.update(self.document, |document, _| {
-            for key in &tail {
-                document.remove_section(key);
-            }
-            document.set_sections(sections);
-        });
+        ui.update(self.document, |document, _| document.set_sections(sections));
         self.sync_tail(ui, shared);
         self.show_missing(ui);
     }
@@ -1433,8 +1430,9 @@ impl TranscriptView {
         let at = thread.entries.partition_point(|e| e.item.ord <= item.ord);
         let at_end = at == thread.entries.len();
         let mut at = at;
-        if at_end && thread.entries.len() >= MAX_ENTRIES {
-            // The oldest makes way. Earlier messages bring it back.
+        let following = ui.get(self.scroll).is_none_or(Scroll::at_end);
+        if at_end && following && thread.entries.len() >= MAX_ENTRIES {
+            // The oldest makes way. Scrolling up brings it back.
             let first = thread.entries.remove(0);
             at -= 1;
             let older = (!core::mem::replace(&mut thread.has_more, true)).then(|| older_section(ui));
@@ -1499,7 +1497,8 @@ impl TranscriptView {
             let age = age_of(&thread.entries[at].item, now);
             if age != thread.entries[at].age {
                 thread.entries[at].age = age;
-                if thread.entries[at].shown {
+                // Most of a run of tools says no time, and it's a run of tools that makes a transcript long.
+                if thread.entries[at].shown && (thread.entries[at].ends_run || !thread.in_run(at)) {
                     changed.push(at);
                 }
             }
