@@ -1961,3 +1961,38 @@ fn a_shortcut_moves_between_the_sessions_layouts() {
     typed_on(&mut s, 0x2c, 0x0a);
     assert_eq!(text_of(&typed_on(&mut s, 0x16, 0)), "s");
 }
+
+#[test]
+fn a_long_composition_stays_something_the_wire_can_carry() {
+    let mut s = Server::new(800, 600).unwrap();
+    s.set_layouts("test-composer");
+    let id = create(&mut s, 1, 200, 100);
+    text_field(&mut s, 1, id, ContentType::Text);
+    // Letters that stay letters and letters that become kana: each makes another segment.
+    for at in 0..200 {
+        let usage = if at % 2 == 0 { 0x1b } else { 0x04 };
+        for delivery in s.input(Input::SeatKey { usage, state: KeyState::Press, modifiers: 0 }) {
+            delivery.packet.encode().unwrap();
+        }
+    }
+    let out = s.input(Input::SeatKey { usage: 0x2c, state: KeyState::Press, modifiers: 0 });
+    out[0].packet.encode().unwrap();
+    assert!(matches!(&out[0].packet.message, Message::Text(text) if !text.is_empty()));
+}
+
+#[test]
+fn a_client_cant_send_keys_or_text_or_speak_for_another_window() {
+    let mut s = Server::new(800, 600).unwrap();
+    let id = create(&mut s, 1, 200, 100);
+    let refused = |s: &mut Server, client, message| {
+        let out = s.request(client, Packet::new(0, id, message));
+        assert!(matches!(out[0].packet.message, Message::Error(_)), "{:?}", out[0].packet.message);
+        assert_eq!(out[0].client, client);
+    };
+    refused(&mut s, 1, Message::Text("x".into()));
+    refused(&mut s, 1, Message::Preedit(Preedit::default()));
+    refused(&mut s, 1, Message::Input(Input::SeatKey { usage: 4, state: KeyState::Press, modifiers: 0 }));
+    refused(&mut s, 1, Message::Input(Input::press(Key::Enter, Mods(0))));
+    refused(&mut s, 2, Message::TextState(TextState::default()));
+    assert_eq!(s.text_state(id), Some(TextState::default()));
+}

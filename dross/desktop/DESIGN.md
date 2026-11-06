@@ -90,14 +90,17 @@ unknown enums/flags, trailing bytes and inconsistent lengths are rejected.
 | 8 CloseRequested | Server → client | Empty; application should send Close |
 | 9 Focus | Server → client | boolean:u8 |
 | 10 Pointer | Server → client, seat → server | x:i32, y:i32, left-button boolean:u8 |
-| 11 Key | Server → client, seat → server | key:u32, modifiers:u8 |
+| 11 Key | Server → client | key:u32, usage:u8, state:u8, modifiers:u8 |
 | 12 Error | Server → client | fault:u32 (see protocol enum) |
 
-Key codes below U+110000 are printable Unicode scalars. U+110000 through U+11000C
-name Enter, Backspace, Delete, Left, Right, Up, Down, Home, End, Tab, Escape, Page Up
-and Page Down. Modifier bits 0/1/2 are Shift/Ctrl/Alt. Key events represent text or
-repeated key presses, not physical key releases. The seat provider owns keyboard
-layout/repeat. Pointer coordinates from a seat are display-relative; delivered
+Key codes below U+110000 are printable Unicode scalars, the key's logical value. U+110000
+through U+11000C name Enter, Backspace, Delete, Left, Right, Up, Down, Home, End, Tab, Escape,
+Page Up and Page Down, and those after them the rest: `key_code` in `core/src/protocol.rs`. The
+usage is the physical key's USB HID keyboard usage, or 0 for none. The state is press, repeat or
+release, and modifier bits 0/1/2/3/4 are Shift/Ctrl/Alt/Super/Caps Lock. A seat sends op 40 `SeatKey`
+(usage:u8, state:u8, modifier byte as in a keyboard report) and owns repeat; the window server owns the
+layout (`core/src/keyboard.rs`), which makes it a Key and op 41 `Text` (UTF-8, what it typed), and any
+composition: op 42 `Preedit` to the client, op 43 `TextState` from it. Pointer coordinates from a seat are display-relative; delivered
 coordinates are content-relative. During pointer capture they may be outside the
 content rectangle, allowing widgets to cancel release-outside actions.
 
@@ -154,7 +157,7 @@ values (`display-width`, `display-height`, `display-stride`, `display-format`). 
 the kernel log stays off the screen; a panic or a reset draws into that original memory.
 A private page-flipped display must first restore the firmware plane for those
 pixels to be visible; serial/network logs remain necessary during display bringup. usbd is the seat: given a `seat`
-channel it sends keyboard and pointer input as protocol Input packets (US layout, key repeat, the pointer
+channel it sends keyboard and pointer input as protocol Input packets (physical keys, key repeat, the pointer
 clamped to the display) and stops logging keys. init.conf connects them (`../README.md`, "Oscar's desktop").
 
 This boundary allows a display service to replace firmware presentation without

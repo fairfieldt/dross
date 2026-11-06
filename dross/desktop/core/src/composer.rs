@@ -1,7 +1,7 @@
 //! A test input method, to prove the path from keys to a text control's composition. It's no use for real typing:
 //! it turns a few romaji syllables into kana, which is enough for several segments, a cursor, a commit and a cancel.
 //! A real input method takes its place without changing applications.
-use crate::protocol::{Key, Mods, Preedit, PreeditSegment};
+use crate::protocol::{Key, MAX_PREEDIT_SEGMENTS, Mods, Preedit, PreeditSegment};
 use alloc::{string::String, vec::Vec};
 
 const SYLLABLES: [(&str, &str); 21] = [
@@ -27,6 +27,9 @@ const SYLLABLES: [(&str, &str); 21] = [
     ("e", "え"),
     ("o", "お"),
 ];
+
+/// The most scalars a composition holds, which keeps it within what a `Preedit` may carry.
+const MOST: usize = MAX_PREEDIT_SEGMENTS - 1;
 
 /// What to do about a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +74,9 @@ impl TestComposer {
         }
     }
     fn insert(&mut self, letter: char) {
+        if self.text.chars().count() >= MOST {
+            return;
+        }
         self.text.insert(self.cursor, letter);
         self.cursor += letter.len_utf8();
         for (latin, kana) in SYLLABLES {

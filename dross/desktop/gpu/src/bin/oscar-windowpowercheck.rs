@@ -147,7 +147,7 @@ fn main() -> Result<()> {
             key_seen = matches!(
                 native(notes.poll(end))?,
                 Some(Event::Input(Input::Key {
-                    key: Key::Character('x'),
+                    logical: Key::Character('x'),
                     ..
                 }))
             );

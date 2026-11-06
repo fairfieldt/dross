@@ -175,6 +175,7 @@ fonts/fetch.sh
 cargo test --workspace
 text-native/test-qemu.py
 ui-native/test-qemu.py
+ui-native/test-qemu.py --keyboard  # types through the USB seat on each layout, with the test composer
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --scrawl  # Scrawl: types, formats, uses the menus and saves

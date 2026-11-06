@@ -1328,3 +1328,31 @@ fn random_keys_cant_break_it() {
     world.ui.frame().unwrap();
     assert_eq!(world.ui.backend().pixels, world.ui.canvas().pixels());
 }
+
+#[test]
+fn composing_in_the_document_leaves_it_alone_until_the_commit() {
+    use oscar_ui::{Preedit, PreeditSegment};
+    let preedit = |text: &str| Preedit {
+        utf8: text.into(),
+        cursor: Some(text.len() as u32),
+        segments: vec![PreeditSegment { len: text.len() as u32, emphasis: false }],
+    };
+    let mut world = World::new();
+    world.type_text("ab");
+    world.ui.preedit(&preedit("か"));
+    world.settle();
+    assert_eq!(world.app.text(), "ab", "nothing's typed yet");
+    world.ui.preedit(&preedit("かな"));
+    world.settle();
+    world.ui.preedit(&Preedit::default());
+    world.settle();
+    assert_eq!(world.app.text(), "ab", "cancelled");
+    world.ui.preedit(&preedit("か"));
+    world.settle();
+    world.ui.text("かな");
+    world.settle();
+    assert_eq!(world.app.text(), "abかな");
+    // The caret ended up after it.
+    world.type_text("c");
+    assert_eq!(world.app.text(), "abかなc");
+}
