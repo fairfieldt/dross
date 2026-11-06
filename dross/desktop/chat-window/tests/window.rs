@@ -54,15 +54,10 @@ fn settle(ui: &mut Ui<Headless>, window: &mut ChatWindow) {
     }
 }
 fn key(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key {
-        key,
-        mods: Mods::default(),
-    });
+    ui.input(Input::press(key, Mods::default()));
 }
 fn typed(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        key(ui, Key::Character(c));
-    }
+    ui.type_text(text);
 }
 fn input_value(ui: &mut Ui<Headless>) -> String {
     ui.find(Role::TextField, "Message").unwrap().value
@@ -142,13 +137,12 @@ fn a_failed_reply_gives_the_message_back() {
 /// Keys as the window server delivers them, read in a batch by the event loop.
 fn delivered(ui: &mut Ui<Headless>, keys: impl IntoIterator<Item = Key>) {
     for key in keys {
-        let input = Input::Key {
-            key,
-            mods: Mods::default(),
-        };
-        ui.backend_mut()
-            .pending
-            .push_back(oscar_ui::BackendEvent::Input(input));
+        let input = Input::press(key, Mods::default());
+        let pending = &mut ui.backend_mut().pending;
+        pending.push_back(oscar_ui::BackendEvent::Input(input));
+        if let Key::Character(c) = key {
+            pending.push_back(oscar_ui::BackendEvent::Text(c.to_string()));
+        }
     }
 }
 

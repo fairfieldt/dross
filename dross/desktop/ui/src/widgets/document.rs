@@ -81,6 +81,8 @@ pub struct Block {
     pub cell: Option<Cell>,
     /// Shows this instead of the text, which stays what's named and copied.
     pub image: Option<Arc<Picture>>,
+    /// What [`Activated::Image`] reports when the picture is clicked. Without it, a click just selects.
+    pub image_key: Option<String>,
 }
 impl Block {
     pub fn plain(text: impl Into<String>) -> Self {
@@ -104,6 +106,15 @@ pub struct Section {
 pub enum Activated {
     Row(String),
     Link(String),
+    Image(String),
+}
+
+/// What's at the top of the view, for coming back to it: a section's key, and how far down in that
+/// section the top of the view is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentPlace {
+    pub key: String,
+    pub offset: u32,
 }
 
 struct Laid {
@@ -164,6 +175,13 @@ enum Control {
     Row(usize, usize),
     Link(usize, usize, usize),
     Copy(usize, usize),
+    Image(usize, usize),
+}
+
+/// Where to scroll to once things have their places.
+enum ScrollTarget {
+    Section { key: String, center: bool },
+    Place(DocumentPlace),
 }
 
 struct Press {
@@ -199,6 +217,11 @@ pub struct Document {
     hover: Option<usize>,
     /// What's under the pointer, for what it should look like.
     pointer_shape: Cursor,
+    /// How far down the top of the view is, as of the last layout.
+    view_top: u32,
+    scroll_target: Option<ScrollTarget>,
+    /// How many blocks have been shaped, to show what a long document costs.
+    shaped: u64,
 }
 
 impl Document {
@@ -223,6 +246,9 @@ impl Document {
             scale: 1,
             hover: None,
             pointer_shape: Cursor::Arrow,
+            view_top: 0,
+            scroll_target: None,
+            shaped: 0,
         }
     }
     pub fn padding(mut self, padding: u32) -> Self {
@@ -352,6 +378,46 @@ impl Document {
         self.activated.take()
     }
 
+    /// Where a section is, in the document's own heights.
+    pub fn section_rect(&self, key: &str) -> Option<Rect> {
+        let section = self.sections.iter().find(|s| s.key == key)?;
+        Some(Rect::new(0, section.y as i32, self.width, section.height))
+    }
+
+    /// The section at this height, as `Event::ContextMenu` reports one, if there is one there.
+    pub fn section_at(&self, y: i32) -> Option<&str> {
+        let y = u32::try_from(y).ok()?;
+        let section = self.sections.iter().find(|s| y >= s.y && y < s.y + s.height)?;
+        Some(&section.key)
+    }
+
+    /// What's at the top of the view, as of the last layout, or the first section after a gap there.
+    pub fn first_visible(&self) -> Option<DocumentPlace> {
+        let top = self.view_top;
+        let at = self.sections.partition_point(|s| s.y + s.height <= top);
+        let section = self.sections.get(at)?;
+        Some(DocumentPlace { key: section.key.clone(), offset: top.saturating_sub(section.y) })
+    }
+
+    /// Scrolls the nearest `Scroll` to a section, once it's laid out: its top to the top of the view,
+    /// or its middle to the middle. Call through `Ui::update`.
+    pub fn scroll_to_section(&mut self, cx: &mut Cx, key: &str, center: bool) {
+        self.scroll_target = Some(ScrollTarget::Section { key: String::from(key), center });
+        cx.relayout();
+    }
+
+    /// Scrolls back to what [`Document::first_visible`] found, if its section is still here. Call
+    /// through `Ui::update`.
+    pub fn scroll_to_place(&mut self, cx: &mut Cx, place: &DocumentPlace) {
+        self.scroll_target = Some(ScrollTarget::Place(place.clone()));
+        cx.relayout();
+    }
+
+    /// How many blocks have been shaped, from the first: to show what a change costs.
+    pub fn shaped(&self) -> u64 {
+        self.shaped
+    }
+
     /// The selected text, with paragraphs apart and tight lines together.
     pub fn selected_text(&self) -> String {
         let mut out = String::new();
@@ -395,6 +461,7 @@ impl Document {
                     block.text.get(block.links[l].0.clone()).unwrap_or("").into()
                 }
                 Control::Copy(..) => self.copy_name.clone(),
+                Control::Image(s, b) => self.sections[s].blocks[b].block.text.clone(),
             })
             .collect()
     }
@@ -410,14 +477,21 @@ impl Document {
         let mut out = Vec::new();
         for (s, section) in self.sections.iter().enumerate() {
             for (b, laid) in section.blocks.iter().enumerate() {
-                if let Some(canvas) = &laid.scaled {
-                    let scale = self.scale.max(1);
-                    let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
-                    out.push((laid.block.text.clone(), Rect::new(self.picture_x(laid, w), self.top_of(s, b) + 1, w, h)));
+                if let Some(rect) = self.picture_rect(s, b) {
+                    out.push((laid.block.text.clone(), rect));
                 }
             }
         }
         out
+    }
+
+    /// Where a block's picture is, if it has one showing.
+    fn picture_rect(&self, s: usize, b: usize) -> Option<Rect> {
+        let laid = &self.sections[s].blocks[b];
+        let canvas = laid.scaled.as_ref()?;
+        let scale = self.scale.max(1);
+        let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
+        Some(Rect::new(self.picture_x(laid, w), self.top_of(s, b) + 1, w, h))
     }
 
     fn picture_x(&self, laid: &Laid, width: u32) -> i32 {
@@ -457,6 +531,9 @@ impl Document {
                 if laid.block.row.is_some() {
                     out.push(Control::Row(s, b));
                 }
+                if laid.block.image_key.is_some() && laid.scaled.is_some() {
+                    out.push(Control::Image(s, b));
+                }
                 for l in 0..laid.block.links.len() {
                     out.push(Control::Link(s, b, l));
                 }
@@ -489,6 +566,7 @@ impl Document {
                     .map_or(Rect::new(0, top, 0, 0), |r| self.logical(laid.text_x, top, r))
             }
             Control::Copy(s, b) => self.copy_rect(s, b),
+            Control::Image(s, b) => self.picture_rect(s, b).unwrap_or_default(),
         }
     }
 
@@ -609,6 +687,7 @@ impl Document {
                     Some(layout) if rewrap || laid.room != room => layout.rewrap(Some(physical)),
                     Some(_) => {}
                     None => {
+                        self.shaped += 1;
                         laid.layout = Some(text.layout_rich(&block.text, &style, &block.spans, Some(physical)));
                         laid.marker = (!block.marker.is_empty()).then(|| text.layout(&block.marker, &style, None));
                     }
@@ -731,6 +810,9 @@ impl Document {
         if laid.block.copy.is_some() && self.copy_rect(s, b).contains(x, y) {
             return Some(Control::Copy(s, b));
         }
+        if laid.block.image_key.is_some() && self.picture_rect(s, b).is_some_and(|r| r.contains(x, y)) {
+            return Some(Control::Image(s, b));
+        }
         if let Some(layout) = &laid.layout {
             for (l, (range, _)) in laid.block.links.iter().enumerate() {
                 let inside = layout.rects(range.clone()).iter().any(|r| {
@@ -770,6 +852,32 @@ impl Document {
                     cx.repaint_rect(self.copy_rect(s, b));
                 }
             }
+            Control::Image(s, b) => {
+                if let Some(key) = &self.sections[s].blocks[b].block.image_key {
+                    self.activated = Some(Activated::Image(key.clone()));
+                    cx.emit(Event::Activated(id));
+                }
+            }
+        }
+    }
+
+    /// Moves the view to where the program asked, now that everything has its place.
+    fn go_to_target(&mut self, cx: &mut Cx) {
+        let Some(target) = self.scroll_target.take() else {
+            return;
+        };
+        let Some(view) = cx.view_rect() else {
+            return;
+        };
+        let top = match target {
+            ScrollTarget::Section { key, center } => self.section_rect(&key).map(|rect| {
+                let middle = (rect.y + rect.h as i32 / 2 - view.h as i32 / 2).max(0);
+                if center { middle } else { rect.y }
+            }),
+            ScrollTarget::Place(place) => self.section_rect(&place.key).map(|rect| rect.y + place.offset as i32),
+        };
+        if let Some(top) = top {
+            cx.scroll_by(top - view.y);
         }
     }
 
@@ -894,7 +1002,8 @@ impl Document {
         if let Some(open) = block.row.as_ref().and_then(|r| r.open) {
             let at = if rtl { x + laid.room as i32 + 3 } else { x - CHEVRON as i32 + 2 };
             let line = layout.height_of(1).div_ceil(scale) as i32;
-            chevron(cx, at, y + line / 2, open, rtl);
+            let ink = cx.theme().disabled_ink;
+            chevron(cx, at, y + line / 2, open, rtl, ink);
         }
         if let Some(canvas) = &laid.scaled {
             let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
@@ -986,8 +1095,7 @@ fn reuse(previous: Laidout, into: &mut Laidout) {
 }
 
 /// A small triangle, pointing along the line or, open, down.
-fn chevron(cx: &mut PaintCx, x: i32, middle: i32, open: bool, rtl: bool) {
-    let ink = cx.theme().disabled_ink;
+pub(super) fn chevron(cx: &mut PaintCx, x: i32, middle: i32, open: bool, rtl: bool, ink: u32) {
     for i in 0..5i32 {
         let rect = if open {
             Rect::new(x + i, middle - 2 + i, (9 - i * 2) as u32, 1)
@@ -1019,6 +1127,10 @@ impl Widget for Document {
         if size.width != self.width {
             self.lay_out(cx, size.width);
         }
+    }
+    fn laid_out(&mut self, cx: &mut Cx) {
+        self.view_top = cx.view_rect().map_or(0, |view| view.y.max(0) as u32);
+        self.go_to_target(cx);
     }
     fn paint(&self, cx: &mut PaintCx) {
         let list = self.active.filter(|_| cx.focused()).and_then(|at| {
@@ -1072,6 +1184,12 @@ impl Widget for Document {
                 }
                 self.repaint_between(cx, before_a, before_f);
                 self.repaint_between(cx, self.anchor, self.focus);
+                Handled::Yes
+            }
+            // The selection stays, for a menu to offer copying it.
+            InputEvent::SecondaryPress { x, y } => {
+                let id = cx.id();
+                cx.emit(Event::ContextMenu { id, row: None, x, y });
                 Handled::Yes
             }
             InputEvent::PointerMove { x, y } => {
@@ -1130,6 +1248,8 @@ impl Widget for Document {
             InputEvent::Key { key, mods } => match key {
                 Key::Down => self.step_active(cx, true),
                 Key::Up => self.step_active(cx, false),
+                // Held down, it activates once.
+                Key::Enter if cx.key_repeat() => Handled::Yes,
                 Key::Enter => {
                     let list = self.control_list();
                     match self.active.and_then(|at| list.get(at)) {

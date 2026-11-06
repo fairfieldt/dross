@@ -4,7 +4,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::{Event as WindowEvent, Window};
-use oscar_ui::{Backend, BackendError, BackendEvent, Cursor, Rect, Relation};
+use oscar_ui::{Backend, BackendError, BackendEvent, Cursor, Rect, Relation, TextState};
 
 const WINDOW_BIT: u64 = 1;
 const WAKE_BIT: u64 = 2;
@@ -102,6 +102,8 @@ impl Backend for WindowBackend {
             match self.window.poll(0) {
                 Ok(None) => continue,
                 Ok(Some(WindowEvent::Input(input))) => return Ok(Some(BackendEvent::Input(input))),
+                Ok(Some(WindowEvent::Text(text))) => return Ok(Some(BackendEvent::Text(text))),
+                Ok(Some(WindowEvent::Preedit(preedit))) => return Ok(Some(BackendEvent::Preedit(preedit))),
                 Ok(Some(WindowEvent::Focus(focused))) => {
                     return Ok(Some(BackendEvent::Focus(focused)));
                 }
@@ -213,6 +215,13 @@ impl Backend for WindowBackend {
     }
     fn take_initial_title(&mut self) -> Option<String> {
         self.title.take()
+    }
+    fn set_text_state(&mut self, state: TextState) -> Result<(), BackendError> {
+        // A window server this far behind misses a caret move rather than ending the program.
+        match self.window.set_text_state(state) {
+            Err(Error::ShouldWait) => Ok(()),
+            result => result.map_err(disconnected),
+        }
     }
 }
 

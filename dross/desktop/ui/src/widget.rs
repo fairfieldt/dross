@@ -1,5 +1,5 @@
 //! What a control is, and what it may ask of the toolkit.
-use crate::{AnyId, Cursor, Event, Key, Mods, PaintCx, Rect, Theme, tree::Tree, widgets::Scroll};
+use crate::{AnyId, ContentType, Cursor, Event, Key, Mods, PaintCx, Preedit, Rect, Theme, tree::Tree, widgets::Scroll};
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
 use oscar_intl::{Dir, Intl, Msg};
@@ -22,6 +22,14 @@ pub struct Size {
 pub enum Handled {
     Yes,
     No,
+}
+
+/// What a control that takes typed text tells the input method while it has focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextInput {
+    pub content_type: ContentType,
+    /// Where the caret is, in the control.
+    pub caret: Rect,
 }
 
 /// Input as a control sees it, with coordinates relative to its own corner.
@@ -49,8 +57,13 @@ pub enum InputEvent<'a> {
         key: Key,
         mods: Mods,
     },
-    /// Text from the keyboard.
+    /// Text from the keyboard. Replaces what's being composed, if anything is.
     Text(&'a str),
+    /// What the user is composing is now this, shown at the caret and not yet part of the text. Empty if it was
+    /// cancelled. Only a control with a [`Widget::text_input`] gets it.
+    Preedit(&'a Preedit),
+    /// Keep what's being composed as typed text, as a popup is taking the keyboard.
+    EndComposition,
     /// What the user pasted, after this control's `Cx::request_paste`.
     Paste(&'a str),
     /// The wheel turned, `delta` notches away from the user if positive, over this control.
@@ -79,6 +92,12 @@ pub enum Role {
     Document,
     Select,
     List,
+    /// A list's row that can be selected.
+    ListItem,
+    /// A list's row that names those below it.
+    Heading,
+    /// A list's row that opens and closes those below it. `State::expanded` says which it is.
+    Disclosure,
     Checkbox,
     Radio,
     RadioGroup,
@@ -126,8 +145,12 @@ pub struct Semantics {
 pub enum Action {
     Activate,
     SetValue(String),
-    /// Chooses a row of a list.
+    /// Chooses a row of a list, as a click does.
     Choose(usize),
+    /// Uses a row of a list, as Enter does.
+    ActivateRow(usize),
+    /// Opens or closes a list's disclosure row.
+    ToggleRow(usize),
 }
 
 /// A place in long content that stays the same place when the content rewraps or grows above it.
@@ -144,6 +167,9 @@ pub trait Widget: Any {
     fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size;
     /// Takes the final size and places children. Children are relative to this control.
     fn arrange(&mut self, _cx: &mut Cx, _size: Size) {}
+    /// Everything has its place. For what depends on what shows, with [`Cx::view_rect`]: a change of
+    /// size here, with [`Cx::relayout`], is laid out again before anything's drawn.
+    fn laid_out(&mut self, _cx: &mut Cx) {}
     /// Draws the control. Children paint themselves afterward, clipped to this control.
     fn paint(&self, _cx: &mut PaintCx) {}
     fn event(&mut self, _cx: &mut Cx, _event: &InputEvent) -> Handled {
@@ -152,6 +178,10 @@ pub trait Widget: Any {
     /// Whether keyboard focus can land here.
     fn focusable(&self) -> bool {
         false
+    }
+    /// Says it takes typed text, as a field does rather than a terminal, with what the input method should know.
+    fn text_input(&self) -> Option<TextInput> {
+        None
     }
     /// Whether focus comes here only by Tab, so that a press leaves it where it was, as on the bar of a
     /// split: dragging that shouldn't take the keyboard from what's being typed in.
@@ -186,6 +216,11 @@ pub trait Widget: Any {
     }
     /// What to say about this control when the pointer rests on it, if its meaning is otherwise hidden.
     fn tooltip(&self) -> Option<&str> {
+        None
+    }
+    /// For a control whose parts say different things: what to say about the part at this point, and
+    /// the part, relative to this control.
+    fn tooltip_at(&self, _x: i32, _y: i32) -> Option<(&str, Rect)> {
         None
     }
     /// Alt and this lowercase letter were pressed. Yes if it's this control's access letter.
@@ -235,6 +270,10 @@ pub(crate) struct Shared {
     /// The control waiting for what's copied, and whether the backend has been asked.
     pub(crate) paste_for: Option<AnyId>,
     pub(crate) paste_asked: bool,
+    /// The key being handled is still held from before.
+    pub key_repeat: bool,
+    /// A control finished what was being composed by itself, so the input method should forget it.
+    pub composition_ended: bool,
     pub overlay: Option<u32>,
     /// Where a popup on a surface of its own can go, in window coordinates, once a window server has said.
     pub popup_room: Option<Rect>,
@@ -340,6 +379,12 @@ impl Cx<'_> {
     pub fn children(&self) -> &[u32] {
         &self.tree.nodes[self.node as usize].children
     }
+    /// The children that take room, leaving out those hidden with `Ui::set_visible`. A container
+    /// that puts space between its children counts these.
+    pub fn shown_children(&self) -> Vec<u32> {
+        let children = self.children().iter().copied();
+        children.filter(|child| self.tree.nodes[*child as usize].visible).collect()
+    }
     pub fn measure_child(&mut self, child: u32, proposal: Proposal) -> Size {
         crate::ui::measure_node(self.tree, self.shared, child, proposal)
     }
@@ -393,6 +438,14 @@ impl Cx<'_> {
         }
         self.tree.nodes[index as usize].widget = Some(widget);
     }
+    /// Whether this control and everything around it have room.
+    pub(crate) fn shown(&self) -> bool {
+        crate::ui::shown_all_around(self.tree, self.node)
+    }
+    /// Keeps this place at the top of the nearest `Scroll`'s view through the next layout.
+    pub(crate) fn hold_scroll(&mut self, anchor: Anchor) {
+        self.with_scroll(|scroll, _| scroll.hold_at(anchor));
+    }
     /// Moves the nearest `Scroll`'s view by this many logical pixels.
     pub fn scroll_by(&mut self, delta: i32) {
         self.with_scroll(|scroll, cx| {
@@ -400,10 +453,11 @@ impl Cx<'_> {
             scroll.scroll_to(cx, offset);
         });
     }
-    /// Moves the nearest `Scroll`'s view, if need be, so that this part of the control shows.
-    pub fn scroll_to_show(&mut self, rect: Rect) {
+    /// Moves the nearest `Scroll`'s view, if need be, so that this part of the control shows. True if
+    /// that moved it.
+    pub fn scroll_to_show(&mut self, rect: Rect) -> bool {
         let Some(view) = self.view_rect() else {
-            return;
+            return false;
         };
         let delta = if rect.y < view.y {
             rect.y - view.y
@@ -412,9 +466,16 @@ impl Cx<'_> {
         } else {
             0
         };
+        let mut moved = false;
         if delta != 0 {
-            self.scroll_by(delta);
+            self.with_scroll(|scroll, cx| {
+                let before = scroll.offset();
+                let offset = (before as i64 + delta as i64).max(0) as u32;
+                scroll.scroll_to(cx, offset);
+                moved = scroll.offset() != before;
+            });
         }
+        moved
     }
     pub fn child_flex(&self, child: u32) -> u16 {
         self.tree.nodes[child as usize].params.flex
@@ -523,6 +584,15 @@ impl Cx<'_> {
         if self.shared.system_clipboard {
             self.shared.copied = Some(String::from(text));
         }
+    }
+    /// Whether the key being handled is a repeat of one held down, so that a held key doesn't do twice what it should
+    /// do once, such as sending a message.
+    pub fn key_repeat(&self) -> bool {
+        self.shared.key_repeat
+    }
+    /// Says this control has dealt with what was being composed by itself, as when focus leaves it.
+    pub fn end_composition(&mut self) {
+        self.shared.composition_ended = true;
     }
     pub fn request_focus(&mut self) {
         crate::ui::set_focus(self.tree, self.shared, Some(self.node));

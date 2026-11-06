@@ -1,5 +1,5 @@
 //! What the toolkit needs from a window system, and a headless one for tests.
-use crate::{Cursor, Input, Rect, widget::union};
+use crate::{Cursor, Input, Preedit, Rect, TextState, widget::union};
 use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 use oscar_desktop::server::{BORDER, MIN_HEIGHT, MIN_WIDTH, POPUP_MARGIN, TITLE_H, place_popup};
 
@@ -11,9 +11,13 @@ pub enum BackendError {
     Protocol,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendEvent {
     Input(Input),
+    /// The user typed this.
+    Text(String),
+    /// What the user is composing is now this.
+    Preedit(Preedit),
     Focus(bool),
     CloseRequested,
     /// Another thread called the program's waker.
@@ -83,6 +87,10 @@ pub trait Backend {
     /// The text that a `BackendEvent::Clipboard` announced.
     fn take_clipboard(&mut self) -> String {
         String::new()
+    }
+    /// Says what the focused control wants from the keyboard.
+    fn set_text_state(&mut self, _state: TextState) -> Result<(), BackendError> {
+        Ok(())
     }
     /// Asks for a popup of this size against `anchor`, a rectangle of the window, all in physical pixels. It replaces any
     /// popup there is, which needs no new input from the user. True if `BackendEvent::PopupPlaced` or `PopupRefused` will
@@ -168,6 +176,8 @@ pub struct Headless {
     pub rtl: bool,
     /// The title to report it was opened for.
     pub initial_title: Option<String>,
+    /// Everything `set_text_state` was told, in order.
+    pub text_states: Vec<TextState>,
     /// What it is to the window that opened it, if one did, and the title it asked for.
     pub related: Option<(Relation, String)>,
     /// Acts as a window server with no room: no more windows. Its children inherit this.
@@ -338,5 +348,9 @@ impl Backend for Headless {
     }
     fn take_initial_title(&mut self) -> Option<String> {
         self.initial_title.take()
+    }
+    fn set_text_state(&mut self, state: TextState) -> Result<(), BackendError> {
+        self.text_states.push(state);
+        Ok(())
     }
 }

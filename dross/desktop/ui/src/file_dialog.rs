@@ -125,13 +125,13 @@ impl FileDialog {
         let rows = entries
             .iter()
             .map(|entry| match entry.is_directory {
-                true => ListRow::new(format!("{}/", clean::identifier(&entry.name)), ""),
-                false => ListRow::new(clean::identifier(&entry.name).into_owned(), ""),
+                true => ListRow::item(entry.name.clone(), format!("{}/", clean::identifier(&entry.name))),
+                false => ListRow::item(entry.name.clone(), clean::identifier(&entry.name).into_owned()),
             })
             .collect();
-        window.update(self.list, |list, _| {
-            list.set_rows(rows);
-            list.select(None);
+        window.update(self.list, |list, cx| {
+            list.set_rows(cx, rows);
+            list.clear_selection();
         });
         window.update(self.scroll, |scroll, cx| scroll.scroll_to(cx, 0));
         let saving = self.saving;
@@ -180,7 +180,7 @@ impl FileDialog {
             }
             // Typing is about the name, not the row.
             Event::Changed(id) if id == self.field => {
-                window.update(self.list, |list, _| list.select(None));
+                window.update(self.list, |list, _| list.clear_selection());
                 self.show_place(window);
                 None
             }

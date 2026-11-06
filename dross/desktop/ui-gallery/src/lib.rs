@@ -86,14 +86,9 @@ pub const SAMPLES: &[&str] = &[
     "line 15",
 ];
 
-/// Typing, as the seat delivers it.
+/// Typing, as the window server delivers it.
 pub fn type_text<B: Backend>(ui: &mut Ui<B>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key {
-            key: Key::Character(c),
-            mods: Mods::default(),
-        });
-    }
+    ui.type_text(text);
 }
 
 /// One named state of the form window. Every platform must reach the same pixels.
@@ -224,7 +219,7 @@ pub fn play<B: Backend>(
     ui.frame()?;
     let shared = core::cell::RefCell::new(&mut ui);
     (scene.run)(&mut Script {
-        keys: &mut |key, mods| shared.borrow_mut().input(Input::Key { key, mods }),
+        keys: &mut |key, mods| shared.borrow_mut().input(Input::press(key, mods)),
         text: &mut |text| type_text(*shared.borrow_mut(), text),
     });
     ui.frame()?;

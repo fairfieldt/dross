@@ -47,10 +47,10 @@ fn opened(locale: &str) -> (Ui<Headless>, Form) {
     (ui, form)
 }
 fn key(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key {
-        key,
-        mods: Mods::default(),
-    });
+    match key {
+        Key::Character(c) => ui.type_text(c.encode_utf8(&mut [0; 4])),
+        _ => ui.input(Input::press(key, Mods::default())),
+    }
 }
 /// Runs until idle and returns every event that came out.
 fn drain(ui: &mut Ui<Headless>) -> Vec<Event> {
@@ -115,10 +115,7 @@ fn tab_visits_controls_in_order_and_wraps() {
             "File name"
         ]
     );
-    ui.input(Input::Key {
-        key: Key::Tab,
-        mods: Mods(Mods::SHIFT),
-    });
+    ui.input(Input::press(Key::Tab, Mods(Mods::SHIFT)));
     assert_eq!(focused_role(&mut ui).unwrap().1, "Save");
 }
 
@@ -335,7 +332,7 @@ fn ctrl_tab_goes_to_the_program_and_leaves_focus_alone() {
     ui.focus(form.save);
     drain(&mut ui);
     let mods = Mods(Mods::CTRL);
-    ui.input(Input::Key { key: Key::Tab, mods });
+    ui.input(Input::press(Key::Tab, mods));
     assert_eq!(drain(&mut ui), [Event::UnhandledKey { key: Key::Tab, mods }]);
     assert_eq!(focused_role(&mut ui).unwrap().0, Role::Button);
     assert_eq!(focused_role(&mut ui).unwrap().1, "Save");
@@ -525,10 +522,7 @@ fn enter_submits_when_asked_and_shift_enter_makes_a_line() {
     ui.frame().unwrap();
     ui.focus(area);
     type_text(&mut ui, "a");
-    ui.input(Input::Key {
-        key: Key::Enter,
-        mods: Mods(Mods::SHIFT),
-    });
+    ui.input(Input::press(Key::Enter, Mods(Mods::SHIFT)));
     type_text(&mut ui, "b");
     drain(&mut ui);
     assert_eq!(ui.get(area).unwrap().text(), "a\nb");
@@ -633,13 +627,10 @@ fn an_input_flood_still_paints() {
     drain(&mut ui);
     let frames = ui.backend().frames;
     for _ in 0..500 {
-        let input = Input::Key {
-            key: Key::Character('x'),
-            mods: Mods::default(),
-        };
-        ui.backend_mut()
-            .pending
-            .push_back(BackendEvent::Input(input));
+        let input = Input::press(Key::Character('x'), Mods::default());
+        let pending = &mut ui.backend_mut().pending;
+        pending.push_back(BackendEvent::Input(input));
+        pending.push_back(BackendEvent::Text("x".into()));
     }
     // The application only ever sees Changed; frames must still go out along the way.
     let mut changes = 0;
@@ -660,14 +651,8 @@ fn events_keep_their_order_with_input() {
     let (mut ui, form) = opened("en");
     ui.focus(form.long);
     drain(&mut ui);
-    let enter = Input::Key {
-        key: Key::Enter,
-        mods: Mods::default(),
-    };
-    let tab = Input::Key {
-        key: Key::Tab,
-        mods: Mods::default(),
-    };
+    let enter = Input::press(Key::Enter, Mods::default());
+    let tab = Input::press(Key::Tab, Mods::default());
     ui.backend_mut()
         .pending
         .push_back(BackendEvent::Input(enter));
@@ -859,7 +844,7 @@ mod controls {
         (ui, area)
     }
     fn ctrl(ui: &mut Ui<Headless>, c: char) {
-        ui.input(Input::Key { key: Key::Character(c), mods: Mods(Mods::CTRL) });
+        ui.input(Input::press(Key::Character(c), Mods(Mods::CTRL)));
     }
 
     #[test]
@@ -1013,44 +998,6 @@ fn events(ui: &mut Ui<Headless>) -> Vec<Event> {
 }
 
 #[test]
-fn a_list_chooses_rows_by_click_and_arrow_but_never_headings() {
-    let mut ui = open("en");
-    let root = ui.root();
-    let list = ui.add(root, List::new());
-    ui.set_flex(list, 1);
-    ui.update(list, |list, _| {
-        list.set_rows(vec![
-            ListRow::heading("Group"),
-            ListRow::new("One", "first"),
-            ListRow::heading("Other group"),
-            ListRow::new("Two", ""),
-        ])
-    });
-    ui.frame().unwrap();
-    let rect = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
-    let click = |ui: &mut Ui<Headless>, y: i32| {
-        let x = rect.x + 20;
-        ui.input(Input::Pointer { x, y, down: true });
-        ui.input(Input::Pointer { x, y, down: false });
-    };
-    // The first row is a heading: choosing it does nothing, but the row below it works.
-    click(&mut ui, rect.y + 4);
-    assert!(events(&mut ui).iter().all(|e| !matches!(e, Event::RowChosen(..))));
-    assert_eq!(ui.get(list).unwrap().selected(), None);
-    click(&mut ui, rect.y + 34);
-    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(id, 1) if *id == list)));
-    // Down skips the next heading and wraps past the first.
-    let press = |ui: &mut Ui<Headless>, key| ui.input(Input::Key { key, mods: Mods::default() });
-    press(&mut ui, Key::Down);
-    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(_, 3))));
-    press(&mut ui, Key::Down);
-    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(_, 1))));
-    // New rows keep a selection still in range.
-    ui.update(list, |list, _| list.set_rows(vec![ListRow::new("Only", "")]));
-    assert_eq!(ui.get(list).unwrap().selected(), None);
-}
-
-#[test]
 fn a_resize_lays_out_again_and_repaints_all_of_it() {
     let mut ui = open("en");
     let root = ui.root();
@@ -1058,7 +1005,7 @@ fn a_resize_lays_out_again_and_repaints_all_of_it() {
     let list = ui.add(root, List::new());
     ui.set_flex(list, 1);
     ui.frame().unwrap();
-    let wide = ui.find(Role::Menu, "").unwrap().rect;
+    let wide = ui.find(Role::List, "").unwrap().rect;
     let tall = ui.get(label).map(|_| ()).is_some();
     assert!(tall);
 
@@ -1079,7 +1026,7 @@ fn a_resize_lays_out_again_and_repaints_all_of_it() {
     // All of the new surface arrived, whatever was there before.
     assert_eq!(ui.backend().pixels.len(), 300 * 400);
     assert_eq!(ui.backend().pixels, ui.canvas().pixels());
-    let narrow = ui.find(Role::Menu, "").unwrap().rect;
+    let narrow = ui.find(Role::List, "").unwrap().rect;
     assert_eq!(narrow.w, 300);
     // The label wraps to more lines, which leaves the list less room than the width change alone.
     assert!(narrow.y > wide.y, "{narrow:?} after {wide:?}");
@@ -1122,11 +1069,11 @@ fn a_long_list_row_is_cut_inside_the_list() {
     let row = ui.add(root, oscar_ui::widgets::Row::new());
     let list = ui.add(row, List::new());
     ui.set_min_size(list, 100, 60);
-    ui.update(list, |list, _| {
-        list.set_rows(vec![ListRow::new("A title much longer than the room this row has", "")])
+    ui.update(list, |list, cx| {
+        list.set_rows(cx, vec![ListRow::item("long", "A title much longer than the room this row has")])
     });
     ui.frame().unwrap();
-    let rect = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::List).unwrap().rect;
     let width = ui.canvas().width() as usize;
     let pixels = ui.canvas().pixels();
     let inked = |x: i32, y: i32| pixels[y as usize * width + x as usize] != ui.theme().face;
@@ -1180,7 +1127,7 @@ fn copy_and_paste_go_through_the_window_server() {
     let field = ui.add(root, TextArea::field().label(m::name()));
     ui.frame().unwrap();
     ui.focus(field);
-    let super_key = |c| Input::Key { key: Key::Character(c), mods: Mods(Mods::SUPER) };
+    let super_key = |c| Input::press(Key::Character(c), Mods(Mods::SUPER));
     ui.input(super_key('v'));
     // It arrives later, as the answer to the request.
     assert_eq!(ui.get(field).unwrap().text(), "");
@@ -1575,7 +1522,8 @@ fn the_file_dialog_sorts_as_the_language_does() {
         let folder = FileEntry { name: "zoo".into(), is_directory: true };
         let entries = vec![file("zebra"), file("Apple"), file("äpple"), folder, file("apple"), file("banana")];
         dialog.show(&mut ui, "", entries);
-        ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().name
+        let list = ui.describe().into_iter().find(|i| i.role == Role::List).unwrap();
+        list.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>().join("\n")
     };
     assert_eq!(listed("en"), "zoo/\napple\nApple\näpple\nbanana\nzebra");
     assert_eq!(listed("sv"), "zoo/\napple\nApple\nbanana\nzebra\näpple");
@@ -1599,7 +1547,7 @@ mod pseudo_locales {
     fn menus_keep_their_access_letters() {
         for locale in ["en", "en-XA", "ar-XB"] {
             let mut ui = menu_window(locale);
-            ui.input(Input::Key { key: Key::Character('f'), mods: Mods(Mods::ALT) });
+            ui.input(Input::press(Key::Character('f'), Mods(Mods::ALT)));
             assert!(ui.describe().iter().any(|i| i.role == Role::Menu), "{locale}: Alt-F opens it");
             key(&mut ui, Key::Character('o'));
             assert_eq!(drain(&mut ui), [Event::Command(2)], "{locale}: O chooses Open");

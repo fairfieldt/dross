@@ -9,8 +9,8 @@ use oscar_desktop::{
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
-    Backend, BackendError, BackendEvent, Cursor, Event, Headless, Info, Input, Key, Mods, Rect, Relation, Role, Ui,
-    UiOptions,
+    Backend, BackendError, BackendEvent, Cursor, Event, Headless, Info, Input, Key, KeyState, Mods, Rect, Relation, Role,
+    Ui, UiOptions,
     widgets::{
         Block, Button, Column, Document, MenuBar, MenuEntry, MenuItem, RichEditor, Ruler, Scroll, Section, Select, Sheet,
         Split, TextArea, open_context_menu,
@@ -79,7 +79,7 @@ fn click<B: Backend>(ui: &mut Ui<B>, x: i32, y: i32) {
     ui.input(Input::Pointer { x, y, down: false });
 }
 fn key<B: Backend>(ui: &mut Ui<B>, key: Key) {
-    ui.input(Input::Key { key, mods: Mods::default() });
+    ui.input(Input::Key { usage: 0, logical: key, state: KeyState::Press, mods: Mods::default() });
 }
 /// How many of these pixels aren't the menu's plain face, so hold text or an edge.
 fn marked(pixels: &[u32]) -> usize {

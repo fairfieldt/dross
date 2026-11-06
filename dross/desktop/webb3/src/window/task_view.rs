@@ -176,7 +176,7 @@ impl TaskPage {
             match ui.update(self.transcript, |document, _| document.take_activated()).flatten() {
                 Some(Activated::Row(key)) => self.use_row(ui, shared, key),
                 Some(Activated::Link(url)) => shared.follow(ui, self.transcript, &url),
-                None => {}
+                Some(Activated::Image(_)) | None => {}
             }
             return true;
         }

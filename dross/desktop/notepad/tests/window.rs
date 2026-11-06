@@ -48,18 +48,10 @@ fn answer(ui: &mut Ui<Headless>, app: &mut Notepad, name: &str) {
     settle(ui, app);
 }
 fn typed(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key {
-            key: Key::Character(c),
-            mods: Mods::default(),
-        });
-    }
+    ui.type_text(text);
 }
 fn ctrl(ui: &mut Ui<Headless>, c: char) {
-    ui.input(Input::Key {
-        key: Key::Character(c),
-        mods: Mods(Mods::CTRL),
-    });
+    ui.input(Input::press(Key::Character(c), Mods(Mods::CTRL)));
 }
 fn document(ui: &mut Ui<Headless>) -> String {
     ui.find(Role::TextField, "Document").unwrap().value
@@ -108,10 +100,7 @@ fn saving_a_new_document_asks_for_a_path() {
         ""
     );
     typed(&mut ui, "note.txt");
-    ui.input(Input::Key {
-        key: Key::Enter,
-        mods: Mods::default(),
-    });
+    ui.input(Input::press(Key::Enter, Mods::default()));
     settle(&mut ui, &mut app);
     assert_eq!(
         app.take_requests(),
@@ -201,14 +190,14 @@ fn unsaved_changes_are_guarded() {
     // Enter means Cancel, so that a stray press loses nothing.
     ctrl(&mut ui, 'n');
     settle(&mut ui, &mut app);
-    ui.dialog_window().unwrap().input(Input::Key { key: Key::Enter, mods: Mods::default() });
+    ui.dialog_window().unwrap().input(Input::press(Key::Enter, Mods::default()));
     settle(&mut ui, &mut app);
     assert!(ui.dialog_window().is_none());
     assert_eq!(document(&mut ui), "precious!");
     // Escape too.
     ctrl(&mut ui, 'n');
     settle(&mut ui, &mut app);
-    ui.dialog_window().unwrap().input(Input::Key { key: Key::Escape, mods: Mods::default() });
+    ui.dialog_window().unwrap().input(Input::press(Key::Escape, Mods::default()));
     settle(&mut ui, &mut app);
     assert_eq!(document(&mut ui), "precious!");
     // Discard goes ahead.
@@ -328,7 +317,7 @@ fn undo_line(ui: &mut Ui<Headless>) -> oscar_ui::Item {
     ui.input(Input::Pointer { x, y, down: false });
     ui.frame().unwrap();
     let menu = ui.describe().into_iter().find(|i| i.role == Role::Menu).expect("Edit menu");
-    ui.input(Input::Key { key: Key::Escape, mods: Mods::default() });
+    ui.input(Input::press(Key::Escape, Mods::default()));
     menu.items.iter().find(|i| i.name == "Undo").cloned().unwrap()
 }
 

@@ -26,7 +26,7 @@ Japanese or Chinese input method. The design leaves room for each of these.
 | Fonts | Proportional, shaped, with fallback across scripts, through `oscar-text` | More regional CJK faces |
 | Text widths | Measured layout | |
 | Controls | See [Controls](#controls) | The rest of the baseline |
-| Keyboard | One US table in usbd; one `char` per key; no key releases in `Key` | Layouts, dead keys, composition, multi-scalar text |
+| Keyboard | Seats report physical keys; layouts, dead keys, composition and multi-scalar text in the window server | A real input method, Apple keyboards behind a hub |
 | Pointer | Both buttons and the wheel; touch arrives as the pointer; controls name the cursor | Enter and leave, gestures |
 | Windows | Resizable by the user if the program says so; 8 Mi pixels in all on either server; more windows through `open_another`, and related and modal ones through `Ui::open_child`; popups past the window, or drawn inside it where they can't be | Programs asking for a size |
 | Clipboard | UTF-8 text between programs, up to 1 MiB | Other types |
@@ -129,13 +129,15 @@ trait Widget: Any {
     fn paint(&self, cx: &mut PaintCx) {}
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled { Handled::No }
     fn semantics(&self) -> Semantics { .. }
-    // And focusable, tab_only, wants_tab, baseline, timer, action, anchor_at, anchor_y,
-    // default_role, tooltip, access_key and cursor, each with a default.
+    // And laid_out, focusable, tab_only, wants_tab, text_input, baseline, timer, action, anchor_at, anchor_y,
+    // default_role, tooltip, tooltip_at, access_key and cursor, each with a default.
 }
 ```
 
 A control that's hidden, or inside something hidden, takes no input: no focus, no default action
-and no access letter. A stack's other pages are hidden by having no room. The same goes for a
+and no access letter. A stack's other pages are hidden by having no room. `Ui::set_visible` hides
+any control: it isn't measured, what's beside it closes up with its gap, and it keeps its state,
+such as its text and where it's scrolled to. The same goes for a
 disabled control and everything inside it, which also draws disabled. When what has focus becomes
 either, focus goes to the first control that can take it in what's nearest around it.
 
@@ -208,28 +210,29 @@ and semantics.
 |---|---|
 | `Label` | Wraps or truncates; optional selection |
 | `Image`, `IconView` | A `Picture` scaled to fit, never enlarged, optionally clickable; an `Icon` mask in a theme color, with a `mirrors` flag for directional ones |
-| `Button` | Default and cancel roles; Enter and Escape in dialogs |
+| `Button` | Default and cancel roles; Enter and Escape in dialogs. `Button::link` is underlined text in the link color, with the same keys |
 | `Checkbox` | Includes the mixed state; a detail line beneath the label |
 | `RadioGroup` | Arrow keys move within the group |
-| `TextField` | Single line; content type; secret variant |
-| `TextArea` | Multi-line; per-paragraph layout |
+| `TextField` | Single line; content type; `TextArea::secret` draws a mask per grapheme, never shapes the text, refuses copy and cut and keeps no history |
+| `TextArea` | Multi-line; per-paragraph layout. Placeholder; read-only; `paste_to_program` raises `Event::Pasted` instead of inserting; `selection` and `replace`, one step to undo, in bytes |
 | `NumberField` | Accepts the locale's digits and separators; stores a whole number, not a string |
-| `Select` | Closed list in a popup; type-ahead, folding case until there's a collator |
+| `Select` | Closed list in a popup; type-ahead, folding case until there's a collator. Options can be replaced while it runs, and the choice stays by its text. Options can be disabled. Placeholder, and a width between limits |
 | `Slider` | A whole number; value goes with reading direction |
 | `ProgressBar` | Determinate and indeterminate, which moves only while it's drawn |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
-| `List` | Virtualized; single and multiple selection; type-ahead |
-| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons |
+| `List` | Flat rows with kinds, depth, marks, trailing text, badges, colored detail and tooltips, which a program replaces whenever it likes. Keys say which row is which, so selection, scroll position and shaping follow them. Only rows that show are shaped. Type-ahead. Multiple selection isn't built |
+| `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons. Says where a section is and what's at the top of the view, and goes back to either. A change to one section shapes only what changed |
 | `Menu`, `MenuBar`, `MenuButton`, context menu | Popups; items can be disabled and checked, and open submenus to the side; a bar changes by command through `Ui::update`; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
 | `Ruler` | Inches over a page, with margin markers to drag or move from the keyboard |
 | `Grid` | A form's rows and columns: columns as wide as what's in them, which line up and mirror, and rows on a baseline |
 | `Tabs`, `Group`, `Split`, `Separator` | Containers. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, and the program can read and set where it is |
-| Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
+| `Row::wrap` | Children flow onto more lines, as tall as that makes it at the width it's given. Mirrors |
+| Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one, `Label` and `Select` can, and each `List` row can, through `Widget::tooltip_at` |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order. See [Dialogs](#dialogs) |
 
-Not built yet: a secret `TextField`. `TextArea` covers `TextField`
+`TextArea` covers `TextField`
 and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it. A toolbar stays out of tab order, as what's being edited keeps the keyboard, so
 everything on it must also be in a menu.
@@ -551,6 +554,15 @@ controls and a test composer are, so one can be added without changing applicati
 Until then a Japanese interface displays fully, but typing Japanese needs an input method
 that doesn't exist yet.
 
+The composer runs in the window server, after the layout, and only while the focused window's
+`TextState` says its control takes composition. `core/src/composer.rs` is the test one: it turns a
+few romaji syllables into kana, with Space or Enter committing and Escape cancelling. While composing,
+a `TextArea` or `RichEditor` shows the text at the caret, each segment underlined, and its own text
+hasn't changed: there's no `Event::Changed` and nothing to undo until the commit, which arrives as
+`Text`, as typing does. A composition over a selection gives the selection back if it's cancelled.
+A press in the control or focus leaving keeps what's composed, and tells the server through
+`TextState`; so does a popup opening. The window losing focus commits from the server's side.
+
 ### Testing without translators
 
 `msgc` generates two pseudo-locales from English:
@@ -583,9 +595,9 @@ independent of the transition.
 | More windows | Spelling and the like | Done. `Message::Connect`, with a channel, makes a new connection for another window of the program, which can open centered over the one asking: `WindowBackend::open_another` |
 | Related windows | `Dialog`, `Alert`, `FileDialog`, tools | Done. `Message::ConnectChild { modal, over }`, with a channel, makes a new connection whose windows are children of the window it names. The server checks that the sender owns that window, and no other message makes a relation, so a client can't relate another's windows, and a child is always newer than its parent, so there's no cycle. A child stays above its parent, the family comes forward together, and a child closes with its parent, or the parent's client. With a modal child the parent hears no input: a press on it brings the child forward. A press under way when one opens still finishes. Children open centered over the parent unless `over` is false, on the screen, and one too large for the screen is made smaller. `Relation` in the toolkit |
 | Popups | `Menu`, `Select` | Done. See below |
-| Keys | All text input, shortcuts | `Key { usage, logical, state: press/repeat/release, mods }`. Adds Super, Caps Lock, function keys and keypad |
-| Text | All text input | `Text { utf8 }` commits. One key can produce several scalars, or none |
-| Composition | `TextField`, `TextArea` | `Preedit { utf8, cursor, segments }`. Client sends `TextState { enabled, content_type, caret_rect }`. Password and number types are hints to the input method |
+| Keys | All text input, shortcuts | Done. `Key { usage, logical, state: press/repeat/release, mods }`, with Super, Caps Lock, Insert, the menu key, F1 to F24, the keypad and the mouse's back and forward buttons. A seat sends `SeatKey { usage, state, modifiers }` and the window server makes it into `Key`. A control or a program hears a press or a repeat, `Cx::key_repeat` or `Ui::key_repeat` says which, and nothing hears a release yet, so nothing fires twice. Keys no control wants, shortcuts and function keys included, reach `Event::UnhandledKey`, past a `TextArea` too |
+| Text | All text input | Done. `Text { utf8 }` commits, right after the `Key` that typed it. One key can produce several scalars, or none. A plain character's `Key` goes no further than a popup or the access letters, and a popup that took it eats its text |
+| Composition | `TextField`, `TextArea` | Done. `Preedit { utf8, cursor, segments }`. Client sends `TextState { enabled, content_type, caret_rect }`, physical pixels on the window, through `Widget::text_input`. Password and number types are hints to the input method, and the test composer doesn't compose them |
 | Pointer | `List`, `Scroll`, context menus | The other button done: usbd sends `SecondaryPress` on its press, and it goes to the window under the pointer, raising it, then to the control there and what's around it. Wheel done: usbd reads a mouse's report descriptor (`core/src/hid.rs`) and uses its report format, or the boot format if it can't describe it. The wheel goes to the window under the pointer, then to the control there and what's around it. Enter and leave to come |
 | Cursor | `TextField`, `Split` | Done. `SetCursor` names a shape, arrow, I-beam, hand or a resize, and the server draws it over that window's content. `Widget::cursor` says which, and `Ui` follows the pointer and sends changes |
 | Titles | All windows | See below |
@@ -595,8 +607,12 @@ independent of the transition.
 | Connections | Launching apps | A launcher holding the program images hands windowd new connections over a private channel (`launcher/`). A session capability through the service directory can follow |
 
 **Keyboard layouts** belong to a small data-driven layer between seat and windowd: per-layout
-tables by modifier level, and dead-key sequences. usbd reports physical usages only and
-stops holding the US table. Shortcuts match the logical key, then fall back to the
+tables by modifier level, and dead-key sequences, in `core/src/keyboard.rs` and `layouts.rs`. Adding
+a layout means adding a table there. Every seat reports physical usages only: usbd, virtiod, the
+serial seat, and the host. The `layout` bootstrap value names the session's layouts, separated by
+commas: `us` by default, `us-intl`, `ar` and `test-composer`. Super-Shift-Space goes on to the next.
+Caps Lock and Num Lock live here, so their lights on the keyboard don't follow them yet.
+Shortcuts match the logical key, then fall back to the
 Latin layer of the same physical key, so Super-C still works on a Russian layout.
 
 **Titles.** Windowd draws decorations, but it shouldn't contain the text stack: it has no
@@ -650,6 +666,8 @@ OS. It leaves Ctrl for the terminal, which must pass Ctrl-C through, and Alt for
 that use it as a level modifier. It also means one shortcut set works in the terminal
 and everywhere else. Text controls also accept Ctrl-C, Ctrl-V, Ctrl-X, Ctrl-A and
 Ctrl-Z, because this is what PC keyboards teach, except where the widget is a terminal.
+Ctrl moves the caret by words. Alt with an arrow, Home or End is left for the program, as Back and
+Forward are in a browser.
 
 ## Testing
 
@@ -673,7 +691,7 @@ Each phase ends in something usable and removes what it replaces.
 |---|---|---|
 | 1. Text | `oscar-text`, fonts as `Memory`, glyph cache, `.notdef`; skrifa with zeno chosen over swash | Done 2026-11-03. Corpus goldens, including Arabic and Japanese, match on host, QEMU and Mac Pro; Japanese selects the JP face; layout fuzz is clean; numbers above measured on dross |
 | 2. Core | `oscar-ui` tree, layout, painter, events, semantics, theme; message catalogs; `Label`, `Button`, `Row`, `Column`, `Frame`, `Scroll`, `TextArea` on the existing key events | Done 2026-11-03. `oscar-chat-gui`'s window ported, with mixed-script chat rendering correctly; goldens match on host, QEMU and Mac Pro; `chars().count()` gone from it |
-| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Part done: pointer, wheel, clipboard and undo. Done when editing passes in mixed directions; an Arabic layout, US dead keys and a test composer work end to end; Apple keyboards work if the hub work is done |
+| 3. Input | OSCR v2 keys, text, composition, pointer, clipboard; layouts and dead keys; undo in `TextArea` | Done on the host and in QEMU through the USB seat (`ui-gallery/tests/input.rs`, `ui-native/test-qemu.py --keyboard`), except that Apple keyboards work only once the hub work is done, and that it hasn't been on hardware |
 | 4. Windows | Resize, popups, cursors, budgets, title masks, connections | Built, with related and modal windows, and tested in QEMU on the CPU server. Done when popups, cursors and title masks work on hardware |
 | 5. Intl | `oscar-intl`, `msgc`, pseudo-locales, RTL mirroring, windowd direction flag | Part done: catalogs, plurals, numbers, dates, sorting, case mapping, pseudo-locales, goldens of the controls that exist in `en-XA` and `ar-XB`, their mirroring and the direction flag. Done when there are Arabic and Japanese catalogs, and the chat window is localized in both |
 | 6. Baseline complete | Remaining controls; Trash and the terminal chrome ported; `ui.rs` deleted | Part done: Trash and the terminal chrome are on the toolkit (`trash/`), and `ui.rs` is gone. Done when one demo application uses every control, driven by tests on hardware |

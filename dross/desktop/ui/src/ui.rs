@@ -1,7 +1,8 @@
 //! The window: the tree, the frame cycle and input routing.
 use crate::{
     Action, AnyId, Backend, BackendError, BackendEvent, Container, Cursor, Handled, Headless, Id, Input,
-    InputEvent, Item, Key, Mods, PaintCx, Proposal, Rect, Relation, Role, Size, State, Theme, Widget,
+    InputEvent, Item, Key, KeyState, Mods, PaintCx, Preedit, Proposal, Rect, Relation, Role, Size, State,
+    TextState, Theme, Widget,
     dialog::Held,
     tree::{self, Tree},
     widget::{Cx, DefaultRole, Shared, merge_damage},
@@ -11,6 +12,7 @@ use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
 use core::any::Any;
 use oscar_desktop::{
     canvas::Canvas,
+    keyboard::latin_fallback,
     protocol::{MAX_TITLE, MAX_TITLE_MASK_HEIGHT, MAX_TITLE_MASK_WIDTH},
 };
 use oscar_intl::{Dir, Intl, Msg};
@@ -25,21 +27,31 @@ pub enum Event {
     Changed(AnyId),
     /// Enter in a text control that asks for it.
     Submitted(AnyId),
+    /// A paste in a text control that gives them to the program: `TextArea::take_pasted`.
+    Pasted(AnyId),
+    /// A control asked about with `Ui::report_focus` took keyboard focus, or lost it to another in
+    /// this window. A window losing focus is `WindowFocus`.
+    FocusChanged(AnyId, bool),
     /// A tab bar's tab was chosen.
     TabSelected(AnyId, usize),
     /// A tab bar's close box was used.
     TabClosed(AnyId, usize),
     /// A tab bar's new-tab button was used.
     TabAdded(AnyId),
-    /// A list's or a select's row was chosen, by click or by an arrow key.
+    /// A list's or a select's row was chosen, by click or by a key. The index is right when this is
+    /// read: a list's waiting events follow their rows when the rows are replaced.
     RowChosen(AnyId, usize),
-    /// A list's row was double-clicked, after the `RowChosen` of its first click.
+    /// A list's row was used: double-clicked after the `RowChosen` of its first click, or Enter was
+    /// pressed on it, or an `Action` row was clicked.
     RowActivated(AnyId, usize),
+    /// A list's disclosure row asks to open or close. The program replaces its rows to do that.
+    RowToggled(AnyId, usize),
     /// The caret or selection moved in a rich editor.
     Selected(AnyId),
-    /// The other mouse button was pressed on a rich editor, at this point in it.
+    /// The other mouse button was pressed on a control, at this point in it: on this row, in a list.
     ContextMenu {
         id: AnyId,
+        row: Option<usize>,
         x: i32,
         y: i32,
     },
@@ -50,7 +62,9 @@ pub enum Event {
     },
     /// A menu item's command number.
     Command(u32),
-    /// A key no control wanted, such as Page Up in a window whose list lacks focus.
+    /// A key no control wanted, such as Page Up in a window whose list lacks focus. With Ctrl, Super or Alt on a layout
+    /// that isn't Latin, the Latin key on the same physical key. A plain character comes once no control wanted what it
+    /// typed. See [`Ui::key_repeat`] and [`Ui::retype_in`].
     UnhandledKey {
         key: Key,
         mods: Mods,
@@ -88,7 +102,8 @@ pub struct Info {
     /// Whether it and everything around it are enabled.
     pub enabled: bool,
     pub focused: bool,
-    /// Whether it and everything around it have room. A stack's other pages don't.
+    /// Whether it and everything around it have room. A stack's other pages don't, nor does what
+    /// `Ui::set_visible` hid.
     pub shown: bool,
     /// In window coordinates.
     pub rect: Rect,
@@ -112,9 +127,17 @@ pub struct Ui<B: Backend> {
     width: u32,
     height: u32,
     /// The control with a tooltip that the pointer is resting on, and when to show it.
-    hover: Option<AnyId>,
+    hover: Option<Hover>,
     tip_at: Option<u64>,
     tip: Option<Tip>,
+    /// The press whose text is on its way.
+    typed: Option<(Key, Mods)>,
+    /// A popup took that press, so its text is for nobody.
+    eat_text: bool,
+    /// The last `Event::UnhandledKey`, and what it typed.
+    unhandled: Option<(Key, Mods, String)>,
+    /// What the backend last heard.
+    text_state: TextState,
     /// Dialogs open over this window, which its `wait` serves.
     pub(crate) dialogs: Vec<Held<B>>,
     pub(crate) next_dialog: u32,
@@ -145,6 +168,15 @@ enum PopupSurface {
     /// No answer yet. The keyboard can already work the popup. `widened` says it's been asked for again.
     Asked { widened: bool },
     Placed { canvas: Canvas, damage: Vec<Rect> },
+}
+
+/// What the pointer is resting on that has something to say.
+#[derive(PartialEq, Eq)]
+struct Hover {
+    id: AnyId,
+    text: String,
+    /// The part it's about, relative to the control.
+    part: Rect,
 }
 
 /// A tooltip showing. It's only drawn: it takes no input, and anything the user does removes it.
@@ -193,6 +225,9 @@ impl Ui<Headless> {
         Ok(window)
     }
 }
+/// A list shapes rows only as they show, which can change its height and so what shows. Each round
+/// has only the rows it brought into view to shape, so this is more than it needs.
+const LAYOUT_ROUNDS: usize = 8;
 
 impl<B: Backend> Ui<B> {
     pub fn open(backend: B, options: UiOptions) -> Result<Self, BackendError> {
@@ -243,6 +278,8 @@ impl<B: Backend> Ui<B> {
                 copied: None,
                 paste_for: None,
                 paste_asked: false,
+                key_repeat: false,
+                composition_ended: false,
                 overlay: None,
                 popup_room: None,
                 open_overlay: None,
@@ -267,6 +304,10 @@ impl<B: Backend> Ui<B> {
             cursor: Cursor::Arrow,
             sent_cursor: Cursor::Arrow,
             title: Title::default(),
+            typed: None,
+            eat_text: false,
+            unhandled: None,
+            text_state: TextState::default(),
             dialogs: Vec::new(),
             next_dialog: 0,
         };
@@ -497,6 +538,47 @@ impl<B: Backend> Ui<B> {
         self.shared.add_damage(Rect::new(x, y, rect.w, rect.h));
     }
 
+    /// Hides a control or shows it again. Hidden, it and what's inside it take no room and no input,
+    /// and what's beside it closes up. It keeps its state, such as its text and where it's scrolled to.
+    pub fn set_visible(&mut self, id: impl Into<AnyId>, visible: bool) {
+        let id = id.into();
+        if !self.tree.valid(id) {
+            if let Some(window) = self.dialog_with(id) {
+                window.set_visible(id, visible);
+            }
+            return;
+        }
+        if id.index == self.root || self.tree.nodes[id.index as usize].visible == visible {
+            return;
+        }
+        damage_node(&self.tree, &mut self.shared, id.index);
+        let node = &mut self.tree.nodes[id.index as usize];
+        node.visible = visible;
+        (node.rect.w, node.rect.h) = (0, 0);
+        self.tree.invalidate(id.index);
+        self.shared.needs_layout = true;
+        if !visible {
+            if self.shared.capture.is_some_and(|c| !usable(&self.tree, c)) {
+                self.shared.capture = None;
+            }
+            if self.hover.as_ref().is_some_and(|h| self.tree.valid(h.id) && !shown_all_around(&self.tree, h.id.index)) {
+                self.hover = None;
+                self.quiet_tip();
+            }
+            self.settle_focus();
+        }
+    }
+
+    /// Raises `Event::FocusChanged` when this control takes keyboard focus or loses it.
+    pub fn report_focus(&mut self, id: impl Into<AnyId>) {
+        let id = id.into();
+        if self.tree.valid(id) {
+            self.tree.nodes[id.index as usize].reports_focus = true;
+        } else if let Some(window) = self.dialog_with(id) {
+            window.report_focus(id);
+        }
+    }
+
     /// Moves focus here, if the control can take it now, here or in a dialog open over this window. Changes
     /// already made count, such as a stack showing the page it's on.
     pub fn focus(&mut self, id: impl Into<AnyId>) {
@@ -605,6 +687,7 @@ impl<B: Backend> Ui<B> {
         let text = self.backend.take_clipboard();
         if let Some(id) = self.shared.paste_for.take()
             && self.tree.valid(id)
+            && usable(&self.tree, id.index)
             && !text.is_empty()
         {
             dispatch(&mut self.tree, &mut self.shared, id.index, &InputEvent::Paste(&text));
@@ -626,6 +709,14 @@ impl<B: Backend> Ui<B> {
                 BackendEvent::Input(input) => {
                     self.since_frame = self.since_frame.saturating_add(1);
                     self.input(input);
+                }
+                BackendEvent::Text(text) => {
+                    self.since_frame = self.since_frame.saturating_add(1);
+                    self.text(&text);
+                }
+                BackendEvent::Preedit(preedit) => {
+                    self.since_frame = self.since_frame.saturating_add(1);
+                    self.preedit(&preedit);
                 }
                 BackendEvent::Focus(focused) => {
                     self.quiet_tip();
@@ -691,21 +782,30 @@ impl<B: Backend> Ui<B> {
         self.hide_tip();
     }
 
-    /// Notes what the pointer is over now. A tooltip belongs to one control.
+    /// What's under this point that has something to say.
+    fn hover_at(&self, x: i32, y: i32) -> Option<Hover> {
+        let index = hit(&self.tree, self.root, x, y)?;
+        let node = &self.tree.nodes[index as usize];
+        let widget = node.widget.as_ref()?;
+        let (ox, oy) = self.tree.origin(index);
+        let whole = Rect::new(0, 0, node.rect.w, node.rect.h);
+        let (text, part) = widget
+            .tooltip_at(x.saturating_sub(ox), y.saturating_sub(oy))
+            .or_else(|| widget.tooltip().map(|text| (text, whole)))?;
+        Some(Hover { id: self.tree.any_id(index), text: String::from(text), part })
+    }
+
+    /// Notes what the pointer is over now. A tooltip belongs to one control, or one part of it.
     fn track_hover(&mut self, x: i32, y: i32) {
-        let over = hit(&self.tree, self.root, x, y)
-            .filter(|_| self.shared.overlay.is_none() && self.shared.capture.is_none())
-            .filter(|index| {
-                self.tree.nodes[*index as usize]
-                    .widget
-                    .as_ref()
-                    .is_some_and(|w| w.tooltip().is_some())
-            })
-            .map(|index| self.tree.any_id(index));
+        let over = if self.shared.overlay.is_none() && self.shared.capture.is_none() {
+            self.hover_at(x, y)
+        } else {
+            None
+        };
         if over != self.hover {
+            self.tip_at = over.as_ref().map(|_| self.backend.now().saturating_add(TIP_DELAY));
             self.hover = over;
             self.hide_tip();
-            self.tip_at = over.map(|_| self.backend.now().saturating_add(TIP_DELAY));
         }
     }
 
@@ -721,16 +821,14 @@ impl<B: Backend> Ui<B> {
     }
 
     fn show_tip(&mut self) {
-        let Some(id) = self.hover.filter(|id| self.tree.valid(*id)) else {
-            return;
-        };
         if self.shared.overlay.is_some() {
             return;
         }
-        let text = match self.tree.nodes[id.index as usize].widget.as_ref().and_then(|w| w.tooltip()) {
-            Some(text) => String::from(text),
-            None => return,
+        // As things are now, since they may have changed while the pointer rested.
+        let Some(hover) = self.hover_at(self.pointer.0, self.pointer.1) else {
+            return;
         };
+        let text = String::from(clean::display(&hover.text));
         let scale = self.shared.scale;
         let rtl = self.shared.intl.direction() == oscar_intl::Dir::Rtl;
         let style = oscar_text::Style {
@@ -742,9 +840,10 @@ impl<B: Backend> Ui<B> {
         let layout = self.shared.text.layout(&text, &style, None);
         let width = layout.width().div_ceil(scale) + TIP_PAD_X * 2;
         let height = layout.height().div_ceil(scale) + TIP_PAD_Y * 2;
-        // Below the control and from its starting side, kept on screen.
-        let (x, y) = self.tree.origin(id.index);
-        let control = self.tree.nodes[id.index as usize].rect;
+        // Below the control or the part of it, and from its starting side, kept on screen.
+        let (x, y) = self.tree.origin(hover.id.index);
+        let (x, y) = (x + hover.part.x, y + hover.part.y);
+        let control = hover.part;
         let below = y + control.h as i32 + 2;
         let tip_y = if below + height as i32 <= self.height as i32 {
             below
@@ -928,6 +1027,7 @@ impl<B: Backend> Ui<B> {
         if self.shared.needs_layout {
             self.layout();
         }
+        self.send_text_state()?;
         self.settle_overlay();
         if self.cursor != self.sent_cursor {
             self.sent_cursor = self.cursor;
@@ -1008,21 +1108,81 @@ impl<B: Backend> Ui<B> {
         result
     }
 
+    /// Tells the backend what the focused control wants from the keyboard, if that's changed. An open popup takes the
+    /// keyboard, so nothing is composed under it.
+    fn send_text_state(&mut self) -> Result<(), BackendError> {
+        let popup = self.shared.overlay.is_some() || self.shared.open_overlay.is_some();
+        let wanted = self.shared.focus.filter(|_| !popup).and_then(|focus| {
+            let input = self.tree.nodes[focus as usize].widget.as_ref()?.text_input()?;
+            Some((focus, input))
+        });
+        let state = wanted.map_or(TextState::default(), |(focus, input)| {
+            let (x, y) = self.tree.origin(focus);
+            let scale = self.shared.scale;
+            let caret = input.caret;
+            TextState {
+                enabled: true,
+                content_type: input.content_type,
+                caret_rect: Rect::new(
+                    x.saturating_add(caret.x).saturating_mul(scale as i32),
+                    y.saturating_add(caret.y).saturating_mul(scale as i32),
+                    caret.w.saturating_mul(scale),
+                    caret.h.saturating_mul(scale),
+                ),
+            }
+        });
+        // Off and on again ends what the input method thinks is being composed.
+        if core::mem::take(&mut self.shared.composition_ended) && self.text_state.enabled {
+            self.text_state = TextState::default();
+            self.backend.set_text_state(self.text_state)?;
+        }
+        if state != self.text_state {
+            self.text_state = state;
+            self.backend.set_text_state(state)?;
+        }
+        Ok(())
+    }
+
     fn layout(&mut self) {
-        self.shared.needs_layout = false;
         let proposal = Proposal {
             width: Some(self.width),
             height: Some(self.height),
         };
-        measure_node(&mut self.tree, &mut self.shared, self.root, proposal);
-        arrange_node(
-            &mut self.tree,
-            &mut self.shared,
-            self.root,
-            Rect::new(0, 0, self.width, self.height),
-        );
+        for _ in 0..LAYOUT_ROUNDS {
+            self.shared.needs_layout = false;
+            measure_node(&mut self.tree, &mut self.shared, self.root, proposal);
+            arrange_node(
+                &mut self.tree,
+                &mut self.shared,
+                self.root,
+                Rect::new(0, 0, self.width, self.height),
+            );
+            self.tell_laid_out();
+            if !self.shared.needs_layout {
+                break;
+            }
+        }
         self.settle_focus();
         self.track_cursor();
+    }
+
+    fn tell_laid_out(&mut self) {
+        for index in 0..self.tree.nodes.len() {
+            let node = &mut self.tree.nodes[index];
+            if !node.live {
+                continue;
+            }
+            let Some(mut widget) = node.widget.take() else {
+                continue;
+            };
+            let mut cx = Cx {
+                tree: &mut self.tree,
+                shared: &mut self.shared,
+                node: index as u32,
+            };
+            widget.laid_out(&mut cx);
+            self.tree.nodes[index].widget = Some(widget);
+        }
     }
 
     /// When what has focus is hidden or disabled, focus goes to the first control that can take
@@ -1092,8 +1252,83 @@ impl<B: Backend> Ui<B> {
             Input::Pointer { x, y, down } => self.pointer(x, y, down),
             Input::Wheel { x, y, delta } => self.wheel(x, y, delta),
             Input::SecondaryPress { x, y } => self.secondary(x, y),
-            Input::Key { key, mods } => self.key(key, mods),
-            Input::KeyboardState { .. } | Input::Gamepad { .. } => {}
+            Input::Key {
+                usage,
+                logical,
+                state,
+                mods,
+            } => self.key(usage, logical, state, mods),
+            Input::SeatKey { .. } | Input::KeyboardState { .. } | Input::Gamepad { .. } => {}
+        }
+    }
+
+    /// Routes text the user typed. Public so that tests and synthetic input follow the same path as real input. A key
+    /// that typed it may have been taken already, by a popup.
+    pub fn text(&mut self, text: &str) {
+        self.quiet_tip();
+        let typed = self.typed.take();
+        if core::mem::take(&mut self.eat_text) || self.shared.overlay.is_some() {
+            return;
+        }
+        // Text bubbles as keys do.
+        let mut at = self.shared.focus;
+        while let Some(index) = at {
+            if dispatch_text(&mut self.tree, &mut self.shared, index, text) == Handled::Yes {
+                self.settle_overlay();
+                return;
+            }
+            at = self.tree.nodes[index as usize].parent;
+        }
+        if let Some((key, mods)) = typed {
+            self.unhandled = Some((key, mods, String::from(text)));
+            self.shared.events.push_back(Event::UnhandledKey { key, mods });
+        }
+        self.settle_overlay();
+    }
+
+    /// Routes what the user is composing, as `text` does, to what has focus.
+    pub fn preedit(&mut self, preedit: &Preedit) {
+        if let Some(focus) = self.shared.focus {
+            dispatch(&mut self.tree, &mut self.shared, focus, &InputEvent::Preedit(preedit));
+        }
+    }
+
+    /// Types this as the window server delivers typing: for each scalar, its key's press, its text and the release.
+    /// For tests and synthetic input.
+    // One key per scalar is what's being imitated.
+    #[allow(clippy::disallowed_methods)]
+    pub fn type_text(&mut self, text: &str) {
+        for scalar in text.chars() {
+            let logical = Key::Character(scalar);
+            self.input(Input::press(logical, Mods::default()));
+            let mut one = [0; 4];
+            self.text(scalar.encode_utf8(&mut one));
+            self.input(Input::Key {
+                usage: 0,
+                logical,
+                state: KeyState::Release,
+                mods: Mods::default(),
+            });
+        }
+    }
+
+    /// Whether the key of the event being answered is a repeat, as its `Event::UnhandledKey` doesn't say.
+    pub fn key_repeat(&self) -> bool {
+        self.shared.key_repeat
+    }
+
+    /// Gives this control focus and the key of the last `Event::UnhandledKey`, for a window where typing goes to one
+    /// control wherever focus was left. If it had focus already, it's had its chance.
+    pub fn retype_in(&mut self, id: impl Into<AnyId>) {
+        let id = id.into();
+        if self.shared.focus == Some(id.index) && self.tree.valid(id) {
+            return;
+        }
+        self.focus(id);
+        match self.unhandled.take() {
+            Some((_, _, text)) if !text.is_empty() => self.text(&text),
+            Some((key, mods, _)) => self.input(Input::press(key, mods)),
+            None => {}
         }
     }
 
@@ -1103,6 +1338,9 @@ impl<B: Backend> Ui<B> {
             self.close_overlay();
         }
         if let Some((widget, anchor)) = self.shared.open_overlay.take() {
+            if let Some(focus) = self.shared.focus {
+                dispatch(&mut self.tree, &mut self.shared, focus, &InputEvent::EndComposition);
+            }
             // Asking again replaces a popup on its own surface, which needs no new input from the user, as when a
             // submenu opens under the pointer.
             if self.popup.is_some() {
@@ -1323,6 +1561,10 @@ impl<B: Backend> Ui<B> {
         if core::mem::take(&mut self.overlay_press) && !down {
             return;
         }
+        // A press goes to what's there now, not what was before the program last changed things.
+        if down && !was_down && self.shared.needs_layout {
+            self.layout();
+        }
         let target = self
             .shared
             .capture
@@ -1412,6 +1654,9 @@ impl<B: Backend> Ui<B> {
             self.close_overlay();
             return;
         }
+        if self.shared.needs_layout {
+            self.layout();
+        }
         let scale = self.shared.scale as i32;
         let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
         let mut at = hit(&self.tree, self.root, x, y);
@@ -1435,12 +1680,51 @@ impl<B: Backend> Ui<B> {
         self.settle_overlay();
     }
 
-    fn key(&mut self, key: Key, mods: Mods) {
-        self.quiet_tip();
-        // An open popup takes the keyboard.
-        if let Some(overlay) = self.shared.overlay {
+    /// Offers a key to what has focus, then what's around it.
+    fn offer_key(&mut self, key: Key, mods: Mods) -> Handled {
+        let mut at = self.shared.focus;
+        while let Some(index) = at {
             let event = InputEvent::Key { key, mods };
-            let handled = dispatch(&mut self.tree, &mut self.shared, overlay, &event);
+            if dispatch(&mut self.tree, &mut self.shared, index, &event) == Handled::Yes {
+                return Handled::Yes;
+            }
+            at = self.tree.nodes[index as usize].parent;
+        }
+        Handled::No
+    }
+
+    /// Offers an access letter to every control the user could use.
+    fn offer_access_key(&mut self, c: char) -> Handled {
+        let letter = c.to_lowercase().next().unwrap_or(c);
+        let reachable = self.all().into_iter().filter(|index| usable(&self.tree, *index));
+        for index in reachable.collect::<Vec<u32>>() {
+            if access_key(&mut self.tree, &mut self.shared, index, letter) == Handled::Yes {
+                return Handled::Yes;
+            }
+        }
+        Handled::No
+    }
+
+    fn key(&mut self, usage: u8, key: Key, state: KeyState, mods: Mods) {
+        // Nothing here listens for a key coming up.
+        if state == KeyState::Release {
+            return;
+        }
+        self.quiet_tip();
+        self.shared.key_repeat = state == KeyState::Repeat;
+        self.typed = None;
+        self.eat_text = false;
+        let plain = !mods.shortcut() && !mods.has(Mods::ALT);
+        let typing = plain && matches!(key, Key::Character(_));
+        let latin = latin_fallback(usage, key, mods);
+        // An open popup takes the keyboard, and what a key types goes nowhere.
+        if let Some(overlay) = self.shared.overlay {
+            self.eat_text = typing;
+            let mut handled = dispatch(&mut self.tree, &mut self.shared, overlay, &InputEvent::Key { key, mods });
+            if let (Handled::No, Some(latin)) = (handled, latin) {
+                let event = InputEvent::Key { key: latin, mods };
+                handled = dispatch(&mut self.tree, &mut self.shared, overlay, &event);
+            }
             if handled == Handled::No && key == Key::Escape {
                 self.close_overlay();
             }
@@ -1448,13 +1732,13 @@ impl<B: Backend> Ui<B> {
             return;
         }
         if let (Key::Character(c), true) = (key, mods.has(Mods::ALT)) {
-            let letter = c.to_lowercase().next().unwrap_or(c);
-            let reachable = self.all().into_iter().filter(|index| usable(&self.tree, *index));
-            for index in reachable.collect::<Vec<u32>>() {
-                if access_key(&mut self.tree, &mut self.shared, index, letter) == Handled::Yes {
-                    self.settle_overlay();
-                    return;
-                }
+            let mut handled = self.offer_access_key(c);
+            if let (Handled::No, Some(Key::Character(c))) = (handled, latin) {
+                handled = self.offer_access_key(c);
+            }
+            if handled == Handled::Yes {
+                self.settle_overlay();
+                return;
             }
         }
         let wants_tab = self.shared.focus.is_some_and(|focus| {
@@ -1469,30 +1753,16 @@ impl<B: Backend> Ui<B> {
             self.move_focus(mods.has(Mods::SHIFT));
             return;
         }
-        let mut handled = Handled::No;
-        if let Some(focus) = self.shared.focus {
-            // Keys bubble from the focused control toward the root.
-            let mut at = Some(focus);
-            while let Some(index) = at {
-                let event = match key {
-                    Key::Character(c) if !mods.shortcut() && !mods.has(Mods::ALT) => {
-                        let mut buffer = [0u8; 4];
-                        let text: &str = c.encode_utf8(&mut buffer);
-                        dispatch_text(&mut self.tree, &mut self.shared, index, text)
-                    }
-                    _ => dispatch(
-                        &mut self.tree,
-                        &mut self.shared,
-                        index,
-                        &InputEvent::Key { key, mods },
-                    ),
-                };
-                if event == Handled::Yes {
-                    handled = Handled::Yes;
-                    break;
-                }
-                at = self.tree.nodes[index as usize].parent;
-            }
+        // What a plain character types comes next, as text, and that's what a control wants of it.
+        if typing {
+            self.typed = Some((key, mods));
+            return;
+        }
+        // A shortcut looks for the logical key, then the Latin one on the same physical key.
+        let latin = latin.filter(|_| !plain);
+        let mut handled = self.offer_key(key, mods);
+        if let (Handled::No, Some(latin)) = (handled, latin) {
+            handled = self.offer_key(latin, mods);
         }
         if handled == Handled::No {
             let role = match key {
@@ -1501,9 +1771,14 @@ impl<B: Backend> Ui<B> {
                 _ => None,
             };
             if let Some(index) = role.and_then(|role| find_default(&self.tree, self.root, role)) {
-                self.invoke_index(index, &Action::Activate);
+                // A key held down does it once.
+                if state == KeyState::Press {
+                    self.invoke_index(index, &Action::Activate);
+                }
                 return;
             }
+            let key = latin.unwrap_or(key);
+            self.unhandled = Some((key, mods, String::new()));
             self.shared
                 .events
                 .push_back(Event::UnhandledKey { key, mods });
@@ -1658,9 +1933,10 @@ fn plain_title(title: &str) -> String {
     String::from(&text[..end])
 }
 
-/// Whether a node has room. The root and a popup stand alone, and have what they're given.
+/// Whether a node has room, and wasn't hidden. The root and a popup stand alone, and have what
+/// they're given.
 fn has_room(node: &tree::Node) -> bool {
-    node.parent.is_none() || (node.rect.w != 0 && node.rect.h != 0)
+    node.visible && (node.parent.is_none() || (node.rect.w != 0 && node.rect.h != 0))
 }
 
 fn enabled_all_around(tree: &Tree, mut index: u32) -> bool {
@@ -1676,7 +1952,7 @@ fn enabled_all_around(tree: &Tree, mut index: u32) -> bool {
     }
 }
 
-fn shown_all_around(tree: &Tree, mut index: u32) -> bool {
+pub(crate) fn shown_all_around(tree: &Tree, mut index: u32) -> bool {
     loop {
         let node = &tree.nodes[index as usize];
         if !has_room(node) {
@@ -1878,10 +2154,19 @@ pub(crate) fn set_focus(tree: &mut Tree, shared: &mut Shared, focus: Option<u32>
     if let Some(previous) = previous {
         dispatch(tree, shared, previous, &InputEvent::FocusOut);
         damage_node(tree, shared, previous);
+        report_focus(tree, shared, previous, false);
     }
     if let Some(focus) = focus {
         dispatch(tree, shared, focus, &InputEvent::FocusIn);
         damage_node(tree, shared, focus);
+        report_focus(tree, shared, focus, true);
+    }
+}
+
+fn report_focus(tree: &Tree, shared: &mut Shared, index: u32, gained: bool) {
+    let node = &tree.nodes[index as usize];
+    if node.live && node.reports_focus {
+        shared.events.push_back(Event::FocusChanged(tree.any_id(index), gained));
     }
 }
 
@@ -1900,6 +2185,9 @@ pub(crate) fn measure_node(
     proposal: Proposal,
 ) -> Size {
     let node = &tree.nodes[index as usize];
+    if !node.visible {
+        return Size::default();
+    }
     for entry in node.measures.iter().flatten() {
         if entry.0 == proposal {
             return entry.1;
@@ -1928,6 +2216,9 @@ pub(crate) fn measure_node(
 
 pub(crate) fn arrange_node(tree: &mut Tree, shared: &mut Shared, index: u32, rect: Rect) {
     let node = &tree.nodes[index as usize];
+    if !node.visible {
+        return;
+    }
     let old = node.rect;
     let resized = old.w != rect.w || old.h != rect.h;
     let moved = old.x != rect.x || old.y != rect.y;

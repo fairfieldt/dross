@@ -117,12 +117,10 @@ fn shown_pictures(ui: &Ui<Headless>, app: &App) -> Vec<String> {
     ui.get(app.transcript()).unwrap().pictures().into_iter().map(|p| p.0).collect()
 }
 fn type_text(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key { key: Key::Character(c), mods: Mods::default() });
-    }
+    ui.type_text(text);
 }
 fn menu_with(ui: &mut Ui<Headless>, row: &str) -> oscar_ui::AnyId {
-    ui.describe().into_iter().find(|i| i.role == Role::Menu && i.name.lines().any(|l| l == row)).expect(row).id
+    ui.describe().into_iter().find(|i| i.role == Role::List && i.items.iter().any(|item| item.name == row)).expect(row).id
 }
 fn click(ui: &mut Ui<Headless>, name: &str) {
     let button = ui.find(Role::Button, name).unwrap_or_else(|| panic!("no button {name}"));
@@ -149,9 +147,9 @@ fn tasks_are_grouped_and_a_bad_row_is_skipped() {
         ),
     );
     ui.frame().unwrap();
-    let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.name.contains("First")).unwrap().name;
+    let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.items.iter().any(|item| item.name.contains("First"))).unwrap();
     let want = ["Needs you", "#3 Third", "#2 Second", "Done", "#1 First"];
-    let got: Vec<&str> = list.lines().collect();
+    let got: Vec<&str> = list.items.iter().map(|item| item.name.as_str()).collect();
     assert_eq!(got, want);
 }
 
@@ -548,7 +546,7 @@ fn at_its_smallest_the_window_still_shows_its_buttons_and_list() {
         .push_back(BackendEvent::Resize { width: MIN_WIDTH, height: MIN_HEIGHT });
     pump(&mut ui, &mut app);
     let new_task = ui.find(Role::Button, "New task").unwrap().rect;
-    let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.rect.w != 0).unwrap().rect;
+    let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.rect.w != 0).unwrap().rect;
     // The list has a scroll bar beside it, as wide as the frame's remainder.
     assert!(new_task.x + new_task.w as i32 <= list.x + list.w as i32 + 24, "{new_task:?} in {list:?}");
     let send = ui.find(Role::Button, "Send").unwrap().rect;
@@ -694,8 +692,8 @@ fn a_table_and_emoji_in_a_message_read_as_they_should() {
     let (name, one) = (document.text_rect("Name").unwrap(), document.text_rect("one").unwrap());
     assert!(one.y - name.y <= 26, "{name:?} {one:?}");
     ui.focus(info.id);
-    ui.input(Input::Key { key: Key::Character('a'), mods: Mods(Mods::CTRL) });
-    ui.input(Input::Key { key: Key::Character('c'), mods: Mods(Mods::CTRL) });
+    ui.input(Input::press(Key::Character('a'), Mods(Mods::CTRL)));
+    ui.input(Input::press(Key::Character('c'), Mods(Mods::CTRL)));
     assert!(ui.clipboard().ends_with("Done ✅\n\nName\tResult\none\tok → yes"), "{:?}", ui.clipboard());
 }
 
@@ -739,6 +737,37 @@ fn back_and_forward_walk_where_the_window_has_been() {
 }
 
 #[test]
+fn back_and_forward_get_past_the_box_being_typed_in_by_alt_and_by_the_mouse() {
+    let (mut ui, mut app) = one_task();
+    let items = vec![json!({"id": "m", "kind": "message", "text": "FYI", "seenAt": 1})];
+    app.news(&mut ui, lists(vec![session("a", 1, "First", "waiting")], items, vec![], vec![]));
+    app.open_inbox_item(&mut ui, "m");
+    pump(&mut ui, &mut app);
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    let reply = ui.describe().into_iter().find(|i| i.role == Role::TextField && i.shown).expect("a reply box");
+    ui.focus(reply.id);
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, "draft");
+    pump(&mut ui, &mut app);
+    ui.input(Input::press(Key::Left, Mods(Mods::ALT)));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("m".into())));
+    ui.input(Input::press(Key::Right, Mods(Mods::ALT)));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::task("a"));
+    let reply = ui.describe().into_iter().find(|i| i.role == Role::TextField && i.shown).expect("a reply box");
+    ui.focus(reply.id);
+    pump(&mut ui, &mut app);
+    ui.input(Input::press(Key::Back, Mods::default()));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("m".into())));
+    ui.input(Input::press(Key::Forward, Mods::default()));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::task("a"));
+}
+
+#[test]
 fn closing_what_is_open_leaves_the_section_at_its_list() {
     let (mut ui, mut app) = opened();
     let items = vec![json!({"id": "m", "kind": "message", "text": "FYI", "seenAt": 1})];
@@ -761,8 +790,8 @@ fn a_link_to_a_section_not_built_yet_is_copied() {
 /// The rows of the list beside the page: titles, and details as the second part of each.
 fn list_rows(ui: &mut Ui<Headless>) -> Vec<String> {
     ui.frame().unwrap();
-    let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.rect.w != 0).unwrap().name;
-    list.lines().map(str::to_string).collect()
+    let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.rect.w != 0).unwrap();
+    list.items.into_iter().map(|item| item.name).collect()
 }
 fn with(mut row: Value, fields: Value) -> Value {
     for (key, field) in fields.as_object().unwrap() {
@@ -851,7 +880,17 @@ fn a_parent_moves_up_for_what_is_under_it_and_shows_it() {
     let parent = session("p", 1, "Parent", "done");
     let child = with(session("c", 2, "Child", "waiting"), json!({"parentId": "p"}));
     app.news(&mut ui, lists(vec![parent, child], vec![], vec![], vec![]));
-    assert_eq!(list_rows(&mut ui), ["Needs you", "#1 Parent", "  #2 Child"]);
+    assert_eq!(list_rows(&mut ui), ["Needs you", "#1 Parent", "#2 Child"]);
+    // The child is indented under it.
+    let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.rect.w != 0).unwrap();
+    let starts = |ui: &Ui<Headless>, row: &oscar_ui::Item| {
+        let width = ui.canvas().width() as i32;
+        let pixels = ui.canvas().pixels();
+        let paper = pixels[(row.rect.y * width + row.rect.x + 2) as usize];
+        let inked = |x: i32| (row.rect.y..row.rect.y + row.rect.h as i32).any(|y| pixels[(y * width + x) as usize] != paper);
+        (row.rect.x + 2..row.rect.x + row.rect.w as i32).find(|x| inked(*x)).unwrap()
+    };
+    assert_eq!(starts(&ui, &list.items[2]) - starts(&ui, &list.items[1]), 16);
     // Which it asks the server about, once.
     assert_eq!(pump(&mut ui, &mut app), vec![Request::Api(Api::Children("p".into()))]);
     app.news(&mut ui, live(with(session("p", 1, "Parent", "done"), json!({"children": 1}))));
@@ -1168,7 +1207,7 @@ fn a_reply_scrolled_out_of_view_is_not_seen_until_it_comes_back() {
     let text = "A long reply.\n\n".repeat(200);
     app.news(&mut ui, page(vec![agent("i1", 1, &text)], false));
     pump(&mut ui, &mut app);
-    ui.input(Input::Key { key: Key::Home, mods: Mods::default() });
+    ui.input(Input::press(Key::Home, Mods::default()));
     app.handle(&mut ui, Event::UnhandledKey { key: Key::PageUp, mods: Mods::default() });
     app.handle(&mut ui, Event::UnhandledKey { key: Key::PageUp, mods: Mods::default() });
     pump(&mut ui, &mut app);
@@ -1270,8 +1309,8 @@ fn a_row_says_what_it_is_doing_and_has_a_dot_for_what_is_new() {
     let reviewed = with(session("c", 3, "Third", "done"), json!({"reviewed": false, "lastActivityAt": clock_now() - hours(1)}));
     app.news(&mut ui, lists(vec![row, newer, reviewed], vec![], vec![], vec![]));
     ui.frame().unwrap();
-    let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.rect.w != 0).unwrap();
-    let rows: Vec<&str> = list.name.lines().collect();
+    let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.rect.w != 0).unwrap();
+    let rows: Vec<&str> = list.items.iter().map(|item| item.name.as_str()).collect();
     assert_eq!(rows, ["Working", "#1 First", "Done", "• #3 Third", "• #2 Second"]);
     // Opening a task sees what it has done.
     app.open_task(&mut ui, "b");
@@ -1457,7 +1496,7 @@ fn a_permission_opened_from_the_inbox_closes_once_answered() {
     app.news(&mut ui, lists(vec![first()], vec![], vec![permission.clone()], vec![]));
     click(&mut ui, "Inbox (1)");
     pump(&mut ui, &mut app);
-    let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.rect.w != 0).unwrap();
+    let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.rect.w != 0).unwrap();
     ui.invoke(list.id, Action::Choose(0));
     let requests = pump(&mut ui, &mut app);
     assert!(requests.contains(&Request::Open("a".into())), "{requests:?}");

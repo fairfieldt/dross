@@ -22,6 +22,8 @@ pub struct Theme {
     pub terminal: u32,
     pub terminal_ink: u32,
     pub accent: u32,
+    /// Text that goes somewhere when used. It has to read on the face and on paper, which the accent doesn't.
+    pub link: u32,
     pub tooltip: u32,
 }
 impl Default for Theme {
@@ -43,6 +45,7 @@ impl Default for Theme {
             terminal: Desktop::TERMINAL,
             terminal_ink: Desktop::TERMINAL_TEXT,
             accent: Desktop::TAB,
+            link: 0x1a3f8f,
             tooltip: 0xf7e9b0,
         }
     }

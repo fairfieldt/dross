@@ -111,6 +111,19 @@ impl RichLayout {
         self.inner
             .align(alignment(self.align), AlignmentOptions::default());
     }
+    /// Changes where lines sit in their width. Keeps the shaping.
+    pub fn set_align(&mut self, align: Align) {
+        self.align = align;
+        self.inner
+            .align(alignment(self.align), AlignmentOptions::default());
+    }
+    /// Where a line starts along the layout, and how far it reaches from there, in physical pixels.
+    pub fn line_span(&self, line: usize) -> (i32, u32) {
+        self.inner.get(line).map_or((0, 0), |line| {
+            let metrics = line.metrics();
+            (crate::raster::round(metrics.offset), crate::ceil(metrics.advance))
+        })
+    }
     /// The byte offset nearest a point, in physical pixels from the layout's corner.
     pub fn hit(&self, x: i32, y: i32) -> usize {
         Cursor::from_point(&self.inner, x as f32, y as f32).index()

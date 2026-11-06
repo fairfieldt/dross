@@ -44,7 +44,10 @@ fn asked(ui: &mut Ui<Headless>) -> &mut Ui<Headless> {
     ui.dialog_window().expect("a dialog")
 }
 fn key(window: &mut Ui<Headless>, key: Key) {
-    window.input(Input::Key { key, mods: Mods::default() });
+    match key {
+        Key::Character(c) => window.type_text(c.encode_utf8(&mut [0; 4])),
+        _ => window.input(Input::press(key, Mods::default())),
+    }
 }
 fn click(window: &mut Ui<Headless>, name: &str) {
     let rect = window.find(Role::Button, name).unwrap_or_else(|| panic!("no {name}")).rect;

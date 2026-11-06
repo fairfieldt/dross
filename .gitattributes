@@ -4,3 +4,5 @@ dross/user/fsd/patches/*.patch -whitespace
 dross/netstack3/patches/*.patch -whitespace
 dross/desktop/doom/vendor/** -whitespace
 driver/linux/drivers/gpu/drm/amd/amdgpu/dce_v6_0.c -whitespace
+# Streams add messages at once; a union keeps them all.
+dross/desktop/webb3/locale/en.mf2 merge=union
