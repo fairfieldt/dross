@@ -1408,7 +1408,7 @@ fn main(boot: Handle) -> i32 {
                 let result = if op == Some(14) && nh == 1 {
                     let ch = hs[0];
                     let opened = (|| {
-                        if clients.len() >= 1000 {
+                        if clients.len() >= 8000 {
                             return Err(-24);
                         }
                         clients.try_reserve(1).map_err(|_| -12)?;
