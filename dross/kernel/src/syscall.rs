@@ -821,6 +821,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::CLOCK => Ok(time::now_ns()),
         sys::CPU_COUNT => Ok(crate::smp::online() as u64),
+        sys::MEMORY_TOTAL => Ok(crate::mem::total_bytes()),
         sys::HANDLE_CLOSE => {
             let e = {
                 let mut table = p.handles.lock();
