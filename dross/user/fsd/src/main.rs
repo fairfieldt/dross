@@ -937,7 +937,7 @@ fn map_file(mapped: &mut Vec<Mapped>, fd: i32, ch: Handle, write: bool, need: u6
     Ok(())
 }
 /// One turn for a file's memory, for those waiting to have it. True if something was done.
-fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>) -> Result<bool, i64> {
+fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>, ready: Handle) -> Result<bool, i64> {
     // Those who stopped waiting (a killed thread's reply channel closes).
     let mut i = 0;
     while i < m.waiting.len() {
@@ -974,8 +974,14 @@ fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>) -> Result<bool, i64> {
             let _ = sys::close(ch);
             continue;
         }
+        let bit = client_bit(clients);
+        if sys::channel_bind(ch, ready, bit).is_err() {
+            let _ = unsafe { lwext4::oscar_close(own) };
+            let _ = sys::close(ch);
+            continue;
+        }
         m.holders += 1;
-        clients.push(Client { ch, fd: own, mapped: Some(m.inode) });
+        clients.push(Client { ch, fd: own, mapped: Some(m.inode), bit });
     }
     Ok(true)
 }
@@ -985,6 +991,13 @@ struct Client {
     fd: i32,
     /// The inode whose memory it holds.
     mapped: Option<u64>,
+    /// What it signals on the main notification.
+    bit: u64,
+}
+/// Clients share the bits above the first, which is for everything looked at on every pass. Looking at all of them for
+/// each request took about 85 system calls per request on a compile (results/selfhost-perf/hello8a), most of this server's time.
+pub(crate) fn client_bit(clients: &[Client]) -> u64 {
+    2 << (clients.len() % 63)
 }
 fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, Option<Handle>), i64> {
     let u32at = |at: usize| -> Result<u32, i64> {
@@ -1311,8 +1324,11 @@ fn main(boot: Handle) -> i32 {
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
     let mut commit_at = sys::after_ms(COMMIT_MS);
     let mut checkpoint_at = sys::after_ms(CHECKPOINT_MS);
+    let mut pending = 0;
     loop {
         let mut progress = false;
+        // First, so that a signal taken here was sent before anything below looks: one sent later stays for the wait.
+        let signalled = core::mem::take(&mut pending) | sys::notify_wait(ready, 0).unwrap_or(0);
         let _ = unsafe { lwext4::oscar_maintain() };
         // Like ext4's commit interval: what wasn't synced reaches the disk within 5 s, however busy this is, and a crash
         // loses no more. The clocks start when there is something to do.
@@ -1378,7 +1394,7 @@ fn main(boot: Handle) -> i32 {
                 if m.waiting.is_empty() {
                     continue;
                 }
-                match map_turn(m, &mut clients) {
+                match map_turn(m, &mut clients, ready) {
                     Ok(true) => {
                         progress = true;
                         break;
@@ -1421,11 +1437,17 @@ fn main(boot: Handle) -> i32 {
         // Observe closed file capabilities before allocating another inode.
         let mut i = 0;
         while i < clients.len() {
-            let (ch, fd) = (clients[i].ch, clients[i].fd);
+            let (ch, fd, bit) = (clients[i].ch, clients[i].fd, clients[i].bit);
+            if signalled & bit == 0 {
+                i += 1;
+                continue;
+            }
             let mut hs = [Handle(0); 1];
             match sys::channel_read(ch, &mut req, &mut hs, 0) {
                 Ok((n, nh)) => {
                     progress = true;
+                    // There may be more.
+                    pending |= bit;
                     let _ = unsafe { lwext4::oscar_maintain() };
                     let op = req.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
                     // Writes may share a transaction, and reads and asking for the size don't change anything.
@@ -1500,11 +1522,12 @@ fn main(boot: Handle) -> i32 {
                         check(unsafe {
                             lwext4::oscar_open(p.as_ptr(), (flags & 3) as i32, &mut fd)
                         })?;
-                        if sys::channel_bind(ch, ready, 1).is_err() {
+                        let bit = client_bit(&clients);
+                        if sys::channel_bind(ch, ready, bit).is_err() {
                             let _ = unsafe { lwext4::oscar_close(fd) };
                             return Err(-5);
                         }
-                        clients.push(Client { ch, fd, mapped: None });
+                        clients.push(Client { ch, fd, mapped: None, bit });
                         Ok((0i64.to_le_bytes().to_vec(), None))
                     })();
                     if opened.is_err() {
@@ -1552,7 +1575,8 @@ fn main(boot: Handle) -> i32 {
                 (true, true) => commit_at.min(checkpoint_at),
             };
             match sys::notify_wait(ready, deadline) {
-                Ok(_) | Err(dross_rt::Error::TimedOut) => {}
+                Ok(bits) => pending |= bits,
+                Err(dross_rt::Error::TimedOut) => {}
                 Err(e) => {
                     println!("stopping: can't wait for work: {e:?}");
                     break;
