@@ -234,6 +234,7 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   temperature/RTC reads and Cedar GPU copies have passed physical acceptance.
   GEM and HDMI audio have separate bounded acceptance programs. See
   [GRAPHICS.md](GRAPHICS.md) and `user/rv-*/README.md`. No virtio drivers
-  were added; NVMe has no installed endpoint on the tested board.
+  were added. NVMe runs from the standalone `rv-nvme` image: see
+  [`user/nvmed`](../user/nvmed/README.md).
 
 See `VALIDATION.md` for commands and recorded results.

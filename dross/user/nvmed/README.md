@@ -81,5 +81,5 @@ down, a controller that never becomes ready, a completion with the wrong identif
 `./rv64/build.sh rv-nvme` builds `target/dross-rv64-rv-nvme.Image`, which only reads. It reports each PCI function and each
 bridge's link and slot state whether or not a drive is present, and needs no drive to pass.
 `DROSS_RV_NVME_MODE=raw|install|files` with `DROSS_RV_NVME_FIXTURE=EXT4IMAGE` for `install` build the ones that overwrite
-the disk. `rv-nvme` refuses those on the FU740 for anything but `ERASABLE`, the one drive whose owner has said so, and refuses the
+the disk, as do `speed` and `files-speed`, which time transfers past and on the installed filesystem. `rv-nvme` refuses those on the FU740 for anything but `ERASABLE`, the one drive whose owner has said so, and refuses the
 modes that need QEMU's failure injection.
