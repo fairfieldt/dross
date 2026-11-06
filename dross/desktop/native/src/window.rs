@@ -120,6 +120,9 @@ impl Window {
             bytes,
         })
     }
+    pub fn id(&self) -> u32 {
+        self.id
+    }
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }

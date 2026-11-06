@@ -61,9 +61,17 @@ impl Trash {
             Message::Create {
                 width: self.surface.width(),
                 height: self.surface.height(),
-                title: if self.external { "Terminal" } else { "Trash" }.into(),
+                title: self.title().into(),
             },
         )
+    }
+    pub fn title(&self) -> &'static str {
+        if self.external { "Terminal" } else { "Trash" }
+    }
+    /// Use a window the adapter opened with shared memory, instead of `create`.
+    pub fn attach_shared(&mut self, window: u32) {
+        self.window = window;
+        self.dirty = true;
     }
     pub fn use_byte_stream(&mut self) {
         self.external = true;
@@ -255,6 +263,22 @@ impl Trash {
         self.in_flight = true;
         self.dirty = false;
         Ok(())
+    }
+    /// Like `frame`, for a window with shared memory: the pixels go straight to
+    /// `shared` and the returned packet presents them. Nothing crosses the channel.
+    pub fn frame_shared(&mut self, env: &mut impl Environment, shared: &mut [u32]) -> Result<Option<Packet>, Fault> {
+        if !self.dirty || self.in_flight || self.window == 0 || self.closed {
+            return Ok(None);
+        }
+        self.paint(None, env);
+        self.serial = self.serial.checked_add(1).ok_or(Fault::Limit)?;
+        shared
+            .get_mut(..self.surface.pixels().len())
+            .ok_or(Fault::Geometry)?
+            .copy_from_slice(self.surface.pixels());
+        self.in_flight = true;
+        self.dirty = false;
+        Ok(Some(Packet::new(self.serial, self.window, Message::PresentShared)))
     }
     pub fn close_packet(&self) -> Packet {
         Packet::new(self.serial, self.window, Message::Close)

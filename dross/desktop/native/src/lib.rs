@@ -13,7 +13,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop::{
     app::Trash,
-    protocol::{Fault, MAX_PACKET, Packet},
+    protocol::{MAX_PACKET, Packet},
     shell::Environment,
 };
 
@@ -123,7 +123,13 @@ pub fn client_main(bootstrap: Handle, external: bool) -> i32 {
     if let Some(ch) = stream {
         sys::channel_bind(ch, notify, 2).expect("bind terminal");
     }
-    send(window, &app.create()).expect("create window");
+    // Shared memory carries each frame; a frame through the channel cost 57 ms of
+    // a 188 ms keypress here (results/rv64-gpu-20261106/lat-gpu-1.log).
+    let surface = crate::window::Window::open(window, width, height, app.title()).expect("create window");
+    app.attach_shared(surface.id());
+    let (shared, shared_bytes) = surface.shared_memory();
+    // SAFETY: the window's mapping is at least this large and outlives this loop.
+    let shared = unsafe { core::slice::from_raw_parts_mut(shared.cast::<u32>(), shared_bytes as usize / 4) };
     let mut bytes = vec![0; MAX_PACKET];
     let mut pending = Vec::new();
     loop {
@@ -171,17 +177,18 @@ pub fn client_main(bootstrap: Handle, external: bool) -> i32 {
             }
         }
         if app.closed {
-            let _ = send(window, &app.close_packet());
-            let _ = sys::close(window);
+            drop(surface);
             return 0;
         }
-        // At most 36 packets per frame, below CHANNEL_DEPTH=256. If the server is
-        // stalled, abandon this connection instead of blocking or queueing frames.
-        if app
-            .frame(&mut env, |p| send(window, &p).map_err(|_| Fault::Limit))
-            .is_err()
-        {
-            return 1;
+        match app.frame_shared(&mut env, shared) {
+            Ok(Some(packet)) => {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                if send(window, &packet).is_err() {
+                    return 1;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return 1,
         }
         match sys::notify_wait(notify, sys::after_ms(16)) {
             Ok(_) => {}
