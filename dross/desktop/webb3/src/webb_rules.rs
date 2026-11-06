@@ -144,11 +144,6 @@ impl UnreadCount {
         }
     }
 
-    /// The server's own word, whoever is reading.
-    pub fn known(&self) -> Option<&WebbUnread> {
-        self.unread.as_ref()
-    }
-
     /// Something happened that may change the count.
     pub fn refresh(&mut self, now: u64) -> Option<Api> {
         self.reload = true;
