@@ -64,6 +64,7 @@ ITEMS = [
         {'type': 'image', 'mediaType': 'image/png', 'blob': BLOB},
         {'type': 'image', 'mediaType': 'image/jpeg', 'blob': JPEG_BLOB}]},
 ]
+
 # What the task says back, in pieces, a little at a time.
 REPLY = ('The fuses are **fine**, and here is why.\n\nEach one was checked in turn, and none of them has blown. '
          'The readings are all where they should be, so nothing needs to change.')
