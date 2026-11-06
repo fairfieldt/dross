@@ -12,6 +12,8 @@ pub mod task;
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// (System READ, after identity, &mut task::Snapshot): next live task identity, or 0.
+    pub const TASK_NEXT: u64 = 101;
     pub const PROCESS_SUPERVISOR: u64 = 100;
     pub const CHARGE_RELEASE: u64 = 99;
     pub const SYSTEM_CPU_TIME: u64 = 98;

@@ -40,3 +40,17 @@ pub struct StartupActions {
     pub child_tid: u64,
     pub flags: u64,
 }
+
+/// Read-only native task metadata. Enumeration grants no task capabilities.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Snapshot {
+    pub pid: u64,
+    pub threads: u64,
+    pub cpu_ns: u64,
+    pub started_ns: u64,
+    pub virtual_bytes: u64,
+    pub mapped_bytes: u64,
+    pub runnable: u64,
+    pub name: [u8; 32],
+}

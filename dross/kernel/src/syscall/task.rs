@@ -24,13 +24,42 @@ pub(super) fn dispatch(
     n: u64,
     a: [u64; 6],
 ) -> Option<R> {
-    if !(77..=92).contains(&n) && !(95..=100).contains(&n) {
+    if !(77..=92).contains(&n) && !(95..=101).contains(&n) {
         return None;
     }
     Some(run(p, incoming, n, a))
 }
 fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) -> R {
     match n {
+        sys::TASK_NEXT => {
+            let system = get_obj!(
+                p.handles.lock(),
+                u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
+                Resource,
+                rights::READ
+            )?;
+            system.check(Kind::System, 0, 1)?;
+            let Some(snapshot) = crate::process::snapshot_after(a[1]) else {
+                return Ok(0);
+            };
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(88).map_err(|_| Error::NoMemory)?;
+            for word in [
+                snapshot.pid,
+                snapshot.threads,
+                snapshot.cpu_ns,
+                snapshot.started_ns,
+                snapshot.virtual_bytes,
+                snapshot.mapped_bytes,
+                snapshot.runnable,
+            ] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes.extend_from_slice(&snapshot.name);
+            copy_out(p, a[2], &bytes)?;
+            Ok(snapshot.pid)
+        }
+
         sys::PROCESS_SUPERVISOR => {
             let target = get_obj!(
                 p.handles.lock(),

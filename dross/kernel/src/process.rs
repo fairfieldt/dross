@@ -14,6 +14,8 @@ use crate::object::{Entry, HandleTable};
 use crate::paging::AddressSpace;
 use crate::sched::{self, Thread, WaitCell};
 
+static ALL: Mutex<Vec<Weak<Process>>> = Mutex::new(Vec::new());
+
 const STACK_SIZE: u64 = 1 << 20;
 const STACK_TOP: u64 = 0x0000_7fff_ffff_0000;
 
@@ -35,7 +37,7 @@ pub struct Process {
     pub exit: WaitCell<Option<i64>>,
     pub signals: Arc<crate::events::Signals>,
     code: Mutex<Option<i64>>,
-    /// The first thread's id (Linux `getpid`).
+    /// Stable identity assigned when the first thread is published.
     pid: AtomicU32,
     /// The I/O ports this process may use (one bit per port, clear = allowed), if any.
     pub ioports: Mutex<Option<Box<[u8; 8192]>>>,
@@ -68,14 +70,12 @@ impl Process {
     pub fn started_ns(&self) -> u64 {
         self.started_ns.load(Ordering::Relaxed)
     }
-    /// R, S, T or Z, as in /proc.
-
     pub fn pid(&self) -> u32 {
         self.pid.load(Ordering::Relaxed)
     }
 
     fn create(name: &str, account: Arc<crate::account::Account>) -> Result<Arc<Process>, Error> {
-        Ok(Arc::new(Process {
+        let p = Arc::new(Process {
             supervisor: Mutex::new(None),
             service_budget: Mutex::new(None),
             pid: AtomicU32::new(0),
@@ -94,7 +94,12 @@ impl Process {
             signals: crate::events::Signals::new(0),
             code: Mutex::new(None),
             ioports: Mutex::new(None),
-        }))
+        });
+        let mut all = ALL.lock();
+        all.retain(|p| p.strong_count() != 0);
+        all.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        all.push(Arc::downgrade(&p));
+        Ok(p)
     }
 
     pub fn construction(&self) -> Result<Construction<'_>, Error> {
@@ -230,6 +235,37 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 
 /// Loads the ELF executable in `image` into a new process, gives it `bootstrap` as handle 1 and starts its
 /// first thread on `cpu`.
+/// Live task metadata only; callers do not gain authority over the selected task.
+pub fn snapshot_after(after: u64) -> Option<dross_abi::task::Snapshot> {
+    let p = {
+        let all = ALL.lock();
+        all.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|p| p.pid() as u64 > after && p.live_threads() != 0)
+            .min_by_key(|p| p.pid())?
+    };
+    let (virtual_bytes, mapped_bytes) = p.aspace.sizes();
+    let runnable = p
+        .threads
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|t| t.runnable());
+    let mut name = [0; 32];
+    let length = p.name.len().min(name.len());
+    name[..length].copy_from_slice(&p.name.as_bytes()[..length]);
+    Some(dross_abi::task::Snapshot {
+        pid: p.pid() as u64,
+        threads: p.live_threads() as u64,
+        cpu_ns: crate::time::tsc_to_ns(p.cpu_tsc()),
+        started_ns: p.started_ns(),
+        virtual_bytes,
+        mapped_bytes,
+        runnable: runnable as u64,
+        name,
+    })
+}
+
 pub fn spawn(
     name: &str,
     image: &Memory,

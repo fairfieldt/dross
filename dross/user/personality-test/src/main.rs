@@ -11,6 +11,7 @@ dross_rt::main!(main);
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     process_controls();
+    task_snapshots(b.handle("system").unwrap());
     let image = b.handle("fixture").unwrap();
     let server = b.handle("server").unwrap();
     let (client, service) = sys::channel_create().unwrap();
@@ -558,4 +559,48 @@ fn execution_replace(image: Handle) {
         }
     }
     println!("personality: atomic execution replacement and validation rollback passed");
+}
+
+fn task_snapshots(system: Handle) {
+    use dross_rt::abi::{sys as native, task::Snapshot};
+    let denied = sys::dup(system, rights::WRITE).unwrap();
+    let mut snapshot = Snapshot::default();
+    assert_eq!(
+        sys::raw(
+            native::TASK_NEXT,
+            [denied.0 as u64, 0, &mut snapshot as *mut _ as u64, 0, 0, 0]
+        ),
+        Err(Error::AccessDenied)
+    );
+    sys::close(denied).unwrap();
+    let tid = sys::raw(native::THREAD_SELF, [0; 6]).unwrap();
+    let mut after = 0;
+    let mut found = false;
+    loop {
+        let next = sys::raw(
+            native::TASK_NEXT,
+            [
+                system.0 as u64,
+                after,
+                &mut snapshot as *mut _ as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+        .unwrap();
+        if next == 0 {
+            break;
+        }
+        assert!(next > after);
+        assert_eq!(next, snapshot.pid);
+        assert!(snapshot.runnable <= 1);
+        if next == tid {
+            assert!(snapshot.name.starts_with(b"personality-test"));
+            found = true;
+        }
+        after = next;
+    }
+    assert!(found);
+    println!("personality: read-only task enumeration and authority checks passed");
 }

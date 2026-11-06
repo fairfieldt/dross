@@ -54,11 +54,9 @@ impl Drop for UserStack {
     }
 }
 
-impl Thread {}
-
 pub struct Thread {
     pub upcall: AtomicBool,
-    /// A number for Linux programs (`gettid`).
+    /// Stable native thread identity.
     pub tid: u32,
     pub signals: Arc<crate::events::Signals>,
     pub exited: WaitCell<bool>,
@@ -68,7 +66,7 @@ pub struct Thread {
     pub cpu_tsc: AtomicU64,
     /// The user FS base (thread-local storage), loaded at every switch.
     pub fs_base: AtomicU64,
-    /// Linux `CLONE_CHILD_CLEARTID`: zeroed and woken (futex) when the thread exits.
+    /// Optional user word zeroed and woken when the thread exits.
     pub clear_tid: AtomicU64,
     /// None for the idle threads.
     pub process: Option<Arc<Process>>,
@@ -87,6 +85,12 @@ unsafe impl Sync for Thread {}
 unsafe impl Send for Thread {}
 
 impl Thread {
+    pub fn runnable(&self) -> bool {
+        matches!(
+            self.state(),
+            State::Running | State::Runnable | State::Woken
+        )
+    }
     pub fn kstack_top(&self) -> u64 {
         self.kstack.load(Ordering::Relaxed) + (KSTACK_PAGES * 4096) as u64
     }
