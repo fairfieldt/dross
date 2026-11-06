@@ -14,8 +14,8 @@ const PAD_X: u32 = 5;
 const PAD_Y: u32 = 2;
 const ARROW: u32 = 16;
 
-/// Choosing a row emits `Event::RowChosen`. With nothing chosen it shows its placeholder or blank, as
-/// when a selection has several fonts in it.
+/// Choosing a row emits `Event::RowChosen`, and so does typing the start of one. With nothing chosen
+/// it shows its placeholder or blank, as when a selection has several fonts in it.
 pub struct Select {
     label: Msg,
     name: String,
@@ -37,6 +37,7 @@ pub struct Select {
     laid_out: bool,
     wide: u32,
     tall: u32,
+    rtl: bool,
     type_ahead: TypeAhead,
 }
 impl Select {
@@ -59,6 +60,7 @@ impl Select {
             laid_out: false,
             wide: 0,
             tall: 0,
+            rtl: false,
             type_ahead: TypeAhead::default(),
         }
     }
@@ -152,6 +154,7 @@ impl Widget for Select {
         }
         if !self.laid_out {
             self.laid_out = true;
+            self.rtl = cx.direction() == crate::Dir::Rtl;
             self.name = cx.format(&self.label);
             let size = cx.theme().text_size;
             let placeholder = self.placeholder.as_ref().map(|message| cx.format(message));
@@ -213,9 +216,14 @@ impl Widget for Select {
             None => (self.placeholder_layout.as_ref(), quiet),
         };
         if let Some(layout) = self.cut.as_ref().or(shows) {
-            cx.text(layout, PAD_X as i32, PAD_Y as i32, color);
+            let x = if self.rtl {
+                w as i32 - PAD_X as i32 - layout.width().div_ceil(cx.scale()) as i32
+            } else {
+                PAD_X as i32
+            };
+            cx.text(layout, x, PAD_Y as i32, color);
         }
-        let x = w as i32 - ARROW as i32;
+        let x = if self.rtl { 1 } else { w as i32 - ARROW as i32 };
         cx.bevel(Rect::new(x, 1, ARROW - 1, h.saturating_sub(2)), face, false);
         let middle = x + ARROW as i32 / 2 - 1;
         let top = h as i32 / 2 - 2;
@@ -226,7 +234,8 @@ impl Widget for Select {
             );
         }
         if cx.focused() && w >= 6 && h >= 6 {
-            cx.focus_ring(Rect::new(2, 2, w - ARROW - 4, h - 4));
+            let x = if self.rtl { ARROW as i32 + 2 } else { 2 };
+            cx.focus_ring(Rect::new(x, 2, w - ARROW - 4, h - 4));
         }
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
@@ -263,6 +272,9 @@ impl Widget for Select {
     }
     fn tooltip(&self) -> Option<&str> {
         (!self.tip_words.is_empty()).then_some(&self.tip_words)
+    }
+    fn baseline(&self) -> Option<i32> {
+        self.layouts.first().map(|l| l.baseline() + PAD_Y as i32)
     }
     fn semantics(&self) -> Semantics {
         Semantics {

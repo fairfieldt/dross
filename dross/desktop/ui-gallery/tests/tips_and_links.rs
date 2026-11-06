@@ -123,31 +123,31 @@ fn a_link_works_by_click_enter_space_and_action() {
 }
 
 #[test]
-fn a_link_has_no_panel_and_draws_in_the_accent_color_with_a_line_under() {
+fn a_link_has_no_panel_and_draws_in_the_link_color_with_a_line_under() {
     let mut ui = open("en");
     let (_, rect) = link(&mut ui);
     let width = ui.canvas().width() as i32;
     let pixels = ui.canvas().pixels();
-    let (face, accent) = (ui.theme().face, ui.theme().accent);
+    let (face, link_color) = (ui.theme().face, ui.theme().link);
     let at = |x: i32, y: i32| pixels[(y * width + x) as usize];
     // No edge at its corners.
     assert_eq!(at(rect.x, rect.y), face);
     assert_eq!(at(rect.x + rect.w as i32 - 1, rect.y + rect.h as i32 - 1), face);
-    // A full run of the accent is the underline.
-    let line = (rect.y..rect.y + rect.h as i32).any(|y| (rect.x + 2..rect.x + rect.w as i32 - 2).all(|x| at(x, y) == accent));
+    // A full run of it is the underline.
+    let line = (rect.y..rect.y + rect.h as i32).any(|y| (rect.x + 2..rect.x + rect.w as i32 - 2).all(|x| at(x, y) == link_color));
     assert!(line);
 }
 
 #[test]
-fn a_disabled_link_isnt_in_the_accent_color_and_does_nothing() {
+fn a_disabled_link_isnt_in_the_link_color_and_does_nothing() {
     let mut ui = open("en");
     let (button, rect) = link(&mut ui);
     ui.set_enabled(button, false);
     ui.frame().unwrap();
     let width = ui.canvas().width() as i32;
-    let accent = ui.theme().accent;
+    let link_color = ui.theme().link;
     let pixels = ui.canvas().pixels();
-    let any = (rect.y..rect.y + rect.h as i32).any(|y| (rect.x..rect.x + rect.w as i32).any(|x| pixels[(y * width + x) as usize] == accent));
+    let any = (rect.y..rect.y + rect.h as i32).any(|y| (rect.x..rect.x + rect.w as i32).any(|x| pixels[(y * width + x) as usize] == link_color));
     assert!(!any);
     let (x, y) = center(rect);
     click(&mut ui, x, y);

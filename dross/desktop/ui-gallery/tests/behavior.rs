@@ -330,6 +330,18 @@ fn a_key_nothing_wants_goes_to_the_program() {
 }
 
 #[test]
+fn ctrl_tab_goes_to_the_program_and_leaves_focus_alone() {
+    let (mut ui, form) = opened("en");
+    ui.focus(form.save);
+    drain(&mut ui);
+    let mods = Mods(Mods::CTRL);
+    ui.input(Input::Key { key: Key::Tab, mods });
+    assert_eq!(drain(&mut ui), [Event::UnhandledKey { key: Key::Tab, mods }]);
+    assert_eq!(focused_role(&mut ui).unwrap().0, Role::Button);
+    assert_eq!(focused_role(&mut ui).unwrap().1, "Save");
+}
+
+#[test]
 fn right_to_left_mirrors_order_and_the_scrollbar() {
     let (mut en, form_en) = opened("en");
     let _ = form_en;
@@ -1512,5 +1524,116 @@ mod reachable {
         assert_eq!(answer, (0, Event::Timeout));
         assert!(first.backend().idle);
         assert!(first.backend().clock >= deadline);
+    }
+}
+
+#[test]
+fn the_file_dialog_sorts_as_the_language_does() {
+    use oscar_ui::{FileDialog, FileEntry};
+    let listed = |locale: &str| {
+        let mut ui = open(locale);
+        let mut dialog = FileDialog::open(&mut ui);
+        let file = |name: &str| FileEntry { name: name.into(), is_directory: false };
+        let folder = FileEntry { name: "zoo".into(), is_directory: true };
+        let entries = vec![file("zebra"), file("Apple"), file("äpple"), folder, file("apple"), file("banana")];
+        dialog.show(&mut ui, "", entries);
+        let list = ui.describe().into_iter().find(|i| i.role == Role::List).unwrap();
+        list.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(listed("en"), "zoo/\napple\nApple\näpple\nbanana\nzebra");
+    assert_eq!(listed("sv"), "zoo/\napple\nApple\nbanana\nzebra\näpple");
+}
+
+mod pseudo_locales {
+    use super::*;
+    use oscar_ui::widgets::{MenuBar, MenuEntry, MenuItem};
+
+    fn menu_window(locale: &str) -> Ui<Headless> {
+        let mut ui = open(locale);
+        let root = ui.root();
+        let item = |label: oscar_ui::Msg, command| MenuEntry::Item(MenuItem::new(label, command));
+        let entries = vec![item(m::item_new(), 1), item(m::item_open(), 2)];
+        ui.add(root, MenuBar::new().menu(m::menu_file(), entries).menu(m::menu_edit(), vec![]));
+        ui.frame().unwrap();
+        ui
+    }
+
+    #[test]
+    fn menus_keep_their_access_letters() {
+        for locale in ["en", "en-XA", "ar-XB"] {
+            let mut ui = menu_window(locale);
+            ui.input(Input::Key { key: Key::Character('f'), mods: Mods(Mods::ALT) });
+            assert!(ui.describe().iter().any(|i| i.role == Role::Menu), "{locale}: Alt-F opens it");
+            key(&mut ui, Key::Character('o'));
+            assert_eq!(drain(&mut ui), [Event::Command(2)], "{locale}: O chooses Open");
+        }
+    }
+
+    #[test]
+    fn a_pseudo_locale_reaches_the_toolkits_own_words() {
+        let mut ui = open("en-XA");
+        let mut dialog = oscar_ui::FileDialog::open(&mut ui);
+        dialog.show(&mut ui, "", vec![]);
+        assert!(ui.find(Role::Label, "[Ƒîļé ñåɱé: ö]").is_some());
+        assert!(ui.find(Role::Button, "[Çåñçéļ ]").is_some());
+    }
+
+    #[test]
+    fn right_to_left_mirrors_a_select_but_not_what_it_does() {
+        use oscar_ui::widgets::{Row, Select};
+        let mut ui = open("ar-XB");
+        let root = ui.root();
+        let row = ui.add(root, Row::new());
+        let options = vec!["one".to_string(), "two".to_string()];
+        let select = ui.add(row, Select::new(m::size(), options));
+        ui.frame().unwrap();
+        let rect = ui.describe().into_iter().find(|i| i.id == oscar_ui::AnyId::from(select)).unwrap().rect;
+        assert_eq!(rect.x + rect.w as i32, WIDTH as i32, "at the end of a row that starts at the right");
+        press(&mut ui, rect.x + 4, rect.y + 4);
+        release(&mut ui, rect.x + 4, rect.y + 4);
+        assert!(ui.describe().iter().any(|i| i.role == Role::Menu), "its arrow, at the left, opens it");
+    }
+}
+
+mod reading_direction_in_fields {
+    use super::*;
+
+    fn field(locale: &str, text: &str) -> (Ui<Headless>, oscar_ui::Id<TextArea>) {
+        let mut ui = open(locale);
+        let root = ui.root();
+        let field = ui.add(root, TextArea::field());
+        ui.update(field, |f, cx| f.set_text(cx, text));
+        ui.frame().unwrap();
+        ui.focus(field);
+        (ui, field)
+    }
+
+    #[test]
+    fn text_that_reads_right_to_left_sits_at_the_right_and_takes_presses_there() {
+        let (mut ui, field) = field("en", "مرحبا");
+        // Its first letter is at the right, so a press there is before all of it.
+        press(&mut ui, WIDTH as i32 - 7, 8);
+        release(&mut ui, WIDTH as i32 - 7, 8);
+        type_text(&mut ui, "x");
+        assert!(ui.get(field).unwrap().text().starts_with('x'));
+    }
+
+    #[test]
+    fn a_press_beyond_text_on_the_right_is_after_left_to_right_text() {
+        let (mut ui, field) = field("en", "report");
+        press(&mut ui, WIDTH as i32 - 7, 8);
+        release(&mut ui, WIDTH as i32 - 7, 8);
+        type_text(&mut ui, "x");
+        assert_eq!(ui.get(field).unwrap().text(), "reportx");
+    }
+
+    #[test]
+    fn typing_into_an_empty_field_in_a_right_to_left_interface_works_from_the_right() {
+        let (mut ui, field) = field("ar", "");
+        type_text(&mut ui, "مرحبا");
+        press(&mut ui, WIDTH as i32 - 7, 8);
+        release(&mut ui, WIDTH as i32 - 7, 8);
+        type_text(&mut ui, "x");
+        assert!(ui.get(field).unwrap().text().starts_with('x'));
     }
 }

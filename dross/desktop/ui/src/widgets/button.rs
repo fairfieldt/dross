@@ -40,7 +40,7 @@ impl Button {
             link: false,
         }
     }
-    /// Looks like a link: underlined text in the accent color, with no panel. It works as any button does.
+    /// Looks like a link: underlined text in the link color, with no panel. It works as any button does.
     pub fn link(mut self) -> Self {
         self.link = true;
         self
@@ -52,12 +52,18 @@ impl Button {
     }
     /// Enter activates it when no control takes the key.
     pub fn default(mut self) -> Self {
-        self.role = DefaultRole::Default;
+        self.role = match self.role {
+            DefaultRole::Cancel => DefaultRole::Both,
+            _ => DefaultRole::Default,
+        };
         self
     }
     /// Escape activates it.
     pub fn cancel(mut self) -> Self {
-        self.role = DefaultRole::Cancel;
+        self.role = match self.role {
+            DefaultRole::Default => DefaultRole::Both,
+            _ => DefaultRole::Cancel,
+        };
         self
     }
     fn ensure_layout(&mut self, cx: &mut Cx) {
@@ -79,7 +85,7 @@ impl Button {
     fn paint_link(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());
         let scale = cx.scale() as i32;
-        let color = if cx.enabled() { cx.theme().accent } else { cx.theme().disabled_ink };
+        let color = if cx.enabled() { cx.theme().link } else { cx.theme().disabled_ink };
         if let Some(layout) = &self.layout {
             let (x, y) = (LINK_PAD as i32, LINK_PAD as i32);
             cx.text(layout, x, y, color);

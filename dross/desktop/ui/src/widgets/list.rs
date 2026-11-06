@@ -240,11 +240,14 @@ impl Laid {
     /// The row a key had, with this new content: what's the same needs no shaping again.
     fn following(row: ListRow, was: &mut Laid) -> Self {
         let same = row == was.row;
-        let same_title = row.title == was.row.title && row.title_bold == was.row.title_bold;
+        // A single line is shaped differently from what wraps.
+        let one_title = (row.title_lines == 1) == (was.row.title_lines == 1);
+        let one_detail = (row.detail_lines == 1) == (was.row.detail_lines == 1);
+        let same_title = one_title && row.title == was.row.title && row.title_bold == was.row.title_bold;
         Self {
             id: was.id,
             title: if same_title { was.title.take() } else { None },
-            detail: if row.detail == was.row.detail { was.detail.take() } else { None },
+            detail: if one_detail && row.detail == was.row.detail { was.detail.take() } else { None },
             trailing: if row.trailing == was.row.trailing { was.trailing.take() } else { None },
             badge: if row.badge == was.row.badge { was.badge.take() } else { None },
             fitted: if same { was.fitted } else { 0 },
@@ -513,33 +516,38 @@ impl List {
         // Each part at the far end takes its width and a gap.
         let tail = laid.badge.as_ref().map_or(0, |badge| badge_width(badge, scale) + TAIL_GAP)
             + laid.trailing.as_ref().map_or(0, |trailing| trailing.width().div_ceil(scale) + TAIL_GAP);
-        let cut = if row.title_lines == 0 { 0 } else { ellipsis };
-        let title_room = room.saturating_sub(tail + cut).max(8);
-        let detail_room = room.saturating_sub(if row.detail_lines == 0 { 0 } else { small_ellipsis }).max(8);
+        // A single line is cut where it's drawn, so a new width costs it nothing and it shows all that
+        // fits. Lines that wrap keep room for an ellipsis on their last, if they have a limit.
+        let keep = |lines: u8, ellipsis: u32| if lines > 1 { ellipsis } else { 0 };
+        let title_room = room.saturating_sub(tail + keep(row.title_lines, ellipsis)).max(8);
+        let detail_room = room.saturating_sub(keep(row.detail_lines, small_ellipsis)).max(8);
+        let wrap = |lines: u8, room: u32| (lines != 1).then_some(room * scale);
+        let (title_wrap, detail_wrap) = (wrap(row.title_lines, title_room), wrap(row.detail_lines, detail_room));
         if laid.title.is_none() {
             let title = clean::display(&row.title);
             let bold = [Span { range: 0..title.len(), bold: true, ..Span::default() }];
             let spans: &[Span] = if row.title_bold { &bold } else { &[] };
             let (text, style) = cx.content_text(size);
-            let mut layout = text.layout_rich(&title, &style, spans, Some(title_room * scale));
+            let mut layout = text.layout_rich(&title, &style, spans, title_wrap);
             layout.set_align(hug(layout.is_rtl(), rtl));
             laid.title = Some(layout);
-        } else if laid.title_room != title_room
+        } else if title_wrap.is_some()
+            && laid.title_room != title_room
             && let Some(title) = &mut laid.title
         {
-            title.rewrap(Some(title_room * scale));
+            title.rewrap(title_wrap);
         }
         if laid.detail.is_none() {
             let (text, style) = cx.content_text(small);
             let lines = laid.row.detail.iter().map(|line| {
-                let mut layout = text.layout_rich(&line.text, &style, &line.spans, Some(detail_room * scale));
+                let mut layout = text.layout_rich(&line.text, &style, &line.spans, detail_wrap);
                 layout.set_align(hug(layout.is_rtl(), rtl));
                 layout
             });
             laid.detail = Some(lines.collect());
-        } else if laid.detail_room != detail_room {
+        } else if detail_wrap.is_some() && laid.detail_room != detail_room {
             for line in laid.detail.iter_mut().flatten() {
-                line.rewrap(Some(detail_room * scale));
+                line.rewrap(detail_wrap);
             }
         }
         laid.title_room = title_room;
@@ -777,7 +785,7 @@ impl List {
             let wide = badge_width(badge, scale);
             let high = badge.height().div_ceil(scale);
             let x = self.at_far_end(end, wide);
-            let (fill, ink) = if lit { (theme.selection_ink, theme.selection) } else { (theme.accent, theme.selection_ink) };
+            let (fill, ink) = if lit { (theme.selection_ink, theme.selection) } else { (theme.accent, theme.ink) };
             pill(cx, Rect::new(x, middle - high as i32 / 2, wide, high), fill);
             let inset = (wide - badge.width().div_ceil(scale)) as i32 / 2;
             cx.text(badge, x + inset, middle - high as i32 / 2, ink);
@@ -792,24 +800,83 @@ impl List {
         let ink = match row.kind {
             RowKind::Heading => theme.shadow,
             RowKind::Message => theme.disabled_ink,
-            RowKind::Action => theme.accent,
+            RowKind::Action => theme.link,
             _ => cx.ink(),
         };
         let shown = match row.title_lines {
             0 => title.lines(),
             most => title.lines().min(most as usize),
         };
-        let cut = shown < title.lines();
-        let bottom = self.paint_text(cx, title, ellipsis, (row.lead(), laid.title_room), text_y, (shown, cut), over(ink), lit);
-        let mut line_y = bottom;
+        let place = (row.lead(), laid.title_room);
+        let mut line_y = if row.title_lines == 1 {
+            self.paint_one_line(cx, title, ellipsis, place, text_y, over(ink), lit)
+        } else {
+            self.paint_text(cx, title, ellipsis, place, text_y, (shown, shown < title.lines()), over(ink), lit)
+        };
+        let place = (row.lead(), laid.detail_room);
         let detail = laid.detail.as_deref().unwrap_or(&[]);
         for (layout, shown) in detail_shown(row, detail) {
-            let cut = shown < layout.lines();
-            line_y = self.paint_text(cx, layout, small_ellipsis, (row.lead(), laid.detail_room), line_y, (shown, cut), over(theme.disabled_ink), lit);
+            line_y = if row.detail_lines == 1 {
+                self.paint_one_line(cx, layout, small_ellipsis, place, line_y, over(theme.disabled_ink), lit)
+            } else {
+                self.paint_text(cx, layout, small_ellipsis, place, line_y, (shown, shown < layout.lines()), over(theme.disabled_ink), lit)
+            };
         }
         if cx.focused() && self.cursor == Some(at) {
             cx.focus_ring(Rect::new(1, y, width.saturating_sub(2), laid.height));
         }
+    }
+    /// Draws the first line of text that doesn't wrap at the start side of its room, and says where the
+    /// next line goes. What doesn't fit is cut with an ellipsis at the end its reading finishes.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_one_line(
+        &self,
+        cx: &mut PaintCx,
+        layout: &RichLayout,
+        ellipsis: &TextLayout,
+        place: (u32, u32),
+        y: i32,
+        color: u32,
+        forced: bool,
+    ) -> i32 {
+        let (lead, room) = place;
+        let scale = cx.scale();
+        let (offset, advance) = layout.line_span(0);
+        let wide = advance.div_ceil(scale);
+        let height = layout.height_of(1).div_ceil(scale);
+        let left = self.mirror(lead, room);
+        let inset = offset / scale as i32;
+        let draw = |cx: &mut PaintCx, x: i32, area: Rect| {
+            if forced {
+                // All of it takes the one color, as a selected row needs.
+                let only = oscar_text::Bounds {
+                    x: (area.x - x) * scale as i32,
+                    y: 0,
+                    width: area.w * scale,
+                    height: area.h * scale,
+                };
+                cx.rich_text(layout, x, y, color, Some(1), Some(only));
+            } else {
+                cx.rich_text_within(layout, x, y, color, Some(1), area);
+            }
+        };
+        if wide <= room && layout.lines() == 1 {
+            let at = if self.rtl { left + (room - wide) as i32 } else { left };
+            draw(cx, at - inset, Rect::new(at, y, wide, height));
+            return y + height as i32;
+        }
+        let dots = ellipsis.width().div_ceil(scale);
+        let kept = room.saturating_sub(dots).min(wide);
+        if layout.is_rtl() {
+            // It reads from its right end, so that's the part to keep.
+            let at = left + dots as i32;
+            draw(cx, at + kept as i32 - wide as i32 - inset, Rect::new(at, y, kept, height));
+            cx.text(ellipsis, left, y, color);
+        } else {
+            draw(cx, left - inset, Rect::new(left, y, kept, height));
+            cx.text(ellipsis, left + kept as i32, y, color);
+        }
+        y + height as i32
     }
     /// Draws wrapped text at the start side of its room, with an ellipsis if there's more than shows,
     /// and says where the next line goes. `place` is its distance from the row's start and its room.

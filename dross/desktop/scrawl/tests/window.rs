@@ -1,8 +1,8 @@
 //! The window, driven as a user would, with a pretend disk.
 use oscar_intl::Intl;
-use oscar_scrawl::{HEIGHT, Request, Scrawl, ToolKind, WIDTH, spell::Dictionary};
+use oscar_scrawl::{HEIGHT, Request, Scrawl, WIDTH, spell::Dictionary};
 use oscar_text::TextSystem;
-use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Role, Ui, UiOptions, BackendEvent};
+use oscar_ui::{Event, FileEntry, Headless, Input, Key, Mods, Relation, Role, Ui, UiOptions, BackendEvent};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const FONTS: &[&str] = &[
@@ -48,6 +48,13 @@ fn text_system() -> TextSystem {
 fn dictionary() -> Dictionary {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/en-words.txt");
     Dictionary::new(leak(&path))
+}
+
+fn press_named(window: &mut Ui<Headless>, name: &str) {
+    let button = window.find(Role::Button, name).unwrap_or_else(|| panic!("no {name}"));
+    let (x, y) = (button.rect.x + 4, button.rect.y + 4);
+    window.input(Input::Pointer { x, y, down: true });
+    window.input(Input::Pointer { x, y, down: false });
 }
 
 impl World {
@@ -112,11 +119,7 @@ impl World {
     fn serve(&mut self, request: Request) {
         match request {
             Request::OpenTool(tool) => {
-                let (width, height) = tool.size();
-                let options = UiOptions { width, height, scale: 1, text: text_system(), intl: Intl::new(&["en"]) };
-                let mut window = Ui::open(Headless::default(), options).unwrap();
-                self.app.tool_opened(&mut self.ui, &mut window, tool);
-                self.tool = Some(window);
+                self.tool = self.app.open_tool(&mut self.ui, tool);
             }
             Request::ListFiles(folder) => {
                 let prefix = if folder.is_empty() { String::new() } else { format!("{folder}/") };
@@ -200,6 +203,18 @@ impl World {
             .find(|i| i.role == role && i.name == name && i.rect.w != 0)
             .unwrap_or_else(|| panic!("no {name}"));
         self.click(info.rect.x + info.rect.w as i32 / 2, info.rect.y + info.rect.h as i32 / 2);
+    }
+    /// Clicks a button of the alert open over the page.
+    fn answer(&mut self, name: &str) {
+        let alert = self.ui.dialog_window().expect("an alert");
+        press_named(alert, name);
+        self.settle();
+    }
+    /// Clicks a button of the alert open over the tool's window.
+    fn answer_in_tool(&mut self, name: &str) {
+        let alert = self.tool().dialog_window().expect("an alert");
+        press_named(alert, name);
+        self.settle();
     }
     fn has(&mut self, role: Role, name: &str) -> bool {
         self.ui.find(role, name).is_some_and(|i| i.rect.w != 0)
@@ -495,8 +510,42 @@ fn a_shortcut_in_a_tool_window_reaches_the_document() {
 #[test]
 fn no_room_for_a_tool_says_so() {
     let mut world = World::new();
-    world.app.tool_refused(&mut world.ui, ToolKind::Spelling);
+    world.ui.backend_mut().refuse_windows = true;
+    world.tool_menu('s');
+    assert!(world.tool.is_none());
     assert!(world.status().contains("No room for another window"));
+}
+
+#[test]
+fn each_tool_is_related_to_the_page_as_it_works_with_it() {
+    let mut world = with_files();
+    world.open("a.md", "hello\n");
+    let relation = |world: &mut World| world.tool().backend().related.clone().unwrap().0;
+    world.shortcut('o');
+    assert_eq!(relation(&mut world), Relation::Modal);
+    world.press(Key::Character('s'), Mods::SUPER | Mods::SHIFT);
+    assert_eq!(relation(&mut world), Relation::Modal);
+    world.ui.input(Input::Key { key: Key::Character('i'), mods: Mods(Mods::ALT) });
+    world.settle();
+    world.press(Key::Character('p'), 0);
+    assert_eq!(relation(&mut world), Relation::Modal);
+    world.tool_menu('w');
+    assert_eq!(relation(&mut world), Relation::Child);
+    world.tool_menu('s');
+    assert_eq!(relation(&mut world), Relation::Beside);
+    assert_eq!(world.tool().backend().related.clone().unwrap().1, "Spelling");
+}
+
+#[test]
+fn a_shortcut_in_a_file_window_stays_there() {
+    let mut world = with_files();
+    world.type_text("kept");
+    world.shortcut('o');
+    world.tool().input(Input::Key { key: Key::Character('n'), mods: Mods(Mods::SUPER) });
+    world.settle();
+    assert!(world.ui.dialog_window().is_none());
+    assert!(world.tool.is_some());
+    assert_eq!(world.app.text(), "kept");
 }
 
 /// Where a row of the Open window's list is, in that window.
@@ -620,17 +669,18 @@ fn cancelling_open_changes_nothing() {
 #[test]
 fn opening_a_file_over_unsaved_changes_asks_first() {
     let mut world = with_files();
-    world.shortcut('o');
-    // The window doesn't stop the page being edited, so it's asked when the file's chosen.
     world.type_text("unsaved");
+    world.shortcut('o');
     click_file(&mut world, 2, 2);
     assert!(world.tool.is_none());
     assert_eq!(world.app.text(), "unsaved");
-    world.click_named(Role::Button, "Cancel");
+    write_png(world.ui.dialog_window().unwrap(), "17-unsaved");
+    world.answer("Cancel");
     assert_eq!(world.app.text(), "unsaved");
+    assert_eq!(world.app.path(), None);
     world.shortcut('o');
     click_file(&mut world, 2, 2);
-    world.click_named(Role::Button, "Discard");
+    world.answer("Discard");
     assert_eq!(world.app.path(), Some("b.md"));
     assert_eq!(world.app.text(), "text of b.md\n");
 }
@@ -671,26 +721,54 @@ fn save_as_over_another_file_asks_first() {
     click_file(&mut world, 2, 1);
     assert_eq!(world.tool_file_name(), "b.md");
     world.press_in_tool("Save");
-    // Nothing's written yet, and the window says what would go.
+    // Nothing's written yet, and an alert over the window says what would go.
     assert_eq!(world.disk["b.md"], b"text of b.md\n");
-    assert!(world.tool().summary().contains("Replace"), "{}", world.tool().summary());
-    write_png(world.tool(), "15-replace");
-    // Changing the name is a new question, and the button says Save again.
-    let field = world.tool().find(Role::TextField, "File name:").unwrap().rect;
-    let tool = world.tool();
-    tool.input(Input::Pointer { x: field.x + 4, y: field.y + 4, down: true });
-    tool.input(Input::Pointer { x: field.x + 4, y: field.y + 4, down: false });
-    world.settle();
-    world.type_in_tool("x");
-    assert!(world.tool().find(Role::Button, "Save").is_some());
-    assert!(world.tool().find(Role::Button, "Replace").is_none());
-    world.tool().input(Input::Key { key: Key::Character('a'), mods: Mods(Mods::SUPER) });
-    world.settle();
-    world.type_in_tool("b.md\n");
+    let alert = world.tool().dialog_window().expect("an alert");
+    assert!(alert.find(Role::Label, "Replace b.md?").is_some(), "{}", alert.summary());
+    assert_eq!(alert.backend().related.clone().unwrap(), (Relation::Modal, "Replace File".into()));
+    write_png(alert, "15-replace");
+    // Not replacing goes back to the window, with the name still there to change.
+    world.answer_in_tool("Cancel");
+    assert!(world.tool.is_some());
     assert_eq!(world.disk["b.md"], b"text of b.md\n");
-    world.press_in_tool("Replace");
+    assert_eq!(world.tool_file_name(), "b.md");
+    world.press_in_tool("Save");
+    // Enter means Cancel, so that a stray press replaces nothing.
+    let alert = world.tool().dialog_window().unwrap();
+    alert.input(Input::Key { key: Key::Enter, mods: Mods::default() });
+    world.settle();
+    assert_eq!(world.disk["b.md"], b"text of b.md\n");
+    assert!(world.tool().dialog_window().is_none());
+    // Replace does.
+    world.press_in_tool("Save");
+    world.answer_in_tool("Replace");
     assert_eq!(world.disk["b.md"], b"new");
     assert!(world.tool.is_none());
+    assert_eq!(world.app.path(), Some("b.md"));
+}
+
+#[test]
+fn a_second_enter_doesnt_ask_about_replacing_twice() {
+    let mut world = with_files();
+    world.type_text("new");
+    world.shortcut('s');
+    world.type_in_tool("b.md\n");
+    world.type_in_tool("\n");
+    world.answer_in_tool("Replace");
+    assert_eq!(world.disk["b.md"], b"new");
+    assert!(world.tool.is_none());
+}
+
+#[test]
+fn with_no_room_to_ask_nothing_is_replaced() {
+    let mut world = with_files();
+    world.type_text("new");
+    world.shortcut('s');
+    world.tool().backend_mut().refuse_windows = true;
+    world.type_in_tool("b.md\n");
+    assert_eq!(world.disk["b.md"], b"text of b.md\n");
+    assert!(world.tool().find(Role::Label, "No room for another window.").is_some());
+    assert!(world.tool.is_some());
 }
 
 #[test]
@@ -700,7 +778,7 @@ fn typing_the_extension_too_still_asks_before_replacing() {
     world.shortcut('s');
     world.type_in_tool("b.md\n");
     assert_eq!(world.disk["b.md"], b"text of b.md\n");
-    assert!(world.tool().find(Role::Button, "Replace").is_some());
+    assert!(world.tool().dialog_window().unwrap().find(Role::Button, "Replace").is_some());
 }
 
 #[test]
@@ -748,22 +826,23 @@ fn insert_picture_still_asks_for_a_saved_document_first() {
 fn with_no_room_for_the_window_save_as_and_picture_ask_for_a_path() {
     let mut world = World::new();
     world.type_text("hi");
-    world.app.tool_refused(&mut world.ui, ToolKind::SaveAs);
-    world.settle();
+    world.ui.backend_mut().refuse_windows = true;
+    world.press(Key::Character('s'), Mods::SUPER | Mods::SHIFT);
     let field = world.ui.find(Role::TextField, "File path").unwrap();
     assert_eq!(field.value, "untitled.md");
     world.type_text("notes.md\n");
     assert_eq!(world.disk["notes.md"], b"hi");
-    world.app.tool_refused(&mut world.ui, ToolKind::Picture);
+    world.ui.input(Input::Key { key: Key::Character('i'), mods: Mods(Mods::ALT) });
     world.settle();
+    world.press(Key::Character('p'), 0);
     assert!(world.has(Role::TextField, "File path"));
 }
 
 #[test]
 fn with_no_room_for_the_window_open_asks_for_a_path() {
     let mut world = with_files();
-    world.app.tool_refused(&mut world.ui, ToolKind::Open);
-    world.settle();
+    world.ui.backend_mut().refuse_windows = true;
+    world.shortcut('o');
     world.type_text("b.md\n");
     assert_eq!(world.app.path(), Some("b.md"));
 }
@@ -942,8 +1021,9 @@ fn an_autosave_newer_than_the_file_is_offered_back() {
     world.disk.insert(".a.md.autosave".into(), b"unsaved work\n".to_vec());
     world.open("a.md", "saved\n");
     assert_eq!(world.app.text(), "saved\n");
-    assert!(world.has(Role::Button, "Restore"));
-    world.click_named(Role::Button, "Restore");
+    let alert = world.ui.dialog_window().expect("an alert");
+    write_png(alert, "18-restore");
+    world.answer("Restore");
     assert_eq!(world.app.text(), "unsaved work\n");
     assert!(world.app.is_changed());
     // And undo goes back to what the file said.
@@ -956,9 +1036,49 @@ fn an_autosave_can_be_discarded() {
     let mut world = World::new();
     world.disk.insert(".a.md.autosave".into(), b"unsaved work\n".to_vec());
     world.open("a.md", "saved\n");
-    world.click_named(Role::Button, "Don't Restore");
+    world.answer("Don't Restore");
     assert_eq!(world.app.text(), "saved\n");
     assert!(!world.disk.contains_key(".a.md.autosave"));
+}
+
+#[test]
+fn escaping_the_restore_question_loses_nothing() {
+    let mut world = World::new();
+    world.disk.insert(".a.md.autosave".into(), b"unsaved work\n".to_vec());
+    world.open("a.md", "saved\n");
+    let alert = world.ui.dialog_window().unwrap();
+    alert.input(Input::Key { key: Key::Escape, mods: Mods::default() });
+    world.settle();
+    assert!(world.ui.dialog_window().is_none());
+    assert_eq!(world.app.text(), "saved\n");
+    assert!(world.disk.contains_key(".a.md.autosave"));
+    // So it's asked again next time.
+    world.open("a.md", "saved\n");
+    assert!(world.ui.dialog_window().is_some());
+}
+
+#[test]
+fn with_no_room_to_ask_about_an_autosave_it_stays() {
+    let mut world = World::new();
+    world.disk.insert(".a.md.autosave".into(), b"unsaved work\n".to_vec());
+    world.ui.backend_mut().refuse_windows = true;
+    world.open("a.md", "saved\n");
+    assert_eq!(world.app.text(), "saved\n");
+    assert!(world.disk.contains_key(".a.md.autosave"));
+    assert!(world.status().contains("No room"), "{}", world.status());
+}
+
+#[test]
+fn with_no_room_to_ask_about_unsaved_changes_nothing_is_lost() {
+    let mut world = World::new();
+    world.type_text("x");
+    world.ui.backend_mut().refuse_windows = true;
+    world.ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    world.settle();
+    assert!(!world.app.closed);
+    assert!(world.status().contains("No room"), "{}", world.status());
+    world.shortcut('n');
+    assert_eq!(world.app.text(), "x");
 }
 
 #[test]
@@ -968,7 +1088,16 @@ fn closing_with_unsaved_changes_asks() {
     world.ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
     world.settle();
     assert!(!world.app.closed);
-    world.click_named(Role::Button, "Discard");
+    // A second close box doesn't ask twice, and the alert's own close box keeps the document.
+    world.ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    world.settle();
+    world.ui.dialog_window().unwrap().backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    world.settle();
+    assert!(!world.app.closed);
+    assert!(world.ui.dialog_window().is_none());
+    world.ui.backend_mut().pending.push_back(BackendEvent::CloseRequested);
+    world.settle();
+    world.answer("Discard");
     assert!(world.app.closed);
 }
 
@@ -1468,4 +1597,25 @@ fn a_word_with_no_suggestions_says_so_on_a_line_that_cant_be_chosen() {
     let menu = world.ui.describe().into_iter().find(|i| i.role == Role::Menu).expect("a menu");
     let line = menu.items.iter().find(|i| i.name == "No Suggestions");
     assert!(line.is_some_and(|l| !l.enabled), "{:?}", menu.items);
+}
+
+#[test]
+fn the_keyboard_reaches_the_ruler_and_moves_the_margins_with_ctrl_tab() {
+    let mut world = World::new();
+    world.type_text("text");
+    let ruler = |world: &mut World| world.ui.find(Role::Group, "Ruler").unwrap();
+    assert!(!ruler(&mut world).focused);
+    for _ in 0..4 {
+        if ruler(&mut world).focused {
+            break;
+        }
+        world.press(Key::Tab, Mods::CTRL);
+    }
+    assert!(ruler(&mut world).focused);
+    for _ in 0..2 {
+        world.press(Key::Right, 0);
+    }
+    assert!(world.app.text().contains("left: 1.25in"), "{}", world.app.text());
+    assert!(ruler(&mut world).focused, "it keeps the keyboard");
+    assert_eq!(world.app.text().matches("text").count(), 1);
 }

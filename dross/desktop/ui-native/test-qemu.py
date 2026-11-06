@@ -12,6 +12,8 @@ FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansArabic-Reg
          'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf']
 # Focus starts on the newest window, the form. Alt-Tab goes on to Trash, then to the chat window.
 KEYS = ['tab', 'h', 'i', 'alt-tab', 'alt-tab', 'o', 'k', 'ret']
+# The middle of Trash's Help tile on the screen, for the first window with the pointer moved one for one.
+HELP_TILE = (112, 203)
 
 
 def run(*args, **kwargs):
@@ -32,10 +34,16 @@ def build_chat():
         '--bin', 'oscar-chat-gui', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
 
 
+def build_trash():
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-trash', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+
+
 def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
     run(desktop / 'fonts/fetch.sh')
     if chat_gui:
         build_chat()
+    build_trash()
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-ui-native', '--features', 'native',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
@@ -54,7 +62,7 @@ def image(init_conf, destination, extra=(), chat_gui=False, demo=False):
         modules.append(('oscar-doom', desktop / 'target/x86_64-unknown-linux-musl/release/oscar-doom'))
     if chat_gui:
         modules.append(('oscar-chat-gui', native / 'oscar-chat-gui'))
-    modules.append(('NotoSansCJKjp-Regular.otf', desktop / 'target/fonts/NotoSansCJKjp-Regular.otf'))
+    modules.append(('NotoSansCJKjp-Regular.otf', desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf'))
     modules += [(name, desktop / 'fonts' / name) for name in FONTS]
     modules += list(extra)
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', init_conf, '--rootfs', rootfs,
@@ -183,6 +191,8 @@ def apps():
     keys += ['ctrl-shift-t', 'pause', 'pause'] + list('uname') + ['spc', 'minus', 'a', 'ret']
     keys += ['meta_l-spc', 'pause', 'n', 'o', 'pause', 'ret', 'pause', 'pause', 'pause', 'pause']
     keys += list('notes') + ['ret'] + list('saved') + ['meta_l-s', 'pause'] + list('a') + ['ret', 'pause', 'pause', 'shot-saved']
+    # Losing changes needs an answer, in an alert over the window: Enter there keeps them, and typing goes on where it was.
+    keys += list('kept') + ['meta_l-n', 'pause', 'pause', 'shot-unsaved', 'ret', 'pause', 'pause'] + list('x') + ['meta_l-s', 'pause', 'pause', 'shot-kept']
     # Text copied in Notepad goes to the terminal's shell through the window server. The wheel over
     # the terminal then shows its history and comes back.
     keys += list('echo') + ['spc', 'p', 'a', 's', 't', 'e', 'd', 'meta_l-a', 'meta_l-c', 'pause']
@@ -208,7 +218,7 @@ def apps():
     listing = subprocess.run([debugfs, '-R', 'ls -l /home', str(disk)], capture_output=True, text=True).stdout
     print('saved', repr(saved))
     print(listing)
-    for name in ['windows', 'saved', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
+    for name in ['windows', 'saved', 'unsaved', 'kept', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -216,7 +226,7 @@ def apps():
         if 'launcher:' in line or 'oscar-term:' in line or 'oscar-notepad:' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
-    if b'saved' not in saved:
+    if b'saved' not in saved or b'keptx' not in saved:
         raise SystemExit(f'Notepad saved {saved!r}; see {log}')
 
 
@@ -237,15 +247,53 @@ def boot_and_type(destination, disk, keys, ready='input ready'):
     threading.Thread(target=driver, args=(log, monitor, ready, keys), daemon=True).start()
     with log.open('w') as stream:
         status = subprocess.run(
-            ['timeout', os.getenv('TIMEOUT', '180'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
+            ['timeout', os.getenv('TIMEOUT', '260'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
              '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
              '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
-             '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick',
+             *(['-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick'] if disk else []),
              '-monitor', f'unix:{monitor},server,nowait', '-serial', 'stdio', '-display', 'none', '-no-reboot', '-net', 'none'],
             stdout=stream, stderr=subprocess.STDOUT).returncode
     return log, status
+
+
+def trash():
+    """Trash under the CPU window server, on its own: its commands, a file it was given, its controls from the keyboard
+    and the mouse, and its history. Typing exit ends it, which only the shell can do, and that ends the check."""
+    destination = desktop / 'target/ui-trash'
+    destination.mkdir(parents=True, exist_ok=True)
+    notes = destination / 'notes.txt'
+    notes.write_text('hello from a file\n')
+    image(here / 'qemu-trash-init.conf', destination, extra=[('notes.txt', notes)])
+    keys = ['pause', 'shot-prompt'] + typed_keys('cat notes.txt\nls\n') + ['pause', 'shot-commands']
+    # From the keyboard: to the controls, to Files, and back to the terminal by using it.
+    keys += ['ctrl-tab', 'pause', 'shot-controls', 'tab', 'ret', 'pause', 'shot-files']
+    # On to Clear, and the same again.
+    keys += ['ctrl-tab'] + ['tab'] * 3 + ['ret', 'pause', 'shot-cleared']
+    # With the mouse: the Help tile, from the screen's corner, then the history in half pages.
+    keys += ['move-2000,-2000', 'pause', f'move{HELP_TILE[0]},{HELP_TILE[1]}', 'pause', 'button1', 'button0', 'pause', 'shot-help']
+    keys += typed_keys('help\n') * 8 + ['pause', 'shot-end', 'pgup', 'pause', 'shot-older', 'pgdn', 'pause', 'shot-newer']
+    keys += typed_keys('exit\n')
+    # The check starts after the self-test, so the keyboard is ready long before the window.
+    log, status = boot_and_type(destination, None, keys, ready='display: taken')
+    shots = {}
+    for name in ['windows', 'prompt', 'commands', 'controls', 'files', 'cleared', 'help', 'end', 'older', 'newer', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+            shots[name] = (destination / f'{name}.ppm').read_bytes()
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'trash' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
+            print(line[:170])
+    print('status', status)
+    if status != 33 or 'init: all checks passed' not in text or 'panic' in text:
+        raise SystemExit(f'trash failed: QEMU status {status}; see {log}')
+    different = [('prompt', 'commands'), ('commands', 'controls'), ('controls', 'files'), ('files', 'cleared'), ('cleared', 'help'), ('end', 'older')]
+    wrong = [pair for pair in different if shots[pair[0]] == shots[pair[1]]]
+    if wrong or shots['end'] != shots['newer']:
+        raise SystemExit(f'trash failed: nothing changed between {wrong}, or the history did not come back; see {destination}')
+    print('trash: ok')
 
 
 def disk_desktop():
@@ -364,11 +412,23 @@ def scrawl():
     keys += ['meta_l-s', 'pause', 'pause', 'shot-save-as'] + list('letter') + ['ret', 'pause', 'pause', 'shot-saved']
     # The saved file is in the list, on top of the page, and opens by name.
     keys += ['meta_l-o', 'pause', 'pause', 'shot-open'] + list('letter') + ['dot', 'm', 'd', 'ret', 'pause', 'pause', 'shot-reopened']
+    # Saving over another file asks, in an alert over the file window. Enter there cancels, and going to Replace replaces.
+    keys += typed('zz') + ['meta_l-shift-s', 'pause', 'pause'] + list('other') + ['ret', 'pause', 'pause', 'shot-saved-other']
+    keys += typed('y') + ['meta_l-shift-s', 'pause', 'pause'] + list('letter') + ['ret', 'pause', 'pause', 'shot-replace']
+    keys += ['ret', 'pause', 'pause', 'shot-not-replaced', 'ret', 'pause', 'pause', 'tab', 'ret', 'pause', 'pause', 'shot-replaced']
+    # While an alert asks about unsaved changes, a press on the page only brings it forward and typing goes to it. After it, the caret's where it was.
+    keys += typed('q') + ['meta_l-n', 'pause', 'pause', 'shot-unsaved', 'button1', 'button0', 'pause', 'shot-press-refused', 'w', 'pause', 'esc', 'pause', 'pause', 'shot-kept']
+    keys += typed('e') + ['meta_l-s', 'pause', 'pause']
+    # Word count stays above the page when the page is pressed, and the page takes typing.
+    keys += ['alt-t', 'pause', 'w', 'pause', 'pause', 'button1', 'button0', 'pause', 'shot-count-above'] + typed('r') + ['pause', 'shot-count-follows', 'alt-tab', 'pause', 'esc', 'pause']
+    keys += ['meta_l-s', 'pause', 'pause', 'shot-end']
     log, status = boot_and_type(destination, disk, keys)
     debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
     saved = subprocess.run([debugfs, '-R', 'cat /home/letter.md', str(disk)], capture_output=True).stdout
+    other = subprocess.run([debugfs, '-R', 'cat /home/other.md', str(disk)], capture_output=True).stdout
     print('saved', repr(saved))
-    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'save-as', 'saved', 'open', 'reopened', 'typed']:
+    print('other', repr(other))
+    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'save-as', 'saved', 'open', 'reopened', 'saved-other', 'replace', 'not-replaced', 'replaced', 'unsaved', 'press-refused', 'kept', 'count-above', 'count-follows', 'end', 'typed']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -378,6 +438,10 @@ def scrawl():
     print('status', status)
     if b'receive' not in saved or b'*' not in saved or b'the' not in saved:
         raise SystemExit(f'Scrawl saved {saved!r}; see {log}')
+    # Typing went on where it was through each question: the press and the letter at the alert went nowhere. The press with
+    # only word count open reached the page, whose last line it put the caret on.
+    if b'zzyqe' not in saved or b'ther' not in saved or b'zz' not in other or b'zzy' in other:
+        raise SystemExit(f'Scrawl saved {saved!r} and {other!r}; see {log}')
 
 
 class NetworkedMachine:
@@ -691,6 +755,7 @@ def services():
     destination.mkdir(parents=True, exist_ok=True)
     build_chat()
     run(sys.executable, dross / 'user/python/build.py', stdout=subprocess.DEVNULL)
+    build_trash()
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-notepad', '--features', 'app',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     for package in ['oscar-desktop-native', 'oscar-launcher']:
@@ -787,6 +852,7 @@ def python():
     destination = desktop / 'target/ui-python'
     destination.mkdir(parents=True, exist_ok=True)
     run(sys.executable, dross / 'user/python/build.py', stdout=subprocess.DEVNULL)
+    build_trash()
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native', '--features', 'native',
         '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
     run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
@@ -864,6 +930,8 @@ native fsd @disk=block @files=files %writable=1 %files-root=/home
 
 
 def main():
+    if '--trash' in sys.argv:
+        return trash()
     if '--python' in sys.argv:
         return python()
     if '--disk-desktop' in sys.argv:

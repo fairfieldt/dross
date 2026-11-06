@@ -56,6 +56,14 @@ impl TerminalView {
     pub fn grid(&self) -> Option<(usize, usize)> {
         self.model.as_ref().map(|m| (m.cols(), m.rows()))
     }
+    /// The terminal itself, once laid out, for a window that does more with it than carry bytes.
+    pub fn model(&self) -> Option<&Terminal> {
+        self.model.as_ref()
+    }
+    /// The same, to change. Call through `Ui::update`, then `prepare_glyphs`.
+    pub fn model_mut(&mut self) -> Option<&mut Terminal> {
+        self.model.as_mut()
+    }
     /// Sends what's copied to the shell. Call through `Ui::update`.
     pub fn paste(&mut self, cx: &mut Cx) {
         if let Some(text) = cx.request_paste() {
@@ -108,7 +116,8 @@ impl TerminalView {
             cx.repaint();
         }
     }
-    fn scroll(&mut self, cx: &mut Cx, lines: i32) -> Handled {
+    /// Moves the view through the history, older if `lines` is positive.
+    pub fn scroll(&mut self, cx: &mut Cx, lines: i32) -> Handled {
         if let Some(model) = &mut self.model {
             model.scroll_view(lines);
             cx.repaint();
@@ -117,7 +126,7 @@ impl TerminalView {
         Handled::Yes
     }
     /// The characters on screen, shaped once each, so that a repaint is only glyph copies.
-    fn prepare_glyphs(&mut self, cx: &mut Cx) {
+    pub fn prepare_glyphs(&mut self, cx: &mut Cx) {
         let Some(model) = &self.model else {
             return;
         };

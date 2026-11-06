@@ -7,9 +7,9 @@ extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
 use oscar_text::Truncate;
 use oscar_ui::{
-    Backend, Event, Id, Key, Mods, Msg, Ui,
+    Alert, Answer, Backend, Event, Id, Key, Mods, Msg, OpenDialog, Ui,
     widgets::{
-        Align, Button, Column, Label, MenuBar, MenuEntry, MenuItem, Row, Stack, TextArea, primary_shift_shortcut,
+        Button, Column, Label, MenuBar, MenuEntry, MenuItem, Row, Stack, TextArea, primary_shift_shortcut,
         primary_shortcut,
     },
 };
@@ -67,7 +67,6 @@ enum Prompt {
 
 const STATUS_PAGE: usize = 0;
 const PROMPT_PAGE: usize = 1;
-const CONFIRM_PAGE: usize = 2;
 
 pub struct Notepad {
     bar: Id<MenuBar>,
@@ -78,10 +77,9 @@ pub struct Notepad {
     prompt_field: Id<TextArea>,
     prompt_ok: Id<Button>,
     prompt_cancel: Id<Button>,
-    discard: Id<Button>,
-    keep: Id<Button>,
     prompt: Option<Prompt>,
-    after: Option<After>,
+    /// Asking whether to lose unsaved changes, and what's to happen if so.
+    unsaved: Option<(OpenDialog, After)>,
     path: Option<String>,
     /// The text as last opened or saved.
     saved: String,
@@ -148,12 +146,6 @@ impl Notepad {
         let prompt_cancel = ui.add(prompt_row, Button::new(m::cancel()).cancel());
         let prompt_ok = ui.add(prompt_row, Button::new(m::ok()));
 
-        let confirm = ui.add(foot, Row::new().padding(4).gap(6).align(Align::Center));
-        let question = ui.add(confirm, Label::new(m::unsaved()));
-        ui.set_flex(question, 1);
-        let keep = ui.add(confirm, Button::new(m::cancel()));
-        let discard = ui.add(confirm, Button::new(m::discard()));
-
         ui.focus(area);
         Self {
             bar,
@@ -164,10 +156,8 @@ impl Notepad {
             prompt_field,
             prompt_ok,
             prompt_cancel,
-            discard,
-            keep,
             prompt: None,
-            after: None,
+            unsaved: None,
             path: None,
             saved: String::new(),
             changed: false,
@@ -216,7 +206,6 @@ impl Notepad {
 
     fn back_to_document<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.prompt = None;
-        self.after = None;
         self.page(ui, STATUS_PAGE);
         ui.focus(self.area);
     }
@@ -241,18 +230,19 @@ impl Notepad {
 
     /// Runs `after` now, or asks first if that would lose unsaved changes.
     fn guarded<B: Backend>(&mut self, ui: &mut Ui<B>, after: After) {
-        if self.changed {
-            self.after = Some(after);
-            self.page(ui, CONFIRM_PAGE);
-            ui.frame().ok();
-            ui.focus(self.keep);
-        } else {
+        if !self.changed {
             self.proceed(ui, after);
+        } else if self.unsaved.is_none() {
+            let question = Alert::new(m::unsaved_title(), m::unsaved()).destructive(m::discard());
+            match question.open(ui) {
+                Ok(alert) => self.unsaved = Some((alert, after)),
+                // Nothing's lost without asking.
+                Err(_) => self.show_status(ui, Some(m::no_room())),
+            }
         }
     }
 
     fn proceed<B: Backend>(&mut self, ui: &mut Ui<B>, after: After) {
-        self.after = None;
         match after {
             After::New => {
                 ui.update(self.area, |a, cx| a.set_text(cx, ""));
@@ -338,23 +328,27 @@ impl Notepad {
     /// Responds to one event from `Ui::wait`. Returns whether the title should change.
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> bool {
         let before = (self.changed, self.path.clone());
+        if let Some((alert, after)) = &self.unsaved
+            && let Some(answer) = alert.handle(&event)
+        {
+            let after = *after;
+            self.unsaved = None;
+            if answer == Answer::Confirm {
+                self.proceed(ui, after);
+            }
+            return before != (self.changed, self.path.clone());
+        }
         match event {
             Event::Command(command) => self.command(ui, command),
             Event::Changed(id) if id == self.area => {
                 self.changed = ui.get(self.area).is_some_and(|a| a.text() != self.saved);
-                if self.prompt.is_none() && self.after.is_none() {
+                if self.prompt.is_none() {
                     self.show_status(ui, None);
                 }
             }
             Event::Submitted(id) if id == self.prompt_field => self.submit_prompt(ui),
             Event::Activated(id) if id == self.prompt_ok => self.submit_prompt(ui),
             Event::Activated(id) if id == self.prompt_cancel => self.back_to_document(ui),
-            Event::Activated(id) if id == self.keep => self.back_to_document(ui),
-            Event::Activated(id) if id == self.discard => {
-                if let Some(after) = self.after {
-                    self.proceed(ui, after);
-                }
-            }
             Event::UnhandledKey {
                 key: Key::Character(c),
                 mods,
@@ -367,7 +361,7 @@ impl Notepad {
             },
             Event::UnhandledKey {
                 key: Key::Escape, ..
-            } if self.prompt.is_some() || self.after.is_some() => {
+            } if self.prompt.is_some() => {
                 self.back_to_document(ui);
             }
             Event::CloseRequested => self.guarded(ui, After::Quit),

@@ -166,7 +166,12 @@ pub trait Widget: Any {
     fn focusable(&self) -> bool {
         false
     }
-    /// Whether Tab goes to this control rather than moving focus, as in a terminal.
+    /// Whether focus comes here only by Tab, so that a press leaves it where it was, as on the bar of a
+    /// split: dragging that shouldn't take the keyboard from what's being typed in.
+    fn tab_only(&self) -> bool {
+        false
+    }
+    /// Whether Tab goes to this control rather than moving focus, as in a terminal. Ctrl-Tab still does.
     fn wants_tab(&self) -> bool {
         false
     }
@@ -214,6 +219,8 @@ pub enum DefaultRole {
     Default,
     /// Escape activates it.
     Cancel,
+    /// Enter and Escape both do, for a button that's the only choice or the safe one.
+    Both,
 }
 
 /// A control that can hold others, so `Ui::add` can check its parent at compile time.

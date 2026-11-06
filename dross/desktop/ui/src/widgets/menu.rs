@@ -744,7 +744,7 @@ impl Pane {
             if let Some(layout) = &line.layout {
                 let inset = (PAD_X + self.gutter) as i32;
                 let text_x = if rtl {
-                    end - inset - layout.width() as i32 / scale
+                    end - inset - layout.width().div_ceil(scale as u32) as i32
                 } else {
                     start + inset
                 };

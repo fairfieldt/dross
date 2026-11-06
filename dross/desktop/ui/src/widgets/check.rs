@@ -1,7 +1,7 @@
 //! Choices the user marks.
 use super::label::Text;
 use crate::{
-    Action, Cx, Dir, Event, Handled, InputEvent, Item, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Action, Cx, Dir, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
     State, Widget,
 };
 use alloc::{string::String, vec, vec::Vec};
@@ -12,7 +12,7 @@ const MARK: u32 = 13;
 const GAP: u32 = 6;
 const PAD: u32 = 2;
 /// How far the dotted line around focused words stands off from them.
-const RING: u32 = 3;
+const RING_OFF: u32 = 3;
 /// How much smaller a detail line's text is than the label's.
 const SMALLER: u32 = 2;
 
@@ -218,8 +218,8 @@ impl Widget for Checkbox {
         }
         if cx.focused() {
             let wide = self.label.width(scale).max(self.detail.as_ref().map_or(0, |d| d.width(scale)));
-            let wide = wide.min(room) + RING * 2;
-            let x = if self.rtl { room as i32 + RING as i32 - wide as i32 } else { words_x - RING as i32 };
+            let wide = wide.min(room) + RING_OFF * 2;
+            let x = if self.rtl { room as i32 + RING_OFF as i32 - wide as i32 } else { words_x - RING_OFF as i32 };
             cx.focus_ring(Rect::new(x, 0, wide, h));
         }
     }
@@ -291,6 +291,258 @@ impl Widget for Checkbox {
     fn action(&mut self, cx: &mut Cx, action: &Action) {
         if *action == Action::Activate {
             self.toggle(cx);
+        }
+    }
+}
+
+/// A ring's half width on each of its rows. It's as tall as a checkbox's box.
+const RING: [i32; 13] = [2, 4, 5, 5, 6, 6, 6, 6, 6, 5, 5, 4, 2];
+
+/// A round button that can hold a dot, its edge lit as a checkbox's is.
+fn draw_radio(cx: &mut PaintCx, x: i32, y: i32, pressed: bool, on: bool) {
+    let ground = match (cx.enabled(), pressed) {
+        (true, false) => cx.theme().paper,
+        (true, true) => cx.theme().panel,
+        (false, _) => cx.theme().face,
+    };
+    let (shadow, light) = (cx.theme().shadow, cx.theme().light);
+    let middle = x + MARK as i32 / 2;
+    for (row, half) in RING.into_iter().enumerate() {
+        let line = y + row as i32;
+        cx.fill(Rect::new(middle - half, line, half as u32 * 2 + 1, 1), ground);
+        // The top and bottom rows are all edge. On the others, the edge goes as far as the row beyond.
+        let beyond = if row < 6 { row.checked_sub(1) } else { Some(row + 1).filter(|r| *r < RING.len()) };
+        let Some(beyond) = beyond.map(|r| RING[r]) else {
+            let edge = if row == 0 { shadow } else { light };
+            cx.fill(Rect::new(middle - half, line, half as u32 * 2 + 1, 1), edge);
+            continue;
+        };
+        let run = (half - beyond).max(1);
+        cx.fill(Rect::new(middle - half, line, run as u32, 1), shadow);
+        cx.fill(Rect::new(middle + half - run + 1, line, run as u32, 1), light);
+    }
+    if on {
+        let ink = cx.ink();
+        draw_dot(cx, middle - 2, y + MARK as i32 / 2 - 2, ink);
+    }
+}
+
+/// One choice among several, in a column. The group is one stop for Tab, and the arrow keys move the
+/// choice within it, the way they point. Each change the user makes emits `Event::Changed`.
+pub struct RadioGroup {
+    label: Msg,
+    name: String,
+    options: Vec<Words>,
+    chosen: Option<usize>,
+    /// The option a press is on.
+    pressed: Option<usize>,
+    rtl: bool,
+    scale: u32,
+    width: u32,
+}
+impl RadioGroup {
+    /// `label` names the group for tests and assistive technology. Options can be the program's own
+    /// words or someone else's.
+    pub fn new<T: Into<Text>>(label: Msg, options: impl IntoIterator<Item = T>) -> Self {
+        Self {
+            label,
+            name: String::new(),
+            options: options.into_iter().map(|o| Words::new(o.into(), false)).collect(),
+            chosen: None,
+            pressed: None,
+            rtl: false,
+            scale: 1,
+            width: 0,
+        }
+    }
+    pub fn with_chosen(mut self, chosen: usize) -> Self {
+        self.set_chosen(Some(chosen));
+        self
+    }
+    /// Says which is chosen, if any. Call through `Ui::update`. No event follows.
+    pub fn set_chosen(&mut self, chosen: Option<usize>) {
+        self.chosen = chosen.filter(|c| *c < self.options.len());
+    }
+    pub fn chosen(&self) -> Option<usize> {
+        self.chosen
+    }
+    fn choose(&mut self, cx: &mut Cx, index: usize) {
+        if self.chosen != Some(index) && index < self.options.len() {
+            self.chosen = Some(index);
+            let id = cx.id();
+            cx.emit(Event::Changed(id));
+            cx.repaint();
+        }
+    }
+    fn step(&mut self, cx: &mut Cx, forward: bool) {
+        let count = self.options.len();
+        if count == 0 {
+            return;
+        }
+        let at = match (self.chosen, forward) {
+            (Some(at), true) => (at + 1) % count,
+            (Some(at), false) => (at + count - 1) % count,
+            (None, true) => 0,
+            (None, false) => count - 1,
+        };
+        self.choose(cx, at);
+    }
+    /// An option's height, and how far its mark sits below its top.
+    fn row(&self, words: &Words, scale: u32) -> (u32, u32) {
+        let drop = mark_drop(words, scale);
+        (words.height(scale).max(drop + MARK) + PAD * 2, drop)
+    }
+    /// Each option's top and height.
+    fn rows(&self, scale: u32) -> Vec<(i32, u32)> {
+        let mut y = 0;
+        self.options
+            .iter()
+            .map(|words| {
+                let (height, _) = self.row(words, scale);
+                let at = y;
+                y += height as i32;
+                (at, height)
+            })
+            .collect()
+    }
+}
+impl Widget for RadioGroup {
+    fn measure(&mut self, cx: &mut Cx, proposal: Proposal) -> Size {
+        self.rtl = cx.direction() == Dir::Rtl;
+        if self.name.is_empty() {
+            self.name = cx.format(&self.label);
+        }
+        let room = proposal.width.map(|w| w.saturating_sub(MARK + GAP));
+        let scale = cx.scale();
+        self.scale = scale;
+        let (mut wide, mut tall) = (0, 0);
+        for words in &mut self.options {
+            words.lay_out(cx, room);
+            wide = wide.max(words.width(scale));
+        }
+        for words in &self.options {
+            tall += self.row(words, scale).0;
+        }
+        Size {
+            width: MARK + GAP + wide,
+            height: tall,
+        }
+    }
+    fn arrange(&mut self, cx: &mut Cx, size: Size) {
+        self.width = size.width;
+        let room = size.width.saturating_sub(MARK + GAP);
+        for words in &mut self.options {
+            words.lay_out(cx, Some(room));
+        }
+    }
+    fn paint(&self, cx: &mut PaintCx) {
+        let w = cx.width();
+        let scale = cx.scale();
+        let room = w.saturating_sub(MARK + GAP);
+        let (mark_x, words_x) = if self.rtl {
+            (w as i32 - MARK as i32, 0)
+        } else {
+            (0, (MARK + GAP) as i32)
+        };
+        let ink = cx.ink();
+        // The keyboard is on the chosen one, or if there's none the first.
+        let current = self.chosen.unwrap_or(0);
+        for (index, (words, (y, height))) in self.options.iter().zip(self.rows(scale)).enumerate() {
+            let top = y + PAD as i32;
+            let mark_y = top + mark_drop(words, scale) as i32;
+            draw_radio(cx, mark_x, mark_y, self.pressed == Some(index), self.chosen == Some(index));
+            words.paint(cx, self.rtl, words_x, top, room, ink);
+            if cx.focused() && index == current {
+                let wide = words.width(scale).min(room) + RING_OFF * 2;
+                let x = if self.rtl { room as i32 + RING_OFF as i32 - wide as i32 } else { words_x - RING_OFF as i32 };
+                cx.focus_ring(Rect::new(x, y, wide, height));
+            }
+        }
+    }
+    fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+        let scale = cx.scale();
+        let at_row = |this: &Self, y: i32| this.rows(scale).iter().position(|(top, height)| y >= *top && y < *top + *height as i32);
+        match *event {
+            InputEvent::PointerDown { y, .. } => {
+                self.pressed = at_row(self, y);
+                cx.capture_pointer();
+                cx.repaint();
+                Handled::Yes
+            }
+            InputEvent::PointerMove { y, .. } => {
+                if cx.has_capture() && self.pressed.is_some() && self.pressed != at_row(self, y) {
+                    self.pressed = None;
+                    cx.repaint();
+                }
+                Handled::Yes
+            }
+            InputEvent::PointerUp { x, y } => {
+                let was = self.pressed.take();
+                cx.release_pointer();
+                cx.repaint();
+                let across = x >= 0 && (x as u32) < cx.size().width;
+                if let Some(index) = was.filter(|index| across && at_row(self, y) == Some(*index)) {
+                    self.choose(cx, index);
+                }
+                Handled::Yes
+            }
+            // Arrow keys move as they point, so left and right swap when the window reads from the right.
+            InputEvent::Key { key: key @ (Key::Up | Key::Down | Key::Left | Key::Right), .. } => {
+                let forward = match key {
+                    Key::Down => true,
+                    Key::Up => false,
+                    Key::Right => !self.rtl,
+                    _ => self.rtl,
+                };
+                self.step(cx, forward);
+                Handled::Yes
+            }
+            InputEvent::Text(" ") => {
+                if self.chosen.is_none() {
+                    self.choose(cx, 0);
+                }
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
+    }
+    fn focusable(&self) -> bool {
+        !self.options.is_empty()
+    }
+    fn baseline(&self) -> Option<i32> {
+        let layout = self.options.first()?.layout.as_ref()?;
+        Some(layout.baseline() + PAD as i32)
+    }
+    fn semantics(&self) -> Semantics {
+        let rows = self.rows(self.scale);
+        let items = self
+            .options
+            .iter()
+            .zip(rows)
+            .enumerate()
+            .map(|(index, (words, (y, height)))| Item {
+                role: Role::Radio,
+                name: words.shown.clone(),
+                state: State {
+                    checked: self.chosen == Some(index),
+                    ..State::default()
+                },
+                enabled: true,
+                rect: Rect::new(0, y, self.width, height),
+                ..Item::default()
+            })
+            .collect();
+        Semantics {
+            role: Role::RadioGroup,
+            name: self.name.clone(),
+            value: self.chosen.and_then(|c| self.options.get(c)).map_or(String::new(), |w| w.shown.clone()),
+            items,
+            ..Semantics::default()
+        }
+    }
+    fn action(&mut self, cx: &mut Cx, action: &Action) {
+        if let Action::Choose(index) = *action {
+            self.choose(cx, index);
         }
     }
 }

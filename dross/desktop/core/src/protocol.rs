@@ -3,7 +3,7 @@ use alloc::{string::String, vec::Vec};
 
 /// Change this with any change to the messages. Programs and the window server must have the same one, and shipped
 /// programs are kept by it, so that a window server only finds those made for it.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const MAX_PACKET: usize = 60 * 1024;
 pub const HEADER: usize = 20;
 pub const MAX_TITLE: usize = 80;
@@ -155,6 +155,10 @@ pub enum Message {
     /// Exactly one channel endpoint accompanies this: a new connection, for another window of the program, which opens
     /// over this window if `over`.
     Connect { over: bool },
+    /// Exactly one channel endpoint accompanies this: a new connection, whose windows are children of this window. They
+    /// stay above it, rise with it and close with it, and while a `modal` one is open this window takes no input. They
+    /// open centered over it if `over`, else wherever there's room. One too large for the screen is made smaller.
+    ConnectChild { modal: bool, over: bool },
     /// The answer: `len` bytes of UTF-8 in the one memory capability with it. Zero, with none, if
     /// there's nothing to paste or the window may not have it.
     ClipboardData {
@@ -279,6 +283,11 @@ impl Packet {
             Message::Connect { over } => {
                 p.push(u8::from(*over));
                 26
+            }
+            Message::ConnectChild { modal, over } => {
+                p.push(u8::from(*modal));
+                p.push(u8::from(*over));
+                30
             }
             Message::ClipboardData { len } => {
                 put(&mut p, *len);
@@ -428,6 +437,10 @@ impl Packet {
             },
             (23, 0) => Message::ClipboardRequest,
             (26, 1) => Message::Connect { over: boolean(p[0])? },
+            (30, 2) => Message::ConnectChild {
+                modal: boolean(p[0])?,
+                over: boolean(p[1])?,
+            },
             (24, 4) => Message::ClipboardData {
                 len: get(p, 0)?,
             },

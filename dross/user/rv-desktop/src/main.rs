@@ -15,8 +15,17 @@ use oscar_desktop_native::window::Window;
 dross_rt::main!(main);
 const WINDOWD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_WINDOWD"));
 const TRASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_TRASH"));
+const SANS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_FONT_SANS"));
+const MONO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/DROSS_RV_FONT_MONO"));
 fn main(boot: Handle) -> i32 {
     rv_gpu::run(boot, desktop)
+}
+/// A font for a client, which gets the only handle, and that one read-only.
+fn font(bytes: &[u8]) -> Handle {
+    let memory = image(bytes);
+    let read = sys::dup(memory, rights::READ | rights::MAP | rights::TRANSFER).expect("font handle");
+    sys::close(memory).unwrap();
+    read
 }
 fn image(bytes: &[u8]) -> Handle {
     let len = (bytes.len() as u64 + 4095) & !4095;
@@ -198,6 +207,8 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         Builder::default()
             .handle("window", app)
             .handle("ready", ready_child)
+            .handle("file/NotoSans-Regular.ttf", font(SANS))
+            .handle("file/NotoSansMono-Regular.ttf", font(MONO))
             .value("width", if headless { "640" } else { "1000" })
             .value("height", if headless { "440" } else { "700" }),
         u64::MAX,

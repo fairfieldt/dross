@@ -2,3 +2,4 @@ save = {{保存}}
 files = .input {$count :number}
   .match $count
   * {{{$count} 個のファイル}}
+due = {{期限 {$when :date}}}
