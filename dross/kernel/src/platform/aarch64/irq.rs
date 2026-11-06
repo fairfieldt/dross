@@ -10,7 +10,11 @@ const FIRST_SPI: u32 = 32;
 const GICD_CTLR: u64 = 0;
 const GICD_ISENABLER: u64 = 0x100;
 const GICD_ICENABLER: u64 = 0x180;
+const GICD_ICACTIVER: u64 = 0x380;
+const GICD_IPRIORITYR: u64 = 0x400;
 const GICD_ICFGR: u64 = 0xc00;
+/// What Linux uses, so that firmware's own priorities, if any, stay above them.
+const PRIORITY: u32 = 0xa0a0a0a0;
 const GICD_IGROUPR: u64 = 0x80;
 const GICD_IROUTER: u64 = 0x6100;
 const GICD_RWP: u32 = 1 << 31;
@@ -70,9 +74,16 @@ pub fn init(fdt: &fdt::Fdt<'_>) {
     let lines = ((io::read32(dist() + 4) & 31) + 1) * 32;
     let mut word = FIRST_SPI / 32;
     while word < lines / 32 {
-        // Group 1 and masked, whatever firmware left.
-        io::write32(dist() + GICD_IGROUPR + word as u64 * 4, u32::MAX);
-        io::write32(dist() + GICD_ICENABLER + word as u64 * 4, u32::MAX);
+        // Group 1, masked and inactive, whatever firmware left. Level-triggered until `configure` says otherwise.
+        let at = word as u64 * 4;
+        io::write32(dist() + GICD_IGROUPR + at, u32::MAX);
+        io::write32(dist() + GICD_ICENABLER + at, u32::MAX);
+        io::write32(dist() + GICD_ICACTIVER + at, u32::MAX);
+        for quarter in 0..8 {
+            io::write32(dist() + GICD_IPRIORITYR + word as u64 * 32 + quarter * 4, PRIORITY);
+        }
+        io::write32(dist() + GICD_ICFGR + at * 2, 0);
+        io::write32(dist() + GICD_ICFGR + at * 2 + 4, 0);
         word += 1;
     }
     wait_dist();
@@ -106,6 +117,10 @@ pub fn init_cpu() {
     let sgi = frame + GICR_SGI;
     io::write32(sgi + GICD_IGROUPR, u32::MAX);
     io::write32(sgi + GICD_ICENABLER, u32::MAX);
+    io::write32(sgi + GICD_ICACTIVER, u32::MAX);
+    for quarter in 0..8 {
+        io::write32(sgi + GICD_IPRIORITYR + quarter * 4, PRIORITY);
+    }
     let timer = TIMER.load(Ordering::Relaxed) as u32;
     io::write32(sgi + GICD_ISENABLER, 1 << crate::interrupts::RESCHED | 1 << timer);
     unsafe {
@@ -115,17 +130,41 @@ pub fn init_cpu() {
             "orr {tmp}, {tmp}, #1",
             "msr s3_0_c12_c12_5, {tmp}",
             "isb",
-            // ICC_PMR_EL1: no priority filter. ICC_BPR1_EL1: no grouping. ICC_IGRPEN1_EL1: on.
+            // ICC_PMR_EL1: what Linux lets through. ICC_BPR1_EL1: no grouping.
             "msr s3_0_c4_c6_0, {pmr}",
             "msr s3_0_c12_c12_3, xzr",
-            "msr s3_0_c12_c12_7, {on}",
+            // ICC_CTLR_EL1: EOI also deactivates, whichever way firmware left it.
+            "mrs {tmp}, s3_0_c12_c12_4",
+            "bic {tmp}, {tmp}, #2",
+            "msr s3_0_c12_c12_4, {tmp}",
             "isb",
             tmp = out(reg) _,
-            pmr = in(reg) 0xffu64,
-            on = in(reg) 1u64,
+            pmr = in(reg) 0xf0u64,
         );
     }
+    clear_active_priorities();
+    unsafe {
+        // ICC_IGRPEN1_EL1: on.
+        asm!("msr s3_0_c12_c12_7, {on}", "isb", on = in(reg) 1u64);
+    }
     crate::apic::timer_disarm();
+}
+/// An interrupt firmware took and never finished would hold back everything of its priority or lower. How many of these
+/// registers exist depends on how many priority bits the CPU implements, and the others aren't there to write.
+fn clear_active_priorities() {
+    let control: u64;
+    unsafe {
+        asm!("mrs {}, s3_0_c12_c12_4", out(reg) control);
+        let bits = (control >> 8 & 7) + 1;
+        asm!("msr s3_0_c12_c9_0, xzr");
+        if bits >= 6 {
+            asm!("msr s3_0_c12_c9_1, xzr");
+        }
+        if bits >= 7 {
+            asm!("msr s3_0_c12_c9_2, xzr", "msr s3_0_c12_c9_3, xzr");
+        }
+        asm!("isb");
+    }
 }
 /// Sets a shared peripheral interrupt's trigger, from the device tree.
 pub fn configure(source: u32, edge: bool) {

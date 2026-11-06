@@ -206,6 +206,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dwc3d"
+version = "0.1.0"
+dependencies = [
+ "dma-memory",
+ "dross-rt",
+ "oscar-ethernet",
+]
+
+[[package]]
 name = "edutest"
 version = "0.1.0"
 dependencies = [
@@ -613,6 +622,15 @@ checksum = "3636327a6d88a38c0f2567fb695ec7ba27b3483d1877730486605aa0866da201"
 dependencies = [
  "bitflags",
  "uguid",
+]
+
+[[package]]
+name = "ufsd"
+version = "0.1.0"
+dependencies = [
+ "dma-memory",
+ "dross-abi",
+ "dross-rt",
 ]
 
 [[package]]

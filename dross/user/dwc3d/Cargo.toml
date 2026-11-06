@@ -1,0 +1,19 @@
+[package]
+name = "dwc3d"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+native = ["dep:dross-rt", "dross-rt/runtime"]
+
+[dependencies]
+dma-memory = { path = "../dma-memory" }
+dross-rt = { path = "../rt", default-features = false, optional = true }
+oscar-ethernet = { path = "../../unix/ethernet" }
+
+[[bin]]
+name = "dwc3d"
+required-features = ["native"]
+test = false
+bench = false

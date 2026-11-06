@@ -1,5 +1,7 @@
-//! QEMU virt: Linux-format Image, device tree, PSCI, GICv3, generic timer, PL011.
+//! Device-tree AArch64 boards entered like Linux: Image, device tree, PSCI, GICv3, generic timer. QEMU virt and the OnePlus 6T.
+mod board;
 mod devices;
+mod map;
 #[path = "../fdt/boot.rs"]
 mod boot;
 #[path = "../fdt/memory.rs"]
@@ -15,40 +17,42 @@ use crate::{
     mem,
     memory::Memory,
     object::{Entry, Object},
-    paging::{self, ACCESSED, AP_READ_ONLY, ATTR_DEVICE_BLOCK, ATTR_NORMAL, NOT_GLOBAL, PXN, SHAREABLE, TABLE, UXN, VALID},
+    paging::{self, ACCESSED, AP_READ_ONLY, ATTR_DEVICE_BLOCK, ATTR_NONCACHED, ATTR_NORMAL, DEVICE_MAP, NOT_GLOBAL, PXN, SHAREABLE, UXN},
     process,
     resource::{Kind, Resource},
     sched,
 };
 use alloc::{sync::Arc, vec::Vec};
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use dross_abi::io;
-/// QEMU virt's RAM window, which nothing else in the machine overlaps, whether or not RAM fills it.
-const RAM_BASE: u64 = 0x4000_0000;
-const RAM_LIMIT: u64 = 0x40_0000_0000;
-/// Physical to linked address of the image: 0x40200000 runs at 0xffffffff80200000.
-const IMAGE_OFFSET: u64 = 0xffff_ffff_8000_0000 - RAM_BASE;
-const IMAGE_L3_TABLES: usize = 32;
+/// How much physical address space the direct map can reach.
+const RAM_LIMIT: u64 = 1 << 39;
+/// Where the image is linked; it's mapped there wherever it was loaded.
+const IMAGE_VA: u64 = 0xffff_ffff_8020_0000;
+const FRAMEBUFFER_VA: u64 = 0xffff_fff1_0000_0000;
+/// The largest device tree the kernel takes, which is what it maps to read one. QEMU doubles a -dtb's size with free space.
+const TREE_LIMIT: u64 = 4 << 20;
+/// How long a failure stays on the screen before the phone resets.
+const FAILURE_HOLD_S: u64 = 30;
 #[repr(C, align(4096))]
 struct Table([u64; 512]);
-#[repr(C, align(4096))]
-struct Tables([[u64; 512]; IMAGE_L3_TABLES]);
 #[unsafe(no_mangle)]
 static mut IDENTITY_L0: Table = Table([0; 512]);
-static mut IDENTITY_L1: Table = Table([0; 512]);
 #[unsafe(no_mangle)]
 static mut KERNEL_L0: Table = Table([0; 512]);
-static mut DIRECT_L1: Table = Table([0; 512]);
-static mut DEVICE_L1: Table = Table([0; 512]);
-static mut IMAGE_L1: Table = Table([0; 512]);
-static mut IMAGE_L2: Table = Table([0; 512]);
-static mut IMAGE_L3: Tables = Tables([[0; 512]; IMAGE_L3_TABLES]);
 static mut EMPTY_L0: Table = Table([0; 512]);
+/// The linked address of the image less its physical one.
+static IMAGE_OFFSET: AtomicU64 = AtomicU64::new(0);
 static UART: AtomicU64 = AtomicU64::new(0);
+static UART_GENI: AtomicBool = AtomicBool::new(false);
 // Set before the first UART write, independently of time/per-CPU init.
 static UART_WAIT_TICKS: AtomicU64 = AtomicU64::new(1);
-static PSCI_SMC: AtomicBool = AtomicBool::new(false);
+const PSCI_NONE: u8 = 0;
+const PSCI_HVC: u8 = 1;
+const PSCI_SMC: u8 = 2;
+static PSCI: AtomicU8 = AtomicU8::new(PSCI_NONE);
+static CAN_POWER_OFF: AtomicBool = AtomicBool::new(false);
 unsafe extern "C" {
     static __kernel_end: u8;
     static __text_end: u8;
@@ -60,12 +64,12 @@ global_asm!(
 .section .text.entry
 .global _start
 _start:
-    // The Linux arm64 Image header: 4 KiB pages, placed at RAM + 2 MiB.
+    // The Linux arm64 Image header: 4 KiB pages, at RAM + 2 MiB where a loader honors that, and anywhere else as well.
     b a64_start
     .word 0
     .quad 0x200000
     .quad __image_size
-    .quad 2
+    .quad 10
     .quad 0
     .quad 0
     .quad 0
@@ -73,8 +77,10 @@ _start:
     .word 0
 a64_start:
     msr daifset, #15
-    msr tpidr_el1, xzr
     mov x19, x0
+    adr x20, _start
+    bl a64_to_el1
+    msr tpidr_el1, xzr
     mrs x0, currentel
     cmp x0, #4
     b.ne a64_hang
@@ -96,6 +102,7 @@ a64_start:
 2:  adrp x0, A64_BOOT_STACK
     add x0, x0, :lo12:A64_BOOT_STACK
     add sp, x0, #65536
+    mov x0, x19
     bl a64_build_tables
     bl a64_mmu_on
     ldr x0, =a64_high
@@ -105,6 +112,7 @@ a64_high:
     add x0, x0, :lo12:A64_BOOT_STACK
     add sp, x0, #65536
     mov x0, x19
+    mov x1, x20
     bl a64_boot
 a64_hang:
     wfe
@@ -112,8 +120,9 @@ a64_hang:
 .global a64_secondary
 a64_secondary:
     msr daifset, #15
-    msr tpidr_el1, xzr
     mov x19, x0
+    bl a64_to_el1
+    msr tpidr_el1, xzr
     bl a64_mmu_on
     ldr x0, =a64_secondary_high
     br x0
@@ -122,6 +131,35 @@ a64_secondary_high:
     mrs x0, mpidr_el1
     bl a64_ap
     b a64_hang
+// Firmware may enter at EL2. Nothing here uses it, so give EL1 what it needs and go there.
+a64_to_el1:
+    mrs x9, currentel
+    cmp x9, #8
+    b.ne 1f
+    // EL1 runs AArch64 and doesn't trap to EL2, keeping whichever way E2H has to be.
+    mrs x9, hcr_el2
+    orr x9, x9, #(1 << 31)
+    bic x9, x9, #(1 << 27)
+    msr hcr_el2, x9
+    // The physical counter and timer, in both of the register's layouts.
+    mrs x9, cnthctl_el2
+    orr x9, x9, #3
+    orr x9, x9, #0xc00
+    msr cnthctl_el2, x9
+    msr cntvoff_el2, xzr
+    msr vttbr_el2, xzr
+    // ICC_SRE_EL2: the GIC's system registers, for EL1 too.
+    mrs x9, s3_4_c12_c9_5
+    orr x9, x9, #1
+    orr x9, x9, #8
+    msr s3_4_c12_c9_5, x9
+    isb
+    // EL1h with everything masked.
+    mov x9, #0x3c5
+    msr spsr_el2, x9
+    msr elr_el2, x30
+    eret
+1:  ret
 a64_invalidate:
     mrs x2, ctr_el0
     ubfx x2, x2, #16, #4
@@ -135,8 +173,9 @@ a64_invalidate:
 2:  dsb sy
     ret
 a64_mmu_on:
-    // Attribute 0: normal write-back. 1: device nGnRE.
-    mov x0, #0x04ff
+    // Attribute 0: normal write-back. 1: device nGnRE. 2: normal non-cacheable.
+    movz x0, #0x04ff
+    movk x0, #0x44, lsl #16
     msr mair_el1, x0
     // 48-bit addresses and 4 KiB pages in both halves, walks cacheable and inner shareable.
     movz x0, #0x3510
@@ -169,67 +208,35 @@ A64_BOOT_STACK:
 "#
 );
 /// Runs with the MMU off, at the physical load address. It only uses PC-relative addresses, and everything it
-/// writes is in the zeroed BSS. Maps the identity GiB for turning the MMU on, then RAM, device registers and the image.
+/// writes is in the zeroed BSS. Maps what the kernel runs on until it can read the tree: this code's own page at its
+/// physical address, device registers, the image, and the tree, none of them firmware's memory.
 #[unsafe(no_mangle)]
-extern "C" fn a64_build_tables() {
-    const BLOCK: u64 = VALID | ACCESSED | PXN | UXN;
-    fn link(entry: *mut u64, table: u64) {
-        unsafe { entry.write(table | VALID | TABLE) };
-    }
+extern "C" fn a64_build_tables(dtb: u64) {
+    let mapper = map::Mapper { offset: 0 };
+    let normal = ACCESSED | SHAREABLE | ATTR_NORMAL;
     unsafe {
-        let identity_l0 = core::ptr::addr_of_mut!(IDENTITY_L0) as *mut u64;
-        let identity_l1 = core::ptr::addr_of_mut!(IDENTITY_L1) as *mut u64;
-        link(identity_l0, identity_l1 as u64);
-        identity_l1
-            .add((RAM_BASE >> 30) as usize)
-            .write(RAM_BASE | VALID | ACCESSED | SHAREABLE | ATTR_NORMAL | NOT_GLOBAL);
-
+        let identity = core::ptr::addr_of_mut!(IDENTITY_L0) as *mut u64;
         let root = core::ptr::addr_of_mut!(KERNEL_L0) as *mut u64;
-        let direct = core::ptr::addr_of_mut!(DIRECT_L1) as *mut u64;
-        link(root.add(256), direct as u64);
-        let mut gib = RAM_BASE >> 30;
-        while gib < RAM_LIMIT >> 30 {
-            direct.add(gib as usize).write(gib << 30 | BLOCK | SHAREABLE | ATTR_NORMAL);
-            gib += 1;
-        }
-        let device = core::ptr::addr_of_mut!(DEVICE_L1) as *mut u64;
-        link(root.add(257), device as u64);
-        device.write(BLOCK | ATTR_DEVICE_BLOCK);
-
-        let image_l1 = core::ptr::addr_of_mut!(IMAGE_L1) as *mut u64;
-        let image_l2 = core::ptr::addr_of_mut!(IMAGE_L2) as *mut u64;
-        let image_l3 = core::ptr::addr_of_mut!(IMAGE_L3) as *mut u64;
-        link(root.add(511), image_l1 as u64);
-        link(image_l1.add(510), image_l2 as u64);
+        let start = core::ptr::addr_of!(_start_marker) as u64;
         let text_end = core::ptr::addr_of!(__text_end) as u64;
         let rodata_end = core::ptr::addr_of!(__rodata_end) as u64;
         let end = core::ptr::addr_of!(__kernel_end) as u64;
-        let first = core::ptr::addr_of!(_start_marker) as u64;
-        let mut pa = first;
-        let mut page = 0;
-        while pa < end {
-            if page % 512 == 0 {
-                let block = page / 512;
-                if block == IMAGE_L3_TABLES {
-                    a64_image_too_large();
-                }
-                link(image_l2.add(1 + block), image_l3.add(block * 512) as u64);
-            }
-            let permissions = if pa < text_end {
-                AP_READ_ONLY | UXN
-            } else if pa < rodata_end {
-                AP_READ_ONLY | PXN | UXN
-            } else {
-                PXN | UXN
-            };
-            image_l3.add(page).write(pa | VALID | TABLE | ACCESSED | SHAREABLE | ATTR_NORMAL | permissions);
-            pa += 4096;
-            page += 1;
+        let total = u32::from_be(((dtb + 4) as *const u32).read_volatile()) as u64;
+        let tree_start = dtb & !4095;
+        let tree_end = (dtb + total.min(TREE_LIMIT)).next_multiple_of(4096);
+        let mapped = mapper.map(identity, start, start, 4096, normal | NOT_GLOBAL)
+            && mapper.map(root, DEVICE_MAP, 0, 1 << 30, ACCESSED | ATTR_DEVICE_BLOCK | PXN | UXN)
+            && mapper.map(root, IMAGE_VA, start, text_end - start, normal | AP_READ_ONLY | UXN)
+            && mapper.map(root, IMAGE_VA + (text_end - start), text_end, rodata_end - text_end, normal | AP_READ_ONLY | PXN | UXN)
+            && mapper.map(root, IMAGE_VA + (rodata_end - start), rodata_end, end - rodata_end, normal | PXN | UXN)
+            && mapper.map(root, mem::virt(tree_start), tree_start, tree_end - tree_start, normal | PXN | UXN);
+        if !mapped {
+            a64_tables_exhausted();
         }
         // Nothing here is seen through the caches until the MMU comes on.
-        let start = core::ptr::addr_of!(__bss_start) as u64;
-        let stop = core::ptr::addr_of!(__bss_end) as u64;
-        a64_invalidate(start, stop);
+        let bss = core::ptr::addr_of!(__bss_start) as u64;
+        let bss_end = core::ptr::addr_of!(__bss_end) as u64;
+        a64_invalidate(bss, bss_end);
     }
 }
 unsafe extern "C" {
@@ -239,9 +246,42 @@ unsafe extern "C" {
     static __bss_end: u8;
     fn a64_invalidate(start: u64, end: u64);
 }
-fn a64_image_too_large() -> ! {
+fn a64_tables_exhausted() -> ! {
     loop {
         unsafe { asm!("wfe") };
+    }
+}
+/// RAM the tree doesn't keep for firmware, and the image, which is RAM whatever the tree says.
+fn map_direct(board: &board::Board, image: (u64, u64)) {
+    let mapper = map::Mapper { offset: IMAGE_OFFSET.load(Ordering::Relaxed) };
+    let root = core::ptr::addr_of_mut!(KERNEL_L0) as *mut u64;
+    let attributes = ACCESSED | SHAREABLE | ATTR_NORMAL | PXN | UXN;
+    let mut holes = [(0, 0); 64];
+    let holes = &mut holes[..board.holes().len()];
+    holes.copy_from_slice(board.holes());
+    let mut usable = [(0, 0); 96];
+    let count = bootinfo::direct_map::usable(board.ram(), holes, &mut usable).expect("fragmented RAM");
+    unsafe {
+        for &(start, end) in &usable[..count] {
+            assert!(mapper.map(root, mem::virt(start), start, end - start, attributes), "direct map tables");
+        }
+        assert!(mapper.map(root, mem::virt(image.0), image.0, image.1 - image.0, attributes), "direct map tables");
+        asm!("dsb ishst", "isb");
+    }
+}
+/// A firmware framebuffer is firmware's memory, so it's mapped apart from RAM, uncached so the display sees each write.
+fn start_framebuffer(framebuffer: &bootinfo::Framebuffer) {
+    let mapper = map::Mapper { offset: IMAGE_OFFSET.load(Ordering::Relaxed) };
+    let root = core::ptr::addr_of_mut!(KERNEL_L0) as *mut u64;
+    let start = framebuffer.base & !4095;
+    let length = (framebuffer.base + framebuffer.size).next_multiple_of(4096) - start;
+    let mapped = unsafe { mapper.map(root, FRAMEBUFFER_VA, start, length, ACCESSED | ATTR_NONCACHED | PXN | UXN) };
+    assert!(mapped, "framebuffer tables");
+    unsafe {
+        asm!("dsb ishst", "isb");
+    }
+    if let Some(console) = crate::fbcon::Console::at(framebuffer, FRAMEBUFFER_VA + (framebuffer.base - start)) {
+        log::init_framebuffer(console);
     }
 }
 pub fn uart_put(b: u8) {
@@ -251,6 +291,9 @@ pub fn uart_put(b: u8) {
     }
     let budget = UART_WAIT_TICKS.load(Ordering::Relaxed);
     let started = cpu::rdtsc();
+    if UART_GENI.load(Ordering::Relaxed) {
+        return geni_put(base, b, started, budget);
+    }
     loop {
         // PL011 flag register: transmit FIFO full.
         if io::read32(base + 0x18) & 0x20 == 0 {
@@ -263,51 +306,132 @@ pub fn uart_put(b: u8) {
         core::hint::spin_loop();
     }
 }
+/// One byte through a Qualcomm GENI serial engine, polled, as Linux's early console does: the transfer's length, the
+/// command, the byte, then the command's completion.
+fn geni_put(base: u64, b: u8, started: u64, budget: u64) {
+    const STATUS: u64 = 0x40;
+    const TX_LENGTH: u64 = 0x270;
+    const COMMAND: u64 = 0x600;
+    const IRQ_STATUS: u64 = 0x610;
+    const IRQ_CLEAR: u64 = 0x618;
+    const TX_FIFO: u64 = 0x700;
+    const COMMAND_ACTIVE: u32 = 1;
+    const COMMAND_DONE: u32 = 1;
+    const START_TX: u32 = 1 << 27;
+    let waiting = |register: u64, bits: u32, set: bool| {
+        while (io::read32(base + register) & bits != 0) != set {
+            if cpu::rdtsc().wrapping_sub(started) >= budget {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        true
+    };
+    if !waiting(STATUS, COMMAND_ACTIVE, false) {
+        return;
+    }
+    io::write32(base + TX_LENGTH, 1);
+    io::write32(base + COMMAND, START_TX);
+    io::write32(base + TX_FIFO, b as u32);
+    waiting(IRQ_STATUS, COMMAND_DONE, true);
+    io::write32(base + IRQ_CLEAR, io::read32(base + IRQ_STATUS));
+}
 #[macro_export]
 #[cfg(target_arch = "aarch64")]
 macro_rules! println {($($a:tt)*)=>{$crate::log::print(format_args!($($a)*))};}
+/// Goes to firmware if the tree says how. On a phone, `hvc` would go to Qualcomm's hypervisor instead, with unknown effect.
 fn psci(function: u64, a: u64, b: u64, c: u64) -> i64 {
+    const NOT_SUPPORTED: i64 = -1;
     let status: i64;
     unsafe {
-        if PSCI_SMC.load(Ordering::Relaxed) {
-            asm!("smc #0", inlateout("x0") function as i64 => status, in("x1") a, in("x2") b, in("x3") c, clobber_abi("C"));
-        } else {
-            asm!("hvc #0", inlateout("x0") function as i64 => status, in("x1") a, in("x2") b, in("x3") c, clobber_abi("C"));
+        match PSCI.load(Ordering::Relaxed) {
+            PSCI_SMC => asm!("smc #0", inlateout("x0") function as i64 => status, in("x1") a, in("x2") b, in("x3") c, clobber_abi("C")),
+            PSCI_HVC => asm!("hvc #0", inlateout("x0") function as i64 => status, in("x1") a, in("x2") b, in("x3") c, clobber_abi("C")),
+            _ => status = NOT_SUPPORTED,
         }
     }
     status
 }
 pub mod qemu {
-    pub fn reset(_: &str, ok: bool, _: u64) -> ! { exit(ok) }
-    /// QEMU exits zero whichever way a PSCI shutdown went, so the log says which.
-    pub fn exit(ok: bool) -> ! {
+    use super::*;
+    const SYSTEM_OFF: u64 = 0x8400_0008;
+    const SYSTEM_RESET: u64 = 0x8400_0009;
+    fn say(ok: bool) {
         crate::log::emergency(format_args!("aarch64: shutdown ({})", if ok { "success" } else { "failure" }));
-        super::psci(0x8400_0008, 0, 0, 0);
-        crate::cpu::halt_forever()
+    }
+    pub fn reset(_: &str, ok: bool, _: u64) -> ! {
+        say(ok);
+        psci(SYSTEM_RESET, 0, 0, 0);
+        cpu::halt_forever()
+    }
+    /// QEMU exits zero whichever way a PSCI shutdown went, so the log says which. Off a phone would look dead, so a run
+    /// that ends there resets instead, and a failure stays on the screen long enough to read first.
+    pub fn exit(ok: bool) -> ! {
+        if CAN_POWER_OFF.load(Ordering::Relaxed) {
+            say(ok);
+            psci(SYSTEM_OFF, 0, 0, 0);
+            cpu::halt_forever()
+        }
+        if !ok {
+            say(ok);
+            let hz: u64;
+            unsafe {
+                asm!("mrs {}, cntfrq_el0", out(reg) hz);
+            }
+            let started = cpu::rdtsc();
+            while cpu::rdtsc().wrapping_sub(started) < FAILURE_HOLD_S.saturating_mul(hz) {
+                core::hint::spin_loop();
+            }
+        }
+        reset("", ok, 0)
     }
 }
 #[repr(C, align(4096))]
 struct InitImage<T: ?Sized>(T);
 static INIT: &InitImage<[u8]> = &InitImage(*include_bytes!(env!("DROSS_A64_INIT")));
 static AP_INDEX: AtomicU64 = AtomicU64::new(0);
+const AP_LATE: u64 = u64::MAX;
 static AP_READY: AtomicU64 = AtomicU64::new(0);
 fn image_phys(va: u64) -> u64 {
-    va - IMAGE_OFFSET
+    va - IMAGE_OFFSET.load(Ordering::Relaxed)
 }
 fn empty_root() -> u64 {
     image_phys(core::ptr::addr_of!(EMPTY_L0) as u64)
 }
+/// Any exception until cpu::init replaces the early vectors. Reporting one can fault too if it was the screen's memory.
 #[unsafe(no_mangle)]
-extern "C" fn a64_boot(dtb: u64) -> ! {
+extern "C" fn a64_early_fault() -> ! {
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    if ENTERED.swap(true, Ordering::Relaxed) {
+        qemu::reset("", false, 0)
+    }
+    let (syndrome, address, pc): (u64, u64, u64);
+    unsafe {
+        asm!("mrs {}, esr_el1", "mrs {}, far_el1", "mrs {}, elr_el1", out(reg) syndrome, out(reg) address, out(reg) pc);
+    }
+    panic!("fault during early boot: syndrome {syndrome:#x} address {address:#x} pc {pc:#x}")
+}
+#[unsafe(no_mangle)]
+extern "C" fn a64_boot(dtb: u64, image: u64) -> ! {
+    unsafe extern "C" {
+        fn a64_early_vectors();
+    }
+    // Firmware's values: a fault with its vectors loops where nobody can see it, and panic reads tpidr_el1.
+    unsafe {
+        asm!("msr tpidr_el1, xzr", "msr vbar_el1, {}", "isb", in(reg) a64_early_vectors as *const () as u64);
+    }
+    IMAGE_OFFSET.store(core::ptr::addr_of!(_start_marker) as u64 - image, Ordering::Relaxed);
     unsafe {
         crate::arch::load_page_root(empty_root());
     }
-    // QEMU supplied a trusted FDT in RAM, in the direct map from here on. Consume private
-    // firmware entropy before creating a shared view; the range is kept from allocation below.
+    // Firmware supplied a trusted FDT in RAM, already mapped. Consume private firmware
+    // entropy before creating a shared view; the range is kept from allocation below.
     let address = mem::virt(dtb) as *mut u8;
     let total = u32::from_be(unsafe { core::ptr::read_unaligned((address as usize + 4) as *const u32) }) as usize;
-    assert!((40..=2 * 1024 * 1024).contains(&total), "FDT size");
-    let seed = bootinfo::fdt_seed::take(unsafe { core::slice::from_raw_parts_mut(address, total) }).ok().flatten();
+    assert!((40..=TREE_LIMIT as usize).contains(&total), "FDT size");
+    let tree = unsafe { core::slice::from_raw_parts_mut(address, total) };
+    let _ = bootinfo::fdt_nop::strip(tree);
+    let seed = bootinfo::fdt_seed::take(tree).ok().flatten();
     if let Some(seed) = seed { let _ = crate::random::initialize_bytes(seed); }
     let fdt = unsafe { fdt::Fdt::from_ptr(address as *const u8) }.expect("FDT");
     let hz: u64;
@@ -316,23 +440,31 @@ extern "C" fn a64_boot(dtb: u64) -> ! {
     }
     assert!(hz > 0);
     UART_WAIT_TICKS.store(hz.div_ceil(10), Ordering::Relaxed);
-    let uart = fdt
-        .chosen()
-        .stdout()
-        .or_else(|| fdt.find_compatible(&["arm,pl011"]))
-        .expect("console UART");
-    let base = uart.reg().unwrap().next().unwrap().starting_address as u64;
-    UART.store(mem::map_mmio(base, 4096), Ordering::Relaxed);
-    PSCI_SMC.store(
-        fdt.find_compatible(&["arm,psci-1.0", "arm,psci-0.2", "arm,psci"])
-            .and_then(|n| n.property("method"))
-            .and_then(|p| p.as_str())
-            == Some("smc"),
+    let board = board::Board::read(&fdt, RAM_LIMIT);
+    PSCI.store(
+        match board.psci {
+            board::Psci::Smc => PSCI_SMC,
+            board::Psci::Hvc => PSCI_HVC,
+            board::Psci::None => PSCI_NONE,
+        },
         Ordering::Relaxed,
     );
-    crate::println!("aarch64: {} boot", fdt.root().model());
+    CAN_POWER_OFF.store(board.can_power_off, Ordering::Relaxed);
+    match board.uart {
+        board::Uart::Pl011(base) => UART.store(mem::map_mmio(base, 4096), Ordering::Relaxed),
+        board::Uart::Geni(base) => {
+            UART_GENI.store(true, Ordering::Relaxed);
+            UART.store(mem::map_mmio(base, 4096), Ordering::Relaxed);
+        }
+        board::Uart::None => {}
+    }
     let end = image_phys(core::ptr::addr_of!(__kernel_end) as u64);
-    memory::init(&fdt, dtb, (RAM_BASE, end), RAM_LIMIT);
+    map_direct(&board, (image, end));
+    if let Some(framebuffer) = &board.framebuffer {
+        start_framebuffer(framebuffer);
+    }
+    crate::println!("aarch64: {} boot, image at {image:#x}", fdt.root().model());
+    memory::init(&fdt, dtb, (image, end), RAM_LIMIT);
     paging::init(image_phys(core::ptr::addr_of!(KERNEL_L0) as u64), empty_root());
     crate::time::init(hz);
     let mpidr: u64;
@@ -347,6 +479,7 @@ extern "C" fn a64_boot(dtb: u64) -> ! {
     crate::smp::set_online(1);
     #[cfg(feature = "audit-test")]
     {
+        map::audit(paging::kernel_root(), board.ram(), board.holes());
         crate::heap::audit_test();
         crate::paging::audit_test();
         crate::account::audit_test();
@@ -379,36 +512,51 @@ extern "C" fn a64_boot(dtb: u64) -> ! {
         AP_INDEX.store(index as u64, Ordering::Release);
         AP_READY.store(0, Ordering::Release);
         let status = psci(0xc400_0003, id, image_phys(a64_secondary as *const () as u64), stack);
-        assert_eq!(status, 0, "PSCI CPU_ON");
+        // A phone with no console shouldn't die because one core refused.
+        if status != 0 {
+            crate::println!("aarch64: CPU {id:#x} refused to start: PSCI {status}");
+            continue;
+        }
         let until = cpu::rdtsc() + hz;
-        while AP_READY.load(Ordering::Acquire) == 0 {
-            assert!(cpu::rdtsc() < until, "AP startup timeout");
+        while AP_READY.load(Ordering::Acquire) == 0 && cpu::rdtsc() < until {
             core::hint::spin_loop();
+        }
+        if AP_READY.load(Ordering::Acquire) == 0 {
+            // It may still arrive, so it must not take a later CPU's place.
+            AP_INDEX.store(AP_LATE, Ordering::Release);
+            crate::println!("aarch64: CPU {id:#x} didn't start; going on without the rest");
+            break;
         }
         crate::smp::set_online(index + 1);
     }
     crate::println!(
-        "aarch64: {} CPUs, VMSAv8-64 48-bit, counter {} Hz",
+        "aarch64: {} CPUs, VMSAv8-64 48-bit, counter {} Hz, {} boot page tables",
         crate::smp::online(),
-        hz
+        hz,
+        map::tables_used()
     );
     if boot::start(&fdt) { sched::idle(); }
     let init = &INIT.0;
     let image = Arc::new(Memory::module(image_phys(init.as_ptr() as u64), init.len() as u64));
     let (mine, theirs) = ChannelEnd::pair();
-    let source = devices::interrupt_of(&uart).expect("UART interrupt");
+    // The acceptance program receives through a PL011 if there is one; base zero tells it there's none.
+    let pl011 = match board.uart {
+        board::Uart::Pl011(base) => board::console(&fdt).and_then(|node| devices::interrupt_of(&node)).map(|source| (base, source)),
+        _ => None,
+    };
+    let (base, source) = pl011.unwrap_or((0, 0));
     let handles = alloc::vec![
         Entry::new(Object::Memory(image.clone())),
         Entry::new(Object::Resource(Arc::new(Resource::root(Kind::System, 1)))),
         Entry::new(Object::Resource(Arc::new(Resource {
             kind: Kind::Physical,
             base: base & !4095,
-            size: 4096
+            size: if base != 0 { 4096 } else { 0 }
         }))),
         Entry::new(Object::Resource(Arc::new(Resource {
             kind: Kind::Irq,
             base: source as u64,
-            size: 1
+            size: if base != 0 { 1 } else { 0 }
         })))
     ];
     let mut descriptor = Vec::new();
@@ -436,7 +584,11 @@ extern "C" fn a64_ap(mpidr: u64) -> ! {
     unsafe {
         crate::arch::load_page_root(empty_root());
     }
-    let index = AP_INDEX.load(Ordering::Acquire) as u32;
+    let index = AP_INDEX.load(Ordering::Acquire);
+    if index == AP_LATE {
+        cpu::halt_forever();
+    }
+    let index = index as u32;
     cpu::init(index, cpu::mpidr_affinity(mpidr));
     sched::init_cpu();
     crate::irq::init_cpu();
@@ -446,7 +598,7 @@ extern "C" fn a64_ap(mpidr: u64) -> ! {
 
 pub fn device_memory_allowed(pa: u64, len: u64) -> bool {
     let uart = UART.load(Ordering::Relaxed);
-    let uart = (uart - paging::DEVICE_MAP) & !4095;
-    (pa >= uart && pa.checked_add(len).is_some_and(|end| end <= uart + 4096))
+    let uart = uart.wrapping_sub(DEVICE_MAP) & !4095;
+    (UART.load(Ordering::Relaxed) != 0 && pa >= uart && pa.checked_add(len).is_some_and(|end| end <= uart + 4096))
         || devices::allowed(pa, len)
 }

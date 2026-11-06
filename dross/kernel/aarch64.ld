@@ -1,9 +1,9 @@
-/* Loaded at physical 0x40200000 on QEMU virt; linked in the TTBR1 range. */
+/* Linked in the TTBR1 range; it runs from any 4 KiB-aligned physical address. */
 OUTPUT_ARCH(aarch64)
 ENTRY(_start)
 SECTIONS {
     . = 0xffffffff80200000;
-    .text : ALIGN(4K) { KEEP(*(.text.entry)) *(.text .text.*) }
+    .text : ALIGN(4K) { KEEP(*(.text.entry)) __entry_end = .; *(.text .text.*) }
     . = ALIGN(4K); __text_end = .;
     .rodata : ALIGN(4K) { *(.rodata .rodata.*) }
     . = ALIGN(4K); __rodata_end = .;
@@ -13,3 +13,4 @@ SECTIONS {
     __image_size = __kernel_end - _start;
     /DISCARD/ : { *(.eh_frame*) *(.comment) }
 }
+ASSERT(__entry_end - _start <= 4096, "the MMU-on code must fit the one page mapped at its physical address")
