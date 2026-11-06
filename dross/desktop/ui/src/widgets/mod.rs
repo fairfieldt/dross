@@ -17,6 +17,7 @@ mod stack;
 mod tab_bar;
 mod text_area;
 mod tool;
+mod type_ahead;
 
 pub use button::Button;
 pub use check::Checkbox;
@@ -25,7 +26,9 @@ pub use flex::{Align, Column, Row};
 pub use frame::Frame;
 pub use label::{Label, Text};
 pub use list::{List, ListRow, Mark, RichLine, RowKind};
-pub use menu::{MenuBar, MenuEntry, MenuItem, open_context_menu};
+pub use menu::{
+    MenuBar, MenuButton, MenuEntry, MenuItem, open_context_menu, primary_shift_shortcut, primary_shortcut,
+};
 pub use picture::{Picture, fit};
 pub use rich_editor::{Place, RichBlock, RichColors, RichContent, RichEdit, RichEditor, Sheet};
 pub use ruler::Ruler;

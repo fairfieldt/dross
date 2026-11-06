@@ -8,7 +8,10 @@ use alloc::{string::String, vec, vec::Vec};
 use oscar_text::Truncate;
 use oscar_ui::{
     Backend, Event, Id, Key, Mods, Msg, Ui,
-    widgets::{Align, Button, Column, Label, MenuBar, MenuEntry, MenuItem, Row, Stack, TextArea},
+    widgets::{
+        Align, Button, Column, Label, MenuBar, MenuEntry, MenuItem, Row, Stack, TextArea, primary_shift_shortcut,
+        primary_shortcut,
+    },
 };
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
@@ -67,6 +70,7 @@ const PROMPT_PAGE: usize = 1;
 const CONFIRM_PAGE: usize = 2;
 
 pub struct Notepad {
+    bar: Id<MenuBar>,
     area: Id<TextArea>,
     foot: Id<Stack>,
     status: Id<Label>,
@@ -86,42 +90,39 @@ pub struct Notepad {
     pub closed: bool,
 }
 
-fn item(label: Msg, shortcut: &'static str, command: u32) -> MenuEntry {
-    MenuEntry::Item(MenuItem {
-        label,
-        shortcut,
-        command,
-    })
+/// An item with the primary modifier and this key as its shortcut.
+fn item(label: Msg, key: &str, command: u32) -> MenuEntry {
+    MenuEntry::Item(MenuItem::new(label, command).shortcut(primary_shortcut(key)))
 }
 
 impl Notepad {
     pub fn build<B: Backend>(ui: &mut Ui<B>) -> Self {
         let root = ui.root();
-        ui.add(
+        let bar = ui.add(
             root,
             MenuBar::new()
                 .menu(
                     m::file(),
                     vec![
-                        item(m::new(), "Cmd+N", NEW),
-                        item(m::open(), "Cmd+O", OPEN),
-                        item(m::save(), "Cmd+S", SAVE),
-                        item(m::save_as(), "Cmd+Shift+S", SAVE_AS),
+                        item(m::new(), "N", NEW),
+                        item(m::open(), "O", OPEN),
+                        item(m::save(), "S", SAVE),
+                        MenuEntry::Item(MenuItem::new(m::save_as(), SAVE_AS).shortcut(primary_shift_shortcut("S"))),
                         MenuEntry::Separator,
-                        item(m::quit(), "", QUIT),
+                        MenuEntry::Item(MenuItem::new(m::quit(), QUIT)),
                     ],
                 )
                 .menu(
                     m::edit(),
                     vec![
-                        item(m::undo(), "Cmd+Z", UNDO),
-                        item(m::redo(), "Cmd+Y", REDO),
+                        MenuEntry::Item(MenuItem::new(m::undo(), UNDO).shortcut(primary_shortcut("Z")).enabled(false)),
+                        item(m::redo(), "Y", REDO),
                         MenuEntry::Separator,
-                        item(m::cut(), "Cmd+X", CUT),
-                        item(m::copy(), "Cmd+C", COPY),
-                        item(m::paste(), "Cmd+V", PASTE),
+                        item(m::cut(), "X", CUT),
+                        item(m::copy(), "C", COPY),
+                        item(m::paste(), "V", PASTE),
                         MenuEntry::Separator,
-                        item(m::select_all(), "Cmd+A", SELECT_ALL),
+                        item(m::select_all(), "A", SELECT_ALL),
                     ],
                 ),
         );
@@ -155,6 +156,7 @@ impl Notepad {
 
         ui.focus(area);
         Self {
+            bar,
             area,
             foot,
             status,
@@ -324,6 +326,15 @@ impl Notepad {
         }
     }
 
+    /// Makes the menu say what can be done now.
+    fn sync_menu<B: Backend>(&self, ui: &mut Ui<B>) {
+        let can_undo = ui.get(self.area).is_some_and(TextArea::can_undo);
+        let shown = ui.get(self.bar).and_then(|bar| bar.item(UNDO)).is_some_and(|item| item.enabled);
+        if can_undo != shown {
+            ui.update(self.bar, |bar, cx| bar.set_enabled(cx, UNDO, can_undo));
+        }
+    }
+
     /// Responds to one event from `Ui::wait`. Returns whether the title should change.
     pub fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, event: Event) -> bool {
         let before = (self.changed, self.path.clone());
@@ -362,6 +373,7 @@ impl Notepad {
             Event::CloseRequested => self.guarded(ui, After::Quit),
             _ => {}
         }
+        self.sync_menu(ui);
         before != (self.changed, self.path.clone())
     }
 
@@ -373,6 +385,7 @@ impl Notepad {
         self.changed = false;
         self.show_status(ui, None);
         ui.focus(self.area);
+        self.sync_menu(ui);
     }
 
     /// The driver wrote a file.

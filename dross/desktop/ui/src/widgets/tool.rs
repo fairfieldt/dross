@@ -1,4 +1,5 @@
 //! A toolbar's parts: small buttons with pictures on them, and the line between groups of them.
+use super::label::Text;
 use crate::{
     Action, Cx, Event, Handled, InputEvent, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
     Widget,
@@ -18,7 +19,7 @@ pub struct ToolButton {
     icon: Icon,
     label: Msg,
     name: String,
-    shortcut: &'static str,
+    shortcut: Option<Text>,
     tip: String,
     on: bool,
     pressed: bool,
@@ -30,15 +31,16 @@ impl ToolButton {
             icon,
             label,
             name: String::new(),
-            shortcut: "",
+            shortcut: None,
             tip: String::new(),
             on: false,
             pressed: false,
         }
     }
-    /// Shown in its tooltip, for instance "Cmd+B". The program handles the keys.
-    pub fn shortcut(mut self, shortcut: &'static str) -> Self {
-        self.shortcut = shortcut;
+    /// Shown in its tooltip, as `primary_shortcut` says it or in any other words. The program handles
+    /// the keys.
+    pub fn shortcut(mut self, shortcut: impl Into<Text>) -> Self {
+        self.shortcut = Some(shortcut.into());
         self
     }
     /// Shows it pressed in, as a toggle that's on. Call through `Ui::update`.
@@ -54,9 +56,9 @@ impl Widget for ToolButton {
         if self.name.is_empty() {
             self.name = cx.format(&self.label);
             self.tip = self.name.clone();
-            if !self.shortcut.is_empty() {
+            if let Some(shortcut) = &self.shortcut {
                 self.tip.push_str("  ");
-                self.tip.push_str(self.shortcut);
+                self.tip.push_str(&super::menu::shortcut_words(cx, shortcut));
             }
         }
         Size {
