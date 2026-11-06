@@ -211,9 +211,9 @@ and semantics.
 | `RadioGroup` | Arrow keys move within the group |
 | `TextField` | Single line; content type; secret variant |
 | `TextArea` | Multi-line; per-paragraph layout |
-| `NumberField` | Accepts the locale's digits and separators; stores a number, not a string |
+| `NumberField` | Accepts the locale's digits and separators; stores a whole number, not a string |
 | `Select` | Closed list in a popup; type-ahead, folding case until there's a collator |
-| `Slider` | Value goes with reading direction |
+| `Slider` | A whole number; value goes with reading direction |
 | `ProgressBar` | Determinate and indeterminate, which moves only while it's drawn |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
 | `List` | Virtualized; single and multiple selection; type-ahead |
@@ -227,7 +227,7 @@ and semantics.
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 
-Not built yet: `NumberField`, `Slider`, `Dialog`, `Alert`, and a secret `TextField`. `TextArea` covers `TextField`
+Not built yet: `Dialog`, `Alert`, and a secret `TextField`. `TextArea` covers `TextField`
 and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it. A toolbar stays out of tab order, as what's being edited keeps the keyboard, so
 everything on it must also be in a menu.

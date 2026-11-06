@@ -4,8 +4,8 @@ use oscar_text::TextSystem;
 use oscar_ui::{
     Action, Event, Headless, Info, Input, Key, Mods, Rect, Role, Ui, UiOptions,
     widgets::{
-        Button, Checkbox, Column, Grid, Icon, IconView, Image, Label, MenuBar, MenuButton, MenuEntry, MenuItem, Picture, Row,
-        ProgressBar, RadioGroup, Ruler, Scroll, Select, Split, Stack, TextArea, ToolButton, primary_shift_shortcut, primary_shortcut,
+        Button, Checkbox, Column, Grid, Icon, IconView, Image, Label, MenuBar, MenuButton, MenuEntry, MenuItem, NumberField, Picture, Row,
+        ProgressBar, RadioGroup, Ruler, Scroll, Select, Slider, Split, Stack, TextArea, ToolButton, primary_shift_shortcut, primary_shortcut,
     },
 };
 use oscar_ui_gallery::{HEIGHT, WIDTH, m};
@@ -1610,4 +1610,241 @@ fn a_grid_without_flexible_columns_stays_inside_a_narrow_window() {
     assert!(b.x + b.w as i32 <= 120, "{a:?} {b:?}");
     assert!(b.h > a.h, "the long one wraps: {a:?} {b:?}");
     assert_eq!(rect_of(&mut ui, id).w, 120);
+}
+
+fn slider(locale: &str) -> (Ui<Headless>, oscar_ui::Id<Slider>) {
+    let mut ui = open(locale);
+    let root = ui.root();
+    let id = ui.add(root, Slider::new(m::notes(), 0, 100).step(5).value(50));
+    ui.frame().unwrap();
+    (ui, id)
+}
+fn slider_value(ui: &mut Ui<Headless>) -> String {
+    by_role(ui, Role::Slider).value
+}
+
+#[test]
+fn a_slider_moves_from_the_keyboard() {
+    let (mut ui, id) = slider("en");
+    assert_eq!(ui.find(Role::Slider, "Notes").unwrap().value, "50");
+    let before = ui.canvas().pixels().to_vec();
+    key(&mut ui, Key::Tab);
+    ui.frame().unwrap();
+    assert_ne!(before, ui.canvas().pixels(), "it shows it has focus");
+    key(&mut ui, Key::Right);
+    assert_eq!(slider_value(&mut ui), "55");
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    key(&mut ui, Key::Left);
+    key(&mut ui, Key::Left);
+    assert_eq!(slider_value(&mut ui), "45");
+    key(&mut ui, Key::Up);
+    assert_eq!(slider_value(&mut ui), "50");
+    key(&mut ui, Key::Down);
+    assert_eq!(slider_value(&mut ui), "45");
+    key(&mut ui, Key::PageUp);
+    assert_eq!(slider_value(&mut ui), "95");
+    key(&mut ui, Key::PageUp);
+    assert_eq!(slider_value(&mut ui), "100", "no further");
+    key(&mut ui, Key::Home);
+    assert_eq!(slider_value(&mut ui), "0");
+    drain(&mut ui);
+    key(&mut ui, Key::Left);
+    assert_eq!(drain(&mut ui), [], "already at the least");
+    key(&mut ui, Key::End);
+    assert_eq!(ui.get(id).unwrap().get(), 100);
+}
+
+#[test]
+fn a_slider_follows_the_pointer_to_the_nearest_step() {
+    let (mut ui, id) = slider("en");
+    let rect = by_role(&mut ui, Role::Slider).rect;
+    let y = rect.y + 5;
+    press(&mut ui, rect.x + 5, y);
+    assert_eq!(slider_value(&mut ui), "0");
+    ui.input(Input::Pointer { x: rect.x + rect.w as i32 - 5, y, down: true });
+    assert_eq!(slider_value(&mut ui), "100");
+    ui.input(Input::Pointer { x: rect.x + rect.w as i32 / 2 + 3, y, down: true });
+    assert_eq!(slider_value(&mut ui), "50", "to the nearest multiple of its step");
+    release(&mut ui, rect.x + rect.w as i32 / 2 + 3, y);
+    assert!(drain(&mut ui).iter().all(|e| *e == Event::Changed(id.into())));
+    // Off the end of it counts as the end.
+    press(&mut ui, rect.x + 5, y);
+    ui.input(Input::Pointer { x: -100, y, down: true });
+    assert_eq!(slider_value(&mut ui), "0");
+    release(&mut ui, -100, y);
+    assert_eq!(ui.backend().pixels.len(), ui.canvas().pixels().len());
+}
+
+#[test]
+fn a_sliders_value_goes_with_reading_direction() {
+    let (mut ui, id) = slider("ar");
+    let rect = by_role(&mut ui, Role::Slider).rect;
+    let y = rect.y + 5;
+    press(&mut ui, rect.x + 5, y);
+    release(&mut ui, rect.x + 5, y);
+    assert_eq!(slider_value(&mut ui), "100", "the far end is on the left");
+    press(&mut ui, rect.x + rect.w as i32 - 5, y);
+    release(&mut ui, rect.x + rect.w as i32 - 5, y);
+    assert_eq!(slider_value(&mut ui), "0");
+    ui.update(id, |s, _| s.set_value(50));
+    ui.focus(id);
+    key(&mut ui, Key::Left);
+    assert_eq!(slider_value(&mut ui), "55", "left goes up, since that's the way it reads");
+    key(&mut ui, Key::Right);
+    key(&mut ui, Key::Right);
+    assert_eq!(slider_value(&mut ui), "45");
+    key(&mut ui, Key::Up);
+    assert_eq!(slider_value(&mut ui), "50", "up is up");
+}
+
+#[test]
+fn a_slider_set_by_the_program_raises_no_event() {
+    let (mut ui, id) = slider("en");
+    ui.update(id, |s, _| s.set_value(72));
+    assert_eq!(drain(&mut ui), []);
+    assert_eq!(slider_value(&mut ui), "70", "the nearest step");
+    ui.update(id, |s, _| s.set_value(1000));
+    assert_eq!(slider_value(&mut ui), "100");
+    ui.invoke(id.into(), Action::SetValue("25".into()));
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    assert_eq!(slider_value(&mut ui), "25");
+}
+
+#[test]
+fn a_disabled_slider_takes_nothing() {
+    let (mut ui, id) = slider("en");
+    let before = ui.canvas().pixels().to_vec();
+    ui.set_enabled(id, false);
+    ui.frame().unwrap();
+    assert_ne!(before, ui.canvas().pixels());
+    let rect = by_role(&mut ui, Role::Slider).rect;
+    press(&mut ui, rect.x + 5, rect.y + 5);
+    release(&mut ui, rect.x + 5, rect.y + 5);
+    key(&mut ui, Key::Tab);
+    key(&mut ui, Key::Right);
+    assert_eq!(slider_value(&mut ui), "50");
+}
+
+fn number(locale: &str, field: NumberField) -> (Ui<Headless>, oscar_ui::Id<NumberField>, oscar_ui::Id<Button>) {
+    let mut ui = open(locale);
+    let root = ui.root();
+    let id = ui.add(root, field);
+    let other = ui.add(root, Button::new(m::save()));
+    ui.focus(id);
+    ui.frame().unwrap();
+    (ui, id, other)
+}
+fn number_info(ui: &mut Ui<Headless>) -> Info {
+    by_role(ui, Role::NumberField)
+}
+
+#[test]
+fn a_number_field_stores_a_number() {
+    let (mut ui, id, other) = number("en", NumberField::new(m::notes()));
+    assert_eq!(ui.get(id).unwrap().get(), None, "empty");
+    let info = ui.find(Role::NumberField, "Notes").unwrap();
+    assert_eq!(info.value, "");
+    typed(&mut ui, "1234");
+    assert_eq!(ui.get(id).unwrap().get(), Some(1234));
+    assert_eq!(ui.get(id).unwrap().text(), "1234");
+    assert_eq!(number_info(&mut ui).value, "1234");
+    assert!(drain(&mut ui).contains(&Event::Changed(id.into())));
+    // Letters don't get in at all.
+    typed(&mut ui, "x");
+    assert_eq!(ui.get(id).unwrap().get(), Some(1234));
+    assert_eq!(drain(&mut ui), []);
+    // A separator in the middle is fine.
+    typed(&mut ui, ",5");
+    assert_eq!(ui.get(id).unwrap().get(), Some(12345));
+    drain(&mut ui);
+    // Leaving shows it the locale's way.
+    ui.focus(other);
+    assert_eq!(ui.get(id).unwrap().get(), Some(12345));
+    assert_eq!(ui.get(id).unwrap().text(), "12,345");
+    assert_eq!(drain(&mut ui), [], "the number didn't change");
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn a_number_field_takes_the_locales_digits() {
+    let (mut ui, id, other) = number("ar-EG", NumberField::new(m::notes()));
+    typed(&mut ui, "\u{661}\u{662}\u{663}");
+    assert_eq!(ui.get(id).unwrap().get(), Some(123), "Arabic digits");
+    ui.update(id, |f, cx| f.set_value(cx, 0));
+    typed(&mut ui, "45");
+    assert_eq!(ui.get(id).unwrap().get(), Some(45), "Latin digits count too, after what was there");
+    // It shows its number in this locale's digits, whichever were typed.
+    ui.focus(other);
+    assert_eq!(ui.get(id).unwrap().get(), Some(45));
+    assert_eq!(ui.get(id).unwrap().text(), "\u{664}\u{665}");
+    // A large one, with its sign and separators, reads back as itself, so leaving it changes nothing.
+    ui.update(id, |f, cx| f.set_value(cx, -1234567));
+    let text = ui.get(id).unwrap().text();
+    assert!(text.contains('\u{661}') && text.contains('\u{66c}'), "{text:?}");
+    drain(&mut ui);
+    ui.focus(id);
+    key(&mut ui, Key::End);
+    ui.focus(other);
+    assert_eq!(ui.get(id).unwrap().get(), Some(-1234567));
+    assert_eq!(drain(&mut ui), []);
+    // Its own separator gets in from the keyboard.
+    ui.update(id, |f, cx| f.set_value(cx, 1));
+    ui.focus(id);
+    typed(&mut ui, "\u{66c}\u{662}");
+    assert_eq!(ui.get(id).unwrap().get(), Some(12));
+}
+
+#[test]
+fn a_number_field_keeps_to_its_range() {
+    let (mut ui, id, other) = number("en", NumberField::new(m::notes()).range(0, 100).value(50).step(10));
+    assert_eq!(number_info(&mut ui).value, "50");
+    key(&mut ui, Key::Up);
+    assert_eq!(ui.get(id).unwrap().get(), Some(60));
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    key(&mut ui, Key::Down);
+    key(&mut ui, Key::Down);
+    assert_eq!(ui.get(id).unwrap().get(), Some(40));
+    drain(&mut ui);
+    ui.update(id, |f, cx| f.set_value(cx, 100));
+    assert_eq!(drain(&mut ui), [], "the program's own change isn't an event");
+    key(&mut ui, Key::Up);
+    assert_eq!(drain(&mut ui), [], "already at the most");
+    // Too large a number typed comes back when focus leaves, and the program hears.
+    typed(&mut ui, "5");
+    assert_eq!(ui.get(id).unwrap().get(), Some(100));
+    drain(&mut ui);
+    ui.focus(other);
+    assert_eq!(ui.get(id).unwrap().get(), Some(100));
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+}
+
+#[test]
+fn what_isnt_a_number_goes_back_when_focus_leaves() {
+    let (mut ui, id, other) = number("en", NumberField::new(m::notes()).value(7));
+    typed(&mut ui, "-");
+    assert_eq!(ui.get(id).unwrap().get(), None, "7- isn't a number");
+    assert_eq!(number_info(&mut ui).value, "");
+    ui.focus(other);
+    assert_eq!(ui.get(id).unwrap().get(), Some(7));
+    assert_eq!(number_info(&mut ui).value, "7");
+    // An empty field stays empty.
+    ui.update(id, |f, cx| f.set_value(cx, 3));
+    ui.focus(id);
+    key(&mut ui, Key::Backspace);
+    assert_eq!(ui.get(id).unwrap().get(), None);
+    ui.focus(other);
+    assert_eq!(ui.get(id).unwrap().get(), None);
+    assert_eq!(number_info(&mut ui).value, "");
+}
+
+#[test]
+fn a_disabled_number_field_takes_nothing() {
+    let (mut ui, id, _) = number("en", NumberField::new(m::notes()).value(7));
+    ui.set_enabled(id, false);
+    ui.frame().unwrap();
+    assert!(!number_info(&mut ui).enabled);
+    typed(&mut ui, "1");
+    key(&mut ui, Key::Up);
+    assert_eq!(ui.get(id).unwrap().get(), Some(7));
 }

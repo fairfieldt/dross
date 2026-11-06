@@ -115,6 +115,13 @@ impl Intl {
         self.tongues.first().map_or("en", |t| &t.tag)
     }
 
+    /// A whole number the way the most wanted language writes it.
+    pub fn number(&self, number: i64) -> String {
+        let mut out = String::new();
+        write_number(&mut out, number, self.tongues.first().unwrap_or(&self.english));
+        out
+    }
+
     /// The message in the first preferred language that has it, else English. A damaged catalog
     /// counts as not having it. A message that can't be read at all formats as empty.
     pub fn format(&self, message: &Msg) -> String {
