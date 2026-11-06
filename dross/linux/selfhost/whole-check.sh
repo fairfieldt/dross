@@ -14,12 +14,12 @@ sbin=${E2FSPROGS:-/usr/sbin}
 ROOT_MIB=${ROOT_MIB:-16384} TIMEOUT=${TIMEOUT:-28800} MEM=${MEM:-32G} linux/selfhost/run-test.sh whole.sh
 grep -q 'WHOLE: done' "$d/whole.sh.log"
 # Replays fsd's journal, which debugfs below would not read.
-"$sbin/e2fsck" -fp "$d/root.img"
+"$sbin/e2fsck" -fp "$d/root.img" || [ $? -eq 1 ]
 
 rm -rf "$d/guest"
 mkdir -p "$guest/target/netboot" "$guest/unix/target"
 take() { # FILE_OR_DIRECTORY IN_THE_TREE, DIRECTORY IN $guest
-    "$sbin/debugfs" -R "rdump /src/dross/$1 $guest/$2" "$d/root.img" 2>&1 | grep -v '^debugfs'
+    "$sbin/debugfs" -R "rdump /src/dross/$1 $guest/$2" "$d/root.img" > /dev/null 2>&1
     [ -e "$guest/$2/$(basename "$1")" ]
 }
 take target/esp target

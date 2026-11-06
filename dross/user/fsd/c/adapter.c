@@ -378,7 +378,7 @@ int oscar_times(const char *path,uint32_t flags,uint32_t atime,uint32_t mtime) {
 /* Open identities are private to fsd. Each is owned by a separate channel, never
  * by a caller-supplied inode number. Inodes with no names stay on ext4's classic
  * orphan chain until the final open description closes. */
-#define OSCAR_OPEN_MAX 1024
+#define OSCAR_OPEN_MAX 8192
 static struct { int used; ext4_file file; } opened[OSCAR_OPEN_MAX];
 static int pins(uint32_t inode) {int n=0;for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(opened[i].used && opened[i].file.inode==inode)n++;return n;}
 static int journal_super(struct ext4_mountpoint *mp) { return ext4_sb_write_trans(mp->fs.bdev,&mp->fs.sb); }

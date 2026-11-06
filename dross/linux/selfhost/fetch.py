@@ -25,7 +25,7 @@ NIGHTLY_COMPONENTS = [('rustc', 'x86_64-unknown-linux-musl', 'rustc'), ('cargo',
 ZIG = 'zig-x86_64-linux-0.14.1'
 RUST_SKIP = ('share/doc', 'share/man', 'share/zsh', 'etc/', 'libexec/cargo-credential')
 MIRROR = 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64'
-WANTED = ['gcc', 'binutils', 'musl-dev', 'linux-headers', 'make', 'patch', 'python3', 'e2fsprogs', 'openssh-keygen']
+WANTED = ['gcc', 'binutils', 'musl-dev', 'linux-headers', 'make', 'patch', 'python3', 'e2fsprogs', 'openssh-keygen', 'bzip2']
 # Provided by what the root already has.
 ALREADY = {'musl'}
 

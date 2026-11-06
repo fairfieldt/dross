@@ -148,8 +148,9 @@ and cwd still use namespace paths. Growing a file, by truncation or a write beyo
 its end, makes a hole, so posix_fallocate promises the size but no space. Holes and
 unwritten extents read as zeroes. External writers must not share the mounted volume.
 Large write calls are split into bounded requests, so append serialization applies to
-each request rather than an arbitrarily large user write. At most 1000 server open
-descriptions are active at once, including one per mapped file.
+each request rather than an arbitrarily large user write. At most 8000 server open
+descriptions are active at once, including one per mapped file: Zig alone keeps more than
+1000 cache files open while it builds musl.
 
 ## Durability and errors
 

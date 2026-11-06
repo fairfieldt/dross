@@ -29,7 +29,7 @@ done
         sleep 5
     done
 ) &
-trap 'kill $!; echo "WHOLE peak memory: $(cat /work/peak-memory) KiB"; df -k /' EXIT
+trap 'kill $!; echo "WHOLE peak memory: $(cat /work/peak-memory) KiB"; df -k /; sync' EXIT
 cd /src/dross || exit 1
 tools() {
     rustc -vV && /opt/nightly/bin/rustc -vV && (cd netstack3 && cargo -V) && zig version && zig env && make --version && python3 --version &&

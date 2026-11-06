@@ -1,5 +1,6 @@
 {
  "binutils-2.45.1-r1.apk": "15682887459d216585feb438bbfb7ec63e1f33e77c453f44637d2d9d8c35977d",
+ "bzip2-1.0.8-r6.apk": "dab4dcd01364ed5c256aec439f77c2bd3ac2a4dd62b6a04d835c2eedd1d6fc97",
  "cargo-1.99.1-x86_64-unknown-linux-musl.tar.xz": "f70f6f9b251a2d9cbb0f5792c612fde478e06cfa76abb639aceaada2c6453b1f",
  "cargo-nightly-x86_64-unknown-linux-musl.tar.xz": "36e975f2fea03bfadc573d51528281d72a928e54bc14b79e103b988411c4a423",
  "e2fsprogs-1.47.4-r0.apk": "c7a99a18206827b09f0cfa2373e6f1db0963845ad8468a378a3b99a7e716a0e8",
@@ -47,6 +48,6 @@
  "sqlite-libs-3.53.4-r0.apk": "a8a216e53d22faa3f04d2e3650c1991af66f8d0b42fadff5afcdb9afb60b19e5",
  "xz-libs-5.8.4-r0.apk": "ab362dd515ead04c31a6c302163248da7aa4813e283c971e6dd3f789b453a1d9",
  "zig-x86_64-linux-0.14.1.tar.xz": "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c",
- "zlib-1.3.2-r1.apk": "63aeea03c15a2f9018f81805cfc8aa926bdf5cd68921f22149c2fbb5d0ee9f47",
+ "zlib-1.4-r0.apk": "7b05bc778b8b25cd880835b40114182bd4d1581717504d0129c810c0a14291cb",
  "zstd-libs-1.5.7-r2.apk": "23c6065b0049b2406441564bcf0032515a43f78e80d76fcb85535a3803ef5d4e"
 }
