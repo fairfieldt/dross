@@ -30,6 +30,7 @@ pub struct Call {
     pub request: wire::Request,
     state: Mutex<State>,
     finished: AtomicBool,
+    replacement_committed: AtomicBool,
 }
 impl Call {
     pub fn new(reply: Handle, request: wire::Request) -> Self {
@@ -41,6 +42,7 @@ impl Call {
                 replacement: None,
             }),
             finished: AtomicBool::new(false),
+            replacement_committed: AtomicBool::new(false),
         }
     }
     pub fn accept(&self) -> Result<(), i64> {
@@ -49,6 +51,8 @@ impl Call {
     pub fn completed(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
+    pub fn replacing(&self) -> bool { self.state.lock().replacement.is_some() }
+    pub fn replaced(&self) -> bool { self.replacement_committed.load(Ordering::Acquire) }
     fn check_live(&self) -> Result<(), i64> {
         if self.completed() { Err(-5) } else { Ok(()) }
     }
@@ -57,10 +61,17 @@ impl Call {
             return Err(-22);
         }
         address.checked_add(length).ok_or(-14)?;
-        let _guard = self.state.lock();
+        let state = self.state.lock();
         self.check_live()?;
         let mut output = Vec::new();
         output.try_reserve_exact(length as usize).map_err(|_| -12)?;
+        if let Some(process) = &state.replacement {
+            output.resize(length as usize, 0);
+            for (index, chunk) in output.chunks_mut(wire::MAX_COPY).enumerate() {
+                sys::raw(dross_abi::sys::PROCESS_READ, [process.0.0 as u64, address+(index*wire::MAX_COPY) as u64, chunk.as_mut_ptr() as u64, chunk.len() as u64,0,0]).map_err(|_|-14)?;
+            }
+            return Ok(output);
+        }
         while output.len() < length as usize {
             let count = (length as usize - output.len()).min(wire::MAX_COPY);
             sys::channel_write(
@@ -91,8 +102,14 @@ impl Call {
             return Err(-22);
         }
         address.checked_add(bytes.len() as u64).ok_or(-14)?;
-        let _guard = self.state.lock();
+        let state = self.state.lock();
         self.check_live()?;
+        if let Some(process) = &state.replacement {
+            for (index, chunk) in bytes.chunks(wire::MAX_COPY).enumerate() {
+                sys::raw(dross_abi::sys::PROCESS_WRITE, [process.0.0 as u64,address+(index*wire::MAX_COPY) as u64,chunk.as_ptr() as u64,chunk.len() as u64,0,0]).map_err(|_|-14)?;
+            }
+            return Ok(());
+        }
         for (index, chunk) in bytes.chunks(wire::MAX_COPY).enumerate() {
             let mut message = wire::header(
                 wire::WRITE,
@@ -210,7 +227,7 @@ impl Call {
     ) -> Result<(), i64> {
         let _guard = self.state.lock();
         self.check_live()?;
-        let mut message = wire::header(operation, 0, 0, 23 * 8).to_vec();
+        let mut message = wire::header(operation, u64::from(operation == wire::REPLACE), 0, 23 * 8).to_vec();
         // SAFETY: initialized local repr(C) Frame, exactly 22 u64 words.
         let words = unsafe { core::slice::from_raw_parts(frame as *const Frame as *const u64, 22) };
         for word in words {
@@ -243,6 +260,12 @@ impl Call {
                 let _ = sys::close(h);
             }
             return Err(-5);
+        }
+        if operation == wire::REPLACE {
+            let mut status = [0;8];
+            let (count, handles) = sys::channel_read(self.reply.0, &mut status, &mut [], u64::MAX).map_err(|_|-5)?;
+            if count != 8 || handles != 0 || i64::from_le_bytes(status) != 0 { return Err(-5); }
+            self.replacement_committed.store(true, Ordering::Release);
         }
         self.finished.store(true, Ordering::Release);
         Ok(())

@@ -208,8 +208,22 @@ impl Queue {
             frame.rdi = request.args[0]; frame.rsi = request.args[1]; frame.rdx = request.args[2]; frame.r10 = request.args[3]; frame.r8 = request.args[4]; frame.r9 = request.args[5];
             frame.rax = linux::syscall(&mut frame);
         }
-        if !call.completed() && !thread.killed() { linux::unix::user_return(&mut frame); }
-        if !call.completed() && !thread.killed() { call.finalize(&frame, thread.fs_base.load(core::sync::atomic::Ordering::Acquire)).map_err(|_| Error::PeerClosed)?; }
+        let replacing = call.replacing();
+        if !call.completed() && !thread.killed() && !replacing { linux::unix::user_return(&mut frame); }
+        if !call.completed() && !thread.killed() {
+            if replacing {
+                // Pending signals must observe the committed image, and a vfork
+                // parent may resume as soon as replacement is acknowledged.
+                if let Err(error) = sys::thread_interrupt(thread.handle()) { process.kill(-1); return Err(error); }
+            }
+            if call.finalize(&frame, thread.fs_base.load(core::sync::atomic::Ordering::Acquire)).is_err() {
+                if replacing { process.kill(-1); }
+                return Err(Error::PeerClosed);
+            }
+        }
+        if call.replaced() {
+            if let Some(gate) = linux::unix::state(&process).vfork.lock().take() { gate.update(|ready| *ready = true); }
+        }
         Ok(())
     }
 }

@@ -419,7 +419,8 @@ fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u
     let exit_word = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
     let parent_word = if flags & CLONE_PARENT_SETTID != 0 { ptid } else { 0 };
     let child_word = if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 };
-    let t = sched::spawn_with_actions(p.clone(), sched::pick_cpu(), regs, fs, exit_word, parent_word, child_word)
+    let store_flags = u64::from(flags & CLONE_PARENT_SETTID != 0) | (u64::from(flags & CLONE_CHILD_SETTID != 0) << 1);
+    let t = sched::spawn_with_actions(p.clone(), sched::pick_cpu(), regs, fs, exit_word, parent_word, child_word, store_flags)
         .map_err(|error| match error {
             dross_abi::Error::AccessDenied | dross_abi::Error::InvalidArgs | dross_abi::Error::OutOfRange => EFAULT,
             _ => ENOMEM,

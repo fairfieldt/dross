@@ -218,9 +218,7 @@ fn exec(p: &Arc<Process>, frame: &mut Frame, a: [u64; 6]) -> R {
     // Nothing changes until the full image has been validated and loaded.
     stop_other_threads(p)?;
     p.aspace.replace_from(&loaded.aspace).map_err(|_| EFAULT)?;
-    if let Some(gate) = state(p).vfork.lock().take() {
-        gate.update(|ready| *ready = true);
-    }
+    // A vfork parent resumes only after the kernel acknowledges replacement.
     linux(p).files.exec_close();
     for action in linux(p).sigactions.lock().iter_mut() {
         if action[0] != 1 {

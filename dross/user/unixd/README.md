@@ -47,7 +47,9 @@ argument/environment packing, and auxiliary-vector construction run in the
 server. Native process creation, address-space mapping/copying, thread startup,
 status, and termination provide the execution mechanisms. Fork inherits Unix
 state in userspace; exec closes descriptors, resets signal state, and commits
-the prepared image only after validation.
+the prepared image only after validation. The kernel acknowledges replacement
+before a vfork parent is released. Pending signal policy then runs through a
+generic return upcall against the new image.
 
 Signal masks, dispositions, alternate stacks, pending sets, restart decisions,
 alarm policy, and saved return contexts live in the daemon. Generic thread
