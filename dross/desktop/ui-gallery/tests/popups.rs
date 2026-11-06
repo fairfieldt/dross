@@ -386,6 +386,26 @@ fn a_menu_taller_than_the_screen_scrolls_and_every_line_can_be_reached() {
 }
 
 #[test]
+fn a_list_taller_than_any_window_can_be_still_gets_a_surface() {
+    let mut ui = open(surfaced(), "en");
+    let root = ui.root();
+    let options: Vec<String> = (0..2000).map(|i| format!("Option {i}")).collect();
+    let select = ui.add(root, Select::new(m::name(), options));
+    ui.frame().unwrap();
+    ui.focus(select);
+    key(&mut ui, Key::Enter);
+    drain(&mut ui);
+    let rect = open_menu(&mut ui).unwrap().rect;
+    assert_eq!(rect.h, 800 - POPUP_MARGIN);
+    assert!(ui.backend().popup.is_some());
+    for _ in 0..1999 {
+        key(&mut ui, Key::Up);
+    }
+    drain(&mut ui);
+    assert_eq!(open_menu(&mut ui).unwrap().value, "Option 1");
+}
+
+#[test]
 fn a_menu_wider_than_the_screen_is_cut_to_it() {
     let long = "A very long line of a menu that goes on and on until it's wider than any small screen could show";
     let mut ui = open(Headless::with_popups((320, 240), Rect::new(0, 0, W, H)), "en");

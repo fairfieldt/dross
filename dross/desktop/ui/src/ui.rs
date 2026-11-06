@@ -955,13 +955,11 @@ impl<B: Backend> Ui<B> {
             anchor.w.saturating_mul(scale),
             anchor.h.saturating_mul(scale),
         );
-        let (width, height) = (size.width.saturating_mul(scale), size.height.saturating_mul(scale));
-        // One too big for the protocol, or one the backend can't ask for, draws in the window.
-        width != 0
-            && height != 0
-            && width <= oscar_desktop::protocol::MAX_DIMENSION
-            && height <= oscar_desktop::protocol::MAX_DIMENSION
-            && matches!(self.backend.open_popup(physical, width, height), Ok(true))
+        // The window server cuts it down to the screen anyway, and it scrolls what's cut.
+        let most = oscar_desktop::protocol::MAX_DIMENSION;
+        let width = size.width.saturating_mul(scale).clamp(1, most);
+        let height = size.height.saturating_mul(scale).clamp(1, most);
+        matches!(self.backend.open_popup(physical, width, height), Ok(true))
     }
 
     /// The window server said where the popup goes, and maybe cut it down.
