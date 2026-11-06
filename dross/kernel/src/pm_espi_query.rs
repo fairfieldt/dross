@@ -285,7 +285,12 @@ fn query_pair(
     }
     let actual_flags = before.interrupt_status & (COMMAND_ERRORS | COMMAND_DONE);
     let historical_flags = match phase {
-        Phase::Boot => COMMAND_DONE | (1 << 4),
+        // Firmware's last command at boot sometimes ends the same way as on a wake, below. Refusing it left the LPC bridge
+        // without its owner, and the PCI freeze then hung on it: results/deck-s3-probe-20261106.
+        Phase::Boot => match actual_flags {
+            v if v == COMMAND_DONE | (1 << 4) | (1 << 1) => v,
+            _ => COMMAND_DONE | (1 << 4),
+        },
         Phase::Owned => 0,
         Phase::FirmwareWake => match actual_flags {
             0 => 0,
@@ -821,6 +826,18 @@ mod tests {
             f.responses = [0x1113; 2];
             assert_eq!(owner.refresh(&mut f, Phase::Owned), Err(Error::Quarantined));
         }
+    }
+    #[test]
+    fn boot_accepts_firmware_history_with_a_wait_timeout_and_no_other() {
+        let mut f = Fake::boot();
+        f.registers[0x70 / 4] = COMMAND_DONE | 1 << 4 | 1 << 1;
+        assert_eq!(boot_configurations(&mut f), Ok([0x1113; 2]));
+        assert!(f.history.is_some());
+        let mut f = Fake::boot();
+        f.registers[0x70 / 4] = COMMAND_DONE | 1 << 4 | 1 << 2;
+        f.writes.clear();
+        assert_eq!(boot_configurations(&mut f), Err(Error::HistoricalCommand));
+        assert!(f.writes.is_empty());
     }
     #[test]
     fn only_explicit_firmware_wake_may_reclaim_known_completed_firmware_history() {
