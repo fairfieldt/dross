@@ -95,12 +95,17 @@ impl Board {
             ui.set_visible(self.tools, false);
             return;
         };
-        if !self.showing {
+        let entered = !self.showing;
+        if entered {
             self.load(shared);
         }
         self.showing = true;
         ui.set_visible(self.tools, true);
         if *open == self.open {
+            // What's been posted while it was away isn't on the page.
+            if let Some(id) = open.as_ref().filter(|_| entered) {
+                shared.ask(Request::Api(Api::BoardThread(id.clone())));
+            }
             return;
         }
         self.open = open.clone();

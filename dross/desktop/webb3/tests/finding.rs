@@ -1484,6 +1484,18 @@ fn a_post_elsewhere_brings_the_list_and_the_thread_up_to_date() {
 }
 
 #[test]
+fn coming_back_to_a_thread_looks_again() {
+    let (mut ui, mut app) = on_the_board();
+    app.go(&mut ui, Route::Tasks);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Post("p9".into()));
+    assert!(!asks(&pump(&mut ui, &mut app), |call| matches!(call, Api::BoardThread(_))), "not while it's away");
+    app.go(&mut ui, Route::Board(Some("p1".into())));
+    let requests = pump(&mut ui, &mut app);
+    assert!(asks(&requests, |call| matches!(call, Api::BoardThread(id) if id == "p1")), "{requests:?}");
+}
+
+#[test]
 fn an_empty_board_says_so() {
     let (mut ui, mut app) = clocked();
     app.go(&mut ui, Route::Board(None));
