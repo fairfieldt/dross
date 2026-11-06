@@ -36,9 +36,29 @@ pub fn tone(frames:u32)->Option<Vec<u8>>{
     }
     Some(data)
 }
+/// A sample-exact capture check at peak 128/32768: the right channel counts
+/// frames modulo 256 and the left is a 16-bit LFSR's low byte, so any lost,
+/// repeated or altered frame is locatable. results/rv64-audio-20261106/audit.py
+pub fn audit(frames:u32)->Option<Vec<u8>>{
+    if frames==0 || frames>crate::MAX_FRAMES{return None;}
+    let mut data=Vec::new();data.try_reserve_exact(frames as usize*4).ok()?;
+    let mut lfsr=0xace1u16;
+    for frame in 0..frames{
+        lfsr=(lfsr>>1)^(if lfsr&1!=0{0xb400}else{0});
+        data.extend_from_slice(&((lfsr as u8 as i8) as i16).to_le_bytes());
+        data.extend_from_slice(&(((frame&255)as i16)-128).to_le_bytes());
+    }
+    Some(data)
+}
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn audit_signal_is_bounded_and_locates_frames(){
+        let b=audit(1024).unwrap();assert_eq!(b.len(),4096);
+        for sample in b.chunks_exact(2){assert!(i16::from_le_bytes(sample.try_into().unwrap()).unsigned_abs()<=128);}
+        assert_eq!(i16::from_le_bytes([b[2],b[3]]),-128);assert_eq!(i16::from_le_bytes([b[1022],b[1023]]),127);
+        assert_ne!(b[..4],b[1024..1028]);assert!(audit(0).is_none());assert!(audit(48001).is_none());
+    }
     #[test]fn finite_layout_has_a_silent_drain_and_uninterrupted_guard(){
         let l=layout(0x100000,12000).unwrap();assert_eq!(l.cycle_bytes,240000);assert_eq!(l.drain_end,67200);
         assert_eq!(l.descriptors[1].address,0x100000+192000);assert_eq!(l.descriptors[2].bytes,172800);
