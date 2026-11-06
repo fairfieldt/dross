@@ -5,6 +5,13 @@ _start:
     andi sp, sp, -16
     call entry
     unimp
+#elif defined(__aarch64__)
+.global _start
+_start:
+    mov x0, sp
+    and sp, x0, #-16
+    bl entry
+    brk #0
 #else
 .global _start
 _start:

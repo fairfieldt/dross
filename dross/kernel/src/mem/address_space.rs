@@ -1169,6 +1169,20 @@ impl AddressSpace {
             }
             at = end.min(base + mapping.len);
         }
+        // An empty range means everything executable.
+        let (first, last) = if start == end { (0, USER_TOP) } else { (start, end) };
+        for (&base, mapping) in inner.mappings.range(..last) {
+            if base + mapping.len <= first || mapping.flags & vm::EXECUTE == 0 {
+                continue;
+            }
+            let Some(memory) = &mapping.mem else { continue };
+            for page in 0..mapping.len / PAGE {
+                let phys = memory.page_phys(((mapping.offset + page * PAGE) / PAGE) as usize);
+                if phys != 0 {
+                    sync_executable(phys);
+                }
+            }
+        }
         drop(inner);
         sync_icache();
         Ok(())

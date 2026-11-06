@@ -1,4 +1,4 @@
-#if defined(__riscv)
+#if defined(__riscv) || defined(__aarch64__)
 enum { EXIT_GROUP=94,GETPID=172,GETTID=178,UNAME=160,MMAP=222,MUNMAP=215,CLONE=220,FORK=220,FORK_FLAGS=17,EXECVE=221,WAIT4=260 };
 #else
 enum { EXIT_GROUP=231,GETPID=39,GETTID=186,UNAME=63,MMAP=9,MUNMAP=11,CLONE=56,FORK=57,FORK_FLAGS=0,EXECVE=59,WAIT4=61 };
@@ -9,6 +9,10 @@ static long call(U n, U a, U b, U c, U d, U e, U f) {
     register U a0 __asm__("a0")=a,a1 __asm__("a1")=b,a2 __asm__("a2")=c,a3 __asm__("a3")=d,a4 __asm__("a4")=e,a5 __asm__("a5")=f,a7 __asm__("a7")=n;
     __asm__ volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a7) : "memory");
     long ret=(long)a0;
+#elif defined(__aarch64__)
+    register U x0 __asm__("x0")=a,x1 __asm__("x1")=b,x2 __asm__("x2")=c,x3 __asm__("x3")=d,x4 __asm__("x4")=e,x5 __asm__("x5")=f,x8 __asm__("x8")=n;
+    __asm__ volatile("svc #0" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+    long ret=(long)x0;
 #else
     register U r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
     long ret; U value=c;
@@ -23,6 +27,9 @@ static void after_interrupt(void) {
 #if defined(__riscv)
     U fcsr,tp; __asm__ volatile("fmv.x.d %0, f31; frcsr %1; mv %2, tp" : "=r"(value),"=r"(fcsr),"=r"(tp));
     CHECK(fcsr==0x60); CHECK(tp==0xfedcba9876543210UL);
+#elif defined(__aarch64__)
+    U fpcr,tp; __asm__ volatile("fmov %0, d31; mrs %1, fpcr; mrs %2, tpidr_el0" : "=r"(value),"=r"(fpcr),"=r"(tp));
+    CHECK(fpcr==0x400000); CHECK(tp==0xfedcba9876543210UL);
 #else
     __asm__ volatile("movq %%xmm15, %0" : "=r"(value));
 #endif
@@ -38,12 +45,16 @@ void entry(U *stack) {
         U value = 0x123456789abcdef0UL;
 #if defined(__riscv)
         __asm__ volatile("fmv.d.x f31, %0; li t0, 0x60; fscsr t0; li tp, 0xfedcba9876543210" : : "r"(value) : "f31", "t0", "tp");
+#elif defined(__aarch64__)
+        __asm__ volatile("fmov d31, %0; msr fpcr, %1; msr tpidr_el0, %2" : : "r"(value), "r"(0x400000UL), "r"(0xfedcba9876543210UL) : "v31");
 #else
         __asm__ volatile("movq %0, %%xmm15" : : "r"(value) : "xmm15");
 #endif
         CHECK(call(1001, (U)after_interrupt, 0, 0, 0, 0, 0) == 0);
 #if defined(__riscv)
         __asm__ volatile("1: j 1b" ::: "memory");
+#elif defined(__aarch64__)
+        __asm__ volatile("1: yield; b 1b" ::: "memory");
 #else
         __asm__ volatile("1: pause; jmp 1b" ::: "memory");
 #endif
@@ -54,6 +65,9 @@ void entry(U *stack) {
 #if defined(__riscv)
         U fp = 0x123456789abcdef0UL;
         __asm__ volatile("fmv.d.x f31, %0; li t0, 0x60; fscsr t0; li tp, 0xfedcba9876543210" : : "r"(fp) : "f31", "t0", "tp");
+#elif defined(__aarch64__)
+        U fp = 0x123456789abcdef0UL;
+        __asm__ volatile("fmov d31, %0; msr fpcr, %1; msr tpidr_el0, %2" : : "r"(fp), "r"(0x400000UL), "r"(0xfedcba9876543210UL) : "v31");
 #endif
         CHECK(call(1000, (U)&data, 0, 0, 0, 0, 0) == 0);
         CHECK(data == 0xabcdef);
@@ -61,6 +75,10 @@ void entry(U *stack) {
         U value, fcsr, tp;
         __asm__ volatile("fmv.x.d %0, f31; frcsr %1; mv %2, tp" : "=r"(value), "=r"(fcsr), "=r"(tp));
         CHECK(value == fp); CHECK(fcsr == 0x60); CHECK(tp == 0xfedcba9876543210UL);
+#elif defined(__aarch64__)
+        U value, fpcr, tp;
+        __asm__ volatile("fmov %0, d31; mrs %1, fpcr; mrs %2, tpidr_el0" : "=r"(value), "=r"(fpcr), "=r"(tp));
+        CHECK(value == fp); CHECK(fpcr == 0x400000); CHECK(tp == 0xfedcba9876543210UL);
 #endif
         quit(0);
     }
@@ -82,6 +100,8 @@ void entry(U *stack) {
 #if defined(__riscv)
     // The server-owned signal return code must stay executable and immutable across fork/exec.
     CHECK(call(226, 0x7ffff000UL, 4096, 3, 0, 0, 0) == -13);
+#elif defined(__aarch64__)
+    CHECK(call(226, 0x7ffffffff000UL, 4096, 3, 0, 0, 0) == -13);
 #endif
     long map = call(MMAP, 0, 4096, 1, 0x22, (U)-1, 0);
     CHECK(map > 0); CHECK(call(UNAME, map, 0, 0, 0, 0, 0) == -14);
