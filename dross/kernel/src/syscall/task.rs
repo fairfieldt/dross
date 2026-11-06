@@ -24,13 +24,34 @@ pub(super) fn dispatch(
     n: u64,
     a: [u64; 6],
 ) -> Option<R> {
-    if !(77..=92).contains(&n) && !(95..=101).contains(&n) {
+    if !(77..=92).contains(&n) && !(95..=101).contains(&n) && !(105..=107).contains(&n) {
         return None;
     }
     Some(run(p, incoming, n, a))
 }
 fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) -> R {
     match n {
+        sys::PROCESS_BARRIER => {
+            let _target = get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,Process,rights::SIGNAL)?;
+            crate::barrier::synchronize()?;
+            Ok(0)
+        }
+
+        sys::EXECUTION_READ => {
+            let snapshot = get_obj!(p.handles.lock(), u32::try_from(a[0]).map_err(|_| Error::BadHandle)?, Execution, rights::READ)?;
+            let start = usize::try_from(a[1]).map_err(|_| Error::OutOfRange)?;
+            let length = usize::try_from(a[3]).map_err(|_| Error::OutOfRange)?;
+            let end = start.checked_add(length).filter(|&end| end <= snapshot.bytes().len()).ok_or(Error::OutOfRange)?;
+            copy_out(p,a[2],&snapshot.bytes()[start..end])?;
+            Ok(a[3])
+        }
+        sys::PROCESS_ICACHE => {
+            let process = get_obj!(p.handles.lock(),u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,Process,rights::EXECUTE|rights::MAP)?;
+            if a[3] != 0 || a[4] != 0 || a[5] != 0 { return Err(Error::InvalidArgs); }
+            process.aspace.sync_icache(a[1],a[2])?;
+            Ok(0)
+        }
+
         sys::TASK_NEXT => {
             let system = get_obj!(
                 p.handles.lock(),
@@ -176,6 +197,7 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                         Kind::IoPort => 3,
                         Kind::Irq => 4,
                         Kind::Iommu => 5,
+                        Kind::PhysicalDma => 6,
                     },
                 ),
                 _ => (0, 0, 0),
@@ -532,17 +554,12 @@ fn run(p: &Arc<Process>, incoming: &mut IncomingHandles, n: u64, a: [u64; 6]) ->
                 Thread,
                 rights::WRITE
             )?;
-            if a[2] >= dross_abi::USER_TOP {
+            if a[2] >= dross_abi::USER_TOP && (a[1] == 1 || cfg!(target_arch = "x86_64")) {
                 return Err(Error::OutOfRange);
             }
             match a[1] {
                 0 => {
-                    thread
-                        .fs_base
-                        .store(a[2], core::sync::atomic::Ordering::Relaxed);
-                    if Arc::ptr_eq(&thread, &sched::current()) {
-                        sched::set_fs_base(a[2]);
-                    }
+                    sched::set_thread_tls(&thread, a[2]);
                 }
                 1 => thread
                     .clear_tid

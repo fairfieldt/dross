@@ -115,6 +115,7 @@ extern "C" fn isr_dispatch(f: &mut Frame) {
         }
         RESCHED => {
             apic::eoi();
+            crate::barrier::acknowledge();
             sched::request_resched();
         }
         SHOOTDOWN => {

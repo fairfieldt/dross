@@ -2,9 +2,11 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(target_arch="x86_64")]
 use core::arch::global_asm;
 use dross_abi::{Error, MSG_BYTES, MSG_HANDLES, dma, rights, sys, vm};
 
+#[cfg(target_arch="x86_64")]
 use crate::interrupts::Frame;
 use crate::iommu::Domain;
 use crate::ipc::{ChannelEnd, Message, Notification, ReadError};
@@ -15,8 +17,10 @@ use crate::park::ParkError;
 use crate::process::{self, Process};
 use crate::resource::Kind;
 use crate::sched::{self, WaitError};
-use crate::{cpu, mem, println, time};
+use crate::{mem, println, time};
+use crate::cpu;
 
+#[cfg(target_arch = "x86_64")]
 global_asm!(
     r#"
 .global syscall_entry
@@ -184,6 +188,7 @@ fn startup(p: &Process, ptr: u64) -> Result<Option<dross_abi::task::StartupActio
 }
 
 #[unsafe(no_mangle)]
+#[cfg(target_arch = "x86_64")]
 extern "C" fn syscall_dispatch(f: &mut Frame) {
     let is_hosted = {
         let process = sched::current_process();
@@ -207,6 +212,11 @@ extern "C" fn syscall_dispatch(f: &mut Frame) {
         f.rdx = rdx;
     }
     crate::supervisor::user_return(f);
+    complete();
+}
+
+/// Return work shared by architecture trap entries.
+pub(crate) fn complete() {
     crate::ipc::reap_deferred();
     crate::mem::reap_stack_tables();
     crate::heap::reap_deferred();
@@ -219,7 +229,7 @@ extern "C" fn syscall_dispatch(f: &mut Frame) {
     sched::preempt_point();
 }
 
-fn dispatch(n: u64, a: [u64; 6]) -> R {
+pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
     let p = sched::current_process();
     let outputs = match n {
         sys::CHANNEL_CREATE => 2,
@@ -254,7 +264,10 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
         | sys::NOTIFY_CREATE
         | sys::RESOURCE_SUB
         | sys::IRQ_MSI
+        | sys::IRQ_BIND
         | sys::DMA_DOMAIN_CREATE => 1,
+        #[cfg(target_arch = "riscv64")]
+        sys::DMA_BUFFER if a[1] == dma::physical::ALLOCATE => 1,
         _ => 0,
     };
     let mut incoming = IncomingHandles::new(p.clone(), outputs)?;
@@ -381,6 +394,21 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
     }
 
     match n {
+        #[cfg(target_arch = "riscv64")]
+        sys::IRQ_BIND => {
+            let t=p.handles.lock();
+            let resource=get_obj!(t,a[0] as u32,Resource,rights::WRITE)?;
+            resource.check(Kind::Irq,a[1],1)?;
+            let notification=get_obj!(t,a[2] as u32,Notification,rights::SIGNAL)?;
+            drop(t);
+            let irq=Interrupt::bind(u32::try_from(a[1]).map_err(|_|Error::InvalidArgs)?,u32::try_from(a[4]).map_err(|_|Error::InvalidArgs)?,notification,a[3])?;
+            insert(&mut incoming,Object::Interrupt(Arc::new(irq)))
+        }
+        #[cfg(target_arch = "riscv64")]
+        sys::IRQ_ACK => {
+            let irq=get_obj!(p.handles.lock(),a[0] as u32,Interrupt,rights::WRITE)?;
+            irq.ack();Ok(0)
+        }
         sys::MEM_CREATE_PAGED => {
             let pager = get_obj!(p.handles.lock(), a[1] as u32, Channel, rights::WRITE)?;
             let m = Memory::paged(a[0], pager, a[2], crate::account::current())?;
@@ -760,7 +788,14 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             Ok(m.size())
         }
         sys::MEM_PHYSICAL => {
-            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
+            let (r, source_rights) = {
+                let table = p.handles.lock();
+                let entry = table.get(a[0] as u32)?;
+                let Object::Resource(resource) = &entry.object else { return Err(Error::WrongType); };
+                (resource.clone(), entry.rights)
+            };
+            let access = source_rights & (rights::READ | rights::WRITE);
+            if access == 0 { return Err(Error::AccessDenied); }
             let (phys, size) = (a[1], a[2]);
             if phys % 4096 != 0 || size % 4096 != 0 || size == 0 {
                 return Err(Error::InvalidArgs);
@@ -777,7 +812,12 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             } else {
                 Memory::device(phys, size)
             };
-            insert(&mut incoming, Object::Memory(Arc::new(memory)))
+            // Physical READ/WRITE authority authorizes the corresponding MMIO
+            // mapping. MAP is a Memory operation, not a Resource prerequisite.
+            // Preserve delegation restrictions and never derive executable MMIO.
+            let derived = access | rights::MAP
+                | (source_rights & (rights::TRANSFER | rights::DUPLICATE));
+            incoming.one(Entry::with_rights(Object::Memory(Arc::new(memory)), derived))
         }
         sys::PROCESS_COPY_SPACE => {
             let t = p.handles.lock();
@@ -818,7 +858,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             .map(|_| 0)
         }
         sys::PROCESS_START_SNAPSHOT => {
-            let context = crate::control::decode(&copy_in(&p, a[2], 23 * 8)?)?;
+            let context = crate::control::decode(&copy_in(&p, a[2], dross_abi::task::CONTEXT_BYTES as u64)?)?;
             let t = p.handles.lock();
             let target = get_obj!(
                 t,
@@ -930,19 +970,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             }
         }
         sys::PROCESS_START_CONTEXT => {
-            let raw = copy_in(&p, a[1], 23 * 8)?;
-            let mut words = [0; 23];
-            for (word, bytes) in words.iter_mut().zip(raw.chunks_exact(8)) {
-                *word = u64::from_le_bytes(bytes.try_into().unwrap());
-            }
-            let regs: [u64; 22] = words[..22].try_into().unwrap();
-            if regs[17] < 4096
-                || regs[17] >= dross_abi::USER_TOP
-                || regs[20] >= dross_abi::USER_TOP
-                || words[22] >= dross_abi::USER_TOP
-            {
-                return Err(Error::InvalidArgs);
-            }
+            let context = crate::control::decode(&copy_in(&p, a[1], dross_abi::task::CONTEXT_BYTES as u64)?)?;
             let child = get_obj!(
                 p.handles.lock(),
                 u32::try_from(a[0]).map_err(|_| Error::BadHandle)?,
@@ -955,7 +983,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 u32::try_from(a[2]).map_err(|_| Error::InvalidArgs)?
             };
             let thread =
-                sched::spawn_with_actions(child, cpu, regs, words[22], startup(&p, a[3])?)?;
+                sched::spawn_with_actions(child, cpu, context.registers, context.tls, startup(&p, a[3])?)?;
             insert(&mut incoming, Object::Thread(thread))
         }
         sys::PROCESS_CREATE => {
@@ -1050,7 +1078,6 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             if a[1] < 4096
                 || a[1] >= dross_abi::USER_TOP
                 || a[2] >= dross_abi::USER_TOP
-                || a[3] >= dross_abi::USER_TOP
             {
                 return Err(Error::InvalidArgs);
             }
@@ -1065,9 +1092,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             } else {
                 u32::try_from(a[4]).map_err(|_| Error::InvalidArgs)?
             };
-            let mut regs = [0; 22];
-            regs[17] = a[1];
-            regs[20] = a[2];
+            let regs = crate::arch::user_registers(a[1], a[2], 0);
             let thread = sched::spawn_with_actions(child, cpu, regs, a[3], startup(&p, a[5])?)?;
             insert(&mut incoming, Object::Thread(thread))
         }
@@ -1330,6 +1355,7 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
                 held_rights,
             ))
         }
+        #[cfg(target_arch = "x86_64")]
         sys::IOPORT_ENABLE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
             r.check(Kind::IoPort, a[1], a[2])?;
@@ -1364,6 +1390,26 @@ fn dispatch(n: u64, a: [u64; 6]) -> R {
             out[8..].copy_from_slice(&irq.msi_data.to_le_bytes());
             copy_out(&p, a[4], &out)?;
             insert(&mut incoming, Object::Interrupt(Arc::new(irq)))
+        }
+        #[cfg(target_arch = "riscv64")]
+        sys::DMA_BUFFER => {
+            let resource=get_obj!(p.handles.lock(),a[0] as u32,Resource,rights::WRITE)?;
+            resource.check(Kind::PhysicalDma,0,1)?;
+            if !crate::rv64::physical_dma_supported() {return Err(Error::NotFound);}
+            match a[1] {
+                dma::physical::ALLOCATE => {
+                    let allocation=crate::physical_dma::allocate(a[2])?;
+                    copy_out(&p,a[3],&allocation.physical().to_le_bytes())?;
+                    let handle=incoming.one(Entry::with_rights(Object::Memory(allocation.memory()),
+                        rights::READ|rights::WRITE|rights::MAP|rights::DUPLICATE|rights::TRANSFER))?;
+                    allocation.commit();Ok(handle)
+                }
+                dma::physical::RECLAIM => {
+                    let memory=get_obj!(p.handles.lock(),a[2] as u32,Memory,rights::WRITE)?;
+                    crate::physical_dma::reclaim(&memory).map(|_|0)
+                }
+                _=>Err(Error::InvalidArgs),
+            }
         }
         sys::DMA_DOMAIN_CREATE => {
             let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;

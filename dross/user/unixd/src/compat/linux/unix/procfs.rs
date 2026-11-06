@@ -252,6 +252,23 @@ fn stat_all_text() -> String {
         processes.len(),
     )
 }
+#[cfg(target_arch = "riscv64")]
+fn cpuinfo_text() -> String {
+    riscv_cpuinfo_text(crate::smp::online())
+}
+/// The native RV64 build requires the GC ISA; report logical processor indices
+/// without inventing privileged hart/vendor identifiers unavailable to Unixd.
+#[cfg(any(target_arch = "riscv64", test))]
+fn riscv_cpuinfo_text(cpus: u32) -> String {
+    let mut out = String::new();
+    for processor in 0..cpus {
+        out.push_str(&alloc::format!(
+            "processor\t: {processor}\nisa\t\t: rv64imafdc_zicsr_zifencei\n\n"
+        ));
+    }
+    out
+}
+#[cfg(not(target_arch = "riscv64"))]
 fn cpuinfo_text() -> String {
     let mut brand = [0u8; 48];
     for (i, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
@@ -422,6 +439,15 @@ pub fn entries(path: &str) -> Option<Vec<(String, Arc<Node>)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn riscv_cpuinfo_uses_riscv_isa_and_logical_processors() {
+        let text = riscv_cpuinfo_text(2);
+        assert_eq!(text.matches("processor\t:").count(), 2);
+        assert!(text.contains("processor\t: 0\nisa\t\t: rv64imafdc_zicsr_zifencei"));
+        assert!(text.contains("processor\t: 1"));
+        assert!(!text.contains("x86"));
+    }
 
     #[test]
     fn native_stat_matches_linux_field_positions() {

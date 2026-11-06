@@ -46,6 +46,7 @@ fn main(handle: Handle) -> i32 {
         [system.0 as u64, personality.0 as u64, 0, 0, 0, 0],
     )
     .expect("register Unix server");
+    let pci_client = if b.handle("module/pcid").is_some() && b.value_u64("ecam").is_some() {
     let (pci_server, pci_client) = sys::channel_create().unwrap();
     let physical = b.handle("resource/physical").unwrap();
     let ecam = b.value_u64("ecam").expect("ECAM");
@@ -64,6 +65,10 @@ fn main(handle: Handle) -> i32 {
         .value("ecam", b.value("ecam").unwrap())
         .value("ecam-buses", buses);
     bootstrap::spawn(b.handle("module/pcid").unwrap(), "pcid", pb, u64::MAX).unwrap();
+        Some(pci_client)
+    } else {
+        None
+    };
     let (service, daemon) = sys::channel_create().unwrap();
     let (report, ready) = sys::channel_create().unwrap();
     // The supervisor authorizes registration; netd never receives the system resource.
@@ -85,10 +90,17 @@ fn main(handle: Handle) -> i32 {
     let (listen_factory, listen_client) = sys::channel_create().unwrap();
     let (datagram_factory, datagram_client) = sys::channel_create().unwrap();
     let (resolver_factory, resolver_client) = sys::channel_create().unwrap();
-    let db = Builder::default()
-        .handle("pci", pci_client)
-        .handle("ethernet", driver);
-    bootstrap::spawn(b.handle("module/unix-nic").unwrap(), "nic", db, u64::MAX).unwrap();
+    let loopback_link = if let Some(pci_client) = pci_client {
+        let db = Builder::default().handle("pci", pci_client).handle("ethernet", driver);
+        bootstrap::spawn(b.handle("module/unix-nic").unwrap(), "nic", db, u64::MAX).unwrap();
+        None
+    } else {
+        // The isolated network fixture needs no PCI/DMA authority. Local IP
+        // traffic traverses the same Netstack3 loopback path as the NIC fixture.
+        let info = [b'O', b'E', b'T', b'H', 1, 0, 1, 0, 2, 0, 0, 0, 0, 2, 220, 5, 1, 0, 0, 0, 232, 3, 0, 0];
+        sys::channel_write(driver, &info, &[]).unwrap();
+        Some(driver)
+    };
     let nb = Builder::default()
         .handle("ethernet", ethernet)
         .handle("service", daemon)
@@ -226,9 +238,10 @@ fn main(handle: Handle) -> i32 {
     let _ = sys::close(front);
     println!("local PTY bridge passed");
     let image = b.handle("module/unix-probe").expect("probe image");
+    let probe_args: &[&str] = if loopback_link.is_some() { &["/bin/unix-probe", "--local"] } else { &["/bin/unix-probe"] };
     let p = sys::spawn_linux(
         image,
-        &["/bin/unix-probe"],
+        probe_args,
         &[
             "PATH=/bin:/usr/bin:/sbin:/usr/sbin",
             "HOME=/root",
@@ -239,6 +252,8 @@ fn main(handle: Handle) -> i32 {
     .expect("spawn probe");
     let code = sys::process_wait(p, sys::after_ms(120000));
     println!("unix probe exited {code:?}");
+    if let Some(link) = loopback_link { sys::close(link).unwrap(); }
+    println!("{}", if code == Ok(0) { "all checks passed" } else { "checks FAILED" });
     sys::system_exit(
         b.handle("resource/system").unwrap(),
         if code == Ok(0) { 0 } else { 1 },

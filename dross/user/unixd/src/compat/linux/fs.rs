@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
+use super::abi;
 use super::sock::{self, Endpoint, Listener};
 use super::*;
 use crate::ipc::Notification;
@@ -863,7 +864,7 @@ impl Files {
 
 pub(super) fn stat(p: &Process, f: &File, ptr: u64) -> R {
     f.refresh()?;
-    let mut st = [0u8; 144];
+    let mut fields = abi::Stat::default();
     let size = match &f.kind {
         Kind::Node(node) => node.len(),
         Kind::Data(d) => d.len() as u64,
@@ -895,30 +896,29 @@ pub(super) fn stat(p: &Process, f: &File, ptr: u64) -> R {
         Kind::Pty(end) => Some(&end.pty.node),
         _ => directory.as_ref(),
     } {
-        st[0..8].copy_from_slice(&node.device().to_le_bytes());
+        fields.device = node.device();
         let attr = node.attr.lock();
-        st[28..32].copy_from_slice(&attr.uid.to_le_bytes());
-        st[32..36].copy_from_slice(&attr.gid.to_le_bytes());
+        fields.uid = attr.uid;
+        fields.gid = attr.gid;
     }
-    st[8..16].copy_from_slice(&ino.to_le_bytes());
+    fields.inode = ino;
     let links = 1u64;
     let links = match &f.kind {
         Kind::Node(node) => node.links(),
         _ => links,
     };
-    st[16..24].copy_from_slice(&links.to_le_bytes());
-    st[24..28].copy_from_slice(&f.mode().to_le_bytes());
-    st[48..56].copy_from_slice(&size.to_le_bytes());
-    st[56..64].copy_from_slice(&4096u64.to_le_bytes());
-    st[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+    fields.links = links;
+    fields.mode = f.mode();
+    fields.size = size;
+    fields.block_size = 4096;
+    fields.blocks = size.div_ceil(512);
     if let Kind::Node(node) = &f.kind {
         let attr = node.attr.lock();
-        for (at, time) in [(72, attr.atime), (88, attr.mtime), (104, attr.ctime)] {
-            st[at..at + 8].copy_from_slice(&(time / 1_000_000_000).to_le_bytes());
-            st[at + 8..at + 16].copy_from_slice(&(time % 1_000_000_000).to_le_bytes());
-        }
+        fields.times = [attr.atime, attr.mtime, attr.ctime];
     }
-    write_user(p, ptr, &st).map(|_| 0)
+    let mut st = [0; abi::STAT_MAX_BYTES];
+    abi::TARGET.stat(&fields, &mut st);
+    write_user(p, ptr, &st[..abi::TARGET.stat_size()]).map(|_| 0)
 }
 
 /// A statx reply with the basic fields.
@@ -1039,7 +1039,7 @@ fn getdents(p: &Process, f: &File, ptr: u64, len: u64) -> R {
     let mut out = Vec::new();
     while (*pos as usize) < names.len() {
         let (name, dir) = &names[*pos as usize];
-        let reclen = (19 + name.len() + 1).next_multiple_of(8);
+        let reclen = abi::dirent64_size(name.len());
         if out.len() + reclen > len as usize {
             break;
         }

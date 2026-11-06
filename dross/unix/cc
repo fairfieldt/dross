@@ -4,4 +4,6 @@ for arg in "$@"; do
     shift
     case "$arg" in -Wl,--verbose|-Wl,--warn-common|-Wl,-Map,*) ;; *) set -- "$@" "$arg" ;; esac
 done
-exec zig cc -target x86_64-linux-musl "$@"
+arch=${DROSS_LINUX_ARCH:-x86_64}
+case "$arch" in x86_64|riscv64) ;; *) echo "unsupported Linux architecture: $arch" >&2; exit 2 ;; esac
+exec zig cc -target "$arch-linux-musl" "$@"

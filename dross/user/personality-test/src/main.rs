@@ -11,6 +11,9 @@ dross_rt::main!(main);
 fn main(boot: Handle) -> i32 {
     let b = Bootstrap::read(boot).unwrap();
     process_controls();
+    barrier_message_passing();
+    #[cfg(target_arch = "riscv64")]
+    icache_multihart(b.handle("system").unwrap());
     task_snapshots(b.handle("system").unwrap());
     let image = b.handle("fixture").unwrap();
     let server = b.handle("server").unwrap();
@@ -58,6 +61,7 @@ fn main(boot: Handle) -> i32 {
     for h in [boot, retained, malformed_image] {
         sys::close(h).unwrap();
     }
+    let concurrent_start = sys::clock();
     let mut children = alloc::vec::Vec::new();
     for _ in 0..8 {
         children.push(
@@ -66,9 +70,18 @@ fn main(boot: Handle) -> i32 {
         );
     }
     for child in children {
-        assert_eq!(sys::process_wait(child, sys::after_ms(20_000)).unwrap(), 0);
+        let wait_ms = if cfg!(target_arch = "riscv64") {
+            60_000
+        } else {
+            20_000
+        };
+        assert_eq!(sys::process_wait(child, sys::after_ms(wait_ms)).unwrap(), 0);
         sys::close(child).unwrap();
     }
+    println!(
+        "personality: concurrent fixtures completed in {} ms",
+        (sys::clock() - concurrent_start) / 1_000_000
+    );
     sys::close(client).unwrap();
     assert_eq!(sys::process_wait(daemon, sys::after_ms(10_000)).unwrap(), 0);
     sys::close(daemon).unwrap();
@@ -229,9 +242,64 @@ fn load_fixture(endpoint: Handle, image: Handle, mode: &str) -> Handle {
         None,
     )
     .unwrap();
+    #[cfg(target_arch = "riscv64")]
+    assert_eq!(
+        sys::process_vm(
+            p.handle(),
+            dross_rt::abi::task::PROTECT,
+            dross_rt::abi::USER_TOP - 4096,
+            4096,
+            dross_rt::abi::vm::READ | dross_rt::abi::vm::WRITE
+        ),
+        Err(Error::AccessDenied)
+    );
     p.start(entry, stack).unwrap()
 }
 
+fn set_context(context: &mut dross_rt::abi::task::Context, pc: u64, sp: u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        context.registers[17] = pc;
+        context.registers[20] = sp;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        context.registers[32] = pc;
+        context.registers[2] = sp;
+    }
+}
+fn context_stack(context: &dross_rt::abi::task::Context) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        context.registers[20]
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        context.registers[2]
+    }
+}
+fn native_exit_code(status: u32) -> alloc::vec::Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut code = alloc::vec![0x48, 0xc7, 0xc0, 1, 0, 0, 0x40, 0x48, 0xc7, 0xc7];
+        code.extend_from_slice(&status.to_le_bytes());
+        code.extend_from_slice(&[0x0f, 0x05, 0x0f, 0x0b]);
+        code
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        [
+            0x400008b7u32,
+            0x00188893,
+            0x00000513 | status << 20,
+            0x00000073,
+            0x00100073,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+    }
+}
 fn process_controls() {
     use dross_rt::abi::{task, vm};
     let process = sys::process_create(None, None, "controlled", None).unwrap();
@@ -239,9 +307,7 @@ fn process_controls() {
     let memory = sys::mem_create(4096, 0).unwrap();
     let at = sys::vm_map(memory, 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
     // Native exit(42), without depending on an executable loader or libc.
-    let code = [
-        0x48u8, 0xc7, 0xc0, 1, 0, 0, 0x40, 0x48, 0xc7, 0xc7, 42, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b,
-    ];
+    let code = native_exit_code(42);
     for (i, byte) in code.iter().enumerate() {
         unsafe {
             ((at as *mut u8).add(i)).write_volatile(*byte);
@@ -283,17 +349,46 @@ fn process_controls() {
     .unwrap();
     assert_eq!(sys::process_info(process).unwrap().mapped_bytes, 8192);
     let mut context = task::Context::default();
-    context.registers[17] = 0x400000;
-    context.registers[20] = 0x501000;
-    context.registers[18] = 8;
-    context.registers[19] = u64::MAX;
-    context.registers[21] = 16;
-    context.tls = u64::MAX;
+    set_context(&mut context, 0x400000, 0x501000);
+    #[cfg(target_arch = "x86_64")]
+    {
+        context.registers[18] = 8;
+        context.registers[19] = u64::MAX;
+        context.registers[21] = 16;
+        context.tls = u64::MAX;
+        assert_eq!(
+            sys::process_start_context(process, &context, u64::MAX),
+            Err(Error::InvalidArgs)
+        );
+        context.tls = 0;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        context.registers[33] = u64::MAX;
+        context.tls = u64::MAX;
+        context.registers[32] = dross_rt::abi::USER_TOP;
+        assert_eq!(
+            sys::process_start_context(process, &context, u64::MAX),
+            Err(Error::InvalidArgs)
+        );
+        context.registers[32] = 0x400000;
+    }
+    assert_eq!(sys::process_barrier(inspect), Err(Error::AccessDenied));
+    sys::process_barrier(process).unwrap();
+    assert_eq!(sys::process_icache(inspect, 0, 0), Err(Error::AccessDenied));
     assert_eq!(
-        sys::process_start_context(process, &context, u64::MAX),
-        Err(Error::InvalidArgs)
+        sys::process_icache(process, 0x500000, 0x501000),
+        Err(Error::AccessDenied)
     );
-    context.tls = 0;
+    assert_eq!(
+        sys::process_icache(process, 0x900000, 0x901000),
+        Err(Error::AccessDenied)
+    );
+    assert_eq!(
+        sys::process_icache(process, 0x401000, 0x400000),
+        Err(Error::OutOfRange)
+    );
+    sys::process_icache(process, 0x400000, 0x401000).unwrap();
     let stack_view = sys::vm_map(stack, 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
     // Preparing the second store must not publish a child or apply the first.
     unsafe {
@@ -414,7 +509,7 @@ fn execution_context(image: Handle) {
         assert_eq!(wire::Request::decode(&bytes).unwrap().number, wire::UPCALL);
         let reply = handles[0];
         sys::channel_write(reply, &wire::header(wire::CAPTURE, 0, 0, 0), &[]).unwrap();
-        let mut context_bytes = [0; 8 + 23 * 8];
+        let mut context_bytes = [0; 8 + task::CONTEXT_BYTES];
         let mut snapshot = [Handle(0); 4];
         let (n, nh) = sys::channel_read(
             reply,
@@ -433,13 +528,20 @@ fn execution_context(image: Handle) {
         for (word, raw) in context
             .registers
             .iter_mut()
-            .zip(context_bytes[8..8 + 22 * 8].chunks_exact(8))
+            .zip(context_bytes[8..8 + task::REGISTER_WORDS * 8].chunks_exact(8))
         {
             *word = u64::from_le_bytes(raw.try_into().unwrap());
         }
-        context.tls = u64::from_le_bytes(context_bytes[8 + 22 * 8..].try_into().unwrap());
-        context.registers[17] = destination;
-        context.registers[20] = (context.registers[20].saturating_sub(128) & !15) - 8;
+        context.tls = u64::from_le_bytes(
+            context_bytes[8 + task::REGISTER_WORDS * 8..]
+                .try_into()
+                .unwrap(),
+        );
+        let stack = context_stack(&context).saturating_sub(128) & !15;
+        #[cfg(target_arch = "x86_64")]
+        let stack = stack - 8;
+        set_context(&mut context, destination, stack);
+        snapshot_read_checks(snapshot.handle());
         let child =
             Owned::new(sys::process_create(None, Some(client), "snapshot-child", None).unwrap());
         sys::process_copy_space(source, child.handle(), false).unwrap();
@@ -451,7 +553,7 @@ fn execution_context(image: Handle) {
             0
         );
         sys::thread_wait(thread.handle(), sys::after_ms(5000)).unwrap();
-        let mut message = wire::header(wire::RESUME, 0, 0, 23 * 8).to_vec();
+        let mut message = wire::header(wire::RESUME, 0, 0, task::CONTEXT_BYTES as u64).to_vec();
         for word in context.registers {
             message.extend_from_slice(&word.to_le_bytes());
         }
@@ -494,10 +596,7 @@ fn execution_replace(image: Handle) {
             let target = Owned::new(sys::process_create(None, None, "replacement", None).unwrap());
             let memory = Owned::new(sys::mem_create(4096, 0).unwrap());
             let at = sys::vm_map(memory.handle(), 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
-            let code = [
-                0x48u8, 0xc7, 0xc0, 1, 0, 0, 0x40, 0x48, 0xc7, 0xc7, 43, 0, 0, 0, 0x0f, 0x05, 0x0f,
-                0x0b,
-            ];
+            let code = native_exit_code(43);
             for (i, byte) in code.iter().enumerate() {
                 unsafe {
                     (at as *mut u8).add(i).write_volatile(*byte);
@@ -527,9 +626,9 @@ fn execution_replace(image: Handle) {
             )
             .unwrap();
             let mut context = task::Context::default();
-            context.registers[17] = 0x400000;
-            context.registers[20] = 0x501000;
-            let mut message = wire::header(wire::REPLACE, 0, 0, 23 * 8).to_vec();
+            set_context(&mut context, 0x400000, 0x501000);
+            let mut message =
+                wire::header(wire::REPLACE, 0, 0, task::CONTEXT_BYTES as u64).to_vec();
             for word in context.registers {
                 message.extend_from_slice(&word.to_le_bytes());
             }
@@ -603,4 +702,334 @@ fn task_snapshots(system: Handle) {
     }
     assert!(found);
     println!("personality: read-only task enumeration and authority checks passed");
+}
+
+fn snapshot_read_checks(snapshot: Handle) {
+    let mut bytes = [0; 264];
+    let denied = sys::dup(snapshot, rights::EXECUTE).unwrap();
+    assert_eq!(
+        sys::execution_read(denied, 0, &mut bytes),
+        Err(Error::AccessDenied)
+    );
+    sys::close(denied).unwrap();
+    assert_eq!(
+        sys::execution_read(snapshot, 4096, &mut bytes[..1]),
+        Err(Error::OutOfRange)
+    );
+    assert_eq!(
+        sys::execution_read(snapshot, 4095, &mut bytes[..2]),
+        Err(Error::OutOfRange)
+    );
+    assert_eq!(
+        sys::execution_read(snapshot, u64::MAX, &mut bytes[..1]),
+        Err(Error::OutOfRange)
+    );
+    sys::execution_read(snapshot, 4096, &mut []).unwrap();
+    #[cfg(target_arch = "x86_64")]
+    {
+        sys::execution_read(snapshot, 400, &mut bytes[..8]).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            0x123456789abcdef0
+        );
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        sys::execution_read(snapshot, 0, &mut bytes).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes[248..256].try_into().unwrap()),
+            0x123456789abcdef0
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[256..264].try_into().unwrap()),
+            0x60
+        );
+    }
+    println!(
+        "personality: sealed execution reads enforce rights and bounds, and preserve live FP state"
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    r#"
+.pushsection .rodata
+.option push
+.option norvc
+.balign 4
+.global personality_icache_monitor
+personality_icache_monitor:
+    mv s0, a0
+1:  lw t0, 0(s0)
+    bnez t0, 2f
+    ld a0, 24(s0)
+    beqz a0, 1b
+    li a1, -1
+    li a7, {WAIT_NR}
+    ecall
+    j 1b
+2:
+    li t1, 0x400000
+    jalr ra, t1, 0
+    sd a0, 8(s0)
+    sd tp, 16(s0)
+    fence rw, rw
+    sw zero, 0(s0)
+    j 1b
+.global personality_icache_monitor_end
+personality_icache_monitor_end:
+.option pop
+.popsection
+"#,
+    WAIT_NR = const dross_rt::abi::NATIVE | dross_rt::abi::sys::NOTIFY_WAIT,
+);
+
+#[cfg(target_arch = "riscv64")]
+fn icache_multihart(system: Handle) {
+    use dross_rt::abi::{task, vm};
+    use dross_unixd::loader::Owned;
+    unsafe extern "C" {
+        static personality_icache_monitor: u8;
+        static personality_icache_monitor_end: u8;
+    }
+    let process = Owned::new(sys::process_create(None, None, "icache-harts", None).unwrap());
+    let code = Owned::new(sys::mem_create(4096, 0).unwrap());
+    let monitor = Owned::new(sys::mem_create(4096, 0).unwrap());
+    let state = Owned::new(sys::mem_create(4096, 0).unwrap());
+    let stack = Owned::new(sys::mem_create(8192, 0).unwrap());
+    let code_at = sys::vm_map(code.handle(), 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
+    let monitor_at = sys::vm_map(monitor.handle(), 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
+    let state_at = sys::vm_map(state.handle(), 0, 4096, 0, vm::READ | vm::WRITE).unwrap();
+    unsafe {
+        (code_at as *mut u32).write_volatile(0x00700513); // addi a0,zero,7
+        ((code_at + 4) as *mut u32).write_volatile(0x00008067); // ret
+        let start = &raw const personality_icache_monitor as *const u8;
+        let end = &raw const personality_icache_monitor_end as *const u8;
+        let length = (end as usize).checked_sub(start as usize).unwrap();
+        assert!(length < 4096);
+        core::ptr::copy_nonoverlapping(start, monitor_at as *mut u8, length);
+    }
+    for (memory, address, length, flags) in [
+        (code.handle(), 0x400000, 4096, vm::READ | vm::EXECUTE),
+        (monitor.handle(), 0x500000, 4096, vm::READ | vm::EXECUTE),
+        (state.handle(), 0x600000, 4096, vm::READ | vm::WRITE),
+        (stack.handle(), 0x700000, 8192, vm::READ | vm::WRITE),
+    ] {
+        sys::process_map(
+            process.handle(),
+            memory,
+            task::Map {
+                offset: 0,
+                length,
+                address,
+                flags,
+            },
+        )
+        .unwrap();
+    }
+    let count = sys::cpu_count().min(2);
+    let mut threads = alloc::vec::Vec::new();
+    for cpu in 0..count {
+        let mut context = task::Context::default();
+        set_context(&mut context, 0x500000, 0x701000 + u64::from(cpu) * 4096);
+        context.registers[10] = 0x600000 + u64::from(cpu) * 32;
+        threads.push(Owned::new(
+            sys::process_start_context(process.handle(), &context, u64::from(cpu)).unwrap(),
+        ));
+    }
+    // Both harts first execute the original code with their initial TP.
+    for cpu in 0..count {
+        let base = state_at + u64::from(cpu) * 32;
+        monitor_sample(base, None);
+        assert_eq!(unsafe { ((base + 8) as *const u64).read_volatile() }, 7);
+        assert_eq!(unsafe { ((base + 16) as *const u64).read_volatile() }, 0);
+    }
+    unsafe {
+        (code_at as *mut u32).write_volatile(0x02a00513);
+    }
+    sys::process_icache(process.handle(), 0, 0).unwrap();
+    for (cpu, thread) in threads.iter().enumerate() {
+        let value = 0xfedcba9876543210u64 + cpu as u64;
+        sys::raw(
+            dross_rt::abi::sys::THREAD_SETTINGS,
+            [thread.handle().0 as u64, 0, value, 0, 0, 0],
+        )
+        .unwrap();
+        let base = state_at + cpu as u64 * 32;
+        let deadline = sys::after_ms(5000);
+        loop {
+            monitor_sample(base, None);
+            assert_eq!(unsafe { ((base + 8) as *const u64).read_volatile() }, 42);
+            if unsafe { ((base + 16) as *const u64).read_volatile() } == value {
+                break;
+            }
+            assert!(
+                sys::clock() < deadline,
+                "busy user TP update was not applied"
+            );
+        }
+    }
+    println!(
+        "personality: executable updates visible on {count} harts after native cache synchronization"
+    );
+    // Switch the same user loops into native notification waits and verify that
+    // an update made while they are blocked reaches the actual user TP register.
+    let mut notifications = alloc::vec::Vec::new();
+    for cpu in 0..count {
+        let notify = Owned::new(sys::notify_create().unwrap());
+        let waiter = sys::dup(notify.handle(), rights::WAIT | rights::TRANSFER).unwrap();
+        let slot = sys::raw(
+            dross_rt::abi::sys::PROCESS_HANDLE_INSERT,
+            [process.handle().0 as u64, waiter.0 as u64, 0, 0, 0, 0],
+        )
+        .unwrap();
+        unsafe {
+            ((state_at + u64::from(cpu) * 32 + 24) as *mut u64).write_volatile(slot);
+        }
+        notifications.push(notify);
+    }
+    let pid = sys::process_info(process.handle()).unwrap().pid;
+    let deadline = sys::after_ms(5000);
+    while !native_process_blocked(system, pid) {
+        assert!(
+            sys::clock() < deadline,
+            "native monitor threads never blocked"
+        );
+        sys::yield_now();
+    }
+    for (cpu, thread) in threads.iter().enumerate() {
+        let value = 0xabcdef9876543210u64 + cpu as u64;
+        sys::raw(
+            dross_rt::abi::sys::THREAD_SETTINGS,
+            [thread.handle().0 as u64, 0, value, 0, 0, 0],
+        )
+        .unwrap();
+        let base = state_at + cpu as u64 * 32;
+        monitor_sample(base, Some(notifications[cpu].handle()));
+        assert_eq!(
+            unsafe { ((base + 16) as *const u64).read_volatile() },
+            value
+        );
+        assert_eq!(unsafe { ((base + 8) as *const u64).read_volatile() }, 42);
+    }
+    println!("personality: remote busy and blocked threads apply untrusted TP updates");
+    sys::process_terminate(process.handle(), 9).unwrap();
+    assert_eq!(
+        sys::process_wait(process.handle(), sys::after_ms(5000)).unwrap(),
+        9
+    );
+    for thread in threads {
+        sys::thread_wait(thread.handle(), sys::after_ms(5000)).unwrap();
+    }
+    for (address, length) in [(code_at, 4096), (monitor_at, 4096), (state_at, 4096)] {
+        sys::vm_unmap(address, length).unwrap();
+    }
+}
+
+fn barrier_message_passing() {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use dross_unixd::loader::Owned;
+    if sys::cpu_count() < 2 {
+        return;
+    }
+    struct Trial {
+        epoch: AtomicU64,
+        done: [AtomicU64; 2],
+        words: [AtomicU64; 2],
+        reads: [AtomicU64; 2],
+    }
+    let trial = Arc::new(Trial {
+        epoch: AtomicU64::new(0),
+        done: core::array::from_fn(|_| AtomicU64::new(0)),
+        words: core::array::from_fn(|_| AtomicU64::new(0)),
+        reads: core::array::from_fn(|_| AtomicU64::new(0)),
+    });
+    let process = Owned::new(sys::process_create(None, None, "barrier-authority", None).unwrap());
+    let mut workers = alloc::vec::Vec::new();
+    for cpu in 0..2 {
+        let state = trial.clone();
+        let process = process.handle();
+        workers.push(Owned::new(
+            dross_rt::thread::spawn(cpu as u64, move || {
+                for epoch in 1..=128 {
+                    while state.epoch.load(Ordering::Acquire) != epoch {
+                        sys::yield_now();
+                    }
+                    state.words[cpu].store(1, Ordering::Relaxed);
+                    sys::process_barrier(process).unwrap();
+                    state.reads[cpu].store(
+                        state.words[1 - cpu].load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    state.done[cpu].store(epoch, Ordering::Release);
+                }
+            })
+            .unwrap(),
+        ));
+    }
+    let deadline = sys::after_ms(20_000);
+    for epoch in 1..=128 {
+        trial.words[0].store(0, Ordering::Relaxed);
+        trial.words[1].store(0, Ordering::Relaxed);
+        trial.epoch.store(epoch, Ordering::Release);
+        while trial
+            .done
+            .iter()
+            .any(|done| done.load(Ordering::Acquire) != epoch)
+        {
+            assert!(
+                sys::clock() < deadline,
+                "concurrent remote barriers stalled"
+            );
+            sys::yield_now();
+        }
+        assert!(
+            trial.reads[0].load(Ordering::Relaxed) != 0
+                || trial.reads[1].load(Ordering::Relaxed) != 0,
+            "remote barriers permitted store-buffering on both harts"
+        );
+    }
+    for worker in workers {
+        sys::thread_wait(worker.handle(), sys::after_ms(5000)).unwrap();
+    }
+    println!(
+        "personality: concurrent remote barriers preserve two-hart message passing across128 rounds"
+    );
+}
+
+#[cfg(target_arch = "riscv64")]
+fn monitor_sample(base: u64, wake: Option<Handle>) {
+    unsafe {
+        ((base + 8) as *mut u64).write_volatile(0);
+        (base as *mut u64).write_volatile(1);
+    }
+    if let Some(wake) = wake {
+        sys::notify_signal(wake, 1).unwrap();
+    }
+    let deadline = sys::after_ms(5000);
+    while unsafe { (base as *const u64).read_volatile() } != 0 {
+        assert!(sys::clock() < deadline, "native executable monitor stalled");
+        sys::yield_now();
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}
+#[cfg(target_arch = "riscv64")]
+fn native_process_blocked(system: Handle, pid: u64) -> bool {
+    let mut after = 0;
+    let mut task = dross_rt::abi::task::Snapshot::default();
+    loop {
+        let next = sys::raw(
+            dross_rt::abi::sys::TASK_NEXT,
+            [system.0 as u64, after, &mut task as *mut _ as u64, 0, 0, 0],
+        )
+        .unwrap();
+        if next == 0 {
+            return false;
+        }
+        if next == pid {
+            return task.runnable == 0;
+        }
+        after = next;
+    }
 }

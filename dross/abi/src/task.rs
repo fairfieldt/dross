@@ -21,13 +21,27 @@ pub struct Info {
     pub virtual_bytes: u64,
     pub mapped_bytes: u64,
 }
-/// Saved x86-64 user registers in interrupt-frame order. Privileged selectors,
-/// flags, and exception metadata are supplied by the kernel, not the supervisor.
-#[derive(Clone, Copy, Default, Debug)]
+/// Register words in the target architecture's native interrupt frame.
+#[cfg(target_arch = "riscv64")]
+pub const REGISTER_WORDS: usize = 35;
+#[cfg(not(target_arch = "riscv64"))]
+pub const REGISTER_WORDS: usize = 22;
+pub const CONTEXT_WORDS: usize = REGISTER_WORDS + 1;
+pub const CONTEXT_BYTES: usize = CONTEXT_WORDS * 8;
+/// Target-native registers followed by TLS. The kernel sanitizes privileged state.
+#[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Context {
-    pub registers: [u64; 22],
+    pub registers: [u64; REGISTER_WORDS],
     pub tls: u64,
+}
+impl Default for Context {
+    fn default() -> Self {
+        Self {
+            registers: [0; REGISTER_WORDS],
+            tls: 0,
+        }
+    }
 }
 
 /// User-word stores in the target address space, applied before a new thread

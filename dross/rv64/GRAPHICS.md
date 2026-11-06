@@ -1,0 +1,172 @@
+# Unmatched graphics bring-up
+
+The installed GPU is Cedar `1002:68f9`, subsystem `1545:5450`, with HDMI audio
+`1002:aa68`. The native RV64 probe enumerated it at `07:00.0`, read its
+registers, and accessed the first page of its high PCI memory aperture.
+Cold firmware leaves `CONFIG_MEMSIZE` and `MC_VM_FB_LOCATION` at zero.
+The native ATOM interpreter now initializes this card, reports 2 GiB of VRAM,
+and passes CPU write/readback on a saved-and-restored page. Native scanout now drives the connected Dell 2007FP at its preferred
+1600×1200 timing. The user confirmed the color-bar/gray-ramp image on the
+physical display, then confirmed OBS capture. A saved capture also shows the
+color bars; the current OBS framing crops the lower ramp and right edge.
+
+## Build and run
+
+```sh
+cd dross
+./rv64/build.sh rv-gpu
+python3 rv64/upload.py /dev/cu.usbserial-201201 \
+    target/dross-rv64-rv-gpu.Image \
+    --log ../results/rv64/cedar-20261105/native-probe-next.log \
+    --expect 'rv-gpu: Cedar native scanout programmed PASS'
+python3 rv64/rom.py ../results/rv64/cedar-20261105/native-probe-next.log \
+    ../results/rv64/cedar-20261105/cedar.rom
+```
+
+For a board that is already powered on, the tested onboard JTAG path also
+resets it back into stock U-Boot and loads the payload without moving media:
+
+```sh
+python3 rv64/run-unmatched.py target/dross-rv64-rv-gpu.Image \
+    --port /dev/cu.usbserial-201201 \
+    --log ../results/rv64/cedar-20261105/native-rom-next.log \
+    --expect 'rv-gpu: Cedar native scanout programmed PASS'
+```
+
+This needs native OpenOCD and exclusive FTDI channel A/B access. The supplied
+configuration disables network listeners and defines no flash banks. The
+payload is snapshotted beside the log, written to RAM using the excluded S7
+monitor hart's program buffer, then verified by U-Boot's CPU CRC32 before
+boot. The monitor hart is resumed after the load. Debug system-bus access
+does not work on this chip. Cold power-up still needs the power button.
+
+Start at an idle U-Boot prompt with exclusive UART access. The uploader
+initializes PCIe through firmware's `pci enum`, reads the original board DTB
+from microSD partition 3, transfers the image to RAM using XMODEM-CRC at
+115200 baud, verifies the complete payload using U-Boot CRC32, and boots it.
+It refuses to overwrite an existing transcript. No storage or persistent
+firmware settings are written. The image normally takes about three minutes
+to upload at this baud rate. The stock microSD firmware and DTB are required.
+The ROM stage passed on the board and captured its own 64 KiB image,
+`113-R81KD-X10`, CRC32 `341b3eef`. Wait for
+the ROM success marker, rather than the earlier register-probe marker, so the
+whole capture is logged. Extraction checks sequential offsets and CRC32 and
+refuses to overwrite an existing image. Keep this card's ROM in `results/`;
+do not substitute firmware from a different board.
+
+`./rv64/build.sh` still builds `rv-smoke` and `target/dross-rv64.Image` for the
+native acceptance runner. The GPU image has its own filename; the generic
+acceptance runner does not test graphics hardware.
+
+## Boundaries
+
+The kernel grants only separate physical ranges for the FU740 DBI/iATU
+registers, one configuration aperture, and firmware's PCI memory windows.
+It excludes system RAM and does not grant the PCIe reset/PHY/clock registers.
+The existing first bootstrap message remains unchanged. The second message
+uses the named bootstrap format and identifies these ranges and the PCI-to-CPU
+address translations. Non-FU740 platforms receive `platform none`.
+
+The native `rv-gpu` process uses `pcid::designware::Host`; FU740 configuration
+space is not ECAM. It borrows outbound iATU region 1 for each configuration
+read and restores its previous registers before returning. Enumeration
+follows the bridge bus numbers assigned by firmware, without relocating BARs.
+The backend uses explicit RISC-V device fences and checks for unrolled iATU
+and an active link. This is firmware handoff, not independent cold host setup.
+
+GPU registers remain in userspace. Cedar byte offsets and its two display
+controllers have a separate module in `gpud-platform`; no Southern Islands
+initialization sequence is run on this older chip. This native path does not
+need Linux compatibility, Rust `std`, or the userspace Unix server.
+
+The ROM stage enables only the already assigned PCI expansion-ROM BAR. If
+needed, it temporarily enables Cedar's internal ROM path using the saved
+VIPH, BUS_CNTL, VGA-control and ROM_CNTL values, then restores those values
+and PCI ROM decoding. The ROM read does not execute bytecode. The parser checks the legacy image checksum, PCIR vendor/device
+identity, ATOM header, every populated master-table target, and bounds on
+default clocks/ASIC_Init metadata.
+The next stage disables PCI bus mastering, preflights every reachable ATOM
+command and parameter frame, then runs this card's ASIC_Init using its own
+default clock parameters. The no_std interpreter bounds call depth, decoded
+bytes, instruction count, elapsed time, scratch accesses and register aperture.
+Unsupported opcodes and direct PLL/MC or PCI/SYSIO operands are rejected.
+Its framebuffer operand is private CPU scratch, not arbitrary system memory.
+A failed initialization can leave the card partly programmed; use the tested
+JTAG reset path before retrying. No accelerated engine or host DMA is started.
+
+The physical run executed 12,066 instructions and 1,145 register writes,
+reported 2,048 MiB with MC framebuffer location `0x0f7f0f00`, and verified a
+4 KiB pattern at VRAM aperture offset 16 MiB before restoring the old contents.
+This establishes that page's CPU accessibility, not a full memory test or
+scanout. The platform library now has 34 host tests, including connector records,
+EDID timing, PLL limits, scratch output and conditional clock-table searches. Inspect a private
+ROM without touching hardware with:
+
+```sh
+cd driver
+cargo run -p gpud-platform --example atom-inspect -- ../results/rv64/cedar-20261105/cedar.rom
+```
+
+The same payload now inspects assigned xHCI capability/operational registers
+without starting the controller. The existing USB driver also builds for
+RV64. Its ring ownership barriers and the native MMIO wrappers now supply
+RISC-V hardware fences; the x86 instruction path retains compiler-only DMA
+barriers and its existing volatile MMIO accesses. These changes do not provide
+non-coherent cache maintenance, DMA authority, or an interrupt route.
+
+## Native display path
+
+The probe reads the ROM's Object_Header paths and connector I²C/HPD records.
+For this card, HDMI `310c` uses encoder `2220` (UNIPHY1 link B), DDC `91`,
+and HPD GPIO 2. Two bounded ProcessI2cChannelTransaction calls set the EDID
+address to zero and read its 128-byte base block into private CPU scratch.
+Signature, checksum and the first detailed timing are checked. Extension
+blocks, hotplug and other output types are not implemented.
+
+The first scanout supports progressive separate-sync timings up to 1920×1200
+and a 165 MHz pixel clock, with an exact integer PLL solution inside the
+card's FirmwareInfo 2.1 limits. It verifies the specific command revisions
+before display writes. The tested mode is 1600×1200 at 60 Hz, 162 MHz, using
+PPLL1 reference/feedback/post dividers 2/84/7 and the ROM's 600 MHz DCPLL.
+DCE4 fixes the DIG frontend to its physical link: UNIPHY1 B uses DIG3, even
+though the display controller is CRTC0. DIG0 produced the wrong encoder state
+and a bounds error; that failed route was removed.
+
+A 32-bit linear color-bar/gray-ramp surface occupies local VRAM starting at
+32 MiB. Its scanout address is derived from MC_VM_FB_LOCATION, rather than
+using the CPU PCI aperture address. The driver programs timing, source,
+transmitter, viewport, identity LUT, surface, memory requests and unblank.
+It confirms CRTC enable and a moving hardware counter before successful halt.
+Video uses DVI-compatible TMDS through HDMI; HDMI infoframes/audio, GPU
+acceleration and host DMA are not enabled. The monitor continues displaying
+the pattern after CPU halt. The `rv-gpu` image remains the bring-up acceptance payload. The separate
+[`rv-desktop` image](DESKTOP.md) now runs the existing compositor and native
+terminal using this surface, with shared-window checks and serial seat input.
+
+## Next steps
+
+1. Bring up USB input; native window surfaces and serial seat input are validated.
+2. Add hotplug, additional EDID timings and display lifecycle handling.
+3. Add acceleration separately. Cedar needs its own engine/firmware support;
+   the current Tahiti/D700 engine path cannot be selected by changing the ID.
+
+DMA-domain creation still returns NotFound on RV64. No identity-DMA fallback
+or claim of IOMMU isolation was added. Any subsequent DMA support needs an
+explicit FU740 coherency and device-trust design, plus interrupt routing.
+
+## Other hardware
+
+| Hardware | Current RV64 status | Work remaining |
+| --- | --- | --- |
+| U74 cores, RAM, Sv39, SBI timers/IPIs | Tested with four application harts | Further workloads and platform coverage |
+| PLIC and SiFive UART | Native RX/ACK/teardown tested | UART remains the development console |
+| FU740 PCIe and ASMedia switch | Native config reads through firmware handoff | Cold host initialization, interrupts, DMA policy |
+| ASMedia `1b21:1142` xHCI | Native registers read; driver cross-builds | Native broker resources, interrupts and DMA |
+| GEM Ethernet and PHY | Firmware node present; no native driver | Controller/PHY driver, DMA and network-service connection |
+| microSD over SiFive SPI | Firmware loads files; no native storage driver | SPI/MMC support and block-service connection |
+| NVMe / M.2 Wi-Fi | No endpoint found in this inventory | Optional if hardware is installed; platform and device drivers |
+| Cedar HDMI audio | Function enumerated | Audio/display-clock setup and audio service |
+| I²C, TMP451, DA9063 PMIC/RTC, GPIO, PWM | Firmware nodes present | Board management, temperature, power/reset and optional indicators |
+
+The physical acceptance evidence and source/image fingerprints are recorded
+in [VALIDATION.md](VALIDATION.md) and `results/rv64/cedar-20261105/` outside Git.

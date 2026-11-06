@@ -1,0 +1,332 @@
+# RV64 boundary extraction validation
+
+Validated locally on macOS, 2026-11-05. Baseline: `6a91eab`, including the
+networking merge already present in this worktree. Worktree:
+`/Users/fairfieldt/dev/dross-rv64`; branch: `port/rv64-unmatched-bringup`.
+Exact final source revision, tool versions and raw logs are recorded outside
+Git in `results/rv64/bringup-20261105/`.
+
+## RV64
+
+```sh
+cd dross
+./rv64/build.sh
+python3 rv64/run.py --no-build --machine virt --cpus 1 --log target/rv64-virt-1.log
+python3 rv64/run.py --no-build --machine virt --cpus 4 --log target/rv64-virt-4.log
+python3 rv64/run.py --no-build --machine sifive_u --cpus 1 --log target/rv64-sifive_u-1.log
+python3 rv64/run.py --no-build --machine sifive_u --cpus 4 --log target/rv64-sifive_u-4.log
+```
+
+All four runs passed using the flat boot `Image` and the `sifive-u54` CPU
+model. The SiFive runs used two/five total harts, including the excluded monitor
+hart. The acceptance runner requires the audit and userspace markers listed in
+README.md, two serial IRQ deliveries, and successful termination/halt.
+
+Allocation failure injection covers a Sv39 mapping crossing a lowest-level
+page-table boundary: failure before allocating the middle table, before the
+first leaf table, and after installing a page but before allocating the next
+leaf table. Each failure rolls back, retries, unmaps and restores both account
+charges and physical free bytes. Existing launch audits cover all four partial
+process and thread preparation failures.
+
+The userspace suite runs 16 process/IPC iterations, checks zero remaining
+child account charges, and compares global free physical bytes after warmup.
+It also checks over-budget launch rollback, a terminating user load fault,
+FP/FCSR/TP preservation across yields, and a wired IRQ outside its capability
+range being rejected.
+
+## x86 regression
+
+```sh
+cd dross
+cargo check -p dross --target x86_64-unknown-none --features unix,audit-test
+cargo test -p bootinfo -p dross-abi -p pmm
+cargo build --release -p dross --target x86_64-unknown-none
+```
+
+The kernel check passed. All seven host unit tests passed. The release kernel
+built successfully.
+
+The full native QEMU harness passed with two CPUs: **116 selftests, 0 failed**,
+Intel IOMMU denial of the deliberate invalid DMA accesses, USB keyboard/mouse
+input, and `init: all checks passed` / `qemu: boot ok`.
+
+That run used the debug userspace modules produced by `build.sh` and the release
+kernel copied into its private `target/esp/dross.elf`. The private image's
+`modules/init.conf` was empty, so external Linux driver probes were excluded.
+The command was:
+
+```sh
+PREBUILT=1 SMP=2 TIMEOUT=240 ./run-qemu.sh
+```
+
+The initial all-debug harness run exceeded its 120-second limit during the
+selftest workload. Its partial console log is no longer available; the successful release
+console is archived. It is not counted as a pass or used to claim a performance improvement.
+The x86 boot regression preceded the final import cleanup; the final x86 check
+and release rebuild also passed. No Linux runtime compatibility expansion was
+attempted.
+
+## Physical Unmatched: PASS
+
+Tested source: `7132b9eb9355dc155f82fb8ece34c559a0f073bf`.
+Image SHA-256:
+`f59d45066c73323d6566532866117b69c5f5fd98019efe52da257f7f219e7a6f`.
+Raw logs, the serial responder, stock boot files, source manifest and failed
+attempts are in `results/rv64/unmatched-20261105/` outside Git.
+
+- HiFive Unmatched A00, PCB revision 3, 16 GiB DDR4.
+- Stock SPL/U-Boot 2021.01, built 2021-04-07, retained on the microSD card.
+- Fixed Dross image and the original board DTB loaded from a FAT16 USB stick
+  through its new `/extlinux/extlinux.conf` entry.
+- Four application harts; boot hart 1; Sv39; FDT timebase 1,000,000 Hz.
+- Kernel audits and all native userspace checks passed, including the two
+  UART RX notifications, owner ACK, second delivery and teardown.
+- Final markers: `rv-smoke: PASS`, exit request code 0, and
+  `rv64: shutdown unavailable; halted (success)`.
+
+The exact host serial command, run from the repository root in a terminal, was:
+
+```sh
+python3 -u results/rv64/unmatched-20261105/serial-bridge.py
+```
+
+The archived responder configures `/dev/cu.usbserial-201201` at 115200 8N1,
+logs raw bytes and injects one `Z` after `UART RX ready`, then a second after
+the first `UART RX received`. The host ran `shortcuts run computer3poweron`;
+the operator pressed the physical power button. No new firmware was flashed.
+The microSD and USB payload files were copied, synced, read back with SHA-256
+verification, and safely ejected before reinsertion.
+
+### Failures that led to the hardware fix
+
+The initial ROM capture at 57600 reported `Error 0x0000000000000005`, an SD
+CMD0 initialization failure. The card was readable on Pinkerton; its stock
+firmware was retained. After adding the payload and reinserting the card,
+SPL/U-Boot booted successfully.
+
+The first Dross boot passed the core checks but timed out waiting for UART test
+input. With automatic input, the next run received the first byte but timed out
+on the second. This exposed a PLIC completion bug hidden by the emulators:
+completion of a disabled source is ignored on the real controller.
+
+The fix retains the claim while the source is masked, then enables the source
+before completing it on userspace ACK. Closing an in-flight interrupt binding
+also completes the gateway before disabling it. After this change all four
+QEMU configurations passed again, and the physical board passed both UART
+receives and the complete suite. See the
+[PLIC completion specification](https://docs.riscv.org/reference/plic/plic-completion.html).
+
+### Firmware PCI inventory
+
+After the native acceptance run, stock U-Boot's `pci enum` initialized the
+PCIe link and switch. `pci 0` through `pci 7`, then `pci header 7.0.0`, found:
+
+- AMD display function `07:00.0`, vendor/device `1002:68f9`, subsystem
+  `1545:5450`, revision 0. Linux's
+  [Radeon PCI table](https://github.com/torvalds/linux/blob/master/include/drm/drm_pciids.h)
+  identifies this device as Cedar. The retail model is not independently
+  confirmed; Cedar appeared in the HD 5450 and several rebranded products.
+- HDMI audio function `07:00.1`, `1002:aa68`.
+- Display BAR0 at `0x2000000000`, size 256 MiB; register BAR2 at `0x70300000`.
+- ASMedia `1b21:2824` PCIe bridges and `1b21:1142` USB controller.
+
+The raw transcript is `results/rv64/unmatched-20261105/gpu-identify.log`.
+This is firmware enumeration, not Dross PCIe or GPU operation. Cedar is not
+supported by the existing Tahiti/Van Gogh initialization paths in `gpud`.
+Native display bring-up needs FU740 PCIe resources and device mappings plus
+Cedar display initialization; acceleration also needs a DMA/interrupt path
+and Cedar engine support. The present RV64 DMA-domain API returns NotFound.
+
+### Native PCIe/Cedar probe
+
+The first native graphics payload passed on this board, after U-Boot's
+`pci enum`, using an in-RAM XMODEM upload rather than a new disk image.
+Payload SHA-256:
+`9752dc8459ece7c1874a4899e56f6c5ecf4e17655c7889fa68e429686d88b460`.
+Size: 1,979,072 bytes. U-Boot's CRC32 over the full loaded image was
+`adba0151`, matching the host before `booti`.
+
+Dross independently enumerated the root port, ASMedia bridges, USB controller,
+and both Radeon functions through the userspace DesignWare config backend.
+The root link reported Gen1 x8. The register BAR was `0x70300000`; the VRAM
+aperture was `0x2000000000`. Register reads found `CONFIG_MEMSIZE=0` and
+`MC_VM_FB_LOCATION=0`: the card has not been initialized for a usable
+framebuffer. The read-only probe does not establish VRAM operation or display
+output. The probe closed its mappings and requested a successful system halt.
+
+Raw transcript, source patch, and hardware manifest are in
+`results/rv64/cedar-20261105/`. The hardware image predates formatting and an
+additional host-only preservation test; no functional source change followed
+its build. Both four-hart QEMU native suites passed with the new bootstrap
+message, as did the x86 kernel check with `unix,audit-test`, 50 pcid library
+tests, and 17 gpud-platform library tests. Commands:
+
+```sh
+cd dross
+./rv64/build.sh rv-gpu
+cargo test -p pcid --lib
+cargo check -p dross --target x86_64-unknown-none --features unix,audit-test
+./rv64/build.sh
+python3 rv64/run.py --no-build --machine virt --cpus 4 --log target/cedar-virt.log
+python3 rv64/run.py --no-build --machine sifive_u --cpus 4 --log target/cedar-sifive.log
+cd ../driver
+cargo test -p gpud-platform --lib
+```
+
+See [GRAPHICS.md](GRAPHICS.md) for the native probe and remaining display work.
+
+### Native ROM capture, USB registers and JTAG reset
+
+The expanded native graphics payload passed on physical hardware, boot hart 4,
+with four application harts. Image SHA-256:
+`3e14ea3ae0e6ac1c1555419c92369b8c37470e1a0d33e3ca4ec6f55217d2c58a`;
+2,286,272 bytes, U-Boot CRC32 `f5dbbd42`.
+
+- The card's own 65,536-byte ATOM ROM was read, validated and captured with
+  CRC32 `341b3eef`, SHA-256
+  `9db5dd9b701d76ca3e777d7727f97ba7365d77e03f701d985d20fbdbaa80ce35`.
+- BIOS part number `113-R81KD-X10`; default clocks 650,000/500,000 kHz.
+  ASIC_Init is revision 1.1, 76 bytes, with 8 parameter bytes. It was not run.
+- PCI ROM decoding and sampled GPU state matched their pre-read values.
+- xHCI `04:00.0` reported version 0100, 64 slots, four ports and 64-bit DMA
+  addressing support. Command was zero and status one (halted). No DMA or
+  controller start was enabled.
+- The payload and full ROM capture completed with successful system halt.
+
+`run-unmatched.py` was then validated with the complete native smoke suite,
+including executable-MMIO rejection, both UART IRQ deliveries and reclamation.
+That physical run also booted on hart 4. Its image SHA-256 was
+`caf5550d09507551489334c91eb4e16cc08984c448bbc005c02d4dab9091862a`;
+U-Boot CRC32 `8fd21e59`.
+
+JTAG reset returned the board from the halted Dross kernel to stock SPL/U-Boot.
+Both debug network listeners and flash support were omitted from the config.
+The S7 monitor hart was temporarily halted for program-buffer RAM loading,
+then resumed; U-Boot verified the payload with its own CRC32. OpenOCD warned
+that kernel-driver detach failed, but adapter/core access and subsequent UART
+capture worked. Debug system-bus memory access failed; that failed experiment
+is recorded and is not used by the runner. No flash, disk or persistent U-Boot
+environment was written.
+
+Both four-hart RV64 QEMU suites passed again. The USB driver built fully for
+RV64, and assembly inspection confirmed DMA release/acquire and I/O fences.
+The x86 native regression passed with rebuilt userspace and a release kernel:
+116 selftests, zero failures, deliberate IOMMU denial, USB keyboard/mouse and
+`init: all checks passed`. The 50 pcid, 26 usbd and 21 gpud-platform library
+tests and both ROM-extractor tests passed. All raw evidence and the private ROM
+are in `results/rv64/cedar-20261105/`; the ROM is not included in Git.
+
+### Native Cedar ASIC initialization and VRAM readback
+
+`native-post-2.log` records the first execution of ASIC_Init on this card,
+boot hart 1, with four application harts. Its RAM snapshot is 2,532,032 bytes,
+SHA-256 `81eba333b0e2d53eee39c2fa66e68e7fb5cc0fe9a158250053094e53c9def907`,
+U-Boot CRC32 `c9398a75`.
+
+The interpreter preflight found 31 reachable command tables. With PCI bus
+mastering disabled, ASIC_Init completed 12,066 bounded instructions and 1,145
+register writes. The kernel clock reported 4 ms; this is an initialization
+observation, not a performance benchmark. CONFIG_MEMSIZE became 2,048 MiB and
+MC_VM_FB_LOCATION became `0x0f7f0f00`. A native mapping at aperture +16 MiB
+passed 1,024 dword pattern writes/readback and restored the previous contents.
+The process closed its resources and requested a successful system halt.
+No encoder, scanout, acceleration or host DMA was started.
+
+All 28 gpud-platform library tests passed, including field arithmetic,
+parameter-frame inheritance, indirect I/O, instruction boundaries, recursion,
+scratch limits and timeout cases. The actual private ROM also passed offline
+preflight. The runtime is no_std and the native payload cross-build passed.
+`native-post-1.log` used the previous image after a failed build; it correctly
+failed the new required marker and is not initialization evidence. Subsequent
+hardware commands depend on a successful build.
+
+### Native HDMI EDID and first visible Cedar scanout
+
+`native-edid-1.log` passed the ROM-derived HDMI DDC path, two I²C transactions,
+EDID signature/checksum and successful halt. The attached sink identifies as
+Dell 2007FP, preferred 1600×1200 at 162 MHz. Image SHA-256:
+`8d74176175ee650f392fb6009e127cc9095eec34b07759ea36743a523cae51d7`;
+2,593,472 bytes, CRC32 `09b67e4e`. The base block and manifest are archived.
+
+`native-scanout-4.log` passed full initialization, VRAM readback, EDID, display
+command execution, CRTC master enable and a moving scan counter on physical
+boot hart 3 with all four application harts. Image SHA-256:
+`89f04c1b558ed6db0b996da2a532a26aae247bfea7b3f35ab38c9000f32cddd1`;
+2,671,296 bytes, CRC32 `23b7f4d8`. It programs CRTC0 -> DIG3 -> UNIPHY1 link B,
+1600×1200 at 60 Hz, a 32-bit linear surface at local VRAM +32 MiB, GPU address
+`0xf02000000`, pitch 1,600 pixels and pixel PLL dividers 2/84/7. PCI bus
+mastering remains disabled. The user explicitly confirmed the visible pattern:
+"yes, I see the pattern. let me check the hdmi caputre". The board is left
+running that picture. OBS initially returned black; the user then confirmed
+"ok I see it in obs now". The agent captured and inspected
+`scanout-confirmed.png`: visible color bars, cropped by the current OBS framing
+(lower gray ramp/right edge outside the captured frame). The source was left
+running and OBS settings were not changed.
+
+The first three scanout logs retain failed DIG0 attempts. The final route
+uses DCE4's physical DIG binding; no wrong-route fallback remains. A separate
+ATOM correctness fix narrows workspace data-pointer writes to the ABI's 16
+bits. Regression cases cover wrapping, conditional clock records and bounded
+scratch output. All 34 platform library tests pass. The native cross-build
+passed. There is no claim of desktop integration, HDMI audio or acceleration.
+
+Wired IRQ calls were then moved from 64/65 to 102/103 to avoid the newly merged
+userspace Unix ABI range (64–101). Both rebuilt four-hart QEMU acceptance suites
+passed, including UART IRQ acknowledgement and reclamation. This is a constant
+renumbering, not a Linux-personality change; the visible hardware image above
+predates it.
+
+### Native compositor, terminal, serial input and reclamation
+
+The `rv-desktop` payload passed on boot hart 4 with four application harts,
+using the same Cedar scanout and the existing native compositor/client. It
+verified two shared-window frames at the framebuffer, received the terminal's
+first-frame acknowledgement, and displayed `echo hello` / `hello` after paced
+UART input. Ctrl-D closed the compositor lifetime channel, joined both child
+processes, and verified zero remaining child-account charge before successful
+halt. The UART IRQ binding and mapping were closed during that teardown.
+
+Image SHA-256:
+`ea16f0fa5b7a91be04d2035531e99291eff04e1614b0e66ad30319afdb654cf1`,
+3,863,232 bytes, U-Boot CRC32 `818d5623`. Raw evidence is `native-desktop-2.log`,
+`desktop-terminal.png`, `native-desktop-cleanup.log`, and
+`native-desktop-manifest.json` outside Git. `native-desktop-1.log` and its
+residual capture retain the failed insufficient-duplication-rights attempt.
+The standalone GPU acceptance image also cross-builds after the library split.
+
+The headless desktop acceptance suite passed on both four-hart QEMU targets.
+All 13 desktop-native library tests passed, and all existing x86 native desktop
+binaries cross-checked. The complete native smoke suite also passed again on both four-hart QEMU
+targets after a separate rebuild; the graphics and desktop retain their own image filenames.
+See [DESKTOP.md](DESKTOP.md) for build/run commands and authority boundaries.
+
+### Trusted physical DMA allocation and lifetime
+
+Native call 104 requires a distinct coherent physical-DMA capability; IOMMU
+operations retain their existing isolation contract. Kernel pins prevent page
+reuse after driver death, bounded by a global quota. Explicit reclaim requires
+a trusted caller to establish controller quiescence. See [DMA.md](DMA.md).
+
+Both four-hart QEMU native and desktop suites passed the pin/rollback/quota
+checks. `native-dma-desktop-2.log` records physical allocation, reduced and
+derived rights denial, non-executable mapping rights, failed-output rollback,
+reclamation and native terminal readiness. `desktop-pre-usb-stop.log` records
+successful child/account cleanup. Exact image identity is archived in
+`trusted-dma-manifest.json`. The x86 kernel cross-check and SMP2 audit boot
+passed. This checkpoint does not establish controller DMA operation.
+
+### Remaining scope
+
+The board needs its physical power button after AC restore; the original PCB
+has no persistent auto-start setting. Its old SBI firmware does not provide
+the shutdown operation used by this payload, so successful completion halts.
+JTAG warm reset is validated; remote cold power-button control is being assembled.
+
+PCIe configuration, Cedar ASIC initialization and a VRAM page readback are validated. GPU engines, USB device operation, GEM Ethernet, NVMe and DMA isolation have
+not been validated in Dross on this board. Firmware's ability to load from
+USB is not a Dross storage-driver result.
+
+No CUDA/model workload, bulk transfer or performance optimization was run.
+Clock sampling is not applicable to these functional checks. Neither emulator
+results nor this acceptance run establishes hardware throughput.

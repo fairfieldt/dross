@@ -1,4 +1,4 @@
-//! Monotonic, one-shot timer objects. The home CPU's APIC services deadlines;
+//! Monotonic, one-shot timer objects. The home CPU's timer backend services deadlines;
 //! registrations are weak and a closed timer cannot keep itself alive.
 use crate::{cpu, events::Signals, sched, time};
 use alloc::sync::Arc;
@@ -45,7 +45,7 @@ impl Timer {
         } else {
             time::tsc_at_ns(deadline_ns)
         };
-        let expired = deadline != FOREVER && deadline <= cpu::rdtsc();
+        let expired = deadline != FOREVER && deadline <= crate::platform::ticks();
         state.generation = generation;
         state.deadline = deadline;
         state.armed = deadline != FOREVER && !expired;

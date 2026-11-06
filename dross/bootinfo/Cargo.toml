@@ -6,3 +6,4 @@ license = "MIT"
 description = "What the UEFI loader hands the kernel"
 
 [dependencies]
+dross-abi = { path = "../abi" }

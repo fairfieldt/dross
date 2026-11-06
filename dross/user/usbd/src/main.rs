@@ -14,7 +14,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
+use dross_rt::io::{dma_acquire, dma_release};
 use oscar_desktop::hid::{MouseFormat, MouseReport, parse_mouse};
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci};
@@ -113,7 +113,7 @@ impl Ring {
         self.buf.write32(at, t[0]);
         self.buf.write32(at + 4, t[1]);
         self.buf.write32(at + 8, t[2]);
-        compiler_fence(Ordering::Release);
+        dma_release();
         self.buf.write32(at + 12, t[3] & !1 | self.cycle);
         let addr = self.buf.iova + at as u64;
         self.idx += 1;
@@ -258,7 +258,7 @@ impl Xhci {
         if c & 1 != self.ev_cycle {
             return None;
         }
-        compiler_fence(Ordering::Acquire);
+        dma_acquire();
         let t = [self.events.read32(at), self.events.read32(at + 4), self.events.read32(at + 8), c];
         self.ev_idx += 1;
         if self.ev_idx == RING_TRBS {
