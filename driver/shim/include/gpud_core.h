@@ -90,7 +90,9 @@ struct dmub_srv *gpud_dmub_service(void);
 /* Display Core (dc_dm.c): off unless gpud serve asks. The test holds up serving for about 16 s. */
 void gpud_dc_set_mode(bool enabled, bool test);
 void gpud_dc_start(struct amdgpu_device *);
+/* Both run under the request gate, around DMUB's stop and start. Neither can fail the GPU's transition. */
 void gpud_dc_suspend(void);
+void gpud_dc_resume(int dmub_status);
 bool gpud_dc_programmed(void);
 struct amdgpu_device *gpud_dc_adev(void);
 void gpud_dc_unexpected(const char *name);

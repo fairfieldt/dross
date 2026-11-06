@@ -758,6 +758,7 @@ int gpud_vangogh_suspend(struct amdgpu_device *adev)
 		if (r) return r;
 	}
 	s->power_state = VANGOGH_TRANSITION;
+	gpud_dc_suspend();
 	gpud_dmub_stop(adev);
 	stage = "IRQ park";
 	if (!s->worker || !s->irq.event || !s->ih_block ||
@@ -905,6 +906,7 @@ int gpud_vangogh_resume(struct amdgpu_device *adev)
 	adev->in_suspend = false;
 	int dmub = gpud_dmub_start(adev);
 	if (dmub) dev_err(adev->dev, "DMUB: restart failed %d; firmware display kept\n", dmub);
+	gpud_dc_resume(dmub);
 	s->power_state = VANGOGH_RUNNING;
 	dev_info(adev->dev, "GPU resume: all rings passed; BOs, VMs and fence sequences retained\n");
 	return 0;
