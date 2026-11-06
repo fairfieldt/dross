@@ -74,13 +74,19 @@ def abl_layout(ramdisk_size=0):
     return ramdisk, ramdisk - (0x200000 + 0x1000)
 
 
-def make_load_dir(path, image, dtb=None, ramdisk=None, fields=None):
-    """Lays out a directory as abl_sim.py writes one."""
+def make_load_dir(path, image, dtb=None, ramdisk=None, fields=None, cmd_db=None):
+    """Lays out a directory as abl_sim.py writes one, with the fields it writes."""
     os.symlink(image, path / "Image")
     (path / "dtb").write_bytes(dtb if dtb is not None else compile_dts(MINIMAL_DTS))
+    load = {"kernel": "Image", "dtb": "dtb"}
     if ramdisk is not None:
         (path / "ramdisk").write_bytes(ramdisk)
-    (path / "load.json").write_text(json.dumps(fields or {}))
+        load["initrd"] = "ramdisk"
+    if cmd_db is not None:
+        (path / "cmd-db").write_bytes(cmd_db)
+        load["cmd_db"] = "cmd-db"
+    load.update(fields or {})
+    (path / "load.json").write_text(json.dumps(load))
 
 
 class Guest:
@@ -90,9 +96,7 @@ class Guest:
                  socket_console=False, cmd_db=None, image=None):
         self.dir = tempfile.TemporaryDirectory(prefix="sdm845-")
         self.path = pathlib.Path(self.dir.name)
-        make_load_dir(self.path, image or PROBES / f"{probe}.bin", dtb, ramdisk, fields)
-        if cmd_db is not None:
-            (self.path / "cmd-db").write_bytes(cmd_db)
+        make_load_dir(self.path, image or PROBES / f"{probe}.bin", dtb, ramdisk, fields, cmd_db)
         self.ramdisk_addr, self.dtb_addr = abl_layout(len(ramdisk) if ramdisk else 0)
         self.limit = limit
         self.deadline = time.time() + limit

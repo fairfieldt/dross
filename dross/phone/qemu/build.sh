@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds QEMU v11.1.0 plus patches/ in dross/target/qemu, which is disposable.
-# The Mac build has no TCG, so it cannot run anything but HVF.
+# The Mac build has no TCG, so it cannot run anything but HVF. QEMU's own build
+# signs the binary with accel/hvf/entitlements.plist, and this checks it did.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tree=$here/../../target/qemu
@@ -39,6 +40,5 @@ fi
 ninja qemu-system-aarch64
 
 if [ "$(uname)" = Darwin ]; then
-    codesign --force --sign - --entitlements ../accel/hvf/entitlements.plist qemu-system-aarch64
     codesign -d --entitlements - qemu-system-aarch64 2>/dev/null | grep -q com.apple.security.hypervisor
 fi

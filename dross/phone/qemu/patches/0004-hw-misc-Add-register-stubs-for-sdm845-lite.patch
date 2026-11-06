@@ -1,142 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tom Fairfield <tom@fairfieldt.com>
-Date: Fri, 6 Nov 2026 10:34:05 -0800
-Subject: [PATCH 09/10] hw/misc: Add register stubs for sdm845-lite
+Date: Fri, 6 Nov 2026 10:54:23 -0800
+Subject: [PATCH 4/5] hw/misc: Add register stubs for sdm845-lite
 
-GCC, TLMM, PDC and the QUP wrappers, enough that software polling them carries on,
-with rules from Linux's drivers and a GCC table generated from gcc-sdm845.c. The
-TLMM pins and GCC clocks that reset the phone on a read stop the machine here.
+GCC, TLMM, PDC, the QUP wrappers and an RSC that only acknowledges: enough
+that software polling them carries on, with rules from Linux's drivers and a
+GCC table generated from gcc-sdm845.c.
 ---
- hw/arm/sdm845-lite.c          |  72 +++++++++++-
  hw/misc/meson.build           |   1 +
- hw/misc/sdm845-gcc.h.inc      | 201 +++++++++++++++++++++++++++++++
- hw/misc/sdm845_regs.c         | 216 ++++++++++++++++++++++++++++++++++
- include/hw/misc/sdm845_regs.h |  33 ++++++
- 5 files changed, 522 insertions(+), 1 deletion(-)
+ hw/misc/sdm845-gcc.h.inc      | 203 +++++++++++++++++++++++++
+ hw/misc/sdm845_regs.c         | 276 ++++++++++++++++++++++++++++++++++
+ include/hw/misc/sdm845_regs.h |  35 +++++
+ 4 files changed, 515 insertions(+)
  create mode 100644 hw/misc/sdm845-gcc.h.inc
  create mode 100644 hw/misc/sdm845_regs.c
  create mode 100644 include/hw/misc/sdm845_regs.h
 
-diff --git a/hw/arm/sdm845-lite.c b/hw/arm/sdm845-lite.c
-index 1f02123..c995d79 100644
---- a/hw/arm/sdm845-lite.c
-+++ b/hw/arm/sdm845-lite.c
-@@ -29,6 +29,7 @@
- #include "hw/core/qdev-properties-system.h"
- #include "hw/core/sysbus.h"
- #include "hw/intc/arm_gicv3_common.h"
-+#include "hw/misc/sdm845_regs.h"
- #include "hw/misc/unimp.h"
- #include "system/address-spaces.h"
- #include "system/device_tree.h"
-@@ -107,9 +108,22 @@ typedef struct {
- 
- #include "sdm845-lite-nomap.h.inc"
- 
--/* QEMU exits with this when software touches no-map memory. */
-+/* QEMU exits with this when software touches what the phone forbids. */
- #define SDM845_NOMAP_EXIT   77
- 
-+/*
-+ * Registers that reset the phone on a read, even an idle one, so they stop the
-+ * machine here too. The pins are the fajita tree's gpio-reserved-ranges, 0-3 and
-+ * 81-84, at pinctrl-sdm845.c's offsets. The clocks are its protected-clocks,
-+ * gcc_lpass_* and gcc_qspi_*. Linux's commits 691bf5d5a7bf and d206e6b7ea3f say so.
-+ */
-+static const Sdm845NoMapRegion sdm845_forbidden[] = {
-+    { 0x00147000, 0x1000, "protected GCC clocks gcc_lpass_*" },
-+    { 0x0014b000, 0x1000, "protected GCC clocks gcc_qspi_*" },
-+    { 0x03500000, 0x4000, "reserved TLMM GPIOs 0-3" },
-+    { 0x03951000, 0x4000, "reserved TLMM GPIOs 81-84" },
-+};
-+
- #define TYPE_SDM845_LITE_MACHINE MACHINE_TYPE_NAME("sdm845-lite")
- OBJECT_DECLARE_SIMPLE_TYPE(Sdm845LiteState, SDM845_LITE_MACHINE)
- 
-@@ -123,6 +137,7 @@ struct Sdm845LiteState {
-     MemoryRegion autorefresh_reg;
-     uint32_t autorefresh;
-     MemoryRegion nomap[ARRAY_SIZE(sdm845_nomap_windows)];
-+    MemoryRegion forbidden[ARRAY_SIZE(sdm845_forbidden)];
- };
- 
- /*
-@@ -205,6 +220,31 @@ static const MemoryRegionOps sdm845_nomap_ops = {
-     .valid.max_access_size = 8,
- };
- 
-+static bool sdm845_forbidden_accepts(void *opaque, hwaddr addr, unsigned size,
-+                                     bool is_write, MemTxAttrs attrs)
-+{
-+    const Sdm845NoMapRegion *r = opaque;
-+
-+    if (!current_cpu) {
-+        return true;
-+    }
-+    cpu_synchronize_state(current_cpu);
-+    error_report("sdm845-lite: forbidden register: cpu %d pc 0x%" PRIx64 " %s of %u bytes at 0x%"
-+                 HWADDR_PRIx " in %s", current_cpu->cpu_index, ARM_CPU(current_cpu)->env.pc,
-+                 is_write ? "write" : "read", size, r->base + addr, r->name);
-+    exit(SDM845_NOMAP_EXIT);
-+}
-+
-+static const MemoryRegionOps sdm845_forbidden_ops = {
-+    .read = sdm845_nomap_read,
-+    .write = sdm845_nomap_write,
-+    .endianness = DEVICE_NATIVE_ENDIAN,
-+    .valid.accepts = sdm845_forbidden_accepts,
-+    .valid.unaligned = true,
-+    .valid.min_access_size = 1,
-+    .valid.max_access_size = 8,
-+};
-+
- static void sdm845_create_nomap_windows(Sdm845LiteState *s)
- {
-     for (int i = 0; i < ARRAY_SIZE(sdm845_nomap_windows); i++) {
-@@ -587,6 +627,35 @@ static void sdm845_create_scanout(Sdm845LiteState *s)
-                                 &s->autorefresh_reg);
- }
- 
-+static void sdm845_create_regs(const char *name, hwaddr base, uint64_t size, uint32_t kind)
-+{
-+    DeviceState *dev = qdev_new(TYPE_SDM845_REGS);
-+
-+    qdev_prop_set_string(dev, "name", name);
-+    qdev_prop_set_uint64(dev, "size", size);
-+    qdev_prop_set_uint32(dev, "kind", kind);
-+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
-+}
-+
-+static void sdm845_create_stubs(Sdm845LiteState *s)
-+{
-+    sdm845_create_regs("gcc", 0x00100000, 0x1f0000, SDM845_REGS_GCC);
-+    sdm845_create_regs("tlmm", 0x03400000, 0xc00000, SDM845_REGS_TLMM);
-+    sdm845_create_regs("pdc", 0x0b220000, 0x30000, SDM845_REGS_PLAIN);
-+    sdm845_create_regs("qupv3-wrap0", 0x008c0000, 0x6000, SDM845_REGS_QUP);
-+    sdm845_create_regs("qupv3-wrap1", 0x00ac0000, 0x6000, SDM845_REGS_QUP);
-+
-+    for (int i = 0; i < ARRAY_SIZE(sdm845_forbidden); i++) {
-+        const Sdm845NoMapRegion *r = &sdm845_forbidden[i];
-+
-+        memory_region_init_io(&s->forbidden[i], OBJECT(s), &sdm845_forbidden_ops, (void *)r,
-+                              r->name, r->size);
-+        memory_region_add_subregion_overlap(get_system_memory(), r->base,
-+                                            &s->forbidden[i], 1);
-+    }
-+}
-+
- static void sdm845_create_console(DeviceState *gic)
- {
-     DeviceState *dev = qdev_new(TYPE_QCOM_GENI_UART);
-@@ -672,6 +741,7 @@ static void sdm845_lite_init(MachineState *ms)
-     gic = sdm845_create_gic();
-     sdm845_create_console(gic);
-     sdm845_create_scanout(SDM845_LITE_MACHINE(ms));
-+    sdm845_create_stubs(SDM845_LITE_MACHINE(ms));
- 
-     /* Everything not modeled reads as zero, ignores writes and logs with -d unimp. */
-     create_unimplemented_device("sdm845-soc", 0, SDM845_ADDR_SPACE);
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
 index 23265f6..d801f89 100644
 --- a/hw/misc/meson.build
@@ -151,13 +30,15 @@ index 23265f6..d801f89 100644
  system_ss.add(when: 'CONFIG_LED', if_true: files('led.c'))
 diff --git a/hw/misc/sdm845-gcc.h.inc b/hw/misc/sdm845-gcc.h.inc
 new file mode 100644
-index 0000000..f9640fb
+index 0000000..2ae722d
 --- /dev/null
 +++ b/hw/misc/sdm845-gcc.h.inc
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,203 @@
 +/*
 + * Generated by dross/phone/qemu/gen_gcc.py from Linux's gcc-sdm845.c.
 + * 195 registers.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +static const Sdm845GccReg sdm845_gcc_regs[] = {
 +    { 0x0, SDM845_GCC_PLL, 0x0, 0x0 },
@@ -358,21 +239,23 @@ index 0000000..f9640fb
 +};
 diff --git a/hw/misc/sdm845_regs.c b/hw/misc/sdm845_regs.c
 new file mode 100644
-index 0000000..11bbdf6
+index 0000000..905b16d
 --- /dev/null
 +++ b/hw/misc/sdm845_regs.c
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,276 @@
 +/*
-+ * Register stubs for sdm845-lite: enough for software that polls GCC, TLMM, PDC and
-+ * the QUP wrappers to carry on. Nothing here clocks or muxes anything. Registers
-+ * read back what was written, and these few rules come from Linux's drivers:
++ * Register stubs for sdm845-lite: enough for software that polls GCC, TLMM,
++ * PDC, the QUP wrappers and the RSC to carry on. Nothing here clocks or muxes
++ * anything, and the RSC only acknowledges: no vote goes anywhere. Registers read
++ * back what was written, and these few rules come from Linux's drivers:
 + *
 + *   GCC branch   CLK_OFF, bit 31, is clear while the enable or vote bit is set
 + *   GCC RCG      CMD_UPDATE, bit 0, clears at once, and CMD_ROOT_OFF is never set
 + *   GCC GDSC     PWR_ON, bit 31, and the CFG register's completion bits follow
 + *                SW_COLLAPSE, bit 0. Every GDSC starts off.
 + *   GCC PLL      always locked and active
-+ *   TLMM         GPIO_IN follows GPIO_OUT for an output, and the pull for an input
++ *   TLMM         GPIO_IN follows GPIO_OUT for an output, the pull for an input
++ *   RSC          triggering a TCS raises its interrupt at once
 + *
 + * These are this driver-side reading, and the phone's handoff state is unknown.
 + *
@@ -381,6 +264,7 @@ index 0000000..11bbdf6
 +
 +#include "qemu/osdep.h"
 +#include "qemu/module.h"
++#include "hw/core/irq.h"
 +#include "hw/core/qdev-properties.h"
 +#include "hw/core/sysbus.h"
 +#include "hw/misc/sdm845_regs.h"
@@ -421,8 +305,23 @@ index 0000000..11bbdf6
 +#define TLMM_IO_OUT             BIT(1)
 +
 +#define QUP_HW_VER_REG          4
-+/* Version 1.0. An assumption: no 845 has been read. Linux halves its rate from 2.5. */
++/* Version 1.0. An assumption: no 845 has been read. Linux checks for 2.5. */
 +#define QUP_HW_VER              0x10000000
++
++/* Layout version 2.7, as rpmh-rsc.c has it. Version and sizes are assumptions. */
++#define RSC_DRV_ID              0
++#define RSC_DRV_ID_V2_7         ((2 << 16) | (7 << 8))
++#define RSC_PRNT_CHLD_CONFIG    0x0c
++/* 16 commands per TCS, and 8 TCSes for DRV 2, the one the fajita tree uses. */
++#define RSC_CONFIG              ((16U << 27) | (8 << 12))
++/* The fajita tree's qcom,tcs-offset. */
++#define RSC_TCS_BASE            0xd00
++#define RSC_TCS_STRIDE          672
++#define RSC_IRQ_ENABLE          (RSC_TCS_BASE + 0)
++#define RSC_IRQ_STATUS          (RSC_TCS_BASE + 4)
++#define RSC_IRQ_CLEAR           (RSC_TCS_BASE + 8)
++#define RSC_TCS_CONTROL         0x14
++#define RSC_AMC_TRIGGER         BIT(24)
 +
 +static const Sdm845GccReg *sdm845_gcc_find(uint32_t offset)
 +{
@@ -443,7 +342,7 @@ index 0000000..11bbdf6
 +    return NULL;
 +}
 +
-+/* The register as stored, or as reset left it. Registers stay sparse: TLMM spans 12 MiB. */
++/* The register as stored, or as reset left it. TLMM spans 12 MiB, so sparse. */
 +static uint32_t sdm845_regs_stored(Sdm845RegsState *s, uint32_t offset)
 +{
 +    gpointer value;
@@ -459,7 +358,36 @@ index 0000000..11bbdf6
 +    if (s->kind == SDM845_REGS_QUP && offset == QUP_HW_VER_REG) {
 +        return QUP_HW_VER;
 +    }
++    if (s->kind == SDM845_REGS_RSC && offset == RSC_DRV_ID) {
++        return RSC_DRV_ID_V2_7;
++    }
++    if (s->kind == SDM845_REGS_RSC && offset == RSC_PRNT_CHLD_CONFIG) {
++        return RSC_CONFIG;
++    }
 +    return 0;
++}
++
++static void sdm845_regs_store(Sdm845RegsState *s, uint32_t offset, uint32_t value)
++{
++    g_hash_table_insert(s->regs, GUINT_TO_POINTER(offset),
++                        GUINT_TO_POINTER(value));
++}
++
++static void sdm845_rsc_write(Sdm845RegsState *s, uint32_t offset, uint32_t value)
++{
++    uint32_t status = sdm845_regs_stored(s, RSC_IRQ_STATUS);
++
++    if (offset == RSC_IRQ_CLEAR) {
++        status &= ~value;
++    } else {
++        sdm845_regs_store(s, offset, value);
++        if (offset >= RSC_TCS_BASE && value & RSC_AMC_TRIGGER &&
++            (offset - RSC_TCS_BASE) % RSC_TCS_STRIDE == RSC_TCS_CONTROL) {
++            status |= BIT((offset - RSC_TCS_BASE) / RSC_TCS_STRIDE);
++        }
++    }
++    sdm845_regs_store(s, RSC_IRQ_STATUS, status);
++    qemu_set_irq(s->irq, !!(status & sdm845_regs_stored(s, RSC_IRQ_ENABLE)));
 +}
 +
 +static uint32_t sdm845_gcc_read(Sdm845RegsState *s, uint32_t offset, uint32_t value)
@@ -472,7 +400,8 @@ index 0000000..11bbdf6
 +    switch (reg->kind) {
 +    case SDM845_GCC_BRANCH:
 +        value &= ~CBCR_CLK_OFF;
-+        return sdm845_regs_stored(s, reg->reg) & reg->mask ? value : value | CBCR_CLK_OFF;
++        return sdm845_regs_stored(s, reg->reg) & reg->mask ? value
++                                                           : value | CBCR_CLK_OFF;
 +    case SDM845_GCC_RCG:
 +        return value & ~(RCG_CMD_UPDATE | RCG_CMD_ROOT_OFF);
 +    case SDM845_GCC_GDSC:
@@ -517,12 +446,16 @@ index 0000000..11bbdf6
 +    }
 +}
 +
-+static void sdm845_regs_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++static void sdm845_regs_write(void *opaque, hwaddr addr, uint64_t value,
++                              unsigned size)
 +{
 +    Sdm845RegsState *s = opaque;
 +
-+    g_hash_table_insert(s->regs, GUINT_TO_POINTER((uint32_t)addr),
-+                        GUINT_TO_POINTER((uint32_t)value));
++    if (s->kind == SDM845_REGS_RSC) {
++        sdm845_rsc_write(s, addr, value);
++    } else {
++        sdm845_regs_store(s, addr, value);
++    }
 +}
 +
 +static const MemoryRegionOps sdm845_regs_ops = {
@@ -540,13 +473,20 @@ index 0000000..11bbdf6
 +    g_hash_table_remove_all(SDM845_REGS(obj)->regs);
 +}
 +
++static void sdm845_regs_reset_exit(Object *obj, ResetType type)
++{
++    qemu_irq_lower(SDM845_REGS(obj)->irq);
++}
++
 +static void sdm845_regs_realize(DeviceState *dev, Error **errp)
 +{
 +    Sdm845RegsState *s = SDM845_REGS(dev);
 +
 +    s->regs = g_hash_table_new(g_direct_hash, g_direct_equal);
-+    memory_region_init_io(&s->iomem, OBJECT(dev), &sdm845_regs_ops, s, s->name, s->size);
++    memory_region_init_io(&s->iomem, OBJECT(dev), &sdm845_regs_ops, s, s->name,
++                          s->size);
 +    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
 +}
 +
 +static const Property sdm845_regs_properties[] = {
@@ -563,6 +503,7 @@ index 0000000..11bbdf6
 +    dc->realize = sdm845_regs_realize;
 +    device_class_set_props(dc, sdm845_regs_properties);
 +    rc->phases.hold = sdm845_regs_reset_hold;
++    rc->phases.exit = sdm845_regs_reset_exit;
 +}
 +
 +static const TypeInfo sdm845_regs_info = {
@@ -580,10 +521,10 @@ index 0000000..11bbdf6
 +type_init(sdm845_regs_register_types)
 diff --git a/include/hw/misc/sdm845_regs.h b/include/hw/misc/sdm845_regs.h
 new file mode 100644
-index 0000000..c8c171b
+index 0000000..74f8e68
 --- /dev/null
 +++ b/include/hw/misc/sdm845_regs.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,35 @@
 +/*
 + * Register stubs for sdm845-lite.
 + *
@@ -604,12 +545,14 @@ index 0000000..c8c171b
 +    SDM845_REGS_GCC,
 +    SDM845_REGS_TLMM,
 +    SDM845_REGS_QUP,
++    SDM845_REGS_RSC,
 +};
 +
 +struct Sdm845RegsState {
 +    SysBusDevice parent_obj;
 +
 +    MemoryRegion iomem;
++    qemu_irq irq;
 +    GHashTable *regs;
 +    char *name;
 +    uint64_t size;

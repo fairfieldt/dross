@@ -23,10 +23,11 @@ grep -E '^config ARCH_' "$work/linux/arch/arm64/Kconfig.platforms" | awk '{print
         "$work/linux/scripts/config" --file "$work/build/.config" --disable "$name"
     done
 kmake olddefconfig
-kmake Image
+kmake Image headers
 cp "$work/build/arch/arm64/boot/Image" "$work/out/Image"
 cp "$work/build/.config" "$work/out/kernel.config"
 aarch64-linux-gcc -static -nostdlib -Os -s -fno-asynchronous-unwind-tables -fno-ident \
-    -include "$work/linux/tools/include/nolibc/nolibc.h" "$here/init.c" -lgcc -o "$work/out/init"
+    -I "$work/build/usr/include" -include "$work/linux/tools/include/nolibc/nolibc.h" \
+    "$here/init.c" -lgcc -o "$work/out/init"
 (cd "$work/out" && echo init | cpio -o -H newc --quiet > ramdisk)
 echo KERNEL-BUILD-DONE

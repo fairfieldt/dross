@@ -1,106 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tom Fairfield <tom@fairfieldt.com>
-Date: Fri, 6 Nov 2026 10:10:06 -0800
-Subject: [PATCH 04/10] hw/char: Add a Qualcomm GENI UART and put it on
- sdm845-lite
+Date: Fri, 6 Nov 2026 10:54:23 -0800
+Subject: [PATCH 3/5] hw/char: Add a Qualcomm GENI UART
 
 FIFO mode as Linux's qcom_geni_serial.c uses it: M and S commands, TX and RX
 FIFOs, latched watermark and last-word status, cancel and abort, and the
-protocol field at GENI_FW_REVISION_RO, which is where Linux reads it. Wired at
-0xa84000 to SPI 354, as the fajita tree says.
+protocol field at GENI_FW_REVISION_RO, which is where Linux reads it. Written
+from that driver alone, with no documentation or hardware to check against.
 ---
- hw/arm/Kconfig                   |   1 +
- hw/arm/sdm845-lite.c             |  23 +-
  hw/char/Kconfig                  |   3 +
  hw/char/meson.build              |   1 +
- hw/char/qcom_geni_uart.c         | 428 +++++++++++++++++++++++++++++++
+ hw/char/qcom_geni_uart.c         | 429 +++++++++++++++++++++++++++++++
  include/hw/char/qcom_geni_uart.h |  37 +++
- 6 files changed, 492 insertions(+), 1 deletion(-)
+ 4 files changed, 470 insertions(+)
  create mode 100644 hw/char/qcom_geni_uart.c
  create mode 100644 include/hw/char/qcom_geni_uart.h
 
-diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
-index fdd9599..0c9fe24 100644
---- a/hw/arm/Kconfig
-+++ b/hw/arm/Kconfig
-@@ -652,6 +652,7 @@ config SDM845_LITE
-     depends on AARCH64
-     select ARM_GIC
-     select ARM_GICV3
-+    select QCOM_GENI_UART
-     select UNIMP
- 
- config TEGRA241_CMDQV
-diff --git a/hw/arm/sdm845-lite.c b/hw/arm/sdm845-lite.c
-index 6255c66..899dfb9 100644
---- a/hw/arm/sdm845-lite.c
-+++ b/hw/arm/sdm845-lite.c
-@@ -21,14 +21,17 @@
- #include "qobject/qnum.h"
- #include "qobject/qstring.h"
- #include "hw/arm/machines-qom.h"
-+#include "hw/char/qcom_geni_uart.h"
- #include "hw/core/boards.h"
- #include "hw/core/loader.h"
-+#include "hw/core/qdev-properties-system.h"
- #include "hw/core/sysbus.h"
- #include "hw/intc/arm_gicv3_common.h"
- #include "hw/misc/unimp.h"
- #include "system/address-spaces.h"
- #include "system/hvf.h"
- #include "system/reset.h"
-+#include "system/system.h"
- #include "target/arm/cpu.h"
- #include "target/arm/cpu-qom.h"
- 
-@@ -39,6 +42,10 @@
- #define SDM845_GICR_BASE    0x17a60000ULL
- #define SDM845_ADDR_SPACE   (1ULL << 36)
- 
-+/* uart9, the fajita tree's serial0. */
-+#define SDM845_GENI_BASE    0xa84000ULL
-+#define SDM845_GENI_SPI     354
-+
- /*
-  * cpu0-3 are Silver, cpu4-7 Gold, as the fajita tree's capacity values and
-  * Linux's part numbers (0x803, 0x802) say. The variant and revision digits come
-@@ -192,6 +199,17 @@ static void sdm845_create_cpu(MachineState *ms, int n)
-     qemu_register_reset(sdm845_cpu_reset, cpu);
- }
- 
-+static void sdm845_create_console(DeviceState *gic)
-+{
-+    DeviceState *dev = qdev_new(TYPE_QCOM_GENI_UART);
-+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
-+
-+    qdev_prop_set_chr(dev, "chardev", serial_hd(0));
-+    sysbus_realize_and_unref(sbd, &error_fatal);
-+    sysbus_mmio_map(sbd, 0, SDM845_GENI_BASE);
-+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, SDM845_GENI_SPI));
-+}
-+
- static DeviceState *sdm845_create_gic(void)
- {
-     DeviceState *gic = qdev_new(gicv3_class_name());
-@@ -245,6 +263,8 @@ static DeviceState *sdm845_create_gic(void)
- 
- static void sdm845_lite_init(MachineState *ms)
- {
-+    DeviceState *gic;
-+
-     if (hvf_enabled() && hvf_irqchip_in_kernel()) {
-         error_report("sdm845-lite needs the software GIC: "
-                      "use kernel-irqchip=off");
-@@ -256,7 +276,8 @@ static void sdm845_lite_init(MachineState *ms)
-     for (int n = 0; n < SDM845_NUM_CPUS; n++) {
-         sdm845_create_cpu(ms, n);
-     }
--    sdm845_create_gic();
-+    gic = sdm845_create_gic();
-+    sdm845_create_console(gic);
- 
-     /* Everything not modeled reads as zero, ignores writes and logs with -d unimp. */
-     create_unimplemented_device("sdm845-soc", 0, SDM845_ADDR_SPACE);
 diff --git a/hw/char/Kconfig b/hw/char/Kconfig
 index 020c0a8..8fb5ee2 100644
 --- a/hw/char/Kconfig
@@ -129,10 +44,10 @@ index fc3d7ee..9a96b9f 100644
  system_ss.add(when: 'CONFIG_STM32F2XX_USART', if_true: files('stm32f2xx_usart.c'))
 diff --git a/hw/char/qcom_geni_uart.c b/hw/char/qcom_geni_uart.c
 new file mode 100644
-index 0000000..76f1585
+index 0000000..6900bb8
 --- /dev/null
 +++ b/hw/char/qcom_geni_uart.c
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,429 @@
 +/*
 + * Qualcomm GENI serial engine, UART protocol, FIFO mode.
 + *
@@ -252,10 +167,10 @@ index 0000000..76f1585
 +        *geni_reg(s, SE_GENI_S_IRQ_STATUS) |= S_RX_FIFO_LAST;
 +    }
 +
-+    level = ((se_irq & SE_IRQ_EN_M) &&
-+             (geni_get(s, SE_GENI_M_IRQ_STATUS) & geni_get(s, SE_GENI_M_IRQ_EN))) ||
-+            ((se_irq & SE_IRQ_EN_S) &&
-+             (geni_get(s, SE_GENI_S_IRQ_STATUS) & geni_get(s, SE_GENI_S_IRQ_EN)));
++    level = ((se_irq & SE_IRQ_EN_M) && (geni_get(s, SE_GENI_M_IRQ_STATUS) &
++                                        geni_get(s, SE_GENI_M_IRQ_EN))) ||
++            ((se_irq & SE_IRQ_EN_S) && (geni_get(s, SE_GENI_S_IRQ_STATUS) &
++                                        geni_get(s, SE_GENI_S_IRQ_EN)));
 +    qemu_set_irq(s->irq, level);
 +}
 +
@@ -271,7 +186,7 @@ index 0000000..76f1585
 +    *geni_reg(s, SE_GENI_S_IRQ_STATUS) |= status;
 +}
 +
-+/* Words leave only under a command. Bytes past the command's length are dropped. */
++/* Words leave only under a command. Bytes past its length are dropped. */
 +static void geni_tx_pump(QcomGeniUartState *s)
 +{
 +    while (s->tx_count && (geni_get(s, SE_GENI_STATUS) & M_GENI_CMD_ACTIVE)) {
@@ -382,8 +297,8 @@ index 0000000..76f1585
 +    case SE_GENI_M_GP_LENGTH:
 +    case SE_HW_PARAM_0:
 +    case SE_HW_PARAM_1:
-+        qemu_log_mask(LOG_GUEST_ERROR,
-+                      "qcom-geni-uart: write to read-only 0x%" HWADDR_PRIx "\n", addr);
++        qemu_log_mask(LOG_GUEST_ERROR, "qcom-geni-uart: write to read-only 0x%"
++                      HWADDR_PRIx "\n", addr);
 +        return;
 +    case SE_GENI_M_CMD0:
 +        *geni_reg(s, addr) = value;
@@ -463,7 +378,7 @@ index 0000000..76f1585
 +    .valid.max_access_size = 4,
 +};
 +
-+/* Input waits while a short last word is unread: its status can only describe one. */
++/* Input waits while a short last word is unread: its status describes one. */
 +static int geni_can_receive(void *opaque)
 +{
 +    QcomGeniUartState *s = opaque;
@@ -482,7 +397,8 @@ index 0000000..76f1585
 +        uint8_t bytes[4] = { 0 };
 +
 +        memcpy(bytes, buf + i, MIN(size - i, sizeof(bytes)));
-+        s->rx_fifo[(s->rx_head + s->rx_count) % QCOM_GENI_FIFO_WORDS] = ldl_le_p(bytes);
++        s->rx_fifo[(s->rx_head + s->rx_count) % QCOM_GENI_FIFO_WORDS] =
++            ldl_le_p(bytes);
 +        s->rx_count++;
 +    }
 +    s->rx_last = true;
@@ -518,8 +434,8 @@ index 0000000..76f1585
 +{
 +    QcomGeniUartState *s = QCOM_GENI_UART(dev);
 +
-+    qemu_chr_fe_set_handlers(&s->chr, geni_can_receive, geni_receive, NULL, NULL,
-+                             s, NULL, true);
++    qemu_chr_fe_set_handlers(&s->chr, geni_can_receive, geni_receive, NULL,
++                             NULL, s, NULL, true);
 +}
 +
 +static void geni_init(Object *obj)

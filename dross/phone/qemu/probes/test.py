@@ -26,6 +26,7 @@ from harness import (Guest, MINIMAL_DTS, PROBES, QEMU, TARGET, abl_layout, compi
                      make_load_dir)
 
 FAJITA_DTB = None
+PHONE_TOOLS = None
 
 
 def run_probe(name, check_guest=None, **guest_args):
@@ -50,13 +51,11 @@ def run_smp(_index):
 
 
 def refused(args=(), fields=None, load_text=None, ramdisk=None, dtb=None, image=None, ram="8G",
-            extra=None):
+            cmd_db=None):
     """Returns QEMU's stderr if it refuses to start, or None if it starts."""
     with tempfile.TemporaryDirectory(prefix="sdm845-") as tmp:
         path = pathlib.Path(tmp)
-        make_load_dir(path, image or PROBES / "abl.bin", dtb, ramdisk, fields)
-        for name, data in (extra or {}).items():
-            (path / name).write_bytes(data)
+        make_load_dir(path, image or PROBES / "abl.bin", dtb, ramdisk, fields, cmd_db)
         if load_text is not None:
             (path / "load.json").write_text(load_text)
         run = subprocess.run(["timeout", "5", str(QEMU), "-accel", "hvf", "-nodefaults", "-m", ram,
@@ -107,8 +106,11 @@ def run_abl(index):
             ("the reference's ramdisk address",
              dict(ramdisk=b"x", fields={"initrd_addr": 0x83400000})),
             ("a ramdisk address with no ramdisk", dict(fields={"initrd_addr": 0x855ff000})),
-            ("entry below RAM", dict(fields={"entry": 4096})),
-            ("entry in no-map memory", dict(fields={"entry": 0x85700000})),
+            ("entry below RAM", dict(fields={"kernel_entry": 4096})),
+            ("entry in no-map memory", dict(fields={"kernel_entry": 0x85700000})),
+            ("no kernel field", dict(load_text='{"dtb": "dtb"}')),
+            ("no dtb field", dict(load_text='{"kernel": "Image"}')),
+            ("an initrd field naming nothing", dict(fields={"initrd": "nonexistent"})),
             ("a tree with no /chosen", dict(dtb=tree_no_chosen)),
             ("a bank past RAM", dict(ram="4G", fields={"ram": [{"base": 0x80000000, "size": 8 << 30}]})),
         ]:
@@ -116,13 +118,11 @@ def run_abl(index):
                 return False, f"QEMU accepted a bad boot: {what}"
         # Accepted when the file agrees with ABL, as abl_sim.py's output should.
         agreed = abl_layout(16)
-        if refused(ramdisk=bytes(16), fields={"entry": 0x80080000, "dtb_addr": agreed[1],
-                                              "initrd_addr": agreed[0], "initrd_size": 16,
+        if refused(ramdisk=bytes(16), fields={"kernel_entry": 0x80080000, "dtb_addr": agreed[1],
+                                              "initrd_addr": agreed[0],
                                               "ram": [{"base": 0x80000000, "size": 0x80000000},
                                                       {"base": 0x100000000, "size": 0x180000000}]}):
             return False, "QEMU refused a load file that agrees with ABL"
-        if refused(fields={"initrd_addr": None}):
-            return False, "QEMU refused a null initrd_addr"
 
     # No ramdisk: x0 is 0x853fe000, which isn't 2 MiB aligned.
     def no_ramdisk(guest, log):
@@ -134,14 +134,15 @@ def run_abl(index):
     if not result[0]:
         return result
 
-    # Stock's ramdisk size, a command line, and a bootargs already in the tree.
+    # Stock's ramdisk size, a command line, and a bootargs already in the tree, which
+    # stays ahead of a NUL as in ABL, where a C string reader misses what follows.
     ramdisk = bytes(random.Random(index).randbytes(STOCK_RAMDISK))
     tree = compile_dts(MINIMAL_DTS.replace("chosen {", 'chosen {\nbootargs = "in-tree";'))
 
     def with_ramdisk(guest, log):
         start, dtb = abl_layout(STOCK_RAMDISK)
         problems = tree_problems(guest, RAM_8G, (start, start + STOCK_RAMDISK),
-                                 b"in-tree console=ttyMSM0\0")
+                                 b"in-tree\0console=ttyMSM0\0")
         problem = expect_x0(log, 0x844da000)
         if dtb != 0x844da000 or start != 0x846db000:
             problems.append(f"layout {start:x} {dtb:x}")
@@ -215,9 +216,11 @@ FB_END = 0x9d400000 + 1080 * 2340 * 4
 def nomap_tables():
     """Reads the generated regions and windows back from the QEMU tree."""
     text = (QEMU.parent.parent / "hw/arm/sdm845-lite-nomap.h.inc").read_text()
-    regions, windows = text.split("sdm845_nomap_windows")
-    pattern = r'\{ (0x[0-9a-f]+), (0x[0-9a-f]+), "([^"]+)" \}'
-    parse = lambda part: [(int(a, 16), int(b, 16), c) for a, b, c in re.findall(pattern, part)]
+    regions, rest = text.split("sdm845_nomap_windows")
+    windows = rest.split("sdm845_nomap_padding")[0]
+    pattern = r'\{ (0x[0-9a-f]+), (0x[0-9a-f]+),\s*((?:"[^"]*"\s*)+)\}'
+    parse = lambda part: [(int(a, 16), int(b, 16), "".join(re.findall(r'"([^"]*)"', c)))
+                          for a, b, c in re.findall(pattern, part)]
     return parse(regions), parse(windows)
 
 
@@ -340,6 +343,42 @@ def run_trap(_index):
                           f"report, {len(ops)} beside windows worked\n" + "\n".join(problems + reports))
 
 
+def run_e2e(index):
+    """The boot image tools through to this board: mkboot.py, then abl_sim.py, then QEMU."""
+    if not PHONE_TOOLS:
+        return False, "e2e needs --phone, the directory holding mkboot.py and abl_sim.py"
+    with tempfile.TemporaryDirectory(prefix="sdm845-") as tmp:
+        path = pathlib.Path(tmp)
+        fixture = PHONE_TOOLS / "fixtures" / "sdm845-oneplus-fajita-dross.dtb"
+        for name, extra in (("none", []), ("bundle", ["--ramdisk", str(path / "bundle")])):
+            if extra:
+                (path / "init").write_bytes(random.Random(index).randbytes(0x20000))
+                subprocess.run([sys.executable, "-I", str(PHONE_TOOLS.parent / "rv64/pack.py"),
+                                str(path / "bundle"), f"init={path}/init"],
+                               check=True, capture_output=True)
+            image = path / f"{name}.img"
+            loaded = path / f"{name}-loaded"
+            for cmd in ([str(PHONE_TOOLS / "mkboot.py"), str(image), "--kernel",
+                         str(PROBES / "abl.bin"), "--dtb", str(fixture)] + extra,
+                        [str(PHONE_TOOLS / "abl_sim.py"), str(image), str(loaded), "--ram-gib", "8"]):
+                # Their directory, not -I: abl_sim.py imports its neighbour.
+                run = subprocess.run([sys.executable] + cmd, capture_output=True, text=True,
+                                     cwd=PHONE_TOOLS)
+                if run.returncode:
+                    return False, f"{cmd[0]}: {run.stderr}"
+            load = json.loads((loaded / "load.json").read_text())
+            run = subprocess.run(["timeout", "30", str(QEMU), "-accel", "hvf", "-nodefaults", "-display",
+                                  "none", "-serial", "stdio", "-M",
+                                  f"sdm845-lite,load={loaded}/load.json"],
+                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
+            if (run.returncode or "PROBE PASS abl" not in run.stdout or "FAIL" in run.stdout or
+                    f"x0 = 0x{load['dtb_addr']:x}\n" not in run.stdout):
+                return False, f"{name}: {load}\nstatus {run.returncode}\n{run.stdout}\n{run.stderr}"
+            if extra and load["dtb_addr"] == 0x853fe000:
+                return False, f"a ramdisk left the DTB where it goes without one: {load}"
+    return True, f"mkboot.py, abl_sim.py and this board agree, with and without a ramdisk: {load}"
+
+
 def expect_forbidden(op, addr, name, problems):
     status, stderr, _, _ = trap_guest([(op, addr)])
     text = f"at 0x{addr:x} in {name}"
@@ -381,7 +420,7 @@ def run_stubs(_index):
     status, stderr, _, _ = trap_guest([("R32", 0x85fdfffc)], cmd_db=b"\xdb" * 64)
     if status != TRAP_EXIT or "aop-mem" not in stderr:
         problems.append(f"aop-mem beside a supplied cmd-db: status {status}: {stderr!r}")
-    if refused(fields={}, extra={"cmd-db": bytes(0x20001)}) is None:
+    if refused(cmd_db=bytes(0x20001)) is None:
         problems.append("a cmd-db larger than its region was accepted")
 
     # The catch-all reads as zero and logs, for register space and past the end of RAM.
@@ -458,7 +497,7 @@ def run_scanout(index, results=None):
 
 
 PROBE_RUNNERS = {"smp": run_smp, "abl": run_abl, "geni": run_geni, "scanout": run_scanout,
-                 "trap": run_trap, "stubs": run_stubs}
+                 "trap": run_trap, "stubs": run_stubs, "e2e": run_e2e}
 
 
 def main():
@@ -468,8 +507,11 @@ def main():
     parser.add_argument("--parallel", type=int, default=1)
     parser.add_argument("--results", type=pathlib.Path, default=TARGET / "qemu-probes" / "results")
     parser.add_argument("--dtb", type=pathlib.Path, help="check the no-map table against this tree")
+    parser.add_argument("--phone", type=pathlib.Path, help="the tools for e2e: dross/phone")
     args = parser.parse_args()
     args.results.mkdir(parents=True, exist_ok=True)
+    global PHONE_TOOLS
+    PHONE_TOOLS = args.phone
 
     if args.dtb:
         global FAJITA_DTB
@@ -491,7 +533,6 @@ def main():
             results = list(pool.map(runner, range(args.runs)))
         passes = sum(ok for ok, _ in results)
         bad = next((text for ok, text in results if not ok), None)
-        print(f"{name}: {passes}/{args.runs} passed, {args.parallel} at once")
         (args.results / f"probe-{name}.log").write_text(
             "sdm845-lite under HVF: emulator evidence only, never run on a phone.\n"
             f"{passes}/{args.runs} runs passed, {args.parallel} at once. "
@@ -499,6 +540,7 @@ def main():
         if bad:
             failed += 1
             print(bad)
+        print(f"{name}: {passes}/{args.runs} passed, {args.parallel} at once")
     return 1 if failed else 0
 
 

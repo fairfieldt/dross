@@ -24,9 +24,11 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "probes"))
 from harness import Guest  # noqa: E402
 
-CMDLINE = ("earlycon=qcom_geni,0xa84000 console=tty0 console=ttyMSM0,115200n8 clk_ignore_unused "
-           "pd_ignore_unused cpuidle.off=1 rdinit=/init loglevel=7")
+# No clk_ignore_unused or pd_ignore_unused: Linux turning clocks off tests the GCC stub.
+CMDLINE = "earlycon=qcom_geni,0xa84000 console=tty0 console=ttyMSM0,115200n8 rdinit=/init loglevel=7"
 READY = b"SDM845-LITE-INIT: userspace reached"
+ASK = b"SDM845-LITE-INIT: send a line"
+LINE = b"line-from-the-host\n"
 TRACE_LINE = re.compile(r"memory_region_ops_(read|write) cpu (-?\d+) mr \S+ addr (0x[0-9a-f]+) "
                         r"value (0x[0-9a-f]+) size (\d+) name '([^']*)'")
 
@@ -75,7 +77,7 @@ def main():
                       socket_console=True)
         seen = b""
         started = time.time()
-        reached = False
+        reached = asked = powered_off = False
         guest.console.settimeout(1)
         try:
             while time.time() - started < args.limit and guest.proc.poll() is None:
@@ -88,11 +90,13 @@ def main():
                 seen += data
                 if READY in seen and not reached:
                     reached = True
-                    # Past the consoles' flush and init's message.
-                    time.sleep(1)
+                if ASK in seen and not asked:
+                    asked = True
                     guest.qmp.cmd("screendump", filename=str(args.results / "console.png"),
                                   format="png")
+                    guest.console.sendall(LINE)
                 if b"reboot: Power down" in seen:
+                    powered_off = True
                     break
         finally:
             status = guest.proc.poll()
@@ -110,12 +114,22 @@ def main():
             count = first_touches(trace, args.results / "touched-registers.txt")
             with open(trace, "rb") as src, gzip.open(args.results / "trace.log.gz", "wb") as dst:
                 shutil.copyfileobj(src, dst)
-        summary = {"userspace_reached": reached, "seconds": round(time.time() - started, 1),
+        text = seen.decode(errors="replace")
+        summary = {"userspace_reached": reached,
+                   "uart_read_a_line": ("received: " + LINE.decode().strip()) in text,
+                   "driver_console": "ttyMSM0 at MMIO 0xa84000" in text,
+                   "simple_framebuffer": "simple-framebuffer" in text and "fb0:" in text,
+                   "eight_cpus": "Brought up 1 node, 8 CPUs" in text,
+                   "virtual_timer_on_19": bool(re.search(r"GICv3\s+19 Level\s+arch_timer", text)),
+                   "uart_on_spi_354": bool(re.search(r"GICv3 386 Level\s+\S*a84000|GICv3 386 Level", text)),
+                   "powered_off_by_psci": powered_off,
+                   "clock_warnings": len(re.findall(r"status stuck at", text)),
                    "registers_touched": count, "qemu_status": status,
-                   "console_bytes": len(seen)}
+                   "seconds": round(time.time() - started, 1), "console_bytes": len(seen),
+                   "note": "Emulator only. Shows the model satisfies Linux, not that it matches silicon."}
         (args.results / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        print(json.dumps(summary))
-        return 0 if reached else 1
+        print(json.dumps(summary, indent=1))
+        return 0 if (reached and summary["uart_read_a_line"] and summary["eight_cpus"]) else 1
 
 
 if __name__ == "__main__":

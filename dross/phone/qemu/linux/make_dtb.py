@@ -41,6 +41,9 @@ DISABLE = (
 )
 # These stay reserved, so Linux keeps off them, but no driver may bind and read them.
 UNBIND = ("qcom,smem", "qcom,rmtfs-mem")
+# QEMU's PSCI has no extended power states, so the cluster domain never appears and the
+# RSC, and everything behind it, would wait for it forever.
+DROP_POWER_DOMAIN = ("qcom,rpmh-rsc",)
 
 
 def walk(node, path=""):
@@ -52,18 +55,23 @@ def walk(node, path=""):
 def main():
     source, output = sys.argv[1], pathlib.Path(sys.argv[2])
     shutil.copyfile(source, output)
-    disabled, unbound = [], []
+    disabled, unbound, dropped = [], [], []
     for path, node in walk(gen_nomap.load_tree(source)):
         names = node["props"].get("compatible", b"").decode().split("\0")
         if any(name.startswith(DISABLE) for name in names if name):
             disabled.append(path)
         if any(name in UNBIND for name in names):
             unbound.append(path)
+        if any(name in DROP_POWER_DOMAIN for name in names):
+            dropped.append(path)
     for path in disabled:
         subprocess.run(["fdtput", "-t", "s", str(output), path, "status", "disabled"], check=True)
     for path in unbound:
         subprocess.run(["fdtput", "-d", str(output), path, "compatible"], check=True)
-    print(f"{output}: disabled {len(disabled)} nodes, unbound {' '.join(unbound)}")
+    for path in dropped:
+        subprocess.run(["fdtput", "-d", str(output), path, "power-domains"], check=True)
+    print(f"{output}: disabled {len(disabled)} nodes, unbound {' '.join(unbound)}, "
+          f"no power domain on {' '.join(dropped)}")
 
 
 if __name__ == "__main__":
