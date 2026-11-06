@@ -1,7 +1,8 @@
 //! What `rules` values are called, in the catalog.
 use alloc::format;
 use crate::m;
-use crate::rules::{Age, Group, TaskStatus, UtcTime, utc_time};
+use crate::api::ProposalRun;
+use crate::rules::{Age, Group, InboxKind, Outcome, TaskStatus, Told, UtcTime, utc_time};
 use oscar_intl::Msg;
 
 pub fn group(group: Group) -> Msg {
@@ -49,5 +50,63 @@ pub fn age(age: Age) -> Msg {
         Age::Hours(count) => m::age_hours(count),
         Age::Days(count) => m::age_days(count),
         Age::On(time) => m::age_date(format!("{}-{:02}-{:02}", time.year, time.month, time.day).as_str()),
+    }
+}
+
+pub fn item_kind(kind: InboxKind) -> Msg {
+    match kind {
+        InboxKind::Notification => m::notification(),
+        InboxKind::Question => m::inbox_kind_question(),
+        InboxKind::Approval => m::inbox_kind_approval(),
+        InboxKind::Need => m::needs_you(),
+        InboxKind::Message => m::message(),
+    }
+}
+
+fn told(told: Told) -> Msg {
+    match told {
+        Told::Telling => m::inbox_told_telling(),
+        Told::Queued => m::inbox_told_queued(),
+        Told::Blocked => m::inbox_told_blocked(),
+        Told::Delivered => m::inbox_told_delivered(),
+        Told::Failed => m::inbox_told_failed(),
+    }
+}
+
+/// How an item ended, and what became of telling its task, if that's to say.
+pub fn outcome(outcome: Outcome) -> (Msg, Option<Msg>) {
+    match outcome {
+        Outcome::AnsweredInTask => (m::inbox_answered_in_task(), None),
+        Outcome::Unread => (m::inbox_unread(), None),
+        Outcome::Read => (m::inbox_read(), None),
+        Outcome::CallDelivered => (m::inbox_call_delivered(), None),
+        Outcome::Withdrawn => (m::inbox_withdrawn(), None),
+        Outcome::CompletedByTask => (m::inbox_completed_by_task(), None),
+        Outcome::Completed(state) => (m::inbox_completed(), state.map(told)),
+        Outcome::Replied(state) => (m::inbox_replied(), state.map(told)),
+        Outcome::Answered => (m::inbox_answered(), None),
+        Outcome::Skipped => (m::inbox_skipped(), None),
+        Outcome::Allowed => (m::inbox_allowed(), None),
+        Outcome::Denied => (m::inbox_denied(), None),
+        Outcome::Open => (m::inbox_open(), None),
+    }
+}
+
+/// How running a proposal is going.
+pub fn run_status(run: &ProposalRun) -> Msg {
+    let task = run.task.as_ref().and_then(|task| task.number).map(|number| format!("#{number}"));
+    match (run.state.as_str(), task) {
+        ("queued", _) => m::proposal_waiting_for_machine(),
+        ("sent" | "held", _) => m::proposal_sending(),
+        ("accepted" | "applied", task) if run.kind == "start" => match task {
+            Some(task) => m::proposal_started_task(task.as_str()),
+            None => m::proposal_started_it(),
+        },
+        ("accepted" | "applied", Some(task)) => m::proposal_sent_to(task.as_str()),
+        ("accepted" | "applied", None) => m::proposal_sent(),
+        _ => match run.error.as_deref().filter(|why| !why.is_empty()) {
+            Some(why) => m::proposal_not_delivered_why(why),
+            None => m::proposal_not_delivered(),
+        },
     }
 }

@@ -231,6 +231,15 @@ impl ProposalRun {
     pub fn landed(&self) -> bool {
         matches!(self.state.as_str(), "accepted" | "applied")
     }
+    /// A new task that's been started.
+    pub fn started(&self) -> bool {
+        self.kind == "start" && self.landed()
+    }
+    /// That task, if it's still there.
+    pub fn started_task(&self) -> Option<&str> {
+        let task = self.task.as_ref().filter(|_| self.started())?;
+        (task.missing != Some(true) && !task.id.is_empty()).then_some(task.id.as_str())
+    }
 }
 
 /// How telling a task about a completed item went.
@@ -324,6 +333,13 @@ impl InboxItem {
     }
     pub fn seen(&self) -> bool {
         self.seen_at.is_some()
+    }
+    /// An open need from a task: the user can reply to it.
+    pub fn takes_reply(&self) -> bool {
+        self.kind == "message"
+            && self.state == "open"
+            && self.needs.as_deref().is_some_and(|needs| !needs.is_empty())
+            && self.session_id.as_deref().is_some_and(|session| !session.is_empty())
     }
     /// The task's number and title as a row shows them. `None` if it's from webb3 itself or says nothing about the task.
     pub fn from_name(&self) -> Option<String> {
