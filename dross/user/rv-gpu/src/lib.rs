@@ -647,6 +647,16 @@ impl Framebuffer {
         println!("rv-gpu: Cedar CP firmware, GFX ring and IB PASS: counts {:?}",self.acceleration.interrupt_counts());
         Ok(())
     }
+    /// Hardware cursor. Only CRTC0 scans out, so one cursor is all there is.
+    pub fn start_cursor(&mut self) {
+        self.acceleration.start_cursor();
+        self.acceleration.set_cursor(1,100,50);
+        let (control,address,position)=self.acceleration.cursor_registers();
+        assert_eq!((control&1,position),(1,93<<16|47),"Cedar cursor registers");
+        self.acceleration.set_cursor(0,0,0);
+        println!("rv-gpu: Cedar hardware cursor PASS: control {control:#x}, surface {address:#x}");
+    }
+    pub fn set_cursor(&mut self,shape:u32,x:i32,y:i32) {self.acceleration.set_cursor(shape,x,y);}
     pub fn staging_memory(&self)->Option<Handle> { self.staging.as_ref().map(|s|s.memory.memory) }
     /// Correctness-only host DMA acceptance: upload and full readback using
     /// the same pinned RAM/GART mapping the compositor will receive.
@@ -684,6 +694,7 @@ impl Drop for Framebuffer {
         if let Err(error) = self.audio_stop() {
             println!("rv-gpu: HDMI audio restoration failed: {error:?}");
         }
+        self.acceleration.stop_cursor();
         let stopped=self.acceleration.stop();
         self.bus.disable();
         if let Some((vector,notification,cap,control))=self.interrupt.take() {

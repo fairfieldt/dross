@@ -106,7 +106,11 @@ static int wait_fence(struct radeon_device *rdev, unsigned index, u32 seq) {
     u32 waited = 0, offset = index == R600_RING_TYPE_DMA_INDEX ? 4 : R600_WB_EVENT_OFFSET/4;
     for (;;) {
         barrier(rdev);
-        if ((int32_t)(rdev->wb.wb[offset] - seq) >= 0) return 0;
+        if ((int32_t)(rdev->wb.wb[offset] - seq) >= 0) {
+            /* A fast fence beats its vector; never leave the ring undrained. */
+            process_ih(rdev);
+            return 0;
+        }
         if (waited >= rdev->usec_timeout) return timed_out(rdev);
         if (rdev->irq_wait) {
             u32 left = rdev->usec_timeout - waited, elapsed = rdev->io.wait_irq(rdev->io.context, left);

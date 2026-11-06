@@ -16,6 +16,19 @@ const IH_BYTES: u64 = 64 << 10;
 const GFX_RING_OFFSET: u64 = RING_OFFSET + (128 << 10);
 const GFX_RING_BYTES: u64 = 64 << 10;
 const IB_OFFSET: u64 = RING_OFFSET + (192 << 10);
+const CURSOR_OFFSET: u64 = RING_OFFSET + (256 << 10);
+const CURSOR_SIDE: usize = 64;
+const CURSOR_BYTES: u64 = 16 << 10;
+// CRTC0 cursor registers from Linux's evergreen_reg.h.
+const CUR_CONTROL: u32 = 0x6998;
+const CUR_SURFACE_ADDRESS: u32 = 0x699c;
+const CUR_SIZE: u32 = 0x69a0;
+const CUR_SURFACE_ADDRESS_HIGH: u32 = 0x69a4;
+const CUR_POSITION: u32 = 0x69a8;
+const CUR_HOT_SPOT: u32 = 0x69ac;
+const CUR_UPDATE: u32 = 0x69b8;
+const CUR_UPDATE_LOCK: u32 = 1 << 16;
+const CUR_ENABLE_PREMULTIPLIED: u32 = 1 | 2 << 8 | 4 << 24;
 
 struct Registers {
     base: u64,
@@ -64,6 +77,8 @@ pub(super) struct Acceleration {
     ih: Mapping,
     gfx_ring: Mapping,
     ib: Mapping,
+    cursors: Mapping,
+    hot_spots: [(i32, i32); oscar_desktop::server::CURSOR_SHAPES as usize],
     gpu_base: u64,
 }
 impl Acceleration {
@@ -115,6 +130,8 @@ impl Acceleration {
             ih: mapping(aperture + IH_OFFSET, IH_BYTES, true),
             gfx_ring: mapping(aperture + GFX_RING_OFFSET, GFX_RING_BYTES, true),
             ib: mapping(aperture + IB_OFFSET, 4096, true),
+            cursors: mapping(aperture + CURSOR_OFFSET, CURSOR_BYTES * oscar_desktop::server::CURSOR_SHAPES as u64, true),
+            hot_spots: [(0, 0); oscar_desktop::server::CURSOR_SHAPES as usize],
             gpu_base,
         };
         let source = mapping(aperture + SOURCE_OFFSET, TEST_BYTES, true);
@@ -156,6 +173,44 @@ impl Acceleration {
             )?;
             self.engine.gfx_ib_test(NonNull::new(self.ib.base as *mut u32).unwrap(), self.gpu_base + IB_OFFSET)
         }
+    }
+    /// Write every cursor shape to VRAM and enable the arrow at the top left.
+    pub(super) fn start_cursor(&mut self) {
+        let mut image = alloc::vec![0u32; CURSOR_SIDE * CURSOR_SIDE];
+        for shape in 0..oscar_desktop::server::CURSOR_SHAPES {
+            self.hot_spots[shape as usize] = oscar_desktop::server::cursor_image(shape, CURSOR_SIDE, &mut image);
+            for (i, &pixel) in image.iter().enumerate() {
+                self.cursors.write(shape * CURSOR_BYTES as u32 + i as u32 * 4, pixel);
+            }
+        }
+        self.set_cursor(0, 0, 0);
+    }
+    pub(super) fn set_cursor(&mut self, shape: u32, x: i32, y: i32) {
+        let address = self.gpu_base + CURSOR_OFFSET + shape as u64 * CURSOR_BYTES;
+        let (hot_x, hot_y) = self.hot_spots[shape as usize];
+        let (x, y) = (x - hot_x, y - hot_y);
+        // Off the top or left edge, the cursor origin moves into the image.
+        let (origin_x, origin_y) = ((-x).clamp(0, 63) as u32, (-y).clamp(0, 63) as u32);
+        let mmio = &self._mmio;
+        let update = mmio.read(CUR_UPDATE);
+        mmio.write(CUR_UPDATE, update | CUR_UPDATE_LOCK);
+        mmio.write(CUR_SURFACE_ADDRESS_HIGH, (address >> 32) as u32);
+        mmio.write(CUR_SURFACE_ADDRESS, address as u32);
+        mmio.write(CUR_SIZE, ((CURSOR_SIDE as u32 - 1) << 16) | (CURSOR_SIDE as u32 - 1));
+        mmio.write(CUR_POSITION, (x.max(0) as u32) << 16 | y.max(0) as u32);
+        mmio.write(CUR_HOT_SPOT, origin_x << 16 | origin_y);
+        mmio.write(CUR_CONTROL, CUR_ENABLE_PREMULTIPLIED);
+        mmio.write(CUR_UPDATE, update & !CUR_UPDATE_LOCK);
+    }
+    pub(super) fn cursor_registers(&self) -> (u32, u32, u32) {
+        (self._mmio.read(CUR_CONTROL), self._mmio.read(CUR_SURFACE_ADDRESS), self._mmio.read(CUR_POSITION))
+    }
+    pub(super) fn stop_cursor(&mut self) {
+        let mmio = &self._mmio;
+        let update = mmio.read(CUR_UPDATE);
+        mmio.write(CUR_UPDATE, update | CUR_UPDATE_LOCK);
+        mmio.write(CUR_CONTROL, 0);
+        mmio.write(CUR_UPDATE, update & !CUR_UPDATE_LOCK);
     }
     pub(super) fn interrupt_counts(&mut self) -> [u32; 4] {
         self.engine.interrupt_counts()

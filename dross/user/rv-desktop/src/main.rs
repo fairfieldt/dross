@@ -41,7 +41,7 @@ struct Display {
     pitch: u32,
 }
 impl Display {
-    fn new(mut gpu: Option<rv_gpu::Framebuffer>, authority: Option<Handle>) -> Self {
+    fn new(mut gpu: Option<rv_gpu::Framebuffer>, authority: Option<Handle>, boot: &dross_rt::bootstrap::Bootstrap) -> Self {
         let physical = gpu.is_some();
         let pci = gpu.as_ref().map(|gpu| gpu.pci_broker());
         // Coherent staging avoids per-pixel PCI writes. End-to-end evidence:
@@ -52,6 +52,11 @@ impl Display {
                 println!(
                     "rv-desktop: coherent GPU staging unavailable {error:?}; using CPU scanout"
                 );
+            } else {
+                if let Err(error) = gpu.prepare_interrupts(boot) {
+                    println!("rv-desktop: GPU interrupts unavailable {error:?}; polling fences");
+                }
+                gpu.start_cursor();
             }
         }
         let (memory, len, width, height, pitch) = if let Some(g) = &gpu {
@@ -150,7 +155,7 @@ fn frame(window: &mut Window, color: u32) {
 }
 fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> i32 {
     dma_checks(resources);
-    let display = Display::new(gpu, resources.dma);
+    let display = Display::new(gpu, resources.dma, resources.platform);
     let headless = !display.physical;
     let (input, seat) = sys::channel_create().unwrap();
     let (control, lifetime) = sys::channel_create().unwrap();
