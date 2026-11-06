@@ -209,7 +209,7 @@ impl Tasks {
             Event::UnhandledKey { key: Key::Menu, .. } if self.showing => self.open_selected_menu(ui, shared),
             Event::UnhandledKey { key: Key::Function(10), mods } if self.showing && mods.has(Mods::SHIFT) => self.open_selected_menu(ui, shared),
             Event::Command(command) => return self.command(ui, shared, command),
-            Event::UnhandledKey { key: Key::Character('f'), mods } if mods.shortcut() && self.showing => self.find(shared),
+            Event::UnhandledKey { key: Key::Character('f' | 'F'), mods } if mods.shortcut() && self.showing => self.find(shared),
             Event::UnhandledKey { key: Key::Escape, .. } if self.filter_focused => self.escape(ui, shared),
             _ => return false,
         }
@@ -217,7 +217,7 @@ impl Tasks {
     }
 
     /// Ctrl+F: over an open task if need be, the filter's text is ready to be replaced.
-    fn find(&mut self, shared: &mut Shared) {
+    pub(super) fn find(&mut self, shared: &mut Shared) {
         self.finding = true;
         self.to_filter = true;
         shared.layout_stale = true;

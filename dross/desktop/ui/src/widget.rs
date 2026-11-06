@@ -394,11 +394,15 @@ impl Cx<'_> {
     pub fn place_child(&mut self, child: u32, rect: Rect) {
         crate::ui::arrange_node(self.tree, self.shared, child, rect);
     }
+    /// What's at this height of a child. A child that can't say leaves it to its own first child, at the top of it,
+    /// as a column under a document does.
     pub(crate) fn child_anchor_at(&self, child: u32, y: u32) -> Option<Anchor> {
-        self.tree.nodes[child as usize].widget.as_ref()?.anchor_at(y)
+        let node = &self.tree.nodes[child as usize];
+        node.widget.as_ref()?.anchor_at(y).or_else(|| self.child_anchor_at(*node.children.first()?, y))
     }
     pub(crate) fn child_anchor_y(&self, child: u32, anchor: &Anchor) -> Option<u32> {
-        self.tree.nodes[child as usize].widget.as_ref()?.anchor_y(anchor)
+        let node = &self.tree.nodes[child as usize];
+        node.widget.as_ref()?.anchor_y(anchor).or_else(|| self.child_anchor_y(*node.children.first()?, anchor))
     }
     /// The nearest `Scroll` around this control.
     fn scroll_ancestor(&self) -> Option<u32> {

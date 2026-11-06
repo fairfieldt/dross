@@ -288,3 +288,20 @@ pub fn first_sentence(text: &str) -> (String, bool) {
     }
     (first, more)
 }
+
+/// A `/command` as its notice wraps it: its name and arguments as a line.
+pub fn command_line(text: &str) -> Option<String> {
+    let list = segments(text, Source { harness: true, ..Source::default() });
+    let tag = |name: &str| {
+        list.iter().find_map(|s| match s {
+            Segment::Tag(tag) if tag.name == name => Some(tag.body.trim()),
+            _ => None,
+        })
+    };
+    let name = tag("command-name")?;
+    let slash = if name.starts_with('/') { "" } else { "/" };
+    Some(match tag("command-args").filter(|a| !a.is_empty()) {
+        Some(args) => format!("{slash}{name} {args}"),
+        None => format!("{slash}{name}"),
+    })
+}

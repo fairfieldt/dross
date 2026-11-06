@@ -7,6 +7,7 @@
 //! `Shared::list` is that list, whose rows' other events reach `handle` too, and a section can put controls above it in the
 //! list pane, as `Tasks::build` does.
 mod files;
+mod find;
 mod inbox;
 mod list;
 mod new_task;
@@ -15,6 +16,7 @@ mod settings;
 mod sidebar;
 mod task_view;
 mod tasks;
+mod transcript_view;
 mod webb;
 
 use alloc::{collections::{BTreeMap, BTreeSet}, string::{String, ToString}, vec::Vec};
@@ -40,7 +42,7 @@ use task_view::TaskPage;
 use tasks::Tasks;
 use webb::Webb;
 
-pub use task_view::MAX_PICTURES;
+pub use transcript_view::MAX_PICTURES;
 
 pub const WIDTH: u32 = 1040;
 pub const HEIGHT: u32 = 680;
@@ -131,6 +133,8 @@ struct Shared {
     clock: Option<fn() -> i64>,
     /// Where this server is, to make a link for elsewhere.
     origin: String,
+    /// The session whose event stream is open.
+    watching: Option<String>,
     /// Drafts, preferences and what's been seen.
     store: Store,
     /// Whether the window has the focus. Nothing counts as seen without it.
@@ -147,6 +151,13 @@ struct Shared {
 impl Shared {
     fn ask(&mut self, request: Request) {
         self.requests.push(request);
+    }
+    /// Has the event stream be this session's. There's one, for what's on show.
+    fn watch(&mut self, session: Option<&str>) {
+        if self.watching.as_deref() != session {
+            self.watching = session.map(str::to_string);
+            self.requests.push(Request::Watch(self.watching.clone()));
+        }
     }
     fn new_id(&self) -> String {
         uuid4((self.random)())
@@ -394,6 +405,7 @@ impl App {
                 random,
                 clock: None,
                 origin: String::new(),
+                watching: None,
                 store: Store::in_memory(),
                 focused: true,
                 status,
@@ -419,7 +431,17 @@ impl App {
 
     /// The open task's text.
     pub fn transcript(&self) -> Id<Document> {
-        self.task.transcript
+        self.task.view.document
+    }
+
+    /// The view it scrolls in.
+    pub fn transcript_scroll(&self) -> Id<Scroll> {
+        self.task.view.scroll
+    }
+
+    /// Says where this server is, for links to copy.
+    pub fn set_origin(&mut self, origin: String) {
+        self.shared.origin = origin;
     }
 
     /// The list beside the page.
@@ -435,11 +457,6 @@ impl App {
     /// The list of sections.
     pub fn sidebar(&self) -> Id<List> {
         self.sidebar.list()
-    }
-
-    /// Says where this server is, for links to copy.
-    pub fn set_origin(&mut self, origin: String) {
-        self.shared.origin = origin;
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
@@ -547,9 +564,23 @@ impl App {
             Event::UnhandledKey { key: Key::Back, .. } => self.back(ui),
             Event::UnhandledKey { key: Key::Forward, .. } => self.forward(ui),
             Event::UnhandledKey { key: Key::Character(letter @ ('j' | 'k')), mods } if mods.0 & !Mods::CAPS == 0 => self.step(ui, letter == 'j'),
+            // With the keyboard in a conversation, Ctrl+F finds in it. Anywhere else in Tasks it's the filter.
+            Event::UnhandledKey { key: Key::Character('f' | 'F'), mods }
+                if mods.shortcut() && self.route.section() == Section::Tasks && !self.keyboard_in_page(ui) =>
+            {
+                self.tasks.find(&mut self.shared);
+            }
             event => self.route_event(ui, event),
         }
         self.settle(ui);
+    }
+
+    /// Whether the keyboard is in what's open beside the list.
+    fn keyboard_in_page<B: Backend>(&self, ui: &mut Ui<B>) -> bool {
+        let shown = ui.describe();
+        let page = shown.iter().find(|info| info.id == self.detail_pane).map(|info| info.rect);
+        let focused = shown.iter().find(|info| info.focused).map(|info| info.rect);
+        matches!((page, focused), (Some(page), Some(at)) if page.contains(at.x, at.y))
     }
 
     fn back_to_list<B: Backend>(&mut self, ui: &mut Ui<B>) {
@@ -643,6 +674,10 @@ impl App {
             | News::TaskReset(_)
             | News::Page { .. }
             | News::CaughtUp { .. }
+            | News::Delta(_)
+            | News::Streams { .. }
+            | News::StreamsEnded { .. }
+            | News::Command(_)
             | News::Sent { .. }
             | News::SendFailed { .. }) => self.task.take_news(ui, &mut self.shared, news),
             news => {
@@ -801,14 +836,14 @@ impl App {
         let shared = &mut self.shared;
         self.task.set_showing(ui, shared, page == PAGE_TASK);
         match &route {
-            Route::Task { id, .. } => {
-                self.task.open(ui, shared, id);
+            Route::Task { id, item } => {
+                self.task.open(ui, shared, id, item.as_deref());
                 self.tasks.reveal(shared, id);
             }
             // It opens its task, where it's answered.
             Route::Permission(id) => {
                 if let Some(session) = shared.permissions.iter().find(|p| p.id == *id).map(|p| p.session.clone()) {
-                    self.task.open(ui, shared, &session);
+                    self.task.open(ui, shared, &session, None);
                 }
             }
             Route::Inbox(Some(id)) => self.inbox.show_item(ui, shared, id, self.list.into()),

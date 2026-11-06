@@ -25,7 +25,7 @@ catch-up. It isn't yet a place to run your work from. These findings matter most
    WebView2 (W:Webb.Windows/Platform/TaskWebViewAdapter.cs:212). Oscar has no browser engine, so the parity target for the
    transcript is `web:SessionView.tsx`, `ItemView.tsx` and `AgentTools.tsx` (about 4,000 lines), not C#. Live streaming
    text, activity lines, pending sends with Unsend and Send now, thinking, plans, agent cards, call cards, background
-   tasks, inline questions and Find all come from there. This is the largest single block of work.
+   tasks, inline questions and Find all come from there. Built in D:window/transcript_view.rs: section 2.3 says what's left.
 2. **Ended tasks can't be messaged on Oscar.** Windows and the web allow a send when `resume || control.can.send`, where
    `resume = !live && harness != null && relation != "subagent"` (web:SessionView.tsx:1453-1456). Dross reads only
    `control.can.send` (D:api.rs:66, D:window.rs:684-687), so every finished task has a disabled message box.
@@ -122,41 +122,41 @@ Everything here is `web:` code in Windows's WebView2.
 
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| Item kinds | user, agent, reasoning, tool, plan, compaction, notice (web:ItemView.tsx:1157-1194) | **Partial**: `KINDS` excludes reasoning, plan, compaction (D:net.rs:17, api.rs:229) | `Document` rows (exist) | P1 | S |
-| Live text | `delta`, `streams`, `streamsEnded` on `/api/events?sessions=<id>`, merged by offset; streaming thinking and output in disclosures (web:SessionView.tsx:474-476, streams.ts) | **Missing**: only `hello`, `resync`, `reset`, `item` (D:net.rs:83-93). Replies appear whole when done | `off` is UTF-16; convert | P0 | M |
-| Activity line | "Thinking…", "Responding…" while working (web:SessionView.tsx:1309-1314) | **Missing**: no sign a task is working, beyond a list row | `session` event on the task stream | P0 | S |
-| Pending sends | Row per unconfirmed send: "Sending…", "Queued until the current step finishes", "Waiting for Codex to read this message", "Queued until compaction finishes", "Not delivered: …" (web:SessionView.tsx:1183-1280) | **Missing**: text disappears, nothing shows until the item lands (D:window.rs:877) | `GET /api/sessions/{id}/commands`; `command` event | P0 | M |
-| Unsend, Send now, Dismiss, Cancel delivery | `kind: unsend {messageId}`; `kind: interrupt {sendNow}`; restores text and files to the composer (web:SessionView.tsx:494-506, 1051-1083) | **Missing** | `Block.links` can carry actions | P1 | M |
-| Message timestamps | Relative `When` on every message and tool block; full date tooltip (web:ItemView.tsx:634-654) | **Missing**: no times at all (D:transcript.rs) | Wall clock and zone (L4) | P1 | S |
+| Item kinds | user, agent, reasoning, tool, plan, compaction, notice (web:ItemView.tsx:1157-1194) | **Present** (D:api.rs, transcript.rs) | | P1 | S |
+| Live text | `delta`, `streams`, `streamsEnded` on `/api/events?sessions=<id>`, merged by offset; streaming thinking and output in disclosures (web:SessionView.tsx:474-476, streams.ts) | **Present** (D:streams.rs, window/transcript_view.rs). Drawn at most once a frame, in its own section | | P0 | M |
+| Activity line | "Thinking…", "Responding…" while working (web:SessionView.tsx:1309-1314) | **Present** (D:window/transcript_view.rs) | | P0 | S |
+| Pending sends | Row per unconfirmed send: "Sending…", "Queued until the current step finishes", "Waiting for Codex to read this message", "Queued until compaction finishes", "Not delivered: …" (web:SessionView.tsx:1183-1280) | **Present** (D:pending.rs, transcript.rs `send_section`). A send shows as soon as it's pressed. Attachments show by name | | P0 | M |
+| Unsend, Send now, Dismiss, Cancel delivery | `kind: unsend {messageId}`; `kind: interrupt {sendNow}`; restores text and files to the composer (web:SessionView.tsx:494-506, 1051-1083) | **Present**, as links on the send's row. Unsend restores the text; there are no attachments to restore yet | | P1 | M |
+| Message timestamps | Relative `When` on every message and tool block; full date tooltip (web:ItemView.tsx:634-654) | **Present**: an age on each message and at the end of each run of tools, updated every 30 s, with the full date in UTC as a tooltip | | P1 | S |
 | Copy message | Hover Copy on each | **Present** (D:transcript.rs:321-326) | | | |
 | Code block Copy | Copies raw code (web:ItemView.tsx:67-75) | **Present** (D:markdown.rs:258-268) | | | |
 | Markdown | CommonMark, tables, links, images by path | **Present**: tables stack above 6 columns as the web does (D:markdown.rs) | | | |
 | Tags and envelopes | Trust by source; hidden, context, peer, unknown `webb3-*` (web:tags.ts) | **Present** (D:tags.rs, transcript.rs:118-206) | | | |
-| Newer envelopes | `webb3-user-answer`, `webb3-user-action`, `webb3-user-completed`, `webb3-user-reply` as cards with links (web:ItemView.tsx:268-276) | **Partial**: shown as a generic "Event" (D:transcript.rs:488-491); safe, not useful | None | P1 | S |
+| Newer envelopes | `webb3-user-answer`, `webb3-user-action`, `webb3-user-completed`, `webb3-user-reply` as cards with links (web:ItemView.tsx:268-276) | **Partial**: all read as what they are, with links. An answered question is plain text: its question and answer aren't paired up, as the web does from `GET /api/inbox/{id}` | None | P1 | S |
 | Tool rows | Kind, title, flag, chevron; input, diffs, output, exit code | **Present** (D:transcript.rs:737-813) | | | |
-| Tool group panel | Runs of tools and thinking share one panel with one time (web:SessionView.tsx:1356-1369) | **Missing**: each is separate | `Block` indent and background | P2 | S |
-| Agent action cards | `spawn_agent`, `send_message`, `wait_tasks`, `stop_task`, `message_user`, `ask_user`, `post`, `report`, `say`, `call_user`, Claude `SendMessage` (web:AgentTools.tsx:87-98, 342-367) | **Missing**: plain tool rows (D:transcript.rs:4-5) | None | P1 | L |
-| webb3 read tools as sentences | `list_tasks`, `read_task`, `notes_*`, `*_todo`… become a title and summary, never JSON (web:AgentTools.tsx:526-760) | **Missing**: JSON input | None | P1 | M |
+| Tool group panel | Runs of tools and thinking share one panel with one time (web:SessionView.tsx:1356-1369) | **Partial**: they share one time. No panel around them | `Block` indent and background | P2 | S |
+| Agent action cards | `spawn_agent`, `send_message`, `wait_tasks`, `stop_task`, `message_user`, `ask_user`, `post`, `report`, `say`, `call_user`, Claude `SendMessage` (web:AgentTools.tsx:87-98, 342-367) | **Present** (D:transcript/agent.rs): all of them, as text. A message's proposal and reply box are the Inbox's, and aren't on the card here | | P1 | L |
+| webb3 read tools as sentences | `list_tasks`, `read_task`, `notes_*`, `*_todo`… become a title and summary, never JSON (web:AgentTools.tsx:526-760) | **Present** (D:transcript/agent.rs), with their lists when opened and what they were given behind a chevron | | P1 | M |
 | Task reports | Kind, linked title, first sentence, chevron (web:ItemView.tsx:658-677) | **Present** (D:transcript.rs:662-696) | | | |
 | Peer messages | Card with linked sender, machine and harness, chevron (web:ItemView.tsx:537-568) | **Present** (D:transcript.rs:622-658) | | | |
-| Answered questions | Options with the pick ticked; `SendUserFile` as sent files; next-step box with buttons (web:ItemView.tsx:1063-1131, NextStep.tsx) | **Missing**: tool rows | Buttons via `links` | P2 | M |
-| Call cards | One card per call, status, summary, details (web:CallCard.tsx, callCards.ts; `GET /api/calls/{id}`) | **Missing**: separate events | None | P2 | M |
-| Background tasks | "N background tasks running", output per task (web:BackgroundTasks.tsx) | **Missing** | `session.backgroundTaskDetails` | P2 | S |
-| Inline questions and approvals | Cards scroll with the conversation; harness approval above the composer, with options and "Inbox: <id>" link (web:SessionView.tsx:1282-1295, 1318-1324) | **Partial**: permissions only, three fixed buttons, no questions, no inbox questions (D:window.rs:719-739) | Checkbox, secret field | P0 | M |
-| Pictures | Thumbnails PNG, JPEG, GIF, WebP; click enlarges (web:util.ts:6, Lightbox.tsx) | **Partial**: PNG and JPEG thumbnails, no enlarge (D:image.rs:11-13) | Image control, `Activated::Image`, GIF and WebP decoders (T8) | P1 | M |
+| Answered questions | Options with the pick ticked; `SendUserFile` as sent files; next-step box with buttons (web:ItemView.tsx:1063-1131, NextStep.tsx) | **Present**, the next-step box's buttons as links | | P2 | M |
+| Call cards | One card per call, status, summary, details (web:CallCard.tsx, callCards.ts; `GET /api/calls/{id}`) | **Partial**: readable text, not a card: each event a row, with its summary and who said what when opened. Webb's `say` is its own card. No status from `GET /api/calls/{id}` | None | P2 | M |
+| Background tasks | "N background tasks running", output per task (web:BackgroundTasks.tsx) | **Present** (D:transcript.rs `background_section`) | | P2 | S |
+| Inline questions and approvals | Cards scroll with the conversation; harness approval above the composer, with options and "Inbox: <id>" link (web:SessionView.tsx:1282-1295, 1318-1324) | **Present** (D:window/transcript_view.rs): real controls under the document, in the same view. Permissions without questions stay above the message box. No "Inbox: <id>": a permission's Inbox route leads back to this page | | P0 | M |
+| Pictures | Thumbnails PNG, JPEG, GIF, WebP; click enlarges (web:util.ts:6, Lightbox.tsx) | **Partial**: PNG and JPEG thumbnails; click enlarges in a dialog, to the 640×480 that's kept. No GIF or WebP | GIF and WebP decoders | P1 | M |
 | Attachment download | `/api/blobs/{sha}?name=`, native Save As (W:Platform/NativeAttachmentSaver.cs) | **Missing**: name only (D:transcript.rs:414-422) | Files grant (L2), `FileDialog` | P1 | M |
 | Shared file cards | `<webb3-file-card>` from links to `#/files/<id>`: name, details, Download (web:md.ts:33-37, fileCard.ts) | **Missing** | None | P1 | S |
-| Load earlier | Auto on scroll up, button, retry; keeps viewport (web:SessionView.tsx:515-585, 1150-1154) | **Partial**: "Earlier messages" row, click only (D:window.rs:439-445, 807-814) | Scroll position event | P1 | S |
-| History window | 1000 items; "Load newer", "Latest messages" (web:SessionView.tsx:1175-1178) | **Partial**: last 400; older pushed out (D:window.rs:34, 803-806) | None; measure | P2 | S |
-| Jump to item | `?item=` pages back until found, centers, flashes; "That message isn't in this task." (web:SessionView.tsx:604-624) | **Missing**: `tail` only | Section position API (T9) | P1 | M |
+| Load earlier | Auto on scroll up, button, retry; keeps viewport (web:SessionView.tsx:515-585, 1150-1154) | **Present**: near the top of the view, and "Earlier messages", which also tries again | | P1 | S |
+| History window | 1000 items; "Load newer", "Latest messages" (web:SessionView.tsx:1175-1178) | **Partial**: 2000 while following the end, past which the oldest go (measured: `examples/cost.rs live`), and up to 5000 scrolling back, where it stops. No "Load newer" | None | P2 | S |
+| Jump to item | `?item=` pages back until found, centers, flashes; "That message isn't in this task." (web:SessionView.tsx:604-624) | **Present**, but for the flash: `Route::Task { item }`, by the server's `item` query | | P1 | M |
 | Rebuilding history | `projecting` keeps the document, polls 2 s, "Loading history…"; epoch change resets (web:SessionView.tsx:231-244) | **Present**: keeps what's there, polls 2 s, "Loading history…" at the end of the transcript (D:window/task_view.rs) | None | P1 | S |
 | Hidden presentation | `presentationHidden`: "Show earlier history"; `history=true` (web:SessionView.tsx:1148) | **Missing** | None | P2 | S |
-| Scroll follow | Follows the end unless scrolled away; resumes on send; restores position by section button | **Partial**: `follow_end` and `hold_position` (D:window.rs:207, 823); no restore | Item anchors (T9) | P1 | S |
-| Reviewed rule | Final reply counts as seen only when its end is in view for 800 ms with the page in front (web:review.ts) | **Partial**: 800 ms with the window focused, the task on show and the end of the transcript in view. A reply followed by anything else must be scrolled past; T9 finishes it | `first_visible`/section rect (T9), `WindowFocus` exists | P0 | S |
-| Webb display filter | Items hidden by Settings > Webb; linked item still shows (web:SessionView.tsx:970-973, webbDisplay.ts) | **Missing** | See section 3 | P0 | M |
-| Find in conversation | Ctrl+F in the transcript: scans pages of up to 500 messages (user and agent text only), count, Prev/Next, wraps, Enter/Shift+Enter, 500-hit limit with "Earlier results" (web:ConversationFind.tsx) | **Missing** | Find bar from existing controls; highlights via `fills`; T9 | P1 | M |
+| Scroll follow | Follows the end unless scrolled away; resumes on send; restores position by section button | **Present**: returning to a task finds its place; a task left at its end opens at its end | | P1 | S |
+| Reviewed rule | Final reply counts as seen only when its end is in view for 800 ms with the page in front (web:review.ts) | **Present**: `section_rect` says where the reply's end is | | P0 | S |
+| Webb display filter | Items hidden by Settings > Webb; linked item still shows (web:SessionView.tsx:970-973, webbDisplay.ts) | **Present** (D:display.rs, window/transcript_view.rs): any view of Webb's session applies it | | P0 | M |
+| Find in conversation | Ctrl+F in the transcript: scans pages of up to 500 messages (user and agent text only), count, Prev/Next, wraps, Enter/Shift+Enter, 500-hit limit with "Earlier results" (web:ConversationFind.tsx) | **Present** (D:window/find.rs), Super-F or Ctrl-F, or the task's menu. Past 500 hits it stops, with no "Earlier results". Shift+Enter doesn't go back: Previous does | | P1 | M |
 | Raw links | "Raw N" under a tool (web:ItemView.tsx:1024-1032) | **Missing** | No browser; show as text in a window | P2 | S |
-| Copy conversation | All messages as Markdown (web:SessionView.tsx:1119-1124, ItemView.tsx:611-630) | **Missing** | None | P2 | S |
+| Copy conversation | All messages as Markdown (web:SessionView.tsx:1119-1124, ItemView.tsx:611-630) | **Partial**: what's loaded, from the task's menu | None | P2 | S |
 | Export conversation | Link to `/api/sessions/{id}/export?format=atif`. WebView2 cancels downloads (W:TaskWebViewAdapter.cs:520-528), so this may do nothing on Windows; not run | **Missing** | Files grant | P2 | S |
 | WebView2 bridge, CSP, cookies, frames | | **N/A**: no WebView; the transcript is native | | | |
 | Prefetch and snapshots | Visible rows prefetched (2 at a time, 5 s, fresh 15 s), 6 snapshots, 3 retained documents (W:Core/TranscriptPrefetch.cs, TranscriptSnapshots.cs, SectionTranscripts.cs:12-13) | **Missing**: each open refetches | WebView2 cold start drove this; measure first | P2 | M |
@@ -166,10 +166,10 @@ Everything here is `web:` code in Windows's WebView2.
 | Feature | Windows behavior | Dross status | Needs | Pri | Size |
 |---|---|---|---|---|---|
 | Heading | `#N Title` (W:MainWindow.xaml:182) | **Present** (D:window.rs:683-685) | | | |
-| Metadata row | Activity, machine chip, harness mark, cwd, git branch, model, tokens, cost (web:SessionView.tsx:1089-1103) | **Missing** | `Row` wrap (T11) | P1 | M |
-| Parent and started-by links | "Parent session", "Started by #N" (web:SessionView.tsx:1104-1109) | **Missing** | None | P1 | S |
-| Metrics | Request tok/s (pi only), context used/limit (web:HeaderMetrics.tsx) | **Missing** | None | P2 | S |
-| Detail commands | Previous, Next, Open task on inbox rows; overflow Open in new window, Copy link; pop-out button (W:MainWindow.xaml:188-202) | **Missing** | Menu button (T7) | P1 | S |
+| Metadata row | Activity, machine chip, harness mark, cwd, git branch, model, tokens, cost (web:SessionView.tsx:1089-1103) | **Present** (D:window/task_view.rs): colored words rather than chips and marks, wrapping | | P1 | M |
+| Parent and started-by links | "Parent session", "Started by #N" (web:SessionView.tsx:1104-1109) | **Present** | | P1 | S |
+| Metrics | Request tok/s (pi only), context used/limit (web:HeaderMetrics.tsx) | **Partial**: context used and limit. No tok/s | None | P2 | S |
+| Detail commands | Previous, Next, Open task on inbox rows; overflow Open in new window, Copy link; pop-out button (W:MainWindow.xaml:188-202) | **Partial**: overflow has Find, Copy conversation, Copy link and Archive | Multi-window | P1 | S |
 | Task header context menu | Show subagents, Archive, when it has children (W:TaskViews.cs:236-250) | **Missing** | T7 | P2 | S |
 | Conversation details | Dialog with the same row; hidden in the embedded view, so Windows doesn't show it (web:ConversationDetails.tsx, style.css:1320) | **N/A**: not in Windows; the row itself is the item above | | | |
 
@@ -181,7 +181,7 @@ Everything here is `web:` code in Windows's WebView2.
 | Resume ended task | Send allowed when ended; "Sending will resume this task." (W:ComposerViews.cs:132-136) | **Present** (D:rules.rs `composer`, window/task_view.rs) | None | P0 | S |
 | Queue and steer | No separate control: every native send is `delivery:"auto"`, and the daemon decides. `can.steer` and `can.queue` are in the model, unread by any view (W:Models.cs:79-80). A send during a turn shows as queued, with Send now when `can.sendNow` (web:SessionView.tsx:1243) | **Present** for `delivery:"auto"` (D:net.rs:162). Queued display is under pending sends | | | |
 | Enter and Shift+Enter | Enter sends, not on key repeat; Shift+Enter newline (W:ComposerViews.cs:157-170) | **Partial**: no repeat guard (UI:text_area.rs key) | Repeat flag on `Key` (T15) | P2 | S |
-| Stop | Takes Send's place when running and the box is empty; `{kind:"interrupt",payload:{}}`; disabled 600 ms after a send so a double press can't stop it (W:ComposerViews.cs:126-130, 294, 328-344) | **Partial**: enabled by `can_interrupt` for running or waiting; separate button always shown; no guard | Hide control (T3) | P0 | S |
+| Stop | Takes Send's place when running and the box is empty; `{kind:"interrupt",payload:{}}`; disabled 600 ms after a send so a double press can't stop it (W:ComposerViews.cs:126-130, 294, 328-344) | **Present** (D:window/task_view.rs), disabled while one is on its way, and says if it failed | | P0 | S |
 | Per-task draft | Text kept per server and task, restored on switch (W:SectionTranscripts.cs:278-290) | **Present**, on disk with L2 (D:window/task_view.rs, store.rs) | None in memory; L2 to survive restart | P0 | S |
 | Draft on disk | Atomic checkpoints, tombstones, 400 ms debounce (W:Core/DraftCheckpointStore.cs, ComposerViews.cs:39-67) | **Present**: atomic, 400 ms after a change, removed once empty (D:store.rs). Across windows is the row below | Files grant (L2) | P1 | M |
 | Multi-window draft sharing | Versioned merge, "Changed in another window." (W:Core/SharedDraft.cs, SharedDraftViews.cs) | **Missing** | Only with multiple windows | P2 | M |
@@ -302,7 +302,7 @@ accepted (`Mods::shortcut`). Shortcuts below reach the app through `Event::Unhan
 |---|---|---|---|---|---|
 | Ctrl+1..5 | Inbox, Webb, Tasks, Files, Notes (W:Rules.cs:28) | **Missing** | None | P1 | S |
 | Ctrl+K, Ctrl+E | Focus search | **Missing** | None | P1 | S |
-| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Partial**: in Tasks, the filter. The transcript's and Files' are their sections' | None | P1 | S |
+| Ctrl+F | In a transcript, Find; in Tasks, the filter; in Files, search | **Partial**: in Tasks, the filter, unless the keyboard is in the conversation, where it's Find. Files' is its section's | None | P1 | S |
 | Ctrl+N | New task | **Missing** | None | P1 | S |
 | Ctrl+Shift+N | New window | **Missing** | Multi-window | P2 | S |
 | Ctrl+, | Settings | **Missing** | None | P1 | S |
@@ -422,11 +422,11 @@ apply on load.
 |---|---|---|---|---|---|
 | Open Webb's session | As above | **Missing** | Section; `GET /api/webb` | P0 | S |
 | Not started, offline, not set up | Three states and Start Webb | **Missing** | Hide control (T3) | P0 | S |
-| Display filter | Rules above | **Missing**: tool calls would flood the thread | Port the rules | P0 | M |
-| Thinking in the thread | Needs `reasoning` items (`KINDS` omits them) | **Missing** | Add kind (D:net.rs:17) | P1 | S |
+| Display filter | Rules above | **Present** (D:display.rs). `TranscriptView` takes a session, asks for the settings if it's Webb's, and shows what they say | | P0 | M |
+| Thinking in the thread | Needs `reasoning` items (`KINDS` omits them) | **Present** | | P1 | S |
 | Route redirect to Webb | 3 s check | **Missing** | Route model | P1 | S |
 | Call Webb button | Footer, enabled when `status.calls` | **N/A**: no audio path or WebRTC | | | |
-| Call cards in the thread | `webb3-call` and `webb3-call-ended` as one card | **Missing**: separate events (D:transcript.rs:126-127) | None | P2 | M |
+| Call cards in the thread | `webb3-call` and `webb3-call-ended` as one card | **Partial**: separate rows, readable as who said what (D:transcript.rs `call_body`) | None | P2 | M |
 | Pop-out | Own window, follows Webb's current session (W:PopoutViews.cs:70-88) | **Missing** | Multi-window | P2 | L |
 
 ### 3.4 Unread count (`WebbUnreadController`, W:Core/WebbUnread.cs)
@@ -1023,8 +1023,8 @@ Windows reaches the server two ways: natively through `W:Core/WebbClient.cs` and
 | `POST /api/sessions/{id}/archive` | native | Archive | No |
 | `POST /api/sessions/{id}/reviewed` | web | Final reply seen | Yes (D:net.rs:178-180) |
 | `GET /api/sessions/{id}/items` | web, prefetch | Transcript | Yes: `tail`, `beforeOrd`, `afterSeq`, `limit`, `kinds` |
-| `GET /api/sessions/{id}/commands` | web | Pending sends, settings | No |
-| `POST /api/sessions/{id}/commands` | both | send, interrupt, configure, unsend | send and interrupt only |
+| `GET /api/sessions/{id}/commands` | web | Pending sends, settings | Yes, for pending sends |
+| `POST /api/sessions/{id}/commands` | both | send, interrupt, configure, unsend | All but configure |
 | `GET /api/sessions/{id}/raw` | web | Raw links | No |
 | `GET /api/sessions/{id}/export` | web | Export | No |
 | `GET /api/commands/{id}` | native | Follow a start or proposal | Yes (D:net.rs:213-216) |
@@ -1104,14 +1104,14 @@ By the server's code, `command` isn't sent to a stream that isn't watching that 
 |---|---|---|---|
 | `hello` | `{}`, then `streams` | Catch up | Catch up |
 | `item` | The item with `seq`, `ord` | Merge | Yes |
-| `session` | The session row | Replace header, composer | Ignored |
-| `delta` | `{session,stream,turnId?,kind:"text" or "reasoning" or "output",text,off?}` | Append by offset | Ignored |
-| `streams` | `{streams:[Delta]}` | Replace from snapshot | Ignored |
-| `streamsEnded` | `{streams:[id]}` | Retire | Ignored |
-| `command` | The command | Pending sends | Ignored |
-| `permission` | The request | Approvals | Ignored |
-| `inbox` | `{id,sessionId}` | Inline cards | Ignored |
-| `settings` | `{key}` | Reload Webb display unless `webb-read` | Ignored |
+| `session` | The session row | Replace header, composer | Yes |
+| `delta` | `{session,stream,turnId?,kind:"text" or "reasoning" or "output",text,off?}` | Append by offset | Yes |
+| `streams` | `{streams:[Delta]}` | Replace from snapshot | Yes |
+| `streamsEnded` | `{streams:[id]}` | Retire | Yes |
+| `command` | The command | Pending sends | Yes |
+| `permission` | The request | Approvals | From the list stream, which has it too |
+| `inbox` | `{id,sessionId}` | Inline cards | From the list stream, which has it too |
+| `settings` | `{key}` | Reload Webb display unless `webb-read` | From the list stream, which has it too |
 | `reset` | `{session}` | Reload | Yes |
 | `resync` | `{}` | Catch up, reload inbox | Yes |
 
@@ -1363,7 +1363,7 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 
 **Step 3: sections and the task list.** Sidebar with Inbox, Webb, Tasks, Files, Settings. Route model. Section state in memory. Full task list: modes, machine filter, filter text, all six groups, the tree, row content, archive. This is the "proper task filtering and grouping" request.
 
-**Step 4: a transcript that feels alive.** `session`, `delta`, `streams`, `streamsEnded`, `command`, `permission`, `inbox` on the task stream. Activity line. Pending sends. Stop and Send swap. Timestamps, after deciding L4. Thinking, plans, compaction. Inline questions and approvals.
+**Step 4: a transcript that feels alive.** Done, as sections 2.3 to 2.5 say. `session`, `delta`, `streams`, `streamsEnded`, `command`, `permission`, `inbox` on the task stream. Activity line. Pending sends. Stop and Send swap. Timestamps, after deciding L4. Thinking, plans, compaction. Inline questions and approvals.
 
 **Step 5: Webb.** Section, the three not-running states, display filter, unread badge and reading rule, route redirect. Then Notes and Scouts. Agent action cards start here, since Webb's thread is mostly those; the rest can be plain until step 10.
 

@@ -726,6 +726,7 @@ fn ctrl_f_in_a_narrow_window_calls_up_the_list_over_the_open_task() {
     app.open_task(&mut ui, "a");
     pump(&mut ui, &mut app);
     assert!(!the_list(&mut ui, &app).shown);
+    ui.focus(app.sidebar());
     press(&mut ui, Key::Character('f'), Mods::CTRL);
     pump(&mut ui, &mut app);
     assert!(the_list(&mut ui, &app).shown);
@@ -734,6 +735,22 @@ fn ctrl_f_in_a_narrow_window_calls_up_the_list_over_the_open_task() {
     press(&mut ui, Key::Escape, 0);
     pump(&mut ui, &mut app);
     assert!(!the_list(&mut ui, &app).shown);
+}
+
+#[test]
+fn ctrl_f_in_a_conversation_finds_in_it_and_anywhere_else_goes_to_the_filter() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists(vec![idle("a", 1, "First")], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::TextField, "Message").unwrap().focused);
+    press(&mut ui, Key::Character('f'), Mods::CTRL);
+    pump(&mut ui, &mut app);
+    assert!(!filter_field(&mut ui).focused);
+    ui.focus(app.list());
+    press(&mut ui, Key::Character('f'), Mods::CTRL);
+    pump(&mut ui, &mut app);
+    assert!(filter_field(&mut ui).focused);
 }
 
 fn old(id: &str, number: i64, title: &str) -> Value {
@@ -1356,6 +1373,18 @@ fn what_the_user_does_shows_at_once_however_busy_the_stream() {
 fn news_that_changes_no_row_draws_nothing() {
     let (mut ui, mut app) = opened();
     app.news(&mut ui, lists(vec![idle("a", 1, "First")], vec![]));
+    pump(&mut ui, &mut app);
+    assert!(ui.is_clean());
+    let hidden = task("x", 9, "Somebody's subagent", "running", json!({"parentId": "elsewhere"}));
+    app.news(&mut ui, live(hidden));
+    assert!(ui.is_clean());
+}
+
+#[test]
+fn news_of_another_task_leaves_the_open_one_as_it_is() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists(vec![idle("a", 1, "First")], vec![]));
+    app.open_task(&mut ui, "a");
     pump(&mut ui, &mut app);
     assert!(ui.is_clean());
     let hidden = task("x", 9, "Somebody's subagent", "running", json!({"parentId": "elsewhere"}));

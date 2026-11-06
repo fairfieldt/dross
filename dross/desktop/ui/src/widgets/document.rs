@@ -83,6 +83,8 @@ pub struct Block {
     pub image: Option<Arc<Picture>>,
     /// What [`Activated::Image`] reports when the picture is clicked. Without it, a click just selects.
     pub image_key: Option<String>,
+    /// What to say when the pointer rests on it.
+    pub tip: Option<String>,
 }
 impl Block {
     pub fn plain(text: impl Into<String>) -> Self {
@@ -361,6 +363,52 @@ impl Document {
                 self.sections.push(laid);
             }
         }
+    }
+
+    /// Puts this section before another, or at the end if there's no such other, or replaces the one with its key where
+    /// that is. What's shaped of the others stays. Call through `Ui::update`.
+    pub fn insert_section(&mut self, section: Section, before: &str) {
+        if self.sections.iter().any(|s| s.key == section.key) {
+            return self.set_section(section);
+        }
+        let at = self.sections.iter().position(|s| s.key == before).unwrap_or(self.sections.len());
+        let laid = self.laid_section(section);
+        self.sections.insert(at, laid);
+        self.shift_from(at, 1);
+    }
+
+    /// Takes away the section with this key, if there is one. Call through `Ui::update`.
+    pub fn remove_section(&mut self, key: &str) {
+        let Some(at) = self.sections.iter().position(|s| s.key == key) else {
+            return;
+        };
+        self.sections.remove(at);
+        if [self.anchor, self.focus].iter().flatten().any(|p| p.section == at) {
+            self.anchor = None;
+            self.focus = None;
+        }
+        self.shift_from(at, -1);
+    }
+
+    /// The section with this key is known by another from now on, keeping its place and what's shaped. Call through
+    /// `Ui::update`.
+    pub fn rename_section(&mut self, from: &str, to: &str) {
+        if let Some(section) = self.sections.iter_mut().find(|s| s.key == from) {
+            section.key = String::from(to);
+        }
+    }
+
+    /// Sections from this one on have moved by this much. What holds a section's place follows it, and what's pressed or
+    /// shown for a moment is let go.
+    fn shift_from(&mut self, at: usize, by: isize) {
+        for pos in [&mut self.anchor, &mut self.focus].into_iter().flatten() {
+            if pos.section >= at {
+                pos.section = pos.section.saturating_add_signed(by);
+            }
+        }
+        self.active = None;
+        self.copied = None;
+        self.hover = None;
     }
 
     pub fn clear(&mut self) {
@@ -1083,14 +1131,12 @@ fn scaled_canvas(picture: &Picture, width: u32, height: u32) -> Option<Canvas> {
     Some(canvas)
 }
 
-/// Keeps what was shaped for the blocks at the start that didn't change, as text that's still
-/// arriving only changes at its end.
+/// Keeps what was shaped for the blocks that didn't change and are where they were.
 fn reuse(previous: Laidout, into: &mut Laidout) {
     for (laid, was) in into.blocks.iter_mut().zip(previous.blocks) {
-        if was.block != laid.block {
-            break;
+        if was.block == laid.block {
+            *laid = was;
         }
-        *laid = was;
     }
 }
 
@@ -1311,6 +1357,13 @@ impl Widget for Document {
     }
     fn focusable(&self) -> bool {
         true
+    }
+    fn tooltip_at(&self, x: i32, y: i32) -> Option<(&str, Rect)> {
+        let (s, b, ..) = self.block_at(x, y)?;
+        let laid = &self.sections[s].blocks[b];
+        let top = self.top_of(s, b);
+        let tip = laid.block.tip.as_deref().filter(|_| y >= top && y < top + laid.height as i32)?;
+        Some((tip, Rect::new(0, top, self.width, laid.height)))
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {
         if let Action::Choose(at) = *action
