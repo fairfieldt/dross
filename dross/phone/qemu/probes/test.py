@@ -13,6 +13,7 @@ import json
 import pathlib
 import random
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -336,6 +337,53 @@ def run_trap(_index):
                           f"report, {len(ops)} beside windows worked\n" + "\n".join(problems + reports))
 
 
+def expect_forbidden(op, addr, name, problems):
+    status, stderr, _, _ = trap_guest([(op, addr)])
+    text = f"at 0x{addr:x} in {name}"
+    if status != TRAP_EXIT or text not in stderr or "forbidden register" not in stderr:
+        problems.append(f"{op} 0x{addr:x}: status {status}, wanted {text!r}: {stderr!r}")
+    return f"{op:8} 0x{addr:x}: exit {status}: {stderr.strip()}"
+
+
+def run_stubs(_index):
+    problems = []
+    result = run_probe("stubs")
+    if not result[0]:
+        return result
+
+    # What resets the phone on a read stops the machine here, and the page next door doesn't.
+    jobs = [("R32", 0x147000, "protected GCC clocks gcc_lpass_*"),
+            ("R32", 0x147008, "protected GCC clocks gcc_lpass_*"),
+            ("R32", 0x14b000, "protected GCC clocks gcc_qspi_*"),
+            ("W32", 0x14b008, "protected GCC clocks gcc_qspi_*"),
+            ("R32", 0x3500000, "reserved TLMM GPIOs 0-3"),
+            ("R32", 0x3503ffc, "reserved TLMM GPIOs 0-3"),
+            ("R32", 0x3951000, "reserved TLMM GPIOs 81-84"),
+            ("W32", 0x3954ffc, "reserved TLMM GPIOs 81-84")]
+    reports = [expect_forbidden(*job, problems) for job in jobs]
+    status, stderr, log, _ = trap_guest([("R32", addr) for addr in
+                                         (0x146ffc, 0x148000, 0x14affc, 0x14c000,
+                                          0x34ffffc, 0x3504000, 0x3950ffc, 0x3955000)])
+    if status is not None or "PROBE PASS trap" not in log or "FAIL" in log:
+        problems.append(f"registers beside forbidden pages: status {status}: {stderr}\n{log}")
+
+    # The catch-all reads as zero and logs, for register space and past the end of RAM.
+    guest_log = pathlib.Path(tempfile.mkdtemp(prefix="sdm845-")) / "unimp.log"
+    status, stderr, log, _ = trap_guest([("R32", 0x1d84000), ("W32", 0x88e2000), ("R32", 0x300000000)],
+                                        args=["-d", "unimp", "-D", str(guest_log)])
+    text = guest_log.read_text() if guest_log.exists() else ""
+    for want in ("sdm845-soc: unimplemented device read  (size 4, offset 0x001d84000",
+                 "sdm845-soc: unimplemented device write (size 4, offset 0x0088e2000",
+                 "sdm845-soc: unimplemented device read  (size 4, offset 0x300000000"):
+        if want not in text:
+            problems.append(f"catch-all log lacks {want!r}: {text!r}")
+    if status is not None:
+        problems.append(f"catch-all: status {status}: {stderr}")
+    shutil.rmtree(guest_log.parent)
+    return not problems, (f"{result[1]}\n{len(jobs)} forbidden accesses stopped QEMU with exit "
+                          f"{TRAP_EXIT}\n" + "\n".join(problems + reports))
+
+
 def check_frame(path, seed):
     """Compares every pixel of a PPM screendump. Returns a problem or None."""
     data = pathlib.Path(path).read_bytes()
@@ -393,7 +441,7 @@ def run_scanout(index, results=None):
 
 
 PROBE_RUNNERS = {"smp": run_smp, "abl": run_abl, "geni": run_geni, "scanout": run_scanout,
-                 "trap": run_trap}
+                 "trap": run_trap, "stubs": run_stubs}
 
 
 def main():

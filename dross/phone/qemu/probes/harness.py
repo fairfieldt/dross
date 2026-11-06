@@ -27,7 +27,8 @@ class Qmp:
                 if proc.poll() is not None or time.time() > deadline:
                     raise
                 time.sleep(0.02)
-        self.file = self.sock.makefile("rw")
+        # Reads only: a buffered writer's flush would raise at finalization if QEMU had stopped.
+        self.file = self.sock.makefile("r")
         json.loads(self.file.readline())
         self.cmd("qmp_capabilities")
 
@@ -39,8 +40,7 @@ class Qmp:
         self.sock.close()
 
     def cmd(self, name, **args):
-        self.file.write(json.dumps({"execute": name, "arguments": args}) + "\n")
-        self.file.flush()
+        self.sock.sendall((json.dumps({"execute": name, "arguments": args}) + "\n").encode())
         while True:
             reply = json.loads(self.file.readline())
             if "return" in reply:

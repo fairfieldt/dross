@@ -1,0 +1,619 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tom Fairfield <tom@fairfieldt.com>
+Date: Fri, 6 Nov 2026 10:34:05 -0800
+Subject: [PATCH 9/9] hw/misc: Add register stubs for sdm845-lite
+
+GCC, TLMM, PDC and the QUP wrappers, enough that software polling them carries on,
+with rules from Linux's drivers and a GCC table generated from gcc-sdm845.c. The
+TLMM pins and GCC clocks that reset the phone on a read stop the machine here.
+---
+ hw/arm/sdm845-lite.c          |  72 +++++++++++-
+ hw/misc/meson.build           |   1 +
+ hw/misc/sdm845-gcc.h.inc      | 201 +++++++++++++++++++++++++++++++
+ hw/misc/sdm845_regs.c         | 216 ++++++++++++++++++++++++++++++++++
+ include/hw/misc/sdm845_regs.h |  33 ++++++
+ 5 files changed, 522 insertions(+), 1 deletion(-)
+ create mode 100644 hw/misc/sdm845-gcc.h.inc
+ create mode 100644 hw/misc/sdm845_regs.c
+ create mode 100644 include/hw/misc/sdm845_regs.h
+
+diff --git a/hw/arm/sdm845-lite.c b/hw/arm/sdm845-lite.c
+index 1f02123..c995d79 100644
+--- a/hw/arm/sdm845-lite.c
++++ b/hw/arm/sdm845-lite.c
+@@ -29,6 +29,7 @@
+ #include "hw/core/qdev-properties-system.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/intc/arm_gicv3_common.h"
++#include "hw/misc/sdm845_regs.h"
+ #include "hw/misc/unimp.h"
+ #include "system/address-spaces.h"
+ #include "system/device_tree.h"
+@@ -107,9 +108,22 @@ typedef struct {
+ 
+ #include "sdm845-lite-nomap.h.inc"
+ 
+-/* QEMU exits with this when software touches no-map memory. */
++/* QEMU exits with this when software touches what the phone forbids. */
+ #define SDM845_NOMAP_EXIT   77
+ 
++/*
++ * Registers that reset the phone on a read, even an idle one, so they stop the
++ * machine here too. The pins are the fajita tree's gpio-reserved-ranges, 0-3 and
++ * 81-84, at pinctrl-sdm845.c's offsets. The clocks are its protected-clocks,
++ * gcc_lpass_* and gcc_qspi_*. Linux's commits 691bf5d5a7bf and d206e6b7ea3f say so.
++ */
++static const Sdm845NoMapRegion sdm845_forbidden[] = {
++    { 0x00147000, 0x1000, "protected GCC clocks gcc_lpass_*" },
++    { 0x0014b000, 0x1000, "protected GCC clocks gcc_qspi_*" },
++    { 0x03500000, 0x4000, "reserved TLMM GPIOs 0-3" },
++    { 0x03951000, 0x4000, "reserved TLMM GPIOs 81-84" },
++};
++
+ #define TYPE_SDM845_LITE_MACHINE MACHINE_TYPE_NAME("sdm845-lite")
+ OBJECT_DECLARE_SIMPLE_TYPE(Sdm845LiteState, SDM845_LITE_MACHINE)
+ 
+@@ -123,6 +137,7 @@ struct Sdm845LiteState {
+     MemoryRegion autorefresh_reg;
+     uint32_t autorefresh;
+     MemoryRegion nomap[ARRAY_SIZE(sdm845_nomap_windows)];
++    MemoryRegion forbidden[ARRAY_SIZE(sdm845_forbidden)];
+ };
+ 
+ /*
+@@ -205,6 +220,31 @@ static const MemoryRegionOps sdm845_nomap_ops = {
+     .valid.max_access_size = 8,
+ };
+ 
++static bool sdm845_forbidden_accepts(void *opaque, hwaddr addr, unsigned size,
++                                     bool is_write, MemTxAttrs attrs)
++{
++    const Sdm845NoMapRegion *r = opaque;
++
++    if (!current_cpu) {
++        return true;
++    }
++    cpu_synchronize_state(current_cpu);
++    error_report("sdm845-lite: forbidden register: cpu %d pc 0x%" PRIx64 " %s of %u bytes at 0x%"
++                 HWADDR_PRIx " in %s", current_cpu->cpu_index, ARM_CPU(current_cpu)->env.pc,
++                 is_write ? "write" : "read", size, r->base + addr, r->name);
++    exit(SDM845_NOMAP_EXIT);
++}
++
++static const MemoryRegionOps sdm845_forbidden_ops = {
++    .read = sdm845_nomap_read,
++    .write = sdm845_nomap_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid.accepts = sdm845_forbidden_accepts,
++    .valid.unaligned = true,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 8,
++};
++
+ static void sdm845_create_nomap_windows(Sdm845LiteState *s)
+ {
+     for (int i = 0; i < ARRAY_SIZE(sdm845_nomap_windows); i++) {
+@@ -587,6 +627,35 @@ static void sdm845_create_scanout(Sdm845LiteState *s)
+                                 &s->autorefresh_reg);
+ }
+ 
++static void sdm845_create_regs(const char *name, hwaddr base, uint64_t size, uint32_t kind)
++{
++    DeviceState *dev = qdev_new(TYPE_SDM845_REGS);
++
++    qdev_prop_set_string(dev, "name", name);
++    qdev_prop_set_uint64(dev, "size", size);
++    qdev_prop_set_uint32(dev, "kind", kind);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
++}
++
++static void sdm845_create_stubs(Sdm845LiteState *s)
++{
++    sdm845_create_regs("gcc", 0x00100000, 0x1f0000, SDM845_REGS_GCC);
++    sdm845_create_regs("tlmm", 0x03400000, 0xc00000, SDM845_REGS_TLMM);
++    sdm845_create_regs("pdc", 0x0b220000, 0x30000, SDM845_REGS_PLAIN);
++    sdm845_create_regs("qupv3-wrap0", 0x008c0000, 0x6000, SDM845_REGS_QUP);
++    sdm845_create_regs("qupv3-wrap1", 0x00ac0000, 0x6000, SDM845_REGS_QUP);
++
++    for (int i = 0; i < ARRAY_SIZE(sdm845_forbidden); i++) {
++        const Sdm845NoMapRegion *r = &sdm845_forbidden[i];
++
++        memory_region_init_io(&s->forbidden[i], OBJECT(s), &sdm845_forbidden_ops, (void *)r,
++                              r->name, r->size);
++        memory_region_add_subregion_overlap(get_system_memory(), r->base,
++                                            &s->forbidden[i], 1);
++    }
++}
++
+ static void sdm845_create_console(DeviceState *gic)
+ {
+     DeviceState *dev = qdev_new(TYPE_QCOM_GENI_UART);
+@@ -672,6 +741,7 @@ static void sdm845_lite_init(MachineState *ms)
+     gic = sdm845_create_gic();
+     sdm845_create_console(gic);
+     sdm845_create_scanout(SDM845_LITE_MACHINE(ms));
++    sdm845_create_stubs(SDM845_LITE_MACHINE(ms));
+ 
+     /* Everything not modeled reads as zero, ignores writes and logs with -d unimp. */
+     create_unimplemented_device("sdm845-soc", 0, SDM845_ADDR_SPACE);
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 23265f6..d801f89 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -5,6 +5,7 @@ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugexit.c'))
+ system_ss.add(when: 'CONFIG_ISA_TESTDEV', if_true: files('pc-testdev.c'))
+ system_ss.add(when: 'CONFIG_PCI_TESTDEV', if_true: files('pci-testdev.c'))
+ system_ss.add(when: 'CONFIG_IOMMU_TESTDEV', if_true: files('iommu-testdev.c'))
++system_ss.add(when: 'CONFIG_SDM845_LITE', if_true: files('sdm845_regs.c'))
+ system_ss.add(when: 'CONFIG_UNIMP', if_true: files('unimp.c'))
+ system_ss.add(when: 'CONFIG_EMPTY_SLOT', if_true: files('empty_slot.c'))
+ system_ss.add(when: 'CONFIG_LED', if_true: files('led.c'))
+diff --git a/hw/misc/sdm845-gcc.h.inc b/hw/misc/sdm845-gcc.h.inc
+new file mode 100644
+index 0000000..f9640fb
+--- /dev/null
++++ b/hw/misc/sdm845-gcc.h.inc
+@@ -0,0 +1,201 @@
++/*
++ * Generated by dross/phone/qemu/gen_gcc.py from Linux's gcc-sdm845.c.
++ * 195 registers.
++ */
++static const Sdm845GccReg sdm845_gcc_regs[] = {
++    { 0x0, SDM845_GCC_PLL, 0x0, 0x0 },
++    { 0x414c, SDM845_GCC_BRANCH, 0x52004, 0x1 },
++    { 0x502c, SDM845_GCC_BRANCH, 0x502c, 0x1 },
++    { 0x5030, SDM845_GCC_BRANCH, 0x5030, 0x1 },
++    { 0xb004, SDM845_GCC_BRANCH, 0xb004, 0x1 },
++    { 0xb008, SDM845_GCC_BRANCH, 0xb008, 0x1 },
++    { 0xb00c, SDM845_GCC_BRANCH, 0xb00c, 0x1 },
++    { 0xb010, SDM845_GCC_BRANCH, 0xb010, 0x1 },
++    { 0xb014, SDM845_GCC_BRANCH, 0xb014, 0x1 },
++    { 0xb018, SDM845_GCC_BRANCH, 0xb018, 0x1 },
++    { 0xb01c, SDM845_GCC_BRANCH, 0xb01c, 0x1 },
++    { 0xb020, SDM845_GCC_BRANCH, 0xb020, 0x1 },
++    { 0xb024, SDM845_GCC_BRANCH, 0xb024, 0x1 },
++    { 0xb028, SDM845_GCC_BRANCH, 0xb028, 0x1 },
++    { 0xb02c, SDM845_GCC_BRANCH, 0xb02c, 0x1 },
++    { 0xb030, SDM845_GCC_BRANCH, 0xb030, 0x1 },
++    { 0xf004, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0xf008, SDM845_GCC_GDSC_CFG, 0xf004, 0x0 },
++    { 0xf00c, SDM845_GCC_BRANCH, 0xf00c, 0x1 },
++    { 0xf010, SDM845_GCC_BRANCH, 0xf010, 0x1 },
++    { 0xf014, SDM845_GCC_BRANCH, 0xf014, 0x1 },
++    { 0xf018, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0xf030, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0xf04c, SDM845_GCC_BRANCH, 0xf04c, 0x1 },
++    { 0xf050, SDM845_GCC_BRANCH, 0xf050, 0x1 },
++    { 0xf05c, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x10004, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x10008, SDM845_GCC_GDSC_CFG, 0x10004, 0x0 },
++    { 0x1000c, SDM845_GCC_BRANCH, 0x1000c, 0x1 },
++    { 0x10010, SDM845_GCC_BRANCH, 0x10010, 0x1 },
++    { 0x10014, SDM845_GCC_BRANCH, 0x10014, 0x1 },
++    { 0x10018, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x10030, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x1004c, SDM845_GCC_BRANCH, 0x1004c, 0x1 },
++    { 0x10050, SDM845_GCC_BRANCH, 0x10050, 0x1 },
++    { 0x1005c, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x13000, SDM845_GCC_PLL, 0x0, 0x0 },
++    { 0x14004, SDM845_GCC_BRANCH, 0x14004, 0x1 },
++    { 0x14008, SDM845_GCC_BRANCH, 0x14008, 0x1 },
++    { 0x1400c, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x16004, SDM845_GCC_BRANCH, 0x16004, 0x1 },
++    { 0x16008, SDM845_GCC_BRANCH, 0x16008, 0x1 },
++    { 0x1600c, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x17004, SDM845_GCC_BRANCH, 0x5200c, 0x40 },
++    { 0x17008, SDM845_GCC_BRANCH, 0x5200c, 0x80 },
++    { 0x17030, SDM845_GCC_BRANCH, 0x5200c, 0x400 },
++    { 0x17034, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x17160, SDM845_GCC_BRANCH, 0x5200c, 0x800 },
++    { 0x17164, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x17290, SDM845_GCC_BRANCH, 0x5200c, 0x1000 },
++    { 0x17294, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x173c0, SDM845_GCC_BRANCH, 0x5200c, 0x2000 },
++    { 0x173c4, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x174f0, SDM845_GCC_BRANCH, 0x5200c, 0x4000 },
++    { 0x174f4, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x17620, SDM845_GCC_BRANCH, 0x5200c, 0x8000 },
++    { 0x17624, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x17750, SDM845_GCC_BRANCH, 0x5200c, 0x10000 },
++    { 0x17754, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x17880, SDM845_GCC_BRANCH, 0x5200c, 0x20000 },
++    { 0x17884, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x1800c, SDM845_GCC_BRANCH, 0x5200c, 0x100000 },
++    { 0x18010, SDM845_GCC_BRANCH, 0x5200c, 0x200000 },
++    { 0x18014, SDM845_GCC_BRANCH, 0x5200c, 0x400000 },
++    { 0x18018, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x18144, SDM845_GCC_BRANCH, 0x5200c, 0x800000 },
++    { 0x18148, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x18274, SDM845_GCC_BRANCH, 0x5200c, 0x1000000 },
++    { 0x18278, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x183a4, SDM845_GCC_BRANCH, 0x5200c, 0x2000000 },
++    { 0x183a8, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x184d4, SDM845_GCC_BRANCH, 0x5200c, 0x4000000 },
++    { 0x184d8, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x18604, SDM845_GCC_BRANCH, 0x5200c, 0x8000000 },
++    { 0x18608, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x18734, SDM845_GCC_BRANCH, 0x5200c, 0x10000000 },
++    { 0x18738, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x18864, SDM845_GCC_BRANCH, 0x5200c, 0x20000000 },
++    { 0x18868, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x26004, SDM845_GCC_BRANCH, 0x26004, 0x1 },
++    { 0x26008, SDM845_GCC_BRANCH, 0x26008, 0x1 },
++    { 0x2600c, SDM845_GCC_BRANCH, 0x2600c, 0x1 },
++    { 0x26010, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x26028, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x33004, SDM845_GCC_BRANCH, 0x33004, 0x1 },
++    { 0x33008, SDM845_GCC_BRANCH, 0x33008, 0x1 },
++    { 0x3300c, SDM845_GCC_BRANCH, 0x3300c, 0x1 },
++    { 0x33010, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x34004, SDM845_GCC_BRANCH, 0x52004, 0x2000 },
++    { 0x36004, SDM845_GCC_BRANCH, 0x36004, 0x1 },
++    { 0x36008, SDM845_GCC_BRANCH, 0x36008, 0x1 },
++    { 0x3600c, SDM845_GCC_BRANCH, 0x3600c, 0x1 },
++    { 0x36010, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x38004, SDM845_GCC_BRANCH, 0x52004, 0x400 },
++    { 0x41004, SDM845_GCC_BRANCH, 0x52004, 0x20 },
++    { 0x41008, SDM845_GCC_BRANCH, 0x52004, 0x10 },
++    { 0x4100c, SDM845_GCC_BRANCH, 0x52004, 0x8 },
++    { 0x44038, SDM845_GCC_BRANCH, 0x44038, 0x1 },
++    { 0x47000, SDM845_GCC_BRANCH, 0x47000, 0x1 },
++    { 0x47008, SDM845_GCC_BRANCH, 0x47008, 0x1 },
++    { 0x48000, SDM845_GCC_BRANCH, 0x52004, 0x200000 },
++    { 0x48004, SDM845_GCC_BRANCH, 0x52004, 0x400000 },
++    { 0x48008, SDM845_GCC_BRANCH, 0x48008, 0x1 },
++    { 0x48014, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x4815c, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x48190, SDM845_GCC_BRANCH, 0x48190, 0x1 },
++    { 0x4b000, SDM845_GCC_BRANCH, 0x4b000, 0x1 },
++    { 0x4b004, SDM845_GCC_BRANCH, 0x4b004, 0x1 },
++    { 0x4b008, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x64000, SDM845_GCC_BRANCH, 0x64000, 0x1 },
++    { 0x64004, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x65000, SDM845_GCC_BRANCH, 0x65000, 0x1 },
++    { 0x65004, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x66000, SDM845_GCC_BRANCH, 0x66000, 0x1 },
++    { 0x66004, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x6a004, SDM845_GCC_BRANCH, 0x6a004, 0x1 },
++    { 0x6b004, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x6b008, SDM845_GCC_GDSC_CFG, 0x6b004, 0x0 },
++    { 0x6b00c, SDM845_GCC_BRANCH, 0x5200c, 0x20 },
++    { 0x6b010, SDM845_GCC_BRANCH, 0x5200c, 0x1 },
++    { 0x6b014, SDM845_GCC_BRANCH, 0x5200c, 0x2 },
++    { 0x6b018, SDM845_GCC_BRANCH, 0x5200c, 0x4 },
++    { 0x6b01c, SDM845_GCC_BRANCH, 0x5200c, 0x8 },
++    { 0x6b028, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x6f004, SDM845_GCC_BRANCH, 0x6f004, 0x1 },
++    { 0x6f014, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x6f02c, SDM845_GCC_BRANCH, 0x6f02c, 0x1 },
++    { 0x71004, SDM845_GCC_BRANCH, 0x71004, 0x1 },
++    { 0x7100c, SDM845_GCC_BRANCH, 0x7100c, 0x1 },
++    { 0x71018, SDM845_GCC_BRANCH, 0x71018, 0x1 },
++    { 0x75004, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x75008, SDM845_GCC_GDSC_CFG, 0x75004, 0x0 },
++    { 0x7500c, SDM845_GCC_BRANCH, 0x7500c, 0x1 },
++    { 0x75010, SDM845_GCC_BRANCH, 0x75010, 0x1 },
++    { 0x7501c, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x75054, SDM845_GCC_BRANCH, 0x75054, 0x1 },
++    { 0x75058, SDM845_GCC_BRANCH, 0x75058, 0x1 },
++    { 0x7505c, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x75074, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x7508c, SDM845_GCC_BRANCH, 0x7508c, 0x1 },
++    { 0x75090, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x76000, SDM845_GCC_PLL, 0x0, 0x0 },
++    { 0x77004, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x77008, SDM845_GCC_GDSC_CFG, 0x77004, 0x0 },
++    { 0x7700c, SDM845_GCC_BRANCH, 0x7700c, 0x1 },
++    { 0x77010, SDM845_GCC_BRANCH, 0x77010, 0x1 },
++    { 0x7701c, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x77054, SDM845_GCC_BRANCH, 0x77054, 0x1 },
++    { 0x77058, SDM845_GCC_BRANCH, 0x77058, 0x1 },
++    { 0x7705c, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x77074, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x7708c, SDM845_GCC_BRANCH, 0x7708c, 0x1 },
++    { 0x77090, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x7a004, SDM845_GCC_BRANCH, 0x7a004, 0x1 },
++    { 0x7a008, SDM845_GCC_BRANCH, 0x7a008, 0x1 },
++    { 0x7a00c, SDM845_GCC_BRANCH, 0x7a00c, 0x1 },
++    { 0x7a010, SDM845_GCC_BRANCH, 0x7a010, 0x1 },
++    { 0x7a014, SDM845_GCC_BRANCH, 0x7a014, 0x1 },
++    { 0x7a018, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x7a030, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x7a048, SDM845_GCC_BRANCH, 0x7a048, 0x1 },
++    { 0x7a04c, SDM845_GCC_BRANCH, 0x7a04c, 0x1 },
++    { 0x7a050, SDM845_GCC_BRANCH, 0x7a050, 0x1 },
++    { 0x7d030, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x7d034, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x7d038, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x7d03c, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x7d040, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x7d044, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x7d048, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x8201c, SDM845_GCC_BRANCH, 0x8201c, 0x1 },
++    { 0x82020, SDM845_GCC_BRANCH, 0x82020, 0x1 },
++    { 0x82024, SDM845_GCC_BRANCH, 0x82024, 0x1 },
++    { 0x82028, SDM845_GCC_BRANCH, 0x82028, 0x1 },
++    { 0x8a000, SDM845_GCC_BRANCH, 0x8a000, 0x1 },
++    { 0x8a004, SDM845_GCC_BRANCH, 0x8a004, 0x1 },
++    { 0x8a008, SDM845_GCC_BRANCH, 0x8a008, 0x1 },
++    { 0x8a150, SDM845_GCC_BRANCH, 0x8a150, 0x1 },
++    { 0x8a154, SDM845_GCC_BRANCH, 0x8a154, 0x1 },
++    { 0x8c000, SDM845_GCC_BRANCH, 0x8c000, 0x1 },
++    { 0x8c004, SDM845_GCC_BRANCH, 0x8c004, 0x1 },
++    { 0x8c008, SDM845_GCC_BRANCH, 0x8c008, 0x1 },
++    { 0x8c00c, SDM845_GCC_BRANCH, 0x8c00c, 0x1 },
++    { 0x8c010, SDM845_GCC_BRANCH, 0x8c010, 0x1 },
++    { 0x8c028, SDM845_GCC_BRANCH, 0x8c028, 0x1 },
++    { 0x8c02c, SDM845_GCC_BRANCH, 0x8c02c, 0x1 },
++    { 0x8d004, SDM845_GCC_GDSC, 0x0, 0x0 },
++    { 0x8d008, SDM845_GCC_GDSC_CFG, 0x8d004, 0x0 },
++    { 0x8d00c, SDM845_GCC_BRANCH, 0x52004, 0x2000000 },
++    { 0x8d010, SDM845_GCC_BRANCH, 0x52004, 0x4000000 },
++    { 0x8d014, SDM845_GCC_BRANCH, 0x52004, 0x8000000 },
++    { 0x8d018, SDM845_GCC_BRANCH, 0x52004, 0x10000000 },
++    { 0x8d01c, SDM845_GCC_BRANCH, 0x52004, 0x20000000 },
++    { 0x8d028, SDM845_GCC_RCG, 0x0, 0x0 },
++    { 0x90014, SDM845_GCC_BRANCH, 0x90014, 0x1 },
++};
+diff --git a/hw/misc/sdm845_regs.c b/hw/misc/sdm845_regs.c
+new file mode 100644
+index 0000000..11bbdf6
+--- /dev/null
++++ b/hw/misc/sdm845_regs.c
+@@ -0,0 +1,216 @@
++/*
++ * Register stubs for sdm845-lite: enough for software that polls GCC, TLMM, PDC and
++ * the QUP wrappers to carry on. Nothing here clocks or muxes anything. Registers
++ * read back what was written, and these few rules come from Linux's drivers:
++ *
++ *   GCC branch   CLK_OFF, bit 31, is clear while the enable or vote bit is set
++ *   GCC RCG      CMD_UPDATE, bit 0, clears at once, and CMD_ROOT_OFF is never set
++ *   GCC GDSC     PWR_ON, bit 31, and the CFG register's completion bits follow
++ *                SW_COLLAPSE, bit 0. Every GDSC starts off.
++ *   GCC PLL      always locked and active
++ *   TLMM         GPIO_IN follows GPIO_OUT for an output, and the pull for an input
++ *
++ * These are this driver-side reading, and the phone's handoff state is unknown.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "hw/misc/sdm845_regs.h"
++
++typedef enum {
++    SDM845_GCC_BRANCH,
++    SDM845_GCC_RCG,
++    SDM845_GCC_GDSC,
++    SDM845_GCC_GDSC_CFG,
++    SDM845_GCC_PLL,
++} Sdm845GccKind;
++
++typedef struct {
++    uint32_t offset;
++    Sdm845GccKind kind;
++    uint32_t reg;
++    uint32_t mask;
++} Sdm845GccReg;
++
++#include "sdm845-gcc.h.inc"
++
++#define CBCR_CLK_OFF            BIT(31)
++#define RCG_CMD_UPDATE          BIT(0)
++#define RCG_CMD_ROOT_OFF        BIT(31)
++#define GDSC_SW_COLLAPSE        BIT(0)
++#define GDSC_PWR_ON             BIT(31)
++#define GDSC_POWER_DOWN_COMPLETE BIT(15)
++#define GDSC_POWER_UP_COMPLETE  BIT(16)
++#define PLL_ACTIVE_FLAG         BIT(30)
++#define PLL_LOCK_DET            BIT(31)
++
++#define TLMM_REG_SIZE           0x1000
++#define TLMM_IO_REG             4
++#define TLMM_CFG_PULL_MASK      3
++#define TLMM_CFG_PULL_UP        3
++#define TLMM_CFG_OE             BIT(9)
++#define TLMM_IO_IN              BIT(0)
++#define TLMM_IO_OUT             BIT(1)
++
++#define QUP_HW_VER_REG          4
++/* Version 1.0. An assumption: no 845 has been read. Linux halves its rate from 2.5. */
++#define QUP_HW_VER              0x10000000
++
++static const Sdm845GccReg *sdm845_gcc_find(uint32_t offset)
++{
++    size_t lo = 0, hi = ARRAY_SIZE(sdm845_gcc_regs);
++
++    while (lo < hi) {
++        size_t mid = (lo + hi) / 2;
++
++        if (sdm845_gcc_regs[mid].offset == offset) {
++            return &sdm845_gcc_regs[mid];
++        }
++        if (sdm845_gcc_regs[mid].offset < offset) {
++            lo = mid + 1;
++        } else {
++            hi = mid;
++        }
++    }
++    return NULL;
++}
++
++/* The register as stored, or as reset left it. Registers stay sparse: TLMM spans 12 MiB. */
++static uint32_t sdm845_regs_stored(Sdm845RegsState *s, uint32_t offset)
++{
++    gpointer value;
++
++    if (g_hash_table_lookup_extended(s->regs, GUINT_TO_POINTER(offset), NULL, &value)) {
++        return GPOINTER_TO_UINT(value);
++    }
++    if (s->kind == SDM845_REGS_GCC) {
++        const Sdm845GccReg *reg = sdm845_gcc_find(offset);
++
++        return reg && reg->kind == SDM845_GCC_GDSC ? GDSC_SW_COLLAPSE : 0;
++    }
++    if (s->kind == SDM845_REGS_QUP && offset == QUP_HW_VER_REG) {
++        return QUP_HW_VER;
++    }
++    return 0;
++}
++
++static uint32_t sdm845_gcc_read(Sdm845RegsState *s, uint32_t offset, uint32_t value)
++{
++    const Sdm845GccReg *reg = sdm845_gcc_find(offset);
++
++    if (!reg) {
++        return value;
++    }
++    switch (reg->kind) {
++    case SDM845_GCC_BRANCH:
++        value &= ~CBCR_CLK_OFF;
++        return sdm845_regs_stored(s, reg->reg) & reg->mask ? value : value | CBCR_CLK_OFF;
++    case SDM845_GCC_RCG:
++        return value & ~(RCG_CMD_UPDATE | RCG_CMD_ROOT_OFF);
++    case SDM845_GCC_GDSC:
++        value &= ~GDSC_PWR_ON;
++        return value & GDSC_SW_COLLAPSE ? value : value | GDSC_PWR_ON;
++    case SDM845_GCC_GDSC_CFG:
++        value &= ~(GDSC_POWER_UP_COMPLETE | GDSC_POWER_DOWN_COMPLETE);
++        return value | (sdm845_regs_stored(s, reg->reg) & GDSC_SW_COLLAPSE ?
++                        GDSC_POWER_DOWN_COMPLETE : GDSC_POWER_UP_COMPLETE);
++    case SDM845_GCC_PLL:
++        return value | PLL_ACTIVE_FLAG | PLL_LOCK_DET;
++    }
++    g_assert_not_reached();
++}
++
++static uint32_t sdm845_tlmm_read(Sdm845RegsState *s, uint32_t offset, uint32_t value)
++{
++    uint32_t cfg;
++    bool in;
++
++    if (offset % TLMM_REG_SIZE != TLMM_IO_REG) {
++        return value;
++    }
++    cfg = sdm845_regs_stored(s, offset - TLMM_IO_REG);
++    in = cfg & TLMM_CFG_OE ? value & TLMM_IO_OUT
++                           : (cfg & TLMM_CFG_PULL_MASK) == TLMM_CFG_PULL_UP;
++    return (value & ~TLMM_IO_IN) | (in ? TLMM_IO_IN : 0);
++}
++
++static uint64_t sdm845_regs_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Sdm845RegsState *s = opaque;
++    uint32_t value = sdm845_regs_stored(s, addr);
++
++    switch (s->kind) {
++    case SDM845_REGS_GCC:
++        return sdm845_gcc_read(s, addr, value);
++    case SDM845_REGS_TLMM:
++        return sdm845_tlmm_read(s, addr, value);
++    default:
++        return value;
++    }
++}
++
++static void sdm845_regs_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Sdm845RegsState *s = opaque;
++
++    g_hash_table_insert(s->regs, GUINT_TO_POINTER((uint32_t)addr),
++                        GUINT_TO_POINTER((uint32_t)value));
++}
++
++static const MemoryRegionOps sdm845_regs_ops = {
++    .read = sdm845_regs_read,
++    .write = sdm845_regs_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void sdm845_regs_reset_hold(Object *obj, ResetType type)
++{
++    g_hash_table_remove_all(SDM845_REGS(obj)->regs);
++}
++
++static void sdm845_regs_realize(DeviceState *dev, Error **errp)
++{
++    Sdm845RegsState *s = SDM845_REGS(dev);
++
++    s->regs = g_hash_table_new(g_direct_hash, g_direct_equal);
++    memory_region_init_io(&s->iomem, OBJECT(dev), &sdm845_regs_ops, s, s->name, s->size);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++}
++
++static const Property sdm845_regs_properties[] = {
++    DEFINE_PROP_STRING("name", Sdm845RegsState, name),
++    DEFINE_PROP_UINT64("size", Sdm845RegsState, size, 0),
++    DEFINE_PROP_UINT32("kind", Sdm845RegsState, kind, SDM845_REGS_PLAIN),
++};
++
++static void sdm845_regs_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = sdm845_regs_realize;
++    device_class_set_props(dc, sdm845_regs_properties);
++    rc->phases.hold = sdm845_regs_reset_hold;
++}
++
++static const TypeInfo sdm845_regs_info = {
++    .name = TYPE_SDM845_REGS,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Sdm845RegsState),
++    .class_init = sdm845_regs_class_init,
++};
++
++static void sdm845_regs_register_types(void)
++{
++    type_register_static(&sdm845_regs_info);
++}
++
++type_init(sdm845_regs_register_types)
+diff --git a/include/hw/misc/sdm845_regs.h b/include/hw/misc/sdm845_regs.h
+new file mode 100644
+index 0000000..c8c171b
+--- /dev/null
++++ b/include/hw/misc/sdm845_regs.h
+@@ -0,0 +1,33 @@
++/*
++ * Register stubs for sdm845-lite.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_SDM845_REGS_H
++#define HW_MISC_SDM845_REGS_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_SDM845_REGS "sdm845-regs"
++OBJECT_DECLARE_SIMPLE_TYPE(Sdm845RegsState, SDM845_REGS)
++
++enum {
++    SDM845_REGS_PLAIN,
++    SDM845_REGS_GCC,
++    SDM845_REGS_TLMM,
++    SDM845_REGS_QUP,
++};
++
++struct Sdm845RegsState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    GHashTable *regs;
++    char *name;
++    uint64_t size;
++    uint32_t kind;
++};
++
++#endif
