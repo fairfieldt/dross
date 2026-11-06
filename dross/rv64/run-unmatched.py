@@ -38,6 +38,14 @@ MAX_INITRD = 64 * 1024 * 1024
 RESUME_MONITOR = "init; targets riscv.cpu0; resume; shutdown"
 
 
+def marker_received(output, marker):
+    # The CRC result's "==> " contains the prompt as a substring. Wait for
+    # an actual line-start prompt so a split UART read cannot truncate its CRC.
+    if marker == b"=> ":
+        return re.search(rb"(?:^|[\r\n])=> ", output) is not None
+    return marker in output
+
+
 def read_payload(path, maximum, label):
     info = path.stat()
     if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= maximum:
@@ -211,7 +219,7 @@ def main():
                             write(b"Z"); sent = 2
                     if any(f in output for f in (b"panic:", b"panic on cpu", b"halted (failure)")):
                         raise RuntimeError("native failure; partial UART transcript retained")
-                    if marker in output: return output
+                    if marker_received(output, marker): return output
                 raise TimeoutError(f"waiting for {marker!r}; transcript retained")
 
             def command(text):
@@ -246,7 +254,9 @@ def main():
             print("Fresh per-boot entropy installed in RAM DTB.", flush=True)
             result = command(f"crc32 0x84000000 {len(payload):x}")
             crc = re.search(rb"==>\s*([0-9a-fA-F]{8})", result)
-            if not crc or int(crc[1], 16) != binascii.crc32(payload) & 0xffffffff:
+            if not crc:
+                raise RuntimeError("RAM payload CRC32 response incomplete; not booting")
+            if int(crc[1], 16) != binascii.crc32(payload) & 0xffffffff:
                 raise RuntimeError("RAM payload CRC32 mismatch; not booting")
             print(f"RAM image verified; SHA256 {hashlib.sha256(payload).hexdigest()}", flush=True)
             if bundle is not None:

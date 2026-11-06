@@ -35,6 +35,19 @@ def bundle(names=(b'init',)):
 
 
 class BootHandoffTests(unittest.TestCase):
+    def test_split_crc_arrow_is_not_a_bootloader_prompt(self):
+        output = bytearray(b"crc32 for 84000000 ... 842d334f ==> ")
+        self.assertFalse(RUN.marker_received(output, b"=> "))
+        output.extend(b"7")
+        self.assertFalse(RUN.marker_received(output, b"=> "))
+        output.extend(b"03bee44\r\n")
+        self.assertFalse(RUN.marker_received(output, b"=> "))
+        output.extend(b"=> ")
+        self.assertTrue(RUN.marker_received(output, b"=> "))
+        self.assertTrue(RUN.marker_received(b"=> ", b"=> "))
+        self.assertFalse(RUN.marker_received(b"==> 703bee44", b"=> "))
+        self.assertTrue(RUN.marker_received(b"prefix PASS suffix", b"PASS"))
+
     def test_boot_commands_preserve_existing_no_initrd_and_use_hex_raw_size(self):
         self.assertEqual(RUN.boot_command().encode() + b'\r', b'booti 0x84000000 - 0x88000000\r')
         self.assertEqual(RUN.boot_command(741376), 'booti 0x84000000 0x90000000:b5000 0x88000000')
