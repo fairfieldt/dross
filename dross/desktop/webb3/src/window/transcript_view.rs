@@ -293,6 +293,7 @@ pub(super) struct TranscriptView {
     enlarged: Option<OpenDialog>,
     /// Words of a send that was taken back, for the message box.
     restored: Option<String>,
+    find_was_closed: bool,
 }
 
 /// Asks for the pictures of an item that haven't been asked for yet, unless they wouldn't fit.
@@ -340,6 +341,7 @@ impl TranscriptView {
             places: BTreeMap::new(),
             enlarged: None,
             restored: None,
+            find_was_closed: false,
         }
     }
 
@@ -356,6 +358,11 @@ impl TranscriptView {
     /// The commands of the open session, newest first.
     pub(super) fn commands(&self) -> &[Command] {
         self.thread.as_ref().map_or(&[], |t| &t.commands)
+    }
+
+    /// Whether Find has just closed, once, so that the keyboard can go back where it was.
+    pub(super) fn take_find_closed(&mut self) -> bool {
+        core::mem::take(&mut self.find_was_closed)
     }
 
     /// Words of a send taken back, once, for the message box.
@@ -625,6 +632,8 @@ impl TranscriptView {
                     shared.ask(Request::Api(Api::WebbDisplay));
                 }
             }
+            // Its card goes when the list says it's gone.
+            News::Answer(Answer::Done(Api::AnswerInbox { .. })) => shared.refresh(),
             News::ApiFailed { call, status: _, why } => self.call_failed(ui, shared, call, why),
             _ => {}
         }
@@ -1550,6 +1559,7 @@ impl TranscriptView {
     }
 
     fn find_closed<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
+        self.find_was_closed = true;
         let Some(thread) = &mut self.thread else { return };
         let was = thread.find_hit.take();
         let section = was.and_then(|id| thread.at(&id)).and_then(|at| thread.section_of(at, ui.intl(), shared.now(), None));

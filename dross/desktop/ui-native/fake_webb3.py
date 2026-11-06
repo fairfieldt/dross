@@ -303,7 +303,7 @@ class Server(ThreadingHTTPServer):
         self.writing.set()
         for at in range(0, len(REPLY), 8):
             self.say('delta', {'session': TASK, 'stream': 's', 'kind': 'text', 'text': REPLY[at:at + 8], 'off': at})
-            time.sleep(0.1)
+            time.sleep(0.3)
         seq = len(self.items) + 1
         reply = {'id': f'i{seq}', 'ord': seq, 'seq': seq, 'kind': 'agentMessage', 'status': 'completed', 'streamId': 's',
                  'content': [{'type': 'text', 'text': REPLY}]}

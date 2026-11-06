@@ -1,5 +1,5 @@
 //! The one place that uses `List`. A section says what its rows are; this turns them into what the control shows.
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use crate::route::Route;
 use oscar_ui::{Backend, Id, Ui, widgets::{List, ListRow}};
 
@@ -25,20 +25,26 @@ impl Row {
     }
 }
 
-/// Shows a section's rows. The row of the place that's open is the selected one. A row is known by where it leads, or
-/// a heading by its words, and rows that come out the same stay apart by their place.
+/// Shows a section's rows. The row of the place that's open is the selected one. A row is known by where it leads, or a
+/// heading by its words, and the same place twice by how many times it has come up, as a tree can show a task twice.
 pub(super) fn show_rows<B: Backend>(ui: &mut Ui<B>, list: Id<List>, rows: &[Row], open: &Route) {
-    let key = |at: usize, row: &Row| match &row.route {
-        Some(route) => format!("{}#{at}", route.to_hash()),
-        None => format!("heading {}", row.title),
-    };
-    let selected = rows.iter().enumerate().find(|(_, row)| row.route.as_ref() == Some(open)).map(|(at, row)| key(at, row));
+    let mut seen = BTreeMap::new();
+    let keys: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let key = row.route.as_ref().map_or_else(|| format!("heading {}", row.title), Route::to_hash);
+            let times: &mut usize = seen.entry(key.clone()).or_default();
+            *times += 1;
+            if *times == 1 { key } else { format!("{key} {times}") }
+        })
+        .collect();
+    let selected = rows.iter().position(|row| row.route.as_ref() == Some(open)).map(|at| keys[at].clone());
     let shown = rows
         .iter()
-        .enumerate()
-        .map(|(at, row)| match &row.route {
-            Some(_) => ListRow::item(key(at, row), row.title.clone()).detail(row.detail.clone()).depth(row.depth as u8),
-            None => ListRow::heading(key(at, row), row.title.clone()),
+        .zip(keys)
+        .map(|(row, key)| match &row.route {
+            Some(_) => ListRow::item(key, row.title.clone()).detail(row.detail.clone()).depth(row.depth as u8),
+            None => ListRow::heading(key, row.title.clone()),
         })
         .collect();
     ui.update(list, |list, cx| {

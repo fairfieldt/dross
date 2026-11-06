@@ -55,12 +55,14 @@ impl Stream {
             if d_end <= end {
                 return false;
             }
-            if off < end {
-                let keep = byte_at(&self.text, off - start);
-                self.text.truncate(keep);
+            if off == end {
+                self.text.push_str(text);
+                self.length = d_end - start;
+            } else {
+                self.text.truncate(byte_at(&self.text, off - start));
+                self.text.push_str(text);
+                self.length = units(&self.text);
             }
-            self.text.push_str(text);
-            self.length = d_end - start;
             return true;
         }
         if off < start && d_end >= start {
