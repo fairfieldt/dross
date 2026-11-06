@@ -1441,8 +1441,8 @@ fn fonts() -> oscar_text::TextSystem {
     system.register(Box::leak(bytes.into_boxed_slice()));
     system
 }
-fn opened_in(locale: &str) -> (Ui<Headless>, App) {
-    let options = UiOptions { width: WIDTH, height: HEIGHT, scale: 1, text: fonts(), intl: Intl::new(&[locale]) };
+fn opened_in(locale: &str, width: u32, height: u32) -> (Ui<Headless>, App) {
+    let options = UiOptions { width, height, scale: 1, text: fonts(), intl: Intl::new(&[locale]) };
     let mut ui = Ui::open(Headless::default(), options).unwrap();
     let mut app = App::build(&mut ui, random);
     app.set_clock(clock_now);
@@ -1474,7 +1474,7 @@ fn the_section_in_three_languages() {
         ]
     };
     for locale in ["en", "en-XA", "ar-XB"] {
-        let (mut ui, mut app) = opened_in(locale);
+        let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
         app.go(&mut ui, Route::Files(None));
         pump(&mut ui, &mut app);
         app.news(&mut ui, listed(vec![], false, true));
@@ -1543,5 +1543,30 @@ fn the_section_in_three_languages() {
         app.news(&mut ui, News::Answer(Answer::File(shared_file("f5", "fuse-readings.md", json!({"bytes": 44})))));
         pump(&mut ui, &mut app);
         write_png(&ui, &format!("{locale}-card"));
+
+        // In the smallest window there is, the list and what's open in it take turns.
+        let (mut ui, mut app) = opened_in(locale, oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT);
+        app.go(&mut ui, Route::Files(None));
+        pump(&mut ui, &mut app);
+        app.news(&mut ui, listed(files(), true, true));
+        pump(&mut ui, &mut app);
+        write_png(&ui, &format!("{locale}-small-list"));
+        app.go(&mut ui, Route::Files(Some("f5".into())));
+        pump(&mut ui, &mut app);
+        app.news(&mut ui, News::FileStart { id: "f5".into(), bytes: Some(b"# Fuse readings\n\nAll **fine**.\n\n- One\n- Two\n".to_vec()) });
+        pump(&mut ui, &mut app);
+        write_png(&ui, &format!("{locale}-small-page"));
+        let download = ui.intl().format(&m::files_download());
+        click(&mut ui, &download);
+        pump(&mut ui, &mut app);
+        let mut window = saving_window(&mut ui, &mut app, vec![]);
+        let save = window.describe().into_iter().find(|info| info.role == Role::Button).unwrap();
+        window.invoke(save.id, Action::Activate);
+        assert!(!run_window(&mut ui, &mut app, &mut window));
+        let id = the_download(&app.take_requests()).id;
+        pump(&mut ui, &mut app);
+        app.news(&mut ui, News::Downloading { id, done: 3 << 20, total: Some(12 << 20) });
+        pump(&mut ui, &mut app);
+        write_png(&ui, &format!("{locale}-small-saving"));
     }
 }
