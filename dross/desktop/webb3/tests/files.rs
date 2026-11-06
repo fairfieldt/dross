@@ -299,7 +299,7 @@ fn the_type_narrows_the_list_on_the_server() {
 #[test]
 fn searching_waits_for_a_pause_in_typing() {
     let (mut ui, mut app) = section(vec![], false);
-    let field = ui.find(Role::TextField, "Search").unwrap().id;
+    let field = ui.find(Role::TextField, "Search files").unwrap().id;
     ui.focus(field);
     type_text(&mut ui, "re");
     assert!(!asks(&pump(&mut ui, &mut app), |call| matches!(call, Api::Files { .. })));
@@ -314,7 +314,7 @@ fn searching_waits_for_a_pause_in_typing() {
 #[test]
 fn escape_clears_the_search() {
     let (mut ui, mut app) = section(vec![], false);
-    let field = ui.find(Role::TextField, "Search").unwrap().id;
+    let field = ui.find(Role::TextField, "Search files").unwrap().id;
     ui.focus(field);
     type_text(&mut ui, "rep");
     pump(&mut ui, &mut app);
@@ -328,7 +328,7 @@ fn the_shortcut_finds_in_the_list() {
     let (mut ui, mut app) = section(vec![row("f1", "a.png", json!({}))], false);
     press_with(&mut ui, Key::Character('f'), Mods::CTRL);
     pump(&mut ui, &mut app);
-    let field = ui.find(Role::TextField, "Search").unwrap().id;
+    let field = ui.find(Role::TextField, "Search files").unwrap().id;
     assert!(ui.focus_within(field));
 }
 
@@ -397,7 +397,7 @@ fn the_search_and_type_stay_for_coming_back() {
     app.news(&mut ui, listed(vec![], false, true));
     app.go(&mut ui, Route::Tasks);
     pump(&mut ui, &mut app);
-    assert!(!shown(&mut ui, Role::TextField, "Search"), "its controls go with it");
+    assert!(!shown(&mut ui, Role::TextField, "Search files"), "its controls go with it");
     app.go(&mut ui, Route::Files(None));
     let asked = pump(&mut ui, &mut app);
     assert!(asks(&asked, |call| matches!(call, Api::Files { kind, .. } if kind == "image")), "{asked:?}");
