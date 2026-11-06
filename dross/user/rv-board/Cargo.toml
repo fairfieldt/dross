@@ -1,0 +1,13 @@
+[package]
+name = "rv-board"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[[bin]]
+name = "rv-board"
+test = false
+bench = false
+[dependencies]
+dross-rt = { path = "../rt", features = ["runtime"] }
+rv-storage = { path = "../rv-storage" }
+dross-abi = { path = "../../abi" }
