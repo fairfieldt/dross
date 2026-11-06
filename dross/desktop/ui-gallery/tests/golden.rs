@@ -189,7 +189,10 @@ impl Stage {
         self.pointer(at, true);
     }
     fn key(&mut self, key: Key, mods: u8) {
-        self.ui.input(Input::Key { key, mods: Mods(mods) });
+        match key {
+            Key::Character(c) if mods == 0 => self.ui.type_text(c.encode_utf8(&mut [0; 4])),
+            _ => self.ui.input(Input::press(key, Mods(mods))),
+        }
     }
     /// Leaves the pointer on a control until its tooltip shows.
     fn rest_on(&mut self, id: impl Into<AnyId>) {

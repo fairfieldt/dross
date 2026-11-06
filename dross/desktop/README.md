@@ -24,7 +24,8 @@ terminal to type. Ctrl-Tab moves between the terminal and the controls; Tab and
 Shift-Tab move between controls and on to the terminal, and Enter or Space activates a
 button. Alt-Tab cycles windows when more than one connection is provisioned. Page
 Up/Down, the Older/Newer buttons, the wheel and the scrollbar move through terminal
-history.
+history. `%layout=` on `oscar-session` names the keyboard layouts (`us`, `us-intl`, `ar`), separated by
+commas, and Super-Shift-Space goes to the next.
 
 Trash supports `help`, `echo`, `clear`, `history`, `pwd`, `cd`, `ls`, `cat`, and
 `exit`, single and double quotes, backslash escaping, cursor editing, and 64 commands
@@ -178,6 +179,7 @@ fonts/fetch.sh
 cargo test --workspace
 text-native/test-qemu.py
 ui-native/test-qemu.py
+ui-native/test-qemu.py --keyboard  # types through the USB seat on each layout, with the test composer
 ui-native/test-qemu.py --chat
 ui-native/test-qemu.py --trash  # Trash's commands, controls and history, then exit
 ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_UNIX_MODULES

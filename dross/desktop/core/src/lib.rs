@@ -4,7 +4,10 @@
 extern crate alloc;
 
 pub mod canvas;
+pub mod composer;
 pub mod hid;
+pub mod keyboard;
+pub mod layouts;
 pub mod protocol;
 pub mod server;
 pub mod shell;

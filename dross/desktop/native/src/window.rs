@@ -3,12 +3,18 @@
 use alloc::{string::String, vec, vec::Vec};
 use dross_rt::{Error, Handle, sys};
 use oscar_desktop::canvas::Rect;
-use oscar_desktop::protocol::{Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, Message, Packet};
+use oscar_desktop::protocol::{
+    Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, Message, Packet, Preedit, TextState,
+};
 
 const OPEN_TIMEOUT_MS: u64 = 30_000;
 
 pub enum Event {
     Input(Input),
+    /// The user typed this.
+    Text(String),
+    /// What the user is composing is now this.
+    Preedit(Preedit),
     Focus(bool),
     Close,
     /// The user chose this size. The next frame must cover all of it.
@@ -270,6 +276,13 @@ impl Window {
         .map_err(|_| Error::InvalidArgs)?;
         sys::channel_write(self.channel, &packet, &[])
     }
+    /// Says what the focused control wants from the keyboard.
+    pub fn set_text_state(&mut self, state: TextState) -> Result<(), Error> {
+        let packet = Packet::new(self.serial, self.id, Message::TextState(state))
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
+    }
     /// Moves to the surface of a `Configure`. A frame in flight on the old one still finishes.
     fn take_surface(&mut self, memory: Handle, width: u32, height: u32) -> Result<(), Error> {
         let (at, size) = map_surface(memory, width, height)?;
@@ -328,6 +341,8 @@ impl Window {
                 None
             }
             Message::Input(input) => Some(Event::Input(input)),
+            Message::Text(text) => Some(Event::Text(text)),
+            Message::Preedit(preedit) => Some(Event::Preedit(preedit)),
             Message::Focus(f) => Some(Event::Focus(f)),
             Message::CloseRequested | Message::Closed => Some(Event::Close),
             _ => return Err(Error::InvalidArgs),

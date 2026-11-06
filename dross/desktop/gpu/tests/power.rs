@@ -241,7 +241,7 @@ fn same_clients_scene_focus_and_terminal_parser_survive_display_recreation() {
     let notes = create(&mut output.server, 12, "Notes");
     let shell = create(&mut output.server, 44, "Terminal");
     let mut texture = Canvas::new(200, 120).unwrap();
-    terminal.draw(&mut texture, Rect::new(0, 0, 200, 120), true);
+    texture.fill(Rect::new(0, 0, 200, 120), 0x202020);
     output
         .server
         .present_shared(44, shell, 2, |pixels| {
@@ -282,7 +282,7 @@ fn same_clients_scene_focus_and_terminal_parser_survive_display_recreation() {
         0xc65d5d,
         "partial ANSI state was retained"
     );
-    terminal.draw(&mut texture, Rect::new(0, 0, 200, 120), true);
+    texture.fill(Rect::new(0, 0, 200, 120), 0x404040);
     let done = output
         .server
         .present_shared(44, shell, 9, |pixels| {
@@ -304,10 +304,7 @@ fn same_clients_scene_focus_and_terminal_parser_survive_display_recreation() {
             .iter()
             .all(|d| !matches!(d.packet.message, Message::Error(_)))
     );
-    let input = output.server.input(Input::Key {
-        key: Key::Character('x'),
-        mods: Mods(0),
-    });
+    let input = output.server.input(Input::press(Key::Character('x'), Mods(0)));
     assert!(
         input
             .iter()

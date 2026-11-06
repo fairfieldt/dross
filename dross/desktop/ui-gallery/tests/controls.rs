@@ -48,7 +48,10 @@ fn open(locale: &str) -> Ui<Headless> {
     Ui::open(Headless::default(), options).unwrap()
 }
 fn key(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key { key, mods: Mods::default() });
+    match key {
+        Key::Character(c) => ui.type_text(c.encode_utf8(&mut [0; 4])),
+        _ => ui.input(Input::press(key, Mods::default())),
+    }
 }
 fn drain(ui: &mut Ui<Headless>) -> Vec<Event> {
     let mut out = Vec::new();
@@ -1206,7 +1209,7 @@ fn control_tab_leaves_what_takes_tab_for_itself() {
     ui.focus(takes);
     key(&mut ui, Key::Tab);
     assert_eq!(ui.describe().into_iter().find(|i| i.focused).unwrap().id, takes, "Tab stays");
-    ui.input(Input::Key { key: Key::Tab, mods: Mods(Mods::CTRL) });
+    ui.input(Input::press(Key::Tab, Mods(Mods::CTRL)));
     assert_eq!(ui.describe().into_iter().find(|i| i.focused).unwrap().id, next, "Ctrl-Tab goes");
 }
 

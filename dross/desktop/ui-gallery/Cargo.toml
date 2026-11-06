@@ -14,4 +14,5 @@ oscar-text = { path = "../text" }
 oscar-msgc = { path = "../msgc" }
 
 [dev-dependencies]
+oscar-desktop = { path = "../core" }
 png = "0.17"
