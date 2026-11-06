@@ -112,6 +112,10 @@ pub(super) struct NewTask {
     /// What the shown settings came from, to notice when the machine says something else.
     showing_offer: Option<AgentModels>,
     hosts: Vec<String>,
+    /// The machine last used, until it's been seen whether it can be used.
+    wanted_machine: Option<String>,
+    /// Whether the note says what's wrong with the machines.
+    machines_note: bool,
 
     /// Recent folders, for the machine chosen.
     recent: Vec<String>,
@@ -260,6 +264,8 @@ impl NewTask {
             place_key: String::new(),
             showing_offer: None,
             hosts: Vec::new(),
+            wanted_machine: None,
+            machines_note: false,
             recent: Vec::new(),
             editing: false,
             gesture: 0,
@@ -284,6 +290,7 @@ impl NewTask {
         self.loaded = true;
         self.editor.open(ui, shared, PROMPT);
         if let Some(options) = shared.store.pref(OPTIONS) {
+            self.wanted_machine = options.get("machine").and_then(Value::as_str).map(str::to_string);
             if let Some(places) = options.get("places").and_then(Value::as_object) {
                 self.places = places.iter().map(|(key, place)| (key.clone(), Place::parse(place))).collect();
             }
@@ -300,11 +307,10 @@ impl NewTask {
 
     pub(super) fn show<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         self.showing = true;
-        let saved_machine = (!self.loaded).then_some(()).and_then(|()| shared.store.pref(OPTIONS)).and_then(|options| options.get("machine")).and_then(Value::as_str).map(str::to_string);
         if !self.loaded {
             self.load(ui, shared);
         }
-        self.show_machines(ui, shared, saved_machine.as_deref());
+        self.show_machines(ui, shared);
         ui.focus(self.editor.input);
         // A start that hasn't settled is looked for, after going elsewhere or a restart. Only ever by reading.
         if self.saved.is_some() && self.waiting == Waiting::Nothing && self.read_at.is_none() {
@@ -313,9 +319,10 @@ impl NewTask {
         self.update(ui, shared);
     }
 
-    pub(super) fn hide(&mut self) {
+    pub(super) fn hide<B: Backend>(&mut self, ui: &mut Ui<B>) {
         self.showing = false;
         self.opening = None;
+        self.dismiss(ui);
     }
 
     pub(super) fn wake_at(&self) -> Option<u64> {
@@ -387,7 +394,7 @@ impl NewTask {
     }
 
     /// The machines that can be chosen: not hidden ones or VMs. Those offline show, but can't be chosen.
-    fn show_machines<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, wanted: Option<&str>) {
+    fn show_machines<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         // Nothing moves while a start is settling.
         if self.saved.is_some() && self.machine.has_choices() {
             return;
@@ -406,28 +413,39 @@ impl NewTask {
         }
         let had = self.machine.chosen().map(str::to_string);
         let first = rows.iter().find(|row| row.enabled).map(|row| row.id.clone());
-        let usable = |id: &str| rows.iter().any(|row| row.id == id && row.enabled);
+        let any_usable = first.is_some();
+        // One chosen stays chosen, even if it can't be used for now. If it's gone, that's for the user to say.
         let keep = had.clone().filter(|id| rows.iter().any(|row| row.id == *id));
-        let choose = keep.or_else(|| wanted.filter(|id| usable(id)).map(str::to_string)).or_else(|| if had.is_some() { None } else { first });
+        let wanted = self.wanted_machine.clone().filter(|id| rows.iter().any(|row| row.id == *id && row.enabled));
+        let choose = keep.or(wanted).or(if had.is_some() { None } else { first });
         self.machine.fill(ui, rows, choose.as_deref());
-        match (&had, &choose) {
-            (old, Some(new)) if old.as_ref() != Some(new) => self.machine_changed(ui, shared),
-            (Some(_), None) => {
-                self.say(ui, m::new_task_choose_machine());
+        if choose.is_some() {
+            self.wanted_machine = None;
+        }
+        if choose != had {
+            if choose.is_some() {
+                self.machine_changed(ui, shared);
+            } else {
                 self.remember_place(ui);
                 self.place_key.clear();
                 ui.update(self.folder, |field, cx| field.set_text(cx, ""));
-            }
-            _ => {}
-        }
-        if !self.machine.has_choices() || !shared.machines.iter().any(|machine| machine.online) && !self.is_vm() {
-            if self.started.is_none() && self.saved.is_none() {
-                self.say(ui, m::new_task_no_machines());
             }
         } else if self.offered(shared) != self.showing_offer.as_ref() {
             // What it offers has changed, or come.
             self.remember_place(ui);
             self.show_settings(ui, shared);
+        }
+        // A start's own words come first.
+        if self.saved.is_none() && self.started.is_none() {
+            if !any_usable {
+                self.say(ui, m::new_task_no_machines());
+                self.machines_note = true;
+            } else if choose.is_none() {
+                self.say(ui, m::new_task_choose_machine());
+                self.machines_note = true;
+            } else if core::mem::take(&mut self.machines_note) {
+                self.say_nothing(ui);
+            }
         }
     }
 
@@ -641,7 +659,6 @@ impl NewTask {
             Event::RowActivated(id, row) if id == self.suggestions => self.choose_suggestion(ui, shared, row),
             Event::RowChosen(id, row) if id == self.machine.select => {
                 let chosen = self.machine.id_of(row).map(str::to_string);
-                self.remember_place(ui);
                 self.machine.choose(ui, chosen.as_deref());
                 self.say_nothing(ui);
                 self.machine_changed(ui, shared);
@@ -800,13 +817,14 @@ impl NewTask {
         }
         match news {
             News::Lists { .. } if self.showing => {
-                self.show_machines(ui, shared, None);
+                self.show_machines(ui, shared);
                 self.update(ui, shared);
             }
             News::Answer(Answer::VmHosts(hosts)) => {
                 self.hosts = hosts.clone();
                 if self.showing {
-                    self.show_machines(ui, shared, None);
+                    self.show_machines(ui, shared);
+                    self.update(ui, shared);
                 }
             }
             News::Folders(machine, folders) if self.machine.chosen() == Some(machine) => {
@@ -850,7 +868,9 @@ impl NewTask {
             }
             News::ApiFailed { call: Api::StartSession(_), status, why } if self.waiting == Waiting::Post => self.post_failed(ui, shared, *status, why),
             News::ApiFailed { call: Api::StartRequest(_), status, why } if self.waiting == Waiting::Lookup => self.lookup_failed(ui, shared, *status, why),
-            News::ApiFailed { call: Api::Command(_), status, .. } if matches!(self.waiting, Waiting::Read(_)) => self.read_failed(ui, shared, *status),
+            News::ApiFailed { call: Api::Command(id), status, .. } if matches!(self.waiting, Waiting::Read(_)) && self.tracker.as_ref().is_some_and(|tracker| tracker.command.id == *id) => {
+                self.read_failed(ui, shared, *status);
+            }
             News::ApiFailed { call: Api::RetryClaudeAuth { .. }, why, .. } if self.waiting == Waiting::Retry => {
                 self.waiting = Waiting::Nothing;
                 self.say(ui, m::new_task_sign_in_failed(why.as_str()));
@@ -942,6 +962,8 @@ impl NewTask {
             let why = tracker.command.error.clone().filter(|why| !why.is_empty());
             self.read_at = None;
             self.release(shared);
+            // The server keeps a failed start by its id, so another try needs a new one.
+            self.last = None;
             match why {
                 Some(why) => self.say(ui, m::composer_problem(why.as_str())),
                 None => self.say(ui, m::new_task_not_started()),
@@ -956,9 +978,7 @@ impl NewTask {
             });
         } else if self.waiting == Waiting::Nothing {
             self.read_at = Some(ui.backend().now() + FOLLOW_EVERY);
-            if !self.restored {
-                self.say(ui, m::new_task_starting());
-            }
+            self.say(ui, m::new_task_starting());
         }
         self.update(ui, shared);
     }
@@ -1046,7 +1066,8 @@ impl NewTask {
     fn lookup_failed<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, status: Option<u16>, why: &str) {
         self.waiting = Waiting::Nothing;
         if status == Some(404) {
-            // The server never had it. The same request again keeps its id, in case it's only late.
+            // The server never had it. The same request again keeps its id, in case it's only late. Windows waits here, but
+            // a form locked for good is no use to anyone.
             self.release(shared);
             self.say(ui, m::new_task_not_started());
         } else if is_transient(status) {

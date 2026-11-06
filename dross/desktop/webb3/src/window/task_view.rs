@@ -134,10 +134,7 @@ impl TaskPage {
             return true;
         }
         if self.composer.handle(ui, shared, event) {
-            // What's been sent shows at the end, so that's where to look.
-            if self.composer.take_sent().is_some() {
-                ui.update(self.scroll, |scroll, cx| scroll.scroll_to(cx, u32::MAX));
-            }
+            self.look_at_sent(ui);
             return true;
         }
         match event {
@@ -151,6 +148,15 @@ impl TaskPage {
             _ => return false,
         }
         true
+    }
+
+    /// What's just been sent shows at the end, so that's where to look.
+    fn look_at_sent<B: Backend>(&mut self, ui: &mut Ui<B>) {
+        while let Some(sent) = self.composer.take_sent() {
+            if self.open_id() == Some(sent.session.as_str()) {
+                ui.update(self.scroll, |scroll, cx| scroll.scroll_to(cx, u32::MAX));
+            }
+        }
     }
 
     fn activated<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: AnyId) -> bool {
@@ -209,6 +215,7 @@ impl TaskPage {
     /// What everyone hears.
     pub(super) fn news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: &News) {
         self.composer.news(ui, shared, news);
+        self.look_at_sent(ui);
         match news {
             News::Lists { .. } => {
                 self.update_open_task(ui, shared);

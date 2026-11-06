@@ -785,6 +785,41 @@ fn a_file_is_chosen_and_looked_at_and_shows_with_its_size() {
 }
 
 #[test]
+fn a_picture_opens_large_and_a_text_file_opens_to_read() {
+    let (mut ui, mut app) = a_task();
+    app.news(&mut ui, attached("a", "a.png", "image/png", 2048, true));
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Open");
+    pump(&mut ui, &mut app);
+    let window = ui.dialog_window().expect("a window over it");
+    window.frame().unwrap();
+    assert!(window.find(Role::Image, "a.png").is_some());
+    let close = window.find(Role::Button, "Close").unwrap();
+    window.invoke(close.id, Action::Activate);
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Remove a.png");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, attached("a", "b.txt", "text/plain", 5, false));
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Open");
+    let requests = pump(&mut ui, &mut app);
+    assert_eq!(requests, vec![Request::ReadText { owner: "a".into(), path: "b.txt".into() }]);
+    app.news(&mut ui, News::TextRead { owner: "a".into(), path: "b.txt".into(), text: "words".into() });
+    let window = ui.dialog_window().expect("a window over it");
+    window.frame().unwrap();
+    assert_eq!(window.find(Role::TextField, "b.txt").unwrap().value, "words");
+}
+
+#[test]
+fn a_file_with_nothing_to_show_has_no_open_button() {
+    let (mut ui, mut app) = a_task();
+    app.news(&mut ui, attached("a", "b.pdf", "application/pdf", 5, false));
+    pump(&mut ui, &mut app);
+    assert!(has_label(&mut ui, "b.pdf"));
+    assert!(!shown(&mut ui, Role::Button, "Open"));
+}
+
+#[test]
 fn a_file_too_large_or_gone_says_so_and_a_message_has_a_limit() {
     let (mut ui, mut app) = a_task();
     app.news(&mut ui, News::AttachFailed { owner: "a".into(), path: "big.bin".into(), problem: FileProblem::TooLarge });
@@ -1034,6 +1069,7 @@ fn with_nothing_online_it_says_what_to_do() {
     let requests = pump(&mut ui, &mut app);
     assert!(requests.contains(&Request::Folders("m1".into())));
     assert_eq!(chosen(&mut ui, "Machine"), "one");
+    assert!(!has_label(&mut ui, "No machines are online. Connect a machine to start a task."));
 }
 
 #[test]
@@ -1291,6 +1327,9 @@ fn a_definite_failure_ends_a_start_with_what_the_server_said() {
         assert!(has_label(&mut ui, "Fixture refusal"), "{state}");
         assert!(enabled(&mut ui, "Start"));
         assert_eq!(wait(&mut ui, &mut app, 2000), vec![]);
+        // The server keeps that by its id, so another try is a new one.
+        click(&mut ui, "Start");
+        assert_ne!(started_request(&pump(&mut ui, &mut app)).client_id, new.client_id);
     }
 }
 
@@ -1457,6 +1496,24 @@ fn a_paste_in_a_new_task_folds_too_and_its_range_goes_with_the_prompt() {
 }
 
 #[test]
+fn a_machine_list_that_comes_after_the_page_still_finds_the_last_machine() {
+    let files = Files::default();
+    let (mut ui, mut app) = opened_on(&files);
+    app.news(&mut ui, lists(vec![], vec![machine("m1", "one"), machine("m2", "two")]));
+    app.go(&mut ui, Route::NewTask);
+    pump(&mut ui, &mut app);
+    choose(&mut ui, "Machine", "two");
+    pump(&mut ui, &mut app);
+    app.finish();
+    let (mut ui, mut app) = opened_on(&files);
+    app.go(&mut ui, Route::NewTask);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, lists(vec![], vec![machine("m1", "one"), machine("m2", "two")]));
+    pump(&mut ui, &mut app);
+    assert_eq!(chosen(&mut ui, "Machine"), "two");
+}
+
+#[test]
 fn the_form_and_its_settings_come_back_per_machine() {
     let files = Files::default();
     let machines = || vec![machine("m1", "one"), machine("m2", "two")];
@@ -1486,8 +1543,8 @@ fn the_form_and_its_settings_come_back_per_machine() {
     assert_eq!(field(&mut ui, "Folder"), "");
 }
 
-// Pictures, to look at: `target/webb3-shots`. Each locale shows what's hard to see in the others: `en-XA` what's cut off
-// or hardcoded, and `ar-XB` what doesn't mirror.
+// Pictures, to look at: `cargo test -p oscar-webb3 --test composer -- --ignored pictures`, then `target/webb3-shots`. Each
+// locale shows what's hard to see in the others: `en-XA` what's cut off or hardcoded, and `ar-XB` what doesn't mirror.
 
 fn write_png(ui: &mut Ui<Headless>, name: &str) {
     ui.frame().unwrap();
@@ -1514,6 +1571,7 @@ fn say(ui: &Ui<Headless>, message: Msg) -> String {
 }
 
 #[test]
+#[ignore = "it writes pictures for a person to look at"]
 fn pictures_of_the_message_box_and_new_task() {
     for (locale, size) in [("en", (WIDTH, HEIGHT)), ("en-XA", (WIDTH, HEIGHT)), ("ar-XB", (WIDTH, HEIGHT)), ("en", (oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT))] {
         let tag = if size.0 == WIDTH { locale.to_string() } else { format!("{locale}-small") };

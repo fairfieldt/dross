@@ -376,16 +376,13 @@ impl Editor {
         Some(json!({"pastes": pastes, "files": files, "pending": self.pending}))
     }
 
-    /// Saves the draft: the words always, and the rest only if that's changed, as pastes can be long.
+    /// Saves the draft as it stands.
     pub(super) fn save<B: Backend>(&mut self, ui: &Ui<B>, shared: &mut Shared) {
         let Some(key) = self.key.clone() else { return };
         let text = self.text(ui);
         shared.store.set_draft(&key, &text);
-        let present: Vec<String> = pastes::present(&text, &self.pastes).into_iter().map(|paste| paste.id).collect();
-        if present != self.saved_pastes {
-            self.saved_pastes = present;
-            self.save_parts(ui, shared);
-        }
+        self.saved_pastes = pastes::present(&text, &self.pastes).into_iter().map(|paste| paste.id).collect();
+        self.save_parts(ui, shared);
     }
     fn save_parts<B: Backend>(&mut self, ui: &Ui<B>, shared: &mut Shared) {
         if let Some(key) = &self.key {
@@ -430,7 +427,6 @@ impl Editor {
         }
         self.files.splice(0..0, files);
         self.save(ui, shared);
-        self.save_parts(ui, shared);
         self.show_parts(ui);
     }
 
@@ -548,12 +544,17 @@ impl Editor {
 
     /// The words changed.
     fn edited<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
-        let was: Vec<String> = self.chips.iter().map(|chip| chip.paste.id.clone()).collect();
-        let now: Vec<String> = pastes::present(&self.text(ui), &self.pastes).into_iter().map(|paste| paste.id).collect();
-        if was != now {
+        let text = self.text(ui);
+        let now: Vec<String> = pastes::present(&text, &self.pastes).into_iter().map(|paste| paste.id).collect();
+        if self.chips.iter().map(|chip| &chip.paste.id).ne(now.iter()) {
             self.show_parts(ui);
         }
-        self.save(ui, shared);
+        let Some(key) = self.key.clone() else { return };
+        shared.store.set_draft(&key, &text);
+        if now != self.saved_pastes {
+            self.saved_pastes = now;
+            self.save_parts(ui, shared);
+        }
     }
 
     fn remove_file<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, at: usize) {
@@ -823,6 +824,8 @@ pub(super) struct Composer {
     configured: Option<String>,
     /// What went wrong last, until something else happens.
     problem: Option<Msg>,
+    /// Whether there was anything to send when last looked at.
+    had_content: bool,
     sent: VecDeque<Sent>,
 }
 
@@ -883,6 +886,7 @@ impl Composer {
             configuring: None,
             configured: None,
             problem: None,
+            had_content: false,
             sent: VecDeque::new(),
         }
     }
@@ -969,6 +973,7 @@ impl Composer {
         self.editor.set_locked(ui, on_its_way);
         self.editor.show_progress(ui, uploading);
         let has_words = self.editor.has_content(ui);
+        self.had_content = has_words;
         let reading = self.editor.reading(shared);
         let running = session.state == "running";
         let show_stop = running && !on_its_way && !reading && !has_words;
@@ -1170,10 +1175,15 @@ impl Composer {
 
     pub(super) fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
         if self.editor.handle(ui, shared, event) {
-            if matches!(event, Event::Changed(_) | Event::Pasted(_)) {
-                self.problem = None;
+            // Typing changes little of what shows, and comes often.
+            let has_content = self.editor.has_content(ui);
+            let typing = matches!(event, Event::Changed(_));
+            if !typing || has_content != self.had_content || self.problem.is_some() {
+                if typing || matches!(event, Event::Pasted(_)) {
+                    self.problem = None;
+                }
+                self.refresh(ui, shared);
             }
-            self.refresh(ui, shared);
             return true;
         }
         match event {
@@ -1253,12 +1263,10 @@ impl Composer {
                     self.refresh(ui, shared);
                 }
             }
-            News::ApiFailed { call: Api::Configure { client_id, .. }, why, .. } => {
-                if self.configuring.as_ref().is_some_and(|(id, _)| id == client_id) {
-                    self.configuring = None;
-                    self.problem = Some(m::composer_not_changed_because(why.as_str()));
-                    self.refresh(ui, shared);
-                }
+            News::ApiFailed { call: Api::Configure { client_id, .. }, why, .. } if self.configuring.as_ref().is_some_and(|(id, _)| id == client_id) => {
+                self.configuring = None;
+                self.problem = Some(m::composer_not_changed_because(why.as_str()));
+                self.refresh(ui, shared);
             }
             _ => {}
         }

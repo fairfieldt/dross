@@ -543,7 +543,7 @@ impl App {
         self.route = route.clone();
         self.places.insert(section, route.clone());
         if !matches!(route, Route::NewTask) {
-            self.new_task.hide();
+            self.new_task.hide(ui);
         }
         // First, as a control can only take focus once its page is showing.
         let page = self.page_of(&route);

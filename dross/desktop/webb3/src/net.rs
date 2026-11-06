@@ -322,12 +322,6 @@ fn first_step(request: Request) -> Option<(Job, Step)> {
     })
 }
 
-/// What's next for a request.
-enum Next {
-    Done,
-    Then(Job, Step),
-}
-
 fn lists_news(all: &[Value]) -> News {
     News::Lists {
         sessions: rows(&all[0], "sessions").iter().filter_map(Session::parse).collect(),
@@ -338,12 +332,13 @@ fn lists_news(all: &[Value]) -> News {
 }
 
 /// Takes the answer to a job's step. An error here is for the caller to report.
-fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send + Sync)) -> Result<Next, Error> {
+/// It says what's next for the request, if anything is.
+fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send + Sync)) -> Result<Option<(Job, Step)>, Error> {
     match job {
         Job::Lists(mut all) => {
             all.push(answer?);
             if let Some(path) = LISTS.get(all.len() - 1) {
-                return Ok(Next::Then(Job::Lists(all), get(path.to_string())));
+                return Ok(Some((Job::Lists(all), get(path.to_string()))));
             }
             tell(lists_news(&all));
         }
@@ -402,7 +397,7 @@ fn answered(job: Job, answer: Result<Value, Error>, tell: &(dyn Fn(News) + Send 
             }
         },
     }
-    Ok(Next::Done)
+    Ok(None)
 }
 
 /// Where a picture is. The server's `GET /api/blobs/{sha256}`.
@@ -732,9 +727,9 @@ impl<C: Connector + Clone> Core<C> {
             _ => Value::Null,
         });
         match answered(job, answer, &*self.tell) {
-            Ok(Next::Done) => {}
-            Ok(Next::Then(job, step)) => {
-                self.job = Some((job, step));
+            Ok(None) => {}
+            Ok(next) => {
+                self.job = next;
                 self.step_at = Some(0);
             }
             Err(e) if e.unauthorized() => (self.tell)(News::SignedOut),
