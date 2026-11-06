@@ -217,7 +217,7 @@ and semantics.
 | `Slider` | Value goes with reading direction |
 | `ProgressBar` | Determinate and indeterminate |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
-| `List` | Virtualized; single and multiple selection; type-ahead |
+| `List` | Flat rows with kinds, depth, marks, trailing text, badges, colored detail and tooltips, which a program replaces whenever it likes. Keys say which row is which, so selection, scroll position and shaping follow them. Only rows that show are shaped. Type-ahead. Multiple selection isn't built |
 | `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons |
 | `Menu`, `MenuBar`, context menu | Popups; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |

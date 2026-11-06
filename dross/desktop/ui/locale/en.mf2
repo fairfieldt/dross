@@ -2,6 +2,7 @@
 scroll = {{Scroll}}
 copy = {{Copy}}
 copied = {{Copied}}
+count = {{{$count :number}}}
 file_name = {{File name:}}
 open_file = {{Open}}
 save_file = {{Save}}

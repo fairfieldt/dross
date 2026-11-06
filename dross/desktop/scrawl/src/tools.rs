@@ -252,6 +252,7 @@ impl Scrawl {
                 }
             }
             Event::Submitted(id) if id == spelling.field => self.spelling_replace(ui, window, spelling),
+            Event::RowActivated(id, _) if id == spelling.list => self.spelling_replace(ui, window, spelling),
             Event::Activated(id) if id == spelling.replace => self.spelling_replace(ui, window, spelling),
             Event::Activated(id) if id == spelling.skip => {
                 let after = spelling.found.as_ref().map(|found| self.place_after(found));
@@ -315,10 +316,13 @@ impl Scrawl {
         });
         spelling.offered = found.as_ref().map_or(Vec::new(), |f| self.dictionary.suggest(&f.word));
         let first = spelling.offered.first().cloned();
-        let rows = spelling.offered.iter().map(|choice| ListRow::new(choice.clone(), "")).collect();
-        window.update(spelling.list, |list, _| {
-            list.set_rows(rows);
-            list.select(first.is_some().then_some(0));
+        let rows = spelling.offered.iter().map(|choice| ListRow::item(choice.clone(), choice.clone())).collect();
+        window.update(spelling.list, |list, cx| {
+            list.set_rows(cx, rows);
+            match &first {
+                Some(first) => list.select_key(first),
+                None => list.clear_selection(),
+            }
         });
         let start = first.or_else(|| found.as_ref().map(|f| f.word.clone())).unwrap_or_default();
         window.update(spelling.field, |f, cx| {

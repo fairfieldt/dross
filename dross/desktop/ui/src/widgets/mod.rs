@@ -22,7 +22,7 @@ pub use document::{Activated, Block, BlockRow, Cell, Document, Section, THUMB_HE
 pub use flex::{Align, Column, Row};
 pub use frame::Frame;
 pub use label::{Label, Text};
-pub use list::{List, ListRow};
+pub use list::{List, ListRow, Mark, RichLine, RowKind};
 pub use menu::{MenuBar, MenuEntry, MenuItem, open_context_menu};
 pub use picture::{Picture, fit};
 pub use rich_editor::{Place, RichBlock, RichColors, RichContent, RichEdit, RichEditor, Sheet};

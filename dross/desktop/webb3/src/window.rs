@@ -530,9 +530,9 @@ impl App {
             News::Replied => self.close_page(ui),
             News::Folders(machine, folders) => {
                 if self.new_machine.as_deref() == Some(&machine) {
-                    let rows = folders.iter().map(|f| ListRow::new(f.clone(), "")).collect();
+                    let rows = folders.iter().map(|f| ListRow::item(f.clone(), f.clone())).collect();
                     self.folders = folders;
-                    ui.update(self.folder_list, |list, _| list.set_rows(rows));
+                    ui.update(self.folder_list, |list, cx| list.set_rows(cx, rows));
                 }
             }
             News::Started(session) => {
@@ -583,7 +583,7 @@ impl App {
                             Lifecycle::Stopped => m::stopped(),
                             Lifecycle::Done => m::done(),
                         };
-                        rows.push(ListRow::heading(ui.intl().format(&name)));
+                        rows.push(ListRow::heading(format!("group {:?}", session.lifecycle), ui.intl().format(&name)));
                         targets.push(Target::Heading);
                     }
                     let detail = match (session.machine.as_str(), session.project.as_str()) {
@@ -591,19 +591,19 @@ impl App {
                         (machine, project) => format!("{machine} · {project}"),
                     };
                     let unread = if session.reviewed { "" } else { "• " };
-                    rows.push(ListRow::new(format!("{unread}{}", session.label()), detail));
+                    rows.push(ListRow::item(session.id.clone(), format!("{unread}{}", session.label())).detail(detail));
                     targets.push(Target::Task(session.id.clone()));
                 }
             }
             View::Inbox => {
                 for permission in &self.permissions {
                     let title = ui.intl().format(&m::permission(permission.tool.as_str()));
-                    rows.push(ListRow::new(title, permission.detail.clone()));
+                    rows.push(ListRow::item(format!("permission {}", permission.session), title).detail(permission.detail.clone()));
                     targets.push(Target::Permission(permission.session.clone()));
                 }
                 for item in &self.inbox {
                     let unread = if item.seen { "" } else { "• " };
-                    rows.push(ListRow::new(format!("{unread}{}", first_line(&item.text)), item.from.clone()));
+                    rows.push(ListRow::item(format!("item {}", item.id), format!("{unread}{}", first_line(&item.text))).detail(item.from.clone()));
                     targets.push(Target::Item(item.id.clone()));
                 }
             }
@@ -613,11 +613,14 @@ impl App {
             (_, Some(item)) => Some(Target::Item(item.clone())),
             _ => None,
         };
-        let selected = open.and_then(|o| targets.iter().position(|t| *t == o));
+        let selected = open.and_then(|o| targets.iter().position(|t| *t == o)).map(|at| rows[at].key.clone());
         self.targets = targets;
-        ui.update(self.list, |list, _| {
-            list.set_rows(rows);
-            list.select(selected);
+        ui.update(self.list, |list, cx| {
+            list.set_rows(cx, rows);
+            match &selected {
+                Some(key) => list.select_key(key),
+                None => list.clear_selection(),
+            }
         });
     }
 
@@ -1015,27 +1018,33 @@ impl App {
 
     fn show_machines<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let online: Vec<&Machine> = self.machines.iter().filter(|m| m.online).collect();
-        let rows = online.iter().map(|m| ListRow::new(m.name.clone(), "")).collect();
+        let rows = online.iter().map(|m| ListRow::item(m.id.clone(), m.name.clone())).collect();
         self.machine_ids = online.iter().map(|m| m.id.clone()).collect();
-        let selected = self.new_machine.as_ref().and_then(|id| self.machine_ids.iter().position(|m| m == id));
-        ui.update(self.machine_list, |list, _| {
-            list.set_rows(rows);
-            list.select(selected);
+        let selected = self.new_machine.clone();
+        ui.update(self.machine_list, |list, cx| {
+            list.set_rows(cx, rows);
+            match &selected {
+                Some(key) => list.select_key(key),
+                None => list.clear_selection(),
+            }
         });
     }
 
     fn choose_machine<B: Backend>(&mut self, ui: &mut Ui<B>, row: usize) {
         let Some(id) = self.machine_ids.get(row).cloned() else { return };
         let harnesses = self.machines.iter().find(|m| m.id == id).map_or(Vec::new(), |m| m.harnesses.clone());
-        let rows = harnesses.iter().map(|h| ListRow::new(h.clone(), "")).collect();
-        self.new_harness = harnesses.first().cloned();
+        let rows = harnesses.iter().map(|h| ListRow::item(h.clone(), h.clone())).collect();
+        let first = harnesses.first().cloned();
+        self.new_harness = first.clone();
         self.harnesses = harnesses;
-        ui.update(self.harness_list, |list, _| {
-            list.set_rows(rows);
-            list.select(Some(0));
+        ui.update(self.harness_list, |list, cx| {
+            list.set_rows(cx, rows);
+            if let Some(first) = &first {
+                list.select_key(first);
+            }
         });
         self.folders.clear();
-        ui.update(self.folder_list, |list, _| list.set_rows(Vec::new()));
+        ui.update(self.folder_list, |list, cx| list.set_rows(cx, Vec::new()));
         self.requests.push(Request::Folders(id.clone()));
         self.new_machine = Some(id);
         self.update_start(ui);

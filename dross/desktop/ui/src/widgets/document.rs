@@ -879,7 +879,8 @@ impl Document {
         if let Some(open) = block.row.as_ref().and_then(|r| r.open) {
             let at = if rtl { x + laid.room as i32 + 3 } else { x - CHEVRON as i32 + 2 };
             let line = layout.height_of(1).div_ceil(scale) as i32;
-            chevron(cx, at, y + line / 2, open, rtl);
+            let ink = cx.theme().disabled_ink;
+            chevron(cx, at, y + line / 2, open, rtl, ink);
         }
         if let Some(canvas) = &laid.scaled {
             let (w, h) = (canvas.width().div_ceil(scale), canvas.height().div_ceil(scale));
@@ -971,8 +972,7 @@ fn reuse(previous: Laidout, into: &mut Laidout) {
 }
 
 /// A small triangle, pointing along the line or, open, down.
-fn chevron(cx: &mut PaintCx, x: i32, middle: i32, open: bool, rtl: bool) {
-    let ink = cx.theme().disabled_ink;
+pub(super) fn chevron(cx: &mut PaintCx, x: i32, middle: i32, open: bool, rtl: bool, ink: u32) {
     for i in 0..5i32 {
         let rect = if open {
             Rect::new(x + i, middle - 2 + i, (9 - i * 2) as u32, 1)

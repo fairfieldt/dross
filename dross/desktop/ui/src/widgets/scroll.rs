@@ -60,6 +60,12 @@ impl Scroll {
             self.anchor = cx.child_anchor_at(child, self.offset);
         }
     }
+    /// The same, for a child that knows the place itself, because it's the one changing.
+    pub(crate) fn hold_at(&mut self, anchor: Anchor) {
+        if self.anchor.is_none() && self.offset != 0 {
+            self.anchor = Some(anchor);
+        }
+    }
     fn max_offset(&self) -> u32 {
         self.content.saturating_sub(self.view)
     }

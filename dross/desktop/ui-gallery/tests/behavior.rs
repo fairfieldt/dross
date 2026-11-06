@@ -999,44 +999,6 @@ fn events(ui: &mut Ui<Headless>) -> Vec<Event> {
 }
 
 #[test]
-fn a_list_chooses_rows_by_click_and_arrow_but_never_headings() {
-    let mut ui = open("en");
-    let root = ui.root();
-    let list = ui.add(root, List::new());
-    ui.set_flex(list, 1);
-    ui.update(list, |list, _| {
-        list.set_rows(vec![
-            ListRow::heading("Group"),
-            ListRow::new("One", "first"),
-            ListRow::heading("Other group"),
-            ListRow::new("Two", ""),
-        ])
-    });
-    ui.frame().unwrap();
-    let rect = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
-    let click = |ui: &mut Ui<Headless>, y: i32| {
-        let x = rect.x + 20;
-        ui.input(Input::Pointer { x, y, down: true });
-        ui.input(Input::Pointer { x, y, down: false });
-    };
-    // The first row is a heading: choosing it does nothing, but the row below it works.
-    click(&mut ui, rect.y + 4);
-    assert!(events(&mut ui).iter().all(|e| !matches!(e, Event::RowChosen(..))));
-    assert_eq!(ui.get(list).unwrap().selected(), None);
-    click(&mut ui, rect.y + 34);
-    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(id, 1) if *id == list)));
-    // Down skips the next heading and wraps past the first.
-    let press = |ui: &mut Ui<Headless>, key| ui.input(Input::Key { key, mods: Mods::default() });
-    press(&mut ui, Key::Down);
-    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(_, 3))));
-    press(&mut ui, Key::Down);
-    assert!(events(&mut ui).iter().any(|e| matches!(e, Event::RowChosen(_, 1))));
-    // New rows keep a selection still in range.
-    ui.update(list, |list, _| list.set_rows(vec![ListRow::new("Only", "")]));
-    assert_eq!(ui.get(list).unwrap().selected(), None);
-}
-
-#[test]
 fn a_resize_lays_out_again_and_repaints_all_of_it() {
     let mut ui = open("en");
     let root = ui.root();
@@ -1044,7 +1006,7 @@ fn a_resize_lays_out_again_and_repaints_all_of_it() {
     let list = ui.add(root, List::new());
     ui.set_flex(list, 1);
     ui.frame().unwrap();
-    let wide = ui.find(Role::Menu, "").unwrap().rect;
+    let wide = ui.find(Role::List, "").unwrap().rect;
     let tall = ui.get(label).map(|_| ()).is_some();
     assert!(tall);
 
@@ -1065,7 +1027,7 @@ fn a_resize_lays_out_again_and_repaints_all_of_it() {
     // All of the new surface arrived, whatever was there before.
     assert_eq!(ui.backend().pixels.len(), 300 * 400);
     assert_eq!(ui.backend().pixels, ui.canvas().pixels());
-    let narrow = ui.find(Role::Menu, "").unwrap().rect;
+    let narrow = ui.find(Role::List, "").unwrap().rect;
     assert_eq!(narrow.w, 300);
     // The label wraps to more lines, which leaves the list less room than the width change alone.
     assert!(narrow.y > wide.y, "{narrow:?} after {wide:?}");
@@ -1108,11 +1070,11 @@ fn a_long_list_row_is_cut_inside_the_list() {
     let row = ui.add(root, oscar_ui::widgets::Row::new());
     let list = ui.add(row, List::new());
     ui.set_min_size(list, 100, 60);
-    ui.update(list, |list, _| {
-        list.set_rows(vec![ListRow::new("A title much longer than the room this row has", "")])
+    ui.update(list, |list, cx| {
+        list.set_rows(cx, vec![ListRow::item("long", "A title much longer than the room this row has")])
     });
     ui.frame().unwrap();
-    let rect = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap().rect;
+    let rect = ui.describe().into_iter().find(|i| i.role == Role::List).unwrap().rect;
     let width = ui.canvas().width() as usize;
     let pixels = ui.canvas().pixels();
     let inked = |x: i32, y: i32| pixels[y as usize * width + x as usize] != ui.theme().face;

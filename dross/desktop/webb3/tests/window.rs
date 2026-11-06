@@ -114,7 +114,7 @@ fn type_text(ui: &mut Ui<Headless>, text: &str) {
     }
 }
 fn menu_with(ui: &mut Ui<Headless>, row: &str) -> oscar_ui::AnyId {
-    ui.describe().into_iter().find(|i| i.role == Role::Menu && i.name.lines().any(|l| l == row)).expect(row).id
+    ui.describe().into_iter().find(|i| i.role == Role::List && i.items.iter().any(|item| item.name == row)).expect(row).id
 }
 fn click(ui: &mut Ui<Headless>, name: &str) {
     let button = ui.find(Role::Button, name).unwrap_or_else(|| panic!("no button {name}"));
@@ -141,9 +141,9 @@ fn tasks_are_grouped_and_a_bad_row_is_skipped() {
         ),
     );
     ui.frame().unwrap();
-    let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.name.contains("First")).unwrap().name;
+    let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.items.iter().any(|item| item.name.contains("First"))).unwrap();
     let want = ["Waiting on you", "#3 Third", "#2 Second", "Done", "#1 First"];
-    let got: Vec<&str> = list.lines().collect();
+    let got: Vec<&str> = list.items.iter().map(|item| item.name.as_str()).collect();
     assert_eq!(got, want);
 }
 
@@ -537,7 +537,7 @@ fn at_its_smallest_the_window_still_shows_its_buttons_and_list() {
         .push_back(BackendEvent::Resize { width: MIN_WIDTH, height: MIN_HEIGHT });
     pump(&mut ui, &mut app);
     let new_task = ui.find(Role::Button, "New task").unwrap().rect;
-    let list = ui.describe().into_iter().find(|i| i.role == Role::Menu && i.rect.w != 0).unwrap().rect;
+    let list = ui.describe().into_iter().find(|i| i.role == Role::List && i.rect.w != 0).unwrap().rect;
     // The list has a scroll bar beside it, as wide as the frame's remainder.
     assert!(new_task.x + new_task.w as i32 <= list.x + list.w as i32 + 24, "{new_task:?} in {list:?}");
     let send = ui.find(Role::Button, "Send").unwrap().rect;

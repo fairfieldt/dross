@@ -1453,7 +1453,7 @@ impl Scrawl {
                 self.sync_selection(ui);
                 self.sync_status(ui);
             }
-            Event::ContextMenu { id, x, y } if id == self.page => self.context_menu(ui, x, y),
+            Event::ContextMenu { id, x, y, .. } if id == self.page => self.context_menu(ui, x, y),
             Event::RowChosen(id, index) => self.chose(ui, id, index),
             Event::Activated(id) => {
                 if let Some(command) = self.tools.iter().find(|t| id == t.id).map(|t| t.command) {

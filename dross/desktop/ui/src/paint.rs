@@ -109,7 +109,10 @@ impl PaintCx<'_> {
             self.fill(Rect::new(x, rect.y, 1, 1), ink);
             self.fill(Rect::new(x, bottom, 1, 1), ink);
         }
-        for y in (rect.y..=bottom).step_by(2) {
+        // Only what's being drawn, since a long list's ring is far taller than its view.
+        let shown = self.visible_heights();
+        let first = rect.y + (shown.start - rect.y).max(0) / 2 * 2;
+        for y in (first..=bottom.min(shown.end)).step_by(2) {
             self.fill(Rect::new(rect.x, y, 1, 1), ink);
             self.fill(Rect::new(right, y, 1, 1), ink);
         }
