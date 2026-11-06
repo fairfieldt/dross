@@ -22,14 +22,14 @@ impl DevicePage {
         let keyboard = group(ui, page.body, Some(m::settings_device_keyboard()));
         let keys = ui.add(keyboard, Grid::new(2).gap(6));
         let list = [
-            ("Alt+Left", m::settings_device_back()),
-            ("Alt+Right", m::settings_device_forward()),
-            ("Enter", m::settings_device_send()),
-            ("Shift+Enter", m::settings_device_new_line()),
-            ("Page Up, Page Down", m::settings_device_scroll()),
+            (m::settings_key_back(), m::settings_device_back()),
+            (m::settings_key_forward(), m::settings_device_forward()),
+            (m::settings_key_send(), m::settings_device_send()),
+            (m::settings_key_new_line(), m::settings_device_new_line()),
+            (m::settings_key_scroll(), m::settings_device_scroll()),
         ];
         for (key, what) in list {
-            ui.add(keys, Label::plain(key));
+            ui.add(keys, Label::new(key));
             ui.add(keys, Label::new(what).color(QUIET));
         }
         Self { server }

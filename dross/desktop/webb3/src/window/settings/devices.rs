@@ -53,6 +53,8 @@ pub(super) struct Devices {
     edited: bool,
     /// What's been asked and not answered, in order, as the network thread answers in order.
     asked: VecDeque<Asked>,
+    /// Whether the page is still saying it's loading.
+    loading: bool,
     removing: Option<(OpenDialog, String)>,
     back: FocusBack,
 }
@@ -124,6 +126,7 @@ impl Devices {
             settings: None,
             edited: false,
             asked: VecDeque::new(),
+            loading: false,
             removing: None,
             back: FocusBack::default(),
         }
@@ -131,6 +134,7 @@ impl Devices {
 
     pub(super) fn show<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         if self.settings.is_none() {
+            self.loading = true;
             self.page.say(ui, m::settings_loading());
         }
         self.load(shared);
@@ -291,7 +295,7 @@ impl Devices {
             }
             News::Answer(Answer::Notify(settings)) => {
                 let asked = self.asked.pop_front();
-                if self.settings.is_none() {
+                if core::mem::take(&mut self.loading) {
                     self.page.quiet(ui);
                 }
                 self.settings = Some(settings.clone());
@@ -310,6 +314,7 @@ impl Devices {
             }
             News::ApiFailed { call: Api::Notify | Api::SetNotify(_), why, .. } => {
                 let asked = self.asked.pop_front();
+                self.loading = false;
                 self.page.say_plain(ui, why);
                 // A failed choice goes back to what's saved, and failed times stay for another try.
                 if let Some(settings) = self.settings.clone() {
@@ -319,7 +324,10 @@ impl Devices {
                     self.back.restore(ui);
                 }
             }
-            News::ApiFailed { call: Api::Devices | Api::RemoveDevice(_) | Api::TestPush, why, .. } => self.page.say_plain(ui, why),
+            News::ApiFailed { call: Api::Devices | Api::RemoveDevice(_) | Api::TestPush, why, .. } => {
+                self.loading = false;
+                self.page.say_plain(ui, why);
+            }
             _ => {}
         }
     }

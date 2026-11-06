@@ -3,7 +3,7 @@ use crate::{
     Size, Widget, widget::DefaultRole,
 };
 use alloc::string::String;
-use oscar_text::TextLayout;
+use oscar_text::{TextLayout, Truncate};
 
 const PAD_X: u32 = 10;
 const PAD_Y: u32 = 4;
@@ -14,6 +14,8 @@ pub struct Button {
     message: Option<Msg>,
     text: Option<String>,
     layout: Option<TextLayout>,
+    /// What a link says, cut to fit, if it has too little room for all of it.
+    cut: Option<TextLayout>,
     pressed: bool,
     role: DefaultRole,
     link: bool,
@@ -24,6 +26,7 @@ impl Button {
             message: Some(message),
             text: None,
             layout: None,
+            cut: None,
             pressed: false,
             role: DefaultRole::None,
             link: false,
@@ -35,12 +38,14 @@ impl Button {
             message: None,
             text: Some(String::from(oscar_text::clean::display(&label.into()))),
             layout: None,
+            cut: None,
             pressed: false,
             role: DefaultRole::None,
             link: false,
         }
     }
-    /// Looks like a link: underlined text in the link color, with no panel. It works as any button does.
+    /// Looks like a link: underlined text in the link color, with no panel. It works as any button does. With too little
+    /// room it says as much as fits, and the rest in a tooltip.
     pub fn link(mut self) -> Self {
         self.link = true;
         self
@@ -48,6 +53,12 @@ impl Button {
     /// Changes the label. Call through `Ui::update`.
     pub fn set_message(&mut self, message: Msg) {
         self.message = Some(message);
+        self.layout = None;
+    }
+    /// Changes a label that isn't the program's own words. Call through `Ui::update`.
+    pub fn set_plain(&mut self, label: impl Into<String>) {
+        self.message = None;
+        self.text = Some(String::from(oscar_text::clean::display(&label.into())));
         self.layout = None;
     }
     /// Enter activates it when no control takes the key.
@@ -86,7 +97,7 @@ impl Button {
         let (w, h) = (cx.width(), cx.height());
         let scale = cx.scale() as i32;
         let color = if cx.enabled() { cx.theme().link } else { cx.theme().disabled_ink };
-        if let Some(layout) = &self.layout {
+        if let Some(layout) = self.cut.as_ref().or(self.layout.as_ref()) {
             let (x, y) = (LINK_PAD as i32, LINK_PAD as i32);
             cx.text(layout, x, y, color);
             let under = y + layout.baseline() / scale + 2;
@@ -105,6 +116,16 @@ impl Widget for Button {
         Size {
             width: cx.to_logical(layout.width()) + pad_x * 2,
             height: cx.to_logical(layout.height()) + pad_y * 2,
+        }
+    }
+    fn arrange(&mut self, cx: &mut Cx, size: Size) {
+        self.cut = None;
+        let room = cx.to_physical(size.width.saturating_sub(LINK_PAD * 2));
+        if self.link && self.layout.as_ref().is_some_and(|layout| layout.width() > room) {
+            let words = self.text.clone().unwrap_or_default();
+            let size = cx.theme().text_size;
+            let (system, style) = cx.interface_text(size);
+            self.cut = Some(system.layout_truncated(&words, &style, room, Truncate::End).0);
         }
     }
     fn paint(&self, cx: &mut PaintCx) {
@@ -192,5 +213,8 @@ impl Widget for Button {
     }
     fn default_role(&self) -> DefaultRole {
         self.role
+    }
+    fn tooltip(&self) -> Option<&str> {
+        self.cut.as_ref().and(self.text.as_deref())
     }
 }

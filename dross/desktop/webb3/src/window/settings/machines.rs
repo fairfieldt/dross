@@ -1,6 +1,7 @@
 //! Settings > Machines: PARITY.md section 4.2. The machines themselves are `Shared::machines`, which every refresh brings.
 //! A row is changed in place, so that a name being edited and where the keyboard is survive whatever the server says.
 use alloc::{string::{String, ToString}, vec::Vec};
+use super::cells::Cells;
 use super::parts::{Ago, Copies, FocusBack, Page, QUIET, ago, buttons, group, heading, joined, line, note, set_line, set_plain_line};
 use super::super::{MAX_INPUT, Shared};
 use super::swatch::Swatch;
@@ -16,11 +17,13 @@ use oscar_ui::{
     widgets::{Align, Button, Checkbox, Column, Label, Row, Stack, TextArea},
 };
 
-/// The widths of the table's columns, against each other.
-const WEIGHTS: [u16; 4] = [24, 22, 32, 22];
+/// How wide the table's columns are, against each other.
+const WEIGHTS: &[u16] = &[24, 22, 32, 22];
 
+/// A color's name to the server, and what it's called here.
+type Preset = (&'static str, fn() -> Msg);
 /// The server's palette. A color that's one of these is saved by its name.
-const PRESETS: [(&str, fn() -> Msg); 10] = [
+const PRESETS: [Preset; 10] = [
     ("blue", m::settings_color_blue),
     ("green", m::settings_color_green),
     ("red", m::settings_color_red),
@@ -51,7 +54,7 @@ fn color_name(color: u32) -> String {
 struct MachineRow {
     id: String,
     root: Id<Column>,
-    cells: Id<Row>,
+    cells: Id<Cells>,
     swatch: Id<Swatch>,
     name: Id<Button>,
     seen: Id<Label>,
@@ -117,10 +120,9 @@ impl Machines {
         let requests_box = ui.add(page.body, Column::new().gap(6));
         ui.set_visible(requests_box, false);
         let table = ui.add(page.body, Column::new().gap(0));
-        let header = ui.add(table, Row::new().gap(6).padding(3).align(Align::Start).rule_bottom());
-        for (title, weight) in [m::machine(), m::settings_machines_status(), m::settings_machines_agents(), m::settings_machines_actions()].into_iter().zip(WEIGHTS) {
-            let cell = ui.add(header, Label::new(title));
-            ui.set_flex(cell, weight);
+        let heading = ui.add(table, Cells::heading(WEIGHTS));
+        for title in [m::machine(), m::settings_machines_status(), m::settings_machines_agents(), m::settings_machines_actions()] {
+            ui.add(heading, Label::new(title));
         }
         let show_hidden = ui.add(page.body, Checkbox::new(m::settings_machines_show_hidden()));
         note(ui, page.body, m::settings_machines_hidden_note());
@@ -233,19 +235,16 @@ impl Machines {
 
     fn add_row<B: Backend>(ui: &mut Ui<B>, table: Id<Column>, machine: &Machine) -> MachineRow {
         let root = ui.add(table, Column::new().gap(4));
-        let cells = ui.add(root, Row::new().gap(6).padding(3).align(Align::Start).rule_bottom());
+        let cells = ui.add(root, Cells::new(WEIGHTS));
 
         let identity = ui.add(cells, Row::new().gap(4).align(Align::Center));
-        ui.set_flex(identity, WEIGHTS[0]);
         let swatch = ui.add(identity, Swatch::new(m::settings_machines_color(machine.name.as_str()), machine_color(machine.color.as_deref())));
         let name = ui.add(identity, Button::plain(machine.name.clone()).link());
         ui.set_flex(name, 1);
 
         let seen = ui.add(cells, Label::plain("").color(QUIET));
-        ui.set_flex(seen, WEIGHTS[1]);
 
         let about = ui.add(cells, Column::new().gap(2));
-        ui.set_flex(about, WEIGHTS[2]);
         let agents = ui.add(about, Label::plain("").color(QUIET));
         let system = line(ui, about);
         let vm = line(ui, about);
@@ -253,7 +252,6 @@ impl Machines {
         ui.set_visible(error, false);
 
         let actions = ui.add(cells, Column::new());
-        ui.set_flex(actions, WEIGHTS[3]);
         let hide = ui.add(actions, Checkbox::new(m::settings_machines_hide()));
 
         MachineRow { id: machine.id.clone(), root, cells, swatch, name, seen, agents, system, vm, error, hide, hidden: machine.default_hidden, saving: false }
@@ -496,11 +494,9 @@ impl Machines {
 
     pub(super) fn news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: &News, showing: bool) {
         match news {
-            News::Lists { .. } => {
+            News::Lists { .. } if showing => {
                 self.sync_rows(ui, shared);
-                if showing {
-                    shared.ask(Request::Api(Api::MachineRequests));
-                }
+                shared.ask(Request::Api(Api::MachineRequests));
             }
             News::Answer(Answer::MachineRequests(requests)) => {
                 if !self.loaded {

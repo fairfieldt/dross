@@ -32,7 +32,7 @@ use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
 use oscar_ui::{Event, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, Waker, preferences};
-use oscar_webb3::{App, Disk, HEIGHT, Net, News, ServerList, Store, WIDTH, http::Client, m, route::Route, servers::boot_origin};
+use oscar_webb3::{App, Disk, HEIGHT, Net, News, ServerList, Store, WIDTH, http::Client, m, route::Route, servers::origin_of};
 
 fn random() -> [u8; 16] {
     let mut bytes = [0; 16];
@@ -232,13 +232,13 @@ fn begin(
 ) -> Option<(Net, Receiver<News>)> {
     let boot = boot_connection(b);
     let tls = b.handle("ca").is_some();
-    let boot_address = boot.as_ref().map(|boot| boot_origin(&boot.address, tls));
+    let boot_address = boot.as_ref().map(|boot| origin_of(&boot.address, tls));
     let connection = match servers.current() {
         Some(server) => Some(Connection { address: server.host_port.clone(), key: server.key.clone(), at: None, tls_only: true }),
         None => boot,
     };
     match &connection {
-        Some(connection) => app.set_origin(&boot_origin(&connection.address, tls)),
+        Some(connection) => app.set_origin(&origin_of(&connection.address, tls)),
         None => app.set_origin(""),
     }
     app.set_servers(servers, boot_address.as_deref(), tls);

@@ -3,6 +3,7 @@
 //! what's being typed.
 mod auth_keys;
 mod calls;
+mod cells;
 mod connect;
 mod device;
 mod devices;
@@ -12,7 +13,7 @@ mod servers;
 mod swatch;
 mod webb;
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use super::{Shared, list::Row};
 use crate::{m, net::News, route::Route};
 use auth_keys::AuthKeys;
@@ -41,9 +42,11 @@ enum Which {
 
 impl Which {
     fn of(route: &Route) -> Self {
-        // A page by name means the same as its own route. What isn't a page opens the first, as `#/settings` does.
+        if matches!(route, Route::AddMachine(_)) {
+            return Which::AddMachine;
+        }
+        // A page by name means the same as its own route. What isn't a page opens Machines, as `#/settings` does.
         match route.place() {
-            _ if matches!(route, Route::AddMachine(_)) => Which::AddMachine,
             Route::Phone => Which::Devices,
             Route::WebbDisplay => Which::Webb,
             Route::Connect => Which::Connect,
@@ -189,7 +192,7 @@ impl Settings {
 
     /// What the list beside the page shows for this route.
     pub(super) fn rows<B: Backend>(&self, ui: &Ui<B>, _shared: &Shared, _route: &Route) -> Vec<Row> {
-        pages().into_iter().map(|(title, route)| Row::item(ui.intl().format(&title()), alloc::string::String::new(), route)).collect()
+        pages().into_iter().map(|(title, route)| Row::item(ui.intl().format(&title()), String::new(), route)).collect()
     }
 
     /// When `tick` should run, on the backend's clock.

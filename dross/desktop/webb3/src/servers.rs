@@ -53,8 +53,8 @@ pub fn key_is_whole(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b',' | b'"' | b'\\'))
 }
 
-/// The origin of a server the program was started with, from `HOST:PORT` and whether it uses TLS.
-pub fn boot_origin(host_port: &str, tls: bool) -> String {
+/// The origin of a server, from `HOST:PORT` and whether it uses TLS.
+pub fn origin_of(host_port: &str, tls: bool) -> String {
     let (scheme, usual) = if tls { ("https", ":443") } else { ("http", ":80") };
     format!("{scheme}://{}", host_port.strip_suffix(usual).unwrap_or(host_port))
 }

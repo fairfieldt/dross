@@ -3,11 +3,11 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{Action, Event, Headless, Info, Input, Key, Mods, Role, Ui, UiOptions};
 use oscar_webb3::{
-    App, Disk, HEIGHT, News, Request, ServerList, Store, WIDTH,
+    App, Disk, HEIGHT, MIN_HEIGHT, MIN_WIDTH, News, Request, ServerList, Store, WIDTH,
     api::{AuthKeys, CallSettings, DeviceList, InboxItem, Item, Machine, MachineRequest, McpInfo, NotifySettings, Page, Permission, Session, WebbDisplay},
     endpoints::{Answer, Api},
     route::Route,
-    servers::{Address, AddressError, Server, boot_origin, key_is_whole, parse_address},
+    servers::{Address, AddressError, Server, key_is_whole, origin_of, parse_address},
 };
 use serde_json::{Value, json};
 use std::{
@@ -248,7 +248,106 @@ fn pictures_of_each_page() {
 
         go(ui, app, "#/settings/device");
         write_png(ui, &format!("device-{locale}"));
+
+        app.set_servers(ServerList::in_memory(), Some(ORIGIN), true);
+        go(ui, app, "#/settings/servers");
+        write_png(ui, &format!("servers-{locale}"));
     }
+}
+
+/// The states worth seeing that a page isn't in when it's first opened.
+#[test]
+fn pictures_of_other_states() {
+    let (mut ui, mut app) = opened();
+    let (ui, app) = (&mut ui, &mut app);
+    let list = vec![machine("m1", "pinkerton", json!({"displayName": "Mine"})), machine("m2", "voyage", json!({"color": "#336699"}))];
+    machines(ui, app, list.clone());
+    go(ui, app, "#/machines");
+    click(ui, "Mine");
+    pump(ui, app);
+    fill(ui, "Display name", "A name with <markup>");
+    click(ui, "Save");
+    pump(ui, app);
+    hear(ui, app, failed(Api::MachineDisplayName { machine: "m1".into(), name: String::new() }, Some(400), "Use up to 80 characters without markup or control characters."));
+    write_png(ui, "machines-renaming");
+    click(ui, "Cancel");
+    pump(ui, app);
+
+    click(ui, "Change color for voyage");
+    pump(ui, app);
+    let dialog = ui.dialog_window().unwrap();
+    dialog.frame().unwrap();
+    write_png(dialog, "machines-color");
+    answer_dialog(ui, "Cancel");
+    pump(ui, app);
+
+    machines(ui, app, vec![]);
+    write_png(ui, "machines-none");
+
+    go(ui, app, "#/settings/webb");
+    write_png(ui, "webb-loading");
+    hear(ui, app, failed(Api::WebbDisplay, None, "Can't reach the server."));
+    write_png(ui, "webb-failed");
+    hear(ui, app, News::Answer(Answer::WebbDisplay(display(json!({"internal": false})))));
+    write_png(ui, "webb-off");
+
+    go(ui, app, "#/settings/calls");
+    hear(ui, app, News::Answer(Answer::Calls(webb_calls())));
+    write_png(ui, "calls-webb");
+
+    go(ui, app, "#/phone");
+    hear(ui, app, News::Answer(Answer::Devices(devices(json!({"sending": false, "devices": []})))));
+    hear(ui, app, News::Answer(Answer::Notify(notify(json!({"timezone": "UTC"})))));
+    write_png(ui, "devices-none");
+
+    go(ui, app, "#/connect");
+    hear(ui, app, News::Answer(Answer::Mcp(one_grant())));
+    fill(ui, "Name", "CI");
+    pump(ui, app);
+    hear(ui, app, News::Answer(Answer::McpToken { id: "t".into(), token: "webb3_6d1f0c7a9be24483b6f2a1c0de57f3a8".into() }));
+    let body = ui.describe().into_iter().find(|info| info.role == Role::ScrollArea && info.shown && info.rect.x > 200).unwrap();
+    ui.input(Input::Wheel { x: body.rect.x + 40, y: body.rect.y + 40, delta: -40 });
+    pump(ui, app);
+    write_png(ui, "connect-token");
+
+    go(ui, app, "#/settings/auth-keys");
+    hear(ui, app, News::Answer(Answer::AuthKeys(keys(json!({"configured": false, "fallbackAvailable": false})))));
+    fill(ui, "Claude Code", "a-credential");
+    pump(ui, app);
+    write_png(ui, "auth-keys-typed");
+
+    app.set_servers(ServerList::in_memory(), Some(ORIGIN), true);
+    go(ui, app, "#/settings/servers");
+    add_server(ui, app, "http://nope", "k");
+    write_png(ui, "servers-error");
+}
+
+/// As narrow as the window goes.
+#[test]
+fn pictures_at_the_smallest_size() {
+    let options = UiOptions { width: MIN_WIDTH, height: MIN_HEIGHT, scale: 1, text: text(), intl: Intl::new(&["en"]) };
+    let mut ui = Ui::open(Headless::default(), options).unwrap();
+    let mut app = App::build(&mut ui, random);
+    app.set_clock(clock);
+    app.set_origin(ORIGIN);
+    let (ui, app) = (&mut ui, &mut app);
+    machines(ui, app, vec![
+        machine("m1", "pinkerton.tdf.sh", json!({})),
+        machine("m2", "voyage", json!({"connected": false, "lastSeenAt": NOW - 300_000})),
+    ]);
+    go(ui, app, "#/machines");
+    hear(ui, app, News::Answer(Answer::MachineRequests(vec![])));
+    write_png(ui, "small-machines");
+    go(ui, app, "#/settings/webb");
+    hear(ui, app, News::Answer(Answer::WebbDisplay(display(json!({"internal": true})))));
+    write_png(ui, "small-webb");
+    go(ui, app, "#/phone");
+    hear(ui, app, News::Answer(Answer::Devices(one_device())));
+    hear(ui, app, News::Answer(Answer::Notify(notify(json!({"quietStart": "22:00", "quietEnd": "07:30", "timezone": "UTC"})))));
+    write_png(ui, "small-devices");
+    go(ui, app, "#/settings/auth-keys");
+    hear(ui, app, News::Answer(Answer::AuthKeys(keys(json!({"configured": true, "fallbackAvailable": false})))));
+    write_png(ui, "small-auth-keys");
 }
 
 fn list_rows(ui: &mut Ui<Headless>) -> Vec<(String, bool)> {
@@ -1011,6 +1110,15 @@ fn notification_text_a_failed_save_goes_back() {
 }
 
 #[test]
+fn devices_a_failed_load_stays_said_when_the_other_half_comes() {
+    let (mut ui, mut app) = opened();
+    go(&mut ui, &mut app, "#/phone");
+    hear(&mut ui, &mut app, failed(Api::Devices, Some(500), "No devices."));
+    hear(&mut ui, &mut app, News::Answer(Answer::Notify(notify(quiet_settings()))));
+    assert!(says(&mut ui, "No devices."));
+}
+
+#[test]
 fn devices_reload_on_settings_only_while_showing() {
     let (mut ui, mut app) = devices_loaded(one_device(), quiet_settings());
     assert_eq!(hear(&mut ui, &mut app, News::Settings("notify".into())), vec![api(&Api::Devices), api(&Api::Notify)]);
@@ -1553,11 +1661,11 @@ fn a_key_goes_into_a_header_as_it_is() {
 }
 
 #[test]
-fn the_boot_server_has_an_origin_too() {
-    assert_eq!(boot_origin("webb3.tdf.sh:8789", true), "https://webb3.tdf.sh:8789");
-    assert_eq!(boot_origin("webb3.tdf.sh:443", true), "https://webb3.tdf.sh");
-    assert_eq!(boot_origin("10.0.2.2:80", false), "http://10.0.2.2");
-    assert_eq!(boot_origin("10.0.2.2:8000", false), "http://10.0.2.2:8000");
+fn a_server_has_an_origin() {
+    assert_eq!(origin_of("webb3.tdf.sh:8789", true), "https://webb3.tdf.sh:8789");
+    assert_eq!(origin_of("webb3.tdf.sh:443", true), "https://webb3.tdf.sh");
+    assert_eq!(origin_of("10.0.2.2:80", false), "http://10.0.2.2");
+    assert_eq!(origin_of("10.0.2.2:8000", false), "http://10.0.2.2:8000");
 }
 
 #[test]

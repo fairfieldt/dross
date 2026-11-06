@@ -235,15 +235,17 @@ impl App {
         ui.set_flex(left, 1);
         // Enough for its buttons, however narrow the window.
         ui.set_min_size(left, LEFT_MIN, 0);
-        let nav = ui.add(left, Row::new().gap(4).wrap());
+        let nav = ui.add(left, Row::new().gap(4));
         let tasks_button = ui.add(nav, Button::new(m::tasks()));
         let inbox_button = ui.add(nav, Button::new(m::inbox_count(0)));
         let new_button = ui.add(nav, Button::new(m::new_task()));
-        let settings_button = ui.add(nav, Button::new(m::settings()));
         let frame = ui.add(left, Frame::sunken());
         ui.set_flex(frame, 1);
         let list_scroll = ui.add(frame, Scroll::new());
         let list = ui.add(list_scroll, List::new());
+        // Last, as on the other clients.
+        let foot = ui.add(left, Row::new());
+        let settings_button = ui.add(foot, Button::new(m::settings()));
 
         let pages = ui.add(main, Stack::new());
         ui.set_flex(pages, 2);

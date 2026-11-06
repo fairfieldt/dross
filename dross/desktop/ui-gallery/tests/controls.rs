@@ -121,6 +121,25 @@ fn space_and_a_click_toggle_a_checkbox_and_say_so() {
 }
 
 #[test]
+fn a_checkbox_detail_reads_as_usable_until_the_control_is_disabled() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let id = ui.add(root, Checkbox::new(m::save()).detail(m::save()));
+    ui.frame().unwrap();
+    let rect = ui.find(Role::Checkbox, "Save").unwrap().rect;
+    // The darkest pixel of the detail's line, the lower half of the control.
+    let darkest = |ui: &Ui<Headless>| {
+        let (width, pixels) = (ui.canvas().width() as i32, ui.canvas().pixels());
+        let lines = rect.y + rect.h as i32 / 2 + 1..rect.y + rect.h as i32;
+        lines.flat_map(|y| (rect.x..rect.x + rect.w as i32).map(move |x| (y * width + x) as usize)).map(|at| pixels[at] & 0xff).min().unwrap()
+    };
+    let usable = darkest(&ui);
+    ui.set_enabled(id, false);
+    ui.frame().unwrap();
+    assert!(usable < darkest(&ui), "{usable:x} against {:x}", darkest(&ui));
+}
+
+#[test]
 fn a_checkbox_set_by_the_program_raises_no_event() {
     let mut ui = open("en");
     let root = ui.root();

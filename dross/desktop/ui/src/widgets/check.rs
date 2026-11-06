@@ -212,7 +212,7 @@ impl Widget for Checkbox {
         let ink = cx.ink();
         self.label.paint(cx, self.rtl, words_x, top, room, ink);
         if let Some(detail) = &self.detail {
-            let quiet = cx.theme().disabled_ink;
+            let quiet = if cx.enabled() { cx.theme().detail_ink } else { cx.theme().disabled_ink };
             let below = top + self.label.height(scale) as i32;
             detail.paint(cx, self.rtl, words_x, below, room, quiet);
         }

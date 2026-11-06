@@ -178,7 +178,7 @@ impl Calls {
                 self.asked.pop_front();
                 // What's in the field stays if it's been typed in. If it says what was saved, it follows.
                 let typed = ui.get(self.model).map_or(String::new(), TextArea::text);
-                let untouched = self.value.as_ref().map_or(true, |old| old.model == typed) || typed.is_empty();
+                let untouched = self.value.as_ref().is_none_or(|old| old.model == typed) || typed.is_empty();
                 if untouched || typed == value.model {
                     ui.update(self.model, |field, cx| field.set_text(cx, &value.model));
                 }
