@@ -1,0 +1,15 @@
+[package]
+name = "rv-storage"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[lib]
+path = "src/lib.rs"
+[[bin]]
+name = "rv-storage"
+path = "src/main.rs"
+test = false
+bench = false
+[dependencies]
+dross-rt = { path = "../rt", features = ["runtime"] }
+dross-abi = { path = "../../abi" }
