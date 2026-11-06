@@ -1098,7 +1098,7 @@ fn a_splits_bar_takes_only_its_own_keys() {
     key(&mut ui, Key::Right);
     assert_eq!(ui.get(id).unwrap().position(), 150, "keys on their way up from a child aren't for it");
     ui.focus(id);
-    ui.input(Input::Key { key: Key::Right, mods: Mods(Mods::ALT) });
+    ui.input(Input::press(Key::Right, Mods(Mods::ALT)));
     assert_eq!(ui.get(id).unwrap().position(), 150, "nor those with a modifier, which mean something else");
     key(&mut ui, Key::Right);
     assert_eq!(ui.get(id).unwrap().position(), 166);

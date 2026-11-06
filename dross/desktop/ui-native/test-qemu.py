@@ -574,9 +574,9 @@ def webb3(tls=None):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(str(monitor))
         shot(connection, 'lists')
-        # Past the three buttons to the list, and its first task. The task's message box then has focus.
+        # J goes to the first task in the list, and Enter from there to its message box.
         if not tls:
-            press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+            press(connection, 'j', 'ret')
         until('the task', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
         until('the task\'s stream', lambda: server.seen('GET', '/api/events?sessions='))
         until('the pictures', lambda: server.seen('GET', f'/api/blobs/{fake_webb3.BLOB}')
@@ -656,8 +656,8 @@ def webb3_disk():
         connection = socket.socket(socket.AF_UNIX)
         connection.connect(str(machine.monitor))
         opened = len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
-        # Past the three buttons to the list, and its first task. The task's message box then has focus.
-        machine.press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+        # J goes to the first task in the list, and Enter from there to its message box.
+        machine.press(connection, 'j', 'ret')
         machine.until('the task', lambda: len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items')) > opened)
         time.sleep(2)
         machine.shot(connection, name)

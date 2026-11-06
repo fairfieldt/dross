@@ -265,6 +265,7 @@ pub struct App {
     list_pane: Id<Column>,
     detail: Id<Column>,
     /// Back to the list, when the two take turns.
+    back_row: Id<Row>,
     back: Id<Button>,
     list: Id<List>,
     list_scroll: Id<Scroll>,
@@ -321,7 +322,7 @@ impl App {
         let detail = ui.add(list_split, Column::new().gap(6));
         let back_row = ui.add(detail, Row::new());
         let back = ui.add(back_row, Button::new(m::window_back()));
-        ui.set_visible(back, false);
+        ui.set_visible(back_row, false);
         let pages = ui.add(detail, Stack::new());
         ui.set_flex(pages, 1);
         // Nothing open.
@@ -341,6 +342,7 @@ impl App {
             list_split,
             list_pane,
             detail,
+            back_row,
             back,
             list,
             list_scroll,
@@ -816,7 +818,8 @@ impl App {
     fn lay_out<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let section = self.route.section();
         let stacked = self.width < STACK_BELOW;
-        let open = self.page_of(&self.route) != PAGE_BLANK;
+        // A section's top has nothing in particular open.
+        let open = self.page_of(&self.route) != PAGE_BLANK && self.route != section.top();
         let over = stacked && open && self.tasks.finding();
         let single = section == Section::Webb;
         let list_shown = !single && (!stacked || !open || over);
@@ -825,7 +828,7 @@ impl App {
         self.tasks.set_showing(ui, section == Section::Tasks);
         ui.set_visible(self.list_pane, list_shown);
         ui.set_visible(self.detail, detail_shown);
-        ui.set_visible(self.back, stacked && open && !over && !single);
+        ui.set_visible(self.back_row, stacked && open && !over && !single);
     }
 
     /// A window with little room gives the list less, whatever the user gave it in a larger one.

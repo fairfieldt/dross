@@ -500,6 +500,18 @@ fn a_narrow_window_shows_the_list_or_what_is_open_with_a_way_back() {
 }
 
 #[test]
+fn a_narrow_window_shows_a_sections_list_until_something_in_it_opens() {
+    let (mut ui, mut app) = opened_in("en", MIN_WIDTH, MIN_HEIGHT);
+    go(&mut ui, &mut app, "Files");
+    assert!(the_list(&mut ui, &app).shown);
+    assert!(ui.find(Role::Button, "Back").is_none());
+    app.go(&mut ui, Route::Files(Some("f".into())));
+    pump(&mut ui, &mut app);
+    assert!(!the_list(&mut ui, &app).shown);
+    assert!(ui.find(Role::Button, "Back").is_some());
+}
+
+#[test]
 fn the_open_task_is_in_the_windows_title() {
     let (mut ui, mut app) = opened();
     assert_eq!(ui.backend().title, "webb3");

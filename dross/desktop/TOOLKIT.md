@@ -226,7 +226,7 @@ and semantics.
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
 | `Ruler` | Inches over a page, with margin markers to drag or move from the keyboard |
 | `Grid` | A form's rows and columns: columns as wide as what's in them, which line up and mirror, and rows on a baseline |
-| `Tabs`, `Group`, `Split`, `Separator` | Containers. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, and the program can read and set where it is |
+| `Tabs`, `Group`, `Split`, `Separator` | Containers. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, the program can read and set where it is, and with either child hidden the other has all the room |
 | `Row::wrap` | Children flow onto more lines, as tall as that makes it at the width it's given. Mirrors |
 | Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one, `Label` and `Select` can, and each `List` row can, through `Widget::tooltip_at` |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
