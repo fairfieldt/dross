@@ -615,6 +615,8 @@ impl Server {
                 self.damage_window(Some(*window));
             }
         }
+        // What's under the pointer may have changed, as when a window opens there.
+        self.update_cursor();
     }
     pub fn window_count(&self) -> usize {
         self.windows.len()

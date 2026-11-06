@@ -2755,6 +2755,34 @@ fn a_window_under_a_modal_child_offers_no_cursor() {
 }
 
 #[test]
+fn a_window_opening_under_the_pointer_changes_its_shape() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let parent = shared_window(&mut s, 7, 500, 400);
+    s.present_shared(7, parent, 1, |p| p.fill(0x808080)).unwrap();
+    assert!(s.request(7, Packet::new(2, parent, Message::SetCursor(Cursor::IBeam))).is_empty());
+    let (px, py, pw, ph) = s.window_rect(parent).unwrap();
+    // Somewhere the child won't cover: its parent is no longer offering anything there.
+    let (x, y) = (px + pw as i32 - 20, py + ph as i32 - 20);
+    s.input(Input::Pointer { x, y, down: false });
+    assert!(pointer_is(&mut s, x, y, Cursor::IBeam));
+    assert!(s.open_child(7, parent, 9, true, true));
+    let child = shared_window(&mut s, 9, 200, 100);
+    check_matches(&mut s, "a modal child opened");
+    assert!(pointer_is(&mut s, x, y, Cursor::Arrow));
+    s.request(9, Packet::new(3, child, Message::Close));
+    assert!(pointer_is(&mut s, x, y, Cursor::IBeam));
+    // And right under it: a new window takes over, with its own.
+    let (x, y) = (px + pw as i32 / 2, py + ph as i32 / 2);
+    s.input(Input::Pointer { x, y, down: false });
+    assert!(pointer_is(&mut s, x, y, Cursor::IBeam));
+    assert!(s.open_child(7, parent, 10, false, true));
+    let child = shared_window(&mut s, 10, 200, 100);
+    s.present_shared(10, child, 1, |p| p.fill(0x808080)).unwrap();
+    check_matches(&mut s, "a child opened under the pointer");
+    assert!(pointer_is(&mut s, x, y, Cursor::Arrow));
+}
+
+#[test]
 fn a_new_popup_shows_what_it_replaces_until_its_first_frame() {
     let mut s = Server::new(1280, 800).unwrap();
     let id = shared_window(&mut s, 7, 300, 200);
