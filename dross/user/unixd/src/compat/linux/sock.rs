@@ -110,7 +110,7 @@ fn wait_deadline(timeout: &AtomicU64) -> u64 {
 
 /// Reads a `struct timeval` socket option as nanoseconds.
 pub(super) fn read_timeval(p: &Process, ptr: u64, len: u64) -> Result<u64, Errno> {
-    if len < 16 {
+    if len < super::abi::CMSGHDR_BYTES as u64 {
         return Err(EINVAL);
     }
     let bytes = read_user(p, ptr, 16)?;
@@ -563,24 +563,24 @@ struct MsgHdr {
 }
 
 fn read_msghdr(p: &Process, ptr: u64) -> Result<MsgHdr, Errno> {
-    let b = read_user(p, ptr, 56)?;
-    let u = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let bytes = read_user(p, ptr, super::abi::MSGHDR_BYTES as u64)?;
+    let header = super::abi::MessageHeader::decode(&bytes).ok_or(EINVAL)?;
     Ok(MsgHdr {
-        iov: read_iov(p, u(16), u(24))?,
-        control: u(32),
-        controllen: u(40),
+        iov: read_iov(p, header.iov, header.iov_len)?,
+        control: header.control,
+        controllen: header.control_len,
     })
 }
 
 /// The fds of every SCM_RIGHTS message in a control buffer.
 fn rights_in(p: &Process, control: u64, len: u64) -> Result<Vec<Arc<File>>, Errno> {
     let mut fds = Vec::new();
-    if control == 0 || len < 16 {
+    if control == 0 || len < super::abi::CMSGHDR_BYTES as u64 {
         return Ok(fds);
     }
     let b = read_user(p, control, len.min(4096))?;
     let mut at = 0;
-    while at + 16 <= b.len() {
+    while at + super::abi::CMSGHDR_BYTES <= b.len() {
         let clen = u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
         let (level, ty) = (
             i32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap()),
@@ -589,7 +589,7 @@ fn rights_in(p: &Process, control: u64, len: u64) -> Result<Vec<Arc<File>>, Errn
         let Some(end) = at.checked_add(clen) else {
             return Err(EINVAL);
         };
-        if clen < 16 || end > b.len() {
+        if clen < super::abi::CMSGHDR_BYTES || end > b.len() {
             break;
         }
         if level == 1 && ty == 1 {
@@ -606,7 +606,7 @@ fn rights_in(p: &Process, control: u64, len: u64) -> Result<Vec<Arc<File>>, Errn
                 );
             }
         }
-        at += clen.next_multiple_of(8);
+        at += clen.next_multiple_of(super::abi::CMSG_ALIGN);
     }
     Ok(fds)
 }
@@ -851,10 +851,10 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
             // Reserve/copy/publish the entire descriptor group. An exhausted
             // table or failed copyout must not leave unreported descriptors.
             if !fds.is_empty() {
-                let need = 16 + fds.len() as u64 * 4;
+                let need = super::abi::CMSGHDR_BYTES as u64 + fds.len() as u64 * 4;
                 if h.control != 0 && h.controllen >= need {
                     files.insert_group(&fds, a[2] & MSG_CMSG_CLOEXEC != 0, |slots| {
-                        let mut control = [0u8; 16 + MAX_RIGHTS * 4];
+                        let mut control = [0u8; super::abi::CMSGHDR_BYTES + MAX_RIGHTS * 4];
                         control[..8].copy_from_slice(&need.to_le_bytes());
                         control[8..12].copy_from_slice(&1i32.to_le_bytes());
                         control[12..16].copy_from_slice(&1i32.to_le_bytes());
@@ -863,7 +863,11 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                                 .copy_from_slice(&(fd as u32).to_le_bytes());
                         }
                         write_user(p, h.control, &control[..need as usize])?;
-                        finish_header(need.next_multiple_of(8).min(h.controllen), out_flags)
+                        finish_header(
+                            need.next_multiple_of(super::abi::CMSG_ALIGN as u64)
+                                .min(h.controllen),
+                            out_flags,
+                        )
                     })?;
                     return Ok(if a[2] & MSG_TRUNC != 0 {
                         full

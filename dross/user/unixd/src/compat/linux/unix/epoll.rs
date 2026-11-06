@@ -216,11 +216,8 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 return Err(1);
             }
             let event = || -> Result<(u32, u64), Errno> {
-                let bytes = read_user(p, a[3], 12)?;
-                Ok((
-                    u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-                    u64::from_le_bytes(bytes[4..].try_into().unwrap()),
-                ))
+                let bytes = read_user(p, a[3], super::super::abi::TARGET.epoll_size() as u64)?;
+                super::super::abi::TARGET.decode_epoll(&bytes).ok_or(EINVAL)
             };
             match a[1] {
                 1 => {
@@ -262,10 +259,12 @@ fn inner(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                 super::signals::wait_with_mask(read_u64(p, a[4])?);
             }
             let reports = epoll.wait(max as usize, deadline)?;
-            let mut out = Vec::with_capacity(reports.len() * 12);
+            let abi = super::super::abi::TARGET;
+            let mut out = Vec::with_capacity(reports.len() * abi.epoll_size());
             for (events, data) in &reports {
-                out.extend_from_slice(&events.to_le_bytes());
-                out.extend_from_slice(&data.to_le_bytes());
+                let mut event = [0; 16];
+                abi.epoll(*events, *data, &mut event);
+                out.extend_from_slice(&event[..abi.epoll_size()]);
             }
             write_user(p, a[1], &out)?;
             Ok(reports.len() as u64)

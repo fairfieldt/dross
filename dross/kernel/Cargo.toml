@@ -13,7 +13,6 @@ bench = false
 bootinfo = { path = "../bootinfo" }
 acpi-tables = { path = "../acpi" }
 pmm = { path = "../pmm" }
-x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 spin = "0.10"
 linked_list_allocator = "0.10"
 dross-abi = { path = "../abi" }
@@ -31,3 +30,9 @@ pm-no-sleep-write = []
 pm-probe = []
 pm-s3-test = ["audit-test","dep:acpi-runtime"]
 pm-platform-test = ["audit-test","dep:acpi-runtime","dep:deck-power"]
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+fdt = "0.1.5"

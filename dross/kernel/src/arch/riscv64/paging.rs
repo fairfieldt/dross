@@ -1,95 +1,102 @@
-//! Address spaces. Every process's PML4 shares the kernel half (slots 256-511) with the kernel's own table;
-//! those slots all point at PDPTs allocated at boot, so later kernel mappings show up everywhere. The user half
-//! (below `USER_TOP`) holds mappings of memory objects, each kept alive by the address space while mapped.
-
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
+//! Sv39 native address spaces. Kernel mappings are supervisor-only and shared.
+use crate::{mem, memory::Memory};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use dross_abi::{Error, USER_TOP, vm};
 use spin::Mutex;
-use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags as F, PhysFrame,
-    Size4KiB, Translate,
-};
-use x86_64::{PhysAddr, VirtAddr};
-
-use crate::mem::{self, virt};
-use crate::memory::Memory;
-use crate::{apic, cpu, interrupts};
-
-const PAGE: u64 = 4096;
-/// Internal mapping metadata; never installed as a hardware permission.
-pub const FORK_SHARED: u64 = 1 << 63;
-static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
-
+const V: u64 = 1;
+const R: u64 = 2;
+const W: u64 = 4;
+const X: u64 = 8;
+const U: u64 = 16;
+const A: u64 = 64;
+const D: u64 = 128;
+static ROOT: AtomicU64 = AtomicU64::new(0);
+static STACK_TABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+pub fn stack_table_bytes() -> u64 {
+    STACK_TABLE_BYTES.load(Ordering::Acquire)
+}
+fn stack_address(va: u64) -> bool {
+    (0xffff_fff0_0000_0000..0xffff_fff0_2000_0000).contains(&va)
+}
+fn table(p: u64) -> &'static mut [u64; 512] {
+    unsafe { &mut *(mem::virt(p) as *mut [u64; 512]) }
+}
 pub fn kernel_pml4() -> u64 {
-    KERNEL_PML4.load(Ordering::Relaxed)
+    ROOT.load(Ordering::Acquire)
 }
-
-fn table(phys: u64) -> &'static mut [u64; 512] {
-    // SAFETY: page tables are frames in the direct map.
-    unsafe { &mut *(virt(phys) as *mut [u64; 512]) }
+pub fn init(root: u64) {
+    ROOT.store(root, Ordering::Release);
+    // One shared subtree for guarded kernel stacks, allocated before any process.
+    let index = (0xffff_fff0_0000_0000u64 >> 30 & 511) as usize;
+    table(root)[index] = (mem::alloc_phys_zeroed(1) >> 12) << 10 | V;
 }
-
-/// After the APs are up: drop the identity map and give every kernel-half slot a PDPT.
-pub fn init_kernel_space() {
-    let pml4 = x86_64::registers::control::Cr3::read()
-        .0
-        .start_address()
-        .as_u64();
-    let t = table(pml4);
-    t[..256].fill(0);
-    for slot in 256..512 {
-        if t[slot] & 1 == 0 {
-            t[slot] = mem::alloc_phys_zeroed(1) | (F::PRESENT | F::WRITABLE).bits();
+fn child(entry: u64) -> u64 {
+    (entry >> 10) << 12
+}
+fn leaf_slot(
+    root: u64,
+    va: u64,
+    mut allocate: impl FnMut() -> Result<u64, Error>,
+) -> Result<*mut u64, Error> {
+    let mut p = root;
+    for shift in [30, 21] {
+        let e = &mut table(p)[(va >> shift & 511) as usize];
+        if *e & V == 0 {
+            *e = (allocate()? >> 12) << 10 | V;
+        }
+        if *e & (R | W | X) != 0 {
+            return Err(Error::AccessDenied);
+        }
+        p = child(*e);
+    }
+    Ok(&mut table(p)[(va >> 12 & 511) as usize])
+}
+pub fn kernel_map(va: u64, pa: u64) -> Result<(), Error> {
+    let slot = leaf_slot(kernel_pml4(), va, || {
+        let frame = mem::try_alloc_phys_zeroed(1)?;
+        if stack_address(va) {
+            STACK_TABLE_BYTES.fetch_add(4096, Ordering::Release);
+        }
+        Ok(frame)
+    })?;
+    unsafe {
+        assert_eq!(*slot, 0);
+        *slot = (pa >> 12) << 10 | V | R | W | A | D;
+    }
+    shootdown(0);
+    Ok(())
+}
+pub fn kernel_unmap(va: u64) -> u64 {
+    let slot = leaf_slot(kernel_pml4(), va, || Err(Error::NotFound)).unwrap();
+    let p = unsafe {
+        let p = child(*slot);
+        *slot = 0;
+        p
+    };
+    shootdown(0);
+    // Retain the preallocated root child; reclaim an empty lowest-level table.
+    let middle = child(table(kernel_pml4())[(va >> 30 & 511) as usize]);
+    let e = &mut table(middle)[(va >> 21 & 511) as usize];
+    let low = child(*e);
+    if table(low).iter().all(|&e| e == 0) {
+        *e = 0;
+        shootdown(0);
+        mem::free_phys(low, 1);
+        if stack_address(va) {
+            STACK_TABLE_BYTES.fetch_sub(4096, Ordering::Release);
         }
     }
-    KERNEL_PML4.store(pml4, Ordering::Relaxed);
-    x86_64::instructions::tlb::flush_all();
-    crate::println!(
-        "paging: identity map gone, kernel half shared from {:#x}",
-        pml4
-    );
+    p
 }
-
+const PAGE: u64 = 4096;
+pub const FORK_SHARED: u64 = 1 << 63;
+static NEXT_RETIREMENT: AtomicU64 = AtomicU64::new(1);
 struct TableAllocation {
     phys: u64,
     retired: u64,
     _charge: crate::account::Charge,
 }
-struct TableFrames<'a>(&'a AddressSpace);
-static NEXT_RETIREMENT: AtomicU64 = AtomicU64::new(1);
-
-#[cfg(feature = "audit-test")]
-static TABLES_BEFORE_FAILURE: core::sync::atomic::AtomicI64 =
-    core::sync::atomic::AtomicI64::new(-1);
-#[cfg(feature = "audit-test")]
-static LEAVES_BEFORE_FAILURE: core::sync::atomic::AtomicI64 =
-    core::sync::atomic::AtomicI64::new(-1);
-
-// SAFETY: hands out unused frames; the mapper zeroes the tables it makes from them.
-unsafe impl FrameAllocator<Size4KiB> for TableFrames<'_> {
-    fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
-        #[cfg(feature = "audit-test")]
-        if TABLES_BEFORE_FAILURE.load(Ordering::Relaxed) >= 0 {
-            if TABLES_BEFORE_FAILURE.fetch_sub(1, Ordering::Relaxed) == 0 {
-                return None;
-            }
-        }
-        let mut tables = self.0.tables.lock();
-        tables.try_reserve(1).ok()?;
-        let charge = self.0.account.reserve(PAGE).ok()?;
-        let phys = mem::alloc_phys(1, PAGE, u64::MAX)?;
-        tables.push(TableAllocation {
-            phys,
-            retired: 0,
-            _charge: charge,
-        });
-        Some(PhysFrame::containing_address(PhysAddr::new(phys)))
-    }
-}
-
 #[derive(Clone)]
 struct Mapping {
     len: u64,
@@ -121,272 +128,9 @@ pub struct AddressSpace {
     cpus: AtomicU64,
 }
 
-const AUTO_BASE: u64 = 0x0000_1000_0000_0000;
-
-/// Fault injection runs before user processes exist and is absent from normal kernels.
-#[cfg(feature = "audit-test")]
-pub fn audit_test() {
-    use x86_64::structures::paging::{Translate, mapper::TranslateResult};
-    let present =
-        |space: &AddressSpace, addr| space.mapper().translate_addr(VirtAddr::new(addr)).is_some();
-    // The range crosses a PT boundary: fail each of its four table allocations,
-    // including the allocation after the first page has already been installed.
-    for fail_after in 0..4 {
-        let account = crate::account::Account::new(64 * PAGE);
-        let s = AddressSpace::new_in(account.clone()).unwrap();
-        let m = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
-        let before = account.stats()[0];
-        TABLES_BEFORE_FAILURE.store(fail_after, Ordering::Relaxed);
-        let failed = s.map(m.clone(), 0, 2 * PAGE, 0x3ff000, vm::READ);
-        TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
-        assert!(matches!(failed, Err(Error::NoMemory)));
-        assert!(!present(&s, 0x3ff000) && !present(&s, 0x400000));
-        assert!(s.lookup(0x3ff000).is_none() && s.lookup(0x400000).is_none());
-        assert_eq!(account.stats()[0], before);
-        s.map(m.clone(), 0, 2 * PAGE, 0x3ff000, vm::READ).unwrap();
-        assert!(present(&s, 0x3ff000) && present(&s, 0x400000));
-        s.unmap(0x3ff000, 2 * PAGE).unwrap();
-        assert_eq!(account.stats()[0], before);
-        drop(m);
-        drop(s);
-        assert_eq!(account.stats()[0], 0);
-    }
-    crate::println!("recovery: all 4 page-table allocation failures roll back and retry");
-    // Replace only the second half of an existing mapping, extending across a
-    // PML4 boundary. Fail all three new branches, then each replacement
-    // leaf installation to exercise restoration after commit has started.
-    for fail_after in 0..5 {
-        let account = crate::account::Account::new(64 * PAGE);
-        let space = AddressSpace::new_in(account.clone()).unwrap();
-        let old = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
-        let replacement =
-            Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
-        old.write(PAGE, &[0x31]).unwrap();
-        replacement.write(0, &[0x52]).unwrap();
-        let boundary = 1u64 << 39;
-        space
-            .map_restricted(
-                old.clone(),
-                0,
-                2 * PAGE,
-                boundary - 2 * PAGE,
-                vm::READ,
-                vm::READ,
-            )
-            .unwrap();
-        let before = account.stats()[0];
-        TABLES_BEFORE_FAILURE.store(
-            if fail_after < 3 { fail_after } else { -1 },
-            Ordering::Relaxed,
-        );
-        LEAVES_BEFORE_FAILURE.store(
-            if fail_after >= 3 { fail_after - 3 } else { -1 },
-            Ordering::Relaxed,
-        );
-        let result = space.map_replace_restricted(
-            replacement.clone(),
-            0,
-            2 * PAGE,
-            boundary - PAGE,
-            vm::READ | vm::WRITE,
-            vm::READ | vm::WRITE,
-        );
-        TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
-        LEAVES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
-        assert!(matches!(result, Err(Error::NoMemory)));
-        let (original, offset, flags, remaining) =
-            space.lookup_mapping(boundary - 2 * PAGE).unwrap();
-        assert!(Arc::ptr_eq(&original, &old));
-        assert_eq!((offset, flags, remaining), (0, vm::READ, 2 * PAGE));
-        assert!(space.lookup(boundary).is_none());
-        assert!(!present(&space, boundary));
-        assert!(
-            matches!(space.mapper().translate(VirtAddr::new(boundary - PAGE)), TranslateResult::Mapped { flags, .. } if !flags.contains(F::WRITABLE))
-        );
-        let mut byte = [0];
-        space
-            .copy_remote(boundary - PAGE, &mut byte, false)
-            .unwrap();
-        assert_eq!(byte, [0x31]);
-        assert!(space.fault(boundary - PAGE, 0));
-        assert!(!space.fault(boundary - PAGE, 2));
-        assert_eq!(account.stats()[0], before);
-        space
-            .map_replace_restricted(
-                replacement.clone(),
-                0,
-                2 * PAGE,
-                boundary - PAGE,
-                vm::READ | vm::WRITE,
-                vm::READ | vm::WRITE,
-            )
-            .unwrap();
-        space
-            .copy_remote(boundary - PAGE, &mut byte, false)
-            .unwrap();
-        assert_eq!(byte, [0x52]);
-        assert!(present(&space, boundary));
-        assert!(
-            matches!(space.mapper().translate(VirtAddr::new(boundary - 2 * PAGE)), TranslateResult::Mapped { flags, .. } if !flags.contains(F::WRITABLE))
-        );
-        space.unmap_range(boundary - 2 * PAGE, 3 * PAGE).unwrap();
-        drop(original);
-        drop(old);
-        drop(replacement);
-        drop(space);
-        assert_eq!(account.stats()[0], 0);
-    }
-    crate::println!("paging: fixed replacement allocation failures preserve mappings and retry");
-
-    let s = AddressSpace::new().unwrap();
-    let m = Arc::new(Memory::anonymous(PAGE, false, false).unwrap());
-    s.map(m, 0, PAGE, 0x3ff000, vm::READ).unwrap();
-    s.reserve(PAGE, 0x400000, false).unwrap();
-    TABLES_BEFORE_FAILURE.store(0, Ordering::Relaxed);
-    assert!(matches!(
-        s.protect(0x3ff000, 2 * PAGE, vm::READ | vm::WRITE),
-        Err(Error::NoMemory)
-    ));
-    TABLES_BEFORE_FAILURE.store(-1, Ordering::Relaxed);
-    assert!(present(&s, 0x3ff000) && !present(&s, 0x400000));
-    assert_eq!(s.lookup_mapping(0x3ff000).unwrap().2, vm::READ);
-    assert!(
-        matches!(s.mapper().translate(VirtAddr::new(0x3ff000)), TranslateResult::Mapped { flags, .. } if !flags.contains(F::WRITABLE))
-    );
-    assert!(s.lookup(0x400000).is_none());
-    s.protect(0x3ff000, 2 * PAGE, vm::READ | vm::WRITE).unwrap();
-    assert!(present(&s, 0x400000));
-    assert!(
-        matches!(s.mapper().translate(VirtAddr::new(0x3ff000)), TranslateResult::Mapped { flags, .. } if flags.contains(F::WRITABLE))
-    );
-    let account = crate::account::Account::new(4 * PAGE);
-    let space = AddressSpace::new().unwrap();
-    let memory = Memory::anonymous_paged_in(4 * PAGE, account.clone()).unwrap();
-    space
-        .map(
-            Arc::new(memory),
-            0,
-            4 * PAGE,
-            0x100000,
-            vm::READ | vm::WRITE,
-        )
-        .unwrap();
-    space.unmap_range(0x101000, 2 * PAGE).unwrap();
-    assert_eq!(account.stats()[0], 2 * PAGE);
-    assert!(space.lookup(0x100000).is_some() && space.lookup(0x103000).is_some());
-    assert!(space.lookup(0x101000).is_none());
-    space.clear();
-    assert_eq!(account.stats()[0], 0);
-    let explicit = Arc::new(Memory::anonymous_in(4 * PAGE, false, false, account.clone()).unwrap());
-    space
-        .map(explicit.clone(), 0, 4 * PAGE, 0x100000, vm::READ)
-        .unwrap();
-    space.unmap_range(0x101000, 2 * PAGE).unwrap();
-    assert_eq!(account.stats()[0], 4 * PAGE);
-    space.clear();
-    assert_eq!(account.stats()[0], 4 * PAGE);
-    drop(explicit);
-    assert_eq!(account.stats()[0], 0);
-    {
-        let a = AddressSpace::new().unwrap();
-        let child = AddressSpace::new().unwrap();
-        let parent_account = crate::account::Account::new(4 * PAGE);
-        let child_account = crate::account::Account::new(4 * PAGE);
-        let memory =
-            Arc::new(Memory::anonymous_paged_in(4 * PAGE, parent_account.clone()).unwrap());
-        a.map(memory.clone(), 0, 4 * PAGE, 0x100000, vm::READ | vm::WRITE)
-            .unwrap();
-        a.map(memory, 0, PAGE, 0x200000, vm::READ | vm::WRITE)
-            .unwrap();
-        a.unmap_range(0x102000, 2 * PAGE).unwrap();
-        a.fork_into(&child, child_account.clone()).unwrap();
-        let (first, off) = child.lookup(0x100000).unwrap();
-        let (alias, alias_off) = child.lookup(0x200000).unwrap();
-        assert_eq!(
-            first.page_phys((off / PAGE) as usize),
-            alias.page_phys((alias_off / PAGE) as usize)
-        );
-        assert_eq!(child_account.stats()[0], 4 * PAGE);
-        child.clear();
-        drop(first);
-        drop(alias);
-        assert_eq!(child_account.stats()[0], 0);
-        a.clear();
-        assert_eq!(parent_account.stats()[0], 0);
-    }
-    let account = crate::account::Account::new(128 << 10);
-    let sparse = AddressSpace::new_in(account.clone()).unwrap();
-    let page = Arc::new(Memory::anonymous_in(PAGE, false, false, account.clone()).unwrap());
-    for index in 1..=16 {
-        let addr = index * (1u64 << 39);
-        sparse.map(page.clone(), 0, PAGE, addr, vm::READ).unwrap();
-        assert!(account.stats()[0] > 2 * PAGE);
-        sparse.unmap(addr, PAGE).unwrap();
-        assert_eq!(account.stats()[0], 2 * PAGE);
-    }
-    drop(page);
-    drop(sparse);
-    assert_eq!(account.stats()[0], 0);
-    {
-        let account = crate::account::Account::new(128 << 10);
-        let running = AddressSpace::new_in(account.clone()).unwrap();
-        let image = AddressSpace::new_in(account.clone()).unwrap();
-        let memory = Arc::new(Memory::anonymous_in(PAGE, false, false, account.clone()).unwrap());
-        running
-            .map(memory.clone(), 0, PAGE, 0x100000, vm::READ)
-            .unwrap();
-        image
-            .map(memory.clone(), 0, PAGE, 0x4000000000, vm::READ)
-            .unwrap();
-        running.replace_from(&image);
-        drop(image);
-        assert!(present(&running, 0x4000000000));
-        running.unmap(0x4000000000, PAGE).unwrap();
-        assert_eq!(account.stats()[0], 2 * PAGE);
-        drop(memory);
-        drop(running);
-        assert_eq!(account.stats()[0], 0);
-        crate::println!("paging: exec replacement retains live table ownership");
-    }
-    crate::println!("paging: physical overhead charged and empty branches reclaimed");
-    crate::println!("paging: partial anonymous unmap reclamation tests passed");
-    let restricted = AddressSpace::new().unwrap();
-    let memory = Arc::new(Memory::anonymous(3 * PAGE, false, false).unwrap());
-    restricted
-        .map_restricted(memory, 0, 3 * PAGE, 0x100000, vm::READ, vm::READ)
-        .unwrap();
-    restricted.protect(0x101000, PAGE, 0).unwrap();
-    assert!(matches!(
-        restricted.protect(0x100000, 3 * PAGE, vm::READ | vm::WRITE),
-        Err(Error::AccessDenied)
-    ));
-    assert!(matches!(
-        restricted.protect(0x101000, PAGE, vm::EXECUTE),
-        Err(Error::AccessDenied)
-    ));
-    restricted.protect(0x100000, 3 * PAGE, vm::READ).unwrap();
-    {
-        let child = AddressSpace::new().unwrap();
-        restricted
-            .fork_into(&child, crate::account::Account::new(3 * PAGE))
-            .unwrap();
-        assert!(matches!(
-            child.protect(0x100000, PAGE, vm::READ | vm::WRITE),
-            Err(Error::AccessDenied)
-        ));
-        let borrowed = AddressSpace::new().unwrap();
-        restricted.vfork_into(&borrowed).unwrap();
-        assert!(matches!(
-            borrowed.protect(0x101000, PAGE, vm::READ | vm::EXECUTE),
-            Err(Error::AccessDenied)
-        ));
-    }
-    crate::println!("paging: delegated mapping permission checks passed");
-    crate::println!("paging: allocation failure rollback tests passed");
-}
+const AUTO_BASE: u64 = dross_abi::layout::AUTO_BASE;
 
 impl AddressSpace {
-    #[cfg(feature = "audit-test")]
     pub fn new() -> Result<AddressSpace, Error> {
         Self::new_in(crate::account::current())
     }
@@ -394,7 +138,7 @@ impl AddressSpace {
         let charge = account.reserve(PAGE)?;
         let pml4 = mem::try_alloc_phys_zeroed(1)?;
         let k = table(kernel_pml4());
-        table(pml4)[256..].copy_from_slice(&k[256..]);
+        table(pml4)[2..].copy_from_slice(&k[2..]);
         Ok(AddressSpace {
             pml4,
             _root_charge: charge,
@@ -411,7 +155,7 @@ impl AddressSpace {
     /// Every thread has switched away. Only the root/status page remains.
     pub fn clear(&self) {
         let mappings = core::mem::take(&mut self.inner.lock().mappings);
-        table(self.pml4)[..256].fill(0);
+        table(self.pml4)[..2].fill(0);
         let tables = core::mem::take(&mut *self.tables.lock());
         for allocation in tables {
             mem::free_phys(allocation.phys, 1);
@@ -433,7 +177,6 @@ impl AddressSpace {
         let _inner = self.inner.lock();
         let mut allocations = self.tables.lock();
         let mut retired = false;
-        // A table at `level` covers addresses from `base`, each entry 4 KiB << 9 * (level - 1).
         fn empty(
             phys: u64,
             level: u32,
@@ -446,21 +189,17 @@ impl AddressSpace {
             let span = PAGE << (9 * (level - 1));
             let mut unused = true;
             for (index, entry) in table(phys).iter_mut().enumerate() {
-                if *entry & 1 == 0 {
+                if *entry & V == 0 {
                     continue;
                 }
                 let at = base + index as u64 * span;
-                if level > 1
-                    && *entry & F::HUGE_PAGE.bits() == 0
-                    && at < range.1
-                    && at + span > range.0
-                {
-                    let child = *entry & 0x000f_ffff_ffff_f000;
-                    if empty(child, level - 1, at, range, allocations, batch, retired) {
+                if level > 1 && *entry & (R | W | X) == 0 && at < range.1 && at + span > range.0 {
+                    let next = child(*entry);
+                    if empty(next, level - 1, at, range, allocations, batch, retired) {
                         *entry = 0;
                         allocations
                             .iter_mut()
-                            .find(|a| a.phys == child)
+                            .find(|a| a.phys == next)
                             .unwrap()
                             .retired = batch;
                         *retired = true;
@@ -471,15 +210,15 @@ impl AddressSpace {
             }
             unused
         }
-        for (index, entry) in table(self.pml4)[..256].iter_mut().enumerate() {
-            let at = (index as u64) << 39;
-            if *entry & 1 == 0 || at >= end || at + (1 << 39) <= start {
+        for (index, entry) in table(self.pml4)[..2].iter_mut().enumerate() {
+            let at = (index as u64) << 30;
+            if *entry & V == 0 || at >= end || at + (1 << 30) <= start {
                 continue;
             }
-            let child = *entry & 0x000f_ffff_ffff_f000;
+            let next = child(*entry);
             if empty(
-                child,
-                3,
+                next,
+                2,
                 at,
                 (start, end),
                 &mut allocations,
@@ -489,7 +228,7 @@ impl AddressSpace {
                 *entry = 0;
                 allocations
                     .iter_mut()
-                    .find(|a| a.phys == child)
+                    .find(|a| a.phys == next)
                     .unwrap()
                     .retired = batch;
                 retired = true;
@@ -569,7 +308,7 @@ impl AddressSpace {
     pub fn replace_from(&self, image: &Self) {
         let mut old = self.inner.lock();
         let mut new = image.inner.lock();
-        for index in 0..256 {
+        for index in 0..2 {
             core::mem::swap(&mut table(self.pml4)[index], &mut table(image.pml4)[index]);
         }
         core::mem::swap(&mut *old, &mut *new);
@@ -578,8 +317,9 @@ impl AddressSpace {
         core::mem::swap(&mut *self.tables.lock(), &mut *image.tables.lock());
         drop(new);
         drop(old);
-        x86_64::instructions::tlb::flush_all();
+        serve_shootdown();
         shootdown(self.cpus.load(Ordering::Relaxed));
+        sync_icache();
     }
 
     pub fn pml4(&self) -> u64 {
@@ -590,14 +330,17 @@ impl AddressSpace {
         self.cpus.fetch_or(1 << cpu, Ordering::Relaxed);
     }
 
-    fn mapper(&self) -> OffsetPageTable<'static> {
-        // SAFETY: this space's PML4 in the direct map; callers hold `inner`.
-        unsafe {
-            OffsetPageTable::new(
-                &mut *(virt(self.pml4) as *mut PageTable),
-                VirtAddr::new(bootinfo::DIRECT_MAP),
-            )
-        }
+    fn allocate_table(&self) -> Result<u64, Error> {
+        let mut tables = self.tables.lock();
+        tables.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let charge = self.account.reserve(PAGE)?;
+        let phys = mem::try_alloc_phys_zeroed(1)?;
+        tables.push(TableAllocation {
+            phys,
+            retired: 0,
+            _charge: charge,
+        });
+        Ok(phys)
     }
 
     /// Writes the page table entries of a mapping at `addr` (or none if it maps nothing).
@@ -608,51 +351,46 @@ impl AddressSpace {
     /// Installs `count` pages of a mapping at `addr`, from page `first`. A page of paged memory with no frame yet stays
     /// out, for a fault to bring, and one already in is left alone.
     fn install_pages(&self, addr: u64, m: &Mapping, first: u64, count: u64) -> Result<(), Error> {
-        let Some(mem) = &m.mem else { return Ok(()) };
+        let Some(memory) = &m.mem else { return Ok(()) };
         if m.flags & (vm::READ | vm::WRITE | vm::EXECUTE) == 0 {
             return Ok(());
         }
-        let mut pf = F::PRESENT | F::USER_ACCESSIBLE;
-        if m.flags & vm::WRITE != 0 {
-            pf |= F::WRITABLE;
-        }
-        if m.flags & vm::EXECUTE == 0 {
-            pf |= F::NO_EXECUTE;
-        }
-        if mem.uncached() {
-            pf |= F::NO_CACHE | F::WRITE_THROUGH;
-        }
-        let parent = F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE;
-        let mut mapper = self.mapper();
-        let paged = mem.is_paged();
+        let flags = V
+            | U
+            | A
+            | D
+            | R
+            | if m.flags & vm::WRITE != 0 { W } else { 0 }
+            | if m.flags & vm::EXECUTE != 0 { X } else { 0 };
+        let mut changed = false;
         for i in first..first + count {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr + i * PAGE));
-            let phys = mem.page_phys(((m.offset + i * PAGE) / PAGE) as usize);
-            if paged && phys == 0 {
+            let phys = memory.page_phys(((m.offset + i * PAGE) / PAGE) as usize);
+            if memory.is_paged() && phys == 0 {
                 continue;
             }
-            #[cfg(feature = "audit-test")]
-            if LEAVES_BEFORE_FAILURE.load(Ordering::Relaxed) >= 0
-                && LEAVES_BEFORE_FAILURE.fetch_sub(1, Ordering::Relaxed) == 0
-            {
-                drop(mapper);
-                self.uninstall(addr + first * PAGE, (i - first) * PAGE);
-                return Err(Error::NoMemory);
-            }
-            let frame = PhysFrame::containing_address(PhysAddr::new(phys));
-            // SAFETY: a user-half page of a checked range, to a frame the memory object owns or borrows.
-            match unsafe {
-                mapper.map_to_with_table_flags(page, frame, pf, parent, &mut TableFrames(self))
-            } {
-                Ok(flush) => flush.ignore(),
-                Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_))
-                    if paged => {}
-                Err(_) => {
-                    // A partially installed mapping must not outlive its backing object.
-                    drop(mapper);
+            let slot = match leaf_slot(self.pml4, addr + i * PAGE, || self.allocate_table()) {
+                Ok(slot) => slot,
+                Err(error) => {
                     self.uninstall(addr + first * PAGE, (i - first) * PAGE);
-                    return Err(Error::NoMemory);
+                    return Err(error);
                 }
+            };
+            unsafe {
+                if *slot & V != 0 && memory.is_paged() {
+                    continue;
+                }
+                if *slot & V != 0 {
+                    self.uninstall(addr + first * PAGE, (i - first) * PAGE);
+                    return Err(Error::Busy);
+                }
+                *slot = (phys >> 12) << 10 | flags;
+                changed = true;
+            }
+        }
+        if changed {
+            shootdown(self.cpus.load(Ordering::Acquire));
+            if m.flags & vm::EXECUTE != 0 {
+                sync_icache();
             }
         }
         Ok(())
@@ -668,32 +406,17 @@ impl AddressSpace {
         if mapping.flags & (vm::READ | vm::WRITE | vm::EXECUTE) == 0 {
             return Ok(());
         }
-        let parent_flags = (F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE).bits();
-        let mut allocator = TableFrames(self);
-        let mut last_leaf = None;
-        for page in 0..mapping.len / PAGE {
-            if memory.is_paged() && memory.page_phys(((mapping.offset / PAGE) + page) as usize) == 0
-            {
+        let mut last = None;
+        for i in 0..mapping.len / PAGE {
+            if memory.is_paged() && memory.page_phys(((mapping.offset / PAGE) + i) as usize) == 0 {
                 continue;
             }
-            let address = addr + page * PAGE;
-            if last_leaf == Some(address >> 21) {
+            let address = addr + i * PAGE;
+            if last == Some(address >> 21) {
                 continue;
             }
-            last_leaf = Some(address >> 21);
-            let mut table_phys = self.pml4;
-            for shift in [39, 30, 21] {
-                let entry = &mut table(table_phys)[((address >> shift) & 511) as usize];
-                if *entry & F::PRESENT.bits() == 0 {
-                    let frame = allocator.allocate_frame().ok_or(Error::NoMemory)?;
-                    let phys = frame.start_address().as_u64();
-                    mem::zero_phys(phys, 1);
-                    *entry = phys | parent_flags;
-                } else if *entry & F::HUGE_PAGE.bits() != 0 {
-                    return Err(Error::InvalidArgs);
-                }
-                table_phys = *entry & 0x000f_ffff_ffff_f000;
-            }
+            leaf_slot(self.pml4, address, || self.allocate_table())?;
+            last = Some(address >> 21);
         }
         Ok(())
     }
@@ -701,15 +424,11 @@ impl AddressSpace {
     /// A user-mode fault on a page not present. True if it is now there and the program can go on.
     pub fn fault(&self, addr: u64, error: u64) -> bool {
         const WINDOW: u64 = dross_abi::PAGER_CLUSTER;
-        if error & 1 != 0 {
-            return false;
-        }
-        let need = if error & 2 != 0 {
-            vm::WRITE
-        } else if error & 16 != 0 {
-            vm::EXECUTE
-        } else {
-            vm::READ
+        let need = match error {
+            12 => vm::EXECUTE,
+            13 => vm::READ,
+            15 => vm::WRITE,
+            _ => return false,
         };
         let at = addr & !(PAGE - 1);
         loop {
@@ -728,7 +447,8 @@ impl AddressSpace {
                     // Another CPU may have faulted while a replacement removed
                     // leaf entries, then waited here until rollback restored
                     // them. Retry the now-permitted resident mapping.
-                    return self.mapper().translate_addr(VirtAddr::new(addr)).is_some();
+                    return leaf_slot(self.pml4, addr, || Err(Error::NotFound))
+                        .is_ok_and(|slot| unsafe { *slot & V != 0 });
                 }
                 let offset = m.offset + (at - s);
                 if mem.page_phys((offset / PAGE) as usize) != 0 {
@@ -782,29 +502,12 @@ impl AddressSpace {
     /// too, before anything unmapped is freed or this thread returns to user mode. Interrupts stay off here, so a
     /// leaf table is cleared in one go instead of walking from the root for each of a large mapping's pages.
     fn uninstall(&self, addr: u64, len: u64) {
-        const HUGE: u64 = F::HUGE_PAGE.bits();
-        const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
-        let end = addr + len;
-        let mut at = addr;
-        while at < end {
-            let entry = table(self.pml4)[(at >> 39 & 511) as usize];
-            if entry & 1 == 0 {
-                at = (at | ((1 << 39) - 1)) + 1;
-                continue;
+        for page in 0..len / PAGE {
+            if let Ok(slot) = leaf_slot(self.pml4, addr + page * PAGE, || Err(Error::NotFound)) {
+                unsafe {
+                    *slot = 0;
+                }
             }
-            let entry = table(entry & ADDRESS)[(at >> 30 & 511) as usize];
-            if entry & 1 == 0 || entry & HUGE != 0 {
-                at = (at | ((1 << 30) - 1)) + 1;
-                continue;
-            }
-            let entry = table(entry & ADDRESS)[(at >> 21 & 511) as usize];
-            let next = ((at | ((1 << 21) - 1)) + 1).min(end);
-            if entry & 1 != 0 && entry & HUGE == 0 {
-                table(entry & ADDRESS)[(at >> 12 & 511) as usize..]
-                    [..((next - at) / PAGE) as usize]
-                    .fill(0);
-            }
-            at = next;
         }
     }
 
@@ -817,31 +520,32 @@ impl AddressSpace {
     }
 
     /// Picks a free range of `len` bytes (with a guard page after it), past mappings placed by address.
-    fn place(inner: &mut Inner, len: u64) -> Result<u64, Error> {
-        let mut a = inner.next;
-        while let Some((&s, m)) = inner
-            .mappings
-            .range(
-                ..a.checked_add(len)
-                    .and_then(|v| v.checked_add(PAGE))
-                    .ok_or(Error::OutOfRange)?,
-            )
-            .next_back()
-        {
-            if s + m.len <= a {
-                break;
+    fn place(inner: &Inner, len: u64) -> Result<u64, Error> {
+        // Search one bounded window at a time. A cursor near the address-space
+        // ceiling must wrap and reuse unmapped holes, rather than exhaust VA.
+        fn gap(inner: &Inner, mut at: u64, limit: u64, len: u64) -> Option<u64> {
+            loop {
+                if at < PAGE || at.checked_add(len)? > limit {
+                    return None;
+                }
+                let end_with_guard = at.checked_add(len)?.saturating_add(PAGE).min(USER_TOP);
+                let Some((&start, mapping)) = inner.mappings.range(..end_with_guard).next_back()
+                else {
+                    return Some(at);
+                };
+                if start + mapping.len <= at {
+                    return Some(at);
+                }
+                at = start.checked_add(mapping.len)?.checked_add(PAGE)?;
             }
-            a = s
-                .checked_add(m.len)
-                .and_then(|v| v.checked_add(PAGE))
-                .ok_or(Error::OutOfRange)?;
         }
-        Self::check_range(a, len)?;
-        inner.next = a
-            .checked_add(len)
-            .and_then(|v| v.checked_add(PAGE))
+        let cursor = inner.next.clamp(PAGE, USER_TOP);
+        let address = gap(inner, cursor, USER_TOP, len)
+            .or_else(|| gap(inner, AUTO_BASE, cursor, len))
+            .or_else(|| gap(inner, PAGE, AUTO_BASE.min(cursor), len))
             .ok_or(Error::OutOfRange)?;
-        Ok(a)
+        Self::check_range(address, len)?;
+        Ok(address)
     }
 
     /// Maps owned backing with its full permission ceiling.
@@ -924,10 +628,19 @@ impl AddressSpace {
         if offset.checked_add(len).is_none_or(|e| e > mem.size()) {
             return Err(Error::OutOfRange);
         }
+        if mem.uncached()
+            && (flags & vm::EXECUTE != 0
+                || !crate::rv64::device_memory_allowed(
+                    mem.page_phys((offset / PAGE) as usize),
+                    len,
+                ))
+        {
+            return Err(Error::AccessDenied);
+        }
         if !mem.writable() {
             max_flags &= !vm::WRITE;
         }
-        // x86 present user pages are readable even when only WRITE/EXECUTE was requested.
+        // Writable Sv39 pages require READ; this interface keeps readable executable mappings.
         let requested = flags & (vm::READ | vm::WRITE | vm::EXECUTE);
         let effective = requested | if requested != 0 { vm::READ } else { 0 };
         if effective & !max_flags != 0 {
@@ -947,7 +660,8 @@ impl AddressSpace {
         replace: bool,
     ) -> Result<u64, Error> {
         let mut inner = self.inner.lock();
-        let addr = if addr == 0 {
+        let automatic = addr == 0;
+        let addr = if automatic {
             Self::place(&mut inner, len)?
         } else {
             addr
@@ -973,6 +687,9 @@ impl AddressSpace {
             }
             let result = self.install(addr, &mapping);
             if result.is_ok() {
+                if automatic {
+                    inner.next = end.saturating_add(PAGE).min(USER_TOP);
+                }
                 inner.mappings.insert(addr, mapping);
             }
             drop(inner);
@@ -1053,6 +770,9 @@ impl AddressSpace {
             inner.mappings.insert(start, survivor);
         }
         inner.mappings.insert(addr, mapping);
+        if automatic {
+            inner.next = end.saturating_add(PAGE).min(USER_TOP);
+        }
         drop(inner);
         // Old backing survives until every CPU has invalidated old translations.
         self.finish(addr, len, Vec::new());
@@ -1202,7 +922,10 @@ impl AddressSpace {
         for &k in &keys {
             let mut m = inner.mappings.get(&k).unwrap().clone();
             if m.mem.is_none() && flags != 0 {
-                m.mem = Some(Arc::new(Memory::anonymous_paged(m.len)?));
+                m.mem = Some(Arc::new(Memory::anonymous_paged_in(
+                    m.len,
+                    self.account.clone(),
+                )?));
                 m.offset = 0;
             }
             m.flags = flags | (m.flags & FORK_SHARED);
@@ -1245,7 +968,7 @@ impl AddressSpace {
     ) -> Result<R, Error> {
         if len == 0 {
             let _inner = self.inner.lock();
-            return Ok(f(ptr as *mut u8));
+            return Ok(with_sum(|| f(ptr as *mut u8)));
         }
         let end = ptr.checked_add(len).ok_or(Error::InvalidArgs)?;
         let need = if write { vm::WRITE } else { vm::READ };
@@ -1291,7 +1014,7 @@ impl AddressSpace {
             if !covered {
                 return Err(Error::InvalidArgs);
             }
-            return Ok(f(ptr as *mut u8));
+            return Ok(with_sum(|| f(ptr as *mut u8)));
         }
     }
 
@@ -1440,6 +1163,29 @@ impl AddressSpace {
     }
 
     /// Bytes of address space in use, and of those with memory behind them.
+    /// Validate the delegated executable range before synchronizing instruction visibility.
+    pub fn sync_icache(&self, start: u64, end: u64) -> Result<(), Error> {
+        if start > end || end > USER_TOP {
+            return Err(Error::OutOfRange);
+        }
+        let inner = self.inner.lock();
+        let mut at = start;
+        while at < end {
+            let (&base, mapping) = inner
+                .mappings
+                .range(..=at)
+                .next_back()
+                .ok_or(Error::NotFound)?;
+            if at >= base + mapping.len || mapping.mem.is_none() || mapping.flags & vm::EXECUTE == 0
+            {
+                return Err(Error::AccessDenied);
+            }
+            at = end.min(base + mapping.len);
+        }
+        drop(inner);
+        sync_icache();
+        Ok(())
+    }
     pub fn sizes(&self) -> (u64, u64) {
         let inner = self.inner.lock();
         inner.mappings.values().fold((0, 0), |(all, backed), m| {
@@ -1479,55 +1225,38 @@ impl Drop for AddressSpace {
     }
 }
 
-/// Flushes the TLBs of the CPUs in `mask` (other than this one) and waits until they have. While waiting,
-/// serves requests aimed at this CPU, so two CPUs shooting at each other don't deadlock.
-static SHOOTDOWN_LOCK: Mutex<()> = Mutex::new(());
-pub fn shootdown(mask: u64) {
-    // A space only this CPU has loaded: nothing to wait for, so no waiting behind a shootdown of a busy CPU either.
-    if mask & !(1 << cpu::this().index) == 0 {
-        x86_64::instructions::tlb::flush_all();
-        return;
+fn with_sum<T>(f: impl FnOnce() -> T) -> T {
+    let status: u64;
+    unsafe {
+        core::arch::asm!("csrrs {}, sstatus, {}",out(reg) status,in(reg) 1u64<<18);
     }
-    let _serial = loop {
-        if let Some(guard) = SHOOTDOWN_LOCK.try_lock() {
-            break guard;
-        }
-        serve_shootdown();
-        core::hint::spin_loop();
-    };
-    // Leaf invalidations performed while unlinking mappings precede pruning
-    // their empty parent tables. Flush the local paging-structure caches too,
-    // before those table frames can be reused for unrelated data or mappings.
-    x86_64::instructions::tlb::flush_all();
-    let me = cpu::this().index;
-    let mut sent = 0u64;
-    for i in 0..cpu::MAX_CPUS {
-        if mask & 1 << i == 0 || i as u32 == me {
-            continue;
-        }
-        if let Some(pc) = cpu::get(i) {
-            pc.sched.flush_pending.store(true, Ordering::Release);
-            apic::send_ipi(pc.apic_id, interrupts::SHOOTDOWN as u64);
-            sent |= 1 << i;
+    let value = f();
+    if status & (1 << 18) == 0 {
+        unsafe {
+            core::arch::asm!("csrc sstatus, {}",in(reg) 1u64<<18);
         }
     }
-    for i in 0..cpu::MAX_CPUS {
-        if sent & 1 << i == 0 {
-            continue;
-        }
-        let pc = cpu::get(i).unwrap();
-        while pc.sched.flush_pending.load(Ordering::Acquire) {
-            serve_shootdown();
-            core::hint::spin_loop();
-        }
+    value
+}
+pub fn sync_icache() {
+    unsafe {
+        core::arch::asm!("fence rw, rw", "fence.i");
+    }
+    if crate::smp::online() > 1 {
+        let r = crate::rv64::sbi(0x52464e43, 0, [0, u64::MAX, 0, 0, 0, 0]);
+        assert_eq!(r.0, 0, "SBI remote instruction fence");
     }
 }
-
 pub fn serve_shootdown() {
-    let pc = cpu::this();
-    if pc.sched.flush_pending.load(Ordering::Acquire) {
-        x86_64::instructions::tlb::flush_all();
-        pc.sched.flush_pending.store(false, Ordering::Release);
+    unsafe {
+        core::arch::asm!("sfence.vma");
+    }
+}
+pub fn shootdown(_: u64) {
+    serve_shootdown();
+    if crate::smp::online() > 1 {
+        let r = crate::rv64::sbi(0x52464e43, 1, [0, u64::MAX, 0, 0, 0, 0]);
+        assert_eq!(r.0, 0, "SBI remote TLB fence");
     }
 }
 
@@ -1559,4 +1288,184 @@ impl RemoteBuffer {
             }
         }
     }
+}
+#[cfg(feature = "audit-test")]
+pub fn audit_test() {
+    let account = crate::account::Account::new(8 << 20);
+    let space = AddressSpace::new_in(account.clone()).unwrap();
+    let memory = Arc::new(Memory::anonymous_in(8192, false, false, account.clone()).unwrap());
+    let before = mem::free_bytes();
+    let charged = account.stats()[0];
+    for failure in 0..3 {
+        mem::fail_after(failure);
+        assert!(matches!(
+            space.map(memory.clone(), 0, 8192, 0x3ff000, vm::READ),
+            Err(Error::NoMemory)
+        ));
+        mem::fail_after(-1);
+        assert_eq!(account.stats()[0], charged);
+        assert_eq!(mem::free_bytes(), before);
+        space
+            .map(memory.clone(), 0, 8192, 0x3ff000, vm::READ)
+            .unwrap();
+        space.unmap(0x3ff000, 8192).unwrap();
+        assert_eq!(account.stats()[0], charged);
+        assert_eq!(mem::free_bytes(), before);
+    }
+    drop(space);
+    drop(memory);
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("rv64: page-table allocation rollback and retry passed");
+    audit_reservation_account();
+    audit_address_reuse();
+    audit_policy();
+}
+
+pub fn fault(address: u64, cause: u64) -> bool {
+    crate::sched::current_process().aspace.fault(address, cause)
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_policy() {
+    let account = crate::account::Account::new(16 << 20);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let first = Arc::new(Memory::anonymous_paged_in(3 * PAGE, account.clone()).unwrap());
+        let second = Arc::new(Memory::anonymous_paged_in(PAGE, account.clone()).unwrap());
+        let memory = Arc::new(Memory::composed(alloc::vec![first, second], None).unwrap());
+        space
+            .map_restricted(
+                memory,
+                0,
+                4 * PAGE,
+                0x400000,
+                vm::READ | vm::WRITE,
+                vm::READ | vm::WRITE,
+            )
+            .unwrap();
+        space
+            .copy_remote(0x400000 + 3 * PAGE - 2, &mut [1, 2, 3, 4], true)
+            .unwrap();
+        let mut check = [0; 4];
+        space
+            .copy_remote(0x400000 + 3 * PAGE - 2, &mut check, false)
+            .unwrap();
+        assert_eq!(check, [1, 2, 3, 4]);
+        assert!(matches!(
+            space.protect(0x400000, PAGE, vm::EXECUTE),
+            Err(Error::AccessDenied)
+        ));
+        space.protect(0x401000, PAGE, vm::READ).unwrap();
+        assert!(space.copy_remote(0x401000, &mut [9], true).is_err());
+        let child = AddressSpace::new_in(account.clone()).unwrap();
+        space.fork_into(&child, account.clone()).unwrap();
+        child.copy_remote(0x400000, &mut [42], true).unwrap();
+        space.copy_remote(0x400000, &mut check[..1], false).unwrap();
+        assert_eq!(check[0], 0);
+        let borrowed = AddressSpace::new_in(account.clone()).unwrap();
+        space.vfork_into(&borrowed).unwrap();
+        borrowed.copy_remote(0x400000, &mut [17], true).unwrap();
+        space.copy_remote(0x400000, &mut check[..1], false).unwrap();
+        assert_eq!(check[0], 17);
+        space.unmap_range(0x401000, 2 * PAGE).unwrap();
+        assert!(space.lookup(0x401000).is_none());
+        assert!(space.lookup(0x400000).is_some() && space.lookup(0x403000).is_some());
+        assert_eq!(space.sizes().0, 2 * PAGE);
+        space.reserve(PAGE, 0x500000, false).unwrap();
+        assert!(space.copy_remote(0x500000, &mut check[..1], false).is_err());
+        space.protect(0x500000, PAGE, vm::READ | vm::WRITE).unwrap();
+        space.copy_remote(0x500000, &mut [31], true).unwrap();
+        space.copy_remote(0x500000, &mut check[..1], false).unwrap();
+        assert_eq!(check[0], 31);
+    }
+    assert_eq!(account.stats()[0], 0);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let old = Arc::new(Memory::anonymous_in(PAGE, false, false, account.clone()).unwrap());
+        old.write(0, &[73]).unwrap();
+        space
+            .map(old, 0, PAGE, 0x1ff000, vm::READ | vm::WRITE)
+            .unwrap();
+        let new = Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        let charged = account.stats()[0];
+        let free = mem::free_bytes();
+        mem::fail_after(0);
+        let result = space.map_replace_restricted(new, 0, 2 * PAGE, 0x1ff000, vm::READ, vm::READ);
+        mem::fail_after(-1);
+        assert!(matches!(result, Err(Error::NoMemory)));
+        assert!(account.stats()[0] <= charged);
+        assert!(mem::free_bytes() >= free);
+        let mut check = [0];
+        space.copy_remote(0x1ff000, &mut check, false).unwrap();
+        assert_eq!(check, [73]);
+        assert!(space.lookup(0x200000).is_none());
+        let image = AddressSpace::new_in(account.clone()).unwrap();
+        let memory = Arc::new(Memory::anonymous_in(PAGE, false, false, account.clone()).unwrap());
+        memory.write(0, &[99]).unwrap();
+        image.map(memory, 0, PAGE, 0x600000, vm::READ).unwrap();
+        space.replace_from(&image);
+        assert!(space.lookup(0x1ff000).is_none());
+        space.copy_remote(0x600000, &mut check, false).unwrap();
+        assert_eq!(check, [99]);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!(
+        "rv64: Unix range, composed pages, fork/vfork, permissions and atomic replacement passed"
+    );
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_reservation_account() {
+    let account = crate::account::Account::new(PAGE);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        space.reserve(PAGE, 0x100000, false).unwrap();
+        assert!(matches!(
+            space.protect(0x100000, PAGE, vm::READ | vm::WRITE),
+            Err(Error::NoMemory)
+        ));
+        assert_eq!(space.sizes(), (PAGE, 0));
+        assert!(space.lookup(0x100000).is_none());
+        assert_eq!(account.stats()[0], PAGE);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!("paging: reserved backing obeys controlled task account quota");
+}
+
+#[cfg(feature = "audit-test")]
+fn audit_address_reuse() {
+    let account = crate::account::Account::new(1 << 20);
+    {
+        let space = AddressSpace::new_in(account.clone()).unwrap();
+        let memory =
+            Arc::new(Memory::anonymous_in(2 * PAGE, false, false, account.clone()).unwrap());
+        let first = space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ).unwrap();
+        space.unmap(first, 2 * PAGE).unwrap();
+        space.inner.lock().next = USER_TOP - PAGE;
+        let reused = space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ).unwrap();
+        assert_eq!(reused, first);
+        space.unmap(reused, 2 * PAGE).unwrap();
+        space.inner.lock().next = AUTO_BASE;
+        mem::fail_after(0);
+        let failed = space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ);
+        mem::fail_after(-1);
+        assert!(matches!(failed, Err(Error::NoMemory)));
+        assert_eq!(space.inner.lock().next, AUTO_BASE);
+        assert_eq!(
+            space.map(memory.clone(), 0, 2 * PAGE, 0, vm::READ).unwrap(),
+            AUTO_BASE
+        );
+        space.unmap(AUTO_BASE, 2 * PAGE).unwrap();
+        space.reserve(USER_TOP - PAGE, PAGE, false).unwrap();
+        let before = space.inner.lock().next;
+        assert!(matches!(
+            space.map(memory, 0, PAGE, 0, vm::READ),
+            Err(Error::OutOfRange)
+        ));
+        assert_eq!(space.inner.lock().next, before);
+    }
+    assert_eq!(account.stats()[0], 0);
+    crate::println!(
+        "paging: automatic mappings reuse holes after wrap, preserve failed cursors and reject full spaces"
+    );
 }

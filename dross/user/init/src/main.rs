@@ -15,7 +15,7 @@ fn main(boot: Handle) -> i32 {
     let names: alloc::vec::Vec<_> = b.handles.iter().map(|(n, _)| n.as_str()).collect();
     println!("started with {}", names.join(" "));
     let system = b.handle("resource/system").expect("system resource");
-    let ioport = b.handle("resource/ioport").expect("ioport resource");
+    let ioport = b.handle("resource/ioport");
 
     let mut ok = true;
     // Linux programs from init.conf: `start MODULE ARGS...` runs one; `check MODULE CODE ARGS...` runs one and
@@ -96,10 +96,11 @@ fn main(boot: Handle) -> i32 {
     }
 
     // pcid gets the ECAM, physical memory for BARs, interrupts and the IOMMU; each driver a channel to it.
-    let (Some(pcid), Some(ecam)) = (b.handle("module/pcid"), b.value_u64("ecam")) else {
-        println!("no pcid or no ECAM: no drivers");
-        sys::system_exit(system, if ok { 0 } else { 1 });
-    };
+    let test = b.value("hypervisor") == Some("1");
+    let mut drivers: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    let mut driver_ends = alloc::vec::Vec::new();
+    let mut conf_ends = alloc::vec::Vec::new();
+    if let (Some(pcid), Some(ecam)) = (b.handle("module/pcid"), b.value_u64("ecam")) {
     let buses = b.value("ecam-buses").unwrap_or("0 0");
     let last: u64 = buses.split(' ').nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
     let physical = b.handle("resource/physical").unwrap();
@@ -115,26 +116,26 @@ fn main(boot: Handle) -> i32 {
         pb=pb.handle("power",end);
     }
     if let Some(owned)=b.value("kernel-owned-bdfs") {pb=pb.value("kernel-owned-bdfs",owned);}
-    let test = b.value("hypervisor") == Some("1");
     // QEMU's edu device only exists under QEMU; init.conf can start usbd itself (`native usbd @seat=input`).
     let conf_usbd = lines.iter().any(|w| w[0] == "native" && w.get(1) == Some(&"usbd"));
-    let drivers: alloc::vec::Vec<&str> = ["edutest", "usbd"].into_iter().filter(|&d| (d != "edutest" || test) && (d != "usbd" || !conf_usbd)).collect();
-    let mut driver_ends = alloc::vec::Vec::new();
+    drivers = ["edutest", "usbd"].into_iter().filter(|&d| (d != "edutest" || test) && (d != "usbd" || !conf_usbd)).collect();
     for &d in &drivers {
         let (mine, theirs) = sys::channel_create().unwrap();
         pb = pb.handle(&alloc::format!("client/{d}"), mine);
         driver_ends.push(theirs);
     }
-    let mut conf_ends = alloc::vec::Vec::new();
     for (i, _) in lines.iter().enumerate() {
         let (mine, theirs) = sys::channel_create().unwrap();
         pb = pb.handle(&alloc::format!("client/conf{i}"), mine);
-        conf_ends.push(theirs);
+        conf_ends.push(Some(theirs));
     }
     bootstrap::spawn(pcid, "pcid", pb, u64::MAX).expect("spawn pcid");
+    } else {
+        conf_ends.resize(lines.len(), None);
+    }
     // init.conf's `start` and `native` lines up to the first `wait` (services such as ethd's network log) before
     // anything else, so their output covers the rest of the run; the rest run in order below.
-    let mut ends: alloc::vec::Vec<Option<Handle>> = conf_ends.into_iter().map(Some).collect();
+    let mut ends: alloc::vec::Vec<Option<Handle>> = conf_ends;
     let early = all.iter().position(|w| matches!(w[0], "wait" | "require" | "root")).unwrap_or(all.len());
     let mut li = 0;
     for words in &all[..early] {
@@ -145,7 +146,7 @@ fn main(boot: Handle) -> i32 {
     }
 
     if let Some(img) = b.handle("module/selftest") {
-        let com1 = sys::resource_sub(ioport, 0x3f8, 8).unwrap();
+        let com1 = sys::resource_sub(ioport.expect("selftest requires I/O ports"), 0x3f8, 8).unwrap();
         let mut bb = Builder::default().handle("module/selftest", sys::dup(img, rights::ALL).unwrap()).handle("resource/com1", com1)
             .handle("resource/iommu", sys::dup(b.handle("resource/iommu").unwrap(), rights::ALL).unwrap())
             .handle("resource/irq", sys::dup(b.handle("resource/irq").unwrap(), rights::ALL).unwrap())
@@ -279,16 +280,16 @@ fn main(boot: Handle) -> i32 {
             "channel" | "netservice" | "mount" | "physical" | "ioport" | "root" | "broker" => {}
             "start" | "native" => li += 1,
             "check" | "native-check" => {
-                let end = ends[li].take().unwrap();
+                let end = ends[li].take();
                 li += 1;
                 let want = words.get(2).and_then(|c| c.parse::<i64>().ok());
                 let mut words_argv = alloc::vec![words[1]];
                 words_argv.extend_from_slice(&words[3..]);
                 let args = take_ends(&b, &mut channels, &words_argv);
                 let process = if words[0] == "native-check" {
-                    launch_native(&b, &args, Some(end))
+                    launch_native(&b, &args, end)
                 } else {
-                    launch(&b, &args, Some(end))
+                    launch(&b, &args, end)
                 };
                 match process {
                     Some(p) => {

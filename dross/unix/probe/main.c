@@ -27,6 +27,18 @@ static void check(const char *name, int ok) { printf("unix: %s %s (errno %d)\n",
 static int run(const char *command) {
  pid_t p=fork(); if(p<0)return -1; if(!p){execl("/bin/sh","sh","-c",command,(char*)0);_exit(127);} int status; if(waitpid(p,&status,0)!=p)return -1; return WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);
 }
+static int run_timed(const char *command) {
+ pid_t p=fork();if(p<0)return -1;
+ if(!p){setpgid(0,0);execl("/bin/sh","sh","-c",command,(char*)0);_exit(127);}
+ setpgid(p,p);int status;
+ for(int i=0;i<5000;i++){
+  pid_t got=waitpid(p,&status,WNOHANG);
+  if(got==p)return WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);
+  if(got<0&&errno!=EINTR)return -1;
+  usleep(10000);
+ }
+ kill(-p,SIGKILL);while(waitpid(p,&status,0)<0&&errno==EINTR){}return -1;
+}
 static volatile sig_atomic_t got_signal;
 static void handler(int n) { got_signal=n; }
 // SO_RCVTIMEO and SO_SNDTIMEO on TCP sockets: a quiet socket gives up with EAGAIN, about on time.
@@ -111,6 +123,8 @@ static void namespace_checks(void) {
 }
 int main(int argc,char **argv) {
  if(argc==3&&!strcmp(argv[1],"--check-fd"))return fcntl(atoi(argv[2]),F_GETFD)==-1&&errno==EBADF?0:1;
+ int local=argc==2&&!strcmp(argv[1],"--local");
+ if(argc!=1&&!local)return 2;
  setbuf(stdout,0); puts("unix: probe started");
  pid_t spawned;char *spawn_args[]={"sh","-c","exit 9",0};int spawn_status=0;
  int spawn_error=posix_spawn(&spawned,"/bin/sh",0,0,spawn_args,environ);if(!spawn_error)waitpid(spawned,&spawn_status,0);
@@ -157,13 +171,28 @@ int main(int argc,char **argv) {
  check("stopped signals wait for ignored SIGCONT",stopped&&stayed&&WIFEXITED(status)&&WEXITSTATUS(status)==42);
  check("dynamically linked program and dlopen",run("/usr/bin/dyntest")==0);
  check("Alpine's dynamically linked BusyBox",run("test \"$(/opt/alpine/bin/busybox sh -c 'x=$(/opt/alpine/bin/busybox echo 6); echo $((x*7))')\" = 42")==0);
+#if defined(__riscv)
+ check("dynamic linker as a command",run("/lib/ld-musl-riscv64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
+#else
  check("dynamic linker as a command",run("/lib/ld-musl-x86_64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
+#endif
  flock_checks();network_checks();namespace_checks();
  check("missing executable",run("/does-not-exist")==127);
  check("host key provisioning",run("/usr/sbin/dropbearconvert openssh dropbear /etc/test-hostkey /etc/dropbear/hostkey")==0);
  pid_t server=fork();if(!server){execl("/usr/sbin/dropbear","dropbear","-F","-r","/etc/dropbear/hostkey","-p","22",(char*)0);_exit(127);}
  check("sshd process",server>0);puts("unix: SSH READY");
- int seen=0;for(int i=0;i<6000;i++){if(access("/tmp/ssh-done",F_OK)==0){seen=1;break;}usleep(10000);}
- check("OpenSSH remote acceptance",seen);kill(server,SIGTERM);while(waitpid(server,&status,0)<0&&errno==EINTR){}
+ if(local){
+  int ready=0;struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(22),.sin_addr={.s_addr=htonl(INADDR_LOOPBACK)}};
+  for(int i=0;i<200;i++){int sock=socket(AF_INET,SOCK_STREAM,0);if(sock>=0){ready=connect(sock,(struct sockaddr*)&addr,sizeof(addr))==0;close(sock);}if(ready)break;usleep(10000);}
+  check("local sshd listening",ready);
+  int keys=run("/usr/sbin/dropbearconvert openssh dropbear /etc/test-client /etc/dropbear/client && /usr/sbin/dropbearconvert openssh dropbear /etc/test-stranger /etc/dropbear/stranger")==0;
+  check("local client key provisioning",keys);
+  check("local SSH authenticated command",ready&&keys&&run_timed("/usr/sbin/dbclient -y -i /etc/dropbear/client -p 22 root@127.0.0.1 'printf unix-local-ssh-ok' > /tmp/local-ssh-output && test \"$(cat /tmp/local-ssh-output)\" = unix-local-ssh-ok")==0);
+  check("local SSH rejects unauthorized key",ready&&keys&&run_timed("if /usr/sbin/dbclient -y -i /etc/dropbear/stranger -p 22 root@127.0.0.1 'exit 0' > /tmp/local-ssh-denied 2>&1; then exit 1; fi; grep -q 'No auth methods could be used' /tmp/local-ssh-denied")==0);
+ }else{
+  int seen=0;for(int i=0;i<6000;i++){if(access("/tmp/ssh-done",F_OK)==0){seen=1;break;}usleep(10000);}
+  check("OpenSSH remote acceptance",seen);
+ }
+ if(server>0){kill(server,SIGTERM);while(waitpid(server,&status,0)<0&&errno==EINTR){}}
  printf("unix: %s (%d failures)\n",failures?"FAILED":"ALL PASSED",failures);return failures?1:0;
 }

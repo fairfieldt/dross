@@ -138,32 +138,34 @@ fn stat(p: &Process, path: &str, follow: bool, ptr: u64, extended: bool) -> R {
     let (_, node) = vfs::lookup_as(p, path, follow)?;
     let attr = *node.attr.lock();
     let len = node.len();
-    let mut bytes = alloc::vec![0; if extended { 256 } else { 144 }];
-    if extended {
-        bytes[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
-        bytes[4..8].copy_from_slice(&4096u32.to_le_bytes());
-        bytes[16..20].copy_from_slice(&(node.links() as u32).to_le_bytes());
-        bytes[20..24].copy_from_slice(&attr.uid.to_le_bytes());
-        bytes[24..28].copy_from_slice(&attr.gid.to_le_bytes());
-        bytes[28..30].copy_from_slice(&(attr.mode as u16).to_le_bytes());
-        bytes[32..40].copy_from_slice(&node.inode().to_le_bytes());
-        bytes[40..48].copy_from_slice(&len.to_le_bytes());
-        bytes[140..144].copy_from_slice(&(node.device() as u32).to_le_bytes());
-    } else {
-        bytes[0..8].copy_from_slice(&node.device().to_le_bytes());
-        bytes[8..16].copy_from_slice(&node.inode().to_le_bytes());
-        bytes[16..24].copy_from_slice(&node.links().to_le_bytes());
-        bytes[24..28].copy_from_slice(&attr.mode.to_le_bytes());
-        bytes[28..32].copy_from_slice(&attr.uid.to_le_bytes());
-        bytes[32..36].copy_from_slice(&attr.gid.to_le_bytes());
-        bytes[48..56].copy_from_slice(&len.to_le_bytes());
-        bytes[56..64].copy_from_slice(&4096u64.to_le_bytes());
+    if !extended {
+        let fields = super::super::abi::Stat {
+            device: node.device(),
+            inode: node.inode(),
+            links: node.links(),
+            mode: attr.mode,
+            uid: attr.uid,
+            gid: attr.gid,
+            size: len,
+            block_size: 4096,
+            times: [attr.atime, attr.mtime, attr.ctime],
+            ..Default::default()
+        };
+        let mut bytes = [0; super::super::abi::STAT_MAX_BYTES];
+        super::super::abi::TARGET.stat(&fields, &mut bytes);
+        return write_user(p, ptr, &bytes[..super::super::abi::TARGET.stat_size()]).map(|_| 0);
     }
-    for (at, time) in if extended {
-        [(64, attr.atime), (112, attr.mtime), (96, attr.ctime)]
-    } else {
-        [(72, attr.atime), (88, attr.mtime), (104, attr.ctime)]
-    } {
+    let mut bytes = [0; 256];
+    bytes[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    bytes[16..20].copy_from_slice(&(node.links() as u32).to_le_bytes());
+    bytes[20..24].copy_from_slice(&attr.uid.to_le_bytes());
+    bytes[24..28].copy_from_slice(&attr.gid.to_le_bytes());
+    bytes[28..30].copy_from_slice(&(attr.mode as u16).to_le_bytes());
+    bytes[32..40].copy_from_slice(&node.inode().to_le_bytes());
+    bytes[40..48].copy_from_slice(&len.to_le_bytes());
+    bytes[140..144].copy_from_slice(&(node.device() as u32).to_le_bytes());
+    for (at, time) in [(64, attr.atime), (112, attr.mtime), (96, attr.ctime)] {
         bytes[at..at + 8].copy_from_slice(&(time / 1000000000).to_le_bytes());
         bytes[at + 8..at + 12].copy_from_slice(&((time % 1000000000) as u32).to_le_bytes());
     }
@@ -220,7 +222,7 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
     let mut offset = file.pos.lock();
     let mut bytes = Vec::new();
     while let Some((name, node)) = entries.get(*offset as usize) {
-        let len = (19 + name.len() + 1).next_multiple_of(8);
+        let len = super::super::abi::dirent64_size(name.len());
         if bytes.len() + len > size as usize {
             break;
         }

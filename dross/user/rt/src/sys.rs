@@ -9,7 +9,7 @@ pub struct Handle(pub u32);
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
 fn syscall(_: u64, _: [u64; 6]) -> Result<u64> {
     // Host builds of crates that use this (gpud-platform's dross backend) never run on dross.
     Err(Error::BadSyscall)
@@ -397,3 +397,42 @@ pub fn thread_interrupt(thread: Handle) -> Result<()> { syscall(n::THREAD_INTERR
 /// Low-level native escape for system services implementing typed capability protocols.
 #[doc(hidden)]
 pub fn raw(number: u64, arguments: [u64; 6]) -> Result<u64> { syscall(number, arguments) }
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn syscall(nr: u64, a: [u64; 6]) -> Result<u64> {
+    let status: i64; let value: u64;
+    unsafe { core::arch::asm!("ecall", in("a7") nr | dross_abi::NATIVE,
+        inlateout("a0") a[0] => status, inlateout("a1") a[1] => value,
+        in("a2") a[2], in("a3") a[3], in("a4") a[4], in("a5") a[5], options(nostack)); }
+    if status == 0 { Ok(value) } else { Err(Error::from_status(status).unwrap_or(Error::BadSyscall)) }
+}
+
+/// Bind a device's wired interrupt capability to a notification.
+pub fn irq_bind(resource:Handle,source:u32,notification:Handle,bits:u64,cpu:u32)->Result<Handle> {
+    syscall(n::IRQ_BIND,[resource.0 as u64,source as u64,notification.0 as u64,bits,cpu as u64,0]).map(|h|Handle(h as u32))
+}
+pub fn irq_ack(irq:Handle)->Result<()> {syscall(n::IRQ_ACK,[irq.0 as u64,0,0,0,0,0]).map(|_|())}
+
+/// Explicit coherent physical DMA for a trusted bus master without an IOMMU.
+/// The kernel retains backing until dma_buffer_reclaim, even if all handles
+/// close or this process exits. The driver must quiesce before reclamation.
+pub fn dma_buffer_create(resource:Handle,size:u64)->Result<(Handle,u64)> {
+    let mut physical=0u64;
+    let memory=syscall(n::DMA_BUFFER,[resource.0 as u64,dross_abi::dma::physical::ALLOCATE,size,&mut physical as *mut _ as u64,0,0])?;
+    Ok((Handle(memory as u32),physical))
+}
+pub fn dma_buffer_reclaim(resource:Handle,memory:Handle)->Result<()> {
+    syscall(n::DMA_BUFFER,[resource.0 as u64,dross_abi::dma::physical::RECLAIM,memory.0 as u64,0,0,0]).map(|_|())
+}
+
+/// Copy immutable target-native extended state; this does not delegate write authority.
+pub fn execution_read(snapshot: Handle, offset: u64, bytes: &mut [u8]) -> Result<()> {
+    syscall(n::EXECUTION_READ, [snapshot.0 as u64,offset,bytes.as_mut_ptr() as u64,bytes.len() as u64,0,0]).map(|_|())
+}
+pub fn process_icache(process: Handle, start: u64, end: u64) -> Result<()> {
+    syscall(n::PROCESS_ICACHE, [process.0 as u64,start,end,0,0,0]).map(|_|())
+}
+
+pub fn process_barrier(process: Handle) -> Result<()> {
+    syscall(n::PROCESS_BARRIER,[process.0 as u64,0,0,0,0,0]).map(|_|())
+}

@@ -1,10 +1,12 @@
 //! Linux syscall decoding and Unix policy hosted by a native process.
 //! Native memory, execution, IPC and timer capabilities provide the mechanisms.
 
+pub mod abi;
 pub mod call;
 pub mod exec;
 pub mod fs;
 pub mod sock;
+pub mod syscall;
 
 pub mod unix;
 
@@ -90,7 +92,9 @@ fn linux(p: &Process) -> &Linux {
     p.linux.as_ref().expect("not a Linux process")
 }
 
-fn call_errno(value: i64) -> Errno { value.checked_abs().unwrap_or(EIO) }
+fn call_errno(value: i64) -> Errno {
+    value.checked_abs().unwrap_or(EIO)
+}
 
 pub fn read_user(p: &Process, ptr: u64, len: u64) -> Result<Vec<u8>, Errno> {
     if p.pid() != sched::current_process().pid() {
@@ -185,12 +189,20 @@ pub fn gather(p: &Process, iov: &[(u64, u64)]) -> Result<Vec<u8>, Errno> {
 /// The first `most` bytes. What a call can't send shouldn't have to fit in the server's heap: an 8 MiB `sendmsg` to a
 /// socket that takes 60 KiB failed with ENOMEM, now and then, and a program takes that for the end of its connection.
 pub fn gather_at_most(p: &Process, iov: &[(u64, u64)], most: u64) -> Result<Vec<u8>, Errno> {
-    let total = iov.iter().try_fold(0u64, |total, &(_, len)| total.checked_add(len)).ok_or(EINVAL)?.min(most);
-    if total > 64 << 20 { return Err(EINVAL); }
+    let total = iov
+        .iter()
+        .try_fold(0u64, |total, &(_, len)| total.checked_add(len))
+        .ok_or(EINVAL)?
+        .min(most);
+    if total > 64 << 20 {
+        return Err(EINVAL);
+    }
     let mut v = Vec::new();
     v.try_reserve_exact(total as usize).map_err(|_| ENOMEM)?;
     for &(base, len) in iov {
-        if v.len() as u64 == total { break; }
+        if v.len() as u64 == total {
+            break;
+        }
         v.extend_from_slice(&read_user(p, base, len.min(total - v.len() as u64))?);
     }
     Ok(v)
@@ -397,19 +409,9 @@ fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u
     const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
     const CLONE_CHILD_SETTID: u64 = 0x100_0000;
     if flags & (CLONE_VM | CLONE_THREAD) != CLONE_VM | CLONE_THREAD {
-        // No new processes from Linux programs.
+        // Process clone shapes are handled by unix::processes before this path.
         return Err(ENOSYS);
     }
-    // The child resumes where the parent does, with rax 0 and its own stack.
-    let mut regs = [0u64; 22];
-    // SAFETY: Frame is 22 u64s.
-    unsafe {
-        core::ptr::copy_nonoverlapping(f as *const Frame as *const u64, regs.as_mut_ptr(), 22)
-    };
-    regs[14] = 0; // rax
-    regs[17] = f.rcx; // syscall return address
-    regs[19] = f.r11; // flags
-    regs[20] = stack;
     let fs = if flags & CLONE_SETTLS != 0 {
         tls
     } else {
@@ -417,28 +419,54 @@ fn clone(p: &Arc<Process>, f: &Frame, flags: u64, stack: u64, ptid: u64, ctid: u
             .fs_base
             .load(core::sync::atomic::Ordering::Relaxed)
     };
-    if fs >= dross_abi::USER_TOP { return Err(EINVAL); }
-    let exit_word = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
-    let parent_word = if flags & CLONE_PARENT_SETTID != 0 { ptid } else { 0 };
-    let child_word = if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 };
-    let store_flags = u64::from(flags & CLONE_PARENT_SETTID != 0) | (u64::from(flags & CLONE_CHILD_SETTID != 0) << 1);
-    let t = sched::spawn_with_actions(p.clone(), sched::pick_cpu(), regs, fs, exit_word, parent_word, child_word, store_flags)
-        .map_err(|error| match error {
-            dross_abi::Error::AccessDenied | dross_abi::Error::InvalidArgs | dross_abi::Error::OutOfRange => EFAULT,
-            _ => ENOMEM,
-        })?;
+    if cfg!(target_arch = "x86_64") && fs >= dross_abi::USER_TOP {
+        return Err(EINVAL);
+    }
+    let regs = f.child(stack, fs).words();
+    let exit_word = if flags & CLONE_CHILD_CLEARTID != 0 {
+        ctid
+    } else {
+        0
+    };
+    let parent_word = if flags & CLONE_PARENT_SETTID != 0 {
+        ptid
+    } else {
+        0
+    };
+    let child_word = if flags & CLONE_CHILD_SETTID != 0 {
+        ctid
+    } else {
+        0
+    };
+    let store_flags = u64::from(flags & CLONE_PARENT_SETTID != 0)
+        | (u64::from(flags & CLONE_CHILD_SETTID != 0) << 1);
+    let t = sched::spawn_with_actions(
+        p.clone(),
+        sched::pick_cpu(),
+        regs,
+        fs,
+        exit_word,
+        parent_word,
+        child_word,
+        store_flags,
+    )
+    .map_err(|error| match error {
+        dross_abi::Error::AccessDenied
+        | dross_abi::Error::InvalidArgs
+        | dross_abi::Error::OutOfRange => EFAULT,
+        _ => ENOMEM,
+    })?;
     sched::publish(&t);
     Ok(t.tid as u64)
 }
 
-/// A Linux system call from a Linux process. Returns the value for rax.
+/// Decode the guest ABI and execute one shared Unix operation.
 pub fn syscall(f: &mut Frame) -> u64 {
     let p = sched::current_process();
-    let a = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
-    let n = f.rax;
-    {
-        f.error = n;
-    }
+    let original = f.syscall_number();
+    let Some((n, a)) = syscall::decode(original, f.syscall_args()) else {
+        return (-ENOSYS) as u64;
+    };
 
     let r = match unix::dispatch(&p, f, n, a) {
         Some(r) => r,
@@ -451,7 +479,7 @@ pub fn syscall(f: &mut Frame) -> u64 {
             p.name,
             sched::current().tid,
             crate::cpu::index(),
-            n,
+            original,
             &a[..4],
             r
         );
@@ -464,6 +492,13 @@ pub fn syscall(f: &mut Frame) -> u64 {
 
 fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
     match n {
+        #[cfg(target_arch = "riscv64")]
+        n if n == syscall::Operation::RiscvFlushIcache as u64 => {
+            if a[2] & !1 != 0 {
+                return Err(EINVAL);
+            }
+            sys_icache(p, 0, 0)
+        }
         // Files and I/O.
         0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 32 | 33 | 72 | 77
         | 78 | 79 | 80 | 83 | 89 | 90 | 91 | 92 | 93 | 95 | 217 | 257 | 258 | 260 | 262 | 263
@@ -547,7 +582,9 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             exit_thread(p, &me)
         }
         231 => {
-            sched::current_call().exit(a[0] as i32 as i64, true).map_err(call_errno)?;
+            sched::current_call()
+                .exit(a[0] as i32 as i64, true)
+                .map_err(call_errno)?;
             Ok(0)
         }
         39 => Ok(p.pid() as u64),
@@ -606,7 +643,9 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         273 => Ok(0),
         // reboot: restart resets the machine; the Ctrl-Alt-Del settings are accepted.
         169 => {
-            if unix::state(p).credentials.lock().uid[1] != 0 { return Err(1); }
+            if unix::state(p).credentials.lock().uid[1] != 0 {
+                return Err(1);
+            }
             if a[0] != 0xfee1_dead {
                 return Err(EINVAL);
             }
@@ -622,15 +661,14 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         // fsync, fdatasync, sync, syncfs: files live in memory.
         74 | 75 | 162 | 306 => Ok(0),
         274 | 334 => Err(ENOSYS),
-        // membarrier: query, and the private expedited barrier (with its registration) that musl's dynamic linker
-        // issues after installing a dlopen'ed library's TLS for every thread. x86 keeps stores in order, so a fence
-        // here is enough; without it, musl would signal each thread instead.
+        // musl registers PRIVATE_EXPEDITED before publishing dynamic TLS.
+        // A native acknowledged barrier orders every CPU running this process.
         324 => match a[0] {
             0 => Ok(8 | 16),
-            8 | 16 => {
-                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                Ok(0)
-            }
+            8 => dross_rt::sys::process_barrier(p.handle())
+                .map(|_| 0)
+                .map_err(|_| EFAULT),
+            16 => Ok(0),
             _ => Err(EINVAL),
         },
         24 => {
@@ -664,12 +702,7 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
             // CPU time. Other threads' current slices aren't counted until they next switch.
             let ns = match a[0] {
                 2 => time::tsc_to_ns(p.cpu_tsc() + sched::uncounted_tsc()),
-                3 => time::tsc_to_ns(
-                    sched::current()
-                        .cpu_tsc
-                        .load(core::sync::atomic::Ordering::Relaxed)
-                        + sched::uncounted_tsc(),
-                ),
+                3 => time::tsc_to_ns(sched::current().cpu_time_ns() + sched::uncounted_tsc()),
                 clock => clock_ns(clock),
             };
             write_user(p, a[1], &timespec(ns)).map(|_| 0)
@@ -780,10 +813,31 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
     }
 }
 
-pub(crate) fn utsname(hostname: &[u8]) -> [u8;390] {
-    let mut output = [0;390];
-    for (index, value) in [b"Linux".as_slice(),hostname,b"6.12.0-dross",b"#1 SMP dross",b"x86_64",b"(none)"].iter().enumerate() {
-        let length = value.len().min(64); output[index*65..index*65+length].copy_from_slice(&value[..length]);
+#[cfg(target_arch = "riscv64")]
+fn sys_icache(p: &Process, start: u64, end: u64) -> R {
+    dross_rt::sys::process_icache(p.handle(), start, end)
+        .map(|_| 0)
+        .map_err(|error| match error {
+            dross_abi::Error::InvalidArgs => EINVAL,
+            _ => EFAULT,
+        })
+}
+
+pub(crate) fn utsname(hostname: &[u8]) -> [u8; 390] {
+    let mut output = [0; 390];
+    for (index, value) in [
+        b"Linux".as_slice(),
+        hostname,
+        b"6.12.0-dross",
+        b"#1 SMP dross",
+        crate::cpu::PLATFORM,
+        b"(none)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let length = value.len().min(64);
+        output[index * 65..index * 65 + length].copy_from_slice(&value[..length]);
     }
     output
 }

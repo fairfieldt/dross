@@ -12,6 +12,7 @@ pub mod bootstrap;
 pub mod deadline;
 pub mod events;
 pub mod launch;
+pub use dross_abi::io;
 pub mod owned;
 pub mod pci;
 pub mod protocol;

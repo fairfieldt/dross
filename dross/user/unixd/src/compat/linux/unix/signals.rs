@@ -8,7 +8,7 @@ use super::*;
 use crate::timer::Timer;
 #[derive(Clone)]
 pub struct Saved {
-    regs: [u64; 22],
+    regs: [u64; dross_abi::task::REGISTER_WORDS],
     mask: u64,
     fpu: Arc<crate::control::Execution>,
     tls: u64,
@@ -29,7 +29,10 @@ const SIGALRM: u32 = 14;
 const SIGCONT: u32 = 18;
 const UNMASKABLE: u64 = (1 << 8) | (1 << 18);
 const SIGINFO_BYTES: usize = 128;
+#[cfg(not(target_arch = "riscv64"))]
 const UCONTEXT_BYTES: usize = 936;
+#[cfg(target_arch = "riscv64")]
+const UCONTEXT_BYTES: usize = 960;
 const MAX_NESTED: usize = 8;
 
 /// One thread's part of signal handling.
@@ -132,7 +135,9 @@ fn alarm_fired(p: &Arc<Process>) {
     {
         let mut alarm = state(p).alarm.lock();
         // A queued event may have been superseded by cancellation or a new arm.
-        if alarm.deadline_ns == 0 || time::now_ns() < alarm.deadline_ns { return; }
+        if alarm.deadline_ns == 0 || time::now_ns() < alarm.deadline_ns {
+            return;
+        }
         if alarm.interval_ns == 0 {
             alarm.deadline_ns = 0;
         } else {
@@ -287,18 +292,13 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             let Some(saved) = me.linux_signals.lock().saved.pop() else {
                 return Err(EFAULT);
             };
-            // SAFETY: this is a supervisor-owned saved frame, never an untrusted sigcontext.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    saved.regs.as_ptr(),
-                    f as *mut Frame as *mut u64,
-                    22,
-                );
-            }
+            *f = Frame::from_words(saved.regs);
             me.linux_signals.lock().mask = saved.mask;
             sched::set_fs_base(saved.tls).map_err(|_| EFAULT)?;
-            sched::current_call().resume(f, saved.tls, Some(&saved.fpu)).map_err(call_errno)?;
-            Ok(f.rax)
+            sched::current_call()
+                .resume(f, saved.tls, Some(&saved.fpu))
+                .map_err(call_errno)?;
+            Ok(f.return_value())
         }
         13 => {
             if a[0] == 0 || a[0] > 64 || a[0] == 9 || a[0] == 19 || a[3] != 8 {
@@ -306,22 +306,15 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             } else {
                 let index = a[0] as usize - 1;
                 if a[2] != 0 {
-                    write_user(
-                        p,
-                        a[2],
-                        &linux(p).sigactions.lock()[index]
-                            .iter()
-                            .flat_map(|v| v.to_le_bytes())
-                            .collect::<Vec<_>>(),
-                    )?;
+                    write_user(p, a[2], &encode_action(linux(p).sigactions.lock()[index]))?;
                 }
                 if a[1] != 0 {
-                    let raw = read_user(p, a[1], 32)?;
-                    let mut action = [0; 4];
-                    for (i, bytes) in raw.as_chunks::<8>().0.iter().enumerate() {
-                        action[i] = u64::from_le_bytes(*bytes);
-                    }
-                    linux(p).sigactions.lock()[index] = action;
+                    #[cfg(not(target_arch = "riscv64"))]
+                    let length = 32;
+                    #[cfg(target_arch = "riscv64")]
+                    let length = 24;
+                    let raw = read_user(p, a[1], length)?;
+                    linux(p).sigactions.lock()[index] = decode_action(&raw);
                 }
                 Ok(0)
             }
@@ -427,7 +420,7 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
             Ok(remaining.div_ceil(1_000_000_000))
         }
         131 => {
-            let sp = f.rsp;
+            let sp = f.sp();
             let (old_sp, old_size, old_flags) = {
                 let signals = me.linux_signals.lock();
                 let on = signals.alt_flags & SS_DISABLE == 0
@@ -470,21 +463,74 @@ fn inner(p: &Arc<Process>, f: &mut Frame, n: u64, a: [u64; 6]) -> R {
     }
 }
 
-/// The register image a `SA_SIGINFO` handler can read, in `ucontext_t`'s order.
-fn ucontext(f: &Frame, regs: &[u64; 22], mask: u64, alt: (u64, u32, u64)) -> [u8; 304] {
-    let mut bytes = [0u8; 304];
+// RV sigaction is 24 bytes without a restorer; policy keeps one shared form.
+fn decode_action(raw: &[u8]) -> [u64; 4] {
+    let word = |index: usize| u64::from_le_bytes(raw[index * 8..index * 8 + 8].try_into().unwrap());
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        [word(0), word(1), word(2), word(3)]
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        [word(0), word(1), 0, word(2)]
+    }
+}
+fn encode_action(action: [u64; 4]) -> Vec<u8> {
+    #[cfg(not(target_arch = "riscv64"))]
+    let words = action.as_slice();
+    #[cfg(target_arch = "riscv64")]
+    let packed = [action[0], action[1], action[3]];
+    #[cfg(target_arch = "riscv64")]
+    let words = packed.as_slice();
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// Linux 6.12 arch/riscv/{include/uapi/asm/{ptrace,ucontext,sigcontext}.h,kernel/signal.c}:
+/// siginfo is 128 bytes; ucontext is 960 bytes with mcontext at 176.
+/// https://github.com/torvalds/linux/blob/v6.12/arch/riscv/include/uapi/asm/ucontext.h
+fn ucontext(
+    regs: &[u64; dross_abi::task::REGISTER_WORDS],
+    mask: u64,
+    alt: (u64, u32, u64),
+    at: u64,
+    fp: &[u8],
+) -> Vec<u8> {
+    let f = Frame::from_words(*regs);
+    let mut bytes = alloc::vec![0; UCONTEXT_BYTES];
     bytes[16..24].copy_from_slice(&alt.0.to_le_bytes());
     bytes[24..28].copy_from_slice(&alt.1.to_le_bytes());
     bytes[32..40].copy_from_slice(&alt.2.to_le_bytes());
-    let greg = [
-        f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx, f.rdx,
-        regs[14], f.rcx, f.rsp, regs[17], f.rflags,
-    ];
-    for (i, value) in greg.iter().enumerate() {
-        bytes[40 + i * 8..48 + i * 8].copy_from_slice(&value.to_le_bytes());
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let greg = [
+            f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx,
+            f.rdx, f.rax, f.rcx, f.rsp, f.rip, f.rflags,
+        ];
+        for (i, value) in greg.iter().enumerate() {
+            bytes[40 + i * 8..48 + i * 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[224..232].copy_from_slice(&(at + 424).to_le_bytes());
+        bytes[296..304].copy_from_slice(&mask.to_le_bytes());
+        bytes[424..936].copy_from_slice(&fp[..512]);
     }
-    bytes[296..304].copy_from_slice(&mask.to_le_bytes());
+    #[cfg(target_arch = "riscv64")]
+    {
+        let _ = at;
+        write_riscv_context(&mut bytes, f.pc, &f.x, mask, fp);
+    }
     bytes
+}
+
+#[cfg(any(target_arch = "riscv64", test))]
+fn write_riscv_context(bytes: &mut [u8], pc: u64, x: &[u64; 32], mask: u64, fp: &[u8]) {
+    bytes[40..48].copy_from_slice(&mask.to_le_bytes());
+    bytes[176..184].copy_from_slice(&pc.to_le_bytes());
+    for (index, value) in x[1..].iter().enumerate() {
+        bytes[184 + index * 8..192 + index * 8].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[432..688].copy_from_slice(&fp[..256]);
+    bytes[688..692].copy_from_slice(&fp[256..260]);
+    // The Q-sized union's reserved word and END extension header remain zero.
 }
 
 pub fn user_return(f: &mut Frame) {
@@ -533,29 +579,31 @@ pub fn user_return(f: &mut Frame) {
             p.kill(128 + sig as i64);
             return;
         }
-        if action[2] == 0 || action[0] >= dross_abi::USER_TOP || action[2] >= dross_abi::USER_TOP {
+        #[cfg(not(target_arch = "riscv64"))]
+        let bad_restorer = action[2] == 0 || action[2] >= dross_abi::USER_TOP;
+        #[cfg(target_arch = "riscv64")]
+        let bad_restorer = action[0] & 1 != 0;
+        if action[0] < 4096 || action[0] >= dross_abi::USER_TOP || bad_restorer {
             p.kill(139);
             return;
         }
-        let mut regs = [0; 22];
-        // SAFETY: initialized repr(C) user frame, saved before changing user registers.
-        unsafe {
-            core::ptr::copy_nonoverlapping(f as *const Frame as *const u64, regs.as_mut_ptr(), 22);
-        }
+        let call = sched::current_call();
+        let request = call.request;
+        let mut resume = *f;
         if action[1] & SA_RESTART != 0
-            && f.vector == 0x100
-            && f.rax as i64 == -EINTR
-            && matches!(f.error, 0 | 1 | 19 | 20 | 43 | 61 | 288)
+            && f.return_value() as i64 == -EINTR
+            && super::super::syscall::decode(request.number, request.args)
+                .is_some_and(|(operation, _)| super::super::syscall::restartable(operation))
         {
-            regs[14] = f.error;
-            regs[17] = f.rip.saturating_sub(2);
+            resume.restart(request.number, request.args);
         }
+        let regs = resume.words();
         // The mask a handler returns to, and where it runs.
         let (mask, alt_top, alt) = {
             let mut signals = me.linux_signals.lock();
             let mask = signals.restore_mask.take().unwrap_or(signals.mask);
             let usable = signals.alt_flags & SS_DISABLE == 0;
-            let on_it = usable && f.rsp.wrapping_sub(signals.alt_sp) < signals.alt_size;
+            let on_it = usable && f.sp().wrapping_sub(signals.alt_sp) < signals.alt_size;
             let top = (action[1] & SA_ONSTACK != 0 && usable && !on_it)
                 .then(|| signals.alt_sp.wrapping_add(signals.alt_size));
             (
@@ -568,32 +616,65 @@ pub fn user_return(f: &mut Frame) {
                 ),
             )
         };
-        let top = alt_top.unwrap_or_else(|| f.rsp.saturating_sub(128));
-        let info = action[1] & SA_SIGINFO != 0;
+        #[cfg(not(target_arch = "riscv64"))]
+        let top = alt_top.unwrap_or_else(|| f.sp().saturating_sub(128));
+        #[cfg(target_arch = "riscv64")]
+        let top = alt_top.unwrap_or_else(|| f.sp());
+        let info = cfg!(target_arch = "riscv64") || action[1] & SA_SIGINFO != 0;
         let room = if info {
             SIGINFO_BYTES + UCONTEXT_BYTES
         } else {
             0
-        } as u64
-            + 16;
-        // Aligned as the System V ABI wants at a function's entry, with the return address on top.
+        } as u64;
+        #[cfg(not(target_arch = "riscv64"))]
+        let room = room + 24;
         let sp = match top.checked_sub(room) {
-            Some(v) if v >= 4096 => (v & !15) - 8,
+            Some(value) if value >= 4096 => {
+                #[cfg(not(target_arch = "riscv64"))]
+                {
+                    (value & !15) - 8
+                }
+                #[cfg(target_arch = "riscv64")]
+                {
+                    value & !15
+                }
+            }
             _ => {
                 p.kill(139);
                 return;
             }
         };
-        let frame_info = sp + 8;
+        #[cfg(not(target_arch = "riscv64"))]
+        // Leave one padding word so the embedded FXSAVE image is 16-byte aligned.
+        let (frame_info, restorer) = (sp + 16, action[2]);
+        #[cfg(target_arch = "riscv64")]
+        let (frame_info, restorer) = (sp, crate::cpu::SIGRETURN_ADDRESS);
         let frame_context = frame_info + SIGINFO_BYTES as u64;
-        let wrote = write_u64(&p, sp, action[2]).and_then(|()| {
+        let fpu = match call.execution() {
+            Ok(image) => image,
+            Err(_) => {
+                p.kill(139);
+                return;
+            }
+        };
+        #[cfg(not(target_arch = "riscv64"))]
+        let mut fp = [0; 512];
+        #[cfg(target_arch = "riscv64")]
+        let mut fp = [0; 264];
+        let wrote = (|| -> Result<(), Errno> {
+            #[cfg(not(target_arch = "riscv64"))]
+            write_u64(&p, sp, restorer)?;
             if info {
+                fpu.read_state(&mut fp).map_err(|_| EFAULT)?;
                 write_siginfo(&p, frame_info, sig, code)?;
-                write_user(&p, frame_context, &alloc::vec![0u8; UCONTEXT_BYTES])?;
-                write_user(&p, frame_context, &ucontext(f, &regs, mask, alt))?;
+                write_user(
+                    &p,
+                    frame_context,
+                    &ucontext(&regs, mask, alt, frame_context, &fp),
+                )?;
             }
             Ok(())
-        });
+        })();
         if wrote.is_err() {
             p.kill(139);
             return;
@@ -605,14 +686,6 @@ pub fn user_return(f: &mut Frame) {
                 p.kill(139);
                 return;
             }
-            let fpu = match sched::current_call().execution() {
-                Ok(image) => image,
-                Err(_) => {
-                    drop(signals);
-                    p.kill(139);
-                    return;
-                }
-            };
             let tls = me.fs_base.load(Ordering::Relaxed);
             signals.saved.push(Saved {
                 regs,
@@ -632,13 +705,55 @@ pub fn user_return(f: &mut Frame) {
         if action[1] & SA_RESETHAND != 0 {
             linux(&p).sigactions.lock()[index] = [0; 4];
         }
-        f.rsp = sp;
-        f.rip = action[0];
-        f.rdi = sig as u64;
-        if info {
-            f.rsi = frame_info;
-            f.rdx = frame_context;
-        }
+        f.signal_entry(
+            action[0],
+            sp,
+            restorer,
+            sig,
+            if info { frame_info } else { 0 },
+            if info { frame_context } else { 0 },
+        );
         return;
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn rv_context_exposes_pc_registers_and_d_state_without_reserved_bytes() {
+        let mut bytes = [0; 960];
+        let x = core::array::from_fn(|i| 0x1000 + i as u64);
+        let mut fp = [0; 264];
+        for (i, slot) in fp[..256].chunks_exact_mut(8).enumerate() {
+            slot.copy_from_slice(&(0x2000 + i as u64).to_le_bytes());
+        }
+        fp[256..260].copy_from_slice(&0x61u32.to_le_bytes());
+        write_riscv_context(&mut bytes, 0x1234, &x, 0x5678, &fp);
+        let word = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        assert_eq!(word(40), 0x5678);
+        assert_eq!(word(176), 0x1234);
+        for i in 1..32 {
+            assert_eq!(word(176 + i * 8), x[i]);
+        }
+        for i in 0..32 {
+            assert_eq!(word(432 + i * 8), 0x2000 + i as u64);
+        }
+        assert_eq!(&bytes[688..692], &0x61u32.to_le_bytes());
+        assert!(bytes[692..].iter().all(|byte| *byte == 0));
+    }
+    #[test]
+    fn action_copy_preserves_mask_and_restorer_in_the_selected_abi() {
+        let action = [
+            0x1234,
+            0x5678,
+            if cfg!(target_arch = "riscv64") {
+                0
+            } else {
+                0x9abc
+            },
+            0xdef0,
+        ];
+        assert_eq!(decode_action(&encode_action(action)), action);
     }
 }

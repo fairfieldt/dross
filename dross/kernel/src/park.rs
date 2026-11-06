@@ -5,7 +5,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
-use crate::cpu;
 use crate::memory::Memory;
 use crate::process::Process;
 use crate::sched::{self, Thread};
@@ -99,6 +98,8 @@ pub fn audit_test() {
     assert!(weak.upgrade().is_some());
     drop(held);
     assert!(weak.upgrade().is_none());
+    #[cfg(feature="unix")]
+    {
     let memory = Arc::new(Memory::anonymous_paged(8192).unwrap());
     let view = Arc::new(memory.slice(4096, 4096).unwrap().unwrap());
     let original = word_in_memory(memory, 4100);
@@ -106,6 +107,7 @@ pub fn audit_test() {
     assert!(Arc::ptr_eq(original.cell.as_ref().unwrap(), sliced.cell.as_ref().unwrap()));
     drop(original); drop(sliced);
     assert_eq!(WORDS.lock().len(), baseline);
+    }
     crate::println!("park: registry lifetime tests passed");
 }
 
@@ -154,7 +156,7 @@ pub fn wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64, interrupted: im
             g.woken.swap_remove(i);
             return Ok(());
         }
-        let timed_out = cpu::rdtsc() >= deadline_tsc;
+        let timed_out = crate::platform::ticks() >= deadline_tsc;
         if timed_out || me.killed() {
             g.waiters.retain(|(t, _)| *t != ticket);
             return Err(if timed_out { ParkError::TimedOut } else { ParkError::Killed });

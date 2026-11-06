@@ -1,5 +1,7 @@
 //! Device DMA domains. Intel VT-d and AMD-Vi share the native capability API.
+#[path = "iommu/amd.rs"]
 mod amd;
+#[path = "iommu/intel.rs"]
 mod intel;
 
 use crate::{firmware::Acpi, memory::Memory};

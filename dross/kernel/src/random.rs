@@ -8,11 +8,15 @@ pub fn initialize(seed: Option<crate::memory::Memory>) {
     if let Some(seed) = seed {
         seed.read(0, &mut bytes).expect("entropy seed");
     }
+    #[cfg(target_arch = "x86_64")]
     let hardware = crate::cpu::cpuid(1, 0).2 & (1 << 30) != 0;
+    #[cfg(target_arch = "riscv64")]
+    let hardware = false;
     assert!(
         hardware || bytes.iter().any(|&b| b != 0),
         "secure entropy seed unavailable"
     );
+    #[cfg(target_arch = "x86_64")]
     if hardware {
         for chunk in bytes.chunks_mut(8) {
             let mut value = 0u64;
@@ -59,6 +63,7 @@ pub fn fill(bytes: &mut [u8]) -> Result<(), dross_abi::Error> {
             let mut request = Fill { rng, bytes };
             let top = STACK.0.get() as u64 + (64 << 10);
             // SAFETY: a stack of its own, aligned, and left as it was found. r12 survives the C call and holds the old one.
+            #[cfg(target_arch = "x86_64")]
             unsafe {
                 core::arch::asm!(
                     "mov r12, rsp",
@@ -70,6 +75,16 @@ pub fn fill(bytes: &mut [u8]) -> Result<(), dross_abi::Error> {
                     in("rdi") &mut request as *mut Fill,
                     out("r12") _,
                     clobber_abi("C"),
+                );
+            }
+            #[cfg(target_arch = "riscv64")]
+            unsafe {
+                core::arch::asm!(
+                    "mv s2, sp", "mv sp, {top}", "jalr {function}", "mv sp, s2",
+                    top = in(reg) top,
+                    function = in(reg) fill_on_stack as extern "C" fn(*mut Fill) as u64,
+                    in("a0") &mut request as *mut Fill,
+                    out("s2") _, clobber_abi("C"),
                 );
             }
             Ok(())

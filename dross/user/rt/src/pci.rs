@@ -305,28 +305,39 @@ pub struct Mmio {
 
 impl Mmio {
     fn at(&self, offset: usize, size: usize) -> u64 {
-        assert!(offset + size <= self.len, "mmio access at {offset:#x} past {:#x}", self.len);
+        assert!(offset.is_multiple_of(size) && offset.checked_add(size).is_some_and(|end| end <= self.len),
+            "mmio access at {offset:#x} past {:#x} or misaligned", self.len);
         self.base + offset as u64
     }
     pub fn read32(&self, offset: usize) -> u32 {
+        crate::io::device_fence();
         // SAFETY: inside the mapped BAR.
-        unsafe { (self.at(offset, 4) as *const u32).read_volatile() }
+        let value = unsafe { (self.at(offset, 4) as *const u32).read_volatile() };
+        crate::io::device_fence(); value
     }
     pub fn write32(&self, offset: usize, v: u32) {
+        crate::io::device_fence();
         // SAFETY: as above.
         unsafe { (self.at(offset, 4) as *mut u32).write_volatile(v) }
+        crate::io::device_fence();
     }
     pub fn read64(&self, offset: usize) -> u64 {
+        crate::io::device_fence();
         // SAFETY: as above.
-        unsafe { (self.at(offset, 8) as *const u64).read_volatile() }
+        let value = unsafe { (self.at(offset, 8) as *const u64).read_volatile() };
+        crate::io::device_fence(); value
     }
     pub fn write64(&self, offset: usize, v: u64) {
+        crate::io::device_fence();
         // SAFETY: as above.
         unsafe { (self.at(offset, 8) as *mut u64).write_volatile(v) }
+        crate::io::device_fence();
     }
     pub fn read8(&self, offset: usize) -> u8 {
+        crate::io::device_fence();
         // SAFETY: as above.
-        unsafe { (self.at(offset, 1) as *const u8).read_volatile() }
+        let value = unsafe { (self.at(offset, 1) as *const u8).read_volatile() };
+        crate::io::device_fence(); value
     }
     pub fn len(&self) -> usize {
         self.len

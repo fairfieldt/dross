@@ -7,11 +7,18 @@
 pub mod personality;
 pub mod pm;
 pub mod task;
+pub mod io;
 
 /// How much paged memory comes at a time (MEM_CREATE_PAGED), counted from its start.
 pub const PAGER_CLUSTER: u64 = 1 << 20;
 
 pub mod sys {
+    /// Read bytes of an immutable target-native execution snapshot.
+    pub const EXECUTION_READ: u64 = 105;
+    /// Synchronize instruction caches for an executable user address range.
+    pub const PROCESS_ICACHE: u64 = 106;
+    /// Complete a full memory fence on every application CPU.
+    pub const PROCESS_BARRIER: u64 = 107;
     /// (System READ, after identity, &mut task::Snapshot): next live task identity, or 0.
     pub const TASK_NEXT: u64 = 101;
     pub const PROCESS_SUPERVISOR: u64 = 100;
@@ -166,9 +173,17 @@ pub mod sys {
     /// (channel, mask, bits): sets `event::USER` bits on the other end, where it can see them with no message.
     /// A service publishes its state this way; PeerClosed if there's no one there.
     pub const CHANNEL_SIGNAL_PEER: u64 = 63;
+    /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
+    pub const IRQ_BIND: u64 = 102;
+    /// (interrupt with WRITE): re-enable a masked wired interrupt after servicing it.
+    pub const IRQ_ACK: u64 = 103;
+    /// Trusted coherent physical DMA, distinct from an isolated IOMMU domain.
+    /// (resource WRITE, op, size or memory, &physical for ALLOCATE).
+    pub const DMA_BUFFER: u64 = 104;
+
 }
 
-/// Set in `rax` for a native dross call from a Linux process (whose plain numbers are Linux's).
+/// Set in the syscall-number register for a native dross call from a Linux process (whose plain numbers are Linux's).
 pub const NATIVE: u64 = 0x4000_0000;
 
 /// Negative status codes.
@@ -246,7 +261,8 @@ pub mod vm {
 }
 
 /// Where user space ends (exclusive).
-pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
+pub const USER_TOP: u64 = layout::USER_TOP;
+pub mod layout;
 
 /// Channel limits.
 pub const MSG_BYTES: usize = 64 * 1024;
@@ -260,6 +276,12 @@ pub const FOREVER: u64 = u64::MAX;
 pub mod dma {
     pub const READ: u64 = 1 << 0;
     pub const WRITE: u64 = 1 << 1;
+    pub mod physical {
+        pub const ALLOCATE: u64 = 0;
+        /// Caller guarantees the controller can no longer access this backing.
+        pub const RECLAIM: u64 = 1;
+        pub const MAX_ALLOCATION: u64 = 16 << 20;
+    }
 }
 
 /// Events one `EVENT_WAIT` takes and registrations it arms.
