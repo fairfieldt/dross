@@ -62,6 +62,7 @@ unsafe extern "C" {
     fn cedar_gart_bind(state: *mut c_void, page: u32, bus: u64, pages: u32) -> i32;
     fn cedar_gtt_start(state: *mut c_void) -> u64;
     fn cedar_dma_submit(state: *mut c_void, src: u64, dst: u64, pages: u32, seq: *mut u32) -> i32;
+    fn cedar_dma_submit_ib(state: *mut c_void, ib_gpu: u64, length_dw: u32, seq: *mut u32) -> i32;
     fn cedar_process_interrupts(state: *mut c_void);
     fn cedar_poison(state: *mut c_void);
     fn cedar_get_info(state: *mut c_void, out: *mut Info);
@@ -123,8 +124,23 @@ pub struct Memory {
 }
 pub const HOST_APERTURE: u64 = 0x1000_0000;
 
+/// Hardware cursor images are this many pixels square, one per 16 KiB of VRAM.
+pub const CURSOR_SIDE: usize = 64;
+const CURSOR_BYTES: u64 = 16 << 10;
+// CRTC0 cursor registers from Linux's evergreen_reg.h.
+const CUR_CONTROL: u32 = 0x6998;
+const CUR_SURFACE_ADDRESS: u32 = 0x699c;
+const CUR_SIZE: u32 = 0x69a0;
+const CUR_SURFACE_ADDRESS_HIGH: u32 = 0x69a4;
+const CUR_POSITION: u32 = 0x69a8;
+const CUR_HOT_SPOT: u32 = 0x69ac;
+const CUR_UPDATE: u32 = 0x69b8;
+const CUR_UPDATE_LOCK: u32 = 1 << 16;
+const CUR_ENABLE_PREMULTIPLIED: u32 = 1 | 2 << 8 | 4 << 24;
+
 pub struct Engine<I: Io> {
     state: Box<[u64]>,
+    hot_spots: alloc::vec::Vec<(i32, i32)>,
     // Box keeps C's callback context stable when Engine is moved.
     _io: Box<I>,
     running: bool,
@@ -166,7 +182,7 @@ impl<I: Io> Engine<I> {
         if result != 0 {
             return Err(Error(result));
         }
-        Ok(Self { state, _io: io, running: true })
+        Ok(Self { state, hot_spots: alloc::vec::Vec::new(), _io: io, running: true })
     }
     pub fn io_mut(&mut self) -> &mut I {
         &mut self._io
@@ -291,6 +307,71 @@ impl<I: Io> Engine<I> {
         let mut seq = 0;
         let result = unsafe { cedar_dma_submit(self.state.as_mut_ptr().cast(), src, dst, pages, &mut seq) };
         if result == 0 { Ok(seq) } else { Err(Error(result)) }
+    }
+    /// Queue one checked indirect buffer on the DMA ring, without waiting.
+    ///
+    /// # Safety
+    /// As for `gfx_submit`.
+    pub unsafe fn dma_submit_ib(&mut self, ib_gpu: u64, length_dw: u32) -> Result<u32, Error> {
+        if !self.running {
+            return Err(Error(-5));
+        }
+        let mut seq = 0;
+        let result = unsafe { cedar_dma_submit_ib(self.state.as_mut_ptr().cast(), ib_gpu, length_dw, &mut seq) };
+        if result == 0 { Ok(seq) } else { Err(Error(result)) }
+    }
+    /// Write every cursor shape to VRAM and show the first at the top left.
+    /// `image` fills one square image for a shape and returns its hot spot.
+    pub fn cursor_start(
+        &mut self,
+        vram: *mut u32,
+        vram_gpu: u64,
+        mut image: impl FnMut(u32, &mut [u32]) -> (i32, i32),
+        shapes: u32,
+    ) {
+        let mut pixels = vec![0u32; CURSOR_SIDE * CURSOR_SIDE];
+        self.hot_spots.clear();
+        for shape in 0..shapes {
+            self.hot_spots.push(image(shape, &mut pixels));
+            for (i, &pixel) in pixels.iter().enumerate() {
+                // SAFETY: the caller maps `shapes` images of VRAM at `vram`.
+                unsafe {
+                    vram.add(shape as usize * CURSOR_BYTES as usize / 4 + i).write_volatile(pixel);
+                }
+            }
+        }
+        self.cursor_set(vram_gpu, 0, 0, 0);
+    }
+    /// Show a shape with its hot spot at this position.
+    pub fn cursor_set(&mut self, vram_gpu: u64, shape: u32, x: i32, y: i32) {
+        let address = vram_gpu + shape as u64 * CURSOR_BYTES;
+        let (hot_x, hot_y) = self.hot_spots[shape as usize];
+        let (x, y) = (x - hot_x, y - hot_y);
+        // Off the top or left edge, the cursor origin moves into the image.
+        let (origin_x, origin_y) = ((-x).clamp(0, 63) as u32, (-y).clamp(0, 63) as u32);
+        let side = CURSOR_SIDE as u32 - 1;
+        let io = &mut *self._io;
+        let update = io.read(CUR_UPDATE);
+        io.write(CUR_UPDATE, update | CUR_UPDATE_LOCK);
+        io.write(CUR_SURFACE_ADDRESS_HIGH, (address >> 32) as u32);
+        io.write(CUR_SURFACE_ADDRESS, address as u32);
+        io.write(CUR_SIZE, side << 16 | side);
+        io.write(CUR_POSITION, (x.max(0) as u32) << 16 | y.max(0) as u32);
+        io.write(CUR_HOT_SPOT, origin_x << 16 | origin_y);
+        io.write(CUR_CONTROL, CUR_ENABLE_PREMULTIPLIED);
+        io.write(CUR_UPDATE, update & !CUR_UPDATE_LOCK);
+    }
+    /// Control, surface address and position, as the hardware reads them.
+    pub fn cursor_registers(&mut self) -> (u32, u32, u32) {
+        let io = &mut *self._io;
+        (io.read(CUR_CONTROL), io.read(CUR_SURFACE_ADDRESS), io.read(CUR_POSITION))
+    }
+    pub fn cursor_stop(&mut self) {
+        let io = &mut *self._io;
+        let update = io.read(CUR_UPDATE);
+        io.write(CUR_UPDATE, update | CUR_UPDATE_LOCK);
+        io.write(CUR_CONTROL, 0);
+        io.write(CUR_UPDATE, update & !CUR_UPDATE_LOCK);
     }
     /// Drain the interrupt ring. Moving its read pointer re-arms MSI.
     pub fn process_interrupts(&mut self) {

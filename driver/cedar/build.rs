@@ -58,7 +58,7 @@ fn main() {
                 "r600_dma_ring_test",
             ][..],
         ),
-        ("evergreen_dma", &[][..], &["evergreen_dma_fence_ring_emit", "evergreen_copy_dma"][..]),
+        ("evergreen_dma", &[][..], &["evergreen_dma_fence_ring_emit", "evergreen_copy_dma", "evergreen_dma_ring_ib_execute"][..]),
         (
             "r600",
             &[][..],

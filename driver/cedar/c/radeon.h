@@ -200,6 +200,7 @@ void r600_fence_ring_emit(struct radeon_device *, struct radeon_fence *);
 void r700_cp_stop(struct radeon_device *);
 u32 r6xx_remap_render_backend(struct radeon_device *, u32, u32, u32, u32);
 void evergreen_ring_ib_execute(struct radeon_device *, struct radeon_ib *);
+void evergreen_dma_ring_ib_execute(struct radeon_device *, struct radeon_ib *);
 /* Only earlier chips take these branches of the shared upstream code. */
 static inline int r600_rlc_resume(struct radeon_device *d) { (void)d; return -EINVAL; }
 static inline void r600_disable_interrupt_state(struct radeon_device *d) { (void)d; }

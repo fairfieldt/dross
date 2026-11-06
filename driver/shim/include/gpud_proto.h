@@ -32,7 +32,26 @@ enum gpud_op {
 	GPUD_WAIT,	 /* gpud_wait_req */
 	GPUD_RING,	 /* gpud_ring_req -> gpud_ring_rep */
 	GPUD_BO_IMPORT, /* gpud_bo_import_req + one fd -> gpud_bo_rep */
+	/* Cedar, the classic Radeon interface. HELLO's device id tells the client. */
+	GPUD_R_INFO = 32,	/* gpud_r_info -> gpud_r_value */
+	GPUD_R_GEM_INFO,	/* -> gpud_r_gem_info */
+	GPUD_R_GEM_CREATE,	/* gpud_r_create -> gpud_r_handle */
+	GPUD_R_GEM_CLOSE,	/* gpud_r_handle */
+	GPUD_R_GEM_MAP,		/* gpud_r_handle -> gpud_r_map + fd */
+	GPUD_R_GEM_BUSY,	/* gpud_r_handle -> gpud_r_handle (domain), or -EBUSY */
+	GPUD_R_GEM_WAIT,	/* gpud_r_handle */
+	GPUD_R_GEM_TILING,	/* gpud_r_tiling -> gpud_r_tiling */
+	GPUD_R_CS,		/* gpud_r_cs; commands then relocations in the HELLO window */
 };
+
+struct gpud_r_info { uint32_t request, input; };
+struct gpud_r_value { uint64_t value; };
+struct gpud_r_gem_info { uint64_t gart_size, vram_size, vram_visible; };
+struct gpud_r_create { uint64_t size, alignment; uint32_t domain, flags; };
+struct gpud_r_handle { uint32_t handle, domain; };
+struct gpud_r_map { uint64_t size; };
+struct gpud_r_tiling { uint32_t handle, set, tiling, pitch; };
+struct gpud_r_cs { uint32_t ib_dw, reloc_dw, flags, ring; };
 
 struct gpud_req {
 	uint32_t op;

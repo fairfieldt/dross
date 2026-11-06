@@ -393,3 +393,18 @@ void cedar_get_info(struct radeon_device *rdev, struct cedar_info *out) {
     out->num_ses = rdev->config.evergreen.num_ses;
     out->active_simds = rdev->config.evergreen.active_simds;
 }
+int cedar_dma_submit_ib(struct radeon_device *rdev, u64 ib_gpu, u32 length_dw, u32 *seq) {
+    struct radeon_ring *ring = &rdev->ring[R600_RING_TYPE_DMA_INDEX];
+    if (rdev->poisoned) return -EIO;
+    /* The DMA engine fetches IBs on 32-byte boundaries. */
+    if ((ib_gpu & 31) || !length_dw || length_dw >= (1u << 20)) return -EINVAL;
+    int result = radeon_ring_lock(rdev, ring, 40);
+    if (result) return result;
+    struct radeon_ib ib = { .ring = R600_RING_TYPE_DMA_INDEX, .gpu_addr = ib_gpu, .length_dw = length_dw };
+    evergreen_dma_ring_ib_execute(rdev, &ib);
+    struct radeon_fence *fence;
+    radeon_fence_emit(rdev, &fence, R600_RING_TYPE_DMA_INDEX);
+    radeon_ring_unlock_commit(rdev, ring, false);
+    *seq = (u32)fence->seq;
+    return 0;
+}

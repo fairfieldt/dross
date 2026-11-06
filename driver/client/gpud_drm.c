@@ -36,6 +36,7 @@
 
 #include <drm/amdgpu_drm.h>
 #include <drm/drm.h>
+#include <drm/radeon_drm.h>
 
 #include "gpud_proto.h"
 
@@ -85,6 +86,8 @@ struct syncobj;
 struct gdev {
 	int sock;
 	pthread_mutex_t conn_lock; /* one request at a time on the socket */
+	uint32_t *radeon_window;   /* Cedar: commands and relocations for gpud to copy */
+	pthread_mutex_t radeon_cs_lock;
 	int bo_fd;
 	dev_t bo_dev;
 	ino_t bo_ino;
@@ -174,6 +177,9 @@ static int rpc(struct gdev *g, uint32_t op, const void *req, uint32_t req_len, c
 
 static pthread_once_t connect_once = PTHREAD_ONCE_INIT;
 
+#define CEDAR_DEVICE_ID 0x68f9
+static bool radeon_device(const struct gdev *g) { return g->hello.device_id == CEDAR_DEVICE_ID; }
+
 static bool connect_one(struct gdev *g, const char *path)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -206,6 +212,19 @@ static bool connect_one(struct gdev *g, const char *path)
 	g->bo_dev = st.st_dev;
 	g->bo_ino = st.st_ino;
 	snprintf(g->bo_path, sizeof(g->bo_path), "/proc/self/fd/%d", g->bo_fd);
+	if (radeon_device(g)) {
+		/* The window every command stream goes through. */
+		static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
+
+		if (!real_mmap)
+			real_mmap = dlsym(RTLD_NEXT, "mmap");
+		pthread_mutex_init(&g->radeon_cs_lock, NULL);
+		g->radeon_window = real_mmap(NULL, g->hello.bo_file_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->bo_fd, 0);
+		if (g->radeon_window == MAP_FAILED) {
+			fprintf(stderr, "gpud_drm: command window: %s\n", strerror(errno));
+			goto fail;
+		}
+	}
 	LOG("connected to %s: VMID %u, buffer file %s (%llu GiB)\n", path, g->hello.vmid, g->bo_path,
 	    (unsigned long long)(g->hello.bo_file_size >> 30));
 	return true;
@@ -1114,10 +1133,230 @@ static int syncobj_ioctl(struct gdev *g, unsigned long req, void *arg)
 
 /* Dispatches on the ioctl number, as the DRM core does: the encoded size and direction vary with the uapi
  * headers userspace was built against. */
+/* ---- Cedar: Mesa r600's classic Radeon interface ---- */
+/* GEM_MMAP's fake offset names the handle; no real file ever backs it. */
+#define RADEON_MAP_OFFSET(handle) ((uint64_t)(handle) << 12)
+#define RADEON_MAX_CS_DW (16 * 1024)
+
+static int radeon_version(struct drm_version *v)
+{
+	static const char name[] = "radeon", date[] = "20080528", desc[] = "ATI Radeon (gpud)";
+
+	v->version_major = 2;
+	v->version_minor = 50;
+	v->version_patchlevel = 0;
+#define COPY(field, s)                                                                \
+	do {                                                                          \
+		if (v->field && v->field##_len)                                       \
+			memcpy(v->field, s, v->field##_len < sizeof(s) ? v->field##_len : sizeof(s)); \
+		v->field##_len = sizeof(s) - 1;                                       \
+	} while (0)
+	COPY(name, name);
+	COPY(date, date);
+	COPY(desc, desc);
+#undef COPY
+	return 0;
+}
+
+static int radeon_info(struct gdev *g, struct drm_radeon_info *a)
+{
+	struct gpud_r_info req = { .request = a->request };
+	struct gpud_r_value rep;
+	void *value = (void *)(uintptr_t)a->value;
+	bool wide = a->request == RADEON_INFO_TIMESTAMP || a->request == RADEON_INFO_NUM_BYTES_MOVED ||
+		    a->request == RADEON_INFO_VRAM_USAGE || a->request == RADEON_INFO_GTT_USAGE;
+	int r;
+
+	if (a->request == RADEON_INFO_RING_WORKING)
+		memcpy(&req.input, value, sizeof(req.input));
+	r = rpc(g, GPUD_R_INFO, &req, sizeof(req), NULL, 0, &rep, sizeof(rep), NULL);
+	if (r)
+		return r;
+	if (wide) {
+		memcpy(value, &rep.value, 8);
+	} else {
+		uint32_t low = (uint32_t)rep.value;
+
+		memcpy(value, &low, 4);
+	}
+	return 0;
+}
+
+static int radeon_cs(struct gdev *g, struct drm_radeon_cs *a)
+{
+	uint64_t *chunks = (uint64_t *)(uintptr_t)a->chunks;
+	const struct drm_radeon_cs_chunk *ib = NULL, *relocs = NULL, *flags = NULL;
+	struct gpud_r_cs req = { 0 };
+	uint32_t *window = g->radeon_window;
+
+	for (uint32_t i = 0; i < a->num_chunks; i++) {
+		const struct drm_radeon_cs_chunk *c = (void *)(uintptr_t)chunks[i];
+
+		if (c->chunk_id == RADEON_CHUNK_ID_IB)
+			ib = c;
+		else if (c->chunk_id == RADEON_CHUNK_ID_RELOCS)
+			relocs = c;
+		else if (c->chunk_id == RADEON_CHUNK_ID_FLAGS)
+			flags = c;
+	}
+	if (!ib || !ib->length_dw || ib->length_dw > RADEON_MAX_CS_DW)
+		return -EINVAL;
+	req.ib_dw = ib->length_dw;
+	req.reloc_dw = relocs ? relocs->length_dw : 0;
+	if ((uint64_t)req.ib_dw + req.reloc_dw > g->hello.bo_file_size / 4)
+		return -E2BIG;
+	if (flags && flags->length_dw >= 2) {
+		const uint32_t *f = (void *)(uintptr_t)flags->chunk_data;
+
+		req.flags = f[0];
+		req.ring = f[1];
+	}
+	/* Only this file's connection lock serializes the window with the request. */
+	pthread_mutex_lock(&g->radeon_cs_lock);
+	memcpy(window, (void *)(uintptr_t)ib->chunk_data, req.ib_dw * 4);
+	if (req.reloc_dw)
+		memcpy(window + req.ib_dw, (void *)(uintptr_t)relocs->chunk_data, req.reloc_dw * 4);
+	int r = rpc(g, GPUD_R_CS, &req, sizeof(req), NULL, 0, NULL, 0, NULL);
+	pthread_mutex_unlock(&g->radeon_cs_lock);
+	return r;
+}
+
+static int radeon_ioctl(struct gdev *g, unsigned long req, void *arg)
+{
+	unsigned nr = _IOC_NR(req);
+
+	if (_IOC_TYPE(req) != DRM_IOCTL_BASE)
+		return -ENOTTY;
+	switch (nr) {
+	case 0x00: /* VERSION */
+		return radeon_version(arg);
+	case 0x0c: /* GET_CAP */
+		return -EINVAL;
+	case 0x0d: /* SET_CLIENT_CAP */
+		return -EINVAL;
+	case 0x09: { /* GEM_CLOSE */
+		struct drm_gem_close *c = arg;
+		struct gpud_r_handle h = { .handle = c->handle };
+
+		return rpc(g, GPUD_R_GEM_CLOSE, &h, sizeof(h), NULL, 0, NULL, 0, NULL);
+	}
+	case DRM_COMMAND_BASE + DRM_RADEON_INFO:
+		return radeon_info(g, arg);
+	case DRM_COMMAND_BASE + DRM_RADEON_GEM_INFO: {
+		struct drm_radeon_gem_info *i = arg;
+		struct gpud_r_gem_info rep;
+		int r = rpc(g, GPUD_R_GEM_INFO, NULL, 0, NULL, 0, &rep, sizeof(rep), NULL);
+
+		if (!r) {
+			i->gart_size = rep.gart_size;
+			i->vram_size = rep.vram_size;
+			i->vram_visible = rep.vram_visible;
+		}
+		return r;
+	}
+	case DRM_COMMAND_BASE + DRM_RADEON_GEM_CREATE: {
+		struct drm_radeon_gem_create *c = arg;
+		struct gpud_r_create request = { c->size, c->alignment, c->initial_domain, c->flags };
+		struct gpud_r_handle rep;
+		int r = rpc(g, GPUD_R_GEM_CREATE, &request, sizeof(request), NULL, 0, &rep, sizeof(rep), NULL);
+
+		if (!r)
+			c->handle = rep.handle;
+		return r;
+	}
+	case DRM_COMMAND_BASE + DRM_RADEON_GEM_MMAP: {
+		struct drm_radeon_gem_mmap *m = arg;
+
+		m->addr_ptr = RADEON_MAP_OFFSET(m->handle);
+		return 0;
+	}
+	case DRM_COMMAND_BASE + DRM_RADEON_GEM_BUSY: {
+		struct drm_radeon_gem_busy *b = arg;
+		struct gpud_r_handle h = { .handle = b->handle }, rep;
+		int r = rpc(g, GPUD_R_GEM_BUSY, &h, sizeof(h), NULL, 0, &rep, sizeof(rep), NULL);
+
+		if (!r)
+			b->domain = rep.domain;
+		return r;
+	}
+	case DRM_COMMAND_BASE + DRM_RADEON_GEM_WAIT_IDLE: {
+		struct drm_radeon_gem_wait_idle *w = arg;
+		struct gpud_r_handle h = { .handle = w->handle };
+
+		return rpc(g, GPUD_R_GEM_WAIT, &h, sizeof(h), NULL, 0, NULL, 0, NULL);
+	}
+	case DRM_COMMAND_BASE + DRM_RADEON_GEM_SET_TILING: {
+		struct drm_radeon_gem_set_tiling *t = arg;
+		struct gpud_r_tiling m = { t->handle, 1, t->tiling_flags, t->pitch };
+
+		return rpc(g, GPUD_R_GEM_TILING, &m, sizeof(m), NULL, 0, NULL, 0, NULL);
+	}
+	case DRM_COMMAND_BASE + DRM_RADEON_GEM_GET_TILING: {
+		struct drm_radeon_gem_get_tiling *t = arg;
+		struct gpud_r_tiling m = { .handle = t->handle }, rep;
+		int r = rpc(g, GPUD_R_GEM_TILING, &m, sizeof(m), NULL, 0, &rep, sizeof(rep), NULL);
+
+		if (!r) {
+			t->tiling_flags = rep.tiling;
+			t->pitch = rep.pitch;
+		}
+		return r;
+	}
+	case DRM_COMMAND_BASE + DRM_RADEON_GEM_OP: {
+		struct drm_radeon_gem_op *o = arg;
+
+		/* Every buffer stays where it was created. */
+		return o->op == RADEON_GEM_OP_GET_INITIAL_DOMAIN || o->op == RADEON_GEM_OP_SET_INITIAL_DOMAIN ? 0 : -EINVAL;
+	}
+	case DRM_COMMAND_BASE + DRM_RADEON_CS:
+		return radeon_cs(g, arg);
+	default:
+		LOG("radeon ioctl %#x not implemented\n", nr);
+		return -EINVAL; /* Mesa takes this for "no userptr" and the like. */
+	}
+}
+
+/* r600's buffer maps. The offset came from GEM_MMAP above; gpud hands over the
+ * buffer's own memory object for it. */
+static void *radeon_mmap(struct gdev *g, void *addr, size_t length, int prot, int flags, off_t offset)
+{
+	static void *(*real)(void *, size_t, int, int, int, off_t);
+	struct gpud_r_handle h = { .handle = (uint32_t)((uint64_t)offset >> 12) };
+	struct gpud_r_map rep;
+	int fd = -1;
+	int r;
+	void *mapping;
+
+	if (!real)
+		real = dlsym(RTLD_NEXT, "mmap");
+	r = rpc(g, GPUD_R_GEM_MAP, &h, sizeof(h), NULL, 0, &rep, sizeof(rep), &fd);
+	if (r || fd < 0) {
+		errno = r ? -r : EIO;
+		return MAP_FAILED;
+	}
+	mapping = real(addr, length, prot, flags, fd, 0);
+	close(fd);
+	return mapping;
+}
+
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+{
+	static void *(*real)(void *, size_t, int, int, int, off_t);
+	struct gdev *g = fd >= 0 && ndevs ? dev_of(fd) : NULL;
+
+	if (g && radeon_device(g) && offset != 0)
+		return radeon_mmap(g, addr, length, prot, flags, offset);
+	if (!real)
+		real = dlsym(RTLD_NEXT, "mmap");
+	return real(addr, length, prot, flags, fd, offset);
+}
+
 static int gpud_ioctl(struct gdev *g, unsigned long req, void *arg)
 {
 	unsigned nr = _IOC_NR(req);
 
+	if (radeon_device(g))
+		return radeon_ioctl(g, req, arg);
 	if (_IOC_TYPE(req) != DRM_IOCTL_BASE)
 		return -ENOTTY;
 	switch (nr) {
