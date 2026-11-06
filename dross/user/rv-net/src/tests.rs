@@ -206,6 +206,29 @@ fn tx_bounded_ring_completion_timeout_and_error() {
     assert_eq!(g.reap(), Err(Error::TxFault));
 }
 #[test]
+fn tx_restarts_a_transmitter_that_stopped_with_frames_queued() {
+    let mut g = active();
+    g.send(&[1; 60]).unwrap();
+    g.send(&[2; 60]).unwrap();
+    let start = reg::MPE | reg::TE | reg::RE | reg::TSTART;
+    let starts = |g: &Gem<Mock>| g.hardware().writes.iter().filter(|w| **w == (reg::NCR, start)).count();
+    // Still running: it'll get to them.
+    g.hardware_mut().regs.insert(reg::TSR, reg::TGO);
+    let before = starts(&g);
+    assert_eq!(g.reap(), Ok(0));
+    assert_eq!(starts(&g), before);
+    // It stopped at a used descriptor just as the last frame was queued, so that one's TSTART was lost.
+    g.hardware_mut().regs.insert(reg::TSR, 0);
+    g.hardware_mut().store(TX_DESC + 4, reg::USED);
+    assert_eq!(g.reap(), Ok(1));
+    assert_eq!(starts(&g), before + 1);
+    // Nothing queued, nothing to start.
+    g.hardware_mut().store(TX_DESC + 8 + 4, reg::USED);
+    let before = starts(&g);
+    assert_eq!(g.reap(), Ok(1));
+    assert_eq!(starts(&g), before);
+}
+#[test]
 fn rx_validates_full_frame_releases_and_wraps() {
     let mut g = active();
     let mut out = [0; 1514];

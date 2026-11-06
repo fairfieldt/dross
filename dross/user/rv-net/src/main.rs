@@ -5,7 +5,7 @@ use alloc::{collections::VecDeque, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, println, sys, thread};
 use oscar_ethernet::{Info, MAX_PACKET, Packet, decode, encode};
 use rv_net::{
-    Gem, diagnostic,
+    Gem, Hardware, diagnostic,
     native::{Native, parse_mac, read_bootstrap},
 };
 dross_rt::main!(main);
@@ -52,6 +52,10 @@ fn run_boot(boot: &Bootstrap) -> i32 {
         return 2;
     }
     let result = run(&mut gem, boot);
+    let (resource, overrun) = (
+        gem.hardware().read(rv_net::reg::RX_RESOURCE_ERRORS),
+        gem.hardware().read(rv_net::reg::RX_OVERRUNS),
+    );
     if let Err(e) = gem.stop() {
         println!("rv-net: halt failed {e:?}; DMA pin retained");
         return 3;
@@ -60,7 +64,7 @@ fn run_boot(boot: &Bootstrap) -> i32 {
         .reclaim_after_stop()
         .expect("DMA reclaim after halt");
     println!(
-        "rv-net: stopped tx={} rx={} dropped={}",
+        "rv-net: stopped tx={} rx={} dropped={} rx-no-descriptor={resource} rx-overrun={overrun}",
         gem.transmitted, gem.received, gem.dropped
     );
     match result {

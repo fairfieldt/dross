@@ -2,7 +2,6 @@
 //! Register definitions and sequencing: Linux v6.12 macb.h/macb_main.c,
 //! U-Boot v2025.01 drivers/net/macb.c; see PROVENANCE.md.
 #![no_std]
-pub mod dhcp;
 pub mod diagnostic;
 pub mod native;
 use oscar_ethernet::Link;
@@ -24,6 +23,9 @@ pub mod reg {
     pub const HASH_HIGH: u32 = 0x84;
     pub const SA1B: u32 = 0x88;
     pub const MID: u32 = 0xfc;
+    /// Frames lost for want of a free descriptor, and to a full packet buffer.
+    pub const RX_RESOURCE_ERRORS: u32 = 0x1a0;
+    pub const RX_OVERRUNS: u32 = 0x1a4;
     pub const DCFG1: u32 = 0x280;
     pub const DCFG6: u32 = 0x294;
     pub const TBQPH: u32 = 0x4c8;
@@ -414,6 +416,13 @@ impl<H: Hardware> Gem<H> {
             self.tx_count -= 1;
             self.transmitted += 1;
             count += 1;
+        }
+        // TSTART does nothing while the transmitter is still running. If it was just then reading a used descriptor, a
+        // frame queued in that moment sits until the next one is sent, which for TCP may be a retransmission. Linux
+        // macb_tx_restart does the same.
+        if self.tx_count > 0 && self.hw.read(reg::TSR) & reg::TGO == 0 {
+            self.hw
+                .write(reg::NCR, reg::MPE | reg::TE | reg::RE | reg::TSTART);
         }
         Ok(count)
     }

@@ -1,0 +1,93 @@
+//! Keeps an IPv4 address from DHCP for as long as the service runs, and tells the stack when it changes. The client
+//! speaks in frames, as it has to before there's an address, so what's for it is taken out on the way to the stack.
+use crate::ethernet::Ethernet;
+use alloc::{format, vec::Vec};
+use dross_rt::sys;
+use oscar_dhcp::{Client, Event, Lease};
+use oscar_netstack3_engine::{Engine, Ipv4Settings};
+
+pub struct Manager {
+    client: Client,
+    /// Replaces what the lease says, for a network whose router isn't the way out.
+    gateway: Option<[u8; 4]>,
+    applied: Option<Ipv4Settings>,
+}
+fn entropy() -> u64 {
+    let mut bytes = [0; 8];
+    // Keeps transactions apart, and the stack needs the same entropy to start at all.
+    sys::random(&mut bytes).expect("DHCP needs entropy");
+    u64::from_le_bytes(bytes)
+}
+impl Manager {
+    pub fn new(mac: [u8; 6], gateway: Option<[u8; 4]>, renew_after_seconds: Option<u32>) -> Self {
+        Self { client: Client::new(mac, renew_after_seconds), gateway, applied: None }
+    }
+    pub fn is_bound(&self) -> bool {
+        self.client.is_bound()
+    }
+    /// True if the stack has no business seeing it.
+    pub fn takes(frame: &[u8]) -> bool {
+        oscar_dhcp::is_client_frame(frame)
+    }
+    pub fn deadline(&self) -> u64 {
+        self.client.deadline()
+    }
+    fn apply(&mut self, event: Option<Event>, engine: &mut Engine) {
+        match event {
+            Some(Event::Bound(lease)) => self.bound(lease, engine),
+            Some(Event::Lost) => {
+                sys::log("netd: DHCP lost the address");
+                self.applied = None;
+                // Nothing to give up it can refuse: `None` has no parameters to reject.
+                let _ = engine.set_ipv4(None);
+            }
+            None => {}
+        }
+    }
+    fn bound(&mut self, lease: Lease, engine: &mut Engine) {
+        let settings = Ipv4Settings {
+            address: lease.address,
+            prefix: lease.prefix,
+            gateway: self.gateway.or(lease.gateway),
+        };
+        let a = lease.address;
+        let s = lease.server;
+        if self.applied == Some(settings) {
+            sys::log(&format!(
+                "netd: DHCP renewed {}.{}.{}.{} from {}.{}.{}.{} for {} s",
+                a[0], a[1], a[2], a[3], s[0], s[1], s[2], s[3], lease.seconds
+            ));
+            return;
+        }
+        if engine.set_ipv4(Some(settings)).is_err() {
+            sys::log("netd: DHCP lease has settings the stack refuses");
+            return;
+        }
+        self.applied = Some(settings);
+        sys::log(&format!(
+            "netd: DHCP bound {}.{}.{}.{}/{} from {}.{}.{}.{} for {} s",
+            a[0], a[1], a[2], a[3], lease.prefix, s[0], s[1], s[2], s[3], lease.seconds
+        ));
+    }
+    /// A frame for the client. May have one to send back.
+    pub fn receive(&mut self, frame: &[u8], engine: &mut Engine) -> Option<Vec<u8>> {
+        let (event, reply) = self.client.receive(frame, sys::clock(), entropy());
+        self.apply(event, engine);
+        reply
+    }
+    /// Timers and link changes.
+    pub fn poll(&mut self, engine: &mut Engine, nic: &mut Ethernet) -> Result<(), dross_rt::Error> {
+        let now = sys::clock();
+        self.client.set_link(nic.info.link.up, now, entropy());
+        while self.client.deadline() <= now {
+            let (event, frame) = self.client.poll(now, entropy());
+            self.apply(event, engine);
+            match frame {
+                Some(frame) => nic.send(frame)?,
+                None if self.client.deadline() <= now => break,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
