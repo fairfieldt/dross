@@ -54,11 +54,15 @@ class WifiBuilderTests(unittest.TestCase):
         self.assertTrue(line.endswith('GEOMETRY ENVIRONMENT'))
 
     def test_the_launcher_offers_quake_with_no_game_data(self):
-        line = desktop.launcher_line('%VK_DRIVER_FILES=/x')
+        line = desktop.launcher_line(types.SimpleNamespace(data=False), '%VK_DRIVER_FILES=/x')
         self.assertIn('@launch=windowd', line)
         self.assertIn('@module/oscar-quake=module/oscar-quake', line)
         self.assertTrue(line.endswith('%VK_DRIVER_FILES=/x'))
         self.assertNotIn('pak', line)
+        self.assertNotIn('%quake', line)
+        on_the_disk = desktop.launcher_line(types.SimpleNamespace(data=True), '%VK_DRIVER_FILES=/x')
+        self.assertIn('%quake=/data/quake', on_the_disk)
+        self.assertTrue(on_the_disk.endswith('%VK_DRIVER_FILES=/x'))
         source = Path(__file__).with_name('build-desktop.py').read_text()
         self.assertNotIn('pak0', source)
 

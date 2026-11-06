@@ -64,10 +64,11 @@ def session_check_line(geometry, values):
             f'{geometry} {values}')
 
 
-def launcher_line(values):
+def launcher_line(args, values):
     """The launcher and what it can start. It needs Mesa's environment for Quake, whose data is the player's own."""
     fonts = ' '.join(f'@module/{name}=file/{name}' for name in LAUNCHER_FONTS)
-    return f'native oscar-launcher @launch=windowd @module/oscar-quake=module/oscar-quake {fonts} {values}'
+    data = '%quake=/data/quake ' if getattr(args, 'data', False) else ''
+    return f'native oscar-launcher @launch=windowd @module/oscar-quake=module/oscar-quake {fonts} {data}{values}'
 
 
 def check_observation_ms(args):
@@ -254,7 +255,7 @@ def stage(args, mesa, target):
                  '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
                  '@module/oscar-terminal=module/oscar-terminal %app=terminal '
                  f'%client-width=800 %client-height=500 {geometry} {values}',
-                 launcher_line(values)]
+                 launcher_line(args, values)]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),
                   'watchdog.seconds': b'120\n', 'boot.trace': b'1\n'})
     (OUT / 'init.conf').write_bytes(files['init.conf'])
