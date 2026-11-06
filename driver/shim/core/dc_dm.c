@@ -12,6 +12,8 @@
 #include "dc_state.h"
 #include "dcn20/dcn20_hubp.h"
 #include "dc_bios_types.h"
+#include "dcn301/dcn301_panel_cntl.h"
+#include "dm_helpers.h"
 #include "gpud_core.h"
 #include "gpud_edid.h"
 #include "inc/core_types.h"
@@ -27,15 +29,18 @@ extern struct cgs_device gpud_dc_cgs;
 #define PANEL_PITCH 832
 #define PIXEL_FORMAT_ARGB8888 8
 /* Everything here is bounded by DC's own loops; this also bounds what the rest of gpud waits for. */
-#define BRINGUP_TIMEOUT_MS 10000
+#define DC_CALL_TIMEOUT_MS 10000
 #define STACK_BYTES (16 << 20) /* DML keeps big structures on the stack. */
-#define BACKLIGHT_HOLD_MS 3000
 #define FRAME_WAIT_MS 100
+/* How long the test holds each state, long enough for a 5 fps camera to see it. */
+#define HOLD_MS 2000
+#define HOLD_OFF_MS 3000
+/* DPCD after training: clock recovery, equalization and symbol lock on both lanes, and lane alignment. */
+#define TWO_LANES_TRAINED 0x77
 
 static struct {
 	struct amdgpu_device *adev;
-	enum gpud_dc_mode mode;
-	int backlight;
+	bool enabled, test;
 	struct dc *dc;
 	struct dc_link *link;
 	struct dc_sink *sink;
@@ -44,30 +49,40 @@ static struct {
 	struct gpud_edid edid;
 	u64 surface;
 	unsigned firmware_pipe, firmware_pitch;
+	unsigned backlight_percent;
 	const char *volatile stage;
 	pthread_t thread;
-	bool on_thread;
-	volatile bool done, active, programmed;
+	int (*call)(void);
+	bool on_thread, wedged;
+	volatile int result;
+	volatile bool done, active, programmed, panel_off;
 	bool started;
 } dm;
 
 struct amdgpu_device *gpud_dc_adev(void) { return dm.adev; }
 
-void gpud_dc_set_mode(enum gpud_dc_mode mode, int backlight)
+void gpud_dc_set_mode(bool enabled, bool test)
 {
-	dm.mode = mode;
-	dm.backlight = backlight;
+	dm.enabled = enabled;
+	dm.test = test;
 }
 
 /* Set from the first plane commit on, even if it or anything later fails: the pitch field may then be Display Core's. */
 bool gpud_dc_programmed(void) { return dm.programmed; }
 
-/* Called instead of code for other ASICs (dc_other_asics.c). Ends this attempt if it is on the bring-up thread. */
+/* What is left on the panel if Display Core stops here. */
+static const char *fallback(void)
+{
+	return dm.panel_off ? "panel is off; a reboot restores it" : "firmware display kept";
+}
+
+/* Called instead of code for other ASICs (dc_other_asics.c). Ends this attempt if it is on an owner thread. */
 void gpud_dc_unexpected(const char *name)
 {
 	lkpi_log(LKPI_ERR, "DC: unexpected call to %s at stage %s\n", name, dm.stage ? dm.stage : "none");
 	if (dm.on_thread && pthread_equal(pthread_self(), dm.thread)) {
-		lkpi_log(LKPI_ERR, "DC: failed at stage %s; firmware display kept\n", dm.stage);
+		lkpi_log(LKPI_ERR, "DC: failed at stage %s; %s\n", dm.stage, fallback());
+		dm.result = -EIO;
 		dm.done = true;
 		pthread_exit(NULL);
 	}
@@ -76,7 +91,7 @@ void gpud_dc_unexpected(const char *name)
 
 static int fail(const char *why)
 {
-	lkpi_log(LKPI_ERR, "DC: failed at stage %s: %s; firmware display kept\n", dm.stage, why);
+	lkpi_log(LKPI_ERR, "DC: failed at stage %s: %s; %s\n", dm.stage, why, fallback());
 	return -EIO;
 }
 
@@ -243,6 +258,9 @@ static int detect(void)
 	if (!dc_link_detect(dm.link, DETECT_REASON_BOOT)) lkpi_log(LKPI_WARN, "DC: detection reports no change\n");
 	dm.sink = dm.link->local_sink;
 	if (!dm.sink) return fail("no sink");
+	/* abm_feature_support drops ABM commands for any other type, and only the display manager sets it. Linux's
+	 * amdgpu_dm_set_panel_type defaults to LCD. Without it the backlight never changed: results/deck-20261105-power/dc-h */
+	dm.link->panel_type = PANEL_TYPE_LCD;
 	const struct dc_link_settings *reported = &dm.link->reported_link_cap, *verified = &dm.link->verified_link_cap;
 	lkpi_log(LKPI_INFO, "DC: link: signal %d, active %d; reported %u lanes %s spread %d, verified %u lanes %s, "
 		"expected 2 lanes RBR\n", dm.link->connector_signal, dm.link->link_status.link_active,
@@ -300,7 +318,7 @@ static void log_boot_timing(const struct dc_crtc_timing *want)
 	}
 }
 
-static int build_stream(void)
+static int create_stream(void)
 {
 	struct dc_stream_state *stream = dc_create_stream_for_sink(dm.sink);
 	if (!stream) return fail("dc_create_stream_for_sink");
@@ -311,11 +329,12 @@ static int build_stream(void)
 	stream->output_color_space = COLOR_SPACE_SRGB;
 	stream->out_transfer_func.type = TF_TYPE_BYPASS;
 	stream->out_transfer_func.tf = TRANSFER_FUNCTION_LINEAR;
-	log_boot_timing(&stream->timing);
-	bool boot = dc_validate_boot_timing(dm.dc, dm.sink, &stream->timing);
-	lkpi_log(LKPI_INFO, "DC: boot timing validation: %s\n", boot ? "pass" : "FAIL");
-	if (!boot) return fail("boot timing");
-	enum dc_status status = dc_validate_stream(dm.dc, stream);
+	return 0;
+}
+
+static int validate_stream(void)
+{
+	enum dc_status status = dc_validate_stream(dm.dc, dm.stream);
 	lkpi_log(LKPI_INFO, "DC: stream validation: %s\n", dc_status_to_str(status));
 	if (status != DC_OK) return fail("stream validation");
 	return 0;
@@ -425,83 +444,189 @@ static int verify(void)
 	return 0;
 }
 
-static void test_backlight(void)
+/* The PWM itself: dc_link_get_backlight_level returns an ABM register, which says nothing about the panel. */
+static unsigned log_panel(const char *when)
 {
-	if (dm.backlight < 0) return;
-	dm.stage = "backlight";
-	int before = dc_link_get_backlight_level(dm.link);
-	struct set_backlight_level_params params = {
-		.backlight_pwm_u16_16 = (u32)dm.backlight * 0xffff / 100,
-		.control_type = BACKLIGHT_CONTROL_PWM,
-	};
-	bool ok = dc_link_set_backlight_level(dm.link, &params);
-	msleep(BACKLIGHT_HOLD_MS);
-	int level = dc_link_get_backlight_level(dm.link);
-	lkpi_log(LKPI_INFO, "DC: backlight: %d -> %#x requested (%d%%), accepted %d, reads back %d\n", before,
-		params.backlight_pwm_u16_16, dm.backlight, ok, level);
-	params.backlight_pwm_u16_16 = before > 0 ? before : 0xffff;
-	ok = dc_link_set_backlight_level(dm.link, &params);
-	lkpi_log(LKPI_INFO, "DC: backlight restored to %#x, accepted %d\n", params.backlight_pwm_u16_16, ok);
+	struct dcn301_panel_cntl *panel = container_of(dm.link->panel_cntl, struct dcn301_panel_cntl, base);
+	struct dc_context *ctx = dm.dc->ctx;
+	u32 cntl = dm_read_reg(ctx, panel->regs->BL_PWM_CNTL), period = dm_read_reg(ctx, panel->regs->BL_PWM_PERIOD_CNTL);
+	unsigned permille = gpud_pwm_duty_permille(cntl, period);
+	lkpi_log(LKPI_INFO, "DC: panel %s: duty %u.%u%% (PWM %#x period %#x), ABM level %d, sequencer %#x state %#x, link "
+		"active %d\n", when, permille / 10, permille % 10, cntl, period, dc_link_get_backlight_level(dm.link),
+		dm_read_reg(ctx, panel->regs->PWRSEQ_CNTL), dm_read_reg(ctx, panel->regs->PWRSEQ_STATE),
+		dm.link->link_status.link_active);
+	return permille;
 }
 
-static void *bringup(void *unused)
+static int set_backlight(void)
+{
+	dm.stage = "backlight";
+	struct set_backlight_level_params params = {
+		.backlight_pwm_u16_16 = dm.backlight_percent * 0xffff / 100,
+		.control_type = BACKLIGHT_CONTROL_PWM,
+	};
+	if (!dc_link_set_backlight_level(dm.link, &params)) return fail("dc_link_set_backlight_level");
+	return 0;
+}
+
+static int take_over(void)
 {
 	u64 start = lkpi_ktime_ns();
 	dm.stage = "create";
-	if (create()) goto out;
+	if (create()) return -EIO;
 	dm.stage = "detect";
-	if (detect()) goto out;
+	if (detect()) return -EIO;
 	dm.stage = "boot timing";
-	if (build_stream()) goto out;
-	if (dm.mode == GPUD_DC_PROBE) {
-		lkpi_log(LKPI_INFO, "DC: probe done in %llu ms; firmware display kept\n",
-			(unsigned long long)((lkpi_ktime_ns() - start) / NSEC_PER_MSEC));
-		goto out;
-	}
+	if (create_stream()) return -EIO;
+	log_boot_timing(&dm.stream->timing);
+	bool boot = dc_validate_boot_timing(dm.dc, dm.sink, &dm.stream->timing);
+	lkpi_log(LKPI_INFO, "DC: boot timing validation: %s\n", boot ? "pass" : "FAIL");
+	if (!boot) return fail("boot timing");
+	if (validate_stream()) return -EIO;
 	dm.stage = "ABM";
-	if (setup_abm()) goto out;
-	if (commit()) goto out;
+	if (setup_abm()) return -EIO;
+	/* Keep the firmware's level. Nothing initializes ABM's own on this ASIC: dcn10_init_hw looks only at res_pool->abm,
+	 * and DCN 3.0.1 has multiple_abms. So set it after each commit, as amdgpu_dm_commit_streams does. */
+	dm.backlight_percent = (log_panel("from firmware") + 5) / 10;
+	if (commit()) return -EIO;
 	dm.stage = "verify";
-	if (verify()) goto out;
+	if (verify()) return -EIO;
 	dm.active = true;
+	set_backlight();
 	lkpi_log(LKPI_INFO, "DC: takeover done in %llu ms\n",
 		(unsigned long long)((lkpi_ktime_ns() - start) / NSEC_PER_MSEC));
-	test_backlight();
-out:
+	return 0;
+}
+
+/* Remove the stream, as Linux's suspend does through drm_atomic_helper_suspend: link off, panel power off. */
+static int panel_off(void)
+{
+	struct dc_stream_state *none[1];
+	struct dc_commit_streams_params params = { .streams = none, .stream_count = 0 };
+	dm.stage = "panel off";
+	dm.active = false;
+	dm.panel_off = true;
+	enum dc_status status = dc_commit_streams(dm.dc, &params);
+	lkpi_log(LKPI_INFO, "DC: panel off: %s\n", dc_status_to_str(status));
+	if (dm.plane) dc_plane_state_release(dm.plane);
+	if (dm.stream) dc_stream_release(dm.stream);
+	dm.plane = NULL;
+	dm.stream = NULL;
+	if (status != DC_OK) return fail("dc_commit_streams");
+	return 0;
+}
+
+/* A new stream with nothing to keep: panel power, HPD wait and link training, then the same surface. */
+static int panel_on(void)
+{
+	u64 start = lkpi_ktime_ns();
+	u8 lanes = 0, align = 0;
+	dm.stage = "panel on";
+	if (create_stream() || validate_stream() || commit()) return -EIO;
+	dm.stage = "panel on, verify";
+	if (verify()) return -EIO;
+	if (!dm_helpers_dp_read_dpcd(dm.dc->ctx, dm.link, DP_LANE0_1_STATUS, &lanes, 1) ||
+	    !dm_helpers_dp_read_dpcd(dm.dc->ctx, dm.link, DP_LANE_ALIGN_STATUS_UPDATED, &align, 1))
+		return fail("no AUX reply");
+	const struct dc_link_settings *cur = &dm.link->cur_link_settings;
+	lkpi_log(LKPI_INFO, "DC: panel on in %llu ms: %u lanes %s, lane status %#x (want %#x), alignment %#x\n",
+		(unsigned long long)((lkpi_ktime_ns() - start) / NSEC_PER_MSEC), cur->lane_count,
+		link_rate_name(cur->link_rate), lanes, TWO_LANES_TRAINED, align);
+	if (lanes != TWO_LANES_TRAINED || !(align & DP_INTERLANE_ALIGN_DONE)) return fail("link is not trained");
+	dm.panel_off = false;
+	dm.active = true;
+	set_backlight();
+	return 0;
+}
+
+static void *owner(void *unused)
+{
+	dm.result = dm.call();
 	dm.done = true;
 	return NULL;
+}
+
+/* Runs one Display Core operation on its own thread and waits a bounded time. A call that does not come back may still
+ * be using the hardware, so nothing here calls Display Core again; gpud keeps serving the GPU either way. */
+static int dc_call(int (*call)(void))
+{
+	pthread_attr_t attr;
+	if (dm.wedged) return -EIO;
+	if (pthread_attr_init(&attr) || pthread_attr_setstacksize(&attr, STACK_BYTES)) {
+		lkpi_log(LKPI_ERR, "DC: no thread attributes; %s\n", fallback());
+		return -ENOMEM;
+	}
+	dm.call = call;
+	dm.done = false;
+	dm.result = -EIO;
+	dm.on_thread = true;
+	int r = pthread_create(&dm.thread, &attr, owner, NULL);
+	pthread_attr_destroy(&attr);
+	if (r) {
+		dm.on_thread = false;
+		lkpi_log(LKPI_ERR, "DC: no thread (%d); %s\n", r, fallback());
+		return -r;
+	}
+	u64 deadline = lkpi_ktime_ns() + DC_CALL_TIMEOUT_MS * NSEC_PER_MSEC;
+	while (!dm.done && lkpi_ktime_ns() < deadline) lkpi_msleep(10);
+	if (!dm.done) {
+		dm.wedged = true;
+		lkpi_log(LKPI_ERR, "DC: still at stage %s after %u ms; %s\n", dm.stage, DC_CALL_TIMEOUT_MS, fallback());
+		pthread_detach(dm.thread);
+		return -ETIMEDOUT;
+	}
+	pthread_join(dm.thread, NULL);
+	dm.on_thread = false;
+	return dm.result;
+}
+
+static int test_backlight(unsigned percent, unsigned *permille)
+{
+	dm.backlight_percent = percent;
+	lkpi_log(LKPI_INFO, "DC test: backlight %u%%\n", percent);
+	int r = dc_call(set_backlight);
+	if (r) return r;
+	lkpi_msleep(HOLD_MS);
+	unsigned duty = log_panel("held");
+	if (permille) *permille = duty;
+	return 0;
+}
+
+/* Backlight, then the panel off and on with retraining, then the backlight again. Runs before gpud serves, so whoever
+ * starts it has to wait: about 16 s, or more if a step fails. */
+static void test_panel(void)
+{
+	unsigned high = 0, low = 0, original = dm.backlight_percent;
+	if (test_backlight(100, &high) || test_backlight(10, &low) || test_backlight(original, NULL)) goto failed;
+	lkpi_log(LKPI_INFO, "DC test: backlight duty %u at 100%%, %u at 10%%: %s\n", high, low,
+		high > low ? "control works" : "NO CONTROL");
+	lkpi_log(LKPI_INFO, "DC test: panel off\n");
+	if (dc_call(panel_off)) goto failed;
+	lkpi_msleep(HOLD_OFF_MS);
+	log_panel("off");
+	lkpi_log(LKPI_INFO, "DC test: panel on\n");
+	int r = dc_call(panel_on);
+	if (r && !dm.wedged) {
+		lkpi_log(LKPI_ERR, "DC test: retrying the panel\n");
+		r = dc_call(panel_off);
+		if (!r) r = dc_call(panel_on);
+	}
+	if (r) goto failed;
+	if (test_backlight(original, NULL) || test_backlight(10, &low) || test_backlight(original, NULL)) goto failed;
+	lkpi_log(LKPI_INFO, "DC test: passed\n");
+	return;
+failed:
+	lkpi_log(LKPI_ERR, "DC test: FAILED at stage %s; %s\n", dm.stage, fallback());
 }
 
 /* After DMUB starts. Failure here never fails the device: the firmware surface path keeps working. */
 void gpud_dc_start(struct amdgpu_device *adev)
 {
-	pthread_attr_t attr;
-	u64 deadline;
-	if (dm.mode == GPUD_DC_OFF || dm.started) return;
+	if (!dm.enabled || dm.started) return;
 	dm.started = true;
 	dm.adev = adev;
-	lkpi_log(LKPI_INFO, "DC: starting (%s)\n", dm.mode == GPUD_DC_PROBE ? "probe" : "takeover");
-	/* Other threads only read a few registers, so this one owns Display Core for now. */
-	if (pthread_attr_init(&attr) || pthread_attr_setstacksize(&attr, STACK_BYTES)) {
-		lkpi_log(LKPI_ERR, "DC: no thread attributes; firmware display kept\n");
-		return;
-	}
-	dm.on_thread = true;
-	int r = pthread_create(&dm.thread, &attr, bringup, NULL);
-	pthread_attr_destroy(&attr);
-	if (r) {
-		dm.on_thread = false;
-		lkpi_log(LKPI_ERR, "DC: no thread (%d); firmware display kept\n", r);
-		return;
-	}
-	deadline = lkpi_ktime_ns() + BRINGUP_TIMEOUT_MS * NSEC_PER_MSEC;
-	while (!dm.done && lkpi_ktime_ns() < deadline) lkpi_msleep(10);
-	if (dm.done) {
-		pthread_join(dm.thread, NULL);
-		return;
-	}
-	lkpi_log(LKPI_ERR, "DC: still at stage %s after %u ms; firmware display kept\n", dm.stage, BRINGUP_TIMEOUT_MS);
-	pthread_detach(dm.thread);
+	lkpi_log(LKPI_INFO, "DC: starting\n");
+	if (!dc_call(take_over) && dm.test) test_panel();
 }
 
 /* Before DMUB stops. Display Core has no suspend path yet, so it stays idle from here on. */

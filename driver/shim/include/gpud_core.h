@@ -87,9 +87,8 @@ int gpud_dmub_request(struct amdgpu_device *);
 int gpud_dmub_start(struct amdgpu_device *);
 void gpud_dmub_stop(struct amdgpu_device *);
 struct dmub_srv *gpud_dmub_service(void);
-/* Display Core (dc_dm.c): off unless gpud serve asks. Probe stops after boot timing validation. */
-enum gpud_dc_mode { GPUD_DC_OFF, GPUD_DC_PROBE, GPUD_DC_TAKEOVER };
-void gpud_dc_set_mode(enum gpud_dc_mode mode, int backlight);
+/* Display Core (dc_dm.c): off unless gpud serve asks. The test holds up serving for about 16 s. */
+void gpud_dc_set_mode(bool enabled, bool test);
 void gpud_dc_start(struct amdgpu_device *);
 void gpud_dc_suspend(void);
 bool gpud_dc_programmed(void);

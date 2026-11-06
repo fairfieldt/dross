@@ -80,11 +80,11 @@ def main():
     parser.add_argument('--check', action='store_true', help='bounded presentation checks, then reboot')
     parser.add_argument('--data', action='store_true', help="mount the USB disk's ext4 partition at /data")
     parser.add_argument('--wifi-credentials', type=Path, help='private prepacked US/channel48 DWFI file')
-    parser.add_argument('--display-core', choices=['probe', 'takeover'], help='test Display Core in gpud')
-    parser.add_argument('--display-core-backlight', type=int, help='percentage held for 3 s after a takeover')
+    parser.add_argument('--display-core', action='store_true', help='take over the display with Display Core')
+    parser.add_argument('--display-core-test', action='store_true', help='also test the backlight and panel power')
     args = parser.parse_args()
-    if args.display_core_backlight is not None and args.display_core != 'takeover':
-        parser.error('--display-core-backlight needs --display-core takeover')
+    if args.display_core_test and not args.display_core:
+        parser.error('--display-core-test needs --display-core')
     if args.wifi_credentials:
         try:
             validate_wifi_credentials(args.wifi_credentials)
@@ -223,8 +223,8 @@ def stage(args, mesa, target):
         f'start busybox env /usr/sbin/dropbear -F -s -r /etc/dropbear/hostkey -p {args.address.ip}:2222',
         *(['native deck-watchdog @watchdog=resource/physical %seconds=390'] if args.check else []),
         'start gpud @scanout=display serve --discovery /discovery.bin --socket /tmp/gpud.sock'
-            + (f' --display-core {args.display_core}' if args.display_core else '')
-            + (f' --display-core-backlight {args.display_core_backlight}' if args.display_core_backlight is not None else '')
+            + (' --display-core' if args.display_core else '')
+            + (' --display-core-test' if args.display_core_test else '')
             + ' 0000:04:00.0',
         'sleep 1500',
         f'check busybox 0 env {environment} /usr/bin/oscar-vkcheck --bus 4',

@@ -72,3 +72,16 @@ bool gpud_edid_is_deck_lcd(const struct gpud_edid *e, const char **field)
 	if (field) *field = bad;
 	return !bad;
 }
+
+/* dcn301_get_16_bit_backlight_from_pwm's fields: the period has BITCNT integer bits, the active count 16 with fraction. */
+unsigned gpud_pwm_duty_permille(uint32_t cntl, uint32_t period)
+{
+	unsigned bits = period >> 16 & 0xf;
+	uint64_t active = cntl & 0xffff, count, full;
+	if (!bits) bits = 16;
+	count = period & ((1u << bits) - 1);
+	if (!count) count = 0xffff;
+	if (!(cntl >> 30 & 1)) active &= ~((1u << (16 - bits)) - 1);
+	full = count << (16 - bits);
+	return active * 1000 / full;
+}

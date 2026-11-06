@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* The EDID fields the native display manager uses. No kernel or Display Core dependencies: tested on the host. */
+/* The native display manager's pure logic: EDID fields and PWM duty. No kernel or Display Core dependencies: tested on
+ * the host. */
 #ifndef GPUD_EDID_H
 #define GPUD_EDID_H
 #include <stdbool.h>
@@ -25,4 +26,6 @@ struct gpud_edid {
 int gpud_edid_parse(const uint8_t *edid, size_t length, struct gpud_edid *out);
 /* Whether this is the LCD Deck's panel; if not, *field names the first difference. */
 bool gpud_edid_is_deck_lcd(const struct gpud_edid *edid, const char **field);
+/* The backlight duty cycle in tenths of a percent, from BL_PWM_CNTL and BL_PWM_PERIOD_CNTL. */
+unsigned gpud_pwm_duty_permille(uint32_t cntl, uint32_t period);
 #endif

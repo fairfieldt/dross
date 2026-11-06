@@ -77,6 +77,16 @@ int main(void)
 	resum(copy);
 	assert(gpud_edid_parse(copy, 128, &e) == 0 && !e.h_positive && !e.v_positive);
 
+	/* What the GOP leaves on this panel: results/deck-20261104/boot61/after-cycle-log.txt */
+	assert(gpud_pwm_duty_permille(0xc0003b5b, 0x000c0c41) == 302);
+	assert(gpud_pwm_duty_permille(0xc000c410, 0x000c0c41) == 1000);
+	assert(gpud_pwm_duty_permille(0xc0000000, 0x000c0c41) == 0);
+	/* Without the fractional bit, only the integer part of the active count counts. */
+	assert(gpud_pwm_duty_permille(0x8000c41f, 0x000c0c41) == 1000);
+	/* BITCNT 0 means 16 bits, and a zero period reads as full scale, as in Linux. */
+	assert(gpud_pwm_duty_permille(0xc0008000, 0x0000ffff) == 500);
+	assert(gpud_pwm_duty_permille(0xc0008000, 0x00000000) == 500);
+
 	puts("ok");
 	return 0;
 }

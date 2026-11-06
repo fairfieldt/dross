@@ -156,17 +156,46 @@ Display Core for DCN 3.0.1 is compiled into gpud, unchanged under `driver/linux`
 default. `driver/shim/core/dc_dm.c` is the native display manager, `dc_dm_services.c` is what Display Core calls back,
 and `dc_other_asics.c` stubs the code for other ASICs. A stub reports its name and ends the attempt.
 
-`gpud serve --display-core probe` creates Display Core, runs `dc_hardware_init`, detects the eDP link, reads DPCD and
-EDID, compares them with the panel facts above and validates the boot timing. `--display-core takeover` also commits a
-stream and a plane for the GOP surface, without training the link. `--display-core-backlight N` then holds the backlight
-at N percent for 3 s through Display Core and restores it. `dross/deck/build-desktop.py` takes the same options.
+`gpud serve --display-core` creates Display Core, runs `dc_hardware_init`, detects the eDP link, reads DPCD and EDID,
+compares them with the panel facts above and validates the boot timing. It then commits a stream and a plane for the GOP
+surface without training the link. `--display-core-test` adds the backlight and panel test below, and holds up serving
+for about 16 s while it runs, so init must wait longer than that before starting a client. `dross/deck/build-desktop.py`
+takes the same options.
 
-Any failure logs its stage and keeps the firmware surface path. Display Core runs on its own thread, and gpud stops
-waiting for it after 10 s. It is never torn down, so a failed attempt leaves it allocated and idle. Once Display Core has
-programmed the plane, `dcn.rs` also accepts its pitch field: it writes pitch minus one (831), where firmware leaves 832.
+Each Display Core call runs on its own thread, and gpud stops waiting for it after 10 s. A call that does not return may
+still be using the hardware, so Display Core is not called again after that, and gpud keeps serving the GPU. Until the
+stream is removed, any failure logs its stage and keeps the firmware surface path. Display Core is never torn down, so a
+failed attempt leaves it allocated and idle. Once Display Core has programmed the plane, `dcn.rs` also accepts its pitch
+field: it writes pitch minus one (831), where firmware leaves 832.
 
-The probe passes on the LCD Deck in about 75 ms: 2 lanes RBR, EDID match, boot timing validation pass and stream
-validation OK. Takeover has not run on hardware yet.
+The takeover passes on the LCD Deck in 149 ms with no IOMMU faults, and the desktop comes up on Display Core's pitch of
+831 with a straight picture and correct colours (`results/deck-20261105-power/dc-h`). The camera saw no black frame at
+takeover, but it records at 5 fps, so a blip shorter than 200 ms could be missed.
+
+### Backlight
+
+The first takeover test did not change the backlight (`results/deck-20261105-power/dc-h`): the panel measured the same
+before, during and after, while the log said `accepted 1`. `abm_feature_support` drops ABM commands unless
+`link->panel_type` is LCD, and only the display manager sets that field; Linux's `amdgpu_dm_set_panel_type` defaults to LCD.
+`edp_set_backlight_level` returns true either way, so that log line proved nothing. `dc_dm.c` now sets the type. That this
+is the whole cause has not been shown on hardware yet.
+
+`dc_link_get_backlight_level` reads `BL1_PWM_CURRENT_ABM_LEVEL`, not the PWM, and `dcn10_init_hw` never initializes it on
+this ASIC because it looks only at `res_pool->abm` and DCN 3.0.1 has `multiple_abms`. So 0 there says nothing about the
+panel; the test logs the PWM registers instead. For the same reason `dc_dm.c` sets the level after each commit, as
+`amdgpu_dm_commit_streams` does. The GOP leaves `BL_PWM0_CNTL` at `0xc0003b5b` with period `0x000c0c41`, a duty of 30.2%
+(`results/deck-20261104/boot61/after-cycle-log.txt`). Under SteamOS, `amdgpu_bl0` at 100%, 50% and 10% moved battery draw
+to 8.26, 7.05 and 6.34 W with SoC power flat, so a working path to the panel exists
+(`results/deck-20261105-power/idle-baseline.txt`).
+
+### Panel off and on
+
+Linux's suspend removes the stream through `drm_atomic_helper_suspend` before `dc_set_power_state`, so the S0 test does the
+same: a `dc_commit_streams` with no streams, then a new stream and plane. That is the first real link training here, with
+panel power, the HPD wait, and DMUB's transmitter and pixel clock services. It reads DPCD lane status afterwards, because
+Display Core's commit can succeed without a trained link. A failed panel-on is tried once more from panel-off. If that
+fails too, the panel stays dark until a reboot, since firmware does not restore it, and gpud keeps serving the GPU. This
+has not run on hardware yet.
 
 `dc_setup_system_context` must not run the rIOMMU prefetch here, so `dc_dm.c` sets `skip_riommu_prefetch_wa`. With the
 prefetch (`dcn21_dchvm_init`), `RIOMMU_CTRL0` goes from 0 to 0x2 and `RIOMMU_STAT0` from 0x1 to 0x3. The first symptom is
@@ -183,8 +212,7 @@ the difference: all four are off under both. Linux's translated domain, ATS and 
 The cost is no scanout from IOMMU-mapped GTT, because DML then sees `hostvm` off. gpud's scanout surfaces are in VRAM.
 
 Limits: Display Core has no suspend or resume path yet, so it stays idle after a power transition and the panel is still
-dark after real S3. A takeover sets the ATOM accelerated-mode
-bit, which `dcn10_init_hw` reads as a reason to tear the mode down, so a later gpud in the same boot refuses to start
+dark after real S3. A takeover sets the ATOM accelerated-mode bit, which `dcn10_init_hw` reads as a reason to tear the mode down, so a later gpud in the same boot refuses to start
 Display Core. External DisplayPort is not handled.
 
 The captured Linux oracle retains cached EDID, connector/link settings, the
