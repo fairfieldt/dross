@@ -47,12 +47,16 @@ impl ProcessView {
         }
     }
 }
+/// A pid is gone once wait has returned it, as on Linux.
+fn listed(p: &Process) -> bool {
+    p.linux.is_none() || super::processes::not_reaped(p.pid())
+}
 /// Unix state supplies credentials, ancestry and zombies. Native tasks expose
 /// metadata snapshots only: observing /proc never grants a task capability.
 fn processes() -> Vec<ProcessView> {
     let mut processes: Vec<_> = process::all()
         .into_iter()
-        .filter(|p| p.pid() != 0 && (p.linux.is_some() || p.live_threads() != 0))
+        .filter(|p| p.pid() != 0 && (p.linux.is_some() || p.live_threads() != 0) && listed(p))
         .map(ProcessView::Unix)
         .collect();
     for snapshot in process::snapshots() {
@@ -70,7 +74,7 @@ fn find(pid: u32) -> Option<ProcessView> {
     if pid == 0 {
         return None;
     }
-    if let Some(process) = process::find(pid) {
+    if let Some(process) = process::find(pid).filter(|p| listed(p)) {
         return Some(ProcessView::Unix(process));
     }
     process::snapshots()
