@@ -55,6 +55,9 @@ that revision. Local changes are recorded in `patches/`:
   disk after the reset, and a crash in between lost the first inode table block's changes.
 - `0015-crc32c-instruction.patch` uses SSE4.2's `crc32` where the CPU has it. Checksums took more
   of a compile's writes and mapped-file reads than anything else in this server.
+- `0016-checksum-index-block-after-removal.patch` sets the checksum of an index block whose entries changed when removing
+  extents, in a tree with two levels of index. Upstream released it without one, so the block's next read failed its
+  checksum, and a truncation in one step left it so on the disk.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

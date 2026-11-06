@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What a program meets when the disk fails under a mapped file, on a disposable image: reads of part of the disk fail
 at the disk. In file data: that read gets EIO, a program touching the mapping there SIGBUS, and everything else goes on, and
-the disk still unmounts clean. In metadata: the mount refuses everything after. And a full disk, which fails no read or
+init's reboot still unmounts the disk clean, with what wasn't synced on it. In metadata: the mount refuses everything after. And a full disk, which fails no read or
 write at the disk: ENOSPC, and everything works again after room is made. usage: page-error-test.py OUT"""
 import importlib.util, os, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
@@ -109,6 +109,16 @@ int main(int argc, char **argv) {
     printf("PE create and write afterwards: fd %d wrote %zd errno %d, fsync %d\n", f >= 0, r, errno, f >= 0 ? fsync(f) : -1);
     struct stat s2;
     printf("PE stat of /tmp: %d\n", stat("/tmp", &s2));
+    /* The last of what the program does, with no sync, and a reboot right after it. */
+    int last = open("/disk/big/last-written", O_CREAT | O_WRONLY, 0644);
+    write(last, "written", 7);
+    close(last);
+    last = open("/disk/big/last-mapped", O_CREAT | O_RDWR, 0644);
+    ftruncate(last, 4096);
+    char *stored = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, last, 0);
+    memcpy(stored, "stored", 6);
+    munmap(stored, 4096);
+    close(last);
     return 0;
 }
 """
@@ -191,6 +201,10 @@ def run(kind):
         want('it is marked clean', 'Filesystem state:         clean' in header and 'needs_recovery' not in header)
         r = subprocess.run([sbin / 'e2fsck', '-fn', image], capture_output=True, text=True)
         want('e2fsck is clean', r.returncode == 0)
+        def contents(name):
+            return subprocess.run([sbin / 'debugfs', '-R', f'cat /big/{name}', image], capture_output=True).stdout
+        want('what was written just before the reboot, with no sync, is on the disk', contents('last-written') == b'written')
+        want('what was stored just before the reboot, with no sync, is on the disk', contents('last-mapped')[:6] == b'stored')
     elif kind == 'full':
         want('large writes end in ENOSPC', re.search(r'large writes: [1-9]\d* bytes, \d+ short, then -1 errno 28', joined))
         want('a small write gets ENOSPC', 'a small write: -1 errno 28' in joined)

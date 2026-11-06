@@ -112,7 +112,7 @@ pub mod sys {
     pub const CPU_COUNT: u64 = 27;
     pub const MEM_SIZE: u64 = 28;
     pub const PROCESS_WAIT: u64 = 29;
-    /// (system resource, code): ends a QEMU run (0: success); halts on hardware for now.
+    /// (system resource, code): ends a QEMU run (0: success); halts on hardware for now. The Unix server's disks finish first.
     pub const SYSTEM_EXIT: u64 = 30;
     /// (image, argv, argv_len, envp, envp_len, bootstrap): starts a static Linux executable (argv and envp are
     /// NUL-separated strings); `bootstrap` (moved, 0 for none) becomes its native handle 1.

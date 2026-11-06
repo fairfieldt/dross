@@ -177,6 +177,8 @@ const EVENTFD_MAX: u64 = u64::MAX - 1;
 pub struct File {
     pub kind: Kind,
     pub(super) pos: Mutex<u64>,
+    /// An open directory's scan: each name, and its node if that isn't in the tree.
+    pub(super) listing: Mutex<Vec<(String, Option<Arc<super::unix::vfs::Node>>)>>,
     pub flags: AtomicU32,
     /// Rights retained by an fd created from a native memory capability.
     memory_rights: Option<u32>,
@@ -215,6 +217,7 @@ impl File {
         Arc::new(File {
             kind,
             pos: Mutex::new(0),
+            listing: Mutex::new(Vec::new()),
             flags: AtomicU32::new(flags),
             memory_rights,
             size: AtomicU64::new(size),

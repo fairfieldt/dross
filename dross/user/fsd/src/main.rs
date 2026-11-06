@@ -381,7 +381,9 @@ fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
     let result = (|| {
         let mut out = 0i64.to_le_bytes().to_vec();
         out.extend_from_slice(&0u64.to_le_bytes());
-        let mut i = 0u64;
+        // The cookie is where the last entry returned ended, in the directory. Removing an entry moves no other, as a
+        // count of them would.
+        let mut last = cookie;
         loop {
             let next = unsafe { lwext4::oscar_dir_next() };
             if next.is_null() {
@@ -389,11 +391,8 @@ fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
             }
             let e = unsafe { &*next };
             let name = &e.name[..e.name_length as usize];
-            if name == b"." || name == b".." {
-                continue;
-            }
-            if i < cookie {
-                i += 1;
+            let end = unsafe { lwext4::oscar_dir_tell() };
+            if name == b"." || name == b".." || end <= cookie {
                 continue;
             }
             let full = CString::new(alloc::format!(
@@ -419,7 +418,7 @@ fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
                 target.truncate(n);
             }
             if out.len() + 40 + name.len() + target.len() > REPLY_MAX {
-                out[8..16].copy_from_slice(&i.to_le_bytes());
+                out[8..16].copy_from_slice(&last.to_le_bytes());
                 break;
             }
             out.extend_from_slice(&s.mode.to_le_bytes());
@@ -432,7 +431,7 @@ fn list(p: &CString, cookie: u64) -> Result<Vec<u8>, i64> {
             out.extend_from_slice(&(target.len() as u16).to_le_bytes());
             out.extend_from_slice(name);
             out.extend_from_slice(&target);
-            i += 1;
+            last = end;
         }
         Ok(out)
     })();

@@ -1341,6 +1341,15 @@ pub fn entries(path: &str) -> Vec<(String, Arc<Node>)> {
         })
         .collect()
 }
+/// What the name `name` in the directory `dir` (without its leading slash) is now.
+pub fn entry(dir: &str, name: &str) -> Option<Arc<Node>> {
+    let path = if dir.is_empty() {
+        alloc::format!("/{name}")
+    } else {
+        alloc::format!("/{dir}/{name}")
+    };
+    TREE.lock().nodes.get(&path).cloned()
+}
 pub fn remove(p: &Process, path: &str, directory: bool) -> R {
     let (path, node) = lookup_as(p, path, false)?;
     if path == "/" || node.mount_root() {
