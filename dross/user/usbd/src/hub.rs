@@ -255,9 +255,22 @@ impl Xhci {
 
     /// Resets a connected port and sets up the device there.
     fn hub_attach(&mut self, slot: u8, path: Path, speed: u32, port: u8, buf: &DmaBuffer) {
+        for attempt in 0..super::ATTACH_TRIES {
+            if self.hub_attach_once(slot, path, speed, port, buf) {return;}
+            match self.hub_port_status(slot, port, buf) {
+                Some((status, _)) if status & 1 != 0 => {}
+                _ => return,
+            }
+            println!("hub slot {slot} port {port}: device didn't answer, attempt {}", attempt + 1);
+            self.delay_ms(super::ATTACH_RETRY_MS);
+        }
+    }
+
+    /// True unless the device failed to answer after a reset.
+    fn hub_attach_once(&mut self, slot: u8, path: Path, speed: u32, port: u8, buf: &DmaBuffer) -> bool {
         let ss = speed >= 4;
         if !self.hub_port_feature(slot, port, 4, true) {
-            return;
+            return true;
         }
         let end = sys::after_ms(1000);
         let mut ready = None;
@@ -276,7 +289,7 @@ impl Xhci {
         }
         let Some((status, changes)) = ready else {
             println!("hub slot {slot} port {port}: reset did not enable device");
-            return;
+            return false;
         };
         self.hub_clear_changes(slot, port, ss, changes);
         self.delay_ms(10); // Reset recovery before the first control transfer.
@@ -291,9 +304,9 @@ impl Xhci {
         };
         let Some(child) = path.child(slot, speed, port, child_speed) else {
             println!("hub slot {slot} port {port}: maximum USB depth reached");
-            return;
+            return true;
         };
-        self.enumerate_device(child, child_speed, Some((slot, port)));
+        self.enumerate_device(child, child_speed, Some((slot, port)))
     }
 
     /// The hub's status change endpoint finished a TD.

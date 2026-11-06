@@ -77,6 +77,11 @@ const EV_COMMAND: u32 = 33;
 const EV_PORT: u32 = 34;
 
 const RING_TRBS: usize = 256;
+/// A device just plugged in can fail its first Address Device with a transaction error: 3 of the stick's
+/// 5 physical replugs did (results/rv64-usb-hotplug-20261106/session-3-session.log). Each try resets the port again,
+/// as Linux hub_port_connect does with its PORT_INIT_TRIES of 4.
+const ATTACH_TRIES: u32 = 4;
+const ATTACH_RETRY_MS: u64 = 200;
 
 type Trb = [u32; 4];
 
@@ -708,6 +713,15 @@ impl Xhci {
     }
 
     fn enumerate(&mut self, port: usize) {
+        for attempt in 0..ATTACH_TRIES {
+            if self.enumerate_once(port) || self.portsc(port) & PORT_CONNECTED == 0 {return;}
+            println!("port {port}: device didn't answer, attempt {}", attempt + 1);
+            self.delay_ms(ATTACH_RETRY_MS);
+        }
+    }
+
+    /// True unless the device failed to answer after a reset.
+    fn enumerate_once(&mut self, port: usize) -> bool {
         let mut sc = self.portsc(port);
         // A firmware-enabled port can still contain a device at its old USB
         // address. Reset every device before Address Device, as Linux hub.c does.
@@ -722,16 +736,17 @@ impl Xhci {
         sc = self.portsc(port);
         if sc & PORT_ENABLED == 0 || sc & PORT_RESET != 0 {
             println!("port {port}: not enabled after reset (portsc {sc:#x})");
-            return;
+            return false;
         }
         self.delay_ms(10); // USB reset recovery before control transfers.
         let speed = sc >> 10 & 0xf;
-        self.enumerate_device(Path::root(port as u8).expect("root port"), speed, None);
+        self.enumerate_device(Path::root(port as u8).expect("root port"), speed, None)
     }
 
-    fn enumerate_device(&mut self, path: Path, speed: u32, parent: Option<(u8,u8)>) {
-        if self.wedged {return;}
-        let Some(ev) = self.command([0, 0, 0, TRB_ENABLE_SLOT << 10]) else {return;};
+    /// False if the device never answered as one, which is worth another reset (see `ATTACH_TRIES`).
+    fn enumerate_device(&mut self, path: Path, speed: u32, parent: Option<(u8,u8)>) -> bool {
+        if self.wedged {return true;}
+        let Some(ev) = self.command([0, 0, 0, TRB_ENABLE_SLOT << 10]) else {return true;};
         let slot = (ev[3] >> 24) as u8;
         // All the memory this device uses goes when its slot does.
         let group = self.space.set_group(slot as u32);
@@ -740,6 +755,7 @@ impl Xhci {
         // A device with an address keeps its slot until it leaves, even without a driver:
         // the controller could otherwise give another device the same address.
         if !addressed {self.release_slot(slot);}
+        addressed
     }
 
     /// Sets up a device in a fresh slot. False if it never answered as a device.
