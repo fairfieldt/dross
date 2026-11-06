@@ -19,3 +19,9 @@ name = "rv-file-probe"
 path = "src/bin/rv-file-probe.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "rv-sd-dump"
+path = "src/bin/rv-sd-dump.rs"
+test = false
+bench = false
