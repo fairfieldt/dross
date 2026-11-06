@@ -53,6 +53,11 @@ unsafe extern "C" {
     fn cedar_stop(state: *mut c_void) -> i32;
     fn cedar_irq_start(state: *mut c_void, rlc: *const u8, ih: *mut u32, ih_gpu: u64) -> i32;
     fn cedar_irq_stats(state: *mut c_void, out: *mut u32);
+    fn cedar_cp_boot(state: *mut c_void, pfp: *const u8, me: *const u8, ring: *mut u32, ring_gpu: u64, ring_bytes: u32) -> i32;
+    fn cedar_cp_submit(state: *mut c_void, ib_gpu: u64, length_dw: u32, seq: *mut u32) -> i32;
+    fn cedar_cp_wait(state: *mut c_void, seq: u32) -> i32;
+    fn cedar_cp_scratch(state: *mut c_void) -> u32;
+    fn cedar_cp_ib_test_write(ib: *mut u32, value: u32);
 }
 unsafe extern "C" fn read<I: Io>(ctx: *mut c_void, r: u32) -> u32 {
     unsafe { &mut *ctx.cast::<I>() }.read(r)
@@ -174,6 +179,51 @@ impl<I: Io> Engine<I> {
         let mut out = [0; 4];
         unsafe { cedar_irq_stats(self.state.as_mut_ptr().cast(), out.as_mut_ptr()) };
         out
+    }
+    /// Load the CP firmware, initialize the GFX block and test the ring.
+    ///
+    /// # Safety
+    /// `ring` must exclusively map `ring_bytes` of local VRAM at `ring_gpu`
+    /// for this engine's lifetime, power of two, at least 64 KiB, page aligned.
+    pub unsafe fn start_gfx(&mut self, ring: NonNull<u32>, ring_gpu: u64, ring_bytes: u32) -> Result<(), Error> {
+        if !self.running {
+            return Err(Error(-5));
+        }
+        let result = unsafe {
+            cedar_cp_boot(self.state.as_mut_ptr().cast(), firmware::PFP.as_ptr(), firmware::ME.as_ptr(), ring.as_ptr(), ring_gpu, ring_bytes)
+        };
+        if result == 0 { Ok(()) } else { Err(Error(result)) }
+    }
+    /// Submit one indirect buffer; returns the sequence its fence will signal.
+    ///
+    /// # Safety
+    /// The buffer and everything its commands reach must stay valid and
+    /// pinned until `gfx_wait` for the returned sequence succeeds.
+    pub unsafe fn gfx_submit(&mut self, ib_gpu: u64, length_dw: u32) -> Result<u32, Error> {
+        if !self.running {
+            return Err(Error(-5));
+        }
+        let mut seq = 0;
+        let result = unsafe { cedar_cp_submit(self.state.as_mut_ptr().cast(), ib_gpu, length_dw, &mut seq) };
+        if result == 0 { Ok(seq) } else { Err(Error(result)) }
+    }
+    /// Wait for a sequence within the engine's bound; a timeout poisons it.
+    pub fn gfx_wait(&mut self, seq: u32) -> Result<(), Error> {
+        let result = unsafe { cedar_cp_wait(self.state.as_mut_ptr().cast(), seq) };
+        if result == 0 { Ok(()) } else { Err(Error(result)) }
+    }
+    /// Check CP fetch, execution and its fence with one indirect buffer. `ib`
+    /// must map at least 12 bytes of VRAM at `ib_gpu`, unused by the GPU.
+    ///
+    /// # Safety
+    /// As for `gfx_submit`.
+    pub unsafe fn gfx_ib_test(&mut self, ib: NonNull<u32>, ib_gpu: u64) -> Result<(), Error> {
+        const MAGIC: u32 = 0xdead_beef;
+        unsafe { cedar_cp_ib_test_write(ib.as_ptr(), MAGIC) };
+        let seq = unsafe { self.gfx_submit(ib_gpu, 3)? };
+        self.gfx_wait(seq)?;
+        let value = unsafe { cedar_cp_scratch(self.state.as_mut_ptr().cast()) };
+        if value == MAGIC { Ok(()) } else { Err(Error(-5)) }
     }
     /// Copy disjoint, page-aligned VRAM ranges. Each submission is at most
     /// 1 MiB and completes before the next starts. Reserved engine pages and

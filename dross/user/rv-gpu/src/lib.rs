@@ -640,6 +640,13 @@ impl Framebuffer {
         println!("rv-gpu: Cedar RLC, IH ring and MSI DMA trap PASS: vector {}, counts {counts:?}",self.interrupt.as_ref().unwrap().0.data);
         Ok(())
     }
+    /// Load the CP firmware and run the GFX ring. Fences interrupt if
+    /// `prepare_interrupts` ran first, and poll otherwise.
+    pub fn prepare_graphics(&mut self)->Result<(),cedar_engine::Error> {
+        self.acceleration.start_gfx()?;
+        println!("rv-gpu: Cedar CP firmware, GFX ring and IB PASS: counts {:?}",self.acceleration.interrupt_counts());
+        Ok(())
+    }
     pub fn staging_memory(&self)->Option<Handle> { self.staging.as_ref().map(|s|s.memory.memory) }
     /// Correctness-only host DMA acceptance: upload and full readback using
     /// the same pinned RAM/GART mapping the compositor will receive.

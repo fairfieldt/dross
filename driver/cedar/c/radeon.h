@@ -124,7 +124,7 @@ struct radeon_device {
     bool msi_enabled, irq_wait;
     struct radeon_asic *asic;
     u32 usec_timeout, family;
-    struct radeon_fence fence;
+    struct radeon_fence fences[RADEON_NUM_RINGS];
     struct radeon_asic fixed_asic;
     u64 vram_start, vram_end;
     bool poisoned;

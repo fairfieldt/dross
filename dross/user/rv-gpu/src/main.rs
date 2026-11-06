@@ -12,6 +12,7 @@ fn main(channel: dross_rt::Handle) -> i32 {
             framebuffer
                 .prepare_interrupts(resources.platform)
                 .expect("Cedar interrupts");
+            framebuffer.prepare_graphics().expect("Cedar graphics");
         }
         0
     })

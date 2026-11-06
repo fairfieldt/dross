@@ -13,6 +13,9 @@ const TEST_BYTES: u64 = 1 << 20;
 
 const IH_OFFSET: u64 = RING_OFFSET + (64 << 10);
 const IH_BYTES: u64 = 64 << 10;
+const GFX_RING_OFFSET: u64 = RING_OFFSET + (128 << 10);
+const GFX_RING_BYTES: u64 = 64 << 10;
+const IB_OFFSET: u64 = RING_OFFSET + (192 << 10);
 
 struct Registers {
     base: u64,
@@ -59,6 +62,8 @@ pub(super) struct Acceleration {
     _mmio: Arc<Mapping>,
     table: Mapping,
     ih: Mapping,
+    gfx_ring: Mapping,
+    ib: Mapping,
     gpu_base: u64,
 }
 impl Acceleration {
@@ -108,6 +113,8 @@ impl Acceleration {
             _mmio: Arc::new(mmio),
             table: mapping(aperture + TABLE_OFFSET, 32768, true),
             ih: mapping(aperture + IH_OFFSET, IH_BYTES, true),
+            gfx_ring: mapping(aperture + GFX_RING_OFFSET, GFX_RING_BYTES, true),
+            ib: mapping(aperture + IB_OFFSET, 4096, true),
             gpu_base,
         };
         let source = mapping(aperture + SOURCE_OFFSET, TEST_BYTES, true);
@@ -137,6 +144,17 @@ impl Acceleration {
         self.engine.io_mut().interrupt = Some(notification);
         unsafe {
             self.engine.start_interrupts(NonNull::new(self.ih.base as *mut u32).unwrap(), self.gpu_base + IH_OFFSET)
+        }
+    }
+    /// Bring up the GFX ring from Linux's Evergreen sequence and test an IB.
+    pub(super) fn start_gfx(&mut self) -> Result<(), cedar_engine::Error> {
+        unsafe {
+            self.engine.start_gfx(
+                NonNull::new(self.gfx_ring.base as *mut u32).unwrap(),
+                self.gpu_base + GFX_RING_OFFSET,
+                GFX_RING_BYTES as u32,
+            )?;
+            self.engine.gfx_ib_test(NonNull::new(self.ib.base as *mut u32).unwrap(), self.gpu_base + IB_OFFSET)
         }
     }
     pub(super) fn interrupt_counts(&mut self) -> [u32; 4] {

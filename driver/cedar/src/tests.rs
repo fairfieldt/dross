@@ -7,6 +7,7 @@ const RING: usize = 0;
 const WB: usize = 16384;
 const SRC: usize = 32768;
 const DST: usize = 49152;
+const IH: usize = 131072;
 struct Device {
     memory: Box<[u32]>,
     registers: BTreeMap<u32, u32>,
@@ -14,6 +15,9 @@ struct Device {
     delays: u32,
     commits: u32,
     tlb_ok: bool,
+    traps: u32,
+    interrupt_waits: u32,
+    rlc_words: u32,
 }
 impl Device {
     fn new() -> Self {
@@ -24,6 +28,9 @@ impl Device {
             delays: 0,
             commits: 0,
             tlb_ok: true,
+            traps: 0,
+            interrupt_waits: 0,
+            rlc_words: 0,
         }
     }
     fn word(&self, offset: usize) -> u32 {
@@ -87,7 +94,12 @@ impl Device {
                     self.put(self.address(lo, hi), v);
                 }
                 7 => {
-                    assert_eq!(self.registers.get(&0xd02c).copied().unwrap_or(0) & 1, 0, "trap IRQ must stay disabled")
+                    if self.registers.get(&0xd02c).copied().unwrap_or(0) & 1 != 0 {
+                        let wptr = self.registers.get(&0x3e0c).copied().unwrap_or(0);
+                        self.put(IH + wptr as usize, 224);
+                        self.registers.insert(0x3e0c, (wptr + 16) & 0xffff);
+                        self.traps += 1;
+                    }
                 }
                 9 => {
                     let reg = self.next(&mut p);
@@ -113,6 +125,9 @@ impl Io for Mock {
     fn write(&mut self, r: u32, v: u32) {
         let mut d = self.0.borrow_mut();
         d.registers.insert(r, v);
+        if r == 0x3f30 {
+            d.rlc_words += 1;
+        }
         if r == 0x1470 && v == 1 && d.tlb_ok {
             d.registers.insert(r, 0x10);
         }
@@ -125,8 +140,9 @@ impl Io for Mock {
     }
     fn barrier(&mut self) {}
     fn wait_interrupt(&mut self, us: u32) -> u32 {
-        self.0.borrow_mut().delays += us;
-        us
+        let mut d = self.0.borrow_mut();
+        d.interrupt_waits += 1;
+        if d.registers.get(&0x3e08) != d.registers.get(&0x3e0c) { 1 } else { d.delays += us; us }
     }
 }
 fn start(device: &Rc<RefCell<Device>>) -> Result<Engine<Mock>, Error> {
@@ -238,4 +254,36 @@ fn upstream_gart_timeout_disables_translation_and_ring() {
     assert_eq!(d.borrow().delays, 50);
     assert_eq!(d.borrow().registers[&0x1410], 0);
     assert_eq!(d.borrow().registers[&0xd000] & 1, 0);
+}
+
+#[test]
+fn interrupt_fences_consume_dma_traps() {
+    let d = Rc::new(RefCell::new(Device::new()));
+    let mut e = start(&d).unwrap();
+    let ih = unsafe { NonNull::new_unchecked(d.borrow_mut().memory.as_mut_ptr().add(IH / 4)) };
+    unsafe { e.start_interrupts(ih, BASE + IH as u64) }.unwrap();
+    assert_eq!(d.borrow().rlc_words, 768, "CEDAR_rlc.bin loads whole");
+    assert_eq!(d.borrow().registers[&0x3e04] as u64, (BASE + IH as u64) >> 8);
+    assert_eq!(d.borrow().registers[&0xd02c] & 1, 1, "DMA trap enabled");
+    for _ in 0..40 {
+        e.copy_pages(BASE + SRC as u64, BASE + DST as u64, 1).unwrap();
+    }
+    assert_eq!(d.borrow().traps, 40);
+    let counts = e.interrupt_counts();
+    assert_eq!(counts[0], 40);
+    assert_eq!(counts[1] + counts[2] + counts[3], 0);
+    assert_eq!(d.borrow().registers[&0x3e08], d.borrow().registers[&0x3e0c], "rptr caught up");
+    e.stop().unwrap();
+    assert_eq!(d.borrow().registers[&0x3e00] & 1, 0, "IH ring disabled");
+    assert_eq!(d.borrow().registers[&0xd02c] & 1, 0, "trap disabled");
+}
+#[test]
+fn interrupt_wait_that_never_fires_is_bounded_and_poisons() {
+    let d = Rc::new(RefCell::new(Device::new()));
+    let mut e = start(&d).unwrap();
+    let ih = unsafe { NonNull::new_unchecked(d.borrow_mut().memory.as_mut_ptr().add(IH / 4)) };
+    unsafe { e.start_interrupts(ih, BASE + IH as u64) }.unwrap();
+    d.borrow_mut().stalls = true;
+    assert_eq!(e.copy_pages(BASE + SRC as u64, BASE + DST as u64, 1), Err(Error(-110)));
+    assert_eq!(e.copy_pages(BASE + SRC as u64, BASE + DST as u64, 1), Err(Error(-5)));
 }

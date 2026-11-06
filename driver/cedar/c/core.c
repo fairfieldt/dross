@@ -67,11 +67,12 @@ int radeon_ring_test(struct radeon_device *rdev, unsigned index, struct radeon_r
     return index == R600_RING_TYPE_DMA_INDEX ? r600_dma_ring_test(rdev, ring) : r600_ring_test(rdev, ring);
 }
 int radeon_fence_emit(struct radeon_device *rdev, struct radeon_fence **out, int index) {
-    rdev->fence.seq++;
-    rdev->fence.ring = index;
-    if (index == R600_RING_TYPE_DMA_INDEX) evergreen_dma_fence_ring_emit(rdev, &rdev->fence);
-    else r600_fence_ring_emit(rdev, &rdev->fence);
-    *out = &rdev->fence;
+    struct radeon_fence *fence = &rdev->fences[index];
+    fence->seq++;
+    fence->ring = index;
+    if (index == R600_RING_TYPE_DMA_INDEX) evergreen_dma_fence_ring_emit(rdev, fence);
+    else r600_fence_ring_emit(rdev, fence);
+    *out = fence;
     return 0;
 }
 /* Linux's evergreen_irq_process, for the two sources this engine enables. */
@@ -105,14 +106,14 @@ static int wait_fence(struct radeon_device *rdev, unsigned index, u32 seq) {
     u32 waited = 0, offset = index == R600_RING_TYPE_DMA_INDEX ? 4 : R600_WB_EVENT_OFFSET/4;
     for (;;) {
         barrier(rdev);
-        if (rdev->wb.wb[offset] == seq) return 0;
+        if ((int32_t)(rdev->wb.wb[offset] - seq) >= 0) return 0;
         if (waited >= rdev->usec_timeout) return timed_out(rdev);
         if (rdev->irq_wait) {
             u32 left = rdev->usec_timeout - waited, elapsed = rdev->io.wait_irq(rdev->io.context, left);
             waited += elapsed;
             process_ih(rdev);
             barrier(rdev);
-            if (elapsed >= left && rdev->wb.wb[offset] == seq) rdev->irqs.missed++;
+            if (elapsed >= left && (int32_t)(rdev->wb.wb[offset] - seq) >= 0) rdev->irqs.missed++;
         } else {
             udelay(1);
             waited++;
@@ -168,7 +169,6 @@ int cedar_start(struct radeon_device *rdev, const struct cedar_io *io,
     rdev->wb.use_event = true;
     rdev->fence_drv[R600_RING_TYPE_DMA_INDEX].gpu_addr = wb_gpu + 16;
     rdev->fence_drv[RADEON_RING_TYPE_GFX_INDEX].gpu_addr = wb_gpu + R600_WB_EVENT_OFFSET;
-    rdev->fence.seq = 0;
     rdev->poisoned = false;
     wb[4] = 0;
     wb[R600_WB_EVENT_OFFSET/4] = 0;
@@ -209,6 +209,7 @@ int cedar_stop(struct radeon_device *rdev) {
     if (!rdev->asic) return 0;
     int result = wait_idle(rdev, 0, false);
     r600_dma_stop(rdev);
+    if (rdev->ring[RADEON_RING_TYPE_GFX_INDEX].ring) r700_cp_stop(rdev);
     if (rdev->ih.enabled) {
         rdev->irq_wait = false;
         evergreen_irq_suspend(rdev);
@@ -278,4 +279,46 @@ int cedar_irq_start(struct radeon_device *rdev, const u8 *rlc, volatile u32 *ih,
 }
 void cedar_irq_stats(struct radeon_device *rdev, u32 *out) {
     out[0] = rdev->irqs.dma; out[1] = rdev->irqs.cp; out[2] = rdev->irqs.other; out[3] = rdev->irqs.missed;
+}
+
+/* Linux's CP bring-up: golden registers, evergreen_gpu_init, microcode, ring
+ * test. Needs nothing from host memory; the ring lives in fixed VRAM. */
+int cedar_cp_boot(struct radeon_device *rdev, const u8 *pfp, const u8 *me, volatile u32 *ring, u64 ring_gpu, u32 ring_bytes) {
+    if (!ring || !pfp || !me || (ring_gpu & 4095) || ring_bytes < 65536 || (ring_bytes & (ring_bytes - 1)) || rdev->poisoned) return -EINVAL;
+    rdev->fw[1].data = pfp;
+    rdev->fw[2].data = me;
+    rdev->pfp_fw = &rdev->fw[1];
+    rdev->me_fw = &rdev->fw[2];
+    rdev->ring[RADEON_RING_TYPE_GFX_INDEX] = (struct radeon_ring){ .rdev=rdev, .ring=ring, .gpu_addr=ring_gpu, .ring_size=ring_bytes,
+        .ptr_mask=ring_bytes/4-1, .idx=RADEON_RING_TYPE_GFX_INDEX, .align_mask=15, .nop=CP_PACKET2 };
+    int result = cedar_cp_start(rdev);
+    if (result) rdev->ring[RADEON_RING_TYPE_GFX_INDEX].ready = false;
+    return result;
+}
+/* One indirect buffer and its end-of-pipe fence. The caller keeps the buffer
+ * and everything it reaches pinned until the returned sequence signals. */
+int cedar_cp_submit(struct radeon_device *rdev, u64 ib_gpu, u32 length_dw, u32 *seq) {
+    struct radeon_ring *ring = &rdev->ring[RADEON_RING_TYPE_GFX_INDEX];
+    if (!ring->ready || rdev->poisoned) return -EIO;
+    if ((ib_gpu & 3) || !length_dw || length_dw >= (1u << 20)) return -EINVAL;
+    int result = radeon_ring_lock(rdev, ring, 64);
+    if (result) return result;
+    struct radeon_ib ib = { .ring = RADEON_RING_TYPE_GFX_INDEX, .gpu_addr = ib_gpu, .length_dw = length_dw };
+    evergreen_ring_ib_execute(rdev, &ib);
+    struct radeon_fence *fence;
+    radeon_fence_emit(rdev, &fence, RADEON_RING_TYPE_GFX_INDEX);
+    radeon_ring_unlock_commit(rdev, ring, false);
+    *seq = (u32)fence->seq;
+    return 0;
+}
+int cedar_cp_wait(struct radeon_device *rdev, u32 seq) {
+    return wait_fence(rdev, RADEON_RING_TYPE_GFX_INDEX, seq);
+}
+/* Upstream's CP ring test goes through a scratch register; this exercises the
+ * fetch path, the fence and its interrupt the same way a client's IB does. */
+u32 cedar_cp_scratch(struct radeon_device *rdev) { return RREG32(0x8500); }
+void cedar_cp_ib_test_write(volatile u32 *ib, u32 value) {
+    ib[0] = PACKET3(PACKET3_SET_CONFIG_REG, 1);
+    ib[1] = (0x8500 - PACKET3_SET_CONFIG_REG_START) >> 2;
+    ib[2] = value;
 }
