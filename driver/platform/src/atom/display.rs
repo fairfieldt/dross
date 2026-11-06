@@ -164,6 +164,23 @@ pub struct Timing {
     pub negative_vsync: bool,
 }
 impl Timing {
+    /// 1024x768 at 60 Hz (VESA DMT), for when no EDID says otherwise. It's also
+    /// what Linux's DRM assumes for a connector it can't read.
+    pub fn fallback() -> Self {
+        Self {
+            clock_10khz: 6500,
+            width: 1024,
+            hblank: 320,
+            height: 768,
+            vblank: 38,
+            hfront: 24,
+            hsync: 136,
+            vfront: 3,
+            vsync: 6,
+            negative_hsync: true,
+            negative_vsync: true,
+        }
+    }
     /// First detailed timing in an EDID 1.x base block. Reject interlaced,
     /// composite-sync and bordered timings until those paths are implemented.
     pub fn preferred(edid: &[u8]) -> Result<Self> {
@@ -337,5 +354,7 @@ mod timing_tests {
         assert_eq!(integer_pixel_pll(&image, 16200).unwrap(), Dividers { reference: 2, feedback: 84, post: 7 });
         assert!(integer_pixel_pll(&image, 0).is_err());
         assert!(integer_pixel_pll(&image, 16201).is_err());
+        let fallback = Timing::fallback();
+        assert_eq!(integer_pixel_pll(&image, fallback.clock_10khz).unwrap(), Dividers { reference: 3, feedback: 130, post: 18 });
     }
 }
