@@ -250,7 +250,7 @@ pub fn spawn_user(
     let mut regs = [0; 22];
     regs[17] = entry;
     regs[20] = stack;
-    regs[8] = arg;
+    regs[9] = arg;
     spawn_with(process, cpu, regs, 0)
 }
 pub fn spawn_with(
