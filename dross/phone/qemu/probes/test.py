@@ -8,25 +8,61 @@ says nothing about a real phone.
 """
 import argparse
 import concurrent.futures
+import json
 import pathlib
+import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from harness import Guest, PROBES, TARGET  # noqa: E402
+from harness import Guest, PROBES, QEMU, TARGET  # noqa: E402
 
 
-def run_smp(_index):
-    guest = Guest(["-device", f"loader,file={PROBES}/smp.bin,addr=0x80080000,cpu-num=0"], limit=30)
+def run_probe(name, **guest_args):
+    guest = Guest(name, limit=30, **guest_args)
     try:
         end = guest.wait_off()
         log = guest.ram_log() if end == "off" else ""
-        ok = end == "off" and "PROBE PASS smp" in log and "FAIL" not in log
+        ok = end == "off" and f"PROBE PASS {name}" in log and "FAIL" not in log
         return ok, f"end: {end}\n{log}\nstderr: {guest.stderr_text()}"
     finally:
         guest.close()
 
 
-PROBE_RUNNERS = {"smp": run_smp}
+def run_smp(_index):
+    return run_probe("smp")
+
+
+def refused(args, load):
+    """Returns QEMU's stderr if it refuses to start, or None if it starts."""
+    with tempfile.TemporaryDirectory(prefix="sdm845-") as tmp:
+        path = pathlib.Path(tmp) / "load.json"
+        path.write_text(load)
+        run = subprocess.run(["timeout", "5", str(QEMU), "-accel", "hvf", "-nodefaults",
+                              "-display", "none", "-M", f"sdm845-lite,load={path}"] + args,
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return run.stderr.strip() if run.returncode not in (0, 124) else None
+
+
+def run_abl(index):
+    if index == 0:
+        probe = f"{PROBES}/abl.bin"
+        good = json.dumps({"kernel": probe, "kernel_entry": 0x80080000,
+                           "dtb": probe, "dtb_addr": 0x83200000})
+        for what, args, load in [
+            ("-kernel", ["-kernel", probe], good),
+            ("no JSON", [], "not json"),
+            ("no entry", [], json.dumps({"kernel": probe, "dtb": probe, "dtb_addr": 1})),
+            ("missing image", [], good.replace(probe, "/nonexistent")),
+            ("entry below RAM", [], good.replace(str(0x80080000), "4096")),
+        ]:
+            error = refused(args, load)
+            if not error:
+                return False, f"QEMU accepted a bad boot: {what}"
+    return run_probe("abl", initrd=b"INITRD-MAGIC-OK!" + bytes(4096))
+
+
+PROBE_RUNNERS = {"smp": run_smp, "abl": run_abl}
 
 
 def main():

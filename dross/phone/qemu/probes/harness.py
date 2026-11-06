@@ -42,19 +42,38 @@ class Qmp:
                 raise RuntimeError(f"{name}: {reply['error']}")
 
 
+def minimal_dtb():
+    """An empty FDT: the board loads a DTB without reading it."""
+    structure = struct.pack(">5I", 1, 0, 2, 9, 0)[:16]
+    off_struct = 40 + 16
+    total = off_struct + len(structure)
+    header = struct.pack(">10I", 0xd00dfeed, total, off_struct, total, 40, 17, 16, 0,
+                         0, len(structure))
+    return header + bytes(16) + structure
+
+
 class Guest:
     """A QEMU bounded by `timeout`, so nothing outlives a dead harness."""
 
-    def __init__(self, args, limit=60, trace=None):
+    def __init__(self, probe, args=(), limit=60, initrd=None, load=None):
         self.dir = tempfile.TemporaryDirectory(prefix="sdm845-")
         self.path = pathlib.Path(self.dir.name)
+        (self.path / "dtb").write_bytes(minimal_dtb())
+        fields = {"kernel": str(PROBES / f"{probe}.bin"), "kernel_entry": "0x80080000",
+                  "dtb": "dtb", "dtb_addr": "0x83200000"}
+        if initrd is not None:
+            (self.path / "initrd").write_bytes(initrd)
+            fields.update(initrd="initrd", initrd_addr="0x83400000")
+        fields.update(load or {})
+        (self.path / "load.json").write_text(json.dumps(fields))
         self.limit = limit
         self.deadline = time.time() + limit
         self.serial = self.path / "serial.txt"
-        cmd = ["timeout", str(limit + 5), str(QEMU), "-M", "sdm845-lite", "-accel", "hvf",
+        cmd = ["timeout", str(limit + 5), str(QEMU), "-accel", "hvf",
+               "-M", f"sdm845-lite,load={self.path}/load.json",
                "-nodefaults", "-no-shutdown", "-display", "none",
                "-qmp", f"unix:{self.path}/qmp,server=on,wait=off",
-               "-chardev", f"file,id=con,path={self.serial}", "-serial", "chardev:con"] + args
+               "-chardev", f"file,id=con,path={self.serial}", "-serial", "chardev:con"] + list(args)
         self.stderr = self.path / "stderr.txt"
         self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=open(self.stderr, "w"))

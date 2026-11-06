@@ -2,6 +2,19 @@
     .section .text.boot, "ax"
     .global _start
 _start:
+    /*
+     * An arm64 Image header. text_offset is deliberately not 0x80000: ABL enters
+     * at the load address whatever it says, and the abl probe checks that.
+     */
+    b       1f
+    .word   0
+    .quad   0x200000                /* text_offset */
+    .quad   _end - _start           /* image size */
+    .quad   0xa                     /* LE, 4K, anywhere */
+    .quad   0, 0, 0
+    .ascii  "ARM\x64"
+    .word   0
+1:
     mov     x19, x0
     mov     x20, x1
     mov     x21, x2
