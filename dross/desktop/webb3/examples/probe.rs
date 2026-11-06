@@ -1,6 +1,6 @@
 //! Checks the client's networking against a real server, with no window:
 //! `probe HOST:PORT [SECONDS] [start MACHINE HARNESS FOLDER PROMPT]`, with the key on standard input.
-use oscar_webb3::{Net, News, Request, api::Lifecycle, endpoints::NewSession, http::{Client, uuid4}};
+use oscar_webb3::{Net, News, Request, api::Lifecycle, endpoints::{Answer, Api, NewSession}, http::{Client, uuid4}};
 use std::{io::Read, sync::mpsc, time::{Duration, Instant}};
 
 fn random() -> [u8; 16] {
@@ -43,14 +43,14 @@ fn main() {
                 }
                 if args.get(3).is_some_and(|a| a == "start") && !started {
                     started = true;
-                    net.request(Request::Start(Box::new(NewSession {
+                    net.request(Request::Api(Api::StartSession(Box::new(NewSession {
                         machine: args[4].clone(),
                         harness: args[5].clone(),
                         folder: args[6].clone(),
                         prompt: args[7].clone(),
                         client_id: uuid4(random()),
                         ..NewSession::default()
-                    })));
+                    }))));
                 }
             }
             News::Session(session) => println!("session {} {:?}", session.number, session.lifecycle),
@@ -70,12 +70,18 @@ fn main() {
                 });
                 println!("  user {} agent {} tool {} notice {}", counts[0], counts[1], counts[2], counts[3]);
             }
-            News::Started(session) => {
-                println!("started {session}");
-                opened = Some(session.clone());
-                net.request(Request::Open(session.clone()));
-                net.request(Request::Watch(Some(session)));
-            }
+            News::Answer(Answer::Command(command)) => match command.session_id {
+                Some(session) => {
+                    println!("started {session}");
+                    opened = Some(session.clone());
+                    net.request(Request::Open(session.clone()));
+                    net.request(Request::Watch(Some(session)));
+                }
+                None => {
+                    std::thread::sleep(Duration::from_millis(500));
+                    net.request(Request::Api(Api::Command(command.id)));
+                }
+            },
             News::Sent { .. } => println!("sent"),
             News::Folders(_, folders) => println!("folders: {}", folders.len()),
             other => println!("{other:?}"),

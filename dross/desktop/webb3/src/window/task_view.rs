@@ -1,17 +1,17 @@
 //! A task's page: its transcript, what it's waiting on, and the message box.
 use alloc::{collections::BTreeSet, string::{String, ToString}, vec::Vec};
-use super::{MAX_INPUT, QUIET, Shared, truncated};
+use super::{QUIET, Shared, truncated};
+use super::composer::Composer;
 use crate::api::{Item, Page, Permission, Session};
 use crate::endpoints::{Answer, Answers, Api};
 use crate::net::{News, PAGE, Request};
-use crate::rules::composer;
 use crate::transcript::{self, Pictures};
 use crate::m;
 use super::questions::QuestionForm;
 use oscar_text::Truncate;
 use oscar_ui::{
     AnyId, Backend, Event, Id, Key, Ui,
-    widgets::{Activated, Align, Block, BlockRow, Button, Column, Document, Frame, Label, Picture, Row, Scroll, Section, Stack, TextArea},
+    widgets::{Activated, Block, BlockRow, Button, Column, Document, Frame, Label, Picture, Row, Scroll, Section, Stack},
 };
 use alloc::sync::Arc;
 
@@ -66,31 +66,18 @@ struct Allow {
     kind: String,
 }
 
-/// A message on its way. It's kept after a failure, so that sending the same words again is the same message: the
-/// server treats the two as one.
-struct Sending {
-    session: String,
-    text: String,
-    client_id: String,
-    failed: bool,
-}
-
 pub(super) struct TaskPage {
     heading: Id<Label>,
     pub(super) transcript: Id<Document>,
     scroll: Id<Scroll>,
     asks: Id<Column>,
-    input: Id<TextArea>,
-    send: Id<Button>,
-    stop: Id<Button>,
+    composer: Composer,
     open: Option<OpenTask>,
     /// The permissions on the strip, in order, with the questions each asks.
     ask_ids: Vec<String>,
     ask_forms: Vec<QuestionForm>,
     ask_choices: Vec<(Id<Button>, Allow)>,
     ask_rows: Vec<Id<Column>>,
-    resume_note: Option<Id<Label>>,
-    sending: Vec<Sending>,
     /// Whether its page is the one on show.
     showing: bool,
     /// When to look again at whether the final reply is in view, and how long it has been.
@@ -119,26 +106,18 @@ impl TaskPage {
         let scroll = ui.add(frame, Scroll::new().follow_end());
         let transcript = ui.add(scroll, Document::new());
         let asks = ui.add(task, Column::new().gap(4));
-        let compose = ui.add(task, Row::new().gap(4).align(Align::Stretch));
-        let input = ui.add(compose, TextArea::lines(2, 6).label(m::message()).submit_on_enter().max_bytes(MAX_INPUT));
-        ui.set_flex(input, 1);
-        let send = ui.add(compose, Button::new(m::send()));
-        let stop = ui.add(compose, Button::new(m::stop()));
+        let composer = Composer::build(ui, task);
         Self {
             heading,
             transcript,
             scroll,
             asks,
-            input,
-            send,
-            stop,
+            composer,
             open: None,
             ask_ids: Vec::new(),
             ask_forms: Vec::new(),
             ask_choices: Vec::new(),
             ask_rows: Vec::new(),
-            resume_note: None,
-            sending: Vec::new(),
             showing: false,
             review_check: None,
             review_since: None,
@@ -154,11 +133,14 @@ impl TaskPage {
         if self.ask_forms.iter_mut().any(|form| form.handle(ui, shared, event)) {
             return true;
         }
+        if self.composer.handle(ui, shared, event) {
+            // What's been sent shows at the end, so that's where to look.
+            if self.composer.take_sent().is_some() {
+                ui.update(self.scroll, |scroll, cx| scroll.scroll_to(cx, u32::MAX));
+            }
+            return true;
+        }
         match event {
-            Event::Activated(id) if id == self.send => self.send_message(ui, shared),
-            Event::Submitted(id) if id == self.input => self.send_message(ui, shared),
-            Event::Activated(id) if id == self.stop => self.interrupt(shared),
-            Event::Changed(id) if id == self.input => self.keep_draft(ui, shared),
             Event::UnhandledKey { key: Key::PageUp, .. } if self.showing => {
                 ui.update(self.scroll, |scroll, cx| scroll.page(cx, -1));
             }
@@ -199,7 +181,10 @@ impl TaskPage {
     /// What's only about the open task.
     pub(super) fn take_news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: News) {
         match news {
-            News::Image { blob, picture } => self.picture_arrived(ui, blob, picture),
+            News::Image { blob, picture } => {
+                self.composer.news(ui, shared, &News::Image { blob: blob.clone(), picture: picture.clone() });
+                self.picture_arrived(ui, blob, picture);
+            }
             News::Item(session, item) => {
                 if self.open.as_ref().is_some_and(|o| o.id == session && o.loaded) {
                     if let Some(open) = &mut self.open {
@@ -217,30 +202,13 @@ impl TaskPage {
             }
             News::Page { session, page, older } => self.page(ui, shared, &session, page, older),
             News::CaughtUp { session, page, count } => self.caught_up(ui, shared, &session, page, count),
-            News::Sent { client_id, .. } => self.sending.retain(|sending| sending.client_id != client_id),
-            News::SendFailed { session, client_id, why } => {
-                // The words go back in their task's box, unless the user has started on something else.
-                if let Some(sending) = self.sending.iter_mut().find(|sending| sending.client_id == client_id) {
-                    sending.failed = true;
-                    let text = sending.text.clone();
-                    if self.open.as_ref().is_some_and(|o| o.id == session) {
-                        let empty = ui.get(self.input).is_some_and(|i| i.text().is_empty());
-                        if empty {
-                            ui.update(self.input, |input, cx| input.set_text(cx, &text));
-                            shared.store.set_draft(&session, &text);
-                        }
-                    } else if shared.store.draft(&session).is_none() {
-                        shared.store.set_draft(&session, &text);
-                    }
-                }
-                shared.say_plain(ui, &why);
-            }
             _ => {}
         }
     }
 
     /// What everyone hears.
     pub(super) fn news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: &News) {
+        self.composer.news(ui, shared, news);
         match news {
             News::Lists { .. } => {
                 self.update_open_task(ui, shared);
@@ -252,10 +220,11 @@ impl TaskPage {
     }
 
     pub(super) fn wake_at(&self) -> Option<u64> {
-        [self.review_check, self.open.as_ref().and_then(|open| open.poll_at)].into_iter().flatten().min()
+        [self.review_check, self.open.as_ref().and_then(|open| open.poll_at), self.composer.wake_at()].into_iter().flatten().min()
     }
 
     pub(super) fn tick<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, now: u64) {
+        self.composer.tick(ui, shared, now);
         if let Some(open) = &mut self.open
             && open.poll_at.is_some_and(|at| at <= now)
         {
@@ -336,13 +305,6 @@ impl TaskPage {
         }
     }
 
-    fn keep_draft<B: Backend>(&self, ui: &Ui<B>, shared: &mut Shared) {
-        if let Some(open) = &self.open {
-            let text = ui.get(self.input).map_or(String::new(), |input| input.text().to_string());
-            shared.store.set_draft(&open.id, &text);
-        }
-    }
-
     /// A picture came, or won't. Everything that shows it changes, and what's in view stays.
     fn picture_arrived<B: Backend>(&mut self, ui: &mut Ui<B>, blob: String, picture: Option<Arc<Picture>>) {
         let Some(open) = &mut self.open else { return };
@@ -392,7 +354,7 @@ impl TaskPage {
     pub(super) fn leave<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         if self.open.take().is_some() {
             ui.update(self.transcript, |document, _| document.clear());
-            ui.update(self.input, |input, cx| input.set_text(cx, ""));
+            self.composer.leave(ui);
             self.review_check = None;
             self.review_since = None;
             shared.ask(Request::ForgetImages);
@@ -422,9 +384,7 @@ impl TaskPage {
             rebuilding: false,
             poll_at: None,
         });
-        if let Some(draft) = shared.store.draft(id) {
-            ui.update(self.input, |input, cx| input.set_text(cx, draft));
-        }
+        self.composer.open(ui, shared, id);
         shared.ask(Request::Open(id.to_string()));
         shared.ask(Request::Watch(Some(id.to_string())));
         // A link can lead to a task no list has.
@@ -433,7 +393,7 @@ impl TaskPage {
         }
         self.update_open_task(ui, shared);
         self.update_asks(ui, shared);
-        ui.focus(self.input);
+        ui.focus(self.composer.input());
     }
 
     /// The open task's heading and what can be done to it.
@@ -444,21 +404,8 @@ impl TaskPage {
         }
         let session = open.session.as_ref();
         let label = session.map_or(String::new(), Session::label);
-        let rules = session.map(|s| composer(s, false));
-        let can_send = rules.is_some_and(|r| r.can_send);
         ui.update(self.heading, |heading, _| heading.set_plain(label));
-        ui.set_enabled(self.send, can_send);
-        ui.set_enabled(self.input, can_send);
-        ui.set_enabled(self.stop, rules.is_some_and(|r| r.can_interrupt));
-        let resumes = rules.is_some_and(|r| r.resume);
-        match self.resume_note {
-            Some(note) if !resumes => {
-                ui.remove(note);
-                self.resume_note = None;
-            }
-            None if resumes => self.resume_note = Some(ui.add(self.asks, Label::new(m::will_resume()).color(QUIET))),
-            _ => {}
-        }
+        self.composer.set_session(ui, shared, session);
         if let Some(session) = session
             && open.epoch != 0
             && session.epoch != 0
@@ -653,33 +600,5 @@ impl TaskPage {
         items.push(item);
         items.sort_by_key(|i| i.ord);
         self.render_all(ui, shared, items);
-    }
-
-    fn send_message<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
-        let Some(open) = &self.open else { return };
-        if !open.session.as_ref().is_some_and(|session| composer(session, false).can_send) {
-            return;
-        }
-        let id = open.id.clone();
-        let Some(text) = ui.get(self.input).map(|i| i.text().to_string()) else { return };
-        if text.trim().is_empty() {
-            return;
-        }
-        let again = self.sending.iter().find(|s| s.failed && s.session == id && s.text == text).map(|s| s.client_id.clone());
-        let client_id = again.unwrap_or_else(|| shared.new_id());
-        // Only this one is to be sent as a retry now: others of this task were given up on.
-        self.sending.retain(|s| !(s.failed && s.session == id));
-        self.sending.push(Sending { session: id.clone(), text: text.clone(), client_id: client_id.clone(), failed: false });
-        ui.update(self.input, |input, cx| input.set_text(cx, ""));
-        shared.store.set_draft(&id, "");
-        shared.say_plain(ui, "");
-        shared.ask(Request::Send { session: id, text, client_id });
-    }
-
-    fn interrupt(&mut self, shared: &mut Shared) {
-        if let Some(open) = &self.open {
-            let session = open.id.clone();
-            shared.ask(Request::Interrupt { session, client_id: shared.new_id() });
-        }
     }
 }

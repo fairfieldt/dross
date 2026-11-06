@@ -1,8 +1,9 @@
 //! The network thread against a server that misbehaves: what the window hears, and what the server sees.
 use oscar_http::host::HostNetwork;
+use oscar_ui::FileEntry;
 use oscar_webb3::{
-    Net, News, Request,
-    endpoints::{Answer as Said, Api, NewSession},
+    FileProblem, Files, Net, News, Request,
+    endpoints::{Answer as Said, Api},
     http::{Client, MAX_EVENT, Patience},
     rules::{Mode, TaskFilter},
     net::image_path,
@@ -644,53 +645,136 @@ fn pictures_come_newest_first_and_forgetting_takes_the_rest_away() {
     assert_eq!(server.count("GET /api/blobs/"), 3, "a forgotten picture was fetched");
 }
 
+/// Files in memory, for the network thread to read.
+struct MemoryFiles(Vec<(&'static str, Vec<u8>)>);
+impl Files for MemoryFiles {
+    fn list(&mut self, folder: &str) -> Option<Vec<FileEntry>> {
+        (folder.is_empty()).then(|| self.0.iter().map(|(name, _)| FileEntry { name: name.to_string(), is_directory: false }).collect())
+    }
+    fn size(&mut self, path: &str) -> Result<u64, FileProblem> {
+        self.0.iter().find(|(name, _)| *name == path).map(|(_, bytes)| bytes.len() as u64).ok_or(FileProblem::Unreadable)
+    }
+    fn read(&mut self, path: &str, limit: usize) -> Result<Vec<u8>, FileProblem> {
+        let (_, bytes) = self.0.iter().find(|(name, _)| *name == path).ok_or(FileProblem::Unreadable)?;
+        if bytes.len() > limit { Err(FileProblem::TooLarge) } else { Ok(bytes.clone()) }
+    }
+}
+/// A small picture the decoder can read.
+fn png_bytes() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, 2, 2);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header().unwrap().write_image_data(&[255; 12]).unwrap();
+    out
+}
+
 #[test]
-fn a_start_waits_for_its_machine_and_reports_how_that_went() {
+fn a_file_goes_up_as_base64_with_progress_and_nothing_waits_for_it() {
     let server = Server::new();
-    server.route("POST /api/sessions", |body, s| {
-        let value: Value = serde_json::from_str(body).unwrap();
-        match value["machineId"].as_str().unwrap() {
-            "now" => json_answer(s, 200, "{\"sessionId\":\"claude:9\"}"),
-            "soon" => json_answer(s, 200, "{\"id\":\"c1\"}"),
-            "bad" => json_answer(s, 200, "{\"id\":\"c2\"}"),
-            _ => json_answer(s, 200, "{}"),
-        }
+    let (go, wait) = channel::<()>();
+    let wait = Arc::new(Mutex::new(wait));
+    server.route("POST /api/blobs", move |_, s| {
+        wait.lock().unwrap().recv().unwrap();
+        json_answer(s, 200, "{\"blob\":\"b1\",\"mediaType\":\"text/plain\"}");
     });
-    let polls = Arc::new(AtomicUsize::new(0));
-    let counted = polls.clone();
-    server.route("GET /api/commands/c1", move |_, s| {
-        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-            json_answer(s, 200, "{\"state\":\"waiting\"}");
-        } else {
-            json_answer(s, 200, "{\"sessionId\":\"claude:10\"}");
-        }
-    });
-    server.route("GET /api/commands/c2", |_, s| json_answer(s, 200, "{\"state\":\"failed\",\"error\":\"no room\"}"));
+    server.route("GET /api/machines/m/folders", |_, s| json_answer(s, 200, "{\"folders\":[\"/a\"]}"));
     let (mut net, news) = server.start();
-    let start = |machine: &str| Request::Start(Box::new(NewSession {
-        machine: machine.into(),
-        harness: "h".into(),
-        folder: "/".into(),
-        prompt: "p".into(),
-        client_id: "c".into(),
-        ..NewSession::default()
-    }));
-    let started = |news: &Receiver<News>| until(news, "a start", |n| match n {
-        News::Started(session) => Some(Ok(session.clone())),
-        News::StartFailed(why) => Some(Err(why.clone())),
+    let bytes = vec![b'x'; 1 << 20];
+    net.set_files(Box::new(MemoryFiles(vec![("a.txt", bytes.clone())])));
+    net.request(Request::Upload { owner: "t".into(), path: "a.txt".into(), media_type: "text/plain".into() });
+    // It's said to be going, and everything else still goes.
+    until(&news, "progress", |n| matches!(n, News::Uploading { owner, path, sent, total } if owner == "t" && path == "a.txt" && *sent > 0 && sent <= total).then_some(()));
+    net.request(folders("m"));
+    until(&news, "the folders", |n| matches!(n, News::Folders(m, _) if m == "m").then_some(()));
+    go.send(()).unwrap();
+    let blob = until(&news, "the blob", |n| match n {
+        News::Uploaded { owner, path, blob } if owner == "t" && path == "a.txt" => Some(blob.clone()),
         _ => None,
     });
-    net.request(start("now"));
-    assert_eq!(started(&news), Ok("claude:9".to_string()));
-    let begun = Instant::now();
-    net.request(start("soon"));
-    assert_eq!(started(&news), Ok("claude:10".to_string()));
-    assert_eq!(polls.load(Ordering::SeqCst), 2);
-    assert!(begun.elapsed() >= Duration::from_millis(1000), "{:?}", begun.elapsed());
-    net.request(start("bad"));
-    assert_eq!(started(&news), Err("422 no room".to_string()));
-    net.request(start("silent"));
-    assert_eq!(started(&news), Err("no command id".to_string()));
+    assert_eq!(blob, "b1");
+    let sent: Value = serde_json::from_str(&server.last("POST /api/blobs").body).unwrap();
+    assert_eq!(sent["mediaType"], "text/plain");
+    assert_eq!(sent["data"].as_str().unwrap().len(), (bytes.len() as f64 / 3.0).ceil() as usize * 4);
+}
+
+#[test]
+fn an_upload_that_cant_be_read_or_is_refused_says_so() {
+    let server = Server::new();
+    server.route("POST /api/blobs", |_, s| json_answer(s, 400, "{\"error\":\"each file must be 25 MB or less\"}"));
+    let (mut net, news) = server.start();
+    net.set_files(Box::new(MemoryFiles(vec![("a.bin", vec![1, 2, 3])])));
+    net.request(Request::Upload { owner: "t".into(), path: "gone.bin".into(), media_type: "application/octet-stream".into() });
+    let why = until(&news, "the failure", |n| match n {
+        News::UploadFailed { path, why, .. } if path == "gone.bin" => Some(why.clone()),
+        _ => None,
+    });
+    assert_eq!(why, "", "the window says which file");
+    net.request(Request::Upload { owner: "t".into(), path: "a.bin".into(), media_type: "application/octet-stream".into() });
+    let why = until(&news, "the refusal", |n| match n {
+        News::UploadFailed { path, why, .. } if path == "a.bin" => Some(why.clone()),
+        _ => None,
+    });
+    assert!(why.contains("25 MB"), "{why}");
+}
+
+#[test]
+fn a_file_is_looked_at_by_what_it_is_not_what_it_is_called() {
+    let server = Server::new();
+    let (mut net, news) = server.start();
+    let large_picture: Vec<u8> = b"\xff\xd8\xff".iter().copied().chain(core::iter::repeat_n(0, 5 << 20)).collect();
+    net.set_files(Box::new(MemoryFiles(vec![
+        ("real.png", png_bytes()),
+        ("fake.png", b"not a picture".to_vec()),
+        ("notes.txt", b"words".to_vec()),
+        ("huge.jpg", large_picture),
+    ])));
+    let attached = |news: &Receiver<News>, wanted: &'static str| until(news, wanted, |n| match n {
+        News::Attached(attached) if attached.path == wanted => Some(attached.clone()),
+        _ => None,
+    });
+    let ask = |net: &mut Net, path: &str| net.request(Request::Attach { owner: "t".into(), path: path.into() });
+    ask(&mut net, "real.png");
+    let real = attached(&news, "real.png");
+    assert_eq!(real.media_type, "image/png");
+    assert!(real.picture.is_some());
+    ask(&mut net, "fake.png");
+    let fake = attached(&news, "fake.png");
+    assert_eq!(fake.media_type, "application/octet-stream");
+    assert_eq!(fake.picture, None);
+    ask(&mut net, "notes.txt");
+    assert_eq!(attached(&news, "notes.txt").media_type, "text/plain");
+    ask(&mut net, "huge.jpg");
+    until(&news, "too large", |n| matches!(n, News::AttachFailed { path, problem: FileProblem::TooLarge, .. } if path == "huge.jpg").then_some(()));
+    ask(&mut net, "missing");
+    until(&news, "unreadable", |n| matches!(n, News::AttachFailed { path, problem: FileProblem::Unreadable, .. } if path == "missing").then_some(()));
+    net.request(Request::ListFiles(String::new()));
+    let names = until(&news, "the list", |n| match n {
+        News::FilesListed { folder, entries } if folder.is_empty() => Some(entries.len()),
+        _ => None,
+    });
+    assert_eq!(names, 4);
+}
+
+#[test]
+fn a_send_says_whether_it_was_refused_or_just_not_answered() {
+    let server = Server::new();
+    server.route("POST /api/sessions/refused/commands", |_, s| json_answer(s, 409, "{\"error\":\"not now\"}"));
+    server.route("POST /api/sessions/broken/commands", |_, s| json_answer(s, 503, "{\"error\":\"later\"}"));
+    server.route("POST /api/sessions/fine/commands", |_, s| json_answer(s, 200, "{\"id\":\"c\"}"));
+    let (mut net, news) = server.start();
+    let send = |session: &str| Request::SendMessage { session: session.into(), payload: json!({"content": [{"type": "text", "text": "hi"}], "delivery": "auto"}), client_id: "c1".into() };
+    net.request(send("refused"));
+    let why = until(&news, "the refusal", |n| match n {
+        News::SendRefused { session, why, .. } if session == "refused" => Some(why.clone()),
+        _ => None,
+    });
+    assert_eq!(why, "not now");
+    net.request(send("broken"));
+    until(&news, "the failure", |n| matches!(n, News::SendFailed { session, .. } if session == "broken").then_some(()));
+    net.request(send("fine"));
+    until(&news, "the send", |n| matches!(n, News::Sent { session, client_id } if session == "fine" && client_id == "c1").then_some(()));
+    let sent: Value = serde_json::from_str(&server.last("POST /api/sessions/fine/commands").body).unwrap();
+    assert_eq!(sent, json!({"kind": "send", "clientMessageId": "c1", "payload": {"content": [{"type": "text", "text": "hi"}], "delivery": "auto"}}));
 }
 
 #[test]

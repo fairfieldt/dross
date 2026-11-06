@@ -3,8 +3,8 @@ use super::label::Text;
 use super::menu::MenuPopup;
 use super::type_ahead::TypeAhead;
 use crate::{
-    Action, AnyId, Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
-    Widget,
+    Action, AnyId, Cx, Event, Handled, InputEvent, Item, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    State, Widget,
 };
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
@@ -285,6 +285,18 @@ impl Widget for Select {
                 .and_then(|c| self.options.get(c))
                 .cloned()
                 .unwrap_or_default(),
+            items: self
+                .options
+                .iter()
+                .enumerate()
+                .map(|(at, option)| Item {
+                    role: Role::MenuItem,
+                    name: option.clone(),
+                    state: State { selected: self.chosen == Some(at), ..State::default() },
+                    enabled: self.option_enabled(at),
+                    ..Item::default()
+                })
+                .collect(),
             ..Semantics::default()
         }
     }

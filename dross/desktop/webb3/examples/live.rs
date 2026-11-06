@@ -3,7 +3,7 @@
 use oscar_webb3::{
     Net, News, Request,
     api::{InboxItem, ItemBody, Lifecycle, Part, Permission},
-    endpoints::NewSession,
+    endpoints::{Answer, Api, NewSession},
     http::{Client, uuid4},
 };
 use serde_json::json;
@@ -27,7 +27,7 @@ fn until<T>(news: &Receiver<News>, what: &str, mut found: impl FnMut(News) -> Op
     loop {
         let left = STEP.checked_sub(start.elapsed()).unwrap_or_else(|| panic!("FAIL: no {what} in {STEP:?}"));
         match news.recv_timeout(left) {
-            Ok(News::Failed(why) | News::StartFailed(why) | News::SendFailed { why, .. }) => panic!("FAIL: {what}: {why}"),
+            Ok(News::Failed(why) | News::SendFailed { why, .. } | News::SendRefused { why, .. } | News::ApiFailed { why, .. }) => panic!("FAIL: {what}: {why}"),
             Ok(item) => {
                 if let Some(value) = found(item) {
                     println!("ok   {what} after {:.1} s", start.elapsed().as_secs_f32());
@@ -70,16 +70,22 @@ fn main() {
     // A new task.
     net.request(Request::Folders(machine.clone()));
     until(&news, "folders", |item| matches!(item, News::Folders(..)).then_some(()));
-    net.request(Request::Start(Box::new(NewSession {
+    net.request(Request::Api(Api::StartSession(Box::new(NewSession {
         machine: machine.clone(),
         harness: harness.clone(),
         folder: folder.clone(),
         prompt: "Oscar client test. Reply with only the word ready, then wait for my next message.".into(),
         client_id: id(),
         ..NewSession::default()
-    })));
+    }))));
     let session = until(&news, "a started task", |item| match item {
-        News::Started(session) => Some(session),
+        News::Answer(Answer::Command(command)) => {
+            if command.session_id.is_none() {
+                std::thread::sleep(Duration::from_millis(500));
+                net.request(Request::Api(Api::Command(command.id)));
+            }
+            command.session_id
+        }
         _ => None,
     });
     println!("task {session}");

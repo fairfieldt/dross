@@ -27,7 +27,7 @@ pub(crate) fn encoded(text: &str) -> String {
     out
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for group in bytes.chunks(3) {
@@ -183,6 +183,19 @@ pub struct Message {
     pub content: Vec<OutPart>,
     pub pastes: Vec<Paste>,
     pub options: TaskOptions,
+}
+
+impl Message {
+    /// What `Request::SendMessage` and `Api::SendMessage` send.
+    pub fn payload(&self) -> Value {
+        let parts: Vec<Value> = self.content.iter().map(OutPart::json).collect();
+        let mut payload = json!({"content": parts, "delivery": "auto"});
+        if !self.pastes.is_empty() {
+            payload["pastes"] = pastes_json(&self.pastes);
+        }
+        self.options.add_to(&mut payload);
+        payload
+    }
 }
 
 /// Where a To-do's next step goes.
@@ -371,15 +384,7 @@ impl Api {
             Api::Archive { session, archived } => post(session_path(session, "/archive"), json!({"archived": archived})),
             Api::Commands(session) => get(session_path(session, "/commands")),
             Api::Command(id) => get(format!("/api/commands/{}", encoded(id))),
-            Api::SendMessage { session, message, client_id } => {
-                let parts: Vec<Value> = message.content.iter().map(OutPart::json).collect();
-                let mut payload = json!({"content": parts, "delivery": "auto"});
-                if !message.pastes.is_empty() {
-                    payload["pastes"] = pastes_json(&message.pastes);
-                }
-                message.options.add_to(&mut payload);
-                command(session, "send", payload, client_id)
-            }
+            Api::SendMessage { session, message, client_id } => command(session, "send", message.payload(), client_id),
             Api::Configure { session, options, client_id } => {
                 let mut payload = json!({});
                 options.add_to(&mut payload);

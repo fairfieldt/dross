@@ -30,9 +30,9 @@ use oscar_tls::{MaybeTls, TlsConnector};
 use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_text_native::register_fonts;
-use oscar_ui::{Event, Ui, UiOptions};
+use oscar_ui::{AnyWindow, Event, FileEntry, Ui, UiOptions};
 use oscar_ui_native::{WindowBackend, preferences};
-use oscar_webb3::{App, Disk, HEIGHT, Net, News, Store, WIDTH, http::Client, m};
+use oscar_webb3::{App, Disk, FileProblem, Files, HEIGHT, Net, News, Store, WIDTH, http::Client, m};
 
 fn random() -> [u8; 16] {
     let mut bytes = [0; 16];
@@ -156,10 +156,51 @@ impl Disk for DirectoryDisk {
     }
 }
 
-/// Somewhere to keep things, in a folder for this server within the directory it was given.
-fn store(b: &Bootstrap, server: &str) -> Option<Store> {
+/// The directory it was given, for reading files to attach. Paths in it are relative to the top. Waiting for it holds up
+/// only the network thread, which reads these.
+struct DirectoryFiles(Directory);
+impl Files for DirectoryFiles {
+    fn list(&mut self, folder: &str) -> Option<Vec<FileEntry>> {
+        let mut below;
+        let directory = if folder.is_empty() {
+            &mut self.0
+        } else {
+            below = self.0.open_directory(folder, false, soon()).ok()?;
+            &mut below
+        };
+        let mut listed = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let (entries, next) = directory.list(cursor, soon()).ok()?;
+            if entries.is_empty() {
+                return Some(listed);
+            }
+            listed.extend(entries.into_iter().map(|entry| FileEntry { is_directory: entry.mode & 0o170000 == 0o040000, name: entry.name }));
+            cursor = next;
+        }
+    }
+    fn size(&mut self, path: &str) -> Result<u64, FileProblem> {
+        match self.0.info(path, soon()) {
+            Ok(info) if !info.is_directory() => Ok(info.size),
+            _ => Err(FileProblem::Unreadable),
+        }
+    }
+    fn read(&mut self, path: &str, limit: usize) -> Result<Vec<u8>, FileProblem> {
+        let mut file = self.0.open(path, open_flags::READ, soon()).map_err(|_| FileProblem::Unreadable)?;
+        match file.read_to_end(limit, Deadline::from_now(Duration::from_secs(30))) {
+            Ok(bytes) => Ok(bytes),
+            Err(FileError::TooLarge) => Err(FileProblem::TooLarge),
+            Err(_) => Err(FileProblem::Unreadable),
+        }
+    }
+}
+
+/// Somewhere to keep things, in a folder for this server within the directory it was given, and the directory itself.
+fn store(b: &Bootstrap, server: &str) -> (Option<Store>, Option<DirectoryFiles>) {
     // SAFETY: the launcher gave this one handle to this program.
-    let mut files = Directory::new(unsafe { OwnedHandle::from_raw(b.handle("files")?) }).ok()?;
+    let Some(mut files) = b.handle("files").and_then(|handle| Directory::new(unsafe { OwnedHandle::from_raw(handle) }).ok()) else {
+        return (None, None);
+    };
     let name: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect();
     let opened = (|| {
         let made = |directory: &mut Directory, name: &str| match directory.create_directory(name, soon()) {
@@ -169,13 +210,14 @@ fn store(b: &Bootstrap, server: &str) -> Option<Store> {
         let mut ours = made(&mut files, ".webb3")?;
         made(&mut ours, &name)
     })();
-    match opened {
+    let store = match opened {
         Ok(directory) => Some(Store::open(Box::new(DirectoryDisk { directory: Some(directory), writes: None }))),
         Err(why) => {
             println!("webb3: nowhere to keep drafts: {why:?}");
             None
         }
-    }
+    };
+    (store, Some(DirectoryFiles(files)))
 }
 
 /// TLS if the program was given certificates to trust. Certificates that can't be read mean no connections.
@@ -227,8 +269,9 @@ fn main(bootstrap: Handle) -> i32 {
     let _ = ui.set_resizable(oscar_webb3::MIN_WIDTH, oscar_webb3::MIN_HEIGHT);
     let key = b.handle("key").and_then(read_text).unwrap_or_default();
     let address = b.value("webb3").map(String::from).unwrap_or_default();
-    if let Some(store) = store(&b, &address) {
-        app.attach_store(&mut ui, store);
+    let (kept, files) = store(&b, &address);
+    if let Some(kept) = kept {
+        app.attach_store(&mut ui, kept);
     }
     let mut net = None;
     let connector = connector(&b);
@@ -247,8 +290,20 @@ fn main(bootstrap: Handle) -> i32 {
             }),
             arrivals,
         ));
+        if let (Some((net, _)), Some(files)) = (&mut net, files) {
+            net.set_files(Box::new(files));
+        }
     }
+    // The window that chooses a file to attach, while it's open.
+    let mut file_window: Option<Ui<WindowBackend>> = None;
+    let mut waiter = AnyWindow::new();
     loop {
+        if app.file_window_wanted() {
+            file_window = app.open_file_window(&mut ui);
+        }
+        if let Some(window) = &mut file_window {
+            app.sync_file_window(window);
+        }
         if let Some((net, _)) = &mut net {
             for request in app.take_requests() {
                 net.request(request);
@@ -258,13 +313,25 @@ fn main(bootstrap: Handle) -> i32 {
             app.finish();
             return 0;
         }
-        let event = match ui.wait(app.wake_at()) {
-            Ok(event) => event,
-            Err(e) => {
+        let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
+        open.push(&mut ui);
+        open.extend(file_window.as_mut());
+        let (from, event) = match waiter.wait(&mut open, app.wake_at()) {
+            Ok(answer) => answer,
+            // A file window that's gone is one the user closed.
+            Err((1, _)) => (1, Event::CloseRequested),
+            Err((_, e)) => {
                 println!("lost the window server: {e:?}");
                 return 1;
             }
         };
+        drop(open);
+        if let (1, Some(window)) = (from, &mut file_window) {
+            if !app.file_window_event(window, event) {
+                file_window = None;
+            }
+            continue;
+        }
         match event {
             Event::Woken => {
                 if let Some((_, arrivals)) = &net {

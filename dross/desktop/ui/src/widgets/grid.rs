@@ -5,7 +5,8 @@ use alloc::{vec, vec::Vec};
 /// Children in rows across a set number of columns, in reading order. A column is as wide as the widest
 /// thing in it, so labels and fields line up without anyone saying how wide they are. A column with
 /// a flexible child shares the room left over, and that child fills its cell. Each row shares a text
-/// baseline. It mirrors in right-to-left locales.
+/// baseline. It mirrors in right-to-left locales. What's hidden with `Ui::set_visible` takes no cell, so
+/// to hide a row, hide all of it.
 pub struct Grid {
     columns: usize,
     gap: Option<u32>,
@@ -49,7 +50,7 @@ impl Grid {
         self
     }
     fn plan(&self, cx: &mut Cx, width: Option<u32>) -> Plan {
-        let children: Vec<u32> = cx.children().to_vec();
+        let children = cx.shown_children();
         let gap = self.gap.unwrap_or(cx.theme().gap);
         let count = self.columns.min(children.len().max(1));
         let mut columns = vec![0u32; count];
@@ -109,7 +110,7 @@ impl Widget for Grid {
         }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
-        let children: Vec<u32> = cx.children().to_vec();
+        let children = cx.shown_children();
         let plan = self.plan(cx, Some(size.width));
         let rtl = cx.direction() == Dir::Rtl;
         let mut top = self.padding as i32;

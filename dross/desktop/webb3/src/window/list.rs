@@ -1,5 +1,5 @@
 //! The one place that uses `List`. A section says what its rows are; this turns them into what the control shows.
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String};
 use crate::route::Route;
 use oscar_ui::{Backend, Id, Ui, widgets::{List, ListRow}};
 
@@ -45,19 +45,6 @@ pub(super) fn show_rows<B: Backend>(ui: &mut Ui<B>, list: Id<List>, rows: &[Row]
         list.set_rows(cx, shown);
         match &selected {
             Some(key) => list.select_key(key),
-            None => list.clear_selection(),
-        }
-    });
-}
-
-/// Shows a list of plain names, as New task's are.
-pub(super) fn show_names<B: Backend>(ui: &mut Ui<B>, list: Id<List>, names: &[String], selected: Option<usize>) {
-    let shown: Vec<ListRow> = names.iter().map(|name| ListRow::item(name.clone(), name.clone())).collect();
-    let selected = selected.and_then(|at| names.get(at));
-    ui.update(list, |list, cx| {
-        list.set_rows(cx, shown);
-        match selected {
-            Some(name) => list.select_key(name),
             None => list.clear_selection(),
         }
     });

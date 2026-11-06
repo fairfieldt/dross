@@ -12,16 +12,19 @@ use serde_json::{Map, Value, json};
 const DRAFTS: &str = "drafts.json";
 const SEEN: &str = "seen.json";
 const PREFS: &str = "prefs.json";
+const PARTS: &str = "draft-parts.json";
 
 /// The longest a file can be and still be read. Escaping can make a file much longer than what's in it.
 const MAX_DRAFTS_FILE: usize = 8 << 20;
 const MAX_SEEN_FILE: usize = 1 << 20;
 const MAX_PREFS_FILE: usize = 64 << 10;
+const MAX_PARTS_FILE: usize = 16 << 20;
 /// As much as a message box holds.
 const MAX_DRAFT: usize = 64 << 10;
 /// Past these, what's oldest goes.
 const MAX_DRAFTS: usize = 200;
 const MAX_DRAFT_BYTES: usize = 1 << 20;
+const MAX_PARTS_BYTES: usize = 8 << 20;
 const MAX_SEEN: usize = 5000;
 
 /// How long after a change to save it, in nanoseconds. A draft is worth saving soon. What's been seen changes all the
@@ -42,6 +45,15 @@ pub trait Disk {
 
 struct Draft {
     text: String,
+    /// Which was changed most recently.
+    stamp: u64,
+}
+
+/// What a draft has besides its words, which changes far less often: its pastes, its files and the send that's on its way.
+struct Parts {
+    value: Value,
+    /// How long it is as text.
+    size: usize,
     /// Which was changed most recently.
     stamp: u64,
 }
@@ -71,11 +83,13 @@ impl Saving {
 pub struct Store {
     disk: Option<Box<dyn Disk>>,
     drafts: BTreeMap<String, Draft>,
+    parts: BTreeMap<String, Parts>,
     stamp: u64,
     seen: BTreeMap<String, i64>,
     since: Option<i64>,
     prefs: Map<String, Value>,
     saving_drafts: Saving,
+    saving_parts: Saving,
     saving_seen: Saving,
     saving_prefs: Saving,
 }
@@ -108,11 +122,13 @@ impl Store {
         Self {
             disk: None,
             drafts: BTreeMap::new(),
+            parts: BTreeMap::new(),
             stamp: 0,
             seen: BTreeMap::new(),
             since: None,
             prefs: Map::new(),
             saving_drafts: Saving::default(),
+            saving_parts: Saving::default(),
             saving_seen: Saving::default(),
             saving_prefs: Saving::default(),
         }
@@ -131,6 +147,15 @@ impl Store {
                 }
             }
             store.trim_drafts();
+        }
+        if let Value::Object(parts) = read_json(&mut *disk, PARTS, MAX_PARTS_FILE) {
+            for (key, entry) in parts {
+                let Some(value) = entry.get("parts").cloned() else { continue };
+                let stamp = entry.get("stamp").and_then(Value::as_u64).unwrap_or(0);
+                store.stamp = store.stamp.max(stamp);
+                store.parts.insert(key, Parts { size: value.to_string().len(), value, stamp });
+            }
+            store.trim_parts();
         }
         let seen = read_json(&mut *disk, SEEN, MAX_SEEN_FILE);
         store.since = seen.get("since").and_then(Value::as_i64);
@@ -151,6 +176,15 @@ impl Store {
             let oldest = self.drafts.iter().min_by_key(|(_, d)| d.stamp).map(|(key, _)| key.clone());
             let Some(draft) = oldest.and_then(|key| self.drafts.remove(&key)) else { break };
             total -= draft.text.len();
+        }
+    }
+
+    fn trim_parts(&mut self) {
+        let mut total: usize = self.parts.values().map(|p| p.size).sum();
+        while total > MAX_PARTS_BYTES {
+            let oldest = self.parts.iter().min_by_key(|(_, p)| p.stamp).map(|(key, _)| key.clone());
+            let Some(parts) = oldest.and_then(|key| self.parts.remove(&key)) else { break };
+            total -= parts.size;
         }
     }
 
@@ -182,6 +216,31 @@ impl Store {
             self.trim_drafts();
         }
         self.saving_drafts.dirty = self.disk.is_some();
+    }
+
+    /// What this draft has besides its words.
+    pub fn draft_parts(&self, key: &str) -> Option<&Value> {
+        self.parts.get(key).map(|parts| &parts.value)
+    }
+
+    /// `None` means it has nothing but its words.
+    pub fn set_draft_parts(&mut self, key: &str, value: Option<Value>) {
+        match value {
+            None => {
+                if self.parts.remove(key).is_none() {
+                    return;
+                }
+            }
+            Some(value) => {
+                if self.parts.get(key).is_some_and(|parts| parts.value == value) {
+                    return;
+                }
+                self.stamp += 1;
+                self.parts.insert(key.to_string(), Parts { size: value.to_string().len(), value, stamp: self.stamp });
+                self.trim_parts();
+            }
+        }
+        self.saving_parts.dirty = self.disk.is_some();
     }
 
     /// A task's last activity when it was last on show.
@@ -227,19 +286,23 @@ impl Store {
     /// Starts the wait to save whatever has changed.
     pub fn schedule(&mut self, now: u64) {
         self.saving_drafts.schedule(now, DRAFT_DELAY);
+        self.saving_parts.schedule(now, DRAFT_DELAY);
         self.saving_seen.schedule(now, SEEN_DELAY);
         self.saving_prefs.schedule(now, PREFS_DELAY);
     }
 
     /// When something's next due to be saved, on the clock `schedule` was given.
     pub fn wake_at(&self) -> Option<u64> {
-        [self.saving_drafts.due, self.saving_seen.due, self.saving_prefs.due].into_iter().flatten().min()
+        [self.saving_drafts.due, self.saving_parts.due, self.saving_seen.due, self.saving_prefs.due].into_iter().flatten().min()
     }
 
     /// Saves what's due.
     pub fn tick(&mut self, now: u64) {
         if self.saving_drafts.take_due(now) {
             self.save_drafts();
+        }
+        if self.saving_parts.take_due(now) {
+            self.save_parts();
         }
         if self.saving_seen.take_due(now) {
             self.save_seen();
@@ -249,9 +312,28 @@ impl Store {
         }
     }
 
+    /// Writes what's changed in drafts and preferences now, rather than a moment from now: a request is about to go that
+    /// a restart must know about. The disk has it as soon as it can, and nothing here waits for that.
+    pub fn save_now(&mut self) {
+        if core::mem::take(&mut self.saving_drafts).dirty {
+            self.save_drafts();
+        }
+        if core::mem::take(&mut self.saving_parts).dirty {
+            self.save_parts();
+        }
+        if core::mem::take(&mut self.saving_prefs).dirty {
+            self.save_prefs();
+        }
+    }
+
     fn save_drafts(&mut self) {
         let drafts: Map<String, Value> = self.drafts.iter().map(|(key, draft)| (key.clone(), json!({"text": draft.text, "stamp": draft.stamp}))).collect();
         self.write(DRAFTS, json!({"drafts": drafts}), MAX_DRAFTS_FILE);
+    }
+
+    fn save_parts(&mut self) {
+        let parts: Map<String, Value> = self.parts.iter().map(|(key, parts)| (key.clone(), json!({"parts": parts.value, "stamp": parts.stamp}))).collect();
+        self.write(PARTS, Value::Object(parts), MAX_PARTS_FILE);
     }
 
     fn save_seen(&mut self) {
@@ -277,14 +359,9 @@ impl Store {
     /// Saves everything that has changed, and returns once it has reached the disk, as far as it's going to: the program
     /// is ending.
     pub fn finish(&mut self) {
-        if core::mem::take(&mut self.saving_drafts).dirty {
-            self.save_drafts();
-        }
+        self.save_now();
         if core::mem::take(&mut self.saving_seen).dirty {
             self.save_seen();
-        }
-        if core::mem::take(&mut self.saving_prefs).dirty {
-            self.save_prefs();
         }
         if let Some(disk) = &mut self.disk {
             disk.finish();
