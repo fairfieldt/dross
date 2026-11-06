@@ -338,7 +338,7 @@ def controls():
     """The window with every control in a language that reads each way, used from the keyboard: each kind of control, its
     menus past the edge of the window, alerts, a form and the file window, each page, and the menu that ends it."""
     native = desktop / 'target/x86_64-unknown-none/release'
-    for locale, forward, inward in [('en', 'right', 'right'), ('ar-XB', 'left', 'left')]:
+    for locale, forward in [('en', 'right'), ('ar-XB', 'left')]:
         destination = desktop / f'target/ui-controls/{locale}'
         destination.mkdir(parents=True, exist_ok=True)
         conf = destination / 'init.conf'
