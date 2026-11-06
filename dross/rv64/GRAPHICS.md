@@ -5,8 +5,9 @@ The installed GPU is Cedar `1002:68f9`, subsystem `1545:5450`, with HDMI audio
 registers, and accessed the first page of its high PCI memory aperture.
 Cold firmware leaves `CONFIG_MEMSIZE` and `MC_VM_FB_LOCATION` at zero.
 The native ATOM interpreter now initializes this card, reports 2 GiB of VRAM,
-and passes CPU write/readback on a saved-and-restored page. Display timing
-and encoder setup remain; no picture has been produced yet.
+and passes CPU write/readback on a saved-and-restored page. Native scanout now drives the connected Dell 2007FP at its preferred
+1600×1200 timing. The user confirmed the color-bar/gray-ramp image on the
+physical display. OBS still captured black; capture-path validation is pending.
 
 ## Build and run
 
@@ -16,7 +17,7 @@ cd dross
 python3 rv64/upload.py /dev/cu.usbserial-201201 \
     target/dross-rv64-rv-gpu.Image \
     --log ../results/rv64/cedar-20261105/native-probe-next.log \
-    --expect 'rv-gpu: Cedar ASIC initialization and VRAM readback PASS'
+    --expect 'rv-gpu: Cedar native scanout programmed PASS'
 python3 rv64/rom.py ../results/rv64/cedar-20261105/native-probe-next.log \
     ../results/rv64/cedar-20261105/cedar.rom
 ```
@@ -28,7 +29,7 @@ resets it back into stock U-Boot and loads the payload without moving media:
 python3 rv64/run-unmatched.py target/dross-rv64-rv-gpu.Image \
     --port /dev/cu.usbserial-201201 \
     --log ../results/rv64/cedar-20261105/native-rom-next.log \
-    --expect 'rv-gpu: Cedar ASIC initialization and VRAM readback PASS'
+    --expect 'rv-gpu: Cedar native scanout programmed PASS'
 ```
 
 This needs native OpenOCD and exclusive FTDI channel A/B access. The supplied
@@ -96,7 +97,8 @@ The physical run executed 12,066 instructions and 1,145 register writes,
 reported 2,048 MiB with MC framebuffer location `0x0f7f0f00`, and verified a
 4 KiB pattern at VRAM aperture offset 16 MiB before restoring the old contents.
 This establishes that page's CPU accessibility, not a full memory test or
-scanout. The parser/interpreter has 28 host library tests. Inspect a private
+scanout. The platform library now has 34 host tests, including connector records,
+EDID timing, PLL limits, scratch output and conditional clock-table searches. Inspect a private
 ROM without touching hardware with:
 
 ```sh
@@ -111,11 +113,38 @@ RISC-V hardware fences; the x86 instruction path retains compiler-only DMA
 barriers and its existing volatile MMIO accesses. These changes do not provide
 non-coherent cache maintenance, DMA authority, or an interrupt route.
 
+## Native display path
+
+The probe reads the ROM's Object_Header paths and connector I²C/HPD records.
+For this card, HDMI `310c` uses encoder `2220` (UNIPHY1 link B), DDC `91`,
+and HPD GPIO 2. Two bounded ProcessI2cChannelTransaction calls set the EDID
+address to zero and read its 128-byte base block into private CPU scratch.
+Signature, checksum and the first detailed timing are checked. Extension
+blocks, hotplug and other output types are not implemented.
+
+The first scanout supports progressive separate-sync timings up to 1920×1200
+and a 165 MHz pixel clock, with an exact integer PLL solution inside the
+card's FirmwareInfo 2.1 limits. It verifies the specific command revisions
+before display writes. The tested mode is 1600×1200 at 60 Hz, 162 MHz, using
+PPLL1 reference/feedback/post dividers 2/84/7 and the ROM's 600 MHz DCPLL.
+DCE4 fixes the DIG frontend to its physical link: UNIPHY1 B uses DIG3, even
+though the display controller is CRTC0. DIG0 produced the wrong encoder state
+and a bounds error; that failed route was removed.
+
+A 32-bit linear color-bar/gray-ramp surface occupies local VRAM starting at
+32 MiB. Its scanout address is derived from MC_VM_FB_LOCATION, rather than
+using the CPU PCI aperture address. The driver programs timing, source,
+transmitter, viewport, identity LUT, surface, memory requests and unblank.
+It confirms CRTC enable and a moving hardware counter before successful halt.
+Video uses DVI-compatible TMDS through HDMI; HDMI infoframes/audio, GPU
+acceleration and host DMA are not enabled. The monitor continues displaying
+the pattern after CPU halt. This is a bring-up payload, not a desktop service.
+
 ## Next steps
 
-1. Read the connected display's EDID, initialize its output/encoder and pixel
-   clock, then configure linear VRAM scanout and show a CPU-written test image.
-2. Connect that scanout to native window surfaces and bring up USB input.
+1. Confirm the HDMI capture path, then connect scanout to native window surfaces
+   and bring up USB input.
+2. Add hotplug, additional EDID timings and display lifecycle handling.
 3. Add acceleration separately. Cedar needs its own engine/firmware support;
    the current Tahiti/D700 engine path cannot be selected by changing the ID.
 

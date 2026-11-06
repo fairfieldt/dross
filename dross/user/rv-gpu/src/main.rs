@@ -8,6 +8,7 @@ use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use gpud_platform::{atom, cedar};
 use pcid::designware::{self, Host};
 dross_rt::main!(main);
+mod scanout;
 
 struct Mapping {
     memory: Handle,
@@ -407,6 +408,81 @@ fn probe(boot: &Bootstrap) {
     }
     assert!(passed, "Cedar VRAM CPU write/readback");
     println!("rv-gpu: Cedar ASIC initialization and VRAM readback PASS");
+    let connectors = atom::display::connectors(&image).expect("ATOM connector wiring");
+    for c in &connectors {
+        println!(
+            "rv-gpu: connector {:#06x}, encoder {:#06x}, device {:#x}, DDC {:?}, HPD {:?}",
+            c.object, c.encoder, c.device, c.i2c, c.hpd
+        );
+    }
+    let hdmi = connectors
+        .iter()
+        .find(|c| c.hdmi())
+        .expect("HDMI connector in ROM");
+    let line = hdmi
+        .i2c
+        .filter(|v| v & 0x80 != 0)
+        .expect("hardware HDMI DDC");
+    let i2c = image
+        .command(54)
+        .unwrap()
+        .expect("ProcessI2cChannelTransaction");
+    assert_eq!(
+        (i2c.table.format, i2c.table.revision),
+        (1, 1),
+        "I2C command ABI"
+    );
+    let i2c = atom::execute::Plan::compile(&image, 54).expect("I2C command preflight");
+    let mut args = [0; 16];
+    // One-byte write sets the display's EDID address pointer to zero.
+    args[0] = 50;
+    args[1] = 1 | (0xa0 << 16) | ((line as u32) << 24);
+    i2c.execute(&mut hardware, &mut args)
+        .expect("DDC offset command");
+    println!("rv-gpu: HDMI DDC offset status {}", (args[0] >> 8) & 255);
+    assert_eq!((args[0] >> 8) & 255, 1, "DDC address write");
+    args.fill(0);
+    args[0] = 50;
+    args[1] = (128 << 8) | (0xa0 << 16) | ((line as u32) << 24);
+    let mut edid = [0; 128];
+    i2c.execute_scratch(&mut hardware, &mut args, &mut edid)
+        .expect("DDC read command");
+    println!("rv-gpu: HDMI DDC read status {}", (args[0] >> 8) & 255);
+    assert_eq!((args[0] >> 8) & 255, 1, "DDC EDID read");
+    for (i, chunk) in edid.chunks_exact(16).enumerate() {
+        println!("rv-gpu: EDID {:02x} {:02x?}", i * 16, chunk);
+    }
+    assert_eq!(
+        &edid[..8],
+        &[0, 255, 255, 255, 255, 255, 255, 0],
+        "EDID signature"
+    );
+    assert_eq!(
+        edid.iter().fold(0u8, |s, &v| s.wrapping_add(v)),
+        0,
+        "EDID checksum"
+    );
+    println!("rv-gpu: native HDMI EDID read PASS");
+    let mode = atom::display::Timing::preferred(&edid).expect("EDID preferred timing");
+    let pitch = (mode.width as u32 + 63) & !63;
+    let bytes = (pitch as u64 * mode.height as u64 * 4 + 4095) & !4095;
+    assert!(bytes <= 16 * 1024 * 1024, "bounded scanout allocation");
+    let offset = 32 * 1024 * 1024;
+    assert!(
+        offset + bytes <= after.vram_mib as u64 * 1024 * 1024,
+        "scanout within detected VRAM"
+    );
+    let surface = mapping(vram_bus + offset, bytes, true);
+    let gpu_address = ((after.framebuffer_location as u64 & 0xffff) << 24) + offset;
+    scanout::start(
+        &image,
+        &mut hardware,
+        hdmi,
+        mode,
+        &surface,
+        gpu_address,
+        pitch,
+    );
 }
 fn main(channel: Handle) -> i32 {
     let mut initial = [0u8; 32];

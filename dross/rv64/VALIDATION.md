@@ -241,6 +241,39 @@ preflight. The runtime is no_std and the native payload cross-build passed.
 failed the new required marker and is not initialization evidence. Subsequent
 hardware commands depend on a successful build.
 
+### Native HDMI EDID and first visible Cedar scanout
+
+`native-edid-1.log` passed the ROM-derived HDMI DDC path, two I²C transactions,
+EDID signature/checksum and successful halt. The attached sink identifies as
+Dell 2007FP, preferred 1600×1200 at 162 MHz. Image SHA-256:
+`8d74176175ee650f392fb6009e127cc9095eec34b07759ea36743a523cae51d7`;
+2,593,472 bytes, CRC32 `09b67e4e`. The base block and manifest are archived.
+
+`native-scanout-4.log` passed full initialization, VRAM readback, EDID, display
+command execution, CRTC master enable and a moving scan counter on physical
+boot hart 3 with all four application harts. Image SHA-256:
+`89f04c1b558ed6db0b996da2a532a26aae247bfea7b3f35ab38c9000f32cddd1`;
+2,671,296 bytes, CRC32 `23b7f4d8`. It programs CRTC0 -> DIG3 -> UNIPHY1 link B,
+1600×1200 at 60 Hz, a 32-bit linear surface at local VRAM +32 MiB, GPU address
+`0xf02000000`, pitch 1,600 pixels and pixel PLL dividers 2/84/7. PCI bus
+mastering remains disabled. The user explicitly confirmed the visible pattern:
+"yes, I see the pattern. let me check the hdmi caputre". The board is left
+running that picture. OBS Virtual Camera still returned black, and is not the
+visual acceptance evidence.
+
+The first three scanout logs retain failed DIG0 attempts. The final route
+uses DCE4's physical DIG binding; no wrong-route fallback remains. A separate
+ATOM correctness fix narrows workspace data-pointer writes to the ABI's 16
+bits. Regression cases cover wrapping, conditional clock records and bounded
+scratch output. All 34 platform library tests pass. The native cross-build
+passed. There is no claim of desktop integration, HDMI audio or acceleration.
+
+Wired IRQ calls were then moved from 64/65 to 102/103 to avoid the newly merged
+userspace Unix ABI range (64–101). Both rebuilt four-hart QEMU acceptance suites
+passed, including UART IRQ acknowledgement and reclamation. This is a constant
+renumbering, not a Linux-personality change; the visible hardware image above
+predates it.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB
@@ -248,11 +281,10 @@ has no persistent auto-start setting. Its old SBI firmware does not provide
 the shutdown operation used by this payload, so successful completion halts.
 JTAG warm reset is validated; remote cold power-button control is being assembled.
 
-PCIe configuration, Cedar ASIC initialization and a VRAM page readback are validated. Display output,
-GPU engines, USB device operation, GEM Ethernet, NVMe and DMA isolation have
+PCIe configuration, Cedar ASIC initialization and a VRAM page readback are validated. GPU engines, USB device operation, GEM Ethernet, NVMe and DMA isolation have
 not been validated in Dross on this board. Firmware's ability to load from
 USB is not a Dross storage-driver result.
 
-No GPU, Voyage workload, bulk transfer or performance optimization was run.
+No CUDA/model workload, bulk transfer or performance optimization was run.
 Clock sampling is not applicable to these functional checks. Neither emulator
 results nor this acceptance run establishes hardware throughput.

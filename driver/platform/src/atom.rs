@@ -1,8 +1,9 @@
 //! Bounds-checked legacy PCI/ATOM ROM metadata, usable without std.
 //! Layouts: AMD atombios.h, ATOM_ROM_HEADER and the master command/data tables.
-//! This validates tables for inspection; it does not execute their bytecode.
+//! Metadata validation is separate from the bounded `execute` interpreter.
 use crate::{Error, Result};
 use alloc::format;
+pub mod display;
 pub mod execute;
 
 fn invalid(what: &'static str) -> Error {

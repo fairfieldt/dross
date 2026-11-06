@@ -399,7 +399,15 @@ impl<'a> Plan<'a> {
         self.check_frames(self.root, count, &mut Vec::new(), &mut Vec::new())
     }
     pub fn execute(&self, hw: &mut impl Hardware, params: &mut [u32]) -> Result<Stats> {
+        self.execute_scratch(hw, params, &mut [])
+    }
+    /// Copy the requested prefix of private ATOM framebuffer scratch on success.
+    /// This is CPU memory, used by commands such as ProcessI2cChannelTransaction.
+    pub fn execute_scratch(&self, hw: &mut impl Hardware, params: &mut [u32], output: &mut [u8]) -> Result<Stats> {
         self.validate_parameters(params.len())?;
+        if output.len() > self.scratch * 4 {
+            return Err(invalid("ATOM scratch output length"));
+        }
         let start = hw.now_ns();
         let mut state = State {
             hw,
@@ -418,6 +426,9 @@ impl<'a> Plan<'a> {
             scratch: vec![0; self.scratch],
         };
         state.run(self, self.root, params, 0)?;
+        for (i, byte) in output.iter_mut().enumerate() {
+            *byte = state.scratch[i / 4].to_le_bytes()[i % 4];
+        }
         Ok(Stats {
             instructions: state.steps,
             writes: state.writes,
@@ -644,6 +655,61 @@ mod tests {
         }
     }
     #[test]
+    fn conditional_clock_records_match_type_and_link_mask() {
+        let code = vec![3, 5, 0x42, 0, 5, 0, 0, 82, 1, 2, 2, 1, 0x42, 91];
+        // A compact real ATOM search idiom: record stride, then threshold,
+        // encoder type and a link bitmask. Select the first suitable clock.
+        let child = [
+            0x03, 0x0c, 0x41, 0, 0, 0x2d, 0x0d, 0x42, 2, 0, 0x3d, 0xa4, 0, 2, 0, 0x49, 0x28, 0, 0x4b, 0xe4, 0, 3, 0,
+            0x44, 0x28, 0, 0x3d, 0x0c, 0, 0, 0, 0x47, 0x2f, 0, 0x2d, 0x0a, 0x42, 0x41, 0x43, 0x10, 0, 0x5b,
+        ];
+        let mut b = image(&code, Some(&child), None);
+        b[0x305] = 0;
+        b[0x405] = 0;
+        put(&mut b, 0x500, 12);
+        for (i, (clock, kind)) in
+            [(12500, 2), (14500, 2), (65535, 2), (7500, 3), (16500, 3), (65535, 3)].into_iter().enumerate()
+        {
+            let at = 0x502 + i * 12;
+            put(&mut b, at, clock);
+            b[at + 2] = kind;
+            b[at + 3] = 0x3c;
+        }
+        super::super::tests::sum(&mut b);
+        let rom = Image::parse(&b, 0x1002, 0x68f9).unwrap();
+        let plan = Plan::compile(&rom, 0).unwrap();
+        let mut params = [0; 16];
+        params[0] = 0x08033f48;
+        plan.execute(&mut Fake::new(), &mut params).unwrap();
+        assert_eq!(params[1], 0x532);
+    }
+    #[test]
+    fn data_pointer_workspace_writes_wrap_at_sixteen_bits() {
+        let mut code = vec![3, 5, 0x42];
+        code.extend(0xfffffff0u32.to_le_bytes());
+        code.extend([45, 5, 0x42]);
+        code.extend(0x210u32.to_le_bytes());
+        code.extend([2, 4, 0, 0, 0, 91]);
+        let b = image(&code, None, None);
+        let rom = Image::parse(&b, 0x1002, 0x68f9).unwrap();
+        let plan = Plan::compile(&rom, 0).unwrap();
+        let mut ps = [0; 16];
+        plan.execute(&mut Fake::new(), &mut ps).unwrap();
+        assert_eq!(ps[0], 0x00010007);
+    }
+    #[test]
+    fn scratch_output_is_little_endian_and_length_is_checked_before_writes() {
+        let b = image(&[4, 5, 0, 0x12, 0x34, 0x56, 0x78, 91], None, None);
+        let rom = Image::parse(&b, 0x1002, 0x68f9).unwrap();
+        let plan = Plan::compile(&rom, 0).unwrap();
+        let mut out = [0; 7];
+        plan.execute_scratch(&mut Fake::new(), &mut [0; 16], &mut out).unwrap();
+        assert_eq!(out, [0x12, 0x34, 0x56, 0x78, 0, 0, 0]);
+        let mut hw = Fake::new();
+        assert!(plan.execute_scratch(&mut hw, &mut [0; 16], &mut vec![0; plan.scratch * 4 + 1]).is_err());
+        assert_eq!(hw.writes, 0);
+    }
+    #[test]
     fn malformed_opcode_streams_do_not_panic() {
         for op in 0..=255u8 {
             let b = image(&[op, 5, 0, 0, 0, 0, 0, 91], None, None);
@@ -749,7 +815,15 @@ impl<H: Hardware> State<'_, H> {
                     .ok_or_else(|| invalid("ATOM scratch address"))?;
                 *self.scratch.get(byte / 4).ok_or_else(|| invalid("ATOM scratch read"))?
             }
-            4 => dword(plan.image.bytes, self.data.checked_add(idx).ok_or_else(|| invalid("ATOM ROM address"))?)?,
+            4 => dword(plan.image.bytes, self.data.checked_add(idx).ok_or_else(|| invalid("ATOM ROM address"))?)
+                .map_err(|_| {
+                    Error::Invalid(format!(
+                        "ATOM ROM read base {:#x}, offset {idx:#x}, PS0 {:#x}, FB {:#x}",
+                        self.data,
+                        params.first().copied().unwrap_or(0),
+                        self.fb
+                    ))
+                })?,
             _ => return Err(invalid("ATOM source")),
         };
         Ok(((full & MASK[field.align as usize]) >> SHIFT[field.align as usize], full))
@@ -774,7 +848,10 @@ impl<H: Hardware> State<'_, H> {
             2 => match idx {
                 0x40 => self.div[0] = value,
                 0x41 => self.div[1] = value,
-                0x42 => self.data = value as usize,
+                // ATOM's data-block register is 16 bits, including writes via
+                // the otherwise dword-sized workspace operand. Tables use its
+                // wraparound while walking sentinel-terminated ROM records.
+                0x42 => self.data = value as u16 as usize,
                 0x43 => self.shift = value as u8,
                 0x44 | 0x45 => (),
                 0x46 => self.fb = value,
