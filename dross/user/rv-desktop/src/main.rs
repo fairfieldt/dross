@@ -3,7 +3,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{format, vec, vec::Vec};
+use alloc::{format, vec};
 use dross_abi::{rights, vm};
 use dross_rt::{
     Error, Handle,
@@ -29,7 +29,10 @@ fn image(bytes: &[u8]) -> Handle {
     memory
 }
 struct Display {
-    gpu: Option<rv_gpu::Framebuffer>,
+    _gpu: Option<rv_gpu::Framebuffer>,
+    presenter: Option<rv_gpu::Presenter>,
+    pci: Option<rv_gpu::PciBroker>,
+    physical: bool,
     memory: Handle,
     at: u64,
     len: u64,
@@ -38,7 +41,16 @@ struct Display {
     pitch: u32,
 }
 impl Display {
-    fn new(gpu: Option<rv_gpu::Framebuffer>) -> Self {
+    fn new(mut gpu: Option<rv_gpu::Framebuffer>, authority: Option<Handle>) -> Self {
+        let physical = gpu.is_some();
+        let pci = gpu.as_ref().map(|gpu| gpu.pci_broker());
+        if let (Some(gpu), Some(authority)) = (&mut gpu, authority) {
+            if let Err(error) = gpu.prepare_staging(authority) {
+                println!(
+                    "rv-desktop: coherent GPU staging unavailable {error:?}; using CPU scanout"
+                );
+            }
+        }
         let (memory, len, width, height, pitch) = if let Some(g) = &gpu {
             (
                 sys::dup(
@@ -61,8 +73,26 @@ impl Display {
             (sys::mem_create(len, 0).unwrap(), len, 800, 600, 800)
         };
         let at = sys::vm_map(memory, 0, len, 0, vm::READ | vm::WRITE).unwrap();
+        let mut presenter = None;
+        let memory = if let Some(staging) = gpu.as_ref().and_then(|gpu| gpu.staging_memory()) {
+            let staging = sys::dup(
+                staging,
+                rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER | rights::DUPLICATE,
+            )
+            .unwrap();
+            presenter = Some(gpu.take().unwrap().serve_present());
+            // The scanout mapping holds its own reference after closing this
+            // duplicate. The compositor receives ordinary staging RAM only.
+            sys::close(memory).unwrap();
+            staging
+        } else {
+            memory
+        };
         Self {
-            gpu,
+            _gpu: gpu,
+            presenter,
+            pci,
+            physical,
             memory,
             at,
             len,
@@ -96,6 +126,9 @@ impl Display {
 }
 impl Drop for Display {
     fn drop(&mut self) {
+        if let Some(presenter) = self.presenter.take() {
+            presenter.stop();
+        }
         sys::vm_unmap(self.at, self.len).unwrap();
         sys::close(self.memory).unwrap();
     }
@@ -114,45 +147,49 @@ fn frame(window: &mut Window, color: u32) {
 }
 fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -> i32 {
     dma_checks(resources);
-    let display = Display::new(gpu);
-    let headless = display.gpu.is_none();
+    let display = Display::new(gpu, resources.dma);
+    let headless = !display.physical;
     let (input, seat) = sys::channel_create().unwrap();
     let (control, lifetime) = sys::channel_create().unwrap();
     let (probe, probe_server) = sys::channel_create().unwrap();
     let (app, app_server) = sys::channel_create().unwrap();
     let account = sys::account_create(resources.system, 128 << 20).expect("desktop budget");
     let module = image(WINDOWD);
-    let server = bootstrap::spawn_in(
-        account,
-        module,
-        "oscar-windowd",
-        Builder::default()
-            .handle(
-                "display",
-                sys::dup(
-                    display.memory,
-                    rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER,
-                )
-                .unwrap(),
+    let mut setup = Builder::default()
+        .handle(
+            "display",
+            sys::dup(
+                display.memory,
+                rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER,
             )
-            .handle("input", seat)
-            .handle("control", lifetime)
-            .handle("client/probe", probe_server)
-            .handle("client/trash", app_server)
-            .value("width", &format!("{}", display.width))
-            .value("height", &format!("{}", display.height))
-            .value("stride", &format!("{}", display.pitch))
-            .value("format", "bgr"),
-        u64::MAX,
-    )
-    .expect("spawn compositor");
+            .unwrap(),
+        )
+        .handle("input", seat)
+        .handle("control", lifetime)
+        .handle("client/probe", probe_server)
+        .handle("client/trash", app_server)
+        .value("width", &format!("{}", display.width))
+        .value("height", &format!("{}", display.height))
+        .value("stride", &format!("{}", display.pitch))
+        .value("format", "bgr");
+    if let Some(presenter) = &display.presenter {
+        setup = setup.handle("present", presenter.client());
+    }
+    let server = bootstrap::spawn_in(account, module, "oscar-windowd", setup, u64::MAX)
+        .expect("spawn compositor");
     sys::close(module).unwrap();
     {
         let mut window = Window::open(probe, 320, 200, "Window").expect("shared window creation");
-        for color in [0x1472a6, 0xf28419] {
+        let started = sys::clock();
+        for index in 0..16 {
+            let color = if index % 2 == 0 { 0x1472a6 } else { 0xf28419 };
             frame(&mut window, color);
             display.wait_color(color);
         }
+        println!(
+            "rv-desktop: 16 window updates with scanout samples {} us",
+            (sys::clock() - started) / 1000
+        );
     }
     println!("rv-desktop: shared-window snapshots and framebuffer presentation PASS");
     let (ready, ready_child) = sys::channel_create().unwrap();
@@ -182,10 +219,21 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     // Ctrl-D exits the supervisor; other ASCII input uses the existing seat ABI.
     if !headless {
         let mut uart = Uart::new(resources);
-        let mut usb=resources.dma.map(|_|rv_gpu::UsbHost::start(resources.platform,Some(input),display.width,display.height));
+        let mut usb = resources.dma.map(|_| {
+            rv_gpu::UsbHost::start_on(
+                resources.platform,
+                display.pci.clone().expect("display PCI broker"),
+                Some(input),
+                display.width,
+                display.height,
+            )
+        });
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
         loop {
-            if let Some(usb)=&mut usb {usb.poll();usb.wait(sys::clock());}
+            if let Some(usb) = &mut usb {
+                usb.poll();
+                usb.wait(sys::clock());
+            }
             let bits = match sys::notify_wait(uart.notify, sys::after_ms(10)) {
                 Ok(bits) => bits,
                 Err(Error::TimedOut | Error::ShouldWait) => 0,
@@ -221,8 +269,8 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                 other => panic!("terminal exited: {other:?}"),
             }
         }
-        if let Some(usb)=usb {
-            println!("rv-desktop: USB input observations {:?}",usb.seen());
+        if let Some(usb) = usb {
+            println!("rv-desktop: USB input observations {:?}", usb.seen());
             usb.stop();
         }
     }

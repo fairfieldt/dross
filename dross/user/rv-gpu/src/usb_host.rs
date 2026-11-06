@@ -4,34 +4,26 @@ use super::*;
 use dross_rt::pci::{DmaSpace,IrqEvent,Info,Mmio};
 use usbd::driver::{Native,StorageError};
 pub struct UsbHost {
-    native:Option<Native>,host:Host,dbi:Mapping,_config:Mapping,_mmio:Mapping,
+    native:Option<Native>,broker:PciBroker,_mmio:Mapping,
     target:Handle,authority:Handle,bdf:u16,command:u16,cap:u16,control:u16,
     saved_msi:[u32;4],bridges:Vec<(u16,u16)>,
 }
 impl UsbHost {
     pub fn start(boot:&Bootstrap,seat:Option<Handle>,width:u32,height:u32)->Self {
-        Self::start_with_storage(boot,seat,width,height,false)
+        Self::start_on(boot,PciBroker::claim(boot),seat,width,height)
     }
     pub fn start_storage(boot:&Bootstrap,seat:Option<Handle>,width:u32,height:u32)->Self {
-        Self::start_with_storage(boot,seat,width,height,true)
+        Self::start_storage_on(boot,PciBroker::claim(boot),seat,width,height)
     }
-    fn start_with_storage(boot:&Bootstrap,seat:Option<Handle>,width:u32,height:u32,storage:bool)->Self {
+    pub fn start_on(boot:&Bootstrap,broker:PciBroker,seat:Option<Handle>,width:u32,height:u32)->Self {
+        Self::start_with_storage(boot,broker,seat,width,height,false)
+    }
+    pub fn start_storage_on(boot:&Bootstrap,broker:PciBroker,seat:Option<Handle>,width:u32,height:u32)->Self {
+        Self::start_with_storage(boot,broker,seat,width,height,true)
+    }
+    fn start_with_storage(boot:&Bootstrap,broker:PciBroker,seat:Option<Handle>,width:u32,height:u32,storage:bool)->Self {
     let authority=boot.handle("resource/dma-physical").expect("trusted DMA authority");
-    let (dbi_phys, dbi_len) = pair(boot, "dbi");
-    let (config_phys, config_len) = pair(boot, "config");
-    let dbi = Mapping::new(
-        boot.handle("resource/dbi").unwrap(),
-        dbi_phys,
-        dbi_len,
-        true,
-    );
-    let config = Mapping::new(
-        boot.handle("resource/config").unwrap(),
-        config_phys,
-        config_len,
-        true,
-    );
-    let mut host = unsafe { Host::claim(dbi.base, config.base, config_phys) }.unwrap();
+    let mut host=broker.lock();
     let mut usb = None;
     let mut bridges = Vec::new();
     let mut buses = [false; 256];
@@ -87,7 +79,7 @@ impl UsbHost {
     host.write16(bdf,4,(command|2|0x400)&!4).unwrap();
     let op=m.read(0)&255;
     assert_eq!(m.read(op+4)&1,1,"firmware xHCI halted");
-    let saved_msi=[dbi.read(0x820),dbi.read(0x824),dbi.read(0x828),dbi.read(0x82c)];
+    let saved_msi=[broker.read_msi(0x820),broker.read_msi(0x824),broker.read_msi(0x828),broker.read_msi(0x82c)];
     assert_eq!(saved_msi[2],0,"MSI receiver must be unowned");
     let mut cap=host.read32(bdf,0x34).unwrap()&0xfc;
     let mut found=None;
@@ -99,15 +91,15 @@ impl UsbHost {
     }
     let(cap,control)=found.expect("MSI capability");assert_eq!(control&1,0);
     let(target,physical)=sys::dma_buffer_create(authority,4096).unwrap();
-    dbi.write(0x828,0);dbi.write(0x82c,u32::MAX);dbi.write(0x830,1);
-    dbi.write(0x820,physical as u32);dbi.write(0x824,(physical>>32)as u32);
+    broker.write_msi(0x828,0);broker.write_msi(0x82c,u32::MAX);broker.write_msi(0x830,1);
+    broker.write_msi(0x820,physical as u32);broker.write_msi(0x824,(physical>>32)as u32);
     host.write32(bdf,cap+4,physical as u32).unwrap();
     let data=if control&0x80!=0 {host.write32(bdf,cap+8,(physical>>32)as u32).unwrap();cap+12}else{cap+8};
     host.write16(bdf,data,0).unwrap();host.write16(bdf,cap+2,(control&!0x70)|1).unwrap();
     let source=boot.value_u64("pcie-msi").expect("MSI source") as u32;
     let notification=sys::notify_create().unwrap();
-    let irq=unsafe{IrqEvent::designware_msi(boot.handle("resource/pcie-msi").unwrap(),source,notification,dbi.base+0x830)}.unwrap();
-    dbi.write(0x828,1);dbi.write(0x82c,!1);
+    let irq=unsafe{IrqEvent::designware_msi(boot.handle("resource/pcie-msi").unwrap(),source,notification,broker.msi_status_address())}.unwrap();
+    broker.write_msi(0x828,1);broker.write_msi(0x82c,!1);
     let ancestors:Vec<_>=bridges.iter().filter(|&&(_,s,e)|s<=(bdf>>8)as usize&&(bdf>>8)as usize<=e)
         .map(|&(b,_,_)|(b,host.read32(b,4).unwrap()as u16)).collect();
     let id=host.read32(bdf,0).unwrap();
@@ -122,7 +114,8 @@ impl UsbHost {
         Native::start_storage(info,view,space,irq,enable,seat,width,height)
     }else{Native::start(info,view,space,irq,enable,seat,width,height)}};
 
-    Self{native:Some(native),host,dbi,_config:config,_mmio:m,target,authority,bdf,command,cap,control,saved_msi,bridges:ancestors}
+    drop(host);
+    Self{native:Some(native),broker,_mmio:m,target,authority,bdf,command,cap,control,saved_msi,bridges:ancestors}
     }
     pub fn storage_geometry(&self)->Option<(u32,u64)>{self.native.as_ref().unwrap().storage_geometry()}
     pub fn storage_read(&mut self,lba:u64,out:&mut[u8])->Result<(),StorageError>{self.native.as_mut().unwrap().storage_read(lba,out)}
@@ -134,14 +127,15 @@ impl UsbHost {
     pub fn wait(&self,deadline:u64){self.native.as_ref().unwrap().wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool){self.native.as_ref().unwrap().seen()}
     pub fn stop(mut self){
+        let mut host=self.broker.lock();
         self.native.take().unwrap().stop(||{
-            self.host.write16(self.bdf,4,(self.command|2|0x400)&!4).unwrap();
-            assert_eq!(self.host.read32(self.bdf,4).unwrap()&4,0,"bus mastering off");
-            self.dbi.write(0x82c,u32::MAX);self.dbi.write(0x828,0);self.dbi.write(0x830,1);
-            self.host.write16(self.bdf,self.cap+2,self.control&!1).unwrap();
+            host.write16(self.bdf,4,(self.command|2|0x400)&!4).unwrap();
+            assert_eq!(host.read32(self.bdf,4).unwrap()&4,0,"bus mastering off");
+            self.broker.write_msi(0x82c,u32::MAX);self.broker.write_msi(0x828,0);self.broker.write_msi(0x830,1);
+            host.write16(self.bdf,self.cap+2,self.control&!1).unwrap();
         });
-        for &(bridge,old)in &self.bridges {self.host.write16(bridge,4,old).unwrap();}
-        for(offset,value)in [(0x820,self.saved_msi[0]),(0x824,self.saved_msi[1]),(0x828,self.saved_msi[2]),(0x82c,self.saved_msi[3])]{self.dbi.write(offset,value);}
+        for &(bridge,old)in &self.bridges {host.write16(bridge,4,old).unwrap();}
+        for(offset,value)in [(0x820,self.saved_msi[0]),(0x824,self.saved_msi[1]),(0x828,self.saved_msi[2]),(0x82c,self.saved_msi[3])]{self.broker.write_msi(offset,value);}
         sys::dma_buffer_reclaim(self.authority,self.target).unwrap();sys::close(self.target).unwrap();
     }
 }

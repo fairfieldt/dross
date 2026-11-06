@@ -53,3 +53,22 @@ copy/fence/readback, successful native halt. Evidence:
 `results/rv64/cedar-20261105/cedar-dma-1.log` and matching Image/OpenOCD
 archive. This was a correctness check; no throughput or sustained-clock
 measurement was taken.
+
+Native compositor integration uses one `PciBroker` for GPU/USB configuration,
+retaining the only Host/DBI/config mappings and serializing iATU transactions.
+GPU fences remain polled, and USB alone owns the MSI receiver. A display
+worker retains all GPU mappings and DMA pins. Windowd writes only changed
+pixels to ordinary coherent staging RAM and submits merged page ranges; the
+worker validates all ranges, uploads in bounded 1 MiB chunks, and acknowledges
+completion. Missing staging authority or failed pre-BME setup preserves CPU
+scanout. The supervisor stops USB and the compositor before joining the GPU
+worker and reclaiming pins. Standalone USB entry points reuse the process
+broker registry instead of making a second host claim.
+
+Two host protocol tests cover clipping, stride/padding, page merging, malformed
+requests and overflow; all 15 native desktop tests pass. Four-hart RV64 QEMU
+headless startup, window snapshots, terminal startup and resource reclamation
+pass (`results/rv64/cedar-20261105/present-headless-2.log`). Physical GART and
+compositor acceleration are still awaiting exclusive board validation and
+before/after measurement. The temporary 16-update startup acceptance and serial
+presentation counters supply that comparison; they do not establish a speedup.

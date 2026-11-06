@@ -8,6 +8,10 @@ use gpud_platform::{atom, cedar};
 use pcid::designware::{self, Host};
 mod scanout;
 mod acceleration;
+mod presenter;
+mod pci_broker;
+pub use pci_broker::PciBroker;
+pub use presenter::Presenter;
 mod usb;
 mod usb_host;
 mod storage;
@@ -494,7 +498,7 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         mmio, gpu_address - offset, after.vram_mib as u64 * 1024 * 1024, mapping, vram_bus,
     );
     Framebuffer {
-        bus:acceleration::BusAuthority::new(host,dbi,config,bdf,ancestors),
+        bus:acceleration::BusAuthority::new(PciBroker::from_claimed(host,dbi,config),bdf,ancestors),
         staging:None,
         acceleration,
         surface,
@@ -515,6 +519,7 @@ pub struct Framebuffer {
     pub pitch: u32,
 }
 impl Framebuffer {
+    pub fn pci_broker(&self)->PciBroker {self.bus.broker.clone()}
     /// Synchronous bounded copy between disjoint local VRAM pages.
     pub fn copy_pages(&mut self, source_offset: u64, destination_offset: u64, pages: u32) -> Result<(),cedar_engine::Error> {
         self.acceleration.copy_pages(source_offset,destination_offset,pages)

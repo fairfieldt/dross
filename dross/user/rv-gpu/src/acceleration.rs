@@ -171,25 +171,15 @@ impl Acceleration {
 /// GPU presentation uses BAR MMIO only. USB startup/stop must be serialized
 /// around this owner by the desktop supervisor (the host has one iATU view).
 pub(super) struct BusAuthority {
-    pub host: Host,
-    pub _dbi: Mapping,
-    pub _config: Mapping,
+    pub broker: PciBroker,
     pub bdf: u16,
     pub bridges: Vec<(u16, u16)>,
     enabled: bool,
 }
 impl BusAuthority {
-    pub(super) fn new(
-        host: Host,
-        dbi: Mapping,
-        config: Mapping,
-        bdf: u16,
-        bridges: Vec<(u16, u16)>,
-    ) -> Self {
+    pub(super) fn new(broker: PciBroker, bdf: u16, bridges: Vec<(u16, u16)>) -> Self {
         Self {
-            host,
-            _dbi: dbi,
-            _config: config,
+            broker,
             bdf,
             bridges,
             enabled: false,
@@ -197,28 +187,30 @@ impl BusAuthority {
     }
     pub(super) fn enable(&mut self) {
         assert!(!self.enabled);
+        let mut host = self.broker.lock();
         for &(bridge, old) in &self.bridges {
-            self.host.write16(bridge, 4, old | 6).unwrap();
+            host.write16(bridge, 4, old | 6).unwrap();
         }
-        let old = self.host.read32(self.bdf, 4).unwrap() as u16;
-        self.host.write16(self.bdf, 4, old | 6 | 0x400).unwrap();
-        assert_ne!(self.host.read32(self.bdf, 4).unwrap() & 4, 0);
+        let old = host.read32(self.bdf, 4).unwrap() as u16;
+        host.write16(self.bdf, 4, old | 6 | 0x400).unwrap();
+        assert_ne!(host.read32(self.bdf, 4).unwrap() & 4, 0);
         self.enabled = true;
     }
     pub(super) fn disable(&mut self) {
         if !self.enabled {
             return;
         }
-        let old = self.host.read32(self.bdf, 4).unwrap() as u16;
-        self.host.write16(self.bdf, 4, old & !4).unwrap();
+        let mut host = self.broker.lock();
+        let old = host.read32(self.bdf, 4).unwrap() as u16;
+        host.write16(self.bdf, 4, old & !4).unwrap();
         assert_eq!(
-            self.host.read32(self.bdf, 4).unwrap() & 4,
+            host.read32(self.bdf, 4).unwrap() & 4,
             0,
             "Cedar PCI BME off"
         );
         self.enabled = false;
         for &(bridge, old) in &self.bridges {
-            self.host.write16(bridge, 4, old).unwrap();
+            host.write16(bridge, 4, old).unwrap();
         }
         designware::fence();
     }

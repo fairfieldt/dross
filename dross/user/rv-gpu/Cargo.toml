@@ -8,6 +8,7 @@ name = "rv-gpu"
 test = false
 bench = false
 [dependencies]
+oscar-desktop-native = { path = "../../desktop/native" }
 cedar-engine = { path = "../../../driver/cedar" }
 dross-rt = { path = "../rt", features = ["runtime"] }
 dross-abi = { path = "../../abi" }
