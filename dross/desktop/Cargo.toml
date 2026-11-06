@@ -19,3 +19,16 @@ panic = "abort"
 # the tests run what ships. text/tests/behavior.rs holds the case.
 [profile.dev.package.parley]
 debug-assertions = false
+
+# Tests make and read very large pictures, which is most of a test run's time when built without
+# optimization. `image_memory` measures memory, which this doesn't change.
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-png]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
