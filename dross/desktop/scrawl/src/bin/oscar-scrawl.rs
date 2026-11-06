@@ -15,7 +15,7 @@ use dross_rt::{
     sys,
 };
 use oscar_intl::Intl;
-use oscar_scrawl::{Failure, HEIGHT, MAX_FILE, MIN_HEIGHT, MIN_WIDTH, Request, Scrawl, ToolKind, WIDTH, WORDS_FILE, autosave_path, m, spell::Dictionary};
+use oscar_scrawl::{Failure, HEIGHT, MAX_FILE, MIN_HEIGHT, MIN_WIDTH, Request, Scrawl, WIDTH, WORDS_FILE, autosave_path, m, spell::Dictionary};
 use oscar_text::TextSystem;
 use oscar_text_native::map_font;
 use oscar_ui::{AnyWindow, Event, FileEntry, Ui, UiOptions};
@@ -108,45 +108,10 @@ fn make_parent(files: &mut Option<Directory>, path: &str) {
     }
 }
 
-/// What every window needs to open: the mapped fonts and the user's languages.
-struct Windows<'a> {
-    fonts: &'a [&'static [u8]],
-    tags: &'a [&'a str],
-}
-impl Windows<'_> {
-    fn text(&self, cache: usize) -> TextSystem {
-        let mut text = TextSystem::new(cache);
-        for font in self.fonts {
-            text.register(font);
-        }
-        text
-    }
-    fn open_tool(&self, app: &mut Scrawl, ui: &mut Ui<WindowBackend>, tool: ToolKind) -> Option<Ui<WindowBackend>> {
-        let (width, height) = tool.size();
-        let intl = Intl::new(self.tags);
-        let title = intl.format(&tool.title());
-        let title: String = title.chars().filter(|c| !matches!(c, '\u{2068}' | '\u{2069}')).collect();
-        let window = ui.backend().open_another(width, height, &title, tool.over_page()).ok().and_then(|backend| {
-            Ui::open(backend, UiOptions { width, height, scale: 1, text: self.text(1 << 20), intl }).ok()
-        });
-        match window {
-            Some(mut window) => {
-                app.tool_opened(ui, &mut window, tool);
-                Some(window)
-            }
-            None => {
-                app.tool_refused(ui, tool);
-                None
-            }
-        }
-    }
-}
-
 fn serve(
     app: &mut Scrawl,
     ui: &mut Ui<WindowBackend>,
     tool: &mut Option<Ui<WindowBackend>>,
-    windows: &Windows,
     files: &mut Option<Directory>,
     messages: &Intl,
 ) -> bool {
@@ -157,7 +122,7 @@ fn serve(
             Request::OpenTool(chosen) => {
                 // Its pixels go back to the window server's budget first.
                 *tool = None;
-                *tool = windows.open_tool(app, ui, chosen);
+                *tool = app.open_tool(ui, chosen);
             }
             Request::ListFiles(folder) => {
                 if let Some(window) = tool {
@@ -219,16 +184,14 @@ fn main(bootstrap: Handle) -> i32 {
     let window = b.handle("window").expect("window channel");
     let width = b.value_u64("width").map_or(WIDTH, |v| v as u32);
     let height = b.value_u64("height").map_or(HEIGHT, |v| v as u32);
-    let fonts: Vec<&'static [u8]> = b
-        .handles
-        .iter()
-        .filter(|(name, _)| name.starts_with("file/") && name != WORDS)
-        .filter_map(|(_, handle)| map_font(*handle).ok())
-        .collect();
     let tags = preferences(&b);
     let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
-    let windows = Windows { fonts: &fonts, tags: &tags };
-    let text = windows.text(4 << 20);
+    let mut text = TextSystem::new(4 << 20);
+    for (name, handle) in &b.handles {
+        if name.starts_with("file/") && name != WORDS && let Ok(font) = map_font(*handle) {
+            text.register(font);
+        }
+    }
     if text.families().is_empty() {
         println!("no fonts: pass them to this program as file/NAME");
         return 1;
@@ -301,7 +264,7 @@ fn main(bootstrap: Handle) -> i32 {
         if !app.tool_open() {
             tool = None;
         }
-        let served = serve(&mut app, &mut ui, &mut tool, &windows, &mut files, &messages);
+        let served = serve(&mut app, &mut ui, &mut tool, &mut files, &messages);
         if retitle || served {
             retitle = false;
             let title = ui.intl().format(&app.title());
