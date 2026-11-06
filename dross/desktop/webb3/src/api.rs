@@ -278,6 +278,64 @@ fn parts(list: Option<&Value>) -> Vec<Part> {
         .collect()
 }
 
+/// What a message or a send says, for telling whether one is the other. See `pending`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Said {
+    pub text: String,
+    /// Its attachments' bytes, by the server's id, whatever they are.
+    pub blobs: Vec<String>,
+    /// Pictures the server resized, which keep no id to compare.
+    pub copies: usize,
+}
+impl Said {
+    pub fn of(parts: &[Value]) -> Self {
+        let mut said = Self::default();
+        let mut words = Vec::new();
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("text") => words.push(part.get("text").and_then(Value::as_str).unwrap_or("")),
+                Some("image") if part.get("originalSize").is_some_and(|size| !size.is_null()) => said.copies += 1,
+                Some("image" | "file") => said.blobs.extend(optional(part, "blob")),
+                _ => {}
+            }
+        }
+        said.text = words.join("\n").trim().to_string();
+        said
+    }
+}
+
+/// A task another record names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskRef {
+    pub id: String,
+    pub number: Option<i64>,
+    pub title: Option<String>,
+}
+impl TaskRef {
+    pub(crate) fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: value.get("id")?.as_str()?.to_string(),
+            number: value.get("number").and_then(Value::as_i64),
+            title: optional(value, "title"),
+        })
+    }
+}
+
+/// The attachments among a message's parts as they were sent.
+pub fn parts_of(content: &[Value]) -> Vec<Part> {
+    content
+        .iter()
+        .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+            Some("image") => Some(Part::Image { blob: picture_blob(part) }),
+            Some("file") => {
+                let name = ["name", "path", "uri"].iter().find_map(|k| part.get(*k).and_then(Value::as_str));
+                Some(Part::File { name: name.unwrap_or("").to_string(), path: text(part, "path"), blob: picture_blob(part) })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// A message to the agent. `sender` and `composed` are the server's word that webb3 wrote the text,
 /// from the command that sent it; the text itself never says so.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,7 +346,13 @@ pub struct UserMessage {
     pub worktree: bool,
     /// For a message the harness joined from several sends: which parts webb3 wrote, and who sent them.
     pub composed: Vec<(usize, String)>,
-    pub merged: bool,
+    /// The send it came from, and any joined into it.
+    pub client_id: Option<String>,
+    pub merged_ids: Vec<String>,
+    pub said: Said,
+    /// The harness's record of who sent it, and the task that's known to be.
+    pub peer_name: Option<String>,
+    pub peer_task: Option<TaskRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,6 +370,14 @@ pub struct ToolCall {
     pub changes: Vec<(String, Option<String>)>,
     pub child_session: Option<String>,
     pub status: String,
+    pub call_id: String,
+    /// What it was given, as it was given.
+    pub given: Value,
+    /// What one of webb3's own tools answered, which is what its card reads.
+    pub data: Value,
+    pub error: Option<String>,
+    /// The task a message reached, when webb3 has both records of it.
+    pub peer_task: Option<TaskRef>,
 }
 impl ToolCall {
     fn parse(item: &Value, call: &Value) -> Self {
@@ -333,7 +405,25 @@ impl ToolCall {
             changes,
             child_session: call.get("childSessionId").and_then(Value::as_str).map(str::to_string),
             status: text(item, "status"),
+            call_id: text(call, "callId"),
+            given: call.get("input").cloned().unwrap_or(Value::Null),
+            data: call.get("data").cloned().unwrap_or(Value::Null),
+            error: optional(call, "error"),
+            peer_task: item.get("peerTask").and_then(TaskRef::parse),
         }
+    }
+    /// The tool's name, if the call is to webb3's own tools.
+    pub fn webb3_tool(&self) -> Option<&str> {
+        matches!(self.server.as_str(), "webb3" | "plugin_webb3_webb3").then(|| self.name.rsplit("__").next().unwrap_or(&self.name))
+    }
+    /// The desktop app's box at the end of a turn, which isn't a tool to the user.
+    pub fn is_next_step(&self) -> bool {
+        self.status == "completed" && self.name.ends_with("ccd_turn__wrap_up")
+    }
+    /// All of its text output, as one text.
+    pub fn output_text(&self) -> String {
+        let words: Vec<&str> = self.output.iter().filter_map(|p| if let Part::Text(t) = p { Some(t.as_str()) } else { None }).collect();
+        words.join("\n").trim().to_string()
     }
 }
 
@@ -355,7 +445,12 @@ pub enum ItemBody {
     User(UserMessage),
     Agent { parts: Vec<Part> },
     Tool(ToolCall),
-    Notice { text: String, code: String },
+    Notice { text: String, code: String, level: String },
+    /// Thinking. Empty when it has nothing to show, as redacted thinking does.
+    Reasoning { text: String },
+    /// `(text, status)` of each step: `pending`, `inProgress`, `completed`…
+    Plan { entries: Vec<(String, String)> },
+    Compaction,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,6 +459,12 @@ pub struct Item {
     pub ord: i64,
     pub seq: i64,
     pub body: ItemBody,
+    /// `running`, `pending`, `completed`, `failed`, `interrupted` or `declined`.
+    pub status: String,
+    /// The stream it replaces, if the harness said.
+    pub stream_id: Option<String>,
+    pub created_at: Option<i64>,
+    pub completed_at: Option<i64>,
 }
 impl Item {
     /// The pictures this item shows.
@@ -372,11 +473,11 @@ impl Item {
             ItemBody::User(message) => &message.parts,
             ItemBody::Agent { parts } => parts,
             ItemBody::Tool(call) => &call.output,
-            ItemBody::Notice { .. } => &[],
+            _ => &[],
         };
         parts.iter().filter_map(Part::picture).collect()
     }
-    /// `None` for what isn't shown (reasoning, plans, compaction) or doesn't parse.
+    /// `None` for a kind this client doesn't know, or what doesn't parse.
     pub fn parse(value: &Value) -> Option<Self> {
         let body = match value.get("kind")?.as_str()? {
             "userMessage" => {
@@ -391,15 +492,35 @@ impl Item {
                     sender: sender.map(str::to_string),
                     worktree: value.get("worktree").and_then(Value::as_bool).unwrap_or(false),
                     composed,
-                    merged: !rows(value, "mergedClientMessageIds").is_empty(),
+                    client_id: optional(value, "clientMessageId"),
+                    merged_ids: texts(value, "mergedClientMessageIds"),
+                    said: Said::of(rows(value, "content")),
+                    peer_name: value.pointer("/peer/name").and_then(Value::as_str).map(str::to_string),
+                    peer_task: value.get("peerTask").and_then(TaskRef::parse),
                 })
             }
             "agentMessage" => ItemBody::Agent { parts: parts(value.get("content")) },
             "toolCall" => ItemBody::Tool(ToolCall::parse(value, value.get("call")?)),
-            "notice" => ItemBody::Notice { text: text(value, "text"), code: text(value, "code") },
+            "notice" => ItemBody::Notice { text: text(value, "text"), code: text(value, "code"), level: text(value, "level") },
+            "reasoning" => ItemBody::Reasoning {
+                text: optional(value, "text").unwrap_or_else(|| texts(value, "summary").join("\n\n")),
+            },
+            "plan" => ItemBody::Plan {
+                entries: rows(value, "entries").iter().map(|e| (text(e, "text"), text(e, "status"))).collect(),
+            },
+            "compaction" => ItemBody::Compaction,
             _ => return None,
         };
-        Some(Self { id: value.get("id")?.as_str()?.to_string(), ord: number(value, "ord"), seq: number(value, "seq"), body })
+        Some(Self {
+            id: value.get("id")?.as_str()?.to_string(),
+            ord: number(value, "ord"),
+            seq: number(value, "seq"),
+            body,
+            status: text(value, "status"),
+            stream_id: optional(value, "streamId"),
+            created_at: millis(value, "createdAt"),
+            completed_at: millis(value, "completedAt"),
+        })
     }
 }
 

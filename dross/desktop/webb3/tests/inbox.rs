@@ -1566,6 +1566,41 @@ fn an_item_answered_elsewhere_leaves_the_page() {
 }
 
 #[test]
+fn a_task_page_hears_of_a_permission_when_only_the_inbox_changes() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists_with(vec![task("t1", 7, "Deploy")], vec![], vec![], vec![]));
+    app.open_task(&mut ui, "t1");
+    pump(&mut ui, &mut app);
+    assert!(!has_button(&mut ui, "Every time"));
+    app.news(&mut ui, News::Answer(Answer::Inbox(vec![])));
+    app.news(&mut ui, News::Answer(Answer::Permissions(vec![Permission::parse(&permission()).unwrap()])));
+    pump(&mut ui, &mut app);
+    assert!(has_button(&mut ui, "Every time"));
+    app.news(&mut ui, News::Answer(Answer::Inbox(vec![])));
+    app.news(&mut ui, News::Answer(Answer::Permissions(vec![])));
+    pump(&mut ui, &mut app);
+    assert!(!has_button(&mut ui, "Every time"));
+}
+
+#[test]
+fn a_question_in_a_task_asks_for_its_pictures_and_shows_them() {
+    let asking = with(pictured(), json!({"sessionId": "t1"}));
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists_with(vec![task("t1", 7, "Deploy")], vec![asking], vec![], vec![]));
+    app.open_task(&mut ui, "t1");
+    let requests = pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Page { session: "t1".into(), page: Default::default(), older: false });
+    let later = pump(&mut ui, &mut app);
+    assert!(requests.iter().chain(&later).any(|r| *r == Request::Image(BLOB.into())), "{requests:?} {later:?}");
+    app.news(&mut ui, News::Image { blob: BLOB.into(), picture: Some(picture()) });
+    pump(&mut ui, &mut app);
+    let overview = control(&mut ui, Role::Image, "All of them");
+    ui.invoke(overview.id, Action::Activate);
+    pump(&mut ui, &mut app);
+    assert!(ui.dialog_window().is_some(), "it enlarges there too");
+}
+
+#[test]
 fn the_inbox_count_follows_the_rule() {
     let (mut ui, _app) = inbox_with(
         vec![with(message(), json!({"id": "new", "seenAt": null})), message(), question(), notification(), with(notification(), json!({"id": "read", "seenAt": 1}))],

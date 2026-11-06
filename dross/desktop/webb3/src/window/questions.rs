@@ -47,6 +47,8 @@ struct Shown {
     image: Id<Image>,
     blob: String,
     alt: String,
+    /// Whether this client can read it, and so whether to ask for it.
+    readable: bool,
     picture: Option<Arc<Picture>>,
 }
 
@@ -128,10 +130,11 @@ impl QuestionForm {
         let mut shown = if alt.is_empty() { Image::new(m::question_picture()) } else { Image::new(alt) };
         shown = if thumbnail { shown.fixed_size(THUMB, THUMB) } else { shown.max_size(OVERVIEW_WIDTH, OVERVIEW_HEIGHT) };
         // Picking a picture only enlarges it, which needs one to enlarge.
-        if image::readable(&picture.media_type) {
+        let readable = image::readable(&picture.media_type);
+        if readable {
             shown = shown.clickable();
         }
-        self.pictures.push(Shown { image: ui.add(parent, shown), blob: picture.blob.clone(), alt: alt.to_string(), picture: None });
+        self.pictures.push(Shown { image: ui.add(parent, shown), blob: picture.blob.clone(), alt: alt.to_string(), readable, picture: None });
     }
 
     /// Takes it all off the screen.
@@ -145,14 +148,20 @@ impl QuestionForm {
         *self = Self::default();
     }
 
-    /// Asks for the pictures it shows, each once.
-    pub(super) fn ask_for_pictures(&self, shared: &mut Shared, questions: &[Question]) {
-        let readable = |picture: &&QuestionImage| image::readable(&picture.media_type);
-        let wanted = questions.iter().flat_map(|q| q.images.iter().chain(q.options.iter().filter_map(|o| o.image.as_ref()))).filter(readable);
-        for picture in wanted {
-            if self.pictures.iter().any(|shown| shown.blob == picture.blob && shown.picture.is_none()) {
-                shared.ask(Request::Image(picture.blob.clone()));
+    /// The pictures it wants, each once.
+    pub(super) fn wanted_pictures(&self) -> Vec<String> {
+        let mut wanted: Vec<String> = Vec::new();
+        for shown in self.pictures.iter().filter(|shown| shown.readable && shown.picture.is_none()) {
+            if !wanted.contains(&shown.blob) {
+                wanted.push(shown.blob.clone());
             }
+        }
+        wanted
+    }
+
+    pub(super) fn ask_for_pictures(&self, shared: &mut Shared) {
+        for blob in self.wanted_pictures() {
+            shared.ask(Request::Image(blob));
         }
     }
 

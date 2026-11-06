@@ -730,7 +730,7 @@ impl Inbox {
         let answerable = item.state == "open";
         if answerable && item.kind == "question" {
             self.form.add(ui, self.body, &item.questions);
-            self.form.ask_for_pictures(shared, &item.questions);
+            self.form.ask_for_pictures(shared);
             let kept = restore.as_ref().or(self.kept.get(&item.id));
             if let Some(kept) = kept {
                 self.form.restore(ui, kept);
@@ -811,7 +811,7 @@ impl Inbox {
         let task = (!permission.session.is_empty()).then(|| (name, permission.session.clone()));
         self.fill_head(ui, shared, task, Some(permission.created_at));
         self.form.add(ui, self.body, &permission.questions);
-        self.form.ask_for_pictures(shared, &permission.questions);
+        self.form.ask_for_pictures(shared);
         if let Some(kept) = restore.as_ref().or(self.kept.get(&permission.id)) {
             self.form.restore(ui, kept);
         }

@@ -7,15 +7,18 @@
 extern crate alloc;
 
 pub mod api;
+pub mod display;
 pub mod endpoints;
 pub mod http;
 pub mod image;
 pub mod markdown;
 pub mod net;
+pub mod pending;
 mod platform;
 pub mod route;
 pub mod rules;
 pub mod store;
+pub mod streams;
 pub mod tags;
 pub mod text;
 pub mod transcript;
