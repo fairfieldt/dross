@@ -257,6 +257,52 @@ fn run_all(b: &Bootstrap) -> i32 {
     t.check("native mapping rights and exact VM_MEMORY authority", denied && exact, "");
     for h in [no_read, no_execute, derived] { sys::close(h).unwrap(); }
 
+    if let Some(resource) = b.handle("resource/test-mmio") {
+        // Only mapping permissions are tested; no device register is read or written.
+        let maps = |memory, flags| match sys::vm_map(memory, 0, 4096, 0, flags) {
+            Ok(address) => { sys::vm_unmap(address, 4096).unwrap(); true }
+            Err(Error::AccessDenied) => false,
+            Err(error) => panic!("MMIO mapping check: {error:?}"),
+        };
+        let readonly = sys::dup(resource, rights::READ | rights::DUPLICATE | rights::TRANSFER).unwrap();
+        let memory = sys::mem_physical(readonly, 0xfec00000, 4096).unwrap();
+        let reduced = maps(memory, vm::READ)
+            && !maps(memory, vm::READ | vm::WRITE)
+            && !maps(memory, vm::READ | vm::EXECUTE);
+        let duplicate = sys::dup(memory, rights::ALL).unwrap();
+        let (send, receive) = sys::channel_create().unwrap();
+        sys::channel_write(send, b"", &[duplicate]).unwrap();
+        let mut received = [Handle(0)];
+        let transfer = sys::channel_read(receive, &mut [], &mut received, dross_rt::FOREVER) == Ok((0, 1));
+        t.check("physical read-only authority survives duplicate and transfer", reduced && transfer
+            && maps(received[0], vm::READ) && !maps(received[0], vm::READ | vm::WRITE), "");
+        for handle in [received[0], send, receive, memory, readonly] { sys::close(handle).unwrap(); }
+
+        let restricted = sys::dup(resource, rights::READ).unwrap();
+        let memory = sys::mem_physical(restricted, 0xfec00000, 4096).unwrap();
+        let duplication = sys::dup(memory, rights::ALL);
+        let (send, receive) = sys::channel_create().unwrap();
+        let transfer = sys::channel_write(send, b"", &[memory]);
+        t.check("physical memory preserves delegation restrictions", duplication == Err(Error::AccessDenied)
+            && transfer == Err(Error::AccessDenied) && maps(memory, vm::READ), "");
+        if let Ok(handle) = duplication { sys::close(handle).unwrap(); }
+        if transfer.is_ok() {
+            let mut handles = [Handle(0)];
+            sys::channel_read(receive, &mut [], &mut handles, dross_rt::FOREVER).unwrap();
+            sys::close(handles[0]).unwrap();
+        } else { sys::close(memory).unwrap(); }
+        for handle in [restricted, send, receive] { sys::close(handle).unwrap(); }
+
+        let neither = sys::dup(resource, rights::DUPLICATE).unwrap();
+        let result = sys::mem_physical(neither, 0xfec00000, 4096);
+        t.check("physical resource requires read or write authority", result == Err(Error::AccessDenied), "");
+        if let Ok(handle) = result { sys::close(handle).unwrap(); }
+        sys::close(neither).unwrap();
+        let memory = sys::mem_physical(resource, 0xfec00000, 4096).unwrap();
+        t.check("physical full authority remains writable and non-executable", maps(memory, vm::READ | vm::WRITE)
+            && !maps(memory, vm::READ | vm::EXECUTE), "");
+        sys::close(memory).unwrap();
+    }
 
     if let Some(iommu) = b.handle("resource/iommu") {
         if let Ok(domain) = sys::dma_domain_create(iommu) {

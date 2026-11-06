@@ -426,7 +426,14 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             Ok(m.size())
         }
         sys::MEM_PHYSICAL => {
-            let r = get_obj!(p.handles.lock(), a[0] as u32, Resource, 0)?;
+            let (r, source_rights) = {
+                let table = p.handles.lock();
+                let entry = table.get(a[0] as u32)?;
+                let Object::Resource(resource) = &entry.object else { return Err(Error::WrongType); };
+                (resource.clone(), entry.rights)
+            };
+            let access = source_rights & (rights::READ | rights::WRITE);
+            if access == 0 { return Err(Error::AccessDenied); }
             let (phys, size) = (a[1], a[2]);
             if phys % 4096 != 0 || size % 4096 != 0 || size == 0 {
                 return Err(Error::InvalidArgs);
@@ -439,7 +446,12 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
                 return Err(Error::AccessDenied);
             }
             let memory=if mem::firmware_ram(phys,size)? {Memory::firmware(phys,size,true)}else{Memory::device(phys,size)};
-            insert(&mut incoming, Object::Memory(Arc::new(memory)))
+            // Physical READ/WRITE authority authorizes the corresponding MMIO
+            // mapping. MAP is a Memory operation, not a Resource prerequisite.
+            // Preserve delegation restrictions and never derive executable MMIO.
+            let derived = access | rights::MAP
+                | (source_rights & (rights::TRANSFER | rights::DUPLICATE));
+            incoming.one(Entry::with_rights(Object::Memory(Arc::new(memory)), derived))
         }
         sys::VM_MAP => {
             let (m, r) = {
