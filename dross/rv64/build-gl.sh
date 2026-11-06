@@ -3,11 +3,11 @@
 # program as boot modules for the rv-desktop image. Mesa comes from
 # desktop/gpu/build-mesa-rv64.sh, built once; MESA points at its install root.
 # ROOTFS names a RISC-V musl root (from unix/build.py) to take the loader from.
+# The acceptance program links Mesa's libraries and the Oscar window library.
 set -eu
 cd "$(dirname "$0")/.."
 : "${MESA:?set MESA to the Mesa install root, holding usr/lib}"
 : "${ROOTFS:?set ROOTFS to a riscv64 rootfs.tar holding lib/ld-musl-riscv64.so.1}"
-: "${GLCHECK:?set GLCHECK to the oscar-glcheck ELF}"
 output=target/rv64-gl
 mkdir -p "$output/root/usr/lib" "$output/root/lib" "$output/root/run/gpud"
 ./rv64/build.sh rv-desktop
@@ -23,6 +23,22 @@ cp "$output/client/libgpud_drm.so" "$output/root/usr/lib/libgpud_drm.so"
 tar -xf "$ROOTFS" -C "$output/root" lib/ld-musl-riscv64.so.1 2>/dev/null ||
     tar -xf "$ROOTFS" -C "$output/root" ./lib/ld-musl-riscv64.so.1
 COPYFILE_DISABLE=1 tar --format=ustar -cf "$output/rootfs.tar" -C "$output/root" .
+cat > "$output/rust-cc" <<'CC'
+#!/bin/sh
+for a in "$@"; do
+    shift
+    case "$a" in --target=*) ;; *) set -- "$@" "$a" ;; esac
+done
+exec zig cc -target riscv64-linux-musl "$@"
+CC
+chmod +x "$output/rust-cc"
+CC_riscv64gc_unknown_linux_musl="$PWD/$output/rust-cc" \
+    cargo build --manifest-path desktop/Cargo.toml --release --target riscv64gc-unknown-linux-musl \
+    --config profile.release.debug=0 -p oscar-glwindow
+GLCHECK=$output/oscar-glcheck
+zig cc -target riscv64-linux-musl -O2 -I"$MESA/usr/include" desktop/gpu/glcheck/oscar-glcheck.c \
+    desktop/target/riscv64gc-unknown-linux-musl/release/liboscar_glwindow.a \
+    -L"$MESA/usr/lib" -lEGL -lGLESv2 -o "$GLCHECK"
 python3 rv64/module.py target/riscv64gc-unknown-none-elf/release/unixd "$output/unixd.elf"
 python3 rv64/pack.py --external-entropy "$output/bundle" \
     init=target/rv64-modules/rv-desktop.elf \

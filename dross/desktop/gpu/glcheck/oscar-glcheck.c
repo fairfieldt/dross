@@ -6,9 +6,33 @@
 #include <GLES2/gl2.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { SIZE = 64, BLUE = 64 };
 static const unsigned char CLEARED[4] = {10, 20, 30, 255};
+
+/* From oscar-glwindow, when built for dross. */
+unsigned *oscar_window_open(unsigned width, unsigned height, const char *title) __attribute__((weak));
+int oscar_window_present(unsigned long long ms) __attribute__((weak));
+enum { SCALE = 8 };
+
+/* Show the checked pixels in a window, if this process was given one. */
+static int show(const unsigned char *pixels) {
+    if (!oscar_window_open) return 0;
+    unsigned *window = oscar_window_open(SIZE * SCALE, SIZE * SCALE, "OpenGL");
+    if (!window) return 0;
+    for (int y = 0; y < SIZE * SCALE; y++) {
+        for (int x = 0; x < SIZE * SCALE; x++) {
+            const unsigned char *p = pixels + (y / SCALE * SIZE + x / SCALE) * 4;
+            window[y * SIZE * SCALE + x] = (unsigned)p[0] << 16 | (unsigned)p[1] << 8 | p[2];
+        }
+    }
+    int status = oscar_window_present(5000);
+    printf("oscar-glcheck: window present %d\n", status);
+    /* Long enough for the display owner to read it back, or a camera to see it. */
+    if (!status) sleep(10);
+    return status;
+}
 
 static const char *VERTEX =
     "attribute vec2 position;\n"
@@ -115,6 +139,10 @@ int main(void) {
         }
     }
     printf("oscar-glcheck: %d pixels, %u wrong\n", SIZE * SIZE, wrong);
-    puts(wrong ? "FAIL" : "PASS");
-    return wrong != 0;
+    if (wrong || show(pixels)) {
+        puts("FAIL");
+        return 1;
+    }
+    puts("PASS");
+    return 0;
 }

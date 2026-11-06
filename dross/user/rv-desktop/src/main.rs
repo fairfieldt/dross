@@ -237,6 +237,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     let (control, lifetime) = sys::channel_create().unwrap();
     let (probe, probe_server) = sys::channel_create().unwrap();
     let (app, app_server) = sys::channel_create().unwrap();
+    let (gl_window, gl_window_server) = sys::channel_create().unwrap();
     let account = sys::account_create(resources.system, 128 << 20).expect("desktop budget");
     let module = image(WINDOWD);
     let mut setup = Builder::default()
@@ -252,6 +253,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         .handle("control", lifetime)
         .handle("client/probe", probe_server)
         .handle("client/trash", app_server)
+        .handle("client/gl", gl_window_server)
         .value("width", &format!("{}", display.width))
         .value("height", &format!("{}", display.height))
         .value("stride", &format!("{}", display.pitch))
@@ -310,7 +312,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             )
         });
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
-        run_gl_check(&display, resources.platform);
+        run_gl_check(&display, resources.platform, gl_window);
         loop {
             if let Some(usb) = &mut usb {
                 usb.poll();
@@ -373,18 +375,31 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
 }
 /// The OpenGL acceptance program, when the bundle carries one: a Linux program
 /// on unmodified Mesa r600 through gpud. Its own output reports the pixels.
-fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap) {
+fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, window: Handle) {
     let (Some(_), Some(image)) = (&display.driver, boot.handle("module/oscar-glcheck")) else { return };
     let environment = [
         "LD_PRELOAD=/usr/lib/libgpud_drm.so",
         "LD_LIBRARY_PATH=/usr/lib",
         "GPUD_SOCKET=/run/gpud/cedar.sock",
         "EGL_PLATFORM=surfaceless",
+        "DROSS_BOOTSTRAP=1",
     ];
-    let process = sys::spawn_linux(image, &["oscar-glcheck"], &environment, None).expect("spawn oscar-glcheck");
-    match sys::process_wait(process, sys::after_ms(120_000)) {
-        Ok(0) => println!("rv-desktop: oscar-glcheck exit 0"),
-        other => println!("rv-desktop: oscar-glcheck failed: {other:?}"),
+    let handover = Builder::default().handle("window", window).send().expect("window handover");
+    let process = sys::spawn_linux(image, &["oscar-glcheck"], &environment, Some(handover)).expect("spawn oscar-glcheck");
+    // Shaded, shaded and cleared cells of the checked pattern, on the display
+    // itself rather than only in the program's own readback.
+    let colors = [0xf01040u32, 0x10f040, 0x0a141e];
+    let end = sys::after_ms(120_000);
+    let mut shown = false;
+    loop {
+        shown = shown || colors.iter().all(|&color| display.contains(color));
+        match sys::process_wait(process, sys::after_ms(250)) {
+            Err(Error::TimedOut | Error::ShouldWait) if sys::clock() < end => continue,
+            Ok(0) if shown => println!("rv-desktop: OpenGL in an Oscar window PASS"),
+            Ok(0) => println!("rv-desktop: oscar-glcheck passed but its pixels never reached scanout"),
+            other => println!("rv-desktop: oscar-glcheck failed: {other:?}"),
+        }
+        break;
     }
     sys::close(process).unwrap();
 }

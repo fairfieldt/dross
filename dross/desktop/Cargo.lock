@@ -871,6 +871,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oscar-glwindow"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "oscar-desktop-native",
+]
+
+[[package]]
 name = "oscar-http"
 version = "0.1.0"
 dependencies = [
