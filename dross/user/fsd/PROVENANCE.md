@@ -53,7 +53,7 @@ that revision. Local changes are recorded in `patches/`:
 - `0014-replayed-inode-block-before-the-journal-forgets.patch` writes the block holding the
   journal's own inode before recovery resets the journal. It was still held, so it reached the
   disk after the reset, and a crash in between lost the first inode table block's changes.
-- `0015-index-checksum-after-truncate.patch` gives an index block its checksum again after truncation
+- `0016-index-checksum-after-truncate.patch` gives an index block its checksum again after truncation
   removes a leaf below it, as a leaf gets. It kept the old one, so the next use of any file with an
   index between the inode and its leaves, shortened by more than a leaf, latched the mount.
 
