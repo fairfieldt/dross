@@ -1,6 +1,6 @@
 //! Checks the client's networking against a real server, with no window:
 //! `probe HOST:PORT [SECONDS] [start MACHINE HARNESS FOLDER PROMPT]`, with the key on standard input.
-use oscar_webb3::{Net, News, Request, api::Lifecycle, http::{Client, uuid4}};
+use oscar_webb3::{Net, News, Request, api::Lifecycle, endpoints::NewSession, http::{Client, uuid4}};
 use std::{io::Read, sync::mpsc, time::{Duration, Instant}};
 
 fn random() -> [u8; 16] {
@@ -25,30 +25,32 @@ fn main() {
         match item {
             News::Stale => {
                 println!("stale: refreshing");
-                net.request(Request::Refresh);
+                net.request(Request::Refresh(Default::default()));
             }
             News::Changed => println!("changed"),
             News::Lists { sessions, inbox, permissions, machines } => {
                 let waiting = sessions.iter().filter(|s| s.lifecycle == Lifecycle::Waiting).count();
                 println!("lists: {} tasks ({waiting} waiting), {} inbox, {} permissions, {} machines ({} online)",
                     sessions.len(), inbox.len(), permissions.len(), machines.len(), machines.iter().filter(|m| m.online).count());
-                if opened.is_none() && args.get(3).is_none_or(|a| a != "start") {
-                    if let Some(first) = sessions.iter().find(|s| s.lifecycle == Lifecycle::Working).or(sessions.first()) {
-                        println!("opening {}", first.number);
-                        opened = Some(first.id.clone());
-                        net.request(Request::Open(first.id.clone()));
-                        net.request(Request::Watch(Some(first.id.clone())));
-                    }
+                if opened.is_none()
+                    && args.get(3).is_none_or(|a| a != "start")
+                    && let Some(first) = sessions.iter().find(|s| s.lifecycle == Lifecycle::Working).or(sessions.first())
+                {
+                    println!("opening {}", first.number);
+                    opened = Some(first.id.clone());
+                    net.request(Request::Open(first.id.clone()));
+                    net.request(Request::Watch(Some(first.id.clone())));
                 }
                 if args.get(3).is_some_and(|a| a == "start") && !started {
                     started = true;
-                    net.request(Request::Start {
+                    net.request(Request::Start(Box::new(NewSession {
                         machine: args[4].clone(),
                         harness: args[5].clone(),
                         folder: args[6].clone(),
                         prompt: args[7].clone(),
                         client_id: uuid4(random()),
-                    });
+                        ..NewSession::default()
+                    })));
                 }
             }
             News::Session(session) => println!("session {} {:?}", session.number, session.lifecycle),
@@ -74,7 +76,7 @@ fn main() {
                 net.request(Request::Open(session.clone()));
                 net.request(Request::Watch(Some(session)));
             }
-            News::Sent => println!("sent"),
+            News::Sent { .. } => println!("sent"),
             News::Folders(_, folders) => println!("folders: {}", folders.len()),
             other => println!("{other:?}"),
         }

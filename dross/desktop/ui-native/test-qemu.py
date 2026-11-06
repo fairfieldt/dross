@@ -600,6 +600,107 @@ def webb3(tls=None):
     print('webb3: ok')
 
 
+def webb3_disk():
+    """webb3 with both files and the network through the broker, as a line of the list on the disk says. A draft typed into
+    a task reaches the disk, and after a reboot it's back in the task's message box, from where it's sent."""
+    sys.path.insert(0, str(here))
+    import fake_webb3
+    destination = desktop / 'target/ui-webb3-disk'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-webb3', '--no-default-features', '--features', 'app',
+        '--bin', 'oscar-webb3', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-launcher', 'oscar-webb3']]
+    modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    seed = destination / 'entropy.seed'
+    seed.write_bytes(os.urandom(32))
+    modules.append(('entropy.seed', seed))
+    device_key = destination / 'webb3-key'
+    device_key.write_text(fake_webb3.KEY)
+    modules.append(('webb3-key', device_key))
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    disk = destination / 'disk.img'
+    version = re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
+    with tempfile.TemporaryDirectory() as tree:
+        (Path(tree) / 'home').mkdir()
+        (Path(tree) / 'oscar/bin' / version).mkdir(parents=True)
+        (Path(tree) / 'oscar/apps.conf').write_text('webb3 oscar-webb3 native 800x640 files,network webb3\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    server = fake_webb3.Server()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conf = destination / 'init.conf'
+    conf.write_text((here / 'qemu-webb3-disk-init.conf').read_text().replace('PORT', str(server.port)))
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    devices = ['-netdev', 'user,id=net0', '-device', 'e1000,netdev=net0',
+               '-drive', f'if=none,id=stick,format=raw,file={disk}', '-device', 'usb-storage,bus=xhci.0,drive=stick']
+    folder = f'/home/.webb3/10.0.2.2-{server.port}'
+    sbin = Path('/opt/homebrew/opt/e2fsprogs/sbin' if Path('/opt/homebrew/opt/e2fsprogs/sbin').is_dir() else '/usr/sbin')
+    on_disk = lambda *command: subprocess.run([sbin / 'debugfs', '-R', ' '.join(command), disk], capture_output=True, text=True).stdout
+
+    def boot_to_task(name):
+        machine = NetworkedMachine(destination, devices)
+        machine.until('the lists', lambda: all(server.seen('GET', path) for path in ['/api/sessions?', '/api/machines', '/api/events?list=1']) and
+                      'launcher: started oscar-webb3' in machine.log.read_text(errors='replace'))
+        machine.until('the keyboard', lambda: 'input ready' in machine.log.read_text(errors='replace'))
+        time.sleep(3)
+        connection = socket.socket(socket.AF_UNIX)
+        connection.connect(str(machine.monitor))
+        opened = len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
+        # Past the three buttons to the list, and its first task. The task's message box then has focus.
+        machine.press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+        machine.until('the task', lambda: len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items')) > opened)
+        time.sleep(2)
+        machine.shot(connection, name)
+        return machine, connection
+
+    def end(machine, connection):
+        connection.sendall(b'quit\n')
+        connection.close()
+        machine.qemu.wait(timeout=30)
+        shutil.copy2(machine.log, destination / f'qemu-{time.monotonic_ns()}.log')
+
+    machine, connection = boot_to_task('typed')
+    machine.press(connection, *'hi')
+    # Past the moment it waits to save, and the disk's own commit.
+    time.sleep(7)
+    machine.shot(connection, 'draft')
+    end(machine, connection)
+    subprocess.run([sbin / 'e2fsck', '-fy', disk], capture_output=True)
+    drafts = json.loads(on_disk('cat', f'{folder}/drafts.json') or 'null')
+    if not drafts or drafts['drafts'][fake_webb3.TASK]['text'] != 'hi':
+        raise SystemExit(f'webb3-disk failed: the draft on the disk is {drafts}; see {machine.log}')
+    # A name with no inode is what a rename left behind in the directory: nothing's there.
+    if any('.saving' in line and line.split()[0] != '0' for line in on_disk('ls -l', folder).splitlines()):
+        raise SystemExit(f'webb3-disk failed: left a file half-saved; see {machine.log}')
+
+    machine, connection = boot_to_task('restored')
+    machine.press(connection, 'ret')
+    machine.until('the message', lambda: server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands'))
+    time.sleep(7)
+    machine.shot(connection, 'sent')
+    end(machine, connection)
+    server.done.set()
+    server.shutdown()
+    subprocess.run([sbin / 'e2fsck', '-fy', disk], capture_output=True)
+    sent = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/commands')[0][2])
+    if sent['payload']['content'][0]['text'] != 'hi':
+        raise SystemExit(f'webb3-disk failed: sent {sent}; see {machine.log}')
+    left = json.loads(on_disk('cat', f'{folder}/drafts.json') or 'null')
+    if left != {'drafts': {}}:
+        raise SystemExit(f'webb3-disk failed: once sent, the draft on the disk is {left}; see {machine.log}')
+    print('webb3-disk: ok')
+
+
 def webb3_net(tls=False):
     """webb3's network thread against a server that fails each way it can: `oscar-webb3-netcheck`, with no window. What
     the program can't see, this checks at the server's end."""
@@ -952,6 +1053,8 @@ def main():
         return webb3('good')
     if '--webb3-untrusted' in sys.argv:
         return webb3('other')
+    if '--webb3-disk' in sys.argv:
+        return webb3_disk()
     if '--webb3-net' in sys.argv:
         return webb3_net()
     if '--webb3-net-tls' in sys.argv:

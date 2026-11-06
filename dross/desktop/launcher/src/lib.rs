@@ -27,23 +27,43 @@ pub struct Program {
     pub name: String,
 }
 
-/// What a program reaches through the service broker.
+/// Something a program reaches through the service broker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
-    Nothing,
     Files,
     Network,
 }
 
-/// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT files|network|- NAME...`
+/// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
+/// `files`, `network`, both as `files,network`, or `-` for nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
     pub program: String,
     pub native: bool,
     pub size: (u32, u32),
-    pub reach: Reach,
+    pub reach: Vec<Reach>,
     pub name: String,
+}
+
+/// What a line says a program reaches. A word that isn't known, or one said twice, makes it not a line.
+fn reach(word: &str) -> Option<Vec<Reach>> {
+    if word == "-" {
+        return Some(Vec::new());
+    }
+    let mut reach = Vec::new();
+    for name in word.split(',') {
+        let one = match name {
+            "files" => Reach::Files,
+            "network" => Reach::Network,
+            _ => return None,
+        };
+        if reach.contains(&one) {
+            return None;
+        }
+        reach.push(one);
+    }
+    Some(reach)
 }
 
 /// One line of the list, or `None` if it isn't one. Blank lines and comments aren't.
@@ -58,12 +78,7 @@ pub fn app_line(line: &str) -> Option<AppLine> {
     };
     let (width, height) = words.next()?.split_once('x')?;
     let size = (width.parse().ok()?, height.parse().ok()?);
-    let reach = match words.next()? {
-        "-" => Reach::Nothing,
-        "files" => Reach::Files,
-        "network" => Reach::Network,
-        _ => return None,
-    };
+    let reach = reach(words.next()?)?;
     let name: Vec<&str> = words.collect();
     (!name.is_empty()).then(|| AppLine {
         command: String::from(command),

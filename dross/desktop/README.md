@@ -111,7 +111,8 @@ native oscar-launcher ... @services=services
 A view reaches only the names in its rules. netd registers `net/connect`, `net/listen`, `net/network` and `net/datagram`;
 fsd registers `files` and `files-read`, reaching `files-root`, and with `%programs-root`, `programs`, read-only, reaching that.
 
-webb3 takes `network` and `resolver` from netd, `key` (a memory object holding its device key), and a `webb3` value
+webb3 takes `network` and `resolver` from netd, `files` (where it keeps drafts and preferences, under `.webb3/SERVER`; without it
+they last as long as the program), `key` (a memory object holding its device key), and a `webb3` value
 (HOST:PORT):
 
 ```
@@ -186,6 +187,7 @@ ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the 
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
+ui-native/test-qemu.py --webb3-disk  # with files and the network through the broker, keeping a draft across a reboot; also needs debugfs
 ui-native/test-qemu.py --webb3-untrusted  # a server it must refuse, with nothing sent; also needs openssl
 ui-native/test-qemu.py --webb3-net  # its network thread against a server that fails each way it can; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-net-tls  # the same over TLS; also needs openssl
@@ -250,7 +252,8 @@ Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remem
 | `/oscar/fonts`, `/oscar/data`, `/oscar/bin/gpud`, `/usr/lib/libgpud-new.so` | Handed out when the desktop starts | Reboot |
 | `/root/.oscar/webb3-key` | webb3's device key, readable by root only | Reboot |
 
-A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. A change to the window protocol
+A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. Its line says what it reaches
+through the broker: `files`, `network`, both as `files,network`, or `-`. A change to the window protocol
 changes `VERSION`: run `--system` for the new one, and the window server and programs change together at the reboot.
 
 SSH starts before the desktop, so a desktop that won't come up can still be fixed by shipping again. To add a machine, write its
