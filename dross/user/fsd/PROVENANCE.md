@@ -53,6 +53,8 @@ that revision. Local changes are recorded in `patches/`:
 - `0014-replayed-inode-block-before-the-journal-forgets.patch` writes the block holding the
   journal's own inode before recovery resets the journal. It was still held, so it reached the
   disk after the reset, and a crash in between lost the first inode table block's changes.
+- `0015-crc32c-instruction.patch` uses SSE4.2's `crc32` where the CPU has it. Checksums took more
+  of a compile's writes and mapped-file reads than anything else in this server.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with
