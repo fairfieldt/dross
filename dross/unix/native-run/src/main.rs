@@ -23,6 +23,8 @@ fn run(path: &Path) -> Result<i64, String> {
         || u16::from_le_bytes(header[18..20].try_into().unwrap())
             != if cfg!(target_arch = "riscv64") {
                 243
+            } else if cfg!(target_arch = "aarch64") {
+                183
             } else {
                 62
             }

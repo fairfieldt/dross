@@ -12,9 +12,10 @@ HERE = Path(__file__).resolve().parent
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--arch', choices=['x86_64', 'riscv64'], default='x86_64')
+    parser.add_argument('--arch', choices=['x86_64', 'riscv64', 'aarch64'], default='x86_64')
     args = parser.parse_args()
-    target = 'riscv64gc-unknown-none-elf' if args.arch == 'riscv64' else 'x86_64-unknown-none'
+    target = {'x86_64': 'x86_64-unknown-none', 'riscv64': 'riscv64gc-unknown-none-elf',
+              'aarch64': 'aarch64-unknown-none'}[args.arch]
     if os.environ.get('RUSTFLAGS') or os.environ.get('CARGO_ENCODED_RUSTFLAGS'):
         raise SystemExit('Unset RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS to use the target config')
     subprocess.run([sys.executable, HERE / 'prepare.py'], cwd=HERE, check=True)

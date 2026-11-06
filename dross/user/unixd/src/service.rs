@@ -561,7 +561,24 @@ pub fn run(service: Handle, environment: Environment) -> Result<(), Error> {
 }
 
 fn fault_signal(cause: u64, paged: bool) -> u32 {
-    #[cfg(not(target_arch = "riscv64"))]
+    // ESR_EL1: exception class, then the abort's status code.
+    #[cfg(target_arch = "aarch64")]
+    {
+        match cause >> 26 {
+            // PC or SP alignment.
+            0x22 | 0x26 => 7,
+            // BRK.
+            0x3c => 5,
+            // Floating-point exception.
+            0x2c => 8,
+            // Instruction or data abort.
+            0x20 | 0x24 if cause & 0x3f == 0x21 => 7,
+            0x20 | 0x24 if paged => 7,
+            0x20 | 0x24 => 11,
+            _ => 4,
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
     {
         match cause {
             0 | 16 | 19 => 8,

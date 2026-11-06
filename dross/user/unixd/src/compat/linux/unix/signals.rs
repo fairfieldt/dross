@@ -29,10 +29,14 @@ const SIGALRM: u32 = 14;
 const SIGCONT: u32 = 18;
 const UNMASKABLE: u64 = (1 << 8) | (1 << 18);
 const SIGINFO_BYTES: usize = 128;
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(target_arch = "x86_64")]
 const UCONTEXT_BYTES: usize = 936;
 #[cfg(target_arch = "riscv64")]
 const UCONTEXT_BYTES: usize = 960;
+#[cfg(target_arch = "aarch64")]
+const UCONTEXT_BYTES: usize = 4560;
+#[cfg(target_arch = "aarch64")]
+const SA_RESTORER: u64 = 0x0400_0000;
 const MAX_NESTED: usize = 8;
 
 /// One thread's part of signal handling.
@@ -500,7 +504,7 @@ fn ucontext(
     bytes[16..24].copy_from_slice(&alt.0.to_le_bytes());
     bytes[24..28].copy_from_slice(&alt.1.to_le_bytes());
     bytes[32..40].copy_from_slice(&alt.2.to_le_bytes());
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(target_arch = "x86_64")]
     {
         let greg = [
             f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx,
@@ -518,7 +522,28 @@ fn ucontext(
         let _ = at;
         write_riscv_context(&mut bytes, f.pc, &f.x, mask, fp);
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = at;
+        write_aarch64_context(&mut bytes, &f.x, [f.sp, f.pc, f.pstate], mask, fp);
+    }
     bytes
+}
+
+/// Linux 6.12 arch/arm64/include/uapi/asm/{ucontext,sigcontext}.h: mcontext at 176, then the FP
+/// record (a tag, a size, FPSR, FPCR and the vector registers) and a zero terminator in its reserved area.
+/// The FP image here is the vector registers, then FPCR and FPSR as 64-bit words.
+#[cfg(any(target_arch = "aarch64", test))]
+fn write_aarch64_context(bytes: &mut [u8], x: &[u64; 31], special: [u64; 3], mask: u64, fp: &[u8]) {
+    bytes[40..48].copy_from_slice(&mask.to_le_bytes());
+    for (index, value) in x.iter().chain(&special).enumerate() {
+        bytes[184 + index * 8..192 + index * 8].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[464..468].copy_from_slice(&0x4650_8001u32.to_le_bytes());
+    bytes[468..472].copy_from_slice(&528u32.to_le_bytes());
+    bytes[472..476].copy_from_slice(&fp[520..524]);
+    bytes[476..480].copy_from_slice(&fp[512..516]);
+    bytes[480..992].copy_from_slice(&fp[..512]);
 }
 
 #[cfg(any(target_arch = "riscv64", test))]
@@ -579,10 +604,12 @@ pub fn user_return(f: &mut Frame) {
             p.kill(128 + sig as i64);
             return;
         }
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         let bad_restorer = action[2] == 0 || action[2] >= dross_abi::USER_TOP;
         #[cfg(target_arch = "riscv64")]
         let bad_restorer = action[0] & 1 != 0;
+        #[cfg(target_arch = "aarch64")]
+        let bad_restorer = action[0] & 3 != 0;
         if action[0] < 4096 || action[0] >= dross_abi::USER_TOP || bad_restorer {
             p.kill(139);
             return;
@@ -616,25 +643,25 @@ pub fn user_return(f: &mut Frame) {
                 ),
             )
         };
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         let top = alt_top.unwrap_or_else(|| f.sp().saturating_sub(128));
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(not(target_arch = "x86_64"))]
         let top = alt_top.unwrap_or_else(|| f.sp());
-        let info = cfg!(target_arch = "riscv64") || action[1] & SA_SIGINFO != 0;
+        let info = !cfg!(target_arch = "x86_64") || action[1] & SA_SIGINFO != 0;
         let room = if info {
             SIGINFO_BYTES + UCONTEXT_BYTES
         } else {
             0
         } as u64;
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         let room = room + 24;
         let sp = match top.checked_sub(room) {
             Some(value) if value >= 4096 => {
-                #[cfg(not(target_arch = "riscv64"))]
+                #[cfg(target_arch = "x86_64")]
                 {
                     (value & !15) - 8
                 }
-                #[cfg(target_arch = "riscv64")]
+                #[cfg(not(target_arch = "x86_64"))]
                 {
                     value & !15
                 }
@@ -644,11 +671,16 @@ pub fn user_return(f: &mut Frame) {
                 return;
             }
         };
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         // Leave one padding word so the embedded FXSAVE image is 16-byte aligned.
         let (frame_info, restorer) = (sp + 16, action[2]);
         #[cfg(target_arch = "riscv64")]
         let (frame_info, restorer) = (sp, crate::cpu::SIGRETURN_ADDRESS);
+        #[cfg(target_arch = "aarch64")]
+        let (frame_info, restorer) = (
+            sp,
+            if action[1] & SA_RESTORER != 0 { action[2] } else { crate::cpu::SIGRETURN_ADDRESS },
+        );
         let frame_context = frame_info + SIGINFO_BYTES as u64;
         let fpu = match call.execution() {
             Ok(image) => image,
@@ -657,12 +689,14 @@ pub fn user_return(f: &mut Frame) {
                 return;
             }
         };
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(target_arch = "x86_64")]
         let mut fp = [0; 512];
         #[cfg(target_arch = "riscv64")]
         let mut fp = [0; 264];
+        #[cfg(target_arch = "aarch64")]
+        let mut fp = [0; 528];
         let wrote = (|| -> Result<(), Errno> {
-            #[cfg(not(target_arch = "riscv64"))]
+            #[cfg(target_arch = "x86_64")]
             write_u64(&p, sp, restorer)?;
             if info {
                 fpu.read_state(&mut fp).map_err(|_| EFAULT)?;
@@ -741,6 +775,31 @@ mod layout_tests {
         }
         assert_eq!(&bytes[688..692], &0x61u32.to_le_bytes());
         assert!(bytes[692..].iter().all(|byte| *byte == 0));
+    }
+    #[test]
+    fn aarch64_context_exposes_registers_and_a_tagged_fp_record() {
+        let mut bytes = [0; 4560];
+        let x = core::array::from_fn(|i| 0x1000 + i as u64);
+        let mut fp = [0; 528];
+        for (i, slot) in fp[..512].chunks_exact_mut(16).enumerate() {
+            slot[..8].copy_from_slice(&(0x2000 + i as u64).to_le_bytes());
+        }
+        fp[512..520].copy_from_slice(&0x400000u64.to_le_bytes());
+        fp[520..528].copy_from_slice(&0x10u64.to_le_bytes());
+        write_aarch64_context(&mut bytes, &x, [0x3000, 0x4000, 0x5000], 0x5678, &fp);
+        let word = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        assert_eq!(word(40), 0x5678);
+        assert_eq!(word(176), 0);
+        for i in 0..31 {
+            assert_eq!(word(184 + i * 8), x[i]);
+        }
+        assert_eq!((word(432), word(440), word(448)), (0x3000, 0x4000, 0x5000));
+        assert_eq!(word(464), 528 << 32 | 0x4650_8001);
+        // FPSR, then FPCR.
+        assert_eq!(word(472), 0x400000 << 32 | 0x10);
+        assert_eq!(word(480), 0x2000);
+        assert_eq!(word(480 + 31 * 16), 0x2000 + 31);
+        assert!(bytes[992..].iter().all(|byte| *byte == 0));
     }
     #[test]
     fn action_copy_preserves_mask_and_restorer_in_the_selected_abi() {

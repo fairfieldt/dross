@@ -35,7 +35,7 @@ def main():
     busybox = sources / 'busybox-1.37.0'
     dropbear = sources / 'dropbear-2026.94'
     alpine = HERE / 'vendor-cache' / f'alpine-minirootfs-3.24.3-{arch.name}.tar.gz'
-    required = [kernel / 'dross', *modules.values(), busybox / 'busybox_unstripped', busybox / 'busybox.links',
+    required = [out / 'kernel' / arch.kernel / 'release/dross', *modules.values(), busybox / 'busybox_unstripped', busybox / 'busybox.links',
                 busybox / 'LICENSE', dropbear / 'LICENSE', *(dropbear / n for n in ['dropbear','dropbearkey','dropbearconvert','dbclient']),
                 out / 'sigwait-check', out / 'test-hostkey', out / 'test-client', out / 'test-stranger', out / 'test-client.pub', out / 'dyntest',
                 out / 'libdrosstest.so', out / 'musl-COPYRIGHT', native / arch.linux / 'release/native-run', alpine]
@@ -55,7 +55,7 @@ def main():
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
         if arch.name == 'x86_64': copy(loader, stage / 'EFI/BOOT/BOOTX64.EFI')
-        copy(kernel / 'dross', stage / 'dross.elf')
+        copy(out / 'kernel' / arch.kernel / 'release/dross', stage / 'dross.elf')
         for name, path in modules.items(): copy(path, stage / 'modules' / name)
         (stage / 'modules/entropy.seed').write_bytes(os.urandom(32))
         with tarfile.open(stage / 'modules/rootfs.tar', 'w', format=tarfile.USTAR_FORMAT) as archive:

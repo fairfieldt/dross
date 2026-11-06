@@ -173,6 +173,8 @@ int main(int argc,char **argv) {
  check("Alpine's dynamically linked BusyBox",run("test \"$(/opt/alpine/bin/busybox sh -c 'x=$(/opt/alpine/bin/busybox echo 6); echo $((x*7))')\" = 42")==0);
 #if defined(__riscv)
  check("dynamic linker as a command",run("/lib/ld-musl-riscv64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
+#elif defined(__aarch64__)
+ check("dynamic linker as a command",run("/lib/ld-musl-aarch64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
 #else
  check("dynamic linker as a command",run("/lib/ld-musl-x86_64.so.1 --list /usr/bin/dyntest | grep -q libc.so")==0);
 #endif

@@ -228,7 +228,7 @@ pub(super) fn load(
         None => (prog.entry, 0),
     };
 
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         let restorer = Arc::new(Memory::anonymous_in(4096, false, false, p.account.clone())?);
         restorer.write(0, &crate::cpu::SIGRETURN_CODE)?;

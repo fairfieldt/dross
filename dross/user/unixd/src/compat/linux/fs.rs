@@ -1323,7 +1323,12 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
                     }
                     Ok(0)
                 }
-                3 => Ok(f.flags.load(Ordering::Relaxed) as u64),
+                3 => {
+                    let flags = f.flags.load(Ordering::Relaxed) as u64;
+                    #[cfg(target_arch = "aarch64")]
+                    let flags = super::syscall::open_flags(flags);
+                    Ok(flags)
+                }
                 1031 | 1032 => {
                     let Kind::Stream(pipe) = &f.kind else {
                         return Err(EBADF);
