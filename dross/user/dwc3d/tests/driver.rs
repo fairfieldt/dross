@@ -249,12 +249,36 @@ fn a_request_with_out_data_stalls_before_any_data_moves() {
 }
 
 #[test]
+fn a_known_request_with_out_data_is_refused_without_taking_effect() {
+    let mut world = World::fresh();
+    world.reset_bus();
+    world.set_address(5).unwrap();
+    assert_eq!(world.control([0x00, 9, 1, 0, 0, 0, 2, 0]), Err(HostError::Stall));
+    assert_eq!(world.control([0x80, 8, 0, 0, 0, 0, 1, 0]).unwrap(), [0]);
+    assert_eq!(world.control([0x00, 5, 6, 0, 0, 0, 2, 0]), Err(HostError::Stall));
+    assert_eq!(world.get_descriptor(1, 0, 18).unwrap().len(), 18);
+}
+
+#[test]
+fn a_late_completion_on_ep0_is_not_taken_for_a_new_setup() {
+    let mut world = enumerated();
+    world.get_descriptor(1, 0, 18).unwrap();
+    world.hw().late_control_completion(EP0_OUT);
+    world.hw().late_control_completion(EP0_IN);
+    world.turn();
+    assert!(!world.hw().endpoint_active(EP0_IN), "it replayed the last request");
+    assert_eq!(world.get_descriptor(2, 0, 9).unwrap().len(), 9);
+}
+
+#[test]
 fn a_new_setup_aborts_a_data_stage_the_host_never_read() {
     let mut world = enumerated();
     world.send_setup([0x80, 6, 0, 2, 0, 0, 255, 0]).unwrap();
     world.turn();
-    // The host starts over. The controller finishes the unsent stage with SETUP_PENDING.
+    // The host starts over. The controller finishes the unsent stage with SETUP_PENDING, and Linux answers with a stall.
+    let before = world.hw().commands.len();
     assert_eq!(world.get_descriptor(1, 0, 18).unwrap().len(), 18);
+    assert!(world.hw().commands[before..].contains(&(EP0_OUT as u8, DEPCMD_SETSTALL)));
     assert_eq!(world.get_descriptor(2, 0, 255).unwrap().len(), 80);
 }
 
@@ -527,6 +551,44 @@ fn a_disconnect_mid_transfer_reports_the_link_and_re_enumeration_works() {
     world.turn();
     assert_eq!(links(&world.netd_take()), [UP]);
     let frame = pattern(1514, 4);
+    world.send_frame(&frame, Ending::ZeroLengthPacket).unwrap();
+    assert_eq!(world.netd_frames(), [frame.clone()]);
+    world.netd_send(&frame);
+    assert_eq!(world.receive_frame().unwrap(), frame);
+}
+
+#[test]
+fn a_frame_finishing_as_the_data_interface_reopens_is_dropped_cleanly() {
+    let mut world = enumerated();
+    world.netd_take();
+    // Its TRB comes back in the same batch of events as the request that resets the ring, which still holds what the device wrote.
+    assert_eq!(world.hw().out_token(9, BULK_OUT, &pattern(100, 1)), Token::Ack);
+    world.hw().setup(9, [0x01, 11, 1, 0, 1, 0, 0, 0]);
+    assert_eq!(world.next_control_token(EP0_IN, fake::ControlStage::Status), Ok(Token::Ack));
+    world.turn();
+    assert_eq!(world.netd_frames(), Vec::<Vec<u8>>::new());
+    let frame = pattern(200, 2);
+    world.send_frame(&frame, Ending::ZeroLengthPacket).unwrap();
+    assert_eq!(world.netd_frames(), [frame]);
+}
+
+#[test]
+fn netd_sees_no_frame_after_the_link_goes_down() {
+    let mut world = enumerated();
+    world.netd_take();
+    world.netd_send(&pattern(100, 1));
+    world.turn();
+    // Both directions finish a frame and the host leaves, all before the driver's next look.
+    assert_eq!(world.hw().out_token(9, BULK_OUT, &pattern(100, 2)), Token::Ack);
+    assert!(matches!(world.hw().in_token(9, BULK_IN), Token::Data(_)));
+    world.hw().disconnect();
+    world.turn();
+    assert_eq!(world.netd_take(), [Got::Link(DOWN)]);
+    world.hw().attach();
+    world.enumerate().unwrap();
+    world.turn();
+    assert_eq!(links(&world.netd_take()), [UP]);
+    let frame = pattern(300, 3);
     world.send_frame(&frame, Ending::ZeroLengthPacket).unwrap();
     assert_eq!(world.netd_frames(), [frame.clone()]);
     world.netd_send(&frame);
@@ -896,7 +958,7 @@ fn it_takes_over_a_controller_the_bootloader_left_running() {
     assert_eq!(world.receive_frame().unwrap(), frame);
 }
 
-/// The whole order of a full init, through `qcom`'s steps on the same fake: no core register before its clocks, no soft reset before the PHY.
+/// A full init's whole order, through `qcom`'s steps on the same fake: no core register before its clocks, no soft reset before the PHY.
 #[test]
 fn a_full_init_follows_power_up_attach_phy_start() {
     use dwc3d::qcom::{self, Clock, Rail, Reset, Soc};

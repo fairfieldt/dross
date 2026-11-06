@@ -170,8 +170,8 @@ impl Ecm {
         self.notify.start(hw, dma, TYPE_INTERRUPT, NOTIFY_PACKET, NOTIFY_INTERVAL)
     }
 
-    /// Alternate setting 1: the bulk endpoints start, every receive buffer is offered, and the host hears the link is up. macOS
-    /// shows the adapter as not connected without that notification.
+    /// Alternate setting 1: the bulk endpoints start, every receive buffer is offered, and the host hears the link is up. A forum
+    /// report says a Mac shows the adapter as not connected without that notification.
     pub fn open<B: Bus, D: DmaMemory>(&mut self, hw: &mut Controller<B>, dma: &D) -> Result<(), Error> {
         self.rx.start(hw, dma, TYPE_BULK, BULK_PACKET, 0)?;
         self.tx.start(hw, dma, TYPE_BULK, BULK_PACKET, 0)?;
@@ -292,6 +292,10 @@ impl Ecm {
     /// room, which leaves buffers unoffered and makes the controller NAK the host.
     pub fn receive<D: DmaMemory>(&mut self, dma: &D, out: &mut alloc::vec::Vec<u8>) -> Option<()> {
         out.clear();
+        // What finished before the interface closed goes with it, so netd sees no frame after the link goes down.
+        if !self.rx.active {
+            return None;
+        }
         let finished = self.rx.pop(dma)?;
         let length = layout::FRAME_BUFFER - finished.remaining as usize;
         // A full buffer has no short packet to end it, so the frame goes on into the next.

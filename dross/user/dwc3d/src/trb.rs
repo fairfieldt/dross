@@ -156,10 +156,11 @@ mod tests {
     use core::cell::RefCell;
     use dma_memory::SplitView;
 
-    /// Records the order of writes and flushes, which SplitView can't see.
+    /// Records the order of writes and flushes, which SplitView can't see, and the control word a device could read after each.
     struct Recorder {
         memory: SplitView,
         log: RefCell<Vec<(&'static str, usize, usize)>>,
+        controls: RefCell<Vec<u32>>,
     }
     impl DmaMemory for Recorder {
         fn device_address(&self) -> u64 {
@@ -177,7 +178,10 @@ mod tests {
         }
         fn flush(&self, offset: usize, length: usize) {
             self.log.borrow_mut().push(("flush", offset, length));
-            self.memory.flush(offset, length)
+            self.memory.flush(offset, length);
+            let mut control = [0; 4];
+            self.memory.device_read(76, &mut control);
+            self.controls.borrow_mut().push(u32::from_le_bytes(control));
         }
         fn invalidate(&self, offset: usize, length: usize) {
             self.memory.invalidate(offset, length)
@@ -186,9 +190,10 @@ mod tests {
 
     #[test]
     fn hwo_reaches_the_device_after_the_rest_of_the_trb() {
-        let dma = Recorder { memory: SplitView::new(0x1000, 256), log: RefCell::new(Vec::new()) };
+        let dma = Recorder { memory: SplitView::new(0x1000, 256), log: RefCell::new(Vec::new()), controls: RefCell::new(Vec::new()) };
         publish(&dma, 64, Trb { pointer: 0x1234_5678_9abc, size: 512, control: NORMAL | IOC });
         assert_eq!(*dma.log.borrow(), [("write", 64, 16), ("flush", 64, 16), ("write", 76, 4), ("flush", 76, 4)]);
+        assert_eq!(*dma.controls.borrow(), [NORMAL | IOC, NORMAL | IOC | HWO]);
         let mut seen = [0; 16];
         dma.memory.device_read(64, &mut seen);
         let trb = Trb::from_bytes(seen);

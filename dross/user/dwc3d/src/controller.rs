@@ -71,10 +71,6 @@ impl<B: Bus> Controller<B> {
         Ok(controller)
     }
 
-    pub fn bus(&mut self) -> &mut B {
-        &mut self.bus
-    }
-
     /// Soft-resets the core and programs everything up to the point of enabling EP0. Works on a stopped or a fresh controller.
     pub fn initialize(&mut self, events_at: u64) -> Result<(), Error> {
         // Device mode first, so the reset is the one Linux does last, when it connects.

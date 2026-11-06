@@ -106,7 +106,8 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
     /// Finds the controller and stops it if it's running. Power and clocks must already be on, whoever turned them on. The
     /// caller then brings up the PHY, if that's needed, and calls `start`.
     pub fn attach(bus: B, dma: D, identity: Identity) -> Result<Driver<B, D>, Error> {
-        assert!(dma.len() >= layout::BYTES);
+        // Linux's event buffer always starts on a page, being its own allocation. Nothing says it must; nothing has tried otherwise.
+        assert!(dma.len() >= layout::BYTES && dma.device_address() % 4096 == 0);
         Ok(Driver {
             hw: Controller::attach(bus)?,
             dma,
@@ -155,15 +156,6 @@ impl<B: Bus, D: DmaMemory> Driver<B, D> {
         self.hw.shut_down()
     }
 
-    pub fn bus(&mut self) -> &mut B {
-        self.hw.bus()
-    }
-    pub fn dma(&self) -> &D {
-        &self.dma
-    }
-    pub fn identity(&self) -> &Identity {
-        &self.identity
-    }
     pub fn counters(&self) -> Counters {
         self.ecm.counters
     }

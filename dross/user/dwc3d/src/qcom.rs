@@ -200,8 +200,8 @@ const RCG_CMD_ROOT_OFF: u32 = 1 << 31;
 const RCG_CFG_OFFSET: u32 = 4;
 const RCG_CFG_MASK: u32 = 1 << 20 | 3 << 12 | 7 << 8 | 0x1f;
 const RCG_TIMEOUT_US: u64 = 500;
-/// The tree asks for 150 MHz, which isn't in Linux's table, so `qcom_find_freq` rounds up to GPLL0 / 3: 200 MHz. U-Boot picks 133.33 MHz
-/// instead, and both are reported to work at high speed.
+/// The tree asks for 150 MHz, which isn't in Linux's table, so `qcom_find_freq` rounds up to GPLL0 / 3: 200 MHz. U-Boot picks
+/// 133.33 MHz instead, and both are reported to work at high speed.
 const MASTER_CFG: u32 = 1 << 8 | (2 * 3 - 1);
 /// 19.2 MHz from CXO, not divided.
 const MOCK_UTMI_CFG: u32 = 1;

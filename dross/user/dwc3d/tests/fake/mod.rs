@@ -249,6 +249,8 @@ pub struct Fake {
     address: u32,
     pub on_bus: bool,
     pending_setup: Option<[u8; 8]>,
+    /// A bus reset has happened and no SETUP has come since.
+    reset_since_setup: bool,
     three_stage: bool,
     pub nak_count: u64,
     /// Every endpoint command, for tests of order.
@@ -305,6 +307,7 @@ impl Fake {
             address: 0,
             on_bus: false,
             pending_setup: None,
+            reset_since_setup: false,
             three_stage: false,
             nak_count: 0,
             commands: Vec::new(),
@@ -799,6 +802,7 @@ impl Fake {
     pub fn bus_reset(&mut self) {
         self.on_bus = true;
         self.pending_setup = None;
+        self.reset_since_setup = true;
         self.data_config_started = false;
         self.emit_device(DEVICE_RESET, 0);
         self.emit_device(DEVICE_CONNECT_DONE, 0);
@@ -824,6 +828,11 @@ impl Fake {
         self.emit_endpoint(ep, EVENT_XFERINPROGRESS, STATUS_IOC as u32);
     }
 
+    /// The same on a control endpoint, for a TRB that a stall and restart has since replaced.
+    pub fn late_control_completion(&mut self, ep: usize) {
+        self.emit_endpoint(ep, EVENT_XFERCOMPLETE, STATUS_IOC as u32);
+    }
+
     /// A link state other than U3 in a suspend event, such as early suspend.
     pub fn emit_suspend_state(&mut self, state: u32) {
         self.emit_device(DEVICE_SUSPEND, state);
@@ -847,6 +856,10 @@ impl Fake {
     pub fn setup(&mut self, address: u32, bytes: [u8; 8]) -> Token {
         if !self.answers(address) {
             return Token::Silence;
+        }
+        // "From SNPS databook section 8.1.2, the EP0 should be in setup phase", per Linux's reset handler.
+        if std::mem::take(&mut self.reset_since_setup) && !self.setup_trb_armed() {
+            violation!("a SETUP after a USB reset, with EP0 not back in its setup phase");
         }
         let was_data = [EP0_IN, EP0_OUT]
             .into_iter()
