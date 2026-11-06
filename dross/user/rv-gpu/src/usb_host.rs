@@ -114,10 +114,14 @@ impl UsbHost {
     let info=Info{bdf,vendor:id as u16,device:(id>>16)as u16,class:0x0c0330,..Default::default()};
     let view=unsafe{Mmio::from_mapping(m.memory,m.base,m.len as usize)};
     let space=unsafe{DmaSpace::trusted_physical(authority)};
-    let native=unsafe{Native::start_with_storage(info,view,space,irq,||{
+    let enable=||{
         for &(bridge,old) in &ancestors {host.write16(bridge,4,old|6).unwrap();}
         host.write16(bdf,4,command|6|0x400).unwrap();
-    },seat,width,height,storage)};
+    };
+    let native=unsafe{if storage {
+        Native::start_storage(info,view,space,irq,enable,seat,width,height)
+    }else{Native::start(info,view,space,irq,enable,seat,width,height)}};
+
     Self{native:Some(native),host,dbi,_config:config,_mmio:m,target,authority,bdf,command,cap,control,saved_msi,bridges:ancestors}
     }
     pub fn storage_geometry(&self)->Option<(u32,u64)>{self.native.as_ref().unwrap().storage_geometry()}
