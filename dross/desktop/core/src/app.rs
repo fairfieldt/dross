@@ -143,7 +143,11 @@ impl Trash {
         } else {
             Some(input)
         };
-        self.paint(widget_input, env);
+        // Widgets take input while painting. A key for the terminal needs no such
+        // pass; the frame it dirties paints it.
+        if widget_input.is_some() {
+            self.paint(widget_input, env);
+        }
         self.dirty = true;
         if self.shell.exited {
             self.closed = true;
