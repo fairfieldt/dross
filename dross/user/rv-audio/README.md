@@ -22,7 +22,7 @@ capabilities, connection lists, pin sense, and ATI speaker-allocation state.
 It enumerates available digital 48 kHz stereo16 routes without enabling any
 converter, pin or stream. AMD's older HDMI codecs use vendor sink descriptors
 rather than standard ELD. Zero allocation or missing graphics audio setup does
-not establish whether the attached sink supports sound. The current test makes
+not establish whether the attached sink supports sound. This read-only probe makes
 no audible-output claim and writes no AFMT or display registers.
 
 A pure CTA revision3 parser checks a complete extension's checksum, block bounds,
@@ -46,7 +46,7 @@ cargo build --release --target x86_64-unknown-none -p audiod --features native -
 Host tests cover response matching, unsolicited replies, timeout/overrun poison,
 producer wrap, malformed command rejection, read-only digital topology, bounded
 cycle handling, inherited PCM capabilities, CTA SAD validation and BAR sizing.
-These checks and cross-builds do not establish physical controller compatibility.
+These host checks are separate from the physical acceptance recorded below.
 The existing x86 analogue output policy and public service protocol are retained.
 
 Register facts follow Intel HDA1.0a, the existing audiod core, upstream Linux
@@ -65,8 +65,9 @@ unchanged.
 
 The playback method is explicitly unsafe until a platform backend has configured
 the matching Radeon AFMT/encoder, 48 kHz clocks/N/CTS and stereo audio infoframes,
-and the attached sink's validated EDID supports this format. The current probe
-does not call playback, and no AFMT setup or audible-output claim is present.
+and the attached sink's validated EDID supports this format. The read-only probe
+does not call playback; the separate tone image uses the GPU owner's reversible
+DCE4 AFMT/HDMI backend.
 
 The separate `rv-audio-tone` acceptance image uses the GPU owner's retained
 HDMI context. It configures AFMT and the HDA route/BDL with RUN clear, prints
@@ -88,5 +89,47 @@ AR_riscv64gc_unknown_none_elf=/opt/homebrew/opt/llvm/bin/llvm-ar \
     -p rv-audio --bin rv-audio-tone
 ```
 
-Controller progress and packet readback do not establish audible HDMI output.
-Physical capture/FFT of this exact quiet clip is the remaining acceptance check.
+## Physical acceptance and capture limits
+
+The Unmatched/Cedar read-only probe identified HDA `1002:aa68`, GCAP `1001`,
+codec `1002aa01` revision `00100200`, and digital route pin 3 to converter 2.
+Controller reset, BME-off verification, DMA reclamation and successful System
+halt passed. Evidence: `results/rv64/cedar-20261105/native-audio-1.*`.
+
+One explicit quiet-tone boot reported finite HDA completion of the 12,000-frame
+clip, stopped/reclaimed HDA, restored AFMT and DVI mode, and halted successfully. The attached HDMI-to-USB
+sink's actual EDID selected **1920x1080 at 148.5 MHz**. At that clock, the source
+programs 48 kHz ACR `N=6144, CTS=148500` and DTO0 phase 96000 / module 148500,
+wallclock ratio 2; the nominal ratios yield 48 kHz and 24 MHz respectively.
+These calculations are not an independent hardware clock measurement.
+
+The tested Image SHA256 was
+`13401d69de80a9338403b44240a4fb6020cf1c98cb2c030adbd988804bd98aa8`.
+Boot, capture and teardown evidence is archived as
+`results/rv64/cedar-20261105/native-audio-tone-1.*`.
+The stimulus was exactly one 250 ms clip, source peak at most 256/32768
+(about -42 dBFS), with 10 ms fades; there were no automatic repeats.
+
+The digital recording establishes transmission of the generated stereo data:
+inside intact 512-frame buffer interiors, fits are near 440 Hz left and 660 Hz
+right. The six central buffer interiors explain approximately 99.4–99.7% of
+variance at those frequencies with a smooth gain envelope. However, the
+recording has phase discontinuities at 512-frame boundaries, matching skipped
+whole buffers. A 4096-frame window crossing these discontinuities has a misleading
+maximum near 471 Hz. Six seconds of recorded samples took about 21 seconds wall
+time, and the non-DC tone interval is far shorter than 250 ms. **Continuous capture
+quality is unvalidated, and the loss location is not established**; the WAV alone
+cannot assign it to AVFoundation, USB/capture hardware or the native HDMI path.
+There is no bit-perfect, precision-rate or audible-quality claim.
+
+The offline audit, exact commands, input hashes, reconstructed source PCM and
+numerical fits are preserved in the ignored archive
+`results/rv64/audio-offline-20261105/` in the storage worktree. No hardware access
+or replay was used for that analysis.
+
+After this happy-path hardware image, source failure handling was hardened:
+an unproven HDA stop retains display ownership and suppresses both explicit
+rollback and Framebuffer Drop; failed HDMI setup gates packets but retains its
+snapshot until HDA quiescence/BME-off permits rollback. Host tests cover these
+failure contracts. This documentation update does not claim a new hardware
+execution of those corrected failure paths.
