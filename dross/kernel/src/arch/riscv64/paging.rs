@@ -304,6 +304,9 @@ impl AddressSpace {
     }
     pub fn unmap(&self, addr: u64, len: u64) -> Result<(), Error> {
         let mut g = self.inner.lock();
+        self.unmap_locked(&mut g, addr, len)
+    }
+    fn unmap_locked(&self, g: &mut Inner, addr: u64, len: u64) -> Result<(), Error> {
         let m = g.mappings.get(&addr).ok_or(Error::NotFound)?;
         if m.len != len {
             return Err(Error::InvalidArgs);
@@ -314,16 +317,17 @@ impl AddressSpace {
                 *slot = 0;
             }
         }
-        self.prune(&mut g);
+        self.prune(g);
         g.mappings.remove(&addr);
         Ok(())
     }
     pub fn release_stack(&self, base: u64, len: u64, m: &Arc<Memory>) {
-        if self
-            .lookup(base)
-            .is_some_and(|(held, _)| Arc::ptr_eq(&held, m))
+        let mut g = self.inner.lock();
+        if g.mappings
+            .get(&base)
+            .is_some_and(|held| held.len == len && Arc::ptr_eq(&held.mem, m))
         {
-            let _ = self.unmap(base, len);
+            let _ = self.unmap_locked(&mut g, base, len);
         }
     }
     pub fn lookup_mapping(&self, addr: u64) -> Option<(Arc<Memory>, u64, u64, u64)> {
@@ -360,7 +364,10 @@ impl AddressSpace {
                 .range(..=at)
                 .next_back()
                 .ok_or(Error::InvalidArgs)?;
-            if at >= s + m.len || m.flags & if write { vm::WRITE } else { vm::READ } == 0 {
+            if at >= s + m.len
+                || m.mem.uncached()
+                || m.flags & if write { vm::WRITE } else { vm::READ } == 0
+            {
                 return Err(Error::InvalidArgs);
             }
             at = (s + m.len).min(end);

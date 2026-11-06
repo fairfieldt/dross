@@ -61,8 +61,8 @@ PREBUILT=1 SMP=2 TIMEOUT=240 ./run-qemu.sh
 ```
 
 The initial all-debug harness run exceeded its 120-second limit during the
-selftest workload. Its partial log is retained alongside the successful release
-run. It is not counted as a pass or used to claim a performance improvement.
+selftest workload. Its partial console log is no longer available; the successful release
+console is archived. It is not counted as a pass or used to claim a performance improvement.
 The x86 boot regression preceded the final import cleanup; the final x86 check
 and release rebuild also passed. No Linux runtime compatibility expansion was
 attempted.
