@@ -11,6 +11,7 @@ pub struct Manager {
     /// Replaces what the lease says, for a network whose router isn't the way out.
     gateway: Option<[u8; 4]>,
     applied: Option<Ipv4Settings>,
+    link: bool,
 }
 fn entropy() -> u64 {
     let mut bytes = [0; 8];
@@ -20,7 +21,7 @@ fn entropy() -> u64 {
 }
 impl Manager {
     pub fn new(mac: [u8; 6], gateway: Option<[u8; 4]>, renew_after_seconds: Option<u32>) -> Self {
-        Self { client: Client::new(mac, renew_after_seconds), gateway, applied: None }
+        Self { client: Client::new(mac, renew_after_seconds), gateway, applied: None, link: false }
     }
     pub fn is_bound(&self) -> bool {
         self.client.is_bound()
@@ -78,7 +79,11 @@ impl Manager {
     /// Timers and link changes.
     pub fn poll(&mut self, engine: &mut Engine, nic: &mut Ethernet) -> Result<(), dross_rt::Error> {
         let now = sys::clock();
-        self.client.set_link(nic.info.link.up, now, entropy());
+        // This runs on every pass of the service: no system call unless there's something to do.
+        if nic.info.link.up != self.link {
+            self.link = nic.info.link.up;
+            self.client.set_link(self.link, now, entropy());
+        }
         while self.client.deadline() <= now {
             let (event, frame) = self.client.poll(now, entropy());
             self.apply(event, engine);

@@ -55,6 +55,26 @@ fn run_boot(boot: &Bootstrap) -> i32 {
         return 2;
     }
     let result = run(&mut gem, boot);
+    if result.is_err() {
+        println!(
+            "rv-net: at stop ncr={:x} ncfgr={:x} nsr={:x} tsr={:x} rsr={:x} isr={:x} tbqp={:x} rbqp={:x}",
+            gem.hardware().read(rv_net::reg::NCR),
+            gem.hardware().read(rv_net::reg::NCFGR),
+            gem.hardware().read(rv_net::reg::NSR),
+            gem.hardware().read(rv_net::reg::TSR),
+            gem.hardware().read(rv_net::reg::RSR),
+            gem.hardware().read(rv_net::reg::ISR),
+            gem.hardware().read(rv_net::reg::TBQP),
+            gem.hardware().read(rv_net::reg::RBQP),
+        );
+        let (head, tail, count) = gem.tx_positions();
+        println!(
+            "rv-net: tx head={head} tail={tail} count={count} tail-ctrl={:x} since-ms={} base={:x}",
+            gem.hardware().load(rv_net::TX_DESC + tail * 8 + 4),
+            0,
+            gem.hardware().physical(),
+        );
+    }
     let (resource, overrun) = (
         gem.hardware().read(rv_net::reg::RX_RESOURCE_ERRORS),
         gem.hardware().read(rv_net::reg::RX_OVERRUNS),
@@ -77,6 +97,23 @@ fn run_boot(boot: &Bootstrap) -> i32 {
             1
         }
     }
+}
+const STATS_MS: u64 = 5000;
+/// Counters the hardware keeps, which clear when read.
+fn stats(gem: &Gem<Native>) {
+    let hw = gem.hardware();
+    println!(
+        "rv-net: tx={} rx={} no-descriptor={} overrun={} pause-rx={} pause-tx={} tsr={:x} rsr={:x} queued={}",
+        gem.transmitted,
+        gem.received,
+        hw.read(rv_net::reg::RX_RESOURCE_ERRORS),
+        hw.read(rv_net::reg::RX_OVERRUNS),
+        hw.read(0x164),
+        hw.read(0x114),
+        hw.read(rv_net::reg::TSR),
+        hw.read(rv_net::reg::RSR),
+        gem.pending_transmit(),
+    );
 }
 /// What the driver sleeps on: its interrupt and its channel.
 struct Wake {
@@ -163,6 +200,7 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
     let mut buffer = [0; MAX_PACKET];
     let mut frame = [0; 1514];
     let mut next_link = 0;
+    let mut next_stats = sys::after_ms(STATS_MS);
     let mut announcement = ip
         .zip(peer)
         .map(|(ip, peer)| diagnostic::arp_request(gem.identity.mac, ip, peer));
@@ -179,6 +217,10 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
                     Err(_) => return Err(rv_net::Error::DmaFault),
                 }
             }
+        }
+        if sys::clock() >= next_stats {
+            next_stats = sys::after_ms(STATS_MS);
+            stats(gem);
         }
         if sys::clock() >= next_link {
             let changed = gem.update_link()?;

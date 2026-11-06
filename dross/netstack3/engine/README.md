@@ -24,8 +24,11 @@ receive packets during a bounded startup wait while the link is up; a duplicate
 leaves it false. A service may start for local sockets while the link is down.
 Link-up repeats Ethernet DAD; local loopback remains enabled.
 `ipv6_dad_failed()` is a sticky diagnostic for core-reported duplicate-address
-or ongoing conflicts. The engine does not learn configuration from router advertisements, SLAAC or
-DHCP. IPv6 requires a configured MTU of at least 1,280 bytes. Interface 1 is
+or ongoing conflicts on addresses configured here. Router advertisements add
+addresses and routes, at most 8 and 16; `discovered_ipv6_addresses()` lists those
+usable now. `set_ipv4` changes or removes the IPv4 address at any time, which is how
+a DHCP client applies a lease; `without_address` starts with loopback only.
+Sockets using an address that has gone fail with no route. IPv6 requires a configured MTU of at least 1,280 bytes. Interface 1 is
 Ethernet and interface 2 is loopback. Link-local endpoints require scope 1;
 non-link-local endpoints require scope 0. IPv4-mapped IPv6 and multicast socket
 endpoints are unsupported in this interface. ICMPv6 and NDP still pass through

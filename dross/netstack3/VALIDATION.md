@@ -107,7 +107,7 @@ family. Dual-stack mode can therefore retain 2,048 tuple entries. Neighbor state
 and internal packet retention also have independent per-family bounds and can
 still exhaust the finite worker heap. This is not a complete graceful-OOM or
 per-client quota guarantee. IPv6 multicast application sockets, IP fragmentation,
-RA/SLAAC/DHCP configuration, DNSSEC validation and automatic service recovery are
+DNSSEC validation and automatic service recovery are
 outside this implementation.
 
 ## Initial IPv4/TCP service integration, 2026-11-03
