@@ -981,7 +981,8 @@ impl<B: Backend> Ui<B> {
                 .as_ref()
                 .is_some_and(|w| w.wants_tab())
         });
-        if key == Key::Tab && !wants_tab {
+        // Ctrl-Tab always moves on, so that the keyboard can leave what takes Tab for itself.
+        if key == Key::Tab && (!wants_tab || mods.has(Mods::CTRL)) {
             self.move_focus(mods.has(Mods::SHIFT));
             return;
         }
@@ -1247,6 +1248,10 @@ fn focusable(tree: &Tree, index: u32) -> bool {
             .is_some_and(|w| w.focusable())
 }
 
+fn tab_only(tree: &Tree, index: u32) -> bool {
+    tree.nodes[index as usize].widget.as_ref().is_some_and(|w| w.tab_only())
+}
+
 /// The first control that can take focus in what's nearest around this one.
 fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
     let mut at = tree.nodes[index as usize].parent;
@@ -1255,7 +1260,7 @@ fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
         if usable(tree, index) {
             collect_focusable(tree, index, &mut order);
         }
-        if let Some(first) = order.first() {
+        if let Some(first) = order.iter().find(|o| !tab_only(tree, **o)) {
             return Some(*first);
         }
         at = tree.nodes[index as usize].parent;
@@ -1265,7 +1270,7 @@ fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
 
 fn focus_ancestor(tree: &Tree, mut index: u32) -> Option<u32> {
     loop {
-        if focusable(tree, index) {
+        if focusable(tree, index) && !tab_only(tree, index) {
             return Some(index);
         }
         index = tree.nodes[index as usize].parent?;

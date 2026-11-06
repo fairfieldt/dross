@@ -10,3 +10,5 @@ replace_prompt = {{Replace {$name}?}}
 cancel = {{Cancel}}
 shortcut = {{Cmd+{$key}}}
 shortcut_shift = {{Cmd+Shift+{$key}}}
+left_margin = {{Left margin}}
+right_margin = {{Right margin}}

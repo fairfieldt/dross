@@ -4,8 +4,8 @@ use oscar_text::TextSystem;
 use oscar_ui::{
     Action, Event, Headless, Info, Input, Key, Mods, Rect, Role, Ui, UiOptions,
     widgets::{
-        Button, Checkbox, Column, Icon, IconView, Image, MenuBar, MenuButton, MenuEntry, MenuItem, Picture, Row, Select,
-        Stack, ToolButton, primary_shift_shortcut, primary_shortcut,
+        Button, Checkbox, Column, Icon, IconView, Image, Label, MenuBar, MenuButton, MenuEntry, MenuItem, Picture, Row,
+        Ruler, Select, Split, Stack, TextArea, ToolButton, primary_shift_shortcut, primary_shortcut,
     },
 };
 use oscar_ui_gallery::{HEIGHT, WIDTH, m};
@@ -980,4 +980,282 @@ fn a_tool_buttons_picture_mirrors_only_if_flagged() {
     assert_eq!(pixel(&ui, info.rect.x + 18, info.rect.y + 3), ink);
     let info = ui.describe().into_iter().find(|i| i.id == fixed).unwrap();
     assert_eq!(pixel(&ui, info.rect.x + 3, info.rect.y + 3), ink);
+}
+
+/// A split filling a window: Save on one side and File name's field on the other.
+fn sidebar(locale: &str, split: Split) -> (Ui<Headless>, oscar_ui::Id<Split>, oscar_ui::Id<Button>, oscar_ui::Id<TextArea>) {
+    let mut ui = open(locale);
+    let root = ui.root();
+    let id = ui.add(root, split.label(m::notes()));
+    ui.set_flex(id, 1);
+    let first = ui.add(id, Button::new(m::save()));
+    let second = ui.add(id, TextArea::document().label(m::name()));
+    ui.frame().unwrap();
+    (ui, id, first, second)
+}
+fn rect_of(ui: &mut Ui<Headless>, id: impl Into<oscar_ui::AnyId>) -> Rect {
+    let id = id.into();
+    ui.describe().into_iter().find(|i| i.id == id).unwrap().rect
+}
+fn drag(ui: &mut Ui<Headless>, from: (i32, i32), to: (i32, i32)) {
+    ui.frame().unwrap();
+    release(ui, from.0, from.1);
+    press(ui, from.0, from.1);
+    ui.input(Input::Pointer { x: to.0, y: to.1, down: true });
+    release(ui, to.0, to.1);
+}
+
+#[test]
+fn a_side_by_side_split_starts_where_its_told() {
+    let (mut ui, id, first, second) = sidebar("en", Split::side_by_side(150));
+    let (a, b) = (rect_of(&mut ui, first), rect_of(&mut ui, second));
+    assert_eq!((a.x, a.w, a.h), (0, 150, HEIGHT));
+    assert_eq!(b.x, 156, "past the bar");
+    assert_eq!(b.w, WIDTH - 156);
+    assert_eq!(b.h, HEIGHT);
+    assert_eq!(ui.get(id).unwrap().position(), 150);
+    let info = ui.find(Role::Splitter, "Notes").unwrap();
+    assert_eq!(info.value, "150");
+}
+
+#[test]
+fn a_side_by_side_split_mirrors() {
+    let (mut ui, id, first, second) = sidebar("ar", Split::side_by_side(150));
+    let (a, b) = (rect_of(&mut ui, first), rect_of(&mut ui, second));
+    assert_eq!(a.x as u32 + a.w, WIDTH, "the first child is on the right");
+    assert_eq!(a.w, 150);
+    assert_eq!(b.x, 0);
+    assert_eq!(b.w, WIDTH - 156);
+    // Dragging left widens it.
+    let bar = (WIDTH as i32 - 153, 100);
+    drag(&mut ui, bar, (bar.0 - 30, 100));
+    assert_eq!(ui.get(id).unwrap().position(), 180);
+    // So does the Left key.
+    ui.focus(id);
+    key(&mut ui, Key::Left);
+    assert_eq!(ui.get(id).unwrap().position(), 196);
+    key(&mut ui, Key::Right);
+    assert_eq!(ui.get(id).unwrap().position(), 180);
+    ui.frame().unwrap();
+    assert_eq!(rect_of(&mut ui, first).w, 180);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn dragging_a_splits_bar_moves_it_within_its_limits_and_says_so() {
+    let (mut ui, id, first, second) = sidebar("en", Split::side_by_side(150).limits(100, 250));
+    drag(&mut ui, (153, 100), (203, 100));
+    assert_eq!(ui.get(id).unwrap().position(), 200);
+    assert!(drain(&mut ui).contains(&Event::Changed(id.into())));
+    assert_eq!(ui.find(Role::Splitter, "Notes").unwrap().value, "200");
+    assert_eq!((rect_of(&mut ui, first).w, rect_of(&mut ui, second).x), (200, 206));
+    drag(&mut ui, (203, 100), (400, 100));
+    assert_eq!(ui.get(id).unwrap().position(), 250, "no more than the most");
+    drag(&mut ui, (253, 100), (10, 100));
+    assert_eq!(ui.get(id).unwrap().position(), 100, "no less than the least");
+    drain(&mut ui);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn a_split_keeps_room_for_its_other_side_when_the_window_narrows() {
+    let (mut ui, id, _, second) = sidebar("en", Split::side_by_side(300));
+    ui.backend_mut().pending.push_back(oscar_ui::BackendEvent::Resize { width: 200, height: 200 });
+    drain(&mut ui);
+    let position = ui.get(id).unwrap().position();
+    assert_eq!(position, 200 - 6 - 48, "what's shown is what it says");
+    assert_eq!(rect_of(&mut ui, second).w, 48);
+    // It goes back where the user put it when the room does.
+    ui.backend_mut().pending.push_back(oscar_ui::BackendEvent::Resize { width: 480, height: 200 });
+    drain(&mut ui);
+    assert_eq!(ui.get(id).unwrap().position(), 300);
+}
+
+#[test]
+fn a_program_can_set_a_splits_position_and_hears_nothing() {
+    let (mut ui, id, first, _) = sidebar("en", Split::side_by_side(150).limits(100, 250));
+    ui.update(id, |s, _| s.set_position(220));
+    ui.frame().unwrap();
+    assert_eq!(rect_of(&mut ui, first).w, 220);
+    assert_eq!(drain(&mut ui), []);
+    ui.update(id, |s, _| s.set_position(900));
+    assert_eq!(ui.get(id).unwrap().position(), 250);
+    ui.invoke(id.into(), Action::SetValue("120".into()));
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    assert_eq!(ui.get(id).unwrap().position(), 120);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn tab_reaches_a_splits_bar_and_the_arrow_keys_move_it() {
+    let (mut ui, id, first, _) = sidebar("en", Split::side_by_side(150));
+    let before = ui.canvas().pixels().to_vec();
+    key(&mut ui, Key::Tab);
+    assert!(ui.find(Role::Splitter, "Notes").unwrap().focused);
+    ui.frame().unwrap();
+    assert_ne!(before, ui.canvas().pixels(), "it shows it has focus");
+    key(&mut ui, Key::Right);
+    assert_eq!(ui.get(id).unwrap().position(), 166);
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    assert_eq!(rect_of(&mut ui, first).w, 166);
+    key(&mut ui, Key::Left);
+    key(&mut ui, Key::Left);
+    assert_eq!(ui.get(id).unwrap().position(), 134);
+    // The other way along isn't its business.
+    key(&mut ui, Key::Up);
+    assert_eq!(ui.get(id).unwrap().position(), 134);
+    assert!(drain(&mut ui).contains(&Event::UnhandledKey { key: Key::Up, mods: Mods::default() }));
+}
+
+#[test]
+fn a_stacked_split_moves_with_up_and_down() {
+    let (mut ui, id, first, second) = sidebar("en", Split::new(100));
+    assert_eq!(rect_of(&mut ui, second).h, 100);
+    ui.focus(id);
+    key(&mut ui, Key::Up);
+    assert_eq!(ui.get(id).unwrap().position(), 116, "the lower one grows");
+    key(&mut ui, Key::Down);
+    key(&mut ui, Key::Down);
+    assert_eq!(ui.get(id).unwrap().position(), 84);
+    assert_eq!(rect_of(&mut ui, second).h, 84);
+    assert_eq!(rect_of(&mut ui, first).h, HEIGHT - 84 - 6);
+    key(&mut ui, Key::Left);
+    assert_eq!(ui.get(id).unwrap().position(), 84);
+    // With the lower one hidden, there's no bar to reach.
+    ui.update(id, |s, _| s.show_lower(false));
+    ui.frame().unwrap();
+    assert!(!ui.describe().into_iter().find(|i| i.id == id).unwrap().focused);
+}
+
+#[test]
+fn pressing_a_splits_bar_or_what_is_in_it_leaves_the_keyboard_where_it_was() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let id = ui.add(root, Split::side_by_side(150));
+    ui.set_flex(id, 1);
+    let side = ui.add(id, Label::new(m::notes()));
+    let field = ui.add(id, TextArea::document().label(m::name()));
+    ui.focus(field);
+    ui.frame().unwrap();
+    let focused = |ui: &mut Ui<Headless>| ui.find(Role::TextField, "File name").unwrap().focused;
+    drag(&mut ui, (153, 100), (170, 100));
+    assert_eq!(ui.get(id).unwrap().position(), 167);
+    assert!(focused(&mut ui), "after dragging the bar");
+    let rect = rect_of(&mut ui, side);
+    click_center(&mut ui, rect);
+    assert!(focused(&mut ui), "after a click on a label inside");
+    key(&mut ui, Key::Character('x'));
+    assert_eq!(ui.get(field).unwrap().text(), "x");
+}
+
+#[test]
+fn focus_doesnt_land_on_a_splits_bar_when_what_had_it_goes() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let id = ui.add(root, Split::side_by_side(150));
+    ui.set_flex(id, 1);
+    let left = ui.add(id, Stack::new());
+    let doomed = ui.add(left, Button::new(m::save()));
+    ui.add(left, Column::new());
+    let right = ui.add(id, Button::new(m::cancel()));
+    ui.focus(doomed);
+    ui.update(left, |s, _| s.show(1));
+    ui.frame().unwrap();
+    let info = ui.describe().into_iter().find(|i| i.focused).expect("something has focus");
+    assert_eq!(info.id, right);
+}
+
+#[test]
+fn control_tab_leaves_what_takes_tab_for_itself() {
+    #[derive(Default)]
+    struct TakesTab;
+    impl oscar_ui::Widget for TakesTab {
+        fn measure(&mut self, _cx: &mut oscar_ui::Cx, _proposal: oscar_ui::Proposal) -> oscar_ui::Size {
+            oscar_ui::Size { width: 20, height: 20 }
+        }
+        fn focusable(&self) -> bool {
+            true
+        }
+        fn wants_tab(&self) -> bool {
+            true
+        }
+    }
+    let mut ui = open("en");
+    let root = ui.root();
+    let takes = ui.add(root, TakesTab);
+    let next = ui.add(root, Button::new(m::save()));
+    ui.focus(takes);
+    key(&mut ui, Key::Tab);
+    assert_eq!(ui.describe().into_iter().find(|i| i.focused).unwrap().id, takes, "Tab stays");
+    ui.input(Input::Key { key: Key::Tab, mods: Mods(Mods::CTRL) });
+    assert_eq!(ui.describe().into_iter().find(|i| i.focused).unwrap().id, next, "Ctrl-Tab goes");
+}
+
+/// A ruler eight inches of 80 pixels across, with an inch of margin each side.
+fn ruler() -> (Ui<Headless>, oscar_ui::Id<Ruler>) {
+    let mut ui = open("en");
+    let root = ui.root();
+    let id = ui.add(root, Ruler::new(m::notes(), 80));
+    ui.update(id, |r, _| r.set_page(0, 480, 80, 80));
+    ui.frame().unwrap();
+    (ui, id)
+}
+
+#[test]
+fn a_rulers_markers_move_from_the_keyboard() {
+    let (mut ui, id) = ruler();
+    let names = |ui: &mut Ui<Headless>| ui.find(Role::Group, "Notes").unwrap().items;
+    assert_eq!(names(&mut ui)[0].name, "Left margin");
+    assert_eq!(names(&mut ui)[1].name, "Right margin");
+    assert_eq!(names(&mut ui)[0].role, Role::Slider);
+    assert_eq!(names(&mut ui)[0].value, "80");
+    key(&mut ui, Key::Tab);
+    assert!(ui.find(Role::Group, "Notes").unwrap().focused);
+    let before = ui.canvas().pixels().to_vec();
+    ui.frame().unwrap();
+    assert_ne!(before, ui.canvas().pixels());
+
+    // A tick is an eighth of an inch. The left marker moving right makes its margin bigger.
+    assert!(names(&mut ui)[0].state.selected);
+    key(&mut ui, Key::Right);
+    assert_eq!(ui.get(id).unwrap().margins(), (90, 80));
+    assert_eq!(drain(&mut ui), [Event::Changed(id.into())]);
+    key(&mut ui, Key::Left);
+    key(&mut ui, Key::Left);
+    assert_eq!(ui.get(id).unwrap().margins(), (70, 80));
+
+    // Down goes to the other marker, whose margin grows moving left.
+    key(&mut ui, Key::Down);
+    assert!(names(&mut ui)[1].state.selected);
+    key(&mut ui, Key::Left);
+    assert_eq!(ui.get(id).unwrap().margins(), (70, 90));
+    assert_eq!(names(&mut ui)[1].value, "90");
+    key(&mut ui, Key::Right);
+    assert_eq!(ui.get(id).unwrap().margins(), (70, 80));
+    key(&mut ui, Key::Up);
+    assert!(names(&mut ui)[0].state.selected);
+
+    // It leaves at least an inch of text, and no margin goes below nothing.
+    for _ in 0..100 {
+        key(&mut ui, Key::Right);
+    }
+    assert_eq!(ui.get(id).unwrap().margins(), (480 - 80 - 80, 80));
+    for _ in 0..100 {
+        key(&mut ui, Key::Left);
+    }
+    assert_eq!(ui.get(id).unwrap().margins(), (0, 80));
+    drain(&mut ui);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+}
+
+#[test]
+fn pressing_a_ruler_leaves_the_keyboard_where_it_was() {
+    let (mut ui, id) = ruler();
+    let root = ui.root();
+    let field = ui.add(root, TextArea::field().label(m::name()));
+    ui.focus(field);
+    ui.frame().unwrap();
+    drag(&mut ui, (80, 10), (120, 10));
+    assert_eq!(ui.get(id).unwrap().margins().0, 120);
+    assert!(ui.find(Role::TextField, "File name").unwrap().focused);
 }

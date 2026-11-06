@@ -1467,3 +1467,24 @@ fn a_word_with_no_suggestions_says_so_on_a_line_that_cant_be_chosen() {
     let line = menu.items.iter().find(|i| i.name == "No Suggestions");
     assert!(line.is_some_and(|l| !l.enabled), "{:?}", menu.items);
 }
+
+#[test]
+fn the_keyboard_reaches_the_ruler_and_moves_the_margins_with_ctrl_tab() {
+    let mut world = World::new();
+    world.type_text("text");
+    let ruler = |world: &mut World| world.ui.find(Role::Group, "Ruler").unwrap();
+    assert!(!ruler(&mut world).focused);
+    for _ in 0..4 {
+        if ruler(&mut world).focused {
+            break;
+        }
+        world.press(Key::Tab, Mods::CTRL);
+    }
+    assert!(ruler(&mut world).focused);
+    for _ in 0..2 {
+        world.press(Key::Right, 0);
+    }
+    assert!(world.app.text().contains("left: 1.25in"), "{}", world.app.text());
+    assert!(ruler(&mut world).focused, "it keeps the keyboard");
+    assert_eq!(world.app.text().matches("text").count(), 1);
+}
