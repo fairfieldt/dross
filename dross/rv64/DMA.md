@@ -10,7 +10,7 @@ Linux RISC-V selects ARCH_DMA_DEFAULT_COHERENT and OF device setup uses that
 default when no contrary property exists. This is a platform-specific inference
 from hardware topology and the upstream operating-system contract, to be
 checked with physical DMA acceptance. It is not inferred from the PCIe flag.
-Other platforms receive no grant.
+QEMU virt's `pci-host-ecam-generic` host gets the same grant under the same conditions. Other platforms receive no grant.
 `DMA_DOMAIN_CREATE` continues to fail when no IOMMU backend exists.
 
 ALLOCATE returns a non-executable memory handle and physical/bus address.

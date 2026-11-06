@@ -100,6 +100,7 @@ Use the same runner with these additional images and required markers:
 | `rv-net-stack` | `dross-rv64-rv-net-stack.Image` | `rv-net-stack: physical GEM, OETH, Netstack3, external TCP client and account/DMA reclamation PASS` |
 | `rv-storage` | `dross-rv64-rv-storage.Image` | `rv-storage: SPI stopped PASS` |
 | `rv-board` | `dross-rv64-rv-board.Image` | `rv-board: I2C stopped and restored PASS` |
+| `rv-nvme` | `dross-rv64-rv-nvme.Image` | `rv-nvme: read-only: programs exited well, bus master off, child account charge 0 PASS` |
 
 `rv-gpu` is silent: it does not start HDMI audio. Avoid `rv-audio-tone` during
 routine regressions; its explicitly selected acceptance clip is still only
