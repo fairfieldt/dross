@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""USB hotplug under QEMU KVM: keyboards, mice and hubs leave and come back through QEMU's monitor, on root ports and
+behind hubs, while usbd's own accounting must return to where it started and input must work again.
+
+Build with INIT_CONF=linux/qemu-usb-hotplug.conf ./build.sh, then:
+  linux/usb-hotplug-test.py ESP_DIR LOG [--cycles N]
+"""
+import argparse, os, re, socket, subprocess, sys, tempfile, time
+
+ap = argparse.ArgumentParser()
+ap.add_argument('esp')
+ap.add_argument('log')
+ap.add_argument('--cycles', type=int, default=30)
+args = ap.parse_args()
+
+FIRMWARE = next(d for d in ('/usr/share/OVMF', '/usr/share/qemu') if os.path.exists(d + '/OVMF_CODE_4M.fd') or os.path.exists(d + '/OVMF_CODE.fd'))
+code = FIRMWARE + ('/OVMF_CODE_4M.fd' if os.path.exists(FIRMWARE + '/OVMF_CODE_4M.fd') else '/OVMF_CODE.fd')
+vars_source = code.replace('CODE', 'VARS')
+open(args.log, 'w').close()
+work = tempfile.mkdtemp(prefix='usb-hotplug-', dir=os.path.dirname(os.path.abspath(args.log)))
+monitor = work + '/monitor.sock'
+subprocess.check_call(['cp', vars_source, work + '/vars.fd'])
+qemu = subprocess.Popen(
+    ['qemu-system-x86_64', '-device', 'intel-iommu,intremap=off', '-machine', 'q35,i8042=off', '-accel', 'kvm',
+     '-cpu', 'IvyBridge,+x2apic', '-smp', '4', '-m', '2G',
+     '-device', 'qemu-xhci,id=xhci',
+     '-device', 'usb-kbd,bus=xhci.0,port=1,id=rootkbd,usb_version=1',
+     '-device', 'usb-hub,bus=xhci.0,port=2,id=hub',
+     '-device', 'usb-mouse,bus=xhci.0,port=2.1,id=hubmouse',
+     '-device', 'usb-kbd,bus=xhci.0,port=2.2,id=hubkbd,usb_version=1',
+     '-monitor', f'unix:{monitor},server,nowait',
+     '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
+     '-drive', f'if=pflash,format=raw,file={work}/vars.fd',
+     '-drive', f'format=raw,file=fat:rw:{args.esp}',
+     '-serial', f'file:{args.log}', '-display', 'none', '-no-reboot', '-net', 'none'])
+offset = 0
+
+
+def text():
+    return open(args.log, errors='replace').read()
+
+
+def fail(why):
+    print('FAIL:', why)
+    print(''.join(text()[offset:].splitlines(True)[-30:]))
+    qemu.kill()
+    sys.exit(1)
+
+
+def until(what, pattern, seconds=30, start=None):
+    """Waits for `pattern` in the log after `start`; returns the match."""
+    end = time.time() + seconds
+    while time.time() < end:
+        if qemu.poll() is not None:
+            fail(f'QEMU exited waiting for {what}')
+        found = re.compile(pattern).search(text(), start if start is not None else offset)
+        if found:
+            return found
+        time.sleep(0.05)
+    fail(f'timed out waiting for {what}')
+
+
+def hmp(command):
+    s.sendall(command.encode() + b'\n')
+    time.sleep(0.2)
+    reply = s.recv(65536).decode(errors='replace')
+    if 'rror' in reply:
+        fail(f'monitor: {command}: {reply}')
+
+
+def usage():
+    """The driver's last accounting line, as numbers."""
+    lines = re.findall(r'USB usage: (\d+) devices, (\d+) input endpoints, (\d+) hubs, (\d+) DMA buffers, (\d+) bytes', text())
+    return tuple(map(int, lines[-1])) if lines else None
+
+
+def mark():
+    global offset
+    offset = len(text())
+
+
+def replug(name, add, ready, check):
+    """One device away and back: the accounting drops when it leaves and returns; `check` proves it works."""
+    before = usage()
+    mark()
+    hmp(f'device_del {name}')
+    until(f'{name} removed', r'USB slot \d+: removed')
+    until(f'{name} usage', r'USB usage')
+    gone = usage()
+    if gone[3] >= before[3]:
+        fail(f'{name}: DMA buffers {before[3]} -> {gone[3]} on removal')
+    mark()
+    hmp(f'device_add {add}')
+    until(f'{name} ready', ready)
+    until(f'{name} usage', r'USB usage')
+    if usage() != before:
+        fail(f'{name}: usage {usage()} after replug, was {before}')
+    check()
+
+
+def key():
+    mark()
+    hmp('sendkey a')
+    until('a key report', r'key a')
+
+
+def mouse():
+    mark()
+    hmp('mouse_move 3 2')
+    until('a mouse report', r'mouse dx')
+
+
+until('boot', r'input ready', 180)
+s = socket.socket(socket.AF_UNIX)
+s.connect(monitor)
+time.sleep(0.5)
+s.recv(65536)
+# Removal is the first thing that prints an accounting line.
+hmp('device_add usb-mouse,bus=xhci.0,port=3,id=extra')
+until('first usage line', r'USB usage')
+start = usage()
+print('baseline', start)
+
+for cycle in range(args.cycles):
+    mark()
+    replug('rootkbd', 'usb-kbd,bus=xhci.0,port=1,id=rootkbd,usb_version=1', r'keyboard ready', key)
+    replug('hubkbd', 'usb-kbd,bus=xhci.0,port=2.2,id=hubkbd,usb_version=1', r'keyboard ready', key)
+    replug('hubmouse', 'usb-mouse,bus=xhci.0,port=2.1,id=hubmouse', r'mouse ready', mouse)
+    replug('extra', 'usb-mouse,bus=xhci.0,port=3,id=extra', r'mouse ready', mouse)
+    # A nested hub leaves with a device behind it, children before the hub.
+    mark()
+    hmp('device_add usb-hub,bus=xhci.0,port=4,id=hub2')
+    until('second hub', r'hub route')
+    until('its usage', r'USB usage')
+    hubbed = usage()
+    mark()
+    hmp('device_add usb-kbd,bus=xhci.0,port=4.1,id=hub2kbd,usb_version=1')
+    until('keyboard behind it', r'keyboard ready')
+    until('its usage', r'USB usage')
+    key()
+    mark()
+    hmp('device_del hub2')
+    until('tree removal', r'USB usage[^\n]*\n(?:.*\n)*?.*USB usage', 30)
+    if usage() != start:
+        fail(f'usage {usage()} after removing the hub tree, wanted {start}')
+    if usage() != start:
+        fail(f'cycle {cycle}: usage {usage()}, wanted {start}')
+    print(f'cycle {cycle} ok', usage(), flush=True)
+
+if 'panic' in text():
+    fail('panic in the log')
+print(f'PASS: {args.cycles} cycles, usage back to {usage()}')
+qemu.kill()

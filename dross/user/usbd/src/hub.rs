@@ -29,6 +29,7 @@ pub(crate) struct Pipe {
     scratch: DmaBuffer,
     errors: u8,
     /// wHubCharacteristics' power switching mode: 1 is per port.
+    #[cfg_attr(not(target_arch="riscv64"),allow(dead_code))]
     pub(crate) power_switching: u8,
 }
 
@@ -39,6 +40,7 @@ impl Pipe {
     pub(crate) fn slot(&self) -> u8 {
         self.slot
     }
+    #[cfg(target_arch="riscv64")]
     pub(crate) fn scratch_view(&self) -> DmaBuffer {
         self.scratch.view()
     }

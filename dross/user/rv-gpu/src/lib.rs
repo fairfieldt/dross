@@ -678,6 +678,13 @@ fn run_inner(
         sys::channel_read(channel, &mut initial, &mut handles, dross_rt::FOREVER).unwrap();
     assert_eq!((n, nh), (16, 4));
     let boot = Bootstrap::read(channel).unwrap();
+    if mode==Probe::Hotplug {
+        // USB alone: this test doesn't depend on the GPU or what firmware made of it.
+        let mut input=UsbHost::start_storage(&boot,None,1600,1200);
+        hotplug::acceptance(&mut input);
+        input.stop();
+        sys::system_exit(handles[1],0)
+    }
     let framebuffer = if boot.value("platform") == Some("fu740-pcie") {
         Some(probe(&boot))
     } else {
@@ -687,9 +694,8 @@ fn run_inner(
     if mode!=Probe::Graphics && framebuffer.is_some() {
         usb::test(&boot);
         println!("rv-platform: SPI clock {:?}, GEM clock {:?}, MAC {:?}",boot.value_u64("spi0-hz"),boot.value_u64("gem-pclk-hz"),boot.value("mac"));
-        let mut input=if matches!(mode,Probe::Storage|Probe::Hotplug) {UsbHost::start_storage(&boot,None,1600,1200)}else{UsbHost::start(&boot,None,1600,1200)};
+        let mut input=if mode==Probe::Storage {UsbHost::start_storage(&boot,None,1600,1200)}else{UsbHost::start(&boot,None,1600,1200)};
         if mode==Probe::Storage {storage::acceptance(&mut input);}
-        if mode==Probe::Hotplug {hotplug::acceptance(&mut input);}
         let end=sys::after_ms(2000);
         while sys::clock()<end {input.poll();input.wait(sys::after_ms(10));}
         input.stop();

@@ -51,6 +51,7 @@ const STS_NOT_READY: u32 = 1 << 11;
 const PORT_CONNECTED: u32 = 1;
 const PORT_ENABLED: u32 = 1 << 1;
 const PORT_RESET: u32 = 1 << 4;
+#[cfg(target_arch="riscv64")]
 const PORT_POWER: u32 = 1 << 9;
 const PORT_CONNECT_CHANGE: u32 = 1 << 17;
 const PORT_RESET_CHANGE: u32 = 1 << 21;
