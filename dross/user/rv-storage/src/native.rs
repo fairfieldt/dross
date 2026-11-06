@@ -70,6 +70,35 @@ impl Spi {
         dross_rt::io::device_fence();
     }
 }
+impl Spi {
+    /// Keeps the 8-entry FIFOs moving instead of waiting out each byte, and reads
+    /// the clock only every few hundred register polls: on this board it costs a
+    /// trap to the SBI firmware. `results/rv64-sd-rtc-20261106/`
+    fn burst(&mut self, len: usize, tx: impl Fn(usize) -> u8, mut rx: impl FnMut(usize, u8), end: u64) -> sd::Result<()> {
+        if self.failed || self.stopped || self.inflight { return Err(sd::Error::Controller); }
+        let (mut sent, mut got, mut polls) = (0, 0, 0u32);
+        while got < len {
+            // RX first: each frame popped makes TX room, so TX can't be full here for long.
+            if got < sent {
+                let v = self.read(0x4c);
+                if v & 0x8000_0000 == 0 { rx(got, v as u8); got += 1; polls = 0; continue; }
+            }
+            if sent < len && sent - got < 8 {
+                self.write(0x48, tx(sent) as u32);
+                sent += 1;
+                self.inflight = true;
+                continue;
+            }
+            polls += 1;
+            if polls >= 256 {
+                polls = 0;
+                if self.expired(end) { self.failed = true; return Err(sd::Error::Timeout); }
+            }
+        }
+        self.inflight = false;
+        Ok(())
+    }
+}
 impl Bus for Spi {
     fn deadline(&self, ms: u64) -> u64 { sys::after_ms(ms) }
     fn expired(&self, end: u64) -> bool { sys::clock() >= end }
@@ -96,14 +125,25 @@ impl Bus for Spi {
             if self.expired(end) { self.failed = true; return Err(sd::Error::Timeout); }
         }
     }
+    fn send(&mut self, data: &[u8], end: u64) -> sd::Result<()> { self.burst(data.len(), |i| data[i], |_, _| {}, end) }
+    fn receive(&mut self, out: &mut [u8], end: u64) -> sd::Result<()> {
+        let out = out.as_mut_ptr_range();
+        let len = out.end as usize - out.start as usize;
+        // burst's closures run one at a time.
+        self.burst(len, |_| 0xff, |i, v| unsafe { out.start.add(i).write(v) }, end)
+    }
     fn shutdown(&mut self) -> sd::Result<()> {
         if self.stopped { return Ok(()); }
         self.write(0x70, 0);
         self.write(0x18, 3);
         let end = self.deadline(10);
-        while self.inflight {
-            if self.read(0x4c) & 0x8000_0000 == 0 { self.inflight = false; break; }
-            if self.expired(end) { self.stopped = true; return Err(sd::Error::Timeout); }
+        // After a failed transfer, up to 8 frames remain. A frame coming back
+        // shows the shifter isn't stuck; the window outlasts them at any clock used.
+        if self.inflight {
+            let mut moved = false;
+            while !self.expired(end) { moved |= self.read(0x4c) & 0x8000_0000 == 0; }
+            if !moved { self.stopped = true; return Err(sd::Error::Timeout); }
+            self.inflight = false;
         }
         // Restore only after the matching RX byte proves the shifter is idle.
         for (i, &reg) in SAVED.iter().enumerate().filter(|&(_, &reg)| reg != 0x18) { self.write(reg, self.saved[i]); }
