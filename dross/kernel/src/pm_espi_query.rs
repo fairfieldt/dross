@@ -291,6 +291,9 @@ fn query_pair(
             0 => 0,
             COMMAND_DONE => COMMAND_DONE,
             v if v == COMMAND_DONE | (1 << 4) => v,
+            // Firmware's own command during resume sometimes also ends with a wait-state timeout. The fresh query
+            // below is what shows the target is well: results/deck-s3-probe-20261106.
+            v if v == COMMAND_DONE | (1 << 4) | (1 << 1) => v,
             _ => return Err(Error::HistoricalCommand),
         },
     };
@@ -821,7 +824,7 @@ mod tests {
     }
     #[test]
     fn only_explicit_firmware_wake_may_reclaim_known_completed_firmware_history() {
-        for flags in [0, COMMAND_DONE, COMMAND_DONE | 1 << 4] {
+        for flags in [0, COMMAND_DONE, COMMAND_DONE | 1 << 4, COMMAND_DONE | 1 << 4 | 1 << 1] {
             let mut f = Fake::boot();
             let (mut owner, _) = Owner::boot(&mut f).unwrap();
             f.registers[0x70 / 4] = flags;
