@@ -114,6 +114,7 @@ impl Thread {
     pub fn kill(self: &Arc<Self>) {
         self.killed.store(true, Ordering::Release);
         wake(self);
+        kick(self);
     }
 
     /// Called only after this thread has stopped executing on its stack. Handles
