@@ -177,8 +177,41 @@ uint32_t ext4_crc32(uint32_t crc, const void *buf, uint32_t size)
 	return crc32(crc, buf, size, crc32_tab);
 }
 
+#if defined(__x86_64__)
+/* SSE4.2's instruction, where there is one. Writes spend more time on checksums than on anything else. */
+static uint32_t crc32c_hardware(uint32_t crc, const void *buf, uint32_t size)
+{
+	const uint8_t *p = buf;
+	uint64_t state = crc;
+
+	for (; size >= 8; size -= 8, p += 8) {
+		uint64_t word;
+		__builtin_memcpy(&word, p, 8);
+		__asm__("crc32q %1, %0" : "+r"(state) : "rm"(word));
+	}
+	for (; size > 0; size--, p++)
+		__asm__("crc32b %1, %0" : "+r"(state) : "qm"(*p));
+	return (uint32_t)state;
+}
+
+static int crc32c_has_instruction(void)
+{
+	static int known;
+	if (!known) {
+		uint32_t eax = 1, ebx, ecx = 0, edx;
+		__asm__("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+		known = (ecx & (1u << 20)) ? 1 : -1;
+	}
+	return known > 0;
+}
+#endif
+
 uint32_t ext4_crc32c(uint32_t crc, const void *buf, uint32_t size)
 {
+#if defined(__x86_64__)
+	if (crc32c_has_instruction())
+		return crc32c_hardware(crc, buf, size);
+#endif
 	return crc32(crc, buf, size, crc32c_tab);
 }
 

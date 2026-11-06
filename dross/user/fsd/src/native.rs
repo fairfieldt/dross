@@ -224,7 +224,7 @@ impl Objects {
                 return Err(code::FAILED);
             }
             self.files.try_reserve(1).map_err(|_| code::LIMIT)?;
-            self.files.push((Client { ch: ours, fd, mapped: None }, write));
+            self.files.push((Client { ch: ours, fd, mapped: None, bit: 1 }, write));
             Ok(theirs)
         })();
         match opened {

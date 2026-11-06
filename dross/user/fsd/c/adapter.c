@@ -359,6 +359,7 @@ int oscar_readlink(const char *path,char *buf,size_t len,size_t *done) {int e=ex
 static ext4_dir dir;
 int oscar_dir_open(const char *path) {return ext4_dir_open(&dir,path);}
 const ext4_direntry *oscar_dir_next(void) {return ext4_dir_entry_next(&dir);}
+uint64_t oscar_dir_tell(void) {return dir.next_off;}
 int oscar_dir_close(void) {int e=ext4_dir_close(&dir);return e?e:io_error;}
 int oscar_setattr(const char *path,uint32_t mode,uint32_t uid,uint32_t gid) {
     if(io_error)return io_error;int e=0;

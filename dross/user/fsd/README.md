@@ -46,6 +46,11 @@ entries (results/dross/rwfs-20261103/tuning). Its allocation failures return err
 through the adapter. Other library
 metadata and journal allocations use fsd's existing bounded process heap.
 
+File data doesn't go through that cache: lwext4 reads it straight from the device. Below lwext4, every read and write
+of the disk passes through a second cache, of up to 1 GiB in 64 KiB chunks, taken as it is read and never given back
+(`src/cache.rs`). Writes update it, and nothing else writes to the volume, so it can't go stale. A compile's libraries are
+read from the disk once, and small reads along a file share one command.
+
 ## A root on an existing disk
 
 To make `/` a disk that already holds files, from Linux with the partition mounted: extract the root's
@@ -241,7 +246,7 @@ A mount serves other requests between the megabytes of a SNAPSHOT_ON or a MAP.
 
 | Operation | Request after op | Success reply after status |
 |---|---|---|
-| LIST (1) | `u64 cookie, path` | `u64 next_cookie`, entries; zero cookie ends enumeration |
+| LIST (1) | `u64 cookie, path` | `u64 next_cookie`, entries; zero cookie ends enumeration; removing an entry leaves a cookie good |
 | SNAPSHOT (2) | path | `u64 size`, one transferred read-only memory object |
 | SNAPSHOT_ON (17) | path, one transferred channel | none; SNAPSHOT's reply follows on that channel |
 | CREATE (3) | `u32 mode, uid, gid, path` | none |
@@ -295,7 +300,7 @@ It can't show that a physical disk or USB bridge honours SYNCHRONIZE CACHE, what
 during its write (writes are lost or kept whole, at the 512-byte blocks QEMU sends), or how a real Linux kernel, rather
 than e2fsck, reads the result. Removing either flush around the commit makes it fail.
 
-`linux/rwfs/lock-test.sh` checks fcntl locks between processes, and `linux/rwfs/sqlite-test.py` real SQLite: two writers in
+`linux/rwfs/dir-test.sh` checks that scanning a directory while it changes returns each other entry once, `linux/rwfs/lock-test.sh` fcntl locks between processes, and `linux/rwfs/sqlite-test.py` real SQLite: two writers in
 rollback and WAL modes, then power cuts during commits, every reported commit still there and integrity checks clean.
 `linux/rwfs/root-test.sh` checks ordinary tools as root over two boots, `linux/rwfs/map-test.sh` shared mappings between
 two processes over two boots, `linux/rwfs/large-map.sh` a large mapping with lookups beside it, and

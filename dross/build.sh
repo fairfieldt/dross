@@ -24,9 +24,6 @@ mkdir -p "$esp/EFI/BOOT"
 cp "target/x86_64-unknown-uefi/$PROFILE/dross-boot.efi" "$esp/EFI/BOOT/BOOTX64.EFI"
 cp "target/x86_64-unknown-none/$PROFILE/dross" "$esp/dross.elf"
 mkdir -p "$esp/modules"
-for m in init selftest pcid edutest usbd fsd serviced unixd; do
-    cp "target/x86_64-unknown-none/$PROFILE/$m" "$esp/modules/$m"
-done
 cp target/c-api-test/c-api-test "$esp/modules/c-api-test"
 # linux/rwfs/native-files-test.py's program, which it builds.
 [ -n "${FILETEST:-}" ] && cp "target/x86_64-unknown-none/$PROFILE/filetest" "$esp/modules/filetest"
@@ -39,6 +36,10 @@ cp desktop/fonts/*.ttf "$esp/modules/"
 if [ -d target/linux ]; then
     cp target/linux/* "$esp/modules/"
 fi
+# After those: unix/stage-hw.py leaves a unixd there, which may be older than what was just built.
+for m in init selftest pcid edutest usbd fsd serviced unixd; do
+    cp "target/x86_64-unknown-none/$PROFILE/$m" "$esp/modules/$m"
+done
 # What init starts (INIT_CONF, e.g. linux/qemu-init.conf for run-qemu.sh).
 if [ -n "${INIT_CONF:-}" ]; then
     cp "$INIT_CONF" "$esp/modules/init.conf"

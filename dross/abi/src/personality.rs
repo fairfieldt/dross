@@ -147,6 +147,9 @@ pub const HANDLE_FD: u64 = u64::MAX - 6;
 
 pub const PUBLISH: u64 = u64::MAX - 7;
 
+/// The machine is about to reset: every disk finishes. The reply comes when they have, or within 20 s.
+pub const UNMOUNT: u64 = u64::MAX - 8;
+
 /// PERSONALITY_NEXT's result: the message came from the kernel's forwarding path,
 /// so its pid, tid and context are the kernel's own. Nothing else can set this.
 pub const NEXT_FORWARDED: u64 = 1 << 63;

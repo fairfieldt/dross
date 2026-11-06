@@ -95,6 +95,7 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn oscar_dir_open(path: *const c_char) -> c_int;
     pub fn oscar_dir_next() -> *const DirEntry;
+    pub fn oscar_dir_tell() -> u64;
     pub fn oscar_dir_close() -> c_int;
 }
 /// Cache blocks live apart from the program's heap: the cache alone holds 32 MiB. The server calls this serially.

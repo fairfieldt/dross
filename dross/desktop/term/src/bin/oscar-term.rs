@@ -37,7 +37,7 @@ fn spawn_shell(shell: &str, cols: u16, rows: u16) -> Option<Shell> {
     let interactive = CString::new("-i").ok()?;
     let term = CString::new("TERM=xterm-256color").ok()?;
     let home = CString::new("HOME=/root").ok()?;
-    let path = CString::new("PATH=/usr/sbin:/usr/bin:/sbin:/bin").ok()?;
+    let path = CString::new("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin").ok()?;
     let environment = [
         term.as_ptr(),
         home.as_ptr(),

@@ -76,6 +76,28 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}
     if(!strcmp(argv[2],"sparse")){sparse_model(strtoul(argv[3],0,10));ok(oscar_unmount());return 0;}
     /* A file far larger than the journal: removing or shrinking it takes more transactions than one request can commit in a row. */
+    /* Blocks with holes between them can't share an extent, so the tree needs two levels of index. Cutting across a
+     * whole leaf changes an index block, in steps of CONFIG_MAX_TRUNCATE_SIZE, the later of which read it back. */
+    if(!strcmp(argv[2],"deep-write")){
+        const char *const names[]={"/deep","/cut"};static unsigned char b[4096];size_t n;uint64_t end;
+        for(int i=0;i<2;i++){
+            int fd;ok(oscar_create(names[i],0100644,0,0));ok(oscar_open(names[i],2,&fd));
+            for(uint64_t k=0;k<3000;k++){memset(b,(int)k,sizeof b);ok(oscar_fd_write(fd,2*k*4096,b,sizeof b,&n,&end));assert(n==sizeof b);if(k%64==0)ok(oscar_maintain());}
+            ok(oscar_close(fd));
+        }
+        ok(oscar_unmount());puts("deep trees: written");return 0;
+    }
+    if(!strcmp(argv[2],"deep-cut")){
+        int fd;ok(oscar_open("/cut",2,&fd));ok(oscar_fd_truncate(fd,2000*4096));ok(oscar_close(fd));
+        ok(oscar_remove("/deep",0));assert(!oscar_error());
+        ok(oscar_unmount());puts("deep trees: cut and removed");return 0;
+    }
+    if(!strcmp(argv[2],"deep-verify")){
+        unsigned char b[4096];size_t n;int fd;ok(oscar_open("/cut",2,&fd));
+        for(uint64_t k=0;k<1000;k++){ok(oscar_fd_read(fd,2*k*4096,b,sizeof b,&n));assert(n==sizeof b && b[0]==(unsigned char)k);}
+        ok(oscar_close(fd));ok(oscar_remove("/cut",0));assert(!oscar_error());
+        ok(oscar_unmount());puts("deep trees: what stayed reads back");return 0;
+    }
     if(!strcmp(argv[2],"huge")){
         size_t n;for(int round=0;round<2;round++){
             ok(oscar_create("/huge",0100644,0,0));ok(oscar_truncate("/huge",8ULL<<30));ok(oscar_write("/huge",8ULL<<30,"tail",4,&n));
