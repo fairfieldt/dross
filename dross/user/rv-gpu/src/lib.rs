@@ -7,6 +7,7 @@ use dross_rt::{Handle, bootstrap::Bootstrap, println, sys};
 use gpud_platform::{atom, cedar};
 use pcid::designware::{self, Host};
 mod scanout;
+mod usb;
 
 struct Mapping {
     memory: Handle,
@@ -516,6 +517,17 @@ pub struct BootResources {
 }
 /// Kernel bootstrap and hardware bring-up shared by the probe and desktop image.
 pub fn run(channel: Handle, after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32) -> i32 {
+    run_inner(channel, after, false)
+}
+/// Dedicated controller acceptance image; does not change the desktop's startup.
+pub fn run_usb(channel: Handle) -> i32 {
+    run_inner(channel, |_, _| 0, true)
+}
+fn run_inner(
+    channel: Handle,
+    after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32,
+    usb: bool,
+) -> i32 {
     let mut initial = [0u8; 32];
     let mut handles = [Handle(0); 8];
     let (n, nh) =
@@ -528,6 +540,9 @@ pub fn run(channel: Handle, after: impl FnOnce(Option<Framebuffer>, BootResource
         println!("rv-gpu: no FU740 PCIe host; probe skipped");
         None
     };
+    if usb && framebuffer.is_some() {
+        usb::test(&boot);
+    }
     let code = after(
         framebuffer,
         BootResources {

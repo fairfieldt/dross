@@ -316,6 +316,14 @@ successful child/account cleanup. Exact image identity is archived in
 `trusted-dma-manifest.json`. The x86 kernel cross-check and SMP2 audit boot
 passed. This checkpoint does not establish controller DMA operation.
 
+### First native xHCI DMA command
+
+`native-usb-noop-1.log` records a valid No Op completion from the physical
+ASMedia ASM1142 through coherent RAM, followed by controller halt, bus-master
+disable, explicit buffer reclamation and successful system halt. The exact
+image and manifest are archived. See [USB.md](USB.md) for bounds and commands.
+This is controller DMA acceptance; USB device operation remains unvalidated.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB
