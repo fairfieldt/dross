@@ -435,12 +435,12 @@ impl Todos {
                 if !todo.next_step.is_empty() {
                     row = row.detail(todo.next_step.clone());
                 }
-                ListEntry::custom(row, Some(Route::Todos { id: Some(todo.number.to_string()), create: false }))
+                ListEntry::of(row, Some(Route::Todos { id: Some(todo.number.to_string()), create: false }))
             })
             .collect();
         if rows.is_empty() {
             let word = if self.loaded { m::todos_none() } else { m::todos_loading() };
-            rows.push(ListEntry::custom(ListRow::message("no-todos", ui.intl().format(&word)), None));
+            rows.push(ListEntry::of(ListRow::message("no-todos", ui.intl().format(&word)), None));
         }
         rows
     }
@@ -782,7 +782,7 @@ impl Todos {
             News::Answer(Answer::Todos(list)) => {
                 self.todos = list.todos.clone();
                 self.loaded = true;
-                shared.relist = true;
+                shared.list_stale = true;
             }
             News::Answer(Answer::Todo(item)) => {
                 if core::mem::take(&mut self.creating) {
@@ -791,7 +791,7 @@ impl Todos {
                 if let Some(todo) = self.todos.iter_mut().find(|todo| todo.id == item.id) {
                     *todo = item.clone();
                 }
-                shared.relist = true;
+                shared.list_stale = true;
                 let wanted = self.wanted.as_ref().is_some_and(|wanted| *wanted == item.number.to_string() || *wanted == item.id);
                 if wanted {
                     self.say(ui, "");

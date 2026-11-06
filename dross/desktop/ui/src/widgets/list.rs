@@ -48,7 +48,7 @@ pub enum RowKind {
 pub enum Mark {
     Dot(u32),
     Icon(Icon, u32),
-    /// The room a dot takes, with nothing in it, so that a row without one lines up with those that have one.
+    /// Nothing, in the room of a dot, so that a title lines up with those that have one.
     NoDot,
 }
 
@@ -93,6 +93,8 @@ pub struct ListRow {
     /// Levels of indent.
     pub depth: u8,
     pub mark: Option<Mark>,
+    /// Leaves room for a chevron, so that a row lines up with the disclosures beside it.
+    pub chevron_room: bool,
     pub title: String,
     pub title_bold: bool,
     /// How many lines of the title show, the last cut short if there's more. 0 shows them all.
@@ -114,6 +116,7 @@ impl Default for ListRow {
             kind: RowKind::Item,
             depth: 0,
             mark: None,
+            chevron_room: false,
             title: String::new(),
             title_bold: false,
             title_lines: 1,
@@ -157,6 +160,10 @@ impl ListRow {
     }
     pub fn mark(mut self, mark: Mark) -> Self {
         self.mark = Some(mark);
+        self
+    }
+    pub fn chevron_room(mut self) -> Self {
+        self.chevron_room = true;
         self
     }
     pub fn bold(mut self) -> Self {
@@ -209,9 +216,13 @@ impl ListRow {
     fn indent(&self) -> u32 {
         PAD_X + (self.depth as u32).min(MOST_DEPTH) * INDENT
     }
+    /// The room before its mark for a chevron.
+    fn chevron_width(&self) -> u32 {
+        if self.chevron_room || matches!(self.kind, RowKind::Disclosure { .. }) { CHEVRON } else { 0 }
+    }
     /// The distance from the row's start edge to its text.
     fn lead(&self) -> u32 {
-        let chevron = if matches!(self.kind, RowKind::Disclosure { .. }) { CHEVRON } else { 0 };
+        let chevron = self.chevron_width();
         let mark = match self.mark {
             Some(Mark::Dot(_) | Mark::NoDot) => DOT + MARK_GAP,
             Some(Mark::Icon(..)) => ICON + MARK_GAP,
@@ -268,6 +279,7 @@ impl Laid {
 pub struct List {
     label: Option<Msg>,
     name: String,
+    role: Role,
     rows: Vec<Laid>,
     next_id: u64,
     /// The row selected: by key, so it comes back if a filter takes the row away and returns it.
@@ -279,6 +291,8 @@ pub struct List {
     reveal: Option<String>,
     /// The row last pressed, so that a double click only counts on the same row.
     pressed: Option<String>,
+    /// Whether the keyboard, not a press, last chose a row.
+    keyed: bool,
     /// What's been typed lately, unless letters are for the program.
     type_ahead: Option<TypeAhead>,
     /// What shows, in this control's heights.
@@ -298,6 +312,7 @@ impl List {
         Self {
             label: None,
             name: String::new(),
+            role: Role::List,
             rows: Vec::new(),
             next_id: 1,
             selected_key: None,
@@ -305,6 +320,7 @@ impl List {
             cursor: None,
             reveal: None,
             pressed: None,
+            keyed: false,
             type_ahead: Some(TypeAhead::default()),
             view: 0..0,
             width: 0,
@@ -325,6 +341,11 @@ impl List {
     /// Letters go to the program, for a window that uses them as shortcuts, instead of finding rows.
     pub fn without_type_ahead(mut self) -> Self {
         self.type_ahead = None;
+        self
+    }
+    /// Its rows are the window's parts, to go between: it says so to tests and assistive technology.
+    pub fn navigation(mut self) -> Self {
+        self.role = Role::Navigation;
         self
     }
 
@@ -421,6 +442,10 @@ impl List {
     }
     pub fn selected_key(&self) -> Option<&str> {
         self.selected.and_then(|at| self.key_of(at))
+    }
+    /// Whether the keyboard chose the row last chosen, so that it's still moving through the list.
+    pub fn chosen_by_key(&self) -> bool {
+        self.keyed
     }
     /// The key of the row at this index, as an event reports it.
     pub fn key_of(&self, row: usize) -> Option<&str> {
@@ -597,6 +622,7 @@ impl List {
         self.reveal = Some(row.key.clone());
         if row.selectable() {
             self.select_row(cx, at);
+            self.keyed = true;
         } else {
             self.cursor = Some(at);
         }
@@ -607,6 +633,7 @@ impl List {
         self.selected_key = Some(self.rows[at].row.key.clone());
         self.selected = Some(at);
         self.cursor = None;
+        self.keyed = false;
         let id = cx.id();
         cx.emit(Event::RowChosen(id, at));
     }
@@ -769,7 +796,7 @@ impl List {
             let inset = if self.rtl { CHEVRON as i32 - 11 } else { 2 };
             chevron(cx, at + inset, middle, open, self.rtl, over(theme.disabled_ink));
         }
-        let chevron_room = if matches!(row.kind, RowKind::Disclosure { .. }) { CHEVRON } else { 0 };
+        let chevron_room = row.chevron_width();
         match row.mark {
             Some(Mark::Dot(color)) => {
                 let x = self.mirror(row.indent() + chevron_room, DOT);
@@ -1125,7 +1152,7 @@ impl Widget for List {
             }
         });
         Semantics {
-            role: Role::List,
+            role: self.role,
             name: self.name.clone(),
             value: self.selected.and_then(|at| self.row(at)).map_or(String::new(), |row| row.title.clone()),
             items: items.collect(),

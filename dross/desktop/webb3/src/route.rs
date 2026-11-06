@@ -244,6 +244,12 @@ impl History {
         }
         self.at = self.visits.len() - 1;
     }
+    /// The place on show turned out to be another's, which takes its place.
+    pub fn replace(&mut self, route: Route) {
+        if let Some(visit) = self.visits.get_mut(self.at) {
+            *visit = route;
+        }
+    }
     pub fn back(&mut self) -> Option<Route> {
         self.at = self.at.checked_sub(1)?;
         self.visits.get(self.at).cloned()

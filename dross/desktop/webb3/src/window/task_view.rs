@@ -43,6 +43,7 @@ struct Sending {
 }
 
 pub(super) struct TaskPage {
+    page: Id<Column>,
     heading: Id<Label>,
     menu: Id<MenuButton>,
     meta: [Id<Label>; META_LABELS],
@@ -66,6 +67,8 @@ pub(super) struct TaskPage {
     stopping: Option<String>,
     /// Asking whether to delete a VM along with its task.
     archiving: Option<OpenDialog>,
+    /// It's showing Webb's chat, whose heading is its name.
+    webb_chat: bool,
 }
 
 /// Shows one or the other, in the same place.
@@ -189,6 +192,7 @@ impl TaskPage {
         let stop = ui.add(compose, Button::new(m::stop()));
         ui.set_visible(stop, false);
         Self {
+            page: task,
             heading,
             menu,
             meta,
@@ -207,12 +211,23 @@ impl TaskPage {
             stop_guard: None,
             stopping: None,
             archiving: None,
+            webb_chat: false,
         }
     }
 
     /// The task open here, shown or not.
     pub(super) fn open_id(&self) -> Option<&str> {
         self.view.open_id()
+    }
+
+    /// Whether the keyboard is in the conversation, which Super-F then finds in.
+    pub(super) fn has_keyboard<B: Backend>(&self, ui: &Ui<B>) -> bool {
+        ui.focus_within(self.page)
+    }
+
+    /// The task open here, once what it has said has come.
+    pub(super) fn ready_id(&self) -> Option<&str> {
+        self.view.ready_id()
     }
 
     pub(super) fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
@@ -359,6 +374,12 @@ impl TaskPage {
 
     /// What everyone hears.
     pub(super) fn news<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, news: &News) {
+        // The server tells of every task all the time, and most of them aren't this one.
+        if let News::Session(session) | News::Answer(Answer::Session(session)) = news
+            && Some(session.id.as_str()) != self.open_id()
+        {
+            return;
+        }
         self.view.news(ui, shared, news);
         self.take_restored(ui, shared);
         match news {
@@ -408,7 +429,18 @@ impl TaskPage {
         }
     }
 
+    /// Opens Webb's chat: its session, whose heading is Webb, showing what Settings says.
+    pub(super) fn open_webb<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str, item: Option<&str>) {
+        // Before what's asked to open it, so that it's answered first.
+        shared.want_webb_display();
+        self.open(ui, shared, id, item);
+        self.webb_chat = true;
+        self.view.is_webbs_thread(ui, shared);
+        self.update_open_task(ui, shared);
+    }
+
     pub(super) fn open<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str, item: Option<&str>) {
+        self.webb_chat = false;
         if self.open_id() == Some(id) {
             self.view.open(ui, shared, id, item);
             return;
@@ -425,11 +457,19 @@ impl TaskPage {
         ui.focus(self.input);
     }
 
+    /// Gives the keyboard to the message box.
+    pub(super) fn take_keyboard<B: Backend>(&self, ui: &mut Ui<B>) {
+        ui.focus(self.input);
+    }
+
     /// The open task's heading and what can be done to it.
     fn update_open_task<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        if self.open_id().is_none() {
+            return;
+        }
         self.view.session_changed(ui, shared);
         let session = self.view.session();
-        let label = session.map_or(String::new(), Session::label);
+        let label = if self.webb_chat { ui.intl().format(&m::webb_name()) } else { session.map_or(String::new(), Session::label) };
         let mut permissions = shared.permissions.iter().filter(|p| session.is_some_and(|s| s.id == p.session)).peekable();
         let asking = permissions.peek().is_some() && permissions.all(|p| !p.questions.is_empty());
         let meta = session.map(|session| meta_of(ui, session, asking));

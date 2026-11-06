@@ -414,9 +414,11 @@ fn choosing_a_row_goes_to_its_page() {
 }
 
 #[test]
-fn a_button_opens_the_section() {
+fn the_sidebar_opens_the_section() {
     let (mut ui, mut app) = opened();
-    click(&mut ui, "Settings");
+    ui.frame().unwrap();
+    let sidebar = ui.describe().into_iter().find(|info| info.role == Role::Navigation && info.items.iter().any(|item| item.name == "Settings")).unwrap();
+    ui.invoke(sidebar.id, Action::Choose(0));
     pump(&mut ui, &mut app);
     assert_eq!(selected_page(&mut ui).as_deref(), Some("Machines"));
 }
@@ -521,7 +523,7 @@ fn webb_a_failed_write_goes_back_to_what_the_server_has() {
 fn webb_a_settings_event_reloads_but_reading_webb_doesnt() {
     let (mut ui, mut app) = webb_loaded(json!({"internal": true}));
     assert_eq!(hear(&mut ui, &mut app, News::Settings("webb-display".into())), vec![api(&Api::WebbDisplay)]);
-    assert!(hear(&mut ui, &mut app, News::Settings("webb-read".into())).is_empty());
+    assert!(!hear(&mut ui, &mut app, News::Settings("webb-read".into())).contains(&api(&Api::WebbDisplay)));
 }
 
 #[test]
@@ -548,7 +550,7 @@ fn webb_a_new_connection_reloads() {
 #[test]
 fn nothing_asks_about_webbs_display_until_something_wants_it() {
     let (mut ui, mut app) = opened();
-    assert_eq!(hear(&mut ui, &mut app, News::Stale), vec![Request::Refresh(Default::default())]);
+    assert!(!hear(&mut ui, &mut app, News::Stale).contains(&api(&Api::WebbDisplay)));
     assert!(hear(&mut ui, &mut app, News::Settings("webb-display".into())).is_empty());
 }
 
@@ -1124,7 +1126,7 @@ fn devices_a_failed_load_stays_said_when_the_other_half_comes() {
 fn devices_reload_on_settings_only_while_showing() {
     let (mut ui, mut app) = devices_loaded(one_device(), quiet_settings());
     assert_eq!(hear(&mut ui, &mut app, News::Settings("notify".into())), vec![api(&Api::Devices), api(&Api::Notify)]);
-    assert!(hear(&mut ui, &mut app, News::Settings("webb-read".into())).is_empty());
+    assert!(!hear(&mut ui, &mut app, News::Settings("webb-read".into())).contains(&api(&Api::Devices)));
     go(&mut ui, &mut app, "#/settings/device");
     assert!(hear(&mut ui, &mut app, News::Settings("notify".into())).is_empty());
 }

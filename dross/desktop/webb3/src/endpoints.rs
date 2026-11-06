@@ -11,8 +11,8 @@ use crate::api::{
 use crate::rules::{Mode, TaskFilter};
 use serde_json::{Map, Value, json};
 
-/// How many tasks a list asks for.
-const LIST_LIMIT: usize = 200;
+/// How many tasks a list asks for. Fewer than this means there are no more.
+pub const LIST_LIMIT: usize = 200;
 
 /// A character for a query string or a path. Ids are `harness:id`, and a path may hold anything.
 pub(crate) fn encoded(text: &str) -> String {
@@ -96,6 +96,11 @@ pub fn sessions_path(filter: &TaskFilter) -> String {
         ("harness", Some(&filter.harness)),
         ("q", Some(filter.query.trim())),
     ])
+}
+
+/// What comes after what a list has, the oldest of which came in this order.
+fn sessions_before_path(filter: &TaskFilter, before: i64) -> String {
+    format!("{}&before={before}", sessions_path(filter))
 }
 
 /// What a message or a new task is made of.
@@ -216,6 +221,8 @@ pub enum Api {
 
     // Tasks.
     Sessions(TaskFilter),
+    /// More of a list: what comes after the task with this order.
+    SessionsBefore { filter: TaskFilter, before: i64 },
     /// The tasks under one: `GET /api/sessions?parent=`.
     Children(String),
     Session(String),
@@ -315,6 +322,7 @@ pub enum Api {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     Sessions(Vec<Session>),
+    MoreSessions(Vec<Session>),
     Children { parent: String, sessions: Vec<Session> },
     Session(Session),
     Commands { session: String, commands: Vec<Command> },
@@ -339,6 +347,10 @@ pub enum Answer {
     WebbUnread(Option<WebbUnread>),
     Notes(Vec<Note>),
     Note(Note),
+    /// There's no note at this path, or no longer.
+    NoteGone(String),
+    /// `Api::WriteNote` took, and this is what it made.
+    NoteSaved(Note),
     Files { list: SharedFileList, first: bool },
     File(SharedFile),
     Blob(BlobUpload),
@@ -373,6 +385,7 @@ impl Api {
         match self {
             Api::Auth => get("/api/auth".to_string()),
             Api::Sessions(filter) => get(sessions_path(filter)),
+            Api::SessionsBefore { filter, before } => get(sessions_before_path(filter, *before)),
             Api::Children(parent) => get(format!("/api/sessions?parent={}&limit={LIST_LIMIT}", encoded(parent))),
             Api::Session(id) => get(session_path(id, "")),
             Api::Archive { session, archived } => post(session_path(session, "/archive"), json!({"archived": archived})),
@@ -527,6 +540,7 @@ impl Api {
     pub fn answer(&self, value: &Value) -> Option<Answer> {
         Some(match self {
             Api::Sessions(_) => Answer::Sessions(sessions_of(value)),
+            Api::SessionsBefore { .. } => Answer::MoreSessions(sessions_of(value)),
             Api::Children(parent) => Answer::Children { parent: parent.clone(), sessions: sessions_of(value) },
             Api::Session(_) | Api::Archive { .. } => Answer::Session(Session::parse(value)?),
             Api::Commands(session) => Answer::Commands { session: session.clone(), commands: commands(value) },
@@ -563,7 +577,10 @@ impl Api {
             Api::Webb => Answer::Webb(WebbStatus::parse(value)),
             Api::WebbUnread | Api::WebbRead { .. } => Answer::WebbUnread(WebbUnread::parse(value)),
             Api::Notes => Answer::Notes(rows(value, "notes").iter().filter_map(Note::parse).collect()),
-            Api::Note(_) | Api::WriteNote { .. } => Answer::Note(Note::parse(value.get("note")?)?),
+            // The server answers null for one that isn't there.
+            Api::Note(path) if value.get("note")?.is_null() => Answer::NoteGone(path.clone()),
+            Api::Note(_) => Answer::Note(Note::parse(value.get("note")?)?),
+            Api::WriteNote { .. } => Answer::NoteSaved(Note::parse(value.get("note")?)?),
             Api::Files { before, .. } => Answer::Files { list: SharedFileList::parse(value), first: before.is_none() },
             Api::File(_) => Answer::File(SharedFile::parse(value)?),
             Api::Upload { .. } => Answer::Blob(BlobUpload::parse(value)?),

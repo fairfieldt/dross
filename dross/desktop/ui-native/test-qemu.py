@@ -623,14 +623,14 @@ def webb3(tls=None, switch=False):
             other = fake_webb3.Server(**served)
             threading.Thread(target=other.serve_forever, daemon=True).start()
             typed = {':': 'shift-semicolon', '/': 'slash', '.': 'dot', '-': 'minus'}
-            # Past the three buttons and the list to Settings, which opens on Machines. Back to the list, and up one
-            # row to Servers. Then past Settings to the address, the key and the button.
-            press(connection, 'tab', 'tab', 'tab', 'tab', 'tab', 'ret')
+            # Past the sidebar's bar and its sections to Settings, whose one row Up chooses, and which opens on Machines.
+            # Past the list's bar to the list, and up one row to Servers. Then to the address, the key and the button.
+            press(connection, 'tab', 'tab', 'tab', 'up')
             time.sleep(1)
-            press(connection, 'shift-tab', 'up')
+            press(connection, 'tab', 'tab', 'up')
             time.sleep(1)
             shot(connection, 'servers')
-            press(connection, 'tab', 'tab')
+            press(connection, 'tab')
             press(connection, *[typed.get(c, c) for c in f'https://{fake_webb3.NAME}:{other.port}'])
             press(connection, 'tab')
             press(connection, *[typed.get(c, c) for c in fake_webb3.KEY])
@@ -652,9 +652,9 @@ def webb3(tls=None, switch=False):
                 raise SystemExit(f'webb3 failed: an unauthorized request to the second server, or a panic; see {log}')
             print('webb3: switched to a second server with a typed key')
             return
-        # Past the three buttons to the list, and its first task. The task's message box then has focus.
+        # J goes to the first task in the list, and Enter from there to its message box.
         if not tls:
-            press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+            press(connection, 'j', 'ret')
         until('the task', lambda: server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
         until('the task\'s stream', lambda: server.seen('GET', '/api/events?sessions='))
         until('the pictures', lambda: server.seen('GET', f'/api/blobs/{fake_webb3.BLOB}')
@@ -745,15 +745,16 @@ def webb3_disk():
 
     def boot_to_task(name):
         machine = NetworkedMachine(destination, devices)
+        # The program's own word for it, as the server has seen the lists of any boot before this one.
         machine.until('the lists', lambda: all(server.seen('GET', path) for path in ['/api/sessions?', '/api/machines', '/api/events?list=1']) and
-                      'launcher: started oscar-webb3' in machine.log.read_text(errors='replace'))
+                      'webb3: 1 tasks' in machine.log.read_text(errors='replace'))
         machine.until('the keyboard', lambda: 'input ready' in machine.log.read_text(errors='replace'))
         time.sleep(3)
         connection = socket.socket(socket.AF_UNIX)
         connection.connect(str(machine.monitor))
         opened = len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items'))
-        # Past the three buttons to the list, and its first task. The task's message box then has focus.
-        machine.press(connection, 'tab', 'tab', 'tab', 'tab', 'down')
+        # J goes to the first task in the list, and Enter from there to its message box.
+        machine.press(connection, 'j', 'ret')
         machine.until('the task', lambda: len(server.seen('GET', f'/api/sessions/{fake_webb3.TASK}/items')) > opened)
         time.sleep(2)
         machine.shot(connection, name)

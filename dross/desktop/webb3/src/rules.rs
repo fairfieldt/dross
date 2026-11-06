@@ -94,7 +94,7 @@ pub fn fold_quotes(text: &str) -> String {
 }
 
 /// A plain Unicode fold. `oscar-intl` does this by language, for text that's shown; this only compares.
-fn folded(text: &str) -> String {
+pub(crate) fn folded(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
@@ -345,6 +345,59 @@ pub fn machine_color(color: Option<&str>) -> u32 {
             .and_then(|digits| u32::from_str_radix(digits, 16).ok())
             .unwrap_or(SLATE),
         None => SLATE,
+    }
+}
+
+/// How bright a color looks, for working out contrast: the usual formula, with a cubic that's within a fraction of a
+/// percent of its power, which needs no standard library.
+fn luminance(color: u32) -> f32 {
+    let channel = |shift: u32| {
+        let c = ((color >> shift) & 0xff) as f32 / 255.0;
+        c * (c * (c * 0.305_306 + 0.682_171) + 0.012_523)
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// A color from the server, darkened or lightened until it can be read on this surface.
+pub fn readable_on(color: u32, surface: u32) -> u32 {
+    let contrast = |color: u32| {
+        let (a, b) = (luminance(color), luminance(surface));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    let target: u32 = if luminance(surface) > 0.18 { 0 } else { 0xffffff };
+    let mut color = color & 0xffffff;
+    // An eighth of the way at a time, which keeps as much of the color as can be kept, and reaches the target in the end.
+    for _ in 0..64 {
+        if contrast(color) >= 4.5 {
+            break;
+        }
+        let toward = |shift: u32| (((color >> shift) & 0xff) * 7 + ((target >> shift) & 0xff)) / 8;
+        color = toward(16) << 16 | toward(8) << 8 | toward(0);
+    }
+    color
+}
+
+/// What a row of the task list has before its title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowMark {
+    /// A dot in this color, as what's happening to the task matters most.
+    Status(u32),
+    /// There's something new to see.
+    Unread,
+    None,
+}
+
+/// A task that wants the user, has failed or is working says so; otherwise a dot means what's new.
+pub fn row_mark(session: &Session, status: TaskStatus, unread: bool) -> RowMark {
+    let color = status_color(session, status);
+    if color != SLATE {
+        RowMark::Status(color)
+    } else if unread {
+        RowMark::Unread
+    } else if status != TaskStatus::None {
+        RowMark::Status(SLATE)
+    } else {
+        RowMark::None
     }
 }
 

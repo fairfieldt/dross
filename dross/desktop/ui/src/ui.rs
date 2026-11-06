@@ -366,6 +366,22 @@ impl<B: Backend> Ui<B> {
         self.shared.focus.is_some()
     }
 
+    /// Whether the focus is on this control or something in it, even if the window doesn't have it.
+    pub fn focus_within(&self, id: impl Into<AnyId>) -> bool {
+        let id = id.into();
+        if !self.tree.valid(id) {
+            return false;
+        }
+        let mut at = self.shared.focus;
+        while let Some(index) = at {
+            if index == id.index {
+                return true;
+            }
+            at = self.tree.nodes[index as usize].parent;
+        }
+        false
+    }
+
     /// Puts a control in a new scroll, in its place, sharing room as it did.
     pub(crate) fn scroll_around(&mut self, id: AnyId) {
         let Some(parent) = self.tree.nodes[id.index as usize].parent else {

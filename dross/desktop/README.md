@@ -72,7 +72,7 @@ session supervisor
 | `scrawl/` | A word processor whose files are Markdown; native, in the directory it is given as `files`. [DESIGN](scrawl/DESIGN.md) |
 | `image/` | PNG and JPEG files as pictures for the toolkit, decoded under limits |
 | `launcher/` | Cmd+Space or a gamepad's Steam button, type or tap a program's name, Enter |
-| `webb3/` | A webb3 client: tasks with live transcripts, inbox, new tasks; native program with plain HTTP and a device key |
+| `webb3/` | A webb3 client: a sidebar of sections, tasks and their filters, live transcripts, inbox, new tasks, Webb with its Notes and Scouts; native program with TLS or plain HTTP and a device key |
 | `vendor/` | `pulldown-cmark` without `std`, and `ring` for the native target; `PROVENANCE.md` in each says what changed |
 | `core/src/terminal.rs` | Streaming terminal parser, cell grid, scroll regions, bounded history, alternate screen and key encoding |
 | `core/src/shell.rs` | Trash parser, line editing, commands and filesystem interface |

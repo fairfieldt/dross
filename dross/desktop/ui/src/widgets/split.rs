@@ -10,7 +10,7 @@ const LEAST: u32 = 48;
 /// How far an arrow key moves the bar.
 const KEY_STEP: u32 = 16;
 
-/// Two children, the second of which can be hidden, and then the first has all the room. The user moves
+/// Two children, either of which can be hidden, and then the other has all the room. The user moves
 /// the bar with the pointer or, once Tab reaches it, the arrow keys, and each move emits
 /// `Event::Changed`. A program can read `position` to keep it as a setting.
 pub struct Split {
@@ -20,6 +20,8 @@ pub struct Split {
     least: u32,
     most: u32,
     shown: bool,
+    /// Whether both children have room, so that there's a bar between them.
+    both: bool,
     /// While dragging: how far past the bar's start the pointer took hold.
     drag: Option<i32>,
     label: Option<Msg>,
@@ -37,6 +39,7 @@ impl Split {
             least: LEAST,
             most: u32::MAX,
             shown: true,
+            both: true,
             drag: None,
             label: None,
             name: String::new(),
@@ -112,10 +115,16 @@ impl Split {
     fn total_of(&self, size: Size) -> u32 {
         if self.side_by_side { size.width } else { size.height }
     }
+    /// The children that take room, and whether there's a bar between them.
+    fn shown_children(&mut self, cx: &Cx) -> alloc::vec::Vec<u32> {
+        let children = cx.shown_children();
+        self.both = self.shown && children.len() == 2;
+        children
+    }
     fn arrange_side_by_side(&mut self, cx: &mut Cx, size: Size) {
-        let children = cx.children().to_vec();
+        let children = self.shown_children(cx);
         let height = Some(size.height);
-        let first_width = if self.shown { self.kept_in(size.width) } else { size.width };
+        let first_width = if self.both { self.kept_in(size.width) } else { size.width };
         let rest = size.width.saturating_sub(first_width + BAR);
         if let Some(first) = children.first() {
             let x = if self.rtl { (size.width - first_width) as i32 } else { 0 };
@@ -123,7 +132,7 @@ impl Split {
             cx.place_child(*first, Rect::new(x, 0, first_width, size.height));
         }
         if let Some(second) = children.get(1) {
-            if self.shown {
+            if self.both {
                 let x = if self.rtl { 0 } else { (first_width + BAR) as i32 };
                 cx.measure_child(*second, Proposal { width: Some(rest), height });
                 cx.place_child(*second, Rect::new(x, 0, rest, size.height));
@@ -139,16 +148,16 @@ impl Widget for Split {
         if let Some(label) = self.label.as_ref().filter(|_| self.name.is_empty()) {
             self.name = cx.format(label);
         }
-        let children = cx.children().to_vec();
+        let children = self.shown_children(cx);
         if self.side_by_side {
             let width = proposal.width.unwrap_or(self.kept + BAR + LEAST);
-            let first_width = if self.shown { self.kept_in(width) } else { width };
+            let first_width = if self.both { self.kept_in(width) } else { width };
             let height = proposal.height;
             let mut tall = 0;
             if let Some(first) = children.first() {
                 tall = cx.measure_child(*first, Proposal { width: Some(first_width), height }).height;
             }
-            if let Some(second) = children.get(1).filter(|_| self.shown) {
+            if let Some(second) = children.get(1).filter(|_| self.both) {
                 let rest = width.saturating_sub(first_width + BAR);
                 tall = tall.max(cx.measure_child(*second, Proposal { width: Some(rest), height }).height);
             }
@@ -157,11 +166,11 @@ impl Widget for Split {
         let width = proposal.width.unwrap_or(0);
         let height = proposal.height.unwrap_or(LEAST * 2 + BAR);
         let lower = self.kept_in(height);
-        let upper = if self.shown { self.bar_at(height) as u32 } else { height };
+        let upper = if self.both { self.bar_at(height) as u32 } else { height };
         if let Some(first) = children.first() {
             cx.measure_child(*first, Proposal { width: Some(width), height: Some(upper) });
         }
-        if let Some(second) = children.get(1).filter(|_| self.shown) {
+        if let Some(second) = children.get(1).filter(|_| self.both) {
             cx.measure_child(*second, Proposal { width: Some(width), height: Some(lower) });
         }
         Size { width, height }
@@ -172,16 +181,16 @@ impl Widget for Split {
             self.arrange_side_by_side(cx, size);
             return;
         }
-        let children = cx.children().to_vec();
+        let children = self.shown_children(cx);
         let lower = self.kept_in(size.height);
         let bar = self.bar_at(size.height);
-        let upper = if self.shown { bar as u32 } else { size.height };
+        let upper = if self.both { bar as u32 } else { size.height };
         if let Some(first) = children.first() {
             cx.measure_child(*first, Proposal { width: Some(size.width), height: Some(upper) });
             cx.place_child(*first, Rect::new(0, 0, size.width, upper));
         }
         if let Some(second) = children.get(1) {
-            if self.shown {
+            if self.both {
                 cx.measure_child(*second, Proposal { width: Some(size.width), height: Some(lower) });
                 cx.place_child(*second, Rect::new(0, bar + BAR as i32, size.width, lower));
             } else {
@@ -190,7 +199,7 @@ impl Widget for Split {
         }
     }
     fn paint(&self, cx: &mut PaintCx) {
-        if !self.shown {
+        if !self.both {
             return;
         }
         let (w, h) = (cx.width(), cx.height());
@@ -223,7 +232,7 @@ impl Widget for Split {
         let total = self.total_of(size);
         let along = |x: i32, y: i32| if self.side_by_side { x } else { y };
         match *event {
-            InputEvent::PointerDown { x, y, .. } if self.shown => {
+            InputEvent::PointerDown { x, y, .. } if self.both => {
                 self.drag = Some(along(x, y) - self.bar_at(total));
                 cx.capture_pointer();
                 Handled::Yes
@@ -238,7 +247,8 @@ impl Widget for Split {
                 cx.release_pointer();
                 Handled::Yes
             }
-            InputEvent::Key { key, .. } if self.shown => {
+            // Only the bar's own keys: others on their way up from the children aren't for it.
+            InputEvent::Key { key, mods } if self.both && cx.is_focused() && mods.0 == 0 => {
                 let step = KEY_STEP as i32;
                 let moved = match (self.side_by_side, key) {
                     (true, Key::Left) | (false, Key::Up) => -step,
@@ -260,7 +270,7 @@ impl Widget for Split {
         }
     }
     fn focusable(&self) -> bool {
-        self.shown
+        self.both
     }
     fn tab_only(&self) -> bool {
         true

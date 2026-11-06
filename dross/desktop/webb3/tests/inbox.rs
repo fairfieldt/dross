@@ -120,6 +120,18 @@ fn click(ui: &mut Ui<Headless>, name: &str) {
     let button = control(ui, Role::Button, name);
     ui.invoke(button.id, Action::Activate);
 }
+/// Goes to a section by the sidebar.
+fn nav(ui: &mut Ui<Headless>, name: &str) {
+    ui.frame().unwrap();
+    let sidebar = ui.describe().into_iter().find(|i| i.role == Role::Navigation && i.items.iter().any(|item| item.name == name)).expect(name);
+    let at = sidebar.items.iter().position(|item| item.name == name).unwrap();
+    ui.invoke(sidebar.id, Action::Choose(at));
+}
+/// The number on the Inbox's row in the sidebar.
+fn inbox_count(ui: &Ui<Headless>, app: &App) -> Option<u32> {
+    let sidebar = ui.get(app.sidebar()).unwrap();
+    (0..sidebar.len()).filter_map(|at| sidebar.row(at)).find(|row| row.title == "Inbox").unwrap().badge
+}
 fn has_button(ui: &mut Ui<Headless>, name: &str) -> bool {
     ui.find(Role::Button, name).is_some_and(|button| button.shown)
 }
@@ -454,7 +466,7 @@ fn a_row_off_screen_waits_until_it_comes_into_view() {
     // Scrolling says nothing, so it's noticed in a moment.
     let list = list_of(&mut ui, &app);
     let last = list.iter().find(|row| row.value == "i:i39").unwrap().rect;
-    ui.input(Input::Wheel { x: 40, y: 200, delta: -(last.y) });
+    ui.input(Input::Wheel { x: last.x + 20, y: 200, delta: -(last.y) });
     let requests = wait(&mut ui, &mut app, 500);
     let later: Vec<String> = requests.iter().filter_map(|r| match r { Request::Api(Api::MarkSeen(ids)) => Some(ids.clone()), _ => None }).flatten().collect();
     assert!(later.contains(&"i39".to_string()), "{later:?}");
@@ -490,7 +502,7 @@ fn a_mark_that_fails_is_said_and_tried_again() {
 fn going_to_the_inbox_opens_what_is_first_in_a_wide_window() {
     let (mut ui, mut app) = opened();
     app.news(&mut ui, lists(vec![message(), question()], vec![]));
-    click(&mut ui, "Inbox (1)");
+    nav(&mut ui, "Inbox");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Inbox(Some("m".into())));
 }
@@ -499,7 +511,7 @@ fn going_to_the_inbox_opens_what_is_first_in_a_wide_window() {
 fn going_to_the_inbox_opens_nothing_in_a_narrow_window() {
     let (mut ui, mut app) = opened_in("en", 600, HEIGHT);
     app.news(&mut ui, lists(vec![message(), question()], vec![]));
-    click(&mut ui, "Inbox (1)");
+    nav(&mut ui, "Inbox");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Inbox(None));
 }
@@ -526,7 +538,7 @@ fn coming_back_after_an_answer_opens_the_newest_need() {
     app.news(&mut ui, lists(vec![older, newer], vec![]));
     assert_eq!(app.route(), &Route::Inbox(None), "a live change doesn't open anything");
     app.go(&mut ui, Route::Tasks);
-    click(&mut ui, "Inbox");
+    nav(&mut ui, "Inbox");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Inbox(Some("newer".into())));
 }
@@ -537,7 +549,7 @@ fn coming_back_to_an_item_still_open_stays_on_it() {
     app.open_inbox_item(&mut ui, "q");
     pump(&mut ui, &mut app);
     app.go(&mut ui, Route::Tasks);
-    click(&mut ui, "Inbox (1)");
+    nav(&mut ui, "Inbox");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Inbox(Some("q".into())));
 }
@@ -1433,7 +1445,7 @@ fn the_list_and_the_count_change_only_when_both_halves_have_come() {
     assert_eq!(names(&mut ui, &app), ["Nothing waiting.", "History"]);
     app.news(&mut ui, News::Answer(Answer::Permissions(vec![])));
     assert_eq!(names(&mut ui, &app), ["Needs you", "The backup finished.", "History"]);
-    assert!(ui.find(Role::Button, "Inbox (1)").is_some());
+    assert_eq!(inbox_count(&ui, &app), Some(1));
 }
 
 #[test]
@@ -1602,12 +1614,12 @@ fn a_question_in_a_task_asks_for_its_pictures_and_shows_them() {
 
 #[test]
 fn the_inbox_count_follows_the_rule() {
-    let (mut ui, _app) = inbox_with(
+    let (ui, app) = inbox_with(
         vec![with(message(), json!({"id": "new", "seenAt": null})), message(), question(), notification(), with(notification(), json!({"id": "read", "seenAt": 1}))],
         vec![permission()],
     );
     // New, a question that waits, an unread notification, and a permission.
-    assert!(ui.find(Role::Button, "Inbox (4)").is_some(), "{}", ui.summary());
+    assert_eq!(inbox_count(&ui, &app), Some(4));
 }
 
 // Keyboard.
@@ -1776,7 +1788,7 @@ fn the_to_dos_button_shows_them_beside_the_page() {
     assert_eq!(names(&mut ui, &app), ["A7 · Renew the certificate"]);
     assert_eq!(details(&row(&ui, app.list(), "t:7")), ["Run the renewal."]);
     assert!(has_button(&mut ui, "New To-do"));
-    click(&mut ui, "Inbox");
+    nav(&mut ui, "Inbox");
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Inbox(None));
     assert!(!has_button(&mut ui, "New To-do"));

@@ -7,6 +7,7 @@ use super::{
     list::Row as ListEntry,
     proposal::{Panel, Runners, Used, joined},
     questions::{Kept, QuestionForm},
+    tasks::UNREAD,
     truncated,
 };
 use crate::{
@@ -34,7 +35,6 @@ const AGES_EVERY: u64 = 30_000_000_000;
 const HISTORY_PAGE: u32 = 30;
 /// From this wide, going to the Inbox opens what's first. This client's scale is always 1.
 const WIDE: u32 = 700;
-const DOT_COLOR: u32 = 0x1a3f8f;
 /// Between one thing and the next on a page.
 const QUESTION_GAP: u32 = 8;
 
@@ -123,6 +123,7 @@ pub(super) struct Inbox {
     /// The section was left at its list, on purpose.
     at_top: bool,
     showing: bool,
+    list_shown: bool,
     history: History,
     /// What's been said to be seen, by revision: a new one is unseen again.
     marked: BTreeSet<(String, i64)>,
@@ -226,6 +227,7 @@ impl Inbox {
             addressed: None,
             at_top: false,
             showing: false,
+            list_shown: true,
             history: History::default(),
             marked: BTreeSet::new(),
             look_at: None,
@@ -250,6 +252,14 @@ impl Inbox {
 
     pub(super) fn focus_changed<B: Backend>(&mut self, ui: &Ui<B>) {
         self.look_soon(ui);
+    }
+
+    /// Whether the list is on show at all, as in a narrow window it takes turns with the page.
+    pub(super) fn set_list_shown<B: Backend>(&mut self, ui: &Ui<B>, shown: bool) {
+        if shown && !self.list_shown {
+            self.look_soon(ui);
+        }
+        self.list_shown = shown;
     }
 
     fn look_soon<B: Backend>(&mut self, ui: &Ui<B>) {
@@ -299,11 +309,11 @@ impl Inbox {
         if !content.preview.is_empty() {
             row = row.detail(content.preview);
         }
-        row = if rules::shows_unread_dot(item) { row.mark(Mark::Dot(DOT_COLOR)).bold() } else { row.mark(Mark::NoDot) };
+        row = if rules::shows_unread_dot(item) { row.mark(Mark::Dot(UNREAD)).bold() } else { row.mark(Mark::NoDot) };
         if let Some(age) = age(at, shared.now()) {
             row = row.trailing(ui.intl().format(&words::age(age)));
         }
-        ListEntry::custom(row, Some(Route::Inbox(Some(item.id.clone()))))
+        ListEntry::of(row, Some(Route::Inbox(Some(item.id.clone()))))
     }
 
     fn permission_row<B: Backend>(&self, ui: &Ui<B>, shared: &Shared, permission: &Permission) -> ListEntry {
@@ -316,7 +326,7 @@ impl Inbox {
             .title_lines(2)
             .detail(joined(&[&task, &kind]))
             .detail_lines(3)
-            .mark(Mark::Dot(DOT_COLOR))
+            .mark(Mark::Dot(UNREAD))
             .bold();
         if !content.preview.is_empty() {
             row = row.detail(content.preview);
@@ -324,7 +334,7 @@ impl Inbox {
         if let Some(age) = age(Some(permission.created_at), shared.now()) {
             row = row.trailing(ui.intl().format(&words::age(age)));
         }
-        ListEntry::custom(row, Some(Route::Permission(permission.id.clone())))
+        ListEntry::of(row, Some(Route::Permission(permission.id.clone())))
     }
 
     /// What's closed, as far as it's known. What's open again isn't in it, and what's been linked to is, while it's open.
@@ -341,10 +351,10 @@ impl Inbox {
         let mut rows = Vec::new();
         let waiting = shared.inbox.len() + shared.permissions.len();
         if waiting == 0 {
-            rows.push(ListEntry::custom(ListRow::message(NOTHING_WAITING, word(m::inbox_none_waiting())), None));
+            rows.push(ListEntry::of(ListRow::message(NOTHING_WAITING, word(m::inbox_none_waiting())), None));
         } else {
             let count = ui.intl().number(waiting as i64);
-            rows.push(ListEntry::custom(ListRow::heading(NEEDS, word(m::needs_you())).trailing(count), None));
+            rows.push(ListEntry::of(ListRow::heading(NEEDS, word(m::needs_you())).trailing(count), None));
         }
         rows.extend(shared.inbox.iter().map(|item| self.item_row(ui, shared, item)));
         rows.extend(shared.permissions.iter().map(|permission| self.permission_row(ui, shared, permission)));
@@ -357,14 +367,14 @@ impl Inbox {
         if self.history.loaded {
             history = history.trailing(ui.intl().number(closed.len() as i64));
         }
-        rows.push(ListEntry::custom(history, None));
+        rows.push(ListEntry::of(history, None));
         if self.history.open {
             rows.extend(closed.iter().map(|item| self.item_row(ui, shared, item)));
             if self.history.loaded && closed.is_empty() {
-                rows.push(ListEntry::custom(ListRow::message(NO_HISTORY, word(m::inbox_history_none())), None));
+                rows.push(ListEntry::of(ListRow::message(NO_HISTORY, word(m::inbox_history_none())), None));
             }
             if self.history.next.is_some() {
-                rows.push(ListEntry::custom(ListRow::action(MORE_HISTORY, word(m::inbox_show_more())), None));
+                rows.push(ListEntry::of(ListRow::action(MORE_HISTORY, word(m::inbox_show_more())), None));
             }
         }
         rows
@@ -424,7 +434,7 @@ impl Inbox {
         } else if matches!(&self.open, Some(Showing::Item(item)) if !is_listed(item)) {
             self.close(ui, shared);
         }
-        shared.relist = true;
+        shared.list_stale = true;
         true
     }
 
@@ -944,7 +954,7 @@ impl Inbox {
                 if self.history.open {
                     self.load_history(shared);
                 }
-                shared.relist = true;
+                shared.list_stale = true;
             }
             News::Replied(id) => {
                 self.sending.remove(id);
@@ -980,7 +990,7 @@ impl Inbox {
                 }
                 self.history.next = page.next.clone();
                 self.history.loaded = true;
-                shared.relist = true;
+                shared.list_stale = true;
             }
             News::ApiFailed { call: Api::ClosedInbox { .. }, .. } => shared.say(ui, m::inbox_history_failed()),
             News::ApiFailed { call: Api::MarkSeen(ids), why, .. } => {
@@ -1118,7 +1128,7 @@ impl Inbox {
         } else {
             self.item_changed(ui, shared, item.clone());
         }
-        shared.relist = true;
+        shared.list_stale = true;
     }
 
     fn item_failed<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, id: &str) {
@@ -1149,7 +1159,7 @@ impl Inbox {
         }
         if self.ages_at.is_some_and(|at| at <= now) {
             self.ages_at = Some(now + AGES_EVERY);
-            shared.relist = true;
+            shared.list_stale = true;
         }
     }
 
@@ -1157,7 +1167,7 @@ impl Inbox {
     /// While anything unseen is off screen, this goes on looking.
     fn look<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, now: u64) {
         self.look_at = None;
-        if !self.showing || !shared.focused {
+        if !self.showing || !self.list_shown || !shared.focused {
             return;
         }
         let keys: Vec<String> = ui.get(self.list).map_or(Vec::new(), |list| list.visible_keys().into_iter().map(String::from).collect());
