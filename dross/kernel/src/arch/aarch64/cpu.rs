@@ -6,11 +6,14 @@ pub struct PerCpu {
     pub self_ptr: u64,
     pub kstack_top: u64,
     pub user_rsp: u64,
+    /// Where a fatal kernel exception reports from. trap.S knows this offset.
+    pub panic_stack: u64,
     pub index: u32,
     /// MPIDR_EL1's affinity fields, packed Aff3.Aff2.Aff1.Aff0.
     pub apic_id: u32,
     pub sched: crate::sched::Cpu,
 }
+const _: () = assert!(core::mem::offset_of!(PerCpu, panic_stack) == 24);
 static CPUS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 pub fn rdtsc() -> u64 {
     let v;
@@ -55,6 +58,7 @@ pub fn init(index: u32, affinity: u32) {
             self_ptr: p as u64,
             kstack_top: 0,
             user_rsp: 0,
+            panic_stack: crate::mem::alloc_stack(16) + 65536,
             index,
             apic_id: affinity,
             // Avoid a large runtime constructor frame on the bootstrap/AP stacks.

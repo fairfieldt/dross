@@ -21,15 +21,15 @@ const RETRY_MS: u64 = 1;
 
 struct Buffers {
     memory: Dma,
+    ring: Dma,
     queue: Queue,
     /// The buffer behind each descriptor head.
     of_head: Vec<u16>,
 }
 impl Buffers {
     fn new(device: &Device, index: u32) -> Buffers {
-        let (queue, _ring) = device.queue(index, BUFFERS);
-        core::mem::forget(_ring);
-        Buffers { memory: Dma::new(device.dma, BUFFERS as u64 * BUFFER as u64), queue, of_head: alloc::vec![0; BUFFERS as usize] }
+        let (queue, ring) = device.queue(index, BUFFERS);
+        Buffers { memory: Dma::new(device.dma, BUFFERS as u64 * BUFFER as u64), ring, queue, of_head: alloc::vec![0; BUFFERS as usize] }
     }
     fn physical(&self, buffer: u16) -> u64 {
         self.memory.physical + buffer as u64 * BUFFER as u64
@@ -37,6 +37,10 @@ impl Buffers {
     fn bytes(&self, buffer: u16, length: usize) -> &mut [u8] {
         // SAFETY: inside this driver's mapping; the caller holds the buffer, not the device.
         unsafe { core::slice::from_raw_parts_mut((self.memory.address + buffer as u64 * BUFFER as u64) as *mut u8, length) }
+    }
+    fn reclaim(self) {
+        self.memory.reclaim();
+        self.ring.reclaim();
     }
     fn offer(&mut self, buffer: u16, length: u32, writable: bool) {
         let segment = Segment { address: self.physical(buffer), length, writable };
@@ -141,6 +145,6 @@ pub fn run(device: Device, channel: Handle) {
     }
     device.reset();
     let _ = sys::close(irq);
-    tx.memory.reclaim();
-    rx.memory.reclaim();
+    tx.reclaim();
+    rx.reclaim();
 }

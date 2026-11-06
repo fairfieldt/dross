@@ -21,6 +21,7 @@ pub struct Geometry {
     pub physical: u64,
     pub width: u32,
     pub height: u32,
+    /// In pixels of four bytes.
     pub stride: u32,
 }
 
@@ -32,6 +33,13 @@ struct Gpu {
     irq: Handle,
 }
 impl Gpu {
+    /// Nothing can reach the buffers once the device is reset.
+    fn stop(self, ring: Dma) {
+        self.device.reset();
+        let _ = sys::close(self.irq);
+        self.buffer.reclaim();
+        ring.reclaim();
+    }
     /// Sends a command: a type, the rest of a zeroed header, then these words. True if the device reports success.
     fn command(&mut self, kind: u32, words: &[u32]) -> bool {
         const HEADER_WORDS: usize = 6;
@@ -70,19 +78,21 @@ impl Gpu {
 
 pub fn run(device: Device, display: Geometry) {
     device.negotiate(0);
-    let (queue, _ring) = device.queue(CONTROL, 8);
+    // `ring` stays mapped for as long as this thread runs.
+    let (queue, ring) = device.queue(CONTROL, 8);
     let notification = sys::notify_create().expect("GPU notification");
     let irq = device.bind(notification, IRQ_BIT);
     device.start();
     let buffer = Dma::new(device.dma, 4096);
     let mut gpu = Gpu { device, queue, buffer, notification, irq };
     let Geometry { physical, width, height, stride } = display;
-    let bytes = stride * height;
+    let bytes = stride * height * 4;
     let ready = gpu.command(RESOURCE_CREATE_2D, &[RESOURCE, FORMAT_B8G8R8X8, width, height])
         && gpu.command(ATTACH_BACKING, &[RESOURCE, 1, physical as u32, (physical >> 32) as u32, bytes, 0])
         && gpu.command(SET_SCANOUT, &[0, 0, width, height, 0, RESOURCE]);
     if !ready {
         println!("virtiod: the GPU refused the framebuffer");
+        gpu.stop(ring);
         return;
     }
     println!("virtiod: display {width}x{height}");
@@ -92,6 +102,7 @@ pub fn run(device: Device, display: Geometry) {
         let shown = gpu.command(RESOURCE_FLUSH, &[0, 0, width, height, RESOURCE, 0]);
         if !copied || !shown {
             println!("virtiod: the GPU refused a frame");
+            gpu.stop(ring);
             return;
         }
         // Waits for nothing else, as only commands interrupt.

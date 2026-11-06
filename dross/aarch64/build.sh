@@ -8,6 +8,8 @@ if [ "$program" = virtio ]; then
         -p init -p dross-unixd -p fsd --bin init --bin unixd --bin fsd
     cargo build --release --target aarch64-unknown-none --config profile.release.debug=0 \
         -p virtiod --features native --bin virtiod
+    cargo build --manifest-path desktop/Cargo.toml --release --target aarch64-unknown-none --config profile.release.debug=0 \
+        -p oscar-desktop-native --features native --bins
     program=rv-smoke
 fi
 case "$program" in

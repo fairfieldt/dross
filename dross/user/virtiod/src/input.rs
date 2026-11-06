@@ -33,6 +33,8 @@ struct Source {
     device: Device,
     queue: Queue,
     events: Dma,
+    // Holds the queue's memory, which the device uses for as long as this program runs.
+    _ring: Dma,
     irq: Handle,
     of_head: Vec<u16>,
     pointer: Pointer,
@@ -45,7 +47,6 @@ impl Source {
     fn new(device: Device, notification: Handle, bit: u64, width: u32, height: u32) -> Source {
         device.negotiate(0);
         let (queue, _ring) = device.queue(0, EVENTS);
-        core::mem::forget(_ring);
         let events = Dma::new(device.dma, EVENTS as u64 * EVENT_BYTES);
         let irq = device.bind(notification, bit);
         // An absolute device reports its axes' largest values.
@@ -62,6 +63,7 @@ impl Source {
             device,
             queue,
             events,
+            _ring,
             irq,
             of_head: alloc::vec![0; EVENTS as usize],
             pointer: Pointer { x: width as i32 / 2, y: height as i32 / 2, range },

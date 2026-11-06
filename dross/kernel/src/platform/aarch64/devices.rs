@@ -81,8 +81,9 @@ pub fn resources(fdt: &fdt::Fdt<'_>, text: &mut String, handles: &mut Vec<Entry>
     }
     if (0..count).any(|index| device(index) == Some(GPU_DEVICE)) {
         let (width, height) = DISPLAY;
-        let stride = width * 4;
-        let size = (stride * height) as u64;
+        // As in a firmware framebuffer's description, the stride counts pixels.
+        let stride = width;
+        let size = (stride * height) as u64 * 4;
         match crate::memory::Memory::anonymous(size.next_multiple_of(4096), true, false) {
             Ok(memory) => {
                 text.push_str(&format!(

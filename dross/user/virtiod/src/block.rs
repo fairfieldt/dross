@@ -78,13 +78,12 @@ pub fn run(device: Device, channel: Handle) {
             break;
         }
     }
-    // Nothing can reach the buffers once the device is reset.
+    // Nothing can reach the buffers once the device is reset, even after a request that timed out.
     disk.device.reset();
-    if !disk.poisoned {
-        disk.small.reclaim();
-        disk.window.reclaim();
-        ring.reclaim();
-    }
+    let _ = sys::close(disk.irq);
+    disk.small.reclaim();
+    disk.window.reclaim();
+    ring.reclaim();
 }
 
 impl Disk {

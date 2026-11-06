@@ -15,8 +15,19 @@ a64_vectors:
     vector 2
     vector 2
     vector 2
-    // Current EL with SP_EL1.
-    vector 0
+    // Current EL with SP_EL1. A synchronous exception here is fatal, and may be the stack's own guard page, so its
+    // report goes on the CPU's panic stack. SP_EL0 is free as a scratch register: the kernel doesn't use it, and each
+    // return to user mode reloads it from that thread's frame. PerCpu.panic_stack is at offset 24.
+    .balign 0x80
+    msr sp_el0, x0
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #24]
+    mov sp, x0
+    mrs x0, sp_el0
+    sub sp, sp, #288
+    stp x0, x1, [sp, #0]
+    mov x1, #0
+    b trap_common
     vector 1
     vector 2
     vector 2
