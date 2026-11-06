@@ -1,5 +1,5 @@
 //! The one place that uses `List`. A section says what its rows are; this turns them into what the control shows.
-use alloc::{format, string::String};
+use alloc::{format, string::String, vec::Vec};
 use crate::route::Route;
 use oscar_ui::{Backend, Id, Ui, widgets::{List, ListRow}};
 
