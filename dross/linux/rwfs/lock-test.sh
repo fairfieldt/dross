@@ -18,7 +18,7 @@ check locktest 0 /disk
 check locktest 0 /tmp
 reboot
 CONF
-KERNEL_FEATURES=unix PROFILE=${PROFILE:-release} SMP=${SMP:-4} MEM=${MEM:-2G} TIMEOUT=${TIMEOUT:-180} INIT_CONF="$d/init.conf" ./run-qemu.sh \
+PROFILE=${PROFILE:-release} SMP=${SMP:-4} MEM=${MEM:-2G} TIMEOUT=${TIMEOUT:-180} INIT_CONF="$d/init.conf" ./run-qemu.sh \
     -drive if=none,id=stick,format=raw,file="$d/disk.img" -device usb-storage,bus=xhci.0,drive=stick > "$d/run.log" 2>&1 || { grep -E "locktest: FAIL|panic|init:" "$d/run.log" | tail -25 | cut -c1-130; exit 1; }
 ! grep "locktest: FAIL" "$d/run.log"
 grep -c "locktest: ok" "$d/run.log"
