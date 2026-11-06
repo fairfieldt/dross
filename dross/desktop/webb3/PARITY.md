@@ -321,9 +321,8 @@ accepted (`Mods::shortcut`). Shortcuts below reach the app through `Event::Unhan
 (docs/webb.md). The Webb tab is its conversation, not a list: one transcript with a message box. Notes and Scouts are
 separate sections nested under it in the sidebar, each with its own list.
 
-Dross has none of this: no section, no call to `/api/webb`, and Webb's session is filtered out of the initial list
-because `kind=tasks` excludes agents (srv:api.rs:519-520). It can appear through a live `session` event (summary 3), where
-it would look like an ordinary task.
+Built in D:window/webb.rs, notes.rs and scouts.rs, with the rules in D:webb_rules.rs and D:display.rs. Webb's chat is the
+task page, opened by `TaskPage::open_webb`, so it has the same transcript and message box as any task.
 
 ### 3.1 Sidebar item
 
@@ -334,7 +333,7 @@ it would look like an ordinary task.
 
 | Feature | Windows behavior | Dross | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| Sidebar item | As above | **Missing** | T1 with a two-tone icon, or a one-color mask | P0 | S |
+| Sidebar item | As above | **Present**: its mark in purple, its name bold, its count and its fold (D:window/sidebar.rs). It isn't taller than the rest. Ctrl+2 and Ctrl+5 are with the keys (2.12) |  | P0 | S |
 
 ### 3.2 The chat (`LoadWebbAsync`, W:TaskViews.cs:497-525)
 
@@ -420,11 +419,11 @@ apply on load.
 
 | Feature | Windows behavior | Dross | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| Open Webb's session | As above | **Missing** | Section; `GET /api/webb` | P0 | S |
-| Not started, offline, not set up | Three states and Start Webb | **Missing** | Hide control (T3) | P0 | S |
-| Display filter | Rules above | **Present** (D:display.rs). `TranscriptView` takes a session, asks for the settings if it's Webb's, and shows what they say | | P0 | M |
+| Open Webb's session | As above | **Present** (D:window/webb.rs): the whole width, headed Webb, lines kept to 780 (`Document::most_width`). Looking again doesn't move a chat on show. The message box isn't kept to 780 |  | P0 | S |
+| Not started, offline, not set up | Three states and Start Webb | **Present**: the three states and Start Webb, which looks again a second later. If the server can't be asked, what went wrong and Try again |  | P0 | S |
+| Display filter | Rules above | **Present** (D:display.rs). The setting comes from `Shared::webb_display`, asked for before the chat's first page, so nothing shows that it hides. The item a link names shows |  | M |
 | Thinking in the thread | Needs `reasoning` items (`KINDS` omits them) | **Present** | | P1 | S |
-| Route redirect to Webb | 3 s check | **Missing** | Route model | P1 | S |
+| Route redirect to Webb | 3 s check | **Present**, with no wait: Webb's session is known from connecting on, and from any row that says Webb has moved. A task opened before that's known moves to the tab when it is, and Back doesn't return to it. With no answer it stays a task |  | P1 | S |
 | Call Webb button | Footer, enabled when `status.calls` | **N/A**: no audio path or WebRTC | | | |
 | Call cards in the thread | `webb3-call` and `webb3-call-ended` as one card | **Partial**: separate rows, readable as who said what (D:transcript.rs `call_body`) | None | P2 | M |
 | Pop-out | Own window, follows Webb's current session (W:PopoutViews.cs:70-88) | **Missing** | Multi-window | P2 | L |
@@ -447,26 +446,27 @@ POST /api/webb/read {session, upTo}   → same shape; sends settings {key:"webb-
   document read nothing. The displayed count is 0 while a qualifying chat reads (W:Core/WebbUnread.cs:36).
 - A failed load keeps the last count and retries on the next event or activation.
 
-Oscar has `Event::WindowFocus`. Whether a window can tell it's minimized or fully covered wasn't confirmed; see section 9.
+Oscar has `Event::WindowFocus`, and nothing that says a window is minimized or fully covered, so having the focus stands for
+active, visible and not minimized.
 
 | Feature | Dross | Needs | Pri | Size |
 |---|---|---|---|---|
-| Badge | **Missing** | T1 badge | P0 | S |
-| Reading rule | **Missing** | `WindowFocus` exists | P0 | S |
+| Badge | **Present**: the count on Webb's row in the sidebar, 0 while a chat reads (D:webb_rules.rs `UnreadCount`) |  | P0 | S |
+| Reading rule | **Present**: the Webb section, its chat on show and loaded, its session the one counted, and the window focused |  | P0 | S |
 
 ### 3.5 Notes (W:WebbListViews.cs)
 
 | Feature | Windows behavior | Dross | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| List | `GET /api/notes` `{notes:[{path,version,updatedAt,updatedBy}]}`; `note` event refreshes; row path, author ("You", "Webb", else the name), time (W:WebbListViews.cs:65-66, 111-131) | **Missing** | T1 | P1 | S |
-| Filter | Local, path contains, case-insensitive; Esc clears; per section (W:Core/WebbListRules.cs:11, WebbListViews.cs:32-47) | **Missing** | T5 placeholder | P1 | S |
-| Empty | "No notes yet.", "No notes match." | **Missing** | | P1 | S |
-| Read | `GET /api/notes?path=` `{note:{…,content}}`; author and time, Markdown, Edit (W:WebbListViews.cs:132-162) | **Missing** | `Document` | P1 | S |
-| Edit | Multi-line editor; Save `POST /api/notes {path,content,version}`; Cancel; a save error keeps the draft; list row updates (W:WebbListViews.cs:163-200) | **Missing** | `TextArea::document` exists | P1 | M |
-| Drafts | One per path, survives navigation and restart; a live version change doesn't replace a draft (W:Core/WebbListRules.cs:23-55, ProfileDrafts.cs) | **Missing** | L2 for restart | P1 | S |
-| New note | `+` button; dialog "Note path"; `POST /api/notes {path,content:"",version:0}` (W:TaskViews.cs:582-595) | **Missing** | T6, or an inline field | P1 | S |
+| List | `GET /api/notes` `{notes:[{path,version,updatedAt,updatedBy}]}`; `note` event refreshes; row path, author ("You", "Webb", else the name), time (W:WebbListViews.cs:65-66, 111-131) | **Present** (D:window/notes.rs): a `note` event asks for the list, and the note open is read again if its version has moved |  | P1 | S |
+| Filter | Local, path contains, case-insensitive; Esc clears; per section (W:Core/WebbListRules.cs:11, WebbListViews.cs:32-47) | **Present**: its own field beside New note, kept while away |  | P1 | S |
+| Empty | "No notes yet.", "No notes match." | **Present** |  | S |
+| Read | `GET /api/notes?path=` `{note:{…,content}}`; author and time, Markdown, Edit (W:WebbListViews.cs:132-162) | **Present**: as much as the server keeps, 100,000 bytes. Links work, and Page Up and Page Down move it |  | P1 | S |
+| Edit | Multi-line editor; Save `POST /api/notes {path,content,version}`; Cancel; a save error keeps the draft; list row updates (W:WebbListViews.cs:163-200) | **Present** |  | P1 | M |
+| Drafts | One per path, survives navigation and restart; a live version change doesn't replace a draft (W:Core/WebbListRules.cs:23-55, ProfileDrafts.cs) | **Present**: on the disk with the version they began from, up to 60,000 bytes. Longer, only while this runs, as part of a note saved over it would lose the rest |  | P1 | S |
+| New note | `+` button; dialog "Note path"; `POST /api/notes {path,content:"",version:0}` (W:TaskViews.cs:582-595) | **Present**: a New note button and a `Dialog`. No path keeps it open. Ctrl+N is with the keys (2.12) |  | P1 | S |
 | Delete | Server has `{path,delete:true}`; Windows doesn't offer it (srv:webb.rs:825-831) | **N/A** for parity | | | |
-| Routes | `#/webb/notes/<path>`, each segment encoded | **Missing** | Route model | P1 | S |
+| Routes | `#/webb/notes/<path>`, each segment encoded | **Present**: and a note that has gone says so and is forgotten |  | P1 | S |
 
 ### 3.6 Scouts (W:WebbListViews.cs:67-110)
 
@@ -476,12 +476,12 @@ Scout's latest session (srv:webb.rs:126-152).
 
 | Feature | Windows behavior | Dross | Needs | Pri | Size |
 |---|---|---|---|---|---|
-| List | `scouts` from `/api/webb`, then `GET /api/sessions/{id}` for each, at most 8 at once; a failure leaves that Scout without a task; a live event for one updates it in place; a new agent session triggers a reload (W:WebbListViews.cs:81-110, MainWindow.xaml.cs:378-389) | **Missing** | T1 | P1 | M |
-| Row | `#N title`; dot; chips as a task row; supplement `cwd · every 30 min` or `every 2 h`; status "Paused" when paused, else task status, else raw state (W:WebbListViews.cs:67-80, Core/WebbListRules.cs:9-10) | **Missing** | T1 chips and supplement | P1 | S |
-| Filter | Name or title contains, or `#N`; local (W:Core/WebbListRules.cs:12-18) | **Missing** | | P1 | S |
-| Empty | "Webb isn't set up on this server.", "No Scouts yet.", "No Scouts match." | **Missing** | | P1 | S |
-| Open | The Scout's task in the normal task view; route by name `#/webb/scouts/<name>`; "No Scout X." when gone (W:TaskViews.cs:363-376) | **Missing** | Route model | P1 | S |
-| Stale selection | Selected Scout gone: forget and say so (W:WebbListViews.cs:108-109) | **Missing** | | P1 | S |
+| List | `scouts` from `/api/webb`, then `GET /api/sessions/{id}` for each, at most 8 at once; a failure leaves that Scout without a task; a live event for one updates it in place; a new agent session triggers a reload (W:WebbListViews.cs:81-110, MainWindow.xaml.cs:378-389) | **Present** (D:window/scouts.rs): one at a time, as all requests are, and only while Scouts is on show |  | P1 | M |
+| Row | `#N title`; dot; chips as a task row; supplement `cwd · every 30 min` or `every 2 h`; status "Paused" when paused, else task status, else raw state (W:WebbListViews.cs:67-80, Core/WebbListRules.cs:9-10) | **Present**: chips are colored words on the detail line, as in the task list |  | P1 | S |
+| Filter | Name or title contains, or `#N`; local (W:Core/WebbListRules.cs:12-18) | **Present** |  | S |
+| Empty | "Webb isn't set up on this server.", "No Scouts yet.", "No Scouts match." | **Present** |  | S |
+| Open | The Scout's task in the normal task view; route by name `#/webb/scouts/<name>`; "No Scout X." when gone (W:TaskViews.cs:363-376) | **Present** |  | P1 | S |
+| Stale selection | Selected Scout gone: forget and say so (W:WebbListViews.cs:108-109) | **Present** |  | S |
 | New | Ctrl+N does nothing on Scouts; no `+` (W:MainWindow.xaml.cs:196, 503) | n/a | | | |
 
 Pausing, resuming and creating Scouts are Webb's tools. No Windows view offers them.
@@ -1392,7 +1392,7 @@ Each step is usable alone. Earlier steps carry no toolkit changes, so they can l
 
 - Nothing was run: not Windows, not the web, not Oscar. Visual details come from XAML and CSS.
 - Export conversation on Windows: the link shows, but `DownloadStarting` cancels downloads, so it may do nothing.
-- Whether an Oscar window learns it's minimized or fully covered. `Event::WindowFocus` exists; nothing else was found. The Webb read rule and presence want more than focus.
+- Whether an Oscar window learns it's minimized or fully covered: it doesn't (`core/src/protocol.rs` has no such event). The Webb read rule goes by focus. Presence may want more.
 - A SHA-256 usable from webb3 for checking downloads: not looked for beyond `oscar-tls` being TLS 1.3.
 - How `~/.config/oscar-webb3/key` is minted: `tools/ship.py` only copies it.
 - Whether `Event::UnhandledKey` reaches the app for every shortcut with a `TextArea` focused. It should from reading `TextArea::key`, which returns `Handled::No` for unknown shortcut letters, but this wasn't run.
