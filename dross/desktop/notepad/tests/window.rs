@@ -227,7 +227,7 @@ fn menu_items_work_like_their_shortcuts() {
     let rect = ui
         .describe()
         .into_iter()
-        .find(|i| i.role == Role::Menu)
+        .find(|i| i.role == Role::MenuBar)
         .unwrap()
         .rect;
     let y = rect.y + 8;
@@ -244,9 +244,9 @@ fn menu_items_work_like_their_shortcuts() {
     let popup = ui
         .describe()
         .into_iter()
-        .find(|i| i.role == Role::MenuItem)
+        .find(|i| i.role == Role::Menu)
         .expect("Edit menu");
-    assert!(popup.name.contains("Select All"), "{}", popup.name);
+    assert!(popup.items.iter().any(|i| i.name == "Select All"), "{:?}", popup.items);
     click(
         &mut ui,
         popup.rect.x + 8,
@@ -264,4 +264,37 @@ fn menu_items_work_like_their_shortcuts() {
 fn messages_exist() {
     let intl = Intl::new(&["en"]);
     assert_eq!(intl.format(&m::title()), "Untitled - Notepad");
+}
+
+/// The Edit menu's Undo line, read by opening the menu.
+fn undo_line(ui: &mut Ui<Headless>) -> oscar_ui::Item {
+    let bar = ui.describe().into_iter().find(|i| i.role == Role::MenuBar).unwrap();
+    let edit = bar.items.iter().find(|i| i.name == "Edit").unwrap().rect;
+    let (x, y) = (edit.x + 8, edit.y + 8);
+    ui.input(Input::Pointer { x, y, down: true });
+    ui.input(Input::Pointer { x, y, down: false });
+    ui.frame().unwrap();
+    let menu = ui.describe().into_iter().find(|i| i.role == Role::Menu).expect("Edit menu");
+    ui.input(Input::Key { key: Key::Escape, mods: Mods::default() });
+    menu.items.iter().find(|i| i.name == "Undo").cloned().unwrap()
+}
+
+#[test]
+fn undo_is_offered_only_when_theres_something_to_undo() {
+    let (mut ui, mut app) = opened();
+    assert!(!undo_line(&mut ui).enabled);
+    typed(&mut ui, "words");
+    settle(&mut ui, &mut app);
+    assert!(undo_line(&mut ui).enabled);
+    ctrl(&mut ui, 'z');
+    settle(&mut ui, &mut app);
+    assert_eq!(document(&mut ui), "");
+    assert!(!undo_line(&mut ui).enabled);
+    typed(&mut ui, "more");
+    settle(&mut ui, &mut app);
+    assert!(undo_line(&mut ui).enabled);
+    // A file just opened has no history.
+    app.opened(&mut ui, "a.txt", "text");
+    settle(&mut ui, &mut app);
+    assert!(!undo_line(&mut ui).enabled);
 }

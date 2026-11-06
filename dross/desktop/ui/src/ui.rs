@@ -1111,6 +1111,7 @@ impl<B: Backend> Ui<B> {
         }
         if self.tree.valid(id) && usable(&self.tree, id.index) {
             self.invoke_index(id.index, &action);
+            self.settle_overlay();
         }
     }
 
@@ -1142,6 +1143,14 @@ impl<B: Backend> Ui<B> {
                     info.role,
                     info.name,
                     info.value
+                ));
+            }
+            for item in &info.items {
+                out.push_str(&alloc::format!(
+                    "{:?} {:?} {:?}\n",
+                    item.role,
+                    item.name,
+                    item.value
                 ));
             }
         }

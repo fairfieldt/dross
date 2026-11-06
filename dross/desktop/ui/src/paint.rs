@@ -171,6 +171,15 @@ impl PaintCx<'_> {
             ),
         });
     }
+    /// Draws only inside this logical rectangle until `clip_end` with what this returned.
+    pub(crate) fn clip_to(&mut self, rect: Rect) -> Rect {
+        let outer = self.clip;
+        self.clip = outer.intersect(self.physical(rect));
+        outer
+    }
+    pub(crate) fn clip_end(&mut self, outer: Rect) {
+        self.clip = outer;
+    }
     /// Like `text`, showing only what falls inside this logical rectangle.
     pub fn text_clipped(&mut self, layout: &TextLayout, x: i32, y: i32, color: u32, rect: Rect) {
         let outer = self.clip;

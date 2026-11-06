@@ -3,7 +3,10 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{
     Action, Event, Headless, Info, Input, Key, Mods, Rect, Role, Ui, UiOptions,
-    widgets::{Checkbox, Column, Stack},
+    widgets::{
+        Button, Checkbox, Column, MenuBar, MenuButton, MenuEntry, MenuItem, Row, Select, Stack, primary_shift_shortcut,
+        primary_shortcut,
+    },
 };
 use oscar_ui_gallery::{HEIGHT, WIDTH, m};
 use std::{fs, path::Path, sync::OnceLock};
@@ -277,4 +280,530 @@ fn focus_leaves_a_checkbox_on_a_hidden_page() {
     key(&mut ui, Key::Tab);
     assert!(ui.find(Role::Checkbox, "Notes").unwrap().focused);
     assert!(ui.get(other).is_some());
+}
+
+fn line(label: oscar_ui::Msg, command: u32) -> MenuItem {
+    MenuItem::new(label, command)
+}
+/// Open, a separator, Save disabled, Undo checked, and Edit, which opens Notes and File name.
+fn entries() -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::Item(line(m::open(), 1)),
+        MenuEntry::Separator,
+        MenuEntry::Item(line(m::save(), 2).enabled(false)),
+        MenuEntry::Item(line(m::undo(), 3).checked(true)),
+        MenuEntry::Item(line(m::edit(), 4).submenu(vec![
+            MenuEntry::Item(line(m::notes(), 5)),
+            MenuEntry::Item(line(m::name(), 6).enabled(false)),
+            MenuEntry::Plain("recent.txt".into(), 7),
+        ])),
+    ]
+}
+fn with_bar(locale: &str) -> (Ui<Headless>, oscar_ui::Id<MenuBar>) {
+    let mut ui = open(locale);
+    let root = ui.root();
+    let bar = ui.add(root, MenuBar::new().menu(m::file(), entries()).menu(m::edit(), vec![MenuEntry::Item(line(m::cancel(), 9))]));
+    ui.frame().unwrap();
+    (ui, bar)
+}
+fn open_title(ui: &mut Ui<Headless>, title: usize) {
+    let rect = by_role(ui, Role::MenuBar).items[title].rect;
+    click_center(ui, rect);
+    ui.frame().unwrap();
+}
+fn menu(ui: &mut Ui<Headless>) -> Info {
+    by_role(ui, Role::Menu)
+}
+fn is_open(ui: &mut Ui<Headless>) -> bool {
+    ui.describe().iter().any(|i| i.role == Role::Menu)
+}
+fn item<'a>(info: &'a Info, name: &str) -> &'a oscar_ui::Item {
+    info.items.iter().find(|i| i.name == name).unwrap_or_else(|| panic!("no {name} in {:?}", info.items))
+}
+
+#[test]
+fn a_menu_reports_each_lines_state() {
+    let (mut ui, _) = with_bar("en");
+    let bar = by_role(&mut ui, Role::MenuBar);
+    assert_eq!(bar.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["File", "Edit"]);
+    open_title(&mut ui, 0);
+    let info = menu(&mut ui);
+    assert!(item(&info, "Open").enabled);
+    assert!(!item(&info, "Save").enabled);
+    assert!(item(&info, "Undo").state.checked);
+    assert!(!item(&info, "Open").state.checked);
+    assert_eq!(item(&info, "Open").role, Role::MenuItem);
+    assert!(!item(&info, "Edit").state.expanded);
+}
+
+#[test]
+fn the_keyboard_skips_a_disabled_line_and_it_cant_be_chosen() {
+    let (mut ui, _) = with_bar("en");
+    open_title(&mut ui, 0);
+    key(&mut ui, Key::Down);
+    assert_eq!(menu(&mut ui).value, "Open");
+    key(&mut ui, Key::Down);
+    assert_eq!(menu(&mut ui).value, "Undo", "past the separator and Save");
+    key(&mut ui, Key::Up);
+    assert_eq!(menu(&mut ui).value, "Open");
+    key(&mut ui, Key::End);
+    assert_eq!(menu(&mut ui).value, "Edit");
+    key(&mut ui, Key::Home);
+    assert_eq!(menu(&mut ui).value, "Open");
+
+    let info = menu(&mut ui);
+    let save = item(&info, "Save").rect;
+    release(&mut ui, save.x + 20, save.y + 4);
+    assert_eq!(menu(&mut ui).value, "", "the pointer doesn't highlight it");
+    click(&mut ui, save.x + 20, save.y + 4);
+    assert!(is_open(&mut ui));
+    ui.invoke(info.id, Action::Choose(1));
+    assert_eq!(drain(&mut ui), []);
+    assert!(is_open(&mut ui));
+}
+
+#[test]
+fn a_menu_opened_by_keyboard_starts_on_a_line_it_can_use() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let first_off = vec![MenuEntry::Item(line(m::save(), 2).enabled(false)), MenuEntry::Item(line(m::undo(), 3))];
+    let id = ui.add(root, MenuButton::new(m::file(), first_off));
+    ui.focus(id);
+    key(&mut ui, Key::Enter);
+    assert_eq!(menu(&mut ui).value, "Undo");
+}
+
+#[test]
+fn a_menu_bar_changes_by_command() {
+    let (mut ui, bar) = with_bar("en");
+    assert!(!ui.get(bar).unwrap().item(2).unwrap().enabled);
+    ui.update(bar, |b, cx| {
+        b.set_enabled(cx, 2, true);
+        b.set_checked(cx, 3, false);
+        b.set_enabled(cx, 5, false);
+    });
+    assert!(ui.get(bar).unwrap().item(2).unwrap().enabled);
+    assert!(!ui.get(bar).unwrap().item(5).unwrap().enabled, "items in submenus count");
+    assert!(ui.get(bar).unwrap().item(99).is_none());
+    open_title(&mut ui, 0);
+    let info = menu(&mut ui);
+    assert!(item(&info, "Save").enabled);
+    assert!(!item(&info, "Undo").state.checked);
+    // Save can be chosen now.
+    let save = item(&info, "Save").rect;
+    click(&mut ui, save.x + 20, save.y + 4);
+    assert_eq!(drain(&mut ui), [Event::Command(2)]);
+}
+
+#[test]
+fn a_change_reaches_a_menu_thats_open() {
+    let (mut ui, bar) = with_bar("en");
+    open_title(&mut ui, 0);
+    key(&mut ui, Key::Down);
+    assert_eq!(menu(&mut ui).value, "Open");
+    ui.update(bar, |b, cx| {
+        b.set_enabled(cx, 1, false);
+        b.set_checked(cx, 3, false);
+    });
+    ui.frame().unwrap();
+    let info = menu(&mut ui);
+    assert!(!item(&info, "Open").enabled);
+    assert!(!item(&info, "Undo").state.checked);
+    assert_eq!(info.value, "", "nothing is highlighted to be chosen");
+    key(&mut ui, Key::Enter);
+    assert_eq!(drain(&mut ui), [], "so Enter chooses nothing");
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    // The next menu along hears too, since the arrow keys carry its entries.
+    ui.update(bar, |b, cx| b.set_enabled(cx, 9, false));
+    key(&mut ui, Key::Right);
+    ui.frame().unwrap();
+    assert!(!item(&menu(&mut ui), "Cancel").enabled);
+}
+
+#[test]
+fn replacing_a_menu_shows_next_time_and_closes_what_was_open() {
+    let (mut ui, bar) = with_bar("en");
+    let recent = |names: &[&str]| -> Vec<MenuEntry> {
+        names.iter().enumerate().map(|(at, name)| MenuEntry::Plain((*name).into(), 20 + at as u32)).collect()
+    };
+    ui.update(bar, |b, cx| b.set_entries(cx, 1, recent(&["a.txt", "b.txt"])));
+    open_title(&mut ui, 1);
+    let info = menu(&mut ui);
+    assert_eq!(info.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["a.txt", "b.txt"]);
+    // What's open can't choose what's gone, even before the next frame.
+    let gone = item(&info, "a.txt").rect;
+    ui.update(bar, |b, cx| b.set_entries(cx, 1, recent(&["c.txt"])));
+    click(&mut ui, gone.x + 20, gone.y + 4);
+    assert_eq!(drain(&mut ui), []);
+    ui.frame().unwrap();
+    assert!(!is_open(&mut ui));
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    open_title(&mut ui, 1);
+    assert_eq!(menu(&mut ui).items[0].name, "c.txt");
+    key(&mut ui, Key::Escape);
+    ui.update(bar, |b, cx| b.set_submenu(cx, 4, vec![MenuEntry::Plain("d.txt".into(), 30)]));
+    open_title(&mut ui, 0);
+    let info = menu(&mut ui);
+    click_center(&mut ui, item(&info, "Edit").rect);
+    item(&menu(&mut ui), "d.txt");
+}
+
+#[test]
+fn shortcuts_can_come_from_anywhere() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let wrote = format!("Ctrl+{}", 5);
+    let shortcuts = vec![
+        MenuEntry::Item(line(m::open(), 1).shortcut(wrote)),
+        MenuEntry::Item(line(m::save(), 2).shortcut(primary_shortcut("S"))),
+        MenuEntry::Item(line(m::notes(), 3).shortcut(primary_shift_shortcut("S"))),
+    ];
+    ui.add(root, MenuBar::new().menu(m::file(), shortcuts));
+    ui.frame().unwrap();
+    open_title(&mut ui, 0);
+    let info = menu(&mut ui);
+    assert_eq!(item(&info, "Open").value, "Ctrl+5");
+    assert_eq!(item(&info, "Save").value, "Cmd+S");
+    assert_eq!(item(&info, "Notes").value, "Cmd+Shift+S");
+}
+
+#[test]
+fn a_submenu_works_from_the_keyboard() {
+    let (mut ui, _) = with_bar("en");
+    open_title(&mut ui, 0);
+    key(&mut ui, Key::End);
+    key(&mut ui, Key::Right);
+    let info = menu(&mut ui);
+    assert!(item(&info, "Edit").state.expanded);
+    assert!(item(&info, "Notes").state.selected, "the first line that can be used");
+    assert_eq!(info.value, "Notes");
+    assert!(item(&info, "Notes").rect.x > item(&info, "Edit").rect.x, "to the side");
+    // File name is disabled, so Down goes past it.
+    key(&mut ui, Key::Down);
+    assert_eq!(menu(&mut ui).value, "recent.txt");
+    // Left comes back, and Escape only closes one level.
+    key(&mut ui, Key::Left);
+    let info = menu(&mut ui);
+    assert_eq!(info.value, "Edit");
+    assert!(info.items.iter().all(|i| i.name != "Notes"));
+    key(&mut ui, Key::Enter);
+    assert_eq!(menu(&mut ui).value, "Notes", "Enter goes in as well");
+    key(&mut ui, Key::Escape);
+    assert_eq!(menu(&mut ui).value, "Edit");
+    key(&mut ui, Key::Right);
+    key(&mut ui, Key::Enter);
+    assert_eq!(drain(&mut ui), [Event::Command(5)]);
+    assert!(!is_open(&mut ui));
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels(), "nothing left behind");
+}
+
+#[test]
+fn a_submenu_works_from_the_pointer() {
+    let (mut ui, _) = with_bar("en");
+    let clean = ui.canvas().pixels().to_vec();
+    open_title(&mut ui, 0);
+    let info = menu(&mut ui);
+    let edit = item(&info, "Edit").rect;
+    let open_line = item(&info, "Open").rect;
+    // Resting on the line opens it.
+    release(&mut ui, edit.x + 20, edit.y + 4);
+    ui.frame().unwrap();
+    let info = menu(&mut ui);
+    assert!(item(&info, "Edit").state.expanded);
+    let notes = item(&info, "Notes").rect;
+    assert!(notes.x >= edit.x + edit.w as i32 - 2, "{notes:?} beside {edit:?}");
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    // Over to a line in it, which highlights without closing anything.
+    release(&mut ui, notes.x + 20, notes.y + 4);
+    let info = menu(&mut ui);
+    assert!(item(&info, "Notes").state.selected);
+    assert!(item(&info, "Edit").state.expanded);
+    // The disabled line doesn't highlight.
+    let name = item(&info, "File name").rect;
+    release(&mut ui, name.x + 20, name.y + 4);
+    assert!(!item(&menu(&mut ui), "File name").state.selected);
+    // Back up the first menu, straight up: the submenu closes.
+    release(&mut ui, open_line.x + 20, edit.y + 4);
+    release(&mut ui, open_line.x + 20, open_line.y + 4);
+    ui.frame().unwrap();
+    let info = menu(&mut ui);
+    assert!(info.items.iter().all(|i| i.name != "Notes"), "{:?}", info.items);
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    // And a click on a line of the submenu chooses it.
+    release(&mut ui, edit.x + 20, edit.y + 4);
+    ui.frame().unwrap();
+    let recent = item(&menu(&mut ui), "recent.txt").rect;
+    click(&mut ui, recent.x + 20, recent.y + 4);
+    assert_eq!(drain(&mut ui), [Event::Command(7)]);
+    ui.frame().unwrap();
+    assert_eq!(ui.canvas().pixels(), clean, "nothing left behind");
+}
+
+#[test]
+fn moving_toward_a_submenu_across_other_lines_keeps_it_open() {
+    let (mut ui, _) = with_bar("en");
+    open_title(&mut ui, 0);
+    let info = menu(&mut ui);
+    let (edit, undo) = (item(&info, "Edit").rect, item(&info, "Undo").rect);
+    release(&mut ui, edit.x + 20, edit.y + 4);
+    // Up and to the right, over Undo, toward the submenu.
+    release(&mut ui, edit.x + 60, undo.y + 12);
+    assert!(item(&menu(&mut ui), "Edit").state.expanded);
+}
+
+#[test]
+fn a_submenu_mirrors_in_right_to_left() {
+    let (mut ui, _) = with_bar("ar");
+    let bar = by_role(&mut ui, Role::MenuBar);
+    assert!(bar.items[0].rect.x > bar.items[1].rect.x, "the first title is on the right");
+    open_title(&mut ui, 0);
+    let info = menu(&mut ui);
+    assert_eq!(info.rect.x + info.rect.w as i32, bar.items[0].rect.x + bar.items[0].rect.w as i32);
+    // Left goes in, since that's the way it reads.
+    let names: Vec<String> = info.items.iter().map(|i| i.name.clone()).collect();
+    key(&mut ui, Key::End);
+    key(&mut ui, Key::Left);
+    let open = menu(&mut ui);
+    assert!(open.items.len() > names.len(), "{:?}", open.items);
+    let parent = open.items[names.len() - 1].rect;
+    let child = open.items[names.len()].rect;
+    assert!(child.x < parent.x, "{child:?} opens left of {parent:?}");
+    assert!(open.items[names.len() - 1].state.expanded);
+    // Right comes back.
+    key(&mut ui, Key::Right);
+    assert_eq!(menu(&mut ui).items.len(), names.len());
+    // And past the first menu, Left is the next title along.
+    key(&mut ui, Key::Home);
+    key(&mut ui, Key::Left);
+    ui.frame().unwrap();
+    assert_eq!(menu(&mut ui).items.len(), 1, "the second title's");
+}
+
+#[test]
+fn menu_words_go_on_the_side_they_read_from() {
+    let mut ui = open("ar");
+    let root = ui.root();
+    let shortcuts = vec![MenuEntry::Item(line(m::save(), 1).shortcut("Ctrl+S").checked(true))];
+    ui.add(root, MenuBar::new().menu(m::file(), shortcuts));
+    ui.frame().unwrap();
+    open_title(&mut ui, 0);
+    let info = menu(&mut ui);
+    let rect = info.items[0].rect;
+    let face = ui.theme().face;
+    let half = rect.w / 2;
+    let mark = Rect::new(rect.x + rect.w as i32 - 12, rect.y, 8, rect.h);
+    assert!(inked(&ui, mark, face), "the check mark's on the right");
+    let start = Rect::new(rect.x + 2, rect.y, 6, rect.h);
+    assert!(!inked(&ui, start, face), "with room at the end");
+    assert!(inked(&ui, Rect::new(rect.x, rect.y, half, rect.h), face), "the shortcut's on the left");
+}
+
+#[test]
+fn a_submenu_goes_the_other_way_when_theres_no_room() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let holder = ui.add(root, Row::new().at_end());
+    ui.set_flex(holder, 0);
+    let id = ui.add(holder, MenuButton::new(m::file(), entries()));
+    ui.frame().unwrap();
+    let rect = ui.find(Role::Button, "File").unwrap().rect;
+    assert_eq!(rect.x + rect.w as i32, WIDTH as i32, "at the window's end");
+    ui.focus(id);
+    key(&mut ui, Key::Enter);
+    key(&mut ui, Key::End);
+    key(&mut ui, Key::Right);
+    let info = menu(&mut ui);
+    let (edit, notes) = (item(&info, "Edit").rect, item(&info, "Notes").rect);
+    assert!(notes.x < edit.x, "{notes:?} {edit:?}");
+    assert_eq!(info.rect.x + info.rect.w as i32, WIDTH as i32, "the first menu stayed where it was");
+}
+
+#[test]
+fn a_press_between_a_menu_and_its_submenu_closes_them_and_goes_no_further() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let long: Vec<MenuEntry> = (0..8).map(|at| MenuEntry::Plain(format!("Line {at}"), 40 + at)).collect();
+    let menus = vec![
+        MenuEntry::Item(line(m::open(), 1)),
+        MenuEntry::Item(line(m::edit(), 4).submenu(long)),
+    ];
+    ui.add(root, MenuBar::new().menu(m::file(), menus));
+    let spacer = ui.add(root, Column::new());
+    ui.set_flex(spacer, 1);
+    let under = ui.add(spacer, Button::new(m::long_action()));
+    ui.set_min_size(under, WIDTH, 200);
+    ui.frame().unwrap();
+    open_title(&mut ui, 0);
+    key(&mut ui, Key::End);
+    key(&mut ui, Key::Right);
+    ui.frame().unwrap();
+    let info = menu(&mut ui);
+    let edit = item(&info, "Edit").rect;
+    let last = item(&info, "Line 7").rect;
+    // Under the first menu, and beside the second: in neither.
+    let (x, y) = (edit.x + 10, last.y + 4);
+    assert!(info.rect.contains(x, y) && y > edit.y + edit.h as i32 + 4);
+    // What's under shows there.
+    assert_eq!(ui.backend().pixels, ui.canvas().pixels());
+    assert_ne!(pixel(&ui, x, y), ui.theme().selection);
+    press(&mut ui, x, y);
+    release(&mut ui, x, y);
+    ui.frame().unwrap();
+    assert!(!is_open(&mut ui));
+    assert_eq!(drain(&mut ui), []);
+    click(&mut ui, x, y);
+    assert_eq!(drain(&mut ui), [Event::Activated(under.into())], "input works again");
+}
+
+#[test]
+fn a_menu_button_opens_under_itself_and_reports_commands() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let id = ui.add(root, MenuButton::new(m::file(), entries()));
+    ui.frame().unwrap();
+    let info = ui.find(Role::Button, "File").unwrap();
+    click_center(&mut ui, info.rect);
+    ui.frame().unwrap();
+    let open_menu = menu(&mut ui);
+    assert_eq!(open_menu.rect.y, info.rect.y + info.rect.h as i32, "under it");
+    assert_eq!(open_menu.value, "", "the mouse highlights as it goes");
+    let line = item(&open_menu, "Undo").rect;
+    click(&mut ui, line.x + 20, line.y + 4);
+    assert_eq!(drain(&mut ui), [Event::Command(3)]);
+    ui.frame().unwrap();
+    assert!(!is_open(&mut ui));
+
+    // From the keyboard, the first line is ready for Enter.
+    ui.focus(id);
+    assert!(ui.find(Role::Button, "File").unwrap().focused);
+    for open_it in [Key::Enter, Key::Character(' '), Key::Down] {
+        key(&mut ui, open_it);
+        assert_eq!(menu(&mut ui).value, "Open", "{open_it:?}");
+        key(&mut ui, Key::Escape);
+        assert!(!is_open(&mut ui));
+    }
+    key(&mut ui, Key::Enter);
+    key(&mut ui, Key::Enter);
+    assert_eq!(drain(&mut ui), [Event::Command(1)]);
+    assert!(ui.find(Role::Button, "File").unwrap().focused, "focus stays on it");
+
+    ui.invoke(id.into(), Action::Activate);
+    assert!(is_open(&mut ui));
+    key(&mut ui, Key::Escape);
+    ui.update(id, |b, cx| {
+        b.set_enabled(cx, 1, false);
+        b.set_checked(cx, 3, false);
+    });
+    assert!(!ui.get(id).unwrap().item(1).unwrap().enabled);
+    ui.invoke(id.into(), Action::Activate);
+    let info = menu(&mut ui);
+    assert!(!item(&info, "Open").enabled);
+    assert!(!item(&info, "Undo").state.checked);
+    key(&mut ui, Key::Escape);
+    ui.update(id, |b, cx| b.set_entries(cx, vec![MenuEntry::Plain("Only".into(), 50)]));
+    ui.invoke(id.into(), Action::Activate);
+    assert_eq!(menu(&mut ui).items.len(), 1);
+    key(&mut ui, Key::Escape);
+
+    ui.set_enabled(id, false);
+    ui.frame().unwrap();
+    let rect = ui.find(Role::Button, "File").unwrap().rect;
+    click_center(&mut ui, rect);
+    ui.frame().unwrap();
+    assert!(!is_open(&mut ui), "disabled");
+}
+
+#[test]
+fn a_menu_buttons_menu_hangs_from_its_far_edge_in_right_to_left() {
+    let mut ui = open("ar");
+    let root = ui.root();
+    let holder = ui.add(root, Row::new());
+    ui.add(holder, MenuButton::new(m::file(), entries()));
+    ui.frame().unwrap();
+    let info = by_role(&mut ui, Role::Button);
+    assert_eq!(info.rect.x + info.rect.w as i32, WIDTH as i32, "at the start of the line, on the right");
+    click_center(&mut ui, info.rect);
+    ui.frame().unwrap();
+    let opened = menu(&mut ui);
+    assert_eq!(opened.rect.x + opened.rect.w as i32, WIDTH as i32);
+}
+
+fn choosing(ui: &mut Ui<Headless>) -> Vec<usize> {
+    drain(ui)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::RowChosen(_, row) => Some(row),
+            _ => None,
+        })
+        .collect()
+}
+fn typed(ui: &mut Ui<Headless>, text: &str) {
+    for c in text.chars() {
+        key(ui, Key::Character(c));
+    }
+}
+fn pause(ui: &mut Ui<Headless>) {
+    ui.backend_mut().clock += 2_000_000_000;
+    drain(ui);
+}
+
+#[test]
+fn typing_at_a_closed_select_goes_to_what_starts_that_way() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let options: Vec<String> = ["Apple", "apricot", "Banana", "Éclair", "e\u{301}tude", "Cherry"].map(String::from).to_vec();
+    let id = ui.add(root, Select::new(m::name(), options));
+    ui.frame().unwrap();
+    assert_eq!(ui.find(Role::Select, "File name").unwrap().role, Role::Select);
+    ui.focus(id);
+    let chosen = |ui: &mut Ui<Headless>, text: &str| {
+        typed(ui, text);
+        let rows = choosing(ui);
+        let last = rows.last().copied();
+        ui.update(id, |s, _| s.set_chosen(last));
+        rows
+    };
+    // Whatever the case, a letter finds the first with it.
+    assert_eq!(chosen(&mut ui, "b"), [2]);
+    pause(&mut ui);
+    assert_eq!(chosen(&mut ui, "C"), [5]);
+    pause(&mut ui);
+    // More letters narrow it.
+    assert_eq!(chosen(&mut ui, "ap"), [0, 0]);
+    assert_eq!(chosen(&mut ui, "r"), [1]);
+    pause(&mut ui);
+    // The same letter again moves along, and comes around.
+    assert_eq!(chosen(&mut ui, "a"), [0]);
+    assert_eq!(chosen(&mut ui, "a"), [1]);
+    assert_eq!(chosen(&mut ui, "a"), [0]);
+    pause(&mut ui);
+    // Part of what the user sees as one letter doesn't match: this is e-acute, in two scalars.
+    assert_eq!(chosen(&mut ui, "e"), [], "not e");
+    pause(&mut ui);
+    assert_eq!(chosen(&mut ui, "\u{e9}"), [3], "precomposed, as the row is");
+    pause(&mut ui);
+    assert_eq!(chosen(&mut ui, "z"), [], "nothing starts so");
+    pause(&mut ui);
+    // A space only counts within a search; on its own it's left for others.
+    let row = drain(&mut ui);
+    assert_eq!(row, []);
+    key(&mut ui, Key::Character(' '));
+    assert_eq!(choosing(&mut ui), []);
+}
+
+#[test]
+fn typing_in_an_open_popup_moves_the_highlight() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let options: Vec<String> = ["Apple", "Banana", "Cherry"].map(String::from).to_vec();
+    let id = ui.add(root, Select::new(m::name(), options));
+    ui.frame().unwrap();
+    ui.focus(id);
+    key(&mut ui, Key::Enter);
+    typed(&mut ui, "c");
+    assert_eq!(menu(&mut ui).value, "Cherry");
+    assert_eq!(choosing(&mut ui), [], "nothing's chosen until Enter");
+    key(&mut ui, Key::Enter);
+    assert_eq!(choosing(&mut ui), [2]);
 }

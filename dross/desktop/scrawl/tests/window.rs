@@ -1322,3 +1322,148 @@ fn random_keys_cant_break_it() {
     world.ui.frame().unwrap();
     assert_eq!(world.ui.backend().pixels, world.ui.canvas().pixels());
 }
+
+/// A line of a menu on the menu bar, read by opening that menu with its access letter.
+fn menu_line(world: &mut World, access: char, name: &str) -> oscar_ui::Item {
+    world.ui.input(Input::Key { key: Key::Character(access), mods: Mods(Mods::ALT) });
+    world.settle();
+    let menu = world.ui.describe().into_iter().find(|i| i.role == Role::Menu).expect("an open menu");
+    world.press(Key::Escape, 0);
+    let wanted = menu.items.iter().find(|i| i.name == name);
+    wanted.cloned().unwrap_or_else(|| panic!("no {name} in {:?}", menu.items))
+}
+
+#[test]
+fn the_edit_menu_says_what_can_be_done() {
+    let mut world = World::new();
+    assert!(!menu_line(&mut world, 'e', "Undo").enabled, "nothing to undo yet");
+    assert!(!menu_line(&mut world, 'e', "Redo").enabled);
+    assert!(!menu_line(&mut world, 'e', "Cut").enabled, "nothing selected");
+    assert!(!menu_line(&mut world, 'e', "Copy").enabled);
+    assert!(menu_line(&mut world, 'e', "Paste").enabled);
+    assert!(!world.ui.find(Role::Button, "Undo").unwrap().enabled, "nor does the toolbar offer it");
+
+    world.type_text("word");
+    assert!(menu_line(&mut world, 'e', "Undo").enabled);
+    assert!(world.ui.find(Role::Button, "Undo").unwrap().enabled);
+    world.shortcut('a');
+    assert!(menu_line(&mut world, 'e', "Cut").enabled);
+    assert!(menu_line(&mut world, 'e', "Copy").enabled);
+
+    world.shortcut('z');
+    assert!(menu_line(&mut world, 'e', "Redo").enabled);
+    assert_eq!(world.app.text(), "");
+    assert!(!menu_line(&mut world, 'e', "Undo").enabled, "all undone");
+}
+
+#[test]
+fn a_disabled_menu_item_cant_be_reached_or_chosen() {
+    let mut world = World::new();
+    world.ui.input(Input::Key { key: Key::Character('e'), mods: Mods(Mods::ALT) });
+    world.settle();
+    let menu = world.ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap();
+    assert_eq!(menu.value, "Paste", "the keyboard starts past what's disabled");
+    // Its access letter does nothing, and neither does a click on it.
+    world.press(Key::Character('u'), 0);
+    assert!(world.ui.describe().iter().any(|i| i.role == Role::Menu), "still open");
+    let undo = menu.items.iter().find(|i| i.name == "Undo").unwrap();
+    let (x, y) = (undo.rect.x + 20, undo.rect.y + 4);
+    world.click(x, y);
+    assert!(world.ui.describe().iter().any(|i| i.role == Role::Menu), "still open");
+    world.press(Key::Escape, 0);
+}
+
+#[test]
+fn the_format_menu_shows_whats_on_where_the_caret_is() {
+    let mut world = World::new();
+    world.open("a.md", "**bold** plain\n");
+    assert!(menu_line(&mut world, 'o', "Bold").state.checked, "the caret's at the start");
+    assert!(!menu_line(&mut world, 'o', "Italic").state.checked);
+    assert!(menu_line(&mut world, 'o', "Align Left").state.checked);
+    assert!(!menu_line(&mut world, 'o', "Center").state.checked);
+    world.press(Key::End, 0);
+    assert!(!menu_line(&mut world, 'o', "Bold").state.checked);
+    world.shortcut('m');
+    assert!(menu_line(&mut world, 'v', "Markdown").state.checked);
+}
+
+#[test]
+fn everything_on_the_toolbars_is_in_a_menu() {
+    let mut world = World::new();
+    // A toolbar isn't in tab order, so the menus are how the keyboard reaches what's on it.
+    for (access, name) in [
+        ('f', "New"),
+        ('f', "Open..."),
+        ('f', "Save"),
+        ('e', "Undo"),
+        ('e', "Redo"),
+        ('e', "Cut"),
+        ('e', "Copy"),
+        ('e', "Paste"),
+        ('o', "Bullets"),
+        ('o', "Numbers"),
+        ('i', "Picture..."),
+        ('i', "Footnote"),
+        ('v', "Markdown"),
+        ('o', "Style"),
+        ('o', "Font"),
+        ('o', "Size"),
+        ('o', "Bold"),
+        ('o', "Italic"),
+        ('o', "Underline"),
+        ('o', "Align Left"),
+        ('o', "Center"),
+        ('o', "Align Right"),
+    ] {
+        menu_line(&mut world, access, name);
+    }
+}
+
+#[test]
+fn the_format_menu_chooses_a_style_font_and_size_by_keyboard() {
+    let mut world = World::new();
+    world.type_text("word");
+    world.shortcut('a');
+    // Format, then down its Font submenu with the keyboard alone.
+    world.ui.input(Input::Key { key: Key::Character('o'), mods: Mods(Mods::ALT) });
+    world.settle();
+    world.press(Key::Character('o'), 0);
+    let menu = world.ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap();
+    assert!(menu.items.iter().any(|i| i.name == "Font" && i.state.expanded), "{:?}", menu.items);
+    assert!(menu.items.iter().any(|i| i.name == "TeX Gyre Heros"), "{:?}", menu.items);
+    world.press(Key::Down, 0);
+    world.press(Key::Enter, 0);
+    assert_eq!(world.app.text(), "[word]{font=\"TeX Gyre Heros\"}");
+    assert!(menu_line_in_submenu(&mut world, 'o', 'o', "TeX Gyre Heros").state.checked);
+    assert!(!menu_line_in_submenu(&mut world, 'o', 'o', "TeX Gyre Termes").state.checked);
+    // A style, from its submenu.
+    world.ui.input(Input::Key { key: Key::Character('o'), mods: Mods(Mods::ALT) });
+    world.settle();
+    world.press(Key::Character('y'), 0);
+    world.press(Key::Down, 0);
+    world.press(Key::Enter, 0);
+    assert!(world.app.text().starts_with("# "), "{}", world.app.text());
+}
+
+fn menu_line_in_submenu(world: &mut World, access: char, inner: char, name: &str) -> oscar_ui::Item {
+    world.ui.input(Input::Key { key: Key::Character(access), mods: Mods(Mods::ALT) });
+    world.settle();
+    world.press(Key::Character(inner), 0);
+    let menu = world.ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap();
+    world.press(Key::Escape, 0);
+    world.press(Key::Escape, 0);
+    menu.items.iter().find(|i| i.name == name).cloned().unwrap_or_else(|| panic!("no {name}"))
+}
+
+#[test]
+fn a_word_with_no_suggestions_says_so_on_a_line_that_cant_be_chosen() {
+    let mut world = World::new();
+    world.type_text("zzqxjvk");
+    let page = world.ui.find(Role::TextField, "Page").unwrap();
+    let (x, y) = (page.rect.x + 84 + 10 + 22, page.rect.y + 84 + 6);
+    world.ui.input(Input::SecondaryPress { x, y });
+    world.settle();
+    let menu = world.ui.describe().into_iter().find(|i| i.role == Role::Menu).expect("a menu");
+    let line = menu.items.iter().find(|i| i.name == "No Suggestions");
+    assert!(line.is_some_and(|l| !l.enabled), "{:?}", menu.items);
+}

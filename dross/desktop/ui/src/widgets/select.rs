@@ -1,5 +1,6 @@
 //! A closed list: shows one choice, and a popup offers the rest.
 use super::menu::MenuPopup;
+use super::type_ahead::TypeAhead;
 use crate::{
     Action, Cx, Event, Handled, InputEvent, Key, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
     Widget,
@@ -24,6 +25,7 @@ pub struct Select {
     laid_out: bool,
     wide: u32,
     tall: u32,
+    type_ahead: TypeAhead,
 }
 impl Select {
     /// `label` names it for tests and assistive technology.
@@ -38,6 +40,7 @@ impl Select {
             laid_out: false,
             wide: 0,
             tall: 0,
+            type_ahead: TypeAhead::default(),
         }
     }
     /// For a toolbar: using it leaves the keyboard where it was.
@@ -131,6 +134,18 @@ impl Widget for Select {
                 ..
             } => {
                 self.open(cx);
+                Handled::Yes
+            }
+            // Typing goes to what starts that way. A space belongs to a search already going.
+            InputEvent::Text(text) if text != " " || self.type_ahead.searching(cx.shared.now) => {
+                let options = &self.options;
+                let found = self.type_ahead.find(cx.shared.now, text, self.chosen, options.len(), |row| {
+                    options.get(row).map(String::as_str)
+                });
+                if let Some(row) = found {
+                    let id = cx.id();
+                    cx.emit(Event::RowChosen(id, row));
+                }
                 Handled::Yes
             }
             _ => Handled::No,

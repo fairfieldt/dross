@@ -8,3 +8,5 @@ save_file = {{Save}}
 replace_file = {{Replace}}
 replace_prompt = {{Replace {$name}?}}
 cancel = {{Cancel}}
+shortcut = {{Cmd+{$key}}}
+shortcut_shift = {{Cmd+Shift+{$key}}}

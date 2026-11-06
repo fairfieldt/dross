@@ -11,6 +11,8 @@ use oscar_text::{TextLayout, clean};
 const MARK: u32 = 13;
 const GAP: u32 = 6;
 const PAD: u32 = 2;
+/// How far the dotted line around focused words stands off from them.
+const RING: u32 = 3;
 /// How much smaller a detail line's text is than the label's.
 const SMALLER: u32 = 2;
 
@@ -103,6 +105,13 @@ fn draw_box(cx: &mut PaintCx, x: i32, y: i32, pressed: bool, check: Check) {
 pub(super) fn draw_check(cx: &mut PaintCx, x: i32, y: i32, color: u32) {
     for (at, top) in [2, 3, 4, 3, 2, 1, 0].into_iter().enumerate() {
         cx.fill(Rect::new(x + at as i32, y + top, 1, 2), color);
+    }
+}
+
+/// The dot of a chosen radio button or menu item, five pixels across.
+pub(super) fn draw_dot(cx: &mut PaintCx, x: i32, y: i32, color: u32) {
+    for (row, inset) in [1, 0, 0, 0, 1].into_iter().enumerate() {
+        cx.fill(Rect::new(x + inset, y + row as i32, 5 - inset as u32 * 2, 1), color);
     }
 }
 
@@ -208,7 +217,10 @@ impl Widget for Checkbox {
             detail.paint(cx, self.rtl, words_x, below, room, quiet);
         }
         if cx.focused() {
-            cx.focus_ring(Rect::new(words_x, 0, room, h));
+            let wide = self.label.width(scale).max(self.detail.as_ref().map_or(0, |d| d.width(scale)));
+            let wide = wide.min(room) + RING * 2;
+            let x = if self.rtl { room as i32 + RING as i32 - wide as i32 } else { words_x - RING as i32 };
+            cx.focus_ring(Rect::new(x, 0, wide, h));
         }
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
