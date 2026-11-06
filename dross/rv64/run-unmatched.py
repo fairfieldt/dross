@@ -199,7 +199,7 @@ def main():
     parser.add_argument("--expect", required=True)
     parser.add_argument("--initrd", type=Path, help="seedless native module bundle, at most 1 GiB")
     parser.add_argument("--live", action="store_true", help="stop capture at the required marker and leave the native system running")
-    parser.add_argument("--timeout", type=float, default=120, help="seconds from boot to the marker")
+    parser.add_argument("--timeout", "--seconds", type=float, default=120, help="seconds from boot to the marker")
     parser.add_argument("--jtag-upload", action="store_true", help="load over JTAG instead of the network, at about 40 KiB/s")
     args = parser.parse_args()
     tcl_path(args.image)

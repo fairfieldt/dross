@@ -11,6 +11,7 @@ UART and stays out of the transcript. rv64/uboot/README.md has the details.
 import binascii
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,8 +19,10 @@ import re
 import secrets
 import select
 import shlex
+import struct
 import subprocess
 import sys
+import tarfile
 import termios
 import time
 
@@ -46,11 +49,39 @@ FDT_ROOM = 4096
 SEED_SIZE = 32
 
 PRIVATE_KEY = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----\s*[A-Za-z0-9+/=]{64}")
+# SHA-256 of files inside a bundle's tar modules that hold a key but are public.
+PUBLIC_KEY_FILES = frozenset()
 
 
-def check_public(data, label):
+def tar_files(module):
+    """Yield (offset, size) of each regular file in a tar module; nothing if it isn't one."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(module), mode="r:") as archive:
+            for member in archive:
+                if member.isreg():
+                    yield member.offset_data, member.size
+    except tarfile.TarError:
+        return
+
+
+def bundle_modules(bundle):
+    """Yield (offset, size) of each module of a DROSSRV1 bundle."""
+    if bundle[:8] == b"DROSSRV1":
+        for index in range(struct.unpack_from("<Q", bundle, 8)[0]):
+            yield struct.unpack_from("<QQ", bundle, 16 + index * 80 + 64)
+
+
+def check_public(data, label, allowed=PUBLIC_KEY_FILES):
     """Refuse to serve anything holding a private key: the LAN side is cleartext."""
-    if PRIVATE_KEY.search(data):
+    if PRIVATE_KEY.search(data) is None:
+        return
+    remaining = bytearray(data)
+    for module_offset, module_size in bundle_modules(data):
+        for offset, size in tar_files(data[module_offset:module_offset + module_size]):
+            start = module_offset + offset
+            if hashlib.sha256(data[start:start + size]).hexdigest() in allowed:
+                remaining[start:start + size] = bytes(size)
+    if PRIVATE_KEY.search(remaining):
         raise ValueError(f"{label} contains a private key; it must not go over the network")
 
 

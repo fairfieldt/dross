@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host-only preflight/command tests; no UART, JTAG or board is accessed."""
+import hashlib
 import importlib.util
 import io
 from pathlib import Path
@@ -7,6 +8,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -147,6 +149,32 @@ class BootHandoffTests(unittest.TestCase):
         key = b'-----BEGIN OPENSSH PRIVATE KEY-----\n' + b'A' * 70
         with self.assertRaisesRegex(ValueError, 'private key'):
             RUN.netboot.check_public(b'x' + key, 'Image')
+
+    def test_only_listed_files_in_a_bundles_tar_may_hold_a_key(self):
+        key = b'-----BEGIN PRIVATE KEY-----\n' + b'A' * 70
+        def tar(*contents):
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode='w') as archive:
+                for i, data in enumerate(contents):
+                    info = tarfile.TarInfo(f'file{i}')
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+            return out.getvalue()
+        def packed(module):
+            data = bundle()
+            data = bytes(data[:4096]) + module
+            data = bytearray(data + bytes(-len(data) % 4096))
+            struct.pack_into('<QQ', data, 16 + 64, 4096, len(module))
+            return bytes(data)
+        listed = {hashlib.sha256(key).hexdigest()}
+        RUN.netboot.check_public(packed(tar(key, b'other')), 'initrd', listed)
+        for data in (packed(tar(key, b'other')), packed(tar(key + b'x'))):
+            with self.assertRaisesRegex(ValueError, 'private key'):
+                RUN.netboot.check_public(data, 'initrd')
+        with self.assertRaisesRegex(ValueError, 'private key'):
+            RUN.netboot.check_public(packed(tar(key, key + b'x')), 'initrd', listed)
+        with self.assertRaisesRegex(ValueError, 'private key'):
+            RUN.netboot.check_public(packed(key), 'initrd', listed)  # Not inside a tar.
 
     def test_seed_command_and_readback(self):
         seed = bytes(range(1, 33))
