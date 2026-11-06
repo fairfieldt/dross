@@ -4,6 +4,7 @@ extern crate alloc;
 
 pub mod corb;
 pub mod hdmi;
+pub mod pcm;
 
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;

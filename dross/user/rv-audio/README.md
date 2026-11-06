@@ -54,3 +54,16 @@ Register facts follow Intel HDA1.0a, the existing audiod core, upstream Linux
 [ATI codec](https://github.com/torvalds/linux/blob/v6.12/sound/pci/hda/patch_hdmi.c),
 and [ATI sink descriptor handling](https://github.com/torvalds/linux/blob/v6.12/sound/pci/hda/hda_eld.c).
 No Linux driver source is compiled or linked into audiod.
+
+`audiod::native::Controller::play_pcm` also implements a finite private PCM
+snapshot using the existing analogue driver's three-entry BDL, 100 ms silent
+drain, one-second silent guard and LPIB completion rule. It polls progress with
+interrupts disabled, stops RUN before reuse, and leaves all sample/BDL backing
+pinned until full controller teardown. `audiod::pcm::tone` generates the bounded
+low-amplitude acceptance signal. The shared layout helper keeps x86 descriptors
+unchanged.
+
+The playback method is explicitly unsafe until a platform backend has configured
+the matching Radeon AFMT/encoder, 48 kHz clocks/N/CTS and stereo audio infoframes,
+and the attached sink's validated EDID supports this format. The current probe
+does not call playback, and no AFMT setup or audible-output claim is present.

@@ -5,11 +5,11 @@ use core::sync::atomic::{Ordering, compiler_fence};
 use dross_rt::pci::{Device, DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci};
 use dross_rt::{Error, println, sys};
 
-const PCM_BYTES: usize = (crate::MAX_FRAMES * crate::FRAME_BYTES) as usize;
+const PCM_BYTES: usize = crate::pcm::SAMPLE_BYTES;
 // One second of silence after the submitted samples gives the service time to stop after BCIS.
 // No client memory is ever mapped into this DMA domain.
-const SILENCE_BYTES: usize = PCM_BYTES;
-const FORMAT: u16 = 0x11; // 48 kHz, 16 bits, 2 channels.
+const SILENCE_BYTES: usize = crate::pcm::SILENCE_BYTES;
+const FORMAT: u16 = crate::pcm::FORMAT; // 48 kHz, 16 bits, 2 channels.
 
 pub struct Hda {
     dev: Device,
@@ -501,21 +501,15 @@ impl Hda {
         self.operation_deadline = deadline;
         self.stop_stream()?;
         self.select_outputs()?;
-        self.bdl.write32(0, self.samples.iova as u32);
-        self.bdl.write32(4, (self.samples.iova >> 32) as u32);
-        self.bdl.write32(8, length as u32);
-        self.bdl.write32(12, 1);
-        let silence = self.samples.iova + PCM_BYTES as u64;
-        self.bdl.write32(16, silence as u32);
-        self.bdl.write32(20, (silence >> 32) as u32);
-        let drain = 19_200usize; // 100 ms silence drains the converter and host backend before stopping.
-        self.bdl.write32(24, drain as u32);
-        self.bdl.write32(28, 1);
-        let guard = silence + drain as u64;
-        self.bdl.write32(32, guard as u32);
-        self.bdl.write32(36, (guard >> 32) as u32);
-        self.bdl.write32(40, (SILENCE_BYTES - drain) as u32);
-        self.bdl.write32(44, 0);
+        let layout=crate::pcm::layout(self.samples.iova,frames).ok_or(Error::InvalidArgs)?;
+        for (i,descriptor) in layout.descriptors.iter().enumerate() {
+            let at=i*16;
+            self.bdl.write32(at,descriptor.address as u32);
+            self.bdl.write32(at+4,(descriptor.address>>32)as u32);
+            self.bdl.write32(at+8,descriptor.bytes);
+            self.bdl.write32(at+12,descriptor.interrupt as u32);
+        }
+        let drain=crate::pcm::DRAIN_BYTES;
         let s = self.stream;
         w8(&self.mmio, s, 1);
         wait(|| self.mmio.read8(s) & 1 != 0, sys::after_ms(100))?;
