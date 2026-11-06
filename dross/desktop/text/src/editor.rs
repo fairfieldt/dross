@@ -216,6 +216,12 @@ impl Editor {
             .map_or(0, |l| crate::ceil(l.height()))
     }
 
+    /// Height of the first lines only, after `refresh`.
+    pub fn height_of(&self, lines: usize) -> u32 {
+        let heights = self.inner.try_layout().into_iter().flat_map(|l| l.lines().take(lines));
+        crate::ceil(heights.map(|line| line.metrics().line_height).sum())
+    }
+
     pub fn baseline(&self) -> i32 {
         self.inner
             .try_layout()

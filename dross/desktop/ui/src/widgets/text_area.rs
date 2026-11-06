@@ -58,6 +58,8 @@ pub struct TextArea {
     /// that the control and its text don't jump when a taller script is typed.
     line_height: u32,
     strut_baseline: i32,
+    /// The height of a line in the plain font, which is what lines past the first are counted in.
+    plain_line: u32,
     /// Horizontal scroll of a single line, in physical pixels.
     scroll_x: i32,
     /// Physical width available to a single line.
@@ -104,6 +106,7 @@ impl TextArea {
             selecting: false,
             line_height: 16,
             strut_baseline: 0,
+            plain_line: 16,
             scroll_x: 0,
             field_width: 0,
             fill: false,
@@ -414,9 +417,9 @@ impl TextArea {
         self.edited(cx, true);
     }
 
-    /// Height of the document in physical pixels.
+    /// Height of the document in physical pixels, with the room above its first line.
     fn content_height(&self) -> u32 {
-        self.editor.as_ref().map_or(0, |e| e.height())
+        self.editor.as_ref().map_or(0, |e| e.height() + self.top_shift())
     }
 
     /// The scrollbar's thumb in logical pixels: its top and height.
@@ -484,17 +487,25 @@ impl TextArea {
         let strut = text.layout(STRUT, &style, None);
         self.line_height = strut.height().max(1);
         self.strut_baseline = strut.baseline();
+        self.plain_line = text.layout("Mg", &style, None).height().max(1);
         self.initial = String::new();
         self.editor = Some(editor);
     }
 
-    /// How far the text sits below the top of its area, in physical pixels, to keep the first
-    /// baseline on the strut's whatever fonts the text uses.
+    /// How far the first line is from the strut's, in physical pixels, to keep its baseline on the strut's
+    /// whatever fonts the text uses.
+    fn to_strut(&self) -> i32 {
+        self.editor.as_ref().map_or(0, |e| self.strut_baseline - e.baseline())
+    }
+
+    /// How far the text sits below the top of its area, in physical pixels.
     fn text_shift(&self) -> i32 {
-        self.editor
-            .as_ref()
-            .map_or(0, |e| self.strut_baseline - e.baseline())
-            - self.scroll_y
+        self.to_strut() - self.scroll_y
+    }
+
+    /// The room above the first line, in physical pixels.
+    fn top_shift(&self) -> u32 {
+        self.to_strut().max(0) as u32
     }
 
     /// Scrolls so the caret is visible.
@@ -502,10 +513,11 @@ impl TextArea {
         let Some(caret) = self.editor.as_ref().and_then(|e| e.caret()) else {
             return;
         };
+        let bottom = caret.y + caret.height as i32 + self.top_shift() as i32;
         if caret.y < self.scroll_y {
             self.scroll_y = caret.y;
-        } else if caret.y + caret.height as i32 > self.scroll_y + view as i32 {
-            self.scroll_y = caret.y + caret.height as i32 - view as i32;
+        } else if bottom > self.scroll_y + view as i32 {
+            self.scroll_y = bottom - view as i32;
         }
         self.scroll_y = self.scroll_y.max(0);
         if self.field_width == 0 {
@@ -892,22 +904,18 @@ impl Widget for TextArea {
         if let Some(placeholder) = &mut self.placeholder_layout {
             placeholder.rewrap(wrap);
         }
-        let height = {
-            let system = &mut cx.shared.text;
-            let editor = self.editor.as_mut().unwrap();
-            editor.set_width(wrap);
-            editor.refresh(system);
-            editor.height()
-        };
+        let system = &mut cx.shared.text;
+        let editor = self.editor.as_mut().unwrap();
+        editor.set_width(wrap);
+        editor.refresh(system);
+        let height = editor.height();
+        let most = editor.height_of(self.max_lines as usize);
         let line = self.line_height;
-        // A single line grows for text taller than the strut rather than clipping it.
-        let top_shift = self
-            .editor
-            .as_ref()
-            .map_or(0, |e| self.strut_baseline - e.baseline())
-            .max(0) as u32;
+        let top_shift = self.top_shift();
+        // A line grows for text taller than the strut rather than clipping it. Only the first holds the strut, so that
+        // the first letter of a taller script moves nothing: lines are counted as they are, not as the tallest could be.
         let shown = if self.multi_line {
-            (height + top_shift).clamp(line * self.min_lines, line * self.max_lines)
+            (most + top_shift).max(line + self.plain_line * (self.min_lines - 1))
         } else {
             (height + top_shift).max(line)
         };
