@@ -318,6 +318,56 @@ static void large(const char *path) {
     printf("maptest: mmap after all were unmapped: %.2f s\n", now() - t3);
     munmap(c, st.st_size);
 }
+/* Small reads share what one read brought (OpenFile::read_along in unixd): a change must still show at once. */
+static void small_reads(const char *dir) {
+    char path[256], other[256], back[1024], block[8192];
+    snprintf(path, sizeof path, "%s/small", dir);
+    snprintf(other, sizeof other, "%s/small-link", dir);
+    int w = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644), r = open(path, O_RDONLY);
+    CHECK(w >= 0 && r >= 0);
+    memset(block, 'a', sizeof block);
+    for (int i = 0; i < 12; i++) CHECK(write(w, block, sizeof block) == sizeof block);
+    CHECK(read(r, back, 1024) == 1024 && back[0] == 'a');
+    /* Through another descriptor, and another name. */
+    CHECK(pwrite(w, "b", 1, 2000) == 1);
+    CHECK(pread(r, back, 1, 2000) == 1 && back[0] == 'b');
+    CHECK(link(path, other) == 0);
+    int l = open(other, O_WRONLY);
+    CHECK(l >= 0 && pread(r, back, 1, 3000) == 1);
+    CHECK(pwrite(l, "c", 1, 3000) == 1);
+    CHECK(pread(r, back, 1, 3000) == 1 && back[0] == 'c');
+    CHECK(close(l) == 0);
+    /* From another process. */
+    CHECK(pread(r, back, 1, 4000) == 1 && back[0] == 'a');
+    pid_t child = fork();
+    if (child == 0) _exit(pwrite(w, "d", 1, 4000) == 1 ? 0 : 1);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(pread(r, back, 1, 4000) == 1 && back[0] == 'd');
+    /* Mapped writable after being read. */
+    char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, w, 0);
+    CHECK(m != MAP_FAILED);
+    m[5000] = 'e';
+    CHECK(pread(r, back, 1, 5000) == 1 && back[0] == 'e');
+    m[5001] = 'f';
+    CHECK(pread(r, back, 2, 5000) == 2 && !memcmp(back, "ef", 2));
+    CHECK(munmap(m, 8192) == 0);
+    CHECK(pread(r, back, 1, 5001) == 1 && back[0] == 'f');
+    /* Growing and shrinking: a read past what it brought asks again, and SEEK_END asks for the size. */
+    off_t size = lseek(r, 0, SEEK_END);
+    CHECK(size == 12 * (off_t)sizeof block);
+    CHECK(read(r, back, 1024) == 0);
+    CHECK(pwrite(w, "g", 1, size) == 1);
+    CHECK(read(r, back, 1024) == 1 && back[0] == 'g');
+    CHECK(lseek(r, 0, SEEK_END) == size + 1);
+    CHECK(pread(r, back, 1, 100) == 1);
+    CHECK(ftruncate(w, 200) == 0);
+    CHECK(pread(r, back, 1024, 100) == 100);
+    CHECK(pread(r, back, 1, 300) == 0);
+    CHECK(lseek(r, 0, SEEK_END) == 200);
+    CHECK(close(r) == 0 && close(w) == 0 && unlink(path) == 0 && unlink(other) == 0);
+}
+
 static void verify(const char *dir) {
     char path[256];
     snprintf(path, sizeof path, "%s/shared", dir);
@@ -336,7 +386,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (argc > 2 && !strcmp(argv[2], "large")) large(argv[1]);
     else if (argc > 2 && !strcmp(argv[2], "verify")) verify(argv[1]);
-    else { coherence(argv[1]); partly_loaded(argv[1]); }
+    else { coherence(argv[1]); partly_loaded(argv[1]); small_reads(argv[1]); }
     printf("maptest: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

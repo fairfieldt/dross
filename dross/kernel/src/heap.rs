@@ -13,12 +13,76 @@ impl Segment { const fn empty() -> Self { Self { heap: Heap::empty(), base: 0, b
 struct KernelHeap(Mutex<[Segment; SEGMENTS]>);
 #[global_allocator]
 static HEAP: KernelHeap = KernelHeap(Mutex::new([const { Segment::empty() }; SEGMENTS]));
+/// Blocks freed recently, by size: a forwarded Linux call makes and frees about 17 small objects, and with one first-fit
+/// list under one lock, 4 to 5 CPUs spent 90% of a kernel build here (results/selfhost-perf/prof3).
+const CLASSES: [usize; 13] = [16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096];
+/// All blocks are this aligned, so their sizes alone decide their class. More alignment goes to the segments.
+const CLASS_ALIGN: usize = 16;
+/// What a class keeps, at most: more goes back to the segments, for any size to use.
+const CLASS_BYTES: usize = 256 << 10;
+const CLASS_BLOCKS: usize = 1024;
+#[repr(align(64))]
+struct Class { free: Mutex<(*mut u8, usize)> }
+// SAFETY: the list is only reached through its lock, and what it points to is free memory nothing else refers to.
+unsafe impl Sync for Class {}
+static FREE: [Class; CLASSES.len()] = [const { Class { free: Mutex::new((core::ptr::null_mut(), 0)) } }; CLASSES.len()];
+fn class_of(layout: Layout) -> Option<usize> {
+    if layout.align() > CLASS_ALIGN { return None; }
+    CLASSES.iter().position(|&size| layout.size() <= size)
+}
+fn class_layout(class: usize) -> Layout {
+    // SAFETY: the sizes above are multiples of the alignment and not near overflow.
+    unsafe { Layout::from_size_align_unchecked(CLASSES[class], CLASS_ALIGN) }
+}
+/// Gives everything the classes hold back to the segments, so that the segments' count is what is in use, and a segment
+/// holding only blocks kept here can go.
+pub fn drain_classes() {
+    for (class, list) in FREE.iter().enumerate() {
+        let (mut block, _) = core::mem::replace(&mut *list.free.lock(), (core::ptr::null_mut(), 0));
+        while !block.is_null() {
+            // SAFETY: free blocks start with the next one, and came from `free_block` with this class's layout.
+            let next = unsafe { *(block as *const *mut u8) };
+            unsafe { HEAP.free_block(block, class_layout(class)); }
+            block = next;
+        }
+    }
+}
 static RETIRED: AtomicBool = AtomicBool::new(false);
 static COLLECTING: AtomicBool = AtomicBool::new(false);
 static DIRTY_TABLES: AtomicBool = AtomicBool::new(false);
 
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let Some(class) = class_of(layout) else { return unsafe { self.allocate_block(layout) } };
+        {
+            let mut list = FREE[class].free.lock();
+            let block = list.0;
+            if !block.is_null() {
+                // SAFETY: a free block holds the next one.
+                list.0 = unsafe { *(block as *const *mut u8) };
+                list.1 -= 1;
+                return block;
+            }
+        }
+        unsafe { self.allocate_block(class_layout(class)) }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        let Some(class) = class_of(layout) else { return unsafe { self.free_block(pointer, layout) } };
+        {
+            let mut list = FREE[class].free.lock();
+            if list.1 < CLASS_BLOCKS.min(CLASS_BYTES / CLASSES[class]) {
+                // SAFETY: the caller is done with this block, which is at least 16 bytes and aligned to 16.
+                unsafe { *(pointer as *mut *mut u8) = list.0; }
+                list.0 = pointer;
+                list.1 += 1;
+                return;
+            }
+        }
+        unsafe { self.free_block(pointer, class_layout(class)) }
+    }
+}
+impl KernelHeap {
+    unsafe fn allocate_block(&self, layout: Layout) -> *mut u8 {
         let mut segments = self.0.lock();
         for segment in segments.iter_mut().filter(|s| s.bytes != 0) {
             if let Ok(pointer) = segment.heap.allocate_first_fit(layout) {
@@ -50,7 +114,7 @@ unsafe impl GlobalAlloc for KernelHeap {
             Err(_) => { segment.retired = true; RETIRED.store(true, Ordering::Release); core::ptr::null_mut() }
         }
     }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+    unsafe fn free_block(&self, pointer: *mut u8, layout: Layout) {
         let mut segments = self.0.lock();
         let (index, segment) = segments.iter_mut().enumerate().find(|(_, s)| s.bytes != 0
             && pointer as u64 >= s.base && (pointer as u64) < s.base + s.bytes as u64).expect("kernel heap pointer");
@@ -72,6 +136,7 @@ pub fn has_retired() -> bool { RETIRED.load(Ordering::Acquire) }
 /// Committed bytes, occupied allocator bytes, and whether reclamation is pending.
 /// Sampling allocates nothing and never holds the frame allocator lock.
 pub fn stats() -> (u64, u64, bool) {
+    drain_classes();
     let segments = HEAP.0.lock();
     let committed = segments.iter().map(|s| s.bytes as u64).sum();
     let used = segments.iter().filter(|s| s.bytes != 0).map(|s| s.heap.used() as u64).sum();

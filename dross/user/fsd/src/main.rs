@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use dross_abi::vm;
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::{Handle, println, sys};
+mod cache;
 mod lwext4;
 mod native;
 use alloc::ffi::CString;
@@ -38,6 +39,7 @@ struct Disk {
     start: u64,
     len: u64,
     failed: bool,
+    cache: cache::Cache,
 }
 
 impl Disk {
@@ -75,6 +77,7 @@ impl Disk {
             start: 0,
             len: block_size.checked_mul(blocks).ok_or(-22)?,
             failed: false,
+            cache: cache::Cache::new(),
         })
     }
 
@@ -198,7 +201,57 @@ impl Disk {
             return Err(5);
         }
         self.cached = None;
-        let mut block = lba + self.start / size;
+        let block = lba + self.start / size;
+        if !write && self.read_cached(block, buf, len).is_ok() {
+            return Ok(());
+        }
+        self.uncached(write, block, buf, len)
+    }
+    /// A read through the cache, in whole chunks. An error may be from a part nobody asked for.
+    fn read_cached(&mut self, mut block: u64, buf: *mut u8, len: usize) -> Result<(), i64> {
+        let size = self.block_size;
+        let per_chunk = cache::CHUNK / size;
+        if per_chunk == 0 {
+            return Err(22);
+        }
+        let per_window = self.window.len() as u64 / cache::CHUNK;
+        let mut at = 0;
+        while at < len {
+            let chunk = block / per_chunk;
+            let skip = (block % per_chunk * size) as usize;
+            if let Some(memory) = self.cache.get(chunk) {
+                let n = (len - at).min(cache::CHUNK as usize - skip);
+                // SAFETY: a whole chunk, and the read callback supplies an exclusive output buffer.
+                unsafe { core::ptr::copy_nonoverlapping(memory.add(skip), buf.add(at), n) };
+                at += n;
+                block += n as u64 / size;
+                continue;
+            }
+            let wanted = (len - at + skip).div_ceil(cache::CHUNK as usize) as u64;
+            let mut chunks = 1;
+            while chunks < wanted.min(per_window) && !self.cache.holds(chunk + chunks) {
+                chunks += 1;
+            }
+            let count = chunks * per_chunk;
+            if (chunk + chunks).checked_mul(per_chunk).is_none_or(|end| end > self.blocks) {
+                return Err(22);
+            }
+            self.command(1, chunk * per_chunk, count as u32)?;
+            let window = self.window.as_ptr();
+            for i in 0..chunks {
+                // SAFETY: `chunks` chunks fit in the window, which was just read into.
+                self.cache.put(chunk + i, unsafe { window.add((i * cache::CHUNK) as usize) });
+            }
+            let n = (len - at).min((chunks * cache::CHUNK) as usize - skip);
+            // SAFETY: within the window, and as above.
+            unsafe { core::ptr::copy_nonoverlapping(window.add(skip), buf.add(at), n) };
+            at += n;
+            block += n as u64 / size;
+        }
+        Ok(())
+    }
+    fn uncached(&mut self, write: bool, mut block: u64, buf: *mut u8, len: usize) -> Result<(), i64> {
+        let size = self.block_size;
         let mut at = 0;
         while at < len {
             let n = (len - at).min(self.window.len());
@@ -208,7 +261,11 @@ impl Disk {
                 // Do not create a mutable slice for write-source memory.
                 unsafe { core::ptr::copy_nonoverlapping(buf.add(at), self.window.as_mut_ptr(), n) };
             }
-            if let Err(e) = self.command(if write { 2 } else { 1 }, block, count) {
+            let result = self.command(if write { 2 } else { 1 }, block, count);
+            if write {
+                self.cache_wrote(block, n, result.is_ok());
+            }
+            if let Err(e) = result {
                 if write {
                     self.failed = true
                 }
@@ -222,6 +279,27 @@ impl Disk {
             block += count as u64;
         }
         Ok(())
+    }
+    /// The window's first `n` bytes were written at `block`, or may have been.
+    fn cache_wrote(&mut self, block: u64, n: usize, written: bool) {
+        let size = self.block_size;
+        let per_chunk = cache::CHUNK / size;
+        if per_chunk == 0 {
+            return;
+        }
+        let mut done = 0;
+        while done < n {
+            let at = block + done as u64 / size;
+            let offset = (at % per_chunk * size) as usize;
+            let part = (n - done).min(cache::CHUNK as usize - offset);
+            if written {
+                // SAFETY: `done + part` is within the window.
+                self.cache.wrote(at / per_chunk, offset, unsafe { self.window.as_ptr().add(done) }, part);
+            } else {
+                self.cache.forget(at / per_chunk);
+            }
+            done += part;
+        }
     }
 }
 #[unsafe(no_mangle)]
@@ -859,7 +937,7 @@ fn map_file(mapped: &mut Vec<Mapped>, fd: i32, ch: Handle, write: bool, need: u6
     Ok(())
 }
 /// One turn for a file's memory, for those waiting to have it. True if something was done.
-fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>) -> Result<bool, i64> {
+fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>, ready: Handle) -> Result<bool, i64> {
     // Those who stopped waiting (a killed thread's reply channel closes).
     let mut i = 0;
     while i < m.waiting.len() {
@@ -896,8 +974,14 @@ fn map_turn(m: &mut Mapped, clients: &mut Vec<Client>) -> Result<bool, i64> {
             let _ = sys::close(ch);
             continue;
         }
+        let bit = client_bit(clients);
+        if sys::channel_bind(ch, ready, bit).is_err() {
+            let _ = unsafe { lwext4::oscar_close(own) };
+            let _ = sys::close(ch);
+            continue;
+        }
         m.holders += 1;
-        clients.push(Client { ch, fd: own, mapped: Some(m.inode) });
+        clients.push(Client { ch, fd: own, mapped: Some(m.inode), bit });
     }
     Ok(true)
 }
@@ -907,6 +991,13 @@ struct Client {
     fd: i32,
     /// The inode whose memory it holds.
     mapped: Option<u64>,
+    /// What it signals on the main notification.
+    bit: u64,
+}
+/// Clients share the bits above the first, which is for everything looked at on every pass. Looking at all of them for
+/// each request took about 85 system calls per request on a compile (results/selfhost-perf/hello8a), most of this server's time.
+pub(crate) fn client_bit(clients: &[Client]) -> u64 {
+    2 << (clients.len() % 63)
 }
 fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, Option<Handle>), i64> {
     let u32at = |at: usize| -> Result<u32, i64> {
@@ -1233,8 +1324,11 @@ fn main(boot: Handle) -> i32 {
     let mut req = alloc::vec![0u8;dross_abi::MSG_BYTES];
     let mut commit_at = sys::after_ms(COMMIT_MS);
     let mut checkpoint_at = sys::after_ms(CHECKPOINT_MS);
+    let mut pending = 0;
     loop {
         let mut progress = false;
+        // First, so that a signal taken here was sent before anything below looks: one sent later stays for the wait.
+        let signalled = core::mem::take(&mut pending) | sys::notify_wait(ready, 0).unwrap_or(0);
         let _ = unsafe { lwext4::oscar_maintain() };
         // Like ext4's commit interval: what wasn't synced reaches the disk within 5 s, however busy this is, and a crash
         // loses no more. The clocks start when there is something to do.
@@ -1300,7 +1394,7 @@ fn main(boot: Handle) -> i32 {
                 if m.waiting.is_empty() {
                     continue;
                 }
-                match map_turn(m, &mut clients) {
+                match map_turn(m, &mut clients, ready) {
                     Ok(true) => {
                         progress = true;
                         break;
@@ -1343,11 +1437,17 @@ fn main(boot: Handle) -> i32 {
         // Observe closed file capabilities before allocating another inode.
         let mut i = 0;
         while i < clients.len() {
-            let (ch, fd) = (clients[i].ch, clients[i].fd);
+            let (ch, fd, bit) = (clients[i].ch, clients[i].fd, clients[i].bit);
+            if signalled & bit == 0 {
+                i += 1;
+                continue;
+            }
             let mut hs = [Handle(0); 1];
             match sys::channel_read(ch, &mut req, &mut hs, 0) {
                 Ok((n, nh)) => {
                     progress = true;
+                    // There may be more.
+                    pending |= bit;
                     let _ = unsafe { lwext4::oscar_maintain() };
                     let op = req.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
                     // Writes may share a transaction, and reads and asking for the size don't change anything.
@@ -1422,11 +1522,12 @@ fn main(boot: Handle) -> i32 {
                         check(unsafe {
                             lwext4::oscar_open(p.as_ptr(), (flags & 3) as i32, &mut fd)
                         })?;
-                        if sys::channel_bind(ch, ready, 1).is_err() {
+                        let bit = client_bit(&clients);
+                        if sys::channel_bind(ch, ready, bit).is_err() {
                             let _ = unsafe { lwext4::oscar_close(fd) };
                             return Err(-5);
                         }
-                        clients.push(Client { ch, fd, mapped: None });
+                        clients.push(Client { ch, fd, mapped: None, bit });
                         Ok((0i64.to_le_bytes().to_vec(), None))
                     })();
                     if opened.is_err() {
@@ -1474,7 +1575,8 @@ fn main(boot: Handle) -> i32 {
                 (true, true) => commit_at.min(checkpoint_at),
             };
             match sys::notify_wait(ready, deadline) {
-                Ok(_) | Err(dross_rt::Error::TimedOut) => {}
+                Ok(bits) => pending |= bits,
+                Err(dross_rt::Error::TimedOut) => {}
                 Err(e) => {
                     println!("stopping: can't wait for work: {e:?}");
                     break;
