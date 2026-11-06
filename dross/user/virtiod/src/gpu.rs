@@ -1,7 +1,7 @@
 //! A virtio GPU as a scanout of the kernel's framebuffer, which programs write as they would a firmware one. The device
 //! keeps its own copy of the pixels, so they are copied over at a steady rate.
 use crate::device::{COMMAND_MS, Device, Dma};
-use dross_rt::{Handle, println, sys};
+use dross_rt::{Handle, deadline::{Deadline, Duration}, println, sys, thread};
 use virtiod::queue::{Queue, Segment};
 
 const CONTROL: u32 = 0;
@@ -33,6 +33,10 @@ struct Gpu {
     irq: Handle,
 }
 impl Gpu {
+    fn acknowledge(&self) {
+        self.device.interrupted();
+        let _ = sys::irq_ack(self.irq);
+    }
     /// Nothing can reach the buffers once the device is reset.
     fn stop(self, ring: Dma) {
         self.device.reset();
@@ -65,11 +69,14 @@ impl Gpu {
         let deadline = sys::after_ms(COMMAND_MS);
         while self.queue.pop().is_none() {
             if sys::notify_wait(self.notification, deadline).is_err() {
-                panic!("virtio GPU command {kind:#x} timed out");
+                println!("virtiod: GPU command {kind:#x} timed out");
+                return false;
             }
-            self.device.interrupted();
-            let _ = sys::irq_ack(self.irq);
+            self.acknowledge();
         }
+        // A command can finish before anything waits for it. Its interrupt mustn't stay masked and its line high,
+        // or the next command's completion raises no interrupt at all.
+        self.acknowledge();
         dross_abi::io::dma_acquire();
         // SAFETY: as above, and the device has given the chain back.
         u32::from_le(unsafe { ((self.buffer.address + REPLY) as *const u32).read_volatile() }) == OK_NO_DATA
@@ -105,7 +112,6 @@ pub fn run(device: Device, display: Geometry) {
             gpu.stop(ring);
             return;
         }
-        // Waits for nothing else, as only commands interrupt.
-        let _ = sys::notify_wait(notification, sys::after_ms(FRAME_MS));
+        thread::sleep_until(Deadline::from_now(Duration::from_millis(FRAME_MS)));
     }
 }

@@ -173,7 +173,11 @@ def changes_display(socket_path, work, action, what):
     deadline = time.monotonic() + 15
     while screen(socket_path, work, 'after')[2] == before:
         if time.monotonic() > deadline:
-            raise RuntimeError(f'{what} changed nothing on the display')
+            # Whether it's the one event that was lost, or everything since.
+            action()
+            time.sleep(2)
+            again = screen(socket_path, work, 'after')[2] != before
+            raise RuntimeError(f'{what} changed nothing on the display; {"it did on a retry" if again else "nor did a retry"}')
         time.sleep(.2)
 
 
