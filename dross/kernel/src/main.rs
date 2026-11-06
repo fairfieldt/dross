@@ -55,6 +55,7 @@ mod mem;
 #[path = "arch/riscv64/mem.rs"]
 mod mem;
 mod memory;
+mod random;
 #[path = "mem/physical.rs"]
 mod physical;
 #[cfg(target_arch = "riscv64")]
@@ -200,7 +201,7 @@ fn start_init(info: &BootInfo, acpi: &firmware::Acpi) {
         qemu::exit(false);
     };
     #[cfg(feature = "unix")]
-    linux::unix::entropy::initialize(info.modules().iter().find(|m| m.name() == "entropy.seed").map(|m| Memory::module(m.phys, m.size)));
+    random::initialize(info.modules().iter().find(|m| m.name() == "entropy.seed").map(|m| Memory::module(m.phys, m.size)));
     let image = Memory::module(m.phys, m.size);
     let (mine, theirs) = ChannelEnd::pair();
     let mut text = alloc::string::String::new();

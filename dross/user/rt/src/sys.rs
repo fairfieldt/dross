@@ -323,7 +323,8 @@ pub fn after_ms(ms: u64) -> u64 {
     clock().saturating_add(ms.saturating_mul(1_000_000))
 }
 
-/// Secure entropy from a kernel built with the Unix feature. No fallback to time.
+/// Secure kernel entropy. Returns ShouldWait until fresh boot entropy is available.
+/// No fallback to a clock, counter or fixed seed.
 pub fn random(bytes: &mut [u8]) -> Result<()> {
     syscall(n::RANDOM, [bytes.as_mut_ptr() as u64, bytes.len() as u64, 0, 0, 0, 0]).map(|_| ())
 }

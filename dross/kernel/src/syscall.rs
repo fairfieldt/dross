@@ -228,11 +228,10 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
             let image = crate::linux::unix::vfs::program(path).map_err(|_| Error::NotFound)?;
             insert(&mut incoming, Object::Memory(image))
         }
-        #[cfg(feature = "unix")]
         sys::RANDOM => {
             if a[1] > MSG_BYTES as u64 { return Err(Error::InvalidArgs); }
             let mut bytes = alloc::vec![0; a[1] as usize];
-            crate::linux::unix::entropy::fill(&mut bytes).map_err(|_| Error::ShouldWait)?;
+            crate::random::fill(&mut bytes).map_err(|_| Error::ShouldWait)?;
             copy_out(&p, a[0], &bytes).map(|_| a[1])
         }
         sys::THREAD_START => {
