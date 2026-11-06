@@ -39,6 +39,20 @@ no interrupt resource is required. It can serve the existing netd `@ethernet`
 interface without changing the wire protocol. Diagnostic ARP/ICMP operates only
 when no OETH endpoint is supplied and an explicit local address is provided.
 
-Validation to date: host tests and RV64 cross-build only. Controller/PHY identity,
-negotiation, actual packets and halt/reclaim on physical Unmatched are not yet
-claimed. Coherence attestation must not be supplied without platform proof.
+Physical Unmatched acceptance passed on 2026-11-05. The controller reported
+module `10070109`, design `02108511`, PHY `00070772`, firmware station address
+`70:b3:d5:92:f4:ae`, and a negotiated 1000 Mb/s full-duplex link. The live GEM
+clock was 125125000 Hz. Through OETH and the existing native Netstack3 service,
+an isolated client verified 65,573 echoed binary TCP bytes and EOF. The driver
+completed 114 TX and 93 RX frames with zero software drops, halted, reclaimed
+its DMA allocation and exited; the supervisor verified zero charged account
+bytes and a successful system halt. See [stack acceptance](../rv-net-stack/README.md)
+for the exact image/log identifiers and route configuration.
+
+Host validation includes 19 register/descriptor/packet/DHCP tests, 6 config
+validation tests, 7 private-DTB handoff tests, 7 bootinfo tests and the existing
+2 OETH codec tests. Native seeded and unseeded RANDOM smoke checks pass on
+QEMU; native RV64 and x86 Unix kernel cross-builds pass. This is functional packet and
+teardown evidence, without a throughput or physical IPv6 claim. The bounded
+DHCP bootstrap does not implement lease renewal. Coherence attestation still
+requires the platform proof documented in PROVENANCE.md.
