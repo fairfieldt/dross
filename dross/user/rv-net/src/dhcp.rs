@@ -83,8 +83,22 @@ pub fn request(
     let p = &mut b[42..];
     p[0..4].copy_from_slice(&[1, 1, 6, 0]);
     p[4..8].copy_from_slice(&xid.to_be_bytes());
-    p[8..10].copy_from_slice(&seconds.to_be_bytes());
-    p[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+    p[8..10].copy_from_slice(
+        &if message == Message::Decline {
+            0
+        } else {
+            seconds
+        }
+        .to_be_bytes(),
+    );
+    p[10..12].copy_from_slice(
+        &if message == Message::Decline {
+            0u16
+        } else {
+            0x8000u16
+        }
+        .to_be_bytes(),
+    );
     p[28..34].copy_from_slice(&mac);
     p[236..240].copy_from_slice(&[99, 130, 83, 99]);
     option(&mut b, 53, &[message as u8]);
@@ -99,8 +113,10 @@ pub fn request(
         option(&mut b, 50, &selected.address);
         option(&mut b, 54, &selected.server);
     }
-    option(&mut b, 55, &[1, 3, 6, 51]);
-    option(&mut b, 57, &576u16.to_be_bytes());
+    if message != Message::Decline {
+        option(&mut b, 55, &[1, 3, 6, 51]);
+        option(&mut b, 57, &576u16.to_be_bytes());
+    }
     b.push(255);
     b.resize(b.len().max(342), 0);
     let iplen = (b.len() - 14) as u16;
@@ -336,5 +352,19 @@ mod tests {
         b[20..22].copy_from_slice(&0x2000u16.to_be_bytes());
         fix(&mut b);
         assert!(parse(&b, MAC, XID).is_err());
+    }
+    #[test]
+    fn decline_omits_requested_parameters_and_broadcast_flag() {
+        let selected = parse(&reply(), MAC, XID).unwrap().unwrap();
+        let b = request(MAC, XID, Message::Decline, Some(selected), 9).unwrap();
+        assert_eq!(&b[50..54], &[0; 4]);
+        let mut at = 282;
+        let mut tags = alloc::vec![];
+        while b[at] != 255 {
+            tags.push(b[at]);
+            at += 2 + b[at + 1] as usize;
+        }
+        assert_eq!(tags, alloc::vec![53, 61, 50, 54]);
+        assert_eq!(udp_checksum(&b[26..30], &b[30..34], &b[34..]), 0);
     }
 }

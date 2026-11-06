@@ -45,3 +45,13 @@ then disables transmit and verifies NCR before clearing queue addresses. This
 follows the Linux and U-Boot teardown convention. A halt timeout never authorizes
 DMA reclamation; the native allocation's Drop only closes mappings/handles and
 leaves the kernel pin ledger intact. Physical verification remains necessary.
+
+The optional bounded DHCP bootstrap uses the BOOTP/DHCP field layout in
+[RFC 2131](https://www.rfc-editor.org/rfc/rfc2131.html), especially §4.4.1 and
+tables 4–5, and the option encodings in
+[RFC 2132](https://www.rfc-editor.org/rfc/rfc2132.html), §§3 and 9. It checks
+IPv4 and UDP checksums and rejects fragmented replies, malformed/duplicate
+critical options, a different transaction or a different client address. It is
+an acceptance bootstrap with bounded retries and a short session, without
+lease renewal, rebinding, saved leases or BOOTP option overloading. It never
+chooses an unleased local address as a fallback.
