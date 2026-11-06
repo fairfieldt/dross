@@ -25,8 +25,8 @@ impl App {
             Key::Forward => self.forward(ui),
             Key::Function(5) if bare && !shift => self.refresh_all(ui),
             Key::Function(6) if bare => self.move_pane(ui, shift),
-            Key::Function(10) if bare && shift => self.keyboard_menu(ui),
-            Key::Menu => self.keyboard_menu(ui),
+            Key::Function(10) if bare && shift => self.menu_key(ui, key, mods),
+            Key::Menu => self.menu_key(ui, key, mods),
             Key::Character(letter @ ('j' | 'J' | 'k' | 'K')) if bare => self.step(ui, matches!(letter, 'j' | 'J')),
             Key::Character(c) if command => return self.command_key(ui, c),
             _ => return false,
@@ -59,6 +59,13 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// A section with more to say of its rows has first go at the keys for a row's menu.
+    fn menu_key<B: Backend>(&mut self, ui: &mut Ui<B>, key: Key, mods: Mods) {
+        if !self.route_event(ui, oscar_ui::Event::UnhandledKey { key, mods }) {
+            self.keyboard_menu(ui);
+        }
     }
 
     /// The keyboard follows the window to a section, so that the keys for its list work at once.

@@ -62,7 +62,12 @@ impl App {
                 ui.update(self.commands.copy_link, |_, cx| cx.set_clipboard(&link));
                 self.shared.say(ui, m::link_copied());
             }
-            Event::ContextMenu { id, row: Some(row), x, y } if id == self.list => self.row_menu(ui, row, x, y, false),
+            // A section with more to say of its rows has first go.
+            Event::ContextMenu { id, row: Some(row), x, y } if id == self.list => {
+                if !self.route_event(ui, event) {
+                    self.row_menu(ui, row, x, y, false);
+                }
+            }
             Event::Command(ROW_COPY_LINK) => {
                 if let Some(route) = self.menu_row.take() {
                     let link = self.link_to(&route);
