@@ -1,4 +1,5 @@
 //! Device-tree/SBI platform entry, shared by QEMU and FU740 boards.
+mod devices;
 use crate::{
     cpu,
     ipc::{ChannelEnd, Message},
@@ -434,6 +435,10 @@ extern "C" fn rv_boot(hart: u64, dtb: usize) -> ! {
     descriptor.extend_from_slice(&(u32::from(sifive)).to_le_bytes());
     mine.write(Message::new(descriptor, handles))
         .unwrap_or_else(|_| panic!("bootstrap"));
+    // The native execution-test message remains stable. A second, named
+    // bootstrap message supplies optional board resources to platform drivers.
+    mine.write(devices::bootstrap(&fdt))
+        .unwrap_or_else(|_| panic!("platform bootstrap"));
     process::spawn(
         "rv-init",
         &image,
@@ -471,5 +476,6 @@ extern "C" fn rv_ap(hart: u64, _: u64) -> ! {
 
 pub fn device_memory_allowed(pa: u64, len: u64) -> bool {
     let uart = UART.load(Ordering::Relaxed) & !4095;
-    pa >= uart && pa.checked_add(len).is_some_and(|end| end <= uart + 4096)
+    (pa >= uart && pa.checked_add(len).is_some_and(|end| end <= uart + 4096))
+        || devices::allowed(pa, len)
 }

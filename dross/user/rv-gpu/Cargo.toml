@@ -1,0 +1,14 @@
+[package]
+name = "rv-gpu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[[bin]]
+name = "rv-gpu"
+test = false
+bench = false
+[dependencies]
+dross-rt = { path = "../rt", features = ["runtime"] }
+dross-abi = { path = "../../abi" }
+pcid = { path = "../pcid" }
+gpud-platform = { path = "../../../driver/platform", default-features = false }

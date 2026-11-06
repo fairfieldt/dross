@@ -138,6 +138,44 @@ Native display bring-up needs FU740 PCIe resources and device mappings plus
 Cedar display initialization; acceleration also needs a DMA/interrupt path
 and Cedar engine support. The present RV64 DMA-domain API returns NotFound.
 
+### Native PCIe/Cedar probe
+
+The first native graphics payload passed on this board, after U-Boot's
+`pci enum`, using an in-RAM XMODEM upload rather than a new disk image.
+Payload SHA-256:
+`9752dc8459ece7c1874a4899e56f6c5ecf4e17655c7889fa68e429686d88b460`.
+Size: 1,979,072 bytes. U-Boot's CRC32 over the full loaded image was
+`adba0151`, matching the host before `booti`.
+
+Dross independently enumerated the root port, ASMedia bridges, USB controller,
+and both Radeon functions through the userspace DesignWare config backend.
+The root link reported Gen1 x8. The register BAR was `0x70300000`; the VRAM
+aperture was `0x2000000000`. Register reads found `CONFIG_MEMSIZE=0` and
+`MC_VM_FB_LOCATION=0`: the card has not been initialized for a usable
+framebuffer. The read-only probe does not establish VRAM operation or display
+output. The probe closed its mappings and requested a successful system halt.
+
+Raw transcript, source patch, and hardware manifest are in
+`results/rv64/cedar-20261105/`. The hardware image predates formatting and an
+additional host-only preservation test; no functional source change followed
+its build. Both four-hart QEMU native suites passed with the new bootstrap
+message, as did the x86 kernel check with `unix,audit-test`, 50 pcid library
+tests, and 17 gpud-platform library tests. Commands:
+
+```sh
+cd dross
+./rv64/build.sh rv-gpu
+cargo test -p pcid --lib
+cargo check -p dross --target x86_64-unknown-none --features unix,audit-test
+./rv64/build.sh
+python3 rv64/run.py --no-build --machine virt --cpus 4 --log target/cedar-virt.log
+python3 rv64/run.py --no-build --machine sifive_u --cpus 4 --log target/cedar-sifive.log
+cd ../driver
+cargo test -p gpud-platform --lib
+```
+
+See [GRAPHICS.md](GRAPHICS.md) for the native probe and remaining display work.
+
 ### Remaining scope
 
 The board needs its physical power button after AC restore; the original PCB
@@ -145,9 +183,10 @@ has no persistent auto-start setting. Its old SBI firmware does not provide
 the shutdown operation used by this payload, so successful completion halts.
 Warm reboot and remote button control are separate work.
 
-PCIe device operation, graphics, GEM Ethernet, NVMe and DMA isolation have not
-been validated in Dross on this board. Firmware's ability to load from USB is
-not a Dross storage-driver result.
+PCIe configuration and Cedar register reads are validated. Display output,
+GPU engines, USB device operation, GEM Ethernet, NVMe and DMA isolation have
+not been validated in Dross on this board. Firmware's ability to load from
+USB is not a Dross storage-driver result.
 
 No GPU, Voyage workload, bulk transfer or performance optimization was run.
 Clock sampling is not applicable to these functional checks. Neither emulator

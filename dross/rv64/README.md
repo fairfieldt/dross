@@ -118,8 +118,10 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   are not implemented. Empty user page tables are reclaimed synchronously
   after local and SBI remote translation invalidation. Executable mappings
   also synchronize instruction caches on all application harts.
-- Device memory is restricted to the discovered UART's PMA-defined MMIO page.
-  Drivers must use device fences; volatile accesses alone do not order MMIO.
+- Device memory is restricted to the discovered UART's PMA-defined MMIO page
+  and the FU740 PCIe DBI/config/memory windows described by firmware. Separate
+  range capabilities are delegated in a second bootstrap message. Drivers
+  must use device fences; volatile accesses alone do not order MMIO.
 - IRQ_BIND (64) binds a granted wired source to a notification; IRQ_ACK (65)
   re-enables it after the driver drains the device. The kernel masks a source
   before notifying. ACK re-enables it before completing the PLIC claim, as
@@ -128,7 +130,9 @@ and [Rev B guide](https://www.mouser.com/catalog/additional/SiFive_hifive_ummatc
   handle disables and releases the binding. Existing x86 IRQ_MSI is unchanged.
 - There is **no identity-DMA fallback**. RV64 DMA-domain creation returns
   NotFound; the x86 Intel/AMD IOMMU backends retain their existing behavior.
-  FU740 DMA authority/coherency, PCIe, NVMe, GEM Ethernet and other drivers are
-  subsequent work. No virtio drivers were added.
+  FU740 DMA authority/coherency, NVMe, GEM Ethernet and other drivers are
+  subsequent work. PCIe configuration and Cedar register reads work through
+  the firmware-initialized host; see [GRAPHICS.md](GRAPHICS.md). No virtio
+  drivers were added.
 
 See `VALIDATION.md` for commands and recorded results.

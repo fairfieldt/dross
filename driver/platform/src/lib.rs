@@ -27,6 +27,7 @@ mod prelude {
 }
 
 pub mod dma;
+pub mod cedar;
 pub mod discovery;
 pub mod error;
 pub mod iova;
