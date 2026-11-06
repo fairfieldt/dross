@@ -66,6 +66,19 @@ pub fn run<B: Backend>(backend: &mut B, mode: Mode, window: bool, touch: bool, w
     })
 }
 
+/// Sleeps and wakes `cycles` times, calling `between` after each wake but the
+/// last. A failure stops as in `run`, with everything retained; a return that
+/// did not sleep ends the repeats, since that outcome needs its own handling.
+pub fn run_cycles<B: Backend>(backend: &mut B, cycles: u32, window: bool, touch: bool, wifi: bool, mut between: impl FnMut(&mut B, u32)) -> Result<RunOutcome, (Stage, B::Error)> {
+    let mut done = 0;
+    loop {
+        let outcome = run(backend, Mode::Sleep, window, touch, wifi)?;
+        done += 1;
+        if outcome != RunOutcome::Resumed || done >= cycles { return Ok(outcome); }
+        between(backend, done);
+    }
+}
+
 /// Additive private path for the exact NoWrite kernel image only. A backend
 /// must reject any RESUMED/unknown/missing-READY result. No PREFLIGHT authority
 /// or hardware S3 support is inferred by attaching the HDA role endpoint.
@@ -193,6 +206,51 @@ mod tests {
             Stage::TouchResume, Stage::WindowResume] {
             assert!(!fake.seen.contains(&forbidden));
         }
+    }
+    #[test]
+    fn cycles_repeat_the_whole_sequence_with_the_pause_between() {
+        let mut one = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
+        run(&mut one, Mode::Sleep, true, true, false).unwrap();
+        let mut fake = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
+        let mut between = Vec::new();
+        let outcome = run_cycles(&mut fake, 3, true, true, false, |fake, done| between.push((done, fake.seen.len())));
+        assert_eq!(outcome, Ok(RunOutcome::Resumed));
+        assert_eq!(between, [(1, one.seen.len()), (2, 2 * one.seen.len())]);
+        assert_eq!(fake.seen, [&one.seen[..], &one.seen[..], &one.seen[..]].concat());
+    }
+    #[test]
+    fn one_cycle_is_a_plain_run() {
+        let mut fake = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
+        let outcome = run_cycles(&mut fake, 1, true, true, false, |_, _| panic!("no pause after the last wake"));
+        assert_eq!(outcome, Ok(RunOutcome::Resumed));
+    }
+    #[test]
+    fn a_failure_in_any_cycle_stops_at_that_stage() {
+        struct Late { inner: Fake, runs_left: u32 }
+        impl Backend for Late {
+            type Error = ();
+            fn perform(&mut self, stage: Stage) -> Result<(), ()> {
+                if self.runs_left == 0 { self.inner.perform(stage) } else { self.inner.seen.push(stage); Ok(()) }
+            }
+            fn enter(&mut self) -> Result<EnterOutcome, ()> {
+                if self.runs_left == 0 { self.inner.enter() } else { self.inner.seen.push(Stage::KernelEnter); Ok(EnterOutcome::Resumed) }
+            }
+        }
+        let mut one = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::Resumed };
+        run(&mut one, Mode::Sleep, true, true, false).unwrap();
+        for (index, stage) in one.seen.iter().copied().enumerate() {
+            let inner = Fake { seen: Vec::new(), fail: Some(stage), entered: EnterOutcome::Resumed };
+            let mut late = Late { inner, runs_left: 1 };
+            let result = run_cycles(&mut late, 3, true, true, false, |late, _| late.runs_left -= 1);
+            assert_eq!(result, Err((stage, ())));
+            assert_eq!(late.inner.seen.len(), one.seen.len() + index + 1);
+        }
+    }
+    #[test]
+    fn a_return_without_sleep_ends_the_repeats() {
+        let mut fake = Fake { seen: Vec::new(), fail: None, entered: EnterOutcome::NoSleep };
+        let outcome = run_cycles(&mut fake, 3, true, true, false, |_, _| panic!("no later cycle"));
+        assert_eq!(outcome, Ok(RunOutcome::NoSleepRestored));
     }
     #[test]
     fn preparation_test_never_enters_kernel_or_touches_pci_freeze() {

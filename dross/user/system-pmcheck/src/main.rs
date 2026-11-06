@@ -9,6 +9,12 @@ use system_pmcheck::{Backend, D0NoWriteBackend, EnterOutcome, Mode, RunOutcome, 
 use deck_hdacheck::retained::wire as hda_wire;
 dross_rt::main!(main);
 
+// The USB tokens are u8 and take two per cycle.
+const MAX_CYCLES: u64 = 100;
+// Long enough for the network to return (about 3 s after USB, results/deck-20261105-power/dc-l)
+// and the logs to drain, and for the camera to see the desktop in each cycle.
+const CYCLE_GAP_MS: u64 = 45_000;
+
 fn receive<const N: usize>(channel: Handle, timeout: u64) -> Result<[u8; N], Error> {
     let mut bytes = [0; N];
     let mut handles = [Handle(0); 64];
@@ -58,6 +64,16 @@ impl Native<'_> {
     }
 
     fn handle(&self, name: &str) -> Result<Handle, Error> { self.bootstrap.handle(name).ok_or(Error::BadHandle) }
+    // Every participant is back in its running state. pcid needs a higher epoch for its next
+    // freeze; the other sequences keep counting, and acpid arms a fresh alarm at AcpiArm.
+    fn next_cycle(&mut self, done: u32, cycles: u32) {
+        println!("system-pmcheck: cycle {done} of {cycles} resumed; next in {CYCLE_GAP_MS} ms");
+        self.epoch = sys::clock().max(self.epoch + 1);
+        self.kernel_ready = false;
+        let notify = sys::notify_create().expect("cycle gap timer");
+        assert_eq!(sys::notify_wait(notify, sys::after_ms(CYCLE_GAP_MS)), Err(Error::TimedOut));
+        let _ = sys::close(notify);
+    }
     fn gpu(&self, opcode: u32) -> Result<(), Error> {
         let channel = self.handle("gpu")?;
         sys::channel_write(channel, &opcode.to_le_bytes(), &[])?;
@@ -258,6 +274,13 @@ fn main(handle: Handle) -> i32 {
         Some("acpi-abort") => Mode::AcpiAbort, Some("preflight") => Mode::Preflight,
         Some("sleep") => Mode::Sleep, _ => { println!("system-pmcheck: stage required"); return 1; }
     };
+    let cycles = match bootstrap.value("cycles") {
+        None => 1,
+        Some(_) => match bootstrap.value_u64("cycles") {
+            Some(n) if (1..=MAX_CYCLES).contains(&n) && mode == Mode::Sleep && bootstrap.handle("hda").is_none() => n as u32,
+            _ => { println!("system-pmcheck: %cycles needs 1 to {MAX_CYCLES} with %stage=sleep and no HDA"); return 1; }
+        },
+    };
     let mut native = Native { bootstrap: &bootstrap, sequence: 0, usb_sequence: [0; 2], window_sequence: 0, touch_sequence: 0, wifi_sequence: 0,
         epoch: sys::clock().max(1), request: pm::Request { version: pm::VERSION, ..pm::Request::default() }, kernel_ready: false, hda:None, no_write_enter:false, pci_restored:false, pci_thawed:false, gpu_resumed:false };
     if bootstrap.handle("hda").is_some() {
@@ -273,7 +296,9 @@ fn main(handle: Handle) -> i32 {
     let window = bootstrap.handle("window").is_some();
     let touch = bootstrap.handle("touch").is_some();
     let wifi = bootstrap.handle("wifi").is_some();
-    let run=if native.hda.is_some() {system_pmcheck::run_d0_no_write_with_hda(&mut native,window,touch,wifi)}else{system_pmcheck::run(&mut native,mode,window,touch,wifi)};
+    let run=if native.hda.is_some() {system_pmcheck::run_d0_no_write_with_hda(&mut native,window,touch,wifi)}
+        else if mode==Mode::Sleep {system_pmcheck::run_cycles(&mut native,cycles,window,touch,wifi,|native,done|native.next_cycle(done,cycles))}
+        else {system_pmcheck::run(&mut native,mode,window,touch,wifi)};
     let outcome = match run {
         Ok(outcome) => outcome,
         Err((stage, error)) => {
@@ -305,6 +330,7 @@ fn main(handle: Handle) -> i32 {
         let notify = sys::notify_create().expect("validated preflight retention");
         loop { let _ = sys::notify_wait(notify, dross_rt::FOREVER); }
     }
+    if cycles > 1 && outcome == RunOutcome::Resumed { println!("system-pmcheck: cycle {cycles} of {cycles} resumed"); }
     println!("system-pmcheck: {outcome:?}; external desktop/input/network verification required");
     if native.hda.is_some() {
         if outcome!=RunOutcome::NoSleepRestored {
