@@ -279,12 +279,32 @@ fn connect(connections: &mut Vec<Connection>, next: &mut Client, notify: Handle,
 // How many seat messages one loop reads. Enough that a fast mouse can't outrun it.
 const SEAT_BATCH: usize = 256;
 
-/// Whether `later` makes `earlier` redundant: both pointer positions with the same button state.
-fn merges(earlier: Input, later: Input) -> bool {
-    matches!(
-        (earlier, later),
-        (Input::Pointer { down: a, .. }, Input::Pointer { down: b, .. }) if a == b
-    )
+/// Collapse motion while preserving the position of every button transition.
+#[derive(Default)]
+struct SeatInput {
+    down: bool,
+    motion: Option<Input>,
+}
+impl SeatInput {
+    fn push(&mut self, input: Input, mut deliver: impl FnMut(Input)) {
+        if let Input::Pointer { down, .. } = input {
+            if down == self.down {
+                self.motion = Some(input);
+            } else {
+                self.flush(&mut deliver);
+                self.down = down;
+                deliver(input);
+            }
+        } else {
+            self.flush(&mut deliver);
+            deliver(input);
+        }
+    }
+    fn flush(&mut self, mut deliver: impl FnMut(Input)) {
+        if let Some(motion) = self.motion.take() {
+            deliver(motion);
+        }
+    }
 }
 
 pub struct Display {
@@ -465,6 +485,7 @@ fn run_common(
     }
     let mut next_connection = connections.len() as u32 + 1;
     let mut bytes = vec![0; MAX_PACKET];
+    let mut seat = SeatInput::default();
     loop {
         match read(control, &mut bytes, 0) {
             Err(e) if idle(e) => {}
@@ -473,7 +494,6 @@ fn run_common(
         }
         // Pointer motion between button changes merges into the newest position, so a slow
         // frame can't leave the pointer trailing behind a queue of old reports.
-        let mut motion = None;
         for _ in 0..SEAT_BATCH {
             match read(input, &mut bytes, 0) {
                 Ok(n) => match Packet::decode(&bytes[..n]) {
@@ -481,14 +501,7 @@ fn run_common(
                         message: Message::Input(input),
                         ..
                     }) => {
-                        if let Some(earlier) = motion.take_if(|earlier| !merges(*earlier, input)) {
-                            queue(&mut connections, server.input(earlier));
-                        }
-                        if matches!(input, Input::Pointer { .. }) {
-                            motion = Some(input);
-                        } else {
-                            queue(&mut connections, server.input(input));
-                        }
+                        seat.push(input, |input| queue(&mut connections, server.input(input)));
                     }
                     _ => return 1,
                 },
@@ -496,9 +509,7 @@ fn run_common(
                 Err(_) => return 1,
             }
         }
-        if let Some(motion) = motion {
-            queue(&mut connections, server.input(motion));
-        }
+        seat.flush(|input| queue(&mut connections, server.input(input)));
         if let Some(channel) = launcher {
             if server.take_launcher_request() {
                 // A launcher that's behind misses a press rather than holding up the desktop.
@@ -712,3 +723,61 @@ fn run_common(
 #[cfg(test)]
 #[path = "windowd_pending_tests.rs"]
 mod pending_tests;
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    fn pointer(x: i32, y: i32, down: bool) -> Input {
+        Input::Pointer { x, y, down }
+    }
+    fn batch(seat: &mut SeatInput, inputs: &[Input]) -> Vec<Input> {
+        let mut delivered = Vec::new();
+        for &input in inputs {
+            seat.push(input, |input| delivered.push(input));
+        }
+        seat.flush(|input| delivered.push(input));
+        delivered
+    }
+
+    #[test]
+    fn queued_drag_preserves_press_position_and_close_target() {
+        let mut server = Server::new(1280, 800).unwrap();
+        server.request(1, Packet::new(1, 0, Message::CreateShared {
+            width: 640, height: 400, title: "Doom".into(),
+        }));
+        let (x, y, width, _) = server.window_rect(1).unwrap();
+        let mut seat = SeatInput::default();
+        let drag = batch(&mut seat, &[
+            pointer(x + 32, y + 8, true),
+            pointer(x + 52, y + 28, true),
+            pointer(x + 72, y + 48, true),
+            pointer(x + 72, y + 48, false),
+        ]);
+        assert_eq!(drag.len(), 3, "only intermediate motion is redundant");
+        for input in drag { server.input(input); }
+        let moved = server.window_rect(1).unwrap();
+        assert_eq!((moved.0, moved.1), (x + 40, y + 40));
+        let mut requests = Vec::new();
+        for input in batch(&mut seat, &[
+            pointer(moved.0 + width as i32 - 13, moved.1 + 10, true),
+            pointer(moved.0 + width as i32 - 13, moved.1 + 10, false),
+        ]) {
+            requests.extend(server.input(input));
+        }
+        assert_eq!(requests.iter().filter(|delivery|
+            matches!(delivery.packet.message, Message::CloseRequested)).count(), 1);
+    }
+
+    #[test]
+    fn button_state_and_order_survive_batch_boundaries() {
+        let mut seat = SeatInput::default();
+        let press = pointer(110, 50, true);
+        assert_eq!(batch(&mut seat, &[press]), vec![press]);
+        let motion = pointer(150, 90, true);
+        let key = Input::KeyboardState { modifiers: 0, keys: [4, 0, 0, 0, 0, 0] };
+        let release = pointer(150, 90, false);
+        assert_eq!(batch(&mut seat, &[pointer(130, 70, true), motion, key, release]),
+            vec![motion, key, release]);
+    }
+}
