@@ -390,6 +390,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rv-net"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-ethernet",
+]
+
+[[package]]
 name = "rv-smoke"
 version = "0.1.0"
 dependencies = [
