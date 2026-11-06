@@ -38,8 +38,8 @@ def fetch(url, file, lock, new_lock):
         partial.write_bytes(data)
         partial.replace(file)
     sha256 = hashlib.sha256(file.read_bytes()).hexdigest()
-    if file.name in lock and lock[file.name] != sha256:
-        raise SystemExit(f'checksum mismatch: {file}')
+    if lock and lock.get(file.name) != sha256:
+        raise SystemExit(f'checksum mismatch or not locked: {file}')
     new_lock[file.name] = sha256
     return file
 

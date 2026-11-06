@@ -1,15 +1,19 @@
 #!/bin/sh
-# Builds all of dross on dross (tests/whole.sh), takes the result out of the disk and boots it through the normal checks, and
-# compares it file by file with the same source built here. Fails at the first check that fails.
+# Builds all of dross on Linux in the guest's root (host-root.sh) and on dross (tests/whole.sh), takes dross's out of the disk and
+# boots it through the normal checks, and compares the two file by file. Fails at the first check that fails.
 # Needs linux/selfhost/fetch.py and stage-source.sh, and a machine with KVM. Logs: target/selfhost/. The tree dross built is
-# target/selfhost/guest/dross; the one built here is target/selfhost/host/dross.
+# target/selfhost/guest/dross; the one built on Linux is target/selfhost/host-root/src/dross.
 set -eu
 cd "$(dirname "$0")/../.."
 here=$PWD
 d=target/selfhost
 guest=$here/$d/guest/dross
-host=$here/$d/host
 sbin=${E2FSPROGS:-/usr/sbin}
+
+rm -rf "$d/host-root"
+linux/selfhost/host-root.sh /bin/sh /test/whole.sh > "$d/host-build.log" 2>&1
+grep -q 'WHOLE: done' "$d/host-build.log"
+grep -E 'WHOLE (.*ok in|peak)' "$d/host-build.log"
 
 ROOT_MIB=${ROOT_MIB:-16384} TIMEOUT=${TIMEOUT:-28800} MEM=${MEM:-32G} linux/selfhost/run-test.sh whole.sh
 grep -q 'WHOLE: done' "$d/whole.sh.log"
@@ -54,9 +58,6 @@ cp run-qemu.sh "$image/"
 cp -R stability "$image/"
 (cd "$image" && PREBUILT=1 NETBOOT=1 SMP=4 MEM=4G TIMEOUT=500 boot boot-image ./run-qemu.sh)
 
-rm -rf "$host"
-mkdir -p "$host"
-cp -R "$d/source/src/." "$host/"
-linux/selfhost/at-src.sh "$host" linux/selfhost/build-all.sh > "$d/host-build.log" 2>&1
-python3 -I linux/selfhost/compare.py "$guest" "$host/dross" | tee "$d/compare.log"
-echo "whole check: dross built all of dross, booted it, and it matches a build here"
+python3 -I linux/selfhost/compare.py "$guest" "$d/host-root/src/dross" > "$d/compare.log" || { grep -v "^same" "$d/compare.log"; exit 1; }
+tail -1 "$d/compare.log"
+echo "whole check: dross built all of dross, booted it, and it matches the same build on Linux"

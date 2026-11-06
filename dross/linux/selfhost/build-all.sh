@@ -1,7 +1,6 @@
 #!/bin/sh
 # Builds all of dross from a tree stage-source.sh staged at /src, with no network: both Unix images, the ESP, the network-boot
-# loader and a packaged test image. tests/whole.sh runs this in a guest and whole-check.sh on the host (with at-src.sh), so the
-# two see the same paths. Fails at the first step that fails.
+# loader and a packaged test image. tests/whole.sh runs this, in a guest or in host-root.sh. Fails at the first step that fails.
 #   build-all.sh [STEP...]      only those steps: linux unix stage esp image
 set -eu
 cd "$(dirname "$0")/../.."
