@@ -114,6 +114,12 @@ skipped/four.txt' sorted "$fd" -H -I
     cd /cli/fd-find-10.5.1 && step fd-tests cargo test --no-fail-fast --offline --locked --release
 }
 
+# summary_mean FILE METRIC: from hyperfine's JSON.
+summary_mean() {
+    awk -v metric="\"$2\"" '/"summary"/ { on = 1 } on && index($0, metric) { found = 1 } found && /"mean"/ { sub(",", "", $2); print $2; exit }' "$1"
+}
+within() { awk "BEGIN { print ($3 >= $1 && $3 <= $2) ? \"ok\" : \"$3 is not in $1 to $2\" }"; }
+
 hyperfine() {
     cd /cli/hyperfine-2.0.0 || return
     step hyperfine-build cargo build --offline --locked --release || return
@@ -122,13 +128,12 @@ hyperfine() {
     cd /work
     # A sleep's mean must be its length, near enough, whatever the machine.
     step hyperfine-run "$hf" --style basic -r 3 --export-json sleep.json 'sleep 0.2'
-    same hyperfine-mean ok awk '/"mean"/ { sub(",", "", $2); if ($2 > 0.19 && $2 < 0.6) print "ok"; else print $2 }' sleep.json
-    same hyperfine-exit-codes '0
-0
-0' awk '/"exit_codes"/ { on = 1; next } on && /]/ { on = 0 } on { sub(",", "", $1); print $1 }' sleep.json
-    # CPU time comes from wait4's rusage: it must be more than nothing for a program that does nothing but count.
+    same hyperfine-mean ok within 0.19 0.6 "$(summary_mean sleep.json time_wall_clock)"
+    same hyperfine-exit-codes 3 grep -c '"exit_code": 0' sleep.json
+    # CPU time comes from wait4's rusage. A program that does nothing but count uses as much as it takes.
     step hyperfine-busy "$hf" --style basic -r 2 --export-json busy.json "awk 'BEGIN { for (i = 0; i < 20000000; i++); }'"
-    same hyperfine-cputime ok awk '/"user"/ { sub(",", "", $2); if ($2 > 0.01) print "ok"; else print $2 }' busy.json
+    wall=$(summary_mean busy.json time_wall_clock)
+    same hyperfine-cputime ok within "$(awk "BEGIN { print $wall * 0.5 }")" "$(awk "BEGIN { print $wall * 1.05 }")" "$(summary_mean busy.json time_cpu)"
     same hyperfine-fails-on-failure 1 sh -c "$hf --style none -r 1 false >/dev/null 2>&1; echo \$?"
     step hyperfine-scan "$hf" --style basic -r 1 -N -P n 1 3 --export-csv scan.csv 'sleep 0.0{n}'
     same hyperfine-scan-rows 4 sh -c 'wc -l < scan.csv'
