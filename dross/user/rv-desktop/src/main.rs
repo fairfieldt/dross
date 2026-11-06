@@ -64,6 +64,8 @@ impl Display {
                 println!(
                     "rv-desktop: coherent GPU staging unavailable {error:?}; using CPU scanout"
                 );
+            } else {
+                gpu.start_cursor();
             }
         }
         let (memory, len, width, height, pitch) = if let Some(g) = &gpu {

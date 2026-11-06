@@ -14,6 +14,8 @@ pub struct Range {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Present(Vec<Range>),
+    /// Hardware cursor shape (below `oscar_desktop::server::CURSOR_SHAPES`) and hot-spot position.
+    Cursor { shape: u32, x: i32, y: i32 },
     Stop,
 }
 
@@ -89,9 +91,23 @@ pub fn damage_ranges(
     }
     Ok(merged)
 }
+const STOP: u32 = u32::MAX;
+const CURSOR: u32 = u32::MAX - 1;
 pub fn encode(request: &Request, out: &mut [u8]) -> Result<usize, Error> {
+    if let Request::Cursor { shape, x, y } = request {
+        if out.len() < 20 {
+            return Err(Error::InvalidArgs);
+        }
+        out[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        out[4..8].copy_from_slice(&CURSOR.to_le_bytes());
+        out[8..12].copy_from_slice(&shape.to_le_bytes());
+        out[12..16].copy_from_slice(&x.to_le_bytes());
+        out[16..20].copy_from_slice(&y.to_le_bytes());
+        return Ok(20);
+    }
     let (count, ranges) = match request {
-        Request::Stop => (u32::MAX, &[][..]),
+        Request::Stop => (STOP, &[][..]),
+        Request::Cursor { .. } => unreachable!(),
         Request::Present(ranges) => {
             if ranges.len() > MAX_RANGES {
                 return Err(Error::InvalidArgs);
@@ -116,7 +132,15 @@ pub fn decode(bytes: &[u8]) -> Result<Request, Error> {
         return Err(Error::InvalidArgs);
     }
     let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if count == u32::MAX {
+    if count == CURSOR {
+        return if bytes.len() == 20 {
+            let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            Ok(Request::Cursor { shape: word(8), x: word(12) as i32, y: word(16) as i32 })
+        } else {
+            Err(Error::InvalidArgs)
+        };
+    }
+    if count == STOP {
         return if bytes.len() == 8 {
             Ok(Request::Stop)
         } else {
@@ -167,6 +191,14 @@ mod tests {
         let mut out = [0; MAX_REQUEST];
         let n = encode(&Request::Present(r.clone()), &mut out).unwrap();
         assert_eq!(decode(&out[..n]).unwrap(), Request::Present(r));
+    }
+    #[test]
+    fn cursor_request_round_trips_and_rejects_truncation() {
+        let mut out = [0; MAX_REQUEST];
+        let request = Request::Cursor { shape: 2, x: -3, y: 1199 };
+        let n = encode(&request, &mut out).unwrap();
+        assert_eq!(decode(&out[..n]).unwrap(), request);
+        assert!(decode(&out[..n - 1]).is_err());
     }
     #[test]
     fn rejects_overflow_truncation_and_zero_pages() {

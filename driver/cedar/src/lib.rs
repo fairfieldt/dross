@@ -67,8 +67,23 @@ pub struct Memory {
 }
 pub const HOST_APERTURE: u64 = 0x1000_0000;
 
+/// Hardware cursor images are this many pixels square, one per 16 KiB of VRAM.
+pub const CURSOR_SIDE: usize = 64;
+const CURSOR_BYTES: u64 = 16 << 10;
+// CRTC0 cursor registers from Linux's evergreen_reg.h.
+const CUR_CONTROL: u32 = 0x6998;
+const CUR_SURFACE_ADDRESS: u32 = 0x699c;
+const CUR_SIZE: u32 = 0x69a0;
+const CUR_SURFACE_ADDRESS_HIGH: u32 = 0x69a4;
+const CUR_POSITION: u32 = 0x69a8;
+const CUR_HOT_SPOT: u32 = 0x69ac;
+const CUR_UPDATE: u32 = 0x69b8;
+const CUR_UPDATE_LOCK: u32 = 1 << 16;
+const CUR_ENABLE_PREMULTIPLIED: u32 = 1 | 2 << 8 | 4 << 24;
+
 pub struct Engine<I: Io> {
     state: Box<[u64]>,
+    hot_spots: alloc::vec::Vec<(i32, i32)>,
     // Box keeps C's callback context stable when Engine is moved.
     _io: Box<I>,
     running: bool,
@@ -109,7 +124,7 @@ impl<I: Io> Engine<I> {
         if result != 0 {
             return Err(Error(result));
         }
-        Ok(Self { state, _io: io, running: true })
+        Ok(Self { state, hot_spots: alloc::vec::Vec::new(), _io: io, running: true })
     }
     /// Install upstream Radeon GART mapping for one coherent host buffer.
     /// The returned GPU aperture begins at `HOST_APERTURE`.
@@ -133,6 +148,59 @@ impl<I: Io> Engine<I> {
         }
         let result = unsafe { cedar_map_host(self.state.as_mut_ptr().cast(), table.as_ptr(), table_gpu, bus, bytes) };
         if result == 0 { Ok(()) } else { Err(Error(result)) }
+    }
+    /// Write every cursor shape to VRAM and show the first at the top left.
+    /// `image` fills one square image for a shape and returns its hot spot.
+    pub fn cursor_start(
+        &mut self,
+        vram: *mut u32,
+        vram_gpu: u64,
+        mut image: impl FnMut(u32, &mut [u32]) -> (i32, i32),
+        shapes: u32,
+    ) {
+        let mut pixels = vec![0u32; CURSOR_SIDE * CURSOR_SIDE];
+        self.hot_spots.clear();
+        for shape in 0..shapes {
+            self.hot_spots.push(image(shape, &mut pixels));
+            for (i, &pixel) in pixels.iter().enumerate() {
+                // SAFETY: the caller maps `shapes` images of VRAM at `vram`.
+                unsafe {
+                    vram.add(shape as usize * CURSOR_BYTES as usize / 4 + i).write_volatile(pixel);
+                }
+            }
+        }
+        self.cursor_set(vram_gpu, 0, 0, 0);
+    }
+    /// Show a shape with its hot spot at this position.
+    pub fn cursor_set(&mut self, vram_gpu: u64, shape: u32, x: i32, y: i32) {
+        let address = vram_gpu + shape as u64 * CURSOR_BYTES;
+        let (hot_x, hot_y) = self.hot_spots[shape as usize];
+        let (x, y) = (x - hot_x, y - hot_y);
+        // Off the top or left edge, the cursor origin moves into the image.
+        let (origin_x, origin_y) = ((-x).clamp(0, 63) as u32, (-y).clamp(0, 63) as u32);
+        let side = CURSOR_SIDE as u32 - 1;
+        let io = &mut *self._io;
+        let update = io.read(CUR_UPDATE);
+        io.write(CUR_UPDATE, update | CUR_UPDATE_LOCK);
+        io.write(CUR_SURFACE_ADDRESS_HIGH, (address >> 32) as u32);
+        io.write(CUR_SURFACE_ADDRESS, address as u32);
+        io.write(CUR_SIZE, side << 16 | side);
+        io.write(CUR_POSITION, (x.max(0) as u32) << 16 | y.max(0) as u32);
+        io.write(CUR_HOT_SPOT, origin_x << 16 | origin_y);
+        io.write(CUR_CONTROL, CUR_ENABLE_PREMULTIPLIED);
+        io.write(CUR_UPDATE, update & !CUR_UPDATE_LOCK);
+    }
+    /// Control, surface address and position, as the hardware reads them.
+    pub fn cursor_registers(&mut self) -> (u32, u32, u32) {
+        let io = &mut *self._io;
+        (io.read(CUR_CONTROL), io.read(CUR_SURFACE_ADDRESS), io.read(CUR_POSITION))
+    }
+    pub fn cursor_stop(&mut self) {
+        let io = &mut *self._io;
+        let update = io.read(CUR_UPDATE);
+        io.write(CUR_UPDATE, update | CUR_UPDATE_LOCK);
+        io.write(CUR_CONTROL, 0);
+        io.write(CUR_UPDATE, update & !CUR_UPDATE_LOCK);
     }
     /// Copy disjoint, page-aligned VRAM ranges. Each submission is at most
     /// 1 MiB and completes before the next starts. Reserved engine pages and

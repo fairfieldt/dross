@@ -11,6 +11,9 @@ const SOURCE_OFFSET: u64 = 20 << 20;
 const DESTINATION_OFFSET: u64 = 21 << 20;
 const TEST_BYTES: u64 = 1 << 20;
 
+const CURSOR_OFFSET: u64 = RING_OFFSET + (256 << 10);
+const CURSOR_BYTES: u64 = 16 << 10;
+
 struct Registers {
     base: u64,
 }
@@ -47,6 +50,7 @@ pub(super) struct Acceleration {
     _writeback: Mapping,
     _mmio: Arc<Mapping>,
     table: Mapping,
+    cursors: Mapping,
     gpu_base: u64,
 }
 impl Acceleration {
@@ -95,6 +99,7 @@ impl Acceleration {
             _writeback: writeback,
             _mmio: Arc::new(mmio),
             table: mapping(aperture + TABLE_OFFSET, 32768, true),
+            cursors: mapping(aperture + CURSOR_OFFSET, CURSOR_BYTES * oscar_desktop::server::CURSOR_SHAPES as u64, true),
             gpu_base,
         };
         let source = mapping(aperture + SOURCE_OFFSET, TEST_BYTES, true);
@@ -118,6 +123,24 @@ impl Acceleration {
     }
     pub(super) fn clock_sampler(&self, rom: Vec<u8>) -> ClockSampler {
         ClockSampler::new(rom, self._mmio.clone())
+    }
+    /// Write every cursor shape to VRAM and enable the arrow at the top left.
+    pub(super) fn start_cursor(&mut self) {
+        self.engine.cursor_start(
+            self.cursors.base as *mut u32,
+            self.gpu_base + CURSOR_OFFSET,
+            |shape, image| oscar_desktop::server::cursor_image(shape, cedar_engine::CURSOR_SIDE, image),
+            oscar_desktop::server::CURSOR_SHAPES,
+        );
+    }
+    pub(super) fn set_cursor(&mut self, shape: u32, x: i32, y: i32) {
+        self.engine.cursor_set(self.gpu_base + CURSOR_OFFSET, shape, x, y);
+    }
+    pub(super) fn cursor_registers(&mut self) -> (u32, u32, u32) {
+        self.engine.cursor_registers()
+    }
+    pub(super) fn stop_cursor(&mut self) {
+        self.engine.cursor_stop();
     }
     pub(super) fn map_host(&mut self, bus: u64, bytes: u32) -> Result<(), cedar_engine::Error> {
         unsafe {

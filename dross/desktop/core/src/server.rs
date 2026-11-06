@@ -323,6 +323,7 @@ enum Cursor {
     Hand,
 }
 impl Cursor {
+    const ALL: [Self; 7] = [Self::Arrow, Self::EastWest, Self::NorthSouth, Self::Falling, Self::Rising, Self::IBeam, Self::Hand];
     /// The hot spot, the rows, and whether they're mirrored.
     fn shape(self) -> (i32, i32, &'static [&'static str], bool) {
         match self {
@@ -357,6 +358,27 @@ impl Cursor {
 /// Whether a control with this state takes composition. A password or a number is typed as it is.
 fn composes(state: TextState) -> bool {
     state.enabled && state.content_type == ContentType::Text
+}
+
+/// Hardware cursor shapes are numbered below this.
+pub const CURSOR_SHAPES: u32 = Cursor::ALL.len() as u32;
+/// Writes shape `index` as opaque-or-clear ARGB into a `side`-square image and
+/// returns its hot spot. Pixels match what the compositor would have drawn.
+pub fn cursor_image(index: u32, side: usize, image: &mut [u32]) -> (i32, i32) {
+    let (hot_x, hot_y, rows, mirrored) = Cursor::ALL[index as usize].shape();
+    image[..side * side].fill(0);
+    for (dy, row) in rows.iter().enumerate() {
+        let row = row.as_bytes();
+        for at in 0..row.len() {
+            let pixel = if mirrored { row[row.len() - 1 - at] } else { row[at] };
+            image[dy * side + at] = match pixel {
+                b'#' => 0xff10_1010,
+                b'.' => 0xffff_ffff,
+                _ => 0,
+            };
+        }
+    }
+    (hot_x, hot_y)
 }
 
 /// What this pointer shape touches at this position.
@@ -432,6 +454,7 @@ pub struct Server {
     drag: Option<(u32, i32, i32)>,
     resize: Option<Resize>,
     cursor: Cursor,
+    hardware_cursor: bool,
     capture: Option<u32>,
     /// A launcher listens for its hot key.
     launcher: bool,
@@ -479,6 +502,7 @@ impl Server {
             drag: None,
             resize: None,
             cursor: Cursor::Arrow,
+            hardware_cursor: false,
             capture: None,
             launcher: false,
             launcher_wanted: false,
@@ -1464,7 +1488,7 @@ impl Server {
             Input::Pointer { x, y, down } => {
                 let x = x.clamp(0, self.screen.width() as i32 - 1);
                 let y = y.clamp(0, self.screen.height() as i32 - 1);
-                if self.pointer != (x, y) {
+                if self.pointer != (x, y) && !self.hardware_cursor {
                     self.add_damage(pointer_area(self.pointer, self.cursor));
                     self.add_damage(pointer_area((x, y), self.cursor));
                 }
@@ -1583,9 +1607,22 @@ impl Server {
         }
         out
     }
+    fn painted_cursor(&self) -> Option<Cursor> {
+        (!self.hardware_cursor).then_some(self.cursor)
+    }
+    /// Stop painting the pointer: the display shows `cursor_state` instead.
+    pub fn use_hardware_cursor(&mut self) {
+        self.hardware_cursor = true;
+        self.screen_valid = false;
+    }
+    /// The shape number and hot-spot position for a hardware cursor.
+    pub fn cursor_state(&self) -> (u32, i32, i32) {
+        let index = Cursor::ALL.iter().position(|c| *c == self.cursor).unwrap() as u32;
+        (index, self.pointer.0, self.pointer.1)
+    }
     /// Paints the whole scene into `target` without disturbing this server's state.
     pub fn paint_reference(&self, target: &mut Canvas) {
-        Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, target);
+        Self::paint_scene(&self.windows, self.focus, self.pointer, self.painted_cursor(), target);
     }
     pub fn render(&mut self) -> &Canvas {
         self.render_damage();
@@ -1605,7 +1642,8 @@ impl Server {
                 canvas: &mut self.screen,
                 clip: *rect,
             };
-            Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, &mut clipped);
+            let cursor = (!self.hardware_cursor).then_some(self.cursor);
+            Self::paint_scene(&self.windows, self.focus, self.pointer, cursor, &mut clipped);
         }
         (&self.screen, damage)
     }
@@ -1616,7 +1654,7 @@ impl Server {
         if painter.bounds() != self.screen.bounds() {
             return Err(Fault::Geometry);
         }
-        Self::paint_scene(&self.windows, self.focus, self.pointer, self.cursor, painter);
+        Self::paint_scene(&self.windows, self.focus, self.pointer, self.painted_cursor(), painter);
         self.first_frame = false;
         self.screen_valid = false;
         self.damage.clear();
@@ -1627,7 +1665,7 @@ impl Server {
         windows: &[Window],
         focus: Option<u32>,
         pointer: (i32, i32),
-        cursor: Cursor,
+        cursor: Option<Cursor>,
         c: &mut impl Painter,
     ) {
         c.desktop(Theme::DESKTOP);
@@ -1694,6 +1732,7 @@ impl Server {
             c.blit(&w.front, w.content().x, w.content().y);
         }
         // The pointer is drawn by the compositor, never by clients. Runs keep a renderer's draws few.
+        let Some(cursor) = cursor else { return };
         let (hot_x, hot_y, rows, mirrored) = cursor.shape();
         let (x, y) = (pointer.0 - hot_x, pointer.1 - hot_y);
         for (dy, row) in rows.iter().enumerate() {

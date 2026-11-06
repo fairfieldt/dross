@@ -328,6 +328,7 @@ impl SeatInput {
 
 pub struct Display {
     present: Option<Handle>,
+    cursor: Option<(u32, i32, i32)>,
     offset: u64,
     bytes: u64,
     at: *mut u32,
@@ -379,17 +380,28 @@ impl Display {
             self.submit(ranges);
         }
     }
+    /// Move the hardware cursor when the display has one and it changed.
+    fn update_cursor(&mut self, state: (u32, i32, i32)) {
+        if self.present.is_none() || self.cursor == Some(state) {
+            return;
+        }
+        self.cursor = Some(state);
+        let (shape, x, y) = state;
+        self.request(&crate::present::Request::Cursor { shape, x, y });
+    }
     fn submit(&self, ranges: Vec<crate::present::Range>) {
+        if !ranges.is_empty() {
+            self.request(&crate::present::Request::Present(ranges));
+        }
+    }
+    fn request(&self, request: &crate::present::Request) {
         let Some(channel) = self.present else {
             return;
         };
-        if ranges.is_empty() {
-            return;
-        }
-        let mut request = [0; crate::present::MAX_REQUEST];
-        let n = crate::present::encode(&crate::present::Request::Present(ranges), &mut request)
+        let mut request_bytes = [0; crate::present::MAX_REQUEST];
+        let n = crate::present::encode(request, &mut request_bytes)
             .unwrap();
-        sys::channel_write(channel, &request[..n], &[]).expect("present request");
+        sys::channel_write(channel, &request_bytes[..n], &[]).expect("present request");
         let mut response = [0; 8];
         let (n, handles) = sys::channel_read(channel, &mut response, &mut [], sys::after_ms(2000))
             .expect("bounded present completion");
@@ -535,6 +547,7 @@ fn run_common(
     .expect("map framebuffer");
     let mut display = Display {
         present: b.handle("present"),
+        cursor: None,
         offset,
         bytes: len,
         at: (at + offset) as *mut u32,
@@ -543,6 +556,9 @@ fn run_common(
         width,
         height,
     };
+    if display.present.is_some() {
+        server.use_hardware_cursor();
+    }
     let notify = sys::notify_create().expect("seat notification");
     let input = b.handle("input").expect("trusted seat channel");
     sys::channel_bind(input, notify, 1).expect("bind seat");
@@ -599,6 +615,7 @@ fn run_common(
             }
         }
         seat.flush(|input| queue(&mut connections, server.input(input)));
+        display.update_cursor(server.cursor_state());
         if let Some(channel) = launcher {
             if server.take_launcher_request() {
                 // A launcher that's behind misses a press rather than holding up the desktop.
