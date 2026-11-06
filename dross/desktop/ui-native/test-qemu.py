@@ -10,6 +10,8 @@ dross = desktop.parent
 out = desktop / 'target/ui-qemu'
 FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf', 'NotoSansArabic-Regular.ttf', 'NotoSansHebrew-Regular.ttf',
          'NotoSansDevanagari-Regular.ttf', 'NotoSansThai-Regular.ttf']
+# Where Notepad's frame is, cascaded from the terminal's, on the screen in --apps.
+NOTEPAD = (104, 68)
 # Focus starts on the newest window, the form. Alt-Tab goes on to Trash, then to the chat window.
 KEYS = ['tab', 'h', 'i', 'alt-tab', 'alt-tab', 'o', 'k', 'ret']
 # The middle of Trash's Help tile on the screen, for the first window with the pointer moved one for one.
@@ -90,6 +92,35 @@ def to_png(ppm, png):
     chunk = lambda kind, body: struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body))
     png.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
                     + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+
+
+def changed_pixels(before, after, box):
+    """How many pixels of this box, left, top, right and bottom, differ between two screen dumps."""
+    def read(name):
+        data = (out / f'{name}.ppm').read_bytes()
+        _, size, _, pixels = data.split(b'\n', 3)
+        return int(size.split()[0]), pixels
+    (width, a), (_, b) = read(before), read(after)
+    left, top, right, bottom = box
+    return sum(a[(y * width + x) * 3:(y * width + x) * 3 + 3] != b[(y * width + x) * 3:(y * width + x) * 3 + 3]
+               for y in range(top, bottom) for x in range(left, right))
+
+
+def color_pixels(name, box, color):
+    """How many pixels of this box, left, top, right and bottom, have this color in a screen dump."""
+    data = (out / f'{name}.ppm').read_bytes()
+    _, size, _, pixels = data.split(b'\n', 3)
+    width = int(size.split()[0])
+    left, top, right, bottom = box
+    return sum(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] == color for y in range(top, bottom) for x in range(left, right))
+
+
+def check_past_edge(before, shown, after, box):
+    """A popup showed in this box, outside its window, and left nothing behind."""
+    showing, left = changed_pixels(before, shown, box), changed_pixels(before, after, box)
+    print(f'popup past the edge: {showing} pixels changed outside the window, {left} left behind')
+    if showing < (box[2] - box[0]) * (box[3] - box[1]) // 4 or left:
+        raise SystemExit(f'no popup past the edge of its window, or it stayed: {showing} changed, {left} left, in {box}')
 
 
 def driver(log, monitor, mark, keys):
@@ -199,6 +230,12 @@ def apps():
     keys += ['alt-tab', 'pause', 'meta_l-v', 'pause', 'ret', 'pause', 'shot-pasted']
     keys += list('seq') + ['spc', '9', '9', 'ret', 'pause', 'shot-history']
     keys += ['wheel1', 'wheel1', 'wheel1', 'pause', 'shot-wheel-back', 'wheel-1', 'wheel-1', 'wheel-1', 'pause', 'shot-wheel']
+    # Notepad, made as small as it goes by dragging its bottom edge. The Edit menu goes past that edge, and Select All, its
+    # last line, works from out there: all of the text is copied, and pasted after itself.
+    keys += ['alt-tab', 'pause', 'move-3000,-3000', f'move{NOTEPAD[0] + 280},{NOTEPAD[1] + 445}', 'button1', 'move0,-300', 'button0', 'pause', 'pause', 'shot-small-notepad']
+    keys += ['move-3000,-3000', f'move{NOTEPAD[0] + 60},{NOTEPAD[1] + 36}', 'button1', 'button0', 'pause', 'pause', 'shot-small-menu']
+    keys += ['move-3000,-3000', f'move{NOTEPAD[0] + 70},{NOTEPAD[1] + 190}', 'pause', 'button1', 'button0', 'pause', 'pause', 'move800,600', 'pause', 'shot-small-after']
+    keys += ['meta_l-c', 'ctrl-end', 'meta_l-v', 'pause', 'meta_l-s', 'pause', 'pause', 'shot-doubled']
     global out
     out = destination
     threading.Thread(target=driver, args=(log, monitor, 'input ready', keys), daemon=True).start()
@@ -218,7 +255,7 @@ def apps():
     listing = subprocess.run([debugfs, '-R', 'ls -l /home', str(disk)], capture_output=True, text=True).stdout
     print('saved', repr(saved))
     print(listing)
-    for name in ['windows', 'saved', 'unsaved', 'kept', 'typed', 'pasted', 'history', 'wheel-back', 'wheel']:
+    for name in ['windows', 'saved', 'unsaved', 'kept', 'typed', 'pasted', 'history', 'wheel-back', 'wheel', 'small-notepad', 'small-menu', 'small-after', 'doubled']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -226,8 +263,9 @@ def apps():
         if 'launcher:' in line or 'oscar-term:' in line or 'oscar-notepad:' in line or 'panic' in line or 'all checks' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
-    if b'saved' not in saved or b'keptx' not in saved:
+    if b'saved' not in saved or saved.count(b'keptx') != 2:
         raise SystemExit(f'Notepad saved {saved!r}; see {log}')
+    check_past_edge('small-notepad', 'small-menu', 'small-after', (NOTEPAD[0] + 60, NOTEPAD[1] + 160, NOTEPAD[0] + 120, NOTEPAD[1] + 200))
 
 
 def boot_and_type(destination, disk, keys, ready='input ready'):
@@ -365,7 +403,8 @@ native {bin}/oscar-launcher @launch=windowd @services=services {grants} @/oscar/
 
 
 def scrawl():
-    """Scrawl under the CPU window server: types a letter, formats it, uses the menus and saves it."""
+    """Scrawl under the CPU window server: types a letter, formats it, uses the menus and saves it, with one line of a menu
+    past the bottom of the window."""
     destination = desktop / 'target/ui-scrawl'
     destination.mkdir(parents=True, exist_ok=True)
     run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-scrawl', '--features', 'app',
@@ -409,6 +448,9 @@ def scrawl():
     # The Tools menu's windows. The spelling window takes its first suggestion for the word typed here.
     keys += ['ctrl-end', 'ret'] + typed('teh') + ['pause', 'alt-t', 'pause', 'shot-tools', 'w', 'pause', 'pause', 'shot-word-count', 'esc', 'pause']
     keys += ['alt-t', 'pause', 's', 'pause', 'pause', 'shot-spelling-window', 'ret', 'pause', 'pause', 'esc', 'pause', 'pause']
+    # A context menu low on the page goes past the window's bottom edge, and Paste, out there, doubles the text.
+    keys += ['meta_l-a', 'meta_l-c', 'ctrl-end', 'move-3000,-3000', 'move400,630', 'pause', 'shot-before-past', 'button2', 'button0', 'pause', 'shot-past']
+    keys += ['move0,62', 'pause', 'button1', 'button0', 'pause', 'pause', 'move-3000,-3000', 'move700,420', 'pause', 'shot-after-past']
     keys += ['meta_l-s', 'pause', 'pause', 'shot-save-as'] + list('letter') + ['ret', 'pause', 'pause', 'shot-saved']
     # The saved file is in the list, on top of the page, and opens by name.
     keys += ['meta_l-o', 'pause', 'pause', 'shot-open'] + list('letter') + ['dot', 'm', 'd', 'ret', 'pause', 'pause', 'shot-reopened']
@@ -428,7 +470,7 @@ def scrawl():
     other = subprocess.run([debugfs, '-R', 'cat /home/other.md', str(disk)], capture_output=True).stdout
     print('saved', repr(saved))
     print('other', repr(other))
-    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'save-as', 'saved', 'open', 'reopened', 'saved-other', 'replace', 'not-replaced', 'replaced', 'unsaved', 'press-refused', 'kept', 'count-above', 'count-follows', 'end', 'typed']:
+    for name in ['windows', 'typed-page', 'menu', 'markdown', 'spelling', 'context', 'tools', 'word-count', 'spelling-window', 'before-past', 'past', 'after-past', 'save-as', 'saved', 'open', 'reopened', 'saved-other', 'replace', 'not-replaced', 'replaced', 'unsaved', 'press-refused', 'kept', 'count-above', 'count-follows', 'end', 'typed']:
         if (destination / f'{name}.ppm').exists():
             to_png(destination / f'{name}.ppm', destination / f'{name}.png')
     text = log.read_text(errors='replace')
@@ -436,8 +478,10 @@ def scrawl():
         if 'launcher:' in line or 'oscar-scrawl' in line or 'panic' in line or 'FAILED' in line:
             print(line[:170])
     print('status', status)
-    if b'receive' not in saved or b'*' not in saved or b'the' not in saved:
+    if b'receive' not in saved or b'*' not in saved or b'the' not in saved or saved.count(b'second line') != 2:
         raise SystemExit(f'Scrawl saved {saved!r}; see {log}')
+    # The window's frame ends at 42 + 24 + 600 + 3.
+    check_past_edge('before-past', 'past', 'after-past', (410, 672, 460, 700))
     # Typing went on where it was through each question: the press and the letter at the alert went nowhere. The press with
     # only word count open reached the page, whose last line it put the caret on.
     if b'zzyqe' not in saved or b'ther' not in saved or b'zz' not in other or b'zzy' in other:
@@ -1190,6 +1234,12 @@ def main():
     missing = missing_any(text, wanted)
     if status != 33 or missing:
         raise SystemExit(f'toolkit check failed: QEMU status {status}, missing {missing}; see {log}')
+    # The form is in Arabic, on top: its yellow title tab is at the right of its title bar, and none is on the left.
+    tab = bytes.fromhex('f3c54d')
+    bar = 94 + 3, 94 + 21
+    right, left = color_pixels('windows', (528, bar[0], 612, bar[1]), tab), color_pixels('windows', (150, bar[0], 500, bar[1]), tab)
+    if right < 300 or left:
+        raise SystemExit(f'the form title bar is not mirrored: {right} tab pixels on the right, {left} on the left; see {out}/windows.png')
 
 
 if __name__ == '__main__':

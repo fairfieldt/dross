@@ -1,7 +1,8 @@
 use oscar_desktop::{
-    canvas::{Canvas, Rect},
+    canvas::{Canvas, Painter, Rect},
+    popup::{PopupClient, PopupNews},
     protocol::*,
-    server::{Client, Delivery, Server},
+    server::{Client, Delivery, POPUP_MARGIN, Server, place_popup},
     shell::{self, Environment, Shell},
     terminal::{self, Terminal},
     theme::Theme,
@@ -2377,4 +2378,1169 @@ fn a_modal_child_opening_commits_what_its_parent_was_composing() {
     let out = s.request(2, Packet::new(1, 0, create_child));
     let to_page: Vec<&Message> = out.iter().filter(|d| d.packet.window == page).map(|d| &d.packet.message).collect();
     assert_eq!(to_page, [&Message::Text("あ".into()), &Message::Focus(false)]);
+}
+
+fn key_input(s: &mut Server) -> Vec<Delivery> {
+    s.input(Input::Key {
+        usage: 0x04,
+        logical: Key::Character('a'),
+        state: KeyState::Press,
+        mods: Mods(0),
+    })
+}
+fn key_press(s: &mut Server) {
+    key_input(s);
+}
+fn alt_tab(s: &mut Server) -> Vec<Delivery> {
+    s.input(Input::Key {
+        usage: 0x2b,
+        logical: Key::Tab,
+        state: KeyState::Press,
+        mods: Mods(Mods::ALT),
+    })
+}
+fn ask_popup(s: &mut Server, client: u32, parent: u32, anchor: Rect, width: u32, height: u32) -> Vec<Delivery> {
+    s.request(
+        client,
+        Packet::new(
+            0x8000_0001,
+            parent,
+            Message::CreatePopup {
+                anchor_x: anchor.x,
+                anchor_y: anchor.y,
+                anchor_width: anchor.w,
+                anchor_height: anchor.h,
+                width,
+                height,
+            },
+        ),
+    )
+}
+/// A window of client 7 and a popup on it, with the window's content at (81, 66) on a 1280x800 screen.
+fn window_and_popup(s: &mut Server) -> (u32, u32) {
+    let id = shared_window(s, 7, 300, 200);
+    key_press(s);
+    let out = ask_popup(s, 7, id, Rect::new(10, 150, 40, 20), 100, 120);
+    let popup = out
+        .iter()
+        .find(|d| matches!(d.packet.message, Message::PopupPlaced { .. }))
+        .unwrap_or_else(|| panic!("{:?}", out.iter().map(|d| &d.packet.message).collect::<Vec<_>>()))
+        .packet
+        .window;
+    (id, popup)
+}
+fn pixel(s: &mut Server, x: i32, y: i32) -> u32 {
+    let (width, _) = s.dimensions();
+    s.render().pixels()[y as usize * width as usize + x as usize]
+}
+
+#[test]
+fn window_messages_of_v2_round_trip_and_reject_what_is_wrong() {
+    let messages = [
+        Message::CreatePopup {
+            anchor_x: -5,
+            anchor_y: 7,
+            anchor_width: 0,
+            anchor_height: 4096,
+            width: 1,
+            height: 4096,
+        },
+        Message::PopupPlaced {
+            x: -9,
+            y: 900,
+            width: 30,
+            height: 40,
+            room_x: -100,
+            room_y: -200,
+            room_width: 1264,
+            room_height: 784,
+        },
+        Message::SetCursor(Cursor::Arrow),
+        Message::SetCursor(Cursor::IBeam),
+        Message::SetCursor(Cursor::Hand),
+        Message::SetCursor(Cursor::ResizeHorizontal),
+        Message::SetCursor(Cursor::ResizeVertical),
+        Message::SetTitleMask {
+            title: "مرحبا".into(),
+            width: 3,
+            height: 2,
+            mask: vec![1, 2, 3, 4, 5, 6],
+        },
+        Message::SetTitleMask {
+            title: "x".repeat(MAX_TITLE),
+            width: MAX_TITLE_MASK_WIDTH,
+            height: MAX_TITLE_MASK_HEIGHT,
+            mask: vec![9; (MAX_TITLE_MASK_WIDTH * MAX_TITLE_MASK_HEIGHT) as usize],
+        },
+        Message::SetDirection { rtl: true },
+        Message::CreateShared {
+            width: 120,
+            height: 80,
+            title: "x".repeat(MAX_TITLE),
+        },
+        Message::SetTitle("x".repeat(MAX_TITLE)),
+    ];
+    for message in messages {
+        let packet = Packet::new(7, 13, message);
+        let bytes = packet.encode().unwrap();
+        assert_eq!(Packet::decode(&bytes), Ok(packet));
+        for len in [0, HEADER - 1, HEADER, HEADER + 7, bytes.len() - 1] {
+            assert!(Packet::decode(&bytes[..len.min(bytes.len() - 1)]).is_err());
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        let length = trailing.len() as u32 - HEADER as u32;
+        trailing[16..20].copy_from_slice(&length.to_le_bytes());
+        // A mask's length is its size, and anything else has a fixed length.
+        assert!(Packet::decode(&trailing).is_err());
+    }
+    for refused in [
+        Message::CreatePopup { anchor_x: 0, anchor_y: 0, anchor_width: 0, anchor_height: 0, width: 0, height: 1 },
+        Message::CreatePopup { anchor_x: 0, anchor_y: 0, anchor_width: 0, anchor_height: 0, width: 4097, height: 1 },
+        Message::CreatePopup { anchor_x: 0, anchor_y: 0, anchor_width: 4097, anchor_height: 0, width: 1, height: 1 },
+        Message::SetTitleMask { title: String::new(), width: 0, height: 1, mask: vec![] },
+        Message::SetTitleMask { title: String::new(), width: 2, height: 2, mask: vec![0; 3] },
+        Message::SetTitleMask { title: String::new(), width: MAX_TITLE_MASK_WIDTH + 1, height: 1, mask: vec![0; MAX_TITLE_MASK_WIDTH as usize + 1] },
+        Message::SetTitleMask { title: String::new(), width: 1, height: MAX_TITLE_MASK_HEIGHT + 1, mask: vec![0; MAX_TITLE_MASK_HEIGHT as usize + 1] },
+        Message::SetTitleMask { title: "a\u{7}".into(), width: 1, height: 1, mask: vec![0] },
+        Message::SetTitleMask { title: "x".repeat(MAX_TITLE + 1), width: 1, height: 1, mask: vec![0] },
+        Message::SetTitle("x".repeat(MAX_TITLE + 1)),
+    ] {
+        assert!(Packet::new(1, 1, refused).encode().is_err());
+    }
+    let wire = |op: u16, payload: &[u8]| {
+        let mut bytes = Packet::new(1, 1, Message::Present).encode().unwrap();
+        bytes[6..8].copy_from_slice(&op.to_le_bytes());
+        bytes[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    };
+    let numbers = |values: &[u32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    assert!(Packet::decode(&wire(37, &[5])).is_err(), "no such cursor");
+    assert!(Packet::decode(&wire(39, &[2])).is_err(), "not a boolean");
+    assert!(Packet::decode(&wire(35, &numbers(&[0, 0, 0, 0, 0, 1]))).is_err(), "no width");
+    assert!(Packet::decode(&wire(36, &numbers(&[0, 0, 1, 5000, 0, 0, 10, 10]))).is_err(), "too tall");
+    assert!(Packet::decode(&wire(36, &numbers(&[0, 0, 1, 1, 0, 0, 5000, 10]))).is_err(), "too much room");
+    // A mask with sizes that overflow when multiplied, a title longer than what follows it, and a title that isn't UTF-8.
+    let mut mask = numbers(&[0xffff_ffff, 0xffff_ffff, 0]);
+    assert!(Packet::decode(&wire(38, &mask)).is_err());
+    mask = numbers(&[1, 1, 0xffff_ffff]);
+    mask.push(0);
+    assert!(Packet::decode(&wire(38, &mask)).is_err());
+    mask = numbers(&[1, 1, 1]);
+    mask.extend_from_slice(&[0xff, 0]);
+    assert!(Packet::decode(&wire(38, &mask)).is_err());
+}
+
+#[test]
+fn popups_stay_on_the_screen_and_beside_their_window() {
+    let screen = (800, 600);
+    let parent = Rect::new(100, 100, 200, 100);
+    // Under the anchor, past the window's edge.
+    let at = |anchor, w, h| place_popup(parent, parent, anchor, w, h, false, screen);
+    assert_eq!(at(Rect::new(10, 80, 30, 20), 150, 300), Rect::new(110, 200, 150, 300));
+    // No room under it, so above.
+    let low = Rect::new(100, 450, 200, 100);
+    assert_eq!(
+        place_popup(low, low, Rect::new(10, 80, 30, 20), 150, 200, false, screen),
+        Rect::new(110, 330, 150, 200)
+    );
+    // No room either way: the side with more, kept on the screen.
+    let mid = Rect::new(100, 300, 200, 100);
+    assert_eq!(
+        place_popup(mid, mid, Rect::new(0, 0, 10, 10), 50, 550, false, screen),
+        Rect::new(100, 0, 50, 550)
+    );
+    // No room to the right: from the anchor's other edge.
+    let right = Rect::new(600, 100, 190, 100);
+    assert_eq!(
+        place_popup(right, right, Rect::new(150, 0, 40, 20), 200, 50, false, screen),
+        Rect::new(590, 120, 200, 50)
+    );
+    assert_eq!(
+        place_popup(right, right, Rect::new(100, 0, 40, 20), 300, 50, false, screen),
+        Rect::new(440, 120, 300, 50)
+    );
+    // Mirrored, it hangs from the far edge, and flips the other way.
+    let left = Rect::new(0, 100, 200, 100);
+    assert_eq!(
+        place_popup(parent, parent, Rect::new(10, 0, 30, 20), 100, 50, true, screen),
+        Rect::new(40, 120, 100, 50)
+    );
+    assert_eq!(
+        place_popup(left, left, Rect::new(10, 0, 30, 20), 100, 50, true, screen),
+        Rect::new(10, 120, 100, 50)
+    );
+    // An anchor outside the window counts as its nearest edge, so a popup can't appear anywhere else.
+    assert_eq!(
+        place_popup(parent, parent, Rect::new(i32::MAX, i32::MAX, u32::MAX, u32::MAX), 50, 50, false, screen),
+        Rect::new(300, 200, 50, 50)
+    );
+    assert_eq!(
+        place_popup(parent, parent, Rect::new(i32::MIN, i32::MIN, 0, 0), 50, 50, false, screen),
+        Rect::new(100, 100, 50, 50)
+    );
+    // Replacing a popup that went past its window, the anchor can be on that popup.
+    let with_popup = Rect::new(100, 100, 200, 300);
+    assert_eq!(
+        place_popup(parent, with_popup, Rect::new(0, 250, 150, 0), 150, 50, false, screen),
+        Rect::new(100, 350, 150, 50)
+    );
+    assert_eq!(
+        place_popup(parent, with_popup, Rect::new(0, 900, 150, 0), 150, 50, false, screen),
+        Rect::new(100, 400, 150, 50)
+    );
+    // Too big for the screen: cut down, always leaving some of the screen to press on.
+    let huge = at(Rect::new(0, 0, 0, 0), 4096, 4096);
+    assert_eq!((huge.w, huge.h), (800 - POPUP_MARGIN, 600 - POPUP_MARGIN));
+    assert!(huge.x >= 0 && huge.y >= 0);
+    assert!(huge.x as u32 + huge.w <= 800 && huge.y as u32 + huge.h <= 600);
+}
+
+#[test]
+fn a_popup_goes_past_its_window_and_shows_what_it_is_given() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = shared_window(&mut s, 7, 300, 200);
+    key_press(&mut s);
+    s.render();
+    let out = ask_popup(&mut s, 7, id, Rect::new(10, 150, 40, 20), 100, 120);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].client, 7);
+    assert_eq!(out[0].packet.serial, 0x8000_0001);
+    assert_eq!(
+        out[0].packet.message,
+        Message::PopupPlaced {
+            x: 10,
+            y: 170,
+            width: 100,
+            height: 120,
+            room_x: -81,
+            room_y: -66,
+            room_width: 1280 - POPUP_MARGIN,
+            room_height: 800 - POPUP_MARGIN,
+        }
+    );
+    let popup = out[0].packet.window;
+    assert_ne!(popup, id);
+    assert_eq!(s.window_rect(popup), Some((91, 236, 100, 120)));
+    assert_eq!(s.popup(), Some(popup));
+    s.present_shared(7, popup, 5, |pixels| pixels.fill(0xabcdef)).unwrap();
+    check_matches(&mut s, "a popup appears");
+    // Below the window's frame, which ends at 66 + 200 + 3, with no decoration of its own.
+    assert_eq!(pixel(&mut s, 91, 236), 0xabcdef);
+    assert_eq!(pixel(&mut s, 190, 355), 0xabcdef);
+    assert_eq!(pixel(&mut s, 150, 300), 0xabcdef);
+    assert_ne!(pixel(&mut s, 191, 356), 0xabcdef, "no more than its size");
+    // It goes away with its pixels, and takes nothing with it.
+    let closed = s.request(7, Packet::new(3, popup, Message::Close));
+    assert_eq!(closed[0].packet.message, Message::Closed);
+    assert_eq!(s.popup(), None);
+    assert_eq!(s.focused(), Some(id));
+    check_matches(&mut s, "a popup goes");
+    assert_ne!(pixel(&mut s, 150, 300), 0xabcdef);
+}
+
+#[test]
+fn only_a_focused_window_that_heard_from_the_user_opens_a_popup() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let back = shared_window(&mut s, 8, 200, 100);
+    let front = shared_window(&mut s, 7, 200, 100);
+    let anchor = Rect::new(0, 0, 10, 10);
+    let refused = |out: Vec<Delivery>| {
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].packet.message, Message::Error(Fault::Ownership));
+        assert_eq!(out[0].packet.serial, 0x8000_0001);
+    };
+    // Nothing from the user yet: opening a window isn't asking for a menu.
+    refused(ask_popup(&mut s, 7, front, anchor, 50, 50));
+    // From the background, whatever the user does elsewhere.
+    key_press(&mut s);
+    refused(ask_popup(&mut s, 8, back, anchor, 50, 50));
+    // On another program's window.
+    refused(ask_popup(&mut s, 8, front, anchor, 50, 50));
+    assert_eq!(s.popup(), None);
+    // A key to the window allows one.
+    let placed = ask_popup(&mut s, 7, front, anchor, 50, 50);
+    assert!(matches!(placed[0].packet.message, Message::PopupPlaced { .. }));
+    let first = placed[0].packet.window;
+    // A popup can't be the parent of another.
+    refused(ask_popup(&mut s, 7, first, anchor, 50, 50));
+    // It may replace the one it has without asking the user again, as when a submenu opens under the pointer.
+    let replaced = ask_popup(&mut s, 7, front, anchor, 60, 60);
+    assert_eq!(replaced[0].packet.message, Message::Closed);
+    assert_eq!(replaced[0].packet.window, first);
+    assert!(matches!(replaced[1].packet.message, Message::PopupPlaced { .. }));
+    let second = replaced[1].packet.window;
+    assert_eq!(s.popup(), Some(second));
+    // Once that's closed, it's used what the key allowed.
+    s.request(7, Packet::new(3, second, Message::Close));
+    refused(ask_popup(&mut s, 7, front, anchor, 50, 50));
+    // A press on its content allows another, and so does the other button.
+    let (x, y, ..) = s.window_rect(front).unwrap();
+    pointer(&mut s, x + 20, y + 40, true);
+    pointer(&mut s, x + 20, y + 40, false);
+    let placed = ask_popup(&mut s, 7, front, anchor, 50, 50);
+    assert!(matches!(placed[0].packet.message, Message::PopupPlaced { .. }));
+    s.request(7, Packet::new(3, placed[0].packet.window, Message::Close));
+    s.input(Input::SecondaryPress { x: 0, y: 0 });
+    let placed = ask_popup(&mut s, 7, front, anchor, 50, 50);
+    assert!(matches!(placed[0].packet.message, Message::PopupPlaced { .. }));
+    s.request(7, Packet::new(3, placed[0].packet.window, Message::Close));
+    // A press on its title bar isn't for the program.
+    pointer(&mut s, x + 20, y + 8, true);
+    pointer(&mut s, x + 20, y + 8, false);
+    refused(ask_popup(&mut s, 7, front, anchor, 50, 50));
+}
+
+#[test]
+fn a_popup_takes_no_focus_and_the_keyboard_stays_with_its_window() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let (id, popup) = window_and_popup(&mut s);
+    assert_eq!(s.focused(), Some(id));
+    let out = key_input(&mut s);
+    assert_eq!(out.len(), 1);
+    assert_eq!((out[0].client, out[0].packet.window), (7, id));
+    // A press in the popup is the popup's, and focus stays.
+    let (x, y, ..) = s.window_rect(popup).unwrap();
+    let out = s.input(Input::Pointer { x: x + 5, y: y + 6, down: true });
+    assert_eq!(s.focused(), Some(id));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].packet.window, popup);
+    assert_eq!(
+        out[0].packet.message,
+        Message::Input(Input::Pointer { x: 5, y: 6, down: true })
+    );
+    // Dragged off it, it keeps hearing until the release, and then the popup's still there.
+    let out = s.input(Input::Pointer { x: 900, y: 700, down: true });
+    assert_eq!(out[0].packet.window, popup);
+    let out = s.input(Input::Pointer { x: 900, y: 700, down: false });
+    assert_eq!(out[0].packet.window, popup);
+    assert_eq!(s.popup(), Some(popup));
+}
+
+#[test]
+fn a_press_outside_closes_a_popup_and_on_its_window_goes_no_further() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let (id, popup) = window_and_popup(&mut s);
+    let (x, y, ..) = s.window_rect(id).unwrap();
+    let out = s.input(Input::Pointer { x: x + 200, y: y + 40, down: true });
+    assert_eq!(out.len(), 1, "only the popup's end");
+    assert_eq!((out[0].client, out[0].packet.window), (7, popup));
+    assert_eq!(out[0].packet.message, Message::Closed);
+    assert_eq!(s.popup(), None);
+    assert_eq!(s.focused(), Some(id));
+    assert!(s.input(Input::Pointer { x: x + 210, y: y + 40, down: true }).is_empty());
+    assert!(s.input(Input::Pointer { x: x + 210, y: y + 40, down: false }).is_empty());
+    // That press allows no new popup, so a program can't hold one up against the user.
+    let refused = ask_popup(&mut s, 7, id, Rect::new(0, 0, 0, 0), 50, 50);
+    assert_eq!(refused[0].packet.message, Message::Error(Fault::Ownership));
+    // And then all is as usual.
+    let out = s.input(Input::Pointer { x: x + 211, y: y + 40, down: false });
+    assert_eq!(out[0].packet.window, id);
+
+    // On another program's window it closes the popup and does what it always does.
+    let mut s = Server::new(1280, 800).unwrap();
+    let other = shared_window(&mut s, 8, 200, 100);
+    let (id, popup) = window_and_popup(&mut s);
+    let (ox, oy, ..) = s.window_rect(other).unwrap();
+    assert!(ox > 0);
+    let out = s.input(Input::Pointer { x: ox + 20, y: oy + 40, down: true });
+    let to = |d: &Delivery| (d.client, d.packet.window, d.packet.message.clone());
+    let out: Vec<_> = out.iter().map(to).collect();
+    assert!(out.contains(&(7, popup, Message::Closed)));
+    assert!(out.contains(&(7, id, Message::Focus(false))));
+    assert!(out.contains(&(8, other, Message::Focus(true))));
+    assert!(out.iter().any(|d| d.1 == other && matches!(d.2, Message::Input(Input::Pointer { down: true, .. }))));
+    assert_eq!(s.focused(), Some(other));
+
+    // On the bare desktop too, and on its window's own title bar, which still drags.
+    let mut s = Server::new(1280, 800).unwrap();
+    let (_, popup) = window_and_popup(&mut s);
+    let out = s.input(Input::Pointer { x: 1200, y: 700, down: true });
+    assert!(out.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed));
+    assert_eq!(s.focused(), None);
+    let mut s = Server::new(1280, 800).unwrap();
+    let (id, popup) = window_and_popup(&mut s);
+    let (x, y, ..) = s.window_rect(id).unwrap();
+    let out = s.input(Input::Pointer { x: x + 40, y: y + 8, down: true });
+    assert_eq!(out[0].packet.window, popup);
+    s.input(Input::Pointer { x: x + 60, y: y + 28, down: true });
+    assert_eq!(s.window_rect(id).map(|r| (r.0, r.1)), Some((x + 20, y + 20)));
+}
+
+#[test]
+fn the_other_button_closes_a_popup_too() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let (id, popup) = window_and_popup(&mut s);
+    let (x, y, ..) = s.window_rect(popup).unwrap();
+    s.input(Input::Pointer { x: x + 5, y: y + 5, down: false });
+    let out = s.input(Input::SecondaryPress { x: 0, y: 0 });
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].packet.message, Message::Closed);
+    assert_eq!(s.focused(), Some(id));
+
+    // Elsewhere, it goes on to what's there.
+    let mut s = Server::new(1280, 800).unwrap();
+    let other = shared_window(&mut s, 8, 200, 100);
+    let (_, popup) = window_and_popup(&mut s);
+    let (ox, oy, ..) = s.window_rect(other).unwrap();
+    s.input(Input::Pointer { x: ox + 20, y: oy + 40, down: false });
+    let out = s.input(Input::SecondaryPress { x: 0, y: 0 });
+    assert!(out.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed));
+    assert!(out.iter().any(|d| d.packet.window == other && matches!(d.packet.message, Message::Input(_))));
+    assert_eq!(s.focused(), Some(other));
+}
+
+#[test]
+fn focus_leaving_closes_a_popup() {
+    // Alt-Tab.
+    let mut s = Server::new(1280, 800).unwrap();
+    shared_window(&mut s, 8, 200, 100);
+    let (_, popup) = window_and_popup(&mut s);
+    let out = alt_tab(&mut s);
+    assert!(out.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed));
+    assert_eq!(s.popup(), None);
+    // A new window, even another program's, which gets focus as any new window does.
+    let mut s = Server::new(1280, 800).unwrap();
+    let (_, popup) = window_and_popup(&mut s);
+    let new = s.request(
+        9,
+        Packet::new(1, 0, Message::CreateShared { width: 200, height: 100, title: "New".into() }),
+    );
+    let closed = new.iter().position(|d| d.packet.window == popup && d.packet.message == Message::Closed);
+    assert_eq!(closed, Some(0));
+    assert_eq!(s.popup(), None);
+    // Alone, Alt-Tab still leaves a window with focus and no popup.
+    let mut s = Server::new(1280, 800).unwrap();
+    let (id, _) = window_and_popup(&mut s);
+    alt_tab(&mut s);
+    assert_eq!((s.popup(), s.focused()), (None, Some(id)));
+}
+
+#[test]
+fn a_popup_does_not_outlast_its_window_or_its_owner() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let keep = shared_window(&mut s, 8, 200, 100);
+    let (id, popup) = window_and_popup(&mut s);
+    let out = s.request(7, Packet::new(3, id, Message::Close));
+    assert!(out.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed));
+    assert_eq!(s.popup(), None);
+    assert_eq!(s.focused(), Some(keep));
+    assert_eq!(s.window_count(), 1);
+    check_matches(&mut s, "window and popup gone");
+
+    let mut s = Server::new(1280, 800).unwrap();
+    let keep = shared_window(&mut s, 8, 200, 100);
+    window_and_popup(&mut s);
+    s.disconnect(7);
+    assert_eq!(s.popup(), None);
+    assert_eq!(s.focused(), Some(keep));
+    assert_eq!(s.window_count(), 1);
+    check_matches(&mut s, "owner gone");
+
+    // A window closing with focus never hands it to a popup: there's none left by then.
+    let mut s = Server::new(1280, 800).unwrap();
+    let (id, _) = window_and_popup(&mut s);
+    s.disconnect(7);
+    assert_eq!((s.focused(), s.window_count(), s.window_rect(id)), (None, 0, None));
+}
+
+#[test]
+fn a_popup_hears_only_what_is_on_it() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let other = shared_window(&mut s, 8, 400, 400);
+    let (id, popup) = window_and_popup(&mut s);
+    let (px, py, ..) = s.window_rect(popup).unwrap();
+    // Moving over it, it hears where on it the pointer is.
+    let out = s.input(Input::Pointer { x: px + 3, y: py + 4, down: false });
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].packet.window, popup);
+    assert_eq!(out[0].packet.message, Message::Input(Input::Pointer { x: 3, y: 4, down: false }));
+    let out = s.input(Input::Wheel { x: 0, y: 0, delta: -1 });
+    assert_eq!(out[0].packet.window, popup);
+    assert_eq!(out[0].packet.message, Message::Input(Input::Wheel { x: 3, y: 4, delta: -1 }));
+    // Off it, over another program, the owner hears nothing of the pointer or the wheel.
+    let (ox, oy, ow, oh) = s.window_rect(other).unwrap();
+    let (x, y) = (ox + ow as i32 - 10, oy + oh as i32 - 10);
+    let out = s.input(Input::Pointer { x, y, down: false });
+    assert!(out.iter().all(|d| d.client == 8), "the owner of the popup hears nothing");
+    let out = s.input(Input::Wheel { x: 0, y: 0, delta: 1 });
+    assert!(out.iter().all(|d| d.client == 8));
+    // Nor can anyone else work it.
+    assert_eq!(s.present_shared(8, popup, 1, |_| {}).err(), Some(Fault::Ownership));
+    let stolen = s.request(8, Packet::new(1, popup, Message::Close));
+    assert_eq!(stolen[0].packet.message, Message::Error(Fault::Ownership));
+    assert_eq!(s.popup(), Some(popup));
+    let _ = id;
+}
+
+#[test]
+fn a_popup_has_no_title_bar_edges_or_close_box() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let (_, popup) = window_and_popup(&mut s);
+    for message in [
+        Message::SetTitle("title".into()),
+        Message::SetTitleMask { title: "t".into(), width: 1, height: 1, mask: vec![255] },
+        Message::SetDirection { rtl: true },
+        Message::SetResizable { min_width: 120, min_height: 80 },
+    ] {
+        let out = s.request(7, Packet::new(2, popup, message));
+        assert_eq!(out[0].packet.message, Message::Error(Fault::Unknown));
+    }
+    // A press anywhere on it is only input: not its top right corner's close box, nor its top's drag.
+    let (x, y, w, _) = s.window_rect(popup).unwrap();
+    let out = s.input(Input::Pointer { x: x + w as i32 - 10, y: y + 8, down: true });
+    assert!(matches!(out[0].packet.message, Message::Input(_)));
+    s.input(Input::Pointer { x: x + w as i32 + 50, y: y + 50, down: true });
+    assert_eq!(s.window_rect(popup).map(|r| (r.0, r.1)), Some((x, y)));
+}
+
+#[test]
+fn popups_are_charged_like_windows_and_refused_when_over() {
+    let mut s = Server::new(1280, 800).unwrap();
+    s.set_total_pixels(300 * 200 + 1000);
+    let id = shared_window(&mut s, 7, 300, 200);
+    key_press(&mut s);
+    let out = ask_popup(&mut s, 7, id, Rect::new(0, 0, 0, 0), 100, 100);
+    assert_eq!(out[0].packet.message, Message::Error(Fault::Limit));
+    // That wasn't used up, and a small one fits.
+    let out = ask_popup(&mut s, 7, id, Rect::new(0, 0, 0, 0), 10, 100);
+    assert!(matches!(out[0].packet.message, Message::PopupPlaced { .. }));
+    // A window's size is charged the same way, so a popup can't make room for more than the budget.
+    let refused = s.request(
+        8,
+        Packet::new(1, 0, Message::CreateShared { width: 120, height: 80, title: "More".into() }),
+    );
+    assert_eq!(refused.last().unwrap().packet.message, Message::Error(Fault::Limit));
+
+    // With every window open, there's no slot for a popup, but one never holds a slot from a window.
+    let mut s = Server::new(1280, 800).unwrap();
+    let mut last = 0;
+    for _ in 0..oscar_desktop::server::MAX_WINDOWS {
+        last = shared_window(&mut s, 7, 120, 80);
+    }
+    key_press(&mut s);
+    let out = ask_popup(&mut s, 7, last, Rect::new(0, 0, 0, 0), 10, 10);
+    assert_eq!(out[0].packet.message, Message::Error(Fault::Limit));
+    s.request(7, Packet::new(9, last, Message::Close));
+    key_press(&mut s);
+    let id = s.focused().unwrap();
+    let out = ask_popup(&mut s, 7, id, Rect::new(0, 0, 0, 0), 10, 10);
+    assert!(matches!(out[0].packet.message, Message::PopupPlaced { .. }));
+    let opened = s.request(8, Packet::new(1, 0, Message::CreateShared { width: 120, height: 80, title: "T".into() }));
+    assert!(opened.iter().any(|d| matches!(d.packet.message, Message::CreatedShared { .. })));
+    assert_eq!(s.popup(), None);
+}
+
+#[test]
+fn a_program_can_not_hold_the_screen_with_a_popup() {
+    let mut s = Server::new(640, 480).unwrap();
+    let id = shared_window(&mut s, 7, 300, 200);
+    for (x, y) in [(i32::MIN, i32::MIN), (i32::MAX, i32::MAX), (0, 0), (299, 199)] {
+        key_press(&mut s);
+        let out = ask_popup(&mut s, 7, id, Rect::new(x, y, 4096, 4096), 4096, 4096);
+        let placed = out.iter().find(|d| matches!(d.packet.message, Message::PopupPlaced { .. })).unwrap();
+        let popup = placed.packet.window;
+        let (px, py, w, h) = s.window_rect(popup).unwrap();
+        assert_eq!((w, h), (640 - POPUP_MARGIN, 480 - POPUP_MARGIN));
+        assert!(px >= 0 && py >= 0 && px as u32 + w <= 640 && py as u32 + h <= 480);
+        // However it asks, some of the screen is left, and the user's press there ends it.
+        let (free_x, free_y) = (if px > 0 { 0 } else { 639 }, 0);
+        let free_y = if py > 0 { free_y } else { 479 };
+        let out = s.input(Input::Pointer { x: free_x, y: free_y, down: true });
+        assert!(out.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed), "{x} {y}");
+        s.input(Input::Pointer { x: free_x, y: free_y, down: false });
+        // That press took focus from the window, so it can't come straight back.
+        let refused = ask_popup(&mut s, 7, id, Rect::new(0, 0, 0, 0), 10, 10);
+        assert!(matches!(refused[0].packet.message, Message::Error(Fault::Ownership)));
+        let (wx, wy, ..) = s.window_rect(id).unwrap();
+        s.input(Input::Pointer { x: wx + 8, y: wy + 40, down: true });
+        s.input(Input::Pointer { x: wx + 8, y: wy + 40, down: false });
+    }
+}
+
+#[test]
+fn random_popups_never_leave_stale_pixels_or_break_the_rules() {
+    let mut n = 0x9e3779b97f4a7c15u64;
+    let mut next = move |max: u32| {
+        n ^= n << 13;
+        n ^= n >> 7;
+        n ^= n << 17;
+        (n >> 16) as u32 % max
+    };
+    let mut s = Server::new(800, 600).unwrap();
+    let mut windows: Vec<(u32, u32)> = Vec::new();
+    for step in 0..3000 {
+        match next(12) {
+            0 => {
+                let client = next(3) + 1;
+                let out = s.request(
+                    client,
+                    Packet::new(1, 0, Message::CreateShared { width: 120 + next(200), height: 80 + next(200), title: "w".into() }),
+                );
+                if let Some(d) = out.iter().find(|d| matches!(d.packet.message, Message::CreatedShared { .. })) {
+                    windows.push((client, d.packet.window));
+                }
+            }
+            1 if !windows.is_empty() => {
+                let (client, id) = windows.remove(next(windows.len() as u32) as usize);
+                s.request(client, Packet::new(2, id, Message::Close));
+            }
+            2 if !windows.is_empty() => {
+                let (client, id) = windows[next(windows.len() as u32) as usize];
+                let anchor = Rect::new(next(1000) as i32 - 500, next(1000) as i32 - 500, next(100), next(100));
+                ask_popup(&mut s, client, id, anchor, 1 + next(900), 1 + next(900));
+            }
+            3 => {
+                if let Some(popup) = s.popup() {
+                    let color = next(0xffffff);
+                    // Its owner is whoever's window has focus.
+                    let owner = windows.iter().find(|w| Some(w.1) == s.focused()).map(|w| w.0).unwrap();
+                    s.present_shared(owner, popup, 1, |pixels| pixels.fill(color)).unwrap();
+                }
+            }
+            4 => {
+                key_input(&mut s);
+            }
+            5 => {
+                alt_tab(&mut s);
+            }
+            6 => {
+                s.input(Input::SecondaryPress { x: 0, y: 0 });
+            }
+            7 if !windows.is_empty() => {
+                let (client, id) = windows[next(windows.len() as u32) as usize];
+                let cursor = [Cursor::Arrow, Cursor::IBeam, Cursor::Hand, Cursor::ResizeHorizontal, Cursor::ResizeVertical][next(5) as usize];
+                s.request(client, Packet::new(2, id, Message::SetCursor(cursor)));
+                s.request(client, Packet::new(2, id, Message::SetDirection { rtl: next(2) == 1 }));
+            }
+            8 if !windows.is_empty() => {
+                let (client, id) = windows[next(windows.len() as u32) as usize];
+                let (width, height) = (1 + next(300), 1 + next(19));
+                let mask = vec![next(256) as u8; (width * height) as usize];
+                s.request(client, Packet::new(2, id, Message::SetTitleMask { title: "m".into(), width, height, mask }));
+            }
+            _ => {
+                let down = next(3) == 0;
+                s.input(Input::Pointer { x: next(800) as i32, y: next(600) as i32, down });
+            }
+        }
+        // One popup at most, on the focused window, and the rest of the rules hold after anything.
+        if let Some(popup) = s.popup() {
+            assert!(s.focused().is_some(), "step {step}");
+            assert_ne!(s.focused(), Some(popup), "step {step}");
+            let (x, y, w, h) = s.window_rect(popup).unwrap();
+            assert!(x >= 0 && y >= 0 && x as u32 + w <= 800 && y as u32 + h <= 600, "step {step}");
+        }
+        windows.retain(|w| s.window_rect(w.1).is_some());
+        if step % 16 == 0 {
+            check_matches(&mut s, "random popups");
+        }
+    }
+}
+
+/// A window of client 7 and a modal child of it from client 9, which has focus.
+fn window_and_modal_child(s: &mut Server) -> (u32, u32) {
+    let parent = shared_window(s, 7, 500, 400);
+    assert!(s.open_child(7, parent, 9, true, true));
+    let child = shared_window(s, 9, 200, 100);
+    assert_eq!(s.focused(), Some(child));
+    (parent, child)
+}
+
+#[test]
+fn a_modal_dialog_can_have_a_popup_and_its_parent_can_not_reach_either() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let (parent, child) = window_and_modal_child(&mut s);
+    key_press(&mut s);
+    let out = ask_popup(&mut s, 9, child, Rect::new(10, 90, 40, 10), 100, 200);
+    assert!(matches!(out[0].packet.message, Message::PopupPlaced { .. }), "{:?}", out[0].packet.message);
+    let popup = out[0].packet.window;
+    assert_eq!(s.focused(), Some(child));
+    assert_eq!(*s.stacking().last().unwrap(), popup, "on top of its family");
+    // It works as any popup does.
+    let (x, y, ..) = s.window_rect(popup).unwrap();
+    let press = s.input(Input::Pointer { x: x + 5, y: y + 5, down: true });
+    assert_eq!(press.len(), 1);
+    assert_eq!(press[0].packet.window, popup);
+    s.input(Input::Pointer { x: x + 5, y: y + 5, down: false });
+    // A press on the parent, out of the dialog's reach, closes it. The parent hears nothing, of it or its release.
+    let (px, py, pw, ph) = s.window_rect(parent).unwrap();
+    let (at_x, at_y) = (px + pw as i32 - 20, py + ph as i32 - 20);
+    assert!(s.window_rect(child).is_some_and(|(cx, cy, cw, ch)| !Rect::new(cx, cy, cw, ch).contains(at_x, at_y)));
+    let press = s.input(Input::Pointer { x: at_x, y: at_y, down: true });
+    assert!(press.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed));
+    assert!(press.iter().all(|d| d.packet.window != parent), "not the parent");
+    assert!(press.iter().all(|d| !matches!(d.packet.message, Message::Input(_))));
+    assert_eq!(s.focused(), Some(child));
+    let release = s.input(Input::Pointer { x: at_x, y: at_y, down: false });
+    assert!(release.is_empty());
+    assert_eq!(s.popup(), None);
+    // That allows no new one, so a program can't keep one up against the user.
+    let refused = ask_popup(&mut s, 9, child, Rect::new(0, 0, 0, 0), 10, 10);
+    assert_eq!(refused[0].packet.message, Message::Error(Fault::Ownership));
+    // A press on the dialog itself closes the next one and goes no further there, as on any window.
+    key_press(&mut s);
+    let out = ask_popup(&mut s, 9, child, Rect::new(10, 90, 40, 10), 100, 200);
+    let popup = out[0].packet.window;
+    let (cx, cy, ..) = s.window_rect(child).unwrap();
+    let press = s.input(Input::Pointer { x: cx + 100, y: cy + 40, down: true });
+    assert_eq!(press.len(), 1);
+    assert_eq!((press[0].packet.window, &press[0].packet.message), (popup, &Message::Closed));
+    assert!(s.input(Input::Pointer { x: cx + 100, y: cy + 40, down: false }).is_empty());
+    // And its other button.
+    key_press(&mut s);
+    let out = ask_popup(&mut s, 9, child, Rect::new(10, 90, 40, 10), 100, 200);
+    let popup = out[0].packet.window;
+    s.input(Input::Pointer { x: at_x, y: at_y, down: false });
+    let press = s.input(Input::SecondaryPress { x: 0, y: 0 });
+    assert!(press.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed));
+    assert!(press.iter().all(|d| d.packet.window != parent));
+    assert_eq!(s.focused(), Some(child));
+}
+
+#[test]
+fn a_window_under_a_modal_child_can_not_open_a_popup() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let (parent, child) = window_and_modal_child(&mut s);
+    let anchor = Rect::new(0, 0, 10, 10);
+    // Keys go to the child, and a press on the parent goes nowhere, so nothing allows it.
+    key_press(&mut s);
+    let (px, py, pw, ph) = s.window_rect(parent).unwrap();
+    let (x, y) = (px + pw as i32 - 20, py + ph as i32 - 20);
+    s.input(Input::Pointer { x, y, down: true });
+    s.input(Input::Pointer { x, y, down: false });
+    let refused = ask_popup(&mut s, 7, parent, anchor, 50, 50);
+    assert_eq!(refused[0].packet.message, Message::Error(Fault::Ownership));
+    // A press on it that raises its child doesn't let the child open one either.
+    let refused = ask_popup(&mut s, 9, child, anchor, 50, 50);
+    assert!(matches!(refused[0].packet.message, Message::PopupPlaced { .. }), "the key was the child's");
+    let popup = refused[0].packet.window;
+    s.request(9, Packet::new(3, popup, Message::Close));
+    s.input(Input::Pointer { x, y, down: true });
+    s.input(Input::Pointer { x, y, down: false });
+    let refused = ask_popup(&mut s, 9, child, anchor, 50, 50);
+    assert_eq!(refused[0].packet.message, Message::Error(Fault::Ownership));
+    // The other button is the same.
+    s.input(Input::SecondaryPress { x: 0, y: 0 });
+    let refused = ask_popup(&mut s, 9, child, anchor, 50, 50);
+    assert_eq!(refused[0].packet.message, Message::Error(Fault::Ownership));
+    // Once it's gone, its parent is a window like any other.
+    s.request(9, Packet::new(3, child, Message::Close));
+    assert_eq!(s.focused(), Some(parent));
+    key_press(&mut s);
+    let placed = ask_popup(&mut s, 7, parent, anchor, 50, 50);
+    assert!(matches!(placed[0].packet.message, Message::PopupPlaced { .. }));
+}
+
+#[test]
+fn a_child_opening_closes_a_popup_on_its_parent() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let (parent, popup) = window_and_popup(&mut s);
+    assert!(s.open_child(7, parent, 9, true, true));
+    let opened = s.request(9, Packet::new(1, 0, Message::CreateShared { width: 200, height: 100, title: "Dialog".into() }));
+    assert!(opened.iter().any(|d| d.packet.window == popup && d.client == 7 && d.packet.message == Message::Closed));
+    assert_eq!(s.popup(), None);
+    // The press under way when it opened doesn't help the parent.
+    let refused = ask_popup(&mut s, 7, parent, Rect::new(0, 0, 0, 0), 50, 50);
+    assert_eq!(refused[0].packet.message, Message::Error(Fault::Ownership));
+}
+
+#[test]
+fn a_popup_goes_with_its_dialog_and_the_family_goes_together() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let (parent, child) = window_and_modal_child(&mut s);
+    key_press(&mut s);
+    let popup = ask_popup(&mut s, 9, child, Rect::new(0, 0, 0, 0), 50, 50)[0].packet.window;
+    let closed = s.request(9, Packet::new(3, child, Message::Close));
+    assert!(closed.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed));
+    assert_eq!((s.popup(), s.focused()), (None, Some(parent)));
+    check_matches(&mut s, "dialog and popup gone");
+
+    // With the parent's program gone, the dialog goes, and its popup, to a program still running.
+    let mut s = Server::new(1280, 800).unwrap();
+    let (parent, child) = window_and_modal_child(&mut s);
+    key_press(&mut s);
+    let popup = ask_popup(&mut s, 9, child, Rect::new(0, 0, 0, 0), 50, 50)[0].packet.window;
+    let gone = s.disconnect(7);
+    assert!(gone.iter().any(|d| d.client == 9 && d.packet.window == popup && d.packet.message == Message::Closed));
+    assert!(gone.iter().any(|d| d.client == 9 && d.packet.window == child && d.packet.message == Message::Closed));
+    assert_eq!(s.window_count(), 0);
+    assert_eq!(s.window_rect(parent), None);
+    check_matches(&mut s, "all gone");
+
+    // A window that isn't modal still works: a press on its parent closes the child's popup, and raises the parent.
+    let mut s = Server::new(1280, 800).unwrap();
+    let parent = shared_window(&mut s, 7, 500, 400);
+    assert!(s.open_child(7, parent, 9, false, true));
+    let child = shared_window(&mut s, 9, 200, 100);
+    key_press(&mut s);
+    let popup = ask_popup(&mut s, 9, child, Rect::new(0, 0, 0, 0), 50, 50)[0].packet.window;
+    let (px, py, pw, ph) = s.window_rect(parent).unwrap();
+    let press = s.input(Input::Pointer { x: px + pw as i32 - 20, y: py + ph as i32 - 20, down: true });
+    assert!(press.iter().any(|d| d.packet.window == popup && d.packet.message == Message::Closed));
+    assert!(press.iter().any(|d| d.packet.window == parent && matches!(d.packet.message, Message::Input(_))));
+    assert_eq!(s.focused(), Some(parent));
+    assert_eq!(s.stacking(), [parent, child], "the child stays above it");
+    // Then its own popup sits above the child, as the top of the family.
+    let popup = ask_popup(&mut s, 7, parent, Rect::new(0, 0, 0, 0), 50, 50)[0].packet.window;
+    assert_eq!(s.stacking(), [parent, child, popup]);
+    check_matches(&mut s, "a popup over a child");
+}
+
+#[test]
+fn a_window_under_a_modal_child_offers_no_cursor() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let (parent, child) = window_and_modal_child(&mut s);
+    s.present_shared(7, parent, 1, |p| p.fill(0x808080)).unwrap();
+    assert!(s.request(7, Packet::new(2, parent, Message::SetCursor(Cursor::IBeam))).is_empty());
+    let (px, py, pw, ph) = s.window_rect(parent).unwrap();
+    let (x, y) = (px + pw as i32 - 40, py + ph as i32 - 40);
+    s.input(Input::Pointer { x, y, down: false });
+    assert!(pointer_is(&mut s, x, y, Cursor::Arrow));
+    s.request(9, Packet::new(3, child, Message::Close));
+    check_matches(&mut s, "its child gone");
+    assert!(pointer_is(&mut s, x, y, Cursor::IBeam), "and then it does");
+}
+
+#[test]
+fn a_window_opening_under_the_pointer_changes_its_shape() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let parent = shared_window(&mut s, 7, 500, 400);
+    s.present_shared(7, parent, 1, |p| p.fill(0x808080)).unwrap();
+    assert!(s.request(7, Packet::new(2, parent, Message::SetCursor(Cursor::IBeam))).is_empty());
+    let (px, py, pw, ph) = s.window_rect(parent).unwrap();
+    // Somewhere the child won't cover: its parent is no longer offering anything there.
+    let (x, y) = (px + pw as i32 - 20, py + ph as i32 - 20);
+    s.input(Input::Pointer { x, y, down: false });
+    assert!(pointer_is(&mut s, x, y, Cursor::IBeam));
+    assert!(s.open_child(7, parent, 9, true, true));
+    let child = shared_window(&mut s, 9, 200, 100);
+    check_matches(&mut s, "a modal child opened");
+    assert!(pointer_is(&mut s, x, y, Cursor::Arrow));
+    s.request(9, Packet::new(3, child, Message::Close));
+    assert!(pointer_is(&mut s, x, y, Cursor::IBeam));
+    // And right under it: a new window takes over, with its own.
+    let (x, y) = (px + pw as i32 / 2, py + ph as i32 / 2);
+    s.input(Input::Pointer { x, y, down: false });
+    assert!(pointer_is(&mut s, x, y, Cursor::IBeam));
+    assert!(s.open_child(7, parent, 10, false, true));
+    let child = shared_window(&mut s, 10, 200, 100);
+    s.present_shared(10, child, 1, |p| p.fill(0x808080)).unwrap();
+    check_matches(&mut s, "a child opened under the pointer");
+    assert!(pointer_is(&mut s, x, y, Cursor::Arrow));
+}
+
+#[test]
+fn a_new_popup_shows_what_it_replaces_until_its_first_frame() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = shared_window(&mut s, 7, 300, 200);
+    key_press(&mut s);
+    let out = ask_popup(&mut s, 7, id, Rect::new(10, 150, 40, 20), 100, 120);
+    let first = out[0].packet.window;
+    let (x, y, ..) = s.window_rect(first).unwrap();
+    // Before any frame, it's the color menus are, so that it doesn't flash black.
+    assert_eq!(pixel(&mut s, x + 50, y + 50), Theme::FACE);
+    s.present_shared(7, first, 1, |pixels| pixels.fill(0x336699)).unwrap();
+    assert_eq!(pixel(&mut s, x + 50, y + 50), 0x336699);
+    // A bigger one in its place, as when a menu opens another.
+    let out = ask_popup(&mut s, 7, id, Rect::new(10, 150, 40, 20), 200, 120);
+    let second = out.iter().find(|d| matches!(d.packet.message, Message::PopupPlaced { .. })).unwrap().packet.window;
+    assert_eq!(s.window_rect(second).map(|r| (r.0, r.1)), Some((x, y)));
+    check_matches(&mut s, "replaced");
+    assert_eq!(pixel(&mut s, x + 50, y + 50), 0x336699, "what was there still is");
+    assert_eq!(pixel(&mut s, x + 150, y + 50), Theme::FACE, "and the new part is plain");
+}
+
+#[test]
+fn a_client_popup_makes_sense_of_messages_that_cross() {
+    let placed = |serial, id| {
+        let message = Message::PopupPlaced {
+            x: -3,
+            y: 4,
+            width: 10,
+            height: 20,
+            room_x: -7,
+            room_y: -8,
+            room_width: 600,
+            room_height: 500,
+        };
+        Packet::new(serial, id, message)
+    };
+    let mut c = PopupClient::default();
+    let first = c.ask();
+    assert_eq!(
+        c.read(1, &placed(first, 5)),
+        PopupNews::Placed { placed: Rect::new(-3, 4, 10, 20), room: Rect::new(-7, -8, 600, 500) }
+    );
+    assert_eq!(c.open(), Some(5));
+    assert!(c.can_present());
+    c.presented();
+    assert!(!c.can_present());
+    assert_eq!(c.read(1, &Packet::new(0, 5, Message::FrameDone)), PopupNews::FrameDone);
+    assert!(c.can_present());
+    // Its input comes in the window's coordinates.
+    let input = Message::Input(Input::Pointer { x: 1, y: 2, down: true });
+    assert_eq!(
+        c.read(1, &Packet::new(0, 5, input.clone())),
+        PopupNews::Input(Input::Pointer { x: -2, y: 6, down: true })
+    );
+    assert_eq!(
+        c.read(1, &Packet::new(0, 5, Message::Input(Input::Wheel { x: 1, y: 2, delta: 3 }))),
+        PopupNews::Input(Input::Wheel { x: -2, y: 6, delta: 3 })
+    );
+    // The window's own messages are left alone, and an error about a popup's frame is no refusal.
+    assert_eq!(c.read(1, &Packet::new(0, 1, input.clone())), PopupNews::Other);
+    assert_eq!(c.read(1, &Packet::new(9, 1, Message::Error(Fault::Unknown))), PopupNews::Other);
+    assert_eq!(c.read(1, &Packet::new(9, 5, Message::Error(Fault::Ownership))), PopupNews::Stale);
+    // The server closes it.
+    assert_eq!(c.read(1, &Packet::new(0, 5, Message::Closed)), PopupNews::Dismissed);
+    assert_eq!(c.open(), None);
+    assert!(!c.can_present());
+
+    // The client closes it as the server does: what's on its way doesn't matter.
+    let serial = c.ask();
+    c.read(1, &placed(serial, 6));
+    assert_eq!(c.close(), Some(6));
+    assert_eq!(c.close(), None);
+    for late in [Message::Closed, Message::FrameDone, input.clone(), Message::Error(Fault::Ownership)] {
+        assert_eq!(c.read(1, &Packet::new(9, 6, late)), PopupNews::Stale);
+    }
+    // Closed while asking: the answer is unwanted, and closed by whoever hears it.
+    let serial = c.ask();
+    assert_eq!(c.close(), None);
+    assert_eq!(c.read(1, &placed(serial, 7)), PopupNews::Unwanted(7));
+    let serial = c.ask();
+    c.close();
+    assert_eq!(c.read(1, &Packet::new(serial, 1, Message::Error(Fault::Limit))), PopupNews::Stale);
+    // A second ask abandons the first, and only its own answer counts.
+    let (one, two) = (c.ask(), c.ask());
+    assert_ne!(one, two);
+    assert_eq!(c.read(1, &placed(one, 8)), PopupNews::Unwanted(8));
+    assert_eq!(c.read(1, &Packet::new(one, 1, Message::Error(Fault::Limit))), PopupNews::Stale);
+    assert_eq!(c.read(1, &Packet::new(two, 1, Message::Error(Fault::Limit))), PopupNews::Refused);
+    // Replacing forgets the old one, whose end is then old news.
+    let serial = c.ask();
+    c.read(1, &placed(serial, 9));
+    let serial = c.ask();
+    assert_eq!(c.open(), None);
+    assert_eq!(c.read(1, &Packet::new(0, 9, Message::Closed)), PopupNews::Stale);
+    assert!(matches!(c.read(1, &placed(serial, 10)), PopupNews::Placed { .. }));
+    // What a window server has no reason to say about a popup.
+    assert_eq!(c.read(1, &Packet::new(0, 10, Message::Focus(true))), PopupNews::Invalid);
+}
+
+/// Whether the pointer's drawn like this at (x, y), by the pixels where its shapes differ.
+fn pointer_is(s: &mut Server, x: i32, y: i32, cursor: Cursor) -> bool {
+    let (white, ink) = (0xffffff, 0x101010);
+    let pixels: [(i32, i32, u32); 2] = match cursor {
+        // The tip, and its fill.
+        Cursor::Arrow => [(0, 0, ink), (1, 5, white)],
+        // Its stem, and the serif above.
+        Cursor::IBeam => [(0, 0, white), (-1, -7, white)],
+        // The fingertip, and its palm.
+        Cursor::Hand => [(0, 1, white), (0, 9, white)],
+        Cursor::ResizeHorizontal => [(0, 0, white), (-6, 0, white)],
+        Cursor::ResizeVertical => [(0, 0, white), (0, -6, white)],
+    };
+    pixels.iter().all(|(dx, dy, color)| pixel(s, x + dx, y + dy) == *color)
+}
+
+#[test]
+fn a_window_names_the_cursor_shown_over_its_content() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let back = shared_window(&mut s, 8, 200, 100);
+    let front = shared_window(&mut s, 7, 200, 100);
+    s.present_shared(8, back, 1, |p| p.fill(0x808080)).unwrap();
+    s.present_shared(7, front, 1, |p| p.fill(0x808080)).unwrap();
+    let (x, y, ..) = s.window_rect(front).unwrap();
+    let (cx, cy) = (x + 60, y + 60);
+    s.input(Input::Pointer { x: cx, y: cy, down: false });
+    assert!(pointer_is(&mut s, cx, cy, Cursor::Arrow));
+    for cursor in [Cursor::IBeam, Cursor::Hand, Cursor::ResizeHorizontal, Cursor::ResizeVertical, Cursor::Arrow] {
+        assert!(s.request(7, Packet::new(2, front, Message::SetCursor(cursor))).is_empty());
+        check_matches(&mut s, "a new cursor");
+        assert!(pointer_is(&mut s, cx, cy, cursor), "{cursor:?}");
+    }
+    s.request(7, Packet::new(2, front, Message::SetCursor(Cursor::IBeam)));
+    // Over the title bar, it's the server's. So it is over the desktop, and over the other window it's that window's.
+    s.input(Input::Pointer { x: x + 40, y: y + 8, down: false });
+    check_matches(&mut s, "over the title bar");
+    assert!(pointer_is(&mut s, x + 40, y + 8, Cursor::Arrow));
+    s.input(Input::Pointer { x: 1200, y: 700, down: false });
+    assert!(pointer_is(&mut s, 1200, 700, Cursor::Arrow));
+    let (ox, oy, ..) = s.window_rect(back).unwrap();
+    s.input(Input::Pointer { x: ox + 60, y: oy + 60, down: false });
+    assert!(pointer_is(&mut s, ox + 60, oy + 60, Cursor::Arrow));
+    // A program in the background can't change what's shown over another's window.
+    s.input(Input::Pointer { x: cx, y: cy, down: false });
+    s.request(8, Packet::new(2, back, Message::SetCursor(Cursor::Hand)));
+    assert!(pointer_is(&mut s, cx, cy, Cursor::IBeam));
+    let stolen = s.request(8, Packet::new(2, front, Message::SetCursor(Cursor::Hand)));
+    assert_eq!(stolen[0].packet.message, Message::Error(Fault::Ownership));
+    // Dragged out of the window, what it named stays until the release.
+    s.input(Input::Pointer { x: cx, y: cy, down: true });
+    s.input(Input::Pointer { x: 1200, y: 700, down: true });
+    assert!(pointer_is(&mut s, 1200, 700, Cursor::IBeam));
+    s.input(Input::Pointer { x: 1200, y: 700, down: false });
+    assert!(pointer_is(&mut s, 1200, 700, Cursor::Arrow));
+    check_matches(&mut s, "after the drag");
+}
+
+#[test]
+fn a_popup_has_its_own_cursor_and_a_gone_window_leaves_none() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = shared_window(&mut s, 7, 300, 200);
+    s.request(7, Packet::new(2, id, Message::SetCursor(Cursor::IBeam)));
+    s.present_shared(7, id, 1, |p| p.fill(0x808080)).unwrap();
+    let (x, y, ..) = s.window_rect(id).unwrap();
+    s.input(Input::Pointer { x: x + 30, y: y + 40, down: false });
+    assert!(pointer_is(&mut s, x + 30, y + 40, Cursor::IBeam));
+    key_press(&mut s);
+    // It opens under the pointer, which becomes the popup's arrow, and goes back when it closes.
+    let out = ask_popup(&mut s, 7, id, Rect::new(0, 0, 0, 0), 100, 100);
+    let popup = out[0].packet.window;
+    s.present_shared(7, popup, 1, |p| p.fill(0x808080)).unwrap();
+    check_matches(&mut s, "popup under the pointer");
+    assert!(pointer_is(&mut s, x + 30, y + 40, Cursor::Arrow));
+    s.request(7, Packet::new(2, popup, Message::Close));
+    check_matches(&mut s, "popup gone from under the pointer");
+    assert!(pointer_is(&mut s, x + 30, y + 40, Cursor::IBeam));
+    s.disconnect(7);
+    check_matches(&mut s, "window gone from under the pointer");
+    assert!(pointer_is(&mut s, x + 30, y + 40, Cursor::Arrow));
+}
+
+fn mask_message(width: u32, height: u32, fill: u8) -> Message {
+    Message::SetTitleMask {
+        title: "Mask".into(),
+        width,
+        height,
+        mask: vec![fill; (width * height) as usize],
+    }
+}
+
+#[test]
+fn a_title_mask_is_blitted_and_a_title_with_none_uses_the_bitmap_font() {
+    let mut s = Server::new(800, 600).unwrap();
+    let id = shared_window(&mut s, 7, 400, 100);
+    let (x, y, ..) = s.window_rect(id).unwrap();
+    // The tab starts at the title's corner, and the text 10 further in.
+    let (tab_x, tab_y) = (x + 3, y + 3);
+    s.render();
+    let bitmap = s.render().pixels().to_vec();
+    assert!(s.request(7, Packet::new(2, id, mask_message(30, 10, 255))).is_empty());
+    assert_eq!(s.window_title(id), Some("Mask"));
+    check_matches(&mut s, "a mask");
+    assert_ne!(s.render().pixels(), &bitmap[..]);
+    // Centered in the bar's 19 rows, in the tab's ink, with the tab's own color around it.
+    let top = tab_y + (19 - 10) / 2;
+    assert_eq!(pixel(&mut s, tab_x + 10, top), Theme::INK);
+    assert_eq!(pixel(&mut s, tab_x + 39, top + 9), Theme::INK);
+    assert_eq!(pixel(&mut s, tab_x + 40, top + 9), Theme::TAB);
+    assert_eq!(pixel(&mut s, tab_x + 9, top), Theme::TAB);
+    // Half coverage blends.
+    s.request(7, Packet::new(2, id, mask_message(30, 10, 128)));
+    let blend = pixel(&mut s, tab_x + 10, top);
+    assert!(blend != Theme::INK && blend != Theme::TAB, "{blend:06x}");
+    // Coverage of nothing is nothing.
+    s.request(7, Packet::new(2, id, mask_message(30, 10, 0)));
+    assert_eq!(pixel(&mut s, tab_x + 10, top), Theme::TAB);
+    // An inactive window's tab uses its colors.
+    s.request(7, Packet::new(2, id, mask_message(30, 10, 255)));
+    let other = shared_window(&mut s, 8, 120, 80);
+    assert_eq!(pixel(&mut s, tab_x + 10, top), Theme::PAPER);
+    s.request(8, Packet::new(2, other, Message::Close));
+    assert_eq!(pixel(&mut s, tab_x + 10, top), Theme::INK);
+    // Text instead takes the mask away.
+    s.request(7, Packet::new(2, id, Message::SetTitle("Shared".into())));
+    assert_eq!(s.render().pixels(), &bitmap[..]);
+    assert_eq!(s.window_title(id), Some("Shared"));
+}
+
+#[test]
+fn a_title_mask_never_leaves_its_tab() {
+    let mut s = Server::new(800, 600).unwrap();
+    let id = shared_window(&mut s, 7, 200, 100);
+    let (x, y, ..) = s.window_rect(id).unwrap();
+    s.request(7, Packet::new(2, id, mask_message(MAX_TITLE_MASK_WIDTH, MAX_TITLE_MASK_HEIGHT, 255)));
+    check_matches(&mut s, "a wide mask");
+    // The tab has half the title bar: 100 pixels of the window's 200.
+    let tab_end = x + 3 + 100;
+    assert_eq!(pixel(&mut s, tab_end - 2, y + 10), Theme::INK);
+    assert_ne!(pixel(&mut s, tab_end + 1, y + 10), Theme::INK);
+    // Nor do sizes that don't add up reach the renderer.
+    let lying = Message::SetTitleMask { title: "x".into(), width: 40, height: 10, mask: vec![255; 39] };
+    assert_eq!(s.request(7, Packet::new(2, id, lying))[0].packet.message, Message::Error(Fault::Malformed));
+    let huge = Message::SetTitleMask { title: "x".into(), width: 5000, height: 1, mask: vec![255; 5000] };
+    assert_eq!(s.request(7, Packet::new(2, id, huge))[0].packet.message, Message::Error(Fault::Malformed));
+    let stolen = s.request(8, Packet::new(2, id, mask_message(1, 1, 255)));
+    assert_eq!(stolen[0].packet.message, Message::Error(Fault::Ownership));
+    assert_eq!(s.window_title(id), Some("Mask"));
+}
+
+#[test]
+fn the_direction_flag_mirrors_the_tab_and_the_close_box() {
+    let mut s = Server::new(800, 600).unwrap();
+    let id = shared_window(&mut s, 7, 300, 100);
+    let (x, y, w, _) = s.window_rect(id).unwrap();
+    let close_at_right = (x + w as i32 - 13, y + 10);
+    let close_at_left = (x + 13, y + 10);
+    let press = |s: &mut Server, (at_x, at_y): (i32, i32)| {
+        let out = pointer(s, at_x, at_y, true);
+        pointer(s, at_x, at_y, false);
+        out.contains(&Message::CloseRequested)
+    };
+    assert!(press(&mut s, close_at_right));
+    assert!(!press(&mut s, close_at_left));
+    s.request(7, Packet::new(2, id, mask_message(30, 10, 255)));
+    let tab_at_right = (x + w as i32 - 3 - 54 + 10, y + 3 + 4);
+    assert_ne!(pixel(&mut s, tab_at_right.0, tab_at_right.1), Theme::INK);
+    assert_eq!(pixel(&mut s, x + 3 + 10, y + 3 + 4), Theme::INK);
+
+    assert!(s.request(7, Packet::new(2, id, Message::SetDirection { rtl: true })).is_empty());
+    check_matches(&mut s, "mirrored");
+    assert!(press(&mut s, close_at_left));
+    assert!(!press(&mut s, close_at_right));
+    // The tab's width is the mask's and its margins: 54 in all.
+    assert_eq!(pixel(&mut s, tab_at_right.0, tab_at_right.1), Theme::INK);
+    assert_ne!(pixel(&mut s, x + 3 + 10, y + 3 + 4), Theme::INK);
+    // Text with no mask goes in the mirrored tab too.
+    s.request(7, Packet::new(2, id, Message::SetTitle("Doom".into())));
+    check_matches(&mut s, "mirrored bitmap");
+    s.request(7, Packet::new(2, id, Message::SetDirection { rtl: false }));
+    assert!(press(&mut s, close_at_right));
+    let stolen = s.request(8, Packet::new(2, id, Message::SetDirection { rtl: true }));
+    assert_eq!(stolen[0].packet.message, Message::Error(Fault::Ownership));
+}
+
+#[test]
+fn every_renderer_gets_the_same_masks_and_cursors() {
+    #[derive(Default)]
+    struct Count {
+        masks: Vec<(u32, u32, usize, u32)>,
+        fills: usize,
+    }
+    impl Painter for Count {
+        fn bounds(&self) -> Rect {
+            Rect::new(0, 0, 800, 600)
+        }
+        fn fill(&mut self, _: Rect, _: u32) {
+            self.fills += 1;
+        }
+        fn text(&mut self, _: i32, _: i32, _: &str, _: u32, _: Rect) {}
+        fn blit(&mut self, _: &Canvas, _: i32, _: i32) {}
+        fn mask(&mut self, _: i32, _: i32, width: u32, height: u32, coverage: &[u8], color: u32, _: Rect) {
+            self.masks.push((width, height, coverage.len(), color));
+        }
+        fn pixel(&mut self, _: i32, _: i32, _: u32) {}
+        fn desktop(&mut self, _: u32) {}
+    }
+    let mut s = Server::new(800, 600).unwrap();
+    let id = shared_window(&mut s, 7, 300, 100);
+    s.request(7, Packet::new(2, id, mask_message(30, 10, 9)));
+    let mut painter = Count::default();
+    s.paint(&mut painter).unwrap();
+    assert_eq!(painter.masks, [(30, 10, 300, Theme::INK)]);
+    assert!(painter.fills > 0);
 }

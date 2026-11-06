@@ -113,12 +113,6 @@ fn windows(b: &Bootstrap, fonts: &[&'static [u8]], channel: Handle) -> Result<()
     if let Some(channel) = b.handle("window2") {
         let intl = Intl::new(&[locale]);
         let title = intl.format(&gallery::m::title());
-        // The window server's title font is still Basic Latin until title masks.
-        let title = if title.is_ascii() {
-            title
-        } else {
-            alloc::string::String::from("Form")
-        };
         let backend = WindowBackend::open(channel, gallery::WIDTH, gallery::HEIGHT, &title)
             .map_err(|_| BackendError::Disconnected)?;
         let options = UiOptions {
