@@ -100,7 +100,7 @@ comes out at fourteen pixels.
 - **Save:** temp file, sync, rename, sync, as Notepad does. The last-saved text goes to `.NAME.bak` the same way first.
 
 A program's windows each take a connection to the window server, which it asks for with `WindowBackend::open_another`. The
-file windows open on top of the page; word count and spelling open beside it if there's room. The
+file windows and word count open on top of the page; spelling opens beside it if there's room. The
 driver opens the tool's `Ui` and passes it to the app alongside the page's. Only one tool window is open at a time, and each
 new one has its own text system over the same mapped fonts.
 
