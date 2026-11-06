@@ -147,7 +147,8 @@ struct Config {
 }
 
 /// A TRB the controller has fetched. From here it doesn't look at the memory again until it writes back. Linux's Update Transfer exists
-/// because of this: a TRB handed over after the last fetch isn't seen until told.
+/// because of this: a TRB handed over after the last fetch isn't seen until told. How much it fetches ahead, and when, isn't visible
+/// from Linux, so this is the strictest reading that Linux's driver would still pass [inference].
 #[derive(Clone, Copy, Debug)]
 struct Cached {
     address: u64,
@@ -183,7 +184,8 @@ pub struct Faults {
     /// This command on this endpoint finishes with this status, once.
     pub failing_command: Option<(u8, u32, u32)>,
     pub bad_event_count: bool,
-    /// The next completion on this endpoint reports a bus error, with no data moved. If true, the TRB isn't written back either.
+    /// The next completion on this endpoint reports a bus error, with no data moved. If true, the TRB isn't written back either. That
+    /// the transfer carries on afterwards, and that a write-back can fail, come from how Linux handles the event [inference].
     pub bus_error: Option<(u8, bool)>,
 }
 
@@ -314,7 +316,8 @@ impl Fake {
         }
     }
 
-    /// As a bootloader might leave it: running and connected, enumerated, with its own event buffer and stale events waiting.
+    /// As a bootloader might leave it: running and connected, enumerated, with its own event buffer and stale events waiting. What ABL
+    /// really leaves is the proposal's open question 3 [inference].
     pub fn left_running(&mut self) {
         self.running = true;
         self.halted = false;
@@ -711,6 +714,7 @@ impl Fake {
     fn start_transfer(&mut self, ep: usize) -> u32 {
         let [high, low, _] = self.eps[ep].parameters;
         let endpoint = &self.eps[ep];
+        // Linux always does these in this order; that the core would refuse otherwise is [inference].
         if endpoint.config.is_none() || !endpoint.has_resource || self.dalepena & 1 << ep == 0 {
             violation!("Start Transfer on endpoint {ep}, which isn't configured, resourced and enabled");
         }
@@ -967,6 +971,7 @@ impl Fake {
         }
     }
 
+    /// Once for each stage, however often the host retries [inference, from Linux's "the IRQ we were waiting for is long gone"].
     fn not_ready(&mut self, ep: usize, stage: ControlStage) {
         if !self.eps[ep].not_ready_sent {
             self.eps[ep].not_ready_sent = true;
