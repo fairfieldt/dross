@@ -688,9 +688,9 @@ mod controls {
 
     fn items() -> Vec<MenuEntry> {
         vec![
-            MenuEntry::Item(MenuItem { label: m::open(), shortcut: "Ctrl+O", command: 1 }),
+            MenuEntry::Item(MenuItem::new(m::open(), 1).shortcut("Ctrl+O")),
             MenuEntry::Separator,
-            MenuEntry::Item(MenuItem { label: m::save(), shortcut: "Ctrl+S", command: 2 }),
+            MenuEntry::Item(MenuItem::new(m::save(), 2).shortcut("Ctrl+S")),
         ]
     }
 
@@ -703,15 +703,17 @@ mod controls {
         press(&mut ui, 12, 8);
         release(&mut ui, 12, 8);
         ui.frame().unwrap();
-        let popup = ui.describe().into_iter().find(|i| i.role == Role::MenuItem).expect("open");
-        assert_eq!(popup.name, "Open Save");
+        let popup = ui.describe().into_iter().find(|i| i.role == Role::Menu).expect("open");
+        let names: Vec<&str> = popup.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Open", "Save"]);
+        assert_eq!(popup.items[1].value, "Ctrl+S");
         // The second item, below the separator, chosen with a click.
         let (x, y) = (popup.rect.x + 8, popup.rect.y + popup.rect.h as i32 - 8);
         ui.input(Input::Pointer { x, y, down: false });
         press(&mut ui, x, y);
         release(&mut ui, x, y);
         assert_eq!(drain(&mut ui), [Event::Command(2)]);
-        assert!(!ui.describe().iter().any(|i| i.role == Role::MenuItem), "closed");
+        assert!(!ui.describe().iter().any(|i| i.role == Role::Menu), "closed");
         assert_eq!(ui.backend().pixels, ui.canvas().pixels(), "nothing left behind");
     }
 
@@ -740,14 +742,14 @@ mod controls {
         press(&mut ui, 12, 8);
         release(&mut ui, 12, 8);
         ui.frame().unwrap();
-        assert!(ui.describe().iter().any(|i| i.role == Role::MenuItem));
+        assert!(ui.describe().iter().any(|i| i.role == Role::Menu));
         press(&mut ui, 400, 300);
         release(&mut ui, 400, 300);
-        assert!(!ui.describe().iter().any(|i| i.role == Role::MenuItem));
+        assert!(!ui.describe().iter().any(|i| i.role == Role::Menu));
         press(&mut ui, 12, 8);
         release(&mut ui, 12, 8);
         key(&mut ui, Key::Escape);
-        assert!(!ui.describe().iter().any(|i| i.role == Role::MenuItem));
+        assert!(!ui.describe().iter().any(|i| i.role == Role::Menu));
         assert_eq!(drain(&mut ui), []);
         press(&mut ui, x, y);
         release(&mut ui, x, y);
@@ -767,7 +769,7 @@ mod controls {
         press(&mut ui, 12, y);
         release(&mut ui, 12, y);
         ui.frame().unwrap();
-        let popup = ui.describe().into_iter().find(|i| i.role == Role::MenuItem).unwrap();
+        let popup = ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap();
         assert!(popup.rect.y + popup.rect.h as i32 <= HEIGHT as i32, "{:?}", popup.rect);
         assert_eq!(ui.backend().pixels, ui.canvas().pixels());
     }
@@ -1450,7 +1452,7 @@ mod reachable {
         select
     }
     fn popup(ui: &mut Ui<Headless>) -> oscar_ui::Info {
-        ui.describe().into_iter().find(|i| i.role == Role::MenuItem).unwrap()
+        ui.describe().into_iter().find(|i| i.role == Role::Menu).unwrap()
     }
 
     #[test]
@@ -1586,7 +1588,7 @@ mod pseudo_locales {
     fn menu_window(locale: &str) -> Ui<Headless> {
         let mut ui = open(locale);
         let root = ui.root();
-        let item = |label, command| MenuEntry::Item(MenuItem { label, shortcut: "", command });
+        let item = |label: oscar_ui::Msg, command| MenuEntry::Item(MenuItem::new(label, command));
         let entries = vec![item(m::item_new(), 1), item(m::item_open(), 2)];
         ui.add(root, MenuBar::new().menu(m::menu_file(), entries).menu(m::menu_edit(), vec![]));
         ui.frame().unwrap();
@@ -1598,7 +1600,7 @@ mod pseudo_locales {
         for locale in ["en", "en-XA", "ar-XB"] {
             let mut ui = menu_window(locale);
             ui.input(Input::Key { key: Key::Character('f'), mods: Mods(Mods::ALT) });
-            assert!(ui.describe().iter().any(|i| i.role == Role::MenuItem), "{locale}: Alt-F opens it");
+            assert!(ui.describe().iter().any(|i| i.role == Role::Menu), "{locale}: Alt-F opens it");
             key(&mut ui, Key::Character('o'));
             assert_eq!(drain(&mut ui), [Event::Command(2)], "{locale}: O chooses Open");
         }
@@ -1626,7 +1628,7 @@ mod pseudo_locales {
         assert_eq!(rect.x + rect.w as i32, WIDTH as i32, "at the end of a row that starts at the right");
         press(&mut ui, rect.x + 4, rect.y + 4);
         release(&mut ui, rect.x + 4, rect.y + 4);
-        assert!(ui.describe().iter().any(|i| i.role == Role::MenuItem), "its arrow, at the left, opens it");
+        assert!(ui.describe().iter().any(|i| i.role == Role::Menu), "its arrow, at the left, opens it");
     }
 }
 

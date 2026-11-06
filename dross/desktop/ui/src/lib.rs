@@ -31,6 +31,6 @@ pub use theme::Theme;
 pub use tree::{AnyId, Id};
 pub use ui::{AnyWindow, Event, Info, Ui, UiOptions};
 pub use widget::{
-    Action, Anchor, Container, Cx, DefaultRole, Handled, InputEvent, Proposal, Role, Semantics, Size,
-    Widget,
+    Action, Anchor, Container, Cx, DefaultRole, Handled, InputEvent, Item, Proposal, Role, Semantics, Size,
+    State, Widget,
 };

@@ -1,4 +1,5 @@
 //! A toolbar's parts: small buttons with pictures on them, and the line between groups of them.
+use super::label::Text;
 use crate::{
     Action, Cx, Event, Handled, InputEvent, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
     Widget,
@@ -11,6 +12,23 @@ const SIZE: u32 = 22;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Icon(pub [u16; 16]);
 
+/// Draws an icon with its corner at a logical position, turned around if `mirrored`.
+pub(super) fn draw_icon(cx: &mut PaintCx, icon: &Icon, left: i32, top: i32, color: u32, mirrored: bool) {
+    for (y, row) in icon.0.iter().enumerate() {
+        let mut bits = if mirrored { row.reverse_bits() } else { *row };
+        let mut x = 0;
+        while bits != 0 {
+            let skip = bits.leading_zeros() as i32;
+            bits <<= skip;
+            x += skip;
+            let run = bits.leading_ones();
+            cx.fill(Rect::new(left + x, top + y as i32, run, 1), color);
+            bits = bits.checked_shl(run).unwrap_or(0);
+            x += run as i32;
+        }
+    }
+}
+
 /// A small square button with a picture, which says what it is when the pointer rests on it. It never
 /// takes the keyboard from what's being edited, so the program must offer each one's action some other
 /// way too, as a menu item does.
@@ -18,7 +36,7 @@ pub struct ToolButton {
     icon: Icon,
     label: Msg,
     name: String,
-    shortcut: &'static str,
+    shortcut: Option<Text>,
     tip: String,
     on: bool,
     pressed: bool,
@@ -32,7 +50,7 @@ impl ToolButton {
             icon,
             label,
             name: String::new(),
-            shortcut: "",
+            shortcut: None,
             tip: String::new(),
             on: false,
             pressed: false,
@@ -45,9 +63,10 @@ impl ToolButton {
         self.mirrors = true;
         self
     }
-    /// Shown in its tooltip, for instance "Cmd+B". The program handles the keys.
-    pub fn shortcut(mut self, shortcut: &'static str) -> Self {
-        self.shortcut = shortcut;
+    /// Shown in its tooltip, as `primary_shortcut` says it or in any other words. The program handles
+    /// the keys.
+    pub fn shortcut(mut self, shortcut: impl Into<Text>) -> Self {
+        self.shortcut = Some(shortcut.into());
         self
     }
     /// Shows it pressed in, as a toggle that's on. Call through `Ui::update`.
@@ -64,9 +83,9 @@ impl Widget for ToolButton {
         if self.name.is_empty() {
             self.name = cx.format(&self.label);
             self.tip = self.name.clone();
-            if !self.shortcut.is_empty() {
+            if let Some(shortcut) = &self.shortcut {
                 self.tip.push_str("  ");
-                self.tip.push_str(self.shortcut);
+                self.tip.push_str(&super::menu::shortcut_words(cx, shortcut));
             }
         }
         Size {
@@ -86,20 +105,7 @@ impl Widget for ToolButton {
         let ink = cx.ink();
         let shift = i32::from(down);
         let (left, top) = ((w as i32 - 16) / 2 + shift, (h as i32 - 16) / 2 + shift);
-        for (y, row) in self.icon.0.iter().enumerate() {
-            let mut bits = if self.mirrors && self.rtl { row.reverse_bits() } else { *row };
-            let mut x = 0;
-            while bits != 0 {
-                let skip = bits.leading_zeros() as i32;
-                bits <<= skip;
-                x += skip;
-                let run = bits.leading_ones();
-                let rect = Rect::new(left + x, top + y as i32, run, 1);
-                cx.fill(rect, ink);
-                bits = bits.checked_shl(run).unwrap_or(0);
-                x += run as i32;
-            }
-        }
+        draw_icon(cx, &self.icon, left, top, ink, self.mirrors && self.rtl);
     }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         let size = cx.size();
@@ -139,6 +145,7 @@ impl Widget for ToolButton {
             role: Role::Button,
             name: self.name.clone(),
             value: String::from(if self.on { "on" } else { "" }),
+            ..Semantics::default()
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {

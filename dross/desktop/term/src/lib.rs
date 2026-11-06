@@ -337,6 +337,7 @@ impl Widget for TerminalView {
             role: Role::Terminal,
             name: String::new(),
             value: String::from(value.trim_end()),
+            ..Semantics::default()
         }
     }
 }

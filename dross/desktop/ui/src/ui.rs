@@ -1,7 +1,7 @@
 //! The window: the tree, the frame cycle and input routing.
 use crate::{
     Action, AnyId, Backend, BackendError, BackendEvent, Container, Handled, Id, Input, InputEvent,
-    Key, Mods, PaintCx, Proposal, Rect, Role, Size, Theme, Widget,
+    Item, Key, Mods, PaintCx, Proposal, Rect, Role, Size, State, Theme, Widget,
     tree::{self, Tree},
     widget::{Cx, DefaultRole, Shared},
     widgets::Column,
@@ -77,6 +77,10 @@ pub struct Info {
     pub role: Role,
     pub name: String,
     pub value: String,
+    pub state: State,
+    /// Its parts, in order: a radio group's buttons, a menu's lines. Their rectangles are in
+    /// window coordinates.
+    pub items: Vec<Item>,
     /// Whether it and everything around it are enabled.
     pub enabled: bool,
     pub focused: bool,
@@ -553,6 +557,7 @@ impl<B: Backend> Ui<B> {
             focused: false,
             window_focused: self.shared.window_focused,
             enabled: true,
+            timer: None,
         };
         let (fill, ink) = (cx.theme().tooltip, cx.theme().ink);
         cx.fill(Rect::new(0, 0, w, h), fill);
@@ -721,8 +726,14 @@ impl<B: Backend> Ui<B> {
             focused: self.shared.focus == Some(index),
             window_focused: self.shared.window_focused,
             enabled,
+            timer: None,
         };
         widget.paint(&mut cx);
+        // One already waiting stands, so that a run of repaints can't keep putting it off.
+        if let Some(after) = cx.timer {
+            let now = self.shared.now;
+            self.tree.nodes[index as usize].timer.get_or_insert(now.saturating_add(after));
+        }
         let count = self.tree.nodes[index as usize].children.len();
         for at in 0..count {
             let child = self.tree.nodes[index as usize].children[at];
@@ -980,8 +991,9 @@ impl<B: Backend> Ui<B> {
                 .as_ref()
                 .is_some_and(|w| w.wants_tab())
         });
-        // Ctrl-Tab is for the program, as a window with parts might move between them with it.
-        if key == Key::Tab && !wants_tab && !mods.has(Mods::CTRL) {
+        // Ctrl-Tab gets the keyboard out of what keeps Tab for itself. Elsewhere it's the program's, as
+        // a window with parts might move between them with it.
+        if key == Key::Tab && wants_tab == mods.has(Mods::CTRL) {
             self.move_focus(mods.has(Mods::SHIFT));
             return;
         }
@@ -1065,11 +1077,18 @@ impl<B: Backend> Ui<B> {
         let node = &self.tree.nodes[index as usize];
         let semantics = node.widget.as_ref()?.semantics();
         let (x, y) = self.tree.origin(index);
+        let mut items = semantics.items;
+        for item in &mut items {
+            item.rect.x += x;
+            item.rect.y += y;
+        }
         Some(Info {
             id: self.tree.any_id(index),
             role: semantics.role,
             name: semantics.name,
             value: semantics.value,
+            state: semantics.state,
+            items,
             enabled: enabled_all_around(&self.tree, index),
             focused: self.shared.focus == Some(index),
             shown: shown_all_around(&self.tree, index),
@@ -1104,6 +1123,7 @@ impl<B: Backend> Ui<B> {
         }
         if self.tree.valid(id) && usable(&self.tree, id.index) {
             self.invoke_index(id.index, &action);
+            self.settle_overlay();
         }
     }
 
@@ -1135,6 +1155,14 @@ impl<B: Backend> Ui<B> {
                     info.role,
                     info.name,
                     info.value
+                ));
+            }
+            for item in &info.items {
+                out.push_str(&alloc::format!(
+                    "{:?} {:?} {:?}\n",
+                    item.role,
+                    item.name,
+                    item.value
                 ));
             }
         }
@@ -1231,6 +1259,10 @@ fn focusable(tree: &Tree, index: u32) -> bool {
             .is_some_and(|w| w.focusable())
 }
 
+fn tab_only(tree: &Tree, index: u32) -> bool {
+    tree.nodes[index as usize].widget.as_ref().is_some_and(|w| w.tab_only())
+}
+
 /// The first control that can take focus in what's nearest around this one.
 fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
     let mut at = tree.nodes[index as usize].parent;
@@ -1239,7 +1271,7 @@ fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
         if usable(tree, index) {
             collect_focusable(tree, index, &mut order);
         }
-        if let Some(first) = order.first() {
+        if let Some(first) = order.iter().find(|o| !tab_only(tree, **o)) {
             return Some(*first);
         }
         at = tree.nodes[index as usize].parent;
@@ -1249,7 +1281,7 @@ fn heir_of(tree: &Tree, index: u32) -> Option<u32> {
 
 fn focus_ancestor(tree: &Tree, mut index: u32) -> Option<u32> {
     loop {
-        if focusable(tree, index) {
+        if focusable(tree, index) && !tab_only(tree, index) {
             return Some(index);
         }
         index = tree.nodes[index as usize].parent?;

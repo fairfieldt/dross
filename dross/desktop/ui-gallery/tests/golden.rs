@@ -330,7 +330,10 @@ fn select_open(s: &mut Stage) {
 }
 
 fn file_menu() -> Vec<MenuEntry> {
-    let item = |label, shortcut, command| MenuEntry::Item(MenuItem { label, shortcut, command });
+    let item = |label: oscar_ui::Msg, shortcut: &str, command| {
+        let line = MenuItem::new(label, command);
+        MenuEntry::Item(if shortcut.is_empty() { line } else { line.shortcut(shortcut) })
+    };
     vec![
         item(m::item_new(), "Ctrl+N", 1),
         item(m::item_open(), "Ctrl+O", 2),

@@ -128,8 +128,8 @@ trait Widget: Any {
     fn paint(&self, cx: &mut PaintCx) {}
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled { Handled::No }
     fn semantics(&self) -> Semantics { .. }
-    // And focusable, wants_tab, baseline, timer, action, anchor_at, anchor_y, default_role,
-    // tooltip and access_key, each with a default.
+    // And focusable, tab_only, wants_tab, baseline, timer, action, anchor_at, anchor_y,
+    // default_role, tooltip and access_key, each with a default.
 }
 ```
 
@@ -147,7 +147,8 @@ either, focus goes to the first control that can take it in what's nearest aroun
 4. Present once the previous `FrameDone` has arrived. Further changes coalesce, which
    keeps today's one-frame-in-flight rule.
 5. Wait until the next event or timer. Caret blink and key-repeat-like timers are
-   deadlines on this wait, and an idle window does no work.
+   deadlines on this wait, and an idle window does no work. Something that moves asks for
+   its timer while it's painted, so it stops by itself once it isn't drawn.
 
 ### Layout
 
@@ -183,8 +184,9 @@ end-to-end measurement shows the server's full repaint is the bottleneck.
 
 ### Semantics
 
-Every control reports a role, name, value, state and available actions. There is no
-screen reader yet, so the first consumer is the test suite:
+Every control reports a role, name, value, state and available actions, and the parts of it that
+aren't controls themselves, such as a menu's lines, as items. There is no screen reader yet, so
+the first consumer is the test suite:
 
 ```rust
 ui.find(Role::Button, "Save").activate();
@@ -204,31 +206,32 @@ and semantics.
 | Control | Notes |
 |---|---|
 | `Label` | Wraps or truncates; optional selection |
-| `Image`, `Icon` | Masks in theme colors; `mirrors` flag for directional icons |
+| `Image`, `IconView` | A `Picture` scaled to fit, never enlarged, optionally clickable; an `Icon` mask in a theme color, with a `mirrors` flag for directional ones |
 | `Button` | Default and cancel roles; Enter and Escape in dialogs |
-| `Checkbox` | Includes the mixed state |
+| `Checkbox` | Includes the mixed state; a detail line beneath the label |
 | `RadioGroup` | Arrow keys move within the group |
 | `TextField` | Single line; content type; secret variant |
 | `TextArea` | Multi-line; per-paragraph layout |
-| `NumberField` | Accepts the locale's digits and separators; stores a number, not a string |
-| `Select` | Closed list in a popup; type-ahead uses the collator |
-| `Slider` | Value goes with reading direction |
-| `ProgressBar` | Determinate and indeterminate |
+| `NumberField` | Accepts the locale's digits and separators; stores a whole number, not a string |
+| `Select` | Closed list in a popup; type-ahead, folding case until there's a collator |
+| `Slider` | A whole number; value goes with reading direction |
+| `ProgressBar` | Determinate and indeterminate, which moves only while it's drawn |
 | `Scrollbar`, `Scroll` | Wheel, keyboard; on the End side |
 | `List` | Virtualized; single and multiple selection; type-ahead |
 | `Document` | Long read-only text in sections: styled blocks, tables, pictures, selection across them, rows, links and Copy buttons |
-| `Menu`, `MenuBar`, context menu | Popups; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
+| `Menu`, `MenuBar`, `MenuButton`, context menu | Popups; items can be disabled and checked, and open submenus to the side; a bar changes by command through `Ui::update`; shortcuts displayed per locale; `&` in a label makes an access letter, which Alt opens |
 | `RichEditor` | Styled text in blocks that the user edits, optionally on a sheet of paper. The program holds the text, and hears edits |
-| `Ruler` | Inches over a page, with margin markers to drag |
-| `Tabs`, `Group`, `Split`, `Separator` | Containers |
+| `Ruler` | Inches over a page, with margin markers to drag or move from the keyboard |
+| `Grid` | A form's rows and columns: columns as wide as what's in them, which line up and mirror, and rows on a baseline |
+| `Tabs`, `Group`, `Split`, `Separator` | Containers. `Split` stacks or goes side by side; its bar moves by pointer or arrow keys, and the program can read and set where it is |
 | Tooltip | Only for controls whose meaning or text is otherwise hidden: `Widget::tooltip`. Shows after the pointer rests, is only drawn, and goes at any input. `ToolButton` has one |
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 
-Not built yet: `Checkbox`, `RadioGroup`, `NumberField`, `Slider`, `ProgressBar`, `Image` and `Icon` as
-controls, `Dialog`, `Alert`, a `Grid` container, and a secret `TextField`. `TextArea` covers `TextField`
+Not built yet: `Dialog`, `Alert`, and a secret `TextField`. `TextArea` covers `TextField`
 and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
-`Row` with a rule above it.
+`Row` with a rule above it. A toolbar stays out of tab order, as what's being edited keeps the keyboard, so
+everything on it must also be in a menu.
 
 **Next, after the baseline is proven.** `Table` (sortable, resizable columns), `Tree`,
 date and time fields, and an editable `Select`.

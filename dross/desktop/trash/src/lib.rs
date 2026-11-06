@@ -264,6 +264,7 @@ impl Widget for HistoryBar {
             role: Role::ScrollArea,
             name: String::new(),
             value: format!("{}/{}", self.value, self.max),
+            ..Semantics::default()
         }
     }
 }
