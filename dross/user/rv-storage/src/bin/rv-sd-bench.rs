@@ -74,5 +74,42 @@ fn bench<B: Bus>(card: &mut Card<B>, start: u64, count: u64) -> bool {
         if block != other { println!("sd-bench: mismatch at {lba}"); return false; }
     }
     println!("sd-bench: pattern verified PASS");
+    many(card, start, count, round.wrapping_add(1))
+}
+/// As fsd drives it: whole 64 KiB requests through the block protocol's trait.
+fn many<B: Bus>(card: &mut Card<B>, start: u64, count: u64, round: u64) -> bool {
+    use rv_storage::block::{Device, WINDOW};
+    let mut data = alloc::vec![0; WINDOW];
+    let mut check = alloc::vec![0; WINDOW];
+    let per = (WINDOW / BLOCK_SIZE) as u64;
+    let fill = |lba: u64, data: &mut [u8]| {
+        for (i, b) in data.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() { pattern(lba + i as u64, round, b); }
+    };
+    let whole = count - count % per;
+    let t = sys::clock();
+    let mut slowest = 0;
+    let mut filling = 0;
+    for lba in (start..start + whole).step_by(per as usize) {
+        let f = sys::clock();
+        fill(lba, &mut data);
+        let one = sys::clock();
+        filling += one - f;
+        if let Err(e) = Device::write(card, lba, &data) { println!("sd-bench: write {lba} {e:?}"); return false; }
+        slowest = slowest.max(sys::clock() - one);
+    }
+    let us = (sys::clock() - t - filling).max(1) / 1000;
+    println!("sd-bench write64k {whole} blocks in {us} us: {} KiB/s, slowest request {} us", whole * 512 * 1_000_000 / 1024 / us, slowest / 1000);
+    if let Err(e) = Card::flush(card) { println!("sd-bench: flush {e:?}"); return false; }
+    let t = sys::clock();
+    for lba in (start..start + whole).step_by(per as usize) {
+        if let Err(e) = Device::read(card, lba, &mut check) { println!("sd-bench: read {lba} {e:?}"); return false; }
+    }
+    rate("read64k", whole, t);
+    for lba in (start..start + whole).step_by(per as usize) {
+        fill(lba, &mut data);
+        if let Err(e) = Device::read(card, lba, &mut check) { println!("sd-bench: verify {lba} {e:?}"); return false; }
+        if data != check { println!("sd-bench: mismatch in 64 KiB request at {lba}"); return false; }
+    }
+    println!("sd-bench: 64 KiB pattern verified PASS");
     true
 }
