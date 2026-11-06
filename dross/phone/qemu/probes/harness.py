@@ -31,6 +31,13 @@ class Qmp:
         json.loads(self.file.readline())
         self.cmd("qmp_capabilities")
 
+    def close(self):
+        try:
+            self.file.close()
+        except OSError:
+            pass
+        self.sock.close()
+
     def cmd(self, name, **args):
         self.file.write(json.dumps({"execute": name, "arguments": args}) + "\n")
         self.file.flush()
@@ -94,7 +101,8 @@ class Guest:
         self.qmp = None
         try:
             self.qmp = Qmp(str(self.path / "qmp"), self.proc, self.deadline)
-        except OSError:
+        except (OSError, ValueError):
+            # QEMU stopped during the handshake: a trap test can end this fast.
             pass
 
     def expect(self, marker, seen=b""):
@@ -115,8 +123,11 @@ class Guest:
                 if self.qmp.cmd("query-status")["status"] == "shutdown":
                     return "off"
             except (OSError, ValueError, AttributeError):
-                self.proc.wait(timeout=5)
-                return "exited"
+                if self.qmp:
+                    self.proc.wait(timeout=5)
+                    return "exited"
+                time.sleep(0.02)
+                continue
             time.sleep(0.02)
         return "timeout"
 
@@ -146,4 +157,6 @@ class Guest:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        if self.qmp:
+            self.qmp.close()
         self.dir.cleanup()

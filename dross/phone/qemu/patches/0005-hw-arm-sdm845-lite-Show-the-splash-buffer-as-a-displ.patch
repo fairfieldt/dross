@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Tom Fairfield <tom@fairfieldt.com>
 Date: Fri, 6 Nov 2026 10:12:53 -0800
-Subject: [PATCH 5/5] hw/arm/sdm845-lite: Show the splash buffer as a display
+Subject: [PATCH 5/7] hw/arm/sdm845-lite: Show the splash buffer as a display
 
 1080x2340 at 0x9d400000, stride 4320, from guest RAM directly, so screendump
 works and the buffer stays real RAM under HVF.
