@@ -149,6 +149,7 @@ const CONTROLS: &[Control] = &[
     Control { name: "scroll", width: 400, height: 110, build: scroll },
     Control { name: "split", width: 400, height: 170, build: split },
     Control { name: "document", width: 420, height: 340, build: document },
+    Control { name: "rich-editor", width: 420, height: 300, build: rich_editor },
     Control { name: "tooltip", width: 300, height: 70, build: tooltip },
 ];
 
@@ -520,6 +521,26 @@ fn document(s: &mut Stage) {
     s.pointer((200, 66), true);
     s.pointer((200, 66), false);
     s.pointer((200, 70), false);
+}
+
+fn rich_editor(s: &mut Stage) {
+    let root = s.ui.root();
+    let view = s.ui.add(root, Scroll::new().background(s.ui.theme().shadow));
+    s.ui.set_flex(view, 1);
+    let sheet = Sheet { width: 360, height: 400, left: 30, right: 30, top: 24, bottom: 24 };
+    let editor = s.ui.add(view, RichEditor::new(m::page()).sheet(sheet));
+    let heading = RichBlock { below: 8, ..RichBlock::text(s.say(m::heading()), 20) };
+    let mut paragraph = RichBlock::text(s.say(m::paragraph()), 13);
+    paragraph.below = 8;
+    paragraph.squiggles = vec![2..6];
+    let item = |text: String| RichBlock { indent: 18, marker: Some("•".into()), below: 2, ..RichBlock::text(text, 13) };
+    let quote = RichBlock { bar: true, indent: 12, above: 6, below: 6, ..RichBlock::text(s.say(m::quotation()), 13) };
+    let centered = RichBlock { align: TextAlign::Center, ..RichBlock::text(s.say(m::centered()), 13) };
+    let rule = RichBlock { rule_above: true, above: 8, ..RichBlock::text(s.say(m::at_the_end()), 11) };
+    let blocks = vec![heading, paragraph, item(s.say(m::list_item())), item(s.say(m::list_item())), quote, centered, rule];
+    s.ui.update(editor, |e, _| e.set_blocks(blocks));
+    s.ui.focus(editor);
+    s.ui.update(editor, |e, _| e.set_selection(Place { block: 1, byte: 2 }, Place { block: 1, byte: 8 }));
 }
 
 

@@ -112,6 +112,12 @@ document-en-XA-1x 420 340 9347239a3012d564
 document-en-XA-2x 840 680 86b6d632feacb084
 document-ar-XB-1x 420 340 a39977b1242201f5
 document-ar-XB-2x 840 680 1e4bed6a704920ac
+rich-editor-en-1x 420 300 3f0d3411acdf8d18
+rich-editor-en-2x 840 600 627428cf2c01d285
+rich-editor-en-XA-1x 420 300 8a8ec0e27ef899ac
+rich-editor-en-XA-2x 840 600 0d39882077145ac0
+rich-editor-ar-XB-1x 420 300 21ed02f2826d03e2
+rich-editor-ar-XB-2x 840 600 6cd91ad24031e71d
 tooltip-en-1x 300 70 5969fc5f5c721102
 tooltip-en-2x 600 140 7b595d734449bf73
 tooltip-en-XA-1x 300 70 c9a21ad89e3976df
