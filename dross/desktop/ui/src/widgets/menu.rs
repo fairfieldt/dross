@@ -256,7 +256,9 @@ pub(super) struct MenuPopup {
     /// arrow keys.
     menus: Vec<(Rect, Vec<MenuEntry>)>,
     at: usize,
-    /// Every line's height together, and how much of them shows. A menu taller than its window scrolls.
+    /// The width the lines need, without a scrollbar.
+    lines_width: u32,
+    /// Every line's height together, and how much of them shows. A menu taller than it's allowed to be scrolls.
     content: u32,
     view: u32,
     offset: u32,
@@ -291,6 +293,7 @@ impl MenuPopup {
             report,
             menus: Vec::new(),
             at: 0,
+            lines_width: 0,
             content: 0,
             view: 0,
             offset: 0,
@@ -471,21 +474,25 @@ impl Widget for MenuPopup {
             } else {
                 SHORTCUT_GAP + keys.div_ceil(scale)
             };
-            self.width = (labels.div_ceil(scale) + extra + PAD_X * 2).max(self.least_width);
+            self.lines_width = (labels.div_ceil(scale) + extra + PAD_X * 2).max(self.least_width);
             self.content = self
                 .lines
                 .last()
                 .map_or(4, |l| (l.y + l.height as i32 + 2) as u32);
-            self.view = proposal.height.map_or(self.content, |h| h.min(self.content));
-            if self.scrolls() {
-                self.width += BAR;
-            }
-            self.reveal();
+            self.view = self.content;
         }
+        let height = proposal.height.map_or(self.content, |h| h.min(self.content));
+        let bar = if height < self.content { BAR } else { 0 };
         Size {
-            width: self.width,
-            height: self.view,
+            width: self.lines_width + bar,
+            height,
         }
+    }
+    fn arrange(&mut self, _cx: &mut Cx, size: Size) {
+        self.width = size.width;
+        self.view = size.height;
+        self.offset = self.offset.min(self.max_offset());
+        self.reveal();
     }
     fn paint(&self, cx: &mut PaintCx) {
         let (w, h) = (cx.width(), cx.height());

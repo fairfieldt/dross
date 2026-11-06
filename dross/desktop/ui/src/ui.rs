@@ -1,16 +1,19 @@
 //! The window: the tree, the frame cycle and input routing.
 use crate::{
-    Action, AnyId, Backend, BackendError, BackendEvent, Container, Handled, Id, Input, InputEvent,
-    Key, Mods, PaintCx, Proposal, Rect, Role, Size, Theme, Widget,
+    Action, AnyId, Backend, BackendError, BackendEvent, Container, Cursor, Handled, Id, Input,
+    InputEvent, Key, Mods, PaintCx, Proposal, Rect, Role, Size, Theme, Widget,
     tree::{self, Tree},
-    widget::{Cx, DefaultRole, Shared},
+    widget::{Cx, DefaultRole, Shared, merge_damage},
     widgets::Column,
 };
 use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
 use core::any::Any;
-use oscar_desktop::canvas::Canvas;
-use oscar_intl::Intl;
-use oscar_text::{TextLayout, TextSystem};
+use oscar_desktop::{
+    canvas::Canvas,
+    protocol::{MAX_TITLE, MAX_TITLE_MASK_HEIGHT, MAX_TITLE_MASK_WIDTH},
+};
+use oscar_intl::{Dir, Intl};
+use oscar_text::{Direction, Style, TextLayout, TextSystem, Truncate, clean};
 
 /// What the application hears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +99,8 @@ pub struct Ui<B: Backend> {
     pointer_down: bool,
     /// The release of a press that only closed a popup goes nowhere either.
     overlay_press: bool,
+    /// A popup opened by a press and so may be under the pointer, which hasn't moved: letting go there chooses nothing.
+    opened_under: bool,
     last_click: Option<(i32, i32, u64, u8)>,
     /// Inputs applied since the last frame.
     since_frame: usize,
@@ -105,6 +110,33 @@ pub struct Ui<B: Backend> {
     hover: Option<AnyId>,
     tip_at: Option<u64>,
     tip: Option<Tip>,
+    /// An open popup's own surface, if the backend gives it one. It stays a control in this tree, with its rectangle
+    /// where the window server put it relative to the window, so that nothing else changes for it: its damage and its
+    /// input are in window coordinates, past the window's edges or not. With none, it draws in the window.
+    popup: Option<PopupSurface>,
+    /// What an open popup is against.
+    overlay_anchor: Rect,
+    /// What the window itself must redraw, sorted from `Shared::damage`.
+    window_damage: Vec<Rect>,
+    /// What the pointer should look like, and what the backend last heard.
+    cursor: Cursor,
+    sent_cursor: Cursor,
+    title: Title,
+}
+
+/// The window's title, kept to draw it again when there's more or less room.
+#[derive(Default)]
+struct Title {
+    text: String,
+    /// The mask's width, and whether text had to go to fit.
+    width: u32,
+    cut: bool,
+}
+
+enum PopupSurface {
+    /// No answer yet. The keyboard can already work the popup. `widened` says it's been asked for again.
+    Asked { widened: bool },
+    Placed { canvas: Canvas, damage: Vec<Rect> },
 }
 
 /// A tooltip showing. It's only drawn: it takes no input, and anything the user does removes it.
@@ -124,6 +156,10 @@ const TIP_DELAY: u64 = 600_000_000;
 const TIP_HOLD: u64 = 6_000_000_000;
 const TIP_PAD_X: u32 = 5;
 const TIP_PAD_Y: u32 = 2;
+/// How much of a title tab isn't text.
+const TITLE_TAB_PAD: u32 = 24;
+const FSI: char = '\u{2068}';
+const PDI: char = '\u{2069}';
 
 impl<B: Backend> Ui<B> {
     pub fn open(backend: B, options: UiOptions) -> Result<Self, BackendError> {
@@ -166,6 +202,7 @@ impl<B: Backend> Ui<B> {
             pointer: (-1, -1),
             pointer_down: false,
             overlay_press: false,
+            opened_under: false,
             last_click: None,
             since_frame: 0,
             width,
@@ -173,10 +210,23 @@ impl<B: Backend> Ui<B> {
             hover: None,
             tip_at: None,
             tip: None,
+            popup: None,
+            overlay_anchor: Rect::default(),
+            window_damage: Vec::new(),
+            cursor: Cursor::Arrow,
+            sent_cursor: Cursor::Arrow,
+            title: Title::default(),
         };
         ui.shared.system_clipboard = ui.backend.has_clipboard();
         ui.shared.now = ui.backend.now();
         ui.shared.add_damage(Rect::new(0, 0, width, height));
+        let rtl = ui.shared.intl.direction() == Dir::Rtl;
+        if rtl {
+            ui.backend.set_direction(true)?;
+        }
+        if let Some(title) = ui.backend.take_initial_title() {
+            ui.set_title(&title)?;
+        }
         Ok(ui)
     }
 
@@ -420,6 +470,12 @@ impl<B: Backend> Ui<B> {
                 BackendEvent::CloseRequested => self.shared.events.push_back(Event::CloseRequested),
                 BackendEvent::Resize { width, height } => self.resize(width, height)?,
                 BackendEvent::Clipboard => self.paste_arrived(),
+                BackendEvent::PopupPlaced(placed) => self.popup_placed(placed),
+                BackendEvent::PopupRefused => self.popup_refused(),
+                BackendEvent::PopupDismissed => {
+                    self.popup = None;
+                    self.close_overlay();
+                }
                 BackendEvent::Woken => self.shared.events.push_back(Event::Woken),
                 BackendEvent::Ready(source) => self.shared.events.push_back(Event::Ready(source)),
             }
@@ -581,9 +637,70 @@ impl<B: Backend> Ui<B> {
         }
     }
 
-    /// Sets the window's title. The caller formats it in the user's language.
+    /// Sets the window's title. The caller formats it in the user's language, and any text will do: it's drawn here as all
+    /// text is, cut to fit the title bar, and the window server shows the result.
     pub fn set_title(&mut self, title: &str) -> Result<(), BackendError> {
-        self.backend.set_title(title)
+        if self.title.text != title {
+            self.title.text = String::from(title);
+            self.send_title()?;
+        }
+        Ok(())
+    }
+
+    /// The most room the title can have in its tab, which takes up to half the window.
+    fn title_room(&self) -> u32 {
+        (self.canvas.width() / 2)
+            .saturating_sub(TITLE_TAB_PAD)
+            .clamp(1, MAX_TITLE_MASK_WIDTH)
+    }
+
+    fn send_title(&mut self) -> Result<(), BackendError> {
+        let room = self.title_room();
+        // Far more than fits, and it limits the cost of what a program can pass.
+        let end = clean::snap_to_grapheme(&self.title.text, MAX_TITLE);
+        let shown = clean::block(&self.title.text[..end]);
+        let direction = match self.shared.intl.direction() {
+            Dir::Ltr => Direction::Ltr,
+            Dir::Rtl => Direction::Rtl,
+        };
+        // In physical pixels, as the title bar is whatever the window's scale.
+        let style = Style {
+            size: self.shared.theme.text_size,
+            locale: Some(&self.shared.language),
+            direction,
+            ..Style::default()
+        };
+        let text = &mut self.shared.text;
+        let (layout, cut) = text.layout_truncated(&shown, &style, room, Truncate::End);
+        let width = layout.width().min(room);
+        let height = layout.height().min(MAX_TITLE_MASK_HEIGHT);
+        let plain = plain_title(&self.title.text);
+        self.title.width = width;
+        self.title.cut = cut;
+        if plain.is_empty() || width == 0 || height == 0 {
+            return self.backend.set_title(&plain);
+        }
+        let mut coverage = vec![0u8; width as usize * height as usize];
+        // A font taller than the bar loses as much off the top as the bottom.
+        let top = (height as i32 - layout.height() as i32) / 2;
+        text.paint(&layout, 0, top, |glyph| {
+            for row in 0..glyph.height as i32 {
+                let y = glyph.y + row;
+                if y < 0 || y >= height as i32 {
+                    continue;
+                }
+                for column in 0..glyph.width as i32 {
+                    let x = glyph.x + column;
+                    if x < 0 || x >= width as i32 {
+                        continue;
+                    }
+                    let alpha = glyph.coverage[row as usize * glyph.width as usize + column as usize] as u32;
+                    let pixel = &mut coverage[y as usize * width as usize + x as usize];
+                    *pixel = (alpha + *pixel as u32 * (255 - alpha) / 255) as u8;
+                }
+            }
+        });
+        self.backend.set_title_mask(&plain, width, height, &coverage)
     }
 
     /// What a copy or cut in this window last put here.
@@ -601,12 +718,16 @@ impl<B: Backend> Ui<B> {
         self.shared.close_overlay = self.shared.overlay.is_some();
         self.shared.needs_layout = true;
         self.shared.damage.clear();
+        self.window_damage.clear();
         self.shared
             .add_damage(Rect::new(0, 0, self.width, self.height));
         self.shared.events.push_back(Event::Resized {
             width: self.width,
             height: self.height,
         });
+        if self.title.cut || self.title.width > self.title_room() {
+            self.send_title()?;
+        }
         Ok(())
     }
 
@@ -624,19 +745,17 @@ impl<B: Backend> Ui<B> {
         if self.shared.needs_layout {
             self.layout();
         }
-        if self.shared.damage.is_empty() || !self.backend.can_present() {
-            return Ok(());
-        }
         self.settle_overlay();
-        let bounds = Rect::new(0, 0, self.width, self.height);
-        let damage: Vec<Rect> = core::mem::take(&mut self.shared.damage)
-            .into_iter()
-            .map(|r| r.intersect(bounds))
-            .filter(|r| r.w != 0 && r.h != 0)
-            .collect();
-        if damage.is_empty() {
+        if self.cursor != self.sent_cursor {
+            self.sent_cursor = self.cursor;
+            self.backend.set_cursor(self.cursor)?;
+        }
+        self.sort_damage();
+        self.present_popup()?;
+        if self.window_damage.is_empty() || !self.backend.can_present() {
             return Ok(());
         }
+        let damage = core::mem::take(&mut self.window_damage);
         let scale = self.shared.scale;
         let mut physical = Vec::with_capacity(damage.len());
         for rect in &damage {
@@ -648,13 +767,62 @@ impl<B: Backend> Ui<B> {
             );
             physical.push(clip);
             self.paint_node(self.root, (0, 0), clip, true);
-            if let Some(overlay) = self.shared.overlay {
+            if let Some(overlay) = self.shared.overlay.filter(|_| self.popup.is_none()) {
                 self.paint_node(overlay, (0, 0), clip, true);
             }
             self.paint_tip(clip);
         }
         self.backend
             .present(self.canvas.pixels(), self.canvas.width(), &physical)
+    }
+
+    /// Hands what changed to what shows it: the window, and a popup on its own surface, which can overlap.
+    fn sort_damage(&mut self) {
+        let bounds = Rect::new(0, 0, self.width, self.height);
+        let popup = self.shared.overlay.map(|index| self.tree.nodes[index as usize].rect);
+        for rect in core::mem::take(&mut self.shared.damage) {
+            merge_damage(&mut self.window_damage, rect.intersect(bounds));
+            if let (Some(PopupSurface::Placed { damage, .. }), Some(popup)) = (&mut self.popup, popup) {
+                merge_damage(damage, rect.intersect(popup));
+            }
+        }
+    }
+
+    /// Paints and presents a popup on its own surface, if it changed and its last frame was taken.
+    fn present_popup(&mut self) -> Result<(), BackendError> {
+        let Some(overlay) = self.shared.overlay else {
+            return Ok(());
+        };
+        let ready = matches!(&self.popup, Some(PopupSurface::Placed { damage, .. }) if !damage.is_empty());
+        if !ready || !self.backend.popup_can_present() {
+            return Ok(());
+        }
+        let Some(PopupSurface::Placed { mut canvas, damage }) = self.popup.take() else {
+            return Ok(());
+        };
+        let scale = self.shared.scale;
+        let rect = self.tree.nodes[overlay as usize].rect;
+        let origin = (-(rect.x * scale as i32), -(rect.y * scale as i32));
+        let face = self.shared.theme.face;
+        // Painting goes to `self.canvas`, so the popup's takes its place for now.
+        core::mem::swap(&mut self.canvas, &mut canvas);
+        let mut physical = Vec::with_capacity(damage.len());
+        for part in &damage {
+            let clip = Rect::new(
+                (part.x - rect.x) * scale as i32,
+                (part.y - rect.y) * scale as i32,
+                part.w * scale,
+                part.h * scale,
+            );
+            physical.push(clip);
+            // There's nothing under it here: a popup that leaves gaps in its rectangle shows this.
+            self.canvas.fill(clip, face);
+            self.paint_node(overlay, origin, clip, true);
+        }
+        core::mem::swap(&mut self.canvas, &mut canvas);
+        let result = self.backend.present_popup(canvas.pixels(), canvas.width(), &physical);
+        self.popup = Some(PopupSurface::Placed { canvas, damage: Vec::new() });
+        result
     }
 
     fn layout(&mut self) {
@@ -671,6 +839,7 @@ impl<B: Backend> Ui<B> {
             Rect::new(0, 0, self.width, self.height),
         );
         self.settle_focus();
+        self.track_cursor();
     }
 
     /// When what has focus is hidden or disabled, focus goes to the first control that can take
@@ -745,10 +914,96 @@ impl<B: Backend> Ui<B> {
             self.close_overlay();
         }
         if let Some((widget, anchor)) = self.shared.open_overlay.take() {
-            self.close_overlay();
+            // Asking again replaces a popup on its own surface, which needs no new input from the user, as when a
+            // submenu opens under the pointer.
+            if self.popup.is_some() {
+                self.remove_overlay();
+            } else {
+                self.close_overlay();
+            }
             let (index, _) = self.tree.insert(widget, None);
             self.shared.overlay = Some(index);
-            self.place_overlay(index, anchor);
+            self.overlay_anchor = anchor;
+            self.opened_under = self.pointer_down;
+            if !self.ask_for_popup(index, anchor) {
+                if self.popup.take().is_some() {
+                    let _ = self.backend.close_popup();
+                }
+                self.place_overlay(index, anchor);
+            }
+        }
+    }
+
+    /// Asks the backend for a surface for the popup, as big as it would like: only the window server knows what fits.
+    /// False if it has to draw in the window.
+    fn ask_for_popup(&mut self, index: u32, anchor: Rect) -> bool {
+        let size = measure_node(&mut self.tree, &mut self.shared, index, Proposal::default());
+        let asked = self.ask_backend(anchor, size);
+        if asked {
+            self.popup = Some(PopupSurface::Asked { widened: false });
+        }
+        asked
+    }
+
+    fn ask_backend(&mut self, anchor: Rect, size: Size) -> bool {
+        let scale = self.shared.scale;
+        let physical = Rect::new(
+            anchor.x.saturating_mul(scale as i32),
+            anchor.y.saturating_mul(scale as i32),
+            anchor.w.saturating_mul(scale),
+            anchor.h.saturating_mul(scale),
+        );
+        let (width, height) = (size.width.saturating_mul(scale), size.height.saturating_mul(scale));
+        // One too big for the protocol, or one the backend can't ask for, draws in the window.
+        width != 0
+            && height != 0
+            && width <= oscar_desktop::protocol::MAX_DIMENSION
+            && height <= oscar_desktop::protocol::MAX_DIMENSION
+            && matches!(self.backend.open_popup(physical, width, height), Ok(true))
+    }
+
+    /// The window server said where the popup goes, and maybe cut it down.
+    fn popup_placed(&mut self, placed: Rect) {
+        let Some(overlay) = self.shared.overlay else {
+            return;
+        };
+        let scale = self.shared.scale;
+        let rect = Rect::new(
+            placed.x.div_euclid(scale as i32),
+            placed.y.div_euclid(scale as i32),
+            placed.w / scale,
+            placed.h / scale,
+        );
+        let proposal = Proposal {
+            width: Some(rect.w),
+            height: Some(rect.h),
+        };
+        let size = measure_node(&mut self.tree, &mut self.shared, overlay, proposal);
+        // Cut down, a menu scrolls, and its scrollbar wants room. Only this once, in case that doesn't fit either.
+        if size.width > rect.w
+            && matches!(self.popup, Some(PopupSurface::Asked { widened: false }))
+            && self.ask_backend(self.overlay_anchor, Size { width: size.width, height: rect.h })
+        {
+            self.popup = Some(PopupSurface::Asked { widened: true });
+            return;
+        }
+        let Ok(canvas) = Canvas::new(placed.w, placed.h) else {
+            let _ = self.backend.close_popup();
+            self.popup_refused();
+            return;
+        };
+        arrange_node(&mut self.tree, &mut self.shared, overlay, rect);
+        self.popup = Some(PopupSurface::Placed {
+            canvas,
+            damage: vec![rect],
+        });
+    }
+
+    /// No surface, so it draws in the window after all.
+    fn popup_refused(&mut self) {
+        self.popup = None;
+        if let Some(overlay) = self.shared.overlay {
+            self.place_overlay(overlay, self.overlay_anchor);
         }
     }
 
@@ -778,13 +1033,21 @@ impl<B: Backend> Ui<B> {
     }
 
     fn close_overlay(&mut self) {
+        if self.popup.take().is_some() {
+            let _ = self.backend.close_popup();
+        } else if let Some(index) = self.shared.overlay {
+            self.shared.add_damage(self.tree.nodes[index as usize].rect);
+        }
+        self.remove_overlay();
+    }
+
+    fn remove_overlay(&mut self) {
         if let Some(index) = self.shared.overlay.take() {
-            let rect = self.tree.nodes[index as usize].rect;
-            self.shared.add_damage(rect);
             if self.shared.capture == Some(index) {
                 self.shared.capture = None;
             }
             self.tree.remove(index);
+            self.track_cursor();
         }
     }
 
@@ -823,15 +1086,43 @@ impl<B: Backend> Ui<B> {
     }
 
     fn pointer(&mut self, x: i32, y: i32, down: bool) {
+        self.route_pointer(x, y, down);
+        self.track_cursor();
+    }
+
+    /// Notes what the pointer should look like, after the control under it has heard where it is. The backend hears
+    /// with the next frame, and only if it changed.
+    fn track_cursor(&mut self) {
+        let (x, y) = self.pointer;
+        let over = match self.shared.overlay {
+            Some(overlay) => self
+                .shared
+                .capture
+                .or_else(|| hit(&self.tree, overlay, x, y)),
+            None => self
+                .shared
+                .capture
+                .or_else(|| hit(&self.tree, self.root, x, y)),
+        };
+        self.cursor = over
+            .and_then(|index| self.tree.nodes[index as usize].widget.as_ref())
+            .map_or(Cursor::Arrow, |widget| widget.cursor());
+    }
+
+    fn route_pointer(&mut self, x: i32, y: i32, down: bool) {
         let scale = self.shared.scale as i32;
         let (x, y) = (x.div_euclid(scale), y.div_euclid(scale));
         let was_down = core::mem::replace(&mut self.pointer_down, down);
         let moved = self.pointer != (x, y);
         self.pointer = (x, y);
+        let opened_under = core::mem::take(&mut self.opened_under) && !moved;
         if down {
             self.quiet_tip();
         } else if moved {
             self.track_hover(x, y);
+        }
+        if opened_under && !down {
+            return;
         }
         if self.pointer_overlay(x, y, moved, down, was_down) {
             return;
@@ -916,6 +1207,8 @@ impl<B: Backend> Ui<B> {
             }
             at = self.tree.nodes[index as usize].parent;
         }
+        // What's under the pointer may have scrolled.
+        self.track_cursor();
     }
 
     /// Offers the other button to what the pointer is over, then what's around it. It moves focus as
@@ -1118,7 +1411,10 @@ impl<B: Backend> Ui<B> {
 
     /// True when nothing is waiting to be laid out or painted.
     pub fn is_clean(&self) -> bool {
-        !self.shared.needs_layout && self.shared.damage.is_empty()
+        !self.shared.needs_layout
+            && self.shared.damage.is_empty()
+            && self.window_damage.is_empty()
+            && !matches!(&self.popup, Some(PopupSurface::Placed { damage, .. }) if !damage.is_empty())
     }
 
     /// For tests: a control's name and text as a debug string.
@@ -1136,6 +1432,19 @@ impl<B: Backend> Ui<B> {
         }
         out
     }
+}
+
+/// The title as the window server keeps it, for window lists and tests: no isolation marks, which only say how to draw
+/// it, nothing the protocol refuses, and whole graphemes up to its limit.
+#[allow(clippy::disallowed_methods)] // Marks and controls are single scalars.
+fn plain_title(title: &str) -> String {
+    let text: String = title
+        .chars()
+        .filter(|c| !matches!(*c, FSI | PDI))
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect();
+    let end = clean::snap_to_grapheme(&text, MAX_TITLE);
+    String::from(&text[..end])
 }
 
 /// Whether a node has room. The root and a popup stand alone, and have what they're given.

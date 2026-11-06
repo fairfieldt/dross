@@ -61,16 +61,10 @@ fn run(b: &Bootstrap, fonts: &[&'static [u8]], notify: Handle) -> Result<(), Bac
     let mut form = None;
     if let Some(channel) = b.handle("window2") {
         let intl = Intl::new(&[b.value("form-locale").unwrap_or("ar")]);
-        // The window server's title font is Basic Latin until title masks.
         let title = intl.format(&gallery::m::title());
-        let title = if title.is_ascii() {
-            title.as_str()
-        } else {
-            "Form"
-        };
         let (width, height) = FORM_SIZE;
         let backend =
-            WindowBackend::open_shared(channel, width, height, title, notify).map_err(refused)?;
+            WindowBackend::open_shared(channel, width, height, &title, notify).map_err(refused)?;
         let options = UiOptions {
             width,
             height,

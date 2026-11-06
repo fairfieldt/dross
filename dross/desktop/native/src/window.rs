@@ -3,7 +3,8 @@
 use alloc::{string::String, vec, vec::Vec};
 use dross_rt::{Error, Handle, sys};
 use oscar_desktop::canvas::Rect;
-use oscar_desktop::protocol::{Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, Message, Packet};
+use oscar_desktop::popup::{PopupClient, PopupNews};
+use oscar_desktop::protocol::{Cursor, Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, Message, Packet};
 
 const OPEN_TIMEOUT_MS: u64 = 30_000;
 
@@ -15,6 +16,26 @@ pub enum Event {
     Resized { width: u32, height: u32 },
     /// The answer to `request_clipboard`. Empty if there's nothing to paste.
     Clipboard(String),
+    /// The popup asked for is on the screen here, relative to the window.
+    PopupPlaced(Rect),
+    /// There's no popup, for now, and the window should do without.
+    PopupRefused,
+    /// The popup closed by itself, as for a press outside it.
+    PopupDismissed,
+}
+/// The surface of a popup, unmapped when it goes.
+struct PopupSurface {
+    width: u32,
+    height: u32,
+    memory: Handle,
+    at: u64,
+    size: u64,
+}
+impl Drop for PopupSurface {
+    fn drop(&mut self) {
+        let _ = sys::vm_unmap(self.at, self.size);
+        let _ = sys::close(self.memory);
+    }
 }
 pub struct Window {
     channel: Handle,
@@ -29,6 +50,8 @@ pub struct Window {
     /// A size taken from a `Configure`, whose generation the next present names.
     configured: Option<u32>,
     bytes: Vec<u8>,
+    popups: PopupClient,
+    popup: Option<PopupSurface>,
 }
 /// The text in memory from the window server, which is closed after.
 fn take_text(memory: Handle, len: u32) -> Option<String> {
@@ -118,6 +141,8 @@ impl Window {
             in_flight: false,
             configured: None,
             bytes,
+            popups: PopupClient::default(),
+            popup: None,
         })
     }
     pub fn dimensions(&self) -> (u32, u32) {
@@ -199,6 +224,101 @@ impl Window {
             .map_err(|_| Error::InvalidArgs)?;
         sys::channel_write(self.channel, &packet, &[])
     }
+    /// Replaces the title with this text and a mask of it to show instead of drawing it.
+    pub fn set_title_mask(&mut self, title: &str, width: u32, height: u32, mask: &[u8]) -> Result<(), Error> {
+        let message = Message::SetTitleMask {
+            title: title.into(),
+            width,
+            height,
+            mask: mask.into(),
+        };
+        let packet = Packet::new(self.serial, self.id, message)
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
+    }
+    /// Says what the pointer should look like over this window.
+    pub fn set_cursor(&mut self, cursor: Cursor) -> Result<(), Error> {
+        let packet = Packet::new(self.serial, self.id, Message::SetCursor(cursor))
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
+    }
+    /// Mirrors the title tab and the close box, for a right-to-left language.
+    pub fn set_direction(&mut self, rtl: bool) -> Result<(), Error> {
+        let packet = Packet::new(self.serial, self.id, Message::SetDirection { rtl })
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
+    }
+    /// Asks for a popup against this rectangle of the window, in place of any there is. The answer is an
+    /// `Event::PopupPlaced` or `Event::PopupRefused`, and its input arrives in this window's coordinates.
+    pub fn open_popup(&mut self, anchor: Rect, width: u32, height: u32) -> Result<(), Error> {
+        let serial = self.popups.ask();
+        self.popup = None;
+        let message = Message::CreatePopup {
+            anchor_x: anchor.x,
+            anchor_y: anchor.y,
+            anchor_width: anchor.w,
+            anchor_height: anchor.h,
+            width,
+            height,
+        };
+        let packet = Packet::new(serial, self.id, message)
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
+    }
+    /// Closes the popup, or stops waiting for one.
+    pub fn close_popup(&mut self) -> Result<(), Error> {
+        self.popup = None;
+        match self.popups.close() {
+            Some(id) => self.close_window(id),
+            None => Ok(()),
+        }
+    }
+    fn close_window(&mut self, id: u32) -> Result<(), Error> {
+        let packet = Packet::new(self.serial, id, Message::Close)
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])
+    }
+    /// Whether the popup's previous frame has been taken, so another may be presented.
+    pub fn popup_can_present(&self) -> bool {
+        self.popups.can_present()
+    }
+    /// Like `present_damage`, on the popup.
+    pub fn present_popup(&mut self, pixels: &[u32], stride: u32, damage: &[Rect]) -> Result<(), Error> {
+        let (Some(surface), Some(id)) = (&self.popup, self.popups.open()) else {
+            return Ok(());
+        };
+        if !self.popups.can_present() {
+            return Err(Error::ShouldWait);
+        }
+        if stride != surface.width || pixels.len() != (surface.width * surface.height) as usize {
+            return Err(Error::InvalidArgs);
+        }
+        let bounds = Rect::new(0, 0, surface.width, surface.height);
+        for rect in damage {
+            let rect = rect.intersect(bounds);
+            for y in rect.y..rect.y + rect.h as i32 {
+                let start = y as usize * surface.width as usize + rect.x as usize;
+                for (i, &p) in pixels[start..start + rect.w as usize].iter().enumerate() {
+                    // SAFETY: inside the fixed-size server-owned memory mapped writable when it was placed.
+                    unsafe {
+                        (surface.at as *mut u32).add(start + i).write_volatile(p);
+                    }
+                }
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        let packet = Packet::new(self.serial, id, Message::PresentShared)
+            .encode()
+            .map_err(|_| Error::InvalidArgs)?;
+        sys::channel_write(self.channel, &packet, &[])?;
+        self.popups.presented();
+        Ok(())
+    }
     /// Tells the window server what the user copied. Too long is refused here.
     pub fn set_clipboard(&mut self, text: &str) -> Result<(), Error> {
         if text.len() > MAX_CLIPBOARD {
@@ -274,12 +394,56 @@ impl Window {
             }
         };
         let p = match Packet::decode(&self.bytes[..n]) {
-            Ok(p) if p.window == self.id => p,
+            Ok(p) => p,
             _ => {
                 close_handles(&handles[..nh]);
                 return Err(Error::InvalidArgs);
             }
         };
+        let news = self.popups.read(self.id, &p);
+        let surfaced = matches!(news, PopupNews::Placed(_) | PopupNews::Unwanted(_));
+        if news != PopupNews::Other && nh != usize::from(surfaced) {
+            close_handles(&handles[..nh]);
+            return Err(Error::InvalidArgs);
+        }
+        match news {
+            PopupNews::Other => {}
+            PopupNews::Stale | PopupNews::FrameDone => return Ok(None),
+            PopupNews::Invalid => return Err(Error::InvalidArgs),
+            PopupNews::Input(input) => return Ok(Some(Event::Input(input))),
+            PopupNews::Refused => return Ok(Some(Event::PopupRefused)),
+            PopupNews::Dismissed => {
+                self.popup = None;
+                return Ok(Some(Event::PopupDismissed));
+            }
+            PopupNews::Unwanted(id) => {
+                close_handles(&handles[..nh]);
+                self.close_window(id)?;
+                return Ok(None);
+            }
+            PopupNews::Placed(rect) => {
+                return Ok(Some(match map_surface(handles[0], rect.w, rect.h) {
+                    Ok((at, size)) => {
+                        self.popup = Some(PopupSurface {
+                            width: rect.w,
+                            height: rect.h,
+                            memory: handles[0],
+                            at,
+                            size,
+                        });
+                        Event::PopupPlaced(rect)
+                    }
+                    Err(_) => {
+                        self.close_popup()?;
+                        Event::PopupRefused
+                    }
+                }));
+            }
+        }
+        if p.window != self.id {
+            close_handles(&handles[..nh]);
+            return Err(Error::InvalidArgs);
+        }
         if let Message::Configure {
             generation,
             width,

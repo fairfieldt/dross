@@ -1,5 +1,5 @@
 use crate::{
-    Action, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Proposal, Rect, Role,
+    Action, Cursor, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Proposal, Rect, Role,
     Semantics, Size, Widget,
 };
 use alloc::{string::String, vec::Vec};
@@ -61,6 +61,8 @@ pub struct TextArea {
     bar_width: u32,
     /// While dragging the scrollbar: where in the thumb the pointer took hold.
     drag: Option<i32>,
+    /// The pointer is over the scrollbar, not the text.
+    over_bar: bool,
 }
 impl TextArea {
     /// One line.
@@ -89,6 +91,7 @@ impl TextArea {
             rtl: false,
             bar_width: 0,
             drag: None,
+            over_bar: false,
         }
     }
     /// Takes all the height offered and scrolls within it, as a document does.
@@ -638,8 +641,18 @@ impl Widget for TextArea {
             );
         }
     }
+    fn cursor(&self) -> Cursor {
+        if self.selecting || (self.drag.is_none() && !self.over_bar) {
+            Cursor::IBeam
+        } else {
+            Cursor::Arrow
+        }
+    }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
         self.ensure_editor(cx);
+        if let InputEvent::PointerMove { x, .. } = *event {
+            self.over_bar = self.on_bar(cx, x);
+        }
         match *event {
             InputEvent::PointerDown { x, y, .. } if self.on_bar(cx, x) => {
                 let height = cx.size().height;

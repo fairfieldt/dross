@@ -3,8 +3,8 @@
 //! arrives as edits, and the program answers with new blocks, so it can keep the text in any form.
 use super::picture::{Picture, scale_into};
 use crate::{
-    Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
-    Widget,
+    Cursor, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Proposal, Rect, Role, Semantics,
+    Size, Widget,
 };
 use alloc::{
     rc::Rc,
@@ -210,6 +210,8 @@ pub struct RichEditor {
     breaks: Vec<u32>,
     caret_on: bool,
     selecting: bool,
+    /// The pointer is beside the sheet of paper, with no text there.
+    off_sheet: bool,
     scale: u32,
     highlight: Option<(usize, u32)>,
 }
@@ -236,6 +238,7 @@ impl RichEditor {
             breaks: Vec::new(),
             caret_on: true,
             selecting: false,
+            off_sheet: false,
             scale: 1,
             highlight: None,
         }
@@ -997,7 +1000,18 @@ impl Widget for RichEditor {
             }
         }
     }
+    fn cursor(&self) -> Cursor {
+        if self.selecting || !self.off_sheet {
+            Cursor::IBeam
+        } else {
+            Cursor::Arrow
+        }
+    }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+        if let InputEvent::PointerMove { x, .. } = *event {
+            let left = self.sheet_left();
+            self.off_sheet = self.sheet.is_some_and(|sheet| x < left || x >= left + sheet.width as i32);
+        }
         match *event {
             InputEvent::PointerDown { x, y, clicks } => {
                 let (place, upstream) = self.hit(x, y);

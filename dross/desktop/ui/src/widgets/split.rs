@@ -1,5 +1,5 @@
 //! Two controls one above the other, with a bar between them to drag.
-use crate::{Container, Cx, Handled, InputEvent, PaintCx, Proposal, Rect, Role, Semantics, Size, Widget};
+use crate::{Container, Cursor, Cx, Handled, InputEvent, PaintCx, Proposal, Rect, Role, Semantics, Size, Widget};
 use alloc::string::String;
 
 const BAR: u32 = 6;
@@ -102,6 +102,14 @@ impl Widget for Split {
                 Handled::Yes
             }
             _ => Handled::No,
+        }
+    }
+    /// Only the bar isn't covered by a child.
+    fn cursor(&self) -> Cursor {
+        if self.shown {
+            Cursor::ResizeVertical
+        } else {
+            Cursor::Arrow
         }
     }
     fn semantics(&self) -> Semantics {

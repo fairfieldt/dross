@@ -715,6 +715,37 @@ fn run_common(
                                         Err(e) => failed(p.serial, p.window, e),
                                     }
                                 }
+                                Message::CreatePopup { .. } => {
+                                    let (serial, parent) = (p.serial, p.window);
+                                    let mut out = server.request(id, p);
+                                    // A surface that can't be made refuses the popup, as its budget would.
+                                    if let Some(placed) = out.iter().position(|d| matches!(d.packet.message, Message::PopupPlaced { .. })) {
+                                        let popup = out[placed].packet.window;
+                                        let Message::PopupPlaced { width, height, .. } = out[placed].packet.message else {
+                                            unreachable!()
+                                        };
+                                        match Surface::new(popup, 0, width, height) {
+                                            Ok((surface, memory)) => {
+                                                connections[i].surfaces.push(surface);
+                                                let packet = out.remove(placed).packet;
+                                                queue(&mut connections, core::mem::take(&mut out));
+                                                if pending_room_with(&mut connections[i], &mut sys::channel_write, "popup") {
+                                                    connections[i].pending.push_back(Pending { packet, memory: Some(memory) });
+                                                } else {
+                                                    let _ = sys::close(memory);
+                                                }
+                                            }
+                                            Err(_) => {
+                                                server.request(id, Packet::new(serial, popup, Message::Close));
+                                                out[placed] = Delivery {
+                                                    client: id,
+                                                    packet: Packet::new(serial, parent, Message::Error(Fault::Limit)),
+                                                };
+                                            }
+                                        }
+                                    }
+                                    out
+                                }
                                 Message::ClipboardOffer { len } => {
                                     // A refusal needs no answer: the old text stays.
                                     if let Some(text) = read_text(handles[0], len) {

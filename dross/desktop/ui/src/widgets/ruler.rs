@@ -1,5 +1,5 @@
 //! An inch ruler over a page, with margin markers to drag.
-use crate::{Cx, Event, Handled, InputEvent, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size, Widget};
+use crate::{Cursor, Cx, Event, Handled, InputEvent, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size, Widget};
 use alloc::{string::String, vec::Vec};
 use oscar_text::TextLayout;
 
@@ -26,6 +26,8 @@ pub struct Ruler {
     right: u32,
     numbers: Vec<TextLayout>,
     drag: Option<Marker>,
+    /// The pointer is near enough a marker to take it.
+    near: bool,
 }
 impl Ruler {
     /// `per_inch` is how many logical pixels make an inch. `label` names it for tests.
@@ -40,6 +42,7 @@ impl Ruler {
             right: 0,
             numbers: Vec::new(),
             drag: None,
+            near: false,
         }
     }
     /// Says where the page is and what its margins are, in logical pixels. Call through `Ui::update`.
@@ -49,6 +52,17 @@ impl Ruler {
     /// The left and right margins, in logical pixels.
     pub fn margins(&self) -> (u32, u32) {
         (self.left, self.right)
+    }
+    fn marker_at(&self, x: i32) -> Option<Marker> {
+        let left = self.origin + self.left as i32;
+        let right = self.origin + self.page as i32 - self.right as i32;
+        if (x - left).abs() <= GRAB {
+            Some(Marker::Left)
+        } else if (x - right).abs() <= GRAB {
+            Some(Marker::Right)
+        } else {
+            None
+        }
     }
     /// The margin a dragged marker makes, to the nearest tick and leaving at least an inch of text.
     fn dragged(&self, x: i32, marker: Marker) -> u32 {
@@ -129,18 +143,20 @@ impl Widget for Ruler {
             }
         }
     }
+    fn cursor(&self) -> Cursor {
+        if self.near || self.drag.is_some() {
+            Cursor::ResizeHorizontal
+        } else {
+            Cursor::Arrow
+        }
+    }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+        if let InputEvent::PointerMove { x, .. } = *event {
+            self.near = self.marker_at(x).is_some();
+        }
         match *event {
             InputEvent::PointerDown { x, .. } => {
-                let left = self.origin + self.left as i32;
-                let right = self.origin + self.page as i32 - self.right as i32;
-                self.drag = if (x - left).abs() <= GRAB {
-                    Some(Marker::Left)
-                } else if (x - right).abs() <= GRAB {
-                    Some(Marker::Right)
-                } else {
-                    None
-                };
+                self.drag = self.marker_at(x);
                 if self.drag.is_some() {
                     cx.capture_pointer();
                 }

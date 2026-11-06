@@ -12,7 +12,7 @@ pub mod power_protocol;
 
 /// Every window is uploaded with each frame, so the window server's budget sets the storage.
 pub use oscar_desktop::server::TOTAL_PIXELS;
-/// Window pixels, then the title bars' glyphs.
+/// Window pixels, then the title bars' glyphs or masks: at most 16 windows of about 40 Ki words.
 const MAX_WORDS: usize = TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
 const WAIT_NS: u64 = 500_000_000;
@@ -119,6 +119,25 @@ impl Painter for Frame {
                 offset,
                 source.width(),
             );
+        }
+    }
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    ) {
+        let n = width as usize * height as usize;
+        if coverage.len() < n {
+            return;
+        }
+        let words = coverage[..n].iter().map(|&a| (color & 0xffffff) | ((a as u32) << 24));
+        if let Some(offset) = self.upload(words, n) {
+            self.draw(Rect::new(x, y, width, height), clip, 0, 2, offset, width);
         }
     }
     fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {

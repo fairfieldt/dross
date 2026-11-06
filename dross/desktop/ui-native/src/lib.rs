@@ -4,7 +4,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
 use oscar_desktop_native::window::{Event as WindowEvent, Window};
-use oscar_ui::{Backend, BackendError, BackendEvent, Rect};
+use oscar_ui::{Backend, BackendError, BackendEvent, Cursor, Rect};
 
 const WINDOW_BIT: u64 = 1;
 const WAKE_BIT: u64 = 2;
@@ -17,6 +17,8 @@ pub struct WindowBackend {
     bits: u64,
     next_source: u32,
     pasted: String,
+    /// The title the toolkit has yet to draw and send.
+    title: Option<String>,
 }
 
 /// Wakes a program's event loop from another thread.
@@ -33,7 +35,7 @@ fn disconnected(_: Error) -> BackendError {
 }
 
 impl WindowBackend {
-    /// Asks the window server on `channel` for a window. The title is the program's to translate.
+    /// Asks the window server on `channel` for a window. The title is the program's to translate, and any text will do.
     pub fn open(channel: Handle, width: u32, height: u32, title: &str) -> Result<Self, Error> {
         Self::open_shared(channel, width, height, title, sys::notify_create()?)
     }
@@ -47,13 +49,15 @@ impl WindowBackend {
         notify: Handle,
     ) -> Result<Self, Error> {
         sys::channel_bind(channel, notify, WINDOW_BIT)?;
-        let window = Window::open(channel, width, height, title)?;
+        // Only the toolkit can draw the title, so it opens with none, and `Ui::open` sends it.
+        let window = Window::open(channel, width, height, "")?;
         Ok(Self {
             window,
             notify,
             bits: 0,
             next_source: FIRST_SOURCE,
             pasted: String::new(),
+            title: Some(String::from(title)),
         })
     }
 
@@ -109,6 +113,11 @@ impl Backend for WindowBackend {
                 Ok(Some(WindowEvent::Resized { width, height })) => {
                     return Ok(Some(BackendEvent::Resize { width, height }));
                 }
+                Ok(Some(WindowEvent::PopupPlaced(placed))) => {
+                    return Ok(Some(BackendEvent::PopupPlaced(placed)));
+                }
+                Ok(Some(WindowEvent::PopupRefused)) => return Ok(Some(BackendEvent::PopupRefused)),
+                Ok(Some(WindowEvent::PopupDismissed)) => return Ok(Some(BackendEvent::PopupDismissed)),
                 Err(Error::ShouldWait | Error::TimedOut) => return Ok(None),
                 Err(Error::PeerClosed) => return Err(BackendError::Disconnected),
                 Err(_) => return Err(BackendError::Protocol),
@@ -164,6 +173,35 @@ impl Backend for WindowBackend {
         self.window
             .set_resizable(min_width, min_height)
             .map_err(disconnected)
+    }
+    fn open_popup(&mut self, anchor: Rect, width: u32, height: u32) -> Result<bool, BackendError> {
+        // A request that can't go out is one the window draws without.
+        Ok(self.window.open_popup(anchor, width, height).is_ok())
+    }
+    fn close_popup(&mut self) -> Result<(), BackendError> {
+        self.window.close_popup().map_err(disconnected)
+    }
+    fn popup_can_present(&self) -> bool {
+        self.window.popup_can_present()
+    }
+    fn present_popup(&mut self, pixels: &[u32], width: u32, damage: &[Rect]) -> Result<(), BackendError> {
+        self.window
+            .present_popup(pixels, width, damage)
+            .map_err(disconnected)
+    }
+    fn set_cursor(&mut self, cursor: Cursor) -> Result<(), BackendError> {
+        self.window.set_cursor(cursor).map_err(disconnected)
+    }
+    fn set_title_mask(&mut self, title: &str, width: u32, height: u32, mask: &[u8]) -> Result<(), BackendError> {
+        self.window
+            .set_title_mask(title, width, height, mask)
+            .map_err(disconnected)
+    }
+    fn set_direction(&mut self, rtl: bool) -> Result<(), BackendError> {
+        self.window.set_direction(rtl).map_err(disconnected)
+    }
+    fn take_initial_title(&mut self) -> Option<String> {
+        self.title.take()
     }
 }
 
