@@ -1,7 +1,5 @@
 //! FU740 QSPI2 (non-flash SPI) and the existing fsd block-channel contract.
-extern crate alloc;
-use alloc::vec::Vec;
-use crate::sd::{self, Bus, Card};
+use crate::{block::{self, Device, View, WINDOW}, sd::{self, Bus}};
 use dross_abi::{rights, vm};
 use dross_rt::{bootstrap::Bootstrap, sys, Error, Handle};
 
@@ -122,28 +120,33 @@ impl Drop for Spi {
     }
 }
 
-const WINDOW: usize = 64 << 10;
 /// One capability block client with a CPU-only shared buffer. No controller can
 /// access this window; unlike USB's BOT window, it is never a DMA allocation.
-pub struct BlockService<B: Bus> {
-    pub card: Card<B>,
+pub struct BlockService<D: Device> {
+    pub device: D,
     channel: Handle,
     memory: Handle,
     base: u64,
     shared: bool,
-    start: u64,
-    blocks: u64,
+    view: View,
 }
-impl<B: Bus> BlockService<B> {
-    pub fn new(card: Card<B>, channel: Handle, view: Option<(u64, u64)>) -> core::result::Result<Self, Error> {
-        let (start, blocks) = view.unwrap_or((0, card.blocks()));
-        if blocks == 0 || start.checked_add(blocks).is_none_or(|end| end > card.blocks()) { return Err(Error::InvalidArgs); }
+impl<D: Device> BlockService<D> {
+    pub fn new(device: D, channel: Handle, view: Option<(u64, u64)>) -> core::result::Result<Self, Error> {
+        let view = View::new(device.blocks(), view).ok_or(Error::InvalidArgs)?;
         let memory = sys::mem_create(WINDOW as u64, 0)?;
         let base = match sys::vm_map(memory, 0, WINDOW as u64, 0, vm::READ | vm::WRITE) {
             Ok(base) => base,
             Err(e) => { let _ = sys::close(memory); return Err(e); }
         };
-        Ok(Self { card, channel, memory, base, shared: false, start, blocks })
+        Ok(Self { device, channel, memory, base, shared: false, view })
+    }
+    /// Unmaps the window and returns the device, unstopped.
+    pub fn into_device(self) -> D {
+        let this = core::mem::ManuallyDrop::new(self);
+        let _ = sys::vm_unmap(this.base, WINDOW as u64);
+        let _ = sys::close(this.memory);
+        // Each field is read once and `this` never drops.
+        unsafe { core::ptr::read(&this.device) }
     }
     /// Process at most one request; false means no pending request.
     pub fn poll(&mut self) -> core::result::Result<bool, Error> {
@@ -154,9 +157,7 @@ impl<B: Bus> BlockService<B> {
             Err(e) => return Err(e),
         };
         if n == 1 && req[0] == 0 {
-            let mut reply = Vec::from(0i64.to_le_bytes());
-            reply.extend_from_slice(&512u32.to_le_bytes());
-            reply.extend_from_slice(&self.blocks.to_le_bytes());
+            let reply = block::info(self.view);
             if self.shared { sys::channel_write(self.channel, &reply, &[])?; }
             else {
                 let h = sys::dup(self.memory, rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER)?;
@@ -165,31 +166,14 @@ impl<B: Bus> BlockService<B> {
             }
             return Ok(true);
         }
-        let result = if n == 13 && matches!(req[0], 1 | 2) {
-            let lba = u64::from_le_bytes(req[1..9].try_into().unwrap());
-            let count = u32::from_le_bytes(req[9..13].try_into().unwrap()) as u64;
-            if count == 0 || count > WINDOW as u64 / 512 || lba.checked_add(count).is_none_or(|end| end > self.blocks) { Err(sd::Error::Bounds) }
-            else {
-                let window = unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, WINDOW) };
-                let mut result = Ok(());
-                for i in 0..count as usize {
-                    let block: &mut [u8; 512] = (&mut window[i * 512..(i + 1) * 512]).try_into().unwrap();
-                    result = if req[0] == 1 { self.card.read(self.start + lba + i as u64, block) }
-                        else { self.card.write(self.start + lba + i as u64, block) };
-                    if result.is_err() { break; }
-                }
-                result
-            }
-        } else if n == 1 && req[0] == 3 { self.card.flush() }
-        else { Err(sd::Error::Bounds) };
-        let status: i64 = match result { Ok(()) => 0, Err(sd::Error::Bounds) => -22, Err(sd::Error::ReadOnly) => -30, Err(_) => -5 };
+        let window = unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, WINDOW) };
+        let status = block::request(&mut self.device, self.view, window, &req[..n]);
         sys::channel_write(self.channel, &status.to_le_bytes(), &[])?;
         Ok(true)
     }
 }
-impl<B: Bus> Drop for BlockService<B> {
+impl<D: Device> Drop for BlockService<D> {
     fn drop(&mut self) {
-        let _ = self.card.stop();
         let _ = sys::vm_unmap(self.base, WINDOW as u64);
         let _ = sys::close(self.memory);
     }
