@@ -216,8 +216,10 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     // Ctrl-D exits the supervisor; other ASCII input uses the existing seat ABI.
     if !headless {
         let mut uart = Uart::new(resources);
+        // DROSS_RV_USB_DISK at build time: disks attach too, to measure input during that under the desktop.
+        let start = if option_env!("DROSS_RV_USB_DISK").is_some() { rv_gpu::UsbHost::start_storage_on } else { rv_gpu::UsbHost::start_on };
         let mut usb = resources.dma.map(|_| {
-            rv_gpu::UsbHost::start_on(
+            start(
                 resources.platform,
                 display.pci.clone().expect("display PCI broker"),
                 Some(input),

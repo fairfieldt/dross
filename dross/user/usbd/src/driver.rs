@@ -202,6 +202,8 @@ struct Xhci {
     input_live: bool,
     /// While a device attaches: when events were last looked at, and the longest time between looks.
     attach_gap: Option<(u64, u64)>,
+    /// While a device attaches: the last input report (or the start), the longest time between them, and how many.
+    attach_input: (u64, u64, u32),
     /// Disable Slot failed, so the controller may still own a slot's memory: keep it all, attach nothing new.
     wedged: bool,
     /// Probe data can still be controller-owned after a bounded failure.
@@ -455,6 +457,7 @@ impl Xhci {
             control_lost: alloc::vec![false; max_slots + 1],
             input_live: true,
             attach_gap: None,
+            attach_input: (0, 0, 0),
             wedged: false,
             hid_leaves: (0..=max_slots).map(|_| None).collect(),
             completed_control_stall: None,
@@ -998,6 +1001,11 @@ impl Xhci {
     fn input_event(&mut self, ev: &Trb) {
         // Stopped with Suspend: the transfer stays queued. See `report`.
         if matches!(code(ev),26..=28) {return;}
+        if self.attach_gap.is_some() {
+            let now = sys::clock();
+            let (last, longest, count) = self.attach_input;
+            self.attach_input = (now, longest.max(now - last), count + 1);
+        }
         let (slot, dci) = ((ev[3] >> 24) as u8, (ev[3] >> 16 & 0x1f) as u8);
         let Some(i) = self.endpoints.iter().position(|e| e.slot == slot && e.dci == dci) else { return };
         let e = &mut self.endpoints[i];
@@ -1112,11 +1120,13 @@ impl Xhci {
 
     fn attach_started(&mut self) {
         self.attach_gap = Some((sys::clock(), 0));
+        self.attach_input = (sys::clock(), 0, 0);
     }
 
     fn attach_finished(&mut self) {
         if let Some((_, longest)) = self.attach_gap.take() {
-            println!("USB attach: events waited at most {} us", longest / 1000);
+            let (_, input, reports) = self.attach_input;
+            println!("USB attach: events waited at most {} us; {reports} input reports, at most {} us apart", longest / 1000, input / 1000);
         }
         self.report_usage();
     }
