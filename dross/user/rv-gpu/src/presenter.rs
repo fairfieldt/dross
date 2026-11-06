@@ -55,6 +55,17 @@ impl Framebuffer {
                 };
                 let status = match request {
                     Ok(Request::Stop) => break,
+                    Ok(Request::Cursor { shape, x, y }) => {
+                        if shape < oscar_desktop::server::CURSOR_SHAPES
+                            && (0..self.width as i32).contains(&x)
+                            && (0..self.height as i32).contains(&y)
+                        {
+                            self.set_cursor(shape, x, y);
+                            0
+                        } else {
+                            -22
+                        }
+                    }
                     Ok(Request::Present(ranges)) => {
                         // Validate the entire transaction before emitting any
                         // command; a client can address only its staging view.
