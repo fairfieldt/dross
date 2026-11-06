@@ -141,9 +141,18 @@ static void fifo_checks(void) {
  check("the reader gets it",read(r,&byte,1)==1&&byte=='x');check("empty with a writer would block",read(r,&byte,1)==-1&&errno==EAGAIN);
  int r2=open(path,O_RDONLY);check("a second open is the same pipe",r2>=0&&write(w,"y",1)==1&&read(r2,&byte,1)==1&&byte=='y');
  close(w);check("the last writer's close is the end",read(r,&byte,1)==0);
- pid_t child=fork();if(!child){int peer=open(path,O_WRONLY);_exit(peer>=0&&write(peer,"z",1)==1?0:1);}
- int blocked=open(path,O_RDONLY);int status=0;waitpid(child,&status,0);check("a blocking open meets the other side",blocked>=0&&WIFEXITED(status)&&WEXITSTATUS(status)==0&&read(blocked,&byte,1)==1&&byte=='z');
- close(blocked);close(r2);close(r);
+ /* The writer stays until the reader has its byte. A reader opening after it had gone would wait for the next, on Linux too. */
+ int hold[2];pipe(hold);pid_t child=fork();if(!child){close(hold[1]);alarm(20);int peer=open(path,O_WRONLY);int wrote=peer>=0&&write(peer,"z",1)==1;read(hold[0],&byte,1);_exit(wrote?0:1);}
+ close(hold[0]);int blocked=open(path,O_RDONLY);int got=blocked>=0&&read(blocked,&byte,1)==1&&byte=='z';close(hold[1]);int status=0;waitpid(child,&status,0);check("a blocking open meets the other side",got&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
+ close(blocked);
+ /* A writer that comes and goes ends the wait of a reader blocked in open, though none is left when it looks. */
+ child=fork();if(!child){alarm(20);_exit(open(path,O_RDONLY)>=0?0:1);}usleep(100000);w=open(path,O_WRONLY);close(w);waitpid(child,&status,0);check("a writer that has gone still ends a blocked open",WIFEXITED(status)&&WEXITSTATUS(status)==0);
+ close(r2);close(r);
+ child=fork();if(!child){alarm(20);_exit(open(path,O_WRONLY)>=0?0:1);}usleep(100000);r=open(path,O_RDONLY);close(r);waitpid(child,&status,0);check("and a reader that has gone a blocked writer's",WIFEXITED(status)&&WEXITSTATUS(status)==0);
+ /* Opens and closes at once must leave the pipe as the last of them says. */
+ r=open(path,O_RDONLY|O_NONBLOCK);pid_t openers[4];for(int i=0;i<4;i++){openers[i]=fork();if(!openers[i]){for(int k=0;k<500;k++)close(open(path,O_WRONLY|O_NONBLOCK));_exit(0);}}
+ for(int i=0;i<4;i++)waitpid(openers[i],&status,0);check("concurrent writers gone is the end",read(r,&byte,1)==0);
+ w=open(path,O_WRONLY);check("and another is not",read(r,&byte,1)==-1&&errno==EAGAIN&&write(w,"x",1)==1&&read(r,&byte,1)==1);close(w);close(r);
  r=open(path,O_RDONLY|O_NONBLOCK);w=open(path,O_WRONLY);close(r);signal(SIGPIPE,SIG_IGN);check("no reader left is EPIPE",write(w,"x",1)==-1&&errno==EPIPE);signal(SIGPIPE,SIG_DFL);close(w);
  check("mknod makes a file",mknod("/tmp/plain",S_IFREG|0600,0)==0&&stat("/tmp/plain",&st)==0&&S_ISREG(st.st_mode)&&unlink("/tmp/plain")==0);
  check("mknod refuses a device",mknod("/tmp/device",S_IFCHR|0600,0)==-1&&errno==EPERM);
