@@ -66,11 +66,21 @@ static void sparse_model(unsigned seed){
     }
     ok(oscar_close(fd));ok(oscar_close(other));
 }
+/* A file of enough extents for an index between the inode and the leaves, shortened, so that a whole leaf goes. */
+static void deep_tree(void){
+    enum {EXTENTS=2200};static unsigned char data[4096];int fd;size_t n;uint64_t end;
+    ok(oscar_create("/deep",0100644,0,0));ok(oscar_open("/deep",2,&fd));
+    for(unsigned k=0;k<EXTENTS;k++){memset(data,k,sizeof data);ok(oscar_fd_write(fd,k*8192ull,data,sizeof data,&n,&end));assert(n==sizeof data);}
+    ok(oscar_fd_truncate(fd,(EXTENTS-500)*8192ull));
+    for(unsigned k=0;k<EXTENTS-500;k++){ok(oscar_fd_read(fd,k*8192ull,data,sizeof data,&n));assert(n==sizeof data&&data[0]==(unsigned char)k&&data[4095]==(unsigned char)k);}
+    ok(oscar_close(fd));
+}
 int main(int argc,char **argv){
     assert(argc>=3);disk=open(argv[1],O_RDWR);assert(disk>=0);struct stat st;assert(!fstat(disk,&st));
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
     int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity")));
     if(!strcmp(argv[2],"integrity")){if(!e){char data[16];size_t n;assert(oscar_read("/many/file-0",0,data,sizeof data,&n)==EIO);}else assert(e==EIO);assert(oscar_error()==EIO);puts("detected metadata checksum failure: EIO");return 0;}
+    if(!strcmp(argv[2],"deep")){deep_tree();ok(oscar_unmount());puts("a deep extent tree shortened");return 0;}
     if(!strcmp(argv[2],"reject")){assert(e);puts("unsupported image rejected");return 0;}ok(e);
     if(!strcmp(argv[2],"seed")){unsigned char b[8192];size_t n;for(int i=0;i<300;i++){char path[64];snprintf(path,sizeof path,"/many/file-%d",i);ok(oscar_read(path,0,b,sizeof b,&n));assert(n==12 && !memcmp(b,"seed fixture",12));}for(int i=0;i<20;i++){ok(oscar_read("/extents",(uint64_t)i*8192,b,4096,&n));assert(n==4096);for(size_t j=0;j<n;j++)assert(b[j]==0);}assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("stored metadata checksum seed: read-only ok");return 0;}
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}

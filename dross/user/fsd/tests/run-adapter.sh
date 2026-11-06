@@ -29,6 +29,9 @@ for seed in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     "$fsck" -fn "$d/sparse.img" > "$d/sparse.log" 2>&1 || { cat "$d/sparse.log"; echo "sparse seed $seed: e2fsck"; exit 1; }
 done
 echo "sparse files: 20 seeds match their model, e2fsck clean"
+cp "$d/base.img" "$d/deep.img"
+"$d/adapter-test" "$d/deep.img" deep
+"$fsck" -fn "$d/deep.img"
 cp "$d/base.img" "$d/huge.img"
 "$d/adapter-test" "$d/huge.img" huge
 "$fsck" -fn "$d/huge.img"
