@@ -20,6 +20,7 @@
 #include <glob.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -259,6 +260,40 @@ static struct gdev *dev_of(int fd)
 	return NULL;
 }
 
+/* On dross a monotonic clock read need not leave the kernel for the Unix server, which would only ask it the same thing.
+ * With waiting in gpud, it undid what that cost the Deck: results/shim-confirm-20261106. */
+static int native_clock(clockid_t id, struct timespec *ts)
+{
+#if defined(__x86_64__)
+	static _Atomic int on_dross = -1;
+	int known = atomic_load(&on_dross);
+	register uint64_t value __asm__("rdx") = 0;
+	int64_t status = 5 | 0x40000000; /* CLOCK, NATIVE */
+
+	if (known < 0)
+		atomic_store(&on_dross, known = getenv("DROSS_BOOTSTRAP") != NULL);
+	if (!known || !ts || (id != CLOCK_MONOTONIC && id != CLOCK_MONOTONIC_RAW && id != CLOCK_MONOTONIC_COARSE && id != CLOCK_BOOTTIME))
+		return -1;
+	__asm__ volatile("syscall" : "+a"(status), "+d"(value) : "D"(0), "S"(0) : "rcx", "r11", "memory");
+	ts->tv_sec = value / 1000000000;
+	ts->tv_nsec = value % 1000000000;
+	return status == 0 ? 0 : -1;
+#else
+	return -1;
+#endif
+}
+
+int clock_gettime(clockid_t id, struct timespec *ts)
+{
+	static int (*real)(clockid_t, struct timespec *);
+
+	if (native_clock(id, ts) == 0)
+		return 0;
+	if (!real)
+		real = dlsym(RTLD_NEXT, "clock_gettime");
+	return real(id, ts);
+}
+
 static int64_t now_ns(void)
 {
 	struct timespec ts;
@@ -385,7 +420,7 @@ static int syncobj_wait(struct gdev *g, const uint32_t *handles, uint32_t count,
 				return st;
 			if (st == 0) {
 				/* Only an any-of wait over several has something else to watch for meanwhile. Waiting in gpud
-				 * rendered 14% more frames than polling here: results/stability/indite-shim-ab-20261106/parts. */
+				 * rendered 14% more frames than polling on the Mac Pro: results/stability/indite-shim-ab-20261106/parts. */
 				int64_t left = all || count == 1 ? deadline - now_ns() : 0;
 				struct gpud_wait_req w = { .fence = fence, .timeout_ns = left < 0 ? 0 : left > 2000000 ? 2000000 : left };
 
@@ -1144,10 +1179,10 @@ int ioctl(int fd, ioctl_req req, ...)
 	va_end(ap);
 	if (!real_ioctl)
 		real_ioctl = dlsym(RTLD_NEXT, "ioctl");
-	struct gdev *g = dev_of(fd);
-
 	/* The request's 32 bits, without musl's int sign-extending into the DRM_IOCTL_* constants. */
 	unsigned long request = (unsigned int)req;
+	/* Others can't be for gpud, and their callers (a terminal's, say) don't need to pay for finding that out. */
+	struct gdev *g = _IOC_TYPE(request) == DRM_IOCTL_BASE ? dev_of(fd) : NULL;
 
 	if (!g) {
 		int r;
