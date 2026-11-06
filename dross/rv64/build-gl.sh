@@ -36,7 +36,7 @@ CC_riscv64gc_unknown_linux_musl="$PWD/$output/rust-cc" \
     cargo build --manifest-path desktop/Cargo.toml --release --target riscv64gc-unknown-linux-musl \
     --config profile.release.debug=0 -p oscar-glwindow
 GLCHECK=$output/oscar-glcheck
-zig cc -target riscv64-linux-musl -O2 -I"$MESA/usr/include" desktop/gpu/glcheck/oscar-glcheck.c \
+zig cc -target riscv64-linux-musl -O2 -DOSCAR_WINDOW -I"$MESA/usr/include" desktop/gpu/glcheck/oscar-glcheck.c \
     desktop/target/riscv64gc-unknown-linux-musl/release/liboscar_glwindow.a \
     -L"$MESA/usr/lib" -lEGL -lGLESv2 -o "$GLCHECK"
 python3 rv64/module.py target/riscv64gc-unknown-none-elf/release/unixd "$output/unixd.elf"

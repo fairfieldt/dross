@@ -11,14 +11,14 @@
 enum { SIZE = 64, BLUE = 64 };
 static const unsigned char CLEARED[4] = {10, 20, 30, 255};
 
-/* From oscar-glwindow, when built for dross. */
-unsigned *oscar_window_open(unsigned width, unsigned height, const char *title) __attribute__((weak));
-int oscar_window_present(unsigned long long ms) __attribute__((weak));
+#ifdef OSCAR_WINDOW
+/* From oscar-glwindow. */
+unsigned *oscar_window_open(unsigned width, unsigned height, const char *title);
+int oscar_window_present(unsigned long long ms);
 enum { SCALE = 8 };
 
 /* Show the checked pixels in a window, if this process was given one. */
 static int show(const unsigned char *pixels) {
-    if (!oscar_window_open) return 0;
     unsigned *window = oscar_window_open(SIZE * SCALE, SIZE * SCALE, "OpenGL");
     if (!window) return 0;
     for (int y = 0; y < SIZE * SCALE; y++) {
@@ -33,6 +33,9 @@ static int show(const unsigned char *pixels) {
     if (!status) sleep(10);
     return status;
 }
+#else
+static int show(const unsigned char *pixels) { (void)pixels; return 0; }
+#endif
 
 static const char *VERTEX =
     "attribute vec2 position;\n"
