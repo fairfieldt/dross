@@ -449,6 +449,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rv-usb-fs"
+version = "0.1.0"
+dependencies = [
+ "dross-rt",
+ "rv-gpu",
+ "rv-storage",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
