@@ -35,6 +35,16 @@ case "$program" in
         export DROSS_RV_ETHERNET_DRIVER="$PWD/target/riscv64gc-unknown-none-elf/release/rv-net"
         export DROSS_RV_NET_CLIENT="$PWD/target/riscv64gc-unknown-none-elf/release/rv-net-client"
         : "${DROSS_RV_NETD:?set DROSS_RV_NETD to the native RV64 Netstack3 ELF (netstack3/build-netd.py --arch riscv64)}"
+        for module in DROSS_RV_ETHERNET_DRIVER DROSS_RV_NET_CLIENT DROSS_RV_NETD; do
+            case "$module" in
+                DROSS_RV_ETHERNET_DRIVER) source_module=$DROSS_RV_ETHERNET_DRIVER ;;
+                DROSS_RV_NET_CLIENT) source_module=$DROSS_RV_NET_CLIENT ;;
+                DROSS_RV_NETD) source_module=$DROSS_RV_NETD ;;
+            esac
+            compact_module="$PWD/target/rv64-modules/$module.elf"
+            python3 rv64/module.py "$source_module" "$compact_module"
+            export "$module=$compact_module"
+        done
         ;;
 
     rv-desktop)
