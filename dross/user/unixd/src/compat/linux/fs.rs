@@ -400,7 +400,11 @@ impl File {
             Kind::Dir(path) => super::unix::vfs::lookup(&alloc::format!("/{path}"), true)
                 .map(|(_, n)| n.attr.lock().mode)
                 .unwrap_or(S_IFDIR | 0o755),
-            Kind::Stream(e) if e.is_pipe() => S_IFIFO | 0o600,
+            Kind::Stream(e) if e.is_pipe() => self
+                .fifo
+                .lock()
+                .as_ref()
+                .map_or(S_IFIFO | 0o600, |hold| hold.node.attr.lock().mode),
             Kind::Stream(_) | Kind::Socket(_) | Kind::Listener(_) => S_IFSOCK | 0o777,
             _ => S_IFCHR | 0o666,
         }
@@ -884,12 +888,12 @@ pub(super) fn stat(p: &Process, f: &File, ptr: u64) -> R {
     } else {
         f as *const File as u64
     };
-    // A directory's own numbers: a program compares them with what stat says of its path, as Python's rmtree does.
+    // A directory's or FIFO's own numbers: a program compares them with what stat says of its path, as Python's rmtree does.
     let directory = match &f.kind {
         Kind::Dir(path) => super::unix::vfs::lookup(&alloc::format!("/{path}"), true)
             .ok()
             .map(|(_, node)| node),
-        _ => None,
+        _ => f.fifo.lock().as_ref().map(|hold| hold.node.clone()),
     };
     let ino = match (&f.kind, &directory) {
         (_, Some(node)) => node.inode(),

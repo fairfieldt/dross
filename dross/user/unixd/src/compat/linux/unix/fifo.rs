@@ -39,6 +39,7 @@ impl Drop for Pipe {
 
 /// One open of a FIFO, kept by its `File`.
 pub struct Hold {
+    pub node: Arc<vfs::Node>,
     pipe: Arc<Pipe>,
     side: usize,
 }
@@ -54,7 +55,7 @@ impl Drop for Hold {
 }
 
 /// One end of the FIFO at `node`, for reading or writing. It takes `open_wait` to finish a blocking open.
-pub fn open(node: &vfs::Node, flags: u32) -> Result<Arc<File>, Errno> {
+pub fn open(node: &Arc<vfs::Node>, flags: u32) -> Result<Arc<File>, Errno> {
     const O_NONBLOCK: u32 = 0x800;
     const O_CLOEXEC: u32 = 0x80000;
     let side = match flags & 3 {
@@ -87,7 +88,7 @@ pub fn open(node: &vfs::Node, flags: u32) -> Result<Arc<File>, Errno> {
         *open
     });
     pipe.changed(open);
-    let hold = Hold { pipe: pipe.clone(), side };
+    let hold = Hold { node: node.clone(), pipe: pipe.clone(), side };
     let end = if side == READ { pipe.read.clone() } else { pipe.write.clone() };
     let file = File::new(Kind::Stream(end), flags & !O_CLOEXEC);
     *file.fifo.lock() = Some(hold);
