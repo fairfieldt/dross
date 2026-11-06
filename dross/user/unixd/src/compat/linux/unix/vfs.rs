@@ -330,6 +330,10 @@ impl Node {
         }
         Ok(m)
     }
+    /// Whether a mapping may write to this file behind reads.
+    pub fn mapped_writable(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.mount.mapped_writable(self.inode()))
+    }
     /// Whatever cache entry keeps this file open, once it has lost a name.
     fn forget_content(&self) {
         if let Some(r) = &self.remote {
@@ -1338,6 +1342,15 @@ pub fn entries(path: &str) -> Vec<(String, Arc<Node>)> {
                 .map(|name| (String::from(name), node.clone()))
         })
         .collect()
+}
+/// What the name `name` in the directory `dir` (without its leading slash) is now.
+pub fn entry(dir: &str, name: &str) -> Option<Arc<Node>> {
+    let path = if dir.is_empty() {
+        alloc::format!("/{name}")
+    } else {
+        alloc::format!("/{dir}/{name}")
+    };
+    TREE.lock().nodes.get(&path).cloned()
 }
 pub fn remove(p: &Process, path: &str, directory: bool) -> R {
     let (path, node) = lookup_as(p, path, false)?;

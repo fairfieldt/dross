@@ -16,9 +16,28 @@ pub struct Mount {
     /// Each mapped inode's memory, and whether the server has been told it may be written. A live view keeps its
     /// inode open, so its number can't have been reused.
     views: Mutex<alloc::collections::BTreeMap<u64, (Weak<Memory>, bool)>>,
+    /// Inodes ever mapped writable. A live mapping holds the memory where this server can't see it, so a view gone from
+    /// here says nothing about whether some program can still store in the file.
+    mapped_writable: Mutex<alloc::collections::BTreeSet<u64>>,
     /// Goes up after anything that may have changed the filesystem. All changes pass through here: what was looked up
     /// since is still true, and needn't wait behind a program's large read to be asked again.
     changes: Arc<AtomicU64>,
+    contents: Arc<Contents>,
+}
+/// Goes up after anything that may have changed a file's bytes: its inode's count (some share one), or for a change
+/// that doesn't say which, all of them.
+struct Contents {
+    any: AtomicU64,
+    inode: [AtomicU64; 64],
+}
+impl Contents {
+    fn of(&self, inode: u64) -> u64 {
+        self.any.load(Ordering::Acquire).wrapping_add(self.inode[inode as usize % 64].load(Ordering::Acquire))
+    }
+    fn changed(&self, inode: u64) {
+        let count = if inode == 0 { &self.any } else { &self.inode[inode as usize % 64] };
+        count.fetch_add(1, Ordering::Release);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -57,7 +76,30 @@ pub struct OpenFile {
     endpoint: Arc<ChannelEnd>,
     busy: WaitCell<bool>,
     changes: Arc<AtomicU64>,
+    contents: Arc<Contents>,
+    /// Known from the first `info`, which opening asks.
+    inode: AtomicU64,
+    ahead: Mutex<ReadAhead>,
 }
+/// What the last small read also brought. Linkers read through stdio, 1 KiB at a time, and each of those going to the
+/// server was most of a compile's system calls (results/selfhost-perf/hello8b). It stays true until the count for the
+/// file's contents moves; a file mapped writable can change without that, so it isn't kept. A file read all over, as
+/// a linker reads an archive, is read through its memory instead, which is the same for everyone and needs no server.
+#[derive(Default)]
+struct ReadAhead {
+    contents: u64,
+    start: u64,
+    bytes: Vec<u8>,
+    misses: u32,
+    view: Option<Arc<Memory>>,
+    /// The file's size, as of this count for its contents.
+    size: Option<(u64, u64)>,
+}
+/// After this many reads outside the last one's bytes: most files are read along once, and need no memory object.
+const VIEW_AFTER_MISSES: u32 = 8;
+/// What's loaded stays until the last user goes, so a file much larger than this isn't worth keeping.
+const VIEW_LARGEST: u64 = 256 << 20;
+const READ_AHEAD: usize = 32 << 10;
 impl OpenFile {
     /// Native memory views retain this lease while a client maps the inode.
     pub fn endpoint(&self) -> Arc<ChannelEnd> {
@@ -66,19 +108,25 @@ impl OpenFile {
 
     fn rpc(&self, request: Vec<u8>) -> Result<Message, Errno> {
         let change = !matches!(request.get(..4), Some([1 | 3, 0, 0, 0]));
+        let contents = matches!(request.get(..4), Some([2 | 4, 0, 0, 0]));
         let reply = rpc(&self.endpoint, &self.busy, request, Vec::new());
         if change {
             self.changes.fetch_add(1, Ordering::Release);
         }
+        if contents {
+            self.contents.changed(self.inode.load(Ordering::Acquire));
+        }
         reply
     }
     pub fn info(&self) -> Result<Info, Errno> {
-        Info::decode(
+        let info = Info::decode(
             self.rpc(3u32.to_le_bytes().to_vec())?
                 .bytes
                 .get(8..)
                 .ok_or(5)?,
-        )
+        )?;
+        self.inode.store(info.inode, Ordering::Release);
+        Ok(info)
     }
     pub fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, Errno> {
         let mut out = Vec::new();
@@ -98,6 +146,66 @@ impl OpenFile {
                 break;
             }
         }
+        Ok(out)
+    }
+    /// As `read`, keeping the bytes around a small read for the next, unless `mapped_writable` says not to. `view` gives
+    /// the file's memory, of at least that many bytes.
+    pub fn read_along(
+        &self,
+        offset: u64,
+        len: usize,
+        mapped_writable: impl FnOnce() -> bool,
+        view: impl FnOnce(u64) -> Option<Arc<Memory>>,
+    ) -> Result<Vec<u8>, Errno> {
+        let inode = self.inode.load(Ordering::Acquire);
+        if len > READ_AHEAD / 2 || inode == 0 {
+            return self.read(offset, len);
+        }
+        // Before the read: a change that races with it must make what it brought stale.
+        let contents = self.contents.of(inode);
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+        let (mut memory, misses, known) = {
+            let mut ahead = self.ahead.lock();
+            let inner = offset.wrapping_sub(ahead.start);
+            if ahead.contents == contents && inner < ahead.bytes.len() as u64 && inner + len as u64 <= ahead.bytes.len() as u64 {
+                out.extend_from_slice(&ahead.bytes[inner as usize..inner as usize + len]);
+                return Ok(out);
+            }
+            ahead.misses = ahead.misses.saturating_add(1);
+            (ahead.view.clone(), ahead.misses, ahead.size.filter(|known| known.0 == contents).map(|known| known.1))
+        };
+        if mapped_writable() {
+            return self.read(offset, len);
+        }
+        if misses > VIEW_AFTER_MISSES {
+            let size = match known {
+                Some(size) => size,
+                None => self.info()?.size,
+            };
+            if memory.is_none() && size <= VIEW_LARGEST {
+                memory = view(size);
+                self.ahead.lock().view = memory.clone();
+            }
+            self.ahead.lock().size = Some((contents, size));
+            let n = len.min(size.saturating_sub(offset) as usize);
+            if let Some(memory) = memory.filter(|m| offset.checked_add(n as u64).is_some_and(|end| end <= m.size())) {
+                out.resize(n, 0);
+                // A page that can't be read is for the server to report.
+                if memory.read(offset, &mut out).is_ok() {
+                    return Ok(out);
+                }
+                out.clear();
+            }
+        }
+        let start = offset & !4095;
+        let bytes = self.read(start, READ_AHEAD)?;
+        let from = ((offset - start) as usize).min(bytes.len());
+        out.extend_from_slice(&bytes[from..(from + len).min(bytes.len())]);
+        let mut ahead = self.ahead.lock();
+        ahead.contents = contents;
+        ahead.start = start;
+        ahead.bytes = bytes;
         Ok(out)
     }
     pub fn write(&self, offset: u64, bytes: &[u8], append: bool) -> Result<(usize, u64), Errno> {
@@ -173,6 +281,9 @@ impl OpenFile {
             alloc::vec![Entry::new(Object::Channel(server))],
         )?;
         self.changes.fetch_add(1, Ordering::Release);
+        if write {
+            self.contents.changed(self.inode.load(Ordering::Acquire));
+        }
         let mut parts = Vec::new();
         loop {
             let mut reply = endpoint
@@ -207,6 +318,9 @@ impl OpenFile {
                 endpoint,
                 busy: WaitCell::new(false),
                 changes: self.changes.clone(),
+                contents: self.contents.clone(),
+                inode: AtomicU64::new(0),
+                ahead: Mutex::new(ReadAhead::default()),
             }),
         )
         .map_err(|_| ENOMEM)?;
@@ -271,7 +385,9 @@ impl Mount {
             busy: WaitCell::new(false),
             mode: core::sync::atomic::AtomicU8::new(0),
             changes: Arc::new(AtomicU64::new(0)),
+            contents: Arc::new(Contents { any: AtomicU64::new(0), inode: [const { AtomicU64::new(0) }; 64] }),
             views: Mutex::new(alloc::collections::BTreeMap::new()),
+            mapped_writable: Mutex::new(alloc::collections::BTreeSet::new()),
         })
     }
 
@@ -279,9 +395,14 @@ impl Mount {
     fn rpc(&self, request: Vec<u8>) -> Result<Message, Errno> {
         // What only asks: listing, reading, a file's details and the filesystem's, and whether it can write.
         let change = !matches!(request.get(..4), Some([1 | 2 | 10 | 11 | 15 | 18, 0, 0, 0]));
+        // A file's bytes, by its path.
+        let contents = matches!(request.get(..4), Some([4 | 5, 0, 0, 0]));
         let reply = rpc(&self.endpoint, &self.busy, request, Vec::new());
         if change {
             self.changes.fetch_add(1, Ordering::Release);
+        }
+        if contents {
+            self.contents.changed(0);
         }
         reply
     }
@@ -303,6 +424,9 @@ impl Mount {
             endpoint,
             busy: WaitCell::new(false),
             changes: self.changes.clone(),
+            contents: self.contents.clone(),
+            inode: AtomicU64::new(0),
+            ahead: Mutex::new(ReadAhead::default()),
         }))
     }
     /// The one memory object of a file open as `file`. While it lives the server keeps it equal to the file, so mapping
@@ -325,6 +449,10 @@ impl Mount {
         } else {
             false
         };
+        if write {
+            // Before the server may hand out the memory, so a read that races with this sees it or asks the server.
+            self.mapped_writable.lock().insert(inode);
+        }
         let m = file.map(need, write)?;
         let mut views = self.views.lock();
         if views.len() >= 256 {
@@ -332,6 +460,9 @@ impl Mount {
         }
         views.insert(inode, (Arc::downgrade(&m), write || told));
         Ok(m)
+    }
+    pub fn mapped_writable(&self, inode: u64) -> bool {
+        self.mapped_writable.lock().contains(&inode)
     }
     pub fn cached_view(&self, inode: u64, need: u64) -> Option<(Arc<Memory>, bool)> {
         let views = self.views.lock();

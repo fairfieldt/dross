@@ -53,9 +53,11 @@ that revision. Local changes are recorded in `patches/`:
 - `0014-replayed-inode-block-before-the-journal-forgets.patch` writes the block holding the
   journal's own inode before recovery resets the journal. It was still held, so it reached the
   disk after the reset, and a crash in between lost the first inode table block's changes.
-- `0016-index-checksum-after-truncate.patch` gives an index block its checksum again after truncation
-  removes a leaf below it, as a leaf gets. It kept the old one, so the next use of any file with an
-  index between the inode and its leaves, shortened by more than a leaf, latched the mount.
+- `0015-crc32c-instruction.patch` uses SSE4.2's `crc32` where the CPU has it. Checksums took more
+  of a compile's writes and mapped-file reads than anything else in this server.
+- `0016-checksum-index-block-after-removal.patch` sets the checksum of an index block whose entries changed when removing
+  extents, in a tree with two levels of index. Upstream released it without one, so the block's next read failed its
+  checksum, and a truncation in one step left it so on the disk.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

@@ -276,13 +276,11 @@ fn futex_wait(p: &Process, addr: u64, val: u32, deadline_tsc: u64) -> R {
         .map_err(park_errno)
 }
 
-/// Clear-tid, then defer exit until syscall locals have released their references.
-fn exit_thread(p: &Process, me: &Arc<Thread>) -> R {
-    let ct = me.clear_tid.load(core::sync::atomic::Ordering::Relaxed);
-    if ct != 0 {
-        let _ = write_u32(p, ct, 0);
-        let _ = futex_wake(p, ct, u64::MAX);
-    }
+/// Defers exit until syscall locals have released their references. The kernel clears the thread's exit word as it goes.
+/// Doing that here as well cleared it twice: musl's thread list lock is that word, so the second store could release
+/// the lock from under whichever thread took it after the first, and threads then stopped for good
+/// (results/selfhost-perf/stress).
+fn exit_thread() -> R {
     sched::current_call().exit(0, false).map_err(call_errno)?;
     Ok(0)
 }
@@ -624,10 +622,7 @@ fn dispatch(p: &Arc<Process>, f: &Frame, n: u64, a: [u64; 6]) -> R {
         57 | 58 | 59 | 61 | 435 => Err(ENOSYS),
         // perf_event_open: there are no counters to read, as on a Linux built without them.
         298 => Err(ENOSYS),
-        60 => {
-            let me = sched::current();
-            exit_thread(p, &me)
-        }
+        60 => exit_thread(),
         231 => {
             sched::current_call()
                 .exit(a[0] as i32 as i64, true)

@@ -208,31 +208,37 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
     let Kind::Dir(path) = &file.kind else {
         return Err(ENOTDIR);
     };
-    let mut entries = alloc::vec![
-        (
-            String::from("."),
-            vfs::lookup_as(p, &alloc::format!("/{path}"), true)?.1
-        ),
-        (String::from(".."), vfs::lookup_as(p, "/", true)?.1)
-    ];
-    match super::procfs::entries(&alloc::format!("/{path}")) {
-        Some(found) => entries.extend(found),
-        None => {
-            vfs::ensure_listed(p, &alloc::format!("/{path}"))?;
-            entries.extend(vfs::entries(&alloc::format!("/{path}")));
-        }
-    }
-    entries[2..].sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut offset = file.pos.lock();
-    let mut cursor = file.dir_cursor.lock();
-    // A program may remove what it has read before asking for more, as `rm -r` does, and the rest move up. So go on from
-    // the name last returned, in order, unless it has moved the position since.
-    let mut next = match &*cursor {
-        Some((at, name)) if *at == *offset => 2 + entries[2..].partition_point(|entry| entry.0 <= *name),
-        _ => *offset as usize,
-    };
+    // A position counts entries of what this scan began with, as removing what it has passed mustn't move what it hasn't
+    // reached. A rewind begins another. What goes meanwhile isn't returned, and what comes meanwhile needn't be.
+    let mut entries = file.listing.lock();
+    if *offset == 0 || entries.is_empty() {
+        let mut listing: Vec<(String, Option<Arc<vfs::Node>>)> = alloc::vec![
+            (
+                String::from("."),
+                Some(vfs::lookup_as(p, &alloc::format!("/{path}"), true)?.1)
+            ),
+            (String::from(".."), Some(vfs::lookup_as(p, "/", true)?.1))
+        ];
+        match super::procfs::entries(&alloc::format!("/{path}")) {
+            Some(found) => listing.extend(found.into_iter().map(|(name, node)| (name, Some(node)))),
+            None => {
+                vfs::ensure_listed(p, &alloc::format!("/{path}"))?;
+                listing.extend(
+                    vfs::entries(&alloc::format!("/{path}"))
+                        .into_iter()
+                        .map(|(name, _)| (name, None)),
+                );
+            }
+        }
+        *entries = listing;
+    }
     let mut bytes = Vec::new();
-    while let Some((name, node)) = entries.get(next) {
+    while let Some((name, fixed)) = entries.get(*offset as usize) {
+        let Some(node) = fixed.clone().or_else(|| vfs::entry(path, name)) else {
+            *offset += 1;
+            continue;
+        };
         let len = super::super::abi::dirent64_size(name.len());
         if bytes.len() + len > size as usize {
             break;
@@ -249,12 +255,8 @@ fn dirents(p: &Process, fd: i32, ptr: u64, size: u64) -> R {
         entry[19..19 + name.len()].copy_from_slice(name.as_bytes());
         bytes.extend(entry);
         *offset += 1;
-        if next >= 2 {
-            *cursor = Some((*offset, name.clone()));
-        }
-        next += 1;
     }
-    if bytes.is_empty() && next < entries.len() {
+    if bytes.is_empty() && (*offset as usize) < entries.len() {
         return Err(EINVAL);
     }
     write_user(p, ptr, &bytes)?;
@@ -333,7 +335,8 @@ fn flock(p: &Arc<Process>, fd: i32, operation: u64) -> R {
 }
 
 /// `msync(2)`: with MS_SYNC, what the range maps is on the disk when this returns. Otherwise the server writes it back
-/// within seconds, and read(2) sees it already.
+/// within seconds, and read(2) sees it already. A mapping's memory, as the kernel hands it back, doesn't say which file
+/// it holds, so this syncs every mount; on one, fsd's sync of a file is already a sync of everything mapped.
 fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R {
     const MS_ASYNC: u64 = 1;
     const MS_INVALIDATE: u64 = 2;
@@ -350,17 +353,14 @@ fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R {
         .ok_or(ENOMEM)?
         & !4095;
     let mut at = addr;
-    let mut last: Option<Arc<crate::memory::Memory>> = None;
+    let mut shared = false;
     while at < end {
-        let (memory, _, _, rest) = p.aspace.lookup_mapping(at).ok_or(ENOMEM)?;
+        let (_, _, mapping, rest) = p.aspace.lookup_mapping(at).ok_or(ENOMEM)?;
         at = at.saturating_add(rest.max(4096));
-        if flags & MS_SYNC == 0 || last.as_ref().is_some_and(|m| Arc::ptr_eq(m, &memory)) {
-            continue;
-        }
-        if let Some(file) = memory.file() {
-            file.sync()?;
-        }
-        last = Some(memory);
+        shared |= mapping & crate::paging::FORK_SHARED != 0;
+    }
+    if shared && flags & MS_SYNC != 0 {
+        vfs::sync_mounts()?;
     }
     Ok(0)
 }

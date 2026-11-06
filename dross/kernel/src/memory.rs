@@ -212,6 +212,7 @@ fn allocate(pages: usize, align: u64, ceiling: u64) -> Option<u64> {
 }
 
 fn reclaim_memory() -> bool {
+    crate::heap::drain_classes();
     let reclaimed = crate::ipc::collect_cycles() != 0;
     reclaimed
 }

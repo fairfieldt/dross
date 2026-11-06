@@ -431,7 +431,7 @@ pub fn adapter(
     }
     if matches!(
         number,
-        wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH
+        wire::NET_REGISTER | wire::MOUNT | wire::IMAGE | wire::PUBLISH | wire::UNMOUNT
     ) {
         let system = SYSTEM.lock().clone().ok_or(Error::AccessDenied)?;
         handles.push(Entry::with_rights(
@@ -454,6 +454,13 @@ pub fn adapter_status(reply: &Message) -> Result<i64, dross_abi::Error> {
             .try_into()
             .map_err(|_| dross_abi::Error::InvalidArgs)?,
     ))
+}
+/// Before the machine resets: the Unix server's disks finish, so nothing needs replaying at the next boot. An adapter
+/// call is bounded, so a server or a disk that doesn't answer leaves what a power cut leaves.
+pub fn unmount() {
+    if let Some(endpoint) = service() {
+        let _ = adapter(&endpoint, wire::UNMOUNT, [0; 6], &[], Vec::new());
+    }
 }
 pub fn register(
     endpoint: Arc<ChannelEnd>,

@@ -180,6 +180,7 @@ ui-native/test-qemu.py --apps   # terminal, Notepad and the launcher; set OSCAR_
 ui-native/test-qemu.py --scrawl  # Scrawl: types, formats, uses the menus and saves
 ui-native/test-qemu.py --chat-network  # the chat window against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the terminal
+ui-native/test-qemu.py --selfhost  # Builds Notepad in the terminal on dross and opens what it built; see linux/selfhost
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
 ui-native/test-qemu.py --webb3  # native webb3 against a fake server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --webb3-tls  # the same over TLS; also needs openssl
@@ -247,6 +248,16 @@ Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remem
 
 A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. A change to the window protocol
 changes `VERSION`: run `--system` for the new one, and the window server and programs change together at the reboot.
+
+A root with Rust on it (`../linux/selfhost`) can build a program on the machine, in the terminal, and ship it to itself:
+
+```sh
+cargo build --release --offline -p oscar-notepad --features app --target x86_64-unknown-none
+cp target/x86_64-unknown-none/release/oscar-notepad /oscar/bin/VERSION/mine
+echo 'mine mine native 560x420 files Mine' >> /oscar/apps.conf
+```
+
+Then Cmd+Space, `mine`, Enter. What it reaches is what its line says, and `grant/PROGRAM/NAME` goes by the name it has there.
 
 SSH starts before the desktop, so a desktop that won't come up can still be fixed by shipping again. To add a machine, write its
 `oscar/boot-NAME.conf` and `oscar/desktop-NAME.conf`. Its `/oscar` must be in place before it boots this image.

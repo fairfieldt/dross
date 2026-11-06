@@ -177,8 +177,8 @@ const EVENTFD_MAX: u64 = u64::MAX - 1;
 pub struct File {
     pub kind: Kind,
     pub(super) pos: Mutex<u64>,
-    /// In a directory, the position and name after which reading goes on.
-    pub(super) dir_cursor: Mutex<Option<(u64, String)>>,
+    /// An open directory's scan: each name, and its node if that isn't in the tree.
+    pub(super) listing: Mutex<Vec<(String, Option<Arc<super::unix::vfs::Node>>)>>,
     /// An open FIFO's place on its pipe.
     pub(super) fifo: Mutex<Option<super::unix::fifo::Hold>>,
     pub flags: AtomicU32,
@@ -219,7 +219,7 @@ impl File {
         Arc::new(File {
             kind,
             pos: Mutex::new(0),
-            dir_cursor: Mutex::new(None),
+            listing: Mutex::new(Vec::new()),
             fifo: Mutex::new(None),
             flags: AtomicU32::new(flags),
             memory_rights,
@@ -464,7 +464,7 @@ impl File {
                 let _position = self.position_guard()?;
                 let offset = at.unwrap_or(*self.pos.lock());
                 let out = if let Some(fd) = self.mounted() {
-                    fd.read(offset, buf_len)?
+                    fd.read_along(offset, buf_len, || node.mapped_writable(), |need| node.mapped(&fd, need, false).ok())?
                 } else if let Some(m) = self.remote_content()? {
                     let n = (buf_len.min(1 << 20) as u64).min(node.len().saturating_sub(offset))
                         as usize;
@@ -1229,7 +1229,10 @@ pub fn syscall(p: &Arc<Process>, n: u64, a: [u64; 6]) -> R {
         8 => {
             let f = files.get(fd)?;
             let _position = f.position_guard()?;
-            f.refresh()?;
+            // Only the end needs the server: a linker seeks before most of its reads.
+            if a[2] == 2 {
+                f.refresh()?;
+            }
             let size = match &f.kind {
                 Kind::Node(node) => node.len() as i64,
                 Kind::Data(d) => d.len() as i64,

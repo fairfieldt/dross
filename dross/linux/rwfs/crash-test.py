@@ -135,7 +135,7 @@ def fsck(image):
     """Independent replay, then a read-only check. Returns what is wrong."""
     env = dict(os.environ, LC_ALL='C')
     for args in (['-E', 'journal_only', '-y'], ['-fn']):
-        r = subprocess.run([sbin / 'e2fsck', *args, str(image)], text=True, capture_output=True, env=env)
+        r = subprocess.run([sbin / 'e2fsck', *args, str(image)], text=True, errors='replace', capture_output=True, env=env)
         out = r.stdout + r.stderr
         for b in BAD:
             if b.lower() in out.lower():
@@ -153,7 +153,7 @@ def check_image(image, model, work, subdir='w'):
         return [problem], {}
     dump = Path(tempfile.mkdtemp(dir=work))
     try:
-        r = subprocess.run([sbin / 'debugfs', '-R', f'rdump /{subdir} {dump}', str(image)], text=True, capture_output=True)
+        r = subprocess.run([sbin / 'debugfs', '-R', f'rdump /{subdir} {dump}', str(image)], text=True, errors='replace', capture_output=True)
         root = dump / subdir
         if not root.exists():
             root.mkdir()
@@ -163,7 +163,8 @@ def check_image(image, model, work, subdir='w'):
 
 
 def clone(source, dest):
-    subprocess.run(['cp', '-c', str(source), str(dest)], check=True)
+    # APFS's clone, or Linux's where the filesystem has one.
+    subprocess.run(['cp', '-c' if sys.platform == 'darwin' else '--reflink=auto', str(source), str(dest)], check=True)
 
 
 def subset(rng, pending, mode):
@@ -182,7 +183,7 @@ REPLAYS = {}
 
 
 def transactions_to_replay(image):
-    r = subprocess.run([sbin / 'debugfs', '-R', 'logdump', str(image)], text=True, capture_output=True)
+    r = subprocess.run([sbin / 'debugfs', '-R', 'logdump', str(image)], text=True, errors='replace', capture_output=True)
     return r.stdout.count('(commit block)')
 
 
@@ -328,6 +329,9 @@ class Worker:
                     f.flush()
                     tail.append(line)
                     del tail[:-40]
+                    # The kill cut it short, so it says nothing: a number in it may be missing its last digits.
+                    if not line.endswith('\n'):
+                        break
                     line = line.rstrip()
                     if 'CW ' in line:
                         log.add(nbddisk.LOG_LINE, 0, line.encode())
@@ -392,14 +396,14 @@ class Worker:
             recovered_copy.unlink()
         if clean:
             # A clean reboot leaves nothing to replay, with nothing unflushed.
-            header = subprocess.run([sbin / 'dumpe2fs', '-h', str(self.image)], capture_output=True, text=True).stdout
+            header = subprocess.run([sbin / 'dumpe2fs', '-h', str(self.image)], capture_output=True, text=True, errors='replace').stdout
             problem = None
             if pending:
                 problem = f'{pending} writes unflushed at the end'
             elif 'needs_recovery' in header or 'Filesystem state:         clean' not in header:
                 problem = 'not marked clean:\n' + header[:600]
             else:
-                r = subprocess.run([sbin / 'e2fsck', '-fn', str(self.image)], capture_output=True, text=True)
+                r = subprocess.run([sbin / 'e2fsck', '-fn', str(self.image)], capture_output=True, text=True, errors='replace')
                 if r.returncode and not (r.returncode == 4 and 'Optimize? no' in r.stdout):
                     problem = r.stdout
             if problem:
@@ -430,7 +434,13 @@ class Worker:
         return True
 
     def run(self):
-        env = dict(os.environ)
+        try:
+            self.run_iterations()
+        except Exception as e:
+            # A harness that stopped has tested nothing: it mustn't look like a run with no failures.
+            self.report('the harness stopped', [repr(e)])
+
+    def run_iterations(self):
         subprocess.run([sbin / 'mkfs.ext4', '-q', '-b', '4096', '-O', self.args.features, '-L', 'crash', str(self.image), f'{self.args.image_mib}M'], check=True)
         if self.args.linux_journal:
             # What a Linux mount leaves: a journal with 64-bit tags and version 3 checksums, which e2fsck checks on replay.
@@ -479,7 +489,7 @@ check crash-workload 0 /disk/w {'mmap' if mmap else ''} {f'ops={ops}' if ops els
     source = target / 'esp'
     shutil.copy(source / 'EFI/BOOT/BOOTX64.EFI', esp / 'EFI/BOOT/BOOTX64.EFI')
     shutil.copy(source / 'dross.elf', esp / 'dross.elf')
-    for m in ['init', 'pcid', 'usbd', 'fsd', 'crash-workload', 'init.conf']:
+    for m in ['init', 'pcid', 'serviced', 'unixd', 'usbd', 'fsd', 'crash-workload', 'init.conf']:
         shutil.copy(source / 'modules' / m, esp / 'modules' / m)
     return esp
 
@@ -534,7 +544,7 @@ def main():
     for w in workers:
         for f in w.failures:
             print(f)
-    sys.exit(1 if total['failures'] else 0)
+    sys.exit(1 if total['failures'] or total['kills'] != args.iterations * args.workers else 0)
 
 
 if __name__ == '__main__':
