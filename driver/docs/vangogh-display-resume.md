@@ -248,6 +248,18 @@ it runs this init there is not established. The IVHD flags (0xb0) rule out `HT_T
 the difference: all four are off under both. Linux's translated domain, ATS and its invalidation timeout are untested.
 The cost is no scanout from IOMMU-mapped GTT, because DML then sees `hostvm` off. gpud's scanout surfaces are in VRAM.
 
+Repeated real S3, with the session running: `results/deck-20261105-power/dc-m` passed 3 of 3 in one boot on the older
+kernel and `dc-q` passed 3 of 3 on the unixd kernel, each with the panel on in 104 ms at lane status 0x77, the same
+backlight duty, exact Vulkan pixels and no IOMMU faults. Six cycles bound the failure rate only loosely: below about
+40% at 95% confidence. Input after wake has not been checked.
+
+Throughput across S3 on the older kernel, same boot, `oscar-dpmcheck` frames (`dc-p`): 8845, 8830 and 8810 cold; 8812 at
+30 s after wake; 8782 and 8439 at about 6 min. The 8439 is unexplained. An idle `oscar-gpucyclecheck` lowers the figures
+by about 10% whether or not the machine has slept (`dc-m`, `dc-o`), so it must not run during a comparison.
+
+On the unixd kernel the same check gives 1018 to 1321 frames with no S3 and no Display Core (`main-cold`), and S3 was
+not compared there: `dc-q` gave 1263 to 1488 after wake, with the idle client gone by then.
+
 Limits: a takeover sets the ATOM accelerated-mode bit, which `dcn10_init_hw` reads as a reason to tear the mode down, so a later gpud in the same boot refuses to start
 Display Core. External DisplayPort is not handled.
 
