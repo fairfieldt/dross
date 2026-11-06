@@ -1,0 +1,18 @@
+[package]
+name = "rv-audio"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[[bin]]
+name = "rv-audio"
+test = false
+bench = false
+[dependencies]
+audiod = { path = "../audiod" }
+dross-rt = { path = "../rt", features = ["runtime"] }
+dross-abi = { path = "../../abi" }
+rv-storage = { path = "../rv-storage" }
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+rv-gpu = { path = "../rv-gpu" }
+pcid = { path = "../pcid" }
+audiod = { path = "../audiod", features = ["native"] }
