@@ -208,7 +208,7 @@ and semantics.
 | `Label` | Wraps or truncates; optional selection |
 | `Image`, `Icon` | Masks in theme colors; `mirrors` flag for directional icons |
 | `Button` | Default and cancel roles; Enter and Escape in dialogs |
-| `Checkbox` | Includes the mixed state |
+| `Checkbox` | Includes the mixed state; a detail line beneath the label |
 | `RadioGroup` | Arrow keys move within the group |
 | `TextField` | Single line; content type; secret variant |
 | `TextArea` | Multi-line; per-paragraph layout |
@@ -227,7 +227,7 @@ and semantics.
 | `FileDialog` | Choosing a file to open or to save to, in a window of its own. The program reads the directories |
 | `Dialog`, `Alert` | Modal to their parent window; standard button order |
 
-Not built yet: `Checkbox`, `RadioGroup`, `NumberField`, `Slider`, `ProgressBar`, `Image` and `Icon` as
+Not built yet: `RadioGroup`, `NumberField`, `Slider`, `ProgressBar`, `Image` and `Icon` as
 controls, `Dialog`, `Alert`, a `Grid` container, and a secret `TextField`. `TextArea` covers `TextField`
 and `TextArea`; `TabBar` and `Stack` cover `Tabs`; `Frame` covers `Group`. A toolbar is a `Row` of `ToolButton`s and `Separator`s with a rule below it, and a status bar a
 `Row` with a rule above it.
