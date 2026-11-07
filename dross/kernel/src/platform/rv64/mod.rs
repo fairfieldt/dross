@@ -70,6 +70,8 @@ _start:
     .word 0
     .option pop
 rv_start:
+    // As at rv_secondary: the boot hart ran firmware from these addresses too.
+    fence.i
     mv tp, zero
     csrci sstatus, 2
     li t0, 0x6000
