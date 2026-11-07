@@ -681,7 +681,7 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
         }
     }
     for (name, handle) in &b.handles {
-        if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
+        if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf") || *n == "en-words.txt") {
             seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());
         } else if name.starts_with("module/oscar-") && name != "module/oscar-launcher" {
             seed = seed.handle(name, sys::dup(*handle, delegated).unwrap());

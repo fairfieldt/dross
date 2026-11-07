@@ -80,6 +80,8 @@ def main():
     for name in NATIVE:
         modules[name] = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release' / name
     modules['oscar-python'] = ROOT / 'target/micropython/cargo/riscv64gc-unknown-none-elf/release/oscar-python'
+    # Scrawl's spelling.
+    modules['en-words.txt'] = ROOT / 'desktop/scrawl/data/en-words.txt'
     if os.environ.get('WEBB3_KEY'):
         modules['webb3-key'] = Path(os.environ['WEBB3_KEY'])
         modules['webb3-ca'] = ROOT / 'desktop/webb3/ca/roots.pem'
