@@ -2000,3 +2000,39 @@ fn pictures_of_the_message_box_and_new_task() {
         write_png(&mut ui, &format!("{tag}-new-task-held"));
     }
 }
+
+/// What's drawn at this place in the window.
+fn drawn(ui: &Ui<Headless>, rect: oscar_ui::Rect) -> Vec<u32> {
+    let width = ui.canvas().width() as usize;
+    let pixels = ui.canvas().pixels();
+    (rect.y as usize..rect.y as usize + rect.h as usize).flat_map(|y| pixels[y * width + rect.x as usize..y * width + rect.x as usize + rect.w as usize].to_vec()).collect()
+}
+
+#[test]
+fn a_message_being_written_comes_back_as_it_left() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists(vec![session("a", "idle")], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    let field = ui.find(Role::TextField, "Message").unwrap();
+    ui.focus(field.id);
+    ui.type_text("my words that I typed on one line in the input box");
+    pump(&mut ui, &mut app);
+    // With the keyboard elsewhere, so that no caret blinks.
+    ui.focus(app.list());
+    pump(&mut ui, &mut app);
+    let rect = ui.find(Role::TextField, "Message").unwrap().rect;
+    let before = drawn(&ui, rect);
+    for route in [Route::Inbox(None), Route::Webb(None), Route::Files(None), Route::Settings(None)] {
+        app.go(&mut ui, route);
+        pump(&mut ui, &mut app);
+        app.open_task(&mut ui, "a");
+        pump(&mut ui, &mut app);
+        ui.focus(app.list());
+        pump(&mut ui, &mut app);
+        let now = ui.find(Role::TextField, "Message").unwrap();
+        assert_eq!(now.value, "my words that I typed on one line in the input box");
+        assert_eq!(now.rect, rect);
+        assert!(drawn(&ui, rect) == before, "it comes back drawn as it left");
+    }
+}
