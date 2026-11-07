@@ -215,12 +215,17 @@ impl Display {
     /// What scanout holds, as hex: a pixel in each `step`, one log line per row so that nothing else in the log breaks a picture.
     fn print_shot(&self) {
         let step = if self.physical { 6 } else { 3 };
+        // The surface on screen: the GL compositor flips between two.
+        let base = match (&self._gpu, self.second) {
+            (Some(gpu), Some(second)) if gpu.showing_second_surface() => second,
+            _ => self.at,
+        };
         dross_rt::io::device_fence();
         println!("shot {} {}", self.width / step, self.height / step);
         for y in (0..self.height / step).map(|row| row * step) {
             let mut line = String::with_capacity(self.width as usize / 2 + 8);
             for x in (0..self.width / step).map(|column| column * step) {
-                let pixel = unsafe { ((self.at + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32).read_volatile() };
+                let pixel = unsafe { ((base + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32).read_volatile() };
                 for digit in [pixel >> 20 & 15, pixel >> 12 & 15, pixel >> 4 & 15] {
                     line.push(char::from_digit(digit, 16).unwrap());
                 }
