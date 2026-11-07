@@ -1,6 +1,6 @@
 [workspace]
-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "trash", "notepad", "scrawl", "image", "launcher", "webb3", "host", "native", "chat", "http", "tls", "gpu", "doom", "quake"]
-default-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "term", "trash", "notepad", "scrawl", "image", "launcher", "webb3", "host", "chat", "http", "tls", "quake"]
+members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "ui-native", "term", "trash", "notepad", "six", "scrawl", "image", "launcher", "webb3", "host", "native", "chat", "http", "tls", "gpu", "doom", "quake"]
+default-members = ["core", "text", "text-native", "msgc", "intl", "ui", "ui-gallery", "chat-window", "term", "trash", "notepad", "six", "scrawl", "image", "launcher", "webb3", "host", "chat", "http", "tls", "quake"]
 resolver = "2"
 
 [patch.crates-io]

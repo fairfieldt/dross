@@ -492,6 +492,19 @@ fn file_request(ordinal: u32, request: &[u8], fd: i32, writable: bool, mapped: &
             file_op(&truncate, fd, mapped)
         }
         file_ops::SYNC => file_op(&7u32.to_le_bytes(), fd, mapped),
+        file_ops::SET_PERMISSIONS => {
+            require_writable()?;
+            let bits = u32_at(request, 0)?;
+            if bits & !0o777 != 0 {
+                return Err(code::INVALID);
+            }
+            // Only regular files are opened here. Owner and group stay as they are.
+            let mut set = 5u32.to_le_bytes().to_vec();
+            set.extend_from_slice(&(S_IFREG | bits).to_le_bytes());
+            set.extend_from_slice(&u32::MAX.to_le_bytes());
+            set.extend_from_slice(&u32::MAX.to_le_bytes());
+            file_op(&set, fd, mapped)
+        }
         _ => Err(code::INVALID),
     }
 }

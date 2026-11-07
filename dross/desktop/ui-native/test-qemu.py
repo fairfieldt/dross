@@ -1561,6 +1561,76 @@ native fsd @disk=block @files=files %writable=1 %files-root=/home
     print('python: ok')
 
 
+def six():
+    """Six on a disk: opens files with Vim's keys, edits, saves and reopens, then the disk from outside. A script stays a script,
+    a file with CRLF line endings keeps them, and one with no last line ending stays that way."""
+    destination = desktop / 'target/ui-six'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-six', 'oscar-launcher']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in FONTS]
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        tree = Path(tree)
+        (tree / 'home').mkdir()
+        script = tree / 'home/run.sh'
+        script.write_bytes(b'#!/bin/sh\necho one\necho two\n')
+        script.chmod(0o755)
+        (tree / 'home/dos.txt').write_bytes(b'first\r\nsecond\r\nthird')
+        (tree / 'home/main.rs').write_bytes(b'// A comment.\nfn main() {\n    let x = "text";\n    println!("{x}");\n}\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-six-init.conf', '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    keys = ['pause', 'pause'] + typed_keys(':e main.rs\n') + ['pause', 'pause', 'shot-rust']
+    # A second tab holds the script. `G` and `o` add a line, Visual mode copies a word over another, and it's saved and read again.
+    keys += typed_keys(':tabnew run.sh\n') + ['pause', 'pause']
+    keys += typed_keys('Goecho three') + ['esc', 'pause', 'shot-insert']
+    keys += typed_keys('ggjwvey') + typed_keys('jwviw') + ['p', 'pause', 'shot-visual']
+    keys += typed_keys(':w\n') + ['pause', 'pause'] + typed_keys(':e!\n') + ['pause', 'pause', 'shot-reopened']
+    keys += typed_keys('Gyyp') + ['ctrl-a'] + typed_keys(':w\n') + ['pause', 'pause']
+    # With a CRLF file, the same keys, and `gt` to go back through the tabs.
+    keys += typed_keys('gt') + ['pause'] + typed_keys(':e dos.txt\n') + ['pause', 'pause']
+    keys += typed_keys('jA!') + ['esc'] + typed_keys(':w\n') + ['pause', 'pause', 'shot-dos']
+    # A file that isn't there yet, saved with Super-S.
+    keys += typed_keys(':tabnew new.txt\n') + ['pause', 'pause'] + typed_keys('ihello') + ['esc', 'meta_l-s', 'pause', 'pause', 'shot-saved']
+    log, status = boot_and_type(destination, disk, keys, ready='started oscar-six')
+    for name in ['windows', 'rust', 'insert', 'visual', 'reopened', 'dos', 'saved', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'oscar-six' in line or 'panic' in line:
+            print(line[:170])
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    cat = lambda name: subprocess.run([debugfs, '-R', f'cat /home/{name}', str(disk)], capture_output=True).stdout
+    mode = lambda name: re.search(r'Mode:\s+(\d+)', subprocess.run([debugfs, '-R', f'stat /home/{name}', str(disk)], capture_output=True, text=True).stdout)
+    print('run.sh', repr(cat('run.sh')), mode('run.sh') and mode('run.sh')[1])
+    print('dos.txt', repr(cat('dos.txt')))
+    print('new.txt', repr(cat('new.txt')), mode('new.txt') and mode('new.txt')[1])
+    wanted_script = b'#!/bin/sh\necho one\necho two\none three\none three\n'
+    if cat('run.sh') != wanted_script:
+        raise SystemExit(f'the script holds {cat("run.sh")!r}, not {wanted_script!r}; see {log}')
+    if not mode('run.sh') or mode('run.sh')[1] != '0755':
+        raise SystemExit(f'the script is mode {mode("run.sh")}; see {log}')
+    if cat('dos.txt') != b'first\r\nsecond!\r\nthird':
+        raise SystemExit(f'dos.txt holds {cat("dos.txt")!r}; see {log}')
+    if cat('new.txt') != b'hello\n' or not mode('new.txt') or mode('new.txt')[1] != '0644':
+        raise SystemExit(f'new.txt holds {cat("new.txt")!r}, mode {mode("new.txt")}; see {log}')
+    if 'panic' in text:
+        raise SystemExit(f'a panic; see {log}')
+    print('six: ok')
+
+
 def keyboard():
     """Typing through the USB seat on each layout, into the form's name field: Arabic with lam and alef from one key and a
     shortcut by where its Latin letter is, US dead keys with right Alt, the test composer, and a held key repeating."""
@@ -1620,6 +1690,8 @@ def keyboard():
 def main():
     if '--keyboard' in sys.argv:
         return keyboard()
+    if '--six' in sys.argv:
+        return six()
     if '--trash' in sys.argv:
         return trash()
     if '--python' in sys.argv:

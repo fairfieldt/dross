@@ -76,6 +76,14 @@ const ENTRIES: &[Entry] = &[
         services: &[FILES],
     },
     Entry {
+        command: "six",
+        module: "module/oscar-six",
+        name: m::six,
+        size: (900, 640),
+        environment: Environment::Native,
+        services: &[FILES],
+    },
+    Entry {
         command: "scrawl",
         module: "module/oscar-scrawl",
         name: m::scrawl,
