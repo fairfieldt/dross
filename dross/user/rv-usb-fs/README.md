@@ -15,7 +15,7 @@ present record before launching fsd. Every record is validated before any write.
 The whole sparse fixture still represents 16 MiB; old USB bytes cannot leak
 through omitted zero blocks.
 
-The supervisor creates a 128 MiB account and launches the compact RV64 fsd and
+The supervisor creates a 1 GiB account and launches the compact RV64 fsd and
 rv-file-probe images through `rv_storage::probe::FileProbe`. It continues polling
 USB and servicing the block channel during mount, marker-file read and child
 shutdown. On failure it can close block/control peers to wake a blocked fsd RPC.

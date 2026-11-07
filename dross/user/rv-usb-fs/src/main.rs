@@ -60,7 +60,8 @@ fn install(usb: &mut UsbHost) -> Result<(),()> {
     Ok(())
 }
 fn probe(usb: &mut UsbHost, system: Handle) -> Result<(),()> {
-    let account: OwnedHandle = unsafe { OwnedHandle::from_raw(sys::account_create(system,128<<20).map_err(|_|())?) };
+    // Room for fsd's caches at their size on this board: 1/32 of its 16 GiB, plus the block cache.
+    let account: OwnedHandle = unsafe { OwnedHandle::from_raw(sys::account_create(system,1<<30).map_err(|_|())?) };
     let account_raw = account.as_handle().as_raw();
     let launched = FileProbe::launch(account_raw,FSD,CLIENT,None);
     let mut success = true;
