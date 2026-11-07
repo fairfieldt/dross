@@ -1104,18 +1104,20 @@ impl Turns {
         frame: &mut Frame,
         server: &mut Server,
         present: impl FnOnce(&[u32]) -> Result<(), dross_rt::Error>,
-    ) -> Result<(), dross_rt::Error> {
+    ) -> Result<Turn, dross_rt::Error> {
+        let mut turn = Turn::default();
         let failed = |error: anyhow::Error| {
             eprintln!("windowd graphics: {error:#}");
             dross_rt::Error::NoResources
         };
         if !renderer.in_flight() {
             if !server.is_dirty() {
-                return Ok(());
+                return Ok(turn);
             }
             frame.reset();
             server.paint(frame).map_err(|_| dross_rt::Error::InvalidArgs)?;
             renderer.submit(frame).map_err(failed)?;
+            turn.took_scene = true;
         }
         match renderer.wait(TURN_WAIT_NS).map_err(failed)? {
             Progress::Late => {
@@ -1123,14 +1125,32 @@ impl Turns {
                     eprintln!("windowd graphics: frame late");
                     self.late_since = Some(Instant::now());
                 }
-                Ok(())
+                Ok(turn)
             }
             Progress::Done => {
                 if let Some(since) = self.late_since.take() {
                     eprintln!("windowd graphics: frame done after {} ms", since.elapsed().as_millis());
                 }
-                present(renderer.output())
+                present(renderer.output())?;
+                turn.showed_scene = true;
+                Ok(turn)
             }
+        }
+    }
+}
+/// What a turn did, for FrameDone: the display needs telling after `present` has let go of it.
+#[derive(Default)]
+pub struct Turn {
+    took_scene: bool,
+    showed_scene: bool,
+}
+impl Turn {
+    pub fn tell(self, display: &mut oscar_desktop_native::windowd::Display) {
+        if self.took_scene {
+            display.scene_taken();
+        }
+        if self.showed_scene {
+            display.scene_shown();
         }
     }
 }
