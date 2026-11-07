@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Fetches a Rust toolchain for musl and Alpine's C compiler and linker, pinned by packages.lock, into tars for linux/mkroot.py:
-target/selfhost/rust.tar and target/selfhost/alpine-cc.tar. Nothing fetched is run on this machine.
+"""Fetches a Rust toolchain for musl, Alpine's C compiler, make and git, and crates.io programs with what they depend on, all
+pinned by packages.lock, for linux/mkroot.py: target/selfhost/rust.tar, alpine-cc.tar and cli/. Nothing fetched is run on this
+machine: cargo only copies the crates' sources, and runs from elsewhere so that it reads none of their configuration.
 
   usage: linux/selfhost/fetch.py [--relock]      --relock resolves the packages again and rewrites the lock"""
-import argparse, hashlib, json, re, tarfile, urllib.request
+import argparse, hashlib, json, re, shutil, subprocess, tarfile, urllib.request
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -16,7 +17,9 @@ RUST_COMPONENTS = [('rustc', 'x86_64-unknown-linux-musl', 'rustc'), ('cargo', 'x
                    ('rust-std', 'x86_64-unknown-none', 'rust-std-x86_64-unknown-none')]
 RUST_SKIP = ('share/doc', 'share/man', 'share/zsh', 'etc/', 'libexec/cargo-credential')
 MIRROR = 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64'
-WANTED = ['gcc', 'binutils', 'musl-dev']
+WANTED = ['gcc', 'binutils', 'musl-dev', 'linux-headers', 'make', 'git', 'bzip2']
+# Built in the guest by tests/cli.sh, under /cli. Each crate's own Cargo.lock pins what it depends on.
+CRATES = [('ripgrep', '15.2.0'), ('fd-find', '10.5.1'), ('hyperfine', '2.0.0')]
 # Provided by what the root already has.
 ALREADY = {'musl'}
 
@@ -94,6 +97,30 @@ def pack_alpine(apks, lock, new_lock):
                     packed.addfile(member, data)
 
 
+def pack_crates(lock, new_lock):
+    tree = out / 'cli/cli'
+    tree.mkdir(parents=True, exist_ok=True)
+    crates = out / 'crates'
+    crates.mkdir(exist_ok=True)
+    for name, version in CRATES:
+        base = f'{name}-{version}'
+        file = fetch(f'https://static.crates.io/crates/{name}/{base}.crate', crates / f'{base}.crate', lock, new_lock)
+        to = tree / base
+        if (to / 'vendor').exists():
+            continue
+        shutil.rmtree(to, ignore_errors=True)
+        with tarfile.open(file, 'r:gz') as tar:
+            tar.extractall(tree, filter='data')
+        # target/ is under this repository's workspace, and cargo would take the crate for a member of it.
+        with open(to / 'Cargo.toml', 'a') as file:
+            file.write('\n[workspace]\n')
+        config = subprocess.run(['cargo', 'vendor', '--locked', '--versioned-dirs', '--manifest-path', to / 'Cargo.toml', to / 'vendor'],
+                                cwd=out, capture_output=True, text=True, check=True).stdout
+        (to / '.cargo').mkdir(exist_ok=True)
+        with open(to / '.cargo/config.toml', 'a') as file:
+            file.write('\n' + config.replace(str(to / 'vendor'), 'vendor'))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--relock', action='store_true')
@@ -104,6 +131,7 @@ def main():
     new_lock = {}
     pack_rust(lock, new_lock)
     pack_alpine(apks, lock, new_lock)
+    pack_crates(lock, new_lock)
     if new_lock != lock:
         lock_file.write_text(json.dumps(new_lock, indent=1, sort_keys=True) + '\n')
     print(f'{out}: {len(new_lock)} packages')

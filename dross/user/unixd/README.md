@@ -100,8 +100,8 @@ A call that needs fsd also wakes it and waits, which took 89 us against 4 us und
 what can be answered here is: lseek needs the
 file's size only from the end, and small reads share the 32 KiB one of them brought, until the file changes. Past a few
 reads outside that, the file's memory answers them, shared by all programs reading it (`OpenFile::read_along`). This
-relies on all changes passing through this server: a native program with a file capability writing to a file a Linux
-program has open wouldn't be seen. A file ever mapped writable, whose memory can change at any time, always asks.
+relies on this server seeing all changes: fsd counts those native programs make, in a page it shares, read at each use. A
+file ever mapped writable, whose memory can change at any time, always asks.
 
 ## Validation
 

@@ -23,16 +23,27 @@ pub struct Mount {
     /// since is still true, and needn't wait behind a program's large read to be asked again.
     changes: Arc<AtomicU64>,
     contents: Arc<Contents>,
+    asked_native: core::sync::atomic::AtomicBool,
 }
 /// Goes up after anything that may have changed a file's bytes: its inode's count (some share one), or for a change
 /// that doesn't say which, all of them.
 struct Contents {
     any: AtomicU64,
     inode: [AtomicU64; 64],
+    /// The server's count of what native programs changed, a page it updates (null until it has been asked for it).
+    native: core::sync::atomic::AtomicPtr<AtomicU64>,
 }
 impl Contents {
     fn of(&self, inode: u64) -> u64 {
-        self.any.load(Ordering::Acquire).wrapping_add(self.inode[inode as usize % 64].load(Ordering::Acquire))
+        self.any
+            .load(Ordering::Acquire)
+            .wrapping_add(self.inode[inode as usize % 64].load(Ordering::Acquire))
+            .wrapping_add(self.native())
+    }
+    fn native(&self) -> u64 {
+        let page = self.native.load(Ordering::Acquire);
+        // SAFETY: a mapping that stays for the life of this server, of a page holding this count.
+        if page.is_null() { 0 } else { unsafe { (*page).load(Ordering::Acquire) } }
     }
     fn changed(&self, inode: u64) {
         let count = if inode == 0 { &self.any } else { &self.inode[inode as usize % 64] };
@@ -385,7 +396,12 @@ impl Mount {
             busy: WaitCell::new(false),
             mode: core::sync::atomic::AtomicU8::new(0),
             changes: Arc::new(AtomicU64::new(0)),
-            contents: Arc::new(Contents { any: AtomicU64::new(0), inode: [const { AtomicU64::new(0) }; 64] }),
+            contents: Arc::new(Contents {
+                any: AtomicU64::new(0),
+                inode: [const { AtomicU64::new(0) }; 64],
+                native: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            }),
+            asked_native: core::sync::atomic::AtomicBool::new(false),
             views: Mutex::new(alloc::collections::BTreeMap::new()),
             mapped_writable: Mutex::new(alloc::collections::BTreeSet::new()),
         })
@@ -407,9 +423,28 @@ impl Mount {
         reply
     }
     pub fn changes(&self) -> u64 {
-        self.changes.load(Ordering::Acquire)
+        self.ask_native();
+        self.changes.load(Ordering::Acquire).wrapping_add(self.contents.native())
+    }
+    /// What native programs have changed so far.
+    pub fn native_changes(&self) -> u64 {
+        self.contents.native()
+    }
+    /// Once, the first time anything is about to be kept: a server without the page has no native programs to count.
+    fn ask_native(&self) {
+        if self.asked_native.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(reply) = self.rpc(20u32.to_le_bytes().to_vec()) else { return };
+        let Ok(memory) = memory_reply(reply) else { return };
+        let Ok(handle) = memory.handle() else { return };
+        // Stays mapped for the life of this server, which may read it after the mount has gone.
+        if let Ok(at) = dross_rt::sys::vm_map(handle, 0, 4096, 0, dross_abi::vm::READ) {
+            self.contents.native.store(at as *mut AtomicU64, Ordering::Release);
+        }
     }
     pub fn open_file(&self, path: &str, flags: u32) -> Result<Arc<OpenFile>, Errno> {
+        self.ask_native();
         let (endpoint, b) = ChannelEnd::try_pair().map_err(|_| 12)?;
         let mut req = 14u32.to_le_bytes().to_vec();
         req.extend_from_slice(&(flags & 3).to_le_bytes());

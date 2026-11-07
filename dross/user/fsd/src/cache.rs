@@ -9,8 +9,12 @@ use dross_rt::sys;
 /// Runs of this length are read and kept together, so small reads along a file share one command.
 pub const CHUNK: u64 = 64 << 10;
 const ARENA: u64 = 64 << 20;
-/// The most this holds, once read: nothing asks for it back. A kernel build reads 590 MiB (results/selfhost-perf/lad5).
-const BYTES: u64 = 1 << 30;
+/// The most this holds, once read: nothing asks for it back, so a share of the machine that a program won't miss.
+/// A kernel build reads 590 MiB (results/selfhost-perf/lad5), the toolchain's libraries most of it; results/selfhost-perf/cap
+/// has what less costs it.
+const MACHINE_SHARE: u64 = 32;
+const SMALLEST: u64 = 64 << 20;
+const LARGEST: u64 = 1 << 30;
 const NONE: u32 = u32::MAX;
 
 struct Slot {
@@ -30,7 +34,7 @@ pub struct Cache {
 
 impl Cache {
     pub fn new() -> Cache {
-        let capacity = (BYTES / CHUNK) as usize;
+        let capacity = ((sys::memory_total() / MACHINE_SHARE).clamp(SMALLEST, LARGEST) / CHUNK) as usize;
         Cache {
             buckets: alloc::vec![NONE; (capacity * 2).next_power_of_two()],
             slots: Vec::new(),

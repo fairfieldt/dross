@@ -163,12 +163,14 @@ separate exclusive framebuffer/input handoff before hardware use.
   rename, symlinks, working directories, mode/ownership checks and timestamps.
   Eight MiB per file, 24 MiB total live file contents, 4096 namespace entries.
   File descriptions survive unlink. This is volatile storage, not a disk port.
+* Named pipes: `mknod` and `mknodat` make FIFOs and regular files, on a disk or in the RAM tree, and no other kind. A FIFO opens
+  for reading or for writing, blocking for the other side unless `O_NONBLOCK`, and not for both at once.
 * fcntl byte-range locks (`F_GETLK`, `F_SETLK`, `F_SETLKW`, and the `F_OFD_` forms), in unixd, on any file: a
   process's go when it closes any descriptor of the file or ends, an open file description's with its last close. A
   blocking request is refused with EDEADLK if it would close a cycle of processes. `flock` is separate, as on Linux.
 * `/proc`: `meminfo`, `stat`, `uptime`, `cpuinfo`, `mounts`, `loadavg` (always zero: nothing samples it), and per
   process `stat`, `status`, `cmdline`, `comm`, `statm`, `exe`, `cwd`, native services included, each made as it is
-  opened. CPU time counts as user time: there is no split. Not a complete `/proc`.
+  opened. CPU time counts as user time: there is no split, here or in `wait4` and `getrusage`. Not a complete `/proc`.
 * Real UID/GID changes and privilege-drop checks replace success stubs for this
   personality. Set-id executable transitions, chroot, full
   Linux filesystem semantics and all BusyBox applet behaviors are not provided.

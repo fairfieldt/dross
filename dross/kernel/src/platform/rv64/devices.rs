@@ -60,9 +60,10 @@ fn grant(
 fn pcie_bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
     let mut text = String::from("platform none\n");
     let mut handles = Vec::new();
-    let Some(host) = fdt.find_compatible(&["sifive,fu740-pcie"]) else {
+    let Some(host) = fdt.find_compatible(&["sifive,fu740-pcie", "pci-host-ecam-generic"]) else {
         return Message::new(text.into_bytes(), handles);
     };
+    let ecam = host.compatible().is_some_and(|c| c.all().any(|name| name == "pci-host-ecam-generic"));
     if host
         .property("status")
         .and_then(|p| p.as_str())
@@ -72,13 +73,15 @@ fn pcie_bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
     }
     let prepare = || -> Option<(String, Vec<Entry>)> {
         let regs = host.reg()?.collect::<Vec<_>>();
-        if regs.len() != 3 || regs[0].size? < 0x400000 || regs[1].size? < 0x10000 {
-            return None;
-        }
-        // FU740 binding: dbi, config, mgmt. Only DBI/iATU and one config
-        // aperture are delegated initially; reset/PHY/clock registers stay out.
-        if host.property("reg-names")?.value != b"dbi\0config\0mgmt\0" {
-            return None;
+        if !ecam {
+            if regs.len() != 3 || regs[0].size? < 0x400000 || regs[1].size? < 0x10000 {
+                return None;
+            }
+            // FU740 binding: dbi, config, mgmt. Only DBI/iATU and one config
+            // aperture are delegated initially; reset/PHY/clock registers stay out.
+            if host.property("reg-names")?.value != b"dbi\0config\0mgmt\0" {
+                return None;
+            }
         }
         let ranges = host.property("ranges")?.value;
         if ranges.len() % 28 != 0 || ranges.len() / 28 > 8 {
@@ -105,22 +108,27 @@ fn pcie_bootstrap(fdt: &fdt::Fdt<'_>) -> Message {
             }
             parsed.push((bus, cpu, size));
         }
-        let mut text = String::from("platform fu740-pcie\n");
+        let mut text = String::from(if ecam { "platform pci-ecam\n" } else { "platform fu740-pcie\n" });
         let mut handles = Vec::new();
-        grant(
-            &mut text,
-            &mut handles,
-            "dbi",
-            regs[0].starting_address as u64,
-            0x400000,
-        )?;
-        grant(
-            &mut text,
-            &mut handles,
-            "config",
-            regs[1].starting_address as u64,
-            0x10000,
-        )?;
+        if ecam {
+            // QEMU virt's host: configuration space and windows, which nothing has assigned yet.
+            grant(&mut text, &mut handles, "ecam", regs.first()?.starting_address as u64, regs[0].size? as u64)?;
+        } else {
+            grant(
+                &mut text,
+                &mut handles,
+                "dbi",
+                regs[0].starting_address as u64,
+                0x400000,
+            )?;
+            grant(
+                &mut text,
+                &mut handles,
+                "config",
+                regs[1].starting_address as u64,
+                0x10000,
+            )?;
+        }
         for (i, (bus, cpu, size)) in parsed.iter().enumerate() {
             grant(&mut text, &mut handles, &format!("window/{i}"), *cpu, *size)?;
             text.push_str(&format!("bus-window/{i} {bus:#x}\n"));
