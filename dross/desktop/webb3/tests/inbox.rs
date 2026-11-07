@@ -2870,3 +2870,16 @@ fn what_was_sent_to_the_task_goes_from_the_draft_even_if_the_user_has_left() {
     app.finish();
     assert!(!stored(&files).contains("Left, I"), "{}", stored(&files));
 }
+
+#[test]
+fn the_page_stays_scrolled_where_it_was_when_it_closes() {
+    let (mut ui, mut app) = opened_in("en", WIDTH, 420);
+    app.news(&mut ui, lists_with(vec![their_task()], vec![question()], vec![], vec![]));
+    app.go(&mut ui, Route::Inbox(Some("q".into())));
+    pump(&mut ui, &mut app);
+    type_into(&mut ui, &mut app, "Your answer", "Because");
+    let before = control(&mut ui, Role::TextField, "Your answer").rect;
+    app.news(&mut ui, lists_with(vec![their_task()], vec![], vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert_eq!(control(&mut ui, Role::TextField, "Your answer").rect.y, before.y);
+}
