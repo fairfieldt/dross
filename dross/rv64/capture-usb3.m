@@ -1,7 +1,8 @@
 // Capture only the explicitly authorized USB3 Digital Audio device. Never query
 // the device list or a default input. Build on macOS:
-// clang -O2 -framework CoreAudio -framework CoreFoundation capture-usb3.c -o capture-usb3
+// clang -O2 -framework CoreAudio -framework CoreFoundation -framework AVFoundation capture-usb3.m -o capture-usb3
 #include <CoreAudio/CoreAudio.h>
+#import <AVFoundation/AVFoundation.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,7 +74,12 @@ int main(int argc, char **argv) {
     if (!check && argc != 3) { fputs("usage: capture-usb3 --check | SECONDS PREFIX\n", stderr); return 2; }
     AudioDeviceID id = target();
     if (id == kAudioObjectUnknown) { fputs("USB3 Digital Audio unavailable\n", stderr); return 1; }
-    if (check) { puts("USB3 Digital Audio resolved; no input opened"); return 0; }
+    AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    fprintf(stderr, "audio authorization %ld (3=authorized); USB3 Digital Audio resolved\n", (long)auth);
+    if (check) { puts("no input opened"); return 0; }
+    if (auth != AVAuthorizationStatusAuthorized) {
+        fputs("audio capture permission required\n", stderr); return 1;
+    }
     char *end; double seconds = strtod(argv[1], &end);
     if (*end || seconds < 1 || seconds > MAX_SECONDS - 1) return 2;
     AudioObjectPropertyAddress p = {kAudioDevicePropertyStreamFormat,
@@ -92,16 +98,19 @@ int main(int argc, char **argv) {
     FILE *times = fopen(path, "wx");
     if (!times) { perror(path); fclose(raw); return 1; }
     mach_timebase_info(&tb);
+    alarm(15); // Bound any CoreAudio registration/stop failure.
     AudioDeviceIOProcID proc;
     OSStatus status = AudioDeviceCreateIOProcID(id, input, NULL, &proc);
     if (status) { fprintf(stderr, "create target IOProc: %d\n", status); return 1; }
     status = AudioDeviceStart(id, proc);
     if (!status) {
+        alarm((unsigned)seconds + 5);
         fputs("capturing USB3 Digital Audio\n", stderr);
         usleep((useconds_t)(seconds * 1000000));
         status = AudioDeviceStop(id, proc);
     }
     AudioDeviceDestroyIOProcID(id, proc);
+    alarm(0);
     fwrite(samples, 8, used, raw);
     for (unsigned i = 0; i < count; i++)
         fprintf(times, "%u %.0f %llu\n", rows[i].frames, rows[i].sample_time, rows[i].ns);
