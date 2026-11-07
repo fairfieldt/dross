@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 /// How long after its last progress a ring is reported, in ms. The first is before anything gives up.
 const REPORTS_MS: [u64; 4] = [300, 2_000, 10_000, 60_000];
+/// From this report a ring counts as stalled, not slow: longer than any job should run, and a client's wait then fails.
+const STALLED_REPORT: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Note {
@@ -45,6 +47,11 @@ impl Watch {
             return Some(Note::Stalled(elapsed));
         }
         None
+    }
+
+    /// Whether this ring has gone so long without progress that it counts as stalled. Progress clears this.
+    pub fn stalled(&self, ring: i32) -> bool {
+        self.rings.get(&ring).is_some_and(|state| state.reports > STALLED_REPORT)
     }
 }
 
@@ -98,6 +105,33 @@ mod tests {
         assert_eq!(w.observe(1, 250, 6, 9), None);
         assert_eq!(w.observe(1, 500, 6, 9), None);
         assert_eq!(w.observe(1, 550, 6, 9), Some(Note::Stalled(300)));
+    }
+
+    #[test]
+    fn a_ring_stalls_at_ten_seconds_and_progress_clears_it() {
+        let mut w = Watch::default();
+        w.observe(1, 0, 5, 6);
+        w.observe(1, 300, 5, 6);
+        w.observe(1, 2_000, 5, 6);
+        assert!(!w.stalled(1));
+        w.observe(1, 9_999, 5, 6);
+        assert!(!w.stalled(1));
+        w.observe(1, 10_000, 5, 6);
+        assert!(w.stalled(1));
+        assert!(!w.stalled(2));
+        w.observe(1, 10_050, 6, 7);
+        assert!(!w.stalled(1));
+    }
+
+    #[test]
+    fn a_long_job_that_ends_never_counts_as_stalled() {
+        let mut w = Watch::default();
+        w.observe(1, 0, 5, 6);
+        w.observe(1, 300, 5, 6);
+        w.observe(1, 2_000, 5, 6);
+        assert!(!w.stalled(1));
+        w.observe(1, 2_050, 6, 6);
+        assert!(!w.stalled(1));
     }
 
     #[test]

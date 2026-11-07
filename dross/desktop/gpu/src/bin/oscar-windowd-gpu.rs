@@ -1,8 +1,8 @@
 //! Linux-compat windowd adapter using native OSCR channels and Vulkan/RADV.
 //! A supplied scanout capability imports native staging memory and page-flips;
 //! otherwise completed graphics copy to the firmware framebuffer.
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
-use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS};
+use dross_rt::{Handle, bootstrap::Bootstrap, sys};
+use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS, Turns};
 #[path = "../power.rs"]
 mod power;
 fn main() {
@@ -51,19 +51,16 @@ fn main() {
     }
     let mut frame = Frame::new(logical_width, logical_height).expect("frame");
     // Windows are textures here, not the native runtime's fixed heap.
-    let code = oscar_desktop_native::windowd::run_with_dimensions(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
-        frame.reset();
-        server.paint(&mut frame).map_err(|_| Error::InvalidArgs)?;
-        let pixels = renderer.render(&frame).map_err(|e| {
-            eprintln!("windowd graphics: {e:#}");
-            Error::NoResources
-        })?;
-        if let Some(output) = &mut scanout {
-            output.present_ready()?;
-        } else {
-            display.present_pixels(pixels, width);
-        }
-        Ok(())
+    let mut turns = Turns::default();
+    let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, TOTAL_PIXELS, (logical_width, logical_height), |server, display| {
+        turns.run(&mut renderer, &mut frame, server, |pixels| {
+            if let Some(output) = &mut scanout {
+                output.present_ready()?;
+            } else {
+                display.present_pixels(pixels, width);
+            }
+            Ok(())
+        })
     });
     if let Some(output) = &scanout {
         eprintln!(
@@ -71,6 +68,8 @@ fn main() {
             output.index, output.frame, output.presents
         );
     }
+    // What's in flight is left to finish, briefly: a renderer dropped with it keeps all it may touch until exit.
+    let _ = renderer.drain();
     drop(renderer);
     if let Some(output) = &mut scanout {
         if let Err(error) = output.release() {

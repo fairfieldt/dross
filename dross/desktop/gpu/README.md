@@ -70,8 +70,8 @@ the public gpud render socket has no display operations. Windowd imports the
 server’s staging Memory into Vulkan. A completed graphics fence precedes the
 SDMA copy into alternating VRAM surfaces. Each flip clears the old page-flip
 status, then must observe a fresh DCE6 page-flip event, the requested primary address, a cleared update-pending bit
-and an advancing CRTC frame counter before success. This observes vblank-latched completion; it is not a kernel
-interrupt subscription. Owner close restores the firmware plane before freeing surfaces.
+and an advancing CRTC frame counter before success. It looks once a millisecond, sleeping between. This observes
+vblank-latched completion; it is not a kernel interrupt subscription. Owner close restores the firmware plane before freeing surfaces.
 The original framebuffer stays reserved throughout. A kernel panic still draws
 into that original framebuffer; while another plane is scanned out, serial or
 network logs are needed until firmware ownership is restored or the machine
@@ -115,9 +115,12 @@ remain unmeasured. These checks do not establish a speedup or general recovery.
 ## Lifetime and bounded waits
 
 Rendering recording is bounded to 3 Mi words and 8192 draws per frame. A rendering
-submission has a 500 ms fence deadline and never waits on a client-owned GPU
-event. A failed fence poisons the renderer; it retains Vulkan objects and their
-dynamic library until process exit.
+submission never waits on a client-owned GPU event. The window server waits for a
+frame for 20 ms per turn of its loop. A frame that isn't done then is late: it stays
+in flight with everything the GPU may touch, nothing new is submitted, and the
+server goes back to its clients and input. Only a stalled GPU ends the server: gpud
+fails waits on a ring with no progress for 10 s, Vulkan reports that, and the renderer
+is poisoned. It retains Vulkan objects and their dynamic library until process exit.
 
 The updated gpud retirement path fixes the earlier unsafe `bo_free` behavior:
 a 500 ms timeout returns an error without freeing the BO, recycling its file
