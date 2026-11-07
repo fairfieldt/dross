@@ -23,6 +23,11 @@ pub fn preemption_window() {
     }
 }
 pub fn idle_wait() {
+    // A workaround, cause unknown. On the FU740 a hart's store has stopped for seconds, with interrupts off and
+    // every other hart here in wfi, until something woke one of them. Waking every 10 ms bounds that, at the cost
+    // of 100 wakes a second per idle hart. 4 stalls in 11 boots without, none in 15 with, boots alternating:
+    // results/rv64-gpu-20261106/stall2/{n,m}*.log.
+    crate::platform::arm_timer_by(crate::platform::ticks() + crate::time::ns_to_tsc(10_000_000));
     unsafe {
         asm!("csrsi sstatus, 2", "wfi", "csrci sstatus, 2");
     }
