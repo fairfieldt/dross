@@ -504,6 +504,7 @@ dependencies = [
  "dross-rt",
  "nvmed",
  "pcid",
+ "rv-gpu",
  "rv-storage",
 ]
 

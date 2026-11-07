@@ -438,7 +438,7 @@ impl Disk {
         self.check("read a whole window from block 0", got == 0 && same, got);
         let started = sys::clock();
         let mut completed = 0u64;
-        for index in 0..512u64 {
+        for index in 0..if self.blocks >= most as u64 { 512u64 } else { 0 } {
             let lba = index * most as u64 % (self.blocks - most as u64 + 1);
             let status = self.io(1, lba, most);
             if status != 0 { self.expect("sequential read", status, 0); break; }
