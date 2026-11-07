@@ -156,12 +156,15 @@ struct ext4_bcache {
  *              when no one references it.
  *  - BC_TMP: Buffer will be dropped once its refctr
  *            reaches zero.
+ *  - BC_VERIFIED: A block bitmap whose checksum has passed. Anything that
+ *                 fills the buffer again clears it: see ext4_block_get.
  */
 enum bcache_state_bits {
 	BC_UPTODATE,
 	BC_DIRTY,
 	BC_FLUSH,
-	BC_TMP
+	BC_TMP,
+	BC_VERIFIED
 };
 
 #define ext4_bcache_set_flag(buf, b)    \

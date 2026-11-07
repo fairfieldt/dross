@@ -219,8 +219,8 @@ int ext4_block_cache_shake(struct ext4_blockdev *bdev)
 	return r;
 }
 
-int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
-			  uint64_t lba)
+static int ext4_block_from_cache(struct ext4_blockdev *bdev, struct ext4_block *b,
+				 uint64_t lba)
 {
 	bool is_new;
 	int r;
@@ -250,10 +250,20 @@ int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
 	return EOK;
 }
 
+/* The caller will fill the block, whatever it held before: journal replay, or initializing a group. */
+int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
+			  uint64_t lba)
+{
+	int r = ext4_block_from_cache(bdev, b, lba);
+	if (r == EOK)
+		ext4_bcache_clear_flag(b->buf, BC_VERIFIED);
+	return r;
+}
+
 int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
 		   uint64_t lba)
 {
-	int r = ext4_block_get_noread(bdev, b, lba);
+	int r = ext4_block_from_cache(bdev, b, lba);
 	if (r != EOK)
 		return r;
 
@@ -263,6 +273,7 @@ int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
 		return EOK;
 	}
 
+	ext4_bcache_clear_flag(b->buf, BC_VERIFIED);
 	r = ext4_blocks_get_direct(bdev, b->data, lba, 1);
 	if (r != EOK) {
 		ext4_bcache_free(bdev->bc, b);

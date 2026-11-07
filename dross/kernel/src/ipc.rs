@@ -366,14 +366,16 @@ impl Drop for ChannelEnd {
     fn drop(&mut self) {
         // Messages still queued here go (with their handles) outside the lock.
         let graph = self.pair.caller.is_none().then(|| GRAPH.lock());
-        let left = self.pair.sides[self.side].with(|s| {
+        let (left, own_binding) = self.pair.sides[self.side].with(|s| {
             self.pair.closed[self.side].store(true, Ordering::Release);
             self.pair.signals[self.peer()].set(
                 dross_abi::event::PEER_CLOSED | dross_abi::event::WRITABLE,
                 dross_abi::event::PEER_CLOSED,
             );
-            core::mem::take(&mut s.queue)
+            // Nothing can reach this end now, and the peer may stay open for a long time.
+            (core::mem::take(&mut s.queue), s.bound.take())
         });
+        drop(own_binding);
         drop(graph);
         if left.iter().any(|m| m.handles.iter().any(traced)) {
             COLLECTION_REQUESTED.store(true, Ordering::Release);
