@@ -218,7 +218,7 @@ impl Control {
         &mut self,
         output: &mut Output,
         server: &mut Server,
-        display: &mut Display,
+        _display: &mut Display,
     ) -> Result<(), Error> {
         if self.flush()
             && let Some(channel) = self.channel
@@ -260,17 +260,10 @@ impl Control {
             let result = turns.run(renderer.as_mut().unwrap(), frame, server, |_| {
                 scanout.as_mut().unwrap().present_ready().map(|_| ())
             });
-            match result {
-                Ok(turn) => turn.tell(display),
-                Err(error) => {
-                    eprintln!("windowd power: render failed, resources retained: {error:?}");
-                    return Err(Error::NoResources);
-                }
+            if let Err(error) = result {
+                eprintln!("windowd power: render failed, resources retained: {error:?}");
+                return Err(Error::NoResources);
             }
-        } else {
-            // Nothing reaches the screen while paused, and clients keep running: see POWER.md.
-            display.scene_taken();
-            display.scene_shown();
         }
         Ok(())
     }

@@ -2,6 +2,8 @@
 extern crate alloc;
 #[cfg(target_arch="riscv64")]
 pub mod host;
+#[cfg(target_arch="riscv64")]
+pub mod service;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum BarError {Type,Unassigned,Size,Alignment}
 /// Decode a firmware-assigned memory BAR and its sizing masks without inventing
