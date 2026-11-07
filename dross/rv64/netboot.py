@@ -186,9 +186,7 @@ class Console:
             self.pending += data
             while b"\n" in self.pending:
                 line, _, self.pending = self.pending.partition(b"\n")
-                # ROM bytes stay in the transcript; keep the terminal readable.
-                if not re.search(rb"rv-gpu: ROM [0-9a-f]{6} ", line):
-                    print(line.decode(errors="replace").rstrip("\r"), flush=True)
+                print(line.decode(errors="replace").rstrip("\r"), flush=True)
                 if self.sent == 0 and b"rv-smoke: UART RX ready" in line:
                     self.write(b"Z")
                     self.sent = 1
