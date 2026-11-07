@@ -322,11 +322,22 @@ impl Notes {
             }
             News::Answer(Answer::NoteGone(path)) => {
                 if self.open.as_ref() == Some(path) {
-                    self.open = None;
-                    self.note = None;
-                    self.editing = None;
-                    shared.say(ui, m::notes_gone(path.as_str()));
-                    shared.close_detail(Route::Notes(None));
+                    // What's on the page stays, to read and to save, which makes it again.
+                    if self.drafts.find(path).is_some() || self.note.as_ref().is_some_and(|note| note.content.is_some()) {
+                        self.drafts.note_deleted(path);
+                        self.keep_draft(shared, path);
+                        if let Some(note) = &mut self.note {
+                            note.version = 0;
+                        }
+                        shared.say(ui, m::notes_deleted());
+                        self.render(ui, shared);
+                    } else {
+                        self.open = None;
+                        self.note = None;
+                        self.editing = None;
+                        shared.say(ui, m::notes_gone(path.as_str()));
+                        shared.close_detail(Route::Notes(None));
+                    }
                 }
             }
             News::ApiFailed { call: Api::Note(path), why, .. } => {

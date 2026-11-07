@@ -2036,3 +2036,74 @@ fn a_message_being_written_comes_back_as_it_left() {
         assert!(drawn(&ui, rect) == before, "it comes back drawn as it left");
     }
 }
+
+/// A task with a message being written in it, with the keyboard in it.
+fn writing_to_a_task(fields: Value) -> (Ui<Headless>, App, oscar_ui::AnyId) {
+    let (mut ui, mut app) = opened();
+    let row = fields.as_object().unwrap().iter().fold(session("a", "idle"), |mut row, (key, value)| {
+        row[key] = value.clone();
+        row
+    });
+    app.news(&mut ui, lists(vec![row], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    let field = ui.find(Role::TextField, "Message").unwrap().id;
+    ui.focus(field);
+    ui.type_text("half a thought");
+    pump(&mut ui, &mut app);
+    (ui, app, field)
+}
+fn the_message_is_still_there(ui: &mut Ui<Headless>, field: oscar_ui::AnyId) {
+    let shown = ui.find(Role::TextField, "Message").expect("the message box");
+    assert_eq!(shown.value, "half a thought");
+    assert_eq!(ui.describe().into_iter().find(|info| info.focused).map(|info| info.id), Some(field));
+}
+
+#[test]
+fn a_task_that_stops_taking_messages_keeps_what_is_being_written() {
+    let (mut ui, mut app, field) = writing_to_a_task(json!({}));
+    let mut row = session("a", "idle");
+    row["control"] = json!({"can": {}});
+    app.news(&mut ui, News::Session(Session::parse(&row).unwrap()));
+    pump(&mut ui, &mut app);
+    the_message_is_still_there(&mut ui, field);
+    assert!(!ui.find(Role::Button, "Send").unwrap().enabled, "it can't go");
+    press(&mut ui, Key::Enter);
+    let requests = pump(&mut ui, &mut app);
+    assert!(!requests.iter().any(|request| matches!(request, Request::Send { .. } | Request::SendMessage { .. })), "{requests:?}");
+    // And it's there to go when it can.
+    app.news(&mut ui, News::Session(Session::parse(&session("a", "idle")).unwrap()));
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::Button, "Send").unwrap().enabled);
+}
+
+#[test]
+fn a_task_with_nothing_being_written_has_no_box_when_it_cant_take_messages() {
+    let (mut ui, mut app) = opened();
+    let mut row = session("a", "idle");
+    row["control"] = json!({"can": {}});
+    app.news(&mut ui, lists(vec![row], vec![]));
+    app.open_task(&mut ui, "a");
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::TextField, "Message").is_none());
+}
+
+#[test]
+fn a_task_archived_elsewhere_keeps_what_is_being_written() {
+    let (mut ui, mut app, field) = writing_to_a_task(json!({}));
+    let mut row = session("a", "idle");
+    row["archived"] = json!(true);
+    app.news(&mut ui, News::Session(Session::parse(&row).unwrap()));
+    pump(&mut ui, &mut app);
+    the_message_is_still_there(&mut ui, field);
+    assert_eq!(app.route(), &Route::task("a"));
+}
+
+#[test]
+fn a_task_gone_from_the_lists_keeps_what_is_being_written() {
+    let (mut ui, mut app, field) = writing_to_a_task(json!({}));
+    app.news(&mut ui, lists(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    the_message_is_still_there(&mut ui, field);
+    assert_eq!(app.route(), &Route::task("a"));
+}

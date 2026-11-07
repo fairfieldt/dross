@@ -2548,6 +2548,33 @@ fn a_change_from_elsewhere_comes_in_without_losing_an_edited_prompt() {
 }
 
 #[test]
+fn a_to_do_closed_elsewhere_keeps_the_edited_prompt_and_the_keyboard() {
+    let (mut ui, mut app) = on_todo(todo());
+    click(&mut ui, "Edit");
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, " carefully");
+    pump(&mut ui, &mut app);
+    let editor = control(&mut ui, Role::TextField, "Prompt").id;
+    assert_eq!(focused(&mut ui).map(|info| info.id), Some(editor));
+    app.news(&mut ui, todo_news(with(todo(), json!({"status": "done", "updatedAt": 9}))));
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Prompt"), "Next step for To-do A7 carefully");
+    assert_eq!(focused(&mut ui).map(|info| info.role), Some(Role::TextField), "the keyboard stays in it");
+    assert!(has_label(&mut ui, "This To-do was closed. It can't be sent now."));
+    assert!(!enabled(&mut ui, Role::Button, "Send"));
+}
+
+#[test]
+fn a_to_do_closed_elsewhere_with_nothing_edited_just_shows_it_closed() {
+    let (mut ui, mut app) = on_todo(todo());
+    app.news(&mut ui, todo_news(with(todo(), json!({"status": "done", "updatedAt": 9}))));
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::TextField, "Prompt").is_none());
+    assert!(!has_label(&mut ui, "This To-do was closed. It can't be sent now."));
+    assert!(has_label(&mut ui, "Renew the certificate"), "the page stays");
+}
+
+#[test]
 fn a_change_to_another_to_do_only_changes_the_list() {
     let (mut ui, mut app) = on_todo(todo());
     app.news(&mut ui, News::Todo("other".into()));

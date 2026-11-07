@@ -230,6 +230,17 @@ impl Panel {
         ui.update(self.target, |label, _| label.set_message(target));
     }
 
+    /// Where the keyboard is in the prompt, if it's there.
+    pub(super) fn caret<B: Backend>(&self, ui: &Ui<B>) -> Option<core::ops::Range<usize>> {
+        ui.focus_within(self.editor).then(|| ui.get(self.editor).map(TextArea::selection)).flatten()
+    }
+
+    /// Puts the keyboard back there.
+    pub(super) fn take_caret<B: Backend>(&self, ui: &mut Ui<B>, at: core::ops::Range<usize>) {
+        ui.update(self.editor, |editor, cx| editor.select(cx, at));
+        ui.focus(self.editor);
+    }
+
     /// What it's for has closed. The prompt stays, to read and copy.
     pub(super) fn close<B: Backend>(&mut self, ui: &mut Ui<B>, runners: &Runners) {
         self.closed = true;

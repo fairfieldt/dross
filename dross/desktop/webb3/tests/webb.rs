@@ -1014,14 +1014,63 @@ fn a_new_notes_failure_says_why() {
 }
 
 #[test]
-fn a_note_that_has_gone_says_so_and_is_forgotten() {
+fn a_note_that_isnt_there_says_so_and_is_forgotten() {
+    let (mut ui, mut app) = notes_open();
+    notes_list(&mut ui, &mut app, vec![note("a.md", 3, None)]);
+    choose(&mut ui, &mut app, "a.md");
+    app.news(&mut ui, News::Answer(Answer::NoteGone("a.md".into())));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Notes(None));
+    assert!(has_label(&mut ui, "No note a.md."));
+}
+
+#[test]
+fn a_note_deleted_while_being_read_stays_to_read() {
     let (mut ui, mut app) = notes_open();
     a_note(&mut ui, &mut app);
     notes_list(&mut ui, &mut app, vec![note("b.md", 1, None)]);
     app.news(&mut ui, News::Answer(Answer::NoteGone("a.md".into())));
     pump(&mut ui, &mut app);
-    assert_eq!(app.route(), &Route::Notes(None));
-    assert!(has_label(&mut ui, "No note a.md."));
+    assert_eq!(app.route(), &Route::Notes(Some("a.md".into())), "the page stays");
+    assert!(page_text(&mut ui).contains("Some words"), "{}", page_text(&mut ui));
+    assert!(has_label(&mut ui, "This note was deleted. Saving makes it again."));
+}
+
+#[test]
+fn a_note_deleted_while_being_edited_keeps_the_words_and_the_keyboard() {
+    let (mut ui, mut app) = notes_open();
+    a_note(&mut ui, &mut app);
+    click(&mut ui, "Edit");
+    pump(&mut ui, &mut app);
+    let editor = ui.find(Role::TextField, "Note text").unwrap().id;
+    ui.focus(editor);
+    type_text(&mut ui, " and more");
+    pump(&mut ui, &mut app);
+    let typed = ui.find(Role::TextField, "Note text").unwrap().value;
+    notes_list(&mut ui, &mut app, vec![note("b.md", 1, None)]);
+    app.news(&mut ui, News::Answer(Answer::NoteGone("a.md".into())));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Notes(Some("a.md".into())), "the page stays");
+    assert_eq!(ui.find(Role::TextField, "Note text").unwrap().value, typed);
+    assert_eq!(ui.describe().into_iter().find(|info| info.focused).map(|info| info.id), Some(editor));
+    assert!(has_label(&mut ui, "This note was deleted. Saving makes it again."));
+    click(&mut ui, "Save");
+    let requests = pump(&mut ui, &mut app);
+    assert!(asked(&requests, Api::WriteNote { path: "a.md".into(), content: typed, version: 0 }), "it makes it again: {requests:?}");
+}
+
+#[test]
+fn a_note_deleted_while_being_read_can_be_made_again() {
+    let (mut ui, mut app) = notes_open();
+    a_note(&mut ui, &mut app);
+    notes_list(&mut ui, &mut app, vec![]);
+    app.news(&mut ui, News::Answer(Answer::NoteGone("a.md".into())));
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Edit");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Save");
+    let requests = pump(&mut ui, &mut app);
+    assert!(requests.iter().any(|request| matches!(request, Request::Api(Api::WriteNote { version: 0, .. }))), "{requests:?}");
 }
 
 #[test]

@@ -109,6 +109,12 @@ impl NoteDrafts {
     pub fn cancel(&mut self, path: &str) {
         self.drafts.remove(path);
     }
+    /// Its note has been deleted, so saving this makes it again.
+    pub fn note_deleted(&mut self, path: &str) {
+        if let Some(draft) = self.drafts.get_mut(path) {
+            draft.version = 0;
+        }
+    }
 }
 
 /// How long after looking an unrelated `session` event may look again, with no Webb session to go by. On the backend's

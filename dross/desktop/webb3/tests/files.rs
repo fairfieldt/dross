@@ -1689,3 +1689,14 @@ fn the_section_in_three_languages() {
         write_png(&ui, &format!("{locale}-small-saving"));
     }
 }
+
+#[test]
+fn a_file_gone_from_the_list_stays_open() {
+    let (mut ui, mut app, _) = page_of(row("f1", "report.pdf", json!({})));
+    app.news(&mut ui, News::File);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, listed(vec![], false, true));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Files(Some("f1".into())));
+    assert!(labeled(&mut ui, "report.pdf"));
+}
