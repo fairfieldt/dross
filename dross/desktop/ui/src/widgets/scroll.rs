@@ -1,5 +1,5 @@
 use crate::{
-    Anchor, Container, Cx, Dir, Handled, InputEvent, Key, PaintCx, Proposal, Rect, Role, Semantics, Size,
+    Anchor, Container, Cx, Dir, Event, Handled, InputEvent, Key, Mods, PaintCx, Proposal, Rect, Role, Semantics, Size,
     Widget,
 };
 use alloc::string::String;
@@ -22,8 +22,15 @@ pub struct Scroll {
     /// The child's width when last placed, and the place to hold when that next happens.
     child_width: u32,
     anchor: Option<Anchor>,
+    /// How far below that place the view's top was.
+    anchor_into: u32,
+    /// Where to go when the child is next placed, whatever else it holds.
+    going: Option<u32>,
     /// What shows where a short child leaves room.
     background: Option<u32>,
+    /// The most height it takes, if it's only to scroll when its child needs more.
+    most: Option<u32>,
+    reports: bool,
 }
 impl Scroll {
     pub fn new() -> Self {
@@ -37,12 +44,21 @@ impl Scroll {
             rtl: false,
             child_width: 0,
             anchor: None,
+            anchor_into: 0,
+            going: None,
             background: None,
+            most: None,
+            reports: false,
         }
     }
     /// The color behind a child too short to fill the view.
     pub fn background(mut self, color: u32) -> Self {
         self.background = Some(color);
+        self
+    }
+    /// Takes no more height than this, and only as much as its child needs. Its bar shows only when that's more.
+    pub fn at_most(mut self, height: u32) -> Self {
+        self.most = Some(height);
         self
     }
     /// Stays at the end as content grows, unless the user scrolled away, as a transcript does.
@@ -58,6 +74,15 @@ impl Scroll {
             && let Some(child) = cx.children().first().copied()
         {
             self.anchor = cx.child_anchor_at(child, self.offset);
+            // A place is the top of a line, and the view may be partway down one.
+            self.anchor_into = self.anchor.as_ref().and_then(|a| cx.child_anchor_y(child, a)).map_or(0, |y| self.offset.saturating_sub(y));
+        }
+    }
+    /// The same, for a child that knows the place itself, because it's the one changing.
+    pub(crate) fn hold_at(&mut self, anchor: Anchor) {
+        if self.anchor.is_none() && self.offset != 0 {
+            self.anchor = Some(anchor);
+            self.anchor_into = 0;
         }
     }
     fn max_offset(&self) -> u32 {
@@ -65,6 +90,19 @@ impl Scroll {
     }
     pub fn offset(&self) -> u32 {
         self.offset
+    }
+    /// How much shows at a time.
+    pub fn view(&self) -> u32 {
+        self.view
+    }
+    /// Raises `Event::Scrolled` when the view moves by the user's hand or the program's, not as content grows.
+    pub fn report_scrolling(mut self) -> Self {
+        self.reports = true;
+        self
+    }
+    /// Whether the end of the content is in view.
+    pub fn at_end(&self) -> bool {
+        self.offset >= self.max_offset()
     }
     /// Scrolls by whole pages. Call through `Ui::update`.
     pub fn page(&mut self, cx: &mut Cx, pages: i32) {
@@ -78,7 +116,32 @@ impl Scroll {
             self.offset = offset;
             cx.relayout();
             cx.repaint();
+            if self.reports {
+                let id = cx.id();
+                cx.emit(Event::Scrolled(id));
+            }
         }
+    }
+    /// Moves the view once the child, which has just changed, has its new height. Call through `Ui::update`.
+    pub fn scroll_to_when_placed(&mut self, cx: &mut Cx, offset: u32) {
+        self.going = Some(offset);
+        cx.relayout();
+        cx.repaint();
+    }
+
+    /// Moves the view to show this much of the child, `y` being from the top of the view, and says how far that moved it
+    /// down the view. What's taller than the view is left as it is, as it knows what of itself matters.
+    pub(crate) fn reveal(&mut self, cx: &mut Cx, y: i32, height: u32) -> i32 {
+        if height >= self.view {
+            return 0;
+        }
+        let was = self.offset;
+        if y < 0 {
+            self.scroll_to(cx, was.saturating_sub(y.unsigned_abs()));
+        } else if y as u32 + height > self.view {
+            self.scroll_to(cx, was + (y as u32 + height - self.view));
+        }
+        was as i32 - self.offset as i32
     }
     fn thumb(&self) -> (i32, u32) {
         if self.content <= self.view || self.view == 0 {
@@ -103,6 +166,9 @@ impl Scroll {
         x >= start && x < start + self.bar_width as i32
     }
 }
+fn proposal_of(width: Option<u32>) -> Proposal {
+    Proposal { width, height: None }
+}
 impl Default for Scroll {
     fn default() -> Self {
         Self::new()
@@ -118,21 +184,26 @@ impl Widget for Scroll {
                 height: 0,
             };
         };
+        if let Some(most) = self.most {
+            let whole = cx.measure_child(child, proposal_of(proposal.width));
+            if whole.height <= most {
+                self.bar_width = 0;
+                return Size {
+                    width: whole.width,
+                    height: proposal.height.map_or(whole.height, |h| whole.height.min(h)),
+                };
+            }
+        }
         let width = proposal.width.map(|w| w.saturating_sub(self.bar_width));
         // Rewrapping moves everything, so this must be noted before the child rewraps.
         if width.is_some_and(|w| w != self.child_width) && self.child_width != 0 {
             self.hold_position(cx);
         }
-        let size = cx.measure_child(
-            child,
-            Proposal {
-                width,
-                height: None,
-            },
-        );
+        let size = cx.measure_child(child, proposal_of(width));
+        let tall = self.most.map_or(size.height, |most| size.height.min(most));
         Size {
             width: size.width + self.bar_width,
-            height: proposal.height.map_or(size.height, |h| size.height.min(h)),
+            height: proposal.height.map_or(tall, |h| tall.min(h)),
         }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
@@ -158,6 +229,10 @@ impl Widget for Scroll {
         if self.follow_end && at_end {
             self.offset = self.max_offset();
         }
+        if let Some(offset) = self.going.take() {
+            self.offset = offset;
+            self.anchor = None;
+        }
         self.offset = self.offset.min(self.max_offset());
         let x = if self.rtl { self.bar_width as i32 } else { 0 };
         let place = |offset: u32| Rect::new(x, -(offset as i32), width, content.height);
@@ -165,7 +240,7 @@ impl Widget for Scroll {
         // Only placing a child is sure to have rewrapped it, so its places are known only now.
         let anchor = self.anchor.take().filter(|_| !(self.follow_end && at_end));
         if let Some(y) = anchor.and_then(|a| cx.child_anchor_y(child, &a)) {
-            let held = y.min(self.max_offset());
+            let held = (y + self.anchor_into).min(self.max_offset());
             if held != self.offset {
                 self.offset = held;
                 cx.place_child(child, place(held));
@@ -177,6 +252,9 @@ impl Widget for Scroll {
         let x = self.bar_x(w);
         if let Some(color) = self.background {
             cx.fill(Rect::new(0, 0, w, h), color);
+        }
+        if self.bar_width == 0 {
+            return;
         }
         let (face, shadow) = (cx.theme().face, cx.theme().shadow);
         cx.bevel(Rect::new(x, 0, self.bar_width, h), shadow, true);
@@ -214,12 +292,13 @@ impl Widget for Scroll {
                 cx.release_pointer();
                 Handled::Yes
             }
-            InputEvent::Key { key, .. } => {
+            InputEvent::Key { key, mods } => {
                 match key {
                     Key::Up => self.scroll_to(cx, self.offset.saturating_sub(LINE)),
                     Key::Down => self.scroll_to(cx, self.offset.saturating_add(LINE)),
-                    Key::PageUp => self.page(cx, -1),
-                    Key::PageDown => self.page(cx, 1),
+                    // With Ctrl it's the program's, as going between tabs is.
+                    Key::PageUp if !mods.has(Mods::CTRL) => self.page(cx, -1),
+                    Key::PageDown if !mods.has(Mods::CTRL) => self.page(cx, 1),
                     Key::Home => self.scroll_to(cx, 0),
                     Key::End => self.scroll_to(cx, self.max_offset()),
                     _ => return Handled::No,
@@ -248,6 +327,7 @@ impl Widget for Scroll {
             role: Role::ScrollArea,
             name: String::new(),
             value: alloc::format!("{}/{}", self.offset, self.max_offset()),
+            ..Semantics::default()
         }
     }
 }

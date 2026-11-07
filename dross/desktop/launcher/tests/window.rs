@@ -45,18 +45,10 @@ fn opened() -> (Ui<Headless>, Launcher) {
     (ui, launcher)
 }
 fn typed(ui: &mut Ui<Headless>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key {
-            key: Key::Character(c),
-            mods: Mods::default(),
-        });
-    }
+    ui.type_text(text);
 }
 fn press(ui: &mut Ui<Headless>, key: Key) {
-    ui.input(Input::Key {
-        key,
-        mods: Mods::default(),
-    });
+    ui.input(Input::press(key, Mods::default()));
 }
 /// Runs until idle. Returns the first thing that isn't Stay.
 fn settle(ui: &mut Ui<Headless>, launcher: &mut Launcher) -> Outcome {
@@ -86,11 +78,21 @@ fn matching_prefers_starts_over_contains() {
         ("Notepad".to_string(), "notepad"),
         ("Pad Man".to_string(), "x"),
     ];
-    assert_eq!(matches(&names, ""), [0, 1, 2]);
-    assert_eq!(matches(&names, "te"), [0, 1], "starts first, then contains");
-    assert_eq!(matches(&names, "PAD"), [2, 1], "any case");
-    assert_eq!(matches(&names, "  no "), [1], "spaces around don't count");
-    assert!(matches(&names, "zzz").is_empty());
+    let en = Intl::new(&["en"]);
+    assert_eq!(matches(&en, &names, ""), [0, 1, 2]);
+    assert_eq!(matches(&en, &names, "te"), [0, 1], "starts first, then contains");
+    assert_eq!(matches(&en, &names, "PAD"), [2, 1], "any case");
+    assert_eq!(matches(&en, &names, "  no "), [1], "spaces around don't count");
+    assert!(matches(&en, &names, "zzz").is_empty());
+}
+
+#[test]
+fn matching_folds_case_as_the_users_language_does() {
+    let names = [("ISO".to_string(), "x")];
+    assert_eq!(matches(&Intl::new(&["en"]), &names, "is"), [0]);
+    // In Turkish the capital of `ı` is `I`, and of `i` it's `İ`.
+    assert_eq!(matches(&Intl::new(&["tr"]), &names, "ıs"), [0]);
+    assert!(matches(&Intl::new(&["tr"]), &names, "is").is_empty());
 }
 
 #[test]
@@ -188,11 +190,14 @@ fn the_list_of_programs_says_how_to_start_each() {
     assert_eq!(line.program, "oscar-chat-gui");
     assert!(line.native);
     assert_eq!(line.size, (520, 400));
-    assert_eq!(line.reach, oscar_launcher::Reach::Network);
+    assert_eq!(line.reach, [oscar_launcher::Reach::Network]);
     assert_eq!(line.name, "Oscar Chat");
     let line = oscar_launcher::app_line("doom oscar-doom linux 640x400 - Doom").unwrap();
     assert!(!line.native);
-    assert_eq!(line.reach, oscar_launcher::Reach::Nothing);
+    assert!(line.reach.is_empty());
+    let line = oscar_launcher::app_line("webb3 oscar-webb3 native 800x640 files,network webb3").unwrap();
+    assert_eq!(line.reach, [oscar_launcher::Reach::Files, oscar_launcher::Reach::Network]);
+    assert_eq!(line.name, "webb3");
     for bad in [
         "",
         "# a comment here native 1x1 - X",
@@ -200,6 +205,10 @@ fn the_list_of_programs_says_how_to_start_each() {
         "a b windows 1x1 - X",
         "a b native wide - X",
         "a b native 1x1 everything X",
+        "a b native 1x1 files,everything X",
+        "a b native 1x1 files,files X",
+        "a b native 1x1 files, X",
+        "a b native 1x1 ,files X",
         "a ../b native 1x1 - X",
     ] {
         assert!(oscar_launcher::app_line(bad).is_none(), "{bad}");

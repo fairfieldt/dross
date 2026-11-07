@@ -4,22 +4,32 @@
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
-use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w};
-use std::{ffi::CStr, path::Path};
+use oscar_desktop::canvas::{Canvas, Painter, Rect, char_w, notdef_box};
+use oscar_desktop::server::Server;
+use std::{ffi::CStr, path::Path, time::Instant};
 
 #[doc(hidden)]
 pub mod power_protocol;
 
 /// Every window is uploaded with each frame, so the window server's budget sets the storage.
 pub use oscar_desktop::server::TOTAL_PIXELS;
-/// Window pixels, then the title bars' glyphs.
+/// Window pixels, then the title bars' glyphs or masks: at most 16 windows of about 40 Ki words.
 const MAX_WORDS: usize = TOTAL_PIXELS + 1024 * 1024;
 const MAX_DRAWS: usize = 8192;
 const WAIT_NS: u64 = 500_000_000;
+/// How long one turn of the window server waits for a frame before going back to its clients: a whole normal frame.
+pub const TURN_WAIT_NS: u64 = 20_000_000;
 const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 const VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
 const FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.frag.spv"));
 
+/// What became of a frame: done, or still on the GPU. Late isn't a failure: the frame is left in flight, and everything
+/// the GPU may touch stays as it is until a later wait says Done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Done,
+    Late,
+}
 struct Draw {
     push: [u32; 12],
     clip: Rect,
@@ -121,15 +131,32 @@ impl Painter for Frame {
             );
         }
     }
+    fn mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        coverage: &[u8],
+        color: u32,
+        clip: Rect,
+    ) {
+        let n = width as usize * height as usize;
+        if coverage.len() < n {
+            return;
+        }
+        let words = coverage[..n].iter().map(|&a| (color & 0xffffff) | ((a as u32) << 24));
+        if let Some(offset) = self.upload(words, n) {
+            self.draw(Rect::new(x, y, width, height), clip, 0, 2, offset, width);
+        }
+    }
     fn text(&mut self, x: i32, y: i32, text: &str, color: u32, clip: Rect) {
         let mut x = x;
         for ch in text.chars() {
             if x as i64 >= clip.x as i64 + clip.w as i64 {
                 break;
             }
-            if let Some(glyph) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
-                .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
-            {
+            if let Some(glyph) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16) {
                 let n = glyph.width() * glyph.height();
                 let words = glyph
                     .rows()
@@ -144,6 +171,8 @@ impl Painter for Frame {
                         glyph.width() as u32,
                     );
                 }
+            } else {
+                notdef_box(self, x, y, color, clip);
             }
             x = x.saturating_add(char_w());
         }
@@ -470,7 +499,7 @@ impl Renderer {
     pub unsafe fn import_output(&mut self, pointer: *mut u8, bytes: u64, pitch: u32) -> Result<()> {
         let (width, height) = self.output_dimensions();
         ensure!(
-            !self.poisoned && self.external_host,
+            !self.poisoned && !self.in_flight && self.external_host,
             "external host memory unsupported"
         );
         ensure!(
@@ -867,19 +896,47 @@ impl Renderer {
             result
         }
     }
-    pub fn drain(&mut self) -> Result<()> {
+    /// Waits for the frame in flight, if any. A timeout is only Late. Any other failure means the driver has given up on
+    /// the GPU (gpud: no progress on the ring for 10 s), so this renderer is poisoned and its backing kept to process exit.
+    pub fn wait(&mut self, timeout_ns: u64) -> Result<Progress> {
         ensure!(!self.poisoned, "renderer completion is uncertain");
         if self.in_flight {
-            if let Err(error) = unsafe { self.device.wait_for_fences(&[self.fence], true, WAIT_NS) } {
-                self.poisoned = true;
-                bail!("graphics fence failed within {} ms: {error:?}", WAIT_NS / 1_000_000);
+            match unsafe { self.device.wait_for_fences(&[self.fence], true, timeout_ns) } {
+                Ok(()) => self.in_flight = false,
+                Err(vk::Result::TIMEOUT) => return Ok(Progress::Late),
+                Err(error) => {
+                    self.poisoned = true;
+                    bail!("GPU stalled: {error:?}");
+                }
             }
-            self.in_flight = false;
         }
+        Ok(Progress::Done)
+    }
+    pub fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+    pub fn drain(&mut self) -> Result<()> {
+        ensure!(self.wait(WAIT_NS)? == Progress::Done, "graphics fence not done within {} ms", WAIT_NS / 1_000_000);
         Ok(())
     }
+    /// Submits a frame and waits for it, for programs with nothing else to do.
     pub fn render(&mut self, frame: &Frame) -> Result<&[u32]> {
+        self.submit(frame)?;
+        self.drain()?;
+        Ok(self.output())
+    }
+    /// The last finished frame. Only meaningful once `wait` has said Done.
+    pub fn output(&self) -> &[u32] {
+        let (_, output_height) = self.output_dimensions();
+        // SAFETY: the mapping holds this many pixels, and the fence shows the copy into it has finished.
+        unsafe {
+            std::slice::from_raw_parts(self.readback.mapped.cast(), self.output_pitch as usize * output_height as usize)
+        }
+    }
+    /// Starts a frame. There can only be one in flight: wait for the last first.
+    pub fn submit(&mut self, frame: &Frame) -> Result<()> {
         ensure!(!self.poisoned, "renderer lost; restart required");
+        ensure!(!self.in_flight, "a frame is in flight");
         frame.check()?;
         ensure!(
             (frame.width, frame.height) == (self.width, self.height),
@@ -1029,11 +1086,51 @@ impl Renderer {
                 return Err(e.into());
             }
             self.in_flight = true;
-            self.drain()?;
-            Ok(std::slice::from_raw_parts(
-                self.readback.mapped.cast(),
-                self.output_pitch as usize * output_height as usize,
-            ))
+        }
+        Ok(())
+    }
+}
+/// A window server's frames, one turn of its loop at a time, so a long job on the GPU costs frames and not its clients:
+/// input and presents go on being served while a frame is late. Only a stalled GPU ends the turns, with an error.
+#[derive(Default)]
+pub struct Turns {
+    late_since: Option<Instant>,
+}
+impl Turns {
+    /// Finishes the frame in flight, or starts one if the scene has changed, and passes on what's finished.
+    pub fn run(
+        &mut self,
+        renderer: &mut Renderer,
+        frame: &mut Frame,
+        server: &mut Server,
+        present: impl FnOnce(&[u32]) -> Result<(), dross_rt::Error>,
+    ) -> Result<(), dross_rt::Error> {
+        let failed = |error: anyhow::Error| {
+            eprintln!("windowd graphics: {error:#}");
+            dross_rt::Error::NoResources
+        };
+        if !renderer.in_flight() {
+            if !server.is_dirty() {
+                return Ok(());
+            }
+            frame.reset();
+            server.paint(frame).map_err(|_| dross_rt::Error::InvalidArgs)?;
+            renderer.submit(frame).map_err(failed)?;
+        }
+        match renderer.wait(TURN_WAIT_NS).map_err(failed)? {
+            Progress::Late => {
+                if self.late_since.is_none() {
+                    eprintln!("windowd graphics: frame late");
+                    self.late_since = Some(Instant::now());
+                }
+                Ok(())
+            }
+            Progress::Done => {
+                if let Some(since) = self.late_since.take() {
+                    eprintln!("windowd graphics: frame done after {} ms", since.elapsed().as_millis());
+                }
+                present(renderer.output())
+            }
         }
     }
 }
@@ -1041,8 +1138,8 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         // Do not free backing that a timed-out GPU may still access. The server must
         // exit. gpud retains imported and owned backing until its tracked fences finish.
-        // No unbounded device_wait_idle on shutdown.
-        if self.poisoned {
+        // No unbounded device_wait_idle on shutdown. A frame still in flight is the same case.
+        if self.poisoned || self.in_flight {
             // The caller may drop its window/scanout now. Keep Vulkan's separate
             // CPU alias valid for worker threads until the process itself exits.
             if let Some(mapping) = self.readback.native.take() {
@@ -1108,5 +1205,211 @@ impl Drop for Renderer {
             self.instance.destroy_instance(None);
         }
         let _ = &self.entry;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oscar_desktop::{
+        protocol::{Cursor, Input, MAX_TITLE_MASK_HEIGHT, MAX_TITLE_MASK_WIDTH, Message, Packet},
+        server::{MAX_WINDOWS, Server},
+    };
+
+    /// What the shaders do with a frame's recorded draws, as the CPU would do it. This needs no device, and it shows the
+    /// draws have the right place, clip, words and mode. The real pipeline is tested by `oscar-vkcheck`, on a GPU.
+    fn replay(frame: &Frame) -> Canvas {
+        let mut out = Canvas::new(frame.width, frame.height).unwrap();
+        for draw in &frame.draws {
+            let [x, y, _, _, _, _, color, mode, offset, stride, ..] = draw.push;
+            let (x, y) = (x as i32, y as i32);
+            for py in draw.clip.y..draw.clip.y + draw.clip.h as i32 {
+                for px in draw.clip.x..draw.clip.x + draw.clip.w as i32 {
+                    let (sx, sy) = ((px - x) as usize, (py - y) as usize);
+                    let word = match mode {
+                        1 | 2 => frame.words[offset as usize + sy * stride as usize + sx],
+                        3 if py % 4 == 0 && px % 4 == py % 8 / 4 * 2 => 0x555d61,
+                        _ => color,
+                    };
+                    let alpha = if mode == 2 { word >> 24 } else { 255 };
+                    let at = py as usize * frame.width as usize + px as usize;
+                    let pixel = &mut out.pixels_mut()[at];
+                    let channel = |shift: u32| {
+                        (((*pixel >> shift) & 255) * (255 - alpha) + ((word >> shift) & 255) * alpha) / 255
+                    };
+                    *pixel = channel(0) | channel(8) << 8 | channel(16) << 16;
+                }
+            }
+        }
+        out
+    }
+
+    fn matches_the_cpu(server: &mut Server, what: &str) {
+        let (width, height) = server.dimensions();
+        let mut frame = Frame::new(width, height).unwrap();
+        server.paint(&mut frame).unwrap();
+        frame.check().unwrap();
+        let mut cpu = Canvas::new(width, height).unwrap();
+        server.paint_reference(&mut cpu);
+        let drawn = replay(&frame);
+        if let Some(at) = drawn.pixels().iter().zip(cpu.pixels()).position(|(a, b)| a != b) {
+            panic!(
+                "{what}: at {},{} the GPU's draws give {:06x} and the CPU {:06x}",
+                at as u32 % width,
+                at as u32 / width,
+                drawn.pixels()[at],
+                cpu.pixels()[at],
+            );
+        }
+    }
+
+    fn window(server: &mut Server, client: u32, title: &str) -> u32 {
+        let message = Message::CreateShared { width: 400, height: 200, title: title.into() };
+        server.request(client, Packet::new(1, 0, message))[0].packet.window
+    }
+
+    #[test]
+    fn title_masks_and_bitmap_titles_draw_as_on_the_cpu() {
+        let mut server = Server::new(1280, 800).unwrap();
+        let doom = window(&mut server, 1, "Doom");
+        let id = window(&mut server, 2, "");
+        matches_the_cpu(&mut server, "no mask");
+        // Coverage of every value, clipped to the tab, on an active window and then an inactive one.
+        let (width, height) = (300, 19);
+        let mask = (0..width * height).map(|i| i as u8).collect();
+        let set = Message::SetTitleMask { title: "Mask".into(), width, height, mask };
+        assert!(server.request(2, Packet::new(2, id, set)).is_empty());
+        matches_the_cpu(&mut server, "a mask");
+        let (width, height) = (20, 5);
+        let mask = vec![200; 100];
+        let set = Message::SetTitleMask { title: "Small".into(), width, height, mask };
+        assert!(server.request(2, Packet::new(2, id, set)).is_empty());
+        matches_the_cpu(&mut server, "a small mask");
+        assert!(server.request(2, Packet::new(2, id, Message::SetDirection { rtl: true })).is_empty());
+        matches_the_cpu(&mut server, "a mirrored mask");
+        assert!(server.request(1, Packet::new(2, doom, Message::SetDirection { rtl: true })).is_empty());
+        matches_the_cpu(&mut server, "a mirrored bitmap title");
+        server.request(1, Packet::new(2, doom, Message::Close));
+        matches_the_cpu(&mut server, "after another window went");
+    }
+
+    #[test]
+    fn every_cursor_draws_as_on_the_cpu_even_off_the_screen() {
+        let mut server = Server::new(800, 600).unwrap();
+        let id = window(&mut server, 1, "Cursors");
+        server.present_shared(1, id, 1, |pixels| pixels.fill(0x808080)).unwrap();
+        let (x, y, ..) = server.window_rect(id).unwrap();
+        for (px, py) in [(x + 50, y + 80), (x + 3, y + 24), (0, 0), (799, 599)] {
+            server.input(Input::Pointer { x: px, y: py, down: false });
+            for cursor in [Cursor::Arrow, Cursor::IBeam, Cursor::Hand, Cursor::ResizeHorizontal, Cursor::ResizeVertical] {
+                assert!(server.request(1, Packet::new(2, id, Message::SetCursor(cursor))).is_empty());
+                matches_the_cpu(&mut server, "a cursor");
+            }
+        }
+    }
+
+    #[test]
+    fn popups_draw_as_on_the_cpu_and_their_words_stay_in_bounds() {
+        let mut server = Server::new(1280, 800).unwrap();
+        let id = window(&mut server, 1, "Parent");
+        let (x, y, ..) = server.window_rect(id).unwrap();
+        server.input(Input::Pointer { x: x + 20, y: y + 50, down: true });
+        server.input(Input::Pointer { x: x + 20, y: y + 50, down: false });
+        let message = Message::CreatePopup {
+            anchor_x: 10,
+            anchor_y: 190,
+            anchor_width: 40,
+            anchor_height: 10,
+            width: 300,
+            height: 400,
+        };
+        let out = server.request(1, Packet::new(5, id, message));
+        let popup = out[0].packet.window;
+        server.present_shared(1, popup, 1, |pixels| pixels.fill(0x336699)).unwrap();
+        matches_the_cpu(&mut server, "a popup past its window");
+    }
+
+    /// What the GPU's draws show for this server's scene.
+    fn drawn(server: &mut Server) -> Canvas {
+        let (width, height) = server.dimensions();
+        let mut frame = Frame::new(width, height).unwrap();
+        server.paint(&mut frame).unwrap();
+        frame.check().unwrap();
+        replay(&frame)
+    }
+
+    #[test]
+    fn frames_of_a_few_rectangles_draw_as_whole_frames_would_and_as_on_the_cpu() {
+        // The same on both: a window, a child across it and a popup past them, each with a first frame.
+        let scene = || {
+            let mut server = Server::new(1280, 800).unwrap();
+            let id = window(&mut server, 1, "Parent");
+            assert!(server.open_child(1, id, 2, false, true));
+            let child = window(&mut server, 2, "Child");
+            let (x, y, ..) = server.window_rect(child).unwrap();
+            server.input(Input::Pointer { x: x + 20, y: y + 50, down: true });
+            server.input(Input::Pointer { x: x + 20, y: y + 50, down: false });
+            let message = Message::CreatePopup {
+                anchor_x: 10,
+                anchor_y: 190,
+                anchor_width: 40,
+                anchor_height: 10,
+                width: 300,
+                height: 100,
+            };
+            let popup = server.request(2, Packet::new(5, child, message))[0].packet.window;
+            let targets = [(1, id, 400), (2, child, 400), (2, popup, 300)];
+            for (client, id, _) in targets {
+                server.present_shared(client, id, 1, |pixels| pixels.fill(0x101010 * client)).unwrap();
+            }
+            (server, targets)
+        };
+        let (mut told, targets) = scene();
+        let (mut whole, _) = scene();
+        assert_eq!(drawn(&mut told).pixels(), drawn(&mut whole).pixels());
+        let damage = [
+            Rect::new(-4, -4, 20, 20),
+            Rect::new(100, 30, 8, 16),
+            Rect::new(i32::MAX, i32::MAX, u32::MAX, u32::MAX),
+            Rect::new(100, 30, 8, 16),
+        ];
+        for (round, (client, id, width)) in targets.into_iter().enumerate() {
+            // A surface that holds the last frame, and in these rectangles the new one.
+            let height = if width == 300 { 100 } else { 200 };
+            let bounds = Rect::new(0, 0, width, height);
+            let mut surface = vec![0x101010 * client; (width * height) as usize];
+            for rect in damage.map(|rect| rect.intersect(bounds)).into_iter().filter(|rect| rect.w != 0 && rect.h != 0) {
+                for row in rect.y..rect.y + rect.h as i32 {
+                    let start = (row as u32 * width) as usize + rect.x as usize;
+                    surface[start..start + rect.w as usize].fill(0xc08040 + round as u32);
+                }
+            }
+            told.present_damage(client, id, 2, &damage, |at, pixels| {
+                pixels.copy_from_slice(&surface[at..at + pixels.len()]);
+            })
+            .unwrap();
+            whole.present_shared(client, id, 2, |pixels| pixels.copy_from_slice(&surface)).unwrap();
+            matches_the_cpu(&mut told, "rectangles");
+            assert!(drawn(&mut told).pixels() == drawn(&mut whole).pixels(), "round {round}");
+        }
+    }
+
+    #[test]
+    fn sixteen_windows_with_the_largest_masks_fit_the_recording_storage() {
+        let mut server = Server::new(4096, 2048).unwrap();
+        for client in 0..MAX_WINDOWS as u32 {
+            let id = window(&mut server, client, "x");
+            let (width, height) = (MAX_TITLE_MASK_WIDTH, MAX_TITLE_MASK_HEIGHT);
+            let set = Message::SetTitleMask {
+                title: "x".into(),
+                width,
+                height,
+                mask: vec![255; (width * height) as usize],
+            };
+            assert!(server.request(client, Packet::new(2, id, set)).is_empty());
+        }
+        let mut frame = Frame::new(4096, 2048).unwrap();
+        server.paint(&mut frame).unwrap();
+        frame.check().unwrap();
     }
 }

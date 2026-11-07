@@ -206,6 +206,41 @@ fn main(handle: Handle) -> i32 {
     sys::close(native_service).unwrap();
     sys::close(shutdown_anchor).unwrap();
     println!("native-only networking and link-close cleanup passed");
+    // A third, whose address comes from a fake DHCP server on another fake link.
+    let (fake_driver, fake_link) = sys::channel_create().unwrap();
+    sys::channel_write(fake_driver, &info, &[]).unwrap();
+    let (address_report, address_ready) = sys::channel_create().unwrap();
+    let (connect_factory, connect_client) = sys::channel_create().unwrap();
+    let address_service = bootstrap::spawn(
+        b.handle("module/unix-netd").unwrap(),
+        "address-netd",
+        Builder::default()
+            .handle("ethernet", fake_link)
+            .handle("ready", address_ready)
+            .handle("native/connect", connect_factory)
+            .value("dhcp", "1"),
+        u64::MAX,
+    )
+    .expect("address service");
+    let address_client = bootstrap::spawn(
+        b.handle("module/native-net-test").unwrap(),
+        "address-net-test",
+        Builder::default()
+            .handle("ethernet", fake_driver)
+            .handle("ready", address_report)
+            .handle("connect", connect_client)
+            .value("mode", "address"),
+        u64::MAX,
+    )
+    .expect("address client");
+    assert_eq!(
+        sys::process_wait(address_client, sys::after_ms(60000)),
+        Ok(0)
+    );
+    sys::close(address_client).unwrap();
+    assert!(sys::process_wait(address_service, sys::after_ms(5000)).is_ok());
+    sys::close(address_service).unwrap();
+    println!("DHCP and router advertisement address management passed");
     let mut bytes = [0; 4096];
     let (front, stream) = sys::channel_create().unwrap();
     let message = Builder::default()

@@ -62,6 +62,10 @@ with open(out/'qemu-stderr.log','wb') as err:
   assert result.startswith(hashlib.sha256(payload).hexdigest().encode()),result
   assert run('cat /tmp/upload')==payload
   print('ok 256 KiB upload/download and hash',flush=True)
+  # More entropy in one read than the kernel gives in one call: this used to end unixd and every Linux program with it.
+  assert run('dd if=/dev/urandom of=/tmp/entropy bs=1M count=2 2>/dev/null; wc -c < /tmp/entropy').strip()==b'2097152'
+  assert run('rm /tmp/entropy; cat /proc/uptime >/dev/null; echo alive').strip()==b'alive'
+  print('ok 1 MiB reads of /dev/urandom',flush=True)
   big=os.urandom(8<<20);t0=time.time()
   assert run('cat > /tmp/big; sha256sum /tmp/big',big).startswith(hashlib.sha256(big).hexdigest().encode())
   t1=time.time();assert run('cat /tmp/big; rm /tmp/big')==big;t2=time.time()

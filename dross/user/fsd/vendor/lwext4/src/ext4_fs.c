@@ -1652,6 +1652,31 @@ static int ext4_fs_set_inode_data_block_index(struct ext4_inode_ref *inode_ref,
 }
 
 
+int ext4_fs_append_inode_dblks(struct ext4_inode_ref *inode_ref, uint32_t want,
+			       ext4_fsblk_t *fblock, ext4_lblk_t *iblock, uint32_t *got)
+{
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+	if ((ext4_sb_feature_incom(&inode_ref->fs->sb, EXT4_FINCOM_EXTENTS)) &&
+	    (ext4_inode_has_flag(inode_ref->inode, EXT4_INODE_FLAG_EXTENTS))) {
+		struct ext4_sblock *sb = &inode_ref->fs->sb;
+		uint64_t inode_size = ext4_inode_get_size(sb, inode_ref->inode);
+		uint32_t block_size = ext4_sb_get_block_size(sb);
+		*iblock = (uint32_t)((inode_size + block_size - 1) / block_size);
+
+		int rc = ext4_extent_get_blocks(inode_ref, *iblock, want, fblock, true, got);
+		if (rc != EOK)
+			return rc;
+
+		ext4_assert(*fblock);
+		ext4_inode_set_size(inode_ref->inode, inode_size + (uint64_t)*got * block_size);
+		inode_ref->dirty = true;
+		return rc;
+	}
+#endif
+	*got = 1;
+	return ext4_fs_append_inode_dblk(inode_ref, fblock, iblock);
+}
+
 int ext4_fs_append_inode_dblk(struct ext4_inode_ref *inode_ref,
 			      ext4_fsblk_t *fblock, ext4_lblk_t *iblock)
 {

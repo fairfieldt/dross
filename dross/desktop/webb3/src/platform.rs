@@ -8,6 +8,7 @@ pub use std::sync::mpsc::{Receiver, Sender, channel};
 pub use dross_rt::sync::{Receiver, Sender, channel};
 
 /// The key `Reactor::wait` gives for a `Ringer`. Connections have any other, from 1.
+#[cfg(not(feature = "std"))]
 pub const RUNG: u64 = 0;
 /// The key `Reactor::wait` gives to say anything may be ready.
 pub const ANYTHING: u64 = u64::MAX;
@@ -23,6 +24,12 @@ pub fn now() -> u64 {
     use std::{sync::OnceLock, time::Instant};
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// Waits up to this many nanoseconds for what's next, and takes it.
+#[cfg(feature = "std")]
+pub fn wait_for<T>(from: &Receiver<T>, nanos: u64) -> Option<T> {
+    from.recv_timeout(std::time::Duration::from_nanos(nanos)).ok()
 }
 
 /// `std` can't wait on several sockets, so with any connection waiting this looks again this often. The tests and
@@ -75,7 +82,7 @@ impl Reactor {
 }
 
 #[cfg(not(feature = "std"))]
-pub use native::{Reactor, Ringer, Watch, now, spawn};
+pub use native::{Reactor, Ringer, Watch, now, spawn, wait_for};
 
 #[cfg(not(feature = "std"))]
 mod native {
@@ -102,6 +109,11 @@ mod native {
 
     pub fn now() -> u64 {
         sys::clock()
+    }
+
+    /// Waits up to this many nanoseconds for what's next, and takes it.
+    pub fn wait_for<T>(from: &Receiver<T>, nanos: u64) -> Option<T> {
+        from.recv_until(Deadline::at_monotonic_ns(now().saturating_add(nanos))).ok()
     }
 
     struct Bell {

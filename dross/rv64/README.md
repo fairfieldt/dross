@@ -101,6 +101,9 @@ Use the same runner with these additional images and required markers:
 | `rv-usb-fs` | `dross-rv64-rv-usb-fs.Image` | `rv-usb-fs: marker read, children exited, all DMA reclaimed PASS` |
 | `rv-net-stack` | `dross-rv64-rv-net-stack.Image` | `rv-net-stack: physical GEM, OETH, Netstack3, external TCP client and account/DMA reclamation PASS` |
 | `rv-storage` | `dross-rv64-rv-storage.Image` | `rv-storage: SPI stopped PASS` |
+| `rv-sd-dump` | `dross-rv64-rv-sd-dump.Image` | `rv-sd-dump: complete, SPI stopped PASS` |
+| `rv-sd-bench` | `dross-rv64-rv-sd-bench.Image` | `rv-sd-bench: complete, SPI stopped PASS` |
+| `rv-sd-fs` | `dross-rv64-rv-sd-fs.Image` | `rv-sd-fs: filesystem read and write, children exited, SPI stopped PASS` |
 | `rv-board` | `dross-rv64-rv-board.Image` | `rv-board: I2C stopped and restored PASS` |
 | `rv-nvme` | `dross-rv64-rv-nvme.Image` | `rv-nvme: read-only: programs exited well, bus master off, child account charge 0 PASS` |
 
@@ -116,25 +119,20 @@ hub port power ([HOTPLUG.md](../user/usbd/HOTPLUG.md)); marker `reports missed P
 The USB filesystem test requires `DROSS_RV_FIXTURE` naming a 16 MiB ext4 image
 containing `/storage-probe.txt` with exact bytes `Dross native storage\n`.
 It writes only disposable USB LBAs 2048..34815. See
-[`rv-usb-fs`](../user/rv-usb-fs/README.md) for fixture rules. MicroSD reads
-preserve the board firmware and DTB.
+[`rv-usb-fs`](../user/rv-usb-fs/README.md) for fixture rules.
+
+The card holds this board's firmware. `rv-storage`'s driver refuses every write below
+the end of partition 3, to the backup GPT and to LBA 62000000..62199999, whatever range it is
+given; see [its README](../user/rv-storage/README.md). `rv-sd-bench` and `rv-sd-fs` write only the
+range fixed at build. Tests have used 20971520..21168127, unallocated space past partition 4.
+Before writing anywhere new, archive the firmware with `rv-sd-dump` and compare afterwards.
 
 For Ethernet, rebuild Netstack3 with
 `python3 netstack3/build-netd.py --arch riscv64`, set `DROSS_RV_NETD` to the
-resulting native ELF, and supply `DROSS_RV_NET_CONFIG` with peer address/port
-and optional explicit gateway. Start the bounded peer before booting:
-
-```sh
-ssh -T voyage.tdf.sh python3 -u - --bind 100.85.35.56 --port 34567 \
-  < user/rv-net-stack/echo.py
-```
-
-Use a second terminal for the board runner. Verify host addresses first; the
-tested configuration is peer `100.85.35.56:34567` through Voyage's LAN address
-`192.168.0.251`, with the board obtaining DHCP. The peer binds to the host's
-tailnet address. This Linux route works without changing host policy; the Mac's
-strict interface checking rejected equivalent LAN ingress to its tailnet IP.
-See [`rv-net-stack`](../user/rv-net-stack/README.md) for configuration syntax.
+resulting native ELF, and supply `DROSS_RV_NET_CONFIG`. Start the bounded peer
+before booting; the board's address comes from DHCP and is kept by netd. See
+[`rv-net-stack`](../user/rv-net-stack/README.md) for the configuration, the peer and
+what was measured.
 
 The finite Unix/controller path also accepts a **seedless** DROSSRV1 bundle:
 `run-unmatched.py IMAGE --initrd BUNDLE ...`, up to 1 GiB. It loads the bundle at

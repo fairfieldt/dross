@@ -1,12 +1,12 @@
-//! The windows beside the page, for choosing files, word count and spelling. Each is a `Ui` of its own, which the driver
-//! opens when asked. One is open at a time.
+//! The windows above the page, for choosing files, word count and spelling. Each is a `Ui` of its own, which the driver
+//! holds and waits on. One is open at a time.
 use super::*;
 use oscar_ui::{
-    FileChoice, FileDialog, FileEntry,
+    FileChoice, FileDialog, FileEntry, Relation,
     widgets::{List, ListRow},
 };
 
-/// A window beside the page.
+/// A window above the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
     Open,
@@ -25,9 +25,14 @@ impl ToolKind {
             ToolKind::Spelling => m::spell_title(),
         }
     }
-    /// Whether it opens on top of the page. Spelling works with the page, so it stays beside it if there's room.
-    pub fn over_page(self) -> bool {
-        matches!(self, ToolKind::Open | ToolKind::SaveAs | ToolKind::Picture | ToolKind::WordCount)
+    /// What it is to the page. Choosing a file holds up the page. The others work with it, and spelling is about the words
+    /// under it, so it goes beside the page if there's room.
+    pub fn relation(self) -> Relation {
+        match self {
+            ToolKind::Open | ToolKind::SaveAs | ToolKind::Picture => Relation::Modal,
+            ToolKind::WordCount => Relation::Child,
+            ToolKind::Spelling => Relation::Beside,
+        }
     }
     /// Its window's size.
     pub fn size(self) -> (u32, u32) {
@@ -122,8 +127,19 @@ fn build_spelling<B: Backend>(window: &mut Ui<B>) -> SpellingWindow {
 }
 
 impl Scrawl {
-    /// The driver opened the window a `Request::OpenTool` asked for. Fills it in.
-    pub fn tool_opened<B: Backend>(&mut self, ui: &mut Ui<B>, window: &mut Ui<B>, tool: ToolKind) {
+    /// Opens the window a `Request::OpenTool` asked for, for the driver to hold and wait on. If the window server has no
+    /// room for it, this says so or finds another way.
+    pub fn open_tool<B: Backend>(&mut self, ui: &mut Ui<B>, tool: ToolKind) -> Option<Ui<B>> {
+        let (width, height) = tool.size();
+        let opened = ui.open_child(width, height, &tool.title(), tool.relation());
+        let Ok(mut window) = opened else {
+            self.tool_refused(ui, tool);
+            return None;
+        };
+        self.fill_tool(ui, &mut window, tool);
+        Some(window)
+    }
+    fn fill_tool<B: Backend>(&mut self, ui: &mut Ui<B>, window: &mut Ui<B>, tool: ToolKind) {
         self.tool = Some(match tool {
             ToolKind::Open => self.file_window(FileDialog::open(window), tool),
             ToolKind::SaveAs => {
@@ -155,8 +171,8 @@ impl Scrawl {
         self.requests.push(Request::ListFiles(String::from(folder)));
         ToolWindow::Files(dialog, tool)
     }
-    /// The window server has no room for that window. Files can still be chosen by typing a path.
-    pub fn tool_refused<B: Backend>(&mut self, ui: &mut Ui<B>, tool: ToolKind) {
+    /// Files can still be chosen by typing a path.
+    fn tool_refused<B: Backend>(&mut self, ui: &mut Ui<B>, tool: ToolKind) {
         match tool {
             ToolKind::Open => self.guarded(ui, After::Prompt),
             ToolKind::SaveAs => self.ask_path(ui, Prompt::Save),
@@ -192,8 +208,10 @@ impl Scrawl {
         let Some(mut tool) = self.tool.take() else {
             return;
         };
+        // The page goes on working with a tool, but not while a file's being chosen.
         if let Event::UnhandledKey { key: Key::Character(c), mods } = event
             && mods.shortcut()
+            && !matches!(tool, ToolWindow::Files(..))
         {
             self.shortcut(ui, c, mods.has(Mods::SHIFT));
         }
@@ -207,7 +225,6 @@ impl Scrawl {
                     match kind {
                         ToolKind::SaveAs => self.save_to(path),
                         ToolKind::Picture => self.add_picture(path),
-                        // Asked only now, as the page can be edited while this is open.
                         _ => {
                             self.chosen = Some(path);
                             self.guarded(ui, After::OpenChosen);
@@ -252,6 +269,7 @@ impl Scrawl {
                 }
             }
             Event::Submitted(id) if id == spelling.field => self.spelling_replace(ui, window, spelling),
+            Event::RowActivated(id, _) if id == spelling.list => self.spelling_replace(ui, window, spelling),
             Event::Activated(id) if id == spelling.replace => self.spelling_replace(ui, window, spelling),
             Event::Activated(id) if id == spelling.skip => {
                 let after = spelling.found.as_ref().map(|found| self.place_after(found));
@@ -315,10 +333,13 @@ impl Scrawl {
         });
         spelling.offered = found.as_ref().map_or(Vec::new(), |f| self.dictionary.suggest(&f.word));
         let first = spelling.offered.first().cloned();
-        let rows = spelling.offered.iter().map(|choice| ListRow::new(choice.clone(), "")).collect();
-        window.update(spelling.list, |list, _| {
-            list.set_rows(rows);
-            list.select(first.is_some().then_some(0));
+        let rows = spelling.offered.iter().map(|choice| ListRow::item(choice.clone(), choice.clone())).collect();
+        window.update(spelling.list, |list, cx| {
+            list.set_rows(cx, rows);
+            match &first {
+                Some(first) => list.select_key(first),
+                None => list.clear_selection(),
+            }
         });
         let start = first.or_else(|| found.as_ref().map(|f| f.word.clone())).unwrap_or_default();
         window.update(spelling.field, |f, cx| {

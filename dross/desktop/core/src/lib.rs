@@ -3,11 +3,14 @@
 
 extern crate alloc;
 
-pub mod app;
 pub mod canvas;
+pub mod composer;
 pub mod hid;
+pub mod popup;
+pub mod keyboard;
+pub mod layouts;
 pub mod protocol;
 pub mod server;
 pub mod shell;
 pub mod terminal;
-pub mod ui;
+pub mod theme;

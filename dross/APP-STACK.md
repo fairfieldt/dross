@@ -15,7 +15,8 @@ native programs don't use.
 ## Tests
 
 `desktop/ui-native/test-qemu.py --webb3` boots native webb3 against a fake server. It
-lists tasks, opens one, loads a PNG and a JPEG and sends a message. `--webb3-tls` does
+lists tasks, opens one, loads a PNG and a JPEG, sends a message, shows the reply as it's written,
+says when it has seen it, and shows a question. `--webb3-tls` does
 so over TLS, and `--webb3-untrusted` checks that nothing reaches an untrusted server. `--webb3-net` and
 `--webb3-net-tls` run its network thread, which waits on one `events::Events` queue, against a server that fails each
 way it can. Set `OSCAR_UNIX_MODULES` to

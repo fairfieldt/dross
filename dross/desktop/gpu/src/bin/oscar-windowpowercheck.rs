@@ -42,7 +42,7 @@ fn draw(window: &mut Window, width: usize, height: usize, color: u32) -> Result<
     );
     let pixels = unsafe { std::slice::from_raw_parts_mut(pixels.cast::<u32>(), width * height) };
     for (i, pixel) in pixels.iter_mut().enumerate() {
-        *pixel = if (i % width / 16 + i / width / 16) % 2 == 0 {
+        *pixel = if (i % width / 16 + i / width / 16).is_multiple_of(2) {
             color
         } else {
             0xd0d9c0
@@ -132,10 +132,7 @@ fn main() -> Result<()> {
         let packet = Packet::new(
             0,
             0,
-            Message::Input(Input::Key {
-                key: Key::Character('x'),
-                mods: Mods(0),
-            }),
+            Message::Input(Input::press(Key::Character('x'), Mods(0))),
         );
         native(sys::channel_write(
             input,
@@ -150,7 +147,7 @@ fn main() -> Result<()> {
             key_seen = matches!(
                 native(notes.poll(end))?,
                 Some(Event::Input(Input::Key {
-                    key: Key::Character('x'),
+                    logical: Key::Character('x'),
                     ..
                 }))
             );

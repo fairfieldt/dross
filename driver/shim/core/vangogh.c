@@ -198,11 +198,12 @@ static int hwip(u32 id)
 	}
 }
 
-/* Exercise the client submission path at VAs above 512 GiB, with both host
- * and VRAM leaves, then replace a mapping to check TLB invalidation. */
-static int client_vm_test(struct amdgpu_device *a)
+/* Exercise the client submission path with both host and VRAM leaves, then
+ * replace a mapping to check TLB invalidation. The tables take addresses as
+ * Client::va gives them; packets and IBs have them as the client wrote them. */
+static int client_vm_test(struct amdgpu_device *a, const u64 code_va, const u64 data_va)
 {
-	const u64 code_va = 0x8000000000, data_va = 0x9000000000;
+	const u64 code_table = code_va & AMDGPU_GMC_HOLE_MASK, data_table = data_va & AMDGPU_GMC_HOLE_MASK;
 	const u64 rwx = AMDGPU_PTE_VALID | AMDGPU_PTE_READABLE | AMDGPU_PTE_WRITEABLE | AMDGPU_PTE_EXECUTABLE;
 	struct gpud_vm *vm = gpud_vm_create(a, 1);
 	struct amdgpu_bo *host = NULL, *local = NULL;
@@ -214,9 +215,9 @@ static int client_vm_test(struct amdgpu_device *a)
 	if (r) goto done;
 	r = amdgpu_bo_create_kernel(a, PAGE_SIZE, PAGE_SIZE, AMDGPU_GEM_DOMAIN_VRAM, &local, NULL, (void **)&vram);
 	if (r) goto done;
-	r = gpud_vm_map(vm, code_va, host->size, host->iova, rwx | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_SNOOPED);
+	r = gpud_vm_map(vm, code_table, host->size, host->iova, rwx | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_SNOOPED);
 	if (r) goto done;
-	r = gpud_vm_map(vm, data_va, PAGE_SIZE, local->vram_offset, rwx); if (r) goto done;
+	r = gpud_vm_map(vm, data_table, PAGE_SIZE, local->vram_offset, rwx); if (r) goto done;
 	u32 *dma = cpu, *gfx = cpu + PAGE_SIZE / 4, *compute = cpu + 2 * PAGE_SIZE / 4;
 	u64 host_target = code_va + 3 * PAGE_SIZE;
 	dma[0] = SDMA_PKT_HEADER_OP(SDMA_OP_WRITE) | SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_WRITE_LINEAR);
@@ -242,7 +243,7 @@ static int client_vm_test(struct amdgpu_device *a)
 		u32 expected = i == 0 ? dma[4] : i == 1 ? gfx[4] : compute[4];
 		if (actual != expected) { r = -EIO; goto done; }
 	}
-	r = gpud_vm_map(vm, data_va, PAGE_SIZE, host->iova + 3 * PAGE_SIZE,
+	r = gpud_vm_map(vm, data_table, PAGE_SIZE, host->iova + 3 * PAGE_SIZE,
 		rwx | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_SNOOPED); if (r) goto done;
 	gfx[4] = 0x52454d41;
 	struct gpud_ib ib = { .va = code_va + PAGE_SIZE, .size_dw = 5, .flags = AMDGPU_IB_FLAG_EMIT_MEM_SYNC };
@@ -251,8 +252,8 @@ static int client_vm_test(struct amdgpu_device *a)
 	if (gpud_fence_wait(a, ring, seq, 500 * NSEC_PER_MSEC)) abort();
 	amdgpu_device_invalidate_hdp(a, NULL);
 	if (READ_ONCE(cpu[3 * PAGE_SIZE / 4]) != gfx[4] || readl(vram) != 0x47584631) { r = -EIO; goto done; }
-	r = gpud_vm_unmap(vm, data_va, PAGE_SIZE); if (r) goto done;
-	dev_info(a->dev, "VM: four-level host/VRAM writes and remap passed\n");
+	r = gpud_vm_unmap(vm, data_table, PAGE_SIZE); if (r) goto done;
+	dev_info(a->dev, "VM: four-level host/VRAM writes and remap passed at %#llx\n", (unsigned long long)code_va);
 done:
 	/* Every submitted job completed before its tables or BOs are retired. */
 	gpud_vm_destroy(vm);
@@ -549,7 +550,9 @@ static int vangogh_start(const struct gpud_platform *platform, const struct gpud
 			s->pm = true;
 			r = gpud_device_ib_tests(adev, HZ); if (r) goto finish;
 			dev_info(adev->dev, "GFX: all graphics and compute IB tests passed\n");
-			r = client_vm_test(adev); if (r) goto finish;
+			/* The low range above 512 GiB, then the start of the high range, where RADV puts its 32-bit buffers. */
+			r = client_vm_test(adev, 0x8000000000, 0x9000000000); if (r) goto finish;
+			r = client_vm_test(adev, AMDGPU_GMC_HOLE_END, AMDGPU_GMC_HOLE_END + 0x9000000000); if (r) goto finish;
 			/* The firmware display doesn't need DMUB, so this doesn't fail the device. */
 			int dmub = gpud_dmub_start(adev);
 			if (dmub) dev_err(adev->dev, "DMUB: start failed %d; firmware display kept\n", dmub);

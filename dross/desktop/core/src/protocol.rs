@@ -1,16 +1,28 @@
 //! Versioned little-endian messages; never cast untrusted bytes to Rust structs.
+use crate::canvas::Rect;
 use alloc::{string::String, vec::Vec};
 
 /// Change this with any change to the messages. Programs and the window server must have the same one, and shipped
 /// programs are kept by it, so that a window server only finds those made for it.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const MAX_PACKET: usize = 60 * 1024;
 pub const HEADER: usize = 20;
-pub const MAX_TITLE: usize = 80;
+/// 80 bytes would be only about 26 CJK characters.
+pub const MAX_TITLE: usize = 256;
+/// The biggest title mask: it's blitted into a tab of at most half the screen, in a title bar this tall.
+pub const MAX_TITLE_MASK_WIDTH: u32 = 2048;
+pub const MAX_TITLE_MASK_HEIGHT: u32 = 19;
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_TEXT: usize = 4096;
 /// The most text a program can copy.
 pub const MAX_CLIPBOARD: usize = 1024 * 1024;
+/// The most pieces a composition can have.
+pub const MAX_PREEDIT_SEGMENTS: usize = 32;
+/// The most rectangles a present can name: as many as the toolkit and the window server each keep before they merge
+/// them. A client with more merges them or names none, and more than this on the wire is `Fault::Malformed`.
+pub const MAX_PRESENT_DAMAGE: usize = 8;
+/// A rectangle of a present on the wire: x and y as `i32`, then width and height as `u32`.
+const PRESENT_RECT: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -23,8 +35,25 @@ pub enum Fault {
     Unknown = 6,
 }
 
+/// What a client can ask the pointer to look like over its window. The server draws it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cursor {
+    #[default]
+    Arrow,
+    /// Over text.
+    IBeam,
+    /// Over a link.
+    Hand,
+    /// Over something that drags left and right.
+    ResizeHorizontal,
+    /// Over something that drags up and down.
+    ResizeVertical,
+}
+
+/// What a key means on the user's layout. `Input::Key`'s `usage` says which key it physically is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
+    /// What this key is at this modifier level. What it types comes separately, as `Message::Text`.
     Character(char),
     Enter,
     Backspace,
@@ -39,6 +68,36 @@ pub enum Key {
     Escape,
     PageUp,
     PageDown,
+    Insert,
+    /// F1 to F24.
+    Function(u8),
+    PrintScreen,
+    ScrollLock,
+    Pause,
+    /// The context menu key.
+    Menu,
+    /// The mouse's back button, with no physical key behind it.
+    Back,
+    /// The mouse's forward button.
+    Forward,
+    CapsLock,
+    NumLock,
+    Shift,
+    Control,
+    Alt,
+    Super,
+    /// Types nothing now, and changes what the next key types.
+    Dead,
+    /// The layout has nothing for this key at this level.
+    Unidentified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyState {
+    Press,
+    /// Still held, as the seat's timer says.
+    Repeat,
+    Release,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +108,8 @@ impl Mods {
     pub const ALT: u8 = 4;
     /// The Command or Windows key.
     pub const SUPER: u8 = 8;
+    /// Caps Lock is on.
+    pub const CAPS: u8 = 16;
     pub fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
     }
@@ -66,9 +127,21 @@ pub enum Input {
         y: i32,
         down: bool,
     },
+    /// A key moved. `usage` is its USB HID keyboard usage, the same whatever the layout, or 0 if there's no physical
+    /// key behind it. A window can hear a release with no press before it, if focus came to it in between, so a release
+    /// is matched by `usage`, since `logical` follows the modifiers at the time.
     Key {
-        key: Key,
+        usage: u8,
+        logical: Key,
+        state: KeyState,
         mods: Mods,
+    },
+    /// From a seat only: a key moved, as a USB HID keyboard usage, with the modifier keys as a report's first byte has
+    /// them. The window server's layout turns this into `Key` and `Message::Text`.
+    SeatKey {
+        usage: u8,
+        state: KeyState,
+        modifiers: u8,
     },
     /// The wheel turned, `delta` notches away from the user if positive. From the seat, `x` and `y`
     /// are zero; a window hears where the pointer is on it.
@@ -93,6 +166,86 @@ pub enum Input {
     /// stick range -32767..32767 (down positive), triggers 0..32767.
     Gamepad { buttons: u32, axes: [i16; 6] },
 }
+impl Input {
+    /// A press of this key with no physical key behind it, for tests and for programs passing a key on.
+    pub fn press(logical: Key, mods: Mods) -> Self {
+        Self::Key {
+            usage: 0,
+            logical,
+            state: KeyState::Press,
+            mods,
+        }
+    }
+}
+
+/// What a text control holds, as a hint to the input method.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContentType {
+    #[default]
+    Text,
+    /// A password: not composed, and nothing about it is kept.
+    Password,
+    /// Digits and the like: not composed.
+    Number,
+}
+
+/// What the focused control of a window wants from the keyboard. Turning it off ends any composition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextState {
+    /// A control that takes typed text has focus.
+    pub enabled: bool,
+    pub content_type: ContentType,
+    /// Where the caret is on the window, in pixels, for an input method to place itself by. It can be off the window.
+    pub caret_rect: Rect,
+}
+
+/// A piece of a composition, drawn apart from the pieces beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreeditSegment {
+    /// In bytes.
+    pub len: u32,
+    /// The piece being worked on, which stands out.
+    pub emphasis: bool,
+}
+
+/// Text the user is still composing, shown at the caret and not yet part of what's edited.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preedit {
+    /// Empty when the composition was cancelled.
+    pub utf8: String,
+    /// A byte offset in `utf8`. `None` hides the caret.
+    pub cursor: Option<u32>,
+    /// All of `utf8`, in order.
+    pub segments: Vec<PreeditSegment>,
+}
+impl Preedit {
+    fn valid(&self) -> bool {
+        if !valid_text(&self.utf8) {
+            return false;
+        }
+        if self.utf8.is_empty() {
+            return self.cursor.is_none() && self.segments.is_empty();
+        }
+        if self.segments.is_empty() || self.segments.len() > MAX_PREEDIT_SEGMENTS {
+            return false;
+        }
+        let mut at = 0usize;
+        for segment in &self.segments {
+            at = at.saturating_add(segment.len as usize);
+            if segment.len == 0 || !self.utf8.is_char_boundary(at) {
+                return false;
+            }
+        }
+        at == self.utf8.len() && self.cursor.is_none_or(|cursor| self.utf8.is_char_boundary(cursor as usize))
+    }
+}
+
+/// Text from the keyboard has no line breaks or other controls in it: Enter and Tab are keys.
+fn valid_text(text: &str) -> bool {
+    text.len() <= MAX_TEXT && !text.chars().any(char::is_control)
+}
+
+const NO_CURSOR: u32 = u32::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -112,8 +265,12 @@ pub enum Message {
         width: u32,
         height: u32,
     },
-    /// The client promises not to write again until the matching FrameDone.
-    PresentShared,
+    /// The client promises not to write again until the matching FrameDone. `damage` is where this frame differs from
+    /// its last, in pixels from the top left of the window, at most `MAX_PRESENT_DAMAGE` rectangles. Any numbers will do:
+    /// the server clips them to the window. Empty means all of it, for a program that doesn't keep track.
+    PresentShared {
+        damage: Vec<Rect>,
+    },
     Created {
         width: u32,
         height: u32,
@@ -142,7 +299,8 @@ pub enum Message {
         width: u32,
         height: u32,
     },
-    /// `PresentShared` for a frame on the surface of this `Configure`, which also takes the size.
+    /// `PresentShared` for a frame on the surface of this `Configure`, which also takes the size. It's always all of the
+    /// window: the surface is new, so nothing of the last frame is in it.
     PresentConfigured {
         generation: u32,
     },
@@ -155,6 +313,10 @@ pub enum Message {
     /// Exactly one channel endpoint accompanies this: a new connection, for another window of the program, which opens
     /// over this window if `over`.
     Connect { over: bool },
+    /// Exactly one channel endpoint accompanies this: a new connection, whose windows are children of this window. They
+    /// stay above it, rise with it and close with it, and while a `modal` one is open this window takes no input. They
+    /// open centered over it if `over`, else wherever there's room. One too large for the screen is made smaller.
+    ConnectChild { modal: bool, over: bool },
     /// The answer: `len` bytes of UTF-8 in the one memory capability with it. Zero, with none, if
     /// there's nothing to paste or the window may not have it.
     ClipboardData {
@@ -162,7 +324,50 @@ pub enum Message {
     },
     Focus(bool),
     Input(Input),
+    /// The user typed this, in the focused control, replacing any composition. One key can make several scalars.
+    Text(String),
+    /// The composition is now this.
+    Preedit(Preedit),
+    /// From the client: what the focused control wants from the keyboard.
+    TextState(TextState),
     Error(Fault),
+    /// A popup of this size over the window named in the header, against this rectangle of its content, for a window
+    /// with focus that's had input from the user since it last asked. The answer is `PopupPlaced` or `Error`, with this
+    /// serial. The popup never has focus, and `Closed` on it says it's gone.
+    CreatePopup {
+        anchor_x: i32,
+        anchor_y: i32,
+        anchor_width: u32,
+        anchor_height: u32,
+        width: u32,
+        height: u32,
+    },
+    /// Where the popup went, relative to its parent's content, and how big it is, then where a popup can go, for one
+    /// that grows sideways. The header names the popup. Exactly one mapped-memory capability accompanies this, its surface.
+    PopupPlaced {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        room_x: i32,
+        room_y: i32,
+        room_width: u32,
+        room_height: u32,
+    },
+    /// What the pointer looks like over this window's content.
+    SetCursor(Cursor),
+    /// Replaces the title with this text and a mask of it, `width * height` bytes of coverage from the top row down,
+    /// which the title bar blits instead of drawing the text.
+    SetTitleMask {
+        title: String,
+        width: u32,
+        height: u32,
+        mask: Vec<u8>,
+    },
+    /// Mirrors the title tab and the close box, for a right-to-left language.
+    SetDirection {
+        rtl: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +397,27 @@ fn boolean(n: u8) -> Result<bool, Fault> {
     }
 }
 
+fn cursor_code(cursor: Cursor) -> u8 {
+    match cursor {
+        Cursor::Arrow => 0,
+        Cursor::IBeam => 1,
+        Cursor::Hand => 2,
+        Cursor::ResizeHorizontal => 3,
+        Cursor::ResizeVertical => 4,
+    }
+}
+fn title_valid(title: &str) -> bool {
+    title.len() <= MAX_TITLE && !title.chars().any(char::is_control)
+}
+fn popup_size_valid(width: u32, height: u32) -> bool {
+    (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height)
+}
+pub(crate) fn title_mask_valid(width: u32, height: u32, len: usize) -> bool {
+    (1..=MAX_TITLE_MASK_WIDTH).contains(&width)
+        && (1..=MAX_TITLE_MASK_HEIGHT).contains(&height)
+        && len == width as usize * height as usize
+}
+
 impl Packet {
     pub fn new(serial: u32, window: u32, message: Message) -> Self {
         Self {
@@ -213,7 +439,7 @@ impl Packet {
                 height,
                 title,
             } => {
-                if title.len() > MAX_TITLE || title.chars().any(char::is_control) {
+                if !title_valid(title) {
                     return Err(Fault::Malformed);
                 }
                 put(&mut p, *width);
@@ -230,13 +456,96 @@ impl Packet {
                 put(&mut p, *height);
                 14
             }
-            Message::PresentShared => 15,
+            Message::PresentShared { damage } => {
+                if damage.len() > MAX_PRESENT_DAMAGE {
+                    return Err(Fault::Malformed);
+                }
+                for rect in damage {
+                    put(&mut p, rect.x as u32);
+                    put(&mut p, rect.y as u32);
+                    put(&mut p, rect.w);
+                    put(&mut p, rect.h);
+                }
+                15
+            }
             Message::SetTitle(title) => {
-                if title.len() > MAX_TITLE || title.chars().any(char::is_control) {
+                if !title_valid(title) {
                     return Err(Fault::Malformed);
                 }
                 p.extend_from_slice(title.as_bytes());
                 17
+            }
+            Message::CreatePopup {
+                anchor_x,
+                anchor_y,
+                anchor_width,
+                anchor_height,
+                width,
+                height,
+            } => {
+                if !popup_size_valid(*width, *height)
+                    || *anchor_width > MAX_DIMENSION
+                    || *anchor_height > MAX_DIMENSION
+                {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *anchor_x as u32);
+                put(&mut p, *anchor_y as u32);
+                put(&mut p, *anchor_width);
+                put(&mut p, *anchor_height);
+                put(&mut p, *width);
+                put(&mut p, *height);
+                35
+            }
+            Message::PopupPlaced {
+                x,
+                y,
+                width,
+                height,
+                room_x,
+                room_y,
+                room_width,
+                room_height,
+            } => {
+                if !popup_size_valid(*width, *height)
+                    || *room_width > MAX_DIMENSION
+                    || *room_height > MAX_DIMENSION
+                {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *x as u32);
+                put(&mut p, *y as u32);
+                put(&mut p, *width);
+                put(&mut p, *height);
+                put(&mut p, *room_x as u32);
+                put(&mut p, *room_y as u32);
+                put(&mut p, *room_width);
+                put(&mut p, *room_height);
+                36
+            }
+            Message::SetCursor(cursor) => {
+                p.push(cursor_code(*cursor));
+                37
+            }
+            Message::SetTitleMask {
+                title,
+                width,
+                height,
+                mask,
+            } => {
+                if !title_valid(title) || !title_mask_valid(*width, *height, mask.len()) {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, *width);
+                put(&mut p, *height);
+                put(&mut p, title.len() as u32);
+                p.extend_from_slice(title.as_bytes());
+                p.extend_from_slice(mask);
+                38
+            }
+            Message::SetDirection { rtl } => {
+                p.push(u8::from(*rtl));
+                39
             }
             Message::SetResizable {
                 min_width,
@@ -280,6 +589,11 @@ impl Packet {
                 p.push(u8::from(*over));
                 26
             }
+            Message::ConnectChild { modal, over } => {
+                p.push(u8::from(*modal));
+                p.push(u8::from(*over));
+                30
+            }
             Message::ClipboardData { len } => {
                 put(&mut p, *len);
                 24
@@ -319,10 +633,66 @@ impl Packet {
                 p.push(u8::from(*down));
                 10
             }
-            Message::Input(Input::Key { key, mods }) => {
-                put(&mut p, key_code(*key));
+            Message::Input(Input::Key {
+                usage,
+                logical,
+                state,
+                mods,
+            }) => {
+                if !valid_usage(*usage) || mods.0 & !MODS != 0 {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, key_code(*logical));
+                p.push(*usage);
+                p.push(*state as u8);
                 p.push(mods.0);
                 11
+            }
+            Message::Input(Input::SeatKey {
+                usage,
+                state,
+                modifiers,
+            }) => {
+                if !valid_usage(*usage) || *usage == 0 {
+                    return Err(Fault::Malformed);
+                }
+                p.push(*usage);
+                p.push(*state as u8);
+                p.push(*modifiers);
+                40
+            }
+            Message::Text(text) => {
+                if text.is_empty() || !valid_text(text) {
+                    return Err(Fault::Malformed);
+                }
+                p.extend_from_slice(text.as_bytes());
+                41
+            }
+            Message::Preedit(preedit) => {
+                if !preedit.valid() {
+                    return Err(Fault::Malformed);
+                }
+                put(&mut p, preedit.cursor.unwrap_or(NO_CURSOR));
+                p.push(preedit.segments.len() as u8);
+                for segment in &preedit.segments {
+                    put(&mut p, segment.len);
+                    p.push(u8::from(segment.emphasis));
+                }
+                p.extend_from_slice(preedit.utf8.as_bytes());
+                42
+            }
+            Message::TextState(state) => {
+                let rect = state.caret_rect;
+                if rect.w > MAX_DIMENSION || rect.h > MAX_DIMENSION {
+                    return Err(Fault::Malformed);
+                }
+                p.push(u8::from(state.enabled));
+                p.push(state.content_type as u8);
+                put(&mut p, rect.x as u32);
+                put(&mut p, rect.y as u32);
+                put(&mut p, rect.w);
+                put(&mut p, rect.h);
+                43
             }
             Message::Input(Input::KeyboardState { modifiers, keys }) => {
                 if keys.iter().any(|k| *k != 0 && !(4..=0xdf).contains(k)) {
@@ -366,7 +736,7 @@ impl Packet {
         let message = match (op, p.len()) {
             (1 | 13, n) if (8..=8 + MAX_TITLE).contains(&n) => {
                 let title = core::str::from_utf8(&p[8..]).map_err(|_| Fault::Malformed)?;
-                if title.chars().any(char::is_control) {
+                if !title_valid(title) {
                     return Err(Fault::Malformed);
                 }
                 if op == 13 {
@@ -401,7 +771,19 @@ impl Packet {
                 width: get(p, 0)?,
                 height: get(p, 4)?,
             },
-            (15, 0) => Message::PresentShared,
+            // No count to trust: the packet's length is the number of rectangles.
+            (15, n) if n % PRESENT_RECT == 0 && n / PRESENT_RECT <= MAX_PRESENT_DAMAGE => {
+                let mut damage = Vec::with_capacity(n / PRESENT_RECT);
+                for rect in p.as_chunks::<PRESENT_RECT>().0 {
+                    damage.push(Rect::new(
+                        get(rect, 0)? as i32,
+                        get(rect, 4)? as i32,
+                        get(rect, 8)?,
+                        get(rect, 12)?,
+                    ));
+                }
+                Message::PresentShared { damage }
+            }
             (18, 8) => Message::SetResizable {
                 min_width: get(p, 0)?,
                 min_height: get(p, 4)?,
@@ -428,6 +810,10 @@ impl Packet {
             },
             (23, 0) => Message::ClipboardRequest,
             (26, 1) => Message::Connect { over: boolean(p[0])? },
+            (30, 2) => Message::ConnectChild {
+                modal: boolean(p[0])?,
+                over: boolean(p[1])?,
+            },
             (24, 4) => Message::ClipboardData {
                 len: get(p, 0)?,
             },
@@ -441,11 +827,73 @@ impl Packet {
             }
             (17, n) if n <= MAX_TITLE => {
                 let title = core::str::from_utf8(p).map_err(|_| Fault::Malformed)?;
-                if title.chars().any(char::is_control) {
+                if !title_valid(title) {
                     return Err(Fault::Malformed);
                 }
                 Message::SetTitle(String::from(title))
             }
+            (35, 24) => {
+                let (anchor_width, anchor_height) = (get(p, 8)?, get(p, 12)?);
+                let (width, height) = (get(p, 16)?, get(p, 20)?);
+                if !popup_size_valid(width, height)
+                    || anchor_width > MAX_DIMENSION
+                    || anchor_height > MAX_DIMENSION
+                {
+                    return Err(Fault::Malformed);
+                }
+                Message::CreatePopup {
+                    anchor_x: get(p, 0)? as i32,
+                    anchor_y: get(p, 4)? as i32,
+                    anchor_width,
+                    anchor_height,
+                    width,
+                    height,
+                }
+            }
+            (36, 32) => {
+                let (width, height) = (get(p, 8)?, get(p, 12)?);
+                let (room_width, room_height) = (get(p, 24)?, get(p, 28)?);
+                if !popup_size_valid(width, height) || room_width > MAX_DIMENSION || room_height > MAX_DIMENSION {
+                    return Err(Fault::Malformed);
+                }
+                Message::PopupPlaced {
+                    x: get(p, 0)? as i32,
+                    y: get(p, 4)? as i32,
+                    width,
+                    height,
+                    room_x: get(p, 16)? as i32,
+                    room_y: get(p, 20)? as i32,
+                    room_width,
+                    room_height,
+                }
+            }
+            (37, 1) => Message::SetCursor(match p[0] {
+                0 => Cursor::Arrow,
+                1 => Cursor::IBeam,
+                2 => Cursor::Hand,
+                3 => Cursor::ResizeHorizontal,
+                4 => Cursor::ResizeVertical,
+                _ => return Err(Fault::Malformed),
+            }),
+            (38, n) if n >= 12 => {
+                let (width, height) = (get(p, 0)?, get(p, 4)?);
+                let title_len = get(p, 8)? as usize;
+                if title_len > MAX_TITLE || title_len > n - 12 {
+                    return Err(Fault::Malformed);
+                }
+                let (title, mask) = p[12..].split_at(title_len);
+                let title = core::str::from_utf8(title).map_err(|_| Fault::Malformed)?;
+                if !title_valid(title) || !title_mask_valid(width, height, mask.len()) {
+                    return Err(Fault::Malformed);
+                }
+                Message::SetTitleMask {
+                    title: String::from(title),
+                    width,
+                    height,
+                    mask: Vec::from(mask),
+                }
+            }
+            (39, 1) => Message::SetDirection { rtl: boolean(p[0])? },
             (16, 7) if p[1..].iter().all(|k| *k == 0 || (4..=0xdf).contains(k)) => {
                 Message::Input(Input::KeyboardState {
                     modifiers: p[0],
@@ -463,10 +911,46 @@ impl Packet {
                 y: get(p, 4)? as i32,
                 down: boolean(p[8])?,
             }),
-            (11, 5) if p[4] & !15 == 0 => Message::Input(Input::Key {
-                key: decode_key(get(p, 0)?)?,
-                mods: Mods(p[4]),
+            (11, 7) if valid_usage(p[4]) && p[6] & !MODS == 0 => Message::Input(Input::Key {
+                logical: decode_key(get(p, 0)?)?,
+                usage: p[4],
+                state: decode_state(p[5])?,
+                mods: Mods(p[6]),
             }),
+            (40, 3) if valid_usage(p[0]) && p[0] != 0 => Message::Input(Input::SeatKey {
+                usage: p[0],
+                state: decode_state(p[1])?,
+                modifiers: p[2],
+            }),
+            (41, n) if n > 0 => {
+                let text = core::str::from_utf8(p).map_err(|_| Fault::Malformed)?;
+                if !valid_text(text) {
+                    return Err(Fault::Malformed);
+                }
+                Message::Text(String::from(text))
+            }
+            (42, n) if n >= 5 => Message::Preedit(decode_preedit(p)?),
+            (43, 18) => {
+                let caret_rect = Rect::new(
+                    get(p, 2)? as i32,
+                    get(p, 6)? as i32,
+                    get(p, 10)?,
+                    get(p, 14)?,
+                );
+                if caret_rect.w > MAX_DIMENSION || caret_rect.h > MAX_DIMENSION {
+                    return Err(Fault::Malformed);
+                }
+                Message::TextState(TextState {
+                    enabled: boolean(p[0])?,
+                    content_type: match p[1] {
+                        0 => ContentType::Text,
+                        1 => ContentType::Password,
+                        2 => ContentType::Number,
+                        _ => return Err(Fault::Malformed),
+                    },
+                    caret_rect,
+                })
+            }
             (12, 4) => Message::Error(match get(p, 0)? {
                 1 => Fault::Malformed,
                 2 => Fault::Version,
@@ -486,6 +970,51 @@ impl Packet {
     }
 }
 
+/// Every modifier `Mods` knows.
+const MODS: u8 = Mods::SHIFT | Mods::CTRL | Mods::ALT | Mods::SUPER | Mods::CAPS;
+
+/// No physical key, or a keyboard's or its modifiers' usage.
+fn valid_usage(usage: u8) -> bool {
+    usage == 0 || (4..=0xe7).contains(&usage)
+}
+
+fn decode_state(n: u8) -> Result<KeyState, Fault> {
+    match n {
+        0 => Ok(KeyState::Press),
+        1 => Ok(KeyState::Repeat),
+        2 => Ok(KeyState::Release),
+        _ => Err(Fault::Malformed),
+    }
+}
+
+fn decode_preedit(p: &[u8]) -> Result<Preedit, Fault> {
+    let cursor = get(p, 0)?;
+    let count = p[4] as usize;
+    let text_at = 5 + count * 5;
+    let (Some(segments), Some(utf8)) = (p.get(5..text_at), p.get(text_at..)) else {
+        return Err(Fault::Malformed);
+    };
+    let mut pieces = Vec::with_capacity(count);
+    for segment in segments.as_chunks::<5>().0 {
+        pieces.push(PreeditSegment {
+            len: get(segment, 0)?,
+            emphasis: boolean(segment[4])?,
+        });
+    }
+    let preedit = Preedit {
+        utf8: String::from(core::str::from_utf8(utf8).map_err(|_| Fault::Malformed)?),
+        cursor: (cursor != NO_CURSOR).then_some(cursor),
+        segments: pieces,
+    };
+    if preedit.valid() {
+        Ok(preedit)
+    } else {
+        Err(Fault::Malformed)
+    }
+}
+
+const FUNCTION_KEYS: u32 = 0x110100;
+
 fn key_code(key: Key) -> u32 {
     match key {
         Key::Character(c) => c as u32,
@@ -502,6 +1031,22 @@ fn key_code(key: Key) -> u32 {
         Key::Escape => 0x11000a,
         Key::PageUp => 0x11000b,
         Key::PageDown => 0x11000c,
+        Key::Insert => 0x11000d,
+        Key::PrintScreen => 0x11000e,
+        Key::ScrollLock => 0x11000f,
+        Key::Pause => 0x110010,
+        Key::Menu => 0x110011,
+        Key::CapsLock => 0x110012,
+        Key::NumLock => 0x110013,
+        Key::Shift => 0x110014,
+        Key::Control => 0x110015,
+        Key::Alt => 0x110016,
+        Key::Super => 0x110017,
+        Key::Dead => 0x110018,
+        Key::Unidentified => 0x110019,
+        Key::Back => 0x11001a,
+        Key::Forward => 0x11001b,
+        Key::Function(n) => FUNCTION_KEYS + n as u32,
     }
 }
 fn decode_key(n: u32) -> Result<Key, Fault> {
@@ -519,6 +1064,22 @@ fn decode_key(n: u32) -> Result<Key, Fault> {
         0x11000a => Key::Escape,
         0x11000b => Key::PageUp,
         0x11000c => Key::PageDown,
+        0x11000d => Key::Insert,
+        0x11000e => Key::PrintScreen,
+        0x11000f => Key::ScrollLock,
+        0x110010 => Key::Pause,
+        0x110011 => Key::Menu,
+        0x110012 => Key::CapsLock,
+        0x110013 => Key::NumLock,
+        0x110014 => Key::Shift,
+        0x110015 => Key::Control,
+        0x110016 => Key::Alt,
+        0x110017 => Key::Super,
+        0x110018 => Key::Dead,
+        0x110019 => Key::Unidentified,
+        0x11001a => Key::Back,
+        0x11001b => Key::Forward,
+        n if (FUNCTION_KEYS + 1..=FUNCTION_KEYS + 24).contains(&n) => Key::Function((n - FUNCTION_KEYS) as u8),
         _ => Key::Character(
             char::from_u32(n)
                 .filter(|c| !c.is_control())

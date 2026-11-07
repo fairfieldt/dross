@@ -21,7 +21,10 @@ fn run(boot: &Bootstrap) -> i32 {
     };
     let view = match pair("block-start", "block-count") { Ok(v) => v, Err(()) => { println!("rv-storage: invalid block range"); return 1; } };
     match pair("write-start", "write-count") {
-        Ok(Some((start, count))) => if card.allow_writes(start, count).is_err() { println!("rv-storage: invalid write range"); return 1; },
+        Ok(Some((start, count))) => {
+            if let Err(e) = card.load_table() { println!("rv-storage: partition table {e:?}"); return 1; }
+            if card.allow_writes(start, count).is_err() { println!("rv-storage: refused write range"); return 1; }
+        },
         Ok(None) => {},
         Err(()) => { println!("rv-storage: invalid write range"); return 1; },
     }

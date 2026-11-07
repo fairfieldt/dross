@@ -114,7 +114,7 @@ impl Page {
         self.ui.update(self.doc, |d, _| d.take_activated()).flatten()
     }
     fn key(&mut self, key: Key, mods: Mods) {
-        self.ui.input(Input::Key { key, mods });
+        self.ui.input(Input::press(key, mods));
     }
     fn offset(&mut self) -> u32 {
         self.ui.frame().unwrap();
@@ -744,7 +744,7 @@ fn a_picture_shows_scaled_to_fit_and_its_shape_kept() {
     p.set(vec![section("a", vec![para("above"), image("wide.png", picture(1000, 100)), para("below")])]);
     let (name, rect) = p.get().pictures()[0].clone();
     assert_eq!(name, "wide.png");
-    assert!(rect.w <= 320 && rect.w <= W);
+    assert!(rect.w <= 320);
     assert_eq!(rect.h * 10, rect.w);
     assert!(pixels(&p, 0xff0000) > 0 && pixels(&p, 0x00ff00) > 0);
     assert!(p.get().text_rect("above").unwrap().y < rect.y);

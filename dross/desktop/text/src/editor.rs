@@ -3,7 +3,8 @@
 use crate::{Direction, GlyphMask, Style, TextSystem, alignment};
 use alloc::{string::String, vec::Vec};
 use parley::{
-    BaseDirection, PlainEditor, PlainEditorDriver, Selection, StyleProperty, fontique::Language,
+    Affinity, BaseDirection, Cursor, PlainEditor, PlainEditorDriver, Selection, StyleProperty,
+    fontique::Language,
 };
 
 /// A rectangle in layout coordinates.
@@ -204,10 +205,21 @@ impl Editor {
             .map_or(0, |l| crate::ceil(l.width()))
     }
 
+    /// Whether the text reads right to left, after `refresh`.
+    pub fn is_rtl(&self) -> bool {
+        self.inner.try_layout().is_some_and(|l| l.is_rtl())
+    }
+
     pub fn height(&self) -> u32 {
         self.inner
             .try_layout()
             .map_or(0, |l| crate::ceil(l.height()))
+    }
+
+    /// Height of the first lines only, after `refresh`.
+    pub fn height_of(&self, lines: usize) -> u32 {
+        let heights = self.inner.try_layout().into_iter().flat_map(|l| l.lines().take(lines));
+        crate::ceil(heights.map(|line| line.metrics().line_height).sum())
     }
 
     pub fn baseline(&self) -> i32 {
@@ -233,6 +245,20 @@ impl Editor {
         }
         self.inner
             .selection_geometry()
+            .into_iter()
+            .map(|(b, _)| bounds(b))
+            .collect()
+    }
+
+    /// Where a byte range of `raw_text` is drawn, after `refresh`. Mixed-direction text can have several rectangles.
+    pub fn rects(&self, range: core::ops::Range<usize>) -> Vec<Bounds> {
+        let Some(layout) = self.inner.try_layout() else {
+            return Vec::new();
+        };
+        let anchor = Cursor::from_byte_index(layout, range.start, Affinity::Downstream);
+        let focus = Cursor::from_byte_index(layout, range.end, Affinity::Upstream);
+        Selection::new(anchor, focus)
+            .geometry(layout)
             .into_iter()
             .map(|(b, _)| bounds(b))
             .collect()

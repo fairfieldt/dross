@@ -22,6 +22,8 @@ oscar-tls = { path = "../tls", optional = true }
 # Markdown in transcripts. No HTML output or command line.
 pulldown-cmark = { path = "../vendor/pulldown-cmark" }
 oscar-image = { path = "../image" }
+# SHA-256, to check a download. It's already here for TLS.
+ring = { version = "0.17", default-features = false }
 dross-rt = { path = "../../user/rt", default-features = false, optional = true }
 dross-abi = { path = "../../abi", optional = true }
 oscar-ui-native = { path = "../ui-native", optional = true }

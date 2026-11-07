@@ -41,11 +41,16 @@ fn main(h: Handle) -> i32 {
         [system.0 as u64, personality.0 as u64, 0, 0, 0, 0],
     )
     .expect("register Unix server");
-    let boot = Builder::default()
-        .handle("display", b.handle("display").unwrap())
-        .value("stride", b.value("display-stride").unwrap())
-        .value("width", b.value("display-width").unwrap())
-        .value("height", b.value("display-height").unwrap())
+    // Without firmware's display, as on RV64, oscar-windowcheck makes its own in memory.
+    let mut boot = Builder::default();
+    if let Some(display) = b.handle("display") {
+        boot = boot
+            .handle("display", display)
+            .value("stride", b.value("display-stride").unwrap())
+            .value("width", b.value("display-width").unwrap())
+            .value("height", b.value("display-height").unwrap());
+    }
+    let boot = boot
         .handle("windowd", b.handle("module/oscar-windowd").unwrap())
         .handle("doom", b.handle("module/oscar-doom").unwrap())
         .send()

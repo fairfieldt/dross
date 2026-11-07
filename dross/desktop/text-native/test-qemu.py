@@ -25,7 +25,7 @@ def image(init_conf, destination, extra=()):
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
         pass
     modules = [('oscar-textcheck', desktop / 'target/x86_64-unknown-none/release/oscar-textcheck'),
-               ('NotoSansCJKjp-Regular.otf', desktop / 'target/fonts/NotoSansCJKjp-Regular.otf')]
+               ('NotoSansCJKjp-Regular.otf', desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf')]
     modules += [(name, desktop / 'fonts' / name) for name in FONTS]
     modules += list(extra)
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', init_conf, '--rootfs', rootfs,

@@ -5,7 +5,7 @@ use oscar_desktop::server::Server;
 use oscar_desktop_gpu::power_protocol::{
     self as protocol, Failure, Lifecycle, Machine, REPLY_BYTES, Request, State,
 };
-use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS};
+use oscar_desktop_gpu::{Frame, Renderer, TOTAL_PIXELS, Turns};
 use oscar_desktop_native::{scanout::Scanout, windowd::Display};
 
 struct Config {
@@ -22,6 +22,7 @@ struct Output {
     renderer: Option<Renderer>,
     scanout: Option<Scanout>,
     frame: Frame,
+    turns: Turns,
     unknown_lease: bool,
 }
 impl Output {
@@ -219,47 +220,48 @@ impl Control {
         server: &mut Server,
         _display: &mut Display,
     ) -> Result<(), Error> {
-        if self.flush() {
-            if let Some(channel) = self.channel {
-                let mut bytes = [0; 64];
-                let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
-                match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
-                    Ok((n, count)) => {
-                        for &handle in &handles[..count] {
-                            let _ = sys::close(handle);
-                        }
-                        let request = (count == 0).then(|| Request::decode(&bytes[..n])).flatten();
-                        if let Some(request) = request {
-                            let reply = self.machine.handle(request, &mut Call { output, server });
-                            eprintln!(
-                                "windowd power: seq {} {:?} -> {:?}, status {}, generation {}",
-                                request.sequence,
-                                request.operation,
-                                reply.state,
-                                reply.status,
-                                reply.generation
-                            );
-                            self.pending = Some(reply.encode());
-                            self.flush();
-                        } else {
-                            eprintln!("windowd power: invalid private request; channel detached");
-                            self.detach();
-                        }
+        if self.flush()
+            && let Some(channel) = self.channel
+        {
+            let mut bytes = [0; 64];
+            let mut handles = [Handle(0); dross_abi::MSG_HANDLES];
+            match sys::channel_read(channel, &mut bytes, &mut handles, 0) {
+                Ok((n, count)) => {
+                    for &handle in &handles[..count] {
+                        let _ = sys::close(handle);
                     }
-                    Err(error) if oscar_desktop_native::idle(error) => {}
-                    Err(error) => {
-                        eprintln!("windowd power: private channel detached: {error:?}");
+                    let request = (count == 0).then(|| Request::decode(&bytes[..n])).flatten();
+                    if let Some(request) = request {
+                        let reply = self.machine.handle(request, &mut Call { output, server });
+                        eprintln!(
+                            "windowd power: seq {} {:?} -> {:?}, status {}, generation {}",
+                            request.sequence,
+                            request.operation,
+                            reply.state,
+                            reply.status,
+                            reply.generation
+                        );
+                        self.pending = Some(reply.encode());
+                        self.flush();
+                    } else {
+                        eprintln!("windowd power: invalid private request; channel detached");
                         self.detach();
                     }
                 }
+                Err(error) if oscar_desktop_native::idle(error) => {}
+                Err(error) => {
+                    eprintln!("windowd power: private channel detached: {error:?}");
+                    self.detach();
+                }
             }
         }
-        if self.machine.state() == State::Running && server.is_dirty() {
-            if let Err(error) = output.render(server) {
-                eprintln!(
-                    "windowd power: render failed, resources retained: {}",
-                    error.status
-                );
+        if self.machine.state() == State::Running {
+            let Output { renderer, scanout, frame, turns, .. } = output;
+            let result = turns.run(renderer.as_mut().unwrap(), frame, server, |_| {
+                scanout.as_mut().unwrap().present_ready().map(|_| ())
+            });
+            if let Err(error) = result {
+                eprintln!("windowd power: render failed, resources retained: {error:?}");
                 return Err(Error::NoResources);
             }
         }
@@ -297,6 +299,7 @@ pub fn run(b: Bootstrap, width: u32, height: u32, bus: Option<u32>, clockwise: b
         renderer: None,
         scanout: None,
         frame,
+        turns: Turns::default(),
         unknown_lease: false,
     };
     if output.open().is_err() {

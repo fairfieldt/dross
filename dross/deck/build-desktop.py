@@ -13,7 +13,7 @@ from build import ROOT, package, run
 
 OUT = ROOT / 'target/deck-desktop'
 FW_NAMES = ['sdma', 'pfp', 'me', 'ce', 'mec', 'mec2', 'rlc', 'asd', 'toc', 'dmcub']
-LAUNCHER_FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+FONTS = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
 # Scoped OpRegion grants from the tested LCD F7A0131 firmware. The service
 # rejects any access outside these ranges; readiness is required before DMA.
 ACPI_PORTS = [(0x62, 1), (0x66, 1), (0x64, 1), (0x6c, 1), (0x72, 2),
@@ -57,18 +57,21 @@ def network_driver_lines(args):
     return lines
 
 
+def font_grants():
+    return ' '.join(f'@module/{name}=file/{name}' for name in FONTS)
+
+
 def session_check_line(geometry, values):
     return ('native-check oscar-sessioncheck 0 @display=display @+scanout=scanout @seat=input '
             '@module/oscar-session=session @module/oscar-terminal=terminal-image '
             '@module/oscar-windowd-gpu=windowd-gpu @module/unix-terminal-bridge=terminal-bridge '
-            f'{geometry} {values}')
+            f'{font_grants()} {geometry} {values}')
 
 
 def launcher_line(args, values):
     """The launcher and what it can start. It needs Mesa's environment for Quake, whose data is the player's own."""
-    fonts = ' '.join(f'@module/{name}=file/{name}' for name in LAUNCHER_FONTS)
     data = '%quake=/data/quake ' if getattr(args, 'data', False) else ''
-    return f'native oscar-launcher @launch=windowd @module/oscar-quake=module/oscar-quake {fonts} {data}{values}'
+    return f'native oscar-launcher @launch=windowd @module/oscar-quake=module/oscar-quake {font_grants()} {data}{values}'
 
 
 def check_observation_ms(args):
@@ -140,6 +143,8 @@ def main():
          '--release', '--target', 'x86_64-unknown-none', '--target-dir', target])
     run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-desktop-native',
          '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
+    run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-trash',
+         '--features', 'app', '--bins', '--release', '--target', 'x86_64-unknown-none'])
     run(['cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-launcher',
          '--features', 'native', '--bins', '--release', '--target', 'x86_64-unknown-none'])
     stage(args, mesa, target)
@@ -162,14 +167,14 @@ def stage(args, mesa, target):
         files[name] = (desktop / 'target/x86_64-unknown-none/release' / name).read_bytes()
     for name in ['oscar-windowd-gpu', 'oscar-scanoutcheck']:
         files[name] = (gpu / name).read_bytes()
+    for name in FONTS:
+        files[name] = (desktop / 'fonts' / name).read_bytes()
     if args.check:
         files['oscar-windowpowercheck'] = (gpu / 'oscar-windowpowercheck').read_bytes()
         files['oscar-sessioncheck'] = (desktop / 'target/x86_64-unknown-none/release/oscar-sessioncheck').read_bytes()
     else:
         files['oscar-launcher'] = (desktop / 'target/x86_64-unknown-none/release/oscar-launcher').read_bytes()
         files['oscar-quake'] = (desktop / 'target/quake-musl/bin/oscar-quake').read_bytes()
-        for name in LAUNCHER_FONTS:
-            files[name] = (desktop / 'fonts' / name).read_bytes()
     files['busybox'] = (busybox / 'busybox').read_bytes()
     wifi = getattr(args, 'wifi_credentials', None) is not None
     if wifi:
@@ -187,7 +192,7 @@ def stage(args, mesa, target):
         for name in FW_NAMES:
             tar.add(args.firmware / f'vangogh_{name}.bin', arcname=f'lib/firmware/amdgpu/vangogh_{name}.bin')
         tar.add(ROOT.parent / 'driver/platform/tests/data/steamdeck-lcd-discovery.bin', arcname='discovery.bin')
-        for name in ['oscar-vkcheck', 'oscar-vkshare', 'oscar-dpmcheck']:
+        for name in ['oscar-vkcheck', 'oscar-vkshare', 'oscar-raycheck', 'oscar-dpmcheck']:
             tar.add(gpu / name, arcname=f'usr/bin/{name}')
         tar.add(OUT / 'client/libgpud_drm.so', arcname='usr/lib/libgpud_drm.so')
         tar.add(OUT / 'client/drminfo', arcname='usr/bin/drminfo')
@@ -241,6 +246,7 @@ def stage(args, mesa, target):
         'sleep 1500',
         f'check busybox 0 env {environment} /usr/bin/oscar-vkcheck --bus 4',
         f'check busybox 0 env {environment} /usr/bin/oscar-vkshare --bus 4',
+        f'check busybox 0 env {environment} /usr/bin/oscar-raycheck --bus 4',
     ]
     if args.check:
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:
@@ -249,11 +255,11 @@ def stage(args, mesa, target):
         conf += [session_check_line(geometry, values), f'sleep {check_observation_ms(args)}', 'reboot']
     else:
         conf += ['native deck-watchdog @watchdog=resource/physical',
-                 'start unix-terminal-bridge @terminal=terminal %columns=100 %rows=27',
+                 'start unix-terminal-bridge @terminal=terminal %columns=87 %rows=24',
                  'channel launch',
                  'native oscar-session @display=display @scanout=scanout @seat=input @terminal=terminal @launch=launcher '
                  '@module/oscar-windowd-gpu=module/oscar-windowd-gpu '
-                 '@module/oscar-terminal=module/oscar-terminal %app=terminal '
+                 f'@module/oscar-terminal=module/oscar-terminal {font_grants()} %app=terminal '
                  f'%client-width=800 %client-height=500 {geometry} {values}',
                  launcher_line(args, values)]
     files.update({'init.conf': ('\n'.join(conf) + '\n').encode(), 'entropy.seed': os.urandom(32),

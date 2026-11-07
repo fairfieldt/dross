@@ -3,8 +3,8 @@
 //! arrives as edits, and the program answers with new blocks, so it can keep the text in any form.
 use super::picture::{Picture, scale_into};
 use crate::{
-    Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Proposal, Rect, Role, Semantics, Size,
-    Widget,
+    Cursor, Cx, Event, Handled, InputEvent, Key, Mods, Msg, PaintCx, Preedit, Proposal, Rect, Role, Semantics,
+    Size, TextInput, Widget,
 };
 use alloc::{
     rc::Rc,
@@ -17,6 +17,9 @@ use oscar_text::{Align, Bounds, Caret, Family, RichLayout, Span, Style, TextLayo
 
 const PAD: u32 = 6;
 const BLINK: u64 = 530_000_000;
+/// How many times it turns on or off before staying on, about ten seconds with nothing happening, as
+/// on other desktops. A window left alone with a caret in it then does no work.
+const BLINKS: u32 = 19;
 const SQUIGGLE: u32 = 0xd01818;
 const GUIDE: u32 = 0xb4b4ae;
 const BREAK: u32 = 0x8a8a84;
@@ -182,6 +185,9 @@ impl Slot {
             _ => None,
         }
     }
+    fn is_rtl(&self) -> bool {
+        self.layout.as_ref().is_some_and(RichLayout::is_rtl)
+    }
 }
 
 /// Editable styled text in blocks. Put it in a `Scroll`. Emits `Event::Changed` when the user edits,
@@ -209,9 +215,15 @@ pub struct RichEditor {
     /// Where each page after the first starts, as heights in this control.
     breaks: Vec<u32>,
     caret_on: bool,
+    /// How many more times it turns on or off.
+    blinks: u32,
     selecting: bool,
+    /// The pointer is beside the sheet of paper, with no text there.
+    off_sheet: bool,
     scale: u32,
     highlight: Option<(usize, u32)>,
+    /// What's being composed. It's drawn in the text at the start of the selection and isn't part of the blocks.
+    composing: Option<Preedit>,
 }
 impl RichEditor {
     /// `label` names it for tests and assistive technology.
@@ -235,9 +247,12 @@ impl RichEditor {
             height: 0,
             breaks: Vec::new(),
             caret_on: true,
+            blinks: BLINKS,
             selecting: false,
+            off_sheet: false,
             scale: 1,
             highlight: None,
+            composing: None,
         }
     }
     /// Draws on a sheet of paper, with margins and the lines where pages would end.
@@ -354,6 +369,10 @@ impl RichEditor {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         self.edit(cx, RichEdit::Replace { from, to, text });
     }
+    /// What's being composed, not yet part of the text.
+    pub fn composing(&self) -> Option<&str> {
+        self.composing.as_ref().map(|preedit| preedit.utf8.as_str())
+    }
     /// How many pages the text takes.
     pub fn pages(&self) -> usize {
         self.breaks.len() + 1
@@ -402,18 +421,54 @@ impl RichEditor {
         }
     }
 
+    /// Where the caret is in what's drawn, which has any composition in it.
     fn caret(&self) -> Caret {
-        Caret {
-            byte: self.focus.byte,
-            upstream: self.upstream,
+        match &self.composing {
+            Some(preedit) => Caret {
+                byte: self.ordered().0.byte + preedit.cursor.unwrap_or(0) as usize,
+                upstream: false,
+            },
+            None => Caret {
+                byte: self.focus.byte,
+                upstream: self.upstream,
+            },
         }
     }
+    /// Which block the caret is in.
+    fn caret_block(&self) -> usize {
+        if self.composing.is_some() {
+            self.ordered().0.block
+        } else {
+            self.focus.block
+        }
+    }
+    /// The composition is now this, or nothing. The block it's in lays out anew.
+    fn set_composing(&mut self, cx: &mut Cx, preedit: Option<Preedit>) {
+        self.composing = preedit;
+        let block = self.ordered().0.block;
+        if let Some(slot) = self.slots.get_mut(block) {
+            slot.layout = None;
+        }
+        self.show_caret(cx);
+        cx.relayout();
+        cx.repaint();
+    }
+    /// Keeps what's being composed as typed text, when the input method hasn't said so itself.
+    fn commit_composing(&mut self, cx: &mut Cx) {
+        if let Some(preedit) = self.composing.clone() {
+            self.set_composing(cx, None);
+            let (from, to) = self.ordered();
+            self.edit(cx, RichEdit::Replace { from, to, text: preedit.utf8 });
+            cx.end_composition();
+        }
+    }
+    /// Where a block's text starts. Its indent is on the side it reads from.
     fn text_x(&self, slot: &Slot) -> i32 {
-        (self.left + slot.block.indent) as i32
+        (self.left + if slot.is_rtl() { 0 } else { slot.block.indent }) as i32
     }
     /// Where the caret is drawn, in logical pixels in the control.
     fn caret_rect(&self) -> Option<Rect> {
-        let slot = self.slots.get(self.focus.block)?;
+        let slot = self.slots.get(self.caret_block())?;
         let x = self.text_x(slot);
         match &slot.layout {
             Some(layout) => {
@@ -461,11 +516,30 @@ impl RichEditor {
         }
     }
 
+    fn lay_out_at(&mut self, cx: &mut Cx, width: u32) {
+        self.width = width;
+        match self.sheet {
+            Some(sheet) => {
+                self.left = (width.saturating_sub(sheet.width) / 2) + sheet.left;
+                self.text_width = sheet.width.saturating_sub(sheet.left + sheet.right);
+                (self.top, self.bottom) = (sheet.top, sheet.bottom);
+            }
+            None => {
+                self.left = PAD;
+                self.text_width = width.saturating_sub(PAD * 2);
+                (self.top, self.bottom) = (PAD, PAD);
+            }
+        }
+        self.scale = cx.scale();
+        self.lay_out(cx);
+    }
+
     fn lay_out(&mut self, cx: &mut Cx) {
         let scale = cx.scale();
         let (language, shape) = (cx.intl().language().to_string(), self.text_width);
+        let composed = self.ordered().0;
         let mut y = self.top;
-        for slot in &mut self.slots {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
             let width = shape.saturating_sub(slot.block.indent);
             let physical = width.saturating_mul(scale);
             y += slot.block.above;
@@ -484,8 +558,19 @@ impl RichEditor {
                         }
                         Some(layout) => layout.rewrap(Some(physical)),
                         None => {
+                            // What's being composed takes its place in the text, in the style around it.
+                            let preedit = self.composing.as_ref().filter(|_| index == composed.block);
+                            let spliced = preedit.map(|preedit| {
+                                let at = composed.byte.min(text.len());
+                                alloc::format!("{}{}{}", &text[..at], preedit.utf8, &text[at..])
+                            });
+                            let moved = preedit.map_or(0, |preedit| preedit.utf8.len());
                             // An empty paragraph is as tall as a line of its font.
-                            let shown = if text.is_empty() { " " } else { text.as_str() };
+                            let shown = match &spliced {
+                                Some(spliced) => spliced.as_str(),
+                                None if text.is_empty() => " ",
+                                None => text.as_str(),
+                            };
                             // The block's font comes first, so that the spans' own win.
                             let base = slot.block.family.clone().map(|family| Span {
                                 range: 0..shown.len(),
@@ -496,6 +581,15 @@ impl RichEditor {
                                 .into_iter()
                                 .chain(spans.iter().map(|span| Span {
                                     size: span.size.map(|s| s.saturating_mul(scale)),
+                                    range: if preedit.is_none() {
+                                        span.range.clone()
+                                    } else if span.range.start >= composed.byte {
+                                        span.range.start + moved..span.range.end + moved
+                                    } else if span.range.end >= composed.byte {
+                                        span.range.start..span.range.end + moved
+                                    } else {
+                                        span.range.clone()
+                                    },
                                     ..span.clone()
                                 }))
                                 .collect();
@@ -573,15 +667,19 @@ impl RichEditor {
     fn edit(&mut self, cx: &mut Cx, edit: RichEdit) {
         self.edits.push(edit);
         self.goal = None;
-        self.caret_on = true;
-        cx.set_timer(BLINK);
+        self.show_caret(cx);
         let id = cx.id();
         cx.emit(Event::Changed(id));
     }
+    /// Shows the caret, and starts blinking it again.
+    fn show_caret(&mut self, cx: &mut Cx) {
+        self.caret_on = true;
+        self.blinks = BLINKS;
+        cx.set_timer(BLINK);
+    }
     /// The caret moved: shows it and tells the program.
     fn moved(&mut self, cx: &mut Cx) {
-        self.caret_on = true;
-        cx.set_timer(BLINK);
+        self.show_caret(cx);
         self.reveal(cx);
         let id = cx.id();
         cx.emit(Event::Selected(id));
@@ -782,8 +880,13 @@ impl RichEditor {
         self.edit(cx, RichEdit::Replace { from, to, text: String::new() });
     }
     fn key(&mut self, cx: &mut Cx, key: Key, mods: Mods) -> Handled {
+        // Alt with these is the program's, as Back and Forward are in a browser. Ctrl moves by words.
+        if mods.has(Mods::ALT) && matches!(key, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End) {
+            return Handled::No;
+        }
         let extend = mods.has(Mods::SHIFT);
-        let word = mods.has(Mods::CTRL) || mods.has(Mods::ALT);
+        let word = mods.has(Mods::CTRL);
+        let word_delete = word || mods.has(Mods::ALT);
         let command = mods.has(Mods::SUPER);
         match key {
             Key::Left if command => self.line_edge(cx, false, extend),
@@ -798,10 +901,11 @@ impl RichEditor {
             Key::End if word => self.document_edge(cx, true, extend),
             Key::Home => self.line_edge(cx, false, extend),
             Key::End => self.line_edge(cx, true, extend),
-            Key::PageUp => self.page(cx, false, extend),
-            Key::PageDown => self.page(cx, true, extend),
-            Key::Backspace => self.delete(cx, false, word),
-            Key::Delete => self.delete(cx, true, word),
+            // With Ctrl it's the program's, as going between tabs is.
+            Key::PageUp if !word => self.page(cx, false, extend),
+            Key::PageDown if !word => self.page(cx, true, extend),
+            Key::Backspace => self.delete(cx, false, word_delete),
+            Key::Delete => self.delete(cx, true, word_delete),
             Key::Enter => {
                 let (from, to) = self.ordered();
                 self.edit(cx, RichEdit::Break { from, to, hard: extend });
@@ -859,24 +963,16 @@ impl Widget for RichEditor {
         let width = proposal
             .width
             .unwrap_or_else(|| self.sheet.map_or(400, |sheet| sheet.width));
-        self.width = width;
-        match self.sheet {
-            Some(sheet) => {
-                self.left = (width.saturating_sub(sheet.width) / 2) + sheet.left;
-                self.text_width = sheet.width.saturating_sub(sheet.left + sheet.right);
-                (self.top, self.bottom) = (sheet.top, sheet.bottom);
-            }
-            None => {
-                self.left = PAD;
-                self.text_width = width.saturating_sub(PAD * 2);
-                (self.top, self.bottom) = (PAD, PAD);
-            }
-        }
-        self.scale = cx.scale();
-        self.lay_out(cx);
+        self.lay_out_at(cx, width);
         Size {
             width,
             height: self.height,
+        }
+    }
+    fn arrange(&mut self, cx: &mut Cx, size: Size) {
+        // Its measure at this width may be one kept from before, which leaves the lines as they were.
+        if size.width != self.width {
+            self.lay_out_at(cx, size.width);
         }
     }
     fn paint(&self, cx: &mut PaintCx) {
@@ -897,6 +993,8 @@ impl Widget for RichEditor {
         let focused = cx.focused();
         let selection = if focused { colors.selection } else { theme.shadow };
         let (from, to) = self.ordered();
+        // What's being composed takes the selection's place for now.
+        let (shown_from, shown_to) = if self.composing.is_some() { (from, from) } else { (from, to) };
         let scale = cx.scale();
         for (index, slot) in self.slots.iter().enumerate() {
             let tall = slot.height + slot.block.above + slot.block.below;
@@ -912,13 +1010,17 @@ impl Widget for RichEditor {
                 let width = self.text_width.saturating_sub(slot.block.indent);
                 cx.fill(Rect::new(x - 2, y, width + 4, slot.height), color);
             }
+            // Where the text's far edge is, for what goes outside it in a block that reads right to left.
+            let far = x + self.text_width.saturating_sub(slot.block.indent) as i32;
             if slot.block.bar {
-                cx.fill(Rect::new(x - 10, y, 2, slot.height), theme.shadow);
+                let bar_x = if slot.is_rtl() { far + 8 } else { x - 10 };
+                cx.fill(Rect::new(bar_x, y, 2, slot.height), theme.shadow);
             }
             if slot.block.rule_above {
-                cx.fill(Rect::new(x, y - 4, 96, 1), colors.ink);
+                let rule_x = if slot.is_rtl() { far - 96 } else { x };
+                cx.fill(Rect::new(rule_x, y - 4, 96, 1), colors.ink);
             }
-            let selected = (index >= from.block && index <= to.block && from != to).then(|| {
+            let selected = (index >= shown_from.block && index <= shown_to.block && shown_from != shown_to).then(|| {
                 let start = if index == from.block { from.byte } else { 0 };
                 let end = if index == to.block { to.byte } else { slot.len() };
                 start..end
@@ -940,7 +1042,8 @@ impl Widget for RichEditor {
                     }
                     if let Some(marker) = &slot.marker {
                         let width = marker.width().div_ceil(scale) as i32;
-                        cx.text(marker, x - width - 6, y, colors.ink);
+                        let marker_x = if slot.is_rtl() { far + 6 } else { x - width - 6 };
+                        cx.text(marker, marker_x, y, colors.ink);
                     }
                     cx.rich_text(layout, x, y, colors.ink, None, None);
                     for rect in &rects {
@@ -949,6 +1052,25 @@ impl Widget for RichEditor {
                     for range in &slot.block.squiggles {
                         for rect in layout.rects(range.clone()) {
                             squiggle(cx, x, y, rect);
+                        }
+                    }
+                    // Each piece of a composition gets a line under it, a gap from the next, and the one worked on a
+                    // thicker line.
+                    if let Some(preedit) = self.composing.as_ref().filter(|_| index == from.block) {
+                        let mut at = from.byte;
+                        for segment in &preedit.segments {
+                            let end = at + segment.len as usize;
+                            let thick = scale * if segment.emphasis { 2 } else { 1 };
+                            for rect in layout.rects(at..end) {
+                                let line = Bounds {
+                                    y: rect.y + rect.height as i32 - thick as i32,
+                                    width: rect.width.saturating_sub(scale),
+                                    height: thick,
+                                    ..rect
+                                };
+                                cx.fill_physical(x, y, line, colors.ink);
+                            }
+                            at = end;
                         }
                     }
                 }
@@ -975,8 +1097,12 @@ impl Widget for RichEditor {
                 }
             }
         }
-        if focused && self.caret_on && from == to {
-            let slot = self.slots.get(self.focus.block);
+        let caret_shows = match &self.composing {
+            Some(preedit) => preedit.cursor.is_some(),
+            None => from == to,
+        };
+        if focused && self.caret_on && caret_shows {
+            let slot = self.slots.get(self.caret_block());
             match slot.and_then(|slot| slot.layout.as_ref().map(|layout| (slot, layout))) {
                 Some((slot, layout)) => {
                     let bounds = layout.caret_bounds(self.caret());
@@ -997,8 +1123,24 @@ impl Widget for RichEditor {
             }
         }
     }
+    fn cursor(&self) -> Cursor {
+        if self.selecting || !self.off_sheet {
+            Cursor::IBeam
+        } else {
+            Cursor::Arrow
+        }
+    }
     fn event(&mut self, cx: &mut Cx, event: &InputEvent) -> Handled {
+        if let InputEvent::PointerMove { x, .. } = *event {
+            let left = self.sheet_left();
+            self.off_sheet = self.sheet.is_some_and(|sheet| x < left || x >= left + sheet.width as i32);
+        }
         match *event {
+            // A press ends what's being composed, which has the program change the text under it.
+            InputEvent::PointerDown { .. } if self.composing.is_some() => {
+                self.commit_composing(cx);
+                Handled::Yes
+            }
             InputEvent::PointerDown { x, y, clicks } => {
                 let (place, upstream) = self.hit(x, y);
                 self.goal = None;
@@ -1046,13 +1188,25 @@ impl Widget for RichEditor {
                     self.moved(cx);
                 }
                 let id = cx.id();
-                cx.emit(Event::ContextMenu { id, x, y });
+                cx.emit(Event::ContextMenu { id, row: None, x, y });
                 Handled::Yes
             }
             InputEvent::Text(text) => {
+                if self.composing.is_some() {
+                    self.set_composing(cx, None);
+                }
                 let (from, to) = self.ordered();
                 let text = String::from(text);
                 self.edit(cx, RichEdit::Replace { from, to, text });
+                Handled::Yes
+            }
+            InputEvent::Preedit(preedit) => {
+                let preedit = (!preedit.utf8.is_empty()).then(|| preedit.clone());
+                self.set_composing(cx, preedit);
+                Handled::Yes
+            }
+            InputEvent::EndComposition => {
+                self.commit_composing(cx);
                 Handled::Yes
             }
             InputEvent::Paste(text) => {
@@ -1061,12 +1215,12 @@ impl Widget for RichEditor {
             }
             InputEvent::Key { key, mods } => self.key(cx, key, mods),
             InputEvent::FocusIn => {
-                self.caret_on = true;
-                cx.set_timer(BLINK);
+                self.show_caret(cx);
                 cx.repaint();
                 Handled::Yes
             }
             InputEvent::FocusOut => {
+                self.commit_composing(cx);
                 cx.cancel_timer();
                 cx.repaint();
                 Handled::Yes
@@ -1077,13 +1231,22 @@ impl Widget for RichEditor {
     fn focusable(&self) -> bool {
         true
     }
+    fn text_input(&self) -> Option<TextInput> {
+        Some(TextInput {
+            caret: self.caret_rect().unwrap_or_default(),
+            ..TextInput::default()
+        })
+    }
     fn wants_tab(&self) -> bool {
         true
     }
     fn timer(&mut self, cx: &mut Cx) {
         if cx.is_focused() && cx.window_focused() {
-            self.caret_on = !self.caret_on;
-            cx.set_timer(BLINK);
+            self.blinks = self.blinks.saturating_sub(1);
+            self.caret_on = self.blinks == 0 || !self.caret_on;
+            if self.blinks != 0 {
+                cx.set_timer(BLINK);
+            }
             if let Some(rect) = self.caret_rect() {
                 let width = self.colors.map_or(1, |c| c.caret_width);
                 cx.repaint_rect(Rect::new(rect.x - 1, rect.y, width + 2, rect.h));
@@ -1102,6 +1265,7 @@ impl Widget for RichEditor {
             role: Role::TextField,
             name: self.name.clone(),
             value,
+            ..Semantics::default()
         }
     }
 }

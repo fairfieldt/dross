@@ -212,7 +212,6 @@ fn main() {
         // The engine's main is called from the Rust main, which opens the window first.
         .define("main", "quake_main")
         .define("vkCreateDevice", "oscar_quake_create_device")
-        .define("vkEnumerateDeviceExtensionProperties", "oscar_quake_device_extensions")
         .std("gnu11")
         .warnings(false)
         .flag("-fno-common")

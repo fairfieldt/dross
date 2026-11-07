@@ -69,8 +69,8 @@ fn words_are_what_the_segmenter_says_they_are() {
 fn language_selects_the_regional_han_face() {
     let mut system = TextSystem::new(1 << 20);
     system.register(load("fonts/NotoSans-Regular.ttf"));
-    let jp = system.register(load("target/fonts/NotoSansCJKjp-Regular.otf"))[0];
-    let sc = system.register(load("target/fonts/NotoSansCJKsc-Regular.otf"))[0];
+    let jp = system.register(load("fonts/cjk/NotoSansCJKjp-Regular.otf"))[0];
+    let sc = system.register(load("fonts/cjk/NotoSansCJKsc-Regular.otf"))[0];
     // 直 and 骨 are drawn differently in Japan and China.
     let font = |system: &mut TextSystem, locale| {
         let style = Style {

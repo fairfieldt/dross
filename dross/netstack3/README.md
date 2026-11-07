@@ -23,8 +23,9 @@ The script prepares pinned sources, uses this directory's toolchain and release
 profile, and stages `unix-netd` and `native-net-test` under the Unix workspace's
 native output directory. `../unix/build.sh` calls it automatically. The normal
 Unix/QEMU test image runs native capability tests before the Linux and SSH tests.
-Native UDP, IPv6 and DNS are implemented. DHCP, router-advertisement address
-configuration, shared-memory I/O and administration remain future work.
+Native UDP, IPv6 and DNS are implemented. With `dhcp 1` the service keeps an IPv4
+address from a server ([dhcp/](dhcp/)); IPv6 addresses and routes also come from
+router advertisements. Shared-memory I/O and administration remain future work.
 
 Run from this directory with Python 3.12+ and rustup:
 
@@ -93,7 +94,7 @@ Both patches are checked before application and on repeated runs.
 
 The service admits at most 32 sockets, including reserved passive backlog slots
 and closing connections. A listener reserves one to four backlog slots. TCP
-buffers hold 32 KiB in each direction. Closing a pending connection aborts it;
+buffers hold 128 KiB in each direction. Closing a pending connection aborts it;
 an established connection may drain for at most five seconds after its last
 control endpoint closes. Loopback aliases, frame queues, timer dispatch batches,
 deferred work and connection tracking are bounded. The connection-tracking
@@ -126,9 +127,9 @@ The production core is `no_std`; the host harness and upstream test helpers use
 `std` and host synchronization. `native/` implements independent production
 binding traits against Oscar's runtime: logical and atomic time, cancellation,
 locks, fixed TCP rings, fallible TX allocation, bounded queues and secure syscall
-entropy, including the IPv6 state builder's required SLAAC secret. The proof
-creates a fresh secret for each endpoint; persistent production IPv6 identity
-policy is outside this test. It instantiates two full cores with simulated links in one native
+entropy, including the IPv6 state builder's required SLAAC secret. Each start
+creates a fresh secret, so SLAAC addresses change between boots: nothing persists
+one yet. It instantiates two full cores with simulated links in one native
 process. It does not use the host fake bindings or acquire a live NIC.
 
 Build a verified staging copy without launching it:

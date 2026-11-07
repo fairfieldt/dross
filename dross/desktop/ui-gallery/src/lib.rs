@@ -13,6 +13,8 @@ use oscar_ui::{
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
+pub mod controls;
+
 pub const WIDTH: u32 = 480;
 pub const HEIGHT: u32 = 360;
 
@@ -86,14 +88,9 @@ pub const SAMPLES: &[&str] = &[
     "line 15",
 ];
 
-/// Typing, as the seat delivers it.
+/// Typing, as the window server delivers it.
 pub fn type_text<B: Backend>(ui: &mut Ui<B>, text: &str) {
-    for c in text.chars() {
-        ui.input(Input::Key {
-            key: Key::Character(c),
-            mods: Mods::default(),
-        });
-    }
+    ui.type_text(text);
 }
 
 /// One named state of the form window. Every platform must reach the same pixels.
@@ -181,6 +178,18 @@ pub const SCENES: &[Scene] = &[
         run: scrolled,
     },
     Scene {
+        name: "en-XA",
+        locale: "en-XA",
+        scale: 1,
+        run: filled,
+    },
+    Scene {
+        name: "ar-XB",
+        locale: "ar-XB",
+        scale: 1,
+        run: filled,
+    },
+    Scene {
         name: "ja",
         locale: "ja",
         scale: 1,
@@ -212,7 +221,7 @@ pub fn play<B: Backend>(
     ui.frame()?;
     let shared = core::cell::RefCell::new(&mut ui);
     (scene.run)(&mut Script {
-        keys: &mut |key, mods| shared.borrow_mut().input(Input::Key { key, mods }),
+        keys: &mut |key, mods| shared.borrow_mut().input(Input::press(key, mods)),
         text: &mut |text| type_text(*shared.borrow_mut(), text),
     });
     ui.frame()?;

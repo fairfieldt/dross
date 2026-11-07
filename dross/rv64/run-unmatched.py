@@ -95,6 +95,14 @@ def validate_bundle(bundle):
         raise ValueError("initrd module bundle has no init")
 
 
+def lasts(path):
+    """Whether a file will still be there later: /tmp empties and target/ may be deleted at any time."""
+    resolved = path.resolve()
+    return not ("target" in resolved.parts or resolved.is_relative_to("/tmp")
+                or resolved.is_relative_to("/private/tmp") or resolved.is_relative_to("/var/folders")
+                or resolved.is_relative_to("/private/var/folders"))
+
+
 def evidence_paths(log, initrd=False):
     paths = [log, log.with_suffix('.Image'), log.with_suffix('.openocd.log')]
     if initrd:
@@ -178,14 +186,16 @@ def jtag_upload(console, jtag, config, debug, snapshot, payload, initrd_snapshot
 
 
 def network_load(console, server, payload, bundle):
+    # Here it takes 0.08 s; the new U-Boot would spend 1.9 s setting up the card first.
+    # The DTB stays in RAM through the chainload.
+    if b"bytes read" not in console.command("fatload mmc 0:3 0x88000000 /hifive-unmatched-a00.dtb"):
+        raise RuntimeError("stock DTB not loaded")
     netboot.chain_to_stored_uboot(console)
     netboot.join_network(console, server)
     netboot.fetch(console, server, "Image", IMAGE_LOAD, payload)
     if bundle is not None:
         netboot.fetch(console, server, "initrd", INITRD_LOAD, bundle)
     console.command("pci enum")
-    if b"bytes read" not in console.command("fatload mmc 0:3 0x88000000 /hifive-unmatched-a00.dtb"):
-        raise RuntimeError("stock DTB not loaded")
     netboot.install_seed(console, DTB_LOAD)
     print("Fresh per-boot entropy installed in RAM DTB.", flush=True)
     # booti would otherwise leave a second copy of the seed where it relocates the DTB.
@@ -221,11 +231,15 @@ def main():
             netboot.check_public(bundle, "initrd")
     config = Path(__file__).with_name("unmatched.cfg")
     args.log.parent.mkdir(parents=True, exist_ok=True)
-    # Snapshot the exact payload before touching hardware; keep all evidence.
+    # Identify what ran. A copy is only for what the JTAG upload reads, and a source that won't last.
     _, snapshot, jtag_log = outputs[:3]
     initrd_snapshot = outputs[3] if bundle is not None else None
-    with snapshot.open("xb") as out: out.write(payload)
-    if initrd_snapshot is not None:
+    print(f"Image {args.image.resolve()} SHA256 {hashlib.sha256(payload).hexdigest()}", flush=True)
+    if bundle is not None:
+        print(f"initrd {args.initrd.resolve()} SHA256 {hashlib.sha256(bundle).hexdigest()}", flush=True)
+    if args.jtag_upload or not lasts(args.image):
+        with snapshot.open("xb") as out: out.write(payload)
+    if bundle is not None and (args.jtag_upload or not lasts(args.initrd)):
         with initrd_snapshot.open("xb") as out: out.write(bundle)
     with args.log.open("xb") as log, jtag_log.open("xb") as debug, outputs[-1].open("xb") as server_log:
         console = server = None

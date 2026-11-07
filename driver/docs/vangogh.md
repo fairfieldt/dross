@@ -275,6 +275,14 @@ allocating/retiring host buffers while KIQ was ready. The run received 20 MSI
 notifications, disabled the engines/contexts and exited 0. Source and camera
 evidence are in `results/deck-20261103/boot37`.
 
+Clients have the high address range, as on Linux (`amdgpu_kms.c`, and
+`amdgpu_gem_va_ioctl`). `AMDGPU_INFO_DEV_INFO` reports it, `Client::va` refuses
+the hole and takes the top 16 bits off for the page tables, and IBs and packets
+keep each address as the client wrote it. RADV's ray traversal needs this: it
+rebuilds a node's address by setting those top bits. The startup test above
+runs again at the start of the high range, where RADV keeps its 32-bit buffers.
+Southern Islands translates 40 bits and has no high range.
+
 The CPU table check independently walks high/last-page addresses, cross-leaf
 mappings, physical and system entries, fragments, unmap and replacement. A
 limited VRAM carve-out forces allocation failure and verifies existing

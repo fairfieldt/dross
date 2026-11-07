@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 use oscar_text::TextLayout;
 use oscar_ui::{
-    Action, Backend, Cx, Event, Handled, Id, InputEvent, Key, PaintCx, Proposal, Rect, Role,
+    Action, Backend, Cx, Event, Handled, Id, InputEvent, Intl, Key, PaintCx, Proposal, Rect, Role,
     Semantics, Size, Ui, Widget,
     widgets::{Column, TextArea},
 };
@@ -27,23 +27,43 @@ pub struct Program {
     pub name: String,
 }
 
-/// What a program reaches through the service broker.
+/// Something a program reaches through the service broker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
-    Nothing,
     Files,
     Network,
 }
 
-/// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT files|network|- NAME...`
+/// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
+/// `files`, `network`, both as `files,network`, or `-` for nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
     pub program: String,
     pub native: bool,
     pub size: (u32, u32),
-    pub reach: Reach,
+    pub reach: Vec<Reach>,
     pub name: String,
+}
+
+/// What a line says a program reaches. A word that isn't known, or one said twice, makes it not a line.
+fn reach(word: &str) -> Option<Vec<Reach>> {
+    if word == "-" {
+        return Some(Vec::new());
+    }
+    let mut reach = Vec::new();
+    for name in word.split(',') {
+        let one = match name {
+            "files" => Reach::Files,
+            "network" => Reach::Network,
+            _ => return None,
+        };
+        if reach.contains(&one) {
+            return None;
+        }
+        reach.push(one);
+    }
+    Some(reach)
 }
 
 /// One line of the list, or `None` if it isn't one. Blank lines and comments aren't.
@@ -58,12 +78,7 @@ pub fn app_line(line: &str) -> Option<AppLine> {
     };
     let (width, height) = words.next()?.split_once('x')?;
     let size = (width.parse().ok()?, height.parse().ok()?);
-    let reach = match words.next()? {
-        "-" => Reach::Nothing,
-        "files" => Reach::Files,
-        "network" => Reach::Network,
-        _ => return None,
-    };
+    let reach = reach(words.next()?)?;
     let name: Vec<&str> = words.collect();
     (!name.is_empty()).then(|| AppLine {
         command: String::from(command),
@@ -84,13 +99,10 @@ pub enum Outcome {
     Launch(usize),
 }
 
-fn fold(text: &str) -> String {
-    text.chars().flat_map(char::to_lowercase).collect()
-}
-
-/// The programs matching what's typed, best first: names starting with it, then containing it.
-/// Nothing typed matches everything, in order.
-pub fn matches(names: &[(String, &str)], query: &str) -> Vec<usize> {
+/// The programs matching what's typed, in the user's language, best first: names starting with it, then containing
+/// it. Nothing typed matches everything, in order.
+pub fn matches(intl: &Intl, names: &[(String, &str)], query: &str) -> Vec<usize> {
+    let fold = |text: &str| intl.lowercase(text);
     let query = fold(query.trim());
     let mut starts = Vec::new();
     let mut contains = Vec::new();
@@ -129,19 +141,11 @@ impl Results {
     }
     fn show(&mut self, cx: &mut Cx, names: &[String], matching: &[usize]) {
         let size = cx.theme().text_size;
-        let language = String::from(cx.intl().language());
-        let base = cx.interface_style(size);
-        let style = oscar_text::Style {
-            size: base.size,
-            family: base.family,
-            direction: base.direction,
-            align: base.align,
-            locale: Some(&language),
-        };
         self.rows.clear();
         self.names = names.into();
         for &index in matching {
-            let layout = cx.shared_text().layout(&names[index], &style, None);
+            let (text, style) = cx.interface_text(size);
+            let layout = text.layout(&names[index], &style, None);
             self.row_height = cx.to_logical(layout.height()) + ROW_PAD * 2;
             self.rows.push(Row { index, layout });
         }
@@ -221,6 +225,7 @@ impl Widget for Results {
                 .chosen()
                 .map(|i| alloc::format!("{i}"))
                 .unwrap_or_default(),
+            ..Semantics::default()
         }
     }
     fn action(&mut self, cx: &mut Cx, action: &Action) {
@@ -272,7 +277,7 @@ impl Launcher {
             .cloned()
             .zip(self.commands.iter().map(String::as_str))
             .collect();
-        let matching = matches(&pairs, &query);
+        let matching = matches(ui.intl(), &pairs, &query);
         let names = &self.names;
         ui.update(self.results, |results, cx| {
             results.show(cx, names, &matching)

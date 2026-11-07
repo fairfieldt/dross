@@ -104,10 +104,11 @@ At least one Linux or native factory must be supplied. Optional values: `ip` (IP
 through 10.0.2.2. With an explicit `ip`, no gateway is assumed. Loopback covers
 127.0.0.0/8 and the configured local address. Native clients also have IPv6 TCP,
 IPv4/IPv6 UDP and a separate A/AAAA resolver. The Linux adapter has IPv4 TCP and UDP.
-IPv6 supplies `::1`, a derived link-local address, and optional `ip6`, `prefix6`
-and `gateway6` configuration. Ethernet DAD completes before online READY; an
-offline link still permits loopback. Global addresses/routes are static; DHCP
-and router-advertisement configuration are not implemented.
+IPv6 supplies `::1`, a derived link-local address, addresses and routes from
+router advertisements, and optional static `ip6`, `prefix6` and `gateway6`. Ethernet
+DAD completes before online READY; an offline link still permits loopback. `dhcp 1`
+takes the place of `ip` and `prefix`: the service renews the lease for as long as it
+runs, and READY waits up to 15 s for a first lease. `gateway` overrides its router.
 
 Optional `@native/connect`, `@native/listen`, `@native/network` and
 `@native/datagram` handles seed connect-only, listen-only, combined connect/listen,
@@ -161,7 +162,7 @@ separate exclusive framebuffer/input handoff before hardware use.
   multithreaded process copies only the calling thread, and exec ends the other threads.
 * Bounded RAM filesystem: directories, file creation/writes/truncation, unlink,
   rename, symlinks, working directories, mode/ownership checks and timestamps.
-  Eight MiB per file, 24 MiB total live file contents, 4096 namespace entries.
+  Eight MiB per file, 24 MiB total live file contents, 4096 namespace entries; 64 MiB and 512 MiB with 8 GiB of RAM free at start.
   File descriptions survive unlink. This is volatile storage, not a disk port.
 * Named pipes: `mknod` and `mknodat` make FIFOs and regular files, on a disk or in the RAM tree, and no other kind. A FIFO opens
   for reading or for writing, blocking for the other side unless `O_NONBLOCK`, and not for both at once.
