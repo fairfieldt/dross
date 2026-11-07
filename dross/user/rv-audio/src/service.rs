@@ -92,11 +92,12 @@ impl Service{
         if let Err(error)=result{let _=sys::close(server);let _=sys::close(client);return Err(error);}
         Ok(client)
     }
-    /// Stop the worker; every playback is deadline-bounded, so this is too.
+    /// Stop within20s, including up to8 in-flight session requests and HDA reset.
     /// An error means HDA stop was not proved: retain the display.
     pub fn stop(mut self)->sys::Result<()>{
         sys::channel_write(self.control.0,&[STOP],&[])?;
-        self.worker.take().unwrap().join()?;
+        let mut worker=self.worker.take().unwrap();
+        worker.wait_until(sys::after_ms(20_000))?;
         
         match self.stopped.load(Ordering::Acquire){0=>Ok(()),_=>Err(Error::NoResources)}
     }
@@ -104,11 +105,14 @@ impl Service{
 fn serve(host:&mut AudioHost,output:&Output,control:Handle,notification:Handle){
     let mut sessions:[Option<Handle>;SESSIONS]=[None;SESSIONS];
     let mut failed=false;
+    let mut pending=0;
     'serve:loop{
-        let bits=match sys::notify_wait(notification,dross_rt::FOREVER){
-            Ok(bits)=>bits,
+        let bits=match sys::notify_wait(notification,if pending!=0{sys::clock()}else{dross_rt::FOREVER}){
+            Ok(bits)=>bits|pending,
+            Err(Error::TimedOut|Error::ShouldWait)=>pending,
             Err(error)=>{println!("rv-audio: service wait {error:?}");break;}
         };
+        pending=0;
         if bits&CONTROL!=0{
             let mut byte=[0u8;1];let mut handle=[Handle(0);1];
             loop{
@@ -129,26 +133,32 @@ fn serve(host:&mut AudioHost,output:&Output,control:Handle,notification:Handle){
         for slot in 0..SESSIONS{
             if bits&(1<<slot)==0{continue;}
             let Some(session)=sessions[slot] else{continue;};
-            if !drain(host,output,session,&mut failed){let _=sys::close(session);sessions[slot]=None;}
+            match drain(host,output,session,&mut failed){
+                Drain::Closed=>{let _=sys::close(session);sessions[slot]=None;},
+                Drain::More=>pending|=1<<slot,
+                Drain::Empty=>{}
+            }
         }
     }
     for session in sessions.into_iter().flatten(){let _=sys::close(session);}
 }
-/// Handle every queued request. False once the session has ended.
-fn drain(host:&mut AudioHost,output:&Output,session:Handle,failed:&mut bool)->bool{
+enum Drain{Closed,Empty,More}
+/// One request per session per turn keeps STOP observable even under client load.
+fn drain(host:&mut AudioHost,output:&Output,session:Handle,failed:&mut bool)->Drain{
     let mut bytes=[0u8;MESSAGE_BYTES+1];let mut handles=[Handle(0);MSG_HANDLES];
-    loop{
+    {
         let(n,nh)=match sys::channel_read(session,&mut bytes,&mut handles,0){
             Ok(v)=>v,
-            Err(Error::TimedOut|Error::ShouldWait)=>return true,
-            Err(_)=>return false,
+            Err(Error::TimedOut|Error::ShouldWait)=>return Drain::Empty,
+            Err(_)=>return Drain::Closed,
         };
         let id=if n>=16{u64::from_le_bytes(bytes[8..16].try_into().unwrap())}else{0};
         let outcome=check_request(&bytes[..n],nh,sys::clock()).and_then(|r|run(host,output,r,handles[0],failed));
         for &handle in &handles[..nh]{let _=sys::close(handle);}
         let closing=matches!(Request::decode(&bytes[..n]),Some(r) if r.op==CLOSE);
         let(status,frames)=match outcome{Ok(frames)=>(0,frames),Err(error)=>(error as i32,0)};
-        if sys::channel_write(session,&reply(id,status,frames),&[]).is_err() || closing{return false;}
+        if sys::channel_write(session,&reply(id,status,frames),&[]).is_err() || closing{return Drain::Closed;}
+        Drain::More
     }
 }
 fn run(host:&mut AudioHost,output:&Output,request:Request,memory:Handle,failed:&mut bool)->sys::Result<u32>{
