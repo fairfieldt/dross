@@ -511,25 +511,28 @@ fn spawn_thread(work: Box<dyn FnOnce() + Send>) {
     }
 }
 
-/// FrameDones on their way to clients, by how far their pixels have got.
+/// FrameDones held back for a renderer on its own thread, where nothing else limits how fast presents are read.
+/// A renderer that blocks the main loop on the flip is paced by that, and they go straight out: holding them across
+/// the flip would run the client's frame, the composite and the flip one after another, and miss every other vblank
+/// (`results/stability/main-9521565a/mac/`).
 #[derive(Default)]
 struct HeldFrames {
     read: Vec<Delivery>,
-    in_scene: Vec<Delivery>,
+    paced: bool,
     done: Vec<Delivery>,
 }
 impl HeldFrames {
     /// Keeps the FrameDones among a request's answers and returns the rest.
     fn hold(&mut self, out: Vec<Delivery>) -> Vec<Delivery> {
+        if !self.paced {
+            return out;
+        }
         let (frames, rest): (Vec<_>, Vec<_>) = out.into_iter().partition(|d| matches!(d.packet.message, Message::FrameDone));
         self.read.extend(frames);
         rest
     }
     fn scene_taken(&mut self) {
-        self.in_scene.append(&mut self.read);
-    }
-    fn scene_shown(&mut self) {
-        self.done.append(&mut self.in_scene);
+        self.done.append(&mut self.read);
     }
 }
 /// A renderer thread's way to the display.
@@ -633,14 +636,14 @@ impl Display {
             self.submit(ranges);
         }
     }
-    /// Everything read so far is in the scene the renderer just took. A client hears
-    /// FrameDone once that scene is on screen, so it draws at most once per update.
+    /// For a renderer on its own thread: a client hears FrameDone when the renderer takes a scene holding its
+    /// pixels, so it draws at most once per update, and can draw while that scene is composed.
+    pub fn pace_frames(&mut self) {
+        self.frames.paced = true;
+    }
+    /// Everything read so far is in the scene the renderer just took.
     pub fn scene_taken(&mut self) {
         self.frames.scene_taken();
-    }
-    /// The scene last taken is on screen.
-    pub fn scene_shown(&mut self) {
-        self.frames.scene_shown();
     }
     /// What a renderer on its own thread needs to show its surfaces.
     pub fn flipper(&self) -> Flipper {
@@ -701,11 +704,10 @@ pub fn run_with(
 ) -> i32 {
     run_common(b, total_pixels, None, move |server, display| {
         if server.is_dirty() {
-            render(server, display)?;
-            display.scene_taken();
-            display.scene_shown();
+            render(server, display)
+        } else {
+            Ok(())
         }
-        Ok(())
     })
 }
 /// A compositor may use logical window coordinates independent of a rotated
@@ -718,16 +720,14 @@ pub fn run_with_dimensions(
 ) -> i32 {
     run_common(b, total_pixels, Some(logical), move |server, display| {
         if server.is_dirty() {
-            render(server, display)?;
-            display.scene_taken();
-            display.scene_shown();
+            render(server, display)
+        } else {
+            Ok(())
         }
-        Ok(())
     })
 }
 /// Private compositor lifecycle adapter. The step runs once per event-loop
-/// iteration, including when no client damage exists. It owns rendering policy,
-/// and tells `Display` when it takes a scene and when that scene is on screen,
+/// iteration, including when no client damage exists. It owns rendering policy
 /// while this loop retains the same Server, client surfaces and connections.
 pub fn run_with_dimensions_step(
     b: Bootstrap,
@@ -1170,19 +1170,20 @@ pub mod cost;
 mod seat_tests {
     use super::*;
     #[test]
-    fn frame_done_waits_for_the_scene_holding_its_pixels() {
+    fn frame_done_waits_for_the_scene_on_a_render_thread_only() {
         let answer = |serial, message| Delivery { client: 1, packet: Packet::new(serial, 1, message) };
-        let mut frames = HeldFrames::default();
+        let mut direct = HeldFrames::default();
+        assert_eq!(direct.hold(vec![answer(1, Message::FrameDone)]).len(), 1);
+        let mut frames = HeldFrames { paced: true, ..HeldFrames::default() };
         let rest = frames.hold(vec![answer(1, Message::FrameDone), answer(2, Message::Close)]);
         assert_eq!(rest.len(), 1);
-        frames.scene_taken();
-        // Read while that scene renders, so it belongs to the next one.
-        assert!(frames.hold(vec![answer(3, Message::FrameDone)]).is_empty());
-        frames.scene_shown();
-        assert_eq!(core::mem::take(&mut frames.done).iter().map(|d| d.packet.serial).collect::<Vec<_>>(), [1]);
-        frames.scene_taken();
         assert!(frames.done.is_empty());
-        frames.scene_shown();
+        frames.scene_taken();
+        assert_eq!(core::mem::take(&mut frames.done)[0].packet.serial, 1);
+        // Read while that scene renders, so it waits for the next one.
+        assert!(frames.hold(vec![answer(3, Message::FrameDone)]).is_empty());
+        assert!(frames.done.is_empty());
+        frames.scene_taken();
         assert_eq!(frames.done[0].packet.serial, 3);
     }
 
