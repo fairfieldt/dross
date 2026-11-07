@@ -84,6 +84,12 @@ rundir = "/src/dross"
 lsp = true
 ```
 
+## With less than that
+
+Six runs with no Linux programs, as on the RV64 desktop, where there's no Rust toolchain or language server. It opens, highlights, edits and saves, and what needs them says so in the
+status row: `That program isn't installed here.`, `Git isn't available here.`, `rust-analyzer isn't available here.`, or with no helper at all, `Linux programs aren't available here.`
+With no disk, it starts with an empty buffer and says `Files aren't available here.` when asked to open or save. `rv64/test-six.py` checks each of these under QEMU.
+
 ## What isn't supported
 
 Vimscript, plugins and `:map`. `:s` with `c`, across line breaks, or with `\=`. Backreferences and lookaround in patterns: `\1`, `\@=` and the like, which the

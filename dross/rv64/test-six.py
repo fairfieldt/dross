@@ -2,7 +2,8 @@
 """Six on the RV64 desktop under QEMU, where there is no Rust toolchain or language server: it opens, highlights, edits and saves, and says plainly what
 isn't there, with and without its Linux helper, and with no disk. A machine with KVM isn't needed, as this is TCG: run it on voyage. Input goes in by the
 serial console, as rv-desktop's `SeatLines` describes, and pictures of scanout go to target/rv64-six/SCENARIO. What Six's status row says reaches the log.
-Needs `python3 unix/build.py --arch riscv64` first."""
+Needs `python3 unix/build.py --arch riscv64` first, and rv-desktop's `SeatLines`. Off a Mac, CC_riscv64gc_unknown_none_elf has to name a compiler for the
+Radeon C core and fsd: see rv64/build.sh. The disk is `test-disk`, in memory, as this desktop has none yet: `no-disk` is what it does now."""
 import os, re, shutil, struct, subprocess, sys, tempfile, threading, time, zlib
 from pathlib import Path
 
@@ -80,7 +81,8 @@ class Machine:
         self.process = subprocess.Popen(['timeout', os.environ.get('TIMEOUT', '1500'), QEMU, '-machine', 'virt', '-cpu', 'sifive-u54', '-smp', '4', '-m', '2G',
                                          '-kernel', str(image), '-initrd', str(modules), '-nographic', '-monitor', 'none', '-no-reboot', '-nic', 'none'],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        threading.Thread(target=self.reader, daemon=True).start()
+        self.reading = threading.Thread(target=self.reader, daemon=True)
+        self.reading.start()
 
     def reader(self):
         for line in self.process.stdout:
@@ -140,6 +142,8 @@ class Machine:
 
     def stop(self):
         self.process.terminate()
+        self.process.wait()
+        self.reading.join(10)
         self.log.close()
 
 
