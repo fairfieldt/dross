@@ -24,4 +24,5 @@ fn main() {
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(name);
         fs::write(out, fs::read(&file).expect("desktop font")).expect("embed desktop font");
     }
+    println!("cargo:rerun-if-env-changed=DROSS_BUILD_SHA");
 }
