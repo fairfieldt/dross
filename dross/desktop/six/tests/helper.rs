@@ -104,6 +104,7 @@ fn git_lists_what_changed_and_enter_opens_it() {
     let (process, terminal, _, argv) = started(&world).unwrap();
     assert_eq!(terminal, None);
     assert_eq!(argv, ["git", "status", "--porcelain"]);
+    told(&mut world, Tell::Output { process, error: true, bytes: b"warning: not a file\n".to_vec() });
     told(&mut world, Tell::Output { process, error: false, bytes: b" M a.txt\nR  b.txt -> \"new name.txt\"\n?? ".to_vec() });
     told(&mut world, Tell::Output { process, error: false, bytes: b"c.txt\n".to_vec() });
     told(&mut world, Tell::Exit { process, code: 0 });
@@ -155,7 +156,11 @@ fn a_language_server_hears_the_file_and_what_it_says_marks_it() {
     let body = b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///home/main.rs\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":7}},\"severity\":1,\"message\":\"this is wrong\"}]}}";
     let mut bytes = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
     bytes.extend_from_slice(body);
-    told(&mut world, Tell::Output { process, error: false, bytes });
+    // What it logs on standard error can arrive anywhere among its messages.
+    let (first, rest) = bytes.split_at(30);
+    told(&mut world, Tell::Output { process, error: false, bytes: first.to_vec() });
+    told(&mut world, Tell::Output { process, error: true, bytes: b"[ERROR notify] no inotify\n\r\n\r\n".to_vec() });
+    told(&mut world, Tell::Output { process, error: false, bytes: rest.to_vec() });
     assert_eq!(world.app.vim.buffer().marked_lines, [(1, 1)]);
     world.keys(":Problems<CR>");
     let list = world.ui.find(Role::List, "Results").unwrap();

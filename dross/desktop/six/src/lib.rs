@@ -1048,9 +1048,12 @@ impl Six {
     /// The helper said something.
     pub fn helper_told<B: Backend>(&mut self, ui: &mut Ui<B>, tell: Tell) {
         match tell {
-            Tell::Output { process, error: _, bytes } => {
+            Tell::Output { process, error, bytes } => {
                 if self.language.as_ref().is_some_and(|(language, _)| *language == process) {
-                    self.language_heard(ui, process, &bytes);
+                    // Its standard error is a log, and among its messages it would lose them.
+                    if !error {
+                        self.language_heard(ui, process, &bytes);
+                    }
                 } else if let Some((_, job)) = self.jobs.iter_mut().find(|(number, _)| *number == process) {
                     match job {
                         Job::Build { text } => {
@@ -1063,7 +1066,11 @@ impl Six {
                                 view.show_changes(cx);
                             });
                         }
-                        Job::Git { text } => text.push_str(&String::from_utf8_lossy(&bytes)),
+                        Job::Git { text } => {
+                            if !error {
+                                text.push_str(&String::from_utf8_lossy(&bytes));
+                            }
+                        }
                         Job::Language => {}
                     }
                 }
