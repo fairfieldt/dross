@@ -303,9 +303,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         }
         setup
     };
-    let mut gl_compositor = false;
     let server = start_gl_compositor(&display, resources.platform, resources.system, account, setup(true)).inspect(|_| {
-        gl_compositor = true;
         // The compositor holds its own duplicates; a client must see it go.
         for handle in [seat, lifetime, probe_server, app_server, gl_window_server] {
             sys::close(handle).unwrap();
@@ -415,9 +413,12 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     sys::close(server).unwrap();
     sys::close(client).unwrap();
     sys::close(input).unwrap();
-    // A compositor on Mesa leaves a page charged, in the Unix server, once it has gone.
-    let (used, allowed) = (sys::account_info(account).unwrap()[0], if gl_compositor { 2 * 4096 } else { 0 });
-    assert!(used <= allowed, "desktop process/surface reclamation: {used} bytes");
+    // A Linux compositor's last charges go when the Unix server has finished with it.
+    let end = sys::after_ms(2000);
+    while sys::account_info(account).unwrap()[0] != 0 && sys::clock() < end {
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_nanos(10_000_000));
+    }
+    assert_eq!(sys::account_info(account).unwrap()[0], 0, "desktop process/surface reclamation");
     sys::close(account).unwrap();
     println!("rv-desktop: compositor, terminal and surface reclamation PASS");
     0

@@ -585,7 +585,7 @@ fn run() -> Result<i32, String> {
     let (send_done, done) = channel();
     let (send_started, started) = channel();
     // The context belongs to this thread, and so does everything that talks to gpud.
-    std::thread::spawn(move || {
+    let render_thread = std::thread::spawn(move || {
         let renderer = (|| {
             let surfaces = match token {
                 Some(token) => Some([
@@ -611,7 +611,7 @@ fn run() -> Result<i32, String> {
     oscar_desktop_native::windowd::SPAWN_THREAD.store(spawn as usize, std::sync::atomic::Ordering::Relaxed);
     let bounds = Rect::new(0, 0, width, height);
     let mut rendering = false;
-    Ok(oscar_desktop_native::windowd::run_with_dimensions_step(b, oscar_desktop::server::TOTAL_PIXELS, (width, height), |server, display| {
+    let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, oscar_desktop::server::TOTAL_PIXELS, (width, height), |server, display| {
         // One frame at a time. New damage waits here and joins the next one.
         if rendering {
             match done.try_recv() {
@@ -640,7 +640,12 @@ fn run() -> Result<i32, String> {
         display.scene_taken();
         rendering = true;
         Ok(())
-    }))
+    });
+    // Ending the frames ends the thread, which finishes any frame it has.
+    drop(send_frame);
+    drop(done);
+    let _ = render_thread.join();
+    Ok(code)
 }
 /// # Safety
 /// The process's one entry point, from C's `main`.
