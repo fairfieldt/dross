@@ -64,6 +64,8 @@ that revision. Local changes are recorded in `patches/`:
   allocation. Whatever fills the buffer again clears the mark: `tests/verified-test.c`.
 - `0019-allocate-a-run-in-one-bitmap-update.patch` takes the rest of a write's blocks in one allocation, with one bitmap checksum, as Linux's
   `ext4_mb_mark_context` does, and inserts one extent. It chooses the same blocks: compare `results/rv64-nvme-20261106/bitmap-runs/same-disk.txt`.
+- `0020-zero-new-cache-buffers.patch` zeroes a cache buffer when it's allocated. Journal descriptors and commits and new extent tree
+  blocks are filled only in part, so the rest went to the disk as whatever the memory held: `tests/run-adapter.sh` checks with poison.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

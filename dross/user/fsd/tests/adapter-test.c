@@ -153,6 +153,18 @@ int main(int argc,char **argv){
         static char data[1<<20];size_t n,end;e=oscar_fd_write(fd,0,data,sizeof data,&n,&end);if(!e)e=oscar_sync();
         assert(e);puts("corrupt bitmap refused");fflush(stdout);_exit(0);
     }
+    if(!strcmp(argv[2],"poison")){
+        /* Every kind of block that isn't filled whole, none of it holding the allocator's poison of its own. */
+        ok(e);ok(oscar_create("/poison",0040755,0,0));
+        static unsigned char block[4096];memset(block,7,sizeof block);size_t n;uint64_t end;char path[64];
+        /* A directory with an index, and an extent tree with more than one level. Every third, as every other would make a bitmap that looks like the poison. */
+        for(int i=0;i<600;i++){snprintf(path,sizeof path,"/poison/a-long-enough-name-to-fill-blocks-%d",i);ok(oscar_create(path,0100644,0,0));ok(oscar_maintain());}
+        int fd;ok(oscar_create("/poison-deep",0100644,0,0));ok(oscar_open("/poison-deep",2,&fd));
+        for(uint64_t k=0;k<800;k++){ok(oscar_fd_write(fd,3*k*4096,block,sizeof block,&n,&end));ok(oscar_maintain());if(k%64==0)ok(oscar_sync());}
+        ok(oscar_close(fd));ok(oscar_sync());
+        for(int i=0;i<600;i+=3){snprintf(path,sizeof path,"/poison/a-long-enough-name-to-fill-blocks-%d",i);ok(oscar_remove(path,0));ok(oscar_maintain());}
+        ok(oscar_unmount());puts("poison workload: written");fflush(stdout);return 0;
+    }
     if(!strcmp(argv[2],"reject")){assert(e);puts("unsupported image rejected");return 0;}ok(e);
     if(!strcmp(argv[2],"seed")){unsigned char b[8192];size_t n;for(int i=0;i<300;i++){char path[64];snprintf(path,sizeof path,"/many/file-%d",i);ok(oscar_read(path,0,b,sizeof b,&n));assert(n==12 && !memcmp(b,"seed fixture",12));}for(int i=0;i<20;i++){ok(oscar_read("/extents",(uint64_t)i*8192,b,4096,&n));assert(n==4096);for(size_t j=0;j<n;j++)assert(b[j]==0);}assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("stored metadata checksum seed: read-only ok");return 0;}
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}
