@@ -18,6 +18,8 @@ class SixBuilderTests(unittest.TestCase):
         self.assertIn('channel files', lines)
         self.assertIn('@data=service', fsd)
         self.assertIn('@files=files %files-root=/src', fsd)
+        # Cargo goes by when files changed: without this, what's saved looks older than what's built.
+        self.assertIn('%epoch=$boot-epoch', fsd)
         launcher = desktop.launcher_line(args, '')
         self.assertIn('@module/oscar-six=module/oscar-six', launcher)
         self.assertIn('@module/six-run=module/six-run', launcher)

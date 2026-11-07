@@ -76,7 +76,7 @@ def network_driver_lines(args):
     lines += ['native usbd ' + ('@disk=block ' if data else '') + ('' if wifi else '@ethernet=ethernet ')
               + '@seat=seat %width=1280 %height=800']
     if data:
-        lines.append('native fsd @disk=block @data=service ' + (f'@files=files %files-root={SOURCE_ON_DISK} ' if six else '') + '%writable=1')
+        lines.append('native fsd @disk=block @data=service ' + (f'@files=files %files-root={SOURCE_ON_DISK} %epoch=$boot-epoch ' if six else '') + '%writable=1')
     if wifi:
         lines.append('native deck-wifi @ethernet=ethernet '
                      '@module/rtw8822c_fw.bin=file/rtw8822c_fw.bin '

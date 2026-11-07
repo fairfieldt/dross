@@ -1851,6 +1851,8 @@ def deck_stick(builder, selfhosted, to):
             with tarfile.open(selfhosted / name) as tar:
                 for member in tar:
                     member.name = 'tools/' + member.name.removeprefix('./')
+                    # A long name is in here too, and would win over the new one.
+                    member.pax_headers = {}
                     if member.islnk():
                         member.linkname = 'tools/' + member.linkname.removeprefix('./')
                     out.addfile(member, tar.extractfile(member) if member.isfile() else None)
