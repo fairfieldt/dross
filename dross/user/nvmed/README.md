@@ -25,9 +25,11 @@ The FU740 broker programs entry 0 of the controller's MSI-X table with the addre
 `PciBroker::msi_vector`. Other entries stay masked while the route is active. USB and the GPU can hold other routes in the
 same receiver. QEMU virt does not provide this FU740 delivery path, so its RV64 tests use polling.
 
-On the Intel 600p, two boots each read 512 MiB: polling took 1.378–1.379 s and MSI-X took 1.412 s (about 2.4% slower), with
-4,114 completion notifications in each interrupt boot. This proves delivery; a CPU-cost comparison and a desktop workload
-with the final teardown changes remain unproven. Source and logs: `results/rv64-followup-1881/nvme-board/`.
+On the Intel 600p, two boots each read 512 MiB on the final driver code. Polling took 1.388 s and MSI-X took 1.422 s
+(2.4% longer). Scheduler-accounted CPU during the read loop fell from 1.403 s to 0.120 s (91.5% less), with 4,114 completion
+notifications in each interrupt boot. All four boots restored IRQ routes and returned the child account to zero. This measures
+CPU work during the block-service workload, not power or idle interrupt cost. Source, exact image hashes and per-boot results:
+`results/rv64-followup-1881/nvme-final-measurements.json`. Desktop IRQ delivery remains unproven; QEMU falls back to polling.
 
 ## Failure
 
