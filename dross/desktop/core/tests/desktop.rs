@@ -150,8 +150,10 @@ fn wire_random_inputs_never_panic() {
         }
         if size >= HEADER {
             bytes[..4].copy_from_slice(b"OSCR");
-            bytes[4] = 1;
-            bytes[5] = 0;
+            bytes[4..6].copy_from_slice(&VERSION.to_le_bytes());
+            // Opcodes in use, so that it reaches what reads each message.
+            bytes[6] = (n >> 8) as u8 % 64;
+            bytes[7] = 0;
             bytes[16..20].copy_from_slice(&((size - HEADER) as u32).to_le_bytes());
         }
         let _ = Packet::decode(&bytes);
