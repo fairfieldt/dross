@@ -1,25 +1,34 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-mkdir -p target/doom-tools
-cat > target/doom-tools/cc <<'CC'
+# DROSS_LINUX_ARCH selects the architecture, as unix/cc does: x86_64 by default, riscv64 for the Unmatched.
+arch=${DROSS_LINUX_ARCH:-x86_64}
+case "$arch" in
+    riscv64) rust_target=riscv64gc-unknown-linux-musl; static=' -C target-feature=+crt-static' ;;
+    *) rust_target=$arch-unknown-linux-musl; static= ;;
+esac
+tools=target/doom-tools/$arch
+mkdir -p "$tools"
+cat > "$tools/cc" <<CC
 #!/bin/sh
-for arg in "$@"; do
+for arg in "\$@"; do
     shift
-    case "$arg" in --target=*) ;; *) set -- "$@" "$arg" ;; esac
+    case "\$arg" in --target=*) ;; *) set -- "\$@" "\$arg" ;; esac
 done
-exec zig cc -target x86_64-linux-musl "$@"
+exec zig cc -target $arch-linux-musl "\$@"
 CC
-cat > target/doom-tools/ar <<'AR'
+cat > "$tools/ar" <<'AR'
 #!/bin/sh
 exec zig ar "$@"
 AR
-chmod +x target/doom-tools/cc target/doom-tools/ar
-export CC_x86_64_unknown_linux_musl="$PWD/target/doom-tools/cc"
-export AR_x86_64_unknown_linux_musl="$PWD/target/doom-tools/ar"
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C link-self-contained=yes'
-cargo build --release --target x86_64-unknown-linux-musl -p oscar-doom --bins ${DOOM_FEATURES:+--features "$DOOM_FEATURES"}
+chmod +x "$tools/cc" "$tools/ar"
+name=$(printf %s "$rust_target" | tr - _)
+key=$(printf %s "$name" | tr a-z A-Z)
+export "CC_$name=$PWD/$tools/cc"
+export "AR_$name=$PWD/$tools/ar"
+export "CARGO_TARGET_${key}_LINKER=rust-lld"
+export "CARGO_TARGET_${key}_RUSTFLAGS=-C link-self-contained=yes$static"
+cargo build --release --target "$rust_target" -p oscar-doom --bins ${DOOM_FEATURES:+--features "$DOOM_FEATURES"}
 python3 - <<'PY'
 from pathlib import Path
 import hashlib,urllib.request,zipfile

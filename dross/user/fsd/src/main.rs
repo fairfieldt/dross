@@ -165,6 +165,14 @@ impl Disk {
 
 static DISK: AtomicPtr<Disk> = AtomicPtr::new(core::ptr::null_mut());
 impl Disk {
+    /// How many times this disk has come up, for a server that can lose it and get it back.
+    fn generation(&mut self) -> Option<u64> {
+        sys::channel_write(self.ch, &[4], &[]).ok()?;
+        let mut reply = [0u8; 16];
+        let (n, _) = sys::channel_read(self.ch, &mut reply, &mut [], dross_rt::FOREVER).ok()?;
+        (n == 16 && i64::from_le_bytes(reply[..8].try_into().unwrap()) == 0)
+            .then(|| u64::from_le_bytes(reply[8..].try_into().unwrap()))
+    }
     fn command(&mut self, op: u8, lba: u64, count: u32) -> Result<(), i64> {
         let mut request = alloc::vec![op];
         if op != 3 {
@@ -998,6 +1006,38 @@ struct Client {
 pub(crate) fn client_bit(clients: &[Client]) -> u64 {
     2 << (clients.len() % 63)
 }
+/// As much of the file at `off` as fits in `out`: fewer bytes only at its end.
+fn file_read(fd: i32, off: u64, out: &mut [u8], mapped: &mut [Mapped]) -> Result<usize, i64> {
+    let len = out.len();
+    let mut n = 0;
+    // While it has memory, the file is what's there, including what programs just stored. Mixed with what
+    // isn't loaded yet, this must not come up short: that would read as the end of the file.
+    let inode = if mapped.is_empty() { None } else { Some(file_info(fd)?.inode) };
+    match mapped.iter().find(|m| Some(m.inode) == inode) {
+        Some(m) => {
+            let total = (len as u64).min(m.size.saturating_sub(off));
+            while (n as u64) < total {
+                let at = off + n as u64;
+                match m.loaded(at, total - n as u64) {
+                    Some((from, part)) => {
+                        // SAFETY: loaded memory mapped here, and room in `out`.
+                        unsafe { core::ptr::copy_nonoverlapping(from, out[n..].as_mut_ptr(), part as usize) };
+                        n += part as usize;
+                    }
+                    None => {
+                        let stop = ((at / CHUNK + 1) * CHUNK).min(off + total);
+                        let mut done = 0;
+                        check(unsafe { lwext4::oscar_fd_read(fd, at, out[n..].as_mut_ptr().cast(), (stop - at) as usize, &mut done) })?;
+                        n += done;
+                        if done == 0 { break; }
+                    }
+                }
+            }
+        }
+        None => check(unsafe { lwext4::oscar_fd_read(fd, off, out.as_mut_ptr().cast(), len, &mut n) })?,
+    }
+    Ok(n)
+}
 fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, Option<Handle>), i64> {
     let u32at = |at: usize| -> Result<u32, i64> {
         Ok(u32::from_le_bytes(
@@ -1014,36 +1054,7 @@ fn handle_file(req: &[u8], fd: i32, mapped: &mut [Mapped]) -> Result<(Vec<u8>, O
         1 => {
             let len = (u32at(12)? as usize).min(60 * 1024);
             out.resize(8 + len, 0);
-            let mut n = 0;
-            let off = u64at(4)?;
-            // While it has memory, the file is what's there, including what programs just stored. Mixed with what
-            // isn't loaded yet, this must not come up short: that would read as the end of the file.
-            let inode = if mapped.is_empty() { None } else { Some(file_info(fd)?.inode) };
-            match mapped.iter().find(|m| Some(m.inode) == inode) {
-                Some(m) => {
-                    let total = (len as u64).min(m.size.saturating_sub(off));
-                    while (n as u64) < total {
-                        let at = off + n as u64;
-                        match m.loaded(at, total - n as u64) {
-                            Some((from, part)) => {
-                                // SAFETY: loaded memory mapped here, and room in `out`.
-                                unsafe { core::ptr::copy_nonoverlapping(from, out[8 + n..].as_mut_ptr(), part as usize) };
-                                n += part as usize;
-                            }
-                            None => {
-                                let stop = ((at / CHUNK + 1) * CHUNK).min(off + total);
-                                let mut done = 0;
-                                check(unsafe { lwext4::oscar_fd_read(fd, at, out[8 + n..].as_mut_ptr().cast(), (stop - at) as usize, &mut done) })?;
-                                n += done;
-                                if done == 0 { break; }
-                            }
-                        }
-                    }
-                }
-                None => check(unsafe {
-                    lwext4::oscar_fd_read(fd, off, out[8..].as_mut_ptr().cast(), len, &mut n)
-                })?,
-            }
+            let n = file_read(fd, u64at(4)?, &mut out[8..], mapped)?;
             out.truncate(8 + n);
         }
         2 => {
@@ -1278,6 +1289,7 @@ fn main(boot: Handle) -> i32 {
     let blocks = disk.len / block_size as u64;
     // Read-only remains the default. Writable mounts must be requested explicitly.
     let readonly = b.value("writable") != Some("1");
+    let mut generation = disk.generation();
     let disk = Box::into_raw(Box::new(disk));
     DISK.store(disk, Ordering::Relaxed);
     if let Err(e) =
@@ -1585,6 +1597,22 @@ fn main(boot: Handle) -> i32 {
                 (false, true) => checkpoint_at,
                 (true, true) => commit_at.min(checkpoint_at),
             };
+            // After an error, watch for the disk having left and come back: the error then needs no reboot.
+            let failing = generation.is_some() && unsafe { lwext4::oscar_error() } != 0;
+            if failing {
+                // SAFETY: as in fsd_blocks, this thread is the disk's one user.
+                let disk = unsafe { &mut *disk };
+                if let Some(now) = disk.generation().filter(|&now| Some(now) != generation) {
+                    generation = Some(now);
+                    disk.failed = false;
+                    disk.cached = None;
+                    match check(unsafe { lwext4::oscar_remount(block_size as u32, blocks, readonly as i32) }) {
+                        Ok(()) => println!("the disk came back: mounted again"),
+                        Err(e) => println!("the disk came back: mount failed: {e}"),
+                    }
+                }
+            }
+            let deadline = if failing { deadline.min(sys::after_ms(200)) } else { deadline };
             match sys::notify_wait(ready, deadline) {
                 Ok(bits) => pending |= bits,
                 Err(dross_rt::Error::TimedOut) => {}

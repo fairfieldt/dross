@@ -18,9 +18,16 @@ case "$program" in
         cargo build --release --target riscv64gc-unknown-none-elf -p init -p dross-unixd
         program=rv-smoke
         ;;
+    rv-plain)
+        # A kernel for module bundles, with no self-tests.
+        image=target/dross-rv64-plain.Image
+        program=rv-smoke
+        kernel_features=
+        ;;
     rv-gpu) image=target/dross-rv64-rv-gpu.Image ;;
     rv-usb) image=target/dross-rv64-rv-usb.Image ;;
     rv-usb-storage) image=target/dross-rv64-rv-usb-storage.Image ;;
+    rv-usb-hotplug) image=target/dross-rv64-rv-usb-hotplug.Image ;;
     rv-net) image=target/dross-rv64-rv-net.Image ;;
     rv-storage) image=target/dross-rv64-rv-storage.Image ;;
     rv-sd-dump) image=target/dross-rv64-rv-sd-dump.Image ;;
@@ -85,20 +92,21 @@ case "$program" in
             -p oscar-desktop-native --features native --bin oscar-windowd
         cargo build --manifest-path desktop/Cargo.toml --release \
             --target riscv64gc-unknown-none-elf --config profile.release.debug=0 \
-            -p oscar-trash --features app --bin trash
+            -p oscar-trash --features app --bin trash --bin oscar-terminal
         export DROSS_RV_WINDOWD="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/oscar-windowd"
         export DROSS_RV_TRASH="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/trash"
         export DROSS_RV_FONT_SANS="$PWD/desktop/fonts/NotoSans-Regular.ttf"
         export DROSS_RV_FONT_MONO="$PWD/desktop/fonts/NotoSansMono-Regular.ttf"
         ;;
-    *) echo 'usage: build.sh [rv-smoke|rv-unix|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-net|rv-storage|rv-sd-dump|rv-sd-bench|rv-sd-fs|rv-board|rv-audio|rv-audio-tone|rv-usb-fs|rv-net-stack|rv-nvme]' >&2; exit 2 ;;
+    *) echo 'usage: build.sh [rv-smoke|rv-unix|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-usb-hotplug|rv-net|rv-storage|rv-sd-dump|rv-sd-bench|rv-sd-fs|rv-board|rv-audio|rv-audio-tone|rv-usb-fs|rv-net-stack|rv-nvme|rv-plain]' >&2; exit 2 ;;
 esac
 package=$program
-case "$program" in rv-usb|rv-usb-storage) package=rv-gpu ;; rv-audio-tone) package=rv-audio ;; rv-sd-dump|rv-sd-bench) package=rv-storage ;; esac
+case "$program" in rv-usb|rv-usb-storage|rv-usb-hotplug) package=rv-gpu ;; rv-audio-tone) package=rv-audio ;; rv-sd-dump|rv-sd-bench) package=rv-storage ;; esac
 features=""
 case "$program" in rv-net) features="--features native" ;; rv-net-stack) features="--features supervisor" ;; esac
 cargo build --release --target riscv64gc-unknown-none-elf -p "$package" --bin "$program" $features
 python3 rv64/module.py "target/riscv64gc-unknown-none-elf/release/$program" "target/rv64-modules/$program.elf"
+kernel_features=${kernel_features---features audit-test}
 DROSS_RV_INIT="$PWD/target/rv64-modules/$program.elf" \
-    cargo build --release --target riscv64gc-unknown-none-elf -p dross --features audit-test
+    cargo build --release --target riscv64gc-unknown-none-elf -p dross $kernel_features
 python3 rv64/image.py target/riscv64gc-unknown-none-elf/release/dross "$image"

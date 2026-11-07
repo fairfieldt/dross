@@ -1894,9 +1894,12 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 
 	fblock_start = 0;
 	fblock_count = 0;
+	/* Blocks from fblk on, from the last time round. */
+	uint32_t run = 1;
 	while (size >= block_size) {
 
 		while (iblk_idx < iblock_last) {
+			run = 1;
 			if (iblk_idx < ifile_blocks) {
 				r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx,
 								&fblk);
@@ -1905,8 +1908,8 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 					goto Finish;
 				}
 			} else {
-				rr = ext4_fs_append_inode_dblk(&ref, &fblk,
-							       &iblk_idx);
+				rr = ext4_fs_append_inode_dblks(&ref, iblock_last - iblk_idx,
+								&fblk, &iblk_idx, &run);
 				if (rr != EOK) {
 					/* Unable to append more blocks. But
 					 * some block might be allocated already
@@ -1915,7 +1918,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 				}
 			}
 
-			iblk_idx++;
+			iblk_idx += run;
 
 			if (!fblock_start) {
 				fblock_start = fblk;
@@ -1924,7 +1927,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 			if ((fblock_start + fblock_count) != fblk)
 				break;
 
-			fblock_count++;
+			fblock_count += run;
 		}
 
 		r = ext4_blocks_set_direct(file->mp->fs.bdev, u8_buf, fblock_start,
@@ -1940,7 +1943,7 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt)
 			*wcnt += block_size * fblock_count;
 
 		fblock_start = fblk;
-		fblock_count = 1;
+		fblock_count = run;
 
 		if (rr != EOK) {
 			/*ext4_fs_append_inode_block has failed and no

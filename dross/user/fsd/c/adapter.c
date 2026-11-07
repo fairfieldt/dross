@@ -19,7 +19,9 @@ void ext4_metadata_csum_error(const char *file,unsigned line) { if(!io_error)fsd
 int oscar_error(void) { return io_error; }
 void ext4_port_trans_error(int error) { if(!io_error)io_error=error; }
 static int recover_orphans(void);
-static int flush_device(void) {int e=fsd_flush();if(e)io_error=e;return e?e:io_error;}
+/* Set while a mount that lost its disk is taken down: what it still wants to write mustn't reach the disk. */
+static int discarding;
+static int flush_device(void) {if(discarding)return 0;int e=fsd_flush();if(e)io_error=e;return e?e:io_error;}
 static int dev_open(struct ext4_blockdev *b) { (void)b; return 0; }
 static int dev_close(struct ext4_blockdev *b) { (void)b; return flush_device(); }
 static int q_on_read(void *buf,uint64_t at,uint32_t n);
@@ -60,7 +62,11 @@ static int queue_init(uint32_t block){
     q_block=block;q_slots=QUEUE_BYTES/block;q_limit=q_slots/4*3;
     uint32_t table=4;while(table<q_slots*2)table*=2;q_mask=table-1;
     size_t bytes=QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4+1)+table*(size_t)4;
-    unsigned char *m=fsd_queue_memory(bytes);if(!m)return ENOMEM;
+    static unsigned char *memory;
+    if(!memory)memory=fsd_queue_memory(bytes);
+    unsigned char *m=memory;if(!m)return ENOMEM;
+    q_count=0;q_journal=0;q_uncommitted=0;q_draining=0;q_freed_count=0;q_freed_lost=0;q_journaled_count=0;q_journaled_lost=0;
+    memset(m+QUEUE_BYTES+Q_RUN+Q_JOURNALED*(size_t)8+q_slots*(size_t)(8+4+4),0,table*(size_t)4+q_slots);
     q_data=m;m+=QUEUE_BYTES;q_run=m;m+=Q_RUN;q_journaled=(void*)m;m+=Q_JOURNALED*(size_t)8;q_lba=(void*)m;m+=q_slots*(size_t)8;q_at=(void*)m;m+=q_slots*(size_t)4;
     q_order=(void*)m;m+=q_slots*(size_t)4;q_hash=(void*)m;m+=table*(size_t)4;q_class=m;
     return 0;
@@ -236,7 +242,7 @@ static int q_write(uint64_t at,uint32_t n,const unsigned char *buf){
     return 0;
 }
 static int dev_write(struct ext4_blockdev *b,const void *buf,uint64_t at,uint32_t n) {
-    (void)b;if(device_readonly)return EROFS;if(io_error)return io_error;
+    (void)b;if(discarding)return 0;if(device_readonly)return EROFS;if(io_error)return io_error;
     if(q_on)return q_write(at,n,buf);
     int e=fsd_blocks(1,at,n,(void*)buf);if(e)io_error=e;return e?e:flush_device();
 }
@@ -489,11 +495,28 @@ static int inode_info(struct ext4_mountpoint *mp,uint32_t inode,struct oscar_inf
 }
 int oscar_inode_info(uint32_t inode,struct oscar_info *info){struct ext4_mountpoint *mp=ext4_get_mount("/");return mp?inode_info(mp,inode,info):ENOENT;}
 int oscar_info(const char *path,struct oscar_info *info){ext4_file f;int e=ext4_generic_open2(&f,path,O_RDONLY,EXT4_DE_UNKNOWN,NULL,NULL);return e?e:inode_info(f.mp,f.inode,info);}
-int oscar_open(const char *path,int flags,int *fd){for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){int e=ext4_generic_open2(&opened[i].file,path,flags&3,EXT4_DE_UNKNOWN,NULL,NULL);if(e)return e;opened[i].used=1;*fd=i+1;return 0;}return EMFILE;}
-static ext4_file *file_of(int fd){if(fd<1 || fd>OSCAR_OPEN_MAX || !opened[fd-1].used)return NULL;return &opened[fd-1].file;}
-int oscar_close(int fd){oscar_end_run();ext4_file *f=file_of(fd);if(!f)return EBADF;struct ext4_mountpoint *mp=f->mp;uint32_t inode=f->inode;opened[fd-1].used=0;ext4_fclose(f);struct oscar_info info;int e=inode_info(mp,inode,&info);if(!e && !info.links)e=reap_inode(mp,inode);return e?e:io_error;}
+/* Descriptors carry the mount they belong to, so one from before a remount can't reach a file opened since. */
+static int fd_mount;
+#define FD_OF(i) ((int)(i)+1+fd_mount*(OSCAR_OPEN_MAX+1))
+int oscar_open(const char *path,int flags,int *fd){for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){int e=ext4_generic_open2(&opened[i].file,path,flags&3,EXT4_DE_UNKNOWN,NULL,NULL);if(e)return e;opened[i].used=1;*fd=FD_OF(i);return 0;}return EMFILE;}
+static ext4_file *file_of(int fd){int i=fd-FD_OF(0);if(i<0 || i>=OSCAR_OPEN_MAX || !opened[i].used)return NULL;return &opened[i].file;}
+int oscar_close(int fd){oscar_end_run();ext4_file *f=file_of(fd);if(!f)return EBADF;struct ext4_mountpoint *mp=f->mp;uint32_t inode=f->inode;opened[fd-FD_OF(0)].used=0;ext4_fclose(f);struct oscar_info info;int e=inode_info(mp,inode,&info);if(!e && !info.links)e=reap_inode(mp,inode);return e?e:io_error;}
+/* The disk left and came back. What this mount holds in memory describes a past the disk never saw: drop it, and mount
+ * what the disk has, replaying its journal as after a power cut. Open files are gone and their descriptors stop working. */
+int oscar_remount(uint32_t block_size,uint64_t blocks,int readonly) {
+    discarding=1;io_error=0;
+    oscar_end_run();
+    q_on=0;
+    if(!readonly)ext4_journal_stop("/");
+    int e=ext4_umount("/");
+    q_count=0; /* Reads see the queue, and its blocks are part of what's dropped. */
+    ext4_device_unregister("disk");
+    for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)opened[i].used=0;
+    fd_mount++;discarding=0;
+    return e?e:oscar_mount(block_size,blocks,readonly);
+}
 /* A second, read-write description of a file: fsd's own, for the memory it keeps of it. */
-int oscar_dup(int fd,int *copy){ext4_file *f=file_of(fd);if(!f)return EBADF;for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){opened[i].file=*f;opened[i].file.flags=O_RDWR;opened[i].used=1;*copy=i+1;return 0;}return EMFILE;}
+int oscar_dup(int fd,int *copy){ext4_file *f=file_of(fd);if(!f)return EBADF;for(unsigned i=0;i<OSCAR_OPEN_MAX;i++)if(!opened[i].used){opened[i].file=*f;opened[i].file.flags=O_RDWR;opened[i].used=1;*copy=FD_OF(i);return 0;}return EMFILE;}
 int oscar_fd_info(int fd,struct oscar_info *info){ext4_file *f=file_of(fd);return f?inode_info(f->mp,f->inode,info):EBADF;}
 int oscar_fd_read(int fd,uint64_t off,void *data,size_t len,size_t *done){ext4_file *f=file_of(fd);if(!f)return EBADF;if((f->flags&3)==O_WRONLY)return EBADF;struct oscar_info i;int e=inode_info(f->mp,f->inode,&i);if(e)return e;f->fsize=i.size;if(off>=i.size){*done=0;return 0;}e=ext4_fseek(f,off,SEEK_SET);if(!e)e=ext4_fread(f,data,len,done);return e?e:io_error;}
 /* A run of writes to open files shares a transaction, ended by oscar_end_run. Nothing else may join one: a call that fails
