@@ -2,6 +2,7 @@
 """Build the software desktop; MESA names its ARM install and QUAKE_DATA contains the user's pak0.pak."""
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -117,6 +118,11 @@ reboot
             alias.mode = 0o777
             archive.addfile(alias)
         archive.add(quake / 'pak0.pak', arcname='root/quake/id1/pak0.pak')
+        # Repeatable timedemo gain in the CPU VM: results/continuing-work-20261107/hallow-games/.
+        settings = b'r_scale 2\n'
+        config = tarfile.TarInfo('root/quake/id1/autoexec.cfg')
+        config.size = len(settings)
+        archive.addfile(config, io.BytesIO(settings))
         if (mesa / 'SOURCES').exists():
             archive.add(mesa / 'SOURCES', arcname='usr/share/licenses/mesa/SOURCES')
         notices = mesa / 'licenses'

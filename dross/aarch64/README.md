@@ -50,6 +50,9 @@ tools are not included. `manifest.json` identifies the source and immutable arti
 File access goes through the service broker, giving each app start a fresh connection. Webb3 opens its Settings
 without a device key; add your server and key there. Its preferences and drafts use the persistent data disk.
 
+Quake uses its existing `r_scale 2` setting: a 320×200 3D view within its 640×400 window. On hallow's M2, two full
+timedemos each measured 14.2 fps, versus 6.9/7.1 fps at full resolution. Evidence: `results/continuing-work-20261107/hallow-games/`.
+
 ### ABI checks
 
 For the ABI checks, build the fixtures with `linux/a64-signal-test.sh` and `linux/unix-regression-tests.sh`, then:
