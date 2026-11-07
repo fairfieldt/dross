@@ -1032,7 +1032,7 @@ fn shared_surface_snapshot_checks_owner_size_and_legacy_mixing() {
         .present_shared(7, id, 3, |pixels| pixels.fill(0xff123456))
         .unwrap();
     assert_eq!(done.packet, Packet::new(3, id, Message::FrameDone));
-    assert!(server.render().pixels().contains(&0x123456));
+    assert!(server.render().pixels().iter().any(|p| p & 0xffffff == 0x123456));
     server.disconnect(7);
     assert!(server.present_shared(7, id, 4, |_| {}).is_err());
 }
