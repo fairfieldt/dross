@@ -112,7 +112,9 @@ Known limits:
   overhead. Power remains unmeasured; idle cycle-counter deltas do not track wall time like the busy observer.
   The tick does not guarantee a 10 ms scheduling bound: a traced desktop thread waited 70–79 ms runnable
   with it enabled. The cause of that delay and any relationship to the frozen store remain unknown. Disabling
-  Mesa's submit worker had mixed drag results over two boots each, so no worker option was kept. Measurements:
+  Mesa's submit worker reduced paired keypress worst cases by about 4–5 ms over two boots each; drag results
+  were mixed. Confirmation without tracing and the effect on other GPU workloads remain unproven, so no
+  worker option was kept. Measurements:
   `results/rv64-stall-followup-20261106/FOLLOWUP-20261107.txt`.
 - The display mode is read from EDID once, at boot. With the monitor unplugged from a splitter, it follows
   whatever else answers, and a later monitor may show out of range until the next boot.
