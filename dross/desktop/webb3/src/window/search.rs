@@ -1,7 +1,7 @@
 //! Search across tasks: PARITY.md section 2.10. The field is above the sections, wherever the window is, and what it finds
 //! takes the task list's place until the user goes back to the list. A result opens at the item it found. As on the web, it
 //! searches once typing pauses, and the place is the same place until then, so that Back goes to where the search began.
-use alloc::{string::{String, ToString}, vec, vec::Vec};
+use alloc::{string::{String, ToString}, vec::Vec};
 use super::{Shared, list::Row, tasks::UNREAD};
 use crate::{
     api::SearchHit,

@@ -37,6 +37,8 @@ const HISTORY_PAGE: u32 = 30;
 const WIDE: u32 = 700;
 /// Between one thing and the next on a page.
 const QUESTION_GAP: u32 = 8;
+/// The most of a draft that's kept between runs, which a `Store` holds whole. Past this it's kept only while this runs.
+const MAX_KEPT: usize = 60_000;
 
 const NEEDS: &str = "group:needs";
 const NOTHING_WAITING: &str = "empty-needs";
@@ -54,6 +56,34 @@ enum Action {
     Read,
     /// Decides a permission, with this kind of option.
     Permission(String),
+}
+
+/// What's been written and chosen for an item that hasn't gone. Never a secret.
+#[derive(Clone, Default)]
+struct Draft {
+    kept: Kept,
+    reply: String,
+    /// The prompt of a proposal, if the user has changed it.
+    prompt: Option<String>,
+}
+impl Draft {
+    fn is_empty(&self) -> bool {
+        self.kept.is_empty() && self.reply.is_empty() && self.prompt.is_none()
+    }
+    fn to_text(&self) -> String {
+        json!({"answers": self.kept.to_json(), "reply": self.reply, "prompt": self.prompt}).to_string()
+    }
+    fn from_text(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        Some(Self {
+            kept: value.get("answers").map(Kept::from_json).unwrap_or_default(),
+            reply: value.get("reply").and_then(Value::as_str).unwrap_or("").to_string(),
+            prompt: value.get("prompt").and_then(Value::as_str).map(str::to_string),
+        })
+    }
+}
+fn draft_key(id: &str) -> String {
+    format!("inbox:{id}")
 }
 
 /// What's on screen for answering a need.
@@ -113,12 +143,18 @@ pub(super) struct Inbox {
     toggled: BTreeSet<String>,
     /// Items completed from their rows, on their way.
     completing: BTreeSet<String>,
-    /// What's half typed for items that aren't open. Never a secret.
-    kept: BTreeMap<String, Kept>,
-    replies: BTreeMap<String, String>,
-    /// Prompts of proposals that the user has changed, by item.
-    prompts: BTreeMap<String, String>,
+    /// What's half written for items, as the store keeps it, and for as long as this runs if it's too long for that.
+    drafts: BTreeMap<String, Draft>,
     runners: Runners,
+    /// What's open was closed by something else, or was when it opened. It stays as it is, and what can't work now is disabled.
+    closed_here: bool,
+    /// A permission answered from this page, which then goes, as anything else that goes is closed under the user.
+    answered_here: Option<String>,
+    /// The button that sends what's typed to the task, once the item can't take it.
+    to_task: Option<Id<Button>>,
+    /// A send to the task, by its id, and what it said, so that a send that may have gone goes again as the same one.
+    sent_to_task: Option<(String, String)>,
+    sending_to_task: bool,
 
     /// What was last open and has been dealt with, which going to the Inbox replaces with the newest need.
     addressed: Option<String>,
@@ -223,10 +259,13 @@ impl Inbox {
             completing: BTreeSet::new(),
             asking_after: None,
             toggled: BTreeSet::new(),
-            kept: BTreeMap::new(),
-            replies: BTreeMap::new(),
-            prompts: BTreeMap::new(),
+            drafts: BTreeMap::new(),
             runners: Runners::default(),
+            closed_here: false,
+            answered_here: None,
+            to_task: None,
+            sent_to_task: None,
+            sending_to_task: false,
             addressed: None,
             at_top: false,
             showing: false,
@@ -384,6 +423,15 @@ impl Inbox {
     }
 
     pub(super) fn handle<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
+        let used = self.use_event(ui, shared, event);
+        if used && matches!(event, Event::Changed(_)) {
+            self.keep_draft(ui, shared);
+            self.offer_to_task(ui, shared);
+        }
+        used
+    }
+
+    fn use_event<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, event: Event) -> bool {
         if self.form.handle(ui, shared, event) {
             return true;
         }
@@ -461,7 +509,7 @@ impl Inbox {
 
     /// What's on the page, as the server knows it: what the user has in front of them. What's been dealt with isn't.
     pub(super) fn shown_key(&self) -> Option<String> {
-        match &self.open {
+        match self.open.as_ref().filter(|_| !self.closed_here) {
             Some(Showing::Item(item)) if item.state == "open" => Some(format!("inbox:{}", item.id)),
             Some(Showing::Permission(permission)) => Some(format!("perm:{}", permission.id)),
             _ => None,
@@ -512,6 +560,10 @@ impl Inbox {
             shared.go_to(Route::task(task));
             return true;
         }
+        if self.to_task.is_some_and(|button| id == button) {
+            self.send_to_task(ui, shared);
+            return true;
+        }
         if let Some(need) = &self.need {
             if id == need.send {
                 self.send_own_reply(ui, shared);
@@ -558,7 +610,7 @@ impl Inbox {
         let Some(need) = &self.need else { return };
         let typed = ui.get(need.field).is_some_and(|field| !field.text().trim().is_empty());
         let (send, complete) = (need.send, need.complete);
-        ui.set_enabled(send, typed);
+        ui.set_enabled(send, typed && !self.closed_here);
         let word = if typed { m::inbox_send_reply() } else { m::complete() };
         ui.update(complete, |button, _| button.set_message(word));
     }
@@ -612,6 +664,9 @@ impl Inbox {
     }
 
     fn begin_sending<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, request: Request) {
+        if self.closed_here {
+            return;
+        }
         let Some(id) = self.open_id().map(String::from) else { return };
         if !self.sending.insert(id) {
             return;
@@ -643,6 +698,107 @@ impl Inbox {
         ui.update(self.notice, |notice, _| notice.set_plain(words));
     }
 
+    fn draft_of(&self, shared: &Shared, id: &str) -> Draft {
+        self.drafts.get(id).cloned().or_else(|| shared.store.draft(&draft_key(id)).and_then(Draft::from_text)).unwrap_or_default()
+    }
+
+    /// Keeps what's on the page for when it comes back, however long that takes. A secret isn't kept.
+    fn keep_draft<B: Backend>(&mut self, ui: &Ui<B>, shared: &mut Shared) {
+        let Some(id) = self.open_id().map(String::from) else { return };
+        let draft = Draft {
+            kept: self.form.kept(ui, false),
+            reply: self.need.as_ref().and_then(|need| ui.get(need.field)).map_or(String::new(), TextArea::text),
+            prompt: self.panel.as_ref().and_then(|panel| panel.edited_prompt(ui)),
+        };
+        if draft.is_empty() {
+            return self.forget_draft(shared, &id);
+        }
+        let text = Some(draft.to_text()).filter(|text| text.len() <= MAX_KEPT).unwrap_or_default();
+        shared.store.set_draft(&draft_key(&id), &text);
+        self.drafts.insert(id, draft);
+    }
+
+    fn forget_draft(&mut self, shared: &mut Shared, id: &str) {
+        self.drafts.remove(id);
+        shared.store.set_draft(&draft_key(id), "");
+    }
+
+    /// What's open has closed, or was when it opened. Everything stays as it is, and the user is told.
+    fn closed_under_page<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        self.closed_here = true;
+        for (button, _) in &self.actions {
+            ui.set_enabled(*button, false);
+        }
+        if let Some(need) = &self.need {
+            ui.set_enabled(need.send, false);
+            ui.set_enabled(need.complete, false);
+            for (button, _) in &need.replies {
+                ui.set_enabled(*button, false);
+            }
+        }
+        self.form.disable_choices(ui);
+        if let Some(panel) = &mut self.panel {
+            panel.close(ui, &self.runners);
+        }
+        if self.notice_words.is_empty() {
+            let can_answer = !self.form.is_empty() || self.need.is_some() || match &self.open {
+                Some(Showing::Item(item)) => item.kind == "approval" || item.proposal.is_some(),
+                _ => true,
+            };
+            let words = ui.intl().format(&if can_answer { m::inbox_closed_now() } else { m::inbox_closed() });
+            self.say(ui, &words);
+        }
+        self.offer_to_task(ui, shared);
+        shared.list_stale = true;
+    }
+
+    /// It's open after all, with what was written for it.
+    fn opened_again<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, current: InboxItem) {
+        self.say(ui, "");
+        self.fill_again(ui, shared, current);
+    }
+
+    /// The task that can take what's typed, now the item can't, and what's typed.
+    fn to_task_words<B: Backend>(&self, ui: &Ui<B>, shared: &Shared) -> Option<(String, String)> {
+        let Some(Showing::Item(item)) = self.open.as_ref().filter(|_| self.closed_here) else { return None };
+        let session = item.session_id.as_deref().and_then(|id| shared.session(id))?;
+        if !rules::composer(session, false).can_send {
+            return None;
+        }
+        let typed = match &self.need {
+            Some(need) => ui.get(need.field).map_or(String::new(), TextArea::text),
+            None => self.form.typed(ui),
+        };
+        (!typed.trim().is_empty()).then(|| (session.id.clone(), typed))
+    }
+
+    /// Offers to send what's typed to the task, if that can be done.
+    fn offer_to_task<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &Shared) {
+        let can = self.to_task_words(ui, shared).is_some();
+        match self.to_task {
+            Some(button) if !can => {
+                ui.remove(button);
+                self.to_task = None;
+            }
+            None if can => self.to_task = Some(ui.add(self.buttons, Button::new(m::inbox_send_to_task()))),
+            _ => {}
+        }
+        if let Some(button) = self.to_task {
+            ui.set_enabled(button, !self.sending_to_task);
+        }
+    }
+
+    fn send_to_task<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
+        let Some((session, text)) = self.to_task_words(ui, shared).filter(|_| !self.sending_to_task) else { return };
+        // One that may have gone goes again as the same one, which can't arrive twice.
+        let client_id = self.sent_to_task.as_ref().filter(|(_, sent)| *sent == text).map_or_else(|| shared.new_id(), |(id, _)| id.clone());
+        self.sent_to_task = Some((client_id.clone(), text.clone()));
+        self.sending_to_task = true;
+        self.say(ui, "");
+        shared.ask(Request::Send { session, text, client_id });
+        self.offer_to_task(ui, shared);
+    }
+
     /// Finished with what's open: the section is left at its list. If the page had something to say, the window says it.
     fn close<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared) {
         if !self.notice_words.is_empty() {
@@ -661,26 +817,8 @@ impl Inbox {
         }
     }
 
-    /// Leaves what's open, keeping what's half typed for when it comes back.
+    /// Leaves what's open. What's half typed is kept already, for when it comes back.
     pub(super) fn leave<B: Backend>(&mut self, ui: &mut Ui<B>) {
-        if let Some(id) = self.open_id().map(String::from) {
-            let kept = self.form.kept(ui, false);
-            if kept.is_empty() {
-                self.kept.remove(&id);
-            } else {
-                self.kept.insert(id.clone(), kept);
-            }
-            let typed = self.need.as_ref().and_then(|need| ui.get(need.field)).map_or(String::new(), TextArea::text);
-            if typed.is_empty() {
-                self.replies.remove(&id);
-            } else {
-                self.replies.insert(id.clone(), typed);
-            }
-            match self.panel.as_ref().and_then(|panel| panel.edited_prompt(ui)) {
-                Some(prompt) => self.prompts.insert(id, prompt),
-                None => self.prompts.remove(&id),
-            };
-        }
         self.clear_page(ui);
         self.say(ui, "");
         self.toggled.clear();
@@ -704,6 +842,13 @@ impl Inbox {
         if let Some(panel) = self.panel.take() {
             panel.remove(ui);
         }
+        if let Some(button) = self.to_task.take() {
+            ui.remove(button);
+        }
+        self.closed_here = false;
+        self.answered_here = None;
+        self.sent_to_task = None;
+        self.sending_to_task = false;
         self.form.clear(ui);
         ui.update(self.words, |document, _| document.clear());
         ui.update(self.when, |when, _| when.set_plain(""));
@@ -766,18 +911,23 @@ impl Inbox {
         let at = if item.state == "open" { Some(item.created_at) } else { item.closed_at.or(Some(item.created_at)) };
         self.fill_head(ui, shared, task, at);
         let answerable = item.state == "open";
-        if answerable && item.kind == "question" {
+        let draft = self.draft_of(shared, &item.id);
+        // What was being written for it comes back with it, however it has ended.
+        let held = !answerable && !draft.is_empty();
+        if (answerable || held) && item.kind == "question" {
             self.form.add(ui, self.body, &item.questions);
             self.form.ask_for_pictures(shared);
-            let kept = restore.as_ref().or(self.kept.get(&item.id));
-            if let Some(kept) = kept {
-                self.form.restore(ui, kept);
-            }
+            self.form.restore(ui, restore.as_ref().unwrap_or(&draft.kept));
         }
-        if item.state == "notified" && !item.seen() {
+        if held {
+            self.fill_proposal(ui, &item, draft.prompt.as_deref());
+            if !draft.reply.is_empty() {
+                self.fill_need(ui, &item, &draft.reply);
+            }
+        } else if item.state == "notified" && !item.seen() {
             self.action(ui, m::mark_read(), Action::Read);
         } else if answerable {
-            self.fill_proposal(ui, &item);
+            self.fill_proposal(ui, &item, draft.prompt.as_deref());
             match item.kind.as_str() {
                 "approval" => {
                     self.action(ui, m::allow(), Action::Send(json!({"action": "approve"})));
@@ -789,16 +939,19 @@ impl Inbox {
                     }
                     self.action(ui, m::skip(), Action::Send(json!({"action": "skip"})));
                 }
-                _ if item.takes_reply() => self.fill_need(ui, &item),
+                _ if item.takes_reply() => self.fill_need(ui, &item, &draft.reply),
                 _ => self.action(ui, m::complete(), Action::Send(json!({"action": "dismiss"}))),
             }
         }
         self.open = Some(Showing::Item(item));
         self.show_words(ui, shared);
         self.enable_answering(ui);
+        if held && (!self.form.is_empty() || self.need.is_some() || self.panel.is_some()) {
+            self.closed_under_page(ui, shared);
+        }
     }
 
-    fn fill_need<B: Backend>(&mut self, ui: &mut Ui<B>, item: &InboxItem) {
+    fn fill_need<B: Backend>(&mut self, ui: &mut Ui<B>, item: &InboxItem, typed: &str) {
         let group = ui.add(self.need_place, Column::new().gap(4));
         let mut replies = Vec::new();
         if !item.replies.is_empty() {
@@ -813,13 +966,13 @@ impl Inbox {
         let send = ui.add(own, Button::new(m::send()));
         let complete = ui.add(self.buttons, Button::new(m::complete()));
         self.need = Some(Need { group, field, send, complete, replies });
-        if let Some(typed) = self.replies.get(&item.id).cloned() {
-            ui.update(field, |field, cx| field.set_text(cx, &typed));
+        if !typed.is_empty() {
+            ui.update(field, |field, cx| field.set_text(cx, typed));
         }
         self.need_changed(ui);
     }
 
-    fn fill_proposal<B: Backend>(&mut self, ui: &mut Ui<B>, item: &InboxItem) {
+    fn fill_proposal<B: Backend>(&mut self, ui: &mut Ui<B>, item: &InboxItem, edited: Option<&str>) {
         let Some(proposal) = &item.proposal else { return };
         let now = ui.backend().now();
         self.runners.observe(&item.id, item.run.as_ref(), now);
@@ -835,7 +988,7 @@ impl Inbox {
             }
         };
         let mut panel = Panel::add(ui, self.panel_place, &item.id, Some(target), &proposal.prompt, &proposal.label, item.run.clone());
-        if let Some(prompt) = self.prompts.get(&item.id) {
+        if let Some(prompt) = edited {
             panel.restore_edit(ui, prompt);
         }
         panel.update(ui, &self.runners);
@@ -850,9 +1003,8 @@ impl Inbox {
         self.fill_head(ui, shared, task, Some(permission.created_at));
         self.form.add(ui, self.body, &permission.questions);
         self.form.ask_for_pictures(shared);
-        if let Some(kept) = restore.as_ref().or(self.kept.get(&permission.id)) {
-            self.form.restore(ui, kept);
-        }
+        let draft = self.draft_of(shared, &permission.id);
+        self.form.restore(ui, restore.as_ref().unwrap_or(&draft.kept));
         for option in &permission.options {
             let button = ui.add(self.buttons, Button::plain(option.label.clone()));
             self.actions.push((button, Action::Permission(option.kind.clone())));
@@ -888,8 +1040,8 @@ impl Inbox {
         let mut sections = Vec::new();
         if item.kind == "approval" {
             sections.push(section("approval", self.approval_blocks(ui, item)));
-        } else if !(item.state == "open" && item.kind == "question" && !item.questions.is_empty()) {
-            // An open question shows its questions only: the item's text repeats them.
+        } else if !(self.asks_itself(item) && !item.questions.is_empty()) {
+            // A question with its form shows its questions only: the item's text repeats them.
             sections.push(section("body", text_of(&item.text)));
         }
         if let Some(call) = call_history(ui, item, self.toggled.contains("call")) {
@@ -906,7 +1058,8 @@ impl Inbox {
             }
             let mut blocks = vec![quiet(&line)];
             let answers = item.answer.get("answers");
-            for question in &item.questions {
+            let questions = if self.asks_itself(item) { &[][..] } else { &item.questions[..] };
+            for question in questions {
                 // Each question, quieter than what was said to it.
                 for (at, block) in text_of(&question.text).into_iter().enumerate() {
                     blocks.push(Block { color: Some(QUIET), above: if at == 0 { QUESTION_GAP } else { block.above }, ..block });
@@ -926,6 +1079,11 @@ impl Inbox {
             sections.push(section("closed", blocks));
         }
         sections
+    }
+
+    /// Whether its questions are on the page in a form.
+    fn asks_itself(&self, item: &InboxItem) -> bool {
+        item.kind == "question" && (item.state == "open" || !self.form.is_empty())
     }
 
     /// An approval as data, never Markdown or actions: what the tool would do, and what it's changed, field by field.
@@ -992,17 +1150,39 @@ impl Inbox {
                     self.close(ui, shared);
                 }
                 // What was typed went with the answer, and isn't kept to come back.
-                self.kept.remove(id);
-                self.replies.remove(id);
-                self.prompts.remove(id);
+                self.forget_draft(shared, id);
             }
             News::PermissionAnswered(id) => {
                 self.sending.remove(id);
-                self.kept.remove(id);
+                self.forget_draft(shared, id);
                 self.enable_answering(ui);
                 if self.open_id() == Some(id) {
                     self.addressed = Some(format!("p:{id}"));
+                    self.answered_here = Some(id.clone());
+                    // Live news of it can beat this.
+                    if !shared.permissions.iter().any(|permission| permission.id == *id) {
+                        self.close(ui, shared);
+                    }
                 }
+            }
+            News::Sent { client_id, .. } if self.sent_to_task.as_ref().is_some_and(|(id, _)| id == client_id) => {
+                self.sent_to_task = None;
+                self.sending_to_task = false;
+                self.form.clear_typed(ui);
+                if let Some(need) = &self.need {
+                    ui.update(need.field, |field, cx| field.set_text(cx, ""));
+                }
+                if let Some(id) = self.open_id().map(String::from) {
+                    self.forget_draft(shared, &id);
+                }
+                self.offer_to_task(ui, shared);
+                let words = ui.intl().format(&m::inbox_sent_to_task());
+                self.say(ui, &words);
+            }
+            News::SendFailed { client_id, why, .. } | News::SendRefused { client_id, why, .. } if self.sent_to_task.as_ref().is_some_and(|(id, _)| id == client_id) => {
+                self.sending_to_task = false;
+                self.offer_to_task(ui, shared);
+                self.say(ui, why);
             }
             News::AnswerFailed { id, status, why } => self.answer_failed(ui, shared, id, *status, why),
             News::Answer(Answer::InboxItem(item)) => self.item_answered(ui, shared, item),
@@ -1046,18 +1226,36 @@ impl Inbox {
             Some(Showing::Item(shown)) => {
                 let id = shown.id.clone();
                 let was_listed = is_listed(shown);
-                let current = shared.inbox.iter().find(|item| item.id == id).cloned().or_else(|| if was_listed { None } else { self.history_item(&id).cloned() });
+                let listed = shared.inbox.iter().find(|item| item.id == id).cloned();
+                if self.closed_here {
+                    // It stays as it is, as what's typed is being typed, unless it can be answered after all.
+                    match listed {
+                        Some(current) => self.opened_again(ui, shared, current),
+                        None => self.offer_to_task(ui, shared),
+                    }
+                    return;
+                }
+                let current = listed.or_else(|| if was_listed { None } else { self.history_item(&id).cloned() });
                 match current {
                     Some(current) => self.item_changed(ui, shared, current),
                     // Live news of an answer can beat the answer's own reply, which says how it went.
-                    None if was_listed && self.asking_after.is_none() && !self.sending.contains(&id) => self.close(ui, shared),
+                    None if was_listed && self.asking_after.is_none() && !self.sending.contains(&id) => {
+                        self.keep_draft(ui, shared);
+                        self.closed_under_page(ui, shared);
+                        // How it ended, and its place in History.
+                        self.asking_after = Some(id.clone());
+                        shared.ask(Request::Api(Api::InboxItem(id)));
+                    }
                     None => {}
                 }
             }
             Some(Showing::Permission(shown)) => {
                 let id = shown.id.clone();
                 match shared.permissions.iter().find(|permission| permission.id == id).cloned() {
-                    Some(current) if current != *shown => {
+                    Some(current) if self.closed_here || current != *shown => {
+                        if self.closed_here {
+                            self.say(ui, "");
+                        }
                         let kept = self.form.kept(ui, true);
                         let typing = self.form.typing_in(ui);
                         self.fill_permission(ui, shared, current, Some(kept));
@@ -1066,7 +1264,12 @@ impl Inbox {
                         }
                     }
                     Some(_) => {}
-                    None => self.close(ui, shared),
+                    None if self.answered_here.as_ref() == Some(&id) => self.close(ui, shared),
+                    None if self.closed_here || self.sending.contains(&id) => {}
+                    None => {
+                        self.keep_draft(ui, shared);
+                        self.closed_under_page(ui, shared);
+                    }
                 }
             }
             None => {}
@@ -1091,17 +1294,15 @@ impl Inbox {
             }
             return;
         }
-        // It's all put back, and whoever was typing goes on.
+        self.fill_again(ui, shared, current);
+    }
+
+    /// Shows the page's item anew. It's all put back, and whoever was typing goes on.
+    fn fill_again<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, current: InboxItem) {
         let kept = self.form.kept(ui, true);
         let typing = self.form.typing_in(ui);
         let typing_reply = self.need.as_ref().is_some_and(|need| ui.describe().into_iter().any(|info| info.focused && info.id == need.field));
-        let typed = self.need.as_ref().and_then(|need| ui.get(need.field)).map(TextArea::text);
-        if let Some(typed) = typed {
-            self.replies.insert(current.id.clone(), typed);
-        }
-        if let Some(prompt) = self.panel.as_ref().and_then(|panel| panel.edited_prompt(ui)) {
-            self.prompts.insert(current.id.clone(), prompt);
-        }
+        self.keep_draft(ui, shared);
         self.fill_item(ui, shared, current, Some(kept));
         if let Some(question) = typing {
             self.form.type_in(ui, &question);
@@ -1157,6 +1358,13 @@ impl Inbox {
         self.waiting = None;
         if wanted {
             self.fill_item(ui, shared, item.clone(), None);
+        } else if self.closed_here && !is_listed(item) {
+            // Nothing on the page changes with hearing how it ended, as what's typed is being typed.
+            if let Some(Showing::Item(shown)) = &mut self.open {
+                *shown = item.clone();
+            }
+        } else if self.closed_here {
+            self.opened_again(ui, shared, item.clone());
         } else {
             self.item_changed(ui, shared, item.clone());
         }

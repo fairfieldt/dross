@@ -1513,6 +1513,8 @@ fn a_permission_opened_from_the_inbox_closes_once_answered() {
     click(&mut ui, "Yes");
     pump(&mut ui, &mut app);
     app.news(&mut ui, lists(vec![first()], vec![], vec![], vec![]));
+    assert_eq!(app.route(), &Route::Permission("p1".into()), "until its answer has been heard");
+    app.news(&mut ui, News::PermissionAnswered("p1".into()));
     assert_eq!(app.route(), &Route::Inbox(None));
 }
 

@@ -191,6 +191,8 @@ pub(super) struct Panel {
     edited: bool,
     /// The prompt can be changed.
     editing: bool,
+    /// What it's for has closed, so it can't go.
+    closed: bool,
 }
 
 impl Panel {
@@ -208,7 +210,7 @@ impl Panel {
         let buttons = ui.add(group, Row::new().gap(4));
         let go = ui.add(buttons, Button::new(m::proposal_label(label)));
         let edit = ui.add(buttons, Button::new(m::proposal_edit()));
-        Self { key: key.to_string(), frame, target, editor, status, go, edit, label: label.to_string(), server: run, preparing: false, edited: false, editing: false }
+        Self { key: key.to_string(), frame, target, editor, status, go, edit, label: label.to_string(), server: run, preparing: false, edited: false, editing: false, closed: false }
     }
 
     pub(super) fn remove<B: Backend>(&self, ui: &mut Ui<B>) {
@@ -226,6 +228,12 @@ impl Panel {
     pub(super) fn set_target<B: Backend>(&self, ui: &mut Ui<B>, target: oscar_ui::Msg) {
         ui.set_visible(self.target, true);
         ui.update(self.target, |label, _| label.set_message(target));
+    }
+
+    /// What it's for has closed. The prompt stays, to read and copy.
+    pub(super) fn close<B: Backend>(&mut self, ui: &mut Ui<B>, runners: &Runners) {
+        self.closed = true;
+        self.update(ui, runners);
     }
 
     pub(super) fn set_preparing(&mut self, preparing: bool) {
@@ -296,7 +304,7 @@ impl Panel {
         } else {
             !self.preparing && !busy && !(in_flight && !unsure) && (unsure || !self.prompt(ui).trim().is_empty())
         };
-        ui.set_enabled(self.go, enabled);
+        ui.set_enabled(self.go, enabled && (started || !self.closed));
         ui.set_enabled(self.editor, !locked);
         ui.set_enabled(self.edit, !locked);
         ui.set_visible(self.edit, !started);

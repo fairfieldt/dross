@@ -14,6 +14,7 @@ use oscar_ui::{
     AnyId, Backend, Container, Dialog, Event, Id, OpenDialog, Ui,
     widgets::{Activated, Align, Checkbox, Column, Document, Frame, Image, Picture, RadioGroup, Row, Section, TextArea},
 };
+use serde_json::{Map, Value, json};
 
 /// A picture under a question is no taller than this, and one beside an option is this square.
 const OVERVIEW_HEIGHT: u32 = 360;
@@ -287,6 +288,40 @@ impl QuestionForm {
         Some(answers)
     }
 
+    /// Whether it asks anything.
+    pub(super) fn is_empty(&self) -> bool {
+        self.asked.is_empty()
+    }
+
+    /// Choices stop working, as the question can't be answered now. Fields stay as they are, to go on with or copy from.
+    pub(super) fn disable_choices<B: Backend>(&self, ui: &mut Ui<B>) {
+        for asked in &self.asked {
+            match &asked.choices {
+                Choices::None => {}
+                Choices::One { group, .. } => ui.set_enabled(*group, false),
+                Choices::Boxes { boxes, .. } => {
+                    for (check, _) in boxes {
+                        ui.set_enabled(*check, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What's been typed, but for a secret: each field's words as they are, with a blank line between fields.
+    pub(super) fn typed<B: Backend>(&self, ui: &Ui<B>) -> String {
+        let fields = self.asked.iter().filter(|asked| !asked.secret).filter_map(|asked| asked.field);
+        let words: Vec<String> = fields.filter_map(|field| ui.get(field)).map(TextArea::text).filter(|text| !text.trim().is_empty()).collect();
+        words.join("\n\n")
+    }
+
+    /// Empties the fields.
+    pub(super) fn clear_typed<B: Backend>(&self, ui: &mut Ui<B>) {
+        for field in self.asked.iter().filter(|asked| !asked.secret).filter_map(|asked| asked.field) {
+            ui.update(field, |field, cx| field.set_text(cx, ""));
+        }
+    }
+
     /// A secret goes with what it was sent in, and isn't here to send again.
     pub(super) fn clear_secrets<B: Backend>(&self, ui: &mut Ui<B>) {
         for field in self.asked.iter().filter(|asked| asked.secret).filter_map(|asked| asked.field) {
@@ -332,6 +367,19 @@ impl Kept {
     /// Whether nothing's been chosen or typed.
     pub(super) fn is_empty(&self) -> bool {
         self.0.values().all(|(chosen, typed)| chosen.is_empty() && typed.is_empty())
+    }
+    /// As it's kept between runs.
+    pub(super) fn to_json(&self) -> Value {
+        let answers = self.0.iter().filter(|(_, (chosen, typed))| !chosen.is_empty() || !typed.is_empty());
+        Value::Object(answers.map(|(id, (chosen, typed))| (id.clone(), json!({"chosen": chosen, "typed": typed}))).collect::<Map<_, _>>())
+    }
+    pub(super) fn from_json(value: &Value) -> Self {
+        let answers = value.as_object().into_iter().flatten().map(|(id, answer)| {
+            let chosen = crate::api::texts(answer, "chosen");
+            let typed = answer.get("typed").and_then(Value::as_str).unwrap_or("").to_string();
+            (id.clone(), (chosen, typed))
+        });
+        Self(answers.collect())
     }
 }
 
