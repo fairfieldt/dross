@@ -61,6 +61,16 @@ fn a_build_further_down_than_the_directory_given_still_finds_its_places() {
     world.ui.invoke(list.id, oscar_ui::Action::ActivateRow(0));
     world.settle();
     assert_eq!(world.app.vim.buffer().path.as_deref(), Some("project/two.txt"));
+    // From further down than the repository, Git's paths can go up.
+    world.disk.insert(String::from("project/top.txt"), b"top\n".to_vec());
+    world.keys(":set rundir=/code/project/src<CR>:Git<CR>");
+    let (process, ..) = started(&world).unwrap();
+    told(&mut world, Tell::Output { process, error: false, bytes: b" M ../top.txt\n".to_vec() });
+    told(&mut world, Tell::Exit { process, code: 0 });
+    let list = world.ui.find(Role::List, "Results").unwrap();
+    world.ui.invoke(list.id, oscar_ui::Action::ActivateRow(0));
+    world.settle();
+    assert_eq!(world.app.vim.buffer().path.as_deref(), Some("project/top.txt"));
 }
 
 #[test]
@@ -103,7 +113,7 @@ fn git_lists_what_changed_and_enter_opens_it() {
     world.keys(":Git<CR>");
     let (process, terminal, _, argv) = started(&world).unwrap();
     assert_eq!(terminal, None);
-    assert_eq!(argv, ["git", "status", "--porcelain"]);
+    assert_eq!(argv, ["git", "status", "--short"]);
     told(&mut world, Tell::Output { process, error: true, bytes: b"warning: not a file\n".to_vec() });
     told(&mut world, Tell::Output { process, error: false, bytes: b" M a.txt\nR  b.txt -> \"new name.txt\"\n?? ".to_vec() });
     told(&mut world, Tell::Output { process, error: false, bytes: b"c.txt\n".to_vec() });

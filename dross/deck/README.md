@@ -530,6 +530,21 @@ with `mkfs.ext4 -b 4096`. To keep private data such as game files off the boot i
 The Steam button or Super-Space opens the launcher, which offers Quake; see
 [its README](../desktop/quake/README.md). The image holds no game data; with `--data`, Quake looks in
 `quake/` on that partition.
+
+`--six`, with `--data`, adds Six to the launcher, and adds only `oscar-six`, `six-run` and symbolic links to the image. Its project and its tools are on that partition. On a Linux
+machine, with the partition mounted at `/mnt`, after `python3 linux/selfhost/fetch.py`:
+
+```sh
+mkdir -p /mnt/tools /mnt/src/.config/six
+tar -xf target/selfhost/rust.tar -C /mnt/tools
+tar -xf target/selfhost/alpine-cc.tar -C /mnt/tools
+tar -xf target/selfhost/rust-analyzer.tar -C /mnt/tools
+cp -a PROJECT /mnt/src/PROJECT    # with its .git for Git status, and vendored crates: there's no network to fetch them
+echo 'rundir = "/data/src/PROJECT"' > /mnt/src/.config/six/config.toml
+```
+
+`src/` has to exist: without it fsd doesn't start, and `/data` goes with it. Six reaches `src/` and nothing else on the partition.
+`desktop/ui-native/test-qemu.py --six-deck` tests this layout, with the CPU window server.
 `--check` instead runs the bounded two-window presentation/restore fixture and
 reboots. The shell's PTY is 100×27 cells, matching its 800×500 native frontend.
 SSH listens on the supplied IPv4 address, port 2222. `logdump` drains the kernel

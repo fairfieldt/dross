@@ -194,7 +194,9 @@ ui-native/test-qemu.py --selfhost  # Builds Notepad in the terminal on dross and
 ui-native/test-qemu.py --six  # Six: opens a file, edits with Vim's keys, saves, and checks the bytes and the execute bit on the disk
 ui-native/test-qemu.py --six-linux  # Six's helper: a command in its terminal, Git and a language server; set OSCAR_UNIX_MODULES
 ui-native/test-qemu.py --six-source  # What Six is given through the broker, and what it gets without it
-ui-native/test-qemu.py --six-real  # Real Git, Cargo and rust-analyzer in Six; needs linux/selfhost/fetch.py, and SIX_ANALYZER for rust-analyzer
+ui-native/test-qemu.py --six-real  # Real Git, Cargo and rust-analyzer in Six; needs linux/selfhost/fetch.py
+ui-native/test-qemu.py --six-ship  # The same on a root with no Git or rust-analyzer, until tools/ship.py --tools sends them
+ui-native/test-qemu.py --six-deck  # The same on a Deck's layout: a root in memory, with the project and tools on a disk at /data
 ui-native/test-qemu.py --six-cost  # What a key costs in Six's native build
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
 ui-native/test-qemu.py --disk-desktop  # a desktop with only the core in its boot image, the rest from the root disk
@@ -256,6 +258,7 @@ tools/ship.py oscar-scrawl --rollback  # back to the one before
 tools/ship.py --apps                   # the list of programs, oscar/apps.conf
 tools/ship.py --system indite          # all of the desktop: programs, fonts, configuration
 tools/boot-image.py indite OUT         # the boot image, for what's left
+tools/ship.py --tools                  # what linux/selfhost/fetch.py's tars hold that the disk lacks, replacing nothing; listed in /oscar/tools-added.txt
 ```
 
 Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remembers the host's key in `~/.ssh/known_hosts.oscar`.
