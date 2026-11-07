@@ -89,10 +89,6 @@ pub(super) struct BlockLine {
     pub pre_white: usize,
 }
 
-fn bytes_of_char(line: &str, col: usize) -> usize {
-    next_grapheme(line, col) - col
-}
-
 fn cell_width(line: &str, col: usize, vcol: usize, tabstop: usize) -> usize {
     let end = next_grapheme(line, col);
     grapheme_cells(&line[col..end], vcol, tabstop)
@@ -1458,12 +1454,11 @@ impl Vim {
                 before = false;
             }
         }
-        let empty_buffer = self.buffer().no_lines;
         match kind {
             RegKind::Block(width) => self.put_block(lines, width, before, count, cursor_after),
             RegKind::Char if lines.len() == 1 => self.put_short(&lines[0], before, count, cursor_after),
             RegKind::Char => self.put_lines_in_line(lines, before, count, cursor_after),
-            RegKind::Line => self.put_lines(lines, before, count, cursor_after, empty_buffer),
+            RegKind::Line => self.put_lines(lines, before, count, cursor_after),
         }
     }
 
@@ -1514,7 +1509,7 @@ impl Vim {
         self.note_change(at);
     }
 
-    fn put_lines(&mut self, lines: &[String], before: bool, count: usize, cursor_after: bool, empty_buffer: bool) {
+    fn put_lines(&mut self, lines: &[String], before: bool, count: usize, cursor_after: bool) {
         let cursor = self.cursor();
         let insert_line = if before { cursor.line } else { cursor.line + 1 };
         let mut text = String::new();
@@ -1536,7 +1531,6 @@ impl Vim {
         } else {
             self.edit(at, at, &text);
         }
-        let _ = empty_buffer;
         let last_new = insert_line + added - 1;
         let last_len = lines[lines.len() - 1].len();
         self.buffer_mut().change_start = Pos::new(insert_line, 0);
@@ -1964,9 +1958,6 @@ fn adjust_number(line: &str, col: usize, limit: usize, delta: i64, may_look_back
         while scan > 0 && bytes[scan.min(bytes.len() - 1)].is_ascii_hexdigit() && bytes[scan - 1].is_ascii_hexdigit() {
             scan -= 1;
         }
-        if scan > 0 && matches!(bytes[scan], b'0'..=b'9') && scan < bytes.len() {
-            // Nothing: a plain digit run is found below.
-        }
         if scan >= 1 && matches!(bytes.get(scan), Some(b'x' | b'X' | b'b' | b'B')) && bytes[scan - 1] == b'0' {
             at = scan - 1;
         } else if scan + 1 < bytes.len() && bytes[scan] == b'0' && matches!(bytes[scan + 1], b'x' | b'X') && bytes.get(scan + 2).is_some_and(u8::is_ascii_hexdigit) && at <= scan + 2 + hex_run(&bytes[scan + 2..]) {
@@ -2027,10 +2018,4 @@ fn adjust_number(line: &str, col: usize, limit: usize, delta: i64, may_look_back
 
 fn hex_run(bytes: &[u8]) -> usize {
     bytes.iter().take_while(|b| b.is_ascii_hexdigit()).count()
-}
-
-// Only bytes_of_char's callers care that graphemes can be many bytes.
-#[allow(dead_code)]
-fn _unused(line: &str, col: usize) -> usize {
-    bytes_of_char(line, col)
 }

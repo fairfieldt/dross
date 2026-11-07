@@ -70,8 +70,11 @@ fn read(path: &PathBuf) -> Vec<Case> {
     cases
 }
 
+/// The buffer's lines, the cursor and the registers.
+type Answer = (Vec<String>, (usize, usize), Vec<(char, String, String)>);
+
 /// What Six says for a case, in the form the corpus has it.
-fn run(case: &Case) -> (Vec<String>, (usize, usize), Vec<(char, String, String)>) {
+fn run(case: &Case) -> Answer {
     let mut vim = Vim::new();
     for word in &case.settings {
         assert!(vim.set_option(word), "{word}");

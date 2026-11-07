@@ -547,14 +547,11 @@ impl Vim {
 
     fn insert_one_command(&mut self) {
         // Ctrl-O past the end of the line stays there; otherwise the cursor stays put as well.
-        let cursor = self.cursor();
-        let line_len = self.buffer().line_len(cursor.line);
         self.mode = Mode::Normal;
         self.ins.restart = true;
         self.pending_insert_return = true;
         self.ins.arrow_used = true;
         self.ins.count = 1;
-        let _ = line_len;
     }
 
     /// `Ctrl-O`'s one command is done.
@@ -808,7 +805,6 @@ impl Vim {
         }
         self.end_typed_text();
         let block = self.ins.block.take();
-        let mode_was = self.mode;
         self.mode = Mode::Normal;
         let cursor = self.cursor();
         let line = self.line(cursor.line);
@@ -836,7 +832,6 @@ impl Vim {
                 self.set_cursor(Pos::new(edit.region.start.line, edit.region.start.col.min(now)));
             }
         }
-        let _ = mode_was;
         self.ins.replaced.clear();
         self.ins.repeating = false;
         self.ins.arrow_used = false;

@@ -4,7 +4,9 @@ use common::World;
 use oscar_ui::Role;
 use six_run::{Ask, Tell};
 
-fn started(world: &World) -> Option<(u32, Option<(u16, u16)>, String, Vec<String>)> {
+type Started = (u32, Option<(u16, u16)>, String, Vec<String>);
+
+fn started(world: &World) -> Option<Started> {
     world.asked.iter().rev().find_map(|ask| match ask {
         Ask::Start { process, terminal, directory, argv } => Some((*process, *terminal, directory.clone(), argv.clone())),
         _ => None,

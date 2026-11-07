@@ -1,9 +1,9 @@
 //! Patterns as Vim writes them, turned into `regex-automata`'s, and searching the buffer with them. Backreferences and
 //! lookaround aren't in that engine, so `\1` in a pattern and `\@=` and the like are refused. Everything else daily use asks of
 //! a pattern is here.
-use super::{Vim, motion::Moved, walk::Walker};
+use super::{Vim, motion::Moved};
 use crate::{buffer::Pos, chars::next_grapheme, m};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use regex_automata::{
     Input,
     meta::{self, Regex},
@@ -545,7 +545,7 @@ impl Pattern {
     }
 
     /// What each group holds of a match starting from `from`, for `:s`. The first is the whole match.
-    pub fn captures(&self, text: &str, from: usize) -> Option<(Found, Vec<Option<(usize, usize)>>)> {
+    pub fn captures(&self, text: &str, from: usize) -> Option<(Found, Groups)> {
         if from > text.len() {
             return None;
         }
@@ -589,6 +589,9 @@ impl Pattern {
         out
     }
 }
+
+/// Where each group of a pattern matched, by byte.
+pub type Groups = Vec<Option<(usize, usize)>>;
 
 /// How a search typed with an offset moves after its match.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -978,10 +981,4 @@ fn last_match(pattern: &Pattern, text: &str, limit: Option<usize>, use_end: bool
         }
     }
     last
-}
-
-// Keeps `format!` honest in this file's error paths without a warning about unused imports.
-#[allow(dead_code)]
-fn _describe(found: Found) -> String {
-    format!("{}..{}", found.start, found.end)
 }

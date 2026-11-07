@@ -640,10 +640,10 @@ impl Vim {
         window.top = window.top.min(lines - 1);
         if line < window.top + off {
             let wanted = line.saturating_sub(off);
-            window.top = if window.top - wanted >= rows / 2 + 1 { line.saturating_sub(rows / 2) } else { wanted };
+            window.top = if window.top - wanted > rows / 2 { line.saturating_sub(rows / 2) } else { wanted };
         } else if line + off >= window.top + rows {
             let wanted = (line + off + 1).saturating_sub(rows).min(lines.saturating_sub(1));
-            window.top = if wanted - window.top >= rows / 2 + 1 { line.saturating_sub((rows - 1) / 2) } else { wanted };
+            window.top = if wanted - window.top > rows / 2 { line.saturating_sub((rows - 1) / 2) } else { wanted };
         }
     }
 

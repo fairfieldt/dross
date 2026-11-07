@@ -135,8 +135,7 @@ impl Buffer {
 
     fn with_rope(rope: Rope) -> Self {
         let lines = rope.len_lines();
-        let mut states = Vec::new();
-        states.resize(lines + 1, 0);
+        let states = alloc::vec![0; lines + 1];
         Self {
             rope,
             path: None,
@@ -366,7 +365,7 @@ impl Buffer {
             self.rope.insert(start_char, new);
         }
         self.generation += 1;
-        self.adjust_marks(first, col, removed_breaks, added_breaks, new.len());
+        self.adjust_marks(first, col, removed_breaks, added_breaks);
         // Lines from `first` were replaced. An edit ending in a line feed at a line's start touches no line after it.
         let whole = col == 0 && (old.is_empty() || old.ends_with('\n')) && (new.is_empty() || new.ends_with('\n'));
         let removed = removed_breaks + usize::from(!whole);
@@ -380,8 +379,7 @@ impl Buffer {
         }
     }
 
-    fn adjust_marks(&mut self, first: usize, col: usize, removed: usize, added: usize, added_bytes: usize) {
-        let _ = added_bytes;
+    fn adjust_marks(&mut self, first: usize, col: usize, removed: usize, added: usize) {
         if removed == 0 && added == 0 {
             return;
         }
@@ -466,7 +464,7 @@ impl Buffer {
             let new_lines = breaks + usize::from(!(starts_line && (to_add.is_empty() || to_add.ends_with('\n'))));
             if top < lowest {
                 // In Vim's numbers `top` is the line above the change. `saved.line + 1` is the saved cursor's number.
-                if saved.line + 1 >= top && saved.line + 1 <= top + new_lines + 1 {
+                if saved.line + 1 >= top && saved.line <= top + new_lines {
                     use_saved = true;
                     chosen = saved;
                     lowest = saved.line;

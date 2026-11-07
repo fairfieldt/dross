@@ -2,7 +2,7 @@
 use super::{Mode, Vim, walk::Walker};
 use crate::{
     buffer::Pos,
-    chars::{next_grapheme, prev_grapheme, vcol_of},
+    chars::{next_grapheme, prev_grapheme},
 };
 use alloc::string::String;
 
@@ -106,8 +106,7 @@ pub struct Context {
 }
 
 impl Vim {
-    fn cursor_down(&mut self, count: usize, pending: bool) -> bool {
-        let _ = pending;
+    fn cursor_down(&mut self, count: usize) -> bool {
         // From the line it's on, whose columns are the ones that count.
         self.update_curswant();
         let cursor = self.cursor();
@@ -187,10 +186,10 @@ impl Vim {
         match motion {
             Motion::Left { wrap } => self.motion_left(wrap, cx),
             Motion::Right { wrap } => self.motion_right(wrap, cx),
-            Motion::Down => self.cursor_down(count1, pending).then(Moved::line),
+            Motion::Down => self.cursor_down(count1).then(Moved::line),
             Motion::Up => self.cursor_up(count1).then(Moved::line),
             Motion::DownFirst => {
-                if !self.cursor_down(count1, pending) {
+                if !self.cursor_down(count1) {
                     return None;
                 }
                 self.begin_line(true, true);
@@ -204,7 +203,7 @@ impl Vim {
                 Some(Moved::line())
             }
             Motion::LineFirst => {
-                if !self.cursor_down(count1 - 1, pending) {
+                if !self.cursor_down(count1 - 1) {
                     return None;
                 }
                 self.begin_line(true, true);
@@ -234,13 +233,13 @@ impl Vim {
                 let window = self.window_mut();
                 window.curswant = usize::MAX;
                 window.set_curswant = false;
-                self.cursor_down(count1 - 1, pending).then_some(Moved::char(true))
+                self.cursor_down(count1 - 1).then_some(Moved::char(true))
             }
             Motion::LastNonBlank => {
                 let window = self.window_mut();
                 window.curswant = usize::MAX;
                 window.set_curswant = false;
-                if !self.cursor_down(count1 - 1, pending) {
+                if !self.cursor_down(count1 - 1) {
                     return None;
                 }
                 let cursor = self.cursor();
@@ -361,7 +360,7 @@ impl Vim {
                     }
                     self.set_previous_mark();
                     let lines = self.line_count();
-                    let line = (lines * count0 + 99) / 100;
+                    let line = (lines * count0).div_ceil(100);
                     self.window_mut().cursor.line = line.clamp(1, lines) - 1;
                     self.begin_line_sol();
                     return Some(Moved { inclusive: true, ..Moved::line() });
@@ -436,7 +435,7 @@ impl Vim {
                 let window = self.window_mut();
                 window.curswant = usize::MAX;
                 window.set_curswant = false;
-                self.cursor_down(count1 - 1, pending).then_some(Moved::char(true))
+                self.cursor_down(count1 - 1).then_some(Moved::char(true))
             }
             Motion::ScreenMiddle => {
                 let vcol = self.window().cols / 2;

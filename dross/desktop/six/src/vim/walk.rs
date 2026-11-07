@@ -46,10 +46,6 @@ impl<'a> Walker<'a> {
         self.line.get(self.pos.col..).and_then(|rest| rest.chars().next()).unwrap_or('\0')
     }
 
-    pub fn line(&self) -> &str {
-        &self.line
-    }
-
     pub fn class(&self) -> u32 {
         let class = class(self.at());
         if class != 0 && self.big { 1 } else { class }

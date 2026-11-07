@@ -1,3 +1,4 @@
+#![allow(warnings, clippy::all)]
 #![no_std]
 //! Ropey is a utf8 text rope for Rust.  It is fast, robust, and can handle
 //! huge texts and memory-incoherent edits with ease.

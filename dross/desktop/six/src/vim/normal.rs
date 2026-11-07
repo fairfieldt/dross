@@ -5,7 +5,7 @@ use super::{
     objects::Object,
     ops::{Op, OpRequest, Target},
 };
-use crate::{buffer::Pos, chars::next_grapheme, m};
+use crate::{buffer::Pos, m};
 use alloc::{string::String, vec, vec::Vec};
 
 /// What a command does, once its keys are all in.
@@ -93,9 +93,7 @@ fn prefix(keys: &[Key], register: &mut Option<char>, count: &mut usize) -> Optio
                     number = number.saturating_mul(10).saturating_add(d.to_digit(10).unwrap_or(0) as usize);
                     at += 1;
                 }
-                if keys.get(at).is_none() {
-                    return None;
-                }
+                keys.get(at)?;
                 *count = if *count == 0 { number } else { count.saturating_mul(number) };
                 *count = (*count).min(99_999_999);
             }
@@ -1285,12 +1283,6 @@ impl Vim {
 
     pub(super) fn select_word(&mut self) {
         self.select_word_under_cursor();
-    }
-
-    /// The character after a place, for commands that end after what they're on.
-    pub(super) fn after_char(&self, pos: Pos) -> Pos {
-        let line = self.line(pos.line);
-        Pos::new(pos.line, next_grapheme(&line, pos.col))
     }
 }
 

@@ -11,3 +11,5 @@ Changes, all to build without `std`:
 
 Six builds it with `default-features = false`, so that `\n` alone ends a line. `\r` is text, as it is to Vim, and a file's own
 line endings are the buffer's business.
+
+`src/lib.rs` also allows every lint, since this code isn't ours to tidy and a path dependency is linted like our own.

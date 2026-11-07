@@ -269,10 +269,8 @@ impl Vim {
             }
             self.set_cursor(end);
         }
-        if visual {
-            if self.mode == Mode::Visual(VisualKind::Line) {
-                self.mode = Mode::Visual(VisualKind::Char);
-            }
+        if visual && self.mode == Mode::Visual(VisualKind::Line) {
+            self.mode = Mode::Visual(VisualKind::Char);
         }
         Some(ObjectRange { start: result_start, linewise: false, inclusive })
     }
@@ -596,7 +594,10 @@ impl Vim {
         let mut end = self.find_match(Some(close))?;
         self.set_cursor(end);
         let mut sol = false;
-        while !include {
+        loop {
+            if include {
+                break;
+            }
             start = self.incl_pos(start).0;
             sol = self.cursor().col == 0;
             self.decl_cursor();

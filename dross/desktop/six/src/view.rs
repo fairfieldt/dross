@@ -277,8 +277,11 @@ fn placeholder(c: char) -> String {
     }
 }
 
+/// Pairs of offsets.
+type Spans = Vec<(u32, u32)>;
+
 /// Makes the display copy of a line. Returns the text, the map and which display bytes are placeholders.
-fn display_line(line: &str, tabstop: usize, from_cell: usize) -> (String, Vec<(u32, u32)>, Vec<(u32, u32)>) {
+fn display_line(line: &str, tabstop: usize, from_cell: usize) -> (String, Spans, Spans) {
     if line.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         return (String::from(line), Vec::new(), Vec::new());
     }
@@ -442,7 +445,7 @@ pub enum ViewInput {
 
 /// Where the cursor shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Caret2 {
+struct CaretPlace {
     row: usize,
     /// In physical pixels from the text's corner, along the line.
     x: i32,
@@ -466,7 +469,7 @@ pub struct CodeEditor {
     /// How far along the lines the view is, in physical pixels.
     left: i32,
     top: usize,
-    caret: Option<Caret2>,
+    caret: Option<CaretPlace>,
     /// Current window of the program, and the mode it's in.
     current: bool,
     insert: bool,
@@ -591,7 +594,7 @@ impl CodeEditor {
         cx.repaint_rect(Rect::new(0, self.row_top(row, scale), width, self.row_height_logical(scale)));
     }
 
-    fn repaint_caret(&self, cx: &mut Cx, caret: Caret2) {
+    fn repaint_caret(&self, cx: &mut Cx, caret: CaretPlace) {
         self.repaint_span(cx, caret.row, caret.x, caret.width.max(2));
     }
 
@@ -786,7 +789,7 @@ impl CodeEditor {
     }
 
     /// Where the cursor shows, if its line is on screen.
-    fn place_caret(&self, cursor: Pos, top: usize, mode: Mode, buffer: Option<&Buffer>) -> Option<Caret2> {
+    fn place_caret(&self, cursor: Pos, top: usize, mode: Mode, buffer: Option<&Buffer>) -> Option<CaretPlace> {
         let row_index = cursor.line.checked_sub(top)?;
         let row = self.rows.get(row_index)?;
         let bar = matches!(mode, Mode::Insert);
@@ -804,7 +807,7 @@ impl CodeEditor {
             };
             let x = self.painter.cell_x(row.from_cell + from);
             let width = (self.painter.cell_x(row.from_cell + to) - x) as u32;
-            return Some(Caret2 { row: row_index, x, width: if bar { 2 } else { width.max(1) }, from, to, bar });
+            return Some(CaretPlace { row: row_index, x, width: if bar { 2 } else { width.max(1) }, from, to, bar });
         }
         let layout = row.layout.as_ref()?;
         let from = row.display_of(cursor.col);
@@ -812,17 +815,17 @@ impl CodeEditor {
         if bar || from >= row.text.len() || composing_end.is_some() {
             let at = composing_end.unwrap_or(from);
             let bounds = layout.caret_bounds(Caret::at(at));
-            return Some(Caret2 { row: row_index, x: bounds.x, width: if bar { 2 } else { self.painter.cells_width(1) }, from: at, to: at, bar });
+            return Some(CaretPlace { row: row_index, x: bounds.x, width: if bar { 2 } else { self.painter.cells_width(1) }, from: at, to: at, bar });
         }
         let line = buffer.map(|b| b.line(cursor.line));
         let next = line.as_ref().map_or(cursor.col + 1, |line| next_grapheme(line, cursor.col));
         let to = row.display_of(next).max(from + 1);
         let bounds = layout.rects(from..to);
         match bounds.first() {
-            Some(first) => Some(Caret2 { row: row_index, x: first.x, width: first.width.max(1), from, to, bar }),
+            Some(first) => Some(CaretPlace { row: row_index, x: first.x, width: first.width.max(1), from, to, bar }),
             None => {
                 let bounds = layout.caret_bounds(Caret::at(from));
-                Some(Caret2 { row: row_index, x: bounds.x, width: self.painter.cells_width(1), from, to, bar })
+                Some(CaretPlace { row: row_index, x: bounds.x, width: self.painter.cells_width(1), from, to, bar })
             }
         }
     }
@@ -925,8 +928,7 @@ impl CodeEditor {
             let bytes = row.text.as_bytes();
             let start = first_cell.saturating_sub(row.from_cell).min(bytes.len());
             let stop = (last_cell + 1).saturating_sub(row.from_cell).min(bytes.len());
-            for display in start..stop {
-                let byte = bytes[display];
+            for (display, byte) in bytes.iter().copied().enumerate().take(stop).skip(start) {
                 if byte == b' ' {
                     continue;
                 }
@@ -990,7 +992,7 @@ impl CodeEditor {
         }
     }
 
-    fn paint_caret(&self, cx: &mut PaintCx, caret: Caret2, row: &Row) {
+    fn paint_caret(&self, cx: &mut PaintCx, caret: CaretPlace, row: &Row) {
         let line_height = self.painter.line_height;
         let top = caret.row as i32 * line_height;
         let origin_x = self.gutter - self.left;
@@ -1020,8 +1022,8 @@ impl CodeEditor {
         match &row.layout {
             None => {
                 let bytes = row.text.as_bytes();
-                for display in caret.from..caret.to.min(bytes.len()) {
-                    self.painter.draw(cx, bytes[display], row.from_cell + display, (origin_x, top + self.painter.raise), paper);
+                for (display, byte) in bytes.iter().enumerate().take(caret.to).skip(caret.from) {
+                    self.painter.draw(cx, *byte, row.from_cell + display, (origin_x, top + self.painter.raise), paper);
                 }
             }
             Some(layout) => {

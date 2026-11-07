@@ -5,7 +5,7 @@ use super::{
     keys,
 };
 use crate::{buffer::{Buffer, LineChange, Pos}, chars::next_grapheme, lex::Language, m};
-use alloc::{format, string::{String, ToString}, vec, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 
 /// The last `:s`, for `&` and the like.
 #[derive(Clone, Debug)]
@@ -135,7 +135,7 @@ impl Vim {
                 if number.is_none() && !matches!(separator, Some(b',' | b';')) {
                     break;
                 }
-                let line = number.map_or(here as i64, |n| n);
+                let line = number.unwrap_or(here as i64);
                 if line < 0 || line as usize > lines {
                     self.fail_note(m::bad_range());
                     return Err(());
@@ -1526,10 +1526,4 @@ fn expand_name(name: &str) -> &'static str {
         }
     }
     "\0"
-}
-
-// Numbers in messages go through catalogs as whole numbers.
-#[allow(dead_code)]
-fn _text(number: usize) -> String {
-    number.to_string()
 }

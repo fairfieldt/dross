@@ -173,12 +173,10 @@ pub struct Six {
     wanted_dialog: Option<Purpose>,
     /// The next paste is for what the editor is waiting on, rather than Super-V.
     paste_for_editor: bool,
-    middle: Id<Split>,
     panel_box: Id<Column>,
     panel_prompt: Id<Label>,
     panel_field: Id<TextArea>,
     panel_list: Id<List>,
-    panel_scroll: Id<Scroll>,
     panel: Option<Panel>,
     /// Every file, once it's been asked for.
     file_index: Option<Vec<String>>,
@@ -354,12 +352,10 @@ impl Six {
             dialog: None,
             wanted_dialog: None,
             paste_for_editor: false,
-            middle,
             panel_box,
             panel_prompt,
             panel_field,
             panel_list,
-            panel_scroll,
             panel: None,
             file_index: None,
             keys_go_to: None,
@@ -1302,7 +1298,7 @@ impl Six {
             let path = if folder.is_empty() { entry.name.clone() } else { format!("{folder}/{}", entry.name) };
             let title = clean::identifier(&entry.name).into_owned();
             if entry.is_directory {
-                let open = self.tree_folders.iter().any(|place| *place == path);
+                let open = self.tree_folders.contains(&path);
                 rows.push(ListRow::disclosure(path.clone(), title, open).depth(depth));
                 if open {
                     self.tree_rows(ui_compare, &path, depth + 1, rows);
@@ -1338,7 +1334,7 @@ impl Six {
 
     fn tree_activated<B: Backend>(&mut self, ui: &mut Ui<B>, row: usize) {
         let Some(path) = ui.get(self.tree_list).and_then(|list| list.key_of(row)).map(String::from) else { return };
-        if self.tree_folders.iter().any(|place| *place == path) || self.tree_listings.iter().any(|(place, _)| *place == path) {
+        if self.tree_folders.contains(&path) || self.tree_listings.iter().any(|(place, _)| *place == path) {
             self.tree_toggled(ui, row);
             return;
         }

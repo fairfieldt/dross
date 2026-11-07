@@ -310,7 +310,7 @@ fn files_and_buffers_go_by_ex() {
 
 #[test]
 fn saving_and_quitting_go_by_ex_and_by_zz() {
-    let mut write_and_close = |keys: &str| {
+    let write_and_close = |keys: &str| {
         let mut world = World::new();
         world.open("a.txt", "one\n");
         world.keys("x");
@@ -399,12 +399,25 @@ fn page_keys_move_a_view_and_keep_one_cell_one_cell() {
 }
 
 #[test]
-fn a_menu_runs_what_a_key_does() {
+fn the_menus_hold_what_the_keys_do() {
     let mut world = World::new();
     world.open("a.txt", "one\n");
-    let names = ["File", "Edit", "View", "Go", "Tools"];
-    let bar = world.ui.find(Role::MenuBar, "");
-    for name in names {
-        assert!(world.ui.find(Role::Menu, name).is_some() || bar.is_some(), "{name}");
+    world.keys("x");
+    let click = |world: &mut World, x: i32, y: i32| {
+        world.ui.input(Input::Pointer { x, y, down: false });
+        world.ui.input(Input::Pointer { x, y, down: true });
+        world.ui.input(Input::Pointer { x, y, down: false });
+        world.settle();
+    };
+    let bar = world.ui.describe().into_iter().find(|info| info.role == Role::MenuBar).unwrap().rect;
+    click(&mut world, bar.x + 8, bar.y + 8);
+    let menu = world.ui.describe().into_iter().find(|info| info.role == Role::Menu).expect("File");
+    let names: Vec<&str> = menu.items.iter().map(|item| item.name.as_str()).collect();
+    for name in ["New Tab", "Open...", "Save", "Save As...", "Close Tab", "Quit"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
     }
+    // Quit is at the bottom, and it asks as Super-Q does.
+    click(&mut world, menu.rect.x + 8, menu.rect.y + menu.rect.h as i32 - 8);
+    assert!(!world.app.closed);
+    assert!(world.ui.dialog_window().is_some());
 }
