@@ -206,6 +206,11 @@ def build():
     environment[f'CARGO_TARGET_{key}_LINKER'] = 'rust-lld'
     environment[f'CARGO_TARGET_{key}_RUSTFLAGS'] = '-C link-self-contained=yes -C target-feature=+crt-static'
     subprocess.run(['cargo', 'build', '--release', '--target', target], cwd=ROOT / 'linux/posixtest', env=environment, check=True)
+    build_desktop()
+
+
+def build_desktop():
+    target = 'riscv64gc-unknown-linux-musl'
     subprocess.run(['sh', 'desktop/doom/build-musl.sh'], cwd=ROOT, check=True,
                    env=dict(os.environ, DROSS_LINUX_ARCH='riscv64', DOOM_FEATURES='acceptance', CARGO_TARGET_DIR=str(ROOT / 'desktop/target/rv64-doom-check')))
     subprocess.run(['sh', 'desktop/doom/build-musl.sh'], cwd=ROOT, check=True,
