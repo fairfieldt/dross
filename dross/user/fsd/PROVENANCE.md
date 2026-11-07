@@ -58,6 +58,8 @@ that revision. Local changes are recorded in `patches/`:
 - `0016-checksum-index-block-after-removal.patch` sets the checksum of an index block whose entries changed when removing
   extents, in a tree with two levels of index. Upstream released it without one, so the block's next read failed its
   checksum, and a truncation in one step left it so on the disk.
+- `0018-verify-a-cached-bitmap-once.patch` checks a cached block bitmap's checksum once, as Linux does, instead of on every
+  allocation. Whatever fills the buffer again clears the mark: `tests/verified-test.c`.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with

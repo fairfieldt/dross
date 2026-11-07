@@ -71,6 +71,12 @@ int main(int argc,char **argv){
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
     int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity")));
     if(!strcmp(argv[2],"integrity")){if(!e){char data[16];size_t n;assert(oscar_read("/many/file-0",0,data,sizeof data,&n)==EIO);}else assert(e==EIO);assert(oscar_error()==EIO);puts("detected metadata checksum failure: EIO");return 0;}
+    if(!strcmp(argv[2],"bitmap-corrupt")){
+        /* The first use of a bitmap still checks it, and nothing goes on after that. */
+        ok(e);ok(oscar_create("/after-corrupt",0100644,0,0));int fd;ok(oscar_open("/after-corrupt",2,&fd));
+        static char data[1<<20];size_t n,end;e=oscar_fd_write(fd,0,data,sizeof data,&n,&end);if(!e)e=oscar_sync();
+        assert(e);puts("corrupt bitmap refused");fflush(stdout);_exit(0);
+    }
     if(!strcmp(argv[2],"reject")){assert(e);puts("unsupported image rejected");return 0;}ok(e);
     if(!strcmp(argv[2],"seed")){unsigned char b[8192];size_t n;for(int i=0;i<300;i++){char path[64];snprintf(path,sizeof path,"/many/file-%d",i);ok(oscar_read(path,0,b,sizeof b,&n));assert(n==12 && !memcmp(b,"seed fixture",12));}for(int i=0;i<20;i++){ok(oscar_read("/extents",(uint64_t)i*8192,b,4096,&n));assert(n==4096);for(size_t j=0;j<n;j++)assert(b[j]==0);}assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("stored metadata checksum seed: read-only ok");return 0;}
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}
@@ -154,6 +160,11 @@ int main(int argc,char **argv){
         ok(oscar_create("/error",0100644,0,0));flush_failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_create("/later",0100644,0,0)==EIO);puts("flush error: propagated");return 0;
     }else if(!strcmp(argv[2],"ioerror")){
         ok(oscar_create("/error",0100644,0,0));failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_write("/error",0,"x",1,&n)==EIO);puts("I/O error: propagated");return 0;
-    }else if(!strcmp(argv[2],"recover")){ok(oscar_sync());}
+    }else if(!strcmp(argv[2],"recover")){ok(oscar_sync());
+    }else if(!strcmp(argv[2],"recover-write")){
+        /* Replay may have rewritten a bitmap: allocating after it must find the bitmap good. */
+        ok(oscar_create("/after-replay",0100644,0,0));int fd;ok(oscar_open("/after-replay",2,&fd));
+        static char data[1<<20];size_t n,end;ok(oscar_fd_write(fd,0,data,sizeof data,&n,&end));assert(n==sizeof data);
+        ok(oscar_close(fd));ok(oscar_sync());}
     ok(oscar_unmount());close(disk);puts("adapter: ok");return 0;
 }

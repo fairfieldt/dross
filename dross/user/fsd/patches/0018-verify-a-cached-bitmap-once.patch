@@ -1,0 +1,136 @@
+diff --git a/include/ext4_bcache.h b/include/ext4_bcache.h
+index de12bd5d..4a5a025a 100644
+--- a/include/ext4_bcache.h
++++ b/include/ext4_bcache.h
+@@ -156,12 +156,15 @@ struct ext4_bcache {
+  *              when no one references it.
+  *  - BC_TMP: Buffer will be dropped once its refctr
+  *            reaches zero.
++ *  - BC_VERIFIED: A block bitmap whose checksum has passed. Anything that
++ *                 fills the buffer again clears it: see ext4_block_get.
+  */
+ enum bcache_state_bits {
+ 	BC_UPTODATE,
+ 	BC_DIRTY,
+ 	BC_FLUSH,
+-	BC_TMP
++	BC_TMP,
++	BC_VERIFIED
+ };
+ 
+ #define ext4_bcache_set_flag(buf, b)    \
+diff --git a/src/ext4_balloc.c b/src/ext4_balloc.c
+index 73e2714f..043f88c5 100644
+--- a/src/ext4_balloc.c
++++ b/src/ext4_balloc.c
+@@ -148,6 +148,20 @@ ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,
+ #define ext4_balloc_verify_bitmap_csum(...) true
+ #endif
+ 
++/* Each edit keeps the checksum right, so a copy that passed once needn't be checked again. It costs a whole bitmap each
++ * time: half of what allocating a block spends on checksums. */
++static bool ext4_balloc_verify_bitmap_once(struct ext4_sblock *sb,
++					   struct ext4_bgroup *bg,
++					   struct ext4_block *b)
++{
++	if (ext4_bcache_test_flag(b->buf, BC_VERIFIED))
++		return true;
++	if (!ext4_balloc_verify_bitmap_csum(sb, bg, b->data))
++		return false;
++	ext4_bcache_set_flag(b->buf, BC_VERIFIED);
++	return true;
++}
++
+ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
+ {
+ 	struct ext4_fs *fs = inode_ref->fs;
+@@ -176,7 +190,7 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
+ 		return rc;
+ 	}
+ 
+-	if (!ext4_balloc_verify_bitmap_csum(sb, bg, bitmap_block.data)) {
++	if (!ext4_balloc_verify_bitmap_once(sb, bg, &bitmap_block)) {
+ 		ext4_metadata_csum_error(__FILE__, __LINE__);
+ 		ext4_dbg(DEBUG_BALLOC,
+ 			DBG_WARN "Bitmap checksum failed."
+@@ -279,7 +293,7 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
+ 			return rc;
+ 		}
+ 
+-		if (!ext4_balloc_verify_bitmap_csum(sb, bg, blk.data)) {
++		if (!ext4_balloc_verify_bitmap_once(sb, bg, &blk)) {
+ 			ext4_metadata_csum_error(__FILE__, __LINE__);
+ 			ext4_dbg(DEBUG_BALLOC,
+ 				DBG_WARN "Bitmap checksum failed."
+@@ -406,7 +420,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
+ 		return r;
+ 	}
+ 
+-	if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data)) {
++	if (!ext4_balloc_verify_bitmap_once(sb, bg, &b)) {
+ 		ext4_metadata_csum_error(__FILE__, __LINE__);
+ 		ext4_dbg(DEBUG_BALLOC,
+ 			DBG_WARN "Bitmap checksum failed."
+@@ -509,7 +523,7 @@ goal_failed:
+ 			return r;
+ 		}
+ 
+-		if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data)) {
++		if (!ext4_balloc_verify_bitmap_once(sb, bg, &b)) {
+ 			ext4_metadata_csum_error(__FILE__, __LINE__);
+ 			ext4_dbg(DEBUG_BALLOC,
+ 				DBG_WARN "Bitmap checksum failed."
+@@ -620,7 +634,7 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
+ 		return rc;
+ 	}
+ 
+-	if (!ext4_balloc_verify_bitmap_csum(sb, bg_ref.block_group, b.data)) {
++	if (!ext4_balloc_verify_bitmap_once(sb, bg_ref.block_group, &b)) {
+ 		ext4_metadata_csum_error(__FILE__, __LINE__);
+ 		ext4_dbg(DEBUG_BALLOC,
+ 			DBG_WARN "Bitmap checksum failed."
+diff --git a/src/ext4_blockdev.c b/src/ext4_blockdev.c
+index 210cfc27..f19032ef 100644
+--- a/src/ext4_blockdev.c
++++ b/src/ext4_blockdev.c
+@@ -219,8 +219,8 @@ int ext4_block_cache_shake(struct ext4_blockdev *bdev)
+ 	return r;
+ }
+ 
+-int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
+-			  uint64_t lba)
++static int ext4_block_from_cache(struct ext4_blockdev *bdev, struct ext4_block *b,
++				 uint64_t lba)
+ {
+ 	bool is_new;
+ 	int r;
+@@ -250,10 +250,20 @@ int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
+ 	return EOK;
+ }
+ 
++/* The caller will fill the block, whatever it held before: journal replay, or initializing a group. */
++int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
++			  uint64_t lba)
++{
++	int r = ext4_block_from_cache(bdev, b, lba);
++	if (r == EOK)
++		ext4_bcache_clear_flag(b->buf, BC_VERIFIED);
++	return r;
++}
++
+ int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
+ 		   uint64_t lba)
+ {
+-	int r = ext4_block_get_noread(bdev, b, lba);
++	int r = ext4_block_from_cache(bdev, b, lba);
+ 	if (r != EOK)
+ 		return r;
+ 
+@@ -263,6 +273,7 @@ int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
+ 		return EOK;
+ 	}
+ 
++	ext4_bcache_clear_flag(b->buf, BC_VERIFIED);
+ 	r = ext4_blocks_get_direct(bdev, b->data, lba, 1);
+ 	if (r != EOK) {
+ 		ext4_bcache_free(bdev->bc, b);

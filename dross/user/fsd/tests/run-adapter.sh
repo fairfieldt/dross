@@ -155,6 +155,26 @@ subprocess.run([str(p/'adapter-test'),str(image),'integrity'],check=True)
 assert before==hashlib.sha256(image.read_bytes()).digest(), 'corrupted read-only image was written'
 PYCORRUPT
 
+# A block bitmap is checked once per cached copy: never past the bytes it checked, and always on first use.
+cc -O2 -std=gnu11 -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_HAVE_OWN_ERRNO=1 -DCONFIG_DEBUG_PRINTF=0 -DCONFIG_DEBUG_ASSERT=0 -DCONFIG_BLOCK_DEV_CACHE_SIZE=8192 -Ivendor/lwext4/include vendor/lwext4/src/ext4_blockdev.c vendor/lwext4/src/ext4_bcache.c tests/verified-test.c -o "$d/verified-test"
+"$d/verified-test"
+"$mkfs" -q -F -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/bitmap-corrupt.img" 64M
+python3 - "$d/bitmap-corrupt.img" <<'PYBITMAP'
+import struct, sys
+data = bytearray(open(sys.argv[1], 'rb').read())
+assert struct.unpack_from('<H', data, 1024 + 56)[0] == 0xef53
+bitmap = struct.unpack_from('<I', data, 4096)[0]
+data[bitmap * 4096 + 3000] ^= 0x80
+open(sys.argv[1], 'wb').write(data)
+PYBITMAP
+"$d/adapter-test" "$d/bitmap-corrupt.img" bitmap-corrupt
+"$mkfs" -q -F -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/after-replay.img" 64M
+status=0
+"$d/adapter-test" "$d/after-replay.img" crash 8 || status=$?
+[ "$status" = 77 ]
+"$d/adapter-test" "$d/after-replay.img" recover-write
+"$fsck" -fn "$d/after-replay.img"
+
 # Last-close reclamation must survive a crash without clean unmount, and a
 # later writable service mount must not be allowed to repair the test first.
 for block in 1024 2048 4096; do

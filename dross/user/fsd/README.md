@@ -310,6 +310,9 @@ rollback and WAL modes, then power cuts during commits, every reported commit st
 two processes over two boots, `linux/rwfs/large-map.sh` a large mapping with lookups beside it, and
 `linux/rwfs/bench.py` throughput, counting flushes at the disk.
 
+A block bitmap's checksum is checked once per cached copy. Whatever fills that buffer again (a read, journal replay, initializing a
+group, an aborted transaction, eviction) clears the mark, so it can't outlive the bytes it checked.
+
 `tests/run-adapter.sh` builds the exact C adapter on the host and uses disposable
 images under `dross/target/fsd-adapter`. It checks separate-mount persistence,
 write/flush-error propagation, read-only protection, interruption at four block-write

@@ -148,6 +148,20 @@ ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,
 #define ext4_balloc_verify_bitmap_csum(...) true
 #endif
 
+/* Each edit keeps the checksum right, so a copy that passed once needn't be checked again. It costs a whole bitmap each
+ * time: half of what allocating a block spends on checksums. */
+static bool ext4_balloc_verify_bitmap_once(struct ext4_sblock *sb,
+					   struct ext4_bgroup *bg,
+					   struct ext4_block *b)
+{
+	if (ext4_bcache_test_flag(b->buf, BC_VERIFIED))
+		return true;
+	if (!ext4_balloc_verify_bitmap_csum(sb, bg, b->data))
+		return false;
+	ext4_bcache_set_flag(b->buf, BC_VERIFIED);
+	return true;
+}
+
 int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 {
 	struct ext4_fs *fs = inode_ref->fs;
@@ -176,7 +190,7 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 		return rc;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg, bitmap_block.data)) {
+	if (!ext4_balloc_verify_bitmap_once(sb, bg, &bitmap_block)) {
 		ext4_metadata_csum_error(__FILE__, __LINE__);
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
@@ -279,7 +293,7 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 			return rc;
 		}
 
-		if (!ext4_balloc_verify_bitmap_csum(sb, bg, blk.data)) {
+		if (!ext4_balloc_verify_bitmap_once(sb, bg, &blk)) {
 			ext4_metadata_csum_error(__FILE__, __LINE__);
 			ext4_dbg(DEBUG_BALLOC,
 				DBG_WARN "Bitmap checksum failed."
@@ -406,7 +420,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 		return r;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data)) {
+	if (!ext4_balloc_verify_bitmap_once(sb, bg, &b)) {
 		ext4_metadata_csum_error(__FILE__, __LINE__);
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
@@ -509,7 +523,7 @@ goal_failed:
 			return r;
 		}
 
-		if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data)) {
+		if (!ext4_balloc_verify_bitmap_once(sb, bg, &b)) {
 			ext4_metadata_csum_error(__FILE__, __LINE__);
 			ext4_dbg(DEBUG_BALLOC,
 				DBG_WARN "Bitmap checksum failed."
@@ -620,7 +634,7 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
 		return rc;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg_ref.block_group, b.data)) {
+	if (!ext4_balloc_verify_bitmap_once(sb, bg_ref.block_group, &b)) {
 		ext4_metadata_csum_error(__FILE__, __LINE__);
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
