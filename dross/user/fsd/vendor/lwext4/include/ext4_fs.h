@@ -261,6 +261,16 @@ int ext4_fs_init_inode_dblk_idx(struct ext4_inode_ref *inode_ref,
 int ext4_fs_append_inode_dblk(struct ext4_inode_ref *inode_ref,
 			      ext4_fsblk_t *fblock, ext4_lblk_t *iblock);
 
+/**@brief   Append up to `want` blocks, contiguous on the disk, in one update.
+ * @param   inode_ref I-node
+ * @param   want most blocks to append, at least 1
+ * @param   fblock the first block's address on the disk
+ * @param   iblock its index in the file
+ * @param   got how many were appended, at least 1
+ * @return  Error code*/
+int ext4_fs_append_inode_dblks(struct ext4_inode_ref *inode_ref, uint32_t want,
+			       ext4_fsblk_t *fblock, ext4_lblk_t *iblock, uint32_t *got);
+
 /**@brief   Increment inode link count.
  * @param   inode_ref none handle
  */

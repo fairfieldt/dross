@@ -58,6 +58,10 @@ that revision. Local changes are recorded in `patches/`:
 - `0016-checksum-index-block-after-removal.patch` sets the checksum of an index block whose entries changed when removing
   extents, in a tree with two levels of index. Upstream released it without one, so the block's next read failed its
   checksum, and a truncation in one step left it so on the disk.
+- `0018-verify-a-cached-bitmap-once.patch` checks a cached block bitmap's checksum once, as Linux does, instead of on every
+  allocation. Whatever fills the buffer again clears the mark: `tests/verified-test.c`.
+- `0019-allocate-a-run-in-one-bitmap-update.patch` takes the rest of a write's blocks in one allocation, with one bitmap checksum, as Linux's
+  `ext4_mb_mark_context` does, and inserts one extent. It chooses the same blocks: compare `results/rv64-nvme-20261106/bitmap-runs/same-disk.txt`.
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with
