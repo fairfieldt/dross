@@ -90,6 +90,8 @@ struct Connection {
     pending: VecDeque<Pending>,
     /// Input where only the latest matters, not yet sent, one per window and kind. See `hold_latest`.
     held: Vec<Packet>,
+    /// How many messages the client must have read to have seen the last of those sent.
+    sent_mark: u32,
     pointer_down: bool,
     /// Input dropped because this client stopped reading.
     dropped: u64,
@@ -178,10 +180,17 @@ fn hold_past_limit(
 /// Sends what's held to a client that has caught up.
 fn release_held(
     connection: &mut Connection,
-    queued: &mut impl FnMut(Handle) -> usize,
+    progress: &mut impl FnMut(Handle) -> (u32, u32),
     send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
 ) {
-    if connection.dead || connection.held.is_empty() || !connection.pending.is_empty() || queued(connection.channel) != 0 {
+    if connection.dead || connection.held.is_empty() || !connection.pending.is_empty() {
+        return;
+    }
+    // Caught up means it has read what this sent last, not that its queue is empty: a client presenting all
+    // the time has a FrameDone unread whenever this looks, and would never hear anything held.
+    // results/rv64-usb-hotplug-20261106/deck2/log.txt
+    let (read, mut queued) = progress(connection.channel);
+    if (read.wrapping_sub(connection.sent_mark) as i32) < 0 {
         return;
     }
     while let Some(packet) = connection.held.first() {
@@ -192,6 +201,8 @@ fn release_held(
         match send(connection.channel, &encoded, &[]) {
             Ok(()) => {
                 connection.held.remove(0);
+                queued += 1;
+                connection.sent_mark = read.wrapping_add(queued);
             }
             Err(Error::ShouldWait) => return,
             Err(error) => {
@@ -397,6 +408,7 @@ fn connect(
         channel,
         pending: VecDeque::new(),
         held: Vec::new(),
+        sent_mark: 0,
         pointer_down: false,
         dropped: 0,
         surfaces: Vec::new(),
@@ -684,6 +696,7 @@ fn run_common(
                 channel: *h,
                 pending: VecDeque::new(),
                 held: Vec::new(),
+                sent_mark: 0,
                 pointer_down: false,
                 dropped: 0,
                 surfaces: Vec::new(),
@@ -982,7 +995,7 @@ fn run_common(
             }
         }
         for connection in &mut connections {
-            release_held(connection, &mut |channel| sys::channel_queued(channel).unwrap_or(0), &mut sys::channel_write);
+            release_held(connection, &mut |channel| sys::channel_progress(channel).unwrap_or((0, 0)), &mut sys::channel_write);
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
