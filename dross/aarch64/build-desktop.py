@@ -62,7 +62,7 @@ broker @fsadmin=admin/files @services=view/desktop %rules/desktop=files:files,so
 native virtiod @resource/virtio=resource/virtio @resource/virtio-irq=resource/virtio-irq @resource/dma-physical=resource/dma @disk=disk @ethernet=ethernet @seat=seat @display=display %base=$virtio-base %count=$virtio-count %irq=$virtio-irq %display-phys=$display-phys %width=$display-width %height=$display-height %stride=$display-stride
 native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=1 %files-root=/home %source-root=/home %epoch=$boot-epoch
 native unix-netd @ethernet=ethernet @netservice=service @netready=ready
-require fsready 60000
+require fsready 60000 7265616479
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
 native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=file/en-words.txt %start=terminal %source-path=/disk/home %epoch=$boot-epoch
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
