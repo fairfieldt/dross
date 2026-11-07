@@ -210,10 +210,18 @@ impl Desktop<'_> {
         let Some(broker) = &mut self.services else { return Ok(boot) };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
-            let connection = broker.connect(service, *protocol, ENDPOINT_RIGHTS, until).map_err(|error| {
-                println!("launcher: {service}: {error:?}");
-                Error::NoResources
-            })?;
+            let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {
+                Ok(connection) => connection,
+                // No disk here yet: these programs run without files, and can't save.
+                Err(error) if *protocol == PROTOCOL_FILES => {
+                    println!("launcher: {service}: {error:?}");
+                    continue;
+                }
+                Err(error) => {
+                    println!("launcher: {service}: {error:?}");
+                    return Err(Error::NoResources);
+                }
+            };
             boot = boot.handle(name, connection.endpoint.into_raw());
         }
         Ok(boot)
