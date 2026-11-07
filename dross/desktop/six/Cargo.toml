@@ -1,0 +1,45 @@
+[package]
+name = "oscar-six"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A code editor with Vim's keys, on the toolkit"
+
+[features]
+# The program itself: native on dross, with a directory it is given.
+app = ["dep:dross-rt", "dep:oscar-ui-native", "oscar-ui-native/native", "dep:oscar-text-native"]
+
+[dependencies]
+oscar-ui = { path = "../ui" }
+oscar-intl = { path = "../intl" }
+oscar-text = { path = "../text" }
+oscar-term = { path = "../term" }
+six-run = { path = "../six-run" }
+ropey = { path = "../vendor/ropey", default-features = false }
+memchr = { version = "2", default-features = false, features = ["alloc"] }
+regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid", "perf-literal", "unicode-perl", "unicode-case", "unicode-word-boundary"] }
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+oscar-ui-native = { path = "../ui-native", optional = true }
+oscar-text-native = { path = "../text-native", optional = true }
+
+[dev-dependencies]
+png = "0.17"
+
+[build-dependencies]
+oscar-msgc = { path = "../msgc" }
+
+[[bin]]
+name = "oscar-six"
+path = "src/bin/oscar-six.rs"
+required-features = ["app"]
+test = false
+bench = false
+
+[[bin]]
+name = "oscar-six-cost"
+path = "src/bin/oscar-six-cost.rs"
+required-features = ["app"]
+test = false
+bench = false

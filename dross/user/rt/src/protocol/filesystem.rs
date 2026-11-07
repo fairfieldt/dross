@@ -45,6 +45,7 @@ pub mod file_ops {
     pub const INFO: u32 = 3;
     pub const TRUNCATE: u32 = 4;
     pub const SYNC: u32 = 5;
+    pub const SET_PERMISSIONS: u32 = 6;
 }
 
 /// The most bytes one read or write carries.
@@ -253,5 +254,11 @@ impl File {
     /// Everything written so far is on the disk when this returns.
     pub fn sync(&mut self, deadline: Deadline) -> Result<(), FileError> {
         self.call(file_ops::SYNC, &[], deadline).map(|_| ())
+    }
+
+    /// Sets the read, write and execute bits for owner, group and others, as `Info::mode`'s low bits. For a new file that takes
+    /// the place of another, so that replacing a script leaves it a script. The file must be open for writing.
+    pub fn set_permissions(&mut self, bits: u32, deadline: Deadline) -> Result<(), FileError> {
+        self.call(file_ops::SET_PERMISSIONS, &[&bits.to_le_bytes()], deadline).map(|_| ())
     }
 }

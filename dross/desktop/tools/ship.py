@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Ships programs and the rest of the desktop to a running dross machine over SSH, with no new image. See README.md."""
-import argparse, hashlib, os, re, subprocess, sys, tempfile
+import argparse, hashlib, io, os, re, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
 desktop = Path(__file__).resolve().parents[1]
@@ -16,6 +16,8 @@ DESKTOP = ('-p', 'oscar-desktop-native', '--features', 'native', '--bins', *NONE
 PROGRAMS = {
     'oscar-scrawl': (('-p', 'oscar-scrawl', '--features', 'app', '--bins', *NONE), native),
     'oscar-notepad': (('-p', 'oscar-notepad', '--features', 'app', '--bins', *NONE), native),
+    'oscar-six': (('-p', 'oscar-six', '--features', 'app', '--bins', *NONE), native),
+    'six-run': (('-p', 'six-run', '--features', 'app', *MUSL), musl),
     'oscar-webb3': (('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3', *NONE), native),
     'oscar-chat-gui': (('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins', *NONE), native),
     'oscar-controls': (('-p', 'oscar-ui-native', '--features', 'native', '--bins', *NONE), native),
@@ -35,17 +37,26 @@ FONTS = [*sorted((desktop / 'fonts').glob('*.ttf')), *sorted((desktop / 'fonts')
          desktop / 'fonts/cjk/NotoSansCJKjp-Regular.otf']
 DATA = {'en-words.txt': desktop / 'scrawl/data/en-words.txt', 'webb3-ca.pem': desktop / 'webb3/ca/roots.pem'}
 KEY = Path.home() / '.config/oscar-webb3/key'
+# What linux/selfhost/fetch.py makes, in the order they'd go on a root.
+TOOLS = ['rust.tar', 'alpine-cc.tar', 'rust-analyzer.tar']
+# What --tools added, a path to a line, directories before what's in them. To take them out, go through it from the end.
+TOOLS_LIST = '/oscar/tools-added.txt'
+# More ways to reach a machine, for a test.
+ssh_options = []
 
 
 def protocol_version():
     return re.search(r'pub const VERSION: u16 = (\d+);', (desktop / 'core/src/protocol.rs').read_text())[1]
 
 
-def remote(host, command, **kwargs):
+def ssh_command(host, command):
     known = Path.home() / '.ssh/known_hosts.oscar'
-    ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new',
-           '-o', f'UserKnownHostsFile={known}', f'root@{host}', command]
-    return subprocess.run(ssh, check=True, **kwargs)
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'StrictHostKeyChecking=accept-new',
+            '-o', f'UserKnownHostsFile={known}', *ssh_options, f'root@{host}', command]
+
+
+def remote(host, command, **kwargs):
+    return subprocess.run(ssh_command(host, command), check=True, **kwargs)
 
 
 def built(name, build, directory):
@@ -127,6 +138,76 @@ def ship_system(host, machine):
     print(f'{changed} files changed. Reboot to use them.')
 
 
+def tool_files():
+    """Each file, symbolic link and hard link in the tars, by the path it'd have under /, with the tar it's in. The first with a name wins."""
+    directory = dross / 'target/selfhost'
+    found = {}
+    for name in TOOLS:
+        if not (directory / name).exists():
+            sys.exit(f'{directory / name} is missing: run linux/selfhost/fetch.py')
+        with tarfile.open(directory / name) as tar:
+            for member in tar:
+                path = member.name.removeprefix('./').rstrip('/')
+                if member.isfile() or member.issym() or member.islnk():
+                    if path and not path.startswith('/') and '..' not in path.split('/') and '\n' not in path:
+                        found.setdefault(path, name)
+    return directory, found
+
+
+def ship_tools(host):
+    """Sends what's in the tool tars that isn't on the disk, and never replaces anything, as what's there may be in use. Returns how many
+    files it sent."""
+    directory, files = tool_files()
+    parents = {'/'.join(path.split('/')[:depth]) for path in files for depth in range(1, path.count('/') + 1)}
+    asked = '\n'.join(sorted(parents | set(files))) + '\n'
+    absent = remote(host, 'while IFS= read -r path; do [ -e "/$path" ] || [ -L "/$path" ] || echo "$path"; done',
+                    input=asked, capture_output=True, text=True).stdout.splitlines()
+    new_directories = sorted(path for path in absent if path in parents)
+    new_files = {path for path in absent if path in files}
+    if not new_files:
+        print(f'Nothing to send: all {len(files)} tool files are there.')
+        return 0
+    # Listed first, so that what's cut short can still be taken out.
+    listed = '\n'.join([*new_directories, *sorted(new_files)]) + '\n'
+    remote(host, f'mkdir -p {TOOLS_LIST.rsplit("/", 1)[0]} && cat >> {TOOLS_LIST} && sync', input=listed, text=True)
+    # -k: what's appeared since it looked stays, and an error says so.
+    receiver = subprocess.Popen(ssh_command(host, 'tar -xkf - -C /'), stdin=subprocess.PIPE)
+    sums, sent = {}, 0
+    with tarfile.open(fileobj=receiver.stdin, mode='w|', format=tarfile.PAX_FORMAT) as out:
+        for path in new_directories:
+            info = tarfile.TarInfo(path)
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            out.addfile(info)
+        for name in TOOLS:
+            with tarfile.open(directory / name) as tar:
+                for member in tar:
+                    path = member.name.removeprefix('./').rstrip('/')
+                    if path not in new_files or files[path] != name:
+                        continue
+                    new_files.discard(path)
+                    member.name = path
+                    member.uid, member.gid, member.uname, member.gname = 0, 0, 'root', 'root'
+                    member.pax_headers = {}
+                    if member.isfile():
+                        content = tar.extractfile(member).read()
+                        sums[path] = hashlib.sha256(content).hexdigest()
+                        sent += len(content)
+                        out.addfile(member, io.BytesIO(content))
+                    else:
+                        out.addfile(member)
+    receiver.stdin.close()
+    if receiver.wait() != 0:
+        sys.exit(f'{host} refused some of it. What was meant to come is in {TOOLS_LIST}.')
+    there = remote(host, 'while IFS= read -r path; do sha256sum "/$path"; done && sync', input='\n'.join(sums) + '\n',
+                   capture_output=True, text=True).stdout
+    arrived = {line.split(None, 1)[1].lstrip('/'): line.split(None, 1)[0] for line in there.splitlines()}
+    wrong = [path for path, digest in sums.items() if arrived.get(path) != digest]
+    if wrong:
+        sys.exit(f'{len(wrong)} files differ on {host}, the first {wrong[0]}. What was meant to come is in {TOOLS_LIST}.')
+    print(f'{len(listed.splitlines())} paths, {sent >> 20} MiB sent and checked. They are listed in {TOOLS_LIST}.')
+    return len(listed.splitlines())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('program', nargs='?', choices=sorted({**CORE, **PROGRAMS}))
@@ -136,17 +217,21 @@ def main():
     what.add_argument('--remove', action='store_true', help='back to the one built into the image, if any')
     what.add_argument('--apps', action='store_true', help='just the list of programs, which applies at once')
     what.add_argument('--system', metavar='MACHINE', help='all of the desktop, for this machine')
+    what.add_argument('--tools', action='store_true', help="the Rust, C, Git and language server files the machine lacks, replacing nothing")
     args = parser.parse_args()
     if not args.host:
         parser.error('set OSCAR_HOST or use --host')
-    if not (args.program or args.apps or args.system):
-        parser.error('name a program, or use --apps or --system')
+    if not (args.program or args.apps or args.system or args.tools):
+        parser.error('name a program, or use --apps, --system or --tools')
     # The same address may be the machine's Linux.
     running = remote(args.host, 'uname -r', capture_output=True, text=True).stdout
     if 'dross' not in running:
         sys.exit(f'{args.host} is running {running.strip()}, not dross')
     if args.system:
         ship_system(args.host, args.system)
+        return
+    if args.tools:
+        ship_tools(args.host)
         return
     if args.apps:
         reboot = ship_launcher_for_apps(args.host)

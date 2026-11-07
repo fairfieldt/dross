@@ -243,6 +243,12 @@ impl PaintCx<'_> {
         self.editor(editor, x, y, color);
         self.clip = outer;
     }
+    /// Draws a mask of coverage, a byte to each pixel, in `color`. `x` and `y` are in physical pixels from the control's corner,
+    /// for a control that keeps glyph masks of its own and places them itself, as a code view does.
+    pub fn mask(&mut self, x: i32, y: i32, width: u32, height: u32, coverage: &[u8], color: u32) {
+        let (px, py) = (self.origin.0.saturating_add(x), self.origin.1.saturating_add(y));
+        self.canvas.mask(px, py, width, height, coverage, color, self.clip);
+    }
     /// Draws pixels at their own size, with their corner at a logical position.
     pub fn image(&mut self, image: &Canvas, x: i32, y: i32) {
         let (px, py) = self.text_origin(x, y);

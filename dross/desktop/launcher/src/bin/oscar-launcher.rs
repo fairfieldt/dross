@@ -48,9 +48,12 @@ struct Entry {
     environment: Environment,
     /// What it reaches through the broker: bootstrap name, service, protocol.
     services: &'static [(&'static str, &'static str, u32)],
+    /// The Linux helper it starts programs through, by the module it's in.
+    helper: Option<&'static str>,
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
+const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +69,7 @@ const ENTRIES: &[Entry] = &[
         size: (760, 500),
         environment: Environment::Linux,
         services: &[],
+        helper: None,
     },
     Entry {
         command: "notepad",
@@ -74,6 +78,16 @@ const ENTRIES: &[Entry] = &[
         size: (560, 420),
         environment: Environment::Native,
         services: &[FILES],
+        helper: None,
+    },
+    Entry {
+        command: "six",
+        module: "module/oscar-six",
+        name: m::six,
+        size: (900, 640),
+        environment: Environment::Native,
+        services: &[SOURCE],
+        helper: Some("six-run"),
     },
     Entry {
         command: "scrawl",
@@ -82,6 +96,7 @@ const ENTRIES: &[Entry] = &[
         size: (800, 600),
         environment: Environment::Native,
         services: &[FILES],
+        helper: None,
     },
     Entry {
         command: "oscar chat",
@@ -90,6 +105,7 @@ const ENTRIES: &[Entry] = &[
         size: (520, 400),
         environment: Environment::Native,
         services: &[NETWORK],
+        helper: None,
     },
     Entry {
         command: "doom",
@@ -98,6 +114,7 @@ const ENTRIES: &[Entry] = &[
         size: (640, 400),
         environment: Environment::Linux,
         services: &[],
+        helper: None,
     },
     Entry {
         command: "quake",
@@ -106,6 +123,7 @@ const ENTRIES: &[Entry] = &[
         size: (960, 600),
         environment: Environment::Linux,
         services: &[],
+        helper: None,
     },
     // QuakeSpasm, where the GPU has OpenGL and no Vulkan. It reads back each frame, so a small window shows many more of them:
     // desktop/quakegl/README.md.
@@ -116,6 +134,7 @@ const ENTRIES: &[Entry] = &[
         size: (640, 400),
         environment: Environment::Linux,
         services: &[],
+        helper: None,
     },
     Entry {
         command: "webb3",
@@ -124,6 +143,7 @@ const ENTRIES: &[Entry] = &[
         size: (800, 640),
         environment: Environment::Native,
         services: &[FILES, NETWORK],
+        helper: None,
     },
     Entry {
         command: "python",
@@ -132,6 +152,7 @@ const ENTRIES: &[Entry] = &[
         size: (640, 400),
         environment: Environment::Native,
         services: &[FILES],
+        helper: None,
     },
     Entry {
         command: "controls",
@@ -140,6 +161,7 @@ const ENTRIES: &[Entry] = &[
         size: (640, 520),
         environment: Environment::Native,
         services: &[],
+        helper: None,
     },
 ];
 /// A program that can be started, from either list.
@@ -151,6 +173,7 @@ struct App {
     size: (u32, u32),
     environment: Environment,
     services: Vec<(&'static str, &'static str, u32)>,
+    helper: Option<&'static str>,
 }
 impl App {
     fn from_entry(entry: &Entry, intl: &Intl) -> Self {
@@ -161,9 +184,12 @@ impl App {
             size: entry.size,
             environment: entry.environment,
             services: entry.services.to_vec(),
+            helper: entry.helper,
         }
     }
     fn from_line(line: oscar_launcher::AppLine) -> Self {
+        // One program has a helper so far, and it's named after it.
+        let helper = line.reach.contains(&Reach::Linux).then_some("six-run");
         Self {
             command: line.command,
             program: line.program,
@@ -173,11 +199,14 @@ impl App {
             services: line
                 .reach
                 .iter()
-                .map(|reach| match reach {
-                    Reach::Files => FILES,
-                    Reach::Network => NETWORK,
+                .filter_map(|reach| match reach {
+                    Reach::Files => Some(FILES),
+                    Reach::Source => Some(SOURCE),
+                    Reach::Network => Some(NETWORK),
+                    Reach::Linux => None,
                 })
                 .collect(),
+            helper,
         }
     }
 }
@@ -207,10 +236,32 @@ impl Desktop<'_> {
 
     /// A new connection for this start of the program, for each service its entry names.
     fn connect(&mut self, entry: &App, mut boot: Builder) -> Result<Builder, Error> {
-        let Some(broker) = &mut self.services else { return Ok(boot) };
+        let Some(broker) = &mut self.services else {
+            // A directory given as a grant is at the same place, and it's this that says where.
+            if entry.services.contains(&SOURCE)
+                && let Some(path) = self.b.value("source-path")
+            {
+                boot = boot.value("files-path", path);
+            }
+            return Ok(boot);
+        };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
             let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {
+                Ok(connection) => {
+                    // Where it is, for what it starts on the Linux side, which goes by paths.
+                    if *service == SOURCE.1
+                        && let Some(path) = self.b.value("source-path")
+                    {
+                        boot = boot.value("files-path", path);
+                    }
+                    Ok(connection)
+                }
+                // A boot image from before there was `source`.
+                Err(_) if *service == SOURCE.1 => broker.connect(FILES.1, *protocol, ENDPOINT_RIGHTS, until),
+                Err(error) => Err(error),
+            };
+            let connection = match connection {
                 Ok(connection) => connection,
                 // No disk here yet: these programs run without files, and can't save.
                 Err(error) if *protocol == PROTOCOL_FILES => {
@@ -291,7 +342,7 @@ impl Desktop<'_> {
         if let Some(locale) = self.b.value("locale") {
             boot = boot.value("locale", locale);
         }
-        for name in ["server", "webb3", "webb3-at", "epoch", "open"] {
+        for name in ["server", "server-wait", "webb3", "webb3-at", "epoch", "open"] {
             if let Some(value) = self.b.value(name) {
                 boot = boot.value(name, value);
             }
@@ -319,6 +370,17 @@ impl Desktop<'_> {
         for at in used.into_iter().rev() {
             self.grants.remove(at);
         }
+        // A helper's image goes with it, which it starts by itself and can read but not change.
+        if let Some(helper) = entry.helper {
+            let shipped_helper = self.shipped(helper);
+            let image = shipped_helper.or(self.b.handle(&format!("module/{helper}")));
+            if let Some(image) = image {
+                boot = boot.handle("helper", sys::dup(image, rights::READ | rights::MAP | rights::TRANSFER)?);
+            }
+            if let Some(memory) = shipped_helper {
+                let _ = sys::close(memory);
+            }
+        }
         let program = entry.program.as_str();
         let shipped = self.shipped(program);
         let image = shipped.or(self.b.handle(&format!("module/{program}"))).ok_or(Error::InvalidArgs)?;
@@ -338,7 +400,7 @@ impl Desktop<'_> {
             let shipped = self.shipped("oscar-terminal");
             let terminal = shipped.or(self.b.handle(TERMINAL)).ok_or(Error::InvalidArgs)?;
             let (stream, console) = sys::channel_create()?;
-            let window = boot.handle("terminal", stream).send()?;
+            let window = boot.handle("terminal", stream).value("title", &entry.name).send()?;
             let started = sys::spawn(terminal, "oscar-terminal", Some(window), u64::MAX);
             if let Some(memory) = shipped {
                 let _ = sys::close(memory);

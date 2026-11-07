@@ -31,11 +31,15 @@ pub struct Program {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     Files,
+    /// The directory code is in, by the name `files`: what a code editor reaches rather than people's documents.
+    Source,
     Network,
+    /// It may start Linux programs of its own, through a helper the launcher gives it.
+    Linux,
 }
 
 /// A line of the list of programs on the disk: `COMMAND PROGRAM native|linux WIDTHxHEIGHT REACH NAME...`, where `REACH` is
-/// `files`, `network`, both as `files,network`, or `-` for nothing.
+/// `files`, `source`, `network`, `linux`, any of those together as `files,network`, or `-` for nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppLine {
     pub command: String,
@@ -55,7 +59,9 @@ fn reach(word: &str) -> Option<Vec<Reach>> {
     for name in word.split(',') {
         let one = match name {
             "files" => Reach::Files,
+            "source" => Reach::Source,
             "network" => Reach::Network,
+            "linux" => Reach::Linux,
             _ => return None,
         };
         if reach.contains(&one) {

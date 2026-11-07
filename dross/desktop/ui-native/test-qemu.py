@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boots the toolkit check on dross in QEMU, types on the emulated keyboard and checks where the text went."""
-import base64, hashlib, io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
+import base64, hashlib, importlib.util, io, json, os, re, shutil, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, zlib
 from pathlib import Path
 ACCEL = 'kvm' if os.access('/dev/kvm', os.W_OK) else 'tcg,thread=multi'
 
@@ -1578,6 +1578,526 @@ native fsd @disk=block @files=files %writable=1 %files-root=/home
     print('python: ok')
 
 
+def six():
+    """Six on a disk: opens files with Vim's keys, edits, saves and reopens, then the disk from outside. A script stays a script,
+    a file with CRLF line endings keeps them, and one with no last line ending stays that way."""
+    destination = desktop / 'target/ui-six'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-six', 'oscar-launcher']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in FONTS]
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        tree = Path(tree)
+        (tree / 'home').mkdir()
+        script = tree / 'home/run.sh'
+        script.write_bytes(b'#!/bin/sh\necho one\necho two\n')
+        script.chmod(0o755)
+        (tree / 'home/dos.txt').write_bytes(b'first\r\nsecond\r\nthird')
+        (tree / 'home/main.rs').write_bytes(b'// A comment.\nfn main() {\n    let x = "text";\n    println!("{x}");\n}\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-six-init.conf', '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    keys = ['pause', 'pause'] + typed_keys(':e main.rs\n') + ['pause', 'pause', 'shot-rust']
+    # A second tab holds the script. `G` and `o` add a line, Visual mode copies a word over another, and it's saved and read again.
+    keys += typed_keys(':tabnew run.sh\n') + ['pause', 'pause']
+    keys += typed_keys('Goecho three') + ['esc', 'pause', 'shot-insert']
+    keys += typed_keys('ggjwvey') + typed_keys('jwviw') + ['p', 'pause', 'shot-visual']
+    keys += typed_keys(':w\n') + ['pause', 'pause'] + typed_keys(':e!\n') + ['pause', 'pause', 'shot-reopened']
+    keys += typed_keys('Gyyp') + ['ctrl-a'] + typed_keys(':w\n') + ['pause', 'pause']
+    # With a CRLF file, the same keys, and `gt` to go back through the tabs.
+    keys += typed_keys('gt') + ['pause'] + typed_keys(':e dos.txt\n') + ['pause', 'pause']
+    keys += typed_keys('jA!') + ['esc'] + typed_keys(':w\n') + ['pause', 'pause', 'shot-dos']
+    # A file that isn't there yet, saved with Super-S.
+    keys += typed_keys(':tabnew new.txt\n') + ['pause', 'pause'] + typed_keys('ihello') + ['esc', 'meta_l-s', 'pause', 'pause', 'shot-saved']
+    log, status = boot_and_type(destination, disk, keys, ready='started oscar-six')
+    for name in ['windows', 'rust', 'insert', 'visual', 'reopened', 'dos', 'saved', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'oscar-six' in line or 'panic' in line:
+            print(line[:170])
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    cat = lambda name: subprocess.run([debugfs, '-R', f'cat /home/{name}', str(disk)], capture_output=True).stdout
+    mode = lambda name: re.search(r'Mode:\s+(\d+)', subprocess.run([debugfs, '-R', f'stat /home/{name}', str(disk)], capture_output=True, text=True).stdout)
+    print('run.sh', repr(cat('run.sh')), mode('run.sh') and mode('run.sh')[1])
+    print('dos.txt', repr(cat('dos.txt')))
+    print('new.txt', repr(cat('new.txt')), mode('new.txt') and mode('new.txt')[1])
+    wanted_script = b'#!/bin/sh\necho one\necho two\none three\none three\n'
+    if cat('run.sh') != wanted_script:
+        raise SystemExit(f'the script holds {cat("run.sh")!r}, not {wanted_script!r}; see {log}')
+    if not mode('run.sh') or mode('run.sh')[1] != '0755':
+        raise SystemExit(f'the script is mode {mode("run.sh")}; see {log}')
+    if cat('dos.txt') != b'first\r\nsecond!\r\nthird':
+        raise SystemExit(f'dos.txt holds {cat("dos.txt")!r}; see {log}')
+    if cat('new.txt') != b'hello\n' or not mode('new.txt') or mode('new.txt')[1] != '0644':
+        raise SystemExit(f'new.txt holds {cat("new.txt")!r}, mode {mode("new.txt")}; see {log}')
+    if 'panic' in text:
+        raise SystemExit(f'a panic; see {log}')
+    print('six: ok')
+
+
+def six_linux():
+    """Six's helper on dross: a command in the terminal under the code and a place in its output, then Git and a language server,
+    both small scripts in a Unix environment that say what the real ones would. Edits made by going where they point go to the disk."""
+    destination = desktop / 'target/ui-six-linux'
+    destination.mkdir(parents=True, exist_ok=True)
+    environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
+                   'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
+        '-p', 'six-run', '--features', 'app', env=environment)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    musl = desktop / 'target/x86_64-unknown-linux-musl/release'
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-six', 'oscar-launcher']]
+    modules.append(('six-run', musl / 'six-run'))
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    # The Unix environment, with two programs of ours in it.
+    rootfs = destination / 'rootfs.tar'
+    shutil.copy(unix / 'rootfs.tar', rootfs)
+    git = '#!/bin/sh\nprintf " M two.txt\\n?? three.txt\\n"\n'
+    # Answers `initialize`, says what's wrong with main.rs, then waits for the pipe to close.
+    body_ready = '{"jsonrpc":"2.0","id":1,"result":{}}'
+    body_problem = ('{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///home/main.rs","diagnostics":'
+                    '[{"range":{"start":{"line":2,"character":4},"end":{"line":2,"character":5}},"severity":1,"message":"this is wrong"}]}}')
+    language = ('#!/bin/sh\n'
+                f"printf 'Content-Length: {len(body_ready)}\\r\\n\\r\\n%s' '{body_ready}'\n"
+                f"printf 'Content-Length: {len(body_problem)}\\r\\n\\r\\n%s' '{body_problem}'\n"
+                'cat > /dev/null\n')
+    with tarfile.open(rootfs, 'a', format=tarfile.USTAR_FORMAT) as tar:
+        for name, text in [('usr/local/bin/git', git), ('usr/local/bin/rust-analyzer', language)]:
+            info = tarfile.TarInfo(name)
+            info.size = len(text)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(text.encode()))
+    disk = destination / 'disk.img'
+    with tempfile.TemporaryDirectory() as tree:
+        tree = Path(tree)
+        (tree / 'home').mkdir()
+        (tree / 'home/main.rs').write_bytes(b'fn main() {\n    let x = 1;\n    bad line;\n}\n')
+        (tree / 'home/two.txt').write_bytes(b'two\n')
+        (tree / 'home/three.txt').write_bytes(b'three\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-six-linux-init.conf', '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    keys = ['pause', 'pause'] + typed_keys(':set rundir=/\n') + typed_keys(':e main.rs\n') + ['pause', 'pause']
+    # Runs in the terminal, and the place it prints is where `:cn` goes: column 13 of line 2 stands for a build's error.
+    keys += typed_keys(":!echo 'error: oh'; echo '--> main.rs:2:13'\n") + ['pause', 'pause', 'pause', 'pause', 'shot-output']
+    keys += typed_keys(':cn\n') + ['pause', 'pause'] + typed_keys('r2') + typed_keys(':w\n') + ['pause', 'pause', 'shot-placed']
+    # A Git status names what changed, and Enter on one opens it.
+    keys += typed_keys(':Git\n') + ['pause', 'pause', 'pause', 'pause', 'shot-git', 'ret', 'pause', 'pause', 'shot-git-open'] + typed_keys('Atwo') + ['esc'] + typed_keys(':w\n') + ['pause', 'pause']
+    # With the language server on, what it says shows at the line and in its list.
+    keys += typed_keys(':tabnew main.rs\n') + ['pause', 'pause'] + typed_keys(':set lsp\n') + typed_keys('ggx') + ['pause', 'pause', 'pause', 'pause', 'pause', 'shot-marked']
+    keys += typed_keys(':Problems\n') + ['pause', 'pause', 'shot-problems', 'ret', 'pause', 'pause'] + typed_keys('x') + typed_keys(':w\n') + ['pause', 'pause', 'shot-end']
+    log, status = boot_and_type(destination, disk, keys, ready='started oscar-six')
+    for name in ['windows', 'output', 'placed', 'git', 'git-open', 'marked', 'problems', 'end', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'oscar-six' in line or 'six-run' in line or 'panic' in line:
+            print(line[:170])
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    cat = lambda name: subprocess.run([debugfs, '-R', f'cat /home/{name}', str(disk)], capture_output=True).stdout
+    print('main.rs', repr(cat('main.rs')))
+    print('two.txt', repr(cat('two.txt')))
+    wanted = b'n main() {\n    let x = 2;\n    ad line;\n}\n'
+    if cat('main.rs') != wanted:
+        raise SystemExit(f'main.rs holds {cat("main.rs")!r}, not {wanted!r}; see {log}')
+    if cat('two.txt') != b'twotwo\n':
+        raise SystemExit(f'two.txt holds {cat("two.txt")!r}; see {log}')
+    if 'panic' in text:
+        raise SystemExit(f'a panic; see {log}')
+    print('six and its helper: ok')
+
+
+def six_source():
+    """What Six is given through the broker: the directory code is in, what it gets where that isn't there, and what it gets from a boot
+    image from before there was one. It's the edit on the disk that says which."""
+    destination = desktop / 'target/ui-six-source'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-six', 'oscar-launcher']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in FONTS]
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    template = (here / 'qemu-six-source-init.conf').read_text()
+    both = ' %source-root=/src'
+    rule = 'source:files,'
+    for name, conf, wanted in [
+        ('given', template, 'src'),
+        ('missing', template.replace(both, ' %source-root=/nothing'), 'home'),
+        ('older', template.replace(both, '').replace(rule, ''), 'home'),
+    ]:
+        place = destination / name
+        place.mkdir(exist_ok=True)
+        disk = place / 'disk.img'
+        with tempfile.TemporaryDirectory() as tree:
+            tree = Path(tree)
+            for folder in ['home', 'src']:
+                (tree / folder).mkdir()
+                (tree / folder / 'a.txt').write_bytes(b'one\n')
+            run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+        init = place / 'init.conf'
+        init.write_text(conf)
+        run(sys.executable, dross / 'stage-image.py', '--out', place, '--init-conf', init, '--rootfs', rootfs,
+            '--features', 'unix', *[f'--module={module}={path}' for module, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+        keys = ['pause', 'pause'] + typed_keys(':e a.txt\n') + ['pause', 'pause'] + typed_keys('Atwo') + ['esc'] + typed_keys(':w\n') + ['pause', 'pause', 'shot-saved']
+        log, status = boot_and_type(place, disk, keys, ready='started oscar-six')
+        text = log.read_text(errors='replace')
+        cat = lambda path: subprocess.run([debugfs, '-R', f'cat /{path}/a.txt', str(disk)], capture_output=True).stdout
+        other = 'home' if wanted == 'src' else 'src'
+        print(name, repr(cat(wanted)), repr(cat(other)))
+        if cat(wanted) != b'onetwo\n' or cat(other) != b'one\n':
+            raise SystemExit(f'{name}: {wanted}/a.txt holds {cat(wanted)!r} and {other}/a.txt {cat(other)!r}; see {log}')
+        if 'panic' in text:
+            raise SystemExit(f'{name}: a panic; see {log}')
+    print('what six reaches: ok')
+
+
+# Alpine packages only Git needs here, with the libraries they bring.
+ONLY_GIT = ['git', 'libcurl', 'pcre2', 'libexpat', 'nghttp2-libs', 'c-ares', 'libidn2', 'libpsl', 'libunistring', 'brotli-libs', 'libssl3', 'libcrypto3',
+            'ca-certificates-bundle']
+
+
+def without_git(selfhosted, to):
+    """alpine-cc.tar with nothing that came only for Git, as a machine that was given a compiler and no more has it."""
+    gone = set()
+    for apk in selfhosted.glob('*.apk'):
+        if apk.name.rsplit('-', 2)[0] in ONLY_GIT:
+            with tarfile.open(apk, 'r:gz', ignore_zeros=True) as packed:
+                gone |= {member.name for member in packed if not member.isdir() and not member.name.startswith('.')}
+    with tarfile.open(selfhosted / 'alpine-cc.tar') as source, tarfile.open(to, 'w', format=tarfile.PAX_FORMAT) as out:
+        for member in source:
+            if member.name not in gone:
+                out.addfile(member, source.extractfile(member) if member.isfile() else None)
+    if not gone:
+        raise SystemExit('nothing to take out of alpine-cc.tar')
+
+
+def deck_builder():
+    """deck/build-desktop.py, for what it says a Deck's root and disk hold."""
+    sys.path.insert(0, str(dross / 'deck'))
+    spec = importlib.util.spec_from_file_location('deck_desktop', dross / 'deck/build-desktop.py')
+    builder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    return builder
+
+
+def deck_root(builder, selfhosted, to):
+    """A root in memory like a Deck's: Mesa's files, BusyBox and links to the tools on the disk, without what only its GPU needs."""
+    run(sys.executable, dross / 'deck/fetch-mesa.py')
+    mesa = dross / 'target/deck-mesa/rootfs'
+    busybox = dross / 'unix/target/src/busybox-1.37.0'
+    names = []
+    for name in builder.TOOL_TARS:
+        with tarfile.open(selfhosted / name) as tools:
+            names += tools.getnames()
+    with tarfile.open(to, 'w', format=tarfile.USTAR_FORMAT) as tar:
+        def data(name, content):
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+        for name in ['lib', 'usr']:
+            tar.add(mesa / name, arcname=name)
+        tar.add(busybox / 'busybox', arcname='bin/busybox')
+        data('root/.profile', b'')
+        data('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\n')
+        data('etc/group', b'root:x:0:\n')
+        for name in (busybox / 'busybox.links').read_text().splitlines():
+            info = tarfile.TarInfo(name.lstrip('/'))
+            info.type, info.linkname, info.mode = tarfile.SYMTYPE, '/bin/busybox', 0o777
+            tar.addfile(info)
+        links = builder.tool_links(names, set(tar.getnames()))
+        print(f'root: {len(links)} links to the disk', flush=True)
+        for name, target in links.items():
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname, info.mode = tarfile.SYMTYPE, target, 0o777
+            tar.addfile(info)
+        data('etc/ld-musl-x86_64.path', builder.tool_library_path())
+
+
+def deck_stick(builder, selfhosted, to):
+    """What deck/README.md says to unpack: the tool tars under tools/."""
+    with tarfile.open(to, 'w', format=tarfile.PAX_FORMAT) as out:
+        for name in builder.TOOL_TARS:
+            with tarfile.open(selfhosted / name) as tar:
+                for member in tar:
+                    member.name = 'tools/' + member.name.removeprefix('./')
+                    if member.islnk():
+                        member.linkname = 'tools/' + member.linkname.removeprefix('./')
+                    out.addfile(member, tar.extractfile(member) if member.isfile() else None)
+
+
+def six_real(shipping=False, deck=False):
+    """Six with what it's for, on a root on disk: real Git, Cargo and rust-analyzer, all Linux programs, on a small project. Needs what
+    linux/selfhost/run-test.sh needs. With `shipping`, the root has Rust and a compiler but no Git or rust-analyzer until tools/ship.py
+    --tools has sent them over SSH, the same way twice, and the second time sends nothing. With `deck`, the root is in memory as a Deck's is, and
+    the project and tools are on a disk at /data as deck/README.md says, with the CPU window server, as QEMU has no Deck's GPU."""
+    if ACCEL != 'kvm':
+        raise SystemExit('this needs KVM')
+    destination = desktop / ('target/ui-six-deck' if deck else 'target/ui-six-real')
+    destination.mkdir(parents=True, exist_ok=True)
+    environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
+                   'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
+        '-p', 'six-run', '--features', 'app', env=environment)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    musl = desktop / 'target/x86_64-unknown-linux-musl/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-six', 'oscar-launcher']]
+    modules.append(('six-run', musl / 'six-run'))
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    selfhosted = dross / 'target/selfhost'
+    disk = destination / 'disk.img'
+    sources = [unix / 'rootfs.tar', selfhosted / 'rust.tar', selfhosted / 'alpine-cc.tar', selfhosted / 'rust-analyzer.tar']
+    conf = here / 'qemu-six-real-init.conf'
+    network = ['-net', 'none']
+    if shipping:
+        without_git(selfhosted, destination / 'no-git.tar')
+        sources = [unix / 'rootfs.tar', selfhosted / 'rust.tar', destination / 'no-git.tar']
+        conf = here / 'qemu-six-ship-init.conf'
+        modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+        key = destination / 'key'
+        key.unlink(missing_ok=True)
+        run('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key)
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        network = ['-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22', '-device', 'e1000,netdev=net0']
+    if deck:
+        builder = deck_builder()
+        deck_stick(builder, selfhosted, destination / 'tools.tar')
+        sources = [destination / 'tools.tar']
+        conf = here / 'qemu-six-deck-init.conf'
+    source = b'fn main() {\n    let x = ;\n    println!("{x}");\n}\n'
+    with tempfile.TemporaryDirectory() as tree:
+        tree = Path(tree)
+        project = tree / 'src/hello'
+        (project / 'src').mkdir(parents=True)
+        (tree / 'tmp').mkdir()
+        if shipping:
+            (tree / 'root/.ssh').mkdir(parents=True)
+            (tree / 'root/.ssh/authorized_keys').write_bytes((destination / 'key.pub').read_bytes())
+            (tree / 'etc').mkdir()
+            (tree / 'etc/six-ssh.sh').write_text('mkdir -p /etc/dropbear\ndropbearkey -t ed25519 -f /etc/dropbear/hostkey\nexec dropbear -F -s -r /etc/dropbear/hostkey -p 22\n')
+        (project / 'Cargo.toml').write_text('[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n')
+        (project / 'src/main.rs').write_text('fn main() {}\n')
+        (project / 'notes.txt').write_text('notes\n')
+        for words in (['init', '-q', '.'], ['add', '.'], ['-c', 'user.name=six', '-c', 'user.email=six@example.com', 'commit', '-qm', 'first']):
+            run('git', *words, cwd=project)
+        (project / 'src/main.rs').write_bytes(source)
+        (project / 'src/other.rs').write_text('fn broken( {\n')
+        (project / 'new.txt').write_text('new\n')
+        if deck:
+            (tree / 'src/.config/six').mkdir(parents=True)
+            (tree / 'src/.config/six/config.toml').write_text('rundir = "/data/src/hello"\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, os.getenv('ROOT_MIB', '8192'), *sources, tree, stdout=subprocess.DEVNULL)
+    rootfs = destination / 'empty.tar'
+    if deck:
+        deck_root(builder, selfhosted, rootfs)
+    else:
+        with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+            pass
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    machine = NetworkedMachine(destination, [*network, '-drive', f'if=none,id=stick,format=raw,file={disk}',
+                                             '-device', 'usb-storage,bus=xhci.0,drive=stick'], memory=os.getenv('MEM', '8G'))
+    log = lambda: machine.log.read_text(errors='replace')
+    def ship_tools():
+        """Over SSH as tools/ship.py --tools does, twice. The machine's own says what it has before and after."""
+        sys.path.insert(0, str(desktop / 'tools'))
+        import ship
+        ship.ssh_options = ['-F', '/dev/null', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-i', str(key), '-p', str(port),
+                            '-o', f'UserKnownHostsFile={destination}/known-hosts', '-o', 'ConnectTimeout=20']
+        def up():
+            return subprocess.run(ship.ssh_command('127.0.0.1', 'true'), capture_output=True).returncode == 0
+        machine.until('SSH', up)
+        have = lambda: subprocess.run(ship.ssh_command('127.0.0.1', 'export PATH=/usr/local/bin:/usr/bin:/bin; for tool in cargo gcc git rust-analyzer; do command -v $tool || echo no $tool; done; test -d /usr/libexec/git-core && echo git-core'),
+                                      capture_output=True, text=True).stdout.split('\n')
+        before = have()
+        print('before', before, flush=True)
+        if 'no git' not in before or 'no rust-analyzer' not in before or 'no cargo' in before or 'no gcc' in before:
+            raise SystemExit('the root should start with Rust and a compiler, and without Git or rust-analyzer')
+        started = time.monotonic()
+        sent = ship.ship_tools('127.0.0.1')
+        print(f'first run: {sent} paths in {time.monotonic() - started:.0f} s', flush=True)
+        after = have()
+        print('after', after, flush=True)
+        versions = subprocess.run(ship.ssh_command('127.0.0.1', 'export PATH=/usr/local/bin:/usr/bin:/bin; git --version && rust-analyzer --version && git -C /src/hello status --short && wc -l /oscar/tools-added.txt'),
+                                  capture_output=True, text=True)
+        print(versions.stdout, versions.stderr, flush=True)
+        if not sent or 'no git' in after or 'no rust-analyzer' in after or 'git-core' not in after or versions.returncode:
+            raise SystemExit(f'the tools did not arrive whole; see {destination}')
+        if ship.ship_tools('127.0.0.1') != 0:
+            raise SystemExit('a second run sent something')
+        print('second run sent nothing', flush=True)
+    def marks(name):
+        """How many red pixels are in the gutter's left edge, where a line with a problem has its bar."""
+        head = (destination / f'{name}.ppm').read_bytes().split(b'\n', 3)
+        width, _ = map(int, head[1].split())
+        pixels = head[3]
+        return sum(1 for y in range(90, 460) for x in range(81, 84)
+                   if pixels[(y * width + x) * 3] > 140 and pixels[(y * width + x) * 3 + 1] < 90 and pixels[(y * width + x) * 3 + 2] < 90)
+    try:
+        machine.until('Six', lambda: 'started oscar-six' in log() or "didn't start" in log())
+        if shipping:
+            ship_tools()
+        time.sleep(4)
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(str(machine.monitor))
+            def type_in(text):
+                for key in typed_keys(text):
+                    connection.sendall(f'sendkey {key}\n'.encode())
+                    time.sleep(0.15)
+            def until_marks(name, wanted):
+                """Looks at the screen until the gutter has marks or hasn't, and says how long that took: it's up to the language server."""
+                start = time.monotonic()
+                def looks():
+                    machine.shot(connection, name)
+                    return bool(marks(name)) == wanted
+                machine.until(name, looks)
+                print(f'{name}: after {time.monotonic() - start:.0f} s', flush=True)
+            # On a Deck's layout it's %source-path and the configuration file that say these.
+            type_in(':e hello/src/main.rs\n' if deck else ':set rootdir=/src\n:set rundir=/src/hello\n:e hello/src/main.rs\n')
+            time.sleep(3)
+            machine.shot(connection, 'opened')
+            if marks('opened'):
+                raise SystemExit(f'marks before any language server; see {destination}')
+            # Git's list, and Enter on its first row.
+            type_in(':Git\n')
+            time.sleep(15)
+            machine.shot(connection, 'git')
+            machine.press(connection, 'ret')
+            time.sleep(2)
+            machine.shot(connection, 'git-open')
+            # A real build fails, and a place in what it says is where `:cn` goes.
+            type_in(':!cargo build\n')
+            time.sleep(45)
+            machine.shot(connection, 'build')
+            type_in(':cn\n')
+            time.sleep(2)
+            machine.shot(connection, 'placed')
+            # The language server takes the same mistake from the file itself, and goes on hearing what's typed.
+            type_in(':cclose\n:set lsp\nOa')
+            machine.press(connection, 'esc')
+            until_marks('marked', True)
+            type_in(':Problems\n')
+            time.sleep(2)
+            machine.shot(connection, 'problems')
+            machine.press(connection, 'esc')
+            time.sleep(1)
+            # Taking the mistakes away clears the marks, and then it builds and runs.
+            type_in('ddf;i1')
+            machine.press(connection, 'esc')
+            type_in(':w\n')
+            until_marks('fixed', False)
+            type_in(':!cargo run\n')
+            time.sleep(45)
+            machine.shot(connection, 'ran')
+            # A mistake only rustc can see, using what's moved: on a save, rust-analyzer runs `cargo check`, and what it says marks the line.
+            type_in(':cclose\nOlet s = String::new(); drop(s); drop(s);')
+            machine.press(connection, 'esc')
+            # Clear first, as it's only half typed that its own parsing minds, so that a mark after this is from the check.
+            time.sleep(5)
+            until_marks('unchecked', False)
+            type_in(':w\n')
+            until_marks('checked', True)
+            type_in('dd:w\n')
+            until_marks('clear', False)
+            # Far more than a pipe holds, with the mistake at its very end: all of it has to reach the server, in order. Not saved.
+            # In comments, to be about the pipe rather than how rust-analyzer takes that many items.
+            type_in('Go// A line of about this length, many times.')
+            machine.press(connection, 'esc')
+            type_in('yy4000pGoconst B: u8 = ;')
+            machine.press(connection, 'esc')
+            machine.shot(connection, 'big')
+            until_marks('big-marked', True)
+            # A file that's in no crate: says what rust-analyzer does with one, and nothing depends on it.
+            type_in(':e! hello/src/main.rs\n:e hello/src/other.rs\n')
+            time.sleep(30)
+            machine.shot(connection, 'other')
+            print('a file in no crate: marks', marks('other'), flush=True)
+            connection.sendall(b'quit\n')
+        machine.qemu.wait(timeout=30)
+    finally:
+        machine.qemu.kill()
+    text = log()
+    for line in text.splitlines():
+        if 'launcher:' in line or 'oscar-six' in line or 'six-run' in line or 'panic' in line:
+            print(line[:170])
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    main_rs = subprocess.run([debugfs, '-R', 'cat /src/hello/src/main.rs', str(disk)], capture_output=True).stdout
+    built = subprocess.run([debugfs, '-R', 'stat /src/hello/target/debug/hello', str(disk)], capture_output=True, text=True).stdout
+    print('main.rs', repr(main_rs))
+    print('built', 'Inode' in built)
+    wanted = b'fn main() {\n    let x = 1;\n    println!("{x}");\n}\n'
+    if main_rs != wanted or 'Inode' not in built:
+        raise SystemExit(f'main.rs holds {main_rs!r}, or nothing was built; see {destination}')
+    if 'panic' in text:
+        raise SystemExit(f'a panic; see {machine.log}')
+    print('six with real programs, on the layout of a Deck: ok' if deck else 'six with real programs, sent by ship.py: ok' if shipping else 'six with real programs: ok')
+
+
+def six_cost():
+    """What a key costs in Six, in its native build: oscar-six-cost prints it. Compare with the host's `six_cost` example."""
+    destination = desktop / 'target/ui-six-cost'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    fonts = ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']
+    conf = destination / 'init.conf'
+    conf.write_text('native-check oscar-six-cost 0 ' + ' '.join(f'@module/{n}=file/{n}' for n in fonts) + '\nreboot\n')
+    modules = [('oscar-six-cost', native / 'oscar-six-cost')] + [(n, desktop / 'fonts' / n) for n in fonts]
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
+        '--features', '', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    log, status = boot_and_type(destination, None, [], ready='never')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'oscar-six-cost' in line or 'all checks' in line or 'panic' in line:
+            print(line[:170])
+    if 'oscar-six-cost exited with Ok(0)' not in text:
+        raise SystemExit(f'failed: QEMU status {status}; see {log}')
+
+
 def keyboard():
     """Typing through the USB seat on each layout, into the form's name field: Arabic with lam and alef from one key and a
     shortcut by where its Latin letter is, US dead keys with right Alt, the test composer, and a held key repeating."""
@@ -1637,6 +2157,20 @@ def keyboard():
 def main():
     if '--keyboard' in sys.argv:
         return keyboard()
+    if '--six' in sys.argv:
+        return six()
+    if '--six-source' in sys.argv:
+        return six_source()
+    if '--six-real' in sys.argv:
+        return six_real()
+    if '--six-ship' in sys.argv:
+        return six_real(shipping=True)
+    if '--six-deck' in sys.argv:
+        return six_real(deck=True)
+    if '--six-cost' in sys.argv:
+        return six_cost()
+    if '--six-linux' in sys.argv:
+        return six_linux()
     if '--trash' in sys.argv:
         return trash()
     if '--python' in sys.argv:

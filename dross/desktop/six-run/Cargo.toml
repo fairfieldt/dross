@@ -1,0 +1,23 @@
+[package]
+name = "six-run"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "How Six reaches Linux programs: messages, and the small Linux program that starts them"
+
+[features]
+# The program itself: a Linux program on dross, as Six stays native.
+app = ["std", "dep:dross-rt", "dep:dross-abi", "dep:libc"]
+std = []
+
+[dependencies]
+dross-rt = { path = "../../user/rt", default-features = false, optional = true }
+dross-abi = { path = "../../abi", optional = true }
+libc = { version = "0.2", optional = true }
+
+[[bin]]
+name = "six-run"
+path = "src/bin/six-run.rs"
+required-features = ["app"]
+test = false
+bench = false

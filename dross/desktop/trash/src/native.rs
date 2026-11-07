@@ -91,7 +91,8 @@ pub fn client_main(bootstrap: Handle, terminal: bool) -> i32 {
     let tags = preferences(&b);
     let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
     let intl = Intl::new(&tags);
-    let title = intl.format(&Trash::title(terminal));
+    // A program with no window of its own runs in this one, under its own name.
+    let title = b.value("title").map(String::from).unwrap_or_else(|| intl.format(&Trash::title(terminal)));
     let backend = match WindowBackend::open(window, width, height, &title) {
         Ok(backend) => backend,
         Err(e) => {

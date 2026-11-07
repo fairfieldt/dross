@@ -56,6 +56,8 @@ def main():
         raise SystemExit(f'e2fsck: {fsck.stdout}')
     if debugfs('cat /docs/made/second.txt', image) != b'repl':
         raise SystemExit('the disk has the wrong contents')
+    if b'Mode:  0755' not in debugfs('stat /docs/made/script', image):
+        raise SystemExit('the script lost its permissions on the disk')
     large = debugfs('cat /docs/large.bin', image)
     expected = bytes((at ^ (at >> 8) ^ (at >> 16)) & 255 for at in range(3 << 20))
     if hashlib.sha256(large).digest() != hashlib.sha256(expected).digest():

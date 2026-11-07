@@ -115,6 +115,7 @@ fn narrowing(t: &mut Checks, docs: &mut Directory) {
     let mut file = docs.open("hello.txt", READ, soon()).expect("hello");
     t.refused("a file opened to read refuses writing", file.write(0, b"x", soon()), Denied);
     t.refused("a file opened to read refuses truncating", file.truncate(0, soon()), Denied);
+    t.refused("a file opened to read refuses permissions", file.set_permissions(0o600, soon()), Denied);
 }
 
 fn writing(t: &mut Checks, docs: &mut Directory) {
@@ -149,6 +150,19 @@ fn writing(t: &mut Checks, docs: &mut Directory) {
     let cut = file.truncate(4, soon());
     let got = file.read_to_end(100, soon());
     t.check("truncates", cut.is_ok() && got.as_deref() == Ok(b"repl".as_slice()), got);
+    // A script keeps being one when an editor replaces it with a new file.
+    let made = (|| {
+        let mut new = docs.open("made/script.new", WRITE | CREATE, soon())?;
+        new.write_all(0, b"#!/bin/sh\n", soon())?;
+        new.set_permissions(0o755, soon())?;
+        drop(new);
+        docs.rename("made/script.new", "made/script", soon())?;
+        docs.info("made/script", soon())
+    })();
+    t.check("sets permissions", made.is_ok_and(|info| info.mode == 0o100755), made);
+    let mut script = docs.open("made/script", WRITE, soon()).expect("the script is there");
+    t.refused("refuses what isn't a permission", script.set_permissions(0o4755, soon()), FileError::Invalid);
+    drop(script);
     drop(file);
     // Many open and close, more than the service holds open at once if it leaked them.
     let mut opened = true;
@@ -193,6 +207,8 @@ fn verify(t: &mut Checks, docs: &mut Directory) {
     t.check("the large file lasted", got.as_deref() == Ok(pattern(LARGE).as_slice()), got.map(|bytes| bytes.len()));
     let got = read_all(docs, "made/second.txt");
     t.check("the truncated file lasted", got.as_deref() == Ok(b"repl".as_slice()), got);
+    let info = docs.info("made/script", soon());
+    t.check("the permissions lasted", info.is_ok_and(|info| info.mode == 0o100755), info);
     t.check("the removed file stayed removed", docs.info("gone.txt", soon()) == Err(FileError::NotFound), "");
 }
 

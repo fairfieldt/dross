@@ -1,0 +1,21 @@
+[package]
+name = "ropey"
+version = "1.6.1"
+edition = "2021"
+license = "MIT"
+description = "Ropey's rope without std: see PROVENANCE.md"
+
+[lib]
+test = false
+doctest = false
+
+[features]
+default = []
+# Upstream's: more than one kind of line break, and chunks small enough to reach edge cases in tests.
+cr_lines = []
+unicode_lines = ["cr_lines"]
+small_chunks = []
+
+[dependencies]
+smallvec = "1"
+str_indices = { version = "0.4", default-features = false }

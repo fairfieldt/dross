@@ -185,6 +185,11 @@ pub trait Widget: Any {
     fn text_input(&self) -> Option<TextInput> {
         None
     }
+    /// Says plain keys are commands here just now, as in an editor's Normal mode, so that they mean the same whatever the layout
+    /// types. `InputEvent::Text` then says what's on the key's Latin layer, as shortcuts already go by.
+    fn takes_commands(&self) -> bool {
+        false
+    }
     /// Whether focus comes here only by Tab, so that a press leaves it where it was, as on the bar of a
     /// split: dragging that shouldn't take the keyboard from what's being typed in.
     fn tab_only(&self) -> bool {

@@ -6,6 +6,8 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+mod test_disk;
+
 use alloc::{format, string::String, vec};
 use dross_abi::{rights, vm};
 use dross_rt::{
@@ -990,7 +992,12 @@ fn click(input: Handle, x: i32, y: i32) {
 }
 /// The launcher, with the bundle's programs and fonts.
 fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool, network: Option<&mut Network>) -> Handle {
-    let mut seed = Builder::default().handle("windowd", windowd).value("iwad", "/freedoom1.wad");
+    // Chat's server is indite's, as in desktop-indite.conf. If it's down, chat says so instead of waiting for it.
+    let mut seed = Builder::default()
+        .handle("windowd", windowd)
+        .value("iwad", "/freedoom1.wad")
+        .value("server", "192.168.0.66:8000")
+        .value("server-wait", "0");
     if let Some(network) = network {
         if let Some(services) = network.services.take() {
             seed = seed.handle("services", services);
@@ -1023,9 +1030,12 @@ fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu:
     for (name, handle) in &b.handles {
         if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf") || *n == "en-words.txt") {
             seed = seed.handle(&format!("file/{font}"), sys::dup(*handle, delegated).unwrap());
-        } else if name.starts_with("module/oscar-") && name != "module/oscar-launcher" {
+        } else if (name.starts_with("module/oscar-") && name != "module/oscar-launcher") || name == "module/six-run" {
             seed = seed.handle(name, sys::dup(*handle, delegated).unwrap());
         }
+    }
+    if let Some(files) = test_disk::start(b) {
+        seed = seed.handle("grant/oscar-six/files", files);
     }
     bootstrap::spawn(image, "oscar-launcher", seed, u64::MAX).expect("spawn launcher")
 }
