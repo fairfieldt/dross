@@ -458,6 +458,7 @@ dependencies = [
  "dross-rt",
  "oscar-desktop",
  "oscar-desktop-native",
+ "pcid",
  "rv-audio",
  "rv-gpu",
 ]

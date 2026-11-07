@@ -171,7 +171,7 @@ impl Display {
             )
         } else {
             // A check of the launcher's programs needs room for the largest: its window and frame.
-            let (width, height) = if boot.handle("module/seat-test").is_some() { (1280, 800) } else { (800, 600) };
+            let (width, height) = if boot.handle("module/seat-test").is_some() || boot.handle("module/files-check").is_some() { (1280, 800) } else { (800, 600) };
             let len = (width * height * 4) as u64;
             let len = (len + 4095) & !4095;
             (sys::mem_create(len, 0).unwrap(), len, width, height, width)
@@ -286,6 +286,7 @@ impl Drop for Display {
 /// rasterizer under QEMU each takes seconds: results/rv64-gpu-20261106/glq-q*.log.
 const FRAME_BOUND_MS: u64 = 30_000;
 const LEFT_GUI: u8 = 0x08;
+const LEFT_CTRL: u8 = 0x01;
 
 /// Presses and releases the key that types `byte`, with `extra` HID modifiers held.
 fn press_ascii(channel: Handle, byte: u8, extra: u8) {
@@ -444,10 +445,23 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
+    let admin = network.as_mut().and_then(|network| network.files.take());
+    let files = admin.and_then(|admin| start_files(resources.platform, display.pci.clone(), admin));
     let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.is_some(), network.as_mut()));
     let launched = launcher.is_some();
     let mut seat_lines = resources.platform.handle("module/seat-test").map(|_| SeatLines(String::new()));
-    if headless && bridge.is_some() && seat_lines.is_none() {
+    // Runs on the board too, where it ends the boot in place of the serial loop.
+    let checking = resources.platform.handle("module/files-check").is_some();
+    if let (true, None) = (checking, &files) {
+        // The launcher says why it has no `files` for a program: before this line if it didn't hang.
+        launch(input, "notepad");
+        println!("rv-desktop: files-check no files: notepad asked 20 s ago");
+    }
+    if let (true, Some(files)) = (checking, &files) {
+        pause(10);
+        files_check(input, files);
+    }
+    if headless && bridge.is_some() && seat_lines.is_none() && !checking {
         // The QEMU check: keys through the seat, to a shell on the PTY, whose output reaches the console.
         // ash discards what's typed before its first prompt.
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10000));
@@ -496,7 +510,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     }
     // Native USB and the granted UART both feed the existing seat channel.
     // Ctrl-D exits the supervisor; other ASCII input presses the key that types it. A terminal that closes ends only itself.
-    if !headless || seat_lines.is_some() {
+    if (!headless || seat_lines.is_some()) && !checking {
         let mut uart = Uart::new(resources);
         // DROSS_RV_USB_DISK at build time: disks attach too, to measure input during that under the desktop.
         let start = if option_env!("DROSS_RV_USB_DISK").is_some() { rv_gpu::UsbHost::start_storage_on } else { rv_gpu::UsbHost::start_on };
@@ -610,6 +624,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
         assert_eq!(sys::account_info(account).unwrap()[0], 0, "desktop process/surface reclamation");
     }
     sys::close(account).unwrap();
+    if let Some(files) = files {
+        files.stop();
+    }
     if let Some(network) = network {
         network.stop();
     }
@@ -704,6 +721,226 @@ fn run_gl_check(display: &Display, boot: &dross_rt::bootstrap::Bootstrap, window
     sys::close(process).unwrap();
 }
 /// A terminal and its PTY bridge, whose shell runs on the Unix server.
+/// What rv64/make-desktop-fs.py puts on the drive. fsd mounts nothing else, so another disk stays as it is.
+const HOME_UUID: &str = "d0550000-0000-4000-8000-686f6d650001";
+/// The one real drive whose owner has said it may be written: the Intel 600p in the Unmatched's M.2 slot. QEMU's model is the other.
+const WRITABLE_DRIVES: [u32; 2] = [0xf1a5_8086, 0x0010_1b36];
+const NVME: u32 = 0x01_08_02;
+
+/// PCI configuration as this program can reach it: through the display's owner of the bus, or QEMU's ECAM.
+enum Bus {
+    Display(rv_gpu::PciBroker),
+    Ecam(pcid::function::Ecam),
+}
+impl pcid::function::ConfigSpace for Bus {
+    fn read32(&mut self, bdf: u16, offset: u16) -> u32 {
+        match self {
+            Bus::Display(broker) => broker.lock().read32(bdf, offset & !3).unwrap_or(u32::MAX),
+            Bus::Ecam(ecam) => ecam.read32(bdf, offset),
+        }
+    }
+    fn write32(&mut self, bdf: u16, offset: u16, value: u32) {
+        match self {
+            Bus::Display(broker) => {
+                let _ = broker.lock().write32(bdf, offset, value);
+            }
+            Bus::Ecam(ecam) => ecam.write32(bdf, offset, value),
+        }
+    }
+    fn write16(&mut self, bdf: u16, offset: u16, value: u16) {
+        match self {
+            Bus::Display(broker) => {
+                let _ = broker.lock().write16(bdf, offset, value);
+            }
+            Bus::Ecam(ecam) => ecam.write16(bdf, offset, value),
+        }
+    }
+    fn unassigned(&self) -> bool {
+        matches!(self, Bus::Ecam(_))
+    }
+}
+
+/// The disk behind `files`: nvmed and fsd, each its own process, with this program answering nvmed's PCI requests.
+struct Files {
+    /// Closing this makes fsd unmount and exit.
+    control: Handle,
+    fsd: Handle,
+    nvmed: Handle,
+    pci: dross_rt::thread::JoinHandle,
+    /// A directory of the disk, for the check.
+    check: Handle,
+}
+
+/// Starts them if the bundle has them and there's a drive. Without one the desktop goes on: programs just get no files.
+fn start_files(b: &bootstrap::Bootstrap, display: Option<rv_gpu::PciBroker>, admin: Handle) -> Option<Files> {
+    use pcid::function::{Broker, ConfigSpace, claim_ecam, enumerate, register_bar, stop_function, windows};
+    let (driver, server) = (b.handle("module/nvmed")?, b.handle("module/fsd")?);
+    let authority = b.handle("resource/dma-physical")?;
+    let mut bus = match display {
+        Some(broker) => Bus::Display(broker),
+        None => Bus::Ecam(claim_ecam(b)?),
+    };
+    let Some(bdf) = enumerate(&mut bus, NVME, "rv-desktop") else {
+        println!("rv-desktop: no NVMe drive, so no files");
+        return None;
+    };
+    let id = bus.read32(bdf, 0);
+    if !WRITABLE_DRIVES.contains(&id) {
+        println!("rv-desktop: not writing to NVMe drive {id:08x}, so no files");
+        return None;
+    }
+    let (bar, resource) = match register_bar(&mut bus, bdf, &windows(b)) {
+        Ok(found) => found,
+        Err(why) => {
+            println!("rv-desktop: NVMe {why}, so no files");
+            return None;
+        }
+    };
+    let mut info = dross_rt::pci::Info { bdf, vendor: id as u16, device: (id >> 16) as u16, class: NVME, bars: Default::default() };
+    info.bars[0] = bar;
+    let (pci_ours, pci_theirs) = sys::channel_create().ok()?;
+    let (block_driver, block_server) = sys::channel_create().ok()?;
+    let (control, service) = sys::channel_create().ok()?;
+    let (check, directory) = sys::channel_create().ok()?;
+    let (ready_ours, ready) = sys::channel_create().ok()?;
+    let delegated = rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
+    let nvmed = bootstrap::spawn(
+        driver,
+        "nvmed",
+        Builder::default()
+            .handle("pci", pci_theirs)
+            .handle("block", block_driver)
+            .handle("resource/dma-physical", sys::dup(authority, delegated).ok()?)
+            .value("writable", "1"),
+        u64::MAX,
+    )
+    .ok()?;
+    let fsd = bootstrap::spawn(
+        server,
+        "fsd",
+        Builder::default()
+            .handle("block", block_server)
+            .handle("service", service)
+            .handle("services", admin)
+            .handle("files", directory)
+            .handle("ready", ready)
+            .value("writable", "1")
+            .value("uuid", HOME_UUID)
+            .value("files-root", "/home")
+            .value("epoch", b.value("boot-epoch").unwrap_or("0")),
+        u64::MAX,
+    )
+    .ok()?;
+    let pci = dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, move || {
+        let mut broker = Broker { config: bus, bdf, class: NVME, info, resource };
+        let wake = sys::notify_create().expect("PCI notification");
+        sys::channel_bind(pci_ours, wake, 1).expect("PCI channel");
+        while broker.serve(pci_ours) {
+            let _ = sys::notify_wait(wake, sys::after_ms(100));
+        }
+        // Whatever happened to nvmed, nothing masters the bus once this is done.
+        stop_function(&mut broker.config, bdf);
+        let _ = sys::close(pci_ours);
+        let _ = sys::close(wake);
+    })
+    .ok()?;
+    let mut buffer = [0u8; 16];
+    // A failed mount closes this, and programs find no `files`.
+    match sys::channel_read(ready_ours, &mut buffer, &mut [], sys::after_ms(30_000)) {
+        Ok((5, 0)) if &buffer[..5] == b"ready" => println!("rv-desktop: files on NVMe {:02x}:{:02x}.{}", bdf >> 8, bdf >> 3 & 31, bdf & 7),
+        got => println!("rv-desktop: fsd didn't mount the drive: {got:?}"),
+    }
+    let _ = sys::close(ready_ours);
+    Some(Files { control, fsd, nvmed, pci, check })
+}
+
+impl Files {
+    /// Unmounts and stops the controller, each within its time.
+    fn stop(self) {
+        let _ = sys::close(self.control);
+        let _ = sys::close(self.check);
+        let fsd = sys::process_wait(self.fsd, sys::after_ms(15_000));
+        let nvmed = sys::process_wait(self.nvmed, sys::after_ms(15_000));
+        println!("rv-desktop: files stopped, fsd {fsd:?}, nvmed {nvmed:?}");
+        if nvmed.is_ok() {
+            let _ = self.pci.join();
+        }
+    }
+}
+
+/// Types into the focused window of what's just been started.
+fn typed(input: Handle, text: &str) {
+    for c in text.bytes() {
+        press_ascii(input, c, 0);
+        dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(30));
+    }
+}
+fn pause(seconds: u64) {
+    dross_rt::thread::sleep(dross_rt::deadline::Duration::from_secs(seconds));
+}
+/// Starts a program from the launcher.
+fn launch(input: Handle, program: &str) {
+    press_ascii(input, b' ', LEFT_GUI);
+    pause(5);
+    typed(input, program);
+    press_ascii(input, b'\r', 0);
+    pause(15);
+}
+
+/// With a `files-check` module: Notepad and Scrawl, keys through the seat, each saving a file and, when it's there from the last boot,
+/// opening that and saving a copy. What's on the disk is read back here, through the same `files`, and printed.
+fn files_check(input: Handle, files: &Files) {
+    use dross_rt::{
+        deadline::{Deadline, Duration},
+        owned::OwnedHandle,
+        protocol::filesystem::{Directory, open_flags},
+    };
+    let soon = || Deadline::from_now(Duration::from_secs(30));
+    let Ok(check) = sys::dup(files.check, rights::READ | rights::WRITE | rights::TRANSFER) else { return };
+    // SAFETY: a new handle with one owner.
+    let Ok(mut home) = Directory::new(unsafe { OwnedHandle::from_raw(check) }) else {
+        println!("rv-desktop: files-check: no directory");
+        return;
+    };
+    let mut read = |name: &str| -> Option<alloc::vec::Vec<u8>> { home.open(name, open_flags::READ, soon()).ok()?.read_to_end(1 << 20, soon()).ok() };
+    for (program, name, text) in [("notepad", "note.txt", "Saved by Notepad on this desktop\n"), ("scrawl", "scrawl.md", "Saved by Scrawl on this desktop")] {
+        let copy = format!("copy-{name}");
+        let before = read(name);
+        launch(input, program);
+        if before.is_some() {
+            press_ascii(input, b'o', LEFT_CTRL);
+            pause(3);
+            typed(input, name);
+            press_ascii(input, b'\r', 0);
+            pause(5);
+            press_ascii(input, b'S', LEFT_CTRL);
+            pause(3);
+            press_ascii(input, b'a', LEFT_CTRL);
+            typed(input, &copy);
+            press_ascii(input, b'\r', 0);
+            pause(5);
+        } else {
+            typed(input, text);
+            pause(2);
+            press_ascii(input, b's', LEFT_CTRL);
+            pause(3);
+            press_ascii(input, b'a', LEFT_CTRL);
+            typed(input, name);
+            press_ascii(input, b'\r', 0);
+            pause(5);
+        }
+        let saved = read(name);
+        let copied = read(&copy);
+        let shown = |bytes: &Option<alloc::vec::Vec<u8>>| match bytes {
+            Some(bytes) => format!("{} bytes {:?}", bytes.len(), core::str::from_utf8(&bytes[..bytes.len().min(40)]).unwrap_or("?")),
+            None => "missing".into(),
+        };
+        println!("rv-desktop: files-check {program}: before {}, {name} {}, {copy} {}", shown(&before), shown(&saved), shown(&copied));
+        let good = saved.as_deref().is_some_and(|bytes| bytes.starts_with(b"Saved by")) && (before.is_none() || (before == saved && copied == before));
+        println!("rv-desktop: files-check {program} {}", if good { "PASS" } else { "FAIL" });
+    }
+}
+
 fn start_terminal(b: &bootstrap::Bootstrap, account: Handle, setup: Builder, width: u32, height: u32) -> (Handle, Handle) {
     let (front, stream) = sys::channel_create().unwrap();
     // The terminal's grid: desktop/trash/src/lib.rs's screen, in NotoSansMono's 8 by 18 pixel cells (87x24 at 800x500).
@@ -861,7 +1098,7 @@ fn start_network(b: &bootstrap::Bootstrap, system: Handle) -> Option<Network> {
     let netd = bootstrap::spawn(netd_image, "netd", setup, u64::MAX)
         .expect("start network service");
     println!("rv-desktop: network started");
-    Some(Network { netd, driver, report, services, resolver, _files: files })
+    Some(Network { netd, driver, report, services, resolver, files })
 }
 /// A boot module's bytes as text, up to the end of its last page.
 fn module_text(module: Handle) -> alloc::string::String {
@@ -879,7 +1116,7 @@ struct Network {
     services: Option<Handle>,
     resolver: Option<Handle>,
     /// The broker's side for fsd to register `files` and `programs` with, held open until something does.
-    _files: Option<Handle>,
+    files: Option<Handle>,
 }
 impl Network {
     /// Says so when netd is up: with DHCP, after its first lease, or after 15 s without one.
