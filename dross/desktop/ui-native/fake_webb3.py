@@ -1,6 +1,6 @@
 """A webb3 server for test-qemu.py --webb3: one task, with a message and a picture, that answers a message the way a task
 does, a few words at a time. Records what the client asks."""
-import base64, hashlib, json, queue, socket, ssl, struct, threading, time, zlib
+import base64, hashlib, json, queue, re, socket, ssl, struct, threading, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fake_dns import NameServer
@@ -90,6 +90,12 @@ def shared(id, name, bytes, sha256='', kind='other', media='application/octet-st
 TEXT = b'The fuses, one by one.\n\nNumber 1 is fine.\nNumber 2 is fine.\n'
 MARKDOWN = b'# The fuses\n\nAll **fine**.\n\n- One\n- Two\n'
 
+# What's in front of the real server on indite's LAN (hosts/webb3/nginx/webb3.tdf.sh.conf in homelab, measured 2026-11-06): what it doesn't
+# pass gets nginx's own 404, in HTML, with no word from the server, and other than GET and POST its own 405.
+LISTENER = re.compile(r'^/api/(events|sessions(/[^/]+(/(items|commands|reviewed))?)?|machines(/[^/]+/(folders|dirs))?|inbox(/[^/]+)?'
+                      r'|permissions(/[^/]+)?|commands/[^/]+|blobs/[0-9a-f]{64})$')
+NGINX_ANSWER = '<html>\r\n<head><title>{0}</title></head>\r\n<body>\r\n<center><h1>{0}</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n'
+
 QUESTION = {'id': 'q1', 'revision': 1, 'sessionId': TASK, 'kind': 'question', 'state': 'open', 'text': 'Replace the old ones?', 'createdAt': 1,
             'questions': [{'id': 'replace', 'question': 'Replace the old ones?', 'options': [{'label': 'Yes'}, {'label': 'Not yet'}]}]}
 
@@ -117,8 +123,23 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         return f'webb3_session={KEY}' in self.headers.get('Cookie', '')
 
+    def turned_away(self):
+        """As the listener in front of the real server would, if this has one. The answer is nginx's: the server never hears."""
+        if not self.server.listener:
+            return False
+        if self.command not in ('GET', 'POST'):
+            status, words = 405, '405 Not Allowed'
+        elif not LISTENER.match(self.path.split('?')[0]):
+            status, words = 404, '404 Not Found'
+        else:
+            return False
+        self.respond(NGINX_ANSWER.format(words).encode(), 'text/html', status)
+        return True
+
     def do_GET(self):
         self.server.record('GET', self.path, None, self.authorized())
+        if self.turned_away():
+            return
         if not self.authorized():
             return self.respond(b'{"error":"key"}', status=401)
         path = self.path.split('?')[0]
@@ -181,11 +202,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.record('PUT', self.path, body.decode(errors='replace'), self.authorized())
+        if self.turned_away():
+            return
         self.respond(b'{"heartbeat": 30, "ttl": 75}')
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.record('POST', self.path, body.decode(errors='replace'), self.authorized())
+        if self.turned_away():
+            return
         answer = {}
         if self.path == '/api/blobs':
             answer = {'blob': 'feed'}
@@ -335,6 +360,8 @@ class Server(ThreadingHTTPServer):
         self.inbox = []
         self.listeners = []
         self.files = []
+        # Whether it answers as the listener in front of the real server does.
+        self.listener = False
         # How a file's content is answered: 'refuse', 'cut' partway, 'slow', or these bytes rather than the pattern.
         self.file_behavior = {}
         self.sent = {}
