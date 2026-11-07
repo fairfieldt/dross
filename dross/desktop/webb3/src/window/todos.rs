@@ -84,6 +84,8 @@ pub(super) struct Todos {
 
     todos: Vec<TodoItem>,
     loaded: bool,
+    /// Why the list couldn't be had, if it couldn't.
+    failed: Option<String>,
     /// The To-do on show, as a route names it: by number, or id.
     wanted: Option<String>,
     open: Option<TodoItem>,
@@ -380,6 +382,7 @@ impl Todos {
             complete,
             todos: Vec::new(),
             loaded: false,
+            failed: None,
             wanted: None,
             open: None,
             runners: Runners::default(),
@@ -439,8 +442,8 @@ impl Todos {
             })
             .collect();
         if rows.is_empty() {
-            let word = if self.loaded { m::todos_none() } else { m::todos_loading() };
-            rows.push(ListEntry::of(ListRow::message("no-todos", ui.intl().format(&word)), None));
+            let word = if self.loaded { ui.intl().format(&m::todos_none()) } else { self.failed.clone().unwrap_or_else(|| ui.intl().format(&m::todos_loading())) };
+            rows.push(ListEntry::of(ListRow::message("no-todos", word).title_lines(3), None));
         }
         rows
     }
@@ -486,6 +489,7 @@ impl Todos {
         }
         let same_todo = self.open.as_ref().is_some_and(|open| open.id == item.id);
         let kept_prompt = self.panel.as_ref().filter(|_| same_todo).and_then(|panel| panel.edited_prompt(ui));
+        let kept_caret = self.panel.as_ref().filter(|_| same_todo).and_then(|panel| panel.caret(ui));
         let kept_task = self.open.as_ref().and_then(|open| open.proposal.as_ref()).filter(|_| same_todo).and_then(|proposal| self.chosen_task(ui, &proposal.tasks)).map(|task| task.id.clone());
         self.clear_page(ui);
 
@@ -506,8 +510,20 @@ impl Todos {
         let open = item.is_open();
         ui.set_visible(self.edit, true);
         ui.set_visible(self.complete, open);
-        if let Some(proposal) = item.proposal.as_ref().filter(|_| open) {
-            if proposal.blocked_by.is_empty() {
+        // A prompt the user has changed stays, whatever has become of the To-do.
+        if let Some(proposal) = item.proposal.as_ref().filter(|_| open || kept_prompt.is_some()) {
+            if !open {
+                let prompt = kept_prompt.as_deref().unwrap_or("");
+                let mut panel = Panel::add(ui, self.panel_place, &item.id, None, prompt, "", run);
+                panel.restore_edit(ui, prompt);
+                panel.close(ui, &self.runners);
+                if let Some(at) = kept_caret.clone() {
+                    panel.take_caret(ui, at);
+                }
+                self.panel = Some(panel);
+                let words = ui.intl().format(&m::todos_closed_now());
+                self.say(ui, &words);
+            } else if proposal.blocked_by.is_empty() {
                 let mut options: Vec<String> = proposal.tasks.iter().map(label_of).collect();
                 options.push(ui.intl().format(&m::todos_new_task()));
                 let chosen = kept_task.and_then(|id| proposal.tasks.iter().position(|task| task.id == id)).unwrap_or(0);
@@ -521,6 +537,9 @@ impl Todos {
                 let mut panel = Panel::add(ui, self.panel_place, &item.id, None, prompt, "", run);
                 if let Some(kept) = &kept_prompt {
                     panel.restore_edit(ui, kept);
+                }
+                if let Some(at) = kept_caret.clone() {
+                    panel.take_caret(ui, at);
                 }
                 self.panel = Some(panel);
             } else {
@@ -809,7 +828,11 @@ impl Todos {
                 shared.say_plain(ui, why);
             }
             News::ApiFailed { call: Api::UpdateTodo { .. }, why, .. } => self.say(ui, why),
-            News::ApiFailed { call: Api::Todos { .. }, why, .. } => shared.say_plain(ui, why),
+            News::ApiFailed { call: Api::Todos { .. }, why, .. } => {
+                self.failed = Some(why.clone());
+                shared.list_stale = true;
+                shared.say_plain(ui, why);
+            }
             _ => {}
         }
     }

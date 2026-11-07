@@ -29,7 +29,18 @@ impl Ethernet {
             arp: crate::ethernet_diag::Witness::default(),
         })
     }
-    pub fn service(&mut self, engine: &mut Engine) -> Result<bool, Error> {
+    /// Sends a frame that isn't the stack's. Dropped if the queue is full: its sender retransmits.
+    pub fn send(&mut self, frame: Vec<u8>) -> Result<(), Error> {
+        if self.tx.len() < MAX_TX {
+            self.tx.push_back(frame);
+        }
+        self.flush()
+    }
+    pub fn service(
+        &mut self,
+        engine: &mut Engine,
+        mut manager: Option<&mut crate::address::Manager>,
+    ) -> Result<bool, Error> {
         let mut more = false;
         let mut bytes = [0u8; MAX_PACKET];
         for i in 0..32 {
@@ -37,6 +48,17 @@ impl Ethernet {
                 Ok(n) => {
                     match decode(&bytes[..n]).map_err(|_| Error::InvalidArgs)? {
                         Packet::Frame(frame) => {
+                            if let Some(manager) = &mut manager {
+                                let dhcp = crate::address::Manager::takes(frame);
+                                if dhcp || frame.get(12..14) == Some(&[8, 6]) {
+                                    if let Some(reply) = manager.receive(frame, engine) {
+                                        self.send(reply)?;
+                                    }
+                                }
+                                if dhcp {
+                                    continue;
+                                }
+                            }
                             if let Some(arp) = self.arp.rx(frame) {
                                 sys::log(&alloc::format!(
                                     "netd: NIC {:02x?} first OETH ARP RX observed {arp:?}",

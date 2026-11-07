@@ -401,6 +401,13 @@ test modules; that transcript is retained as `integrated-x86-1.log`.
 See [GRAPHICS.md](GRAPHICS.md) for GPU copy/presentation measurements and
 their limits. These checks do not establish hardware throughput.
 
+### Ethernet addresses and throughput, 2026-11-06
+
+DHCP renewal, IPv6 from router advertisements and 60 s two-way TCP passed on the
+board; see [`rv-net-stack`](../user/rv-net-stack/README.md) and
+`results/rv64-net-20261106/`. Rebinding, expiry and NAK were only tested against fake
+servers. No soak was run.
+
 ### Ethernet and audio discovery, 2026-11-05
 
 `native-net-stack-1.log` records a physical 1 Gb/s full-duplex GEM link and a
@@ -509,3 +516,38 @@ harts and a 1 MHz timebase. Eight host tests cover bounds, bundle validation,
 evidence collisions and monitor resume/verification failure paths. The normal
 no-initrd command remains unchanged. No flash, media or persistent environment
 write was involved.
+
+### MicroSD read and write, 2026-11-06
+
+Evidence is under `results/rv64-sd-rtc-20261106/`. HiFive Unmatched A00, 31.9 GB card
+(62,333,952 blocks), SPI at 16.25 MHz: 130 MHz input, 20 MHz limit from the device tree.
+At that clock the bus carries at most 1984 KiB/s before framing.
+
+- Layout (`table-1.log`): partitions 1-3 are SPL, U-Boot and FAT16 boot at 34..2081, 2082..10273
+  and 16384..282623; Linux at 286720..13918207; about 23 GiB unallocated after it.
+- Firmware archive (`firmware/`): the nonzero blocks of partitions 1-3, every line CRC-checked and
+  each image checked against a separate CRC pass (`fwcrc.log`). LBA 36864..282623 is all zero.
+- Refusal on the card (`refusal-1.log`): writes and ranges at LBA 0, 1, 33, the last block, the first
+  and last block of partitions 1-3, and the reserved range, all refused with no card traffic.
+- Filesystem through fsd (`fs-boot1-2.log`, `fs-boot2-1.log`): installed a 16 MiB ext4 in a range past
+  partition 4, wrote and synced `/boots.txt` and a 4 MiB file, and fsd unmounted and exited 0. A separate
+  boot after a JTAG reset found the count and verified the file, uncached. The count kept advancing over
+  six more boots. No cold power cycle has been tried.
+- Firmware afterwards (`fwcrc-after-1.log`, `fwcrc-final-1.log`, `fwcrc-main-1.log`): all 136 CRC ranges
+  identical, after writes by JTAG-loaded and network-booted kernels.
+
+Rates, on the same source with and without the commit that adds multiblock and FIFO transfers
+(`fs-pre-*`, `fs-new-*`, `bench-*`). Raw figures are two runs each. The fsd figures are one run each, a 4 MiB file:
+
+| Path | Before, KiB/s | After, KiB/s |
+| --- | --- | --- |
+| fsd write and sync | 116 | 1462; 1422, network booted on a later main; 1524 on an earlier main |
+| fsd read, uncached | 158 | 1699; 1684, network booted on a later main; 1721 on an earlier main |
+| Raw 64 MiB, 64 KiB requests, write | | 1690, 1695 |
+| Raw 64 MiB, 64 KiB requests, read | | 1777, 1778 |
+| Raw single blocks, write | 124, 125 | 354, 360 |
+| Raw single blocks, read | 158, 161 | 917, 917 |
+
+Sustained reads reach 90% of the bus limit and writes 85%. The slowest raw 64 KiB write took 144 ms.
+Card timeouts, CRC failures and write rejection have only run against the scripted bus in host
+tests: nothing made a real card fail.

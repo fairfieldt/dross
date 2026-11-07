@@ -698,7 +698,7 @@ fn machines_a_failed_hide_goes_back_and_says_so() {
     toggle(&mut ui, "Hide by default");
     pump(&mut ui, &mut app);
     hear(&mut ui, &mut app, failed(Api::MachineVisibility { machine: "m1".into(), default_hidden: true }, None, "Offline"));
-    assert!(says(&mut ui, "Couldn't save visibility. Try again."));
+    assert!(says(&mut ui, "Couldn't save visibility. Try again. Offline"));
     assert!(!checked(&mut ui, "Hide by default"));
     assert!(enabled(&mut ui, Role::Checkbox, "Hide by default"));
 }
@@ -783,7 +783,7 @@ fn machines_a_name_that_cant_reach_the_server_says_try_again() {
     click(&mut ui, "Save");
     pump(&mut ui, &mut app);
     hear(&mut ui, &mut app, failed(Api::MachineDisplayName { machine: "m1".into(), name: "Mine".into() }, None, "connection reset"));
-    assert!(says(&mut ui, "Couldn't save name. Try again."));
+    assert!(says(&mut ui, "Couldn't save name. Try again. connection reset"));
 }
 
 #[test]
@@ -881,7 +881,7 @@ fn machines_a_failed_color_says_so() {
     let (mut ui, mut app) = machines_page(vec![machine("m1", "one", json!({}))]);
     pump(&mut ui, &mut app);
     hear(&mut ui, &mut app, failed(Api::MachineColor { machine: "m1".into(), color: "red".into() }, Some(400), "No."));
-    assert!(says(&mut ui, "Couldn't save color. Try again."));
+    assert!(says(&mut ui, "Couldn't save color. Try again. No."));
 }
 
 #[test]

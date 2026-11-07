@@ -980,13 +980,15 @@ impl Composer {
         let reading = self.editor.reading(shared);
         let running = session.state == "running";
         let show_stop = running && !on_its_way && !reading && !has_words;
-        ui.set_visible(self.pane, rules.can_send || (show_stop && rules.can_interrupt));
-        ui.set_visible(self.editing, rules.can_send);
+        // What's being written stays, for when it can go.
+        let writing = rules.can_send || has_words;
+        ui.set_visible(self.pane, writing || (show_stop && rules.can_interrupt));
+        ui.set_visible(self.editing, writing);
         self.editor.show_attach(ui, rules.can_send);
-        ui.set_visible(self.send, rules.can_send && !show_stop);
+        ui.set_visible(self.send, writing && !show_stop);
         ui.set_visible(self.stop, show_stop);
         ui.set_visible(self.check, unconfirmed || checking);
-        ui.set_enabled(self.send, !on_its_way && !reading && has_words);
+        ui.set_enabled(self.send, rules.can_send && !on_its_way && !reading && has_words);
         ui.set_enabled(self.check, unconfirmed && rules.can_send);
         let stop = self.stopping.as_ref().and_then(|id| self.commands.iter().find(|c| c.client_message_id.as_ref() == Some(id)));
         let waiting_on_stop = stop.is_some_and(|stop| stop_pending(&session, &self.commands, stop));
@@ -1000,7 +1002,9 @@ impl Composer {
             Some(why) if !why.is_empty() => m::composer_not_changed_because(why.as_str()),
             _ => m::composer_not_changed(),
         });
-        let note = if unconfirmed {
+        let note = if !rules.can_send && has_words {
+            Some(m::composer_cant_send())
+        } else if unconfirmed {
             Some(m::composer_unconfirmed())
         } else if checking {
             Some(m::composer_checking())

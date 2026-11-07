@@ -178,14 +178,16 @@ def jtag_upload(console, jtag, config, debug, snapshot, payload, initrd_snapshot
 
 
 def network_load(console, server, payload, bundle):
+    # Here it takes 0.08 s; the new U-Boot would spend 1.9 s setting up the card first.
+    # The DTB stays in RAM through the chainload.
+    if b"bytes read" not in console.command("fatload mmc 0:3 0x88000000 /hifive-unmatched-a00.dtb"):
+        raise RuntimeError("stock DTB not loaded")
     netboot.chain_to_stored_uboot(console)
     netboot.join_network(console, server)
     netboot.fetch(console, server, "Image", IMAGE_LOAD, payload)
     if bundle is not None:
         netboot.fetch(console, server, "initrd", INITRD_LOAD, bundle)
     console.command("pci enum")
-    if b"bytes read" not in console.command("fatload mmc 0:3 0x88000000 /hifive-unmatched-a00.dtb"):
-        raise RuntimeError("stock DTB not loaded")
     netboot.install_seed(console, DTB_LOAD)
     print("Fresh per-boot entropy installed in RAM DTB.", flush=True)
     # booti would otherwise leave a second copy of the seed where it relocates the DTB.

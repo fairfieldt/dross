@@ -2351,6 +2351,11 @@ pub(crate) fn arrange_node(tree: &mut Tree, shared: &mut Shared, index: u32, rec
         let (x, y) = tree.origin(index);
         shared.add_damage(Rect::new(x, y, rect.w, rect.h));
     }
+    // With no room, as a page that isn't showing has, there's nothing to lay out. Everything inside stays as it is, wrapped and
+    // scrolled, for when there's room again.
+    if rect.w == 0 || rect.h == 0 {
+        return;
+    }
     if !resized && !tree.nodes[index as usize].needs_arrange {
         return;
     }

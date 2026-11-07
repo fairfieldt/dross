@@ -90,6 +90,11 @@ def shared(id, name, bytes, sha256='', kind='other', media='application/octet-st
 TEXT = b'The fuses, one by one.\n\nNumber 1 is fine.\nNumber 2 is fine.\n'
 MARKDOWN = b'# The fuses\n\nAll **fine**.\n\n- One\n- Two\n'
 
+# What nginx's LAN listener in front of the real server says of what it doesn't pass (hosts/webb3/nginx/webb3.tdf.sh.conf in homelab):
+# its own 404, in HTML, with no word from the server.
+NGINX_404 = (b'<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n'
+             b'<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n')
+
 QUESTION = {'id': 'q1', 'revision': 1, 'sessionId': TASK, 'kind': 'question', 'state': 'open', 'text': 'Replace the old ones?', 'createdAt': 1,
             'questions': [{'id': 'replace', 'question': 'Replace the old ones?', 'options': [{'label': 'Yes'}, {'label': 'Not yet'}]}]}
 
@@ -117,8 +122,17 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         return f'webb3_session={KEY}' in self.headers.get('Cookie', '')
 
+    def turned_away(self):
+        """As the listener in front of the real server does: the answer is nginx's, and the server never hears."""
+        if self.path.split('?')[0] != self.server.turning_away:
+            return False
+        self.respond(NGINX_404, 'text/html', 404)
+        return True
+
     def do_GET(self):
         self.server.record('GET', self.path, None, self.authorized())
+        if self.turned_away():
+            return
         if not self.authorized():
             return self.respond(b'{"error":"key"}', status=401)
         path = self.path.split('?')[0]
@@ -181,11 +195,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.record('PUT', self.path, body.decode(errors='replace'), self.authorized())
+        if self.turned_away():
+            return
         self.respond(b'{"heartbeat": 30, "ttl": 75}')
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.record('POST', self.path, body.decode(errors='replace'), self.authorized())
+        if self.turned_away():
+            return
         answer = {}
         if self.path == '/api/blobs':
             answer = {'blob': 'feed'}
@@ -335,6 +353,8 @@ class Server(ThreadingHTTPServer):
         self.inbox = []
         self.listeners = []
         self.files = []
+        # The path that the listener in front of the real server turns away, if one is.
+        self.turning_away = None
         # How a file's content is answered: 'refuse', 'cut' partway, 'slow', or these bytes rather than the pattern.
         self.file_behavior = {}
         self.sent = {}

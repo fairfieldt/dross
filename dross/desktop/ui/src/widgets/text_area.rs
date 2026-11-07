@@ -69,6 +69,8 @@ pub struct TextArea {
     scroll_x: i32,
     /// Physical width available to a single line.
     field_width: u32,
+    /// What its lines wrap at, as it was last placed. Measuring asks about other widths, and doesn't change what's drawn.
+    placed_wrap: Option<Option<u32>>,
     /// Takes all the height offered, with a scrollbar, as a document does.
     fill: bool,
     undo: Vec<Snapshot>,
@@ -117,6 +119,7 @@ impl TextArea {
             plain_line: 16,
             scroll_x: 0,
             field_width: 0,
+            placed_wrap: None,
             fill: false,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -504,6 +507,17 @@ impl TextArea {
         self.plain_line = text.layout("Mg", &style, None).height().max(1);
         self.initial = String::new();
         self.editor = Some(editor);
+    }
+
+    /// Lays the lines out at this width, in physical pixels, or with no limit.
+    fn wrap_at(&mut self, cx: &mut Cx, wrap: Option<u32>) {
+        if let Some(placeholder) = &mut self.placeholder_layout {
+            placeholder.rewrap(wrap);
+        }
+        if let Some(editor) = &mut self.editor {
+            editor.set_width(wrap);
+            editor.refresh(&mut cx.shared.text);
+        }
     }
 
     /// How far the first line is from the strut's, in physical pixels, to keep its baseline on the strut's
@@ -931,13 +945,8 @@ impl Widget for TextArea {
         } else {
             None
         };
-        if let Some(placeholder) = &mut self.placeholder_layout {
-            placeholder.rewrap(wrap);
-        }
-        let system = &mut cx.shared.text;
-        let editor = self.editor.as_mut().unwrap();
-        editor.set_width(wrap);
-        editor.refresh(system);
+        self.wrap_at(cx, wrap);
+        let editor = self.editor.as_ref().unwrap();
         let height = editor.height();
         let most = editor.height_of(self.max_lines as usize);
         let line = self.line_height;
@@ -955,11 +964,18 @@ impl Widget for TextArea {
             Some(height) => height,
             None => cx.to_logical(shown) + edge,
         };
+        if let Some(placed) = self.placed_wrap.filter(|placed| *placed != wrap) {
+            self.wrap_at(cx, placed);
+        }
         Size { width, height }
     }
     fn arrange(&mut self, cx: &mut Cx, size: Size) {
         let view = cx.to_physical(size.height.saturating_sub(PAD * 2));
         self.field_width = cx.to_physical(size.width.saturating_sub(PAD * 2 + self.bar_width));
+        // Its measure at this width may be one kept from before, which leaves the lines as they were.
+        let wrap = self.multi_line.then_some(self.field_width);
+        self.placed_wrap = Some(wrap);
+        self.wrap_at(cx, wrap);
         self.reveal_caret(view);
         if self.fill {
             self.clamp_scroll(view);

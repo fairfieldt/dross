@@ -3,7 +3,7 @@
 use alloc::{string::{String, ToString}, vec::Vec};
 use super::cells::Cells;
 use super::parts::{Ago, Copies, FocusBack, Page, QUIET, ago, buttons, group, heading, joined, line, note, set_line, set_plain_line};
-use super::super::{MAX_INPUT, Shared};
+use super::super::{MAX_INPUT, Shared, failed_words};
 use super::swatch::Swatch;
 use crate::{
     api::{Machine, MachineRequest},
@@ -502,7 +502,10 @@ impl Machines {
                     self.show_requests(ui);
                 }
             }
-            News::ApiFailed { call: Api::MachineRequests, why, .. } => self.page.say_plain(ui, why),
+            News::ApiFailed { call: Api::MachineRequests, why, .. } => {
+                let words = failed_words(ui, m::settings_machines_requests_failed(), why);
+                self.page.say_plain(ui, &words);
+            }
             News::Answer(Answer::Done(Api::MachineVisibility { machine, default_hidden })) => {
                 if let Some(row) = self.rows.iter_mut().find(|row| row.id == *machine) {
                     row.saving = false;
@@ -513,7 +516,7 @@ impl Machines {
                 self.page.quiet(ui);
                 shared.refresh();
             }
-            News::ApiFailed { call: Api::MachineVisibility { machine, .. }, .. } => {
+            News::ApiFailed { call: Api::MachineVisibility { machine, .. }, why, .. } => {
                 if let Some(row) = self.rows.iter_mut().find(|row| row.id == *machine) {
                     row.saving = false;
                     let hidden = row.hidden;
@@ -521,7 +524,8 @@ impl Machines {
                     ui.set_enabled(row.hide, true);
                     self.back.restore(ui);
                 }
-                self.page.say(ui, m::settings_machines_hide_failed());
+                let words = failed_words(ui, m::settings_machines_hide_failed(), why);
+                self.page.say_plain(ui, &words);
             }
             News::Answer(Answer::Done(Api::MachineDisplayName { .. })) => {
                 self.close_editor(ui);
@@ -532,10 +536,7 @@ impl Machines {
                 if let Some(editor) = &self.editor {
                     match status {
                         Some(_) => set_plain_line(ui, editor.error, why),
-                        None => {
-                            ui.update(editor.error, |error, _| error.set_message(m::settings_machines_name_failed()));
-                            ui.set_visible(editor.error, true);
-                        }
+                        None => set_plain_line(ui, editor.error, &failed_words(ui, m::settings_machines_name_failed(), why)),
                     }
                     ui.focus(editor.field);
                 }
@@ -544,7 +545,10 @@ impl Machines {
                 self.page.quiet(ui);
                 shared.refresh();
             }
-            News::ApiFailed { call: Api::MachineColor { .. }, .. } => self.page.say(ui, m::settings_machines_color_failed()),
+            News::ApiFailed { call: Api::MachineColor { .. }, why, .. } => {
+                let words = failed_words(ui, m::settings_machines_color_failed(), why);
+                self.page.say_plain(ui, &words);
+            }
             News::Answer(Answer::Done(Api::DecideMachine { .. })) => self.reload(shared),
             News::ApiFailed { call: Api::DecideMachine { code, .. }, why, .. } => {
                 if let Some(row) = self.request_rows.iter().find(|row| row.code == *code) {

@@ -43,7 +43,7 @@ with the OBSERVE right has them too.
 
 All request integers are little endian unless stated otherwise. Replies are at
 least eight bytes. Only accept transfers a handle. Receive and send chunks are at
-most 60 KiB; TCP buffers are 32 KiB in each direction. The service limits live
+most 60 KiB; TCP buffers are 128 KiB in each direction. The service limits live
 socket channels to 1024 and listening backlogs to 128. It reserves bound ports
 exclusively; it does not implement SO_REUSEADDR sharing. Unixd checks Unix
 credentials before binding privileged ports. Bind accepts loopback, the configured

@@ -56,8 +56,9 @@ impl Scouts {
     }
 
     /// The server said who the Scouts are. Asks for the task of each it hasn't heard of. Returns whether the one open has
-    /// gone, which it says, and leaves the section at its list.
-    pub(super) fn status_came<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, status: &WebbStatus, showing: Option<&Route>) -> bool {
+    /// gone, which it says. Its task is still a task, with what's being written to it, so that stays on show if it's what
+    /// was. Otherwise the section is left at its list.
+    pub(super) fn status_came<B: Backend>(&mut self, ui: &mut Ui<B>, shared: &mut Shared, status: &WebbStatus, showing: Option<&Route>, task: Option<&str>) -> bool {
         // Only what's on show needs them, and each comes to one request.
         if matches!(showing, Some(Route::Scouts(_))) {
             for scout in &status.scouts {
@@ -70,7 +71,10 @@ impl Scouts {
             && !status.scouts.iter().any(|scout| scout.name == *name || scout.id == *name)
         {
             shared.say(ui, m::scouts_gone(name.as_str()));
-            shared.close_detail(Route::Scouts(None));
+            match task {
+                Some(task) => shared.go_to(Route::task(task)),
+                None => shared.close_detail(Route::Scouts(None)),
+            }
             return true;
         }
         false

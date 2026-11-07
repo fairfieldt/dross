@@ -1,7 +1,7 @@
 //! Search across tasks: PARITY.md section 2.10. The field is above the sections, wherever the window is, and what it finds
 //! takes the task list's place until the user goes back to the list. A result opens at the item it found. As on the web, it
 //! searches once typing pauses, and the place is the same place until then, so that Back goes to where the search began.
-use alloc::{string::{String, ToString}, vec, vec::Vec};
+use alloc::{string::{String, ToString}, vec::Vec};
 use super::{Shared, list::Row, tasks::UNREAD};
 use crate::{
     api::SearchHit,
@@ -31,7 +31,8 @@ pub(super) struct Search {
     query: String,
     hits: Vec<SearchHit>,
     answered: bool,
-    failed: bool,
+    /// Why it failed, if it did.
+    failed: Option<String>,
     /// The one search on its way. What's typed while it's out waits for it.
     asked: bool,
     /// When what's typed will have settled, and the ages are due.
@@ -77,7 +78,7 @@ impl Search {
             query: String::new(),
             hits: Vec::new(),
             answered: false,
-            failed: false,
+            failed: None,
             asked: false,
             settle_at: None,
             ages_at: None,
@@ -183,7 +184,7 @@ impl Search {
                 if *query != self.query {
                     self.query = query.clone();
                     self.answered = false;
-                    self.failed = false;
+                    self.failed = None;
                     self.ask(shared);
                 }
             }
@@ -213,7 +214,7 @@ impl Search {
     }
 
     fn ask_again(&mut self, shared: &mut Shared) {
-        self.failed = false;
+        self.failed = None;
         self.answered = false;
         self.ask(shared);
         shared.list_stale = true;
@@ -232,16 +233,16 @@ impl Search {
                         }
                     }
                     self.answered = true;
-                    self.failed = false;
+                    self.failed = None;
                     shared.list_stale = true;
                 } else {
                     self.ask(shared);
                 }
             }
-            News::ApiFailed { call: Api::Search(query), .. } => {
+            News::ApiFailed { call: Api::Search(query), why, .. } => {
                 self.asked = false;
                 if *query == self.query {
-                    self.failed = true;
+                    self.failed = Some(why.clone());
                     shared.list_stale = true;
                 } else {
                     self.ask(shared);
@@ -292,8 +293,12 @@ impl Search {
         if self.query.is_empty() {
             return rows;
         }
-        if self.failed {
-            rows.extend(vec![Row::message(word(m::search_failed())), Row::of(ListRow::action(TRY_AGAIN, word(m::search_try_again())), None)]);
+        if let Some(why) = &self.failed {
+            rows.push(Row::message(word(m::search_failed())));
+            if !why.is_empty() {
+                rows.push(Row::of(ListRow::message("failed why", why.clone()).title_lines(3), None));
+            }
+            rows.push(Row::of(ListRow::action(TRY_AGAIN, word(m::search_try_again())), None));
         } else if rows.is_empty() {
             rows.push(Row::message(word(if self.answered { m::search_none() } else { m::search_looking() })));
         }

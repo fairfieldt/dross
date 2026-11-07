@@ -3,6 +3,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+mod address;
 mod ethernet;
 mod ethernet_diag;
 mod legacy;

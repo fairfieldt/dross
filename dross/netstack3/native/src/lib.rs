@@ -113,6 +113,22 @@ impl Drop for Timer {
 
 #[derive(Debug)]
 pub struct FrameBytes(pub Vec<u8>);
+const MAX_IPV6_EVENTS: usize = 64;
+/// What NDP has found out, for the routing table, which the bindings own, and the addresses clients may ask about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ipv6Event {
+    /// An address passed DAD. With its prefix if that's known here, else 0.
+    Assigned([u8; 16], u8),
+    Removed { address: [u8; 16], conflict: bool },
+    AddRoute {
+        subnet: net_types::ip::Subnet<net_types::ip::Ipv6Addr>,
+        gateway: Option<net_types::SpecifiedAddr<net_types::ip::Ipv6Addr>>,
+    },
+    RemoveRoute {
+        subnet: net_types::ip::Subnet<net_types::ip::Ipv6Addr>,
+        gateway: Option<net_types::SpecifiedAddr<net_types::ip::Ipv6Addr>>,
+    },
+}
 struct State {
     now: AtomicU64,
     timers: Arc<Mutex<TimerPool>>,
@@ -122,7 +138,7 @@ struct State {
     events: AtomicU64,
     wakeups: AtomicU64,
     failed: AtomicBool,
-    ipv6_dad_failed: AtomicBool,
+    ipv6_events: Mutex<VecDeque<Ipv6Event>>,
     rx_pending: AtomicBool,
     /// Cookies of the TCP sockets that activity has reached since the engine last asked.
     active_sockets: Mutex<Vec<u64>>,
@@ -155,7 +171,7 @@ impl Bindings {
                 events: AtomicU64::new(0),
                 wakeups: AtomicU64::new(0),
                 failed: AtomicBool::new(false),
-                ipv6_dad_failed: AtomicBool::new(false),
+                ipv6_events: Mutex::new(VecDeque::with_capacity(MAX_IPV6_EVENTS)),
                 rx_pending: AtomicBool::new(false),
                 active_sockets: Mutex::new(Vec::with_capacity(MAX_ACTIVE)),
                 active_overflow: AtomicBool::new(false),
@@ -195,8 +211,9 @@ impl Bindings {
     pub fn mark_failed(&self) {
         self.state.failed.store(true, Ordering::Release);
     }
-    pub fn ipv6_dad_failed(&self) -> bool {
-        self.state.ipv6_dad_failed.load(Ordering::Acquire)
+    /// What the core has learned or lost since this was last asked, oldest first.
+    pub fn take_ipv6_events(&self, into: &mut Vec<Ipv6Event>) {
+        into.extend(self.state.ipv6_events.lock().drain(..));
     }
     pub fn failed(&self) -> bool {
         self.state.failed.load(Ordering::Acquire)
@@ -355,19 +372,52 @@ impl SettingsContext<TcpSettings> for Bindings {
 impl<T: 'static> EventContext<T> for Bindings {
     fn on_event(&mut self, event: T) {
         self.state.events.fetch_add(1, Ordering::Relaxed);
-        // Keep a bounded diagnostic flag, not a queue of core-owned device IDs.
-        // All core events are owned; Any avoids separate overlapping blanket
-        // EventContext implementations while recognizing this precise event.
-        use netstack3_ip::device::{AddressRemovedReason, IpDeviceEvent};
-        if let Some(IpDeviceEvent::AddressRemoved {
-            reason: AddressRemovedReason::DadFailed | AddressRemovedReason::Forfeited,
-            ..
-        }) = (&event as &dyn core::any::Any).downcast_ref::<IpDeviceEvent<
-            DeviceId<Self>,
-            net_types::ip::Ipv6,
-            Instant,
-        >>() {
-            self.state.ipv6_dad_failed.store(true, Ordering::Release);
+        // Bounded, and plain data: no queue of core-owned device IDs. IPv6 events only name Ethernet, the one device
+        // with neighbors. All core events are owned; Any avoids separate overlapping blanket EventContext
+        // implementations while recognizing these precise events.
+        use netstack3_ip::device::{AddressRemovedReason, IpAddressState, IpDeviceEvent};
+        let event: &dyn core::any::Any = &event;
+        let found = if let Some(event) = event
+            .downcast_ref::<IpDeviceEvent<DeviceId<Self>, net_types::ip::Ipv6, Instant>>()
+        {
+            match event {
+                IpDeviceEvent::AddressAdded { addr, state: IpAddressState::Assigned, .. } => {
+                    Some(Ipv6Event::Assigned(addr.addr().ipv6_bytes(), addr.subnet().prefix()))
+                }
+                IpDeviceEvent::AddressRemoved { addr, reason, .. } => Some(Ipv6Event::Removed {
+                    address: addr.ipv6_bytes(),
+                    conflict: matches!(
+                        reason,
+                        AddressRemovedReason::DadFailed | AddressRemovedReason::Forfeited
+                    ),
+                }),
+                IpDeviceEvent::AddressStateChanged { addr, state: IpAddressState::Assigned, .. } => {
+                    Some(Ipv6Event::Assigned(addr.ipv6_bytes(), 0))
+                }
+                _ => None,
+            }
+        } else if let Some(event) = event
+            .downcast_ref::<netstack3_ip::IpLayerEvent<DeviceId<Self>, net_types::ip::Ipv6>>()
+        {
+            match event {
+                netstack3_ip::IpLayerEvent::AddRoute(entry) => {
+                    Some(Ipv6Event::AddRoute { subnet: entry.subnet, gateway: entry.gateway })
+                }
+                netstack3_ip::IpLayerEvent::RemoveRoutes { subnet, gateway, .. } => {
+                    Some(Ipv6Event::RemoveRoute { subnet: *subnet, gateway: *gateway })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(found) = found {
+            let mut events = self.state.ipv6_events.lock();
+            // Router advertisements come from whoever is on the link. Losing some loses a route or an address,
+            // which is what too many would cost anyway.
+            if events.len() < MAX_IPV6_EVENTS {
+                events.push_back(found);
+            }
         }
     }
 }

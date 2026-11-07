@@ -5,9 +5,12 @@ use alloc::{collections::VecDeque, vec::Vec};
 use dross_rt::{Error, Handle, bootstrap::Bootstrap, deadline::Duration, println, sys, thread};
 use oscar_ethernet::{Info, MAX_PACKET, Packet, decode, encode};
 use rv_net::{
-    Gem, diagnostic,
+    Gem, Hardware, diagnostic,
     native::{Native, parse_mac, read_bootstrap},
 };
+/// Frames waiting for a channel or for the ring, each way.
+const QUEUE: usize = 64;
+const RX_BATCH: usize = 64;
 dross_rt::main!(main);
 fn main(channel: Handle) -> i32 {
     let (boot, system) = read_bootstrap(channel).expect("GEM bootstrap");
@@ -52,6 +55,10 @@ fn run_boot(boot: &Bootstrap) -> i32 {
         return 2;
     }
     let result = run(&mut gem, boot);
+    let (resource, overrun) = (
+        gem.hardware().read(rv_net::reg::RX_RESOURCE_ERRORS),
+        gem.hardware().read(rv_net::reg::RX_OVERRUNS),
+    );
     if let Err(e) = gem.stop() {
         println!("rv-net: halt failed {e:?}; DMA pin retained");
         return 3;
@@ -60,7 +67,7 @@ fn run_boot(boot: &Bootstrap) -> i32 {
         .reclaim_after_stop()
         .expect("DMA reclaim after halt");
     println!(
-        "rv-net: stopped tx={} rx={} dropped={}",
+        "rv-net: stopped tx={} rx={} dropped={} rx-no-descriptor={resource} rx-overrun={overrun}",
         gem.transmitted, gem.received, gem.dropped
     );
     match result {
@@ -69,6 +76,62 @@ fn run_boot(boot: &Bootstrap) -> i32 {
             println!("rv-net: stopped after {e:?}");
             1
         }
+    }
+}
+/// What the driver sleeps on: its interrupt and its channel.
+struct Wake {
+    queue: Handle,
+    notification: Handle,
+    irq: Handle,
+    /// The interrupt fired and hasn't been acknowledged. The kernel keeps it masked until it is.
+    fired: bool,
+    rearm: [u64; 2],
+    rearming: usize,
+}
+impl Wake {
+    fn new(boot: &Bootstrap, channel: Option<Handle>) -> Result<Self, Error> {
+        let resource = boot.handle("resource/gem-irq").ok_or(Error::NotFound)?;
+        let source = boot.value_u64("gem-irq").ok_or(Error::InvalidArgs)? as u32;
+        let queue = sys::event_queue_create(4)?;
+        let notification = sys::notify_create()?;
+        let irq = sys::irq_bind(resource, source, notification, 1, 0)?;
+        sys::object_subscribe(queue, notification, dross_abi::event::PENDING, 1)?;
+        if let Some(channel) = channel {
+            use dross_abi::event::{PEER_CLOSED, READABLE};
+            sys::object_subscribe(queue, channel, READABLE | PEER_CLOSED, 2)?;
+        }
+        Ok(Self { queue, notification, irq, fired: false, rearm: [0; 2], rearming: 0 })
+    }
+    /// The rings have been emptied since the last `reap`, so an interrupt from here on is for something new.
+    fn wait(&mut self, deadline: u64) -> Result<(), Error> {
+        if self.fired {
+            self.fired = false;
+            let _ = sys::notify_wait(self.notification, 0);
+            sys::irq_ack(self.irq)?;
+        }
+        let mut events = [dross_abi::event::Event::default(); 2];
+        match sys::event_wait(self.queue, &self.rearm[..self.rearming], &mut events, deadline) {
+            Ok(count) => {
+                self.rearming = count;
+                for (slot, event) in self.rearm.iter_mut().zip(&events[..count]) {
+                    *slot = event.subscription;
+                    self.fired |= event.key == 1;
+                }
+                Ok(())
+            }
+            Err(Error::TimedOut) => {
+                self.rearming = 0;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+impl Drop for Wake {
+    fn drop(&mut self) {
+        let _ = sys::close(self.irq);
+        let _ = sys::close(self.notification);
+        let _ = sys::close(self.queue);
     }
 }
 fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
@@ -85,6 +148,7 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
                 sys::after_ms(10_000)
             }
         });
+    let mut wake = Wake::new(boot, endpoint).map_err(|_| rv_net::Error::DmaFault)?;
     let mut outgoing: VecDeque<Vec<u8>> = VecDeque::new();
     let mut received: VecDeque<Vec<u8>> = VecDeque::new();
     let info = encode(Packet::Info(Info {
@@ -120,7 +184,7 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
             let changed = gem.update_link()?;
             next_link = sys::after_ms(250);
             if changed && endpoint.is_some() {
-                if received.len() == 32 {
+                if received.len() == QUEUE {
                     received.pop_back();
                 }
                 received.push_back(encode(Packet::Link(gem.negotiated.link)).unwrap());
@@ -133,8 +197,8 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
             outgoing.clear();
         }
         if let Some(channel) = endpoint {
-            for _ in 0..32 {
-                if outgoing.len() == 32 {
+            for _ in 0..QUEUE {
+                if outgoing.len() == QUEUE {
                     break;
                 }
                 match sys::channel_read(channel, &mut buffer, &mut [], 0) {
@@ -160,18 +224,20 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
             gem.send(&arp)?;
         }
         gem.reap()?;
-        for _ in 0..16 {
-            if endpoint.is_some() && received.len() == 32 {
+        let mut moved = false;
+        for _ in 0..RX_BATCH {
+            if endpoint.is_some() && received.len() == QUEUE {
                 break;
             }
             let Some(n) = gem.receive(&mut frame)? else {
                 break;
             };
+            moved = true;
             if endpoint.is_some() {
                 received.push_back(encode(Packet::Frame(&frame[..n])).unwrap());
             } else if let Some(ip) = ip {
                 if let Some(n) = diagnostic::reply(&mut frame[..n], gem.identity.mac, ip) {
-                    if outgoing.len() < 32 {
+                    if outgoing.len() < QUEUE {
                         outgoing.push_back(frame[..n].to_vec());
                     }
                 }
@@ -181,12 +247,20 @@ fn run(gem: &mut Gem<Native>, boot: &Bootstrap) -> Result<(), rv_net::Error> {
             match gem.send(frame) {
                 Ok(()) => {
                     outgoing.pop_front();
+                    moved = true;
                 }
                 Err(rv_net::Error::QueueFull) => break,
                 Err(e) => return Err(e),
             }
         }
-        thread::sleep(Duration::from_nanos(1_000_000));
+        if moved {
+            sys::yield_now();
+        } else {
+            // Queues that are waiting on something else get looked at again soon. The ring has interrupts.
+            let soon = !received.is_empty() || !outgoing.is_empty() || gem.pending_transmit() != 0;
+            let deadline = if soon { sys::after_ms(1) } else { next_link };
+            wake.wait(deadline.min(until)).map_err(|_| rv_net::Error::DmaFault)?;
+        }
     }
     // Bounded completion before halt makes a diagnostic TX count meaningful.
     let end = sys::after_ms(250);

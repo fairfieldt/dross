@@ -8,6 +8,7 @@ fn connection(id: Client) -> Connection {
         channel: Handle(0),
         pending: VecDeque::new(),
         held: Vec::new(),
+        sent_mark: 0,
         pointer_down: false,
         dropped: 0,
         surfaces: Vec::new(),
@@ -250,13 +251,14 @@ fn a_slow_client_holds_only_the_latest_position_and_stays_connected() {
     // Far more than the client queue and the channel hold together.
     for x in 0..2000 {
         queue_with(&mut clients, vec![pointer(1, 7, x, false)], &mut send);
-        release_held(&mut clients[0], &mut |_| 1, &mut send);
+        release_held(&mut clients[0], &mut |_| (0, 1), &mut send);
     }
     assert!(!clients[0].dead);
     assert_eq!(clients[0].held.len(), 1);
-    release_held(&mut clients[0], &mut |_| 0, &mut send);
+    release_held(&mut clients[0], &mut |_| (u32::MAX / 2, 0), &mut send);
     assert!(clients[0].held.is_empty());
-    assert_eq!(sent, [Input::Pointer { x: 1999, y: 0, down: false }]);
+    // The first went out at once, and nothing since has until the client read it.
+    assert_eq!(sent, [Input::Pointer { x: 0, y: 0, down: false }, Input::Pointer { x: 1999, y: 0, down: false }]);
 }
 #[test]
 fn presses_and_other_input_keep_their_order_past_held_motion() {
@@ -272,7 +274,7 @@ fn presses_and_other_input_keep_their_order_past_held_motion() {
     queue_with(&mut clients, vec![pointer(1, 7, 1, false), pointer(1, 7, 2, false)], &mut send);
     queue_with(&mut clients, vec![pointer(1, 7, 3, true), key, pointer(1, 7, 4, true), pointer(1, 7, 5, false)], &mut send);
     flush_with(&mut clients[0], &mut send);
-    release_held(&mut clients[0], &mut |_| 0, &mut send);
+    release_held(&mut clients[0], &mut |_| (u32::MAX / 2, 0), &mut send);
     // The press and release carry their positions; motion before each of them has nothing left to say.
     assert_eq!(sent, [
         Input::Pointer { x: 3, y: 0, down: true },
@@ -290,13 +292,15 @@ fn each_window_of_a_client_keeps_its_own_latest_position() {
         Ok(())
     };
     queue_with(&mut clients, vec![pointer(1, 7, 1, false), pointer(1, 8, 2, false), pointer(1, 7, 3, false)], &mut send);
-    release_held(&mut clients[0], &mut |_| 0, &mut send);
-    release_held(&mut clients[0], &mut |_| 0, &mut send);
+    release_held(&mut clients[0], &mut |_| (u32::MAX / 2, 0), &mut send);
+    release_held(&mut clients[0], &mut |_| (u32::MAX / 2, 0), &mut send);
     assert_eq!(sent, [Input::Pointer { x: 3, y: 0, down: false }, Input::Pointer { x: 2, y: 0, down: false }]);
 }
 #[test]
 fn gamepad_keyboard_state_and_focus_keep_only_their_latest() {
     let mut clients = vec![connection(1)];
+    // It hasn't read something sent earlier.
+    clients[0].sent_mark = 1;
     let mut sent = Vec::new();
     let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
         sent.push(Packet::decode(bytes).unwrap().message);
@@ -311,9 +315,9 @@ fn gamepad_keyboard_state_and_focus_keep_only_their_latest() {
     queue_with(&mut clients, out, &mut send);
     assert!(!clients[0].dead);
     assert!(clients[0].pending.is_empty());
-    release_held(&mut clients[0], &mut |_| 1, &mut send);
+    release_held(&mut clients[0], &mut |_| (0, 1), &mut send);
     assert_eq!(clients[0].held.len(), 3);
-    release_held(&mut clients[0], &mut |_| 0, &mut send);
+    release_held(&mut clients[0], &mut |_| (u32::MAX / 2, 0), &mut send);
     drop(send);
     assert_eq!(sent, [
         Message::Input(Input::Gamepad { buttons: 999, axes: [0; 6] }),
@@ -374,7 +378,7 @@ fn stalled_then_resumed(before: Vec<Delivery>, during: Vec<Delivery>) -> (bool, 
     assert!(clients[0].dropped > 0);
     reading.set(true);
     flush_with(&mut clients[0], &mut send);
-    release_held(&mut clients[0], &mut |_| 0, &mut send);
+    release_held(&mut clients[0], &mut |_| (u32::MAX / 2, 0), &mut send);
     assert!(clients[0].held.is_empty());
     believed(&sent)
 }
@@ -407,4 +411,21 @@ fn a_button_still_down_past_the_limit_is_seen_down() {
         pointer(1, 7, 3, true),
     ]);
     assert!(state.0);
+}
+#[test]
+fn a_client_with_a_frame_done_always_unread_still_hears_the_pointer() {
+    // As a client presenting all the time looks: it reads steadily, and one message always waits.
+    let mut clients = vec![connection(1)];
+    let mut sent = Vec::new();
+    let mut send = |_: Handle, bytes: &[u8], _: &[Handle]| {
+        sent.push(sent_input(bytes));
+        Ok(())
+    };
+    let mut read = 0;
+    for x in 0..50 {
+        queue_with(&mut clients, vec![pointer(1, 7, x, false)], &mut send);
+        release_held(&mut clients[0], &mut |_| (read, 1), &mut send);
+        read += 2;
+    }
+    assert!(sent.len() >= 49, "only {} positions sent", sent.len());
 }

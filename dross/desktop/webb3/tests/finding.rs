@@ -204,8 +204,8 @@ fn a_failed_search_can_be_tried_again() {
     app.go(&mut ui, Route::Search("needle".into()));
     pump(&mut ui, &mut app);
     app.news(&mut ui, News::ApiFailed { call: Api::Search("needle".into()), status: None, why: "no".into() });
-    assert_eq!(names(&mut ui, &app), ["Couldn't search.", "Try again"]);
-    let at = 1;
+    assert_eq!(names(&mut ui, &app), ["Couldn't search.", "no", "Try again"]);
+    let at = 2;
     ui.invoke(app.list().into(), Action::Choose(at));
     let requests = pump(&mut ui, &mut app);
     assert_eq!(searches(&requests), ["needle"]);
@@ -1223,7 +1223,7 @@ fn a_complete_that_fails_says_so() {
     menu_on(&mut ui, &mut app, "First note");
     menu_choose(&mut ui, &mut app, "Complete");
     app.news(&mut ui, News::ApiFailed { call: Api::AnswerInbox { id: "m1".into(), body: json!({"action": "dismiss"}) }, status: None, why: "no".into() });
-    assert!(has_label(&mut ui, "Couldn't complete the item."));
+    assert!(has_label(&mut ui, "Couldn't complete the item. no"));
 }
 
 #[test]
@@ -1431,7 +1431,7 @@ fn a_reply_that_fails_keeps_its_words_and_says_so() {
     let call = Api::PostBoard { to: vec![], subject: "Deploy notes".into(), body: "My answer".into(), reply_to: Some("p1".into()) };
     app.news(&mut ui, News::ApiFailed { call, status: Some(500), why: "no".into() });
     assert_eq!(field(&mut ui, "Reply").value, "My answer");
-    assert!(has_label(&mut ui, "Couldn't post. Try again."));
+    assert!(has_label(&mut ui, "Couldn't post. Try again. no"));
     assert!(button_named(&mut ui, "Post").unwrap().enabled);
 }
 
@@ -1467,7 +1467,7 @@ fn a_new_post_says_where_it_goes_and_needs_something_to_say() {
     assert!(ui.dialog_window().is_some(), "until it has gone");
     app.news(&mut ui, News::ApiFailed { call: call.clone(), status: None, why: "no".into() });
     pump(&mut ui, &mut app);
-    assert!(ui.dialog_window().unwrap().find(Role::Label, "Couldn't post. Try again.").is_some());
+    assert!(ui.dialog_window().unwrap().find(Role::Label, "Couldn't post. Try again. no").is_some());
     app.news(&mut ui, News::Answer(Answer::Done(call)));
     let requests = pump(&mut ui, &mut app);
     assert!(ui.dialog_window().is_none());

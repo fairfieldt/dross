@@ -1,7 +1,7 @@
 //! The board: posts between tasks and the user, with a reply box and a way to start one. PARITY.md section 2.10. It has no
 //! place in the sidebar, as in the Windows client: a link leads here.
 use alloc::{string::{String, ToString}, vec, vec::Vec};
-use super::{QUIET, Shared, list::Row as ListEntry, truncated};
+use super::{QUIET, Shared, failed_words, list::Row as ListEntry, truncated};
 use crate::{
     api::BoardPost,
     endpoints::{Answer, Api},
@@ -13,7 +13,7 @@ use crate::{
 use oscar_text::{Truncate, clean};
 use oscar_ui::{
     Answer as Said, Backend, Dialog, Event, Id, Key, OpenDialog, Ui,
-    widgets::{Activated, Block, Button, Column, Document, Frame, Label, Row, Scroll, Section, Stack, TextArea},
+    widgets::{Activated, Block, Button, Column, Document, Frame, Label, ListRow, Row, Scroll, Section, Stack, TextArea},
 };
 
 const MAX_POST: usize = 64 << 10;
@@ -38,6 +38,8 @@ pub(super) struct Board {
     post: Id<Button>,
     list: Vec<BoardPost>,
     loaded: bool,
+    /// Why the list couldn't be had, if it couldn't.
+    failed: Option<String>,
     /// A list is on its way, and whether another is wanted after it.
     loading: bool,
     again: bool,
@@ -76,7 +78,7 @@ impl Board {
         let reply = ui.add(page, TextArea::lines(2, 6).label(m::board_reply()).placeholder(m::board_reply()).max_bytes(MAX_POST));
         let buttons = ui.add(page, Row::new().gap(4));
         let post = ui.add(buttons, Button::new(m::board_post()));
-        Self { tools, new, title, words, scroll, reply, post, list: Vec::new(), loaded: false, loading: false, again: false, showing: false, open: None, thread: Vec::new(), replying: None, asking: None }
+        Self { tools, new, title, words, scroll, reply, post, list: Vec::new(), loaded: false, failed: None, loading: false, again: false, showing: false, open: None, thread: Vec::new(), replying: None, asking: None }
     }
 
     fn load(&mut self, shared: &mut Shared) {
@@ -224,6 +226,7 @@ impl Board {
             News::Answer(Answer::Board(posts)) => {
                 self.loading = false;
                 self.loaded = true;
+                self.failed = None;
                 self.list = posts.clone();
                 shared.list_stale = true;
                 if core::mem::take(&mut self.again) {
@@ -232,24 +235,27 @@ impl Board {
                 let subject = self.subject();
                 ui.update(self.title, |title, _| title.set_plain(subject));
             }
-            News::ApiFailed { call: Api::Board(_), .. } => {
+            News::ApiFailed { call: Api::Board(_), why, .. } => {
                 self.loading = false;
                 self.again = false;
-                shared.say(ui, m::board_load_failed());
+                self.failed = Some(why.clone());
+                shared.list_stale = true;
+                shared.say_failed(ui, m::board_load_failed(), why);
             }
             News::Answer(Answer::BoardThread { id, posts }) if self.open.as_ref() == Some(id) => {
                 self.thread = posts.clone();
                 self.render(ui, shared);
             }
-            News::ApiFailed { call: Api::BoardThread(id), .. } if self.open.as_ref() == Some(id) => shared.say(ui, m::board_load_failed()),
+            News::ApiFailed { call: Api::BoardThread(id), why, .. } if self.open.as_ref() == Some(id) => shared.say_failed(ui, m::board_load_failed(), why),
             News::Answer(Answer::Done(Api::PostBoard { body, reply_to, .. })) => self.posted(ui, shared, body, reply_to.as_deref()),
-            News::ApiFailed { call: Api::PostBoard { reply_to, .. }, .. } => {
+            News::ApiFailed { call: Api::PostBoard { reply_to, .. }, why, .. } => {
                 if reply_to.is_some() {
                     self.replying = None;
                     self.update_post(ui);
-                    shared.say(ui, m::board_post_failed());
+                    shared.say_failed(ui, m::board_post_failed(), why);
                 } else if let Some(asking) = &self.asking {
-                    ui.update(asking.failed, |label, _| label.set_message(m::board_post_failed()));
+                    let words = failed_words(ui, m::board_post_failed(), why);
+                    ui.update(asking.failed, |label, _| label.set_plain(words));
                 }
             }
             _ => {}
@@ -280,6 +286,9 @@ impl Board {
     /// The posts, or what to say if there are none.
     pub(super) fn rows<B: Backend>(&self, ui: &Ui<B>, shared: &Shared) -> Vec<ListEntry> {
         if self.list.is_empty() {
+            if let Some(why) = self.failed.as_ref().filter(|why| !why.is_empty()) {
+                return vec![ListEntry::of(ListRow::message("failed why", why.clone()).title_lines(3), None)];
+            }
             return if self.loaded { vec![ListEntry::message(ui.intl().format(&m::board_empty()))] } else { Vec::new() };
         }
         let rows = self.list.iter().map(|post| {

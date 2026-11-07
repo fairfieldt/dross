@@ -1,5 +1,5 @@
-//! SD SPI protocol. Every command/data/busy wait has one absolute deadline;
-//! single-block commands avoid open-ended multiblock state on failure.
+//! SD SPI protocol. Every command/data/busy wait has one absolute deadline, and
+//! a multiblock transfer is always ended, under that deadline, before it returns.
 //! Register definitions: FU740-C000 manual chapter 19. Protocol references:
 //! https://www.sdcard.org/downloads/pls/ and Linux drivers/mmc/host/mmc_spi.c.
 
@@ -7,12 +7,23 @@
 pub enum Error { Timeout, Controller, Response(u8), Data(u8), Crc, Unsupported, Bounds, ReadOnly, Faulted }
 pub type Result<T> = core::result::Result<T, Error>;
 pub const BLOCK_SIZE: usize = 512;
+use crate::{block::{self, Device}, gpt::{self, Boundary}};
 /// The bus owns its mapping and has no outstanding DMA. exchange returns only
 /// once the byte has left the controller and its matching RX byte is consumed.
 pub trait Bus {
     fn deadline(&self, ms: u64) -> u64;
     fn expired(&self, deadline: u64) -> bool;
     fn exchange(&mut self, value: u8, deadline: u64) -> Result<u8>;
+    /// Clock `data` out, discarding what comes back. Controllers with a FIFO override these two.
+    fn send(&mut self, data: &[u8], deadline: u64) -> Result<()> {
+        for &v in data { if self.expired(deadline) { return Err(Error::Timeout); } self.exchange(v, deadline)?; }
+        Ok(())
+    }
+    /// Clock idle bytes out, keeping what comes back.
+    fn receive(&mut self, out: &mut [u8], deadline: u64) -> Result<()> {
+        for v in out { if self.expired(deadline) { return Err(Error::Timeout); } *v = self.exchange(0xff, deadline)?; }
+        Ok(())
+    }
     fn select(&mut self, selected: bool);
     fn clock(&mut self, hz: u32) -> Result<()>;
     /// Disable interrupts, deselect, and drain bounded controller work.
@@ -23,13 +34,14 @@ pub struct Card<B: Bus> {
     bus: B,
     blocks: u64,
     high_capacity: bool,
+    boundary: Option<Boundary>,
     writes: Option<(u64, u64)>,
     faulted: bool,
     stopped: bool,
 }
 impl<B: Bus> Card<B> {
     pub fn initialize(bus: B) -> Result<Self> {
-        let mut c = Self { bus, blocks: 0, high_capacity: false, writes: None, faulted: false, stopped: false };
+        let mut c = Self { bus, blocks: 0, high_capacity: false, boundary: None, writes: None, faulted: false, stopped: false };
         c.init()?;
         Ok(c)
     }
@@ -82,10 +94,26 @@ impl<B: Bus> Card<B> {
         Ok(())
     }
     pub fn blocks(&self) -> u64 { self.blocks }
-    /// Explicitly restrict writes to a physical disposable range. Firmware media
-    /// stays read-only unless its caller deliberately supplies such a range.
+    /// Read the partition table and fix the firmware boundary. Until this has
+    /// proved where the firmware is, no write can be enabled.
+    pub fn load_table(&mut self) -> Result<gpt::Table> {
+        let mut header = [0; BLOCK_SIZE];
+        self.read(1, &mut header)?;
+        let mut entries = [0; (gpt::TABLE_BLOCKS as usize - 2) * BLOCK_SIZE];
+        for (i, block) in entries.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+            self.read(2 + i as u64, block)?;
+        }
+        let table = gpt::parse(&header, &entries, self.blocks)?;
+        self.boundary = Some(gpt::boundary(&table)?);
+        Ok(table)
+    }
+    pub fn boundary(&self) -> Option<Boundary> { self.boundary }
+    /// Explicitly restrict writes to a physical disposable range. The card stays
+    /// read-only unless its caller supplies a range wholly above the firmware.
     pub fn allow_writes(&mut self, start: u64, count: u64) -> Result<()> {
         if count == 0 || start.checked_add(count).is_none_or(|e| e > self.blocks) { return Err(Error::Bounds); }
+        let boundary = self.boundary.ok_or(Error::ReadOnly)?;
+        if !boundary.allows(start, count) { return Err(Error::ReadOnly); }
         self.writes = Some((start, count));
         Ok(())
     }
@@ -101,29 +129,99 @@ impl<B: Bus> Card<B> {
         if r.is_err() { self.faulted = true; }
         r
     }
+    /// The whole span, before any traffic. The firmware boundary outranks any range.
+    fn writable(&self, lba: u64, blocks: u64) -> Result<()> {
+        let (start, count) = self.writes.ok_or(Error::ReadOnly)?;
+        let end = lba.checked_add(blocks).ok_or(Error::Bounds)?;
+        if lba < start || end > start + count { return Err(Error::ReadOnly); }
+        if !self.boundary.is_some_and(|b| b.allows(lba, blocks)) { return Err(Error::ReadOnly); }
+        Ok(())
+    }
+    /// One CMD18, ended with CMD12 even after a failure. The deadline covers the
+    /// card's read timeout for every block; any error faults the card.
+    pub fn read_many(&mut self, lba: u64, out: &mut [u8]) -> Result<()> {
+        let blocks = (out.len() / BLOCK_SIZE) as u64;
+        if out.is_empty() || !out.len().is_multiple_of(BLOCK_SIZE) || lba.checked_add(blocks).is_none_or(|e| e > self.blocks) { return Err(Error::Bounds); }
+        let arg = self.address(lba)?;
+        let end = self.bus.deadline(1000 + 100 * blocks);
+        let r = self.transaction(18, arg, end, |c, r, end| {
+            Self::ok(r)?;
+            let mut result = Ok(());
+            for block in out.chunks_exact_mut(BLOCK_SIZE) {
+                result = c.data(block, end);
+                if result.is_err() { break; }
+            }
+            let stop = c.stop_read(end);
+            result.and(stop)
+        });
+        if r.is_err() { self.faulted = true; }
+        r
+    }
+    fn stop_read(&mut self, end: u64) -> Result<()> {
+        let mut packet = [0x40 | 12, 0, 0, 0, 0, 0];
+        packet[5] = crc7(&packet[..5]);
+        self.bus.send(&packet, end)?;
+        self.byte(0xff, end)?; // stuff byte
+        let mut response = None;
+        for _ in 0..16 {
+            let v = self.byte(0xff, end)?;
+            if v & 0x80 == 0 { response = Some(v); break; }
+        }
+        Self::ok(response.ok_or(Error::Timeout)?)?;
+        self.ready(end)
+    }
+    /// One CMD25: every block's data response and busy is checked, then the stop
+    /// token and CMD13. Bytes past a failure are uncertain, so any error faults
+    /// the card and nothing retries. The deadline covers the SDXC busy limit of
+    /// 500 ms per block.
+    pub fn write_many(&mut self, lba: u64, data: &[u8]) -> Result<()> {
+        let blocks = (data.len() / BLOCK_SIZE) as u64;
+        if data.is_empty() || !data.len().is_multiple_of(BLOCK_SIZE) || lba.checked_add(blocks).is_none_or(|e| e > self.blocks) { return Err(Error::Bounds); }
+        let arg = self.address(lba)?;
+        self.writable(lba, blocks)?;
+        let end = self.bus.deadline(1000 + 500 * blocks);
+        let r = self.transaction(25, arg, end, |c, r, end| {
+            Self::ok(r)?;
+            c.byte(0xff, end)?;
+            let mut result = Ok(());
+            for block in data.chunks_exact(BLOCK_SIZE) {
+                result = c.block(0xfc, block, end);
+                if result.is_err() { break; }
+            }
+            // The token ends the transfer after a failure too; its own wait is still bounded.
+            c.byte(0xfd, end)?;
+            c.byte(0xff, end)?;
+            let stop = c.ready(end);
+            result.and(stop)
+        }).and_then(|()| self.status(end));
+        if r.is_err() { self.faulted = true; }
+        r
+    }
+    fn block(&mut self, token: u8, block: &[u8], end: u64) -> Result<()> {
+        self.byte(token, end)?;
+        self.bus.send(block, end)?;
+        self.bus.send(&crc16(block).to_be_bytes(), end)?;
+        let response = self.byte(0xff, end)?;
+        if response & 0x1f != 5 { return Err(Error::Data(response)); }
+        self.ready(end)
+    }
+    /// CMD13's second status byte catches programming/write protection errors.
+    fn status(&mut self, end: u64) -> Result<()> {
+        self.transaction(13, 0, end, |c, r, end| {
+            Self::ok(r)?;
+            let status = c.byte(0xff, end)?;
+            if status == 0 { Ok(()) } else { Err(Error::Data(status)) }
+        })
+    }
     pub fn write(&mut self, lba: u64, data: &[u8; BLOCK_SIZE]) -> Result<()> {
         let arg = self.address(lba)?;
-        let (start, count) = self.writes.ok_or(Error::ReadOnly)?;
-        if lba < start || lba - start >= count { return Err(Error::ReadOnly); }
+        self.writable(lba, 1)?;
         let end = self.bus.deadline(3000);
         let r = self.transaction(24, arg, end, |c, r, end| {
             Self::ok(r)?;
             c.byte(0xff, end)?;
-            c.byte(0xfe, end)?;
-            for &v in data { c.byte(v, end)?; }
-            for v in crc16(data).to_be_bytes() { c.byte(v, end)?; }
-            let token = c.byte(0xff, end)?;
-            if token & 0x1f != 5 { return Err(Error::Data(token)); }
-            c.ready(end)?;
-            Ok(())
-        }).and_then(|()| {
-            // CMD13's second status byte catches programming/write protection errors.
-            self.transaction(13, 0, end, |c, r, end| {
-                Self::ok(r)?;
-                let status = c.byte(0xff, end)?;
-                if status == 0 { Ok(()) } else { Err(Error::Data(status)) }
-            })
-        });
+            c.block(0xfe, data, end)
+        }).and_then(|()| self.status(end));
         if r.is_err() { self.faulted = true; }
         r
     }
@@ -132,11 +230,7 @@ impl<B: Bus> Card<B> {
     pub fn flush(&mut self) -> Result<()> {
         if self.faulted || self.stopped { return Err(Error::Faulted); }
         let end = self.bus.deadline(3000);
-        let r = self.transaction(13, 0, end, |c, r, end| {
-            Self::ok(r)?;
-            let status = c.byte(0xff, end)?;
-            if status == 0 { Ok(()) } else { Err(Error::Data(status)) }
-        });
+        let r = self.status(end);
         if r.is_err() { self.faulted = true; }
         r
     }
@@ -150,10 +244,7 @@ impl<B: Bus> Card<B> {
         if self.bus.expired(end) { return Err(Error::Timeout); }
         self.bus.exchange(value, end)
     }
-    fn receive(&mut self, data: &mut [u8], end: u64) -> Result<()> {
-        for v in data { *v = self.byte(0xff, end)?; }
-        Ok(())
-    }
+    fn receive(&mut self, data: &mut [u8], end: u64) -> Result<()> { self.bus.receive(data, end) }
     fn ready(&mut self, end: u64) -> Result<()> {
         loop { if self.byte(0xff, end)? == 0xff { return Ok(()); } }
     }
@@ -187,6 +278,18 @@ impl<B: Bus> Card<B> {
         let cleanup = self.bus.exchange(0xff, tail);
         match (result, cleanup) { (Ok(v), Ok(_)) => Ok(v), (Err(e), _) | (_, Err(e)) => Err(e) }
     }
+}
+impl<B: Bus> Device for Card<B> {
+    fn blocks(&self) -> u64 { self.blocks }
+    fn read(&mut self, lba: u64, out: &mut [u8]) -> core::result::Result<(), block::Error> {
+        if let Ok(b) = <&mut [u8; BLOCK_SIZE]>::try_from(&mut *out) { return Ok(Card::read(self, lba, b)?); }
+        Ok(self.read_many(lba, out)?)
+    }
+    fn write(&mut self, lba: u64, data: &[u8]) -> core::result::Result<(), block::Error> {
+        if let Ok(b) = <&[u8; BLOCK_SIZE]>::try_from(data) { return Ok(Card::write(self, lba, b)?); }
+        Ok(self.write_many(lba, data)?)
+    }
+    fn flush(&mut self) -> core::result::Result<(), block::Error> { Ok(Card::flush(self)?) }
 }
 impl<B: Bus> Drop for Card<B> { fn drop(&mut self) { let _ = self.stop(); } }
 
@@ -309,6 +412,9 @@ mod tests {
         let (mut card, state) = initialized();
         let before = state.borrow().count;
         assert_eq!(card.write(1, &[0; 512]), Err(Error::ReadOnly));
+        // No table read yet, so no range can be enabled at all.
+        assert_eq!(card.allow_writes(10, 2), Err(Error::ReadOnly));
+        card.boundary = Some(Boundary { floor: 10, ceiling: 1000 });
         assert_eq!(card.allow_writes(u64::MAX, 2), Err(Error::Bounds));
         assert_eq!(card.allow_writes(10, 0), Err(Error::Bounds));
         card.allow_writes(10, 2).unwrap();
@@ -329,6 +435,46 @@ mod tests {
         assert_eq!(before, state.borrow().count); assert!(!state.borrow().selected);
         drop(card); assert!(state.borrow().stopped);
     }
+    fn queue_read(s: &mut State, lba: u32, data: &[u8; 512]) {
+        let mut body = Vec::from([0xfe]); body.extend_from_slice(data); body.extend_from_slice(&crc16(data).to_be_bytes());
+        command(s, 17, lba, 0, &body);
+    }
+    #[test]
+    fn firmware_blocks_are_refused_before_any_card_traffic() {
+        // Stock Unmatched layout within this mock's 1,048,576 blocks.
+        let parts = [(34, 2081), (2082, 10273), (16384, 282623), (286720, 900000)];
+        let (header, entries) = gpt::tests::table(1_048_576, &parts);
+        let (mut card, state) = initialized();
+        {
+            let mut s = state.borrow_mut();
+            queue_read(&mut s, 1, &header);
+            for (i, b) in entries.as_chunks::<512>().0.iter().enumerate() { queue_read(&mut s, 2 + i as u32, b); }
+        }
+        card.load_table().unwrap();
+        let before = state.borrow().count;
+        for (first, count) in [(0, 1), (1, 33), (34, 2048), (2082, 8192), (16384, 266240), (282623, 2), (1_048_576 - 33, 33)] {
+            assert_eq!(card.allow_writes(first, count), Err(Error::ReadOnly), "{first}");
+        }
+        // A permitted range cannot be stretched to reach firmware.
+        card.allow_writes(300_000, 10).unwrap();
+        for lba in [0, 34, 2082, 16384, 282623, 299_999, 300_010, 1_048_576 - 1] {
+            assert_eq!(card.write(lba, &[0; 512]), Err(Error::ReadOnly), "{lba}");
+        }
+        assert_eq!(before, state.borrow().count);
+        assert!(!card.faulted);
+    }
+    #[test]
+    fn a_table_that_fails_to_load_leaves_the_card_read_only() {
+        let (header, entries) = gpt::tests::table(1_048_576, &[(34, 2081)]); // no `mmc 0:3`
+        let (mut card, state) = initialized();
+        {
+            let mut s = state.borrow_mut();
+            queue_read(&mut s, 1, &header);
+            for (i, b) in entries.as_chunks::<512>().0.iter().enumerate() { queue_read(&mut s, 2 + i as u32, b); }
+        }
+        assert_eq!(card.load_table(), Err(Error::Unsupported));
+        assert_eq!(card.allow_writes(300_000, 1), Err(Error::ReadOnly));
+    }
     #[test]
     fn absent_response_and_data_token_are_bounded() {
         let (mut card, state) = initialized();
@@ -344,7 +490,9 @@ mod tests {
     }
     #[test]
     fn single_block_write_waits_busy_and_checks_status() {
-        let (mut card, state) = initialized(); card.allow_writes(200, 1).unwrap();
+        let (mut card, state) = initialized();
+        card.boundary = Some(Boundary { floor: 200, ceiling: 1000 });
+        card.allow_writes(200, 1).unwrap();
         let mut s = state.borrow_mut();
         // Remove command's final idle byte so we can append the data-out phase.
         command(&mut s, 24, 200, 0, &[]); s.script.pop_back();
@@ -355,5 +503,101 @@ mod tests {
         command(&mut s, 13, 0, 0, &[0]); drop(s);
         card.write(200, &[0xa5; 512]).unwrap();
         assert!(state.borrow().script.is_empty()); assert!(!state.borrow().selected);
+    }
+    fn write_prefix(s: &mut State, lba: u32, blocks: &[(u8, u8)]) {
+        command(s, 25, lba, 0, &[]); s.script.pop_back();
+        s.script.push_back((0xff, 0xff));
+        for &(fill, response) in blocks {
+            s.script.push_back((0xfc, 0xff));
+            for _ in 0..512 { s.script.push_back((fill, 0xff)); }
+            for v in crc16(&[fill; 512]).to_be_bytes() { s.script.push_back((v, 0xff)); }
+            s.script.push_back((0xff, response));
+            if response & 0x1f == 5 { s.script.push_back((0xff, 0)); s.script.push_back((0xff, 0xff)); }
+        }
+        s.script.push_back((0xfd, 0xff));
+        s.script.push_back((0xff, 0xff));
+        s.script.push_back((0xff, 0));
+        s.script.push_back((0xff, 0xff));
+    }
+    fn writable_card() -> (Card<Mock>, Rc<RefCell<State>>) {
+        let (mut card, state) = initialized();
+        card.boundary = Some(Boundary { floor: 200, ceiling: 1000 });
+        card.allow_writes(200, 10).unwrap();
+        (card, state)
+    }
+    #[test]
+    fn multiblock_write_checks_each_block_stops_and_checks_status() {
+        let (mut card, state) = writable_card();
+        {
+            let mut s = state.borrow_mut();
+            write_prefix(&mut s, 200, &[(1, 5), (2, 5)]);
+            s.script.push_back((0xff, 0xff));
+            command(&mut s, 13, 0, 0, &[0]);
+        }
+        let mut data = [1u8; 1024]; data[512..].fill(2);
+        card.write_many(200, &data).unwrap();
+        assert!(state.borrow().script.is_empty()); assert!(!state.borrow().selected);
+    }
+    #[test]
+    fn multiblock_write_rejection_stops_and_faults_without_retry() {
+        let (mut card, state) = writable_card();
+        { let mut s = state.borrow_mut(); write_prefix(&mut s, 200, &[(1, 5), (2, 0x0b)]); s.script.push_back((0xff, 0xff)); }
+        let mut data = [1u8; 1536]; data[512..].fill(2);
+        assert_eq!(card.write_many(200, &data), Err(Error::Data(0x0b)));
+        assert!(state.borrow().script.is_empty());
+        let before = state.borrow().count;
+        assert_eq!(card.write_many(200, &data), Err(Error::Faulted));
+        assert_eq!(before, state.borrow().count);
+    }
+    #[test]
+    fn multiblock_write_span_is_refused_whole_before_traffic() {
+        let (mut card, state) = writable_card();
+        let before = state.borrow().count;
+        assert_eq!(card.write_many(199, &[0; 1024]), Err(Error::ReadOnly)); // begins below the range
+        assert_eq!(card.write_many(209, &[0; 1024]), Err(Error::ReadOnly)); // runs past it
+        assert_eq!(card.write_many(200, &[0; 100]), Err(Error::Bounds));
+        assert_eq!(card.write_many(card.blocks(), &[0; 512]), Err(Error::Bounds));
+        assert_eq!(before, state.borrow().count); assert!(!card.faulted);
+    }
+    fn read_body(fill: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for &f in fill {
+            body.push(0xfe); body.extend_from_slice(&[f; 512]); body.extend_from_slice(&crc16(&[f; 512]).to_be_bytes());
+        }
+        body
+    }
+    fn stop_script(s: &mut State) {
+        let mut p = [0x4c, 0, 0, 0, 0, 0]; p[5] = crc7(&p[..5]);
+        for v in p { s.script.push_back((v, 0xff)); }
+        s.script.push_back((0xff, 0xff));
+        s.script.push_back((0xff, 0));
+        s.script.push_back((0xff, 0));
+        s.script.push_back((0xff, 0xff));
+    }
+    #[test]
+    fn multiblock_read_checks_every_crc_and_ends_with_cmd12() {
+        let (mut card, state) = initialized();
+        {
+            let mut s = state.borrow_mut();
+            command(&mut s, 18, 7, 0, &read_body(&[3, 4])); s.script.pop_back();
+            stop_script(&mut s);
+            s.script.push_back((0xff, 0xff));
+        }
+        let mut out = [0; 1024];
+        card.read_many(7, &mut out).unwrap();
+        assert_eq!(out[0], 3); assert_eq!(out[1023], 4);
+        assert!(state.borrow().script.is_empty()); assert!(!state.borrow().selected);
+        // A bad CRC on the last block still stops the transfer, and faults.
+        let (mut card, state) = initialized();
+        {
+            let mut s = state.borrow_mut();
+            let mut body = read_body(&[3, 4]); let n = body.len(); body[n - 1] ^= 1;
+            command(&mut s, 18, 7, 0, &body); s.script.pop_back();
+            stop_script(&mut s);
+            s.script.push_back((0xff, 0xff));
+        }
+        assert_eq!(card.read_many(7, &mut out), Err(Error::Crc));
+        assert!(state.borrow().script.is_empty());
+        assert_eq!(card.read_many(7, &mut out), Err(Error::Faulted));
     }
 }

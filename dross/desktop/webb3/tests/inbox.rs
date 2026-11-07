@@ -4,14 +4,14 @@ use oscar_intl::Intl;
 use oscar_text::TextSystem;
 use oscar_ui::{Action, Event, Headless, Id, Info, Input, Item, Key, Mods, Role, Ui, UiOptions, widgets::{List, ListRow, Mark, Picture, RowKind}};
 use oscar_webb3::{
-    App, HEIGHT, News, Request, WIDTH,
+    App, Disk, HEIGHT, News, Request, Store, WIDTH,
     api::{InboxItem, InboxPage, Machine, Permission, ProposalRun, Session, TodoItem, TodoList},
     endpoints::{Answer, Api, RunTarget},
     route::Route,
     rules::{self, InboxKind, Outcome, Told},
 };
 use serde_json::{Value, json};
-use std::{cell::Cell, fs, path::Path, sync::Arc};
+use std::{cell::{Cell, RefCell}, collections::BTreeMap, fs, path::Path, rc::Rc, sync::Arc};
 
 const NOW: i64 = 1_800_000_000_000;
 
@@ -639,7 +639,7 @@ fn history_that_cannot_load_says_so() {
     toggle_history(&mut ui, &app);
     pump(&mut ui, &mut app);
     app.news(&mut ui, News::ApiFailed { call: Api::ClosedInbox { before: None, limit: 30 }, status: None, why: "no".into() });
-    assert!(has_label(&mut ui, "Couldn't load history."));
+    assert!(has_label(&mut ui, "Couldn't load history. no"));
 }
 
 #[test]
@@ -1214,16 +1214,6 @@ fn allowing_needs_a_permissions_questions_answered_and_denying_does_not() {
 }
 
 #[test]
-fn a_permission_answered_elsewhere_closes() {
-    let (mut ui, mut app) = inbox_with(vec![], vec![permission()]);
-    choose_row(&mut ui, &app, "p:perm");
-    pump(&mut ui, &mut app);
-    app.news(&mut ui, lists(vec![], vec![]));
-    pump(&mut ui, &mut app);
-    assert_eq!(app.route(), &Route::Inbox(None));
-}
-
-#[test]
 fn a_permission_refused_says_why_and_looks_again() {
     let (mut ui, mut app) = inbox_with(vec![], vec![permission()]);
     choose_row(&mut ui, &app, "p:perm");
@@ -1234,11 +1224,11 @@ fn a_permission_refused_says_why_and_looks_again() {
     let requests = pump(&mut ui, &mut app);
     assert!(has_label(&mut ui, "already allowed"));
     assert!(asked(&requests, &Api::Inbox), "{requests:?}");
-    // When it's gone, the words stay in the window's status line.
+    // When it's gone, the page stays and goes on saying so.
     app.news(&mut ui, News::Answer(Answer::Inbox(vec![])));
     app.news(&mut ui, News::Answer(Answer::Permissions(vec![])));
     pump(&mut ui, &mut app);
-    assert_eq!(app.route(), &Route::Inbox(None));
+    assert_eq!(app.route(), &Route::Permission("perm".into()));
     assert!(has_label(&mut ui, "already allowed"));
 }
 
@@ -1568,13 +1558,404 @@ fn half_an_answer_comes_back_with_its_item() {
     assert!(has_button(&mut ui, "Send reply"));
 }
 
+const CLOSED_NOW: &str = "This was closed. It can't be answered now.";
+
+/// The task the fixtures are from, which can be sent messages.
+fn their_task() -> Value {
+    with(task("t1", 12, "Ship the release"), json!({"control": {"can": {"send": true}}}))
+}
+/// A question that takes a typed answer, from a task the list knows, as the user is typing it.
+fn typing_an_answer() -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists_with(vec![their_task()], vec![question()], vec![], vec![]));
+    app.go(&mut ui, Route::Inbox(None));
+    app.open_inbox_item(&mut ui, "q");
+    pump(&mut ui, &mut app);
+    choose(&mut ui, "Monday");
+    pump(&mut ui, &mut app);
+    type_into(&mut ui, &mut app, "Your answer", "Because of the");
+    (ui, app)
+}
+/// The task's question goes from the Inbox while it's open, as a newer message from the task closes it.
+fn closed_under_them(ui: &mut Ui<Headless>, app: &mut App) -> Vec<Request> {
+    app.news(ui, lists_with(vec![their_task()], vec![], vec![], vec![]));
+    pump(ui, app)
+}
+fn closed_question() -> News {
+    News::Answer(Answer::InboxItem(InboxItem::parse(&with(closed("q", NOW - 1000), json!({"from": from(), "sessionId": "t1", "questions": question()["questions"]}))).unwrap()))
+}
+fn enabled(ui: &mut Ui<Headless>, role: Role, name: &str) -> bool {
+    control(ui, role, name).enabled
+}
+
 #[test]
-fn an_item_answered_elsewhere_leaves_the_page() {
-    let (mut ui, mut app) = showing(question());
+fn an_item_closed_elsewhere_stays_on_the_page_and_says_so() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("q".into())), "the page stays");
+    assert!(shows(&mut ui, "Which colour?"), "what it showed is still there: {}", page_text(&mut ui));
+    assert!(has_label(&mut ui, CLOSED_NOW));
+}
+
+#[test]
+fn what_is_typed_and_chosen_stays_when_it_closes_with_the_keyboard_in_it() {
+    let (mut ui, mut app) = typing_an_answer();
+    let field = control(&mut ui, Role::TextField, "Your answer").id;
+    closed_under_them(&mut ui, &mut app);
+    assert_eq!(focused(&mut ui).map(|info| info.id), Some(field), "the keyboard stays where it was");
+    assert_eq!(value_of(&mut ui, "Your answer"), "Because of the");
+    // And it's still where they were in it.
+    type_text(&mut ui, " weather");
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Your answer"), "Because of the weather");
+    let controls = ui.describe();
+    assert!(controls.iter().find(|i| i.role == Role::Checkbox && i.shown && i.name == "Monday").unwrap().state.checked);
+}
+
+#[test]
+fn what_cant_work_now_is_disabled() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    assert!(!enabled(&mut ui, Role::Button, "Answer"));
+    assert!(!enabled(&mut ui, Role::Button, "Skip"));
+    assert!(!enabled(&mut ui, Role::Checkbox, "Monday"));
+    assert!(!ui.describe().into_iter().find(|i| i.role == Role::RadioGroup && i.shown).unwrap().enabled);
+}
+
+#[test]
+fn what_is_typed_can_be_copied_after_it_closes() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    press_with(&mut ui, Key::Character('a'), Mods::CTRL);
+    press_with(&mut ui, Key::Character('c'), Mods::CTRL);
+    pump(&mut ui, &mut app);
+    assert_eq!(ui.clipboard(), "Because of the");
+}
+
+#[test]
+fn hearing_how_it_ended_changes_nothing_being_typed() {
+    let (mut ui, mut app) = typing_an_answer();
+    let field = control(&mut ui, Role::TextField, "Your answer").id;
+    let asked_now = closed_under_them(&mut ui, &mut app);
+    assert!(asked(&asked_now, &Api::InboxItem("q".into())), "it asks how it ended");
+    app.news(&mut ui, closed_question());
+    pump(&mut ui, &mut app);
+    assert_eq!(focused(&mut ui).map(|info| info.id), Some(field));
+    assert_eq!(value_of(&mut ui, "Your answer"), "Because of the");
+    assert!(has_label(&mut ui, CLOSED_NOW));
+}
+
+#[test]
+fn a_closed_item_lives_in_history_with_its_row_selected() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    app.news(&mut ui, closed_question());
+    pump(&mut ui, &mut app);
+    let selected = ui.get(app.list()).unwrap().selected_key().map(String::from);
+    assert_eq!(selected.as_deref(), Some("c:q"), "{:?}", names(&mut ui, &app));
+}
+
+#[test]
+fn a_need_closed_elsewhere_keeps_its_reply_and_enter_sends_nothing() {
+    let (mut ui, mut app) = showing(need());
+    type_into(&mut ui, &mut app, "Your reply", "Left, I");
+    let field = control(&mut ui, Role::TextField, "Your reply").id;
+    app.news(&mut ui, lists(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert_eq!(focused(&mut ui).map(|info| info.id), Some(field));
+    assert_eq!(value_of(&mut ui, "Your reply"), "Left, I");
+    assert!(has_label(&mut ui, CLOSED_NOW));
+    assert!(!enabled(&mut ui, Role::Button, "Send"));
+    assert!(!enabled(&mut ui, Role::Button, "Left port"));
+    press(&mut ui, Key::Enter);
+    let requests = pump(&mut ui, &mut app);
+    assert!(!requests.iter().any(|request| matches!(request, Request::Reply { .. })), "{requests:?}");
+}
+
+#[test]
+fn an_approval_closed_elsewhere_stays_readable_with_nothing_to_press() {
+    let (mut ui, mut app) = showing(approval());
+    app.news(&mut ui, lists(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("a".into())));
+    assert!(shows(&mut ui, "Update the scout"));
+    assert!(!enabled(&mut ui, Role::Button, "Allow"));
+    assert!(!enabled(&mut ui, Role::Button, "Deny"));
+    assert!(has_label(&mut ui, CLOSED_NOW));
+}
+
+#[test]
+fn a_notification_read_elsewhere_stays_open_and_says_it_was_closed() {
+    let (mut ui, mut app) = showing(notification());
+    app.news(&mut ui, lists(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Inbox(Some("n".into())));
+    assert!(shows(&mut ui, "The call ended."));
+    assert!(has_label(&mut ui, "This was closed."));
+    assert!(!enabled(&mut ui, Role::Button, "Mark read"));
+}
+
+#[test]
+fn a_permission_answered_elsewhere_stays_on_the_page() {
+    let (mut ui, mut app) = inbox_with(vec![], vec![permission()]);
+    choose_row(&mut ui, &app, "p:perm");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, lists(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert_eq!(app.route(), &Route::Permission("perm".into()), "the page stays");
+    assert!(shows(&mut ui, "Run `npm test`") || shows(&mut ui, "Run npm test"), "{}", page_text(&mut ui));
+    assert!(has_label(&mut ui, CLOSED_NOW));
+    assert!(!enabled(&mut ui, Role::Button, "Just this once"));
+}
+
+#[test]
+fn a_permission_answered_here_leaves_the_page() {
+    let (mut ui, mut app) = inbox_with(vec![], vec![permission()]);
+    choose_row(&mut ui, &app, "p:perm");
+    pump(&mut ui, &mut app);
+    click(&mut ui, "No");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::PermissionAnswered("perm".into()));
     app.news(&mut ui, lists(vec![], vec![]));
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Inbox(None));
-    assert_eq!(names(&mut ui, &app), ["Nothing waiting.", "History"]);
+}
+
+#[test]
+fn an_item_that_opens_again_can_be_answered_again_with_what_was_typed() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    app.news(&mut ui, lists_with(vec![their_task()], vec![with(question(), json!({"revision": 4}))], vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert!(!has_label(&mut ui, CLOSED_NOW));
+    assert!(enabled(&mut ui, Role::Button, "Answer"));
+    assert_eq!(value_of(&mut ui, "Your answer"), "Because of the");
+}
+
+#[test]
+fn what_was_typed_comes_back_with_a_closed_item_through_history() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    app.news(&mut ui, closed_question());
+    pump(&mut ui, &mut app);
+    app.go(&mut ui, Route::Tasks);
+    pump(&mut ui, &mut app);
+    app.go(&mut ui, Route::Inbox(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, closed_page(vec![with(closed("q", NOW - 1000), json!({"questions": question()["questions"]}))], None));
+    pump(&mut ui, &mut app);
+    choose_row(&mut ui, &app, "c:q");
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Your answer"), "Because of the");
+    assert!(has_label(&mut ui, CLOSED_NOW));
+    assert!(!has_button(&mut ui, "Answer"));
+    assert!(ui.describe().into_iter().find(|i| i.role == Role::Checkbox && i.shown && i.name == "Monday").unwrap().state.checked);
+}
+
+#[test]
+fn a_closed_item_with_nothing_typed_shows_only_how_it_ended() {
+    let (mut ui, mut app) = showing(question());
+    closed_under_them(&mut ui, &mut app);
+    app.news(&mut ui, closed_question());
+    pump(&mut ui, &mut app);
+    app.go(&mut ui, Route::Inbox(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, closed_page(vec![with(closed("q", NOW - 1000), json!({"questions": question()["questions"]}))], None));
+    pump(&mut ui, &mut app);
+    choose_row(&mut ui, &app, "c:q");
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::TextField, "Your answer").is_none());
+    assert!(shows(&mut ui, "Answered"), "{}", page_text(&mut ui));
+    assert!(!has_label(&mut ui, CLOSED_NOW));
+}
+
+#[derive(Clone, Default)]
+struct Files(Rc<RefCell<BTreeMap<String, Vec<u8>>>>);
+impl Disk for Files {
+    fn read(&mut self, name: &str, limit: usize) -> Option<Vec<u8>> {
+        self.0.borrow().get(name).filter(|bytes| bytes.len() <= limit).cloned()
+    }
+    fn write(&mut self, name: &str, bytes: Vec<u8>) {
+        self.0.borrow_mut().insert(name.to_string(), bytes);
+    }
+}
+fn inbox_on(files: &Files, item: Value) -> (Ui<Headless>, App) {
+    let (mut ui, mut app) = opened();
+    app.attach_store(&mut ui, Store::open(Box::new(files.clone())));
+    let id = item["id"].as_str().unwrap().to_string();
+    app.news(&mut ui, lists(vec![item], vec![]));
+    app.go(&mut ui, Route::Inbox(None));
+    app.open_inbox_item(&mut ui, &id);
+    pump(&mut ui, &mut app);
+    (ui, app)
+}
+fn stored(files: &Files) -> String {
+    files.0.borrow().get("drafts.json").map_or(String::new(), |bytes| String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[test]
+fn half_an_answer_comes_back_after_a_restart() {
+    let files = Files::default();
+    let (mut ui, mut app) = inbox_on(&files, question());
+    choose(&mut ui, "Blue");
+    pump(&mut ui, &mut app);
+    type_into(&mut ui, &mut app, "Your answer", "Because");
+    app.finish();
+    let (mut ui, mut app) = inbox_on(&files, question());
+    assert_eq!(value_of(&mut ui, "Your answer"), "Because");
+    assert!(ui.describe().into_iter().find(|i| i.role == Role::RadioGroup && i.shown).unwrap().items[1].state.checked);
+    let _ = pump(&mut ui, &mut app);
+}
+
+#[test]
+fn half_a_reply_to_something_closed_since_comes_back_after_a_restart() {
+    let files = Files::default();
+    let (mut ui, mut app) = inbox_on(&files, need());
+    type_into(&mut ui, &mut app, "Your reply", "Left, I");
+    app.finish();
+    let (mut ui, mut app) = opened();
+    app.attach_store(&mut ui, Store::open(Box::new(files.clone())));
+    app.news(&mut ui, lists(vec![], vec![]));
+    app.go(&mut ui, Route::Inbox(Some("need".into())));
+    assert!(asked(&pump(&mut ui, &mut app), &Api::InboxItem("need".into())));
+    let closed = with(closed("need", NOW - 1000), json!({"text": "Plug in the drive", "needs": "Plug in the drive", "from": from(), "sessionId": "t1"}));
+    app.news(&mut ui, News::Answer(Answer::InboxItem(InboxItem::parse(&closed).unwrap())));
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Your reply"), "Left, I");
+    assert!(has_label(&mut ui, CLOSED_NOW));
+    assert!(!enabled(&mut ui, Role::Button, "Send"));
+}
+
+#[test]
+fn a_secret_is_never_stored() {
+    let files = Files::default();
+    let (mut ui, mut app) = inbox_on(&files, secret());
+    type_into(&mut ui, &mut app, "Your answer", "hunter2");
+    app.finish();
+    assert!(!stored(&files).contains("hunter2"), "{}", stored(&files));
+    let (mut ui, _app) = inbox_on(&files, secret());
+    assert_eq!(value_of(&mut ui, "Your answer"), "");
+}
+
+#[test]
+fn a_draft_goes_once_the_answer_has_gone() {
+    let files = Files::default();
+    let (mut ui, mut app) = inbox_on(&files, need());
+    type_into(&mut ui, &mut app, "Your reply", "Left, I");
+    app.finish();
+    assert!(stored(&files).contains("Left, I"));
+    click(&mut ui, "Send");
+    pump(&mut ui, &mut app);
+    assert!(stored(&files).contains("Left, I"), "until it has gone");
+    app.news(&mut ui, News::Replied("need".into()));
+    pump(&mut ui, &mut app);
+    app.finish();
+    assert!(!stored(&files).contains("Left, I"));
+}
+
+#[test]
+fn a_draft_stays_if_the_answer_fails() {
+    let files = Files::default();
+    let (mut ui, mut app) = inbox_on(&files, need());
+    type_into(&mut ui, &mut app, "Your reply", "Left, I");
+    click(&mut ui, "Send");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::AnswerFailed { id: "need".into(), status: None, why: "timed out".into() });
+    pump(&mut ui, &mut app);
+    app.finish();
+    assert!(stored(&files).contains("Left, I"));
+}
+
+#[test]
+fn a_draft_goes_when_the_user_clears_it() {
+    let files = Files::default();
+    let (mut ui, mut app) = inbox_on(&files, need());
+    type_into(&mut ui, &mut app, "Your reply", "L");
+    app.finish();
+    assert!(stored(&files).contains("\"L\"") || stored(&files).contains("L"));
+    press(&mut ui, Key::Backspace);
+    pump(&mut ui, &mut app);
+    app.finish();
+    assert!(!stored(&files).contains("inbox:need"), "{}", stored(&files));
+}
+
+#[test]
+fn what_is_typed_can_go_to_a_task_that_can_still_be_messaged() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    click(&mut ui, "Send to task");
+    let requests = pump(&mut ui, &mut app);
+    let sent: Vec<(String, String)> = requests.iter().filter_map(|request| match request {
+        Request::Send { session, text, .. } => Some((session.clone(), text.clone())),
+        _ => None,
+    }).collect();
+    assert_eq!(sent, [("t1".to_string(), "Because of the".to_string())], "{requests:?}");
+}
+
+#[test]
+fn sending_to_the_task_says_so_and_lets_go_of_the_draft() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    click(&mut ui, "Send to task");
+    let requests = pump(&mut ui, &mut app);
+    let client_id = requests.iter().find_map(|request| match request {
+        Request::Send { client_id, .. } => Some(client_id.clone()),
+        _ => None,
+    }).unwrap();
+    app.news(&mut ui, News::Sent { session: "t1".into(), client_id });
+    pump(&mut ui, &mut app);
+    assert!(has_label(&mut ui, "Sent to the task."));
+    assert_eq!(value_of(&mut ui, "Your answer"), "");
+    assert!(!has_button(&mut ui, "Send to task"));
+}
+
+#[test]
+fn sending_to_the_task_that_fails_keeps_the_words_and_says_why() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    click(&mut ui, "Send to task");
+    let requests = pump(&mut ui, &mut app);
+    let client_id = requests.iter().find_map(|request| match request {
+        Request::Send { client_id, .. } => Some(client_id.clone()),
+        _ => None,
+    }).unwrap();
+    assert!(!enabled(&mut ui, Role::Button, "Send to task"), "one at a time");
+    app.news(&mut ui, News::SendFailed { session: "t1".into(), client_id: client_id.clone(), why: "timed out".into() });
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Your answer"), "Because of the");
+    assert!(has_label(&mut ui, "timed out"));
+    click(&mut ui, "Send to task");
+    let again = pump(&mut ui, &mut app);
+    assert!(again.iter().any(|request| matches!(request, Request::Send { client_id: id, .. } if *id == client_id)), "the same send: {again:?}");
+}
+
+#[test]
+fn a_task_that_cant_be_messaged_offers_nothing_to_send() {
+    let (mut ui, mut app) = opened();
+    let gone_quiet = with(task("t1", 12, "Ship the release"), json!({"control": {"can": {"send": false}}, "live": true}));
+    app.news(&mut ui, lists_with(vec![gone_quiet.clone()], vec![question()], vec![], vec![]));
+    app.go(&mut ui, Route::Inbox(None));
+    app.open_inbox_item(&mut ui, "q");
+    pump(&mut ui, &mut app);
+    type_into(&mut ui, &mut app, "Your answer", "Because");
+    app.news(&mut ui, lists_with(vec![gone_quiet], vec![], vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert!(!has_button(&mut ui, "Send to task"));
+    assert!(has_label(&mut ui, CLOSED_NOW));
+}
+
+#[test]
+fn a_secret_is_not_offered_to_the_task() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, lists_with(vec![their_task()], vec![secret()], vec![], vec![]));
+    app.go(&mut ui, Route::Inbox(None));
+    app.open_inbox_item(&mut ui, "s");
+    pump(&mut ui, &mut app);
+    type_into(&mut ui, &mut app, "Your answer", "hunter2");
+    app.news(&mut ui, lists_with(vec![their_task()], vec![], vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert!(!has_button(&mut ui, "Send to task"));
+    assert_eq!(control(&mut ui, Role::TextField, "Your answer").value, "•••••••", "it stays, masked");
 }
 
 #[test]
@@ -2167,6 +2548,33 @@ fn a_change_from_elsewhere_comes_in_without_losing_an_edited_prompt() {
 }
 
 #[test]
+fn a_to_do_closed_elsewhere_keeps_the_edited_prompt_and_the_keyboard() {
+    let (mut ui, mut app) = on_todo(todo());
+    click(&mut ui, "Edit");
+    pump(&mut ui, &mut app);
+    type_text(&mut ui, " carefully");
+    pump(&mut ui, &mut app);
+    let editor = control(&mut ui, Role::TextField, "Prompt").id;
+    assert_eq!(focused(&mut ui).map(|info| info.id), Some(editor));
+    app.news(&mut ui, todo_news(with(todo(), json!({"status": "done", "updatedAt": 9}))));
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Prompt"), "Next step for To-do A7 carefully");
+    assert_eq!(focused(&mut ui).map(|info| info.role), Some(Role::TextField), "the keyboard stays in it");
+    assert!(has_label(&mut ui, "This To-do was closed. It can't be sent now."));
+    assert!(!enabled(&mut ui, Role::Button, "Send"));
+}
+
+#[test]
+fn a_to_do_closed_elsewhere_with_nothing_edited_just_shows_it_closed() {
+    let (mut ui, mut app) = on_todo(todo());
+    app.news(&mut ui, todo_news(with(todo(), json!({"status": "done", "updatedAt": 9}))));
+    pump(&mut ui, &mut app);
+    assert!(ui.find(Role::TextField, "Prompt").is_none());
+    assert!(!has_label(&mut ui, "This To-do was closed. It can't be sent now."));
+    assert!(has_label(&mut ui, "Renew the certificate"), "the page stays");
+}
+
+#[test]
 fn a_change_to_another_to_do_only_changes_the_list() {
     let (mut ui, mut app) = on_todo(todo());
     app.news(&mut ui, News::Todo("other".into()));
@@ -2222,7 +2630,52 @@ fn colored_picture(width: u32, height: u32) -> Arc<Picture> {
     Arc::new(Picture::new(width, height, pixels.collect()).unwrap())
 }
 
+/// What a page looks like once what's open on it has closed elsewhere, with something being written.
+fn closed_scenes(locale: &str) {
+    let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
+    let items = |inbox: Vec<Value>, permissions: Vec<Value>| lists_with(vec![their_task()], inbox, permissions, vec![]);
+    app.news(&mut ui, items(vec![question()], vec![]));
+    app.go(&mut ui, Route::Inbox(Some("q".into())));
+    pump(&mut ui, &mut app);
+    let fields: Vec<_> = ui.describe().into_iter().filter(|info| info.role == Role::TextField && info.shown).collect();
+    ui.focus(fields.last().unwrap().id);
+    type_text(&mut ui, "Because of the weather");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, items(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    shot(&mut ui, locale, "closed-question");
+
+    let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
+    app.news(&mut ui, items(vec![need()], vec![]));
+    app.go(&mut ui, Route::Inbox(Some("need".into())));
+    pump(&mut ui, &mut app);
+    let fields: Vec<_> = ui.describe().into_iter().filter(|info| info.role == Role::TextField && info.shown).collect();
+    ui.focus(fields.last().unwrap().id);
+    type_text(&mut ui, "Left, I think");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, items(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    shot(&mut ui, locale, "closed-need");
+
+    let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
+    app.news(&mut ui, items(vec![], vec![permission()]));
+    app.go(&mut ui, Route::Permission("perm".into()));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, items(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    shot(&mut ui, locale, "closed-permission");
+
+    let (mut ui, mut app) = opened_in(locale, WIDTH, HEIGHT);
+    app.news(&mut ui, items(vec![notification()], vec![]));
+    app.go(&mut ui, Route::Inbox(Some("n".into())));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, items(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    shot(&mut ui, locale, "closed-notification");
+}
+
 fn scenes(locale: &str) {
+    closed_scenes(locale);
     let open = || opened_in(locale, WIDTH, HEIGHT);
     let every = vec![with(message(), json!({"seenAt": null})), notification(), need(), question(), approval(), proposal(), secret()];
     let sessions = vec![task("t1", 12, "Ship the release")];
@@ -2353,4 +2806,80 @@ fn every_kind_in_every_kind_of_language() {
     for locale in ["en", "en-XA", "ar-XB"] {
         scenes(locale);
     }
+}
+
+#[test]
+fn nothing_is_said_to_be_on_screen_of_an_item_closed_under_the_user() {
+    let (mut ui, mut app) = typing_an_answer();
+    closed_under_them(&mut ui, &mut app);
+    let answered = pump(&mut ui, &mut app);
+    assert!(!answered.iter().any(|request| matches!(request, Request::Reply { .. })));
+    assert!(!asked(&answered, &Api::MarkSeen(vec!["q".into()])));
+}
+
+#[test]
+fn an_item_closed_under_a_page_in_another_section_is_there_on_coming_back() {
+    let (mut ui, mut app) = typing_an_answer();
+    app.go(&mut ui, Route::Tasks);
+    pump(&mut ui, &mut app);
+    let requests = closed_under_them(&mut ui, &mut app);
+    assert!(asked(&requests, &Api::InboxItem("q".into())), "{requests:?}");
+    app.news(&mut ui, closed_question());
+    pump(&mut ui, &mut app);
+    app.go(&mut ui, Route::Inbox(Some("q".into())));
+    pump(&mut ui, &mut app);
+    assert_eq!(value_of(&mut ui, "Your answer"), "Because of the");
+    assert!(has_label(&mut ui, CLOSED_NOW));
+}
+
+#[test]
+fn clearing_what_was_typed_for_something_closed_lets_it_go() {
+    let files = Files::default();
+    let (mut ui, mut app) = inbox_on(&files, need());
+    type_into(&mut ui, &mut app, "Your reply", "L");
+    app.news(&mut ui, lists(vec![], vec![]));
+    pump(&mut ui, &mut app);
+    press(&mut ui, Key::Backspace);
+    pump(&mut ui, &mut app);
+    app.finish();
+    assert!(!stored(&files).contains("inbox:need"), "{}", stored(&files));
+}
+
+#[test]
+fn what_was_sent_to_the_task_goes_from_the_draft_even_if_the_user_has_left() {
+    let files = Files::default();
+    let (mut ui, mut app) = opened();
+    app.attach_store(&mut ui, Store::open(Box::new(files.clone())));
+    app.news(&mut ui, lists_with(vec![their_task()], vec![need()], vec![], vec![]));
+    app.go(&mut ui, Route::Inbox(None));
+    app.open_inbox_item(&mut ui, "need");
+    pump(&mut ui, &mut app);
+    type_into(&mut ui, &mut app, "Your reply", "Left, I");
+    app.news(&mut ui, lists_with(vec![their_task()], vec![], vec![], vec![]));
+    pump(&mut ui, &mut app);
+    click(&mut ui, "Send to task");
+    let requests = pump(&mut ui, &mut app);
+    let client_id = requests.iter().find_map(|request| match request {
+        Request::Send { client_id, .. } => Some(client_id.clone()),
+        _ => None,
+    }).unwrap();
+    app.go(&mut ui, Route::Tasks);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::Sent { session: "t1".into(), client_id });
+    pump(&mut ui, &mut app);
+    app.finish();
+    assert!(!stored(&files).contains("Left, I"), "{}", stored(&files));
+}
+
+#[test]
+fn the_page_stays_scrolled_where_it_was_when_it_closes() {
+    let (mut ui, mut app) = opened_in("en", WIDTH, 420);
+    app.news(&mut ui, lists_with(vec![their_task()], vec![question()], vec![], vec![]));
+    app.go(&mut ui, Route::Inbox(Some("q".into())));
+    pump(&mut ui, &mut app);
+    type_into(&mut ui, &mut app, "Your answer", "Because");
+    let before = control(&mut ui, Role::TextField, "Your answer").rect;
+    app.news(&mut ui, lists_with(vec![their_task()], vec![], vec![], vec![]));
+    pump(&mut ui, &mut app);
+    assert_eq!(control(&mut ui, Role::TextField, "Your answer").rect.y, before.y);
 }

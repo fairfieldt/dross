@@ -164,8 +164,9 @@ pub fn event_wait(queue: Handle, rearm: &[u64], out: &mut [dross_abi::event::Eve
 pub fn event_post(queue: Handle, key: u64, value: u64) -> Result<()> {
     syscall(n::EVENT_POST, [queue.0 as u64, key, value, 0, 0, 0]).map(|_| ())
 }
-pub fn channel_queued(channel: Handle) -> Result<usize> {
-    syscall(n::CHANNEL_QUEUED, [channel.0 as u64, 0, 0, 0, 0, 0]).map(|c| c as usize)
+/// How many messages the other end has read, ever, wrapping, and how many of this end's wait for it.
+pub fn channel_progress(channel: Handle) -> Result<(u32, u32)> {
+    syscall(n::CHANNEL_PROGRESS, [channel.0 as u64, 0, 0, 0, 0, 0]).map(|v| ((v >> 32) as u32, v as u32))
 }
 pub fn channel_signal_peer(channel: Handle, mask: u64, bits: u64) -> Result<()> {
     syscall(n::CHANNEL_SIGNAL_PEER, [channel.0 as u64, mask, bits, 0, 0, 0]).map(|_| ())

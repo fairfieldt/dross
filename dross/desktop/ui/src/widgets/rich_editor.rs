@@ -516,6 +516,24 @@ impl RichEditor {
         }
     }
 
+    fn lay_out_at(&mut self, cx: &mut Cx, width: u32) {
+        self.width = width;
+        match self.sheet {
+            Some(sheet) => {
+                self.left = (width.saturating_sub(sheet.width) / 2) + sheet.left;
+                self.text_width = sheet.width.saturating_sub(sheet.left + sheet.right);
+                (self.top, self.bottom) = (sheet.top, sheet.bottom);
+            }
+            None => {
+                self.left = PAD;
+                self.text_width = width.saturating_sub(PAD * 2);
+                (self.top, self.bottom) = (PAD, PAD);
+            }
+        }
+        self.scale = cx.scale();
+        self.lay_out(cx);
+    }
+
     fn lay_out(&mut self, cx: &mut Cx) {
         let scale = cx.scale();
         let (language, shape) = (cx.intl().language().to_string(), self.text_width);
@@ -945,24 +963,16 @@ impl Widget for RichEditor {
         let width = proposal
             .width
             .unwrap_or_else(|| self.sheet.map_or(400, |sheet| sheet.width));
-        self.width = width;
-        match self.sheet {
-            Some(sheet) => {
-                self.left = (width.saturating_sub(sheet.width) / 2) + sheet.left;
-                self.text_width = sheet.width.saturating_sub(sheet.left + sheet.right);
-                (self.top, self.bottom) = (sheet.top, sheet.bottom);
-            }
-            None => {
-                self.left = PAD;
-                self.text_width = width.saturating_sub(PAD * 2);
-                (self.top, self.bottom) = (PAD, PAD);
-            }
-        }
-        self.scale = cx.scale();
-        self.lay_out(cx);
+        self.lay_out_at(cx, width);
         Size {
             width,
             height: self.height,
+        }
+    }
+    fn arrange(&mut self, cx: &mut Cx, size: Size) {
+        // Its measure at this width may be one kept from before, which leaves the lines as they were.
+        if size.width != self.width {
+            self.lay_out_at(cx, size.width);
         }
     }
     fn paint(&self, cx: &mut PaintCx) {

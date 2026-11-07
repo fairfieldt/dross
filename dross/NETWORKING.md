@@ -160,10 +160,12 @@ sockets are unsupported. Loopback includes `::1` and the configured local global
 address. Ethernet learns neighbors through NDP and checks new addresses with
 Duplicate Address Detection. Ethernet IPv6 requires an MTU of at least 1,280.
 
-A supervisor supplies an optional static global address, prefix and gateway.
-The service derives a link-local address and configures `::1`. It does not learn
-global addresses or default routes from router advertisements. Link loss keeps
-loopback available; returning links restart DAD. Scoped link-local endpoints
+A supervisor may supply a static global address, prefix and gateway. The service
+derives a link-local address from the MAC, configures `::1`, solicits routers,
+and takes global addresses, on-link prefixes and default routes from router
+advertisements (SLAAC, with an address that is new on each boot). Connections
+using a learned address fail with no route when it ends. Link loss keeps loopback
+available; returning links restart DAD and solicitation. Scoped link-local endpoints
 name interface 1 (Ethernet); ordinary global and loopback endpoints use scope 0.
 Received packets report their actual owning interface, including local delivery.
 

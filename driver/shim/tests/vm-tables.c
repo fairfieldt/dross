@@ -56,6 +56,10 @@ int main(void)
 	assert(!gpud_vm_map(vm, 0xfffffffff000, 4096, 0x12340000, flags | AMDGPU_PTE_SYSTEM));
 	assert(walk(a, vram, vm, 0xfffffffff000) == (0x12340000 | flags | AMDGPU_PTE_SYSTEM));
 	assert(gpud_vm_map(vm, 0xfffffffff000, 8192, 0, flags) == -EINVAL);
+	/* The first high address, as Client::va gives it to the tables, doesn't alias the low half. */
+	assert(!gpud_vm_map(vm, AMDGPU_GMC_HOLE_END & AMDGPU_GMC_HOLE_MASK, 4096, 0x12340000, flags | AMDGPU_PTE_SYSTEM));
+	assert(walk(a, vram, vm, AMDGPU_GMC_HOLE_START) == (0x12340000 | flags | AMDGPU_PTE_SYSTEM));
+	assert(!walk(a, vram, vm, 0));
 	assert(gpud_vm_unmap(vm, 0xfffffffffffff000, 8192) == -EINVAL);
 	assert(gpud_vm_map(vm, va, 8192, (1ULL << 30) - 4096, flags) == -EINVAL);
 	assert(gpud_vm_map(vm, va, 8192, 0xfffffffff000, flags | AMDGPU_PTE_SYSTEM) == -EINVAL);

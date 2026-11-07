@@ -236,9 +236,14 @@ int gpud_info(struct amdgpu_device *adev, const struct drm_amdgpu_info *info, vo
 		if (adev->flags & AMD_IS_APU) d->ids_flags |= AMDGPU_IDS_FLAGS_FUSION;
 		vm_size = adev->vm_manager.max_pfn * AMDGPU_GPU_PAGE_SIZE - AMDGPU_VA_RESERVED_TOP;
 		d->virtual_address_offset = AMDGPU_VA_RESERVED_BOTTOM;
-		/* Only the low canonical range is exposed; gpud currently accepts
-		 * unsigned GPU VAs, without Linux's high-address canonicalization. */
-		d->virtual_address_max = min_t(u64, vm_size, 1ULL << 47);
+		d->virtual_address_max = min_t(u64, vm_size, AMDGPU_GMC_HOLE_START);
+		/* As amdgpu_kms.c. RADV needs this range: its ray traversal rebuilds a node's address by setting the
+		 * top 16 bits. Client::va takes these addresses off the top for the page tables. Southern Islands
+		 * translates 40 bits and has no high range. */
+		if (adev->asic_type == CHIP_VANGOGH) {
+			d->high_va_offset = AMDGPU_GMC_HOLE_END;
+			d->high_va_max = AMDGPU_GMC_HOLE_END | vm_size;
+		}
 		d->virtual_address_alignment = max_t(u32, PAGE_SIZE, AMDGPU_GPU_PAGE_SIZE);
 		d->pte_fragment_size = (1 << adev->vm_manager.fragment_size) * AMDGPU_GPU_PAGE_SIZE;
 		d->gart_page_size = max_t(u32, PAGE_SIZE, AMDGPU_GPU_PAGE_SIZE);

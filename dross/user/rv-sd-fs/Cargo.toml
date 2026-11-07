@@ -1,0 +1,20 @@
+[package]
+name = "rv-sd-fs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+build = "build.rs"
+[[bin]]
+name = "rv-sd-fs"
+path = "src/main.rs"
+test = false
+bench = false
+[[bin]]
+name = "rv-sd-file-client"
+path = "src/bin/rv-sd-file-client.rs"
+test = false
+bench = false
+[dependencies]
+dross-rt = { path = "../rt", features = ["runtime"] }
+dross-abi = { path = "../../abi" }
+rv-storage = { path = "../rv-storage" }

@@ -754,6 +754,23 @@ def webb3(tls=None, switch=False):
         time.sleep(1)
         shot(connection, 'row-menu')
         press(connection, 'esc')
+        # Closed elsewhere while it's open, the page stays, and asks how it ended.
+        server.inbox = []
+        server.say('inbox', {'id': fake_webb3.QUESTION['id'], 'sessionId': fake_webb3.TASK}, lists=True)
+        until('it to ask how the question ended', lambda: server.seen('GET', f"/api/inbox/{fake_webb3.QUESTION['id']}"))
+        time.sleep(1)
+        shot(connection, 'closed-here')
+        # Files, turned away as nginx does on the LAN. It says so, and Try again asks again, which is let through.
+        server.turning_away = '/api/files'
+        press(connection, 'ctrl-4')
+        until('Files to be turned away', lambda: server.seen('GET', '/api/files'))
+        time.sleep(1)
+        shot(connection, 'files-refused')
+        server.turning_away = None
+        press(connection, 'down', 'ret')
+        until('Try again to ask again', lambda: len(server.seen('GET', '/api/files')) > 1)
+        time.sleep(1)
+        shot(connection, 'files-again')
         # And closing says so.
         press(connection, 'ctrl-q')
         until('the window to say it has closed', lambda: any(json.loads(r[2])['state'] == 'closing' for r in server.seen('PUT', '/api/presence')))
@@ -770,7 +787,7 @@ def webb3(tls=None, switch=False):
     if sent['payload']['content'][0]['text'] != 'hi' or not all(r[3] for r in server.requests) or panicked:
         raise SystemExit(f'webb3 failed: sent {sent}, or an unauthorized request, or a panic; see {log}')
     reviewed = json.loads(server.seen('POST', f'/api/sessions/{fake_webb3.TASK}/reviewed')[0][2])
-    pictures = [(destination / f'{name}.ppm').read_bytes() for name in ['sent', 'writing', 'writing-more', 'answered', 'asked']]
+    pictures = [(destination / f'{name}.ppm').read_bytes() for name in ['sent', 'writing', 'writing-more', 'answered', 'asked', 'closed-here', 'files-refused', 'files-again']]
     if reviewed['itemId'] != server.session['finalItemId'] or len(set(pictures)) != len(pictures):
         raise SystemExit(f'webb3 failed: reviewed {reviewed}, or the screen stayed the same between pictures; see {destination}')
     print('webb3: ok')

@@ -1513,5 +1513,110 @@ fn a_permission_opened_from_the_inbox_closes_once_answered() {
     click(&mut ui, "Yes");
     pump(&mut ui, &mut app);
     app.news(&mut ui, lists(vec![first()], vec![], vec![], vec![]));
+    assert_eq!(app.route(), &Route::Permission("p1".into()), "until its answer has been heard");
+    app.news(&mut ui, News::PermissionAnswered("p1".into()));
     assert_eq!(app.route(), &Route::Inbox(None));
+}
+
+/// What a listener in front of the server answers for what it doesn't pass: a status, with no words.
+fn refused(call: Api) -> News {
+    News::ApiFailed { call, status: Some(404), why: String::new() }
+}
+const REFUSED: &str = "The server doesn't allow this here (404).";
+
+fn rows_say(ui: &mut Ui<Headless>, app: &App, words: &str) -> bool {
+    ui.frame().unwrap();
+    let list = ui.get(app.list()).unwrap();
+    (0..list.len()).filter_map(|at| list.row(at)).any(|row| row.title.replace(['\u{2068}', '\u{2069}'], "") == words)
+}
+
+#[test]
+fn notes_refused_say_why_in_the_list() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Notes(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, refused(Api::Notes));
+    assert!(rows_say(&mut ui, &app, REFUSED));
+}
+
+#[test]
+fn todos_refused_say_why_and_stop_saying_loading() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Todos { id: None, create: false });
+    pump(&mut ui, &mut app);
+    assert!(rows_say(&mut ui, &app, "Loading…"));
+    app.news(&mut ui, refused(Api::Todos { status: "open".into() }));
+    assert!(rows_say(&mut ui, &app, REFUSED));
+    assert!(!rows_say(&mut ui, &app, "Loading…"));
+}
+
+#[test]
+fn the_board_refused_says_why_in_the_list() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Board(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, refused(Api::Board(String::new())));
+    assert!(rows_say(&mut ui, &app, REFUSED));
+    assert!(has_label(&mut ui, &format!("Couldn't load the board. {REFUSED}")));
+}
+
+#[test]
+fn a_search_refused_says_why() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Search("fuses".into()));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, refused(Api::Search("fuses".into())));
+    assert!(rows_say(&mut ui, &app, "Couldn't search."));
+    assert!(rows_say(&mut ui, &app, REFUSED));
+    assert!(rows_say(&mut ui, &app, "Try again"));
+}
+
+#[test]
+fn webb_refused_says_why_and_trying_again_shows_loading() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Webb(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, refused(Api::Webb));
+    pump(&mut ui, &mut app);
+    assert!(has_label(&mut ui, REFUSED));
+    click(&mut ui, "Try again");
+    let asked = pump(&mut ui, &mut app);
+    assert!(asked.contains(&Request::Api(Api::Webb)), "{asked:?}");
+    assert!(has_label(&mut ui, "Loading…"));
+    assert!(ui.find(Role::Button, "Try again").is_none());
+}
+
+#[test]
+fn a_setting_refused_says_why_in_place_of_nothing() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Settings(Some("connect".into())));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, refused(Api::Mcp));
+    assert!(has_label(&mut ui, REFUSED));
+}
+
+#[test]
+fn a_task_that_cant_be_archived_says_why() {
+    let (mut ui, mut app) = opened();
+    app.news(&mut ui, refused(Api::Archive { session: "a".into(), archived: true }));
+    assert!(has_label(&mut ui, &format!("Couldn't archive the task. {REFUSED}")));
+}
+
+#[test]
+fn auth_keys_refused_say_they_arent_available_here() {
+    let (mut ui, mut app) = opened();
+    app.set_origin("https://webb.example".into());
+    app.go(&mut ui, Route::Settings(Some("auth-keys".into())));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, refused(Api::AuthKeys));
+    assert!(has_label(&mut ui, "Auth keys aren't available on this server."));
+}
+
+#[test]
+fn machines_refused_say_what_couldnt_be_had() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Machines);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, refused(Api::MachineRequests));
+    assert!(has_label(&mut ui, &format!("Couldn't load machines asking to be added. {REFUSED}")));
 }
