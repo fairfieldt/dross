@@ -155,6 +155,17 @@ subprocess.run([str(p/'adapter-test'),str(image),'integrity'],check=True)
 assert before==hashlib.sha256(image.read_bytes()).digest(), 'corrupted read-only image was written'
 PYCORRUPT
 
+# A buffer that isn't filled whole must not take memory's old contents to the disk: allocate with poison, then look for it.
+"$mkfs" -q -F -b 4096 -O ^orphan_file,^metadata_csum_seed "$d/poison.img" 64M
+MallocPreScribble=1 MallocScribble=1 MALLOC_PERTURB_=85 "$d/adapter-test" "$d/poison.img" poison
+python3 - "$d/poison.img" <<'PYPOISON'
+import re, sys
+data = open(sys.argv[1], 'rb').read()
+hits = sorted({m.start() // 4096 for m in re.finditer(rb'\xaa{16}', data)})
+assert not hits, f'allocator poison on the disk, in {len(hits)} blocks, first {hits[:8]}'
+print('no allocator poison on the disk')
+PYPOISON
+
 # Last-close reclamation must survive a crash without clean unmount, and a
 # later writable service mount must not be allowed to repair the test first.
 for block in 1024 2048 4096; do

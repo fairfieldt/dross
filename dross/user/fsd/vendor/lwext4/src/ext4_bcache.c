@@ -121,7 +121,9 @@ ext4_buf_alloc(struct ext4_bcache *bc, uint64_t lba)
 {
 	void *data;
 	struct ext4_buf *buf;
-	data = ext4_malloc(bc->itemsize);
+	/* Callers that take a block without reading it fill only part of it: journal descriptors and commits, new extent tree
+	 * blocks. The rest would go to the disk as whatever this memory held. */
+	data = ext4_calloc(1, bc->itemsize);
 	if (!data)
 		return NULL;
 
