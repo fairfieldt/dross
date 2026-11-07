@@ -163,8 +163,12 @@ fn main() {
     t.check("missing file", std::fs::File::open("/etc/nothing").err().map(|e| e.kind()) == Some(std::io::ErrorKind::NotFound), String::new());
     let len = std::fs::metadata("/etc/dross-test.txt").map(|m| m.len());
     t.check("metadata", len.as_ref().ok() == Some(&23), format!("{len:?}"));
-    let vfct = std::fs::metadata("/sys/firmware/acpi/tables/APIC").map(|m| m.len()).unwrap_or(0);
-    t.check("firmware tables", vfct > 44, format!("(APIC {vfct} bytes)"));
+    // ACPI, which only x86 machines here have.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let vfct = std::fs::metadata("/sys/firmware/acpi/tables/APIC").map(|m| m.len()).unwrap_or(0);
+        t.check("firmware tables", vfct > 44, format!("(APIC {vfct} bytes)"));
+    }
 
     // The kernel log, as /dev/kmsg records from the oldest kept.
     let first = std::fs::File::open("/dev/kmsg").and_then(|mut f| {
@@ -172,7 +176,7 @@ fn main() {
         let n = f.read(&mut b)?;
         Ok(String::from_utf8_lossy(&b[..n]).into_owned())
     });
-    t.check("kernel log", first.as_deref().is_ok_and(|r| r.starts_with("6,0,") && r.contains(";dross")), format!("{first:?}"));
+    t.check("kernel log", first.as_deref().is_ok_and(|r| r.starts_with("6,0,") && (r.contains(";dross") || r.contains(";rv64"))), format!("{first:?}"));
 
     // Unix sockets.
     let path = "/run/posixtest.sock";

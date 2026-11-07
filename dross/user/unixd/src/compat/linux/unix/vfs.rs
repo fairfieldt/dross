@@ -12,6 +12,26 @@ use core::sync::atomic::AtomicUsize;
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 const MAX_FILE: usize = 8 << 20;
 const MAX_TOTAL: usize = 24 << 20;
+// With this much RAM, what a test's large file needs: CPython's sendfile and mmap cases want more than 8 MiB
+// (results/rv64-linuxprog-20261106/qemu2/). RV64's 2 GiB user range bounds what the server can hold.
+const ROOMY_RAM: u64 = 8 << 30;
+const ROOMY_FILE: usize = 64 << 20;
+const ROOMY_TOTAL: usize = 512 << 20;
+static FILE_LIMIT: AtomicUsize = AtomicUsize::new(MAX_FILE);
+static TOTAL_LIMIT: AtomicUsize = AtomicUsize::new(MAX_TOTAL);
+fn file_limit() -> usize {
+    FILE_LIMIT.load(Ordering::Relaxed)
+}
+fn total_limit() -> usize {
+    TOTAL_LIMIT.load(Ordering::Relaxed)
+}
+/// Sizes the RAM filesystem for the machine's memory.
+pub fn set_physical_memory(bytes: u64) {
+    if bytes >= ROOMY_RAM {
+        FILE_LIMIT.store(ROOMY_FILE, Ordering::Relaxed);
+        TOTAL_LIMIT.store(ROOMY_TOTAL, Ordering::Relaxed);
+    }
+}
 const MAX_NODES: usize = 4096;
 const EBUSY: Errno = 16;
 const EROFS: Errno = 30;
@@ -201,7 +221,7 @@ impl Node {
             .checked_add(4095)
             .ok_or(ENOMEM)?
             & !4095;
-        if size > MAX_FILE as u64 {
+        if size > file_limit() as u64 {
             return Err(ENOMEM);
         }
         // TREE and the backing locks serialize the move with reads and writes.
@@ -482,8 +502,8 @@ fn insert(
     data: Vec<u8>,
 ) -> Result<Arc<Node>, Errno> {
     if tree.nodes.len() >= MAX_NODES
-        || BYTES.load(Ordering::Relaxed) + data.len() > MAX_TOTAL
-        || data.len() > MAX_FILE
+        || BYTES.load(Ordering::Relaxed) + data.len() > total_limit()
+        || data.len() > file_limit()
     {
         return Err(28);
     }
@@ -531,6 +551,10 @@ fn import_boot_file(path: &str, mode: u32, bytes: &'static [u8]) {
 #[cfg(feature = "audit-test")]
 pub fn audit_boot_files() {
     static LARGE: [u8; MAX_FILE + 1] = [0x6d; MAX_FILE + 1];
+    // It needs a file over the limit, which is only this one's size at the smaller limits.
+    if file_limit() != MAX_FILE {
+        return;
+    }
     let before = BYTES.load(Ordering::Relaxed);
     let path = "/tmp/archive-audit";
     import_boot_file(path, REG | 0o644, &LARGE);
@@ -760,7 +784,7 @@ pub fn statfs(node: &Node) -> Result<[u8; 120], Errno> {
         Some(r) => (0xef53u64, r.mount.statfs()?),
         None => {
             let (total, used) = (
-                MAX_TOTAL as u64 / 4096,
+                total_limit() as u64 / 4096,
                 BYTES.load(Ordering::Relaxed) as u64 / 4096,
             );
             let nodes = TREE.lock().nodes.len() as u64;
@@ -1247,7 +1271,7 @@ pub fn resize(node: &Node, size: usize) -> Result<(), Errno> {
         r.size.store(size as u64, Ordering::Release);
         return Ok(());
     }
-    if size > MAX_FILE {
+    if size > file_limit() {
         return Err(28);
     }
     // share() chooses and migrates the backing under this same lock.
@@ -1274,7 +1298,7 @@ pub fn resize(node: &Node, size: usize) -> Result<(), Errno> {
         .saturating_sub(charged)
         .checked_add(size)
         .ok_or(28)?;
-    if total > MAX_TOTAL {
+    if total > total_limit() {
         return Err(28);
     }
     let old = data.len();
@@ -1332,11 +1356,11 @@ pub fn write(
     let mut data = node.data.lock();
     let offset = if append { data.len() } else { offset };
     let end = offset.checked_add(bytes.len()).ok_or(28)?;
-    if end.max(data.len()) > MAX_FILE {
+    if end.max(data.len()) > file_limit() {
         return Err(28);
     }
     if matches!(&*data, Cow::Borrowed(_)) {
-        if BYTES.load(Ordering::Relaxed) + end.max(data.len()) > MAX_TOTAL {
+        if BYTES.load(Ordering::Relaxed) + end.max(data.len()) > total_limit() {
             return Err(28);
         }
         let mut owned = Vec::new();
@@ -1350,7 +1374,7 @@ pub fn write(
     let data = data.to_mut();
     if end > data.len() {
         let total = BYTES.load(Ordering::Relaxed) + end - data.len();
-        if total > MAX_TOTAL {
+        if total > total_limit() {
             return Err(28);
         }
         let extra = end - data.len();
