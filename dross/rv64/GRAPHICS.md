@@ -19,8 +19,6 @@ python3 rv64/upload.py /dev/cu.usbserial-201201 \
     target/dross-rv64-rv-gpu.Image \
     --log ../results/rv64/cedar-20261105/native-probe-next.log \
     --expect 'rv-gpu: Cedar native scanout programmed PASS'
-python3 rv64/rom.py ../results/rv64/cedar-20261105/native-probe-next.log \
-    ../results/rv64/cedar-20261105/cedar.rom
 ```
 
 For a board that is already powered on, the tested onboard JTAG path also
@@ -47,12 +45,9 @@ from microSD partition 3, transfers the image to RAM using XMODEM-CRC at
 It refuses to overwrite an existing transcript. No storage or persistent
 firmware settings are written. The image normally takes about three minutes
 to upload at this baud rate. The stock microSD firmware and DTB are required.
-The ROM stage passed on the board and captured its own 64 KiB image,
-`113-R81KD-X10`, CRC32 `341b3eef`. Wait for
-the ROM success marker, rather than the earlier register-probe marker, so the
-whole capture is logged. Extraction checks sequential offsets and CRC32 and
-refuses to overwrite an existing image. Keep this card's ROM in `results/`;
-do not substitute firmware from a different board.
+The driver reads the card's own 64 KiB image, `113-R81KD-X10`, CRC32 `341b3eef`, and
+logs its size and CRC32. A saved copy is `results/rv64/cedar-20261105/cedar.rom`, for
+inspecting it offline; do not substitute firmware from a different board.
 
 `./rv64/build.sh` still builds `rv-smoke` and `target/dross-rv64.Image` for the
 native acceptance runner. The GPU image has its own filename; the generic
