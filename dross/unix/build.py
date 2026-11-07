@@ -33,8 +33,7 @@ for source,name in [('probe/main.c','unix-probe'),('probe/sigwait.c','sigwait-ch
 run(['zig','cc','-target',f'{arch.name}-linux-musl','-O2','-shared','-fPIC',dross/'linux/dyntest/lib.c','-o',out/'libdrosstest.so'])
 run(['zig','build-exe','-target',f'{arch.name}-linux-musl','-dynamic','-lc','-O','ReleaseSmall',dross/'linux/dyntest/main.c',f'-femit-bin={out}/dyntest'])
 
-# Go, for linux/gocheck: only what checks Go programs on the Linux interface uses it. Nothing here needs the network to build
-# that but this toolchain, which is run from outside the check's directory settings.
+# Go, for linux/gocheck, which checks what Go programs need of the Linux interface. Nothing else here uses it.
 if arch.name == 'x86_64':
  GO={('Linux','x86_64'):('linux-amd64','65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40'),
      ('Darwin','arm64'):('darwin-arm64','dd3908cf20959d798c1e06ebe5b72213f0505ce01373b40ce3110975a6cd99c2')}
