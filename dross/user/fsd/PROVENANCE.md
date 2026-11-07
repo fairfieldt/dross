@@ -58,6 +58,8 @@ that revision. Local changes are recorded in `patches/`:
 - `0016-checksum-index-block-after-removal.patch` sets the checksum of an index block whose entries changed when removing
   extents, in a tree with two levels of index. Upstream released it without one, so the block's next read failed its
   checksum, and a truncation in one step left it so on the disk.
+- `0017-crc32c-by-words.patch` computes CRC32C eight bytes at a time where there's no instruction: 4 KiB takes 18.3 us
+  instead of 38 us on the U74, which spends a third of a large file's write on these (results/rv64-nvme-20261106/fsd-analysis/batch2).
 - `0018-verify-a-cached-bitmap-once.patch` checks a cached block bitmap's checksum once, as Linux does, instead of on every
   allocation. Whatever fills the buffer again clears the mark: `tests/verified-test.c`.
 - `0019-allocate-a-run-in-one-bitmap-update.patch` takes the rest of a write's blocks in one allocation, with one bitmap checksum, as Linux's
