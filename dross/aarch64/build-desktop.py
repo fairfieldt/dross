@@ -117,9 +117,13 @@ reboot
             alias.mode = 0o777
             archive.addfile(alias)
         archive.add(quake / 'pak0.pak', arcname='root/quake/id1/pak0.pak')
-        for name in ['SOURCES', 'licenses']:
-            if (mesa / name).exists():
-                archive.add(mesa / name, arcname='usr/share/licenses/mesa/' + name)
+        if (mesa / 'SOURCES').exists():
+            archive.add(mesa / 'SOURCES', arcname='usr/share/licenses/mesa/SOURCES')
+        notices = mesa / 'licenses'
+        if not notices.exists():
+            notices = mesa.parent / 'licenses'
+        if notices.exists():
+            archive.add(notices, arcname='usr/share/licenses/mesa/licenses')
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'),
                 ('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
     modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem')]
