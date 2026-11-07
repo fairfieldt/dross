@@ -2,7 +2,8 @@
 """The Unmatched's whole desktop as one bundle: the OpenGL compositor, gpud and Mesa r600, the shell in a terminal with CPython, and the
 launcher with what `desktop/oscar/apps.conf` lists, with `oscar-quakegl` for Quake. Needs `python3 unix/build.py --arch riscv64` and
 `python3 linux/python/fetch-alpine.py --arch riscv64` first. MESA names `desktop/gpu/build-mesa-rv64.sh`'s install root,
-with its headers, and QUAKE_DATA the directory holding the player's `pak0.pak`. Writes target/rv64-gl/desktop-bundle, which holds that data,
+with its headers, and QUAKE_DATA the directory holding the player's `pak0.pak`. With WEBB3_KEY, a file holding webb3's device key for this
+machine, the client signs in by itself; without it, it asks for a server in Settings. Writes target/rv64-gl/desktop-bundle, which holds that data and any key,
 and with --test what `desktop/quakegl/test-qemu.py` boots, target/rv64-gl/desktop-test-bundle and desktop-board-test-bundle: the same, with a
 seat on the serial console."""
 import argparse, os, subprocess, tarfile
@@ -79,6 +80,9 @@ def main():
     for name in NATIVE:
         modules[name] = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release' / name
     modules['oscar-python'] = ROOT / 'target/micropython/cargo/riscv64gc-unknown-none-elf/release/oscar-python'
+    if os.environ.get('WEBB3_KEY'):
+        modules['webb3-key'] = Path(os.environ['WEBB3_KEY'])
+        modules['webb3-ca'] = ROOT / 'desktop/webb3/ca/roots.pem'
     pack(OUTPUT / 'desktop-bundle', list(modules.items()), include_entropy=False)
     if args.test:
         marker = OUTPUT / 'seat-test'
