@@ -597,3 +597,120 @@ fn a_seat_key_through_the_window_server_types_on_its_layout() {
     }
     assert!(screen(&mut ui).contains("سلا"), "{}", screen(&mut ui));
 }
+
+/// Everything drawn again on a new canvas, from what the terminal holds now, against what the backend had.
+fn matches_a_full_repaint(ui: &mut Ui<Headless>, app: &mut Trash, at: &str) {
+    settle(ui, app);
+    let shown = ui.backend().pixels.clone();
+    app.feed(ui, b"");
+    let (width, height) = (ui.canvas().width(), ui.canvas().height());
+    ui.backend_mut().pending.push_back(BackendEvent::Resize { width, height });
+    settle(ui, app);
+    let full = &ui.backend().pixels;
+    if let Some(wrong) = shown.iter().zip(full).position(|(a, b)| a != b) {
+        let (x, y) = (wrong as u32 % width, wrong as u32 / width);
+        panic!("{at}: pixel {x}, {y} shows {:06x}, and a full repaint shows {:06x}", shown[wrong], full[wrong]);
+    }
+}
+fn overlaps(a: Rect, b: Rect) -> bool {
+    let both = a.intersect(b);
+    both.w != 0 && both.h != 0
+}
+
+// What `Backend::present` is told is all that `Window::present_damage` copies to the window server.
+#[test]
+fn a_key_presents_two_cells_and_nothing_around_the_terminal() {
+    // The default window, and the one the RISC-V desktop gives it.
+    for (width, height) in [(WIDTH, HEIGHT), (1000, 700)] {
+        let mut ui = window(width, height);
+        let mut app = Trash::shell(&mut ui);
+        settle(&mut ui, &mut app);
+        let (scrollbar, older) = (bar(&mut ui).rect, button(&mut ui, "Older").rect);
+        // The first key also tells the scrollbar how long a page is.
+        press(&mut ui, &mut app, Key::Character('l'), 0);
+        for letter in "s -l".chars() {
+            let frames = ui.backend().frames;
+            press(&mut ui, &mut app, Key::Character(letter), 0);
+            assert_eq!(ui.backend().frames, frames + 1, "one present");
+            let damage = ui.backend().last_damage.clone();
+            assert_eq!(damage.len(), 1, "{damage:?}");
+            assert_eq!((damage[0].w, damage[0].h), (2 * 8, 18), "{damage:?}");
+            assert!(!overlaps(damage[0], scrollbar) && !overlaps(damage[0], older), "{damage:?}");
+            matches_a_full_repaint(&mut ui, &mut app, "a key");
+        }
+        let frames = ui.backend().frames;
+        press(&mut ui, &mut app, Key::Left, 0);
+        assert_eq!(ui.backend().frames, frames + 1);
+        assert_eq!(ui.backend().last_damage[0].h, 18, "the cursor moved along its row");
+        matches_a_full_repaint(&mut ui, &mut app, "the cursor");
+    }
+}
+
+#[test]
+fn the_scrollbar_redraws_when_the_history_grows() {
+    let (mut ui, mut app) = terminal();
+    app.feed(&mut ui, &lines(100));
+    matches_a_full_repaint(&mut ui, &mut app, "lines");
+    let before = bar(&mut ui).value;
+    app.feed(&mut ui, b"one more\r\n");
+    settle(&mut ui, &mut app);
+    assert_ne!(bar(&mut ui).value, before);
+    matches_a_full_repaint(&mut ui, &mut app, "the scrollbar");
+}
+
+#[test]
+fn random_keys_and_bytes_show_what_a_full_repaint_shows() {
+    let rounds: u64 = std::env::var("TERM_FUZZ_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+    let mut state = 0x9E3779B97F4A7C15u64;
+    let mut next = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    for scale in [1, 2] {
+        for peer in [false, true] {
+            let mut ui = Ui::open(Headless::default(), UiOptions { scale, ..options(WIDTH, HEIGHT, "en") }).unwrap();
+            let mut app = if peer { Trash::terminal(&mut ui) } else { Trash::shell(&mut ui) };
+            settle(&mut ui, &mut app);
+            for round in 0..rounds {
+                let what = next(14);
+                match what {
+                    0..=3 => press(&mut ui, &mut app, Key::Character((b'a' + next(26) as u8) as char), 0),
+                    4 => press(&mut ui, &mut app, Key::Enter, 0),
+                    5 => press(&mut ui, &mut app, Key::Backspace, 0),
+                    6 => press(&mut ui, &mut app, [Key::Left, Key::Right, Key::Up, Key::Down][next(4) as usize], 0),
+                    7 => press(&mut ui, &mut app, [Key::PageUp, Key::PageDown][next(2) as usize], 0),
+                    8 => press(&mut ui, &mut app, Key::Character(['l', 'c', 'u'][next(3) as usize]), Mods::CTRL),
+                    9 => {
+                        click(&mut ui, &mut app, ["Older", "Newer", "Clear"][next(3) as usize]);
+                    }
+                    10 => {
+                        let delta = next(5) as i32 - 2;
+                        ui.input(Input::Wheel { x: 200, y: 100, delta });
+                        settle(&mut ui, &mut app);
+                    }
+                    11 => {
+                        ui.backend_mut().pending.push_back(BackendEvent::Focus(next(2) == 0));
+                        settle(&mut ui, &mut app);
+                    }
+                    12 => {
+                        let (width, height) = (MIN_WIDTH * scale + next(400) as u32, MIN_HEIGHT * scale + next(300) as u32);
+                        ui.backend_mut().pending.push_back(BackendEvent::Resize { width, height });
+                        settle(&mut ui, &mut app);
+                    }
+                    _ => {
+                        let bytes = lines(next(40) as usize);
+                        if peer {
+                            app.feed(&mut ui, &bytes);
+                            app.feed(&mut ui, b"\x1b[3;3H\x1b[42mcolor\x1b[0m\x1b[?1049h\x1b[1;1Hfull\x1b[?1049l");
+                        } else {
+                            app.command(&mut ui, "help", &mut Files);
+                        }
+                    }
+                }
+                matches_a_full_repaint(&mut ui, &mut app, &format!("scale {scale}, peer {peer}, round {round}: {what}"));
+            }
+        }
+    }
+}

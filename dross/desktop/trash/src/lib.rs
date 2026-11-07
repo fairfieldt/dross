@@ -351,18 +351,18 @@ impl Trash {
     }
     fn start_shell<B: Backend>(&mut self, ui: &mut Ui<B>) {
         let shell = &self.shell;
-        ui.update(self.screen, |screen, cx| {
+        ui.update_in_place(self.screen, |screen, cx| {
             if let (Some(shell), Some(model)) = (shell, screen.view.model_mut()) {
                 shell.start(model);
             }
-            screen.view.prepare_glyphs(cx);
+            screen.view.show_changes(cx);
         });
     }
     /// Bytes from the stream's peer.
     pub fn feed<B: Backend>(&mut self, ui: &mut Ui<B>, bytes: &[u8]) {
-        ui.update(self.screen, |screen, cx| {
+        ui.update_in_place(self.screen, |screen, cx| {
             screen.view.feed(bytes);
-            screen.view.prepare_glyphs(cx);
+            screen.view.show_changes(cx);
         });
         self.keep_bar_in_step(ui);
     }
@@ -375,11 +375,11 @@ impl Trash {
         let Some(shell) = &mut self.shell else {
             return;
         };
-        ui.update(self.screen, |screen, cx| {
+        ui.update_in_place(self.screen, |screen, cx| {
             if let Some(model) = screen.view.model_mut() {
                 shell.command(line, model, env);
             }
-            screen.view.prepare_glyphs(cx);
+            screen.view.show_changes(cx);
         });
         self.closed |= shell.exited;
         self.keep_bar_in_step(ui);
@@ -428,10 +428,11 @@ impl Trash {
         self.keep_bar_in_step(ui);
     }
     fn clear<B: Backend>(&mut self, ui: &mut Ui<B>) {
-        ui.update(self.screen, |screen, _| {
+        ui.update_in_place(self.screen, |screen, cx| {
             if let Some(model) = screen.view.model_mut() {
                 model.clear();
             }
+            screen.view.show_changes(cx);
         });
         if self.shell.is_some() {
             self.shell = Some(Shell::default());
@@ -440,14 +441,14 @@ impl Trash {
     }
     /// Half a page older if `pages` is positive, or newer.
     fn page<B: Backend>(&mut self, ui: &mut Ui<B>, pages: i32) {
-        ui.update(self.screen, |screen, cx| {
+        ui.update_in_place(self.screen, |screen, cx| {
             let lines = screen.half_page() * pages;
             screen.view.scroll(cx, lines);
         });
     }
     fn take_keys<B: Backend>(&mut self, ui: &mut Ui<B>, env: &mut impl Environment) {
         let (shell, input) = (&mut self.shell, &mut self.input);
-        ui.update(self.screen, |screen, cx| {
+        ui.update_in_place(self.screen, |screen, cx| {
             let keys = core::mem::take(&mut screen.keys);
             if let Some(model) = screen.view.model_mut() {
                 for (key, mods) in keys {
@@ -463,7 +464,7 @@ impl Trash {
                     }
                 }
             }
-            screen.view.prepare_glyphs(cx);
+            screen.view.show_changes(cx);
         });
         self.closed |= self.shell.as_ref().is_some_and(|shell| shell.exited);
     }
@@ -472,7 +473,7 @@ impl Trash {
             return;
         };
         let (max, value) = (bar.max, bar.value);
-        ui.update(self.screen, |screen, cx| {
+        ui.update_in_place(self.screen, |screen, cx| {
             if let Some(model) = screen.view.model() {
                 let lines = max.saturating_sub(value) as i32 - model.view_offset() as i32;
                 screen.view.scroll(cx, lines);
@@ -489,8 +490,9 @@ impl Trash {
             return;
         };
         if (bar.max, bar.value, bar.page) != (max, value, page) {
-            ui.update(self.bar, |bar, _| {
+            ui.update_in_place(self.bar, |bar, cx| {
                 (bar.max, bar.value, bar.page) = (max, value, page);
+                cx.repaint();
             });
         }
     }
