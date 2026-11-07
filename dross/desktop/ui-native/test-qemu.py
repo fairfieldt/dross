@@ -272,7 +272,7 @@ def apps():
     check_past_edge('small-notepad', 'small-menu', 'small-after', (NOTEPAD[0] + 60, NOTEPAD[1] + 160, NOTEPAD[0] + 120, NOTEPAD[1] + 200))
 
 
-def boot_and_type(destination, disk, keys, ready='input ready', memory='2G'):
+def boot_and_type(destination, disk, keys, ready='input ready'):
     """Runs the staged image with this disk, types the keys once the log says `ready`, and returns the log and QEMU's status."""
     esp = destination / 'esp'
     shutil.rmtree(esp, ignore_errors=True)
@@ -290,7 +290,7 @@ def boot_and_type(destination, disk, keys, ready='input ready', memory='2G'):
     with log.open('w') as stream:
         status = subprocess.run(
             ['timeout', os.getenv('TIMEOUT', '260'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
-             '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', memory, '-device', 'intel-iommu,intremap=off',
+             '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
              '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
@@ -1814,50 +1814,94 @@ def six_real():
         pass
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-six-real-init.conf', '--rootfs', rootfs,
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
-    keys = ['pause', 'pause'] + typed_keys(':set rootdir=/src\n') + typed_keys(':set rundir=/src/hello\n') + typed_keys(':e hello/src/main.rs\n') + ['pause', 'pause', 'shot-opened']
-    keys += typed_keys(':Git\n') + ['pause'] * 12 + ['shot-git', 'ret', 'pause', 'pause', 'shot-git-open']
-    # A real build fails, and a place in what it says is where `:cn` goes. A good build ends well.
-    keys += typed_keys(":!cargo build\n") + ['pause'] * 40 + ['shot-build']
-    keys += typed_keys(':cn\n') + ['pause', 'pause', 'shot-placed']
-    # The language server takes the same mistake from the file itself, and goes on hearing what's typed.
-    keys += typed_keys(':cclose\n') + typed_keys(':set lsp\n') + typed_keys('Oa') + ['esc'] + ['pause'] * 180 + ['shot-marked']
-    keys += typed_keys(':Problems\n') + ['pause', 'pause', 'shot-problems', 'esc', 'pause']
-    # Taking the mistakes away clears the marks, and then it builds and runs.
-    keys += typed_keys('ddf;i1') + ['esc'] + typed_keys(':w\n') + ['pause'] * 60 + ['shot-fixed']
-    keys += typed_keys(":!cargo run\n") + ['pause'] * 40 + ['shot-ran']
-    # A mistake only rustc can see: on a save, rust-analyzer runs `cargo check`, and what it says marks the line.
-    keys += typed_keys(':cclose\n') + typed_keys('Olet y: u8 = "a";') + ['esc'] + typed_keys(':w\n') + ['pause'] * 90 + ['shot-checked']
-    keys += typed_keys('dd:w\n') + ['pause'] * 45 + ['shot-clear']
-    log, status = boot_and_type(destination, disk, keys, ready='started oscar-six', memory=os.getenv('MEM', '8G'))
-    for name in ['windows', 'opened', 'git', 'git-open', 'build', 'placed', 'marked', 'problems', 'fixed', 'ran', 'checked', 'clear', 'typed']:
-        if (destination / f'{name}.ppm').exists():
-            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
-    text = log.read_text(errors='replace')
+    machine = NetworkedMachine(destination, ['-net', 'none', '-drive', f'if=none,id=stick,format=raw,file={disk}',
+                                             '-device', 'usb-storage,bus=xhci.0,drive=stick'], memory=os.getenv('MEM', '8G'))
+    log = lambda: machine.log.read_text(errors='replace')
+    def marks(name):
+        """How many red pixels are in the gutter's left edge, where a line with a problem has its bar."""
+        head = (destination / f'{name}.ppm').read_bytes().split(b'\n', 3)
+        width, _ = map(int, head[1].split())
+        pixels = head[3]
+        return sum(1 for y in range(90, 460) for x in range(81, 84)
+                   if pixels[(y * width + x) * 3] > 140 and pixels[(y * width + x) * 3 + 1] < 90 and pixels[(y * width + x) * 3 + 2] < 90)
+    try:
+        machine.until('Six', lambda: 'started oscar-six' in log() or "didn't start" in log())
+        time.sleep(4)
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(str(machine.monitor))
+            def type_in(text):
+                for key in typed_keys(text):
+                    connection.sendall(f'sendkey {key}\n'.encode())
+                    time.sleep(0.15)
+            def until_marks(name, wanted):
+                """Looks at the screen until the gutter has marks or hasn't, and says how long that took: it's up to the language server."""
+                start = time.monotonic()
+                def looks():
+                    machine.shot(connection, name)
+                    return bool(marks(name)) == wanted
+                machine.until(name, looks)
+                print(f'{name}: after {time.monotonic() - start:.0f} s', flush=True)
+            type_in(':set rootdir=/src\n:set rundir=/src/hello\n:e hello/src/main.rs\n')
+            time.sleep(3)
+            machine.shot(connection, 'opened')
+            if marks('opened'):
+                raise SystemExit(f'marks before any language server; see {destination}')
+            # Git's list, and Enter on its first row.
+            type_in(':Git\n')
+            time.sleep(15)
+            machine.shot(connection, 'git')
+            machine.press(connection, 'ret')
+            time.sleep(2)
+            machine.shot(connection, 'git-open')
+            # A real build fails, and a place in what it says is where `:cn` goes.
+            type_in(':!cargo build\n')
+            time.sleep(45)
+            machine.shot(connection, 'build')
+            type_in(':cn\n')
+            time.sleep(2)
+            machine.shot(connection, 'placed')
+            # The language server takes the same mistake from the file itself, and goes on hearing what's typed.
+            type_in(':cclose\n:set lsp\nOa')
+            machine.press(connection, 'esc')
+            until_marks('marked', True)
+            type_in(':Problems\n')
+            time.sleep(2)
+            machine.shot(connection, 'problems')
+            machine.press(connection, 'esc')
+            time.sleep(1)
+            # Taking the mistakes away clears the marks, and then it builds and runs.
+            type_in('ddf;i1')
+            machine.press(connection, 'esc')
+            type_in(':w\n')
+            until_marks('fixed', False)
+            type_in(':!cargo run\n')
+            time.sleep(45)
+            machine.shot(connection, 'ran')
+            # A mistake only rustc can see: on a save, rust-analyzer runs `cargo check`, and what it says marks the line.
+            type_in(':cclose\nOlet y: u8 = "a";')
+            machine.press(connection, 'esc')
+            type_in(':w\n')
+            until_marks('checked', True)
+            type_in('dd:w\n')
+            until_marks('clear', False)
+            connection.sendall(b'quit\n')
+        machine.qemu.wait(timeout=30)
+    finally:
+        machine.qemu.kill()
+    text = log()
     for line in text.splitlines():
         if 'launcher:' in line or 'oscar-six' in line or 'six-run' in line or 'panic' in line:
             print(line[:170])
     debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
     main_rs = subprocess.run([debugfs, '-R', 'cat /src/hello/src/main.rs', str(disk)], capture_output=True).stdout
     built = subprocess.run([debugfs, '-R', 'stat /src/hello/target/debug/hello', str(disk)], capture_output=True, text=True).stdout
-    def marks(name):
-        """How many red pixels are in the gutter's left edge, where a line with a problem has its bar."""
-        data = (destination / f'{name}.ppm').read_bytes()
-        head = data.split(b'\n', 3)
-        width, height = map(int, head[1].split())
-        pixels = head[3]
-        return sum(1 for y in range(90, 460) for x in range(81, 84)
-                   if pixels[(y * width + x) * 3] > 140 and pixels[(y * width + x) * 3 + 1] < 90 and pixels[(y * width + x) * 3 + 2] < 90)
-    counts = {name: marks(name) for name in ['opened', 'marked', 'fixed', 'checked', 'clear']}
     print('main.rs', repr(main_rs))
     print('built', 'Inode' in built)
-    print('red in the gutter', counts)
     wanted = b'fn main() {\n    let x = 1;\n    println!("{x}");\n}\n'
     if main_rs != wanted or 'Inode' not in built:
         raise SystemExit(f'main.rs holds {main_rs!r}, or nothing was built; see {destination}')
-    if counts['opened'] or not counts['marked'] or counts['fixed'] or not counts['checked'] or counts['clear']:
-        raise SystemExit(f'the language server marks went {counts}; see {destination}')
     if 'panic' in text:
-        raise SystemExit(f'a panic; see {log}')
+        raise SystemExit(f'a panic; see {machine.log}')
     print('six with real programs: ok')
 
 
