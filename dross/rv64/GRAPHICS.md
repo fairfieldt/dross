@@ -171,7 +171,8 @@ two drivers claiming the same PLIC source independently.
 | ASMedia `1b21:1142` xHCI | Native DMA/MSI, hubs, keyboard/mouse, USB block writes and ext4 marker-file read validated; shared PCI broker | Hotplug and wider device coverage |
 | GEM Ethernet and PHY | Native 1 Gb/s full duplex, DHCP and external binary TCP echo through Netstack3 validated; clean DMA/account teardown | DHCP renewal, physical IPv6 and sustained throughput |
 | microSD over SiFive SPI | Native capacity and block-zero read; SPI state restoration validated | Filesystem/write integration; preserve boot firmware during development |
-| NVMe / M.2 Wi-Fi | No endpoint found in this inventory | Optional if hardware is installed; platform and device drivers |
+| NVMe, Intel 600p in the M.2 slot (06:00.0) | Native polled `nvmed` on physical DMA: reads, writes, ext4 through fsd across a warm reset, clean stop and DMA reclaim. See `user/nvmed/README.md` | Not in the desktop image; MSI |
+| M.2 Wi-Fi | No endpoint found in this inventory | Optional if hardware is installed; platform and device drivers |
 | Cedar HDMI audio | Native HDA, HDMI mode/AFMT, finite quiet PCM and teardown validated; digital capture contains stereo test data | Capture timing/quality audit and persistent audio-service integration |
 | I²C, TMP451, DA9063 PMIC/RTC | Native identity, temperature and RTC reads with state restoration validated | RTC time setting and power/reset transitions |
 | GPIO, PWM | Firmware nodes present | No native consumer tested |

@@ -1,0 +1,26 @@
+[package]
+name = "nvmed"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+native = ["dross-rt/runtime"]
+
+[dependencies]
+dross-abi = { path = "../../abi" }
+dross-rt = { path = "../rt", default-features = false }
+
+[[bin]]
+name = "nvmed"
+path = "src/main.rs"
+required-features = ["native"]
+test = false
+bench = false
+
+[[bin]]
+name = "nvme-check"
+path = "src/bin/nvme-check.rs"
+required-features = ["native"]
+test = false
+bench = false

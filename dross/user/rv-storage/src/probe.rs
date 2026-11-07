@@ -21,13 +21,13 @@ pub struct FileProbe {
     server_exit: Option<i64>,
     client_exit: Option<i64>,
 }
-fn pair() -> Result<(OwnedHandle, OwnedHandle), Error> {
+pub fn pair() -> Result<(OwnedHandle, OwnedHandle), Error> {
     let (a, b) = sys::channel_create()?;
     // Each newly created slot has exactly one owner until a successful transfer.
     Ok(unsafe { (OwnedHandle::from_raw(a), OwnedHandle::from_raw(b)) })
 }
-fn raw(handle: &OwnedHandle) -> Handle { handle.as_handle().as_raw() }
-fn spawn_image(account: Handle, image: &[u8], name: &str,
+pub fn raw(handle: &OwnedHandle) -> Handle { handle.as_handle().as_raw() }
+pub fn spawn_image(account: Handle, image: &[u8], name: &str,
     handles: Vec<(&str, OwnedHandle)>, values: &[(&str, &str)]) -> Result<OwnedHandle, Error> {
     if image.len() < 64 || &image[..6] != b"\x7fELF\x02\x01" || u16::from_le_bytes([image[18], image[19]]) != 243 {
         return Err(Error::BadElf);

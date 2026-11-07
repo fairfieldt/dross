@@ -359,7 +359,7 @@ has no persistent auto-start setting. Its old SBI firmware does not provide
 the shutdown operation used by this payload, so successful completion halts.
 JTAG warm reset is validated; remote cold power-button control is being assembled.
 
-USB hotplug, persistent HDMI audio service, NVMe, DMA isolation and a cold PCIe host
+USB hotplug, persistent HDMI audio service, DMA isolation and a cold PCIe host
 initialization remain outside the validated scope. Firmware's ability to load
 from USB is not a Dross storage-driver result.
 
