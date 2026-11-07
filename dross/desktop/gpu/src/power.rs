@@ -217,7 +217,7 @@ impl Control {
         &mut self,
         output: &mut Output,
         server: &mut Server,
-        _display: &mut Display,
+        display: &mut Display,
     ) -> Result<(), Error> {
         if self.flush()
             && let Some(channel) = self.channel
@@ -254,15 +254,16 @@ impl Control {
                 }
             }
         }
-        if self.machine.state() == State::Running
-            && server.is_dirty()
-            && let Err(error) = output.render(server)
-        {
-            eprintln!(
-                "windowd power: render failed, resources retained: {}",
-                error.status
-            );
-            return Err(Error::NoResources);
+        if self.machine.state() == State::Running && server.is_dirty() {
+            if let Err(error) = output.render(server) {
+                eprintln!(
+                    "windowd power: render failed, resources retained: {}",
+                    error.status
+                );
+                return Err(Error::NoResources);
+            }
+            display.scene_taken();
+            display.scene_shown();
         }
         Ok(())
     }

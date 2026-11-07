@@ -545,18 +545,25 @@ fn run() -> Result<i32, String> {
     oscar_desktop_native::windowd::SPAWN_THREAD.store(spawn as usize, std::sync::atomic::Ordering::Relaxed);
     let bounds = Rect::new(0, 0, width, height);
     let mut rendering = false;
-    Ok(oscar_desktop_native::windowd::run_with(b, oscar_desktop::server::TOTAL_PIXELS, |server, display| {
+    Ok(oscar_desktop_native::windowd::run_with_dimensions_step(b, oscar_desktop::server::TOTAL_PIXELS, (width, height), |server, display| {
         // One frame at a time. New damage waits here and joins the next one.
         if rendering {
             match done.try_recv() {
-                Ok(()) => rendering = false,
+                Ok(()) => {
+                    rendering = false;
+                    display.scene_shown();
+                }
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => return Err(Error::PeerClosed),
             }
         }
+        if !server.is_dirty() {
+            return Ok(());
+        }
         let mut recorder = Recorder { bounds, commands: Vec::new() };
         server.paint(&mut recorder).map_err(|_| Error::InvalidArgs)?;
         send_frame.send(Frame { commands: recorder.commands, flipper: display.flipper() }).map_err(|_| Error::PeerClosed)?;
+        display.scene_taken();
         rendering = true;
         Ok(())
     }))

@@ -389,6 +389,27 @@ fn spawn_thread(work: Box<dyn FnOnce() + Send>) {
     }
 }
 
+/// FrameDones on their way to clients, by how far their pixels have got.
+#[derive(Default)]
+struct HeldFrames {
+    read: Vec<Delivery>,
+    in_scene: Vec<Delivery>,
+    done: Vec<Delivery>,
+}
+impl HeldFrames {
+    /// Keeps the FrameDones among a request's answers and returns the rest.
+    fn hold(&mut self, out: Vec<Delivery>) -> Vec<Delivery> {
+        let (frames, rest): (Vec<_>, Vec<_>) = out.into_iter().partition(|d| matches!(d.packet.message, Message::FrameDone));
+        self.read.extend(frames);
+        rest
+    }
+    fn scene_taken(&mut self) {
+        self.in_scene.append(&mut self.read);
+    }
+    fn scene_shown(&mut self) {
+        self.done.append(&mut self.in_scene);
+    }
+}
 /// A renderer thread's way to the display.
 #[derive(Clone, Copy)]
 pub struct Flipper {
@@ -431,6 +452,7 @@ fn request_present(present: Option<Handle>, request: &crate::present::Request) {
 pub struct Display {
     present: Option<Handle>,
     notify: Handle,
+    frames: HeldFrames,
     offset: u64,
     bytes: u64,
     at: *mut u32,
@@ -481,6 +503,15 @@ impl Display {
             .expect("staging damage bounds");
             self.submit(ranges);
         }
+    }
+    /// Everything read so far is in the scene the renderer just took. A client hears
+    /// FrameDone once that scene is on screen, so it draws at most once per update.
+    pub fn scene_taken(&mut self) {
+        self.frames.scene_taken();
+    }
+    /// The scene last taken is on screen.
+    pub fn scene_shown(&mut self) {
+        self.frames.scene_shown();
     }
     /// What a renderer on its own thread needs to show its surfaces.
     pub fn flipper(&self) -> Flipper {
@@ -541,10 +572,11 @@ pub fn run_with(
 ) -> i32 {
     run_common(b, total_pixels, None, move |server, display| {
         if server.is_dirty() {
-            render(server, display)
-        } else {
-            Ok(())
+            render(server, display)?;
+            display.scene_taken();
+            display.scene_shown();
         }
+        Ok(())
     })
 }
 /// A compositor may use logical window coordinates independent of a rotated
@@ -557,14 +589,16 @@ pub fn run_with_dimensions(
 ) -> i32 {
     run_common(b, total_pixels, Some(logical), move |server, display| {
         if server.is_dirty() {
-            render(server, display)
-        } else {
-            Ok(())
+            render(server, display)?;
+            display.scene_taken();
+            display.scene_shown();
         }
+        Ok(())
     })
 }
 /// Private compositor lifecycle adapter. The step runs once per event-loop
-/// iteration, including when no client damage exists. It owns rendering policy
+/// iteration, including when no client damage exists. It owns rendering policy,
+/// and tells `Display` when it takes a scene and when that scene is on screen,
 /// while this loop retains the same Server, client surfaces and connections.
 pub fn run_with_dimensions_step(
     b: Bootstrap,
@@ -627,6 +661,7 @@ fn run_common(
     let mut display = Display {
         present: b.handle("present"),
         notify,
+        frames: HeldFrames::default(),
         offset,
         bytes: len,
         at: (at + offset) as *mut u32,
@@ -925,6 +960,7 @@ fn run_common(
                                 }
                                 _ => server.request(id, p),
                             };
+                            let out = display.frames.hold(out);
                             queue(&mut connections, out);
                         }
                         Err(_) => {
@@ -969,6 +1005,8 @@ fn run_common(
         if render(&mut server, &mut display).is_err() {
             return 1;
         }
+        let done = core::mem::take(&mut display.frames.done);
+        queue(&mut connections, done);
         // A deadline also retries backpressure: channel bindings signal readable,
         // not writable. Rendering adapters must bound any GPU waits.
         match sys::notify_wait(notify, sys::after_ms(16)) {
@@ -986,6 +1024,22 @@ mod pending_tests;
 #[cfg(test)]
 mod seat_tests {
     use super::*;
+    #[test]
+    fn frame_done_waits_for_the_scene_holding_its_pixels() {
+        let answer = |serial, message| Delivery { client: 1, packet: Packet::new(serial, 1, message) };
+        let mut frames = HeldFrames::default();
+        let rest = frames.hold(vec![answer(1, Message::FrameDone), answer(2, Message::Close)]);
+        assert_eq!(rest.len(), 1);
+        frames.scene_taken();
+        // Read while that scene renders, so it belongs to the next one.
+        assert!(frames.hold(vec![answer(3, Message::FrameDone)]).is_empty());
+        frames.scene_shown();
+        assert_eq!(core::mem::take(&mut frames.done).iter().map(|d| d.packet.serial).collect::<Vec<_>>(), [1]);
+        frames.scene_taken();
+        assert!(frames.done.is_empty());
+        frames.scene_shown();
+        assert_eq!(frames.done[0].packet.serial, 3);
+    }
 
     fn pointer(x: i32, y: i32, down: bool) -> Input {
         Input::Pointer { x, y, down }
