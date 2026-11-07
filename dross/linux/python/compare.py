@@ -22,7 +22,7 @@ def failures(paths):
                 if lines[j].strip() and not lines[j].startswith('---'):
                     last = lines[j].strip()
                 j += 1
-            found[m.group(3).rsplit('.', 1)[0] + '.' + m.group(2)] = (m.group(1), re.sub(r'0x[0-9a-f]+|\d+', '#', last)[:110])
+            found[m.group(3).rsplit('.', 1)[0] + '.' + m.group(2)] = (m.group(1), re.sub(r'0x[0-9a-f]+|\d+|@?test_python_\S+|pymp-\S+|@test_\S+', '#', last)[:110])
     return found, totals
 
 

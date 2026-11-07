@@ -150,8 +150,7 @@ def desktop():
     linux = ROOT / 'desktop/target/rv64-linux/riscv64gc-unknown-linux-musl/release'
     native = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release'
     fonts = {name: ROOT / 'desktop/fonts' / name for name in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']}
-    init = Path(os.environ.get('RV64_DESKTOP_INIT', ROOT / 'target/rv64-modules/rv-desktop.elf'))
-    return {'init': init, 'unixd': STAGE / 'unixd', 'unix-netd': STAGE / 'unix-netd',
+    return {'init': ROOT / 'target/rv64-modules/rv-desktop.elf', 'unixd': STAGE / 'unixd', 'unix-netd': STAGE / 'unix-netd',
             'unix-terminal-bridge': STAGE / 'unix-terminal-bridge', 'rootfs.tar': desktop_root(),
             'oscar-terminal': native / 'oscar-terminal', 'oscar-launcher': native / 'oscar-launcher',
             'oscar-term': linux / 'oscar-term', 'oscar-doom': linux / 'oscar-doom', **fonts}, None
@@ -159,11 +158,25 @@ def desktop():
 
 CORE = ['test_threading', 'test_thread', 'test_mmap', 'test_fork1', 'test_select', 'test_selectors', 'test_tempfile',
         'test_fcntl', 'test_pty', 'test_time', 'test_subprocess', 'test_signal', 'test_shutil', 'test_os']
+# test_asyncio's modules, grouped by their time under QEMU to fit the board's limit: results/rv64-linuxprog-20261106/qemu3/.
+ASYNCIO = [
+    'test_asyncio.test_base_events test_asyncio.test_buffered_proto test_asyncio.test_context test_asyncio.test_eager_task_factory',
+    'test_asyncio.test_events',
+    'test_asyncio.test_free_threading test_asyncio.test_futures test_asyncio.test_futures2 test_asyncio.test_graph test_asyncio.test_locks test_asyncio.test_pep492 test_asyncio.test_proactor_events test_asyncio.test_protocols test_asyncio.test_queues test_asyncio.test_runners test_asyncio.test_selector_events test_asyncio.test_sendfile test_asyncio.test_server',
+    'test_asyncio.test_sock_lowlevel',
+    'test_asyncio.test_ssl',
+    'test_asyncio.test_sslproto test_asyncio.test_staggered test_asyncio.test_streams test_asyncio.test_subprocess test_asyncio.test_taskgroups',
+    'test_asyncio.test_tasks',
+    'test_asyncio.test_threads test_asyncio.test_timeouts test_asyncio.test_tools test_asyncio.test_transports test_asyncio.test_unix_events test_asyncio.test_waitfor test_asyncio.test_windows_events test_asyncio.test_windows_utils',
+]
 MARKERS = {'doom': 'desktop test: ok', 'desktop': 'rv-desktop: native terminal first frame acknowledged PASS'}
 # What the headless desktop's check must print, from rv-desktop: first terminal, its close, the launcher's terminal and Doom. Doom's log is buffered, so its window is the doom cohort's to prove.
 QEMU_LINES = {'desktop': ['console: riscv64', 'Quit closed a terminal, desktop up', 'terminal closed, desktop up', 'terminal failed, desktop up', 'terminal ended Ok(1)', 'launcher: started oscar-term', 'console: dross',
                           'launcher: started oscar-doom', 'adding /freedoom1.wad']}
 # What a cohort types at the terminal through the UART, and what each must print.
+# The cohorts for one pass over the board, each within its time limit.
+BATCH = ['unix', 'probes', 'posix', 'personality', 'doom', 'desktop', 'py-probe', 'py-timers', *(f'py-{m[5:]}' for m in CORE),
+         'py-socket', 'py-epoll', *(f'py-asyncio-{i}' for i in range(len(ASYNCIO)))]
 TYPED = {'desktop': ['uname -m > /dev/console=>riscv64', '/usr/bin/dyntest > /dev/console 2>&1; echo dyn-$? > /dev/console=>dyn-0']}
 COHORTS = {
     'unix': unix, 'probes': probes, 'posix': posix, 'personality': personality, 'doom': doom, 'desktop': desktop,
@@ -171,6 +184,7 @@ COHORTS = {
     'py-probe': python('probe.py', 1), 'py-timers': python('timer_regression.py'),
     'py-socket': python('regr.py -v test_socket'), 'py-epoll': python('regr.py -v test_epoll'),
     'py-asyncio': python('regr.py -v test_asyncio'),
+    **{f'py-asyncio-{i}': python(f'regr.py -v {group}') for i, group in enumerate(ASYNCIO)},
     **{f'py-{module[5:]}': python(f'regr.py -v {module}') for module in CORE},
 }
 
@@ -279,7 +293,7 @@ def qemu(name, results, kernel, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('cohorts', nargs='*', help=' '.join(COHORTS))
+    parser.add_argument('cohorts', nargs='*', help=' '.join(COHORTS) + ' batch')
     parser.add_argument('--build', action='store_true', help='build the test programs')
     parser.add_argument('--results', type=Path)
     parser.add_argument('--kernel', type=Path, default=ROOT / 'target/dross-rv64-plain.Image')
@@ -291,6 +305,8 @@ def main():
         build()
     if args.qemu:
         raise SystemExit(1 if [name for name in args.cohorts if qemu(name, args.results, args.kernel, args.timeout)] else 0)
+    if args.cohorts == ['batch']:
+        args.cohorts = BATCH
     failed = [name for name in args.cohorts if run(name, args.results, args.kernel, min(args.timeout, RUN_LIMIT), args.repeat)]
     raise SystemExit(1 if failed else 0)
 

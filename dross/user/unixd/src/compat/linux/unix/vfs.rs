@@ -785,7 +785,7 @@ pub fn statfs(node: &Node) -> Result<[u8; 120], Errno> {
         None => {
             let (total, used) = (
                 total_limit() as u64 / 4096,
-                BYTES.load(Ordering::Relaxed) as u64 / 4096,
+                (BYTES.load(Ordering::Relaxed) as u64).div_ceil(4096),
             );
             let nodes = TREE.lock().nodes.len() as u64;
             (
