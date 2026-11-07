@@ -109,7 +109,10 @@ fn git_lists_what_changed_and_enter_opens_it() {
     told(&mut world, Tell::Exit { process, code: 0 });
     let list = world.ui.find(Role::List, "Results").unwrap();
     assert_eq!(list.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["M a.txt", "R new name.txt", "?? c.txt"]);
-    world.ui.invoke(list.id, oscar_ui::Action::ActivateRow(0));
+    // There's nothing to type here: the keyboard is on the list, with the first chosen.
+    assert!(list.focused);
+    assert!(world.ui.find(Role::TextField, "Look for").is_none());
+    world.ui.input(oscar_ui::Input::press(oscar_ui::Key::Enter, oscar_ui::Mods::default()));
     world.settle();
     assert_eq!(world.lines(), ["A"]);
 }

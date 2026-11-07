@@ -193,6 +193,8 @@ ui-native/test-qemu.py --python  # MicroPython's checks, then its prompt in the 
 ui-native/test-qemu.py --selfhost  # Builds Notepad in the terminal on dross and opens what it built; see linux/selfhost
 ui-native/test-qemu.py --six  # Six: opens a file, edits with Vim's keys, saves, and checks the bytes and the execute bit on the disk
 ui-native/test-qemu.py --six-linux  # Six's helper: a command in its terminal, Git and a language server; set OSCAR_UNIX_MODULES
+ui-native/test-qemu.py --six-source  # What Six is given through the broker, and what it gets without it
+ui-native/test-qemu.py --six-real  # Real Git, Cargo and rust-analyzer in Six; needs linux/selfhost/fetch.py, and SIX_ANALYZER for rust-analyzer
 ui-native/test-qemu.py --six-cost  # What a key costs in Six's native build
 ui-native/test-qemu.py --services  # Two Pythons, Notepad and two chat windows through the service broker
 ui-native/test-qemu.py --disk-desktop  # a desktop with only the core in its boot image, the rest from the root disk

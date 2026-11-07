@@ -869,10 +869,28 @@ impl Six {
         ui.update(self.panel_prompt, |label, _| label.set_message(prompt));
         ui.update(self.panel_list, |list, cx| list.set_rows(cx, Vec::new()));
         ui.update(self.panel_field, |field, cx| field.set_text(cx, text));
+        // Only what's being looked for has something to type.
+        let asks = matches!(panel, Panel::Finder | Panel::Search);
+        ui.set_visible(self.panel_field, asks);
         ui.update(self.panel_stack, |stack, _| stack.show(0));
         ui.set_visible(self.panel_stack, true);
         ui.frame().ok();
-        ui.focus(self.panel_field);
+        if asks {
+            ui.focus(self.panel_field);
+        } else {
+            ui.focus(self.panel_list);
+        }
+    }
+
+    /// The list is what's been found, with the first selected for Enter.
+    fn fill_panel<B: Backend>(&mut self, ui: &mut Ui<B>, rows: Vec<ListRow>) {
+        let first = rows.first().map(|row| row.key.clone());
+        ui.update(self.panel_list, |list, cx| {
+            list.set_rows(cx, rows);
+            if let Some(first) = &first {
+                list.select_key(first);
+            }
+        });
     }
 
     fn close_panel<B: Backend>(&mut self, ui: &mut Ui<B>) {
@@ -1079,7 +1097,8 @@ impl Six {
                     Some(code) => m::build_failed(format!("{code}")),
                     None => m::cant_run(),
                 };
-                let line = ui.intl().format(&note);
+                // Without the marks that keep what's interpolated in its own direction, which a terminal gives a cell each.
+                let line = ui.intl().format(&note).replace(['\u{2068}', '\u{2069}'], "");
                 let bytes = format!("\r\n{line}\r\n");
                 ui.update_in_place(self.terminal, |view, cx| {
                     view.feed(bytes.as_bytes());
@@ -1129,7 +1148,7 @@ impl Six {
             let place = self.from_rundir(path);
             self.panel_rows.push((place, 0, 0));
         }
-        ui.update(self.panel_list, |list, cx| list.set_rows(cx, rows));
+        self.fill_panel(ui, rows);
         if self.panel_rows.is_empty() {
             self.vim.note = Some(m::git_clean());
             self.vim.note_is_error = false;
@@ -1221,7 +1240,7 @@ impl Six {
                 self.panel_rows.push((path.clone(), problem.line, problem.col));
             }
         }
-        ui.update(self.panel_list, |list, cx| list.set_rows(cx, rows));
+        self.fill_panel(ui, rows);
     }
 
     /// Where the directory it was given is on the Linux side.

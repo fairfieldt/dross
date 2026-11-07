@@ -1821,8 +1821,9 @@ def six_real():
     keys += typed_keys(':cn\n') + ['pause', 'pause', 'shot-placed']
     # The language server takes the same mistake from the file itself, and goes on hearing what's typed.
     keys += typed_keys(':cclose\n') + typed_keys(':set lsp\n') + typed_keys('Oa') + ['esc'] + ['pause'] * 180 + ['shot-marked']
-    keys += typed_keys(':Problems\n') + ['pause', 'pause', 'shot-problems', 'esc']
-    keys += typed_keys(':cclose\n') + typed_keys('ddjf;i1') + ['esc'] + typed_keys(':w\n') + ['pause'] * 60 + ['shot-fixed']
+    keys += typed_keys(':Problems\n') + ['pause', 'pause', 'shot-problems', 'esc', 'pause']
+    # Taking the mistakes away clears the marks, and then it builds and runs.
+    keys += typed_keys('ddf;i1') + ['esc'] + typed_keys(':w\n') + ['pause'] * 60 + ['shot-fixed']
     keys += typed_keys(":!cargo run\n") + ['pause'] * 40 + ['shot-ran']
     log, status = boot_and_type(destination, disk, keys, ready='started oscar-six', memory=os.getenv('MEM', '8G'))
     for name in ['windows', 'opened', 'git', 'git-open', 'build', 'placed', 'marked', 'problems', 'fixed', 'ran', 'typed']:
@@ -1833,8 +1834,28 @@ def six_real():
         if 'launcher:' in line or 'oscar-six' in line or 'six-run' in line or 'panic' in line:
             print(line[:170])
     debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
-    print('main.rs', repr(subprocess.run([debugfs, '-R', 'cat /src/hello/src/main.rs', str(disk)], capture_output=True).stdout))
-    print('see', destination)
+    main_rs = subprocess.run([debugfs, '-R', 'cat /src/hello/src/main.rs', str(disk)], capture_output=True).stdout
+    built = subprocess.run([debugfs, '-R', 'stat /src/hello/target/debug/hello', str(disk)], capture_output=True, text=True).stdout
+    def marks(name):
+        """How many red pixels are in the gutter's left edge, where a line with a problem has its bar."""
+        data = (destination / f'{name}.ppm').read_bytes()
+        head = data.split(b'\n', 3)
+        width, height = map(int, head[1].split())
+        pixels = head[3]
+        return sum(1 for y in range(90, 460) for x in range(81, 84)
+                   if pixels[(y * width + x) * 3] > 140 and pixels[(y * width + x) * 3 + 1] < 90 and pixels[(y * width + x) * 3 + 2] < 90)
+    counts = {name: marks(name) for name in ['opened', 'marked', 'fixed']}
+    print('main.rs', repr(main_rs))
+    print('built', 'Inode' in built)
+    print('red in the gutter', counts)
+    wanted = b'fn main() {\n    let x = 1;\n    println!("{x}");\n}\n'
+    if main_rs != wanted or 'Inode' not in built:
+        raise SystemExit(f'main.rs holds {main_rs!r}, or nothing was built; see {destination}')
+    if counts['opened'] or not counts['marked'] or counts['fixed']:
+        raise SystemExit(f'the language server marks went {counts}; see {destination}')
+    if 'panic' in text:
+        raise SystemExit(f'a panic; see {log}')
+    print('six with real programs: ok')
 
 
 def six_cost():
