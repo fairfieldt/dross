@@ -224,6 +224,8 @@ pub enum Heard {
 /// One language server, as far as its messages go. The program carries them.
 #[derive(Default)]
 pub struct Client {
+    /// How much more of a message too long to hold is still to come.
+    skipping: usize,
     incoming: Vec<u8>,
     next_id: i64,
     /// `initialize` has been answered.
@@ -330,26 +332,36 @@ impl Client {
         (heard, reply)
     }
 
-    /// Takes one framed message from what's come in. A frame that makes no sense loses what's there.
+    /// Takes one framed message from what's come in. What isn't a frame is passed over, up to the next that is, and one too long to
+    /// hold is let go as it arrives, so that what follows it is still read.
     fn next_message(&mut self) -> Option<Box<[u8]>> {
-        let end = memchr::memmem::find(&self.incoming, b"\r\n\r\n")?;
-        let head = core::str::from_utf8(&self.incoming[..end]).ok();
-        let length = head.and_then(|head| {
-            head.split("\r\n").find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()).flatten()
-            })
-        });
-        let Some(length) = length.filter(|length| *length <= MOST_MESSAGE) else {
-            self.incoming.clear();
-            return None;
-        };
-        let start = end + 4;
-        if self.incoming.len() < start + length {
-            return None;
+        if self.skipping > 0 {
+            let gone = self.skipping.min(self.incoming.len());
+            self.incoming.drain(..gone);
+            self.skipping -= gone;
         }
-        let body: Box<[u8]> = self.incoming[start..start + length].into();
-        self.incoming.drain(..start + length);
-        Some(body)
+        loop {
+            let end = memchr::memmem::find(&self.incoming, b"\r\n\r\n")?;
+            let head = String::from_utf8_lossy(&self.incoming[..end]).to_ascii_lowercase();
+            let length = head.rfind("content-length:").and_then(|at| head[at + 15..].split("\r\n").next()?.trim().parse::<usize>().ok());
+            let start = end + 4;
+            let Some(length) = length else {
+                self.incoming.drain(..start);
+                continue;
+            };
+            let whole = start.saturating_add(length);
+            if length > MOST_MESSAGE {
+                let gone = whole.min(self.incoming.len());
+                self.incoming.drain(..gone);
+                self.skipping = whole - gone;
+                continue;
+            }
+            if self.incoming.len() < whole {
+                return None;
+            }
+            let body: Box<[u8]> = self.incoming[start..whole].into();
+            self.incoming.drain(..whole);
+            return Some(body);
+        }
     }
 }

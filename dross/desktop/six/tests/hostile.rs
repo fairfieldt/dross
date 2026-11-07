@@ -234,10 +234,29 @@ fn a_language_server_that_makes_no_sense_cant_hurt() {
     // Deep nesting doesn't run out of stack.
     let deep = "[".repeat(1 << 20);
     assert!(lsp::parse(deep.as_bytes()).is_none());
-    // A length past what it will hold is dropped, and what's after is still read.
+    let diagnostics = |uri: &str| {
+        let body = format!("{{\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{uri}\",\"diagnostics\":[]}}}}");
+        format!("Content-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    };
+    // A length past what it will hold is let go as it arrives, and what's after is still read.
     let mut client = lsp::Client::new();
-    let (heard, _) = client.feed(b"Content-Length: 99999999999\r\n\r\n");
+    let (heard, _) = client.feed(b"Content-Length: 134217729\r\n\r\n");
     assert!(heard.is_empty());
+    let piece = vec![b'x'; 1 << 20];
+    for _ in 0..128 {
+        assert!(client.feed(&piece).0.is_empty());
+    }
+    let mut last = vec![b'x'];
+    last.extend(diagnostics("file:///after"));
+    assert_eq!(client.feed(&last).0.len(), 1);
+    // Junk among the messages costs only itself.
+    let mut client = lsp::Client::new();
+    let mut bytes = diagnostics("file:///one");
+    bytes.extend_from_slice(b"Some log line without an end\n");
+    bytes.extend(diagnostics("file:///two"));
+    bytes.extend_from_slice(b"junk\r\n\r\n");
+    bytes.extend(diagnostics("file:///three"));
+    assert_eq!(client.feed(&bytes).0.len(), 3);
     // A diagnostic with what it should have, split wherever it arrives.
     let body = b"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a.rs\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":4294967295,\"character\":-1},\"end\":{\"line\":1,\"character\":1}},\"severity\":99,\"message\":\"m\"}]}}";
     let whole = [format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes(), body.to_vec()].concat();

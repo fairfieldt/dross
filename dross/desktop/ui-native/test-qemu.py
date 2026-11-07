@@ -1889,9 +1889,9 @@ def six_real():
             type_in('dd:w\n')
             until_marks('clear', False)
             # Far more than a pipe holds, with the mistake at its very end: all of it has to reach the server, in order. Not saved.
-            type_in('Gofn f() {}')
+            type_in('Goconst A: u8 = 1;')
             machine.press(connection, 'esc')
-            type_in('yy30000pGofn broken( {')
+            type_in('yy30000pGoconst B: u8 = ;')
             machine.press(connection, 'esc')
             machine.shot(connection, 'big')
             until_marks('big-marked', True)
