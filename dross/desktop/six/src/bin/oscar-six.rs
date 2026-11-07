@@ -465,7 +465,7 @@ fn main(bootstrap: Handle) -> i32 {
             return 0;
         }
         // Soon, if the helper hasn't taken everything yet.
-        let deadline = if helper.waiting.is_empty() { u64::MAX } else { ui.backend().now() + HELPER_RETRY };
+        let deadline = if helper.waiting.is_empty() { u64::MAX } else { sys::clock() + HELPER_RETRY };
         let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
         open.push(&mut ui);
         open.extend(dialog.as_mut());
