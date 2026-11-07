@@ -51,7 +51,7 @@ def main():
     musl = ROOT / 'desktop/target/aarch64-unknown-linux-musl/release'
     fonts = (sorted((ROOT / 'desktop/fonts').glob('*.ttf')) + sorted((ROOT / 'desktop/fonts').glob('*.otf'))
              + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
-    font_args = ' '.join(f'@module/{p.name}=file/{p.name}' for p in fonts)
+    font_args = ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in fonts)
     app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-doom', 'six-run']
     grants = ' '.join(f'@module/{n}=module/{n}' for n in app_names)
     conf = f'''channel disk
@@ -91,10 +91,11 @@ reboot
         for name in ['freedoom1.wad', 'COPYING.txt', 'CREDITS.txt', 'CREDITS-MUSIC.txt']:
             archive.add(ROOT / 'desktop/target/freedoom' / name,
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
+        for font in fonts:
+            archive.add(font, arcname='usr/share/fonts/' + font.name)
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'),
                 ('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
     modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem')]
-    modules += [(p.name, p) for p in fonts]
     pack(out / 'desktop.bundle', modules)
     shutil.copyfile(ROOT / 'target/dross-aarch64.Image', out / 'kernel.Image')
     disk = out / 'data.img'
