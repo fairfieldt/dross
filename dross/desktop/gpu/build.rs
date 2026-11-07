@@ -13,6 +13,17 @@ fn main() {
         );
         println!("cargo:rerun-if-changed={source}");
     }
+    // Ray queries need SPIR-V 1.4.
+    let source = "shaders/raycheck.comp";
+    assert!(
+        Command::new("glslc")
+            .args(["--target-env=vulkan1.2", "-O", source, "-o"])
+            .arg(out.join("raycheck.comp.spv"))
+            .status()
+            .expect("glslc is required")
+            .success()
+    );
+    println!("cargo:rerun-if-changed={source}");
     // Keep the exact native-validated diagnostic variants and compiler flags.
     // Final ACO loop/clock-bracket evidence: results/deck-20261104/boot101/.
     let source = "shaders/clockslope.comp";

@@ -747,6 +747,12 @@ impl Client {
         if !va.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) || !req.offset.is_multiple_of(PAGE) {
             return Err(libc::EINVAL);
         }
+        // Southern Islands has no high range, so what a client sends there goes to the page tables unchanged.
+        let va = if self.shared.device.has_high_va() {
+            crate::client_va::table_address(va, size).ok_or(libc::EINVAL)?
+        } else {
+            va
+        };
         // A partially-resident (sparse) range reserves address space with nothing behind it; gpud leaves it
         // unmapped (SI's PRT aperture isn't set up).
         let prt = req.flags & VM_PAGE_PRT != 0;
