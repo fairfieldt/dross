@@ -1,6 +1,7 @@
 use crate::{idle, read};
-use alloc::{collections::VecDeque, vec, vec::Vec};
-use dross_rt::{Error, Handle, bootstrap::Bootstrap, sys};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use dross_rt::{Error, Handle, bootstrap::Bootstrap, sync::Mutex, sys};
 use oscar_desktop::{
     canvas::{Canvas, Rect},
     protocol::{Fault, Input, Key, KeyState, MAX_CLIPBOARD, MAX_PACKET, Message, Packet},
@@ -449,8 +450,109 @@ impl SeatInput {
     }
 }
 
+/// Seat input read on its own thread, for a display with a hardware cursor. The
+/// pointer reaches the display without waiting for a frame; everything goes on to
+/// the main loop in order through this queue.
+struct SeatThread {
+    queue: Mutex<VecDeque<Input>>,
+    closed: AtomicBool,
+    cursor: Handle,
+    shape: AtomicU32,
+    position: Mutex<(i32, i32)>,
+}
+impl SeatThread {
+    fn start(input: Handle, cursor: Handle, notify: Handle, width: u32, height: u32) -> Arc<Self> {
+        let thread = Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            closed: AtomicBool::new(false),
+            cursor,
+            shape: AtomicU32::new(0),
+            position: Mutex::new((0, 0)),
+        });
+        let seat = thread.clone();
+        spawn_thread(Box::new(move || {
+            let mut bytes = vec![0; MAX_PACKET];
+            while let Ok(n) = read(input, &mut bytes, dross_rt::FOREVER) {
+                let Ok(Packet { message: Message::Input(event), .. }) = Packet::decode(&bytes[..n]) else { break };
+                if let Input::Pointer { x, y, .. } = event {
+                    let position = (x.clamp(0, width as i32 - 1), y.clamp(0, height as i32 - 1));
+                    *seat.position.lock() = position;
+                    seat.move_cursor(position);
+                }
+                seat.queue.lock().push_back(event);
+                let _ = sys::notify_signal(notify, 1);
+            }
+            seat.closed.store(true, Ordering::Release);
+            let _ = sys::notify_signal(notify, 1);
+        }));
+        thread
+    }
+    fn move_cursor(&self, (x, y): (i32, i32)) {
+        // A full channel drops this one; the display keeps only the newest anyway.
+        let _ = sys::channel_write(self.cursor, &crate::present::encode_cursor(self.shape.load(Ordering::Relaxed), x, y), &[]);
+    }
+    /// The pointer's shape comes from the window server, on the main loop.
+    fn set_shape(&self, shape: u32) {
+        if self.shape.swap(shape, Ordering::Relaxed) != shape {
+            self.move_cursor(*self.position.lock());
+        }
+    }
+}
+/// How a compositor starts threads: a native one here, unless a hosted adapter says otherwise.
+pub static SPAWN_THREAD: AtomicUsize = AtomicUsize::new(0);
+fn spawn_thread(work: Box<dyn FnOnce() + Send>) {
+    let spawn = SPAWN_THREAD.load(Ordering::Relaxed);
+    if spawn != 0 {
+        // SAFETY: only ever stored from a function of this type.
+        let spawn: fn(Box<dyn FnOnce() + Send>) = unsafe { core::mem::transmute(spawn) };
+        spawn(work);
+    } else {
+        dross_rt::thread::spawn_joinable(dross_rt::thread::ANY_CPU, work).expect("seat thread").detach();
+    }
+}
+
+/// A renderer thread's way to the display.
+#[derive(Clone, Copy)]
+pub struct Flipper {
+    present: Option<Handle>,
+    notify: Handle,
+}
+impl Flipper {
+    /// Show a scanout surface the renderer finished. Returns at the vblank.
+    pub fn flip(&self, buffer: u32) {
+        request_present(self.present, &crate::present::Request::Flip { buffer });
+    }
+    /// Wake the main loop, which may have a frame waiting for the renderer.
+    pub fn wake(&self) {
+        let _ = sys::notify_signal(self.notify, 1);
+    }
+}
+fn request_present(present: Option<Handle>, request: &crate::present::Request) {
+    let Some(channel) = present else {
+        return;
+    };
+    let mut request_bytes = [0; crate::present::MAX_REQUEST];
+    let n = crate::present::encode(request, &mut request_bytes)
+        .unwrap();
+    sys::channel_write(channel, &request_bytes[..n], &[]).expect("present request");
+    let mut response = [0; 8];
+    let (n, handles) = sys::channel_read(channel, &mut response, &mut [], sys::after_ms(2000))
+        .expect("bounded present completion");
+    assert_eq!((n, handles), (8, 0));
+    assert_eq!(
+        u32::from_le_bytes(response[..4].try_into().unwrap()),
+        crate::present::MAGIC
+    );
+    assert_eq!(
+        i32::from_le_bytes(response[4..].try_into().unwrap()),
+        0,
+        "GPU present completion"
+    );
+}
+
 pub struct Display {
     present: Option<Handle>,
+    notify: Handle,
     offset: u64,
     bytes: u64,
     at: *mut u32,
@@ -509,30 +611,17 @@ impl Display {
             self.submit(ranges);
         }
     }
+    /// What a renderer on its own thread needs to show its surfaces.
+    pub fn flipper(&self) -> Flipper {
+        Flipper { present: self.present, notify: self.notify }
+    }
     fn submit(&self, ranges: Vec<crate::present::Range>) {
-        let Some(channel) = self.present else {
-            return;
-        };
-        if ranges.is_empty() {
-            return;
+        if !ranges.is_empty() {
+            self.request(&crate::present::Request::Present(ranges));
         }
-        let mut request = [0; crate::present::MAX_REQUEST];
-        let n = crate::present::encode(&crate::present::Request::Present(ranges), &mut request)
-            .unwrap();
-        sys::channel_write(channel, &request[..n], &[]).expect("present request");
-        let mut response = [0; 8];
-        let (n, handles) = sys::channel_read(channel, &mut response, &mut [], sys::after_ms(2000))
-            .expect("bounded present completion");
-        assert_eq!((n, handles), (8, 0));
-        assert_eq!(
-            u32::from_le_bytes(response[..4].try_into().unwrap()),
-            crate::present::MAGIC
-        );
-        assert_eq!(
-            i32::from_le_bytes(response[4..].try_into().unwrap()),
-            0,
-            "GPU present completion"
-        );
+    }
+    fn request(&self, request: &crate::present::Request) {
+        request_present(self.present, request);
     }
     pub fn present_pixels(&mut self, pixels: &[u32], width: u32) {
         assert_eq!(width, self.width);
@@ -663,8 +752,10 @@ fn run_common(
         dross_abi::vm::READ | dross_abi::vm::WRITE,
     )
     .expect("map framebuffer");
+    let notify = sys::notify_create().expect("seat notification");
     let mut display = Display {
         present: b.handle("present"),
+        notify,
         offset,
         bytes: len,
         at: (at + offset) as *mut u32,
@@ -678,9 +769,14 @@ fn run_common(
         // the display writes it only through this canvas from here on.
         unsafe { server.compose_in(memory) };
     }
-    let notify = sys::notify_create().expect("seat notification");
     let input = b.handle("input").expect("trusted seat channel");
-    sys::channel_bind(input, notify, 1).expect("bind seat");
+    let seat_thread = b.handle("cursor").map(|cursor| {
+        server.use_hardware_cursor();
+        SeatThread::start(input, cursor, notify, logical_width, logical_height)
+    });
+    if seat_thread.is_none() {
+        sys::channel_bind(input, notify, 1).expect("bind seat");
+    }
     let control = b.handle("control").expect("supervisor lifetime channel");
     sys::channel_bind(control, notify, 1 << 63).expect("bind supervisor");
     let mut connections = Vec::new();
@@ -722,22 +818,35 @@ fn run_common(
         }
         // Pointer motion between button changes merges into the newest position, so a slow
         // frame can't leave the pointer trailing behind a queue of old reports.
-        for _ in 0..SEAT_BATCH {
-            match read(input, &mut bytes, 0) {
-                Ok(n) => match Packet::decode(&bytes[..n]) {
-                    Ok(Packet {
-                        message: Message::Input(input),
-                        ..
-                    }) => {
-                        seat.push(input, |input| queue(&mut connections, server.input(input)));
-                    }
-                    _ => return 1,
-                },
-                Err(e) if idle(e) => break,
-                Err(_) => return 1,
+        if let Some(thread) = &seat_thread {
+            if thread.closed.load(Ordering::Acquire) {
+                return 1;
+            }
+            for _ in 0..SEAT_BATCH {
+                let Some(input) = thread.queue.lock().pop_front() else { break };
+                seat.push(input, |input| queue(&mut connections, server.input(input)));
+            }
+        } else {
+            for _ in 0..SEAT_BATCH {
+                match read(input, &mut bytes, 0) {
+                    Ok(n) => match Packet::decode(&bytes[..n]) {
+                        Ok(Packet {
+                            message: Message::Input(input),
+                            ..
+                        }) => {
+                            seat.push(input, |input| queue(&mut connections, server.input(input)));
+                        }
+                        _ => return 1,
+                    },
+                    Err(e) if idle(e) => break,
+                    Err(_) => return 1,
+                }
             }
         }
         seat.flush(|input| queue(&mut connections, server.input(input)));
+        if let Some(thread) = &seat_thread {
+            thread.set_shape(server.cursor_state().0);
+        }
         if let Some(channel) = launcher {
             if server.take_launcher_request() {
                 // A launcher that's behind misses a press rather than holding up the desktop.

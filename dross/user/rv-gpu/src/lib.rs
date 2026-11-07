@@ -308,6 +308,12 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
             display.pitch
         );
     }
+    let (vram_cpu, vram_resource) = windows
+        .iter()
+        .find_map(|&(bus, cpu, size, resource)| {
+            designware::translate(bus, cpu, size, vram_bus, VRAM_APERTURE).map(|phys| (phys, resource))
+        })
+        .expect("VRAM BAR outside delegated PCI memory windows");
     let vram = mapping(vram_bus, 4096, false);
     println!("rv-gpu: VRAM aperture first dword {:#010x}", vram.read(0));
     println!("rv-gpu: native PCIe and Cedar register probe PASS");
@@ -486,6 +492,11 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
         bus:acceleration::BusAuthority::new(PciBroker::from_claimed(host,dbi,config),bdf,ancestors),
         staging:None,
         quarantined:false,
+        interrupt:None,
+        vram_resource,
+        vram_cpu,
+        gpu_base: gpu_address - offset,
+        vram_bytes: after.vram_mib as u64 * 1024 * 1024,
         acceleration,
         surface,
         width: mode.width as u32,
@@ -537,6 +548,21 @@ fn read_edid(
     Some(edid)
 }
 
+/// Cedar's VRAM BAR; only this much of VRAM can be mapped by the CPU.
+pub const VRAM_APERTURE: u64 = 256 << 20;
+/// What the rendering driver needs once this process has brought up the display.
+pub struct DriverGrant {
+    pub mmio: Handle,
+    pub mmio_bytes: u64,
+    pub vram_resource: Handle,
+    pub vram_cpu: u64,
+    pub vram_gpu: u64,
+    pub vram_bytes: u64,
+    pub interrupt: Handle,
+    pub staging_bytes: u64,
+    pub scanout_offset: u64,
+    pub sclk_khz: u64,
+}
 /// The only display authority passed to the compositor is this mapped surface.
 pub struct Framebuffer {
     audio: Option<atom::audio::HdmiAudio>,
@@ -545,6 +571,11 @@ pub struct Framebuffer {
     bus:acceleration::BusAuthority,
     staging:Option<acceleration::PinnedMapping>,
     quarantined:bool,
+    interrupt:Option<(pci_broker::MsiVector,Handle,u16,u16)>,
+    vram_resource:Handle,
+    vram_cpu:u64,
+    gpu_base:u64,
+    vram_bytes:u64,
     surface: Mapping,
     pub width: u32,
     pub height: u32,
@@ -572,6 +603,10 @@ impl Framebuffer {
         audio.status(&mut hardware)
     }
     pub fn clock_sampler(&self)->ClockSampler {self.clocks.clone()}
+    /// A CPU view of the surface after this one, which the driver flips to.
+    pub fn second_surface(&self)->Handle {
+        sys::mem_physical(self.vram_resource,self.vram_cpu+(32<<20)+self.bytes(),self.bytes()).expect("second scanout surface")
+    }
     pub fn pci_broker(&self)->PciBroker {self.bus.broker.clone()}
     /// Synchronous bounded copy between disjoint local VRAM pages.
     pub fn copy_pages(&mut self, source_offset: u64, destination_offset: u64, pages: u32) -> Result<(),cedar_engine::Error> {
@@ -591,6 +626,82 @@ impl Framebuffer {
         self.staging=Some(staging);
         Ok(())
     }
+    /// Route Cedar's MSI to a new notification.
+    fn route_msi(&mut self,boot:&Bootstrap)->Result<Handle,cedar_engine::Error> {
+        let notification=sys::notify_create().map_err(|_|cedar_engine::Error(-12))?;
+        let vector=self.bus.broker.msi_vector(boot,notification,1).map_err(|_|cedar_engine::Error(-12))?;
+        let bdf=self.bus.bdf;
+        let (cap,control)={
+            let mut host=self.bus.broker.lock();
+            let mut cap=host.read32(bdf,0x34).unwrap()&0xfc;
+            let mut found=None;
+            for _ in 0..48 {
+                if cap<0x40 {break;}
+                let header=host.read32(bdf,cap as u16).unwrap();
+                if header&255==5 {found=Some((cap as u16,(header>>16) as u16));break;}
+                cap=header>>8&0xfc;
+            }
+            let (cap,control)=found.ok_or(cedar_engine::Error(-19))?;
+            host.write32(bdf,cap+4,vector.address as u32).unwrap();
+            let data=if control&0x80!=0 {host.write32(bdf,cap+8,(vector.address>>32) as u32).unwrap();cap+12}else{cap+8};
+            host.write16(bdf,data,vector.data).unwrap();
+            host.write16(bdf,cap+2,(control&!0x70)|1).unwrap();
+            (cap,control)
+        };
+        self.interrupt=Some((vector,notification,cap,control));
+        Ok(notification)
+    }
+    /// Stop this process's engine and hand the rings, GART and interrupts to
+    /// the rendering driver. Scanout keeps running; teardown stays here.
+    pub fn grant_driver(&mut self,boot:&Bootstrap)->Result<DriverGrant,cedar_engine::Error> {
+        if self.staging.is_some() || self.interrupt.is_some() {return Err(cedar_engine::Error(-22));}
+        self.acceleration.stop()?;
+        self.bus.enable();
+        let notification=self.route_msi(boot)?;
+        let same=dross_abi::rights::READ|dross_abi::rights::WRITE|dross_abi::rights::MAP|dross_abi::rights::TRANSFER;
+        let sclk_khz=self.clocks.sample().map_or(0,|clocks|clocks.engine_10khz as u64*10);
+        Ok(DriverGrant{
+            mmio:sys::dup(self.acceleration.mmio().memory,same).map_err(|_|cedar_engine::Error(-12))?,
+            mmio_bytes:self.acceleration.mmio().len,
+            vram_resource:self.vram_resource,
+            vram_cpu:self.vram_cpu,
+            vram_gpu:self.gpu_base,
+            vram_bytes:self.vram_bytes,
+            interrupt:sys::dup(notification,dross_abi::rights::WAIT|dross_abi::rights::TRANSFER).map_err(|_|cedar_engine::Error(-12))?,
+            staging_bytes:self.bytes(),
+            scanout_offset:32<<20,
+            sclk_khz,
+        })
+    }
+    /// Take fences from the IH ring over MSI. Needs bus mastering, so call this
+    /// after `prepare_staging`. On failure fences stay polled.
+    pub fn prepare_interrupts(&mut self,boot:&Bootstrap)->Result<(),cedar_engine::Error> {
+        if self.staging.is_none() || self.interrupt.is_some() {return Err(cedar_engine::Error(-22));}
+        let notification=self.route_msi(boot)?;
+        self.acceleration.start_interrupts(notification)?;
+        self.acceleration.copy_pages(20<<20,21<<20,1)?;
+        let counts=self.acceleration.interrupt_counts();
+        if counts[0]==0 {return Err(cedar_engine::Error(-110));}
+        println!("rv-gpu: Cedar RLC, IH ring and MSI DMA trap PASS: vector {}, counts {counts:?}",self.interrupt.as_ref().unwrap().0.data);
+        Ok(())
+    }
+    /// Load the CP firmware and run the GFX ring. Fences interrupt if
+    /// `prepare_interrupts` ran first, and poll otherwise.
+    pub fn prepare_graphics(&mut self)->Result<(),cedar_engine::Error> {
+        self.acceleration.start_gfx()?;
+        println!("rv-gpu: Cedar CP firmware, GFX ring and IB PASS: counts {:?}",self.acceleration.interrupt_counts());
+        Ok(())
+    }
+    /// Hardware cursor. Only CRTC0 scans out, so one cursor is all there is.
+    pub fn start_cursor(&mut self) {
+        self.acceleration.start_cursor();
+        self.acceleration.set_cursor(1,100,50);
+        let (control,address,position)=self.acceleration.cursor_registers();
+        assert_eq!((control&1,position),(1,93<<16|47),"Cedar cursor registers");
+        self.acceleration.set_cursor(0,0,0);
+        println!("rv-gpu: Cedar hardware cursor PASS: control {control:#x}, surface {address:#x}");
+    }
+    pub fn set_cursor(&mut self,shape:u32,x:i32,y:i32) {self.acceleration.set_cursor(shape,x,y);}
     pub fn staging_memory(&self)->Option<Handle> { self.staging.as_ref().map(|s|s.memory.memory) }
     /// Correctness-only host DMA acceptance: upload and full readback using
     /// the same pinned RAM/GART mapping the compositor will receive.
@@ -628,8 +739,14 @@ impl Drop for Framebuffer {
         if let Err(error) = self.audio_stop() {
             println!("rv-gpu: HDMI audio restoration failed: {error:?}");
         }
+        self.acceleration.stop_cursor();
         let stopped=self.acceleration.stop();
         self.bus.disable();
+        if let Some((vector,notification,cap,control))=self.interrupt.take() {
+            self.bus.broker.lock().write16(self.bus.bdf,cap+2,control&!1).unwrap();
+            vector.release();
+            sys::close(notification).unwrap();
+        }
         if let Some(staging)=&self.staging {
             // A timeout quarantines backing in the kernel pin ledger.
             if stopped.is_ok() && !self.quarantined {
