@@ -5,7 +5,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
-use alloc::{format, vec};
+use alloc::{format, string::String, vec};
 use dross_abi::{rights, vm};
 use dross_rt::{
     Error, Handle,
@@ -209,6 +209,23 @@ impl Display {
         dross_rt::io::device_fence();
         found
     }
+    /// What scanout holds, as hex: a pixel in each `step`, one log line per row so that nothing else in the log breaks a picture.
+    fn print_shot(&self) {
+        let step = if self.physical { 6 } else { 3 };
+        dross_rt::io::device_fence();
+        println!("shot {} {}", self.width / step, self.height / step);
+        for y in (0..self.height / step).map(|row| row * step) {
+            let mut line = String::with_capacity(self.width as usize / 2 + 8);
+            for x in (0..self.width / step).map(|column| column * step) {
+                let pixel = unsafe { ((self.at + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32).read_volatile() };
+                for digit in [pixel >> 20 & 15, pixel >> 12 & 15, pixel >> 4 & 15] {
+                    line.push(char::from_digit(digit, 16).unwrap());
+                }
+            }
+            println!("row {line}");
+        }
+        dross_rt::io::device_fence();
+    }
     fn wait_color(&self, color: u32) {
         let end = sys::after_ms(FRAME_BOUND_MS);
         while !self.contains(color) {
@@ -389,9 +406,10 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     assert_eq!(&response[..5], b"ready");
     sys::close(ready).unwrap();
     println!("rv-desktop: native terminal first frame acknowledged PASS");
-    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd));
+    let launcher = launcher.map(|(_, windowd, image)| start_launcher(resources.platform, image, windowd, display.driver.is_some()));
     let launched = launcher.is_some();
-    if headless && bridge.is_some() {
+    let mut seat_lines = resources.platform.handle("module/seat-test").map(|_| SeatLines(String::new()));
+    if headless && bridge.is_some() && seat_lines.is_none() {
         // The QEMU check: keys through the seat, to a shell on the PTY, whose output reaches the console.
         // ash discards what's typed before its first prompt.
         dross_rt::thread::sleep(dross_rt::deadline::Duration::from_millis(10000));
@@ -440,9 +458,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     }
     // Native USB and the granted UART both feed the existing seat channel.
     // Ctrl-D exits the supervisor; other ASCII input uses the existing seat ABI. A terminal that closes ends only itself.
-    if !headless {
+    if !headless || seat_lines.is_some() {
         let mut uart = Uart::new(resources);
-        let mut usb = resources.dma.map(|_| {
+        let mut usb = resources.dma.filter(|_| !headless).map(|_| {
             rv_gpu::UsbHost::start_on(
                 resources.platform,
                 display.pci.clone().expect("display PCI broker"),
@@ -469,6 +487,10 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                 if byte == 4 {
                     stop = true;
                     break;
+                }
+                if let Some(lines) = &mut seat_lines {
+                    lines.byte(byte, input, &display);
+                    continue;
                 }
                 press_ascii(input, byte, 0);
             }
@@ -624,8 +646,17 @@ fn click(input: Handle, x: i32, y: i32) {
     }
 }
 /// The launcher, with the bundle's programs and fonts.
-fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle) -> Handle {
+fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool) -> Handle {
     let mut seed = Builder::default().handle("windowd", windowd).value("iwad", "/freedoom1.wad");
+    // What a program on OpenGL needs: gpud on the board, and Mesa's software rasterizer where there's no GPU.
+    let graphics: &[(&str, &str)] = if gpu {
+        &[("LD_LIBRARY_PATH", "/usr/lib"), ("LD_PRELOAD", "/usr/lib/libgpud_drm.so"), ("GPUD_SOCKET", "/run/gpud/cedar.sock"), ("EGL_PLATFORM", "surfaceless")]
+    } else {
+        &[("LD_LIBRARY_PATH", "/usr/lib"), ("LIBGL_ALWAYS_SOFTWARE", "1"), ("GALLIUM_DRIVER", "softpipe"), ("EGL_PLATFORM", "surfaceless")]
+    };
+    for (key, value) in graphics {
+        seed = seed.value(key, value);
+    }
     let delegated = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
     for (name, handle) in &b.handles {
         if let Some(font) = name.strip_prefix("module/").filter(|n| n.ends_with(".ttf")) {
@@ -677,6 +708,47 @@ fn start_unix(b: &bootstrap::Bootstrap, system: Handle) {
     sys::channel_read(report, &mut bytes, &mut [], sys::after_ms(10000)).expect("network ready");
     sys::close(report).unwrap();
     println!("rv-desktop: Unix server and loopback network started");
+}
+/// With a `seat-test` module, the serial console is a seat for a check with no keyboard or mouse, a line for each thing a seat
+/// sends. `d USAGE` presses a key by USB usage, in hex, and `u USAGE` lets go; `h` is the launcher's hot key; `t TEXT` types;
+/// `n` is Enter; `p X Y DOWN` moves the pointer; `r` presses the other button; `w DELTA` turns the wheel; `s` logs scanout.
+struct SeatLines(String);
+impl SeatLines {
+    fn byte(&mut self, byte: u8, input: Handle, display: &Display) {
+        if byte != b'\n' && byte != b'\r' {
+            self.0.push(byte as char);
+            return;
+        }
+        let line = core::mem::take(&mut self.0);
+        println!("seat {line}");
+        let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        let mut numbers = rest.split(' ').filter_map(|n| n.parse::<i32>().ok());
+        let usage = u8::from_str_radix(rest, 16).unwrap_or(0);
+        match command {
+            "d" => send_input(input, Input::SeatKey { usage, state: KeyState::Press, modifiers: 0 }),
+            "u" => send_input(input, Input::SeatKey { usage, state: KeyState::Release, modifiers: 0 }),
+            "h" => {
+                for state in [KeyState::Press, KeyState::Release] {
+                    send_input(input, Input::SeatKey { usage: 0x2c, state, modifiers: 0x08 });
+                }
+            }
+            "t" => type_text(input, rest),
+            "n" => type_text(input, "\r"),
+            "p" => {
+                if let (Some(x), Some(y), Some(down)) = (numbers.next(), numbers.next(), numbers.next()) {
+                    send_input(input, Input::Pointer { x, y, down: down != 0 });
+                }
+            }
+            "r" => send_input(input, Input::SecondaryPress { x: 0, y: 0 }),
+            "w" => {
+                if let Some(delta) = numbers.next() {
+                    send_input(input, Input::Wheel { x: 0, y: 0, delta });
+                }
+            }
+            "s" => display.print_shot(),
+            _ => {}
+        }
+    }
 }
 struct Uart {
     memory: Handle,
