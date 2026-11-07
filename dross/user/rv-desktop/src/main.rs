@@ -234,24 +234,26 @@ impl Display {
     /// What scanout holds, as hex: a pixel in each `step`, one log line per row so that nothing else in the log breaks
     /// a row. Copied before any of it is printed, as a row takes the UART about 70 ms and the compositor goes on flipping.
     fn print_pixels(&self, label: &str, x: u32, y: u32, width: u32, height: u32, step: u32) {
-        // The surface on screen: the GL compositor flips between two.
-        let base = match (&self._gpu, self.second) {
-            (Some(gpu), Some(second)) if gpu.showing_second_surface() => second,
-            _ => self.at,
-        };
         let width = width.min(self.width.saturating_sub(x));
         let height = height.min(self.height.saturating_sub(y));
         let (columns, rows) = (width / step, height / step);
         let mut pixels = vec![0u32; columns as usize * rows as usize];
+        let (mut flips, mut was_second) = (0, None);
         dross_rt::io::device_fence();
         for row in 0..rows {
+            // The surface on screen: the GL compositor flips between two, and draws on the one that isn't. Asked for each
+            // row, as a flip during the copy would have the rest read from a frame being drawn.
+            let second = self._gpu.as_ref().zip(self.second).is_some_and(|(gpu, _)| gpu.showing_second_surface());
+            flips += u32::from(was_second.is_some_and(|was| was != second));
+            was_second = Some(second);
+            let base = if second { self.second.unwrap() } else { self.at };
             for column in 0..columns {
                 let at = (y + row * step) as u64 * self.pitch as u64 + (x + column * step) as u64;
                 pixels[(row * columns + column) as usize] = unsafe { ((base + at * 4) as *const u32).read_volatile() };
             }
         }
         dross_rt::io::device_fence();
-        println!("{label} {columns} {rows}");
+        println!("{label} {columns} {rows} flips {flips}");
         for row in pixels.chunks(columns.max(1) as usize) {
             let mut line = String::with_capacity(row.len() * 3);
             for pixel in row {
