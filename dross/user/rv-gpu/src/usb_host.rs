@@ -1,12 +1,13 @@
 //! FU740 host for the existing native USB engine. Exclusive platform ownership
 //! and explicit physical-DMA authority; no IOMMU fallback or storage service.
 use super::*;
+use pci_broker::MsiVector;
 use dross_rt::pci::{DmaSpace,IrqEvent,Info,Mmio};
 use usbd::driver::{Attached,Native,Place,StorageError,Usage};
 pub struct UsbHost {
     native:Option<Native>,broker:PciBroker,_mmio:Mapping,
-    target:Handle,authority:Handle,bdf:u16,command:u16,cap:u16,control:u16,
-    saved_msi:[u32;4],bridges:Vec<(u16,u16)>,
+    vector:Option<MsiVector>,bdf:u16,command:u16,cap:u16,control:u16,
+    bridges:Vec<(u16,u16)>,
 }
 impl UsbHost {
     pub fn start(boot:&Bootstrap,seat:Option<Handle>,width:u32,height:u32)->Self {
@@ -79,8 +80,6 @@ impl UsbHost {
     host.write16(bdf,4,(command|2|0x400)&!4).unwrap();
     let op=m.read(0)&255;
     assert_eq!(m.read(op+4)&1,1,"firmware xHCI halted");
-    let saved_msi=[broker.read_msi(0x820),broker.read_msi(0x824),broker.read_msi(0x828),broker.read_msi(0x82c)];
-    assert_eq!(saved_msi[2],0,"MSI receiver must be unowned");
     let mut cap=host.read32(bdf,0x34).unwrap()&0xfc;
     let mut found=None;
     for _ in 0..48 {
@@ -90,16 +89,12 @@ impl UsbHost {
         cap=header>>8&0xfc;
     }
     let(cap,control)=found.expect("MSI capability");assert_eq!(control&1,0);
-    let(target,physical)=sys::dma_buffer_create(authority,4096).unwrap();
-    broker.write_msi(0x828,0);broker.write_msi(0x82c,u32::MAX);broker.write_msi(0x830,1);
-    broker.write_msi(0x820,physical as u32);broker.write_msi(0x824,(physical>>32)as u32);
-    host.write32(bdf,cap+4,physical as u32).unwrap();
-    let data=if control&0x80!=0 {host.write32(bdf,cap+8,(physical>>32)as u32).unwrap();cap+12}else{cap+8};
-    host.write16(bdf,data,0).unwrap();host.write16(bdf,cap+2,(control&!0x70)|1).unwrap();
-    let source=boot.value_u64("pcie-msi").expect("MSI source") as u32;
     let notification=sys::notify_create().unwrap();
-    let irq=unsafe{IrqEvent::designware_msi(boot.handle("resource/pcie-msi").unwrap(),source,notification,broker.msi_status_address())}.unwrap();
-    broker.write_msi(0x828,1);broker.write_msi(0x82c,!1);
+    let vector=broker.msi_vector(boot,notification,1).expect("xHCI MSI vector");
+    host.write32(bdf,cap+4,vector.address as u32).unwrap();
+    let data=if control&0x80!=0 {host.write32(bdf,cap+8,(vector.address>>32)as u32).unwrap();cap+12}else{cap+8};
+    host.write16(bdf,data,vector.data).unwrap();host.write16(bdf,cap+2,(control&!0x70)|1).unwrap();
+    let irq=IrqEvent::demultiplexed(notification,1).unwrap();
     let ancestors:Vec<_>=bridges.iter().filter(|&&(_,s,e)|s<=(bdf>>8)as usize&&(bdf>>8)as usize<=e)
         .map(|&(b,_,_)|(b,host.read32(b,4).unwrap()as u16)).collect();
     let id=host.read32(bdf,0).unwrap();
@@ -115,7 +110,7 @@ impl UsbHost {
     }else{Native::start(info,view,space,irq,enable,seat,width,height)}};
 
     drop(host);
-    Self{native:Some(native),broker,_mmio:m,target,authority,bdf,command,cap,control,saved_msi,bridges:ancestors}
+    Self{native:Some(native),broker,_mmio:m,vector:Some(vector),bdf,command,cap,control,bridges:ancestors}
     }
     pub fn storage_geometry(&self)->Option<(u32,u64)>{self.native.as_ref().unwrap().storage_geometry()}
     pub fn storage_read(&mut self,lba:u64,out:&mut[u8])->Result<(),StorageError>{self.native.as_mut().unwrap().storage_read(lba,out)}
@@ -132,15 +127,18 @@ impl UsbHost {
     pub fn set_power(&mut self,place:Place,on:bool){self.native.as_mut().unwrap().set_power(place,on);}
     pub fn check_port(&mut self,place:Place){self.native.as_mut().unwrap().check_port(place);}
     pub fn stop(mut self){
+        let vector=self.vector.take().unwrap();
+        // The vector outlives the engine's notification only while the
+        // controller is halted and its MSI is off.
         let mut host=self.broker.lock();
+        let (bdf,command,cap,control)=(self.bdf,self.command,self.cap,self.control);
+        let mut vector=Some(vector);
         self.native.take().unwrap().stop(||{
-            host.write16(self.bdf,4,(self.command|2|0x400)&!4).unwrap();
-            assert_eq!(host.read32(self.bdf,4).unwrap()&4,0,"bus mastering off");
-            self.broker.write_msi(0x82c,u32::MAX);self.broker.write_msi(0x828,0);self.broker.write_msi(0x830,1);
-            host.write16(self.bdf,self.cap+2,self.control&!1).unwrap();
+            host.write16(bdf,4,(command|2|0x400)&!4).unwrap();
+            assert_eq!(host.read32(bdf,4).unwrap()&4,0,"bus mastering off");
+            host.write16(bdf,cap+2,control&!1).unwrap();
+            vector.take().unwrap().release();
         });
         for &(bridge,old)in &self.bridges {host.write16(bridge,4,old).unwrap();}
-        for(offset,value)in [(0x820,self.saved_msi[0]),(0x824,self.saved_msi[1]),(0x828,self.saved_msi[2]),(0x82c,self.saved_msi[3])]{self.broker.write_msi(offset,value);}
-        sys::dma_buffer_reclaim(self.authority,self.target).unwrap();sys::close(self.target).unwrap();
     }
 }
