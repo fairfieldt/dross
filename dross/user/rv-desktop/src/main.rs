@@ -407,7 +407,8 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
     };
     let mut response = [0; 16];
     assert_eq!(
-        sys::channel_read(ready, &mut response, &mut [], sys::after_ms(10000)).unwrap(),
+        // Softpipe's first frame can take much longer than the GPU's, on a machine that's itself emulated.
+        sys::channel_read(ready, &mut response, &mut [], sys::after_ms(if software_gl { 120_000 } else { 10_000 })).unwrap(),
         (5, 0)
     );
     assert_eq!(&response[..5], b"ready");
