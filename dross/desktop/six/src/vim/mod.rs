@@ -112,6 +112,14 @@ pub enum Effect {
     Layout,
     /// Close the whole program.
     Quit,
+    /// Show the file finder.
+    FindFile,
+    /// Look for this in all the files. Empty asks what.
+    Grep(String),
+    /// Go to the next or last thing that search found.
+    StepHit { forward: bool },
+    /// Show or hide the file pane.
+    ToggleTree,
 }
 
 /// What to do once a write has worked.
@@ -406,10 +414,18 @@ impl Vim {
     /// Fills a buffer with what a file holds.
     pub fn file_arrived(&mut self, id: usize, read: Buffer) {
         let Some(buffer) = self.buffer_at_mut(id) else { return };
-        let language = buffer.language;
+        let mut language = buffer.language;
         buffer.reload(read);
+        if language == crate::lex::Language::Plain {
+            language = crate::lex::Language::of_first_line(&buffer.line(0));
+        }
         buffer.set_language(language);
+        buffer.loaded = true;
         self.spread_changes();
+        if self.buffer_id() == id {
+            self.take_wanted_cursor();
+        }
+        self.finish_keys();
     }
 
     /// Sets the text from outside, for tests and new files.
@@ -1013,6 +1029,28 @@ impl Vim {
             self.tab_new(path);
         }
         self.finish_keys();
+    }
+
+    /// A file, in its tab or a new one, with the cursor at this place, as soon as it's read.
+    pub fn open_at(&mut self, path: &str, line: usize, col: usize) {
+        self.open_in_tab(path);
+        self.set_previous_mark();
+        if let Some(buffer) = self.buffer_of(path).and_then(|id| self.buffer_at_mut(id)) {
+            buffer.wanted_cursor = Some(Pos::new(line, col));
+        }
+        self.take_wanted_cursor();
+        self.finish_keys();
+    }
+
+    /// Goes where a search result said to, if the file's there to go to.
+    fn take_wanted_cursor(&mut self) {
+        let lines = self.line_count();
+        let Some(wanted) = self.buffer().wanted_cursor else { return };
+        if self.buffer().loaded {
+            self.buffer_mut().wanted_cursor = None;
+            self.set_cursor(Pos::new(wanted.line.min(lines - 1), wanted.col));
+            self.want_curswant();
+        }
     }
 
     /// A file in this window.

@@ -189,7 +189,7 @@ impl Vim {
         };
         // `:s/` and `:g/`, with what looks like a name stopping at their delimiter.
         for short in ["s", "g", "v", "k"] {
-            if name.starts_with(short) && !is_known_name(name) {
+            if name.starts_with(short) && !is_known_name(name) && !matches!(name, "grep") {
                 name = &rest[..short.len()];
                 args = &rest[short.len()..];
                 break;
@@ -201,6 +201,30 @@ impl Vim {
         }
         let args_raw = args;
         let args = args.trim();
+        // What's Six's own comes first, with capital letters, as in Vim for what isn't Vim's.
+        match name {
+            "Files" | "Find" => {
+                self.effects.push(Effect::FindFile);
+                return;
+            }
+            "Tree" => {
+                self.effects.push(Effect::ToggleTree);
+                return;
+            }
+            "Grep" | "grep" => {
+                self.effects.push(Effect::Grep(String::from(args)));
+                return;
+            }
+            "cn" | "cnext" => {
+                self.effects.push(Effect::StepHit { forward: true });
+                return;
+            }
+            "cp" | "cprevious" => {
+                self.effects.push(Effect::StepHit { forward: false });
+                return;
+            }
+            _ => {}
+        }
         match expand_name(name) {
             "write" => self.ex_write(args, bang, After::Nothing),
             "wq" | "xit" => {

@@ -238,3 +238,73 @@ fn random_keys_cant_break_it() {
     }
     world.ui.frame().unwrap();
 }
+
+#[test]
+fn the_finder_opens_what_fits() {
+    let mut world = World::new();
+    world.disk.insert(String::from("src/main.rs"), b"fn main() {}\n".to_vec());
+    world.disk.insert(String::from("src/lib.rs"), b"pub mod x;\n".to_vec());
+    world.disk.insert(String::from("README.md"), b"# Hi\n".to_vec());
+    world.shortcut('p', false);
+    world.ui.type_text("mainr");
+    world.settle();
+    let rows = world.ui.find(Role::List, "Results").unwrap();
+    assert_eq!(rows.items.len(), 1);
+    world.ui.input(Input::press(Key::Enter, Mods::default()));
+    world.settle();
+    assert_eq!(world.lines(), ["fn main() {}"]);
+    assert!(world.ui.find(Role::TextField, "Code").unwrap().focused);
+}
+
+#[test]
+fn searching_the_project_goes_to_what_it_finds() {
+    let mut world = World::new();
+    world.disk.insert(String::from("a.txt"), b"nothing\nneedle here\n".to_vec());
+    world.disk.insert(String::from("b.txt"), b"hay\nhay\n  a needle\n".to_vec());
+    world.disk.insert(String::from("c.bin"), b"\0needle\n".to_vec());
+    world.keys(":grep needle<CR>");
+    let rows = world.ui.find(Role::List, "Results").unwrap();
+    assert_eq!(rows.items.len(), 2, "not in what's binary");
+    // Enter in the field looks again. A row goes to what it says, and the keyboard goes with it.
+    let list = world.ui.find(Role::List, "Results").unwrap();
+    world.ui.invoke(list.id, oscar_ui::Action::ActivateRow(0));
+    world.settle();
+    assert_eq!(world.lines(), ["nothing", "needle here"]);
+    assert_eq!(world.cursor(), (1, 0));
+    assert!(world.ui.find(Role::TextField, "Code").unwrap().focused);
+    world.keys(":cn<CR>");
+    assert_eq!(world.lines(), ["hay", "hay", "  a needle"]);
+    assert_eq!(world.cursor(), (2, 4));
+    world.keys(":cp<CR>");
+    assert_eq!(world.cursor(), (1, 0));
+}
+
+#[test]
+fn the_file_pane_goes_down_and_opens() {
+    let mut world = World::new();
+    world.disk.insert(String::from("src/main.rs"), b"fn main() {}\n".to_vec());
+    world.disk.insert(String::from("top.txt"), b"top\n".to_vec());
+    world.shortcut('b', false);
+    let list = world.ui.find(Role::List, "Files").unwrap();
+    assert_eq!(list.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["src", "top.txt"]);
+    world.ui.invoke(list.id, oscar_ui::Action::ToggleRow(0));
+    world.settle();
+    let list = world.ui.find(Role::List, "Files").unwrap();
+    assert_eq!(list.items.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["src", "main.rs", "top.txt"]);
+    world.ui.invoke(list.id, oscar_ui::Action::ActivateRow(1));
+    world.settle();
+    assert_eq!(world.lines(), ["fn main() {}"]);
+}
+
+#[test]
+fn configuration_sets_options_and_says_what_it_cant_use() {
+    let mut world = World::new();
+    world.app.apply_config(&mut world.ui, "# Mine.\n[options]\ntabstop = 2\nexpandtab = false\nnumber = false\n");
+    assert_eq!(world.app.vim.options.tabstop, 2);
+    assert!(!world.app.vim.options.expandtab);
+    assert!(!world.app.vim.options.number);
+    world.app.apply_config(&mut world.ui, "tabstop = 2\nthis isn't an option\n");
+    world.settle();
+    assert!(world.status_says("Can't use line 2"));
+}
+

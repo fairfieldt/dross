@@ -3,7 +3,11 @@
 use core::ops::Range;
 
 mod c;
+mod markdown;
+mod python;
 mod rust;
+mod shell;
+mod toml;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -24,6 +28,10 @@ pub enum Language {
     Plain,
     Rust,
     C,
+    Toml,
+    Markdown,
+    Python,
+    Shell,
 }
 
 impl Language {
@@ -33,7 +41,23 @@ impl Language {
         match name.rsplit_once('.').map(|(_, extension)| extension) {
             Some("rs") => Self::Rust,
             Some("c" | "h" | "cc" | "cpp" | "hpp" | "cxx") => Self::C,
+            Some("toml") => Self::Toml,
+            Some("md" | "markdown") => Self::Markdown,
+            Some("py") => Self::Python,
+            Some("sh" | "bash") => Self::Shell,
             _ => Self::Plain,
+        }
+    }
+
+    /// By a file's first line, when its name doesn't say.
+    pub fn of_first_line(line: &str) -> Self {
+        let Some(shebang) = line.strip_prefix("#!") else { return Self::Plain };
+        if shebang.contains("python") {
+            Self::Python
+        } else if shebang.ends_with("sh") || shebang.contains("sh ") {
+            Self::Shell
+        } else {
+            Self::Plain
         }
     }
 
@@ -44,6 +68,10 @@ impl Language {
             Self::Plain => {}
             Self::Rust => rust::line(text.as_bytes(), state, token),
             Self::C => c::line(text.as_bytes(), state, token),
+            Self::Toml => toml::line(text.as_bytes(), state, token),
+            Self::Markdown => markdown::line(text.as_bytes(), state, token),
+            Self::Python => python::line(text.as_bytes(), state, token),
+            Self::Shell => shell::line(text.as_bytes(), state, token),
         }
     }
 }

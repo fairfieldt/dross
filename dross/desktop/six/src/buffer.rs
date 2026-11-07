@@ -106,6 +106,10 @@ pub struct Buffer {
     pub visual: Option<(Pos, Pos, u8)>,
     /// `g;` and `g,`.
     pub change_list: Vec<Pos>,
+    /// Where the cursor goes once the file is read, for what opened it to a place.
+    pub wanted_cursor: Option<Pos>,
+    /// The file has been read, if there's a file.
+    pub loaded: bool,
     /// What `U` puts back: a line as it was before the latest run of changes to it, and where the cursor was.
     pub saved_line: Option<(usize, String, usize)>,
     pub language: Language,
@@ -146,6 +150,8 @@ impl Buffer {
             last_cursor: Pos::default(),
             visual: None,
             change_list: Vec::new(),
+            wanted_cursor: None,
+            loaded: false,
             saved_line: None,
             language: Language::Plain,
             states,

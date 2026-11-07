@@ -111,16 +111,25 @@ impl World {
                     self.dialog = self.app.open_file_window(&mut self.ui);
                 }
                 Request::CloseFileWindow => self.dialog = None,
-                Request::List(folder) => {
-                    let prefix = if folder.is_empty() { String::new() } else { format!("{folder}/") };
-                    let mut entries: Vec<FileEntry> = Vec::new();
-                    for path in self.disk.keys() {
-                        if let Some(rest) = path.strip_prefix(&prefix)
-                            && !rest.contains('/')
-                        {
-                            entries.push(FileEntry { name: rest.to_string(), is_directory: false });
-                        }
+                Request::ListTree(folder) => {
+                    let entries = self.listing(&folder);
+                    self.app.tree_listed(&mut self.ui, &folder, entries);
+                }
+                Request::FindFiles => {
+                    let paths: Vec<String> = self.disk.keys().cloned().collect();
+                    self.app.files_found(&mut self.ui, paths);
+                }
+                Request::SearchFiles(query) => {
+                    let pattern = oscar_six::vim::Pattern::new(&query, false, false, false).unwrap();
+                    let mut hits = Vec::new();
+                    for (path, bytes) in &self.disk {
+                        hits.extend(oscar_six::project::search_bytes(&pattern, path, bytes, 100));
                     }
+                    self.app.hits_found(&mut self.ui, hits);
+                    self.app.search_done(&mut self.ui);
+                }
+                Request::List(folder) => {
+                    let entries = self.listing(&folder);
                     if let Some(window) = &mut self.dialog {
                         self.app.dialog_listed(window, &folder, entries);
                     }
@@ -128,6 +137,23 @@ impl World {
             }
         }
         any
+    }
+
+    fn listing(&self, folder: &str) -> Vec<FileEntry> {
+        let prefix = if folder.is_empty() { String::new() } else { format!("{folder}/") };
+        let mut entries: Vec<FileEntry> = Vec::new();
+        for path in self.disk.keys() {
+            let Some(rest) = path.strip_prefix(&prefix) else { continue };
+            match rest.split_once('/') {
+                None => entries.push(FileEntry { name: rest.to_string(), is_directory: false }),
+                Some((above, _)) => {
+                    if !entries.iter().any(|entry| entry.name == above) {
+                        entries.push(FileEntry { name: above.to_string(), is_directory: true });
+                    }
+                }
+            }
+        }
+        entries
     }
 
     /// Types keys as Vim's documentation writes them, a frame after each as there would be.
