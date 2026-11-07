@@ -240,7 +240,7 @@ def main():
             script = monitor_load_script(snapshot, IMAGE_LOAD)
             # Upload evidence: results/rv64/cedar-20261105/native-usb-hid-1.openocd.log.
             # Budget conservatively for larger embedded native modules, and for
-            # USB round trips on a heavily loaded host (64 s failed at load 188:
+            # JTAG rates that vary widely between runs (64 s failed:
             # results/rv64-pci-assign-20261106/gpu-assign-a-run.log).
             jtag(script, 120 + len(payload) / 2048, resume_on_failure=True)
             if initrd_snapshot is not None:
