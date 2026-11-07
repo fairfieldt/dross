@@ -13,12 +13,24 @@ the same source revision for all imported directories. A fresh preparation in
 `/tmp/oscar-netstack3-clean-proof` also succeeded; the fetched source is replaced
 from fresh staging directories and cannot retain removed files from an older pin.
 
+## Address management and TCP buffers, 2026-11-06
+
+`netd` keeps a DHCP lease and takes IPv6 addresses and routes from router
+advertisements, on every platform. 17 host tests run the client against a fake server
+(`cargo test --offline -p oscar-dhcp`). Under KVM, a third service in the normal Unix
+image runs on a fake link against a fake server and router, and checks the source
+address the stack then uses: renewal, rebinding, expiry, a change of address, NAK,
+solicitation, SLAAC, the router's route and its withdrawal. `python3 unix/test.py`
+passed with one and four CPUs, as did `dual-stack-test` and `engine-test`, with TCP
+buffers of 128 KiB. Not tested against a real server: rebinding, expiry, NAK, conflict.
+`results/rv64-net-20261106/x86/` has the logs.
+
 ## UDP, DNS and IPv6 integration, 2026-11-03
 
 Native clients now use IPv4/IPv6 TCP and UDP plus separate bounded DNS query
 capabilities. The private Linux adapter retains IPv4 TCP. There are no new kernel
-syscalls or network-stack code in the kernel. IPv6 configuration is static,
-with derived link-local addresses, DAD, NDP and explicit scoped endpoints.
+syscalls or network-stack code in the kernel. IPv6 configuration was static at this
+point, with derived link-local addresses, DAD, NDP and explicit scoped endpoints.
 
 | Check | Result |
 | --- | --- |
@@ -107,7 +119,7 @@ family. Dual-stack mode can therefore retain 2,048 tuple entries. Neighbor state
 and internal packet retention also have independent per-family bounds and can
 still exhaust the finite worker heap. This is not a complete graceful-OOM or
 per-client quota guarantee. IPv6 multicast application sockets, IP fragmentation,
-RA/SLAAC/DHCP configuration, DNSSEC validation and automatic service recovery are
+DNSSEC validation and automatic service recovery are
 outside this implementation.
 
 ## Initial IPv4/TCP service integration, 2026-11-03

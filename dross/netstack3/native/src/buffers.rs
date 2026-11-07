@@ -13,7 +13,7 @@ use netstack3_tcp::{
 };
 
 pub const TCP_BYTES: usize = 16 * 1024;
-pub const MAX_TCP_BYTES: usize = 32 * 1024;
+pub const MAX_TCP_BYTES: usize = 128 * 1024;
 
 #[derive(Debug)]
 pub struct Ring {

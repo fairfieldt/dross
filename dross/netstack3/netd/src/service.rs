@@ -414,6 +414,11 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     let ready = seed.take("ready").ok_or(Error::BadHandle)?;
     let mut legacy = seed.take("service");
     let mut nic = Ethernet::new(ethernet)?;
+    // `dhcp 1`: the address comes from a server for as long as the service runs. `gateway` still overrides the router.
+    let dhcp = seed.value("dhcp") == Some("1");
+    if dhcp && seed.value("ip").is_some() {
+        return Err(Error::InvalidArgs);
+    }
     let address = ipv4(seed.value("ip").unwrap_or("10.0.2.15"))?;
     let prefix = seed
         .value("prefix")
@@ -426,7 +431,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     let gateway = seed
         .value("gateway")
         .or_else(|| {
-            if seed.value("ip").is_none() {
+            if seed.value("ip").is_none() && !dhcp {
                 Some("10.0.2.2")
             } else {
                 None
@@ -434,16 +439,24 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         })
         .map(ipv4)
         .transpose()?;
-    let mut engine = Engine::new(
-        oscar_netstack3_engine::Config {
-            mac: nic.info.mac,
-            address,
-            prefix,
-            gateway,
-            mtu: nic.info.mtu as u32,
-        },
-        sys::clock(),
-    )
+    let mut manager = dhcp.then(|| {
+        let renew = seed.value("dhcp-renew-s").and_then(|s| s.parse::<u32>().ok());
+        crate::address::Manager::new(nic.info.mac, gateway, renew)
+    });
+    let mut engine = if dhcp {
+        Engine::without_address(nic.info.mac, nic.info.mtu as u32, sys::clock())
+    } else {
+        Engine::new(
+            oscar_netstack3_engine::Config {
+                mac: nic.info.mac,
+                address,
+                prefix,
+                gateway,
+                mtu: nic.info.mtu as u32,
+            },
+            sys::clock(),
+        )
+    }
     .map_err(|_| Error::NoResources)?;
     let address6 = seed.value("ip6").map(ipv6).transpose()?;
     let prefix6 = seed
@@ -465,7 +478,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     engine.set_link(nic.info.link.up);
     // Every connection subscribes, and factories, providers and queries besides.
     let queue = EventQueue::create(MAX_CONNECTIONS + 128)?;
-    ipv6_startup(&mut engine, &mut nic, &queue)?;
+    startup(&mut engine, &mut nic, manager.as_mut(), &queue)?;
     let connections = Connections::new()?;
     let mut connecting = Vec::new();
     connecting.try_reserve_exact(MAX_CONNECTIONS).map_err(|_| Error::NoMemory)?;
@@ -646,12 +659,16 @@ pub fn run(boot: Handle) -> Result<(), Error> {
         changed = false;
         let mut more = false;
         if full {
-            more |= nic.service(&mut daemon.engine)?;
+            more |= nic.service(&mut daemon.engine, manager.as_mut())?;
+            if let Some(manager) = &mut manager {
+                manager.poll(&mut daemon.engine, &mut nic)?;
+            }
             let progress = daemon.engine.pump(sys::clock());
             if progress.failed {
                 return Err(Error::NoResources);
             }
             more |= progress.more_work;
+            log_ipv6_addresses(&mut daemon.engine);
             if let Some(resolver) = &mut daemon.resolver {
                 more |= resolver.pump(sys::clock(), &mut daemon.engine);
             }
@@ -740,7 +757,7 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             if let Some(resolver) = &mut daemon.resolver {
                 more |= resolver.pump(sys::clock(), &mut daemon.engine);
             }
-            more |= nic.service(&mut daemon.engine)?;
+            more |= nic.service(&mut daemon.engine, manager.as_mut())?;
             daemon.look_at_changes(&mut sockets);
             // What changed, and what was just made; those that die here are dealt with on their next turn.
             core::mem::swap(&mut batch, &mut daemon.connections.active);
@@ -760,6 +777,9 @@ pub fn run(boot: Handle) -> Result<(), Error> {
             batch.clear();
             crate::query::refresh_all(&mut daemon);
             deadline = daemon.engine.next_deadline().unwrap_or(u64::MAX);
+            if let Some(manager) = &manager {
+                deadline = deadline.min(manager.deadline());
+            }
             if let Some(resolver) = &daemon.resolver {
                 if let Some(d) = resolver.next_deadline() {
                     deadline = deadline.min(d);
@@ -893,14 +913,32 @@ pub fn run(boot: Handle) -> Result<(), Error> {
     }
 }
 
+fn log_ipv6_addresses(engine: &mut Engine) {
+    if engine.take_ipv6_addresses_changed() {
+        for address in engine.discovered_ipv6_addresses() {
+            sys::log(&alloc::format!("netd: IPv6 address {} from a router", core::net::Ipv6Addr::from(*address)));
+        }
+    }
+}
 // DAD runs before registering client endpoints, so waiting here cannot consume
 // and disarm a client's queued request event. Only real NIC/core deadlines wake.
-fn ipv6_startup(engine: &mut Engine, nic: &mut Ethernet, queue: &EventQueue) -> Result<(), Error> {
+// A first DHCP lease is waited for too, so that clients find an address, but not
+// for ever: without a server the service still has loopback and IPv6.
+fn startup(
+    engine: &mut Engine,
+    nic: &mut Ethernet,
+    mut manager: Option<&mut crate::address::Manager>,
+    queue: &EventQueue,
+) -> Result<(), Error> {
     let deadline = sys::after_ms(5000);
+    let lease_deadline = sys::after_ms(15000);
     let mut wait = None;
     let mut delivered = None::<u64>;
     loop {
-        let mut more = nic.service(engine)?;
+        let mut more = nic.service(engine, manager.as_deref_mut())?;
+        if let Some(manager) = manager.as_deref_mut() {
+            manager.poll(engine, nic)?;
+        }
         let p = engine.pump(sys::clock());
         if p.failed {
             return Err(Error::NoResources);
@@ -910,10 +948,16 @@ fn ipv6_startup(engine: &mut Engine, nic: &mut Ethernet, queue: &EventQueue) -> 
             sys::log("netd: IPv6 duplicate address detected during startup");
             return Err(Error::InvalidArgs);
         }
-        if engine.ipv6_ready() || !nic.info.link.up {
+        let ipv6 = engine.ipv6_ready();
+        let lease = manager.as_ref().is_none_or(|m| m.is_bound());
+        if (ipv6 && lease) || !nic.info.link.up {
             return Ok(());
         }
-        if sys::clock() >= deadline {
+        if ipv6 && sys::clock() >= lease_deadline {
+            sys::log("netd: no DHCP lease yet; still asking");
+            return Ok(());
+        }
+        if !ipv6 && sys::clock() >= deadline {
             return Err(Error::TimedOut);
         }
         if more {
@@ -926,7 +970,11 @@ fn ipv6_startup(engine: &mut Engine, nic: &mut Ethernet, queue: &EventQueue) -> 
             sys::subscription_rearm(queue.as_handle().as_raw(), id)?;
         }
         delivered = None;
-        let wake = engine.next_deadline().unwrap_or(deadline).min(deadline);
+        let limit = if ipv6 { lease_deadline } else { deadline };
+        let mut wake = engine.next_deadline().unwrap_or(limit).min(limit);
+        if let Some(manager) = manager.as_ref() {
+            wake = wake.min(manager.deadline());
+        }
         match queue.wait_until(Deadline::at_monotonic_ns(wake)) {
             Ok(e) => delivered = Some(e.subscription),
             Err(Error::TimedOut) => {}

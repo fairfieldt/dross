@@ -120,20 +120,10 @@ preserve the board firmware and DTB.
 
 For Ethernet, rebuild Netstack3 with
 `python3 netstack3/build-netd.py --arch riscv64`, set `DROSS_RV_NETD` to the
-resulting native ELF, and supply `DROSS_RV_NET_CONFIG` with peer address/port
-and optional explicit gateway. Start the bounded peer before booting:
-
-```sh
-ssh -T voyage.tdf.sh python3 -u - --bind 100.85.35.56 --port 34567 \
-  < user/rv-net-stack/echo.py
-```
-
-Use a second terminal for the board runner. Verify host addresses first; the
-tested configuration is peer `100.85.35.56:34567` through Voyage's LAN address
-`192.168.0.251`, with the board obtaining DHCP. The peer binds to the host's
-tailnet address. This Linux route works without changing host policy; the Mac's
-strict interface checking rejected equivalent LAN ingress to its tailnet IP.
-See [`rv-net-stack`](../user/rv-net-stack/README.md) for configuration syntax.
+resulting native ELF, and supply `DROSS_RV_NET_CONFIG`. Start the bounded peer
+before booting; the board's address comes from DHCP and is kept by netd. See
+[`rv-net-stack`](../user/rv-net-stack/README.md) for the configuration, the peer and
+what was measured.
 
 The finite Unix/controller path also accepts a **seedless** DROSSRV1 bundle:
 `run-unmatched.py IMAGE --initrd BUNDLE ...`, up to 1 GiB. It loads the bundle at

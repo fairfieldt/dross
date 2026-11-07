@@ -1,7 +1,14 @@
 use super::*;
-use netstack3_ip::device::Ipv6DeviceConfigurationUpdate;
+use netstack3_ip::device::{
+    IidGenerationConfiguration, Ipv6DeviceConfigurationUpdate, SlaacConfigurationUpdate,
+    StableSlaacAddressConfiguration,
+};
+use oscar_netstack3_native::Ipv6Event;
 
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+/// Router advertisements come from whoever is on the link. Past these, new ones are ignored.
+const MAX_DISCOVERED_ROUTES: usize = 16;
+const MAX_DISCOVERED_ADDRESSES: usize = 8;
 pub(crate) fn link_local(a: [u8; 16]) -> bool {
     a[0] == 0xfe && a[1] & 0xc0 == 0x80
 }
@@ -23,8 +30,9 @@ fn route6(
     }
 }
 impl Engine {
-    /// Enable once, before creating IPv6 sockets. Static addresses and gateways
-    /// must be supplied explicitly; router advertisements do not configure them.
+    /// Enable once, before creating IPv6 sockets. Addresses and routes also come
+    /// from router advertisements, with an address that is new on each boot, as
+    /// there's nowhere to keep the secret that would make it stable.
     pub fn configure_ipv6(&mut self, config: Ipv6Config) -> Result<(), Error> {
         if self.ipv6.is_some() {
             return Err(Error::WrongState);
@@ -49,9 +57,16 @@ impl Engine {
             .addr()
             .ipv6_bytes();
         // DAD stays enabled on Ethernet. Loopback has no competing link peers.
-        for (device, dad) in [
-            (ethernet.clone(), Some(NonZeroU16::new(1).unwrap())),
-            (lo.clone(), None),
+        for (device, dad, solicitations, stable) in [
+            (
+                ethernet.clone(),
+                Some(NonZeroU16::new(1).unwrap()),
+                NonZeroU8::new(3),
+                StableSlaacAddressConfiguration::Enabled {
+                    iid_generation: IidGenerationConfiguration::Opaque { idgen_retries: 3 },
+                },
+            ),
+            (lo.clone(), None, None, StableSlaacAddressConfiguration::Disabled),
         ] {
             let enabled = device == lo || self.link;
             self.api()
@@ -64,7 +79,11 @@ impl Engine {
                             dad_transmits: Some(dad),
                             ..Default::default()
                         },
-                        max_router_solicitations: Some(None),
+                        max_router_solicitations: Some(solicitations),
+                        slaac_config: SlaacConfigurationUpdate {
+                            stable_address_configuration: Some(stable),
+                            temporary_address_configuration: None,
+                        },
                         ..Default::default()
                     },
                 )
@@ -82,6 +101,29 @@ impl Engine {
                 )
                 .map_err(|_| Error::AddressUnavailable)?;
         }
+        if let Some(a) = config.address {
+            let addr = Ipv6Addr::from_bytes(a);
+            self.api()
+                .device_ip::<Ipv6>()
+                .add_ip_addr_subnet(
+                    &ethernet,
+                    AddrSubnet::new(addr, config.prefix).map_err(|_| Error::Invalid)?,
+                )
+                .map_err(|_| Error::AddressUnavailable)?;
+            self.api()
+                .device_ip::<Ipv6>()
+                .add_ip_addr_subnet(&lo, AddrSubnet::new(addr, 128).unwrap())
+                .map_err(|_| Error::AddressUnavailable)?;
+        }
+        self.ipv6 = Some(config);
+        self.set_routes6();
+        Ok(())
+    }
+    /// What the routing table should hold: what was configured, then what's been discovered.
+    fn set_routes6(&mut self) {
+        let Some(config) = self.ipv6 else { return };
+        let ethernet: DeviceId<Bindings> = self.ethernet.as_ref().unwrap().clone().into();
+        let lo: DeviceId<Bindings> = self.loopback.as_ref().unwrap().clone().into();
         let mut routes = vec![
             route6(
                 Subnet::new(Ipv6Addr::from_bytes(LOOPBACK), 128).unwrap(),
@@ -102,17 +144,6 @@ impl Engine {
         ];
         if let Some(a) = config.address {
             let addr = Ipv6Addr::from_bytes(a);
-            self.api()
-                .device_ip::<Ipv6>()
-                .add_ip_addr_subnet(
-                    &ethernet,
-                    AddrSubnet::new(addr, config.prefix).map_err(|_| Error::Invalid)?,
-                )
-                .map_err(|_| Error::AddressUnavailable)?;
-            self.api()
-                .device_ip::<Ipv6>()
-                .add_ip_addr_subnet(&lo, AddrSubnet::new(addr, 128).unwrap())
-                .map_err(|_| Error::AddressUnavailable)?;
             routes.push(route6(
                 Subnet::new(addr.mask(config.prefix), config.prefix).unwrap(),
                 ethernet.clone(),
@@ -124,11 +155,16 @@ impl Engine {
         if let Some(g) = config.gateway {
             routes.push(route6(
                 Subnet::new(Ipv6Addr::from_bytes([0; 16]), 0).unwrap(),
-                ethernet,
+                ethernet.clone(),
                 Some(SpecifiedAddr::new(Ipv6Addr::from_bytes(g)).unwrap()),
                 100,
             ));
         }
+        for &(subnet, gateway) in &self.discovered_routes {
+            routes.push(route6(subnet, ethernet.clone(), gateway, 200));
+        }
+        drop(ethernet);
+        drop(lo);
         let table = self.api().routes::<Ipv6>().main_table_id();
         self.api().routes::<Ipv6>().set_routes(
             &table,
@@ -138,12 +174,88 @@ impl Engine {
                 .collect(),
         );
         drop(table);
-        self.ipv6 = Some(config);
-        Ok(())
     }
-    /// Sticky diagnostic for a core-reported IPv6 DAD or ongoing conflict.
+    /// Takes in what NDP has found out. The core keeps its own lifetimes and says when something ends.
+    pub(crate) fn apply_ipv6_events(&mut self) {
+        let mut events = core::mem::take(&mut self.ipv6_events);
+        self.bindings.take_ipv6_events(&mut events);
+        let mut routes = false;
+        for event in events.drain(..) {
+            match event {
+                Ipv6Event::AddRoute { subnet, gateway } => {
+                    let entry = (subnet, gateway);
+                    if !self.discovered_routes.contains(&entry)
+                        && self.discovered_routes.len() < MAX_DISCOVERED_ROUTES
+                    {
+                        self.discovered_routes.push(entry);
+                        routes = true;
+                    }
+                }
+                Ipv6Event::RemoveRoute { subnet, gateway } => {
+                    let before = self.discovered_routes.len();
+                    self.discovered_routes.retain(|e| *e != (subnet, gateway));
+                    routes |= self.discovered_routes.len() != before;
+                }
+                Ipv6Event::Assigned(address, _) => {
+                    // SLAAC adds a link-local address of its own, beside the one from the MAC that's reported.
+                    let manual = link_local(address)
+                        || address == LOOPBACK
+                        || self.ipv6.is_some_and(|c| c.address == Some(address));
+                    if !manual
+                        && !self.discovered_addresses.contains(&address)
+                        && self.discovered_addresses.len() < MAX_DISCOVERED_ADDRESSES
+                    {
+                        self.discovered_addresses.push(address);
+                        self.addresses_changed = true;
+                    }
+                }
+                Ipv6Event::Removed { address, conflict } => {
+                    let before = self.discovered_addresses.len();
+                    self.discovered_addresses.retain(|a| *a != address);
+                    let discovered = self.discovered_addresses.len() != before;
+                    self.addresses_changed |= discovered;
+                    // One lost to a conflict is replaced, or goes without. Those configured here can't be.
+                    let manual = address == self.link_local
+                        || self.ipv6.is_some_and(|c| c.address == Some(address));
+                    self.dad_failed |= conflict && manual;
+                    if discovered {
+                        self.sockets_lost_address6(address);
+                    }
+                }
+            }
+        }
+        self.ipv6_events = events;
+        if routes {
+            self.set_routes6();
+        }
+    }
+    /// A socket using an address that has gone can't reach anyone, and won't be told otherwise.
+    fn sockets_lost_address6(&mut self, address: [u8; 16]) {
+        for i in 0..self.sockets.len() {
+            let CoreSocket::V6(core) = self.sockets[i].core.clone() else { continue };
+            let local = match self.api().tcp::<Ipv6>().get_info(&core) {
+                SocketInfo::Bound(x) => x.addr.map(|a| a.addr().ipv6_bytes()),
+                SocketInfo::Connection(x) => Some(x.local_addr.ip.addr().ipv6_bytes()),
+                SocketInfo::Unbound(_) => None,
+            };
+            if local == Some(address) {
+                self.force(i);
+                self.sockets[i].error = Some(Error::NoRoute);
+                self.all_changed = true;
+            }
+        }
+    }
+    /// Addresses from router advertisements, usable now. True if they've changed since this was last called with
+    /// `changed` taken.
+    pub fn discovered_ipv6_addresses(&self) -> &[[u8; 16]] {
+        &self.discovered_addresses
+    }
+    pub fn take_ipv6_addresses_changed(&mut self) -> bool {
+        core::mem::take(&mut self.addresses_changed)
+    }
+    /// Sticky diagnostic for an address configured here that the core reported a DAD or ongoing conflict for.
     pub fn ipv6_dad_failed(&self) -> bool {
-        self.bindings.ipv6_dad_failed()
+        self.dad_failed
     }
     /// True only after DAD assigned every configured Ethernet address. A DAD
     /// conflict keeps this false; the caller must apply a bounded startup timeout.
@@ -177,6 +289,7 @@ impl Engine {
             IpEndpoint::V6(e) => self.ipv6.is_some_and(|c| {
                 e.address == LOOPBACK
                     || c.address == Some(e.address)
+                    || self.discovered_addresses.contains(&e.address)
                     || (e.address == self.link_local && e.scope_id == 1)
             }),
         }

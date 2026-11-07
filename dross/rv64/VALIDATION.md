@@ -401,6 +401,13 @@ test modules; that transcript is retained as `integrated-x86-1.log`.
 See [GRAPHICS.md](GRAPHICS.md) for GPU copy/presentation measurements and
 their limits. These checks do not establish hardware throughput.
 
+### Ethernet addresses and throughput, 2026-11-06
+
+DHCP renewal, IPv6 from router advertisements and 60 s two-way TCP passed on the
+board; see [`rv-net-stack`](../user/rv-net-stack/README.md) and
+`results/rv64-net-20261106/`. Rebinding, expiry and NAK were only tested against fake
+servers. No soak was run.
+
 ### Ethernet and audio discovery, 2026-11-05
 
 `native-net-stack-1.log` records a physical 1 Gb/s full-duplex GEM link and a
