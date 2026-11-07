@@ -129,6 +129,18 @@ fn launch(boot: &Bootstrap, account: Handle, writable: bool) -> Result<(OwnedHan
     Ok((pci_ours, children))
 }
 
+fn cpu_busy(system: Handle) -> Result<u64, Error> {
+    let mut total = 0;
+    for cpu in 0..64 {
+        match sys::raw(dross_abi::sys::SYSTEM_CPU_TIME, [system.0 as u64, cpu, 0, 0, 0, 0]) {
+            Ok(value) => total += value,
+            Err(Error::OutOfRange) => return Ok(total),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::OutOfRange)
+}
+
 fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
     println!("rv-nvme: build {}", option_env!("DROSS_BUILD_SHA").unwrap_or("unknown"));
     let (platform, mut config) = match claim(boot) {
@@ -176,6 +188,8 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
         println!("rv-nvme: account FAIL");
         return 1;
     };
+    let started = sys::clock();
+    let before_cpu = cpu_busy(system);
     let account_raw = raw(&account);
     let (pci_channel, mut children) = match launch(boot, account_raw, writable) {
         Ok(launched) => launched,
@@ -204,6 +218,12 @@ fn run(boot: &Bootstrap, system: Option<Handle>) -> i32 {
             break;
         }
         let _ = sys::notify_wait(wake, sys::after_ms(5));
+    }
+    let elapsed = sys::clock() - started;
+    let busy = before_cpu.and_then(|before| cpu_busy(system).map(|after| after.saturating_sub(before)));
+    println!("rv-nvme: workload wall {} us, CPU busy us {:?}", elapsed / 1000, busy.map(|ns| ns / 1000));
+    for child in &children {
+        println!("rv-nvme: {} CPU us {:?}", child.name, sys::process_info(raw(&child.process)).map(|info| info.cpu_ns / 1000));
     }
     // Whatever happened to nvmed, nothing masters the bus once this is done.
     let master_was_on = broker.config.read32(bdf, COMMAND) & COMMAND_MASTER != 0;
