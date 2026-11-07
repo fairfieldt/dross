@@ -1,5 +1,5 @@
 //! USB mass storage through bulk-only transport. A single block client receives
-//! a read/write DMA window. INFO=0, READ=1, WRITE=2, FLUSH=3; read/write requests
+//! a read/write DMA window. INFO=0, READ=1, WRITE=2, FLUSH=3, GENERATION=4; read/write requests
 //! carry a u64 LBA and u32 count. Replies start with a negative errno or zero.
 //! FLUSH uses SYNCHRONIZE CACHE with IMMED clear, and must succeed before fsync
 //! may report durability, unless the disk rejects it and reports no write cache,
@@ -31,6 +31,7 @@ pub struct Storage {
     poisoned: bool,
     pub block_size: u32,
     pub blocks: u64,
+    identity: Option<Identity>,
     /// The disk rejected SYNCHRONIZE CACHE and has no write cache.
     no_flush: bool,
     /// The most one command carries.
@@ -43,10 +44,31 @@ pub struct Storage {
 /// (endpoint number, max packet size, max burst).
 pub type Bulk = ((u8, u16, u8), (u8, u16, u8));
 
+/// Tells one disk from another when one comes back, because a client may have it mounted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Identity {
+    block_size: u32,
+    blocks: u64,
+    vendor_product: [u8; 4],
+    /// The serial number string, if the device has one and gave it.
+    serial: Option<Vec<u8>>,
+}
+
+impl Identity {
+    /// A failed serial read isn't a different disk: it matters only when both reads worked.
+    fn same_disk(&self, other: &Identity) -> bool {
+        (self.block_size, self.blocks, self.vendor_product) == (other.block_size, other.blocks, other.vendor_product)
+            && (self.serial.is_none() || other.serial.is_none() || self.serial == other.serial)
+    }
+}
+
 impl Storage {
-    /// What a controller reset must keep: the window and the size its client knows.
-    pub(crate) fn keep(self) -> (DmaBuffer, u32, u64) {
-        (self.window, self.block_size, self.blocks)
+    pub(crate) fn slot(&self) -> u8 {
+        self.slot
+    }
+    /// What a removal or reset must keep: the window, and whose it was, for its client.
+    pub(crate) fn keep(self) -> (DmaBuffer, Option<Identity>) {
+        (self.window, self.identity)
     }
 }
 
@@ -72,14 +94,29 @@ impl Xhci {
 
     /// Brings the disk up: waits until it is ready and reads its capacity.
     pub(crate) fn storage_start(&mut self, slot: u8, speed: u32, max_packet: u32, (out, out_dci): (Ring, u8), (inp, in_dci): (Ring, u8)) -> Option<Storage> {
-        // After a controller reset the client still maps the old window, so reads and writes must use it.
+        // After a removal or controller reset the client still maps the old window, so reads and writes must use it.
         // results/deck-20261105-power/usb-s3-a: written, read and fsck'd across real S3 on the Deck.
-        let window = match &self.storage_kept {
-            Some((w, ..)) => DmaBuffer { mem: w.mem, domain: w.domain, ptr: w.ptr, iova: w.iova, len: w.len },
-            None => self.space.alloc(WINDOW).ok()?,
+        let (window, known) = match self.storage_kept.take() {
+            Some(kept) => kept,
+            None => {
+                // It outlives this device, so it doesn't join the slot's memory.
+                let group = self.space.set_group(0);
+                let window = self.space.alloc(WINDOW);
+                self.space.set_group(group);
+                (window.ok()?, None)
+            }
         };
-        let small = self.space.alloc(4096).ok()?;
-        let mut s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, poisoned: false, block_size: 0, blocks: 0, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER }, max_packet };
+        let view = window.view();
+        let small = self.space.alloc(4096).ok();
+        let started = small.and_then(|small| {
+            let s = Storage { slot, out, out_dci, inp, in_dci, window, small, tag: 0, poisoned: false, block_size: 0, blocks: 0, identity: None, no_flush: false, max_transfer: if speed >= 4 { WINDOW } else { USB2_TRANSFER }, max_packet };
+            self.storage_bring_up(s, known.as_ref())
+        });
+        if started.is_none() {self.storage_kept = Some((view, known));}
+        started
+    }
+
+    fn storage_bring_up(&mut self, mut s: Storage, known: Option<&Identity>) -> Option<Storage> {
         // A disk can take a while to spin up or report ready.
         let end = sys::after_ms(5000);
         while self.scsi(&mut s, &[0x00, 0, 0, 0, 0, 0], 0).is_none() {
@@ -89,7 +126,7 @@ impl Xhci {
                 return None;
             }
             let _ = self.scsi(&mut s, &[0x03, 0, 0, 0, 18, 0], 18);
-            let _ = self.irq.wait(sys::after_ms(100));
+            self.delay_ms(100);
         }
         self.scsi(&mut s, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8)?;
         let w = s.window.slice();
@@ -109,13 +146,34 @@ impl Xhci {
             return None;
         }
         println!("disk: {} blocks of {} bytes ({} MiB)", s.blocks, s.block_size, s.blocks * s.block_size as u64 >> 20);
+        let identity = self.storage_identity(&s);
         // A different disk must not receive writes meant for the one its client mounted.
-        if let Some((_, block_size, blocks)) = &self.storage_kept && (*block_size, *blocks) != (s.block_size, s.blocks) {
-            println!("disk: not the disk that was here before the reset");
+        if known.is_some_and(|known| !known.same_disk(&identity)) {
+            println!("disk: not the disk that was here before");
             return None;
         }
-        self.storage_kept = None;
+        s.identity = Some(identity);
+        self.storage_generation += 1;
         Some(s)
+    }
+
+    fn storage_identity(&mut self, s: &Storage) -> Identity {
+        let device = self.devices[s.slot as usize].as_ref().map(|d| d.descriptor).unwrap_or([0; 18]);
+        let serial = device[16];
+        // String requests use the first language the device lists. `small` is free until the next command.
+        let mut read = || {
+            if serial == 0 || !self.control(s.slot, [0x80, 6, 0, 3, 0, 0, 4, 0], Some(&s.small)) || s.small.slice()[0] < 4 {
+                return None;
+            }
+            let (lo, hi) = (s.small.slice()[2], s.small.slice()[3]);
+            if !self.control(s.slot, [0x80, 6, serial, 3, lo, hi, 255, 0], Some(&s.small)) {
+                return None;
+            }
+            let length = (s.small.slice()[0] as usize).min(255);
+            Some(s.small.slice()[..length].to_vec())
+        };
+        let serial = read();
+        Identity { block_size: s.block_size, blocks: s.blocks, vendor_product: device[8..12].try_into().unwrap(), serial }
     }
 
     /// One SCSI command with `len` bytes coming back into the window; None if it failed.
@@ -293,6 +351,11 @@ impl Xhci {
                     self.storage_rw(&mut s,base+lba,count,op==1)
                 };
                 sys::channel_write(ch, &status.to_le_bytes(), &[])
+            }
+            (1, 4) => {
+                let mut reply = alloc::vec::Vec::from(0i64.to_le_bytes());
+                reply.extend_from_slice(&self.storage_generation.to_le_bytes());
+                sys::channel_write(ch, &reply, &[])
             }
             (1, 3) => {
                 let status=self.storage_sync(&mut s);

@@ -72,3 +72,42 @@ Public manifests, source hashes and QEMU proof are archived under
 are `results/rv64/cedar-20261105/native-unix-core-1.*` in the native hardware
 worktree. This finite run used a RAM filesystem and did not exercise physical
 network or storage drivers.
+
+## All of it, by cohort
+
+`rv64/cohort.py` packs each suite into its own module bundle and runs it on the board, through `unmatched-board run`, or
+with `--qemu` on QEMU `virt` on voyage. A run's record, configuration and logs go in a new directory under `--results`.
+
+```sh
+python3 unix/build.py --arch riscv64
+./rv64/build.sh rv-plain
+./rv64/build.sh rv-desktop
+python3 rv64/cohort.py --build
+python3 linux/python/fetch-alpine.py --arch riscv64
+CARGO_TARGET_DIR=target/python-link cargo build --manifest-path linux/python/loopback/Cargo.toml --release \
+    --target riscv64gc-unknown-none-elf
+python3 rv64/cohort.py py-socket --qemu --results DIR --timeout 3000
+python3 rv64/cohort.py batch --results DIR
+python3 linux/python/compare.py X86.log QEMU-OR-BOARD.log
+```
+
+`batch` is one pass over the board, each cohort within the board's 300 s limit: the Unix acceptance, the probes, `posixtest`,
+the personality test, Doom, the desktop, and CPython's probe, timers and test modules, with `test_asyncio` in groups.
+
+A bundle holds no private keys of ours: with none staged, the Unix acceptance makes its SSH keys on the board at boot.
+The runner allows only CPython's 14 public test certificates, by hash.
+
+At `df56826d`, on QEMU `virt` with 16 GiB: 100 Unix checks, `posixtest` 28 of 28. Compared with x86 KVM on the same tree by
+test and signature, CPython's 14 core modules have 30 failures alike and one of RV64's own, `test_mmap.test_repr`: a RAM file
+that has been mapped can't grow, as its mappings hold its memory. x86's baseline is on a disk root. `test_socket`,
+`test_epoll` and `test_asyncio` have 138 alike and none of RV64's own. `results/rv64-linuxprog-20261106/qemu4/`,
+`results/rv64-linuxprog-20261106/x86-baseline/`.
+
+On the Unmatched, from `9a3f93f5` on, each cohort booted over the network: the same counts. 100 Unix checks with Dropbear on
+Netstack3 loopback, using keys made on the board; `posixtest` 28 of 28; the personality test; Doom on a framebuffer in RAM; and
+CPython with the same one failure of RV64's own and 138 and 30 failures alike. `results/rv64-linuxprog-20261106/board3/`
+
+`py-epoll` and `py-asyncio-0` each went silent once, with no panic, in `board3`, and then passed 3 of 3 under
+`results/rv64-linuxprog-20261106/hunt/hunt-cohort.py`. The cause is unknown.
+
+Not run on the board: anything over its physical Ethernet or disks, or host OpenSSH.

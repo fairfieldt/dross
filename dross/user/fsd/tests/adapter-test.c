@@ -66,11 +66,105 @@ static void sparse_model(unsigned seed){
     }
     ok(oscar_close(fd));ok(oscar_close(other));
 }
+/* Runs of blocks: across groups, into used blocks, up to a full disk with extents still to insert. */
+static unsigned char run_byte(uint64_t at,unsigned seed){return (unsigned char)(at/4096*31+at%4096+seed);}
+static void run_write(const char *path,uint64_t size,size_t chunk,unsigned seed){
+    static unsigned char data[1<<26];assert(chunk<=sizeof data);
+    int fd;ok(oscar_create(path,0100644,0,0));ok(oscar_open(path,2,&fd));
+    for(uint64_t at=0;at<size;at+=chunk){size_t want=size-at<chunk?size-at:chunk,n,i;uint64_t end;for(i=0;i<want;i++)data[i]=run_byte(at+i,seed);ok(oscar_fd_write(fd,at,data,want,&n,&end));assert(n==want);}
+    ok(oscar_close(fd));
+}
+static void run_verify(const char *path,uint64_t size,unsigned seed){
+    static unsigned char back[1<<20];int fd;ok(oscar_open(path,0,&fd));
+    struct oscar_info info;ok(oscar_fd_info(fd,&info));assert(info.size==size);
+    for(uint64_t at=0;at<size;){size_t n,want=size-at<sizeof back?size-at:sizeof back;ok(oscar_fd_read(fd,at,back,want,&n));assert(n==want);for(size_t i=0;i<n;i++)assert(back[i]==run_byte(at+i,seed));at+=n;}
+    ok(oscar_close(fd));
+}
+static void runs_model(uint32_t block){
+    /* Longer than a group at 1 KiB blocks, so runs stop at group ends. */
+    run_write("/run-big",30<<20,64<<10,1);
+    /* Every other block used, so each run stops at once. */
+    char path[64];int files=1500;
+    for(int i=0;i<files;i++){snprintf(path,sizeof path,"/cb-%d",i);run_write(path,block,block,2);}
+    for(int i=0;i<files;i+=2){snprintf(path,sizeof path,"/cb-%d",i);ok(oscar_remove(path,0));}
+    run_write("/run-frag",(uint64_t)files/2*block+(2<<20),1<<20,3);
+    ok(oscar_sync());
+    run_verify("/run-big",30<<20,1);run_verify("/run-frag",(uint64_t)files/2*block+(2<<20),3);
+    /* Fill the disk through fragments, so that extents still need blocks of their own when it runs out. */
+    static unsigned char data[1<<20];memset(data,7,sizeof data);
+    int fd;ok(oscar_create("/run-full",0100644,0,0));ok(oscar_open("/run-full",2,&fd));
+    uint64_t at=0;int e=0;
+    while(!e){size_t n=0;uint64_t end;e=oscar_fd_write(fd,at,data,sizeof data,&n,&end);at+=n;if(!e && n<sizeof data)e=ENOSPC;}
+    assert(e==ENOSPC);assert(oscar_error()==0);ok(oscar_close(fd));ok(oscar_sync());
+    ok(oscar_open("/run-full",0,&fd));struct oscar_info info;ok(oscar_fd_info(fd,&info));assert(info.size==at);
+    for(uint64_t r=0;r<at;){size_t n,want=at-r<sizeof data?at-r:sizeof data;ok(oscar_fd_read(fd,r,data,want,&n));assert(n==want);for(size_t i=0;i<n;i++)assert(data[i]==7);r+=n;}
+    ok(oscar_close(fd));
+    /* Room again: truncating and removing give every block back, which e2fsck checks after this. */
+    ok(oscar_remove("/run-full",0));ok(oscar_sync());
+    run_write("/run-again",1<<20,1<<20,4);run_verify("/run-again",1<<20,4);
+    printf("runs at %u-byte blocks: ok\n",block);
+}
+/* A run taken, then no room for the extent tree's new block: the run must go back. At 1 KiB blocks a leaf holds 84 extents. */
+extern int oscar_statfs(uint64_t *out);
+static void run_insert_fails(void){
+    static unsigned char block[1024];int a,b,filler;size_t n;uint64_t end,stats[8];
+    ok(oscar_create("/split-a",0100644,0,0));ok(oscar_open("/split-a",2,&a));
+    ok(oscar_create("/split-b",0100644,0,0));ok(oscar_open("/split-b",2,&b));
+    uint64_t at=0;
+    /* Turn about, so that each block of a is an extent of its own. */
+    for(;at<84;at++){ok(oscar_fd_write(a,at*1024,block,1024,&n,&end));ok(oscar_fd_write(b,at*1024,block,1024,&n,&end));}
+    ok(oscar_sync());
+    ok(oscar_create("/split-filler",0100644,0,0));ok(oscar_open("/split-filler",2,&filler));
+    uint64_t filled=0;
+    for(;;){ok(oscar_statfs(stats));if(stats[1]<=3)break;ok(oscar_fd_write(filler,filled,block,1024,&n,&end));assert(n==1024);filled+=1024;if(filled%(1<<20)==0)ok(oscar_sync());}
+    ok(oscar_sync());
+    uint64_t free_before=stats[1];assert(free_before==3);
+    static unsigned char three[3072];n=0;
+    int e=oscar_fd_write(a,at*1024,three,sizeof three,&n,&end);
+    assert(e==ENOSPC&&n==0);assert(oscar_error()==0);
+    ok(oscar_statfs(stats));assert(stats[1]==free_before);
+    ok(oscar_close(a));ok(oscar_close(b));ok(oscar_close(filler));
+    puts("extent insert failed after a run: every block back");
+}
 int main(int argc,char **argv){
     assert(argc>=3);disk=open(argv[1],O_RDWR);assert(disk>=0);struct stat st;assert(!fstat(disk,&st));
     if(!strcmp(argv[2],"seed") || !strcmp(argv[2],"posix"))ext4_dmask_set(UINT32_MAX);
     int e=oscar_mount(512,st.st_size/512,(!strcmp(argv[2],"readonly") || !strcmp(argv[2],"large") || !strcmp(argv[2],"seed") || !strcmp(argv[2],"integrity")));
     if(!strcmp(argv[2],"integrity")){if(!e){char data[16];size_t n;assert(oscar_read("/many/file-0",0,data,sizeof data,&n)==EIO);}else assert(e==EIO);assert(oscar_error()==EIO);puts("detected metadata checksum failure: EIO");return 0;}
+    if(!strcmp(argv[2],"runs")){ok(e);runs_model(strtoul(argv[3],0,10));ok(oscar_unmount());fflush(stdout);return 0;}
+    if(!strcmp(argv[2],"run-insert")){ok(e);run_insert_fails();ok(oscar_unmount());fflush(stdout);return 0;}
+    if(!strcmp(argv[2],"run-group-end")){
+        /* Free blocks behind a run that reaches its group's last block, so only the group's end can stop it. At 1 KiB blocks
+         * in 64 MiB, the first group has about 3.7 MiB free: this leaves its last 700 KiB for the run. */
+        ok(e);run_write("/early",16<<10,16<<10,6);run_write("/fill",3<<20,1<<20,7);ok(oscar_sync());
+        ok(oscar_remove("/early",0));
+        int fd;ok(oscar_open("/fill",2,&fd));static unsigned char more[2<<20];memset(more,8,sizeof more);
+        size_t n;uint64_t end;ok(oscar_fd_write(fd,3<<20,more,sizeof more,&n,&end));assert(n==sizeof more);
+        ok(oscar_close(fd));ok(oscar_unmount());puts("a run stops at its group's end");fflush(stdout);return 0;
+    }
+    if(!strcmp(argv[2],"runs-long")){
+        /* More contiguous blocks than an extent can hold. */
+        ok(e);run_write("/run-long",(uint64_t)(32768+4096)*4096,1<<20,5);
+        run_verify("/run-long",(uint64_t)(32768+4096)*4096,5);ok(oscar_unmount());puts("runs longer than an extent: ok");fflush(stdout);return 0;
+    }
+    if(!strcmp(argv[2],"bitmap-corrupt")){
+        /* The first use of a bitmap still checks it, and nothing goes on after that. */
+        ok(e);ok(oscar_create("/after-corrupt",0100644,0,0));int fd;ok(oscar_open("/after-corrupt",2,&fd));
+        static char data[1<<20];size_t n,end;e=oscar_fd_write(fd,0,data,sizeof data,&n,&end);if(!e)e=oscar_sync();
+        assert(e);puts("corrupt bitmap refused");fflush(stdout);_exit(0);
+    }
+    if(!strcmp(argv[2],"poison")){
+        /* Every kind of block that isn't filled whole, none of it holding the allocator's poison of its own. */
+        ok(e);ok(oscar_create("/poison",0040755,0,0));
+        static unsigned char block[4096];memset(block,7,sizeof block);size_t n;uint64_t end;char path[64];
+        /* A directory with an index, and an extent tree with more than one level. Every third, as every other would make a bitmap that looks like the poison. */
+        for(int i=0;i<600;i++){snprintf(path,sizeof path,"/poison/a-long-enough-name-to-fill-blocks-%d",i);ok(oscar_create(path,0100644,0,0));ok(oscar_maintain());}
+        int fd;ok(oscar_create("/poison-deep",0100644,0,0));ok(oscar_open("/poison-deep",2,&fd));
+        for(uint64_t k=0;k<800;k++){ok(oscar_fd_write(fd,3*k*4096,block,sizeof block,&n,&end));ok(oscar_maintain());if(k%64==0)ok(oscar_sync());}
+        ok(oscar_close(fd));ok(oscar_sync());
+        for(int i=0;i<600;i+=3){snprintf(path,sizeof path,"/poison/a-long-enough-name-to-fill-blocks-%d",i);ok(oscar_remove(path,0));ok(oscar_maintain());}
+        ok(oscar_unmount());puts("poison workload: written");fflush(stdout);return 0;
+    }
     if(!strcmp(argv[2],"reject")){assert(e);puts("unsupported image rejected");return 0;}ok(e);
     if(!strcmp(argv[2],"seed")){unsigned char b[8192];size_t n;for(int i=0;i<300;i++){char path[64];snprintf(path,sizeof path,"/many/file-%d",i);ok(oscar_read(path,0,b,sizeof b,&n));assert(n==12 && !memcmp(b,"seed fixture",12));}for(int i=0;i<20;i++){ok(oscar_read("/extents",(uint64_t)i*8192,b,4096,&n));assert(n==4096);for(size_t j=0;j<n;j++)assert(b[j]==0);}assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("stored metadata checksum seed: read-only ok");return 0;}
     if(!strcmp(argv[2],"readonly")){assert(oscar_create("/denied",0100644,0,0)==EROFS);ok(oscar_unmount());puts("readonly: ok");return 0;}
@@ -154,6 +248,29 @@ int main(int argc,char **argv){
         ok(oscar_create("/error",0100644,0,0));flush_failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_create("/later",0100644,0,0)==EIO);puts("flush error: propagated");return 0;
     }else if(!strcmp(argv[2],"ioerror")){
         ok(oscar_create("/error",0100644,0,0));failed=1;size_t n;ok(oscar_write("/error",0,"x",1,&n));assert(oscar_sync()==EIO);assert(oscar_write("/error",0,"x",1,&n)==EIO);puts("I/O error: propagated");return 0;
-    }else if(!strcmp(argv[2],"recover")){ok(oscar_sync());}
+    }else if(!strcmp(argv[2],"remount")){
+        /* The disk leaves with writes unfinished and returns: synced files stay, old descriptors die, writing works. */
+        extern int oscar_remount(uint32_t,uint64_t,int);
+        struct oscar_info info;size_t n;char data[6];int fd;
+        ok(oscar_create("/kept",0100644,0,0));ok(oscar_write("/kept",0,"kept\n",5,&n));ok(oscar_sync());
+        ok(oscar_open("/kept",0,&fd));
+        for(int round=0;round<3;round++){
+            char path[32];snprintf(path,sizeof path,"/unsynced-%d",round);
+            ok(oscar_create(path,0100644,0,0));
+            failed=1;assert(oscar_write(path,0,"x",1,&n)||oscar_sync());assert(oscar_error());
+            failed=0;ok(oscar_remount(512,st.st_size/512,0));assert(!oscar_error());
+            assert(oscar_fd_info(fd,&info)==EBADF);
+            ok(oscar_read("/kept",0,data,5,&n));assert(n==5 && !memcmp(data,"kept\n",5));
+            snprintf(path,sizeof path,"/after-%d",round);
+            ok(oscar_create(path,0100644,0,0));ok(oscar_write(path,0,"new",3,&n));ok(oscar_sync());
+            ok(oscar_open("/kept",0,&fd));
+        }
+        puts("remount: ok");
+    }else if(!strcmp(argv[2],"recover")){ok(oscar_sync());
+    }else if(!strcmp(argv[2],"recover-write")){
+        /* Replay may have rewritten a bitmap: allocating after it must find the bitmap good. */
+        ok(oscar_create("/after-replay",0100644,0,0));int fd;ok(oscar_open("/after-replay",2,&fd));
+        static char data[1<<20];size_t n,end;ok(oscar_fd_write(fd,0,data,sizeof data,&n,&end));assert(n==sizeof data);
+        ok(oscar_close(fd));ok(oscar_sync());}
     ok(oscar_unmount());close(disk);puts("adapter: ok");return 0;
 }

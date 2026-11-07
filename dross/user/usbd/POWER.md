@@ -76,7 +76,7 @@ then passed an exact 1 MiB SSH upload/download, archived in
 `boot79/ethernet-after-acpi-abort.json`. Physical input after that pause remains
 a separate acceptance check.
 
-This path does not implement platform S3 or USB device hotplug recovery.
+This path does not implement platform S3. Devices leaving while the driver runs are in [HOTPLUG.md](HOTPLUG.md).
 
 Boot88 added a low-speed `04d9:2013` keyboard behind USB2 hub1/port1, becoming
 slot2 and shifting the dock Ethernet device to slot7. The saved console in

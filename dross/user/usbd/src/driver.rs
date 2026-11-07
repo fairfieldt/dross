@@ -4,8 +4,8 @@
 //! the root ports and configures the HID boot interfaces it finds. Given a `seat` channel (init.conf), it sends
 //! keys and pointer moves to the display server as the desktop's input packets (`seat.rs`); otherwise it logs
 //! them. A bulk-only mass storage device is served as a block device on `block` (`storage.rs`). Boot-attached
-//! USB 2 and SuperSpeed hubs are traversed; hub hotplug is not yet supported. The Mac Pro 6,1's rear ports are on a Fresco
-//! Logic FL1100 xHCI (1b73:1100).
+//! USB 2 and SuperSpeed hubs are traversed and watched: devices come and go on root and hub ports (`hub.rs`,
+//! `Xhci::remove_device`). The Mac Pro 6,1's rear ports are on a Fresco Logic FL1100 xHCI (1b73:1100).
 
 extern crate alloc;
 
@@ -17,7 +17,7 @@ use oscar_desktop::hid::{MouseFormat, MouseReport, parse_mouse};
 use dross_rt::bootstrap::Bootstrap;
 use dross_rt::pci::{DmaBuffer, DmaSpace, IrqEvent, Mmio, Pci};
 use dross_rt::{println, sys, Error, Handle};
-use crate::topology::Path;
+use crate::topology::{Path, port_plan};
 use crate::ep0;
 
 #[path = "seat.rs"]
@@ -51,6 +51,9 @@ const STS_NOT_READY: u32 = 1 << 11;
 const PORT_CONNECTED: u32 = 1;
 const PORT_ENABLED: u32 = 1 << 1;
 const PORT_RESET: u32 = 1 << 4;
+#[cfg(target_arch="riscv64")]
+const PORT_POWER: u32 = 1 << 9;
+const PORT_CONNECT_CHANGE: u32 = 1 << 17;
 const PORT_RESET_CHANGE: u32 = 1 << 21;
 /// PORTSC bits that read back what they write (the rest are write-1-to-clear or self-clearing).
 const PORT_KEEP: u32 = 0x4e00_ffe9 & !PORT_ENABLED;
@@ -62,6 +65,7 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_EP: u32 = 12;
 const TRB_EVALUATE: u32 = 13;
@@ -73,6 +77,11 @@ const EV_COMMAND: u32 = 33;
 const EV_PORT: u32 = 34;
 
 const RING_TRBS: usize = 256;
+/// A device just plugged in can fail its first Address Device with a transaction error: 3 of the stick's
+/// 5 physical replugs did (results/rv64-usb-hotplug-20261106/session-3-session.log). Each try resets the port again,
+/// as Linux hub_port_connect does with its PORT_INIT_TRIES of 4.
+const ATTACH_TRIES: u32 = 4;
+const ATTACH_RETRY_MS: u64 = 200;
 
 type Trb = [u32; 4];
 
@@ -138,6 +147,9 @@ struct Endpoint {
     len: u32,
     kind: Hid,
     last: [u8; 8],
+    /// Reports delivered, for tests.
+    #[cfg_attr(not(target_arch="riscv64"),allow(dead_code))]
+    reports: u32,
     /// A mouse's report format, if it's using its own rather than the boot format.
     format: Option<MouseFormat>,
     controller: Option<deck_input::Controller>,
@@ -180,13 +192,28 @@ struct Xhci {
     seat: Option<seat::Seat>,
     /// A mass storage device, served on the `block` channel.
     storage: Option<storage::Storage>,
-    /// The window and size of the disk a reset took away: its client keeps both.
-    storage_kept: Option<(DmaBuffer, u32, u64)>,
+    /// The window of a disk that went away and who it was: its client keeps both.
+    storage_kept: Option<(DmaBuffer, Option<storage::Identity>)>,
+    /// How many times a disk has come up, so a client can tell it came back (block protocol GENERATION).
+    storage_generation: u64,
     ethernet: Option<Handle>,
     network: Option<ethernet::Network>,
     /// Keep exact hub/port ancestry, which a route-string nibble can lose for
     /// ports above15. Used to resume downstream links before any TD refill.
     devices: Vec<Option<hub::Device>>,
+    /// Status change endpoints of the hubs in `devices`.
+    hub_pipes: Vec<hub::Pipe>,
+    /// A control transfer on this slot timed out: its ring may be stuck until the slot goes.
+    control_lost: Vec<bool>,
+    /// Input completions are served inside every wait, so typing goes on while a device sets up. Off where
+    /// endpoints must stay as they are: controller power transitions and a slot being disabled.
+    input_live: bool,
+    /// While a device attaches: when events were last looked at, and the longest time between looks.
+    attach_gap: Option<(u64, u64)>,
+    /// While a device attaches: the last input report (or the start), the longest time between them, and how many.
+    attach_input: (u64, u64, u32),
+    /// Disable Slot failed, so the controller may still own a slot's memory: keep it all, attach nothing new.
+    wedged: bool,
     /// Probe data can still be controller-owned after a bounded failure.
     resume_scratch: Option<DmaBuffer>,
     hid_leaves: Vec<Option<hid_resume::Leaf>>,
@@ -194,6 +221,9 @@ struct Xhci {
     completed_control_stall: Option<(u8,[u8;8])>,
     last_control_length: Option<u32>,
     input_only: bool,
+    /// SET_IDLE's duration for new HID devices, in 4 ms units; zero sends reports only on change. A test
+    /// sets it so that a keyboard reports with no one typing, which proves its transfers really flow.
+    idle_reports: u8,
     /// Native platforms can enable disks independently of networking.
     storage_enabled: bool,
 }
@@ -259,6 +289,11 @@ impl Xhci {
 
     /// The next event, if the controller has posted one.
     fn poll_event(&mut self) -> Option<Trb> {
+        if let Some((last, longest)) = &mut self.attach_gap {
+            let now = sys::clock();
+            *longest = (*longest).max(now - *last);
+            *last = now;
+        }
         let at = self.ev_idx * 16;
         let c = self.events.read32(at + 12);
         if c & 1 != self.ev_cycle {
@@ -287,23 +322,40 @@ impl Xhci {
                 if want(&t) {
                     return Some(t);
                 }
-                self.pending.push_back(t);
+                // Serving input touches only its endpoint and the seat, and never waits. Everything
+                // else, port changes above all, waits for the main loop: no device goes mid-setup.
+                if !self.input_live || !self.is_input(&t) {
+                    self.pending.push_back(t);
+                } else {
+                    self.input_event(&t);
+                }
             }
             if late {
                 return None;
             }
+            if self.input_live && let Some(seat) = &mut self.seat {seat.repeat();}
             // Clear the interrupter's pending bit, then wait for the next MSI (or poll every 10 ms).
             self.m.write32(self.rt + 0x20, 0b11);
-            let _ = self.irq.wait(sys::after_ms(10));
+            let _ = self.irq.wait(sys::after_ms(10).min(end));
         }
     }
 
-    fn command(&mut self, t: Trb) -> Trb {
-        let ev=self.try_command(t,1000).expect("command completion timeout");
+    /// Waits without stopping input.
+    pub(crate) fn delay_ms(&mut self, ms: u64) {
+        let _ = self.try_wait_event(sys::after_ms(ms), |_| false);
+    }
+
+    /// A device can vanish at any point of its setup, so a command that fails is not fatal.
+    fn command(&mut self, t: Trb) -> Option<Trb> {
+        let Some(ev)=self.try_command(t,1000) else {
+            println!("command type {} timed out",trb_type(&t));
+            return None;
+        };
         if code(&ev) != 1 {
-            panic!("command type {} failed with code {}", trb_type(&t), code(&ev));
+            println!("command type {} failed with code {}", trb_type(&t), code(&ev));
+            return None;
         }
-        ev
+        Some(ev)
     }
 
     fn try_command(&mut self,t:Trb,ms:u64)->Option<Trb> {
@@ -408,13 +460,21 @@ impl Xhci {
             seat: None,
             storage: None,
             storage_kept: None,
+            storage_generation: 0,
             ethernet: None,
             network: None,
             devices: (0..=max_slots).map(|_| None).collect(),
+            hub_pipes: Vec::new(),
+            control_lost: alloc::vec![false; max_slots + 1],
+            input_live: true,
+            attach_gap: None,
+            attach_input: (0, 0, 0),
+            wedged: false,
             hid_leaves: (0..=max_slots).map(|_| None).collect(),
             completed_control_stall: None,
             last_control_length: None,
             input_only: false,
+            idle_reports: 0,
             storage_enabled: true,
             resume_scratch: None,
         };
@@ -486,9 +546,13 @@ impl Xhci {
         self.ep0 = (0..slots).map(|_| None).collect();
         self.devices = (0..slots).map(|_| None).collect();
         self.hid_leaves = (0..slots).map(|_| None).collect();
+        self.hub_pipes.clear();
+        self.control_lost = alloc::vec![false; slots];
+        self.wedged = false;
         self.endpoints.clear();
         self.pending.clear();
         self.network = None;
+        self.space.forget_groups();
         if let Some(s) = self.storage.take() {
             self.storage_kept = Some(s.keep());
         }
@@ -549,10 +613,11 @@ impl Xhci {
 
     fn control(&mut self, slot: u8, setup: [u8; 8], data: Option<&DmaBuffer>) -> bool {
         self.last_control_length=None;
+        if self.control_lost[slot as usize] {return false;}
         let len = u16::from_le_bytes([setup[6], setup[7]]) as u32;
         let dir_in = setup[0] & 0x80 != 0;
         let trt = if len == 0 { 0 } else if dir_in { 3 } else { 2 };
-        let ring = self.ep0[slot as usize].as_mut().unwrap();
+        let Some(ring) = self.ep0[slot as usize].as_mut() else {return false;};
         let first=ring.push([u32::from_le_bytes(setup[..4].try_into().unwrap()), u32::from_le_bytes(setup[4..].try_into().unwrap()), 8, TRB_SETUP << 10 | 1 << 6 | trt << 16]);
         let data_trb=data.filter(|_|len>0).map(|b|ring.push([b.iova as u32, (b.iova >> 32) as u32, len, TRB_DATA << 10 | (dir_in as u32) << 16 |1<<2]));
         let status_in = len == 0 || !dir_in;
@@ -562,7 +627,11 @@ impl Xhci {
         let end=sys::after_ms(2000);
         let mut progress=ep0::Progress::new(len);
         loop {
-            let ev=self.try_wait_event(end,|e|td.matches(e)).expect("control transfer timeout");
+            let Some(ev)=self.try_wait_event(end,|e|td.matches(e)) else {
+                println!("USB EP0 slot {slot}: timed out, setup{:02x?}",setup);
+                self.control_lost[slot as usize]=true;
+                return false;
+            };
             match progress.observe(td,&ev).unwrap() {
                 ep0::Outcome::Complete(actual)=>{self.last_control_length=actual;return actual.is_some();}
                 ep0::Outcome::Pending=>continue,
@@ -570,7 +639,7 @@ impl Xhci {
             }
             if code(&ev)==6 {
                 println!("USB EP0 slot {slot}: cold STALL setup{:02x?} state{}",setup,self.ep0_context(slot).0);
-                self.recover_ep0_stall(slot,sys::after_ms(1000)).expect("EP0 STALL cleanup");
+                if self.recover_ep0_stall(slot,sys::after_ms(1000)).is_err() {self.control_lost[slot as usize]=true;}
             }
             return false;
         }
@@ -644,6 +713,15 @@ impl Xhci {
     }
 
     fn enumerate(&mut self, port: usize) {
+        for attempt in 0..ATTACH_TRIES {
+            if self.enumerate_once(port) || self.portsc(port) & PORT_CONNECTED == 0 {return;}
+            println!("port {port}: device didn't answer, attempt {}", attempt + 1);
+            self.delay_ms(ATTACH_RETRY_MS);
+        }
+    }
+
+    /// True unless the device failed to answer after a reset.
+    fn enumerate_once(&mut self, port: usize) -> bool {
         let mut sc = self.portsc(port);
         // A firmware-enabled port can still contain a device at its old USB
         // address. Reset every device before Address Device, as Linux hub.c does.
@@ -651,26 +729,38 @@ impl Xhci {
         self.set_portsc(port, sc & PORT_KEEP | PORT_RESET);
         let end = sys::after_ms(500);
         while (self.portsc(port) & PORT_RESET != 0 || self.portsc(port) & PORT_RESET_CHANGE == 0) && sys::clock() < end {
-            sys::yield_now();
+            self.delay_ms(1);
         }
         sc = self.portsc(port);
         self.set_portsc(port, sc & PORT_KEEP | PORT_CHANGES);
         sc = self.portsc(port);
         if sc & PORT_ENABLED == 0 || sc & PORT_RESET != 0 {
             println!("port {port}: not enabled after reset (portsc {sc:#x})");
-            return;
+            return false;
         }
-        let end = sys::after_ms(10); // USB reset recovery before control transfers.
-        while sys::clock() < end { let _ = self.irq.wait(end); }
+        self.delay_ms(10); // USB reset recovery before control transfers.
         let speed = sc >> 10 & 0xf;
-        self.enumerate_device(Path::root(port as u8).expect("root port"), speed, None);
+        self.enumerate_device(Path::root(port as u8).expect("root port"), speed, None)
     }
 
-    fn enumerate_device(&mut self, path: Path, speed: u32, parent: Option<(u8,u8)>) {
-        let port = path.root;
-        let ev = self.command([0, 0, 0, TRB_ENABLE_SLOT << 10]);
+    /// False if the device never answered as one, which is worth another reset (see `ATTACH_TRIES`).
+    fn enumerate_device(&mut self, path: Path, speed: u32, parent: Option<(u8,u8)>) -> bool {
+        if self.wedged {return true;}
+        let Some(ev) = self.command([0, 0, 0, TRB_ENABLE_SLOT << 10]) else {return true;};
         let slot = (ev[3] >> 24) as u8;
+        // All the memory this device uses goes when its slot does.
+        let group = self.space.set_group(slot as u32);
+        let addressed = self.configure_device(slot, path, speed, parent);
+        self.space.set_group(group);
+        // A device with an address keeps its slot until it leaves, even without a driver:
+        // the controller could otherwise give another device the same address.
+        if !addressed {self.release_slot(slot);}
+        addressed
+    }
 
+    /// Sets up a device in a fresh slot. False if it never answered as a device.
+    fn configure_device(&mut self, slot: u8, path: Path, speed: u32, parent: Option<(u8,u8)>) -> bool {
+        let port = path.root;
         // Address the device: slot context and the default control endpoint.
         let mps0: u32 = match speed {
             1 | 2 => 8,
@@ -692,32 +782,36 @@ impl Xhci {
         self.ctx_w(&input, 2, 3, (ring.buf.iova >> 32) as u32);
         self.ctx_w(&input, 2, 4, 8);
         self.ep0[slot as usize] = Some(ring);
-        self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_ADDRESS_DEVICE << 10 | (slot as u32) << 24]);
+        if self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_ADDRESS_DEVICE << 10 | (slot as u32) << 24]).is_none() {
+            return false;
+        }
 
         let buf = self.space.alloc(4096).unwrap();
         if !self.get_descriptor(slot, 1, 0, 8, &buf) {
             println!("port {port}: no device descriptor");
-            return;
+            return false;
         }
         let mps = buf.slice()[7] as u32;
         let mps = if speed >= 4 { 1 << mps } else { mps };
         if mps != mps0 && mps != 0 {
             self.ctx_w(&input, 0, 1, 0b10);
             self.ctx_w(&input, 2, 1, 3 << 1 | 4 << 3 | mps << 16);
-            self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_EVALUATE << 10 | (slot as u32) << 24]);
+            if self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_EVALUATE << 10 | (slot as u32) << 24]).is_none() {
+                return false;
+            }
         }
         if !self.get_descriptor(slot, 1, 0, 18, &buf) || buf.slice()[0] < 18 || buf.slice()[1] != 1 {
             println!("port {port}: incomplete device descriptor");
-            return;
+            return false;
         }
         let d = buf.slice()[..18].to_vec();
         let device_complete=self.last_control_length==Some(18);
         self.devices[slot as usize] = Some(hub::Device { path, speed, parent,
             hub: d[4]==9, descriptor: d.as_slice().try_into().unwrap() });
         let (vendor, product) = (u16::from_le_bytes([d[8], d[9]]), u16::from_le_bytes([d[10], d[11]]));
-        if !self.input_only && self.find_ethernet(slot, path, speed, d[17]) { return; }
+        if !self.input_only && self.find_ethernet(slot, path, speed, d[17]) { return true; }
         if !self.get_descriptor(slot, 2, 0, 9, &buf) {
-            return;
+            return true;
         }
         let total = u16::from_le_bytes([buf.slice()[2], buf.slice()[3]]).min(4096);
         let config_complete=self.get_descriptor(slot, 2, 0, total, &buf) && self.last_control_length==Some(total as u32);
@@ -726,9 +820,9 @@ impl Xhci {
         if d[4] == 9 {
             println!("port {port}: slot {slot}, {vendor:04x}:{product:04x}, hub route {:#x}, speed {speed}", path.route);
             if self.control(slot, [0, 9, config_value, 0, 0, 0, 0, 0], None) {
-                self.enumerate_hub(slot, path, speed);
+                self.enumerate_hub(slot, path, speed, crate::topology::hub_status_endpoint(&cfg));
             }
-            return;
+            return true;
         }
 
         // HID boot interfaces and their interrupt IN endpoints.
@@ -784,9 +878,9 @@ impl Xhci {
         let bulk = bulk_out.zip(bulk_in);
         println!("port {port}: slot {slot}, {:04x}:{:04x}, speed {speed}, {} supported HID interface(s){}", vendor, product, found.len(), if bulk.is_some() { ", mass storage" } else { "" });
         if found.is_empty() && bulk.is_none() {
-            return;
+            return true;
         }
-        if !self.control(slot, [0, 9, config_value, 0, 0, 0, 0, 0], None) { return; }
+        if !self.control(slot, [0, 9, config_value, 0, 0, 0, 0, 0], None) { return true; }
 
         let input = self.input_context();
         let mut add = 1u32;
@@ -833,17 +927,13 @@ impl Xhci {
                 if self.control(slot,setup,None){reset_class.push(setup);}else{reset_reports_ok=false;}
             }
             if hid != Hid::DeckController {
-                let setup=[0x21, 0x0a, 0, 0, iface, 0, 0, 0];
+                let setup=[0x21, 0x0a, 0, self.idle_reports, iface, 0, 0, 0];
                 if self.control(slot,setup,None){reset_class.push(setup);}
             }
             let dci = ep * 2 + 1;
             add |= 1 << dci;
             max_dci = max_dci.max(dci);
-            let ivl: u32 = if speed >= 3 {
-                (interval.clamp(1, 16) - 1) as u32
-            } else {
-                (31 - ((interval.max(1) as u32) * 8).leading_zeros()).clamp(3, 10)
-            };
+            let ivl = interval_exponent(speed, interval);
             let ring = Ring::new(&mut self.space);
             let c = dci as usize + 1;
             self.ctx_w(&input, c, 0, ivl << 16);
@@ -852,7 +942,7 @@ impl Xhci {
             self.ctx_w(&input, c, 3, (ring.buf.iova >> 32) as u32);
             self.ctx_w(&input, c, 4, (mps as u32) << 16 | mps as u32);
             let buf = self.space.alloc(64).unwrap();
-            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, controller: None, controller_seen: false, last: [0; 8] });
+            self.endpoints.push(Endpoint { slot, dci, ring, buf, len: mps.min(64) as u32, kind: hid, format, controller: None, controller_seen: false, last: [0; 8], reports: 0 });
         }
         let storage = bulk.map(|b| {
             let (out, inp) = self.storage_endpoints(&input, b);
@@ -874,7 +964,9 @@ impl Xhci {
         self.ctx_w(&input, 1, 0, path.slot0(speed, max_dci));
         self.ctx_w(&input, 1, 1, path.slot1());
         self.ctx_w(&input, 1, 2, path.slot2());
-        self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24]);
+        if self.command([input.iova as u32, (input.iova >> 32) as u32, 0, TRB_CONFIGURE_EP << 10 | (slot as u32) << 24]).is_none() {
+            return true;
+        }
         if reset_reports_ok {
             if let Some(config)=reset_config {
                 self.retain_hid_leaf(slot,config,cfg.clone(),reset_reports,reset_class,first_endpoint,&input);
@@ -890,6 +982,7 @@ impl Xhci {
         if let Some((out, inp, max_packet)) = storage {
             self.storage = self.storage_start(slot, speed, max_packet, out, inp);
         }
+        true
     }
 
     /// Reads a mouse's report descriptor, to learn where its wheel is.
@@ -915,9 +1008,32 @@ impl Xhci {
         // driver instead consumes its own expected cancellation completions.
         if matches!(code(ev),26..=28) {return;}
         let (slot, dci) = ((ev[3] >> 24) as u8, (ev[3] >> 16 & 0x1f) as u8);
+        if self.hub_pipes.iter().any(|p| p.owns(slot, dci)) {
+            self.hub_event(slot, dci, ev);
+            return;
+        }
+        self.input_event(ev);
+    }
+
+    fn is_input(&self, ev: &Trb) -> bool {
+        let (slot, dci) = ((ev[3] >> 24) as u8, (ev[3] >> 16 & 0x1f) as u8);
+        trb_type(ev) == EV_TRANSFER && self.endpoints.iter().any(|e| e.slot == slot && e.dci == dci)
+    }
+
+    /// A keyboard, mouse or controller report: delivered, and the endpoint's next transfer queued.
+    fn input_event(&mut self, ev: &Trb) {
+        // Stopped with Suspend: the transfer stays queued. See `report`.
+        if matches!(code(ev),26..=28) {return;}
+        if self.attach_gap.is_some() {
+            let now = sys::clock();
+            let (last, longest, count) = self.attach_input;
+            self.attach_input = (now, longest.max(now - last), count + 1);
+        }
+        let (slot, dci) = ((ev[3] >> 24) as u8, (ev[3] >> 16 & 0x1f) as u8);
         let Some(i) = self.endpoints.iter().position(|e| e.slot == slot && e.dci == dci) else { return };
         let e = &mut self.endpoints[i];
         if matches!(code(ev), 1 | 13) {
+            e.reports += 1;
             let got = e.len - (ev[2] & 0xff_ffff);
             let mut r = [0u8; 8];
             let n = (got as usize).min(8);
@@ -990,6 +1106,144 @@ impl Xhci {
         queue(e);
         let (s, d) = (e.slot, e.dci);
         self.doorbell(s, d);
+    }
+
+    fn event(&mut self, t: &Trb) {
+        match trb_type(t) {
+            EV_TRANSFER => self.report(t),
+            EV_PORT => self.port_event((t[0] >> 24) as usize),
+            _ => {}
+        }
+    }
+
+    /// A root port changed: the device there left, a new one came, or both.
+    fn port_event(&mut self, port: usize) {
+        if port == 0 || port > (self.m.read32(0x04) >> 24) as usize {return;}
+        // The controller posts no new event while a change bit stays set, so leave none behind.
+        for _ in 0..8 {
+            let sc = self.portsc(port);
+            self.set_portsc(port, sc & PORT_KEEP | sc & PORT_CHANGES);
+            let root = (1..self.devices.len()).find(|&slot| self.devices[slot]
+                .is_some_and(|d| d.parent.is_none() && d.path.root as usize == port));
+            let plan = port_plan(root.is_some(), sc & PORT_CONNECTED != 0, sc & PORT_CONNECT_CHANGE != 0);
+            if plan.remove {self.remove_device(root.unwrap() as u8);}
+            if plan.attach {
+                self.attach_started();
+                self.settle();
+                if self.portsc(port) & PORT_CONNECTED != 0 {self.enumerate(port);}
+                self.attach_finished();
+            }
+            if self.portsc(port) & PORT_CHANGES == 0 {break;}
+        }
+    }
+
+    /// Lets contacts settle after a connect (USB 2.0 7.1.7.3: at least 100 ms before reset).
+    fn settle(&mut self) {
+        self.delay_ms(100);
+    }
+
+    fn attach_started(&mut self) {
+        self.attach_gap = Some((sys::clock(), 0));
+        self.attach_input = (sys::clock(), 0, 0);
+    }
+
+    fn attach_finished(&mut self) {
+        if let Some((_, longest)) = self.attach_gap.take() {
+            let (_, input, reports) = self.attach_input;
+            println!("USB attach: events waited at most {} us; {reports} input reports, at most {} us apart", longest / 1000, input / 1000);
+        }
+        self.report_usage();
+    }
+
+    /// Takes a device off the bus records, with everything behind it, children first.
+    pub(crate) fn remove_device(&mut self, slot: u8) {
+        let children: Vec<u8> = (1..self.devices.len())
+            .filter(|&c| self.devices[c].is_some_and(|d| d.parent.is_some_and(|p| p.0 == slot)))
+            .map(|c| c as u8).collect();
+        for child in children {self.remove_device(child);}
+        self.release_slot(slot);
+        self.report_usage();
+    }
+
+    /// Disables a slot and frees what it used. Until the controller confirms, its memory stays where it is.
+    fn release_slot(&mut self, slot: u8) {
+        // No doorbells for this slot from here: other devices' reports wait the moment this takes.
+        let live = core::mem::replace(&mut self.input_live, false);
+        let disabled = self.try_command([0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24], 1000);
+        self.input_live = live;
+        match disabled {
+            Some(ev) if matches!(code(&ev), 1 | 11) => {}
+            other => {
+                println!("USB slot {slot}: disable failed {:?}; keeping its memory, attaching nothing new", other.map(|e| code(&e)));
+                self.wedged = true;
+                return;
+            }
+        }
+        // Everything the controller posted for this slot came before that completion.
+        self.pending.retain(|e| trb_type(e) != EV_TRANSFER || (e[3] >> 24) as u8 != slot);
+        self.dcbaa.write32(slot as usize * 8, 0);
+        self.dcbaa.write32(slot as usize * 8 + 4, 0);
+
+        let (mut keyboard, mut mouse) = (false, false);
+        let mut removed = Vec::new();
+        for (i, e) in self.endpoints.iter().enumerate() {
+            if e.slot == slot {
+                keyboard |= e.kind == Hid::Keyboard;
+                mouse |= matches!(e.kind, Hid::Mouse | Hid::DeckMouse);
+                removed.push(i);
+            }
+        }
+        self.endpoints.retain(|e| e.slot != slot);
+        self.hid_leaves[slot as usize] = None;
+        for leaf in self.hid_leaves.iter_mut().flatten() {leaf.endpoints_removed(&removed);}
+        self.hub_pipes.retain(|p| p.slot() != slot);
+        if self.network.as_ref().is_some_and(|n| n.slot() == slot) {
+            self.network.take().unwrap().unplugged();
+        }
+        if self.storage.as_ref().is_some_and(|s| s.slot() == slot) {
+            self.storage_kept = Some(self.storage.take().unwrap().keep());
+        }
+        self.contexts[slot as usize] = None;
+        self.ep0[slot as usize] = None;
+        self.devices[slot as usize] = None;
+        self.control_lost[slot as usize] = false;
+        // SAFETY: the slot is disabled, so the controller holds no pointer to its memory, and
+        // the views above were its last users. Input buffers are locals of its finished setup.
+        if let Err(e) = unsafe {self.space.free_group(slot as u32)} {println!("USB slot {slot}: freeing DMA: {e:?}");}
+        if let Some(seat) = &mut self.seat && (keyboard || mouse) {
+            // A device can leave with a key or button down.
+            if let Err(e) = seat.release_reset_hid(keyboard, mouse, sys::after_ms(50)) {println!("USB slot {slot}: input release: {e:?}");}
+        }
+        println!("USB slot {slot}: removed");
+    }
+
+    fn usage(&self) -> Usage {
+        let (buffers, bytes) = self.space.usage();
+        Usage { devices: self.devices.iter().flatten().count(), endpoints: self.endpoints.len(), hubs: self.hub_pipes.len(), buffers, bytes }
+    }
+
+    fn report_usage(&self) {
+        let u = self.usage();
+        println!("USB usage: {} devices, {} input endpoints, {} hubs, {} DMA buffers, {} bytes", u.devices, u.endpoints, u.hubs, u.buffers, u.bytes);
+    }
+}
+
+/// The driver's own accounting, in the log after every change and for tests through `Native`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub devices: usize,
+    pub endpoints: usize,
+    pub hubs: usize,
+    pub buffers: usize,
+    pub bytes: u64,
+}
+
+/// A periodic endpoint context's Interval field from a descriptor's bInterval.
+fn interval_exponent(speed: u32, interval: u8) -> u32 {
+    if speed >= 3 {
+        (interval.clamp(1, 16) - 1) as u32
+    } else {
+        (31 - ((interval.max(1) as u32) * 8).leading_zeros()).clamp(3, 10)
     }
 }
 
@@ -1068,22 +1322,13 @@ pub fn run(boot: Handle) -> i32 {
     let mut reported = false;
     loop {
         if let Some(p)=&mut power {
+            x.input_live=false;
             p.poll(&mut x);
+            x.input_live=true;
             if p.paused() {let _=x.irq.wait(sys::after_ms(10));continue;}
         }
         while let Some(t) = x.pending.pop_front().or_else(|| x.poll_event()) {
-            match trb_type(&t) {
-                EV_TRANSFER => x.report(&t),
-                EV_PORT => {
-                    let port = (t[0] >> 24) as usize;
-                    let sc = x.portsc(port);
-                    x.set_portsc(port, sc & PORT_KEEP | PORT_CHANGES);
-                    if sc & PORT_CONNECTED != 0 && sc & PORT_ENABLED == 0 {
-                        x.enumerate(port);
-                    }
-                }
-                _ => {}
-            }
+            x.event(&t);
         }
         if let (Some(r), false, (true, true, true, true)) = (report, reported, x.seen) {
             let _ = sys::channel_write(r, b"keyboard and mouse ok", &[]);
@@ -1111,6 +1356,12 @@ pub fn run(boot: Handle) -> i32 {
 /// The platform retains config/MMIO ownership and proves BME-off at shutdown.
 #[cfg(target_arch="riscv64")]
 pub struct Native { x: Xhci }
+#[cfg(target_arch="riscv64")]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Place {Root(u8),Hub(u8,u8)}
+#[cfg(target_arch="riscv64")]
+#[derive(Clone,Copy,Debug)]
+pub struct Attached {pub slot:u8,pub place:Place,pub hub:bool,pub id:u32,pub switchable:bool}
 /// Native block operations distinguish bad requests from a lost device/transport.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum StorageError { NoDevice, InvalidRange, Transport }
@@ -1137,6 +1388,7 @@ impl Native {
         let mut x = Xhci::init_host(info,m,||(space,irq),enable);
         x.input_only=true;
         x.storage_enabled=storage;
+        x.idle_reports=option_env!("DROSS_RV_USB_IDLE_REPORTS").and_then(|v|v.parse().ok()).unwrap_or(0);
         x.seat=seat.map(|s|seat::Seat::new(s,width,height));
         let _=x.irq.wait(sys::after_ms(50));
         for port in 1..=(x.m.read32(4)>>24) as usize {
@@ -1147,16 +1399,7 @@ impl Native {
     }
     pub fn poll(&mut self) {
         while let Some(t)=self.x.pending.pop_front().or_else(||self.x.poll_event()) {
-            match trb_type(&t) {
-                EV_TRANSFER=>self.x.report(&t),
-                EV_PORT=>{
-                    let port=(t[0]>>24) as usize;
-                    if port==0 || port>(self.x.m.read32(4)>>24) as usize {continue;}
-                    let sc=self.x.portsc(port);
-                    self.x.set_portsc(port,sc&PORT_KEEP|PORT_CHANGES);
-                    if sc&PORT_CONNECTED!=0 && sc&PORT_ENABLED==0 {self.x.enumerate(port);}
-                },_=>{}
-            }
+            self.x.event(&t);
         }
         if let Some(seat)=&mut self.x.seat {seat.repeat();}
         self.x.opw(USBSTS,8);
@@ -1164,6 +1407,42 @@ impl Native {
     }
     pub fn wait(&self,deadline:u64) {let _=self.x.irq.wait(deadline);}
     pub fn seen(&self)->(bool,bool,bool,bool) {self.x.seen}
+    pub fn usage(&self)->Usage {self.x.usage()}
+    /// Reports delivered by each input endpoint: (slot, endpoint, count).
+    pub fn input_reports(&self)->Vec<(u8,u8,u32)> {self.x.endpoints.iter().map(|e|(e.slot,e.dci,e.reports)).collect()}
+    /// Every device on the bus, for tests that make them come and go.
+    pub fn attached(&self)->Vec<Attached> {
+        self.x.devices.iter().enumerate().filter_map(|(slot,d)|d.map(|d|Attached{slot:slot as u8,
+            place:match d.parent {Some((hub,port))=>Place::Hub(hub,port),None=>Place::Root(d.path.root)},
+            hub:d.hub,id:u32::from(u16::from_le_bytes([d.descriptor[8],d.descriptor[9]]))<<16
+                |u32::from(u16::from_le_bytes([d.descriptor[10],d.descriptor[11]])),
+            switchable:match d.parent {
+                Some((hub,_))=>self.x.hub_pipes.iter().find(|p|p.slot()==hub).is_some_and(|p|p.power_switching==1),
+                None=>self.x.m.read32(0x10)&1<<3!=0,
+            }})).collect()
+    }
+    /// Switches a port's power, so tests can unplug things without a person.
+    pub fn set_power(&mut self,place:Place,on:bool) {
+        match place {
+            Place::Root(port)=>{
+                let port=port as usize;
+                let sc=self.x.portsc(port)&PORT_KEEP&!PORT_POWER;
+                self.x.set_portsc(port,if on {sc|PORT_POWER} else {sc});
+            }
+            Place::Hub(hub,port)=>{self.x.hub_port_feature(hub,port,8,on);}
+        }
+    }
+    /// Looks at a port without waiting for its event: some hubs post none when power goes.
+    pub fn check_port(&mut self,place:Place) {
+        match place {
+            Place::Root(port)=>self.x.port_event(port as usize),
+            Place::Hub(hub,port)=>{
+                let Some(pipe)=self.x.hub_pipes.iter().find(|p|p.slot()==hub) else {return;};
+                let scratch=pipe.scratch_view();
+                self.x.hub_port_change(hub,port,&scratch);
+            }
+        }
+    }
     /// Physical disk geometry (logical block bytes, number of logical blocks).
     pub fn storage_geometry(&self)->Option<(u32,u64)> {
         self.x.storage.as_ref().map(|s|(s.block_size,s.blocks))

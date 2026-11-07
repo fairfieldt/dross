@@ -292,14 +292,16 @@ int main(int argc,char **argv) {
 #endif
  flock_checks();network_checks();namespace_checks();directory_checks();fifo_checks();madvise_checks();usage_checks();
  check("missing executable",run("/does-not-exist")==127);
- check("host key provisioning",run("/usr/sbin/dropbearconvert openssh dropbear /etc/test-hostkey /etc/dropbear/hostkey")==0);
+ // Without staged identities, which a network boot won't carry, they're made here from this boot's entropy.
+ int staged=access("/etc/test-hostkey",F_OK)==0;
+ check("host key provisioning",run(staged?"/usr/sbin/dropbearconvert openssh dropbear /etc/test-hostkey /etc/dropbear/hostkey":"mkdir -p /etc/dropbear && /usr/sbin/dropbearkey -t ed25519 -f /etc/dropbear/hostkey")==0);
  pid_t server=fork();if(!server){execl("/usr/sbin/dropbear","dropbear","-F","-r","/etc/dropbear/hostkey","-p","22",(char*)0);_exit(127);}
  check("sshd process",server>0);puts("unix: SSH READY");
  if(local){
   int ready=0;struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(22),.sin_addr={.s_addr=htonl(INADDR_LOOPBACK)}};
   for(int i=0;i<200;i++){int sock=socket(AF_INET,SOCK_STREAM,0);if(sock>=0){ready=connect(sock,(struct sockaddr*)&addr,sizeof(addr))==0;close(sock);}if(ready)break;usleep(10000);}
   check("local sshd listening",ready);
-  int keys=run("/usr/sbin/dropbearconvert openssh dropbear /etc/test-client /etc/dropbear/client && /usr/sbin/dropbearconvert openssh dropbear /etc/test-stranger /etc/dropbear/stranger")==0;
+  int keys=run(staged?"/usr/sbin/dropbearconvert openssh dropbear /etc/test-client /etc/dropbear/client && /usr/sbin/dropbearconvert openssh dropbear /etc/test-stranger /etc/dropbear/stranger":"/usr/sbin/dropbearkey -t ed25519 -f /etc/dropbear/client && /usr/sbin/dropbearkey -t ed25519 -f /etc/dropbear/stranger && mkdir -p /root/.ssh && chmod 700 /root/.ssh && /usr/sbin/dropbearkey -y -f /etc/dropbear/client | grep ^ssh-ed25519 > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys")==0;
   check("local client key provisioning",keys);
   check("local SSH authenticated command",ready&&keys&&run_timed("/usr/sbin/dbclient -y -i /etc/dropbear/client -p 22 root@127.0.0.1 'printf unix-local-ssh-ok' > /tmp/local-ssh-output && test \"$(cat /tmp/local-ssh-output)\" = unix-local-ssh-ok")==0);
   check("local SSH rejects unauthorized key",ready&&keys&&run_timed("if /usr/sbin/dbclient -y -i /etc/dropbear/stranger -p 22 root@127.0.0.1 'exit 0' > /tmp/local-ssh-denied 2>&1; then exit 1; fi; grep -q 'No auth methods could be used' /tmp/local-ssh-denied")==0);

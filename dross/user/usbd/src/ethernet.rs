@@ -209,12 +209,14 @@ impl Xhci {
         );
         self.ctx_w(&input, 1, 1, path.slot1());
         self.ctx_w(&input, 1, 2, path.slot2());
-        self.command([
+        if self.command([
             input.iova as u32,
             (input.iova >> 32) as u32,
             0,
             TRB_CONFIGURE_EP << 10 | (slot as u32) << 24,
-        ]);
+        ]).is_none() {
+            return false;
+        }
         let mut n = Network {
             slot,
             config: c,
@@ -273,6 +275,14 @@ impl Xhci {
 }
 
 impl Network {
+    pub(crate) fn slot(&self) -> u8 {
+        self.slot
+    }
+    /// The adapter left. Its client keeps the channel and sees the link drop; a new adapter sends Info.
+    pub(crate) fn unplugged(self) {
+        let down = encode(Packet::Link(Link { up: false, mbps: 0 })).unwrap();
+        let _ = sys::channel_write(self.channel, &down, &[]);
+    }
     pub(crate) fn owns_endpoint(&self, slot: usize, dci: usize) -> bool {
         slot == self.slot as usize
             && [self.rx.dci, self.tx.dci, self.notify.dci].contains(&(dci as u8))

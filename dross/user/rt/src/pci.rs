@@ -274,7 +274,7 @@ impl Device {
     /// The device's DMA domain (devices can only reach what is mapped there).
     pub fn dma_space(&self) -> sys::Result<DmaSpace> {
         let (_, hs) = self.pci.call(Request { op: op::DOMAIN, bdf: self.info.bdf as u32, ..Default::default() }, &[])?;
-        Ok(DmaSpace { domain: *hs.first().ok_or(Error::InvalidArgs)?, next: DmaSpace::FIRST, #[cfg(target_arch="riscv64")] physical: None })
+        Ok(DmaSpace { domain: *hs.first().ok_or(Error::InvalidArgs)?, next: DmaSpace::FIRST, #[cfg(target_arch="riscv64")] physical: None, group: 0, grouped: Vec::new(), live: (0, 0) })
     }
 
     /// Programs the device's MSI (or MSI-X vector 0) to signal `bits` on `notification` (which stays the
@@ -360,6 +360,10 @@ pub struct DmaSpace {
     next: u64,
     #[cfg(target_arch="riscv64")]
     physical: Option<(Handle, Vec<(Handle, u64, u64)>)>,
+    /// New buffers join this group; zero is the space's lifetime and is never freed.
+    group: u32,
+    grouped: Vec<(u32, Handle, u64, u64, u64)>,
+    live: (usize, u64),
 }
 
 impl DmaSpace {
@@ -369,7 +373,7 @@ impl DmaSpace {
     /// halt/BME-off is established. No IOMMU operation falls back to this mode.
     #[cfg(target_arch="riscv64")]
     pub unsafe fn trusted_physical(authority: Handle) -> Self {
-        Self { domain: Handle(0), next: Self::FIRST, physical: Some((authority,Vec::new())) }
+        Self { domain: Handle(0), next: Self::FIRST, physical: Some((authority,Vec::new())), group: 0, grouped: Vec::new(), live: (0, 0) }
     }
     /// # Safety
     /// The controller is halted with bus mastering disabled, and all returned
@@ -382,7 +386,48 @@ impl DmaSpace {
             sys::dma_buffer_reclaim(*authority,memory)?;
             sys::vm_unmap(ptr,len)?;sys::close(memory)?;
         }
-        retained.clear();Ok(())
+        retained.clear();self.grouped.clear();self.live=(0,0);Ok(())
+    }
+
+    /// Buffers from now on belong to `group`, for one `free_group`. Returns the previous group.
+    pub fn set_group(&mut self, group: u32) -> u32 {
+        core::mem::replace(&mut self.group, group)
+    }
+
+    /// Unmaps and returns every buffer of a nonzero group.
+    /// # Safety
+    /// The device can no longer reach these buffers, and their DmaBuffer views must never be used again.
+    pub unsafe fn free_group(&mut self, group: u32) -> sys::Result<()> {
+        assert_ne!(group, 0);
+        let mut at = 0;
+        while at < self.grouped.len() {
+            let (g, mem, ptr, iova, size) = self.grouped[at];
+            if g != group { at += 1; continue; }
+            self.grouped.swap_remove(at);
+            #[cfg(target_arch="riscv64")]
+            if let Some((authority,retained)) = self.physical.as_mut() {
+                sys::dma_buffer_reclaim(*authority,mem)?;
+                retained.retain(|r|r.0 != mem);
+            } else {
+                sys::dma_unmap(self.domain, iova, size)?;
+            }
+            #[cfg(not(target_arch="riscv64"))]
+            sys::dma_unmap(self.domain, iova, size)?;
+            sys::vm_unmap(ptr, size)?;
+            sys::close(mem)?;
+            self.live = (self.live.0 - 1, self.live.1 - size);
+        }
+        Ok(())
+    }
+
+    /// Stops tracking all groups; their memory stays allocated for the life of the space.
+    pub fn forget_groups(&mut self) {
+        self.grouped.clear();
+    }
+
+    /// Buffers and bytes this space holds.
+    pub fn usage(&self) -> (usize, u64) {
+        self.live
     }
 
     /// The domain, for callers that place mappings themselves.
@@ -413,6 +458,7 @@ impl DmaSpace {
                 Ok(ptr)=>ptr,Err(e)=>{let _=sys::dma_buffer_reclaim(*authority,mem);let _=sys::close(mem);return Err(e);}
             };
             retained.push((mem,ptr,size));
+            self.track(mem,ptr,iova,size);
             return Ok(DmaBuffer{mem,domain:Handle(0),ptr,iova,len:size as usize});
         }
         let size = (size as u64).next_multiple_of(4096);
@@ -422,7 +468,13 @@ impl DmaSpace {
         let iova = self.next.next_multiple_of(align);
         sys::dma_map(self.domain, mem, 0, size, iova, access)?;
         self.next = iova + size + 4096;
+        self.track(mem, ptr, iova, size);
         Ok(DmaBuffer { mem, domain: self.domain, ptr, iova, len: size as usize })
+    }
+
+    fn track(&mut self, mem: Handle, ptr: u64, iova: u64, size: u64) {
+        self.live = (self.live.0 + 1, self.live.1 + size);
+        if self.group != 0 { self.grouped.push((self.group, mem, ptr, iova, size)); }
     }
 }
 
@@ -436,6 +488,10 @@ pub struct DmaBuffer {
 }
 
 impl DmaBuffer {
+    /// Another view of the same memory, which owns nothing.
+    pub fn view(&self) -> DmaBuffer {
+        DmaBuffer { mem: self.mem, domain: self.domain, ptr: self.ptr, iova: self.iova, len: self.len }
+    }
     pub fn as_ptr<T>(&self) -> *mut T {
         self.ptr as *mut T
     }

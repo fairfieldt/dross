@@ -14,6 +14,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -124,4 +125,8 @@ int main(void){setbuf(stdout,0);int fd=files();epoll_checks();if(fd>=0)rights(fd
 #else
  CHECK("uname machine",ok && !strcmp(uts.machine,"x86_64"));
 #endif
+ /* More than the kernel gives in one call: a read or getrandom this size used to end unixd, and every Linux program with it. */
+ static unsigned char entropy[1<<20];int random=open("/dev/urandom",O_RDONLY);CHECK("a 1 MiB read of /dev/urandom",random>=0 && read(random,entropy,sizeof entropy)==(ssize_t)sizeof entropy);if(random>=0)close(random);
+ CHECK("a 1 MiB read of /dev/urandom isn't zeros",!filled(entropy+(1<<19),4096,0));
+ CHECK("a 1 MiB getrandom",getrandom(entropy,sizeof entropy,0)==(ssize_t)sizeof entropy && !filled(entropy+(1<<19),4096,0));
  printf("linux-abi: %s failures=%d\n",failures?"FAILED":"PASSED",failures);return failures?1:0;}

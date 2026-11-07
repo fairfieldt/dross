@@ -500,9 +500,10 @@ static ext4_fsblk_t ext4_new_meta_blocks(struct ext4_inode_ref *inode_ref,
 {
 	ext4_fsblk_t block = 0;
 
-	*errp = ext4_allocate_single_block(inode_ref, goal, &block);
 	if (count)
-		*count = 1;
+		*errp = ext4_balloc_alloc_blocks(inode_ref, goal, *count, &block, count);
+	else
+		*errp = ext4_allocate_single_block(inode_ref, goal, &block);
 	return block;
 }
 
@@ -2104,6 +2105,9 @@ int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 	allocated = next - iblock;
 	if (allocated > max_blocks)
 		allocated = max_blocks;
+	/* Lengths above this mean an unwritten extent. */
+	if (allocated > EXT_INIT_MAX_LEN)
+		allocated = EXT_INIT_MAX_LEN;
 
 	/* allocate new block */
 	goal = ext4_ext_find_goal(inode_ref, path, iblock);

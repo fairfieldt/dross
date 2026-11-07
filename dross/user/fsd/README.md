@@ -207,6 +207,9 @@ gets ENOSPC and works again once there is room. This also
 covers library paths that do not propagate every lower-level write failure.
 After an I/O failure, remount and recovery are required. An error may follow a
 partially completed write; recovery is not a promise of application-level atomicity.
+fsd does this itself when the disk left and came back (GENERATION below, USB hotplug): it discards everything held in
+memory and mounts what the disk has, replaying its journal as after a power cut. What wasn't synced is gone, open files
+fail with EBADF until reopened, and paths work again. An error with the disk still present stays latched as above.
 A device must truthfully implement SYNCHRONIZE CACHE for those guarantees to hold.
 
 A planned reboot (`reboot`, `reboot -f`, init.conf's `reboot`) asks each mount to finish: UNMOUNT writes back mappings,
@@ -224,6 +227,7 @@ change the window while a command is outstanding. Integers are little-endian.
 | READ (1) | `u8 op, u64 lba, u32 count` | `i64 status`; blocks start at window offset zero |
 | WRITE (2) | same as READ | `i64 status`; blocks come from window offset zero |
 | FLUSH (3) | `u8 op` | `i64 status`; preceding writes reached stable storage |
+| GENERATION (4) | `u8 op` | `i64 status, u64 count`; changes when a disk that left is back. Optional |
 
 A negative status is an errno. READ/WRITE reject empty, oversized or out-of-range
 requests. INFO gives READ, WRITE, MAP and TRANSFER rights on the window.
@@ -309,6 +313,12 @@ rollback and WAL modes, then power cuts during commits, every reported commit st
 `linux/rwfs/root-test.sh` checks ordinary tools as root over two boots, `linux/rwfs/map-test.sh` shared mappings between
 two processes over two boots, `linux/rwfs/large-map.sh` a large mapping with lookups beside it, and
 `linux/rwfs/bench.py` throughput, counting flushes at the disk.
+
+A block bitmap's checksum is checked once per cached copy. Whatever fills that buffer again (a read, journal replay, initializing a
+group, an aborted transaction, eviction) clears the mark, so it can't outlive the bytes it checked.
+
+A write takes its blocks as runs, each one bitmap update and one extent, in the same transaction as before. It picks the same
+blocks as one at a time would.
 
 `tests/run-adapter.sh` builds the exact C adapter on the host and uses disposable
 images under `dross/target/fsd-adapter`. It checks separate-mount persistence,

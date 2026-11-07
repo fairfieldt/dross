@@ -101,6 +101,19 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			    ext4_fsblk_t goal,
 			    ext4_fsblk_t *baddr);
 
+/**@brief   Allocate up to `want` contiguous blocks, in one bitmap update.
+ * @param   inode_ref inode reference
+ * @param   goal
+ * @param   want most blocks to take, at least 1
+ * @param   baddr the first block
+ * @param   got how many it took, at least 1
+ * @return  standard error code*/
+int ext4_balloc_alloc_blocks(struct ext4_inode_ref *inode_ref,
+			     ext4_fsblk_t goal,
+			     uint32_t want,
+			     ext4_fsblk_t *baddr,
+			     uint32_t *got);
+
 /**@brief   Try allocate selected block.
  * @param   inode_ref inode reference
  * @param   baddr block address to allocate

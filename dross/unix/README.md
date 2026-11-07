@@ -162,7 +162,7 @@ separate exclusive framebuffer/input handoff before hardware use.
   multithreaded process copies only the calling thread, and exec ends the other threads.
 * Bounded RAM filesystem: directories, file creation/writes/truncation, unlink,
   rename, symlinks, working directories, mode/ownership checks and timestamps.
-  Eight MiB per file, 24 MiB total live file contents, 4096 namespace entries.
+  Eight MiB per file, 24 MiB total live file contents, 4096 namespace entries; 64 MiB and 512 MiB with 8 GiB of RAM free at start.
   File descriptions survive unlink. This is volatile storage, not a disk port.
 * Named pipes: `mknod` and `mknodat` make FIFOs and regular files, on a disk or in the RAM tree, and no other kind. A FIFO opens
   for reading or for writing, blocking for the other side unless `O_NONBLOCK`, and not for both at once.
