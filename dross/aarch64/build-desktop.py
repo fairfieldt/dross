@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an interactive software desktop for QEMU virt; preserve an existing data disk."""
+"""Build the software desktop; MESA names its ARM install and QUAKE_DATA contains the user's pak0.pak."""
 import argparse
 import hashlib
 import json
@@ -24,6 +24,13 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9a-f]{40}', args.source_sha):
         parser.error('--source-sha must be a full lowercase Git SHA')
+    if not os.environ.get('MESA') or not os.environ.get('QUAKE_DATA'):
+        parser.error('set MESA to the AArch64 Mesa install and QUAKE_DATA to the folder containing pak0.pak')
+    mesa = Path(os.environ['MESA']).resolve()
+    quake = Path(os.environ['QUAKE_DATA']).resolve()
+    for path in [mesa / 'usr/include/EGL/egl.h', mesa / 'usr/lib/libEGL.so.1', quake / 'pak0.pak']:
+        if not path.is_file():
+            parser.error(f'missing game dependency: {path}')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     print(f'SOURCE_SHA={args.source_sha}', flush=True)
@@ -47,15 +54,20 @@ def main():
         run(['cargo', 'build', '--locked', '--manifest-path', 'desktop/Cargo.toml', '--release',
              '--target', 'aarch64-unknown-linux-musl', '-p', package, '--features', 'app', '--bins'], env=environment)
     run(['sh', 'desktop/doom/build-musl.sh'], env=dict(os.environ, DROSS_LINUX_ARCH='aarch64'))
+    unix = ROOT / 'unix/target/aarch64/esp/modules'
+    loader = out / 'ld-musl-aarch64.so.1'
+    with tarfile.open(unix / 'rootfs.tar') as archive:
+        loader.write_bytes(archive.extractfile('lib/ld-musl-aarch64.so.1').read())
+    run(['sh', 'desktop/quakegl/build-musl.sh'],
+        env=dict(os.environ, DROSS_LINUX_ARCH='aarch64', MESA=str(mesa), MUSL=str(loader)))
     run(['sh', 'desktop/fonts/fetch.sh'])
     native = ROOT / 'target/aarch64-unknown-none/release'
     desktop = ROOT / 'desktop/target/aarch64-unknown-none/release'
-    unix = ROOT / 'unix/target/aarch64/esp/modules'
     musl = ROOT / 'desktop/target/aarch64-unknown-linux-musl/release'
     fonts = (sorted((ROOT / 'desktop/fonts').glob('*.ttf')) + sorted((ROOT / 'desktop/fonts').glob('*.otf'))
              + sorted((ROOT / 'desktop/fonts/cjk').glob('*.otf')))
     font_args = ' '.join(f'@/usr/share/fonts/{p.name}=file/{p.name}' for p in fonts)
-    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-doom', 'six-run']
+    app_names = ['oscar-term', 'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3', 'oscar-doom', 'oscar-quakegl', 'six-run']
     grants = ' '.join(f'@module/{n}=module/{n}' for n in app_names)
     conf = f'''channel disk
 channel seat
@@ -74,7 +86,7 @@ native fsd @disk=block @root=service @fsadmin=services @fsready=ready %writable=
 native unix-netd @ethernet=ethernet @netservice=service @netadmin=services @netready=ready
 require fsready 60000 7265616479
 native oscar-session @module/oscar-windowd=module/oscar-windowd @display=display @seat=input @launch=launcher %app=none %width=$display-width %height=$display-height %stride=$display-stride %format=$display-format
-native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca %start=terminal %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad
+native oscar-launcher @launch=windowd @services=services {grants} {font_args} @module/en-words.txt=file/en-words.txt @module/webb3-ca=grant/oscar-webb3/ca %start=terminal %source-path=/disk/home %epoch=$boot-epoch %iwad=/freedoom1.wad %quake=/root/quake %LD_LIBRARY_PATH=/usr/lib:/lib %EGL_PLATFORM=surfaceless %LIBGL_ALWAYS_SOFTWARE=1 %GALLIUM_DRIVER=softpipe
 check /bin/busybox 0 echo DROSS_SOURCE_SHA={args.source_sha}
 check /bin/busybox 0 uname -m
 sleep 604800000
@@ -85,6 +97,7 @@ reboot
     modules += [(n, desktop / n) for n in ['oscar-session', 'oscar-windowd', 'oscar-launcher',
                                           'oscar-notepad', 'oscar-scrawl', 'oscar-six', 'oscar-controls', 'oscar-webb3']]
     modules += [(n, musl / n) for n in ['oscar-term', 'six-run', 'oscar-doom']]
+    modules += [('oscar-quakegl', ROOT / 'desktop/target/quakegl-musl-aarch64/bin/oscar-quakegl')]
     modules += [('unix-netd', unix / 'unix-netd')]
     rootfs = out / 'rootfs.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.PAX_FORMAT) as archive:
@@ -96,6 +109,17 @@ reboot
                         arcname=name if name.endswith('.wad') else 'usr/share/licenses/freedoom/' + name)
         for font in fonts:
             archive.add(font, arcname='usr/share/fonts/' + font.name)
+        archive.add(mesa / 'usr/lib', arcname='usr/lib')
+        for name in ['libc.so', 'libc.musl-aarch64.so.1']:
+            alias = tarfile.TarInfo('lib/' + name)
+            alias.type = tarfile.SYMTYPE
+            alias.linkname = '/lib/ld-musl-aarch64.so.1'
+            alias.mode = 0o777
+            archive.addfile(alias)
+        archive.add(quake / 'pak0.pak', arcname='root/quake/id1/pak0.pak')
+        for name in ['SOURCES', 'licenses']:
+            if (mesa / name).exists():
+                archive.add(mesa / name, arcname='usr/share/licenses/mesa/' + name)
     modules += [('rootfs.tar', rootfs), ('init.conf', out / 'init.conf'),
                 ('en-words.txt', ROOT / 'desktop/scrawl/data/en-words.txt')]
     modules += [('webb3-ca', ROOT / 'desktop/webb3/ca/roots.pem')]
