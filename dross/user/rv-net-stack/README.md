@@ -92,7 +92,7 @@ config, image and logs by run name; `RESULTS.md` there has the commands.
 | Change, one at a time | Up Mb/s | Down Mb/s | Both, up + down |
 | --- | --- | --- | --- |
 | Start: bridge, rings 16/8, 1 ms poll | 12.3 | 5.0 | driver stopped: TX timeout |
-| Bridge gone, restart TSTART | 20.2 | not finished cleanly | driver stopped: TX timeout |
+| Bridge gone, restart TSTART | 20.2 | 19.3 | driver stopped: TX timeout |
 | Rings 256/64, interrupt | 146.7 | 123.5 | 57.3 + 83.5; 57.3 + 83.7 |
 | The same, 1 ms poll | | | 65.8 + 49.0 |
 | The same, RX ring 64 | | | 57.7 + 84.0 |
