@@ -977,7 +977,12 @@ fn click(input: Handle, x: i32, y: i32) {
 }
 /// The launcher, with the bundle's programs and fonts.
 fn start_launcher(b: &bootstrap::Bootstrap, image: Handle, windowd: Handle, gpu: bool, network: Option<&mut Network>) -> Handle {
-    let mut seed = Builder::default().handle("windowd", windowd).value("iwad", "/freedoom1.wad");
+    // Chat's server is indite's, as in desktop-indite.conf. If it's down, chat says so instead of waiting for it.
+    let mut seed = Builder::default()
+        .handle("windowd", windowd)
+        .value("iwad", "/freedoom1.wad")
+        .value("server", "192.168.0.66:8000")
+        .value("server-wait", "0");
     if let Some(network) = network {
         if let Some(services) = network.services.take() {
             seed = seed.handle("services", services);

@@ -303,11 +303,32 @@ def apps(boot, results):
     print('PASS', flush=True)
 
 
+def chat(boot, results):
+    """Sends a message from the launcher's chat, and keeps a picture of what comes back."""
+    c = Checks(boot, results)
+    c.wait_for('native terminal ready', 600)
+    time.sleep(10)
+    boot.send('h')
+    c.sleep(5)
+    boot.send('t oscar chat')
+    c.sleep(3)
+    boot.send('n')
+    c.wait_for('launcher: started oscar-chat-gui', 120)
+    c.sleep(20)
+    c.shot('chat-open')
+    c.command('hello from the board')
+    # A connection that's dropped takes its whole 30 s timeout to fail, and a reply can take as long to start.
+    time.sleep(40)
+    c.shot('chat-answer')
+    print('PASS: pictures saved, for a person to read', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('results', type=Path)
     parser.add_argument('--board', action='store_true')
     parser.add_argument('--apps', action='store_true', help="the launcher's other programs, not Quake's checks")
+    parser.add_argument('--chat', action='store_true', help='send a message from chat')
     parser.add_argument('--image', type=Path, default='target/dross-rv64-rv-desktop.Image')
     parser.add_argument('--bundle', type=Path)
     parser.add_argument('--runner', type=Path, default=Path(__file__).resolve().parents[2] / 'rv64/run-unmatched.py')
@@ -318,6 +339,9 @@ def main():
     try:
         if args.apps:
             apps(boot, args.results)
+            return
+        if args.chat:
+            chat(boot, args.results)
             return
         play(boot, args.results, 'AMD CEDAR' if args.board else 'softpipe', 0 if args.board else 300, 640)
     finally:
