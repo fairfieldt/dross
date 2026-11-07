@@ -29,12 +29,14 @@ import time
 SERVER_HOST = "voyage.tdf.sh"
 
 # Unallocated blocks past partition 4 and before the backup GPT, reserved for this.
-CARD_LBA = 62000000
+CARD_LBA = 62002048
+CARD_FIRST = 62000000
 CARD_END = 62200000
 BLOCK = 512
-# Written by rv64/uboot/install.py; update when installing a new build.
-UBOOT_SIZE = 487517
-UBOOT_CRC32 = 0x64f9fd8b
+# Written by rv64/uboot/install.py; update when installing a new build, at a new LBA
+# so that existing checkouts keep working.
+UBOOT_SIZE = 487549
+UBOOT_CRC32 = 0x8f800e68
 
 UBOOT_LOAD = 0x84000000
 # Stock U-Boot's control FDT, moved out of the way of the new U-Boot's relocation.

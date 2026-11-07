@@ -25,7 +25,7 @@ def blocks_for(size):
 
 
 def check_range(lba, count):
-    if count <= 0 or lba < netboot.CARD_LBA or lba + count > netboot.CARD_END:
+    if count <= 0 or lba < netboot.CARD_FIRST or lba + count > netboot.CARD_END:
         raise ValueError(f"blocks {lba}+{count} are outside the reserved range")
 
 
