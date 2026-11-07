@@ -36,7 +36,8 @@ finds the window server still busy is dropped. `../quake/platform/sdl.c` and `..
     python3 desktop/quakegl/test-qemu.py RESULTS               # on voyage, RV64 QEMU, everything on softpipe
     python3 desktop/quakegl/test-qemu.py RESULTS --board       # in the board's queue: Cedar
 
-Both start it from the launcher, and check the renderer's name, the timedemo's result, a typed command reaching the console, loading a map, walking with a held key,
+The QEMU run leaves its image and bundle in `/storage/work/rv64-quake/RESULTS-NAME` on voyage. Retire that with `scripts/retire-scratch.py`,
+with `--drop` for the two files: the bundle holds the player's data. Both start it from the launcher, and check the renderer's name, the timedemo's result, a typed command reaching the console, loading a map, walking with a held key,
 turning with the pointer, both buttons and the wheel, what scanout shows, closing the window, and that Ctrl-D gives everything back. Input comes by serial and
 goes in through the seat: rv-desktop's `SeatLines`, with a `seat-test` module. A physical keyboard and mouse reach the same channel from USB.
 

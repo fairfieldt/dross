@@ -55,7 +55,7 @@ class Qemu:
 
     def stop(self):
         self.process.terminate()
-        subprocess.run(['ssh', HOST, f"pkill -f '{QEMU} .*-kernel {self.scratch}/Image' ; rm -rf {self.scratch} ; true"])
+        subprocess.run(['ssh', HOST, f"pkill -f '{QEMU} .*-kernel {self.scratch}/Image' ; true"])
 
 
 class Board(Qemu):
