@@ -3564,3 +3564,636 @@ fn every_renderer_gets_the_same_masks_and_cursors() {
     assert_eq!(painter.masks, [(30, 10, 300, Theme::INK)]);
     assert!(painter.fills > 0);
 }
+
+/// Rectangles a client could say anything in, for a window of this size.
+fn hostile_rectangles(width: u32, height: u32) -> Vec<Rect> {
+    let (right, bottom) = (width as i32, height as i32);
+    vec![
+        // Past each side, by a little and by all there is.
+        Rect::new(-50, -50, 60, 60),
+        Rect::new(right - 1, bottom - 1, 100, 100),
+        Rect::new(right, 0, 10, 10),
+        Rect::new(0, bottom, 10, 10),
+        Rect::new(-10, 5, 10, 5),
+        Rect::new(5, -10, 5, 10),
+        // Where adding the size overflows, or would if it were added in 32 bits.
+        Rect::new(i32::MAX, i32::MAX, u32::MAX, u32::MAX),
+        Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX),
+        Rect::new(i32::MIN, i32::MIN, 1, 1),
+        Rect::new(0, 0, u32::MAX, 1),
+        Rect::new(0, 0, 1, u32::MAX),
+        Rect::new(i32::MAX, 10, 1, 1),
+        Rect::new(10, i32::MAX, 1, 1),
+        Rect::new(-1, -1, u32::MAX, u32::MAX),
+        // Nothing in them, at places that aren't in the window.
+        Rect::new(0, 0, 0, 0),
+        Rect::new(i32::MAX, 0, 0, 5),
+        Rect::new(0, i32::MAX, 5, 0),
+        Rect::new(i32::MIN, 3, 0, u32::MAX),
+        Rect::new(right + 5, 3, 0, 5),
+        // The same one again, and ones across each other.
+        Rect::new(3, 3, 4, 4),
+        Rect::new(3, 3, 4, 4),
+        Rect::new(5, 5, 4, 4),
+    ]
+}
+
+/// A packet with this present's rectangles, the way the wire would give them to a server.
+fn present_packet(damage: Vec<Rect>) -> Packet {
+    Packet::new(3, 9, Message::PresentShared { damage })
+}
+
+#[test]
+fn a_presents_rectangles_round_trip_at_any_values() {
+    let mut lists = vec![Vec::new(), vec![Rect::new(1, 2, 3, 4); MAX_PRESENT_DAMAGE]];
+    lists.extend(hostile_rectangles(120, 80).chunks(MAX_PRESENT_DAMAGE).map(<[Rect]>::to_vec));
+    for damage in lists {
+        let packet = present_packet(damage);
+        let bytes = packet.encode().unwrap();
+        assert_eq!(Packet::decode(&bytes), Ok(packet));
+        for len in 0..bytes.len() {
+            assert!(Packet::decode(&bytes[..len]).is_err(), "cut to {len}");
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(Packet::decode(&trailing).is_err());
+    }
+    // Nothing more goes in a packet than was named, and none means none.
+    let bytes = present_packet(Vec::new()).encode().unwrap();
+    assert_eq!(bytes.len(), HEADER);
+    let bytes = present_packet(vec![Rect::new(-1, 2, 3, 4)]).encode().unwrap();
+    assert_eq!(bytes[HEADER..], [255, 255, 255, 255, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0]);
+}
+
+#[test]
+fn a_present_that_is_too_long_or_cut_short_is_refused() {
+    let too_many = present_packet(vec![Rect::default(); MAX_PRESENT_DAMAGE + 1]);
+    assert_eq!(too_many.encode(), Err(Fault::Malformed));
+    const RECT: usize = 16;
+    for len in 0..=RECT * (MAX_PRESENT_DAMAGE + 2) {
+        let decoded = Packet::decode(&forged(15, &vec![0xff; len]));
+        if len % RECT == 0 && len / RECT <= MAX_PRESENT_DAMAGE {
+            let Message::PresentShared { damage } = decoded.unwrap().message else {
+                panic!("not a present");
+            };
+            assert_eq!(damage, vec![Rect::new(-1, -1, u32::MAX, u32::MAX); len / RECT]);
+        } else {
+            assert_eq!(decoded, Err(Fault::Malformed), "{len} bytes");
+        }
+    }
+    // As many as a packet can hold is no more welcome.
+    let most = (MAX_PACKET - HEADER) / RECT * RECT;
+    assert_eq!(Packet::decode(&forged(15, &vec![0; most])), Err(Fault::Malformed));
+    assert_eq!(Packet::decode(&forged(15, &vec![0; most + 1])), Err(Fault::Malformed));
+    // What the header says has to be what's there.
+    for claimed in [u32::MAX, 0x8000_0000, 32, 15, 0] {
+        let mut bytes = forged(15, &[0; 16]);
+        bytes[16..20].copy_from_slice(&claimed.to_le_bytes());
+        assert_eq!(Packet::decode(&bytes), Err(Fault::Malformed), "said {claimed}");
+    }
+    // A frame on a new surface is always all of it.
+    assert_eq!(Packet::decode(&forged(20, &[0; 20])), Err(Fault::Malformed));
+    let mut n = 0x2545F4914F6CDD1Du64;
+    for len in 0..600 {
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| {
+                n ^= n << 13;
+                n ^= n >> 7;
+                n ^= n << 17;
+                n as u8
+            })
+            .collect();
+        for op in [15, 20] {
+            if let Ok(Packet { message: Message::PresentShared { damage }, .. }) = Packet::decode(&forged(op, &bytes)) {
+                assert_eq!(damage.len() * RECT, len);
+                assert!(damage.len() <= MAX_PRESENT_DAMAGE);
+            }
+        }
+    }
+}
+
+/// Client 1's window of this size with client 2's child across it, each past its first frame, and the window's surface.
+fn window_under_a_child(s: &mut Server, width: u32, height: u32) -> (u32, Vec<u32>) {
+    let id = shared_window(s, 1, width, height);
+    assert!(s.open_child(1, id, 2, false, true));
+    let over = shared_window(s, 2, width / 2, height / 2);
+    s.present_shared(2, over, 1, |pixels| pixels.fill(0x445566)).unwrap();
+    let surface = vec![0x101010; width as usize * height as usize];
+    s.present_shared(1, id, 1, |pixels| pixels.copy_from_slice(&surface)).unwrap();
+    s.render();
+    (id, surface)
+}
+/// What's on the screen outside this rectangle, in order.
+fn screen_outside(s: &mut Server, rect: Rect) -> Vec<u32> {
+    let (width, _) = s.dimensions();
+    let pixels = s.render().pixels();
+    let at = |i: usize| ((i as u32 % width) as i32, (i as u32 / width) as i32);
+    pixels.iter().enumerate().filter(|(i, _)| !rect.contains(at(*i).0, at(*i).1)).map(|(_, p)| *p).collect()
+}
+fn content_of(s: &Server, id: u32, width: u32, height: u32) -> Rect {
+    let (x, y, ..) = s.window_rect(id).unwrap();
+    Rect::new(x + 3, y + 24, width, height)
+}
+
+#[test]
+fn hostile_rectangles_read_and_show_only_their_own_window() {
+    let (width, height) = (300u32, 200u32);
+    let mut s = Server::new(800, 600).unwrap();
+    let (id, mut surface) = window_under_a_child(&mut s, width, height);
+    let content = content_of(&s, id, width, height);
+    let outside = screen_outside(&mut s, content);
+    let hostile = hostile_rectangles(width, height);
+    let mut lists: Vec<Vec<Rect>> = hostile.iter().map(|rect| vec![*rect]).collect();
+    lists.extend(hostile.chunks(MAX_PRESENT_DAMAGE).map(<[Rect]>::to_vec));
+    lists.extend(hostile.chunks(3).map(<[Rect]>::to_vec));
+    lists.push(vec![hostile[0]; MAX_PRESENT_DAMAGE]);
+    for (round, damage) in lists.iter().enumerate() {
+        // It writes all over its surface, whatever it says.
+        surface.fill(0xff00_0000 | round as u32);
+        let done = s
+            .present_damage(1, id, round as u32, damage, |at, pixels| {
+                assert!(at + pixels.len() <= surface.len());
+                pixels.copy_from_slice(&surface[at..at + pixels.len()]);
+            })
+            .unwrap();
+        assert_eq!(done.packet, Packet::new(round as u32, id, Message::FrameDone));
+        let (_, shown) = s.render_damage();
+        for rect in &shown {
+            assert_eq!(rect.intersect(content), *rect, "{damage:?} repainted past its window");
+        }
+        check_matches(&mut s, &format!("{damage:?}"));
+        assert!(
+            screen_outside(&mut s, content) == outside,
+            "{damage:?} changed something outside its window"
+        );
+    }
+}
+
+#[test]
+fn more_rectangles_than_a_present_can_name_are_the_whole_window() {
+    let (width, height) = (300, 200);
+    let mut s = Server::new(800, 600).unwrap();
+    let (id, _) = window_under_a_child(&mut s, width, height);
+    let content = content_of(&s, id, width, height);
+    let many = vec![Rect::new(1, 1, 1, 1); MAX_PRESENT_DAMAGE + 1];
+    let mut read = 0;
+    s.present_damage(1, id, 2, &many, |_, pixels| {
+        read += pixels.len();
+        pixels.fill(0x202020);
+    })
+    .unwrap();
+    assert_eq!(read, (width * height) as usize);
+    let (_, shown) = s.render_damage();
+    assert!(shown.contains(&content), "{shown:?}");
+}
+
+#[test]
+fn however_rectangles_overlap_a_present_reads_at_most_a_whole_frame() {
+    let (width, height) = (300u32, 200u32);
+    let pixels = (width * height) as usize;
+    let mut s = Server::new(800, 600).unwrap();
+    let (id, _) = window_under_a_child(&mut s, width, height);
+    let mut read_for = |damage: &[Rect]| {
+        let mut read = 0;
+        s.present_damage(1, id, 2, damage, |_, row| {
+            read += row.len();
+            row.fill(0x202020);
+        })
+        .unwrap();
+        read
+    };
+    let all = Rect::new(i32::MIN, i32::MIN, u32::MAX, u32::MAX);
+    assert_eq!(read_for(&[all; MAX_PRESENT_DAMAGE]), pixels);
+    let half = Rect::new(0, 0, width, height / 2 + 1);
+    assert_eq!(read_for(&[half; 2]), pixels, "more named than there is");
+    let eighth = Rect::new(0, 0, width, height / MAX_PRESENT_DAMAGE as u32);
+    assert_eq!(read_for(&[eighth; MAX_PRESENT_DAMAGE]), pixels, "exactly as many");
+    let less = Rect::new(0, 0, width - 1, height / MAX_PRESENT_DAMAGE as u32);
+    let named = (width - 1) as usize * (height as usize / MAX_PRESENT_DAMAGE) * MAX_PRESENT_DAMAGE;
+    assert!(named < pixels);
+    assert_eq!(read_for(&[less; MAX_PRESENT_DAMAGE]), named, "overlaps are harmless");
+}
+
+#[test]
+fn a_present_of_one_cell_reads_and_repaints_only_that_cell() {
+    let (width, height) = (300, 200);
+    let mut s = Server::new(800, 600).unwrap();
+    let (id, _) = window_under_a_child(&mut s, width, height);
+    let content = content_of(&s, id, width, height);
+    let cell = Rect::new(16, 32, 8, 16);
+    let mut runs = Vec::new();
+    let done = s.present_damage(1, id, 7, &[cell], |at, pixels| {
+        runs.push((at, pixels.len()));
+        pixels.fill(0xff336699);
+    });
+    assert_eq!(done.unwrap().packet, Packet::new(7, id, Message::FrameDone));
+    let start = (32 * width + 16) as usize;
+    let want: Vec<_> = (0..16).map(|row| (start + row * width as usize, 8)).collect();
+    assert_eq!(runs, want);
+    let on_screen = Rect::new(content.x + 16, content.y + 32, 8, 16);
+    let (screen, shown) = s.render_damage();
+    assert_eq!(shown, [on_screen]);
+    let at = on_screen.y as usize * 800 + on_screen.x as usize;
+    assert_eq!(screen.pixels()[at], 0x336699, "and the client's own alpha doesn't get in");
+    check_matches(&mut s, "one cell");
+    assert!(!s.is_dirty());
+}
+
+#[test]
+fn a_client_that_writes_outside_its_rectangles_goes_on_showing_what_it_did() {
+    let (width, height) = (300, 200);
+    let mut s = Server::new(800, 600).unwrap();
+    let (id, mut surface) = window_under_a_child(&mut s, width, height);
+    surface.fill(0xabcdef);
+    s.present_damage(1, id, 2, &[Rect::new(0, 0, 2, 1)], |at, pixels| {
+        pixels.copy_from_slice(&surface[at..at + pixels.len()]);
+    })
+    .unwrap();
+    let content = content_of(&s, id, width, height);
+    let on_screen = |x: i32, y: i32| (content.y + y) as usize * 800 + (content.x + x) as usize;
+    let screen = s.render().pixels();
+    assert_eq!(screen[on_screen(1, 0)], 0xabcdef);
+    assert_eq!(screen[on_screen(2, 0)], 0x101010);
+    assert_eq!(screen[on_screen(0, 1)], 0x101010);
+    check_matches(&mut s, "after a lie");
+}
+
+#[test]
+fn nobody_else_can_present_rectangles_and_nothing_named_needs_no_repaint() {
+    let mut s = Server::new(800, 600).unwrap();
+    let (id, _) = window_under_a_child(&mut s, 300, 200);
+    let cell = [Rect::new(0, 0, 8, 16)];
+    assert_eq!(s.present_damage(9, id, 1, &cell, |_, _| panic!("read")).err(), Some(Fault::Ownership));
+    assert_eq!(s.present_damage(2, id, 1, &cell, |_, _| panic!("read")).err(), Some(Fault::Ownership));
+    let legacy = create(&mut s, 3, 200, 100);
+    assert_eq!(s.present_damage(3, legacy, 1, &cell, |_, _| panic!("read")).err(), Some(Fault::Geometry));
+    s.render();
+    let nothing = [Rect::new(0, 0, 0, 0), Rect::new(300, 200, 5, 5)];
+    assert!(s.present_damage(1, id, 2, &nothing, |_, _| panic!("read")).is_ok());
+    assert!(!s.is_dirty(), "the frame is taken, and nothing changed");
+}
+
+#[test]
+fn a_windows_first_frame_is_all_of_it_whatever_it_says() {
+    let mut s = Server::new(800, 600).unwrap();
+    let cell = [Rect::new(0, 0, 8, 16)];
+    let read_first = |s: &mut Server, client: u32, id: u32| {
+        let mut read = 0;
+        s.present_damage(client, id, 1, &cell, |_, pixels| {
+            read += pixels.len();
+            pixels.fill(0x777777);
+        })
+        .unwrap();
+        check_matches(s, "first frame");
+        read
+    };
+    let id = shared_window(&mut s, 1, 200, 100);
+    assert_eq!(read_first(&mut s, 1, id), 200 * 100);
+    assert_eq!(read_first(&mut s, 1, id), 8 * 16, "and only the first");
+    // A child shows the window color until then, and a popup what it's replacing, which aren't the client's.
+    assert!(s.open_child(1, id, 2, false, true));
+    let over = shared_window(&mut s, 2, 150, 90);
+    assert_eq!(read_first(&mut s, 2, over), 150 * 90);
+    key_press(&mut s);
+    let placed = ask_popup(&mut s, 2, over, Rect::new(4, 4, 20, 20), 60, 70);
+    let popup = placed[0].packet.window;
+    assert!(matches!(placed[0].packet.message, Message::PopupPlaced { .. }));
+    assert_eq!(read_first(&mut s, 2, popup), 60 * 70);
+    assert_eq!(read_first(&mut s, 2, popup), 8 * 16);
+}
+
+#[test]
+fn the_frame_of_a_new_size_is_whole_and_the_next_can_be_a_rectangle() {
+    let mut s = Server::new(1280, 800).unwrap();
+    let id = resizable(&mut s);
+    let (x, y, w, h) = s.window_rect(id).unwrap();
+    let (edge, bottom) = (x + w as i32 - 1, y + h as i32 / 2);
+    pointer(&mut s, edge, bottom, true);
+    let offers = configures(&pointer(&mut s, edge + 20, bottom, true));
+    pointer(&mut s, edge + 20, bottom, false);
+    let (generation, width, height) = offers[0];
+    let mut read = 0;
+    s.present_configured(7, id, 2, generation, |pixels| {
+        read += pixels.len();
+        pixels.fill(0x555555);
+    })
+    .unwrap();
+    assert_eq!(read, (width * height) as usize);
+    check_matches(&mut s, "a new size");
+    let cell = Rect::new(width as i32 - 8, height as i32 - 16, 8, 16);
+    let mut read = 0;
+    s.present_damage(7, id, 3, &[cell], |_, pixels| {
+        read += pixels.len();
+        pixels.fill(0x999999);
+    })
+    .unwrap();
+    assert_eq!(read, 8 * 16, "in reach of the new size");
+    check_matches(&mut s, "after a new size");
+}
+
+#[test]
+fn a_rectangle_under_what_is_over_the_window_leaves_that_on_top() {
+    let (width, height) = (400, 300);
+    let mut s = Server::new(1280, 800).unwrap();
+    let (id, _) = window_under_a_child(&mut s, width, height);
+    let content = content_of(&s, id, width, height);
+    let frame = s.window_rect(id).unwrap();
+    let child = s.stacking()[1];
+    let (cx, cy, cw, ch) = s.window_rect(child).unwrap();
+    // A popup on the child, reaching out over the window, and the pointer on the window.
+    key_press(&mut s);
+    let placed = ask_popup(&mut s, 2, child, Rect::new(0, 140, 20, 10), 120, 40);
+    let popup = placed[0].packet.window;
+    s.present_shared(2, popup, 1, |pixels| pixels.fill(0x336699)).unwrap();
+    let (px, py, pw, ph) = s.window_rect(popup).unwrap();
+    let past_the_child = (px + pw as i32 - 2, py + ph as i32 - 2);
+    assert!(past_the_child.1 >= cy + ch as i32 && content.contains(past_the_child.0, past_the_child.1));
+    let tip = (content.x + 2, content.y + 2);
+    s.input(Input::Pointer { x: tip.0, y: tip.1, down: false });
+    check_matches(&mut s, "before");
+    let own_title = pixel(&mut s, frame.0 + 5, frame.1 + 5);
+    // All of the window but its last row, so that it isn't read whole.
+    let most = Rect::new(0, 0, width, height - 1);
+    s.present_damage(1, id, 2, &[most], |_, pixels| pixels.fill(0xc0c0c0)).unwrap();
+    check_matches(&mut s, "after");
+    assert_eq!(pixel(&mut s, content.x + 30, content.y + 30), 0xc0c0c0, "the frame arrived");
+    assert_eq!(pixel(&mut s, content.x, content.y + height as i32 - 1), 0x101010, "and only as far as it said");
+    assert_eq!(pixel(&mut s, tip.0, tip.1), 0x101010, "the pointer's tip");
+    assert_eq!(pixel(&mut s, cx + cw as i32 + 2, cy + ch as i32 / 2), 0x24282a, "the child's shadow");
+    assert_eq!(pixel(&mut s, cx + 10, cy + 40), 0x445566, "the child");
+    assert_eq!(pixel(&mut s, past_the_child.0, past_the_child.1), 0x336699, "the popup");
+    assert_eq!(pixel(&mut s, frame.0 + 5, frame.1 + 5), own_title, "its own title bar");
+    assert_eq!(pixel(&mut s, frame.0 + frame.2 as i32 + 2, frame.1 + frame.3 as i32 / 2), 0x24282a, "its own shadow");
+}
+
+#[test]
+fn moving_raising_or_uncovering_a_window_shows_all_of_it_after_a_rectangle() {
+    let area_of = |s: &mut Server| -> u64 { s.render_damage().1.iter().map(|r| r.w as u64 * r.h as u64).sum() };
+    let (width, height) = (300, 200);
+    let mut s = Server::new(800, 600).unwrap();
+    let a = shared_window(&mut s, 1, width, height);
+    let b = shared_window(&mut s, 2, width, height);
+    for (client, id) in [(1, a), (2, b)] {
+        s.present_shared(client, id, 1, |pixels| pixels.fill(0x202020 * client)).unwrap();
+    }
+    s.render();
+    let cell = [Rect::new(100, 100, 8, 16)];
+    s.present_damage(1, a, 2, &cell, |_, pixels| pixels.fill(0xeeeeee)).unwrap();
+    assert_eq!(area_of(&mut s), 8 * 16, "under the other or not, only the cell");
+    // Dragging takes in where it was and where it is, all of each.
+    let (x, y) = on_title(&s, a);
+    s.input(Input::Pointer { x, y, down: true });
+    s.render();
+    s.present_damage(1, a, 3, &cell, |_, pixels| pixels.fill(0xdddddd)).unwrap();
+    s.input(Input::Pointer { x: x + 40, y: y + 25, down: true });
+    let moved = area_of(&mut s);
+    assert!(moved >= (width * height) as u64, "{moved}");
+    check_matches(&mut s, "moved, with a rectangle waiting");
+    s.input(Input::Pointer { x: x + 40, y: y + 25, down: false });
+    // Raising.
+    s.present_damage(1, a, 4, &cell, |_, pixels| pixels.fill(0xcccccc)).unwrap();
+    s.input(Input::press(Key::Tab, Mods(Mods::ALT)));
+    check_matches(&mut s, "raised");
+    s.present_damage(2, b, 2, &cell, |_, pixels| pixels.fill(0xbbbbbb)).unwrap();
+    s.input(Input::press(Key::Tab, Mods(Mods::ALT)));
+    check_matches(&mut s, "raised the other");
+    // Uncovering what's under the one on top.
+    let top = *s.stacking().last().unwrap();
+    let client = if top == a { 1 } else { 2 };
+    let under = if top == a { 2 } else { 1 };
+    let other = if top == a { b } else { a };
+    s.present_damage(under, other, 5, &cell, |_, pixels| pixels.fill(0xaaaaaa)).unwrap();
+    s.request(client, Packet::new(5, top, Message::Close));
+    check_matches(&mut s, "uncovered");
+}
+
+/// A client's windows, on a window server told what changed and on one that gets whole frames.
+struct Twins {
+    told: Server,
+    whole: Server,
+    /// Client, window and surface, with the surface's width.
+    windows: Vec<(u32, u32, u32, Vec<u32>)>,
+    /// Offers yet to be taken up: client, window, generation, size.
+    offers: Vec<(u32, u32, u32, u32, u32)>,
+    next_client: u32,
+}
+impl Twins {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            told: Server::new(width, height).unwrap(),
+            whole: Server::new(width, height).unwrap(),
+            windows: Vec::new(),
+            offers: Vec::new(),
+            next_client: 1,
+        }
+    }
+    /// Does this to both, which must say the same, and keeps up with what they said. Returns that.
+    fn both(&mut self, mut act: impl FnMut(&mut Server) -> Vec<Delivery>) -> Vec<Delivery> {
+        let out = act(&mut self.told);
+        let same = act(&mut self.whole);
+        let said = |out: &[Delivery]| out.iter().map(|d| (d.client, d.packet.clone())).collect::<Vec<_>>();
+        assert_eq!(said(&out), said(&same));
+        for d in &out {
+            match d.packet.message {
+                Message::Closed => self.windows.retain(|w| w.1 != d.packet.window),
+                Message::Configure { generation, width, height } => {
+                    self.offers.push((d.client, d.packet.window, generation, width, height));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    fn open(&mut self, width: u32, height: u32, parent: Option<(u32, u32, bool)>) -> u32 {
+        let client = self.next_client;
+        self.next_client += 1;
+        if let Some((owner, id, modal)) = parent {
+            assert!(self.told.open_child(owner, id, client, modal, true));
+            assert!(self.whole.open_child(owner, id, client, modal, true));
+        }
+        let create = Message::CreateShared { width, height, title: "Twin".into() };
+        let out = self.both(|s| s.request(client, Packet::new(1, 0, create.clone())));
+        let created = out.iter().find(|d| matches!(d.packet.message, Message::CreatedShared { .. })).unwrap();
+        let Message::CreatedShared { width, height } = created.packet.message else {
+            unreachable!()
+        };
+        self.add(client, created.packet.window, width, height);
+        created.packet.window
+    }
+    fn add(&mut self, client: u32, id: u32, width: u32, height: u32) {
+        let surface = vec![0; width as usize * height as usize];
+        self.windows.push((client, id, width, surface));
+    }
+    /// Shows a frame that differs from the last in these rectangles, as a client that says so truthfully.
+    fn present(&mut self, index: usize, damage: &[Rect], color: u32) {
+        let (client, id, width, surface) = &mut self.windows[index];
+        let bounds = Rect::new(0, 0, *width, (surface.len() / *width as usize) as u32);
+        for rect in damage {
+            let rect = rect.intersect(bounds);
+            if rect.w == 0 || rect.h == 0 {
+                continue;
+            }
+            for y in rect.y..rect.y + rect.h as i32 {
+                let start = y as usize * *width as usize + rect.x as usize;
+                surface[start..start + rect.w as usize].fill(color);
+            }
+        }
+        let surface = &*surface;
+        let told = self.told.present_damage(*client, *id, 1, damage, |at, pixels| {
+            pixels.copy_from_slice(&surface[at..at + pixels.len()]);
+        });
+        let whole = self.whole.present_shared(*client, *id, 1, |pixels| pixels.copy_from_slice(surface));
+        assert_eq!(told.unwrap().packet, whole.unwrap().packet);
+    }
+    /// Takes up the sizes offered, each with a frame all over it.
+    fn take_offers(&mut self, color: u32) {
+        for (client, id, generation, width, height) in core::mem::take(&mut self.offers) {
+            let Some(index) = self.windows.iter().position(|w| w.1 == id) else {
+                continue;
+            };
+            self.windows[index] = (client, id, width, vec![color; width as usize * height as usize]);
+            let surface = self.windows[index].3.clone();
+            self.both(|s| {
+                s.present_configured(client, id, 1, generation, |pixels| pixels.copy_from_slice(&surface)).unwrap()
+            });
+        }
+    }
+    fn compare(&mut self, what: &str) {
+        let (width, _) = self.told.dimensions();
+        let told = self.told.render().pixels().to_vec();
+        let whole = self.whole.render().pixels();
+        if let Some(at) = told.iter().zip(whole).position(|(a, b)| a != b) {
+            panic!("{what}: at {},{} {:06x} against {:06x}", at as u32 % width, at as u32 / width, told[at], whole[at]);
+        }
+        check_matches(&mut self.told, what);
+        check_matches(&mut self.whole, what);
+    }
+}
+
+fn run_twins(seed: u64, rounds: u32) {
+    let mut state = seed;
+    let mut next = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    let (screen_w, screen_h) = (640, 480);
+    let mut t = Twins::new(screen_w, screen_h);
+    let mut down = false;
+    for round in 0..rounds {
+        let what = next(16);
+        match what {
+            0 if t.windows.len() < 5 => {
+                let (w, h) = (120 + next(200) as u32, 80 + next(150) as u32);
+                let parent = (next(3) == 0 && !t.windows.is_empty()).then(|| {
+                    let parent = &t.windows[next(t.windows.len() as u64) as usize];
+                    (parent.0, parent.1, next(3) == 0)
+                });
+                let id = t.open(w, h, parent);
+                if next(2) == 0 {
+                    let client = t.next_client - 1;
+                    let resizable = Message::SetResizable { min_width: 120, min_height: 80 };
+                    t.both(|s| s.request(client, Packet::new(2, id, resizable.clone())));
+                }
+            }
+            1 if !t.windows.is_empty() => {
+                let (client, id, ..) = t.windows[next(t.windows.len() as u64) as usize];
+                t.both(|s| s.request(client, Packet::new(2, id, Message::Close)));
+            }
+            // A popup on what has focus, which the user has just pressed.
+            2 if !t.windows.is_empty() => {
+                let (client, id, ..) = t.windows[next(t.windows.len() as u64) as usize];
+                let Some((x, y, ..)) = t.told.window_rect(id) else {
+                    continue;
+                };
+                let spot = (x + 10, y + 34);
+                t.both(|s| press(s, spot));
+                let (w, h) = (20 + next(120) as u32, 20 + next(120) as u32);
+                let anchor = Rect::new(next(100) as i32, next(60) as i32, 10, 10);
+                let out = t.both(|s| ask_popup(s, client, id, anchor, w, h));
+                for d in out {
+                    if let Message::PopupPlaced { width, height, .. } = d.packet.message {
+                        t.add(client, d.packet.window, width, height);
+                    }
+                }
+            }
+            // Dragging a window by its title.
+            3 if !t.windows.is_empty() => {
+                let (_, id, ..) = t.windows[next(t.windows.len() as u64) as usize];
+                let Some((x, y, ..)) = t.told.window_rect(id) else {
+                    continue;
+                };
+                let (dx, dy) = (next(300) as i32 - 150, next(200) as i32 - 100);
+                t.both(|s| s.input(Input::Pointer { x: x + 40, y: y + 8, down: true }));
+                t.both(|s| s.input(Input::Pointer { x: x + 40 + dx, y: y + 8 + dy, down: true }));
+                t.both(|s| s.input(Input::Pointer { x: x + 40 + dx, y: y + 8 + dy, down: false }));
+                down = false;
+            }
+            // Dragging its right edge, if it lets that.
+            4 if !t.windows.is_empty() => {
+                let (_, id, ..) = t.windows[next(t.windows.len() as u64) as usize];
+                let Some((x, y, w, h)) = t.told.window_rect(id) else {
+                    continue;
+                };
+                let (edge, middle) = (x + w as i32 - 1, y + h as i32 / 2);
+                let by = next(60) as i32 - 30;
+                t.both(|s| s.input(Input::Pointer { x: edge, y: middle, down: true }));
+                t.both(|s| s.input(Input::Pointer { x: edge + by, y: middle, down: true }));
+                t.both(|s| s.input(Input::Pointer { x: edge + by, y: middle, down: false }));
+                down = false;
+            }
+            5 => {
+                t.both(|s| s.input(Input::press(Key::Tab, Mods(Mods::ALT))));
+            }
+            6 | 7 => {
+                down = !down;
+                let (x, y) = (next(640) as i32, next(480) as i32);
+                t.both(|s| s.input(Input::Pointer { x, y, down }));
+            }
+            8 => {
+                let (x, y) = (next(700) as i32 - 30, next(540) as i32 - 30);
+                t.both(|s| s.input(Input::Pointer { x, y, down }));
+            }
+            // Mostly frames, of what a client says changed.
+            _ if !t.windows.is_empty() => {
+                let index = next(t.windows.len() as u64) as usize;
+                let (_, _, width, surface) = &t.windows[index];
+                let (width, height) = (*width as u64, surface.len() as u64 / *width as u64);
+                let count = next(MAX_PRESENT_DAMAGE as u64 + 2);
+                let damage: Vec<Rect> = (0..count)
+                    .map(|_| match next(8) {
+                        // Past the edges, as a control half out of its window is, and empty.
+                        0 => Rect::new(next(width) as i32 - 10, next(height) as i32 - 10, next(40) as u32, next(40) as u32),
+                        1 => Rect::new(next(width) as i32, next(height) as i32, next(width) as u32 + 1, 0),
+                        // Whole rows, and large ones.
+                        2 => Rect::new(0, next(height) as i32, width as u32, 1 + next(20) as u32),
+                        3 => Rect::new(next(width / 2) as i32, next(height / 2) as i32, width as u32 / 2, height as u32 / 2),
+                        // Mostly cells.
+                        _ => Rect::new(next(width) as i32, next(height) as i32, 8, 16),
+                    })
+                    .collect();
+                let color = next(0xff_ffff_ffff) as u32;
+                t.present(index, &damage, color);
+            }
+            _ => {}
+        }
+        if !t.offers.is_empty() && next(2) == 0 {
+            let color = next(0xffffff) as u32;
+            t.take_offers(color);
+        }
+        // Comparing only sometimes lets damage from several frames and moves accumulate.
+        if next(3) == 0 {
+            t.compare(&format!("seed {seed:x} round {round} after {what}"));
+        }
+    }
+    t.take_offers(0x123456);
+    t.compare("the end");
+}
+
+#[test]
+fn an_honest_clients_rectangles_show_exactly_what_whole_frames_show() {
+    for seed in [0x2545F4914F6CDD1D, 0x9E3779B97F4A7C15, 0xD1B54A32D192ED03] {
+        run_twins(seed, 700);
+    }
+}

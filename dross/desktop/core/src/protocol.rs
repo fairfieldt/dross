@@ -18,6 +18,11 @@ pub const MAX_TEXT: usize = 4096;
 pub const MAX_CLIPBOARD: usize = 1024 * 1024;
 /// The most pieces a composition can have.
 pub const MAX_PREEDIT_SEGMENTS: usize = 32;
+/// The most rectangles a present can name: as many as the toolkit and the window server each keep before they merge
+/// them. A client with more merges them or names none, and more than this on the wire is `Fault::Malformed`.
+pub const MAX_PRESENT_DAMAGE: usize = 8;
+/// A rectangle of a present on the wire: x and y as `i32`, then width and height as `u32`.
+const PRESENT_RECT: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -260,8 +265,12 @@ pub enum Message {
         width: u32,
         height: u32,
     },
-    /// The client promises not to write again until the matching FrameDone.
-    PresentShared,
+    /// The client promises not to write again until the matching FrameDone. `damage` is where this frame differs from
+    /// its last, in pixels from the top left of the window, at most `MAX_PRESENT_DAMAGE` rectangles. Any numbers will do:
+    /// the server clips them to the window. Empty means all of it, for a program that doesn't keep track.
+    PresentShared {
+        damage: Vec<Rect>,
+    },
     Created {
         width: u32,
         height: u32,
@@ -290,7 +299,8 @@ pub enum Message {
         width: u32,
         height: u32,
     },
-    /// `PresentShared` for a frame on the surface of this `Configure`, which also takes the size.
+    /// `PresentShared` for a frame on the surface of this `Configure`, which also takes the size. It's always all of the
+    /// window: the surface is new, so nothing of the last frame is in it.
     PresentConfigured {
         generation: u32,
     },
@@ -446,7 +456,18 @@ impl Packet {
                 put(&mut p, *height);
                 14
             }
-            Message::PresentShared => 15,
+            Message::PresentShared { damage } => {
+                if damage.len() > MAX_PRESENT_DAMAGE {
+                    return Err(Fault::Malformed);
+                }
+                for rect in damage {
+                    put(&mut p, rect.x as u32);
+                    put(&mut p, rect.y as u32);
+                    put(&mut p, rect.w);
+                    put(&mut p, rect.h);
+                }
+                15
+            }
             Message::SetTitle(title) => {
                 if !title_valid(title) {
                     return Err(Fault::Malformed);
@@ -750,7 +771,19 @@ impl Packet {
                 width: get(p, 0)?,
                 height: get(p, 4)?,
             },
-            (15, 0) => Message::PresentShared,
+            // No count to trust: the packet's length is the number of rectangles.
+            (15, n) if n % PRESENT_RECT == 0 && n / PRESENT_RECT <= MAX_PRESENT_DAMAGE => {
+                let mut damage = Vec::with_capacity(n / PRESENT_RECT);
+                for rect in p.as_chunks::<PRESENT_RECT>().0 {
+                    damage.push(Rect::new(
+                        get(rect, 0)? as i32,
+                        get(rect, 4)? as i32,
+                        get(rect, 8)?,
+                        get(rect, 12)?,
+                    ));
+                }
+                Message::PresentShared { damage }
+            }
             (18, 8) => Message::SetResizable {
                 min_width: get(p, 0)?,
                 min_height: get(p, 4)?,

@@ -5,7 +5,7 @@ use dross_rt::{Error, Handle, sys};
 use oscar_desktop::canvas::Rect;
 use oscar_desktop::popup::{PopupClient, PopupNews};
 use oscar_desktop::protocol::{
-    Cursor, Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, Message, Packet, Preedit, TextState,
+    Cursor, Input, MAX_CLIPBOARD, MAX_DIMENSION, MAX_PACKET, MAX_PRESENT_DAMAGE, Message, Packet, Preedit, TextState,
 };
 
 const OPEN_TIMEOUT_MS: u64 = 30_000;
@@ -76,6 +76,33 @@ fn take_text(memory: Handle, len: u32) -> Option<String> {
     })();
     let _ = sys::close(memory);
     text
+}
+/// Copies these rectangles of a frame to a surface of the same size, and returns what a present should name: those that
+/// have any of the surface in them. With too many to name it names none, which means all of the surface, and so is still
+/// true. That goes as well for a list with nothing in it, as all of the surface is what the window already has.
+fn copy_damage(surface: *mut u32, width: u32, height: u32, pixels: &[u32], damage: &[Rect]) -> Vec<Rect> {
+    let bounds = Rect::new(0, 0, width, height);
+    let mut named = Vec::with_capacity(damage.len());
+    for rect in damage {
+        let rect = rect.intersect(bounds);
+        if rect.w == 0 || rect.h == 0 {
+            continue;
+        }
+        for y in rect.y..rect.y + rect.h as i32 {
+            let start = y as usize * width as usize + rect.x as usize;
+            for (i, &p) in pixels[start..start + rect.w as usize].iter().enumerate() {
+                // SAFETY: inside the surface, which the caller has mapped writable and which has `pixels`'s size.
+                unsafe {
+                    surface.add(start + i).write_volatile(p);
+                }
+            }
+        }
+        named.push(rect);
+    }
+    if named.len() > MAX_PRESENT_DAMAGE {
+        named.clear();
+    }
+    named
 }
 /// Maps a surface from the window server, which sizes it for the window.
 fn map_surface(memory: Handle, width: u32, height: u32) -> Result<(u64, u64), Error> {
@@ -182,7 +209,8 @@ impl Window {
         self.present_ready()
     }
     /// Like `present` for a frame that differs from the last only in `damage`, in pixels. The
-    /// shared buffer keeps what isn't rewritten. Rectangles outside the window are clipped.
+    /// shared buffer keeps what isn't rewritten, and the window server takes only these rectangles
+    /// from it. Rectangles outside the window are clipped.
     pub fn present_damage(&mut self, pixels: &[u32], stride: u32, damage: &[Rect]) -> Result<(), Error> {
         if self.in_flight {
             return Err(Error::ShouldWait);
@@ -190,20 +218,8 @@ impl Window {
         if stride != self.width || pixels.len() != (self.width * self.height) as usize {
             return Err(Error::InvalidArgs);
         }
-        let bounds = Rect::new(0, 0, self.width, self.height);
-        for rect in damage {
-            let rect = rect.intersect(bounds);
-            for y in rect.y..rect.y + rect.h as i32 {
-                let start = y as usize * self.width as usize + rect.x as usize;
-                for (i, &p) in pixels[start..start + rect.w as usize].iter().enumerate() {
-                    // SAFETY: inside the fixed-size server-owned memory mapped writable above.
-                    unsafe {
-                        (self.at as *mut u32).add(start + i).write_volatile(p);
-                    }
-                }
-            }
-        }
-        self.present_ready()
+        let named = copy_damage(self.at as *mut u32, self.width, self.height, pixels, damage);
+        self.send_present(named)
     }
     /// Mapping for a native-capable GPU import. Its backing belongs to windowd;
     /// callers must keep this Window alive while using its process mapping.
@@ -213,6 +229,10 @@ impl Window {
     /// Present a frame already written by the CPU or a completed GPU operation.
     /// Calling this before the GPU's completion fence is a protocol violation.
     pub fn present_ready(&mut self) -> Result<(), Error> {
+        self.send_present(Vec::new())
+    }
+    /// Says a frame is ready, which differs from the last in `damage`, or everywhere if that's empty.
+    fn send_present(&mut self, damage: Vec<Rect>) -> Result<(), Error> {
         if self.in_flight {
             return Err(Error::ShouldWait);
         }
@@ -220,7 +240,7 @@ impl Window {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         let message = match self.configured {
             Some(generation) => Message::PresentConfigured { generation },
-            None => Message::PresentShared,
+            None => Message::PresentShared { damage },
         };
         let packet = Packet::new(serial, self.id, message)
             .encode()
@@ -321,21 +341,9 @@ impl Window {
         if stride != surface.width || pixels.len() != (surface.width * surface.height) as usize {
             return Err(Error::InvalidArgs);
         }
-        let bounds = Rect::new(0, 0, surface.width, surface.height);
-        for rect in damage {
-            let rect = rect.intersect(bounds);
-            for y in rect.y..rect.y + rect.h as i32 {
-                let start = y as usize * surface.width as usize + rect.x as usize;
-                for (i, &p) in pixels[start..start + rect.w as usize].iter().enumerate() {
-                    // SAFETY: inside the fixed-size server-owned memory mapped writable when it was placed.
-                    unsafe {
-                        (surface.at as *mut u32).add(start + i).write_volatile(p);
-                    }
-                }
-            }
-        }
+        let damage = copy_damage(surface.at as *mut u32, surface.width, surface.height, pixels, damage);
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        let packet = Packet::new(self.serial, id, Message::PresentShared)
+        let packet = Packet::new(self.serial, id, Message::PresentShared { damage })
             .encode()
             .map_err(|_| Error::InvalidArgs)?;
         sys::channel_write(self.channel, &packet, &[])?;
@@ -531,5 +539,51 @@ impl Drop for Window {
         let _ = sys::vm_unmap(self.at, self.size);
         let _ = sys::close(self.memory);
         let _ = sys::close(self.channel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn presented(damage: &[Rect]) -> (Vec<u32>, Vec<Rect>) {
+        let pixels: Vec<u32> = (1..=120 * 80).collect();
+        let mut surface = vec![0; pixels.len()];
+        let named = copy_damage(surface.as_mut_ptr(), 120, 80, &pixels, damage);
+        (surface, named)
+    }
+
+    #[test]
+    fn only_what_is_damaged_arrives_and_only_what_arrives_is_named() {
+        let (surface, named) = presented(&[Rect::new(2, 1, 3, 2), Rect::new(118, 79, 50, 50)]);
+        assert_eq!(named, [Rect::new(2, 1, 3, 2), Rect::new(118, 79, 2, 1)]);
+        let written = surface.iter().filter(|p| **p != 0).count();
+        assert_eq!(written, 3 * 2 + 2);
+        assert_eq!(surface[120 + 2], 120 + 3);
+        assert_eq!(surface[120 * 80 - 1], 120 * 80);
+    }
+
+    #[test]
+    fn rectangles_with_nothing_of_the_window_in_them_are_left_out() {
+        let (surface, named) = presented(&[
+            Rect::new(i32::MAX, 0, 5, 80),
+            Rect::new(0, i32::MAX, 5, u32::MAX),
+            Rect::new(i32::MIN, i32::MIN, 5, 5),
+            Rect::new(120, 79, 1, 1),
+            Rect::new(0, 0, 0, 80),
+        ]);
+        assert_eq!(named, []);
+        assert!(surface.iter().all(|p| *p == 0));
+    }
+
+    #[test]
+    fn more_than_a_present_can_name_names_none_which_is_all_of_it() {
+        let many: Vec<Rect> = (0..=MAX_PRESENT_DAMAGE as i32).map(|i| Rect::new(i, i, 1, 1)).collect();
+        let (surface, named) = presented(&many);
+        assert_eq!(named, []);
+        assert_eq!(surface.iter().filter(|p| **p != 0).count(), many.len());
+        let (_, named) = presented(&many[1..]);
+        assert_eq!(named, &many[1..]);
+        Packet::new(1, 1, Message::PresentShared { damage: named }).encode().unwrap();
     }
 }
