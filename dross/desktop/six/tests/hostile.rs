@@ -220,6 +220,22 @@ fn each_of_the_helpers_messages_comes_through_as_it_went() {
 }
 
 #[test]
+fn input_of_any_length_goes_in_pieces_a_channel_can_hold() {
+    let bytes: Vec<u8> = (0..1 << 20).map(|n: u32| n as u8).collect();
+    let pieces = Ask::Input { process: 7, bytes: bytes.clone() }.pieces();
+    assert!(pieces.iter().all(|piece| piece.len() <= 65536 - 64));
+    let mut joined = Vec::new();
+    for piece in pieces {
+        match Ask::decode(&piece) {
+            Some(Ask::Input { process: 7, bytes }) => joined.extend(bytes),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(joined, bytes);
+    assert_eq!(Ask::Signal { process: 1, signal: 15 }.pieces().len(), 1);
+}
+
+#[test]
 fn a_language_server_that_makes_no_sense_cant_hurt() {
     let mut next = numbers(0xfeed_face_cafe_beef);
     let parts: [&[u8]; 12] = [b"Content-Length: ", b"12", b"99999999999999999999", b"\r\n\r\n", b"{\"method\":", b"\"textDocument/publishDiagnostics\"", b"\"params\":{\"uri\":\"file:///a\"", b"[[[[[[[[", b"\xff\xfe", b"}", b"\"\\u", b"Other: x\r\n"];

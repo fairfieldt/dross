@@ -39,6 +39,8 @@ const MOST_SEARCHED: usize = 16 << 20;
 /// Hits from one file, and how many a search goes on to.
 const MOST_IN_A_FILE: usize = 200;
 const MOST_FILES: usize = 200_000;
+/// How often to try again to give the helper what its channel wouldn't take, in nanoseconds.
+const HELPER_RETRY: u64 = 2_000_000;
 /// How deep a walk goes: further than anyone's tree, short of a stack's end.
 const MOST_DEPTH: usize = 48;
 /// A permission set that needs no asking for, as every new file gets it.
@@ -218,6 +220,8 @@ struct Helper {
     image: Option<Handle>,
     channel: Option<Handle>,
     source: u32,
+    /// What the channel won't take yet, in order.
+    waiting: alloc::collections::VecDeque<Vec<u8>>,
 }
 impl Helper {
     /// Sends it something, starting it first if need be. False if there's no helper to start.
@@ -225,8 +229,25 @@ impl Helper {
         if self.channel.is_none() && !self.start(ui) {
             return false;
         }
+        self.waiting.extend(ask.clone().pieces());
+        self.flush()
+    }
+    /// Sends what the channel will take. False if there's no one on the other end.
+    fn flush(&mut self) -> bool {
         let Some(channel) = self.channel else { return false };
-        sys::channel_write(channel, &ask.encode(), &[]).is_ok()
+        while let Some(message) = self.waiting.front() {
+            match sys::channel_write(channel, message, &[]) {
+                Ok(()) => {
+                    self.waiting.pop_front();
+                }
+                Err(dross_rt::Error::PeerClosed) => {
+                    self.waiting.clear();
+                    return false;
+                }
+                Err(_) => return true,
+            }
+        }
+        true
     }
     fn start(&mut self, ui: &mut Ui<WindowBackend>) -> bool {
         let Some(image) = self.image else { return false };
@@ -438,15 +459,17 @@ fn main(bootstrap: Handle) -> i32 {
     }
     let mut dialog: Option<Ui<WindowBackend>> = None;
     let mut waiter = AnyWindow::new();
-    let mut helper = Helper { image: b.handle("helper"), channel: None, source: 0 };
+    let mut helper = Helper { image: b.handle("helper"), channel: None, source: 0, waiting: Default::default() };
     loop {
         if app.closed {
             return 0;
         }
+        // Soon, if the helper hasn't taken everything yet.
+        let deadline = if helper.waiting.is_empty() { u64::MAX } else { ui.backend().now() + HELPER_RETRY };
         let mut open: Vec<&mut Ui<WindowBackend>> = Vec::with_capacity(2);
         open.push(&mut ui);
         open.extend(dialog.as_mut());
-        let (from, event) = match waiter.wait(&mut open, u64::MAX) {
+        let (from, event) = match waiter.wait(&mut open, deadline) {
             Ok(answer) => answer,
             // A dialog that's gone is one that was closed.
             Err((1, _)) => (1, Event::CloseRequested),
@@ -456,6 +479,9 @@ fn main(bootstrap: Handle) -> i32 {
             }
         };
         drop(open);
+        if !helper.waiting.is_empty() && !helper.flush() {
+            app.helper_missing(&mut ui);
+        }
         match (from, &mut dialog) {
             (1, Some(window)) => app.dialog_event(window, event),
             _ => {

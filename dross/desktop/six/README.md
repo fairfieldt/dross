@@ -89,7 +89,7 @@ lsp = true
 Vimscript, plugins and `:map`. `:s` with `c`, across line breaks, or with `\=`. Backreferences and lookaround in patterns: `\1`, `\@=` and the like, which the
 regular expression engine doesn't have. `gq` fills to 79 columns, as there's no `textwidth`. `=` indents by how deep brackets go rather than by Vim's C indenter. `%`
 doesn't pair `#if` with `#endif`. No folds, no `:terminal`, no wrapped lines, and there's one font size. From a language server only its diagnostics are used: no completion, hover or
-go-to. `git`, `cargo` and `rust-analyzer` have to be on the Linux root's path, built for musl; `linux/selfhost/fetch.py` gets the first two.
+go-to. A file over 256 KiB tells it what changed only when it's saved. `git`, `cargo` and `rust-analyzer` have to be on the Linux root's path, built for musl; `linux/selfhost/fetch.py` gets the first two.
 
 ## Where it differs from Vim on purpose
 

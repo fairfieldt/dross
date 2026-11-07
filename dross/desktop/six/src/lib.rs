@@ -73,6 +73,8 @@ const MOST_FOUND: usize = 200;
 const MOST_HITS: usize = 2000;
 /// Where the configuration file is, under the directory the program is given.
 pub const CONFIG_FILE: &str = ".config/six/config.toml";
+/// The longest file a language server hears about at each key. Longer ones, when they're saved.
+const TOLD_EACH_KEY: usize = 256 << 10;
 
 /// What the window asks of its driver.
 #[derive(Clone)]
@@ -1165,7 +1167,7 @@ impl Six {
     // The language server.
 
     /// Tells the language server what's in the Rust file that's showing, if that's changed since it last heard.
-    fn tell_language(&mut self) {
+    fn tell_language(&mut self, saving: bool) {
         let buffer = self.vim.buffer();
         if self.language_gone || buffer.language != lex::Language::Rust || !self.vim.options.lsp {
             return;
@@ -1174,6 +1176,10 @@ impl Six {
         let version = buffer.generation;
         let told = self.told_language.iter().position(|(file, _)| *file == path);
         if told.is_some_and(|at| self.told_language[at].1 == version) {
+            return;
+        }
+        // The whole file goes each time, so one this long hears only when it's saved.
+        if told.is_some() && !saving && buffer.rope().len_bytes() > TOLD_EACH_KEY {
             return;
         }
         let root = self.vim.options.rootdir.clone();
@@ -1200,6 +1206,7 @@ impl Six {
     }
 
     fn tell_language_saved(&mut self, path: &str) {
+        self.tell_language(true);
         let uri = format!("file://{}/{path}", self.vim.options.rootdir);
         if self.told_language.iter().any(|(file, _)| file == path)
             && let Some((process, client)) = &mut self.language
@@ -1626,7 +1633,7 @@ impl Six {
         } else {
             self.update_tab_bar(ui);
         }
-        self.tell_language();
+        self.tell_language(false);
         // The panes that show.
         let current = self.vim.tabs[self.vim.tab].id;
         let showing: Vec<Id<CodeEditor>> = self

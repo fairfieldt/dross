@@ -190,3 +190,25 @@ fn a_language_server_hears_the_file_and_what_it_says_marks_it() {
     world.keys("x");
     assert!(world.asked[before..].is_empty());
 }
+
+#[test]
+fn a_long_file_goes_to_the_server_when_its_saved() {
+    let mut world = World::new();
+    world.open("big.rs", &"// A comment that's about this long.\n".repeat(10_000));
+    world.keys(":set lsp<CR>");
+    let (process, ..) = started(&world).expect("it starts one");
+    let body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+    let mut bytes = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    bytes.extend_from_slice(body);
+    told(&mut world, Tell::Output { process, error: false, bytes });
+    let before = world.asked.len();
+    world.keys("x");
+    assert_eq!(world.asked.len(), before, "not at each key");
+    world.keys(":w<CR>");
+    let said: Vec<String> = world.asked[before..].iter().filter_map(|ask| match ask {
+        Ask::Input { bytes, .. } => Some(String::from_utf8_lossy(bytes).into_owned()),
+        _ => None,
+    }).collect();
+    assert!(said.iter().any(|text| text.contains("textDocument/didChange")), "the text");
+    assert!(said.last().unwrap().contains("textDocument/didSave"), "and then that it's saved");
+}

@@ -1889,9 +1889,10 @@ def six_real():
             type_in('dd:w\n')
             until_marks('clear', False)
             # Far more than a pipe holds, with the mistake at its very end: all of it has to reach the server, in order. Not saved.
-            type_in('Goconst A: u8 = 1;')
+            # In comments, to be about the pipe rather than how rust-analyzer takes that many items.
+            type_in('Go// A line of about this length, many times.')
             machine.press(connection, 'esc')
-            type_in('yy30000pGoconst B: u8 = ;')
+            type_in('yy4000pGoconst B: u8 = ;')
             machine.press(connection, 'esc')
             machine.shot(connection, 'big')
             until_marks('big-marked', True)

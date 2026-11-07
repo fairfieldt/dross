@@ -111,6 +111,14 @@ impl Ask {
         out
     }
 
+    /// This as channel messages, each small enough to be one: input of any length comes in pieces.
+    pub fn pieces(self) -> Vec<Vec<u8>> {
+        match self {
+            Ask::Input { process, bytes } => bytes.chunks(MAX_OUTPUT).map(|piece| Ask::Input { process, bytes: piece.to_vec() }.encode()).collect(),
+            other => alloc::vec![other.encode()],
+        }
+    }
+
     /// `None` for what isn't a message.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut read = Reader { bytes };
