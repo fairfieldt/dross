@@ -25,6 +25,15 @@ $TS status --json | grep -E '"(HostName|Relay|CurAddr|RxBytes|TxBytes|LastHandsh
 done_ssh() { [ -f /tmp/ssh-done ]; }
 TRIES=240 await done_ssh && echo TAILNET-INBOUND-SSH-DONE
 $TS status
+# What staying connected costs with nothing happening: the services' CPU time over 20 s, and everyone's.
+sample() {
+    read -r line < /proc/stat; echo "TAILNET-IDLE-$1 $line"
+    for f in /proc/[0-9]*/comm; do
+        read -r name < "$f" 2>/dev/null
+        case "$name" in unixd|netd|unix-netd|tailscaled) read -r line < "${f%comm}stat"; echo "TAILNET-IDLE-$1 $line";; esac
+    done
+}
+sample A; sleep 20; sample B
 node > /var/lib/tailscale/test-node
 kill -9 $(cat /run/tailscale/tailscaled.pid)
 sleep 1

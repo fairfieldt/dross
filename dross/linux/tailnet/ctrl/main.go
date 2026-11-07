@@ -54,6 +54,11 @@ func main() {
 			nodes := control.AllNodes()
 			if len(nodes) != seen {
 				seen = len(nodes)
+				// A real control server wants a key once and then knows the node, which testcontrol doesn't. Both are in by
+				// now and nothing is registering, so a node restarting finds what it would find on a real one.
+				if seen == 2 {
+					control.RequireAuthKey = ""
+				}
 				for _, n := range nodes {
 					fmt.Printf("CTRL node %s id=%d addrs=%v key=%s\n", n.Name, n.ID, n.Addresses, n.Key.ShortString())
 				}
