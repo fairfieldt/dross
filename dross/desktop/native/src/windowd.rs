@@ -89,6 +89,8 @@ struct Connection {
     pending: VecDeque<Pending>,
     /// The latest pointer position per window, not yet sent. See `hold_motion`.
     motion: Vec<Packet>,
+    /// How many messages the client must have read to have seen the last of those sent.
+    sent_mark: u32,
     pointer_down: bool,
     surfaces: Vec<Surface>,
     dead: bool,
@@ -130,22 +132,36 @@ fn hold_motion(connection: &mut Connection, packet: &Packet) -> bool {
 /// Sends a held position to a client that has caught up.
 fn release_motion(
     connection: &mut Connection,
-    queued: &mut impl FnMut(Handle) -> usize,
+    progress: &mut impl FnMut(Handle) -> (u32, u32),
     send: &mut impl FnMut(Handle, &[u8], &[Handle]) -> Result<(), Error>,
 ) {
-    if connection.dead || connection.motion.is_empty() || !connection.pending.is_empty() || queued(connection.channel) != 0 {
+    if connection.dead || connection.motion.is_empty() || !connection.pending.is_empty() {
         return;
     }
-    let Ok(encoded) = connection.motion[0].encode() else {
-        mark_dead(connection, CloseReason::Encode);
+    // Caught up means it has read what this sent last, not that its queue is empty: a client presenting all
+    // the time has a FrameDone unread whenever this looks, and would never hear anything held.
+    // results/rv64-usb-hotplug-20261106/deck2/log.txt
+    let (read, mut queued) = progress(connection.channel);
+    if (read.wrapping_sub(connection.sent_mark) as i32) < 0 {
         return;
-    };
-    match send(connection.channel, &encoded, &[]) {
-        Ok(()) => {
-            connection.motion.remove(0);
+    }
+    while let Some(packet) = connection.motion.first() {
+        let Ok(encoded) = packet.encode() else {
+            mark_dead(connection, CloseReason::Encode);
+            return;
+        };
+        match send(connection.channel, &encoded, &[]) {
+            Ok(()) => {
+                connection.motion.remove(0);
+                queued += 1;
+                connection.sent_mark = read.wrapping_add(queued);
+            }
+            Err(Error::ShouldWait) => return,
+            Err(error) => {
+                mark_dead(connection, CloseReason::Send(error));
+                return;
+            }
         }
-        Err(Error::ShouldWait) => {}
-        Err(error) => mark_dead(connection, CloseReason::Send(error)),
     }
 }
 fn queue(connections: &mut [Connection], out: Vec<Delivery>) {
@@ -335,6 +351,7 @@ fn connect(
         channel,
         pending: VecDeque::new(),
         motion: Vec::new(),
+        sent_mark: 0,
         pointer_down: false,
         surfaces: Vec::new(),
         dead: false,
@@ -606,6 +623,7 @@ fn run_common(
                 channel: *h,
                 pending: VecDeque::new(),
                 motion: Vec::new(),
+                sent_mark: 0,
                 pointer_down: false,
                 surfaces: Vec::new(),
                 dead: false,
@@ -854,7 +872,7 @@ fn run_common(
             }
         }
         for connection in &mut connections {
-            release_motion(connection, &mut |channel| sys::channel_queued(channel).unwrap_or(0), &mut sys::channel_write);
+            release_motion(connection, &mut |channel| sys::channel_progress(channel).unwrap_or((0, 0)), &mut sys::channel_write);
         }
         // Connections come and go now, so finished ones don't stay on the list.
         connections.retain(|c| c.channel.0 != 0);
