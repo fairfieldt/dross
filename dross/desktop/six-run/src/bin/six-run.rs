@@ -10,6 +10,8 @@ const CHANNEL_BIT: u64 = 1;
 const PATH: &str = "PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
 /// What's waiting for Six to read before this stops reading more from a program.
 const MOST_WAITING: usize = 256 << 10;
+/// What's waiting for a program to read. One that lets this much build up has stopped listening, and is ended.
+const MOST_UNWRITTEN: usize = 64 << 20;
 
 struct Process {
     child: libc::pid_t,
@@ -19,6 +21,31 @@ struct Process {
     outputs: Vec<(libc::c_int, bool)>,
     exited: Option<i32>,
     terminal: bool,
+    /// What it hasn't read yet, in order: a message cut short would make no sense to a language server.
+    unwritten: std::collections::VecDeque<u8>,
+}
+
+impl Process {
+    /// Gives it what it'll take now.
+    fn write_some(&mut self) {
+        let Some(input) = self.input else {
+            self.unwritten.clear();
+            return;
+        };
+        while !self.unwritten.is_empty() {
+            let (bytes, _) = self.unwritten.as_slices();
+            // SAFETY: an fd this process owns, and bytes it holds.
+            let wrote = unsafe { libc::write(input, bytes.as_ptr().cast(), bytes.len()) };
+            if wrote <= 0 {
+                // A pipe with no one left to read says so here, and the exit comes by itself.
+                if wrote < 0 && errno() != libc::EAGAIN {
+                    self.unwritten.clear();
+                }
+                return;
+            }
+            self.unwritten.drain(..wrote as usize);
+        }
+    }
 }
 
 fn errno() -> i32 {
@@ -122,7 +149,7 @@ fn start(terminal: Option<(u16, u16)>, directory: &str, argv: &[String]) -> Resu
             }
             return Err(i32::from_ne_bytes(number));
         }
-        let mut process = Process { child, input: None, outputs: Vec::new(), exited: None, terminal: terminal.is_some() };
+        let mut process = Process { child, input: None, outputs: Vec::new(), exited: None, terminal: terminal.is_some(), unwritten: Default::default() };
         if terminal.is_some() {
             libc::close(slave);
             libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
@@ -207,16 +234,13 @@ fn answer(ask: Ask, processes: &mut BTreeMap<u32, Process>, outbox: &mut Outbox)
             Err(errno) => outbox.send(Tell::Failed { process, errno }),
         },
         Ask::Input { process, bytes } => {
-            if let Some(input) = processes.get(&process).and_then(|found| found.input) {
-                let mut left = &bytes[..];
-                // What a full pipe won't take now is dropped along with the rest of this message, rather than wedging all else.
-                while !left.is_empty() {
-                    // SAFETY: an fd this process owns, and bytes it's given to write.
-                    let wrote = unsafe { libc::write(input, left.as_ptr().cast(), left.len()) };
-                    if wrote <= 0 {
-                        break;
-                    }
-                    left = &left[wrote as usize..];
+            if let Some(found) = processes.get_mut(&process) {
+                found.unwritten.extend(&bytes);
+                found.write_some();
+                if found.unwritten.len() > MOST_UNWRITTEN {
+                    // SAFETY: a signal to this process's own child.
+                    unsafe { libc::kill(found.child, libc::SIGKILL) };
+                    found.unwritten.clear();
                 }
             }
         }
@@ -289,6 +313,9 @@ fn main() {
         // What the programs have written, unless Six has fallen behind.
         let mut fds = vec![libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 }];
         let mut owners = Vec::new();
+        for process in processes.values_mut() {
+            process.write_some();
+        }
         if outbox.bytes < MOST_WAITING {
             for (number, process) in &processes {
                 for (fd, error) in &process.outputs {
@@ -298,7 +325,8 @@ fn main() {
             }
         }
         // A short wait when there's something to tell or a child to reap, since neither wakes this.
-        let timeout = if !outbox.waiting.is_empty() { 5 } else if processes.is_empty() { 1000 } else { 50 };
+        let unwritten = processes.values().any(|process| !process.unwritten.is_empty());
+        let timeout = if !outbox.waiting.is_empty() || unwritten { 5 } else if processes.is_empty() { 1000 } else { 50 };
         // SAFETY: an array of pollfd of the length given.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if ready > 0 {
