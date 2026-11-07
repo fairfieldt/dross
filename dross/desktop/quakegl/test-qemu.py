@@ -290,7 +290,7 @@ def apps(boot, results):
     print('python3 answered in a terminal', flush=True)
     before = c.shot('terminal')
     for command, program in [('notepad', 'oscar-notepad'), ('scrawl', 'oscar-scrawl'), ('oscar chat', 'oscar-chat-gui'), ('webb3', 'oscar-webb3'),
-                             ('python', 'oscar-python'), ('controls', 'oscar-controls'), ('doom', 'oscar-doom')]:
+                             ('python', 'oscar-python'), ('controls', 'oscar-controls'), ('six', 'oscar-six'), ('doom', 'oscar-doom')]:
         launch(command, program)
         # Doom's window takes a while to show its first frame.
         if program == 'oscar-doom':
