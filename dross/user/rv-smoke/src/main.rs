@@ -162,6 +162,9 @@ fn main(boot: Handle) -> i32 {
         }
         sys::vm_unmap(at, 4096).unwrap();
         sys::close(memory).unwrap();
+        // Goes with this process, though the channel's other end stays open.
+        let notify = sys::notify_create().unwrap();
+        sys::channel_bind(boot, notify, 1).unwrap();
         sys::channel_write(boot, b"reply", &[]).unwrap();
         return 42;
     }
@@ -258,10 +261,10 @@ fn main(boot: Handle) -> i32 {
         assert_eq!(sys::process_wait(p, sys::after_ms(3000)).unwrap(), 42);
         assert_eq!(unsafe { (at as *const u64).read_volatile() }, 0xabcdef);
         sys::close(p).unwrap();
-        sys::close(mine).unwrap();
         sys::vm_unmap(at, 4096).unwrap();
         sys::close(memory).unwrap();
         empty_account(account);
+        sys::close(mine).unwrap();
         let physical = sys::system_memory_info(system).unwrap().physical_free;
         if iteration == 0 {
             free = physical;
