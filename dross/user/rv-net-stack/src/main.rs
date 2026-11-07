@@ -43,6 +43,31 @@ fn setting<'a>(boot: &'a Bootstrap, key: &str) -> Option<&'a str> {
     })
 }
 
+/// Waits for `child`, saying what each process has used of a hart and what the account holds, every 10 s.
+fn watch(child: Handle, processes: [Handle; 3], account: Handle, millis: u64) -> Result<i64, Error> {
+    let end = sys::after_ms(millis);
+    let cpu = |p: Handle| sys::process_info(p).map_or(0, |i| i.cpu_ns);
+    let mut before = processes.map(cpu);
+    let mut since = sys::clock();
+    loop {
+        match sys::process_wait(child, sys::after_ms(10000).min(end)) {
+            Err(Error::TimedOut | Error::ShouldWait) if sys::clock() < end => {}
+            result => return result,
+        }
+        let now = processes.map(cpu);
+        let took = sys::clock().saturating_sub(since).max(1);
+        let share = |at: usize| now[at].saturating_sub(before[at]) * 100 / took;
+        println!(
+            "rv-net-stack: cpu driver={}% netd={}% client={}% account={:?}",
+            share(0),
+            share(1),
+            share(2),
+            sys::account_info(account)
+        );
+        before = now;
+        since = sys::clock();
+    }
+}
 fn main(channel: Handle) -> i32 {
     let (boot, system) = rv_net::native::read_bootstrap(channel).expect("stack bootstrap");
     let system = system
@@ -112,7 +137,7 @@ fn main(channel: Handle) -> i32 {
         }
         let child = bootstrap::spawn_in(account, client_image, "rv-net-client", client_boot, u64::MAX)
             .expect("Network client");
-        let result = sys::process_wait(child, sys::after_ms(run_limit.saturating_sub(5000)));
+        let result = watch(child, [driver, netd, child], account, run_limit.saturating_sub(5000));
         sys::close(child).unwrap();
         result
     } else {
