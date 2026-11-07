@@ -1020,11 +1020,11 @@ impl Inbox {
                 self.history.loaded = true;
                 shared.list_stale = true;
             }
-            News::ApiFailed { call: Api::ClosedInbox { .. }, .. } => shared.say(ui, m::inbox_history_failed()),
+            News::ApiFailed { call: Api::ClosedInbox { .. }, why, .. } => shared.say_failed(ui, m::inbox_history_failed(), why),
             News::Answer(Answer::Done(Api::AnswerInbox { id, .. })) => {
                 self.completing.remove(id);
             }
-            News::ApiFailed { call: Api::AnswerInbox { id, .. }, .. } if self.completing.remove(id) => shared.say(ui, m::inbox_complete_failed()),
+            News::ApiFailed { call: Api::AnswerInbox { id, .. }, why, .. } if self.completing.remove(id) => shared.say_failed(ui, m::inbox_complete_failed(), why),
             News::ApiFailed { call: Api::MarkSeen(ids), why, .. } => {
                 self.marked.retain(|(id, _)| !ids.contains(id));
                 shared.say_plain(ui, why);

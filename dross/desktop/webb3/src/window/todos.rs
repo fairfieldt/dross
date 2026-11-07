@@ -84,6 +84,8 @@ pub(super) struct Todos {
 
     todos: Vec<TodoItem>,
     loaded: bool,
+    /// Why the list couldn't be had, if it couldn't.
+    failed: Option<String>,
     /// The To-do on show, as a route names it: by number, or id.
     wanted: Option<String>,
     open: Option<TodoItem>,
@@ -380,6 +382,7 @@ impl Todos {
             complete,
             todos: Vec::new(),
             loaded: false,
+            failed: None,
             wanted: None,
             open: None,
             runners: Runners::default(),
@@ -439,8 +442,8 @@ impl Todos {
             })
             .collect();
         if rows.is_empty() {
-            let word = if self.loaded { m::todos_none() } else { m::todos_loading() };
-            rows.push(ListEntry::of(ListRow::message("no-todos", ui.intl().format(&word)), None));
+            let word = if self.loaded { ui.intl().format(&m::todos_none()) } else { self.failed.clone().unwrap_or_else(|| ui.intl().format(&m::todos_loading())) };
+            rows.push(ListEntry::of(ListRow::message("no-todos", word).title_lines(3), None));
         }
         rows
     }
@@ -809,7 +812,11 @@ impl Todos {
                 shared.say_plain(ui, why);
             }
             News::ApiFailed { call: Api::UpdateTodo { .. }, why, .. } => self.say(ui, why),
-            News::ApiFailed { call: Api::Todos { .. }, why, .. } => shared.say_plain(ui, why),
+            News::ApiFailed { call: Api::Todos { .. }, why, .. } => {
+                self.failed = Some(why.clone());
+                shared.list_stale = true;
+                shared.say_plain(ui, why);
+            }
             _ => {}
         }
     }

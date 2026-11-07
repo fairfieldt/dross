@@ -639,7 +639,7 @@ fn history_that_cannot_load_says_so() {
     toggle_history(&mut ui, &app);
     pump(&mut ui, &mut app);
     app.news(&mut ui, News::ApiFailed { call: Api::ClosedInbox { before: None, limit: 30 }, status: None, why: "no".into() });
-    assert!(has_label(&mut ui, "Couldn't load history."));
+    assert!(has_label(&mut ui, "Couldn't load history. no"));
 }
 
 #[test]

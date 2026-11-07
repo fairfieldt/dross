@@ -160,7 +160,7 @@ impl Webb {
             None => None,
         };
         let start = self.status.as_ref().is_some_and(|status| status.configured && status.online);
-        let failed = self.failed.clone().filter(|_| retry).unwrap_or_default();
+        let failed = self.failed.clone().filter(|_| retry).unwrap_or_else(|| if self.loading && self.status.is_none() { ui.intl().format(&m::files_loading()) } else { String::new() });
         ui.update(self.state, |state, _| match words {
             Some(words) => state.set_message(words),
             None => state.set_plain(failed),
@@ -178,7 +178,9 @@ impl Webb {
         match event {
             Event::Activated(id) if id == self.action => {
                 if self.status.is_none() {
+                    self.failed = None;
                     self.look(shared);
+                    self.show_page(ui);
                 } else if !self.starting {
                     self.starting = true;
                     shared.say_plain(ui, "");

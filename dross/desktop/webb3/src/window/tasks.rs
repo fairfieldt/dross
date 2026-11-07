@@ -444,18 +444,18 @@ impl Tasks {
                 }
                 shared.list_stale = true;
             }
-            News::ApiFailed { call: Api::Children(parent), .. } => {
+            News::ApiFailed { call: Api::Children(parent), why, .. } => {
                 self.loading.remove(parent);
                 self.failed.insert(parent.clone());
-                shared.say(ui, m::tasks_subagents_failed());
+                shared.say_failed(ui, m::tasks_subagents_failed(), why);
             }
-            News::ApiFailed { call: Api::SessionsBefore { .. }, .. } => {
+            News::ApiFailed { call: Api::SessionsBefore { .. }, why, .. } => {
                 self.more_for = None;
                 shared.list_stale = true;
-                shared.say(ui, m::tasks_more_failed());
+                shared.say_failed(ui, m::tasks_more_failed(), why);
             }
-            News::ApiFailed { call: Api::Archive { archived, .. }, .. } => {
-                shared.say(ui, if *archived { m::tasks_archive_failed() } else { m::tasks_unarchive_failed() });
+            News::ApiFailed { call: Api::Archive { archived, .. }, why, .. } => {
+                shared.say_failed(ui, if *archived { m::tasks_archive_failed() } else { m::tasks_unarchive_failed() }, why);
             }
             _ => {}
         }

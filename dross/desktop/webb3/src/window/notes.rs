@@ -14,7 +14,7 @@ use crate::{
 use oscar_text::Truncate;
 use oscar_ui::{
     Answer as Said, Backend, Dialog, Event, Id, Key, OpenDialog, Ui,
-    widgets::{Activated, Button, Column, Document, Frame, Label, Row, Scroll, Section, Stack, TextArea},
+    widgets::{Activated, Button, Column, Document, Frame, Label, ListRow, Row, Scroll, Section, Stack, TextArea},
 };
 
 /// The most a note holds, as the server has it.
@@ -45,6 +45,8 @@ pub(super) struct Notes {
     cancel: Id<Button>,
     list: Vec<Note>,
     loaded: bool,
+    /// Why the list couldn't be had, if it couldn't.
+    failed: Option<String>,
     /// A list is on its way, and whether another is wanted after it.
     loading: bool,
     again: bool,
@@ -102,6 +104,7 @@ impl Notes {
             cancel,
             list: Vec::new(),
             loaded: false,
+            failed: None,
             loading: false,
             again: false,
             showing: false,
@@ -304,6 +307,8 @@ impl Notes {
             }
             News::ApiFailed { call: Api::Notes, why, .. } => {
                 self.loading = false;
+                self.failed = Some(why.clone());
+                shared.list_stale = true;
                 if core::mem::take(&mut self.again) {
                     self.load(shared);
                 }
@@ -377,7 +382,7 @@ impl Notes {
     /// The notes that match, or what to say if none do.
     pub(super) fn rows<B: Backend>(&self, ui: &Ui<B>, shared: &Shared) -> Vec<ListEntry> {
         if !self.loaded && self.list.is_empty() {
-            return Vec::new();
+            return self.failed.iter().filter(|why| !why.is_empty()).map(|why| ListEntry::of(ListRow::message("failed why", why.clone()).title_lines(3), None)).collect();
         }
         let filter = self.filter_text(ui);
         let mut rows: Vec<ListEntry> = self

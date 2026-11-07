@@ -862,7 +862,7 @@ fn a_task_that_fails_to_load_its_children_says_so_and_stops_asking() {
     app.news(&mut ui, lists(vec![task("p", 1, "Parent", "idle", json!({"children": 2}))], vec![]));
     toggle(&mut ui, &mut app, "#1 Parent");
     app.news(&mut ui, News::ApiFailed { call: Api::Children("p".into()), status: Some(500), why: "no".into() });
-    assert!(ui.find(Role::Label, "Couldn't load subagents.").is_some());
+    assert!(ui.find(Role::Label, "Couldn't load subagents. no").is_some());
     app.news(&mut ui, live(task("p", 1, "Parent", "idle", json!({"children": 2}))));
     assert_eq!(pump(&mut ui, &mut app), vec![]);
     assert_eq!(names(&mut ui, &app), ["Done", "#1 Parent"], "and it isn't still loading");
@@ -1053,9 +1053,9 @@ fn archiving_takes_a_task_out_of_the_list_and_unarchiving_brings_it_back() {
 fn archiving_that_fails_says_so() {
     let (mut ui, mut app) = opened();
     app.news(&mut ui, News::ApiFailed { call: Api::Archive { session: "a".into(), archived: true }, status: Some(500), why: "no".into() });
-    assert!(ui.find(Role::Label, "Couldn't archive the task.").is_some());
+    assert!(ui.find(Role::Label, "Couldn't archive the task. no").is_some());
     app.news(&mut ui, News::ApiFailed { call: Api::Archive { session: "a".into(), archived: false }, status: Some(500), why: "no".into() });
-    assert!(ui.find(Role::Label, "Couldn't unarchive the task.").is_some());
+    assert!(ui.find(Role::Label, "Couldn't unarchive the task. no").is_some());
 }
 
 /// A window with a task on a VM of its own, whose menu has been asked to archive it.
@@ -1145,7 +1145,7 @@ fn more_that_fails_can_be_asked_for_again() {
     activate(&mut ui, &mut app, "Show more");
     let call = Api::SessionsBefore { filter: TaskFilter::default(), before: 801 };
     app.news(&mut ui, News::ApiFailed { call, status: None, why: "no".into() });
-    assert!(ui.find(Role::Label, "Couldn't load more tasks.").is_some());
+    assert!(ui.find(Role::Label, "Couldn't load more tasks. no").is_some());
     assert_eq!(names(&mut ui, &app).last().unwrap(), "Show more");
 }
 
