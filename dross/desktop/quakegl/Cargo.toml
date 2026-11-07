@@ -1,0 +1,21 @@
+[package]
+name = "oscar-quakegl"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "QuakeSpasm in an Oscar window, for GPUs with OpenGL and no Vulkan"
+
+[dependencies]
+dross-rt = { path = "../../user/rt", default-features = false }
+oscar-desktop = { path = "../core" }
+oscar-desktop-native = { path = "../native" }
+oscar-quake = { path = "../quake" }
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "oscar-quakegl"
+path = "src/main.rs"
+test = false
+bench = false
