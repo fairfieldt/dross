@@ -63,7 +63,7 @@ fn rows(ui: &mut Ui<Headless>, app: &App) -> Vec<(String, String, String)> {
     let plain = |text: &str| text.replace(['\u{2068}', '\u{2069}'], "");
     (0..list.len())
         .filter_map(|at| list.row(at))
-        .map(|row| (row.title.clone(), row.detail.first().map_or(String::new(), |line| plain(&line.text)), plain(&row.trailing)))
+        .map(|row| (plain(&row.title), row.detail.first().map_or(String::new(), |line| plain(&line.text)), plain(&row.trailing)))
         .collect()
 }
 fn titles(ui: &mut Ui<Headless>, app: &App) -> Vec<String> {
@@ -278,10 +278,96 @@ fn a_list_that_failed_offers_to_try_again() {
     let (mut ui, mut app) = opened();
     app.go(&mut ui, Route::Files(None));
     pump(&mut ui, &mut app);
-    app.news(&mut ui, News::ApiFailed { call: Api::Files { query: String::new(), kind: String::new(), before: None, limit: None }, status: Some(500), why: String::new() });
-    assert_eq!(titles(&mut ui, &app), ["Couldn't load files.", "Try again"]);
+    app.news(&mut ui, News::ApiFailed { call: Api::Files { query: String::new(), kind: String::new(), before: None, limit: None }, status: Some(500), why: "it broke".into() });
+    assert_eq!(titles(&mut ui, &app), ["Couldn't load files.", "it broke", "Try again"]);
     let asked = choose(&mut ui, &mut app, "Try again");
     assert!(asks(&asked, |call| matches!(call, Api::Files { .. })), "{asked:?}");
+}
+
+/// What the listener in front of the server answers for a path it doesn't pass: a status, with no words from the server.
+fn list_refused() -> News {
+    News::ApiFailed { call: Api::Files { query: String::new(), kind: String::new(), before: None, limit: None }, status: Some(404), why: String::new() }
+}
+
+#[test]
+fn a_list_refused_says_so_without_blaming_the_network() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Files(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, list_refused());
+    assert_eq!(titles(&mut ui, &app), ["Couldn't load files.", "The server doesn't allow this here (404).", "Try again"]);
+}
+
+#[test]
+fn a_list_that_failed_gives_the_servers_reason_or_the_networks() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Files(None));
+    pump(&mut ui, &mut app);
+    let failed = |status, why: &str| News::ApiFailed { call: Api::Files { query: String::new(), kind: String::new(), before: None, limit: None }, status, why: why.into() };
+    app.news(&mut ui, failed(Some(400), "unknown kind"));
+    assert_eq!(titles(&mut ui, &app)[1], "unknown kind");
+    click_row(&mut ui, &app, "Try again");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, failed(None, "can't connect to webb3: timed out"));
+    assert_eq!(titles(&mut ui, &app)[1], "can't connect to webb3: timed out");
+    click_row(&mut ui, &app, "Try again");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, failed(Some(502), ""));
+    assert_eq!(titles(&mut ui, &app)[1], "The server had a problem (502).");
+}
+
+#[test]
+fn trying_again_shows_loading_until_the_answer() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Files(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, list_refused());
+    click_row(&mut ui, &app, "Try again");
+    let asked = pump(&mut ui, &mut app);
+    assert!(asks(&asked, |call| matches!(call, Api::Files { before: None, .. })), "{asked:?}");
+    assert_eq!(titles(&mut ui, &app), ["Loading…"]);
+    app.news(&mut ui, list_refused());
+    assert_eq!(titles(&mut ui, &app), ["Couldn't load files.", "The server doesn't allow this here (404).", "Try again"], "failing again says so again");
+    click_row(&mut ui, &app, "Try again");
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, listed(vec![row("f1", "one", json!({}))], false, true));
+    assert_eq!(titles(&mut ui, &app), ["one"]);
+}
+
+/// A press and a release on the row with these words.
+fn click_row(ui: &mut Ui<Headless>, app: &App, title: &str) {
+    ui.frame().unwrap();
+    let list = app.list();
+    let row = ui.describe().into_iter().find(|info| info.id == list).unwrap().items.into_iter().find(|item| item.name == title).expect("the row");
+    let (x, y) = (row.rect.x + row.rect.w as i32 / 2, row.rect.y + row.rect.h as i32 / 2);
+    ui.input(Input::Pointer { x, y, down: true });
+    ui.input(Input::Pointer { x, y, down: false });
+}
+
+#[test]
+fn trying_again_over_a_list_keeps_it_and_shows_loading() {
+    let (mut ui, mut app) = section(vec![row("f1", "one", json!({}))], true);
+    app.news(&mut ui, News::File);
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, list_refused());
+    assert_eq!(titles(&mut ui, &app), ["Couldn't load files.", "The server doesn't allow this here (404).", "Try again", "one", "Load more"]);
+    click_row(&mut ui, &app, "Try again");
+    let asked = pump(&mut ui, &mut app);
+    assert!(asks(&asked, |call| matches!(call, Api::Files { before: None, .. })), "{asked:?}");
+    assert_eq!(titles(&mut ui, &app), ["Loading…", "one", "Load more"]);
+}
+
+#[test]
+fn trying_again_answers_a_real_click_on_its_row() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Files(None));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, list_refused());
+    ui.frame().unwrap();
+    click_row(&mut ui, &app, "Try again");
+    let asked = pump(&mut ui, &mut app);
+    assert!(asks(&asked, |call| matches!(call, Api::Files { before: None, .. })), "{asked:?}");
+    assert_eq!(titles(&mut ui, &app), ["Loading…"]);
 }
 
 #[test]
@@ -457,21 +543,35 @@ fn a_page_with_no_machine_or_note_doesnt_mention_them() {
 #[test]
 fn a_file_thats_gone_says_so_and_closes() {
     let (mut ui, mut app, _) = page_of(row("f1", "report.pdf", json!({})));
-    app.news(&mut ui, News::ApiFailed { call: Api::File("f1".into()), status: Some(404), why: String::new() });
+    app.news(&mut ui, News::ApiFailed { call: Api::File("f1".into()), status: Some(404), why: "file not found".into() });
     pump(&mut ui, &mut app);
     assert_eq!(app.route(), &Route::Files(None));
     assert!(labeled(&mut ui, "This file isn't available."));
 }
 
 #[test]
-fn a_file_that_cant_be_loaded_offers_to_try_again() {
+fn a_file_that_cant_be_loaded_says_why_and_offers_to_try_again() {
     let (mut ui, mut app) = opened();
     app.go(&mut ui, Route::Files(Some("f1".into())));
     pump(&mut ui, &mut app);
     app.news(&mut ui, News::ApiFailed { call: Api::File("f1".into()), status: Some(500), why: String::new() });
-    assert!(labeled(&mut ui, "Couldn't load this file."));
+    assert!(labeled(&mut ui, "Couldn't load this file. The server had a problem (500)."));
     click(&mut ui, "Try again");
     assert!(asks(&pump(&mut ui, &mut app), |call| *call == Api::File("f1".into())));
+    assert!(labeled(&mut ui, "Loading…"), "it shows that it's trying");
+    assert!(!shown(&mut ui, Role::Button, "Try again"));
+}
+
+#[test]
+fn a_file_refused_in_front_of_the_server_is_not_said_to_be_gone() {
+    let (mut ui, mut app) = opened();
+    app.go(&mut ui, Route::Files(Some("f1".into())));
+    pump(&mut ui, &mut app);
+    app.news(&mut ui, News::ApiFailed { call: Api::File("f1".into()), status: Some(404), why: String::new() });
+    assert_eq!(app.route(), &Route::Files(Some("f1".into())), "the page stays");
+    assert!(labeled(&mut ui, "Couldn't load this file. The server doesn't allow this here (404)."));
+    assert!(!labeled(&mut ui, "This file isn't available."));
+    assert!(shown(&mut ui, Role::Button, "Try again"));
 }
 
 #[test]
@@ -828,7 +928,7 @@ fn a_link_within_a_sentence_keeps_it_and_adds_a_card() {
 #[test]
 fn a_card_for_a_file_thats_gone_says_so() {
     let (mut ui, mut app) = idle(vec![agent("i1", 1, "[report](#/files/f1)")]);
-    app.news(&mut ui, News::ApiFailed { call: Api::File("f1".into()), status: Some(404), why: String::new() });
+    app.news(&mut ui, News::ApiFailed { call: Api::File("f1".into()), status: Some(404), why: "file not found".into() });
     assert!(shows(&mut ui, "This file isn't available."), "{}", transcript_text(&mut ui));
     assert!(!controls(&mut ui, &app).iter().any(|control| control == "Download"));
 }

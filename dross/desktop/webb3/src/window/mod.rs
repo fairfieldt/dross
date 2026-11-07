@@ -327,6 +327,11 @@ impl Shared {
     fn say_plain<B: Backend>(&self, ui: &mut Ui<B>, text: &str) {
         ui.update(self.status, |status, _| status.set_plain(text));
     }
+    /// Says something failed, and why.
+    fn say_failed<B: Backend>(&self, ui: &mut Ui<B>, failed: oscar_ui::Msg, why: &str) {
+        let words = failed_words(ui, failed, why);
+        self.say_plain(ui, &words);
+    }
     /// Follows a link. There's no browser here, so one leading elsewhere is copied.
     fn follow<B: Backend>(&mut self, ui: &mut Ui<B>, from: Id<Document>, url: &str) {
         if let Some(route) = route::local_route(url, &self.origin).filter(|route| section_ready(route.section())) {
@@ -334,6 +339,28 @@ impl Shared {
         }
         ui.update(from, |_, cx| cx.set_clipboard(url));
         self.say(ui, m::link_copied());
+    }
+}
+
+/// That something failed, and why, if that's known.
+fn failed_words<B: Backend>(ui: &Ui<B>, failed: oscar_ui::Msg, why: &str) -> String {
+    let failed = ui.intl().format(&failed);
+    if why.is_empty() { failed } else { format!("{failed} {why}") }
+}
+
+/// A failure with no words has a reason here, for each section to say. One refused in front of the server hasn't reached it, so
+/// its status isn't the server's, and says nothing of whether what was asked for exists.
+fn with_reason<B: Backend>(ui: &Ui<B>, news: News) -> News {
+    match news {
+        News::ApiFailed { call, status: Some(status), why } if why.is_empty() => {
+            let why = ui.intl().format(&crate::words::no_reason(status));
+            News::ApiFailed { call, status: Some(status).filter(|status| !crate::words::refused_in_front(*status)), why }
+        }
+        News::AnswerFailed { id, status: Some(status), why } if why.is_empty() => {
+            let why = ui.intl().format(&crate::words::no_reason(status));
+            News::AnswerFailed { id, status: Some(status).filter(|status| !crate::words::refused_in_front(*status)), why }
+        }
+        news => news,
     }
 }
 
@@ -910,6 +937,7 @@ impl App {
     /// Takes in what the server said, and leaves showing it in the list to `heard`, so that what arrives together is
     /// shown together.
     pub fn hear<B: Backend>(&mut self, ui: &mut Ui<B>, news: News) {
+        let news = with_reason(ui, news);
         let relist = matches!(
             news,
             News::Lists { .. } | News::Answer(Answer::Session(_) | Answer::Children { .. } | Answer::Permissions(_)) | News::ApiFailed { call: Api::Permissions, .. }

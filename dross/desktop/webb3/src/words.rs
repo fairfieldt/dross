@@ -59,6 +59,17 @@ pub fn harness(harness: &str) -> Option<Msg> {
     }
 }
 
+/// Why a request failed, when what answered gave no reason. What's in front of the server turns a path away with a status alone, and says nothing about what's behind it.
+pub fn no_reason(status: u16) -> Msg {
+    let code = format!("{status}");
+    if refused_in_front(status) { m::failure_not_allowed(code.as_str()) } else { m::failure_server(code.as_str()) }
+}
+
+/// Whether a status with no words is a refusal by what's in front of the server. Its own always come with words.
+pub fn refused_in_front(status: u16) -> bool {
+    matches!(status, 403 | 404 | 405)
+}
+
 /// How large a file is.
 pub fn file_size(intl: &Intl, bytes: u64) -> Msg {
     let amount = |whole: u64, tenth: Option<u8>| match tenth {

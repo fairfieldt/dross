@@ -2,7 +2,7 @@
 //! the one open beside them: what's known of it, and what can be shown here. There's no browser, so text, Markdown, PNG and
 //! JPEG show, and anything else is for downloading.
 use alloc::{string::{String, ToString}, sync::Arc, vec::Vec};
-use super::{QUIET, Shared, list::Row, saves::{SaveWanted, Saves}};
+use super::{QUIET, Shared, failed_words, list::Row, saves::{SaveWanted, Saves}};
 use crate::{
     api::SharedFile,
     endpoints::{Answer, Api},
@@ -82,9 +82,11 @@ pub(super) struct Files {
 
     list: Vec<SharedFile>,
     more: bool,
-    /// The last load failed, and whether anything has loaded at all.
-    failed: bool,
+    /// Why the last load failed, and whether anything has loaded at all.
+    failed: Option<String>,
     loaded: bool,
+    /// The user asked to try again, and the answer hasn't come.
+    retrying: bool,
     /// What the list holds, what's on its way and whether another is wanted after it.
     listed: Scope,
     asked: Option<Scope>,
@@ -170,8 +172,9 @@ impl Files {
             picture,
             list: Vec::new(),
             more: false,
-            failed: false,
+            failed: None,
             loaded: false,
+            retrying: false,
             listed: Scope::default(),
             asked: None,
             again: false,
@@ -374,7 +377,8 @@ impl Files {
                     let fresh = if self.listed == asked && self.loaded { merge(&self.list, self.more, list.clone()) } else { list.clone() };
                     self.list = fresh.files;
                     self.more = fresh.more;
-                    self.failed = false;
+                    self.failed = None;
+                    self.retrying = false;
                     self.loaded = true;
                     self.listed = asked;
                     shared.list_stale = true;
@@ -392,15 +396,16 @@ impl Files {
                         }
                     }
                     self.more = list.more;
-                    self.failed = false;
+                    self.failed = None;
                 }
                 shared.list_stale = true;
             }
-            News::ApiFailed { call: Api::Files { before: None, .. }, .. } => {
+            News::ApiFailed { call: Api::Files { before: None, .. }, why, .. } => {
                 let asked = self.asked.take().unwrap_or_default();
                 let current = self.scope(ui);
                 if asked == current {
-                    self.failed = true;
+                    self.failed = Some(why.clone());
+                    self.retrying = false;
                     if self.listed != asked {
                         self.list.clear();
                         self.more = false;
@@ -412,23 +417,25 @@ impl Files {
                     self.load(ui, shared);
                 }
             }
-            News::ApiFailed { call: Api::Files { .. }, .. } => {
+            News::ApiFailed { call: Api::Files { .. }, why, .. } => {
                 self.loading_more = None;
-                self.failed = true;
+                self.failed = Some(why.clone());
                 shared.list_stale = true;
             }
             News::Answer(Answer::File(file)) if self.open.as_deref() == Some(file.id.as_str()) => {
                 self.file = Some(file.clone());
                 self.render(ui, shared);
             }
-            News::ApiFailed { call: Api::File(id), status, .. } if self.open.as_deref() == Some(id.as_str()) => {
+            News::ApiFailed { call: Api::File(id), status, why } if self.open.as_deref() == Some(id.as_str()) => {
                 if *status == Some(404) {
                     self.open = None;
                     self.file = None;
                     shared.say(ui, m::files_gone());
                     shared.close_detail(Route::Files(None));
                 } else if self.file.is_none() {
-                    self.say(ui, m::files_load_failed());
+                    let words = failed_words(ui, m::files_load_failed(), why);
+                    ui.update(self.said, |said, _| said.set_plain(words));
+                    ui.set_visible(self.said, true);
                     ui.set_visible(self.retry, true);
                 }
             }
@@ -464,7 +471,12 @@ impl Files {
             }
             Event::RowActivated(id, row) if id == shared.list && self.showing => match ui.get(shared.list).and_then(|list| list.key_of(row)) {
                 Some(MORE) => self.load_more(ui, shared),
-                Some(TRY_AGAIN) => self.load(ui, shared),
+                Some(TRY_AGAIN) => {
+                    self.failed = None;
+                    self.retrying = true;
+                    shared.list_stale = true;
+                    self.load(ui, shared);
+                }
                 _ => return false,
             },
             Event::Activated(id) if id == self.download => {
@@ -508,8 +520,13 @@ impl Files {
         let intl = ui.intl();
         let word = |message: Msg| intl.format(&message);
         let mut rows = Vec::with_capacity(self.list.len() + 2);
-        if self.failed {
+        if self.retrying {
+            rows.push(Row::message(word(m::files_loading())));
+        } else if let Some(why) = &self.failed {
             rows.push(Row::message(word(m::files_failed())));
+            if !why.is_empty() {
+                rows.push(Row::of(ListRow::message("failed why", why.clone()).title_lines(3), None));
+            }
             rows.push(Row::of(ListRow::action(TRY_AGAIN, word(m::files_try_again())), None));
         } else if self.list.is_empty() && self.loaded {
             let filtered = !self.listed.query.is_empty() || !self.listed.kind.is_empty();

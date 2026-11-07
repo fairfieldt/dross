@@ -887,6 +887,26 @@ fn a_request_of_the_api_that_fails_says_which_and_why() {
 }
 
 #[test]
+fn a_status_from_in_front_of_the_server_has_no_words() {
+    // As nginx answers for a path its listener doesn't pass: webb3-server's own errors are JSON with words.
+    const NGINX_404: &str = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+    let server = Server::new();
+    server.route("GET /api/files ", |_, s| {
+        let _ = write!(s, "HTTP/1.1 404 Not Found\r\nServer: nginx\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{NGINX_404}", NGINX_404.len());
+    });
+    server.route("GET /api/files/f ", |_, s| json_answer(s, 404, "{\"error\":\"file not found\"}"));
+    let (mut net, news) = server.start();
+    let failed = |news: &Receiver<News>| until(news, "a failure", |n| match n {
+        News::ApiFailed { status, why, .. } => Some((*status, why.clone())),
+        _ => None,
+    });
+    net.request(Request::Api(Api::Files { query: String::new(), kind: String::new(), before: None, limit: None }));
+    assert_eq!(failed(&news), (Some(404), String::new()));
+    net.request(Request::Api(Api::File("f".into())));
+    assert_eq!(failed(&news), (Some(404), "file not found".to_string()));
+}
+
+#[test]
 fn a_credential_goes_with_its_headers_and_is_not_kept() {
     let server = Server::new();
     server.route("POST /api/settings/auth-keys/codex", |_, s| json_answer(s, 428, "{}"));
