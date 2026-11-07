@@ -1154,7 +1154,7 @@ impl Network {
 /// With a `seat-test` module, the serial console is a seat for a check with no keyboard or mouse, a line for each thing a seat
 /// sends. `d USAGE` presses a key by USB usage, in hex, and `u USAGE` lets go; `h` is the launcher's hot key; `t TEXT` types;
 /// `n` is Enter; `p X Y DOWN` moves the pointer; `r` presses the other button; `w DELTA` turns the wheel; `s` logs scanout;
-/// `c X Y WIDTH HEIGHT` logs a part of it, every pixel.
+/// `c X Y WIDTH HEIGHT` logs a part of it, every pixel; `k C` presses Ctrl and the key for C.
 struct SeatLines(String);
 impl SeatLines {
     /// As usbd's seat: the key for the desktop, and the whole keyboard for programs that read it, such as games.
@@ -1182,6 +1182,11 @@ impl SeatLines {
                 }
             }
             "t" => type_text(input, rest),
+            "k" => {
+                if let Some(byte) = rest.bytes().next() {
+                    press_ascii(input, byte, LEFT_CTRL);
+                }
+            }
             "n" => {
                 Self::key(input, 0x28, true);
                 Self::key(input, 0x28, false);
