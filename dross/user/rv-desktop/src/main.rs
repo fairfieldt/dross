@@ -529,7 +529,7 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
                 }
                 // Ctrl-G plays one quiet check clip through the audio service.
                 if let (7, Some(sound), false) = (byte, sound, sounding) {
-                    let clip = audiod::pcm::audit(24000).expect("audio check clip");
+                    let clip = audiod::pcm::tone(24000).expect("audio check clip");
                     sounding = rv_audio::service::send_clip(sound, 1, &clip).is_ok();
                 }
                 press_ascii(input, byte, 0);

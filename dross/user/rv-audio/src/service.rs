@@ -6,7 +6,7 @@ use alloc::{sync::Arc,vec::Vec};
 use audiod::{CLOSE,INFO,MESSAGE_BYTES,PLAY,Request,check_request,hdmi,reply};
 use core::sync::atomic::{AtomicI32,Ordering};
 use dross_abi::{MSG_HANDLES,vm};
-use dross_rt::{bootstrap::Bootstrap,println,sys,thread,Error,Handle};
+use dross_rt::{bootstrap::Bootstrap,println,sys,thread,sync::Mutex,Error,Handle};
 use rv_gpu::Framebuffer;
 const SESSIONS:usize=8;
 const CONTROL:u64=1<<63;
@@ -21,9 +21,11 @@ pub enum StartError{
 }
 struct Output{codec:u8,group:hdmi::Group,route:hdmi::Route,sink:hdmi::Sink}
 struct Owner(AudioHost,Output);
+struct HandleGuard(Handle);
+impl Drop for HandleGuard{fn drop(&mut self){let _=sys::close(self.0);}}
 // One worker owns the controller and its mappings from here until stop.
 unsafe impl Send for Owner{}
-pub struct Service{control:Handle,worker:Option<thread::JoinHandle>,stopped:Arc<AtomicI32>}
+pub struct Service{control:HandleGuard,worker:Option<thread::JoinHandle>,stopped:Arc<AtomicI32>}
 fn select(host:&mut AudioHost,display:&mut Framebuffer)->sys::Result<Output>{
     let report=host.probe()?;
     let(codec,group,route)=report.codecs.into_iter().find_map(|codec|{
@@ -43,8 +45,9 @@ impl Service{
     pub fn start(boot:&Bootstrap,display:&mut Framebuffer)->Result<Self,StartError>{
         if !display.audio_sink(){return Err(StartError::Unavailable(Error::NotFound));}
         let(control,server)=sys::channel_create().map_err(StartError::Unavailable)?;
-        let notification=sys::notify_create().map_err(StartError::Unavailable)?;
-        sys::channel_bind(server,notification,CONTROL).map_err(StartError::Unavailable)?;
+        let (control,server)=(HandleGuard(control),HandleGuard(server));
+        let notification=HandleGuard(sys::notify_create().map_err(StartError::Unavailable)?);
+        sys::channel_bind(server.0,notification.0,CONTROL).map_err(StartError::Unavailable)?;
         let mut host=AudioHost::claim(boot,display.pci_broker()).map_err(StartError::Unavailable)?;
         let output=match select(&mut host,display){
             Ok(output)=>output,
@@ -56,32 +59,46 @@ impl Service{
         };
         let stopped=Arc::new(AtomicI32::new(STOPPED));
         let result=stopped.clone();
-        let owner=Owner(host,output);
+        // Keep recoverable ownership until thread start succeeds.
+        let pending=Arc::new(Mutex::new(Some(Owner(host,output))));
+        let worker_owner=pending.clone();
         let worker=thread::spawn_joinable(thread::ANY_CPU,move||{
-            let owner=owner;
+            let owner=worker_owner.lock().take().expect("audio worker owner");
             let Owner(mut host,output)=owner;
-            serve(&mut host,&output,server,notification);
+            serve(&mut host,&output,server.0,notification.0);
             let status=match host.stop(){
                 Ok(())=>{println!("rv-audio: HDA stopped, all DMA reclaimed PASS");0},
                 Err(error)=>{println!("rv-audio: HDA stop {error:?}; DMA and display retained");error as i32},
             };
             result.store(status,Ordering::Release);
-            let _=sys::close(server);let _=sys::close(notification);
-        }).map_err(StartError::Unavailable)?;
+            drop(server);drop(notification);
+        });
+        let worker=match worker{
+            Ok(worker)=>worker,
+            Err(error)=>{
+                let Owner(host,_)=pending.lock().take().expect("unstarted audio owner");
+                host.stop().map_err(StartError::Unproven)?;
+                if let Err(restore)=display.audio_stop(){println!("rv-audio: HDMI restore {restore}");}
+                return Err(StartError::Unavailable(error));
+            }
+        };
         println!("rv-audio: HDMI audio service ready");
         Ok(Self{control,worker:Some(worker),stopped})
     }
     /// A new client endpoint. Each carries one PLAY at a time; see audiod::Request.
     pub fn connect(&self)->sys::Result<Handle>{
         let(client,server)=sys::channel_create()?;
-        sys::channel_write(self.control,&[CONNECT],&[server])?;Ok(client)
+        let result=sys::channel_write(self.control.0,&[CONNECT],&[server]);
+        let _=sys::close(server);
+        if let Err(error)=result{let _=sys::close(client);return Err(error);}
+        Ok(client)
     }
     /// Stop the worker; every playback is deadline-bounded, so this is too.
     /// An error means HDA stop was not proved: retain the display.
     pub fn stop(mut self)->sys::Result<()>{
-        sys::channel_write(self.control,&[STOP],&[])?;
+        sys::channel_write(self.control.0,&[STOP],&[])?;
         self.worker.take().unwrap().join()?;
-        sys::close(self.control)?;
+        
         match self.stopped.load(Ordering::Acquire){0=>Ok(()),_=>Err(Error::NoResources)}
     }
 }
@@ -168,11 +185,11 @@ fn run(host:&mut AudioHost,output:&Output,request:Request,memory:Handle,failed:&
 pub fn send_clip(client:Handle,id:u64,data:&[u8])->sys::Result<()>{
     let frames=(data.len()/4)as u32;
     let len=(data.len()as u64).next_multiple_of(4096);
-    let memory=sys::mem_create(len,0)?;
-    let at=sys::vm_map(memory,0,len,0,vm::READ|vm::WRITE)?;
+    let memory=HandleGuard(sys::mem_create(len,0)?);
+    let at=sys::vm_map(memory.0,0,len,0,vm::READ|vm::WRITE)?;
     // SAFETY: fresh private mapping of at least data.len() bytes.
     unsafe{core::ptr::copy_nonoverlapping(data.as_ptr(),at as *mut u8,data.len());}
     sys::vm_unmap(at,len)?;
     let request=Request{op:PLAY,id,deadline:sys::after_ms(2000),frames};
-    sys::channel_write(client,&request.encode(),&[memory])
+    sys::channel_write(client,&request.encode(),&[memory.0])
 }

@@ -47,7 +47,7 @@ fn test(framebuffer:Option<rv_gpu::Framebuffer>,resources:rv_gpu::BootResources)
         let cta=display.audio_start().map_err(|e|{println!("rv-audio-tone: HDMI setup {e}");Error::NoResources})?;
         let sink=hdmi::cta(&cta).map_err(|_|Error::InvalidArgs)?;
         if !sink.pcm48_stereo16{return Err(Error::WrongType);}
-        let data=pcm::audit(AUDIT_FRAMES).ok_or(Error::NoMemory)?;
+        let data=pcm::tone(AUDIT_FRAMES).ok_or(Error::NoMemory)?;
         // The GPU owner retains its configured AFMT throughout prepare,RUN and
         // drain; the sink proof comes from this display's actual CTA block.
         let frames=unsafe{host.prepare_pcm(codec,&group,&route,&sink,&data,sys::after_ms(1000))?};
@@ -59,7 +59,7 @@ fn test(framebuffer:Option<rv_gpu::Framebuffer>,resources:rv_gpu::BootResources)
         let done=unsafe{host.play_observed(sys::after_ms(1500),|at,position,status|timing.sample(at,position,status))?};
         if done!=frames{return Err(Error::InvalidArgs);}
         timing.report(frames*4);
-        println!("rv-audio-tone: finite PCM {done} frames,48000Hz,stereo16,audit signal PASS");
+        println!("rv-audio-tone: finite PCM {done} frames,48000Hz,stereo16,left440/right660 PASS");
         let status=display.audio_status().map_err(|_|Error::NoResources)?;
         println!("rv-audio-tone: completed AFMT {status:?}");
         if status.hdmi&(1<<16|1<<20)!=0{return Err(Error::NoResources);}
