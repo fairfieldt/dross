@@ -28,11 +28,12 @@ class Qemu:
 
     def __init__(self, results, image, bundle, runner=None):
         self.results = results
-        subprocess.run(['ssh', HOST, f'mkdir -p {SCRATCH}'], check=True)
-        subprocess.run(['rsync', '-a', str(image), f'{HOST}:{SCRATCH}/Image'], check=True)
-        subprocess.run(['rsync', '-a', str(bundle), f'{HOST}:{SCRATCH}/bundle'], check=True)
-        command = (f'cd {SCRATCH} && exec timeout 3000 nice {QEMU} -machine virt -cpu sifive-u54 -smp 4 -m 6G -kernel Image '
-                   '-initrd bundle -nographic -monitor none -no-reboot -nic none')
+        self.scratch = f'{SCRATCH}/{results.name}'
+        subprocess.run(['ssh', HOST, f'mkdir -p {self.scratch}'], check=True)
+        subprocess.run(['rsync', '-a', str(image), f'{HOST}:{self.scratch}/Image'], check=True)
+        subprocess.run(['rsync', '-a', str(bundle), f'{HOST}:{self.scratch}/bundle'], check=True)
+        command = (f'exec timeout 3000 nice {QEMU} -machine virt -cpu sifive-u54 -smp 4 -m 6G -kernel {self.scratch}/Image '
+                   f'-initrd {self.scratch}/bundle -nographic -monitor none -no-reboot -nic none')
         self.log = (results / 'play.log').open('wb')
         self.process = subprocess.Popen(['ssh', '-T', HOST, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.text = ''
@@ -54,7 +55,7 @@ class Qemu:
 
     def stop(self):
         self.process.terminate()
-        subprocess.run(['ssh', HOST, f"pkill -f '{QEMU} .*-kernel Image -initrd bundle' ; true"])
+        subprocess.run(['ssh', HOST, f"pkill -f '{QEMU} .*-kernel {self.scratch}/Image' ; rm -rf {self.scratch} ; true"])
 
 
 class Board(Qemu):
@@ -265,10 +266,42 @@ def play(boot, results, renderer, timedemo_seconds, width):
     print('PASS', flush=True)
 
 
+def apps(boot, results):
+    """Each thing the launcher lists starts and shows a window, and CPython answers in a terminal."""
+    c = Checks(boot, results)
+    c.wait_for('native terminal ready', 600)
+    time.sleep(10)
+    def launch(command, program):
+        count = boot.text.count(f'launcher: started {program}')
+        boot.send('h')
+        c.sleep(5)
+        boot.send(f't {command}')
+        c.sleep(3)
+        boot.send('n')
+        c.wait_for(f'launcher: started {program}', 120, count)
+        c.sleep(10)
+    launch('terminal', 'oscar-term')
+    c.sleep(5)
+    c.command('python3 -c "print(6*7, 3**4)" > /dev/console')
+    c.wait_for('42 81', 300)
+    print('python3 answered in a terminal', flush=True)
+    before = c.shot('terminal')
+    for command, program in [('notepad', 'oscar-notepad'), ('scrawl', 'oscar-scrawl'), ('oscar chat', 'oscar-chat-gui'), ('webb3', 'oscar-webb3'),
+                             ('python', 'oscar-python'), ('controls', 'oscar-controls'), ('doom', 'oscar-doom')]:
+        launch(command, program)
+        after = c.shot(program)
+        if different(before, after) < 100:
+            raise SystemExit(f'{program} changed nothing on scanout')
+        before = after
+        print(f'{program} started and drew', flush=True)
+    print('PASS', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('results', type=Path)
     parser.add_argument('--board', action='store_true')
+    parser.add_argument('--apps', action='store_true', help="the launcher's other programs, not Quake's checks")
     parser.add_argument('--image', type=Path, default='target/dross-rv64-rv-desktop.Image')
     parser.add_argument('--bundle', type=Path)
     parser.add_argument('--runner', type=Path, default=Path(__file__).resolve().parents[2] / 'rv64/run-unmatched.py')
@@ -277,6 +310,9 @@ def main():
     bundle = args.bundle or Path('target/rv64-gl') / ('desktop-board-test-bundle' if args.board else 'desktop-test-bundle')
     boot = (Board if args.board else Qemu)(args.results, args.image, bundle, args.runner)
     try:
+        if args.apps:
+            apps(boot, args.results)
+            return
         play(boot, args.results, 'AMD CEDAR' if args.board else 'softpipe', 0 if args.board else 300, 640)
     finally:
         boot.stop()
