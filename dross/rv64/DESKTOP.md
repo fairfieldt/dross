@@ -107,7 +107,13 @@ Known limits:
   gpud's and the preload's call times don't explain them (`batch/w*.log`). They show as the drag rate's spread.
 - A hart's store in fresh memory has stopped for seconds until something woke an idle hart, which stalled
   gpud's startup on about a third of boots. The cause is unknown. Idle harts now wake every 10 ms as a workaround:
-  none in 15 boots against 4 in 11 (`results/rv64-gpu-20261106/stall2/`). The cost in idle power is not measured.
+  none in 15 boots against 4 in 11 (`results/rv64-gpu-20261106/stall2/`). Four later instrumented boots measured
+  about 7,132 additional retired instructions per timer wake across three idle harts, including instrumentation
+  overhead. Power remains unmeasured; idle cycle-counter deltas do not track wall time like the busy observer.
+  The tick does not guarantee a 10 ms scheduling bound: a traced desktop thread waited 70–79 ms runnable
+  with it enabled. The cause of that delay and any relationship to the frozen store remain unknown. Disabling
+  Mesa's submit worker had mixed drag results over two boots each, so no worker option was kept. Measurements:
+  `results/rv64-stall-followup-20261106/FOLLOWUP-20261107.txt`.
 - The display mode is read from EDID once, at boot. With the monitor unplugged from a splitter, it follows
   whatever else answers, and a later monitor may show out of range until the next boot.
 - No Vulkan: Mesa has no Vulkan driver for this GPU.
