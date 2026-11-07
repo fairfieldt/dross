@@ -66,8 +66,9 @@ Known limits:
 
 - Some frames take 100 ms or more with no upload to account for them, and which GL call is slow varies.
   gpud's and the preload's call times don't explain them (`batch/w*.log`). They show as the drag rate's spread.
-- gpud sometimes stalls at startup with a store in fresh memory not finishing until something wakes a hart.
-  Not understood; see `results/rv64-gpu-20261106/stall2/`.
+- A hart's store in fresh memory has stopped for seconds until something woke an idle hart, which stalled
+  gpud's startup on about a third of boots. The cause is unknown. Idle harts now wake every 10 ms as a workaround:
+  none in 15 boots against 4 in 11 (`results/rv64-gpu-20261106/stall2/`). The cost in idle power is not measured.
 - No Vulkan: Mesa has no Vulkan driver for this GPU.
 
 ## Authority and lifetime
