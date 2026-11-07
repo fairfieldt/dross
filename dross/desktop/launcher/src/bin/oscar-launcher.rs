@@ -53,6 +53,7 @@ struct Entry {
 }
 const NETWORK: (&str, &str, u32) = ("network", "net/connect", PROTOCOL_NETWORK);
 const FILES: (&str, &str, u32) = ("files", "files", PROTOCOL_FILES);
+const SOURCE: (&str, &str, u32) = ("files", "source", PROTOCOL_FILES);
 /// The largest program it reads from the disk.
 const MAX_PROGRAM: usize = 256 << 20;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,7 +86,7 @@ const ENTRIES: &[Entry] = &[
         name: m::six,
         size: (900, 640),
         environment: Environment::Native,
-        services: &[FILES],
+        services: &[SOURCE],
         helper: Some("six-run"),
     },
     Entry {
@@ -180,6 +181,7 @@ impl App {
                 .iter()
                 .filter_map(|reach| match reach {
                     Reach::Files => Some(FILES),
+                    Reach::Source => Some(SOURCE),
                     Reach::Network => Some(NETWORK),
                     Reach::Linux => None,
                 })
@@ -217,7 +219,21 @@ impl Desktop<'_> {
         let Some(broker) = &mut self.services else { return Ok(boot) };
         for (name, service, protocol) in &entry.services {
             let until = Deadline::from_now(Duration::from_secs(35));
-            let connection = broker.connect(service, *protocol, ENDPOINT_RIGHTS, until).map_err(|error| {
+            let connection = match broker.connect(service, *protocol, ENDPOINT_RIGHTS, until) {
+                Ok(connection) => {
+                    // Where it is, for what it starts on the Linux side, which goes by paths.
+                    if *service == SOURCE.1
+                        && let Some(path) = self.b.value("source-path")
+                    {
+                        boot = boot.value("files-path", path);
+                    }
+                    Ok(connection)
+                }
+                // A boot image from before there was `source`.
+                Err(_) if *service == SOURCE.1 => broker.connect(FILES.1, *protocol, ENDPOINT_RIGHTS, until),
+                Err(error) => Err(error),
+            };
+            let connection = connection.map_err(|error| {
                 println!("launcher: {service}: {error:?}");
                 Error::NoResources
             })?;

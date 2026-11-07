@@ -421,3 +421,35 @@ fn the_menus_hold_what_the_keys_do() {
     assert!(!world.app.closed);
     assert!(world.ui.dialog_window().is_some());
 }
+
+#[test]
+fn the_title_comes_from_the_catalog() {
+    let mut world = World::sized(900, 640, "en-XA");
+    world.keys("ix<Esc>");
+    let title = world.app.title(world.ui.intl());
+    let title = world.ui.intl().format(&title);
+    assert!(!title.contains("Untitled"), "{title}");
+    assert!(title.contains('*'), "{title}");
+}
+
+#[test]
+fn in_a_right_to_left_language_the_code_still_runs_left_to_right() {
+    let mut world = World::sized(900, 640, "ar-XB");
+    world.open("a.txt", "hello world\nsecond line\n");
+    let view = world.ui.describe().into_iter().find(|info| info.role == Role::TextField).unwrap();
+    // Going right along the view is going along the line, whichever way the window around it runs.
+    let click = |world: &mut World, x: i32| {
+        world.ui.input(Input::Pointer { x, y: view.rect.y + 5, down: false });
+        world.ui.input(Input::Pointer { x, y: view.rect.y + 5, down: true });
+        world.ui.input(Input::Pointer { x, y: view.rect.y + 5, down: false });
+        world.settle();
+        world.cursor().1
+    };
+    let left = click(&mut world, view.rect.x + 60);
+    let right = click(&mut world, view.rect.x + 90);
+    assert!(right > left, "{left} and {right}");
+    world.keys("0l");
+    assert_eq!(world.cursor(), (0, 1));
+    world.keys("wdw");
+    assert_eq!(world.lines()[0], "hello ");
+}

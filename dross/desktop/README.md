@@ -267,7 +267,7 @@ Set `OSCAR_HOST` to the machine's address, or use `--host`. The first ship remem
 | `/root/.oscar/webb3-key` | webb3's device key, readable by root only | Reboot |
 
 A new program needs a line in `oscar/apps.conf` and an entry in `tools/ship.py`, and no new launcher. Its line says what it reaches
-through the broker: `files`, `network`, both as `files,network`, or `-`. A change to the window protocol
+through the broker: `files`, `source` (where code is, for an editor), `network`, `linux` (a helper that starts Linux programs), any of them together as `files,network`, or `-`. A change to the window protocol
 changes `VERSION`: run `--system` for the new one, and the window server and programs change together at the reboot.
 
 A root with Rust on it (`../linux/selfhost`) can build a program on the machine, in the terminal, and ship it to itself:

@@ -428,6 +428,9 @@ fn main(bootstrap: Handle) -> i32 {
         println!("can't start the file thread: {e:?}");
         return 1;
     }
+    if let Some(path) = b.value("files-path") {
+        app.set_files_path(path);
+    }
     let _ = jobs.send(Job::Config);
 
     if let Some(path) = b.value("args") {

@@ -198,6 +198,10 @@ fn the_list_of_programs_says_how_to_start_each() {
     let line = oscar_launcher::app_line("webb3 oscar-webb3 native 800x640 files,network webb3").unwrap();
     assert_eq!(line.reach, [oscar_launcher::Reach::Files, oscar_launcher::Reach::Network]);
     assert_eq!(line.name, "webb3");
+    let six = oscar_launcher::app_line("six oscar-six native 900x640 source,linux Six").unwrap();
+    assert_eq!(six.reach, [oscar_launcher::Reach::Source, oscar_launcher::Reach::Linux]);
+    assert!(oscar_launcher::app_line("six oscar-six native 900x640 source,source Six").is_none());
+    assert!(oscar_launcher::app_line("six oscar-six native 900x640 linus Six").is_none());
     for bad in [
         "",
         "# a comment here native 1x1 - X",

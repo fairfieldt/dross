@@ -392,13 +392,13 @@ impl Six {
     }
 
     /// The window's title now: the file's name, marked if there are unsaved changes.
-    pub fn title(&self) -> Msg {
+    pub fn title(&self, intl: &oscar_intl::Intl) -> Msg {
         let buffer = self.vim.buffer();
         match (self.buffer_name(buffer), buffer.modified()) {
             (None, false) => m::title(),
             (Some(name), false) => m::title_file(name),
             (Some(name), true) => m::title_changed(name),
-            (None, true) => m::title_changed("Untitled"),
+            (None, true) => m::title_changed(intl.format(&m::untitled())),
         }
     }
 
@@ -1068,7 +1068,11 @@ impl Six {
                 if self.build_process == Some(process) {
                     self.build_process = None;
                 }
-                self.hits = project::places_in_output(&text);
+                let mut places = project::places_in_output(&text);
+                for hit in &mut places {
+                    hit.path = self.from_rundir(&hit.path);
+                }
+                self.hits = places;
                 self.hit_at = usize::MAX;
                 let note = match code {
                     Some(0) => m::build_ok(),
@@ -1095,6 +1099,19 @@ impl Six {
         }
     }
 
+    /// A path a Linux program gave, as this program's own directory knows it: programs run in `rundir`, which can be further down.
+    fn from_rundir(&self, path: &str) -> String {
+        let root = self.vim.options.rootdir.trim_end_matches('/');
+        let run = self.vim.options.rundir.trim_end_matches('/');
+        if let Some(inside) = path.strip_prefix('/') {
+            return inside.strip_prefix(root.trim_start_matches('/')).map_or_else(|| String::from(path), |rest| String::from(rest.trim_start_matches('/')));
+        }
+        match run.strip_prefix(root) {
+            Some(below) if below.starts_with('/') => format!("{}/{path}", below.trim_start_matches('/')),
+            _ => String::from(path),
+        }
+    }
+
     fn git_status(&mut self) {
         let argv = ["git", "status", "--porcelain"].map(String::from).to_vec();
         self.helper_start(None, argv, Job::Git { text: String::new() });
@@ -1109,7 +1126,8 @@ impl Six {
             // What's been renamed goes by its new name.
             let path = path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"');
             rows.push(ListRow::item(String::from(path), format!("{} {}", state.trim(), clean::identifier(path))));
-            self.panel_rows.push((String::from(path), 0, 0));
+            let place = self.from_rundir(path);
+            self.panel_rows.push((place, 0, 0));
         }
         ui.update(self.panel_list, |list, cx| list.set_rows(cx, rows));
         if self.panel_rows.is_empty() {
@@ -1204,6 +1222,12 @@ impl Six {
             }
         }
         ui.update(self.panel_list, |list, cx| list.set_rows(cx, rows));
+    }
+
+    /// Where the directory it was given is on the Linux side.
+    pub fn set_files_path(&mut self, path: &str) {
+        self.vim.options.rootdir = String::from(path);
+        self.vim.options.rundir = String::from(path);
     }
 
     /// The driver found every file.
@@ -1637,7 +1661,8 @@ impl Six {
         }
         let (line, column) = (self.vim.cursor().line + 1, self.vim.screen_column());
         ui.update_in_place(self.ruler, |ruler, cx| ruler.set(cx, line, column));
-        let title = ui.intl().format(&self.title());
+        let title = self.title(ui.intl());
+        let title = ui.intl().format(&title);
         if title != self.shown_title {
             self.shown_title = title.clone();
             let _ = ui.set_title(&title);

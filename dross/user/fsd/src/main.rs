@@ -1295,7 +1295,7 @@ fn main(boot: Handle) -> i32 {
     if service.is_some_and(|service| sys::channel_bind(service, ready, 1).is_err()) {
         return 1;
     }
-    let mut native = match native::start(files, b.handle("services"), b.value("files-root").unwrap_or("/"), b.value("programs-root"), !readonly, ready) {
+    let mut native = match native::start(files, b.handle("services"), b.value("files-root").unwrap_or("/"), b.value("programs-root"), b.value("source-root"), !readonly, ready) {
         Ok(native) => native,
         Err(e) => {
             println!("{e}");

@@ -272,7 +272,7 @@ def apps():
     check_past_edge('small-notepad', 'small-menu', 'small-after', (NOTEPAD[0] + 60, NOTEPAD[1] + 160, NOTEPAD[0] + 120, NOTEPAD[1] + 200))
 
 
-def boot_and_type(destination, disk, keys, ready='input ready'):
+def boot_and_type(destination, disk, keys, ready='input ready', memory='2G'):
     """Runs the staged image with this disk, types the keys once the log says `ready`, and returns the log and QEMU's status."""
     esp = destination / 'esp'
     shutil.rmtree(esp, ignore_errors=True)
@@ -290,7 +290,7 @@ def boot_and_type(destination, disk, keys, ready='input ready'):
     with log.open('w') as stream:
         status = subprocess.run(
             ['timeout', os.getenv('TIMEOUT', '260'), 'qemu-system-x86_64', '-machine', 'q35,i8042=off', '-accel', ACCEL,
-             '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', '2G', '-device', 'intel-iommu,intremap=off',
+             '-cpu', 'IvyBridge,+x2apic', '-smp', os.getenv('SMP', '8'), '-m', memory, '-device', 'intel-iommu,intremap=off',
              '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={destination}/vars.fd',
              '-drive', f'format=raw,file=fat:rw:{esp}', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4',
              '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,usb_version=1', '-device', 'usb-mouse,bus=xhci.0',
@@ -1712,6 +1712,131 @@ def six_linux():
     print('six and its helper: ok')
 
 
+def six_source():
+    """What Six is given through the broker: the directory code is in, what it gets where that isn't there, and what it gets from a boot
+    image from before there was one. It's the edit on the disk that says which."""
+    destination = desktop / 'target/ui-six-source'
+    destination.mkdir(parents=True, exist_ok=True)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-six', 'oscar-launcher']]
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in FONTS]
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    template = (here / 'qemu-six-source-init.conf').read_text()
+    both = ' %source-root=/src'
+    rule = 'source:files,'
+    for name, conf, wanted in [
+        ('given', template, 'src'),
+        ('missing', template.replace(both, ' %source-root=/nothing'), 'home'),
+        ('older', template.replace(both, '').replace(rule, ''), 'home'),
+    ]:
+        place = destination / name
+        place.mkdir(exist_ok=True)
+        disk = place / 'disk.img'
+        with tempfile.TemporaryDirectory() as tree:
+            tree = Path(tree)
+            for folder in ['home', 'src']:
+                (tree / folder).mkdir()
+                (tree / folder / 'a.txt').write_bytes(b'one\n')
+            run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
+        init = place / 'init.conf'
+        init.write_text(conf)
+        run(sys.executable, dross / 'stage-image.py', '--out', place, '--init-conf', init, '--rootfs', rootfs,
+            '--features', 'unix', *[f'--module={module}={path}' for module, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+        keys = ['pause', 'pause'] + typed_keys(':e a.txt\n') + ['pause', 'pause'] + typed_keys('Atwo') + ['esc'] + typed_keys(':w\n') + ['pause', 'pause', 'shot-saved']
+        log, status = boot_and_type(place, disk, keys, ready='started oscar-six')
+        text = log.read_text(errors='replace')
+        cat = lambda path: subprocess.run([debugfs, '-R', f'cat /{path}/a.txt', str(disk)], capture_output=True).stdout
+        other = 'home' if wanted == 'src' else 'src'
+        print(name, repr(cat(wanted)), repr(cat(other)))
+        if cat(wanted) != b'onetwo\n' or cat(other) != b'one\n':
+            raise SystemExit(f'{name}: {wanted}/a.txt holds {cat(wanted)!r} and {other}/a.txt {cat(other)!r}; see {log}')
+        if 'panic' in text:
+            raise SystemExit(f'{name}: a panic; see {log}')
+    print('what six reaches: ok')
+
+
+def six_real():
+    """Six with what it's for, on a root on disk: real Git, Cargo and rust-analyzer, all Linux programs, on a small project. Needs what
+    linux/selfhost/run-test.sh needs, and rust-analyzer for musl, unpacked, in SIX_ANALYZER."""
+    if ACCEL != 'kvm':
+        raise SystemExit('this needs KVM')
+    destination = desktop / 'target/ui-six-real'
+    destination.mkdir(parents=True, exist_ok=True)
+    environment = {**os.environ, 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER': 'rust-lld',
+                   'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS': '-C link-self-contained=yes'}
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '--release', '--target', 'x86_64-unknown-linux-musl',
+        '-p', 'six-run', '--features', 'app', env=environment)
+    run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', 'oscar-six', '--features', 'app',
+        '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    run('cargo', 'build', '-p', 'fsd', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    for package in ['oscar-desktop-native', 'oscar-launcher']:
+        run('cargo', 'build', '--manifest-path', desktop / 'Cargo.toml', '-p', package, '--features', 'native',
+            '--bins', '--release', '--target', 'x86_64-unknown-none', cwd=dross)
+    native = desktop / 'target/x86_64-unknown-none/release'
+    musl = desktop / 'target/x86_64-unknown-linux-musl/release'
+    modules = [(n, native / n) for n in ['oscar-windowd', 'oscar-session', 'oscar-six', 'oscar-launcher']]
+    modules.append(('six-run', musl / 'six-run'))
+    modules.append(('fsd', dross / 'target/x86_64-unknown-none/release/fsd'))
+    modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
+    unix = Path(os.environ['OSCAR_UNIX_MODULES'])
+    selfhosted = dross / 'target/selfhost'
+    analyzer = Path(os.environ['SIX_ANALYZER'])
+    disk = destination / 'disk.img'
+    source = b'fn main() {\n    let x = ;\n    println!("{x}");\n}\n'
+    with tempfile.TemporaryDirectory() as tree:
+        tree = Path(tree)
+        project = tree / 'src/hello'
+        (project / 'src').mkdir(parents=True)
+        (tree / 'tmp').mkdir()
+        (tree / 'usr/local/bin').mkdir(parents=True)
+        shutil.copy2(analyzer, tree / 'usr/local/bin/rust-analyzer')
+        (project / 'Cargo.toml').write_text('[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n')
+        (project / 'src/main.rs').write_text('fn main() {}\n')
+        (project / 'notes.txt').write_text('notes\n')
+        for words in (['init', '-q', '.'], ['add', '.'], ['-c', 'user.name=six', '-c', 'user.email=six@example.com', 'commit', '-qm', 'first']):
+            run('git', *words, cwd=project)
+        (project / 'src/main.rs').write_bytes(source)
+        (project / 'new.txt').write_text('new\n')
+        run(sys.executable, dross / 'linux/mkroot.py', disk, os.getenv('ROOT_MIB', '8192'), unix / 'rootfs.tar',
+            selfhosted / 'rust.tar', selfhosted / 'alpine-cc.tar', tree, stdout=subprocess.DEVNULL)
+    rootfs = destination / 'empty.tar'
+    with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
+        pass
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-six-real-init.conf', '--rootfs', rootfs,
+        '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
+    keys = ['pause', 'pause'] + typed_keys(':set rootdir=/src\n') + typed_keys(':set rundir=/src/hello\n') + typed_keys(':e hello/src/main.rs\n') + ['pause', 'pause', 'shot-opened']
+    keys += typed_keys(':Git\n') + ['pause'] * 12 + ['shot-git', 'ret', 'pause', 'pause', 'shot-git-open']
+    # A real build fails, and a place in what it says is where `:cn` goes. A good build ends well.
+    keys += typed_keys(":!cargo build\n") + ['pause'] * 40 + ['shot-build']
+    keys += typed_keys(':cn\n') + ['pause', 'pause', 'shot-placed']
+    # The language server takes the same mistake from the file itself, and goes on hearing what's typed.
+    keys += typed_keys(':cclose\n') + typed_keys(':set lsp\n') + typed_keys('Oa') + ['esc'] + ['pause'] * 180 + ['shot-marked']
+    keys += typed_keys(':Problems\n') + ['pause', 'pause', 'shot-problems', 'esc']
+    keys += typed_keys(':cclose\n') + typed_keys('ddjf;i1') + ['esc'] + typed_keys(':w\n') + ['pause'] * 60 + ['shot-fixed']
+    keys += typed_keys(":!cargo run\n") + ['pause'] * 40 + ['shot-ran']
+    log, status = boot_and_type(destination, disk, keys, ready='started oscar-six', memory=os.getenv('MEM', '8G'))
+    for name in ['windows', 'opened', 'git', 'git-open', 'build', 'placed', 'marked', 'problems', 'fixed', 'ran', 'typed']:
+        if (destination / f'{name}.ppm').exists():
+            to_png(destination / f'{name}.ppm', destination / f'{name}.png')
+    text = log.read_text(errors='replace')
+    for line in text.splitlines():
+        if 'launcher:' in line or 'oscar-six' in line or 'six-run' in line or 'panic' in line:
+            print(line[:170])
+    debugfs = '/opt/homebrew/opt/e2fsprogs/sbin/debugfs' if Path('/opt/homebrew/opt/e2fsprogs/sbin/debugfs').exists() else 'debugfs'
+    print('main.rs', repr(subprocess.run([debugfs, '-R', 'cat /src/hello/src/main.rs', str(disk)], capture_output=True).stdout))
+    print('see', destination)
+
+
 def six_cost():
     """What a key costs in Six, in its native build: oscar-six-cost prints it. Compare with the host's `six_cost` example."""
     destination = desktop / 'target/ui-six-cost'
@@ -1798,6 +1923,10 @@ def main():
         return keyboard()
     if '--six' in sys.argv:
         return six()
+    if '--six-source' in sys.argv:
+        return six_source()
+    if '--six-real' in sys.argv:
+        return six_real()
     if '--six-cost' in sys.argv:
         return six_cost()
     if '--six-linux' in sys.argv:

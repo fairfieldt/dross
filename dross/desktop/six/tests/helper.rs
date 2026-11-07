@@ -39,6 +39,31 @@ fn a_build_runs_in_the_terminal_and_its_places_go_where_they_say() {
 }
 
 #[test]
+fn a_build_further_down_than_the_directory_given_still_finds_its_places() {
+    let mut world = World::new();
+    world.disk.insert(String::from("project/src/a.rs"), b"one\ntwo\n".to_vec());
+    world.keys(":set rootdir=/code<CR>:set rundir=/code/project<CR>:make<CR>");
+    let (process, ..) = started(&world).unwrap();
+    told(&mut world, Tell::Output { process, error: false, bytes: b"error: oh\n --> src/a.rs:2:1\nerror: and\n --> /code/project/src/a.rs:1:2\n".to_vec() });
+    told(&mut world, Tell::Exit { process, code: 1 });
+    world.keys(":cn<CR>");
+    assert_eq!(world.app.vim.buffer().path.as_deref(), Some("project/src/a.rs"));
+    assert_eq!(world.cursor(), (1, 0));
+    world.keys(":cn<CR>");
+    assert_eq!(world.cursor(), (0, 1));
+    // Git says the same way.
+    world.disk.insert(String::from("project/two.txt"), b"two\n".to_vec());
+    world.keys(":Git<CR>");
+    let (process, ..) = started(&world).unwrap();
+    told(&mut world, Tell::Output { process, error: false, bytes: b" M two.txt\n".to_vec() });
+    told(&mut world, Tell::Exit { process, code: 0 });
+    let list = world.ui.find(Role::List, "Results").unwrap();
+    world.ui.invoke(list.id, oscar_ui::Action::ActivateRow(0));
+    world.settle();
+    assert_eq!(world.app.vim.buffer().path.as_deref(), Some("project/two.txt"));
+}
+
+#[test]
 fn a_program_that_cant_start_says_so() {
     let mut world = World::new();
     world.keys(":!nothing<CR>");

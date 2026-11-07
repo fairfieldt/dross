@@ -72,13 +72,15 @@ found, `:make` and `:!` in the terminal under the code, `:cclose` to hide that, 
 startofline gdefault joinspaces tildeop scrolloff`, with their usual short names, and `makeprg`, `rundir` (where Linux programs run), `rootdir` (the Linux path of
 the directory the program is given) and `lsp` (start `rust-analyzer` for Rust files).
 
-`.config/six/config.toml`, under the directory the program is given, sets the same names at each start:
+On indite, Six is given `/src`, where code is, rather than the `/home` that Notepad and Scrawl get. `%source-root` in `oscar/boot-indite.conf` and `%source-path` in
+`oscar/desktop-indite.conf` say where. A file outside that directory can't be opened from Six. `.config/six/config.toml`, under the directory it's given, sets the same names as `:set` at
+each start:
 
 ```toml
 tabstop = 2
 expandtab = false
 makeprg = "cargo test"
-rundir = "/home/me/project"
+rundir = "/src/dross"
 lsp = true
 ```
 
