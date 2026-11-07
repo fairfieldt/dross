@@ -87,7 +87,8 @@ native PROGRAM @files=files
 `dross_rt::protocol::filesystem` is the client. A directory reaches only what is below it. A path is relative, with no
 `..`, and fails if any part of it is a symbolic link, whether or not the link stays inside. `open_directory` gives a
 capability for a directory below, which can drop writing and can't regain it, to hand to another program. A file
-capability opened to read can't write. `linux/rwfs/native-files-test.py` checks all of this, and the disk from outside.
+capability opened to read can't write. `set_permissions` sets a regular file's low nine mode bits, so that a program saving through a
+temporary file can keep the execute bit. `linux/rwfs/native-files-test.py` checks all of this, and the disk from outside.
 
 ## Current operations and limits
 

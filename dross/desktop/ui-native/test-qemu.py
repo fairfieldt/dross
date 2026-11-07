@@ -1681,10 +1681,10 @@ def six_linux():
         run(sys.executable, dross / 'linux/mkroot.py', disk, 32, tree, stdout=subprocess.DEVNULL)
     run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-six-linux-init.conf', '--rootfs', rootfs,
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
-    keys = ['pause', 'pause'] + typed_keys(':e main.rs\n') + ['pause', 'pause']
-    # Runs in the terminal, and the place it prints is where `:cn` goes: the 2 in column 9 of line 2 stands for a build's error.
-    keys += typed_keys(":!echo 'error: oh'; echo '--> main.rs:2:9'\n") + ['pause', 'pause', 'pause', 'pause', 'shot-output']
-    keys += ['ctrl-tab', 'pause'] + typed_keys(':cn\n') + ['pause', 'pause'] + typed_keys('r2') + typed_keys(':w\n') + ['pause', 'pause', 'shot-placed']
+    keys = ['pause', 'pause'] + typed_keys(':set rundir=/\n') + typed_keys(':e main.rs\n') + ['pause', 'pause']
+    # Runs in the terminal, and the place it prints is where `:cn` goes: column 13 of line 2 stands for a build's error.
+    keys += typed_keys(":!echo 'error: oh'; echo '--> main.rs:2:13'\n") + ['pause', 'pause', 'pause', 'pause', 'shot-output']
+    keys += typed_keys(':cn\n') + ['pause', 'pause'] + typed_keys('r2') + typed_keys(':w\n') + ['pause', 'pause', 'shot-placed']
     # A Git status names what changed, and Enter on one opens it.
     keys += typed_keys(':Git\n') + ['pause', 'pause', 'pause', 'pause', 'shot-git', 'ret', 'pause', 'pause', 'shot-git-open'] + typed_keys('Atwo') + ['esc'] + typed_keys(':w\n') + ['pause', 'pause']
     # With the language server on, what it says shows at the line and in its list.
@@ -1733,7 +1733,7 @@ def six_cost():
     for line in text.splitlines():
         if 'oscar-six-cost' in line or 'all checks' in line or 'panic' in line:
             print(line[:170])
-    if 'init: all checks passed' not in text:
+    if 'oscar-six-cost exited with Ok(0)' not in text:
         raise SystemExit(f'failed: QEMU status {status}; see {log}')
 
 
