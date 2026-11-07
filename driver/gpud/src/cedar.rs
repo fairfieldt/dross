@@ -38,6 +38,8 @@ const WINDOW_BYTES: usize = 256 << 10;
 const MAX_IB_DW: u32 = 16 << 10;
 /// Well under amdgpu's 2 s lockup timeout, per AGENTS.md.
 const FENCE_BOUND: Duration = Duration::from_millis(1500);
+const FLIP_LATE: Duration = Duration::from_millis(50);
+const FLIP_BOUND: Duration = Duration::from_millis(1500);
 const GFX: usize = 0;
 const DMA: usize = 1;
 
@@ -641,13 +643,20 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
 /// Point CRTC0 at a surface and wait for the vblank that latches it. Each flip
 /// is one register write; the wait sleeps, within two frames at any mode here.
 fn flip(device: &Device, address: u64) -> i32 {
+    let start = Instant::now();
     device.engine.lock().unwrap().flip_start(address);
-    let deadline = Instant::now() + Duration::from_millis(50);
     loop {
         if !device.engine.lock().unwrap().flip_pending() {
+            // The engine lock is shared with every client's submissions, so this can run long on a busy system.
+            if start.elapsed() > FLIP_LATE {
+                eprintln!("[cedar] flip took {} ms", start.elapsed().as_millis());
+            }
             return 0;
         }
-        if Instant::now() >= deadline {
+        // Inside the compositor's 2 s bound on this request. Late isn't failure: only a stalled GPU or a flip
+        // that never latches is.
+        if start.elapsed() >= FLIP_BOUND {
+            eprintln!("[cedar] flip not latched after {} ms", start.elapsed().as_millis());
             return -110;
         }
         std::thread::sleep(Duration::from_micros(500));
