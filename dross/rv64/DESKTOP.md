@@ -24,8 +24,11 @@ is supplied by the shared native USB engine; keep devices attached at boot.
 
 The QEMU runs use an 800×600 RAM framebuffer and terminate after acceptance
 checks. They do not exercise a physical GPU. On the Unmatched, the display is
-the card's EDID-selected 1600×1200 surface. First-frame acknowledgement and
-live serial input are validated on the physical board.
+the card's EDID-selected surface, 1600×1200 on the tested monitor. With no
+monitor, or one whose preferred mode it can't drive, it uses 1024×768 at 60 Hz.
+There is no hotplug, so a monitor connected later keeps that mode until a reboot.
+First-frame acknowledgement and live serial input are validated on the physical
+board.
 
 ## Authority and lifetime
 

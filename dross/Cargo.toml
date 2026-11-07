@@ -2,7 +2,7 @@
 # the native SBI payload; aarch64/build.sh the QEMU virt image. Library crates
 # also build and test on the host.
 [workspace]
-members = ["user/rv-desktop", "user/rv-gpu", "user/rv-smoke", "bootinfo", "abi", "acpi", "acpi-runtime", "pmm", "boot", "kernel", "user/rt", "user/unixd", "user/personality-test", "user/init", "user/filetest", "user/selftest", "user/pcid", "user/edutest", "user/usbd", "user/fsd", "user/audiod", "user/serviced", "user/platform-smoke", "user/usb-nettest", "user/deck-watchdog", "user/deck-power", "user/acpid", "user/deck-input", "user/usb-pmcheck", "user/gpu-pmcheck", "user/system-pmcheck", "user/deck-park", "user/deck-hdacheck", "user/deck-acpcheck", "user/deck-spcheck", "user/deck-acp-controlcheck", "user/rv-audio", "user/rv-net-stack", "user/rv-usb-fs", "user/rv-board", "user/rv-storage", "user/rv-net", "user/virtiod", "user/dma-memory", "user/dwc3d", "user/ufsd"]
+members = ["user/rv-desktop", "user/rv-gpu", "user/rv-smoke", "bootinfo", "abi", "acpi", "acpi-runtime", "pmm", "boot", "kernel", "user/rt", "user/unixd", "user/personality-test", "user/init", "user/filetest", "user/selftest", "user/pcid", "user/edutest", "user/usbd", "user/fsd", "user/audiod", "user/serviced", "user/platform-smoke", "user/usb-nettest", "user/deck-watchdog", "user/deck-power", "user/acpid", "user/deck-input", "user/usb-pmcheck", "user/gpu-pmcheck", "user/system-pmcheck", "user/deck-park", "user/deck-hdacheck", "user/deck-acpcheck", "user/deck-spcheck", "user/deck-acp-controlcheck", "user/rv-audio", "user/rv-net-stack", "user/rv-usb-fs", "user/rv-board", "user/rv-storage", "user/rv-net", "user/virtiod", "user/dma-memory", "user/dwc3d", "user/ufsd", "user/nvmed", "user/rv-nvme"]
 resolver = "2"
 
 [profile.dev]

@@ -1,0 +1,24 @@
+--- a/drivers/net/macb.c
++++ b/drivers/net/macb.c
+@@ -691,6 +691,13 @@ static int macb_phy_init(struct udevice *dev, const char *name)
+ 			return -ENODEV;
+ 		}
+ 
++		/*
++		 * Keep a link that's already up: resetting the PHY renegotiates it,
++		 * about 3 s for every network command. BMSR latches a lost link, so
++		 * it's the second read that gives the current state.
++		 */
++		macb_mdio_read(macb, macb->phy_addr, MII_BMSR);
++		if (!(macb_mdio_read(macb, macb->phy_addr, MII_BMSR) & BMSR_LSTATUS)) {
+ #ifdef CONFIG_PHYLIB
+ 		macb->phydev = phy_connect(macb->bus, macb->phy_addr, dev,
+ 				     macb->phy_interface);
+@@ -701,6 +708,7 @@ static int macb_phy_init(struct udevice *dev, const char *name)
+ 
+ 		phy_config(macb->phydev);
+ #endif
++		}
+ 
+ 		status = macb_mdio_read(macb, macb->phy_addr, MII_BMSR);
+ 		if (!(status & BMSR_LSTATUS)) {

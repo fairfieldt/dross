@@ -187,7 +187,7 @@ def stage(args, mesa, target):
         for name in FW_NAMES:
             tar.add(args.firmware / f'vangogh_{name}.bin', arcname=f'lib/firmware/amdgpu/vangogh_{name}.bin')
         tar.add(ROOT.parent / 'driver/platform/tests/data/steamdeck-lcd-discovery.bin', arcname='discovery.bin')
-        for name in ['oscar-vkcheck', 'oscar-vkshare', 'oscar-dpmcheck']:
+        for name in ['oscar-vkcheck', 'oscar-vkshare', 'oscar-raycheck', 'oscar-dpmcheck']:
             tar.add(gpu / name, arcname=f'usr/bin/{name}')
         tar.add(OUT / 'client/libgpud_drm.so', arcname='usr/lib/libgpud_drm.so')
         tar.add(OUT / 'client/drminfo', arcname='usr/bin/drminfo')
@@ -241,6 +241,7 @@ def stage(args, mesa, target):
         'sleep 1500',
         f'check busybox 0 env {environment} /usr/bin/oscar-vkcheck --bus 4',
         f'check busybox 0 env {environment} /usr/bin/oscar-vkshare --bus 4',
+        f'check busybox 0 env {environment} /usr/bin/oscar-raycheck --bus 4',
     ]
     if args.check:
         for fixture in ['oscar-scanoutcheck', 'oscar-windowpowercheck']:

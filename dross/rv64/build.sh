@@ -34,6 +34,17 @@ case "$program" in
         export DROSS_RV_FILE_PROBE="$PWD/target/riscv64gc-unknown-none-elf/release/rv-file-probe"
         : "${DROSS_RV_FIXTURE:?set DROSS_RV_FIXTURE to a disposable 16 MiB ext4 image}"
         ;;
+    rv-nvme)
+        # DROSS_RV_NVME_MODE picks the check; the default only reads. Only read-only may run on the board.
+        image=target/dross-rv64-rv-nvme${DROSS_RV_NVME_MODE:+-$DROSS_RV_NVME_MODE}.Image
+        cargo build --release --target riscv64gc-unknown-none-elf --config profile.release.debug=0 -p fsd --bin fsd
+        cargo build --release --target riscv64gc-unknown-none-elf --config profile.release.debug=0 -p nvmed --features native --bin nvmed --bin nvme-check
+        for module in nvmed:DROSS_RV_NVMED nvme-check:DROSS_RV_NVME_CHECK fsd:DROSS_RV_FSD; do
+            compact_module="$PWD/target/rv64-modules/${module%%:*}.elf"
+            python3 rv64/module.py "target/riscv64gc-unknown-none-elf/release/${module%%:*}" "$compact_module"
+            export "${module##*:}=$compact_module"
+        done
+        ;;
     rv-net-stack)
         image=target/dross-rv64-rv-net-stack.Image
         cargo build --release --target riscv64gc-unknown-none-elf --config profile.release.debug=0 -p rv-net --features native --bin rv-net
@@ -61,7 +72,7 @@ case "$program" in
         export DROSS_RV_WINDOWD="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/oscar-windowd"
         export DROSS_RV_TRASH="$PWD/desktop/target/riscv64gc-unknown-none-elf/release/trash"
         ;;
-    *) echo 'usage: build.sh [rv-smoke|rv-unix|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-net|rv-storage|rv-board|rv-audio|rv-audio-tone|rv-usb-fs|rv-net-stack]' >&2; exit 2 ;;
+    *) echo 'usage: build.sh [rv-smoke|rv-unix|rv-gpu|rv-desktop|rv-usb|rv-usb-storage|rv-net|rv-storage|rv-board|rv-audio|rv-audio-tone|rv-usb-fs|rv-net-stack|rv-nvme]' >&2; exit 2 ;;
 esac
 package=$program
 case "$program" in rv-usb|rv-usb-storage) package=rv-gpu ;; rv-audio-tone) package=rv-audio ;; esac
