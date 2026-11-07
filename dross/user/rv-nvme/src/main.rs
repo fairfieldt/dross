@@ -29,7 +29,9 @@ const FIXTURE_BYTES: &str = env!("DROSS_RV_NVME_FIXTURE_BYTES");
 const MODE: &str = env!("DROSS_RV_NVME_MODE");
 /// The one real drive whose owner has said it may be erased: the Intel 600p in the Unmatched's M.2 slot.
 const ERASABLE: u32 = 0xf1a5_8086;
-const ACCOUNT_BYTES: u64 = 256 << 20;
+/// `files-speed` peaks at 323 MiB: fsd's caches and write queue, and two copies of its 32 MiB file:
+/// results/rv64-files-speed-20261106/speed-budget512.log.
+const ACCOUNT_BYTES: u64 = 512 << 20;
 const RUN_MS: u64 = 900_000;
 const RECLAIM_MS: u64 = 5_000;
 enum Config {
