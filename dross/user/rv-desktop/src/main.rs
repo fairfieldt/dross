@@ -231,27 +231,40 @@ impl Display {
         dross_rt::io::device_fence();
         found
     }
-    /// What scanout holds, as hex: a pixel in each `step`, one log line per row so that nothing else in the log breaks a picture.
-    fn print_shot(&self) {
-        let step = if self.physical { 6 } else { 3 };
+    /// What scanout holds, as hex: a pixel in each `step`, one log line per row so that nothing else in the log breaks
+    /// a row. Copied before any of it is printed, as a row takes the UART about 70 ms and the compositor goes on flipping.
+    fn print_pixels(&self, label: &str, x: u32, y: u32, width: u32, height: u32, step: u32) {
         // The surface on screen: the GL compositor flips between two.
         let base = match (&self._gpu, self.second) {
             (Some(gpu), Some(second)) if gpu.showing_second_surface() => second,
             _ => self.at,
         };
+        let width = width.min(self.width.saturating_sub(x));
+        let height = height.min(self.height.saturating_sub(y));
+        let (columns, rows) = (width / step, height / step);
+        let mut pixels = vec![0u32; columns as usize * rows as usize];
         dross_rt::io::device_fence();
-        println!("shot {} {}", self.width / step, self.height / step);
-        for y in (0..self.height / step).map(|row| row * step) {
-            let mut line = String::with_capacity(self.width as usize / 2 + 8);
-            for x in (0..self.width / step).map(|column| column * step) {
-                let pixel = unsafe { ((base + (y as u64 * self.pitch as u64 + x as u64) * 4) as *const u32).read_volatile() };
+        for row in 0..rows {
+            for column in 0..columns {
+                let at = (y + row * step) as u64 * self.pitch as u64 + (x + column * step) as u64;
+                pixels[(row * columns + column) as usize] = unsafe { ((base + at * 4) as *const u32).read_volatile() };
+            }
+        }
+        dross_rt::io::device_fence();
+        println!("{label} {columns} {rows}");
+        for row in pixels.chunks(columns.max(1) as usize) {
+            let mut line = String::with_capacity(row.len() * 3);
+            for pixel in row {
                 for digit in [pixel >> 20 & 15, pixel >> 12 & 15, pixel >> 4 & 15] {
                     line.push(char::from_digit(digit, 16).unwrap());
                 }
             }
             println!("row {line}");
         }
-        dross_rt::io::device_fence();
+    }
+    fn print_shot(&self) {
+        let step = if self.physical { 6 } else { 3 };
+        self.print_pixels("shot", 0, 0, self.width, self.height, step);
     }
     fn wait_color(&self, color: u32) {
         let end = sys::after_ms(FRAME_BOUND_MS);
@@ -903,7 +916,8 @@ impl Network {
 }
 /// With a `seat-test` module, the serial console is a seat for a check with no keyboard or mouse, a line for each thing a seat
 /// sends. `d USAGE` presses a key by USB usage, in hex, and `u USAGE` lets go; `h` is the launcher's hot key; `t TEXT` types;
-/// `n` is Enter; `p X Y DOWN` moves the pointer; `r` presses the other button; `w DELTA` turns the wheel; `s` logs scanout.
+/// `n` is Enter; `p X Y DOWN` moves the pointer; `r` presses the other button; `w DELTA` turns the wheel; `s` logs scanout;
+/// `c X Y WIDTH HEIGHT` logs a part of it, every pixel.
 struct SeatLines(String);
 impl SeatLines {
     /// As usbd's seat: the key for the desktop, and the whole keyboard for programs that read it, such as games.
@@ -947,6 +961,11 @@ impl SeatLines {
                 }
             }
             "s" => display.print_shot(),
+            "c" => {
+                if let (Some(x), Some(y), Some(width), Some(height)) = (numbers.next(), numbers.next(), numbers.next(), numbers.next()) {
+                    display.print_pixels("crop", x as u32, y as u32, width as u32, height as u32, 1);
+                }
+            }
             _ => {}
         }
     }

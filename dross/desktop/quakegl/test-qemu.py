@@ -135,22 +135,30 @@ class Checks:
         # Held across frames: the window server keeps only the newest keyboard state, so a press and release together are neither.
         self.key(ENTER, 2)
 
-    def shot(self, name):
-        """Scanout: saved as a picture, and returned as its rows."""
-        count = self.play.text.count('shot ')
-        self.play.send('s')
-        self.wait_for('shot ', 60, count)
-        start = self.play.text.rindex('shot ')
-        width, height = map(int, re.match(r'shot (\d+) (\d+)', self.play.text[start:]).groups())
+    def pixels(self, command, label, name):
+        count = self.play.text.count(f'{label} ')
+        self.play.send(command)
+        self.wait_for(f'{label} ', 60, count)
+        start = self.play.text.rindex(f'{label} ')
+        width, height = map(int, re.match(rf'{label} (\d+) (\d+)', self.play.text[start:]).groups())
         end = time.monotonic() + 120
         while time.monotonic() < end:
-            rows = re.findall(r'row ([0-9a-f]+)', self.play.text[start:])
+            # A whole row only: the last may still be arriving.
+            rows = re.findall(rf'row ([0-9a-f]{{{width * 3}}})\r?\n', self.play.text[start:])
             if len(rows) >= height:
                 break
             time.sleep(1)
         rows = rows[:height]
         png(self.results / f'{name}.png', width, rows)
         return rows
+
+    def shot(self, name):
+        """Scanout: saved as a picture, and returned as its rows."""
+        return self.pixels('s', 'shot', name)
+
+    def crop(self, name, x, y, width, height):
+        """A part of scanout, every pixel, for text a shot is too coarse to show."""
+        return self.pixels(f'c {x} {y} {width} {height}', 'crop', name)
 
     def console(self):
         self.key(GRAVE, 2)
