@@ -640,13 +640,63 @@ fn serve_present(device: Arc<Device>, channel: Handle, staging_gpu: u64, staging
     }
 }
 
+/// Trace only, not for main: where scanout was when flips latched, and whether a surface changed after its flip was asked for.
+#[derive(Default)]
+struct FlipTrace {
+    flips: u64,
+    sampled: u64,
+    lines: BTreeMap<u32, u32>,
+    rows_read: u64,
+    rows_changed: u64,
+    windows: HashMap<u64, u64>,
+}
+static FLIP_TRACE: Mutex<Option<FlipTrace>> = Mutex::new(None);
+const TRACE_ROW_BYTES: usize = 4096;
+/// A page of the surface's middle, 600 rows of 6400 bytes down.
+fn trace_row(device: &Device, trace: &mut FlipTrace, address: u64) -> Vec<u32> {
+    let offset = (address - device.vram_gpu + 600 * 6400) & !4095;
+    let at = *trace.windows.entry(offset).or_insert_with(|| {
+        let memory = sys::mem_physical(device.vram_resource, device.vram_cpu + offset, TRACE_ROW_BYTES as u64).unwrap();
+        map(memory, TRACE_ROW_BYTES as u64).unwrap()
+    }) as *const u32;
+    // SAFETY: a mapping of one page of the scanout surface, kept for the life of the process.
+    (0..TRACE_ROW_BYTES / 4).map(|i| unsafe { at.add(i).read_volatile() }).collect()
+}
+
 /// Point CRTC0 at a surface and wait for the vblank that latches it. Each flip
 /// is one register write; the wait sleeps, within two frames at any mode here.
 fn flip(device: &Device, address: u64) -> i32 {
     let start = Instant::now();
+    let (sample, check) = {
+        let mut trace = FLIP_TRACE.lock().unwrap();
+        let trace = trace.get_or_insert_with(FlipTrace::default);
+        trace.flips += 1;
+        (trace.flips % 8 == 0, (trace.flips % 30 == 0).then(|| trace_row(device, trace, address)))
+    };
     device.engine.lock().unwrap().flip_start(address);
     loop {
-        if !device.engine.lock().unwrap().flip_pending() {
+        let (pending, position) = {
+            let mut engine = device.engine.lock().unwrap();
+            (engine.flip_pending(), engine.crtc_position())
+        };
+        if !pending {
+            let mut trace = FLIP_TRACE.lock().unwrap();
+            let trace = trace.as_mut().unwrap();
+            if let Some(row) = check {
+                trace.rows_read += 1;
+                trace.rows_changed += u64::from(row != trace_row(device, trace, address));
+            }
+            if sample {
+                trace.sampled += 1;
+                *trace.lines.entry((position.0 & 0x1fff) / 25 * 25).or_default() += 1;
+                if trace.sampled % 240 == 0 {
+                    eprintln!(
+                        "[cedar] flip trace: {} flips, {} sampled, position {:#x} blank {:#x}, lines at latch {:?}, rows changed after flip {} of {}",
+                        trace.flips, trace.sampled, position.0, position.1, trace.lines, trace.rows_changed, trace.rows_read
+                    );
+                }
+            }
+            drop(trace);
             // The engine lock is shared with every client's submissions, so this can run long on a busy system.
             if start.elapsed() > FLIP_LATE {
                 eprintln!("[cedar] flip took {} ms", start.elapsed().as_millis());
@@ -659,7 +709,10 @@ fn flip(device: &Device, address: u64) -> i32 {
             eprintln!("[cedar] flip not latched after {} ms", start.elapsed().as_millis());
             return -110;
         }
-        std::thread::sleep(Duration::from_micros(500));
+        // One flip in eight polls without sleeping, so its position is where it latched, not up to 37 lines later.
+        if !sample {
+            std::thread::sleep(Duration::from_micros(500));
+        }
     }
 }
 

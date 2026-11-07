@@ -614,6 +614,14 @@ impl Framebuffer {
     }
     pub fn clock_sampler(&self)->ClockSampler {self.clocks.clone()}
     /// Whether scanout is on the second surface, for a check reading what's on screen.
+    /// Trace only: the clocks in kHz, engine then memory.
+    pub fn clocks_khz(&self)->Option<(u64,u64)> {
+        self.clocks.sample().ok().map(|c| (c.engine_10khz as u64*10,c.memory_10khz as u64*10))
+    }
+    /// Trace only: the display's memory arbitration and update registers, as they stand.
+    pub fn display_registers(&self)->[(u32,u32);11] {
+        [0x6b0c,0x6b18,0x6b1c,0xbf0,0xbf4,0x6ef8,0x6848,0x6e34,0x6e90,0x2004,0x6e70].map(|r| (r,self.acceleration.mmio().read(r)))
+    }
     pub fn showing_second_surface(&self)->bool {
         self.acceleration.mmio().read(0x6810)==(self.gpu_base+(32<<20)+self.bytes()) as u32
     }

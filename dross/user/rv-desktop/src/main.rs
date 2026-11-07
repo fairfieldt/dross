@@ -541,6 +541,9 @@ fn desktop(gpu: Option<rv_gpu::Framebuffer>, resources: rv_gpu::BootResources) -
             )
         });
         println!("rv-desktop: native terminal ready; serial input enabled, Ctrl-D stops");
+        if let Some(gpu) = display._gpu.as_ref() {
+            println!("rv-desktop: display registers {:x?}, clocks {:?}", gpu.display_registers(), gpu.clocks_khz());
+        }
         let sound = display.audio.as_ref().and_then(|audio| audio.connect().ok());
         let mut sounding = false;
         run_gl_check(&display, resources.platform, gl_window);

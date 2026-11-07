@@ -399,6 +399,10 @@ impl<I: Io> Engine<I> {
         io.write(GRPH_PRIMARY_SURFACE_ADDRESS, address as u32);
         io.read(GRPH_PRIMARY_SURFACE_ADDRESS);
     }
+    /// Trace only: where scanout is, and where its vertical blank starts and ends.
+    pub fn crtc_position(&mut self) -> (u32, u32) {
+        (self._io.read(0x6e90), self._io.read(0x6e34))
+    }
     pub fn flip_pending(&mut self) -> bool {
         self._io.read(GRPH_UPDATE) & GRPH_SURFACE_UPDATE_PENDING != 0
     }
