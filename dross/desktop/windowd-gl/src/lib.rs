@@ -177,7 +177,7 @@ fn program(fragment: &str) -> Result<Program, String> {
 }
 struct Texture {
     id: c_uint,
-    generation: u64,
+    generation: Option<u64>,
     used: bool,
 }
 const ATLAS_FIRST: u32 = 32;
@@ -201,6 +201,7 @@ pub struct Surface {
     pub pitch_bytes: u32,
 }
 const GL_RGBA: GlEnum = 0x1908;
+const GL_UNPACK_ROW_LENGTH: GlEnum = 0x0CF2;
 const GL_RGBA8: GlEnum = 0x8058;
 impl Renderer {
     pub fn new(width: u32, height: u32, surfaces: Option<[Surface; 2]>) -> Result<Self, String> {
@@ -395,13 +396,24 @@ impl Painter for Renderer {
                 glBindTexture(GL_TEXTURE_2D, id);
                 parameters();
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT as i32, source.width() as i32, source.height() as i32, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, std::ptr::null());
-                Texture { id, generation: generation.wrapping_sub(1), used: true }
+                Texture { id, generation: None, used: true }
             });
             entry.used = true;
             glBindTexture(GL_TEXTURE_2D, entry.id);
-            if entry.generation != generation {
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source.width() as i32, source.height() as i32, GL_BGRA_EXT, GL_UNSIGNED_BYTE, source.pixels().as_ptr().cast());
-                entry.generation = generation;
+            if entry.generation != Some(generation) {
+                let upload = |rect: Rect| {
+                    let at = rect.y as usize * source.width() as usize + rect.x as usize;
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x, rect.y, rect.w as i32, rect.h as i32, GL_BGRA_EXT, GL_UNSIGNED_BYTE, source.pixels()[at..].as_ptr().cast());
+                };
+                match entry.generation.and_then(|since| source.changes_since(since)) {
+                    Some(rects) => {
+                        glPixelStorei(GL_UNPACK_ROW_LENGTH, source.width() as i32);
+                        rects.copied().for_each(upload);
+                        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+                    }
+                    None => upload(source.bounds()),
+                }
+                entry.generation = Some(generation);
             }
             glUseProgram(self.texture.id);
         }

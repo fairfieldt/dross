@@ -88,6 +88,14 @@ if [ "$1" = write ]; then
     check 'ls /proc/$sleeper | grep -q "^cmdline$"'
     kill $sleeper; wait $sleeper 2>/dev/null || true
     check '[ ! -e /proc/$sleeper ]'
+    # A pid is gone as soon as wait returns it, however quickly that was.
+    gone=0
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32; do
+        sleep 30 & short=$!
+        kill $short; wait $short 2>/dev/null || true
+        [ -e /proc/$short ] || gone=$((gone + 1))
+    done
+    check '[ $gone = 32 ]'
     check '[ ! -e /proc/nonesuch ]'
     check 'head -1 /proc/meminfo | grep -q "^MemTotal: *[1-9]"'
     check 'grep -q "^cpu " /proc/stat && grep -q "^btime " /proc/stat'

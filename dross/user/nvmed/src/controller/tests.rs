@@ -1,0 +1,560 @@
+//! Against a simulated controller, which follows the queues and PRPs through real memory and fails on request: what QEMU
+//! can't be made to do (CFS during a command, a function that goes away, a controller that won't come down).
+use super::*;
+use crate::service::{EINVAL, EIO, EROFS, Reply, Service};
+use core::cell::RefCell;
+use std::alloc::{Layout, alloc_zeroed};
+use std::vec;
+use std::vec::Vec;
+
+const BLOCK: usize = 512;
+const BLOCKS: u64 = 8192;
+const WINDOW: usize = 1 << 20;
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Failure {
+    #[default]
+    None,
+    /// Never answer commands after this many I/O commands.
+    Hang(u32),
+    /// Set CFS instead of answering after this many.
+    Fatal(u32),
+    /// All registers read as ones after this many.
+    Remove(u32),
+    /// Answer the next command with this status field.
+    Status(u32, u16),
+    /// Answer the next command with the wrong identifier.
+    WrongId(u32),
+}
+
+struct State {
+    cc: u32,
+    csts: u32,
+    asq: u64,
+    acq: u64,
+    queues: [(u64, u64, u32, u32, u32, u32); 2],
+    disk: Vec<u8>,
+    now: u64,
+    failure: Failure,
+    io_commands: u32,
+    admin_opcodes: Vec<u32>,
+    master: bool,
+    gone: bool,
+    /// RDY doesn't rise when enabled, or doesn't fall when disabled.
+    stuck_up: bool,
+    stuck_down: bool,
+    mdts: u8,
+    cap: u64,
+    metadata: u32,
+    cache: bool,
+    flushes: u32,
+    shutdowns: u32,
+    write_protected: bool,
+}
+
+struct Fake(RefCell<State>);
+
+fn capability() -> u64 {
+    0xffff | 1 << 24 | 1 << 37
+}
+
+fn fake() -> Fake {
+    Fake(RefCell::new(State {
+        cc: 0,
+        csts: 0,
+        asq: 0,
+        acq: 0,
+        queues: [(0, 0, 0, 0, 0, 1); 2],
+        disk: vec![0; BLOCKS as usize * BLOCK],
+        now: 0,
+        failure: Failure::None,
+        io_commands: 0,
+        admin_opcodes: Vec::new(),
+        master: true,
+        gone: false,
+        stuck_up: false,
+        stuck_down: false,
+        mdts: 4,
+        cap: capability(),
+        metadata: 0,
+        cache: true,
+        flushes: 0,
+        shutdowns: 0,
+        write_protected: false,
+    }))
+}
+
+fn page(bus: u64) -> *mut u8 {
+    bus as *mut u8
+}
+
+impl State {
+    /// Copies between the disk and the PRPs of a command.
+    fn data(&mut self, prp1: u64, prp2: u64, offset: usize, bytes: usize, write: bool) {
+        assert_eq!(prp1 % PAGE as u64, 0);
+        let pages = bytes.div_ceil(PAGE);
+        for index in 0..pages {
+            let address = match (index, pages) {
+                (0, _) => prp1,
+                (1, 2) => {
+                    assert_eq!(prp2 % PAGE as u64, 0);
+                    prp2
+                }
+                _ => {
+                    assert_ne!(prp2, 0);
+                    assert_eq!(prp2 % 8, 0);
+                    // SAFETY: the driver points this at its PRP list, and a list may not cross a page here.
+                    assert!((prp2 as usize % PAGE) + (pages - 1) * 8 <= PAGE, "PRP list crosses a page");
+                    unsafe { ((prp2 + (index as u64 - 1) * 8) as *const u64).read_volatile() }
+                }
+            };
+            let at = offset + index * PAGE;
+            let length = (bytes - index * PAGE).min(PAGE);
+            // SAFETY: memory the driver handed to this command.
+            unsafe {
+                if write {
+                    core::ptr::copy_nonoverlapping(page(address), self.disk.as_mut_ptr().add(at), length);
+                } else {
+                    core::ptr::copy_nonoverlapping(self.disk.as_ptr().add(at), page(address), length);
+                }
+            }
+        }
+    }
+
+    fn identify(&self, data: u64, cns: u32, namespace: u32) {
+        // SAFETY: the driver's data page.
+        let out = unsafe { core::slice::from_raw_parts_mut(page(data), PAGE) };
+        out.fill(0);
+        match cns {
+            1 => {
+                out[0] = 0x86;
+                out[1] = 0x80;
+                out[4..8].copy_from_slice(b"SN01");
+                out[24..28].copy_from_slice(b"FAKE");
+                out[77] = self.mdts;
+                out[512] = 0x66;
+                out[513] = 0x44;
+                out[525] = self.cache as u8;
+            }
+            2 => out[0..4].copy_from_slice(&1u32.to_le_bytes()),
+            0 => {
+                assert_eq!(namespace, 1);
+                out[0..8].copy_from_slice(&BLOCKS.to_le_bytes());
+                out[99] = self.write_protected as u8;
+                let format = (9u32 << 16) | self.metadata;
+                out[128..132].copy_from_slice(&format.to_le_bytes());
+            }
+            _ => panic!("identify {cns}"),
+        }
+    }
+
+    fn run(&mut self, queue: usize) {
+        let (sq, cq, entries, _, _, _) = self.queues[queue];
+        let mut head = self.queues[queue].3;
+        let tail = self.queues[queue].4;
+        while head != tail {
+            let mut words = [0u32; 16];
+            for (index, word) in words.iter_mut().enumerate() {
+                // SAFETY: the driver's submission queue.
+                *word = unsafe { ((sq + head as u64 * 64 + index as u64 * 4) as *const u32).read_volatile() };
+            }
+            head = (head + 1) % entries;
+            self.queues[queue].3 = head;
+            let id = words[0] >> 16;
+            let opcode = words[0] & 0xff;
+            let prp1 = words[6] as u64 | (words[7] as u64) << 32;
+            let prp2 = words[8] as u64 | (words[9] as u64) << 32;
+            let mut field = 0u16;
+            let mut answer_id = id;
+            if queue == 1 {
+                self.io_commands += 1;
+                match self.failure {
+                    Failure::Hang(after) if self.io_commands > after => return,
+                    Failure::Fatal(after) if self.io_commands > after => {
+                        self.csts |= CSTS_FATAL;
+                        return;
+                    }
+                    Failure::Remove(after) if self.io_commands > after => {
+                        self.gone = true;
+                        return;
+                    }
+                    Failure::Status(after, status) if self.io_commands > after => {
+                        self.failure = Failure::None;
+                        field = status;
+                    }
+                    Failure::WrongId(after) if self.io_commands > after => answer_id ^= 1,
+                    _ => {}
+                }
+                if field == 0 {
+                    assert_eq!(words[1], 1);
+                    let lba = words[10] as u64 | (words[11] as u64) << 32;
+                    let blocks = (words[12] & 0xffff) as usize + 1;
+                    let bytes = blocks * BLOCK;
+                    assert!(self.mdts == 0 || bytes <= PAGE << self.mdts, "over MDTS");
+                    match opcode {
+                        IO_READ => self.data(prp1, prp2, lba as usize * BLOCK, bytes, false),
+                        IO_WRITE => self.data(prp1, prp2, lba as usize * BLOCK, bytes, true),
+                        IO_FLUSH => self.flushes += 1,
+                        _ => panic!("I/O opcode {opcode}"),
+                    }
+                }
+            } else {
+                self.admin_opcodes.push(opcode);
+                match opcode {
+                    ADMIN_IDENTIFY => self.identify(prp1, words[10] & 0xff, words[1]),
+                    ADMIN_SET_FEATURES => assert_eq!(words[10], FEATURE_QUEUES),
+                    ADMIN_CREATE_CQ => {
+                        assert_eq!(words[10] & 0xffff, 1);
+                        self.queues[1].1 = prp1;
+                        self.queues[1].2 = (words[10] >> 16) + 1;
+                    }
+                    ADMIN_CREATE_SQ => {
+                        assert_eq!(words[10] & 0xffff, 1);
+                        self.queues[1].0 = prp1;
+                    }
+                    ADMIN_DELETE_SQ | ADMIN_DELETE_CQ => assert_eq!(words[10], 1),
+                    _ => panic!("admin opcode {opcode}"),
+                }
+            }
+            let queues = self.queues[queue];
+            let (position, phase) = (queues.5 >> 1, queues.5 & 1);
+            let entry = cq + position as u64 * 16;
+            // SAFETY: the driver's completion queue.
+            unsafe {
+                ((entry + 8) as *mut u32).write_volatile((queue as u32) << 16 | head);
+                ((entry + 12) as *mut u32).write_volatile((field as u32) << 17 | phase << 16 | answer_id);
+            }
+            let next = (position + 1) % entries;
+            let phase = if next == 0 { phase ^ 1 } else { phase };
+            self.queues[queue].5 = next << 1 | phase;
+        }
+    }
+}
+
+impl Hw for Fake {
+    fn read32(&self, offset: usize) -> u32 {
+        let state = self.0.borrow();
+        if state.gone {
+            return u32::MAX;
+        }
+        match offset {
+            0 => state.cap as u32,
+            4 => (state.cap >> 32) as u32,
+            8 => 0x10200,
+            CC => state.cc,
+            CSTS => state.csts,
+            _ => panic!("read {offset:#x}"),
+        }
+    }
+    fn write32(&self, offset: usize, value: u32) {
+        let mut state = self.0.borrow_mut();
+        if state.gone {
+            return;
+        }
+        match offset {
+            CC => {
+                let was = state.cc;
+                state.cc = value;
+                if value & 1 != 0 && was & 1 == 0 {
+                    assert_eq!(value & CC_QUEUE_SIZES, CC_QUEUE_SIZES);
+                    if !state.stuck_up {
+                        state.csts |= CSTS_READY;
+                    }
+                    let (asq, acq) = (state.asq, state.acq);
+                    state.queues[0] = (asq, acq, 16, 0, 0, 1);
+                }
+                if value & 1 == 0 && was & 1 != 0 && !state.stuck_down {
+                    state.csts = 0;
+                    state.queues[1] = (0, 0, 0, 0, 0, 1);
+                }
+                if value & CC_SHUTDOWN_MASK == CC_SHUTDOWN_NORMAL {
+                    state.shutdowns += 1;
+                    state.csts = state.csts & !CSTS_SHUTDOWN_MASK | CSTS_SHUTDOWN_DONE;
+                }
+            }
+            AQA => assert_eq!(value & 0xfff, 15),
+            ASQ => state.asq = state.asq & !0xffff_ffff | value as u64,
+            0x2c => state.asq = state.asq & 0xffff_ffff | (value as u64) << 32,
+            ACQ => state.acq = state.acq & !0xffff_ffff | value as u64,
+            0x34 => state.acq = state.acq & 0xffff_ffff | (value as u64) << 32,
+            0x1000 => {
+                state.queues[0].4 = value;
+                state.run(0);
+            }
+            0x1008 => {
+                state.queues[1].4 = value;
+                state.run(1);
+            }
+            0x1004 | 0x100c => {}
+            _ => panic!("write {offset:#x}"),
+        }
+    }
+    fn bar_bytes(&self) -> usize {
+        0x4000
+    }
+    fn now_ms(&self) -> u64 {
+        self.0.borrow().now
+    }
+    fn pause(&mut self, _waited_ms: u64, until_ms: u64) {
+        let mut state = self.0.borrow_mut();
+        assert!(state.now < until_ms);
+        state.now += 100;
+    }
+    fn interrupts(&self) -> bool {
+        false
+    }
+    fn stop_bus_master(&mut self) -> bool {
+        let mut state = self.0.borrow_mut();
+        state.master = false;
+        !state.gone
+    }
+}
+
+fn memory(bytes: usize) -> Memory {
+    // SAFETY: a nonzero size, leaked for the test's life as DMA memory would be pinned.
+    let cpu = unsafe { alloc_zeroed(Layout::from_size_align(bytes, PAGE).unwrap()) };
+    Memory { cpu, bus: cpu as u64, bytes }
+}
+
+fn controller(fake: Fake) -> Controller<Fake> {
+    // SAFETY: fresh memory, kept for the test's life.
+    unsafe { Controller::new(fake, memory(CONTROL_BYTES), memory(WINDOW)) }
+}
+
+fn running() -> Controller<Fake> {
+    let mut controller = controller(fake());
+    controller.start().unwrap();
+    controller
+}
+
+fn window<H: Hw>(controller: &Controller<H>, bytes: usize) -> &'static mut [u8] {
+    // SAFETY: the window is leaked, and tests use one view at a time.
+    unsafe { core::slice::from_raw_parts_mut(controller.window().cpu, bytes) }
+}
+
+fn fill(controller: &Controller<Fake>, bytes: usize, seed: u8) -> Vec<u8> {
+    let data: Vec<u8> = (0..bytes).map(|at| (at ^ (at >> 8) ^ (at >> 16)) as u8 ^ seed).collect();
+    window(controller, bytes).copy_from_slice(&data);
+    data
+}
+
+#[test]
+fn identifies_the_namespace() {
+    let controller = running();
+    let identity = controller.identity;
+    assert_eq!(identity.vendor, 0x8086);
+    assert_eq!(&identity.model[..4], b"FAKE");
+    assert_eq!((identity.namespace, identity.block_bytes, identity.blocks), (1, 512, BLOCKS));
+    // MDTS 4 is 64 KiB.
+    assert_eq!(identity.most_blocks, 128);
+    assert!(identity.volatile_cache);
+}
+
+#[test]
+fn every_transfer_shape_reaches_the_right_blocks() {
+    let mut controller = running();
+    // One block, a page, two pages (PRP2 is the page), three (a list), MDTS exactly, and past it, splitting.
+    for (blocks, lba) in [(1u32, 0u64), (8, 8), (16, 100), (24, 200), (128, 300), (129, 500), (2048, 1000)] {
+        let bytes = blocks as usize * BLOCK;
+        let data = fill(&controller, bytes, blocks as u8);
+        controller.write(lba, blocks).unwrap();
+        assert_eq!(&controller.hw.0.borrow().disk[lba as usize * BLOCK..][..bytes], &data[..], "{blocks} written");
+        window(&controller, bytes).fill(0);
+        controller.read(lba, blocks).unwrap();
+        assert_eq!(&window(&controller, bytes)[..], &data[..], "{blocks} read");
+    }
+}
+
+#[test]
+fn queues_wrap_with_their_phase() {
+    let mut controller = running();
+    let data = fill(&controller, 512, 3);
+    for at in 0..100 {
+        controller.write(at, 1).unwrap();
+    }
+    assert_eq!(&controller.hw.0.borrow().disk[99 * 512..100 * 512], &data[..]);
+    assert_eq!(controller.hw.0.borrow().io_commands, 100);
+}
+
+#[test]
+fn a_clean_stop_deletes_queues_shuts_down_and_proves_it() {
+    let mut controller = running();
+    let stopped = controller.stop();
+    assert_eq!(stopped, Stopped { clean: true, quiescent: true });
+    let state = controller.hw.0.borrow();
+    assert_eq!(state.admin_opcodes[state.admin_opcodes.len() - 2..], [ADMIN_DELETE_SQ, ADMIN_DELETE_CQ]);
+    assert_eq!(state.shutdowns, 1);
+    assert_eq!(state.csts & CSTS_READY, 0);
+    assert_eq!(state.cc & CC_ENABLE, 0);
+    assert!(!state.master);
+}
+
+#[test]
+fn a_failed_command_leaves_the_controller_up() {
+    let mut controller = running();
+    controller.hw.0.borrow_mut().failure = Failure::Status(0, 0x281);
+    assert_eq!(controller.read(0, 1), Err(Error::Status(0x281)));
+    assert_eq!(controller.read(0, 1), Ok(()));
+    assert!(controller.stop().clean);
+}
+
+#[test]
+fn a_timeout_stops_the_controller_and_stays_failed() {
+    let mut controller = running();
+    controller.hw.0.borrow_mut().failure = Failure::Hang(0);
+    let before = controller.hw.now_ms();
+    assert_eq!(controller.write(0, 8), Err(Error::Timeout));
+    let spent = controller.hw.now_ms() - before;
+    assert!((IO_MS..IO_MS + 1000).contains(&spent), "{spent}");
+    assert_eq!(controller.hw.0.borrow().csts & CSTS_READY, 0);
+    assert!(!controller.hw.0.borrow().master);
+    assert_eq!(controller.read(0, 1), Err(Error::Stopped));
+    assert_eq!(controller.flush(), Err(Error::Stopped));
+    let commands = controller.hw.0.borrow().io_commands;
+    assert_eq!(controller.stop(), Stopped { clean: false, quiescent: true });
+    assert_eq!(controller.hw.0.borrow().io_commands, commands);
+    assert_eq!(controller.hw.0.borrow().shutdowns, 0);
+}
+
+#[test]
+fn a_fatal_controller_during_a_command_is_seen_at_once() {
+    let mut controller = running();
+    controller.hw.0.borrow_mut().failure = Failure::Fatal(1);
+    assert_eq!(controller.read(0, 1), Ok(()));
+    let before = controller.hw.now_ms();
+    assert!(matches!(controller.read(0, 1), Err(Error::Fatal(_))));
+    assert!(controller.hw.now_ms() - before < 1000, "waited for the deadline");
+    assert_eq!(controller.stop(), Stopped { clean: false, quiescent: true });
+}
+
+#[test]
+fn a_fatal_idle_controller_is_noticed() {
+    let mut controller = running();
+    assert_eq!(controller.check(), Ok(()));
+    controller.hw.0.borrow_mut().csts |= CSTS_FATAL;
+    assert!(matches!(controller.check(), Err(Error::Fatal(_))));
+    assert_eq!(controller.read(0, 1), Err(Error::Stopped));
+    assert!(controller.stop().quiescent);
+}
+
+#[test]
+fn a_function_that_goes_away_proves_nothing() {
+    let mut controller = running();
+    controller.hw.0.borrow_mut().failure = Failure::Remove(0);
+    assert_eq!(controller.read(0, 1), Err(Error::Gone));
+    assert_eq!(controller.stop(), Stopped { clean: false, quiescent: false });
+    assert!(!controller.hw.0.borrow().master);
+}
+
+#[test]
+fn a_controller_that_will_not_come_down_proves_nothing() {
+    let mut controller = running();
+    controller.hw.0.borrow_mut().stuck_down = true;
+    let before = controller.hw.now_ms();
+    let stopped = controller.stop();
+    assert_eq!(stopped, Stopped { clean: true, quiescent: false });
+    assert!(controller.hw.now_ms() - before <= 2 * controller.ready_ms);
+    assert!(!controller.hw.0.borrow().master);
+}
+
+#[test]
+fn a_controller_that_never_becomes_ready_fails_in_bounded_time() {
+    let fake = fake();
+    fake.0.borrow_mut().stuck_up = true;
+    let mut controller = controller(fake);
+    assert_eq!(controller.start(), Err(Error::Timeout));
+    assert!(controller.hw.now_ms() <= 2 * 500 + 200);
+    assert!(controller.quiesce().quiescent);
+}
+
+#[test]
+fn a_completion_for_another_command_is_a_fault() {
+    let mut controller = running();
+    controller.hw.0.borrow_mut().failure = Failure::WrongId(0);
+    assert_eq!(controller.read(0, 1), Err(Error::Protocol));
+    assert_eq!(controller.read(0, 1), Err(Error::Stopped));
+    assert!(controller.stop().quiescent);
+}
+
+#[test]
+fn what_it_cannot_drive_is_refused() {
+    for (change, why) in [
+        ((|state| state.cap &= !(1 << 37)) as fn(&mut State), "NVM command set"),
+        (|state| state.cap |= 1 << 48, "4 KiB pages"),
+        (|state| state.metadata = 8, "metadata in the LBA format"),
+    ] {
+        let fake = fake();
+        change(&mut fake.0.borrow_mut());
+        let mut controller = controller(fake);
+        assert_eq!(controller.start(), Err(Error::Unsupported(why)));
+        assert!(controller.quiesce().quiescent);
+    }
+    let fake = self::fake();
+    fake.0.borrow_mut().gone = true;
+    let mut controller = controller(fake);
+    assert_eq!(controller.start(), Err(Error::Gone));
+    assert!(!controller.quiesce().quiescent);
+}
+
+fn request(operation: u8, lba: u64, count: u32) -> Vec<u8> {
+    let mut bytes = vec![operation];
+    bytes.extend_from_slice(&lba.to_le_bytes());
+    bytes.extend_from_slice(&count.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn the_block_protocol_checks_before_the_device_sees_anything() {
+    let mut controller = running();
+    let mut service = Service { writable: true, last_error: None };
+    assert_eq!(service.answer(&mut controller, &[0]), Reply::Info { block_bytes: 512, blocks: BLOCKS });
+    for bad in [
+        request(1, 0, 0),
+        request(1, BLOCKS - 1, 2),
+        request(1, u64::MAX, 2),
+        request(1, 0, 2049),
+        request(2, 0, u32::MAX),
+        vec![7],
+        vec![1, 2, 3],
+        vec![],
+    ] {
+        assert_eq!(service.answer(&mut controller, &bad), Reply::Status(EINVAL), "{bad:?}");
+    }
+    assert_eq!(controller.hw.0.borrow().io_commands, 0);
+    assert_eq!(service.answer(&mut controller, &request(1, BLOCKS - 1, 1)), Reply::Status(0));
+    assert_eq!(service.answer(&mut controller, &request(2, 0, 2048)), Reply::Status(0));
+    assert_eq!(service.answer(&mut controller, &[3]), Reply::Status(0));
+    assert_eq!(controller.hw.0.borrow().flushes, 1);
+    controller.hw.0.borrow_mut().failure = Failure::Status(0, 0x281);
+    assert_eq!(service.answer(&mut controller, &request(1, 0, 1)), Reply::Status(EIO));
+    assert_eq!(service.last_error, Some(Error::Status(0x281)));
+    assert_eq!(service.answer(&mut controller, &request(1, 0, 1)), Reply::Status(0));
+}
+
+#[test]
+fn read_only_means_no_write_reaches_the_controller() {
+    let mut controller = running();
+    let mut service = Service { writable: false, last_error: None };
+    assert_eq!(service.answer(&mut controller, &request(1, 0, 8)), Reply::Status(0));
+    let commands = controller.hw.0.borrow().io_commands;
+    assert_eq!(service.answer(&mut controller, &request(2, 0, 8)), Reply::Status(EROFS));
+    assert_eq!(service.answer(&mut controller, &[3]), Reply::Status(0));
+    assert_eq!(controller.hw.0.borrow().io_commands, commands);
+    assert_eq!(controller.hw.0.borrow().flushes, 0);
+    let fake = fake();
+    fake.0.borrow_mut().write_protected = true;
+    let mut protected = self::controller(fake);
+    protected.start().unwrap();
+    let mut service = Service { writable: true, last_error: None };
+    assert_eq!(service.answer(&mut protected, &request(2, 0, 8)), Reply::Status(EROFS));
+}
+
+#[test]
+fn no_cache_means_flush_sends_nothing() {
+    let fake = fake();
+    fake.0.borrow_mut().cache = false;
+    let mut controller = controller(fake);
+    controller.start().unwrap();
+    assert_eq!(controller.flush(), Ok(()));
+    assert_eq!(controller.hw.0.borrow().io_commands, 0);
+}

@@ -297,6 +297,8 @@ fn personality_next(p: &Arc<Process>, a: [u64; 6]) -> R {
     Ok(nb as u64 | (nh as u64) << 32 | forwarded)
 }
 
+// Two calls given one number would otherwise only be a warning, and one of them would quietly stop working.
+#[deny(unreachable_patterns)]
 pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
     let p = sched::current_process();
     let outputs = match n {
@@ -830,6 +832,7 @@ pub(crate) fn dispatch(n: u64, a: [u64; 6]) -> R {
         }
         sys::CLOCK => Ok(time::now_ns()),
         sys::CPU_COUNT => Ok(crate::smp::online() as u64),
+        sys::MEMORY_TOTAL => Ok(crate::mem::total_bytes()),
         sys::HANDLE_CLOSE => {
             let e = {
                 let mut table = p.handles.lock();

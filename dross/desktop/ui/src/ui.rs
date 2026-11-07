@@ -502,8 +502,23 @@ impl<B: Backend> Ui<B> {
         id: Id<W>,
         change: impl FnOnce(&mut W, &mut Cx) -> R,
     ) -> Option<R> {
+        self.update_in_place(id, |widget, cx| {
+            let result = change(widget, cx);
+            cx.relayout();
+            cx.repaint();
+            result
+        })
+    }
+
+    /// Like `update`, for a change that keeps the control's size and says what to redraw through `Cx`. Nothing is
+    /// measured or painted that it doesn't ask for, so a control that changes on every key can redraw only a part.
+    pub fn update_in_place<W: Widget, R>(
+        &mut self,
+        id: Id<W>,
+        change: impl FnOnce(&mut W, &mut Cx) -> R,
+    ) -> Option<R> {
         if !self.tree.valid(id.into()) {
-            return self.dialog_with(id.into())?.update(id, change);
+            return self.dialog_with(id.into())?.update_in_place(id, change);
         }
         let mut widget = self.tree.nodes[id.index as usize].widget.take()?;
         let result = {
@@ -512,12 +527,9 @@ impl<B: Backend> Ui<B> {
                 shared: &mut self.shared,
                 node: id.index,
             };
-            let result = (&mut *widget as &mut dyn Any)
+            (&mut *widget as &mut dyn Any)
                 .downcast_mut()
-                .map(|w| change(w, &mut cx));
-            cx.relayout();
-            cx.repaint();
-            result
+                .map(|w| change(w, &mut cx))
         };
         self.tree.nodes[id.index as usize].widget = Some(widget);
         result

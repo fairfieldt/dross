@@ -232,6 +232,9 @@ fn probe(boot: &Bootstrap) -> Framebuffer {
                     class
                 );
                 if class >> 8 == 0x0604 {
+                    if let Some(port) = pcid::port::read(|at| host.read32(bdf, at).unwrap()) {
+                        println!("rv-gpu: PCI {:02x}:{:02x}.{} {port}", bus, device, function);
+                    }
                     let routing = host.read32(bdf, 0x18).unwrap();
                     let secondary = (routing >> 8 & 255) as usize;
                     let subordinate = (routing >> 16 & 255) as usize;

@@ -5,4 +5,5 @@ pub mod ecam;
 pub mod designware;
 pub mod assign;
 pub mod enumeration;
+pub mod port;
 pub mod power;

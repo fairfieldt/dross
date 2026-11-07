@@ -110,6 +110,8 @@ pub mod sys {
     pub const DMA_MAP: u64 = 25;
     pub const DMA_UNMAP: u64 = 26;
     pub const CPU_COUNT: u64 = 27;
+    /// All the RAM there is, in bytes.
+    pub const MEMORY_TOTAL: u64 = 111;
     pub const MEM_SIZE: u64 = 28;
     pub const PROCESS_WAIT: u64 = 29;
     /// (system resource, code): ends a QEMU run (0: success); halts on hardware for now. The Unix server's disks finish first.
@@ -184,7 +186,7 @@ pub mod sys {
     pub const CHANNEL_SIGNAL_PEER: u64 = 63;
     /// (channel): how many messages wait for the other end to read them, so that a writer can hold back
     /// what would only go stale in the queue.
-    pub const CHANNEL_QUEUED: u64 = 111;
+    pub const CHANNEL_QUEUED: u64 = 112;
     /// (IRQ resource, source, notification, bits, CPU): bind a platform wired interrupt.
     pub const IRQ_BIND: u64 = 102;
     /// (interrupt with WRITE): re-enable a masked wired interrupt after servicing it.

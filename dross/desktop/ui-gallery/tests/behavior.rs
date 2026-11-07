@@ -319,6 +319,50 @@ fn an_idle_window_does_no_work() {
     assert_eq!(ui.backend().frames, frames);
 }
 
+/// Runs what's due, and says what the window drew while a stretch of time passed, a blink at a time.
+fn frames_over(ui: &mut Ui<Headless>, seconds: u64) -> u32 {
+    let frames = ui.backend().frames;
+    for _ in 0..seconds * 1000 / 530 {
+        ui.backend_mut().clock += 530_000_000;
+        drain(ui);
+    }
+    ui.backend().frames - frames
+}
+
+#[test]
+fn a_caret_left_alone_stops_blinking_where_it_shows_and_the_window_does_nothing() {
+    let (mut ui, form) = opened("en");
+    ui.focus(form.name);
+    drain(&mut ui);
+    assert!(frames_over(&mut ui, 5) > 5, "blinking");
+    frames_over(&mut ui, 10);
+    assert_eq!(ui.next_timer(), None, "nothing more to do");
+    let still = ui.backend().pixels.clone();
+    assert_eq!(frames_over(&mut ui, 60), 0, "it drew nothing");
+    // It stopped with the caret showing: the same control without focus draws differently.
+    ui.focus(form.notes);
+    ui.frame().unwrap();
+    assert_ne!(ui.backend().pixels, still);
+    // Typing, and coming back, start it again.
+    assert!(frames_over(&mut ui, 3) > 2, "focus starts it");
+    frames_over(&mut ui, 15);
+    assert_eq!(ui.next_timer(), None);
+    ui.type_text("x");
+    drain(&mut ui);
+    assert!(ui.next_timer().is_some());
+    assert!(frames_over(&mut ui, 3) > 2, "typing starts it");
+    frames_over(&mut ui, 15);
+    ui.input(Input::press(Key::Left, Mods::default()));
+    drain(&mut ui);
+    assert!(frames_over(&mut ui, 3) > 2, "moving it starts it");
+    frames_over(&mut ui, 15);
+    ui.backend_mut().pending.push_back(BackendEvent::Focus(false));
+    drain(&mut ui);
+    ui.backend_mut().pending.push_back(BackendEvent::Focus(true));
+    drain(&mut ui);
+    assert!(frames_over(&mut ui, 3) > 2, "the window coming back starts it");
+}
+
 #[test]
 fn the_caret_blinks_only_with_focus_and_redraws_only_itself() {
     let (mut ui, form) = opened("en");
@@ -1049,6 +1093,29 @@ fn events(ui: &mut Ui<Headless>) -> Vec<Event> {
             event => out.push(event),
         }
     }
+}
+
+#[test]
+fn an_update_in_place_draws_only_what_the_control_asks_for() {
+    let mut ui = open("en");
+    let root = ui.root();
+    let label = ui.add(root, Label::plain("Some text"));
+    ui.frame().unwrap();
+    let rect = ui.describe().into_iter().find(|info| info.id == label).unwrap().rect;
+    let frames = ui.backend().frames;
+    ui.update_in_place(label, |_, _| {});
+    assert!(ui.is_clean(), "nothing measured or drawn");
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().frames, frames);
+
+    ui.update_in_place(label, |_, cx| cx.repaint_rect(oscar_ui::Rect::new(1, 2, 3, 4)));
+    assert!(!ui.is_clean());
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().last_damage, [oscar_ui::Rect::new(rect.x + 1, rect.y + 2, 3, 4)]);
+
+    ui.update(label, |_, _| {});
+    ui.frame().unwrap();
+    assert_eq!(ui.backend().last_damage, [rect], "an update draws all of it");
 }
 
 #[test]
@@ -1803,4 +1870,24 @@ fn a_column_with_a_limit_keeps_its_children_to_it_in_the_middle_of_what_it_has()
     let field = ui.find(Role::TextField, &ui.intl().format(&m::name())).unwrap().rect;
     assert_eq!(field.w, 200);
     assert_eq!(field.x, (WIDTH as i32 - 200) / 2);
+}
+
+#[test]
+fn a_rich_editors_caret_left_alone_stops_blinking_too() {
+    use oscar_ui::widgets::{RichBlock, RichEditor};
+    let mut ui = open("en");
+    let root = ui.root();
+    let editor = ui.add(root, RichEditor::new(m::notes()));
+    ui.set_flex(editor, 1);
+    ui.update(editor, |editor, _| editor.set_blocks(vec![RichBlock::text("Some words", 13)]));
+    ui.frame().unwrap();
+    ui.focus(editor);
+    drain(&mut ui);
+    assert!(frames_over(&mut ui, 5) > 5, "blinking");
+    frames_over(&mut ui, 10);
+    assert_eq!(ui.next_timer(), None, "nothing more to do");
+    assert_eq!(frames_over(&mut ui, 60), 0, "it drew nothing");
+    ui.type_text("x");
+    drain(&mut ui);
+    assert!(ui.next_timer().is_some(), "typing starts it");
 }
