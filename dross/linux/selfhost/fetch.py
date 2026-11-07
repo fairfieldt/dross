@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Fetches a Rust toolchain for musl, Alpine's C compiler, make and git, and crates.io programs with what they depend on, all
-pinned by packages.lock, for linux/mkroot.py: target/selfhost/rust.tar, alpine-cc.tar and cli/. Nothing fetched is run on this
-machine: cargo only copies the crates' sources, and runs from elsewhere so that it reads none of their configuration.
+"""Fetches a Rust toolchain for musl, rust-analyzer, Alpine's C compiler, make and git, and crates.io programs with what they depend
+on, all pinned by packages.lock, for linux/mkroot.py: target/selfhost/rust.tar, rust-analyzer.tar, alpine-cc.tar and cli/. Nothing fetched
+is run on this machine: cargo only copies the crates' sources, and runs from elsewhere so that it reads none of their configuration.
 
   usage: linux/selfhost/fetch.py [--relock]      --relock resolves the packages again and rewrites the lock"""
 import argparse, hashlib, json, re, shutil, subprocess, tarfile, urllib.request
@@ -16,6 +16,7 @@ RUST_COMPONENTS = [('rustc', 'x86_64-unknown-linux-musl', 'rustc'), ('cargo', 'x
                    ('rust-std', 'x86_64-unknown-linux-musl', 'rust-std-x86_64-unknown-linux-musl'),
                    ('rust-std', 'x86_64-unknown-none', 'rust-std-x86_64-unknown-none')]
 RUST_SKIP = ('share/doc', 'share/man', 'share/zsh', 'etc/', 'libexec/cargo-credential')
+ANALYZER = ('rust-analyzer', 'x86_64-unknown-linux-musl', 'rust-analyzer-preview')
 MIRROR = 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64'
 WANTED = ['gcc', 'binutils', 'musl-dev', 'linux-headers', 'make', 'git', 'bzip2']
 # Built in the guest by tests/cli.sh, under /cli. Each crate's own Cargo.lock pins what it depends on.
@@ -66,9 +67,9 @@ def resolve():
     return [f"{name}-{packages[name]['V']}.apk" for name in sorted(chosen)]
 
 
-def pack_rust(lock, new_lock):
-    with tarfile.open(out / 'rust.tar', 'w', format=tarfile.PAX_FORMAT) as packed:
-        for name, target, inner in RUST_COMPONENTS:
+def pack_rust(lock, new_lock, tar_name='rust.tar', components=RUST_COMPONENTS):
+    with tarfile.open(out / tar_name, 'w', format=tarfile.PAX_FORMAT) as packed:
+        for name, target, inner in components:
             base = f'{name}-{RUST}-{target}'
             file = fetch(f'https://static.rust-lang.org/dist/{base}.tar.xz', out / f'{base}.tar.xz', lock, new_lock)
             prefix = f'{base}/{inner}/'
@@ -130,6 +131,7 @@ def main():
     apks = [name for name in lock if name.endswith('.apk')] or resolve()
     new_lock = {}
     pack_rust(lock, new_lock)
+    pack_rust(lock, new_lock, 'rust-analyzer.tar', [ANALYZER])
     pack_alpine(apks, lock, new_lock)
     pack_crates(lock, new_lock)
     if new_lock != lock:

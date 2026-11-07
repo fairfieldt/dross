@@ -11,7 +11,7 @@ SCRATCH = '/storage/work/rv64-quake'
 HOST = 'voyage.tdf.sh'
 PORT = '/dev/cu.usbserial-211201'
 # USB HID usages.
-GRAVE, UP = 0x35, 0x52
+GRAVE, ENTER, UP = 0x35, 0x28, 0x52
 
 
 def png(path, width, rows):
@@ -62,12 +62,15 @@ class Board(Qemu):
     pace = 0.1
 
     def __init__(self, results, image, bundle, runner):
-        rv64 = runner.parent
-        sys.path.insert(0, str(rv64))
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'rv64'))
         import netboot
         self.results = results
-        subprocess.run([sys.executable, str(runner), str(image), '--initrd', str(bundle), '--port', PORT,
-                        '--log', str(results / 'boot.log'), '--expect', 'native terminal ready', '--timeout', '120', '--live'], check=True)
+        if runner.name == 'stall-watch.py':
+            subprocess.run([sys.executable, str(runner), str(image), '--initrd', str(bundle), '--port', PORT, '--expect', 'native terminal ready',
+                            '--name', 'boot', '--results', str(results), '--seconds', '120'], check=True)
+        else:
+            subprocess.run([sys.executable, str(runner), str(image), '--initrd', str(bundle), '--port', PORT,
+                            '--log', str(results / 'boot.log'), '--expect', 'native terminal ready', '--timeout', '120', '--live'], check=True)
         self.log = (results / 'play.log').open('wb')
         self.console = netboot.Console(PORT, self.log)
         self.text = (results / 'boot.log').read_text(errors='replace')
@@ -129,25 +132,33 @@ class Checks:
         """A console command, taken by the engine a frame at a time."""
         self.play.send(f't {text}')
         self.sleep(3)
-        self.play.send('n')
-        self.sleep(2)
+        # Held across frames: the window server keeps only the newest keyboard state, so a press and release together are neither.
+        self.key(ENTER, 2)
 
-    def shot(self, name):
-        """Scanout: saved as a picture, and returned as its rows."""
-        count = self.play.text.count('shot ')
-        self.play.send('s')
-        self.wait_for('shot ', 60, count)
-        start = self.play.text.rindex('shot ')
-        width, height = map(int, re.match(r'shot (\d+) (\d+)', self.play.text[start:]).groups())
+    def pixels(self, command, label, name):
+        count = self.play.text.count(f'{label} ')
+        self.play.send(command)
+        self.wait_for(f'{label} ', 60, count)
+        start = self.play.text.rindex(f'{label} ')
+        width, height = map(int, re.match(rf'{label} (\d+) (\d+)', self.play.text[start:]).groups())
         end = time.monotonic() + 120
         while time.monotonic() < end:
-            rows = re.findall(r'row ([0-9a-f]+)', self.play.text[start:])
+            # A whole row only: the last may still be arriving.
+            rows = re.findall(rf'row ([0-9a-f]{{{width * 3}}})\r?\n', self.play.text[start:])
             if len(rows) >= height:
                 break
             time.sleep(1)
         rows = rows[:height]
         png(self.results / f'{name}.png', width, rows)
         return rows
+
+    def shot(self, name):
+        """Scanout: saved as a picture, and returned as its rows."""
+        return self.pixels('s', 'shot', name)
+
+    def crop(self, name, x, y, width, height):
+        """A part of scanout, every pixel, for text a shot is too coarse to show."""
+        return self.pixels(f'c {x} {y} {width} {height}', 'crop', name)
 
     def console(self):
         self.key(GRAVE, 2)
@@ -249,7 +260,7 @@ def play(boot, results, renderer, timedemo_seconds, width):
     boot.send('w 1')
     c.wait_for('wheelturned', 120)
     print('both mouse buttons and the wheel reach the engine', flush=True)
-    c.shot('played')
+    played = c.shot('played')
     closed = close_box(width)
     boot.send(f'p {closed[0]} {closed[1]} 0')
     c.sleep(5)
@@ -257,7 +268,7 @@ def play(boot, results, renderer, timedemo_seconds, width):
     c.sleep(2)
     boot.send(f'p {closed[0]} {closed[1]} 0')
     c.sleep(30)
-    if different(c.shot('played'), c.shot('closed')) < 100:
+    if different(played, c.shot('closed')) < 100:
         raise SystemExit('closing the window left scanout as it was')
     print('closing the window takes it away', flush=True)
     # Ctrl-D: Quake, the desktop and on the board gpud stop, and everything they held comes back.
@@ -287,7 +298,7 @@ def apps(boot, results):
     print('python3 answered in a terminal', flush=True)
     before = c.shot('terminal')
     for command, program in [('notepad', 'oscar-notepad'), ('scrawl', 'oscar-scrawl'), ('oscar chat', 'oscar-chat-gui'), ('webb3', 'oscar-webb3'),
-                             ('python', 'oscar-python'), ('controls', 'oscar-controls'), ('doom', 'oscar-doom')]:
+                             ('python', 'oscar-python'), ('controls', 'oscar-controls'), ('six', 'oscar-six'), ('doom', 'oscar-doom')]:
         launch(command, program)
         # Doom's window takes a while to show its first frame.
         if program == 'oscar-doom':
@@ -300,11 +311,32 @@ def apps(boot, results):
     print('PASS', flush=True)
 
 
+def chat(boot, results):
+    """Sends a message from the launcher's chat, and keeps a picture of what comes back."""
+    c = Checks(boot, results)
+    c.wait_for('native terminal ready', 600)
+    time.sleep(10)
+    boot.send('h')
+    c.sleep(5)
+    boot.send('t oscar chat')
+    c.sleep(3)
+    boot.send('n')
+    c.wait_for('launcher: started oscar-chat-gui', 120)
+    c.sleep(20)
+    c.shot('chat-open')
+    c.command('hello from the board')
+    # A connection that's dropped takes its whole 30 s timeout to fail, and a reply can take as long to start.
+    time.sleep(40)
+    c.shot('chat-answer')
+    print('PASS: pictures saved, for a person to read', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('results', type=Path)
     parser.add_argument('--board', action='store_true')
     parser.add_argument('--apps', action='store_true', help="the launcher's other programs, not Quake's checks")
+    parser.add_argument('--chat', action='store_true', help='send a message from chat')
     parser.add_argument('--image', type=Path, default='target/dross-rv64-rv-desktop.Image')
     parser.add_argument('--bundle', type=Path)
     parser.add_argument('--runner', type=Path, default=Path(__file__).resolve().parents[2] / 'rv64/run-unmatched.py')
@@ -315,6 +347,9 @@ def main():
     try:
         if args.apps:
             apps(boot, args.results)
+            return
+        if args.chat:
+            chat(boot, args.results)
             return
         play(boot, args.results, 'AMD CEDAR' if args.board else 'softpipe', 0 if args.board else 300, 640)
     finally:

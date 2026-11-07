@@ -90,6 +90,8 @@ fn main(bootstrap: Handle) -> i32 {
     let (requests, work) = channel::<Request>();
     let (news, arrivals) = channel::<News>();
     let server = String::from(b.value("server").unwrap_or(DEFAULT_SERVER));
+    // Where the server isn't on this machine, nothing here is loading it, so the launcher can say not to wait: `server-wait`, in seconds.
+    let server_wait = b.value_u64("server-wait").map_or(SERVER_WAIT, Duration::from_secs);
     let network = NativeNetwork::new(b.handle("network"), b.handle("resolver"));
     let worker = Options { stack_bytes: WORKER_STACK, ..Options::default() };
     let started = thread::spawn_with(worker, move || {
@@ -102,7 +104,7 @@ fn main(bootstrap: Handle) -> i32 {
             match request {
                 Request::Reset => chat.reset(),
                 Request::Send(text) => {
-                    let deadline = Deadline::from_now(SERVER_WAIT);
+                    let deadline = Deadline::from_now(server_wait);
                     loop {
                         tell(News::Start);
                         match chat.ask(&text, |delta| tell(News::Text(plain(delta)))) {

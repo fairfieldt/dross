@@ -136,6 +136,8 @@ pub struct Ui<B: Backend> {
     last_input: u64,
     /// The press whose text is on its way.
     typed: Option<(Key, Mods)>,
+    /// The Latin key on the same physical key, if it isn't that already.
+    typed_latin: Option<Key>,
     /// A popup took that press, so its text is for nobody.
     eat_text: bool,
     /// The last `Event::UnhandledKey`, and what it typed.
@@ -313,6 +315,7 @@ impl<B: Backend> Ui<B> {
             title: Title::default(),
             last_input: opened_at,
             typed: None,
+            typed_latin: None,
             eat_text: false,
             unhandled: None,
             text_state: TextState::default(),
@@ -1321,9 +1324,18 @@ impl<B: Backend> Ui<B> {
     pub fn text(&mut self, text: &str) {
         self.quiet_tip();
         let typed = self.typed.take();
+        let typed_latin = self.typed_latin.take();
         if core::mem::take(&mut self.eat_text) || self.shared.overlay.is_some() {
             return;
         }
+        let commands = self.shared.focus.is_some_and(|focus| {
+            self.tree.nodes[focus as usize].widget.as_ref().is_some_and(|widget| widget.takes_commands())
+        });
+        let mut latin = [0; 4];
+        let text = match typed_latin {
+            Some(Key::Character(c)) if commands => c.encode_utf8(&mut latin),
+            _ => text,
+        };
         // Text bubbles as keys do.
         let mut at = self.shared.focus;
         while let Some(index) = at {
@@ -1785,6 +1797,7 @@ impl<B: Backend> Ui<B> {
         self.quiet_tip();
         self.shared.key_repeat = state == KeyState::Repeat;
         self.typed = None;
+        self.typed_latin = None;
         self.eat_text = false;
         let plain = !mods.shortcut() && !mods.has(Mods::ALT);
         let typing = plain && matches!(key, Key::Character(_));
@@ -1828,6 +1841,7 @@ impl<B: Backend> Ui<B> {
         // What a plain character types comes next, as text, and that's what a control wants of it.
         if typing {
             self.typed = Some((key, mods));
+            self.typed_latin = latin;
             return;
         }
         // A shortcut looks for the logical key, then the Latin one on the same physical key.

@@ -45,6 +45,30 @@ router, on the OpenGL desktop too: `results/rv64-linuxnet-20261106/gl-board/gl2.
 run a command in the shell, one terminal closes by Quit, one by its close box and one by failing, and the launcher opens
 another terminal and Doom. `results/rv64-linuxprog-20261106/qemu4/desktop-qemu/uart.log`
 
+## Files
+
+With `nvmed` and `fsd` in the bundle, as `rv64/cohort.py` and `rv64/build-desktop.py` provide, the desktop mounts the ext4 on the
+NVMe drive at boot and gives programs its `/home` as `files`, through the broker. Notepad and Scrawl save there. `nvmed` polls,
+with one command at a time, and `rv-desktop` answers its PCI requests.
+
+The drive has to be prepared once, which erases its first 32 GiB. Make the fixture on voyage, not the Mac:
+
+```sh
+python3 rv64/make-desktop-fs.py ../results/fixture.ext4 32
+DROSS_RV_NVME_MODE=install DROSS_RV_NVME_FIXTURE=../results/fixture.ext4 sh rv64/build.sh rv-nvme
+python3 rv64/run-unmatched.py target/dross-rv64-rv-nvme-install.Image --port /dev/cu.usbserial-211201 \
+    --log ../results/install.log --expect 'install: programs exited well' --timeout 280
+```
+
+Only a filesystem with the UUID in `rv64/make-desktop-fs.py` is mounted, and only drives in `WRITABLE_DRIVES` are written: the
+Intel 600p and QEMU's model. With no drive or another filesystem, the desktop comes up and programs run without `files`, so they
+can't save.
+
+`rv64/test-desktop-files.py` boots this under QEMU, with Notepad and Scrawl each saving, then after a reboot reopening and saving
+a copy, and checks the result with Linux's `debugfs` and `e2fsck`. It covers a clean stop and reboot, not power loss.
+The same check passed on the Unmatched with the 600p, keys through the test seat on the CPU compositor:
+`results/rv64-desktop-files-20261106/board/`.
+
 ## OpenGL compositor
 
 With gpud and Mesa in a module bundle, the compositor runs on the GPU instead. `rv64/build-gl.sh`
@@ -66,7 +90,7 @@ because blenders round differently; anything else prints `MISMATCH`.
 
 The window server records a frame and goes on; a thread holds the GL context, replays the frame, waits for
 the GPU and flips. A window's pixels are a texture updated only where a present changed them. A client hears
-FrameDone when its pixels are on screen. A thread reads the seat and writes the pointer to Cedar's hardware
+FrameDone when the render thread takes its frame, so it can draw the next one during the composite. A thread reads the seat and writes the pointer to Cedar's hardware
 cursor, so a window presenting whole frames can't delay it: at 10 whole 1000x700 frames a second, a cursor
 write took 4.5 ms at worst with this thread and 15 ms without (`results/rv64-gpu-20261106/batch/w*.log`).
 

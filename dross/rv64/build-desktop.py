@@ -23,6 +23,7 @@ NATIVE = {
     'oscar-webb3': ('-p', 'oscar-webb3', '--no-default-features', '--features', 'app', '--bin', 'oscar-webb3'),
     'oscar-chat-gui': ('-p', 'oscar-chat', '--no-default-features', '--features', 'gui', '--bins'),
     'oscar-controls': ('-p', 'oscar-ui-native', '--features', 'native', '--bins'),
+    'oscar-six': ('-p', 'oscar-six', '--features', 'app', '--bin', 'oscar-six'),
 }
 
 
@@ -70,6 +71,12 @@ def main():
         subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-none-elf',
                         '--config', 'profile.release.debug=0', *arguments], cwd=ROOT, check=True, env=native)
     subprocess.run(['python3', 'user/python/build.py', 'riscv64'], cwd=ROOT, check=True)
+    # Six's Linux helper, as oscar-term is built in cohort.build_desktop(). The board has no cargo, git or rust-analyzer for it to reach.
+    key = 'CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL'
+    subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-linux-musl',
+                    '-p', 'six-run', '--features', 'app', '--bin', 'six-run'], cwd=ROOT, check=True,
+                   env=dict(os.environ, CARGO_TARGET_DIR=str(ROOT / 'desktop/target/rv64-linux'), **{f'{key}_LINKER': 'rust-lld',
+                            f'{key}_RUSTFLAGS': '-C link-self-contained=yes -C target-feature=+crt-static'}))
     subprocess.run(['sh', 'desktop/quakegl/build-musl.sh'], cwd=ROOT, check=True,
                    env=dict(environment, MUSL=str(OUTPUT / 'root/lib/ld-musl-riscv64.so.1')))
     modules, _ = cohort.desktop()
@@ -79,6 +86,7 @@ def main():
     modules['oscar-quakegl'] = ROOT / 'desktop/target/quakegl-musl/bin/oscar-quakegl'
     for name in NATIVE:
         modules[name] = ROOT / 'desktop/target/riscv64gc-unknown-none-elf/release' / name
+    modules['six-run'] = ROOT / 'desktop/target/rv64-linux/riscv64gc-unknown-linux-musl/release/six-run'
     modules['oscar-python'] = ROOT / 'target/micropython/cargo/riscv64gc-unknown-none-elf/release/oscar-python'
     # Scrawl's spelling.
     modules['en-words.txt'] = ROOT / 'desktop/scrawl/data/en-words.txt'

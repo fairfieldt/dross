@@ -10,8 +10,10 @@ bench = false
 [dependencies]
 dross-rt = { path = "../rt", features = ["runtime"] }
 dross-abi = { path = "../../abi" }
+rv-storage = { path = "../rv-storage" }
 rv-gpu = { path = "../rv-gpu" }
 rv-audio = { path = "../rv-audio" }
 audiod = { path = "../audiod" }
+pcid = { path = "../pcid" }
 oscar-desktop = { path = "../../desktop/core" }
 oscar-desktop-native = { path = "../../desktop/native" }

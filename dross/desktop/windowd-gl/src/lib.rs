@@ -654,13 +654,13 @@ fn run() -> Result<i32, String> {
     let mut rendering = None;
     let mut late = false;
     let code = oscar_desktop_native::windowd::run_with_dimensions_step(b, oscar_desktop::server::TOTAL_PIXELS, (width, height), |server, display| {
+        display.pace_frames();
         // One frame at a time. New damage waits here and joins the next one.
         if let Some(started) = rendering {
             let started: std::time::Instant = started;
             match done.try_recv() {
                 Ok(()) => {
                     rendering = None;
-                    display.scene_shown();
                     if std::mem::take(&mut late) {
                         eprintln!("windowd graphics: frame done after {} ms", started.elapsed().as_millis());
                     }

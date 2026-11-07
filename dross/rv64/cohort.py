@@ -157,6 +157,12 @@ def desktop_root():
     return root
 
 
+def files_modules():
+    # What gives programs files on the NVMe drive that rv64/make-desktop-fs.py prepared.
+    native = ROOT / 'target/riscv64gc-unknown-none-elf/release'
+    return {'nvmed': native / 'nvmed', 'fsd': native / 'fsd'}
+
+
 def desktop():
     # The real desktop: rv-desktop, the Unix server, a shell in the terminal, and the launcher's Linux programs.
     linux = ROOT / 'desktop/target/rv64-linux/riscv64gc-unknown-linux-musl/release'
@@ -171,7 +177,7 @@ def desktop():
             'unix-terminal-bridge': STAGE / 'unix-terminal-bridge', 'rootfs.tar': desktop_root(),
             'oscar-terminal': native / 'oscar-terminal', 'oscar-launcher': native / 'oscar-launcher',
             'oscar-chat-gui': native / 'oscar-chat-gui',
-            'oscar-term': linux / 'oscar-term', 'oscar-doom': linux / 'oscar-doom', **fonts}, None
+            'oscar-term': linux / 'oscar-term', 'oscar-doom': linux / 'oscar-doom', **files_modules(), **fonts}, None
 
 
 CORE = ['test_threading', 'test_thread', 'test_mmap', 'test_fork1', 'test_select', 'test_selectors', 'test_tempfile',
@@ -235,6 +241,10 @@ def build_desktop():
                     '--features', 'app', '--bin', 'oscar-term'], cwd=ROOT, check=True,
                    env=dict(os.environ, CARGO_TARGET_DIR=str(ROOT / 'desktop/target/rv64-linux'), **{f'{key}_LINKER': 'rust-lld',
                             f'{key}_RUSTFLAGS': '-C link-self-contained=yes -C target-feature=+crt-static'}))
+    subprocess.run(['cargo', 'build', '--release', '--target', 'riscv64gc-unknown-none-elf', '--config', 'profile.release.debug=0',
+                    '-p', 'nvmed', '--features', 'native', '--bin', 'nvmed'], cwd=ROOT, check=True)
+    subprocess.run(['cargo', 'build', '--release', '--target', 'riscv64gc-unknown-none-elf', '--config', 'profile.release.debug=0',
+                    '-p', 'fsd', '--bin', 'fsd'], cwd=ROOT, check=True)
     subprocess.run(['cargo', 'build', '--manifest-path', 'desktop/Cargo.toml', '--release', '--target', 'riscv64gc-unknown-none-elf',
                     '--config', 'profile.release.debug=0', '-p', 'oscar-chat', '--no-default-features', '--features', 'gui',
                     '--bin', 'oscar-chat-gui'], cwd=ROOT, check=True)

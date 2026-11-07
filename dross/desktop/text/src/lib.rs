@@ -338,6 +338,19 @@ impl TextSystem {
         self.paint_layout(&layout.inner, x, y, draw);
     }
 
+    /// Like `paint`, with the layout's corner `quarters` of a pixel to the right, for what keeps a glyph's mask at each place it
+    /// can fall in a pixel and draws from those itself.
+    pub fn paint_quarters(&mut self, layout: &TextLayout, quarters: i32, y: i32, mut draw: impl FnMut(GlyphMask)) {
+        for line in layout.inner.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyphs) = item else {
+                    continue;
+                };
+                self.paint_run_at(&glyphs, quarters, y, &mut draw);
+            }
+        }
+    }
+
     pub(crate) fn paint_layout(
         &mut self,
         layout: &Layout<()>,
@@ -360,14 +373,27 @@ impl TextSystem {
         glyphs: &GlyphRun<'_, B>,
         x: i32,
         y: i32,
+        draw: impl FnMut(GlyphMask),
+    ) {
+        self.paint_run_at(glyphs, x.saturating_mul(4), y, draw);
+    }
+
+    /// Paints a run with its corner this many quarters of a pixel along.
+    fn paint_run_at<B: Brush>(
+        &mut self,
+        glyphs: &GlyphRun<'_, B>,
+        quarters: i32,
+        y: i32,
         mut draw: impl FnMut(GlyphMask),
     ) {
         let run = glyphs.run();
         let font = run.font();
         let id = FontId::of(font);
         let size = run.font_size();
+        let offset = quarters as f32 / 4.0;
+        let (x, offset) = if quarters % 4 == 0 { (quarters / 4, 0.0) } else { (0, offset) };
         for glyph in glyphs.positioned_glyphs() {
-            let (px, sub) = raster::quantize_x(glyph.x);
+            let (px, sub) = raster::quantize_x(glyph.x + offset);
             let py = raster::round(glyph.y);
             let key = GlyphKey {
                 font: id,
