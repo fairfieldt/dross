@@ -112,6 +112,16 @@ pub struct Config {
     pub mtu: u32,
 }
 /// Where IPv4 stands, which an address manager may change while sockets are open.
+/// What the Ethernet interface is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interface {
+    pub mac: [u8; 6],
+    pub up: bool,
+    pub mtu: u32,
+    pub address: [u8; 4],
+    pub prefix: u8,
+    pub gateway: Option<[u8; 4]>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ipv4Settings {
     pub address: [u8; 4],
@@ -339,6 +349,16 @@ impl Engine {
     }
     /// Changes the IPv4 address, or gives it up. Sockets using an address that has gone fail, with no route.
     /// Settings that are the same as before change nothing, as when a lease is renewed.
+    pub fn interface(&self) -> Interface {
+        Interface {
+            mac: self.config.mac,
+            up: self.link,
+            mtu: self.config.mtu,
+            address: self.config.address,
+            prefix: self.config.prefix,
+            gateway: self.config.gateway,
+        }
+    }
     pub fn set_ipv4(&mut self, settings: Option<Ipv4Settings>) -> Result<(), Error> {
         let next = settings.unwrap_or(Ipv4Settings { address: [0; 4], prefix: 0, gateway: None });
         if next.prefix > 32 {

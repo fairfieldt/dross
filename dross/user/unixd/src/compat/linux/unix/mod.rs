@@ -8,6 +8,7 @@ pub mod locks;
 pub mod mount;
 mod multiplex;
 pub mod net;
+pub mod netlink;
 mod processes;
 mod procfs;
 pub mod pty;
@@ -100,6 +101,9 @@ pub fn dispatch(p: &Arc<Process>, frame: &mut Frame, n: u64, a: [u64; 6]) -> Opt
         return Some(result);
     }
     if let Some(result) = signals::dispatch(p, frame, n, a) {
+        return Some(result);
+    }
+    if let Some(result) = netlink::dispatch(p, n, a) {
         return Some(result);
     }
     if let Some(result) = net::dispatch(p, n, a) {

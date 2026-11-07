@@ -146,6 +146,7 @@ pub enum Kind {
     Node(Arc<super::unix::vfs::Node>),
     Pty(Arc<super::unix::pty::End>),
     Net(Arc<super::unix::net::Socket>),
+    Netlink(Arc<super::unix::netlink::Netlink>),
     Channel(Arc<super::unix::channel::Stream>),
     Epoll(Arc<super::unix::epoll::Epoll>),
     Null,
@@ -395,7 +396,7 @@ impl File {
         match &self.kind {
             Kind::Node(node) => node.attr.lock().mode,
             Kind::Pty(end) => end.pty.node.attr.lock().mode,
-            Kind::Net(_) => S_IFSOCK | 0o600,
+            Kind::Net(_) | Kind::Netlink(_) => S_IFSOCK | 0o600,
             Kind::Data(_) | Kind::Memfd(_) => S_IFREG | 0o644,
             Kind::Dir(path) => super::unix::vfs::lookup(&alloc::format!("/{path}"), true)
                 .map(|(_, n)| n.attr.lock().mode)
@@ -415,6 +416,7 @@ impl File {
         match &self.kind {
             Kind::Pty(end) => end.poll(me, events),
             Kind::Net(socket) => socket.poll(me, events),
+            Kind::Netlink(netlink) => netlink.poll(me, events),
             Kind::Channel(stream) => stream.poll(me, events),
             Kind::Epoll(epoll) => epoll.poll(me) & events,
             Kind::Stream(e) => e.poll(me, events),
@@ -441,6 +443,7 @@ impl File {
         match &self.kind {
             Kind::Pty(end) => end.unpoll(me),
             Kind::Net(socket) => socket.unpoll(me),
+            Kind::Netlink(netlink) => netlink.unpoll(me),
             Kind::Channel(stream) => stream.unpoll(me),
             Kind::Epoll(epoll) => epoll.unpoll(me),
             Kind::Stream(e) => e.unpoll(me),
@@ -455,6 +458,10 @@ impl File {
         match &self.kind {
             Kind::Pty(end) => end.read(buf_len, self.nonblocking()),
             Kind::Net(socket) => socket.read(buf_len, self.nonblocking(), false),
+            Kind::Netlink(netlink) => netlink.read(self.nonblocking(), false).map(|mut message| {
+                message.truncate(buf_len);
+                message
+            }),
             Kind::Epoll(_) => Err(EINVAL),
             Kind::Channel(stream) => stream.read(buf_len, self.nonblocking()),
             Kind::Node(node) => {
@@ -582,6 +589,7 @@ impl File {
         match &self.kind {
             Kind::Pty(end) => end.write(data, self.nonblocking()),
             Kind::Net(socket) => socket.write(data, self.nonblocking()),
+            Kind::Netlink(netlink) => netlink.write(data),
             Kind::Epoll(_) => Err(EINVAL),
             Kind::Channel(stream) => stream.write(data, self.nonblocking()),
             Kind::Node(node) => {

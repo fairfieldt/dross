@@ -31,6 +31,7 @@ little endian, port in network order, four IPv4 bytes, eight reserved bytes.
 | 11, take socket error | Empty | Linux errno in the result field, then cleared |
 | 12, UDP send to | Address, then the datagram | Count sent; binds to an available port first if unbound |
 | 13, UDP receive from | u32 maximum bytes, u32 peek boolean | Count, sender's address, bytes; the rest of a longer datagram is lost |
+| 14, interface | Empty | 0, then 20 bytes: MAC (6), link up (1), prefix (1), MTU (u32), IPv4 address (4), gateway (4, zero if none) |
 
 A UDP socket uses bind, local address and socket error as above. Connect is kept
 in unixd, which sends to that peer and drops what others send.
