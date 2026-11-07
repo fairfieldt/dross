@@ -668,12 +668,24 @@ fn run_inner(
     after: impl FnOnce(Option<Framebuffer>, BootResources) -> i32,
     mode: Probe,
 ) -> i32 {
-    let mut initial = [0u8; 32];
-    let mut handles = [Handle(0); 8];
+    let mut first = alloc::vec![0u8; dross_abi::MSG_BYTES];
+    let mut handles = alloc::vec![Handle(0); dross_abi::MSG_HANDLES];
     let (n, nh) =
-        sys::channel_read(channel, &mut initial, &mut handles, dross_rt::FOREVER).unwrap();
-    assert_eq!((n, nh), (16, 4));
-    let boot = Bootstrap::read(channel).unwrap();
+        sys::channel_read(channel, &mut first, &mut handles, dross_rt::FOREVER).unwrap();
+    // An embedded init gets the UART as a descriptor, then a bootstrap. A bundle's gets one bootstrap with its modules.
+    let (boot, system, resource, irq_resource, base, source, sifive) = if (n, nh) == (16, 4) {
+        (Bootstrap::read(channel).unwrap(), handles[1], handles[2], handles[3],
+         u64::from_le_bytes(first[..8].try_into().unwrap()),
+         u32::from_le_bytes(first[8..12].try_into().unwrap()),
+         u32::from_le_bytes(first[12..16].try_into().unwrap()) != 0)
+    } else {
+        let boot = Bootstrap::parse(&first[..n], &handles[..nh]);
+        let (system, resource, irq) = (boot.handle("resource/system").unwrap(), boot.handle("resource/uart").unwrap(), boot.handle("resource/uart-irq").unwrap());
+        let (base, source) = (boot.value_u64("uart-base").unwrap(), boot.value_u64("uart-source").unwrap() as u32);
+        let sifive = boot.value_u64("uart-sifive") == Some(1);
+        (boot, system, resource, irq, base, source, sifive)
+    };
+    drop(first);
     let framebuffer = if boot.value("platform") == Some("fu740-pcie") {
         Some(probe(&boot))
     } else {
@@ -693,21 +705,25 @@ fn run_inner(
         framebuffer,
         BootResources {
             platform: &boot,
-            system: handles[1],
+            system,
             dma: boot.handle("resource/dma-physical"),
-            resource: handles[2],
-            irq_resource: handles[3],
-            base: u64::from_le_bytes(initial[..8].try_into().unwrap()),
-            source: u32::from_le_bytes(initial[8..12].try_into().unwrap()),
-            sifive: u32::from_le_bytes(initial[12..16].try_into().unwrap()) != 0,
+            resource,
+            irq_resource,
+            base,
+            source,
+            sifive,
         },
     );
     for (_, handle) in boot.handles {
-        sys::close(handle).unwrap();
+        if ![system, resource, irq_resource].contains(&handle) {
+            sys::close(handle).unwrap();
+        }
     }
     sys::close(channel).unwrap();
-    sys::close(handles[0]).unwrap();
-    sys::close(handles[2]).unwrap();
-    sys::close(handles[3]).unwrap();
-    sys::system_exit(handles[1], code as u64)
+    if (n, nh) == (16, 4) {
+        sys::close(handles[0]).unwrap();
+    }
+    sys::close(resource).unwrap();
+    sys::close(irq_resource).unwrap();
+    sys::system_exit(system, code as u64)
 }

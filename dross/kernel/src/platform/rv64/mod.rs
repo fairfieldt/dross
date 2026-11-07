@@ -10,7 +10,19 @@ pub mod log;
 pub mod pm;
 pub use devices::physical_dma_supported;
 /// Module-bundle boots run without board resources here; the embedded programs get them in a message of their own.
-pub fn boot_resources(_: &fdt::Fdt<'_>, _: &mut alloc::string::String, _: &mut Vec<Entry>) {}
+/// What a bundle's init gets beyond its modules: the console UART, as `uart-*`, and the board's devices.
+pub fn boot_resources(fdt: &fdt::Fdt<'_>, text: &mut alloc::string::String, handles: &mut Vec<Entry>) {
+    let uart = fdt.chosen().stdout().or_else(|| fdt.find_compatible(&["sifive,uart0", "ns16550a"])).expect("console UART");
+    let base = uart.reg().unwrap().next().unwrap().starting_address as u64;
+    let source = uart.interrupts().unwrap().next().unwrap() as u64;
+    let sifive = uart.compatible().is_some_and(|c| c.all().any(|s| s == "sifive,uart0"));
+    text.push_str(&alloc::format!("uart-base {base}\nuart-source {source}\nuart-sifive {}\n@resource/uart\n@resource/uart-irq\n", u32::from(sifive)));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base: base & !4095, size: 4096 }))));
+    handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: source, size: 1 }))));
+    let mut devices = devices::bootstrap(fdt);
+    text.push_str(core::str::from_utf8(&devices.bytes).expect("device bootstrap"));
+    handles.append(&mut devices.handles);
+}
 use crate::{
     cpu,
     ipc::{ChannelEnd, Message},

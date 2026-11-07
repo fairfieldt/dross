@@ -30,6 +30,18 @@ There is no hotplug, so a monitor connected later keeps that mode until a reboot
 First-frame acknowledgement and live serial input are validated on the physical
 board.
 
+## With Linux programs
+
+Booted from a module bundle holding `oscar-terminal`, `unixd`, `unix-netd`, `unix-terminal-bridge` and `rootfs.tar`, the
+terminal is a shell on the Unix server. With `oscar-launcher`, more `oscar-*` modules and fonts, Super-Space opens the launcher,
+which starts them, such as `oscar-term` for another terminal and `oscar-doom`. `rv64/cohort.py desktop` builds that bundle.
+
+A terminal that closes or fails ends only itself. Ctrl-D on the UART stops the system.
+
+Netstack3 has only loopback here for now. Without a physical GPU the supervisor checks itself on QEMU: keys through the seat
+run a command in the shell, one terminal closes by Quit, one by its close box and one by failing, and the launcher opens
+another terminal and Doom. `results/rv64-linuxprog-20261106/qemu4/desktop-qemu/uart.log`
+
 ## Authority and lifetime
 
 The native GPU implementation is now shared by the `rv-gpu` acceptance payload
