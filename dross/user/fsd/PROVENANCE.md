@@ -58,6 +58,8 @@ that revision. Local changes are recorded in `patches/`:
 - `0016-checksum-index-block-after-removal.patch` sets the checksum of an index block whose entries changed when removing
   extents, in a tree with two levels of index. Upstream released it without one, so the block's next read failed its
   checksum, and a truncation in one step left it so on the disk.
+- `0017-crc32c-by-words.patch` computes CRC32C eight bytes at a time where there's no instruction: 4 KiB takes 18.3 us
+  instead of 38 us on the U74, which spends a third of a large file's write on these (results/rv64-nvme-20261106/fsd-analysis/batch2).
 
 The adapter, build script and freestanding libc subset are local. The adapter
 includes `ext4.c` directly to extend its private namespace/journal helpers with
