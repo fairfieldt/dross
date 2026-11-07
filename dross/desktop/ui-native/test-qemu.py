@@ -1782,9 +1782,30 @@ def six_source():
     print('what six reaches: ok')
 
 
-def six_real():
+# Alpine packages only Git needs here, with the libraries they bring.
+ONLY_GIT = ['git', 'libcurl', 'pcre2', 'libexpat', 'nghttp2-libs', 'c-ares', 'libidn2', 'libpsl', 'libunistring', 'brotli-libs', 'libssl3', 'libcrypto3',
+            'ca-certificates-bundle']
+
+
+def without_git(selfhosted, to):
+    """alpine-cc.tar with nothing that came only for Git, as a machine that was given a compiler and no more has it."""
+    gone = set()
+    for apk in selfhosted.glob('*.apk'):
+        if apk.name.rsplit('-', 2)[0] in ONLY_GIT:
+            with tarfile.open(apk, 'r:gz', ignore_zeros=True) as packed:
+                gone |= {member.name for member in packed if not member.isdir() and not member.name.startswith('.')}
+    with tarfile.open(selfhosted / 'alpine-cc.tar') as source, tarfile.open(to, 'w', format=tarfile.PAX_FORMAT) as out:
+        for member in source:
+            if member.name not in gone:
+                out.addfile(member, source.extractfile(member) if member.isfile() else None)
+    if not gone:
+        raise SystemExit('nothing to take out of alpine-cc.tar')
+
+
+def six_real(shipping=False):
     """Six with what it's for, on a root on disk: real Git, Cargo and rust-analyzer, all Linux programs, on a small project. Needs what
-    linux/selfhost/run-test.sh needs, and rust-analyzer for musl, unpacked, in SIX_ANALYZER."""
+    linux/selfhost/run-test.sh needs. With `shipping`, the root has Rust and a compiler but no Git or rust-analyzer until tools/ship.py
+    --tools has sent them over SSH, the same way twice, and the second time sends nothing."""
     if ACCEL != 'kvm':
         raise SystemExit('this needs KVM')
     destination = desktop / 'target/ui-six-real'
@@ -1807,16 +1828,33 @@ def six_real():
     modules += [(n, desktop / 'fonts' / n) for n in ['NotoSans-Regular.ttf', 'NotoSansMono-Regular.ttf']]
     unix = Path(os.environ['OSCAR_UNIX_MODULES'])
     selfhosted = dross / 'target/selfhost'
-    analyzer = Path(os.environ['SIX_ANALYZER'])
     disk = destination / 'disk.img'
+    sources = [unix / 'rootfs.tar', selfhosted / 'rust.tar', selfhosted / 'alpine-cc.tar', selfhosted / 'rust-analyzer.tar']
+    conf = here / 'qemu-six-real-init.conf'
+    network = ['-net', 'none']
+    if shipping:
+        without_git(selfhosted, destination / 'no-git.tar')
+        sources = [unix / 'rootfs.tar', selfhosted / 'rust.tar', destination / 'no-git.tar']
+        conf = here / 'qemu-six-ship-init.conf'
+        modules += [(n, unix / n) for n in ['unix-nic', 'unix-netd']]
+        key = destination / 'key'
+        key.unlink(missing_ok=True)
+        run('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key)
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        network = ['-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22', '-device', 'e1000,netdev=net0']
     source = b'fn main() {\n    let x = ;\n    println!("{x}");\n}\n'
     with tempfile.TemporaryDirectory() as tree:
         tree = Path(tree)
         project = tree / 'src/hello'
         (project / 'src').mkdir(parents=True)
         (tree / 'tmp').mkdir()
-        (tree / 'usr/local/bin').mkdir(parents=True)
-        shutil.copy2(analyzer, tree / 'usr/local/bin/rust-analyzer')
+        if shipping:
+            (tree / 'root/.ssh').mkdir(parents=True)
+            (tree / 'root/.ssh/authorized_keys').write_bytes((destination / 'key.pub').read_bytes())
+            (tree / 'etc').mkdir()
+            (tree / 'etc/six-ssh.sh').write_text('mkdir -p /etc/dropbear\ndropbearkey -t ed25519 -f /etc/dropbear/hostkey\nexec dropbear -F -s -r /etc/dropbear/hostkey -p 22\n')
         (project / 'Cargo.toml').write_text('[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n')
         (project / 'src/main.rs').write_text('fn main() {}\n')
         (project / 'notes.txt').write_text('notes\n')
@@ -1825,16 +1863,43 @@ def six_real():
         (project / 'src/main.rs').write_bytes(source)
         (project / 'src/other.rs').write_text('fn broken( {\n')
         (project / 'new.txt').write_text('new\n')
-        run(sys.executable, dross / 'linux/mkroot.py', disk, os.getenv('ROOT_MIB', '8192'), unix / 'rootfs.tar',
-            selfhosted / 'rust.tar', selfhosted / 'alpine-cc.tar', tree, stdout=subprocess.DEVNULL)
+        run(sys.executable, dross / 'linux/mkroot.py', disk, os.getenv('ROOT_MIB', '8192'), *sources, tree, stdout=subprocess.DEVNULL)
     rootfs = destination / 'empty.tar'
     with tarfile.open(rootfs, 'w', format=tarfile.USTAR_FORMAT):
         pass
-    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', here / 'qemu-six-real-init.conf', '--rootfs', rootfs,
+    run(sys.executable, dross / 'stage-image.py', '--out', destination, '--init-conf', conf, '--rootfs', rootfs,
         '--features', 'unix', *[f'--module={name}={path}' for name, path in modules], cwd=dross, stdout=subprocess.DEVNULL)
-    machine = NetworkedMachine(destination, ['-net', 'none', '-drive', f'if=none,id=stick,format=raw,file={disk}',
+    machine = NetworkedMachine(destination, [*network, '-drive', f'if=none,id=stick,format=raw,file={disk}',
                                              '-device', 'usb-storage,bus=xhci.0,drive=stick'], memory=os.getenv('MEM', '8G'))
     log = lambda: machine.log.read_text(errors='replace')
+    def ship_tools():
+        """Over SSH as tools/ship.py --tools does, twice. The machine's own says what it has before and after."""
+        sys.path.insert(0, str(desktop / 'tools'))
+        import ship
+        ship.ssh_options = ['-F', '/dev/null', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-i', str(key), '-p', str(port),
+                            '-o', f'UserKnownHostsFile={destination}/known-hosts', '-o', 'ConnectTimeout=20']
+        def up():
+            return subprocess.run(ship.ssh_command('127.0.0.1', 'true'), capture_output=True).returncode == 0
+        machine.until('SSH', up)
+        have = lambda: subprocess.run(ship.ssh_command('127.0.0.1', 'export PATH=/usr/local/bin:/usr/bin:/bin; for tool in cargo gcc git rust-analyzer; do command -v $tool || echo no $tool; done; test -d /usr/libexec/git-core && echo git-core'),
+                                      capture_output=True, text=True).stdout.split('\n')
+        before = have()
+        print('before', before, flush=True)
+        if 'no git' not in before or 'no rust-analyzer' not in before or 'no cargo' in before or 'no gcc' in before:
+            raise SystemExit('the root should start with Rust and a compiler, and without Git or rust-analyzer')
+        started = time.monotonic()
+        sent = ship.ship_tools('127.0.0.1')
+        print(f'first run: {sent} paths in {time.monotonic() - started:.0f} s', flush=True)
+        after = have()
+        print('after', after, flush=True)
+        versions = subprocess.run(ship.ssh_command('127.0.0.1', 'export PATH=/usr/local/bin:/usr/bin:/bin; git --version && rust-analyzer --version && git -C /src/hello status --short && wc -l /oscar/tools-added.txt'),
+                                  capture_output=True, text=True)
+        print(versions.stdout, versions.stderr, flush=True)
+        if not sent or 'no git' in after or 'no rust-analyzer' in after or 'git-core' not in after or versions.returncode:
+            raise SystemExit(f'the tools did not arrive whole; see {destination}')
+        if ship.ship_tools('127.0.0.1') != 0:
+            raise SystemExit('a second run sent something')
+        print('second run sent nothing', flush=True)
     def marks(name):
         """How many red pixels are in the gutter's left edge, where a line with a problem has its bar."""
         head = (destination / f'{name}.ppm').read_bytes().split(b'\n', 3)
@@ -1844,6 +1909,8 @@ def six_real():
                    if pixels[(y * width + x) * 3] > 140 and pixels[(y * width + x) * 3 + 1] < 90 and pixels[(y * width + x) * 3 + 2] < 90)
     try:
         machine.until('Six', lambda: 'started oscar-six' in log() or "didn't start" in log())
+        if shipping:
+            ship_tools()
         time.sleep(4)
         with socket.socket(socket.AF_UNIX) as connection:
             connection.connect(str(machine.monitor))
@@ -1936,7 +2003,7 @@ def six_real():
         raise SystemExit(f'main.rs holds {main_rs!r}, or nothing was built; see {destination}')
     if 'panic' in text:
         raise SystemExit(f'a panic; see {machine.log}')
-    print('six with real programs: ok')
+    print('six with real programs, sent by ship.py: ok' if shipping else 'six with real programs: ok')
 
 
 def six_cost():
@@ -2029,6 +2096,8 @@ def main():
         return six_source()
     if '--six-real' in sys.argv:
         return six_real()
+    if '--six-ship' in sys.argv:
+        return six_real(shipping=True)
     if '--six-cost' in sys.argv:
         return six_cost()
     if '--six-linux' in sys.argv:
