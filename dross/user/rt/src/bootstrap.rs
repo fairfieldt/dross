@@ -16,7 +16,13 @@ impl Bootstrap {
         let mut bytes = alloc::vec![0u8; dross_abi::MSG_BYTES];
         let mut hs = alloc::vec![Handle(0); dross_abi::MSG_HANDLES];
         let (nb, nh) = sys::channel_read(ch, &mut bytes, &mut hs, crate::FOREVER)?;
-        let text = core::str::from_utf8(&bytes[..nb]).unwrap_or("");
+        Ok(Self::parse(&bytes[..nb], &hs[..nh]))
+    }
+
+    /// A bootstrap message already read from its channel.
+    pub fn parse(bytes: &[u8], hs: &[Handle]) -> Bootstrap {
+        let nh = hs.len();
+        let text = core::str::from_utf8(bytes).unwrap_or("");
         let mut b = Bootstrap { handles: Vec::new(), values: Vec::new() };
         let mut next = 0;
         for line in text.lines() {
@@ -29,7 +35,7 @@ impl Bootstrap {
                 b.values.push((String::from(k), String::from(v)));
             }
         }
-        Ok(b)
+        b
     }
 
     pub fn handle(&self, name: &str) -> Option<Handle> {
