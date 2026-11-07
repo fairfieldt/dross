@@ -442,6 +442,10 @@ impl Display {
             self.submit(ranges);
         }
     }
+    /// Show a scanout surface the renderer finished. Returns at the vblank.
+    pub fn flip(&self, buffer: u32) {
+        self.request(&crate::present::Request::Flip { buffer });
+    }
     fn submit(&self, ranges: Vec<crate::present::Range>) {
         if !ranges.is_empty() {
             self.request(&crate::present::Request::Present(ranges));

@@ -137,13 +137,8 @@ pub(super) fn test(boot: &Bootstrap) {
     let mut buffers = Vec::new();
     let mut bridge_commands = Vec::new();
     let mut binding = None;
+    let mut vector = None;
     let mut msi_cap = None;
-    let saved_msi = [
-        broker.read_msi(0x820),
-        broker.read_msi(0x824),
-        broker.read_msi(0x828),
-        broker.read_msi(0x82c),
-    ];
     let result = (|| -> Result<(u64, u64, u32), &'static str> {
         if !wait(1000, || m.read(op + 4) & (1 << 11) == 0) {
             return Err("controller not ready");
@@ -185,13 +180,7 @@ pub(super) fn test(boot: &Bootstrap) {
         write64(&m, op + 0x18, command | 1);
         let ir = rt + 0x20;
         let notification = sys::notify_create().map_err(|_| "IRQ notification")?;
-        let source = boot.value_u64("pcie-msi").ok_or("MSI root source")? as u32;
-        let authority = boot
-            .handle("resource/pcie-msi")
-            .ok_or("MSI root authority")?;
-        let irq =
-            sys::irq_bind(authority, source, notification, 1, 0).map_err(|_| "MSI IRQ binding")?;
-        binding = Some((irq, notification));
+        binding = Some(notification);
         let mut cap = host.read32(bdf, 0x34).unwrap() & 0xfc;
         for _ in 0..48 {
             if cap < 0x40 {
@@ -209,28 +198,23 @@ pub(super) fn test(boot: &Bootstrap) {
             cap = header >> 8 & 0xfc;
         }
         let (cap, control) = msi_cap.ok_or("MSI capability")?;
-        buffers.push(Buffer::new(dma).map_err(|_| "MSI target")?);
-        let target = buffers.last().unwrap().physical;
-        broker.write_msi(0x828, 0);
-        broker.write_msi(0x82c, u32::MAX);
-        broker.write_msi(0x830, 1);
-        broker.write_msi(0x820, target as u32);
-        broker.write_msi(0x824, (target >> 32) as u32);
-        host.write32(bdf, cap + 4, target as u32)
+        let route = broker
+            .msi_vector(boot, notification, 1)
+            .map_err(|_| "MSI vector")?;
+        host.write32(bdf, cap + 4, route.address as u32)
             .map_err(|_| "MSI address")?;
         let data = if control & 0x80 != 0 {
-            host.write32(bdf, cap + 8, (target >> 32) as u32)
+            host.write32(bdf, cap + 8, (route.address >> 32) as u32)
                 .map_err(|_| "MSI high address")?;
             cap + 12
         } else {
             cap + 8
         };
-        host.write16(bdf, data, 0).map_err(|_| "MSI data")?;
+        host.write16(bdf, data, route.data).map_err(|_| "MSI data")?;
         host.write16(bdf, cap + 2, (control & !0x70) | 1)
             .map_err(|_| "MSI enable")?;
-        broker.write_msi(0x828, 1);
-        broker.write_msi(0x82c, !1);
-        println!("rv-usb: MSI vector 0, target {target:#x}, PLIC source {source}");
+        println!("rv-usb: MSI vector {}, target {:#x}", route.data, route.address);
+        vector = Some(route);
         m.write(ir, 3);
         m.write(ir + 8, 1);
         write64(&m, ir + 0x18, event | 8);
@@ -289,21 +273,15 @@ pub(super) fn test(boot: &Bootstrap) {
             }
             let bits =
                 sys::notify_wait(notification, end).map_err(|_| "PCI MSI notification timeout")?;
-            println!(
-                "rv-usb: MSI notification {bits:#x}, host pending {:#x}",
-                broker.read_msi(0x830)
-            );
-            if bits & 1 == 0 || broker.read_msi(0x830) & 1 == 0 {
+            println!("rv-usb: MSI notification {bits:#x}");
+            if bits & 1 == 0 {
                 return Err("PCI MSI notification bits");
             }
-            // Device deassertion precedes PLIC completion and re-enable. The
-            // second command must generate a fresh notification after ACK.
+            // The next command must produce a fresh notification.
             m.write(op + 4, 8);
             m.write(ir, 3);
-            broker.write_msi(0x830, 1);
-            sys::irq_ack(irq).map_err(|_| "MSI IRQ ACK")?;
             println!(
-                "rv-usb: command {} DMA completion and MSI ACK PASS",
+                "rv-usb: command {} DMA completion and MSI PASS",
                 command_index + 1
             );
         }
@@ -323,20 +301,15 @@ pub(super) fn test(boot: &Bootstrap) {
         host.write16(bridge, 4, command).unwrap();
     }
     m.write(rt + 0x20, 0);
-    broker.write_msi(0x82c, u32::MAX);
-    broker.write_msi(0x828, 0);
-    broker.write_msi(0x830, 1);
     if let Some((cap, control)) = msi_cap {
         host.write16(bdf, cap + 2, control & !1).unwrap();
     }
-    if let Some((irq, notification)) = binding {
-        sys::close(irq).unwrap();
+    if let Some(vector) = vector {
+        vector.release();
+    }
+    if let Some(notification) = binding {
         sys::close(notification).unwrap();
     }
-    broker.write_msi(0x820, saved_msi[0]);
-    broker.write_msi(0x824, saved_msi[1]);
-    broker.write_msi(0x828, saved_msi[2]);
-    broker.write_msi(0x82c, saved_msi[3]);
     if halted && mastering_off {
         write64(&m, op + 0x18, 0);
         write64(&m, op + 0x30, 0);

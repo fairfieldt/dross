@@ -184,11 +184,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cc",
+ "cedar-engine",
  "clap",
  "dross-abi",
  "dross-rt",
  "gpud-platform",
  "libc",
+ "oscar-desktop",
+ "oscar-desktop-native",
 ]
 
 [[package]]
@@ -257,10 +260,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "noto-sans-mono-bitmap"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09b7b72dee69e4110d1b91fb8d497c1b74a54082da5738dff84136142c4f767b"
+
+[[package]]
 name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "oscar-desktop"
+version = "0.1.0"
+dependencies = [
+ "noto-sans-mono-bitmap",
+]
+
+[[package]]
+name = "oscar-desktop-native"
+version = "0.1.0"
+dependencies = [
+ "dross-abi",
+ "dross-rt",
+ "oscar-desktop",
+]
 
 [[package]]
 name = "proc-macro2"

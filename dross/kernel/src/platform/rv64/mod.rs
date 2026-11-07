@@ -10,7 +10,21 @@ pub mod log;
 pub mod pm;
 pub use devices::physical_dma_supported;
 /// Module-bundle boots run without board resources here; the embedded programs get them in a message of their own.
-pub fn boot_resources(_: &fdt::Fdt<'_>, _: &mut alloc::string::String, _: &mut Vec<Entry>) {}
+/// A module-bundle init gets the same board authority as the embedded one, and
+/// the console's, by name in its single bootstrap message.
+pub fn boot_resources(fdt: &fdt::Fdt<'_>, text: &mut alloc::string::String, handles: &mut Vec<Entry>) {
+    let mut message = devices::bootstrap(fdt);
+    text.push_str(core::str::from_utf8(&message.bytes).expect("platform bootstrap text"));
+    handles.append(&mut message.handles);
+    if let Some(uart) = fdt.chosen().stdout().or_else(|| fdt.find_compatible(&["sifive,uart0", "ns16550a"])) {
+        let base = uart.reg().unwrap().next().unwrap().starting_address as u64;
+        let source = uart.interrupts().unwrap().next().unwrap() as u64;
+        let sifive = uart.compatible().is_some_and(|c| c.all().any(|s| s == "sifive,uart0"));
+        text.push_str(&alloc::format!("uart-base {base:#x}\nuart-irq {source:#x}\nuart-sifive {:#x}\n@resource/uart\n@resource/uart-irq\n", sifive as u32));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Physical, base: base & !4095, size: 4096 }))));
+        handles.push(Entry::new(Object::Resource(Arc::new(Resource { kind: Kind::Irq, base: source, size: 1 }))));
+    }
+}
 use crate::{
     cpu,
     ipc::{ChannelEnd, Message},

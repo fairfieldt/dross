@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 
 pub const CHAR_H: i32 = 16;
-const STIPPLE: u32 = 0x555d61;
+pub const STIPPLE: u32 = 0x555d61;
 pub fn char_w() -> i32 {
     get_raster_width(FontWeight::Regular, RasterHeight::Size16) as i32
 }
@@ -92,6 +92,7 @@ pub struct Canvas {
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+    generation: u64,
 }
 impl Canvas {
     pub fn new(width: u32, height: u32) -> Result<Self, Fault> {
@@ -107,6 +108,7 @@ impl Canvas {
             width,
             height,
             pixels,
+            generation: 0,
         })
     }
     pub fn width(&self) -> u32 {
@@ -122,7 +124,13 @@ impl Canvas {
         &self.pixels
     }
     pub fn pixels_mut(&mut self) -> &mut [u32] {
+        self.generation = self.generation.wrapping_add(1);
         &mut self.pixels
+    }
+    /// Changes whenever the pixels may have, so a GPU renderer can keep them as a
+    /// texture between frames instead of uploading them each time.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
     pub fn fill(&mut self, rect: Rect, color: u32) {
         let r = self.bounds().intersect(rect);

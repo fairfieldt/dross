@@ -11,11 +11,17 @@ const SOURCE_OFFSET: u64 = 20 << 20;
 const DESTINATION_OFFSET: u64 = 21 << 20;
 const TEST_BYTES: u64 = 1 << 20;
 
+const IH_OFFSET: u64 = RING_OFFSET + (64 << 10);
+const IH_BYTES: u64 = 64 << 10;
+const GFX_RING_OFFSET: u64 = RING_OFFSET + (128 << 10);
+const GFX_RING_BYTES: u64 = 64 << 10;
+const IB_OFFSET: u64 = RING_OFFSET + (192 << 10);
 const CURSOR_OFFSET: u64 = RING_OFFSET + (256 << 10);
 const CURSOR_BYTES: u64 = 16 << 10;
 
 pub(super) struct Registers {
     base: u64,
+    interrupt: Option<Handle>,
 }
 impl Io for Registers {
     fn read(&mut self, register: u32) -> u32 {
@@ -42,6 +48,13 @@ impl Io for Registers {
     fn barrier(&mut self) {
         designware::fence();
     }
+    fn wait_interrupt(&mut self, timeout_us: u32) -> u32 {
+        let start = sys::clock();
+        let deadline = start.saturating_add(timeout_us as u64 * 1000);
+        // A timeout is the caller's to judge from the fence it reads next.
+        let _ = sys::notify_wait(self.interrupt.expect("interrupts started"), deadline);
+        ((sys::clock() - start) / 1000).min(u32::MAX as u64) as u32
+    }
 }
 pub(super) struct CursorOwner {
     pub cursor: cedar_engine::Cursor<Registers>,
@@ -58,6 +71,9 @@ pub(super) struct Acceleration {
     _writeback: Mapping,
     _mmio: Arc<Mapping>,
     table: Mapping,
+    ih: Mapping,
+    gfx_ring: Mapping,
+    ib: Mapping,
     cursors: Arc<Mapping>,
     cursor: Option<cedar_engine::Cursor<Registers>>,
     gpu_base: u64,
@@ -89,7 +105,7 @@ impl Acceleration {
             mmio.read(0xd008),
             mmio.read(0xd00c)
         );
-        let result = unsafe { Engine::start(Registers { base: mmio.base }, memory, 100_000) };
+        let result = unsafe { Engine::start(Registers { base: mmio.base, interrupt: None }, memory, 100_000) };
         if let Err(error) = result.as_ref() {
             println!(
                 "rv-gpu: Cedar DMA init failed {error:?}: cntl {:#x}, status {:#x}, rptr {:#x}, wptr {:#x}, SRBM {:#x}",
@@ -108,6 +124,9 @@ impl Acceleration {
             _writeback: writeback,
             _mmio: Arc::new(mmio),
             table: mapping(aperture + TABLE_OFFSET, 32768, true),
+            ih: mapping(aperture + IH_OFFSET, IH_BYTES, true),
+            gfx_ring: mapping(aperture + GFX_RING_OFFSET, GFX_RING_BYTES, true),
+            ib: mapping(aperture + IB_OFFSET, 4096, true),
             cursors: Arc::new(mapping(aperture + CURSOR_OFFSET, CURSOR_BYTES * oscar_desktop::server::CURSOR_SHAPES as u64, true)),
             cursor: None,
             gpu_base,
@@ -134,9 +153,27 @@ impl Acceleration {
     pub(super) fn clock_sampler(&self, rom: Vec<u8>) -> ClockSampler {
         ClockSampler::new(rom, self._mmio.clone())
     }
+    /// Requires MSI routed to `notification` and PCI bus mastering on.
+    pub(super) fn start_interrupts(&mut self, notification: Handle) -> Result<(), cedar_engine::Error> {
+        self.engine.io_mut().interrupt = Some(notification);
+        unsafe {
+            self.engine.start_interrupts(NonNull::new(self.ih.base as *mut u32).unwrap(), self.gpu_base + IH_OFFSET)
+        }
+    }
+    /// Bring up the GFX ring from Linux's Evergreen sequence and test an IB.
+    pub(super) fn start_gfx(&mut self) -> Result<(), cedar_engine::Error> {
+        unsafe {
+            self.engine.start_gfx(
+                NonNull::new(self.gfx_ring.base as *mut u32).unwrap(),
+                self.gpu_base + GFX_RING_OFFSET,
+                GFX_RING_BYTES as u32,
+            )?;
+            self.engine.gfx_ib_test(NonNull::new(self.ib.base as *mut u32).unwrap(), self.gpu_base + IB_OFFSET)
+        }
+    }
     /// Write every cursor shape to VRAM and enable the arrow at the top left.
     pub(super) fn start_cursor(&mut self) {
-        let io = Registers { base: self._mmio.base };
+        let io = Registers { base: self._mmio.base, interrupt: None };
         let vram = self.cursors.base as *mut u32;
         // SAFETY: this mapping is reserved VRAM for the cursor, kept with it by `take_cursor`.
         self.cursor = Some(unsafe {
@@ -163,6 +200,9 @@ impl Acceleration {
     /// The cursor and the mappings it needs, for a thread of its own.
     pub(super) fn take_cursor(&mut self) -> Option<CursorOwner> {
         Some(CursorOwner { cursor: self.cursor.take()?, _mmio: self._mmio.clone(), _vram: self.cursors.clone() })
+    }
+    pub(super) fn interrupt_counts(&mut self) -> [u32; 4] {
+        self.engine.interrupt_counts()
     }
     pub(super) fn map_host(&mut self, bus: u64, bytes: u32) -> Result<(), cedar_engine::Error> {
         unsafe {

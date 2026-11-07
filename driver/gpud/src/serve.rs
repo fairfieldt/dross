@@ -304,7 +304,7 @@ pub fn run(pci: Arc<dyn PciDevice>, dma: Arc<dyn DmaSpace>, firmware_dir: &str, 
     }
 }
 
-fn listen(path: &str) -> Result<OwnedFd> {
+pub(crate) fn listen(path: &str) -> Result<OwnedFd> {
     if let Some(dir) = std::path::Path::new(path).parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -335,7 +335,7 @@ fn listen(path: &str) -> Result<OwnedFd> {
     }
 }
 
-fn recv(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
+pub(crate) fn recv(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     let mut control = [0usize; 16];
     unsafe {
@@ -366,7 +366,7 @@ fn recv(fd: RawFd, buf: &mut [u8]) -> Result<(usize, Option<OwnedFd>)> {
     }
 }
 
-fn send(fd: RawFd, status: i32, payload: &[u8], pass_fd: Option<RawFd>) -> Result<()> {
+pub(crate) fn send(fd: RawFd, status: i32, payload: &[u8], pass_fd: Option<RawFd>) -> Result<()> {
     let mut msg = Vec::with_capacity(8 + payload.len());
     msg.extend_from_slice(proto::bytes(&Rep { status, len: payload.len() as u32 }));
     msg.extend_from_slice(payload);

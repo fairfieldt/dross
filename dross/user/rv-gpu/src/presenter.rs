@@ -106,6 +106,8 @@ impl Framebuffer {
                 };
                 let status = match request {
                     Ok(Request::Stop) => break,
+                    // This owner has one surface; flips belong to gpud.
+                    Ok(Request::Flip { .. }) => -22,
                     Ok(Request::Present(ranges)) => {
                         // Validate the entire transaction before emitting any
                         // command; a client can address only its staging view.
